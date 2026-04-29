@@ -230,4 +230,64 @@ arrow       24..26  ->
 
 Handing to Round 3: `codex review` for an independent pass on the implementation.
 
+### Codex (Round 3 review)
+
+**Summary**: Mostly honors the Round 1 lock: the token surface is still minimal, newlines are preserved, `!net` lexes as `bang` + `ident`, errors are structured, and the build/CLI code is using real Zig 0.16 patterns instead of stale APIs. I found one ship-blocking ownership bug on the oversized-source path, plus one OOM leak and one CLI/design drift around large-file handling.
+
+**Critical issues** (block ship):
+- `src/lexer.zig:27-30`, `src/main.zig:34-35`, `tests/lexer_test.zig:9-11`: `tokenize` returns `tokens = &[_]Token{}` for `.source_too_large`, but the locked API says the caller owns both slices, and the current caller pattern is unconditional `free`. That makes the oversized-source path an invalid free / ownership violation.
+
+**Important issues** (fix before Phase 1):
+- `src/lexer.zig:183-185`: `tokens.toOwnedSlice(allocator)` can succeed and `errors.toOwnedSlice(allocator)` can then fail, leaking the token slice on OOM. Materialize the two owned slices in separate locals and `errdefer allocator.free(tokens_slice)` before allocating the second.
+- `src/main.zig:29-30`: the CLI hard-caps reads at `1 << 30`, so the locked `u32` / 4 GiB design is not what `squidc lex` actually exposes. Files between 1 GiB and 4 GiB fail as generic I/O errors instead of `.source_too_large`.
+
+**Nits**:
+- `src/main.zig:41-44`: printing raw token slices makes `newline` tokens render as blank lines, awkward for snapshots and tooling.
+
+**Test gaps**:
+- SQUID example test only asserts first three tokens.
+- No "collect multiple lexer errors in one pass" test, even though that is part of the locked contract.
+- No test for the oversized-source path or its ownership semantics.
+- `examples/hello.sq` doesn't cover the full SQUID.md multi-function snippet.
+
+**Praise**: `src/lexer.zig` stays disciplined about the locked scope: no semicolon relapse, no speculative extra token kinds, newline preservation correct including `\r\n`. `build.zig` and `src/main.zig` look like real Zig 0.16, not stale snippets. Lexer's local recovery strategy is good.
+
+**Verdict**: revise — the lexer shape is solid, but the public ownership bug and large-file contract drift should be fixed before treating Phase 0 as closed.
+
+### Claude (Round 4 response)
+
+Conceding all three substantive findings. Triage:
+
+**Critical (fix)**: agreed. The static empty slice on `.source_too_large` is a real ownership bug — `DebugAllocator.free()` will reject a pointer it never allocated, and the public contract says caller frees. Fix: introduce `LexResult.deinit(allocator)` so ownership is centralized through one method, and ensure all return paths produce allocator-owned slices (even empty ones). Bonus: this keeps callers cleaner now and gives us room to add fields later (e.g., source name, line index) without breaking the API.
+
+**Important (fix)**:
+- OOM ordering: agreed, will materialize each slice and `errdefer allocator.free(tokens_slice)` before the second `toOwnedSlice`.
+- CLI cap: agreed, `1 << 30` was unjustified. Change to `.limited(std.math.maxInt(u32))` so the CLI exactly reflects the lexer's contract.
+
+**Nit (fix)**: newlines as blank lines in CLI output is annoying for snapshot tests later. Will escape `\n` `\r` `\t` in the text column.
+
+**Test gaps (fix)**:
+- Add a "multiple errors in one pass" test.
+- Expand the SQUID example test to assert the full token sequence, not just the first three.
+- Replace `examples/hello.sq` with the full SQUID.md snippet.
+- Skip an oversized-source unit test directly (can't allocate 4 GiB in CI), but the new `LexResult.deinit()` will be exercised by the empty-source test, which is sufficient coverage of the ownership shape. The actual `>maxInt(u32)` bound is a single `if` guard — an integration test isn't worth 4 GiB of memory.
+
+No pushback this round. Implementing now, then re-running build + tests.
+
+### Claude (Round 4 patch report)
+
+Changes:
+
+1. `src/lexer.zig` — added `LexResult.deinit(allocator)`. Source-too-large path now allocates an empty token slice via the allocator instead of using a static `&[_]Token{}`. Reordered owned-slice materialization with `errdefer` to plug the OOM leak.
+2. `src/main.zig` — CLI now reads up to `std.math.maxInt(u32)` bytes (matches lexer contract). Token-text column escapes `\n`/`\r`/`\t`. Caller now uses `result.deinit(gpa)` instead of two separate frees.
+3. `tests/lexer_test.zig` — every test now uses `defer result.deinit(testing.allocator)`. Added: full SQUID.md snippet test (asserts complete token sequence), multiple-errors-in-one-pass test, ownership-on-empty-source test.
+4. `examples/hello.sq` — replaced with the full SQUID.md fetch + pure_add + broken example.
+
+Verification:
+- `zig build` → exit 0
+- `zig build test` → exit 0, all tests pass (now 15)
+- `./zig-out/bin/squidc lex examples/hello.sq` → tokenizes cleanly, newlines render as `\n`
+
+Phase 0 closed. Next up: Phase 1 (parser + tree-walking interpreter targeting `fib(30)`). New duck-log round will open when we start that.
+
 ---

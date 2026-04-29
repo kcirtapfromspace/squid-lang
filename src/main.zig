@@ -26,13 +26,12 @@ fn usageAndExit() noreturn {
 }
 
 fn cmdLex(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
-    const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 30)) catch |err|
+    const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(std.math.maxInt(u32))) catch |err|
         fatal("cannot read {s}: {t}", .{ path, err });
     defer gpa.free(source);
 
-    const result = try squid.tokenize(gpa, source);
-    defer gpa.free(result.tokens);
-    defer gpa.free(result.errors);
+    var result = try squid.tokenize(gpa, source);
+    defer result.deinit(gpa);
 
     var stdout_buf: [4096]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
@@ -40,7 +39,9 @@ fn cmdLex(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
 
     for (result.tokens) |t| {
         const slice = source[t.span.start..t.span.end];
-        try stdout.print("{s}\t{d}..{d}\t{s}\n", .{ @tagName(t.kind), t.span.start, t.span.end, slice });
+        try stdout.print("{s}\t{d}..{d}\t", .{ @tagName(t.kind), t.span.start, t.span.end });
+        try writeEscaped(stdout, slice);
+        try stdout.writeByte('\n');
     }
     try stdout.flush();
 
@@ -49,5 +50,16 @@ fn cmdLex(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
             std.log.err("{s} at {d}..{d}", .{ @tagName(e.kind), e.span.start, e.span.end });
         }
         std.process.exit(1);
+    }
+}
+
+fn writeEscaped(w: *Io.Writer, slice: []const u8) !void {
+    for (slice) |b| {
+        switch (b) {
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => try w.writeByte(b),
+        }
     }
 }

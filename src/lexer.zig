@@ -10,6 +10,12 @@ const Allocator = std.mem.Allocator;
 pub const LexResult = struct {
     tokens: []Token,
     errors: []LexError,
+
+    pub fn deinit(self: *LexResult, allocator: Allocator) void {
+        allocator.free(self.tokens);
+        allocator.free(self.errors);
+        self.* = undefined;
+    }
 };
 
 const keywords = std.StaticStringMap(TokenKind).initComptime(.{
@@ -26,8 +32,10 @@ const keywords = std.StaticStringMap(TokenKind).initComptime(.{
 pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexResult {
     if (source.len > std.math.maxInt(u32)) {
         const errs = try allocator.alloc(LexError, 1);
+        errdefer allocator.free(errs);
         errs[0] = .{ .kind = .source_too_large, .span = .{ .start = 0, .end = 0 } };
-        return .{ .tokens = &[_]Token{}, .errors = errs };
+        const empty_tokens = try allocator.alloc(Token, 0);
+        return .{ .tokens = empty_tokens, .errors = errs };
     }
 
     var tokens: std.ArrayList(Token) = .empty;
@@ -180,10 +188,10 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         .span = span(source.len, source.len),
     });
 
-    return .{
-        .tokens = try tokens.toOwnedSlice(allocator),
-        .errors = try errors.toOwnedSlice(allocator),
-    };
+    const tokens_slice = try tokens.toOwnedSlice(allocator);
+    errdefer allocator.free(tokens_slice);
+    const errors_slice = try errors.toOwnedSlice(allocator);
+    return .{ .tokens = tokens_slice, .errors = errors_slice };
 }
 
 fn span(start: usize, end: usize) Span {

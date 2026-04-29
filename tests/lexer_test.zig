@@ -6,14 +6,9 @@ fn lex(source: []const u8) !squid.LexResult {
     return squid.tokenize(testing.allocator, source);
 }
 
-fn freeResult(r: squid.LexResult) void {
-    testing.allocator.free(r.tokens);
-    testing.allocator.free(r.errors);
-}
-
-test "empty source emits only eof" {
-    const r = try lex("");
-    defer freeResult(r);
+test "empty source emits only eof and frees cleanly via deinit" {
+    var r = try lex("");
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), r.tokens.len);
     try testing.expectEqual(squid.TokenKind.eof, r.tokens[0].kind);
     try testing.expectEqual(@as(usize, 0), r.errors.len);
@@ -21,8 +16,8 @@ test "empty source emits only eof" {
 
 test "single keywords and idents" {
     const src = "fn let return if else while true false foo _bar baz123";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
         .kw_fn,    .kw_let, .kw_return, .kw_if, .kw_else, .kw_while,
@@ -36,8 +31,8 @@ test "single keywords and idents" {
 
 test "punctuation and operators" {
     const src = "(){}, : . -> ! = == != < <= > >= + -";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
         .lparen, .rparen, .lbrace, .rbrace, .comma, .colon, .dot, .arrow,
@@ -51,11 +46,10 @@ test "punctuation and operators" {
 }
 
 test "effect bang has no whitespace from following ident" {
-    // This exact form appears in SQUID.md and must lex as bang + ident.
     const src = "!net";
-    const r = try lex(src);
-    defer freeResult(r);
-    try testing.expectEqual(@as(usize, 3), r.tokens.len); // bang, ident, eof
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), r.tokens.len);
     try testing.expectEqual(squid.TokenKind.bang, r.tokens[0].kind);
     try testing.expectEqual(squid.TokenKind.ident, r.tokens[1].kind);
     try testing.expectEqualStrings("net", src[r.tokens[1].span.start..r.tokens[1].span.end]);
@@ -63,8 +57,8 @@ test "effect bang has no whitespace from following ident" {
 
 test "newlines tokenize and CRLF normalizes to one newline" {
     const src = "a\nb\r\nc\rd";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
         .ident, .newline, .ident, .newline, .ident, .newline, .ident, .eof,
@@ -77,8 +71,8 @@ test "newlines tokenize and CRLF normalizes to one newline" {
 
 test "int literals" {
     const src = "0 42 1234567890";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(squid.TokenKind.int_lit, r.tokens[0].kind);
     try testing.expectEqual(squid.TokenKind.int_lit, r.tokens[1].kind);
     try testing.expectEqual(squid.TokenKind.int_lit, r.tokens[2].kind);
@@ -87,16 +81,16 @@ test "int literals" {
 
 test "string literal with allowed escapes" {
     const src = "\"hello\\n\\t\\\"\\\\world\"";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), r.errors.len);
     try testing.expectEqual(squid.TokenKind.str_lit, r.tokens[0].kind);
 }
 
 test "string literal with invalid escape reports error but still produces token" {
     const src = "\"bad\\xescape\"";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(squid.TokenKind.str_lit, r.tokens[0].kind);
     try testing.expect(r.errors.len >= 1);
     try testing.expectEqual(squid.LexErrorKind.invalid_escape, r.errors[0].kind);
@@ -104,16 +98,16 @@ test "string literal with invalid escape reports error but still produces token"
 
 test "unterminated string reports error" {
     const src = "\"never closes";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), r.errors.len);
     try testing.expectEqual(squid.LexErrorKind.unterminated_string, r.errors[0].kind);
 }
 
 test "line comment skipped to end of line" {
     const src = "fn // a comment\nlet";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     const expected = [_]squid.TokenKind{ .kw_fn, .newline, .kw_let, .eof };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
@@ -123,9 +117,8 @@ test "line comment skipped to end of line" {
 
 test "spans round-trip the source slice" {
     const src = "fn fetch(url: str) !net";
-    const r = try lex(src);
-    defer freeResult(r);
-    // Find the ident `fetch` (second token)
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(squid.TokenKind.kw_fn, r.tokens[0].kind);
     try testing.expectEqual(squid.TokenKind.ident, r.tokens[1].kind);
     try testing.expectEqualStrings("fetch", src[r.tokens[1].span.start..r.tokens[1].span.end]);
@@ -133,28 +126,83 @@ test "spans round-trip the source slice" {
 
 test "invalid char reports error and continues" {
     const src = "let @ x";
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), r.errors.len);
     try testing.expectEqual(squid.LexErrorKind.invalid_char, r.errors[0].kind);
-    // Still got `let`, `x`, `eof`
     try testing.expectEqual(squid.TokenKind.kw_let, r.tokens[0].kind);
     try testing.expectEqual(squid.TokenKind.ident, r.tokens[1].kind);
     try testing.expectEqual(squid.TokenKind.eof, r.tokens[2].kind);
 }
 
-test "tokenizes the SQUID.md fetch example" {
+test "collects multiple errors in one pass" {
+    // Two invalid chars and one unterminated string in one source.
+    const src = "@ # \"never";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expect(r.errors.len >= 3);
+
+    var saw_invalid_char_count: usize = 0;
+    var saw_unterminated_string = false;
+    for (r.errors) |e| {
+        switch (e.kind) {
+            .invalid_char => saw_invalid_char_count += 1,
+            .unterminated_string => saw_unterminated_string = true,
+            else => {},
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), saw_invalid_char_count);
+    try testing.expect(saw_unterminated_string);
+}
+
+test "tokenizes the SQUID.md fetch example end-to-end" {
     const src =
         \\fn fetch(url: str) !net -> bytes {
         \\    let resp = http.get(url)
         \\    return resp.body
         \\}
     ;
-    const r = try lex(src);
-    defer freeResult(r);
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), r.errors.len);
-    // Should start with fn ident lparen ident colon ident rparen bang ident arrow ident lbrace newline...
+
+    const expected = [_]squid.TokenKind{
+        // fn fetch(url: str) !net -> bytes {
+        .kw_fn,    .ident,   .lparen,  .ident,   .colon,   .ident,   .rparen,
+        .bang,     .ident,   .arrow,   .ident,   .lbrace,  .newline,
+        // let resp = http.get(url)
+        .kw_let,   .ident,   .eq,      .ident,   .dot,     .ident,
+        .lparen,   .ident,   .rparen,  .newline,
+        // return resp.body
+        .kw_return, .ident,  .dot,     .ident,   .newline,
+        // } (no trailing newline — Zig multiline strings end at the last \\ line)
+        .rbrace,
+        .eof,
+    };
+
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
+test "tokenizes pure_add example with int literals and operators" {
+    const src =
+        \\fn pure_add(a: i64, b: i64) -> i64 {
+        \\    return a + b
+        \\}
+    ;
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), r.errors.len);
+
+    // Smoke-check key tokens
     try testing.expectEqual(squid.TokenKind.kw_fn, r.tokens[0].kind);
-    try testing.expectEqual(squid.TokenKind.ident, r.tokens[1].kind); // fetch
-    try testing.expectEqual(squid.TokenKind.lparen, r.tokens[2].kind);
+    try testing.expectEqualStrings("pure_add", src[r.tokens[1].span.start..r.tokens[1].span.end]);
+    // somewhere in there: plus operator
+    var saw_plus = false;
+    for (r.tokens) |t| {
+        if (t.kind == .plus) saw_plus = true;
+    }
+    try testing.expect(saw_plus);
 }
