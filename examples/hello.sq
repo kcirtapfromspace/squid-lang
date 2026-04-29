@@ -1,5 +1,5 @@
 fn fetch(url: str) !net -> bytes {
-    let resp = http.get(url)
+    let resp = get(url)
     return resp.body
 }
 
@@ -9,6 +9,6 @@ fn pure_add(a: i64, b: i64) -> i64 {
 
 // Compiler error: pure_add has no `!net` in its signature
 fn broken(a: i64) -> i64 {
-    let _ = http.get("https://example.com")
+    let _ = get("https://example.com")
     return a
 }
