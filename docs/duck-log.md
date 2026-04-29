@@ -291,3 +291,11 @@ Verification:
 Phase 0 closed. Next up: Phase 1 (parser + tree-walking interpreter targeting `fib(30)`). New duck-log round will open when we start that.
 
 ---
+
+## Phase 0 closed — context cleared before Phase 1
+
+The user is `/clear`ing the Claude context between phases to keep each conversation fresh. Resume instructions live in `RESUME.md` at the repo root. Phase 1 will lean Codex harder for implementation per user direction (Codex has more token headroom right now).
+
+Sign-off entry. Phase 1 opens a new `## Phase 1` section.
+
+---
