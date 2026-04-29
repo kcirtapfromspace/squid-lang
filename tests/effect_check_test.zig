@@ -1,0 +1,528 @@
+const std = @import("std");
+const testing = std.testing;
+const squid = @import("squid");
+
+const ExpectedError = union(squid.EffectErrorKind) {
+    missing_effect: struct {
+        effect: squid.Effect,
+        call_slice: []const u8,
+        fn_name_slice: []const u8,
+    },
+    unknown_effect: struct {
+        ref_slice: []const u8,
+        fn_name_slice: []const u8,
+    },
+    duplicate_effect: struct {
+        effect: squid.Effect,
+        ref_slice: []const u8,
+        fn_name_slice: []const u8,
+    },
+};
+
+const CheckOutcome = struct {
+    parse_result: squid.ParseResult,
+    check_result: squid.CheckResult,
+
+    fn deinit(self: *CheckOutcome) void {
+        self.check_result.deinit();
+        self.parse_result.deinit();
+    }
+};
+
+fn checkSource(allocator: std.mem.Allocator, source: []const u8) !CheckOutcome {
+    var lex_result = try squid.tokenize(allocator, source);
+    defer lex_result.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), lex_result.errors.len);
+
+    var parse_result = try squid.parse(allocator, source, lex_result.tokens);
+    errdefer parse_result.deinit();
+    try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+
+    var check_result = try squid.check(allocator, &parse_result.module);
+    errdefer check_result.deinit();
+
+    return .{ .parse_result = parse_result, .check_result = check_result };
+}
+
+fn expectClean(allocator: std.mem.Allocator, source: []const u8) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+    if (outcome.check_result.errors.len != 0) {
+        std.debug.print("expected clean check, got {d} error(s):\n", .{outcome.check_result.errors.len});
+        for (outcome.check_result.errors) |e| {
+            std.debug.print("  {s}\n", .{@tagName(e)});
+        }
+        return error.UnexpectedEffectErrors;
+    }
+}
+
+fn sliceForSpan(source: []const u8, span: squid.Span) []const u8 {
+    const start: usize = @intCast(span.start);
+    const end: usize = @intCast(span.end);
+    return source[start..end];
+}
+
+fn expectErrors(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    expected: []const ExpectedError,
+) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+
+    const errors = outcome.check_result.errors;
+    if (errors.len != expected.len) {
+        std.debug.print(
+            "expected {d} effect error(s), got {d}:\n",
+            .{ expected.len, errors.len },
+        );
+        for (errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.WrongEffectErrorCount;
+    }
+
+    for (errors, expected, 0..) |actual, want, i| {
+        const got_tag: squid.EffectErrorKind = actual;
+        const want_tag: squid.EffectErrorKind = want;
+        if (got_tag != want_tag) {
+            std.debug.print(
+                "error {d}: expected kind {s}, got {s}\n",
+                .{ i, @tagName(want_tag), @tagName(got_tag) },
+            );
+            return error.WrongEffectErrorKind;
+        }
+
+        switch (want) {
+            .missing_effect => |w| {
+                const a = actual.missing_effect;
+                try testing.expectEqual(w.effect, a.effect);
+                try testing.expectEqualStrings(w.call_slice, sliceForSpan(source, a.call_span));
+                try testing.expectEqualStrings(w.fn_name_slice, sliceForSpan(source, a.fn_name_span));
+            },
+            .unknown_effect => |w| {
+                const a = actual.unknown_effect;
+                try testing.expectEqualStrings(w.ref_slice, sliceForSpan(source, a.ref_span));
+                try testing.expectEqualStrings(w.fn_name_slice, sliceForSpan(source, a.fn_name_span));
+            },
+            .duplicate_effect => |w| {
+                const a = actual.duplicate_effect;
+                try testing.expectEqual(w.effect, a.effect);
+                try testing.expectEqualStrings(w.ref_slice, sliceForSpan(source, a.ref_span));
+                try testing.expectEqualStrings(w.fn_name_slice, sliceForSpan(source, a.fn_name_span));
+            },
+        }
+    }
+}
+
+test "fib is effect-clean" {
+    const source =
+        \\fn fib(n: i64) -> i64 {
+        \\    if n < 2 {
+        \\        return n
+        \\    }
+        \\    return fib(n - 1) + fib(n - 2)
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return fib(30)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "hello.sq produces exactly one missing_effect on broken" {
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/hello.sq",
+        testing.allocator,
+        .limited(std.math.maxInt(usize)),
+    );
+    defer testing.allocator.free(source);
+
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .net,
+            .call_slice = "get(\"https://example.com\")",
+            .fn_name_slice = "broken",
+        } },
+    });
+}
+
+test "fn declaring !net can call get" {
+    const source =
+        \\fn fetch(url: i64) !net -> i64 {
+        \\    let _ = get(url)
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "no-effect fn calling print produces missing_effect io" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let _ = print(1)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(1)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "no-effect fn calling read_file produces alloc then fs" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let _ = read_file(1)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "read_file(1)",
+            .fn_name_slice = "main",
+        } },
+        .{ .missing_effect = .{
+            .effect = .fs,
+            .call_slice = "read_file(1)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "unknown effect on signature is rejected" {
+    const source =
+        \\fn helper() !nrt -> i64 {
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .unknown_effect = .{
+            .ref_slice = "!nrt",
+            .fn_name_slice = "helper",
+        } },
+    });
+}
+
+test "duplicate effect on signature is rejected" {
+    const source =
+        \\fn helper() !net !net -> i64 {
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .duplicate_effect = .{
+            .effect = .net,
+            .ref_slice = "!net",
+            .fn_name_slice = "helper",
+        } },
+    });
+}
+
+test "user-defined fn shadows builtin" {
+    const source =
+        \\fn print(msg: i64) -> i64 {
+        \\    return msg
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return print(1)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "duplicate fn names: first declares !net, caller without !net errors" {
+    const source =
+        \\fn helper() !net -> i64 {
+        \\    return 0
+        \\}
+        \\
+        \\fn helper() -> i64 {
+        \\    return 1
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return helper()
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .net,
+            .call_slice = "helper()",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "duplicate fn names: first declares nothing, caller without !net is clean" {
+    const source =
+        \\fn helper() -> i64 {
+        \\    return 0
+        \\}
+        \\
+        \\fn helper() !net -> i64 {
+        \\    return 1
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return helper()
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "forward reference resolves correctly" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return helper()
+        \\}
+        \\
+        \\fn helper() -> i64 {
+        \\    return 42
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "self-recursion is clean when no effects involved" {
+    const source =
+        \\fn fib(n: i64) -> i64 {
+        \\    if n < 2 { return n }
+        \\    return fib(n - 1) + fib(n - 2)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "mutual recursion with matching effects is clean" {
+    const source =
+        \\fn g(n: i64) !net -> i64 {
+        \\    if n < 1 { return 0 }
+        \\    return h(n - 1)
+        \\}
+        \\
+        \\fn h(n: i64) !net -> i64 {
+        \\    if n < 1 { return 0 }
+        \\    return g(n - 1)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "over-declared effects are not an error" {
+    const source =
+        \\fn over() !net -> i64 {
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "wrong-arity calls on user fns still pass effect check (deferred to runtime)" {
+    // Effect-check is name-only; arity is a runtime concern. Locked test
+    // originally used `get(1, 2)` but builtins have no runtime impl in v0,
+    // so the runtime would fire `undefined_function` first, not `arity_mismatch`.
+    // Use a user-defined callee so the runtime layer actually exercises arity.
+    const source =
+        \\fn helper(a: i64) -> i64 {
+        \\    return a
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return helper(1, 2)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "wrong-arity user-fn call: clean effect check, arity_mismatch at runtime" {
+    const source =
+        \\fn helper(a: i64) -> i64 {
+        \\    return a
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return helper(1, 2)
+        \\}
+    ;
+    var lex_result = try squid.tokenize(testing.allocator, source);
+    defer lex_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), lex_result.errors.len);
+
+    var parse_result = try squid.parse(testing.allocator, source, lex_result.tokens);
+    defer parse_result.deinit();
+    try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+
+    var check_result = try squid.check(testing.allocator, &parse_result.module);
+    defer check_result.deinit();
+    try testing.expectEqual(@as(usize, 0), check_result.errors.len);
+
+    const run_result = try squid.run(testing.allocator, &parse_result.module);
+    switch (run_result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| try testing.expectEqual(squid.RuntimeErrorKind.arity_mismatch, e.kind),
+    }
+}
+
+test "callee with unknown_effect cascades only its known subset" {
+    const source =
+        \\fn helper() !nrt !net -> i64 {
+        \\    return 0
+        \\}
+        \\
+        \\fn caller() !net -> i64 {
+        \\    return helper()
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .unknown_effect = .{
+            .ref_slice = "!nrt",
+            .fn_name_slice = "helper",
+        } },
+    });
+}
+
+test "missing effect from a chain of calls only fires at the offending caller" {
+    const source =
+        \\fn writer() !io -> i64 {
+        \\    let _ = print(1)
+        \\    return 0
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return writer()
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "writer()",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "call inside if-else condition is checked" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if get(1) == 0 {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .net,
+            .call_slice = "get(1)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "call inside while body is checked" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let n = 0
+        \\    while n < 3 {
+        \\        let _ = print(n)
+        \\        n = n + 1
+        \\    }
+        \\    return n
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(n)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "nested call: outer error fires before inner" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let _ = print(get(1))
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(get(1))",
+            .fn_name_slice = "main",
+        } },
+        .{ .missing_effect = .{
+            .effect = .net,
+            .call_slice = "get(1)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "unknown callees are silently skipped (Phase 2 deferred unsoundness)" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let _ = mystery_function(1, 2)
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "signature errors emitted before body errors for the same decl" {
+    const source =
+        \\fn helper() !nrt !net !net -> i64 {
+        \\    let _ = print(1)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .unknown_effect = .{
+            .ref_slice = "!nrt",
+            .fn_name_slice = "helper",
+        } },
+        .{ .duplicate_effect = .{
+            .effect = .net,
+            .ref_slice = "!net",
+            .fn_name_slice = "helper",
+        } },
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(1)",
+            .fn_name_slice = "helper",
+        } },
+    });
+}
+
+test "errors across decls follow source order" {
+    const source =
+        \\fn first() -> i64 {
+        \\    let _ = print(1)
+        \\    return 0
+        \\}
+        \\
+        \\fn second() -> i64 {
+        \\    let _ = get(1)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(1)",
+            .fn_name_slice = "first",
+        } },
+        .{ .missing_effect = .{
+            .effect = .net,
+            .call_slice = "get(1)",
+            .fn_name_slice = "second",
+        } },
+    });
+}

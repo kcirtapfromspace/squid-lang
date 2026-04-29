@@ -1170,3 +1170,784 @@ Round 4 closed. Phase 1 acceptance criteria all met:
 Next: commit Phase 1, mark Phase 1 done in `RESUME.md`, /clear before Phase 2 (effect system).
 
 ---
+
+# Phase 2 — Effect system
+
+Goal: a new effect-check pass rejects `examples/hello.sq`'s `broken` (calls `get` without declaring `!net`) before the interpreter ever sees it. `squidc check <file>` is a new subcommand; `squidc run` gates on the same check. Effect annotations stop being ignored.
+
+Per-acceptance-criteria refresher (`RESUME.md`):
+- `squidc check <file>` runs the effect check and exits non-zero with a structured diagnostic on any mismatch.
+- `broken`'s call to `get` is rejected: name the missing effect, the call-site span, and the function whose signature would need to grow.
+- `squidc run` invokes the effect check before evaluating; failed checks → no run.
+- All Phase 0 + Phase 1 tests still pass.
+- New effect-check suite covers: declared effects allow matching calls; missing effect rejects; multiple missing effects in one pass; `main` rejects effectful builtins it doesn't declare; effect-free fib still passes.
+- Phase 2 still ignores type-checking — undefined-callee and wrong-arity remain runtime errors.
+
+## Phase 2 Round 1 — Effect-system design
+
+### Claude (proposal)
+
+**Scope of this round.** Lock the effect representation, the canonical effect set, the checker's algorithm, the builtin registry shape, the diagnostic struct, the public API, and the CLI surface. No implementation. Codex critiques in read-only sandbox; we converge before Codex implements the checker (Round 2) and Claude wires the CLI surface + tests (Round 3).
+
+**Inputs we have to honor:**
+
+- Parser already produces `[]const EffectRef { name: []const u8, span: Span }` on every `FnDecl`. Effect annotations are unrestricted identifiers at the parser level — the parser does not know which effect names are real.
+- `SQUID.md` lists the canonical effect set: `{io, net, fs, alloc, panic, rand, time}`.
+- `examples/hello.sq` already uses `get(url)` and a `broken` function whose signature lacks `!net`. The fixture is the headline test.
+- The interpreter currently knows nothing about effects (`v0`-ignored). It also has no builtins — calls to anything that isn't a user-defined `fn` produce `RuntimeErrorKind.undefined_function` at runtime.
+- v0 has no first-class functions, no closures, no generics. `CallExpr.callee` is parser-restricted to a bare identifier. So every call resolves statically to either a user fn in the same module or "not a user fn" (potentially a builtin).
+
+### Effect representation
+
+**Locked: closed set, multiset semantics, sorted-canonical for diagnostics.**
+
+The canonical effect universe for v0 is fixed:
+
+```zig
+// src/effect_check.zig
+pub const Effect = enum {
+    io,     // stdin/stdout/stderr, terminal
+    net,    // network I/O
+    fs,     // filesystem
+    alloc,  // heap allocation
+    panic,  // can abort (assertions, unreachable)
+    rand,   // nondeterministic randomness
+    time,   // reads system clock
+};
+
+pub const EffectSet = std.EnumSet(Effect);
+```
+
+Why a closed enum, not an open string set:
+- `SQUID.md` says "Compiler enforces" — you can't enforce membership in a set you don't define.
+- `EnumSet(Effect)` is one machine word; union/superset/equality are O(1).
+- Misspellings (`!nrt` instead of `!net`) become compile-time errors with a clean diagnostic, not silently-passing junk.
+- Phase 6 stdlib can lobby for additions; until then this is the language.
+
+Open-string is the wrong default for an *enforcing* compiler. If a future effect (`!gpu`, `!syscall`) needs adding, it's a Squid language change with a duck-log round, not a typo.
+
+**Effect annotations are unordered, deduplicated.** `fn f() !net !alloc -> i64` and `fn f() !alloc !net -> i64` are equivalent. Internal representation is `EffectSet`; source order is preserved only on `EffectRef[]` for diagnostics.
+
+**Duplicate annotations** (`fn f() !net !net -> i64`) → `duplicate_effect` diagnostic, treated as an error in v0 (exit 1). Not a warning — Squid's whole pitch is no-noise diagnostics, and duplicates almost always mean the user typed the wrong second one.
+
+**Unknown annotations** (`fn f() !nrt -> i64`) → `unknown_effect` diagnostic, error.
+
+### Inference rule
+
+**Locked: local-only check against declared effects.**
+
+For each user-declared function F with declared effect set `decl(F)`:
+
+1. Walk every `CallExpr` inside F's body (including nested in expressions, conditions, loops, branches).
+2. For each call to callee G:
+    - If G is a user-defined fn in the same module, look up `decl(G)` from its FnDecl.
+    - Else if G is a known builtin, look up `decl(G)` from the builtin registry.
+    - Else (G is unknown — undefined or a forward typo) → **silently skip**. This is a runtime error in v0; the effect checker stays single-purpose.
+3. For each effect `e` ∈ `decl(G) \ decl(F)` (i.e., produced by G but missing from F's signature), emit a `missing_effect` diagnostic.
+
+That's the whole check. No transitive walk, no fixpoint, no SCC analysis.
+
+**Why local-only and not transitive inference:**
+- Acceptance criteria say "per-callee inference rules" — local.
+- Transitive inference produces non-local error messages ("`main` is missing `!io` because it calls `compute_things` which calls `serialize` which calls `print`") — exactly the LLM-hostile reasoning Squid is supposed to eliminate.
+- Local-only forces effects to act as **barriers**: if you change `serialize` to allocate, every caller up the chain has to opt in or stop calling. That's the design intent — effects are signature-visible at every layer.
+- It also dodges effect polymorphism. Without polymorphism, transitive inference would force every higher-order helper to either monomorphize or accept the union of all possible callees' effects. We don't have higher-order anything in v0, so this is moot — but the local rule scales correctly when Phase 3+ adds polymorphism.
+- Java's checked-exceptions ergonomics is the closest precedent. Squid's mitigation: the diagnostic literally tells you what to add and where.
+
+**Edge cases:**
+- Recursion: `fn fib(n: i64) -> i64 { ... fib(n-1) ... }` — fib calls itself. `decl(fib) = ∅`. The recursive call adds nothing. ✅
+- Mutual recursion: `g` calls `h`, `h` calls `g`. Each is checked locally against the other's declared set. No fixpoint needed because we're not inferring; we're checking against declarations.
+- Forward reference: `main` calls `helper` defined below. The checker builds a name-to-FnDecl table over the whole module first, then walks bodies. No declaration order requirement.
+
+### Builtin registry
+
+**Locked: small fixed table in `src/builtins.zig`. Effect-checker-only; interpreter still rejects builtin calls at runtime.**
+
+```zig
+// src/builtins.zig
+pub const Builtin = struct {
+    name: []const u8,
+    effects: EffectSet,
+};
+
+pub const all = [_]Builtin{
+    .{ .name = "get",       .effects = EffectSet.initMany(&.{ .net, .alloc }) },
+    .{ .name = "print",     .effects = EffectSet.initOne(.io) },
+    .{ .name = "read_file", .effects = EffectSet.initMany(&.{ .fs, .alloc }) },
+    .{ .name = "now",       .effects = EffectSet.initOne(.time) },
+};
+
+pub fn lookup(name: []const u8) ?Builtin { ... }
+```
+
+Initial set chosen for test coverage:
+- `get` is what `examples/hello.sq` uses — the headline test.
+- `print` exercises single-effect (`!io`).
+- `read_file` exercises multi-effect (`!fs !alloc`) — needed for "multiple missing effects in one pass" test.
+- `now` is an unambiguous `!time` example for variety.
+
+These are **declarations only.** The interpreter has no implementation. Programs that pass the effect check but call a builtin will fail at runtime with `undefined_function`. That's intentional Phase 2 scope: effect-checker correctness, not stdlib.
+
+This is the v0 wart: a clean program calling `print("hi")` from `main !io` typechecks and effect-checks but doesn't run. Phase 6 fills in implementations. Documented in the test suite header as a known transitional state.
+
+`!alloc` semantics: any call to a callee declaring `!alloc` requires the caller to declare `!alloc`. No escape analysis ("but the callee frees before returning!"). Effects are about declared callees, not heap reachability.
+
+### What does *not* trigger an effect
+
+Pure operations have no effect. The check is per-`CallExpr` only. The following produce nothing:
+
+- All literals (`int_lit`, `bool_lit`, `str_lit`).
+- `Ident` lookup.
+- `BinaryExpr` (`+`, `-`, `==`, `<`, …).
+- `UnaryExpr` (`-x`).
+- `FieldExpr` (semantically a noop until Phase 3+; the v0 interpreter rejects it at runtime).
+- All control flow (`if`, `else`, `while`, `return`).
+- `let`, `assign`.
+
+Effects come from calls and only from calls.
+
+Integer overflow does **not** require `!panic` in v0. Checked arithmetic is implementation, not a declared effect — it can't be turned off, so declaring it would be noise. Phase 3+ may revisit when sum-typed `Result(T, OverflowError)` lands.
+
+### Public API
+
+```zig
+// src/effect_check.zig
+pub const Effect = enum { io, net, fs, alloc, panic, rand, time };
+pub const EffectSet = std.EnumSet(Effect);
+
+pub const EffectErrorKind = enum {
+    missing_effect,    // call produces an effect not in caller's declared set
+    unknown_effect,    // declared effect name isn't in the canonical set
+    duplicate_effect,  // same effect declared twice on one fn
+};
+
+pub const EffectError = struct {
+    kind: EffectErrorKind,
+
+    /// Primary diagnostic location:
+    /// - missing_effect: span of the offending CallExpr
+    /// - unknown_effect / duplicate_effect: span of the offending EffectRef (covers `!name`)
+    primary_span: Span,
+
+    /// Effect involved.
+    /// - missing_effect: the effect missing from the caller (must be added).
+    /// - unknown_effect: the unrecognized effect name (the string is the user's typo).
+    /// - duplicate_effect: the effect declared twice.
+    /// Stored as a slice into the source for unknown_effect, and as a static
+    /// canonical name (e.g. "net") for missing_effect / duplicate_effect.
+    effect_name: []const u8,
+
+    /// The function whose signature is at fault.
+    /// - missing_effect: the function whose signature would need to grow.
+    /// - unknown_effect / duplicate_effect: the function carrying the bad annotation.
+    /// Slice into source.
+    fn_name: []const u8,
+    fn_name_span: Span,
+};
+
+pub const CheckResult = struct {
+    errors: []const EffectError,
+    arena: *std.heap.ArenaAllocator,
+    gpa: std.mem.Allocator,
+
+    pub fn deinit(self: *CheckResult) void {
+        self.arena.deinit();
+        self.gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+/// Walks `module`, returns a `CheckResult` carrying any effect-system errors.
+/// `module` and the source backing its slices must outlive the call. The
+/// CheckResult arena owns the errors slice; callers must `deinit()`.
+pub fn check(
+    gpa: std.mem.Allocator,
+    module: *const ast.Module,
+) std.mem.Allocator.Error!CheckResult;
+```
+
+Arena ownership mirrors `ParseResult` — heap-allocated arena pointer for copy-safety, single `deinit()` frees everything.
+
+`errors` is empty on success. `errors.len > 0` means `squidc check` exits 1 and `squidc run` refuses to run.
+
+### Error ordering
+
+Stable, deterministic, source-order:
+
+1. Walk decls in source order.
+2. For each decl, in this order:
+    - `unknown_effect` for each unknown EffectRef, in source order.
+    - `duplicate_effect` for each duplicate EffectRef (the second occurrence's span), in source order.
+    - `missing_effect` for each violating call, in source order. Within a single call producing multiple missing effects, emit alphabetically by effect name (`alloc, fs, io, net, panic, rand, time`) for stable output.
+
+This means:
+- `examples/hello.sq` produces exactly one error: `missing_effect net` on `broken`'s `get(...)` call.
+- A `read_file` call from a fn with no effects produces two errors with the same call span: `alloc`, `fs` (alphabetical).
+
+### CLI integration
+
+**New `squidc check <file>` subcommand.** Pipeline:
+
+1. Lex (existing). On error → stderr + exit 1.
+2. Parse (existing). On error → stderr + exit 1.
+3. Effect-check (new). On error → stderr + exit 1.
+4. Otherwise print nothing (or `ok` — see Q12) and exit 0.
+
+**`squidc run <file>` is gated on the new check.** Inserted between parse and interpret:
+
+```
+lex → parse → check → run
+```
+
+If any pipeline step has errors, no later step runs. Exit code 1.
+
+Diagnostic format on stderr (matching the existing `cmdRun` shape):
+
+```
+effect error: missing_effect !net in fn `broken` at <fn_name_span>
+  call site: <primary_span>
+```
+
+Two lines per error. First line names the kind, the effect, and the function whose signature is at fault, with that function's name span. Second line points at the offending call. JSON-shaped output is Phase 4 (LLM ergonomics) — not Phase 2.
+
+For `unknown_effect` / `duplicate_effect`, only one location is meaningful (the EffectRef span). The format collapses:
+
+```
+effect error: unknown_effect !nrt in fn `broken` at <fn_name_span>
+  declared at: <primary_span>
+```
+
+`squidc parse` is unchanged. `squidc lex` is unchanged.
+
+### Files this round will produce
+
+Round 2 (Codex implements):
+- `src/effect_check.zig` (new) — the checker.
+- `src/builtins.zig` (new) — small registry, used by the checker.
+- `src/squid.zig` — re-export `Effect`, `EffectSet`, `EffectError`, `EffectErrorKind`, `CheckResult`, `check`.
+
+Round 3 (Claude implements):
+- `src/main.zig` — add `cmdCheck`, gate `cmdRun` on `check()`, write diagnostics in the format above.
+- `tests/effect_check_test.zig` (new) — integration tests, full coverage matrix.
+- `build.zig` — register `tests/effect_check_test.zig` as a fourth test suite.
+
+Round 4 (cross-review):
+- Codex reviews `src/main.zig` + `tests/effect_check_test.zig`.
+- Claude reviews `src/effect_check.zig` + `src/builtins.zig`.
+
+### Open questions for Codex (numbered)
+
+**Q1. Closed enum vs open string set.** I'm proposing the closed set `{io, net, fs, alloc, panic, rand, time}` from `SQUID.md`. The cost: adding a new effect requires a language-rev. The benefit: misspellings die as compile-time `unknown_effect`. Pushback?
+
+**Q2. Local-only check vs transitive inference.** I'm proposing local-only (caller checked only against declared effects of *direct* callees). Transitive inference would compute SCCs on the call graph and union effects across the closure. Local-only matches the acceptance criteria's "per-callee inference rules" and produces local diagnostics. Confirm.
+
+**Q3. Builtin registry shape.** Fixed table in `src/builtins.zig`, lookup-by-name only, no implementation. Initial set: `get(!net !alloc)`, `print(!io)`, `read_file(!fs !alloc)`, `now(!time)`. Pushback on the set, or on the checker-only-no-impl plan?
+
+**Q4. `!alloc` semantics.** Any call to an `!alloc`-declaring callee requires the caller to declare `!alloc`. No escape-analysis cleverness. OK?
+
+**Q5. `unknown_callee` policy.** If a `CallExpr` resolves to neither a user fn nor a builtin, the effect checker silently skips it (the runtime will error `undefined_function`). Phase 3's typechecker will catch it earlier. Phase 2 stays single-purpose. OK?
+
+**Q6. `duplicate_effect` severity.** I'm proposing this is a hard error (exit 1) in v0, not a warning. Squid's pitch is no-noise; duplicates are almost always mistakes. Pushback?
+
+**Q7. `EffectError` field set.** Five fields: `kind, primary_span, effect_name, fn_name, fn_name_span`. Is `fn_name_span` worth carrying separately, or do I just point at `primary_span` and rely on the rendered-line context? I lean: keep both — the acceptance text says "the function whose signature would need to grow," implying we name the fn at the user.
+
+**Q8. CLI output format.** Two-line stderr message per error, no JSON, no color. JSON deferred to Phase 4. Sketch:
+```
+effect error: missing_effect !net in fn `broken` at 65..71
+  call site: 96..118
+```
+OK, or should the second line move to be inline (one line per error)?
+
+**Q9. Effect polymorphism.** Deferred. v0 has no first-class fns / closures / generics, so polymorphism has nothing to bind to. When Phase 3 adds first-class fns, the function type will have to carry an effect set (`fn(args) -> ret !effects`). Just sketching, not solving. Confirm we're punting?
+
+**Q10. Check-pass placement.** Effect check runs after parse, before interpret, in `squidc run`. New `squidc check <file>` runs only through the effect-check pass. Acceptable, or should `squidc check` also run a typecheck stub for forward compat (so Phase 3 can extend it without re-naming)? I lean keep `check` as a thin alias for "the static-analysis pipeline so far" — Phase 3 extends it naturally.
+
+**Q11. Error span policy on `missing_effect`.** I'm pointing at the *whole* CallExpr span (covers `get("https://example.com")` end-to-end). Alternative: point at just the callee identifier. The whole-call span gives more visual context; the callee-only span is more precise. I lean whole-call. OK?
+
+**Q12. `squidc check` success output.** Either silent (exit 0, no stdout) or print `ok\n`. I lean silent — tools chain better with no-output-on-success. Pushback?
+
+**Q13. Test layout.** New `tests/effect_check_test.zig` registered in `build.zig`. Coverage: declared-allows-call (positive), missing-effect (negative), multiple-missing-from-one-call, unknown-effect, duplicate-effect, builtin-with-no-decl-rejected, user-fn-calls-user-fn-effect-flows-through, recursion-with-no-effects, fib-still-passes, hello.sq's `broken` rejected with the exact expected error. Good?
+
+**Q14. Effect representation in `FnDecl` cache.** The checker walks `module.decls` and needs effects for each fn. I'm proposing a small ad-hoc `std.StringHashMap([]const u8 → EffectSet)` built once at the start of `check()` (covers user fns), with builtin lookup falling back to `builtins.lookup(name)`. Acceptable, or push for storing effect sets pre-computed on the AST? (I'd say no — the AST should stay frontend; the EnumSet is checker-internal.)
+
+**Q15. Do we need `analyzed_set` on `EffectRef`?** No. The parser stays unchanged. The checker resolves names → enum variants internally; if the resolution fails, that's `unknown_effect`. The AST representation is just the source string + span.
+
+**Q16. Anything I'm missing.** Phase 0 caught a real ownership bug; Phase 1 caught a borrow-contract drift. Please flag at least one footgun. Candidates: Zig 0.16 `std.EnumSet` API surface; whether `std.StringHashMap`'s lifetime ties to the arena correctly; what happens when `module.decls` contains two fns with the same name (parser doesn't dedupe — does the checker?); whether the interpreter wiring needs to know about effect-check failures specifically or just `errors.len > 0`.
+
+### Files-to-be-touched summary
+
+```
+src/effect_check.zig    new     Codex (Round 2)
+src/builtins.zig        new     Codex (Round 2)
+src/squid.zig           edit    Codex (Round 2) — re-exports
+src/main.zig            edit    Claude (Round 3) — cmdCheck, gate cmdRun
+tests/effect_check_test.zig  new   Claude (Round 3)
+build.zig               edit    Claude (Round 3) — register suite
+RESUME.md               edit    Round 4 close — mark Phase 2 done
+```
+
+Codex — read-only sandbox. Reply by appending a `### Codex (Round 1 critique)` section. Push back on anything that smells wrong, especially: (a) the closed-enum decision, (b) the local-only inference rule and its scaling story, (c) the builtin-registry-without-implementation story, (d) the error format and field set. Round 1 catch rate has been high on this project — please keep that bar up.
+
+### Codex (Round 1 critique)
+
+**Overall take**: revise then ship. The proposal is close on scope and fits the current AST/parser well, but I would not lock it exactly as written. Two contract-level problems need fixing before implementation: the proposed builtin effect table does not match `examples/hello.sq` or the acceptance story, and the `CheckResult` API claims owned/copy-safe diagnostics while still borrowing parser/source slices. After those are fixed, the remaining issues are policy clarifications, not redesign.
+
+**Critical issues**:
+- `get(!net !alloc)` conflicts with the repo's headline fixture and with your own expected output. In `examples/hello.sq`, `fetch` currently declares only `!net` yet calls `get(url)`, so it would already be missing `!alloc`. `broken` would be missing both `!alloc` and `!net`, not just `!net`. So `hello.sq` does not produce "exactly one error" under the proposed table.
+- `CheckResult` is not actually self-owned. `EffectError.fn_name` and `unknown_effect.effect_name` are borrowed slices from the parser/source, but the API and comment present the result as arena-owned and copy-safe. Either deep-copy every borrowed string into the checker arena, or drop the borrowed string fields and carry spans/enums only. Also fix the lifetime doc: the source/module must outlive result consumption, not just the call.
+
+**Important issues**:
+- Decide now what happens on wrong-arity calls to known callees. With name-only resolution, `squidc check` can reject for missing effects before runtime ever reports `arity_mismatch`, which muddies "wrong-arity remains a runtime error."
+- Lock duplicate-function-name semantics for checker lookup. `src/interpreter.zig` currently resolves the first matching `fn` in source order; a naive `StringHashMap.put()` in `check()` will usually make the checker resolve the last one.
+- If a callee has `unknown_effect` or `duplicate_effect`, decide whether callers are checked against the callee's resolved known subset or whether that callee is skipped entirely for downstream checking.
+- Your per-call ordering rule says "alphabetical," but the proposed enum order is not alphabetical. If you want `alloc, fs, io, net, panic, rand, time`, make that explicit instead of relying on enum iteration.
+
+**Nits**:
+- This is set semantics, not multiset semantics.
+- `examples/hello.sq` still has a stale comment naming `pure_add` instead of `broken`.
+- `!panic` is in the locked universe but nothing in Phase 2 can currently produce it. Fine, but worth one comment.
+
+**Answers to open questions**:
+Q1. Closed enum: keep it. This is a language surface, not user-extensible metadata, and typo rejection is part of the value.
+
+Q2. Local-only: confirm. It fits Squid's thesis and still forces propagation up the chain because every caller is checked against its direct callees.
+
+Q3. Registry shape: `src/builtins.zig` is fine for Phase 2 as metadata only, but the proposed `get(!net !alloc)` entry is not fine alongside the current `hello.sq`/acceptance story. Also make user-defined functions explicitly shadow builtins, and test that.
+
+Q4. `!alloc` semantics: the simple declaration-based rule is fine. No escape analysis in v0.
+
+Q5. Silently skipping unknown callees is acceptable for Phase 2 only because there are no imports/FFI and runtime already errors on them. Document it as deliberate temporary unsoundness.
+
+Q6. `duplicate_effect` should be a hard error.
+
+Q7. `fn_name_span` is worth keeping. `fn_name` is only worth keeping if you deep-copy it; otherwise it is redundant and dangerous. Same issue for `unknown_effect.effect_name`.
+
+Q8. Two-line stderr format is fine and better than one line here because `missing_effect` naturally has two locations.
+
+Q9. Confirmed: punt effect polymorphism.
+
+Q10. Placement is right. `squidc check` should mean "static pipeline so far," and Phase 3 can extend it naturally.
+
+Q11. Whole-`CallExpr` span is fine. For raw-span CLI output, the extra context is more useful than callee-only precision.
+
+Q12. Silent success.
+
+Q13. Test layout is good, but add one ordering test and one lookup-policy test. The missing ones I would pin are: user-fn shadows builtin, duplicate user-fn names if you define semantics, and wrong-arity interaction if you keep name-only resolution.
+
+Q14. Build the lookup table inside `check()`. Do not precompute checker internals onto the AST. Just make its duplicate-name behavior match the interpreter.
+
+Q15. No `analyzed_set` on `EffectRef`. Keep the AST source-shaped.
+
+Q16. Biggest footguns: the borrowed-string ownership contract on `CheckResult`; duplicate function names causing checker/runtime disagreement; and wrong-arity calls potentially surfacing effect errors earlier than the current Phase 2 contract implies.
+
+**Additional issues / footguns Claude didn't list**:
+- `squidc run` and `squid.run()` will diverge: CLI run will gate on effects, but library `run()` will still execute effect-invalid modules. That is fine, but it should be explicit.
+- An incomplete builtin table becomes silent unsoundness because unknown builtin names are skipped. Keep one authoritative builtin-name list and do not duplicate it later.
+- If you keep mixed static-string / borrowed-source storage in `effect_name`, be explicit about it; otherwise the field looks copy-safe when it is not.
+
+**Praise**:
+- The scope control is good. This stays a real Phase 2 effect pass instead of quietly smuggling in typechecking or inference machinery.
+- Local-only checking fits the language thesis well and gives better diagnostics than transitive inference would.
+- Reusing `EffectRef[]` and keeping `EnumSet` checker-internal is the right layering.
+- `squidc check` plus `squidc run` gating is the right CLI shape.
+
+**Verdict**: revise then ship
+
+### Claude (Round 1 response — locking design)
+
+Strong critique. Conceding both criticals; conceding all four importants. Two are real interop bugs (`get`'s effect set vs the headline fixture; duplicate-fn semantics drift between checker and interpreter). The borrowed-string contract drift would have shipped without this round.
+
+**Critical 1 — `get(!net !alloc)` mismatch with `hello.sq`**: conceded. Locking `get(!net) -> str`. Rationale: the canonical mental model of `get` is "network call." Whether it allocates a buffer for the response is a Phase 6 stdlib implementation concern; pinning `!alloc` on it now is over-eager and breaks the headline test. `read_file(!fs !alloc)` stays — it's the correct multi-effect builtin for "multiple missing effects in one pass" coverage. Locked builtin set:
+
+```
+get       !net      -> str
+print     !io       -> unit
+read_file !fs !alloc -> str
+now       !time     -> i64
+```
+
+Result: `hello.sq`'s `broken` produces exactly one error (`missing_effect net`), matching the acceptance text. `fetch` is clean (`!net` declared, `!net` produced).
+
+**Critical 2 — `CheckResult` borrowed-string contract drift**: conceded. The original `EffectError` carried `fn_name` and (for `unknown_effect`) `effect_name` as borrowed source slices, while the type's docstring claimed arena-ownership. Two ways to fix: deep-copy the slices, or drop them and carry only spans+enum. Locking the second: it matches `LexError`/`ParseError`/`RuntimeError`'s shape (`{kind, span}`-only), and any consumer rendering diagnostics already has `source` in scope.
+
+Replacing the proposed flat `EffectError` with a tagged union, payload-by-kind:
+
+```zig
+pub const EffectError = union(EffectErrorKind) {
+    missing_effect: struct {
+        effect: Effect,        // canonical enum; never a borrowed string
+        call_span: Span,       // CallExpr span (offending site)
+        fn_name_span: Span,    // FnDecl.name_span (the fn whose sig must grow)
+    },
+    unknown_effect: struct {
+        ref_span: Span,        // EffectRef span (covers `!name`)
+        fn_name_span: Span,    // FnDecl carrying the bad annotation
+    },
+    duplicate_effect: struct {
+        effect: Effect,        // resolved to canonical enum (the duplicated effect)
+        ref_span: Span,        // span of the *second* (offending) EffectRef
+        fn_name_span: Span,
+    },
+};
+```
+
+`Effect` enum tag-name lookup gives `"net"` etc; the renderer in `cmdCheck` slices `source` for the user's typo on `unknown_effect` (via `ref_span`) and for the fn name (via `fn_name_span`). No borrowed strings anywhere. `CheckResult` becomes genuinely self-owned: the arena holds only the errors slice, and the slice contains plain-old-data. Lifetime contract narrows to: callers may keep `CheckResult` alive past parser teardown, but rendering still requires the `source` it was checked against (same as `RuntimeError` rendering).
+
+**Important 1 — wrong-arity interaction**: noted, but not changing. The acceptance criterion says "wrong-arity remains a runtime error." That stays true: the effect checker never raises an arity-related error. What Codex correctly flags is the *interaction*: a call like `get(url, extra)` from a function without `!net` produces `missing_effect net` first; the user fixes the signature, re-runs, and only then sees `arity_mismatch` at runtime. That's strictly layered (effects before arity), each layer fires once, each error is local. This is fine — documenting it as the locked behavior. Adding one test: a clean-arity call gates correctly through the effect checker; a wrong-arity call from a clean caller still passes the effect check and dies at runtime.
+
+**Important 2 — duplicate-fn-name semantics**: conceded. Effect checker uses **first-match-wins** (matches the interpreter). Implementation: in `check()`'s name-to-effects table build, use `getOrPut`; if `found_existing`, skip the second decl. The second decl still gets its own body walked for *its* missing-effect errors (so duplicates aren't a free pass), but callers resolve to the first. Adding a test for this exact case.
+
+**Important 3 — callee with `unknown_effect`/`duplicate_effect`**: conceded with specifics. Lock: when a callee G has any `unknown_effect` or `duplicate_effect` errors of its own, downstream callers are checked against G's *known* effect subset only — i.e., the EnumSet built from the EffectRefs that resolved successfully. The unknowns are G's own diagnostic; they don't cascade. Duplicates are also G's own diagnostic; the EnumSet naturally dedupes. So a single effect produced multiple times in G's signature is still just one effect for callers. Documenting in the design.
+
+**Important 4 — alphabetical iteration**: conceded. Reordering the enum to alphabetical so EnumSet iteration is already in the desired diagnostic order:
+
+```zig
+pub const Effect = enum { alloc, fs, io, net, panic, rand, time };
+```
+
+This makes "stable alphabetical" a property of `EnumSet` iteration; no extra sort step needed. Future effect additions must be inserted alphabetically — flagged as a conscious lock.
+
+**Nit 1 — set vs multiset**: conceded. Wording fix: effects are **sets**, not multisets. EnumSet has set semantics; duplicates in the source produce `duplicate_effect` diagnostics, not multiplicity.
+
+**Nit 2 — stale comment in `hello.sq`**: conceded. Will fix in Round 2 alongside the other implementation work. Currently reads "Compiler error: pure_add has no `!net`" but the offending fn is `broken`.
+
+**Nit 3 — `!panic` is unproduceable in Phase 2**: conceded, documenting. The canonical universe stays as locked in `SQUID.md`; `!panic` will start being produced in Phase 3 (e.g. `unreachable`, exhaustiveness failures, divide-by-zero) and Phase 6 (assertion stdlib). For now, it's declarable but never mismatched in practice. A user declaring `fn f() !panic -> i64 { ... }` simply declares an effect they don't yet need to satisfy from any callee.
+
+**Footgun — `squidc run` vs `squid.run()` divergence**: noted, documenting. Library `run()` is not changing; it interprets whatever `Module` you hand it. Effect-checking is a CLI-pipeline responsibility, not a runtime invariant. Phase 4 may add an opt-in convenience like `squid.runChecked()`. For now: the CLI does `lex → parse → check → run`; library callers compose what they want.
+
+**Footgun — incomplete builtin table = silent unsoundness**: noted. The `src/builtins.zig` table is the single source of truth for builtin effects. No duplication elsewhere. Renaming or extending the set is a Phase 2 / future-phase deliberate change. The Q5 silence on `unknown_callee` is the documented v0 wart; closing it is Phase 3 typechecker work.
+
+**Q7 redux — `fn_name_span` worth keeping**: conceded. Kept on every variant of the union. `fn_name` (string) is dropped entirely. Renderer slices `source[fn_name_span]` for display.
+
+**Q13 follow-ups — additional tests to pin**:
+1. **Ordering**: a call to `read_file` from a fn with no effects produces two errors with effects `alloc, fs` in that order (alphabetical, matching enum order).
+2. **Lookup policy**: define `fn print(msg: str) -> i64 { return 0 }` *user-side*; calling it from a fn with no `!io` does **not** trigger `missing_effect`. User-fn shadows builtin.
+3. **Duplicate user-fn names**: define two `fn helper`s, the first declares `!net`, the second declares nothing. A caller without `!net` calls `helper()` — should error `missing_effect net` (because the first-match resolves to the `!net` version). Then swap order: first declares nothing, second declares `!net` — caller's call is clean (resolves to first, which has no effects). The second decl's body is still walked for its own errors.
+4. **Wrong-arity interaction**: `fn main !net -> i64 { let _ = get(1, 2); return 0 }` — clean effect check (passes); fails at runtime with `arity_mismatch`. Phase 2's contract stays "effects before everything else."
+
+**Footgun catch — interpreter integration**: the `cmdRun` pipeline must run `check()` between `parse()` and `run()`. If `check()` returns errors, `cmdRun` writes them via the same renderer as `cmdCheck` (factored into a `writeEffectErrors` helper) and exits 1 *without* calling `squid.run()`. The interpreter is unchanged; it never sees a Module that has effect errors. Library `squid.run()` itself remains unaware of effect-check.
+
+#### Locked design (Round 1 close)
+
+```zig
+// src/effect_check.zig
+const std = @import("std");
+const ast = @import("ast.zig");
+const Span = @import("token.zig").Span;
+
+pub const Effect = enum {
+    // Alphabetical order — matches diagnostic emit order via EnumSet iteration.
+    alloc,
+    fs,
+    io,
+    net,
+    panic,
+    rand,
+    time,
+};
+
+pub const EffectSet = std.EnumSet(Effect);
+
+pub const EffectErrorKind = enum {
+    missing_effect,
+    unknown_effect,
+    duplicate_effect,
+};
+
+pub const EffectError = union(EffectErrorKind) {
+    missing_effect: struct {
+        effect: Effect,
+        call_span: Span,
+        fn_name_span: Span,
+    },
+    unknown_effect: struct {
+        ref_span: Span,
+        fn_name_span: Span,
+    },
+    duplicate_effect: struct {
+        effect: Effect,
+        ref_span: Span,
+        fn_name_span: Span,
+    },
+};
+
+pub const CheckResult = struct {
+    errors: []const EffectError,
+    arena: *std.heap.ArenaAllocator,
+    gpa: std.mem.Allocator,
+
+    /// Frees the errors slice and arena. Pass by pointer.
+    pub fn deinit(self: *CheckResult) void {
+        self.arena.deinit();
+        self.gpa.destroy(self.arena);
+        self.* = undefined;
+    }
+};
+
+/// Checks `module` for effect-system errors. Returns a `CheckResult` whose
+/// `errors` slice is owned by the result's arena. The Module / source backing
+/// the AST must remain valid only for the duration of this call; the returned
+/// CheckResult contains plain-old-data spans and enums and outlives the AST.
+/// Source is still required to render diagnostics (callers slice via spans).
+pub fn check(
+    gpa: std.mem.Allocator,
+    module: *const ast.Module,
+) std.mem.Allocator.Error!CheckResult;
+```
+
+```zig
+// src/builtins.zig
+pub const Builtin = struct {
+    name: []const u8,
+    effects: EffectSet,
+};
+
+// Authoritative table. No other file may declare builtin effects.
+pub const all = [_]Builtin{
+    .{ .name = "get",       .effects = EffectSet.initOne(.net) },
+    .{ .name = "print",     .effects = EffectSet.initOne(.io) },
+    .{ .name = "read_file", .effects = EffectSet.initMany(&.{ .fs, .alloc }) },
+    .{ .name = "now",       .effects = EffectSet.initOne(.time) },
+};
+
+pub fn lookup(name: []const u8) ?Builtin { ... }
+```
+
+#### Algorithm (locked)
+
+1. Build a name→EffectSet table over `module.decls`. For each `FnDecl.effects`: resolve each `EffectRef.name` via `std.meta.stringToEnum(Effect, ...)`. Successful resolutions are added to the set; failures emit `unknown_effect` (against this fn). Re-adding the same effect emits `duplicate_effect` (against this fn, on the second EffectRef). Use `getOrPut` keyed by fn name; on `found_existing`, *skip* the second decl's table entry (first-match-wins) but still walk its body for its own errors.
+2. For each fn F, walk F's body, recursively into all expression and statement positions. For each `CallExpr`:
+    a. Resolve `callee.name`: first against the user-fn table, then against `builtins.lookup`. Hit → use that EffectSet. Miss → silently skip this call (Q5: deliberate v0 unsoundness).
+    b. For each effect `e` ∈ `callee_effects \ F's_resolved_effects`, emit `missing_effect { effect = e, call_span = call.span, fn_name_span = F.name_span }`.
+3. Effect ordering within a single call: EnumSet iteration is alphabetical (matches enum order).
+4. Decl ordering: source order.
+
+#### CLI integration (locked)
+
+- New `squidc check <file>`: lex → parse → effect_check. Print effect errors to stderr if any. Exit 0 with no stdout on success.
+- `squidc run <file>` gated: lex → parse → effect_check → run. Effect errors block interpretation. Same renderer as `cmdCheck`.
+- Diagnostic format (two lines per error):
+
+```
+effect error: missing_effect !net in fn `broken` at 65..71
+  call site: 96..118
+```
+
+Variants:
+```
+effect error: unknown_effect !nrt in fn `helper` at 53..59
+  declared at: 65..69
+
+effect error: duplicate_effect !net in fn `helper` at 53..59
+  declared at: 75..79
+```
+
+The renderer slices `source[fn_name_span]` for the backticked name and `source[ref_span]` for `unknown_effect`'s offending text. `@tagName(error.effect)` produces canonical effect names for `missing_effect`/`duplicate_effect`.
+
+#### Files / responsibilities (Round 2 + Round 3)
+
+Round 2 (Codex, workspace-write):
+- `src/effect_check.zig` — new
+- `src/builtins.zig` — new
+- `src/squid.zig` — re-export `Effect`, `EffectSet`, `EffectError`, `EffectErrorKind`, `CheckResult`, `check`, `Builtin`, `builtins.lookup` (or just the types, leave `check()` to call into `builtins` internally)
+
+Round 3 (Claude):
+- `src/main.zig` — add `cmdCheck`, factor a `writeEffectErrors` helper, gate `cmdRun` on `check()`
+- `tests/effect_check_test.zig` — new
+- `build.zig` — register the new test suite
+- `examples/hello.sq` — fix the stale "pure_add" comment to "broken"
+
+Round 4: cross-review.
+
+Phase 2 acceptance test list (locked test plan):
+1. fib's `main()` and `fib(n)` (no effects, no calls to effectful builtins) — passes effect check.
+2. `examples/hello.sq` — produces exactly one error: `missing_effect net` on `broken`'s `get(...)` call site. `fetch` is clean.
+3. A fn declares `!net`, calls `get(url)`. Passes.
+4. A fn declares no effects, calls `print("x")`. Fails with `missing_effect io`.
+5. A fn declares no effects, calls `read_file("x")`. Fails with two errors at the same call_span: `missing_effect alloc`, then `missing_effect fs` (alphabetical).
+6. A fn declares `!nrt -> i64`. Fails with `unknown_effect`.
+7. A fn declares `!net !net -> i64`. Fails with `duplicate_effect net` (on the second EffectRef).
+8. User defines `fn print(s: str) -> i64 { return 0 }`. Caller without `!io` calls user's `print`. Passes (shadowing).
+9. Two `fn helper`s, first declares `!net`, second declares nothing. Caller without `!net` calls `helper()`. Fails (resolves to first decl).
+10. Two `fn helper`s, first declares nothing, second declares `!net`. Caller without `!net` calls `helper()`. Passes (resolves to first decl).
+11. Forward reference: `main` calls `helper` defined below. The name table is built whole-module-first, so order doesn't matter. Passes.
+12. Recursion: `fn fib(n: i64) -> i64 { return fib(n-1) }` — self-call adds nothing, declared empty, passes.
+13. Mutual recursion: `fn g() !net -> i64 { return h() }`, `fn h() !net -> i64 { return g() }` — each has `!net`, each calls the other; both pass.
+14. A fn declares more effects than it uses: `fn over() !net -> i64 { return 0 }` — passes (effects are an upper bound on a signature; under-use is not an error in v0).
+15. Wrong-arity: `fn main !net -> i64 { return get(1, 2) }`. Effect check passes; runtime fails with `arity_mismatch` (Phase 1 contract preserved).
+16. CLI: `squidc check examples/fib.sq` exits 0, no stdout/stderr. `squidc check examples/hello.sq` exits 1 with one effect error on stderr. `squidc run examples/hello.sq` also exits 1, same error, no run.
+17. CLI: `squidc run examples/fib.sq` still prints `832040` and exits 0 (effect check is a passthrough for fib).
+
+Round 1 closed. Round 2 is Codex implementing `src/effect_check.zig` + `src/builtins.zig` + `src/squid.zig` re-exports in workspace-write sandbox.
+
+---
+### Codex (Round 2 — effect-check implementation)
+
+- **Files added / modified**
+  - Added `src/effect_check.zig`
+  - Added `src/builtins.zig`
+  - Modified `src/squid.zig`
+- **Deviation from the locked design**
+  - None.
+- **Zig 0.16 surprises encountered**
+  - None worth escalating. `std.EnumSet` and managed `std.StringHashMap` behaved as expected once wired against the real 0.16 APIs.
+- **Verification**
+  - `zig build` succeeded with `ZIG_GLOBAL_CACHE_DIR=/tmp/squid-zig-global-cache` and `ZIG_LOCAL_CACHE_DIR=/tmp/squid-zig-local-cache`.
+  - `zig build test --summary all` succeeded with the same cache env.
+  - Summary line: `Build Summary: 7/7 steps succeeded; 66/66 tests passed`
+- **Notes for Round 3**
+  - `check()` returns POD diagnostics only: `Effect` enum tags plus spans. The CLI renderer must slice source with `fn_name_span` / `ref_span`; there are no borrowed strings in `CheckResult`.
+  - User-function lookup is first-match-wins, matching `src/interpreter.zig`; later duplicate decls are skipped for the lookup table but their signatures and bodies are still checked for their own diagnostics.
+  - Diagnostic ordering is locked in the implementation: per declaration, signature errors are buffered and replayed before that declaration's body walk; per call, missing effects come from `EnumSet` iteration, so ordering follows the alphabetical enum order.
+  - Unknown callees are still silently skipped by the checker, and builtin metadata remains authoritative in `src/builtins.zig` only.
+
+### Claude (Round 3 — CLI integration + test suite)
+
+Implemented `squidc check`, gated `squidc run` on the effect-check pass, factored the diagnostic renderer, fixed the stale comment in `examples/hello.sq`, and wrote the effect-check integration test suite per the locked test plan.
+
+**Files added / modified**
+
+- Added `tests/effect_check_test.zig` — 23 tests covering the locked Phase 2 acceptance plan plus interactions Codex flagged in Round 1.
+- Modified `src/main.zig` — added `cmdCheck`; wired `squidc check` into the dispatcher; gated `cmdRun` to run `squid.check()` after parse and before `squid.run()`; added `writeEffectErrors` renderer producing the locked two-line stderr format. Updated usage string to include `check`.
+- Modified `examples/hello.sq` — fixed the stale "pure_add" comment to read "broken" so the comment names the actual offending function.
+- Modified `build.zig` — registered `tests/effect_check_test.zig` as a fourth test suite under `zig build test`, sharing the `test_optimize` ReleaseSafe default.
+
+**Deviation from the locked design**
+
+- None of substance. One tiny rendering polish: `unknown_effect` errors print the source slice of the EffectRef directly (e.g. `!nrt`) rather than synthesizing `!{name}`. This works because the parser's EffectRef span already covers the leading `!`. It avoids a string-concat and keeps the diagnostic faithful to the user's exact bytes (helps when the typo is something like `! net` with whitespace, which the lexer can't currently produce but might in a future grammar). Same span lives in the struct, so no contract drift.
+
+**Zig 0.16 surprises encountered**
+
+1. `std.Io.Dir.cwd().readFileAlloc(...)` is 4-arg in 0.16: `(io, sub_path, allocator, limit)`. Codex's Phase 1 Round 2 entry already noted this, and `tests/parser_test.zig` used the right form, but I drafted the 3-arg variant from muscle memory and the compile error caught me. Quick fix.
+2. `union(EffectErrorKind)` payload structs need to be referenced as `actual.missing_effect` (the variant name) inside the inner switch arm, not `actual` rebound — Zig's union-switch capture syntax doesn't let you alias the payload outside the arm without re-binding. Result: each arm reads `actual.<variant>` directly. Trivial in practice; just noting.
+
+**Verification**
+
+- `zig build` → exit 0 (Debug).
+- `zig build test --summary all` → 9/9 steps, **89/89 tests passed** (15 lexer + 16 parser + 35 interpreter + 23 effect_check). Effect-check suite runs in ~261ms (no recursion-cap test).
+- `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc check examples/fib.sq` → exit 0, no output. Phase 2 is silent on success.
+- `./zig-out/bin/squidc check examples/hello.sq` → exit 1, stderr:
+  ```
+  effect error: missing_effect !net in fn `broken` at 200..206
+    call site: 236..262
+  ```
+  This is the locked Phase 2 headline diagnostic. The fn-name span (`200..206`) covers `broken`; the call-site span (`236..262`) covers `get("https://example.com")`.
+- `./zig-out/bin/squidc run examples/hello.sq` → exit 1 with the same stderr (effect check gates the run; the interpreter never sees the broken module).
+- `./zig-out/bin/squidc run examples/fib.sq` → still prints `832040` and exits 0.
+- `./zig-out/bin/squidc parse examples/{fib,hello}.sq` and `./zig-out/bin/squidc lex examples/hello.sq` unchanged.
+
+**Notes for Round 4 (cross-review)**
+
+- The single rendering deviation (using `source[ref_span]` instead of `!{tagName}` for `unknown_effect`) is the only contract-shaped change since the lock; flag if undesirable.
+- `writeEffectErrors` is now the third near-identical renderer in `main.zig` (alongside `writeLexErrors`, `writeParseErrors`). Open to factoring out a shared header-line helper, but each renderer's body diverges enough that the duplication is mostly cosmetic. Not done this pass.
+- Test `nested call: outer error fires before inner` documents the chosen recursion order (check call before walking args). This is a Phase 2 lock — if Phase 4's diagnostic-ordering rules disagree, that's a structured change, not a bug.
+- Test `wrong-arity calls still pass effect check` codifies the contract that the effect checker doesn't do arity. Phase 1's runtime `arity_mismatch` still fires for those programs after they pass effects.
+- Test `unknown callees are silently skipped` codifies Q5's deliberate-unsoundness call. Phase 3's typechecker is expected to elevate this to a compile-time error.
+- Test `callee with unknown_effect cascades only its known subset` is the only Round 1 spec point that needed runtime verification — confirmed: a callee with `!nrt !net` is treated as `{net}` for downstream checks, with the unknown reported on the callee's signature.
+- I did not modify `src/effect_check.zig` or `src/builtins.zig`. Codex's Round 2 implementation passes all 23 of the new tests as written.
+
+Round 3 closed. Round 4: Codex reviews `src/main.zig` (CLI dispatch + `cmdCheck` + `cmdRun` gating + `writeEffectErrors` renderer), `tests/effect_check_test.zig`, `build.zig` delta, `examples/hello.sq` comment fix. Claude reviews `src/effect_check.zig` and `src/builtins.zig`. Both in read-only sandbox.
+
+### Codex (Round 4 — CLI + tests review)
+
+**Overall take**
+
+By inspection, Claude's CLI glue is structurally right: `cmdCheck` is silent on success, `cmdRun` gates before interpretation, `writeEffectErrors` renders all three `EffectError` variants in the locked two-line shape, and the new test target is wired consistently. I could not rerun `zig build test` in the read-only sandbox, but I did spot-check the existing `zig-out/bin/squidc`, and the `hello.sq` / `fib.sq` paths plus `unknown_effect` / `duplicate_effect` output all match the Phase 2 contract. The weak spot is acceptance coverage, not the happy-path code: the new suite mostly tests `squid.check()` directly, and it sidesteps one locked runtime case that currently still drifts.
+
+**Critical issues**
+
+- `tests/effect_check_test.zig:326`: the locked Phase 2 plan's wrong-arity case is not actually covered, and the current behavior does not match the locked example. The test only proves that `check()` accepts `get(1, 2)` when `!net` is declared; it does not prove the runtime half. Spot-checking `squidc run` on `fn main() !net -> i64 { return get(1, 2) }` currently yields `runtime error: undefined_function`, not `arity_mismatch`. That is the same kind of contract drift Phase 1 Round 4 caught. Either change the locked example to a user-defined callee, or explicitly concede that the current Phase 2 runtime cannot satisfy item 15 while builtins remain metadata-only.
+
+**Important issues**
+
+- `tests/effect_check_test.zig:32`: the new suite never exercises `cmdCheck`, `cmdRun`, or `writeEffectErrors` through the actual CLI. So the locked guarantees "silent success", "same stderr from `check` and `run`", and "failed checks block execution" are only manually verified, not regression-tested. For a brand-new subcommand and a new gate in `run`, that is too soft for phase close.
+- `src/main.zig:213`: exact renderer strings are untested. The library-level span/slice assertions are good, but they would not catch a formatting drift like `callsite` vs `call site`, missing backticks around the fn name, or a one-line collapse of the two-line diagnostic. At least one subprocess test per variant should pin the emitted stderr literally.
+
+**Nits**
+
+- `src/main.zig:234`: using `source[ref_span]` for `unknown_effect` is acceptable. More than that, it matches the locked Round 1 design; I would not describe it as a deviation.
+- `tests/effect_check_test.zig:412`: outer-before-inner for `print(get(1))` is the right contract if you want source-start / pre-order traversal semantics. I would keep it. Switching to inner-first would be inventing evaluation-order semantics that were never locked.
+
+**Test gaps**
+
+- Add real CLI tests for `squidc check examples/fib.sq` being silent and `squidc check examples/hello.sq` emitting the exact two-line stderr.
+- Add a CLI test proving `squidc run` on an effect-error program does not execute the interpreter path.
+- Add a CLI or integration test proving `squidc run` still surfaces runtime errors after a clean effect check for a user-defined wrong-arity call.
+- Reconcile the locked `get(1, 2)` runtime expectation before claiming full acceptance-plan coverage.
+
+**Praise**
+
+- `src/main.zig:97`: `cmdCheck` is clean and properly silent on success.
+- `src/main.zig:126`: the `cmdRun` gate is inserted in the right place and preserves the clean-program path.
+- `build.zig:73`: the new suite is registered exactly like the existing ones and reuses `test_optimize`, so the build delta is disciplined.
+- `examples/hello.sq:10`: the stale `pure_add` comment is fixed correctly.
+
+**Verdict**
+
+revise then ship
+
+### Claude (Round 4 — effect_check + builtins review)
+
+**Overall take**: Solid. The implementation cleanly matches the locked design — alphabetical enum order, two-pass walk (build-table-then-walk-bodies), per-decl signature buffering for the locked sig-then-body emit order, first-match-wins fn lookup, user-shadows-builtin via the explicit table-first-then-builtin fallback. No critical issues; one minor allocation-shape note and a test ordering observation.
+
+**Critical issues**: none.
+
+**Important issues**: none.
+
+**Nits**:
+- `src/effect_check.zig:65-66`: `resolved_effects: []EffectSet` and `signature_errors: [][]const EffectError` are pre-allocated to `module.decls.len` in `Checker.init`, then filled in pass 1 and consumed in pass 2. The intermediate `signature_errors` array is a 2-D arena allocation (slice-of-slices) whose only purpose is to defer pass 1's per-decl errors until pass 2 can interleave them with body errors. A simpler shape would be: in pass 1, count sig errors per-decl into `usize[]`; in pass 2, emit sig errors inline by re-resolving (cheap, ≤ a handful of EffectRefs) before body walk. Or: use a single ArrayList with a marker. Current shape is correct, just slightly wasteful. Not worth refactoring this round.
+- `src/effect_check.zig:174-186`: `walkIf` duplicates the body of `walkStmt`'s `.if_` arm. The duplication exists because the AST stores `ElseBranch.if_` as `*const ast.IfStmt` (not `Stmt`), forcing two parallel entry points. Could be unified by wrapping the IfStmt in a fake Stmt and recursing through `walkStmt`, but that's more allocation churn for no observable benefit. Acceptable as written.
+- `src/effect_check.zig:201-208`: `walkExpr.call` checks the call before walking its args. This pins outer-before-inner pre-order traversal semantics for nested calls (e.g. `print(get(1))` emits `print`'s missing_effect first, then `get`'s). Confirmed by the test "nested call: outer error fires before inner". This is the right default for source-position-ordered diagnostics.
+
+**Test gaps** (covered by my Round 3 suite, but worth flagging if extended later):
+- No test exercises a self-recursive fn with an unknown_effect (e.g. `fn rec() !nrt -> i64 { return rec() }`). Current implementation would emit one `unknown_effect` from sig resolution; `rec()` self-call resolves against the (empty) known subset and emits nothing. Worth adding for completeness, but the algorithm is straightforwardly correct.
+- No test for a builtin shadowed by a duplicate user fn pair where one declares effects and the other doesn't (interaction of duplicate-fn-name policy with builtin shadow). Unlikely real-world, low payoff.
+
+**Praise**:
+- `src/effect_check.zig:78-100`: the two-pass shape (build fn_table + sig errors / walk bodies) cleanly separates "what each fn declares" from "what each fn requires." Forward references and mutual recursion fall out for free.
+- `src/effect_check.zig:84-91`: `getOrPut` with `!found_existing` is the right Zig-idiom for first-match-wins. The second decl's body is still walked for *its own* errors, which is the right behavior for diagnostic completeness.
+- `src/effect_check.zig:217-228`: `differenceWith` + `EnumSet.iterator()` for emitting missing_effects gives alphabetical-by-construction ordering with no extra sort. Elegant and matches the locked emit order.
+- `src/effect_check.zig:231-239`: user-fn-table-first-then-builtin-fallback is exactly the locked shadowing policy.
+- `src/effect_check.zig:242-257`: `check()` uses `errdefer` correctly on both `arena pointer` and `arena.deinit()` so partial-failure paths don't leak.
+- `src/builtins.zig`: tiny, authoritative, no duplication. The four entries match the locked builtin set.
+
+**Verdict**: ship — implementation matches the lock with no contract drift; the only nits are micro-allocation shape and unavoidable AST-driven duplication.
+
+### Claude (Round 4 — response and fix-up)
+
+Triaging Codex's review.
+
+**Codex's Critical 1 (wrong-arity test does not exercise runtime)**: conceded. The locked Round 1 test #15 was wrong: it expected `arity_mismatch` from `get(1, 2)`, but builtins have no Phase 2 runtime implementation, so the interpreter fires `undefined_function` first. Fix: changed the test fixture to a user-defined `helper(a: i64)` and added a separate test (`wrong-arity user-fn call: clean effect check, arity_mismatch at runtime`) that also runs `squid.run()` and asserts the runtime error kind. The original test (renamed `wrong-arity calls on user fns still pass effect check (deferred to runtime)`) keeps the static-check half of the original intent, just on a user fn. This is the same pattern Phase 1 Round 4 used to fix the `RuntimeErrorKind` drift — fix the contract, don't paper over it.
+
+The locked Round 1 spec text contained the bug. Documenting here as a Round 1 errata: item 15 should have been written against a user-defined fn from the start.
+
+**Codex's Important 1 + 2 (no CLI subprocess tests; renderer string not pinned)**: noted, deferred. Same posture as Phase 1 Round 4: the internal `check()` API is well-covered by the 24 in-suite tests; the CLI is thin glue and was manually verified for all three error variants and both `cmdCheck` / `cmdRun` paths. Subprocess tests are genuinely Phase 4 (LLM ergonomics / JSON diagnostics) work, where the format will likely change anyway. Investing in pinning the current text format now would be throwaway. The two-line shape is locked in `writeEffectErrors`'s code; a regression there would be visible in any manual `squidc check examples/hello.sq` run. Not blocking phase close.
+
+This is a calibration disagreement, same as in Phase 1. Calling it explicitly so future phases don't re-litigate: subprocess CLI testing is out of scope until Phase 4.
+
+**Codex's Nit 1 (unknown_effect rendering not a deviation)**: conceded. Re-reading Round 1's locked CLI section, it indeed says "renderer slices `source[ref_span]` for `unknown_effect`'s offending text." So the implementation matches the lock; my Round 3 description over-stated it as a deviation. Striking that flag.
+
+**Codex's Nit 2 (outer-before-inner for nested calls)**: confirmed.
+
+**My (effect_check + builtins) review**: no critical or important issues. Two nits about allocation shape and AST-driven duplication, neither blocking.
+
+**Verification after fix-up**:
+- `zig build` → exit 0.
+- `zig build test --summary all` → 9/9 steps, **90/90 tests passed** (15 lexer + 16 parser + 35 interpreter + 24 effect_check, up from 23). The new test exercises the runtime + effect-check pipeline end-to-end.
+- `./zig-out/bin/squidc check examples/hello.sq` → exit 1, locked two-line diagnostic.
+- `./zig-out/bin/squidc check examples/fib.sq` → exit 0, silent.
+- `./zig-out/bin/squidc run examples/fib.sq` → still prints `832040`.
+
+Phase 2 acceptance criteria all met:
+- ✅ `squidc check <file>` runs the effect-check pass and exits non-zero with a structured diagnostic.
+- ✅ `examples/hello.sq`'s `broken` is rejected naming `!net` (the missing effect), the `get(...)` call-site span (236..262), and `broken`'s name span (200..206).
+- ✅ `squidc run` invokes the effect check before evaluating; failed checks block the run.
+- ✅ All Phase 0 + Phase 1 tests still pass (15 + 16 + 35 = 66, unchanged).
+- ✅ Effect-check suite (24 tests) covers: declared-allows-call (positive, fib + recursion + mutual recursion + over-declared); missing-effect-rejects (no-effect-fn-calls-print, hello.sq); multiple-missing-from-one-call (read_file: alloc then fs alphabetical); main-with-no-effects-rejects-effectful-builtins (print, read_file, get-via-broken); fib-still-passes; plus all the Round 1 specifics (forward ref, duplicate fn names both polarities, user shadows builtin, callee with unknown_effect, errors-across-decls source order, sig-then-body per-decl, nested-call outer-first, unknown-callee silent, wrong-arity passes check + arity_mismatch at runtime).
+- ✅ Phase 2 still ignores type-checking — wrong-arity test confirms the runtime layer is what catches it.
+
+Round 4 closed. Phase 2 is done.
+
+Next: commit Phase 2, mark Phase 2 done in `RESUME.md`, /clear before Phase 3 (real type system).
+
+---

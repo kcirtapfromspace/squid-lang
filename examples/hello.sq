@@ -7,7 +7,7 @@ fn pure_add(a: i64, b: i64) -> i64 {
     return a + b
 }
 
-// Compiler error: pure_add has no `!net` in its signature
+// Compiler error: broken has no `!net` in its signature
 fn broken(a: i64) -> i64 {
     let _ = get("https://example.com")
     return a

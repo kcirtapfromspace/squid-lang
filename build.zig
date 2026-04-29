@@ -70,8 +70,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_interpreter_tests = b.addRunArtifact(interpreter_tests);
 
+    const effect_check_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/effect_check_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+            },
+        }),
+    });
+    const run_effect_check_tests = b.addRunArtifact(effect_check_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_interpreter_tests.step);
+    test_step.dependOn(&run_effect_check_tests.step);
 }

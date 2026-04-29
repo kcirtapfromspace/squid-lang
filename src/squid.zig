@@ -2,6 +2,8 @@ const token_mod = @import("token.zig");
 const lexer_mod = @import("lexer.zig");
 const ast_mod = @import("ast.zig");
 const parser_mod = @import("parser.zig");
+const builtins_mod = @import("builtins.zig");
+const effect_check_mod = @import("effect_check.zig");
 const interpreter_mod = @import("interpreter.zig");
 
 pub const Token = token_mod.Token;
@@ -43,6 +45,16 @@ pub const ParseError = parser_mod.ParseError;
 pub const ParseErrorKind = parser_mod.ParseErrorKind;
 pub const ParseResult = parser_mod.ParseResult;
 pub const parse = parser_mod.parse;
+
+pub const Effect = effect_check_mod.Effect;
+pub const EffectSet = effect_check_mod.EffectSet;
+pub const EffectErrorKind = effect_check_mod.EffectErrorKind;
+pub const EffectError = effect_check_mod.EffectError;
+pub const CheckResult = effect_check_mod.CheckResult;
+pub const check = effect_check_mod.check;
+
+pub const Builtin = builtins_mod.Builtin;
+pub const lookup = builtins_mod.lookup;
 
 pub const RuntimeError = interpreter_mod.RuntimeError;
 pub const RuntimeErrorKind = interpreter_mod.RuntimeErrorKind;

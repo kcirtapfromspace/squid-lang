@@ -22,6 +22,11 @@ pub fn main(init: std.process.Init) !void {
         try cmdParse(io, init.gpa, args[2]);
         return;
     }
+    if (std.mem.eql(u8, cmd, "check")) {
+        if (args.len < 3) usageAndExit();
+        try cmdCheck(io, init.gpa, args[2]);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "run")) {
         if (args.len < 3) usageAndExit();
         try cmdRun(io, init.gpa, args[2]);
@@ -31,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usageAndExit() noreturn {
-    std.log.err("usage: squidc <lex|parse|run> <file.sq>", .{});
+    std.log.err("usage: squidc <lex|parse|check|run> <file.sq>", .{});
     std.process.exit(2);
 }
 
@@ -89,6 +94,35 @@ fn cmdParse(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     try stdout.flush();
 }
 
+fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
+    const source = readSource(io, gpa, path);
+    defer gpa.free(source);
+
+    var lex_result = try squid.tokenize(gpa, source);
+    defer lex_result.deinit(gpa);
+
+    if (lex_result.errors.len > 0) {
+        try writeLexErrors(io, lex_result.errors);
+        std.process.exit(1);
+    }
+
+    var parse_result = try squid.parse(gpa, source, lex_result.tokens);
+    defer parse_result.deinit();
+
+    if (parse_result.errors.len > 0) {
+        try writeParseErrors(io, parse_result.errors);
+        std.process.exit(1);
+    }
+
+    var check_result = try squid.check(gpa, &parse_result.module);
+    defer check_result.deinit();
+
+    if (check_result.errors.len > 0) {
+        try writeEffectErrors(io, source, check_result.errors);
+        std.process.exit(1);
+    }
+}
+
 fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     const source = readSource(io, gpa, path);
     defer gpa.free(source);
@@ -106,6 +140,14 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
 
     if (parse_result.errors.len > 0) {
         try writeParseErrors(io, parse_result.errors);
+        std.process.exit(1);
+    }
+
+    var check_result = try squid.check(gpa, &parse_result.module);
+    defer check_result.deinit();
+
+    if (check_result.errors.len > 0) {
+        try writeEffectErrors(io, source, check_result.errors);
         std.process.exit(1);
     }
 
@@ -164,6 +206,61 @@ fn writeParseErrors(io: Io, errors: []const squid.ParseError) anyerror!void {
             e.span.start,
             e.span.end,
         });
+    }
+    try stderr.flush();
+}
+
+fn writeEffectErrors(io: Io, source: []const u8, errors: []const squid.EffectError) anyerror!void {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    for (errors) |e| {
+        switch (e) {
+            .missing_effect => |m| {
+                const fn_name = source[m.fn_name_span.start..m.fn_name_span.end];
+                try stderr.print(
+                    "effect error: missing_effect !{s} in fn `{s}` at {d}..{d}\n  call site: {d}..{d}\n",
+                    .{
+                        @tagName(m.effect),
+                        fn_name,
+                        m.fn_name_span.start,
+                        m.fn_name_span.end,
+                        m.call_span.start,
+                        m.call_span.end,
+                    },
+                );
+            },
+            .unknown_effect => |u| {
+                const fn_name = source[u.fn_name_span.start..u.fn_name_span.end];
+                const ref = source[u.ref_span.start..u.ref_span.end];
+                try stderr.print(
+                    "effect error: unknown_effect {s} in fn `{s}` at {d}..{d}\n  declared at: {d}..{d}\n",
+                    .{
+                        ref,
+                        fn_name,
+                        u.fn_name_span.start,
+                        u.fn_name_span.end,
+                        u.ref_span.start,
+                        u.ref_span.end,
+                    },
+                );
+            },
+            .duplicate_effect => |d| {
+                const fn_name = source[d.fn_name_span.start..d.fn_name_span.end];
+                try stderr.print(
+                    "effect error: duplicate_effect !{s} in fn `{s}` at {d}..{d}\n  declared at: {d}..{d}\n",
+                    .{
+                        @tagName(d.effect),
+                        fn_name,
+                        d.fn_name_span.start,
+                        d.fn_name_span.end,
+                        d.ref_span.start,
+                        d.ref_span.end,
+                    },
+                );
+            },
+        }
     }
     try stderr.flush();
 }

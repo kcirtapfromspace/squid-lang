@@ -15,8 +15,8 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 |-------|------|--------|-----------|
 | 0 | Scaffold + lexer | done | commits up to Round 4 |
 | 1 | Parser + tree-walking interpreter (`fib(30)` works) | done | Phase 1 commit |
-| 2 | Effect system | next | — |
-| 3 | Real type system | pending | — |
+| 2 | Effect system | done | Phase 2 commit |
+| 3 | Real type system | next | — |
 | 4 | LLM ergonomics (contracts, JSON diagnostics, formatter) | pending | — |
 | 5 | LLVM backend | pending | — |
 | 6 | Stdlib + benchmarks | pending | — |
@@ -57,34 +57,39 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 2 kickoff
+## Phase 3 kickoff
 
-When the next session starts, the very first round is **Phase 2 Round 1: design**. Append a `# Phase 2` header to the duck log and:
+When the next session starts, the very first round is **Phase 3 Round 1: design**. Append a `# Phase 3` header to the duck log and:
 
-1. **Claude drafts** the effect-system design: how effects are declared, how the compiler tracks them, the per-callee inference rules, and the diagnostic shape when a function calls something with an effect not in its own signature. Open questions to flag: are effects sets or rows? Is `!alloc` always required for any heap allocation, including by stdlib? What does effect polymorphism look like (deferred SQUID open-question, but at least sketch)? How do builtins get effect annotations?
+1. **Claude drafts** the type-system design: HM-ish inference vs explicit annotations, how sum types and pattern matching are spelled, exhaustiveness rules, type-error diagnostic shape, how the existing `Expr.field` / `Expr.str_lit` pseudo-supports get retired, and the decision on Phase 1's deferred open-questions (`field_access_unsupported`, `string_unsupported`). Open questions to flag: monomorphization vs none for v0 (SQUID.md open question 1); how does the type checker plumb through builtins; how does `Result(T, E)` show up syntactically; what does the typechecker do at the boundary with the existing effect checker (a unified `check` pass, or a sequenced one)?
 2. **Codex critiques** in read-only sandbox.
 3. **Converge** on the locked design.
-4. **Codex implements** the effect checker (a new pass over the AST after parse, before run). Workspace-write sandbox, Round 2 entry to duck log.
-5. **Claude implements** the diagnostic surface in `squidc check <file>` plus integration into `squidc run` (refuse to run if effects aren't satisfied), and writes integration tests using `examples/hello.sq`-style programs that should be rejected.
-6. **Cross-review**, commit, mark Phase 2 done.
+4. **Codex implements** the type checker as a new pass slotted between effect-check and run. Workspace-write sandbox, Round 2 entry to duck log.
+5. **Claude implements** the diagnostic surface integration (extending `squidc check` to also report type errors), updates `examples/` to exercise types, and writes integration tests.
+6. **Cross-review**, commit, mark Phase 3 done.
 
-## Phase 2 acceptance criteria
+## Phase 3 acceptance criteria
 
-- A new `squidc check <file>` subcommand runs the effect-check pass and exits non-zero with a structured diagnostic if any function calls something whose effects aren't in its own signature.
-- `examples/hello.sq`'s `broken` function (calls `get` without declaring `!net`) is rejected with a clean diagnostic naming the missing effect, the offending call site span, and the function whose signature would need to grow.
-- `squidc run` invokes the effect check before evaluating; programs that fail the check don't run.
-- All Phase 0 + Phase 1 tests still pass.
-- New effect-checker test suite covering: declared effects allow matching calls; missing effect rejects; multiple missing effects reported in one pass; `main` with no effects rejects calls into effectful builtins; effect-free fib still passes.
-- Phase 2 still ignores type-checking — calling an undeclared function or a wrong-arity call remains a runtime error, not a compile-time one. That's Phase 3.
+- TBD when Phase 3 design locks. Skeleton: structural types for the existing primitives, a sum-type construct (probably `enum`-like or `Option(T)`/`Result(T, E)`-flavored), exhaustiveness for `match`, type errors surface from `squidc check` with structured diagnostics. Calling an undefined function (currently runtime `undefined_function`) becomes a compile-time error. Wrong-arity (currently runtime `arity_mismatch`) becomes a compile-time error.
 
 ## State of the repo right now
 
-After Phase 1 close:
-- `git log --oneline` shows the Phase 0 commits plus the Phase 1 commit.
-- Working tree clean.
-- `zig build` and `zig build test` both green (66 tests: 15 lexer + 16 parser + 35 interpreter).
+After Phase 2 close:
+- `git log --oneline` shows Phase 0, Phase 1, and Phase 2 commits.
+- Working tree clean (after Phase 2 commit).
+- `zig build` and `zig build test` both green (90 tests: 15 lexer + 16 parser + 35 interpreter + 24 effect_check).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0).
-- `./zig-out/bin/squidc parse examples/fib.sq` works.
-- `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` prints `832040` in <1s. (Note: Debug build is too slow for fib(30) — recursion-heavy interpreter. Use ReleaseSafe for any meaningful run; tests already default to ReleaseSafe via `build.zig`.)
+- `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
+- `./zig-out/bin/squidc check examples/fib.sq` exits 0, silent (Phase 2 happy path).
+- `./zig-out/bin/squidc check examples/hello.sq` exits 1 with `effect error: missing_effect !net in fn `broken`...` two-line diagnostic.
+- `./zig-out/bin/squidc run examples/hello.sq` exits 1 with the same diagnostic — effect check gates the interpreter.
+- `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` prints `832040` in 0.29s.
 
-If any of those aren't true, fix that before starting Phase 2.
+If any of those aren't true, fix that before starting Phase 3.
+
+## Phase 2 errata (for posterity)
+
+- The Round 1 lock listed test #15 as `fn main !net -> i64 { return get(1, 2) }` expecting `arity_mismatch` at runtime. This was wrong: builtins have no Phase 2 runtime implementation, so the interpreter fires `undefined_function` first. Round 4 fixed the test to use a user-defined callee. Future "wrong-arity at runtime" assertions need a user-defined fn until Phase 6 stdlib lands.
+- `Effect` enum order is alphabetical (`alloc, fs, io, net, panic, rand, time`) so `EnumSet` iteration is also alphabetical. Adding new effects in future phases must preserve alphabetical insertion.
+- `unknown_callee` is silently skipped by the effect checker — Phase 2 sanctioned unsoundness, expected to be closed by Phase 3's typechecker.
+- Subprocess CLI tests for `cmdCheck`/`cmdRun` are deferred to Phase 4 (LLM ergonomics / JSON diagnostics) where the format will change anyway. The current text format is internally consistent and verified manually but not regression-tested at byte level.
