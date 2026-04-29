@@ -1,0 +1,60 @@
+pub const Span = struct {
+    start: u32,
+    end: u32,
+};
+
+pub const TokenKind = enum {
+    eof,
+    newline,
+
+    lparen,
+    rparen,
+    lbrace,
+    rbrace,
+    comma,
+    colon,
+    dot,
+    arrow,
+    bang,
+
+    eq,
+    eqeq,
+    bangeq,
+    lt,
+    lteq,
+    gt,
+    gteq,
+    plus,
+    minus,
+
+    int_lit,
+    str_lit,
+
+    kw_fn,
+    kw_let,
+    kw_return,
+    kw_if,
+    kw_else,
+    kw_while,
+    kw_true,
+    kw_false,
+
+    ident,
+};
+
+pub const Token = struct {
+    kind: TokenKind,
+    span: Span,
+};
+
+pub const LexErrorKind = enum {
+    unterminated_string,
+    invalid_char,
+    invalid_escape,
+    source_too_large,
+};
+
+pub const LexError = struct {
+    kind: LexErrorKind,
+    span: Span,
+};

@@ -1,0 +1,4 @@
+fn fetch(url: str) !net -> bytes {
+    let resp = http.get(url)
+    return resp.body
+}
