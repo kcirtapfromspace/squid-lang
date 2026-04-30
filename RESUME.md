@@ -20,7 +20,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 4 | LLM ergonomics: JSON diagnostics + Phase 3 errata closeouts | done | Phase 4 commit |
 | 4.5 | Formatter (lexer comment side-channel + `squidc fmt`) | done | Phase 4.5 commit |
 | 4.6 | Contracts (pre/post conditions) | pending | — |
-| 4.7 | LSP (depends on Phase 4 JSON foundation) | pending | — |
+| 4.7 | LSP (`squidc lsp`, JSON-RPC stdio, diagnostics + hover + formatting) | done | Phase 4.7 commit |
 | 5 | LLVM backend | pending | — |
 | 6 | Stdlib + benchmarks | pending | — |
 
@@ -60,13 +60,12 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 4.6 / 4.7 / 5 kickoff
+## Phase 4.6 / 5 kickoff
 
-Phase 4.5 (formatter) closed. Pick up next on whichever sub-phase makes sense:
+Phase 4.5 (formatter) and Phase 4.7 (LSP) both closed. Phase 4.x ergonomics surface is complete. Pick up next:
 
-- **Phase 4.6 (contracts)**: Pre/post conditions on fns. Big design round needed — boolean expressions only? Quantifiers? Checked at runtime, statically, or both? Do contracts participate in effect checking? Touches parser, AST, type_check, interpreter, and (if checked statically) a constraint solver.
-- **Phase 4.7 (LSP)**: Build on the Phase 4 JSON foundation. Minimal scope: JSON-RPC over stdio, didOpen/didChange/didClose state, push diagnostics, hover for types. Depends on JSON diagnostics being stable (now done) and benefits from the Phase 4.5 formatter (textDocument/formatting handler).
-- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Could come before 4.6/4.7 if perf is a bigger pressure than ergonomics.
+- **Phase 4.6 (contracts)**: Pre/post conditions on fns. Big design round needed — boolean expressions only? Quantifiers? Checked at runtime, statically, or both? Do contracts participate in effect checking? Touches parser, AST, type_check, interpreter, and (if checked statically) a constraint solver. Could land on top of the Phase 4.7 LSP for editor-facing contract diagnostics with no extra infrastructure.
+- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Per-Expr type info now exposed via `StaticCheckResult.expr_types` (Phase 4.7 prerequisite) — useful for codegen.
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
@@ -79,6 +78,15 @@ Specific Phase 4.5 deferrals that a future phase should pick up:
 - **Block comments `/* */`** — not lexed; deferred until there's a real need.
 - **Width-aware formatting** — rule-based v0 may want a Wadler/Leijen-style document IR if generics make argument lists unreadable. Migration cost discussed in `docs/fmt.md`.
 - **`runSquidcStdin` sequential pipe drain** — fine for current outputs; switch to concurrent pipe draining if a future test exercises large stderr.
+
+Specific Phase 4.7 deferrals that a future phase should pick up:
+- **Declaration-site hover for params, let-bindings, and type names** — locked v0 scope skips these. Use sites are covered through Expr hover. Adding them needs a small AST walk extension (see `docs/lsp.md` "Hover scope").
+- **Notifications-with-id null response** — current `didOpen` / `didChange` / `didClose` / `initialized` handlers send a null result if the client supplies an id (LSP spec says these are notifications and shouldn't carry one). Spec-compliant clients are unaffected; demote to no-op for spec-purist polish.
+- **`logMessage` JSONL `ts` field** — currently always `0`. A 5-line patch to call `std.time.milliTimestamp()` would materially improve debug signal.
+- **`MarkupContent` hover** — plaintext only in v0. Markdown hover with code fences would be a small future addition.
+- **Incremental document sync** — Full sync only in v0. Acceptable for current file sizes.
+- **`textDocument/definition`, `textDocument/references`, `textDocument/rename`, `textDocument/completion`, `textDocument/semanticTokens`** — none in v0. See `docs/lsp.md` "Limitations" for the full list.
+- **Variant ctor hover non-instantiated case** — when the ctor has no inferred type at the position (rare; happens if the surrounding context is itself errored), hover falls back to the variant signature. Could expose better info if `StaticCheckResult` retained partial inference results on errored expressions.
 
 ## Phase 4 acceptance criteria — closed
 
@@ -96,12 +104,25 @@ All locked Phase 4.5 acceptance criteria covered:
 
 Test count delta: 175 → 230 (+55 across Phase 4.5: +4 lexer, +8 cli, +43 formatter).
 
+## Phase 4.7 acceptance criteria — closed
+
+All locked Phase 4.7 acceptance criteria covered:
+- Shared structured-diagnostic layer (`src/diagnostics.zig`) with per-kind builders consumed by both `src/diagnostics_json.zig` (CLI) and `src/lsp.zig` (LSP). Phase 3 text renderer unchanged.
+- New `src/source_map.zig` helper: `LineStarts.build`, `byteToPosition`, `positionToByte` with utf-8 / utf-16 / utf-32 encodings, surrogate-pair-aware. Formatter migrated to consume this; LSP uses utf-16.
+- `StaticCheckResult.expr_types: AutoArrayHashMapUnmanaged(*const Expr, *const Type)` + `typeOf` accessor. Arena-backed; replace-on-write semantics for variant inference re-types.
+- `src/lsp.zig` LSP server (~1170 LOC): JSON-RPC 2.0 framing, lifecycle (initialize / initialized / shutdown / exit) with -32002 / -32099 gates, Full document sync, push diagnostics on every didOpen/didChange/didClose, hover with HoverTarget tagged union (Expr / fn_name / enum_name / variant_ctor) and CallExpr.callee + VariantCtorExpr.enum_name/variant_name special cases, formatting via `src/formatter.zig:format` with refusal-on-lex-or-parse-errors.
+- `squidc lsp [--log <path>]` CLI subcommand; usage updated to per-mode listing for `fmt` flags too.
+- 26 LSP test cases in `tests/lsp_test.zig`: subprocess end-to-end (initialize, lifecycle, diagnostics for lex/parse/type/effect, didChange re-publish, didClose clear, hover for int_lit/fn-name/no-typed-node/variant-ctor, formatting canonical and parse-error, EOF-with-and-without-shutdown, post-shutdown -32099, decl_redeclared with relatedInformation, non-ASCII UTF-16 surrogate-aware position) + 4 direct-unit `findHoverTarget` tests.
+- `docs/lsp.md` source-of-truth reference (CLI, transport, lifecycle, capabilities, doc state, diagnostic shape, hover scope, formatting refusal contract, position encoding rationale, protocol error catalogue, minimal Neovim/VS Code config snippets, debug log format, locked v0 limitations).
+
+Test count delta: 230 → 256 (+26 LSP cases).
+
 ## State of the repo right now
 
-After Phase 4.5 close:
-- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, Phase 4, and Phase 4.5 commits.
-- Working tree clean (after Phase 4.5 commit).
-- `zig build` and `zig build test` both green (**230 tests**: 19 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 24 cli + 5 diagnostics_codes + 43 formatter).
+After Phase 4.7 close:
+- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, Phase 4, Phase 4.5, and Phase 4.7 commits.
+- Working tree clean (after Phase 4.7 commit).
+- `zig build` and `zig build test` both green (**256 tests**: 19 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 24 cli + 5 diagnostics_codes + 43 formatter + 26 lsp).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
 - `./zig-out/bin/squidc check examples/fib.sq` → exit 0 silent (full pipeline clean, default JSON format).
@@ -118,8 +139,9 @@ After Phase 4.5 close:
 - `./zig-out/bin/squidc run --format=json examples/hello.sq` → exit 2 (usage rejection).
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` → `832040`.
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/option.sq` → `49`.
+- `./zig-out/bin/squidc lsp` reads JSON-RPC from stdin (Phase 4.7). The full session `initialize → initialized → didOpen(<broken hello.sq>) → shutdown → exit` produces `EFF_MISSING_EFFECT` diagnostic with `relatedInformation` and exits 0.
 
-If any of those aren't true, fix that before starting Phase 4.6/4.7/5.
+If any of those aren't true, fix that before starting Phase 4.6/5.
 
 ## Phase 2 errata (for posterity)
 

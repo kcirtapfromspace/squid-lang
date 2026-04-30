@@ -3,6 +3,7 @@ const Io = std.Io;
 const squid = @import("squid");
 const diagnostics_json = @import("diagnostics_json.zig");
 const formatter = @import("formatter.zig");
+const lsp = @import("lsp.zig");
 
 const fatal = std.process.fatal;
 
@@ -53,6 +54,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdFmt(io, init.gpa, parseFmtArgs(args[2..]));
         return;
     }
+    if (std.mem.eql(u8, cmd, "lsp")) {
+        try cmdLsp(io, init.gpa, parseLspArgs(args[2..]));
+        return;
+    }
     if (std.mem.eql(u8, cmd, "run")) {
         try cmdRun(io, init.gpa, parseRunPathArg(args[2..]));
         return;
@@ -70,6 +75,7 @@ fn usageAndExit() noreturn {
         \\  squidc fmt --check <file.sq>
         \\  squidc fmt --write <file.sq>
         \\  squidc fmt --stdin
+        \\  squidc lsp [--log <path>]
         \\  squidc run <file.sq>
     });
     std.process.exit(2);
@@ -161,6 +167,25 @@ fn parseFmtArgs(args: []const []const u8) FmtArgs {
             .path = path orelse usageAndExit(),
         },
     }
+}
+
+fn parseLspArgs(args: []const []const u8) lsp.LspArgs {
+    var log_path: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--log")) {
+            if (log_path != null) usageAndExit();
+            i += 1;
+            if (i >= args.len) usageAndExit();
+            if (std.mem.startsWith(u8, args[i], "--")) usageAndExit();
+            log_path = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) usageAndExit();
+        usageAndExit();
+    }
+    return .{ .log_path = log_path };
 }
 
 fn parseDiagnosticFormat(value: []const u8) ?DiagnosticFormat {
@@ -328,6 +353,11 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
             std.process.exit(1);
         },
     }
+}
+
+fn cmdLsp(io: Io, gpa: std.mem.Allocator, args: lsp.LspArgs) !void {
+    const exit_code = try lsp.run(io, gpa, args);
+    std.process.exit(exit_code);
 }
 
 fn cmdFmt(io: Io, gpa: std.mem.Allocator, args: FmtArgs) !void {

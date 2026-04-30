@@ -130,6 +130,22 @@ pub fn build(b: *std.Build) void {
     });
     const run_diagnostics_codes_tests = b.addRunArtifact(diagnostics_codes_tests);
 
+    const diagnostics_mod = b.createModule(.{
+        .root_source_file = b.path("src/diagnostics.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    const source_map_mod = b.createModule(.{
+        .root_source_file = b.path("src/source_map.zig"),
+        .target = target,
+        .optimize = test_optimize,
+    });
+    _ = diagnostics_mod;
+    _ = source_map_mod;
+
     const formatter_mod = b.createModule(.{
         .root_source_file = b.path("src/formatter.zig"),
         .target = target,
@@ -156,6 +172,29 @@ pub fn build(b: *std.Build) void {
     // joins against. Same pattern as SQUIDC_BIN above.
     run_formatter_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
 
+    const lsp_mod = b.createModule(.{
+        .root_source_file = b.path("src/lsp.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    const lsp_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/lsp_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+                .{ .name = "lsp", .module = lsp_mod },
+            },
+        }),
+    });
+    const run_lsp_tests = b.addRunArtifact(lsp_tests);
+    run_lsp_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_lsp_tests.step.dependOn(b.getInstallStep());
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
@@ -165,4 +204,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_diagnostics_codes_tests.step);
     test_step.dependOn(&run_formatter_tests.step);
+    test_step.dependOn(&run_lsp_tests.step);
 }

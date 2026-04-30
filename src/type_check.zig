@@ -227,9 +227,17 @@ pub const StaticCheckResult = struct {
     effect_errors: []const effect_check.EffectError,
     arena: *std.heap.ArenaAllocator,
     gpa: Allocator,
+    expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
 
     pub fn ok(self: *const StaticCheckResult) bool {
         return self.type_errors.len == 0 and self.effect_errors.len == 0;
+    }
+
+    /// Expr keys are non-owning pointers into the parse arena, so the parse
+    /// result must outlive this static-check result. Map storage and Type
+    /// values are arena-backed by `arena`.
+    pub fn typeOf(self: *const StaticCheckResult, expr: *const ast.Expr) ?*const Type {
+        return self.expr_types.get(expr);
     }
 
     pub fn deinit(self: *StaticCheckResult) void {
@@ -313,6 +321,7 @@ const Checker = struct {
     enum_infos: []?EnumInfo,
     fn_sig_resolved: []bool,
     enum_resolved: []bool,
+    file_errors: std.ArrayList(TypeError),
     signature_buffers: []std.ArrayList(TypeError),
     body_buffers: []std.ArrayList(TypeError),
     i64_type: *const Type,
@@ -320,6 +329,7 @@ const Checker = struct {
     str_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
+    expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
 
     fn init(alloc: Allocator, module: *const ast.Module) Allocator.Error!Checker {
         var checker = Checker{
@@ -330,6 +340,7 @@ const Checker = struct {
             .enum_infos = try alloc.alloc(?EnumInfo, module.decls.len),
             .fn_sig_resolved = try alloc.alloc(bool, module.decls.len),
             .enum_resolved = try alloc.alloc(bool, module.decls.len),
+            .file_errors = .empty,
             .signature_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .body_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .i64_type = undefined,
@@ -337,6 +348,7 @@ const Checker = struct {
             .str_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
+            .expr_types = .empty,
         };
 
         for (checker.fn_sigs) |*slot| slot.* = null;
@@ -762,7 +774,7 @@ const Checker = struct {
         expected_hint: ?*const Type,
         suppress_infer_error: bool,
     ) Allocator.Error!*const Type {
-        return switch (expr.*) {
+        const ty = switch (expr.*) {
             .int_lit => self.i64_type,
             .bool_lit => self.bool_type,
             .str_lit => self.str_type,
@@ -781,6 +793,12 @@ const Checker = struct {
             .variant_ctor => |node| try self.checkVariantCtorExpr(decl_index, env, node, expected_hint, suppress_infer_error),
             .match_ => |node| try self.checkMatchExpr(decl_index, env, node, expected_hint),
         };
+        try self.recordExprType(expr, ty);
+        return ty;
+    }
+
+    fn recordExprType(self: *Checker, expr: *const ast.Expr, ty: *const Type) Allocator.Error!void {
+        try self.expr_types.put(self.alloc, expr, ty);
     }
 
     fn checkBinaryExpr(
@@ -1370,6 +1388,7 @@ const Checker = struct {
 
     fn collectTypeErrors(self: *Checker) Allocator.Error![]const TypeError {
         var errors: std.ArrayList(TypeError) = .empty;
+        try errors.appendSlice(self.alloc, self.file_errors.items);
         for (self.module.decls, 0..) |_, decl_index| {
             try errors.appendSlice(self.alloc, self.signature_buffers[decl_index].items);
             try errors.appendSlice(self.alloc, self.body_buffers[decl_index].items);
@@ -1383,6 +1402,10 @@ const Checker = struct {
     }
 
     fn pushBodyError(self: *Checker, decl_index: usize, err: TypeError) Allocator.Error!void {
+        if (self.body_buffers.len == 0) {
+            try self.file_errors.append(self.alloc, err);
+            return;
+        }
         const idx = if (decl_index < self.body_buffers.len) decl_index else 0;
         try self.body_buffers[idx].append(self.alloc, err);
     }
@@ -1644,6 +1667,7 @@ pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!StaticCh
         .effect_errors = effect_errors,
         .arena = arena,
         .gpa = gpa,
+        .expr_types = checker.expr_types,
     };
 }
 

@@ -1,0 +1,657 @@
+//! Phase 4.7 Round 3 LSP test suite.
+//!
+//! Two layers:
+//!   1. Subprocess end-to-end tests — spawn `squidc lsp`, pipe a scripted
+//!      sequence of Content-Length-framed JSON-RPC messages over stdin,
+//!      parse the response stream, assert frame contents.
+//!   2. Direct unit tests — call `lsp.findHoverTarget` against a parsed
+//!      module to verify the hover lookup walks declaration name-spans,
+//!      CallExpr.callee, and VariantCtorExpr enum/variant spans correctly.
+
+const std = @import("std");
+const testing = std.testing;
+const squid = @import("squid");
+const lsp = @import("lsp");
+
+// ============================================================================
+// Subprocess scripting helper
+// ============================================================================
+
+const Frame = struct {
+    body: []u8,
+};
+
+const Outcome = struct {
+    frames: []Frame,
+    stderr: []u8,
+    exit: u8,
+
+    fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
+        for (self.frames) |frame| allocator.free(frame.body);
+        allocator.free(self.frames);
+        allocator.free(self.stderr);
+    }
+
+    fn responseFor(self: Outcome, id: i64) ?[]const u8 {
+        var id_buf: [32]u8 = undefined;
+        const needle = std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{id}) catch return null;
+        for (self.frames) |frame| {
+            if (std.mem.indexOf(u8, frame.body, needle)) |_| return frame.body;
+        }
+        return null;
+    }
+
+    fn notification(self: Outcome, method: []const u8) ?[]const u8 {
+        var method_buf: [128]u8 = undefined;
+        const needle = std.fmt.bufPrint(&method_buf, "\"method\":\"{s}\"", .{method}) catch return null;
+        for (self.frames) |frame| {
+            if (std.mem.indexOf(u8, frame.body, needle)) |_| return frame.body;
+        }
+        return null;
+    }
+};
+
+fn squidcBinary() []const u8 {
+    if (testing.environ.getPosix("SQUIDC_BIN")) |p| return p;
+    return "zig-out/bin/squidc";
+}
+
+fn buildFramedScript(allocator: std.mem.Allocator, requests: []const []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    for (requests) |req| {
+        try aw.writer.print("Content-Length: {d}\r\n\r\n", .{req.len});
+        try aw.writer.writeAll(req);
+    }
+    return aw.toOwnedSlice();
+}
+
+fn parseFrames(allocator: std.mem.Allocator, raw: []const u8) ![]Frame {
+    var frames: std.ArrayList(Frame) = .empty;
+    errdefer {
+        for (frames.items) |frame| allocator.free(frame.body);
+        frames.deinit(allocator);
+    }
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        const cl_prefix = "Content-Length:";
+        if (i + cl_prefix.len > raw.len) break;
+        if (!std.mem.startsWith(u8, raw[i..], cl_prefix)) return error.InvalidFraming;
+        i += cl_prefix.len;
+        while (i < raw.len and (raw[i] == ' ' or raw[i] == '\t')) i += 1;
+        const num_start = i;
+        while (i < raw.len and raw[i] >= '0' and raw[i] <= '9') i += 1;
+        const num = try std.fmt.parseInt(usize, raw[num_start..i], 10);
+        // Skip until \r\n\r\n
+        while (i < raw.len) {
+            if (i + 4 <= raw.len and std.mem.eql(u8, raw[i .. i + 4], "\r\n\r\n")) break;
+            i += 1;
+        }
+        if (i + 4 > raw.len) return error.InvalidFraming;
+        i += 4;
+        if (i + num > raw.len) return error.InvalidFraming;
+        const body = try allocator.dupe(u8, raw[i .. i + num]);
+        try frames.append(allocator, .{ .body = body });
+        i += num;
+    }
+    return frames.toOwnedSlice(allocator);
+}
+
+fn runScript(
+    allocator: std.mem.Allocator,
+    requests: []const []const u8,
+) !Outcome {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const script = try buildFramedScript(allocator, requests);
+    defer allocator.free(script);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "in", .data = script });
+    var input_file = try tmp.dir.openFile(testing.io, "in", .{ .mode = .read_only });
+    defer input_file.close(testing.io);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, squidcBinary());
+    try argv.append(allocator, "lsp");
+
+    var child = try std.process.spawn(testing.io, .{
+        .argv = argv.items,
+        .stdin = .{ .file = input_file },
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stderr_buf: [4096]u8 = undefined;
+    var stdout_reader = child.stdout.?.reader(testing.io, &stdout_buf);
+    var stderr_reader = child.stderr.?.reader(testing.io, &stderr_buf);
+
+    const stdout_data = try stdout_reader.interface.allocRemaining(allocator, .limited(1 << 20));
+    defer allocator.free(stdout_data);
+    const stderr_data = try stderr_reader.interface.allocRemaining(allocator, .limited(1 << 20));
+    errdefer allocator.free(stderr_data);
+
+    const term = try child.wait(testing.io);
+    const frames = try parseFrames(allocator, stdout_data);
+    return .{
+        .frames = frames,
+        .stderr = stderr_data,
+        .exit = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        },
+    };
+}
+
+// ============================================================================
+// Common request literals + builders
+// ============================================================================
+
+const REQ_INITIALIZE = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+const REQ_INITIALIZED = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
+const REQ_SHUTDOWN = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\"}";
+const REQ_EXIT = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+
+fn buildDidOpen(allocator: std.mem.Allocator, uri: []const u8, source: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"");
+    try aw.writer.writeAll(uri);
+    try aw.writer.writeAll("\",\"languageId\":\"squid\",\"version\":1,\"text\":");
+    try writeJsonString(&aw.writer, source);
+    try aw.writer.writeAll("}}}");
+    return aw.toOwnedSlice();
+}
+
+fn buildDidChange(allocator: std.mem.Allocator, uri: []const u8, version: i64, source: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"version\":{d}}},\"contentChanges\":[{{\"text\":", .{ uri, version });
+    try writeJsonString(&aw.writer, source);
+    try aw.writer.writeAll("}]}}");
+    return aw.toOwnedSlice();
+}
+
+fn buildDidClose(allocator: std.mem.Allocator, uri: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}", .{uri});
+    return aw.toOwnedSlice();
+}
+
+fn buildHover(allocator: std.mem.Allocator, id: i64, uri: []const u8, line: u32, character: u32) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+        .{ id, uri, line, character },
+    );
+    return aw.toOwnedSlice();
+}
+
+fn buildFormatting(allocator: std.mem.Allocator, id: i64, uri: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try aw.writer.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}",
+        .{ id, uri },
+    );
+    return aw.toOwnedSlice();
+}
+
+fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |b| switch (b) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0x00...0x08, 0x0B, 0x0C, 0x0E...0x1F => try w.print("\\u{x:0>4}", .{b}),
+        else => try w.writeByte(b),
+    };
+    try w.writeByte('"');
+}
+
+// ============================================================================
+// End-to-end subprocess tests
+// ============================================================================
+
+test "initialize advertises locked capabilities" {
+    const allocator = testing.allocator;
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const init_resp = outcome.responseFor(1) orelse return error.MissingInitializeResponse;
+    try testing.expect(std.mem.indexOf(u8, init_resp, "\"textDocumentSync\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, init_resp, "\"hoverProvider\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, init_resp, "\"documentFormattingProvider\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, init_resp, "\"positionEncoding\":\"utf-16\"") != null);
+}
+
+test "non-exit request before initialize → ServerNotInitialized -32002" {
+    const allocator = testing.allocator;
+    const hover_pre_init = try buildHover(allocator, 7, "file:///t.sq", 0, 0);
+    defer allocator.free(hover_pre_init);
+
+    var outcome = try runScript(allocator, &.{ hover_pre_init, REQ_INITIALIZE, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const err_resp = outcome.responseFor(7) orelse return error.MissingPreInitErrorResponse;
+    try testing.expect(std.mem.indexOf(u8, err_resp, "\"code\":-32002") != null);
+}
+
+test "didOpen with clean source → publishDiagnostics with empty list" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn main() -> i64 { return 0 }\n");
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"diagnostics\":[]") != null);
+}
+
+test "didOpen with effect error → EFF_MISSING_EFFECT + relatedInformation" {
+    const allocator = testing.allocator;
+    const source =
+        "fn fetch(url: str) !net -> str {\n" ++
+        "    return get(url)\n" ++
+        "}\n" ++
+        "fn broken(a: i64) -> i64 {\n" ++
+        "    let _ = get(\"https://example.com\")\n" ++
+        "    return a\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return broken(1) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"EFF_MISSING_EFFECT\"") != null);
+    try testing.expect(std.mem.indexOf(u8, diags, "\"severity\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, diags, "\"source\":\"squidc\"") != null);
+    try testing.expect(std.mem.indexOf(u8, diags, "\"relatedInformation\":[") != null);
+}
+
+test "didOpen with type error → TYP_RETURN_TYPE_MISMATCH" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn main() -> i64 { return true }\n");
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null);
+}
+
+test "didOpen with parse error → PRS_*" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn () -> i64 { return 0 }\n");
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"PRS_") != null);
+}
+
+test "didOpen with lex error → LEX_UNTERMINATED_STRING" {
+    const allocator = testing.allocator;
+    const source = "fn main() -> i64 { let s = \"hi\n    return 0\n}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"LEX_UNTERMINATED_STRING\"") != null);
+}
+
+test "didChange re-publishes diagnostics" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn main() -> i64 { return 0 }\n");
+    defer allocator.free(open);
+    const change = try buildDidChange(allocator, "file:///t.sq", 2, "fn main() -> i64 { return true }\n");
+    defer allocator.free(change);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, change, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    var pub_count: usize = 0;
+    var saw_type_error = false;
+    for (outcome.frames) |frame| {
+        if (std.mem.indexOf(u8, frame.body, "\"method\":\"textDocument/publishDiagnostics\"") != null) {
+            pub_count += 1;
+            if (std.mem.indexOf(u8, frame.body, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null) saw_type_error = true;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), pub_count);
+    try testing.expect(saw_type_error);
+}
+
+test "didClose publishes empty diagnostics list" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn main() -> i64 { return true }\n");
+    defer allocator.free(open);
+    const close = try buildDidClose(allocator, "file:///t.sq");
+    defer allocator.free(close);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, close, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    var last_diag: ?[]const u8 = null;
+    for (outcome.frames) |frame| {
+        if (std.mem.indexOf(u8, frame.body, "\"method\":\"textDocument/publishDiagnostics\"") != null) {
+            last_diag = frame.body;
+        }
+    }
+    const last = last_diag orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, last, "\"diagnostics\":[]") != null);
+}
+
+test "hover on int_lit returns i64" {
+    const allocator = testing.allocator;
+    // `fn main() -> i64 { let x = 1\nreturn x\n}\n` — the `1` is at line 0, column 27.
+    const source = "fn main() -> i64 { let x = 1\nreturn x\n}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 5, "file:///t.sq", 0, 27);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(5) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"i64\"") != null);
+}
+
+test "hover on no typed node returns null" {
+    const allocator = testing.allocator;
+    const source = "fn main() -> i64 { return 0 }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    // Line 1, col 5 is past the source's only line; should return null.
+    const hover_req = try buildHover(allocator, 6, "file:///t.sq", 1, 5);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(6) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"result\":null") != null);
+}
+
+test "hover on fn name in CallExpr returns signature" {
+    const allocator = testing.allocator;
+    // `add` callee is at line 1, column 26 in the second fn.
+    const source =
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\n" ++
+        "fn main() -> i64 { return add(1, 2) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 8, "file:///t.sq", 1, 26);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(8) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "add") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "i64") != null);
+}
+
+test "formatting on canonical doc returns one TextEdit byte-equal to canonical" {
+    const allocator = testing.allocator;
+    const source = "fn main() -> i64 {\n    return 0\n}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const fmt_req = try buildFormatting(allocator, 9, "file:///t.sq");
+    defer allocator.free(fmt_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, fmt_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(9) orelse return error.MissingFormattingResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"result\":[{") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"newText\":\"fn main() -> i64 {\\n    return 0\\n}\\n\"") != null);
+}
+
+test "formatting on parse error → empty edits" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq", "fn () -> i64 { return 0 }\n");
+    defer allocator.free(open);
+    const fmt_req = try buildFormatting(allocator, 10, "file:///t.sq");
+    defer allocator.free(fmt_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, fmt_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(10) orelse return error.MissingFormattingResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"result\":[]") != null);
+}
+
+test "shutdown returns null then exit yields exit code 0" {
+    const allocator = testing.allocator;
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(99) orelse return error.MissingShutdownResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"result\":null") != null);
+}
+
+test "exit without prior shutdown yields exit code 1" {
+    const allocator = testing.allocator;
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+}
+
+test "EOF without prior shutdown yields exit code 1" {
+    const allocator = testing.allocator;
+    var outcome = try runScript(allocator, &.{REQ_INITIALIZE});
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+}
+
+test "EOF after shutdown yields exit code 0" {
+    const allocator = testing.allocator;
+    // initialize + shutdown, then EOF (no exit notification).
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_SHUTDOWN });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(99) orelse return error.MissingShutdownResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"result\":null") != null);
+}
+
+test "post-shutdown non-exit request → -32099" {
+    const allocator = testing.allocator;
+    // After shutdown, hover should respond with -32099 Unknown request after shutdown.
+    const hover_after_shutdown = try buildHover(allocator, 50, "file:///t.sq", 0, 0);
+    defer allocator.free(hover_after_shutdown);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_SHUTDOWN, hover_after_shutdown, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(50) orelse return error.MissingPostShutdownErrorResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"code\":-32099") != null);
+}
+
+test "hover on Option.some variant ctor returns Option(i64)" {
+    const allocator = testing.allocator;
+    // Source has Option(T) enum + a let with Option.some(42); hover on `s` of `some` (line 6, col 32).
+    const source =
+        "enum Option(T) {\n" ++
+        "    some(T),\n" ++
+        "    none,\n" ++
+        "}\n" ++
+        "\n" ++
+        "fn main() -> i64 {\n" ++
+        "    let x: Option(i64) = Option.some(42)\n" ++
+        "    return 0\n" ++
+        "}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 11, "file:///t.sq", 6, 32);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(11) orelse return error.MissingHoverResponse;
+    // Per acceptance #10: variant ctor on Option.some(42) returns the
+    // INSTANTIATED type Option(i64), not the variant signature.
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"Option(i64)\"") != null);
+}
+
+test "decl_redeclared diagnostic carries relatedInformation pointing at first decl" {
+    const allocator = testing.allocator;
+    // Two `main` decls trigger TYP_DECL_REDECLARED. The second declaration's
+    // span is primary; the first's span goes into relatedInformation.
+    const source =
+        "fn main() -> i64 { return 0 }\n" ++
+        "fn main() -> i64 { return 0 }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_DECL_REDECLARED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, diags, "\"relatedInformation\":[") != null);
+    // The relatedInformation entry must contain a `location.range` whose
+    // start.line is 0 (first declaration is on line 0).
+    try testing.expect(std.mem.indexOf(u8, diags, "\"location\":{\"uri\":\"file:///t.sq\",\"range\":{\"start\":{\"line\":0") != null);
+}
+
+test "non-ASCII string literal: diagnostic range counts UTF-16 surrogate pairs" {
+    const allocator = testing.allocator;
+    // 𝕊 = U+1D54A = 4 bytes UTF-8 (F0 9D 95 8A) = 2 UTF-16 code units.
+    // `let x: i64 = "𝕊"` triggers a type mismatch (str ≠ i64). The literal
+    // sits at byte 17..23 within line 1, and at UTF-16 column 17..21.
+    // If position math counts bytes instead of UTF-16 units, end.character
+    // would be 23 — the test asserts 21 to lock the surrogate-pair handling.
+    const source =
+        "fn f() -> i64 {\n" ++
+        "    let x: i64 = \"\xF0\x9D\x95\x8A\"\n" ++
+        "    return x\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return 0 }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_TYPE_MISMATCH\"") != null);
+    // The literal `"𝕊"` ends at UTF-16 column 21 on line 1.
+    try testing.expect(std.mem.indexOf(u8, diags, "\"end\":{\"line\":1,\"character\":21}") != null);
+}
+
+// ============================================================================
+// Direct unit tests — findHoverTarget on a parsed module
+// ============================================================================
+
+const ParsedPieces = struct {
+    lex_result: squid.LexResult,
+    parse_result: squid.ParseResult,
+};
+
+fn parseModule(allocator: std.mem.Allocator, source: []const u8) !ParsedPieces {
+    var lex_result = try squid.tokenize(allocator, source);
+    errdefer lex_result.deinit(allocator);
+    if (lex_result.errors.len > 0) return error.LexFailed;
+
+    var parse_result = try squid.parse(allocator, source, lex_result.tokens);
+    errdefer parse_result.deinit();
+    if (parse_result.errors.len > 0) return error.ParseFailed;
+
+    return .{ .lex_result = lex_result, .parse_result = parse_result };
+}
+
+test "findHoverTarget: cursor on FnDecl name returns fn_name" {
+    const allocator = testing.allocator;
+    const source = "fn add(a: i64, b: i64) -> i64 { return a + b }\n";
+    var pieces = try parseModule(allocator, source);
+    defer pieces.lex_result.deinit(allocator);
+    defer pieces.parse_result.deinit();
+
+    // `add` starts at byte 3.
+    const target = lsp.findHoverTarget(&pieces.parse_result.module, 4) orelse return error.NoTarget;
+    try testing.expect(target == .fn_name);
+    try testing.expectEqualStrings("add", target.fn_name.name);
+}
+
+test "findHoverTarget: cursor on EnumDecl name returns enum_name" {
+    const allocator = testing.allocator;
+    const source = "enum Color {\n    red,\n    green,\n}\n\nfn main() -> i64 { return 0 }\n";
+    var pieces = try parseModule(allocator, source);
+    defer pieces.lex_result.deinit(allocator);
+    defer pieces.parse_result.deinit();
+
+    // `Color` starts at byte 5.
+    const target = lsp.findHoverTarget(&pieces.parse_result.module, 6) orelse return error.NoTarget;
+    try testing.expect(target == .enum_name);
+    try testing.expectEqualStrings("Color", target.enum_name.name);
+}
+
+test "findHoverTarget: cursor on EnumVariant name returns variant_ctor" {
+    const allocator = testing.allocator;
+    const source = "enum Color {\n    red,\n    green,\n}\n\nfn main() -> i64 { return 0 }\n";
+    var pieces = try parseModule(allocator, source);
+    defer pieces.lex_result.deinit(allocator);
+    defer pieces.parse_result.deinit();
+
+    // `red` starts at byte 17 (after "enum Color {\n    ").
+    const target = lsp.findHoverTarget(&pieces.parse_result.module, 18) orelse return error.NoTarget;
+    try testing.expect(target == .variant_ctor);
+    try testing.expectEqualStrings("Color", target.variant_ctor.decl.name);
+    try testing.expectEqual(@as(u32, 0), target.variant_ctor.variant_index);
+}
+
+test "findHoverTarget: cursor on int_lit returns expr" {
+    const allocator = testing.allocator;
+    const source = "fn main() -> i64 { return 42 }\n";
+    var pieces = try parseModule(allocator, source);
+    defer pieces.lex_result.deinit(allocator);
+    defer pieces.parse_result.deinit();
+
+    // `42` starts at byte 26.
+    const target = lsp.findHoverTarget(&pieces.parse_result.module, 26) orelse return error.NoTarget;
+    try testing.expect(target == .expr);
+    try testing.expect(target.expr.* == .int_lit);
+}

@@ -1,0 +1,585 @@
+const std = @import("std");
+const squid = @import("squid");
+
+const Allocator = std.mem.Allocator;
+const Span = squid.Span;
+
+pub const Severity = enum {
+    error_,
+    warning,
+    info,
+    hint,
+};
+
+pub const SecondarySpan = struct {
+    span: Span,
+    message: []const u8,
+};
+
+pub const StructuredDiagnostic = struct {
+    code: []const u8,
+    severity: Severity,
+    primary: Span,
+    primary_label: ?[]const u8,
+    message: []const u8,
+    secondary: []const SecondarySpan,
+};
+
+pub fn buildLex(arena: Allocator, source: []const u8, err: squid.LexError) !StructuredDiagnostic {
+    return switch (err.kind) {
+        .unterminated_string => diag(
+            codeForLexErrorKind(err.kind),
+            err.span,
+            "string literal ends before a closing quote",
+            "unterminated string literal",
+            &.{},
+        ),
+        .invalid_char => blk: {
+            const text = sliceSpan(source, err.span);
+            break :blk diag(
+                codeForLexErrorKind(err.kind),
+                err.span,
+                try std.fmt.allocPrint(arena, "invalid character `{s}`", .{text}),
+                try std.fmt.allocPrint(arena, "invalid character `{s}`", .{text}),
+                &.{},
+            );
+        },
+        .invalid_escape => blk: {
+            const text = sliceSpan(source, err.span);
+            break :blk diag(
+                codeForLexErrorKind(err.kind),
+                err.span,
+                try std.fmt.allocPrint(arena, "invalid escape `{s}`", .{text}),
+                try std.fmt.allocPrint(arena, "invalid escape sequence `{s}`", .{text}),
+                &.{},
+            );
+        },
+        .source_too_large => diag(
+            codeForLexErrorKind(err.kind),
+            err.span,
+            "source exceeds the maximum supported size",
+            "source file is too large",
+            &.{},
+        ),
+    };
+}
+
+pub fn buildParse(arena: Allocator, source: []const u8, err: squid.ParseError) !StructuredDiagnostic {
+    _ = arena;
+    _ = source;
+    return switch (err.kind) {
+        .unexpected_token => diag(codeForParseErrorKind(err.kind), err.span, "unexpected token here", "unexpected token", &.{}),
+        .expected_ident => diag(codeForParseErrorKind(err.kind), err.span, "identifier expected here", "expected identifier", &.{}),
+        .expected_callee_ident => diag(codeForParseErrorKind(err.kind), err.span, "callee name expected here", "expected callee identifier", &.{}),
+        .expected_ident_before_dot => diag(codeForParseErrorKind(err.kind), err.span, "identifier expected before `.`", "expected identifier before `.`", &.{}),
+        .expected_lparen => diag(codeForParseErrorKind(err.kind), err.span, "`(` expected here", "expected `(`", &.{}),
+        .expected_rparen => diag(codeForParseErrorKind(err.kind), err.span, "`)` expected here", "expected `)`", &.{}),
+        .expected_lbrace => diag(codeForParseErrorKind(err.kind), err.span, "`{` expected here", "expected `{`", &.{}),
+        .expected_rbrace => diag(codeForParseErrorKind(err.kind), err.span, "`}` expected here", "expected `}`", &.{}),
+        .expected_arrow => diag(codeForParseErrorKind(err.kind), err.span, "`->` expected here", "expected `->`", &.{}),
+        .expected_fat_arrow => diag(codeForParseErrorKind(err.kind), err.span, "`=>` expected here", "expected `=>`", &.{}),
+        .expected_type => diag(codeForParseErrorKind(err.kind), err.span, "type expected here", "expected type", &.{}),
+        .expected_expression => diag(codeForParseErrorKind(err.kind), err.span, "expression expected here", "expected expression", &.{}),
+        .expected_statement_terminator => diag(codeForParseErrorKind(err.kind), err.span, "statement must end here", "expected newline or `}`", &.{}),
+        .expected_top_level_decl => diag(codeForParseErrorKind(err.kind), err.span, "top-level declaration expected here", "expected `fn` or `enum`", &.{}),
+        .expected_eq => diag(codeForParseErrorKind(err.kind), err.span, "`=` expected here", "expected `=`", &.{}),
+        .expected_return_value => diag(codeForParseErrorKind(err.kind), err.span, "return value expected here", "expected return value", &.{}),
+        .integer_too_large => diag(codeForParseErrorKind(err.kind), err.span, "integer literal overflows `i64`", "integer literal is too large", &.{}),
+    };
+}
+
+pub fn buildType(
+    arena: Allocator,
+    source: []const u8,
+    module: *const squid.Module,
+    err: squid.TypeError,
+) !StructuredDiagnostic {
+    const kind: squid.TypeErrorKind = err;
+    return switch (err) {
+        .type_mismatch => |x| blk: {
+            const expected = try typeString(arena, module, x.expected);
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this expression has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "expected `{s}`, got `{s}`", .{ expected, actual }),
+                try oneSecondary(arena, x.fn_name_span, try expectedBecauseOfFn(arena, source, x.fn_name_span)),
+            );
+        },
+        .return_type_mismatch => |x| blk: {
+            const expected = try typeString(arena, module, x.expected);
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.return_span,
+                try std.fmt.allocPrint(arena, "this return value has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "expected `{s}`, got `{s}`", .{ expected, actual }),
+                try oneSecondary(
+                    arena,
+                    x.fn_name_span,
+                    try std.fmt.allocPrint(arena, "fn `{s}` returns `{s}`", .{ sliceSpan(source, x.fn_name_span), expected }),
+                ),
+            );
+        },
+        .cond_must_be_bool => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this condition has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "condition must be `bool`, got `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .arith_requires_i64 => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.span,
+            "this expression must use `i64` operands",
+            "arithmetic operands must be `i64`",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .cmp_requires_i64 => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.span,
+            "this expression must use `i64` operands",
+            "comparison operands must be `i64`",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .eq_requires_same_type => |x| blk: {
+            const lhs = try typeString(arena, module, x.lhs);
+            const rhs = try typeString(arena, module, x.rhs);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "lhs is `{s}`, rhs is `{s}`", .{ lhs, rhs }),
+                "equality operands must have the same type",
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .eq_unsupported_type => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this expression has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "equality is unsupported for `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .neg_requires_i64 => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this expression has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "negation requires `i64`, got `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .undefined_identifier => |x| blk: {
+            const name = sliceSpan(source, x.span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "no binding named `{s}`", .{name}),
+                try std.fmt.allocPrint(arena, "undefined identifier `{s}`", .{name}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .undefined_function => |x| blk: {
+            const name = sliceSpan(source, x.callee_name_span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.call_span,
+                "this call has no known callee",
+                try std.fmt.allocPrint(arena, "undefined function `{s}`", .{name}),
+                try twoSecondaries(
+                    arena,
+                    .{ .span = x.callee_name_span, .message = try std.fmt.allocPrint(arena, "unknown function `{s}`", .{name}) },
+                    try fnContextItem(arena, source, x.fn_name_span),
+                ),
+            );
+        },
+        .arity_mismatch => |x| blk: {
+            const callee = sliceSpan(source, x.callee_name_span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.call_span,
+                try std.fmt.allocPrint(arena, "this call has {d} arg(s)", .{x.actual}),
+                try std.fmt.allocPrint(arena, "call to `{s}` expects {d} arg(s), got {d}", .{ callee, x.expected, x.actual }),
+                try twoSecondaries(
+                    arena,
+                    .{ .span = x.callee_name_span, .message = try std.fmt.allocPrint(arena, "callee `{s}`", .{callee}) },
+                    try fnContextItem(arena, source, x.fn_name_span),
+                ),
+            );
+        },
+        .main_missing => |x| diag(codeForTypeErrorKind(kind), x.span, null, "`main` is missing", &.{}),
+        .main_signature_invalid => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.decl_span,
+            "invalid `main` signature",
+            "`main` must be `fn main() -> i64`",
+            try oneSecondary(arena, x.fn_name_span, "`main` declared here"),
+        ),
+        .unknown_type => |x| blk: {
+            const name = sliceSpan(source, x.name_span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.type_span,
+                try std.fmt.allocPrint(arena, "this annotation references `{s}`", .{name}),
+                try std.fmt.allocPrint(arena, "unknown type `{s}`", .{name}),
+                try declContext(arena, source, x.decl_name_span),
+            );
+        },
+        .type_arg_arity_mismatch => |x| blk: {
+            const name = sliceSpan(source, x.name_span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.type_span,
+                try std.fmt.allocPrint(arena, "this type annotation has {d} type arg(s)", .{x.actual}),
+                try std.fmt.allocPrint(arena, "`{s}` expects {d} type arg(s), got {d}", .{ name, x.expected, x.actual }),
+                try declContext(arena, source, x.decl_name_span),
+            );
+        },
+        .decl_redeclared => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.second_name_span,
+            "redeclared here",
+            try std.fmt.allocPrint(arena, "declaration `{s}` is redeclared", .{sliceSpan(source, x.second_name_span)}),
+            try oneSecondary(arena, x.first_name_span, "first declared here"),
+        ),
+        .enum_variant_redeclared => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.second_name_span,
+            "redeclared here",
+            try std.fmt.allocPrint(arena, "enum variant `{s}.{s}` is redeclared", .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.second_name_span),
+            }),
+            try twoSecondaries(
+                arena,
+                .{ .span = x.enum_name_span, .message = try std.fmt.allocPrint(arena, "enum `{s}`", .{sliceSpan(source, x.enum_name_span)}) },
+                .{ .span = x.first_name_span, .message = "first declared here" },
+            ),
+        ),
+        .duplicate_param => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.second_name_span,
+            "duplicate parameter",
+            try std.fmt.allocPrint(arena, "parameter `{s}` is duplicated", .{sliceSpan(source, x.second_name_span)}),
+            try twoSecondaries(arena, try fnContextItem(arena, source, x.fn_name_span), .{
+                .span = x.first_name_span,
+                .message = "first declared here",
+            }),
+        ),
+        .not_an_enum => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.use_span,
+            "this use requires an enum",
+            try std.fmt.allocPrint(arena, "`{s}` is not an enum", .{sliceSpan(source, x.enum_name_span)}),
+            try twoSecondaries(
+                arena,
+                .{
+                    .span = x.enum_name_span,
+                    .message = try std.fmt.allocPrint(arena, "`{s}` used as an enum name", .{sliceSpan(source, x.enum_name_span)}),
+                },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .unknown_variant => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.use_span,
+            "this variant does not exist",
+            try std.fmt.allocPrint(arena, "unknown variant `{s}.{s}`", .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+            }),
+            try threeSecondaries(
+                arena,
+                .{ .span = x.enum_name_span, .message = try std.fmt.allocPrint(arena, "enum `{s}`", .{sliceSpan(source, x.enum_name_span)}) },
+                .{ .span = x.variant_name_span, .message = try std.fmt.allocPrint(arena, "unknown variant `{s}`", .{sliceSpan(source, x.variant_name_span)}) },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .variant_arity_mismatch => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.use_span,
+            try std.fmt.allocPrint(arena, "this constructor has {d} arg(s)", .{x.actual}),
+            try std.fmt.allocPrint(arena, "variant `{s}.{s}` expects {d} arg(s), got {d}", .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+                x.expected,
+                x.actual,
+            }),
+            try twoSecondaries(
+                arena,
+                .{ .span = x.variant_name_span, .message = try std.fmt.allocPrint(arena, "variant `{s}`", .{sliceSpan(source, x.variant_name_span)}) },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .pattern_arity_mismatch => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.pattern_span,
+            try std.fmt.allocPrint(arena, "this pattern has {d} binding(s)", .{x.actual}),
+            try std.fmt.allocPrint(arena, "pattern `{s}.{s}` expects {d} binding(s), got {d}", .{ x.enum_name, x.variant_name, x.expected, x.actual }),
+            try twoSecondaries(
+                arena,
+                .{ .span = x.variant_name_span, .message = try std.fmt.allocPrint(arena, "variant `{s}`", .{x.variant_name}) },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .match_scrutinee_must_be_enum => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this scrutinee has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "match scrutinee must be an enum, got `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .non_exhaustive_match => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.match_span,
+            "this match is not exhaustive",
+            try std.fmt.allocPrint(arena, "match is missing variant `{s}.{s}`", .{ x.enum_name, x.missing_variant_name }),
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .unreachable_arm => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.arm_span,
+            "this arm can never match",
+            "match arm is unreachable",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .match_arm_type_mismatch => |x| blk: {
+            const expected = try typeString(arena, module, x.expected);
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.arm_span,
+                try std.fmt.allocPrint(arena, "this arm has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "match arm expected `{s}`, got `{s}`", .{ expected, actual }),
+                try oneSecondary(
+                    arena,
+                    x.fn_name_span,
+                    try std.fmt.allocPrint(arena, "match result expects `{s}` in fn `{s}`", .{ expected, sliceSpan(source, x.fn_name_span) }),
+                ),
+            );
+        },
+        .cannot_infer_variant_type => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.ctor_span,
+            "type annotation or expected type is required",
+            try std.fmt.allocPrint(arena, "cannot infer variant type for `{s}.{s}`", .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+            }),
+            try threeSecondaries(
+                arena,
+                .{ .span = x.enum_name_span, .message = try std.fmt.allocPrint(arena, "enum `{s}`", .{sliceSpan(source, x.enum_name_span)}) },
+                .{ .span = x.variant_name_span, .message = try std.fmt.allocPrint(arena, "variant `{s}`", .{sliceSpan(source, x.variant_name_span)}) },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .assign_to_undefined => |x| blk: {
+            const name = sliceSpan(source, x.span);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "no binding named `{s}`", .{name}),
+                try std.fmt.allocPrint(arena, "assignment to undefined identifier `{s}`", .{name}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .assign_type_mismatch => |x| blk: {
+            const expected = try typeString(arena, module, x.expected);
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this value has type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "assignment expected `{s}`, got `{s}`", .{ expected, actual }),
+                try oneSecondary(
+                    arena,
+                    x.fn_name_span,
+                    try std.fmt.allocPrint(arena, "binding expects `{s}` in fn `{s}`", .{ expected, sliceSpan(source, x.fn_name_span) }),
+                ),
+            );
+        },
+    };
+}
+
+pub fn buildEffect(arena: Allocator, source: []const u8, err: squid.EffectError) !StructuredDiagnostic {
+    const kind: squid.EffectErrorKind = err;
+    return switch (err) {
+        .missing_effect => |x| diag(
+            codeForEffectErrorKind(kind),
+            x.call_span,
+            try std.fmt.allocPrint(arena, "this call requires `!{s}`", .{@tagName(x.effect)}),
+            try std.fmt.allocPrint(arena, "missing `!{s}` effect declaration", .{@tagName(x.effect)}),
+            try oneSecondary(
+                arena,
+                x.fn_name_span,
+                try std.fmt.allocPrint(arena, "add `!{s}` to fn `{s}`", .{ @tagName(x.effect), sliceSpan(source, x.fn_name_span) }),
+            ),
+        ),
+        .unknown_effect => |x| diag(
+            codeForEffectErrorKind(kind),
+            x.ref_span,
+            "unknown effect name",
+            try std.fmt.allocPrint(arena, "unknown effect `{s}`", .{sliceSpan(source, x.ref_span)}),
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .duplicate_effect => |x| diag(
+            codeForEffectErrorKind(kind),
+            x.ref_span,
+            "duplicate effect declaration",
+            try std.fmt.allocPrint(arena, "duplicate `!{s}` effect declaration", .{@tagName(x.effect)}),
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+    };
+}
+
+pub fn codeForLexErrorKind(kind: squid.LexErrorKind) []const u8 {
+    return switch (kind) {
+        .unterminated_string => "LEX_UNTERMINATED_STRING",
+        .invalid_char => "LEX_INVALID_CHAR",
+        .invalid_escape => "LEX_INVALID_ESCAPE",
+        .source_too_large => "LEX_SOURCE_TOO_LARGE",
+    };
+}
+
+pub fn codeForParseErrorKind(kind: squid.ParseErrorKind) []const u8 {
+    return switch (kind) {
+        .unexpected_token => "PRS_UNEXPECTED_TOKEN",
+        .expected_ident => "PRS_EXPECTED_IDENT",
+        .expected_callee_ident => "PRS_EXPECTED_CALLEE_IDENT",
+        .expected_ident_before_dot => "PRS_EXPECTED_IDENT_BEFORE_DOT",
+        .expected_lparen => "PRS_EXPECTED_LPAREN",
+        .expected_rparen => "PRS_EXPECTED_RPAREN",
+        .expected_lbrace => "PRS_EXPECTED_LBRACE",
+        .expected_rbrace => "PRS_EXPECTED_RBRACE",
+        .expected_arrow => "PRS_EXPECTED_ARROW",
+        .expected_fat_arrow => "PRS_EXPECTED_FAT_ARROW",
+        .expected_type => "PRS_EXPECTED_TYPE",
+        .expected_expression => "PRS_EXPECTED_EXPRESSION",
+        .expected_statement_terminator => "PRS_EXPECTED_STATEMENT_TERMINATOR",
+        .expected_top_level_decl => "PRS_EXPECTED_TOP_LEVEL_DECL",
+        .expected_eq => "PRS_EXPECTED_EQ",
+        .expected_return_value => "PRS_EXPECTED_RETURN_VALUE",
+        .integer_too_large => "PRS_INTEGER_TOO_LARGE",
+    };
+}
+
+pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
+    return switch (kind) {
+        .type_mismatch => "TYP_TYPE_MISMATCH",
+        .return_type_mismatch => "TYP_RETURN_TYPE_MISMATCH",
+        .cond_must_be_bool => "TYP_COND_MUST_BE_BOOL",
+        .arith_requires_i64 => "TYP_ARITH_REQUIRES_I64",
+        .cmp_requires_i64 => "TYP_CMP_REQUIRES_I64",
+        .eq_requires_same_type => "TYP_EQ_REQUIRES_SAME_TYPE",
+        .eq_unsupported_type => "TYP_EQ_UNSUPPORTED_TYPE",
+        .neg_requires_i64 => "TYP_NEG_REQUIRES_I64",
+        .undefined_identifier => "TYP_UNDEFINED_IDENTIFIER",
+        .undefined_function => "TYP_UNDEFINED_FUNCTION",
+        .arity_mismatch => "TYP_ARITY_MISMATCH",
+        .main_missing => "TYP_MAIN_MISSING",
+        .main_signature_invalid => "TYP_MAIN_SIGNATURE_INVALID",
+        .unknown_type => "TYP_UNKNOWN_TYPE",
+        .type_arg_arity_mismatch => "TYP_TYPE_ARG_ARITY_MISMATCH",
+        .decl_redeclared => "TYP_DECL_REDECLARED",
+        .enum_variant_redeclared => "TYP_ENUM_VARIANT_REDECLARED",
+        .duplicate_param => "TYP_DUPLICATE_PARAM",
+        .not_an_enum => "TYP_NOT_AN_ENUM",
+        .unknown_variant => "TYP_UNKNOWN_VARIANT",
+        .variant_arity_mismatch => "TYP_VARIANT_ARITY_MISMATCH",
+        .pattern_arity_mismatch => "TYP_PATTERN_ARITY_MISMATCH",
+        .match_scrutinee_must_be_enum => "TYP_MATCH_SCRUTINEE_MUST_BE_ENUM",
+        .non_exhaustive_match => "TYP_NON_EXHAUSTIVE_MATCH",
+        .unreachable_arm => "TYP_UNREACHABLE_ARM",
+        .match_arm_type_mismatch => "TYP_MATCH_ARM_TYPE_MISMATCH",
+        .cannot_infer_variant_type => "TYP_CANNOT_INFER_VARIANT_TYPE",
+        .assign_to_undefined => "TYP_ASSIGN_TO_UNDEFINED",
+        .assign_type_mismatch => "TYP_ASSIGN_TYPE_MISMATCH",
+    };
+}
+
+pub fn codeForEffectErrorKind(kind: squid.EffectErrorKind) []const u8 {
+    return switch (kind) {
+        .missing_effect => "EFF_MISSING_EFFECT",
+        .unknown_effect => "EFF_UNKNOWN_EFFECT",
+        .duplicate_effect => "EFF_DUPLICATE_EFFECT",
+    };
+}
+
+fn diag(
+    code: []const u8,
+    primary: Span,
+    primary_label: ?[]const u8,
+    message: []const u8,
+    secondary: []const SecondarySpan,
+) StructuredDiagnostic {
+    return .{
+        .code = code,
+        .severity = .error_,
+        .primary = primary,
+        .primary_label = primary_label,
+        .message = message,
+        .secondary = secondary,
+    };
+}
+
+fn oneSecondary(arena: Allocator, span: Span, message: []const u8) ![]const SecondarySpan {
+    const items = try arena.alloc(SecondarySpan, 1);
+    items[0] = .{ .span = span, .message = message };
+    return items;
+}
+
+fn twoSecondaries(arena: Allocator, a: SecondarySpan, b: SecondarySpan) ![]const SecondarySpan {
+    const items = try arena.alloc(SecondarySpan, 2);
+    items[0] = a;
+    items[1] = b;
+    return items;
+}
+
+fn threeSecondaries(arena: Allocator, a: SecondarySpan, b: SecondarySpan, c: SecondarySpan) ![]const SecondarySpan {
+    const items = try arena.alloc(SecondarySpan, 3);
+    items[0] = a;
+    items[1] = b;
+    items[2] = c;
+    return items;
+}
+
+fn fnContext(arena: Allocator, source: []const u8, fn_name_span: Span) ![]const SecondarySpan {
+    return oneSecondary(arena, fn_name_span, try std.fmt.allocPrint(arena, "in fn `{s}`", .{sliceSpan(source, fn_name_span)}));
+}
+
+fn fnContextItem(arena: Allocator, source: []const u8, fn_name_span: Span) !SecondarySpan {
+    return .{
+        .span = fn_name_span,
+        .message = try std.fmt.allocPrint(arena, "in fn `{s}`", .{sliceSpan(source, fn_name_span)}),
+    };
+}
+
+fn declContext(arena: Allocator, source: []const u8, decl_name_span: Span) ![]const SecondarySpan {
+    return oneSecondary(arena, decl_name_span, try std.fmt.allocPrint(arena, "in decl `{s}`", .{sliceSpan(source, decl_name_span)}));
+}
+
+fn expectedBecauseOfFn(arena: Allocator, source: []const u8, fn_name_span: Span) ![]const u8 {
+    return std.fmt.allocPrint(arena, "expected because of fn `{s}`", .{sliceSpan(source, fn_name_span)});
+}
+
+fn typeString(arena: Allocator, module: *const squid.Module, ty: *const squid.Type) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try squid.formatType(ty, module, &out.writer);
+    return out.toOwnedSlice();
+}
+
+fn sliceSpan(source: []const u8, span: Span) []const u8 {
+    return source[span.start..span.end];
+}

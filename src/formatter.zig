@@ -1,5 +1,6 @@
 const std = @import("std");
 const squid = @import("squid");
+const source_map = @import("source_map.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -47,7 +48,7 @@ const Printer = struct {
     comments: CommentSlice,
     module: *const squid.Module,
     writer: *Writer,
-    line_starts: []const u32,
+    line_starts: source_map.LineStarts,
     comment_index: usize = 0,
 
     fn init(
@@ -63,7 +64,7 @@ const Printer = struct {
             .comments = comments,
             .module = module,
             .writer = writer,
-            .line_starts = try buildLineStarts(arena, source),
+            .line_starts = try source_map.LineStarts.build(arena, source),
         };
     }
 
@@ -645,7 +646,7 @@ const Printer = struct {
     }
 
     fn sameLine(self: *Printer, a: u32, b: u32) bool {
-        return self.lineIndex(a) == self.lineIndex(b);
+        return self.line_starts.lineIndex(a) == self.line_starts.lineIndex(b);
     }
 
     fn hasSimpleSurroundingParens(self: *Printer, span: squid.Span) bool {
@@ -669,20 +670,6 @@ const Printer = struct {
             }
         }
         return false;
-    }
-
-    fn lineIndex(self: *Printer, offset: u32) usize {
-        var lo: usize = 0;
-        var hi: usize = self.line_starts.len;
-        while (lo + 1 < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if (self.line_starts[mid] <= offset) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        return lo;
     }
 
     fn slice(self: *Printer, span: squid.Span) []const u8 {
@@ -759,25 +746,6 @@ const Printer = struct {
         return if (i == 0) 0 else i - 1;
     }
 };
-
-fn buildLineStarts(allocator: Allocator, source: []const u8) ![]const u32 {
-    var starts: std.ArrayList(u32) = .empty;
-    try starts.append(allocator, 0);
-
-    var i: usize = 0;
-    while (i < source.len) : (i += 1) {
-        switch (source[i]) {
-            '\n' => try starts.append(allocator, @intCast(i + 1)),
-            '\r' => {
-                if (i + 1 < source.len and source[i + 1] == '\n') i += 1;
-                try starts.append(allocator, @intCast(i + 1));
-            },
-            else => {},
-        }
-    }
-
-    return starts.toOwnedSlice(allocator);
-}
 
 fn exprClass(expr: *const squid.Expr) ExprClass {
     return switch (expr.*) {
