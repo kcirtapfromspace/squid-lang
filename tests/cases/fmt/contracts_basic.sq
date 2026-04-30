@@ -1,0 +1,10 @@
+fn pos_or_zero(n: i64) -> i64
+    requires n >= 0
+    ensures result >= 0
+{
+    return n
+}
+
+fn main() -> i64 {
+    return pos_or_zero(5)
+}

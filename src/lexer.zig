@@ -32,6 +32,9 @@ const keywords = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "while", .kw_while },
     .{ "true", .kw_true },
     .{ "false", .kw_false },
+    .{ "requires", .kw_requires },
+    .{ "ensures", .kw_ensures },
+    .{ "result", .kw_result },
 });
 
 pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexResult {

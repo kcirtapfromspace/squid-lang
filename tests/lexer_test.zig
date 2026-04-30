@@ -30,6 +30,18 @@ test "single keywords and idents" {
     }
 }
 
+test "contract words are reserved keywords" {
+    const src = "requires ensures result";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    const expected = [_]squid.TokenKind{ .kw_requires, .kw_ensures, .kw_result, .eof };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
 test "punctuation and operators" {
     const src = "(){}, : . -> ! = == != < <= > >= + -";
     var r = try lex(src);

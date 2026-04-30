@@ -19,11 +19,13 @@ pub const RuntimeErrorKind = enum {
     recursion_limit_exceeded,
     assign_to_undefined,
     non_exhaustive_match,
+    contract_violation,
 };
 
 pub const RuntimeError = struct {
     kind: RuntimeErrorKind,
     span: Span,
+    contract_kind: ?ast.ContractKind = null,
 };
 
 pub const RunResult = union(enum) {
@@ -154,15 +156,60 @@ const Interpreter = struct {
             frame.bindings.appendAssumeCapacity(.{ .name = param.name, .value = value });
         }
 
+        var args_frame: Frame = .{};
+        defer args_frame.deinit(self.gpa);
+        try args_frame.bindings.appendSlice(self.gpa, frame.bindings.items);
+
         self.depth += 1;
         defer self.depth -= 1;
 
+        if (try self.evalContracts(&args_frame, decl.contracts, .requires_)) |err| {
+            return .{ .err = err };
+        }
+
         const outcome = try self.evalBlock(&frame, decl.body);
         return switch (outcome) {
-            .returning => |v| .{ .value = v },
+            .returning => |v| blk: {
+                var ensures_frame: Frame = .{};
+                defer ensures_frame.deinit(self.gpa);
+                try ensures_frame.bindings.appendSlice(self.gpa, args_frame.bindings.items);
+                try ensures_frame.bind(self.gpa, "result", v);
+                if (try self.evalContracts(&ensures_frame, decl.contracts, .ensures_)) |err| {
+                    break :blk .{ .err = err };
+                }
+                break :blk .{ .value = v };
+            },
             .value => .{ .value = .unit }, // fell off the end
             .err => |e| .{ .err = e },
         };
+    }
+
+    fn evalContracts(
+        self: *Interpreter,
+        frame: *Frame,
+        contracts: []const ast.ContractClause,
+        kind: ast.ContractKind,
+    ) Allocator.Error!?RuntimeError {
+        for (contracts) |clause| {
+            if (clause.kind != kind) continue;
+            const result = try self.evalExpr(frame, clause.expr);
+            switch (result) {
+                .err => |e| return e,
+                .returning => unreachable,
+                .value => |v| switch (v) {
+                    .bool => |b| if (!b) return RuntimeError{
+                        .kind = .contract_violation,
+                        .span = exprSpan(clause.expr),
+                        .contract_kind = kind,
+                    },
+                    else => return RuntimeError{
+                        .kind = .type_mismatch_cond,
+                        .span = exprSpan(clause.expr),
+                    },
+                },
+            }
+        }
+        return null;
     }
 
     fn evalBlock(self: *Interpreter, frame: *Frame, block: ast.Block) Allocator.Error!Outcome {
@@ -272,6 +319,10 @@ const Interpreter = struct {
             .str_lit => |node| return .{ .value = .{ .str = node.value } },
             .ident => |node| {
                 if (frame.lookup(node.name)) |v| return .{ .value = v };
+                return .{ .err = .{ .kind = .undefined_identifier, .span = node.span } };
+            },
+            .result_ref => |node| {
+                if (frame.lookup("result")) |v| return .{ .value = v };
                 return .{ .err = .{ .kind = .undefined_identifier, .span = node.span } };
             },
             .binary => |node| return try self.evalBinary(frame, node),
@@ -487,6 +538,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .bool_lit => |n| n.span,
         .str_lit => |n| n.span,
         .ident => |n| n.span,
+        .result_ref => |n| n.span,
         .binary => |n| n.span,
         .unary => |n| n.span,
         .call => |n| n.span,

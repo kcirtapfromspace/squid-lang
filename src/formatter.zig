@@ -132,9 +132,35 @@ const Printer = struct {
 
         try self.writer.writeAll(" -> ");
         try self.formatTypeExpr(node.return_type, indent);
-        try self.writer.writeByte(' ');
-        try self.formatBlock(node.body, indent);
+        if (node.contracts.len == 0) {
+            try self.writer.writeByte(' ');
+            try self.formatBlock(node.body, indent);
+        } else {
+            try self.writer.writeByte('\n');
+            try self.formatContracts(node, indent);
+            try self.emitStandaloneCommentsBefore(node.body.span.start, indent + 4);
+            try writeIndent(self.writer, indent);
+            try self.formatBlock(node.body, indent);
+        }
         _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
+    }
+
+    fn formatContracts(self: *Printer, node: squid.FnDecl, indent: usize) anyerror!void {
+        for (node.contracts, 0..) |clause, i| {
+            try self.emitStandaloneCommentsBefore(clause.span.start, indent + 4);
+            try writeIndent(self.writer, indent + 4);
+            try self.writer.writeAll(contractKindText(clause.kind));
+            try self.writer.writeByte(' ');
+            if (!(try self.formatGroupedBinaryExprIfAny(clause.expr, indent + 4))) {
+                try self.formatExpr(clause.expr, indent + 4, .none);
+            }
+            const next_limit = if (i + 1 < node.contracts.len)
+                node.contracts[i + 1].span.start
+            else
+                node.body.span.start;
+            _ = try self.emitTrailingCommentIfAny(exprSpan(clause.expr).end, next_limit);
+            try self.writer.writeByte('\n');
+        }
     }
 
     fn formatEnumDecl(self: *Printer, node: squid.EnumDecl, indent: usize, limit_after: u32) anyerror!void {
@@ -286,6 +312,7 @@ const Printer = struct {
             .bool_lit => |node| try self.writer.writeAll(if (node.value) "true" else "false"),
             .str_lit => |node| try self.writer.writeAll(self.slice(node.span)),
             .ident => |node| try self.writer.writeAll(node.name),
+            .result_ref => try self.writer.writeAll("result"),
             .binary => |node| {
                 try self.formatExpr(node.lhs, indent, self.binaryParent(node.op, .left));
                 try self.writer.writeByte(' ');
@@ -786,6 +813,7 @@ fn exprSpan(expr: *const squid.Expr) squid.Span {
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,
+        .result_ref => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
@@ -829,6 +857,13 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
         .lte => "<=",
         .gt => ">",
         .gte => ">=",
+    };
+}
+
+fn contractKindText(kind: squid.ContractKind) []const u8 {
+    return switch (kind) {
+        .requires_ => "requires",
+        .ensures_ => "ensures",
     };
 }
 

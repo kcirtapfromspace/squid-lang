@@ -535,3 +535,135 @@ test "variant constructor with multi-arg payload" {
         else => return error.TestUnexpectedResult,
     }
 }
+
+// ============================================================================
+// Phase 4.6 — contracts (requires / ensures / result)
+// ============================================================================
+
+test "fn decl with single requires and single ensures parses" {
+    const src =
+        \\fn pos(n: i64) -> i64
+        \\    requires n >= 0
+        \\    ensures result >= 0
+        \\{
+        \\    return n
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 2), decl.contracts.len);
+    try testing.expectEqual(squid.ContractKind.requires_, decl.contracts[0].kind);
+    try testing.expectEqual(squid.ContractKind.ensures_, decl.contracts[1].kind);
+}
+
+test "fn decl preserves source order across multiple clauses" {
+    const src =
+        \\fn add(a: i64, b: i64) -> i64
+        \\    ensures result >= 0
+        \\    requires a >= 0
+        \\    requires b >= 0
+        \\    ensures result == a + b
+        \\{
+        \\    return a + b
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 4), decl.contracts.len);
+    try testing.expectEqual(squid.ContractKind.ensures_, decl.contracts[0].kind);
+    try testing.expectEqual(squid.ContractKind.requires_, decl.contracts[1].kind);
+    try testing.expectEqual(squid.ContractKind.requires_, decl.contracts[2].kind);
+    try testing.expectEqual(squid.ContractKind.ensures_, decl.contracts[3].kind);
+}
+
+test "result inside ensures parses as Expr.result_ref" {
+    const src =
+        \\fn always_zero() -> i64
+        \\    ensures result == 0
+        \\{
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 1), decl.contracts.len);
+    // The ensures predicate is `result == 0` — a binary expr whose lhs is result_ref.
+    switch (decl.contracts[0].expr.*) {
+        .binary => |bin| switch (bin.lhs.*) {
+            .result_ref => {},
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "fn decl without contracts has empty contracts slice" {
+    const src =
+        \\fn add(a: i64, b: i64) -> i64 {
+        \\    return a + b
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 0), decl.contracts.len);
+}
+
+test "let bound to `result` rejected — kw_result is not an ident" {
+    // `result` is reserved; using it as a binding name no longer matches `ident`.
+    const src =
+        \\fn f() -> i64 {
+        \\    let result = 1
+        \\    return result
+        \\}
+    ;
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expect(result.errors.len > 0);
+}
+
+test "requires without a predicate is a parse error" {
+    // `requires` followed by `{` (no predicate expression) must error.
+    const src =
+        \\fn bad() -> i64
+        \\    requires
+        \\{
+        \\    return 0
+        \\}
+    ;
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expect(result.errors.len > 0);
+}
+
+test "newline between requires keyword and predicate is rejected" {
+    // Single-line constraint: parseExpression begins immediately after the
+    // keyword and cannot span a newline outside parens, so the predicate
+    // fails to parse.
+    const src =
+        \\fn bad(n: i64) -> i64
+        \\    requires
+        \\        n >= 0
+        \\{
+        \\    return n
+        \\}
+    ;
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expect(result.errors.len > 0);
+}

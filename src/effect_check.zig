@@ -203,7 +203,7 @@ const Checker = struct {
         expr: *const ast.Expr,
     ) Allocator.Error!void {
         switch (expr.*) {
-            .int_lit, .bool_lit, .str_lit, .ident => {},
+            .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
             .binary => |node| {
                 try self.walkExpr(caller_effects, fn_name_span, node.lhs);
                 try self.walkExpr(caller_effects, fn_name_span, node.rhs);
@@ -259,6 +259,87 @@ const Checker = struct {
         return null;
     }
 };
+
+const ExprEffectCollector = struct {
+    alloc: Allocator,
+    module: *const ast.Module,
+    fn_table: std.StringHashMap(EffectSet),
+
+    fn init(alloc: Allocator, module: *const ast.Module) ExprEffectCollector {
+        return .{
+            .alloc = alloc,
+            .module = module,
+            .fn_table = std.StringHashMap(EffectSet).init(alloc),
+        };
+    }
+
+    fn buildFnTable(self: *ExprEffectCollector) Allocator.Error!void {
+        for (self.module.decls) |*decl| {
+            switch (decl.*) {
+                .fn_ => |*fn_decl| {
+                    var effects: EffectSet = .empty;
+                    for (fn_decl.effects) |effect_ref| {
+                        if (std.meta.stringToEnum(Effect, effect_ref.name)) |effect| {
+                            effects.insert(effect);
+                        }
+                    }
+                    if (!self.fn_table.contains(fn_decl.name)) {
+                        try self.fn_table.put(fn_decl.name, effects);
+                    }
+                },
+                .enum_ => {},
+            }
+        }
+    }
+
+    fn collectExpr(self: *ExprEffectCollector, expr: *const ast.Expr) Allocator.Error!EffectSet {
+        var effects: EffectSet = .empty;
+        switch (expr.*) {
+            .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+            .binary => |node| {
+                effects.setUnion(try self.collectExpr(node.lhs));
+                effects.setUnion(try self.collectExpr(node.rhs));
+            },
+            .unary => |node| effects.setUnion(try self.collectExpr(node.operand)),
+            .call => |node| {
+                if (self.lookupEffects(node.callee.name)) |callee_effects| {
+                    effects.setUnion(callee_effects);
+                }
+                for (node.args) |arg| {
+                    effects.setUnion(try self.collectExpr(arg));
+                }
+            },
+            .variant_ctor => |node| {
+                for (node.args) |arg| {
+                    effects.setUnion(try self.collectExpr(arg));
+                }
+            },
+            .match_ => |node| {
+                effects.setUnion(try self.collectExpr(node.scrutinee));
+                for (node.arms) |arm| {
+                    effects.setUnion(try self.collectExpr(arm.body));
+                }
+            },
+        }
+        return effects;
+    }
+
+    fn lookupEffects(self: *const ExprEffectCollector, name: []const u8) ?EffectSet {
+        if (self.fn_table.get(name)) |effects| return effects;
+        if (builtins.lookup(name)) |builtin| return builtin.effects;
+        return null;
+    }
+};
+
+pub fn collectEffectsInExpr(
+    alloc: Allocator,
+    module: *const ast.Module,
+    expr: *const ast.Expr,
+) Allocator.Error!EffectSet {
+    var collector = ExprEffectCollector.init(alloc, module);
+    try collector.buildFnTable();
+    return collector.collectExpr(expr);
+}
 
 pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!CheckResult {
     const arena = try gpa.create(std.heap.ArenaAllocator);

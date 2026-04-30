@@ -655,3 +655,145 @@ test "findHoverTarget: cursor on int_lit returns expr" {
     try testing.expect(target == .expr);
     try testing.expect(target.expr.* == .int_lit);
 }
+
+// ============================================================================
+// Phase 4.6 — contracts via LSP
+// ============================================================================
+
+test "TYP_CONTRACT_NOT_BOOL flows through to LSP publishDiagnostics" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq",
+        "fn bad(n: i64) -> i64\n" ++
+        "    requires n + 1\n" ++
+        "{\n" ++
+        "    return n\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return bad(5) }\n",
+    );
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_CONTRACT_NOT_BOOL\"") != null);
+}
+
+test "TYP_CONTRACT_HAS_EFFECTS flows through to LSP publishDiagnostics" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq",
+        "fn bad(s: str) -> i64\n" ++
+        "    requires print(s)\n" ++
+        "{\n" ++
+        "    return 0\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return bad(\"hi\") }\n",
+    );
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_CONTRACT_HAS_EFFECTS\"") != null);
+}
+
+test "TYP_RESULT_OUTSIDE_ENSURES flows through to LSP publishDiagnostics" {
+    const allocator = testing.allocator;
+    const open = try buildDidOpen(allocator, "file:///t.sq",
+        "fn bad() -> i64\n" ++
+        "    requires result > 0\n" ++
+        "{\n" ++
+        "    return 0\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return bad() }\n",
+    );
+    defer allocator.free(open);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+    try testing.expect(std.mem.indexOf(u8, diags, "\"code\":\"TYP_RESULT_OUTSIDE_ENSURES\"") != null);
+}
+
+test "hover on `result` inside ensures returns fn return type (i64)" {
+    const allocator = testing.allocator;
+    // Source has `ensures result >= 0` on line 2. `result` starts at col 12.
+    const source =
+        "fn pos(n: i64) -> i64\n" ++
+        "    requires n >= 0\n" ++
+        "    ensures result >= 0\n" ++
+        "{\n" ++
+        "    return n\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return pos(5) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 70, "file:///t.sq", 2, 12);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(70) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"i64\"") != null);
+}
+
+test "hover on contract predicate binary expr returns bool" {
+    const allocator = testing.allocator;
+    // Source has `requires n >= 0` on line 1. The binary expr `n >= 0` spans
+    // cols 13..19; col 15 is on the ` ` before `>=`, which finds the binary
+    // expr (deepest container) rather than its lhs/rhs.
+    const source =
+        "fn pos(n: i64) -> i64\n" ++
+        "    requires n >= 0\n" ++
+        "    ensures result >= 0\n" ++
+        "{\n" ++
+        "    return n\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return pos(5) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 71, "file:///t.sq", 1, 15);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(71) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"bool\"") != null);
+}
+
+test "hover on fn name with contracts returns signature including clauses" {
+    const allocator = testing.allocator;
+    // `pos` declaration starts at line 0 col 3.
+    const source =
+        "fn pos(n: i64) -> i64\n" ++
+        "    requires n >= 0\n" ++
+        "    ensures result >= 0\n" ++
+        "{\n" ++
+        "    return n\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return pos(5) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 72, "file:///t.sq", 0, 3);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(72) orelse return error.MissingHoverResponse;
+    // The plaintext signature must contain both `requires n >= 0` and
+    // `ensures result >= 0` — each on its own line in the hover string.
+    try testing.expect(std.mem.indexOf(u8, resp, "fn pos(n: i64) -> i64") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "requires n >= 0") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "ensures result >= 0") != null);
+}

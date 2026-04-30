@@ -510,6 +510,9 @@ pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarg
         switch (decl.*) {
             .fn_ => |*fn_decl| {
                 if (contains(fn_decl.name_span, byte_offset)) return .{ .fn_name = fn_decl };
+                for (fn_decl.contracts) |contract| {
+                    if (findHoverTargetInExpr(module, contract.expr, byte_offset)) |target| return target;
+                }
             },
             .enum_ => |*enum_decl| {
                 if (contains(enum_decl.name_span, byte_offset)) return .{ .enum_name = enum_decl };
@@ -601,7 +604,7 @@ fn findHoverTargetInExpr(module: *const squid.Module, expr: *const squid.Expr, b
                 if (findHoverTargetInExpr(module, arm.body, byte_offset)) |target| return target;
             }
         },
-        .int_lit, .bool_lit, .str_lit, .ident => {},
+        .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return .{ .expr = expr };
 }
@@ -651,7 +654,12 @@ fn buildHoverValue(
 fn findDeepestExpr(module: *const squid.Module, byte_offset: u32) ?*const squid.Expr {
     for (module.decls) |decl| {
         switch (decl) {
-            .fn_ => |fn_decl| if (findDeepestExprInBlock(fn_decl.body, byte_offset)) |expr| return expr,
+            .fn_ => |fn_decl| {
+                for (fn_decl.contracts) |contract| {
+                    if (findDeepestExprInExpr(contract.expr, byte_offset)) |expr| return expr;
+                }
+                if (findDeepestExprInBlock(fn_decl.body, byte_offset)) |expr| return expr;
+            },
             .enum_ => {},
         }
     }
@@ -714,7 +722,7 @@ fn findDeepestExprInExpr(expr: *const squid.Expr, byte_offset: u32) ?*const squi
                 if (findDeepestExprInExpr(arm.body, byte_offset)) |child| return child;
             }
         },
-        .int_lit, .bool_lit, .str_lit, .ident => {},
+        .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return expr;
 }
@@ -1061,6 +1069,13 @@ fn fnSignature(arena: Allocator, decl: *const squid.FnDecl) ![]const u8 {
     }
     try out.writer.writeAll(" -> ");
     try writeTypeExprText(&out.writer, decl.return_type);
+    for (decl.contracts) |contract| {
+        try out.writer.writeByte('\n');
+        try out.writer.writeAll("    ");
+        try out.writer.writeAll(contractKindText(contract.kind));
+        try out.writer.writeByte(' ');
+        try writeExprText(&out.writer, contract.expr);
+    }
     return out.toOwnedSlice();
 }
 
@@ -1116,6 +1131,87 @@ fn writeTypeExprText(w: *Io.Writer, ty: squid.TypeExpr) !void {
     }
 }
 
+fn writeExprText(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
+    try writeExprTextPrec(w, expr, 0);
+}
+
+fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) anyerror!void {
+    const prec = exprPrecedence(expr);
+    const wrapped = prec < parent_prec;
+    if (wrapped) try w.writeByte('(');
+    switch (expr.*) {
+        .int_lit => |node| try w.print("{d}", .{node.value}),
+        .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
+        .str_lit => |node| try writeStringLiteral(w, node.value),
+        .ident => |node| try w.writeAll(node.name),
+        .result_ref => try w.writeAll("result"),
+        .binary => |node| {
+            try writeExprTextPrec(w, node.lhs, prec);
+            try w.writeByte(' ');
+            try w.writeAll(binaryOpText(node.op));
+            try w.writeByte(' ');
+            try writeExprTextPrec(w, node.rhs, prec + 1);
+        },
+        .unary => |node| {
+            try w.writeByte('-');
+            try writeExprTextPrec(w, node.operand, prec);
+        },
+        .call => |node| {
+            try w.writeAll(node.callee.name);
+            try w.writeByte('(');
+            for (node.args, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeExprText(w, arg);
+            }
+            try w.writeByte(')');
+        },
+        .variant_ctor => |node| {
+            try w.writeAll(node.enum_name);
+            try w.writeByte('.');
+            try w.writeAll(node.variant_name);
+            if (node.args.len != 0) {
+                try w.writeByte('(');
+                for (node.args, 0..) |arg, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try writeExprText(w, arg);
+                }
+                try w.writeByte(')');
+            }
+        },
+        .match_ => |node| {
+            try w.writeAll("match ");
+            try writeExprText(w, node.scrutinee);
+            try w.writeAll(" { ... }");
+        },
+    }
+    if (wrapped) try w.writeByte(')');
+}
+
+fn exprPrecedence(expr: *const squid.Expr) u8 {
+    return switch (expr.*) {
+        .binary => |node| switch (node.op) {
+            .eq, .neq, .lt, .lte, .gt, .gte => 1,
+            .add, .sub => 2,
+        },
+        .unary => 3,
+        else => 4,
+    };
+}
+
+fn writeStringLiteral(w: *Io.Writer, value: []const u8) !void {
+    try w.writeByte('"');
+    for (value) |byte| {
+        switch (byte) {
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            else => try w.writeByte(byte),
+        }
+    }
+    try w.writeByte('"');
+}
+
 fn findFnDecl(module: *const squid.Module, name: []const u8) ?*const squid.FnDecl {
     for (module.decls) |*decl| {
         switch (decl.*) {
@@ -1143,6 +1239,26 @@ fn variantIndex(decl: *const squid.EnumDecl, name: []const u8) ?usize {
     return null;
 }
 
+fn contractKindText(kind: squid.ContractKind) []const u8 {
+    return switch (kind) {
+        .requires_ => "requires",
+        .ensures_ => "ensures",
+    };
+}
+
+fn binaryOpText(op: squid.BinaryOp) []const u8 {
+    return switch (op) {
+        .add => "+",
+        .sub => "-",
+        .eq => "==",
+        .neq => "!=",
+        .lt => "<",
+        .lte => "<=",
+        .gt => ">",
+        .gte => ">=",
+    };
+}
+
 fn contains(span: Span, byte_offset: u32) bool {
     return byte_offset >= span.start and byte_offset < span.end;
 }
@@ -1153,6 +1269,7 @@ fn exprSpan(expr: *const squid.Expr) Span {
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,
+        .result_ref => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,

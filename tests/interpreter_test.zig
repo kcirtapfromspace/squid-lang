@@ -665,3 +665,123 @@ test "option.sq runs to expected value" {
     defer testing.allocator.free(source);
     try expectOk(testing.allocator, source, 49);
 }
+
+// ============================================================================
+// Phase 4.6 — contracts runtime semantics
+// ============================================================================
+
+fn expectContractViolation(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    expected_kind: squid.ContractKind,
+) !void {
+    const result = try runSource(allocator, source);
+    switch (result) {
+        .ok => |v| {
+            std.debug.print("expected contract_violation, got ok={d}\n", .{v});
+            return error.ExpectedRuntimeError;
+        },
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.contract_violation, e.kind);
+            const ck = e.contract_kind orelse return error.MissingContractKind;
+            try testing.expectEqual(expected_kind, ck);
+        },
+    }
+}
+
+test "contracts: requires passes, body runs cleanly" {
+    try expectOk(testing.allocator,
+        \\fn pos(n: i64) -> i64
+        \\    requires n >= 0
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return pos(7) }
+    , 7);
+}
+
+test "contracts: requires fails with negative input → contract_violation requires" {
+    try expectContractViolation(testing.allocator,
+        \\fn pos(n: i64) -> i64
+        \\    requires n >= 0
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return pos(0 - 1) }
+    , .requires_);
+}
+
+test "contracts: ensures fails when body returns wrong shape → contract_violation ensures" {
+    try expectContractViolation(testing.allocator,
+        \\fn neg() -> i64
+        \\    ensures result >= 0
+        \\{
+        \\    return 0 - 1
+        \\}
+        \\fn main() -> i64 { return neg() }
+    , .ensures_);
+}
+
+test "contracts: multi-clause requires fails on second clause (span check)" {
+    // First clause passes (a >= 0), second fails (b >= 0 with b = -1).
+    // Lock the failure span to point at the SECOND predicate, not the first.
+    const allocator = testing.allocator;
+    const source =
+        \\fn add(a: i64, b: i64) -> i64
+        \\    requires a >= 0
+        \\    requires b >= 0
+        \\    ensures result == a + b
+        \\{
+        \\    return a + b
+        \\}
+        \\fn main() -> i64 { return add(1, 0 - 1) }
+    ;
+    const result = try runSource(allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.contract_violation, e.kind);
+            const ck = e.contract_kind orelse return error.MissingContractKind;
+            try testing.expectEqual(squid.ContractKind.requires_, ck);
+            const start: usize = @intCast(e.span.start);
+            const end: usize = @intCast(e.span.end);
+            // The span should match the SECOND predicate (`b >= 0`), not the first.
+            try testing.expectEqualStrings("b >= 0", source[start..end]);
+        },
+    }
+}
+
+test "contracts: ensures sees original arg values, not mutated locals" {
+    // Body snapshots n into `original`, then mutates n. Body returns
+    // `original` (= 5). Ensures predicate `result == n` references `n` —
+    // because contracts see ORIGINAL argument values, `n` resolves to 5
+    // (not the mutated 99), so the predicate is `5 == 5` and passes.
+    //
+    // If the implementation incorrectly used the mutated local, `n`
+    // would be 99 and the predicate `5 == 99` would fail with
+    // contract_violation ensures.
+    try expectOk(testing.allocator,
+        \\fn snapshot(n: i64) -> i64
+        \\    ensures result == n
+        \\{
+        \\    let original = n
+        \\    n = 99
+        \\    return original
+        \\}
+        \\fn main() -> i64 { return snapshot(5) }
+    , 5);
+}
+
+test "contracts: clean run with both requires and ensures passing" {
+    try expectOk(testing.allocator,
+        \\fn checked_add(a: i64, b: i64) -> i64
+        \\    requires a >= 0
+        \\    requires b >= 0
+        \\    ensures result == a + b
+        \\    ensures result >= 0
+        \\{
+        \\    return a + b
+        \\}
+        \\fn main() -> i64 { return checked_add(2, 3) }
+    , 5);
+}

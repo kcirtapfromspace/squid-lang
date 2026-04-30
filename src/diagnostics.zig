@@ -409,6 +409,35 @@ pub fn buildType(
                 ),
             );
         },
+        .contract_not_bool => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            const clause_kind = contractKindText(x.clause_kind);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this {s} clause has type `{s}`", .{ clause_kind, actual }),
+                try std.fmt.allocPrint(arena, "{s} clause must be `bool`, got `{s}`", .{ clause_kind, actual }),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .contract_has_effects => |x| blk: {
+            const effects = try effectSetString(arena, x.effects);
+            const clause_kind = contractKindText(x.clause_kind);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this {s} clause invokes effects: {s}", .{ clause_kind, effects }),
+                try std.fmt.allocPrint(arena, "contract clause must be pure; got effects: {s}", .{effects}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .result_outside_ensures => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.span,
+            "`result` is only available in `ensures` clauses",
+            "`result` cannot be used outside an `ensures` clause",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
     };
 }
 
@@ -505,6 +534,9 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .cannot_infer_variant_type => "TYP_CANNOT_INFER_VARIANT_TYPE",
         .assign_to_undefined => "TYP_ASSIGN_TO_UNDEFINED",
         .assign_type_mismatch => "TYP_ASSIGN_TYPE_MISMATCH",
+        .contract_not_bool => "TYP_CONTRACT_NOT_BOOL",
+        .contract_has_effects => "TYP_CONTRACT_HAS_EFFECTS",
+        .result_outside_ensures => "TYP_RESULT_OUTSIDE_ENSURES",
     };
 }
 
@@ -578,6 +610,30 @@ fn typeString(arena: Allocator, module: *const squid.Module, ty: *const squid.Ty
     errdefer out.deinit();
     try squid.formatType(ty, module, &out.writer);
     return out.toOwnedSlice();
+}
+
+fn effectSetString(arena: Allocator, effects: squid.EffectSet) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    var first = true;
+    var iter = effects.iterator();
+    while (iter.next()) |effect| {
+        if (first) {
+            first = false;
+        } else {
+            try out.writer.writeAll(", ");
+        }
+        try out.writer.writeAll(@tagName(effect));
+    }
+    if (first) try out.writer.writeAll("<none>");
+    return out.toOwnedSlice();
+}
+
+fn contractKindText(kind: squid.ContractKind) []const u8 {
+    return switch (kind) {
+        .requires_ => "requires",
+        .ensures_ => "ensures",
+    };
 }
 
 fn sliceSpan(source: []const u8, span: Span) []const u8 {

@@ -236,6 +236,19 @@ fn writeTypeErrorJson(
             try fields.type_("actual", module, x.actual);
             try endFieldsClose(&fields);
         },
+        .contract_not_bool => |x| {
+            var fields = try beginFields(w);
+            try fields.string("clause_kind", contractKindText(x.clause_kind));
+            try fields.type_("actual", module, x.actual);
+            try endFieldsClose(&fields);
+        },
+        .contract_has_effects => |x| {
+            var fields = try beginFields(w);
+            try fields.string("clause_kind", contractKindText(x.clause_kind));
+            try fields.effects("effects", x.effects);
+            try endFieldsClose(&fields);
+        },
+        .result_outside_ensures => try writeEmptyFieldsClose(w),
     }
 }
 
@@ -439,6 +452,23 @@ const FieldWriter = struct {
         try self.w.writeByte('"');
     }
 
+    fn effects(self: *FieldWriter, key: []const u8, value: squid.EffectSet) !void {
+        try self.sep();
+        try writeJsonString(self.w, key);
+        try self.w.writeAll(":[");
+        var first_effect = true;
+        var iter = value.iterator();
+        while (iter.next()) |effect| {
+            if (first_effect) {
+                first_effect = false;
+            } else {
+                try self.w.writeByte(',');
+            }
+            try writeJsonString(self.w, @tagName(effect));
+        }
+        try self.w.writeByte(']');
+    }
+
     fn sep(self: *FieldWriter) !void {
         if (self.first) {
             self.first = false;
@@ -455,6 +485,13 @@ fn beginFields(w: *Io.Writer) !FieldWriter {
 
 fn endFieldsClose(fields: *FieldWriter) !void {
     try fields.w.writeAll("}}\n");
+}
+
+fn contractKindText(kind: squid.ContractKind) []const u8 {
+    return switch (kind) {
+        .requires_ => "requires",
+        .ensures_ => "ensures",
+    };
 }
 
 pub fn codeForLexErrorKind(kind: squid.LexErrorKind) []const u8 {

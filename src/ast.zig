@@ -15,6 +15,7 @@ pub const FnDecl = struct {
     params: []const Param,
     effects: []const EffectRef,
     return_type: TypeExpr,
+    contracts: []const ContractClause,
     body: Block,
     span: Span,
 };
@@ -42,6 +43,17 @@ pub const Param = struct {
 
 pub const EffectRef = struct {
     name: []const u8,
+    span: Span,
+};
+
+pub const ContractKind = enum {
+    requires_,
+    ensures_,
+};
+
+pub const ContractClause = struct {
+    kind: ContractKind,
+    expr: *const Expr,
     span: Span,
 };
 
@@ -114,6 +126,7 @@ pub const Expr = union(enum) {
     bool_lit: BoolLit,
     str_lit: StrLit,
     ident: Ident,
+    result_ref: ResultRef,
     binary: BinaryExpr,
     unary: UnaryExpr,
     call: CallExpr,
@@ -138,6 +151,10 @@ pub const StrLit = struct {
 
 pub const Ident = struct {
     name: []const u8,
+    span: Span,
+};
+
+pub const ResultRef = struct {
     span: Span,
 };
 

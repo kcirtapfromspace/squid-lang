@@ -656,3 +656,148 @@ test "squidc fmt rejects --stdin with path argument with usage exit 2" {
     try testing.expectEqualStrings("", outcome.stdout);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "usage:") != null);
 }
+
+// ============================================================================
+// Phase 4.6 — contracts CLI integration
+// ============================================================================
+
+test "squidc check JSON for TYP_CONTRACT_NOT_BOOL carries clause_kind + actual" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn bad(n: i64) -> i64
+        \\    requires n + 1
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return bad(5) }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_CONTRACT_NOT_BOOL\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"clause_kind\":\"requires\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"actual\":\"i64\"") != null);
+}
+
+test "squidc check JSON for TYP_CONTRACT_HAS_EFFECTS carries clause_kind + effects" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Use a bool-returning helper with !io to isolate the effects diagnostic
+    // from the not-bool diagnostic. `print(s)` directly would emit BOTH.
+    const source =
+        \\fn check(s: str) !io -> bool {
+        \\    print(s)
+        \\    return true
+        \\}
+        \\fn bad(s: str) -> i64
+        \\    requires check(s)
+        \\{
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return bad("hi") }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_CONTRACT_HAS_EFFECTS\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"clause_kind\":\"requires\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"effects\":[\"io\"]") != null);
+    // The not-bool diagnostic must NOT appear (the helper returns bool).
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_CONTRACT_NOT_BOOL\"") == null);
+}
+
+test "squidc check JSON for TYP_RESULT_OUTSIDE_ENSURES" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn bad() -> i64
+        \\    requires result > 0
+        \\{
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return bad() }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_RESULT_OUTSIDE_ENSURES\"") != null);
+}
+
+test "squidc run: contract_violation requires reaches stderr text" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn pos(n: i64) -> i64
+        \\    requires n >= 0
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return pos(0 - 1) }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "contract_violation") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "requires") != null);
+}
+
+test "squidc run: contract_violation ensures reaches stderr text" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn neg() -> i64
+        \\    ensures result >= 0
+        \\{
+        \\    return 0 - 1
+        \\}
+        \\fn main() -> i64 { return neg() }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "contract_violation") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "ensures") != null);
+}

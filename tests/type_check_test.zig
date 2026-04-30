@@ -787,3 +787,97 @@ test "effect-check skipped when typecheck fails" {
     try testing.expect(outcome.check_result.type_errors.len > 0);
     try testing.expectEqual(@as(usize, 0), outcome.check_result.effect_errors.len);
 }
+
+// ============================================================================
+// Phase 4.6 — contracts type-checking
+// ============================================================================
+
+test "contracts: clean requires + ensures with bool predicates typechecks" {
+    try expectClean(testing.allocator,
+        \\fn pos(n: i64) -> i64
+        \\    requires n >= 0
+        \\    ensures result >= 0
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return pos(5) }
+    );
+}
+
+test "contracts: predicate with i64 type → TYP_CONTRACT_NOT_BOOL" {
+    try expectKinds(testing.allocator,
+        \\fn bad(n: i64) -> i64
+        \\    requires n + 1
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return bad(5) }
+    , &.{.contract_not_bool});
+}
+
+test "contracts: ensures with i64 result expression → TYP_CONTRACT_NOT_BOOL" {
+    // `ensures result` — predicate is the i64 result, not a bool.
+    try expectKinds(testing.allocator,
+        \\fn bad() -> i64
+        \\    ensures result
+        \\{
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return bad() }
+    , &.{.contract_not_bool});
+}
+
+test "contracts: result in requires clause → TYP_RESULT_OUTSIDE_ENSURES" {
+    try expectKinds(testing.allocator,
+        \\fn bad() -> i64
+        \\    requires result > 0
+        \\{
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return bad() }
+    , &.{.result_outside_ensures});
+}
+
+test "contracts: predicate calls effectful fn (bool return) → TYP_CONTRACT_HAS_EFFECTS only" {
+    // Helper has !io and returns bool — isolates the effects error from the
+    // not-bool error. Without the bool return, `print(s)` (unit) would
+    // trigger BOTH contract_has_effects AND contract_not_bool.
+    try expectKinds(testing.allocator,
+        \\fn check(s: str) !io -> bool {
+        \\    print(s)
+        \\    return true
+        \\}
+        \\fn bad(s: str) -> i64
+        \\    requires check(s)
+        \\{
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return bad("hi") }
+    , &.{.contract_has_effects});
+}
+
+test "contracts: predicate calls pure helper fn typechecks" {
+    try expectClean(testing.allocator,
+        \\fn is_valid(n: i64) -> bool { return n >= 0 }
+        \\fn pos(n: i64) -> i64
+        \\    requires is_valid(n)
+        \\    ensures result >= 0
+        \\{
+        \\    return n
+        \\}
+        \\fn main() -> i64 { return pos(5) }
+    );
+}
+
+test "contracts: ensures references param + result of correct types" {
+    try expectClean(testing.allocator,
+        \\fn checked_add(a: i64, b: i64) -> i64
+        \\    requires a >= 0
+        \\    requires b >= 0
+        \\    ensures result == a + b
+        \\{
+        \\    return a + b
+        \\}
+        \\fn main() -> i64 { return checked_add(1, 2) }
+    );
+}

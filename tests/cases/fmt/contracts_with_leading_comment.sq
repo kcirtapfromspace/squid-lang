@@ -1,0 +1,11 @@
+fn pos(n: i64) -> i64
+    // input must be non-negative
+    requires n >= 0
+    ensures result >= 0
+{
+    return n
+}
+
+fn main() -> i64 {
+    return pos(5)
+}

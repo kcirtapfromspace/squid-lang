@@ -389,3 +389,49 @@ test "idempotency: fmt(fmt(s)) == fmt(s) for every .sq under examples/" {
 test "idempotency: fmt(fmt(s)) == fmt(s) for every .sq under tests/cases/fmt/" {
     try forEachSqFile(testing.allocator, "tests/cases/fmt", &checkIdempotent);
 }
+
+// ============================================================================
+// Phase 4.6 — contracts canonical shape
+// ============================================================================
+
+test "fn with single requires + ensures pushes { to its own line at fn indent" {
+    try expectFormat(
+        "fn pos(n: i64) -> i64 requires n >= 0 ensures result >= 0 { return n }\nfn main() -> i64 { return pos(5) }\n",
+        "fn pos(n: i64) -> i64\n    requires n >= 0\n    ensures result >= 0\n{\n    return n\n}\n\nfn main() -> i64 {\n    return pos(5)\n}\n",
+    );
+}
+
+test "fn without contracts keeps inline { unchanged" {
+    try expectFormat(
+        "fn add(a: i64, b: i64) -> i64 { return a + b }\nfn main() -> i64 { return add(1, 2) }\n",
+        "fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n\nfn main() -> i64 {\n    return add(1, 2)\n}\n",
+    );
+}
+
+test "contracts: multi-clause source order preserved" {
+    // ensures-then-requires order is preserved (formatter does NOT reorder).
+    try expectFormat(
+        "fn f(a: i64) -> i64 ensures result >= 0 requires a >= 0 { return a }\nfn main() -> i64 { return f(5) }\n",
+        "fn f(a: i64) -> i64\n    ensures result >= 0\n    requires a >= 0\n{\n    return a\n}\n\nfn main() -> i64 {\n    return f(5)\n}\n",
+    );
+}
+
+test "contracts_basic.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/contracts_basic.sq");
+    try expectFormat(src, src);
+}
+
+test "contracts_multi_clause.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/contracts_multi_clause.sq");
+    try expectFormat(src, src);
+}
+
+test "contracts_with_leading_comment.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/contracts_with_leading_comment.sq");
+    try expectFormat(src, src);
+}
+
+test "contracts_with_trailing_comment.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/contracts_with_trailing_comment.sq");
+    try expectFormat(src, src);
+}

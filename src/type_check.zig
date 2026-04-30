@@ -62,6 +62,9 @@ pub const TypeErrorKind = enum {
     cannot_infer_variant_type,
     assign_to_undefined,
     assign_type_mismatch,
+    contract_not_bool,
+    contract_has_effects,
+    result_outside_ensures,
 };
 
 pub const TypeError = union(TypeErrorKind) {
@@ -220,6 +223,22 @@ pub const TypeError = union(TypeErrorKind) {
         span: Span,
         fn_name_span: Span,
     },
+    contract_not_bool: struct {
+        actual: *const Type,
+        clause_kind: ast.ContractKind,
+        span: Span,
+        fn_name_span: Span,
+    },
+    contract_has_effects: struct {
+        effects: effect_check.EffectSet,
+        clause_kind: ast.ContractKind,
+        span: Span,
+        fn_name_span: Span,
+    },
+    result_outside_ensures: struct {
+        span: Span,
+        fn_name_span: Span,
+    },
 };
 
 pub const StaticCheckResult = struct {
@@ -283,6 +302,7 @@ const LocalEnv = struct {
     alloc: Allocator,
     fn_name_span: Span,
     return_type: *const Type,
+    result_ref_allowed: bool = false,
     bindings: std.ArrayList(LocalBinding) = .empty,
 
     fn lookup(self: *const LocalEnv, name: []const u8) ?*const Type {
@@ -647,7 +667,57 @@ const Checker = struct {
             try env.bind(param.name, param_type);
         }
 
+        try self.checkContracts(decl_index, &env, sig.decl.contracts);
         try self.walkBlock(decl_index, &env, sig.decl.body);
+    }
+
+    fn checkContracts(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        contracts: []const ast.ContractClause,
+    ) Allocator.Error!void {
+        for (contracts) |clause| {
+            try self.checkContractClause(decl_index, env, clause);
+        }
+    }
+
+    fn checkContractClause(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        clause: ast.ContractClause,
+    ) Allocator.Error!void {
+        const scope_mark = env.bindings.items.len;
+        defer env.bindings.shrinkRetainingCapacity(scope_mark);
+
+        const previous_result_ref_allowed = env.result_ref_allowed;
+        env.result_ref_allowed = clause.kind == .ensures_;
+        defer env.result_ref_allowed = previous_result_ref_allowed;
+
+        const actual = try self.checkExpr(decl_index, env, clause.expr, self.bool_type, false);
+        if (!equal(actual, self.bool_type) and !isErr(actual)) {
+            try self.pushBodyError(decl_index, .{
+                .contract_not_bool = .{
+                    .actual = actual,
+                    .clause_kind = clause.kind,
+                    .span = exprSpan(clause.expr),
+                    .fn_name_span = env.fn_name_span,
+                },
+            });
+        }
+
+        const effects = try effect_check.collectEffectsInExpr(self.alloc, self.module, clause.expr);
+        if (!effects.eql(.empty)) {
+            try self.pushBodyError(decl_index, .{
+                .contract_has_effects = .{
+                    .effects = effects,
+                    .clause_kind = clause.kind,
+                    .span = exprSpan(clause.expr),
+                    .fn_name_span = env.fn_name_span,
+                },
+            });
+        }
     }
 
     fn walkBlock(self: *Checker, decl_index: usize, env: *LocalEnv, block: ast.Block) Allocator.Error!void {
@@ -781,6 +851,16 @@ const Checker = struct {
             .ident => |node| env.lookup(node.name) orelse blk: {
                 try self.pushBodyError(decl_index, .{
                     .undefined_identifier = .{
+                        .span = node.span,
+                        .fn_name_span = env.fn_name_span,
+                    },
+                });
+                break :blk self.err_type;
+            },
+            .result_ref => |node| blk: {
+                if (env.result_ref_allowed) break :blk env.return_type;
+                try self.pushBodyError(decl_index, .{
+                    .result_outside_ensures = .{
                         .span = node.span,
                         .fn_name_span = env.fn_name_span,
                     },
@@ -1698,6 +1778,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,
+        .result_ref => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,

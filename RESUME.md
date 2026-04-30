@@ -19,7 +19,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 3 | Real type system | done | Phase 3 commit |
 | 4 | LLM ergonomics: JSON diagnostics + Phase 3 errata closeouts | done | Phase 4 commit |
 | 4.5 | Formatter (lexer comment side-channel + `squidc fmt`) | done | Phase 4.5 commit |
-| 4.6 | Contracts (pre/post conditions) | pending | — |
+| 4.6 | Contracts (`requires` / `ensures` runtime-checked) | done | Phase 4.6 commit |
 | 4.7 | LSP (`squidc lsp`, JSON-RPC stdio, diagnostics + hover + formatting) | done | Phase 4.7 commit |
 | 5 | LLVM backend | pending | — |
 | 6 | Stdlib + benchmarks | pending | — |
@@ -60,12 +60,12 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 4.6 / 5 kickoff
+## Phase 5 / 6 kickoff
 
-Phase 4.5 (formatter) and Phase 4.7 (LSP) both closed. Phase 4.x ergonomics surface is complete. Pick up next:
+Phase 4 ergonomics surface is now fully closed (4.5 formatter + 4.6 contracts + 4.7 LSP). Pick up next:
 
-- **Phase 4.6 (contracts)**: Pre/post conditions on fns. Big design round needed — boolean expressions only? Quantifiers? Checked at runtime, statically, or both? Do contracts participate in effect checking? Touches parser, AST, type_check, interpreter, and (if checked statically) a constraint solver. Could land on top of the Phase 4.7 LSP for editor-facing contract diagnostics with no extra infrastructure.
-- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Per-Expr type info now exposed via `StaticCheckResult.expr_types` (Phase 4.7 prerequisite) — useful for codegen.
+- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Per-Expr type info exposed via `StaticCheckResult.expr_types` (Phase 4.7 prerequisite) — useful for codegen. Contracts (Phase 4.6) compile to runtime asserts in the LLVM emit; the existing args_env snapshot pattern translates to "save params at fn entry, refer to them in postcondition emit."
+- **Phase 6 (stdlib + benchmarks)**: After LLVM. Comparison vs C/Rust/Zig per `SQUID.md` thesis.
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
@@ -78,6 +78,17 @@ Specific Phase 4.5 deferrals that a future phase should pick up:
 - **Block comments `/* */`** — not lexed; deferred until there's a real need.
 - **Width-aware formatting** — rule-based v0 may want a Wadler/Leijen-style document IR if generics make argument lists unreadable. Migration cost discussed in `docs/fmt.md`.
 - **`runSquidcStdin` sequential pipe drain** — fine for current outputs; switch to concurrent pipe draining if a future test exercises large stderr.
+
+Specific Phase 4.6 deferrals that a future phase should pick up:
+- **Static verification via SMT** — runtime-only in v0. A future static prover (Dafny/Spark-style) would consume the same `ContractClause` AST.
+- **Quantifiers (∀ / ∃)** — predicates are scalar boolean expressions only. Adding quantifiers needs a constraint-solver-grade backend.
+- **`&&` / `||` boolean operators** — multi-clause implicit-AND covers conjunction; disjunction needs the operators (defer until real demand surfaces).
+- **`old()` for two-state postconditions** — Squid is value-semantics-only across calls today; nothing mutates that needs `old()`. Revisit if/when reference semantics arrive.
+- **Contracts on closures / traits / classes** — Squid has none of those constructs.
+- **Release-mode contract elision** — always-on at runtime by design. A `--no-contracts` flag would be a footgun without strong static-prover backing.
+- **Predicate failure span below clause level** — multi-clause provides user-controllable grain; sub-expression blame would need a richer evaluation outcome shape.
+- **`evalContracts` ensures-skip on body fall-through** — `interpreter.zig:182` returns `.value = .unit` when body completes without `return`, silently skipping ensures. Reachable only for unit-returning fns; structurally fine; worth a one-line clarifying comment in a future cleanup.
+- **`collectEffectsInExpr` rebuilds fn_table per call** — O(decls × clauses) work. Lift the table to the typechecker arena for O(decls + clauses).
 
 Specific Phase 4.7 deferrals that a future phase should pick up:
 - **Declaration-site hover for params, let-bindings, and type names** — locked v0 scope skips these. Use sites are covered through Expr hover. Adding them needs a small AST walk extension (see `docs/lsp.md` "Hover scope").
@@ -117,12 +128,28 @@ All locked Phase 4.7 acceptance criteria covered:
 
 Test count delta: 230 → 256 (+26 LSP cases).
 
+## Phase 4.6 acceptance criteria — closed
+
+All locked Phase 4.6 acceptance criteria covered:
+- New keywords `requires`, `ensures`, `result` reserved in lexer + token. Parser produces `Expr.result_ref` for `kw_result` in expression position.
+- AST: `FnDecl.contracts: []const ContractClause` (single tagged slice, source order preserved). `ContractKind { requires_, ensures_ }`. `ContractClause { kind, expr, span }`.
+- Parser: contracts between return type and body's `{`. Single-line constraint enforced (newline between keyword and predicate is a parse error). Trailing comments after a clause work via the existing comment side-channel.
+- Type-check: predicate must be `bool` (`TYP_CONTRACT_NOT_BOOL`), predicate must be pure (`TYP_CONTRACT_HAS_EFFECTS`), `result` only in ensures (`TYP_RESULT_OUTSIDE_ENSURES`).
+- Effect collector (`effect_check.collectEffectsInExpr`) used for purity check.
+- Interpreter: args snapshot on entry → `requires` against snapshot → body → `ensures` against snapshot+`result` (frozen-args postcondition semantics). New runtime-error kind `contract_violation` with `contract_kind` tag.
+- Formatter: contract clauses on their own lines at fn-indent + 4; `{` pushed to fn-indent line when contracts present.
+- LSP: `fnSignature` includes contract clauses in plaintext hover. Hover on `result` returns fn return type. Hover on contract predicate expression returns its inferred type. New TYP codes flow through `src/diagnostics.zig` with no new LSP diagnostic code.
+- CLI: `squidc check` JSON for the 3 new codes (with `clause_kind`, `actual`/`effects` fields). `squidc run` text-renders `contract_violation` with `requires`/`ensures` distinction. `squidc parse` output includes `(contracts (requires <expr>) (ensures <expr>) ...)` after `(effects ...)`.
+- Corpus fixtures: `tests/cases/fmt/contracts_basic.sq`, `contracts_multi_clause.sq`, `contracts_with_leading_comment.sq`, `contracts_with_trailing_comment.sq` — all canonical, picked up by the formatter idempotency walk.
+
+Test count delta: 256 → 295 (+39 across Phase 4.6: +1 lexer + +7 parser + +6 interpreter + +7 type-check + +5 cli + +6 lsp + +7 formatter).
+
 ## State of the repo right now
 
-After Phase 4.7 close:
-- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, Phase 4, Phase 4.5, and Phase 4.7 commits.
-- Working tree clean (after Phase 4.7 commit).
-- `zig build` and `zig build test` both green (**256 tests**: 19 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 24 cli + 5 diagnostics_codes + 43 formatter + 26 lsp).
+After Phase 4.6 close:
+- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, Phase 4, Phase 4.5, Phase 4.7, and Phase 4.6 commits.
+- Working tree clean (after Phase 4.6 commit).
+- `zig build` and `zig build test` both green (**295 tests**: 20 lexer + 28 parser + 48 interpreter + 24 effect_check + 59 type_check + 29 cli + 5 diagnostics_codes + 50 formatter + 32 lsp).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
 - `./zig-out/bin/squidc check examples/fib.sq` → exit 0 silent (full pipeline clean, default JSON format).
@@ -140,8 +167,11 @@ After Phase 4.7 close:
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` → `832040`.
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/option.sq` → `49`.
 - `./zig-out/bin/squidc lsp` reads JSON-RPC from stdin (Phase 4.7). The full session `initialize → initialized → didOpen(<broken hello.sq>) → shutdown → exit` produces `EFF_MISSING_EFFECT` diagnostic with `relatedInformation` and exits 0.
+- `./zig-out/bin/squidc check` on a fn with `requires n + 1` (predicate type i64) emits JSON `TYP_CONTRACT_NOT_BOOL` with `clause_kind: "requires"` and `actual: "i64"` (Phase 4.6).
+- `./zig-out/bin/squidc run` on a fn whose `requires n >= 0` is violated by negative input prints `runtime error: contract_violation requires at <span>` to stderr and exits 1 (Phase 4.6).
+- `./zig-out/bin/squidc fmt` renders contract clauses canonically (each on its own indented line, `{` pushed to fn-indent line when contracts are present).
 
-If any of those aren't true, fix that before starting Phase 4.6/5.
+If any of those aren't true, fix that before starting Phase 5/6.
 
 ## Phase 2 errata (for posterity)
 

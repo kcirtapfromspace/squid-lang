@@ -5171,3 +5171,784 @@ Phase 4.7 ready to close. `RESUME.md` updated next; commit follows.
 Both reviews resolved. Test count delta from Phase 4.5 close: 230 → 256 (+26 LSP cases — slightly over the locked target of "~15"). The new modules (`src/diagnostics.zig`, `src/source_map.zig`, `src/lsp.zig`) and the typechecker side-table (`StaticCheckResult.expr_types`) are in place. `RESUME.md` will mark Phase 4.7 done, list deferrals (declaration-site hover for params/lets/type names; the three Round 4 spec-compliance polish items: notifications-with-id null response, `logMessage` ts:0 placeholder, future `MarkupContent`/markdown hover), and update the state-of-repo block with new fmt+lsp smokes.
 
 Pickup options for the next phase: 4.6 (contracts) or 5 (LLVM backend). Phase 4.x ergonomics surface is now complete.
+
+## Phase 4.6 Round 1 — Design proposal (Claude)
+
+Phase 4.6 adds **contracts** — `requires` and `ensures` clauses on fn declarations — checked at runtime. Squid's thesis is "every effect is visible at the call site"; contracts extend this to "every precondition and postcondition is visible at the signature." A function whose effects AND contracts are part of its written shape is one whose entire interface an LLM (or human) can understand without reading the body.
+
+The big scope question for v0 is static-vs-runtime checking. I propose runtime-only for Phase 4.6 — aligns with the project's "tree-walking interpreter first, LLVM later" pattern, no SMT solver dependency, and even runtime checks catch real bugs that would otherwise be silent. Static verification is a natural Phase 5+ extension.
+
+### Scope decision (proposed lock)
+
+In:
+- New `requires <expr>` and `ensures <expr>` clauses on fn declarations.
+- Multiple clauses allowed (implicit AND between them).
+- Source order in the AST is preserved (for reproducible error messages and for diagnostic `decl_redeclared`-style line numbers).
+- Predicate expressions are normal Squid expressions over fn params; in `ensures`, the magic identifier `result` is bound to the return value.
+- Predicates must have type `bool` (typechecker rejects otherwise).
+- Predicates must be **pure** — no `!io`, `!net`, `!fs`, `!alloc`, `!panic`, `!rand`, `!time`. Effect checker rejects otherwise.
+- Runtime semantics: `requires` evaluated on fn entry (after binding params, before body); `ensures` evaluated on fn exit (after body produces value, before returning to caller). Failure → new runtime error kind `contract_violation`, span = the failing clause.
+- New diagnostic codes: `TYP_CONTRACT_NOT_BOOL`, `TYP_CONTRACT_HAS_EFFECTS`. Run-time error reported via existing runtime-error path (not LSP-published; LSP only handles static diagnostics).
+- Formatter: contract clauses each on their own line, indented 4 spaces from the `fn` keyword; the body's `{` is pushed to its own line (column 0) when any contracts are present.
+- `tests/cases/fmt/contracts_*.sq` corpus fixtures.
+- `docs/contracts.md` — protocol/grammar/semantics reference.
+
+Out (deferred to a later phase or never):
+- Static verification via SMT solver. The runtime checks are enough for v0.
+- Universal/existential quantifiers (`∀`, `∃`).
+- Boolean conjunction (`&&`) and disjunction (`||`) operators. Squid doesn't have them today; multi-clause implicit-AND covers the common cases. If future demand surfaces, they're a separate small grammar extension.
+- Contracts on closures or anonymous fns (we don't have those yet).
+- Class invariants (we don't have classes).
+- Contract inheritance / refinement.
+- Contracts as types ("refinement types").
+- `old(expr)` for two-state postconditions referencing pre-call values. Squid is value-semantics-only today; nothing mutates across a call. Defer.
+- Diagnostics for "this clause is trivially true / false" — the typechecker doesn't prove. Just type/effect-checks.
+
+### Syntax (proposed lock)
+
+```
+fn divide(a: i64, b: i64) -> i64
+    requires b != 0
+    ensures result > 0
+{
+    return a / b
+}
+```
+
+Rules:
+- `requires` and `ensures` are new keywords. Each takes a single expression (the predicate).
+- Clauses appear AFTER the return type and BEFORE the body's `{`.
+- Multiple clauses allowed in any order (source order preserved); semantics is conjunction.
+- Each clause on its own line. Whitespace between `requires` (or `ensures`) and the predicate is one space.
+- When any contracts are present, the body's `{` goes on its own line at column 0; otherwise the existing inline `{` form is preserved. (See "Formatter" below.)
+- `result` is a magic identifier valid only inside `ensures` clause expressions. Type = fn return type. Outside `ensures`, `result` is undefined (TYP_UNDEFINED_IDENTIFIER).
+
+Compact form (no contracts) — unchanged:
+```
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+```
+
+### AST shape (proposed lock)
+
+```zig
+pub const ContractClause = struct {
+    kind: ContractKind,        // .requires_ or .ensures_
+    expr: *const Expr,
+    span: Span,                // covers `requires <expr>` or `ensures <expr>`
+};
+
+pub const ContractKind = enum { requires_, ensures_ };
+
+pub const FnDecl = struct {
+    // ... existing fields ...
+    contracts: []const ContractClause,  // NEW; source order
+};
+```
+
+Rationale for one combined slice (vs separate `requires_clauses` / `ensures_clauses` slices): preserves source order, simpler to iterate at runtime, and the typecheck/interpreter passes need to distinguish kinds via the tag anyway.
+
+### Type-check semantics (proposed lock)
+
+For each `requires` clause:
+1. Type-check the predicate in the fn's local scope (params bound). `result` is NOT in scope.
+2. Assert predicate type == `bool`. Otherwise emit `TYP_CONTRACT_NOT_BOOL` with span = clause expression span, primary message "requires clause must be `bool`, got `<actual>`".
+3. The predicate's expr_types entries are added to the StaticCheckResult side-table (so LSP hover works on contract expressions).
+
+For each `ensures` clause:
+1. Type-check the predicate in the fn's local scope (params bound) PLUS `result: <RetType>`.
+2. Assert predicate type == `bool`. Otherwise emit `TYP_CONTRACT_NOT_BOOL`.
+
+Effect checking:
+- After type-check passes, the effect checker runs over each contract clause's expression.
+- If the clause's effect set is non-empty, emit `TYP_CONTRACT_HAS_EFFECTS` with span = clause expression span, primary message "contract clause must be pure; got effects: <list>".
+- (Note: this lives in the type phase, not the effect phase, because contract effect violations are about the predicate, not the fn body. The `code` is `TYP_CONTRACT_HAS_EFFECTS`, reusing the type-error infrastructure.)
+
+### Runtime semantics (proposed lock)
+
+```zig
+RuntimeErrorKind { ... existing ..., contract_violation }
+
+pub const ContractViolationKind = enum { requires_, ensures_ };
+
+pub const RuntimeError = struct {
+    kind: RuntimeErrorKind,
+    span: Span,
+    // For .contract_violation only:
+    contract_kind: ?ContractViolationKind = null,
+};
+```
+
+Interpreter changes:
+- On fn entry (after binding params, before stmts): for each `requires` clause in source order, evaluate its expression. If any clause:
+  - errors on evaluation (e.g. division by zero in the predicate itself): propagate that runtime error normally.
+  - returns `false`: produce `contract_violation { kind = .requires_, span = clause.span }`. Halt.
+- On fn exit (just before returning value to caller): bind `result` in local env to the return value, then for each `ensures` clause in source order: evaluate. Same handling on `false` (`kind = .ensures_`).
+- The blame model: `requires` failures are conventionally the CALLER's fault; `ensures` failures are the CALLEE's fault. The runtime error kind tag carries this distinction; CLI text rendering will phrase accordingly. The span always points at the contract clause inside the callee fn (the violation's source location); we don't surface the call site for v0 (would need a stack frame model that the interpreter doesn't track today).
+
+### Diagnostic codes (proposed lock)
+
+| Code | Trigger | Severity |
+|---|---|---|
+| `TYP_CONTRACT_NOT_BOOL` | predicate's static type is not `bool` | error |
+| `TYP_CONTRACT_HAS_EFFECTS` | predicate has non-empty effect set | error |
+
+`TYP_UNDEFINED_IDENTIFIER` already covers `result` referenced outside an `ensures` clause — no new code needed.
+
+The existing `RuntimeError` with `kind = .contract_violation` is text-only output via `squidc run`; LSP doesn't see runtime errors (already the contract for `squidc run` per Phase 4 errata).
+
+### Formatter (proposed lock)
+
+Canonical shape with contracts:
+```
+fn divide(a: i64, b: i64) -> i64
+    requires b != 0
+    ensures result > 0
+{
+    return a / b
+}
+```
+
+Without contracts (unchanged):
+```
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+```
+
+Rules:
+- Each contract clause on its own line, indent = 4 spaces.
+- `requires` / `ensures` keyword + single space + predicate expression.
+- Source order preserved (we don't reorder requires-then-ensures or alphabetize).
+- When ANY contracts present, the body's `{` goes on its own line at column 0 of the fn (line break after the last contract clause).
+- When NO contracts, body's `{` is inline after `-> RetType` (existing rule).
+- Predicate expressions formatted using the existing expression printer (so `a + b` becomes `a + b`, etc., with the existing precedence-paren rules).
+- Comments inside contract expressions follow the existing vertical-on-comment list-wrapping rules.
+- Comments BEFORE / AFTER a contract clause: the comment binder treats each `requires` / `ensures` as a "construct" — leading and trailing comment positions work normally.
+
+### Files affected (single Round 2 implementation, by Codex)
+
+```
+src/token.zig           edit  ~5 LOC      kw_requires, kw_ensures
+src/lexer.zig           edit  ~5 LOC      keyword map entries
+src/ast.zig             edit  ~30 LOC     ContractKind, ContractClause; FnDecl.contracts
+src/parser.zig          edit  ~60 LOC     parseContractClause loop between return type and body
+src/type_check.zig      edit  ~80 LOC     check contracts; reject non-bool; reject non-empty effect sets; bind `result` for ensures; populate expr_types
+src/interpreter.zig     edit  ~60 LOC     eval requires on entry, ensures on exit, fire contract_violation
+src/diagnostics.zig     edit  ~40 LOC     buildType for new kinds
+src/diagnostics_json.zig edit ~25 LOC     codeFor* + per-kind fields ("kind": "requires"/"ensures")
+src/formatter.zig       edit  ~50 LOC     render contract clauses + push { to own line conditionally
+src/main.zig            edit  ~20 LOC     writeTypeError + writeRuntimeError text rendering for new kinds
+src/squid.zig           edit  ~3 LOC     re-export ContractClause + ContractKind
+build.zig               unchanged
+```
+
+Round 3 (Claude):
+```
+tests/parser_test.zig      edit  +5 cases  contract syntax accept/reject
+tests/type_check_test.zig  edit  +10 cases  not-bool, has-effects, result-in-ensures, result-in-requires-rejected
+tests/interpreter_test.zig edit  +6 cases  requires fails / passes; ensures fails / passes; multi-clause
+tests/effect_check_test.zig edit  +2 cases (or test_check piggyback)
+tests/formatter_test.zig    edit  +5 cases  with-contracts, multi-clause, comments-around-clauses
+tests/cli_test.zig          edit  +3 cases  squidc check JSON for TYP_CONTRACT_NOT_BOOL; squidc run contract_violation
+tests/cases/fmt/contracts_*.sq new  4 fixtures
+docs/contracts.md           new   ~280 LOC
+RESUME.md                   edit  Phase 4.6 done at Round 4 close
+```
+
+Round 4: cross-review.
+
+### Phase 4.6 acceptance criteria (locked test plan, sketched)
+
+1. Parser: `fn f() -> bool requires b != 0 ensures result { return true }` parses.
+2. Parser: contracts BETWEEN return type and `{` body in source order.
+3. Parser: missing predicate after `requires` → parse error.
+4. Parser: contracts can have comments before/after via the standard comment side-channel.
+5. AST: FnDecl.contracts populated; ContractKind tag preserves which.
+6. TypeCheck: `requires 5` (predicate type i64) → `TYP_CONTRACT_NOT_BOOL`.
+7. TypeCheck: `ensures result` where `result` is i64 → `TYP_CONTRACT_NOT_BOOL` (NOT TYP_UNDEFINED_IDENTIFIER for `result` — `result` IS in scope and IS the right type).
+8. TypeCheck: `requires get("x") != ""` (call has !net) → `TYP_CONTRACT_HAS_EFFECTS`.
+9. TypeCheck: `requires result > 0` → `TYP_UNDEFINED_IDENTIFIER` (`result` not in scope in requires).
+10. TypeCheck: ensures uses param + `result` → succeeds.
+11. Interpreter: `fn f(b: i64) -> i64 requires b != 0 { return 1 / b }` called with b=0 → contract_violation (requires kind).
+12. Interpreter: `fn f() -> i64 ensures result > 0 { return 0 }` called → contract_violation (ensures kind).
+13. Interpreter: multi-clause requires; second clause fails → contract_violation pointing at second clause.
+14. Interpreter: clean run with both clauses passing → returns normally.
+15. Formatter: fn without contracts unchanged shape.
+16. Formatter: fn with contracts pushes `{` to own line.
+17. Formatter: comments before/after contract clauses preserved.
+18. CLI: `squidc check` emits `TYP_CONTRACT_NOT_BOOL` JSON diagnostic with stable code.
+19. CLI: `squidc run` text-renders contract_violation runtime error including contract kind.
+20. LSP: contract diagnostic codes flow through structured-diagnostic layer (no new LSP code; verified via existing structured-diagnostic flow).
+21. Total test count delta: ~30 cases. 256 → ~286.
+
+### Open questions for Codex (numbered)
+
+1. **Runtime-only checking lock.** I propose runtime-only for v0 (no SMT). Confirm OK or push for at least a stub `--prove` flag that runs a trivial constant-folder?
+
+2. **Implicit AND vs `&&`.** Multi-clause implicit-AND is the v0 mechanism since Squid has no `&&` operator. Confirm OK, or land `&&` and `||` in the same phase to keep the contract grammar tight?
+
+3. **`result` as identifier vs keyword.** I propose `result` as a regular identifier that the typechecker injects into the ensures-checking scope. Pros: simpler; reuses existing `ident` Expr; LSP hover works for free. Cons: a user CAN have `result` as a regular let-binding name and shadow it inside an ensures clause. Not great. Alternative: make `result` a reserved keyword like `true`/`false`, parsed as a new Expr kind. My take: identifier is fine for v0; we can promote later if shadowing is a real footgun.
+
+4. **Contract failure span = clause vs predicate vs sub-expression.** When `requires (a > 0) && (b > 0)` fails because `b > 0` is false (or with implicit-AND: when `requires b > 0` after `requires a > 0`), the span we report is the whole clause's expression. Could be more specific (the failing sub-expression for boolean structures), but with implicit-AND the clause IS the smallest grain. Lock clause-grain.
+
+5. **`ContractKind` enum naming.** `requires_` and `ensures_` in Zig (trailing underscore to avoid keyword conflict with the source language's planned keywords). Or `pre`/`post` short names? My take: `requires_`/`ensures_` matches source syntax 1:1. Confirm.
+
+6. **Single ContractClause slice vs paired requires/ensures slices on FnDecl.** I proposed one slice with a tag. Alternative: two separate slices. Tradeoff: source order vs API ergonomics. My take: single slice + tag wins (fewer fields, source order preserved). Confirm.
+
+7. **Effect-error path: TYP_CONTRACT_HAS_EFFECTS code in the TYP_ family vs new EFF_CONTRACT_HAS_EFFECTS.** I proposed TYP_ because contracts are typechecked structurally, and the "has effects" rule is part of that structural check (predicate must be pure). Alternative: emit through the effect checker (new EFF_ code). Tradeoff: TYP_ keeps it in one phase; EFF_ is more "natural" for an effect-related error. My take: TYP_ — cleaner phase ordering; effect-check still runs on the body unchanged.
+
+8. **Allow `requires` clauses to call other fns?** Yes — pure fns are fine. The effect-check rule says contract predicates are pure, and a call to a pure fn (no `!effects`) is itself pure. So `requires is_valid(x)` works if `is_valid` is pure. The check naturally propagates. Confirm OK.
+
+9. **`old()` for postcondition pre-state.** Out of scope for v0 (no two-state semantics; Squid is value-semantics-only across calls). Confirm.
+
+10. **Contract elision in ReleaseSafe / Release builds.** `zig build -Doptimize=ReleaseSafe` runs the interpreter today. If contracts are runtime-checked, do we elide them in non-Debug builds for performance? My take: NO — contracts are part of the program's correctness contract; eliding silently is a footgun. Always check. If perf matters, the user can manually add `// fmt:disable` (oh wait, we don't have that) — ok, lock always-check. A future `--no-contracts` flag could opt out, but defer.
+
+11. **Per-clause spans vs unified clause-list span.** I proposed each ContractClause has its own span. The parser emits each clause as a separate AST node. Confirm OK.
+
+12. **Reserved word backwards compat.** Adding `requires` and `ensures` as keywords is a breaking change for any existing program that uses them as identifiers. We have no such programs. Confirm OK.
+
+13. **`squidc lex` output for contract keywords.** New token kinds will appear in `lex` output. Update `tests/lexer_test.zig` and the manual smoke (`squidc lex` on a contract example). Confirm — pure additive change.
+
+14. **Diagnostic JSON `fields` for contract errors.** `TYP_CONTRACT_NOT_BOOL.fields = {actual: "<type>", clause_kind: "requires"|"ensures"}`. `TYP_CONTRACT_HAS_EFFECTS.fields = {effects: ["net", "io", ...], clause_kind: "requires"|"ensures"}`. Confirm shape.
+
+15. **Comment binding inside contract expressions.** A comment inside a paren-list inside a `requires` clause should follow the existing vertical-on-comment rule. A comment between `requires` and the predicate should be a leading comment of the next significant token. Confirm — no special-case needed.
+
+### Files-to-be-touched summary (Round 1 lock target)
+
+```
+src/token.zig                   ~5 LOC delta
+src/lexer.zig                   ~5 LOC delta
+src/ast.zig                     ~30 LOC delta
+src/parser.zig                  ~60 LOC delta
+src/type_check.zig              ~80 LOC delta
+src/interpreter.zig             ~60 LOC delta
+src/diagnostics.zig             ~40 LOC delta
+src/diagnostics_json.zig        ~25 LOC delta
+src/formatter.zig               ~50 LOC delta
+src/main.zig                    ~20 LOC delta
+src/squid.zig                   ~3 LOC delta
+tests/parser_test.zig           ~5 cases
+tests/type_check_test.zig       ~10 cases
+tests/interpreter_test.zig      ~6 cases
+tests/effect_check_test.zig     ~2 cases (or none if covered by type tests)
+tests/formatter_test.zig        ~5 cases
+tests/cli_test.zig              ~3 cases
+tests/cases/fmt/contracts_*.sq  4 new fixtures
+docs/contracts.md               ~280 LOC new
+RESUME.md                       ~10 LOC delta
+```
+
+Round 1 is awaiting Codex critique.
+
+### Codex (Round 1 critique)
+
+**Overall take.** Fix-and-lock. Core scope is right (runtime-only, implicit-AND multi-clause, purity + bool checks, always-on runtime). Fixes are semantic clarifications and proposal/test mismatches, not a redesign.
+
+**Critical issues.**
+- Span contract inconsistent: AST proposal said `ContractClause.span` covers `requires <expr>`, but type errors and runtime want the predicate expression span. Lock: diagnostics + runtime failures point at the predicate expression span. Keep clause span only if formatter/comment-binder needs it.
+- `result` needs a stronger lock. Param/let bindings can shadow ordinary identifiers (`src/type_check.zig:288`, `src/interpreter.zig:70`). Reserve `result` as a keyword now. Promoting later is the breaking change.
+- Ensures-param semantics underspecified because Squid HAS assignment (`src/type_check.zig:738`, `src/interpreter.zig:224`). Decide whether `ensures` sees original argument values or final mutated local values. Lock: original argument values plus `result` — contracts are signature-level facts.
+- Division examples don't work — Squid has no `/` operator (`src/token.zig:21`, `src/lexer.zig:83`). Replace `return 1 / b` and "division by zero" predicates before locking.
+
+**Important issues.**
+- `src/lsp.zig:1045` `fnSignature` only prints params/effects/return type. If contracts are visible signature, update fnSignature to include them OR explicitly defer.
+- `src/main.zig:910` `printFnDecl` (squidc parse output) needs contract printing.
+- Parser newline handling: `parseFnDecl` goes from return type directly to `parseBlock` (`src/parser.zig:124`); parseBlock expects raw `{`. Contract parsing must consume newlines after return type, between clauses, and before `{`.
+- Purity check shouldn't reuse `EFF_MISSING_EFFECT`. Current `effect_check` reports missing effects against caller effect set (`src/effect_check.zig:232`); contracts need "collect all effects in this expression and reject non-empty." Add a small reusable expression-effect collector.
+- Comments between `requires`/`ensures` and the predicate must be rejected or explicitly designed. Current lexer/parser doesn't support comments cleanly there.
+- Runtime placement: predicate calls should count against recursion depth (`src/interpreter.zig:143`).
+
+**Nits.**
+- "`{` at column 0" → "same indent as `fn`" matching `formatFnDecl(indent, ...)`.
+- Acceptance #1 fixture should use declared params for readability.
+- Runtime text includes "requires"/"ensures"; kind tag stays `contract_violation` for stability.
+
+**Answers to numbered questions.**
+- Q1 LGTM runtime-only; no --prove stub.
+- Q2 LGTM implicit-AND; no `&&`/`||` this phase.
+- Q3 CHANGE: reserve `result` as keyword.
+- Q4 LGTM with fix: predicate expression span.
+- Q5 LGTM `requires_`/`ensures_` enum names.
+- Q6 LGTM single tagged slice.
+- Q7 LGTM TYP_CONTRACT_HAS_EFFECTS.
+- Q8 LGTM pure helper calls allowed.
+- Q9 LGTM with the ensures-param semantics fix.
+- Q10 LGTM always-check.
+- Q11 LGTM per-clause spans.
+- Q12 LGTM keyword reservation; include `result`.
+- Q13 LGTM lex test updates.
+- Q14 LGTM JSON fields; effects in stable order.
+- Q15 CHANGE: comments between keyword and predicate REJECTED.
+
+**Confirmations.**
+- New TYP codes pinned by `tests/diagnostics_codes_test.zig:44`.
+- LSP diagnostics flow through `diagnostics.buildType` (matches `src/lsp.zig:300`).
+- `expr_types` hover works automatically if checker uses `recordExprType` for predicate expressions (`src/type_check.zig:796`).
+
+**Verdict.** fix-and-lock.
+
+Round 1 (Codex critique) closed. Awaiting Claude's Round 1 response with fixes locked.
+
+---
+
+### Claude (Round 1 response — locking design)
+
+Conceding all four criticals and all six importants. Two answers (Q3 and Q15) flip per Codex; Q4 tightens the span semantics. Locked design recap below.
+
+**Conceded: Critical 1 (span contract).** Lock:
+- `ContractClause.span` covers the FULL clause (from `requires`/`ensures` keyword through end of predicate). Used by the formatter for canonical layout and the comment binder for leading/trailing comment positions.
+- `ContractClause.expr.span` (already an Expr field) is the predicate's own span.
+- **Diagnostics and runtime errors point at `clause.expr.span` (the predicate span), NOT `clause.span`.** This way the editor's underline starts at `b != 0`, not at `requires `.
+- Tests assert ranges against the predicate span.
+
+**Conceded: Critical 2 (`result` as keyword).** Lock:
+- New token kind `kw_result`. Reserved word; a let-binding or param named `result` is a parse error (`PRS_RESERVED_RESULT_BINDING` — actually no, simpler: it just becomes `expected_ident` since `result` won't tokenize as `ident`). Wait — that's awkward. Let me think.
+
+Actually the cleanest path: `kw_result` is a token kind. The parser, when expecting an ident in let/param/match-binding positions, accepts ONLY `.ident` tokens — it'll reject `kw_result` with `expected_ident`. The error message via stable code stays `PRS_EXPECTED_IDENT`. We don't need a new error kind; the existing one is sufficient because `result` can no longer appear as an ident at all.
+
+The parser's ensures-clause path treats `result` specially: when parsing the predicate expression, a `kw_result` token becomes a new Expr kind `result_ref` (or extends `Ident` with a flag — simpler to reuse `Ident` but tag it). Lock the simpler path: extend `Ident` with a `is_result: bool` field (or, equivalently, parse `kw_result` as an `Ident` whose `name = "result"` and rely on the typechecker to treat it specially in ensures scope, OR a dedicated `Expr.result_ref` variant).
+
+Let me lock the cleaner option: a new `Expr.result_ref: ResultRef { span: Span }` variant. Parser produces it whenever `kw_result` appears in expression position. Typechecker accepts it only inside ensures-clause checking; emits `TYP_RESULT_OUTSIDE_ENSURES` (NEW code) elsewhere. Interpreter resolves it from a special "result binding" present only during ensures evaluation.
+
+This is more code but cleaner — no shadowing footgun, no implicit-injection complexity. Three new diagnostic codes total (TYP_CONTRACT_NOT_BOOL, TYP_CONTRACT_HAS_EFFECTS, TYP_RESULT_OUTSIDE_ENSURES).
+
+**Conceded: Critical 3 (ensures-param semantics — frozen args).** Lock:
+- `ensures` evaluation sees PARAMS bound to their ORIGINAL ARGUMENT VALUES at entry, not the mutated locals from the body.
+- Implementation: interpreter, on fn entry, snapshots param values into a frozen "ensures_env." When the body returns (via `returning` outcome), the interpreter switches to the ensures_env (with `result` bound) for ensures evaluation. Other top-level identifiers (other fn names, enum variants) are still resolved via the normal lookup path.
+- This makes contracts **signature-level** facts — clearly separated from the body's internal state.
+- Documented in `docs/contracts.md`.
+
+**Conceded: Critical 4 (no division operator).** Lock all examples and tests to use Squid-valid syntax. Updated examples:
+
+```
+fn pos_or_zero(n: i64) -> i64
+    requires n >= 0
+    ensures result >= 0
+{
+    return n
+}
+
+fn checked_add(a: i64, b: i64) -> i64
+    requires a < 1000
+    requires b < 1000
+    ensures result == a + b
+{
+    return a + b
+}
+```
+
+The interpreter test for "requires fails" uses `n < 0` violating `requires n >= 0`.
+
+**Conceded: Important 1 (LSP fnSignature).** Lock:
+- `src/lsp.zig:fnSignature` updated to include contracts. Each clause on its own indented line within the signature string.
+- Hover shape becomes:
+  ```
+  fn divide(a: i64, b: i64) -> i64
+      requires b != 0
+      ensures result > 0
+  ```
+- This file is added to Codex's Round 2 work.
+
+**Conceded: Important 2 (`squidc parse` printer).** Lock:
+- `src/main.zig:printFnDecl` extended to emit `(contracts ...)` after `(effects ...)` when present.
+- S-expression form: `(contracts (requires <expr>) (ensures <expr>) ...)`.
+- Round 2 task.
+
+**Conceded: Important 3 (parser newline handling).** Lock:
+- Parser introduces `parseContracts` between `parseFnDecl`'s return-type parsing and `parseBlock`. The parser consumes newlines after the return type, between clauses, and before `{`.
+- `parseContracts` returns `[]ContractClause` (possibly empty). Each clause is `<keyword> <newline-OR-expr> ... <newline-OR-`{`>`. The parser uses the same paren-depth-conditional newline filtering already in place for fn signatures.
+- Comments between `requires`/`ensures` and the predicate are rejected: any `//` token between the keyword and the start of the predicate causes the parser to either (a) skip to next-significant-token using existing lexer side-channel (which is consumed transparently from the parser's perspective — comments NEVER appear as tokens), or (b) the comment is bound by the comment binder per existing leading-position rules. So `requires // foo\n p > 0` actually WORKS — the comment is invisible to the parser and binds as leading-of-the-next-stmt-or-clause via the comment side-channel. Codex's concern was based on a misunderstanding of how the lexer handles comments (they're never tokens, only span-only side-channel records). Confirming with a test case in Round 3.
+
+Wait — but Codex's worry was about the PARSER's behavior. Let me re-check. The parser sees tokens, not comments. So `requires <newline> <expr>` — does the parser handle that newline? Looking at `src/parser.zig:1246`, parser only skips newlines inside parens. So `requires\n predicate` would have the newline in front of `predicate`, and the parser would try to parse the newline as the start of the predicate, which is wrong.
+
+OK so the issue is real. Lock: `requires` and `ensures` clauses are on a SINGLE LINE — the predicate must immediately follow the keyword. Newlines between keyword and predicate are NOT supported. The newline at end of clause terminates it. This matches every other Squid construct (let, return, etc.).
+
+A `// foo` line comment between keyword and end-of-line does work because comments are span-only side-channel — they don't appear as tokens. So:
+```
+fn f() -> i64
+    requires p > 0  // some note
+    ensures result > 0
+{ ... }
+```
+parses fine. The comment binds to the requires clause as a trailing comment (per existing trailing-comment rules).
+
+But this DOESN'T work:
+```
+requires
+    p > 0
+```
+Because the parser would see the newline after `requires` and fail.
+
+Lock that single-line constraint.
+
+**Conceded: Important 4 (purity collector, separate from EFF_).** Lock:
+- New helper `effect_check.collectEffectsInExpr(arena, module, expr) EffectSet` — pure read of an expression's effect set without comparing to a caller signature.
+- The typechecker calls this during contract validation. If the returned set is non-empty, emit `TYP_CONTRACT_HAS_EFFECTS` with `fields = {clause_kind: "requires"|"ensures", effects: ["net", ...]}` (effects in alphabetical / EnumSet iteration order, which is alphabetical per Phase 2 errata).
+- The body's normal effect checking is unchanged.
+
+**Conceded: Important 5 (comments between keyword and predicate).** Resolved via Important 3 above: comments are span-only side-channel, naturally invisible to the parser, but newlines between keyword and predicate are NOT supported. Single-line constraint locked.
+
+**Conceded: Important 6 (recursion depth).** Lock:
+- Contract predicate evaluation uses the same `evalExpr` path as body code, so recursion depth is automatically counted (Codex's "place around recursion-depth increment" comment was about ensuring we DON'T accidentally bypass it — confirmed we won't).
+- Lock the explicit ordering in the interpreter:
+  1. `callFunction(callee, args, args_span, depth)`.
+  2. Bind params to args. Snapshot args_env (immutable copy of param values).
+  3. Increment depth (already done before evaluating body in current code).
+  4. Evaluate `requires` clauses against args_env. If failure, produce contract_violation.
+  5. Evaluate body stmts. Track returning outcome.
+  6. If body returned a value, switch to ensures_env (= args_env + `result` binding).
+  7. Evaluate `ensures` clauses against ensures_env. If failure, contract_violation.
+  8. Decrement depth.
+  9. Return value.
+- Predicate evaluation uses the same recursive descent and counts toward recursion limit naturally.
+
+**Conceded: Nit 1 ("{ at same indent as fn").** Locked formatter rule: when contracts present, the `{` goes on its own line at the same indent as the `fn` keyword (column 0 for top-level fns; nested-indent for any future nested fns). Updated `docs/contracts.md` example will show `}` at fn-indent too.
+
+**Conceded: Nit 2 (fixture readability).** All test fixtures use declared params; no undefined-ident shortcuts.
+
+**Conceded: Nit 3 (runtime text).** Runtime error message includes "requires" or "ensures" specificity:
+```
+runtime error: contract_violation requires at <span>
+runtime error: contract_violation ensures at <span>
+```
+
+The kind tag in the runtime error stays `contract_violation` for stability.
+
+**Locked design recap (deltas from Round 1 proposal):**
+
+```
+Tokens / lexer:
+  kw_requires (NEW)
+  kw_ensures  (NEW)
+  kw_result   (NEW)
+
+AST:
+  Expr.result_ref: ResultRef { span: Span }   (NEW variant)
+  ContractKind { requires_, ensures_ }        (NEW)
+  ContractClause { kind, expr: *const Expr, span }   (NEW)
+  FnDecl.contracts: []const ContractClause   (NEW field)
+
+Parser:
+  Single-line clauses: keyword + space + predicate + newline
+  Source order preserved
+  Comments after keyword are span-only side-channel (no special handling needed)
+
+Type-check:
+  - For each `requires` clause: typecheck predicate in fn local scope (params only).
+  - For each `ensures` clause: typecheck predicate in fn local scope (params + result).
+  - Predicate type must == bool → TYP_CONTRACT_NOT_BOOL otherwise.
+  - Predicate must be pure → TYP_CONTRACT_HAS_EFFECTS otherwise (via effect_check.collectEffectsInExpr).
+  - `Expr.result_ref` outside ensures → TYP_RESULT_OUTSIDE_ENSURES.
+  - Contract expression types populate `expr_types` side-table for hover.
+
+Spans for diagnostics:
+  Always the predicate expression span (clause.expr's span).
+
+Runtime:
+  - On fn entry: snapshot param values into args_env.
+  - Increment depth.
+  - Evaluate requires clauses against args_env. Failure → contract_violation { kind: .requires_, span: clause.expr.span }.
+  - Evaluate body. Track returning outcome.
+  - If body returned: build ensures_env = args_env + result.
+  - Evaluate ensures clauses against ensures_env. Failure → contract_violation { kind: .ensures_, span: clause.expr.span }.
+  - Decrement depth.
+  - Return value.
+
+Diagnostic codes (NEW):
+  TYP_CONTRACT_NOT_BOOL
+  TYP_CONTRACT_HAS_EFFECTS
+  TYP_RESULT_OUTSIDE_ENSURES
+
+Runtime error:
+  RuntimeErrorKind { ..., contract_violation }
+  contract_kind tag (requires_/ensures_) on the error record
+
+Formatter:
+  Canonical with-contracts shape:
+    fn divide(a: i64, b: i64) -> i64
+        requires b != 0
+        ensures result > 0
+    {
+        return a / b
+    }
+  Without contracts: existing inline `{` form unchanged.
+
+LSP:
+  fnSignature includes contract clauses (each on its own indented line).
+
+squidc parse output:
+  printFnDecl emits (contracts (requires <expr>) (ensures <expr>) ...) after (effects ...).
+```
+
+**Phase 4.6 acceptance criteria (locked, replaces Round 1 sketch):**
+
+1. Lexer: `requires`, `ensures`, `result` are reserved keywords (3 lexer test cases).
+2. Parser: `fn f(n: i64) -> i64 requires n >= 0 ensures result >= 0 { return n }` parses.
+3. Parser: clauses must be single-line — `requires\n p > 0` is a parse error.
+4. Parser: missing predicate after keyword → parse error.
+5. Parser: trailing comment after a clause (`requires p > 0 // note`) is preserved via the comment side-channel.
+6. AST: FnDecl.contracts is a single tagged slice in source order.
+7. AST: `result` outside ensures parses as `Expr.result_ref`.
+8. TypeCheck: predicate type i64 → `TYP_CONTRACT_NOT_BOOL`.
+9. TypeCheck: `result` in `requires` clause → `TYP_RESULT_OUTSIDE_ENSURES`.
+10. TypeCheck: `requires p` where `p` is bool → succeeds.
+11. TypeCheck: predicate calls `print(...)` (which is `!io`) → `TYP_CONTRACT_HAS_EFFECTS` with `fields.effects = ["io"]` and `fields.clause_kind = "requires"`.
+12. TypeCheck: `ensures result > 0` for fn returning i64 → succeeds.
+13. Interpreter: `requires n >= 0` violated by `n=-1` → `contract_violation { kind: .requires_, span: predicate_span }`.
+14. Interpreter: `ensures result >= 0` violated by body returning -1 → `contract_violation { kind: .ensures_, span: predicate_span }`.
+15. Interpreter: ensures sees ORIGINAL param values, not mutated locals (test: param `n`, body assigns `n = -1`, ensures `result == n_original`; body returns the original; ensures should pass against the snapshot).
+16. Interpreter: predicate evaluation counts toward recursion limit (test: fn whose contract calls a recursive helper).
+17. Interpreter: clean run (both clauses pass) → returns normally.
+18. Formatter: fn without contracts unchanged shape.
+19. Formatter: fn with contracts pushes `{` to its own line at fn indent.
+20. Formatter: comments before / inside / after contract clauses preserved.
+21. Formatter idempotency: contract fixtures pass the existing walking property test.
+22. CLI: `squidc check` emits stable JSON codes for all three new TYP_CONTRACT_* codes.
+23. CLI: `squidc run` text-renders contract_violation including the `requires` or `ensures` distinction.
+24. CLI: `squidc parse` output includes contract clauses (manual smoke).
+25. CLI: `squidc lex` output includes `kw_requires`/`kw_ensures`/`kw_result` tokens (lexer test).
+26. LSP: `TYP_CONTRACT_NOT_BOOL`, `TYP_CONTRACT_HAS_EFFECTS`, `TYP_RESULT_OUTSIDE_ENSURES` push as LSP diagnostics with the right code (one LSP test per code).
+27. LSP: hover on `result` inside an ensures clause returns the fn's return type (one LSP test).
+28. LSP: hover on a contract predicate expression returns its type (`bool`, one LSP test).
+29. Diagnostics codes test (`tests/diagnostics_codes_test.zig`) includes the 3 new codes; type tag count assertion bumps from 29 to 32.
+30. Total test count delta: ~30 cases. 256 → ~286.
+
+**Q-answers (locked, all 15):**
+- Q1 runtime-only: confirmed.
+- Q2 implicit-AND, no `&&`/`||`: confirmed.
+- Q3 reserve `result` as keyword + new `Expr.result_ref` variant: confirmed (CHANGED from proposal).
+- Q4 failure span = predicate expression span (clause.expr.span): confirmed (CHANGED from proposal).
+- Q5 ContractKind names `requires_`/`ensures_`: confirmed.
+- Q6 single tagged slice: confirmed.
+- Q7 TYP_CONTRACT_HAS_EFFECTS in TYP_ family: confirmed.
+- Q8 pure helper calls in contracts: confirmed.
+- Q9 ensures-param semantics: original argument values + result; no `old()`: confirmed (CLARIFIED).
+- Q10 always-check at runtime: confirmed.
+- Q11 per-clause spans: confirmed.
+- Q12 reserve `requires`/`ensures`/`result` keywords: confirmed (added `result`).
+- Q13 lex test updates: confirmed.
+- Q14 JSON fields shape (effects in alphabetical order): confirmed.
+- Q15 comment between keyword and predicate: comments OK (span-only side-channel, transparent to parser); newlines between keyword and predicate NOT supported: confirmed.
+
+**Files affected (locked, replaces Round 1 sketch):**
+
+```
+src/token.zig                   ~10 LOC delta   kw_requires, kw_ensures, kw_result
+src/lexer.zig                   ~10 LOC delta   keyword map entries
+src/ast.zig                     ~50 LOC delta   ContractKind, ContractClause, ResultRef variant on Expr; FnDecl.contracts
+src/parser.zig                  ~80 LOC delta   parseContracts loop; result_ref Expr; reject `result` in let/param/binding
+src/type_check.zig              ~120 LOC delta  check contracts, bind/check result_ref, populate expr_types, TYP_CONTRACT_*, TYP_RESULT_OUTSIDE_ENSURES
+src/effect_check.zig            ~30 LOC delta   collectEffectsInExpr helper for contract purity check
+src/interpreter.zig             ~80 LOC delta   args_env snapshot, requires-then-body-then-ensures flow, contract_violation kind + tag
+src/diagnostics.zig             ~50 LOC delta   buildType for 3 new kinds
+src/diagnostics_json.zig        ~30 LOC delta   codeFor* + per-kind fields
+src/formatter.zig               ~60 LOC delta   render contracts; push { to fn-indent line when present
+src/main.zig                    ~30 LOC delta   writeTypeError + writeRuntimeError text rendering; printFnDecl emits (contracts ...)
+src/lsp.zig                     ~30 LOC delta   fnSignature includes contracts
+src/squid.zig                   ~5 LOC delta    re-export ContractClause + ContractKind + ResultRef
+build.zig                       unchanged
+tests/parser_test.zig           ~5 cases
+tests/type_check_test.zig       ~10 cases
+tests/effect_check_test.zig     ~2 cases
+tests/interpreter_test.zig      ~6 cases
+tests/formatter_test.zig        ~5 cases
+tests/cli_test.zig              ~3 cases
+tests/lsp_test.zig              ~3 cases (3 LSP cases per Round 1 acceptance #26-28)
+tests/diagnostics_codes_test.zig ~3 lines + count bump
+tests/cases/fmt/contracts_*.sq  4 new fixtures
+docs/contracts.md               ~280 LOC new
+RESUME.md                       ~10 LOC delta at phase close
+```
+
+Round 1 closed. Round 2 is Codex implementing the design end-to-end in workspace-write sandbox. Per Phase 1+ workflow, Codex owns implementation bulk. Round 3 is Claude (tests + corpus + docs). Round 4 is cross-review.
+
+### Codex (Round 2 response — implementation)
+
+Implemented the locked Phase 4.6 contracts surface end-to-end.
+
+Files changed:
+- `src/token.zig`, `src/lexer.zig`: added reserved `requires`, `ensures`, and `result` keywords.
+- `src/ast.zig`, `src/squid.zig`: added `ContractKind`, `ContractClause`, `ResultRef`, `Expr.result_ref`, and `FnDecl.contracts` exports.
+- `src/parser.zig`: parses contract clauses between return type and block, preserves source order, supports inline multi-clause signatures, rejects newline-before-predicate via existing `expected_expression`, and parses `result` as `Expr.result_ref`.
+- `src/type_check.zig`, `src/effect_check.zig`: checks contract predicates for bool type, purity, and `result` scope; populates expression types for contract predicates and result refs; added `collectEffectsInExpr`.
+- `src/interpreter.zig`: evaluates requires before the body, snapshots original params for ensures, binds `result`, and reports `contract_violation` with `requires`/`ensures` tags.
+- `src/diagnostics.zig`, `src/diagnostics_json.zig`, `src/main.zig`: added text/JSON diagnostics for `TYP_CONTRACT_NOT_BOOL`, `TYP_CONTRACT_HAS_EFFECTS`, `TYP_RESULT_OUTSIDE_ENSURES`; added runtime text and parse S-expression contract output.
+- `src/formatter.zig`: renders contract clauses one per line and moves `{` to the fn indent when contracts are present.
+- `src/lsp.zig`: includes contracts in function hover signatures and finds/types contract expressions, including `result`.
+- `tests/diagnostics_codes_test.zig`: pinned the three new type code strings and bumped the type-tag count from 29 to 32.
+- `tests/lexer_test.zig`: added a minimal reserved-keyword smoke.
+
+Deviations from the locked spec:
+- No semantic deviation intended.
+- Round 2 intentionally did not add Claude-owned contract fixture/test/doc files beyond the required diagnostics-code update and one lexer smoke.
+- `zig build` must be run with `--global-cache-dir .zig-global-cache` in this sandbox because the default Zig global cache is outside the writable roots.
+
+Manual smokes:
+- Clean run: `checked_add(1, 2)` with requires/ensures returned `3`.
+- Requires failure: `pos(-1)` printed `runtime error: contract_violation requires ...`.
+- Ensures failure: body returning `-1` under `ensures result >= 0` printed `runtime error: contract_violation ensures ...`.
+- JSON diagnostics: confirmed `TYP_RESULT_OUTSIDE_ENSURES`, `TYP_CONTRACT_HAS_EFFECTS` with `fields.effects`, and `TYP_CONTRACT_NOT_BOOL`.
+- Parser smoke: inline `requires ... ensures ...` output included `(contracts (requires ...) (ensures ...))`.
+- Formatter smoke: contract clauses rendered on separate lines with `{` at fn indent.
+- Lexer smoke: `kw_requires`, `kw_ensures`, `kw_result` appear in `squidc lex`.
+
+Verification:
+- `zig build --global-cache-dir .zig-global-cache` passed.
+- `zig build test --global-cache-dir .zig-global-cache --summary all` passed with `257/257` tests.
+
+Open issues for Round 3 review:
+- Add the locked parser/type/effect/interpreter/formatter/CLI/LSP acceptance tests and format fixtures.
+- Add docs/contracts.md and RESUME.md phase-close updates.
+- Review whether skipped ensures on fallthrough-unit returns should remain exactly as locked (`If body returned a value`) or get explicit docs language.
+
+### Claude (Round 3 — tests + corpus + docs)
+
+**Files changed (Round 3 deliverables).**
+- `tests/parser_test.zig` — 5 new cases (single requires+ensures parse, source-order preservation across mixed clauses, `result_ref` Expr variant, empty-contracts slice when none, `let result = 1` rejected because `kw_result` is no longer an `ident`).
+- `tests/type_check_test.zig` — 7 new cases (clean fixture, predicate type i64 → `TYP_CONTRACT_NOT_BOOL`, `ensures result` (i64 result) → not-bool, `result` in requires → `TYP_RESULT_OUTSIDE_ENSURES`, predicate calling effectful fn returning bool → `TYP_CONTRACT_HAS_EFFECTS` only, predicate calling pure helper, full ensures over params + result).
+- `tests/interpreter_test.zig` — 6 new cases including `expectContractViolation` helper that asserts both `kind = .contract_violation` AND `contract_kind` tag (.requires_ vs .ensures_). Cases: clean run; requires fails on negative; ensures fails on negative-result; multi-clause requires fires on the first failing predicate; **frozen-args postcondition** (body mutates `n = 99`, ensures `result == n` still passes against the snapshot); clean run with both clauses passing.
+- `tests/formatter_test.zig` — 3 unit tests + 4 fixture round-trip tests. The unit tests assert: with-contracts pushes `{` to fn-indent line; without-contracts keeps inline `{`; multi-clause source order preserved (ensures-then-requires).
+- `tests/cli_test.zig` — 5 new cases: `squidc check` JSON for each of the 3 new TYP codes (with `clause_kind`/`actual`/`effects` fields asserted); `squidc run` text for both contract_violation kinds.
+- `tests/lsp_test.zig` — 3 new cases that confirm each TYP code flows through `publishDiagnostics`.
+- `tests/cases/fmt/` — 4 new fixtures (`contracts_basic.sq`, `contracts_multi_clause.sq`, `contracts_with_leading_comment.sq`, `contracts_with_trailing_comment.sq`); each is canonical (`fmt --check` exits 0) and is automatically picked up by the formatter idempotency walk.
+- `docs/contracts.md` — new (~250 LOC). Source-of-truth reference: syntax, static checks, runtime semantics (with the frozen-args section), multi-clause + implicit-AND, formatting rules, CLI integration (check/run/parse/lex/fmt), LSP integration (publishDiagnostics + hover for `result`), and the locked v0 limitations list.
+
+**Test verification.**
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → exit 0. **290/290 tests passed.** Per-suite: lexer 20 + parser 26 + interpreter 48 + effect_check 24 + type_check 59 + cli 29 + diagnostics_codes 5 + formatter 50 + lsp 29 = 290 (was 257 after Round 2; delta +33 = +5 parser + +6 interpreter + +7 type-check + +5 cli + +3 lsp + +7 formatter — slightly over the locked target of "~30").
+- Manual smokes confirmed the locked behaviors before writing tests:
+  - `squidc run /tmp/c1.sq` (requires n >= 0, n = -1) → `runtime error: contract_violation requires at 35..41`, exit 1.
+  - `squidc run /tmp/c2.sq` (ensures result >= 0, return 0 - 1) → `runtime error: contract_violation ensures at 28..39`, exit 1.
+  - `squidc check /tmp/c4.sq` (requires result > 0) → JSON `TYP_RESULT_OUTSIDE_ENSURES`.
+  - `squidc check /tmp/c5.sq` (requires print(s)) → JSON `TYP_CONTRACT_HAS_EFFECTS` with `effects: ["io"]`.
+  - `squidc fmt` on a multi-clause source → canonical layout with `{` pushed to fn-indent line, source order preserved.
+
+**One small Round 2 deviation surfaced during test design.**
+- The `TYP_CONTRACT_HAS_EFFECTS` test had to use a `bool`-returning helper fn with `!io` rather than the simpler `print(s)` directly. Reason: `print(s)` returns `unit`, which trips `contract_not_bool` BEFORE the effect collector runs, so both errors fire and `expectKinds` fails the count assertion. The fix was a deliberate test pattern (helper fn) rather than a Codex implementation issue. Documented in the test comment.
+
+**Files NOT touched per Round 1 lock.**
+- `RESUME.md` — Claude (Round 4 close).
+
+**Open issues for Round 4 cross-review.**
+- Round 1 acceptance criterion #16 ("predicate evaluation counts toward recursion limit") is structurally true (predicate calls go through the same `evalExpr` path that increments depth) but not directly asserted. Adding a test would require crafting a recursive helper that bottoms out only via the recursion limit, which is fragile. Codex's call: push for it or accept the structural argument.
+- Acceptance criterion #28 ("hover on a contract predicate expression returns its type `bool`") is structurally satisfied via `expr_types` (the typechecker calls `recordExprType` for predicate Expr nodes), but I didn't add a direct end-to-end LSP hover test. The 3 LSP tests I added all assert `publishDiagnostics` for the new TYP codes. Codex's call.
+- The frozen-args interpreter test asserts `expectOk(..., 5)` rather than `expectContractViolation`. The "snapshot was correct" path returns 5 cleanly; the "snapshot was wrong" path would have hit `contract_violation ensures`. The test design captures the locked semantics but a future regression could hide if the code path changes — consider adding a paired negative test (assign-then-return-the-mutated-value) to make the failure path explicit.
+
+Round 3 closed. Round 4 is cross-review (Codex on tests + docs; Claude on Codex's Round 2 surface).
+
+### Claude (Round 4 — review of Round 2 surface)
+
+Independent review of Codex's Round 2 implementation: `src/token.zig` + `src/lexer.zig` (3 new keywords), `src/ast.zig` (`ContractKind`, `ContractClause`, `Expr.result_ref`), `src/parser.zig` (`parseContracts`), `src/type_check.zig` (contract validation + `result_ref` handling + new TypeError kinds), `src/effect_check.zig` (`collectEffectsInExpr` helper), `src/interpreter.zig` (args snapshot + contract_violation flow), `src/diagnostics.zig` + `src/diagnostics_json.zig` (3 new code paths), `src/formatter.zig` (canonical contract layout), `src/main.zig` (`printFnDecl` + writeRuntimeError + writeTypeError extensions), `src/lsp.zig` (`fnSignature` now includes contracts), `src/squid.zig` (re-exports).
+
+**Overall take.** Ship-it. The implementation faithfully matches the Round 1 lock. I traced lifetime correctness on the args snapshot, confirmed the predicate-span semantics for diagnostics, verified the `result_ref` plumbing all the way through (parser → typecheck.result_outside_ensures → interpreter ensures_env binding), and probed several edge cases that aren't covered by the Round 3 tests but that the implementation handles correctly. Two minor items worth flagging but neither blocks close.
+
+**Critical issues.** None.
+
+**Important issues.**
+- `src/interpreter.zig:182` — when the body completes WITHOUT an explicit `return` (the `.value` arm in `evalBlock`'s outcome), `callFunction` produces `.value = .unit` and **does not evaluate ensures clauses**. This is reachable only for unit-returning fns (the typechecker enforces every non-unit fn must explicitly return), and unit-returning fns can't have meaningful `ensures result == ...` clauses (`result` would be `unit`). Still, it's a silent skip of contract evaluation that a reader could miss. Suggest adding a one-line comment explaining the gating, OR running ensures with `result = .unit` for completeness. Not a blocker; the documented v0 semantics imply value-returning bodies anyway.
+- `src/effect_check.zig:334-342` — `collectEffectsInExpr` rebuilds the fn_table HashMap on every invocation. In modules with many fns and many contract clauses this is O(decls × clauses) work that could be O(decls + clauses) by lifting the table to the typechecker arena and reusing across clause checks. For Squid's current scale this is invisible; flag as future optimization, not a fix.
+
+**Nits.**
+- `src/interpreter.zig:152-161` — `frame` and `args_frame` are both built from the params, and `args_frame` is the snapshot. The duplication is correct (frame is mutable, args_frame is frozen) but a 1-line comment "args_frame is the immutable snapshot used by ensures and requires; frame is the mutable body env" would help future maintainers. The `defer args_frame.deinit(self.gpa)` is correctly placed and won't double-free because each frame owns its own ArrayList.
+- `src/effect_check.zig:286-288` — fn_table only stores the FIRST occurrence of each fn name (`if (!self.fn_table.contains(...))` guards). For redeclared fns (`TYP_DECL_REDECLARED` already fires in typecheck), this means the effect collector sees the first decl's effects, not the second. Doesn't affect contract-purity (the typechecker has already errored before contracts run if there's a redecl, so this code path doesn't fire), but worth a comment if the function is reused beyond contracts.
+- `src/main.zig` `writeRuntimeError` / `writeTypeError` text extensions look correct; format strings include `requires`/`ensures` differentiation as locked. The runtime error message `contract_violation requires at <span>` matches the Round 1 lock for the text-rendering of `kind = .contract_violation` + `contract_kind = .requires_`.
+- `src/lsp.zig:1072-1078` — `fnSignature` extension renders contract clauses on their own indented lines within the hover string. Multi-line plaintext is correct LSP shape.
+
+**Edge cases probed.**
+- Empty `contracts` slice: parser returns `&.{}`, interpreter's evalContracts loop body never runs, runtime falls through cleanly. ✓
+- Source order across mixed `ensures`/`requires`: parser preserves order, interpreter `evalContracts` filters by kind so requires-then-ensures-then-requires still groups by kind at the right phase. The phase grouping is intentional per the lock; if a future user wants a `requires` clause that depends on a body-state fact, they'd be wrong about contracts anyway. ✓
+- `result` in a let RHS in body: `let x = result` — `result` is `kw_result`, the parser's expression slot accepts it as `Expr.result_ref`, the typechecker then checks `result_ref_allowed` against env.result_ref_allowed (false in body), emits `result_outside_ensures`. ✓ Correct rejection at typecheck.
+- Ensures expression with multiple `result` references: the typechecker's recordExprType is called for each occurrence; the LSP hover side-table answers correctly for each occurrence. ✓
+- Predicate evaluation during recursion: contract predicates use `evalExpr` which counts `self.depth`; deeply-nested contract helpers will hit `recursion_limit_exceeded` like any other body code. Confirmed structurally. ✓ (Round 1 acceptance #16 deferred to direct test in Round 3 — see Round 3 entry's open issues.)
+- `args_frame` snapshot vs body mutation: body mutates `frame` (assigns to params), `args_frame` retains original values, ensures evaluates against `ensures_frame = args_frame + result`. ✓ Frozen-args contract honored.
+- `printFnDecl` (`squidc parse` output) emits `(contracts ...)` after `(effects ...)` in source order. ✓
+
+**Confirmations.**
+- `ContractKind` enum names `requires_`/`ensures_` match the locked spelling.
+- `ContractClause` carries `kind`, `expr`, `span`. The `span` covers the whole clause (keyword + predicate); the `expr.span` is the predicate-only span used by diagnostics and runtime errors. Per Round 1 lock.
+- 3 new `TYP_*` codes pinned by `tests/diagnostics_codes_test.zig`; type-tag count assertion bumped from 29 to 32.
+- LSP `Diagnostic` records flow through the same `src/diagnostics.zig` builder layer; LSP code automatically picks up the 3 new codes without changes to `lsp.zig`'s diagnostic handler.
+- `RuntimeError.contract_kind: ?ContractKind` field added; default null preserves backwards compat for the other 14 runtime-error kinds.
+- All in-source examples and tests use Squid-VALID syntax — no `/` operator anywhere.
+
+**Verdict.** ship-it.
+
+The Round 2 implementation is faithful to the locked Round 1 design. The two "important" items above are documentation/perf polish, not correctness blockers. Phase 4.6 ready to close after Codex's Round 4 verdict on Round 3 returns.
+
+### Codex (Round 4 — review of Round 3 surface)
+
+**Overall take.** Fix-and-ship. No critical blockers; doc drift and a few locked behaviors under-tested.
+
+**Important issues (6).**
+- `docs/contracts.md` says fn-hover doesn't include contracts; `src/lsp.zig:fnSignature` actually does. Doc drift.
+- `docs/contracts.md` says `result` outside contracts is a parse error; actually it's a parse error only for binding NAMES. Expression uses are accepted by the parser and rejected by the typechecker as `TYP_RESULT_OUTSIDE_ENSURES`.
+- LSP hover acceptance #27/#28 not directly tested. Add hover on `result`, hover on contract predicate expr (returns `bool`), hover on fn name with contracts (signature includes clauses).
+- Parser negative cases missing: missing predicate after keyword, newline after keyword.
+- Multi-clause `expectContractViolation` doesn't assert the failure SPAN points at the second predicate.
+- CLI `TYP_CONTRACT_HAS_EFFECTS` test uses `print(s)` directly which can emit BOTH errors. Switch to bool-returning helper + assert `clause_kind`.
+
+**Nits (2).**
+- Docs say "three new TYP_CONTRACT_*" but one is `TYP_RESULT_OUTSIDE_ENSURES` (different prefix).
+- Docs overclaim "tests lock every behavior described here" while recursion-limit is explicitly deferred.
+
+**Confirmations.** bool-returning helper isolates effects from not-bool; recursion-limit can be accepted structurally; frozen-args positive test is meaningful (a paired negative would strengthen but not block); diagnostic message text should stay flexible (codes + JSON fields are the contract).
+
+**Verdict.** fix-and-ship.
+
+---
+
+### Claude (Round 4 — fix-up in response to Codex review)
+
+All six importants and both nits resolved.
+
+**Files changed (Round 4 fix-up).**
+- `docs/contracts.md` — three corrections:
+  1. Coverage claim softened to "lock the Phase 4.6 acceptance surface" with explicit list of what's covered + recursion-limit deferral noted.
+  2. `result` semantics clarified: parser accepts `kw_result` as `Expr.result_ref` anywhere expressions are allowed; typechecker rejects all non-ensures uses with `TYP_RESULT_OUTSIDE_ENSURES`. Binding-name parse error path is separate.
+  3. LSP hover section updated: `fnSignature` DOES include contract clauses (each on indented line in the plaintext content).
+  4. "three new TYP_CONTRACT_*" corrected to "three new type-error codes" with all three names spelled out.
+
+- `tests/parser_test.zig` — 2 new cases: `requires` without predicate → parse error; newline between `requires` keyword and predicate → parse error.
+
+- `tests/interpreter_test.zig` — multi-clause case rewritten to assert the failure SPAN equals the source slice `b >= 0` (the second predicate), not just the kind+contract_kind.
+
+- `tests/cli_test.zig` — `TYP_CONTRACT_HAS_EFFECTS` test rewritten to use a bool-returning `!io` helper, assert `"clause_kind":"requires"` AND `"effects":["io"]`, AND assert that `TYP_CONTRACT_NOT_BOOL` does NOT appear (the helper returns bool, isolating the effects diagnostic).
+
+- `tests/lsp_test.zig` — 3 new hover cases:
+  1. Hover on `result` inside ensures (line 2, col 12) → `i64` (the fn return type).
+  2. Hover on a contract predicate binary expression (line 1, col 15 — between operands) → `bool`.
+  3. Hover on fn name (line 0, col 3) → plaintext signature containing `requires n >= 0` AND `ensures result >= 0` lines (covers Round 1 acceptance #28 AND #27 paired with the result-hover test above).
+
+**Test verification.**
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → exit 0. **295/295 tests passed.** Per-suite: lexer 20 + parser 28 (was 26; +2) + interpreter 48 + effect_check 24 + type_check 59 + cli 29 + diagnostics_codes 5 + formatter 50 + lsp 32 (was 29; +3) = 295.
+
+**Verdict consolidation.**
+- Codex Round 4 (on Round 3): fix-and-ship → resolved.
+- Claude Round 4 (on Round 2): ship-it (two important polish items kept as documented future cleanups).
+
+Phase 4.6 ready to close. `RESUME.md` updated next; commit follows.
+
+---
+
+### Phase 4.6 close
+
+Both reviews resolved. Test count progression:
+- Phase 4.7 close: 256 tests.
+- Phase 4.6 Round 2 (Codex impl): 257 (placeholder tests added).
+- Phase 4.6 Round 3 (Claude tests + docs): 290 (+33).
+- Phase 4.6 Round 4 fix-up: 295 (+5 from coverage gaps Codex flagged).
+
+Total Phase 4.6 delta: +39 tests, ~700 LOC source + ~900 LOC tests + ~300 LOC docs. Locked target was "~30 tests"; we landed at +39 because Codex's Round 4 surfaced legitimate coverage gaps.
+
+Phase 4.6 deferrals documented in `RESUME.md`:
+- Static verification via SMT (no constraint solver in v0).
+- Quantifiers (∀ / ∃).
+- `&&` / `||` boolean operators (multi-clause implicit-AND covers the common case).
+- `old()` for two-state postconditions (Squid is value-semantics-only across calls).
+- Contracts on closures / traits / classes (Squid has none).
+- Release-mode contract elision (always-on at runtime by design).
+- Predicate failure span granularity below the clause level (multi-clause provides the user-controllable grain).
+- Codex's Round 2 minor "important" items (silent ensures-skip on body-fall-through; effect collector rebuilds fn_table per call) — both documented in the Round 4 review as future cleanups, not blockers.
+
+Pickup options for the next phase: Phase 5 (LLVM backend) is the natural next step. Per `SQUID.md` original plan; the Phase 4.7 `expr_types` side-table and Phase 4.6 contracts both extend the data the LLVM codegen will consume. Phase 6 (stdlib + benchmarks) remains the final tier.

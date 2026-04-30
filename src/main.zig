@@ -344,11 +344,19 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
             var stderr_buf: [4096]u8 = undefined;
             var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
             const stderr = &stderr_writer.interface;
-            try stderr.print("runtime error: {s} at {d}..{d}\n", .{
-                @tagName(e.kind),
-                e.span.start,
-                e.span.end,
-            });
+            if (e.kind == .contract_violation and e.contract_kind != null) {
+                try stderr.print("runtime error: contract_violation {s} at {d}..{d}\n", .{
+                    contractKindText(e.contract_kind.?),
+                    e.span.start,
+                    e.span.end,
+                });
+            } else {
+                try stderr.print("runtime error: {s} at {d}..{d}\n", .{
+                    @tagName(e.kind),
+                    e.span.start,
+                    e.span.end,
+                });
+            }
             try stderr.flush();
             std.process.exit(1);
         },
@@ -855,6 +863,42 @@ fn writeTypeError(
                 x.span.end,
             });
         },
+        .contract_not_bool => |x| {
+            try w.print("type error: contract_not_bool: {s} clause expected `bool`, got `", .{
+                contractKindText(x.clause_kind),
+            });
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  clause: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .contract_has_effects => |x| {
+            try w.print("type error: contract_has_effects: {s} clause has effects `", .{
+                contractKindText(x.clause_kind),
+            });
+            try writeEffectSet(w, x.effects);
+            try w.print("` in fn `{s}` at {d}..{d}\n  clause: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .result_outside_ensures => |x| try w.print(
+            "type error: result_outside_ensures in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            },
+        ),
     }
 }
 
@@ -915,6 +959,10 @@ fn printFnDecl(w: *Io.Writer, decl: squid.FnDecl, indent: usize) anyerror!void {
     try printTypeExpr(w, decl.return_type);
     try w.writeAll(") ");
     try printEffects(w, decl.effects);
+    if (decl.contracts.len != 0) {
+        try w.writeByte(' ');
+        try printContracts(w, decl.contracts);
+    }
     try w.writeByte('\n');
     try printLabeledBlock(w, "body", decl.body, indent + 2);
     try w.writeByte('\n');
@@ -972,6 +1020,16 @@ fn printEffects(w: *Io.Writer, effects: []const squid.EffectRef) anyerror!void {
     try w.writeAll("(effects");
     for (effects) |effect| {
         try w.print(" {s}", .{effect.name});
+    }
+    try w.writeByte(')');
+}
+
+fn printContracts(w: *Io.Writer, contracts: []const squid.ContractClause) anyerror!void {
+    try w.writeAll("(contracts");
+    for (contracts) |clause| {
+        try w.print(" ({s} ", .{contractKindText(clause.kind)});
+        try printExpr(w, clause.expr);
+        try w.writeByte(')');
     }
     try w.writeByte(')');
 }
@@ -1053,6 +1111,7 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
         .str_lit => |node| try printStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
+        .result_ref => try w.writeAll("result"),
         .binary => |node| {
             try w.print("({s} ", .{binaryOpText(node.op)});
             try printExpr(w, node.lhs);
@@ -1153,6 +1212,27 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
         .gt => ">",
         .gte => ">=",
     };
+}
+
+fn contractKindText(kind: squid.ContractKind) []const u8 {
+    return switch (kind) {
+        .requires_ => "requires",
+        .ensures_ => "ensures",
+    };
+}
+
+fn writeEffectSet(w: *Io.Writer, effects: squid.EffectSet) !void {
+    var first = true;
+    var iter = effects.iterator();
+    while (iter.next()) |effect| {
+        if (first) {
+            first = false;
+        } else {
+            try w.writeAll(", ");
+        }
+        try w.writeAll(@tagName(effect));
+    }
+    if (first) try w.writeAll("<none>");
 }
 
 fn writeIndent(w: *Io.Writer, indent: usize) anyerror!void {

@@ -71,6 +71,9 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_CANNOT_INFER_VARIANT_TYPE", diagnostics_json.codeForTypeErrorKind(.cannot_infer_variant_type));
     try testing.expectEqualStrings("TYP_ASSIGN_TO_UNDEFINED", diagnostics_json.codeForTypeErrorKind(.assign_to_undefined));
     try testing.expectEqualStrings("TYP_ASSIGN_TYPE_MISMATCH", diagnostics_json.codeForTypeErrorKind(.assign_type_mismatch));
+    try testing.expectEqualStrings("TYP_CONTRACT_NOT_BOOL", diagnostics_json.codeForTypeErrorKind(.contract_not_bool));
+    try testing.expectEqualStrings("TYP_CONTRACT_HAS_EFFECTS", diagnostics_json.codeForTypeErrorKind(.contract_has_effects));
+    try testing.expectEqualStrings("TYP_RESULT_OUTSIDE_ENSURES", diagnostics_json.codeForTypeErrorKind(.result_outside_ensures));
 }
 
 test "effect code strings are stable" {
@@ -91,6 +94,6 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 17), parse_tag_count);
-    try testing.expectEqual(@as(usize, 29), type_tag_count);
+    try testing.expectEqual(@as(usize, 32), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
 }

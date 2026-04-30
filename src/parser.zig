@@ -122,6 +122,7 @@ const Parser = struct {
         }
 
         const return_type = try self.parseTypeOrDummy();
+        const contracts = try self.parseContracts();
         const body = try self.parseBlock();
 
         return .{
@@ -130,9 +131,37 @@ const Parser = struct {
             .params = params,
             .effects = effects,
             .return_type = return_type,
+            .contracts = contracts,
             .body = body,
             .span = spanFromTo(fn_token.span, body.span),
         };
+    }
+
+    fn parseContracts(self: *Parser) Allocator.Error![]const ast.ContractClause {
+        var contracts: std.ArrayList(ast.ContractClause) = .empty;
+
+        self.consumeNewlines();
+        while (true) {
+            const kind: ast.ContractKind = switch (self.currentRaw().kind) {
+                .kw_requires => .requires_,
+                .kw_ensures => .ensures_,
+                else => break,
+            };
+            const keyword = self.advanceRaw();
+
+            const expr = (try self.parseExpression()) orelse blk: {
+                break :blk try self.dummyExpr(self.currentRaw().span);
+            };
+            try contracts.append(self.alloc, .{
+                .kind = kind,
+                .expr = expr,
+                .span = spanFromTo(keyword.span, exprSpan(expr)),
+            });
+
+            self.consumeNewlines();
+        }
+
+        return contracts.toOwnedSlice(self.alloc);
     }
 
     fn parseEnumDecl(self: *Parser) Allocator.Error!ast.EnumDecl {
@@ -1029,6 +1058,10 @@ const Parser = struct {
                     },
                 });
             },
+            .kw_result => {
+                const token = self.advance();
+                return self.allocExpr(.{ .result_ref = .{ .span = token.span } });
+            },
             .kw_match => return self.parseMatchExpr(),
             .lparen => {
                 _ = self.advance();
@@ -1299,6 +1332,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,
+        .result_ref => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
