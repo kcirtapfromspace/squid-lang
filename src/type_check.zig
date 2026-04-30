@@ -175,6 +175,8 @@ pub const TypeError = union(TypeErrorKind) {
         fn_name_span: Span,
     },
     pattern_arity_mismatch: struct {
+        enum_name: []const u8,
+        variant_name: []const u8,
         variant_name_span: Span,
         pattern_span: Span,
         expected: u32,
@@ -189,8 +191,8 @@ pub const TypeError = union(TypeErrorKind) {
     non_exhaustive_match: struct {
         match_span: Span,
         fn_name_span: Span,
-        enum_decl_index: u32,
-        missing_variant_index: u32,
+        enum_name: []const u8,
+        missing_variant_name: []const u8,
     },
     unreachable_arm: struct {
         arm_span: Span,
@@ -1221,12 +1223,17 @@ const Checker = struct {
         if (scrutinee_enum) |enum_ty| {
             if (!wildcard_seen and !self.allCovered(covered)) {
                 const missing_variant_index = self.firstUncovered(covered).?;
+                const enum_decl = switch (self.module.decls[enum_ty.decl_index]) {
+                    .enum_ => |decl| decl,
+                    else => unreachable,
+                };
+                const missing_variant = enum_decl.variants[missing_variant_index];
                 try self.pushBodyError(decl_index, .{
                     .non_exhaustive_match = .{
                         .match_span = node.span,
                         .fn_name_span = env.fn_name_span,
-                        .enum_decl_index = enum_ty.decl_index,
-                        .missing_variant_index = @intCast(missing_variant_index),
+                        .enum_name = try self.alloc.dupe(u8, enum_decl.name),
+                        .missing_variant_name = try self.alloc.dupe(u8, missing_variant.name),
                     },
                 });
             }
@@ -1295,6 +1302,8 @@ const Checker = struct {
                 if (variant.payload_types.len != variant_pattern.bindings.len) {
                     try self.pushBodyError(decl_index, .{
                         .pattern_arity_mismatch = .{
+                            .enum_name = try self.alloc.dupe(u8, variant_pattern.enum_name),
+                            .variant_name = try self.alloc.dupe(u8, variant_pattern.variant_name),
                             .variant_name_span = variant_pattern.variant_name_span,
                             .pattern_span = variant_pattern.span,
                             .expected = @intCast(variant.payload_types.len),

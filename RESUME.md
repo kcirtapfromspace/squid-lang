@@ -17,7 +17,10 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 1 | Parser + tree-walking interpreter (`fib(30)` works) | done | Phase 1 commit |
 | 2 | Effect system | done | Phase 2 commit |
 | 3 | Real type system | done | Phase 3 commit |
-| 4 | LLM ergonomics (contracts, JSON diagnostics, formatter) | next | — |
+| 4 | LLM ergonomics: JSON diagnostics + Phase 3 errata closeouts | done | Phase 4 commit |
+| 4.5 | Formatter (depends on comments-in-AST) | pending | — |
+| 4.6 | Contracts (pre/post conditions) | pending | — |
+| 4.7 | LSP (depends on Phase 4 JSON foundation) | pending | — |
 | 5 | LLVM backend | pending | — |
 | 6 | Stdlib + benchmarks | pending | — |
 
@@ -57,35 +60,42 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 4 kickoff
+## Phase 4.5 / 4.6 / 4.7 kickoff
 
-When the next session starts, Phase 4 (LLM ergonomics) is the next focus area. Per `SQUID.md` the goal is contracts, JSON diagnostics, formatter, and LSP. Specific deferrals from Phase 3 that should land here:
+Phase 4 was scoped down to JSON diagnostics + Phase 3 errata closeouts (formatter, contracts, and LSP were deferred per Codex's Round 1 critique — formatter was blocked on comments-in-AST). Pick up next on whichever sub-phase makes sense:
 
-- **JSON diagnostics**: The Phase 3 text renderer in `src/main.zig` (`writeTypeError`, `writeEffectError`) is internally consistent but ad-hoc text. Phase 4 should switch to a structured JSON format with stable error codes (per SQUID.md "Diagnostics: JSON output by default with stable error codes"), and the renderer becomes the dual surface (`--format text|json`).
-- **`pattern_arity_mismatch` payload widening**: Phase 3 ships only the variant name in the payload; Phase 4 should add `enum_name_span` so the diagnostic disambiguates when two enums share a variant name.
-- **`non_exhaustive_match` rendering**: Phase 3 text output dereferences `module.decls[enum_decl_index]` at render time. Phase 4 JSON contract should snapshot the enum + variant names into the payload at typecheck time, decoupling rendering from AST liveness.
-- **CLI byte-format regression tests**: Currently deferred — `cmdCheck` / `cmdRun` text output is verified manually only. Phase 4's JSON format is the right time to lock byte-level expectations via subprocess tests.
+- **Phase 4.5 (formatter)**: Prerequisite is comments-in-AST (small parser change adding a `Comment` node — comments must be tracked at parse time so the formatter can reproduce them). After that, build `src/formatter.zig` and a `squidc fmt [--check] <file.sq>` subcommand. Idempotency property test over `examples/*.sq`. See Codex's Phase 4 Round 1 critique in the duck log for the comment-stripping landmine.
+- **Phase 4.6 (contracts)**: Pre/post conditions on fns. Big design round needed — boolean expressions only? Quantifiers? Checked at runtime, statically, or both? Do contracts participate in effect checking? Touches parser, AST, type_check, interpreter, and (if checked statically) a constraint solver.
+- **Phase 4.7 (LSP)**: Build on the Phase 4 JSON foundation. Minimal scope: JSON-RPC over stdio, didOpen/didChange/didClose state, push diagnostics, hover for types. Depends on JSON diagnostics being stable (now done).
+- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Could come before 4.5/4.6/4.7 if perf is a bigger pressure than ergonomics.
 
-## Phase 3 acceptance criteria — closed
+Specific Phase 4 deferrals that the next phase should pick up:
+- **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
+- **`pattern_arity_mismatch` text emitter has a tiny redundancy** — message uses arena-owned `x.enum_name`/`x.variant_name`, but secondary block slices source for the same variant. Functionally fine; cosmetic.
+- **No JSON-validity test in the suite** — `tests/cli_test.zig` uses substring matches. Adding `std.json.parseFromSliceLeaky` smoke for one canonical case would catch malformed JSON regressions.
 
-All ten acceptance criteria from the Round 1 lock are covered by `tests/type_check_test.zig` (49 cases) plus `tests/parser_test.zig` (5 new) and `tests/interpreter_test.zig` (7 new). See `### Claude (Round 4 — fix-up in response to Codex review)` in `docs/duck-log.md` for the final test-count table and which Codex Round 4 callouts were resolved.
+## Phase 4 acceptance criteria — closed
+
+All ten acceptance criteria from the Phase 4 Round 1 lock are covered by `tests/cli_test.zig` (16 cases), `tests/type_check_test.zig` (52 cases — added 2 payload-sensitive tests), and the new `tests/diagnostics_codes_test.zig` (5 cases pinning all 53 stable codes). See `### Claude (Round 4 — fix-up in response to Codex review)` in `docs/duck-log.md` for the final test-count table and which Codex Round 4 callouts were resolved.
 
 ## State of the repo right now
 
-After Phase 3 close:
-- `git log --oneline` shows Phase 0, Phase 1, Phase 2, and Phase 3 commits.
-- Working tree clean (after Phase 3 commit).
-- `zig build` and `zig build test` both green (152 tests: 15 lexer + 21 parser + 42 interpreter + 24 effect_check + 50 type_check).
+After Phase 4 close:
+- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, and Phase 4 commits.
+- Working tree clean (after Phase 4 commit).
+- `zig build` and `zig build test` both green (175 tests: 15 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 16 cli + 5 diagnostics_codes).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
-- `./zig-out/bin/squidc check examples/fib.sq` → exit 0 silent (full pipeline clean).
-- `./zig-out/bin/squidc check examples/option.sq` → exit 0 silent (Phase 3 enum + match end-to-end clean).
-- `./zig-out/bin/squidc check examples/hello.sq` → exit 1 with `effect error: missing_effect !net in fn \`broken\`...` (Phase 2 headline preserved post-typecheck).
-- `./zig-out/bin/squidc run examples/hello.sq` → exit 1 same diagnostic (typecheck and effect-check gate the interpreter).
+- `./zig-out/bin/squidc check examples/fib.sq` → exit 0 silent (full pipeline clean, default JSON format).
+- `./zig-out/bin/squidc check examples/hello.sq` → exit 1, NDJSON line on stderr with `EFF_MISSING_EFFECT` (Phase 4 default JSON).
+- `./zig-out/bin/squidc check --format=text examples/hello.sq` → exit 1, Phase 3 text diagnostic on stderr (text opt-out).
+- `./zig-out/bin/squidc check examples/option.sq` → exit 0 silent.
+- `./zig-out/bin/squidc run examples/hello.sq` → exit 1 with the Phase 3 text diagnostic (run does NOT accept `--format` in Phase 4).
+- `./zig-out/bin/squidc run --format=json examples/hello.sq` → exit 2 (usage rejection).
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` → `832040`.
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/option.sq` → `49`.
 
-If any of those aren't true, fix that before starting Phase 4.
+If any of those aren't true, fix that before starting Phase 4.5/4.6/4.7.
 
 ## Phase 2 errata (for posterity)
 
@@ -98,5 +108,16 @@ If any of those aren't true, fix that before starting Phase 4.
 
 - `tests/effect_check_test.zig` calls `squid.checkEffects` (the renamed Phase 2 narrow API), NOT `squid.check` (the new full-pipeline entry). The narrow API skips typecheck, which is why those 24 cases still accept `print(1)` etc. — `print`'s real Phase 3 builtin signature is `(str) -> unit`, but effect-check doesn't care about types. If a future test wants to exercise both passes, use `squid.check` and prepare for typecheck rejecting wrong-typed builtin calls.
 - `print` / `read_file` / `get` / `now` builtins now have `BuiltinTypeRef` signatures; updating one means touching `src/builtins.zig` and (likely) any `tests/effect_check_test.zig` source that exercises it, since those sources still need to type-check under any future test that switches to `squid.check`.
-- The Round-3 renderer in `src/main.zig` (`writeTypeError`) is hand-rolled per-kind text. Phase 4 should not extend this any further — replace with the structured-diagnostic emit path instead.
+- The Round-3 renderer in `src/main.zig` (`writeTypeError`) is hand-rolled per-kind text. Phase 4 should not extend this any further — replace with the structured-diagnostic emit path instead. (Closed in Phase 4 — JSON path is the new structured surface; text renderer is preserved for `--format=text` and is no longer extended.)
 - Renderer convention: redeclaration-family kinds (`decl_redeclared`, `enum_variant_redeclared`, `duplicate_param`) headline the OFFENDING (second) span and reference the original on the `first declared at:` detail line. Per Codex's Round 4 callout. Locked by `decl_redeclared payload spans` test in `tests/type_check_test.zig`.
+
+## Phase 4 errata (for posterity)
+
+- **Default `--format` is `json`** for `squidc check` (per `SQUID.md:22`). Humans pass `--format=text`. CI/tooling consumers get NDJSON without flag-flipping. This is a breaking change relative to Phase 3 (which output text by default).
+- **`squidc run` does NOT accept `--format`**. Runtime-error JSON is a separate contract, deferred to a later phase. `run` continues to use Phase 3 text output for diagnostics (effect / type errors caught before invoking the interpreter).
+- **All diagnostics are on stderr**, JSON or text. Stdout is the success channel only (lex tokens, parse tree, run result).
+- **`tests/cli_test.zig` is subprocess-based** and depends on the installed `zig-out/bin/squidc` binary. `build.zig` injects `SQUIDC_BIN=<absolute path>` via `setEnvironmentVariable`; tests fall back to `zig-out/bin/squidc` for ad-hoc `zig test` runs from repo root. The CLI test suite WRITES to a per-test `std.testing.tmpDir()` and resolves the absolute path via `tmp.dir.realPathFile`.
+- **Stable code strings** (`LEX_*`, `PRS_*`, `TYP_*`, `EFF_*`) are pinned by `tests/diagnostics_codes_test.zig`. A regression that renames `TYP_RETURN_TYPE_MISMATCH` (or any of the other 52 codes) fails this test. The hand-curated mapping lives in `src/diagnostics_json.zig`'s four `pub fn codeFor*ErrorKind` switches, which are exhaustive (no `else` arm).
+- **JSON `unknown_effect.fields.effect` strips the leading `!`** for consistency with `missing_effect`/`duplicate_effect` which use `@tagName(x.effect)`. Caught in Round 4; see `Bonus: emitter inconsistency surfaced and fixed` in the duck log.
+- **`docs/diagnostics.md`** is the source-of-truth schema reference. Tooling joins on `code`. The doc must stay in sync with `src/diagnostics_json.zig` per-kind `fields` content; Codex's Round 4 critical caught a drift in the lex/parse/effect tables — fixed.
+- **CLI test path resolution.** `tmp.dir.realPathFile` is used to get an absolute path of the per-test source. Without it, the test depends on Zig's tmpDir layout (`.zig-cache/tmp/<sub>/`). Don't reintroduce the layout-dependent reconstruction.

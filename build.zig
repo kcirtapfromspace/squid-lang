@@ -94,10 +94,48 @@ pub fn build(b: *std.Build) void {
     });
     const run_type_check_tests = b.addRunArtifact(type_check_tests);
 
+    const cli_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/cli_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+        }),
+    });
+    const run_cli_tests = b.addRunArtifact(cli_tests);
+    // CLI tests subprocess the installed squidc binary. Pass its absolute
+    // path through SQUIDC_BIN so tests don't depend on cwd or layout.
+    run_cli_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_cli_tests.step.dependOn(b.getInstallStep());
+
+    // Constant-table contract test for diagnostic code strings. Imports the
+    // CLI-internal `diagnostics_json` module directly to pin every code value.
+    const diagnostics_json_mod = b.createModule(.{
+        .root_source_file = b.path("src/diagnostics_json.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    const diagnostics_codes_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/diagnostics_codes_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+                .{ .name = "diagnostics_json", .module = diagnostics_json_mod },
+            },
+        }),
+    });
+    const run_diagnostics_codes_tests = b.addRunArtifact(diagnostics_codes_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_interpreter_tests.step);
     test_step.dependOn(&run_effect_check_tests.step);
     test_step.dependOn(&run_type_check_tests.step);
+    test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_diagnostics_codes_tests.step);
 }

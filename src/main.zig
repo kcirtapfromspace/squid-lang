@@ -1,8 +1,19 @@
 const std = @import("std");
 const Io = std.Io;
 const squid = @import("squid");
+const diagnostics_json = @import("diagnostics_json.zig");
 
 const fatal = std.process.fatal;
+
+const DiagnosticFormat = enum {
+    json,
+    text,
+};
+
+const CheckArgs = struct {
+    path: []const u8,
+    format: DiagnosticFormat,
+};
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -13,31 +24,84 @@ pub fn main(init: std.process.Init) !void {
 
     const cmd = args[1];
     if (std.mem.eql(u8, cmd, "lex")) {
-        if (args.len < 3) usageAndExit();
-        try cmdLex(io, init.gpa, args[2]);
+        try cmdLex(io, init.gpa, parseSinglePathArg(args[2..]));
         return;
     }
     if (std.mem.eql(u8, cmd, "parse")) {
-        if (args.len < 3) usageAndExit();
-        try cmdParse(io, init.gpa, args[2]);
+        try cmdParse(io, init.gpa, parseSinglePathArg(args[2..]));
         return;
     }
     if (std.mem.eql(u8, cmd, "check")) {
-        if (args.len < 3) usageAndExit();
-        try cmdCheck(io, init.gpa, args[2]);
+        const check_args = parseCheckArgs(args[2..]);
+        try cmdCheck(io, init.gpa, check_args.path, check_args.format);
         return;
     }
     if (std.mem.eql(u8, cmd, "run")) {
-        if (args.len < 3) usageAndExit();
-        try cmdRun(io, init.gpa, args[2]);
+        try cmdRun(io, init.gpa, parseRunPathArg(args[2..]));
         return;
     }
     usageAndExit();
 }
 
 fn usageAndExit() noreturn {
-    std.log.err("usage: squidc <lex|parse|check|run> <file.sq>", .{});
+    std.log.err("{s}", .{
+        \\usage:
+        \\  squidc lex <file.sq>
+        \\  squidc parse <file.sq>
+        \\  squidc check [--format=json|text] <file.sq>
+        \\  squidc run <file.sq>
+    });
     std.process.exit(2);
+}
+
+fn parseSinglePathArg(args: []const []const u8) []const u8 {
+    if (args.len != 1) usageAndExit();
+    if (std.mem.startsWith(u8, args[0], "--")) usageAndExit();
+    return args[0];
+}
+
+fn parseCheckArgs(args: []const []const u8) CheckArgs {
+    var path: ?[]const u8 = null;
+    var format: DiagnosticFormat = .json;
+
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--format")) usageAndExit();
+        if (std.mem.startsWith(u8, arg, "--format=")) {
+            const value = arg["--format=".len..];
+            if (value.len == 0) usageAndExit();
+            format = parseDiagnosticFormat(value) orelse usageAndExit();
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) usageAndExit();
+        if (path != null) usageAndExit();
+        path = arg;
+    }
+
+    return .{
+        .path = path orelse usageAndExit(),
+        .format = format,
+    };
+}
+
+fn parseRunPathArg(args: []const []const u8) []const u8 {
+    var path: ?[]const u8 = null;
+
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+            usageAndExit();
+        }
+        if (std.mem.startsWith(u8, arg, "--")) usageAndExit();
+        if (path != null) usageAndExit();
+        path = arg;
+    }
+
+    return path orelse usageAndExit();
+}
+
+fn parseDiagnosticFormat(value: []const u8) ?DiagnosticFormat {
+    if (std.mem.eql(u8, value, "json")) return .json;
+    if (std.mem.eql(u8, value, "text")) return .text;
+    return null;
 }
 
 fn cmdLex(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
@@ -94,15 +158,19 @@ fn cmdParse(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     try stdout.flush();
 }
 
-fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
+fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8, format: DiagnosticFormat) !void {
     const source = readSource(io, gpa, path);
     defer gpa.free(source);
+    const empty_module: squid.Module = .{ .decls = &.{} };
 
     var lex_result = try squid.tokenize(gpa, source);
     defer lex_result.deinit(gpa);
 
     if (lex_result.errors.len > 0) {
-        try writeLexErrors(io, lex_result.errors);
+        switch (format) {
+            .text => try writeLexErrors(io, lex_result.errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &empty_module, lex_result.errors, &.{}, &.{}, &.{}),
+        }
         std.process.exit(1);
     }
 
@@ -110,7 +178,10 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     defer parse_result.deinit();
 
     if (parse_result.errors.len > 0) {
-        try writeParseErrors(io, parse_result.errors);
+        switch (format) {
+            .text => try writeParseErrors(io, parse_result.errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, parse_result.errors, &.{}, &.{}),
+        }
         std.process.exit(1);
     }
 
@@ -118,11 +189,17 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     defer check_result.deinit();
 
     if (check_result.type_errors.len > 0) {
-        try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors);
+        switch (format) {
+            .text => try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, check_result.type_errors, &.{}),
+        }
         std.process.exit(1);
     }
     if (check_result.effect_errors.len > 0) {
-        try writeEffectErrors(io, source, check_result.effect_errors);
+        switch (format) {
+            .text => try writeEffectErrors(io, source, check_result.effect_errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, &.{}, check_result.effect_errors),
+        }
         std.process.exit(1);
     }
 }
@@ -525,9 +602,10 @@ fn writeTypeError(
             },
         ),
         .pattern_arity_mismatch => |x| try w.print(
-            "type error: pattern_arity_mismatch: `{s}` pattern expects {d} binding(s), got {d} in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            "type error: pattern_arity_mismatch: `{s}.{s}` pattern expects {d} binding(s), got {d} in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
             .{
-                sliceSpan(source, x.variant_name_span),
+                x.enum_name,
+                x.variant_name,
                 x.expected,
                 x.actual,
                 sliceSpan(source, x.fn_name_span),
@@ -548,25 +626,18 @@ fn writeTypeError(
                 x.span.end,
             });
         },
-        .non_exhaustive_match => |x| {
-            const enum_decl = switch (module.decls[x.enum_decl_index]) {
-                .enum_ => |decl| decl,
-                else => unreachable,
-            };
-            const variant = enum_decl.variants[x.missing_variant_index];
-            try w.print(
-                "type error: non_exhaustive_match: missing variant `{s}.{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
-                .{
-                    enum_decl.name,
-                    variant.name,
-                    sliceSpan(source, x.fn_name_span),
-                    x.fn_name_span.start,
-                    x.fn_name_span.end,
-                    x.match_span.start,
-                    x.match_span.end,
-                },
-            );
-        },
+        .non_exhaustive_match => |x| try w.print(
+            "type error: non_exhaustive_match: missing variant `{s}.{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                x.enum_name,
+                x.missing_variant_name,
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.match_span.start,
+                x.match_span.end,
+            },
+        ),
         .unreachable_arm => |x| try w.print(
             "type error: unreachable_arm in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
             .{

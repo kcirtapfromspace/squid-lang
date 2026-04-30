@@ -512,6 +512,75 @@ test "pattern_arity_mismatch — nullary variant pattern with binding" {
     try expectKinds(testing.allocator, source, &.{.pattern_arity_mismatch});
 }
 
+fn isOutsideSource(source: []const u8, slice: []const u8) bool {
+    const src_start = @intFromPtr(source.ptr);
+    const src_end = src_start + source.len;
+    const slice_start = @intFromPtr(slice.ptr);
+    return slice_start < src_start or slice_start >= src_end;
+}
+
+test "pattern_arity_mismatch payload owns enum and variant names" {
+    // Phase 4 widened the payload: enum_name and variant_name are
+    // arena-owned slices (not source borrows). Verifies the typechecker
+    // snapshots both at the offending pattern site, and that the slice
+    // pointers do NOT fall inside the source buffer.
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red(x) => 1,
+        \\        Color.green => 2,
+        \\        Color.blue => 3,
+        \\    }
+        \\}
+        \\fn main() -> i64 { return pick(Color.red) }
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    const err = outcome.check_result.type_errors[0];
+    switch (err) {
+        .pattern_arity_mismatch => |x| {
+            try testing.expectEqualStrings("Color", x.enum_name);
+            try testing.expectEqualStrings("red", x.variant_name);
+            try testing.expectEqual(@as(u32, 0), x.expected);
+            try testing.expectEqual(@as(u32, 1), x.actual);
+            // Pointer-range guard: arena-owned slices live outside `source`.
+            try testing.expect(isOutsideSource(source, x.enum_name));
+            try testing.expect(isOutsideSource(source, x.variant_name));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "non_exhaustive_match payload owns enum and missing variant names" {
+    // Phase 4 rewrote the payload to drop AST indices and snapshot
+    // arena-owned enum_name + missing_variant_name. Verifies the
+    // typechecker writes those at the non-exhaustive branch and that
+    // the slice pointers do NOT fall inside the source buffer.
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red
+        \\    return match c { Color.red => 1 }
+        \\}
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    const err = outcome.check_result.type_errors[0];
+    switch (err) {
+        .non_exhaustive_match => |x| {
+            try testing.expectEqualStrings("Color", x.enum_name);
+            try testing.expectEqualStrings("green", x.missing_variant_name);
+            // Pointer-range guard: arena-owned slices live outside `source`.
+            try testing.expect(isOutsideSource(source, x.enum_name));
+            try testing.expect(isOutsideSource(source, x.missing_variant_name));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "match_arm_type_mismatch" {
     const source =
         \\enum Color { red, green, blue }
