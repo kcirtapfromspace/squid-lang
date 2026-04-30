@@ -77,25 +77,36 @@ const Checker = struct {
 
     fn analyze(self: *Checker) Allocator.Error!void {
         for (self.module.decls, 0..) |*decl, i| {
-            var decl_signature_errors: std.ArrayList(EffectError) = .empty;
-            const effects = try self.resolveEffects(decl, &decl_signature_errors);
-            self.resolved_effects[i] = effects;
-            self.signature_errors[i] = try decl_signature_errors.toOwnedSlice(self.alloc);
+            switch (decl.*) {
+                .fn_ => |*fn_decl| {
+                    var decl_signature_errors: std.ArrayList(EffectError) = .empty;
+                    const effects = try self.resolveEffects(fn_decl, &decl_signature_errors);
+                    self.resolved_effects[i] = effects;
+                    self.signature_errors[i] = try decl_signature_errors.toOwnedSlice(self.alloc);
 
-            const gop = try self.fn_table.getOrPut(decl.name);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = .{
-                    .effects = effects,
-                    .decl = decl,
-                };
+                    const gop = try self.fn_table.getOrPut(fn_decl.name);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{
+                            .effects = effects,
+                            .decl = fn_decl,
+                        };
+                    }
+                },
+                .enum_ => {
+                    self.resolved_effects[i] = .empty;
+                    self.signature_errors[i] = &.{};
+                },
             }
         }
 
-        for (self.module.decls, 0..) |*decl, i| {
+        for (self.module.decls, 0..) |decl, i| {
             for (self.signature_errors[i]) |effect_error| {
                 try self.errors.append(self.alloc, effect_error);
             }
-            try self.walkBlock(self.resolved_effects[i], decl.name_span, decl.body);
+            switch (decl) {
+                .fn_ => |fn_decl| try self.walkBlock(self.resolved_effects[i], fn_decl.name_span, fn_decl.body),
+                .enum_ => {},
+            }
         }
     }
 
@@ -204,7 +215,17 @@ const Checker = struct {
                     try self.walkExpr(caller_effects, fn_name_span, arg);
                 }
             },
-            .field => |node| try self.walkExpr(caller_effects, fn_name_span, node.receiver),
+            .variant_ctor => |node| {
+                for (node.args) |arg| {
+                    try self.walkExpr(caller_effects, fn_name_span, arg);
+                }
+            },
+            .match_ => |node| {
+                try self.walkExpr(caller_effects, fn_name_span, node.scrutinee);
+                for (node.arms) |arm| {
+                    try self.walkExpr(caller_effects, fn_name_span, arm.body);
+                }
+            },
         }
     }
 

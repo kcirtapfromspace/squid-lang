@@ -15,6 +15,7 @@ pub const TokenKind = enum {
     colon,
     dot,
     arrow,
+    fat_arrow,
     bang,
 
     eq,
@@ -31,10 +32,12 @@ pub const TokenKind = enum {
     str_lit,
 
     kw_fn,
+    kw_enum,
     kw_let,
     kw_return,
     kw_if,
     kw_else,
+    kw_match,
     kw_while,
     kw_true,
     kw_false,

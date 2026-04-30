@@ -18,8 +18,7 @@ pub const RuntimeErrorKind = enum {
     main_signature_invalid,
     recursion_limit_exceeded,
     assign_to_undefined,
-    field_access_unsupported,
-    string_unsupported,
+    non_exhaustive_match,
 };
 
 pub const RuntimeError = struct {
@@ -34,9 +33,17 @@ pub const RunResult = union(enum) {
 
 pub const max_recursion_depth: u16 = 1024;
 
+const EnumVariantValue = struct {
+    decl_index: u32,
+    variant_index: u32,
+    payloads: []const Value,
+};
+
 const Value = union(enum) {
     int: i64,
     bool: bool,
+    str: []const u8,
+    enum_variant: EnumVariantValue,
     unit,
 };
 
@@ -90,12 +97,39 @@ const Frame = struct {
 
 const Interpreter = struct {
     gpa: Allocator,
+    value_alloc: Allocator,
     module: *const ast.Module,
     depth: u16 = 0,
 
     fn lookupFn(self: *const Interpreter, name: []const u8) ?*const ast.FnDecl {
         for (self.module.decls) |*decl| {
-            if (std.mem.eql(u8, decl.name, name)) return decl;
+            switch (decl.*) {
+                .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
+                .enum_ => {},
+            }
+        }
+        return null;
+    }
+
+    fn lookupEnum(self: *const Interpreter, name: []const u8) ?struct {
+        decl: *const ast.EnumDecl,
+        decl_index: u32,
+    } {
+        for (self.module.decls, 0..) |*decl, decl_index| {
+            switch (decl.*) {
+                .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) {
+                    return .{ .decl = enum_decl, .decl_index = @intCast(decl_index) };
+                },
+                .fn_ => {},
+            }
+        }
+        return null;
+    }
+
+    fn lookupVariantIndex(self: *const Interpreter, decl: *const ast.EnumDecl, name: []const u8) ?usize {
+        _ = self;
+        for (decl.variants, 0..) |variant, i| {
+            if (std.mem.eql(u8, variant.name, name)) return i;
         }
         return null;
     }
@@ -235,10 +269,7 @@ const Interpreter = struct {
         switch (expr.*) {
             .int_lit => |node| return .{ .value = .{ .int = node.value } },
             .bool_lit => |node| return .{ .value = .{ .bool = node.value } },
-            .str_lit => |node| return .{ .err = .{
-                .kind = .string_unsupported,
-                .span = node.span,
-            } },
+            .str_lit => |node| return .{ .value = .{ .str = node.value } },
             .ident => |node| {
                 if (frame.lookup(node.name)) |v| return .{ .value = v };
                 return .{ .err = .{ .kind = .undefined_identifier, .span = node.span } };
@@ -265,10 +296,8 @@ const Interpreter = struct {
                 }
             },
             .call => |node| return try self.evalCall(frame, node),
-            .field => |node| return .{ .err = .{
-                .kind = .field_access_unsupported,
-                .span = node.span,
-            } },
+            .variant_ctor => |node| return try self.evalVariantCtor(frame, node),
+            .match_ => |node| return try self.evalMatch(frame, node),
         }
     }
 
@@ -318,16 +347,8 @@ const Interpreter = struct {
                 return .{ .value = .{ .bool = r } };
             },
             .eq, .neq => {
-                const equal: bool = switch (lhs) {
-                    .int => |a| switch (rhs) {
-                        .int => |b| a == b,
-                        else => return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } },
-                    },
-                    .bool => |a| switch (rhs) {
-                        .bool => |b| a == b,
-                        else => return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } },
-                    },
-                    .unit => return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } },
+                const equal = valueEqual(lhs, rhs) orelse {
+                    return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } };
                 };
                 return .{ .value = .{ .bool = if (node.op == .eq) equal else !equal } };
             },
@@ -339,7 +360,6 @@ const Interpreter = struct {
             return .{ .err = .{ .kind = .undefined_function, .span = node.callee.span } };
         };
 
-        // Stack-buffered for small arg lists; falls back to gpa for unusually large calls.
         var stack_buf: [8]Value = undefined;
         const arg_values: []Value = if (node.args.len <= stack_buf.len)
             stack_buf[0..node.args.len]
@@ -357,7 +377,109 @@ const Interpreter = struct {
 
         return try self.callFunction(decl, arg_values, node.span);
     }
+
+    fn evalVariantCtor(self: *Interpreter, frame: *Frame, node: ast.VariantCtorExpr) Allocator.Error!Outcome {
+        const enum_info = self.lookupEnum(node.enum_name) orelse {
+            return .{ .err = .{ .kind = .undefined_identifier, .span = node.enum_name_span } };
+        };
+        const variant_index = self.lookupVariantIndex(enum_info.decl, node.variant_name) orelse {
+            return .{ .err = .{ .kind = .undefined_identifier, .span = node.variant_name_span } };
+        };
+
+        var payloads = try self.value_alloc.alloc(Value, node.args.len);
+        for (node.args, 0..) |arg, i| {
+            const result = try self.evalExpr(frame, arg);
+            switch (result) {
+                .err, .returning => return result,
+                .value => |value| payloads[i] = value,
+            }
+        }
+
+        return .{ .value = .{
+            .enum_variant = .{
+                .decl_index = enum_info.decl_index,
+                .variant_index = @intCast(variant_index),
+                .payloads = payloads,
+            },
+        } };
+    }
+
+    fn evalMatch(self: *Interpreter, frame: *Frame, node: ast.MatchExpr) Allocator.Error!Outcome {
+        const scrutinee_result = try self.evalExpr(frame, node.scrutinee);
+        switch (scrutinee_result) {
+            .err, .returning => return scrutinee_result,
+            .value => |scrutinee| {
+                for (node.arms) |arm| {
+                    const scope_mark = frame.bindings.items.len;
+                    const matched = try self.matchPattern(frame, scrutinee, arm.pattern);
+                    if (matched) {
+                        const outcome = try self.evalExpr(frame, arm.body);
+                        frame.bindings.shrinkRetainingCapacity(scope_mark);
+                        return outcome;
+                    }
+                    frame.bindings.shrinkRetainingCapacity(scope_mark);
+                }
+            },
+        }
+
+        return .{ .err = .{ .kind = .non_exhaustive_match, .span = node.span } };
+    }
+
+    fn matchPattern(self: *Interpreter, frame: *Frame, value: Value, pattern: ast.Pattern) Allocator.Error!bool {
+        switch (pattern) {
+            .wildcard => return true,
+            .variant => |variant_pattern| {
+                if (value != .enum_variant) return false;
+                const variant_value = value.enum_variant;
+                const enum_info = self.lookupEnum(variant_pattern.enum_name) orelse return false;
+                if (enum_info.decl_index != variant_value.decl_index) return false;
+                const variant_index = self.lookupVariantIndex(enum_info.decl, variant_pattern.variant_name) orelse return false;
+                if (variant_index != variant_value.variant_index) return false;
+                if (variant_pattern.bindings.len != variant_value.payloads.len) return false;
+
+                for (variant_pattern.bindings, variant_value.payloads) |binding, payload| {
+                    switch (binding) {
+                        .ident => |ident| try frame.bind(self.gpa, ident.name, payload),
+                        .wildcard => {},
+                    }
+                }
+
+                return true;
+            },
+        }
+    }
 };
+
+fn valueEqual(lhs: Value, rhs: Value) ?bool {
+    return switch (lhs) {
+        .int => |a| switch (rhs) {
+            .int => |b| a == b,
+            else => null,
+        },
+        .bool => |a| switch (rhs) {
+            .bool => |b| a == b,
+            else => null,
+        },
+        .str => |a| switch (rhs) {
+            .str => |b| std.mem.eql(u8, a, b),
+            else => null,
+        },
+        .enum_variant => |a| switch (rhs) {
+            .enum_variant => |b| blk: {
+                if (a.decl_index != b.decl_index) break :blk null;
+                if (a.variant_index != b.variant_index) break :blk false;
+                if (a.payloads.len != b.payloads.len) break :blk false;
+                for (a.payloads, b.payloads) |lhs_payload, rhs_payload| {
+                    const payload_equal = valueEqual(lhs_payload, rhs_payload) orelse break :blk null;
+                    if (!payload_equal) break :blk false;
+                }
+                break :blk true;
+            },
+            else => null,
+        },
+        .unit => null,
+    };
+}
 
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
@@ -368,14 +490,24 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |n| n.span,
         .unary => |n| n.span,
         .call => |n| n.span,
-        .field => |n| n.span,
+        .variant_ctor => |n| n.span,
+        .match_ => |n| n.span,
     };
 }
 
 /// Locates `main()` (arity 0, return i64), evaluates it, returns the i64.
 /// `module` and any AST data borrowed by it must remain valid for the call.
 pub fn run(gpa: Allocator, module: *const ast.Module) Allocator.Error!RunResult {
-    var interp: Interpreter = .{ .gpa = gpa, .module = module };
+    const value_arena = try gpa.create(std.heap.ArenaAllocator);
+    defer gpa.destroy(value_arena);
+    value_arena.* = std.heap.ArenaAllocator.init(gpa);
+    defer value_arena.deinit();
+
+    var interp: Interpreter = .{
+        .gpa = gpa,
+        .value_alloc = value_arena.allocator(),
+        .module = module,
+    };
 
     const main_decl = interp.lookupFn("main") orelse {
         return .{ .runtime_error = .{
@@ -384,7 +516,10 @@ pub fn run(gpa: Allocator, module: *const ast.Module) Allocator.Error!RunResult 
         } };
     };
 
-    if (main_decl.params.len != 0 or !std.mem.eql(u8, main_decl.return_type.name, "i64")) {
+    if (main_decl.params.len != 0 or
+        !std.mem.eql(u8, main_decl.return_type.name, "i64") or
+        main_decl.return_type.args.len != 0)
+    {
         return .{ .runtime_error = .{
             .kind = .main_signature_invalid,
             .span = main_decl.span,

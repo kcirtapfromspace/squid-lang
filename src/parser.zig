@@ -11,11 +11,13 @@ pub const ParseErrorKind = enum {
     unexpected_token,
     expected_ident,
     expected_callee_ident,
+    expected_ident_before_dot,
     expected_lparen,
     expected_rparen,
     expected_lbrace,
     expected_rbrace,
     expected_arrow,
+    expected_fat_arrow,
     expected_type,
     expected_expression,
     expected_statement_terminator,
@@ -79,28 +81,23 @@ const Parser = struct {
     errors: std.ArrayList(ParseError) = .empty,
 
     fn parseModule(self: *Parser) Allocator.Error!ast.Module {
-        var decls: std.ArrayList(ast.FnDecl) = .empty;
+        var decls: std.ArrayList(ast.Decl) = .empty;
 
         self.consumeNewlines();
         while (!self.atRaw(.eof)) {
             const start_index = self.index;
-            if (!self.atRaw(.kw_fn)) {
-                try self.addError(.expected_top_level_decl, self.currentRaw().span);
-                self.recoverToTopLevel();
-                if (self.index == start_index and !self.atRaw(.eof)) {
-                    _ = self.advanceRaw();
-                }
-                self.consumeNewlines();
-                continue;
+            switch (self.currentRaw().kind) {
+                .kw_fn => try decls.append(self.alloc, .{ .fn_ = try self.parseFnDecl() }),
+                .kw_enum => try decls.append(self.alloc, .{ .enum_ = try self.parseEnumDecl() }),
+                else => {
+                    try self.addError(.expected_top_level_decl, self.currentRaw().span);
+                    self.recoverToTopLevel();
+                    if (self.index == start_index and !self.atRaw(.eof)) {
+                        _ = self.advanceRaw();
+                    }
+                },
             }
-
-            const decl = try self.parseFnDecl();
-            try decls.append(self.alloc, decl);
             self.consumeNewlines();
-
-            if (self.index == start_index and !self.atRaw(.eof)) {
-                _ = self.advanceRaw();
-            }
         }
 
         return .{ .decls = try decls.toOwnedSlice(self.alloc) };
@@ -108,11 +105,10 @@ const Parser = struct {
 
     fn parseFnDecl(self: *Parser) Allocator.Error!ast.FnDecl {
         const fn_token = self.advanceRaw();
-
         const name = try self.parseRequiredIdentOrDummy(.expected_ident);
 
         var params: []const ast.Param = &.{};
-        if (self.match(.lparen)) {
+        if (self.matchRaw(.lparen)) {
             params = try self.parseParamList();
         } else {
             try self.addError(.expected_lparen, self.currentRaw().span);
@@ -121,7 +117,7 @@ const Parser = struct {
 
         const effects = try self.parseEffects();
 
-        if (!self.match(.arrow)) {
+        if (!self.matchRaw(.arrow)) {
             try self.addError(.expected_arrow, self.currentRaw().span);
         }
 
@@ -136,6 +132,103 @@ const Parser = struct {
             .return_type = return_type,
             .body = body,
             .span = spanFromTo(fn_token.span, body.span),
+        };
+    }
+
+    fn parseEnumDecl(self: *Parser) Allocator.Error!ast.EnumDecl {
+        const enum_token = self.advanceRaw();
+        const name = try self.parseRequiredIdentOrDummy(.expected_ident);
+
+        var type_params: []const ast.Ident = &.{};
+        if (self.matchRaw(.lparen)) {
+            type_params = try self.parseIdentListAfterLparen();
+        }
+
+        const body = try self.parseEnumBody();
+        return .{
+            .name = name.name,
+            .name_span = name.span,
+            .type_params = type_params,
+            .variants = body.variants,
+            .span = spanFromTo(enum_token.span, body.span),
+        };
+    }
+
+    fn parseEnumBody(self: *Parser) Allocator.Error!struct {
+        variants: []const ast.EnumVariant,
+        span: Span,
+    } {
+        if (!self.atRaw(.lbrace)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_lbrace, span);
+            return .{ .variants = &.{}, .span = span };
+        }
+        _ = self.advanceRaw();
+
+        var variants: std.ArrayList(ast.EnumVariant) = .empty;
+        self.consumeNewlines();
+        while (!self.atRaw(.eof) and !self.atRaw(.rbrace)) {
+            const start_index = self.index;
+            if (try self.parseEnumVariant()) |variant| {
+                try variants.append(self.alloc, variant);
+            } else {
+                self.recoverInBraceList();
+            }
+
+            self.consumeNewlines();
+            if (self.matchRaw(.comma)) {
+                self.consumeNewlines();
+                continue;
+            }
+            if (self.atRaw(.rbrace)) break;
+            if (self.atRaw(.newline)) {
+                self.consumeNewlines();
+                continue;
+            }
+
+            try self.addError(.unexpected_token, self.currentRaw().span);
+            self.recoverInBraceList();
+
+            if (self.index == start_index and !self.atRaw(.eof)) {
+                _ = self.advanceRaw();
+            }
+            self.consumeNewlines();
+        }
+
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rbrace, span);
+            break :blk Token{ .kind = .rbrace, .span = span };
+        };
+
+        return .{
+            .variants = try variants.toOwnedSlice(self.alloc),
+            .span = rbrace.span,
+        };
+    }
+
+    fn parseEnumVariant(self: *Parser) Allocator.Error!?ast.EnumVariant {
+        if (!self.atRaw(.ident)) {
+            try self.addError(.expected_ident, self.currentRaw().span);
+            return null;
+        }
+
+        const name_token = self.advanceRaw();
+        var payload_types: []const ast.TypeExpr = &.{};
+        var end_span = name_token.span;
+        if (self.matchRaw(.lparen)) {
+            const list = try self.parseTypeListAfterLparen();
+            payload_types = list.items;
+            end_span = list.end_span;
+        }
+
+        return .{
+            .name = self.sliceForSpan(name_token.span),
+            .name_span = name_token.span,
+            .payload_types = payload_types,
+            .span = spanFromTo(name_token.span, end_span),
         };
     }
 
@@ -190,13 +283,7 @@ const Parser = struct {
             return null;
         }
 
-        if (!self.at(.ident)) {
-            try self.addError(.expected_type, self.current().span);
-            self.recoverInParenList();
-            return null;
-        }
-
-        const type_ann = try self.parseType();
+        const type_ann = try self.parseTypeOrDummy();
         return .{
             .name = self.sliceForSpan(name_token.span),
             .name_span = name_token.span,
@@ -229,27 +316,123 @@ const Parser = struct {
 
     fn parseType(self: *Parser) Allocator.Error!ast.TypeExpr {
         const ident = self.advance();
+        var args: []const ast.TypeExpr = &.{};
+        var end_span = ident.span;
+        if (self.match(.lparen)) {
+            const list = try self.parseTypeListAfterLparen();
+            args = list.items;
+            end_span = list.end_span;
+        }
+
         return .{
             .name = self.sliceForSpan(ident.span),
-            .span = ident.span,
+            .name_span = ident.span,
+            .args = args,
+            .span = spanFromTo(ident.span, end_span),
         };
     }
 
     fn parseTypeOrDummy(self: *Parser) Allocator.Error!ast.TypeExpr {
         if (self.atRaw(.ident)) {
-            const ident = self.advanceRaw();
-            return .{
-                .name = self.sliceForSpan(ident.span),
-                .span = ident.span,
-            };
+            return self.parseType();
         }
 
         const span = self.currentRaw().span;
         try self.addError(.expected_type, span);
         return .{
             .name = self.emptySliceAt(span),
+            .name_span = span,
+            .args = &.{},
             .span = span,
         };
+    }
+
+    fn parseTypeListAfterLparen(self: *Parser) Allocator.Error!struct {
+        items: []const ast.TypeExpr,
+        end_span: Span,
+    } {
+        var items: std.ArrayList(ast.TypeExpr) = .empty;
+
+        self.paren_depth += 1;
+        defer self.paren_depth -= 1;
+
+        self.skipNewlinesInParens();
+        while (!self.at(.eof) and !self.at(.rparen)) {
+            try items.append(self.alloc, try self.parseTypeOrDummy());
+
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            if (self.at(.rparen)) break;
+
+            try self.addError(.unexpected_token, self.current().span);
+            self.recoverInParenList();
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            break;
+        }
+
+        const end_span = if (self.match(.rparen))
+            self.lastTokenSpan()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rparen, span);
+            break :blk span;
+        };
+
+        return .{
+            .items = try items.toOwnedSlice(self.alloc),
+            .end_span = end_span,
+        };
+    }
+
+    fn parseIdentListAfterLparen(self: *Parser) Allocator.Error![]const ast.Ident {
+        var items: std.ArrayList(ast.Ident) = .empty;
+
+        self.paren_depth += 1;
+        defer self.paren_depth -= 1;
+
+        self.skipNewlinesInParens();
+        while (!self.at(.eof) and !self.at(.rparen)) {
+            if (!self.at(.ident)) {
+                try self.addError(.expected_ident, self.current().span);
+                self.recoverInParenList();
+                break;
+            }
+
+            const token = self.advance();
+            try items.append(self.alloc, .{
+                .name = self.sliceForSpan(token.span),
+                .span = token.span,
+            });
+
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            if (self.at(.rparen)) break;
+
+            try self.addError(.unexpected_token, self.current().span);
+            self.recoverInParenList();
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            break;
+        }
+
+        if (!self.match(.rparen)) {
+            try self.addError(.expected_rparen, self.currentRaw().span);
+        }
+
+        return items.toOwnedSlice(self.alloc);
     }
 
     fn parseBlock(self: *Parser) Allocator.Error!ast.Block {
@@ -283,8 +466,9 @@ const Parser = struct {
             }
         }
 
-        const rbrace = blk: {
-            if (self.atRaw(.rbrace)) break :blk self.advanceRaw();
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
             const span = self.currentRaw().span;
             try self.addError(.expected_rbrace, span);
             break :blk Token{ .kind = .rbrace, .span = span };
@@ -311,6 +495,11 @@ const Parser = struct {
         const let_token = self.advanceRaw();
         const name = try self.parseRequiredIdentOrDummy(.expected_ident);
 
+        var type_ann: ?ast.TypeExpr = null;
+        if (self.matchRaw(.colon)) {
+            type_ann = try self.parseTypeOrDummy();
+        }
+
         if (!self.matchRaw(.eq)) {
             try self.addError(.expected_eq, self.currentRaw().span);
         }
@@ -320,6 +509,7 @@ const Parser = struct {
             .let_ = .{
                 .name = name.name,
                 .name_span = name.span,
+                .type_ann = type_ann,
                 .value = value,
                 .span = spanFromTo(let_token.span, exprSpan(value)),
             },
@@ -506,19 +696,35 @@ const Parser = struct {
         while (true) {
             switch (self.currentKind()) {
                 .dot => {
-                    _ = self.advance();
+                    const dot = self.advance();
+                    const receiver = asIdent(expr) orelse {
+                        try self.addError(.expected_ident_before_dot, dot.span);
+                        if (self.at(.ident)) _ = self.advance();
+                        continue;
+                    };
+
                     if (!self.at(.ident)) {
                         try self.addError(.expected_ident, self.current().span);
                         continue;
                     }
 
-                    const field_token = self.advance();
+                    const variant_token = self.advance();
+                    var args: []const *const ast.Expr = &.{};
+                    var end_span = variant_token.span;
+                    if (self.match(.lparen)) {
+                        const args_result = try self.parseArgListAfterLparen();
+                        args = args_result.args;
+                        end_span = args_result.end_span;
+                    }
+
                     expr = try self.allocExpr(.{
-                        .field = .{
-                            .receiver = expr,
-                            .name = self.sliceForSpan(field_token.span),
-                            .name_span = field_token.span,
-                            .span = spanFromTo(exprSpan(expr), field_token.span),
+                        .variant_ctor = .{
+                            .enum_name = receiver.name,
+                            .enum_name_span = receiver.span,
+                            .variant_name = self.sliceForSpan(variant_token.span),
+                            .variant_name_span = variant_token.span,
+                            .args = args,
+                            .span = spanFromTo(receiver.span, end_span),
                         },
                     });
                 },
@@ -596,6 +802,187 @@ const Parser = struct {
         };
     }
 
+    fn parseMatchExpr(self: *Parser) Allocator.Error!*const ast.Expr {
+        const match_token = self.advanceRaw();
+        const scrutinee = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span);
+        const body = try self.parseMatchBody();
+
+        return self.allocExpr(.{
+            .match_ = .{
+                .scrutinee = scrutinee,
+                .arms = body.arms,
+                .span = spanFromTo(match_token.span, body.end_span),
+            },
+        });
+    }
+
+    fn parseMatchBody(self: *Parser) Allocator.Error!struct {
+        arms: []const ast.MatchArm,
+        end_span: Span,
+    } {
+        if (!self.atRaw(.lbrace)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_lbrace, span);
+            return .{ .arms = &.{}, .end_span = span };
+        }
+        _ = self.advanceRaw();
+
+        var arms: std.ArrayList(ast.MatchArm) = .empty;
+        self.consumeNewlines();
+        while (!self.atRaw(.eof) and !self.atRaw(.rbrace)) {
+            const start_index = self.index;
+            const pattern = try self.parsePattern();
+
+            if (!self.matchRaw(.fat_arrow)) {
+                try self.addError(.expected_fat_arrow, self.currentRaw().span);
+            }
+
+            const body_expr = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span);
+            try arms.append(self.alloc, .{
+                .pattern = pattern,
+                .body = body_expr,
+                .span = spanFromTo(patternSpan(pattern), exprSpan(body_expr)),
+            });
+
+            self.consumeNewlines();
+            if (self.matchRaw(.comma)) {
+                self.consumeNewlines();
+                continue;
+            }
+            if (self.atRaw(.rbrace)) break;
+            if (self.atRaw(.newline)) {
+                self.consumeNewlines();
+                continue;
+            }
+
+            try self.addError(.unexpected_token, self.currentRaw().span);
+            self.recoverInBraceList();
+
+            if (self.index == start_index and !self.atRaw(.eof)) {
+                _ = self.advanceRaw();
+            }
+            self.consumeNewlines();
+        }
+
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rbrace, span);
+            break :blk Token{ .kind = .rbrace, .span = span };
+        };
+
+        return .{
+            .arms = try arms.toOwnedSlice(self.alloc),
+            .end_span = rbrace.span,
+        };
+    }
+
+    fn parsePattern(self: *Parser) Allocator.Error!ast.Pattern {
+        if (!self.atRaw(.ident)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_ident, span);
+            return .{ .wildcard = .{ .span = span } };
+        }
+
+        const enum_token = self.advanceRaw();
+        const enum_name = self.sliceForSpan(enum_token.span);
+        if (std.mem.eql(u8, enum_name, "_") and !self.atRaw(.dot)) {
+            return .{ .wildcard = .{ .span = enum_token.span } };
+        }
+
+        if (!self.matchRaw(.dot)) {
+            try self.addError(.unexpected_token, self.currentRaw().span);
+            return .{ .wildcard = .{ .span = enum_token.span } };
+        }
+        if (!self.atRaw(.ident)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_ident, span);
+            return .{ .wildcard = .{ .span = spanFromTo(enum_token.span, span) } };
+        }
+
+        const variant_token = self.advanceRaw();
+        var bindings: []const ast.PatternBinding = &.{};
+        var end_span = variant_token.span;
+        if (self.matchRaw(.lparen)) {
+            const list = try self.parsePatternBindingListAfterLparen();
+            bindings = list.items;
+            end_span = list.end_span;
+        }
+
+        return .{
+            .variant = .{
+                .enum_name = enum_name,
+                .enum_name_span = enum_token.span,
+                .variant_name = self.sliceForSpan(variant_token.span),
+                .variant_name_span = variant_token.span,
+                .bindings = bindings,
+                .span = spanFromTo(enum_token.span, end_span),
+            },
+        };
+    }
+
+    fn parsePatternBindingListAfterLparen(self: *Parser) Allocator.Error!struct {
+        items: []const ast.PatternBinding,
+        end_span: Span,
+    } {
+        var items: std.ArrayList(ast.PatternBinding) = .empty;
+
+        self.paren_depth += 1;
+        defer self.paren_depth -= 1;
+
+        self.skipNewlinesInParens();
+        while (!self.at(.eof) and !self.at(.rparen)) {
+            if (!self.at(.ident)) {
+                try self.addError(.expected_ident, self.current().span);
+                self.recoverInParenList();
+                break;
+            }
+
+            const token = self.advance();
+            const text = self.sliceForSpan(token.span);
+            if (std.mem.eql(u8, text, "_")) {
+                try items.append(self.alloc, .{ .wildcard = token.span });
+            } else {
+                try items.append(self.alloc, .{
+                    .ident = .{
+                        .name = text,
+                        .span = token.span,
+                    },
+                });
+            }
+
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            if (self.at(.rparen)) break;
+
+            try self.addError(.unexpected_token, self.current().span);
+            self.recoverInParenList();
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            break;
+        }
+
+        const end_span = if (self.match(.rparen))
+            self.lastTokenSpan()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rparen, span);
+            break :blk span;
+        };
+
+        return .{
+            .items = try items.toOwnedSlice(self.alloc),
+            .end_span = end_span,
+        };
+    }
+
     fn parsePrimary(self: *Parser) Allocator.Error!?*const ast.Expr {
         return switch (self.currentKind()) {
             .int_lit => {
@@ -628,7 +1015,7 @@ const Parser = struct {
                 const token = self.advance();
                 return self.allocExpr(.{
                     .str_lit = .{
-                        .raw = self.sliceForSpan(token.span),
+                        .value = try self.decodeStringLiteral(token.span),
                         .span = token.span,
                     },
                 });
@@ -642,15 +1029,17 @@ const Parser = struct {
                     },
                 });
             },
+            .kw_match => return self.parseMatchExpr(),
             .lparen => {
                 _ = self.advance();
                 self.paren_depth += 1;
+                defer self.paren_depth -= 1;
+
                 const inner = (try self.parseExpression()) orelse try self.dummyExpr(self.current().span);
                 self.skipNewlinesInParens();
                 if (!self.match(.rparen)) {
                     try self.addError(.expected_rparen, self.currentRaw().span);
                 }
-                self.paren_depth -= 1;
                 return inner;
             },
             else => {
@@ -658,6 +1047,35 @@ const Parser = struct {
                 return null;
             },
         };
+    }
+
+    fn decodeStringLiteral(self: *Parser, literal_span: Span) Allocator.Error![]const u8 {
+        const raw = self.sliceForSpan(literal_span);
+        if (raw.len < 2) return self.emptySliceAt(literal_span);
+
+        var bytes: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        while (i + 1 < raw.len) {
+            const ch = raw[i];
+            if (ch == '\\' and i + 2 < raw.len) {
+                const esc = raw[i + 1];
+                const decoded: u8 = switch (esc) {
+                    'n' => '\n',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    else => esc,
+                };
+                try bytes.append(self.alloc, decoded);
+                i += 2;
+                continue;
+            }
+
+            try bytes.append(self.alloc, ch);
+            i += 1;
+        }
+
+        return bytes.toOwnedSlice(self.alloc);
     }
 
     fn parseRequiredIdentOrDummy(self: *Parser, kind: ParseErrorKind) Allocator.Error!ast.Ident {
@@ -734,6 +1152,16 @@ const Parser = struct {
         }
     }
 
+    fn recoverInBraceList(self: *Parser) void {
+        while (true) {
+            const kind = self.currentRaw().kind;
+            switch (kind) {
+                .eof, .comma, .rbrace, .newline => return,
+                else => _ = self.advanceRaw(),
+            }
+        }
+    }
+
     fn recoverFnHeader(self: *Parser) void {
         while (true) {
             const kind = self.currentRaw().kind;
@@ -748,7 +1176,7 @@ const Parser = struct {
         while (true) {
             const kind = self.currentRaw().kind;
             switch (kind) {
-                .eof, .newline, .kw_fn => return,
+                .eof, .newline, .kw_fn, .kw_enum => return,
                 else => _ = self.advanceRaw(),
             }
         }
@@ -794,9 +1222,9 @@ const Parser = struct {
 
     fn advanceRaw(self: *Parser) Token {
         const idx = self.clampedIndex(self.index);
-        const token = self.tokens[idx];
+        const tok = self.tokens[idx];
         if (self.index + 1 < self.tokens.len) self.index += 1;
-        return token;
+        return tok;
     }
 
     fn match(self: *Parser, kind: TokenKind) bool {
@@ -874,7 +1302,15 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
-        .field => |node| node.span,
+        .variant_ctor => |node| node.span,
+        .match_ => |node| node.span,
+    };
+}
+
+fn patternSpan(pattern: ast.Pattern) Span {
+    return switch (pattern) {
+        .wildcard => |node| node.span,
+        .variant => |node| node.span,
     };
 }
 

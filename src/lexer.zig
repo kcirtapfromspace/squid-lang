@@ -20,10 +20,12 @@ pub const LexResult = struct {
 
 const keywords = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "fn", .kw_fn },
+    .{ "enum", .kw_enum },
     .{ "let", .kw_let },
     .{ "return", .kw_return },
     .{ "if", .kw_if },
     .{ "else", .kw_else },
+    .{ "match", .kw_match },
     .{ "while", .kw_while },
     .{ "true", .kw_true },
     .{ "false", .kw_false },
@@ -78,6 +80,11 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
 
         if (c == '-' and i + 1 < source.len and source[i + 1] == '>') {
             try tokens.append(allocator, .{ .kind = .arrow, .span = span(i, i + 2) });
+            i += 2;
+            continue;
+        }
+        if (c == '=' and i + 1 < source.len and source[i + 1] == '>') {
+            try tokens.append(allocator, .{ .kind = .fat_arrow, .span = span(i, i + 2) });
             i += 2;
             continue;
         }

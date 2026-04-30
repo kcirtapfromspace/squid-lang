@@ -117,8 +117,12 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     var check_result = try squid.check(gpa, &parse_result.module);
     defer check_result.deinit();
 
-    if (check_result.errors.len > 0) {
-        try writeEffectErrors(io, source, check_result.errors);
+    if (check_result.type_errors.len > 0) {
+        try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors);
+        std.process.exit(1);
+    }
+    if (check_result.effect_errors.len > 0) {
+        try writeEffectErrors(io, source, check_result.effect_errors);
         std.process.exit(1);
     }
 }
@@ -146,8 +150,12 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     var check_result = try squid.check(gpa, &parse_result.module);
     defer check_result.deinit();
 
-    if (check_result.errors.len > 0) {
-        try writeEffectErrors(io, source, check_result.errors);
+    if (check_result.type_errors.len > 0) {
+        try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors);
+        std.process.exit(1);
+    }
+    if (check_result.effect_errors.len > 0) {
+        try writeEffectErrors(io, source, check_result.effect_errors);
         std.process.exit(1);
     }
 
@@ -265,6 +273,366 @@ fn writeEffectErrors(io: Io, source: []const u8, errors: []const squid.EffectErr
     try stderr.flush();
 }
 
+fn writeTypeErrors(
+    io: Io,
+    source: []const u8,
+    module: *const squid.Module,
+    errors: []const squid.TypeError,
+) anyerror!void {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    for (errors) |e| try writeTypeError(stderr, source, module, e);
+    try stderr.flush();
+}
+
+fn writeTypeError(
+    w: *Io.Writer,
+    source: []const u8,
+    module: *const squid.Module,
+    err: squid.TypeError,
+) anyerror!void {
+    switch (err) {
+        .type_mismatch => |x| {
+            try w.writeAll("type error: type_mismatch: expected `");
+            try squid.formatType(x.expected, module, w);
+            try w.writeAll("`, got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .return_type_mismatch => |x| {
+            try w.writeAll("type error: return_type_mismatch: expected `");
+            try squid.formatType(x.expected, module, w);
+            try w.writeAll("`, got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  return value: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.return_span.start,
+                x.return_span.end,
+            });
+        },
+        .cond_must_be_bool => |x| {
+            try w.writeAll("type error: cond_must_be_bool: got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .arith_requires_i64 => |x| try w.print(
+            "type error: arith_requires_i64 in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            },
+        ),
+        .cmp_requires_i64 => |x| try w.print(
+            "type error: cmp_requires_i64 in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            },
+        ),
+        .eq_requires_same_type => |x| {
+            try w.writeAll("type error: eq_requires_same_type: `");
+            try squid.formatType(x.lhs, module, w);
+            try w.writeAll("` vs `");
+            try squid.formatType(x.rhs, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .eq_unsupported_type => |x| {
+            try w.writeAll("type error: eq_unsupported_type: `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .neg_requires_i64 => |x| {
+            try w.writeAll("type error: neg_requires_i64: got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .undefined_identifier => |x| try w.print(
+            "type error: undefined_identifier: `{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            },
+        ),
+        .undefined_function => |x| try w.print(
+            "type error: undefined_function: `{s}` in fn `{s}` at {d}..{d}\n  call: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.callee_name_span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.call_span.start,
+                x.call_span.end,
+            },
+        ),
+        .arity_mismatch => |x| try w.print(
+            "type error: arity_mismatch: `{s}` expects {d} arg(s), got {d} in fn `{s}` at {d}..{d}\n  call: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.callee_name_span),
+                x.expected,
+                x.actual,
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.call_span.start,
+                x.call_span.end,
+            },
+        ),
+        .main_missing => try w.writeAll("type error: main_missing\n"),
+        .main_signature_invalid => |x| try w.print(
+            "type error: main_signature_invalid: `main` must be `fn main() -> i64` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.decl_span.start,
+                x.decl_span.end,
+            },
+        ),
+        .unknown_type => |x| try w.print(
+            "type error: unknown_type: `{s}` in decl `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.name_span),
+                sliceSpan(source, x.decl_name_span),
+                x.decl_name_span.start,
+                x.decl_name_span.end,
+                x.type_span.start,
+                x.type_span.end,
+            },
+        ),
+        .type_arg_arity_mismatch => |x| try w.print(
+            "type error: type_arg_arity_mismatch: `{s}` expects {d} type arg(s), got {d} in decl `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.name_span),
+                x.expected,
+                x.actual,
+                sliceSpan(source, x.decl_name_span),
+                x.decl_name_span.start,
+                x.decl_name_span.end,
+                x.type_span.start,
+                x.type_span.end,
+            },
+        ),
+        .decl_redeclared => |x| try w.print(
+            "type error: decl_redeclared: `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.second_name_span),
+                x.second_name_span.start,
+                x.second_name_span.end,
+                x.first_name_span.start,
+                x.first_name_span.end,
+            },
+        ),
+        .enum_variant_redeclared => |x| try w.print(
+            "type error: enum_variant_redeclared: `{s}` in enum `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.second_name_span),
+                sliceSpan(source, x.enum_name_span),
+                x.second_name_span.start,
+                x.second_name_span.end,
+                x.first_name_span.start,
+                x.first_name_span.end,
+            },
+        ),
+        .duplicate_param => |x| try w.print(
+            "type error: duplicate_param: `{s}` in fn `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.second_name_span),
+                sliceSpan(source, x.fn_name_span),
+                x.second_name_span.start,
+                x.second_name_span.end,
+                x.first_name_span.start,
+                x.first_name_span.end,
+            },
+        ),
+        .not_an_enum => |x| try w.print(
+            "type error: not_an_enum: `{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.use_span.start,
+                x.use_span.end,
+            },
+        ),
+        .unknown_variant => |x| try w.print(
+            "type error: unknown_variant: `{s}.{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.use_span.start,
+                x.use_span.end,
+            },
+        ),
+        .variant_arity_mismatch => |x| try w.print(
+            "type error: variant_arity_mismatch: `{s}.{s}` expects {d} arg(s), got {d} in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+                x.expected,
+                x.actual,
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.use_span.start,
+                x.use_span.end,
+            },
+        ),
+        .pattern_arity_mismatch => |x| try w.print(
+            "type error: pattern_arity_mismatch: `{s}` pattern expects {d} binding(s), got {d} in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.variant_name_span),
+                x.expected,
+                x.actual,
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.pattern_span.start,
+                x.pattern_span.end,
+            },
+        ),
+        .match_scrutinee_must_be_enum => |x| {
+            try w.writeAll("type error: match_scrutinee_must_be_enum: got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .non_exhaustive_match => |x| {
+            const enum_decl = switch (module.decls[x.enum_decl_index]) {
+                .enum_ => |decl| decl,
+                else => unreachable,
+            };
+            const variant = enum_decl.variants[x.missing_variant_index];
+            try w.print(
+                "type error: non_exhaustive_match: missing variant `{s}.{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+                .{
+                    enum_decl.name,
+                    variant.name,
+                    sliceSpan(source, x.fn_name_span),
+                    x.fn_name_span.start,
+                    x.fn_name_span.end,
+                    x.match_span.start,
+                    x.match_span.end,
+                },
+            );
+        },
+        .unreachable_arm => |x| try w.print(
+            "type error: unreachable_arm in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.arm_span.start,
+                x.arm_span.end,
+            },
+        ),
+        .match_arm_type_mismatch => |x| {
+            try w.writeAll("type error: match_arm_type_mismatch: expected `");
+            try squid.formatType(x.expected, module, w);
+            try w.writeAll("`, got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.arm_span.start,
+                x.arm_span.end,
+            });
+        },
+        .cannot_infer_variant_type => |x| try w.print(
+            "type error: cannot_infer_variant_type: `{s}.{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.enum_name_span),
+                sliceSpan(source, x.variant_name_span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.ctor_span.start,
+                x.ctor_span.end,
+            },
+        ),
+        .assign_to_undefined => |x| try w.print(
+            "type error: assign_to_undefined: `{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(source, x.span),
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            },
+        ),
+        .assign_type_mismatch => |x| {
+            try w.writeAll("type error: assign_type_mismatch: expected `");
+            try squid.formatType(x.expected, module, w);
+            try w.writeAll("`, got `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+    }
+}
+
+fn sliceSpan(source: []const u8, span: squid.Span) []const u8 {
+    return source[span.start..span.end];
+}
+
 fn writeEscaped(w: *Io.Writer, slice: []const u8) !void {
     for (slice) |b| {
         switch (b) {
@@ -284,7 +652,10 @@ fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {
     }
     try w.writeByte('\n');
     for (module.decls) |decl| {
-        try printFnDecl(w, decl, 2);
+        switch (decl) {
+            .fn_ => |fn_decl| try printFnDecl(w, fn_decl, 2),
+            .enum_ => |enum_decl| try printEnumDecl(w, enum_decl, 2),
+        }
     }
     try w.writeByte(')');
 }
@@ -293,7 +664,9 @@ fn printFnDecl(w: *Io.Writer, decl: squid.FnDecl, indent: usize) anyerror!void {
     try writeIndent(w, indent);
     try w.print("(fn {s} ", .{decl.name});
     try printParams(w, decl.params);
-    try w.print(" (return-type {s}) ", .{decl.return_type.name});
+    try w.writeAll(" (return-type ");
+    try printTypeExpr(w, decl.return_type);
+    try w.writeAll(") ");
     try printEffects(w, decl.effects);
     try w.writeByte('\n');
     try printLabeledBlock(w, "body", decl.body, indent + 2);
@@ -303,10 +676,47 @@ fn printFnDecl(w: *Io.Writer, decl: squid.FnDecl, indent: usize) anyerror!void {
     try w.writeByte('\n');
 }
 
+fn printEnumDecl(w: *Io.Writer, decl: squid.EnumDecl, indent: usize) anyerror!void {
+    try writeIndent(w, indent);
+    try w.print("(enum {s}", .{decl.name});
+    if (decl.type_params.len != 0) {
+        try w.writeAll(" (type-params");
+        for (decl.type_params) |type_param| {
+            try w.print(" {s}", .{type_param.name});
+        }
+        try w.writeByte(')');
+    }
+    if (decl.variants.len == 0) {
+        try w.writeByte(')');
+        try w.writeByte('\n');
+        return;
+    }
+    try w.writeByte('\n');
+    for (decl.variants) |variant| {
+        try writeIndent(w, indent + 2);
+        try w.print("(variant {s}", .{variant.name});
+        if (variant.payload_types.len != 0) {
+            try w.writeAll(" (payload");
+            for (variant.payload_types) |payload_type| {
+                try w.writeByte(' ');
+                try printTypeExpr(w, payload_type);
+            }
+            try w.writeByte(')');
+        }
+        try w.writeByte(')');
+        try w.writeByte('\n');
+    }
+    try writeIndent(w, indent);
+    try w.writeByte(')');
+    try w.writeByte('\n');
+}
+
 fn printParams(w: *Io.Writer, params: []const squid.Param) anyerror!void {
     try w.writeAll("(params");
     for (params) |param| {
-        try w.print(" (param {s} {s})", .{ param.name, param.type_ann.name });
+        try w.print(" (param {s} ", .{param.name});
+        try printTypeExpr(w, param.type_ann);
+        try w.writeByte(')');
     }
     try w.writeByte(')');
 }
@@ -340,6 +750,11 @@ fn printStmt(w: *Io.Writer, stmt: squid.Stmt, indent: usize) anyerror!void {
     switch (stmt) {
         .let_ => |node| {
             try w.print("(let {s} ", .{node.name});
+            if (node.type_ann) |type_ann| {
+                try w.writeAll("(type ");
+                try printTypeExpr(w, type_ann);
+                try w.writeAll(") ");
+            }
             try printExpr(w, node.value);
             try w.writeByte(')');
         },
@@ -389,7 +804,7 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
     switch (expr.*) {
         .int_lit => |node| try w.print("{d}", .{node.value}),
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
-        .str_lit => |node| try w.writeAll(node.raw),
+        .str_lit => |node| try printStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
         .binary => |node| {
             try w.print("({s} ", .{binaryOpText(node.op)});
@@ -411,12 +826,73 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
             }
             try w.writeByte(')');
         },
-        .field => |node| {
-            try w.writeAll("(field ");
-            try printExpr(w, node.receiver);
-            try w.print(" {s})", .{node.name});
+        .variant_ctor => |node| {
+            try w.print("(variant {s}.{s}", .{ node.enum_name, node.variant_name });
+            for (node.args) |arg| {
+                try w.writeByte(' ');
+                try printExpr(w, arg);
+            }
+            try w.writeByte(')');
+        },
+        .match_ => |node| {
+            try w.writeAll("(match ");
+            try printExpr(w, node.scrutinee);
+            for (node.arms) |arm| {
+                try w.writeByte('\n');
+                try w.writeAll("  ");
+                try printPattern(w, arm.pattern);
+                try w.writeAll(" => ");
+                try printExpr(w, arm.body);
+            }
+            try w.writeByte(')');
         },
     }
+}
+
+fn printTypeExpr(w: *Io.Writer, type_expr: squid.TypeExpr) anyerror!void {
+    try w.writeAll(type_expr.name);
+    if (type_expr.args.len == 0) return;
+
+    try w.writeByte('(');
+    for (type_expr.args, 0..) |arg, i| {
+        if (i != 0) try w.writeAll(", ");
+        try printTypeExpr(w, arg);
+    }
+    try w.writeByte(')');
+}
+
+fn printPattern(w: *Io.Writer, pattern: squid.Pattern) anyerror!void {
+    switch (pattern) {
+        .wildcard => try w.writeAll("_"),
+        .variant => |node| {
+            try w.print("{s}.{s}", .{ node.enum_name, node.variant_name });
+            if (node.bindings.len == 0) return;
+
+            try w.writeByte('(');
+            for (node.bindings, 0..) |binding, i| {
+                if (i != 0) try w.writeAll(", ");
+                switch (binding) {
+                    .ident => |ident| try w.writeAll(ident.name),
+                    .wildcard => try w.writeAll("_"),
+                }
+            }
+            try w.writeByte(')');
+        },
+    }
+}
+
+fn printStringLiteral(w: *Io.Writer, value: []const u8) anyerror!void {
+    try w.writeByte('"');
+    for (value) |byte| {
+        switch (byte) {
+            '\n' => try w.writeAll("\\n"),
+            '\t' => try w.writeAll("\\t"),
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            else => try w.writeByte(byte),
+        }
+    }
+    try w.writeByte('"');
 }
 
 fn binaryOpText(op: squid.BinaryOp) []const u8 {

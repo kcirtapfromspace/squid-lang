@@ -13,6 +13,13 @@ fn expectNoParseErrors(result: squid.ParseResult) !void {
     try testing.expectEqual(@as(usize, 0), result.errors.len);
 }
 
+fn moduleFn(module: squid.Module, index: usize) !squid.FnDecl {
+    return switch (module.decls[index]) {
+        .fn_ => |decl| decl,
+        else => error.TestUnexpectedResult,
+    };
+}
+
 fn expectIdentExpr(expr: *const squid.Expr, name: []const u8) !void {
     switch (expr.*) {
         .ident => |ident| try testing.expectEqualStrings(name, ident.name),
@@ -31,7 +38,7 @@ fn readExample(path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(std.math.maxInt(usize)));
 }
 
-test "literal exprs preserve int bool and raw string text" {
+test "literal exprs preserve int bool and decoded string text" {
     const src =
         \\fn literals() -> i64 {
         \\    42
@@ -45,7 +52,7 @@ test "literal exprs preserve int bool and raw string text" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const stmts = result.module.decls[0].body.stmts;
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
     try testing.expectEqual(@as(usize, 4), stmts.len);
 
     switch (stmts[0]) {
@@ -61,7 +68,7 @@ test "literal exprs preserve int bool and raw string text" {
     }
     switch (stmts[2]) {
         .expr => |node| switch (node.expr.*) {
-            .str_lit => |lit| try testing.expectEqualStrings("\"hi\\n\"", lit.raw),
+            .str_lit => |lit| try testing.expectEqualStrings("hi\n", lit.value),
             else => return error.TestUnexpectedResult,
         },
         else => return error.TestUnexpectedResult,
@@ -83,7 +90,7 @@ test "binary precedence and associativity" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const calc_return = result.module.decls[0].body.stmts[0].return_;
+    const calc_return = (try moduleFn(result.module, 0)).body.stmts[0].return_;
     switch (calc_return.value.*) {
         .binary => |sub| {
             try testing.expectEqual(squid.BinaryOp.sub, sub.op);
@@ -100,7 +107,7 @@ test "binary precedence and associativity" {
         else => return error.TestUnexpectedResult,
     }
 
-    const cmp_return = result.module.decls[1].body.stmts[0].return_;
+    const cmp_return = (try moduleFn(result.module, 1)).body.stmts[0].return_;
     switch (cmp_return.value.*) {
         .binary => |eq| try testing.expectEqual(squid.BinaryOp.eq, eq.op),
         else => return error.TestUnexpectedResult,
@@ -131,7 +138,7 @@ test "call with multiple args" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const ret = result.module.decls[0].body.stmts[0].return_;
+    const ret = (try moduleFn(result.module, 0)).body.stmts[0].return_;
     switch (ret.value.*) {
         .call => |call| {
             try testing.expectEqualStrings("add", call.callee.name);
@@ -155,7 +162,7 @@ test "fn decl captures effects" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const decl = result.module.decls[0];
+    const decl = try moduleFn(result.module, 0);
     try testing.expectEqual(@as(usize, 1), decl.params.len);
     try testing.expectEqual(@as(usize, 2), decl.effects.len);
     try testing.expectEqualStrings("net", decl.effects[0].name);
@@ -178,7 +185,7 @@ test "if else supports else on a new line after closing brace" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    switch (result.module.decls[0].body.stmts[0]) {
+    switch ((try moduleFn(result.module, 0)).body.stmts[0]) {
         .if_ => |node| try testing.expect(node.else_branch != null),
         else => return error.TestUnexpectedResult,
     }
@@ -198,7 +205,7 @@ test "while loop parses with assignment body" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    switch (result.module.decls[0].body.stmts[0]) {
+    switch ((try moduleFn(result.module, 0)).body.stmts[0]) {
         .while_ => |node| {
             try testing.expectEqual(@as(usize, 1), node.body.stmts.len);
             switch (node.body.stmts[0]) {
@@ -223,7 +230,7 @@ test "let and assignment statements parse" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const stmts = result.module.decls[0].body.stmts;
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
     try testing.expectEqual(@as(usize, 3), stmts.len);
     switch (stmts[0]) {
         .let_ => {},
@@ -264,14 +271,14 @@ test "fib example parses to the expected shape" {
     try expectNoParseErrors(result);
 
     try testing.expectEqual(@as(usize, 2), result.module.decls.len);
-    try testing.expectEqualStrings("fib", result.module.decls[0].name);
-    try testing.expectEqualStrings("main", result.module.decls[1].name);
+    try testing.expectEqualStrings("fib", (try moduleFn(result.module, 0)).name);
+    try testing.expectEqualStrings("main", (try moduleFn(result.module, 1)).name);
 
-    switch (result.module.decls[0].body.stmts[0]) {
+    switch ((try moduleFn(result.module, 0)).body.stmts[0]) {
         .if_ => |node| try testing.expect(node.else_branch == null),
         else => return error.TestUnexpectedResult,
     }
-    switch (result.module.decls[0].body.stmts[1]) {
+    switch ((try moduleFn(result.module, 0)).body.stmts[1]) {
         .return_ => |ret| switch (ret.value.*) {
             .binary => |binary| try testing.expectEqual(squid.BinaryOp.add, binary.op),
             else => return error.TestUnexpectedResult,
@@ -306,7 +313,7 @@ test "integer too large reports error" {
     try testing.expectEqual(squid.ParseErrorKind.integer_too_large, result.errors[0].kind);
 }
 
-test "non ident callee is rejected at the call paren" {
+test "dot postfix parses as a variant constructor path" {
     const src =
         \\fn main() -> i64 {
         \\    return foo.bar(1)
@@ -315,8 +322,17 @@ test "non ident callee is rejected at the call paren" {
 
     var result = try parseSource(src);
     defer result.deinit();
-    try testing.expect(result.errors.len >= 1);
-    try testing.expectEqual(squid.ParseErrorKind.expected_callee_ident, result.errors[0].kind);
+    try expectNoParseErrors(result);
+
+    const ret = (try moduleFn(result.module, 0)).body.stmts[0].return_;
+    switch (ret.value.*) {
+        .variant_ctor => |ctor| {
+            try testing.expectEqualStrings("foo", ctor.enum_name);
+            try testing.expectEqualStrings("bar", ctor.variant_name);
+            try testing.expectEqual(@as(usize, 1), ctor.args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 test "multiple parse errors are collected in one pass" {
@@ -348,4 +364,174 @@ test "ParseResult deinit is the only deallocation path" {
     var result = try parseSource(src);
     defer result.deinit();
     try expectNoParseErrors(result);
+}
+
+test "enum decl with nullary and payload variants" {
+    const src =
+        \\enum Result(T, E) {
+        \\    ok(T),
+        \\    err(E),
+        \\    pending,
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = switch (result.module.decls[0]) {
+        .enum_ => |d| d,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqualStrings("Result", decl.name);
+    try testing.expectEqual(@as(usize, 2), decl.type_params.len);
+    try testing.expectEqualStrings("T", decl.type_params[0].name);
+    try testing.expectEqualStrings("E", decl.type_params[1].name);
+    try testing.expectEqual(@as(usize, 3), decl.variants.len);
+
+    try testing.expectEqualStrings("ok", decl.variants[0].name);
+    try testing.expectEqual(@as(usize, 1), decl.variants[0].payload_types.len);
+    try testing.expectEqualStrings("T", decl.variants[0].payload_types[0].name);
+
+    try testing.expectEqualStrings("err", decl.variants[1].name);
+    try testing.expectEqualStrings("E", decl.variants[1].payload_types[0].name);
+
+    try testing.expectEqualStrings("pending", decl.variants[2].name);
+    try testing.expectEqual(@as(usize, 0), decl.variants[2].payload_types.len);
+}
+
+test "parametric type in fn signature" {
+    const src =
+        \\enum Option(T) { some(T), none }
+        \\fn use(x: Option(i64)) -> i64 { return 0 }
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const fn_decl = try moduleFn(result.module, 1);
+    try testing.expectEqualStrings("use", fn_decl.name);
+    try testing.expectEqual(@as(usize, 1), fn_decl.params.len);
+    const ty = fn_decl.params[0].type_ann;
+    try testing.expectEqualStrings("Option", ty.name);
+    try testing.expectEqual(@as(usize, 1), ty.args.len);
+    try testing.expectEqualStrings("i64", ty.args[0].name);
+    try testing.expectEqual(@as(usize, 0), ty.args[0].args.len);
+}
+
+test "typed-let parses with type annotation" {
+    const src =
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const main_fn = try moduleFn(result.module, 1);
+    const let_stmt = main_fn.body.stmts[0].let_;
+    try testing.expectEqualStrings("x", let_stmt.name);
+    const type_ann = let_stmt.type_ann orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Option", type_ann.name);
+    try testing.expectEqual(@as(usize, 1), type_ann.args.len);
+    try testing.expectEqualStrings("i64", type_ann.args[0].name);
+
+    switch (let_stmt.value.*) {
+        .variant_ctor => |ctor| {
+            try testing.expectEqualStrings("Option", ctor.enum_name);
+            try testing.expectEqualStrings("none", ctor.variant_name);
+            try testing.expectEqual(@as(usize, 0), ctor.args.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "match expr parses with wildcard, variant patterns, and bindings" {
+    const src =
+        \\enum Option(T) { some(T), none }
+        \\fn unwrap_or(opt: Option(i64), default: i64) -> i64 {
+        \\    return match opt {
+        \\        Option.some(n) => n,
+        \\        Option.none => default,
+        \\        _ => 0,
+        \\    }
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const fn_decl = try moduleFn(result.module, 1);
+    const ret = fn_decl.body.stmts[0].return_;
+    const m = switch (ret.value.*) {
+        .match_ => |m| m,
+        else => return error.TestUnexpectedResult,
+    };
+
+    try testing.expectEqual(@as(usize, 3), m.arms.len);
+
+    switch (m.arms[0].pattern) {
+        .variant => |p| {
+            try testing.expectEqualStrings("Option", p.enum_name);
+            try testing.expectEqualStrings("some", p.variant_name);
+            try testing.expectEqual(@as(usize, 1), p.bindings.len);
+            switch (p.bindings[0]) {
+                .ident => |id| try testing.expectEqualStrings("n", id.name),
+                .wildcard => return error.TestUnexpectedResult,
+            }
+        },
+        .wildcard => return error.TestUnexpectedResult,
+    }
+    try expectIdentExpr(m.arms[0].body, "n");
+
+    switch (m.arms[1].pattern) {
+        .variant => |p| {
+            try testing.expectEqualStrings("none", p.variant_name);
+            try testing.expectEqual(@as(usize, 0), p.bindings.len);
+        },
+        .wildcard => return error.TestUnexpectedResult,
+    }
+    try expectIdentExpr(m.arms[1].body, "default");
+
+    switch (m.arms[2].pattern) {
+        .wildcard => {},
+        .variant => return error.TestUnexpectedResult,
+    }
+    try expectIntExpr(m.arms[2].body, 0);
+}
+
+test "variant constructor with multi-arg payload" {
+    const src =
+        \\enum Pair(A, B) { both(A, B), nothing }
+        \\fn main() -> i64 {
+        \\    let p: Pair(i64, bool) = Pair.both(1, true)
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const main_fn = try moduleFn(result.module, 1);
+    const let_stmt = main_fn.body.stmts[0].let_;
+    switch (let_stmt.value.*) {
+        .variant_ctor => |ctor| {
+            try testing.expectEqualStrings("Pair", ctor.enum_name);
+            try testing.expectEqualStrings("both", ctor.variant_name);
+            try testing.expectEqual(@as(usize, 2), ctor.args.len);
+            try expectIntExpr(ctor.args[0], 1);
+            switch (ctor.args[1].*) {
+                .bool_lit => |b| try testing.expect(b.value),
+                else => return error.TestUnexpectedResult,
+            }
+        },
+        else => return error.TestUnexpectedResult,
+    }
 }

@@ -1,0 +1,720 @@
+const std = @import("std");
+const testing = std.testing;
+const squid = @import("squid");
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+const Outcome = struct {
+    parse_result: squid.ParseResult,
+    check_result: squid.StaticCheckResult,
+
+    fn deinit(self: *Outcome) void {
+        self.check_result.deinit();
+        self.parse_result.deinit();
+    }
+};
+
+fn checkSource(allocator: std.mem.Allocator, source: []const u8) !Outcome {
+    var lex_result = try squid.tokenize(allocator, source);
+    defer lex_result.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), lex_result.errors.len);
+
+    var parse_result = try squid.parse(allocator, source, lex_result.tokens);
+    errdefer parse_result.deinit();
+    try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+
+    var check_result = try squid.check(allocator, &parse_result.module);
+    errdefer check_result.deinit();
+
+    return .{ .parse_result = parse_result, .check_result = check_result };
+}
+
+fn sliceSpan(source: []const u8, span: squid.Span) []const u8 {
+    return source[span.start..span.end];
+}
+
+fn expectClean(allocator: std.mem.Allocator, source: []const u8) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+    if (outcome.check_result.type_errors.len != 0) {
+        std.debug.print("expected clean typecheck, got {d} type error(s):\n", .{outcome.check_result.type_errors.len});
+        for (outcome.check_result.type_errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.UnexpectedTypeErrors;
+    }
+    if (outcome.check_result.effect_errors.len != 0) {
+        std.debug.print("expected clean effect-check, got {d} effect error(s):\n", .{outcome.check_result.effect_errors.len});
+        for (outcome.check_result.effect_errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.UnexpectedEffectErrors;
+    }
+}
+
+fn expectTypeClean(allocator: std.mem.Allocator, source: []const u8) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+    if (outcome.check_result.type_errors.len != 0) {
+        std.debug.print("expected clean typecheck, got {d} type error(s):\n", .{outcome.check_result.type_errors.len});
+        for (outcome.check_result.type_errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.UnexpectedTypeErrors;
+    }
+}
+
+fn expectKinds(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    expected: []const squid.TypeErrorKind,
+) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+
+    const errors = outcome.check_result.type_errors;
+    if (errors.len != expected.len) {
+        std.debug.print(
+            "expected {d} type error(s), got {d}:\n",
+            .{ expected.len, errors.len },
+        );
+        for (errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.WrongTypeErrorCount;
+    }
+
+    for (errors, expected, 0..) |actual, want, i| {
+        const actual_kind: squid.TypeErrorKind = actual;
+        if (actual_kind != want) {
+            std.debug.print(
+                "type error {d}: expected kind {s}, got {s}\n",
+                .{ i, @tagName(want), @tagName(actual_kind) },
+            );
+            return error.WrongTypeErrorKind;
+        }
+    }
+}
+
+fn expectGatedEffectKinds(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    expected: []const squid.EffectErrorKind,
+) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+    if (outcome.check_result.type_errors.len != 0) {
+        std.debug.print("expected typecheck to pass, got {d} type error(s):\n", .{outcome.check_result.type_errors.len});
+        for (outcome.check_result.type_errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.UnexpectedTypeErrors;
+    }
+    const errors = outcome.check_result.effect_errors;
+    if (errors.len != expected.len) {
+        std.debug.print(
+            "expected {d} effect error(s), got {d}:\n",
+            .{ expected.len, errors.len },
+        );
+        for (errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.WrongEffectErrorCount;
+    }
+    for (errors, expected, 0..) |actual, want, i| {
+        const actual_kind: squid.EffectErrorKind = actual;
+        if (actual_kind != want) {
+            std.debug.print(
+                "effect error {d}: expected kind {s}, got {s}\n",
+                .{ i, @tagName(want), @tagName(actual_kind) },
+            );
+            return error.WrongEffectErrorKind;
+        }
+    }
+}
+
+fn formatTypeAlloc(allocator: std.mem.Allocator, ty: *const squid.Type, module: *const squid.Module) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    var aw = std.Io.Writer.Allocating.fromArrayList(allocator, &buf);
+    defer aw.deinit();
+    try squid.formatType(ty, module, &aw.writer);
+    return aw.toOwnedSlice();
+}
+
+// -----------------------------------------------------------------------------
+// Section 1: fib.sq baseline typechecks
+// -----------------------------------------------------------------------------
+
+test "fib.sq typechecks clean" {
+    const source =
+        \\fn fib(n: i64) -> i64 {
+        \\    if n < 2 {
+        \\        return n
+        \\    }
+        \\    return fib(n - 1) + fib(n - 2)
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return fib(30)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+// -----------------------------------------------------------------------------
+// Section 2: hello.sq pattern — typecheck clean, effect-check fires
+// -----------------------------------------------------------------------------
+
+test "hello.sq typechecks then fires effect error on broken" {
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/hello.sq",
+        testing.allocator,
+        .limited(std.math.maxInt(usize)),
+    );
+    defer testing.allocator.free(source);
+
+    try expectGatedEffectKinds(testing.allocator, source, &.{.missing_effect});
+}
+
+// -----------------------------------------------------------------------------
+// Section 3: option.sq — full pipeline clean
+// -----------------------------------------------------------------------------
+
+test "option.sq typechecks and effect-checks clean" {
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/option.sq",
+        testing.allocator,
+        .limited(std.math.maxInt(usize)),
+    );
+    defer testing.allocator.free(source);
+
+    try expectClean(testing.allocator, source);
+}
+
+// -----------------------------------------------------------------------------
+// Section 4: type-error coverage on calls / returns / conds / arith / cmp / eq / neg / idents / assigns
+// -----------------------------------------------------------------------------
+
+test "wrong arity at user-defined call" {
+    const source =
+        \\fn add(a: i64, b: i64) -> i64 { return a + b }
+        \\fn main() -> i64 { return add(1) }
+    ;
+    try expectKinds(testing.allocator, source, &.{.arity_mismatch});
+}
+
+test "undefined function" {
+    const source =
+        \\fn main() -> i64 { return missing(1, 2) }
+    ;
+    try expectKinds(testing.allocator, source, &.{.undefined_function});
+}
+
+test "type mismatch on call arg" {
+    const source =
+        \\fn add(a: i64, b: i64) -> i64 { return a + b }
+        \\fn main() -> i64 { return add(true, 2) }
+    ;
+    try expectKinds(testing.allocator, source, &.{.type_mismatch});
+}
+
+test "return type mismatch" {
+    const source =
+        \\fn main() -> i64 { return true }
+    ;
+    try expectKinds(testing.allocator, source, &.{.return_type_mismatch});
+}
+
+test "if cond must be bool" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if 1 { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.cond_must_be_bool});
+}
+
+test "while cond must be bool" {
+    const source =
+        \\fn main() -> i64 {
+        \\    while 1 { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.cond_must_be_bool});
+}
+
+test "arith requires i64" {
+    const source =
+        \\fn main() -> i64 { return true + 1 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+}
+
+test "cmp requires i64" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if true < false { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.cmp_requires_i64});
+}
+
+test "eq requires same type" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if 1 == true { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.eq_requires_same_type});
+}
+
+test "eq_unsupported_type — comparing units" {
+    const source =
+        \\fn main() !io -> i64 {
+        \\    if print("a") == print("b") { return 1 }
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.eq_unsupported_type});
+}
+
+test "not_an_enum — local var used as enum prefix" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    let y = x.foo
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.not_an_enum});
+}
+
+test "eq supports str" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if "a" == "b" { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "neg requires i64" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = -true
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.neg_requires_i64});
+}
+
+test "undefined identifier" {
+    const source =
+        \\fn main() -> i64 { return x }
+    ;
+    try expectKinds(testing.allocator, source, &.{.undefined_identifier});
+}
+
+test "assign to undefined" {
+    const source =
+        \\fn main() -> i64 {
+        \\    x = 1
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.assign_to_undefined});
+}
+
+test "assign type mismatch" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = 0
+        \\    x = true
+        \\    return x
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.assign_type_mismatch});
+}
+
+test "duplicate param" {
+    const source =
+        \\fn add(a: i64, a: i64) -> i64 { return a + a }
+        \\fn main() -> i64 { return add(1, 2) }
+    ;
+    try expectKinds(testing.allocator, source, &.{.duplicate_param});
+}
+
+test "decl_redeclared (fn vs fn)" {
+    const source =
+        \\fn foo() -> i64 { return 0 }
+        \\fn foo() -> i64 { return 1 }
+        \\fn main() -> i64 { return foo() }
+    ;
+    try expectKinds(testing.allocator, source, &.{.decl_redeclared});
+}
+
+test "decl_redeclared payload spans (first vs second name spans)" {
+    // Payload-sensitive check: confirms first_name_span points at the
+    // original `foo` decl and second_name_span points at the duplicate.
+    // This locks the renderer's "lead with the offending site" behavior.
+    const source =
+        \\fn foo() -> i64 { return 0 }
+        \\fn foo() -> i64 { return 1 }
+        \\fn main() -> i64 { return foo() }
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    const err = outcome.check_result.type_errors[0];
+    switch (err) {
+        .decl_redeclared => |x| {
+            try testing.expectEqualStrings("foo", sliceSpan(source, x.first_name_span));
+            try testing.expectEqualStrings("foo", sliceSpan(source, x.second_name_span));
+            // The first declaration must precede the second in the source.
+            try testing.expect(x.first_name_span.start < x.second_name_span.start);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "unknown type at signature" {
+    const source =
+        \\fn main(x: Mystery) -> i64 { return 0 }
+    ;
+    // type-arg arity is fine (0), but Mystery is unresolved → unknown_type.
+    // main also has wrong signature (param), so main_signature_invalid fires too.
+    try expectKinds(testing.allocator, source, &.{ .unknown_type, .main_signature_invalid });
+}
+
+test "main missing fires" {
+    const source =
+        \\fn helper() -> i64 { return 0 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.main_missing});
+}
+
+test "main signature invalid (wrong return type)" {
+    const source =
+        \\fn main() -> bool { return true }
+    ;
+    try expectKinds(testing.allocator, source, &.{.main_signature_invalid});
+}
+
+// -----------------------------------------------------------------------------
+// Section 5: enum / match coverage
+// -----------------------------------------------------------------------------
+
+test "enum_variant_redeclared" {
+    const source =
+        \\enum Color { red, red, green }
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.enum_variant_redeclared});
+}
+
+test "decl_redeclared (enum vs enum)" {
+    const source =
+        \\enum Color { red }
+        \\enum Color { blue }
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.decl_redeclared});
+}
+
+test "decl_redeclared (fn vs enum) — shared namespace" {
+    const source =
+        \\fn Color() -> i64 { return 0 }
+        \\enum Color { red }
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.decl_redeclared});
+}
+
+test "unknown_variant" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.purple
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.unknown_variant});
+}
+
+test "variant_arity_mismatch (nullary called with arg)" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red(1)
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.variant_arity_mismatch});
+}
+
+test "non_exhaustive_match" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red
+        \\    return match c { Color.red => 1 }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.non_exhaustive_match});
+}
+
+test "unreachable_arm — duplicate variant" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red
+        \\    return match c {
+        \\        Color.red => 1,
+        \\        Color.red => 2,
+        \\        Color.green => 3,
+        \\        Color.blue => 4,
+        \\    }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.unreachable_arm});
+}
+
+test "unreachable_arm — wildcard before variant" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red
+        \\    return match c { _ => 1, Color.red => 2 }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.unreachable_arm});
+}
+
+test "match_scrutinee_must_be_enum" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return match 1 { _ => 0 }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.match_scrutinee_must_be_enum});
+}
+
+test "pattern_arity_mismatch — nullary variant pattern with binding" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red(x) => 1,
+        \\        Color.green => 2,
+        \\        Color.blue => 3,
+        \\    }
+        \\}
+        \\fn main() -> i64 { return pick(Color.red) }
+    ;
+    try expectKinds(testing.allocator, source, &.{.pattern_arity_mismatch});
+}
+
+test "match_arm_type_mismatch" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let c = Color.red
+        \\    return match c {
+        \\        Color.red => 1,
+        \\        Color.green => true,
+        \\        Color.blue => 3,
+        \\    }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.match_arm_type_mismatch});
+}
+
+test "exhaustive enum match typechecks" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red => 1,
+        \\        Color.green => 2,
+        \\        Color.blue => 3,
+        \\    }
+        \\}
+        \\fn main() -> i64 { return pick(Color.green) }
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "wildcard match typechecks" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red => 1,
+        \\        _ => 0,
+        \\    }
+        \\}
+        \\fn main() -> i64 { return pick(Color.green) }
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+// -----------------------------------------------------------------------------
+// Section 6: generics
+// -----------------------------------------------------------------------------
+
+test "Option(i64) and Option(str) are distinct types" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let a: Option(i64) = Option.some(1)
+        \\    let b: Option(str) = a
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.type_mismatch});
+}
+
+test "Result(str, NetError) typechecks" {
+    const source =
+        \\enum NetError { timeout, refused }
+        \\enum Result(T, E) { ok(T), err(E) }
+        \\fn main() -> i64 {
+        \\    let r: Result(str, NetError) = Result.err(NetError.timeout)
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "type_arg_arity_mismatch — Option without type args" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn use(x: Option) -> i64 { return 0 }
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectKinds(testing.allocator, source, &.{.type_arg_arity_mismatch});
+}
+
+test "cannot_infer_variant_type — let without ascription" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let x = Option.none
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.cannot_infer_variant_type});
+}
+
+test "typed-let with Option(i64) = Option.none works" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "fn param expected-type propagates to nullary variant" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn use(x: Option(i64)) -> i64 { return 0 }
+        \\fn main() -> i64 { return use(Option.none) }
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "Option(i64) and Option(str) format distinctly" {
+    // Sanity-check formatType through the full pipeline by triggering
+    // a type_mismatch and confirming the rendered expected/actual differ.
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn want_int(x: Option(i64)) -> i64 { return 0 }
+        \\fn main() -> i64 {
+        \\    let s: Option(str) = Option.some("hi")
+        \\    return want_int(s)
+        \\}
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    const err = outcome.check_result.type_errors[0];
+    switch (err) {
+        .type_mismatch => |x| {
+            const expected = try formatTypeAlloc(testing.allocator, x.expected, &outcome.parse_result.module);
+            defer testing.allocator.free(expected);
+            const actual = try formatTypeAlloc(testing.allocator, x.actual, &outcome.parse_result.module);
+            defer testing.allocator.free(actual);
+            try testing.expectEqualStrings("Option(i64)", expected);
+            try testing.expectEqualStrings("Option(str)", actual);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Section 7: strings
+// -----------------------------------------------------------------------------
+
+test "string literal binds and equality" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let s = "hello"
+        \\    if s == "hello" { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "string equality across distinct literals" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if "a" == "b" { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "string with escapes typechecks" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let s = "a\nb"
+        \\    if s == "a\nb" { return 0 }
+        \\    return 1
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+// -----------------------------------------------------------------------------
+// Section 8: effect-check still works post-typecheck (gated layer)
+// -----------------------------------------------------------------------------
+
+test "effect-check fires on fn missing !net" {
+    const source =
+        \\fn broken(a: i64) -> i64 {
+        \\    let _ = get("https://example.com")
+        \\    return a
+        \\}
+        \\fn main() -> i64 { return broken(1) }
+    ;
+    try expectGatedEffectKinds(testing.allocator, source, &.{.missing_effect});
+}
+
+test "effect-check skipped when typecheck fails" {
+    // Calls `get` with wrong arg type. Typecheck fails with type_mismatch;
+    // effect-check does NOT run, so no missing_effect fires.
+    const source =
+        \\fn broken() -> i64 {
+        \\    let _ = get(1)
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return broken() }
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expect(outcome.check_result.type_errors.len > 0);
+    try testing.expectEqual(@as(usize, 0), outcome.check_result.effect_errors.len);
+}

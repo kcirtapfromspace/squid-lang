@@ -38,7 +38,7 @@ fn checkSource(allocator: std.mem.Allocator, source: []const u8) !CheckOutcome {
     errdefer parse_result.deinit();
     try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
 
-    var check_result = try squid.check(allocator, &parse_result.module);
+    var check_result = try squid.checkEffects(allocator, &parse_result.module);
     errdefer check_result.deinit();
 
     return .{ .parse_result = parse_result, .check_result = check_result };
@@ -358,7 +358,7 @@ test "wrong-arity user-fn call: clean effect check, arity_mismatch at runtime" {
     defer parse_result.deinit();
     try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
 
-    var check_result = try squid.check(testing.allocator, &parse_result.module);
+    var check_result = try squid.checkEffects(testing.allocator, &parse_result.module);
     defer check_result.deinit();
     try testing.expectEqual(@as(usize, 0), check_result.errors.len);
 

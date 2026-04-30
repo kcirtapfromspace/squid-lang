@@ -1,7 +1,12 @@
 pub const Span = @import("token.zig").Span;
 
 pub const Module = struct {
-    decls: []const FnDecl,
+    decls: []const Decl,
+};
+
+pub const Decl = union(enum) {
+    fn_: FnDecl,
+    enum_: EnumDecl,
 };
 
 pub const FnDecl = struct {
@@ -11,6 +16,21 @@ pub const FnDecl = struct {
     effects: []const EffectRef,
     return_type: TypeExpr,
     body: Block,
+    span: Span,
+};
+
+pub const EnumDecl = struct {
+    name: []const u8,
+    name_span: Span,
+    type_params: []const Ident,
+    variants: []const EnumVariant,
+    span: Span,
+};
+
+pub const EnumVariant = struct {
+    name: []const u8,
+    name_span: Span,
+    payload_types: []const TypeExpr,
     span: Span,
 };
 
@@ -27,6 +47,8 @@ pub const EffectRef = struct {
 
 pub const TypeExpr = struct {
     name: []const u8,
+    name_span: Span,
+    args: []const TypeExpr,
     span: Span,
 };
 
@@ -47,6 +69,7 @@ pub const Stmt = union(enum) {
 pub const LetStmt = struct {
     name: []const u8,
     name_span: Span,
+    type_ann: ?TypeExpr,
     value: *const Expr,
     span: Span,
 };
@@ -94,7 +117,8 @@ pub const Expr = union(enum) {
     binary: BinaryExpr,
     unary: UnaryExpr,
     call: CallExpr,
-    field: FieldExpr,
+    variant_ctor: VariantCtorExpr,
+    match_: MatchExpr,
 };
 
 pub const IntLit = struct {
@@ -108,7 +132,7 @@ pub const BoolLit = struct {
 };
 
 pub const StrLit = struct {
-    raw: []const u8,
+    value: []const u8,
     span: Span,
 };
 
@@ -153,9 +177,46 @@ pub const CallExpr = struct {
     span: Span,
 };
 
-pub const FieldExpr = struct {
-    receiver: *const Expr,
-    name: []const u8,
-    name_span: Span,
+pub const VariantCtorExpr = struct {
+    enum_name: []const u8,
+    enum_name_span: Span,
+    variant_name: []const u8,
+    variant_name_span: Span,
+    args: []const *const Expr,
     span: Span,
+};
+
+pub const MatchExpr = struct {
+    scrutinee: *const Expr,
+    arms: []const MatchArm,
+    span: Span,
+};
+
+pub const MatchArm = struct {
+    pattern: Pattern,
+    body: *const Expr,
+    span: Span,
+};
+
+pub const Pattern = union(enum) {
+    wildcard: WildcardPattern,
+    variant: VariantPattern,
+};
+
+pub const WildcardPattern = struct {
+    span: Span,
+};
+
+pub const VariantPattern = struct {
+    enum_name: []const u8,
+    enum_name_span: Span,
+    variant_name: []const u8,
+    variant_name_span: Span,
+    bindings: []const PatternBinding,
+    span: Span,
+};
+
+pub const PatternBinding = union(enum) {
+    ident: Ident,
+    wildcard: Span,
 };

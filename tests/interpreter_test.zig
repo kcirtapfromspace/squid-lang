@@ -350,7 +350,7 @@ test "main with wrong return type" {
     try expectRuntimeError(testing.allocator, source, .main_signature_invalid);
 }
 
-test "field access errors at runtime" {
+test "variant-only dot syntax on a non-enum name errors at runtime" {
     const source =
         \\fn main() -> i64 {
         \\    let x = 1
@@ -358,7 +358,7 @@ test "field access errors at runtime" {
         \\}
         \\
     ;
-    try expectRuntimeError(testing.allocator, source, .field_access_unsupported);
+    try expectRuntimeError(testing.allocator, source, .undefined_identifier);
 }
 
 test "recursion limit exceeded" {
@@ -449,15 +449,18 @@ test "type_mismatch_neg on negating bool" {
     try expectRuntimeError(testing.allocator, source, .type_mismatch_neg);
 }
 
-test "string literal evaluation is unsupported" {
+test "string literals evaluate and compare by value" {
     const source =
         \\fn main() -> i64 {
         \\    let s = "hi"
+        \\    if s == "hi" {
+        \\        return 1
+        \\    }
         \\    return 0
         \\}
         \\
     ;
-    try expectRuntimeError(testing.allocator, source, .string_unsupported);
+    try expectOk(testing.allocator, source, 1);
 }
 
 test "main returning non-int at runtime is invalid" {
@@ -551,4 +554,114 @@ test "recursion cap allows depth 1023 then trips at 1024" {
         \\
     ;
     try expectRuntimeError(testing.allocator, overflow_source, .recursion_limit_exceeded);
+}
+
+test "string escape decoding at runtime" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let s = "a\nb"
+        \\    if s == "a\nb" {
+        \\        return 3
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 3);
+}
+
+test "match dispatches on enum variant" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red => 1,
+        \\        Color.green => 2,
+        \\        Color.blue => 3,
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return pick(Color.green)
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 2);
+}
+
+test "match binds payload" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn unwrap_or(opt: Option(i64), default: i64) -> i64 {
+        \\    return match opt {
+        \\        Option.some(n) => n,
+        \\        Option.none => default,
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    let s: Option(i64) = Option.some(42)
+        \\    return unwrap_or(s, 0)
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 42);
+}
+
+test "match wildcard arm catches non-listed variants" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn pick(c: Color) -> i64 {
+        \\    return match c {
+        \\        Color.red => 100,
+        \\        _ => 7,
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return pick(Color.blue)
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 7);
+}
+
+test "enum variant value equality across same constructor" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let a = Color.red
+        \\    let b = Color.red
+        \\    if a == b {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 1);
+}
+
+test "enum variant value inequality across distinct variants" {
+    const source =
+        \\enum Color { red, green, blue }
+        \\fn main() -> i64 {
+        \\    let a = Color.red
+        \\    let b = Color.green
+        \\    if a == b {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 0);
+}
+
+test "option.sq runs to expected value" {
+    const source = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        "examples/option.sq",
+        testing.allocator,
+        .limited(std.math.maxInt(usize)),
+    );
+    defer testing.allocator.free(source);
+    try expectOk(testing.allocator, source, 49);
 }

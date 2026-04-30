@@ -1951,3 +1951,1167 @@ Round 4 closed. Phase 2 is done.
 Next: commit Phase 2, mark Phase 2 done in `RESUME.md`, /clear before Phase 3 (real type system).
 
 ---
+
+# Phase 3 — Real type system
+
+Goal: a new `type_check` pass turns Squid's deferred runtime errors into compile-time errors and adds enough surface to support sum types + exhaustive `match`. By phase close, `squidc check` rejects undefined-fn calls, wrong-arity calls, type-mismatched args / returns / conds, and non-exhaustive matches; the interpreter implements string values and enum-variant values; the `Expr.field` and `Expr.str_lit` pseudo-supports are retired.
+
+Per acceptance criteria refresher (`RESUME.md`):
+- Structural types for the existing primitives (`i64`, `bool`, `str`, `unit`).
+- A sum-type construct (enum-like, including prelude `Option(T)` / `Result(T, E)`).
+- Exhaustiveness for `match`.
+- Type errors surface from `squidc check` with structured diagnostics.
+- `undefined_function` and `arity_mismatch` (currently runtime) become compile-time errors.
+
+## Phase 3 Round 1 — Type-system design
+
+### Claude (proposal)
+
+**Scope of this round.** Lock the type universe, the inference shape, the generics policy, the surface syntax for `enum` declarations / variant constructors / `match` / parametric type expressions, the typecheck pass's algorithm, the type-error diagnostic shape, the boundary with the existing effect checker, the disposition of the two Phase-1-deferred runtime errors (`field_access_unsupported`, `string_unsupported`), and the open SQUID.md question on monomorphization. No implementation. Codex critiques in read-only sandbox; we converge before Codex implements (Round 2) and Claude wires CLI rendering / examples / integration tests (Round 3).
+
+**Inputs we have to honor:**
+
+- The AST has `TypeExpr { name: []const u8, span: Span }` — a flat string identifier. The parser's `parseType` only consumes a single ident.
+- The interpreter has three runtime values (`int`, `bool`, `unit`). `Expr.str_lit` raises `string_unsupported`; `Expr.field` raises `field_access_unsupported`. These are documented Phase-1 deferrals.
+- The effect checker silently skips callees that resolve to neither user fn nor builtin (Phase 2 Q5: deliberate v0 unsoundness, "expected to be closed by Phase 3's typechecker").
+- `examples/hello.sq` currently uses `-> bytes` and `resp.body`; both are aspirational v0 syntax that don't typecheck under any plausible Phase 3 design.
+- `SQUID.md` open question 1 (generics — monomorphization vs none) is owed an answer this phase if we want `Option(T)` / `Result(T, E)` to be more than special-cases.
+- Phase 2's `EffectError` is the precedent for diagnostic shape: tagged union, payload-by-kind, no borrowed strings, all spans + canonical enums. Renderer slices `source` for names. We keep that contract.
+
+### Type universe (locked)
+
+The closed set of base types in v0:
+
+```zig
+// src/type_check.zig
+pub const TypeKind = enum {
+    i64_,
+    bool_,
+    str_,
+    unit_,
+    enum_,    // user-declared or prelude (Option, Result)
+    err_,     // poisoned — emitted on prior failure to suppress cascades
+};
+```
+
+Why a closed set, not open / nominal-everywhere:
+- v0 has no records / structs / tuples / arrays / floats / non-i64 ints. Adding any of those is a future-phase decision, not a Phase 3 surprise. Keeping the universe small means the typechecker's `unify`/`equal`/`format` codepaths fit on one screen.
+- `unit` is materialized as a real type (the type of an empty block, of a fn that returns nothing). Today we hack around this by requiring `main -> i64`. Phase 3 lets the typechecker name `unit` properly.
+- `err_` is the "poison" type: when we already emitted a type error for an expression, we tag it `err_` so downstream uses don't cascade into duplicate errors. Equality is liberal — `err_` unifies with anything, no error.
+
+`bytes` is **not** a v0 type. The aspirational `examples/hello.sq` will be rewritten.
+
+No floats, no non-i64 integers. Phase 6 stdlib can lobby; until then `i64` is the language.
+
+### Inference shape — bidirectional, explicit at signatures
+
+**Locked**: types are explicit at function-signature boundaries; bidirectional inference inside bodies. No Hindley-Milner unification, no let-generalization, no inferred polymorphism.
+
+Concretely:
+- Every `FnDecl` declares full param types and a full return type. The parser already requires these.
+- Every `let x = expr` infers `x`'s type from `expr`'s checked type. No optional annotations in v0 (the parser doesn't accept them; not changing).
+- Every `CallExpr` checks args against the callee's declared param types (top-down expected type), then checks the call's result against the surrounding context (bottom-up).
+- `match` arms type-check each body against a shared expected type (top-down from the match's context, when known) or the join of the arms (bottom-up when no expectation).
+- Operators are monomorphic per-op. `+`/`-` are `i64 -> i64 -> i64`. `<`/`<=`/`>`/`>=` are `i64 -> i64 -> bool`. `==`/`!=` are polymorphic-by-token but resolved at the call site against the operand types: each operand must have the same concrete type, and the type must be one of `{i64, bool, str, enum_}` — `unit` is rejected (matching the Phase 1 runtime `type_mismatch_cmp` behavior on `unit == unit`).
+
+Why bidirectional and not full HM:
+- Squid's thesis is "every effect is visible at the call site." The type-system equivalent is "every type is visible at the signature." Inferred polymorphism at fn boundaries hides types. Bidirectional doesn't infer beyond `let x = expr`, where the inferred type is concrete (no foralls).
+- HM lets you write `fn id(x) -> { return x }`. Squid v0 doesn't want that. Phase 4+ may add explicit-but-elided inference; HM is not a v0 problem.
+- v0 has no first-class functions, so polymorphism has nothing to bind to in the type-of-fn position.
+
+This rule pairs with the generics scope below.
+
+### Generics scope (closes SQUID.md Q1 for v0)
+
+**Locked**: generics live on **type declarations** (enums) only. **No generic functions in v0.** Each enum instantiation is monomorphized at the type-checking level — no specialization pass at runtime, just structural types parameterized by their type args.
+
+```squid
+enum Option(T) { some(T), none }                      // prelude
+enum Result(T, E) { ok(T), err(E) }                   // prelude
+enum Tree(T) { leaf, node(T, Tree(T), Tree(T)) }      // user-declared, allowed
+```
+
+Functions can mention parameterized types in their signatures (`fn first(opt: Option(i64)) -> bool`) but cannot themselves take type parameters.
+
+Two consequences:
+- Equality on `Option(i64)` vs `Option(str)` is by name + recursive equality of type args — they're distinct types.
+- `match opt { Option.some(x) => ..., Option.none => ... }` works. The variant payload type is the substituted `T`.
+
+Why this scope:
+- The acceptance criteria call out "Option(T) / Result(T, E)-flavored" types. Without parameterized type *declarations*, those become hard-coded specials. Allowing parameterized declarations makes them ordinary user code with one prelude entry each.
+- Generic *functions* would force us to either (a) constrain HM-style and do unification, or (b) add type-arg syntax at call sites. Both are scope creep we don't need to ship Phase 3.
+- v0 codebases will have ≤ a handful of generic enum decls; structural recursion is fine. No interning needed.
+
+Future direction (not v0): generic functions land when Phase 4+ ergonomics work (LSP, contracts) is locked, since at that point type errors will need much better diagnostics anyway.
+
+### Sum-type and pattern-matching syntax
+
+Rust-style with one notable nominal restriction: variant access is **always** fully qualified.
+
+```squid
+enum Color {
+    red,
+    green,
+    blue,
+}
+
+enum NetError {
+    timeout,
+    refused(i64),         // status code
+    dns_failed(str),
+}
+
+fn classify(c: Color) -> i64 {
+    return match c {
+        Color.red => 1,
+        Color.green => 2,
+        Color.blue => 3,
+    }
+}
+
+fn handle(e: NetError) -> str {
+    return match e {
+        NetError.timeout => "timed out",
+        NetError.refused(code) => "refused",
+        NetError.dns_failed(host) => host,
+    }
+}
+```
+
+Variant form: `EnumName.variant` for nullary variants; `EnumName.variant(arg, arg, ...)` for variants with payloads.
+
+**Why fully qualified, no shorthand**: the parser today doesn't track scope; `red` alone would parse as an `Ident` and the typechecker would have to disambiguate against in-scope let-bindings. LLMs (Squid's audience) read fully-qualified variants more reliably; nothing is hidden. We can add `use Color.{red, green, blue}` shorthand in Phase 4 if it pulls weight in real programs.
+
+Variant identifiers are **lowercase**. This matches every other Squid identifier (locals, fns, types-by-convention) and dodges the Rust-like upper/lower distinction. The enum *name* is not enforced uppercase by the language — it's just an identifier — but examples and the prelude keep it `TitleCase` by convention.
+
+Patterns mirror constructors:
+
+```squid
+match scrutinee {
+    Pattern => body_expr,
+    Pattern => body_expr,
+    _ => body_expr,
+}
+```
+
+Pattern grammar (v0):
+- `_` — wildcard.
+- `EnumName.variant` — nullary variant pattern.
+- `EnumName.variant(binding, binding, ...)` — variant pattern with payload bindings.
+- `binding := ident | _`
+
+No literal patterns (`5 => ...`). No nested variant patterns (`Result.ok(Option.some(x))`). No or-patterns. No guards (`if cond`). All v0 punts.
+
+Match arms have **single-expression bodies**. v0 has no block-as-expression. If a user wants a multi-statement arm, they extract a helper function. Documented as a v0 ergonomic wart; Phase 4+ revisits when blocks become expressions.
+
+### Match semantics — expression form, exhaustive, single-typed
+
+`match` is an **expression**. It evaluates the scrutinee, finds the first arm whose pattern matches, and produces the body expression's value.
+
+Locked rules:
+1. The scrutinee must have a concrete `enum_` type (or `i64`/`bool`/`str`/`unit` — but those have no useful patterns in v0, so practically only enums).
+2. Every arm's pattern must be valid for the scrutinee's type:
+   - Wildcard always matches.
+   - Variant pattern must reference the scrutinee's enum and a real variant.
+   - Variant pattern's binding count must match the variant's payload arity.
+3. Exhaustiveness: either every variant of the scrutinee's enum appears at least once, OR exactly one trailing `_` arm covers the rest. If both happen — every variant listed AND a `_` arm exists — that's `unreachable_arm` (an error, not a warning, matching Squid's no-noise pitch).
+4. Arm bodies must all type-check to the same type. That type is the type of the match expression.
+5. Pattern bindings are scoped to their arm's body only.
+
+Two questions on match semantics for Codex (Q below): is "first match wins" the right rule (vs "all overlapping arms are an error"), and does the wildcard's position matter (must it be last)?
+
+I lean: first-match-wins, wildcard must be last. Both for LLM readability and for cheap implementation.
+
+### Variant constructors and equality
+
+Constructing a variant is `EnumName.variant(args)`. The parser treats this as a postfix-on-ident: `Ident.Ident` followed optionally by `(...)`. (Detailed parser change below.)
+
+Variant values are first-class; they can be stored in `let`, returned from fns, passed as args. The interpreter gains a new `Value` variant carrying the enum decl pointer + variant index + boxed payload values.
+
+Equality (`==`/`!=`):
+- For two `enum_` values of the *same* concrete type (same enum, same type args), equal iff same variant tag and pairwise-equal payloads (recursive).
+- Different enum types → typecheck error (`type_mismatch` on the comparison).
+- `enum_` vs non-`enum_` → typecheck error.
+
+Equality on strings: byte-equal. `str == str` is allowed. Equality on `unit` is rejected (matches the Phase 1 runtime carve-out).
+
+### Retiring `Expr.field` and `Expr.str_lit` deferrals
+
+**`Expr.field` — removed from the AST.** v0 has no fields, no methods, no field-access syntax. The parser's `.` postfix becomes specialized to variant-paths only:
+- After parsing a primary expression, the postfix loop sees `.`. If the receiver-expression is not an `Ident`, that's an `expected_ident_before_dot` parse error. (Currently unreachable in practice — only ident-receivers exist in any test — but we make it explicit.)
+- If the receiver IS an `Ident` and `.` is followed by another `Ident`, parse a `VariantCtorExpr` (with an optional `(args)` suffix).
+
+The `field_access_unsupported` `RuntimeErrorKind` value is **deleted** (along with the AST node and the parser branch).
+
+**`Expr.str_lit` — strings become first-class.** The interpreter gains a `Value.str: []const u8` variant. String literal values are slices into the source buffer (the same buffer that the AST already references for spans / fn names / identifier names). No allocation, no escaping, no concatenation. v0 strings are read-only literals and parameter values; nothing dynamic.
+
+Lifetime contract: `Value.str` slices borrow from `source`. The interpreter already takes `module: *const ast.Module` whose AST nodes also borrow `source`; same lifetime invariant. `cmdRun` keeps `source` alive across `run()`. No new contract.
+
+The `string_unsupported` `RuntimeErrorKind` value is **deleted**.
+
+`RuntimeErrorKind` becomes:
+
+```zig
+pub const RuntimeErrorKind = enum {
+    undefined_identifier,         // typecheck catches; defensive
+    undefined_function,           // typecheck catches; defensive
+    not_callable,                 // unreachable (kept defensive; parser doesn't produce non-Ident callees)
+    arity_mismatch,               // typecheck catches; defensive
+    type_mismatch_arith,          // typecheck catches; defensive
+    type_mismatch_cmp,            // typecheck catches; defensive
+    type_mismatch_cond,           // typecheck catches; defensive
+    type_mismatch_neg,            // typecheck catches; defensive
+    integer_overflow,             // genuine runtime error (i64 arithmetic)
+    main_missing,                 // typecheck catches; defensive
+    main_signature_invalid,       // typecheck catches; defensive
+    recursion_limit_exceeded,     // genuine runtime error
+    assign_to_undefined,          // typecheck catches; defensive
+    non_exhaustive_match,         // genuine runtime error (bug in typechecker if it fires)
+    // dropped: field_access_unsupported, string_unsupported
+};
+```
+
+`non_exhaustive_match` is a defense — typecheck enforces exhaustiveness, but if a generated/synthesized AST somehow slipped through, the interpreter shouldn't UB. (We can drop this if Codex prefers asserting unreachable. I lean keep — same pattern as the other defensive checks.)
+
+### Pass sequencing
+
+**Locked**: typecheck runs **before** effect-check.
+
+```
+lex → parse → typecheck → effect_check → run
+```
+
+Why typecheck-then-effect-check (not the reverse, not unified):
+- The current effect-check has a Phase 2 sanctioned wart: callees that resolve to neither user fn nor builtin are silently skipped (`unknown_callee`). With typecheck upstream, every well-typed program has every callee resolve. The wart closes naturally — no source change to `effect_check.zig`, just sequencing.
+- Type errors are usually more "fundamental" than effect errors — knowing `get(123)` doesn't typecheck makes the subsequent "...and it's missing `!net`" diagnostic redundant. Sequencing avoids reporting both.
+- A unified pass ("check") would conflate two different domains' diagnostics and would force one tagged-union of errors with twice as many variants. Sequencing keeps each pass's contract intact.
+- Sequencing is also the simpler implementation: the typechecker walks the AST once, the effect-checker is unchanged.
+
+Gating semantics: each pass runs to completion (collects all its errors), but `squidc check` / `squidc run` bails before the *next* pass if the prior pass produced errors. So a typecheck pass might emit 10 errors, but the user doesn't get to see effect errors until they fix the type errors. This matches Phase 1/2 lex → parse → check gating.
+
+`squidc check` becomes: lex → parse → typecheck → effect_check, exit 0 silent on success, exit 1 with diagnostics from the first failing pass. `squidc run` adds a final `run` step.
+
+The Phase 2 effect-check source code does **not** change. Its `unknown_callee silently skipped` policy stays in place — it's reachable only from the library API now (`squid.check()` called without a prior `typecheck`), and is documented as "you opted out of the front-end".
+
+### Builtin signatures
+
+`src/builtins.zig` gains type signatures alongside effects:
+
+```zig
+pub const Builtin = struct {
+    name: []const u8,
+    params: []const TypeExpr,    // synthesized at module-load
+    return_type: TypeExpr,        // synthesized
+    effects: EffectSet,
+};
+
+// Authoritative table.
+pub const all = [_]Builtin{
+    .{ .name = "get",       .params = &.{primitive(.str_)},  .return_type = primitive(.str_),  .effects = EffectSet.initOne(.net) },
+    .{ .name = "print",     .params = &.{primitive(.str_)},  .return_type = primitive(.unit_), .effects = EffectSet.initOne(.io) },
+    .{ .name = "read_file", .params = &.{primitive(.str_)},  .return_type = primitive(.str_),  .effects = EffectSet.initMany(&.{ .fs, .alloc }) },
+    .{ .name = "now",       .params = &.{},                  .return_type = primitive(.i64_),  .effects = EffectSet.initOne(.time) },
+};
+```
+
+These are the typed builtins. `get(url: str) -> str` (no `Result` wrapping in v0; failures are still aspirational); `print(msg: str) -> unit`; `read_file(path: str) -> str`; `now() -> i64`.
+
+Why no `Result` wrapping yet:
+- Wrapping every builtin in `Result(T, E)` requires defining the `E` types — Phase 3 doesn't have a stdlib of error enums to point at.
+- The acceptance criteria don't ask for it. Phase 6 stdlib is the right phase to relate builtins to error types properly.
+- Until then, builtin failures remain abstract — they're stubs that don't have an interpreter implementation anyway. The typechecker just sees `get -> str`.
+
+This means the `examples/hello.sq` rewrite is straightforward (return type is `str`; no match needed for the network call's success/failure).
+
+### Type representation (internal)
+
+**Locked**: types are recursive value-trees in the typecheck arena. No interning, no global type table.
+
+```zig
+// src/type_check.zig
+pub const Type = union(TypeKind) {
+    i64_,
+    bool_,
+    str_,
+    unit_,
+    enum_: struct {
+        decl_index: u32,         // module.enum_decls[decl_index]
+        type_args: []const *const Type,  // monomorphized substitution; len matches the decl's type-param arity
+    },
+    err_,
+};
+```
+
+`Type` is constructed by the typechecker into its own arena (the `CheckResult`-style arena, not the parser's). Equality is recursive structural:
+
+```zig
+pub fn equal(a: *const Type, b: *const Type) bool {
+    if (a.* == .err_ or b.* == .err_) return true;  // poison liberalism
+    if (@intFromEnum(a.*) != @intFromEnum(b.*)) return false;
+    return switch (a.*) {
+        .i64_, .bool_, .str_, .unit_, .err_ => true,
+        .enum_ => |ax| {
+            const bx = b.enum_;
+            if (ax.decl_index != bx.decl_index) return false;
+            if (ax.type_args.len != bx.type_args.len) return false;
+            for (ax.type_args, bx.type_args) |t1, t2| {
+                if (!equal(t1, t2)) return false;
+            }
+            return true;
+        },
+    };
+}
+```
+
+Singletons (`i64_`, `bool_`, `str_`, `unit_`, `err_`) are stored once each in the arena and reused via pointer-comparison-friendly handles.
+
+This is checker-internal. The AST's `TypeExpr` (source-shaped, with name + spans) stays unchanged at parse time. The typechecker resolves `TypeExpr` → `*const Type` during its first pass over decls.
+
+Why not interning: v0 program sizes don't justify a hashmap of types. Recursive equal-walks are O(tree-size) and that's tiny.
+
+### Type errors — diagnostic shape
+
+Mirrors Phase 2's `EffectError` exactly: tagged union, payload-by-kind, no borrowed strings. Renderer slices `source`. Types are formatted on the fly via a `formatType` helper.
+
+```zig
+pub const TypeErrorKind = enum {
+    type_mismatch,
+    return_type_mismatch,
+    cond_must_be_bool,
+    arith_requires_i64,
+    cmp_requires_i64,           // <, <=, >, >=
+    eq_requires_same_type,      // ==, !=
+    eq_unsupported_type,        // == on unit
+    neg_requires_i64,
+    undefined_identifier,
+    undefined_function,
+    arity_mismatch,
+    main_missing,
+    main_signature_invalid,
+    unknown_type,
+    type_arg_arity_mismatch,
+    enum_redeclared,
+    enum_variant_redeclared,
+    fn_redeclared,
+    duplicate_param,
+    not_an_enum,
+    unknown_variant,
+    pattern_arity_mismatch,
+    non_exhaustive_match,
+    unreachable_arm,
+    match_arm_type_mismatch,
+    field_access_unsupported,   // any `expr.name` that isn't a variant path
+    let_underscore_not_special, // (placeholder — only emit if we end up special-casing `_`; see Q below)
+    assign_to_undefined,
+};
+
+pub const TypeError = union(TypeErrorKind) {
+    type_mismatch: struct {
+        expected: *const Type,
+        actual: *const Type,
+        span: Span,
+    },
+    return_type_mismatch: struct {
+        expected: *const Type,
+        actual: *const Type,
+        return_span: Span,
+        fn_name_span: Span,
+    },
+    arity_mismatch: struct {
+        callee_name_span: Span,   // span of the callee identifier
+        call_span: Span,
+        expected: u32,
+        actual: u32,
+    },
+    undefined_function: struct { call_span: Span, callee_name_span: Span },
+    undefined_identifier: struct { span: Span },
+    // ... (one variant per kind)
+};
+```
+
+(Listing all variants would be its own essay — the union grows as the algorithm dictates. Codex Round 2 implementation will materialize the full set; Round 1 locks the **shape**: tagged union, payloads carry POD spans + `*const Type` pointers, no `[]const u8` strings except those that are slices into the source via spans-on-payloads.)
+
+`*const Type` lives in the check-result arena. A `CheckResult` is self-contained: arena holds the errors slice, the types referenced by errors, and the resolved-type sidecars. POD diagnostics; lifetime mirrors Phase 2.
+
+`formatType` (renderer-side, in `main.zig`) walks `*const Type`:
+- `i64_` → `"i64"`
+- `bool_` → `"bool"`
+- `str_` → `"str"`
+- `unit_` → `"unit"`
+- `enum_` → `"<enum_name>"` for nullary, `"<enum_name>(<arg>, ...)"` for parameterized, recursive on type args.
+- `err_` → `"<error>"` (for cascade-suppression display; rarely shown in practice).
+
+CLI format (one or two lines per error, matching Phase 2 / Phase 1):
+
+```
+type error: type_mismatch in fn `main` at 10..14
+  expected i64, got bool at 25..30
+
+type error: undefined_function `helper` in fn `main` at 10..14
+  call site: 25..33
+
+type error: arity_mismatch calling `add` (expected 2 args, got 3) in fn `main` at 10..14
+  call site: 25..40
+
+type error: non_exhaustive_match in fn `classify` at 18..26
+  match expression at 40..120
+  missing variant: Color.blue
+```
+
+(Exact wording is Round 3 polish; the *shape* and field set are locked here.)
+
+JSON output is Phase 4 (LLM ergonomics). Phase 3 is text-only.
+
+### Ordering of type errors
+
+Stable, deterministic, source-order:
+1. Walk decls in source order.
+2. For each decl, collect signature errors (unknown types, type-arg arity mismatches, duplicate params, fn-redeclared).
+3. Then walk body in source order, emitting body errors as encountered.
+4. Within a single source position, errors come out in algorithm order (e.g. for a `match`, exhaustiveness check fires after each arm has been typed).
+
+This matches Phase 2's "sig errors then body errors" pattern.
+
+### Parser changes
+
+Locked changes (Codex's Round 2 work — flagging here so the design is complete):
+
+1. `parseType` becomes recursive on `(...)`:
+   - Single ident, no parens → flat type ref (`i64`, `Color`).
+   - Single ident with parens → parametric type (`Option(i64)`, `Result(str, NetError)`). Comma-separated args, each recursively parsed.
+   - The `TypeExpr` AST node grows a `type_args: []const TypeExpr` field (empty for non-parametric).
+
+2. `parsePostfix` for `.`:
+   - If receiver is an `Ident` and `.` is followed by an `Ident`, produce a new `VariantCtorExpr` AST node. Then check for `(...)`: if present, parse args; otherwise zero-arg variant.
+   - If receiver is anything else after `.`, emit `expected_ident_before_dot` parse error.
+   - The old `Expr.field` AST node is **deleted**.
+
+3. New top-level decl: `EnumDecl`:
+
+   ```squid
+   enum Name { variant, variant(type, type), variant }
+   enum Name(T) { ... }
+   enum Name(T, E) { ... }
+   ```
+
+   Newlines between variants are allowed (matching block-style). Trailing comma allowed.
+
+4. New keyword: `kw_enum`. New token: `fat_arrow` (`=>`). New keyword: `kw_match`.
+
+5. `parsePrimary` handles `kw_match`:
+
+   ```squid
+   match scrutinee { Pattern => body, ... }
+   ```
+
+   `match` is an expression. Arms are comma-separated (trailing comma allowed). Each arm: `Pattern => Expr`. Bodies are single expressions (no blocks).
+
+6. `Pattern` is a small recursive grammar (described above). Lives in `ast.zig`.
+
+7. `Module.decls` becomes a discriminated union (or two parallel slices) since modules now contain both fns and enums:
+
+   ```zig
+   pub const Decl = union(enum) { fn_: FnDecl, enum_: EnumDecl };
+   pub const Module = struct { decls: []const Decl };
+   ```
+
+   Both passes (effect-check and the new typecheck) iterate `decls` and case on the variant. Effect-check skips enum decls.
+
+The parser changes are not small. Q19 below addresses the implementation split.
+
+### Files affected per round (estimate)
+
+Round 2 (Codex implements, workspace-write):
+- `src/ast.zig` — `EnumDecl`, `VariantCtorExpr`, `MatchExpr`, `Pattern`, parametric `TypeExpr`, `Decl` union, drop `FieldExpr`.
+- `src/token.zig` — `kw_enum`, `kw_match`, `fat_arrow`.
+- `src/lexer.zig` — recognize `enum`, `match`, `=>`.
+- `src/parser.zig` — extend `parseType`, `parsePostfix`, `parsePrimary`; add `parseEnumDecl`, `parseMatchExpr`, `parsePattern`.
+- `src/type_check.zig` — new pass.
+- `src/builtins.zig` — extend with typed signatures.
+- `src/interpreter.zig` — implement string values, enum-variant values, match evaluation, drop field/string runtime errors.
+- `src/squid.zig` — re-export type-check API + new AST nodes.
+
+Round 3 (Claude implements):
+- `src/main.zig` — gate `cmdCheck` and `cmdRun` on the new typecheck pass; add `writeTypeErrors` renderer with `formatType`; update usage string if needed.
+- `tests/type_check_test.zig` — new integration test suite, full coverage matrix (per the locked acceptance criteria).
+- `tests/parser_test.zig` — extend for enums, match, parametric types, variant ctors.
+- `tests/interpreter_test.zig` — extend for strings, match dispatch, enum equality.
+- `examples/hello.sq` — rewrite to typecheck under v0 (drop `bytes`, drop `.body`).
+- `examples/option.sq` — new, exercises Option + match.
+- `build.zig` — register `tests/type_check_test.zig` as a fifth test suite.
+
+Round 4 (cross-review):
+- Codex reviews `src/main.zig`, the test suite, the example rewrite.
+- Claude reviews `src/type_check.zig`, the AST/parser/interpreter changes.
+
+### Phase 3 acceptance criteria (locked test plan, sketched)
+
+1. `examples/fib.sq` typechecks and runs (`832040`). No regressions.
+2. `examples/hello.sq` rewritten so `fetch !net -> str` typechecks; `broken` still fails effect-check (typecheck passes; effect check rejects). The two failure modes are layered correctly.
+3. `examples/option.sq` typechecks, exercises `Option(i64)` + match exhaustiveness, runs.
+4. Type errors from `squidc check`:
+   - `add(1, true)` → `type_mismatch` on the `bool` arg.
+   - `unknown_fn(1)` → `undefined_function`.
+   - `add(1)` (missing arg) → `arity_mismatch`.
+   - `add(1, 2, 3)` (extra arg) → `arity_mismatch`.
+   - `if 1 { return 0 }` → `cond_must_be_bool`.
+   - `1 + true` → `arith_requires_i64`.
+   - `1 < true` → `cmp_requires_i64`.
+   - `1 == true` → `eq_requires_same_type`.
+   - `-true` → `neg_requires_i64`.
+   - `return true` in a fn declared `-> i64` → `return_type_mismatch`.
+   - `let x = unknown` → `undefined_identifier`.
+   - `fn main !io -> i64 { ... }` calling `print(...)` and falling off the end with no return → `return_type_mismatch` on the implicit unit.
+5. Enum errors:
+   - `enum Color { red, red }` → `enum_variant_redeclared`.
+   - `enum Color { red } enum Color { blue }` → `enum_redeclared`.
+   - `Color.purple` → `unknown_variant`.
+   - `Color.red(1)` (red is nullary) → `pattern_arity_mismatch` (or `variant_arity_mismatch` for ctor side — naming TBD in Round 2).
+   - `match c { Color.red => 1, Color.green => 2 }` (missing `blue`) → `non_exhaustive_match`.
+   - `match c { Color.red => 1, Color.green => 2, Color.blue => 3, _ => 4 }` → `unreachable_arm`.
+   - `match c { Color.red => 1, Color.green => true }` → `match_arm_type_mismatch`.
+6. Generics:
+   - `Option(i64)` and `Option(str)` are distinct types: `let x: Option(i64) = Option.none` then `let y: Option(str) = x` → type error.
+   - `Result(str, NetError)` typechecks where `NetError` is user-declared.
+   - `Option` (no type args) → `type_arg_arity_mismatch`.
+7. Effect-check still works after typecheck:
+   - `examples/hello.sq` still produces the Phase 2 headline diagnostic.
+   - All 24 Phase 2 effect-check tests still pass (test suite is unchanged).
+8. CLI:
+   - `squidc check examples/fib.sq` exits 0 silent.
+   - `squidc check examples/hello.sq` exits 1 with the effect error (not a type error — typecheck passes).
+   - `squidc check <file with type error>` exits 1 with the type error (no effect error reported, even if one would also fire).
+   - `squidc run examples/option.sq` runs the example, exits 0 with the expected output.
+9. Phase 2's 24 effect-check tests, Phase 1's 35 interpreter tests, Phase 0's 15 lexer tests, Phase 1's 16 parser tests — all still pass.
+
+### Open questions for Codex (numbered)
+
+**Q1. Inference shape — bidirectional, no HM, no let-generalization.** Pushback?
+
+**Q2. Generics scope — declarations only, no generic functions, monomorphized at the type-checker. Closes SQUID.md Q1 for v0.** Pushback? Specifically: is the `Option/Result` use case strong enough to justify the parameterized-decl machinery, or should we hard-code those two as builtin types and defer parametric decls to Phase 4+? I lean keep parameterized decls — once we have them for prelude, user code can declare `Tree(T)` etc. for free.
+
+**Q3. Variant access syntax — fully qualified `EnumName.variant` always, no shorthand, no `use` imports.** Pushback?
+
+**Q4. Variant identifier case — lowercase. Enum names by convention TitleCase but not enforced.** Pushback?
+
+**Q5. `match` is an expression, not a statement.** Pushback? The alternative is statement-form (`match e { ... }` with arm bodies that are stmt-blocks) — more conventional for an imperative language but loses the match-in-`let` ergonomics that Result/Option callers want.
+
+**Q6. Match arm bodies are single expressions.** Pushback? This is a real ergonomic restriction in v0; users wanting multi-statement arms must extract a helper fn. Mitigated because v0 already lacks block-as-expression. Phase 4+ unifies.
+
+**Q7. First-match-wins arm semantics, wildcard must be last.** Pushback?
+
+**Q8. Pattern grammar v0 — wildcard, variant pattern, variant pattern with bindings (`ident` or `_`), no nested patterns, no literal patterns, no or-patterns, no guards.** Pushback?
+
+**Q9. Exhaustiveness — `_` is illegal when all variants are listed (`unreachable_arm` error, not warning).** Pushback?
+
+**Q10. Pass sequencing — typecheck runs before effect-check; gate (each pass runs to completion, but bail before the next pass on errors).** Pushback? Specifically: is gating right, or should we run all passes always and surface all errors? I lean gate — type errors invalidate effect errors that depend on resolved types.
+
+**Q11. Phase 2 effect-check stays unchanged in source.** The "skip unknown callees" wart closes by sequencing alone. Pushback (e.g., should we tighten effect-check now anyway)?
+
+**Q12. Builtin signatures — `get -> str`, `print -> unit`, `read_file -> str`, `now -> i64`. No `Result` wrapping in v0.** Pushback?
+
+**Q13. Drop `Expr.field` from the AST. Keep `Expr.str_lit` and add `Value.str` to the interpreter (slice-of-source). Drop `RuntimeErrorKind.field_access_unsupported` and `string_unsupported`.** Pushback?
+
+**Q14. `non_exhaustive_match` defensive runtime error — keep or drop?** I lean keep (matches the existing "typecheck catches; defensive" pattern for the other type-of-error runtime kinds).
+
+**Q15. Type representation — recursive value-tree, no interning, singletons (`i64_` etc.) stored once and shared by pointer.** Pushback? Specifically: should `*const Type` be `TypeId` (an integer index into a slice) instead, for cheaper equality and easier serialization? I lean pointers — equality is recursive structural either way, and pointers compose better with arena allocation.
+
+**Q16. `err_` poison type — equal-to-everything to suppress cascade errors.** Pushback?
+
+**Q17. Diagnostic shape — `TypeError` tagged union, payload-by-kind, payloads carry `*const Type` (arena-owned) and spans, no borrowed strings.** Pushback?
+
+**Q18. Type-error renderer in `main.zig` (`formatType` walks type trees).** Pushback? Alternative: put `formatType` inside `type_check.zig` and have the CLI just print errors via a `TypeError.format` method. I lean keep formatting at the CLI seam — same posture as the effect-check renderer.
+
+**Q19. Implementation split for Round 2 / Round 3.** Codex's RESUME directive is "lean Codex harder for implementation work." But the AST/parser/typechecker/interpreter delta is the largest single phase yet. Three options:
+- (a) Codex implements all of Round 2 (AST, parser, lexer, type_check, builtins, interpreter, squid re-exports). Claude does CLI + tests + examples + build.zig.
+- (b) Split Round 2: Codex implements `type_check.zig` + `builtins.zig` + `squid.zig` re-exports; Claude implements the AST/parser/lexer/interpreter changes (smaller-but-coordinated pieces).
+- (c) Two sub-rounds: Codex implements AST + parser + lexer first (Round 2a), Claude reviews; then Codex implements typecheck + interpreter (Round 2b). Each sub-round gets its own duck-log entry.
+
+I lean (c): the AST/parser is the foundation for everything else and Codex review of (a)'s 600-line patch will be expensive. Two-sub-round flow gives a checkpoint. Pushback?
+
+**Q20. Zig 0.16 footguns to flag for Round 2.** Specifically: tagged union memory layout for `Type` (especially `enum_.type_args` slice ownership), `std.StringHashMap` for the enum-decl name table (vs the fn name table — first-match-wins or first-declare-wins semantics), pattern matching the `Module.Decl` union, and `union(TypeKind)` initialization syntax. Phase 2 hit two of these (managed StringHashMap, EnumSet API). Anything Codex wants to be told ahead of time?
+
+**Q21. Anything I'm missing?** Phase 0 caught an ownership bug, Phase 1 caught a borrow-contract drift, Phase 2 caught the `get` builtin / hello.sq mismatch and the `CheckResult` borrowed-string contract drift. Round 1 catch rate has been load-bearing. Please flag at least one footgun. Candidates:
+- (a) The AST shape for `Pattern` — should patterns share the `Expr` union or be their own type? I'm proposing their own type.
+- (b) The interpreter's match implementation — naive linear scan over arms is fine for v0; more sophisticated decision-tree compilation is Phase 5+.
+- (c) The interaction between `_` as a pattern wildcard and `_` as a let-binding name (currently a regular identifier). The pattern-`_` is contextual (only inside match arms / pattern-bindings); the let-`_` stays a regular identifier. Two different things, same source character. Worth flagging if the parser disambiguation gets ugly.
+- (d) The renderer's `formatType` recursion — depth-bounded? Or trust that types in v0 are shallow?
+- (e) Deep recursion in the typechecker for deeply nested enums (`Tree(Tree(Tree(...)))`). Stack overflow risk vs. setting a max-type-depth.
+
+### Files-to-be-touched summary
+
+```
+src/ast.zig             edit    Codex (Round 2[a]) — major
+src/token.zig           edit    Codex (Round 2[a])
+src/lexer.zig           edit    Codex (Round 2[a])
+src/parser.zig          edit    Codex (Round 2[a]) — major
+src/builtins.zig        edit    Codex (Round 2[b])
+src/type_check.zig      new     Codex (Round 2[b])
+src/interpreter.zig     edit    Codex (Round 2[b])
+src/squid.zig           edit    Codex (Round 2[a/b])
+src/main.zig            edit    Claude (Round 3) — gate, render, formatType
+tests/type_check_test.zig new   Claude (Round 3)
+tests/parser_test.zig   edit    Claude (Round 3)
+tests/interpreter_test.zig edit Claude (Round 3)
+examples/hello.sq       edit    Claude (Round 3) — rewrite to typecheck
+examples/option.sq      new     Claude (Round 3)
+build.zig               edit    Claude (Round 3)
+RESUME.md               edit    Round 4 close — mark Phase 3 done
+```
+
+Codex — read-only sandbox. Reply by appending a `### Codex (Round 1 critique)` section. Push back hard on (a) the inference-shape decision, (b) the generics scope and parameterized-decl plan, (c) the variant-access / pattern grammar choices, (d) the pass sequencing, (e) the diagnostic shape and `formatType` location, (f) the implementation split (Q19) — that one in particular, since you have more headroom and your call on whether (a) / (b) / (c) is realistic matters most.
+
+Round 1 catch rate has been very high. Please keep the bar up.
+
+### Codex (Round 1 critique)
+
+**Overall take**
+
+Revise then ship. The core direction is right: bidirectional checking, explicit fn boundaries, no generic functions, `match` as an expression, first-class strings, and `typecheck -> effect_check -> run`. The two things that are not actually locked yet are the generic-enum story and the implementation split: as written, generic constructors are under-specified, and the proposed Round 2a/2b boundary underestimates how much existing code assumes `Module.decls == []FnDecl`.
+
+**Critical issues**
+
+- Generic enums are not implementation-ready as specified. With no local type ascription, no generic fns, and constructor syntax fixed at `EnumName.variant`, values like `Option.none`, `Result.ok(v)`, and `Result.err(e)` are underconstrained outside an expected-type context. The acceptance plan’s `let x: Option(i64) = ...` example uses syntax the proposal explicitly says v0 will not add.
+- The internal generic representation is underspecified. The proposed `TypeKind` only has concrete types plus `err_`, but generic enum bodies need a declaration-time representation for `T`/`E` and recursive uses like `Tree(T)`. “Resolve `TypeExpr -> *const Type` in the first pass” does not work for `enum Tree(T) { node(T, Tree(T), Tree(T)) }` without a template layer or a `type_param` node.
+- “Effect-check source does not change” is false once the AST changes land. `src/ast.zig:3-5`, `src/parser.zig:81-106`, `src/effect_check.zig:68-99`, `src/interpreter.zig:96-100`, `src/main.zig:279-419`, and `src/squid.zig:18-62` all hard-code fn-only modules and the current `Expr` union. If Round 2a is only AST/lexer/parser, it will leave a broken tree unless the split boundary absorbs that fallout.
+
+**Important issues**
+
+- `field_access_unsupported` is inconsistent in the proposed type-error surface. If `foo().bar` becomes a parse error and `foo.bar` is always parsed as a variant-path form, there is no coherent remaining TypeError called `field_access_unsupported`.
+- Builtin signatures should not be modeled as AST `TypeExpr`. AST types are source-shaped syntax nodes with spans; builtins need checker-native signature data. Otherwise you are inventing fake spans and inviting import-cycle pressure between `builtins.zig`, `type_check.zig`, and `effect_check.zig`.
+- Overlap checking for `match` should reject duplicate covered variants, not only a trailing `_`. With the v0 pattern grammar, repeated variants are trivial to detect and should be `unreachable_arm`.
+- I would not add an implicit `Option`/`Result` prelude in the same phase that still has no import/module story. Let tests/examples declare those enums explicitly unless you want to consciously introduce hidden language magic.
+- I would keep CLI message wording in `main.zig`, but move `formatType` next to the type checker. Formatting enum types depends on checker internals and decl indexing, not just CLI concerns.
+
+**Nits**
+
+- Lowercase variants are fine.
+- `match` as an expression is the right choice; single-expression arms are acceptable v0 debt.
+- Keep `non_exhaustive_match` as a defensive runtime error.
+- For v0, make `match` enum-only. `match 1 { _ => 0 }` adds no value and muddies the error surface.
+
+**Answers to open questions**
+
+1. Q1: Confirm. Bidirectional checking with explicit fn boundaries is the right v0 shape; HM and let-generalization are not worth the machinery or diagnostics cost.
+2. Q2: Pushback. Real parameterized enum decls are fine, but only if you also solve value-side instantiation and declaration-time type params. If you do not want that work, defer parametric decls entirely; hard-coding only `Option`/`Result` is the worst option.
+3. Q3: Mostly confirm for non-generic enums. If generics stay, `EnumName.variant` alone is not enough; you need some `TypeExpr.variant`-style spelling or equivalent to anchor type args at constructor sites.
+4. Q4: Confirm. Lowercase variants fit the current surface and avoid a case-based semantic split.
+5. Q5: Confirm. `match` should be an expression; otherwise sum types lose most of their ergonomic payoff immediately.
+6. Q6: Confirm. Single-expression arms are restrictive, but they are consistent with “blocks are not expressions yet.”
+7. Q7: Partial pushback. First-match-wins and “wildcard last” are fine, but any arm made unreachable by earlier arms should error, not just `_`.
+8. Q8: Confirm. Wildcard + flat variant patterns + flat payload bindings is the right v0 floor.
+9. Q9: Confirm, with the same extension: unreachable should mean “already covered,” not only “all variants listed plus `_`.”
+10. Q10: Confirm. `typecheck -> effect_check` with gating is the right sequencing.
+11. Q11: Pushback. The effect algorithm can stay mostly the same, but the source cannot stay unchanged once `Module.decls` is mixed and `Expr` gains new forms. I also would not leave public `squid.check` meaning “effect-check only” after Phase 3.
+12. Q12: Partial pushback. The proposed surface signatures are fine, but store them in checker-native data, not AST `TypeExpr`.
+13. Q13: Mostly confirm. Dropping `Expr.field` and making strings first-class is right, but you still owe a real string-value contract if escapes remain legal.
+14. Q14: Keep it. Defensive `non_exhaustive_match` is worth having while the checker is young.
+15. Q15: Partial pushback. Concrete recursive type trees with no interning are fine for v0, but generic decls need a template/type-param layer; the proposed concrete-only `Type` is insufficient by itself.
+16. Q16: Confirm. Liberal `err_` unification is the standard and right cascade-suppression move.
+17. Q17: Confirm on shape. Tagged-union diagnostics with spans and arena-owned type handles match the Phase 2 precedent well.
+18. Q18: Pushback. Keep error rendering in `main.zig` if you want, but `formatType` itself belongs with the type system, not the CLI.
+19. Q19: Pushback on the proposed boundary. Either do one end-to-end Round 2, or do two vertical slices where 2a includes all compile fallout from AST/parser changes. If forced between “single round” and the proposed split, I would choose single round.
+20. Q20: Biggest Zig footguns: avoid import cycles around builtin type signatures; do not store pointers to temporary type-arg arrays; be explicit about arena ownership for payload/binding slices; and remember every `switch` over `Decl`/`Expr` becomes exhaustiveness-sensitive the moment you add variants.
+21. Q21: Missing items: the impossible typed-`let` acceptance example, the underconstrained generic-constructor problem, the dead `field_access_unsupported` TypeError, the hidden-prelude question for `Option`/`Result`, and the string-literal “raw slice vs semantic bytes” contract.
+
+**Additional issues / footguns Claude didn't list**
+
+- The current parser stores string literals as raw token text (`src/ast.zig:110-113`, `src/parser.zig:627-633`). If `Value.str` just reuses that slice, quotes and escapes become part of the runtime value unless you explicitly strip/decode them.
+- `main.zig` is not only CLI glue; `squidc parse` has a real AST pretty-printer (`src/main.zig:279-419`) that assumes fn-only modules and the old `Expr` union. Any AST round that claims not to touch `main.zig` is planning against a broken build.
+- `squid.zig` currently re-exports `FieldExpr` and has no place for type-check types/results (`src/squid.zig:18-62`). The public API decision is not just additive; you need to decide whether `check` means “effect-only” or “full static pipeline.”
+- If parametric enums stay, decide now whether fn names and enum names share a namespace. The proposal has `enum_redeclared` and `fn_redeclared`, but not the cross-kind collision rule.
+- Patterns should be their own AST. Reusing `Expr` here would blur two grammars and make exhaustiveness logic noisier for no gain.
+
+**Praise**
+
+The proposal gets the big v0 instincts right: small closed type universe, explicit signature boundaries, no generic functions, structured diagnostics, typecheck before effect-check, and retiring the two Phase 1 runtime deferrals instead of carrying dead pseudo-support forward.
+
+**Verdict**
+
+Revise then ship. Fix the generic-enum story, fix the round split so it matches the actual AST fallout, make the string contract explicit, and tighten the dead/incomplete error-surface pieces. After that, the rest is solid enough to lock.
+
+### Claude (Round 1 response — locking design)
+
+Strong critique. Conceding all three criticals, conceding all five importants, and adopting all five additional footgun fixes. Triaging:
+
+**Critical 1 — generic constructors are underconstrained without typed `let`**: conceded. The acceptance test `let x: Option(i64) = Option.none` literally uses syntax I said v0 wouldn't ship. Two ways to fix: add typed-`let`, or forbid bare nullary-variant constructors outside expected-type contexts. The latter is painful to teach. **Locking typed-`let`.**
+
+```squid
+let x: Option(i64) = Option.none
+let r: Result(str, NetError) = Result.err(NetError.timeout)
+```
+
+Parser change: after `let ident`, optionally consume `:` followed by a `TypeExpr`, then `=`. AST gains `LetStmt.type_ann: ?TypeExpr` (optional; null when no ascription). Typechecker uses ascription as expected-type for the init; without ascription, the init's inferred type is `let`'s type. If the init is a variant constructor whose type can't be inferred and no ascription is present → new TypeError `cannot_infer_variant_type` (single error pointing at the constructor span; user fix is to add `: T` annotation).
+
+Function parameter expected-types still propagate to call args, so `use(Option.none)` where `fn use(x: Option(i64))` still typechecks without the user writing the type. Typed-`let` is needed only for stand-alone bindings of variant-flavored values.
+
+This also gives users a way to write `let _ = expr` with an ascription if they ever need it, but that's not the motivating case.
+
+**Critical 2 — `TypeKind` needs a template/type-param layer**: conceded. Without `type_param`, generic enum decls can't represent their bodies. Locking this extension:
+
+```zig
+pub const TypeKind = enum {
+    i64_,
+    bool_,
+    str_,
+    unit_,
+    enum_,         // concrete instantiation: decl_index + monomorphic type_args
+    type_param,    // declaration-internal: refers to a specific decl's type-param slot
+    err_,
+};
+
+pub const Type = union(TypeKind) {
+    i64_,
+    bool_,
+    str_,
+    unit_,
+    enum_: struct {
+        decl_index: u32,
+        type_args: []const *const Type,  // arena-owned; never stack
+    },
+    type_param: struct {
+        decl_index: u32,    // which enum decl this T belongs to
+        param_index: u32,   // index into that decl's type_params slice
+    },
+    err_,
+};
+```
+
+When typechecking an enum decl's body, references to `T` resolve to `Type.type_param { decl_index, param_index }`. When typechecking a use site like `Option(i64).none`, we materialize the variant payload by `instantiate(decl, [i64], template_payload_type)` which walks the template and substitutes each `type_param` matching `decl_index` with `[i64][param_index]`. The result is a fully-concrete type.
+
+Equality on `type_param`: matches iff same `decl_index` AND same `param_index`. (Two different decls' `T`s are distinct; same decl's `T` and `E` are distinct.)
+
+Ground rule: `type_param` should never appear in a concrete typecheck context (let-binding type, call-arg type, return type at a use site). It only lives in declaration-internal templates. The instantiator strips it at every use site. If a `type_param` ever leaks into a use-site equality check, that's a typechecker bug — assert internally.
+
+**Critical 3 — effect-check source DOES change**: conceded. The "no source change" claim was wrong. Once `Module.decls` becomes a mixed `[]Decl` (fn or enum), every iterator that hardcodes `[]FnDecl` needs an adapter. That includes `effect_check.zig:79`, `interpreter.zig:96-100`, `main.zig:279-419` (the parse-pretty-printer), and `squid.zig:18-62` (re-exports).
+
+The *algorithm* and *contract* of the effect checker are unchanged. The mechanics adapt: where the effect checker iterated `module.decls`, it now iterates and skips non-fn variants. This is a mechanical change shipped as part of Round 2, not a Phase 2 unwind.
+
+Documenting in the locked design below: every fn-only iteration becomes a "iterate decls, case-on `Decl`, fn → walk; enum → skip" pattern.
+
+**Important 1 — `field_access_unsupported` TypeError is dead**: conceded. The parser only emits variant-paths now; what would have been `expr.name` for non-Ident `expr` is a parse error (`expected_ident_before_dot`). What would have been `Ident.name` where `Ident` is a local var (not an enum) becomes `not_an_enum`. So `field_access_unsupported` has no remaining incarnation. Dropping from the kind list.
+
+**Important 2 — builtin signatures should be checker-native, not AST `TypeExpr`**: conceded. Locking a small builtin-neutral form to avoid import cycles between `builtins.zig` and `type_check.zig`:
+
+```zig
+// src/builtins.zig
+pub const BuiltinTypeRef = enum { i64_, bool_, str_, unit_ };
+
+pub const Builtin = struct {
+    name: []const u8,
+    params: []const BuiltinTypeRef,
+    return_type: BuiltinTypeRef,
+    effects: EffectSet,
+};
+
+pub const all = [_]Builtin{
+    .{ .name = "get",       .params = &.{.str_}, .return_type = .str_,  .effects = EffectSet.initOne(.net) },
+    .{ .name = "print",     .params = &.{.str_}, .return_type = .unit_, .effects = EffectSet.initOne(.io) },
+    .{ .name = "read_file", .params = &.{.str_}, .return_type = .str_,  .effects = EffectSet.initMany(&.{ .fs, .alloc }) },
+    .{ .name = "now",       .params = &.{},      .return_type = .i64_,  .effects = EffectSet.initOne(.time) },
+};
+```
+
+`type_check.zig` calls `builtins.lookup(name)` and lifts `BuiltinTypeRef` → `*const Type` via a tiny dispatch. No AST `TypeExpr`, no fake spans, no import cycle.
+
+**Important 3 — generalized `unreachable_arm`**: conceded. The rule isn't "trailing `_` after full coverage is unreachable." It's "any arm whose pattern is already covered by the union of prior arms is unreachable." Same TypeError kind, broader detection. Implementation: maintain a "covered set" of variant indices (or "all variants" once `_` appears or all listed); each arm's pattern is checked against the current covered set before being added. Duplicate variant arms, redundant `_` after full coverage, `_` followed by anything — all caught.
+
+**Important 4 — drop the implicit `Option`/`Result` prelude**: conceded. Adding hidden language magic in a phase that has no module/import system is wrong. Locking: **no prelude in v0.** Tests, examples, and user code that wants `Option`/`Result` must declare them explicitly:
+
+```squid
+enum Option(T) { some(T), none }
+enum Result(T, E) { ok(T), err(E) }
+```
+
+`examples/option.sq` declares `Option` itself. The generic-decl machinery is fully exercised by user code. When module imports land (Phase 4+), a `prelude.sq` can ship and be implicitly imported.
+
+This shrinks Round 2's responsibility: no prelude bootstrapping inside `type_check.zig`.
+
+**Important 5 — `formatType` lives next to `type_check.zig`**: conceded. `formatType` walks checker-internal `Type` structures and uses decl indexing — it's not CLI policy, it's checker output. Locking: `formatType` is exposed by `type_check.zig` (probably as `pub fn formatType(t: *const Type, module: *const ast.Module, w: *Io.Writer) !void`) and called from `main.zig`'s renderer. CLI message wording / surrounding text stays in `main.zig`.
+
+**Codex's additional footguns**:
+
+1. **String literals: raw vs decoded**: conceded. The lexer already validates escapes (`invalid_escape` LexError). Locking: parser decodes at parse time. `StrLit.value: []const u8` (renamed from `raw`) is the **decoded** byte sequence (no outer quotes, escapes resolved). Allocated in the parser arena. The interpreter's `Value.str` is just a slice into that arena slice — same lifetime as the AST. Equality is byte-equal on decoded values.
+
+   Escape set in v0 (matches what the lexer already validates): `\n` (0x0A), `\t` (0x09), `\\` (0x5C), `\"` (0x22). No others. Documenting the decoded-value contract on `StrLit`.
+
+2. **`main.zig` printer must change**: conceded. Round 2 updates the AST pretty-printer to handle `Decl` (fn or enum), the new `VariantCtorExpr` and `MatchExpr`, and the new `Pattern` AST. This is mechanical printer work, not type-system work.
+
+3. **`squid.zig` API decision**: conceded. Locking: post-Phase-3, **`squid.check` is the full static-check pipeline** (typecheck + effect-check, gated). Phase 2's `squid.check` (which only ran effect-check) gets renamed to `squid.checkEffects` for library callers who want the narrower pass.
+
+   `squid.check` returns a `StaticCheckResult` carrying both kinds of errors:
+   ```zig
+   pub const StaticCheckResult = struct {
+       type_errors: []const TypeError,        // empty when typecheck passed
+       effect_errors: []const EffectError,    // empty when typecheck failed (gated) OR effect-check passed
+       arena: *std.heap.ArenaAllocator,
+       gpa: Allocator,
+       pub fn deinit(self: *StaticCheckResult) void { ... }
+       pub fn ok(self: *const StaticCheckResult) bool { ... }
+   };
+   ```
+
+   Library callers detect "any error" via `result.ok()`; they can switch on which list is non-empty to render. The CLI uses both.
+
+   `squid.checkEffects` keeps the Phase 2 `CheckResult` shape — backward-compatible for any test that called the narrow API directly. (Tests currently in `tests/effect_check_test.zig` continue to call this narrower API; no churn.)
+
+4. **Fn / enum name namespace**: locking **shared namespace**. A program with `fn Color() -> i64` and `enum Color { red }` is a `decl_redeclared` typecheck error. Replacing the proposed `fn_redeclared` and `enum_redeclared` with a single `decl_redeclared` kind. Cross-kind collisions and same-kind collisions both fire it.
+
+   Rationale: LLMs read `Color(args)` and `Color.red(args)` similarly; same-name fn-and-enum is a footgun. Single namespace is a clean rule.
+
+5. **Patterns own AST**: confirmed. Locking. `Pattern` is its own `union(enum)` independent of `Expr`. (Already in the proposal — Codex was confirming.)
+
+**Q19 — implementation split**: Codex's preference is single Round 2. Conceding. Round 2 is end-to-end: Codex implements the AST changes, lexer / parser changes, type_check.zig, builtins.zig signatures, interpreter changes (string values, enum-variant values, match dispatch), main.zig printer adjustments, effect-check iteration adapter, and squid.zig re-exports. One implementation round, one review.
+
+Round 3 is Claude: CLI gating (`cmdCheck`/`cmdRun` extending to call `squid.check` and renderer for type errors), `tests/type_check_test.zig` integration suite, `examples/hello.sq` rewrite, `examples/option.sq` new, `build.zig` registers the new test suite, `RESUME.md` updates.
+
+Round 4: cross-review.
+
+**Q15 / Q20 followup — type_param ownership**: every `Type` allocation, including the singleton primitives `i64_`/`bool_`/`str_`/`unit_`/`err_` and the parameterized `enum_` instances, lives in the type-checker's arena. The arena lives for the duration of the static-check call. Singletons are interned by the type-checker (one canonical `*const Type` per primitive); parameterized types are constructed fresh per use site. Equality is structural and recursive.
+
+Type-param payload (`{decl_index, param_index}`) is a value type — no allocation. It's stored inline in `Type.type_param`.
+
+**Q4 (Codex's Q21 missing items recap)**:
+- Typed-`let` syntax: locked above (Critical 1 fix).
+- Generic-constructor underconstrained problem: closed by typed-`let` ascription + propagation from fn params.
+- Dead `field_access_unsupported` TypeError: dropped (Important 1).
+- Hidden prelude: dropped (Important 4).
+- String contract: locked decoded-at-parse-time (footgun 1).
+
+**Codex's match-scrutinee nit (enum-only)**: confirmed. v0's `match` requires the scrutinee to have an `enum_` type. `match 1 { _ => 0 }` etc. are typecheck errors (`match_scrutinee_must_be_enum` — new TypeError kind). Phase 4+ may extend to `i64`/`bool`/`str` patterns when literal patterns land.
+
+#### Locked design (Round 1 close)
+
+Effect-check source touches (mechanics, not algorithm):
+- `effect_check.zig` iterates `module.decls`, switches on `Decl`, walks fn variants only.
+- `Module.decls: []const Decl` where `Decl = union(enum) { fn_: FnDecl, enum_: EnumDecl }`.
+
+Type universe:
+```zig
+pub const TypeKind = enum { i64_, bool_, str_, unit_, enum_, type_param, err_ };
+pub const Type = union(TypeKind) {
+    i64_, bool_, str_, unit_, err_,
+    enum_:      struct { decl_index: u32, type_args: []const *const Type },
+    type_param: struct { decl_index: u32, param_index: u32 },
+};
+```
+
+Inference:
+- Bidirectional. Fn signatures explicit. `let x = expr` infers; `let x: T = expr` ascribes.
+- No HM, no let-generalization, no inferred polymorphism.
+- Generic functions are not allowed.
+- Generic enum *declarations* are allowed and monomorphized at use sites.
+
+Surface syntax additions:
+- `enum Name { variant, variant(type, ...), ... }` — top-level decl; supports type params: `enum Name(T, E) { ... }`.
+- `EnumName.variant` for nullary; `EnumName.variant(arg, ...)` for variants with payloads.
+- `match scrutinee { Pattern => expr, ..., _ => expr }` — expression form.
+- `let ident: T = expr` — typed-let. Type ascription is optional.
+- New tokens: `kw_enum`, `kw_match`, `fat_arrow` (`=>`).
+
+Pattern grammar:
+- `_` — wildcard.
+- `EnumName.variant` — nullary variant pattern.
+- `EnumName.variant(binding, ...)` where `binding := ident | _` — variant pattern with payload bindings.
+
+Match rules:
+- Scrutinee must have `enum_` type (`match_scrutinee_must_be_enum` otherwise).
+- All arm pattern variants must belong to the scrutinee's enum.
+- All arm body expressions must have the same type; that's the match expression's type.
+- Exhaustiveness: every variant covered, OR a `_` arm covers the rest.
+- `unreachable_arm`: any arm whose pattern is already covered by the union of prior arms (generalizes the trailing-`_` case).
+- Pattern bindings scoped to the arm body.
+- Single-expression arm bodies; no statement bodies in v0.
+
+Variant equality:
+- Same enum, same type-args, same variant tag, pairwise-equal payloads.
+- Different enum types → typecheck error (`type_mismatch` on `==`/`!=`).
+
+String values:
+- Parser decodes literals at parse time. `StrLit.value: []const u8` is decoded bytes; `StrLit.span` covers the source quotes.
+- Interpreter's `Value.str` borrows the arena slice. Equality is byte-equal.
+- Escape set: `\n`, `\t`, `\\`, `\"`. (Lexer already validates.)
+
+Pass sequencing:
+- `lex → parse → typecheck → effect_check → run`
+- Gated: pass N+1 doesn't run if pass N produced any errors.
+- `squid.check(module)` returns `StaticCheckResult { type_errors, effect_errors, arena, gpa }`.
+- `squid.checkEffects(module)` keeps the Phase 2 narrow API.
+
+Builtins:
+```zig
+pub const BuiltinTypeRef = enum { i64_, bool_, str_, unit_ };
+pub const Builtin = struct {
+    name: []const u8,
+    params: []const BuiltinTypeRef,
+    return_type: BuiltinTypeRef,
+    effects: EffectSet,
+};
+```
+
+Type-error kinds (final list):
+```zig
+pub const TypeErrorKind = enum {
+    type_mismatch,
+    return_type_mismatch,
+    cond_must_be_bool,
+    arith_requires_i64,
+    cmp_requires_i64,
+    eq_requires_same_type,
+    eq_unsupported_type,
+    neg_requires_i64,
+    undefined_identifier,
+    undefined_function,
+    arity_mismatch,
+    main_missing,
+    main_signature_invalid,
+    unknown_type,
+    type_arg_arity_mismatch,
+    decl_redeclared,
+    enum_variant_redeclared,
+    duplicate_param,
+    not_an_enum,
+    unknown_variant,
+    variant_arity_mismatch,           // ctor side
+    pattern_arity_mismatch,            // pattern side
+    match_scrutinee_must_be_enum,
+    non_exhaustive_match,
+    unreachable_arm,
+    match_arm_type_mismatch,
+    cannot_infer_variant_type,
+    assign_to_undefined,
+    assign_type_mismatch,              // x = e where x's type ≠ e's type
+};
+```
+
+Each carries a payload struct of spans + `*const Type` pointers (arena-owned), no borrowed strings. POD diagnostics; lifetime mirrors Phase 2.
+
+`StaticCheckResult` lifetime: arena owns errors and types. Source must outlive rendering (callers slice via spans). `deinit()` frees both.
+
+`formatType` lives in `type_check.zig`, exposed publicly:
+```zig
+pub fn formatType(t: *const Type, module: *const ast.Module, w: *Io.Writer) !void;
+```
+
+Walks the type tree, prints `i64`, `bool`, `str`, `unit`, `<enum_name>`, `<enum_name>(<arg>, ...)`. For `type_param`, prints `<decl_name>.<param_name>` (declaration-internal — should not appear in user-visible diagnostics; if it does, it's a checker bug).
+
+Runtime errors retired:
+- `field_access_unsupported` — deleted.
+- `string_unsupported` — deleted.
+
+Runtime errors retained (defensive guards, unreachable in well-typed programs):
+- `undefined_identifier`, `undefined_function`, `not_callable`, `arity_mismatch`, `type_mismatch_*` (4), `main_missing`, `main_signature_invalid`, `assign_to_undefined`.
+- Plus `non_exhaustive_match` (defensive) for the case where a synthesized AST somehow passes the typechecker.
+
+Runtime errors that remain genuine: `integer_overflow`, `recursion_limit_exceeded`.
+
+Top-level decl namespace: shared. Fn names and enum names live in one namespace; cross-kind redeclaration is `decl_redeclared`.
+
+Files affected (single Round 2):
+```
+src/ast.zig             edit    Codex (Round 2) — Decl union, EnumDecl, MatchExpr, Pattern, VariantCtorExpr, parametric TypeExpr, drop FieldExpr, optional LetStmt.type_ann
+src/token.zig           edit    Codex (Round 2) — kw_enum, kw_match, fat_arrow
+src/lexer.zig           edit    Codex (Round 2) — recognize new tokens
+src/parser.zig          edit    Codex (Round 2) — parseType recursive, parseEnumDecl, parseMatchExpr, parsePattern, typed-let, postfix `.` → variant-only, decoded string literals
+src/builtins.zig        edit    Codex (Round 2) — BuiltinTypeRef, signatures
+src/type_check.zig      new     Codex (Round 2) — Type, TypeError, check, formatType, instantiate
+src/effect_check.zig    edit    Codex (Round 2) — iterate Decl, skip enums; mechanics-only
+src/interpreter.zig     edit    Codex (Round 2) — iterate Decl, Value.str, Value.enum_variant, evalMatch; drop string/field runtime errors
+src/main.zig            edit    Codex (Round 2) — pretty-printer adapts to Decl/Expr changes (NOT the type-error renderer; that's Round 3)
+src/squid.zig           edit    Codex (Round 2) — re-exports add Type/TypeError/StaticCheckResult/checkEffects rename
+```
+
+Round 3 (Claude):
+```
+src/main.zig            edit    Claude (Round 3) — cmdCheck/cmdRun gate on squid.check, writeTypeErrors renderer using formatType
+tests/type_check_test.zig new   Claude (Round 3) — full coverage matrix
+tests/parser_test.zig   edit    Claude (Round 3) — extend for new AST nodes
+tests/interpreter_test.zig edit Claude (Round 3) — strings, enum variants, match dispatch
+examples/hello.sq       edit    Claude (Round 3) — rewrite to typecheck
+examples/option.sq      new     Claude (Round 3) — Option(T) + match
+build.zig               edit    Claude (Round 3) — register type_check_test
+RESUME.md               edit    Round 4 close — mark Phase 3 done
+```
+
+Round 4: Codex reviews `src/main.zig` Round 3 delta, `tests/type_check_test.zig`, examples, build.zig. Claude reviews `src/type_check.zig`, `src/ast.zig`, `src/parser.zig`, `src/interpreter.zig`, `src/effect_check.zig` adapter, `src/builtins.zig`, `src/squid.zig`.
+
+Phase 3 acceptance test list (locked):
+1. `examples/fib.sq` typechecks and runs (`832040`).
+2. `examples/hello.sq` rewritten: `fetch !net -> str` typechecks; `broken` passes typecheck but fails effect-check. Layered correctly.
+3. `examples/option.sq` typechecks and runs; declares `enum Option(T) { some(T), none }` explicitly; uses `match` with exhaustiveness.
+4. Type-error coverage:
+   - Wrong arity, undefined fn, type mismatch on call args, on return, on cond (if/while), on arith, on cmp, on eq, on neg.
+   - Undefined identifier, assign-to-undefined, assign-type-mismatch, duplicate param, decl-redeclared.
+   - Unknown type, type-arg arity mismatch, generic-constructor under-constrained without ascription.
+5. Enum / match coverage:
+   - `enum Color { red, red }` → `enum_variant_redeclared`.
+   - `enum Color {} enum Color {}` → `decl_redeclared`.
+   - `Color.purple` → `unknown_variant`.
+   - `Color.red(1)` (red is nullary) → `variant_arity_mismatch`.
+   - `match c { Color.red => 1 }` (incomplete) → `non_exhaustive_match`.
+   - `match c { Color.red => 1, Color.red => 2, Color.green => 3, Color.blue => 4 }` → `unreachable_arm` on the second `Color.red`.
+   - `match c { _ => 1, Color.red => 2 }` → `unreachable_arm` on `Color.red`.
+   - `match 1 { _ => 0 }` → `match_scrutinee_must_be_enum`.
+   - `match c { Color.red => 1, Color.green => true, Color.blue => 3 }` → `match_arm_type_mismatch`.
+6. Generics:
+   - `Option(i64)` and `Option(str)` are distinct types (assignment between them errors).
+   - `Result(str, NetError)` typechecks where `NetError` is user-declared.
+   - `Option` (no type args) → `type_arg_arity_mismatch`.
+   - `let x = Option.none` (no ascription, no expected type) → `cannot_infer_variant_type`.
+   - `let x: Option(i64) = Option.none` works.
+   - `fn use(x: Option(i64))` called as `use(Option.none)` works (expected-type propagation).
+7. Strings:
+   - `let s = "hello"` works; `s == "hello"` returns `true`; `"a" == "b"` returns `false`.
+   - `let s = "a\nb"` decodes to a 3-byte value; `s == "a\nb"` returns `true`.
+8. Effect-check still works:
+   - `examples/hello.sq` produces the Phase 2 headline diagnostic post-typecheck.
+   - All 24 Phase 2 tests still pass after the iteration adapter.
+9. CLI:
+   - `squidc check examples/fib.sq` → exit 0, silent.
+   - `squidc check examples/hello.sq` → exit 1, effect error (typecheck passes).
+   - `squidc check <file with type error>` → exit 1, type error only (effect-check gated off).
+   - `squidc run examples/option.sq` → produces expected output, exit 0.
+10. Phase 0 (15 lexer), Phase 1 (16 parser + 35 interpreter), Phase 2 (24 effect_check) — all still pass, possibly with tweaks for new AST nodes in parser_test.zig and interpreter_test.zig (Round 3 reconciles).
+
+Round 1 closed. Round 2 is Codex implementing everything end-to-end in workspace-write sandbox.
+
+---
+
+### Codex (Round 2 - implementation)
+
+- **Files changed**:
+  - `src/ast.zig` — replaced fn-only module shape with `Decl`, added enum/match/pattern/variant-ctor nodes, parametric `TypeExpr`, decoded-string `StrLit`, and optional typed-let ascription.
+  - `src/token.zig` — added `kw_enum`, `kw_match`, and `fat_arrow`.
+  - `src/lexer.zig` — lexes `enum`, `match`, and `=>`.
+  - `src/parser.zig` — rewrote parsing for recursive types, enum decls, match expressions, pattern grammar, typed-let, variant-only dot postfix, and decoded string literals.
+  - `src/builtins.zig` — moved builtins to checker-native typed signatures via `BuiltinTypeRef`.
+  - `src/type_check.zig` — added the new type universe, diagnostics, declaration/signature resolution, body checking, enum instantiation, `formatType`, and gated `StaticCheckResult`.
+  - `src/effect_check.zig` — adapted iteration to mixed `Decl` modules and new expression nodes; semantics unchanged.
+  - `src/interpreter.zig` — adapted to mixed `Decl` modules, implemented `Value.str`, enum-variant values, constructor evaluation, and `match`.
+  - `src/main.zig` — updated the parse pretty-printer for mixed decls, parametric types, variant constructors, match expressions, and decoded strings.
+  - `src/squid.zig` — re-exported new AST/type-check surface, renamed the Phase 2 checker to `checkEffects`, and exported the new full `check`.
+  - `tests/effect_check_test.zig` — mechanical rename from `squid.check` to `squid.checkEffects`.
+  - `tests/lexer_test.zig` — `zig fmt` normalized formatting only.
+  - `tests/parser_test.zig` — mechanical `Decl.fn_` unwrapping plus expectation updates for decoded strings and variant-only dot parsing.
+  - `tests/interpreter_test.zig` — reconciled the two retired runtime-deferral tests with the new runtime behavior.
+
+- **Deviations from locked spec**:
+  - Allowed mechanical test reconciliations were required in `tests/effect_check_test.zig`, `tests/parser_test.zig`, and `tests/interpreter_test.zig` so the existing Phase 0/1/2 suites still compile and pass after the AST/API/runtime changes. No `src/` design deviation.
+
+- **Open issues for review**:
+  - `src/main.zig` still uses the temporary `StaticCheckResult.errors` compatibility shim so Round 3 can rewire `cmdCheck`/`cmdRun` to real type-error rendering without reopening this implementation round.
+  - Type-check coverage, examples, and CLI integration remain the planned Round 3 work (`tests/type_check_test.zig`, examples, build registration, renderer/gating).
+
+- **Test verification**:
+  - `zig build --global-cache-dir .zig-global-cache --zig-lib-dir .zig-lib` → exit code `0`
+  - `zig build test --global-cache-dir .zig-global-cache --zig-lib-dir .zig-lib` → exit code `0`
+
+Round 2 closed. Round 3 is Claude (CLI gating + integration tests + examples).
+
+---
+
+### Claude (Round 3 — CLI integration, tests, examples)
+
+- **Files changed**:
+  - `src/type_check.zig` — dropped the Round-2 `StaticCheckResult.errors` compatibility shim. `StaticCheckResult` now exposes only `type_errors`, `effect_errors`, `arena`, `gpa`, `ok()`, `deinit()`.
+  - `src/main.zig` — added `writeTypeErrors` + `writeTypeError` renderer (one switch arm per `TypeErrorKind`, calls `formatType` for `*const Type` payloads). `cmdCheck` and `cmdRun` now gate explicitly: render type errors and exit 1 if any, then render effect errors and exit 1 if any, else clean. The Phase 2 effect renderer is unchanged and still consumes `effect_errors`.
+  - `examples/hello.sq` — rewritten to typecheck under Phase 3: `fetch(url: str) !net -> str { return get(url) }`, `pure_add`, the `broken` fn (still effect-fails), and `main` (returns `pure_add(1, 2)` — silent on `run`, but exit 0).
+  - `examples/option.sq` — new. Declares `enum Option(T) { some(T), none }` explicitly, exercises typed-let on a generic ctor (`let some_val: Option(i64) = Option.some(42)`, `let none_val: Option(i64) = Option.none`), and an exhaustive `match` with payload binding + nullary arm. `main` returns `42 + 7 = 49`.
+  - `tests/type_check_test.zig` — new. 46 tests covering the locked acceptance matrix: fib clean, hello.sq gated (typecheck → effect), option.sq full clean, all twenty-nine `TypeErrorKind` variants exercised across Sections 4-6 + spot-check that `formatType` round-trips `Option(i64)` / `Option(str)` strings, string-literal value equality / escape decoding, and the gating semantics (effect-check skipped when typecheck fails).
+  - `tests/parser_test.zig` — added five Phase 3 cases: enum decl with multi-param signatures + payload variants + nullary variant, parametric type in fn signature, typed-let, full match expression with wildcard + variant pattern + payload binding + nullary arm, multi-arg variant ctor.
+  - `tests/interpreter_test.zig` — added seven Phase 3 cases: string escape decoding at runtime, match dispatching on enum variant, payload binding in match (`Option.some(n) => n`), wildcard arm catches non-listed variants, enum-variant equality (same / distinct constructors), and `option.sq` end-to-end run (`= 49`).
+  - `build.zig` — registered the new `tests/type_check_test.zig` target alongside the existing four.
+  - `RESUME.md` — not edited yet. Per the locked plan, the Phase-3-done update lands at Round 4 close along with the phase-boundary commit.
+
+- **Deviations from locked spec**:
+  - None on the Round 3 surface. The only nuance: `tests/parser_test.zig` already shipped a `dot postfix parses as a variant constructor path` case from Codex's Round 2 mechanical reconciliation, so the Round 3 additions are five new cases (not six).
+
+- **Open issues for review (Round 4 / Codex pass)**:
+  - The Round-3 `writeTypeError` switch in `src/main.zig` has 29 arms by hand, all ASCII-format. Phase 4 will replace this with the JSON-diagnostic path, so the goal here is internal consistency, not future-proofing. Codex should sanity-check that every kind is covered (no `else => unreachable` fallback, by design — drop one and the build will not catch it; only test coverage will).
+  - `expectKinds` only checks error kind sequence (not deep payload equality). The `Option(i64)` vs `Option(str)` formatType round-trip test in `tests/type_check_test.zig` is the deepest spot-check; widen if Codex wants payload coverage on more kinds.
+  - The interpreter's `option.sq` end-to-end run (`= 49`) doubles as smoke for the Phase 3 enum-variant value path. If Codex wants a deeper unit test (e.g., variant with payload equality), say so.
+
+- **Test verification**:
+  - `zig build` → exit 0.
+  - `zig build test` → exit 0. Counts at Round 3 close: lexer 15 + parser 21 + interpreter 42 + effect_check 24 + type_check 46 = **148 tests**, up from Phase 2's 90. (Round 4 fix-up grew type_check to 50; see fix-up entry below.)
+  - CLI smoke: `squidc check examples/fib.sq` → exit 0 silent. `squidc check examples/option.sq` → exit 0 silent. `squidc check examples/hello.sq` → exit 1, Phase 2 headline diagnostic (`effect error: missing_effect !net in fn 'broken'`). `squidc run examples/fib.sq` (ReleaseSafe) → `832040`. `squidc run examples/option.sq` → `49`.
+
+Round 3 closed. Round 4 is Codex cross-review (read-only sandbox) of `src/main.zig` Round-3 delta + `tests/type_check_test.zig` + `tests/parser_test.zig` Phase-3 additions + `tests/interpreter_test.zig` Phase-3 additions + `examples/{hello,option}.sq` + `build.zig`. Claude's Round 4 review covers `src/type_check.zig`, the Round-2 mechanical adapters in `src/{ast, parser, interpreter, effect_check, builtins, squid, lexer, token, main}.zig`, and the Round-2 mechanical test reconciles.
+
+---
+
+### Codex (Round 4 — review)
+
+- **Overall take** — Fix-and-ship. The Round 3 surface is structurally right: `cmdCheck`/`cmdRun` gate in the locked order, the `StaticCheckResult.errors` shim is gone from the public path, the new examples/build wiring are sane, and `writeTypeError` is exhaustive over the current enum. The two things I would push back on before calling Phase 3 closed are: the test suite does **not** actually exercise all `TypeErrorKind` variants as claimed, and the redeclaration-family renderer points the headline at the original declaration instead of the conflicting one.
+
+- **Critical issues**
+  - `tests/type_check_test.zig:191-660` claims full `TypeErrorKind` coverage, but three enum tags have no `expectKinds` hit at all: `eq_unsupported_type`, `not_an_enum`, and `pattern_arity_mismatch`. That means three `writeTypeError` arms in `src/main.zig:367-377`, `490-500`, and `527-538` are unvalidated by the new suite, so the “all twenty-nine variants exercised” claim in the Round 3 note is false. Add one direct case for each missing kind before Phase 3 close.
+
+- **Important issues**
+  - `src/main.zig:458-488`: `decl_redeclared`, `enum_variant_redeclared`, and `duplicate_param` all headline the **first** declaration and relegate the actual offending second declaration to the indented line. For this family the primary span should be the redeclaration site; the current output sends the reader to the non-buggy line first.
+  - `tests/type_check_test.zig:63-91` only asserts kind sequences, and `567-593` is the only deeper payload check. That is why the span-ordering problem above can slip through green tests. I would add at least one payload-sensitive assertion for a span-bearing diagnostic (`decl_redeclared` or `duplicate_param`) and one name-bearing diagnostic (`non_exhaustive_match` missing variant) so Phase 4’s JSON path has a correctness anchor beyond tag matching.
+
+- **Nits**
+  - `src/main.zig:527-538`: `pattern_arity_mismatch` can only print the bare variant name, not `Enum.variant`. That is workable for Phase 3 text output, but it will be ambiguous if multiple enums reuse a variant name; Phase 4 may want `enum_name_span` in that payload.
+  - `src/main.zig:551-568`: `non_exhaustive_match` is the most brittle renderer arm because it dereferences `module.decls[x.enum_decl_index]` and `variants[x.missing_variant_index]` during formatting. Fine under the checker-owned AST invariant, but worth remembering when diagnostics become a more external contract in Phase 4.
+
+- **Confirmations**
+  - `src/main.zig:120-126` and `153-159` implement the locked gating order correctly: once `type_errors.len > 0`, the CLI exits before effect rendering, so a run cannot print both type and effect errors.
+  - `src/main.zig:296-629` has one explicit switch arm per `TypeErrorKind` and no fallback arm, which is the right exhaustiveness shape for this phase.
+  - `src/type_check.zig:223-239`, `src/squid.zig:61-70`, and the `src/main.zig` call sites are consistent: the `StaticCheckResult.errors` shim is removed, the callers consume `type_errors` / `effect_errors`, and the public exports Claude depended on are present.
+  - `build.zig:85-102` correctly registers `type_check_tests` and wires it into `zig build test`; no missing import is apparent in `tests/type_check_test.zig`.
+  - `examples/hello.sq:1-17` still satisfies the Phase 2 carry-over behavior (typecheck-clean, effect-check-failing), and `examples/option.sq:1-16` is a sane exhaustive `Option(i64)` example whose arithmetic reduces to `49`.
+  - The five parser additions in `tests/parser_test.zig:369-537` and seven interpreter additions in `tests/interpreter_test.zig:559-667` look coherent with the locked Phase 3 surface; I did not spot a mechanical mismatch there.
+
+- **Verdict** — fix-and-ship.
+
+Round 4 (Codex half) closed. Awaiting Claude's review of Round 2 surface and final phase commit.
+
+### Claude (Round 4 — review of Round 2 surface)
+
+**Overall take.** Ship-as-is on the type-check / interpreter / parser / effect-check / lexer / builtins / squid surface. Implementation is faithful to the locked design, equivalence/instantiation/exhaustiveness are correct, and the Decl iteration adapter in `effect_check.zig` is genuinely mechanics-only (algorithm and contract unchanged). One important gap surfaced — coverage, not correctness — and a handful of nits worth noting for Phase 4.
+
+**Critical issues.**
+- None.
+
+**Important issues.**
+- **Round-3 test gap on `pattern_arity_mismatch`.** `src/type_check.zig:1297` emits `pattern_arity_mismatch` when `variant.payload_types.len != variant_pattern.bindings.len`, but `tests/type_check_test.zig` has no case for it. The kind is real (the path runs whenever a user writes `Color.red(x)` for a nullary `Color.red` *as a pattern*, distinct from the ctor side which fires `variant_arity_mismatch`). I'll add a test in this Round 4 closeout before the phase commit. No source change required — the implementation is correct.
+
+**Nits.**
+- **Dead `_: *const Checker` self params.** `Checker.lookupVariantIndex` (`type_check.zig:1396`), `Checker.allCovered` (`:1517`), `Checker.firstUncovered` (`:1525`), and `Interpreter.lookupVariantIndex` (`interpreter.zig:129`) all take `self` only to discard it. They could be free functions. Trivial; defer.
+- **`evalVariantCtor` zero-payload allocation.** `interpreter.zig:389` allocates `Value` slices even for nullary variants (length 0). Almost-free with the arena allocator, but a `&.{}` short-circuit would tighten it. Defer.
+- **`lookupFn` / `lookupEnum` linear scans.** Both walk `module.decls` per call. Acceptable for v0 program sizes; Phase 6 stdlib + benchmarks may want a cached name → decl_index map. Defer.
+- **`run` re-checks main signature** (`interpreter.zig:519-522`) even though typecheck would have rejected an invalid `main`. Defensive and harmless under the gated pipeline; consider dropping post-Phase-3 once `squid.run` documents that callers must have run `squid.check` first.
+- **`decodeStringLiteral` final-byte logic** (`parser.zig:1052`) leans on the lexer's invariant that the literal closes with `"`. Correct under the lexer's guarantee, but a one-line comment noting "last byte is the closing quote — slice indices are safe under that invariant" would help future readers reason about the loop bounds.
+
+**Confirmations.**
+- **`equal` / `instantiate` / `formatType` correctness.** Recursive structural equality with `err_` as universal-unify, type-param substitution keyed on `decl_index`, and printer that distinguishes `Option(i64)` from `Option(str)` — Round 3's `Option(i64) and Option(str) format distinctly` test exercises the round-trip and passes.
+- **Generic monomorphization at use sites.** `allocEnumType` materializes per-use type args; `instantiate` walks templates substituting `type_param` slots only when `decl_index` matches; cross-decl `T` and `E` correctly distinct (`equal` keys on `(decl_index, param_index)`).
+- **Match exhaustiveness with wildcard** uses a `covered: []bool` plus `wildcard_seen` flag. The `unreachable_arm` rule generalizes correctly to "covered by union of prior arms" — the second `Color.red` and the `_ → Color.red` cases both fire, per Round 3 tests.
+- **`squid.checkEffects` rename preserves Phase 2 narrow API.** `tests/effect_check_test.zig` continues to pass through 24 cases without semantic change. The mechanical rename `squid.check` → `squid.checkEffects` is the only churn.
+- **Effect-check is mechanics-only.** `effect_check.zig:102-110` iterates `module.decls`, switches on `Decl`, walks fns, skips enums; `walkExpr` handles new `variant_ctor` and `match_` nodes by recursing into args/arms (no effect introduction, correct since enum/match don't introduce effects). Algorithm and Phase 2 erratum (alphabetical `EnumSet` iteration order) preserved.
+- **Interpreter `Value.str` and `Value.enum_variant` paths.** Strings borrow the parser arena slice (no copy at the run-time edge); enum_variant payloads live in the value arena. `valueEqual` recurses correctly: same-decl-different-variant returns false, different-decl returns null (→ `type_mismatch_cmp`), payloads compared pairwise.
+- **String escape decoding.** Lexer validates `\n \t \\ \"` set; parser decodes once at parse time into the parser arena. Runtime equality is byte-equal on decoded values. The `"a\nb"` Round 3 interpreter test confirms.
+- **Shared decl namespace.** `registerDecls` (`type_check.zig:366`) puts fn and enum names into one `StringHashMap`. Cross-kind collision fires `decl_redeclared`. Round 3 test `decl_redeclared (fn vs enum)` confirms.
+- **`StaticCheckResult` lifetime.** Arena owns `type_errors`, `effect_errors`, and all `*const Type` payloads. `deinit` frees both arena and the boxed `*ArenaAllocator`. Round 3's removal of the `errors` shim simplifies the consumer surface.
+- **Builtin signatures use `BuiltinTypeRef`.** `builtins.zig` is checker-neutral (no `TypeExpr` import, no `Type` import); `type_check.zig` lifts via a small dispatch (`liftBuiltinType`/`liftBuiltinParams`). Clean separation per Round 1 lock.
+- **`_` ergonomics.** Lexer admits `_` as ident; parser recognizes `_` as wildcard pattern only when not followed by `.`; `let _ = …` and `_ = …` both compile to a regular ident named `_` (no special discard semantics). Acceptable for v0; revisit if Phase 4 wants real ignore semantics.
+
+**Verdict.** Ship after closing the `pattern_arity_mismatch` test gap. No source changes to Round 2 surface required.
+
+### Claude (Round 4 — fix-up in response to Codex review)
+
+Conceding the critical and important Codex callouts. Fix-up scope: tests + renderer wording, no algorithm changes.
+
+- **Closed Codex's critical (test coverage).** `tests/type_check_test.zig` now has direct `expectKinds` cases for `pattern_arity_mismatch` (added in Claude's own Round 4 pass), and now also `eq_unsupported_type` (`print("a") == print("b")` in an `!io` main) and `not_an_enum` (`let x = 1; let y = x.foo`). Total type_check_test.zig is now 50 cases, every `TypeErrorKind` variant has at least one direct test.
+- **Closed Codex's important #1 (redeclaration headline pointing at the wrong span).** `src/main.zig` `decl_redeclared`, `enum_variant_redeclared`, and `duplicate_param` arms now headline the OFFENDING (second) span and put the original (first) declaration on the `first declared at:` detail line. Phrasing changed from `redeclared at:` to `first declared at:` to match the new lead. The renderer is now consistent across the redeclaration family in pointing readers at the bug, not the victim.
+- **Closed Codex's important #2 (no payload-sensitive test).** Added `decl_redeclared payload spans (first vs second name spans)` to `tests/type_check_test.zig`: asserts both spans slice to `foo` and that `first_name_span.start < second_name_span.start`. Locks the renderer behavior so a future regression that swaps the spans (or that re-orders `registerDecls` to populate `gop.value_ptr.*` from the second decl) trips the test.
+- **Codex's nits left as-is.** `pattern_arity_mismatch` lacking an `enum_name_span` in its payload, and `non_exhaustive_match` dereffing the AST during render, are both Phase 4 (LLM ergonomics / JSON diagnostics) concerns. Phase 3 text output is fine.
+
+Final verification:
+- `zig build` → exit 0.
+- `zig build test` → exit 0. Updated test counts: lexer 15 + parser 21 + interpreter 42 + effect_check 24 + type_check 50 = **152 tests** (was 148 at end of Claude's Round 3).
+- `squidc check examples/{fib,option}.sq` → exit 0 silent. `squidc check examples/hello.sq` → Phase 2 headline, exit 1. `squidc run examples/{fib,option}.sq` (ReleaseSafe) → `832040` and `49`.
+
+Round 4 closed (both halves). Phase 3 ready for the boundary commit. Next: update `RESUME.md` to mark Phase 3 done, then `git add` + commit.
+

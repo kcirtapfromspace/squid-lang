@@ -20,8 +20,8 @@ test "single keywords and idents" {
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .kw_fn,    .kw_let, .kw_return, .kw_if, .kw_else, .kw_while,
-        .kw_true,  .kw_false, .ident,   .ident, .ident,   .eof,
+        .kw_fn,   .kw_let,   .kw_return, .kw_if, .kw_else, .kw_while,
+        .kw_true, .kw_false, .ident,     .ident, .ident,   .eof,
     };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
@@ -168,16 +168,16 @@ test "tokenizes the SQUID.md fetch example end-to-end" {
 
     const expected = [_]squid.TokenKind{
         // fn fetch(url: str) !net -> bytes {
-        .kw_fn,    .ident,   .lparen,  .ident,   .colon,   .ident,   .rparen,
-        .bang,     .ident,   .arrow,   .ident,   .lbrace,  .newline,
+        .kw_fn,  .ident,   .lparen,    .ident, .colon,  .ident,   .rparen,
+        .bang,   .ident,   .arrow,     .ident, .lbrace, .newline,
         // let resp = http.get(url)
-        .kw_let,   .ident,   .eq,      .ident,   .dot,     .ident,
-        .lparen,   .ident,   .rparen,  .newline,
+        .kw_let,
+        .ident,  .eq,      .ident,     .dot,   .ident,  .lparen,  .ident,
+        .rparen, .newline,
         // return resp.body
-        .kw_return, .ident,  .dot,     .ident,   .newline,
+        .kw_return, .ident, .dot,    .ident,   .newline,
         // } (no trailing newline — Zig multiline strings end at the last \\ line)
-        .rbrace,
-        .eof,
+        .rbrace, .eof,
     };
 
     try testing.expectEqual(expected.len, r.tokens.len);

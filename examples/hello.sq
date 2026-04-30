@@ -1,6 +1,5 @@
-fn fetch(url: str) !net -> bytes {
-    let resp = get(url)
-    return resp.body
+fn fetch(url: str) !net -> str {
+    return get(url)
 }
 
 fn pure_add(a: i64, b: i64) -> i64 {
@@ -11,4 +10,8 @@ fn pure_add(a: i64, b: i64) -> i64 {
 fn broken(a: i64) -> i64 {
     let _ = get("https://example.com")
     return a
+}
+
+fn main() -> i64 {
+    return pure_add(1, 2)
 }
