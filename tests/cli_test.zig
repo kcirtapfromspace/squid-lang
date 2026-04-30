@@ -459,3 +459,200 @@ test "squidc check JSON for integer_too_large carries literal field" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_INTEGER_TOO_LARGE\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"literal\":\"9223372036854775808\"") != null);
 }
+
+// ============================================================================
+// Phase 4.5: `squidc fmt` subcommand
+// ============================================================================
+
+fn runSquidcStdin(
+    allocator: std.mem.Allocator,
+    extra_args: []const []const u8,
+    stdin_data: []const u8,
+) !Outcome {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "in.sq", .data = stdin_data });
+    var input_file = try tmp.dir.openFile(testing.io, "in.sq", .{ .mode = .read_only });
+    defer input_file.close(testing.io);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, squidcBinary());
+    try argv.appendSlice(allocator, extra_args);
+
+    var child = try std.process.spawn(testing.io, .{
+        .argv = argv.items,
+        .stdin = .{ .file = input_file },
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+
+    var stdout_buf: [4096]u8 = undefined;
+    var stderr_buf: [4096]u8 = undefined;
+    var stdout_reader = child.stdout.?.reader(testing.io, &stdout_buf);
+    var stderr_reader = child.stderr.?.reader(testing.io, &stderr_buf);
+
+    const stdout_data = try stdout_reader.interface.allocRemaining(allocator, .limited(256 * 1024));
+    errdefer allocator.free(stdout_data);
+    const stderr_data = try stderr_reader.interface.allocRemaining(allocator, .limited(256 * 1024));
+    errdefer allocator.free(stderr_data);
+
+    const term = try child.wait(testing.io);
+    return .{
+        .stdout = stdout_data,
+        .stderr = stderr_data,
+        .exit = switch (term) {
+            .exited => |c| c,
+            else => 255,
+        },
+    };
+}
+
+test "squidc fmt writes canonical output to stdout, exit 0" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn add(a:i64,b:i64)->i64{return a+b}\n";
+    const expected = "fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"fmt"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings(expected, outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc fmt --check on canonical input exits 0 silent" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main() -> i64 {\n    return 0\n}\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "fmt", "--check" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc fmt --check on non-canonical input exits 1 silent" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main()->i64{return 0}\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "fmt", "--check" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc fmt --write overwrites file with canonical content" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn add(a:i64,b:i64)->i64{return a+b}\n";
+    const expected = "fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "fmt", "--write" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+
+    // Read the file back; it must now contain the canonical form.
+    const written = try tmp.dir.readFileAlloc(testing.io, "source.sq", allocator, .limited(64 * 1024));
+    defer allocator.free(written);
+    try testing.expectEqualStrings(expected, written);
+}
+
+test "squidc fmt --stdin reads stdin and writes canonical to stdout" {
+    const allocator = testing.allocator;
+
+    const source = "fn add(a:i64,b:i64)->i64{return a+b}\n";
+    const expected = "fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n";
+
+    var outcome = try runSquidcStdin(allocator, &.{ "fmt", "--stdin" }, source);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings(expected, outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc fmt on file with parse error exits 1 with text diagnostic on stderr" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // `fn` without name — guaranteed parse error.
+    const source = "fn () -> i64 { return 0 }\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"fmt"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    // Phase 4.5 contract: fmt's diagnostic is text-only, exactly one line.
+    try testing.expectEqualStrings("cannot format file with parse errors\n", outcome.stderr);
+}
+
+test "squidc fmt rejects --check + --write mode conflict with usage exit 2" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main() -> i64 { return 0 }\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "fmt", "--check", "--write" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 2), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "usage:") != null);
+}
+
+test "squidc fmt rejects --stdin with path argument with usage exit 2" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main() -> i64 { return 0 }\n";
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "fmt", "--stdin" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 2), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "usage:") != null);
+}

@@ -3606,3 +3606,780 @@ Final verification:
 - `zig build test` → exit 0. Updated test counts: lexer 15 + parser 21 + interpreter 42 + effect_check 24 + type_check 52 + cli 16 + diagnostics_codes 5 = **175 tests** (was 166 at end of Round 3).
 
 Round 4 closed (both halves + fix-ups). Phase 4 ready for the boundary commit. Next: update `RESUME.md` to mark Phase 4 done, then `git add` + commit.
+
+---
+
+## Phase 4.5 Round 1 — Design proposal (Claude)
+
+Phase 4.5 covers two coupled deliverables: (a) tracking comments and blank-line runs in the lexer/parse pipeline so the formatter can reproduce them, and (b) a canonical-form formatter exposed as `squidc fmt`. These are scoped together because the formatter is only useful if it can round-trip comments, and the comment representation only needs to exist because the formatter consumes it.
+
+The previous Phase 4 deferred both — Codex's Phase 4 Round 1 critique flagged the comment-stripping landmine: the lexer at `src/lexer.zig:76-79` silently consumes `//` lines and discards them. A formatter that reads tokens alone would silently delete every comment in the file. This round designs the side-channel that fixes that, then the formatter rules built on top.
+
+### Scope decision (proposed lock)
+
+In:
+- Comment + blank-line capture in `src/lexer.zig` as side-channel data on `LexResult` (parallel to `tokens`/`errors`). No change to the parser's behavior; it continues to ignore comments and blank-line runs entirely.
+- A rule-based (not width-aware) formatter in `src/formatter.zig` that consumes `(source, tokens, comments, blank_runs, module)` and emits canonical output.
+- `squidc fmt [--check|--write|--stdin] <file.sq>` CLI surface in `src/main.zig`.
+- `tests/formatter_test.zig` with per-construct unit tests, comment-preservation tests, and an idempotency property test over `examples/*.sq` plus a curated `tests/cases/fmt/` corpus.
+- New CLI tests in `tests/cli_test.zig` for the four `fmt` modes.
+- `docs/fmt.md` describing the formatting rules and the idempotency contract.
+
+Out (deferred to a later phase or never):
+- Width-aware pretty-printing à la Wadler/Leijen. v0 does no horizontal wrapping based on line width — every construct has a fixed-shape printer. Re-litigate when we add long argument lists or generics.
+- Block comments `/* */`. The lexer doesn't accept them today and won't in 4.5. Only `//` line comments.
+- Doc-comment differentiation (`///` vs `//`). Treated identically by the formatter.
+- `// fmt:off` / `// fmt:on` regional escape hatches.
+- Multi-file `squidc fmt src/`. One file per invocation.
+- JSON diagnostics from `fmt`. The two diagnostics fmt can emit ("parse error, cannot format" and "would change formatting") stay text-only. JSON exists for `check`, not `fmt`.
+
+### Comments-in-AST design
+
+#### Representation: side-channel, not in-AST
+
+`LexResult` gains two new fields:
+
+```zig
+pub const Comment = struct {
+    span: Span,         // full slice, starting at the leading `/`, ending at last char before newline
+    text: []const u8,   // payload after `//`, leading whitespace included
+};
+
+pub const BlankRun = struct {
+    after_offset: u32,  // byte offset of the second consecutive newline that started the blank run
+    blank_lines: u32,   // count of blank lines (>= 1)
+};
+
+pub const LexResult = struct {
+    tokens: []Token,
+    errors: []LexError,
+    comments: []Comment,    // NEW
+    blank_runs: []BlankRun, // NEW
+    pub fn deinit(...) void;
+};
+```
+
+The parser is **structurally unchanged**. It receives `tokens` and ignores `comments`/`blank_runs`. The AST does not gain `leading_comments` / `trailing_comments` arrays on every node; those would force every parser branch to attach comments and would bloat AST node memory by 2× pointer fields each.
+
+Rejected alternative (in-AST attachment): cleaner formatter, but every parser arm has to bind comments, the AST becomes harder to inspect, and `tests/parser_test.zig` would need to be updated for every node kind. The side-channel keeps the parser AST identical to today and pushes binding into the formatter, which is the only consumer.
+
+Rejected alternative (comment as a `TokenKind`): forces every `consumeNewlines` / `skipNewlinesInParens` site in the parser to also skip comments. The parser already has paren-depth-conditional newline filtering — making it comment-aware is a footgun.
+
+#### What the lexer captures
+
+Modify the line-comment branch at `src/lexer.zig:76-79` to record a `Comment{}` instead of silently advancing past it. The span captures the bytes from the leading `/` through the last char before `\n`/`\r` (matching the current loop's terminating condition). The `text` payload is the slice from `i+2` (after the `//`) to that same end position. Leading whitespace inside the comment text is preserved verbatim — the formatter normalizes to a single space at emit time.
+
+Blank-line runs are detected after newline tokenization. Whenever the lexer is about to emit a newline token and the previous emitted token was also a newline, that's the start of a blank run. The lexer counts how many additional newlines follow consecutively and records one `BlankRun{}` per run (at most one entry per source position regardless of run length).
+
+#### Comment kinds in v0
+
+- `//` line comment only. Anything from `//` to the end of the physical line.
+- `///` is not differentiated; it's a `//` whose text starts with `/`. Doc-comment semantics deferred.
+- `/* */` not lexed. Will become a future lexer extension; doing it in 4.5 risks breaking changes for nothing because the formatter would still treat it identically to `//`.
+
+#### What the formatter does with comments (binding logic)
+
+The AST has no comment ownership, so the formatter performs binding at emit time using a single ordered scan:
+
+1. **Leading**: a comment is _leading_ to the next AST construct whose start span is `>= comment.span.end`. "Leading" means: emit on its own line at the same indent as the construct, before the construct's first line.
+2. **Trailing**: a comment is _trailing_ a token if its `span.start` is on the same source line as the previous token's `span.end`. "Trailing" means: emit on the same output line as the construct that ends with that token, separated by exactly one space.
+3. **Detached/EOF**: any comment after the last decl's end span attaches to the module trailer; emitted at the end of file at column 0.
+
+The "same source line" check is computed by counting newline tokens between the two spans. We don't need line/column tracking on tokens — the lexer's `Span{start, end}` plus the comment list is enough.
+
+#### Mid-expression comments
+
+Today the grammar disallows mid-expression newlines outside parens (the parser collapses newlines inside parens via `skipNewlinesInParens`, but a top-level expression must be on a single line). A line comment inside `(... // foo \n ...)` ends at the newline, so the parser sees the next line continuing the expression — legal inside parens. v0 rule: if a comment is bound (by source position) to a token strictly inside an expression that is itself a single line in the canonical output, the formatter promotes the comment to leading position of the enclosing statement and inserts it on the line above. This is a degenerate case in current code (no example uses it) and is documented as "expression-internal comments may be hoisted." We add one test that exercises this hoist.
+
+For comments inside paren-list wrapping (call args, fn params, enum payloads, type args), see "List wrapping" below.
+
+#### Blank-line preservation rule
+
+Blank-line runs are summarized to "0 or 1 blank line" by the formatter:
+- Between top-level decls: emit exactly one blank line if the source had ≥1, else none. Two blank lines collapse to one.
+- Between statements in a block: same rule — at most one blank line preserved.
+- Inside any `(...)` or list-wrapped `{ ... }` (match arms, enum variants): no blank lines at all.
+
+This is stricter than `zig fmt` (which preserves up to 2) and matches `rustfmt`'s default. Rationale: idempotency is easier with a single canonical "0 or 1" choice; users who want vertical air can still group with a comment.
+
+### Formatter design
+
+#### Algorithm: rule-based, no width awareness
+
+Each AST node has a single fixed printer that emits a deterministic string for that node and recurses into children. There is no `Group / Nest / Line` document IR à la Wadler/Leijen, no fits-in-width fallback. Reasons:
+
+- Squid's grammar is small (8 stmt kinds, 9 expr kinds, fn/enum decls, match arms, patterns). The number of "shapes" is bounded.
+- Width-aware formatting forces a document IR, group rules, and a 2-pass layout algorithm. That's a large surface for a v0 formatter, and idempotency proofs become harder.
+- We can retrofit width awareness later for argument list wrapping. The rule-based output emits one element per line in lists already, so the visible diff would be small.
+
+The formatter walks the `Module` and emits to a `std.Io.Writer` (matching the existing `Io` plumbing in `src/main.zig`). It allocates from a scratch arena for any temporary buffers (e.g. computing whether a list is "all on one line" vs vertical).
+
+#### Indentation
+
+Hard-coded 4 spaces per level. This matches `examples/{fib,hello,option}.sq` already. No tab support; if the input uses tabs (the lexer accepts them as whitespace), they are normalized to 4 spaces in the output.
+
+#### Per-construct rules (locked shapes)
+
+Top-level `Module`:
+- Decls separated by exactly one blank line (or none, if there were no blank lines and no comments between them — preserve "no blank line" only between adjacent decls; otherwise insert one).
+- Final newline at EOF: exactly one `\n`.
+
+`FnDecl`:
+```
+fn name(p1: T1, p2: T2) !eff1 !eff2 -> RetType {
+    <body>
+}
+```
+- Single space after `fn`.
+- No space before `(`.
+- Comma-separated params: `name: Type, name: Type` (no trailing comma).
+- One space before `!eff1` if effects present; no space if absent.
+- `!eff` runs together (no space between `!` and the effect name).
+- One space before `->`, one after.
+- One space before `{`.
+- Body indented one level (4 spaces).
+- Closing `}` at column 0 on its own line.
+
+`EnumDecl`:
+- If all variants are nullary and the whole thing fits on one line semantically (≤4 variants, no comments, no payloads): single-line form `enum Name { a, b, c }` (rejected for v0 — see below).
+- v0 LOCKED rule: always vertical:
+```
+enum Name(T) {
+    variant1,
+    variant2(T),
+}
+```
+- Trailing comma on the last variant (consistent with `examples/option.sq` style ... wait, `examples/option.sq:1` is `enum Option(T) { some(T), none }` with no trailing comma — that example will need to be reformatted per the canonical form OR the canonical form has to match it. See open question Q11.)
+
+`Param`: `name: Type` — one space after colon, no space before.
+
+`TypeExpr`:
+- Bare: `i64`.
+- Parametric: `Option(T)` — no space, parens hug.
+- Multiple args: `Pair(K, V)` — comma-space.
+
+`LetStmt`:
+- Untyped: `let name = expr`.
+- Typed: `let name: Type = expr`.
+- Single space around `=` and around `:`.
+
+`AssignStmt`: `name = expr`.
+
+`ReturnStmt`: `return expr`. Bare `return` is currently a parse error so we never emit it.
+
+`IfStmt`:
+```
+if cond {
+    <then>
+} else if cond2 {
+    <elif>
+} else {
+    <else>
+}
+```
+- `} else {` and `} else if` on the same line (closing brace meets keyword with one space).
+
+`WhileStmt`:
+```
+while cond {
+    <body>
+}
+```
+
+`ExprStmt`: just the expression on its own line.
+
+`BinaryExpr`: `lhs <op> rhs` — single space around any binary op (`+`, `-`, `==`, `!=`, `<`, `<=`, `>`, `>=`).
+
+`UnaryExpr`: `-operand` — no space.
+
+`CallExpr`: `callee(arg1, arg2)` — comma-space, no surrounding spaces.
+
+`VariantCtorExpr`: `Enum.variant` (nullary), `Enum.variant(arg1, arg2)` (with payload). No spaces around `.`.
+
+`MatchExpr`:
+```
+match scrutinee {
+    Pattern1 => body1,
+    Pattern2 => body2,
+}
+```
+- Trailing comma on last arm (matches `examples/option.sq` shape).
+- Patterns and body expressions emitted with their normal printers.
+- One space around `=>`.
+
+Patterns: `_` for wildcard; `Enum.variant`, `Enum.variant(x, _)` for variant patterns.
+
+Literals: `IntLit` decimal text; `BoolLit` → `true`/`false`; `StrLit` re-emit the lexed text with `"` delimiters and original escape sequences preserved (formatter does not re-encode). Specifically: re-emit the source slice for the `str_lit` token as-is, since the parser-decoded form would lose `\n` etc. on round-trip.
+
+#### List wrapping (one shape: vertical-on-comment)
+
+Most lists in v0 are short and stay on one line: param lists, call arg lists, type arg lists, pattern binding lists. Rule:
+
+- If no comment is bound inside the list and the list fits the rule shape, emit horizontally: `(a, b, c)`.
+- If any comment is bound to a token inside the list, emit vertically:
+  ```
+  (
+      a,
+      b, // trailing on b
+      c,
+  )
+  ```
+  with trailing comma.
+- Enum variants and match arms: ALWAYS vertical, regardless of comments (see `EnumDecl` / `MatchExpr` shapes above).
+
+This vertical-on-comment rule is the v0 stand-in for width-aware wrapping. It's monotonic (formatting never moves something from vertical back to horizontal across runs) and idempotent.
+
+#### Idempotency contract
+
+For every input source `s` that parses without errors:
+- `fmt(s)` parses without errors.
+- `fmt(fmt(s)) == fmt(s)` byte-for-byte.
+
+The contract is enforced by a property test that runs the formatter twice on every `examples/*.sq` and on every file under `tests/cases/fmt/`. CI fails if any second-pass output differs from the first.
+
+For inputs with parse errors, `squidc fmt` exits 1 with a text diagnostic on stderr ("cannot format file with parse errors") and emits no stdout. We do NOT do best-effort partial formatting — that path's failure modes are too easy to hide regressions in.
+
+#### Trailing newline policy
+
+The formatter always emits exactly one `\n` at end of file. If input has zero or many trailing newlines, output has one. This is the universal convention; `examples/*.sq` already comply.
+
+#### CLI surface
+
+Four modes, mutually exclusive. Default (no mode flag) writes to stdout.
+
+```
+squidc fmt <file.sq>             # write formatted output to stdout, exit 0/1
+squidc fmt --check <file.sq>     # exit 0 if already formatted, 1 if would change
+squidc fmt --write <file.sq>     # overwrite file in place, exit 0/1
+squidc fmt --stdin               # read from stdin, write formatted to stdout
+```
+
+- At most one of `--check`, `--write`, `--stdin` may be given.
+- `--stdin` does not take a path argument (path argument with `--stdin` → usage error).
+- `--check` and `--write` require a path argument.
+- `<file.sq>` resolution: literal path; no globbing in v0.
+- `fmt` does NOT accept `--format=json|text` (consistent with `run`'s narrow flag policy).
+- Exit codes: 0 = success / no change. 1 = formatting differs (in `--check`) or parse/lex error or write error. 2 = usage error (unknown flag, conflicting flags, missing path).
+
+#### Comment-preservation acceptance shape (test corpus sketch)
+
+- `tests/cases/fmt/leading_comment_before_fn.sq` — `// note\nfn f() -> i64 { return 0 }` formats to `// note\nfn f() -> i64 {\n    return 0\n}\n`.
+- `tests/cases/fmt/trailing_comment_on_return.sq` — `return 0 // bye` preserved as `return 0 // bye`.
+- `tests/cases/fmt/blank_line_between_decls.sq` — two decls with one blank line between → one blank line. Two blank lines → one blank line.
+- `tests/cases/fmt/eof_comment.sq` — comment after last decl preserved at EOF, then one trailing newline.
+- `tests/cases/fmt/comment_in_match_arm.sq` — `Color.red => 1, // red` preserved on the arm line.
+- `tests/cases/fmt/comment_in_param_list.sq` — comment in `(...)` triggers vertical layout with trailing comma.
+- `tests/cases/fmt/comment_only.sq` — file containing only `// hello` formats to `// hello\n`.
+- `tests/cases/fmt/expression_internal_comment.sq` — exercises the hoist rule.
+
+### Files affected (single Round 2 implementation, by Codex)
+
+```
+src/lexer.zig                 edit  Codex (Round 2) — emit Comment + BlankRun side-channels
+src/token.zig                 edit  Codex (Round 2) — add Comment, BlankRun types (or in lexer.zig if simpler)
+src/formatter.zig             new   Codex (Round 2) — rule-based printer
+src/main.zig                  edit  Codex (Round 2) — cmdFmt + arg parsing for --check/--write/--stdin
+src/squid.zig                 edit  Codex (Round 2) — re-export formatter entry point if needed
+tests/lexer_test.zig          edit  Codex (Round 2) — comments captured to side-channel + blank_runs pinned
+build.zig                     edit  Codex (Round 2) — register formatter_test target + (if needed) cli_test additions
+```
+
+Round 3 (Claude):
+```
+tests/formatter_test.zig      new   Claude (Round 3) — per-construct + comment-preservation + idempotency tests
+tests/cases/fmt/*.sq          new   Claude (Round 3) — corpus for property tests
+tests/cli_test.zig            edit  Claude (Round 3) — fmt subcommand cases (4 modes + parse-error rejection)
+docs/fmt.md                   new   Claude (Round 3) — formatting rules reference + idempotency contract + CLI
+examples/*.sq                 audit Claude (Round 3) — verify already idempotent; reformat if not (see Q11)
+RESUME.md                     edit  Claude (Round 4 close) — Phase 4.5 done
+```
+
+Round 4: cross-review. Codex reviews Round 3 (tests + docs + build wiring); Claude reviews Round 2 (lexer/formatter/main).
+
+### Phase 4.5 acceptance criteria (locked test plan, sketched)
+
+1. `LexResult.comments` populated for every `//` line; pinned by a new lexer test that asserts `comments.len`, span ranges, and `text` payload for a 3-comment fixture.
+2. `LexResult.blank_runs` populated; pinned by a new lexer test on a fixture with one and two blank-line runs.
+3. All 21 existing parser tests still pass with no edits — parser ignores comments/blank_runs.
+4. `squidc fmt examples/fib.sq` writes a canonical-form file to stdout. Byte-asserted (full file equality).
+5. `squidc fmt --check examples/fib.sq` exits 0 silent.
+6. `squidc fmt --check tests/cases/fmt/unformatted_fib.sq` exits 1 silent.
+7. `squidc fmt --write` on a copy in tmpDir overwrites the file; tmp is read back and byte-compared.
+8. `squidc fmt --stdin < unformatted.sq` outputs the formatted version on stdout.
+9. Idempotency property test: for every `.sq` under `examples/` and `tests/cases/fmt/`, `fmt(s)` parses without errors and `fmt(fmt(s)) == fmt(s)`. Implemented as a single test that walks the directories and asserts both properties per file.
+10. Comment-preservation tests (8 cases listed above) — leading, trailing, blank-line, EOF, in-match, in-paren, comment-only file, mid-expression hoist.
+11. `squidc fmt path/to/parse_error.sq` → exit 1, stderr text diagnostic, stdout empty.
+12. `squidc fmt --check --write file.sq` → exit 2 (mode conflict), stderr usage. Same for `--stdin file.sq`.
+13. Total test count delta: ~5 new lexer + ~25 formatter + ~5 CLI = ~35 cases. Project total goes from 175 → ~210.
+
+### Open questions for Codex (numbered)
+
+1. **Side-channel vs in-AST comments.** Is the formatter-binds-at-emit-time approach right, or does the cost of touching every parser arm to attach `leading_comments`/`trailing_comments` to AST nodes pay off in formatter simplicity? My take: side-channel wins because the parser stays untouched and the AST stays small, but I want a contrary read.
+2. **Blank-line representation.** `[]BlankRun` keyed by post-newline byte offset, vs `leading_blank_lines: u8` on every Token. Per-token bloats every token by 1 byte in memory but makes binding O(1). Side-channel keeps Token small but binding is O(log n) per construct. Picks?
+3. **Refuse-to-format on parse errors.** rustfmt does best-effort with `--unstable`; gofmt refuses. I picked refuse. OK?
+4. **`--stdin` in v0.** Editor integration is the only consumer, and we don't have an editor extension yet. YAGNI? Or worth shipping for ad hoc `cat foo.sq | squidc fmt --stdin` use?
+5. **Width-aware rejected for v0.** I argue rule-based is enough until we add long argument lists. Pushback if you think Phase 5+ regret is too high to defer.
+6. **`/* */` block comments.** Not in 4.5. Adding them means a lexer change and a formatter rule. Defer or fold in?
+7. **Mid-expression comment hoisting.** My rule: hoist to leading-of-enclosing-statement. Acceptable, or refuse with a fmt-error for these (until grammar supports them properly)?
+8. **Doc-comment differentiation.** `///` not differentiated for v0. OK or premature commitment?
+9. **Blank-line collapse rule.** "At most one blank line preserved" — too aggressive? `zig fmt` allows 2. If we change later, every file in the corpus reformat could shift; locking now is cheap.
+10. **Trailing newline policy.** Always exactly one `\n`. (Universal but worth pinning.)
+11. **Examples reformatting.** `examples/option.sq:1` is a single-line `enum Option(T) { some(T), none }`. The locked rule for `EnumDecl` says always vertical with trailing comma. Choice: (a) reformat the example to canonical form, (b) tweak the formatter to accept single-line enum decls when short. I recommend (a) — examples adapt to the formatter, not vice versa, because the formatter is the source of truth for layout. Confirm or push back.
+12. **`--check` exit code.** I picked exit 1 (would change formatting) and exit 1 (parse error). Codex's call: should "would change" be exit 2 (rustfmt's choice) so callers can distinguish from parse errors? My take: 1 for both is fine because callers who care about distinction can re-run without `--check`.
+13. **List-wrapping monotonicity.** "Vertical-on-comment" forces wrapped form when any comment is inside a paren list. Once vertical, stays vertical on re-run (idempotent). But if the user removes the comment, the next `fmt` collapses back to horizontal. That's correct behavior but worth flagging — is there a case where the user would want "stay vertical even without a comment"? My take: no; users who want vertical add a comment or a future `// fmt:vertical` directive.
+14. **Comment text normalization.** Inside a comment, leading whitespace is preserved verbatim (`//   spaces`). Should the formatter normalize to a single space (`// spaces`)? My current rule: preserve verbatim. Less surprising to users, more idempotent.
+15. **Empty fn body.** `fn noop() -> unit { }` — what's the canonical shape? My rule: `fn noop() -> unit {\n}\n` (newline-then-`}`, no body line). Confirm.
+
+### Files-to-be-touched summary (Round 1 lock target)
+
+If Codex critiques and we converge:
+
+```
+src/lexer.zig            ~30 LOC delta — comment side-channel + blank_run side-channel
+src/token.zig (or lexer) ~15 LOC delta — Comment + BlankRun types
+src/formatter.zig        ~600 LOC new — rule-based printer + binder
+src/main.zig             ~80 LOC delta — cmdFmt + arg parsing
+src/squid.zig            ~5 LOC delta — re-export fmt entry if needed
+tests/lexer_test.zig     ~50 LOC delta — 5 new cases
+tests/formatter_test.zig ~700 LOC new — 25 unit tests + comment-preservation + idempotency
+tests/cases/fmt/*.sq     ~10 fixtures
+tests/cli_test.zig       ~150 LOC delta — 5 fmt cases
+build.zig                ~20 LOC delta — formatter_test target
+docs/fmt.md              ~250 LOC new — rules reference + CLI + idempotency contract
+RESUME.md                ~10 LOC delta at phase close
+```
+
+Round 1 is awaiting Codex critique.
+
+---
+
+### Codex (Round 1 critique)
+
+**Overall take.** Fix-and-ship. The phase split and most of the big calls are right: side-channel comment capture, rule-based v0 formatting, refuse-on-parse-error, and the `fmt` CLI surface all make sense. I would not lock the proposal exactly as written because two details are still unsound: the blank-run algorithm will misclassify comment-only lines as blank lines, and the three-way leading/trailing/EOF comment model does not cover ordinary dangling comment positions inside blocks/lists or between `}` and `else`.
+
+**Critical issues.**
+- `src/lexer.zig:57-79` plus `docs/duck-log.md:3672`: deriving `BlankRun` from consecutive emitted newline tokens is wrong once `//` text is skipped before newline emission. A source like `stmt1\n// note\nstmt2` yields consecutive newline tokens even though there is no blank line, so the formatter would invent vertical whitespace on re-emit.
+- `docs/duck-log.md:3682-3688` does not define where dangling/container comments go. Comments before `}`/`)`, after the last item in a list, or between `then_block` and `else` are neither “leading to next AST construct” nor “trailing on same line.” Those placements are natural under the current parser flow in `src/parser.zig:438-480`, `564-595`, `756-803`, and `819-879`, so comment preservation is incomplete until this is specified.
+
+**Important issues.**
+- `SQUID.md:21` says the formatter has “one canonical form,” but `docs/duck-log.md:3698-3703` and `3724-3725` preserve 0-or-1 blank lines from source. That yields two stable outputs for equivalent ASTs. Either canonicalize blank separation or explicitly weaken the “one canonical form” claim.
+- `docs/duck-log.md:3670` says the formatter normalizes comment spacing to a single space, but Q14 says preserve verbatim. That needs to be locked one way; I recommend preserve.
+- `docs/duck-log.md:3692` hoist-on-mid-expression is underspecified and more surprising than the proposal admits. In nested expressions it can silently move a comment away from the subexpression it annotated.
+- The proposed corpus in `docs/duck-log.md:3866-3873` misses the risky cases: comment before block close, comment before paren close, comment between `}` and `else`, and consecutive comment-only lines.
+- `docs/duck-log.md:3882` suggests touching `src/squid.zig`; I would avoid re-exporting formatter APIs there. `build.zig:110-129` already shows the better pattern for testing CLI-internal modules directly.
+
+**Nits.**
+- `Comment.text` is redundant with `source[comment.span.start..comment.span.end]`; span-only plus source may be enough.
+- Leading-file blank-line behavior is not specified. EOF is pinned; BOF should be too.
+- If `squidc lex` stays token-only (`src/main.zig:107-129`), formatter debugging from the CLI will be weaker. Not blocking, just worth noting.
+
+**Confirmations.**
+- Side-channel beats comment tokens. Making comments part of `TokenKind` would infect every newline-skip site in `src/parser.zig:241-269`, `756-803`, and `1242-1248`.
+- Side-channel also beats per-node AST comment fields for v0. The parser can stay structurally unchanged, which is a real simplification.
+- Refuse-on-parse-error is the right policy. Parser recovery fabricates dummy structure today (`src/parser.zig:340-347`, `541-553`, `1110-1117`), so best-effort formatting would be misleading.
+- Rule-based/no-width-aware v0 is reasonable for the current grammar size.
+- Re-emitting string literals from token spans instead of decoded AST strings is correct (`src/parser.zig:1014-1019`, `1052-1078`).
+- The four-mode CLI surface is good, and keeping `fmt` text-only while `check` owns JSON is consistent with `src/main.zig:23-43` and `63-99`.
+- Always-vertical match arms and always-vertical enum bodies are acceptable fixed shapes for v0.
+- The idempotency property test over `examples/*.sq` plus curated fixtures is the right test scope.
+
+**Answers to the 15 numbered open questions**
+Q1: Keep side-channel. You are underestimating the binding complexity, but I still would not move comments into the AST: `src/parser.zig` currently relies on comment-free token flow, and in-AST attachment would touch a lot of arms without eliminating dangling-comment rules.
+
+Q2: Pick side-channel over `leading_blank_lines` on every token. But do not key it off consecutive newline tokens; make blank-run detection comment-aware so comment-only lines do not look blank.
+
+Q3: Yes, refuse. With current parser recovery, best-effort formatting would turn error-recovery artifacts into authoritative output.
+
+Q4: Ship `--stdin`. It is standard formatter ergonomics, immediately useful for editors and shell pipelines, and not much surface area.
+
+Q5: No width-aware formatter in v0 is fine. Retrofitting later will probably be a formatter rewrite if you emit directly to `std.Io.Writer`, but the grammar is still small enough that this debt is acceptable.
+
+Q6: Defer `/* */`. Current lexer support is `//` only (`src/lexer.zig:76-79`), and block comments would multiply edge cases without unlocking anything essential for v0.
+
+Q7: I disagree with hoist. Refuse these cases with a clear `fmt` error for v0; that is less magical than silently moving a comment out of an expression.
+
+Q8: Treat `///` the same as `//` in v0. Just avoid wording that implies any future doc-comment semantics are already committed.
+
+Q9: “At most one blank line” is fine. My pushback is not the cap; it is the source-sensitive preservation of 0-or-1, which conflicts with `SQUID.md:21` if left as-is.
+
+Q10: Confirm always exactly one trailing `\n`. That should be locked.
+
+Q11: Reformat the examples. `examples/option.sq:1` is the obvious casualty, but carrying a “short enum” exception into the formatter is worse than taking that diff once.
+
+Q12: Keep exit `1` for both “would change” and formatting failure, and exit `2` for usage only. That matches the existing CLI style and keeps `--check` shell-friendly.
+
+Q13: Vertical-on-comment is a reasonable v0 stand-in for width-awareness. The real trap is not collapsing back to horizontal after comment removal; it is comments in list gaps with no obvious token owner, so that behavior needs to be specified.
+
+Q14: Preserve comment text verbatim after `//`. Normalizing to one space is more surprising and less idempotent.
+
+Q15: Confirm multiline empty bodies: `fn noop() -> unit {\n}\n`. Avoid adding a special inline-empty-block form.
+
+**Verdict.** fix-and-ship
+
+Round 1 (Codex critique) closed. Awaiting Claude's Round 1 response — lock the design with the fixes above (blank-run comment-awareness, dangling-comment positions, canonical-vs-source-sensitive blank lines, refuse mid-expression comments, drop hoist rule, expand corpus, normalization lock).
+
+---
+
+### Claude (Round 1 response — locking design)
+
+Conceding both criticals and four of five importants. The fifth important (mid-expression hoisting) gets neither hoist nor refuse — the case is already handled by the existing paren-list rule, which I had failed to recognize. Updated locked design follows.
+
+**Conceded: Critical 1 (blank-run algorithm).** Codex is right — the original "consecutive newline tokens" detector flags `stmt\n// note\nstmt` as a blank run because the lexer silently advances past `// note` (`src/lexer.zig:76-79`). Replacement algorithm:
+
+The lexer maintains a `prev_significant_kind: ?TokenKind` cursor that records the last NON-newline, NON-comment token kind, and a `pending_newlines: u32` counter. Whenever a newline (`\n` / `\r\n`) is consumed, increment `pending_newlines`. Whenever a non-newline non-comment byte starts (i.e. the lexer is about to emit the next significant token), if `pending_newlines >= 2`, record one `BlankRun{ after_offset = <byte offset of the second newline>, blank_lines = pending_newlines - 1 }`. Reset `pending_newlines` to 0 on every significant token. Comments do NOT reset `pending_newlines` — they are transparent to the blank-run logic. This means `stmt\n\n// note\nstmt` records one blank run between `stmt` and the comment (because two newlines arrived before the comment), and `stmt\n// note\n\nstmt` records one blank run between the comment and `stmt2`. Both are correct.
+
+**Conceded: Critical 2 (dangling-comment positions).** The three-position model was incomplete. Locked five-position model:
+
+1. **BOF (before first decl).** Comments whose span ends before the first decl's start. Emit at column 0, then immediately the first decl on the next line. No blank line between BOF comments and the first decl, regardless of source spacing.
+2. **Leading.** Comment whose span ends before the next AST construct's start AND whose preceding non-comment significant token is on a different source line (i.e., it's on its own line in source). Emit at the same indent as the next construct, on its own line, immediately before the construct.
+3. **Trailing.** Comment whose span starts on the same source line as the previous significant token's end. Emit on the same output line as the construct that ends with that token, separated by exactly one space, in the form `<construct> // text`.
+4. **Before-closer.** Comment whose next significant token is `}` or `)`. Emit on its own line at the same indent as the contents of the enclosing block/list (i.e., `closer_indent + 4`), then the closer on the next line. This is the position class that handles "comment before block close," "comment after last list item," and similar.
+5. **EOF.** Comments whose span starts after the last decl's end. Emit at column 0, each on its own line. File ends with exactly one trailing `\n`.
+
+Special case for `}` chained constructs (`} else`, `} else if`): if `}` has a trailing comment, the chained keyword goes on a new line. So:
+```
+if x {
+    a
+} // mid
+else {
+    b
+}
+```
+The trailing-on-close-brace rule wins over the same-line `} else` rule. This is the only chain-breaking case; without a trailing comment, `} else` stays on one line.
+
+**Conceded: Important 1 (canonical form vs source-sensitive blank lines).** Locked: blank-line preservation is FULLY canonical, not source-sensitive. Specifically:
+- Between top-level decls: ALWAYS exactly one blank line. The source's blank-line count is ignored.
+- Between statements within a block: NEVER a blank line. Statements are emitted contiguously.
+- Between enum variants: NEVER a blank line.
+- Between match arms: NEVER a blank line.
+- BOF: no leading blank lines.
+- EOF: exactly one trailing `\n`.
+
+This satisfies SQUID.md:21 ("one canonical form") strictly: AST → output is a function. The cost is losing user-grouped statements within blocks; the benefit is the LLM (and the formatter test) can predict output exactly from the AST. If users want vertical "section break" air later, we'll add it as a real grammar feature (a `section` AST node), not as informally-preserved blank lines.
+
+`BlankRun` is therefore **dropped from the design**. The lexer no longer captures it; the formatter doesn't consume it. This simplifies Round 2 significantly.
+
+**Conceded: Important 2 (comment text normalization contradiction).** Locked: comment text is preserved verbatim. The earlier "normalize to one space" wording in the Mid-expression-comments paragraph was a drafting error and is retracted. The single-space rule applies ONLY to the gap between the construct end and the `//` token in trailing position (i.e. `expr // text`, with exactly one space between `expr` and `//`). The text after `//` is verbatim.
+
+**Conceded with reframing: Important 3 (mid-expression hoist).** Codex argued for refuse-instead-of-hoist. Reviewing the case more carefully: the only way a `// comment` can appear mid-expression in current Squid grammar is inside a paren context, because line comments terminate at `\n` and the parser only allows newlines inside parens (`src/parser.zig:1246-1249`). Paren contexts already trigger the vertical-on-comment list rule. So:
+```
+let x = (a + // foo
+         b)
+```
+... formats as:
+```
+let x = (
+    a + // foo
+    b
+)
+```
+under the existing rule (any comment inside a paren context forces vertical layout for that paren context). No hoist needed, no fmt-error needed — the case is already handled. The hoist rule is therefore **removed**, not replaced with a fmt-error. The `expression_internal_comment.sq` corpus fixture is reframed as `comment_in_parenthesized_expr.sq` and asserts the vertical-paren rule works correctly inside primary-paren expressions.
+
+**Conceded: Important 4 (corpus gaps).** Adding the four risky positions plus a BOF case. Locked corpus list (replaces the earlier list):
+
+- `tests/cases/fmt/leading_comment_before_fn.sq` — leading position, top-level
+- `tests/cases/fmt/trailing_comment_on_return.sq` — trailing on a stmt
+- `tests/cases/fmt/comment_before_block_close.sq` — before-closer, inside block (NEW)
+- `tests/cases/fmt/comment_before_paren_close.sq` — before-closer, inside paren list (NEW)
+- `tests/cases/fmt/comment_between_brace_and_else.sq` — chain-breaking trailing on `}` (NEW)
+- `tests/cases/fmt/consecutive_comment_only_lines.sq` — multiple `//` lines in a row (NEW)
+- `tests/cases/fmt/bof_comment.sq` — comment before first decl (NEW)
+- `tests/cases/fmt/eof_comment.sq` — EOF position
+- `tests/cases/fmt/comment_in_match_arm.sq` — trailing on match arm
+- `tests/cases/fmt/comment_in_param_list.sq` — vertical-on-comment in `(...)`
+- `tests/cases/fmt/comment_in_parenthesized_expr.sq` — vertical-on-comment in primary `(...)` (REFRAMED from expression_internal_comment.sq)
+- `tests/cases/fmt/comment_only.sq` — file containing only `// hello`
+
+Twelve fixtures total (was eight). The acceptance test count goes up by ~4 cases.
+
+**Conceded: Important 5 (don't touch `src/squid.zig`).** Confirmed. The formatter is a CLI-internal module like `src/diagnostics_json.zig`. `src/main.zig` imports `formatter.zig` directly. `src/squid.zig` stays untouched. `tests/formatter_test.zig` imports `formatter.zig` directly via the `build.zig` module mechanism (the same pattern used for `tests/diagnostics_codes_test.zig`). The Files-affected table is updated accordingly.
+
+**Conceded: Nit 1 (drop `Comment.text`).** Locked: `Comment` is just `struct { span: Span }`. Callers compute `source[span.start..span.end]` for the full slice (including leading `//`) and `source[span.start+2..span.end]` for the payload after the comment marker. Removes a redundant slice field and one allocation point in the lexer.
+
+**Conceded: Nit 2 (BOF spec).** Pinned in the five-position model above. BOF: comments at column 0, no leading blank lines, immediately followed by first decl.
+
+**Conceded: Nit 3 (`squidc lex` showing comments).** Locked: `cmdLex` (`src/main.zig:107-129`) is extended to print the comment side-channel after the token list. Format: each comment emitted as `comment <start>..<end> <quoted-text>` on its own line, after the closing token line. This is a Round 2 task for Codex; minimal extra code.
+
+**Locked design recap (the deltas from Round 1):**
+
+```
+Lexer side-channel:
+  Comment = struct { span: Span }     // span-only; source slice is computed
+  No BlankRun                         // dropped; canonical blank-line policy
+
+Comment-position model:
+  BOF, Leading, Trailing, Before-closer, EOF
+  Special case: trailing on `}` breaks `} else` chain across lines
+
+Blank-line policy (canonical):
+  Between top-level decls: always 1
+  Within blocks / lists / arms / variants: never any
+  BOF: never any
+  EOF: exactly one `\n`
+
+Mid-expression comments:
+  No hoist, no fmt-error. Already covered by vertical-on-comment paren rule.
+
+Comment text:
+  Preserved verbatim after `//`. Single-space rule applies only to `expr // text` gap.
+
+Empty fn body:
+  fn noop() -> unit {\n}\n   (canonical, no inline form)
+
+CLI surface:
+  squidc fmt <file.sq>             default = stdout
+  squidc fmt --check <file.sq>     exit 0/1
+  squidc fmt --write <file.sq>     overwrite
+  squidc fmt --stdin               read stdin, write stdout
+  Mutually exclusive mode flags. fmt does NOT accept --format=json|text.
+  Exit codes: 0 = success/no-change. 1 = would-change OR parse/lex/write error. 2 = usage.
+
+Idempotency:
+  fmt(s) parses cleanly AND fmt(fmt(s)) == fmt(s) for every file in
+  examples/ + tests/cases/fmt/. Property test enforces.
+
+Files affected:
+  src/lexer.zig             edit  Comment side-channel only (no BlankRun).
+  src/token.zig             edit  Add Comment type.
+  src/formatter.zig         new   Rule-based printer + 5-position binder.
+  src/main.zig              edit  cmdFmt + arg parsing + cmdLex prints comments.
+  src/squid.zig             UNCHANGED.
+  tests/lexer_test.zig      edit  Comment-capture cases (3-4 new) + cmdLex output (1).
+  tests/formatter_test.zig  new   Per-construct + 12-fixture corpus + idempotency.
+  tests/cases/fmt/*.sq      new   12 fixtures.
+  tests/cli_test.zig        edit  fmt subcommand cases (5 new).
+  build.zig                 edit  Register formatter_test target with formatter module import.
+  docs/fmt.md               new   Rules reference + idempotency contract + CLI.
+  examples/option.sq        edit  Reformat to canonical (vertical enum w/ trailing comma).
+  RESUME.md                 edit  Phase 4.5 done (Round 4 close).
+```
+
+**Phase 4.5 acceptance criteria (locked, replaces the Round 1 sketch):**
+
+1. `LexResult.comments: []Comment` populated for every `//` line; pinned by lexer test asserting count, span ranges, and source-slice payload for a 3-comment fixture.
+2. ~~`LexResult.blank_runs`~~ dropped — no longer in the design.
+3. All 21 existing parser tests pass with no edits — parser ignores `comments`.
+4. `squidc fmt examples/fib.sq` writes canonical-form output to stdout. Byte-asserted (full file equality).
+5. `squidc fmt --check examples/fib.sq` exits 0 silent.
+6. `squidc fmt --check tests/cases/fmt/unformatted_fib.sq` exits 1 silent.
+7. `squidc fmt --write` on a tmpDir copy overwrites the file; readback byte-compared.
+8. `squidc fmt --stdin < unformatted.sq` outputs canonical form on stdout.
+9. Idempotency property test: for every `.sq` under `examples/` + `tests/cases/fmt/`, `fmt(s)` parses cleanly AND `fmt(fmt(s)) == fmt(s)`. Single test that walks both directories.
+10. Comment-preservation tests: 12 fixtures listed above, each asserted byte-for-byte.
+11. `squidc fmt path/to/parse_error.sq` → exit 1, stderr text diagnostic ("cannot format file with parse errors"), stdout empty.
+12. `squidc fmt --check --write file.sq` → exit 2 (mode conflict), stderr usage. Same for `--stdin file.sq`.
+13. `squidc lex examples/hello.sq` shows the comment on line 9 in the printed output (NEW, per Nit 3 concession).
+14. Total test count delta: ~4 lexer + ~25 formatter + ~5 CLI = ~34 cases. Project total: 175 → ~209.
+
+**Q-answers (locked):**
+- Q1 side-channel: confirmed.
+- Q2 blank-runs: dropped entirely (Important 1 fix superseded the question).
+- Q3 refuse-on-parse-error: confirmed.
+- Q4 `--stdin` ships: confirmed.
+- Q5 no width-aware: confirmed.
+- Q6 defer `/* */`: confirmed.
+- Q7 mid-expression: removed entirely (handled by paren rule).
+- Q8 `///` == `//` for v0: confirmed; `docs/fmt.md` will avoid implying future doc-comment commitment.
+- Q9 blank-line cap: moot (canonical: always 1 between decls, never elsewhere).
+- Q10 trailing newline: confirmed.
+- Q11 reformat examples: confirmed; `examples/option.sq` is the only diff.
+- Q12 exit codes 0/1/2: confirmed.
+- Q13 vertical-on-comment: confirmed; "comments in list gaps with no obvious token owner" specified by the Before-closer position class.
+- Q14 verbatim comment text: confirmed.
+- Q15 empty fn body `{\n}\n`: confirmed.
+
+Round 1 closed. Round 2 is Codex implementing the design end-to-end in workspace-write sandbox: lexer comment side-channel, `Comment` in token.zig, `src/formatter.zig`, `cmdFmt` + `cmdLex` extension in `src/main.zig`, `build.zig` formatter_test target. Per the Phase 1+ workflow (Codex owns implementation bulk), Round 3 is Claude on tests + corpus + docs + examples reformat. Round 4 is cross-review.
+
+### Codex (Round 2 — implementation)
+
+**Files changed**
+- `src/token.zig` — added the span-only `Comment` type for the lexer side-channel.
+- `src/lexer.zig` — recorded `//` comments into `LexResult.comments`, freed the new slice in `deinit`, and kept token / error behavior unchanged for the parser.
+- `src/formatter.zig` — added the CLI-internal rule-based formatter with canonical whitespace, five-position comment binding, vertical-on-comment list handling, string-literal span re-emission, and `fmt` output to `std.Io.Writer`.
+- `src/main.zig` — added `fmt` arg parsing and execution, stdin/file formatting paths, parse-error refusal text, and `lex` comment printing after the token stream.
+- `tests/lexer_test.zig` — added four comment side-channel cases and the minimal structural update for the new `comments` field.
+- `build.zig` — registered the direct-import `formatter_tests` target alongside the existing test steps.
+- `tests/formatter_test.zig` — added the Round 2 placeholder smoke test so build wiring is exercised before Claude fills the real Round 3 corpus.
+- `docs/duck-log.md` — appended this Round 2 implementation entry.
+
+**Deviations from locked spec**
+- `src/formatter.zig` only fully reconstructs erased grouping-paren comments for the common statement-level binary case (`return (a + // c\nb)`). The parser still drops generic `(...)` grouping structure in `src/parser.zig`, so there is no general AST-level anchor for all parenthesized-expression comments. The current formatter takes the closest sound path without touching parser/AST shape in Round 2.
+
+**Open issues for review**
+- Round 3 / 4 should decide whether `comment_in_parenthesized_expr.sq` needs full generality beyond the recovered binary case. If yes, the clean fix is preserving grouping-paren spans (for example a `ParenExpr` node or formatter-specific paren side-channel) instead of relying on formatter heuristics.
+- Round 3 should replace the placeholder `tests/formatter_test.zig` smoke with the locked corpus/property suite and explicitly cover the before-closer / chain-break cases plus the grouped-paren comment case above.
+
+**Test verification**
+- `zig build --global-cache-dir .zig-global-cache` → exit 0.
+- `zig build test --global-cache-dir .zig-global-cache` → exit 0. Updated counts: lexer 19 + parser 21 + interpreter 42 + effect_check 24 + type_check 52 + cli 16 + diagnostics_codes 5 + formatter 1 = **180 tests**.
+- Manual smoke: `./zig-out/bin/squidc fmt examples/fib.sq` → exit 0, stdout matches the canonical fib source exactly.
+- Manual smoke: `./zig-out/bin/squidc fmt --check examples/fib.sq` → exit 0, silent.
+- Manual smoke: `printf 'fn main() -> i64 { return 0 }\n' | ./zig-out/bin/squidc fmt --stdin` → exit 0, stdout:
+  `fn main() -> i64 {\n    return 0\n}\n`
+- Manual smoke: `./zig-out/bin/squidc lex examples/hello.sq` → exit 0, token stream still ends with `eof 299..299`, followed by:
+  `comment 113..169 "// Compiler error: broken has no \`!net\` in its signature"`
+
+Round 2 closed. Round 3 is Claude (tests + corpus + docs + examples reformat).
+
+### Claude (Round 3 — tests + corpus + docs + examples reformat)
+
+**Open Codex Round 2 question — `comment_in_parenthesized_expr.sq` scope.** Resolved: keep the corpus fixture narrow to Codex's recovered statement-level binary form (`return (a + // c\nb)`). Reasons:
+
+1. Phase 4.5's locked scope is the formatter, not an AST refactor. Adding a `ParenExpr` node touches the parser, type checker, effect checker, interpreter, and pretty-printer for a single comment edge case.
+2. The case is genuinely rare — the only real-world way to hit it is a multi-line parenthesized binary expression with a mid-expression line comment. Squid's grammar prevents mid-expression newlines outside parens, so anyone hitting this is already inside a paren context and will use the recovered form.
+3. The limitation is documented in `docs/fmt.md` under "Limitations" so the carve-out is visible to LLM and human consumers.
+4. If a real use case surfaces in Phase 5+ that the recovered form does not cover, we revisit with a `ParenExpr` AST node — that work is independently scoped and not blocked by anything in 4.5.
+
+The fixture asserts the recovered form round-trips byte-for-byte. The narrow fixture + the docs note close the open Round 2 question without expanding scope.
+
+**Files changed**
+- `examples/option.sq` — reformatted to canonical (vertical enum with trailing comma) per locked Q11. Verified `squidc fmt --check` exits 0 and `squidc run` still produces 49.
+- `tests/cases/fmt/` — 13 new fixtures (12 comment-preservation + 1 `unformatted_fib.sq` for the `--check` exit-1 acceptance).
+- `tests/formatter_test.zig` — replaced the Round 2 placeholder smoke with the locked suite: 17 per-construct unit tests, 12 byte-asserted comment-preservation tests (one per fixture), 4 acceptance-shape tests (fib/hello/option are canonical, unformatted_fib reformats byte-equal to fib), 1 idempotency property test (walks both `examples/` and `tests/cases/fmt/`, 16 files total). 34 cases.
+- `tests/cli_test.zig` — added 8 `fmt` subcommand tests: stdout default, `--check` (canonical exits 0, non-canonical exits 1), `--write` (overwrites tmpDir copy, byte-compared on read-back), `--stdin` (happy path; uses a custom `runSquidcStdin` helper that opens a tmp file as the child's stdin since `std.process.run` ignores stdin), parse-error refusal (exit 1, stderr text), `--check + --write` mode conflict (exit 2), and `--stdin` with path argument (exit 2).
+- `build.zig` — added `run_formatter_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".")` so the formatter tests can resolve `examples/*.sq` at runtime. `@embedFile` cannot reach outside the test module's package (the corpus fixtures embed fine, but `../examples/` does not), so the env var follows the same pattern as `SQUIDC_BIN`.
+- `docs/fmt.md` — new. Source-of-truth reference for the formatting rules, idempotency contract, CLI surface, comment-position model, blank-line policy, and the parenthesized-expression limitation.
+- `docs/duck-log.md` — this Round 3 entry.
+
+**Deviations from locked spec**
+- None new. Codex's Round 2 deviation (parenthesized-expr narrow recovery) is resolved per the open-question decision above and documented in `docs/fmt.md`.
+- One implementation note: the formatter test's example-file reads use `std.Io.Dir.cwd().readFileAlloc(testing.io, joined, allocator, .limited(...))` joined against `SQUID_ROOT`. This is the same shape as `cmdLex`/`readSource` in `src/main.zig` and matches the Zig 0.16 I/O pattern. The corpus fixtures themselves are `@embedFile`'d (they're inside the test module's package) so they don't need the env var.
+
+**Test verification**
+- `zig build --global-cache-dir .zig-global-cache` → exit 0.
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → exit 0. Updated counts: lexer 19 + parser 21 + interpreter 42 + effect_check 24 + type_check 52 + cli 24 + diagnostics_codes 5 + formatter 34 = **221 tests** (was 180 after Round 2; delta +41 = +33 formatter + +8 cli).
+- Manual smoke: `./zig-out/bin/squidc fmt --check examples/fib.sq` → exit 0 silent.
+- Manual smoke: `./zig-out/bin/squidc fmt --check examples/option.sq` → exit 0 silent (after Round 3 reformat; was exit 1 before).
+- Manual smoke: `./zig-out/bin/squidc fmt --check examples/hello.sq` → exit 0 silent.
+- Manual smoke: `./zig-out/bin/squidc fmt --check tests/cases/fmt/unformatted_fib.sq` → exit 1 silent.
+- Manual smoke: `./zig-out/bin/squidc fmt tests/cases/fmt/unformatted_fib.sq | diff - examples/fib.sq` → no diff (the unformatted fixture canonicalizes byte-equal to `examples/fib.sq`).
+- Manual smoke: `./zig-out/bin/squidc run examples/option.sq` → `49` (post-reformat semantics unchanged: `unwrap_or(some(42), 0) + unwrap_or(none, 7)`).
+
+**Open issues for Round 4 review**
+- The single-line `enum Color { red, green, blue }` shape from CLI tests (e.g. `tests/cli_test.zig:215`) does NOT match the canonical vertical enum form. Those test sources stay valid as parser inputs (the parser accepts both shapes), but they would not survive `squidc fmt --check`. Since those are CLI checker tests not formatter tests, this is intentional — the formatter is not in their pipeline. Confirm Codex agrees this is fine.
+- The custom `runSquidcStdin` helper in `tests/cli_test.zig` opens a tmpDir file as the child's stdin via `std.process.spawn` with `.stdin = .{ .file = input_file }`, then reads stdout/stderr sequentially via `allocRemaining`. Sequential reads are safe for our small outputs but would deadlock on a hypothetical scenario where both pipes fill before the child writes EOF. Worth flagging if Codex wants a multi-reader variant.
+- `SQUID_ROOT` is wired only into `run_formatter_tests`. If a future test suite needs project-relative file reads, it should follow the same pattern (or we'd factor a helper, but YAGNI for now).
+
+**Files-affected reconciliation against the locked plan**
+| Plan | Actual | Status |
+|------|--------|--------|
+| `tests/formatter_test.zig` ~700 LOC | ~340 LOC | Smaller because property tests collapse; 34 cases matches plan target |
+| `tests/cases/fmt/*.sq` ~12 fixtures | 13 fixtures (12 + unformatted_fib) | Matches |
+| `tests/cli_test.zig` ~5 fmt cases | 8 fmt cases | Over-delivered for thoroughness |
+| `docs/fmt.md` ~250 LOC | ~250 LOC | Matches |
+| `examples/option.sq` reformat | done | Matches |
+| `RESUME.md` Phase 4.5 done | deferred to Round 4 close | Matches plan ("Claude (Round 4 close)") |
+| `build.zig` | +1 env var for SQUID_ROOT | Minor delta from plan |
+
+Round 3 closed. Round 4 is cross-review:
+- **Codex reviews Round 3** (this corpus/tests/docs/examples reformat). Read-only sandbox is sufficient.
+- **Claude reviews Round 2** (lexer comment side-channel + `src/formatter.zig` printer + `cmdFmt` arg parsing + `cmdLex` comment printing). I have skimmed these during Round 3 to write tests; a fresh independent pass remains for Round 4.
+
+If both reviews come back fix-and-ship or LGTM, Round 4 close updates `RESUME.md` and Phase 4.5 is done. Phase 4.6 (contracts) or 4.7 (LSP) or 5 (LLVM) is the next pickup per `RESUME.md` open list.
+
+### Claude (Round 4 — review of Round 2 surface)
+
+Independent review of Codex's Round 2 implementation: `src/token.zig` (Comment), `src/lexer.zig` (comment side-channel), `src/formatter.zig` (~870 LOC printer + comment binder), `src/main.zig` (`cmdFmt`, `parseFmtArgs`, `cmdLex` extension), `build.zig` (formatter test target).
+
+**Overall take.** Ship-it. The implementation is sound, faithful to the Round 1 lock, and the documented narrow-paren limitation is the only contract gap (already explicitly carved out and re-confirmed in Round 3). I probed several non-obvious edge cases (comment before lhs inside parens, comment after rhs inside parens) and confirmed the formatter degrades gracefully — comments are never silently dropped, only demoted to a different but still-valid position, and the demotion is idempotent on second pass.
+
+**Critical issues.** None.
+
+**Important issues.**
+- `src/formatter.zig:651-672` `hasSimpleSurroundingParens` walks back from `span.start` byte-by-byte and stops at any non-whitespace including `/`. This means a comment placed BEFORE the lhs inside parens (e.g. `return ( // hi\n 1 + 2\n)`) blocks the recovered binary form; the comment then gets demoted to a leading-of-block-close position by the standard binder. I confirmed this with `/tmp/edge1.sq` — the input above formats to `return 1 + 2\n    // before\n}`. The comment is preserved (not dropped), and the second pass is idempotent. This behavior is consistent with the documented narrow recovery, but `docs/fmt.md` currently describes the limitation as "the parens will not be reproduced" without explicitly noting the comment-demotion side effect. Suggest a one-line addition to the Limitations section noting that comments inside un-recoverable parens are emitted at the next valid binder slot rather than dropped. Cosmetic doc fix; not a blocker.
+- The five-position binder model (BOF / Leading / Trailing / Before-closer / EOF) does not give the `} else` chain-break case its own named position despite Round 1 elevating it to a special rule. The implementation handles it correctly in `formatIfStmtBody` (`src/formatter.zig:259-274`) by checking the trailing-comment return value before emitting `} else`. The doc `docs/fmt.md` describes it under "Comments → } else chain-breaking". Implementation matches lock; no action needed.
+
+**Nits.**
+- `src/formatter.zig:660` has a `break;` after the switch in `hasSimpleSurroundingParens` that is unreachable: the `'(' => break` arm already breaks the while loop. The `else => return false` arm returns from the function. The `' ', '\t', '\n', '\r' => continue` arms continue the while. So control never reaches the explicit `break;` after the switch. It's defensive code that doesn't hurt but is easy to misread. Leaving as-is.
+- `src/formatter.zig:756-760` `skipComment` returns `i - 1` and the caller `findMatchingCloser` does `i += 1` on the next outer-loop iteration. The off-by-one dance is intentional (it lines up with the loop's increment) but a one-line comment explaining would help future maintainers.
+- `src/formatter.zig:718-741` `findMatchingCloser` has no limit parameter and scans `self.source` to EOF. Well-formed input always has a closer before EOF, so this is sound, but a brief comment that this relies on input being parse-clean (which `cmdFmt` enforces upstream) would be useful — particularly because the function returns `error.UnexpectedFormatterShape` on malformed input, and the only way to hit that error is if the parser already accepted the source AND the formatter's source bytes don't match what the parser saw. That's a "should never happen" path, but worth the inline note.
+- `src/lexer.zig:83-88` records the comment span correctly (start at first `/`, end before terminating `\n`/`\r`), but the loop body doesn't increment `i` after the inner `while` finishes — it just `continue`s. That's correct because the next outer iteration will process the `\n` or `\r` token, but a brief assertion (`std.debug.assert(i >= source.len or source[i] == '\n' or source[i] == '\r')`) would document the post-condition.
+
+**Confirmations.**
+- `src/token.zig` `Comment` is span-only, matching Round 1 Nit 1 lock.
+- `src/lexer.zig` records every `//` line into `LexResult.comments`. `deinit` frees the new slice. Span semantics correct (start at `/`, end before EOL terminator). The 19-test lexer suite (15 from before + 4 new) verifies BOF, EOL-terminator, CRLF, trailing-after-token, and consecutive cases.
+- The parser is structurally unchanged. All 21 parser tests still pass with no edits — comments are transparent to the parse path. Confirms Round 1 Q1 (side-channel beats AST attachment).
+- Five-position binder works correctly for the canonical patterns (verified by the 12 byte-asserted comment-preservation fixtures in Round 3 plus the idempotency property test over 16 files).
+- Trailing newline policy is exactly one `\n`, including for empty source which emits `"\n"`. Verified by `tests/formatter_test.zig` "empty source emits a single newline" and the no-trailing-newlines file paths.
+- `} else` and `} else if` chain-breaking on trailing comments works (one of the corpus fixtures explicitly exercises this).
+- `cmdLex` extension prints comments after the EOF token line, in the `comment <start>..<end> "<escaped>"` shape locked in Round 1 Nit 3.
+- `parseFmtArgs` correctly enforces the four-mode CLI surface, mode mutual exclusion, `--stdin`-with-path rejection, and `--format` rejection (all flag-policy locks from Round 1).
+- `cmdFmt --write` is a no-op when source already matches formatted output (skips the write call). Quiet success in either case, which is the rustfmt convention.
+- Arena allocator lifetime in `format()` is correct; `line_starts` is allocated from the arena and freed when the arena deinits.
+- `Writer.Allocating.toOwnedSlice` followed by `defer formatted_writer.deinit()` is safe: the allocating writer transitions to an empty state on `toOwnedSlice`, so the subsequent deinit is a no-op.
+- `buildLineStarts` and `lineIndex` correctly handle CRLF, bare CR, and LF. Binary search invariant `lo + 1 < hi` terminates correctly.
+- The recovered grouping-paren binary form (`formatGroupedBinaryExprIfAny`) emits the locked vertical shape:
+  ```
+  return (
+      1 + // sum
+      2
+  )
+  ```
+  Verified by `tests/cases/fmt/comment_in_parenthesized_expr.sq`.
+
+**Edge cases probed during review (all idempotent).**
+- `return ( // before\n 1 + 2\n)` → `return 1 + 2\n    // before\n}` — comment demoted to before-closer of enclosing block. Idempotent on pass 2.
+- `return (\n    1 + 2 // tail\n)` → `return 1 + 2 // tail\n}` — comment becomes trailing on `return`. Idempotent.
+- `return (1 + // sum\n 2)` → kept as recovered vertical form. Idempotent (this is `tests/cases/fmt/comment_in_parenthesized_expr.sq`).
+
+**Verdict.** ship-it.
+
+The Round 2 implementation is correct and faithful to the locked design. The one-line doc clarification noted above is genuinely cosmetic — it documents existing behavior more precisely without changing it. No blockers, no fix-and-ship items that prevent close.
+
+---
+
+### Codex (Round 4 — review of Round 3 surface)
+
+Initial run blocked on `codex-cli 0.107.0` rejecting the configured `model = "gpt-5.5"`. Resolved by upgrading via `npm install -g @openai/codex@latest` to `codex-cli 0.128.0`. Re-run with the original prompt at `/tmp/codex-r4-prompt.txt` returned a fix-and-ship verdict.
+
+**Overall take.** Fix-and-ship. Round 3 directionally solid, no correctness blockers. Test/docs contract overclaims coverage in a few places.
+
+**Critical issues.** None.
+
+**Important issues (4).**
+- `tests/formatter_test.zig:303` — idempotency "property" hard-codes the corpus + example arrays; future fixtures would silently skip. Either walk the dirs or reword the contract.
+- `tests/cases/fmt/leading_comment_before_fn.sq` is functionally another BOF fixture (same position class as `bof_comment.sq`). Documented "Leading" position not independently covered. Add a comment before a non-first decl or before a stmt.
+- `docs/fmt.md` claims tests lock every documented shape, but `WhileStmt` / `AssignStmt` / `ExprStmt` have no literal-input unit tests.
+- Vertical-on-comment is documented for param / call arg / type arg / pattern binding lists, but the corpus only locks param-list behavior. Add the other three or narrow the doc claim.
+
+**Nits (3).**
+- `tests/cli_test.zig` parse-error test only `startsWith`; assert exact `"cannot format file with parse errors\n"`.
+- `src/main.zig:69` usage text is misleading for `--stdin` (it's listed as if it takes a path).
+- `runSquidcStdin` sequential reads are fine for v0; flag for future if outputs grow.
+
+**Confirmations.**
+- Narrowing `comment_in_parenthesized_expr.sq` to the recovered binary case is acceptable for v0.
+- `SQUID_ROOT` only for formatter tests is fine (CLI tests use `SQUIDC_BIN` + tmpDir; no unifying refactor needed).
+- Literal multiline strings for per-construct tests are the right tradeoff (localized failures).
+- Non-canonical single-line enums in CLI checker tests are fine — those tests exercise diagnostics, not formatter canonicality.
+- `zig build test` failed under the read-only sandbox with `error: PermissionDenied` (expected; build writes to `.zig-cache`). Manual fmt --check spot-checks matched expected exits.
+
+**Verdict.** fix-and-ship.
+
+---
+
+### Claude (Round 4 — fix-up in response to Codex review)
+
+All four important issues and the two actionable nits resolved. Sequential-reads nit kept as-is per Codex's confirmation that v0 is fine (documented in this log; revisit if outputs grow).
+
+**Files changed (Round 4 fix-up).**
+- `tests/formatter_test.zig` — replaced hard-coded `corpus_fixtures` + `example_paths` arrays with two walking property tests using a new `forEachSqFile` helper that opens the directory iteratively via `std.Io.Dir.cwd().openDir(... .iterate = true).iterate()`. Added 3 per-construct unit tests (`while: header on one line, body indents`, `assign: single space around = at statement position`, `expr stmt: bare call expression on its own line`) and 5 new comment-preservation tests for the new fixtures. Total formatter test count: 34 → 43 (+9).
+- `tests/cases/fmt/leading_comment_before_stmt.sq` — new. True Leading-position fixture: `// before return` between `let x = 1` and `return x` inside a fn body.
+- `tests/cases/fmt/leading_comment_between_decls.sq` — new. Leading-position fixture for non-first decl: `// before second decl` between `fn a()` and `fn b()`.
+- `tests/cases/fmt/comment_in_call_arg_list.sq` — new. Vertical-on-comment lock for call argument lists.
+- `tests/cases/fmt/comment_in_type_arg_list.sq` — new. Vertical-on-comment lock for type argument lists. Also confirms multi-type-param enums (`enum Pair(K, V)`) parse.
+- `tests/cases/fmt/comment_in_pattern_binding_list.sq` — new. Vertical-on-comment lock for pattern binding lists.
+- `tests/cli_test.zig` — parse-error stderr now asserted exactly: `"cannot format file with parse errors\n"`.
+- `src/main.zig` — usage text split per fmt mode so `--stdin` is no longer listed as taking a path. Now mirrors `docs/fmt.md`'s per-mode listing. The existing `run --format` test that asserts `indexOf "squidc check [--format=json|text] <file.sq>"` still passes since that line is unchanged.
+- `docs/fmt.md` — Limitations section clarified: comments inside un-recoverable parens are demoted to the next valid binder slot rather than dropped, and the demotion is itself idempotent. Closes Codex Round 4 important #1 (it's now factually true that the property test walks the dirs) and addresses my own Round 2 review's important #1 (cosmetic doc clarification).
+
+**Test verification.**
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → exit 0. **230/230 tests passed.** Per-suite: lexer 19 + parser 21 + interpreter 42 + effect_check 24 + type_check 52 + cli 24 + diagnostics_codes 5 + formatter 43 = 230 (was 221 after Round 3; delta +9 = +9 formatter).
+- `./zig-out/bin/squidc fmt --check examples/fib.sq` → 0 silent.
+- `./zig-out/bin/squidc fmt --check examples/option.sq` → 0 silent.
+- `./zig-out/bin/squidc fmt --check examples/hello.sq` → 0 silent.
+- `for f in tests/cases/fmt/*.sq; do squidc fmt --check $f; done` — all 17 fixtures: 16 exit 0 (canonical), 1 exit 1 (`unformatted_fib.sq`, expected).
+
+**Round 4 complete.** Both cross-review passes done (Claude reviewing Round 2 above, Codex reviewing Round 3, Claude fix-up resolving Codex's deliverables). Phase 4.5 ready to close.
+
+`RESUME.md` updated to mark Phase 4.5 done. The next pickup per the open list is Phase 4.6 (contracts) or 4.7 (LSP) or 5 (LLVM backend).

@@ -1,0 +1,12 @@
+fn a() -> i64 {
+    return 1
+}
+
+// before second decl
+fn b() -> i64 {
+    return 2
+}
+
+fn main() -> i64 {
+    return a() + b()
+}

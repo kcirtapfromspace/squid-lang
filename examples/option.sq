@@ -1,4 +1,7 @@
-enum Option(T) { some(T), none }
+enum Option(T) {
+    some(T),
+    none,
+}
 
 fn unwrap_or(opt: Option(i64), default: i64) -> i64 {
     return match opt {

@@ -1,0 +1,5 @@
+// line one
+// line two
+fn f() -> i64 {
+    return 0
+}

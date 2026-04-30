@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const squid = @import("squid");
 const diagnostics_json = @import("diagnostics_json.zig");
+const formatter = @import("formatter.zig");
 
 const fatal = std.process.fatal;
 
@@ -13,6 +14,18 @@ const DiagnosticFormat = enum {
 const CheckArgs = struct {
     path: []const u8,
     format: DiagnosticFormat,
+};
+
+const FmtMode = enum {
+    stdout,
+    check,
+    write,
+    stdin,
+};
+
+const FmtArgs = struct {
+    mode: FmtMode,
+    path: ?[]const u8,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -36,6 +49,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdCheck(io, init.gpa, check_args.path, check_args.format);
         return;
     }
+    if (std.mem.eql(u8, cmd, "fmt")) {
+        try cmdFmt(io, init.gpa, parseFmtArgs(args[2..]));
+        return;
+    }
     if (std.mem.eql(u8, cmd, "run")) {
         try cmdRun(io, init.gpa, parseRunPathArg(args[2..]));
         return;
@@ -49,6 +66,10 @@ fn usageAndExit() noreturn {
         \\  squidc lex <file.sq>
         \\  squidc parse <file.sq>
         \\  squidc check [--format=json|text] <file.sq>
+        \\  squidc fmt <file.sq>
+        \\  squidc fmt --check <file.sq>
+        \\  squidc fmt --write <file.sq>
+        \\  squidc fmt --stdin
         \\  squidc run <file.sq>
     });
     std.process.exit(2);
@@ -98,6 +119,50 @@ fn parseRunPathArg(args: []const []const u8) []const u8 {
     return path orelse usageAndExit();
 }
 
+fn parseFmtArgs(args: []const []const u8) FmtArgs {
+    var mode: FmtMode = .stdout;
+    var mode_set = false;
+    var path: ?[]const u8 = null;
+
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--check")) {
+            if (mode_set) usageAndExit();
+            mode = .check;
+            mode_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--write")) {
+            if (mode_set) usageAndExit();
+            mode = .write;
+            mode_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--stdin")) {
+            if (mode_set) usageAndExit();
+            mode = .stdin;
+            mode_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--format") or std.mem.startsWith(u8, arg, "--format=")) {
+            usageAndExit();
+        }
+        if (std.mem.startsWith(u8, arg, "--")) usageAndExit();
+        if (path != null) usageAndExit();
+        path = arg;
+    }
+
+    switch (mode) {
+        .stdin => {
+            if (path != null) usageAndExit();
+            return .{ .mode = .stdin, .path = null };
+        },
+        .stdout, .check, .write => return .{
+            .mode = mode,
+            .path = path orelse usageAndExit(),
+        },
+    }
+}
+
 fn parseDiagnosticFormat(value: []const u8) ?DiagnosticFormat {
     if (std.mem.eql(u8, value, "json")) return .json;
     if (std.mem.eql(u8, value, "text")) return .text;
@@ -120,6 +185,11 @@ fn cmdLex(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
         try stdout.print("{s}\t{d}..{d}\t", .{ @tagName(t.kind), t.span.start, t.span.end });
         try writeEscaped(stdout, slice);
         try stdout.writeByte('\n');
+    }
+    for (result.comments) |comment| {
+        try stdout.print("comment {d}..{d} \"", .{ comment.span.start, comment.span.end });
+        try writeCommentEscaped(stdout, source[comment.span.start..comment.span.end]);
+        try stdout.writeAll("\"\n");
     }
     try stdout.flush();
 
@@ -260,9 +330,67 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
     }
 }
 
+fn cmdFmt(io: Io, gpa: std.mem.Allocator, args: FmtArgs) !void {
+    const source = switch (args.mode) {
+        .stdin => readStdin(io, gpa),
+        .stdout, .check, .write => readSource(io, gpa, args.path.?),
+    };
+    defer gpa.free(source);
+
+    var lex_result = try squid.tokenize(gpa, source);
+    defer lex_result.deinit(gpa);
+
+    if (lex_result.errors.len > 0) {
+        try writeFmtParseError(io);
+        std.process.exit(1);
+    }
+
+    var parse_result = try squid.parse(gpa, source, lex_result.tokens);
+    defer parse_result.deinit();
+
+    if (parse_result.errors.len > 0) {
+        try writeFmtParseError(io);
+        std.process.exit(1);
+    }
+
+    var formatted_writer: std.Io.Writer.Allocating = .init(gpa);
+    defer formatted_writer.deinit();
+    try formatter.format(gpa, source, lex_result.comments, &parse_result.module, &formatted_writer.writer);
+    const formatted = try formatted_writer.toOwnedSlice();
+    defer gpa.free(formatted);
+
+    switch (args.mode) {
+        .stdout, .stdin => {
+            var stdout_buf: [4096]u8 = undefined;
+            var stdout_writer = Io.File.stdout().writer(io, &stdout_buf);
+            const stdout = &stdout_writer.interface;
+            try stdout.writeAll(formatted);
+            try stdout.flush();
+        },
+        .check => {
+            if (!std.mem.eql(u8, source, formatted)) std.process.exit(1);
+        },
+        .write => {
+            if (!std.mem.eql(u8, source, formatted)) {
+                Io.Dir.cwd().writeFile(io, .{
+                    .sub_path = args.path.?,
+                    .data = formatted,
+                }) catch |err| fatal("cannot write {s}: {t}", .{ args.path.?, err });
+            }
+        },
+    }
+}
+
 fn readSource(io: Io, gpa: std.mem.Allocator, path: []const u8) []u8 {
     return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(std.math.maxInt(u32))) catch |err|
         fatal("cannot read {s}: {t}", .{ path, err });
+}
+
+fn readStdin(io: Io, gpa: std.mem.Allocator) []u8 {
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_reader = Io.File.stdin().reader(io, &stdin_buf);
+    return stdin_reader.interface.allocRemaining(gpa, .limited(std.math.maxInt(u32))) catch |err|
+        fatal("cannot read stdin: {t}", .{err});
 }
 
 fn writeLexErrors(io: Io, errors: []const squid.LexError) anyerror!void {
@@ -713,6 +841,24 @@ fn writeEscaped(w: *Io.Writer, slice: []const u8) !void {
             else => try w.writeByte(b),
         }
     }
+}
+
+fn writeCommentEscaped(w: *Io.Writer, slice: []const u8) !void {
+    for (slice) |b| {
+        switch (b) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            else => try w.writeByte(b),
+        }
+    }
+}
+
+fn writeFmtParseError(io: Io) !void {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+    try stderr.writeAll("cannot format file with parse errors\n");
+    try stderr.flush();
 }
 
 fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {

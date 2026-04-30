@@ -1,0 +1,6 @@
+fn add(
+    a: i64, // first
+    b: i64,
+) -> i64 {
+    return a + b
+}

@@ -50,6 +50,10 @@ pub const Token = struct {
     span: Span,
 };
 
+pub const Comment = struct {
+    span: Span,
+};
+
 pub const LexErrorKind = enum {
     unterminated_string,
     invalid_char,

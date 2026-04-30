@@ -11,6 +11,7 @@ test "empty source emits only eof and frees cleanly via deinit" {
     defer r.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), r.tokens.len);
     try testing.expectEqual(squid.TokenKind.eof, r.tokens[0].kind);
+    try testing.expectEqual(@as(usize, 0), r.comments.len);
     try testing.expectEqual(@as(usize, 0), r.errors.len);
 }
 
@@ -113,6 +114,52 @@ test "line comment skipped to end of line" {
     for (expected, 0..) |kind, idx| {
         try testing.expectEqual(kind, r.tokens[idx].kind);
     }
+    try testing.expectEqual(@as(usize, 1), r.comments.len);
+    try testing.expectEqual(@as(u32, 3), r.comments[0].span.start);
+    try testing.expectEqual(@as(u32, 15), r.comments[0].span.end);
+    try testing.expectEqualStrings("// a comment", src[r.comments[0].span.start..r.comments[0].span.end]);
+}
+
+test "comment at top of file is recorded in side channel" {
+    const src = "// hello\nfn main() -> i64 {\n    return 0\n}\n";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), r.comments.len);
+    try testing.expectEqual(@as(u32, 0), r.comments[0].span.start);
+    try testing.expectEqual(@as(u32, 8), r.comments[0].span.end);
+    try testing.expectEqualStrings("// hello", src[r.comments[0].span.start..r.comments[0].span.end]);
+}
+
+test "consecutive comment lines are each recorded" {
+    const src = "// one\n// two\nfn main() -> i64 { return 0 }\n";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 2), r.comments.len);
+    try testing.expectEqualStrings("// one", src[r.comments[0].span.start..r.comments[0].span.end]);
+    try testing.expectEqualStrings("// two", src[r.comments[1].span.start..r.comments[1].span.end]);
+}
+
+test "trailing comment span starts after preceding token" {
+    const src = "return 0 // trailing\n";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), r.comments.len);
+    try testing.expectEqual(@as(u32, 9), r.comments[0].span.start);
+    try testing.expectEqualStrings("// trailing", src[r.comments[0].span.start..r.comments[0].span.end]);
+}
+
+test "comment span stops before CRLF terminator" {
+    const src = "// hello\r\nfn main() -> i64 { return 0 }\r\n";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 1), r.comments.len);
+    try testing.expectEqual(@as(u32, 0), r.comments[0].span.start);
+    try testing.expectEqual(@as(u32, 8), r.comments[0].span.end);
+    try testing.expectEqualStrings("// hello", src[r.comments[0].span.start..r.comments[0].span.end]);
 }
 
 test "spans round-trip the source slice" {

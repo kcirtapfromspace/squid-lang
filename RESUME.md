@@ -18,7 +18,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 2 | Effect system | done | Phase 2 commit |
 | 3 | Real type system | done | Phase 3 commit |
 | 4 | LLM ergonomics: JSON diagnostics + Phase 3 errata closeouts | done | Phase 4 commit |
-| 4.5 | Formatter (depends on comments-in-AST) | pending | — |
+| 4.5 | Formatter (lexer comment side-channel + `squidc fmt`) | done | Phase 4.5 commit |
 | 4.6 | Contracts (pre/post conditions) | pending | — |
 | 4.7 | LSP (depends on Phase 4 JSON foundation) | pending | — |
 | 5 | LLVM backend | pending | — |
@@ -60,42 +60,66 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 4.5 / 4.6 / 4.7 kickoff
+## Phase 4.6 / 4.7 / 5 kickoff
 
-Phase 4 was scoped down to JSON diagnostics + Phase 3 errata closeouts (formatter, contracts, and LSP were deferred per Codex's Round 1 critique — formatter was blocked on comments-in-AST). Pick up next on whichever sub-phase makes sense:
+Phase 4.5 (formatter) closed. Pick up next on whichever sub-phase makes sense:
 
-- **Phase 4.5 (formatter)**: Prerequisite is comments-in-AST (small parser change adding a `Comment` node — comments must be tracked at parse time so the formatter can reproduce them). After that, build `src/formatter.zig` and a `squidc fmt [--check] <file.sq>` subcommand. Idempotency property test over `examples/*.sq`. See Codex's Phase 4 Round 1 critique in the duck log for the comment-stripping landmine.
 - **Phase 4.6 (contracts)**: Pre/post conditions on fns. Big design round needed — boolean expressions only? Quantifiers? Checked at runtime, statically, or both? Do contracts participate in effect checking? Touches parser, AST, type_check, interpreter, and (if checked statically) a constraint solver.
-- **Phase 4.7 (LSP)**: Build on the Phase 4 JSON foundation. Minimal scope: JSON-RPC over stdio, didOpen/didChange/didClose state, push diagnostics, hover for types. Depends on JSON diagnostics being stable (now done).
-- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Could come before 4.5/4.6/4.7 if perf is a bigger pressure than ergonomics.
+- **Phase 4.7 (LSP)**: Build on the Phase 4 JSON foundation. Minimal scope: JSON-RPC over stdio, didOpen/didChange/didClose state, push diagnostics, hover for types. Depends on JSON diagnostics being stable (now done) and benefits from the Phase 4.5 formatter (textDocument/formatting handler).
+- **Phase 5 (LLVM backend)**: Per `SQUID.md` original plan. Could come before 4.6/4.7 if perf is a bigger pressure than ergonomics.
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
 - **`pattern_arity_mismatch` text emitter has a tiny redundancy** — message uses arena-owned `x.enum_name`/`x.variant_name`, but secondary block slices source for the same variant. Functionally fine; cosmetic.
 - **No JSON-validity test in the suite** — `tests/cli_test.zig` uses substring matches. Adding `std.json.parseFromSliceLeaky` smoke for one canonical case would catch malformed JSON regressions.
 
+Specific Phase 4.5 deferrals that a future phase should pick up:
+- **Generic parenthesized-expression comments** — formatter only recovers the statement-level binary case (`return (a + // c\nb)`). Comments in other parenthesized positions get demoted to the next valid binder slot. Clean fix is a `ParenExpr` AST node so grouping spans survive parsing. See `docs/fmt.md` "Limitations".
+- **Multi-file fmt mode** — `squidc fmt src/` not supported in v0; one file per invocation.
+- **Block comments `/* */`** — not lexed; deferred until there's a real need.
+- **Width-aware formatting** — rule-based v0 may want a Wadler/Leijen-style document IR if generics make argument lists unreadable. Migration cost discussed in `docs/fmt.md`.
+- **`runSquidcStdin` sequential pipe drain** — fine for current outputs; switch to concurrent pipe draining if a future test exercises large stderr.
+
 ## Phase 4 acceptance criteria — closed
 
 All ten acceptance criteria from the Phase 4 Round 1 lock are covered by `tests/cli_test.zig` (16 cases), `tests/type_check_test.zig` (52 cases — added 2 payload-sensitive tests), and the new `tests/diagnostics_codes_test.zig` (5 cases pinning all 53 stable codes). See `### Claude (Round 4 — fix-up in response to Codex review)` in `docs/duck-log.md` for the final test-count table and which Codex Round 4 callouts were resolved.
 
+## Phase 4.5 acceptance criteria — closed
+
+All locked Phase 4.5 acceptance criteria covered:
+- Lexer side-channel `LexResult.comments` populated, parser tests unchanged (4 new lexer cases).
+- `squidc fmt` four modes (stdout/--check/--write/--stdin) with locked exit codes (8 new CLI cases).
+- 17 corpus fixtures under `tests/cases/fmt/` (12 comment-preservation positions + 1 unformatted_fib + 4 added Round 4: leading-before-stmt, leading-between-decls, comment_in_call_arg_list, comment_in_type_arg_list, comment_in_pattern_binding_list).
+- 17 per-construct unit tests + 17 byte-asserted comment-preservation tests + 4 acceptance-shape tests + 2 idempotency walking property tests over `examples/` and `tests/cases/fmt/`.
+- `docs/fmt.md` source-of-truth reference for the formatter.
+- `examples/option.sq` reformatted to canonical vertical enum (still produces 49 at runtime).
+
+Test count delta: 175 → 230 (+55 across Phase 4.5: +4 lexer, +8 cli, +43 formatter).
+
 ## State of the repo right now
 
-After Phase 4 close:
-- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, and Phase 4 commits.
-- Working tree clean (after Phase 4 commit).
-- `zig build` and `zig build test` both green (175 tests: 15 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 16 cli + 5 diagnostics_codes).
-- `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0).
+After Phase 4.5 close:
+- `git log --oneline` shows Phase 0, Phase 1, Phase 2, Phase 3, Phase 4, and Phase 4.5 commits.
+- Working tree clean (after Phase 4.5 commit).
+- `zig build` and `zig build test` both green (**230 tests**: 19 lexer + 21 parser + 42 interpreter + 24 effect_check + 52 type_check + 24 cli + 5 diagnostics_codes + 43 formatter).
+- `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
 - `./zig-out/bin/squidc check examples/fib.sq` → exit 0 silent (full pipeline clean, default JSON format).
 - `./zig-out/bin/squidc check examples/hello.sq` → exit 1, NDJSON line on stderr with `EFF_MISSING_EFFECT` (Phase 4 default JSON).
 - `./zig-out/bin/squidc check --format=text examples/hello.sq` → exit 1, Phase 3 text diagnostic on stderr (text opt-out).
 - `./zig-out/bin/squidc check examples/option.sq` → exit 0 silent.
+- `./zig-out/bin/squidc fmt examples/fib.sq` → exit 0, canonical fib on stdout (Phase 4.5).
+- `./zig-out/bin/squidc fmt --check examples/fib.sq` → exit 0 silent (already canonical).
+- `./zig-out/bin/squidc fmt --check examples/option.sq` → exit 0 silent (reformatted to vertical enum in Phase 4.5).
+- `./zig-out/bin/squidc fmt --check tests/cases/fmt/unformatted_fib.sq` → exit 1 silent (would change).
+- `printf 'fn main()->i64{return 0}\n' | ./zig-out/bin/squidc fmt --stdin` → canonical form on stdout, exit 0.
+- `./zig-out/bin/squidc fmt --check --write file.sq` → exit 2 (mode conflict).
 - `./zig-out/bin/squidc run examples/hello.sq` → exit 1 with the Phase 3 text diagnostic (run does NOT accept `--format` in Phase 4).
 - `./zig-out/bin/squidc run --format=json examples/hello.sq` → exit 2 (usage rejection).
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/fib.sq` → `832040`.
 - `zig build -Doptimize=ReleaseSafe && ./zig-out/bin/squidc run examples/option.sq` → `49`.
 
-If any of those aren't true, fix that before starting Phase 4.5/4.6/4.7.
+If any of those aren't true, fix that before starting Phase 4.6/4.7/5.
 
 ## Phase 2 errata (for posterity)
 

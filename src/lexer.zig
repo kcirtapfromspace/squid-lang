@@ -4,15 +4,18 @@ const token = @import("token.zig");
 const Token = token.Token;
 const TokenKind = token.TokenKind;
 const Span = token.Span;
+const Comment = token.Comment;
 const LexError = token.LexError;
 const Allocator = std.mem.Allocator;
 
 pub const LexResult = struct {
     tokens: []Token,
+    comments: []Comment,
     errors: []LexError,
 
     pub fn deinit(self: *LexResult, allocator: Allocator) void {
         allocator.free(self.tokens);
+        allocator.free(self.comments);
         allocator.free(self.errors);
         self.* = undefined;
     }
@@ -37,11 +40,15 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         errdefer allocator.free(errs);
         errs[0] = .{ .kind = .source_too_large, .span = .{ .start = 0, .end = 0 } };
         const empty_tokens = try allocator.alloc(Token, 0);
-        return .{ .tokens = empty_tokens, .errors = errs };
+        errdefer allocator.free(empty_tokens);
+        const empty_comments = try allocator.alloc(Comment, 0);
+        return .{ .tokens = empty_tokens, .comments = empty_comments, .errors = errs };
     }
 
     var tokens: std.ArrayList(Token) = .empty;
     errdefer tokens.deinit(allocator);
+    var comments: std.ArrayList(Comment) = .empty;
+    errdefer comments.deinit(allocator);
     var errors: std.ArrayList(LexError) = .empty;
     errdefer errors.deinit(allocator);
 
@@ -74,7 +81,9 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         }
 
         if (c == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            const start = i;
             while (i < source.len and source[i] != '\n' and source[i] != '\r') i += 1;
+            try comments.append(allocator, .{ .span = span(start, i) });
             continue;
         }
 
@@ -197,8 +206,10 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
 
     const tokens_slice = try tokens.toOwnedSlice(allocator);
     errdefer allocator.free(tokens_slice);
+    const comments_slice = try comments.toOwnedSlice(allocator);
+    errdefer allocator.free(comments_slice);
     const errors_slice = try errors.toOwnedSlice(allocator);
-    return .{ .tokens = tokens_slice, .errors = errors_slice };
+    return .{ .tokens = tokens_slice, .comments = comments_slice, .errors = errors_slice };
 }
 
 fn span(start: usize, end: usize) Span {

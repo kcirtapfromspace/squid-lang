@@ -130,6 +130,32 @@ pub fn build(b: *std.Build) void {
     });
     const run_diagnostics_codes_tests = b.addRunArtifact(diagnostics_codes_tests);
 
+    const formatter_mod = b.createModule(.{
+        .root_source_file = b.path("src/formatter.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    const formatter_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/formatter_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+                .{ .name = "formatter", .module = formatter_mod },
+            },
+        }),
+    });
+    const run_formatter_tests = b.addRunArtifact(formatter_tests);
+    // The idempotency property test reads .sq files under examples/ and
+    // tests/cases/fmt/ at runtime. @embedFile can't reach outside the test
+    // module's package, so SQUID_ROOT supplies an absolute path the test
+    // joins against. Same pattern as SQUIDC_BIN above.
+    run_formatter_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
@@ -138,4 +164,5 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_type_check_tests.step);
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_diagnostics_codes_tests.step);
+    test_step.dependOn(&run_formatter_tests.step);
 }

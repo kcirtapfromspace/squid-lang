@@ -1,6 +1,8 @@
 zig-cache/
 zig-out/
 .zig-cache/
+.zig-global-cache/
+.claude/
 *.o
 *.a
 .DS_Store
