@@ -23,6 +23,10 @@ pub const RuntimeErrorKind = enum {
     non_exhaustive_match,
     contract_violation,
     builtin_not_supported,
+    str_oob_at,
+    str_oob_slice,
+    alloc_failed,
+    fs_error,
 };
 
 pub const RuntimeError = struct {
@@ -30,6 +34,12 @@ pub const RuntimeError = struct {
     span: Span,
     contract_kind: ?ast.ContractKind = null,
     builtin_name: ?[]const u8 = null,
+    index: i64 = 0,
+    start_index: i64 = 0,
+    end_index: i64 = 0,
+    len: i64 = 0,
+    path: ?[]const u8 = null,
+    fs_error_message: ?[]const u8 = null,
 };
 
 pub const RunResult = union(enum) {
@@ -49,6 +59,7 @@ const Value = union(enum) {
     int: i64,
     bool: bool,
     str: []const u8,
+    allocator: Allocator,
     enum_variant: EnumVariantValue,
     unit,
 };
@@ -442,6 +453,11 @@ const Interpreter = struct {
         args: []const Value,
         call_span: Span,
     ) anyerror!Outcome {
+        if (std.mem.eql(u8, name, "c_allocator")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .value = .{ .allocator = self.gpa } };
+        }
+
         if (std.mem.eql(u8, name, "print")) {
             if (args.len != 1 or args[0] != .str) {
                 return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
@@ -461,7 +477,110 @@ const Interpreter = struct {
             return .{ .value = .{ .int = @intCast(timestamp.nanoseconds) } };
         }
 
-        if (std.mem.eql(u8, name, "get") or std.mem.eql(u8, name, "read_file")) {
+        if (std.mem.eql(u8, name, "str_len")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .int = @intCast(args[0].str.len) } };
+        }
+
+        if (std.mem.eql(u8, name, "str_at")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const s = args[0].str;
+            const index = args[1].int;
+            const len: i64 = @intCast(s.len);
+            if (index < 0 or index >= len) {
+                return .{ .err = .{
+                    .kind = .str_oob_at,
+                    .span = call_span,
+                    .index = index,
+                    .len = len,
+                } };
+            }
+            return .{ .value = .{ .int = s[@intCast(index)] } };
+        }
+
+        if (std.mem.eql(u8, name, "int_to_str")) {
+            if (args.len != 2 or args[0] != .allocator or args[1] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const bytes = std.fmt.allocPrint(args[0].allocator, "{d}", .{args[1].int}) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            return .{ .value = .{ .str = bytes } };
+        }
+
+        if (std.mem.eql(u8, name, "str_concat")) {
+            if (args.len != 3 or args[0] != .allocator or args[1] != .str or args[2] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const a = args[0].allocator;
+            const x = args[1].str;
+            const y = args[2].str;
+            const bytes = a.alloc(u8, x.len + y.len) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            @memcpy(bytes[0..x.len], x);
+            @memcpy(bytes[x.len..], y);
+            return .{ .value = .{ .str = bytes } };
+        }
+
+        if (std.mem.eql(u8, name, "str_slice")) {
+            if (args.len != 4 or args[0] != .allocator or args[1] != .str or args[2] != .int or args[3] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const a = args[0].allocator;
+            const s = args[1].str;
+            const start = args[2].int;
+            const end = args[3].int;
+            const len: i64 = @intCast(s.len);
+            if (start < 0 or end > len or start > end) {
+                return .{ .err = .{
+                    .kind = .str_oob_slice,
+                    .span = call_span,
+                    .start_index = start,
+                    .end_index = end,
+                    .len = len,
+                } };
+            }
+            const bytes = a.dupe(u8, s[@intCast(start)..@intCast(end)]) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            return .{ .value = .{ .str = bytes } };
+        }
+
+        if (std.mem.eql(u8, name, "str_free")) {
+            if (args.len != 2 or args[0] != .allocator or args[1] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            if (args[1].str.len != 0) args[0].allocator.free(args[1].str);
+            return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "read_file")) {
+            if (args.len != 2 or args[0] != .allocator or args[1] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const bytes = std.Io.Dir.cwd().readFileAlloc(
+                self.io,
+                args[1].str,
+                args[0].allocator,
+                .limited(std.math.maxInt(usize)),
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+                else => return .{ .err = .{
+                    .kind = .fs_error,
+                    .span = call_span,
+                    .path = args[1].str,
+                    .fs_error_message = fsErrorMessage(err),
+                } },
+            };
+            return .{ .value = .{ .str = bytes } };
+        }
+
+        if (std.mem.eql(u8, name, "get")) {
             return .{ .err = .{
                 .kind = .builtin_not_supported,
                 .span = call_span,
@@ -558,6 +677,10 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
             .str => |b| std.mem.eql(u8, a, b),
             else => null,
         },
+        .allocator => |a| switch (rhs) {
+            .allocator => |b| a.ptr == b.ptr and a.vtable == b.vtable,
+            else => null,
+        },
         .enum_variant => |a| switch (rhs) {
             .enum_variant => |b| blk: {
                 if (a.decl_index != b.decl_index) break :blk null;
@@ -574,6 +697,39 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
         .unit => null,
     };
 }
+
+// Map a Zig fs error to a POSIX errno value, then call libc `strerror`.
+// This guarantees byte-equality with the C runtime stub (`runtime/squid_runtime.c:64`)
+// which prints `strerror(errno)`. Zig errors that don't map to a single errno fall
+// back to `@errorName` — those cases break parity but only surface for failures we
+// don't otherwise expect (the locked corpus exercises ENOENT and EISDIR).
+fn fsErrorMessage(err: anyerror) []const u8 {
+    const E = std.posix.E;
+    const errnum: c_int = switch (err) {
+        error.FileNotFound => @intFromEnum(E.NOENT),
+        error.AccessDenied, error.PermissionDenied => @intFromEnum(E.ACCES),
+        error.IsDir => @intFromEnum(E.ISDIR),
+        error.NotDir => @intFromEnum(E.NOTDIR),
+        error.NameTooLong => @intFromEnum(E.NAMETOOLONG),
+        error.SystemResources => @intFromEnum(E.NOMEM),
+        error.InputOutput => @intFromEnum(E.IO),
+        error.SystemFdQuotaExceeded => @intFromEnum(E.MFILE),
+        error.ProcessFdQuotaExceeded => @intFromEnum(E.NFILE),
+        error.SymLinkLoop => @intFromEnum(E.LOOP),
+        error.NoSpaceLeft => @intFromEnum(E.NOSPC),
+        error.DeviceBusy => @intFromEnum(E.BUSY),
+        error.FileTooBig => @intFromEnum(E.FBIG),
+        error.NoDevice => @intFromEnum(E.NODEV),
+        error.PathAlreadyExists => @intFromEnum(E.EXIST),
+        else => 0,
+    };
+    if (errnum == 0) return @errorName(err);
+    const cstr: [*:0]const u8 = libc_strerror(errnum);
+    return std.mem.span(cstr);
+}
+
+extern "c" fn strerror(errnum: c_int) [*:0]const u8;
+const libc_strerror = strerror;
 
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {

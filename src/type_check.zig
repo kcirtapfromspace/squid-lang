@@ -10,6 +10,7 @@ pub const TypeKind = enum {
     i64_,
     bool_,
     str_,
+    allocator_,
     unit_,
     enum_,
     type_param,
@@ -20,6 +21,7 @@ pub const Type = union(TypeKind) {
     i64_,
     bool_,
     str_,
+    allocator_,
     unit_,
     enum_: struct {
         decl_index: u32,
@@ -347,6 +349,7 @@ const Checker = struct {
     i64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
+    allocator_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
@@ -366,6 +369,7 @@ const Checker = struct {
             .i64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
+            .allocator_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
             .expr_types = .empty,
@@ -381,6 +385,7 @@ const Checker = struct {
         checker.i64_type = try checker.allocType(.i64_);
         checker.bool_type = try checker.allocType(.bool_);
         checker.str_type = try checker.allocType(.str_);
+        checker.allocator_type = try checker.allocType(.allocator_);
         checker.unit_type = try checker.allocType(.unit_);
         checker.err_type = try checker.allocType(.err_);
 
@@ -566,6 +571,10 @@ const Checker = struct {
         if (std.mem.eql(u8, type_expr.name, "str")) {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.str_type;
+        }
+        if (std.mem.eql(u8, type_expr.name, "allocator")) {
+            try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
+            return self.allocator_type;
         }
         if (std.mem.eql(u8, type_expr.name, "unit")) {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
@@ -1515,6 +1524,7 @@ const Checker = struct {
             .i64_ => self.i64_type,
             .bool_ => self.bool_type,
             .str_ => self.str_type,
+            .allocator_ => self.allocator_type,
             .unit_ => self.unit_type,
         };
     }
@@ -1554,7 +1564,7 @@ const Checker = struct {
     ) bool {
         if (isErr(actual) or isErr(template)) return true;
         return switch (template.*) {
-            .i64_, .bool_, .str_, .unit_, .err_ => equal(template, actual),
+            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => equal(template, actual),
             .type_param => |type_param| blk: {
                 if (type_param.decl_index != decl_index) break :blk equal(template, actual);
                 const slot = &slots[type_param.param_index];
@@ -1585,7 +1595,7 @@ const Checker = struct {
         slots: []?*const Type,
     ) bool {
         return switch (template.*) {
-            .i64_, .bool_, .str_, .unit_, .err_ => true,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
             .type_param => |type_param| {
                 if (type_param.decl_index != decl_index) return true;
                 return slots[type_param.param_index] != null;
@@ -1646,7 +1656,7 @@ pub fn equal(a: *const Type, b: *const Type) bool {
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
 
     return switch (a.*) {
-        .i64_, .bool_, .str_, .unit_, .err_ => true,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
         .type_param => |ax| switch (b.*) {
             .type_param => |bx| ax.decl_index == bx.decl_index and ax.param_index == bx.param_index,
             else => unreachable,
@@ -1672,7 +1682,7 @@ pub fn instantiate(
     template: *const Type,
 ) Allocator.Error!*const Type {
     return switch (template.*) {
-        .i64_, .bool_, .str_, .unit_, .err_ => template,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => template,
         .type_param => |type_param| if (type_param.decl_index == decl_index)
             type_args[type_param.param_index]
         else blk: {
@@ -1702,6 +1712,7 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
         .i64_ => try w.writeAll("i64"),
         .bool_ => try w.writeAll("bool"),
         .str_ => try w.writeAll("str"),
+        .allocator_ => try w.writeAll("allocator"),
         .unit_ => try w.writeAll("unit"),
         .err_ => try w.writeAll("<error>"),
         .enum_ => |enum_ty| {

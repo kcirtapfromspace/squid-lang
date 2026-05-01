@@ -470,6 +470,14 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
                     e.span.start,
                     e.span.end,
                 });
+            } else if (e.kind == .str_oob_at) {
+                try stderr.print("runtime error: str_at oob: index {d} len {d}\n", .{ e.index, e.len });
+            } else if (e.kind == .str_oob_slice) {
+                try stderr.print("runtime error: str_slice oob: start {d} end {d} len {d}\n", .{ e.start_index, e.end_index, e.len });
+            } else if (e.kind == .alloc_failed) {
+                try stderr.writeAll("runtime error: alloc_failed\n");
+            } else if (e.kind == .fs_error and e.path != null and e.fs_error_message != null) {
+                try stderr.print("runtime error: fs_error: {s}: {s}\n", .{ e.path.?, e.fs_error_message.? });
             } else {
                 try stderr.print("runtime error: {s} at {d}..{d}\n", .{
                     @tagName(e.kind),

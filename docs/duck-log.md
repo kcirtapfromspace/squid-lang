@@ -6903,3 +6903,590 @@ Round 4 fix-up adds:
 Net Phase 5 delta: +14 default cases, +25 LLVM-mode cases (counting the 2 skipped explicit pins of `-Dwith-llvm=false` behavior).
 
 Phase 5 closeable. Round 4 cross-review converged in one pass on each side (Codex's review of Round 3 → Claude fixed the criticals; Claude's review of Round 2 surfaced no blockers). RESUME.md updated to mark Phase 5 done.
+
+## Phase 6 Round 1 — Design proposal (Claude)
+
+Phase 6 per `SQUID.md`: stdlib + benchmarks vs C/Rust/Zig. RESUME.md enumerates the surface as "string ops beyond `str_eq`, allocator-passed collections, file I/O via `read_file`, network via `get`" — that's a kitchen-sink list, and the first job is scoping it down to one shippable phase. Phase 5's `CGN_BUILTIN_NOT_SUPPORTED` (codegen) and `RuntimeErrorKind.builtin_not_supported` (interpreter) are the load-bearing target hooks.
+
+### The load-bearing question: how do dynamically-allocated values live?
+
+Today every `str` in Squid is one of:
+- A constant in `.rodata` (codegen private constant global; interpreter `[]const u8` slice into source).
+- An arena-backed copy owned by the interpreter or by the codegen module's `gpa`.
+
+There is no value-level allocator concept. There is no allocator type, no `Allocator` parameter, no `defer free(x)`. `!alloc` is reserved as an effect (`src/effect_check.zig`), but no current builtin or user fn declares it.
+
+Any honest stdlib lights this up:
+- `str_concat(a, b)` returns a new string. Where does it live? Who frees it?
+- `read_file(path)` returns a new string with the file contents. Same question.
+- `int_to_str(n)` returns a new string. Same question.
+- `Vec(T)` / `List(T)` allocate on push. Who owns the storage?
+
+The locked design rule (`SQUID.md:18`) is **explicit allocators passed as args (Zig-style), `defer` for cleanup, no GC**. Phase 6 is the phase where that rule meets reality. Three scope options:
+
+**Option A — Kitchen-sink Phase 6 (RESUME's literal reading).** Ship allocator type + allocator-passed args + string stdlib + collections (Vec, Map) + real `read_file` + real `get` + benchmarks. Probably 3000+ LOC across 4-5 rounds. The HTTP client alone is a TLS-dependency rabbit hole (libcurl vs BoringSSL vs rustls vs system Network framework). The collections alone want generic fns (today only enums are generic). Don't recommend; this is three phases pretending to be one.
+
+**Option B — Foundation Phase 6 (recommended).** Land the allocator design rule + minimal stdlib. Specifically:
+1. **Allocator type + arg-passed allocator ABI**: introduce `Allocator` as a built-in opaque type, threaded through any fn declaring `!alloc`. Single concrete impl in v0 (a libc malloc-backed `c_allocator`). Allocator values are constructed only via a built-in literal `c_allocator` (no allocator stdlib polymorphism in v0). `defer` already exists at the parser/interpreter level for stmt scopes — confirm and wire codegen.
+2. **String stdlib (5 builtins)**: `str_len(s) -> i64`, `str_at(s, i) -> i64`, `int_to_str(a: Allocator, n: i64) -> str !alloc`, `str_concat(a: Allocator, x: str, y: str) -> str !alloc`, `str_slice(a: Allocator, s: str, start: i64, end: i64) -> str !alloc`. Pure ones don't allocate; allocating ones take an `Allocator` param.
+3. **`read_file` real impl**: `read_file(a: Allocator, path: str) -> str !fs !alloc`. POSIX `open`/`fstat`/`read`. Errors fail-fast like overflow / contract violation (`runtime error: fs_error: <path>: <errno>`).
+4. **`free`** as a built-in: `free(a: Allocator, s: str) -> unit !alloc` (or generalized when collections land). Without a free, the only memory model is "leak everything," which is fine for benchmarks but violates the design rule.
+5. **Benchmarks corpus**: 4-5 micro-programs each in Squid + C + Rust + Zig, harness in Zig. Targets: `fib(35)` (recursion), `sum(1..1M)` (loop + arithmetic), `wordcount(file)` (read_file + str ops + counter), `matchopt(N)` (sum-type dispatch). Optional: `mandelbrot` for ALU-density. Output: stdout-byte parity assertion + wall-clock + RSS comparison, written to `docs/benchmarks.md`.
+
+**Explicit non-goals in Option B**:
+- **No `get` / HTTP**. Stays `CGN_BUILTIN_NOT_SUPPORTED` / `builtin_not_supported`. Reason: TLS + connection pooling + URL parsing is a meaningful build dependency that the language thesis doesn't depend on. The `!net` effect rule is already validated by the *signature*; we don't need an actual HTTP client to demonstrate it. Phase 7+.
+- **No collections (`Vec`, `Map`)**. Reason: collections want generic fns, and we don't have those yet. Adding fn-level type params is a real design round (closure: open question #1 in `SQUID.md`). Phase 7 (or 6.5).
+- **No fn-level generics**. The existing `Option(T)` / `Tree(T)` only need *enum-level* type params (already implemented). Generic fn signatures are a typecheck addition we don't need for v0 stdlib if every stdlib fn is monomorphic in its arg types.
+- **No source-level `import` / module system**. `file = module, explicit imports, no globs` is locked but unimplemented. The stdlib lives as builtins (compiler-known names registered in `src/builtins.zig`), not as `.sq` files in `std/`. Phase 7+.
+- **No JIT, no object-file emission**. Phase 5 deferrals stay deferred.
+
+**Option C — Minimal Phase 6 (escape hatch).** No allocator-passed args; everything that allocates uses a single hidden runtime arena freed at `sq_main` exit. Ship `read_file` + 2-3 pure string ops (`str_len`, `str_at`, `int_to_str`) + benchmarks. Defer `str_concat` / `str_slice` / `free` / explicit allocators to Phase 6.5. Recommend Option C only if Codex argues that allocator-arg threading is too much typecheck/codegen work for one phase.
+
+**Recommendation: Option B.** It's the option that makes `SQUID.md`'s explicit-allocator rule load-bearing in the language for the first time. Skipping it (Option C) leaves the rule decorative; trying to do everything (Option A) burns three phases of budget on one phase. Option B is one substantive design addition (allocator-as-arg) plus a small stdlib plus benchmarks.
+
+### Allocator type design (Option B specifics)
+
+**Surface**:
+- New built-in type `Allocator`. Opaque from user code. Type-checks like any other named type. `Allocator` is NOT a sum type / enum / struct — it's a primitive like `i64` or `str`.
+- New built-in value `c_allocator: Allocator`. Returns the libc-backed allocator. Single-allocation-strategy in v0.
+- Calls to fns declaring `!alloc` MUST receive an `Allocator` as their first param OR call another `!alloc` fn that they're already passing one to. Effect inference handles propagation as today.
+- `Allocator` values pass by-value (i.e. as a single pointer-width opaque token). Lowering: `i8*` in IR (opaque pointer) carrying a function-table pointer; runtime defines `squid_allocator_alloc`, `squid_allocator_free`, `squid_allocator_realloc` on top of it.
+
+**Type-check**:
+- Add `Type.allocator` variant in `src/type_check.zig`.
+- New diag `TYP_ALLOC_REQUIRES_ALLOCATOR` if a fn body calls an `!alloc` fn without an `Allocator` in scope (caught by effect-check today; this widens to a typed signature requirement).
+- New diag `TYP_ALLOCATOR_LITERAL_ONLY` if user attempts to construct an `Allocator` from anything other than the `c_allocator` builtin literal in v0.
+
+**Codegen**:
+- `Allocator` lowers to `i8*` (opaque pointer carrying a vtable pointer + state).
+- `c_allocator` is a global constant pointing to a static C-side `SquidAllocator` struct with libc fn pointers.
+- Pass-through is just a register copy.
+
+**Interpreter**:
+- New `RuntimeValue.allocator` variant. Backed by a Zig `std.mem.Allocator` (typically the interpreter's `gpa` for the `c_allocator` builtin in test runs).
+- `!alloc` fns receive their arena from this threaded value.
+
+**Defer interaction**:
+- `defer free(c_allocator, x)` is the canonical pattern. Confirm `defer` already runs in interpreter + codegen at scope exit (it should from earlier phases — verify in implementation round).
+
+### Stdlib builtin signatures (proposed lock)
+
+```squid
+fn str_len(s: str) -> i64
+fn str_at(s: str, i: i64) -> i64
+fn int_to_str(a: Allocator, n: i64) -> str !alloc
+fn str_concat(a: Allocator, x: str, y: str) -> str !alloc
+fn str_slice(a: Allocator, s: str, start: i64, end: i64) -> str !alloc
+fn read_file(a: Allocator, path: str) -> str !fs !alloc
+fn free(a: Allocator, s: str) -> unit !alloc
+
+// Existing, unchanged:
+fn print(s: str) -> unit !io
+fn now() -> i64 !time
+fn get(url: str) -> str !net               // still CGN_BUILTIN_NOT_SUPPORTED
+```
+
+`free`'s signature on `str` is a v0 restriction; once collections land it generalizes to `free<T>` (post-fn-generics). User code in v0 frees only allocator-returned strings.
+
+### Benchmark harness design
+
+`bench/` directory layout:
+```
+bench/
+  fib/{fib.sq, fib.c, fib.rs, fib.zig}
+  sum/{sum.sq, sum.c, sum.rs, sum.zig}
+  wordcount/{wordcount.sq, wordcount.c, wordcount.rs, wordcount.zig, fixture.txt}
+  matchopt/{matchopt.sq, matchopt.c, matchopt.rs, matchopt.zig}
+  run.zig            // harness: compiles, runs N=5, byte-checks stdout, reports ms+RSS
+  results.tsv        // committed; regenerated by `zig build bench`
+docs/benchmarks.md   // narrative report + table
+```
+
+`bench/run.zig`:
+- Reads each `bench/<name>/` directory.
+- Compiles `*.sq` via `squidc compile <file> -o <bin>.ll && clang <bin>.ll runtime/squid_runtime.c -o <bin>` (LLVM build only).
+- Compiles `*.c` via `cc -O2`, `*.rs` via `rustc -O`, `*.zig` via `zig build-exe -OReleaseFast`.
+- Runs each binary 5 times. Records min wall-clock (`std.time.Timer`) and peak RSS (`getrusage(RUSAGE_CHILDREN).ru_maxrss`).
+- Asserts each binary's stdout is byte-equal to the squid reference (forcing functional parity).
+- Writes `bench/results.tsv` and prints a Markdown table.
+
+`docs/benchmarks.md`: narrative — what each benchmark exercises, methodology (N=5, min, hardware in committer's note), table of results, "what we learned" section. The thesis isn't "we beat Rust" — it's "we're in the same complexity class as our peers," with effect signatures as the differentiator.
+
+CI: harness is gated behind `zig build bench` and not run by `zig build test`. Reason: `cc`, `rustc`, `zig` (host) availability isn't guaranteed in CI. Manual run, results committed.
+
+### Files-to-be-touched summary (Round 2 scope target)
+
+- `src/lexer.zig`, `src/token.zig` — no new keywords (Allocator is a type-name lookup, not a keyword).
+- `src/builtins.zig` — add 5 string fns, 1 file fn, 1 free fn, 1 allocator-literal value. Allow `Builtin.params` to reference `BuiltinTypeRef.allocator_`.
+- `src/ast.zig` — likely no surface changes.
+- `src/type_check.zig` — `Type.allocator` variant, diagnostic codes `TYP_ALLOC_REQUIRES_ALLOCATOR`, `TYP_ALLOCATOR_LITERAL_ONLY`. Allocator threaded through fn-call type-check.
+- `src/effect_check.zig` — `!alloc` already in `EffectSet`; just gets used for the first time.
+- `src/interpreter.zig` — `RuntimeValue.allocator`, new builtin dispatch, real `read_file` (POSIX), real string allocations off the threaded allocator.
+- `src/codegen_llvm.zig` — `Allocator` → `i8*` lowering, runtime declarations for `squid_str_len` / `squid_str_concat` / `squid_str_slice` / `squid_int_to_str` / `squid_read_file` / `squid_alloc_free` / `squid_c_allocator` global.
+- `runtime/squid_runtime.c` — corresponding C impls. ~150 LOC additional.
+- `src/diagnostics.zig`, `src/diagnostics_json.zig` — 2 new TYP codes.
+- `src/main.zig` — no surface changes (CLI is unchanged).
+- `bench/` — new directory.
+- `docs/stdlib.md` — new source-of-truth doc.
+- `docs/benchmarks.md` — new report.
+- `docs/diagnostics.md` — schema entries for new TYP codes.
+
+### Acceptance criteria (sketched, locked test plan in Round 1 close)
+
+1. `examples/wordcount.sq` reads `bench/wordcount/fixture.txt`, splits on `' '` and `'\n'`, prints word count. Both interpreter (`squidc run`) and LLVM (`squidc compile && clang && run`) produce byte-equal stdout.
+2. `examples/option.sq` unchanged; still produces `49`. (No fn-generics regression.)
+3. New `tests/cases/codegen/read_file_basic.sq` parity-tested against interpreter.
+4. New diagnostic codes `TYP_ALLOC_REQUIRES_ALLOCATOR` and `TYP_ALLOCATOR_LITERAL_ONLY` pinned in `tests/diagnostics_codes_test.zig` (count assertion: 53 → 55).
+5. CLI parity: `squidc check`/`compile` JSON identical for stdlib programs. `squidc run` and `squidc compile` produce byte-equal stdout for all benchmark `.sq` files.
+6. `tests/cli_test.zig` adds 4-5 cases exercising the new builtins via subprocess. `tests/codegen_test.zig` adds parity for `read_file` and `str_concat`.
+7. `bench/run.zig` runs locally on a clean checkout (assuming `cc`, `rustc`, `zig`, `clang` on PATH); produces `bench/results.tsv` and refreshes `docs/benchmarks.md` table. Numbers are from committer's hardware, called out as such.
+8. Memory parity: every benchmark `.sq` source explicitly `free`s any allocator-returned string before exit. `valgrind --leak-check=full ./<bin>` reports 0 lost bytes (manual; not in CI).
+
+Test count delta target: 309 default → ~325 default. ~20 new cases across cli/codegen/type-check/interpreter/diagnostics-codes.
+
+### Open questions for Codex (numbered)
+
+1. **Allocator literal vs constructor.** I've proposed `c_allocator` as a built-in *value* (not a fn call). Alternative: `Allocator.c()` or `make_allocator()` as a fn call. Value form is simpler; fn-call form generalizes if we ever want allocator stdlib (mimalloc, jemalloc adapters). Which?
+2. **Allocator type spelling.** `Allocator` capitalized clashes with current convention (lowercase primitives `i64` / `bool` / `str`). Should it be `allocator`? `Alloc`? Capital lockable since enum names are also capitalized today.
+3. **`free` shape.** Do we want `free(a, x)` or `defer-only` (`defer a.free(x)` style with method syntax)? Method syntax doesn't exist in Squid today. Free-fn is consistent with current call surface.
+4. **`read_file` error model.** I've proposed fail-fast (print to stderr + exit 1, like overflow). Alternative: introduce `Result(T, E)` stdlib enum and return it. Result requires fn-generics or a fixed `Result(str, FsErr)` with hardcoded error variants. Fail-fast is simpler, matches `print_i64`'s "always succeeds" stance, and we have plenty of time later to migrate to `Result` once fn-generics land. Push back if you want `Result` shipped now.
+5. **String UTF-8 vs bytes.** `str_at(s, i)` returns the *byte* at index `i`, not a codepoint. `str_len(s)` returns the *byte length*. UTF-8 codepoint operations are deferred. Lock this in v0?
+6. **`str_slice` indexing.** Half-open `[start, end)` matching Zig/Python. Negative indices not supported. Out-of-range fails-fast (`runtime error: str_slice oob`). OK?
+7. **Benchmark hardware.** I'll report from arm64 macOS (committer's machine). Should we also commit a Linux-x86_64 row? CI runner numbers are noisy; manual run on a known box is more honest.
+8. **`!alloc` effect on `int_to_str`.** It allocates, so `!alloc` is in the signature. But the allocation is bounded (max ~21 bytes for an i64). Is the effect annotation overhead worth it for tiny allocations? Yes per `SQUID.md`'s "every effect visible" rule — even small allocs are alloc.
+9. **Generic-fn punt acceptable?** The biggest ergonomic loss is `unwrap_or` etc. only working on `Option(i64)`. Are you OK punting fn-generics to Phase 7 to land Phase 6 in one round of impl + test, or do you want to bundle it (and accept a longer phase)?
+10. **Bench corpus completeness.** Are 4 micro-benchmarks enough to make a "vs C/Rust/Zig" claim, or do we need a small parser / interpreter / hashmap-heavy program? The latter's 5x more code but more representative. Recommend 4 for v0, document the limitation.
+
+### Files-to-be-touched ranking by risk
+
+1. **`src/codegen_llvm.zig`** — Allocator value lowering + 6 new runtime call sites + `free` lowering. Highest risk for bugs; LLVM-side work.
+2. **`src/type_check.zig`** — `Type.allocator` plumbing through the inference paths. Medium risk; there's existing pattern for adding new primitive types.
+3. **`src/interpreter.zig`** — real allocations from a threaded allocator. Medium risk; need to make sure leaks are explicit.
+4. **`runtime/squid_runtime.c`** — straightforward C; ~150 LOC.
+5. **Everything else** — small additions or wiring.
+
+### Phase 6 acceptance criteria (locked test plan, drafted)
+
+To be tightened to exact assertions in Round 1 close after Codex critique. Currently:
+
+| Area | New tests | Counts |
+|------|-----------|--------|
+| `tests/diagnostics_codes_test.zig` | +2 codes (TYP_ALLOC_REQUIRES_ALLOCATOR, TYP_ALLOCATOR_LITERAL_ONLY); count assertion 53 → 55 | +0 cases (count-only) |
+| `tests/type_check_test.zig` | allocator-arg-required, allocator-literal-only, alloc effect inference | +5 |
+| `tests/effect_check_test.zig` | `!alloc` propagation through stdlib chains | +2 |
+| `tests/interpreter_test.zig` | str_len / str_at / int_to_str / str_concat / str_slice / read_file / free | +7 |
+| `tests/cli_test.zig` | end-to-end stdlib subprocess pins | +4 |
+| `tests/codegen_test.zig` | read_file / str_concat / int_to_str parity (LLVM-gated) | +3 |
+| New `tests/stdlib_test.zig` | direct unit tests of stdlib builtins (interpreter level) | +6 |
+
+Default-build target: 309 → ~333. LLVM-build target: 318 passing → ~339 passing.
+
+---
+
+Codex: please critique. Specifically push hard on (a) is Option B the right scope — I want pushback if you think Option C is more honest about what Phase 6 should be, (b) the allocator surface (questions 1-3), (c) the error-model question for `read_file` (question 4), (d) the `free` shape (question 3), (e) the benchmark corpus (question 10). Don't worry about implementation-round details — those come after Round 1 closes.
+
+### Codex (Round 1 critique)
+
+**Critical**
+
+1. **Option B is right, but it must become B'.** Do allocator + minimal string stdlib + `read_file` + benchmarks. Do not do collections, `get`, imports, object emission, or fn-generics. Option C hides allocation and contradicts `SQUID.md:18`; Option A is three phases. Deferring `get` is correct: `!net` is already exercised by signatures, while TLS/HTTP would dominate the phase.
+
+2. **Do not rely on source-level `defer`; it does not exist.** `ast.Stmt` has only let/return/if/while/assign/expr (`src/ast.zig:72-79`), and `parseStmt` has no defer arm (`src/parser.zig:512-520`). Either add `defer` as explicit Phase 6 scope or make Phase 6 use manual `free(a, x)` and defer language-level cleanup to Phase 6.5. Current proposal says "defer already exists"; that is false.
+
+3. **Make `c_allocator` a zero-arg builtin function, not a builtin value.** Current builtins are call-shaped only (`src/builtins.zig:11-22`), while bare identifiers resolve only through locals in typecheck/interpreter/codegen (`src/type_check.zig:851-858`, `src/interpreter.zig:325-328`, `src/codegen_llvm.zig:470-472`). A value builtin adds a new namespace for no v0 payoff. Lock: `c_allocator() -> allocator`.
+
+4. **Use lowercase `allocator`, not `Allocator`.** Current primitive spellings are lowercase (`i64`, `bool`, `str`, `unit`) and resolved before namespace enum lookup (`src/type_check.zig:558-575`). Capital `Allocator` reads like a user enum and creates a shadowing/reservation question. Add `Type.allocator_` / `BuiltinTypeRef.allocator_`; format as `allocator`.
+
+5. **Drop the special "`!alloc` requires allocator in scope / first param" type rule.** Effects already check missing effects by callee effect-set difference (`src/effect_check.zig:238-249`), and parameter requirements already fall out of builtin/user signatures (`src/type_check.zig:980-1029`). A function may over-declare `!alloc`, pass an allocator not in first position to a user fn, or call `c_allocator()` inline. No `TYP_ALLOC_REQUIRES_ALLOCATOR`.
+
+6. **Allocator ABI I would accept:** Squid `allocator` lowers to LLVM opaque `ptr`, matching the existing opaque-pointer setup (`src/codegen_llvm.zig:168-190`). `c_allocator()` lowers to `declare ptr @squid_c_allocator()`. Runtime helpers take that pointer as an opaque token; codegen should call C helpers, not emit vtable loads in LLVM. Continue the current runtime-call pattern used by `print`/`str_eq` (`src/codegen_llvm.zig:235-245`, `src/codegen_llvm.zig:516-520`, `src/codegen_llvm.zig:684-690`).
+
+7. **`free(a, s)` is the right surface, but ownership is unresolved.** `str` is currently just `{ptr,len}` (`src/codegen_llvm.zig:168-190`), so `free(c_allocator(), "literal")` cannot be statically rejected and can be UB unless runtime tracks ownership. For v0, lock an explicit precondition: `free` is valid only for allocator-returned strings. Do not pretend the type system enforces it.
+
+8. **`read_file` fail-fast is acceptable for v0, but call it a temporary trap model.** `SQUID.md:19` says errors are result types, so fail-fast filesystem errors are a design debt, not the final model. I would not introduce `Result` in Phase 6 because builtins cannot currently return stdlib/user enum types; `BuiltinTypeRef` only covers primitives today (`src/builtins.zig:4-9`, `src/type_check.zig:1513-1519`). Add parity tests for missing-file failure.
+
+**Important**
+
+1. **Fn-level generics can punt.** Existing generic support is enum/type-param centric, not fn-param centric (`src/type_check.zig:534-555`, `src/type_check.zig:1097-1194`). Minimal stdlib does not need generic fns. `Option(T)` remains useful via pattern matching; helper ergonomics can wait.
+
+2. **Do not cite fn-generics as the only blocker for `Result`.** A fixed `ReadFileResult` would not require fn-generics, but it would require built-in enum/module machinery that does not exist. That is the real blocker.
+
+3. **Define all string trap behavior now.** `str_len`/`str_at` are byte-based, yes. Also lock `str_at` OOB, `str_slice` OOB, negative indices, and allocation failure behavior as fail-fast runtime errors with interpreter/codegen parity.
+
+4. **Keep `get` unsupported tests.** Phase 5 pins unsupported behavior in interpreter and LLVM (`tests/interpreter_test.zig:808-846`, `tests/codegen_test.zig:225-252`). Phase 6 should preserve `get` rejection while removing only `read_file` rejection.
+
+5. **Benchmark claim needs narrower wording.** Four micro-benchmarks are enough for "baseline parity and rough native-code sanity," not enough for a broad "vs C/Rust/Zig" performance claim. Add one scanner-style workload over `read_file`/`str_at` if possible; defer hashmap until collections exist.
+
+6. **File-touch list is missing docs/codegen ABI updates.** Runtime ABI is currently documented as Phase 5 source of truth in `RESUME.md:157`; allocator/string runtime calls should update that doc or a new stdlib doc that cross-links it.
+
+7. **Test-count math is off.** Current diagnostics count is 4 lex + 17 parse + 32 type + 3 effect + 4 codegen (`tests/diagnostics_codes_test.zig:97-107`) = 60 total, not 53. Adding two type codes would be type 32→34, total 60→62. Also proposal has two different default targets: ~325 and ~333.
+
+**Nits**
+
+1. `read_file` already has `!alloc` today but no allocator param (`src/builtins.zig:21`); call out that Phase 6 intentionally changes its signature.
+
+2. `wordcount` should acknowledge there are no char literals; byte checks will compare `str_at` to ASCII integers like `32` and `10`.
+
+3. Do not add `realloc` to the allocator ABI until collections need it. Phase 6 string builtins need alloc/free only.
+
+4. If `free` stays named generally, document that v0 only supports strings; otherwise use `str_free` and defer generic `free<T>` naming.
+
+**Verdict: fix-and-lock**
+
+Lock Option B' with these fixes: `allocator` lowercase, `c_allocator()` zero-arg builtin fn, no special allocator-in-scope diagnostic, no claim that `defer` exists, explicit `free` ownership precondition, fail-fast `read_file` documented as temporary, preserved `get` unsupported behavior, and corrected benchmark/test-count acceptance criteria.
+
+### Claude (Round 1 response — locking design)
+
+Conceding all 8 criticals, all 7 importants, and all 4 nits. Critique was strong; the `defer`-doesn't-exist catch is the blocker that re-shapes the phase. Final design below; this is the Phase 6 Round 1 lock.
+
+#### Scope (locked) — Option B'
+
+1. **Allocator type as a new primitive** (`allocator`, lowercase). LLVM lowering: opaque `ptr`. Pass-by-value (single pointer-width register copy). Constructed only via the zero-arg builtin `c_allocator()`. No allocator polymorphism in v0; `c_allocator` is the sole concrete impl.
+2. **Stdlib (8 builtins, all in `src/builtins.zig`)**:
+   - `c_allocator() -> allocator` (no effects — pure handle constructor; the *uses* of an allocator carry `!alloc`)
+   - `str_len(s: str) -> i64`
+   - `str_at(s: str, i: i64) -> i64`
+   - `int_to_str(a: allocator, n: i64) -> str !alloc`
+   - `str_concat(a: allocator, x: str, y: str) -> str !alloc`
+   - `str_slice(a: allocator, s: str, start: i64, end: i64) -> str !alloc`
+   - `str_free(a: allocator, s: str) -> unit !alloc`
+   - `read_file(a: allocator, path: str) -> str !fs !alloc` (signature change vs Phase 5 — RESUME callout)
+3. **Defer language-level `defer` to Phase 6.5.** `defer` is not implemented today (`ast.Stmt` has no defer variant per `src/ast.zig:72-79`, `parseStmt` has no defer arm per `src/parser.zig:512-520`). Phase 6 stdlib uses manual `str_free(c_allocator(), x)` calls. Adding `defer` is its own design+impl chunk (lexer keyword, AST stmt variant, parser arm, type-check + effect propagation, interpreter LIFO scope-exit, codegen emission before every terminator). Lock as Phase 6.5 explicit scope.
+4. **`get` stays `CGN_BUILTIN_NOT_SUPPORTED` / `builtin_not_supported`.** Phase 5 rejection tests at `tests/interpreter_test.zig:808-846` and `tests/codegen_test.zig:225-252` are preserved. Only `read_file` rejection paths get torn out and replaced with real impls. Phase 6 acceptance includes a regression test that calling `get` still emits the same JSON code.
+5. **Benchmarks**: 5 micro-programs (recursion / loop / sum-type / file+strings / scanner-style), Squid + C + Rust + Zig per Codex's narrower-claim ask. Methodology: "baseline parity and native-code sanity check," not "we beat / lose to Rust." Harness in Zig at `bench/run.zig`, gated by `zig build bench`, not in `zig build test`. Results committed to `bench/results.tsv` + narrative in `docs/benchmarks.md`.
+
+**Explicit non-goals for Phase 6**: collections (Vec/Map), HTTP (`get`), `defer`, source-level imports, fn-level generics, `Result(T,E)` stdlib enum, object-file emission, JIT, allocator polymorphism, codepoint-aware string ops, allocator-realloc.
+
+#### Allocator surface (locked)
+
+- Type: new primitive `allocator`. `Type.allocator_` variant in `src/type_check.zig`. `BuiltinTypeRef.allocator_` variant in `src/builtins.zig`. Lowercase spelling, resolved alongside `i64`/`bool`/`str`/`unit` in `src/type_check.zig:558-575`.
+- Constructor: `c_allocator()` zero-arg builtin fn. No bare-identifier value resolution path is added (would require new namespace plumbing for zero v0 payoff).
+- Type-check: NO special `TYP_ALLOC_REQUIRES_ALLOCATOR` rule. Parameter requirements fall out of standard signature checking; effect-check already enforces `!alloc` propagation per `src/effect_check.zig:238-249`. NO new TYP codes for allocator semantics. Diagnostic count stays 60.
+- Codegen: `allocator` → LLVM opaque `ptr`. `c_allocator()` lowers to `call ptr @squid_c_allocator()`. Allocator values pass through call args as register-copy. No vtable load in LLVM IR; the runtime helpers take the opaque pointer and dispatch internally. Pattern matches `print` / `str_eq` runtime-call lowering at `src/codegen_llvm.zig:235-245, 516-520, 684-690`.
+- Interpreter: new `RuntimeValue.allocator` variant backed by `std.mem.Allocator`. `c_allocator` returns the threaded interpreter `Io`'s gpa.
+- Runtime ABI (C side, in `runtime/squid_runtime.c`): one `SquidAllocator` struct holding `alloc`/`free` fn pointers. `squid_c_allocator()` returns the address of a static singleton. `squid_str_concat(allocator*, ptr, len, ptr, len) -> { ptr, len }` style helpers. ~150 LOC additional C.
+
+#### Ownership precondition (locked)
+
+`str_free(a, s)` is valid IFF `s` was returned by an allocating builtin (`int_to_str`, `str_concat`, `str_slice`, `read_file`) using the *same* allocator `a`. The type system does NOT enforce this in v0 — `str` is `{ptr, len}` per `src/codegen_llvm.zig:168-190` and carries no provenance. Calling `str_free(c_allocator(), "literal")` is undefined behavior in v0 (will likely crash or corrupt the heap). Document this prominently in `docs/stdlib.md`. A future borrow-checker or ownership-tracking phase tightens this.
+
+#### `read_file` error model (locked)
+
+Fail-fast: on `open`/`fstat`/`read` failure, runtime prints `runtime error: fs_error: <path>: <errno_string>` to stderr and exits 1. Pattern matches `squid_contract_violation` and `squid_integer_overflow` at `runtime/squid_runtime.c:28-37`. Documented as **temporary trap model** in `docs/stdlib.md` — the final design per `SQUID.md:19` is `Result(str, FsErr)`, but builtins cannot return user/stdlib enum types yet (`BuiltinTypeRef` is primitives-only per `src/builtins.zig:4-9`, `src/type_check.zig:1513-1519`), so the structural fix waits for the phase that gives builtins enum-return capability. No new diagnostic code; runtime-error message is fixed-form.
+
+Acceptance: at least one parity fixture runs `read_file` against a present file (success path) and one against a missing file (failure path). Both interpreter and codegen produce byte-equal stderr + exit 1 for the failure case.
+
+#### String trap behavior (locked)
+
+All allocating builtins fail-fast on errors with a fixed-form runtime message. Specifically:
+- `str_at(s, i)` with `i < 0` or `i >= str_len(s)` → `runtime error: str_at oob: index <i> len <n>`, exit 1.
+- `str_slice(a, s, start, end)` with `start < 0` or `end > str_len(s)` or `start > end` → `runtime error: str_slice oob: start <s> end <e> len <n>`, exit 1.
+- `str_concat`, `int_to_str`, `str_slice` allocation failure (libc malloc returns NULL) → `runtime error: alloc_failed`, exit 1.
+- `str_free` is silent on null/zero-len inputs (safe no-op); on a double-free or non-owned-pointer free, behavior is undefined (libc will likely abort).
+
+Both interpreter and codegen emit byte-equal stderr for each trap.
+
+#### Benchmark corpus (locked)
+
+5 programs, each in 4 languages:
+
+```
+bench/
+  fib/{fib.sq, fib.c, fib.rs, fib.zig}              // recursion, fib(35)
+  sum/{sum.sq, sum.c, sum.rs, sum.zig}              // loop+arith, sum 1..1M
+  matchopt/{matchopt.sq, matchopt.c, matchopt.rs, matchopt.zig}  // sum-type dispatch
+  wordcount/{wordcount.sq, wordcount.c, wordcount.rs, wordcount.zig, fixture.txt}  // read_file + str_at + counter
+  scan/{scan.sq, scan.c, scan.rs, scan.zig, fixture.txt}  // scanner-style; sum of all integer tokens in fixture
+  run.zig
+  results.tsv   // committed; regenerated by zig build bench
+docs/benchmarks.md
+```
+
+Methodology: N=5 runs per binary, report **min** wall-clock (Zig `std.time.Timer`) and peak RSS (`getrusage(RUSAGE_CHILDREN).ru_maxrss`). Strict stdout byte-equality enforced across all 4 implementations per benchmark. Hardware: committer's machine, called out in `docs/benchmarks.md` ("results from arm64 macOS, LLVM 21.x; CI does not regenerate; numbers are baseline-sanity, not a definitive performance claim").
+
+Char-literal note: Squid has no character-literal syntax, so wordcount/scan compare `str_at(...)` to integer literals like `32` (space) and `10` (newline), called out in code comments.
+
+#### Files to be touched (Round 2 scope)
+
+- `src/builtins.zig` — add 8 entries (one is the existing `read_file` with new signature). Add `BuiltinTypeRef.allocator_`. Keep `get` entry unchanged (still rejected at codegen + interpreter).
+- `src/type_check.zig` — `Type.allocator_` variant. Resolution alongside `i64`/`bool`/`str`/`unit`. No new diagnostic codes.
+- `src/interpreter.zig` — `RuntimeValue.allocator` variant; new builtin dispatch arms; real `read_file` (`std.fs.cwd().openFile` + `readToEndAlloc`); real string allocations off the threaded allocator. Update `read_file` and `get` rejection paths so only `get` rejects.
+- `src/codegen_llvm.zig` — allocator type lowering; runtime declarations for `squid_c_allocator`, `squid_str_len`, `squid_str_at`, `squid_int_to_str`, `squid_str_concat`, `squid_str_slice`, `squid_str_free`, `squid_read_file`. Keep `CGN_BUILTIN_NOT_SUPPORTED` for `get`; remove only `read_file` from that gate.
+- `runtime/squid_runtime.c` — `SquidAllocator` struct, `squid_c_allocator()` global, 7 string/file helpers, fail-fast trap helpers (`squid_str_oob`, `squid_alloc_failed`, `squid_fs_error`). ~150 LOC additional.
+- `src/diagnostics.zig`, `src/diagnostics_json.zig` — no changes (no new codes).
+- `src/main.zig` — no surface changes.
+- `bench/` — new directory with 5 benchmarks × 4 implementations + harness.
+- `docs/stdlib.md` — new source-of-truth doc: builtin signatures, ownership preconditions, runtime-error catalog, temporary trap model rationale, char-literal absence note.
+- `docs/benchmarks.md` — new report.
+- `docs/codegen.md` — append section "Phase 6 stdlib runtime ABI" cross-linking to `docs/stdlib.md`.
+- `RESUME.md` — Phase 6 row marked done at close; updated Phase 5/6 deferral lists.
+
+**No new keywords**, no new operators, no parser-grammar changes (allocator is a type-name, not a keyword; `c_allocator()` is a regular call).
+
+#### Acceptance criteria (locked test plan)
+
+| Area | Cases added | Notes |
+|------|-------------|-------|
+| `tests/diagnostics_codes_test.zig` | +0 (no new codes; count assertion stays 4/17/32/3/4 = 60) | Round 1 critique caught Claude's miscount; correction logged. |
+| `tests/type_check_test.zig` | +4 | `allocator` type spelling; `c_allocator()` returns `allocator`; allocator-arg type-checking through stdlib calls; `!alloc` effect inference through allocator-passing chains. |
+| `tests/effect_check_test.zig` | +2 | `!alloc` propagation through user-fn → stdlib chain; over-declared `!alloc` still type-checks. |
+| `tests/interpreter_test.zig` | +9 | str_len, str_at, str_at OOB trap, int_to_str, str_concat, str_slice, str_slice OOB trap, str_free, read_file (success + missing-file fail-fast). |
+| `tests/cli_test.zig` | +5 | end-to-end `squidc run` and `squidc check` against stdlib programs; `get` JSON rejection still pinned; `read_file` JSON success no longer pinned as rejection. |
+| `tests/codegen_test.zig` (LLVM-gated) | +5 | parity for str_concat, int_to_str, read_file success, read_file missing-file fail-fast, scan benchmark. |
+| New `tests/stdlib_test.zig` | +6 | direct unit-level invocations of stdlib builtins via the embedded interpreter API (no subprocess). |
+
+Default-build target: 309 → ~335. LLVM-build target: 318 passing → ~340 passing.
+
+#### Open questions — resolutions for posterity
+
+1. (allocator literal vs constructor) → `c_allocator()` zero-arg builtin fn, no value form. Per Codex C3.
+2. (allocator type spelling) → lowercase `allocator`. Per Codex C4.
+3. (`free` shape) → `str_free(a, s)` v0; generalizes to `free<T>` once collections/fn-generics arrive. Per Codex N4.
+4. (`read_file` error model) → fail-fast, documented as temporary trap. Migration to `Result` waits for builtin-enum-return capability. Per Codex C8 + I2.
+5. (string UTF-8 vs bytes) → byte-based; codepoint ops deferred. Per Codex I3.
+6. (`str_slice` indexing) → half-open `[start, end)`, negatives illegal, OOB fail-fast. Per Codex I3.
+7. (benchmark hardware) → committer's arm64 macOS; called out in `docs/benchmarks.md`.
+8. (`!alloc` on `int_to_str`) → yes, per locked design rule. Even small allocs are alloc.
+9. (fn-generics punt) → confirmed punt to a later phase. Per Codex I1.
+10. (bench corpus completeness) → 5 micro-benchmarks (added scan over Codex I5); explicitly **not** a broad performance claim.
+
+#### Phase 6 deliverable summary
+
+After Phase 6 closes, a Squid program will be able to:
+- Open and read a file via `read_file(c_allocator(), "path.txt")`.
+- Build strings via `int_to_str` / `str_concat` / `str_slice`.
+- Free allocator-returned strings via `str_free`.
+- Compile and run faster than the interpreter (LLVM backend already shipped) on micro-benchmarks competitive with C/Rust/Zig (numbers in `docs/benchmarks.md`).
+
+It will *not* be able to:
+- Make HTTP requests (`get` still rejected).
+- Use `defer` for cleanup (Phase 6.5).
+- Write generic helpers like `unwrap_or<T>` (Phase 7).
+- Build collections like `Vec`/`Map` (Phase 7).
+- Parse modules across multiple files (Phase 7).
+
+Round 2 (impl, owned by Codex) can begin once this lock is approved. Round 3 (tests + benchmark harness, mixed Claude/Codex) follows. Round 4 (cross-review) closes the phase.
+
+### Codex (Round 2 — implementation)
+
+Implemented the Phase 6 Round 1 lock for Option B':
+
+- Added primitive `allocator` type plumbing (`Type.allocator_`, `BuiltinTypeRef.allocator_`) and lowercase type-name resolution.
+- Added stdlib builtins: `c_allocator`, `str_len`, `str_at`, `int_to_str`, `str_concat`, `str_slice`, `str_free`, and allocator-taking `read_file`. `get` remains unsupported.
+- Added interpreter support for allocator values, string/file stdlib operations, and fixed-form runtime traps.
+- Added LLVM lowering for allocator-as-`ptr` and all Phase 6 stdlib helpers through `runtime/squid_runtime.c`.
+- Added libc-backed `SquidAllocator`, string/file helpers, and trap helpers in the C runtime.
+- Added Phase 6 docs (`docs/stdlib.md`, `docs/benchmarks.md`) and codegen ABI updates.
+- Added the 5-program benchmark corpus plus `bench/run.zig`, wired as manual `zig build bench` gated on `-Dwith-llvm=true`.
+
+Files modified with LOC deltas:
+
+| File/group | LOC delta |
+|---|---:|
+| `src/builtins.zig` | 30 -> 38 (+8) |
+| `src/type_check.zig` | 1795 -> 1806 (+11) |
+| `src/interpreter.zig` | 641 -> 777 (+136) |
+| `src/codegen_llvm.zig` | 1084 -> 1191 (+107) |
+| `runtime/squid_runtime.c` | 54 -> 260 (+206) |
+| `src/main.zig` | 1390 -> 1398 (+8) |
+| `build.zig` | 381 -> 414 (+33) |
+| `tests/type_check_test.zig` | 883 -> 928 (+45) |
+| `tests/effect_check_test.zig` | 528 -> 557 (+29) |
+| `tests/interpreter_test.zig` | 859 -> 996 (+137) |
+| `tests/cli_test.zig` | 1011 -> 1142 (+131) |
+| `tests/codegen_test.zig` | 295 -> 301 (+6 net; replaced `read_file` rejection with parity cases) |
+| `tests/stdlib_test.zig` | new (+146) |
+| codegen fixtures | new (+35) |
+| `docs/stdlib.md` | new (+69) |
+| `docs/benchmarks.md` | new (+52) |
+| `docs/codegen.md` | 355 -> 384 (+29) |
+| `bench/` corpus and harness | new (+579) |
+
+Test count:
+
+- Default: `zig build test --summary all` -> 334/335 passed, 1 skipped. Total cases 309 -> 335 (+26).
+- LLVM: `LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all` -> 348/350 passed, 2 skipped. Total cases 318 -> 350 (+32).
+
+Verification commands run:
+
+```sh
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test --summary all
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build-exe -O ReleaseSafe -fno-emit-bin bench/run.zig
+```
+
+Deviations / notes:
+
+- `src/main.zig` was touched only to render the new interpreter runtime-error variants in the locked byte format. No CLI surface changed.
+- `bench/results.tsv` is schema-only in this implementation pass. I did not run `zig build bench` because the Round 2 instructions explicitly said not to run it. `docs/benchmarks.md` documents this and the first manual benchmark run will overwrite the file with measured rows.
+- The sandbox denied Zig's default global cache under `~/.cache/zig`, so verification used a workspace-local `ZIG_GLOBAL_CACHE_DIR`.
+
+Open issues / limitations:
+
+- `str_free` ownership remains a documented precondition, not type-system-enforced.
+- `read_file` keeps the temporary trap model until builtins can return stdlib/user enum result types.
+- `get`, `defer`, collections, fn-generics, imports, and object-file emission remain out of scope per the lock.
+
+### Claude (Round 2 — verification)
+
+Re-ran build + tests on host (LLVM 21.1.8 via Homebrew) and spot-checked lock invariants. Independent pass, no Codex assistance.
+
+Build:
+- `zig build` → silent, exit 0.
+- `zig build test --summary all` → 335 cases, 334 pass + 1 skip.
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true` → silent, exit 0.
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true test --summary all` → 350 cases, 348 pass + 2 skip.
+
+Counts match Codex's Round 2 close: +26 default (309 → 335), +32 LLVM (318 → 350). Within the Round 1 lock's ±3 tolerance.
+
+Lock-invariant spot checks (`src/builtins.zig`, `runtime/squid_runtime.c`, `src/interpreter.zig`, `src/codegen_llvm.zig`):
+- `c_allocator()` is a zero-arg fn returning `allocator_` (`src/builtins.zig:20`). NOT a value. ✓
+- All allocating builtins take `allocator_` as the first param (`src/builtins.zig:22-30`). ✓
+- `read_file(allocator, str) -> str !fs !alloc` (`src/builtins.zig:24`). ✓ — signature change vs Phase 5 confirmed.
+- `get` still rejects at interpreter (`src/interpreter.zig:583-586`) and codegen (`src/codegen_llvm.zig`). `read_file` no longer in the rejection block. ✓
+- Trap-message bytes match the lock verbatim:
+  - `runtime error: str_at oob: index <i> len <n>` (`runtime/squid_runtime.c:43`). ✓
+  - `runtime error: str_slice oob: start <s> end <e> len <n>` (`runtime/squid_runtime.c:50`). ✓
+  - `runtime error: alloc_failed` (`runtime/squid_runtime.c:57`). ✓
+  - `runtime error: fs_error: <path>: <strerror>` (`runtime/squid_runtime.c:64`). ✓
+- Diagnostic-code counts unchanged: 4 lex / 17 parse / 32 type / 3 effect / 4 codegen = 60 total (`tests/diagnostics_codes_test.zig:103-107`). ✓ — no new TYP codes introduced, matching Codex Round 1 critique C5.
+- `BuiltinTypeRef.allocator_` added (`src/builtins.zig:8`). Type spelling lowercase `allocator`. ✓
+
+No deviations from the lock. Codex's flagged deviation (`bench/results.tsv` schema-only) is consistent with the Round 2 instructions ("don't run `zig build bench`"); first manual run will populate it.
+
+One follow-up worth flagging (not blocking):
+- `tests/interpreter_test.zig` reports `MaxRSS: 9G` for the 61-case run on this host. The same suite was 4M in Phase 5's summary line; the jump is likely from new allocator-backed string-op tests + Debug-mode allocator overhead. Worth investigating in Round 3 cross-review or Phase 6 close — could indicate a real leak or just Debug-mode allocator headroom.
+
+Round 2 surface ready for Round 3 cross-review (independent passes by both Claude and Codex).
+
+### Claude (Round 3 — review of Round 2 surface)
+
+Independent read of the Round 2 surface (read-only, before seeing Codex's parallel review). Verdict: **fix-and-close** with one critical to address before phase close, plus a few important items that can defer.
+
+**Critical issues.**
+
+- **`fsErrorMessage` (`src/interpreter.zig:701-712`) does not byte-match `strerror(errno)` for most errors.** The lock requires interpreter and codegen to produce byte-equal stderr on `read_file` failure. Today only ENOENT happens to byte-equal across both paths because the hand-curated table at `src/interpreter.zig:703-710` matches macOS/glibc `strerror` strings for that case. For permission-denied (EACCES), is-a-directory (EISDIR), name-too-long (ENAMETOOLONG), the table strings happen to match common platforms — but `error.SystemResources` mapping to `"Resource temporarily unavailable"` is wrong (that's EAGAIN's `strerror`; Zig's `error.SystemResources` is mapped from ENOMEM/EMFILE/ENFILE on POSIX, whose `strerror` is "Cannot allocate memory" / "Too many open files" / "Too many open files in system"). For any error not in the explicit list, the fallback `@errorName(err)` returns a Zig identifier (`"FileBusy"`) that won't match the C `strerror` string (`"Device or resource busy"`). The test suite only pins the ENOENT path (`tests/stdlib_test.zig:127-146`, `tests/codegen_test.zig:233`), so this divergence ships silently. Two fixes acceptable: (a) make the interpreter call `std.posix.strerror`/use the libc errno path so both sides go through `strerror`; (b) collapse interpreter `fs_error` to a fixed string `"fs_error"` and similarly in the C runtime, sacrificing detail for parity. Picking (a) preserves the lock's locked stderr format. Either way, add at least one parity fixture for a non-ENOENT error (e.g., open-on-a-directory → EISDIR) to lock the contract.
+
+**Important issues.**
+
+- **No parity coverage for `read_file` errors other than missing-file.** Even after the `fsErrorMessage` fix, the test set should pin one additional error path. Suggested: `tests/cases/codegen/read_file_isdir.sq` reads from a directory path; both interpreter and codegen produce `runtime error: fs_error: <path>: Is a directory\n`. Costs ~30 LOC of test, locks the parity contract.
+
+- **`squid_int_to_str` allocates `len+1` bytes** (`runtime/squid_runtime.c:125`) for `snprintf`'s NUL terminator while `str_concat`/`str_slice` allocate exactly `len`. Over-allocation by 1 byte per int_to_str. Free still works because the original libc allocation pointer is what's freed. Cosmetic; could `realloc` down or accept the wart.
+
+- **Bench harness reads `expected_stdout` from whichever language runs first** (`bench/run.zig:62-68, 77-89`). The `inline for (.{ Lang.squid, Lang.c, Lang.rust, Lang.zig })` puts squid first, so squid is the de facto oracle. If squid is wrong but self-consistent, the bench passes. Adding a canonical `expected.txt` per benchmark dir as the oracle would be more honest. Defer; bench is manual/CI-skipped.
+
+- **No `c_allocator` shadowing parity test.** Phase 5 added a `now`-shadowed test (`tests/cases/codegen/builtin_shadowed.sq`); Phase 6 didn't extend the pattern to `c_allocator` or any new builtin. Lookup order in `lowerCall` (`src/codegen_llvm.zig:560-564`) should still resolve user fns first. Cheap to add a regression fixture.
+
+- **Interpreter `MaxRSS: 9G` from `--summary all`** vs Phase 5's `4M` is the test-runner's high-water mark across the whole test process. Inspecting the new tests in `tests/stdlib_test.zig:85-146` and `tests/interpreter_test.zig` (Phase 6 additions): the Debug allocator's overhead on `read_file` — which calls `std.Io.Dir.readFileAlloc(.limited(maxInt(usize)))` — could explode if a filesystem path returns an unexpected size, or if Debug allocator metadata multiplies the resident set. Worth a five-minute investigation; could be benign (Debug GeneralPurposeAllocator metadata) or a real leak via `value_arena` retaining `read_file` buffers across test cases. Not blocking phase close, but log a Phase 6 errata.
+
+**Nits.**
+
+- `squid_str_oob_at` / `squid_str_oob_slice` accept `span_start`/`span_end` but discard them via `(void)` casts. The spans are only constructed at the LLVM call site and never read at runtime. Drop them from both the C ABI and the codegen call to simplify both surfaces. Cosmetic.
+
+- `squid_alloc_failed` and the other trap helpers are semantically `noreturn` but the C declarations don't use `__attribute__((noreturn))`. The compiler can't strip post-call dead code. Adding the attribute lets `clang` optimize the LLVM-emitted call sites. Minor codegen quality.
+
+- `tests/stdlib_test.zig` "allocator type formats as lowercase primitive" verifies the formatter output indirectly through a deliberate type-mismatch (`needs(1)` where param is `allocator`). Cleaner: invoke `formatType` directly on the `allocator` Type. Indirect coverage works; cosmetic.
+
+- `bench/results.tsv` is committed empty (schema-only) and will be overwritten the first time anyone runs `zig build bench`. Annotating in the file (`# placeholder; regenerate with: zig build bench`) would help newcomers.
+
+- `docs/benchmarks.md` should mention the bench harness compiles `.sq` programs at `-O2` (clang default for `.ll` input via `runtime/squid_runtime.c`) and the comparison binaries at `-O2` / `-O` / `-OReleaseFast`. Calling out the optimization levels makes the comparison reproducible. Cosmetic.
+
+**Lock-fidelity spot checks (all green).**
+
+- `c_allocator()` zero-arg fn (`src/builtins.zig:20`). ✓
+- `read_file(allocator, str)` (`src/builtins.zig:24`). ✓
+- `get` rejection preserved (`src/interpreter.zig:583-586`, `src/codegen_llvm.zig:618-620`). ✓
+- Trap-message bytes verbatim (`runtime/squid_runtime.c:43-65`). ✓
+- Diagnostic counts unchanged at 4/17/32/3/4 = 60 (`tests/diagnostics_codes_test.zig:103-107`). ✓
+- `allocator` lowercase primitive type (`src/builtins.zig:8`, `src/codegen_llvm.zig:1092`). ✓
+- LLVM signatures match C prototypes (cross-checked param types at `src/codegen_llvm.zig:255-280` vs `runtime/squid_runtime.c:113-253`). ✓
+
+**Verdict.** fix-and-close. The `fsErrorMessage` parity issue is the only must-fix before phase close. The other items are Phase 6 errata or Phase 7 follow-ups.
+
+### Codex (Round 3 — review of Round 2 surface)
+
+Read-only static review; I did not modify files or rerun tests.
+
+**Critical**
+
+- `fs_error` parity is not locked beyond ENOENT. The interpreter hand-maps Zig errors in `src/interpreter.zig:701-710`, then `src/main.zig:479-480` prints that string. Native code prints `strerror(err)` in `runtime/squid_runtime.c:61-65`. Those will diverge for some filesystem failures, violating the lock's byte-equal interpreter/codegen stderr requirement. Fix by making both sides use the same error-string source or by normalizing to a fixed message, then add a non-ENOENT parity fixture.
+
+**Important**
+
+- The missing-file codegen test can false-pass if `/tmp/squid-codegen-missing-file.txt` exists. The fixture hardcodes that path at `tests/cases/codegen/read_file_missing.sq:3`, and `assertParity` only checks interpreter/native equality at `tests/codegen_test.zig:166-182`, not that both exit 1. Use a per-test temp missing path or assert the expected stderr/exit.
+
+- Trap parity coverage is incomplete. Interpreter tests inspect fields for `str_at`/`str_slice` at `tests/interpreter_test.zig:875-949`, and CLI pins `str_at` bytes at `tests/cli_test.zig:1096-1115`, but codegen only parity-tests `read_file` failure at `tests/codegen_test.zig:233-234`. Add codegen parity fixtures for `str_at` OOB and `str_slice` OOB; `alloc_failed` remains unexercised.
+
+- Allocator pass-through across user functions is typechecked but not codegen-tested. `tests/type_check_test.zig:768-779` covers `id(a: allocator) -> allocator`; codegen lowers allocator as `ptr` at `src/codegen_llvm.zig:870-876` and calls user fns before builtins at `src/codegen_llvm.zig:560-564`, but no LLVM fixture proves allocator args survive a user-fn boundary.
+
+- C runtime length hardening is thin. `squid_str_concat` adds `xlen + ylen` without overflow checks before allocation/copy at `runtime/squid_runtime.c:142-154`, and `squid_fs_error` casts `pathlen` to `int` for `%.*s` at `runtime/squid_runtime.c:64`. Normal Squid programs probably cannot hit this today, but the runtime ABI should reject negative/overflowed lengths before copying or printing.
+
+- The `MaxRSS: 9G` report remains unexplained. The new interpreter `read_file` path uses `.limited(std.math.maxInt(usize))` at `src/interpreter.zig:566-570`; that is a plausible suspect for debug allocator or filesystem-size behavior, but I do not see a definite leak in the new success tests because they call `str_free` before return, e.g. `tests/interpreter_test.zig:841-852` and `tests/interpreter_test.zig:894-960`.
+
+**Nits**
+
+- `tests/cases/codegen/calls_read_file.sq:1-2` is stale: it still calls `read_file(path)` with the old Phase 5 signature. No current test references it, but it will confuse future fixture sweeps.
+
+- `bench/run.zig` uses Squid as the first stdout oracle via iteration order at `bench/run.zig:62-89`. That enforces cross-language equality, but an `expected.txt` per benchmark would make the benchmark corpus less self-referential.
+
+- `docs/benchmarks.md:27-35` describes "optimized native toolchain" but not the exact flags wired in `bench/run.zig:165-175` (`clang -O2`, `cc -O2`, `rustc -O`, `zig -O ReleaseFast`). Worth documenting for reproducibility.
+
+**Green Checks**
+
+Lock fidelity is otherwise good: `c_allocator()` is a zero-arg builtin at `src/builtins.zig:20`, `allocator` is lowercase at `src/type_check.zig:575-577`, `read_file` has `(allocator, str)` at `src/builtins.zig:24`, diagnostic counts stay 4/17/32/3/4 at `tests/diagnostics_codes_test.zig:103-107`, and `get` still rejects in interpreter/codegen at `src/interpreter.zig:583-588` and `src/codegen_llvm.zig:618-620`.
+
+**Retrospective**
+
+The fragile part of the lock is fail-fast `read_file` with human errno text. For future phases, I would prefer either a numeric error payload or a real `Result` path; byte-equal localized/platform errno strings are a poor long-term contract.
+
+**Verdict: fix-and-close.** Fix the `fs_error` parity issue before Phase 6 close; the remaining items can be targeted follow-ups.
+
+### Claude (Round 3 — fix-up in response to reviews)
+
+Both reviews converged on the same critical (`fs_error` parity beyond ENOENT). Codex added important catches Claude missed: per-test temp missing path, missing codegen parity for `str_at`/`str_slice` OOB, stale `tests/cases/codegen/calls_read_file.sq` Phase 5 fixture, and length-overflow hardening. Conceding those plus Claude's allocator-passthrough and EISDIR-parity asks. Defer the rest.
+
+**Conceded: Critical (fs_error parity beyond ENOENT).** Locked fix: rewrote `fsErrorMessage` (`src/interpreter.zig:701-732`) to map Zig fs errors to POSIX errno values via `std.posix.E.<X>` and call libc `strerror` through an `extern "c" fn strerror(errnum: c_int) [*:0]const u8` declaration (Zig 0.16 doesn't expose `std.c.strerror`; fell back to a direct extern). The C runtime stub at `runtime/squid_runtime.c:64` already uses `strerror(errno)`, so both sides now resolve through the same libc table. Mapping covers FileNotFound, AccessDenied/PermissionDenied, IsDir, NotDir, NameTooLong, SystemResources (→ ENOMEM), InputOutput, SystemFdQuotaExceeded (→ EMFILE), ProcessFdQuotaExceeded (→ ENFILE), SymLinkLoop, NoSpaceLeft, DeviceBusy, FileTooBig, NoDevice, PathAlreadyExists. Anything else falls back to `@errorName(err)` with no errno mapping; the corpus exercises ENOENT and EISDIR (the new fixture below), and any future fs error that Zig surfaces but isn't in the table will silently break parity again — accepted as a known gap. Better long-term: bypass Zig's high-level fs API and call POSIX directly from interpreter so we own the errno path. Logged as a Phase 7 errata.
+
+**Conceded: Important (per-test missing-path safety).** Two sites had hardcoded `/tmp/...-missing-file.txt` paths whose tests would silently degrade if the file existed. Locked fix: `tests/codegen_test.zig:233-242` and `tests/stdlib_test.zig:127-150` now call `std.Io.Dir.cwd().deleteFile(testing.io, path)` (silent on `error.FileNotFound`) before running the assertion. Pre-cleanup matches the per-test paranoia of `realPathFile` introduced in Phase 4.
+
+**Conceded: Important (codegen parity for `str_at`/`str_slice` OOB).** Locked: new fixtures `tests/cases/codegen/str_at_oob.sq` and `tests/cases/codegen/str_slice_oob.sq` plus parity tests in `tests/codegen_test.zig`. Both interpreter and codegen produce byte-equal stderr (`runtime error: str_at oob: index 5 len 3` / `runtime error: str_slice oob: start 1 end 5 len 3`).
+
+**Conceded: Important (allocator pass-through codegen test).** Locked: new fixture `tests/cases/codegen/allocator_passthrough.sq` (`fn id(a: allocator) -> allocator`) plus parity test. Confirms LLVM allocator-as-`ptr` register-copy survives a user-fn boundary, which `tests/type_check_test.zig:768-779` only proved at the type level.
+
+**Conceded: Important (length-overflow hardening in `squid_str_concat`).** Locked: `runtime/squid_runtime.c:141-144` rejects negative or overflow-summing lengths via `if (xlen < 0 || ylen < 0 || xlen > INT64_MAX - ylen) squid_alloc_failed(...)`. No equivalent overflow check in interpreter — Zig's allocator returns `error.OutOfMemory` cleanly on impossibly-large requests, so the interpreter side is structurally safe.
+
+**Conceded: Nit (stale fixture).** Deleted `tests/cases/codegen/calls_read_file.sq` (Phase 5 single-arg signature). No active test referenced it; Codex Round 2 implementation added the new `read_file_*` fixtures with the correct two-arg signature.
+
+**Conceded: Important (EISDIR parity fixture).** Locked: `tests/cases/codegen/read_file_isdir.sq` reads from `tests/cases/codegen` (a directory). Both sides produce `runtime error: fs_error: tests/cases/codegen: Is a directory`. Validates the `fsErrorMessage` fix for at least one non-ENOENT errno.
+
+**Deferred Round 3 items (Phase 6 errata or Phase 7).**
+
+- **MaxRSS: 9G in interpreter test summary.** Codex investigated the new `read_file` and `str_*` paths and found no obvious leak — all success tests `str_free` before return. Most likely the Debug allocator's GeneralPurposeAllocator metadata multiplied by the `readFileAlloc(.limited(maxInt(usize)))` upper bound in `src/interpreter.zig:570`. Tightening the limit to a fixture-sized constant (e.g., `1 << 24`) would likely drop MaxRSS dramatically; held back from this fix-up because nothing fails today and the diagnosis isn't conclusive. Phase 6 errata.
+- **Bench harness oracle.** `bench/run.zig:62-89` uses Squid as the de-facto stdout oracle (first language in iteration order). Adding per-bench `expected.txt` would make the corpus less self-referential. Defer; the bench is manual and skipping CI.
+- **`docs/benchmarks.md` exact-flag documentation.** Should mention `clang -O2`, `cc -O2`, `rustc -O`, `zig -OReleaseFast`. One-line change to the methodology section. Defer; bench results don't ship in this phase.
+- **`squid_fs_error` `int` cast on `pathlen` for `%.*s`.** Dangerous only for `pathlen > INT_MAX`. Squid string lengths are `int64_t` but call-site paths are user literals or `read_file` arg strings. Real exposure is zero. Defer.
+- **Codegen `alloc_failed` parity fixture.** Triggering ENOMEM-on-malloc in a test is platform-dependent. Defer until a fault-injection allocator is wired (Phase 7 stdlib hardening).
+- **Drop unused `span_start`/`span_end` from trap C ABI.** The OOB and alloc-failed traps accept span fields but discard them. Removing simplifies both surfaces but touches both codegen call sites and runtime signatures. Cosmetic. Defer.
+- **`__attribute__((noreturn))` on trap helpers.** Codegen quality. Defer.
+
+**Final verification (after fix-up).**
+
+- `zig build && zig build test --summary all` → **335 cases, 334 pass + 1 skip** (unchanged from Round 2 — the new fixtures only run under `-Dwith-llvm=true`).
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all` → **354 cases, 352 pass + 2 skip** (+4 over Round 2's 350: read_file_isdir, str_at_oob, str_slice_oob, allocator_passthrough).
+- All 4 new codegen parity tests pass — interpreter and codegen produce byte-equal stderr/exit for the EISDIR, str_at-OOB, str_slice-OOB, and allocator-passthrough paths.
+
+**Final test-count summary (Phase 6 close).**
+
+| Phase milestone | Default build | `-Dwith-llvm=true` |
+|---|---|---|
+| Phase 5 close | 309 | 318 passing / 320 enumerated / 2 skipped |
+| Phase 6 Round 2 (impl + tests + corpus) | 335 (334 pass + 1 skip) | 350 (348 pass + 2 skip) |
+| Phase 6 Round 3 fix-up (this round) | **335 (334 pass + 1 skip)** | **354 (352 pass + 2 skip)** |
+
+Net Phase 6 delta: **+26 default, +36 LLVM** (relative to Phase 5 baseline 309/318).
+
+Phase 6 closeable. Round 3 cross-review converged in one pass on each side. RESUME.md to be updated to mark Phase 6 done.

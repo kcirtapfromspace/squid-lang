@@ -86,6 +86,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_interpreter_tests = b.addRunArtifact(interpreter_tests);
 
+    const stdlib_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/stdlib_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+            },
+        }),
+    });
+    const run_stdlib_tests = b.addRunArtifact(stdlib_tests);
+
     const effect_check_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/effect_check_test.zig"),
@@ -214,6 +226,26 @@ pub fn build(b: *std.Build) void {
     run_lsp_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
     run_lsp_tests.step.dependOn(b.getInstallStep());
 
+    const bench_step = b.step("bench", "Run Phase 6 native benchmark corpus");
+    if (!with_llvm) {
+        bench_step.dependOn(&b.addFail("zig build bench requires -Dwith-llvm=true").step);
+    } else {
+        const bench_exe = b.addExecutable(.{
+            .name = "squid-bench",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("bench/run.zig"),
+                .target = target,
+                .optimize = .ReleaseSafe,
+            }),
+        });
+        const run_bench = b.addRunArtifact(bench_exe);
+        run_bench.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+        run_bench.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+        if (llvm_info) |info| run_bench.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
+        run_bench.step.dependOn(b.getInstallStep());
+        bench_step.dependOn(&run_bench.step);
+    }
+
     var maybe_run_codegen_tests: ?*std.Build.Step.Run = null;
     if (with_llvm) {
         // Codegen tests subprocess `squidc run` for parity comparison; the
@@ -264,6 +296,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_interpreter_tests.step);
+    test_step.dependOn(&run_stdlib_tests.step);
     test_step.dependOn(&run_effect_check_tests.step);
     test_step.dependOn(&run_type_check_tests.step);
     test_step.dependOn(&run_cli_tests.step);

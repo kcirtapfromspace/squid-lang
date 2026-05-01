@@ -1,0 +1,11 @@
+fn id(a: allocator) -> allocator {
+    return a
+}
+
+fn main() !alloc -> i64 {
+    let a = id(c_allocator())
+    let s = int_to_str(a, 42)
+    let n = str_len(s)
+    str_free(a, s)
+    return n
+}

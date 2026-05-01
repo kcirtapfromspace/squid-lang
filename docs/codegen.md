@@ -80,6 +80,7 @@ message in `fields.detail`.
 | `i64` | `i64` | `i64` |
 | `bool` | `i1` | `i1` |
 | `str` | `{ ptr, i64 }` | `{ ptr, i64 }` |
+| `allocator` | `ptr` | `ptr` |
 | `unit` | `{}` | `void` |
 | enum | `{ i32, [N x i64] }` | same |
 
@@ -106,6 +107,7 @@ Payload fields are packed into the `[N x i64]` bag at word granularity:
 |---|---:|
 | `i64` | 1 |
 | `bool` | 1 |
+| `allocator` | 1 |
 | `str` | 2 |
 | `unit` | 0 |
 | enum | `1 + payload_words` |
@@ -315,18 +317,45 @@ Supported in both interpreter and LLVM backend:
 
 | Builtin | Lowering |
 |---|---|
+| `c_allocator() -> allocator` | `squid_c_allocator()` |
 | `print(s: str) !io -> unit` | `squid_print(s.ptr, s.len)` |
 | `now() !time -> i64` | `squid_now()` |
+| `str_len(s: str) -> i64` | `squid_str_len(s.ptr, s.len)` |
+| `str_at(s: str, i: i64) -> i64` | `squid_str_at(s.ptr, s.len, i, span.start, span.end)` |
+| `int_to_str(a: allocator, n: i64) !alloc -> str` | `squid_int_to_str(a, n, span.start, span.end)` |
+| `str_concat(a: allocator, x: str, y: str) !alloc -> str` | `squid_str_concat(a, x.ptr, x.len, y.ptr, y.len, span.start, span.end)` |
+| `str_slice(a: allocator, s: str, start: i64, end: i64) !alloc -> str` | `squid_str_slice(a, s.ptr, s.len, start, end, span.start, span.end)` |
+| `str_free(a: allocator, s: str) !alloc -> unit` | `squid_str_free(a, s.ptr, s.len)` |
+| `read_file(a: allocator, path: str) !fs !alloc -> str` | `squid_read_file(a, path.ptr, path.len, span.start, span.end)` |
 
 Rejected by the LLVM backend:
 
 | Builtin | Diagnostic |
 |---|---|
 | `get(s: str) !net -> str` | `CGN_BUILTIN_NOT_SUPPORTED` |
-| `read_file(s: str) !fs!alloc -> str` | `CGN_BUILTIN_NOT_SUPPORTED` |
 
-The interpreter reports `builtin_not_supported` at runtime for `get` and
-`read_file`.
+The interpreter reports `builtin_not_supported` at runtime for `get`.
+
+## Phase 6 Stdlib Runtime ABI
+
+Phase 6 extends the runtime ABI with allocator-passed stdlib helpers. See
+`docs/stdlib.md` for source-level signatures, ownership preconditions, and
+runtime-error text.
+
+| Symbol | Signature shape | Notes |
+|---|---|---|
+| `squid_c_allocator` | `SquidAllocator*(void)` | returns static libc-backed allocator singleton |
+| `squid_str_len` | `int64_t(const char*, int64_t)` | byte length |
+| `squid_str_at` | `int64_t(const char*, int64_t, int64_t, uint32_t, uint32_t)` | traps via `squid_str_oob_at` |
+| `squid_int_to_str` | `SquidStr(SquidAllocator*, int64_t, uint32_t, uint32_t)` | traps via `squid_alloc_failed` |
+| `squid_str_concat` | `SquidStr(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | allocates joined bytes |
+| `squid_str_slice` | `SquidStr(SquidAllocator*, const char*, int64_t, int64_t, int64_t, uint32_t, uint32_t)` | half-open byte slice; traps on bounds |
+| `squid_str_free` | `void(SquidAllocator*, const char*, int64_t)` | no-op for null/zero-length, otherwise allocator free |
+| `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, uint32_t, uint32_t)` | traps via `squid_fs_error` |
+| `squid_str_oob_at` | `void(uint32_t, uint32_t, int64_t, int64_t)` | fixed stderr + exit 1 |
+| `squid_str_oob_slice` | `void(uint32_t, uint32_t, int64_t, int64_t, int64_t)` | fixed stderr + exit 1 |
+| `squid_alloc_failed` | `void(uint32_t, uint32_t)` | fixed stderr + exit 1 |
+| `squid_fs_error` | `void(uint32_t, uint32_t, const char*, int64_t, int)` | fixed stderr + `strerror(errno)` + exit 1 |
 
 ## Diagnostics
 
@@ -347,7 +376,7 @@ Their JSON `primary` field is `null`.
 - No bitcode emission.
 - No LLVM optimization pipeline.
 - No recursive enum layouts.
-- Only `print` and `now` builtins lower to runtime calls.
+- `get` remains unsupported by design in Phase 6.
 - Host target triple only.
 - No debug info.
 - No multi-module codegen.

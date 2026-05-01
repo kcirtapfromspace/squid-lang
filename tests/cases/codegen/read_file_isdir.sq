@@ -1,0 +1,6 @@
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let s = read_file(a, "tests/cases/codegen")
+    str_free(a, s)
+    return 0
+}

@@ -1009,3 +1009,134 @@ test "squidc run: print_hello.sq prints to stdout" {
     try testing.expectEqualStrings("hello, world\n0\n", outcome.stdout);
     try testing.expectEqualStrings("", outcome.stderr);
 }
+
+test "squidc check: Phase 6 stdlib program is clean" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = str_concat(a, "ab", "cd")
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: Phase 6 string stdlib program prints main result" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = int_to_str(a, 12345)
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("5\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: read_file success returns byte count" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixture.txt", .data = "abcdef" });
+    var fixture_buf: [1024]u8 = undefined;
+    const fixture_len = try tmp.dir.realPathFile(testing.io, "fixture.txt", &fixture_buf);
+    const fixture = fixture_buf[0..fixture_len];
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let a = c_allocator()
+        \\    let s = read_file(a, "{s}")
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}}
+        \\
+    , .{fixture});
+    defer allocator.free(source);
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("6\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: str_at OOB prints byte-locked runtime message" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 {
+        \\    return str_at("abc", 9)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("runtime error: str_at oob: index 9 len 3\n", outcome.stderr);
+}
+
+test "squidc compile: get remains CGN_BUILTIN_NOT_SUPPORTED under LLVM" {
+    if (!build_options.with_llvm) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !net -> i64 {
+        \\    let _ = get("https://example.com")
+        \\    return 0
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"compile"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
+}

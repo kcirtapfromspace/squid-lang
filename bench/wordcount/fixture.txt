@@ -1,0 +1,3 @@
+Squid makes effects visible.
+Allocators are explicit and strings are bytes.
+This fixture has nineteen words for the benchmark.

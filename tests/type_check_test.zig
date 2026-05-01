@@ -757,6 +757,51 @@ test "string with escapes typechecks" {
     try expectClean(testing.allocator, source);
 }
 
+test "allocator primitive type spelling typechecks" {
+    const source =
+        \\fn keep(a: allocator) -> i64 { return 1 }
+        \\fn main() -> i64 { return keep(c_allocator()) }
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "c_allocator return type can be passed through allocator params" {
+    const source =
+        \\fn id(a: allocator) -> allocator { return a }
+        \\fn main() !alloc -> i64 {
+        \\    let a = id(c_allocator())
+        \\    let s = int_to_str(a, 7)
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "stdlib allocator arg uses normal parameter type checking" {
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let s = int_to_str(1, 2)
+        \\    return str_len(s)
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.type_mismatch});
+}
+
+test "alloc effect propagates through user fn to stdlib allocator builtin" {
+    const source =
+        \\fn make(a: allocator) !alloc -> str {
+        \\    return int_to_str(a, 42)
+        \\}
+        \\fn main() -> i64 {
+        \\    let s = make(c_allocator())
+        \\    return str_len(s)
+        \\}
+    ;
+    try expectGatedEffectKinds(testing.allocator, source, &.{.missing_effect});
+}
+
 // -----------------------------------------------------------------------------
 // Section 8: effect-check still works post-typecheck (gated layer)
 // -----------------------------------------------------------------------------

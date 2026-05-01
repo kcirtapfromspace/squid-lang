@@ -72,6 +72,8 @@ const FnInfo = struct {
 };
 
 const RuntimeFns = struct {
+    c_allocator_type: llvm.LLVMTypeRef,
+    c_allocator_value: llvm.LLVMValueRef,
     print_type: llvm.LLVMTypeRef,
     print_value: llvm.LLVMValueRef,
     now_type: llvm.LLVMTypeRef,
@@ -82,6 +84,20 @@ const RuntimeFns = struct {
     integer_overflow_value: llvm.LLVMValueRef,
     str_eq_type: llvm.LLVMTypeRef,
     str_eq_value: llvm.LLVMValueRef,
+    str_len_type: llvm.LLVMTypeRef,
+    str_len_value: llvm.LLVMValueRef,
+    str_at_type: llvm.LLVMTypeRef,
+    str_at_value: llvm.LLVMValueRef,
+    int_to_str_type: llvm.LLVMTypeRef,
+    int_to_str_value: llvm.LLVMValueRef,
+    str_concat_type: llvm.LLVMTypeRef,
+    str_concat_value: llvm.LLVMValueRef,
+    str_slice_type: llvm.LLVMTypeRef,
+    str_slice_value: llvm.LLVMValueRef,
+    str_free_type: llvm.LLVMTypeRef,
+    str_free_value: llvm.LLVMValueRef,
+    read_file_type: llvm.LLVMTypeRef,
+    read_file_value: llvm.LLVMValueRef,
 };
 
 const VariantLayout = struct {
@@ -138,6 +154,7 @@ const Codegen = struct {
     i64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
+    allocator_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
 
@@ -191,6 +208,7 @@ const Codegen = struct {
             .i64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
+            .allocator_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
             .fn_table = std.StringHashMap(FnInfo).init(arena),
@@ -199,6 +217,7 @@ const Codegen = struct {
         cg.i64_type = try cg.allocType(.i64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
+        cg.allocator_type = try cg.allocType(.allocator_);
         cg.unit_type = try cg.allocType(.unit_);
         cg.err_type = try cg.allocType(.err_);
         cg.runtime = try cg.declareRuntimeFns();
@@ -232,20 +251,38 @@ const Codegen = struct {
 
     fn declareRuntimeFns(self: *Codegen) !RuntimeFns {
         const void_params = [_]llvm.LLVMTypeRef{};
+        const c_allocator_params = [_]llvm.LLVMTypeRef{};
         const print_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty };
         const now_params = [_]llvm.LLVMTypeRef{};
         const contract_params = [_]llvm.LLVMTypeRef{ self.i32_ty, self.i32_ty, self.i32_ty };
         const overflow_params = [_]llvm.LLVMTypeRef{ self.i32_ty, self.i32_ty };
         const str_eq_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty };
+        const str_len_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty };
+        const str_at_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const int_to_str_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const str_concat_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const str_slice_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const str_free_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty };
+        const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
 
+        const c_allocator_type = llvm.functionType(self.ptr_ty, &c_allocator_params, false);
         const print_type = llvm.functionType(self.void_ty, &print_params, false);
         const now_type = llvm.functionType(self.i64_ty, &now_params, false);
         const contract_type = llvm.functionType(self.void_ty, &contract_params, false);
         const overflow_type = llvm.functionType(self.void_ty, &overflow_params, false);
         const str_eq_type = llvm.functionType(self.i32_ty, &str_eq_params, false);
+        const str_len_type = llvm.functionType(self.i64_ty, &str_len_params, false);
+        const str_at_type = llvm.functionType(self.i64_ty, &str_at_params, false);
+        const int_to_str_type = llvm.functionType(self.str_ty, &int_to_str_params, false);
+        const str_concat_type = llvm.functionType(self.str_ty, &str_concat_params, false);
+        const str_slice_type = llvm.functionType(self.str_ty, &str_slice_params, false);
+        const str_free_type = llvm.functionType(self.void_ty, &str_free_params, false);
+        const read_file_type = llvm.functionType(self.str_ty, &read_file_params, false);
         _ = void_params;
 
         return .{
+            .c_allocator_type = c_allocator_type,
+            .c_allocator_value = llvm.addFunction(self.llvm_module, "squid_c_allocator", c_allocator_type),
             .print_type = print_type,
             .print_value = llvm.addFunction(self.llvm_module, "squid_print", print_type),
             .now_type = now_type,
@@ -256,6 +293,20 @@ const Codegen = struct {
             .integer_overflow_value = llvm.addFunction(self.llvm_module, "squid_integer_overflow", overflow_type),
             .str_eq_type = str_eq_type,
             .str_eq_value = llvm.addFunction(self.llvm_module, "squid_str_eq", str_eq_type),
+            .str_len_type = str_len_type,
+            .str_len_value = llvm.addFunction(self.llvm_module, "squid_str_len", str_len_type),
+            .str_at_type = str_at_type,
+            .str_at_value = llvm.addFunction(self.llvm_module, "squid_str_at", str_at_type),
+            .int_to_str_type = int_to_str_type,
+            .int_to_str_value = llvm.addFunction(self.llvm_module, "squid_int_to_str", int_to_str_type),
+            .str_concat_type = str_concat_type,
+            .str_concat_value = llvm.addFunction(self.llvm_module, "squid_str_concat", str_concat_type),
+            .str_slice_type = str_slice_type,
+            .str_slice_value = llvm.addFunction(self.llvm_module, "squid_str_slice", str_slice_type),
+            .str_free_type = str_free_type,
+            .str_free_value = llvm.addFunction(self.llvm_module, "squid_str_free", str_free_type),
+            .read_file_type = read_file_type,
+            .read_file_value = llvm.addFunction(self.llvm_module, "squid_read_file", read_file_type),
         };
     }
 
@@ -513,6 +564,10 @@ const Codegen = struct {
         }
 
         if (builtins.lookup(node.callee.name)) |_| {
+            if (std.mem.eql(u8, node.callee.name, "c_allocator")) {
+                const no_args = [_]llvm.LLVMValueRef{};
+                return llvm.buildCall2(self.builder, self.runtime.c_allocator_type, self.runtime.c_allocator_value, &no_args, "c.allocator");
+            }
             if (std.mem.eql(u8, node.callee.name, "print")) {
                 const ptr = llvm.buildExtractValue(self.builder, args[0], 0, "str.ptr");
                 const len = llvm.buildExtractValue(self.builder, args[0], 1, "str.len");
@@ -524,12 +579,60 @@ const Codegen = struct {
                 const no_args = [_]llvm.LLVMValueRef{};
                 return llvm.buildCall2(self.builder, self.runtime.now_type, self.runtime.now_value, &no_args, "now");
             }
-            if (std.mem.eql(u8, node.callee.name, "get") or std.mem.eql(u8, node.callee.name, "read_file")) {
+            if (std.mem.eql(u8, node.callee.name, "str_len")) {
+                const s = self.strParts(args[0]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len };
+                return llvm.buildCall2(self.builder, self.runtime.str_len_type, self.runtime.str_len_value, &runtime_args, "str.len");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_at")) {
+                const s = self.strParts(args[0]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, args[1], self.constI32(node.span.start), self.constI32(node.span.end) };
+                return llvm.buildCall2(self.builder, self.runtime.str_at_type, self.runtime.str_at_value, &runtime_args, "str.at");
+            }
+            if (std.mem.eql(u8, node.callee.name, "int_to_str")) {
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], args[1], self.constI32(node.span.start), self.constI32(node.span.end) };
+                return llvm.buildCall2(self.builder, self.runtime.int_to_str_type, self.runtime.int_to_str_value, &runtime_args, "int.to.str");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_concat")) {
+                const x = self.strParts(args[1]);
+                const y = self.strParts(args[2]);
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], x.ptr, x.len, y.ptr, y.len, self.constI32(node.span.start), self.constI32(node.span.end) };
+                return llvm.buildCall2(self.builder, self.runtime.str_concat_type, self.runtime.str_concat_value, &runtime_args, "str.concat");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_slice")) {
+                const s = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], s.ptr, s.len, args[2], args[3], self.constI32(node.span.start), self.constI32(node.span.end) };
+                return llvm.buildCall2(self.builder, self.runtime.str_slice_type, self.runtime.str_slice_value, &runtime_args, "str.slice");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_free")) {
+                const s = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], s.ptr, s.len };
+                _ = llvm.buildCall2(self.builder, self.runtime.str_free_type, self.runtime.str_free_value, &runtime_args, "");
+                return llvm.getUndef(self.unit_ty);
+            }
+            if (std.mem.eql(u8, node.callee.name, "read_file")) {
+                const path = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], path.ptr, path.len, self.constI32(node.span.start), self.constI32(node.span.end) };
+                return llvm.buildCall2(self.builder, self.runtime.read_file_type, self.runtime.read_file_value, &runtime_args, "read.file");
+            }
+            if (std.mem.eql(u8, node.callee.name, "get")) {
                 return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = node.span } });
             }
         }
 
         unreachable;
+    }
+
+    const StrParts = struct {
+        ptr: llvm.LLVMValueRef,
+        len: llvm.LLVMValueRef,
+    };
+
+    fn strParts(self: *Codegen, value: llvm.LLVMValueRef) StrParts {
+        return .{
+            .ptr = llvm.buildExtractValue(self.builder, value, 0, "str.ptr"),
+            .len = llvm.buildExtractValue(self.builder, value, 1, "str.len"),
+        };
     }
 
     fn lowerVariantCtor(self: *Codegen, expr: *const ast.Expr, node: ast.VariantCtorExpr) !llvm.LLVMValueRef {
@@ -681,6 +784,7 @@ const Codegen = struct {
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef) anyerror!llvm.LLVMValueRef {
         return switch (ty.*) {
             .i64_, .bool_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
+            .allocator_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
             .str_ => blk: {
                 const lhs_ptr = llvm.buildExtractValue(self.builder, lhs, 0, "lhs.ptr");
                 const lhs_len = llvm.buildExtractValue(self.builder, lhs, 1, "lhs.len");
@@ -768,6 +872,7 @@ const Codegen = struct {
             .i64_ => self.i64_ty,
             .bool_ => self.i1_ty,
             .str_ => self.str_ty,
+            .allocator_ => self.ptr_ty,
             .unit_ => if (use == .return_) self.void_ty else self.unit_ty,
             .enum_ => (try self.layoutEnum(ty)).llvm_type,
             .type_param, .err_ => unreachable,
@@ -839,7 +944,7 @@ const Codegen = struct {
 
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         return switch (ty.*) {
-            .i64_, .bool_ => 1,
+            .i64_, .bool_, .allocator_ => 1,
             .str_ => 2,
             .unit_ => 0,
             .enum_ => blk: {
@@ -862,6 +967,7 @@ const Codegen = struct {
         if (std.mem.eql(u8, type_expr.name, "i64")) return self.i64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
+        if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
         if (std.mem.eql(u8, type_expr.name, "unit")) return self.unit_type;
 
         const decl_index = self.findEnumDeclIndex(type_expr.name) orelse unreachable;
@@ -983,6 +1089,7 @@ const Codegen = struct {
             .i64_ => try w.writeAll("i64"),
             .bool_ => try w.writeAll("bool"),
             .str_ => try w.writeAll("str"),
+            .allocator_ => try w.writeAll("allocator"),
             .unit_ => try w.writeAll("unit"),
             .enum_ => |enum_ty| {
                 try w.writeAll(self.enumDecl(enum_ty.decl_index).name);

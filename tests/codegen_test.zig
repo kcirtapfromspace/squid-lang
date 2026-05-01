@@ -218,6 +218,49 @@ test "codegen: builtin_shadowed.sq parity (user fn shadows builtin name)" {
     try assertParity(testing.allocator, "tests/cases/codegen/builtin_shadowed.sq");
 }
 
+test "codegen: str_concat stdlib parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/stdlib_str_concat.sq");
+}
+
+test "codegen: int_to_str stdlib parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/stdlib_int_to_str.sq");
+}
+
+test "codegen: read_file success parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/read_file_success.sq");
+}
+
+test "codegen: read_file missing-file fail-fast parity" {
+    // Paranoia: another test (or stale state from a prior run) could have created this
+    // path. assertParity only checks interpreter==native, so a coexisting file would
+    // silently degrade the test from a fail-fast pin into a happy-path comparison.
+    std.Io.Dir.cwd().deleteFile(testing.io, "/tmp/squid-codegen-missing-file.txt") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    try assertParity(testing.allocator, "tests/cases/codegen/read_file_missing.sq");
+}
+
+test "codegen: read_file on a directory (EISDIR) parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/read_file_isdir.sq");
+}
+
+test "codegen: str_at OOB fail-fast parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/str_at_oob.sq");
+}
+
+test "codegen: str_slice OOB fail-fast parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/str_slice_oob.sq");
+}
+
+test "codegen: allocator pass-through across user fn parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/allocator_passthrough.sq");
+}
+
+test "codegen: scan benchmark parity" {
+    try assertParity(testing.allocator, "bench/scan/scan.sq");
+}
+
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================
@@ -235,20 +278,6 @@ test "codegen: calls_get rejects with CGN_BUILTIN_NOT_SUPPORTED" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
-}
-
-test "codegen: calls_read_file rejects with CGN_BUILTIN_NOT_SUPPORTED" {
-    const allocator = testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/calls_read_file.sq", &tmp);
-    defer outcome.deinit(allocator);
-
-    try testing.expectEqual(@as(u8, 1), outcome.exit);
-    try testing.expectEqualStrings("", outcome.stdout);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"read_file\"") != null);
 }
 
 test "codegen: recursive enum rejects with CGN_RECURSIVE_ENUM" {

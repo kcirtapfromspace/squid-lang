@@ -5,6 +5,10 @@ const squid = @import("squid");
 const RunOk = struct { value: i64 };
 
 fn runSource(allocator: std.mem.Allocator, source: []const u8) !squid.RunResult {
+    return runSourceWithIo(.failing, allocator, source);
+}
+
+fn runSourceWithIo(io: std.Io, allocator: std.mem.Allocator, source: []const u8) !squid.RunResult {
     var lex_result = try squid.tokenize(allocator, source);
     defer lex_result.deinit(allocator);
     try testing.expectEqual(@as(usize, 0), lex_result.errors.len);
@@ -13,7 +17,7 @@ fn runSource(allocator: std.mem.Allocator, source: []const u8) !squid.RunResult 
     defer parse_result.deinit();
     try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
 
-    return squid.run(allocator, &parse_result.module);
+    return squid.runWithIo(io, allocator, &parse_result.module);
 }
 
 fn expectOk(allocator: std.mem.Allocator, source: []const u8, expected: i64) !void {
@@ -826,13 +830,53 @@ test "builtin: get(...) returns runtime builtin_not_supported with name='get'" {
     }
 }
 
-test "builtin: read_file(...) returns runtime builtin_not_supported with name='read_file'" {
+test "builtin: read_file(...) reads bytes and returns allocated str" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixture.txt", .data = "abc\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "fixture.txt", &path_buf);
+    const path = path_buf[0..path_len];
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let a = c_allocator()
+        \\    let s = read_file(a, "{s}")
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}}
+        \\
+    , .{path});
+    defer allocator.free(source);
+    const result = try runSourceWithIo(testing.io, allocator, source);
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 4), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "builtin: str_len returns byte length" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    return str_len("hello")
+        \\}
+    , 5);
+}
+
+test "builtin: str_at returns byte at index" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    return str_at("abc", 1)
+        \\}
+    , 98);
+}
+
+test "builtin: str_at OOB returns fixed runtime error fields" {
     const allocator = testing.allocator;
     const source =
-        \\fn load(path: str) !fs !alloc -> str { return read_file(path) }
-        \\fn main() !fs !alloc -> i64 {
-        \\    let _ = load("/etc/hosts")
-        \\    return 0
+        \\fn main() -> i64 {
+        \\    return str_at("abc", 3)
         \\}
         \\
     ;
@@ -840,9 +884,102 @@ test "builtin: read_file(...) returns runtime builtin_not_supported with name='r
     switch (result) {
         .ok => return error.ExpectedRuntimeError,
         .runtime_error => |e| {
-            try testing.expectEqual(squid.RuntimeErrorKind.builtin_not_supported, e.kind);
-            try testing.expect(e.builtin_name != null);
-            try testing.expectEqualStrings("read_file", e.builtin_name.?);
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 3), e.index);
+            try testing.expectEqual(@as(i64, 3), e.len);
+        },
+    }
+}
+
+test "builtin: int_to_str allocates string bytes" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = int_to_str(a, -1234)
+        \\    let n = str_len(s)
+        \\    str_free(a, s)
+        \\    return n
+        \\}
+    , 5);
+}
+
+test "builtin: str_concat allocates joined string" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = str_concat(a, "ab", "cd")
+        \\    let ok = s == "abcd"
+        \\    str_free(a, s)
+        \\    if ok { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "builtin: str_slice allocates half-open byte slice" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = str_slice(a, "abcdef", 2, 5)
+        \\    let ok = s == "cde"
+        \\    str_free(a, s)
+        \\    if ok { return 3 }
+        \\    return 0
+        \\}
+    , 3);
+}
+
+test "builtin: str_slice OOB returns fixed runtime error fields" {
+    const allocator = testing.allocator;
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    return str_len(str_slice(c_allocator(), "abc", 2, 5))
+        \\}
+        \\
+    ;
+    const result = try runSource(allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_slice, e.kind);
+            try testing.expectEqual(@as(i64, 2), e.start_index);
+            try testing.expectEqual(@as(i64, 5), e.end_index);
+            try testing.expectEqual(@as(i64, 3), e.len);
+        },
+    }
+}
+
+test "builtin: str_free accepts allocator-returned string" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = str_concat(a, "x", "y")
+        \\    str_free(a, s)
+        \\    return 7
+        \\}
+    , 7);
+}
+
+test "builtin: read_file missing path returns fixed fs_error fields" {
+    const allocator = testing.allocator;
+    const path = "/tmp/squid-phase6-definitely-missing-file.txt";
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let a = c_allocator()
+        \\    let s = read_file(a, "{s}")
+        \\    str_free(a, s)
+        \\    return 0
+        \\}}
+        \\
+    , .{path});
+    defer allocator.free(source);
+    const result = try runSourceWithIo(testing.io, allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.fs_error, e.kind);
+            try testing.expect(e.fs_error_message != null);
+            try testing.expectEqualStrings("No such file or directory", e.fs_error_message.?);
         },
     }
 }

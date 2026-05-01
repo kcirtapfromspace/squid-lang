@@ -22,7 +22,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 4.6 | Contracts (`requires` / `ensures` runtime-checked) | done | Phase 4.6 commit |
 | 4.7 | LSP (`squidc lsp`, JSON-RPC stdio, diagnostics + hover + formatting) | done | Phase 4.7 commit |
 | 5 | LLVM backend (`squidc compile`, opaque-pointer LLVM-C, runtime stubs) | done | Phase 5 commit |
-| 6 | Stdlib + benchmarks | pending | — |
+| 6 | Stdlib (allocator + 8 builtins + real `read_file`) + benchmarks corpus | done | Phase 6 commit |
 
 ## Workflow
 
@@ -60,11 +60,11 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 6 kickoff
+## Phase 7 kickoff
 
-Phase 5 LLVM backend is now closed (Round 1 design + critique, Round 2 implementation + LLVM-build fix-up, Round 3 tests + corpus, Round 4 cross-review + fix-up). Pick up next:
+Phase 6 stdlib + benchmarks is now closed (Round 1 design + Codex critique + Claude lock, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up). Phase 6 landed Option B' from the Round 1 lock: a primitive `allocator` type, 8 stdlib builtins (`c_allocator`, `str_len`, `str_at`, `int_to_str`, `str_concat`, `str_slice`, `str_free`, real `read_file`), a `bench/` corpus of 5 programs × 4 languages plus a Zig harness, and `docs/stdlib.md` + `docs/benchmarks.md`. Pick up next:
 
-- **Phase 6 (stdlib + benchmarks)**: Per `SQUID.md` thesis. Comparison vs C/Rust/Zig on the existing fib/option corpus plus stdlib primitives that Phase 5 deferred (string ops beyond `str_eq`, allocator-passed collections, file I/O via `read_file`, network via `get`). Phase 5's `CGN_BUILTIN_NOT_SUPPORTED` errors for `get` / `read_file` are the first-class signal that Phase 6 needs to wire real implementations.
+- **Phase 7 (TBD scope)**: Candidates per Phase 6 lock's explicit non-goals — `defer` (the dominant ergonomic gap; users currently hand-call `str_free`), `Result(T, E)` + builtins-returning-enums (the path off fail-fast `read_file`), fn-level generics (the path to `unwrap_or<T>` / a real `List(T)`), source-level imports (file = module per `SQUID.md:23`, currently builtins-only), real `get` (HTTP — TLS dependency story), or collections (`Vec`/`Map`, blocked on fn-generics). Pick scope at Phase 7 design round.
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
@@ -112,6 +112,23 @@ Specific Phase 5 deferrals that Phase 6 should pick up:
 - **`lowerCall` defensive `unreachable` → diagnostic.** Currently `unreachable` if neither user-fn nor builtin lookup matches at codegen. Frontend guarantees it's unreachable, but a future typecheck regression would silently abort instead of producing a clean diagnostic. Cheap one-line change.
 - **Static contract verification (SMT).** Already deferred from Phase 4.6; flagged again here because Phase 5's runtime asserts are the executable spec, not a substitute for proof.
 
+Specific Phase 6 deferrals that Phase 7 should pick up:
+- **`defer` keyword.** Phase 6 punted source-level `defer` (lexer keyword, AST stmt, parser arm, interpreter LIFO scope-exit, codegen emission before each terminator). Stdlib users currently hand-call `str_free(c_allocator(), x)` for each allocator-returned string. `defer` is the dominant ergonomic gap.
+- **`Result(T, E)` and builtins-returning-enums.** `read_file` is fail-fast in v0 (locked as **temporary trap model**). The structural fix requires builtins to be able to return user/stdlib enum types; today `BuiltinTypeRef` is primitives-only (`src/builtins.zig:4-9`). Until then, `read_file` exits-on-error (matched byte-for-byte across interpreter/codegen via libc `strerror`).
+- **Function-level generics.** Required for `unwrap_or<T>`, `Vec(T)`, `Map(K,V)`. Phase 6 stdlib is monomorphic-only (every alloc-returning builtin is fixed at `str`).
+- **Collections.** `Vec(T)` / `Map(K,V)` blocked on fn-generics + an allocator-realloc ABI (Phase 6 ABI is alloc/free only).
+- **Real `get` / HTTP.** Still rejected with `CGN_BUILTIN_NOT_SUPPORTED` (codegen) and `builtin_not_supported` (interpreter). TLS dependency story is the gating cost.
+- **Source-level `import`.** `file = module, explicit imports, no globs` (`SQUID.md:23`) is locked but unimplemented. Phase 6 stdlib lives as builtins (compiler-known names in `src/builtins.zig`), not as `.sq` files in a `std/` directory.
+- **POSIX-direct interpreter `read_file`.** Today the interpreter calls `std.Io.Dir.cwd().readFileAlloc` and maps Zig errors to errno via a hardcoded `fsErrorMessage` table (`src/interpreter.zig:701-732`); the C runtime calls `fopen`+`fread`+`strerror(errno)`. Errors not in the mapping table fall back to `@errorName(err)` with no errno → silent parity divergence. The Round 3 fix-up covered the common cases (ENOENT, EISDIR, EACCES, ENOTDIR, ENAMETOOLONG, ENOMEM, EIO, EMFILE, ENFILE, ELOOP, ENOSPC, EBUSY, EFBIG, ENODEV, EEXIST). Bypassing Zig's high-level fs API and calling POSIX `open`/`read` directly would let interpreter capture the real errno.
+- **MaxRSS: 9G in interpreter test summary.** New since Phase 6. Likely Debug GeneralPurposeAllocator overhead × `readFileAlloc(.limited(maxInt(usize)))` upper bound (`src/interpreter.zig:570`). Not a leak; tightening the limit to a fixture-sized constant should drop it. Cosmetic but worth investigating.
+- **Bench oracle.** `bench/run.zig` uses Squid's stdout as the de-facto oracle for cross-language byte-equality. Adding `bench/<name>/expected.txt` would be more honest. Defer; bench is manual / CI-skipped.
+- **`alloc_failed` codegen parity fixture.** Triggering ENOMEM-on-malloc in a test is platform-dependent. Defer until a fault-injection allocator is wired.
+- **Drop unused `span_start`/`span_end` from trap C ABI.** OOB and alloc-failed traps accept span fields but discard them. Cosmetic; touches both codegen call sites and runtime signatures.
+- **`__attribute__((noreturn))` on trap helpers.** Codegen quality only.
+- **`docs/benchmarks.md` exact-flag documentation.** Should mention `clang -O2`, `cc -O2`, `rustc -O`, `zig -OReleaseFast`. One-line change.
+- **`bench/results.tsv` placeholder.** Currently committed empty/schema-only; first manual `zig build bench` run will populate it. Adding a `# placeholder; run zig build bench` header would help newcomers.
+- **`squid_fs_error` `int` cast on `pathlen` for `%.*s`.** Risky only for `pathlen > INT_MAX`. Real exposure is zero; cosmetic.
+
 ## Phase 4 acceptance criteria — closed
 
 All ten acceptance criteria from the Phase 4 Round 1 lock are covered by `tests/cli_test.zig` (16 cases), `tests/type_check_test.zig` (52 cases — added 2 payload-sensitive tests), and the new `tests/diagnostics_codes_test.zig` (5 cases pinning all 53 stable codes). See `### Claude (Round 4 — fix-up in response to Codex review)` in `docs/duck-log.md` for the final test-count table and which Codex Round 4 callouts were resolved.
@@ -158,6 +175,24 @@ All locked Phase 5 acceptance criteria covered (per the Round 1 design lock + Co
 
 Test count delta: 295 → 309 default / 318 LLVM (+14 / +25 — 2 of the LLVM cases are explicit `-Dwith-llvm=false` skip-tests).
 
+## Phase 6 acceptance criteria — closed
+
+All locked Phase 6 acceptance criteria covered (per the Round 1 design lock + Codex's Round 1 fix-and-lock + Round 3 cross-review fix-up):
+- New primitive type `allocator` (lowercase). `Type.allocator_` variant, `BuiltinTypeRef.allocator_` variant. Resolved as a primitive type-name alongside `i64`/`bool`/`str`/`unit`. LLVM lowering: opaque `ptr`, pass-by-value (single register copy).
+- 8 stdlib builtins in `src/builtins.zig`: `c_allocator() -> allocator` (zero-arg constructor; pure), `str_len(s)`, `str_at(s, i)` (byte at index), `int_to_str(a, n) !alloc`, `str_concat(a, x, y) !alloc`, `str_slice(a, s, start, end) !alloc` (half-open `[start, end)`), `str_free(a, s) !alloc`, `read_file(a, path) -> str !fs !alloc` (signature change vs Phase 5).
+- `get(url) !net` stays rejected: `CGN_BUILTIN_NOT_SUPPORTED` (codegen) and `builtin_not_supported` (interpreter). Locked v0 non-goal.
+- C runtime `runtime/squid_runtime.c` (260 LOC): `SquidAllocator` struct (alloc/free fn pointers, no realloc), `squid_c_allocator()` returns address of static singleton wrapping libc malloc/free, 7 string/file helpers, fail-fast trap helpers (`squid_str_oob_at`, `squid_str_oob_slice`, `squid_alloc_failed`, `squid_fs_error`).
+- Locked stderr trap formats (byte-equal interpreter ↔ codegen): `runtime error: str_at oob: index <i> len <n>`, `runtime error: str_slice oob: start <s> end <e> len <n>`, `runtime error: alloc_failed`, `runtime error: fs_error: <path>: <strerror>`.
+- Interpreter `fsErrorMessage` (`src/interpreter.zig:701-732`) routes Zig fs errors through POSIX errno values + libc `strerror`, guaranteeing byte-equality with the C runtime's `strerror(errno)` for the mapped error set (ENOENT, EACCES, EISDIR, ENOTDIR, ENAMETOOLONG, ENOMEM, EIO, EMFILE, ENFILE, ELOOP, ENOSPC, EBUSY, EFBIG, ENODEV, EEXIST). Errors outside the mapping fall back to `@errorName(err)` (parity gap; logged as Phase 7 errata).
+- Ownership precondition documented (`docs/stdlib.md`): `str_free` is valid only on allocator-returned strings, NOT type-system-enforced.
+- No new diagnostic codes (counts stay 4/17/32/3/4 = 60). Allocator-arg requirements fall out of standard parameter checking; effect-check already enforces `!alloc` propagation.
+- Benchmark corpus: `bench/{fib,sum,matchopt,wordcount,scan}/` × 4 implementations (Squid + C + Rust + Zig) + `bench/run.zig` harness (compiles each, runs N=5, picks min wall-clock + peak RSS, asserts stdout byte-equality across all 4 impls, writes `bench/results.tsv`). Wired as `zig build bench` step gated on `-Dwith-llvm=true`; NOT run by `zig build test`. `bench/results.tsv` is schema-only until a manual run populates it.
+- New docs: `docs/stdlib.md` (signatures, ownership preconditions, runtime-error catalog, temporary-trap-model rationale, char-literal absence note); `docs/benchmarks.md` (methodology + results table + narrative); `docs/codegen.md` extended with "Phase 6 stdlib runtime ABI" section.
+- New corpus fixtures: `tests/cases/codegen/{stdlib_int_to_str,stdlib_str_concat,read_file_success,read_file_missing,read_file_isdir,str_at_oob,str_slice_oob,allocator_passthrough}.sq` + `read_file_fixture.txt`.
+- New `tests/stdlib_test.zig` with 6 cases (builtin table shape, allocator type formatting, pure str ops, alloc roundtrip-and-free, read_file success, read_file ENOENT).
+
+Test count delta: 309 default → 335 default (+26: 0 lex + 0 parse + 9 interp + 0 cgn-codes + 2 effect + 4 type + 5 cli + 6 stdlib + 0 fmt + 0 lsp); 318 → 354 LLVM (+36: same +26 default plus +10 codegen cases — read_file success/missing/isdir, str_at_oob, str_slice_oob, allocator_passthrough, str_concat, int_to_str, scan benchmark, and the new isdir + OOBs + passthrough added in Round 3 fix-up).
+
 ## Phase 4.6 acceptance criteria — closed
 
 All locked Phase 4.6 acceptance criteria covered:
@@ -176,10 +211,10 @@ Test count delta: 256 → 295 (+39 across Phase 4.6: +1 lexer + +7 parser + +6 i
 
 ## State of the repo right now
 
-After Phase 5 close:
-- `git log --oneline` shows Phase 0–4.7 commits plus three Phase 5 commits (Round 2 checkpoint, Round 3 tests, Phase 5 close).
-- Working tree clean (after Phase 5 close commit).
-- `zig build` and `zig build test` both green (**309 tests** in default build: 20 lexer + 28 parser + 52 interpreter + 24 effect_check + 59 type_check + 38 cli + 6 diagnostics_codes + 50 formatter + 32 lsp). With `-Dwith-llvm=true`: **318/320** tests pass (the +9 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
+After Phase 6 close:
+- `git log --oneline` shows Phase 0–5 commits plus the Phase 6 close commit.
+- Working tree clean (after Phase 6 close commit).
+- `zig build` and `zig build test` both green (**335 tests** in default build: 20 lexer + 28 parser + 61 interpreter + 26 effect_check + 63 type_check + 43 cli (1 skipped under LLVM-mode behavior pin) + 6 diagnostics_codes + 6 stdlib + 50 formatter + 32 lsp). With `-Dwith-llvm=true`: **352/354** tests pass + 2 skipped (the +19 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -207,8 +242,10 @@ After Phase 5 close:
 - `./zig-out/bin/squidc compile tests/cases/codegen/recursive_enum_rejected.sq` (LLVM build) emits `code:"CGN_RECURSIVE_ENUM"` + `enum_name:"Tree"` and exits 1.
 - `./zig-out/bin/squidc run examples/print_hello.sq` prints `hello, world\n0\n` (interpreter `print` parity, Phase 5).
 - `./zig-out/bin/squidc run` on a fn calling `get` directly (with `!net` declared) emits `runtime error: builtin_not_supported 'get' at <span>` and exits 1.
+- A program calling `read_file(c_allocator(), "no.txt")` (with `!fs !alloc`) compiled via `squidc compile` produces `runtime error: fs_error: no.txt: No such file or directory\n` to stderr and exits 1 — byte-equal to `squidc run` (Phase 6).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true bench` builds the bench harness; running it (manual) populates `bench/results.tsv` with min wall-clock + peak RSS for fib/sum/matchopt/wordcount/scan × {squid, c, rust, zig}.
 
-If any of those aren't true, fix that before starting Phase 6.
+If any of those aren't true, fix that before starting Phase 7.
 
 ## Phase 2 errata (for posterity)
 

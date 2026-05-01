@@ -526,3 +526,32 @@ test "errors across decls follow source order" {
         } },
     });
 }
+
+test "alloc effect propagates through user fn to stdlib chain" {
+    const source =
+        \\fn make() !alloc -> str {
+        \\    return int_to_str(c_allocator(), 1)
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    let _ = make()
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "make()",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "over-declared alloc effect with no allocations is accepted" {
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    return 0
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
