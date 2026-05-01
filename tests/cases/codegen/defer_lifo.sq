@@ -1,0 +1,5 @@
+fn main() !io -> i64 {
+    defer print("first")
+    defer print("second")
+    return 0
+}

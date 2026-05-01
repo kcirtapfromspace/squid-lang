@@ -42,6 +42,17 @@ test "contract words are reserved keywords" {
     }
 }
 
+test "defer is a reserved keyword" {
+    var r = try lex("defer deferred");
+    defer r.deinit(testing.allocator);
+
+    const expected = [_]squid.TokenKind{ .kw_defer, .ident, .eof };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
 test "punctuation and operators" {
     const src = "(){}, : . -> ! = == != < <= > >= + -";
     var r = try lex(src);

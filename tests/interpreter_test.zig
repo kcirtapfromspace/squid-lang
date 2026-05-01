@@ -790,6 +790,226 @@ test "contracts: clean run with both requires and ensures passing" {
     , 5);
 }
 
+test "defer fires in LIFO order within one scope" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer str_at("a", 1)
+        \\    defer str_at("abc", 4)
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 4), e.index);
+        },
+    }
+}
+
+test "defer in nested block fires on normal block exit" {
+    const source =
+        \\fn main() -> i64 {
+        \\    if true {
+        \\        defer str_at("a", 1)
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 1), e.index);
+        },
+    }
+}
+
+test "early return fires inner defer before outer defer" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer str_at("a", 1)
+        \\    if true {
+        \\        defer str_at("ab", 2)
+        \\        return 0
+        \\    }
+        \\    return 1
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 2), e.index);
+        },
+    }
+}
+
+test "while body defer fires at iteration block exit" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let i = 0
+        \\    while i < 1 {
+        \\        defer str_at("a", 1)
+        \\        i = i + 1
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 1), e.index);
+        },
+    }
+}
+
+test "runtime trap skips pending defers" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer str_at("a", 1)
+        \\    return str_at("abc", 9)
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 9), e.index);
+        },
+    }
+}
+
+test "ensures failure skips pending defers" {
+    const source =
+        \\fn f() -> i64
+        \\    ensures result == 1
+        \\{
+        \\    defer str_at("a", 1)
+        \\    return 0
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return f()
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| try testing.expectEqual(squid.RuntimeErrorKind.contract_violation, e.kind),
+    }
+}
+
+test "defer fires when unit function body falls through" {
+    const source =
+        \\fn cleanup() -> unit {
+        \\    defer str_at("a", 1)
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    cleanup()
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 1), e.index);
+        },
+    }
+}
+
+test "defer of pure expression is a silent no-op" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer 42
+        \\    return 7
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 7);
+}
+
+test "defer expression is evaluated at firing time" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let s = "a"
+        \\    defer str_at(s, 1)
+        \\    s = "abcd"
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 0);
+}
+
+test "deferred expression that traps aborts firing of older LIFO defers" {
+    // Phase 7 Round 3 lock-coverage (Codex Important #3): when a deferred
+    // expression itself traps, older defers (registered earlier; later in
+    // LIFO order) do NOT run. The most-recently-registered defer (idx 1)
+    // traps with index=4; the older defer (idx 0) would trap with index=9
+    // if it had run. Test pins the index=4 trap.
+    const source =
+        \\fn main() -> i64 {
+        \\    defer str_at("ab", 9)
+        \\    defer str_at("abc", 4)
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 4), e.index);
+        },
+    }
+}
+
+test "defer captures outer binding when shadowed by inner returning block" {
+    // Regression for Phase 7 Round 3 critical: outer-scope `defer str_at(s, 9)`
+    // must trap on the OUTER `s` ("ab", len 2) rather than the inner `s`
+    // ("abcdefghij", len 10) shadowed inside the returning if-block. If the
+    // shadow leaked, str_at(s=10-len, 9) would succeed and the test would
+    // fall through to ExpectedRuntimeError.
+    const source =
+        \\fn main() -> i64 {
+        \\    let s = "ab"
+        \\    defer str_at(s, 9)
+        \\    if true {
+        \\        let s = "abcdefghij"
+        \\        return 0
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(testing.allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, e.kind);
+            try testing.expectEqual(@as(i64, 9), e.index);
+        },
+    }
+}
+
 // ============================================================================
 // Phase 5: builtin parity (print, now, get/read_file → builtin_not_supported)
 // ============================================================================

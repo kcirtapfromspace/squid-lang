@@ -61,6 +61,15 @@ const Binding = struct {
     ptr: llvm.LLVMValueRef,
 };
 
+/// One pending `defer EXPR`. `binding_mark` is the `bindings.items.len` recorded
+/// at registration time so we can restore the binding stack to the defer's
+/// lexical scope before lowering, isolating outer-scope defers from inner-scope
+/// shadows.
+const DeferEntry = struct {
+    expr: *const ast.Expr,
+    binding_mark: u32,
+};
+
 const FnInfo = struct {
     decl: *const ast.FnDecl,
     param_types: []const *const Type,
@@ -160,6 +169,7 @@ const Codegen = struct {
 
     bindings: std.ArrayList(Binding) = .empty,
     arg_snapshots: std.ArrayList(Binding) = .empty,
+    defer_stack: std.ArrayListUnmanaged(DeferEntry) = .empty,
     fn_table: std.StringHashMap(FnInfo),
     type_cache: std.ArrayList(TypeCacheEntry) = .empty,
     in_flight_enums: std.ArrayList(EnumKey) = .empty,
@@ -348,6 +358,7 @@ const Codegen = struct {
         self.result_slot = null;
         self.bindings.clearRetainingCapacity();
         self.arg_snapshots.clearRetainingCapacity();
+        self.defer_stack.clearRetainingCapacity();
 
         const entry = llvm.appendBasicBlockInContext(self.context, fn_info.value, "entry");
         llvm.positionBuilderAtEnd(self.builder, entry);
@@ -392,15 +403,22 @@ const Codegen = struct {
         self.current_fn = null;
         self.current_return_type = null;
         self.pending_ensures = &.{};
+        self.defer_stack.clearRetainingCapacity();
     }
 
     fn lowerBlock(self: *Codegen, block: ast.Block) anyerror!void {
         const mark = self.bindings.items.len;
         defer self.bindings.shrinkRetainingCapacity(mark);
+        const defer_mark = self.defer_stack.items.len;
+        defer self.defer_stack.shrinkRetainingCapacity(defer_mark);
 
         for (block.stmts) |stmt| {
             if (self.currentBlockTerminated()) break;
             try self.lowerStmt(stmt);
+        }
+
+        if (!self.currentBlockTerminated()) {
+            try self.lowerDefersFrom(defer_mark);
         }
     }
 
@@ -419,6 +437,10 @@ const Codegen = struct {
                 _ = llvm.buildStore(self.builder, value, slot.ptr);
             },
             .return_ => |node| try self.lowerReturn(node),
+            .defer_ => |node| try self.defer_stack.append(self.arena, .{
+                .expr = node.expr,
+                .binding_mark = @intCast(self.bindings.items.len),
+            }),
             .if_ => |node| try self.lowerIf(node),
             .while_ => |node| try self.lowerWhile(node),
             .expr => |node| {
@@ -431,9 +453,11 @@ const Codegen = struct {
         const return_type = self.current_return_type orelse unreachable;
         const value = try self.lowerExpr(node.value);
         var ret_value = value;
+        var result_slot_for_return: ?Binding = null;
 
         if (self.pending_ensures.len != 0) {
             const result_slot = try self.createAllocaNamed(return_type, "result");
+            result_slot_for_return = result_slot;
             _ = llvm.buildStore(self.builder, value, result_slot.ptr);
             const previous_result = self.result_slot;
             const previous_snapshots = self.use_arg_snapshots;
@@ -449,8 +473,13 @@ const Codegen = struct {
                 const cond = try self.lowerExpr(clause.expr);
                 try self.emitContractCheck(cond, 1, exprSpan(clause.expr), "ens", @intCast(i));
             }
+        }
+
+        try self.lowerDefersFrom(0);
+
+        if (result_slot_for_return) |slot| {
             if (!isUnit(return_type)) {
-                ret_value = llvm.buildLoad2(self.builder, try self.lowerType(return_type, .value), result_slot.ptr, "result.ret");
+                ret_value = llvm.buildLoad2(self.builder, try self.lowerType(return_type, .value), slot.ptr, "result.ret");
             }
         }
 
@@ -458,6 +487,22 @@ const Codegen = struct {
             _ = llvm.buildRetVoid(self.builder);
         } else {
             _ = llvm.buildRet(self.builder, ret_value);
+        }
+    }
+
+    fn lowerDefersFrom(self: *Codegen, start: usize) !void {
+        var i = self.defer_stack.items.len;
+        while (i > start) {
+            i -= 1;
+            const entry = self.defer_stack.items[i];
+            // Restore the binding stack to the defer's registration scope so
+            // outer-scope defers don't see inner-scope `let` shadows that are
+            // still in `self.bindings` (lowerReturn is called from inside the
+            // inner-most lowerBlock, so its bindings haven't been popped yet).
+            const saved_len = self.bindings.items.len;
+            self.bindings.items.len = entry.binding_mark;
+            _ = try self.lowerExpr(entry.expr);
+            self.bindings.items.len = saved_len;
         }
     }
 

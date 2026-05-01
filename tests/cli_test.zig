@@ -86,7 +86,7 @@ test "squidc check emits NDJSON on stderr by default for hello.sq effect error" 
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -146,7 +146,7 @@ test "squidc check (default JSON) is silent on a clean module" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 0), outcome.exit);
@@ -167,7 +167,7 @@ test "squidc check JSON for type_mismatch carries expected/actual fields" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -193,7 +193,7 @@ test "squidc check JSON emits one line per error, in checker order" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -224,7 +224,7 @@ test "squidc check JSON for non_exhaustive_match includes enum and missing_varia
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -254,7 +254,7 @@ test "squidc check JSON for pattern_arity_mismatch carries enum and variant fiel
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -276,7 +276,7 @@ test "squidc check JSON for parse error" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -299,12 +299,36 @@ test "squidc check JSON for lex error (unterminated string)" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"lex\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"LEX_") != null);
+}
+
+test "squidc parse: defer emits canonical S-expression" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 {
+        \\    defer cleanup()
+        \\    return 0
+        \\}
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"parse"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stderr);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "(defer (call cleanup))") != null);
 }
 
 test "squidc run rejects --format with usage exit 2" {
@@ -385,7 +409,7 @@ test "squidc check JSON for unknown_effect carries effect field" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -408,7 +432,7 @@ test "squidc check JSON for duplicate_effect carries effect field" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -432,7 +456,7 @@ test "squidc check JSON for invalid_escape carries escape field" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -453,7 +477,7 @@ test "squidc check JSON for integer_too_large carries literal field" {
     var path_buf: [1024]u8 = undefined;
     const path = try writeSourceAndPath(&tmp, source, &path_buf);
 
-    var outcome = try runSquidc(allocator, &.{ "check" }, path);
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -1008,6 +1032,55 @@ test "squidc run: print_hello.sq prints to stdout" {
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expectEqualStrings("hello, world\n0\n", outcome.stdout);
     try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: defer fires before main result is printed" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !io -> i64 {
+        \\    defer print("cleanup")
+        \\    return 0
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("cleanup\n0\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: trap before defer suppresses defer print" {
+    // Phase 7 Round 3 lock-coverage: explicit `defer print("cleanup")` form
+    // demanded by Important #2. A trap from the body must NOT print "cleanup".
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !io -> i64 {
+        \\    defer print("cleanup")
+        \\    return str_at("ab", 9)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "cleanup") == null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "str_at oob") != null);
 }
 
 test "squidc check: Phase 6 stdlib program is clean" {

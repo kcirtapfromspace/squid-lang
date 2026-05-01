@@ -72,6 +72,7 @@ pub const Block = struct {
 pub const Stmt = union(enum) {
     let_: LetStmt,
     return_: ReturnStmt,
+    defer_: DeferStmt,
     if_: IfStmt,
     while_: WhileStmt,
     assign: AssignStmt,
@@ -88,6 +89,11 @@ pub const LetStmt = struct {
 
 pub const ReturnStmt = struct {
     value: *const Expr,
+    span: Span,
+};
+
+pub const DeferStmt = struct {
+    expr: *const Expr,
     span: Span,
 };
 

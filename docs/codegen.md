@@ -357,6 +357,23 @@ runtime-error text.
 | `squid_alloc_failed` | `void(uint32_t, uint32_t)` | fixed stderr + exit 1 |
 | `squid_fs_error` | `void(uint32_t, uint32_t, const char*, int64_t, int)` | fixed stderr + `strerror(errno)` + exit 1 |
 
+## Phase 7 Defer Lowering
+
+`defer` is lowered entirely in Squid IR generation; it adds no C runtime helper.
+The LLVM backend keeps a function-level stack of deferred AST expressions. A
+`defer expr` statement pushes `expr` and emits no IR at registration time.
+
+`lowerBlock` saves the stack length on entry. On non-terminated fall-through it
+lowers that block's local defers in reverse order, then shrinks the stack back to
+the saved mark. This gives each `while` iteration its own cleanup boundary.
+
+`lowerReturn` evaluates the return expression, emits `ensures` checks, then
+lowers the entire active defer stack in reverse order before emitting `ret`.
+Trap helpers still bypass defers because their fail blocks call the runtime trap
+and end in `unreachable`.
+
+See `docs/defer.md` for the source-level ordering and trap contract.
+
 ## Diagnostics
 
 | Code | Fields |

@@ -802,6 +802,28 @@ test "alloc effect propagates through user fn to stdlib allocator builtin" {
     try expectGatedEffectKinds(testing.allocator, source, &.{.missing_effect});
 }
 
+test "defer of typed stdlib cleanup call typechecks" {
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let s = str_concat(a, "a", "b")
+        \\    defer str_free(a, s)
+        \\    return str_len(s)
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "deferred call participates in integrated effect checking" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer print("cleanup")
+        \\    return 0
+        \\}
+    ;
+    try expectGatedEffectKinds(testing.allocator, source, &.{.missing_effect});
+}
+
 // -----------------------------------------------------------------------------
 // Section 8: effect-check still works post-typecheck (gated layer)
 // -----------------------------------------------------------------------------

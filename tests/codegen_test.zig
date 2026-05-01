@@ -182,6 +182,37 @@ fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void
     try testing.expectEqual(interp.exit, native.exit);
 }
 
+fn assertParityWithStdout(
+    allocator: std.mem.Allocator,
+    fixture_subpath: []const u8,
+    expected_stdout: []const u8,
+) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var native = try compileLinkRun(allocator, fixture_subpath, &tmp);
+    defer native.deinit(allocator);
+    var interp = try runInterpreter(allocator, fixture_subpath);
+    defer interp.deinit(allocator);
+
+    testing.expectEqualStrings(interp.stdout, native.stdout) catch |err| {
+        std.debug.print(
+            "stdout parity failed for {s}\n  interp: {s}\n  native: {s}\n",
+            .{ fixture_subpath, interp.stdout, native.stdout },
+        );
+        return err;
+    };
+    testing.expectEqualStrings(interp.stderr, native.stderr) catch |err| {
+        std.debug.print(
+            "stderr parity failed for {s}\n  interp: {s}\n  native: {s}\n",
+            .{ fixture_subpath, interp.stderr, native.stderr },
+        );
+        return err;
+    };
+    try testing.expectEqual(interp.exit, native.exit);
+    try testing.expectEqualStrings(expected_stdout, native.stdout);
+}
+
 // ============================================================================
 // Success / runtime-parity fixtures
 // ============================================================================
@@ -259,6 +290,36 @@ test "codegen: allocator pass-through across user fn parity" {
 
 test "codegen: scan benchmark parity" {
     try assertParity(testing.allocator, "bench/scan/scan.sq");
+}
+
+test "codegen: defer_basic.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_basic.sq", "hi\n0\n");
+}
+
+test "codegen: defer_lifo.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_lifo.sq", "second\nfirst\n0\n");
+}
+
+test "codegen: defer_early_return_cross_scope.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_early_return_cross_scope.sq", "inner\nouter\n7\n");
+}
+
+test "codegen: defer_while_iteration.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_while_iteration.sq", "tick\ntick\ntick\n0\n");
+}
+
+test "codegen: defer_after_ensures.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_after_ensures.sq", "after-ensures\n0\n");
+}
+
+test "codegen: defer_eval_time.sq parity and stdout" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_eval_time.sq", "second\n0\n");
+}
+
+test "codegen: defer_shadow.sq parity and stdout" {
+    // Regression for Phase 7 Round 3 critical: outer-scope defer must not
+    // resolve to an inner-scope `let` shadow when firing on early return.
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_shadow.sq", "outer\n0\n");
 }
 
 // ============================================================================

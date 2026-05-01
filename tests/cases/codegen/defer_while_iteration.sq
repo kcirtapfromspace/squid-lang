@@ -1,0 +1,8 @@
+fn main() !io -> i64 {
+    let i = 0
+    while i < 3 {
+        defer print("tick")
+        i = i + 1
+    }
+    return 0
+}

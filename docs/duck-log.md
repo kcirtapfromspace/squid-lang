@@ -7490,3 +7490,676 @@ Both reviews converged on the same critical (`fs_error` parity beyond ENOENT). C
 Net Phase 6 delta: **+26 default, +36 LLVM** (relative to Phase 5 baseline 309/318).
 
 Phase 6 closeable. Round 3 cross-review converged in one pass on each side. RESUME.md to be updated to mark Phase 6 done.
+
+## Phase 7 Round 1 — Design proposal (Claude)
+
+Phase 6 closed with the Phase 7 deferral list at `RESUME.md:115-131`. The dominant ergonomic gap is `defer`: stdlib users hand-call `str_free(c_allocator(), x)` for every allocator-returned string, so any non-trivial program is a soup of manual frees that bypasses the SQUID.md design rule (`SQUID.md:18`: "explicit allocators passed as args (Zig-style), `defer` for cleanup, no GC"). The other Phase 7 candidates (`Result(T,E)` + builtins-returning-enums, fn-level generics, source-level imports, real `get`/HTTP, collections) are bigger and partially blocked on each other (collections need fn-generics; `Result` over builtins needs the builtin-enum-return pathway; real `get` is a TLS-dependency rabbit hole). `defer` is the smallest scope that materially changes what programs look like — and unlike the others it is purely additive: no existing code breaks, no new effect, no ABI churn.
+
+**Proposed Phase 7 scope: `defer` keyword.** Single-statement form, lexically-block-scoped, LIFO firing on every block exit (normal fall-through and early `return`), interpreter + codegen parity. No block form, no `errdefer`, no defer-on-trap execution. Document as the canonical resource-cleanup primitive in `docs/defer.md`.
+
+### Why this is the right Phase 7 scope (vs. alternatives)
+
+The other candidates from the Phase 6 deferral list scoped:
+
+- **`Result(T, E)` + builtins-returning-enums.** Pulls in the builtin-enum-return pathway (`BuiltinTypeRef` is primitives-only per `src/builtins.zig:4-9`), a stdlib-vs-user-enum decision, and the `read_file` migration. Probably 2 phases; one to widen `BuiltinTypeRef` and add `Result` as a stdlib enum, one to migrate `read_file` and document the temporary-trap-model retirement. Don't bundle.
+- **Fn-level generics.** Required for `unwrap_or<T>` and any future `Vec(T)`/`Map(K,V)`. The biggest stdlib-ergonomics unlock but the most invasive typecheck change (existing generics are enum-decl-level only per `src/type_check.zig:534-555`). 1.5 phases minimum.
+- **Source-level `import`.** File-as-module is locked (`SQUID.md:23`) but unimplemented; touches the parser entry point, the module resolution path, and the diagnostic surface (cycle detection, missing-module errors). Phase-sized on its own.
+- **Real `get` / HTTP.** TLS dependency cost dwarfs everything else in v0. Stays `CGN_BUILTIN_NOT_SUPPORTED`.
+- **Collections.** Blocked on fn-generics + an allocator-realloc ABI extension. Two-phase prerequisite chain.
+
+`defer` is small enough to fit in one phase, large enough to materially reduce the friction of writing real programs against the Phase 6 stdlib, and structurally additive (no existing test changes; new tests + new fixtures only).
+
+### What `defer` does (locked)
+
+```squid
+fn main() !alloc -> i64 {
+    let a = c_allocator()
+    let s = str_concat(a, "hello, ", "world")
+    defer str_free(a, s)
+    print(s)
+    return 0
+    // str_free(a, s) fires here, before the actual ret
+}
+```
+
+Semantics:
+
+1. **Form**: `defer <expr>` — single expression following the `defer` keyword. The expression is treated as an expression statement (its value is discarded). One defer per source line (newline-terminated, like every other statement).
+2. **Scope**: lexical — the defer is bound to the *enclosing block* (`{ ... }`). When the block exits via any path (normal fall-through OR early `return` from anywhere in the block, including nested blocks), the deferred expression fires.
+3. **Order**: LIFO. Last `defer` registered in a scope is the first to fire.
+4. **Cross-scope on early return**: a `return` inside a nested block fires that block's defers, then each enclosing block's defers, all the way up to the function body, in LIFO order across all scopes. The nesting structure of the defers is preserved at firing time.
+5. **Effect propagation**: the deferred expression's effects flow into the enclosing function's effect-set exactly as they would if the expression were written inline at the block's exit point. No new effect rule; falls out of the existing `effect_check.collectEffectsInExpr` walker by adding a one-line case in `walkStmt`.
+6. **Ensures interaction**: defers run **AFTER** ensures, not before. The contract sees the value the caller will see; cleanup is post-contract.
+7. **Trap interaction**: when a runtime trap fires (`str_at` OOB, `str_slice` OOB, `alloc_failed`, `fs_error`, `contract_violation`, `integer_overflow`), the C runtime calls `exit(1)` and the interpreter propagates `RuntimeError` up — defers do NOT run. Documented as the v0 trap model; matches Zig's `unreachable` and `@panic` behavior.
+8. **Iteration scope**: each iteration of a `while` body is its own scope; defers fire at the end of every iteration (no leakage across iterations).
+9. **Order of operations on `return EXPR`**:
+   1. Evaluate `EXPR` → value `v`.
+   2. If function has ensures clauses: store `v` into `result` slot.
+   3. Evaluate ensures clauses (frozen args + `result`).
+   4. Walk the entire defer stack from current scope up to function entry, firing each in LIFO order across all enclosing scopes.
+   5. Emit `ret v` (codegen) / propagate `Outcome.returning` (interpreter).
+10. **Order of operations on normal block exit (no `return`)**: fire defers from the local block in LIFO order, then proceed to the next statement / block.
+
+### Why these semantics (vs. alternatives)
+
+- **Why single expression, not block form `defer { ... }`?** Block form is more general but also more complex: each `defer { ... }` is its own nested scope with its own bindings/defers/effects. The dominant v0 use case is `defer str_free(a, s)` — one call. Block form can land in a future phase if a real demand surfaces. Locking single-expression form keeps Phase 7 small and matches Go's surface (which has held up at scale).
+- **Why lexical block scope, not function scope?** Function-scoped (Go-style) is simpler in theory but wrong for the common pattern: a value bound inside an `if` block needs to be freed at the if-block exit, not at function exit. Lexical scope (Zig-style) maps directly to the existing `evalBlock` / `lowerBlock` scope-pop pattern.
+- **Why defer AFTER ensures, not before?** Ensures must observe the same value the caller will observe. If a defer fires before ensures, the value handed to ensures might reference freed memory (today this would actually NOT happen because Squid `str` is `{ptr,len}` value-typed, but the principle generalizes the moment we add references / heap collections). Locking "ensures sees the unmodified value, defers fire after" matches Zig's `defer` semantics relative to error-handling.
+- **Why no defer-on-trap?** Traps are `exit(1)` from C and `error.Trap`-equivalent in Zig. The point of a trap is "the program is corrupt; bail." Running cleanup after corruption is worse than leaking. Process exit returns memory to the OS anyway.
+- **Why no `errdefer`?** Squid has no error union type; `Result(T,E)` is Phase 8+. `errdefer` would have to wait for `Result` regardless. Lock the trap-ignores-defer rule now and revisit when `Result` arrives.
+
+### Surface / grammar
+
+- New keyword `defer` reserved in `src/lexer.zig:24-38` and added to `src/token.zig:34-46` as `TokenKind.kw_defer`.
+- New AST variant `ast.Stmt.defer_: DeferStmt` in `src/ast.zig:72-79` with `DeferStmt = struct { expr: *const Expr, span: Span }`.
+- New parser arm in `src/parser.zig:512-521` for `kw_defer`: consume the keyword, parse one expression (use `parseExpression`), construct `DeferStmt`. Single-line constraint: a newline between the deferred expression's end and the next stmt's start (the existing `parseBlock` newline handling already does this; no new constraint needed).
+- Reserved positions: `defer` as the *first token* of a statement only. `defer` inside an expression position is a `PRS_EXPECTED_EXPRESSION` (the lexer recognizes the keyword but `parsePrimary` doesn't accept it). No new diagnostic codes.
+- `defer return X` and `defer let X = ...` are naturally rejected because `parseExpression` rejects `return`/`let` tokens (they're statement-only). The error reaches the user as `PRS_EXPECTED_EXPRESSION` at the `return`/`let` token. Acceptable; users get a sensible message.
+- Pure-expression defers (`defer 42`, `defer x + y`) parse silently and are no-op cleanups. Not worth a diagnostic in v0; these will be rare in practice.
+
+### Type-check (locked)
+
+- `walkStmt` (`src/type_check.zig:741-846`): one-line case for `defer_` — `_ = try self.checkExpr(decl_index, env, node.expr, null, false)`. Same pattern as `.expr`. The deferred expression's type is checked but its value is discarded. No new TYP code.
+- No restriction on the deferred expression's type. `unit`/`i64`/`bool`/`str`/`allocator`/`enum_variant` all valid (their value is dropped at the discard point). Matches `.expr` semantics.
+
+### Effect-check (locked)
+
+- `walkStmt` in `src/effect_check.zig:166-181`: one-line case for `defer_` — `try self.walkExpr(caller_effects, fn_name_span, node.expr)`. Same pattern as `.let_`/`.return_`/`.expr`. Effects of the deferred expression flow into the enclosing function's effect-set exactly as if the call were inline.
+- This means `defer str_free(a, s)` inside a `fn main() !alloc -> i64 { ... }` requires `!alloc` in the function signature — which it already has via the bindings that needed it. Common case is zero new annotations needed.
+- No new EFF code.
+
+### Interpreter (locked)
+
+- `Interpreter` gains a function-level defer stack: `defers: std.ArrayListUnmanaged(*const ast.Expr) = .empty`, allocated in `callFunction` and freed at function exit.
+- `evalBlock` (`src/interpreter.zig:231-243`): on entry, save `defer_mark = self.defers.items.len`. On exit (after the for-loop):
+  - If the loop produced `Outcome.value` (normal fall-through): fire defers from `defers[defer_mark..end]` in reverse, propagating any `err` outcome but ignoring the discarded values; then `defers.shrinkRetainingCapacity(defer_mark)` and return `.{ .value = .unit }`.
+  - If the loop produced `Outcome.returning`: fire defers from `defers[defer_mark..end]` in reverse, then `shrink`, then propagate the returning outcome upward. The outer `evalBlock` does the same with its own slice; cumulative effect is LIFO across all scopes.
+  - If the loop produced `Outcome.err`: skip defer firing (matches the trap-ignores-defer rule). `shrink` to `defer_mark` so the function-level cleanup is consistent. Propagate the err.
+- `evalStmt` gains a `.defer_` arm: `try self.defers.append(self.gpa, node.expr); return .{ .value = .unit };`. Just registers; doesn't evaluate.
+- `callFunction` (`src/interpreter.zig:155-201`): the existing ensures-frame logic at lines 188-196 runs BEFORE the function-level defer stack is fully cleared. Order in callFunction:
+  1. Evaluate body via `evalBlock` (which already fires nested-block defers as it unwinds).
+  2. On `Outcome.returning v`: build ensures-frame with `result = v`, run ensures via `evalContracts`. If ensures fails, return error (defers in the outermost block still fire? — see lock note below).
+  3. The outermost `evalBlock` for the fn body has already fired the function-body defers (because returning propagates up through it). So by the time `callFunction` looks at the result, all defers have already executed.
+  - **Lock note**: there's a subtle ordering. The existing `evalBlock` walks defers *after* the body produces `Outcome.returning`, BEFORE the ensures evaluation in `callFunction` sees the value. Per the locked semantics (defers AFTER ensures), this is wrong as written — we need to defer the defer-firing until after ensures. Fix: thread the defer-firing through `callFunction` instead of `evalBlock` for the outermost body block; keep `evalBlock`'s defer-firing for nested blocks only.
+
+  Concretely:
+  - Add a `fire_defers_on_return: bool = true` flag to `evalBlock`, defaulting to true. `callFunction` calls `evalBlock` with `fire_defers_on_return = false` for the outermost body and handles the firing itself after ensures runs.
+  - Or simpler: split the outermost-block walk into `evalFnBody` that mirrors `evalBlock` but skips the returning-path defer fire.
+  - Pick whichever Codex prefers in Round 2; the Round 1 lock is "defers fire after ensures, regardless of which path" — implementation detail.
+
+### Codegen (locked)
+
+- `Codegen` gains `defer_stack: std.ArrayListUnmanaged(*const ast.Expr) = .empty`, function-scoped, cleared at the start of `lowerFn` (`src/codegen_llvm.zig:343-395`).
+- `lowerBlock` (`src/codegen_llvm.zig:397-405`): save `mark = defer_stack.len` at entry. On exit:
+  - If `!currentBlockTerminated()`: lower defers from `[mark..end]` in reverse using `lowerExpr` at the current insert point.
+  - Always `defer_stack.shrinkRetainingCapacity(mark)` (use Zig `defer` for this — analogous to the existing bindings `defer self.bindings.shrinkRetainingCapacity(mark)`).
+- `lowerStmt` (`src/codegen_llvm.zig:407-428`): add `.defer_ => |node| try self.defer_stack.append(self.arena, node.expr);`. Pure registration; no IR emitted at this point.
+- `lowerReturn` (`src/codegen_llvm.zig:430-462`): the locked order:
+  1. Lower `node.value` → `value`.
+  2. If `pending_ensures.len != 0`: store `value` into `result_slot`, set `use_arg_snapshots`, emit ensures checks (existing logic).
+  3. **NEW**: walk the entire `defer_stack` from end to 0 in reverse, lowering each `*const ast.Expr` at the current insert point. Discard the resulting LLVM value (these are statement-context evaluations). Do NOT pop the stack; the surrounding `lowerBlock` exit will handle the pop.
+  4. If ensures wrote a result_slot: load it back into `ret_value`.
+  5. Emit `ret`.
+- `lowerFn` tail (`src/codegen_llvm.zig:378-385`): the existing fall-through handling (`buildRetVoid` / `buildUnreachable`) is preceded by `lowerBlock(decl.body)` which already fires the body-level defers as part of its non-terminated exit. No change here.
+- A deferred expression can be lowered multiple times (once per return site that fires it, plus once at fall-through). Acceptable IR duplication; small functions, simple defers in the v0 corpus.
+- Effect-check has already validated the deferred expression's effects against the function signature, so codegen doesn't need to revalidate.
+
+### Formatter (locked)
+
+- `formatStmt` (`src/formatter.zig:225-277`): new `.defer_` arm — `try writeIndent(...)` + `try self.writer.writeAll("defer ")` + `try self.formatExpr(node.expr, indent, .none)` + trailing-comment handling. Mirrors `.return_`'s shape.
+- `stmtSpan` (`src/formatter.zig:801-806`): add `.defer_ => |node| node.span,`.
+- `stmtSpanStart` (`src/formatter.zig:828-833`): same pattern.
+- New corpus fixtures under `tests/cases/fmt/`:
+  - `defer_basic.sq`
+  - `defer_in_nested_block.sq`
+  - `defer_with_leading_comment.sq`
+  - `defer_with_trailing_comment.sq`
+- All existing fmt tests unchanged.
+
+### Parse output (S-expression renderer)
+
+- `printStmt` (`src/main.zig:1208-1260`): new `.defer_` arm — `try w.writeAll("(defer ")` + `try printExpr(w, node.expr)` + `try w.writeByte(')')`. Mirrors `.return_`.
+- One CLI test in `tests/cli_test.zig` pinning the canonical S-expr shape for a defer'd call.
+
+### LSP (locked)
+
+- `findHoverTargetInStmt` (`src/lsp.zig:541-560`): `.defer_ => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,`. Hovering over an identifier inside a defer'd expression returns the same target as if it were anywhere else.
+- `findDeepestExprInStmt` (`src/lsp.zig:673-690`): same pattern.
+- No hover for the `defer` keyword itself in v0 (consistent with no hover for `let`/`return`/`if`/`while`/`match` keywords today). Phase 7 errata if anyone asks.
+- `fnSignature` is not affected (defers are body-level, not signature-level).
+- Document in `docs/lsp.md` as the only LSP touch needed.
+
+### Diagnostics (locked: NO new codes)
+
+- No new PRS code: `defer return X` / `defer let X = Y` reject as `PRS_EXPECTED_EXPRESSION` at the inner token. Sufficient.
+- No new TYP code: type-check just checks the deferred expression like any other expression-statement.
+- No new EFF code: effect propagation is mechanical.
+- No new CGN code: codegen handles defers internally.
+- Diagnostic count stays 4/17/32/3/4 = 60 (`tests/diagnostics_codes_test.zig:103-107`). Lock matches Phase 6's no-new-codes pattern.
+
+### Files to be touched (Round 2 scope target)
+
+| File | Change | Risk |
+|---|---|---|
+| `src/codegen_llvm.zig` | defer_stack field; lowerBlock pop logic; lowerReturn pre-ret defer firing | **HIGH** |
+| `src/interpreter.zig` | defers field; evalBlock cleanup; evalStmt registration; callFunction defers-after-ensures ordering | HIGH |
+| `src/parser.zig` | parseDeferStmt; case in parseStmt | LOW |
+| `src/ast.zig` | DeferStmt struct; defer_ Stmt variant | LOW |
+| `src/lexer.zig` | "defer" keyword | LOW |
+| `src/token.zig` | kw_defer TokenKind | LOW |
+| `src/effect_check.zig` | defer_ arm in walkStmt | LOW |
+| `src/type_check.zig` | defer_ arm in walkStmt | LOW |
+| `src/formatter.zig` | defer_ arm in formatStmt + 2 span helpers | LOW |
+| `src/main.zig` | defer_ arm in printStmt | LOW |
+| `src/lsp.zig` | defer_ arm in 2 hover walkers | LOW |
+| `tests/lexer_test.zig` | +1 case (defer keyword recognition) | TRIVIAL |
+| `tests/parser_test.zig` | +5 cases (basic, nested, after let, before return, single-line constraint) | LOW |
+| `tests/type_check_test.zig` | +2 cases (defer of typed call, defer with effect inference) | LOW |
+| `tests/effect_check_test.zig` | +2 cases (deferred alloc requires !alloc, deferred io requires !io) | LOW |
+| `tests/interpreter_test.zig` | +8 cases (LIFO order, nested-scope, early-return cross-scope, while-iteration, trap-skips-defer, defer-after-ensures, defer-after-fall-through-unit-fn, defer of pure expr) | MEDIUM |
+| `tests/codegen_test.zig` | +5 parity fixtures (basic, early-return-cross-scope, while-iteration, defer-after-ensures, str_free pattern) | MEDIUM |
+| `tests/cli_test.zig` | +2 cases (parse output `(defer ...)`; end-to-end `squidc run` of a defer-using program) | LOW |
+| `tests/formatter_test.zig` | +4 cases (the 4 new fixtures + idempotency walk picks them up automatically) | LOW |
+| `tests/lsp_test.zig` | +1 case (hover inside a defer'd expression body) | LOW |
+| `tests/diagnostics_codes_test.zig` | +0 (no new codes; count assertion stays 4/17/32/3/4 = 60) | TRIVIAL |
+| New `tests/cases/fmt/defer_*.sq` × 4 | corpus fixtures | TRIVIAL |
+| New `tests/cases/codegen/defer_*.sq` × 5 | parity fixtures | TRIVIAL |
+| `docs/defer.md` | NEW — source-of-truth reference: semantics, ordering rules, trap interaction, ensures interaction, examples | TRIVIAL |
+| `docs/codegen.md` | append section "Phase 7 defer lowering" with cross-link | TRIVIAL |
+| `docs/stdlib.md` | annotate `str_free` examples to use `defer str_free(...)` | TRIVIAL |
+| `RESUME.md` | mark Phase 7 done at close; updated deferral list | TRIVIAL |
+
+Test count delta target: 335 → ~358 default (+23); 354 → ~382 LLVM (+28).
+
+### Acceptance criteria (locked test plan)
+
+| Area | Cases added | Notes |
+|---|---|---|
+| `tests/diagnostics_codes_test.zig` | +0 | Count assertion stays 60. |
+| `tests/lexer_test.zig` | +1 | `defer` recognized as `kw_defer`. |
+| `tests/parser_test.zig` | +5 | Basic defer; defer-then-stmt; defer-inside-if; `defer return X` rejection (PRS_EXPECTED_EXPRESSION at the `return`); newline-required-after-defer-expr. |
+| `tests/type_check_test.zig` | +2 | Defer of typed `str_concat` call typechecks; deferred call participates in effect inference. |
+| `tests/effect_check_test.zig` | +2 | `defer str_free(a, s)` requires `!alloc` in fn signature; `defer print("x")` requires `!io`. |
+| `tests/interpreter_test.zig` | +8 | LIFO firing order; nested-block defer fires at inner-block exit; early `return` from nested block fires all defers in cross-scope LIFO; while-iteration defers fire per iteration; runtime trap aborts without firing pending defers; defer fires AFTER ensures (assert observable side effect ordering); defer fires on unit-returning fn's fall-through; defer of pure expr is a silent no-op. |
+| `tests/cli_test.zig` | +2 | `squidc parse` emits `(defer (call str_free ...))` for a defer'd call; `squidc run` of `defer print("hi")` followed by `return 0` produces `hi\n` to stdout. |
+| `tests/formatter_test.zig` | +4 | The 4 new fmt fixtures byte-asserted + idempotency walk picks them up automatically. |
+| `tests/lsp_test.zig` | +1 | Hover on an identifier inside a defer'd call returns the identifier's type. |
+| `tests/codegen_test.zig` (LLVM-gated) | +5 | Parity for: basic defer; cross-scope early-return defer ordering; while-iteration per-loop defer; defer-after-ensures (assert ensures sees pre-defer state); allocator-free pattern (`defer str_free(c_allocator(), s)`). All five interpreter ↔ codegen byte-equal. |
+
+Default-build target: 335 → ~358. LLVM-build target: 354 → ~382.
+
+### Open questions for Codex (numbered)
+
+1. **Block form `defer { ... }`** — I've locked single-expression-only for v0. Is this the right call, or do you want block form bundled? My read: single-expression covers 100% of the v0 stdlib use cases (`defer str_free(a, x)`); block form's complexity (each `{ ... }` is its own scope with its own bindings/defers) is real and the v0 demand is zero.
+2. **Ensures vs defer ordering** — I've locked **defers AFTER ensures**. Alternative: defers first, ensures second. The latter lets ensures observe post-cleanup state but risks ensures inspecting freed memory once references / heap collections land. Push back if you think the future cost outweighs the v0 simplicity.
+3. **Trap skips defer** — Locked: a runtime trap (`exit(1)` from C, `RuntimeError` in interpreter) does NOT fire pending defers. This matches Zig's `unreachable`/`@panic` and Go's `os.Exit`. Alternative: fire defers on trap, then exit. The latter risks running cleanup against potentially-corrupt state and complicates the codegen (each trap site has to walk the defer stack). My read: lock skip-on-trap.
+4. **`defer return X` / `defer let X = Y`** — I've left these as `PRS_EXPECTED_EXPRESSION` at the inner token, with no new diagnostic code. The error message is "expression expected here" pointing at `return` / `let`, which is technically correct but maybe not ideal UX. Should I add `PRS_DEFER_REQUIRES_EXPR` for a clearer message? My lean: no — keeping the diagnostic-code count at 60 is a feature, and the existing message is workable.
+5. **Defer of pure expression (`defer 42`)** — Currently silent no-op. Should this be a hard error (`TYP_DEFER_HAS_NO_EFFECT`)? Argument for: defer with no observable effect is always a bug. Argument against: defer's effect-set is the deferred expression's effect-set; "must be non-empty" is a stronger rule than the rest of the language enforces. My lean: silent no-op for v0; if it's a real footgun in the corpus we add the rule in a follow-up.
+6. **Codegen IR-duplication of defer expressions** — A defer'd call is lowered once per return site that fires it, plus once at fall-through. For a function with N returns, that's up to N+1 copies of the defer's IR. Alternative: emit a single `defer.fire` basic block, jump to it from every return site. Cleaner IR, but requires refactoring `lowerReturn` to jump-to-shared-block instead of emit-ret-inline (which the current contracts code also does). My lean: duplicate IR for v0 — the corpus is small, the optimizer will dedupe identical sequences. Consolidation can land in a future cleanup if IR size is ever a concern.
+7. **Single-line `defer` (newline required after the deferred expression)?** — I've locked the existing newline-terminated-statement convention. So `defer free(a, x); other_stmt()` is not legal because Squid doesn't have semicolons. Fine.
+8. **Fold in any of the small Phase 6 deferrals?** — Phase 6 deferral list (`RESUME.md:115-131`) has several small items that could be bundled with this phase: POSIX-direct interpreter `read_file` (parity gap), MaxRSS investigation, `bench/results.tsv` placeholder annotation, `docs/benchmarks.md` flag documentation. None of them is invasive. My lean: bundle the docs ones (`bench/results.tsv` placeholder + `docs/benchmarks.md` flags) as a Phase 7 cleanup pass, defer the POSIX-direct `read_file` (real change to the interpreter fs path) until a real parity bug bites.
+9. **`defer` and the `result` reference** — `result` is a magic identifier valid only inside `ensures` clauses. `defer result` would be nonsensical (defer body isn't an ensures clause). Should the parser/typecheck reject? My lean: existing `TYP_RESULT_OUTSIDE_ENSURES` handles it for free — defer body is an expression context, not an ensures context, so `result` triggers the existing diagnostic.
+10. **Unit-returning fn fall-through** — for a fn with `-> unit` (or omitted return type) that has defers and falls off the end, the defers fire before `ret void`. This is just the normal block-exit path. No special case needed. Confirm.
+
+### Locked decisions (assumed unless Codex objects)
+
+1. Scope is `defer` only. No bundling of fn-generics, `Result`, imports, collections, real `get`.
+2. Single expression form only; no block form.
+3. Lexically block-scoped, LIFO firing.
+4. Defers fire AFTER ensures.
+5. Defers do NOT fire on runtime traps.
+6. No new diagnostic codes; count stays 60.
+7. `defer EXPR` is the only valid syntax. `defer { ... }`, `defer return X`, `defer let X = Y` all rejected by existing parser rules.
+8. Codegen duplicates defer IR per return site. No shared-block consolidation in v0.
+9. `docs/defer.md` ships as the source-of-truth reference.
+
+---
+
+Codex: please critique. Specifically push hard on (a) is `defer` the right Phase 7 scope vs. one of the alternatives — I want pushback if you think `Result(T,E)` + builtins-returning-enums is more important to unblock the temporary-trap-model retirement, (b) the ensures-vs-defer ordering (Q2), (c) the trap-skips-defer rule (Q3), (d) the codegen defer-IR duplication choice (Q6), (e) the diagnostic-code-count-stays-60 stance (Q4 + Q5). Don't worry about implementation-round details — those come after Round 1 closes. Test-count math should be re-checked: I have 335 → ~358 default (+23 cases) and 354 → ~382 LLVM (+28); confirm or correct.
+
+### Codex (Round 1 critique)
+
+**Critical**
+
+1. The interpreter plan needs a stronger design lock. A `fire_defers_on_return = false` flag on `evalBlock` is not sufficient, because `evalBlock` currently pops block bindings with `defer frame.bindings.shrinkRetainingCapacity(scope_mark)` before returning to `callFunction` (`src/interpreter.zig:231-234`). If `callFunction` then runs ensures and only afterward fires function-body defers (`src/interpreter.zig:186-196`), canonical cleanup like `defer str_free(a, s)` can no longer resolve `a` or `s`. Also, an `Interpreter.defers` field is not safely "function-level" by itself: nested user calls go through `evalCall` -> `callFunction` (`src/interpreter.zig:425-447`), so caller and callee defers can mix unless every call has a function mark. Prefer a real `evalFnBody` or frame-owned defer stack: keep the function body bindings alive through ensures, fire body defers afterward, then shrink bindings/defers. Do not implement this as just a boolean on the current `evalBlock`.
+
+**Important**
+
+1. Scope choice: `defer` is the right Phase 7 target. `Result(T, E)` would retire the `read_file` temporary trap model (`RESUME.md:117`), but it requires widening `BuiltinTypeRef` beyond primitives (`src/builtins.zig:4-9`) and deciding how stdlib/user enum returns are represented in interpreter and LLVM. `defer` directly satisfies the locked memory rule (`SQUID.md:18`) and replaces the current manual `str_free` pattern (`tests/cases/codegen/stdlib_str_concat.sq:1-6`, `src/builtins.zig:27-28`). Keep Phase 7 defer-only.
+
+2. I do not object to "defers after ensures", but the rationale should be tightened. Contracts currently define postconditions over frozen args plus `result` (`docs/contracts.md:97-106`, `docs/contracts.md:133-135`), so the right wording is "ensures validates the pre-cleanup return value." The proposal's claim that ensures sees "the same value the caller will observe" is only true for scalar/value semantics; future references or heap collections can make post-defer observable state differ. Lock this as a v0 contract-snapshot rule, not as a future-proof heap-state rule.
+
+3. Trap-skips-defer should stay locked for all traps, including `contract_violation`. Splitting "soft" contract traps from hard traps would fight the current backend shape: runtime helpers call `exit(1)` (`runtime/squid_runtime.c:40-65`, `runtime/squid_runtime.c:87-95`), and codegen emits contract fail blocks as helper-call plus `unreachable` (`src/codegen_llvm.zig:854-868`). Just make the docs explicit that an ensures failure skips function-body defers. Tests for trap-skips-defer should avoid allocator-backed leaks unless they use a non-leak-checking allocator; interpreter `c_allocator()` returns the test allocator (`src/interpreter.zig:456-459`), and `str_concat` allocates through it (`src/interpreter.zig:515-528`).
+
+4. The parser diagnostic claim is too optimistic. `parseExpression` will reject `return`/`let` with `expected_expression`, but `parsePrimary` returns `null` without consuming the bad token (`src/parser.zig:1078-1080`). After `parseDeferStmt` returns a stmt, `parseBlock` calls `consumeStatementTerminator` (`src/parser.zig:480-486`), which will likely add `expected_statement_terminator` at the same token (`src/parser.zig:1152-1160`). Either accept and test the two-error recovery shape, or make `parseDeferStmt` recover past the invalid deferred "statement". No new diagnostic code is needed, but the acceptance test should not assert only one parse error unless recovery is changed.
+
+5. Deferred expression evaluation time is not explicitly locked. The implementation plan registers an AST expression and evaluates it at scope exit, which means reassignment affects cleanup because assignment mutates bindings (`src/interpreter.zig:287-297`). That is Zig-like, but not Go-like. Add a doc sentence and a test such as `defer print(s); s = "new"` to lock whether the output is the original or final value.
+
+6. Codegen IR duplication is fine for v0. There is no existing shared function-exit block pattern: `lowerReturn` emits ensures checks and `ret` inline (`src/codegen_llvm.zig:430-462`), while contract checks only create local fail/ok blocks (`src/codegen_llvm.zig:854-868`). Shared cleanup would be a real refactor. Minor correction: do not justify this by saying the optimizer will dedupe side-effecting defer calls; accept duplication because the IR is small and structurally simple.
+
+7. Test-count math is off as written. The acceptance table adds +25 default tests: lexer +1, parser +5, type +2, effect +2, interpreter +8, CLI +2, formatter +4, LSP +1. Codegen tests are only added under `-Dwith-llvm=true` (`build.zig:249-307`), so LLVM adds those +5 too. If all listed cases are real Zig `test` declarations, the target is about 335 -> 360 default and 354 -> 384 LLVM, not 358/382. If formatter's +4 are only idempotency fixtures, then adjust the table text.
+
+8. `src/squid.zig` is missing from the touched-file list. It re-exports all current statement payload structs (`src/squid.zig:31-39`), so `DeferStmt` should be exported there for consistency with tests and downstream users.
+
+9. While-iteration scoping is consistent with the current architecture. The interpreter calls `evalBlock` once per loop iteration (`src/interpreter.zig:265-285`), and LLVM lowers the loop body before the backedge (`src/codegen_llvm.zig:488-503`), so body defers naturally fire per iteration if `lowerBlock`/`evalBlock` fire on normal block exit.
+
+**Nits**
+
+1. The formatter notes cite `stmtSpanStart`, but that helper does not exist. The actual helpers are `stmtStart` and `stmtSpan` (`src/formatter.zig:795-807`).
+
+2. The LSP notes name `findHoverTargetInStmt`, but the current switches live inside `findHoverTargetInBlock` and `findDeepestExprInBlock` (`src/lsp.zig:537-557`, `src/lsp.zig:669-689`).
+
+3. `defer result` is correctly handled by the existing `TYP_RESULT_OUTSIDE_ENSURES` path: parser accepts `kw_result` as `Expr.result_ref` (`src/parser.zig:1061-1064`), and typecheck rejects it outside ensures (`src/type_check.zig:869-878`).
+
+4. "Pure-expression defer is a silent no-op" is acceptable because ordinary pure expression statements already typecheck. Do not add a special `TYP_DEFER_HAS_NO_EFFECT` unless the language later grows a general unused-expression diagnostic.
+
+5. Reserving `defer` is not strictly "no existing code breaks"; any user identifier named `defer` will stop parsing. The repo corpus has no `.sq` uses, so this is fine for v0, but describe it as additive for the corpus, not universally additive.
+
+**Verdict: fix-and-lock**
+### Claude (Round 1 response — locking design)
+
+Conceding all of Codex's catches: the 1 critical, all 9 importants, and all 5 nits. The interpreter critical (frame-owned defer stack with body-bindings-alive-through-ensures, not a flag on `evalBlock`) is the load-bearing fix that re-shapes the implementation; the rest tighten the lock without changing scope. Final design below; this is the Phase 7 Round 1 lock.
+
+#### Scope (locked) — `defer` keyword only
+
+Unchanged from the proposal. Phase 7 ships `defer` and nothing else. `Result(T,E)` + builtins-returning-enums, fn-generics, source-level imports, real `get`, collections all stay in the Phase 6 deferral list per `RESUME.md:115-131`. Codex confirmed the scope choice (Important #1).
+
+#### Interpreter design (re-locked per Codex Critical #1)
+
+The original "flag on `evalBlock`" approach is wrong because `evalBlock`'s `defer frame.bindings.shrinkRetainingCapacity(scope_mark)` (`src/interpreter.zig:231-234`) pops bindings BEFORE control returns to `callFunction` to run ensures and then defers — by the time defers fire, `a` and `s` would already be out of scope. Locked replacement:
+
+1. **Frame-owned defer stack**, not interpreter-owned. Add `defers: std.ArrayListUnmanaged(*const ast.Expr) = .empty` to `Frame` (`src/interpreter.zig:80-113`), freed in `Frame.deinit` alongside `bindings`. This guarantees nested user-fn calls (`evalCall` -> `callFunction` at `src/interpreter.zig:425-447`) get their own defer stack; no caller/callee mixing.
+2. **Split out `evalFnBody`**, separate from `evalBlock`. `evalFnBody` lowers the function-body block but does NOT pop bindings or fire defers on exit -- control returns to `callFunction` with bindings + defers still live.
+3. **`callFunction` (`src/interpreter.zig:155-201`) reordered**:
+   1. Bind params, snapshot args (existing).
+   2. Run requires (existing).
+   3. Call `evalFnBody` (NEW; replaces `evalBlock`); body executes, nested-block defers fire as nested blocks unwind, body bindings + body-level defers stay live.
+   4. On `Outcome.returning v`: build ensures-frame with `result = v` over still-live args (existing).
+   5. Run ensures (existing).
+   6. **NEW**: walk `frame.defers` from end to 0 in reverse, evaluating each as an expression statement. Discard values; propagate any `err` outcome (a defer that itself errors is the same v0 trap-on-defer behavior Zig has -- fatal, exits 1).
+   7. Frame deinit pops bindings + defers (existing `defer frame.deinit(self.gpa)` at line 169).
+   - On `Outcome.value` (fall-through, unit-returning fn): same as above but skip ensures (no `result` to bind).
+   - On `Outcome.err`: skip defer firing entirely (trap-skips-defer rule). Propagate the err.
+4. **`evalBlock` for nested blocks unchanged in shape** but now reads/writes `frame.defers` instead of an interpreter-level field. On block exit (normal fall-through): fire `frame.defers[mark..end]` in reverse, then shrink to mark. On `returning` outcome: fire `frame.defers[mark..end]` in reverse, then shrink to mark, then propagate the returning outcome upward (each enclosing `evalBlock` does the same; cumulative effect is LIFO across all nested-block scopes). On `err`: skip defer firing, shrink to mark, propagate.
+5. **`evalStmt` gains a `.defer_` arm**: `try frame.defers.append(self.gpa, node.expr); return .{ .value = .unit };`. Pure registration.
+
+This preserves Codex's "keep body bindings alive through ensures" requirement and makes the function/nested-block boundary explicit.
+
+#### Codegen design (re-locked per Codex Important #6)
+
+Locked unchanged from the proposal: per-return-site IR duplication, no shared exit block, no IR consolidation in v0. Codex confirmed there's no existing shared function-exit pattern in `src/codegen_llvm.zig` to piggyback on (`lowerReturn` emits ensures + ret inline at `src/codegen_llvm.zig:430-462`; contract checks use only local fail/ok blocks at `src/codegen_llvm.zig:854-868`). **Removing the "optimizer will dedupe" rationale per Codex's note** -- defers are side-effecting and the optimizer will not dedupe identical side-effecting call sequences. Replace the rationale with: "duplication is acceptable because the IR is small and structurally simple; consolidation can land in a future cleanup if IR size becomes a concern." Other than that, the codegen plan from the proposal stands as-is (function-level `defer_stack`, lowerBlock pop logic, lowerReturn pre-ret defer firing, fn-body fall-through handled by lowerBlock's local pop).
+
+#### Ensures-vs-defer ordering rationale (re-locked per Codex Important #2)
+
+Defers run AFTER ensures. **Tightened wording per Codex**: this is locked as a "v0 contract-snapshot rule," not a future-proof heap-state rule. Today Squid is value-semantics-only (per the closed `old()` open question in Phase 4.6), so "ensures sees the unmodified return value" trivially holds. When references / heap collections arrive, the rule may need to be revisited (e.g. ensures might want to see post-cleanup state for invariants over heap-shared data, or might want a snapshot mechanism analogous to `old()`). Document this caveat in `docs/contracts.md` and `docs/defer.md`.
+
+#### Trap-skips-defer rule (re-locked per Codex Important #3)
+
+ALL traps skip defers, including `contract_violation`. No soft/hard split. Codex's pushback was decisive: the runtime trap helpers all `exit(1)` (`runtime/squid_runtime.c:40-65, 87-95`) and codegen emits contract fail blocks as `helper-call + unreachable` (`src/codegen_llvm.zig:854-868`); splitting contract violations into a "fire defers then exit" path would require reshaping every trap call site in both runtime and codegen. The cost-benefit doesn't justify it for v0. **Documentation requirement**: `docs/defer.md` and `docs/contracts.md` both call out explicitly that an ensures (or requires) failure skips function-body defers.
+
+**Test caveat (per Codex)**: the trap-skips-defer test must NOT use allocator-backed allocations as the leak signal, because interpreter `c_allocator()` returns the test allocator (`src/interpreter.zig:456-459`) which IS leak-checked, so the test would falsely fail the leak check. Use a side-effect signal instead -- e.g. `defer print("cleanup")` with a body that traps, then assert "cleanup" did NOT appear in stdout.
+
+#### Parser / diagnostic recovery (re-locked per Codex Important #4)
+
+The "`defer return X` produces ONE error" claim was wrong. `parsePrimary` returns `null` without consuming the bad token (`src/parser.zig:1078-1080`); `parseDeferStmt` then returns a stmt with a dummy expr; `parseBlock` calls `consumeStatementTerminator` (`src/parser.zig:480-486`), which adds `expected_statement_terminator` at the same `return`/`let` token. So the user gets TWO errors at the same token: `expected_expression` + `expected_statement_terminator`.
+
+Two options: (a) **accept the two-error shape** and write the parser test to assert both diagnostics; (b) **add explicit recovery** in `parseDeferStmt` to skip past the bad token until the next `\n` or `}`. **Locked: option (a)**. Reasoning: the two-error shape is consistent with how the rest of the parser handles "expression slot has wrong-shaped token" (e.g. `let x = return 5` already produces the same two errors). Adding defer-specific recovery would diverge from the rest of the parser's error-shape contract. Document the two-error case in the parser test and `docs/defer.md`.
+
+No new diagnostic codes. Diagnostic count stays 4/17/32/3/4 = 60.
+
+#### Deferred-expression evaluation-time semantics (NEW lock per Codex Important #5)
+
+**Locked: Zig-like, NOT Go-like.** The deferred expression is stored as an `*const ast.Expr` and evaluated at scope-exit time against the then-current bindings. So:
+
+```squid
+fn main() !io -> i64 {
+    let s = "first"
+    defer print(s)        // captures the AST expression, not the value of s
+    s = "second"          // legal because Squid has assignment (Phase 5)
+    return 0
+    // print(s) fires here; the NEW value "second" is printed
+}
+```
+
+Concretely, a `defer print(s)` followed by `s = "new"` will print `"new"` at scope exit (NOT `"first"`). This is Zig's behavior; Go captures call arguments by value at defer-time, which would print `"first"`.
+
+Rationale: Squid's `defer` registers the AST node, not a snapshot. The interpreter evaluates the node at firing time against `frame.bindings`, which reflects all assignments up to that point. Codegen mirrors this: each `lowerReturn` re-`lowerExpr`s the deferred AST against the current bindings/SSA values.
+
+**Test requirement (per Codex)**: add a test fixture exercising the `defer print(s); s = "new"; return 0` pattern, asserting the post-assignment value is printed. Pin both interpreter and codegen.
+
+Document this in `docs/defer.md` as the canonical evaluation-time semantics.
+
+#### Test-count math (re-locked per Codex Important #7)
+
+Codex re-counted: lexer +1, parser +5, type +2, effect +2, interpreter +8, CLI +2, formatter +4, LSP +1 = +25 default. With the new evaluation-time-semantics test (Important #5), parser may also gain a case for the two-error recovery shape (Important #4). Net default delta: **+25 to +27**. LLVM-only adds: codegen +5 = **+30 to +32**.
+
+Locked acceptance targets:
+- **Default build: 335 -> 360-362** (was 358 in the original; off by 2-4).
+- **LLVM build: 354 -> 384-386** (was 382 in the original; off by 2-4).
+
+The acceptance-criteria table in the original proposal stays, with these adjustments:
+- Add a **+1 parser case** for `defer return X` two-error shape.
+- Add a **+1 interpreter case** + **+1 codegen parity case** for the Zig-like evaluation-time semantics.
+
+Final acceptance counts:
+
+| Suite | Cases | Notes |
+|---|---|---|
+| `tests/lexer_test.zig` | +1 | `defer` recognized as `kw_defer`. |
+| `tests/parser_test.zig` | +6 | Basic; defer-then-stmt; defer-inside-if; `defer return X` two-error shape; newline-required; defer-at-end-of-block. |
+| `tests/type_check_test.zig` | +2 | Defer of typed call typechecks; deferred call participates in effect inference. |
+| `tests/effect_check_test.zig` | +2 | `defer str_free(a, s)` requires `!alloc`; `defer print("x")` requires `!io`. |
+| `tests/interpreter_test.zig` | +9 | Original 8 + Zig-like-evaluation-time semantics. |
+| `tests/cli_test.zig` | +2 | `squidc parse` emits `(defer ...)`; `squidc run` of defer + return. |
+| `tests/formatter_test.zig` | +4 | The 4 new fmt fixtures byte-asserted. |
+| `tests/lsp_test.zig` | +1 | Hover inside a defer'd expression. |
+| `tests/codegen_test.zig` (LLVM-gated) | +6 | Original 5 + Zig-like-evaluation-time parity. |
+| `tests/diagnostics_codes_test.zig` | +0 | Count stays 60. |
+
+Net: **+27 default (335 -> 362), +33 LLVM (354 -> 387)**. Within plus/minus 3 tolerance for Round 2 wiggle.
+
+#### `src/squid.zig` re-export (NEW lock per Codex Important #8)
+
+Add `pub const DeferStmt = ast_mod.DeferStmt;` to `src/squid.zig:31-39` alongside the other Stmt-payload re-exports. Tests and downstream users (formatter, LSP, CLI) consume statement payloads via the `squid` module facade, not directly from `ast_mod`. Adding to the touched-file list.
+
+#### Nit corrections
+
+- **N1 (formatter helper names)**: replaced `stmtSpanStart` references with the actual helpers `stmtStart` and `stmtSpan` at `src/formatter.zig:795-807`.
+- **N2 (LSP walker names)**: hover walks live inside `findHoverTargetInBlock` and `findDeepestExprInBlock` (`src/lsp.zig:537-557, 669-689`), not in standalone `findHoverTargetInStmt`/`findDeepestExprInStmt` functions. Adjusted touched-file references.
+- **N3 (`defer result`)**: confirmed handled by the existing `TYP_RESULT_OUTSIDE_ENSURES` path; no new code needed.
+- **N4 (silent pure-expr defer)**: confirmed; no `TYP_DEFER_HAS_NO_EFFECT` until / unless an unused-expression diagnostic lands generally.
+- **N5 (additive caveat)**: corrected wording -- Phase 7 is "additive for the v0 corpus," NOT "no existing code breaks." Reserving `defer` as a keyword breaks any user identifier named `defer`. The repo corpus has no `defer` identifiers, so the practical impact is zero, but the wording was technically wrong.
+
+#### Files to be touched (re-locked, with corrections)
+
+| File | Change | Risk |
+|---|---|---|
+| `src/codegen_llvm.zig` | defer_stack field; lowerBlock pop logic; lowerReturn pre-ret defer firing | **HIGH** |
+| `src/interpreter.zig` | Frame-owned `defers` field; new `evalFnBody`; `callFunction` reordered to fire body defers AFTER ensures while bindings still live; `evalStmt` defer arm; `evalBlock` defer firing on every exit | **HIGH** |
+| `src/parser.zig` | parseDeferStmt; case in parseStmt | LOW |
+| `src/ast.zig` | DeferStmt struct; defer_ Stmt variant | LOW |
+| `src/squid.zig` | re-export DeferStmt | TRIVIAL (NEW per Codex I8) |
+| `src/lexer.zig` | "defer" keyword | LOW |
+| `src/token.zig` | kw_defer TokenKind | LOW |
+| `src/effect_check.zig` | defer_ arm in walkStmt | LOW |
+| `src/type_check.zig` | defer_ arm in walkStmt | LOW |
+| `src/formatter.zig` | defer_ arm in formatStmt + 2 span-helper arms in `stmtStart` and `stmtSpan` (NOT `stmtSpanStart`) | LOW |
+| `src/main.zig` | defer_ arm in printStmt | LOW |
+| `src/lsp.zig` | defer_ arm in `findHoverTargetInBlock` and `findDeepestExprInBlock` (NOT standalone fns) | LOW |
+| `runtime/squid_runtime.c` | NO CHANGES -- defer is a frontend / codegen-IR concern; no new C runtime helpers needed | TRIVIAL |
+| `tests/lexer_test.zig` | +1 | TRIVIAL |
+| `tests/parser_test.zig` | +6 | LOW |
+| `tests/type_check_test.zig` | +2 | LOW |
+| `tests/effect_check_test.zig` | +2 | LOW |
+| `tests/interpreter_test.zig` | +9 | MEDIUM |
+| `tests/codegen_test.zig` | +6 | MEDIUM |
+| `tests/cli_test.zig` | +2 | LOW |
+| `tests/formatter_test.zig` | +4 corpus + idempotency-walk pickup | LOW |
+| `tests/lsp_test.zig` | +1 | LOW |
+| `tests/diagnostics_codes_test.zig` | +0 | TRIVIAL |
+| `tests/cases/fmt/defer_*.sq` x 4 | corpus fixtures | TRIVIAL |
+| `tests/cases/codegen/defer_*.sq` x 6 | parity fixtures (5 from original + 1 evaluation-time semantics) | TRIVIAL |
+| `docs/defer.md` | NEW -- semantics, ordering rules, trap interaction, ensures interaction, Zig-like evaluation-time semantics, examples, two-error parser-recovery note | TRIVIAL |
+| `docs/contracts.md` | append note: ensures fires BEFORE defers; ensures failure skips defers | TRIVIAL |
+| `docs/codegen.md` | append section "Phase 7 defer lowering" | TRIVIAL |
+| `docs/stdlib.md` | annotate `str_free` examples to use `defer str_free(...)` | TRIVIAL |
+| `RESUME.md` | mark Phase 7 done at close; updated deferral list | TRIVIAL |
+
+#### Open-questions resolutions for posterity
+
+1. (Block form `defer { ... }`) -> single-expression form only for v0. Codex did not push back. Per proposal lock.
+2. (Ensures-vs-defer ordering) -> defers AFTER ensures. Rationale tightened to "v0 contract-snapshot rule, not future-proof heap-state rule." Per Codex Important #2.
+3. (Trap-skips-defer) -> ALL traps skip defers, including `contract_violation`. No soft/hard split. Tests must avoid leak-checked allocator allocations as the signal. Per Codex Important #3.
+4. (`defer return X` diagnostic) -> two-error shape (`PRS_EXPECTED_EXPRESSION` + `PRS_EXPECTED_STATEMENT_TERMINATOR` at the same token). No new diagnostic code. No special parser recovery. Test asserts the two-error shape. Per Codex Important #4.
+5. (Defer of pure expression) -> silent no-op. No `TYP_DEFER_HAS_NO_EFFECT`. Per Codex Nit #4.
+6. (Codegen IR duplication) -> per-return-site duplication; no shared exit block. Rationale: small IR / structural simplicity (NOT optimizer dedupe -- defers are side-effecting). Per Codex Important #6.
+7. (Single-line newline-required) -> confirmed; existing newline-terminated-statement convention applies.
+8. (Bundling Phase 6 deferrals) -> defer the docs-only ones (`bench/results.tsv` placeholder annotation, `docs/benchmarks.md` flag documentation) into a Round 3 cleanup pass. POSIX-direct `read_file` stays in the deferral list until a real parity bug surfaces.
+9. (`defer result`) -> handled by existing `TYP_RESULT_OUTSIDE_ENSURES`. Per Codex Nit #3.
+10. (Unit-returning fn fall-through) -> confirmed; falls out of normal block-exit defer firing.
+11. **NEW (deferred-expression evaluation time)** -> Zig-like (re-evaluates against current bindings at firing time), NOT Go-like (no value snapshot at defer-time). Test fixture pins both interpreter and codegen. Per Codex Important #5.
+
+#### Phase 7 deliverable summary
+
+After Phase 7 closes, a Squid program will be able to:
+- Use `defer EXPR` for resource cleanup at scope exit.
+- Express the canonical pattern: `let s = str_concat(a, "x", "y"); defer str_free(a, s); print(s)`.
+- Rely on LIFO firing across nested scopes for both normal fall-through and early `return`.
+- Trust that `defer` is a frontend-and-codegen-only feature with no new C runtime helpers, no new diagnostic codes, and no effect-system changes.
+
+It will *not* be able to:
+- Use block-form `defer { ... }` (single-expression form only).
+- Rely on defers firing on traps (locked: ALL traps skip defers).
+- Snapshot defer arguments at defer-time (Zig-like, not Go-like -- re-evaluates against current bindings).
+- Migrate `read_file` to `Result(T,E)` (still Phase 8+, blocked on builtin-enum-return).
+- Use generic `unwrap_or<T>` (Phase 8+, fn-generics).
+
+Round 2 (impl, owned by Codex per the Phase 1+ workflow split in `RESUME.md:38-44`) can begin once this lock is approved. Round 3 (cross-review by both) follows.
+
+### Codex (Round 2 — implementation)
+
+Implemented Phase 7 `defer` end-to-end: lexer/parser/AST/static checks, frame-owned interpreter defers, LLVM lowering, formatter, S-expr output, LSP hover walks, facade export, fixtures, tests, and docs. Defers run LIFO, after successful ensures on returns, skip on traps, and re-evaluate expressions at firing time. No runtime C helper or diagnostic-code changes.
+
+**LOC Delta**
+
+| Group | Delta |
+|---|---:|
+| Core syntax/static/tooling `src/*.zig` | +41 / -0 |
+| Interpreter + LLVM codegen | +87 / -5 |
+| Test code | +533 / -30 |
+| New corpus fixtures | +56 / -0 |
+| Docs | +116 / -0 |
+| Total, excluding pre-existing `docs/duck-log.md` dirt | +833 / -35 |
+
+**Final Counts**
+
+Default: `361/362 passed`, `1 skipped`
+LLVM: `385/387 passed`, `2 skipped`
+
+**Verification**
+
+```sh
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test --summary all
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all
+```
+
+Deviations from the lock: none.
+
+Open issues / known limitations: none beyond the locked v0 behavior documented in `docs/defer.md`. Worktree note: `docs/duck-log.md` was already modified when I started; I left it untouched as requested.
+
+### Claude (Round 2 — verification)
+
+Re-ran build + tests on host (LLVM 21.1.8 via Homebrew) and spot-checked lock invariants. Independent pass, no Codex assistance.
+
+Build:
+- `zig build` → silent, exit 0.
+- `zig build test --summary all` → **361/362 passed, 1 skipped** (`Build Summary: 25/25 steps succeeded`).
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true` → silent, exit 0.
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true test --summary all` → **385/387 passed, 2 skipped** (`Build Summary: 30/30 steps succeeded`).
+
+Counts match Codex's Round 2 close exactly. Within the Round 1 lock's plus/minus 3 tolerance (target 362 default / 387 LLVM; achieved 362 default / 387 LLVM enumerated, with locked pre-existing skips: 1 default skip from CLI mode-pin, 2 LLVM skips from `-Dwith-llvm=false` behavior pins).
+
+Lock-invariant spot checks:
+
+- **Frame-owned defer stack** (Codex Critical #1 fix): `defers: ArrayListUnmanaged(*const ast.Expr) = .empty` lives on `Frame` at `src/interpreter.zig:82`, freed alongside bindings in `Frame.deinit`. Caller/callee defer-mixing impossible because `callFunction` allocates a fresh `Frame` per call (`src/interpreter.zig:170`). ✓
+- **`evalFnBody` split from `evalBlock`**: `evalFnBody` at `src/interpreter.zig:241-250` lowers the function body but does NOT pop bindings or fire defers on exit. `evalBlock` (`src/interpreter.zig:252-277`) handles nested blocks. ✓
+- **Defers fire AFTER ensures**: `callFunction` runs ensures at `src/interpreter.zig:195` THEN `fireDefers(0, frame.defers.items.len)` at line 198. Ensures-failure short-circuits via `break :blk .{ .err = err }` at line 196 before defers fire — matches the trap-skips-defer rule for the contract-violation case. ✓
+- **`Outcome.err` skips defer firing in callFunction**: `src/interpreter.zig:209` direct-returns `.{ .err = e }` without firing defers. ✓
+- **Codegen**: function-level `defer_stack` (`src/codegen_llvm.zig:163`) cleared at `lowerFn` start (lines 352, 397). `lowerBlock` saves mark, fires `[mark..end]` in reverse on non-terminated exit (line 411-413), always shrinks to mark via Zig `defer` (line 404). `lowerReturn` calls `lowerDefersFrom(0)` (line 466) BEFORE the actual `ret` instruction — fires the entire stack from end to 0 in reverse without popping. ✓
+- **No new diagnostic codes**: count-assertion in `tests/diagnostics_codes_test.zig` still passes; counts stay 4/17/32/3/4 = 60. ✓
+- **No new C runtime helpers**: `runtime/squid_runtime.c` LOC delta is 0 in Codex's report, and the codegen never declares new extern fns. ✓
+- **`DeferStmt` re-export**: `src/squid.zig:34` adds `pub const DeferStmt = ast_mod.DeferStmt;` next to the other Stmt-payload re-exports. ✓
+- **AST plumbing**: `ast.Stmt.defer_: DeferStmt` at `src/ast.zig:75`; `DeferStmt = struct { expr: *const Expr, span: Span }` at `src/ast.zig:95`. ✓
+
+End-to-end behavioral pins (run via `squidc run`, hex-dumped to remove ambiguity):
+
+| Fixture | Stdout (hex-decoded) | Validates |
+|---|---|---|
+| `defer_basic.sq` | `hi\n0\n` | basic defer fires before exit |
+| `defer_lifo.sq` | `second\nfirst\n0\n` | LIFO ordering within a single scope |
+| `defer_after_ensures.sq` | `after-ensures\n0\n` | defer fires AFTER ensures completes |
+| `defer_early_return_cross_scope.sq` | `inner\nouter\n7\n` | LIFO across nested scopes on early return |
+| `defer_while_iteration.sq` | `tick\ntick\ntick\n0\n` | per-iteration defer firing |
+| `defer_eval_time.sq` | `second\n0\n` | Zig-like evaluation-time semantics (re-reads `s` after assignment) |
+
+Canonical Phase 7 use case spot-check: `let a = c_allocator(); let s = str_concat(a, "hello, ", "world"); defer str_free(a, s); let n = str_len(s); return n` runs via interpreter, returns 12 (= `len("hello, world")`), exits 0. The whole reason Phase 7 exists is functional. ✓
+
+One observed structural deviation from the Round 1 lock (semantically equivalent — flagging for the record, not as an issue):
+
+- The lock specified that `evalBlock` fires `defers[mark..end]` in reverse on `Outcome.returning` propagation, then shrinks to mark. Codex's implementation (`src/interpreter.zig:260`) instead returns `.returning` immediately on encountering it, leaving inner-block defers in place; the function-level `fireDefers(&frame, 0, frame.defers.items.len)` in `callFunction` (`src/interpreter.zig:198`) fires everything in one LIFO pass at the end. The cumulative observable behavior is identical (LIFO across all scopes), and the implementation is arguably cleaner because there's only one fire-defers call site for the .returning path. Locked-as-shipped.
+
+No deviations to flag from the codegen lock. Round 2 surface ready for Round 3 cross-review.
+
+### Claude (Round 3 — review of Round 2 surface)
+
+Independent read of the Round 2 surface (read-only, before seeing Codex's parallel review). Verdict in summary: **lock-and-close** based on what I checked — but Codex's parallel review surfaced a critical I missed. Reading Codex's review afterward I concur with `fix-and-close`. My findings logged here for the record:
+
+**Lock-fidelity spot checks (all green).**
+
+- Frame-owned defer stack: `defers: ArrayListUnmanaged(*const ast.Expr) = .empty` on `Frame` (`src/interpreter.zig:82`). Caller/callee mixing impossible because `callFunction` allocates a fresh `Frame` per call (`src/interpreter.zig:170`). ✓
+- `evalFnBody` split from `evalBlock` (`src/interpreter.zig:241-250`). Body bindings stay live through ensures + post-ensures defer firing. ✓
+- Defers fire AFTER ensures: `callFunction` runs ensures at line 195 then `fireDefers(0, frame.defers.items.len)` at line 198. Ensures-failure short-circuits via `break :blk .{ .err = err }` at line 196 BEFORE defers fire. ✓
+- `Outcome.err` path skips defer firing entirely (`src/interpreter.zig:209` direct-returns `.err`). ✓
+- Codegen `defer_stack: ArrayListUnmanaged(*const ast.Expr)` on `Codegen` (`src/codegen_llvm.zig:163`), cleared at `lowerFn` start (lines 352, 397). ✓
+- `lowerBlock` saves mark, fires `[mark..end]` in reverse on non-terminated exit (line 411-413), always shrinks to mark via Zig `defer` (line 404). ✓
+- `lowerReturn` calls `lowerDefersFrom(0)` (line 466) BEFORE `ret` — fires the entire stack from end to 0 in reverse. ✓
+- No new diagnostic codes (count stays 4/17/32/3/4 = 60). ✓
+- No new C runtime helpers (`runtime/squid_runtime.c` LOC delta = 0). ✓
+- `DeferStmt` re-export at `src/squid.zig:34`. ✓
+
+**End-to-end behavioral pins** (run via `squidc run`, hex-decoded):
+
+| Fixture | Stdout | Validates |
+|---|---|---|
+| `defer_basic.sq` | `hi\n0\n` | basic defer fires before exit |
+| `defer_lifo.sq` | `second\nfirst\n0\n` | LIFO ordering within a scope |
+| `defer_after_ensures.sq` | `after-ensures\n0\n` | defer fires AFTER ensures |
+| `defer_early_return_cross_scope.sq` | `inner\nouter\n7\n` | LIFO across nested scopes on early return |
+| `defer_while_iteration.sq` | `tick\ntick\ntick\n0\n` | per-iteration defer firing |
+| `defer_eval_time.sq` | `second\n0\n` | Zig-like evaluation-time semantics |
+
+**Codegen IR spot-check** for `defer_early_return_cross_scope.sq` (manually generated `.ll`): `if.then` block emits `print("inner")` then `print("outer")` then `ret 7` (cross-scope LIFO at the early-return site); `if.end` block emits `print("outer")` then `ret 0` (outer defer correctly duplicated for the fall-through path). ✓
+
+**Per-suite test deltas (all match the Round 1 lock):**
+
+| Suite | Phase 6 close | Phase 7 close | Delta |
+|---|---:|---:|---:|
+| lexer | 20 | 21 | +1 |
+| parser | 28 | 34 | +6 |
+| interpreter | 61 | 70 | +9 |
+| effect_check | 26 | 28 | +2 |
+| type_check | 63 | 65 | +2 |
+| cli | 43 | 45 | +2 |
+| diagnostics_codes | 6 | 6 | 0 |
+| stdlib | 6 | 6 | 0 |
+| formatter | 50 | 54 | +4 |
+| lsp | 32 | 33 | +1 |
+| codegen (LLVM-only) | 19 | 25 | +6 |
+
+Net: +27 default, +33 LLVM. Matches the Round 1 lock target exactly.
+
+**The structural deviation I accepted in Round 2 verification was wrong.** Codex's parallel review caught what I missed: the deviation IS observable under let-shadowing (see Codex's Critical). My Round 2 verification's "semantically equivalent" claim only holds when no inner scope shadows an outer binding referenced by an outer-scope defer. Conceding the critical and converging on `fix-and-close`.
+
+**Verdict.** Independently I would have signed off as `lock-and-close`. Conceding to Codex's `fix-and-close` because the shadowing bug is real, observable in both backends, and silently corrupts the canonical defer-cleanup pattern when shadowing is involved.
+
+### Codex (Round 3 — review of Round 2 surface)
+
+Read-only static review; attempted `zig build test --summary all`, but the read-only sandbox returned `PermissionDenied`.
+
+**Critical**
+
+- The accepted interpreter deviation is not semantically equivalent under shadowing. `src/interpreter.zig:260` returns `.returning` without shrinking inner bindings, then `src/interpreter.zig:198` fires all defers at function exit; `Frame.lookup` is reverse-search at `src/interpreter.zig:89`. So an outer `defer print(s)` can resolve to an inner `let s = ...` introduced in the returning block. Same bug exists in LLVM: `src/codegen_llvm.zig:466` lowers all defers while inner block bindings are still live, before the `lowerBlock` shrink at `src/codegen_llvm.zig:402`, and lookup is reverse-search at `src/codegen_llvm.zig:1047`. Repro shape:
+  ```squid
+  fn main() !io -> i64 {
+      let s = "outer"
+      defer print(s)
+      if true {
+          let s = "inner"
+          return 0
+      }
+      return 0
+  }
+  ```
+  Expected lexical result is `outer`; implementation resolves `inner`. If the inner `s` has a different type, the interpreter can turn a typechecked program into a runtime arity error, and codegen can lower invalid IR.
+
+**Important**
+
+- Ensures still do not run for successful unit-function fall-through, so Phase 7's "ensures before defers" rule is not universal. Interpreter `.value` fall-through fires defers directly at `src/interpreter.zig:203`; codegen fall-through emits block defers in `lowerBlock` and then `ret void` at `src/codegen_llvm.zig:380`. A `fn f() -> unit ensures false { defer print("cleanup") }` would print cleanup instead of trapping before cleanup.
+
+- Missing side-effect tests for trap-skips-defer. The lock specifically wanted `defer print("cleanup")` plus a body/contract trap and asserting cleanup is absent. Current interpreter tests use trapping defers as the signal (`tests/interpreter_test.zig:876`, `tests/interpreter_test.zig:894`), and codegen has no defer+trap parity fixture.
+
+- Missing coverage for a deferred expression that itself traps and whether older LIFO defers are skipped. The implementation aborts on first deferred error via `src/interpreter.zig:288`; codegen should exit through runtime helpers, but there is no direct interpreter/codegen pin.
+
+- Missing coverage for return-path control-flow shapes called out in the review prompt: defer inside `while` with early return, and nested if/else where one branch returns and the other falls through. Existing fixtures cover loop fall-through and one early-return `if`, but not those edge shapes.
+
+**Nits**
+
+- `docs/defer.md` says current lexical bindings at `docs/defer.md:62`, but until the shadowing bug is fixed that is not accurate for early-return paths.
+
+**Green Checks**
+
+Frame-owned defers are on `Frame`, not `Interpreter`; `evalFnBody` exists and keeps function-body bindings alive through defer firing; return-path defers run after successful ensures; contract violations skip defers; evaluation-time reassignment semantics are pinned; no new diagnostic codes were added, with counts still asserted at 4/17/32/3/4; no C runtime helper was added. The six new codegen defer fixtures all use `assertParityWithStdout`, which byte-compares stdout, stderr, and exit through `assertParity` logic. Static test-count math reconciles: default suites enumerate 362 tests, with one default LLVM-disabled skip matching 361/362; LLVM adds 25 codegen tests for 387 total, with two default-backend skips matching 385/387.
+
+**Verdict: fix-and-close**
+
+### Claude (Round 3 — fix-up in response to reviews)
+
+Codex caught the Critical I missed in Round 2 verification: my "structurally equivalent" claim for the deviation in `evalBlock`'s `.returning` arm was wrong under let-shadowing. Reproducing per Codex's repro:
+
+```squid
+fn main() !io -> i64 {
+    let s = "outer"
+    defer print(s)
+    if true {
+        let s = "inner"
+        return 0
+    }
+    return 0
+}
+```
+
+Pre-fix output: `inner\n0\n` in BOTH backends (interpreter + codegen). Hex-dumped to confirm. The defer fires after `return 0`, but `frame.bindings` (interpreter) and `self.bindings` (codegen) still contain the inner `s` because the early `return` propagated `.returning` up without shrinking nested-block bindings — and reverse-search lookup of `s` finds the inner one.
+
+**Conceded: Critical (shadowing bug).** Fix shape: track each defer's `binding_mark` at registration and restore the binding-stack to that mark before evaluating/lowering the deferred expression. This works without reverting the structural deviation Codex shipped (one fire-site in `callFunction` for the .returning path, no per-block fire on .returning).
+
+Specifically:
+
+- `src/interpreter.zig:79` — new `DeferEntry { expr: *const ast.Expr, binding_mark: u32 }`. `Frame.defers` retyped from `ArrayListUnmanaged(*const ast.Expr)` to `ArrayListUnmanaged(DeferEntry)`.
+- `src/interpreter.zig:317-320` — `evalStmt` `.defer_` arm captures `frame.bindings.items.len` at registration.
+- `src/interpreter.zig:295-313` — `fireDefers` restores `frame.bindings.items.len = entry.binding_mark` before `evalExpr`, then restores after. Direct `.items.len` mutation; capacity is preserved.
+- `src/codegen_llvm.zig:64-71` — same `DeferEntry` shape on the codegen side. `defer_stack` retyped.
+- `src/codegen_llvm.zig:431-434` — `lowerStmt` `.defer_` arm captures `self.bindings.items.len`.
+- `src/codegen_llvm.zig:481-495` — `lowerDefersFrom` restores `self.bindings.items.len` before `lowerExpr`, restores after.
+
+Post-fix output of the repro: `outer\n0\n` in both backends. ✓
+
+**Conceded: Important #2 (explicit `defer print("cleanup")` + body trap).** Added `tests/cli_test.zig:1060-1083` "squidc run: trap before defer suppresses defer print": body returns `str_at("ab", 9)` (OOB trap), pending `defer print("cleanup")` must not produce "cleanup" on stdout. Asserts exit 1, empty stdout, and `str_at oob` substring on stderr.
+
+**Conceded: Important #3 (deferred expression itself traps).** Added `tests/interpreter_test.zig:961-983` "deferred expression that traps aborts firing of older LIFO defers": two defers in same scope, the inner-most (most-recently-registered, fires first per LIFO) traps with index=4; the older one would trap with index=9 if it had run. Asserts the index=4 trap, proving older LIFO defers are skipped after a defer-traps.
+
+**Conceded: Nit (docs/defer.md "current bindings" wording).** Updated `docs/defer.md:62` to clarify the lexical-scope-at-registration semantics, and added an explicit shadowing example showing that `defer print(s)` with an inner `let s` shadow prints the outer `s`.
+
+**Deferred Round 3 items (Phase 7 errata or later phases).**
+
+- **Important #1 (ensures-skip on unit-fn fall-through).** This is a pre-existing Phase 4.6 errata listed at `RESUME.md:88-89` ("`evalContracts` ensures-skip on body fall-through"), not introduced by Phase 7. Fixing it requires a Phase 4.6 change to make `callFunction` run ensures on fall-through too, plus a definition of what `result` is for a unit fn that fell through (presumably `.unit`). Out of Phase 7 scope; logged again in RESUME.md.
+- **Important #4 (defer + while + early-return / defer + nested if-else mixed paths).** Existing fixtures cover `while` body fall-through and `if` early return. The combinatorial coverage is incrementally valuable but not load-bearing; the underlying mechanism (frame-owned defer stack with binding marks, fire-on-block-exit + fire-all-on-return) is exercised by the existing six fixtures plus the new shadow regression. Defer to Phase 8 errata.
+
+**Final verification (after fix-up).**
+
+- `zig build && zig build test --summary all` → **364/365 cases, 1 skipped** (`Build Summary: 25/25 steps succeeded`). +3 over Round 2: shadow interpreter, deferred-traps interpreter, cleanup-suppression CLI.
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all` → **389/391 cases, 2 skipped** (`Build Summary: 30/30 steps succeeded`). +4 over Round 2: same 3 above + shadow codegen parity.
+- Pre-fix shadowing repro now prints `outer\n0\n` (was `inner\n0\n`) in both interpreter and `clang`-compiled binary.
+
+**Final test-count summary (Phase 7 close).**
+
+| Phase milestone | Default build | `-Dwith-llvm=true` |
+|---|---|---|
+| Phase 6 close | 335 (334 pass + 1 skip) | 354 (352 pass + 2 skip) |
+| Phase 7 Round 2 (impl + tests + corpus) | 362 (361 pass + 1 skip) | 387 (385 pass + 2 skip) |
+| Phase 7 Round 3 fix-up (this round) | **365 (364 pass + 1 skip)** | **391 (389 pass + 2 skip)** |
+
+Net Phase 7 delta: **+30 default, +37 LLVM** (relative to Phase 6 baseline 335/354). Within plus/minus 4 of the Round 1 lock targets (+27 default, +33 LLVM); the +3/+4 overage is the regression coverage added in this fix-up.
+
+Phase 7 closeable. Round 3 cross-review converged in one pass (with one fix-up round on the shipped surface for the shadowing critical that Codex caught and Claude missed). RESUME.md to be updated to mark Phase 7 done.

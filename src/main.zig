@@ -1223,6 +1223,11 @@ fn printStmt(w: *Io.Writer, stmt: squid.Stmt, indent: usize) anyerror!void {
             try printExpr(w, node.value);
             try w.writeByte(')');
         },
+        .defer_ => |node| {
+            try w.writeAll("(defer ");
+            try printExpr(w, node.expr);
+            try w.writeByte(')');
+        },
         .if_ => |node| {
             try w.writeAll("(if ");
             try printExpr(w, node.cond);

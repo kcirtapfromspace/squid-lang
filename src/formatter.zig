@@ -246,6 +246,14 @@ const Printer = struct {
                 }
                 _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
             },
+            .defer_ => |node| {
+                try writeIndent(self.writer, indent);
+                try self.writer.writeAll("defer ");
+                if (!(try self.formatGroupedBinaryExprIfAny(node.expr, indent))) {
+                    try self.formatExpr(node.expr, indent, .none);
+                }
+                _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
+            },
             .if_ => |node| {
                 try writeIndent(self.writer, indent);
                 try self.formatIfStmtBody(node, indent, limit_after);
@@ -800,6 +808,7 @@ fn stmtSpan(stmt: squid.Stmt) squid.Span {
     return switch (stmt) {
         .let_ => |node| node.span,
         .return_ => |node| node.span,
+        .defer_ => |node| node.span,
         .if_ => |node| node.span,
         .while_ => |node| node.span,
         .assign => |node| node.span,

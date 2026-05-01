@@ -1,0 +1,8 @@
+fn main() !io -> i64 {
+    defer print("outer")
+    if true {
+        defer print("inner")
+        return 7
+    }
+    return 0
+}

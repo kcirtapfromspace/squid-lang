@@ -38,6 +38,19 @@ using the same allocator `a`:
 Freeing a string literal, freeing with the wrong allocator, or double-freeing is
 undefined behavior in v0. The type system does not enforce this precondition.
 
+Prefer registering the free immediately after the allocation:
+
+```squid
+fn main() !alloc -> i64 {
+    let a = c_allocator()
+    let s = int_to_str(a, 123)
+    defer str_free(a, s)
+    return str_len(s)
+}
+```
+
+The same pattern applies to `str_concat`, `str_slice`, and `read_file` results.
+
 ## Runtime Errors
 
 Stdlib traps are fail-fast runtime errors. Interpreter and compiled code render

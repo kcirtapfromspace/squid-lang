@@ -547,6 +547,38 @@ test "alloc effect propagates through user fn to stdlib chain" {
     });
 }
 
+test "deferred str_free requires alloc effect" {
+    const source =
+        \\fn cleanup(a: allocator, s: str) -> i64 {
+        \\    defer str_free(a, s)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "str_free(a, s)",
+            .fn_name_slice = "cleanup",
+        } },
+    });
+}
+
+test "deferred print requires io effect" {
+    const source =
+        \\fn main() -> i64 {
+        \\    defer print("cleanup")
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(\"cleanup\")",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
 test "over-declared alloc effect with no allocations is accepted" {
     const source =
         \\fn main() !alloc -> i64 {

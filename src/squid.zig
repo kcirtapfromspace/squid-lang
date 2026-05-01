@@ -31,6 +31,7 @@ pub const Block = ast_mod.Block;
 pub const Stmt = ast_mod.Stmt;
 pub const LetStmt = ast_mod.LetStmt;
 pub const ReturnStmt = ast_mod.ReturnStmt;
+pub const DeferStmt = ast_mod.DeferStmt;
 pub const IfStmt = ast_mod.IfStmt;
 pub const ElseBranch = ast_mod.ElseBranch;
 pub const WhileStmt = ast_mod.WhileStmt;

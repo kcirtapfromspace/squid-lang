@@ -26,6 +26,7 @@ const keywords = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "enum", .kw_enum },
     .{ "let", .kw_let },
     .{ "return", .kw_return },
+    .{ "defer", .kw_defer },
     .{ "if", .kw_if },
     .{ "else", .kw_else },
     .{ "match", .kw_match },

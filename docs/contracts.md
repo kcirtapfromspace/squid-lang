@@ -341,3 +341,9 @@ Calls to `is_valid` count toward the recursion limit. The typechecker
 verifies `is_valid` has no effects; if it ever gains `!io` or other
 effects, the call site in `requires` would emit
 `TYP_CONTRACT_HAS_EFFECTS`.
+
+## Phase 7 Defer Interaction
+
+Phase 7 locks `defer` ordering for contracts: `ensures` clauses fire before
+function-body defers. An `ensures` failure is a `contract_violation` trap and
+skips defer execution, matching the v0 rule that all traps skip pending defers.

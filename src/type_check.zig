@@ -782,6 +782,9 @@ const Checker = struct {
                     });
                 }
             },
+            .defer_ => |node| {
+                _ = try self.checkExpr(decl_index, env, node.expr, null, false);
+            },
             .if_ => |node| {
                 const cond_type = try self.checkExpr(decl_index, env, node.cond, self.bool_type, false);
                 if (!equal(cond_type, self.bool_type) and !isErr(cond_type)) {

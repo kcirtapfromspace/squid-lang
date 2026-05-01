@@ -242,6 +242,126 @@ test "let and assignment statements parse" {
     }
 }
 
+test "defer statement parses a deferred call" {
+    const src =
+        \\fn main() -> i64 {
+        \\    defer cleanup()
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
+    try testing.expectEqual(@as(usize, 2), stmts.len);
+    switch (stmts[0]) {
+        .defer_ => |node| switch (node.expr.*) {
+            .call => |call| try testing.expectEqualStrings("cleanup", call.callee.name),
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "defer can appear between let and return" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    defer cleanup(x)
+        \\    return x
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
+    try testing.expectEqual(@as(usize, 3), stmts.len);
+    switch (stmts[1]) {
+        .defer_ => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "defer parses inside an if block" {
+    const src =
+        \\fn main() -> i64 {
+        \\    if true {
+        \\        defer cleanup()
+        \\    }
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const if_stmt = (try moduleFn(result.module, 0)).body.stmts[0].if_;
+    try testing.expectEqual(@as(usize, 1), if_stmt.then_block.stmts.len);
+    switch (if_stmt.then_block.stmts[0]) {
+        .defer_ => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "defer return produces expected expression and terminator errors at return" {
+    const src =
+        \\fn main() -> i64 {
+        \\    defer return 1
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 2), result.errors.len);
+    try testing.expectEqual(squid.ParseErrorKind.expected_expression, result.errors[0].kind);
+    try testing.expectEqual(squid.ParseErrorKind.expected_statement_terminator, result.errors[1].kind);
+    try testing.expectEqual(result.errors[0].span.start, result.errors[1].span.start);
+    try testing.expectEqual(result.errors[0].span.end, result.errors[1].span.end);
+    const start: usize = @intCast(result.errors[0].span.start);
+    const end: usize = @intCast(result.errors[0].span.end);
+    try testing.expectEqualStrings("return", src[start..end]);
+}
+
+test "defer expression must be statement-terminated before next statement" {
+    const src =
+        \\fn main() -> i64 {
+        \\    defer cleanup() return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 1), result.errors.len);
+    try testing.expectEqual(squid.ParseErrorKind.expected_statement_terminator, result.errors[0].kind);
+    const start: usize = @intCast(result.errors[0].span.start);
+    const end: usize = @intCast(result.errors[0].span.end);
+    try testing.expectEqualStrings("return", src[start..end]);
+}
+
+test "defer can be the last statement in a block" {
+    const src =
+        \\fn cleanup() -> unit {
+        \\    defer done()
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
+    try testing.expectEqual(@as(usize, 1), stmts.len);
+    switch (stmts[0]) {
+        .defer_ => {},
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "bare return reports expected return value" {
     const src =
         \\fn main() -> i64 {

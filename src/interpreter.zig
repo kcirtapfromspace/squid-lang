@@ -75,12 +75,22 @@ const Binding = struct {
     value: Value,
 };
 
+/// One pending `defer EXPR`. `binding_mark` is the `bindings.items.len` recorded
+/// at registration time so we can restore the frame to its lexical scope before
+/// firing, isolating outer-scope defers from inner-scope shadows.
+const DeferEntry = struct {
+    expr: *const ast.Expr,
+    binding_mark: u32,
+};
+
 /// One Frame per function call. Nested blocks within the function share the
 /// frame and use save/restore on `bindings.items.len` to scope let-bindings.
 const Frame = struct {
     bindings: std.ArrayListUnmanaged(Binding) = .empty,
+    defers: std.ArrayListUnmanaged(DeferEntry) = .empty,
 
     fn deinit(self: *Frame, allocator: Allocator) void {
+        self.defers.deinit(allocator);
         self.bindings.deinit(allocator);
     }
 
@@ -183,7 +193,7 @@ const Interpreter = struct {
             return .{ .err = err };
         }
 
-        const outcome = try self.evalBlock(&frame, decl.body);
+        const outcome = try self.evalFnBody(&frame, decl.body);
         return switch (outcome) {
             .returning => |v| blk: {
                 var ensures_frame: Frame = .{};
@@ -193,9 +203,17 @@ const Interpreter = struct {
                 if (try self.evalContracts(&ensures_frame, decl.contracts, .ensures_)) |err| {
                     break :blk .{ .err = err };
                 }
+                if (try self.fireDefers(&frame, 0, frame.defers.items.len)) |err| {
+                    break :blk .{ .err = err };
+                }
                 break :blk .{ .value = v };
             },
-            .value => .{ .value = .unit }, // fell off the end
+            .value => blk: {
+                if (try self.fireDefers(&frame, 0, frame.defers.items.len)) |err| {
+                    break :blk .{ .err = err };
+                }
+                break :blk .{ .value = .unit }; // fell off the end
+            },
             .err => |e| .{ .err = e },
         };
     }
@@ -228,11 +246,8 @@ const Interpreter = struct {
         return null;
     }
 
-    fn evalBlock(self: *Interpreter, frame: *Frame, block: ast.Block) anyerror!Outcome {
-        const scope_mark = frame.bindings.items.len;
-        defer frame.bindings.shrinkRetainingCapacity(scope_mark);
-
-        for (block.stmts) |stmt| {
+    fn evalFnBody(self: *Interpreter, frame: *Frame, body: ast.Block) anyerror!Outcome {
+        for (body.stmts) |stmt| {
             const outcome = try self.evalStmt(frame, stmt);
             switch (outcome) {
                 .value => continue,
@@ -240,6 +255,60 @@ const Interpreter = struct {
             }
         }
         return .{ .value = .unit };
+    }
+
+    fn evalBlock(self: *Interpreter, frame: *Frame, block: ast.Block) anyerror!Outcome {
+        const scope_mark = frame.bindings.items.len;
+        const defer_mark = frame.defers.items.len;
+
+        for (block.stmts) |stmt| {
+            const outcome = try self.evalStmt(frame, stmt);
+            switch (outcome) {
+                .value => continue,
+                .returning => return outcome,
+                .err => |err| {
+                    frame.defers.shrinkRetainingCapacity(defer_mark);
+                    frame.bindings.shrinkRetainingCapacity(scope_mark);
+                    return .{ .err = err };
+                },
+            }
+        }
+
+        if (try self.fireDefers(frame, defer_mark, frame.defers.items.len)) |err| {
+            frame.defers.shrinkRetainingCapacity(defer_mark);
+            frame.bindings.shrinkRetainingCapacity(scope_mark);
+            return .{ .err = err };
+        }
+        frame.defers.shrinkRetainingCapacity(defer_mark);
+        frame.bindings.shrinkRetainingCapacity(scope_mark);
+        return .{ .value = .unit };
+    }
+
+    fn fireDefers(
+        self: *Interpreter,
+        frame: *Frame,
+        start: usize,
+        end: usize,
+    ) anyerror!?RuntimeError {
+        var i = end;
+        while (i > start) {
+            i -= 1;
+            const entry = frame.defers.items[i];
+            // Restore the binding stack to the defer's registration scope so
+            // outer-scope defers don't see inner-scope `let` shadows that are
+            // still in `frame.bindings` (defers fire after blocks have already
+            // returned `.returning` without shrinking).
+            const saved_len = frame.bindings.items.len;
+            frame.bindings.items.len = entry.binding_mark;
+            const result = try self.evalExpr(frame, entry.expr);
+            frame.bindings.items.len = saved_len;
+            switch (result) {
+                .value => {},
+                .returning => unreachable,
+                .err => |err| return err,
+            }
+        }
+        return null;
     }
 
     fn evalStmt(self: *Interpreter, frame: *Frame, stmt: ast.Stmt) anyerror!Outcome {
@@ -260,6 +329,13 @@ const Interpreter = struct {
                     .err, .returning => result,
                     .value => |v| .{ .returning = v },
                 };
+            },
+            .defer_ => |node| {
+                try frame.defers.append(self.gpa, .{
+                    .expr = node.expr,
+                    .binding_mark = @intCast(frame.bindings.items.len),
+                });
+                return .{ .value = .unit };
             },
             .if_ => |node| return try self.evalIf(frame, &node),
             .while_ => |node| {

@@ -165,6 +165,7 @@ const Checker = struct {
         switch (stmt) {
             .let_ => |node| try self.walkExpr(caller_effects, fn_name_span, node.value),
             .return_ => |node| try self.walkExpr(caller_effects, fn_name_span, node.value),
+            .defer_ => |node| try self.walkExpr(caller_effects, fn_name_span, node.expr),
             .if_ => |node| {
                 try self.walkExpr(caller_effects, fn_name_span, node.cond);
                 try self.walkBlock(caller_effects, fn_name_span, node.then_block);

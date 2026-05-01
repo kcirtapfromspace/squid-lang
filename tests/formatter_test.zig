@@ -435,3 +435,23 @@ test "contracts_with_trailing_comment.sq fixture round-trips" {
     const src = @embedFile("cases/fmt/contracts_with_trailing_comment.sq");
     try expectFormat(src, src);
 }
+
+test "defer_basic.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/defer_basic.sq");
+    try expectFormat(src, src);
+}
+
+test "defer_in_nested_block.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/defer_in_nested_block.sq");
+    try expectFormat(src, src);
+}
+
+test "defer_with_leading_comment.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/defer_with_leading_comment.sq");
+    try expectFormat(src, src);
+}
+
+test "defer_with_trailing_comment.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/defer_with_trailing_comment.sq");
+    try expectFormat(src, src);
+}

@@ -513,6 +513,7 @@ const Parser = struct {
         return switch (self.currentRaw().kind) {
             .kw_let => try self.parseLetStmt(),
             .kw_return => try self.parseReturnStmt(),
+            .kw_defer => try self.parseDeferStmt(),
             .kw_if => .{ .if_ = try self.parseIfStmtValue() },
             .kw_while => .{ .while_ = try self.parseWhileStmtValue() },
             .ident => if (self.peekRawKind(1) == .eq) try self.parseAssignStmt() else try self.parseExprStmt(),
@@ -586,6 +587,17 @@ const Parser = struct {
             .return_ = .{
                 .value = value,
                 .span = spanFromTo(return_token.span, exprSpan(value)),
+            },
+        };
+    }
+
+    fn parseDeferStmt(self: *Parser) Allocator.Error!?ast.Stmt {
+        const defer_token = self.advanceRaw();
+        const expr = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span);
+        return .{
+            .defer_ = .{
+                .expr = expr,
+                .span = spanFromTo(defer_token.span, exprSpan(expr)),
             },
         };
     }
