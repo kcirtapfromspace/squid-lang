@@ -74,14 +74,45 @@ The Zig-hosted compiler is now ~5500 LOC. The committed plan (see `SQUID.md` "Pa
 
 Where Squid stands vs Rust/Zig at end of Phase 7: in the same complexity class on micro-benchmarks (latest `zig build bench` numbers in `bench/results.tsv`), genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, but missing fn-generics, collections, FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, and most of a stdlib. Pre-v0 prototype.
 
-### Phase 8 — recommended scope: `Result(T, E)` + builtins-returning-enums
+### Phase 9 — recommended scope: function-level generics (monomorphization)
 
-Smallest of the gating items, biggest immediate user-visible win. Concrete deliverable: `read_file` returns `Result(str, FsError)` instead of trapping; user code does `match read_file(a, path) { Ok(s) => ..., Err(e) => ... }`. Requires widening `BuiltinTypeRef` past primitives at `src/builtins.zig:4-9` so a builtin can declare a stdlib-enum return type. Two design questions to settle in Round 1:
+The single biggest stdlib-ergonomics unlock and a hard prerequisite for Phase 10 collections (`Vec(T)` / `HashMap(K, V)`). Phase 8 shipped `Result(T, E)` as a real generic enum, but every helper a user might want — `unwrap_or<T>`, `is_ok<T, E>`, `map<T, U>`, future `Vec.push<T>` — has to be hand-monomorphized today. Phase 9 fixes that.
 
-1. **`Result` as stdlib enum vs. compiler-built-in.** Stdlib enum needs the `import` machinery from Phase 11 to be usable by user code; compiler-built-in skips that but creates a "magic" type.
-2. **Error variant shape.** A single `FsError` enum with variants for ENOENT / EACCES / EISDIR / etc., or a generic `OsError` carrying the strerror string?
+Concrete deliverable: a Squid program can declare `fn unwrap_or<T>(opt: Option(T), default: T) -> T { match opt { Option.some(x) => x, Option.none => default } }` and call it with any T. Compiler monomorphizes at call sites and emits one specialized LLVM function per `(fn_decl_index, type_args)` tuple — same machinery the existing enum-decl-level generics already use (`src/type_check.zig:1594-1614` `inferTypeArgs` / `instantiateType`; `src/codegen_llvm.zig:1030+` `EnumKey` instantiation cache).
 
-Other Phase 8 candidates if Codex pushes back: fn-generics (Phase 9 candidate; bigger but unblocks more), or a small stdlib expansion like `*`/`/`/`%` arithmetic (cheap, but doesn't unblock self-hosting on its own).
+What Phase 9 leverages from existing code:
+- `Type.type_param` already exists at `src/type_check.zig:30+` (keyed by `decl_index` + `param_index`). The "decl_index" today means enum-decl-index; Phase 9 widens to mean either-fn-or-enum. Likely a tagged-union key or a separate `fn_type_param` variant.
+- `inferTypeArgs` (`src/type_check.zig:1598+`) already walks template/actual pairs and fills slots. Already generic-shaped; reuse with the fn-decl-index keying.
+- `materializeKnownSlots` and `instantiateType` already do the substitution.
+- Codegen `EnumKey = (decl_index, type_args)` instantiation pattern (`src/codegen_llvm.zig:1030+`) maps directly to `FnKey = (fn_decl_index, type_args)` for monomorphization.
+- Existing recursion detection (`src/codegen_llvm.zig` in-flight stack + structural key) handles mutually-recursive generic instantiations.
+
+Two design questions to settle in Round 1:
+
+1. **Syntax.** `fn unwrap_or<T>(opt: Option(T), default: T) -> T` (angle brackets) or `fn unwrap_or(T)(opt: Option(T), default: T) -> T` (parens like enum decls)? Squid uses parens for enum type params (`enum Option(T)`), so parens-after-name has consistency. But `fn name(T)(args)` reads as two parameter lists and is harder to scan; `<>` is conventional and lexer-distinguishable. Lean: `<>`.
+2. **Effect polymorphism.** A generic fn taking a callback `fn each<T>(xs: Vec(T), f: fn(T) -> unit !?) -> unit !?` would need to express "the effects of `each` are the effects of `f`." That's effect polymorphism — Open Question #2 in `SQUID.md`. Lock for Phase 9: **NO effect polymorphism in v0 fn-generics.** Every fn declares its own effect set; effects do not vary with type args. This restricts which generic fns are writable (`unwrap_or` works because it has no callbacks; `each` doesn't) but keeps the typecheck change tractable. Effect polymorphism stays the SQUID.md Open Question #2 for post-v0.
+
+Other Phase 9 design questions:
+3. **Type-arg inference vs. explicit.** Should `unwrap_or(some_opt, 0)` infer T from the args, or require `unwrap_or<i64>(some_opt, 0)`? The existing variant-ctor inference already handles this for enum ctors (`src/type_check.zig:1143-1189`). Reuse the same inference pass for fn calls; allow explicit `<T>` syntax as override / disambiguation. The existing `cannot_infer_variant_type` diagnostic generalizes to `cannot_infer_type_args`.
+4. **Where do generic fns live?** User-declared in `.sq` files (file-level generic fns). For stdlib, options:
+   - (a) Built-in compiler-known names (like `c_allocator`, `print`) — but those are non-generic.
+   - (b) Synthetic stdlib `.sq` source prepended like Phase 8's synthetic enums. `src/stdlib_decls.zig` would gain synthetic FnDecls for `unwrap_or<T>`, `is_ok<T, E>`, `is_err<T, E>`, etc.
+   - (c) Wait for Phase 11 imports and ship `std/option.sq`, `std/result.sq`.
+   Lean: (b). Synthetic FnDecls compose with Phase 8's synthetic-decl pattern, get the same `synthetic: bool` flag, hide from formatter / S-expr output via the visible-decls helper. First v0 stdlib fns: `unwrap_or<T>` (Option), `result_unwrap_or<T, E>` (Result), `is_ok<T, E>`, `is_err<T, E>`. Maybe also `option_is_some<T>` / `option_is_none<T>`.
+5. **Generic interaction with contracts** (Phase 4.6). A generic fn can have `requires` and `ensures` clauses that reference type params. The contract evaluator already runs against value-typed args; type substitution at instantiation time should make this transparent. Verify: `fn unwrap_or<T>(opt: Option(T), default: T) -> T requires <something>`.
+6. **Generic interaction with defer** (Phase 7). Generic fns with `defer` — straightforward; defer fires per instantiation as today.
+7. **Mangled fn names in LLVM.** `unwrap_or<i64>` vs `unwrap_or<str>` vs `unwrap_or<Option(i64)>` need distinct LLVM symbols. Reuse the enum-mangling scheme (`Foo_i64`, `Foo_str`, etc.) from Phase 5 (`docs/codegen.md`). Already noted as a deferral: "Mangled type names with safer delimiter than `_`" — Phase 9 might want to switch to `@` or length-prefix preemptively if generic fns expose collision risk faster than enums did.
+8. **Recursion across instantiations.** `fn foo<T>(x: T) -> T { return foo<T>(x) }` is direct recursion in the same instantiation; cache-then-emit (existing pattern) handles it. `fn foo<T>(x: T) -> T { return foo<Option(T)>(...) }` produces unbounded instantiation; reject as `CGN_INFINITE_INSTANTIATION` or similar.
+9. **Test corpus expansion.** Need at least: parse fn-generic decl, typecheck instantiation, type inference, explicit type args, generic call inside generic fn, generic-to-generic call cycle, generic fn with `match`, generic fn with `defer`, generic fn with contracts, codegen monomorphization parity.
+
+Specific Phase 9 candidates if Codex pushes back during Round 1: **collections (Phase 10 candidate, blocked on fn-generics so really Phase 10+)**, **source-level imports (Phase 11; bigger)**, or **the small `*`/`/`/`%`/bit-ops expansion (Phase 13; doesn't unblock self-hosting)**. Phase 9 is the right next phase; Codex confirm or push back.
+
+### Closed: Phase 8 design — reference
+
+Phase 8 closed with `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` + block-form match-arm bodies. Round 1 design questions resolved:
+
+1. **`Result` as stdlib enum vs. compiler-built-in** → synthetic stdlib enum decls auto-prepended at parse-time with `EnumDecl.synthetic` flag. Pre-import-machinery solution; user-spellable as `Result.ok(...)` / `FsError.not_found` without imports.
+2. **Error variant shape** → 15 errno-mapped variants + payload-less `other`. Loses strerror text for unmapped errnos (locked v0 regression vs. Phase 6 stderr); future `other(str)` needs an ownership story.
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
