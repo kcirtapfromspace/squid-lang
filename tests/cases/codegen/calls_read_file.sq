@@ -1,0 +1,8 @@
+fn load(path: str) !fs !alloc -> str {
+    return read_file(path)
+}
+
+fn main() !fs !alloc -> i64 {
+    let _ = load("/etc/hosts")
+    return 0
+}

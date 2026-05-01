@@ -210,6 +210,14 @@ test "codegen: integer_overflow parity (stderr + exit 1)" {
     try assertParity(testing.allocator, "tests/cases/codegen/integer_overflow.sq");
 }
 
+test "codegen: builtin_shadowed.sq parity (user fn shadows builtin name)" {
+    // Mirrors the type/effect-checker shadowing pin (`tests/effect_check_test.zig:226-236`)
+    // and the interpreter pin (`tests/interpreter_test.zig:850-858`). Pin that the
+    // codegen call-site lookup also resolves the user fn first, so the binary
+    // returns 7 (the user `now()`), not whatever monotonic-ns the builtin would.
+    try assertParity(testing.allocator, "tests/cases/codegen/builtin_shadowed.sq");
+}
+
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================
@@ -223,9 +231,24 @@ test "codegen: calls_get rejects with CGN_BUILTIN_NOT_SUPPORTED" {
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
+}
+
+test "codegen: calls_read_file rejects with CGN_BUILTIN_NOT_SUPPORTED" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/calls_read_file.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"read_file\"") != null);
 }
 
 test "codegen: recursive enum rejects with CGN_RECURSIVE_ENUM" {

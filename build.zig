@@ -110,17 +110,20 @@ pub fn build(b: *std.Build) void {
     });
     const run_type_check_tests = b.addRunArtifact(type_check_tests);
 
-    const cli_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/cli_test.zig"),
-            .target = target,
-            .optimize = test_optimize,
-        }),
+    const cli_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli_test.zig"),
+        .target = target,
+        .optimize = test_optimize,
     });
+    cli_test_mod.addOptions("build_options", build_options);
+    const cli_tests = b.addTest(.{ .root_module = cli_test_mod });
     const run_cli_tests = b.addRunArtifact(cli_tests);
     // CLI tests subprocess the installed squidc binary. Pass its absolute
     // path through SQUIDC_BIN so tests don't depend on cwd or layout.
     run_cli_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    // SQUID_ROOT lets the print-parity test resolve examples/print_hello.sq
+    // by absolute path, same convention as the formatter and codegen suites.
+    run_cli_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
     run_cli_tests.step.dependOn(b.getInstallStep());
 
     // Constant-table contract test for diagnostic code strings. Imports the
@@ -213,6 +216,26 @@ pub fn build(b: *std.Build) void {
 
     var maybe_run_codegen_tests: ?*std.Build.Step.Run = null;
     if (with_llvm) {
+        // Codegen tests subprocess `squidc run` for parity comparison; the
+        // tree-walking interpreter on Debug fib(30) takes minutes, so we
+        // always build a separate `squidc` artifact at `test_optimize` for
+        // the harness regardless of the top-level `-Doptimize=` choice.
+        const codegen_exe_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+            },
+        });
+        codegen_exe_mod.addOptions("build_options", build_options);
+        if (llvm_info) |info| applyLlvmConfig(codegen_exe_mod, info);
+        const codegen_exe = b.addExecutable(.{
+            .name = "squidc-codegen-tests",
+            .root_module = codegen_exe_mod,
+        });
+        const install_codegen_exe = b.addInstallArtifact(codegen_exe, .{});
+
         const codegen_test_mod = b.createModule(.{
             .root_source_file = b.path("tests/codegen_test.zig"),
             .target = target,
@@ -228,12 +251,12 @@ pub fn build(b: *std.Build) void {
             .root_module = codegen_test_mod,
         });
         const run_codegen_tests = b.addRunArtifact(codegen_tests);
-        run_codegen_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+        run_codegen_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc-codegen-tests"));
         run_codegen_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
         if (llvm_info) |info| run_codegen_tests.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
         const runtime_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.c"), .prefix, "runtime/squid_runtime.c");
         run_codegen_tests.step.dependOn(&runtime_install.step);
-        run_codegen_tests.step.dependOn(b.getInstallStep());
+        run_codegen_tests.step.dependOn(&install_codegen_exe.step);
         maybe_run_codegen_tests = run_codegen_tests;
     }
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
+const build_options = @import("build_options");
 
 // Each test writes its source via `tmp.dir.writeFile`, resolves the absolute path
 // via `realPathFile`, then spawns the installed `squidc` binary (its absolute
@@ -935,4 +936,76 @@ test "squidc compile: effect error emits EFF_* JSON" {
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"EFF_MISSING_EFFECT\"") != null);
+}
+
+test "squidc compile: default build emits CGN_BACKEND_DISABLED on a clean module" {
+    // When squidc is built without LLVM, `compile` rejects every program
+    // (regardless of frontend correctness) with a single JSON diagnostic.
+    // Round 4 fix-up — pins the locked behavior of `-Dwith-llvm=false`.
+    if (build_options.with_llvm) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 { return 0 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"compile"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BACKEND_DISABLED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"primary\":null") != null);
+}
+
+test "squidc compile --format=text: default build CGN_BACKEND_DISABLED text rendering" {
+    if (build_options.with_llvm) return error.SkipZigTest;
+
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 { return 0 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "compile", "--format=text" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings(
+        "codegen error: backend_disabled: squidc was built without LLVM support; rebuild with -Dwith-llvm=true\n",
+        outcome.stderr,
+    );
+}
+
+test "squidc run: print_hello.sq prints to stdout" {
+    // Pin interpreter-side `print` parity. examples/print_hello.sq runs under
+    // both backends; the codegen parity is in tests/codegen_test.zig (gated),
+    // so this test exists for the default build to catch a broken interpreter
+    // print without depending on -Dwith-llvm=true.
+    const allocator = testing.allocator;
+    const fixture_path = std.fs.path.join(
+        allocator,
+        &.{ testing.environ.getPosix("SQUID_ROOT") orelse ".", "examples", "print_hello.sq" },
+    ) catch unreachable;
+    defer allocator.free(fixture_path);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, fixture_path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("hello, world\n0\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
 }
