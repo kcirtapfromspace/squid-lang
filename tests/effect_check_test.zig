@@ -194,6 +194,28 @@ test "no-effect fn calling read_file produces alloc then fs" {
     });
 }
 
+test "effects propagate through match arm block statements" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(1)
+        \\    return match r {
+        \\        Result.ok(n) => {
+        \\            defer print("cleanup")
+        \\            n
+        \\        },
+        \\        Result.err(_) => 0,
+        \\    }
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .io,
+            .call_slice = "print(\"cleanup\")",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
 test "unknown effect on signature is rejected" {
     const source =
         \\fn helper() !nrt -> i64 {

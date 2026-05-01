@@ -43,13 +43,53 @@ fn expectOk(source: []const u8, expected: i64) !void {
 test "stdlib builtin table has locked allocator signatures" {
     const c_allocator = squid.lookup("c_allocator") orelse return error.MissingBuiltin;
     try testing.expectEqual(@as(usize, 0), c_allocator.params.len);
-    try testing.expectEqual(squid.BuiltinTypeRef.allocator_, c_allocator.return_type);
+    switch (c_allocator.return_type) {
+        .allocator_ => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
 
     const read_file = squid.lookup("read_file") orelse return error.MissingBuiltin;
     try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .allocator_, .str_ }, read_file.params);
-    try testing.expectEqual(squid.BuiltinTypeRef.str_, read_file.return_type);
+    const result_ref = switch (read_file.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Result", result_ref.name);
+    try testing.expectEqual(@as(usize, 2), result_ref.args.len);
+    switch (result_ref.args[0]) {
+        .str_ => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
+    const fs_ref = switch (result_ref.args[1]) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("FsError", fs_ref.name);
+    try testing.expectEqual(@as(usize, 0), fs_ref.args.len);
     try testing.expect(read_file.effects.contains(.fs));
     try testing.expect(read_file.effects.contains(.alloc));
+}
+
+test "parser injects stdlib Result and FsError at locked indices" {
+    var parsed = try parseAndCheck(testing.allocator,
+        \\fn main() -> i64 { return 0 }
+    );
+    defer parsed.deinit();
+    try testing.expect(parsed.parse_result.module.decls.len >= 3);
+    const result_decl = switch (parsed.parse_result.module.decls[0]) {
+        .enum_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    const fs_decl = switch (parsed.parse_result.module.decls[1]) {
+        .enum_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    try testing.expect(result_decl.synthetic);
+    try testing.expect(fs_decl.synthetic);
+    try testing.expectEqualStrings("Result", result_decl.name);
+    try testing.expectEqualStrings("FsError", fs_decl.name);
+    try testing.expectEqual(@as(usize, 2), result_decl.variants.len);
+    try testing.expectEqual(@as(usize, 16), fs_decl.variants.len);
 }
 
 test "allocator type formats as lowercase primitive" {
@@ -109,10 +149,14 @@ test "read_file returns bytes allocated from passed allocator" {
     const source = try std.fmt.allocPrint(testing.allocator,
         \\fn main() !fs !alloc -> i64 {{
         \\    let a = c_allocator()
-        \\    let s = read_file(a, "{s}")
-        \\    let n = str_at(s, 4)
-        \\    str_free(a, s)
-        \\    return n
+        \\    let r = read_file(a, "{s}")
+        \\    return match r {{
+        \\        Result.ok(s) => {{
+        \\            defer str_free(a, s)
+        \\            str_at(s, 4)
+        \\        }},
+        \\        Result.err(_) => 0 - 1,
+        \\    }}
         \\}}
         \\
     , .{path});
@@ -124,7 +168,7 @@ test "read_file returns bytes allocated from passed allocator" {
     }
 }
 
-test "read_file missing path reports fs_error runtime kind" {
+test "read_file missing path returns FsError.not_found" {
     const path = "/tmp/squid-stdlib-test-missing-file.txt";
     std.Io.Dir.cwd().deleteFile(testing.io, path) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -132,19 +176,21 @@ test "read_file missing path reports fs_error runtime kind" {
     };
     const source = try std.fmt.allocPrint(testing.allocator,
         \\fn main() !fs !alloc -> i64 {{
-        \\    let s = read_file(c_allocator(), "{s}")
-        \\    return str_len(s)
+        \\    let r = read_file(c_allocator(), "{s}")
+        \\    return match r {{
+        \\        Result.ok(_) => 0,
+        \\        Result.err(e) => match e {{
+        \\            FsError.not_found => 1,
+        \\            _ => 0,
+        \\        }},
+        \\    }}
         \\}}
         \\
     , .{path});
     defer testing.allocator.free(source);
     const result = try runSourceWithIo(testing.io, testing.allocator, source);
     switch (result) {
-        .ok => return error.ExpectedRuntimeError,
-        .runtime_error => |e| {
-            try testing.expectEqual(squid.RuntimeErrorKind.fs_error, e.kind);
-            try testing.expect(e.fs_error_message != null);
-            try testing.expectEqualStrings("No such file or directory", e.fs_error_message.?);
-        },
+        .ok => |v| try testing.expectEqual(@as(i64, 1), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
     }
 }

@@ -326,7 +326,7 @@ Supported in both interpreter and LLVM backend:
 | `str_concat(a: allocator, x: str, y: str) !alloc -> str` | `squid_str_concat(a, x.ptr, x.len, y.ptr, y.len, span.start, span.end)` |
 | `str_slice(a: allocator, s: str, start: i64, end: i64) !alloc -> str` | `squid_str_slice(a, s.ptr, s.len, start, end, span.start, span.end)` |
 | `str_free(a: allocator, s: str) !alloc -> unit` | `squid_str_free(a, s.ptr, s.len)` |
-| `read_file(a: allocator, path: str) !fs !alloc -> str` | `squid_read_file(a, path.ptr, path.len, span.start, span.end)` |
+| `read_file(a: allocator, path: str) !fs !alloc -> Result(str, FsError)` | `squid_read_file(a, path.ptr, path.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
 
 Rejected by the LLVM backend:
 
@@ -351,11 +351,44 @@ runtime-error text.
 | `squid_str_concat` | `SquidStr(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | allocates joined bytes |
 | `squid_str_slice` | `SquidStr(SquidAllocator*, const char*, int64_t, int64_t, int64_t, uint32_t, uint32_t)` | half-open byte slice; traps on bounds |
 | `squid_str_free` | `void(SquidAllocator*, const char*, int64_t)` | no-op for null/zero-length, otherwise allocator free |
-| `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, uint32_t, uint32_t)` | traps via `squid_fs_error` |
+| `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | writes `-1` for ok, `0..15` for `FsError` tag |
 | `squid_str_oob_at` | `void(uint32_t, uint32_t, int64_t, int64_t)` | fixed stderr + exit 1 |
 | `squid_str_oob_slice` | `void(uint32_t, uint32_t, int64_t, int64_t, int64_t)` | fixed stderr + exit 1 |
 | `squid_alloc_failed` | `void(uint32_t, uint32_t)` | fixed stderr + exit 1 |
-| `squid_fs_error` | `void(uint32_t, uint32_t, const char*, int64_t, int)` | fixed stderr + `strerror(errno)` + exit 1 |
+
+## Phase 8 Result Lowering
+
+`read_file` now returns `Result(str, FsError)` at the Squid level. The C runtime
+does not know Squid enum layout. Instead it returns a `SquidStr` plus an
+out-pointer tag:
+
+```c
+SquidStr squid_read_file(
+    SquidAllocator* a,
+    const char* path,
+    int64_t pathlen,
+    int32_t* out_fs_tag,
+    uint32_t span_start,
+    uint32_t span_end
+);
+```
+
+`*out_fs_tag == -1` means success and the returned `SquidStr` is valid.
+`0..15` means filesystem error and the integer is the `FsError` variant index.
+Allocator OOM still traps through `squid_alloc_failed`.
+
+LLVM lowering allocates an `i32` tag slot, calls the runtime helper, branches on
+`tag >= 0`, then constructs the Squid enum value itself:
+
+- ok branch: `lowerVariantCtorRaw(Result(str, FsError), 0, 0, [str])`
+- err branch: `lowerVariantCtorRaw(FsError, tag, null, [])`, then
+  `lowerVariantCtorRaw(Result(str, FsError), 1, 1, [fs_error])`
+
+`lowerVariantCtorRaw(enum_type, variant_index_value, static_variant_index,
+payloads)` is the shared helper. `static_variant_index == null` is only valid
+with no payloads and is used for runtime-tag `FsError` construction. Static AST
+variant constructors still go through `lowerVariantCtor`, now a thin wrapper
+that passes a constant tag and the known variant index.
 
 ## Phase 7 Defer Lowering
 

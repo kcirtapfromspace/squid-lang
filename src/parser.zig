@@ -1,5 +1,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const stdlib_decls = @import("stdlib_decls.zig");
 const token_mod = @import("token.zig");
 
 const Allocator = std.mem.Allocator;
@@ -82,6 +83,7 @@ const Parser = struct {
 
     fn parseModule(self: *Parser) Allocator.Error!ast.Module {
         var decls: std.ArrayList(ast.Decl) = .empty;
+        try decls.appendSlice(self.alloc, try stdlib_decls.synthesizeStdlibDecls(self.alloc));
 
         self.consumeNewlines();
         while (!self.atRaw(.eof)) {
@@ -180,6 +182,7 @@ const Parser = struct {
             .type_params = type_params,
             .variants = body.variants,
             .span = spanFromTo(enum_token.span, body.span),
+            .synthetic = false,
         };
     }
 
@@ -878,11 +881,11 @@ const Parser = struct {
                 try self.addError(.expected_fat_arrow, self.currentRaw().span);
             }
 
-            const body_expr = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span);
+            const body = try self.parseMatchArmBody();
             try arms.append(self.alloc, .{
                 .pattern = pattern,
-                .body = body_expr,
-                .span = spanFromTo(patternSpan(pattern), exprSpan(body_expr)),
+                .body = body,
+                .span = spanFromTo(patternSpan(pattern), armBodySpan(body)),
             });
 
             self.consumeNewlines();
@@ -916,6 +919,61 @@ const Parser = struct {
         return .{
             .arms = try arms.toOwnedSlice(self.alloc),
             .end_span = rbrace.span,
+        };
+    }
+
+    fn parseMatchArmBody(self: *Parser) Allocator.Error!ast.ArmBody {
+        if (self.atRaw(.lbrace)) {
+            return .{ .block = try self.parseBlockArmBody() };
+        }
+        return .{ .expr = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span) };
+    }
+
+    fn parseBlockArmBody(self: *Parser) Allocator.Error!ast.BlockArmBody {
+        const lbrace = self.advanceRaw();
+        var stmts: std.ArrayList(ast.Stmt) = .empty;
+
+        self.consumeNewlines();
+        while (!self.atRaw(.eof) and !self.atRaw(.rbrace)) {
+            if (!self.isBlockArmStmtStart()) break;
+
+            const start_index = self.index;
+            if (try self.parseStmt()) |stmt| {
+                try stmts.append(self.alloc, stmt);
+                try self.consumeStatementTerminator();
+            } else {
+                if (!self.isStatementSync(self.currentRaw().kind) and !self.atRaw(.eof)) {
+                    _ = self.advanceRaw();
+                }
+                if (self.atRaw(.newline)) self.consumeNewlines();
+            }
+
+            if (self.index == start_index and !self.atRaw(.eof)) {
+                _ = self.advanceRaw();
+            }
+        }
+
+        self.consumeNewlines();
+        const value = if (!self.atRaw(.rbrace) and !self.atRaw(.eof))
+            (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span)
+        else blk: {
+            try self.addError(.expected_expression, self.currentRaw().span);
+            break :blk try self.dummyExpr(self.currentRaw().span);
+        };
+
+        self.consumeNewlines();
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rbrace, span);
+            break :blk Token{ .kind = .rbrace, .span = span };
+        };
+
+        return .{
+            .stmts = try stmts.toOwnedSlice(self.alloc),
+            .value = value,
+            .span = spanFromTo(lbrace.span, rbrace.span),
         };
     }
 
@@ -1307,6 +1365,14 @@ const Parser = struct {
         return kind == .newline or kind == .rbrace or kind == .eof;
     }
 
+    fn isBlockArmStmtStart(self: *Parser) bool {
+        return switch (self.currentRaw().kind) {
+            .kw_let, .kw_return, .kw_defer, .kw_if, .kw_while => true,
+            .ident => self.peekRawKind(1) == .eq,
+            else => false,
+        };
+    }
+
     fn sliceForSpan(self: *Parser, span: Span) []const u8 {
         const start: usize = @intCast(span.start);
         const end: usize = @intCast(span.end);
@@ -1357,6 +1423,13 @@ fn patternSpan(pattern: ast.Pattern) Span {
     return switch (pattern) {
         .wildcard => |node| node.span,
         .variant => |node| node.span,
+    };
+}
+
+fn armBodySpan(body: ast.ArmBody) Span {
+    return switch (body) {
+        .expr => |expr| exprSpan(expr),
+        .block => |block| block.span,
     };
 }
 

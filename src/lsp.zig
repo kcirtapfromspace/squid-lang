@@ -602,12 +602,48 @@ fn findHoverTargetInExpr(module: *const squid.Module, expr: *const squid.Expr, b
         .match_ => |node| {
             if (findHoverTargetInExpr(module, node.scrutinee, byte_offset)) |target| return target;
             for (node.arms) |arm| {
-                if (findHoverTargetInExpr(module, arm.body, byte_offset)) |target| return target;
+                if (findHoverTargetInArmBody(module, arm.body, byte_offset)) |target| return target;
             }
         },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return .{ .expr = expr };
+}
+
+fn findHoverTargetInArmBody(module: *const squid.Module, body: squid.ArmBody, byte_offset: u32) ?HoverTarget {
+    return switch (body) {
+        .expr => |expr| findHoverTargetInExpr(module, expr, byte_offset),
+        .block => |block| blk: {
+            if (!contains(block.span, byte_offset)) break :blk null;
+            for (block.stmts) |stmt| {
+                if (findHoverTargetInStmt(module, stmt, byte_offset)) |target| break :blk target;
+            }
+            break :blk findHoverTargetInExpr(module, block.value, byte_offset);
+        },
+    };
+}
+
+fn findHoverTargetInStmt(module: *const squid.Module, stmt: squid.Stmt, byte_offset: u32) ?HoverTarget {
+    switch (stmt) {
+        .let_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
+        .return_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
+        .defer_ => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+        .if_ => |node| {
+            if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, node.then_block, byte_offset)) |target| return target;
+            if (node.else_branch) |branch| switch (branch) {
+                .block => |else_block| if (findHoverTargetInBlock(module, else_block, byte_offset)) |target| return target,
+                .if_ => |nested| if (findHoverTargetInIf(module, nested, byte_offset)) |target| return target,
+            };
+        },
+        .while_ => |node| {
+            if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, node.body, byte_offset)) |target| return target;
+        },
+        .assign => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
+        .expr => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+    }
+    return null;
 }
 
 const HoverValue = struct {
@@ -721,12 +757,48 @@ fn findDeepestExprInExpr(expr: *const squid.Expr, byte_offset: u32) ?*const squi
         .match_ => |node| {
             if (findDeepestExprInExpr(node.scrutinee, byte_offset)) |child| return child;
             for (node.arms) |arm| {
-                if (findDeepestExprInExpr(arm.body, byte_offset)) |child| return child;
+                if (findDeepestExprInArmBody(arm.body, byte_offset)) |child| return child;
             }
         },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return expr;
+}
+
+fn findDeepestExprInArmBody(body: squid.ArmBody, byte_offset: u32) ?*const squid.Expr {
+    return switch (body) {
+        .expr => |expr| findDeepestExprInExpr(expr, byte_offset),
+        .block => |block| blk: {
+            if (!contains(block.span, byte_offset)) break :blk null;
+            for (block.stmts) |stmt| {
+                if (findDeepestExprInStmt(stmt, byte_offset)) |expr| break :blk expr;
+            }
+            break :blk findDeepestExprInExpr(block.value, byte_offset);
+        },
+    };
+}
+
+fn findDeepestExprInStmt(stmt: squid.Stmt, byte_offset: u32) ?*const squid.Expr {
+    switch (stmt) {
+        .let_ => |node| if (findDeepestExprInExpr(node.value, byte_offset)) |expr| return expr,
+        .return_ => |node| if (findDeepestExprInExpr(node.value, byte_offset)) |expr| return expr,
+        .defer_ => |node| if (findDeepestExprInExpr(node.expr, byte_offset)) |expr| return expr,
+        .if_ => |node| {
+            if (findDeepestExprInExpr(node.cond, byte_offset)) |expr| return expr;
+            if (findDeepestExprInBlock(node.then_block, byte_offset)) |expr| return expr;
+            if (node.else_branch) |branch| switch (branch) {
+                .block => |else_block| if (findDeepestExprInBlock(else_block, byte_offset)) |expr| return expr,
+                .if_ => |nested| if (findDeepestExprInIf(nested, byte_offset)) |expr| return expr,
+            };
+        },
+        .while_ => |node| {
+            if (findDeepestExprInExpr(node.cond, byte_offset)) |expr| return expr;
+            if (findDeepestExprInBlock(node.body, byte_offset)) |expr| return expr;
+        },
+        .assign => |node| if (findDeepestExprInExpr(node.value, byte_offset)) |expr| return expr,
+        .expr => |node| if (findDeepestExprInExpr(node.expr, byte_offset)) |expr| return expr,
+    }
+    return null;
 }
 
 fn fnHoverSpan(module: *const squid.Module, byte_offset: u32, decl: *const squid.FnDecl) Span {

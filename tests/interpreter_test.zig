@@ -1061,10 +1061,14 @@ test "builtin: read_file(...) reads bytes and returns allocated str" {
     const source = try std.fmt.allocPrint(allocator,
         \\fn main() !fs !alloc -> i64 {{
         \\    let a = c_allocator()
-        \\    let s = read_file(a, "{s}")
-        \\    let n = str_len(s)
-        \\    str_free(a, s)
-        \\    return n
+        \\    let r = read_file(a, "{s}")
+        \\    return match r {{
+        \\        Result.ok(s) => {{
+        \\            defer str_free(a, s)
+        \\            str_len(s)
+        \\        }},
+        \\        Result.err(_) => 0 - 1,
+        \\    }}
         \\}}
         \\
     , .{path});
@@ -1180,27 +1184,160 @@ test "builtin: str_free accepts allocator-returned string" {
     , 7);
 }
 
-test "builtin: read_file missing path returns fixed fs_error fields" {
+test "builtin: read_file missing path returns Result.err not_found" {
     const allocator = testing.allocator;
     const path = "/tmp/squid-phase6-definitely-missing-file.txt";
     const source = try std.fmt.allocPrint(allocator,
         \\fn main() !fs !alloc -> i64 {{
         \\    let a = c_allocator()
-        \\    let s = read_file(a, "{s}")
-        \\    str_free(a, s)
-        \\    return 0
+        \\    let r = read_file(a, "{s}")
+        \\    return match r {{
+        \\        Result.ok(s) => {{
+        \\            defer str_free(a, s)
+        \\            0
+        \\        }},
+        \\        Result.err(e) => match e {{
+        \\            FsError.not_found => 1,
+        \\            _ => 0,
+        \\        }},
+        \\    }}
         \\}}
         \\
     , .{path});
     defer allocator.free(source);
     const result = try runSourceWithIo(testing.io, allocator, source);
     switch (result) {
-        .ok => return error.ExpectedRuntimeError,
-        .runtime_error => |e| {
-            try testing.expectEqual(squid.RuntimeErrorKind.fs_error, e.kind);
-            try testing.expect(e.fs_error_message != null);
-            try testing.expectEqualStrings("No such file or directory", e.fs_error_message.?);
-        },
+        .ok => |v| try testing.expectEqual(@as(i64, 1), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "stdlib Result.ok payload matches directly" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(42)
+        \\    return match r {
+        \\        Result.ok(n) => n,
+        \\        Result.err(_) => 0,
+        \\    }
+        \\}
+    , 42);
+}
+
+test "stdlib Result.err carries FsError payload" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.permission_denied)
+        \\    return match r {
+        \\        Result.ok(_) => 0,
+        \\        Result.err(e) => match e {
+        \\            FsError.permission_denied => 7,
+        \\            _ => 0,
+        \\        },
+        \\    }
+        \\}
+    , 7);
+}
+
+test "FsError nullary variants compare by tag" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let a = FsError.not_found
+        \\    let b = FsError.not_found
+        \\    if a == b { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "FsError wildcard arm handles other variants" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let e = FsError.no_space
+        \\    return match e {
+        \\        FsError.not_found => 0,
+        \\        _ => 9,
+        \\    }
+        \\}
+    , 9);
+}
+
+test "match arm block evaluates statements before final expression" {
+    try expectOk(testing.allocator,
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let opt: Option(i64) = Option.some(3)
+        \\    return match opt {
+        \\        Option.some(n) => {
+        \\            let doubled = n + n
+        \\            doubled + 1
+        \\        },
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    , 7);
+}
+
+test "match arm block can assign outer variable" {
+    try expectOk(testing.allocator,
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let total = 1
+        \\    let opt: Option(i64) = Option.some(4)
+        \\    return match opt {
+        \\        Option.some(n) => {
+        \\            total = total + n
+        \\            total
+        \\        },
+        \\        Option.none => total,
+        \\    }
+        \\}
+    , 5);
+}
+
+test "match arm block return propagates through match" {
+    try expectOk(testing.allocator,
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let opt: Option(i64) = Option.some(1)
+        \\    let ignored = match opt {
+        \\        Option.some(_) => {
+        \\            return 11
+        \\            0
+        \\        },
+        \\        Option.none => 0,
+        \\    }
+        \\    return ignored
+        \\}
+    , 11);
+}
+
+test "match arm block defer supports read_file cleanup pattern" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fixture.txt", .data = "abcde" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "fixture.txt", &path_buf);
+    const path = path_buf[0..path_len];
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let a = c_allocator()
+        \\    return match read_file(a, "{s}") {{
+        \\        Result.ok(contents) => {{
+        \\            defer str_free(a, contents)
+        \\            str_len(contents)
+        \\        }},
+        \\        Result.err(_) => 0,
+        \\    }}
+        \\}}
+        \\
+    , .{path});
+    defer allocator.free(source);
+    const result = try runSourceWithIo(testing.io, allocator, source);
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 5), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
     }
 }
 

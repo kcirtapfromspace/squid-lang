@@ -58,13 +58,6 @@ void squid_alloc_failed(uint32_t span_start, uint32_t span_end) {
     exit(1);
 }
 
-void squid_fs_error(uint32_t span_start, uint32_t span_end, const char* path, int64_t pathlen, int err) {
-    (void)span_start;
-    (void)span_end;
-    fprintf(stderr, "runtime error: fs_error: %.*s: %s\n", (int)pathlen, path, strerror(err));
-    exit(1);
-}
-
 void squid_print(const char* ptr, int64_t len) {
     if (len > 0) {
         fwrite(ptr, 1, (size_t)len, stdout);
@@ -190,7 +183,48 @@ void squid_str_free(SquidAllocator* a, const char* s, int64_t len) {
     a->free((void*)s);
 }
 
-SquidStr squid_read_file(SquidAllocator* a, const char* path, int64_t pathlen, uint32_t span_start, uint32_t span_end) {
+static int32_t squid_fs_error_tag(int err) {
+    switch (err) {
+        case ENOENT: return 0;
+        case EACCES:
+#ifdef EPERM
+        case EPERM:
+#endif
+            return 1;
+        case EISDIR: return 2;
+        case ENOTDIR: return 3;
+        case ENAMETOOLONG: return 4;
+        case ENOMEM: return 5;
+        case EIO: return 6;
+        case EMFILE: return 7;
+        case ENFILE: return 8;
+        case ELOOP: return 9;
+        case ENOSPC: return 10;
+        case EBUSY: return 11;
+        case EFBIG: return 12;
+        case ENODEV: return 13;
+        case EEXIST: return 14;
+        default: return 15;
+    }
+}
+
+static SquidStr squid_read_file_error(SquidAllocator* a, char* pathz, int32_t* out_fs_tag, int err) {
+    if (pathz != NULL) {
+        a->free(pathz);
+    }
+    *out_fs_tag = squid_fs_error_tag(err);
+    return (SquidStr){ NULL, 0 };
+}
+
+SquidStr squid_read_file(
+    SquidAllocator* a,
+    const char* path,
+    int64_t pathlen,
+    int32_t* out_fs_tag,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    *out_fs_tag = -1;
     char* pathz = (char*)a->alloc(pathlen + 1);
     if (pathz == NULL) {
         squid_alloc_failed(span_start, span_end);
@@ -203,28 +237,24 @@ SquidStr squid_read_file(SquidAllocator* a, const char* path, int64_t pathlen, u
     FILE* f = fopen(pathz, "rb");
     if (f == NULL) {
         int err = errno;
-        a->free(pathz);
-        squid_fs_error(span_start, span_end, path, pathlen, err);
+        return squid_read_file_error(a, pathz, out_fs_tag, err);
     }
 
     if (fseek(f, 0, SEEK_END) != 0) {
         int err = errno;
         fclose(f);
-        a->free(pathz);
-        squid_fs_error(span_start, span_end, path, pathlen, err);
+        return squid_read_file_error(a, pathz, out_fs_tag, err);
     }
     long file_len_long = ftell(f);
     if (file_len_long < 0) {
         int err = errno;
         fclose(f);
-        a->free(pathz);
-        squid_fs_error(span_start, span_end, path, pathlen, err);
+        return squid_read_file_error(a, pathz, out_fs_tag, err);
     }
     if (fseek(f, 0, SEEK_SET) != 0) {
         int err = errno;
         fclose(f);
-        a->free(pathz);
-        squid_fs_error(span_start, span_end, path, pathlen, err);
+        return squid_read_file_error(a, pathz, out_fs_tag, err);
     }
 
     int64_t file_len = (int64_t)file_len_long;
@@ -246,8 +276,7 @@ SquidStr squid_read_file(SquidAllocator* a, const char* path, int64_t pathlen, u
         int err = ferror(f) ? errno : EIO;
         a->free(buf);
         fclose(f);
-        a->free(pathz);
-        squid_fs_error(span_start, span_end, path, pathlen, err);
+        return squid_read_file_error(a, pathz, out_fs_tag, err);
     }
 
     fclose(f);

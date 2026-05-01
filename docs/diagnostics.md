@@ -92,7 +92,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_MAIN_SIGNATURE_INVALID` | `main_signature_invalid` | (none) |
 | `TYP_UNKNOWN_TYPE` | `unknown_type` | `name` |
 | `TYP_TYPE_ARG_ARITY_MISMATCH` | `type_arg_arity_mismatch` | `name`, `expected` (int), `actual` (int) |
-| `TYP_DECL_REDECLARED` | `decl_redeclared` | `name` |
+| `TYP_DECL_REDECLARED` | `decl_redeclared` | `name`, `reserved_by_stdlib` (bool) |
 | `TYP_ENUM_VARIANT_REDECLARED` | `enum_variant_redeclared` | `enum`, `variant` |
 | `TYP_DUPLICATE_PARAM` | `duplicate_param` | `param` |
 | `TYP_NOT_AN_ENUM` | `not_an_enum` | `name` |
@@ -159,6 +159,11 @@ fn main() -> i64 { let c = Color.red; return match c { Color.red => 1 } }
 - `fields` per-kind keys are documented above. Adding a new field is non-breaking; renaming or removing one is breaking and goes through a phase-boundary contract change.
 - `kind` mirrors the Zig enum and is NOT stable across enum renames. Tooling that needs stability must pin to `code`.
 - `message` wording is human-friendly and may be revised; tooling must not pin to message contents.
+
+Phase 8 note: `TYP_DECL_REDECLARED` sets `fields.reserved_by_stdlib=true`
+when the first declaration is a synthetic stdlib enum such as `Result` or
+`FsError`. In that case `secondary` is empty because there is no user-source
+span for the synthetic declaration.
 
 ## Related files
 

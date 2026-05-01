@@ -51,10 +51,13 @@ pub const CallExpr = ast_mod.CallExpr;
 pub const VariantCtorExpr = ast_mod.VariantCtorExpr;
 pub const MatchExpr = ast_mod.MatchExpr;
 pub const MatchArm = ast_mod.MatchArm;
+pub const ArmBody = ast_mod.ArmBody;
+pub const BlockArmBody = ast_mod.BlockArmBody;
 pub const Pattern = ast_mod.Pattern;
 pub const WildcardPattern = ast_mod.WildcardPattern;
 pub const VariantPattern = ast_mod.VariantPattern;
 pub const PatternBinding = ast_mod.PatternBinding;
+pub const isSyntheticDecl = ast_mod.isSyntheticDecl;
 
 pub const ParseError = parser_mod.ParseError;
 pub const ParseErrorKind = parser_mod.ParseErrorKind;
@@ -78,6 +81,7 @@ pub const instantiate = type_check_mod.instantiate;
 pub const check = type_check_mod.check;
 
 pub const BuiltinTypeRef = builtins_mod.BuiltinTypeRef;
+pub const StdlibEnumRef = builtins_mod.StdlibEnumRef;
 pub const Builtin = builtins_mod.Builtin;
 pub const lookup = builtins_mod.lookup;
 

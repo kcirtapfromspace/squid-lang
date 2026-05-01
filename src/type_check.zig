@@ -149,6 +149,7 @@ pub const TypeError = union(TypeErrorKind) {
     decl_redeclared: struct {
         first_name_span: Span,
         second_name_span: Span,
+        reserved_by_stdlib: bool = false,
     },
     enum_variant_redeclared: struct {
         enum_name_span: Span,
@@ -418,6 +419,7 @@ const Checker = struct {
                 .decl_redeclared = .{
                     .first_name_span = self.declNameSpan(gop.value_ptr.decl_index),
                     .second_name_span = name_span,
+                    .reserved_by_stdlib = ast.isSyntheticDecl(self.module.decls[gop.value_ptr.decl_index]),
                 },
             });
         }
@@ -995,7 +997,7 @@ const Checker = struct {
             callee_found = true;
         } else if (builtins.lookup(node.callee.name)) |builtin| {
             expected_params = try self.liftBuiltinParams(builtin.params);
-            return_type = self.liftBuiltinType(builtin.return_type);
+            return_type = try self.liftBuiltinType(builtin.return_type);
             callee_found = true;
         }
 
@@ -1313,7 +1315,7 @@ const Checker = struct {
                 }
             }
 
-            const actual = try self.checkExpr(decl_index, env, arm.body, match_type, false);
+            const actual = try self.checkArmBody(decl_index, env, arm.body, match_type);
             if (match_type) |expected| {
                 if (!equal(expected, actual) and !isErr(expected) and !isErr(actual)) {
                     try self.pushBodyError(decl_index, .{
@@ -1350,6 +1352,27 @@ const Checker = struct {
         }
 
         return match_type orelse expected_hint orelse self.err_type;
+    }
+
+    fn checkArmBody(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        body: ast.ArmBody,
+        expected_hint: ?*const Type,
+    ) Allocator.Error!*const Type {
+        return switch (body) {
+            .expr => |expr| try self.checkExpr(decl_index, env, expr, expected_hint, false),
+            .block => |block| blk: {
+                const scope_mark = env.bindings.items.len;
+                defer env.bindings.shrinkRetainingCapacity(scope_mark);
+
+                for (block.stmts) |stmt| {
+                    try self.walkStmt(decl_index, env, stmt);
+                }
+                break :blk try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+            },
+        };
     }
 
     fn checkPattern(
@@ -1522,19 +1545,33 @@ const Checker = struct {
         return null;
     }
 
-    fn liftBuiltinType(self: *const Checker, builtin_type: builtins.BuiltinTypeRef) *const Type {
+    fn liftBuiltinType(self: *Checker, builtin_type: builtins.BuiltinTypeRef) Allocator.Error!*const Type {
         return switch (builtin_type) {
             .i64_ => self.i64_type,
             .bool_ => self.bool_type,
             .str_ => self.str_type,
             .allocator_ => self.allocator_type,
             .unit_ => self.unit_type,
+            .stdlib_enum => |enum_ref| blk: {
+                const lookup = self.namespace.get(enum_ref.name) orelse unreachable;
+                if (lookup.kind != .enum_) unreachable;
+                const decl = switch (self.module.decls[lookup.decl_index]) {
+                    .enum_ => |enum_decl| enum_decl,
+                    else => unreachable,
+                };
+                if (!decl.synthetic) unreachable;
+                var type_args = try self.alloc.alloc(*const Type, enum_ref.args.len);
+                for (enum_ref.args, 0..) |arg, i| {
+                    type_args[i] = try self.liftBuiltinType(arg);
+                }
+                break :blk try self.allocEnumType(lookup.decl_index, type_args);
+            },
         };
     }
 
     fn liftBuiltinParams(self: *Checker, params: []const builtins.BuiltinTypeRef) Allocator.Error![]const *const Type {
         var lifted = try self.alloc.alloc(*const Type, params.len);
-        for (params, 0..) |param, i| lifted[i] = self.liftBuiltinType(param);
+        for (params, 0..) |param, i| lifted[i] = try self.liftBuiltinType(param);
         return lifted;
     }
 

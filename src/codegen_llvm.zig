@@ -273,7 +273,7 @@ const Codegen = struct {
         const str_concat_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_slice_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_free_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty };
-        const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
 
         const c_allocator_type = llvm.functionType(self.ptr_ty, &c_allocator_params, false);
         const print_type = llvm.functionType(self.void_ty, &print_params, false);
@@ -557,7 +557,7 @@ const Codegen = struct {
             .result_ref => try self.lowerResultRef(),
             .binary => |node| try self.lowerBinary(node),
             .unary => |node| try self.lowerUnary(node),
-            .call => |node| try self.lowerCall(node),
+            .call => |node| try self.lowerCall(expr, node),
             .variant_ctor => |node| try self.lowerVariantCtor(expr, node),
             .match_ => |node| try self.lowerMatch(expr, node),
         };
@@ -598,7 +598,7 @@ const Codegen = struct {
         return self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", zero, value, node.span);
     }
 
-    fn lowerCall(self: *Codegen, node: ast.CallExpr) !llvm.LLVMValueRef {
+    fn lowerCall(self: *Codegen, expr: *const ast.Expr, node: ast.CallExpr) !llvm.LLVMValueRef {
         var args = try self.arena.alloc(llvm.LLVMValueRef, node.args.len);
         for (node.args, 0..) |arg, i| args[i] = try self.lowerExpr(arg);
 
@@ -657,8 +657,7 @@ const Codegen = struct {
             }
             if (std.mem.eql(u8, node.callee.name, "read_file")) {
                 const path = self.strParts(args[1]);
-                const runtime_args = [_]llvm.LLVMValueRef{ args[0], path.ptr, path.len, self.constI32(node.span.start), self.constI32(node.span.end) };
-                return llvm.buildCall2(self.builder, self.runtime.read_file_type, self.runtime.read_file_value, &runtime_args, "read.file");
+                return try self.lowerReadFile(expr, args[0], path, node.span);
             }
             if (std.mem.eql(u8, node.callee.name, "get")) {
                 return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = node.span } });
@@ -680,22 +679,90 @@ const Codegen = struct {
         };
     }
 
+    fn lowerReadFile(
+        self: *Codegen,
+        expr: *const ast.Expr,
+        allocator_value: llvm.LLVMValueRef,
+        path: StrParts,
+        span: Span,
+    ) !llvm.LLVMValueRef {
+        const result_type = self.check_result.typeOf(expr) orelse unreachable;
+        const fs_error_type = switch (result_type.*) {
+            .enum_ => |enum_ty| enum_ty.type_args[1],
+            else => unreachable,
+        };
+        const result_slot = try self.createScratchAlloca(result_type, "read.result");
+        const out_tag = try self.createRawAlloca(self.i32_ty, "read.fs.tag");
+        _ = llvm.buildStore(self.builder, self.constI32Signed(-1), out_tag);
+
+        const runtime_args = [_]llvm.LLVMValueRef{
+            allocator_value,
+            path.ptr,
+            path.len,
+            out_tag,
+            self.constI32(span.start),
+            self.constI32(span.end),
+        };
+        const contents = llvm.buildCall2(self.builder, self.runtime.read_file_type, self.runtime.read_file_value, &runtime_args, "read.file");
+        const fs_tag = llvm.buildLoad2(self.builder, self.i32_ty, out_tag, "fs.tag");
+        const is_err = llvm.buildICmp(self.builder, llvm.int_sge, fs_tag, self.constI32(0), "fs.is.err");
+
+        const fn_value = self.current_fn orelse unreachable;
+        const err_block = llvm.appendBasicBlockInContext(self.context, fn_value, "read.err");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_value, "read.ok");
+        const after_block = llvm.appendBasicBlockInContext(self.context, fn_value, "read.end");
+        _ = llvm.buildCondBr(self.builder, is_err, err_block, ok_block);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        const ok_payloads = [_]llvm.LLVMValueRef{contents};
+        const ok_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &ok_payloads);
+        _ = llvm.buildStore(self.builder, ok_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, err_block);
+        const fs_value = try self.lowerVariantCtorRaw(fs_error_type, fs_tag, null, &.{});
+        const err_payloads = [_]llvm.LLVMValueRef{fs_value};
+        const err_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &err_payloads);
+        _ = llvm.buildStore(self.builder, err_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, after_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "read.result");
+    }
+
     fn lowerVariantCtor(self: *Codegen, expr: *const ast.Expr, node: ast.VariantCtorExpr) !llvm.LLVMValueRef {
         const ty = self.check_result.typeOf(expr) orelse unreachable;
-        const layout = try self.layoutEnum(ty);
         const variant_index = self.lookupVariantIndex(ty.enum_.decl_index, node.variant_name) orelse unreachable;
-        const variant = layout.variants[variant_index];
+        var payloads = try self.arena.alloc(llvm.LLVMValueRef, node.args.len);
+        for (node.args, 0..) |arg, i| {
+            payloads[i] = try self.lowerExpr(arg);
+        }
+        return self.lowerVariantCtorRaw(ty, self.constI32(@intCast(variant_index)), @intCast(variant_index), payloads);
+    }
 
-        const slot = try self.createScratchAlloca(ty, "variant");
+    fn lowerVariantCtorRaw(
+        self: *Codegen,
+        enum_type: *const Type,
+        variant_index_value: llvm.LLVMValueRef,
+        static_variant_index: ?u32,
+        payloads: []const llvm.LLVMValueRef,
+    ) !llvm.LLVMValueRef {
+        const layout = try self.layoutEnum(enum_type);
+        if (static_variant_index == null) std.debug.assert(payloads.len == 0);
+
+        const slot = try self.createScratchAlloca(enum_type, "variant");
         _ = llvm.buildStore(self.builder, llvm.constNull(layout.llvm_type), slot.ptr);
         const tag_ptr = llvm.buildStructGEP2(self.builder, layout.llvm_type, slot.ptr, 0, "tag.ptr");
-        _ = llvm.buildStore(self.builder, self.constI32(@as(u32, @intCast(variant_index))), tag_ptr);
+        _ = llvm.buildStore(self.builder, variant_index_value, tag_ptr);
 
-        for (node.args, 0..) |arg, i| {
-            const value = try self.lowerExpr(arg);
-            const word_ptr = self.payloadWordPtr(layout, slot.ptr, variant.payload_offsets[i], "payload.word");
-            const cast_ptr = llvm.buildPointerCast(self.builder, word_ptr, self.ptr_ty, "payload.cast");
-            _ = llvm.buildStore(self.builder, value, cast_ptr);
+        if (static_variant_index) |variant_index| {
+            const variant = layout.variants[variant_index];
+            std.debug.assert(payloads.len == variant.payload_offsets.len);
+            for (payloads, 0..) |value, i| {
+                const word_ptr = self.payloadWordPtr(layout, slot.ptr, variant.payload_offsets[i], "payload.word");
+                const cast_ptr = llvm.buildPointerCast(self.builder, word_ptr, self.ptr_ty, "payload.cast");
+                _ = llvm.buildStore(self.builder, value, cast_ptr);
+            }
         }
 
         return llvm.buildLoad2(self.builder, layout.llvm_type, slot.ptr, "variant.value");
@@ -761,13 +828,41 @@ const Codegen = struct {
                 }
             }
 
-            const arm_value = try self.lowerExpr(arm.body);
-            _ = llvm.buildStore(self.builder, arm_value, result_slot.ptr);
-            if (!self.currentBlockTerminated()) _ = llvm.buildBr(self.builder, after_block);
+            const arm_value = try self.lowerArmBody(arm.body, result_type);
+            if (!self.currentBlockTerminated()) {
+                _ = llvm.buildStore(self.builder, arm_value, result_slot.ptr);
+                _ = llvm.buildBr(self.builder, after_block);
+            }
         }
 
         llvm.positionBuilderAtEnd(self.builder, after_block);
         return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "match.value");
+    }
+
+    fn lowerArmBody(self: *Codegen, body: ast.ArmBody, result_type: *const Type) !llvm.LLVMValueRef {
+        return switch (body) {
+            .expr => |expr| try self.lowerExpr(expr),
+            .block => |block| try self.lowerBlockArmBody(block, result_type),
+        };
+    }
+
+    fn lowerBlockArmBody(self: *Codegen, block: ast.BlockArmBody, result_type: *const Type) !llvm.LLVMValueRef {
+        const mark = self.bindings.items.len;
+        defer self.bindings.shrinkRetainingCapacity(mark);
+        const defer_mark = self.defer_stack.items.len;
+        defer self.defer_stack.shrinkRetainingCapacity(defer_mark);
+
+        for (block.stmts) |stmt| {
+            if (self.currentBlockTerminated()) break;
+            try self.lowerStmt(stmt);
+        }
+        if (self.currentBlockTerminated()) return llvm.getUndef(try self.lowerType(result_type, .value));
+
+        const value = try self.lowerExpr(block.value);
+        if (!self.currentBlockTerminated()) {
+            try self.lowerDefersFrom(defer_mark);
+        }
+        return value;
     }
 
     fn lowerStrLiteral(self: *Codegen, bytes: []const u8) !llvm.LLVMValueRef {
@@ -1041,6 +1136,12 @@ const Codegen = struct {
         return self.createAllocaNamed(ty, name);
     }
 
+    fn createRawAlloca(self: *Codegen, ty: llvm.LLVMTypeRef, name: [*:0]const u8) !llvm.LLVMValueRef {
+        const sentinel = self.entry_alloca_sentinel orelse unreachable;
+        llvm.positionBuilderBefore(self.entry_builder, sentinel);
+        return llvm.buildAlloca(self.entry_builder, ty, name);
+    }
+
     fn payloadWordPtr(
         self: *Codegen,
         layout: EnumLayout,
@@ -1195,6 +1296,10 @@ const Codegen = struct {
 
     fn constI32(self: *Codegen, value: u32) llvm.LLVMValueRef {
         return llvm.constInt(self.i32_ty, value, false);
+    }
+
+    fn constI32Signed(self: *Codegen, value: i32) llvm.LLVMValueRef {
+        return llvm.constInt(self.i32_ty, @as(u32, @bitCast(value)), true);
     }
 
     fn constI64(self: *Codegen, value: i64) llvm.LLVMValueRef {

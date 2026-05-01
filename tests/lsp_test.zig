@@ -556,6 +556,29 @@ test "hover on Option.some variant ctor returns Option(i64)" {
     try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"Option(i64)\"") != null);
 }
 
+test "hover on stdlib Result.ok variant ctor returns Result type" {
+    const allocator = testing.allocator;
+    const source =
+        "fn main() -> i64 {\n" ++
+        "    let r: Result(i64, FsError) = Result.ok(42)\n" ++
+        "    return match r {\n" ++
+        "        Result.ok(n) => n,\n" ++
+        "        Result.err(_) => 0,\n" ++
+        "    }\n" ++
+        "}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 12, "file:///t.sq", 1, 42);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(12) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"Result(i64, FsError)\"") != null);
+}
+
 test "decl_redeclared diagnostic carries relatedInformation pointing at first decl" {
     const allocator = testing.allocator;
     // Two `main` decls trigger TYP_DECL_REDECLARED. The second declaration's

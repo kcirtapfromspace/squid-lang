@@ -26,7 +26,6 @@ pub const RuntimeErrorKind = enum {
     str_oob_at,
     str_oob_slice,
     alloc_failed,
-    fs_error,
 };
 
 pub const RuntimeError = struct {
@@ -38,8 +37,6 @@ pub const RuntimeError = struct {
     start_index: i64 = 0,
     end_index: i64 = 0,
     len: i64 = 0,
-    path: ?[]const u8 = null,
-    fs_error_message: ?[]const u8 = null,
 };
 
 pub const RunResult = union(enum) {
@@ -73,6 +70,11 @@ const Outcome = union(enum) {
 const Binding = struct {
     name: []const u8,
     value: Value,
+};
+
+const StdlibIndices = struct {
+    result_decl_index: u32,
+    fs_error_decl_index: u32,
 };
 
 /// One pending `defer EXPR`. `binding_mark` is the `bindings.items.len` recorded
@@ -127,6 +129,7 @@ const Interpreter = struct {
     value_alloc: Allocator,
     module: *const ast.Module,
     io: Io,
+    stdlib: StdlibIndices,
     depth: u16 = 0,
 
     fn lookupFn(self: *const Interpreter, name: []const u8) ?*const ast.FnDecl {
@@ -646,14 +649,28 @@ const Interpreter = struct {
                 .limited(std.math.maxInt(usize)),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
-                else => return .{ .err = .{
-                    .kind = .fs_error,
-                    .span = call_span,
-                    .path = args[1].str,
-                    .fs_error_message = fsErrorMessage(err),
-                } },
+                else => {
+                    const fs_value = Value{ .enum_variant = .{
+                        .decl_index = self.stdlib.fs_error_decl_index,
+                        .variant_index = fsErrorTag(err),
+                        .payloads = &.{},
+                    } };
+                    const payloads = try self.value_alloc.alloc(Value, 1);
+                    payloads[0] = fs_value;
+                    return .{ .value = .{ .enum_variant = .{
+                        .decl_index = self.stdlib.result_decl_index,
+                        .variant_index = 1,
+                        .payloads = payloads,
+                    } } };
+                },
             };
-            return .{ .value = .{ .str = bytes } };
+            const payloads = try self.value_alloc.alloc(Value, 1);
+            payloads[0] = .{ .str = bytes };
+            return .{ .value = .{ .enum_variant = .{
+                .decl_index = self.stdlib.result_decl_index,
+                .variant_index = 0,
+                .payloads = payloads,
+            } } };
         }
 
         if (std.mem.eql(u8, name, "get")) {
@@ -700,18 +717,58 @@ const Interpreter = struct {
             .value => |scrutinee| {
                 for (node.arms) |arm| {
                     const scope_mark = frame.bindings.items.len;
+                    defer frame.bindings.shrinkRetainingCapacity(scope_mark);
                     const matched = try self.matchPattern(frame, scrutinee, arm.pattern);
                     if (matched) {
-                        const outcome = try self.evalExpr(frame, arm.body);
-                        frame.bindings.shrinkRetainingCapacity(scope_mark);
-                        return outcome;
+                        return try self.evalArmBody(frame, arm.body);
                     }
-                    frame.bindings.shrinkRetainingCapacity(scope_mark);
                 }
             },
         }
 
         return .{ .err = .{ .kind = .non_exhaustive_match, .span = node.span } };
+    }
+
+    fn evalArmBody(self: *Interpreter, frame: *Frame, body: ast.ArmBody) anyerror!Outcome {
+        return switch (body) {
+            .expr => |expr| try self.evalExpr(frame, expr),
+            .block => |block| blk: {
+                const scope_mark = frame.bindings.items.len;
+                const defer_mark = frame.defers.items.len;
+
+                for (block.stmts) |stmt| {
+                    const outcome = try self.evalStmt(frame, stmt);
+                    switch (outcome) {
+                        .value => continue,
+                        .returning => break :blk outcome,
+                        .err => |err| {
+                            frame.defers.shrinkRetainingCapacity(defer_mark);
+                            frame.bindings.shrinkRetainingCapacity(scope_mark);
+                            break :blk .{ .err = err };
+                        },
+                    }
+                }
+
+                const value = try self.evalExpr(frame, block.value);
+                switch (value) {
+                    .value => {},
+                    .returning => break :blk value,
+                    .err => |err| {
+                        frame.defers.shrinkRetainingCapacity(defer_mark);
+                        frame.bindings.shrinkRetainingCapacity(scope_mark);
+                        break :blk .{ .err = err };
+                    },
+                }
+                if (try self.fireDefers(frame, defer_mark, frame.defers.items.len)) |err| {
+                    frame.defers.shrinkRetainingCapacity(defer_mark);
+                    frame.bindings.shrinkRetainingCapacity(scope_mark);
+                    break :blk .{ .err = err };
+                }
+                frame.defers.shrinkRetainingCapacity(defer_mark);
+                frame.bindings.shrinkRetainingCapacity(scope_mark);
+                break :blk value;
+            },
+        };
     }
 
     fn matchPattern(self: *Interpreter, frame: *Frame, value: Value, pattern: ast.Pattern) Allocator.Error!bool {
@@ -774,38 +831,26 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
     };
 }
 
-// Map a Zig fs error to a POSIX errno value, then call libc `strerror`.
-// This guarantees byte-equality with the C runtime stub (`runtime/squid_runtime.c:64`)
-// which prints `strerror(errno)`. Zig errors that don't map to a single errno fall
-// back to `@errorName` — those cases break parity but only surface for failures we
-// don't otherwise expect (the locked corpus exercises ENOENT and EISDIR).
-fn fsErrorMessage(err: anyerror) []const u8 {
-    const E = std.posix.E;
-    const errnum: c_int = switch (err) {
-        error.FileNotFound => @intFromEnum(E.NOENT),
-        error.AccessDenied, error.PermissionDenied => @intFromEnum(E.ACCES),
-        error.IsDir => @intFromEnum(E.ISDIR),
-        error.NotDir => @intFromEnum(E.NOTDIR),
-        error.NameTooLong => @intFromEnum(E.NAMETOOLONG),
-        error.SystemResources => @intFromEnum(E.NOMEM),
-        error.InputOutput => @intFromEnum(E.IO),
-        error.SystemFdQuotaExceeded => @intFromEnum(E.MFILE),
-        error.ProcessFdQuotaExceeded => @intFromEnum(E.NFILE),
-        error.SymLinkLoop => @intFromEnum(E.LOOP),
-        error.NoSpaceLeft => @intFromEnum(E.NOSPC),
-        error.DeviceBusy => @intFromEnum(E.BUSY),
-        error.FileTooBig => @intFromEnum(E.FBIG),
-        error.NoDevice => @intFromEnum(E.NODEV),
-        error.PathAlreadyExists => @intFromEnum(E.EXIST),
-        else => 0,
+fn fsErrorTag(err: anyerror) u32 {
+    return switch (err) {
+        error.FileNotFound => 0,
+        error.AccessDenied, error.PermissionDenied => 1,
+        error.IsDir => 2,
+        error.NotDir => 3,
+        error.NameTooLong => 4,
+        error.SystemResources => 5,
+        error.InputOutput => 6,
+        error.ProcessFdQuotaExceeded => 7,
+        error.SystemFdQuotaExceeded => 8,
+        error.SymLinkLoop => 9,
+        error.NoSpaceLeft => 10,
+        error.DeviceBusy => 11,
+        error.FileTooBig => 12,
+        error.NoDevice => 13,
+        error.PathAlreadyExists => 14,
+        else => 15,
     };
-    if (errnum == 0) return @errorName(err);
-    const cstr: [*:0]const u8 = libc_strerror(errnum);
-    return std.mem.span(cstr);
 }
-
-extern "c" fn strerror(errnum: c_int) [*:0]const u8;
-const libc_strerror = strerror;
 
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
@@ -839,6 +884,7 @@ pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!Run
         .value_alloc = value_arena.allocator(),
         .module = module,
         .io = io,
+        .stdlib = findStdlibIndices(module),
     };
 
     const main_decl = interp.lookupFn("main") orelse {
@@ -869,5 +915,24 @@ pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!Run
                 .span = main_decl.span,
             } },
         },
+    };
+}
+
+fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
+    var result_decl_index: ?u32 = null;
+    var fs_error_decl_index: ?u32 = null;
+    for (module.decls, 0..) |decl, i| {
+        switch (decl) {
+            .enum_ => |enum_decl| {
+                if (!enum_decl.synthetic) continue;
+                if (std.mem.eql(u8, enum_decl.name, "Result")) result_decl_index = @intCast(i);
+                if (std.mem.eql(u8, enum_decl.name, "FsError")) fs_error_decl_index = @intCast(i);
+            },
+            .fn_ => {},
+        }
+    }
+    return .{
+        .result_decl_index = result_decl_index orelse unreachable,
+        .fs_error_decl_index = fs_error_decl_index orelse unreachable,
     };
 }

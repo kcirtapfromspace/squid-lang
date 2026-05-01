@@ -26,6 +26,7 @@ pub const EnumDecl = struct {
     type_params: []const Ident,
     variants: []const EnumVariant,
     span: Span,
+    synthetic: bool = false,
 };
 
 pub const EnumVariant = struct {
@@ -217,7 +218,18 @@ pub const MatchExpr = struct {
 
 pub const MatchArm = struct {
     pattern: Pattern,
-    body: *const Expr,
+    body: ArmBody,
+    span: Span,
+};
+
+pub const ArmBody = union(enum) {
+    expr: *const Expr,
+    block: BlockArmBody,
+};
+
+pub const BlockArmBody = struct {
+    stmts: []const Stmt,
+    value: *const Expr,
     span: Span,
 };
 
@@ -243,3 +255,10 @@ pub const PatternBinding = union(enum) {
     ident: Ident,
     wildcard: Span,
 };
+
+pub fn isSyntheticDecl(decl: Decl) bool {
+    return switch (decl) {
+        .enum_ => |enum_decl| enum_decl.synthetic,
+        .fn_ => false,
+    };
+}

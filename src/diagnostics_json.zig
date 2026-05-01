@@ -173,6 +173,7 @@ fn writeTypeErrorJson(
         .decl_redeclared => |x| {
             var fields = try beginFields(w);
             try fields.string("name", sliceSpan(source, x.second_name_span));
+            try fields.boolean("reserved_by_stdlib", x.reserved_by_stdlib);
             try endFieldsClose(&fields);
         },
         .enum_variant_redeclared => |x| {
@@ -477,6 +478,13 @@ const FieldWriter = struct {
         try writeJsonString(self.w, key);
         try self.w.writeByte(':');
         try self.w.print("{d}", .{value});
+    }
+
+    fn boolean(self: *FieldWriter, key: []const u8, value: bool) !void {
+        try self.sep();
+        try writeJsonString(self.w, key);
+        try self.w.writeByte(':');
+        try self.w.writeAll(if (value) "true" else "false");
     }
 
     fn type_(self: *FieldWriter, key: []const u8, module: *const squid.Module, ty: *const squid.Type) !void {

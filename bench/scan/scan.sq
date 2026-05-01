@@ -42,7 +42,10 @@ fn scan(s: str) -> i64 {
 
 fn main() !fs !alloc -> i64 {
     let a = c_allocator()
-    let s = read_file(a, "bench/scan/fixture.txt")
+    let s = match read_file(a, "bench/scan/fixture.txt") {
+        Result.ok(contents) => contents,
+        Result.err(_) => "",
+    }
     let n = scan(s)
     str_free(a, s)
     return n

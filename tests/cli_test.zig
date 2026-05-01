@@ -307,6 +307,30 @@ test "squidc check JSON for lex error (unterminated string)" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"LEX_") != null);
 }
 
+test "squidc check JSON marks stdlib reserved redeclaration" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\enum Result(T, E) { ok(T), err(E) }
+        \\fn main() -> i64 { return 0 }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_DECL_REDECLARED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"reserved_by_stdlib\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "first declared here") == null);
+}
+
 test "squidc parse: defer emits canonical S-expression" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -329,6 +353,22 @@ test "squidc parse: defer emits canonical S-expression" {
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expectEqualStrings("", outcome.stderr);
     try testing.expect(std.mem.indexOf(u8, outcome.stdout, "(defer (call cleanup))") != null);
+}
+
+test "squidc parse: synthetic stdlib decls are hidden" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, "", &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"parse"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("(module)\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
 }
 
 test "squidc run rejects --format with usage exit 2" {
@@ -1147,10 +1187,14 @@ test "squidc run: read_file success returns byte count" {
     const source = try std.fmt.allocPrint(allocator,
         \\fn main() !fs !alloc -> i64 {{
         \\    let a = c_allocator()
-        \\    let s = read_file(a, "{s}")
-        \\    let n = str_len(s)
-        \\    str_free(a, s)
-        \\    return n
+        \\    let r = read_file(a, "{s}")
+        \\    return match r {{
+        \\        Result.ok(s) => {{
+        \\            defer str_free(a, s)
+        \\            str_len(s)
+        \\        }},
+        \\        Result.err(_) => 0 - 1,
+        \\    }}
         \\}}
         \\
     , .{fixture});
@@ -1163,6 +1207,41 @@ test "squidc run: read_file success returns byte count" {
 
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expectEqualStrings("6\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: read_file missing returns Result.err without stderr" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const missing = "/tmp/squid-cli-phase8-missing-file.txt";
+    std.Io.Dir.cwd().deleteFile(testing.io, missing) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let r = read_file(c_allocator(), "{s}")
+        \\    return match r {{
+        \\        Result.ok(_) => 0,
+        \\        Result.err(e) => match e {{
+        \\            FsError.not_found => 1,
+        \\            _ => 0,
+        \\        }},
+        \\    }}
+        \\}}
+        \\
+    , .{missing});
+    defer allocator.free(source);
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("1\n", outcome.stdout);
     try testing.expectEqualStrings("", outcome.stderr);
 }
 

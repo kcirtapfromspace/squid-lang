@@ -1,0 +1,10 @@
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    return match read_file(a, "tests/cases/codegen/read_file_fixture.txt") {
+        Result.ok(contents) => {
+            defer str_free(a, contents)
+            str_len(contents)
+        },
+        Result.err(_) => 0,
+    }
+}

@@ -35,7 +35,10 @@ fn count_words(s: str) -> i64 {
 
 fn main() !fs !alloc -> i64 {
     let a = c_allocator()
-    let s = read_file(a, "bench/wordcount/fixture.txt")
+    let s = match read_file(a, "bench/wordcount/fixture.txt") {
+        Result.ok(contents) => contents,
+        Result.err(_) => "",
+    }
     let n = count_words(s)
     str_free(a, s)
     return n

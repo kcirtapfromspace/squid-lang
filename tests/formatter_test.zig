@@ -455,3 +455,13 @@ test "defer_with_trailing_comment.sq fixture round-trips" {
     const src = @embedFile("cases/fmt/defer_with_trailing_comment.sq");
     try expectFormat(src, src);
 }
+
+test "match_arm_block_basic.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/match_arm_block_basic.sq");
+    try expectFormat(src, src);
+}
+
+test "match_arm_block_with_defer.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/match_arm_block_with_defer.sq");
+    try expectFormat(src, src);
+}

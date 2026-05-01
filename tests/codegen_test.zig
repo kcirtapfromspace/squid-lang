@@ -276,6 +276,26 @@ test "codegen: read_file on a directory (EISDIR) parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/read_file_isdir.sq");
 }
 
+test "codegen: result_basic.sq parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/result_basic.sq", "33\n");
+}
+
+test "codegen: result_err_match.sq parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/result_err_match.sq", "5\n");
+}
+
+test "codegen: nested_match_fserror.sq parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/nested_match_fserror.sq", "9\n");
+}
+
+test "codegen: match_arm_block_basic.sq parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/match_arm_block_basic.sq", "9\n");
+}
+
+test "codegen: match_arm_block_with_defer.sq parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/match_arm_block_with_defer.sq", "18\n");
+}
+
 test "codegen: str_at OOB fail-fast parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/str_at_oob.sq");
 }

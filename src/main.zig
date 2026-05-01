@@ -476,8 +476,6 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
                 try stderr.print("runtime error: str_slice oob: start {d} end {d} len {d}\n", .{ e.start_index, e.end_index, e.len });
             } else if (e.kind == .alloc_failed) {
                 try stderr.writeAll("runtime error: alloc_failed\n");
-            } else if (e.kind == .fs_error and e.path != null and e.fs_error_message != null) {
-                try stderr.print("runtime error: fs_error: {s}: {s}\n", .{ e.path.?, e.fs_error_message.? });
             } else {
                 try stderr.print("runtime error: {s} at {d}..{d}\n", .{
                     @tagName(e.kind),
@@ -853,16 +851,29 @@ fn writeTypeError(
                 x.type_span.end,
             },
         ),
-        .decl_redeclared => |x| try w.print(
-            "type error: decl_redeclared: `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
-            .{
-                sliceSpan(source, x.second_name_span),
-                x.second_name_span.start,
-                x.second_name_span.end,
-                x.first_name_span.start,
-                x.first_name_span.end,
-            },
-        ),
+        .decl_redeclared => |x| {
+            if (x.reserved_by_stdlib) {
+                try w.print(
+                    "type error: decl_redeclared: name `{s}` is reserved by stdlib at {d}..{d}\n",
+                    .{
+                        sliceSpan(source, x.second_name_span),
+                        x.second_name_span.start,
+                        x.second_name_span.end,
+                    },
+                );
+            } else {
+                try w.print(
+                    "type error: decl_redeclared: `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
+                    .{
+                        sliceSpan(source, x.second_name_span),
+                        x.second_name_span.start,
+                        x.second_name_span.end,
+                        x.first_name_span.start,
+                        x.first_name_span.end,
+                    },
+                );
+            }
+        },
         .enum_variant_redeclared => |x| try w.print(
             "type error: enum_variant_redeclared: `{s}` in enum `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
             .{
@@ -1092,12 +1103,13 @@ fn writeFmtParseError(io: Io) !void {
 
 fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {
     try w.writeAll("(module");
-    if (module.decls.len == 0) {
+    if (!hasVisibleDecls(module)) {
         try w.writeByte(')');
         return;
     }
     try w.writeByte('\n');
     for (module.decls) |decl| {
+        if (squid.isSyntheticDecl(decl)) continue;
         switch (decl) {
             .fn_ => |fn_decl| try printFnDecl(w, fn_decl, 2),
             .enum_ => |enum_decl| try printEnumDecl(w, enum_decl, 2),
@@ -1308,9 +1320,27 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
                 try w.writeAll("  ");
                 try printPattern(w, arm.pattern);
                 try w.writeAll(" => ");
-                try printExpr(w, arm.body);
+                try printArmBody(w, arm.body);
             }
             try w.writeByte(')');
+        },
+    }
+}
+
+fn printArmBody(w: *Io.Writer, body: squid.ArmBody) anyerror!void {
+    switch (body) {
+        .expr => |expr| try printExpr(w, expr),
+        .block => |block| {
+            try w.writeAll("(block");
+            if (block.stmts.len != 0) {
+                for (block.stmts) |stmt| {
+                    try w.writeByte(' ');
+                    try printStmt(w, stmt, 0);
+                }
+            }
+            try w.writeAll(" (value ");
+            try printExpr(w, block.value);
+            try w.writeAll("))");
         },
     }
 }
@@ -1345,6 +1375,13 @@ fn printPattern(w: *Io.Writer, pattern: squid.Pattern) anyerror!void {
             try w.writeByte(')');
         },
     }
+}
+
+fn hasVisibleDecls(module: squid.Module) bool {
+    for (module.decls) |decl| {
+        if (!squid.isSyntheticDecl(decl)) return true;
+    }
+    return false;
 }
 
 fn printStringLiteral(w: *Io.Writer, value: []const u8) anyerror!void {

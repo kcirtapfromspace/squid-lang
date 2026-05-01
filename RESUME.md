@@ -24,6 +24,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 5 | LLVM backend (`squidc compile`, opaque-pointer LLVM-C, runtime stubs) | done | Phase 5 commit |
 | 6 | Stdlib (allocator + 8 builtins + real `read_file`) + benchmarks corpus | done | Phase 6 commit |
 | 7 | `defer` keyword (frame-owned + lexical-scope-correct + ensures-aware + trap-skip) | done | Phase 7 commit |
+| 8 | `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` | done | Phase 8 commit |
 
 ## Workflow
 
@@ -61,9 +62,11 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 8 kickoff
+## Phase 9 kickoff
 
-Phase 7 `defer` is now closed (Round 1 design + Codex critique + Claude lock, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up). Phase 7 landed the Round 1 lock with one Round 3 critical fix-up: `defer` keyword end-to-end (lexer/parser/AST/type-check/effect-check/interpreter/codegen/formatter/S-expr/LSP), frame-owned defer stack with **per-defer `binding_mark` capture** so outer-scope defers don't resolve to inner-scope `let` shadows on early-return paths. Defers fire LIFO across nested scopes, AFTER successful ensures, and ALL traps skip pending defers. Zig-like evaluation-time semantics (re-evaluates against the registration-site binding scope at firing time). No new diagnostic codes (count stays 4/17/32/3/4 = 60); no new C runtime helpers. New `docs/defer.md` source-of-truth.
+Phase 8 `Result(T, E)` + `FsError` + `read_file` migration + block-form match-arm bodies is now closed (Round 1 design with Codex `fix-and-recirculate` then `fix-and-lock`, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up for an fd-quota mapping swap that Codex caught). Phase 8 landed the Round 1 lock with one Round 3 fix-up: synthetic stdlib enum decls auto-prepended to every parsed module, `EnumDecl.synthetic` flag with formatter / S-expr printer skipping via visible-decl helpers, `BuiltinTypeRef.stdlib_enum` recursive widening, `read_file` returns `Result(str, FsError)` (NO trap on fs errors; alloc-failure during read still traps), block-form match-arm bodies (`Result.ok(s) => { stmts; final_expr }`), reserved names `Result` and `FsError` (redeclaration emits `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` and suppresses fake first-decl secondary), out-pointer codegen ABI (`squid_read_file` writes -1 / 0..15 to `*out_fs_tag`), `lowerVariantCtorRaw(enum_type, variant_index_value, static_variant_index?, payloads)` helper. No new diagnostic codes (count stays 4/17/32/3/4 = 60). New `docs/result.md` source-of-truth.
+
+Round 3 fix-up: `src/interpreter.zig:843-844` swapped `error.SystemFdQuotaExceeded` (= ENFILE per Zig 0.16 stdlib) and `error.ProcessFdQuotaExceeded` (= EMFILE) tag mappings to match the FsError variant order. Latent since Phase 6's `fsErrorMessage`. Verified against `/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig`.
 
 ### Strategic context — path to self-hosting
 
@@ -150,6 +153,16 @@ Specific Phase 7 deferrals that Phase 8 should pick up:
 - **Codegen IR consolidation (shared exit block).** Phase 7 duplicates defer IR per return site (`src/codegen_llvm.zig:481-495`). A single function-exit block with a shared defer-firing sequence would shrink IR for fns with many returns. No measured perf impact in the v0 corpus; defer until IR size becomes a concern.
 - **Defer + while + early return + defer + nested if-else with mixed paths fixtures.** Codex Round 3 Important #4. Existing six fixtures cover the dominant shapes; combinatorial coverage is incrementally valuable but not load-bearing. Phase 8 cleanup.
 - **Hover for the `defer` keyword itself in LSP.** Phase 7 only adds hover to expressions inside the deferred body, matching the rest of the language (no hover for `let`/`return`/`if`/`while`/`match` keywords). Defer until hover-on-keyword lands generally.
+
+Specific Phase 8 deferrals that Phase 9 should pick up:
+- **Fn-level generics.** `Result(T, E)` is now a real type but generic helpers like `unwrap_or<T>` / `map<T, U>` cannot be written. Every error-handling pattern still requires per-T helper fns. The biggest stdlib-ergonomics unlock; needed before `Vec(T)` / `HashMap(K,V)` (Phase 10). Round 1 of Phase 9 design proposal in next session.
+- **`errdefer` / error-conditional cleanup.** Now unblocked by Phase 8 (Result exists). Bundle-or-defer-decide in Phase 8.5 vs. Phase 9 design. The block-form match arm partially substitutes (`Result.err(_) => { defer cleanup; ... }`).
+- **Block expressions outside match arms.** `let x = { let y = ...; y + 1 }` is still illegal; only match-arm bodies got block form in Phase 8. Phase 9+ if user demand surfaces; locked v0 limitation.
+- **`other(str)` payload on `FsError`.** v0's payload-less `other` drops the `strerror` text for unmapped errnos. Real ergonomic regression vs. Phase 6's `runtime error: fs_error: <path>: <strerror>` line; locked because of ownership/lifetime ambiguity for the str (next-strerror-call-overwrites vs. allocator-allocated). Future fix needs a clear ownership story tied to fn-generics or owned-string semantics.
+- **fd-quota-exhaustion fault-injection fixtures.** Round 3 caught (and fixed) the `SystemFdQuotaExceeded` ↔ `ProcessFdQuotaExceeded` swap that was latent since Phase 6's `fsErrorMessage`. The corrected mapping is tested only by-construction (variant order pinned in `tests/stdlib_test.zig`); a true regression test requires fault-injection (fork-and-rlimit) which is platform-flaky. Add when a fault-injection harness lands.
+- **Block-arm coverage nits (Codex Round 3).** `enum FsError { ... }` reserved-name JSON test (generic with Result; cosmetic add); LSP no-relatedInformation case for reserved-redeclaration; zero-statement block-arm body `{ 1 }` edge case (currently `.block`, not `.expr`); explicit pin of arm.span being whole-arm for trailing-expression mismatch. All polish.
+- **`squid_fs_error` runtime helper deletion.** `runtime/squid_runtime.c`'s `squid_fs_error` was removed in Phase 8 since `read_file` no longer traps for fs errors. Document in `docs/codegen.md` as part of the runtime ABI cleanup. Trivial; verify no other call sites.
+- **`docs/result.md` "Phase 8 breaking changes" cross-link.** Add a one-line cross-link in the new `docs/result.md` to the BuiltinTypeRef shape change (closed enum → tagged union). Cosmetic.
 
 ## Phase 4 acceptance criteria — closed
 
@@ -251,12 +264,31 @@ All locked Phase 7 acceptance criteria covered (per the Round 1 design lock + Co
 
 Test count delta: 335 → 365 default (+30: +1 lex + +6 parse + +9 interp + +0 cgn-codes + +2 effect + +2 type + +3 cli + +0 stdlib + +4 fmt + +1 lsp + 1 deferred-traps interp + 1 shadow-regression interp + 1 cleanup-suppression CLI added in Round 3 fix-up); 354 → 391 LLVM (+37: same +30 default plus +7 codegen cases — defer_basic, defer_lifo, defer_after_ensures, defer_early_return_cross_scope, defer_while_iteration, defer_eval_time, and shadow-regression `defer_shadow.sq` added in Round 3 fix-up).
 
+## Phase 8 acceptance criteria — closed
+
+All locked Phase 8 acceptance criteria covered (per the Round 1 design lock + Codex's Round 1 fix-and-recirculate + fix-and-lock + Round 3 cross-review fix-up):
+- Synthetic stdlib enums `Result(T, E)` and `FsError` auto-prepended to every parsed module via new `src/stdlib_decls.zig:synthesizeStdlibDecls`. Decls have `synthetic = true`, zero-width spans, locked indices [0, 1].
+- `EnumDecl.synthetic: bool` field at `src/ast.zig:29`; `isSyntheticDecl(decl)` helper at `src/ast.zig:261`. Formatter and S-expression printer skip synthetic decls via visible-decl helpers (`firstVisibleDeclIndex`, `nextVisibleDeclStart`); BOF comment anchor and empty-module compact-output preserved.
+- `BuiltinTypeRef` widened to tagged union with `.stdlib_enum: StdlibEnumRef` recursive variant (`src/builtins.zig:4-13`). `StdlibEnumRef` re-exported in `src/squid.zig:84`. `liftBuiltinType` recurses through stdlib_enum.args resolving names to synthetic decl indices.
+- `read_file` migrated to `(allocator, str) -> Result(str, FsError) !fs !alloc`. Filesystem errors return `Result.err(FsError.<variant>)` — NO trap, NO stderr emit. Process-level allocator OOM during read_file still traps via `squid_alloc_failed` (locked asymmetry).
+- Block-form match-arm bodies via `MatchArm.body: ArmBody = union { expr: *Expr, block: BlockArmBody }` at `src/ast.zig:215-230`. `BlockArmBody = struct { stmts, value, span }` — final expression mandatory. Parser uses dedicated `parseBlockArmBody` (does NOT reuse `parseBlock`).
+- Reserved names `Result` and `FsError`: redeclaration emits stable code `TYP_DECL_REDECLARED` with new JSON field `reserved_by_stdlib: bool`. Text renderer (`src/main.zig:854-876`) and structured renderer (`src/diagnostics.zig:246-258`) suppress the fake first-decl secondary when flag is true.
+- Codegen runtime ABI: out-pointer `int32_t* out_fs_tag` pattern. `squid_read_file` writes -1 for ok, 0..15 for FsError variant index. New `lowerVariantCtorRaw(enum_type, variant_index_value, static_variant_index?, payloads)` helper at `src/codegen_llvm.zig:743-769`; existing `lowerVariantCtor` is now a thin wrapper.
+- `RuntimeErrorKind.fs_error` and its `path`/`fs_error_message` payload removed from interpreter. `squid_fs_error` runtime helper deleted from `runtime/squid_runtime.c`. `fsErrorMessage` replaced by `fsErrorTag(err) -> u32` returning the FsError variant index.
+- User-corpus migration: `tests/parser_test.zig:548` renamed local `Result(T, E)` → `MyResult(T, E)`; `tests/parser_test.zig:559` uses `visibleDecl` helper. `tests/type_check_test.zig:644+` rewritten to use stdlib `Result` directly (deleted local enum decl).
+- Bench-corpus migration: `bench/scan/scan.sq:43-48` and `bench/wordcount/wordcount.sq:36-41` adopt `match read_file(...) { Result.ok(s) => s, Result.err(_) => "" }` pattern. Benchmark kernel unchanged; one-time Result tag/match overhead negligible.
+- Round 3 fix-up: `src/interpreter.zig:843-844` swapped `error.SystemFdQuotaExceeded` (= ENFILE per Zig 0.16 stdlib) → 8 and `error.ProcessFdQuotaExceeded` (= EMFILE) → 7 to match the FsError variant order. Latent since Phase 6's `fsErrorMessage` (which was tested for byte-equality on ENOENT/EACCES/EISDIR but not fd-exhaustion). Verified against `/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig`.
+- No new diagnostic codes (count stays 4/17/32/3/4 = 60 per `tests/diagnostics_codes_test.zig:103-107`).
+- New `docs/result.md` source-of-truth (Result(T,E) shape, FsError variant list, read_file migration, reserved-names note, lost-strerror caveat for `FsError.other`, alloc-failed asymmetry, BuiltinTypeRef breaking-change note). `docs/diagnostics.md` annotated with `reserved_by_stdlib` field. `docs/codegen.md` extended with "Phase 8 Result lowering" section. `docs/stdlib.md` updated with new `read_file` signature.
+
+Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 cgn-codes + +1 effect + +6 type + +3 cli + +1 stdlib + +2 fmt + +1 lsp); 391 → 420 LLVM (+29: same +24 default plus +6 codegen cases — result_basic, result_err_match, nested_match_fserror, match_arm_block_basic, match_arm_block_with_defer, plus migrations of the 3 existing read_file_*.sq fixtures).
+
 ## State of the repo right now
 
-After Phase 7 close:
-- `git log --oneline` shows Phase 0–6 commits plus the Phase 7 close commit.
-- Working tree clean (after Phase 7 close commit).
-- `zig build` and `zig build test` both green (**365 tests** in default build: 21 lexer + 34 parser + 72 interpreter + 28 effect_check + 65 type_check + 46 cli (1 skipped under LLVM-mode behavior pin) + 6 diagnostics_codes + 6 stdlib + 54 formatter + 33 lsp). With `-Dwith-llvm=true`: **389/391** tests pass + 2 skipped (the +26 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
+After Phase 8 close:
+- `git log --oneline` shows Phase 0–7 commits plus the Phase 8 close commit.
+- Working tree clean (after Phase 8 close commit).
+- `zig build` and `zig build test` are green (**388/389 passed, 1 skipped** in default build: 21 lexer + 36 parser + 80 interpreter + 29 effect_check + 71 type_check + 49 cli (1 skipped under LLVM-mode behavior pin) + 6 diagnostics_codes + 7 stdlib + 56 formatter + 34 lsp). With `-Dwith-llvm=true`: **418/420 passed, 2 skipped** (the +31 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -284,7 +316,7 @@ After Phase 7 close:
 - `./zig-out/bin/squidc compile tests/cases/codegen/recursive_enum_rejected.sq` (LLVM build) emits `code:"CGN_RECURSIVE_ENUM"` + `enum_name:"Tree"` and exits 1.
 - `./zig-out/bin/squidc run examples/print_hello.sq` prints `hello, world\n0\n` (interpreter `print` parity, Phase 5).
 - `./zig-out/bin/squidc run` on a fn calling `get` directly (with `!net` declared) emits `runtime error: builtin_not_supported 'get' at <span>` and exits 1.
-- A program calling `read_file(c_allocator(), "no.txt")` (with `!fs !alloc`) compiled via `squidc compile` produces `runtime error: fs_error: no.txt: No such file or directory\n` to stderr and exits 1 — byte-equal to `squidc run` (Phase 6).
+- A program calling `read_file(c_allocator(), "no.txt")` (with `!fs !alloc`) receives `Result.err(FsError.not_found)` and exits normally if the program handles that arm; filesystem errors no longer render `runtime error: fs_error` (Phase 8).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true bench` builds the bench harness; running it (manual) populates `bench/results.tsv` with min wall-clock + peak RSS for fib/sum/matchopt/wordcount/scan × {squid, c, rust, zig}.
 - `./zig-out/bin/squidc run tests/cases/codegen/defer_basic.sq` prints `hi\n0\n` (Phase 7 defer keyword: deferred `print("hi")` fires before main's i64 result).
 - `./zig-out/bin/squidc run tests/cases/codegen/defer_lifo.sq` prints `second\nfirst\n0\n` (LIFO firing within one scope).
@@ -296,7 +328,16 @@ After Phase 7 close:
 - `./zig-out/bin/squidc parse <fn-with-defer>` emits `(defer (call <name> <args>...))` in the canonical S-expression body.
 - `./zig-out/bin/squidc fmt` renders `defer <expr>` as `<indent>defer <expr>` on its own line; trailing comments preserved via the comment side-channel.
 
-If any of those aren't true, fix that before starting Phase 7.
+- `./zig-out/bin/squidc run tests/cases/codegen/result_basic.sq` prints `33\n` (Phase 8: direct Result.ok construction).
+- `./zig-out/bin/squidc run tests/cases/codegen/result_err_match.sq` prints `5\n` (Phase 8: nested match Result.err → FsError variant).
+- `./zig-out/bin/squidc run tests/cases/codegen/match_arm_block_basic.sq` prints `9\n` (Phase 8: block-form match arm body with stmts + final expr).
+- `./zig-out/bin/squidc run tests/cases/codegen/match_arm_block_with_defer.sq` prints `read_file fixture\n18\n` (Phase 8: defer fires inside arm block, before str_len return).
+- `./zig-out/bin/squidc run tests/cases/codegen/read_file_missing.sq` exits 0 silently (Phase 8: NO trap; missing file returns Result.err(FsError.not_found); user-handled).
+- `./zig-out/bin/squidc compile tests/cases/codegen/match_arm_block_with_defer.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal `read_file fixture\n18\n` to `squidc run` (Phase 8 codegen parity).
+- `./zig-out/bin/squidc check --format=text /tmp/redecl.sq` (with `enum Result(T) { ... }`) prints `type error: decl_redeclared: name `Result` is reserved by stdlib at <span>` and exits 1 (Phase 8 reserved-name diagnostic; no fake first-decl secondary).
+- `./zig-out/bin/squidc parse <user-only-program>.sq` does NOT emit `(enum Result ...)` or `(enum FsError ...)` prefixes (Phase 8: synthetic decls hidden from S-expression output via visible-decl filter).
+
+If any of those aren't true, fix that before starting Phase 9.
 
 ## Phase 2 errata (for posterity)
 

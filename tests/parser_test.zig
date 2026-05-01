@@ -14,10 +14,28 @@ fn expectNoParseErrors(result: squid.ParseResult) !void {
 }
 
 fn moduleFn(module: squid.Module, index: usize) !squid.FnDecl {
-    return switch (module.decls[index]) {
+    return switch (try visibleDecl(module, index)) {
         .fn_ => |decl| decl,
         else => error.TestUnexpectedResult,
     };
+}
+
+fn visibleDecl(module: squid.Module, index: usize) !squid.Decl {
+    var seen: usize = 0;
+    for (module.decls) |decl| {
+        if (squid.isSyntheticDecl(decl)) continue;
+        if (seen == index) return decl;
+        seen += 1;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn visibleDeclCount(module: squid.Module) usize {
+    var count: usize = 0;
+    for (module.decls) |decl| {
+        if (!squid.isSyntheticDecl(decl)) count += 1;
+    }
+    return count;
 }
 
 fn expectIdentExpr(expr: *const squid.Expr, name: []const u8) !void {
@@ -31,6 +49,20 @@ fn expectIntExpr(expr: *const squid.Expr, value: i64) !void {
     switch (expr.*) {
         .int_lit => |int_lit| try testing.expectEqual(value, int_lit.value),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectIdentArmBody(body: squid.ArmBody, name: []const u8) !void {
+    switch (body) {
+        .expr => |expr| try expectIdentExpr(expr, name),
+        .block => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectIntArmBody(body: squid.ArmBody, value: i64) !void {
+    switch (body) {
+        .expr => |expr| try expectIntExpr(expr, value),
+        .block => return error.TestUnexpectedResult,
     }
 }
 
@@ -390,7 +422,7 @@ test "fib example parses to the expected shape" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    try testing.expectEqual(@as(usize, 2), result.module.decls.len);
+    try testing.expectEqual(@as(usize, 2), visibleDeclCount(result.module));
     try testing.expectEqualStrings("fib", (try moduleFn(result.module, 0)).name);
     try testing.expectEqualStrings("main", (try moduleFn(result.module, 1)).name);
 
@@ -486,9 +518,34 @@ test "ParseResult deinit is the only deallocation path" {
     try expectNoParseErrors(result);
 }
 
+test "parser prepends synthetic stdlib enums" {
+    const src =
+        \\fn main() -> i64 { return 0 }
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    try testing.expect(result.module.decls.len >= 3);
+    const result_decl = switch (result.module.decls[0]) {
+        .enum_ => |decl| decl,
+        else => return error.TestUnexpectedResult,
+    };
+    const fs_error_decl = switch (result.module.decls[1]) {
+        .enum_ => |decl| decl,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(result_decl.synthetic);
+    try testing.expect(fs_error_decl.synthetic);
+    try testing.expectEqualStrings("Result", result_decl.name);
+    try testing.expectEqualStrings("FsError", fs_error_decl.name);
+    try testing.expectEqualStrings("main", (try moduleFn(result.module, 0)).name);
+}
+
 test "enum decl with nullary and payload variants" {
     const src =
-        \\enum Result(T, E) {
+        \\enum MyResult(T, E) {
         \\    ok(T),
         \\    err(E),
         \\    pending,
@@ -499,11 +556,11 @@ test "enum decl with nullary and payload variants" {
     defer result.deinit();
     try expectNoParseErrors(result);
 
-    const decl = switch (result.module.decls[0]) {
+    const decl = switch (try visibleDecl(result.module, 0)) {
         .enum_ => |d| d,
         else => return error.TestUnexpectedResult,
     };
-    try testing.expectEqualStrings("Result", decl.name);
+    try testing.expectEqualStrings("MyResult", decl.name);
     try testing.expectEqual(@as(usize, 2), decl.type_params.len);
     try testing.expectEqualStrings("T", decl.type_params[0].name);
     try testing.expectEqualStrings("E", decl.type_params[1].name);
@@ -608,7 +665,7 @@ test "match expr parses with wildcard, variant patterns, and bindings" {
         },
         .wildcard => return error.TestUnexpectedResult,
     }
-    try expectIdentExpr(m.arms[0].body, "n");
+    try expectIdentArmBody(m.arms[0].body, "n");
 
     switch (m.arms[1].pattern) {
         .variant => |p| {
@@ -617,13 +674,64 @@ test "match expr parses with wildcard, variant patterns, and bindings" {
         },
         .wildcard => return error.TestUnexpectedResult,
     }
-    try expectIdentExpr(m.arms[1].body, "default");
+    try expectIdentArmBody(m.arms[1].body, "default");
 
     switch (m.arms[2].pattern) {
         .wildcard => {},
         .variant => return error.TestUnexpectedResult,
     }
-    try expectIntExpr(m.arms[2].body, 0);
+    try expectIntArmBody(m.arms[2].body, 0);
+}
+
+test "match arm block body parses statements and final expression" {
+    const src =
+        \\enum Option(T) { some(T), none }
+        \\fn use(opt: Option(i64)) -> i64 {
+        \\    return match opt {
+        \\        Option.some(n) => {
+        \\            let doubled = n + n
+        \\            doubled
+        \\        },
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const fn_decl = try moduleFn(result.module, 1);
+    const ret = fn_decl.body.stmts[0].return_;
+    const m = switch (ret.value.*) {
+        .match_ => |m| m,
+        else => return error.TestUnexpectedResult,
+    };
+
+    const block = switch (m.arms[0].body) {
+        .block => |block| block,
+        .expr => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqual(@as(usize, 1), block.stmts.len);
+    switch (block.stmts[0]) {
+        .let_ => |let_stmt| try testing.expectEqualStrings("doubled", let_stmt.name),
+        else => return error.TestUnexpectedResult,
+    }
+    try expectIdentExpr(block.value, "doubled");
+
+    const empty_src =
+        \\enum Option(T) { some(T), none }
+        \\fn bad(opt: Option(i64)) -> i64 {
+        \\    return match opt {
+        \\        Option.some(_) => {},
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    ;
+    var empty_result = try parseSource(empty_src);
+    defer empty_result.deinit();
+    try testing.expectEqual(@as(usize, 1), empty_result.errors.len);
+    try testing.expectEqual(squid.ParseErrorKind.expected_expression, empty_result.errors[0].kind);
 }
 
 test "variant constructor with multi-arg payload" {

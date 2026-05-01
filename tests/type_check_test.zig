@@ -641,16 +641,99 @@ test "Option(i64) and Option(str) are distinct types" {
     try expectKinds(testing.allocator, source, &.{.type_mismatch});
 }
 
-test "Result(str, NetError) typechecks" {
+test "stdlib Result(str, NetError) typechecks" {
     const source =
         \\enum NetError { timeout, refused }
-        \\enum Result(T, E) { ok(T), err(E) }
         \\fn main() -> i64 {
         \\    let r: Result(str, NetError) = Result.err(NetError.timeout)
         \\    return 0
         \\}
     ;
     try expectClean(testing.allocator, source);
+}
+
+test "read_file result match typechecks" {
+    const source =
+        \\fn main() !fs !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    return match read_file(a, "missing.txt") {
+        \\        Result.ok(s) => {
+        \\            defer str_free(a, s)
+        \\            str_len(s)
+        \\        },
+        \\        Result.err(_) => 0,
+        \\    }
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "Result match missing err arm is non-exhaustive" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(1)
+        \\    return match r {
+        \\        Result.ok(n) => n,
+        \\    }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.non_exhaustive_match});
+}
+
+test "nested FsError match typechecks" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.no_space)
+        \\    return match r {
+        \\        Result.ok(n) => n,
+        \\        Result.err(e) => match e {
+        \\            FsError.no_space => 1,
+        \\            _ => 0,
+        \\        },
+        \\    }
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "Result.ok with explicit annotation infers error type" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(9)
+        \\    return match r {
+        \\        Result.ok(n) => n,
+        \\        Result.err(_) => 0,
+        \\    }
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "Result.ok without context cannot infer error type" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let r = Result.ok(9)
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.cannot_infer_variant_type});
+}
+
+test "match arm block final expression type participates in arm type" {
+    const source =
+        \\enum Option(T) { some(T), none }
+        \\fn main() -> i64 {
+        \\    let opt: Option(i64) = Option.some(1)
+        \\    return match opt {
+        \\        Option.some(n) => {
+        \\            let s = "bad"
+        \\            s
+        \\        },
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.match_arm_type_mismatch});
 }
 
 test "type_arg_arity_mismatch — Option without type args" {

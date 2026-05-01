@@ -246,9 +246,15 @@ pub fn buildType(
         .decl_redeclared => |x| diag(
             codeForTypeErrorKind(kind),
             x.second_name_span,
-            "redeclared here",
-            try std.fmt.allocPrint(arena, "declaration `{s}` is redeclared", .{sliceSpan(source, x.second_name_span)}),
-            try oneSecondary(arena, x.first_name_span, "first declared here"),
+            if (x.reserved_by_stdlib) "reserved stdlib name" else "redeclared here",
+            if (x.reserved_by_stdlib)
+                try std.fmt.allocPrint(arena, "name `{s}` is reserved by stdlib", .{sliceSpan(source, x.second_name_span)})
+            else
+                try std.fmt.allocPrint(arena, "declaration `{s}` is redeclared", .{sliceSpan(source, x.second_name_span)}),
+            if (x.reserved_by_stdlib)
+                &.{}
+            else
+                try oneSecondary(arena, x.first_name_span, "first declared here"),
         ),
         .enum_variant_redeclared => |x| diag(
             codeForTypeErrorKind(kind),

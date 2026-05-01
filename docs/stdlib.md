@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 6 source of truth for compiler-known stdlib
+This document is the Phase 8 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -15,10 +15,10 @@ builtins. The stdlib is not source-imported in v0; these names are registered in
 | `str_concat(a: allocator, x: str, y: str) -> str` | `!alloc` | allocates `x ++ y` |
 | `str_slice(a: allocator, s: str, start: i64, end: i64) -> str` | `!alloc` | allocates half-open byte slice `[start, end)`; traps on out-of-bounds |
 | `str_free(a: allocator, s: str) -> unit` | `!alloc` | frees allocator-owned strings |
-| `read_file(a: allocator, path: str) -> str` | `!fs !alloc` | reads entire file into allocator-owned bytes; traps on filesystem errors |
+| `read_file(a: allocator, path: str) -> Result(str, FsError)` | `!fs !alloc` | reads entire file into allocator-owned bytes on `Result.ok`; filesystem errors return `Result.err(FsError.*)` |
 | `print(s: str) -> unit` | `!io` | writes bytes and newline |
 | `now() -> i64` | `!time` | monotonic nanoseconds |
-| `get(url: str) -> str` | `!net` | still unsupported at runtime/codegen in Phase 6 |
+| `get(url: str) -> str` | `!net` | still unsupported at runtime/codegen as of Phase 8 |
 
 `allocator` is a primitive type, spelled lowercase like `i64`, `bool`, `str`,
 and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
@@ -33,7 +33,7 @@ using the same allocator `a`:
 - `int_to_str`
 - `str_concat`
 - `str_slice`
-- `read_file`
+- `read_file` when it returns `Result.ok(s)`
 
 Freeing a string literal, freeing with the wrong allocator, or double-freeing is
 undefined behavior in v0. The type system does not enforce this precondition.
@@ -49,7 +49,21 @@ fn main() !alloc -> i64 {
 }
 ```
 
-The same pattern applies to `str_concat`, `str_slice`, and `read_file` results.
+The same pattern applies to `str_concat`, `str_slice`, and `read_file` success
+results:
+
+```squid
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    return match read_file(a, "data.txt") {
+        Result.ok(s) => {
+            defer str_free(a, s)
+            str_len(s)
+        },
+        Result.err(_) => 0,
+    }
+}
+```
 
 ## Runtime Errors
 
@@ -60,19 +74,23 @@ the same fixed messages:
 runtime error: str_at oob: index <i> len <n>
 runtime error: str_slice oob: start <s> end <e> len <n>
 runtime error: alloc_failed
-runtime error: fs_error: <path>: <errno_string>
 ```
 
 All messages include a trailing newline and exit with status `1` in compiled
-code. `read_file` uses the platform errno text (`strerror(errno)` in the C
-runtime).
+code. `read_file` no longer traps on filesystem errors; it returns
+`Result.err(FsError.<variant>)`. Allocator OOM during `read_file` still traps as
+`alloc_failed`, matching the other allocator-returning builtins.
 
 ## File Errors
 
-`read_file` currently traps rather than returning a typed error. This is a
-temporary model: `SQUID.md` reserves result types, but builtins cannot yet return
-stdlib/user enum types. Once builtin enum returns exist, `read_file` should move
-to a result-shaped API instead of fail-fast filesystem errors.
+`FsError` is a synthetic stdlib enum with these variants, in variant-index
+order: `not_found`, `permission_denied`, `is_directory`, `not_directory`,
+`name_too_long`, `out_of_memory`, `io`, `too_many_open_files`,
+`too_many_open_files_system`, `symlink_loop`, `no_space`, `busy`,
+`file_too_large`, `no_device`, `already_exists`, `other`.
+
+`Result` and `FsError` are reserved stdlib type names. User declarations with
+those names produce `TYP_DECL_REDECLARED` with `reserved_by_stdlib=true`.
 
 ## Byte Strings
 

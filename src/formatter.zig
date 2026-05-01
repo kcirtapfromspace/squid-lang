@@ -69,7 +69,8 @@ const Printer = struct {
     }
 
     fn formatModule(self: *Printer) anyerror!void {
-        if (self.module.decls.len == 0) {
+        const first_visible = firstVisibleDeclIndex(self.module);
+        if (first_visible == null) {
             if (self.comments.len == 0) {
                 try self.writer.writeByte('\n');
                 return;
@@ -82,18 +83,18 @@ const Printer = struct {
             return;
         }
 
-        try self.emitStandaloneCommentsBefore(declStart(self.module.decls[0]), 0);
+        try self.emitStandaloneCommentsBefore(declStart(self.module.decls[first_visible.?]), 0);
 
+        var emitted_any = false;
         for (self.module.decls, 0..) |decl, i| {
-            if (i != 0) {
+            if (squid.isSyntheticDecl(decl)) continue;
+            if (emitted_any) {
                 try self.writer.writeAll("\n\n");
                 try self.emitStandaloneCommentsBefore(declStart(decl), 0);
             }
+            emitted_any = true;
 
-            const limit_after = if (i + 1 < self.module.decls.len)
-                declStart(self.module.decls[i + 1])
-            else
-                @as(u32, @intCast(self.source.len));
+            const limit_after = nextVisibleDeclStart(self.module, i + 1) orelse @as(u32, @intCast(self.source.len));
             try self.formatDecl(decl, 0, limit_after);
         }
 
@@ -363,7 +364,7 @@ const Printer = struct {
             try writeIndent(self.writer, indent + 4);
             try self.formatPattern(arm.pattern, indent + 4);
             try self.writer.writeAll(" => ");
-            try self.formatExpr(arm.body, indent + 4, .none);
+            try self.formatArmBody(arm.body, indent + 4);
             try self.writer.writeByte(',');
             const next_limit = if (i + 1 < node.arms.len)
                 node.arms[i + 1].span.start
@@ -372,6 +373,40 @@ const Printer = struct {
             _ = try self.emitTrailingCommentIfAny(arm.span.end, next_limit);
             try self.writer.writeByte('\n');
         }
+
+        try self.emitStandaloneCommentsBefore(closer_start, indent + 4);
+        try writeIndent(self.writer, indent);
+        try self.writer.writeByte('}');
+    }
+
+    fn formatArmBody(self: *Printer, body: squid.ArmBody, indent: usize) anyerror!void {
+        switch (body) {
+            .expr => |expr| try self.formatExpr(expr, indent, .none),
+            .block => |block| try self.formatBlockArmBody(block, indent),
+        }
+    }
+
+    fn formatBlockArmBody(self: *Printer, block: squid.BlockArmBody, indent: usize) anyerror!void {
+        try self.writer.writeAll("{\n");
+        const closer_start = block.span.end - 1;
+
+        for (block.stmts, 0..) |stmt, i| {
+            try self.emitStandaloneCommentsBefore(stmtStart(stmt), indent + 4);
+            const limit_after = if (i + 1 < block.stmts.len)
+                stmtStart(block.stmts[i + 1])
+            else
+                exprSpan(block.value).start;
+            try self.formatStmt(stmt, indent + 4, limit_after);
+            try self.writer.writeByte('\n');
+        }
+
+        try self.emitStandaloneCommentsBefore(exprSpan(block.value).start, indent + 4);
+        try writeIndent(self.writer, indent + 4);
+        if (!(try self.formatGroupedBinaryExprIfAny(block.value, indent + 4))) {
+            try self.formatExpr(block.value, indent + 4, .none);
+        }
+        _ = try self.emitTrailingCommentIfAny(exprSpan(block.value).end, closer_start);
+        try self.writer.writeByte('\n');
 
         try self.emitStandaloneCommentsBefore(closer_start, indent + 4);
         try writeIndent(self.writer, indent);
@@ -798,6 +833,20 @@ fn declStart(decl: squid.Decl) u32 {
         .fn_ => |node| node.span.start,
         .enum_ => |node| node.span.start,
     };
+}
+
+fn firstVisibleDeclIndex(module: *const squid.Module) ?usize {
+    for (module.decls, 0..) |decl, i| {
+        if (!squid.isSyntheticDecl(decl)) return i;
+    }
+    return null;
+}
+
+fn nextVisibleDeclStart(module: *const squid.Module, start: usize) ?u32 {
+    for (module.decls[start..]) |decl| {
+        if (!squid.isSyntheticDecl(decl)) return declStart(decl);
+    }
+    return null;
 }
 
 fn stmtStart(stmt: squid.Stmt) u32 {

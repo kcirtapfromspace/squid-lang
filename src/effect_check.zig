@@ -224,8 +224,26 @@ const Checker = struct {
             .match_ => |node| {
                 try self.walkExpr(caller_effects, fn_name_span, node.scrutinee);
                 for (node.arms) |arm| {
-                    try self.walkExpr(caller_effects, fn_name_span, arm.body);
+                    try self.walkArmBody(caller_effects, fn_name_span, arm.body);
                 }
+            },
+        }
+    }
+
+    fn walkArmBody(
+        self: *Checker,
+        caller_effects: EffectSet,
+        fn_name_span: Span,
+        body: ast.ArmBody,
+    ) Allocator.Error!void {
+        switch (body) {
+            .expr => |expr| try self.walkExpr(caller_effects, fn_name_span, expr),
+            .block => |block| {
+                try self.walkBlock(caller_effects, fn_name_span, .{
+                    .stmts = block.stmts,
+                    .span = block.span,
+                });
+                try self.walkExpr(caller_effects, fn_name_span, block.value);
             },
         }
     }
@@ -318,10 +336,67 @@ const ExprEffectCollector = struct {
             .match_ => |node| {
                 effects.setUnion(try self.collectExpr(node.scrutinee));
                 for (node.arms) |arm| {
-                    effects.setUnion(try self.collectExpr(arm.body));
+                    effects.setUnion(try self.collectArmBody(arm.body));
                 }
             },
         }
+        return effects;
+    }
+
+    fn collectArmBody(self: *ExprEffectCollector, body: ast.ArmBody) Allocator.Error!EffectSet {
+        return switch (body) {
+            .expr => |expr| try self.collectExpr(expr),
+            .block => |block| blk: {
+                var effects: EffectSet = .empty;
+                for (block.stmts) |stmt| {
+                    effects.setUnion(try self.collectStmt(stmt));
+                }
+                effects.setUnion(try self.collectExpr(block.value));
+                break :blk effects;
+            },
+        };
+    }
+
+    fn collectStmt(self: *ExprEffectCollector, stmt: ast.Stmt) Allocator.Error!EffectSet {
+        var effects: EffectSet = .empty;
+        switch (stmt) {
+            .let_ => |node| effects.setUnion(try self.collectExpr(node.value)),
+            .return_ => |node| effects.setUnion(try self.collectExpr(node.value)),
+            .defer_ => |node| effects.setUnion(try self.collectExpr(node.expr)),
+            .if_ => |node| {
+                effects.setUnion(try self.collectExpr(node.cond));
+                effects.setUnion(try self.collectBlock(node.then_block));
+                if (node.else_branch) |branch| switch (branch) {
+                    .block => |else_block| effects.setUnion(try self.collectBlock(else_block)),
+                    .if_ => |nested| effects.setUnion(try self.collectIf(nested)),
+                };
+            },
+            .while_ => |node| {
+                effects.setUnion(try self.collectExpr(node.cond));
+                effects.setUnion(try self.collectBlock(node.body));
+            },
+            .assign => |node| effects.setUnion(try self.collectExpr(node.value)),
+            .expr => |node| effects.setUnion(try self.collectExpr(node.expr)),
+        }
+        return effects;
+    }
+
+    fn collectBlock(self: *ExprEffectCollector, block: ast.Block) Allocator.Error!EffectSet {
+        var effects: EffectSet = .empty;
+        for (block.stmts) |stmt| {
+            effects.setUnion(try self.collectStmt(stmt));
+        }
+        return effects;
+    }
+
+    fn collectIf(self: *ExprEffectCollector, node: *const ast.IfStmt) Allocator.Error!EffectSet {
+        var effects: EffectSet = .empty;
+        effects.setUnion(try self.collectExpr(node.cond));
+        effects.setUnion(try self.collectBlock(node.then_block));
+        if (node.else_branch) |branch| switch (branch) {
+            .block => |else_block| effects.setUnion(try self.collectBlock(else_block)),
+            .if_ => |nested| effects.setUnion(try self.collectIf(nested)),
+        };
         return effects;
     }
 
