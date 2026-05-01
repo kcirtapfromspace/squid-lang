@@ -893,7 +893,7 @@ fn writeLspDiagnostic(
     }
 
     try w.writeAll("{\"range\":");
-    try writeRange(w, source, line_starts, diag.primary);
+    try writeRange(w, source, line_starts, diag.primary orelse .{ .start = 0, .end = 0 });
     try w.writeAll(",\"severity\":");
     try w.print("{d}", .{lspSeverity(diag.severity)});
     try w.writeAll(",\"code\":");

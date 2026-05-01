@@ -3,28 +3,44 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const with_llvm = b.option(bool, "with-llvm", "Build LLVM codegen backend") orelse false;
+    const llvm_config_exe = b.option([]const u8, "llvm-config", "Path to llvm-config") orelse
+        b.graph.environ_map.get("LLVM_CONFIG") orelse
+        "llvm-config";
+    const llvm_info = if (with_llvm) discoverLlvm(b, llvm_config_exe) else null;
 
     // The interpreter is recursion-heavy; Debug builds make `fib(30)` take
     // minutes. Default the test build to ReleaseSafe (still has bounds /
     // overflow / undefined-behavior checks) but honor an explicit user choice.
     const test_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSafe else optimize;
 
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "with_llvm", with_llvm);
+
     const squid_mod = b.addModule("squid", .{
         .root_source_file = b.path("src/squid.zig"),
         .target = target,
         .optimize = optimize,
     });
+    squid_mod.addOptions("build_options", build_options);
 
+    if (llvm_info) |info| {
+        applyLlvmConfig(squid_mod, info);
+    }
+
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    exe_mod.addOptions("build_options", build_options);
+    if (llvm_info) |info| applyLlvmConfig(exe_mod, info);
     const exe = b.addExecutable(.{
         .name = "squidc",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "squid", .module = squid_mod },
-            },
-        }),
+        .root_module = exe_mod,
     });
     b.installArtifact(exe);
 
@@ -195,6 +211,32 @@ pub fn build(b: *std.Build) void {
     run_lsp_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
     run_lsp_tests.step.dependOn(b.getInstallStep());
 
+    var maybe_run_codegen_tests: ?*std.Build.Step.Run = null;
+    if (with_llvm) {
+        const codegen_test_mod = b.createModule(.{
+            .root_source_file = b.path("tests/codegen_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+            },
+        });
+        codegen_test_mod.addOptions("build_options", build_options);
+        if (llvm_info) |info| applyLlvmConfig(codegen_test_mod, info);
+
+        const codegen_tests = b.addTest(.{
+            .root_module = codegen_test_mod,
+        });
+        const run_codegen_tests = b.addRunArtifact(codegen_tests);
+        run_codegen_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+        run_codegen_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+        if (llvm_info) |info| run_codegen_tests.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
+        const runtime_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.c"), .prefix, "runtime/squid_runtime.c");
+        run_codegen_tests.step.dependOn(&runtime_install.step);
+        run_codegen_tests.step.dependOn(b.getInstallStep());
+        maybe_run_codegen_tests = run_codegen_tests;
+    }
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_lexer_tests.step);
     test_step.dependOn(&run_parser_tests.step);
@@ -205,4 +247,112 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_diagnostics_codes_tests.step);
     test_step.dependOn(&run_formatter_tests.step);
     test_step.dependOn(&run_lsp_tests.step);
+    if (maybe_run_codegen_tests) |run_codegen_tests| {
+        test_step.dependOn(&run_codegen_tests.step);
+    }
+}
+
+const LlvmConfig = struct {
+    include_dir: []const u8,
+    lib_dir: []const u8,
+    lib_names: []const []const u8,
+    bindir: []const u8,
+    ldflag_lib_dirs: []const []const u8,
+};
+
+fn discoverLlvm(b: *std.Build, llvm_config: []const u8) LlvmConfig {
+    const version = runLlvmConfig(b, llvm_config, &.{"--version"});
+    const major = parseLlvmMajor(version) orelse std.process.fatal(
+        "could not parse LLVM version from `{s}` output: {s}",
+        .{ llvm_config, version },
+    );
+    if (major < 18) {
+        std.process.fatal("LLVM 18+ is required for -Dwith-llvm=true; `{s}` reported {s}", .{ llvm_config, version });
+    }
+
+    const libnames_output = runLlvmConfig(b, llvm_config, &.{ "--libnames", "core", "analysis", "bitwriter" });
+    const ldflags_output = runLlvmConfig(b, llvm_config, &.{"--ldflags"});
+    return .{
+        .include_dir = runLlvmConfig(b, llvm_config, &.{"--includedir"}),
+        .lib_dir = runLlvmConfig(b, llvm_config, &.{"--libdir"}),
+        .lib_names = parseLibNames(b, libnames_output),
+        .bindir = runLlvmConfig(b, llvm_config, &.{"--bindir"}),
+        .ldflag_lib_dirs = parseLdflagLibDirs(b, ldflags_output),
+    };
+}
+
+fn runLlvmConfig(b: *std.Build, llvm_config: []const u8, args: []const []const u8) []const u8 {
+    var argv = std.ArrayList([]const u8).empty;
+    argv.append(b.allocator, llvm_config) catch @panic("OOM");
+    argv.appendSlice(b.allocator, args) catch @panic("OOM");
+
+    var code: u8 = 0;
+    const raw = b.runAllowFail(argv.items, &code, .inherit) catch |err| {
+        switch (err) {
+            error.FileNotFound => std.process.fatal(
+                "llvm-config not found; install LLVM 18+ or set LLVM_CONFIG=/path/to/llvm-config (tried `{s}`)",
+                .{llvm_config},
+            ),
+            else => std.process.fatal("failed to run `{s}`: {t}", .{ llvm_config, err }),
+        }
+    };
+    return std.mem.trim(u8, raw, " \t\r\n");
+}
+
+fn parseLlvmMajor(version: []const u8) ?u32 {
+    const dot = std.mem.indexOfScalar(u8, version, '.') orelse version.len;
+    return std.fmt.parseInt(u32, version[0..dot], 10) catch null;
+}
+
+fn parseLibNames(b: *std.Build, output: []const u8) []const []const u8 {
+    var names = std.ArrayList([]const u8).empty;
+    var it = std.mem.tokenizeAny(u8, output, " \t\r\n");
+    while (it.next()) |token| {
+        const normalized = normalizeLibName(token);
+        if (normalized.len == 0) continue;
+        names.append(b.allocator, b.dupe(normalized)) catch @panic("OOM");
+    }
+    return names.toOwnedSlice(b.allocator) catch @panic("OOM");
+}
+
+fn normalizeLibName(token: []const u8) []const u8 {
+    var name = token;
+    if (std.mem.startsWith(u8, name, "-l")) name = name[2..];
+    if (std.mem.startsWith(u8, name, "lib")) name = name[3..];
+    if (std.mem.indexOf(u8, name, ".so")) |idx| name = name[0..idx];
+    inline for (.{ ".dylib", ".a", ".lib" }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) name = name[0 .. name.len - suffix.len];
+    }
+    return name;
+}
+
+fn parseLdflagLibDirs(b: *std.Build, output: []const u8) []const []const u8 {
+    var dirs = std.ArrayList([]const u8).empty;
+    var pending_l = false;
+    var it = std.mem.tokenizeAny(u8, output, " \t\r\n");
+    while (it.next()) |token| {
+        if (pending_l) {
+            dirs.append(b.allocator, b.dupe(token)) catch @panic("OOM");
+            pending_l = false;
+            continue;
+        }
+        if (std.mem.eql(u8, token, "-L")) {
+            pending_l = true;
+        } else if (std.mem.startsWith(u8, token, "-L") and token.len > 2) {
+            dirs.append(b.allocator, b.dupe(token[2..])) catch @panic("OOM");
+        }
+    }
+    return dirs.toOwnedSlice(b.allocator) catch @panic("OOM");
+}
+
+fn applyLlvmConfig(module: *std.Build.Module, info: LlvmConfig) void {
+    module.addIncludePath(.{ .cwd_relative = info.include_dir });
+    module.addLibraryPath(.{ .cwd_relative = info.lib_dir });
+    for (info.ldflag_lib_dirs) |dir| {
+        if (!std.mem.eql(u8, dir, info.lib_dir)) {
+            module.addLibraryPath(.{ .cwd_relative = dir });
+        }
+    }
+    for (info.lib_names) |name| module.linkSystemLibrary(name, .{});
+    module.linkSystemLibrary("c", .{});
 }

@@ -6,6 +6,7 @@ const builtins_mod = @import("builtins.zig");
 const effect_check_mod = @import("effect_check.zig");
 const type_check_mod = @import("type_check.zig");
 const interpreter_mod = @import("interpreter.zig");
+const codegen_mod = @import("codegen.zig");
 
 pub const Token = token_mod.Token;
 pub const TokenKind = token_mod.TokenKind;
@@ -83,3 +84,10 @@ pub const RuntimeError = interpreter_mod.RuntimeError;
 pub const RuntimeErrorKind = interpreter_mod.RuntimeErrorKind;
 pub const RunResult = interpreter_mod.RunResult;
 pub const run = interpreter_mod.run;
+pub const runWithIo = interpreter_mod.runWithIo;
+
+pub const CodegenErrorKind = codegen_mod.CodegenErrorKind;
+pub const CodegenError = codegen_mod.CodegenError;
+pub const codegenSupported = codegen_mod.supported;
+pub const compile = codegen_mod.compile;
+pub const lastCodegenError = codegen_mod.lastError;

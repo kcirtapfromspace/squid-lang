@@ -17,6 +17,12 @@ const CheckArgs = struct {
     format: DiagnosticFormat,
 };
 
+const CompileArgs = struct {
+    path: []const u8,
+    output_path: []const u8,
+    format: DiagnosticFormat,
+};
+
 const FmtMode = enum {
     stdout,
     check,
@@ -58,6 +64,11 @@ pub fn main(init: std.process.Init) !void {
         try cmdLsp(io, init.gpa, parseLspArgs(args[2..]));
         return;
     }
+    if (std.mem.eql(u8, cmd, "compile")) {
+        const compile_args = try parseCompileArgs(arena, args[2..]);
+        try cmdCompile(io, init.gpa, compile_args);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "run")) {
         try cmdRun(io, init.gpa, parseRunPathArg(args[2..]));
         return;
@@ -76,6 +87,7 @@ fn usageAndExit() noreturn {
         \\  squidc fmt --write <file.sq>
         \\  squidc fmt --stdin
         \\  squidc lsp [--log <path>]
+        \\  squidc compile [--format=json|text] <file.sq> [-o <output.ll>]
         \\  squidc run <file.sq>
     });
     std.process.exit(2);
@@ -110,6 +122,42 @@ fn parseCheckArgs(args: []const []const u8) CheckArgs {
     };
 }
 
+fn parseCompileArgs(arena: std.mem.Allocator, args: []const []const u8) !CompileArgs {
+    var path: ?[]const u8 = null;
+    var output_path: ?[]const u8 = null;
+    var format: DiagnosticFormat = .json;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-o")) {
+            if (output_path != null) usageAndExit();
+            i += 1;
+            if (i >= args.len) usageAndExit();
+            if (std.mem.startsWith(u8, args[i], "--")) usageAndExit();
+            output_path = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--format")) usageAndExit();
+        if (std.mem.startsWith(u8, arg, "--format=")) {
+            const value = arg["--format=".len..];
+            if (value.len == 0) usageAndExit();
+            format = parseDiagnosticFormat(value) orelse usageAndExit();
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) usageAndExit();
+        if (path != null) usageAndExit();
+        path = arg;
+    }
+
+    const input_path = path orelse usageAndExit();
+    return .{
+        .path = input_path,
+        .output_path = output_path orelse try defaultCompileOutputPath(arena, input_path),
+        .format = format,
+    };
+}
+
 fn parseRunPathArg(args: []const []const u8) []const u8 {
     var path: ?[]const u8 = null;
 
@@ -123,6 +171,13 @@ fn parseRunPathArg(args: []const []const u8) []const u8 {
     }
 
     return path orelse usageAndExit();
+}
+
+fn defaultCompileOutputPath(arena: std.mem.Allocator, input_path: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, input_path, ".sq")) {
+        return std.fmt.allocPrint(arena, "{s}.ll", .{input_path[0 .. input_path.len - 3]});
+    }
+    return std.fmt.allocPrint(arena, "{s}.ll", .{input_path});
 }
 
 fn parseFmtArgs(args: []const []const u8) FmtArgs {
@@ -264,7 +319,7 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8, format: Diagnostic
     if (lex_result.errors.len > 0) {
         switch (format) {
             .text => try writeLexErrors(io, lex_result.errors),
-            .json => try diagnostics_json.writeAllJson(io, source, &empty_module, lex_result.errors, &.{}, &.{}, &.{}),
+            .json => try diagnostics_json.writeAllJson(io, source, &empty_module, lex_result.errors, &.{}, &.{}, &.{}, &.{}),
         }
         std.process.exit(1);
     }
@@ -275,7 +330,7 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8, format: Diagnostic
     if (parse_result.errors.len > 0) {
         switch (format) {
             .text => try writeParseErrors(io, parse_result.errors),
-            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, parse_result.errors, &.{}, &.{}),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, parse_result.errors, &.{}, &.{}, &.{}),
         }
         std.process.exit(1);
     }
@@ -286,17 +341,76 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8, format: Diagnostic
     if (check_result.type_errors.len > 0) {
         switch (format) {
             .text => try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors),
-            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, check_result.type_errors, &.{}),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, check_result.type_errors, &.{}, &.{}),
         }
         std.process.exit(1);
     }
     if (check_result.effect_errors.len > 0) {
         switch (format) {
             .text => try writeEffectErrors(io, source, check_result.effect_errors),
-            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, &.{}, check_result.effect_errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, &.{}, check_result.effect_errors, &.{}),
         }
         std.process.exit(1);
     }
+}
+
+fn cmdCompile(io: Io, gpa: std.mem.Allocator, args: CompileArgs) !void {
+    const source = readSource(io, gpa, args.path);
+    defer gpa.free(source);
+    const empty_module: squid.Module = .{ .decls = &.{} };
+
+    var lex_result = try squid.tokenize(gpa, source);
+    defer lex_result.deinit(gpa);
+
+    if (lex_result.errors.len > 0) {
+        switch (args.format) {
+            .text => try writeLexErrors(io, lex_result.errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &empty_module, lex_result.errors, &.{}, &.{}, &.{}, &.{}),
+        }
+        std.process.exit(1);
+    }
+
+    var parse_result = try squid.parse(gpa, source, lex_result.tokens);
+    defer parse_result.deinit();
+
+    if (parse_result.errors.len > 0) {
+        switch (args.format) {
+            .text => try writeParseErrors(io, parse_result.errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, parse_result.errors, &.{}, &.{}, &.{}),
+        }
+        std.process.exit(1);
+    }
+
+    var check_result = try squid.check(gpa, &parse_result.module);
+    defer check_result.deinit();
+
+    if (check_result.type_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeTypeErrors(io, source, &parse_result.module, check_result.type_errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, check_result.type_errors, &.{}, &.{}),
+        }
+        std.process.exit(1);
+    }
+    if (check_result.effect_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeEffectErrors(io, source, check_result.effect_errors),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, &.{}, check_result.effect_errors, &.{}),
+        }
+        std.process.exit(1);
+    }
+
+    squid.compile(gpa, source, &parse_result.module, &check_result, args.output_path) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const codegen_error = squid.lastCodegenError() orelse squid.CodegenError{
+            .llvm_verify_failed = .{ .detail = @errorName(err) },
+        };
+        const errors = [_]squid.CodegenError{codegen_error};
+        switch (args.format) {
+            .text => try writeCodegenErrors(io, errors[0..]),
+            .json => try diagnostics_json.writeAllJson(io, source, &parse_result.module, &.{}, &.{}, &.{}, &.{}, errors[0..]),
+        }
+        std.process.exit(1);
+    };
 }
 
 fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
@@ -331,7 +445,7 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
         std.process.exit(1);
     }
 
-    const result = try squid.run(gpa, &parse_result.module);
+    const result = try squid.runWithIo(io, gpa, &parse_result.module);
     switch (result) {
         .ok => |n| {
             var stdout_buf: [64]u8 = undefined;
@@ -347,6 +461,12 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
             if (e.kind == .contract_violation and e.contract_kind != null) {
                 try stderr.print("runtime error: contract_violation {s} at {d}..{d}\n", .{
                     contractKindText(e.contract_kind.?),
+                    e.span.start,
+                    e.span.end,
+                });
+            } else if (e.kind == .builtin_not_supported and e.builtin_name != null) {
+                try stderr.print("runtime error: builtin_not_supported '{s}' at {d}..{d}\n", .{
+                    e.builtin_name.?,
                     e.span.start,
                     e.span.end,
                 });
@@ -511,6 +631,33 @@ fn writeEffectErrors(io: Io, source: []const u8, errors: []const squid.EffectErr
                     },
                 );
             },
+        }
+    }
+    try stderr.flush();
+}
+
+fn writeCodegenErrors(io: Io, errors: []const squid.CodegenError) anyerror!void {
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    for (errors) |err| {
+        switch (err) {
+            .backend_disabled => try stderr.writeAll(
+                "codegen error: backend_disabled: squidc was built without LLVM support; rebuild with -Dwith-llvm=true\n",
+            ),
+            .builtin_not_supported => |x| try stderr.print(
+                "codegen error: builtin_not_supported: builtin `{s}` is not supported by the LLVM backend at {d}..{d}\n",
+                .{ x.name, x.span.start, x.span.end },
+            ),
+            .recursive_enum => |x| try stderr.print(
+                "codegen error: recursive_enum: enum `{s}` cannot be lowered by the LLVM backend at {d}..{d}\n",
+                .{ x.enum_name, x.span.start, x.span.end },
+            ),
+            .llvm_verify_failed => |x| try stderr.print(
+                "codegen error: llvm_verify_failed: {s}\n",
+                .{x.detail},
+            ),
         }
     }
     try stderr.flush();

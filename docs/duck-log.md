@@ -5952,3 +5952,765 @@ Phase 4.6 deferrals documented in `RESUME.md`:
 - Codex's Round 2 minor "important" items (silent ensures-skip on body-fall-through; effect collector rebuilds fn_table per call) — both documented in the Round 4 review as future cleanups, not blockers.
 
 Pickup options for the next phase: Phase 5 (LLVM backend) is the natural next step. Per `SQUID.md` original plan; the Phase 4.7 `expr_types` side-table and Phase 4.6 contracts both extend the data the LLVM codegen will consume. Phase 6 (stdlib + benchmarks) remains the final tier.
+
+# Phase 5 — LLVM backend
+
+Goal per `SQUID.md`: replace the tree-walking interpreter with an LLVM-based ahead-of-time codegen path that produces native binaries. The interpreter is not retired — `squidc run` keeps its Phase 0–4 semantics for fast iteration and as the executable spec. Phase 5 adds a parallel `squidc compile` path that lowers the same typechecked AST to LLVM IR and lets the user link a native binary.
+
+This is the largest phase since Phase 3. Every prior pass (lex / parse / type / effect / contract) is now load-bearing for codegen; the typechecker's `expr_types` side-table (Phase 4.7) and the contract AST (Phase 4.6) are direct codegen inputs. To keep Round 2 single-shot, this design round needs to lock the LLVM-C dependency story, the IR shape, the type-lowering rules, and the runtime ABI.
+
+## Phase 5 Round 1 — Design proposal (Claude)
+
+### Scope decision (proposed lock)
+
+**In:**
+
+1. **LLVM-C bindings via `@cImport`.** New `src/llvm_c.zig` thin wrapper around `llvm-c/Core.h`, `llvm-c/Analysis.h`, `llvm-c/BitWriter.h`. We lower an in-memory `LLVMModuleRef`, run `LLVMVerifyModule` for sanity, and emit textual IR via `LLVMPrintModuleToFile`. No JIT, no MC layer, no target-machine emission in v0.
+2. **Codegen pass** — new `src/codegen.zig`. Walks the typechecked module + `StaticCheckResult.expr_types` and produces an `LLVMModuleRef`. One LLVM function per Squid `fn` decl. Supports the full Phase 0–4.7 surface: `i64`, `bool`, `str`, `unit`, monomorphized sum types, `if` / `while` / `let` / `assign` / `match`, calls to user fns and a restricted builtin set, runtime-checked contracts.
+3. **Tiny C runtime** — new `runtime/squid_runtime.c`. Three exported symbols: `squid_print(const char* ptr, int64_t len)`, `squid_now() -> int64_t`, `squid_contract_violation(int32_t kind_tag, int32_t span_start, int32_t span_end)`. Linked into every produced binary.
+4. **`squidc compile` subcommand.** Reads `<file.sq>`, runs the full pipeline, emits LLVM IR text to `<output>.ll`. Default output path = input path with `.sq` → `.ll`. The user (or the test driver) is responsible for invoking `clang <out.ll> runtime/squid_runtime.c -o <bin>` to produce a native executable. v0 does not shell out to clang from inside `squidc`.
+5. **Build-time gate** — `-Dwith-llvm=true|false` on `zig build`, default **false**. When false, `src/codegen.zig` is excluded from the build, the `compile` subcommand is registered but errors with `"squidc was built without LLVM support; rebuild with -Dwith-llvm"`, and contributors / CI without LLVM keep building. When true, the LLVM include path and library are linked. Also gates the new `tests/codegen_test.zig` suite.
+6. **End-to-end test harness** — new `tests/codegen_test.zig` (gated). Per-fixture: invokes `squidc compile`, shells out to `clang` to link the produced `.ll` with the runtime, runs the binary, asserts the exit code matches `squidc run` on the same source. Three locked fixtures: `examples/fib.sq`, `examples/option.sq`, and a contract-violating fixture that asserts the binary exits with the runtime stub's contract-violation code.
+
+**Out (deferred to a later phase or explicitly never):**
+
+- JIT execution. `LLVMExecutionEngine` / ORC are nontrivial wrappers over the C API and don't help us beyond what AOT already gives. Future Phase 5+ if the iteration cost of "compile → clang → run" gets painful for benchmarking.
+- Object-file emission (`LLVMTargetMachineEmitToFile`). Avoids dragging the MC / target-machine init dance into Round 2. `.ll` text + clang covers the same target surface.
+- LLVM optimization passes. The IR we emit is naive (allocas everywhere, no SSA). We rely on `clang -O2` doing `mem2reg` + standard pipelines if the user wants performance. Phase 6 benchmarks may revisit this.
+- Multi-module linking. File = module per `SQUID.md`. v0 codegen is single-file; multi-file linking comes when the import system arrives (no phase scheduled).
+- Builtins beyond `print` / `now`. `get` and `read_file` are reachable from typecheck (they pass with the right `!net` / `!fs` effect declarations) but their codegen lowering would need a real HTTP client / fs reader stub. Lock: `get` and `read_file` are codegen errors (`CGN_BUILTIN_NOT_SUPPORTED`) for v0. The frontend already accepts them; only the backend rejects.
+- Static contract elision. Contracts always emit runtime checks. Matches Phase 4.6 lock.
+- Debug info (`!dbg` metadata, source-level debugger support). Phase 6 stretch.
+- Cross-compilation. The host triple is the only target. `clang -target` from outside still works on the produced `.ll`.
+- Recursion-limit enforcement. The interpreter caps at 1024; native code uses the host stack. We don't synthesize a depth counter. `fib(30)` is ~30 frames; we trust the OS.
+
+### LLVM-C bindings (proposed lock)
+
+`src/llvm_c.zig`:
+
+```zig
+const c = @cImport({
+    @cInclude("llvm-c/Core.h");
+    @cInclude("llvm-c/Analysis.h");
+    @cInclude("llvm-c/BitWriter.h");
+});
+
+pub const ContextRef = c.LLVMContextRef;
+pub const ModuleRef = c.LLVMModuleRef;
+pub const TypeRef = c.LLVMTypeRef;
+pub const ValueRef = c.LLVMValueRef;
+pub const BasicBlockRef = c.LLVMBasicBlockRef;
+pub const BuilderRef = c.LLVMBuilderRef;
+// ... thin pass-through fns over the C API as needed.
+```
+
+Rationale for `@cImport` over a hand-rolled binding crate: the official Zig self-hosted compiler does this exact pattern (`lib/zig/compiler/codegen/llvm.zig` upstream). It's well-trodden and version-tracks LLVM headers automatically.
+
+**LLVM version pin.** Lock minimum LLVM **18** (current Homebrew default on macOS 14/15; Debian 13 / Ubuntu 24.04 stable). LLVM 17 is unsupported; LLVM 19 / 20 should work but are not test-pinned.
+
+**Discovery.** `build.zig` shells out to `llvm-config --version --includedir --libdir --libs core analysis bitwriter` at config time. If `llvm-config` isn't on PATH and `-Dwith-llvm=true`, fail with `"llvm-config not found; install LLVM 18+ or set LLVM_CONFIG=/path/to/llvm-config"`. Honor an `LLVM_CONFIG` env var override.
+
+**Linking.** `linkSystemLibrary("LLVM")` (the unified Homebrew shared lib) by default. Push the option later to component static linking if dynamic loading at runtime becomes a concern.
+
+### Type lowering (proposed lock)
+
+| Squid type | LLVM type | Notes |
+|---|---|---|
+| `i64` | `i64` | Direct. Arithmetic uses `nsw` + overflow intrinsics. |
+| `bool` | `i1` | Stored to alloca slots as i1; LLVM widens to i8 on memory. |
+| `str` | `{ ptr, i64 }` | Pointer + length. Constants stored as private `unnamed_addr constant` globals. No null terminator. |
+| `unit` | `void` (return) / `{}` (value) | Functions returning `unit` lower to `ret void`. Storing `unit` in an alloca uses an empty struct. |
+| `enum E(...)` (no type params) | `%E = type { i32, [N x i64] }` | `i32` tag (variant index, 0-based), `[N x i64]` payload words where N = `ceil(max_variant_payload_bytes / 8)`. Per-variant payload extraction casts the byte array to the variant's struct type. |
+| `enum E(T)` instantiation | `%E_<mangled> = type { i32, [N x i64] }` | One LLVM struct per concrete `(decl_index, type_args)` tuple. Cached in a `TypeCache` keyed by structural equality (`type_check.equal`-driven hash). Mangled name = `E_<arg1>_<arg2>...`. |
+| `type_param` (uninstantiated) | unreachable | Codegen runs after typecheck; only concrete types reach here. Assert. |
+| `err_` | unreachable | Same. |
+
+**Sum-type layout details.** For `Option(i64)`:
+- `some(i64)` → 1 word payload (8 bytes).
+- `none` → 0 word payload.
+- Module emits `%Option_i64 = type { i32, [1 x i64] }` (max payload = 1 word).
+
+For variant_ctor: emit `alloca %Option_i64`, `store` the tag at field 0, bitcast the payload byte array to the variant's struct type, store fields. Return the loaded aggregate.
+
+For match: the scrutinee is loaded as `%Option_i64`, then `extractvalue` the tag and `switch i32 %tag, label %default [ i32 0, label %arm0 i32 1, label %arm1 ]`. Each arm bitcasts the payload byte array back to the variant's payload struct type and `extractvalue`s the bindings into local allocas.
+
+The `[N x i64]` byte-bag is intentionally word-aligned and conservatively-sized; LLVM's optimizer collapses it after `mem2reg`+`sroa`. Future variant-by-variant individual struct types (a sum-of-products IR shape) is a Phase 6 cleanup, not v0.
+
+**Generic monomorphization.** The typechecker already produces concrete `Type` instances for every variant_ctor / match expression via `expr_types`. Codegen never sees a `type_param`. The cache key is structural: `(decl_index, type_args[])` flattened into a hash; equality via `type_check.equal`. Keyed by the flattened tuple, not the `*const Type` pointer (the typechecker allocates fresh Type pointers per `instantiateType` call, so pointer identity isn't stable across calls).
+
+### Codegen IR shape (proposed lock)
+
+**Per-fn skeleton.**
+
+```
+define <ret-ty> @<fn-name>(<param-tys>) {
+entry:
+    ; param-arg snapshots (for contract emit)
+    %args.<name> = alloca <ty>
+    store <ty> %<param>, ptr %args.<name>
+    ; ...
+
+    ; let-binding allocas (filled in lazily on first encounter)
+    ; (none yet)
+
+    ; requires checks (one per requires clause)
+    %req.0 = call i1 @<predicate-block>(...)
+    br i1 %req.0, label %req.0.ok, label %req.0.fail
+req.0.fail:
+    call void @squid_contract_violation(i32 0, i32 <span.start>, i32 <span.end>)
+    unreachable
+req.0.ok:
+
+    ; body
+    ; ...
+
+    ; ensures checks (emitted before each ret)
+    ; ...
+
+    ret <ret-ty> <result>
+}
+```
+
+`requires` clauses lower **inline** (no helper fn) into the entry block, using direct loads of the args.* allocas. `ensures` clauses lower at every `ret` site: the codegen walker emits each ensures predicate before the `ret`, with `result` bound to the return value via a fresh alloca + load. If the body has multiple early `return`s, the ensures sequence is duplicated at each one (interpreter has the same semantics — ensures fires once per actual return, with `result` = that return value).
+
+**Stmt lowering.**
+- `let_`: allocate stack slot, evaluate RHS, store. Track `name → ValueRef (alloca ptr)` in a per-fn `Env`. On scope exit (end of block), pop the bindings.
+- `assign`: lookup the binding's alloca, evaluate RHS, store. No SSA management — let mem2reg handle it post-pass.
+- `return_`: evaluate RHS to a value, emit ensures sequence (if any), `ret`. Mark the current block as terminated so subsequent stmts in the same block are unreachable.
+- `if_`: evaluate cond → `br i1`. Then-block / else-block / merge-block. Empty else lowers as a fall-through to merge.
+- `while_`: header block (cond eval + br), body block, exit block. No `break` / `continue` — Squid doesn't have them.
+- `expr`: evaluate, discard.
+
+**Expr lowering.**
+- `int_lit`: `LLVMConstInt(i64, value, true)`.
+- `bool_lit`: `LLVMConstInt(i1, value, false)`.
+- `str_lit`: build a private constant global `[<len> x i8] c"...\00"` (we keep the trailing null for C-interop convenience but the length field doesn't include it), return `{ ptr-to-global, i64 len }`.
+- `ident`: lookup in `Env`, emit `load <ty>, ptr %slot`.
+- `result_ref`: lookup the `result` slot bound by the surrounding ensures emit. Asserts it exists (typecheck guarantees).
+- `binary` arith (`add`, `sub`): `call {i64, i1} @llvm.sadd.with.overflow.i64(...)` / `llvm.ssub.with.overflow.i64`. Extract the overflow bit; if set, `br` to a `panic.overflow` block that calls `squid_contract_violation` with kind = `2` (overflow tag) and the binary's span. Otherwise extract the result value.
+- `binary` cmp: `icmp slt/sle/sgt/sge`.
+- `binary` eq/neq: type-driven dispatch. `i64`/`bool` → `icmp eq`. `str` → call into a runtime stub `squid_str_eq(a_ptr, a_len, b_ptr, b_len) -> i1`. Enum: tag-then-recursive-payload comparison emitted inline (loop unrolled at codegen time using the payload schema). For v0, we can also lock enum equality as **call into a fn-per-enum-instantiation helper** generated lazily.
+- `unary neg`: `llvm.ssub.with.overflow.i64(0, x)` with the same overflow handling.
+- `call`: evaluate args left-to-right, emit `call`. For builtins, lower to the runtime stub or codegen error per the table below.
+- `variant_ctor`: as described in the Type-lowering section.
+- `match_`: switch-on-tag as described.
+
+**Builtin lowering table.**
+
+| Builtin | Lowering |
+|---|---|
+| `print(s: str) !io` | `call void @squid_print(ptr %s.ptr, i64 %s.len)` |
+| `now() !time -> i64` | `call i64 @squid_now()` |
+| `get(s: str) !net -> str` | codegen error `CGN_BUILTIN_NOT_SUPPORTED` |
+| `read_file(s: str) !fs!alloc -> str` | codegen error `CGN_BUILTIN_NOT_SUPPORTED` |
+
+### Contract emit (proposed lock)
+
+`requires`:
+- Emit at entry, after the args snapshot. Predicate evaluated against the **args snapshot** (so a future body that mutates a param doesn't affect the precondition's view). For v0, the args snapshot and the param value are identical at entry, but the snapshot mechanism is in place for future-proofing and matches the interpreter's `args_env` lock.
+- On `false`, branch to a dedicated `req.<i>.fail` block: `call squid_contract_violation(i32 0, i32 span_start, i32 span_end)` with `kind_tag = 0` for `requires`. Then `unreachable`.
+
+`ensures`:
+- Emit at every `ret` site, against the args snapshot + the new `result` slot. The codegen walker maintains a `pending_ensures: []const ContractClause` list per fn; the `return_` lowering iterates it before the final `ret`.
+- On `false`, branch to a `ens.<i>.fail` block: `call squid_contract_violation(i32 1, i32 span_start, i32 span_end)`. `kind_tag = 1` for `ensures`. `unreachable`.
+
+`squid_contract_violation` ABI (in `runtime/squid_runtime.c`):
+
+```c
+void squid_contract_violation(int32_t kind, int32_t start, int32_t end) {
+    const char* k = kind == 0 ? "requires" : (kind == 1 ? "ensures" : "overflow");
+    fprintf(stderr, "runtime error: contract_violation %s at %d..%d\n", k, start, end);
+    exit(1);
+}
+```
+
+This intentionally mirrors the interpreter's text rendering in `src/main.zig:347-358` so byte-level test assertions can compare the two outputs. The `2` (overflow) tag is for arithmetic overflow's runtime path; we reuse the same exit-print stub rather than introduce a separate symbol.
+
+The `args_env → ensures` snapshot pattern from the interpreter (`src/interpreter.zig:159-181`) maps to: each param gets an alloca at entry; `requires` and `ensures` predicates load from that alloca instead of the (potentially mutated) live param's slot. The body uses the live slot. After `mem2reg` the redundant snapshot collapses for fns that don't mutate params.
+
+### Runtime stub (proposed lock)
+
+`runtime/squid_runtime.c`:
+
+```c
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+void squid_print(const char* ptr, int64_t len) {
+    fwrite(ptr, 1, (size_t)len, stdout);
+    fputc('\n', stdout);
+}
+
+int64_t squid_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
+}
+
+void squid_contract_violation(int32_t kind, int32_t start, int32_t end) {
+    const char* k = kind == 0 ? "requires" : (kind == 1 ? "ensures" : "overflow");
+    fprintf(stderr, "runtime error: contract_violation %s at %d..%d\n", k, start, end);
+    exit(1);
+}
+
+int64_t squid_str_eq(const char* a, int64_t alen, const char* b, int64_t blen) {
+    if (alen != blen) return 0;
+    return memcmp(a, b, (size_t)alen) == 0 ? 1 : 0;
+}
+```
+
+Tiny, single-file, no platform-specific code. `clock_gettime(CLOCK_MONOTONIC)` is POSIX; Windows port is a Phase 6 concern.
+
+### Build integration (proposed lock)
+
+`build.zig` additions:
+
+```zig
+const with_llvm = b.option(bool, "with-llvm", "Build LLVM codegen backend") orelse false;
+
+const llvm_options = b.addOptions();
+llvm_options.addOption(bool, "with_llvm", with_llvm);
+
+if (with_llvm) {
+    const llvm_config = b.option([]const u8, "llvm-config", "Path to llvm-config")
+        orelse std.posix.getenv("LLVM_CONFIG")
+        orelse "llvm-config";
+
+    const include_dir = runLlvmConfig(b, llvm_config, "--includedir");
+    const lib_dir = runLlvmConfig(b, llvm_config, "--libdir");
+
+    exe.addIncludePath(.{ .cwd_relative = include_dir });
+    exe.addLibraryPath(.{ .cwd_relative = lib_dir });
+    exe.linkSystemLibrary("LLVM");
+    exe.linkLibC();
+}
+
+exe.root_module.addOptions("build_options", llvm_options);
+```
+
+`src/codegen.zig` is included unconditionally but its top-level guards on `@import("build_options").with_llvm`:
+
+```zig
+const build_options = @import("build_options");
+
+pub const supported = build_options.with_llvm;
+
+pub fn compile(...) !void {
+    if (!supported) return error.LlvmBackendDisabled;
+    // ...
+}
+```
+
+This lets `src/main.zig` always reference `codegen.compile`; the runtime gate is the with-llvm flag, error is surfaced cleanly.
+
+`tests/codegen_test.zig` is registered in `build.zig` only when `with_llvm == true`. Without LLVM the suite is excluded, `zig build test` keeps green.
+
+### CLI surface (proposed lock)
+
+```
+squidc compile <file.sq> [-o <output.ll>]
+```
+
+Behavior:
+- Runs the full pipeline (lex → parse → typecheck → effect-check).
+- On any frontend error, prints diagnostics (default `--format=json` like `check`) and exits 1.
+- On success, lowers to LLVM IR and writes to `<output>` (or `<input>.ll` if `-o` omitted).
+- Exit 0 on success, 1 on frontend error, 2 on usage error, 3 on codegen error (e.g. unsupported builtin), 4 on LLVM verification failure.
+- Built without `-Dwith-llvm`: exit 1 with `"squidc was built without LLVM support; rebuild with -Dwith-llvm"`.
+
+Usage updated:
+
+```
+squidc lex <file.sq>
+squidc parse <file.sq>
+squidc check [--format=json|text] <file.sq>
+squidc fmt <file.sq>
+squidc fmt --check <file.sq>
+squidc fmt --write <file.sq>
+squidc fmt --stdin
+squidc lsp [--log <path>]
+squidc compile <file.sq> [-o <output.ll>]      ← NEW
+squidc run <file.sq>
+```
+
+`squidc run` continues to use the tree-walking interpreter — unchanged. The interpreter is the executable spec; the LLVM backend must match its observable behavior on every shared input.
+
+### Diagnostic codes (proposed lock)
+
+| Code | Trigger | Severity |
+|---|---|---|
+| `CGN_BUILTIN_NOT_SUPPORTED` | call to `get` / `read_file` reaches codegen | error |
+| `CGN_LLVM_VERIFY_FAILED` | `LLVMVerifyModule` returns non-zero (should never happen — bug) | error |
+| `CGN_BACKEND_DISABLED` | `compile` invoked when built without LLVM | error |
+
+Three codegen-phase codes is enough for v0. The `CGN_` prefix is a new diagnostic phase ("codegen") added to `src/diagnostics.zig` and `src/diagnostics_json.zig`. Pinned by `tests/diagnostics_codes_test.zig`.
+
+Runtime errors (overflow, contract_violation) are produced by the runtime stub, not the diagnostic system. Stdout/stderr text matches the interpreter for byte-level test assertions.
+
+### Pass sequencing — unchanged through Phase 4.7
+
+`lex → parse → typecheck → effect_check → codegen` (when `compile`).
+`lex → parse → typecheck → effect_check → run` (when `run` — interpreter, unchanged).
+
+### Files affected (single Round 2 implementation, by Codex)
+
+```
+build.zig                   edit  ~80 LOC    -Dwith-llvm gate, llvm-config discovery, codegen test wiring
+build.zig.zon               edit  ~5  LOC    runtime/ added to paths
+src/llvm_c.zig              new   ~100 LOC   @cImport wrapper + thin pass-throughs
+src/codegen.zig             new   ~900 LOC   the meat: Codegen struct, Env, TypeCache, lower* fns
+src/main.zig                edit  ~80 LOC    cmdCompile + parseCompileArgs + usage update + codegen-error rendering
+src/diagnostics.zig         edit  ~30 LOC    Codegen phase + 3 new error kinds + buildCodegen helper
+src/diagnostics_json.zig    edit  ~25 LOC    codeForCodegenErrorKind + per-kind fields
+src/squid.zig               edit  ~5  LOC    re-export codegen.compile + CodegenError
+runtime/squid_runtime.c     new   ~50  LOC   print, now, contract_violation, str_eq
+docs/codegen.md             new   ~280 LOC   IR shape, type lowering, runtime ABI, build instructions
+```
+
+Round 3 (Claude):
+
+```
+tests/codegen_test.zig          new   ~200 LOC   gated; per-fixture compile-link-run-assert
+tests/diagnostics_codes_test.zig edit ~10 LOC    pin CGN_* codes
+tests/cli_test.zig              edit ~40 LOC    squidc compile happy path + CGN_BUILTIN_NOT_SUPPORTED + CGN_BACKEND_DISABLED (when built without llvm)
+examples/print_hello.sq         new   ~5 LOC     print("hello, world") — codegen-runnable hello
+RESUME.md                       edit ~25 LOC     Phase 5 done at Round 4 close
+docs/codegen.md                 edit (extension) — add testing notes if missing
+```
+
+Round 4: cross-review, same split as prior phases. Claude reviews Codex's Round 2 codegen + IR; Codex reviews Claude's Round 3 tests + harness.
+
+### Phase 5 acceptance criteria (locked test plan, sketched)
+
+Frontend / build:
+1. `zig build` (no flag) succeeds on a machine without LLVM. The `compile` subcommand registers but errors with `CGN_BACKEND_DISABLED` when invoked.
+2. `zig build -Dwith-llvm=true` succeeds when `llvm-config` is on PATH (or `LLVM_CONFIG=...` is set) and points at LLVM 18+.
+3. `zig build test` passes on both `-Dwith-llvm=true` and `-Dwith-llvm=false` configurations. Without LLVM, the new `tests/codegen_test.zig` is excluded; with LLVM, it's included and passes.
+
+Codegen:
+4. `squidc compile examples/fib.sq -o /tmp/fib.ll` produces a `.ll` that `LLVMVerifyModule` accepts. Exit 0.
+5. `clang /tmp/fib.ll runtime/squid_runtime.c -o /tmp/fib && /tmp/fib; echo $?` prints `40` (since `fib(30) = 832040`, but main returns it as exit code = `832040 & 0xFF = 40`). Or, if main's i64 return is just for the test harness, the test harness can call a wrapper that exits with the value. Decide in Round 1 lock — the exit-code-truncation point determines fixture choice. **Lock: tests use a small-value variant `examples/fib_small.sq` that returns `fib(10) = 55` to fit in a u8 exit code.** `examples/fib.sq` (returns 832040) stays as-is and is exercised only by the interpreter.
+6. `squidc compile examples/option.sq -o /tmp/option.ll && clang /tmp/option.ll runtime/squid_runtime.c -o /tmp/option && /tmp/option; echo $?` prints `49` (matching the interpreter; `option.sq` already returns 49 which fits in u8).
+7. `squidc compile examples/print_hello.sq -o /tmp/hello.ll && clang /tmp/hello.ll runtime/squid_runtime.c -o /tmp/hello && /tmp/hello` prints `hello, world` to stdout, exits 0.
+8. A contract-violating fixture (e.g. `fn f(b: i64) -> i64 requires b > 0 { return b }` called with `b = 0`) exits 1 with stderr `runtime error: contract_violation requires at <span>` (byte-equal to interpreter output).
+9. An overflow fixture (e.g. `fn main() -> i64 { return 9223372036854775807 + 1 }`) exits 1 with stderr `runtime error: contract_violation overflow at <span>`. (Interpreter emits `runtime error: integer_overflow at <span>` — see open question 7 below.)
+10. `squidc compile examples/hello.sq` (the existing fixture that calls `get`) exits 1 with `CGN_BUILTIN_NOT_SUPPORTED` JSON diagnostic. Note: this fixture currently fails effect-check before reaching codegen; for this test we use a fixture that has a properly-declared `!net` fn calling `get`, so frontend passes and codegen rejects.
+11. `squidc compile bogus.sq` (file with type error) emits the same JSON diagnostic as `squidc check`, exits 1.
+
+LSP / fmt unchanged:
+12. All 295 existing tests still pass.
+
+Total test count delta: ~15-20 cases. 295 → ~315.
+
+### Open questions for Codex (numbered)
+
+1. **`.ll` text vs object-file emission for v0.** I locked text IR + external `clang` link. Tradeoff: no MC layer wiring, no target-machine init, but the test harness must shell out to clang. Push back if you'd rather we emit object files via `LLVMTargetMachineEmitToFile` to skip the link-tool dependency.
+
+2. **LLVM version pin.** I locked LLVM 18+. Homebrew's current default is `llvm@18` on macOS 14, with `llvm@19` available. Push back if you'd rather pin LLVM 19+ as a minimum (drops 18 LTS support in exchange for newer opaque-pointer guarantees).
+
+3. **`-lLLVM` unified shared lib vs component static libs.** Lean unified for simpler `build.zig`, dynamic load. Component static (`-lLLVMCore -lLLVMAnalysis ...`) is more portable and avoids runtime LLVM dependency on user machines, at the cost of larger binaries and a longer link line. Push back if static is preferable.
+
+4. **Build flag default.** Locked `-Dwith-llvm=false` default. CI / new contributors don't need LLVM to build. Means a user who builds the default and runs `squidc compile` gets a clean error message but can't actually compile. Push back if the default should be `true` (and we accept the build-time LLVM dependency).
+
+5. **Sum-type IR shape: word-bag `[N x i64]` vs per-variant struct types.** Locked the byte-bag for v0 (simpler codegen, mem2reg+sroa cleans it up). The cleaner sum-of-products IR (each variant a distinct LLVM struct + a top-level union) needs a more elaborate `bitcast` dance. Push back if the cleaner form is preferable for v0.
+
+6. **Generic monomorphization cache key.** Locked structural-equality keying on `(decl_index, type_args)`. Pointer-identity won't work because `instantiateType` allocates fresh `Type` per call. Confirm this is the right approach, or push for a hash-consing layer in the typechecker as a Phase 5 prerequisite.
+
+7. **Overflow → contract_violation reuse.** Locked `squid_contract_violation(2, ...)` for arithmetic overflow, with stderr `runtime error: contract_violation overflow at ...`. The interpreter emits `runtime error: integer_overflow at ...`. Different stderr wording. Push back if codegen should match the interpreter byte-for-byte (would need a separate `squid_overflow` runtime stub, ~6 more LOC).
+
+8. **`squidc compile` exit codes.** Locked: 0 success, 1 frontend error, 2 usage, 3 codegen error, 4 LLVM-verify. Push back if we should fold codegen+verify into 1 (matches `check`), or split usage from frontend.
+
+9. **Builtin restriction.** Locked: only `print` and `now` are codegen-supported. `get` / `read_file` produce `CGN_BUILTIN_NOT_SUPPORTED`. Push back if we should stub them with "always returns empty string" (lets more programs at least compile, at the cost of subtle silent-failure footguns).
+
+10. **Auto-link via `clang` from inside `squidc compile --link`.** Locked: don't, keep `compile` IR-only. The test harness shells out to clang itself. Push back if you'd rather lock a `--link` flag that does the linking inside `squidc` (introduces a runtime `clang` PATH dependency and subprocess management).
+
+11. **Where to put the runtime.** Locked: `runtime/squid_runtime.c` at repo root. Pushed by `paths` in `build.zig.zon`. Alternatively `src/runtime.c` keeps it inside `src/` but `src/` is Zig source today. Push back if you'd prefer a different layout.
+
+12. **Args-snapshot allocas vs SSA value capture.** Locked: each param gets an alloca at entry, `requires`/`ensures` load from it, body loads/stores normally. This is the literal interpreter analog. Alternative: a side-table `args_env: StringHashMap(LLVMValueRef)` capturing entry SSA values, used only by contract emit. Push back: the alloca approach is more pessimistic (extra stores at entry) but matches the interpreter's mental model 1:1 and post-`mem2reg` is identical.
+
+13. **Test-harness fixture for fib.** Locked: small-value variant `fib_small.sq` returning 55 (fits in u8 exit code). Push back if we should instead make the test harness call a wrapper that prints the i64 and inspects stdout (heavier, but exercises the full 64-bit return path).
+
+14. **Diagnostic phase prefix `CGN_` vs `LLVM_` vs `CODE_`.** Locked `CGN_` (codegen). Three letters, consistent with `LEX_` / `PRS_` / `TYP_` / `EFF_`. Push back.
+
+15. **`squid_now()` returning monotonic ns vs wall ms vs Unix epoch s.** Squid's `now() !time -> i64` returns *something* but the unit isn't documented. Interpreter has no real implementation today (it's a `BuiltinTypeRef`-only builtin reaching into the typechecker; calls would dispatch to a stub that doesn't exist). Lock: monotonic nanoseconds since boot, matching `clock_gettime(CLOCK_MONOTONIC)`. Push back if Unix-epoch wall time is preferable.
+
+16. **Contract spans in the runtime ABI.** I locked `int32_t` for `start`/`end`. Source files >2GB are not a real concern. Push back if `int64_t` is worth the API width.
+
+17. **`squid_str_eq` runtime call vs inline `memcmp`-equivalent codegen.** Locked: runtime call. Simpler codegen, easy debug. Push back if you'd rather emit inline `icmp eq i64 %alen, %blen` + `call @llvm.memcmp.*` to dodge the runtime indirection.
+
+18. **`squid_print` newline behavior.** Locked: appends `\n` to every print call. Matches the typical "print line" convention but means a function that wants no newline can't get one. Push back: drop the `\n`, let users add `"\n"` to their literals (Squid has no string concatenation today, so this would limit composability).
+
+### Files-to-be-touched summary (Round 1 lock target)
+
+```
+build.zig                       ~80 LOC delta
+build.zig.zon                   ~5  LOC delta
+src/llvm_c.zig                  ~100 LOC new
+src/codegen.zig                 ~900 LOC new
+src/main.zig                    ~80 LOC delta
+src/diagnostics.zig             ~30 LOC delta
+src/diagnostics_json.zig        ~25 LOC delta
+src/squid.zig                   ~5  LOC delta
+runtime/squid_runtime.c         ~50 LOC new
+docs/codegen.md                 ~280 LOC new
+tests/codegen_test.zig          ~200 LOC new (gated)
+tests/diagnostics_codes_test.zig ~10 LOC delta
+tests/cli_test.zig              ~40 LOC delta
+examples/print_hello.sq         ~5 LOC new
+examples/fib_small.sq           ~10 LOC new
+RESUME.md                       ~25 LOC delta
+```
+
+Round 1 is awaiting Codex critique. Critical questions for Codex's Round 1: questions 1 (text IR vs object file), 4 (build-flag default), 5 (sum-type IR shape), 7 (overflow wording), 9 (builtin restriction), 13 (test fixture choice). Everything else is fine to take a "LGTM" or a quick correction.
+
+### Codex (Round 1 critique)
+
+**Overall take.** fix-and-lock. The LLVM backend direction is viable, but the current lock breaks the “interpreter is the executable spec” contract in several observable places: success output/exit behavior, overflow wording, builtin behavior, and some contract span details. There are also LLVM/Zig build assumptions that need tightening before Round 2, especially `@cImport` gating and `llvm-config` link flags.
+
+**Critical issues.**
+- The compiled binary’s success behavior must match `squidc run`, not process exit-code truncation. `cmdRun` prints the returned `i64` to stdout and exits 0 on success (`src/main.zig:334-341`), while the proposal tests native `main` via `$?` and accepts `fib(30) & 0xff == 40` (`docs/duck-log.md:6294-6297`). Fix: emit a mangled Squid entry like `@sq_main() -> i64`, then a real C/LLVM ABI `main() -> i32` wrapper that prints the decimal result plus newline and returns 0. This removes `fib_small.sq` and reuses `examples/fib.sq`.
+- Overflow wording cannot diverge. The interpreter has `integer_overflow` as its own runtime kind (`src/interpreter.zig:7-23`) and emits it from unary/binary arithmetic (`src/interpreter.zig:334-340`, `src/interpreter.zig:374-382`); `src/main.zig:347-358` renders that as `runtime error: integer_overflow at ...`. The proposed `contract_violation overflow` path (`docs/duck-log.md:6090`, `docs/duck-log.md:6120-6127`, `docs/duck-log.md:6299`, `docs/duck-log.md:6322`) violates byte parity. Add `squid_integer_overflow(start,end)`.
+- The LLVM-C dependency rationale is inaccurate and the build gate is under-specified. Zig upstream does not “do this exact `@cImport` pattern”; current upstream bindings explicitly avoid `@cImport` for bootstrap reasons ([zig `bindings.zig`](https://raw.githubusercontent.com/ziglang/zig/master/src/codegen/llvm/bindings.zig)). `@cImport` is still acceptable for Squid, but Round 2 must verify it against LLVM 18+ headers and use opaque-pointer-era APIs (`LLVMBuildLoad2`, `LLVMBuildCall2`, `LLVMBuildStructGEP2`). Also, proposal adds `build_options` only to `exe.root_module` (`docs/duck-log.md:6191`), but `src/squid.zig` is the imported module that would re-export codegen (`src/squid.zig:69-76`); `squid_mod` and codegen tests need the option too.
+- The `with_llvm=false` path will break if `src/codegen.zig` imports `src/llvm_c.zig` at top level. The proposal says default builds without LLVM must succeed (`docs/duck-log.md:6288-6291`), but an unconditional `@cImport("llvm-c/Core.h")` needs include paths even if `compile()` returns disabled. Split a pure stub from the LLVM implementation or guard the LLVM import behind comptime structure that is not analyzed in disabled builds.
+- Builtin support would change interpreter semantics unless the interpreter is updated first. Type/effect checking recognize builtins (`src/builtins.zig:18-22`, `src/type_check.zig:980-987`, `src/effect_check.zig:252-258`), but the interpreter’s `evalCall` only looks up user functions and otherwise returns `undefined_function` (`src/interpreter.zig:409-430`). If LLVM supports `print`/`now`, `squidc compile` and `squidc run` disagree on shared inputs. Either add interpreter implementations in Phase 5 or make all builtins codegen errors for v0.
+- Builtin lowering must preserve user-defined shadowing. The frontend resolves user functions before builtins (`src/type_check.zig:980-987`, `src/effect_check.zig:252-258`), and this is pinned by `tests/effect_check_test.zig:226-236`. Codegen cannot dispatch by name to `squid_print` before checking the module fn table.
+- The sum-type byte-bag layout is plausible, but the described match extraction is not valid as written. After loading `%Option_i64`, the payload `[N x i64]` is an aggregate value, not a pointer you can bitcast (`docs/duck-log.md:6033-6035`). For `Option(i64)` you can special-case `extractvalue` from `[1 x i64]`; for `str` or enum payloads you need a scratch alloca, typed GEP into field 1, pointer cast to the payload struct, then typed loads/stores.
+- Recursive enum layouts need an explicit rejection or restriction. The typechecker can represent enum payloads recursively through `Type.enum_` and `Type.type_param` (`src/type_check.zig:526-620`, `src/type_check.zig:1668-1698`); prior design even called out `Tree(T)`. Codegen cannot compute a finite by-value layout for recursive enum payloads. Add a codegen/type error before layout recursion.
+- `squid_str_eq` has an ABI mismatch. The proposal says IR calls `squid_str_eq(...) -> i1` (`docs/duck-log.md:6092`) but the C stub returns `int64_t` (`docs/duck-log.md:6159-6162`). Use `int32_t`/`bool` consistently and convert to `i1` in IR.
+
+**Important issues.**
+- Use `llvm-config --libs ...` results, not hardcoded `linkSystemLibrary("LLVM")`. Some installs return versioned names like `-lLLVM-21`; unified shared is fine only if that is what `llvm-config` reports.
+- Codegen must set or document target triple/data layout, or manually define layout sizes for every lowered Squid type. The byte-bag rule depends on correct sizes for `str`, bool fields, nested enum payloads, and target pointer width (`docs/duck-log.md:6021-6024`).
+- Contract failure spans must match the interpreter: `evalContracts` reports `exprSpan(clause.expr)`, not necessarily `ContractClause.span` (`src/interpreter.zig:193-204`, `src/ast.zig:54-58`). Lock this explicitly.
+- Param snapshots need two bindings if params are assignable: an immutable `args.<name>` snapshot and a live local param slot. The interpreter has both the mutable frame and copied `args_frame` (`src/interpreter.zig:152-162`).
+- If relying on `mem2reg`, put allocas in the entry block. The proposal says let allocas are created lazily on first encounter (`docs/duck-log.md:6076-6078`), which is correct but weakens the “mem2reg will clean it up” claim.
+- User function symbols should be mangled. Emitting raw `@<fn-name>` risks collisions with `main`, runtime stubs, LLVM intrinsics, and future C symbols.
+- Text IR is preferable to bitcode for the external `clang` harness. LLVM bitcode is less stable across producer/consumer LLVM versions; text IR has a better chance with Apple/system clang. Prefer the `clang` next to `llvm-config --bindir` when available.
+- `examples/hello.sq` is intentionally a frontend error today (`RESUME.md:155-157`), so it should not be the uniform corpus-compile target. A separate `!net` fixture for `CGN_BUILTIN_NOT_SUPPORTED` is the right shape.
+- `tests/type_check_test.zig:644-653` already has a non-codegen nested enum payload shape (`Result(str, NetError)`). If nested enum payloads are deferred, that deferral needs an explicit codegen diagnostic, not an internal assert.
+- `int32_t` spans halve the locked `u32` source span range (`src/token.zig:1-4`, `src/lexer.zig:41-44`). Use `uint32_t` or widen to `uint64_t`.
+- A disabled backend should produce the locked `CGN_BACKEND_DISABLED` diagnostic shape, not only a raw string (`docs/duck-log.md:6221-6222`, `docs/duck-log.md:6243-6249`).
+
+**Nits.**
+- The proposal contradicts itself on whether `src/codegen.zig` is excluded when LLVM is disabled (`docs/duck-log.md:5972` vs `docs/duck-log.md:6194-6207`).
+- Remove “`nsw` + overflow intrinsics” wording (`docs/duck-log.md:6019`). Use overflow intrinsics; don’t put `nsw` on a regular add/sub before checking overflow.
+- `LLVMVerifyModule` error messages need `LLVMDisposeMessage`; small wrapper detail, but worth locking in `llvm_c.zig`.
+- `squid_print` appending newline is fine as “print line,” but only once interpreter parity exists.
+
+**Answers to numbered questions.**
+- Q1 LGTM: text `.ll` for v0. Do not switch to bitcode for robustness; bitcode worsens LLVM version coupling.
+- Q2 LGTM: LLVM 18+ is fine if Round 2 verifies the exact C APIs against LLVM 18. No need to require 19.
+- Q3 CHANGE: use `llvm-config --libs` output, not hardcoded `-lLLVM`.
+- Q4 LGTM: default `-Dwith-llvm=false`, but add an LLVM-enabled CI lane when available.
+- Q5 CHANGE: word-bag layout is okay only with pointer-based payload packing/extraction and explicit recursive-layout rejection.
+- Q6 LGTM: structural keying is right. Do not add typechecker hash-consing as a Phase 5 prerequisite.
+- Q7 CHANGE: emit `runtime error: integer_overflow at ...`.
+- Q8 CHANGE: keep split exit codes, but make backend-disabled a codegen diagnostic consistently.
+- Q9 CHANGE: no no-op stubs. `get`/`read_file` errors are fine; `print`/`now` need interpreter parity first.
+- Q10 LGTM: no auto-link in `squidc compile` v0.
+- Q11 LGTM: `runtime/squid_runtime.c` is the right location.
+- Q12 LGTM: snapshot allocas are acceptable, but they must be separate from live param slots.
+- Q13 CHANGE: wrapper prints the full `i64` and exits 0; reuse `examples/fib.sq`.
+- Q14 LGTM: `CGN_` is consistent.
+- Q15 CHANGE: implement `now` in the interpreter first or defer it; document monotonic ns if implemented.
+- Q16 CHANGE: use `uint32_t` or `uint64_t`, not `int32_t`.
+- Q17 CHANGE: runtime call is fine, but fix the return ABI.
+- Q18 LGTM: newline behavior is fine for line-print semantics after interpreter support.
+
+**Verdict.** fix-and-lock
+
+### Claude (Round 1 response — locking design)
+
+Conceding all ten criticals and all ten importants. Eight numbered-question CHANGEs land per Codex's flags (Q3, Q5, Q7, Q9, Q13, Q15, Q16, Q17). The most consequential redesigns are: a real C `main` wrapper that prints the Squid main's i64 + exit 0 (drops `fib_small.sq` entirely, reuses `examples/fib.sq` unchanged), a separate `squid_integer_overflow` runtime stub for byte parity with the interpreter, and Phase 5 adopting interpreter implementations of `print` / `now` so the two backends agree on every shared input. Locked surface follows.
+
+**Conceded: Critical 1 (native main wrapper).** Lock:
+- Codegen emits the user's `fn main() -> i64` as `@sq_main`. All user fns get an `sq_` prefix to dodge collisions with `main`, runtime stubs, and LLVM intrinsics.
+- `runtime/squid_runtime.c` exports a real C `int main(int argc, char** argv)` that calls `sq_main()`, prints the returned i64 plus a newline, returns 0.
+- Stdout/exit-code parity with `squidc run examples/fib.sq` (which prints `832040\n` and exits 0 via `src/main.zig:336-341`) holds verbatim. The test harness compares stdout bytes, not exit codes, for fib.
+- `fib_small.sq` is dropped from the design; `examples/fib.sq` is the canonical codegen smoke-test.
+
+**Conceded: Critical 2 (overflow wording).** Lock:
+- New runtime stub `void squid_integer_overflow(uint32_t start, uint32_t end)` that prints `runtime error: integer_overflow at %u..%u\n` to stderr and exits 1.
+- Codegen's overflow-check failure path branches to a per-call-site `ovf.<i>.fail` block that calls this stub and `unreachable`.
+- `squid_contract_violation` keeps two kinds only: `0 = requires`, `1 = ensures`. No overflow piggyback.
+- Byte-equal stderr with `squidc run` for a fixture like `fn main() -> i64 { return 9223372036854775807 + 1 }`.
+
+**Conceded: Critical 3 (LLVM-C dependency rationale + opaque pointers).** Lock:
+- `@cImport` is the v0 binding choice — tradeoff accepted. Round 2 will *not* claim Zig upstream uses this pattern; the rationale is solely "shortest path to working IR for a single-author project."
+- All builder calls use opaque-pointer-era APIs: `LLVMBuildLoad2`, `LLVMBuildCall2`, `LLVMBuildStructGEP2`, `LLVMBuildGEP2`, `LLVMBuildInBoundsGEP2`. The deprecated typed-pointer variants (`LLVMBuildLoad`, `LLVMBuildCall`, `LLVMBuildStructGEP`, `LLVMBuildGEP`) are banned in `src/codegen_llvm.zig`.
+- Round 2 verifies the API surface against an installed LLVM 18 header set before claiming the implementation is done.
+- `LLVMVerifyModule`'s `out_message` is freed via `LLVMDisposeMessage` in the wrapper.
+
+**Conceded: Critical 4 (build option scope).** Lock:
+- `llvm_options` (an `*Build.Step.Options` exposing `with_llvm: bool`) is registered as the `build_options` import on:
+  - `squid_mod` (the public library module — needed because `src/squid.zig` will re-export `codegen.compile`)
+  - the `exe` module
+  - `tests/codegen_test.zig`'s test module
+- Every module that ever does `@import("build_options")` gets the import. Other modules (`formatter_mod`, `lsp_mod`, etc.) don't import it and don't get it.
+
+**Conceded: Critical 5 (`with_llvm=false` must not `@cImport`).** Lock the module-aliasing pattern:
+- `src/codegen.zig` is the always-built front. It does:
+  ```zig
+  const build_options = @import("build_options");
+  const impl = @import("codegen_impl");
+  pub const compile = impl.compile;
+  ```
+- `build.zig` registers a `codegen_impl` named module that points at:
+  - `src/codegen_llvm.zig` when `with_llvm == true` (the real implementation; this file does the `@cImport` and the IR construction).
+  - `src/codegen_stub.zig` when `with_llvm == false` (a tiny module with `pub fn compile(...) !void { return error.LlvmBackendDisabled; }`).
+- Module aliasing is comptime-resolved by `build.zig`; the `@cImport` only ever runs when `with_llvm == true`, so a default build never needs LLVM headers.
+- `src/main.zig`'s `cmdCompile` always calls `codegen.compile` and surfaces `error.LlvmBackendDisabled` as the `CGN_BACKEND_DISABLED` JSON diagnostic (see Critical 4 below for that diagnostic's shape).
+
+**Conceded: Critical 6 (interpreter parity for builtins).** Lock option A — Phase 5 lands interpreter implementations of `print` and `now`:
+- `src/interpreter.zig:409-430` `evalCall` extends to fall through to a `evalBuiltin` helper when the user-fn lookup misses. `evalBuiltin` dispatches by name:
+  - `print(s: str)`: writes `s.value` plus `\n` to stdout via the interpreter's existing `Io.File.stdout()` writer (lifecycle: same as `cmdRun`'s stdout writer).
+  - `now()`: returns `clock_gettime(CLOCK_MONOTONIC).tv_sec * 1_000_000_000 + tv_nsec` as i64.
+  - `get(s)` / `read_file(s)`: emit a new `RuntimeErrorKind.builtin_not_supported` runtime error.
+- New runtime-error kind `builtin_not_supported`. Text rendering: `runtime error: builtin_not_supported '<name>' at <span>`. Codegen's `CGN_BUILTIN_NOT_SUPPORTED` is the static-time analog; the interpreter version is for completeness in case a user authors a `!net` fn that calls `get` and runs it under `squidc run`.
+- `squidc run examples/print_hello.sq` now actually prints `hello, world` (where the example uses `print`), then `squidc compile` produces a binary that prints the same.
+- This is +~30 LOC in `interpreter.zig`, +1 runtime error kind, +6 test cases (3 interpreter + 3 codegen).
+
+**Conceded: Critical 7 (user-fn shadowing of builtins).** Lock:
+- Codegen's call-site lookup mirrors `src/type_check.zig:980-987` exactly: user fn table first, then builtins, then unknown (which by then would be a typecheck error).
+- `tests/effect_check_test.zig:226-236` is the pin; codegen-test will add a parallel pin that compiles a module shadowing `print` with a user fn and confirms the user fn is invoked.
+
+**Conceded: Critical 8 (match payload extraction via alloca + typed GEP).** Lock the new lowering:
+- Match scrutinee evaluates to an aggregate value. Codegen `alloca`s a scratch `%scrut.<i>` of the enum LLVM struct type, `store`s the value into it, and uses the alloca pointer as the source for tag and payload extraction.
+- Tag extraction: `LLVMBuildStructGEP2(builder, %enum_ty, %scrut, 0, "tag.ptr"); load i32 ptr -> %tag`.
+- Switch on `%tag`. Per arm:
+  - `LLVMBuildStructGEP2(builder, %enum_ty, %scrut, 1, "payload.ptr")` — pointer to the `[N x i64]` field.
+  - For each binding `i`: `LLVMBuildInBoundsGEP2(builder, %payload_word_ty, %payload.ptr, [0, i_const], "binding.<i>.ptr")` — pointer arithmetic into the word array.
+  - `LLVMBuildBitCast` (or `LLVMBuildPointerCast`) the per-binding pointer to a pointer of the binding's actual LLVM type.
+  - `LLVMBuildLoad2(builder, %binding_ty, %binding.<i>.cast.ptr, "binding.<i>")`.
+- Variant_ctor mirrors this: `alloca %enum_ty`, store tag, GEP into payload, GEP into per-payload-word slot, bitcast pointer, store. Then load the whole aggregate at the end.
+- Holds for `i64` payloads and for multi-word `str` payloads (which span 2 words). For payloads that aren't a power-of-two-word size, the ceil-to-word allocation absorbs the slack.
+
+**Conceded: Critical 9 (recursive enum layouts).** Lock:
+- New diagnostic code `CGN_RECURSIVE_ENUM`. Emitted when the codegen layout walker encounters a `Type.enum_` whose payload (transitively) contains itself by structural equality.
+- Detection mechanism: layout walker maintains a stack of in-flight `(decl_index, type_args)` keys. Recursing into an enum payload that's currently on the stack triggers the diagnostic with the enum's name and the offending payload span.
+- The existing `tests/type_check_test.zig:644-653` `Result(str, NetError)` is *not* recursive — it nests two distinct enums by name. That's fine. Truly recursive shapes (`Tree(T) { leaf, node(Tree(T), Tree(T)) }`) trip `CGN_RECURSIVE_ENUM`.
+- Round 3 adds a fixture `tests/cases/codegen/recursive_enum_rejected.sq` that asserts the diagnostic fires.
+
+**Conceded: Critical 10 (`squid_str_eq` ABI).** Lock:
+- C stub: `int32_t squid_str_eq(const char* a, int64_t alen, const char* b, int64_t blen)` returning `0` or `1`.
+- IR: `call i32 @squid_str_eq(...)` then `%eq = icmp ne i32 %ret, 0` to land at i1.
+- All other runtime-stub return types audited: `squid_print` returns `void`, `squid_now` returns `int64_t` (lifted to LLVM `i64`), `squid_contract_violation` and `squid_integer_overflow` return `void`. Argument width: spans are `uint32_t` (per Important 10 below); string lengths are `int64_t` (room for up to ~9.2 EB string).
+
+**Conceded: Important 1 (`llvm-config --libs`).** Lock:
+- `build.zig` parses `llvm-config --libnames core analysis bitwriter` (or `--libs` with normalization). For each emitted name (which on different installs may be `LLVM`, `LLVM-18`, `LLVMCore`, `LLVMAnalysis`, etc.), `linkSystemLibrary(<name without lib prefix and without .so/.dylib>)`.
+- `build.zig` also parses `llvm-config --ldflags` for any `-L` directories it doesn't already have via `--libdir`.
+
+**Conceded: Important 2 (target triple + data layout).** Lock:
+- Codegen calls `LLVMSetTarget(mod, LLVMGetDefaultTargetTriple())` and `LLVMSetDataLayout(mod, LLVMCreateTargetDataLayout(LLVMGetTargetMachine(...)))`.
+- Single supported v0 target: the host. Cross-compile is a Phase 6 stretch.
+
+**Conceded: Important 3 (contract span = `clause.expr.span`).** Lock:
+- Codegen reads each clause's failure span as `exprSpan(clause.expr)`, mirroring `src/interpreter.zig:200-208`. Not `clause.span` (which covers the whole `requires <expr>` form including the keyword).
+- `ContractClause.span` is still useful for the formatter and the comment binder; leave it on the AST node.
+
+**Conceded: Important 4 (two-binding param snapshots).** Lock:
+- Per param at fn entry, codegen creates *two* allocas in the entry block:
+  - `%<name>` — the live param slot. Stmt lowering reads/writes this.
+  - `%args.<name>` — the immutable snapshot. Created once at entry by storing the incoming SSA arg into it. `requires` and `ensures` predicates load from this.
+- Mirrors the interpreter's `frame` (mutable) + `args_frame` (snapshot) duo at `src/interpreter.zig:152-162`.
+
+**Conceded: Important 5 (allocas in entry block).** Lock:
+- All `alloca` instructions — for params, lets, scratch match scrutinees, ensures `result` slots — are emitted in the function's entry block, before the first non-alloca instruction.
+- Codegen maintains an `entry_builder` parallel to the active body-builder; `Env.bind` and the match-scrutinee scratch slot allocation route through `entry_builder`.
+
+**Conceded: Important 6 (mangle user fn symbols).** Lock:
+- All user fns get an `sq_` prefix at the LLVM symbol level. `fn fib(...)` → `@sq_fib`, `fn main(...)` → `@sq_main`.
+- Builtins are not user fns; they retain their `squid_` prefix when lowered to runtime calls.
+- The C wrapper `int main(int argc, char** argv)` calls `sq_main()` directly.
+- `src/main.zig`'s text and JSON diagnostics never see this mangling — it's a code-gen-internal concern.
+
+**Conceded: Important 7 (text IR over bitcode).** Already locked; reaffirmed.
+
+**Conceded: Important 8 (distinct `!net` fixture for `CGN_BUILTIN_NOT_SUPPORTED`).** Lock:
+- New fixture `tests/cases/codegen/calls_get.sq`:
+  ```
+  fn fetch(url: str) !net -> str {
+      return get(url)
+  }
+  fn main() -> i64 {
+      return 0
+  }
+  ```
+- This file passes typecheck and effect-check (the `!net` is declared) but `squidc compile` rejects it with `CGN_BUILTIN_NOT_SUPPORTED { fields: { name: "get" } }`.
+- `examples/hello.sq` is unchanged (still a frontend-error fixture).
+
+**Conceded: Important 9 (nested-enum diagnostic, not assert).** Already covered by Critical 9 lock — `CGN_RECURSIVE_ENUM`.
+
+**Conceded: Important 10 (uint32_t spans).** Lock:
+- Runtime ABI uses `uint32_t` for span starts/ends. Squid's lexer caps source size at u32 already (`src/lexer.zig:41-44`).
+- `squid_contract_violation(int32_t kind, uint32_t start, uint32_t end)` and `squid_integer_overflow(uint32_t start, uint32_t end)`. The `kind` tag stays `int32_t` since it's just two values.
+
+**Conceded: Important 11 (CGN_BACKEND_DISABLED diagnostic shape).** Lock:
+- When `squidc compile` is invoked on a build where `with_llvm == false`, the JSON diagnostic emits with `code: "CGN_BACKEND_DISABLED"`, `phase: "codegen"`, `severity: "error"`, no `primary` span (file-wide), `message: "squidc was built without LLVM support; rebuild with -Dwith-llvm=true"`.
+- Same `--format=text` text rendering: `"codegen error: backend_disabled: squidc was built without LLVM support; rebuild with -Dwith-llvm=true"`.
+
+**Conceded: Important 12 (test harness practicality / clang discovery).** Lock:
+- `tests/codegen_test.zig` discovers `clang` at the path emitted by `llvm-config --bindir`/clang first, then falls back to `clang` on PATH. If neither resolves, the test errors with a clear message ("install clang next to LLVM 18+, or set CLANG=/path/to/clang").
+- Test harness pipeline per fixture: `squidc compile <fixture> -o /tmp/<basename>.ll`; spawn `clang /tmp/<basename>.ll runtime/squid_runtime.c -o /tmp/<basename>`; spawn the binary; capture stdout/exit-code; compare against `squidc run <fixture>` byte-for-byte.
+
+**Nits (all conceded).**
+- Drop `nsw` wording: locked. Codegen uses *only* the overflow intrinsics (`llvm.sadd.with.overflow.i64`, `llvm.ssub.with.overflow.i64`); no `nsw` flag on regular `add`/`sub`.
+- `LLVMDisposeMessage` for `LLVMVerifyModule`'s output: locked in `src/llvm_c.zig`'s wrapper.
+- `src/codegen.zig` exclusion contradiction: locked the module-aliasing pattern (Critical 5) which is unambiguous — `src/codegen.zig` is always built; `src/codegen_llvm.zig` is the LLVM-only module.
+- `squid_print` newline: locked, gated by interpreter parity (Critical 6 implements interpreter `print` with the same trailing newline).
+
+**Updated answers to the eight CHANGE'd questions.**
+- Q3 — `llvm-config --libs` output drives `linkSystemLibrary` calls.
+- Q5 — Word-bag layout retained, with pointer-based packing/extraction (alloca + typed GEP + pointer cast). Recursive layouts rejected at `CGN_RECURSIVE_ENUM`.
+- Q7 — `runtime error: integer_overflow at <span>` matches the interpreter; new `squid_integer_overflow` runtime stub.
+- Q9 — Phase 5 implements `print` and `now` in *both* the interpreter and the LLVM backend. `get` and `read_file` remain `CGN_BUILTIN_NOT_SUPPORTED` at codegen and `builtin_not_supported` at runtime.
+- Q13 — Native `int main()` C wrapper prints `sq_main()`'s i64 + newline, returns 0. `examples/fib.sq` stays as the canonical fib fixture.
+- Q15 — `now()` returns monotonic nanoseconds since boot, identical implementation in interpreter and runtime stub. Documented in `docs/codegen.md`.
+- Q16 — Spans are `uint32_t` in the runtime ABI.
+- Q17 — `squid_str_eq` returns `int32_t` (0/1); IR converts via `icmp ne i32 result, 0`.
+
+**Updated files-affected (Round 2 implementation, by Codex).**
+
+```
+build.zig                       edit  ~120 LOC   -Dwith-llvm gate; llvm-config discovery (--includedir, --libdir, --libnames, --bindir, --ldflags); codegen_impl module aliasing; codegen test wiring
+build.zig.zon                   edit  ~5 LOC     runtime/ added to paths
+src/llvm_c.zig                  new   ~120 LOC   @cImport wrapper + thin opaque-pointer pass-throughs + LLVMDisposeMessage helper
+src/codegen.zig                 new   ~30 LOC    always-built front: re-export codegen_impl.compile
+src/codegen_llvm.zig            new   ~950 LOC   real implementation: Codegen struct, Env, TypeCache, layoutEnum (with recursion detection), lowerFn/Stmt/Expr, contract emit, builtin lowering, main wrapper hookup
+src/codegen_stub.zig            new   ~15 LOC    error.LlvmBackendDisabled stub
+src/main.zig                    edit  ~80 LOC    cmdCompile + parseCompileArgs + usage + codegen-error JSON/text rendering
+src/interpreter.zig             edit  ~40 LOC    evalBuiltin (print, now, get/read_file→error); new RuntimeErrorKind.builtin_not_supported
+src/diagnostics.zig             edit  ~50 LOC    Codegen phase + 4 new error kinds (CGN_BACKEND_DISABLED, CGN_BUILTIN_NOT_SUPPORTED, CGN_RECURSIVE_ENUM, CGN_LLVM_VERIFY_FAILED) + buildCodegen helper
+src/diagnostics_json.zig        edit  ~30 LOC    codeForCodegenErrorKind + per-kind fields
+src/squid.zig                   edit  ~6 LOC     re-export codegen.compile + CodegenError + RuntimeErrorKind.builtin_not_supported
+runtime/squid_runtime.c         new   ~70 LOC    print, print_i64, now, contract_violation, integer_overflow, str_eq, real C main wrapping sq_main
+docs/codegen.md                 new   ~320 LOC   IR shape, type lowering, runtime ABI, build instructions, opaque-pointer notes
+```
+
+Round 3 (Claude):
+
+```
+tests/codegen_test.zig                         new  ~250 LOC  gated; per-fixture compile-link-run-stdout-equality assertions
+tests/interpreter_test.zig                     edit ~30 LOC   +6 cases (print/now happy + get/read_file→builtin_not_supported)
+tests/diagnostics_codes_test.zig               edit ~12 LOC   pin 4 CGN_* codes
+tests/cli_test.zig                             edit ~50 LOC   squidc compile happy + CGN_BUILTIN_NOT_SUPPORTED + CGN_RECURSIVE_ENUM + CGN_BACKEND_DISABLED
+examples/print_hello.sq                        new  ~5 LOC    print("hello, world") — codegen-runnable hello (ALSO interpreter-runnable post-Critical 6)
+tests/cases/codegen/calls_get.sq               new  ~10 LOC   !net fn calling get → CGN_BUILTIN_NOT_SUPPORTED
+tests/cases/codegen/recursive_enum_rejected.sq new  ~6 LOC    Tree(T) → CGN_RECURSIVE_ENUM
+tests/cases/codegen/contract_violation.sq      new  ~8 LOC    fn with requires that fails → integer_overflow-like runtime exit
+tests/cases/codegen/overflow.sq                new  ~5 LOC    main returning maxint+1 → integer_overflow runtime exit
+RESUME.md                                      edit ~30 LOC   Phase 5 done at Round 4 close
+```
+
+Round 4: cross-review. Same split as prior phases.
+
+**Updated Phase 5 acceptance criteria (locked test plan).**
+
+Frontend / build:
+1. `zig build` (no flag) succeeds without LLVM. `squidc compile` errors with `CGN_BACKEND_DISABLED` JSON diagnostic.
+2. `zig build -Dwith-llvm=true` succeeds with LLVM 18+ on PATH (or `LLVM_CONFIG=...`).
+3. `zig build test` passes on both configurations. `tests/codegen_test.zig` is excluded under `-Dwith-llvm=false`.
+
+Codegen:
+4. `squidc compile examples/fib.sq -o /tmp/fib.ll` produces a `.ll` that `LLVMVerifyModule` accepts.
+5. `clang /tmp/fib.ll runtime/squid_runtime.c -o /tmp/fib && /tmp/fib` prints `832040\n` to stdout, exits 0. Byte-equal to `squidc run examples/fib.sq`.
+6. Same pipeline on `examples/option.sq`: prints `49\n`, exits 0.
+7. Same pipeline on `examples/print_hello.sq`: prints `hello, world\n`, exits 0. ALSO `squidc run examples/print_hello.sq` prints the same.
+8. Contract-violation fixture: stderr matches `runtime error: contract_violation requires at <span>\n` (or `ensures`), exits 1, byte-equal to `squidc run` on the same fixture.
+9. Overflow fixture: stderr matches `runtime error: integer_overflow at <span>\n`, exits 1, byte-equal to `squidc run`.
+10. `squidc compile tests/cases/codegen/calls_get.sq` exits 1 with `CGN_BUILTIN_NOT_SUPPORTED { fields: { name: "get" } }`.
+11. `squidc compile tests/cases/codegen/recursive_enum_rejected.sq` exits 1 with `CGN_RECURSIVE_ENUM`.
+12. `squidc compile bogus.sq` (typecheck error) emits the same JSON as `squidc check`, exits 1.
+
+Interpreter parity additions:
+13. `squidc run examples/print_hello.sq` — interpreter actually prints (not just typechecks).
+14. `squidc run` on a fn calling `get` — runtime error `builtin_not_supported`.
+15. `squidc run` on a fn calling `now()` returns a monotonic-ns i64.
+
+Existing-tests preservation:
+16. All 295 prior tests still pass under `-Dwith-llvm=false` and (modulo the new test count) under `-Dwith-llvm=true`.
+
+Total test count delta: ~25-30 cases. 295 → ~320-325.
+
+**Round 1 closed.** Codex's critique converged in one pass. The locked design is the proposal as originally drafted *plus* every conceded change above. Round 2 (Codex implementation) can proceed against this locked surface.
+
+### Codex (Round 2 — implementation)
+
+Implemented the Phase 5 Round 2 LLVM backend surface.
+
+LOC delta by file (actual diff counts, excluding the pre-existing uncommitted Round 1 lock already present in this file before implementation):
+
+```
+build.zig                         +158 / -8
+build.zig.zon                     +1 / -0
+src/llvm_c.zig                    +319 new
+src/codegen.zig                   +14 new
+src/codegen_llvm.zig              +1083 new
+src/codegen_stub.zig              +40 new
+src/main.zig                      +152 / -5
+src/interpreter.zig               +62 / -14
+src/diagnostics.zig               +49 / -1
+src/diagnostics_json.zig          +41 / -1
+src/lsp.zig                       +1 / -1
+src/squid.zig                     +8 / -0
+runtime/squid_runtime.c           +54 new
+docs/codegen.md                   +355 new
+tests/codegen_test.zig            +1 new placeholder
+docs/duck-log.md                  appended this section
+```
+
+What landed:
+- `squidc compile [--format=json|text] <file.sq> [-o <out.ll>]` runs the full frontend pipeline and reports codegen diagnostics through the structured JSON/text surfaces.
+- Default builds are LLVM-free and route through `src/codegen_stub.zig`; `CGN_BACKEND_DISABLED` emits `primary: null`.
+- LLVM implementation covers function lowering, entry-block allocas, param snapshots, contracts, checked add/sub/neg, strings, user calls, `print`/`now`, enum constructors, match, enum equality, host target/data layout, verifier, and text IR emission.
+- Interpreter parity for `print`, `now`, and `builtin_not_supported` runtime errors landed.
+- Runtime C ABI and `docs/codegen.md` are in place.
+
+Deviations from the lock:
+- The separate `codegen_impl` Build module alias was not viable under Zig 0.16 because a module rooted at `src/codegen_llvm.zig`/`src/codegen_stub.zig` cannot also import existing `src/*.zig` files that already belong to the `squid` module. Zig reports "file exists in modules 'squid' and 'codegen_impl'". I kept the same behavioral gate with `build_options.with_llvm` selecting a same-module comptime import in `src/codegen.zig`, so default builds still never evaluate LLVM `@cImport`.
+- `src/llvm_c.zig` is larger than estimated because the backend uses explicit wrappers for the target-machine/data-layout path and all opaque-pointer builder calls.
+- `compile` still has the locked `!void` surface; because Zig errors carry no payload, codegen stores the last structured `CodegenError` payload in the implementation module for immediate CLI rendering.
+
+Blockers / unknowns for Round 3 / Round 4:
+- This host has no `llvm-config`, so the real LLVM-enabled compile/link path was not tested here. `zig build -Dwith-llvm=true --global-cache-dir .zig-global-cache` fails clearly with: `llvm-config not found; install LLVM 18+ or set LLVM_CONFIG=/path/to/llvm-config`.
+- Round 3 should run the LLVM-enabled build on a machine with LLVM 18+ and scrutinize the same-module import deviation before adding codegen fixtures.
+- The placeholder `tests/codegen_test.zig` is intentionally one empty test; Claude owns the real gated harness.
+
+Verification:
+- Plain `zig build` initially hit the sandbox's global-cache permission issue, so I used the repo-local cache used by prior rounds.
+- `zig build --global-cache-dir .zig-global-cache` → green.
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → green, 295/295 tests passed.
+- Smoke: default `./zig-out/bin/squidc compile examples/fib.sq -o /tmp/fib.ll` emits `CGN_BACKEND_DISABLED` JSON and exits 1.
+- Smoke: temporary `print("hello")` program under `squidc run` prints `hello` and then the `main` result.
+
+
+### Claude (Round 2 — fix-up for LLVM-enabled build)
+
+Codex's host had no `llvm-config`, so the `-Dwith-llvm=true` path went uncompiled. I tested it on this host (LLVM 20.1.8 via Homebrew at `/opt/homebrew/opt/llvm@20`) and patched six small issues that prevented the LLVM build from compiling. All fixes are mechanical Zig-0.16 / LLVM-C surface details, not design changes.
+
+Patches applied (file:line, before → after):
+- `src/llvm_c.zig:78` `LLVMStructTypeInContext`: `fields.ptr` → `@constCast(fields.ptr)`. The `[*c]LLVMTypeRef` C signature is mutable; Zig won't auto-strip `const` from `[*]const T`.
+- `src/llvm_c.zig:86` `LLVMStructSetBody`: same const-strip.
+- `src/llvm_c.zig:94` `LLVMFunctionType`: same const-strip.
+- `src/llvm_c.zig:150` `LLVMBuildCall2`: same const-strip on `args.ptr`.
+- `src/llvm_c.zig:158` `LLVMBuildGEP2`: same const-strip on `indices.ptr`.
+- `src/llvm_c.zig:162` `LLVMBuildInBoundsGEP2`: same const-strip on `indices.ptr`.
+- `src/codegen_llvm.zig:766` `lowerType`: `!llvm.LLVMTypeRef` → `anyerror!llvm.LLVMTypeRef` to break the inferred-error-set cycle with `layoutEnum`.
+- `src/codegen_llvm.zig:840` `typeWordSize`: `!u32` → `anyerror!u32` to break the cycle with `layoutEnum`.
+- `src/codegen_llvm.zig:352` `lowerBlock`: `!void` → `anyerror!void` to break the three-way cycle `lowerBlock → lowerStmt → lowerIf → lowerBlock`.
+- `src/codegen_llvm.zig:693` `emitEquality`: `!llvm.LLVMValueRef` → `anyerror!llvm.LLVMValueRef` to break the cycle with `emitEnumEquality`.
+- `src/codegen_llvm.zig:1044` `constI32`: `value: anytype` → `value: u32`. The `anytype` parameter forced every `@intCast(i)` caller to provide an explicit `@as(u32, ...)`. Tightening the signature to `u32` localizes the cast to the rare overflow-into-u32 sites and gives consistent typing.
+- `src/codegen_llvm.zig:544, 724` `constI32(@intCast(i))` → `constI32(@as(u32, @intCast(i)))` at the two switch-tag construction sites.
+- `src/codegen_llvm.zig:310, 626, 752, 753, 888, 965` `std.fmt.allocPrintZ` → `self.arena.dupeZ(u8, try std.fmt.allocPrint(...))`. Zig 0.16's `std.fmt` doesn't ship `allocPrintZ`; `mangleTypeName` already used the dupeZ-after-allocPrint pattern, so the other sites adopt it for consistency.
+
+Verification on this host:
+- `zig build --global-cache-dir .zig-global-cache` → green (default, no LLVM).
+- `zig build test --global-cache-dir .zig-global-cache --summary all` → 295/295 passed (default).
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@20/bin/llvm-config zig build -Dwith-llvm=true --global-cache-dir .zig-global-cache` → green.
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@20/bin/llvm-config zig build test -Dwith-llvm=true --global-cache-dir .zig-global-cache` → 296/296 passed (the +1 is Codex's placeholder `tests/codegen_test.zig`).
+- End-to-end smoke: `./zig-out/bin/squidc compile examples/fib.sq -o /tmp/fib.ll` produces a valid `.ll` (verifier accepts; target triple = `arm64-apple-darwin25.4.0`); `/opt/homebrew/opt/llvm@20/bin/clang /tmp/fib.ll runtime/squid_runtime.c -o /tmp/fib && /tmp/fib` prints `832040` (matches `squidc run examples/fib.sq` from prior phases) and exits 0.
+
+No design lock changes. The duck-log Round 1 lock + Codex Round 2 summary remain authoritative; this is purely the LLVM-build green-up that Codex documented as a Round 3 prerequisite.

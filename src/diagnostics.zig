@@ -19,7 +19,7 @@ pub const SecondarySpan = struct {
 pub const StructuredDiagnostic = struct {
     code: []const u8,
     severity: Severity,
-    primary: Span,
+    primary: ?Span,
     primary_label: ?[]const u8,
     message: []const u8,
     secondary: []const SecondarySpan,
@@ -472,6 +472,34 @@ pub fn buildEffect(arena: Allocator, source: []const u8, err: squid.EffectError)
     };
 }
 
+pub fn buildCodegen(arena: Allocator, err: squid.CodegenError) !StructuredDiagnostic {
+    const kind: squid.CodegenErrorKind = err;
+    return switch (err) {
+        .backend_disabled => diagNoPrimary(
+            codeForCodegenErrorKind(kind),
+            "squidc was built without LLVM support; rebuild with -Dwith-llvm=true",
+        ),
+        .builtin_not_supported => |x| diag(
+            codeForCodegenErrorKind(kind),
+            x.span,
+            "this builtin has no LLVM backend lowering",
+            try std.fmt.allocPrint(arena, "builtin `{s}` is not supported by the LLVM backend", .{x.name}),
+            &.{},
+        ),
+        .recursive_enum => |x| diag(
+            codeForCodegenErrorKind(kind),
+            x.span,
+            "recursive enum layout reaches itself here",
+            try std.fmt.allocPrint(arena, "recursive enum `{s}` cannot be lowered by the LLVM backend", .{x.enum_name}),
+            &.{},
+        ),
+        .llvm_verify_failed => |x| diagNoPrimary(
+            codeForCodegenErrorKind(kind),
+            try std.fmt.allocPrint(arena, "LLVM verifier rejected generated module: {s}", .{x.detail}),
+        ),
+    };
+}
+
 pub fn codeForLexErrorKind(kind: squid.LexErrorKind) []const u8 {
     return switch (kind) {
         .unterminated_string => "LEX_UNTERMINATED_STRING",
@@ -548,6 +576,15 @@ pub fn codeForEffectErrorKind(kind: squid.EffectErrorKind) []const u8 {
     };
 }
 
+pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
+    return switch (kind) {
+        .backend_disabled => "CGN_BACKEND_DISABLED",
+        .builtin_not_supported => "CGN_BUILTIN_NOT_SUPPORTED",
+        .recursive_enum => "CGN_RECURSIVE_ENUM",
+        .llvm_verify_failed => "CGN_LLVM_VERIFY_FAILED",
+    };
+}
+
 fn diag(
     code: []const u8,
     primary: Span,
@@ -562,6 +599,17 @@ fn diag(
         .primary_label = primary_label,
         .message = message,
         .secondary = secondary,
+    };
+}
+
+fn diagNoPrimary(code: []const u8, message: []const u8) StructuredDiagnostic {
+    return .{
+        .code = code,
+        .severity = .error_,
+        .primary = null,
+        .primary_label = null,
+        .message = message,
+        .secondary = &.{},
     };
 }
 

@@ -1,7 +1,9 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const builtins = @import("builtins.zig");
 const Span = @import("token.zig").Span;
 
+const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub const RuntimeErrorKind = enum {
@@ -20,12 +22,14 @@ pub const RuntimeErrorKind = enum {
     assign_to_undefined,
     non_exhaustive_match,
     contract_violation,
+    builtin_not_supported,
 };
 
 pub const RuntimeError = struct {
     kind: RuntimeErrorKind,
     span: Span,
     contract_kind: ?ast.ContractKind = null,
+    builtin_name: ?[]const u8 = null,
 };
 
 pub const RunResult = union(enum) {
@@ -101,6 +105,7 @@ const Interpreter = struct {
     gpa: Allocator,
     value_alloc: Allocator,
     module: *const ast.Module,
+    io: Io,
     depth: u16 = 0,
 
     fn lookupFn(self: *const Interpreter, name: []const u8) ?*const ast.FnDecl {
@@ -141,7 +146,7 @@ const Interpreter = struct {
         decl: *const ast.FnDecl,
         args: []const Value,
         call_span: Span,
-    ) Allocator.Error!Outcome {
+    ) anyerror!Outcome {
         if (args.len != decl.params.len) {
             return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
         }
@@ -189,7 +194,7 @@ const Interpreter = struct {
         frame: *Frame,
         contracts: []const ast.ContractClause,
         kind: ast.ContractKind,
-    ) Allocator.Error!?RuntimeError {
+    ) anyerror!?RuntimeError {
         for (contracts) |clause| {
             if (clause.kind != kind) continue;
             const result = try self.evalExpr(frame, clause.expr);
@@ -212,7 +217,7 @@ const Interpreter = struct {
         return null;
     }
 
-    fn evalBlock(self: *Interpreter, frame: *Frame, block: ast.Block) Allocator.Error!Outcome {
+    fn evalBlock(self: *Interpreter, frame: *Frame, block: ast.Block) anyerror!Outcome {
         const scope_mark = frame.bindings.items.len;
         defer frame.bindings.shrinkRetainingCapacity(scope_mark);
 
@@ -226,7 +231,7 @@ const Interpreter = struct {
         return .{ .value = .unit };
     }
 
-    fn evalStmt(self: *Interpreter, frame: *Frame, stmt: ast.Stmt) Allocator.Error!Outcome {
+    fn evalStmt(self: *Interpreter, frame: *Frame, stmt: ast.Stmt) anyerror!Outcome {
         switch (stmt) {
             .let_ => |node| {
                 const result = try self.evalExpr(frame, node.value);
@@ -291,7 +296,7 @@ const Interpreter = struct {
         }
     }
 
-    fn evalIf(self: *Interpreter, frame: *Frame, node: *const ast.IfStmt) Allocator.Error!Outcome {
+    fn evalIf(self: *Interpreter, frame: *Frame, node: *const ast.IfStmt) anyerror!Outcome {
         const cond_result = try self.evalExpr(frame, node.cond);
         switch (cond_result) {
             .err, .returning => return cond_result,
@@ -312,7 +317,7 @@ const Interpreter = struct {
         }
     }
 
-    fn evalExpr(self: *Interpreter, frame: *Frame, expr: *const ast.Expr) Allocator.Error!Outcome {
+    fn evalExpr(self: *Interpreter, frame: *Frame, expr: *const ast.Expr) anyerror!Outcome {
         switch (expr.*) {
             .int_lit => |node| return .{ .value = .{ .int = node.value } },
             .bool_lit => |node| return .{ .value = .{ .bool = node.value } },
@@ -352,7 +357,7 @@ const Interpreter = struct {
         }
     }
 
-    fn evalBinary(self: *Interpreter, frame: *Frame, node: ast.BinaryExpr) Allocator.Error!Outcome {
+    fn evalBinary(self: *Interpreter, frame: *Frame, node: ast.BinaryExpr) anyerror!Outcome {
         const lhs_result = try self.evalExpr(frame, node.lhs);
         switch (lhs_result) {
             .err, .returning => return lhs_result,
@@ -406,10 +411,11 @@ const Interpreter = struct {
         }
     }
 
-    fn evalCall(self: *Interpreter, frame: *Frame, node: ast.CallExpr) Allocator.Error!Outcome {
-        const decl = self.lookupFn(node.callee.name) orelse {
+    fn evalCall(self: *Interpreter, frame: *Frame, node: ast.CallExpr) anyerror!Outcome {
+        const decl = self.lookupFn(node.callee.name);
+        if (decl == null and builtins.lookup(node.callee.name) == null) {
             return .{ .err = .{ .kind = .undefined_function, .span = node.callee.span } };
-        };
+        }
 
         var stack_buf: [8]Value = undefined;
         const arg_values: []Value = if (node.args.len <= stack_buf.len)
@@ -426,10 +432,47 @@ const Interpreter = struct {
             }
         }
 
-        return try self.callFunction(decl, arg_values, node.span);
+        if (decl) |fn_decl| return try self.callFunction(fn_decl, arg_values, node.span);
+        return try self.evalBuiltin(node.callee.name, arg_values, node.span);
     }
 
-    fn evalVariantCtor(self: *Interpreter, frame: *Frame, node: ast.VariantCtorExpr) Allocator.Error!Outcome {
+    fn evalBuiltin(
+        self: *Interpreter,
+        name: []const u8,
+        args: []const Value,
+        call_span: Span,
+    ) anyerror!Outcome {
+        if (std.mem.eql(u8, name, "print")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            var stdout_buf: [4096]u8 = undefined;
+            var stdout_writer = Io.File.stdout().writer(self.io, &stdout_buf);
+            const stdout = &stdout_writer.interface;
+            try stdout.writeAll(args[0].str);
+            try stdout.writeByte('\n');
+            try stdout.flush();
+            return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "now")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            const timestamp = Io.Timestamp.now(self.io, .awake);
+            return .{ .value = .{ .int = @intCast(timestamp.nanoseconds) } };
+        }
+
+        if (std.mem.eql(u8, name, "get") or std.mem.eql(u8, name, "read_file")) {
+            return .{ .err = .{
+                .kind = .builtin_not_supported,
+                .span = call_span,
+                .builtin_name = name,
+            } };
+        }
+
+        return .{ .err = .{ .kind = .undefined_function, .span = call_span } };
+    }
+
+    fn evalVariantCtor(self: *Interpreter, frame: *Frame, node: ast.VariantCtorExpr) anyerror!Outcome {
         const enum_info = self.lookupEnum(node.enum_name) orelse {
             return .{ .err = .{ .kind = .undefined_identifier, .span = node.enum_name_span } };
         };
@@ -455,7 +498,7 @@ const Interpreter = struct {
         } };
     }
 
-    fn evalMatch(self: *Interpreter, frame: *Frame, node: ast.MatchExpr) Allocator.Error!Outcome {
+    fn evalMatch(self: *Interpreter, frame: *Frame, node: ast.MatchExpr) anyerror!Outcome {
         const scrutinee_result = try self.evalExpr(frame, node.scrutinee);
         switch (scrutinee_result) {
             .err, .returning => return scrutinee_result,
@@ -549,7 +592,11 @@ fn exprSpan(expr: *const ast.Expr) Span {
 
 /// Locates `main()` (arity 0, return i64), evaluates it, returns the i64.
 /// `module` and any AST data borrowed by it must remain valid for the call.
-pub fn run(gpa: Allocator, module: *const ast.Module) Allocator.Error!RunResult {
+pub fn run(gpa: Allocator, module: *const ast.Module) anyerror!RunResult {
+    return runWithIo(.failing, gpa, module);
+}
+
+pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!RunResult {
     const value_arena = try gpa.create(std.heap.ArenaAllocator);
     defer gpa.destroy(value_arena);
     value_arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -559,6 +606,7 @@ pub fn run(gpa: Allocator, module: *const ast.Module) Allocator.Error!RunResult 
         .gpa = gpa,
         .value_alloc = value_arena.allocator(),
         .module = module,
+        .io = io,
     };
 
     const main_decl = interp.lookupFn("main") orelse {

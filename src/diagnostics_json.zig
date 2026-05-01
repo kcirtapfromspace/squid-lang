@@ -13,6 +13,7 @@ pub fn writeAllJson(
     parse_errors: []const squid.ParseError,
     type_errors: []const squid.TypeError,
     effect_errors: []const squid.EffectError,
+    codegen_errors: []const squid.CodegenError,
 ) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -37,6 +38,10 @@ pub fn writeAllJson(
     for (effect_errors) |err| {
         const diag = try diagnostics.buildEffect(alloc, source, err);
         try writeEffectErrorJson(stderr, source, err, diag);
+    }
+    for (codegen_errors) |err| {
+        const diag = try diagnostics.buildCodegen(alloc, err);
+        try writeCodegenErrorJson(stderr, err, diag);
     }
 
     try stderr.flush();
@@ -281,6 +286,33 @@ fn writeEffectErrorJson(
     }
 }
 
+fn writeCodegenErrorJson(
+    w: *Io.Writer,
+    err: squid.CodegenError,
+    diag: diagnostics.StructuredDiagnostic,
+) !void {
+    const kind: squid.CodegenErrorKind = err;
+    try writeDiagnosticBase(w, "codegen", @tagName(kind), diag);
+    switch (err) {
+        .backend_disabled => try writeEmptyFieldsClose(w),
+        .builtin_not_supported => |x| {
+            var fields = try beginFields(w);
+            try fields.string("name", x.name);
+            try endFieldsClose(&fields);
+        },
+        .recursive_enum => |x| {
+            var fields = try beginFields(w);
+            try fields.string("enum_name", x.enum_name);
+            try endFieldsClose(&fields);
+        },
+        .llvm_verify_failed => |x| {
+            var fields = try beginFields(w);
+            try fields.string("detail", x.detail);
+            try endFieldsClose(&fields);
+        },
+    }
+}
+
 fn writeDiagnosticBase(
     w: *Io.Writer,
     phase: []const u8,
@@ -298,7 +330,11 @@ fn writeDiagnosticBase(
     try w.writeAll("\",\"message\":");
     try writeJsonString(w, diag.message);
     try w.writeAll(",\"primary\":");
-    try writeSpan(w, diag.primary, diag.primary_label);
+    if (diag.primary) |primary| {
+        try writeSpan(w, primary, diag.primary_label);
+    } else {
+        try w.writeAll("null");
+    }
     try w.writeAll(",\"secondary\":[");
     for (diag.secondary, 0..) |secondary, i| {
         if (i != 0) try w.writeByte(',');
@@ -508,4 +544,8 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
 
 pub fn codeForEffectErrorKind(kind: squid.EffectErrorKind) []const u8 {
     return diagnostics.codeForEffectErrorKind(kind);
+}
+
+pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
+    return diagnostics.codeForCodegenErrorKind(kind);
 }
