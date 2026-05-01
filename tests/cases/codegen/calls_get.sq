@@ -1,0 +1,8 @@
+fn fetch(url: str) !net -> str {
+    return get(url)
+}
+
+fn main() !net -> i64 {
+    let _ = fetch("https://example.com")
+    return 0
+}

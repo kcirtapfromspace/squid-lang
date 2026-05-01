@@ -801,3 +801,138 @@ test "squidc run: contract_violation ensures reaches stderr text" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "contract_violation") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "ensures") != null);
 }
+
+// ============================================================================
+// Phase 5: `squidc compile` subcommand — frontend-error and usage paths
+// (Codegen success / runtime parity is in tests/codegen_test.zig, gated
+//  behind -Dwith-llvm=true.)
+// ============================================================================
+
+test "squidc compile: missing path argument exits 2 with usage" {
+    const allocator = testing.allocator;
+    const argv = [_][]const u8{ squidcBinary(), "compile" };
+    const result = try std.process.run(allocator, testing.io, .{
+        .argv = &argv,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const exit: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    try testing.expectEqual(@as(u8, 2), exit);
+    try testing.expectEqualStrings("", result.stdout);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "usage:") != null);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "squidc compile") != null);
+}
+
+test "squidc compile: --format= empty value rejected with usage" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main() -> i64 { return 0 }\n";
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "compile", "--format=" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 2), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "usage:") != null);
+}
+
+test "squidc compile: -o without argument exits 2 with usage" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "fn main() -> i64 { return 0 }\n";
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    // -o is the last token: no following output path.
+    const argv = [_][]const u8{ squidcBinary(), "compile", path, "-o" };
+    const result = try std.process.run(allocator, testing.io, .{
+        .argv = &argv,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const exit: u8 = switch (result.term) {
+        .exited => |c| c,
+        else => 255,
+    };
+    try testing.expectEqual(@as(u8, 2), exit);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "usage:") != null);
+}
+
+test "squidc compile: type-check error emits same JSON as squidc check" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Same fixture as the "type_mismatch carries expected/actual fields" test
+    // above, run through `compile` instead of `check`. Frontend errors must
+    // surface identically before codegen ever runs.
+    const source =
+        \\fn main() -> i64 { return true }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"compile"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"type\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"expected\":\"i64\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"actual\":\"bool\"") != null);
+}
+
+test "squidc compile: parse error emits PRS_* JSON" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main i64 { return 0 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"compile"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"parse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_") != null);
+}
+
+test "squidc compile: effect error emits EFF_* JSON" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn broken(a: i64) -> i64 {
+        \\    let _ = get("https://example.com")
+        \\    return a
+        \\}
+        \\fn main() -> i64 { return broken(1) }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"compile"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"EFF_MISSING_EFFECT\"") != null);
+}

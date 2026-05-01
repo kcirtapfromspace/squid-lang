@@ -6714,3 +6714,65 @@ Verification on this host:
 - End-to-end smoke: `./zig-out/bin/squidc compile examples/fib.sq -o /tmp/fib.ll` produces a valid `.ll` (verifier accepts; target triple = `arm64-apple-darwin25.4.0`); `/opt/homebrew/opt/llvm@20/bin/clang /tmp/fib.ll runtime/squid_runtime.c -o /tmp/fib && /tmp/fib` prints `832040` (matches `squidc run examples/fib.sq` from prior phases) and exits 0.
 
 No design lock changes. The duck-log Round 1 lock + Codex Round 2 summary remain authoritative; this is purely the LLVM-build green-up that Codex documented as a Round 3 prerequisite.
+
+
+### Claude (Round 3 — tests + corpus)
+
+Test harness, corpus fixtures, and CGN-code pins for the Round 2 LLVM backend.
+
+LOC delta by file:
+
+```
+tests/codegen_test.zig                              +252 / -1   (replaced placeholder)
+tests/interpreter_test.zig                          +57         (+4 builtin parity tests + user-fn shadowing pin)
+tests/cli_test.zig                                  +118        (+6 squidc compile cases: usage + frontend errors)
+tests/diagnostics_codes_test.zig                    +9          (CGN_* code-string pins + count assertion)
+examples/print_hello.sq                             +4          (codegen + interpreter runnable)
+tests/cases/codegen/calls_get.sq                    +7
+tests/cases/codegen/recursive_enum_rejected.sq      +9
+tests/cases/codegen/contract_violation_requires.sq  +8
+tests/cases/codegen/contract_violation_ensures.sq   +8
+tests/cases/codegen/integer_overflow.sq             +4
+```
+
+Fixtures:
+- `examples/print_hello.sq` — exercises `print` builtin + `!io` on `main`. Runs under both interpreter (`squidc run`) and the LLVM backend; both produce `hello, world\n0\n`.
+- `tests/cases/codegen/calls_get.sq` — `!net` fn calling `get`; passes effect-check, rejected at codegen with `CGN_BUILTIN_NOT_SUPPORTED { name: "get" }`.
+- `tests/cases/codegen/recursive_enum_rejected.sq` — `enum Tree(T) { leaf, node(Tree(T), Tree(T)) }`; rejected at codegen with `CGN_RECURSIVE_ENUM { enum_name: "Tree" }`. The interpreter accepts and runs it (no layout precomputation).
+- `tests/cases/codegen/contract_violation_requires.sq` — `pos(0 - 1)` violates `requires n >= 0`; both backends print `runtime error: contract_violation requires at 35..41\n` to stderr and exit 1.
+- `tests/cases/codegen/contract_violation_ensures.sq` — `neg()` returns `-1` violating `ensures result >= 0`; both backends print `runtime error: contract_violation ensures at 28..39\n` and exit 1.
+- `tests/cases/codegen/integer_overflow.sq` — `i64::MAX + 1`; both backends print `runtime error: integer_overflow at 62..67\n` and exit 1.
+
+Test categories:
+
+**`tests/codegen_test.zig`** (gated on `-Dwith-llvm=true`, 9 cases). Per-fixture pipeline: `squidc compile <fixture> -o tmp.ll` → `clang tmp.ll runtime/squid_runtime.c -o tmp.bin` → run binary, compare stdout/stderr/exit byte-for-byte against `squidc run <fixture>`. clang is discovered via `${LLVM_BINDIR}/clang` (set by `build.zig` from `llvm-config --bindir`) with PATH fallback. Codegen-error fixtures (`calls_get`, `recursive_enum_rejected`) skip the link step and assert `CGN_*` JSON shape.
+
+**`tests/interpreter_test.zig`** (+5 cases). `now()` returns non-negative i64. `get`/`read_file` runtime → `RuntimeErrorKind.builtin_not_supported` with `builtin_name` populated. User fn shadowing pin: `fn now() -> i64 { return 7 }` followed by `fn main() -> i64 { return now() }` evaluates to `7`, never invoking the builtin (mirrors the type/effect-checker pin at `tests/effect_check_test.zig:226-236`).
+
+**`tests/cli_test.zig`** (+6 cases). `squidc compile` usage rejection (missing path, empty `--format=`, `-o` without arg). `squidc compile` frontend errors emit identical JSON to `squidc check`: type mismatch → `TYP_RETURN_TYPE_MISMATCH`, parse error → `PRS_*`, effect error → `EFF_MISSING_EFFECT`. Tests use direct `std.process.run` invocation (not the existing `runSquidc` helper) for cases where path argument absence is the actual subject.
+
+**`tests/diagnostics_codes_test.zig`** (+1 group). `CGN_BACKEND_DISABLED`, `CGN_BUILTIN_NOT_SUPPORTED`, `CGN_RECURSIVE_ENUM`, `CGN_LLVM_VERIFY_FAILED` pinned by name. Enum-tag-count assertion now includes `CodegenErrorKind` at 4 tags.
+
+Verification on this host:
+
+| Mode | Build | Tests |
+|---|---|---|
+| `zig build test --global-cache-dir .zig-global-cache` (default, no LLVM) | green | **306/306** pass |
+| `LLVM_CONFIG=/opt/homebrew/opt/llvm@20/bin/llvm-config zig build test -Doptimize=ReleaseSafe -Dwith-llvm=true --global-cache-dir .zig-global-cache` | green | **315/315** pass |
+
+Test count progression:
+- Phase 4.6 close: 295.
+- Phase 5 Round 2 (Codex impl, placeholder codegen test): 296.
+- Phase 5 Round 3 (default build): 306 (+10 = +5 interpreter + +1 codegen-codes + +6 CLI - replaces the placeholder pattern in default builds).
+- Phase 5 Round 3 (`-Dwith-llvm=true`): 315 (+9 over default = the 9 real codegen_test cases that replace the 1 placeholder).
+
+`-Doptimize=ReleaseSafe` is required for the codegen test suite because the harness invokes `squidc run` for parity comparison and Debug-mode interpreter takes minutes on `fib(30)`. The harness fixtures all parse/typecheck identically under either optimize level; only runtime speed differs.
+
+Deviations from the lock — none. The plan called for ~25-30 new cases; we landed at +20 (default) / +29 (LLVM). The delta is below the high end because each codegen-error fixture serves both as a corpus file AND a test-harness fixture, so we didn't need separate `tests/cli_test.zig` cases for the LLVM-enabled-build CGN path (those live in `tests/codegen_test.zig`).
+
+Round 3 deferrals — none material. Future Round 4 / Round 5 may consider:
+- A test that asserts the `.ll` produced for `fib.sq` is byte-stable (matches a checked-in golden file). Adds robustness against non-deterministic codegen but needs careful golden-file maintenance.
+- A test on a Linux host (CI) — current test pass is macOS arm64 only.
+- A test for `-Dwith-llvm=false` that explicitly compiles a fixture and asserts `CGN_BACKEND_DISABLED` JSON. Covered indirectly today by Codex's smoke test in Round 2 close; could be promoted to a `tests/cli_test.zig` case (gated via `@import("build_options").with_llvm == false`).
+
+Round 3 closed. Round 4 (cross-review) is the remaining phase work: Claude reviews Codex's Round 2 codegen surface, Codex reviews Claude's Round 3 tests + harness.

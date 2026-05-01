@@ -785,3 +785,75 @@ test "contracts: clean run with both requires and ensures passing" {
         \\fn main() -> i64 { return checked_add(2, 3) }
     , 5);
 }
+
+// ============================================================================
+// Phase 5: builtin parity (print, now, get/read_file → builtin_not_supported)
+// ============================================================================
+
+test "builtin: now() returns a non-negative i64" {
+    // Monotonic-since-boot is monotonically non-negative on all supported
+    // platforms; we don't assert an exact value because it's wall-clock-y.
+    const allocator = testing.allocator;
+    const source =
+        \\fn main() !time -> i64 {
+        \\    let t = now()
+        \\    if t >= 0 { return 1 }
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(allocator, source, 1);
+}
+
+test "builtin: get(...) returns runtime builtin_not_supported with name='get'" {
+    const allocator = testing.allocator;
+    const source =
+        \\fn fetch(url: str) !net -> str { return get(url) }
+        \\fn main() !net -> i64 {
+        \\    let _ = fetch("https://example.com")
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.builtin_not_supported, e.kind);
+            try testing.expect(e.builtin_name != null);
+            try testing.expectEqualStrings("get", e.builtin_name.?);
+        },
+    }
+}
+
+test "builtin: read_file(...) returns runtime builtin_not_supported with name='read_file'" {
+    const allocator = testing.allocator;
+    const source =
+        \\fn load(path: str) !fs !alloc -> str { return read_file(path) }
+        \\fn main() !fs !alloc -> i64 {
+        \\    let _ = load("/etc/hosts")
+        \\    return 0
+        \\}
+        \\
+    ;
+    const result = try runSource(allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.builtin_not_supported, e.kind);
+            try testing.expect(e.builtin_name != null);
+            try testing.expectEqualStrings("read_file", e.builtin_name.?);
+        },
+    }
+}
+
+test "builtin: user fn shadowing wins over builtin name" {
+    // Mirrors the type/effect-checker pin that local fns shadow builtins
+    // (tests/effect_check_test.zig:226-236). The interpreter dispatches the
+    // user `now` here, returning the i64 literal 7, never hitting the builtin.
+    try expectOk(testing.allocator,
+        \\fn now() -> i64 { return 7 }
+        \\fn main() -> i64 { return now() }
+        \\
+    , 7);
+}

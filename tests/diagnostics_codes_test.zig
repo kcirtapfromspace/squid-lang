@@ -82,6 +82,13 @@ test "effect code strings are stable" {
     try testing.expectEqualStrings("EFF_DUPLICATE_EFFECT", diagnostics_json.codeForEffectErrorKind(.duplicate_effect));
 }
 
+test "codegen code strings are stable" {
+    try testing.expectEqualStrings("CGN_BACKEND_DISABLED", diagnostics_json.codeForCodegenErrorKind(.backend_disabled));
+    try testing.expectEqualStrings("CGN_BUILTIN_NOT_SUPPORTED", diagnostics_json.codeForCodegenErrorKind(.builtin_not_supported));
+    try testing.expectEqualStrings("CGN_RECURSIVE_ENUM", diagnostics_json.codeForCodegenErrorKind(.recursive_enum));
+    try testing.expectEqualStrings("CGN_LLVM_VERIFY_FAILED", diagnostics_json.codeForCodegenErrorKind(.llvm_verify_failed));
+}
+
 test "every error-kind enum tag has a code string (counts match)" {
     // Cross-check: the number of tests above equals the number of enum tags.
     // If a kind is added in the future, the exhaustive switch in
@@ -91,9 +98,11 @@ test "every error-kind enum tag has a code string (counts match)" {
     const parse_tag_count = @typeInfo(squid.ParseErrorKind).@"enum".fields.len;
     const type_tag_count = @typeInfo(squid.TypeErrorKind).@"enum".fields.len;
     const effect_tag_count = @typeInfo(squid.EffectErrorKind).@"enum".fields.len;
+    const codegen_tag_count = @typeInfo(squid.CodegenErrorKind).@"enum".fields.len;
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 17), parse_tag_count);
     try testing.expectEqual(@as(usize, 32), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
+    try testing.expectEqual(@as(usize, 4), codegen_tag_count);
 }

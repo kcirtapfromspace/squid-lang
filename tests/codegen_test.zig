@@ -1,1 +1,272 @@
-test "codegen test suite placeholder" {}
+//! Phase 5 codegen test harness — gated behind `-Dwith-llvm=true`.
+//!
+//! For each fixture: invoke `squidc compile <fixture> -o tmp.ll`, link the
+//! produced LLVM IR text with `runtime/squid_runtime.c` via clang, run the
+//! resulting native binary, and compare its observable behavior (stdout,
+//! stderr, exit code) byte-for-byte against `squidc run <fixture>`. The
+//! interpreter is the executable spec; the LLVM backend must match it.
+//!
+//! For codegen-error fixtures (recursive enums, unsupported builtins), the
+//! harness asserts `squidc compile` exits 1 with the expected `CGN_*` JSON
+//! diagnostic — clang is never invoked.
+//!
+//! Build wiring (see `build.zig`): the harness receives three env vars —
+//!  - SQUIDC_BIN: absolute path to the installed squidc binary
+//!  - SQUID_ROOT: repo root (used to locate the runtime C file + fixtures)
+//!  - LLVM_BINDIR: directory holding clang next to llvm-config (preferred
+//!    over PATH so we link against the same LLVM the codegen was built for)
+
+const std = @import("std");
+const testing = std.testing;
+const squid = @import("squid");
+
+fn squidcBinary() []const u8 {
+    if (testing.environ.getPosix("SQUIDC_BIN")) |p| return p;
+    return "zig-out/bin/squidc";
+}
+
+fn squidRoot() []const u8 {
+    if (testing.environ.getPosix("SQUID_ROOT")) |p| return p;
+    return ".";
+}
+
+/// Resolves clang. Prefers `${LLVM_BINDIR}/clang` so we link against the
+/// same LLVM the codegen module was built against. Falls back to `clang`
+/// on PATH.
+fn clangPath(allocator: std.mem.Allocator) ![]const u8 {
+    if (testing.environ.getPosix("LLVM_BINDIR")) |bindir| {
+        const candidate = try std.fs.path.join(allocator, &.{ bindir, "clang" });
+        std.Io.Dir.accessAbsolute(testing.io, candidate, .{}) catch {
+            allocator.free(candidate);
+            return try allocator.dupe(u8, "clang");
+        };
+        return candidate;
+    }
+    return try allocator.dupe(u8, "clang");
+}
+
+fn runtimePath(allocator: std.mem.Allocator) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ squidRoot(), "runtime", "squid_runtime.c" });
+}
+
+fn fixturePath(allocator: std.mem.Allocator, sub: []const u8) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ squidRoot(), sub });
+}
+
+const Outcome = struct {
+    stdout: []u8,
+    stderr: []u8,
+    exit: u8,
+
+    fn deinit(self: *Outcome, allocator: std.mem.Allocator) void {
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+    }
+};
+
+fn runArgv(allocator: std.mem.Allocator, argv: []const []const u8) !Outcome {
+    const result = try std.process.run(allocator, testing.io, .{
+        .argv = argv,
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(256 * 1024),
+    });
+    return .{
+        .stdout = result.stdout,
+        .stderr = result.stderr,
+        .exit = switch (result.term) {
+            .exited => |c| c,
+            else => 255,
+        },
+    };
+}
+
+/// Pipeline: squidc compile → clang link → execute. Returns the binary's
+/// observable Outcome. Caller frees.
+fn compileLinkRun(allocator: std.mem.Allocator, fixture_subpath: []const u8, tmp_dir: *std.testing.TmpDir) !Outcome {
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+
+    var ll_path_buf: [1024]u8 = undefined;
+    var bin_path_buf: [1024]u8 = undefined;
+
+    // Write empty placeholder files so realPathFile can resolve absolute paths.
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "out.bin", .data = "" });
+    const ll_len = try tmp_dir.dir.realPathFile(testing.io, "out.ll", &ll_path_buf);
+    const bin_len = try tmp_dir.dir.realPathFile(testing.io, "out.bin", &bin_path_buf);
+    const ll_path = ll_path_buf[0..ll_len];
+    const bin_path = bin_path_buf[0..bin_len];
+
+    // 1. squidc compile
+    var compile_outcome = try runArgv(allocator, &.{
+        squidcBinary(), "compile", fixture_abs, "-o", ll_path,
+    });
+    defer compile_outcome.deinit(allocator);
+    if (compile_outcome.exit != 0) {
+        std.debug.print(
+            "squidc compile failed for {s}: exit={d}\nstderr={s}\n",
+            .{ fixture_subpath, compile_outcome.exit, compile_outcome.stderr },
+        );
+        return error.CompileFailed;
+    }
+
+    // 2. clang link
+    const clang = try clangPath(allocator);
+    defer allocator.free(clang);
+    const runtime = try runtimePath(allocator);
+    defer allocator.free(runtime);
+
+    var link_outcome = try runArgv(allocator, &.{
+        clang, ll_path, runtime, "-o", bin_path,
+    });
+    defer link_outcome.deinit(allocator);
+    if (link_outcome.exit != 0) {
+        std.debug.print(
+            "clang link failed for {s}: exit={d}\nstderr={s}\n",
+            .{ fixture_subpath, link_outcome.exit, link_outcome.stderr },
+        );
+        return error.LinkFailed;
+    }
+
+    // 3. run binary
+    return runArgv(allocator, &.{bin_path});
+}
+
+/// Pipeline: squidc run. Returns the interpreter's observable Outcome.
+fn runInterpreter(allocator: std.mem.Allocator, fixture_subpath: []const u8) !Outcome {
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+    return runArgv(allocator, &.{ squidcBinary(), "run", fixture_abs });
+}
+
+/// Pipeline: squidc compile (no link). For codegen-error fixtures.
+fn compileOnly(allocator: std.mem.Allocator, fixture_subpath: []const u8, tmp_dir: *std.testing.TmpDir) !Outcome {
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
+    var ll_path_buf: [1024]u8 = undefined;
+    const ll_len = try tmp_dir.dir.realPathFile(testing.io, "out.ll", &ll_path_buf);
+    const ll_path = ll_path_buf[0..ll_len];
+
+    return runArgv(allocator, &.{
+        squidcBinary(), "compile", fixture_abs, "-o", ll_path,
+    });
+}
+
+fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var native = try compileLinkRun(allocator, fixture_subpath, &tmp);
+    defer native.deinit(allocator);
+    var interp = try runInterpreter(allocator, fixture_subpath);
+    defer interp.deinit(allocator);
+
+    // Stdout must match byte-for-byte.
+    testing.expectEqualStrings(interp.stdout, native.stdout) catch |err| {
+        std.debug.print(
+            "stdout parity failed for {s}\n  interp: {s}\n  native: {s}\n",
+            .{ fixture_subpath, interp.stdout, native.stdout },
+        );
+        return err;
+    };
+    // Stderr must match byte-for-byte (runtime error messages live here).
+    testing.expectEqualStrings(interp.stderr, native.stderr) catch |err| {
+        std.debug.print(
+            "stderr parity failed for {s}\n  interp: {s}\n  native: {s}\n",
+            .{ fixture_subpath, interp.stderr, native.stderr },
+        );
+        return err;
+    };
+    try testing.expectEqual(interp.exit, native.exit);
+}
+
+// ============================================================================
+// Success / runtime-parity fixtures
+// ============================================================================
+
+test "codegen: examples/fib.sq parity with interpreter" {
+    try assertParity(testing.allocator, "examples/fib.sq");
+}
+
+test "codegen: examples/option.sq parity with interpreter" {
+    try assertParity(testing.allocator, "examples/option.sq");
+}
+
+test "codegen: examples/print_hello.sq parity with interpreter" {
+    try assertParity(testing.allocator, "examples/print_hello.sq");
+}
+
+test "codegen: contract_violation requires parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/contract_violation_requires.sq");
+}
+
+test "codegen: contract_violation ensures parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/contract_violation_ensures.sq");
+}
+
+test "codegen: integer_overflow parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/integer_overflow.sq");
+}
+
+// ============================================================================
+// Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
+// ============================================================================
+
+test "codegen: calls_get rejects with CGN_BUILTIN_NOT_SUPPORTED" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/calls_get.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
+}
+
+test "codegen: recursive enum rejects with CGN_RECURSIVE_ENUM" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/recursive_enum_rejected.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_RECURSIVE_ENUM\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"enum_name\":\"Tree\"") != null);
+}
+
+// ============================================================================
+// Frontend-error fixtures via `squidc compile` (parity with `squidc check`)
+// ============================================================================
+
+test "codegen: type-check error in compile pipeline mirrors check" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.sq", .data = "fn main() -> i64 { return true }\n" });
+    var fixture_buf: [1024]u8 = undefined;
+    const fixture_len = try tmp.dir.realPathFile(testing.io, "bad.sq", &fixture_buf);
+    const fixture = fixture_buf[0..fixture_len];
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
+    var ll_buf: [1024]u8 = undefined;
+    const ll_len = try tmp.dir.realPathFile(testing.io, "out.ll", &ll_buf);
+    const ll_path = ll_buf[0..ll_len];
+
+    var outcome = try runArgv(allocator, &.{
+        squidcBinary(), "compile", fixture, "-o", ll_path,
+    });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"type\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null);
+}
