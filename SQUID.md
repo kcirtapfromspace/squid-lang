@@ -35,15 +35,45 @@ Deferred until v0 ships. To revisit before v0.2.
 
 ## Phased roadmap
 
+### Shipped (host-language compiler in Zig)
+
 | Phase | Goal | Status |
 |-------|------|--------|
-| 0 | Scaffold + lexer | in progress |
-| 1 | Parser + tree-walking interpreter (`fib(30)` works) | pending |
-| 2 | Effect system (the differentiator) | pending |
-| 3 | Real type system (HM-ish inference, sum types, exhaustiveness) | pending |
-| 4 | LLM ergonomics (contracts, JSON diagnostics, formatter, LSP) | pending |
-| 5 | LLVM backend | pending |
-| 6 | Stdlib + benchmarks vs C/Rust/Zig | pending |
+| 0 | Scaffold + lexer | done |
+| 1 | Parser + tree-walking interpreter (`fib(30)` works) | done |
+| 2 | Effect system (the differentiator) | done |
+| 3 | Real type system (HM-ish inference, sum types, exhaustiveness) | done |
+| 4 | LLM ergonomics (JSON diagnostics + Phase 3 errata) | done |
+| 4.5 | Formatter (lexer comment side-channel + `squidc fmt`) | done |
+| 4.6 | Contracts (`requires` / `ensures` runtime-checked) | done |
+| 4.7 | LSP (`squidc lsp`, JSON-RPC stdio, diagnostics + hover + formatting) | done |
+| 5 | LLVM backend (`squidc compile`, opaque-pointer LLVM-C) | done |
+| 6 | Stdlib (allocator + 8 builtins + real `read_file`) + benchmarks corpus | done |
+| 7 | `defer` keyword (frame-owned, lexical-scope-correct under shadowing) | done |
+
+### Path to self-hosting (Squid compiler written in Squid)
+
+The current Zig implementation is ~5500 LOC. To rewrite the compiler in Squid we need, at minimum: error propagation (`Result`), generic collections (`Vec`/`HashMap`), source-level imports, richer string and arithmetic ops, and an FFI or alternate backend. Phases 8–15 are the gating sequence.
+
+| Phase | Goal | Why it gates self-hosting |
+|-------|------|---------------------------|
+| 8 | `Result(T, E)` + builtins-returning-enums | Replaces `read_file`'s fail-fast trap model; gives idiomatic error propagation. Requires widening `BuiltinTypeRef` past primitives. |
+| 9 | Function-level generics (monomorphization) | Without generics, every collection has to be hand-monomorphized. Single biggest unblock. |
+| 10 | Collections: `Vec(T)`, `HashMap(K, V)` | Compiler needs token lists, AST node arenas, scope tables, type tables, error lists. |
+| 11 | Source-level `import` (file = module) | Today everything is one file. The Zig compiler is ~25 files; Squid compiler will be similar. |
+| 12 | String ops: `split`, `find`, `index_of`, codepoint iteration | Needed for tokenization, parsing, error rendering. Today only byte-level `str_at`. |
+| 13 | Arithmetic + bit ops: `*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>` | Needed for hashing, type encoding, span arithmetic. Currently only `+`/`-`/`==`/`!=`/`<`/`>`/etc. |
+| 14 | `write_file`, `spawn_process`, `Result`-returning fs | Compiler driver needs to write `.ll` and shell out to `clang`. |
+| 15 | Backend choice: FFI to LLVM-C **OR** Squid→C source emitter | LLVM-C bindings need a real FFI story (open question #5 in this doc). C-source emission sidesteps it but is a separate codegen. |
+
+### Stretch (post-self-hosting v1)
+
+| Phase | Goal |
+|-------|------|
+| 16+ | Closures / first-class functions; method syntax; traits or interfaces |
+| 17+ | Concurrency (open question #3); memory safety beyond manual `defer` (open question #4) |
+| 18+ | Effect polymorphism (open question #2); `errdefer`; block-form `defer { ... }` |
+| 19+ | Real `get` / HTTP (TLS dependency story); package manager; cross-compilation |
 
 ## Example (target syntax)
 

@@ -63,9 +63,22 @@ Each `codex exec` is a separate process — Codex has no memory across calls. Th
 
 ## Phase 8 kickoff
 
-Phase 7 `defer` is now closed (Round 1 design + Codex critique + Claude lock, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up). Phase 7 landed the Round 1 lock with one Round 3 critical fix-up: `defer` keyword end-to-end (lexer/parser/AST/type-check/effect-check/interpreter/codegen/formatter/S-expr/LSP), frame-owned defer stack with **per-defer `binding_mark` capture** so outer-scope defers don't resolve to inner-scope `let` shadows on early-return paths. Defers fire LIFO across nested scopes, AFTER successful ensures, and ALL traps skip pending defers. Zig-like evaluation-time semantics (re-evaluates against the registration-site binding scope at firing time). No new diagnostic codes (count stays 4/17/32/3/4 = 60); no new C runtime helpers. New `docs/defer.md` source-of-truth. Pick up next:
+Phase 7 `defer` is now closed (Round 1 design + Codex critique + Claude lock, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up). Phase 7 landed the Round 1 lock with one Round 3 critical fix-up: `defer` keyword end-to-end (lexer/parser/AST/type-check/effect-check/interpreter/codegen/formatter/S-expr/LSP), frame-owned defer stack with **per-defer `binding_mark` capture** so outer-scope defers don't resolve to inner-scope `let` shadows on early-return paths. Defers fire LIFO across nested scopes, AFTER successful ensures, and ALL traps skip pending defers. Zig-like evaluation-time semantics (re-evaluates against the registration-site binding scope at firing time). No new diagnostic codes (count stays 4/17/32/3/4 = 60); no new C runtime helpers. New `docs/defer.md` source-of-truth.
 
-- **Phase 8 (TBD scope)**: Candidates per Phase 6 + Phase 7 deferral lists — `Result(T, E)` + builtins-returning-enums (the path off fail-fast `read_file`; requires widening `BuiltinTypeRef` beyond primitives at `src/builtins.zig:4-9`), fn-level generics (the path to `unwrap_or<T>` / a real `List(T)`), source-level imports (file = module per `SQUID.md:23`, currently builtins-only), real `get` (HTTP — TLS dependency story), collections (`Vec`/`Map`, blocked on fn-generics + allocator-realloc ABI), or `errdefer` / block-form `defer { ... }` (only worth doing post-`Result`). Pick scope at Phase 8 design round.
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~5500 LOC. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` → fn-generics → collections → imports → string ops → arithmetic/bit ops → fs/process builtins → backend FFI-or-C-source-emit. Phases must land roughly in this order: each unblocks the next.
+
+Where Squid stands vs Rust/Zig at end of Phase 7: in the same complexity class on micro-benchmarks (latest `zig build bench` numbers in `bench/results.tsv`), genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, but missing fn-generics, collections, FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, and most of a stdlib. Pre-v0 prototype.
+
+### Phase 8 — recommended scope: `Result(T, E)` + builtins-returning-enums
+
+Smallest of the gating items, biggest immediate user-visible win. Concrete deliverable: `read_file` returns `Result(str, FsError)` instead of trapping; user code does `match read_file(a, path) { Ok(s) => ..., Err(e) => ... }`. Requires widening `BuiltinTypeRef` past primitives at `src/builtins.zig:4-9` so a builtin can declare a stdlib-enum return type. Two design questions to settle in Round 1:
+
+1. **`Result` as stdlib enum vs. compiler-built-in.** Stdlib enum needs the `import` machinery from Phase 11 to be usable by user code; compiler-built-in skips that but creates a "magic" type.
+2. **Error variant shape.** A single `FsError` enum with variants for ENOENT / EACCES / EISDIR / etc., or a generic `OsError` carrying the strerror string?
+
+Other Phase 8 candidates if Codex pushes back: fn-generics (Phase 9 candidate; bigger but unblocks more), or a small stdlib expansion like `*`/`/`/`%` arithmetic (cheap, but doesn't unblock self-hosting on its own).
 
 Specific Phase 4 deferrals that the next phase should pick up:
 - **`cannot_infer_variant_type` JSON still borrows source slices** — Claude Round 4 review flagged this. Other kinds were widened to arena-owned snapshots; this one was missed. Cheap follow-up.
