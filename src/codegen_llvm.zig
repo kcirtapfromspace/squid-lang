@@ -122,6 +122,26 @@ const RuntimeFns = struct {
     str_free_value: llvm.LLVMValueRef,
     read_file_type: llvm.LLVMTypeRef,
     read_file_value: llvm.LLVMValueRef,
+    vec_new_type: llvm.LLVMTypeRef,
+    vec_new_value: llvm.LLVMValueRef,
+    vec_push_type: llvm.LLVMTypeRef,
+    vec_push_value: llvm.LLVMValueRef,
+    vec_get_type: llvm.LLVMTypeRef,
+    vec_get_value: llvm.LLVMValueRef,
+    vec_len_type: llvm.LLVMTypeRef,
+    vec_len_value: llvm.LLVMValueRef,
+    vec_free_type: llvm.LLVMTypeRef,
+    vec_free_value: llvm.LLVMValueRef,
+    hashmap_new_type: llvm.LLVMTypeRef,
+    hashmap_new_value: llvm.LLVMValueRef,
+    hashmap_insert_type: llvm.LLVMTypeRef,
+    hashmap_insert_value: llvm.LLVMValueRef,
+    hashmap_get_type: llvm.LLVMTypeRef,
+    hashmap_get_value: llvm.LLVMValueRef,
+    hashmap_len_type: llvm.LLVMTypeRef,
+    hashmap_len_value: llvm.LLVMValueRef,
+    hashmap_free_type: llvm.LLVMTypeRef,
+    hashmap_free_value: llvm.LLVMValueRef,
 };
 
 const VariantLayout = struct {
@@ -310,6 +330,16 @@ const Codegen = struct {
         const str_slice_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_free_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty };
         const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
+        const vec_new_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const vec_push_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
+        const vec_get_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty };
+        const vec_len_params = [_]llvm.LLVMTypeRef{self.ptr_ty};
+        const vec_free_params = [_]llvm.LLVMTypeRef{self.ptr_ty};
+        const hashmap_new_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty, self.i32_ty };
+        const hashmap_insert_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
+        const hashmap_get_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.ptr_ty };
+        const hashmap_len_params = [_]llvm.LLVMTypeRef{self.ptr_ty};
+        const hashmap_free_params = [_]llvm.LLVMTypeRef{self.ptr_ty};
 
         const c_allocator_type = llvm.functionType(self.ptr_ty, &c_allocator_params, false);
         const print_type = llvm.functionType(self.void_ty, &print_params, false);
@@ -324,6 +354,16 @@ const Codegen = struct {
         const str_slice_type = llvm.functionType(self.str_ty, &str_slice_params, false);
         const str_free_type = llvm.functionType(self.void_ty, &str_free_params, false);
         const read_file_type = llvm.functionType(self.str_ty, &read_file_params, false);
+        const vec_new_type = llvm.functionType(self.ptr_ty, &vec_new_params, false);
+        const vec_push_type = llvm.functionType(self.void_ty, &vec_push_params, false);
+        const vec_get_type = llvm.functionType(self.i32_ty, &vec_get_params, false);
+        const vec_len_type = llvm.functionType(self.i64_ty, &vec_len_params, false);
+        const vec_free_type = llvm.functionType(self.void_ty, &vec_free_params, false);
+        const hashmap_new_type = llvm.functionType(self.ptr_ty, &hashmap_new_params, false);
+        const hashmap_insert_type = llvm.functionType(self.void_ty, &hashmap_insert_params, false);
+        const hashmap_get_type = llvm.functionType(self.i32_ty, &hashmap_get_params, false);
+        const hashmap_len_type = llvm.functionType(self.i64_ty, &hashmap_len_params, false);
+        const hashmap_free_type = llvm.functionType(self.void_ty, &hashmap_free_params, false);
         _ = void_params;
 
         return .{
@@ -353,6 +393,26 @@ const Codegen = struct {
             .str_free_value = llvm.addFunction(self.llvm_module, "squid_str_free", str_free_type),
             .read_file_type = read_file_type,
             .read_file_value = llvm.addFunction(self.llvm_module, "squid_read_file", read_file_type),
+            .vec_new_type = vec_new_type,
+            .vec_new_value = llvm.addFunction(self.llvm_module, "squid_vec_new", vec_new_type),
+            .vec_push_type = vec_push_type,
+            .vec_push_value = llvm.addFunction(self.llvm_module, "squid_vec_push", vec_push_type),
+            .vec_get_type = vec_get_type,
+            .vec_get_value = llvm.addFunction(self.llvm_module, "squid_vec_get", vec_get_type),
+            .vec_len_type = vec_len_type,
+            .vec_len_value = llvm.addFunction(self.llvm_module, "squid_vec_len", vec_len_type),
+            .vec_free_type = vec_free_type,
+            .vec_free_value = llvm.addFunction(self.llvm_module, "squid_vec_free", vec_free_type),
+            .hashmap_new_type = hashmap_new_type,
+            .hashmap_new_value = llvm.addFunction(self.llvm_module, "squid_hashmap_new", hashmap_new_type),
+            .hashmap_insert_type = hashmap_insert_type,
+            .hashmap_insert_value = llvm.addFunction(self.llvm_module, "squid_hashmap_insert", hashmap_insert_type),
+            .hashmap_get_type = hashmap_get_type,
+            .hashmap_get_value = llvm.addFunction(self.llvm_module, "squid_hashmap_get", hashmap_get_type),
+            .hashmap_len_type = hashmap_len_type,
+            .hashmap_len_value = llvm.addFunction(self.llvm_module, "squid_hashmap_len", hashmap_len_type),
+            .hashmap_free_type = hashmap_free_type,
+            .hashmap_free_value = llvm.addFunction(self.llvm_module, "squid_hashmap_free", hashmap_free_type),
         };
     }
 
@@ -717,6 +777,88 @@ const Codegen = struct {
                 const path = self.strParts(args[1]);
                 return try self.lowerReadFile(expr, args[0], path, node.span);
             }
+            if (std.mem.eql(u8, node.callee.name, "vec_new")) {
+                const type_args = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{
+                    args[0],
+                    self.constI64(try self.abiSizeBytes(type_args[0])),
+                    self.constI32(node.span.start),
+                    self.constI32(node.span.end),
+                };
+                return llvm.buildCall2(self.builder, self.runtime.vec_new_type, self.runtime.vec_new_value, &runtime_args, "vec.new");
+            }
+            if (std.mem.eql(u8, node.callee.name, "vec_push")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const elem_ptr = try self.valuePointer(self.check_result.typeOf(node.args[1]) orelse self.err_type, args[1], "vec.elem");
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], elem_ptr, self.constI32(node.span.start), self.constI32(node.span.end) };
+                _ = llvm.buildCall2(self.builder, self.runtime.vec_push_type, self.runtime.vec_push_value, &runtime_args, "");
+                return llvm.getUndef(self.unit_ty);
+            }
+            if (std.mem.eql(u8, node.callee.name, "vec_get")) {
+                const type_args = try self.collectionBuiltinTypeArgs(expr);
+                return try self.lowerCollectionGet(
+                    expr,
+                    type_args[0],
+                    self.runtime.vec_get_type,
+                    self.runtime.vec_get_value,
+                    &.{ args[0], args[1] },
+                    "vec.get",
+                );
+            }
+            if (std.mem.eql(u8, node.callee.name, "vec_len")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{args[0]};
+                return llvm.buildCall2(self.builder, self.runtime.vec_len_type, self.runtime.vec_len_value, &runtime_args, "vec.len");
+            }
+            if (std.mem.eql(u8, node.callee.name, "vec_free")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{args[0]};
+                _ = llvm.buildCall2(self.builder, self.runtime.vec_free_type, self.runtime.vec_free_value, &runtime_args, "");
+                return llvm.getUndef(self.unit_ty);
+            }
+            if (std.mem.eql(u8, node.callee.name, "hashmap_new")) {
+                const type_args = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{
+                    args[0],
+                    self.constI64(try self.abiSizeBytes(type_args[0])),
+                    self.constI64(try self.abiSizeBytes(type_args[1])),
+                    self.constI32(@intCast(hashMapKeyKind(type_args[0]))),
+                    self.constI32(node.span.start),
+                    self.constI32(node.span.end),
+                };
+                return llvm.buildCall2(self.builder, self.runtime.hashmap_new_type, self.runtime.hashmap_new_value, &runtime_args, "hashmap.new");
+            }
+            if (std.mem.eql(u8, node.callee.name, "hashmap_insert")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const key_ptr = try self.valuePointer(self.check_result.typeOf(node.args[1]) orelse self.err_type, args[1], "hashmap.key");
+                const value_ptr = try self.valuePointer(self.check_result.typeOf(node.args[2]) orelse self.err_type, args[2], "hashmap.value");
+                const runtime_args = [_]llvm.LLVMValueRef{ args[0], key_ptr, value_ptr, self.constI32(node.span.start), self.constI32(node.span.end) };
+                _ = llvm.buildCall2(self.builder, self.runtime.hashmap_insert_type, self.runtime.hashmap_insert_value, &runtime_args, "");
+                return llvm.getUndef(self.unit_ty);
+            }
+            if (std.mem.eql(u8, node.callee.name, "hashmap_get")) {
+                const type_args = try self.collectionBuiltinTypeArgs(expr);
+                const key_ptr = try self.valuePointer(type_args[0], args[1], "hashmap.key");
+                return try self.lowerCollectionGet(
+                    expr,
+                    type_args[1],
+                    self.runtime.hashmap_get_type,
+                    self.runtime.hashmap_get_value,
+                    &.{ args[0], key_ptr },
+                    "hashmap.get",
+                );
+            }
+            if (std.mem.eql(u8, node.callee.name, "hashmap_len")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{args[0]};
+                return llvm.buildCall2(self.builder, self.runtime.hashmap_len_type, self.runtime.hashmap_len_value, &runtime_args, "hashmap.len");
+            }
+            if (std.mem.eql(u8, node.callee.name, "hashmap_free")) {
+                _ = try self.collectionBuiltinTypeArgs(expr);
+                const runtime_args = [_]llvm.LLVMValueRef{args[0]};
+                _ = llvm.buildCall2(self.builder, self.runtime.hashmap_free_type, self.runtime.hashmap_free_value, &runtime_args, "");
+                return llvm.getUndef(self.unit_ty);
+            }
             if (std.mem.eql(u8, node.callee.name, "get")) {
                 return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = node.span } });
             }
@@ -735,6 +877,80 @@ const Codegen = struct {
             .ptr = llvm.buildExtractValue(self.builder, value, 0, "str.ptr"),
             .len = llvm.buildExtractValue(self.builder, value, 1, "str.len"),
         };
+    }
+
+    fn collectionBuiltinTypeArgs(self: *Codegen, expr: *const ast.Expr) ![]const *const Type {
+        const inst = self.check_result.builtin_call_instantiations.get(expr) orelse unreachable;
+        return self.substituteTypeArgs(inst.type_args);
+    }
+
+    fn substituteTypeArgs(self: *Codegen, type_args: []const *const Type) ![]const *const Type {
+        var out = try self.arena.alloc(*const Type, type_args.len);
+        for (type_args, 0..) |arg, i| {
+            out[i] = try self.substitute(arg);
+        }
+        return out;
+    }
+
+    fn valuePointer(
+        self: *Codegen,
+        ty: *const Type,
+        value: llvm.LLVMValueRef,
+        name: []const u8,
+    ) !llvm.LLVMValueRef {
+        const concrete = try self.substitute(ty);
+        if ((try self.abiSizeBytes(concrete)) == 0) return llvm.constNull(self.ptr_ty);
+        const name_z = try self.arena.dupeZ(u8, name);
+        const slot = try self.createScratchAlloca(concrete, name_z);
+        _ = llvm.buildStore(self.builder, value, slot.ptr);
+        return slot.ptr;
+    }
+
+    fn lowerCollectionGet(
+        self: *Codegen,
+        expr: *const ast.Expr,
+        payload_ty: *const Type,
+        fn_type: llvm.LLVMTypeRef,
+        fn_value: llvm.LLVMValueRef,
+        prefix_args: []const llvm.LLVMValueRef,
+        name: [*:0]const u8,
+    ) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const result_slot = try self.createScratchAlloca(result_type, "collection.get.result");
+        const out_ptr = if ((try self.abiSizeBytes(payload_ty)) == 0)
+            llvm.constNull(self.ptr_ty)
+        else
+            (try self.createScratchAlloca(payload_ty, "collection.get.out")).ptr;
+
+        var runtime_args = try self.arena.alloc(llvm.LLVMValueRef, prefix_args.len + 1);
+        for (prefix_args, 0..) |arg, i| runtime_args[i] = arg;
+        runtime_args[prefix_args.len] = out_ptr;
+        const found_i32 = llvm.buildCall2(self.builder, fn_type, fn_value, runtime_args, name);
+        const found = llvm.buildICmp(self.builder, llvm.int_ne, found_i32, self.constI32(0), "collection.found");
+
+        const fn_current = self.current_fn orelse unreachable;
+        const some_block = llvm.appendBasicBlockInContext(self.context, fn_current, "collection.some");
+        const none_block = llvm.appendBasicBlockInContext(self.context, fn_current, "collection.none");
+        const done_block = llvm.appendBasicBlockInContext(self.context, fn_current, "collection.end");
+        _ = llvm.buildCondBr(self.builder, found, some_block, none_block);
+
+        llvm.positionBuilderAtEnd(self.builder, some_block);
+        const payload = if ((try self.abiSizeBytes(payload_ty)) == 0)
+            llvm.getUndef(try self.lowerType(payload_ty, .value))
+        else
+            llvm.buildLoad2(self.builder, try self.lowerType(payload_ty, .value), out_ptr, "collection.payload");
+        const some_payloads = [_]llvm.LLVMValueRef{payload};
+        const some_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &some_payloads);
+        _ = llvm.buildStore(self.builder, some_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, none_block);
+        const none_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &.{});
+        _ = llvm.buildStore(self.builder, none_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, done_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "collection.result");
     }
 
     fn lowerReadFile(
@@ -993,7 +1209,7 @@ const Codegen = struct {
                 break :blk llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.eq.bool");
             },
             .enum_ => try self.emitEnumEquality(ty, lhs, rhs),
-            .unit_, .type_param, .err_ => unreachable,
+            .unit_, .builtin_vec, .builtin_hashmap, .type_param, .err_ => unreachable,
         };
     }
 
@@ -1174,6 +1390,7 @@ const Codegen = struct {
             .str_ => self.str_ty,
             .allocator_ => self.ptr_ty,
             .unit_ => if (use == .return_) self.void_ty else self.unit_ty,
+            .builtin_vec, .builtin_hashmap => self.ptr_ty,
             .enum_ => (try self.layoutEnum(ty)).llvm_type,
             .type_param => |type_param| {
                 if (type_param.owner == .fn_ and self.active_fn_decl_index != null and type_param.decl_index == self.active_fn_decl_index.?) {
@@ -1252,11 +1469,24 @@ const Codegen = struct {
         return switch (ty.*) {
             .i64_, .bool_, .allocator_ => 1,
             .str_ => 2,
+            .builtin_vec, .builtin_hashmap => 1,
             .unit_ => 0,
             .enum_ => blk: {
                 const layout = try self.layoutEnum(ty);
                 break :blk 1 + layout.payload_words;
             },
+            .type_param, .err_ => unreachable,
+        };
+    }
+
+    fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
+        const concrete = try self.substitute(ty);
+        return switch (concrete.*) {
+            .i64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .bool_ => 1,
+            .str_ => 16,
+            .unit_ => 0,
+            .enum_ => 8 * try self.typeWordSize(concrete),
             .type_param, .err_ => unreachable,
         };
     }
@@ -1275,6 +1505,21 @@ const Codegen = struct {
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
         if (std.mem.eql(u8, type_expr.name, "unit")) return self.unit_type;
+        if (std.mem.eql(u8, type_expr.name, "Vec")) {
+            return self.allocType(.{
+                .builtin_vec = .{
+                    .elem = try self.resolveTypeExpr(type_expr.args[0], context),
+                },
+            });
+        }
+        if (std.mem.eql(u8, type_expr.name, "HashMap")) {
+            return self.allocType(.{
+                .builtin_hashmap = .{
+                    .key = try self.resolveTypeExpr(type_expr.args[0], context),
+                    .value = try self.resolveTypeExpr(type_expr.args[1], context),
+                },
+            });
+        }
 
         const decl_index = self.findEnumDeclIndex(type_expr.name) orelse unreachable;
         var type_args = try self.arena.alloc(*const Type, type_expr.args.len);
@@ -1427,6 +1672,18 @@ const Codegen = struct {
                     try self.writeMangleSegment(w, payload);
                 }
             },
+            .builtin_vec => |vec_ty| {
+                try w.writeAll("3_Vec");
+                const payload = try self.typeManglePayload(vec_ty.elem);
+                try self.writeMangleSegment(w, payload);
+            },
+            .builtin_hashmap => |map_ty| {
+                try w.writeAll("7_HashMap");
+                const key = try self.typeManglePayload(map_ty.key);
+                const value = try self.typeManglePayload(map_ty.value);
+                try self.writeMangleSegment(w, key);
+                try self.writeMangleSegment(w, value);
+            },
             .type_param, .err_ => unreachable,
         }
     }
@@ -1444,7 +1701,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .err_ => false,
+            .unit_, .builtin_vec, .builtin_hashmap, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -1616,6 +1873,14 @@ fn isUnit(ty: *const Type) bool {
     return switch (ty.*) {
         .unit_ => true,
         else => false,
+    };
+}
+
+fn hashMapKeyKind(ty: *const Type) u32 {
+    return switch (ty.*) {
+        .i64_ => 0,
+        .str_ => 1,
+        else => unreachable,
     };
 }
 

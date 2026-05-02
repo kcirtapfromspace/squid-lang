@@ -445,7 +445,7 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
         std.process.exit(1);
     }
 
-    const result = try squid.runWithIo(io, gpa, &parse_result.module);
+    const result = try squid.runWithIo(io, gpa, &parse_result.module, &check_result);
     switch (result) {
         .ok => |n| {
             var stdout_buf: [64]u8 = undefined;
@@ -771,6 +771,28 @@ fn writeTypeError(
         .eq_unsupported_type => |x| {
             try w.writeAll("type error: eq_unsupported_type: `");
             try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .eq_unsupported_collection => |x| {
+            try w.writeAll("type error: eq_unsupported_collection: `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(source, x.fn_name_span),
+                x.fn_name_span.start,
+                x.fn_name_span.end,
+                x.span.start,
+                x.span.end,
+            });
+        },
+        .hashmap_unsupported_key => |x| {
+            try w.writeAll("type error: hashmap_unsupported_key: key `");
+            try squid.formatType(x.key_type, module, w);
             try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
                 sliceSpan(source, x.fn_name_span),
                 x.fn_name_span.start,

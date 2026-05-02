@@ -1,0 +1,10 @@
+fn noop() -> unit {
+}
+
+fn main() !alloc -> i64 {
+    let v: Vec(unit) = vec_new(c_allocator())
+    vec_push(v, noop())
+    let n = vec_len(v)
+    vec_free(v)
+    return n
+}

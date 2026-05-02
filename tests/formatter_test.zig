@@ -210,6 +210,20 @@ test "unary expr: no space between - and operand" {
     );
 }
 
+test "collections: Vec type expression formats canonically" {
+    try expectFormat(
+        "fn f()->Vec(i64){return vec_new(c_allocator())}\n",
+        "fn f() -> Vec(i64) {\n    return vec_new(c_allocator())\n}\n",
+    );
+}
+
+test "collections: HashMap type expression formats canonically" {
+    try expectFormat(
+        "fn f()->HashMap(str,Vec(i64)){return hashmap_new(c_allocator())}\n",
+        "fn f() -> HashMap(str, Vec(i64)) {\n    return hashmap_new(c_allocator())\n}\n",
+    );
+}
+
 test "enum: nullary variants always vertical with trailing comma" {
     try expectFormat(
         "enum Color { red, green, blue }\nfn main() -> i64 { return 0 }\n",

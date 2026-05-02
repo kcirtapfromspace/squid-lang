@@ -10043,3 +10043,1196 @@ Applied 3 of Codex's 4 coverage gaps inline; deferred the 4th as a Phase 9.5 nit
 Net Phase 9 delta vs. Phase 8 baseline: **+36 default, +48 LLVM**. Slightly higher than the locked +35/+46 target after the +3 coverage tests landed; well within the ±3 acceptance band.
 
 Phase 9 closeable. Round 3 cross-review converged in one pass (with the same fix-up-then-commit pattern as Phase 7's shadow regression and Phase 8's fd-quota swap — except this round's gaps were coverage-only, no implementation bugs). RESUME.md to be updated to mark Phase 9 done.
+
+## Phase 10 Round 1 — Design proposal (Claude)
+
+Phase 9 closed with function-level generics (monomorphization), `Option(T)` as the third synthetic stdlib enum, six synthetic stdlib generic helpers, and length-prefix mangling. The strategic-roadmap commit (`231b052`) and the Phase 9 close commit (`3aeace7`) lock the next phase as **collections: `Vec(T)` and `HashMap(K, V)`** — the third of the eight gating items between the current Zig-hosted compiler and a Squid compiler written in Squid itself (`SQUID.md:55-67`). Phase 9 made `unwrap_or<T>` / `is_ok<T, E>` / etc. writable in the user-visible language; Phase 10 ships the heap-backed collections that the self-hosting compiler needs for token lists, AST node arenas, scope tables, type tables, and error lists. Without collections, the path forward is hand-rolled linked structures or fixed-size arrays — neither of which scales to a real compiler.
+
+The constraint-driven shape: Squid has no struct type, no pointer type, no reference type, and no method dispatch. `Vec(T)` and `HashMap(K, V)` therefore cannot be expressed in user-spellable Squid syntax — a `Vec(T)` is fundamentally a `(data_ptr, len, cap, allocator_ptr)` quadruple, three of those four fields have no surface representation. They must enter the language as **opaque builtin generic types** alongside the existing builtin scalar types (`i64`, `bool`, `str`, `unit`, `allocator`) and the synthetic stdlib enums (`Result`, `FsError`, `Option`), with all operations exposed as generic builtins (`vec_new<T>`, `vec_push<T>`, `vec_get<T>`, ...). The compiler knows their layout for codegen; the runtime owns the heap data; users see only the type name and the operation set.
+
+**Proposed Phase 10 scope**: `Vec(T)` and `HashMap(K, V)` as opaque builtin generic types; 5 generic builtins per type (10 total) covering construct / push-or-insert / get / len / free; SquidAllocator C ABI extended with `realloc` (intentionally breaking Phase 6's "alloc + free only" lock — Phase 6 explicitly called that lock "minimal v0," not permanent); HashMap's K constrained to `i64` or `str` at compile time via a new diagnostic `TYP_HASHMAP_UNSUPPORTED_KEY`; Vec push/insert traps on OOM via the existing `squid_alloc_failed` path (locked v0 trap model — Result-returning push deferred to post-fault-injection-harness); functional-API value semantics (push/insert return a new collection value with updated metadata, users reassign); explicit-while-loop iteration in v0 (for-in syntax stays Phase 16+ when method dispatch lands); two new reserved names (`Vec`, `HashMap`); one new diagnostic code; new `docs/collections.md` source-of-truth.
+
+NO struct type, NO ptr type, NO reference semantics, NO method dispatch, NO trait/interface bounds, NO for-in syntax, NO set/swap/insert-shift/remove-shift Vec ops in v0 (push/get/len/free is the minimum), NO Result-returning push (trap on OOM), NO HashMap iteration (lookup-only), NO HashMap key types beyond `i64` and `str` (no enum-as-key, no nested-collection-as-key).
+
+### Why collections is the right Phase 10 scope (vs. alternatives)
+
+The remaining gating items in `SQUID.md:55-67`, scored against "what is the smallest scope that materially advances self-hosting":
+
+- **Source-level `import` (Phase 11 candidate).** Decoupled from collections; either could come first in principle. But the self-hosting compiler is ~6500 LOC across what will likely be ~25 files — the multi-file machinery (path resolution, cycle detection, missing-module diagnostics, deferred-typecheck-across-files) is a bigger surface than `Vec` / `HashMap` and pays off only when the compiler is being rewritten in Squid. Collections pay off **immediately** on the existing single-file corpus (the bench/wordcount fixture would become an order of magnitude cleaner) and unblock the per-file compiler structure that Phase 11 imports operate on. Collections first; imports next.
+- **String ops (Phase 12 candidate).** Independent of collections. Cheap individually (`str_split`, `str_find`, `str_index_of`, codepoint iteration) but doesn't unblock the compiler structurally — the lexer can already byte-march through source via `str_at`/`str_len`. Pair with collections only if it falls out for free; nothing about Phase 10 forces it.
+- **Arithmetic + bit ops (Phase 13 candidate).** Independent. `*`/`/`/`%`/bit-ops needed for hashing and span arithmetic; without them the HashMap hash function is awkward (would have to fall back to repeated addition for multiplication or pick a hash that uses only `+`/`-`/`==`). This is the strongest argument for *bundling* arithmetic with HashMap — but the v0 hash for i64 can be identity (for now; weak distribution is fine on small tables) and the v0 hash for str can be rolling-add via FNV-style `(h + byte) << 1`-equivalent (or simpler: just `h + byte * 31` when `*` lands in Phase 13 — for v0, ship `h + byte` and accept poor distribution for long strings, retest after Phase 13). Lock arithmetic stays Phase 13. Document the v0 hash limitation in `docs/collections.md`.
+- **`write_file` / `spawn_process` (Phase 14 candidate).** Independent. Compiler-driver-level need (writing `.ll` files and shelling out to `clang`) — only matters at the end of the self-hosting path, after the compiler can parse / typecheck / codegen Squid. Collections precede this by definition.
+- **Backend FFI vs. C-source emit (Phase 15 candidate).** Terminal phase. Requires every other prerequisite landed. Don't reorder.
+- **`errdefer`.** Phase 8 unblocked. Bundling doubles interpreter and codegen surface; Phase 10's collections are already the largest single scope since Phase 5's LLVM backend (heap data, runtime ABI extension, +10 builtins, new opaque type kind, K-constraint diagnostic). Defer to Phase 10.5 if real demand surfaces.
+- **`option_map<T, U>` and other callback-taking generics.** Blocked on first-class fn types (Phase 16+). Phase 10 doesn't change the first-class-fn calculus.
+
+Collections is the right Phase 10 scope. It is the largest unbundling of stdlib ergonomics since Phase 5 and the last gating item before "compiler can be written in Squid is a question of files and string-handling, not language features." Codex confirm or push back on whether to split `Vec` and `HashMap` into two phases (Phase 10a/10b) instead of bundling — my read is that the runtime-ABI extension (realloc) and the opaque-builtin-generic-type machinery are shared infrastructure between them, so bundling amortizes the cost.
+
+### Surface (locked)
+
+Two new opaque generic type names usable in any TypeExpr position:
+
+```squid
+fn collect_tokens(a: allocator) -> Vec(i64) !alloc {
+    let v = vec_new<i64>(a)
+    let v = vec_push(v, 1)
+    let v = vec_push(v, 2)
+    return v
+}
+
+fn lookup_demo(a: allocator) -> bool !alloc {
+    let m = hashmap_new<str, i64>(a)
+    let m = hashmap_insert(m, "answer", 42)
+    return result_is_ok(some_dummy)  // placeholder for surface example
+}
+```
+
+`Vec` and `HashMap` are reserved-by-stdlib names; user-declared `enum Vec(T) { ... }` triggers `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 8 mechanism, no new diagnostic shape).
+
+**Why opaque builtin generic types and not stdlib enums.** Phase 8 / Phase 9 added stdlib enums (`Result`, `FsError`, `Option`) — they fit the byte-bag enum representation with tag + payload. `Vec` cannot fit that mold: it is fundamentally `(data_ptr, len, cap, allocator_ptr, elem_size)` — four pointers and two scalars. Squid has no pointer surface, so a user-spellable `enum Vec(T) { vec(ptr, i64, i64, allocator, i64) }` is unwritable. The cleanest path is a new type-system concept: opaque builtin generic types whose layout the compiler knows but whose internals are inaccessible from Squid. The user surface is *just* the type name (`Vec(T)`) and the operation set (`vec_new<T>` / `vec_push<T>` / ...).
+
+**Why functional-API value semantics for push/insert.** Squid is value-semantics throughout — `let v = ...; v = vec_push(v, x)` is the only way to mutate a binding (no reference semantics, no `&mut`). Push must return a new `Vec(T)` value. The underlying heap buffer may be the same (cap headroom available) or freshly allocated (grew past cap, old buffer freed); the returned Vec carries the new metadata. **Aliasing is the user's problem, not type-system-enforced** — same documented stance as Phase 6's `str_free` ownership rule (`docs/stdlib.md`). A user who writes `let v2 = v; v = vec_push(v, 1);` and then accesses `v2` is responsible for knowing whether the push grew the buffer (in which case `v2.data_ptr` is dangling). `docs/collections.md` documents this; the type system does not enforce it. Future Phase 16+ reference semantics or borrow-check could lift this.
+
+### Builtins (locked)
+
+Ten new builtins join the existing 12 in `src/builtins.zig`:
+
+| Builtin | Signature | Effects |
+|---|---|---|
+| `vec_new<T>` | `(allocator) -> Vec(T)` | `!alloc` |
+| `vec_push<T>` | `(Vec(T), T) -> Vec(T)` | `!alloc` |
+| `vec_get<T>` | `(Vec(T), i64) -> Option(T)` | (pure) |
+| `vec_len<T>` | `(Vec(T)) -> i64` | (pure) |
+| `vec_free<T>` | `(Vec(T)) -> unit` | `!alloc` |
+| `hashmap_new<K, V>` | `(allocator) -> HashMap(K, V)` | `!alloc` |
+| `hashmap_insert<K, V>` | `(HashMap(K, V), K, V) -> HashMap(K, V)` | `!alloc` |
+| `hashmap_get<K, V>` | `(HashMap(K, V), K) -> Option(V)` | (pure) |
+| `hashmap_len<K, V>` | `(HashMap(K, V)) -> i64` | (pure) |
+| `hashmap_free<K, V>` | `(HashMap(K, V)) -> unit` | `!alloc` |
+
+**Why prefix-disambiguated names** (`vec_push` not `Vec.push`): same argument as Phase 9's stdlib helpers (`option_unwrap_or`, `result_is_ok`). Squid has no method dispatch in v0; two same-named decls collide. When method syntax lands post-self-hosting, these migrate to `Vec<T>::push` / `HashMap<K,V>::insert` cleanly. Codex Phase 9 confirmed this trade-off; no reason to revisit.
+
+**Why these ten and not more**: minimum viable set for self-hosting. Token lists need push, get, len. AST arenas need push, get. Scope tables need insert, get. Error lists need push, len. Free at compiler exit. Set-by-index, pop, swap, clear, contains, remove, iteration, capacity-hint constructor — all defer to Phase 10.5 when concrete demand surfaces from the self-hosting prototype. The `with_capacity` constructor is the most likely Phase 10.5 add; for v0, first-push lazy-allocates from cap=0 → cap=8.
+
+**Why no `vec_at<T>(v, i) -> T` trapping variant**: forces users through the `Option(T)` path, which is the type-safe access pattern. Two parallel APIs (one trapping, one Option) doubles the surface for cosmetic ergonomics; defer until concrete need surfaces in self-hosting code. Same argument applies to `hashmap_get_or_trap`.
+
+**Why `vec_get<T>` is pure (no `!alloc` despite returning `Option(T)`)**: `Option(T)` is byte-bag enum representation with no heap allocation for the wrapper. The `T` payload is copied in by value. No allocator touch.
+
+**Why `vec_push<T>` is `!alloc`**: amortized realloc may allocate a new buffer. The "no realloc this call" case still consults the allocator field for the future-grow contract; effect-system simplicity favors marking the whole API `!alloc` even when individual calls don't allocate.
+
+`get` (the `!net` HTTP builtin) stays rejected with `CGN_BUILTIN_NOT_SUPPORTED` (no Phase 10 change; locked v0 non-goal per Phase 6).
+
+### `BuiltinTypeRef` widening (locked)
+
+Phase 8 widened `BuiltinTypeRef` from a closed enum to a tagged union with `.stdlib_enum: StdlibEnumRef` for Result/FsError/Option (`src/builtins.zig:4-11`). Phase 10 adds two more variants:
+
+```zig
+pub const BuiltinTypeRef = union(enum) {
+    i64_,
+    bool_,
+    str_,
+    allocator_,
+    unit_,
+    stdlib_enum: StdlibEnumRef,
+    vec_t: VecTypeRef,            // NEW Phase 10
+    hashmap_kv: HashMapTypeRef,   // NEW Phase 10
+};
+
+pub const VecTypeRef = struct {
+    elem: *const BuiltinTypeRef,
+};
+
+pub const HashMapTypeRef = struct {
+    key: *const BuiltinTypeRef,
+    value: *const BuiltinTypeRef,
+};
+```
+
+Boxed (`*const BuiltinTypeRef`) to break the recursive size cycle, mirroring how `StdlibEnumRef.args` is `[]const BuiltinTypeRef` (slice indirection breaks the cycle there; pointer indirection is the simplest fit for the single-elem `vec_t` case).
+
+`liftBuiltinType` (`src/type_check.zig`) gains arms for both new variants: `.vec_t` constructs `Type.builtin_vec{ elem: *const Type }`; `.hashmap_kv` constructs `Type.builtin_hashmap{ key: *const Type, value: *const Type }`. Codegen already knows how to lower these via the new type variants.
+
+`Type` (in `src/type_check.zig`) adds two parallel variants:
+
+```zig
+pub const Type = union(enum) {
+    // ... existing 14 ...
+    builtin_vec: struct { elem: *const Type },           // NEW
+    builtin_hashmap: struct { key: *const Type, value: *const Type },  // NEW
+};
+```
+
+`formatType` adds `Vec(<elem>)` and `HashMap(<key>, <value>)` rendering. `equal` adds structural equality for both. Hashing for memoization (used in monomorphization caches) follows the existing pattern.
+
+Reserved names: `Vec` and `HashMap` join `Result`, `FsError`, `Option` in the reserved-by-stdlib list at `src/type_check.zig` decl-validation. User-declared `enum Vec(T) { ... }` or `fn Vec() ...` triggers the existing `TYP_DECL_REDECLARED` code with `reserved_by_stdlib: true`. No new code needed.
+
+### Type-resolution for `Vec(T)` and `HashMap(K, V)` in TypeExpr position (locked)
+
+When `liftTypeExpr` (`src/type_check.zig`) encounters an identifier `Vec` followed by `(arg)`, it constructs `Type.builtin_vec{ elem: <recursively-lifted arg> }`. Arity is 1; `Vec()` (zero args) and `Vec(A, B)` (two args) emit existing `type_arg_arity_mismatch` (already in TYP code set; no new code).
+
+For `HashMap(K, V)` — arity 2. Same arity-mismatch code for wrong arity. **K-constraint check** runs at TypeExpr lift time:
+
+- If `K` lifts to `Type.i64_` or `Type.str_` → accept.
+- If `K` is a `Type.type_param` (declared in an enclosing generic fn) → defer to instantiation. This means a generic fn `fn make_map<K, V>(a: allocator) -> HashMap(K, V) !alloc { ... }` typechecks at decl time but rejects at the call site if K is bound to a non-supported type.
+- If `K` is anything else (`bool`, `unit`, `allocator`, `Vec(_)`, `HashMap(_,_)`, `Result(_,_)`, `FsError`, `Option(_)`, user enums) → emit `TYP_HASHMAP_UNSUPPORTED_KEY` immediately at the TypeExpr position.
+
+**Deferred check at instantiation time**: when monomorphization records a `FnCallInstantiation` for a fn whose signature uses `HashMap(T, V)` and T is bound to a non-supported type, the type-check pass that records the instantiation also checks K-supported-ness against the bound type and emits `TYP_HASHMAP_UNSUPPORTED_KEY` at the call site. Test fixture: `fn make_map<K, V>(a: allocator) -> HashMap(K, V) !alloc` called as `make_map<bool, i64>(...)` — error at the call site, message names `bool` as the unsupported K and points at the call.
+
+```zig
+.hashmap_unsupported_key: struct {
+    type_expr_span: Span,           // where the HashMap(K, V) appears (decl-time) or call site (instantiation-time)
+    key_type: []const u8,           // formatted, arena-owned
+    supported: []const []const u8,  // ["i64", "str"]
+},
+```
+
+JSON shape:
+```json
+{"phase":"type","code":"TYP_HASHMAP_UNSUPPORTED_KEY","fields":{"key_type":"bool","supported":["i64","str"]}}
+```
+
+This is the ONE new diagnostic code Phase 10 ships.
+
+### SquidAllocator C ABI extension (locked, BREAKING Phase 6 lock)
+
+Phase 6 locked `SquidAllocator` as `{ alloc, free }` with the explicit caveat "minimal v0 ABI, not permanent" (`runtime/squid_runtime.c:15-18`). Phase 10 adds `realloc`:
+
+```c
+typedef struct SquidAllocator {
+    void* (*alloc)(int64_t size);
+    void (*free)(void* ptr);
+    void* (*realloc)(void* ptr, int64_t old_size, int64_t new_size);  // NEW
+} SquidAllocator;
+```
+
+The libc-backed singleton (`squid_c_allocator_singleton`) wires `realloc` to a libc-realloc wrapper:
+
+```c
+static void* squid_libc_realloc(void* ptr, int64_t old_size, int64_t new_size) {
+    (void)old_size;  // libc realloc doesn't need it
+    if (new_size <= 0) {
+        free(ptr);
+        return NULL;
+    }
+    return realloc(ptr, (size_t)new_size);
+}
+```
+
+**Why both `old_size` and `new_size`** (and not just `new_size` like libc): future allocators (arena, slab, region) need both. `old_size` lets a slab allocator return ptr unchanged when `new_size` fits the existing slot, or memcpy + free the old slot when it doesn't. The libc wrapper ignores `old_size`; non-libc allocators don't.
+
+**Why this is breaking and acceptable**: Phase 6 explicitly called the `{ alloc, free }` lock "minimal v0 ABI." All allocator users in the v0 corpus are the bundled libc-backed singleton (`c_allocator()`); no third-party `SquidAllocator` impls exist. The break is internal-only. `docs/codegen.md` Phase 10 section documents the ABI extension with a "breaking change vs Phase 6" callout.
+
+**Why not avoid the break and implement Vec.push as alloc-new + memcpy + free-old**: that's quadratic without amortized doubling; the doubling has to happen at the new-buffer-size choice, which the runtime helper drives. The runtime helper needs realloc semantics regardless — either via the allocator's realloc fn pointer (one syscall on libc; potentially zero-copy on slab) or via alloc + memcpy + free (always two syscalls plus a copy). Extending the ABI is the right call; the internal-only break is cheap.
+
+### C runtime helpers (locked)
+
+`runtime/squid_runtime.c` (currently 292 LOC) gains a `SquidVec` struct, a `SquidHashMap` struct, and 10 helper fns:
+
+```c
+typedef struct {
+    void* data;
+    int64_t len;
+    int64_t cap;
+    SquidAllocator* a;
+    int64_t elem_size;
+} SquidVec;
+
+typedef struct {
+    void* keys;        // array of K, each elem_size = key_size
+    void* values;      // array of V, each elem_size = value_size
+    int8_t* states;    // 0=empty, 1=occupied, 2=tombstone (none in v0; v0 has no remove)
+    int64_t cap;       // power of 2; initial 16 on first insert; grow at 75% load
+    int64_t len;
+    SquidAllocator* a;
+    int64_t key_size;
+    int64_t value_size;
+    int32_t key_kind;  // 0=i64, 1=str
+} SquidHashMap;
+```
+
+Helpers (signatures reflect what codegen emits at the call-site instantiation):
+
+- `SquidVec squid_vec_new(SquidAllocator* a, int64_t elem_size)` — returns `{ NULL, 0, 0, a, elem_size }`.
+- `SquidVec squid_vec_push(SquidVec v, const void* elem_in, uint32_t span_start, uint32_t span_end)` — grows if `v.len == v.cap` (cap=0 → 8; else cap*2), traps via `squid_alloc_failed` on realloc failure, memcpy's elem_in to data + len*elem_size, returns updated Vec value.
+- `int32_t squid_vec_get(SquidVec v, int64_t i, void* out_buf)` — returns 0 if `i < 0 || i >= v.len` (caller wraps in `Option.none`); returns 1 and memcpy's data + i*elem_size to out_buf otherwise (caller wraps in `Option.some(out_buf)`).
+- `int64_t squid_vec_len(SquidVec v)` — returns `v.len`.
+- `void squid_vec_free(SquidVec v)` — `if (v.data != NULL) v.a->free(v.data);`.
+
+HashMap helpers parallel:
+
+- `SquidHashMap squid_hashmap_new(SquidAllocator* a, int64_t key_size, int64_t value_size, int32_t key_kind)` — returns empty map; lazy alloc on first insert.
+- `SquidHashMap squid_hashmap_insert(SquidHashMap m, const void* key_in, const void* value_in, uint32_t span_start, uint32_t span_end)` — traps on alloc failure during grow; overwrites on key match; returns updated map.
+- `int32_t squid_hashmap_get(SquidHashMap m, const void* key_in, void* out_buf)` — open-addressing linear probe; returns 0 if not found, 1 + memcpy to out_buf if found.
+- `int64_t squid_hashmap_len(SquidHashMap m)` — returns `m.len`.
+- `void squid_hashmap_free(SquidHashMap m)` — frees keys, values, states.
+
+**Hash function v0**: i64 key uses identity (`(uint64_t)k`); str key uses additive `h = 0; for (i = 0; i < len; i++) h = h + (uint8_t)s[i];` (genuinely poor distribution on long strings — locked v0 limitation, document in `docs/collections.md` and revisit when Phase 13 lands `*` and bit-ops; FNV-1a or DJB2 then). For v0 corpus and self-hosting prototype use cases (scope tables with short identifier keys), additive hash is adequate.
+
+**Eq function**: i64 uses `==`; str uses `memcmp`.
+
+**Probe**: linear probing with 75% load factor; grow triggers double-cap rehash.
+
+**Allocation strategy**: Vec lazy-allocs on first push (cap 0 → 8). HashMap lazy-allocs on first insert (cap 0 → 16; power-of-two for fast modulo via `& (cap - 1)` once Phase 13 ships bit-and; for v0 use `% cap`).
+
+C runtime LOC delta target: 292 → ~520 (+228: SquidVec, SquidHashMap, libc realloc wrapper, 10 helper fns).
+
+### Codegen monomorphization (locked)
+
+The 10 new builtins are generic — codegen instantiates them at each call site like any other generic fn. But the bodies are **C runtime calls**, not Squid expressions, so the codegen path is closer to `squid_str_concat` lowering than to `option_unwrap_or` body-walking.
+
+`lowerCall` for builtin path (currently at `src/codegen_llvm.zig`) gets a new branch family for the 10 collection builtins. Each branch:
+
+1. Reads the call's `fn_call_instantiations` entry (Phase 9 record) to get the bound type args.
+2. Computes `elem_size` (or `key_size` + `value_size`) at LLVM emit time via `LLVMSizeOf` on the lowered LLVM type for T.
+3. For HashMap: computes `key_kind` at LLVM emit time (0 for i64, 1 for str) — already known from the typecheck-time K-supported check.
+4. Emits the LLVM call to the C runtime helper with the right signature.
+
+Two LLVM types are added (parallel to the C structs):
+
+```
+%SquidVec = type { ptr, i64, i64, ptr, i64 }                       // data, len, cap, allocator, elem_size
+%SquidHashMap = type { ptr, ptr, ptr, i64, i64, ptr, i64, i64, i32 }  // keys, values, states, cap, len, allocator, key_size, value_size, key_kind
+```
+
+`lowerType` (`src/codegen_llvm.zig`) adds arms for `.builtin_vec` and `.builtin_hashmap` returning these struct types.
+
+**The instantiation cache** (`fn_table_generic` from Phase 9) does NOT participate for these builtins — they are not user fns being monomorphized to LLVM functions; they are direct C runtime calls. The Phase 9 `FnKey = (decl_index, type_args)` cache stays unchanged. Each builtin call emits a single LLVM call instruction. The "monomorphization" is purely sizeOf-T being computed at the call site.
+
+**Mangling**: not applicable. Builtins call into the C runtime by fixed C symbol name (`squid_vec_new`, etc.).
+
+**Recursion / unbounded instantiation**: not applicable. Builtins have no Squid body to walk; depth-64 guard from Phase 9 doesn't trigger.
+
+**Generic fn USING collections** (e.g., a hypothetical `fn make_buffer<T>(a: allocator) -> Vec(T)`) participates in standard Phase 9 monomorphization. The fn's body lowers per-instantiation; each `vec_new<T>` call inside the body lowers to a `squid_vec_new` C call with the instantiation's T's sizeOf. Standard Phase 9 substitution applies.
+
+### Interpreter changes (locked)
+
+The interpreter is value-typed; the 10 new builtins evaluate as opaque heap objects. New `Value.vec: VecValue` and `Value.hashmap: HashMapValue` variants:
+
+```zig
+pub const VecValue = struct {
+    data: []u8,           // raw byte buffer; len * elem_size used
+    len: usize,
+    cap: usize,
+    elem_size: usize,
+    elem_type: *const Type,  // for unmarshalling at vec_get
+};
+
+pub const HashMapValue = struct {
+    keys: []u8,
+    values: []u8,
+    states: []u8,
+    cap: usize,
+    len: usize,
+    key_size: usize,
+    value_size: usize,
+    key_kind: enum { i64_, str_ },
+    key_type: *const Type,
+    value_type: *const Type,
+};
+```
+
+The interpreter allocates from a managed `std.heap.GeneralPurposeAllocator` (the existing `gpa` thread through `runWithIo`); free is a real free. Each builtin maps to a Zig fn:
+
+- `evalBuiltinVecNew(gpa, elem_type) -> Value` — returns `.vec(.{ .data = &.{}, .len = 0, .cap = 0, .elem_size = computeSize(elem_type), .elem_type = elem_type })`.
+- `evalBuiltinVecPush(gpa, vec_value, elem_value, span) -> Value !RuntimeError` — grows, marshals elem to bytes, appends, returns new `.vec(...)`. Trap on OOM via existing `RuntimeErrorKind.alloc_failed` (no new kind needed).
+- `evalBuiltinVecGet(vec_value, i) -> Value` — returns `.option_some(unmarshalled_elem)` or `.option_none`.
+- `evalBuiltinVecLen(vec_value) -> Value` — returns `.i64_(@intCast(v.len))`.
+- `evalBuiltinVecFree(gpa, vec_value) -> Value` — `gpa.free(v.data)`; returns `.unit`.
+
+HashMap parallel.
+
+**Marshalling**: interpreter values are tagged Zig unions; the heap buffer is raw bytes. To put an i64 into a Vec(i64) buffer, write 8 bytes; to put a str into a Vec(str) buffer, write 16 bytes (ptr + len). To unmarshal on get, read the same bytes back. The Value's `elem_type` field carries the type info needed for marshalling.
+
+This is more interpreter complexity than Phase 9 added. The trade-off vs. "store boxed Values in a `std.ArrayListUnmanaged(Value)` directly" is byte-equality with codegen behavior — same OOB semantics, same OOM trap, same memory footprint debug. **Locked**: byte-buffer representation in interpreter to match codegen byte-for-byte.
+
+**Generic builtin dispatch**: current builtin dispatch in interpreter is name-based (`std.mem.eql`). Add 10 new arms in the dispatcher. Type-arg info comes from the `fn_call_instantiations` record (Phase 9 added this; interpreter consults it for the elem_type).
+
+**No interpreter test for trap-skips-defer** (Phase 7 rule): the existing trap test infrastructure covers `alloc_failed`; new test `vec_push_oom_skips_defer` would require a fault-injection allocator. Defer to fault-injection-harness phase.
+
+### Formatter / S-expression / LSP (locked)
+
+- **Formatter**: `Vec(<elem>)` and `HashMap(<key>, <value>)` render in TypeExpr positions identically to existing applied-type forms (e.g., `Result(T, E)`). No new path. The 10 new builtin call sites format like any other call.
+- **S-expression printer**: `(builtin Vec <elem>)` and `(builtin HashMap <key> <value>)` for type-expressions. Builtin calls render as `(call vec_push <args>)` etc., reusing the existing call form.
+- **LSP hover**: hover on `Vec` or `HashMap` identifier in TypeExpr returns `builtin opaque type Vec(<T>)` (resp. HashMap). Hover on a builtin call returns the substituted signature (`vec_push: (Vec(i64), i64) -> Vec(i64) !alloc` for an i64-instantiated call). The Phase 9 `HoverTarget.type_param_use` walker needs no change — `Vec` and `HashMap` are not type-params.
+
+The existing `TypeExpr` walker already handles arbitrarily-nested generic-type forms; `Vec(Option(i64))` and `HashMap(str, Result(i64, FsError))` work transparently.
+
+### Diagnostics (locked: +1 code)
+
+- `TYP_HASHMAP_UNSUPPORTED_KEY` — typecheck. New `TypeErrorKind.hashmap_unsupported_key`.
+
+Diagnostic-code count: 4 LEX + 18 PRS + **34** TYP (33 → 34) + 3 EFF + 6 CGN = **65**. Phase 9 was 64; Phase 10 delta is +1.
+
+`tests/diagnostics_codes_test.zig` count assertion updates 64 → 65. Pinned with example-emitting fixture for both decl-time emission (`fn x() -> HashMap(bool, i64)`) and instantiation-time emission (`fn make<K, V>() -> HashMap(K, V); main calls make<bool, i64>(...)`).
+
+`hashmap_get` returning `Option(V)` where V is unsupported (e.g., V is bool — bool IS supported as a value type, no issue) does not need a new code. V is unconstrained.
+
+No new CGN codes — `vec_push` OOM reuses existing `squid_alloc_failed` trap; depth-64 unbounded-instantiation guard from Phase 9 doesn't need extension.
+
+### Files to be touched (Round 2 scope target)
+
+| File | Change | Risk |
+|---|---|---|
+| `src/builtins.zig` | `BuiltinTypeRef.vec_t`, `.hashmap_kv` variants; +10 builtin entries | MEDIUM |
+| `src/type_check.zig` | `Type.builtin_vec` / `.builtin_hashmap`; `liftBuiltinType` arms; reserved-name list adds `Vec`, `HashMap`; HashMap K-supported check at decl + instantiation; new `hashmap_unsupported_key` diagnostic; `formatType` / `equal` / hashing arms for both new variants | **HIGH** |
+| `src/codegen_llvm.zig` | `lowerType` arms for `.builtin_vec` / `.builtin_hashmap`; 10 new builtin-call lowering arms in `lowerCall`; LLVM struct type definitions for `%SquidVec` / `%SquidHashMap`; sizeOf-T computation at call site; key_kind selection (0/1) at call site | **HIGH** |
+| `src/interpreter.zig` | `Value.vec` / `Value.hashmap` variants; 10 new builtin-eval arms; marshalling helpers; allocator-failure → `RuntimeErrorKind.alloc_failed` reuse | **HIGH** |
+| `runtime/squid_runtime.c` | `SquidVec` + `SquidHashMap` structs; libc realloc wrapper; `realloc` field on `SquidAllocator`; 10 new `squid_vec_*` / `squid_hashmap_*` helpers | **HIGH** |
+| `src/main.zig` | Register `hashmap_unsupported_key` text renderer | LOW |
+| `src/diagnostics.zig` | Structured-diagnostic builder for `hashmap_unsupported_key` | LOW |
+| `src/diagnostics_json.zig` | JSON emitter for `TYP_HASHMAP_UNSUPPORTED_KEY` | LOW |
+| `src/formatter.zig` | NONE (existing applied-type printer covers `Vec(T)` / `HashMap(K, V)`) | TRIVIAL |
+| `src/lsp.zig` | Hover lookup for `Vec` / `HashMap` identifiers in TypeExpr; substituted-signature hover for new builtin calls | MEDIUM |
+| `src/squid.zig` | Re-export new types if needed by tests | TRIVIAL |
+| `src/parser.zig` | NONE (existing TypeExpr / call-expr parsers cover the new surface) | TRIVIAL |
+| `src/stdlib_decls.zig` | NONE (Vec/HashMap are not synthetic decls — they're builtin type variants) | TRIVIAL |
+| `src/effect_check.zig` | NONE (effect propagation falls out of standard builtin-effect-set lookup) | TRIVIAL |
+| `tests/parser_test.zig` | +2 cases (parse `Vec(i64)` in TypeExpr; parse `HashMap(str, i64)` nested in fn return) | LOW |
+| `tests/type_check_test.zig` | +12 cases (Vec(i64) accepted; HashMap(i64, str) accepted; HashMap(bool, i64) rejected at decl; HashMap(K, V) inside generic fn; HashMap(K, V) instantiation rejection; vec_new<T> inference; vec_push<T> arg-type inference; vec_get<T> return-type Option(T); reserved-name Vec; reserved-name HashMap; nested Vec(Option(i64)); nested HashMap(str, Vec(i64))) | **HIGH** |
+| `tests/effect_check_test.zig` | +2 cases (vec_push propagates `!alloc` to caller; vec_get is pure) | LOW |
+| `tests/interpreter_test.zig` | +10 cases (vec roundtrip i64; vec roundtrip str; vec_get OOB returns none; vec_get in-bounds returns some; vec_len; vec_free no-op-on-empty; hashmap roundtrip i64→i64; hashmap roundtrip str→i64; hashmap_get miss returns none; hashmap_insert overwrites) | **HIGH** |
+| `tests/cli_test.zig` | +3 cases (squidc parse renders `Vec(i64)` in S-expr; squidc check emits TYP_HASHMAP_UNSUPPORTED_KEY at decl site; squidc check emits TYP_HASHMAP_UNSUPPORTED_KEY at instantiation site) | MEDIUM |
+| `tests/stdlib_test.zig` | +6 cases (10 new builtins present; vec_new signature shape; vec_push signature shape; vec_get returns Option; hashmap_new signature shape; hashmap_get returns Option) | MEDIUM |
+| `tests/diagnostics_codes_test.zig` | +1 case pinning `TYP_HASHMAP_UNSUPPORTED_KEY`; count assertion 64 → 65 | LOW |
+| `tests/formatter_test.zig` | +2 cases (Vec(T) renders canonical; HashMap(K, V) renders canonical) | LOW |
+| `tests/lsp_test.zig` | +2 cases (hover on Vec returns `builtin opaque type`; hover on hashmap_get<str, i64> returns substituted signature) | LOW |
+| `tests/codegen_test.zig` (LLVM-gated) | +6 cases (vec_roundtrip_i64.sq; vec_roundtrip_str.sq; vec_get_oob_returns_none.sq; hashmap_roundtrip_i64_to_i64.sq; hashmap_roundtrip_str_to_i64.sq; hashmap_unsupported_key_at_instantiation.sq) | **HIGH** |
+| `tests/cases/codegen/vec_*.sq, hashmap_*.sq` | NEW (6 fixtures) | TRIVIAL |
+| `tests/cases/fmt/collections_basic.sq` | NEW | TRIVIAL |
+| `docs/collections.md` | NEW — Vec/HashMap surface, semantics, runtime ABI, hash function v0 limitation, aliasing-is-not-typed warning, allocator-realloc ABI extension note, reserved-names cross-ref | TRIVIAL |
+| `docs/codegen.md` | Add "Phase 10 collections runtime ABI" section + "SquidAllocator realloc breaking change vs Phase 6" callout | LOW |
+| `docs/diagnostics.md` | Add `TYP_HASHMAP_UNSUPPORTED_KEY` row | LOW |
+| `docs/stdlib.md` | Document the 10 new builtins + Vec/HashMap reserved names | LOW |
+| `docs/generics.md` | Cross-reference: opaque-builtin-generic-types are a third generic kind beyond enum-decl-generics and fn-decl-generics | LOW |
+| `RESUME.md` | Mark Phase 10 done at close; updated deferral list | TRIVIAL |
+| `SQUID.md` | Check Phase 10 row in self-hosting roadmap table | TRIVIAL |
+
+Test-count delta target: 425 → ~462 default (+37: +0 lex + +2 parse + +12 type + +2 effect + +10 interp + +3 cli + +6 stdlib + +1 diag-codes + +2 fmt + +2 lsp); 468 → ~511 LLVM (+43: same +37 default plus +6 codegen cases).
+
+### Acceptance criteria (locked test plan)
+
+| Area | Cases added | Notes |
+|---|---|---|
+| `tests/diagnostics_codes_test.zig` | +1 | Count assertion 64 → 65. New code `TYP_HASHMAP_UNSUPPORTED_KEY` pinned. |
+| `tests/lexer_test.zig` | +0 | No new tokens. |
+| `tests/parser_test.zig` | +2 | Vec(i64) in return-type position; nested HashMap(str, Vec(i64)) parses cleanly. |
+| `tests/type_check_test.zig` | +12 | See files-to-touch table. |
+| `tests/effect_check_test.zig` | +2 | vec_push !alloc propagation; vec_get purity. |
+| `tests/interpreter_test.zig` | +10 | Vec/HashMap roundtrip, miss-returns-none, len, free. |
+| `tests/cli_test.zig` | +3 | squidc parse Vec rendering; HashMap unsupported-key JSON at decl + instantiation. |
+| `tests/stdlib_test.zig` | +6 | 10 new builtins + signature shapes. |
+| `tests/formatter_test.zig` | +2 | Vec(T) / HashMap(K, V) render. |
+| `tests/lsp_test.zig` | +2 | Hover on Vec opaque; substituted call signature. |
+| `tests/codegen_test.zig` (LLVM-gated) | +6 | Six fixtures, byte-equal stdout vs `squidc run`. |
+
+Default-build target: 425 → ~462. LLVM-build target: 468 → ~511.
+
+### Open questions for Codex (numbered)
+
+1. **Is collections the right Phase 10 scope, or should imports (Phase 11) leapfrog?** I've locked collections on the "pays off immediately on existing single-file corpus + unblocks Phase 11's per-file structure" argument. Push back if you think imports' pre-self-hosting machinery (path resolution, cycle detection, missing-module diagnostics) is cheaper to land than the Vec/HashMap heap-data + runtime-ABI extension + opaque-builtin-generic-type machinery. My read: collections is the bigger lift but the load-bearing one for the self-hosting unblock — every path forward needs Vec(T).
+
+2. **Bundle Vec + HashMap or split into Phase 10a (Vec) / Phase 10b (HashMap)?** I've locked bundle on shared infrastructure (realloc ABI extension, opaque-builtin-generic-type machinery, marshalling in interpreter). Splitting would let HashMap defer past the additive-hash-function v0 limitation pending Phase 13's `*` and bit-ops. Push back if you think HashMap is meaningfully riskier than Vec and should slip — my read is that the K-constraint surface (one new diagnostic, decl-time + instantiation-time check) is the only HashMap-specific risk and it's small.
+
+3. **Opaque builtin generic types vs. struct/ptr language additions to make Vec user-spellable.** I've locked opaque builtin types — Squid has no struct or ptr in v0; adding them is a v0-defining shape change orthogonal to the gating sequence and would dwarf Phase 10. Push back if you think a minimal struct/ptr extension is a better Phase 10 than collections-as-builtins; my read is no — struct/ptr touches every layer (typecheck, codegen, interpreter, formatter, parser) and the user-spellable Vec wins very little (still needs 10 builtin-or-method ops; just makes the type concrete instead of opaque).
+
+4. **Functional-API push (returns new Vec, user reassigns) vs. mutation-via-reference.** I've locked functional. Reference semantics would require borrow-check or a `&mut` syntax — open Question #4 in `SQUID.md`, deferred. The functional API is awkward (`v = vec_push(v, x)` everywhere) but consistent with Squid's value semantics. Push back if you think the awkwardness is a v0-blocking ergonomic regression. My read: documented in `docs/collections.md` with examples, ships as v0 trap-with-aliasing-warnings, gets revisited when reference semantics land Phase 17+.
+
+5. **Trap-on-OOM vs. Result-returning push.** I've locked trap (matches `str_concat` / `str_slice` / `int_to_str` Phase 6 trap model). Result-returning push (`vec_push<T>(v, x) -> Result(Vec(T), AllocError)`) would make recoverable OOM expressible — the entire value-prop of Phase 8's Result. Push back if you think Phase 10 should ship Result-push from the start. My read: trap for v0 because (a) the fault-injection harness needed to test recoverable-OOM doesn't exist, (b) the awkward `let v = match vec_push(v, x) { Result.ok(v2) => v2, Result.err(_) => v }` pattern at every push site is a v0 ergonomic regression bigger than the OOM-non-recoverability one, (c) the breaking-change cost of switching trap → Result later is ~zero because the trap path stays as the un-handled fallback.
+
+6. **HashMap K constraint: hardcoded {i64, str} set vs. defer HashMap to Phase 10.5 (post-traits).** I've locked hardcoded set with `TYP_HASHMAP_UNSUPPORTED_KEY` diagnostic at both decl and instantiation. Deferring HashMap removes the K-constraint surface but loses the scope-table compiler-self-hosting lever. Push back if you think hardcoded set is too restrictive for v0 use; my read: i64 (numeric IDs) + str (identifier names) covers ~all compiler self-hosting needs. Enums-as-keys lands in Phase 16+ when traits / type-class shapes lock.
+
+7. **HashMap v0 hash function: additive (no `*`/bit-ops) vs. defer HashMap to Phase 13.** I've locked additive-hash with `docs/collections.md` callout. Distribution is genuinely poor on long string keys (anagram collisions). Realistic compiler use case (short identifier names, ~8-16 chars) is OK for now. Push back if you think the poor-distribution risk is a v0 correctness issue (it's a perf issue, not correctness; lookup is still O(n) worst case but rarely worse than O(log n) average for realistic inputs). My read: ship additive, retest after Phase 13.
+
+8. **SquidAllocator realloc ABI extension vs. alloc + memcpy + free emulation.** I've locked extend (breaking Phase 6's "minimal v0 ABI" lock). Emulation is correct but quadratic without amortized doubling — the doubling has to live somewhere, and forcing it into every collection-using fn body instead of the runtime helper is the wrong layer. Push back if you think the breaking change is too costly; my read: Phase 6 explicitly called the alloc/free lock "minimal," all v0 allocator users are the bundled libc singleton, the break is internal-only, and `docs/codegen.md` documents it.
+
+9. **Interpreter byte-buffer representation vs. boxed-Value array.** I've locked byte-buffer for codegen byte-equality. Boxed-Value is simpler interpreter code but introduces a memory-footprint divergence with codegen (interpreter holds a `[]Value` per Vec, codegen holds raw bytes). Push back if you think byte-equality of memory behavior between interpreter and codegen is over-engineered for v0; my read: the precedent from Phase 6 (interpreter `read_file` mirrors C runtime's `fopen`+`fread`+`strerror` exactly) and Phase 8 (Result tag-equal under both) argues for byte-equality being the right v0 stance.
+
+10. **10 builtins or larger set (12-14)?** I've locked 10 (5 per type: new, push/insert, get, len, free). Larger set could include `vec_with_capacity`, `vec_set` (replace-by-index), `hashmap_contains`, `hashmap_remove`. Push back if you think the missing ops will block self-hosting prototyping. My read: ship the minimum; defer additions to Phase 10.5 when concrete demand surfaces. `vec_with_capacity` is the most-likely add (caps initial cap for known-size collections).
+
+11. **Generic builtins vs. monomorphized-per-instantiation builtins in `src/builtins.zig`.** I've locked: the 10 new entries declare type-parameterized signatures (`vec_new<T>`), and codegen / interpreter dispatch handles instantiation. The alternative is to require every concrete-T usage (e.g., `vec_new_i64`, `vec_new_str`) be a separate builtin entry — explosive. Builtins gain one new shape: type-parameterized signatures. Confirm.
+
+12. **Reserved-name list extension at type-check (vs. parser).** I've locked at type-check via the existing `reserved_by_stdlib` field on `TYP_DECL_REDECLARED`. Adding `Vec` and `HashMap` to the existing list (Phase 8 had `Result` / `FsError`; Phase 9 added `Option`) is a one-line change. Confirm — no new code, no new field.
+
+13. **Test-count math.** I have 425 → ~462 default (+37) and 468 → ~511 LLVM (+43). Codex confirm or correct.
+
+### Locked decisions (assumed unless Codex objects)
+
+1. **Scope**: Vec(T) and HashMap(K, V) as opaque builtin generic types. 10 new builtins. SquidAllocator C ABI extended with realloc. HashMap K constrained to {i64, str} via new `TYP_HASHMAP_UNSUPPORTED_KEY` diagnostic. Push/insert traps on OOM (no Result-returning push in v0). Functional-API value semantics (push returns new Vec; user reassigns; aliasing-is-not-typed). Explicit-while-loop iteration (no for-in syntax in v0).
+
+2. **`BuiltinTypeRef`** widened with `.vec_t: VecTypeRef` and `.hashmap_kv: HashMapTypeRef` variants. `Type` widened with `.builtin_vec` and `.builtin_hashmap`.
+
+3. **Reserved names**: `Vec` and `HashMap` join `Result`, `FsError`, `Option`. Existing `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` covers user-redecl rejection; no new code.
+
+4. **Builtins**: 10 new entries in `src/builtins.zig`. Type-parameterized signatures (a new shape for the builtin table). `vec_new<T>`, `vec_push<T>`, `vec_get<T>`, `vec_len<T>`, `vec_free<T>`, `hashmap_new<K, V>`, `hashmap_insert<K, V>`, `hashmap_get<K, V>`, `hashmap_len<K, V>`, `hashmap_free<K, V>`.
+
+5. **C runtime**: `SquidVec` + `SquidHashMap` structs; `realloc` field added to `SquidAllocator` (breaking Phase 6 lock; documented). Libc-singleton wires realloc to a libc-realloc wrapper. 10 new helper fns. v0 hash is additive (no `*` / bit-ops; revisit after Phase 13).
+
+6. **Codegen**: `lowerType` arms for `.builtin_vec` / `.builtin_hashmap` returning `%SquidVec` / `%SquidHashMap` LLVM struct types. New `lowerCall` builtin-arms for the 10 new builtins. sizeOf-T computed at LLVM emit time via `LLVMSizeOf`. key_kind selected at typecheck-time (0 for i64, 1 for str). NO new mangled-fn machinery (builtins call C runtime by fixed symbol). NO new monomorphization cache participation.
+
+7. **Interpreter**: `Value.vec` / `Value.hashmap` variants. Byte-buffer representation matching codegen for memory-behavior equality. 10 new builtin-eval arms. Marshalling helpers for elem/key/value bytes. OOM trap reuses existing `RuntimeErrorKind.alloc_failed`.
+
+8. **Diagnostics**: +1 code (`TYP_HASHMAP_UNSUPPORTED_KEY`). Count 64 → 65. Decl-time AND instantiation-time emission paths.
+
+9. **Iteration**: explicit while loops in v0. for-in syntax stays Phase 16+ when method dispatch lands. `docs/collections.md` shows the canonical pattern.
+
+10. **OOM model**: trap. `vec_push` / `hashmap_insert` allocator failures fire `squid_alloc_failed`. Result-returning push deferred to post-fault-injection-harness phase.
+
+11. **Aliasing**: not type-system-enforced. `let v2 = v; v = vec_push(v, x); /* v2.data may be dangling */` is the user's problem. Documented in `docs/collections.md`. Same stance as Phase 6's `str_free` ownership rule.
+
+12. **Formatter / S-expression / LSP**: existing applied-type printer / call printer cover the new surface. LSP hover gains opaque-builtin-type rendering and substituted-call signatures (no new HoverTarget tag needed).
+
+13. **New `docs/collections.md`** ships as the source-of-truth reference. `docs/codegen.md`, `docs/diagnostics.md`, `docs/stdlib.md`, `docs/generics.md` get cross-references and the breaking-change callout.
+
+---
+
+Codex: please critique. Specifically push hard on (a) the bundle-Vec-and-HashMap-into-Phase-10 lock (Q2) — splitting would defer the K-constraint surface, the additive-hash limitation, and the marshalling complexity to Phase 10b, which is genuinely smaller risk; (b) the opaque-builtin-generic-types decision (Q3) — I've ruled out struct/ptr but Codex may see a v0-acceptable minimal struct shape that wins more, (c) the trap-on-OOM lock (Q5) — Result-returning push is the entire value-prop of Phase 8; deferring it for a third time may compound into a never-built feature, (d) the additive-hash v0 limitation (Q7) — distribution issues are real and "lookup is O(n) worst case" hides during testing then surfaces in self-hosting, (e) the byte-buffer interpreter representation (Q9) — boxed-Value is simpler and the memory-equality argument may not be load-bearing without an actual leak/footprint regression test. Don't worry about implementation-round details — those come after Round 1 closes. Test-count math should be re-checked: I have 425 → ~462 default (+37) and 468 → ~511 LLVM (+43); confirm or correct.
+### Codex (Round 1 critique)
+
+**Critical**
+
+- Generic builtins are not representable in the current builtin table. `src/builtins.zig:4-23` has no `Builtin.type_params` and no `BuiltinTypeRef.type_param`, while `src/type_check.zig:1061-1064` lifts builtin params/return as fully concrete types. The generic-call path only runs for user/synthetic fns with a `callee_decl_index` (`src/type_check.zig:1081-1094`). The proposal must lock either a real generic-builtin mechanism (`Builtin.type_params`, `BuiltinTypeRef.type_param`, `checkGenericBuiltinCallExpr`, and a separate builtin-call instantiation record) or make these synthetic generic fns. As written, `vec_push<T>` cannot typecheck.
+
+- The surface examples use turbofish syntax that Phase 9 explicitly rejected. `docs/duck-log.md:10077`, `10084`, `10179`, and `10305` use `vec_new<i64>`, `hashmap_new<str, i64>`, or `make_map<bool, i64>`, but `RESUME.md:70-71` locks no turbofish, `src/ast.zig:200-204` gives `CallExpr` no type-arg field, and `src/parser.zig:793-848` only parses `ident(...)` calls. Also, `vec_new(a) -> Vec(T)` cannot infer `T` from its value args. Fix-up should either reopen explicit call type args for Phase 10, or rewrite the locked surface around expected hints: `let v: Vec(i64) = vec_new(a)` and `return vec_new(a)` in a fn returning `Vec(T)`.
+
+- The proposal says codegen reads `fn_call_instantiations` for collection builtins (`docs/duck-log.md:10283-10288`), but that map currently means “instantiate this generic FnDecl.” `src/codegen_llvm.zig:652-658` immediately calls `instantiateFn(instantiation.callee_decl_index, type_args)`. A fake builtin entry there would try to lower a non-existent fn decl. Builtin instantiations need a separate map, or `FnCallInstantiation` must become a tagged union whose builtin branch never enters `instantiateFn`.
+
+- The interpreter cannot get the type arguments the proposal requires. `docs/duck-log.md:10344-10348` says byte marshalling uses `elem_type` from `fn_call_instantiations`, but `src/interpreter.zig:876-888` only receives `(io, gpa, module)`, and `src/main.zig:436-448` discards `check_result` before calling `runWithIo`. Same issue exists in direct tests (`tests/interpreter_test.zig:11-20`, `tests/stdlib_test.zig:27-32`). Lock the API change: `runWithIo(..., module, check_result)` or an explicit runtime metadata table.
+
+- The aliasing story would ship hidden use-after-free. The proposal locks by-value collection headers and says aliases are the user’s problem (`docs/duck-log.md:10094`), while `squid_vec_push` can grow with realloc and free the old buffer (`docs/duck-log.md:10255-10257`). Ordinary `let v2 = v` / assignment copies values today (`src/interpreter.zig:70-73`, `317-325`, `366-375`; `src/codegen_llvm.zig:471-476`). That means a non-free operation, `vec_push`, can silently dangle another live Squid value. Fix-up should change `Vec`/`HashMap` to opaque stable heap handles, or define copy/clone/move restrictions before locking.
+
+- HashMap key constraints cannot be checked only from signatures. `docs/duck-log.md:10176-10179` defers `HashMap(K, V)` validation when `K` is a fn type param, but Phase 9 does not re-typecheck generic bodies at instantiation; it only records type args (`src/type_check.zig:1222-1226`) and codegen later monomorphizes. A `HashMap(K, V)` in a local `let` annotation inside a generic fn would evade a “signature uses HashMap” check. Record deferred HashMap key constraints from every TypeExpr lift site and validate them when the generic fn call instantiation is recorded.
+
+- `==` / `!=` on collections will typecheck unless explicitly blocked. The proposal says `equal` adds structural equality for `builtin_vec` / `builtin_hashmap` (`docs/duck-log.md:10165`), but the operator checker only rejects `unit` after same-type equality succeeds (`src/type_check.zig:994-1017`). Codegen equality has no collection cases (`src/codegen_llvm.zig:982-997`), and interpreter equality would need new `Value` cases (`src/interpreter.zig:799-831`). Lock collection equality as unsupported with `eq_unsupported_type`, or define exact pointer/deep equality semantics and implement both backends.
+
+**Important**
+
+- If `Vec`/`HashMap` remain by-value LLVM structs, enum payload layout needs a real size rule. `Option(Vec(i64))`, `Vec(Option(T))`, and `vec_get<T> -> Option(T)` force collection types through enum payload storage. Today enum payload sizing is manual i64-word counting (`src/codegen_llvm.zig:1251-1261`) and payload stores cast into `[N x i64]` (`src/codegen_llvm.zig:801-823`). A 5-field or 9-field struct with padding must be sized/aligned correctly. Opaque heap handles reduce this to one pointer word and avoid a lot of layout risk.
+
+- New `Type` variants must be threaded through Phase 9’s generic machinery, not only `formatType` / `equal` / `lowerType`. `inferTypeArgs` (`src/type_check.zig:1790-1821`), `templateSlotsComplete` (`src/type_check.zig:1824-1843`), `instantiate` (`src/type_check.zig:1925-1955`), codegen type mangling (`src/codegen_llvm.zig:1415-1431`), `typeWordSize` (`src/codegen_llvm.zig:1251-1261`), and equality support (`src/codegen_llvm.zig:1438-1471`) all need explicit Vec/HashMap recursion rules.
+
+- The additive string hash should not be locked. The implementation is in C/Zig runtime helpers, not Squid source, so the lack of Squid `*` / bit ops is not a blocker. `docs/duck-log.md:10269` can use FNV-1a or another small non-cryptographic hash now in both C runtime and interpreter. Additive hash is a self-inflicted performance trap for exactly the identifier-heavy workloads HashMap is meant to unlock.
+
+- Trap-on-OOM is acceptable for v0, but the “switching trap -> Result later is ~zero cost” claim is false (`docs/duck-log.md:10440`). Changing `vec_push` to return `Result(Vec(T), AllocError)` would break every caller’s type. If trap is locked, document the future recoverable path as additive (`vec_try_push`, `hashmap_try_insert`) rather than a replacement.
+
+- Byte-buffer interpreter storage is probably over-engineered for Round 1. If locked, it needs an exact marshalling spec for every current type, including `bool`, `unit`, `str`, nested enums, and collection handles (`docs/duck-log.md:10344-10346`). Boxed `Value` arrays would be simpler and still allow interpreter/codegen behavioral parity tests. Byte-equal memory footprint is not currently backed by a leak or footprint regression test.
+
+- String key ownership needs to be explicit. `SquidStr` is pointer+len in the runtime (`runtime/squid_runtime.c:10-13`), and `HashMap(str, V)` appears to copy only the header into the keys array. `docs/duck-log.md:10271` says str equality uses `memcmp`, but the lock should state “hash/equality read the referenced bytes; the map does not own or free string contents” or choose deep-copy keys.
+
+- Zero-sized types need a rule. `Vec(unit)` and `HashMap(str, unit)` are valid under the proposed unconstrained value types, but `elem_size == 0` / `value_size == 0` can turn first-push growth into realloc(0) unless special-cased. Either support zero-sized values deliberately or reject them with an existing unsupported-type diagnostic.
+
+- Bundling Vec and HashMap is only reasonable if the critical generic-builtin and aliasing fixes land. HashMap is not “just one diagnostic”: it adds key constraints, hashing, probing, rehashing, string-key lifetime semantics, and K/V marshalling. If those fixes are not accepted in the Round 1 fix-up, split Phase 10a as Vec-only and let Phase 10b carry HashMap.
+
+**Nits**
+
+- Test-count math is off. Summing the files table gives default `+40`, not `+37`: `2 + 12 + 2 + 10 + 3 + 6 + 1 + 2 + 2 = 40`, so `425 -> ~465`. LLVM adds `+6`, so `468 -> ~514`, not `~511`.
+
+- `docs/duck-log.md:10098` says 10 new builtins join the existing 12, but `src/builtins.zig:25-48` currently has 11 entries.
+
+- The `lookup_demo` surface example contains `return result_is_ok(some_dummy)` (`docs/duck-log.md:10083-10087`), which is not a collection example and will not typecheck as written. Use a real `hashmap_get` + `option_is_some` or a `match`.
+
+**Green Checks**
+
+Collections are the right Phase 10 target over imports: `SQUID.md:56-69` makes Vec/HashMap the next self-hosting gate, and `RESUME.md:95-108` correctly frames allocator growth and HashMap key constraints as the core questions. I agree with opaque builtin generic types over adding v0 structs/pointers; a minimal struct/ptr surface would be a larger language phase than collections. Prefix-disambiguated builtin names, no for-in syntax, `vec_get` / `hashmap_get` returning `Option`, and a hardcoded `{i64, str}` HashMap key set are all pragmatic v0 choices. Extending the internal allocator ABI with `realloc` is also acceptable given `runtime/squid_runtime.c:15-18` is internal and currently only backed by the bundled C allocator.
+
+**Verdict: fix-and-lock**
+
+### Claude (Round 1 response — locking design)
+
+Conceding all of Codex's catches: 7 criticals, 8 importants, 3 nits. Each Critical is load-bearing — verified the generic-builtin gap (`src/builtins.zig:18-23` `Builtin` struct has no `type_params` field; `BuiltinTypeRef` has no `type_param` variant; `src/type_check.zig:1061-1064` lifts builtin params via `liftBuiltinType` returning fully-concrete types; the only generic-call path at `src/type_check.zig:1081-1094` requires a `callee_decl_index` which builtins don't have), the turbofish leak (`vec_new<i64>(a)` in my own examples violates Phase 9's locked NO-turbofish stance and `src/parser.zig:793-848` literally cannot parse it), the `instantiateFn` collision (`src/codegen_llvm.zig:652-658` calls `instantiateFn(instantiation.callee_decl_index, ...)` unconditionally — a builtin entry would dereference a non-existent FnDecl), the interpreter API gap (`src/interpreter.zig:876-888` accepts only `(io, gpa, module)`; `src/main.zig:436-448` discards `check_result` before invoking), and most damagingly the by-value-aliasing use-after-free (`let v2 = v; vec_push(v, x)` would silently dangle v2's data pointer when push reallocs — value-copy semantics at `src/interpreter.zig:70-73` and `src/codegen_llvm.zig:471-476` make this invisible to the type system). The HashMap K-constraint check evading a `let` annotation inside a generic fn body, and collections-equality typechecking unconditionally past the unit-only rejection, complete the seven.
+
+The two reshapes that drive everything else: **opaque heap handles** instead of by-value structs (Critical #5) and **generic-builtin first-class mechanism** in `src/builtins.zig` (Critical #1). Handles fix the use-after-free AND collapse Important #1 (enum-payload sizing for `Option(Vec(i64))` becomes one pointer word) AND Important #5 (boxed-Value interpreter is automatic with handles — no marshalling spec needed). Generic builtins fix Critical #1 AND #3 (separate instantiation map) AND #4 (interpreter dispatch flow). The other three Criticals (turbofish removal, deferred K check, eq rejection) are local fixes. Final design below; this is the **Phase 10 Round 1 fix-up — final lock**.
+
+#### Scope (locked, RESHAPED)
+
+The original Round 1 lock had Vec/HashMap as by-value LLVM structs with a 5-field `SquidVec` and 9-field `SquidHashMap` struct passed through every operation, push returning a new value, byte-buffer interpreter representation for codegen-memory-equality, additive string hash, the `_<typename>` mangling concern, single shared `fn_call_instantiations` map, and example surface using turbofish. **All seven reshape per Codex's criticals.** The new lock keeps the Phase 10 strategic intent (Vec + HashMap as opaque builtin generic types, 10 builtins, K constrained to {i64,str}, trap-on-OOM, no for-in) while fixing the seven structural breaks and four contained importants.
+
+#### Locked decisions (final, supersedes original Round 1 lock)
+
+1. **Scope**: Vec(T) and HashMap(K, V) as **opaque heap handles** (NOT by-value structs); 10 generic builtins via a new generic-builtin mechanism in `src/builtins.zig`; SquidAllocator C ABI extended with realloc; HashMap K constrained to {i64, str} with deferred-check infrastructure; trap-on-OOM via existing `squid_alloc_failed`; **collection equality typecheck-rejected** (no new diagnostic — extends existing eq-on-unit rejection); +2 reserved names; **+2 diagnostic codes** (revised from +1: `TYP_HASHMAP_UNSUPPORTED_KEY` plus `TYP_EQ_UNSUPPORTED_COLLECTION`); FNV-1a string hash (revised from additive); new `docs/collections.md`. NO struct, NO ptr, NO reference, NO traits, NO turbofish, NO for-in, NO methods.
+
+2. **Opaque heap handle representation**. `Vec(T)` lowers to LLVM `ptr` (single word). The C runtime allocates a `SquidVecHeader` on the heap when `vec_new` is called; subsequent operations mutate `*h` in place. The Squid surface sees only the pointer.
+
+   ```c
+   typedef struct {
+       void* data;            // T-buffer; reallocs on grow
+       int64_t len;
+       int64_t cap;
+       SquidAllocator* a;
+       int64_t elem_size;
+   } SquidVecHeader;
+
+   SquidVecHeader* squid_vec_new(SquidAllocator* a, int64_t elem_size);
+   void squid_vec_push(SquidVecHeader* h, const void* elem_in, uint32_t span_start, uint32_t span_end);
+   int32_t squid_vec_get(SquidVecHeader* h, int64_t i, void* out_buf);
+   int64_t squid_vec_len(SquidVecHeader* h);
+   void squid_vec_free(SquidVecHeader* h);
+   ```
+
+   Same shape for `SquidHashMapHeader` (8-field struct kept on heap; surface sees `SquidHashMapHeader*`).
+
+   **Consequences**:
+   - `vec_push` and `hashmap_insert` now return `unit`, not the collection. Surface API:
+     ```squid
+     let v: Vec(i64) = vec_new(a)
+     vec_push(v, 1)
+     vec_push(v, 2)              // mutates the same header, no reassignment
+     let n = vec_len(v)          // 2
+     vec_free(v)
+     ```
+   - `let v2 = v;` copies the pointer; both bindings point at the same header. Push from either side updates both views. **This is a correct shared-mutable-handle model** — same as a Java/Python list reference. The "aliasing-is-not-typed" stance from the original Round 1 lock is replaced with **"handles share state by design; double-free is the only UB"** (mirrors `str_free` ownership stance from Phase 6).
+   - The `Option(Vec(i64))` enum-payload-sizing risk (Codex Important #1) collapses to one pointer word. Existing enum payload `[N x i64]` storage at `src/codegen_llvm.zig:801-823` and `typeWordSize` at `src/codegen_llvm.zig:1251-1261` need a single word entry for collection types — no struct-padding-aware sizing.
+   - The interpreter's `Value.vec` becomes a pointer to a Zig-heap-allocated header struct holding a `std.ArrayListUnmanaged(Value)` directly. **Boxed Value array; no byte-buffer marshalling.** Codegen byte-equality argument is dropped — interpreter and codegen agree on **observable behavior**, not memory representation. This addresses Important #5 entirely.
+   - Allocation lifetime: `squid_vec_new` allocates the header AND signals (via `cap=0`) lazy buffer alloc on first push; `squid_vec_free` frees both buffer and header. Interpreter parallels via `gpa.create(Header) + gpa.destroy(Header)` plus `ArrayListUnmanaged.deinit(gpa)`.
+
+3. **Generic-builtin first-class mechanism in `src/builtins.zig`**. Adds `Builtin.type_params: u32` (count) and `BuiltinTypeRef.type_param: u32` (index into the builtin's type-param list). Lifting changes:
+
+   ```zig
+   pub const BuiltinTypeRef = union(enum) {
+       i64_, bool_, str_, allocator_, unit_,
+       stdlib_enum: StdlibEnumRef,
+       vec_t: VecTypeRef,            // NEW Phase 10
+       hashmap_kv: HashMapTypeRef,   // NEW Phase 10
+       type_param: u32,              // NEW Phase 10 — index into Builtin.type_params count
+   };
+
+   pub const Builtin = struct {
+       name: []const u8,
+       type_params: u32,             // NEW — 0 for non-generic builtins
+       params: []const BuiltinTypeRef,
+       return_type: BuiltinTypeRef,
+       effects: effect_check.EffectSet,
+   };
+   ```
+
+   The 10 new builtins declare `type_params = 1` (Vec ops) or `2` (HashMap ops) and use `.type_param = 0` / `.type_param = 1` inside their `params` and `return_type` BuiltinTypeRefs. Example:
+
+   ```zig
+   .{
+       .name = "vec_push",
+       .type_params = 1,
+       .params = &.{
+           .{ .vec_t = .{ .elem = &.{ .type_param = 0 } } },
+           .{ .type_param = 0 },
+       },
+       .return_type = .unit_,
+       .effects = effect_check.EffectSet.initOne(.alloc),
+   },
+   ```
+
+   Existing 11 builtins all set `type_params = 0`; their params and return types stay concrete. Mass-edit migration: every existing entry gets the new field. No semantic change.
+
+4. **Generic-builtin call typecheck path** (Critical #1 + #3). New helper `checkGenericBuiltinCallExpr` mirrors the existing `checkVariantCtorExpr` deferred/recheck pass. Inference flow:
+
+   - At call site, peek at the builtin's `type_params` count. If 0, take the existing concrete-builtin path. Else allocate slots array sized `type_params`.
+   - Walk template/actual pairs through `inferTypeArgs` (the same Phase 9 helper, which already handles `Type.type_param` slots — but now also needs Vec/HashMap recursion arms per Important #2).
+   - Apply expected-hint from the binding context (let-annotation, return-context, enclosing call's argument hint) to constrain return-type slots first.
+   - If any slot remains unknown after the deferred/recheck pass, emit `TYP_CANNOT_INFER_FN_TYPE_ARGS` (existing Phase 9 code; reused — message already names the callee and unconstrained params).
+   - All slots known → `materializeKnownSlots` → instantiate the return type → record `BuiltinCallInstantiation`.
+
+5. **Separate `builtin_call_instantiations` map** (Critical #3). `StaticCheckResult.builtin_call_instantiations: AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation)` lives alongside the existing `fn_call_instantiations`. Codegen `lowerCall` for builtins reads this map; **never enters `instantiateFn`**. Same pattern at the interpreter side.
+
+   ```zig
+   pub const BuiltinCallInstantiation = struct {
+       builtin_index: u32,                // index into builtins.all
+       type_args: []const *const Type,    // length matches builtins.all[builtin_index].type_params
+   };
+   ```
+
+6. **Interpreter API change** (Critical #4). `runWithIo` signature widens:
+
+   ```zig
+   pub fn runWithIo(io: anytype, gpa: Allocator, module: ast.Module, check_result: *const StaticCheckResult) !RunOutcome { ... }
+   ```
+
+   `src/main.zig:436-448` `cmdRun` threads `check_result` through. All existing `tests/interpreter_test.zig` and `tests/stdlib_test.zig` call sites get the new arg (mostly mechanical: pass the same `check_result` returned from `squid.check`). No interpreter-test count delta.
+
+7. **Surface examples (no turbofish)** (Critical #2). All examples use type-annotation-driven inference. The Phase 9 inference algorithm (expected-hint + deferred/recheck) extends transparently to generic builtin calls per decision #4.
+
+   ```squid
+   fn make_int_vec(a: allocator) -> Vec(i64) !alloc {
+       let v: Vec(i64) = vec_new(a)         // T inferred from let-annotation
+       vec_push(v, 1)                        // T inferred from v's Vec(i64) type
+       vec_push(v, 2)
+       return v
+   }
+
+   fn lookup_demo(a: allocator) -> bool !alloc {
+       let m: HashMap(str, i64) = hashmap_new(a)
+       hashmap_insert(m, "answer", 42)       // K, V inferred from m
+       return option_is_some(hashmap_get(m, "answer"))   // V inferred from m
+   }
+   ```
+
+   Cases where inference still fails (e.g., `let _ = vec_new(a)` with no consumer constraint) emit `TYP_CANNOT_INFER_FN_TYPE_ARGS` at the call site. The user adds an annotation to resolve. Same Phase 9 ergonomics; no surface-syntax change needed.
+
+8. **HashMap K-constraint deferred check** (Critical #6). Record at every TypeExpr lift site (signatures, let-bindings, contracts, anywhere `HashMap(K, V)` appears in a generic fn body). New `StaticCheckResult.deferred_hashmap_key_checks: ArrayListUnmanaged(struct { key_type: *const Type, span: Span })`. When a generic fn instantiation is recorded, walk the deferred-check list with the type-arg substitution active and emit `TYP_HASHMAP_UNSUPPORTED_KEY` at the original span if the substituted key type is not in {i64, str}.
+
+   Concrete (non-generic-fn) usages check immediately at the TypeExpr lift site, no deferral.
+
+9. **Collection equality typecheck-rejection** (Critical #7). `==` and `!=` on `Vec(_)` or `HashMap(_, _)` operands emit a new typecheck diagnostic `TYP_EQ_UNSUPPORTED_COLLECTION` at the operator span. Implementation: extend the existing eq-on-unit rejection at `src/type_check.zig:994-1017` to also reject Vec/HashMap operands. **NEW diagnostic code** (revised from "no new code") — `unit` already has its own kind so collections get a kind too; reusing the unit one would mis-render the message.
+
+   Diagnostic shape:
+   ```zig
+   .eq_unsupported_collection: struct {
+       op_span: Span,
+       operand_type: []const u8,    // formatted, arena-owned: "Vec(i64)" or "HashMap(str, i64)"
+   },
+   ```
+
+   JSON: `{"phase":"type","code":"TYP_EQ_UNSUPPORTED_COLLECTION","fields":{"operand_type":"Vec(i64)"}}`.
+
+10. **FNV-1a string hash** (Important #3, REVISED from additive). The C runtime can use full C arithmetic; the Squid-side absence of `*` and bit-ops is irrelevant. Lock FNV-1a:
+    ```c
+    static uint64_t squid_str_hash(const char* s, int64_t len) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (int64_t i = 0; i < len; i++) {
+            h ^= (uint64_t)(uint8_t)s[i];
+            h *= 0x100000001b3ULL;
+        }
+        return h;
+    }
+    ```
+    i64 hash stays identity (`(uint64_t)k`) — sufficient for primitive keys with linear probing. Interpreter implements the same FNV-1a in Zig. `docs/collections.md` documents the hash function as v0-stable.
+
+11. **Trap → Result-later is NOT additive replacement** (Important #4). Future Result-returning variants are **additive new builtins** (`vec_try_push`, `hashmap_try_insert`), NOT signature changes to existing ones. Existing callers' types stay valid. Document in `docs/collections.md` future-work section.
+
+12. **String key ownership** (Important #6). HashMap(str, V) does NOT own string contents. Keys stored in the map are `(ptr, len)` pairs pointing at the caller's str data. Caller's responsibility to keep keys alive while map holds them; freeing a key string while the map references it is UB. Same stance as `str_free` ownership rule. Document in `docs/collections.md`.
+
+13. **Zero-sized types** (Important #7). `Vec(unit)` and `HashMap(K, unit)` are accepted at typecheck. C runtime special-cases `elem_size == 0` (resp. `value_size == 0`) to skip data buffer allocation entirely; only `len` is tracked. Useful for "set" emulation via `HashMap(str, unit)`. New test: `vec_unit_push_increments_len_only.sq`.
+
+14. **Bundle Vec + HashMap** (Important #8). With Critical #1 + #5 fixes locked, bundling holds. The K-constraint surface stays small (one new deferred-check infrastructure shared with future trait/interface bounds); marshalling complexity collapses with handles; hashing/probing/rehashing live in the C runtime + interpreter, not the language layer. **Stay bundled. NOT splitting into Phase 10a/10b.**
+
+15. **`BuiltinTypeRef`** widened with `.vec_t: VecTypeRef`, `.hashmap_kv: HashMapTypeRef`, AND `.type_param: u32` (3 new variants total, revised from 2). `Type` widened with `.builtin_vec` and `.builtin_hashmap`.
+
+16. **Reserved names**: `Vec` and `HashMap` join `Result`, `FsError`, `Option` in the reserved-by-stdlib list. Existing `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` covers redecl rejection.
+
+17. **Builtins**: 10 new entries with `type_params > 0`. The 11 existing entries (Codex Nit #2 — count is 11, not 12; the Round 1 proposal said 12 by miscounting `c_allocator` twice or counting `get` which stays rejected) gain `type_params = 0`.
+
+18. **Phase 9 generic walker threading** (Important #2). Add Vec/HashMap arms to: `inferTypeArgs` (`src/type_check.zig:1790-1821`), `templateSlotsComplete` (`src/type_check.zig:1824-1843`), `instantiate` (`src/type_check.zig:1925-1955`), `formatType`, `equal`, codegen type mangling (`src/codegen_llvm.zig:1415-1431`), `typeWordSize` (`src/codegen_llvm.zig:1251-1261` — both Vec and HashMap collapse to one pointer word), and equality support — though equality just rejects per decision #9 above. Listed explicitly so Round 2 implementation has the touch-list.
+
+19. **Diagnostics**: +2 codes (revised from +1). `TYP_HASHMAP_UNSUPPORTED_KEY` + `TYP_EQ_UNSUPPORTED_COLLECTION`. Count 64 → 66. Updated `tests/diagnostics_codes_test.zig` count assertion.
+
+20. **Iteration**: explicit while loops in v0 (unchanged from original lock). Lock `vec_get` returning `Option(T)` as the canonical access pattern; `vec_len` for the bound. Document idiomatic loop in `docs/collections.md`.
+
+21. **Aliasing**: handles share state by design (revised from "aliasing-is-not-typed"). `let v2 = v; vec_push(v, x);` results in v2 seeing the pushed element — both reference the same heap header. `vec_free(v); vec_get(v2, 0);` is UB (use-after-free of the freed header). Document.
+
+22. **Formatter / S-expression / LSP**: existing applied-type printer covers `Vec(T)` / `HashMap(K, V)`. LSP hover renders opaque-builtin type and substituted-call signatures via the new `builtin_call_instantiations` map.
+
+23. **New `docs/collections.md`** ships as the source-of-truth reference. `docs/codegen.md`, `docs/diagnostics.md`, `docs/stdlib.md`, `docs/generics.md`, `docs/builtins.zig`-equivalent get cross-references.
+
+#### Updated test-count math
+
+Codex Nit #1 was correct: original sum was +40 default (not +37), +46 LLVM (not +43). After fix-up additions:
+
+| Area | Original (+) | Fix-up delta | Final (+) |
+|---|---|---|---|
+| `tests/parser_test.zig` | +2 | 0 | +2 |
+| `tests/type_check_test.zig` | +12 | +6 (Critical #1 generic-builtin path; Critical #6 deferred-K; Critical #7 eq rejection) | +18 |
+| `tests/effect_check_test.zig` | +2 | 0 | +2 |
+| `tests/interpreter_test.zig` | +10 | +1 (Important #7 zero-sized Vec(unit)) | +11 |
+| `tests/cli_test.zig` | +3 | +1 (TYP_EQ_UNSUPPORTED_COLLECTION JSON) | +4 |
+| `tests/stdlib_test.zig` | +6 | +1 (generic builtin signature shapes) | +7 |
+| `tests/diagnostics_codes_test.zig` | +1 | +1 (count 64 → 66; second new code pinned) | +2 |
+| `tests/formatter_test.zig` | +2 | 0 | +2 |
+| `tests/lsp_test.zig` | +2 | 0 | +2 |
+| `tests/codegen_test.zig` (LLVM) | +6 | +1 (Vec(unit) zero-sized fixture) | +7 |
+| **Default sum** | **+40** | **+9** | **+49** |
+| **LLVM sum** | **+46** | **+10** | **+56** |
+
+**Updated targets**: 425 → ~474 default; 468 → ~524 LLVM. Acceptance band ±3.
+
+#### Round 1 fix-up consolidated files-to-touch
+
+Revised from the original Round 1 table to reflect the handle reshape, generic-builtin mechanism, separate instantiation map, and runWithIo API change.
+
+| File | Change | Risk |
+|---|---|---|
+| `src/builtins.zig` | `BuiltinTypeRef.vec_t`, `.hashmap_kv`, `.type_param: u32` variants; `Builtin.type_params: u32` field; +10 builtin entries with `type_params > 0`; +11 existing entries gain `type_params = 0` | **HIGH** |
+| `src/type_check.zig` | `Type.builtin_vec` / `.builtin_hashmap`; reserved-name list adds `Vec`, `HashMap`; `checkGenericBuiltinCallExpr` (mirror `checkVariantCtorExpr`); `BuiltinCallInstantiation` record + `builtin_call_instantiations` map; deferred HashMap K-check infrastructure; collection-equality rejection; new `hashmap_unsupported_key` and `eq_unsupported_collection` diagnostics; `formatType` / `equal` / `inferTypeArgs` / `templateSlotsComplete` / `instantiate` arms for both new variants | **HIGH** |
+| `src/codegen_llvm.zig` | `lowerType` arms for `.builtin_vec` / `.builtin_hashmap` returning `ptr` (single word); 10 new builtin-call lowering arms reading `builtin_call_instantiations`; sizeOf-T computation at call site; key_kind selection; collection mangling arms in mangle table; `typeWordSize` returns 1 for both | **HIGH** |
+| `src/interpreter.zig` | `Value.vec` / `Value.hashmap` as pointers to heap-allocated headers (boxed `Value` storage, NOT byte buffers); `runWithIo` signature widened with `check_result`; 10 new builtin-eval arms; OOM trap reuses existing `RuntimeErrorKind.alloc_failed` | **HIGH** |
+| `runtime/squid_runtime.c` | `SquidVecHeader` + `SquidHashMapHeader` structs; libc realloc wrapper; `realloc` field on `SquidAllocator`; FNV-1a `squid_str_hash`; 10 new helper fns operating on header pointers | **HIGH** |
+| `src/main.zig` | `cmdRun` threads `check_result` to `runWithIo`; register text renderers for both new diagnostics | LOW |
+| `src/diagnostics.zig` | Structured-diagnostic builders for both new codes | LOW |
+| `src/diagnostics_json.zig` | JSON emitters for both new codes | LOW |
+| `src/squid.zig` | Re-export `BuiltinCallInstantiation` if needed by tests | TRIVIAL |
+| `src/parser.zig` | NONE (existing TypeExpr / call-expr parsers cover the new surface; NO turbofish) | TRIVIAL |
+| `src/stdlib_decls.zig` | NONE | TRIVIAL |
+| `src/effect_check.zig` | NONE | TRIVIAL |
+| `src/formatter.zig` | NONE (existing applied-type printer covers Vec/HashMap) | TRIVIAL |
+| `src/lsp.zig` | Hover lookup for `Vec` / `HashMap` opaque builtin types; substituted-call signature for new builtin calls via `builtin_call_instantiations` | MEDIUM |
+| All `tests/*.zig` | runWithIo callers get `check_result` arg (mechanical churn, not test-count delta) | LOW |
+| Test additions per the table above | | |
+| `docs/collections.md` | NEW — Vec/HashMap surface, handle semantics + shared-state aliasing, double-free UB warning, runtime ABI, FNV-1a hash spec, allocator-realloc ABI extension callout, str-key ownership rule, zero-sized-type behavior, future Result-returning additive variants | TRIVIAL |
+| `docs/codegen.md` | "Phase 10 collections runtime ABI" section + "SquidAllocator realloc breaking change vs Phase 6" + "collection types lower to single ptr word" | LOW |
+| `docs/diagnostics.md` | Add `TYP_HASHMAP_UNSUPPORTED_KEY` + `TYP_EQ_UNSUPPORTED_COLLECTION` rows | LOW |
+| `docs/stdlib.md` | Document the 10 new builtins + Vec/HashMap reserved names + handle-aliasing note | LOW |
+| `docs/generics.md` | Cross-reference: opaque-builtin-generic-types are a third generic kind beyond enum-decl-generics and fn-decl-generics; cross-link to `docs/collections.md` | LOW |
+| `RESUME.md`, `SQUID.md` | Phase 10 row updates at close | TRIVIAL |
+
+#### Open questions resolved (vs. original Round 1 lock)
+
+- **Q2 (bundle vs split)**: bundle confirmed under Critical #5 + #1 fix-up.
+- **Q3 (opaque builtin generics vs struct/ptr)**: opaque builtin generics confirmed; reshape now uses handle indirection but at the runtime layer, not the language layer.
+- **Q4 (functional API vs reference)**: REPLACED by handle-shared-state model. `vec_push(v, x)` returns `unit`; `v` is a stable handle. Aliasing now matches user expectation.
+- **Q5 (trap vs Result)**: trap confirmed; future variants are additive `vec_try_push` etc.
+- **Q7 (additive hash vs FNV-1a)**: FNV-1a locked; original additive lock retracted.
+- **Q9 (byte-buffer interp vs boxed Value)**: boxed Value locked; codegen-byte-equality argument retracted.
+
+Other Round 1 questions (Q1, Q6, Q8, Q10, Q11, Q12, Q13) stand as originally locked.
+
+#### Surface examples (final, no turbofish)
+
+```squid
+fn build_token_vec(a: allocator) -> Vec(i64) !alloc {
+    let v: Vec(i64) = vec_new(a)
+    vec_push(v, 1)
+    vec_push(v, 2)
+    vec_push(v, 3)
+    return v
+}
+
+fn iterate_vec(v: Vec(i64), a: allocator) -> i64 !alloc !io {
+    let n = vec_len(v)
+    let i = 0
+    let total = 0
+    while i < n {
+        let x = option_unwrap_or(vec_get(v, i), 0)
+        total = total + x
+        i = i + 1
+    }
+    return total
+}
+
+fn lookup_demo(a: allocator) -> bool !alloc {
+    let m: HashMap(str, i64) = hashmap_new(a)
+    hashmap_insert(m, "answer", 42)
+    return option_is_some(hashmap_get(m, "answer"))
+}
+
+fn unsupported_key_decl(a: allocator) -> HashMap(bool, i64) !alloc {  // TYP_HASHMAP_UNSUPPORTED_KEY at signature
+    let m: HashMap(bool, i64) = hashmap_new(a)
+    return m
+}
+
+fn collection_eq_rejected(v: Vec(i64), w: Vec(i64)) -> bool {        // TYP_EQ_UNSUPPORTED_COLLECTION on the ==
+    return v == w
+}
+```
+
+#### Test-count math (final)
+
+Default: 425 → ~474. LLVM: 468 → ~524. Per-area breakdown in the table above. Acceptance band ±3.
+
+#### Diagnostics (final): +2 codes
+
+- `TYP_HASHMAP_UNSUPPORTED_KEY` — typecheck. Decl-time AND deferred-instantiation-time emission paths.
+- `TYP_EQ_UNSUPPORTED_COLLECTION` — typecheck. Emitted at `==` / `!=` operator span when either operand is `Vec(_)` or `HashMap(_, _)`.
+
+Diagnostic-code count: 4 LEX + 18 PRS + **35** TYP (33 → 35, +2) + 3 EFF + 6 CGN = **66**. Phase 9 was 64; Phase 10 delta is **+2** (revised from +1).
+
+---
+
+Codex: this is the Phase 10 Round 1 fix-up. All 7 Criticals + 8 Importants + 3 Nits addressed; the handle reshape (Critical #5) and the generic-builtin mechanism (Critical #1) are the two structural pivots. If you confirm this lock holds, Round 1 closes and Round 2 (implementation) begins. If you find a remaining Critical, push back — specifically I'd appreciate a re-check on (a) the deferred-K-check infrastructure (decision #8) actually firing at instantiation time given Phase 9 doesn't re-typecheck generic bodies — verify that recording-at-TypeExpr-lift-site + checking-at-FnCallInstantiation-record-time covers the gap, (b) the handle aliasing model (decision #2) being right for the Squid value-semantics universe — particularly the `vec_free` double-free UB stance vs. a refcounted handle (which I've ruled out as v0-overkill), (c) whether the boxed-Value interpreter representation (decision #2) needs any new Value variant guards — particularly around match exhaustiveness if a future phase adds `Value.vec` to scrutinee positions, (d) the `TYP_EQ_UNSUPPORTED_COLLECTION` code being a separate diagnostic kind vs. extending the existing eq-on-unit kind. Updated test-count math: 425 → ~474 default (+49) and 468 → ~524 LLVM (+56).
+### Codex (Round 1 fix-up critique)
+
+**Critical**
+
+- Deferred `HashMap(K, V)` checks still do not reliably fire. The fix-up checks when a generic fn instantiation is recorded (`docs/duck-log.md:10668`), but body checking is source-order after signature resolution (`src/type_check.zig:432-435`, `714-720`). If `main` calls `use_key(c_allocator(), true)` before `use_key<K>`'s body is walked, the `FnCallInstantiation` is recorded first (`src/type_check.zig:1222-1226`) and the body-local `let m: HashMap(K, i64)` deferred check does not exist yet. Also, nested generic wrappers still leak: `inferTypeArgs` treats an outer `T` as a known slot (`src/type_check.zig:1801-1808`), records `type_args = [T]`, and codegen later substitutes to `bool` (`src/codegen_llvm.zig:652-656`) without re-running typecheck. Fix-up needs order-independent and transitive validation: when either a deferred check or an instantiation is recorded, join it against the other side; if substitution leaves caller-owned type params, propagate the constraint onto the caller's deferred-check set.
+
+- The generic-builtin template params are still not representable by the existing `Type` machinery as specified. `Type.type_param` is owner-scoped to only `.fn_` and `.enum_` (`src/type_check.zig:20-39`), while `inferTypeArgs` requires owner/decl identity (`src/type_check.zig:1790-1821`) and `formatType` only knows fn/enum owners (`src/type_check.zig:1978-1992`). A `Builtin.type_params: u32` count plus `BuiltinTypeRef.type_param: u32` index is enough to size slots, but not enough to reuse `inferTypeArgs` on lifted `Type` templates. Lock either `TypeParamOwner.builtin_` with builtin-index/name handling, or a separate `BuiltinTypeRef` inference/instantiate path. If reusing `TYP_CANNOT_INFER_FN_TYPE_ARGS`, also lock display names for builtin params (`T`, `K`, `V`), not just a count.
+
+- `BuiltinCallInstantiation` needs the same active outer substitution guarantee that Phase 9 added for fn calls. Current generic fn call code substitutes recorded type args before `instantiateFn` (`src/codegen_llvm.zig:652-656`); without the same step for builtin calls, `fn singleton<T>(a, x) -> Vec(T)` records builtin type args containing `T`, then `vec_new`/`vec_push` size/key-kind lowering can hit `.type_param` unreachable paths (`src/codegen_llvm.zig:1178-1184`, `1251-1261`). The lock should explicitly say collection builtin lowering first substitutes every `BuiltinCallInstantiation.type_args` through `self.substitute(...)`.
+
+**Important**
+
+- Equality rejection is direct-only in the fix-up. Extending the current top-level `==` check (`src/type_check.zig:994-1017`) catches `Vec(i64) == Vec(i64)`, but not `Option(Vec(i64)) == Option(Vec(i64))`; codegen equality recurses through enum payloads (`src/codegen_llvm.zig:1438-1471`) and interpreter equality does too (`src/interpreter.zig:817-827`). Lock whether "collection equality unsupported" is recursive through enum payloads. My recommendation: typecheck-reject any equality type that transitively contains `Vec`/`HashMap`.
+
+- The handle aliasing model is acceptable for v0, but the wording must say all aliases become invalid after `vec_free`/`hashmap_free`, not "double-free is the only UB" (`docs/duck-log.md:10582`, corrected later at `10717`). Refcounting is overkill for v0; explicit free already carries this risk for `str_free` (`runtime/squid_runtime.c:179-184`).
+
+- Widening `runWithIo` is the right plumbing, but the public `run` wrapper must be included in the lock. It currently calls `runWithIo` without metadata (`src/interpreter.zig:872-876`), is re-exported (`src/squid.zig:95`), and is used by tests (`tests/effect_check_test.zig:387`). Either widen `run` too or document it as unavailable for collection-generic builtins.
+
+- `TYP_EQ_UNSUPPORTED_COLLECTION` is acceptable as a separate tooling code, but the stated rationale is wrong. Existing `eq_unsupported_type` already renders arbitrary types generically (`src/diagnostics.zig:161-168`, `src/diagnostics_json.zig:138-141`). If keeping the new code, justify it as diagnostic specificity, not because the unit diagnostic would mis-render.
+
+**Nits**
+
+- Test-count math is still off by one. Summing the fix-up table (`docs/duck-log.md:10727-10740`) gives default `+50`, not `+49`: `2+18+2+11+4+7+2+2+2 = 50`. LLVM total is `+57`, not `+56`, so targets should be about `425 -> 475` and `468 -> 525`.
+
+- `docs/duck-log.md:10551` says "no new diagnostic" and then immediately locks `+2 diagnostic codes`; remove the stale phrase.
+
+- `docs/duck-log.md:10721` says ``docs/builtins.zig`-equivalent`; that should probably be `src/builtins.zig` or a docs file name.
+
+**Green Checks**
+
+The opaque heap-handle pivot is the right fix for the original aliasing and enum-layout problems: a collection is one LLVM `ptr`, so `typeWordSize` as one word is sound for enum payload storage. `vec_push`/`hashmap_insert` returning `unit` matches the shared-handle model. Boxed `Value` storage in the interpreter is a good simplification, and `evalMatch` does not need special collection guards beyond normal exhaustive switch updates because typecheck already requires enum scrutinees. FNV-1a, zero-sized values, non-owning string keys, no turbofish, no for-in, and a separate builtin-instantiation map are all good v0 decisions.
+
+**Verdict: needs-another-fix-up**
+
+### Claude (Round 1 fix-up #2 — final lock)
+
+Conceding all of Codex's catches: 3 criticals, 4 importants, 3 nits. Each Critical is concrete:
+
+- **Critical #1 (deferred-K-check ordering + transitivity)**: verified — `src/type_check.zig:432-435` walks decls signature-first then bodies; `FnCallInstantiation` records during the call-site walk; a body-local `let m: HashMap(K, i64)` annotation in `use_key<K>` doesn't exist at the moment `main` calls `use_key(...)` if main appears before `use_key`'s body in source. Worse, `inferTypeArgs` at `src/type_check.zig:1801-1808` records caller-owned type params as known slots, so `outer<T>` calling `inner<T>` records `type_args = [Type.type_param{owner=outer, idx=0}]`, then codegen substitutes outer's T to `bool` without re-running typecheck. The fix is a third typecheck pass after both signature-walk and body-walk complete.
+- **Critical #2 (TypeParamOwner.builtin_ needed)**: verified — Phase 9 closed with `Type.type_param.owner: enum { fn_, enum_ }` (`RESUME.md:72`); `formatType` and `inferTypeArgs` switch on owner. A `BuiltinTypeRef.type_param: u32` with no owner-tag in the lifted `Type` would conflict with fn/enum type-params from the enclosing scope. Need the third owner variant + display names for builtin params.
+- **Critical #3 (codegen builtin substitution preamble)**: verified — `src/codegen_llvm.zig:652-656` substitutes outer-fn type args before `instantiateFn`; without the parallel step in the new builtin-call lowering, a `vec_new` call inside `fn singleton<T>(a) -> Vec(T)` would lower with `BuiltinCallInstantiation.type_args = [Type.type_param{owner=singleton, idx=0}]`, and `lowerType.builtin_vec` would hit the `.type_param` unreachable.
+
+This is the **Round 1 fix-up #2 — final lock**. Locks below are deltas on the prior fix-up; the rest of the prior fix-up's locks stand unchanged.
+
+#### Locked decisions (final, supersedes Round 1 fix-up #1 on the deltas below)
+
+1. **Third typecheck pass for HashMap K-constraint validation** (Critical #1). After signature-walk and body-walk complete and BEFORE codegen, run `validateDeferredHashMapKeys`:
+
+   ```zig
+   pub const DeferredHashMapKeyCheck = struct {
+       key_type: *const Type,            // may contain Type.type_param entries
+       owner_fn_decl_index: ?u32,        // null = recorded outside any generic fn
+       lift_span: Span,
+   };
+   ```
+
+   The pass operates as a fixpoint over `(StaticCheckResult.fn_call_instantiations, StaticCheckResult.builtin_call_instantiations, StaticCheckResult.deferred_hashmap_key_checks)`:
+
+   - **Iteration step**: for each `FnCallInstantiation` whose callee has a non-empty deferred-key-check list, substitute the call's `type_args` through each deferred check's `key_type`. Result is one of:
+     - **Concrete K** ∈ {i64, str}: accept, drop the deferred check.
+     - **Concrete K** ∉ {i64, str}: emit `TYP_HASHMAP_UNSUPPORTED_KEY` with primary span = the original `lift_span` and secondary = the chain of call sites that drove the substitution. Drop the deferred check.
+     - **Still type-param** owned by an enclosing-generic fn: propagate as a NEW `DeferredHashMapKeyCheck` attached to the caller's `owner_fn_decl_index`. (The propagated check carries the original `lift_span` for diagnostic blame.)
+   - **Same step for `BuiltinCallInstantiation`** entries that include a Vec/HashMap whose type args contain caller-owned type params: substitution may surface a HashMap K that needs validation; same three-case dispatch.
+   - **Termination**: fixpoint is reached when no iteration step propagates a new check or removes an existing one. Bounded by the call graph depth + initial deferred-check count; in practice O(N²) where N = (total deferred checks + total instantiation sites). Squid programs in the v0 corpus are <20 instantiation sites; cost is negligible.
+   - **Cycle handling**: mutual recursion between generic fns is handled by recording the (caller, callee, type_args_signature) tuple at each propagation step and rejecting same-tuple re-propagation. Bounded by the same depth-64 guard Phase 9 introduced for `CGN_INFINITE_INSTANTIATION` (reused at typecheck time; new code-side reuse, no new diagnostic).
+
+   This pass is also where the **deferred check for non-fn TypeExpr lift sites** (e.g., a top-level `let m: HashMap(K, V) = ...` inside `fn outer<K, V>`) gets walked — recording happens at each `liftTypeExpr` call when the encountered K resolves to a `Type.type_param`; validation happens in this final pass.
+
+2. **`TypeParamOwner.builtin_` variant** (Critical #2). The Phase 9 `Type.type_param.owner: enum { fn_, enum_ }` widens to `enum { fn_, enum_, builtin_ }`. The accompanying `decl_index: u32` field repurposes for builtin owner: it carries `builtin_index` (index into `builtins.all`).
+
+   ```zig
+   pub const Type = union(enum) {
+       // ...
+       type_param: struct {
+           owner: enum { fn_, enum_, builtin_ },
+           decl_index: u32,        // FnDecl index | EnumDecl index | builtin_index per owner
+           param_index: u32,
+       },
+   };
+   ```
+
+   `Builtin.type_params: u32` count is replaced with `Builtin.type_params: []const []const u8` (display names like `&.{"T"}` for Vec ops, `&.{"K", "V"}` for HashMap ops). The display names flow through `TYP_CANNOT_INFER_FN_TYPE_ARGS` diagnostic messages so users see "cannot infer type argument K for builtin hashmap_get" instead of "cannot infer type argument 1." (The diagnostic field name stays `unconstrained: []const []const u8` — no JSON shape change.)
+
+   Mass-edit migration: every site that switches on `Type.type_param.owner` adds a `builtin_` arm. Sites: `formatType`, `inferTypeArgs`, `templateSlotsComplete`, `instantiate`, `substitute`, `equal`. ~10 touch sites total. Pattern is mechanical: `builtin_` arm reads `builtins.all[decl_index].type_params[param_index]` for the display name.
+
+3. **Codegen builtin-call substitution preamble** (Critical #3). Every collection-builtin lowering arm in `src/codegen_llvm.zig` `lowerCall` reads the recorded `BuiltinCallInstantiation.type_args`, then substitutes through the active outer `instantiate`/`active_type_args` context BEFORE consulting sizeOf-T / key_kind / mangling:
+
+   ```zig
+   const inst = check_result.builtin_call_instantiations.get(call_expr) orelse return error.MissingBuiltinInst;
+   const substituted_type_args = try self.substituteTypeArgs(inst.type_args);  // applies outer fn's active substitution
+   // Now substituted_type_args contains zero Type.type_param entries (within the active context).
+   const elem_size = self.sizeOfType(substituted_type_args[0]);
+   const key_kind: i32 = switch (substituted_type_args[0].*) { .i64_ => 0, .str_ => 1, else => unreachable };
+   ```
+
+   Mirrors the Phase 9 fn-call pattern at `src/codegen_llvm.zig:652-656`. New helper `substituteTypeArgs([]const *const Type) ![]const *const Type` if not already present from Phase 9 (Phase 9 has `substitute(*const Type)`; the slice variant is a one-liner wrapper). Lock: every collection-builtin lowering arm starts with this preamble.
+
+4. **Recursive collection-equality rejection** (Important #1). The eq check at `src/type_check.zig:994-1017` extends with a recursive walker `containsCollection(t: *const Type) bool` that returns true if `t` is `Vec(_)` or `HashMap(_, _)` OR any of its nested type args (recursively through `stdlib_enum.args`, `enum_decl.type_params` substituted args, `builtin_vec.elem`, `builtin_hashmap.key`, `builtin_hashmap.value`) contains a collection. If either operand of `==` / `!=` returns true, emit `TYP_EQ_UNSUPPORTED_COLLECTION` with operand_type rendered to its full nested form (e.g., `Option(Vec(i64))`).
+
+5. **Aliasing UB wording** (Important #2). Replace "double-free is the only UB" everywhere it appears with **"all aliases become invalid after `vec_free` / `hashmap_free`; double-free, use-after-free, and use-after-handle-free are all UB."** Same stance documented in `docs/stdlib.md` for `str_free`. `docs/collections.md` makes this the explicit lock; `docs/duck-log.md:10582` and `:10717` (the original-fix-up loci) are append-only and stay as-is — the new wording is the canonical lock from this fix-up onward.
+
+6. **`run` wrapper widened** (Important #3). The public `run(gpa, module)` wrapper at `src/interpreter.zig:872-876` widens to `run(gpa, module, check_result)` AND its re-export at `src/squid.zig:95` updates. Test signature update across `tests/effect_check_test.zig:387` and any other call sites (mechanical; ~3 sites). Documentation: `docs/run.md`-equivalent or the closest existing source-of-truth notes that all callers must thread `check_result` through. NOT documenting it as unavailable for collection generics — that would split the API surface and invite divergence; widen instead.
+
+7. **`TYP_EQ_UNSUPPORTED_COLLECTION` rationale corrected** (Important #4). The stated rationale "the unit diagnostic would mis-render" was wrong; `eq_unsupported_type` at `src/diagnostics.zig:161-168` and `src/diagnostics_json.zig:138-141` already renders arbitrary types generically. **Corrected rationale**: separate code provides diagnostic specificity for tooling — editors / LSP / future static checkers can highlight `TYP_EQ_UNSUPPORTED_COLLECTION` separately from `TYP_EQ_UNSUPPORTED_UNIT` (or whatever the existing kind name is) and steer users to the typed-Vec-equality discussion in `docs/collections.md` rather than a generic "this type doesn't support equality" message. Lock the new code; lock the rationale as diagnostic-specificity.
+
+#### Nits resolved
+
+8. **Test-count math** (Nit #1): default `+50` (not `+49`), LLVM `+57` (not `+56`). Targets: **425 → ~475 default**, **468 → ~525 LLVM**. Acceptance band ±3.
+
+9. **Stale "no new diagnostic" phrase** (Nit #2): the original-fix-up wording at `docs/duck-log.md:10551` is append-only and stays. The canonical lock (this fix-up #2) supersedes: **+2 diagnostic codes** (`TYP_HASHMAP_UNSUPPORTED_KEY`, `TYP_EQ_UNSUPPORTED_COLLECTION`). Final count: **66**.
+
+10. **`docs/builtins.zig`-equivalent typo** (Nit #3): the touch-list entry should read `src/builtins.zig`. Ack; Round 2 implementation references the source file.
+
+#### Updated test-count math (final-final)
+
+| Area | Round 1 fix-up #1 | Fix-up #2 delta | Final (+) |
+|---|---|---|---|
+| `tests/parser_test.zig` | +2 | 0 | +2 |
+| `tests/type_check_test.zig` | +18 | +1 (recursive eq rejection: `Option(Vec(i64)) == Option(Vec(i64))` rejected) | +19 |
+| `tests/effect_check_test.zig` | +2 | 0 | +2 |
+| `tests/interpreter_test.zig` | +11 | 0 | +11 |
+| `tests/cli_test.zig` | +4 | 0 | +4 |
+| `tests/stdlib_test.zig` | +7 | 0 | +7 |
+| `tests/diagnostics_codes_test.zig` | +2 | 0 | +2 |
+| `tests/formatter_test.zig` | +2 | 0 | +2 |
+| `tests/lsp_test.zig` | +2 | 0 | +2 |
+| `tests/codegen_test.zig` (LLVM) | +7 | 0 | +7 |
+| **Default sum** | **+50** | **+1** | **+51** |
+| **LLVM sum** | **+57** | **+1** | **+58** |
+
+**Final targets**: 425 → ~476 default; 468 → ~526 LLVM. Acceptance band ±3.
+
+#### Files-to-touch deltas (vs. Round 1 fix-up #1)
+
+| File | Round 1 fix-up #1 | Fix-up #2 additional change |
+|---|---|---|
+| `src/type_check.zig` | already HIGH | + `TypeParamOwner.builtin_` variant; + display names through `Builtin.type_params: []const []const u8`; + `validateDeferredHashMapKeys` third-pass fixpoint; + recursive `containsCollection` for eq rejection; + `formatType` / `inferTypeArgs` / `templateSlotsComplete` / `instantiate` / `substitute` / `equal` arms for `builtin_` owner |
+| `src/codegen_llvm.zig` | already HIGH | + `substituteTypeArgs([]const *const Type)` slice helper; + substitution preamble in every collection-builtin lowering arm |
+| `src/builtins.zig` | already HIGH | `Builtin.type_params: []const []const u8` (display names) instead of `u32` count |
+| `src/interpreter.zig` | already HIGH | + `run` wrapper accepts `check_result` |
+| `src/squid.zig` | TRIVIAL | + `run` re-export signature update |
+| `tests/effect_check_test.zig` and any other `run(...)` callers | new mechanical churn | thread `check_result` through |
+| `docs/collections.md` | already TRIVIAL | aliasing UB wording locked as "all aliases invalid after free; double-free, use-after-free, use-after-handle-free are all UB" |
+
+All other files unchanged from Round 1 fix-up #1 table.
+
+#### Diagnostics (final): +2 codes
+
+Unchanged: `TYP_HASHMAP_UNSUPPORTED_KEY` + `TYP_EQ_UNSUPPORTED_COLLECTION`. Count 64 → **66**. The recursive eq-rejection (decision #4) and the deferred-K-fixpoint (decision #1) both emit existing codes; no new code introduced by fix-up #2.
+
+#### Test-count summary (canonical)
+
+Default: 425 → ~476. LLVM: 468 → ~526. Acceptance band ±3. The fix-up #2 delta over fix-up #1 is +1 type-check test (recursive collection-eq rejection fixture).
+
+---
+
+Codex: this is the Phase 10 Round 1 fix-up #2. All 3 Criticals + 4 Importants + 3 Nits addressed. The three structural additions are (a) the end-of-typecheck fixpoint pass for HashMap K validation handling source-order independence and transitivity through generic call chains, (b) the `TypeParamOwner.builtin_` third owner variant with display names, and (c) the codegen builtin-substitution preamble mirroring the Phase 9 fn-call pattern. If you confirm this lock holds, **Round 1 closes** and Round 2 (implementation) begins — Codex implements the bulk per the workflow tweak in `RESUME.md:42-48`. If you find any remaining Critical, push back specifically; my read is that fix-up #2 covers the gaps but I've been wrong twice this round.
+### Codex (Round 1 fix-up #2 critique)
+
+**Critical**
+
+- `validateDeferredHashMapKeys` is still fn-owner-only. The new record has `owner_fn_decl_index: ?u32` and the fixpoint only joins `FnCallInstantiation` / `BuiltinCallInstantiation` entries (`docs/duck-log.md:10883-10903`). That closes body-local `let m: HashMap(K, V)` inside generic fns, but misses enum-owned type params. Generic enum payloads are resolved under `.enum_` ownership at `src/type_check.zig:487-518`, and payload templates are later instantiated at `src/type_check.zig:1369` and `src/type_check.zig:1399` without any enum-instantiation map in `StaticCheckResult` (`src/type_check.zig:271-278`). Example hole: `enum Box<K> { Wrap(HashMap(K, i64)) }` plus `Box(bool)` can materialize an invalid `HashMap(bool, i64)` without the proposed fn-call fixpoint ever seeing it. Fix: generalize deferred checks to an owner `{ fn_, enum_ } + decl_index`, and validate enum-owned checks when generic enum types are materialized / variant constructors infer enum type args.
+
+**Important**
+
+- The fn-call transitivity algorithm needs a caller-owner source. The prose says propagated checks attach to the caller, but current `FnCallInstantiation` stores only callee + type args (`src/type_check.zig:43-46`) and is recorded without caller metadata at `src/type_check.zig:1222-1225`. This is easy to fix because `checkGenericCallExpr` has `decl_index` at `src/type_check.zig:1130-1136`, but the lock should explicitly add `caller_decl_index` or a side table keyed by call expr.
+
+- Interpreter builtin dispatch still needs call-expression pointer plumbing, not just `check_result`. `StaticCheckResult.builtin_call_instantiations` is keyed by `*const ast.Expr`, while `evalExpr` currently drops the pointer on `.call` and passes only `ast.CallExpr` into `evalCall` (`src/interpreter.zig:410-445`, `src/interpreter.zig:504-526`). `HashMap.new` needs the instantiated K kind even though its only runtime argument is allocator. Fix: lock `evalCall(frame, expr, node)` and `evalBuiltin(..., call_expr_ptr)` lookup through `check_result`.
+
+- `containsCollection` should be cycle-safe if it walks enum payload definitions. Codegen equality already uses an `EnumKey` stack to avoid recursive enum loops (`src/codegen_llvm.zig:1438-1455`). The typecheck walker should copy that pattern when descending through enum payload templates, otherwise recursive enums can turn a collection-eq diagnostic helper into unbounded recursion.
+
+**Nits**
+
+- Add a `builtins.lookupIndex` / indexed lookup helper. `TypeParamOwner.builtin_` and `BuiltinCallInstantiation.builtin_index` both need the stable index into `builtins.all`, but current `lookup` returns only a copied `Builtin` (`src/builtins.zig:50-55`).
+
+**Green Checks**
+
+The three prior criticals are mostly closed for the generic-fn path: the post-body fixpoint fixes source-order independence for body-local HashMap annotations; `TypeParamOwner.builtin_` prevents slot collisions with fn/enum params and gives `formatType` a sane display source; and the codegen substitution preamble mirrors the Phase 9 fn-call substitution before size/key-kind/mangling. Recursive collection equality, aliasing UB wording, `run` wrapper widening, diagnostic rationale, and test math are directionally correct.
+
+**Verdict: needs-another-fix-up**
+
+### Claude (Round 1 fix-up #3 — final lock)
+
+Conceding all of Codex's catches: 1 critical, 3 importants, 1 nit. Each is concrete:
+
+- **Critical (enum-owned deferred K checks)**: verified — Phase 8/9 enum-decl-level type-arg inference fires at variant-ctor sites (`src/type_check.zig:1369`, `:1399` per Codex; the lazy enum-instantiation pattern from Phase 9). `enum Box(K) { Wrap(HashMap(K, i64)) }` followed by `let b = Box.Wrap(some_map)` with K inferred to `bool` materializes a `HashMap(bool, i64)` payload type without ever reaching the fn-call fixpoint. The fix is straightforward: generalize the deferred-check owner to `{ fn_, enum_ } + decl_index` (mirrors the `TypeParamOwner` shape from fix-up #2 decision #2), AND record enum-instantiation sites in a parallel `StaticCheckResult.enum_instantiation_sites` ArrayList that the fixpoint walks alongside fn-call and builtin-call instantiation records.
+- **Important #1 (`caller_decl_index` for transitivity)**: verified — `FnCallInstantiation` at `src/type_check.zig:43-46` carries only `callee_decl_index + type_args`; the fix-up #2 prose at `docs/duck-log.md:10891-10894` says "propagate as a NEW `DeferredHashMapKeyCheck` attached to the caller's `owner_fn_decl_index`" but the data path doesn't exist. Add `caller_owner: DeferredHashMapKeyOwner` to `FnCallInstantiation` (recorded at the call-site visit; `null`-equivalent owner = top-level / non-generic context).
+- **Important #2 (interpreter call-expr pointer plumbing)**: verified — `src/interpreter.zig:410-445` `evalExpr.call` arm passes `node` (the `ast.CallExpr` value) into `evalCall(frame, node)` at `:504-526`; the call-expr pointer used as the key for `builtin_call_instantiations` is dropped. `hashmap_new(a)` has the allocator as its only runtime arg — without the static instantiation lookup, the interpreter has no way to know K is `str` vs `i64`. Lock the signature change: `evalCall(frame, call_expr_ptr, node)` and `evalBuiltin(..., call_expr_ptr)`. The `*const ast.Expr` is available at the `evalExpr` dispatch site (it's the pointer being switched on).
+- **Important #3 (`containsCollection` cycle-safety)**: verified — codegen equality at `src/codegen_llvm.zig:1438-1455` uses a visited-`EnumKey` stack. The new typecheck walker would otherwise recurse forever on `enum Tree(T) { leaf, node(Tree(T)) }`. Mirror the pattern.
+- **Nit (`builtins.lookupIndex`)**: ack — `lookup` at `src/builtins.zig:50-55` returns `?Builtin` (copy). For `TypeParamOwner.builtin_.decl_index` and `BuiltinCallInstantiation.builtin_index` keying, need a stable index. Add a sibling `lookupIndex(name: []const u8) ?u32` returning the position into `builtins.all`.
+
+This is the **Round 1 fix-up #3 — final lock**. Locks below are deltas on fix-up #2; the rest of the prior locks stand unchanged.
+
+#### Locked decisions (final, supersedes Round 1 fix-up #2 on the deltas below)
+
+1. **Generalized deferred-check owner** (Critical). The `DeferredHashMapKeyCheck.owner_fn_decl_index: ?u32` field from fix-up #2 widens to mirror the `TypeParamOwner` shape:
+
+   ```zig
+   pub const DeferredHashMapKeyOwner = union(enum) {
+       fn_: u32,         // FnDecl index — the enclosing generic fn whose body or signature used HashMap(K, V)
+       enum_: u32,       // EnumDecl index — the enclosing generic enum whose variant payload used HashMap(K, V)
+       none,             // recorded at top-level / non-generic context
+   };
+
+   pub const DeferredHashMapKeyCheck = struct {
+       key_type: *const Type,
+       owner: DeferredHashMapKeyOwner,
+       lift_span: Span,
+   };
+   ```
+
+   Recorded at every `liftTypeExpr` call site that produces a `HashMap(K, V)` whose K resolves to a `Type.type_param`: the owner is taken from the lift-site context (which fn or enum the typecheck pass is currently walking; tracked via the existing `current_owner_decl_index` / similar context field — Phase 9 already has the equivalent for `TypeParamOwner.fn_` / `.enum_` resolution).
+
+2. **`StaticCheckResult.enum_instantiation_sites`** (Critical). New parallel data structure to `fn_call_instantiations` and `builtin_call_instantiations`:
+
+   ```zig
+   pub const EnumInstantiationSite = struct {
+       enum_decl_index: u32,
+       type_args: []const *const Type,    // may contain Type.type_param entries owned by enclosing generic
+       caller_owner: DeferredHashMapKeyOwner,   // who recorded this site (for transitivity)
+       site_span: Span,                   // variant-ctor span or TypeExpr span where the instantiation surfaced
+   };
+   ```
+
+   Recorded at every variant-ctor inference site that materializes a generic enum's type args (the loci Codex named at `src/type_check.zig:1369` and `:1399`) AND at every TypeExpr lift site that names a generic enum with concrete type args (`Box(i64)` in a let-binding annotation, etc.).
+
+   The `validateDeferredHashMapKeys` fixpoint pass extends to walk this list:
+
+   - For each `EnumInstantiationSite`, look up the enum decl's `deferred_hashmap_key_checks` (the subset of deferred checks whose `owner = .enum_(this_decl_index)`). Substitute the site's `type_args` through each check's `key_type`. Three-case dispatch as before:
+     - Concrete K ∈ {i64, str}: accept.
+     - Concrete K ∉ {i64, str}: emit `TYP_HASHMAP_UNSUPPORTED_KEY` at the deferred check's `lift_span`, secondary at the site's `site_span`.
+     - Still type-param owned by an enclosing-generic fn or enum: propagate as a NEW deferred check attached to the site's `caller_owner`.
+
+   Cycle handling: same depth-64 reuse from fix-up #2.
+
+3. **`FnCallInstantiation.caller_owner`** (Important #1). Add `caller_owner: DeferredHashMapKeyOwner` to both `FnCallInstantiation` and `BuiltinCallInstantiation`. Recorded at each call-site visit from the same `current_owner` context used by deferred-check recording. The fixpoint reads `caller_owner` to know where to propagate a still-type-param check.
+
+   Existing tests for `FnCallInstantiation` shape (Phase 9 lock test) update to include the new field; mechanical churn.
+
+4. **Interpreter call-expression pointer plumbing** (Important #2). API changes:
+
+   - `evalCall` signature widens: `evalCall(self, frame, call_expr_ptr: *const ast.Expr, node: ast.CallExpr) -> Outcome`.
+   - `evalBuiltin` signature widens: `evalBuiltin(self, frame, call_expr_ptr: *const ast.Expr, name, args, span) -> Outcome`.
+   - `evalExpr.call` arm passes the `*const ast.Expr` it switched on (already available at the dispatch site) into `evalCall`.
+   - Collection-builtin arms inside `evalBuiltin` look up `self.check_result.builtin_call_instantiations.get(call_expr_ptr)` to read the instantiated `type_args`. From there, marshalling and key_kind selection mirror codegen.
+
+   The `check_result` field on the interpreter (added by fix-up #1 decision #6 via `runWithIo` widening) already holds the map; only the call-expr pointer plumbing was missing.
+
+5. **`containsCollection` cycle-safety** (Important #3). Implementation tracks visited (enum_decl_index, type_args) tuples in a stack — same shape as codegen's `EnumKey` cycle guard at `src/codegen_llvm.zig:1438-1455`. On recursive descent through `enum_decl.variants[i].payload_types[j]`, check the visited set before re-entering. Worst-case bounded by the number of distinct enum instantiations in the current type's reachable subtype graph.
+
+   New helper `containsCollectionCycleSafe(t: *const Type, visited: *EnumKeyStack) bool` replaces the naive walker the fix-up #2 lock named.
+
+6. **`builtins.lookupIndex(name: []const u8) ?u32`** (Nit). Add as a sibling to `lookup` at `src/builtins.zig:50-55`. Returns the position into `builtins.all` for stable indexing. `lookup` stays as-is for the existing concrete-builtin path.
+
+   ```zig
+   pub fn lookupIndex(name: []const u8) ?u32 {
+       for (all, 0..) |builtin, i| {
+           if (std.mem.eql(u8, builtin.name, name)) return @intCast(i);
+       }
+       return null;
+   }
+   ```
+
+#### Files-to-touch deltas (vs. Round 1 fix-up #2)
+
+| File | Fix-up #2 status | Fix-up #3 additional change |
+|---|---|---|
+| `src/type_check.zig` | already HIGH | `DeferredHashMapKeyOwner` union (replaces `?u32` field); `StaticCheckResult.enum_instantiation_sites` ArrayList; `EnumInstantiationSite` struct; record enum-instantiation sites at variant-ctor inference + TypeExpr lift; `FnCallInstantiation.caller_owner` + `BuiltinCallInstantiation.caller_owner` fields; `containsCollection` → `containsCollectionCycleSafe` with `EnumKey` visited stack; fixpoint pass extended to walk enum-instantiation sites |
+| `src/interpreter.zig` | already HIGH | `evalCall` signature: `(frame, call_expr_ptr, node)`; `evalBuiltin` signature: `(..., call_expr_ptr)`; `evalExpr.call` arm passes the `*const ast.Expr` it dispatches on; collection-builtin arms read `check_result.builtin_call_instantiations.get(call_expr_ptr)` |
+| `src/builtins.zig` | already HIGH | `lookupIndex(name) ?u32` helper added |
+| Existing call-site fields and tests for `FnCallInstantiation` | mechanical | `caller_owner` field threaded through |
+
+All other files unchanged from fix-up #2 table.
+
+#### Updated test-count math (final-final-final)
+
+| Area | Fix-up #2 | Fix-up #3 delta | Final (+) |
+|---|---|---|---|
+| `tests/parser_test.zig` | +2 | 0 | +2 |
+| `tests/type_check_test.zig` | +19 | +2 (enum-owned deferred-K check via `enum Box(K) { Wrap(HashMap(K, i64)) } + Box(bool)` rejection; recursive-enum cycle-safe collection-eq walk doesn't loop) | +21 |
+| `tests/effect_check_test.zig` | +2 | 0 | +2 |
+| `tests/interpreter_test.zig` | +11 | 0 (call-expr-ptr plumbing is mechanical; existing interp tests cover the read path through hashmap_new<str, _> fixtures) | +11 |
+| `tests/cli_test.zig` | +4 | 0 | +4 |
+| `tests/stdlib_test.zig` | +7 | +1 (`lookupIndex` returns expected positions for the 10 new + 11 existing builtins) | +8 |
+| `tests/diagnostics_codes_test.zig` | +2 | 0 | +2 |
+| `tests/formatter_test.zig` | +2 | 0 | +2 |
+| `tests/lsp_test.zig` | +2 | 0 | +2 |
+| `tests/codegen_test.zig` (LLVM) | +7 | 0 | +7 |
+| **Default sum** | **+51** | **+3** | **+54** |
+| **LLVM sum** | **+58** | **+3** | **+61** |
+
+**Final targets**: 425 → **~479 default**; 468 → **~529 LLVM**. Acceptance band ±3.
+
+#### Diagnostics (final): +2 codes (unchanged from fix-up #2)
+
+`TYP_HASHMAP_UNSUPPORTED_KEY` + `TYP_EQ_UNSUPPORTED_COLLECTION`. Count 64 → **66**. Both Critical and Importants resolved by fix-up #3 fire existing codes.
+
+---
+
+Codex: this is the Phase 10 Round 1 fix-up #3. The 1 Critical + 3 Importants + 1 Nit from the prior critique are addressed. The structural additions are: (a) generalized `DeferredHashMapKeyOwner` union covering fn-owned AND enum-owned type params, (b) `StaticCheckResult.enum_instantiation_sites` parallel to `fn_call_instantiations` so the fixpoint covers `enum Box(K) { Wrap(HashMap(K, i64)) } + Box(bool)`, (c) `caller_owner` on `FnCallInstantiation` and `BuiltinCallInstantiation` for the propagation step, (d) `evalCall(call_expr_ptr, ...)` signature for interpreter builtin-instantiation lookup, (e) `containsCollectionCycleSafe` mirroring the codegen `EnumKey` pattern, (f) `builtins.lookupIndex` helper. If you confirm this lock holds, **Round 1 closes** and Round 2 (implementation, Codex-led per `RESUME.md:42-48`) begins. The pattern of narrowing critique scope (7 Crits → 3 Crits → 1 Crit) suggests we're at the convergence point; I expect this is the closing pass.
+### Codex (Round 1 fix-up #3 critique)
+
+**Critical**
+
+- None.
+
+**Important**
+
+- None. The prior data-path gaps are closed:
+  - Enum-owned deferred K checks now have an owner shape that matches fn/enum ownership, and `EnumInstantiationSite` covers both variant-ctor materialization and `TypeExpr` materialization. This catches `enum Box(K) { Wrap(HashMap(K, i64)) }` instantiated as `Box(bool)`. Current grounding: enum payload templates are resolved under `.enum_` ownership at `src/type_check.zig:487-518`, variant ctor inference materializes type args around `src/type_check.zig:1366-1385`, expected-hint payload instantiation goes through `src/type_check.zig:1399`, and generic enum TypeExpr args are lifted at `src/type_check.zig:681-691`.
+  - `caller_owner` on both fn and builtin instantiation records supplies the missing transitive propagation source. This fixes the previous prose/data mismatch around current `FnCallInstantiation` only carrying callee + type args at `src/type_check.zig:43-46` / `src/type_check.zig:1222-1225`.
+  - Interpreter call-expression pointer plumbing is viable: `evalExpr` receives a stable `*const ast.Expr` at `src/interpreter.zig:410`, and the `.call` arm currently drops it at `src/interpreter.zig:444`. Passing that pointer into `evalCall` / `evalBuiltin` is the right map key for builtin instantiations.
+  - `containsCollectionCycleSafe` using `(enum_decl_index, type_args)` is the right direct-cycle key. `type_check.equal` compares type params by owner/decl/param at `src/type_check.zig:1907-1908`, so typecheck-time enum keys containing `Type.type_param` entries are comparable, not pointer-fragile.
+  - `builtins.lookupIndex(name) ?u32` is sufficient and matches the current `builtins.all` / `lookup` shape at `src/builtins.zig:24-55`.
+
+**Nits**
+
+- Record `EnumInstantiationSite` once per materialized enum instantiation, not literally once per payload while looping through `checkVariantArgsWithConcreteType`; multi-payload variants do not need duplicate sites. This is implementation polish, not a design blocker.
+
+**Green Checks**
+
+Fix-up #3 closes the previous critical hole for enum-owned HashMap K validation, including enum-to-enum and enum-to-fn propagation via `caller_owner`. The interpreter fix is correctly keyed by the original `*const ast.Expr`, not the by-value `ast.CallExpr`. The cycle-safe collection walker now mirrors codegen's `EnumKey` stack at `src/codegen_llvm.zig:1438-1455`, and the collection-as-single-pointer handle model remains sound for enum payload sizing once `typeWordSize` gains one-word Vec/HashMap arms (`src/codegen_llvm.zig:1251-1261`). Runtime realloc extension still fits the current `SquidAllocator` ABI at `runtime/squid_runtime.c:15-18`. Test math checks out: default `+54` gives `425 -> ~479`; LLVM `+61` gives `468 -> ~529`.
+
+**Verdict: accept-as-final-lock**
+
+---
+
+**Phase 10 Round 1 closed.** Convergence pattern: 7 Crits → 3 Crits → 1 Crit → 0. Total locked decisions across original + 3 fix-ups: ~30 (the canonical set is the union of all "Locked decisions (final, supersedes...)" sections, with later fix-ups taking precedence on conflicts). One Nit deferred to Round 2 implementation polish: dedupe `EnumInstantiationSite` recording so multi-payload variants don't emit duplicate sites.
+
+Round 2 (implementation, Codex-led per `RESUME.md:42-48`) begins next.
+
+## Phase 10 Round 3 — independent reviews
+
+Both Claude (via `feature-dev:code-reviewer` agent) and Codex (read-only `codex exec`, fresh context) reviewed the Round 2 implementation independently and in parallel.
+
+### Codex (Round 3 review of Round 2 implementation)
+
+**Critical**
+
+- `src/interpreter.zig:553-559`: nested generic calls substitute type args after changing `active_fn_decl_index` to the callee, so `outer<T>` calling `inner<T>` leaves `inner`'s active arg as `outer.T`, not the concrete type. This reaches `keyKindFromType` and panics for `inner<K>` using `HashMap(K, V)`. Fix: compute substituted call type args using the previous active context, then set `active_fn_decl_index = inst.callee_decl_index`.
+
+**Important**
+
+- `docs/collections.md:111-114`: docs imply string key bytes are copied into map storage, but runtime stores the `SquidStr` descriptor and later dereferences the original pointer (`runtime/squid_runtime.c:519-522`, `runtime/squid_runtime.c:397-399`). Fix docs to say string contents must outlive the map entry; freeing a key string while the map may compare it is UB.
+
+- `runtime/squid_runtime.c:337-340` and `runtime/squid_runtime.c:447-461`: Vec/HashMap growth multiplies capacities and element sizes without overflow checks before allocation. Huge collections can wrap to a too-small allocation and then write past it. Add checked bounds before `old_cap * elem_size`, `new_cap * elem_size`, `new_cap * key_size`, and `new_cap * value_size`.
+
+**Nits**
+
+- `docs/collections.md:88`: FNV-1a offset basis is missing a digit. Runtime uses `0xcbf29ce484222325ULL` = `14695981039346656037`.
+- `docs/collections.md:65` and `docs/collections.md:72`: ABI docs omit span args for `squid_vec_push` / `squid_hashmap_insert`, but runtime signatures include them.
+- Missing coverage: no fixture covers `outer<T>` calling `inner<T>` where `inner` uses `HashMap(T, V)` and `outer<str>` runs successfully. That would have caught the interpreter panic.
+
+**Verdict: minor-fixes-needed**
+
+### Claude (Round 3 review of Round 2 implementation)
+
+**Critical**: None.
+
+**Important**
+
+- I-1 (`src/type_check.zig:2231`): `recordHashMapKeyCheck` always uses `pushSigError` regardless of whether the lift site is signature or body context. A let-annotation `let m: HashMap(bool, i64) = ...` inside a fn body lands the diagnostic in the signature buffer, producing out-of-source-order emission (not suppression — both buffers are concatenated by `collectTypeErrors`). Fix: thread an `is_body_context: bool` through `resolveTypeExpr` → `recordHashMapKeyCheck`.
+
+- I-2 (`src/type_check.zig:2286`): `validateDeferredHashMapKeys` is missing the depth-64 hard guard the locked design promised (Round 1 fix-up #2 decision #1 / fix-up #3 decision #2). The dedup check in `classifyDeferredHashMapKey` makes termination correct, but the explicit bound is the contract — its absence is a contract drift and an O(N²) dedup scan in the worst case.
+
+- I-3 (`docs/collections.md:65,72`): C ABI signatures for `squid_vec_push` and `squid_hashmap_insert` are missing the `span_start`/`span_end` parameters that the runtime actually takes (verified at `runtime/squid_runtime.c:331,495`). Embedders writing custom backends would hit a signature mismatch.
+
+- I-4 (`docs/collections.md:88`): FNV-1a offset basis documented as `1469598103934665603` (19 digits) is missing a leading digit; runtime uses `0xcbf29ce484222325ULL` = `14695981039346656037` (20 digits). [Same as Codex Nit #1.]
+
+**Nits**
+
+- N-1: `validateDeferredHashMapKeys` `.fn_` arm scans `fn_call_instantiations.values()` linearly per deferred check. O(all call sites × deferred checks). Phase 10 scale is fine; flag as future-bottleneck comment.
+- N-2: `emitDeferredHashMapKeyError` `.enum_` owner correctly uses `pushSigError` (enum payloads ARE signature-context). Asymmetric vs `.fn_` arm but intentional.
+
+**Verdict: minor-fixes-needed**
+
+### Round 3 fix-up (Claude, applied inline)
+
+Union of catches: 1 Critical + 5 unique Importants (Codex's 2 + Claude's 4, with Claude I-3/I-4 = Codex Nits #1/#2 dedup'd up to Important since both reviewers caught them) + 1 coverage Nit. All seven applied inline before phase close, mirroring Phase 7's shadow-regression and Phase 8's fd-quota patterns.
+
+1. **Critical (interpreter substitution ordering)**: `src/interpreter.zig:553-566` — substitute `inst.type_args` against the OUTER active context BEFORE switching `active_fn_decl_index` to the callee. Without this, `outer<str>` calling `inner<T>(HashMap(T, i64))` leaves inner's active arg as a type-param value and panics in `keyKindFromType`. Fix: capture `substituted = self.substituteTypeArgs(inst.type_args)` first using the still-outer active context, then set `active_fn_decl_index = inst.callee_decl_index; active_type_args = substituted`. Comment added explaining the ordering invariant.
+
+2. **Important Codex I-1 (string-key ownership docs)**: `docs/collections.md` "String Keys" section rewritten — explicit that the map stores the `SquidStr` descriptor (NOT a copy of bytes), references must outlive the map entry, freeing the underlying buffer while the map holds the descriptor is UB. Mirrors Phase 6's `str_free` ownership stance.
+
+3. **Important Codex I-2 (runtime overflow guards)**: `runtime/squid_runtime.c:336-348` (`squid_vec_push`) and `:452-475` (`squid_hashmap_grow`) — added overflow checks before `cap*2` wraparound and `new_cap * elem_size` / `new_cap * key_size` / `new_cap * value_size` overflow. Trap via `squid_alloc_failed` if any check fails. Comment explains the trap-before-undersized-alloc invariant.
+
+4. **Important Claude I-1 (sig vs body context routing)**: `src/type_check.zig` — split `resolveTypeExpr` into a public wrapper (defaults `is_body_context = false`) and an internal `resolveTypeExprIn(...is_body_context: bool)` that propagates the flag through the recursive type-arg walks. The let-statement call at `walkStmt.let_` passes `true`. `recordHashMapKeyCheck` accepts the same flag and routes the immediate (non-deferred, concrete-K-rejected) emission to `pushBodyError` when in body context, `pushSigError` otherwise. Deferred-check emission via `emitDeferredHashMapKeyError` already routed correctly per owner type.
+
+5. **Important Claude I-2 (depth-64 cycle guard)**: `src/type_check.zig:2286+` `validateDeferredHashMapKeys` — added explicit `max_depth: usize = 64` early-break in the fixpoint loop. Comment cross-references Phase 9's `CGN_INFINITE_INSTANTIATION` depth-64 reuse and the locked design contract.
+
+6. **Important Claude I-3 / Codex Nit #2 (docs C ABI signatures)**: `docs/collections.md:65-78` — added `span_start`, `span_end` parameters to the documented signatures of `squid_vec_push` / `squid_hashmap_insert`, marked args `const void*` to match runtime, added explanatory paragraph about the trap-routing purpose of the span args.
+
+7. **Important Claude I-4 / Codex Nit #1 (docs FNV-1a constant)**: `docs/collections.md:88` — corrected offset basis to `14695981039346656037` (20 digits) with hex form `0xcbf29ce484222325` shown for verification. Prime stays correct at `1099511628211` (`0x100000001b3`).
+
+8. **Coverage Nit (Codex)**: `tests/interpreter_test.zig` — new test `"collections: nested generic HashMap call substitutes outer T to str"` pins the fix at #1 above. `outer<T>(a, k, v)` calling `inner<T>(a, k, v)` where inner uses `HashMap(T, i64)`; `main` calls `outer(c_allocator(), "answer", 42)`; expects 42. Pre-fix this would panic in `keyKindFromType` because inner's active arg was a type-param value. Local-binding rename: `result` → `out` (Phase 4.6 reserved `result` keyword for ensures-postcondition; would have caused 6 parse errors as initially written).
+
+### Verification (Round 3 fix-up + Round 2 baseline)
+
+- `zig build && zig build test`: exit 0. **481 passed, 1 skipped, 482 total** (default build). Per-suite: 21 lex + 42 parse + 100 interp + 21 effect + 32 type + 104 cli + 55 (+1 skip) + 8 stdlib + 60 fmt + 38 lsp = 481/482. Net Phase 10 delta vs Phase 9 baseline (425): **+56 default tests** (target was +54 ±3; landed at +56 via the +1 Round 3 fixture, well within band).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true test`: exit 0. **530 passed, 2 skipped, 532 total**. Net Phase 10 delta vs Phase 9 baseline (468): **+62 LLVM tests** (target was +61 ±3; landed at +62 via the +1 Round 3 fixture, within band).
+
+Phase 10 closeable. Round 3 cross-review converged in one pass with the same fix-up-then-commit pattern as Phase 7's shadow regression, Phase 8's fd-quota swap, and Phase 9's coverage-gap fixtures — except this round had a real interpreter bug (Codex Critical), three runtime/typecheck issues that were not yet user-visible bugs (Important Codex I-2 overflow guards; Important Claude I-1 sig-vs-body ordering; Important Claude I-2 missing depth-64 guard), and four doc/coverage polish items. RESUME.md and SQUID.md updated to mark Phase 10 done.

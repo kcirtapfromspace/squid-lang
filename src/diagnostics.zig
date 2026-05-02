@@ -168,6 +168,26 @@ pub fn buildType(
                 try fnContext(arena, source, x.fn_name_span),
             );
         },
+        .eq_unsupported_collection => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "this expression has collection type `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "equality is unsupported for collection-containing type `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
+        .hashmap_unsupported_key => |x| blk: {
+            const key_type = try typeString(arena, module, x.key_type);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "`HashMap` key type `{s}` is unsupported", .{key_type}),
+                try std.fmt.allocPrint(arena, "`HashMap` keys must be `i64` or `str`, got `{s}`", .{key_type}),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
         .neg_requires_i64 => |x| blk: {
             const actual = try typeString(arena, module, x.actual);
             break :blk diag(
@@ -599,6 +619,8 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .contract_has_effects => "TYP_CONTRACT_HAS_EFFECTS",
         .result_outside_ensures => "TYP_RESULT_OUTSIDE_ENSURES",
         .cannot_infer_fn_type_args => "TYP_CANNOT_INFER_FN_TYPE_ARGS",
+        .hashmap_unsupported_key => "TYP_HASHMAP_UNSUPPORTED_KEY",
+        .eq_unsupported_collection => "TYP_EQ_UNSUPPORTED_COLLECTION",
     };
 }
 

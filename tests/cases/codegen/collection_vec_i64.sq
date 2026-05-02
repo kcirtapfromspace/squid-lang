@@ -1,0 +1,8 @@
+fn main() !alloc -> i64 {
+    let v: Vec(i64) = vec_new(c_allocator())
+    vec_push(v, 7)
+    vec_push(v, 9)
+    let x = option_unwrap_or(vec_get(v, 1), 0)
+    vec_free(v)
+    return x
+}

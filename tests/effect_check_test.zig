@@ -384,7 +384,9 @@ test "wrong-arity user-fn call: clean effect check, arity_mismatch at runtime" {
     defer check_result.deinit();
     try testing.expectEqual(@as(usize, 0), check_result.errors.len);
 
-    const run_result = try squid.run(testing.allocator, &parse_result.module);
+    var static_check = try squid.check(testing.allocator, &parse_result.module);
+    defer static_check.deinit();
+    const run_result = try squid.run(testing.allocator, &parse_result.module, &static_check);
     switch (run_result) {
         .ok => return error.ExpectedRuntimeError,
         .runtime_error => |e| try testing.expectEqual(squid.RuntimeErrorKind.arity_mismatch, e.kind),
@@ -628,4 +630,36 @@ test "generic fn declared alloc propagates effect across instantiation" {
             .fn_name_slice = "main",
         } },
     });
+}
+
+test "collections: vec_push requires alloc effect" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_push(v, 1)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "vec_new(c_allocator())",
+            .fn_name_slice = "main",
+        } },
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "vec_push(v, 1)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "collections: vec_get is pure" {
+    const source =
+        \\fn read(v: Vec(i64)) -> Option(i64) {
+        \\    return vec_get(v, 0)
+        \\}
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectClean(testing.allocator, source);
 }

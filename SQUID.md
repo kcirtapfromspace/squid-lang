@@ -52,6 +52,7 @@ Deferred until v0 ships. To revisit before v0.2.
 | 7 | `defer` keyword (frame-owned, lexical-scope-correct under shadowing) | done |
 | 8 | `Result(T, E)` + `FsError` + `read_file` returning `Result` | done |
 | 9 | Function-level generics (monomorphization) + `Option(T)` + 6 stdlib helpers + length-prefix mangling | done |
+| 10 | Collections: `Vec(T)` + `HashMap(K, V)` as opaque heap handles + 10 generic builtins + realloc ABI | done |
 
 ### Path to self-hosting (Squid compiler written in Squid)
 
@@ -61,7 +62,7 @@ The current Zig implementation is ~6500 LOC. To rewrite the compiler in Squid we
 |-------|------|---------------------------|
 | 8 | `Result(T, E)` + builtins-returning-enums | **Done.** Replaces `read_file`'s fail-fast trap model; gives idiomatic error propagation. Widened `BuiltinTypeRef` past primitives. |
 | 9 | Function-level generics (monomorphization) | **Done.** Tagged `Type.type_param.owner`, lazy monomorphization, length-prefix mangling, 6 stdlib helpers. |
-| 10 | Collections: `Vec(T)`, `HashMap(K, V)` | Compiler needs token lists, AST node arenas, scope tables, type tables, error lists. |
+| 10 | Collections: `Vec(T)`, `HashMap(K, V)` | **Done.** Opaque heap handles, 10 generic builtins, SquidAllocator realloc ABI extension, HashMap K constrained to {i64, str}, FNV-1a hash, end-of-typecheck fixpoint pass for K validation across fn + enum + builtin instantiation chains. |
 | 11 | Source-level `import` (file = module) | Today everything is one file. The Zig compiler is ~25 files; Squid compiler will be similar. |
 | 12 | String ops: `split`, `find`, `index_of`, codepoint iteration | Needed for tokenization, parsing, error rendering. Today only byte-level `str_at`. |
 | 13 | Arithmetic + bit ops: `*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>` | Needed for hashing, type encoding, span arithmetic. Currently only `+`/`-`/`==`/`!=`/`<`/`>`/etc. |

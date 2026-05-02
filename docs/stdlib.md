@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 9 source of truth for compiler-known stdlib
+This document is the Phase 10 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -19,9 +19,23 @@ builtins. The stdlib is not source-imported in v0; these names are registered in
 | `print(s: str) -> unit` | `!io` | writes bytes and newline |
 | `now() -> i64` | `!time` | monotonic nanoseconds |
 | `get(url: str) -> str` | `!net` | still unsupported at runtime/codegen as of Phase 8 |
+| `vec_new<T>(a: allocator) -> Vec(T)` | `!alloc` | creates an empty vector handle |
+| `vec_push<T>(v: Vec(T), x: T) -> unit` | `!alloc` | appends to the shared handle state |
+| `vec_get<T>(v: Vec(T), i: i64) -> Option(T)` | none | returns `Option.none` when out of bounds |
+| `vec_len<T>(v: Vec(T)) -> i64` | none | current length |
+| `vec_free<T>(v: Vec(T)) -> unit` | `!alloc` | frees the vector handle |
+| `hashmap_new<K, V>(a: allocator) -> HashMap(K, V)` | `!alloc` | creates an empty hash map handle |
+| `hashmap_insert<K, V>(m: HashMap(K, V), k: K, v: V) -> unit` | `!alloc` | inserts or overwrites |
+| `hashmap_get<K, V>(m: HashMap(K, V), k: K) -> Option(V)` | none | returns `Option.none` when absent |
+| `hashmap_len<K, V>(m: HashMap(K, V)) -> i64` | none | current entry count |
+| `hashmap_free<K, V>(m: HashMap(K, V)) -> unit` | `!alloc` | frees the map handle |
 
 `allocator` is a primitive type, spelled lowercase like `i64`, `bool`, `str`,
 and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
+
+`Vec` and `HashMap` are opaque builtin type constructors. See
+`docs/collections.md` for handle ownership, key constraints, runtime ABI, and
+zero-sized-type behavior.
 
 ## Ownership
 
@@ -107,7 +121,7 @@ enum Option(T) {
 }
 ```
 
-`Result`, `FsError`, and `Option` are reserved stdlib type names. User
+`Result`, `FsError`, `Option`, `Vec`, and `HashMap` are reserved stdlib type names. User
 declarations with those names produce `TYP_DECL_REDECLARED` with
 `reserved_by_stdlib=true`.
 

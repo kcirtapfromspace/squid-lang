@@ -76,6 +76,8 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_CONTRACT_HAS_EFFECTS", diagnostics_json.codeForTypeErrorKind(.contract_has_effects));
     try testing.expectEqualStrings("TYP_RESULT_OUTSIDE_ENSURES", diagnostics_json.codeForTypeErrorKind(.result_outside_ensures));
     try testing.expectEqualStrings("TYP_CANNOT_INFER_FN_TYPE_ARGS", diagnostics_json.codeForTypeErrorKind(.cannot_infer_fn_type_args));
+    try testing.expectEqualStrings("TYP_HASHMAP_UNSUPPORTED_KEY", diagnostics_json.codeForTypeErrorKind(.hashmap_unsupported_key));
+    try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_COLLECTION", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_collection));
 }
 
 test "effect code strings are stable" {
@@ -106,7 +108,15 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 18), parse_tag_count);
-    try testing.expectEqual(@as(usize, 33), type_tag_count);
+    try testing.expectEqual(@as(usize, 35), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 6), codegen_tag_count);
+}
+
+test "Phase 10 pins TYP_HASHMAP_UNSUPPORTED_KEY" {
+    try testing.expectEqualStrings("TYP_HASHMAP_UNSUPPORTED_KEY", diagnostics_json.codeForTypeErrorKind(.hashmap_unsupported_key));
+}
+
+test "Phase 10 pins TYP_EQ_UNSUPPORTED_COLLECTION" {
+    try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_COLLECTION", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_collection));
 }

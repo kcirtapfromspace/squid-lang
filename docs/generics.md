@@ -1,7 +1,8 @@
 # Squid Generics
 
-Phase 9 adds function-level generics and keeps enum generics from Phase 8.
-Generics are declaration-site only; there is no call-site turbofish syntax.
+Phase 10 keeps function-level generics from Phase 9 and enum generics from
+Phase 8, and adds generic stdlib collection builtins. Generics are
+declaration-site only; there is no call-site turbofish syntax.
 
 ## Syntax
 
@@ -48,6 +49,16 @@ arguments are checked again after all slots are known.
 If any function type parameter is still unknown after arguments and return
 context are processed, checking emits `TYP_CANNOT_INFER_FN_TYPE_ARGS`.
 
+Generic builtins use the same inference model. For example,
+`vec_new(c_allocator())` needs return-context inference:
+
+```squid
+let v: Vec(i64) = vec_new(c_allocator())
+```
+
+`vec_push(v, 1)` infers `T` from the `Vec(T)` handle argument, and
+`hashmap_insert(m, k, v)` infers both `K` and `V` from the handle.
+
 ## Monomorphization
 
 The interpreter executes generic function bodies directly. Runtime `Value`s are
@@ -67,6 +78,10 @@ type argument.
 Codegen tracks the in-flight instantiation chain. If the chain exceeds 64
 entries, it reports `CGN_INFINITE_INSTANTIATION`. The interpreter instead uses
 its normal runtime recursion-depth guard.
+
+Generic builtin call sites are also recorded by the checker. The interpreter
+and LLVM backend use those records to recover substituted collection element,
+key, and value types at runtime/codegen lowering sites.
 
 ## Mangling
 
@@ -91,14 +106,20 @@ Generic `main<T>` is rejected by typecheck.
 
 ## Operations
 
-There are no trait or interface bounds in Phase 9. A generic function body may
+There are no trait or interface bounds in Phase 10. A generic function body may
 use operations that are valid for the type-parameter template, but some
-operations have a backend-specific concrete check.
+operations have a later concrete check.
 
-Equality is the important Phase 9 case. The typechecker accepts `x == y` when
-both sides have the same type parameter. LLVM lowering then checks the concrete
-instantiation. If that concrete type has no supported equality lowering, codegen
-emits `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`.
+Equality has two checks. The typechecker rejects known collection-containing
+types immediately with `TYP_EQ_UNSUPPORTED_COLLECTION`. For remaining generic
+cases, LLVM lowering checks the concrete instantiation. If that concrete type
+has no supported equality lowering, codegen emits
+`CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`.
 
-Phase 9 does not add effect polymorphism, higher-kinded types, first-class
-functions, traits, collections, imports, or call-site turbofish syntax.
+`HashMap(K, V)` also has a concrete key bound in Phase 10: `K` must be `i64` or
+`str`. If `K` is a type parameter, the checker defers the key validation until a
+function, enum, or builtin instantiation materializes a concrete key.
+Unsupported keys emit `TYP_HASHMAP_UNSUPPORTED_KEY`.
+
+Phase 10 does not add effect polymorphism, higher-kinded types, first-class
+functions, traits, imports, or call-site turbofish syntax.

@@ -1,6 +1,6 @@
 # Squid LLVM Backend
 
-This document is the Phase 5 v0 reference for `squidc compile`.
+This document is the Phase 10 v0 reference for `squidc compile`.
 
 The backend lowers a typechecked single-file Squid module to textual LLVM IR.
 It does not invoke `clang`; callers link the emitted `.ll` with
@@ -83,6 +83,8 @@ message in `fields.detail`.
 | `allocator` | `ptr` | `ptr` |
 | `unit` | `{}` | `void` |
 | enum | `{ i32, [N x i64] }` | same |
+| `Vec(T)` | `ptr` | `ptr` |
+| `HashMap(K, V)` | `ptr` | `ptr` |
 
 Strings are pointer-plus-length. String literals are emitted as private global
 byte arrays. The length field excludes any convenience padding byte.
@@ -111,6 +113,8 @@ Payload fields are packed into the `[N x i64]` bag at word granularity:
 | `str` | 2 |
 | `unit` | 0 |
 | enum | `1 + payload_words` |
+| `Vec(T)` | 1 |
+| `HashMap(K, V)` | 1 |
 
 The layout cache is keyed structurally by `(decl_index, type_args)`. Pointer
 identity is not used because the typechecker can allocate fresh but equal
@@ -129,6 +133,7 @@ fn fib(...)                 -> @sq_3_fib(...)
 fn unwrap_or_i64(...)       -> @sq_13_unwrap_or_i64(...)
 fn unwrap_or<T>(i64)        -> @sq_9_unwrap_or_3_i64(...)
 fn unwrap_or<T>(Option(i64))-> @sq_9_unwrap_or_14_6_Option_3_i64(...)
+fn take<T>(Vec(i64))        -> @sq_4_take_11_3_Vec_3_i64(...)
 fn main()                   -> @sq_main()
 ```
 
@@ -183,6 +188,11 @@ An in-flight instantiation stack rejects unbounded generic recursion at depth
 64 with `CGN_INFINITE_INSTANTIATION`. This is separate from the interpreter's
 runtime recursion-depth guard.
 
+Generic builtin calls are checked by the frontend and recorded in
+`StaticCheckResult.builtin_call_instantiations`. Collection builtin lowering
+uses those records, substitutes any active caller type arguments, then passes
+concrete byte sizes and key-kind tags to `runtime/squid_runtime.c`.
+
 ## Statement Lowering
 
 | Squid statement | IR shape |
@@ -208,6 +218,22 @@ Blocks push a binding mark before lowering and pop local bindings afterward.
 | call | user function first, then builtin runtime lowering |
 | variant constructor | scratch alloca, tag store, payload stores, aggregate load |
 | match | scrutinee scratch alloca, tag switch, arm payload loads |
+
+Collection calls lower to these runtime symbols:
+
+- `squid_vec_new`
+- `squid_vec_push`
+- `squid_vec_get`
+- `squid_vec_len`
+- `squid_vec_free`
+- `squid_hashmap_new`
+- `squid_hashmap_insert`
+- `squid_hashmap_get`
+- `squid_hashmap_len`
+- `squid_hashmap_free`
+
+`vec_get` and `hashmap_get` allocate a temporary output slot, call the runtime
+helper, and construct `Option.some` or `Option.none` from the returned hit flag.
 
 Arithmetic uses LLVM overflow intrinsics:
 

@@ -13,6 +13,8 @@ pub const TypeKind = enum {
     allocator_,
     unit_,
     enum_,
+    builtin_vec,
+    builtin_hashmap,
     type_param,
     err_,
 };
@@ -20,6 +22,7 @@ pub const TypeKind = enum {
 pub const TypeParamOwner = enum {
     fn_,
     enum_,
+    builtin_,
 };
 
 pub const Type = union(TypeKind) {
@@ -32,6 +35,13 @@ pub const Type = union(TypeKind) {
         decl_index: u32,
         type_args: []const *const Type,
     },
+    builtin_vec: struct {
+        elem: *const Type,
+    },
+    builtin_hashmap: struct {
+        key: *const Type,
+        value: *const Type,
+    },
     type_param: struct {
         owner: TypeParamOwner,
         decl_index: u32,
@@ -43,6 +53,32 @@ pub const Type = union(TypeKind) {
 pub const FnCallInstantiation = struct {
     callee_decl_index: u32,
     type_args: []const *const Type,
+    caller_owner: DeferredHashMapKeyOwner,
+};
+
+pub const BuiltinCallInstantiation = struct {
+    builtin_index: u32,
+    type_args: []const *const Type,
+    caller_owner: DeferredHashMapKeyOwner,
+};
+
+pub const DeferredHashMapKeyOwner = union(enum) {
+    fn_: u32,
+    enum_: u32,
+    none,
+};
+
+pub const DeferredHashMapKeyCheck = struct {
+    key_type: *const Type,
+    owner: DeferredHashMapKeyOwner,
+    lift_span: Span,
+};
+
+pub const EnumInstantiationSite = struct {
+    enum_decl_index: u32,
+    type_args: []const *const Type,
+    caller_owner: DeferredHashMapKeyOwner,
+    site_span: Span,
 };
 
 pub const MainSignatureInvalidReason = enum {
@@ -85,6 +121,8 @@ pub const TypeErrorKind = enum {
     contract_has_effects,
     result_outside_ensures,
     cannot_infer_fn_type_args,
+    hashmap_unsupported_key,
+    eq_unsupported_collection,
 };
 
 pub const TypeError = union(TypeErrorKind) {
@@ -266,6 +304,16 @@ pub const TypeError = union(TypeErrorKind) {
         fn_name_span: Span,
         unconstrained: []const []const u8,
     },
+    hashmap_unsupported_key: struct {
+        key_type: *const Type,
+        span: Span,
+        fn_name_span: Span,
+    },
+    eq_unsupported_collection: struct {
+        actual: *const Type,
+        span: Span,
+        fn_name_span: Span,
+    },
 };
 
 pub const StaticCheckResult = struct {
@@ -275,6 +323,9 @@ pub const StaticCheckResult = struct {
     gpa: Allocator,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
+    builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
+    deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
+    enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
 
     pub fn ok(self: *const StaticCheckResult) bool {
         return self.type_errors.len == 0 and self.effect_errors.len == 0;
@@ -389,6 +440,9 @@ const Checker = struct {
     err_type: *const Type,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
+    builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
+    deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
+    enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
 
     fn init(alloc: Allocator, module: *const ast.Module) Allocator.Error!Checker {
         var checker = Checker{
@@ -410,6 +464,9 @@ const Checker = struct {
             .err_type = undefined,
             .expr_types = .empty,
             .fn_call_instantiations = .empty,
+            .builtin_call_instantiations = .empty,
+            .deferred_hashmap_key_checks = .empty,
+            .enum_instantiation_sites = .empty,
         };
 
         for (checker.fn_sigs) |*slot| slot.* = null;
@@ -433,6 +490,7 @@ const Checker = struct {
         try self.registerDecls();
         try self.resolveAllSignatures();
         try self.checkAllBodies();
+        try self.validateDeferredHashMapKeys();
         try self.checkMain();
         return self.collectTypeErrors();
     }
@@ -444,6 +502,17 @@ const Checker = struct {
                 .fn_ => |*fn_decl| .{ fn_decl.name, fn_decl.name_span, DeclKind.fn_ },
                 .enum_ => |*enum_decl| .{ enum_decl.name, enum_decl.name_span, DeclKind.enum_ },
             };
+
+            if (isReservedBuiltinTypeName(name)) {
+                try self.pushSigError(decl_index_usize, .{
+                    .decl_redeclared = .{
+                        .first_name_span = .{ .start = 0, .end = 0 },
+                        .second_name_span = name_span,
+                        .reserved_by_stdlib = true,
+                    },
+                });
+                continue;
+            }
 
             const gop = try self.namespace.getOrPut(name);
             if (!gop.found_existing) {
@@ -592,6 +661,17 @@ const Checker = struct {
         type_expr: ast.TypeExpr,
         maybe_type_params: ?TypeParamScope,
     ) Allocator.Error!*const Type {
+        return self.resolveTypeExprIn(decl_index, decl_name_span, type_expr, maybe_type_params, false);
+    }
+
+    fn resolveTypeExprIn(
+        self: *Checker,
+        decl_index: usize,
+        decl_name_span: Span,
+        type_expr: ast.TypeExpr,
+        maybe_type_params: ?TypeParamScope,
+        is_body_context: bool,
+    ) Allocator.Error!*const Type {
         if (maybe_type_params) |type_params| {
             if (type_params.map.get(type_expr.name)) |param_index| {
                 if (type_expr.args.len != 0) {
@@ -637,6 +717,48 @@ const Checker = struct {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.unit_type;
         }
+        if (std.mem.eql(u8, type_expr.name, "Vec")) {
+            if (type_expr.args.len != 1) {
+                try self.pushSigError(decl_index, .{
+                    .type_arg_arity_mismatch = .{
+                        .type_span = type_expr.span,
+                        .name_span = type_expr.name_span,
+                        .decl_name_span = decl_name_span,
+                        .expected = 1,
+                        .actual = @intCast(type_expr.args.len),
+                    },
+                });
+                return self.err_type;
+            }
+            return self.allocType(.{
+                .builtin_vec = .{
+                    .elem = try self.resolveTypeExprIn(decl_index, decl_name_span, type_expr.args[0], maybe_type_params, is_body_context),
+                },
+            });
+        }
+        if (std.mem.eql(u8, type_expr.name, "HashMap")) {
+            if (type_expr.args.len != 2) {
+                try self.pushSigError(decl_index, .{
+                    .type_arg_arity_mismatch = .{
+                        .type_span = type_expr.span,
+                        .name_span = type_expr.name_span,
+                        .decl_name_span = decl_name_span,
+                        .expected = 2,
+                        .actual = @intCast(type_expr.args.len),
+                    },
+                });
+                return self.err_type;
+            }
+            const key_type = try self.resolveTypeExprIn(decl_index, decl_name_span, type_expr.args[0], maybe_type_params, is_body_context);
+            const value_type = try self.resolveTypeExprIn(decl_index, decl_name_span, type_expr.args[1], maybe_type_params, is_body_context);
+            try self.recordHashMapKeyCheck(decl_index, decl_name_span, key_type, type_expr.span, maybe_type_params, is_body_context);
+            return self.allocType(.{
+                .builtin_hashmap = .{
+                    .key = key_type,
+                    .value = value_type,
+                },
+            });
+        }
 
         const lookup = self.namespace.get(type_expr.name) orelse {
             try self.pushSigError(decl_index, .{
@@ -680,14 +802,23 @@ const Checker = struct {
 
         var type_args = try self.alloc.alloc(*const Type, type_expr.args.len);
         for (type_expr.args, 0..) |arg_expr, i| {
-            type_args[i] = try self.resolveTypeExpr(
+            type_args[i] = try self.resolveTypeExprIn(
                 decl_index,
                 decl_name_span,
                 arg_expr,
                 maybe_type_params,
+                is_body_context,
             );
         }
 
+        if (type_args.len != 0) {
+            try self.recordEnumInstantiationSite(
+                lookup.decl_index,
+                type_args,
+                ownerFromScope(maybe_type_params),
+                type_expr.span,
+            );
+        }
         return self.allocEnumType(lookup.decl_index, type_args);
     }
 
@@ -803,11 +934,12 @@ const Checker = struct {
         switch (stmt) {
             .let_ => |node| {
                 const annotated_type = if (node.type_ann) |type_ann|
-                    try self.resolveTypeExpr(
+                    try self.resolveTypeExprIn(
                         decl_index,
                         env.fn_name_span,
                         type_ann,
                         env.type_param_scope,
+                        true, // body context — route HashMap-K errors to pushBodyError
                     )
                 else
                     null;
@@ -1014,6 +1146,16 @@ const Checker = struct {
                     });
                     break :blk self.err_type;
                 }
+                if (try self.containsCollectionCycleSafe(lhs)) {
+                    try self.pushBodyError(decl_index, .{
+                        .eq_unsupported_collection = .{
+                            .actual = lhs,
+                            .span = node.span,
+                            .fn_name_span = env.fn_name_span,
+                        },
+                    });
+                    break :blk self.err_type;
+                }
                 break :blk self.bool_type;
             },
         };
@@ -1058,9 +1200,22 @@ const Checker = struct {
             return_type = fn_sig.return_type;
             callee_decl_index = fn_sig.decl_index;
             callee_found = true;
-        } else if (builtins.lookup(node.callee.name)) |builtin| {
-            expected_params = try self.liftBuiltinParams(builtin.params);
-            return_type = try self.liftBuiltinType(builtin.return_type);
+        } else if (builtins.lookupIndex(node.callee.name)) |builtin_index| {
+            const builtin = builtins.all[builtin_index];
+            if (builtin.type_params.len != 0) {
+                return self.checkGenericBuiltinCallExpr(
+                    decl_index,
+                    env,
+                    call_expr_ptr,
+                    node,
+                    builtin_index,
+                    builtin,
+                    expected_hint,
+                    suppress_infer_error,
+                );
+            }
+            expected_params = try self.liftBuiltinParams(null, builtin.params);
+            return_type = try self.liftBuiltinType(null, builtin.return_type);
             callee_found = true;
         }
 
@@ -1125,6 +1280,111 @@ const Checker = struct {
 
         if (expected_params.len != node.args.len) return self.err_type;
         return return_type;
+    }
+
+    fn checkGenericBuiltinCallExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        call_expr_ptr: *const ast.Expr,
+        node: ast.CallExpr,
+        builtin_index: u32,
+        builtin: builtins.Builtin,
+        expected_hint: ?*const Type,
+        suppress_infer_error: bool,
+    ) Allocator.Error!*const Type {
+        const type_param_count = builtin.type_params.len;
+        const inferred_slots = try self.alloc.alloc(?*const Type, type_param_count);
+        for (inferred_slots) |*slot| slot.* = null;
+
+        const return_template = try self.liftBuiltinType(builtin_index, builtin.return_type);
+        if (expected_hint) |hint| {
+            _ = self.inferTypeArgs(.builtin_, builtin_index, return_template, hint, inferred_slots);
+        }
+
+        const param_templates = try self.liftBuiltinParams(builtin_index, builtin.params);
+        if (param_templates.len != node.args.len) {
+            try self.pushBodyError(decl_index, .{
+                .arity_mismatch = .{
+                    .callee_name_span = node.callee.span,
+                    .call_span = node.span,
+                    .expected = @intCast(param_templates.len),
+                    .actual = @intCast(node.args.len),
+                    .fn_name_span = env.fn_name_span,
+                },
+            });
+        }
+
+        var actual_types = try self.alloc.alloc(*const Type, node.args.len);
+        var deferred = try self.alloc.alloc(bool, node.args.len);
+        @memset(deferred, false);
+
+        const shared_len = @min(node.args.len, param_templates.len);
+        for (0..shared_len) |i| {
+            const template = param_templates[i];
+            if (self.templateSlotsComplete(.builtin_, builtin_index, template, inferred_slots)) {
+                const concrete_arg_type = try self.instantiateFromSlots(.builtin_, builtin_index, inferred_slots, template);
+                actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
+                if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+                    try self.pushBodyError(decl_index, .{
+                        .type_mismatch = .{
+                            .expected = concrete_arg_type,
+                            .actual = actual_types[i],
+                            .span = exprSpan(node.args[i]),
+                            .fn_name_span = env.fn_name_span,
+                        },
+                    });
+                }
+            } else {
+                deferred[i] = true;
+                actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], null, true);
+                _ = self.inferTypeArgs(.builtin_, builtin_index, template, actual_types[i], inferred_slots);
+            }
+        }
+        for (shared_len..node.args.len) |i| {
+            actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], null, false);
+        }
+
+        if (!self.allSlotsKnown(inferred_slots)) {
+            if (!suppress_infer_error) {
+                try self.pushBodyError(decl_index, .{
+                    .cannot_infer_fn_type_args = .{
+                        .callee_name_span = node.callee.span,
+                        .fn_name_span = env.fn_name_span,
+                        .unconstrained = try self.unconstrainedSlotNames(builtin.type_params, inferred_slots),
+                    },
+                });
+            }
+            return self.err_type;
+        }
+
+        const type_args = try self.materializeKnownSlots(inferred_slots);
+        for (0..shared_len) |i| {
+            if (!deferred[i]) continue;
+            const concrete_arg_type = try self.instantiateType(.builtin_, builtin_index, type_args, param_templates[i]);
+            actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
+            if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+                try self.pushBodyError(decl_index, .{
+                    .type_mismatch = .{
+                        .expected = concrete_arg_type,
+                        .actual = actual_types[i],
+                        .span = exprSpan(node.args[i]),
+                        .fn_name_span = env.fn_name_span,
+                    },
+                });
+            }
+        }
+
+        if (param_templates.len != node.args.len) return self.err_type;
+
+        const caller_owner = ownerFromScope(env.type_param_scope);
+        try self.builtin_call_instantiations.put(self.alloc, call_expr_ptr, .{
+            .builtin_index = builtin_index,
+            .type_args = try self.alloc.dupe(*const Type, type_args),
+            .caller_owner = caller_owner,
+        });
+        try self.recordBuiltinHashMapChecks(builtin_index, type_args, caller_owner, node.span);
+        return self.instantiateType(.builtin_, builtin_index, type_args, return_template);
     }
 
     fn checkGenericCallExpr(
@@ -1222,6 +1482,7 @@ const Checker = struct {
         try self.fn_call_instantiations.put(self.alloc, call_expr_ptr, .{
             .callee_decl_index = fn_sig.decl_index,
             .type_args = try self.alloc.dupe(*const Type, type_args),
+            .caller_owner = ownerFromScope(env.type_param_scope),
         });
         return self.instantiateType(.fn_, fn_sig.decl_index, type_args, fn_sig.return_type);
     }
@@ -1294,6 +1555,12 @@ const Checker = struct {
 
         if (expected_enum) |enum_ty| {
             type_args = enum_ty.type_args;
+            try self.recordEnumInstantiationSite(
+                enum_lookup.decl_index,
+                type_args,
+                ownerFromScope(env.type_param_scope),
+                node.span,
+            );
             try self.checkVariantArgsWithConcreteType(
                 decl_index,
                 env,
@@ -1364,6 +1631,12 @@ const Checker = struct {
         }
 
         type_args = try self.materializeKnownSlots(inferred_slots);
+        try self.recordEnumInstantiationSite(
+            enum_lookup.decl_index,
+            type_args,
+            ownerFromScope(env.type_param_scope),
+            node.span,
+        );
         for (0..shared_len) |i| {
             if (!deferred[i]) continue;
             const concrete_arg_type = try self.instantiateType(.enum_, enum_lookup.decl_index, type_args, variant.payload_types[i]);
@@ -1731,13 +2004,31 @@ const Checker = struct {
         return null;
     }
 
-    fn liftBuiltinType(self: *Checker, builtin_type: builtins.BuiltinTypeRef) Allocator.Error!*const Type {
+    fn liftBuiltinType(self: *Checker, builtin_index: ?u32, builtin_type: builtins.BuiltinTypeRef) Allocator.Error!*const Type {
         return switch (builtin_type) {
             .i64_ => self.i64_type,
             .bool_ => self.bool_type,
             .str_ => self.str_type,
             .allocator_ => self.allocator_type,
             .unit_ => self.unit_type,
+            .type_param => |param_index| self.allocType(.{
+                .type_param = .{
+                    .owner = .builtin_,
+                    .decl_index = builtin_index orelse unreachable,
+                    .param_index = param_index,
+                },
+            }),
+            .vec_t => |vec_ref| self.allocType(.{
+                .builtin_vec = .{
+                    .elem = try self.liftBuiltinType(builtin_index, vec_ref.elem.*),
+                },
+            }),
+            .hashmap_kv => |map_ref| self.allocType(.{
+                .builtin_hashmap = .{
+                    .key = try self.liftBuiltinType(builtin_index, map_ref.key.*),
+                    .value = try self.liftBuiltinType(builtin_index, map_ref.value.*),
+                },
+            }),
             .stdlib_enum => |enum_ref| blk: {
                 const lookup = self.namespace.get(enum_ref.name) orelse unreachable;
                 if (lookup.kind != .enum_) unreachable;
@@ -1748,16 +2039,16 @@ const Checker = struct {
                 if (!decl.synthetic) unreachable;
                 var type_args = try self.alloc.alloc(*const Type, enum_ref.args.len);
                 for (enum_ref.args, 0..) |arg, i| {
-                    type_args[i] = try self.liftBuiltinType(arg);
+                    type_args[i] = try self.liftBuiltinType(builtin_index, arg);
                 }
                 break :blk try self.allocEnumType(lookup.decl_index, type_args);
             },
         };
     }
 
-    fn liftBuiltinParams(self: *Checker, params: []const builtins.BuiltinTypeRef) Allocator.Error![]const *const Type {
+    fn liftBuiltinParams(self: *Checker, builtin_index: ?u32, params: []const builtins.BuiltinTypeRef) Allocator.Error![]const *const Type {
         var lifted = try self.alloc.alloc(*const Type, params.len);
-        for (params, 0..) |param, i| lifted[i] = try self.liftBuiltinType(param);
+        for (params, 0..) |param, i| lifted[i] = try self.liftBuiltinType(builtin_index, param);
         return lifted;
     }
 
@@ -1818,6 +2109,18 @@ const Checker = struct {
                 },
                 else => false,
             },
+            .builtin_vec => |template_vec| switch (actual.*) {
+                .builtin_vec => |actual_vec| self.inferTypeArgs(owner, decl_index, template_vec.elem, actual_vec.elem, slots),
+                else => false,
+            },
+            .builtin_hashmap => |template_map| switch (actual.*) {
+                .builtin_hashmap => |actual_map| blk: {
+                    if (!self.inferTypeArgs(owner, decl_index, template_map.key, actual_map.key, slots)) break :blk false;
+                    if (!self.inferTypeArgs(owner, decl_index, template_map.value, actual_map.value, slots)) break :blk false;
+                    break :blk true;
+                },
+                else => false,
+            },
         };
     }
 
@@ -1840,6 +2143,9 @@ const Checker = struct {
                 }
                 break :blk true;
             },
+            .builtin_vec => |vec_ty| self.templateSlotsComplete(owner, decl_index, vec_ty.elem, slots),
+            .builtin_hashmap => |map_ty| self.templateSlotsComplete(owner, decl_index, map_ty.key, slots) and
+                self.templateSlotsComplete(owner, decl_index, map_ty.value, slots),
         };
     }
 
@@ -1871,6 +2177,18 @@ const Checker = struct {
         return names.toOwnedSlice(self.alloc);
     }
 
+    fn unconstrainedSlotNames(
+        self: *Checker,
+        display_names: []const []const u8,
+        slots: []?*const Type,
+    ) Allocator.Error![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (slots, 0..) |slot, i| {
+            if (slot == null) try names.append(self.alloc, display_names[i]);
+        }
+        return names.toOwnedSlice(self.alloc);
+    }
+
     fn instantiateFromSlots(
         self: *Checker,
         owner: TypeParamOwner,
@@ -1878,7 +2196,240 @@ const Checker = struct {
         slots: []?*const Type,
         template: *const Type,
     ) Allocator.Error!*const Type {
-        return self.instantiateType(owner, decl_index, try self.materializeKnownSlots(slots), template);
+        return switch (template.*) {
+            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => template,
+            .type_param => |type_param| {
+                if (type_param.owner != owner or type_param.decl_index != decl_index) return template;
+                return slots[type_param.param_index] orelse unreachable;
+            },
+            .enum_ => |enum_ty| blk: {
+                var type_args = try self.alloc.alloc(*const Type, enum_ty.type_args.len);
+                for (enum_ty.type_args, 0..) |arg, i| {
+                    type_args[i] = try self.instantiateFromSlots(owner, decl_index, slots, arg);
+                }
+                break :blk try self.allocEnumType(enum_ty.decl_index, type_args);
+            },
+            .builtin_vec => |vec_ty| self.allocType(.{
+                .builtin_vec = .{
+                    .elem = try self.instantiateFromSlots(owner, decl_index, slots, vec_ty.elem),
+                },
+            }),
+            .builtin_hashmap => |map_ty| self.allocType(.{
+                .builtin_hashmap = .{
+                    .key = try self.instantiateFromSlots(owner, decl_index, slots, map_ty.key),
+                    .value = try self.instantiateFromSlots(owner, decl_index, slots, map_ty.value),
+                },
+            }),
+        };
+    }
+
+    fn recordHashMapKeyCheck(
+        self: *Checker,
+        decl_index: usize,
+        fn_name_span: Span,
+        key_type: *const Type,
+        span: Span,
+        scope: ?TypeParamScope,
+        is_body_context: bool,
+    ) Allocator.Error!void {
+        if (isSupportedHashMapKey(key_type)) return;
+        if (key_type.* == .type_param) {
+            try self.deferred_hashmap_key_checks.append(self.alloc, .{
+                .key_type = key_type,
+                .owner = ownerFromScope(scope),
+                .lift_span = span,
+            });
+            return;
+        }
+        if (!isErr(key_type)) {
+            const err = TypeError{ .hashmap_unsupported_key = .{
+                .key_type = key_type,
+                .span = span,
+                .fn_name_span = fn_name_span,
+            } };
+            // Body-context lifts (e.g. let-annotation `let m: HashMap(bool, V) = ...`)
+            // route to pushBodyError so the diagnostic appears in source order with
+            // other body errors for the same decl. Signature-context lifts stay sig.
+            if (is_body_context) {
+                try self.pushBodyError(decl_index, err);
+            } else {
+                try self.pushSigError(decl_index, err);
+            }
+        }
+    }
+
+    fn recordBuiltinHashMapChecks(
+        self: *Checker,
+        builtin_index: u32,
+        type_args: []const *const Type,
+        caller_owner: DeferredHashMapKeyOwner,
+        span: Span,
+    ) Allocator.Error!void {
+        const builtin = builtins.all[builtin_index];
+        if (!std.mem.startsWith(u8, builtin.name, "hashmap_")) return;
+        if (type_args.len == 0) return;
+        if (type_args[0].* != .type_param) return;
+        try self.classifyDeferredHashMapKey(type_args[0], caller_owner, span, caller_owner);
+    }
+
+    fn recordEnumInstantiationSite(
+        self: *Checker,
+        enum_decl_index: u32,
+        type_args: []const *const Type,
+        caller_owner: DeferredHashMapKeyOwner,
+        site_span: Span,
+    ) Allocator.Error!void {
+        if (type_args.len == 0) return;
+        const site: EnumInstantiationSite = .{
+            .enum_decl_index = enum_decl_index,
+            .type_args = try self.alloc.dupe(*const Type, type_args),
+            .caller_owner = caller_owner,
+            .site_span = site_span,
+        };
+        for (self.enum_instantiation_sites.items) |existing| {
+            if (existing.enum_decl_index != site.enum_decl_index) continue;
+            if (!ownerEqual(existing.caller_owner, site.caller_owner)) continue;
+            if (existing.site_span.start != site.site_span.start or existing.site_span.end != site.site_span.end) continue;
+            if (existing.type_args.len != site.type_args.len) continue;
+            var same = true;
+            for (existing.type_args, site.type_args) |lhs, rhs| {
+                if (!equal(lhs, rhs)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+        try self.enum_instantiation_sites.append(self.alloc, site);
+    }
+
+    fn validateDeferredHashMapKeys(self: *Checker) Allocator.Error!void {
+        // Depth-64 hard guard matches the locked design (Round 1 fix-up #2 decision #1).
+        // The dedup check in classifyDeferredHashMapKey alone is sufficient for
+        // termination, but the explicit bound makes the contract local to this
+        // function and is the same guard Phase 9 introduced for codegen
+        // CGN_INFINITE_INSTANTIATION at depth 64.
+        const max_depth: usize = 64;
+        var i: usize = 0;
+        while (i < self.deferred_hashmap_key_checks.items.len) : (i += 1) {
+            if (i >= max_depth) break;
+            const deferred_check = self.deferred_hashmap_key_checks.items[i];
+            switch (deferred_check.owner) {
+                .none => try self.classifyDeferredHashMapKey(deferred_check.key_type, deferred_check.owner, deferred_check.lift_span, .none),
+                .fn_ => |fn_decl_index| {
+                    for (self.fn_call_instantiations.values()) |inst| {
+                        if (inst.callee_decl_index != fn_decl_index) continue;
+                        const substituted = try self.instantiateType(.fn_, fn_decl_index, inst.type_args, deferred_check.key_type);
+                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, inst.caller_owner);
+                    }
+                },
+                .enum_ => |enum_decl_index| {
+                    for (self.enum_instantiation_sites.items) |site| {
+                        if (site.enum_decl_index != enum_decl_index) continue;
+                        const substituted = try self.instantiateType(.enum_, enum_decl_index, site.type_args, deferred_check.key_type);
+                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, site.caller_owner);
+                    }
+                },
+            }
+        }
+    }
+
+    fn classifyDeferredHashMapKey(
+        self: *Checker,
+        key_type: *const Type,
+        original_owner: DeferredHashMapKeyOwner,
+        span: Span,
+        caller_owner: DeferredHashMapKeyOwner,
+    ) Allocator.Error!void {
+        if (isErr(key_type) or isSupportedHashMapKey(key_type)) return;
+        if (key_type.* == .type_param) {
+            if (caller_owner == .none) return;
+            const propagated: DeferredHashMapKeyCheck = .{
+                .key_type = key_type,
+                .owner = caller_owner,
+                .lift_span = span,
+            };
+            for (self.deferred_hashmap_key_checks.items) |existing| {
+                if (existing.lift_span.start == propagated.lift_span.start and
+                    existing.lift_span.end == propagated.lift_span.end and
+                    ownerEqual(existing.owner, propagated.owner) and
+                    equal(existing.key_type, propagated.key_type))
+                {
+                    return;
+                }
+            }
+            try self.deferred_hashmap_key_checks.append(self.alloc, propagated);
+            return;
+        }
+        try self.emitDeferredHashMapKeyError(original_owner, key_type, span);
+    }
+
+    fn emitDeferredHashMapKeyError(
+        self: *Checker,
+        owner: DeferredHashMapKeyOwner,
+        key_type: *const Type,
+        span: Span,
+    ) Allocator.Error!void {
+        const err = TypeError{ .hashmap_unsupported_key = .{
+            .key_type = key_type,
+            .span = span,
+            .fn_name_span = ownerNameSpan(self.module, owner),
+        } };
+        switch (owner) {
+            .fn_ => |decl_index| {
+                if (hasHashMapUnsupportedKeyError(self.body_buffers[decl_index].items, key_type)) return;
+                try self.pushBodyError(decl_index, err);
+            },
+            .enum_ => |decl_index| {
+                if (hasHashMapUnsupportedKeyError(self.signature_buffers[decl_index].items, key_type)) return;
+                try self.pushSigError(decl_index, err);
+            },
+            .none => {
+                if (hasHashMapUnsupportedKeyError(self.file_errors.items, key_type)) return;
+                try self.file_errors.append(self.alloc, err);
+            },
+        }
+    }
+
+    const EnumCollectionKey = struct {
+        decl_index: u32,
+        type_args: []const *const Type,
+    };
+
+    fn containsCollectionCycleSafe(self: *Checker, ty: *const Type) Allocator.Error!bool {
+        var stack: std.ArrayList(EnumCollectionKey) = .empty;
+        return self.containsCollectionInner(ty, &stack);
+    }
+
+    fn containsCollectionInner(
+        self: *Checker,
+        ty: *const Type,
+        stack: *std.ArrayList(EnumCollectionKey),
+    ) Allocator.Error!bool {
+        return switch (ty.*) {
+            .builtin_vec, .builtin_hashmap => true,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
+            .enum_ => |enum_ty| blk: {
+                for (enum_ty.type_args) |arg| {
+                    if (try self.containsCollectionInner(arg, stack)) break :blk true;
+                }
+                const key: EnumCollectionKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
+                for (stack.items) |existing| {
+                    if (enumCollectionKeyEqual(existing, key)) break :blk false;
+                }
+                try stack.append(self.alloc, key);
+                defer _ = stack.pop();
+
+                const enum_info = self.enum_infos[enum_ty.decl_index] orelse break :blk false;
+                for (enum_info.variants) |variant| {
+                    for (variant.payload_types) |payload_template| {
+                        const payload_ty = try self.instantiateType(.enum_, enum_ty.decl_index, enum_ty.type_args, payload_template);
+                        if (try self.containsCollectionInner(payload_ty, stack)) break :blk true;
+                    }
+                }
+                break :blk false;
+            },
+        };
     }
 
     fn allCovered(self: *Checker, covered: []const bool) bool {
@@ -1919,6 +2470,14 @@ pub fn equal(a: *const Type, b: *const Type) bool {
             },
             else => unreachable,
         },
+        .builtin_vec => |ax| switch (b.*) {
+            .builtin_vec => |bx| equal(ax.elem, bx.elem),
+            else => unreachable,
+        },
+        .builtin_hashmap => |ax| switch (b.*) {
+            .builtin_hashmap => |bx| equal(ax.key, bx.key) and equal(ax.value, bx.value),
+            else => unreachable,
+        },
     };
 }
 
@@ -1952,6 +2511,25 @@ pub fn instantiate(
             };
             break :blk ptr;
         },
+        .builtin_vec => |vec_ty| blk: {
+            const ptr = try alloc.create(Type);
+            ptr.* = .{
+                .builtin_vec = .{
+                    .elem = try instantiate(alloc, owner, decl_index, type_args, vec_ty.elem),
+                },
+            };
+            break :blk ptr;
+        },
+        .builtin_hashmap => |map_ty| blk: {
+            const ptr = try alloc.create(Type);
+            ptr.* = .{
+                .builtin_hashmap = .{
+                    .key = try instantiate(alloc, owner, decl_index, type_args, map_ty.key),
+                    .value = try instantiate(alloc, owner, decl_index, type_args, map_ty.value),
+                },
+            };
+            break :blk ptr;
+        },
     };
 }
 
@@ -1975,6 +2553,18 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
             }
             try w.writeByte(')');
         },
+        .builtin_vec => |vec_ty| {
+            try w.writeAll("Vec(");
+            try formatType(vec_ty.elem, module, w);
+            try w.writeByte(')');
+        },
+        .builtin_hashmap => |map_ty| {
+            try w.writeAll("HashMap(");
+            try formatType(map_ty.key, module, w);
+            try w.writeAll(", ");
+            try formatType(map_ty.value, module, w);
+            try w.writeByte(')');
+        },
         .type_param => |type_param| {
             switch (type_param.owner) {
                 .enum_ => {
@@ -1988,6 +2578,12 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
                     try w.writeAll(fn_decl.name);
                     try w.writeByte('.');
                     try w.writeAll(fn_decl.type_params[type_param.param_index].name);
+                },
+                .builtin_ => {
+                    const builtin = builtins.all[type_param.decl_index];
+                    try w.writeAll(builtin.name);
+                    try w.writeByte('.');
+                    try w.writeAll(builtin.type_params[type_param.param_index]);
                 },
             }
         },
@@ -2018,6 +2614,9 @@ pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!StaticCh
         .gpa = gpa,
         .expr_types = checker.expr_types,
         .fn_call_instantiations = checker.fn_call_instantiations,
+        .builtin_call_instantiations = checker.builtin_call_instantiations,
+        .deferred_hashmap_key_checks = checker.deferred_hashmap_key_checks,
+        .enum_instantiation_sites = checker.enum_instantiation_sites,
     };
 }
 
@@ -2047,6 +2646,69 @@ fn isUnit(ty: *const Type) bool {
         .unit_ => true,
         else => false,
     };
+}
+
+fn isSupportedHashMapKey(ty: *const Type) bool {
+    return switch (ty.*) {
+        .i64_, .str_ => true,
+        else => false,
+    };
+}
+
+fn hasHashMapUnsupportedKeyError(errors: []const TypeError, key_type: *const Type) bool {
+    for (errors) |err| switch (err) {
+        .hashmap_unsupported_key => |payload| {
+            if (equal(payload.key_type, key_type)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+fn isReservedBuiltinTypeName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "Vec") or std.mem.eql(u8, name, "HashMap");
+}
+
+fn ownerFromScope(scope: ?TypeParamScope) DeferredHashMapKeyOwner {
+    if (scope) |s| {
+        return switch (s.owner) {
+            .fn_ => .{ .fn_ = s.decl_index },
+            .enum_ => .{ .enum_ = s.decl_index },
+            .builtin_ => .none,
+        };
+    }
+    return .none;
+}
+
+fn ownerEqual(a: DeferredHashMapKeyOwner, b: DeferredHashMapKeyOwner) bool {
+    return switch (a) {
+        .none => b == .none,
+        .fn_ => |ai| switch (b) {
+            .fn_ => |bi| ai == bi,
+            else => false,
+        },
+        .enum_ => |ai| switch (b) {
+            .enum_ => |bi| ai == bi,
+            else => false,
+        },
+    };
+}
+
+fn ownerNameSpan(module: *const ast.Module, owner: DeferredHashMapKeyOwner) Span {
+    return switch (owner) {
+        .fn_ => |decl_index| fnDeclAt(module, decl_index).name_span,
+        .enum_ => |decl_index| enumDeclAt(module, decl_index).name_span,
+        .none => .{ .start = 0, .end = 0 },
+    };
+}
+
+fn enumCollectionKeyEqual(a: anytype, b: @TypeOf(a)) bool {
+    if (a.decl_index != b.decl_index) return false;
+    if (a.type_args.len != b.type_args.len) return false;
+    for (a.type_args, b.type_args) |lhs, rhs| {
+        if (!equal(lhs, rhs)) return false;
+    }
+    return true;
 }
 
 fn exprSpan(expr: *const ast.Expr) Span {

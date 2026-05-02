@@ -140,6 +140,17 @@ fn writeTypeErrorJson(
             try fields.type_("actual", module, x.actual);
             try endFieldsClose(&fields);
         },
+        .eq_unsupported_collection => |x| {
+            var fields = try beginFields(w);
+            try fields.type_("operand_type", module, x.actual);
+            try endFieldsClose(&fields);
+        },
+        .hashmap_unsupported_key => |x| {
+            var fields = try beginFields(w);
+            try fields.type_("key_type", module, x.key_type);
+            try fields.stringArray("supported", &.{ "i64", "str" });
+            try endFieldsClose(&fields);
+        },
         .neg_requires_i64 => |x| {
             var fields = try beginFields(w);
             try fields.type_("actual", module, x.actual);

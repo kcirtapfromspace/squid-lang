@@ -8,6 +8,9 @@ pub const BuiltinTypeRef = union(enum) {
     allocator_,
     unit_,
     stdlib_enum: StdlibEnumRef,
+    vec_t: VecTypeRef,
+    hashmap_kv: HashMapTypeRef,
+    type_param: u32,
 };
 
 pub const StdlibEnumRef = struct {
@@ -15,20 +18,49 @@ pub const StdlibEnumRef = struct {
     args: []const BuiltinTypeRef,
 };
 
+pub const VecTypeRef = struct {
+    elem: *const BuiltinTypeRef,
+};
+
+pub const HashMapTypeRef = struct {
+    key: *const BuiltinTypeRef,
+    value: *const BuiltinTypeRef,
+};
+
 pub const Builtin = struct {
     name: []const u8,
+    type_params: []const []const u8,
     params: []const BuiltinTypeRef,
     return_type: BuiltinTypeRef,
     effects: effect_check.EffectSet,
 };
 
+const t_ref: BuiltinTypeRef = .{ .type_param = 0 };
+const k_ref: BuiltinTypeRef = .{ .type_param = 0 };
+const v_ref: BuiltinTypeRef = .{ .type_param = 1 };
+const vec_t_ref: BuiltinTypeRef = .{ .vec_t = .{ .elem = &t_ref } };
+const hashmap_kv_ref: BuiltinTypeRef = .{ .hashmap_kv = .{ .key = &k_ref, .value = &v_ref } };
+const option_t_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Option",
+        .args = &.{t_ref},
+    },
+};
+const option_v_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Option",
+        .args = &.{v_ref},
+    },
+};
+
 pub const all = [_]Builtin{
-    .{ .name = "c_allocator", .params = &.{}, .return_type = .allocator_, .effects = .empty },
-    .{ .name = "get", .params = &.{.str_}, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.net) },
-    .{ .name = "int_to_str", .params = &.{ .allocator_, .i64_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
-    .{ .name = "print", .params = &.{.str_}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.io) },
+    .{ .name = "c_allocator", .type_params = &.{}, .params = &.{}, .return_type = .allocator_, .effects = .empty },
+    .{ .name = "get", .type_params = &.{}, .params = &.{.str_}, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.net) },
+    .{ .name = "int_to_str", .type_params = &.{}, .params = &.{ .allocator_, .i64_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "print", .type_params = &.{}, .params = &.{.str_}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.io) },
     .{
         .name = "read_file",
+        .type_params = &.{},
         .params = &.{ .allocator_, .str_ },
         .return_type = .{ .stdlib_enum = .{
             .name = "Result",
@@ -39,17 +71,34 @@ pub const all = [_]Builtin{
         } },
         .effects = effect_check.EffectSet.initMany(&.{ .fs, .alloc }),
     },
-    .{ .name = "now", .params = &.{}, .return_type = .i64_, .effects = effect_check.EffectSet.initOne(.time) },
-    .{ .name = "str_at", .params = &.{ .str_, .i64_ }, .return_type = .i64_, .effects = .empty },
-    .{ .name = "str_concat", .params = &.{ .allocator_, .str_, .str_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
-    .{ .name = "str_free", .params = &.{ .allocator_, .str_ }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
-    .{ .name = "str_len", .params = &.{.str_}, .return_type = .i64_, .effects = .empty },
-    .{ .name = "str_slice", .params = &.{ .allocator_, .str_, .i64_, .i64_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "now", .type_params = &.{}, .params = &.{}, .return_type = .i64_, .effects = effect_check.EffectSet.initOne(.time) },
+    .{ .name = "str_at", .type_params = &.{}, .params = &.{ .str_, .i64_ }, .return_type = .i64_, .effects = .empty },
+    .{ .name = "str_concat", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "str_free", .type_params = &.{}, .params = &.{ .allocator_, .str_ }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "str_len", .type_params = &.{}, .params = &.{.str_}, .return_type = .i64_, .effects = .empty },
+    .{ .name = "str_slice", .type_params = &.{}, .params = &.{ .allocator_, .str_, .i64_, .i64_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "vec_new", .type_params = &.{"T"}, .params = &.{.allocator_}, .return_type = vec_t_ref, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "vec_push", .type_params = &.{"T"}, .params = &.{ vec_t_ref, t_ref }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "vec_get", .type_params = &.{"T"}, .params = &.{ vec_t_ref, .i64_ }, .return_type = option_t_ref, .effects = .empty },
+    .{ .name = "vec_len", .type_params = &.{"T"}, .params = &.{vec_t_ref}, .return_type = .i64_, .effects = .empty },
+    .{ .name = "vec_free", .type_params = &.{"T"}, .params = &.{vec_t_ref}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "hashmap_new", .type_params = &.{ "K", "V" }, .params = &.{.allocator_}, .return_type = hashmap_kv_ref, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "hashmap_insert", .type_params = &.{ "K", "V" }, .params = &.{ hashmap_kv_ref, k_ref, v_ref }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "hashmap_get", .type_params = &.{ "K", "V" }, .params = &.{ hashmap_kv_ref, k_ref }, .return_type = option_v_ref, .effects = .empty },
+    .{ .name = "hashmap_len", .type_params = &.{ "K", "V" }, .params = &.{hashmap_kv_ref}, .return_type = .i64_, .effects = .empty },
+    .{ .name = "hashmap_free", .type_params = &.{ "K", "V" }, .params = &.{hashmap_kv_ref}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {
     for (all) |builtin| {
         if (std.mem.eql(u8, builtin.name, name)) return builtin;
+    }
+    return null;
+}
+
+pub fn lookupIndex(name: []const u8) ?u32 {
+    for (all, 0..) |builtin, i| {
+        if (std.mem.eql(u8, builtin.name, name)) return @intCast(i);
     }
     return null;
 }

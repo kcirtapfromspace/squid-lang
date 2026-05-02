@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
+const type_check = @import("type_check.zig");
 const Span = @import("token.zig").Span;
 
 const Io = std.Io;
@@ -52,12 +53,35 @@ const EnumVariantValue = struct {
     payloads: []const Value,
 };
 
+const VecHeader = struct {
+    allocator: Allocator,
+    items: std.ArrayListUnmanaged(Value) = .empty,
+};
+
+const HashMapKeyKind = enum {
+    i64_,
+    str_,
+};
+
+const HashMapEntry = struct {
+    key: Value,
+    value: Value,
+};
+
+const HashMapHeader = struct {
+    allocator: Allocator,
+    key_kind: HashMapKeyKind,
+    entries: std.ArrayListUnmanaged(HashMapEntry) = .empty,
+};
+
 const Value = union(enum) {
     int: i64,
     bool: bool,
     str: []const u8,
     allocator: Allocator,
     enum_variant: EnumVariantValue,
+    vec: *VecHeader,
+    hashmap: *HashMapHeader,
     unit,
 };
 
@@ -75,6 +99,7 @@ const Binding = struct {
 const StdlibIndices = struct {
     result_decl_index: u32,
     fs_error_decl_index: u32,
+    option_decl_index: u32,
 };
 
 /// One pending `defer EXPR`. `binding_mark` is the `bindings.items.len` recorded
@@ -128,9 +153,12 @@ const Interpreter = struct {
     gpa: Allocator,
     value_alloc: Allocator,
     module: *const ast.Module,
+    check_result: *const type_check.StaticCheckResult,
     io: Io,
     stdlib: StdlibIndices,
     depth: u16 = 0,
+    active_fn_decl_index: ?u32 = null,
+    active_type_args: []const *const type_check.Type = &.{},
 
     fn lookupFn(self: *const Interpreter, name: []const u8) ?*const ast.FnDecl {
         for (self.module.decls) |*decl| {
@@ -441,7 +469,7 @@ const Interpreter = struct {
                     },
                 }
             },
-            .call => |node| return try self.evalCall(frame, node),
+            .call => |node| return try self.evalCall(frame, expr, node),
             .variant_ctor => |node| return try self.evalVariantCtor(frame, node),
             .match_ => |node| return try self.evalMatch(frame, node),
         }
@@ -501,7 +529,7 @@ const Interpreter = struct {
         }
     }
 
-    fn evalCall(self: *Interpreter, frame: *Frame, node: ast.CallExpr) anyerror!Outcome {
+    fn evalCall(self: *Interpreter, frame: *Frame, call_expr_ptr: *const ast.Expr, node: ast.CallExpr) anyerror!Outcome {
         const decl = self.lookupFn(node.callee.name);
         if (decl == null and builtins.lookup(node.callee.name) == null) {
             return .{ .err = .{ .kind = .undefined_function, .span = node.callee.span } };
@@ -522,12 +550,29 @@ const Interpreter = struct {
             }
         }
 
-        if (decl) |fn_decl| return try self.callFunction(fn_decl, arg_values, node.span);
-        return try self.evalBuiltin(node.callee.name, arg_values, node.span);
+        if (decl) |fn_decl| {
+            const previous_decl = self.active_fn_decl_index;
+            const previous_args = self.active_type_args;
+            if (self.check_result.fn_call_instantiations.get(call_expr_ptr)) |inst| {
+                // Substitute against the OUTER active context BEFORE switching to callee — otherwise
+                // outer<T>'s T in inst.type_args resolves against inner's empty context and survives
+                // as a type-param into HashMap key-kind / size lookups, panicking later.
+                const substituted = try self.substituteTypeArgs(inst.type_args);
+                self.active_fn_decl_index = inst.callee_decl_index;
+                self.active_type_args = substituted;
+            }
+            defer {
+                self.active_fn_decl_index = previous_decl;
+                self.active_type_args = previous_args;
+            }
+            return try self.callFunction(fn_decl, arg_values, node.span);
+        }
+        return try self.evalBuiltin(call_expr_ptr, node.callee.name, arg_values, node.span);
     }
 
     fn evalBuiltin(
         self: *Interpreter,
+        call_expr_ptr: *const ast.Expr,
         name: []const u8,
         args: []const Value,
         call_span: Span,
@@ -673,6 +718,125 @@ const Interpreter = struct {
             } } };
         }
 
+        if (std.mem.eql(u8, name, "vec_new")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .allocator) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const header = args[0].allocator.create(VecHeader) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            header.* = .{ .allocator = args[0].allocator };
+            return .{ .value = .{ .vec = header } };
+        }
+
+        if (std.mem.eql(u8, name, "vec_push")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 2 or args[0] != .vec) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            args[0].vec.items.append(args[0].vec.allocator, args[1]) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "vec_get")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 2 or args[0] != .vec or args[1] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const i = args[1].int;
+            if (i < 0 or i >= args[0].vec.items.items.len) {
+                return .{ .value = try self.makeOption(null) };
+            }
+            return .{ .value = try self.makeOption(args[0].vec.items.items[@intCast(i)]) };
+        }
+
+        if (std.mem.eql(u8, name, "vec_len")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .vec) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .int = @intCast(args[0].vec.items.items.len) } };
+        }
+
+        if (std.mem.eql(u8, name, "vec_free")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .vec) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const header = args[0].vec;
+            header.items.deinit(header.allocator);
+            header.allocator.destroy(header);
+            return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "hashmap_new")) {
+            const type_args = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .allocator) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const header = args[0].allocator.create(HashMapHeader) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            header.* = .{
+                .allocator = args[0].allocator,
+                .key_kind = keyKindFromType(type_args[0]),
+            };
+            return .{ .value = .{ .hashmap = header } };
+        }
+
+        if (std.mem.eql(u8, name, "hashmap_insert")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 3 or args[0] != .hashmap or !hashMapKeyMatches(args[0].hashmap.key_kind, args[1])) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const header = args[0].hashmap;
+            for (header.entries.items) |*entry| {
+                if (hashMapKeysEqual(entry.key, args[1])) {
+                    entry.value = args[2];
+                    return .{ .value = .unit };
+                }
+            }
+            header.entries.append(header.allocator, .{ .key = args[1], .value = args[2] }) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "hashmap_get")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 2 or args[0] != .hashmap or !hashMapKeyMatches(args[0].hashmap.key_kind, args[1])) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            for (args[0].hashmap.entries.items) |entry| {
+                if (hashMapKeysEqual(entry.key, args[1])) {
+                    return .{ .value = try self.makeOption(entry.value) };
+                }
+            }
+            return .{ .value = try self.makeOption(null) };
+        }
+
+        if (std.mem.eql(u8, name, "hashmap_len")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .hashmap) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .int = @intCast(args[0].hashmap.entries.items.len) } };
+        }
+
+        if (std.mem.eql(u8, name, "hashmap_free")) {
+            _ = try self.collectionBuiltinTypeArgs(call_expr_ptr);
+            if (args.len != 1 or args[0] != .hashmap) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const header = args[0].hashmap;
+            header.entries.deinit(header.allocator);
+            header.allocator.destroy(header);
+            return .{ .value = .unit };
+        }
+
         if (std.mem.eql(u8, name, "get")) {
             return .{ .err = .{
                 .kind = .builtin_not_supported,
@@ -794,6 +958,37 @@ const Interpreter = struct {
             },
         }
     }
+
+    fn makeOption(self: *Interpreter, value: ?Value) Allocator.Error!Value {
+        if (value) |some_value| {
+            const payloads = try self.value_alloc.alloc(Value, 1);
+            payloads[0] = some_value;
+            return .{ .enum_variant = .{
+                .decl_index = self.stdlib.option_decl_index,
+                .variant_index = 0,
+                .payloads = payloads,
+            } };
+        }
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.option_decl_index,
+            .variant_index = 1,
+            .payloads = &.{},
+        } };
+    }
+
+    fn collectionBuiltinTypeArgs(self: *Interpreter, call_expr_ptr: *const ast.Expr) Allocator.Error![]const *const type_check.Type {
+        const inst = self.check_result.builtin_call_instantiations.get(call_expr_ptr) orelse return &.{};
+        return self.substituteTypeArgs(inst.type_args);
+    }
+
+    fn substituteTypeArgs(self: *Interpreter, type_args: []const *const type_check.Type) Allocator.Error![]const *const type_check.Type {
+        const active_decl = self.active_fn_decl_index orelse return type_args;
+        var out = try self.value_alloc.alloc(*const type_check.Type, type_args.len);
+        for (type_args, 0..) |arg, i| {
+            out[i] = try type_check.instantiate(self.value_alloc, .fn_, active_decl, self.active_type_args, arg);
+        }
+        return out;
+    }
 };
 
 fn valueEqual(lhs: Value, rhs: Value) ?bool {
@@ -827,7 +1022,31 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
             },
             else => null,
         },
+        .vec, .hashmap => null,
         .unit => null,
+    };
+}
+
+fn keyKindFromType(ty: *const type_check.Type) HashMapKeyKind {
+    return switch (ty.*) {
+        .i64_ => .i64_,
+        .str_ => .str_,
+        else => unreachable,
+    };
+}
+
+fn hashMapKeyMatches(kind: HashMapKeyKind, value: Value) bool {
+    return switch (kind) {
+        .i64_ => value == .int,
+        .str_ => value == .str,
+    };
+}
+
+fn hashMapKeysEqual(a: Value, b: Value) bool {
+    return switch (a) {
+        .int => |x| b == .int and x == b.int,
+        .str => |x| b == .str and std.mem.eql(u8, x, b.str),
+        else => false,
     };
 }
 
@@ -869,11 +1088,16 @@ fn exprSpan(expr: *const ast.Expr) Span {
 
 /// Locates `main()` (arity 0, return i64), evaluates it, returns the i64.
 /// `module` and any AST data borrowed by it must remain valid for the call.
-pub fn run(gpa: Allocator, module: *const ast.Module) anyerror!RunResult {
-    return runWithIo(.failing, gpa, module);
+pub fn run(gpa: Allocator, module: *const ast.Module, check_result: *const type_check.StaticCheckResult) anyerror!RunResult {
+    return runWithIo(.failing, gpa, module, check_result);
 }
 
-pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!RunResult {
+pub fn runWithIo(
+    io: Io,
+    gpa: Allocator,
+    module: *const ast.Module,
+    check_result: *const type_check.StaticCheckResult,
+) anyerror!RunResult {
     const value_arena = try gpa.create(std.heap.ArenaAllocator);
     defer gpa.destroy(value_arena);
     value_arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -883,6 +1107,7 @@ pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!Run
         .gpa = gpa,
         .value_alloc = value_arena.allocator(),
         .module = module,
+        .check_result = check_result,
         .io = io,
         .stdlib = findStdlibIndices(module),
     };
@@ -922,12 +1147,14 @@ pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!Run
 fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
     var result_decl_index: ?u32 = null;
     var fs_error_decl_index: ?u32 = null;
+    var option_decl_index: ?u32 = null;
     for (module.decls, 0..) |decl, i| {
         switch (decl) {
             .enum_ => |enum_decl| {
                 if (!enum_decl.synthetic) continue;
                 if (std.mem.eql(u8, enum_decl.name, "Result")) result_decl_index = @intCast(i);
                 if (std.mem.eql(u8, enum_decl.name, "FsError")) fs_error_decl_index = @intCast(i);
+                if (std.mem.eql(u8, enum_decl.name, "Option")) option_decl_index = @intCast(i);
             },
             .fn_ => {},
         }
@@ -935,5 +1162,6 @@ fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
     return .{
         .result_decl_index = result_decl_index orelse unreachable,
         .fs_error_decl_index = fs_error_decl_index orelse unreachable,
+        .option_decl_index = option_decl_index orelse unreachable,
     };
 }

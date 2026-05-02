@@ -1,0 +1,7 @@
+fn main() !alloc -> i64 {
+    let m: HashMap(i64, i64) = hashmap_new(c_allocator())
+    hashmap_insert(m, 7, 9)
+    let x = option_unwrap_or(hashmap_get(m, 7), 0)
+    hashmap_free(m)
+    return x
+}

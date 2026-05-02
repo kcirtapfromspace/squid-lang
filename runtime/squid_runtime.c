@@ -15,7 +15,28 @@ typedef struct {
 typedef struct SquidAllocator {
     void* (*alloc)(int64_t size);
     void (*free)(void* ptr);
+    void* (*realloc)(void* ptr, int64_t old_size, int64_t new_size);
 } SquidAllocator;
+
+typedef struct {
+    void* data;
+    int64_t len;
+    int64_t cap;
+    SquidAllocator* a;
+    int64_t elem_size;
+} SquidVecHeader;
+
+typedef struct {
+    void* keys;
+    void* values;
+    int8_t* states;
+    int64_t cap;
+    int64_t len;
+    SquidAllocator* a;
+    int64_t key_size;
+    int64_t value_size;
+    int32_t key_kind;
+} SquidHashMapHeader;
 
 static void* squid_libc_alloc(int64_t size) {
     if (size <= 0) {
@@ -28,9 +49,19 @@ static void squid_libc_free(void* ptr) {
     free(ptr);
 }
 
+static void* squid_libc_realloc(void* ptr, int64_t old_size, int64_t new_size) {
+    (void)old_size;
+    if (new_size <= 0) {
+        free(ptr);
+        return NULL;
+    }
+    return realloc(ptr, (size_t)new_size);
+}
+
 static SquidAllocator squid_c_allocator_singleton = {
     squid_libc_alloc,
     squid_libc_free,
+    squid_libc_realloc,
 };
 
 SquidAllocator* squid_c_allocator(void) {
@@ -282,6 +313,267 @@ SquidStr squid_read_file(
     fclose(f);
     a->free(pathz);
     return (SquidStr){ buf, file_len };
+}
+
+SquidVecHeader* squid_vec_new(SquidAllocator* a, int64_t elem_size, uint32_t span_start, uint32_t span_end) {
+    SquidVecHeader* h = (SquidVecHeader*)a->alloc((int64_t)sizeof(SquidVecHeader));
+    if (h == NULL) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    h->data = NULL;
+    h->len = 0;
+    h->cap = 0;
+    h->a = a;
+    h->elem_size = elem_size;
+    return h;
+}
+
+void squid_vec_push(SquidVecHeader* h, const void* elem_in, uint32_t span_start, uint32_t span_end) {
+    if (h->elem_size == 0) {
+        h->len += 1;
+        return;
+    }
+    if (h->len == h->cap) {
+        int64_t old_cap = h->cap;
+        int64_t new_cap = old_cap == 0 ? 8 : old_cap * 2;
+        // Trap on overflow: cap*2 wraparound or new_cap*elem_size overflow would
+        // produce an undersized allocation that the memcpy below writes past.
+        if (new_cap < old_cap || (h->elem_size > 0 && new_cap > INT64_MAX / h->elem_size)) {
+            squid_alloc_failed(span_start, span_end);
+        }
+        int64_t old_size = old_cap * h->elem_size;
+        int64_t new_size = new_cap * h->elem_size;
+        void* next = h->a->realloc(h->data, old_size, new_size);
+        if (next == NULL) {
+            squid_alloc_failed(span_start, span_end);
+        }
+        h->data = next;
+        h->cap = new_cap;
+    }
+    memcpy((char*)h->data + (h->len * h->elem_size), elem_in, (size_t)h->elem_size);
+    h->len += 1;
+}
+
+int32_t squid_vec_get(SquidVecHeader* h, int64_t i, void* out_buf) {
+    if (i < 0 || i >= h->len) {
+        return 0;
+    }
+    if (h->elem_size != 0) {
+        memcpy(out_buf, (char*)h->data + (i * h->elem_size), (size_t)h->elem_size);
+    }
+    return 1;
+}
+
+int64_t squid_vec_len(SquidVecHeader* h) {
+    return h->len;
+}
+
+void squid_vec_free(SquidVecHeader* h) {
+    if (h == NULL) {
+        return;
+    }
+    if (h->data != NULL) {
+        h->a->free(h->data);
+    }
+    h->a->free(h);
+}
+
+static uint64_t squid_str_hash(const char* s, int64_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (int64_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(uint8_t)s[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static uint64_t squid_hashmap_hash_key(int32_t key_kind, const void* key) {
+    if (key_kind == 0) {
+        return (uint64_t)(*(const int64_t*)key);
+    }
+    const SquidStr* s = (const SquidStr*)key;
+    return squid_str_hash(s->ptr, s->len);
+}
+
+static int32_t squid_hashmap_key_eq(int32_t key_kind, const void* a, const void* b) {
+    if (key_kind == 0) {
+        return *(const int64_t*)a == *(const int64_t*)b;
+    }
+    const SquidStr* x = (const SquidStr*)a;
+    const SquidStr* y = (const SquidStr*)b;
+    return squid_str_eq(x->ptr, x->len, y->ptr, y->len);
+}
+
+SquidHashMapHeader* squid_hashmap_new(
+    SquidAllocator* a,
+    int64_t key_size,
+    int64_t value_size,
+    int32_t key_kind,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    SquidHashMapHeader* h = (SquidHashMapHeader*)a->alloc((int64_t)sizeof(SquidHashMapHeader));
+    if (h == NULL) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    h->keys = NULL;
+    h->values = NULL;
+    h->states = NULL;
+    h->cap = 0;
+    h->len = 0;
+    h->a = a;
+    h->key_size = key_size;
+    h->value_size = value_size;
+    h->key_kind = key_kind;
+    return h;
+}
+
+static void squid_hashmap_place(
+    SquidHashMapHeader* h,
+    void* keys,
+    void* values,
+    int8_t* states,
+    int64_t cap,
+    const void* key,
+    const void* value
+) {
+    uint64_t hash = squid_hashmap_hash_key(h->key_kind, key);
+    int64_t idx = (int64_t)(hash & (uint64_t)(cap - 1));
+    while (states[idx] == 1) {
+        idx = (idx + 1) & (cap - 1);
+    }
+    states[idx] = 1;
+    memcpy((char*)keys + idx * h->key_size, key, (size_t)h->key_size);
+    if (h->value_size != 0) {
+        memcpy((char*)values + idx * h->value_size, value, (size_t)h->value_size);
+    }
+}
+
+static void squid_hashmap_grow(SquidHashMapHeader* h, uint32_t span_start, uint32_t span_end) {
+    int64_t old_cap = h->cap;
+    int64_t new_cap = old_cap == 0 ? 16 : old_cap * 2;
+    // Trap on overflow: cap*2 wraparound, or new_cap*key_size / new_cap*value_size
+    // overflow would produce undersized allocations that probe writes overrun.
+    if (new_cap < old_cap
+        || (h->key_size > 0 && new_cap > INT64_MAX / h->key_size)
+        || (h->value_size > 0 && new_cap > INT64_MAX / h->value_size)) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    void* new_keys = h->a->alloc(new_cap * h->key_size);
+    if (new_keys == NULL) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    void* new_values = NULL;
+    if (h->value_size != 0) {
+        new_values = h->a->alloc(new_cap * h->value_size);
+        if (new_values == NULL) {
+            h->a->free(new_keys);
+            squid_alloc_failed(span_start, span_end);
+        }
+    }
+    int8_t* new_states = (int8_t*)h->a->alloc(new_cap);
+    if (new_states == NULL) {
+        h->a->free(new_keys);
+        if (new_values != NULL) {
+            h->a->free(new_values);
+        }
+        squid_alloc_failed(span_start, span_end);
+    }
+    memset(new_states, 0, (size_t)new_cap);
+
+    for (int64_t i = 0; i < h->cap; i++) {
+        if (h->states[i] != 1) {
+            continue;
+        }
+        const void* key = (const char*)h->keys + i * h->key_size;
+        const void* value = h->value_size == 0 ? NULL : (const char*)h->values + i * h->value_size;
+        squid_hashmap_place(h, new_keys, new_values, new_states, new_cap, key, value);
+    }
+
+    if (h->keys != NULL) {
+        h->a->free(h->keys);
+    }
+    if (h->values != NULL) {
+        h->a->free(h->values);
+    }
+    if (h->states != NULL) {
+        h->a->free(h->states);
+    }
+    h->keys = new_keys;
+    h->values = new_values;
+    h->states = new_states;
+    h->cap = new_cap;
+}
+
+void squid_hashmap_insert(
+    SquidHashMapHeader* h,
+    const void* key_in,
+    const void* value_in,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    if (h->cap == 0 || (h->len + 1) * 4 > h->cap * 3) {
+        squid_hashmap_grow(h, span_start, span_end);
+    }
+
+    uint64_t hash = squid_hashmap_hash_key(h->key_kind, key_in);
+    int64_t idx = (int64_t)(hash & (uint64_t)(h->cap - 1));
+    while (h->states[idx] == 1) {
+        void* existing_key = (char*)h->keys + idx * h->key_size;
+        if (squid_hashmap_key_eq(h->key_kind, existing_key, key_in)) {
+            if (h->value_size != 0) {
+                memcpy((char*)h->values + idx * h->value_size, value_in, (size_t)h->value_size);
+            }
+            return;
+        }
+        idx = (idx + 1) & (h->cap - 1);
+    }
+
+    h->states[idx] = 1;
+    memcpy((char*)h->keys + idx * h->key_size, key_in, (size_t)h->key_size);
+    if (h->value_size != 0) {
+        memcpy((char*)h->values + idx * h->value_size, value_in, (size_t)h->value_size);
+    }
+    h->len += 1;
+}
+
+int32_t squid_hashmap_get(SquidHashMapHeader* h, const void* key_in, void* out_buf) {
+    if (h->cap == 0) {
+        return 0;
+    }
+    uint64_t hash = squid_hashmap_hash_key(h->key_kind, key_in);
+    int64_t idx = (int64_t)(hash & (uint64_t)(h->cap - 1));
+    while (h->states[idx] == 1) {
+        void* existing_key = (char*)h->keys + idx * h->key_size;
+        if (squid_hashmap_key_eq(h->key_kind, existing_key, key_in)) {
+            if (h->value_size != 0) {
+                memcpy(out_buf, (char*)h->values + idx * h->value_size, (size_t)h->value_size);
+            }
+            return 1;
+        }
+        idx = (idx + 1) & (h->cap - 1);
+    }
+    return 0;
+}
+
+int64_t squid_hashmap_len(SquidHashMapHeader* h) {
+    return h->len;
+}
+
+void squid_hashmap_free(SquidHashMapHeader* h) {
+    if (h == NULL) {
+        return;
+    }
+    if (h->keys != NULL) {
+        h->a->free(h->keys);
+    }
+    if (h->values != NULL) {
+        h->a->free(h->values);
+    }
+    if (h->states != NULL) {
+        h->a->free(h->states);
+    }
+    h->a->free(h);
 }
 
 int main(int argc, char** argv) {

@@ -108,6 +108,8 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_ASSIGN_TO_UNDEFINED` | `assign_to_undefined` | `name` |
 | `TYP_ASSIGN_TYPE_MISMATCH` | `assign_type_mismatch` | `expected`, `actual` |
 | `TYP_CANNOT_INFER_FN_TYPE_ARGS` | `cannot_infer_fn_type_args` | `callee`, `unconstrained` (array of type-param names) |
+| `TYP_HASHMAP_UNSUPPORTED_KEY` | `hashmap_unsupported_key` | `key_type` |
+| `TYP_EQ_UNSUPPORTED_COLLECTION` | `eq_unsupported_collection` | `operand_type` |
 
 ### Effect (`EFF_*`)
 
@@ -177,6 +179,11 @@ Phase 8 note: `TYP_DECL_REDECLARED` sets `fields.reserved_by_stdlib=true`
 when the first declaration is a synthetic stdlib enum such as `Result` or
 `FsError`. In that case `secondary` is empty because there is no user-source
 span for the synthetic declaration.
+
+Phase 10 note: `TYP_HASHMAP_UNSUPPORTED_KEY` is emitted when a concrete
+`HashMap(K, V)` uses a key other than `i64` or `str`, including after generic
+instantiation. `TYP_EQ_UNSUPPORTED_COLLECTION` is emitted for equality on a
+collection handle or on a type that recursively contains one.
 
 ## Related files
 

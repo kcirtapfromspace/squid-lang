@@ -17,7 +17,10 @@ fn runSourceWithIo(io: std.Io, allocator: std.mem.Allocator, source: []const u8)
     defer parse_result.deinit();
     try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
 
-    return squid.runWithIo(io, allocator, &parse_result.module);
+    var check_result = try squid.check(allocator, &parse_result.module);
+    defer check_result.deinit();
+
+    return squid.runWithIo(io, allocator, &parse_result.module, &check_result);
 }
 
 fn expectOk(allocator: std.mem.Allocator, source: []const u8, expected: i64) !void {
@@ -1424,4 +1427,161 @@ test "builtin: user fn shadowing wins over builtin name" {
         \\fn main() -> i64 { return now() }
         \\
     , 7);
+}
+
+test "collections: vec roundtrip i64" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_push(v, 7)
+        \\    let x = option_unwrap_or(vec_get(v, 0), 0)
+        \\    vec_free(v)
+        \\    return x
+        \\}
+    , 7);
+}
+
+test "collections: vec roundtrip str" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(str) = vec_new(c_allocator())
+        \\    vec_push(v, "hi")
+        \\    let s = option_unwrap_or(vec_get(v, 0), "")
+        \\    let n = str_len(s)
+        \\    vec_free(v)
+        \\    return n
+        \\}
+    , 2);
+}
+
+test "collections: vec_get oob returns none" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    let x = option_unwrap_or(vec_get(v, 9), 42)
+        \\    vec_free(v)
+        \\    return x
+        \\}
+    , 42);
+}
+
+test "collections: vec_len tracks pushes" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_push(v, 1)
+        \\    vec_push(v, 2)
+        \\    let n = vec_len(v)
+        \\    vec_free(v)
+        \\    return n
+        \\}
+    , 2);
+}
+
+test "collections: vec_free accepts empty vec" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_free(v)
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "collections: zero-sized Vec(unit) increments len" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(unit) = vec_new(c_allocator())
+        \\    vec_push(v, str_free(c_allocator(), ""))
+        \\    let n = vec_len(v)
+        \\    vec_free(v)
+        \\    return n
+        \\}
+    , 1);
+}
+
+test "collections: hashmap roundtrip i64 to i64" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(i64, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, 7, 9)
+        \\    let x = option_unwrap_or(hashmap_get(m, 7), 0)
+        \\    hashmap_free(m)
+        \\    return x
+        \\}
+    , 9);
+}
+
+test "collections: hashmap roundtrip str to i64" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, "answer", 42)
+        \\    let x = option_unwrap_or(hashmap_get(m, "answer"), 0)
+        \\    hashmap_free(m)
+        \\    return x
+        \\}
+    , 42);
+}
+
+test "collections: hashmap_get miss returns none" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    let x = option_unwrap_or(hashmap_get(m, "missing"), 5)
+        \\    hashmap_free(m)
+        \\    return x
+        \\}
+    , 5);
+}
+
+test "collections: hashmap_insert overwrites existing key" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, "x", 1)
+        \\    hashmap_insert(m, "x", 3)
+        \\    let x = option_unwrap_or(hashmap_get(m, "x"), 0)
+        \\    hashmap_free(m)
+        \\    return x
+        \\}
+    , 3);
+}
+
+test "collections: hashmap_len counts unique keys" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, "x", 1)
+        \\    hashmap_insert(m, "x", 2)
+        \\    hashmap_insert(m, "y", 3)
+        \\    let n = hashmap_len(m)
+        \\    hashmap_free(m)
+        \\    return n
+        \\}
+    , 2);
+}
+
+// Codex Round 3 coverage gap: nested generic HashMap call. outer<T> calling
+// inner<T> where inner uses HashMap(T, i64) and outer<str> runs successfully.
+// This pins the interpreter substitution-ordering fix at src/interpreter.zig:553-559
+// (substitute against outer's active context BEFORE switching active_fn_decl_index
+// to inner). Pre-fix this would panic in keyKindFromType because inner saw a
+// type-param value instead of a concrete `str`.
+test "collections: nested generic HashMap call substitutes outer T to str" {
+    try expectOk(testing.allocator,
+        \\fn inner<T>(a: allocator, k: T, v: i64) !alloc -> i64 {
+        \\    let m: HashMap(T, i64) = hashmap_new(a)
+        \\    hashmap_insert(m, k, v)
+        \\    let out = option_unwrap_or(hashmap_get(m, k), 0)
+        \\    hashmap_free(m)
+        \\    return out
+        \\}
+        \\fn outer<T>(a: allocator, k: T, v: i64) !alloc -> i64 {
+        \\    return inner(a, k, v)
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return outer(c_allocator(), "answer", 42)
+        \\}
+    , 42);
 }

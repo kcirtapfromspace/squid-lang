@@ -1368,3 +1368,85 @@ test "squidc compile: get remains CGN_BUILTIN_NOT_SUPPORTED under LLVM" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
 }
+
+test "squidc parse renders collection type expressions" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn main() -> i64 {
+        \\    let m: HashMap(str, Vec(i64)) = hashmap_new(c_allocator())
+        \\    return 0
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"parse"}, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "HashMap(str, Vec(i64))") != null);
+}
+
+test "squidc check JSON for TYP_HASHMAP_UNSUPPORTED_KEY at decl site" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn f() -> HashMap(bool, i64) { return hashmap_new(c_allocator()) }
+        \\fn main() -> i64 { return 0 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_HASHMAP_UNSUPPORTED_KEY\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"key_type\":\"bool\"") != null);
+}
+
+test "squidc check JSON for TYP_HASHMAP_UNSUPPORTED_KEY at instantiation" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn use<K>(a: allocator, key: K) !alloc -> i64 {
+        \\    let m: HashMap(K, i64) = hashmap_new(a)
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return use(c_allocator(), true)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_HASHMAP_UNSUPPORTED_KEY\"") != null);
+}
+
+test "squidc check JSON for TYP_EQ_UNSUPPORTED_COLLECTION" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn same(v: Vec(i64), w: Vec(i64)) -> bool { return v == w }
+        \\fn main() -> i64 { return 0 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_EQ_UNSUPPORTED_COLLECTION\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"operand_type\":\"Vec(i64)\"") != null);
+}

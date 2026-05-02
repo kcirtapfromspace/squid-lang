@@ -417,6 +417,34 @@ test "codegen: generic let binding substitutes annotation" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_let_binding.sq", "42\n");
 }
 
+test "codegen: vec i64 roundtrip parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_i64.sq", "9\n");
+}
+
+test "codegen: vec str roundtrip parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_str.sq", "2\n");
+}
+
+test "codegen: vec_get out of bounds returns none parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_get_oob.sq", "42\n");
+}
+
+test "codegen: zero-sized Vec(unit) length parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_unit_len.sq", "1\n");
+}
+
+test "codegen: hashmap i64 to i64 roundtrip parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_i64_i64.sq", "9\n");
+}
+
+test "codegen: hashmap str to i64 roundtrip parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_str_i64.sq", "42\n");
+}
+
+test "codegen: hashmap overwrite and len parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_overwrite_len.sq", "5\n");
+}
+
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================

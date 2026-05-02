@@ -464,6 +464,44 @@ test "hover on generic call returns substituted signature" {
     try testing.expect(std.mem.indexOf(u8, resp, "fn id(x: i64) -> i64") != null);
 }
 
+test "hover on Vec type name returns opaque builtin type" {
+    const allocator = testing.allocator;
+    const source = "fn f(v: Vec(i64)) -> i64 { return 0 }\nfn main() -> i64 { return 0 }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 83, "file:///t.sq", 0, 8);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(83) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "builtin opaque type Vec") != null);
+}
+
+test "hover on collection builtin call returns substituted signature" {
+    const allocator = testing.allocator;
+    const source =
+        "fn main() !alloc -> i64 {\n" ++
+        "    let v: Vec(i64) = vec_new(c_allocator())\n" ++
+        "    vec_push(v, 1)\n" ++
+        "    vec_free(v)\n" ++
+        "    return 0\n" ++
+        "}\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 84, "file:///t.sq", 2, 5);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(84) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "vec_push: (Vec(i64), i64) -> unit !alloc") != null);
+}
+
 test "hover inside defer expression returns nested expression type" {
     const allocator = testing.allocator;
     const source =

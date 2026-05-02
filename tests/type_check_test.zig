@@ -1143,3 +1143,222 @@ test "contracts: ensures references param + result of correct types" {
         \\fn main() -> i64 { return checked_add(1, 2) }
     );
 }
+
+test "collections: Vec(i64) type annotation accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_free(v)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: HashMap(i64, str) type annotation accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(i64, str) = hashmap_new(c_allocator())
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: HashMap(str, Vec(i64)) type annotation accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, Vec(i64)) = hashmap_new(c_allocator())
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: HashMap(bool, i64) key rejected" {
+    try expectKinds(testing.allocator,
+        \\fn f() -> HashMap(bool, i64) { return hashmap_new(c_allocator()) }
+        \\fn main() -> i64 { return 0 }
+    , &.{.hashmap_unsupported_key});
+}
+
+test "collections: HashMap(unit, i64) key rejected" {
+    try expectKinds(testing.allocator,
+        \\fn f() -> HashMap(unit, i64) { return hashmap_new(c_allocator()) }
+        \\fn main() -> i64 { return 0 }
+    , &.{.hashmap_unsupported_key});
+}
+
+test "collections: HashMap(Vec(i64), i64) key rejected" {
+    try expectKinds(testing.allocator,
+        \\fn f() -> HashMap(Vec(i64), i64) { return hashmap_new(c_allocator()) }
+        \\fn main() -> i64 { return 0 }
+    , &.{.hashmap_unsupported_key});
+}
+
+test "collections: generic HashMap key deferred until supported instantiation" {
+    try expectClean(testing.allocator,
+        \\fn make<K>(a: allocator) !alloc -> HashMap(K, i64) {
+        \\    return hashmap_new(a)
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = make(c_allocator())
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: generic HashMap key rejects unsupported instantiation" {
+    try expectKinds(testing.allocator,
+        \\fn use<K>(a: allocator, key: K) !alloc -> i64 {
+        \\    let m: HashMap(K, i64) = hashmap_new(a)
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return use(c_allocator(), true)
+        \\}
+    , &.{.hashmap_unsupported_key});
+}
+
+test "collections: nested Vec(Option(i64)) accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(Option(i64)) = vec_new(c_allocator())
+        \\    vec_free(v)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: vec_new needs return-context inference" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let v = vec_new(c_allocator())
+        \\    return 0
+        \\}
+    , &.{.cannot_infer_fn_type_args});
+}
+
+test "collections: vec_push infers element type from handle" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_push(v, 42)
+        \\    vec_free(v)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: vec_push rejects wrong element type" {
+    try expectKinds(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    vec_push(v, true)
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "collections: vec_get returns Option(T)" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let v: Vec(i64) = vec_new(c_allocator())
+        \\    let x: Option(i64) = vec_get(v, 0)
+        \\    vec_free(v)
+        \\    return option_unwrap_or(x, 0)
+        \\}
+    );
+}
+
+test "collections: hashmap_new needs return-context inference" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let m = hashmap_new(c_allocator())
+        \\    return 0
+        \\}
+    , &.{.cannot_infer_fn_type_args});
+}
+
+test "collections: hashmap_insert infers key and value from handle" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, "x", 1)
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    );
+}
+
+test "collections: hashmap_insert rejects wrong key type" {
+    try expectKinds(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, 1, 1)
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "collections: hashmap_get returns Option(V)" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(str, i64) = hashmap_new(c_allocator())
+        \\    let x: Option(i64) = hashmap_get(m, "x")
+        \\    hashmap_free(m)
+        \\    return option_unwrap_or(x, 0)
+        \\}
+    );
+}
+
+test "collections: Vec is reserved by stdlib" {
+    try expectKinds(testing.allocator,
+        \\enum Vec { x }
+        \\fn main() -> i64 { return 0 }
+    , &.{.decl_redeclared});
+}
+
+test "collections: HashMap is reserved by stdlib" {
+    try expectKinds(testing.allocator,
+        \\fn HashMap() -> i64 { return 0 }
+        \\fn main() -> i64 { return 0 }
+    , &.{.decl_redeclared});
+}
+
+test "collections: equality on Vec is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn same(v: Vec(i64), w: Vec(i64)) -> bool {
+        \\    return v == w
+        \\}
+        \\fn main() -> i64 { return 0 }
+    , &.{.eq_unsupported_collection});
+}
+
+test "collections: equality on nested Option(Vec) is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn same(v: Option(Vec(i64)), w: Option(Vec(i64))) -> bool {
+        \\    return v == w
+        \\}
+        \\fn main() -> i64 { return 0 }
+    , &.{.eq_unsupported_collection});
+}
+
+test "collections: enum-owned deferred HashMap key rejects Box(bool)" {
+    try expectKinds(testing.allocator,
+        \\enum Box(K) { wrap(HashMap(K, i64)) }
+        \\fn use(x: Box(bool)) -> i64 { return 0 }
+        \\fn main() -> i64 { return 0 }
+    , &.{.hashmap_unsupported_key});
+}
+
+test "collections: recursive enum collection equality walk is cycle-safe" {
+    try expectKinds(testing.allocator,
+        \\enum Tree(T) { leaf, node(Tree(T)), boxed(Vec(T)) }
+        \\fn same(a: Option(Tree(i64)), b: Option(Tree(i64))) -> bool {
+        \\    return a == b
+        \\}
+        \\fn main() -> i64 { return 0 }
+    , &.{.eq_unsupported_collection});
+}

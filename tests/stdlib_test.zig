@@ -29,7 +29,7 @@ fn runSourceWithIo(io: std.Io, allocator: std.mem.Allocator, source: []const u8)
     defer parsed.deinit();
     try testing.expectEqual(@as(usize, 0), parsed.check_result.type_errors.len);
     try testing.expectEqual(@as(usize, 0), parsed.check_result.effect_errors.len);
-    return squid.runWithIo(io, allocator, &parsed.parse_result.module);
+    return squid.runWithIo(io, allocator, &parsed.parse_result.module, &parsed.check_result);
 }
 
 fn expectOk(source: []const u8, expected: i64) !void {
@@ -259,4 +259,87 @@ test "read_file missing path returns FsError.not_found" {
         .ok => |v| try testing.expectEqual(@as(i64, 1), v),
         .runtime_error => return error.UnexpectedRuntimeError,
     }
+}
+
+test "collections builtins are present" {
+    inline for (.{
+        "vec_new",
+        "vec_push",
+        "vec_get",
+        "vec_len",
+        "vec_free",
+        "hashmap_new",
+        "hashmap_insert",
+        "hashmap_get",
+        "hashmap_len",
+        "hashmap_free",
+    }) |name| {
+        try testing.expect(squid.lookup(name) != null);
+    }
+}
+
+test "collections lookupIndex returns stable builtin positions" {
+    try testing.expectEqual(@as(?u32, 11), squid.lookupIndex("vec_new"));
+    try testing.expectEqual(@as(?u32, 20), squid.lookupIndex("hashmap_free"));
+}
+
+test "vec_new builtin signature shape" {
+    const b = squid.lookup("vec_new") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices([]const u8, &.{"T"}, b.type_params);
+    try testing.expectEqual(@as(usize, 1), b.params.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.allocator_, b.params[0]);
+    switch (b.return_type) {
+        .vec_t => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
+}
+
+test "vec_push builtin signature shape" {
+    const b = squid.lookup("vec_push") orelse return error.MissingBuiltin;
+    try testing.expect(b.effects.contains(.alloc));
+    try testing.expectEqual(@as(usize, 2), b.params.len);
+    switch (b.params[0]) {
+        .vec_t => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
+    switch (b.return_type) {
+        .unit_ => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
+}
+
+test "vec_get builtin returns Option" {
+    const b = squid.lookup("vec_get") orelse return error.MissingBuiltin;
+    const ret = switch (b.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Option", ret.name);
+    try testing.expectEqual(@as(usize, 1), ret.args.len);
+}
+
+test "hashmap_new builtin signature shape" {
+    const b = squid.lookup("hashmap_new") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices([]const u8, &.{ "K", "V" }, b.type_params);
+    switch (b.return_type) {
+        .hashmap_kv => {},
+        else => return error.UnexpectedBuiltinShape,
+    }
+}
+
+test "hashmap_get builtin returns Option" {
+    const b = squid.lookup("hashmap_get") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 2), b.params.len);
+    const ret = switch (b.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Option", ret.name);
+}
+
+test "collection builtin effects are locked" {
+    try testing.expect((squid.lookup("vec_push") orelse return error.MissingBuiltin).effects.contains(.alloc));
+    try testing.expect(!(squid.lookup("vec_get") orelse return error.MissingBuiltin).effects.contains(.alloc));
+    try testing.expect((squid.lookup("hashmap_insert") orelse return error.MissingBuiltin).effects.contains(.alloc));
+    try testing.expect(!(squid.lookup("hashmap_get") orelse return error.MissingBuiltin).effects.contains(.alloc));
 }

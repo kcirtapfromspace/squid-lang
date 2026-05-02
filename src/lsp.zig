@@ -502,7 +502,15 @@ pub const HoverTarget = union(enum) {
         decl: *const squid.FnDecl,
         call_expr: *const squid.Expr,
     },
+    builtin_call: struct {
+        name: []const u8,
+        call_expr: *const squid.Expr,
+    },
     enum_name: *const squid.EnumDecl,
+    builtin_type: struct {
+        name: []const u8,
+        span: Span,
+    },
     variant_ctor: struct {
         decl: *const squid.EnumDecl,
         variant_index: u32,
@@ -605,6 +613,10 @@ fn findHoverTargetInExpr(module: *const squid.Module, fn_decl: *const squid.FnDe
         .call => |node| {
             if (contains(node.callee.span, byte_offset)) {
                 if (findFnDecl(module, node.callee.name)) |decl| return .{ .fn_call = .{ .decl = decl, .call_expr = expr } };
+                if (squid.lookupIndex(node.callee.name) != null) return .{ .builtin_call = .{
+                    .name = node.callee.name,
+                    .call_expr = expr,
+                } };
             }
             for (node.args) |arg| {
                 if (findHoverTargetInExpr(module, fn_decl, arg, byte_offset)) |target| return target;
@@ -677,6 +689,9 @@ fn findHoverTargetInStmt(module: *const squid.Module, fn_decl: *const squid.FnDe
 fn findHoverTargetInTypeExpr(fn_decl: *const squid.FnDecl, ty: squid.TypeExpr, byte_offset: u32) ?HoverTarget {
     if (!contains(ty.span, byte_offset)) return null;
     if (contains(ty.name_span, byte_offset)) {
+        if (std.mem.eql(u8, ty.name, "Vec") or std.mem.eql(u8, ty.name, "HashMap")) {
+            return .{ .builtin_type = .{ .name = ty.name, .span = ty.name_span } };
+        }
         for (fn_decl.type_params, 0..) |param, i| {
             if (std.mem.eql(u8, param.name, ty.name)) {
                 return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = ty.name_span } };
@@ -723,9 +738,17 @@ fn buildHoverValue(
                 .span = call.call_expr.call.callee.span,
             };
         },
+        .builtin_call => |call| return .{
+            .value = try builtinSignatureInstantiated(arena, module, check_result, call.name, call.call_expr),
+            .span = call.call_expr.call.callee.span,
+        },
         .enum_name => |decl| return .{
             .value = try enumHeader(arena, decl),
             .span = decl.name_span,
+        },
+        .builtin_type => |builtin| return .{
+            .value = try std.fmt.allocPrint(arena, "builtin opaque type {s}", .{builtin.name}),
+            .span = builtin.span,
         },
         .variant_ctor => |ctor| {
             if (findDeepestExpr(module, byte_offset)) |expr| {
@@ -1247,6 +1270,41 @@ fn fnSignatureInstantiated(
     }
     try out.writer.writeAll(" -> ");
     try writeTypeExprSubstituted(&out.writer, module, decl, type_args, decl.return_type);
+    return out.toOwnedSlice();
+}
+
+fn builtinSignatureInstantiated(
+    arena: Allocator,
+    module: *const squid.Module,
+    check_result: *const squid.StaticCheckResult,
+    name: []const u8,
+    call_expr: *const squid.Expr,
+) ![]const u8 {
+    const builtin = squid.lookup(name) orelse unreachable;
+    const call = call_expr.call;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try out.writer.writeAll(name);
+    try out.writer.writeAll(": (");
+    for (call.args, 0..) |arg, i| {
+        if (i != 0) try out.writer.writeAll(", ");
+        if (check_result.typeOf(arg)) |ty| {
+            try squid.formatType(ty, module, &out.writer);
+        } else {
+            try out.writer.writeAll("<unknown>");
+        }
+    }
+    try out.writer.writeAll(") -> ");
+    if (check_result.typeOf(call_expr)) |ty| {
+        try squid.formatType(ty, module, &out.writer);
+    } else {
+        try out.writer.writeAll("<unknown>");
+    }
+    var effects = builtin.effects.iterator();
+    while (effects.next()) |effect| {
+        try out.writer.writeAll(" !");
+        try out.writer.writeAll(@tagName(effect));
+    }
     return out.toOwnedSlice();
 }
 

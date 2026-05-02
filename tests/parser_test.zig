@@ -989,3 +989,34 @@ test "newline between requires keyword and predicate is rejected" {
     defer result.deinit();
     try testing.expect(result.errors.len > 0);
 }
+
+test "collections: Vec(i64) parses in return type" {
+    var result = try parseSource(
+        \\fn values() -> Vec(i64) {
+        \\    return vec_new(c_allocator())
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqualStrings("Vec", decl.return_type.name);
+    try testing.expectEqual(@as(usize, 1), decl.return_type.args.len);
+    try testing.expectEqualStrings("i64", decl.return_type.args[0].name);
+}
+
+test "collections: nested HashMap(str, Vec(i64)) parses in type annotation" {
+    var result = try parseSource(
+        \\fn main() -> i64 {
+        \\    let m: HashMap(str, Vec(i64)) = hashmap_new(c_allocator())
+        \\    return 0
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    const decl = try moduleFn(result.module, 0);
+    const let_stmt = decl.body.stmts[0].let_;
+    const ty = let_stmt.type_ann.?;
+    try testing.expectEqualStrings("HashMap", ty.name);
+    try testing.expectEqual(@as(usize, 2), ty.args.len);
+    try testing.expectEqualStrings("Vec", ty.args[1].name);
+}

@@ -77,6 +77,9 @@ pub const Type = type_check_mod.Type;
 pub const TypeErrorKind = type_check_mod.TypeErrorKind;
 pub const TypeError = type_check_mod.TypeError;
 pub const FnCallInstantiation = type_check_mod.FnCallInstantiation;
+pub const BuiltinCallInstantiation = type_check_mod.BuiltinCallInstantiation;
+pub const DeferredHashMapKeyOwner = type_check_mod.DeferredHashMapKeyOwner;
+pub const EnumInstantiationSite = type_check_mod.EnumInstantiationSite;
 pub const MainSignatureInvalidReason = type_check_mod.MainSignatureInvalidReason;
 pub const StaticCheckResult = type_check_mod.StaticCheckResult;
 pub const formatType = type_check_mod.formatType;
@@ -87,6 +90,7 @@ pub const BuiltinTypeRef = builtins_mod.BuiltinTypeRef;
 pub const StdlibEnumRef = builtins_mod.StdlibEnumRef;
 pub const Builtin = builtins_mod.Builtin;
 pub const lookup = builtins_mod.lookup;
+pub const lookupIndex = builtins_mod.lookupIndex;
 
 pub const RuntimeError = interpreter_mod.RuntimeError;
 pub const RuntimeErrorKind = interpreter_mod.RuntimeErrorKind;

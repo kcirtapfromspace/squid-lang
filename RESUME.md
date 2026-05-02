@@ -26,6 +26,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 7 | `defer` keyword (frame-owned + lexical-scope-correct + ensures-aware + trap-skip) | done | Phase 7 commit |
 | 8 | `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` | done | Phase 8 commit |
 | 9 | Function-level generics (monomorphization) + `Option(T)` + 6 stdlib helpers + length-prefix mangling | done | Phase 9 commit |
+| 10 | Collections: `Vec(T)` + `HashMap(K, V)` opaque heap handles + 10 generic builtins + SquidAllocator realloc + HashMap K-validation fixpoint pass + FNV-1a hash + 2 new diagnostics | done | Phase 10 commit |
 
 ## Workflow
 
@@ -63,7 +64,53 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 10 kickoff
+## Phase 11 kickoff
+
+Phase 10 collections (Vec(T) + HashMap(K, V) as opaque heap handles + 10 generic builtins + SquidAllocator realloc ABI extension + HashMap K-constraint fixpoint pass + FNV-1a hash + 2 new diagnostics + new `docs/collections.md`) is now closed. Phase 10 landed via a 4-round Round 1 design cycle (7 Crits → 3 → 1 → 0 → accept-as-final-lock), Codex-led Round 2 implementation (~3478 LOC across 25+7 files), and Round 3 independent reviews from both Claude and Codex with 1 Critical (interpreter substitution ordering bug at `src/interpreter.zig:553-559`) + 5 Importants + 1 coverage Nit applied as inline fix-up. Final test counts: **481/482 default** (+56 from baseline 425), **530/532 LLVM** (+62 from baseline 468). Both within the locked ±3 acceptance band.
+
+Phase 10 user-visible surface:
+
+- `Vec(T)` and `HashMap(K, V)` as opaque builtin generic types (third generic kind after Phase 8 stdlib enums and Phase 9 fn-generics). LLVM lowering: single `ptr` word per handle (so they fit cleanly in enum payloads). Interpreter representation: pointer to a heap-allocated header struct holding boxed `Value` storage (NOT byte buffers — codegen-byte-equality argument was retracted in Round 1 fix-up #1 per Codex).
+- 10 new generic builtins: `vec_new`/`vec_push`/`vec_get`/`vec_len`/`vec_free` and `hashmap_new`/`hashmap_insert`/`hashmap_get`/`hashmap_len`/`hashmap_free`. Push/insert return `unit`, NOT the collection — handles share state by design (Java/Python list-reference model). Aliasing UB documented but not type-system-enforced (same stance as Phase 6's `str_free` ownership rule).
+- New generic-builtin first-class mechanism: `Builtin.type_params: []const []const u8` (display names like `&.{"T"}` for Vec ops, `&.{"K", "V"}` for HashMap ops); `BuiltinTypeRef.type_param: u32`; `Type.type_param.owner` widened to `enum { fn_, enum_, builtin_ }` (third owner variant); new `checkGenericBuiltinCallExpr` mirroring `checkVariantCtorExpr` deferred/recheck pattern; new `StaticCheckResult.builtin_call_instantiations: AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation)` keyed at call site (parallel to fn_call_instantiations).
+- `caller_owner: DeferredHashMapKeyOwner` field on both `FnCallInstantiation` and `BuiltinCallInstantiation` for transitive HashMap K-constraint propagation. `DeferredHashMapKeyOwner = union(enum) { fn_: u32, enum_: u32, none }`.
+- `StaticCheckResult.enum_instantiation_sites: ArrayListUnmanaged(EnumInstantiationSite)` recorded once per materialized enum instantiation (deduped), parallel to fn-call and builtin-call instantiation maps. Catches the `enum Box(K) { Wrap(HashMap(K, i64)) } + Box(bool)` rejection.
+- New end-of-typecheck `validateDeferredHashMapKeys` fixpoint pass with depth-64 cycle guard (mirrors Phase 9 `CGN_INFINITE_INSTANTIATION` reuse). Walks fn-call + builtin-call + enum-instantiation sites; substitutes type args; classifies each substituted K as concrete-supported / concrete-unsupported / propagated-to-caller-owner; emits `TYP_HASHMAP_UNSUPPORTED_KEY` on rejection.
+- `containsCollectionCycleSafe` recursive collection-equality rejection with EnumKey visited stack (mirrors `src/codegen_llvm.zig:1438-1455` Phase 8 pattern). Catches `Option(Vec(i64)) == Option(Vec(i64))` even on recursive enums like `enum Tree(T) { leaf, node(Tree(T)) }`.
+- `evalCall(frame, call_expr_ptr, node)` and `evalBuiltin(..., call_expr_ptr)` interpreter signatures so collection-builtin arms can read `check_result.builtin_call_instantiations.get(call_expr_ptr)` for type-arg metadata. The `*const ast.Expr` is the stable map key (cannot be recovered from the by-value `ast.CallExpr`). Round 3 Critical caught a substitution-ordering bug in this path: outer's active context must be used for substitution BEFORE switching `active_fn_decl_index` to callee.
+- `runWithIo(io, gpa, module, check_result)` and `run(gpa, module, check_result)` API change. All callers in `src/main.zig` and tests threaded.
+- SquidAllocator C ABI extended with `realloc(ptr, old_size, new_size)` field. Phase 6's "alloc + free only" lock retracted as planned; bundled `c_allocator()` singleton wires libc realloc. Internal-only break, all v0 callers use the bundled singleton.
+- `runtime/squid_runtime.c`: new `SquidVecHeader` and `SquidHashMapHeader` structs; FNV-1a string hash (`0xcbf29ce484222325ULL` offset basis, `0x100000001b3ULL` prime); open-addressing linear probing with 75% load factor and double-cap rehash; overflow checks before every `cap * elem_size` and `cap * key/value_size` multiplication (Round 3 Codex Important catch).
+- Reserved names `Vec` and `HashMap`: redeclaration emits existing `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 8 mechanism).
+- 2 new diagnostic codes: `TYP_HASHMAP_UNSUPPORTED_KEY`, `TYP_EQ_UNSUPPORTED_COLLECTION`. Per-phase counts: 4/18/35/3/6 = **66** (was 64).
+- `lookupIndex(name) ?u32` helper added to `src/builtins.zig` for stable index keying of builtin generics.
+- New `docs/collections.md` source-of-truth: surface, handle semantics + shared-state aliasing, double-free / use-after-free / use-after-handle-free UB callout, runtime ABI, FNV-1a hash spec, allocator-realloc breaking change vs Phase 6, str-key non-ownership rule (descriptors stored, NOT byte copies — Round 3 Codex Important catch corrected the original "copy" wording), zero-sized-type behavior (`Vec(unit)`, `HashMap(_, unit)` skip data buffer alloc), future Result-returning additive variants (`vec_try_push`, `hashmap_try_insert` — NOT replacements per Round 1 fix-up #2 decision #11).
+
+Round 3 fix-up (this phase): seven inline fixes applied before commit — (1) interpreter substitution-ordering bug at `src/interpreter.zig:553-566` (substitute against outer context BEFORE switching to callee), (2) docs string-key ownership wording in `docs/collections.md`, (3) C runtime overflow guards in `squid_vec_push` + `squid_hashmap_grow`, (4) `recordHashMapKeyCheck` sig-vs-body context dispatch via new `is_body_context: bool` parameter threaded through `resolveTypeExprIn`, (5) explicit depth-64 cycle guard in `validateDeferredHashMapKeys`, (6) C ABI signature docs corrected with span args, (7) FNV-1a constant docs corrected (`14695981039346656037` not `1469598103934665603`); plus +1 nested-generic HashMap interpreter fixture pinning the Critical fix.
+
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~10000 LOC after Phase 10's collection machinery + runtime ABI extension + fixpoint K-validation + 10 generic builtins. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports → string ops → arithmetic/bit ops → fs/process builtins → backend FFI-or-C-source-emit. Phases 11–15 remain.
+
+Where Squid stands at end of Phase 10: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, with fn-level generics, opaque generic collections (Vec + HashMap) suitable for token lists / AST arenas / scope tables / type tables / error lists, and a small generic stdlib. Still missing: source-level imports, FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, string ops beyond byte-level, `write_file`/`spawn_process`, and most of a real stdlib. Pre-v0 prototype.
+
+### Phase 11 — recommended scope: source-level `import` (file = module)
+
+`SQUID.md:23` locks "file = module, explicit imports, no globs" but Phase 10 leaves everything as a single file. The Zig compiler is ~25 files; the self-hosted Squid compiler will be similar. Phase 11 ships the multi-file pipeline.
+
+Two design questions to settle in Round 1:
+
+1. **Import path resolution.** Relative paths (`import "./parser"` resolving to `parser.sq` in the same directory) vs. namespace paths (`import std.option`) vs. both. Lean: relative paths only for v0; namespaces ship with the package manager (Phase 19+). Today's synthesized stdlib decls (Result / FsError / Option / Vec / HashMap + 6 generic helpers) stay synthesized; `import` is for user-authored multi-file projects.
+2. **Cycle detection and partial typecheck.** A imports B imports A. Reject at parse time? Defer typecheck across files? Lean: reject at parse time (forward-declare-then-typecheck is bigger machinery; defer until concrete need).
+
+Other Phase 11 design questions:
+3. **Visibility / export control.** All decls in a file become module-level; need `pub` keyword? Or is everything exported? Lean: everything exported in v0 (mirrors Zig's pub-by-default-for-files); add `pub` in Phase 16+ when traits land.
+4. **Diagnostic surface.** New codes: `IMP_NOT_FOUND`, `IMP_CIRCULAR`, `IMP_PARSE_FAILED`. Probably +3 to +5 codes.
+5. **CLI surface.** `squidc check src/main.sq` discovers and walks the import graph from main.sq. Or: explicit `squidc check src/*.sq`? Lean: import-graph discovery from a single entry point.
+
+Phase 11 candidates if Codex pushes back during Round 1: **string ops (Phase 12; smaller individually)**, or **arithmetic/bit ops (Phase 13)**. Phase 11 is the right next phase; multi-file ergonomics is the load-bearing self-hosting unblock.
+
+### Closed: Phase 10 design — reference
 
 Phase 9 function-level generics (monomorphization) + `Option(T)` synth + 6 stdlib helpers + length-prefix mangling migration is now closed (Round 1 design with Codex `fix-and-lock` twice — original critique then fix-up critique, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up applying 3 of 4 coverage gaps inline). Phase 9 landed the Round 1 final lock with the following user-visible surface:
 
