@@ -518,6 +518,100 @@ test "ParseResult deinit is the only deallocation path" {
     try expectNoParseErrors(result);
 }
 
+test "generic fn decl parses one type parameter" {
+    var result = try parseSource(
+        \\fn id<T>(x: T) -> T { return x }
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqualStrings("id", decl.name);
+    try testing.expectEqual(@as(usize, 1), decl.type_params.len);
+    try testing.expectEqualStrings("T", decl.type_params[0].name);
+    try testing.expectEqualStrings("T", decl.params[0].type_ann.name);
+    try testing.expectEqualStrings("T", decl.return_type.name);
+}
+
+test "generic fn decl parses multiple type parameters with trailing comma" {
+    var result = try parseSource(
+        \\fn pick<T, U,>(x: T, y: U) -> T { return x }
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 2), decl.type_params.len);
+    try testing.expectEqualStrings("T", decl.type_params[0].name);
+    try testing.expectEqualStrings("U", decl.type_params[1].name);
+}
+
+test "generic fn decl rejects empty and unterminated type parameter lists" {
+    {
+        var result = try parseSource(
+            \\fn bad<>() -> i64 { return 0 }
+        );
+        defer result.deinit();
+        try testing.expectEqual(@as(usize, 1), result.errors.len);
+        try testing.expectEqual(squid.ParseErrorKind.expected_ident, result.errors[0].kind);
+    }
+    {
+        var result = try parseSource(
+            \\fn bad<T() -> i64 { return 0 }
+        );
+        defer result.deinit();
+        try testing.expect(result.errors.len >= 1);
+        var saw_rangle = false;
+        for (result.errors) |err| {
+            if (err.kind == .expected_rangle) saw_rangle = true;
+        }
+        try testing.expect(saw_rangle);
+    }
+}
+
+test "generic fn decl rejects malformed type parameter punctuation" {
+    // Double comma — the parser should flag a missing identifier between commas.
+    {
+        var result = try parseSource(
+            \\fn bad<T,,U>() -> i64 { return 0 }
+        );
+        defer result.deinit();
+        try testing.expect(result.errors.len >= 1);
+        var saw_ident = false;
+        for (result.errors) |err| {
+            if (err.kind == .expected_ident) saw_ident = true;
+        }
+        try testing.expect(saw_ident);
+    }
+    // Missing comma between two idents — the parser should flag the second
+    // ident as `unexpected_token` and recover to `>`.
+    {
+        var result = try parseSource(
+            \\fn bad<T U>() -> i64 { return 0 }
+        );
+        defer result.deinit();
+        try testing.expect(result.errors.len >= 1);
+        var saw_unexpected = false;
+        for (result.errors) |err| {
+            if (err.kind == .unexpected_token) saw_unexpected = true;
+        }
+        try testing.expect(saw_unexpected);
+    }
+    // Mismatched closing delimiter — `<T, U)` should still flag a missing `>`.
+    {
+        var result = try parseSource(
+            \\fn bad<T, U)() -> i64 { return 0 }
+        );
+        defer result.deinit();
+        try testing.expect(result.errors.len >= 1);
+        var saw_rangle = false;
+        for (result.errors) |err| {
+            if (err.kind == .expected_rangle) saw_rangle = true;
+        }
+        try testing.expect(saw_rangle);
+    }
+}
+
 test "parser prepends synthetic stdlib enums" {
     const src =
         \\fn main() -> i64 { return 0 }

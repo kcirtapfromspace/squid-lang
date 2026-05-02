@@ -25,6 +25,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 6 | Stdlib (allocator + 8 builtins + real `read_file`) + benchmarks corpus | done | Phase 6 commit |
 | 7 | `defer` keyword (frame-owned + lexical-scope-correct + ensures-aware + trap-skip) | done | Phase 7 commit |
 | 8 | `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` | done | Phase 8 commit |
+| 9 | Function-level generics (monomorphization) + `Option(T)` + 6 stdlib helpers + length-prefix mangling | done | Phase 9 commit |
 
 ## Workflow
 
@@ -62,11 +63,77 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 9 kickoff
+## Phase 10 kickoff
 
-Phase 8 `Result(T, E)` + `FsError` + `read_file` migration + block-form match-arm bodies is now closed (Round 1 design with Codex `fix-and-recirculate` then `fix-and-lock`, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up for an fd-quota mapping swap that Codex caught). Phase 8 landed the Round 1 lock with one Round 3 fix-up: synthetic stdlib enum decls auto-prepended to every parsed module, `EnumDecl.synthetic` flag with formatter / S-expr printer skipping via visible-decl helpers, `BuiltinTypeRef.stdlib_enum` recursive widening, `read_file` returns `Result(str, FsError)` (NO trap on fs errors; alloc-failure during read still traps), block-form match-arm bodies (`Result.ok(s) => { stmts; final_expr }`), reserved names `Result` and `FsError` (redeclaration emits `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` and suppresses fake first-decl secondary), out-pointer codegen ABI (`squid_read_file` writes -1 / 0..15 to `*out_fs_tag`), `lowerVariantCtorRaw(enum_type, variant_index_value, static_variant_index?, payloads)` helper. No new diagnostic codes (count stays 4/17/32/3/4 = 60). New `docs/result.md` source-of-truth.
+Phase 9 function-level generics (monomorphization) + `Option(T)` synth + 6 stdlib helpers + length-prefix mangling migration is now closed (Round 1 design with Codex `fix-and-lock` twice — original critique then fix-up critique, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up applying 3 of 4 coverage gaps inline). Phase 9 landed the Round 1 final lock with the following user-visible surface:
 
-Round 3 fix-up: `src/interpreter.zig:843-844` swapped `error.SystemFdQuotaExceeded` (= ENFILE per Zig 0.16 stdlib) and `error.ProcessFdQuotaExceeded` (= EMFILE) tag mappings to match the FsError variant order. Latent since Phase 6's `fsErrorMessage`. Verified against `/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig`.
+- `fn name<T, U>(args)` declaration syntax. Empty `<>` → `PRS_EXPECTED_IDENT`; trailing comma `<T,>` allowed; missing `>` → new `PRS_EXPECTED_RANGLE`.
+- NO turbofish at call sites. Type-arg inference via `expected_hint` + deferred/recheck pass mirroring `checkVariantCtorExpr`. Inference failure → `TYP_CANNOT_INFER_FN_TYPE_ARGS`. User resolves via `let x: T = ...` annotation.
+- `Type.type_param` is now tagged with `owner: { fn_, enum_ }`. Mass-edit migration of every `.type_param` site: `formatType`, `equal`, `inferTypeArgs`, `templateSlotsComplete`, `instantiate`, all walkers.
+- `StaticCheckResult.fn_call_instantiations: AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation)` keyed at call site.
+- Lazy codegen monomorphization with `FnKey = (decl_index, type_args)`. `instantiateFn` saves+restores 12 fn-scoped fields plus builder positions via Zig defer. `active_fn_decl_index`/`active_type_args` substitution context. `substitute(...)` wraps every `check_result.typeOf(expr)` read in codegen.
+- Recorded `fn_call_instantiations.type_args` substituted through active outer context BEFORE `instantiateFn` lookup (handles `outer<T>` calling `inner<Option<T>>`).
+- Length-prefix mangling `sq_<L>_<base>[_<L>_<arg>]*` for both fn names and enum types. Special case: `name == "main" && type_params.len == 0` returns literal `sq_main` (preserves `runtime/squid_runtime.c:8,290` ABI). Phase 5 deferred concern about `_` delimiter resolved.
+- Depth-64 unbounded-instantiation guard at `in_flight_fns.items.len >= 64` → new `CGN_INFINITE_INSTANTIATION`. Interpreter relies on `max_recursion_depth` (`src/interpreter.zig:47`) — backend divergence documented in `docs/generics.md`.
+- Equality on substituted type-param values: deferred to instantiation; if substituted T doesn't support equality, codegen emits new `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` (payload uses formatted type strings for lifetime safety).
+- Synthetic stdlib enums extended from 2 to 3: Result(T, E) [0], FsError [1], Option(T) [2]. `Option` joins reserved-name list. `examples/option.sq`, `tests/type_check_test.zig`, `tests/interpreter_test.zig`, `bench/matchopt/matchopt.sq` migrated to consume synthetic Option (deleted local decls; mirrors Phase 8 MyResult rename pattern).
+- 6 synthetic stdlib generic helpers built as hand-rolled AST in `src/stdlib_decls.zig` (no parser-bootstrap mode): option_unwrap_or<T> [3], option_is_some<T> [4], option_is_none<T> [5], result_unwrap_or<T, E> [6], result_is_ok<T, E> [7], result_is_err<T, E> [8].
+- `checkMain` rejects generic `main` via `main_signature_invalid` with new `reason: enum { has_value_params, wrong_return_type, has_type_params }` field.
+- LSP hover: new `HoverTarget.type_param_use` walks TypeExpr in params/return/contracts and `LetStmt.type_ann`. Hover on instantiated calls returns substituted signature.
+- `ast.isSyntheticDecl` widened to handle both `Decl.fn_` and `Decl.enum_`.
+- 4 new diagnostic codes: `PRS_EXPECTED_RANGLE`, `TYP_CANNOT_INFER_FN_TYPE_ARGS`, `CGN_INFINITE_INSTANTIATION`, `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`. Per-phase counts: 4/18/33/3/6 = **64** (was 60).
+- New `docs/generics.md` source-of-truth (language mechanics: declaration syntax, inference algorithm, monomorphization model, mangling scheme, recursion-limit divergence, allowed-operations rule). `docs/stdlib.md` extended with prelude reference (Result, FsError, Option + 6 helpers). `docs/codegen.md` extended with mangling-migration section + `sq_main` exception + substitute-everywhere note.
+
+Round 3 fix-up (this phase): three coverage gaps applied inline before commit — (1) `tests/codegen_test.zig` new "generic mangling emits distinct length-prefixed symbols" test reads emitted `out.ll` and asserts presence of `@sq_9_unwrap_or_3_i64`, `@sq_13_unwrap_or_i64`, and `@sq_main`; (2) `tests/parser_test.zig` new "rejects malformed type parameter punctuation" pins `<T,,U>` → `expected_ident`, `<T U>` → `unexpected_token`, `<T, U)` → `expected_rangle`; (3) `tests/codegen_test.zig` `eq_unsupported` test pinned with `"instantiated_type":"unit"` and `"type_args":["unit"]` JSON field assertions. One Codex Nit deferred to Phase 9.5 (positive nested-substitution fixture; existing infinite-instantiation test exercises the failing path, no observed bug in the success path).
+
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~6500 LOC after Phase 9's tagged type-param migration + monomorphization codegen + 6 synthetic generic helpers. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections → imports → string ops → arithmetic/bit ops → fs/process builtins → backend FFI-or-C-source-emit. Phases must land roughly in this order: each unblocks the next.
+
+Where Squid stands at end of Phase 9: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, with fn-level generics and a small generic stdlib. Still missing: collections (`Vec(T)` / `HashMap(K, V)`), source-level imports, FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, string ops, and most of a real stdlib. Pre-v0 prototype.
+
+### Phase 10 — recommended scope: collections (`Vec(T)` and `HashMap(K, V)`)
+
+Phase 9 unblocked this. With fn-level generics shipping, `Vec.push<T>(self, x)`, `Vec.get<T>(self, i) -> Option(T)`, `HashMap.lookup<K, V>(self, k) -> Option(V)` etc. become writable. The compiler self-hosting path needs token lists, AST node arenas, scope tables, type tables, error lists — all of which want `Vec(T)` and `HashMap(K, V)`. Phase 10 ships the minimum viable set.
+
+Two design questions to settle in Round 1:
+
+1. **Allocator-realloc ABI.** Phase 6 locked the allocator C ABI as alloc + free only (no realloc). `Vec(T).push` needs amortized-realloc semantics. Either widen the `SquidAllocator` C struct to include a `realloc` fn pointer (breaking Phase 6 ABI) or implement push as alloc-new + memcpy + free-old (correct but quadratic without amortized doubling). Lean: extend the C ABI; Phase 6's lock was "minimal v0 ABI," not "permanent."
+2. **Equality and hashing for `HashMap(K, V)`.** Squid has no traits / interfaces in v0. Either ship `HashMap` with K constrained to a hardcoded set (`i64`, `str`, certain enum types) at compile time (typecheck-rejects on bad K), or defer `HashMap` to Phase 10.5 / post-traits. Lean: hardcoded K set with a `TYP_HASHMAP_UNSUPPORTED_KEY` diagnostic. Vec is unconstrained; the type-param issue is hash-only.
+
+Other Phase 10 design questions:
+3. **C-array vs heap-pointer layout for Vec.** Phase 8 `Result(T, E)` is byte-bag; Vec(T) needs heap-allocated growable array. New runtime ABI for `squid_vec_push` / `squid_vec_get` etc. Or pure-Squid impl using primitive ptr type — but Squid has no ptr type today.
+4. **Iteration syntax.** `for x in vec { ... }` would need a new keyword + AST node. Or v0 ships explicit `let i = 0; while i < vec_len(v) { let x = vec_get(v, i); ...; i = i + 1 }` patterns. Lean: explicit while loops in v0; for-loops in Phase 16+ when method syntax lands.
+5. **`Vec.push` returning `Result(unit, AllocError)` vs trapping on OOM.** Phase 8's Result + Phase 9's generics mean we can finally express the recoverable-OOM path. But the compiler self-hosting use case wants ergonomic push. Lean: trap on OOM in v0; revisit when fault-injection harness lands.
+
+Phase 10 candidates if Codex pushes back during Round 1: **source-level imports (Phase 11; doesn't unblock collections)**, **string ops (Phase 12; cheap individually)**, or **arithmetic/bit ops (Phase 13)**. Phase 10 is the right next phase; collections are the load-bearing self-hosting unblock.
+
+### Closed: Phase 9 design — reference
+
+Phase 9 closed with fn-level generics (monomorphization) + Option(T) + 6 stdlib helpers + length-prefix mangling. Round 1 design questions resolved:
+
+1. **Declaration syntax** → `<T, U>` between fn name and `(`. Empty `<>` rejected; trailing comma allowed.
+2. **Call-site syntax** → NO turbofish. Inference via `expected_hint` + deferred/recheck. User annotates the binding when inference fails.
+3. **`Type.type_param` namespace** → tagged with `owner: { fn_, enum_ }` (NOT unified decl_index — Codex Critical caught the `formatType` crash). Verbose but correct.
+4. **Mangling** → length-prefix migration `sq_<L>_<base>[_<L>_<arg>]*`. `sq_main` exception preserved for C entrypoint ABI. Phase 5 deferred concern resolved.
+5. **Stdlib helper count** → 6 (not 4). Squid lacks unary `!` so `result_is_err(r) := !result_is_ok(r)` is unspellable; ship explicit helpers.
+6. **Effect polymorphism** → NO. Open Question #2 in `SQUID.md` stays deferred. Falls out of language scope (Squid has no first-class fn types in v0).
+
+Specific Phase 9 deferrals that Phase 10 should pick up:
+- **Positive nested-substitution fixture.** Phase 9 Round 3 deferred this Codex Nit. The infinite-instantiation fixture exercises the failing path of nested generic-fn-calls-generic-fn substitution; the success path is implicitly covered by user-corpus generic fns (`generic_id`, `generic_let_binding`) but no single fixture explicitly demonstrates `outer<T>` calling `inner<Option<T>>` and continuing. Cheap to add when Phase 10 ships its first generic collection method that calls another generic fn.
+- **Turbofish call-site syntax.** Phase 9 locked NO turbofish. If Phase 10's collection methods surface real ergonomic pain (e.g., `let x = Vec.empty<i64>()` is awkward without explicit type args), revisit. Possible syntaxes: `::<T>` (Rust), `[T]` (Scala), or parens-after-name `name(T)(args)` (matches enum ctor instantiation). Lean: stay no-turbofish unless Phase 10 forces the issue.
+- **`result_unwrap_err<T, E>(r) -> E` stdlib helper.** Not shipped in Phase 9's 6-helper set. Add when concrete demand surfaces (probably when self-hosting parser/typecheck needs to extract error variants).
+- **Recursive-enum equality codegen path.** Phase 9 noted in Round 2 implementation that recursive enums fail earlier with `CGN_RECURSIVE_ENUM` before generic equality lowering can run. The eq_unsupported fixture uses `T = unit` instead. If recursive enum support lands (heap-pointer-based representation, see Phase 5 deferrals), revisit whether the equality path is reachable.
+- **`option_map<T, U>(opt: Option(T), f: fn(T) -> U) -> Option(U)`.** Blocked on first-class fn types (Phase 16+). Phase 9 deliberately skipped any callback-taking generic helpers because effect polymorphism stays Open Question #2.
+
+### Closed: Phase 8 design — reference
+
+Phase 8 closed with `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` + block-form match-arm bodies. Round 1 design questions resolved:
+
+1. **`Result` as stdlib enum vs. compiler-built-in** → synthetic stdlib enum decls auto-prepended at parse-time with `EnumDecl.synthetic` flag. Pre-import-machinery solution; user-spellable as `Result.ok(...)` / `FsError.not_found` without imports.
+2. **Error variant shape** → 15 errno-mapped variants + payload-less `other`. Loses strerror text for unmapped errnos (locked v0 regression vs. Phase 6 stderr); future `other(str)` needs an ownership story.
+
+Phase 8 Round 3 fix-up: `src/interpreter.zig:843-844` swapped `error.SystemFdQuotaExceeded` (= ENFILE per Zig 0.16 stdlib) and `error.ProcessFdQuotaExceeded` (= EMFILE) tag mappings to match the FsError variant order. Latent since Phase 6's `fsErrorMessage`. Verified against `/opt/homebrew/Cellar/zig/0.16.0_1/lib/zig/std/posix.zig`.
 
 ### Strategic context — path to self-hosting
 

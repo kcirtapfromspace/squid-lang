@@ -594,7 +594,6 @@ test "match dispatches on enum variant" {
 
 test "match binds payload" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn unwrap_or(opt: Option(i64), default: i64) -> i64 {
         \\    return match opt {
         \\        Option.some(n) => n,
@@ -1264,7 +1263,6 @@ test "FsError wildcard arm handles other variants" {
 
 test "match arm block evaluates statements before final expression" {
     try expectOk(testing.allocator,
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let opt: Option(i64) = Option.some(3)
         \\    return match opt {
@@ -1280,7 +1278,6 @@ test "match arm block evaluates statements before final expression" {
 
 test "match arm block can assign outer variable" {
     try expectOk(testing.allocator,
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let total = 1
         \\    let opt: Option(i64) = Option.some(4)
@@ -1297,7 +1294,6 @@ test "match arm block can assign outer variable" {
 
 test "match arm block return propagates through match" {
     try expectOk(testing.allocator,
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let opt: Option(i64) = Option.some(1)
         \\    let ignored = match opt {
@@ -1339,6 +1335,84 @@ test "match arm block defer supports read_file cleanup pattern" {
         .ok => |v| try testing.expectEqual(@as(i64, 5), v),
         .runtime_error => return error.UnexpectedRuntimeError,
     }
+}
+
+test "stdlib option_unwrap_or executes for some" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.some(42)
+        \\    return option_unwrap_or(x, 0)
+        \\}
+    , 42);
+}
+
+test "stdlib option_unwrap_or executes for none" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    return option_unwrap_or(x, 7)
+        \\}
+    , 7);
+}
+
+test "stdlib option_is_some executes" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.some(1)
+        \\    if option_is_some(x) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib option_is_none executes" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    if option_is_none(x) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib result_unwrap_or executes" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.not_found)
+        \\    return result_unwrap_or(r, 11)
+        \\}
+    , 11);
+}
+
+test "stdlib result_is_ok executes" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(2)
+        \\    if result_is_ok(r) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib result_is_err executes" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.permission_denied)
+        \\    if result_is_err(r) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "user generic id executes for i64 and str" {
+    try expectOk(testing.allocator,
+        \\fn id<T>(x: T) -> T { return x }
+        \\fn main() -> i64 {
+        \\    let n = id(40)
+        \\    let s = id("hi")
+        \\    return n + str_len(s)
+        \\}
+    , 42);
 }
 
 test "builtin: user fn shadowing wins over builtin name" {

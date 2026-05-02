@@ -631,7 +631,6 @@ test "wildcard match typechecks" {
 
 test "Option(i64) and Option(str) are distinct types" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let a: Option(i64) = Option.some(1)
         \\    let b: Option(str) = a
@@ -721,7 +720,6 @@ test "Result.ok without context cannot infer error type" {
 
 test "match arm block final expression type participates in arm type" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let opt: Option(i64) = Option.some(1)
         \\    return match opt {
@@ -738,7 +736,6 @@ test "match arm block final expression type participates in arm type" {
 
 test "type_arg_arity_mismatch — Option without type args" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn use(x: Option) -> i64 { return 0 }
         \\fn main() -> i64 { return 0 }
     ;
@@ -747,7 +744,6 @@ test "type_arg_arity_mismatch — Option without type args" {
 
 test "cannot_infer_variant_type — let without ascription" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let x = Option.none
         \\    return 0
@@ -758,7 +754,6 @@ test "cannot_infer_variant_type — let without ascription" {
 
 test "typed-let with Option(i64) = Option.none works" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn main() -> i64 {
         \\    let x: Option(i64) = Option.none
         \\    return 0
@@ -769,7 +764,6 @@ test "typed-let with Option(i64) = Option.none works" {
 
 test "fn param expected-type propagates to nullary variant" {
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn use(x: Option(i64)) -> i64 { return 0 }
         \\fn main() -> i64 { return use(Option.none) }
     ;
@@ -780,7 +774,6 @@ test "Option(i64) and Option(str) format distinctly" {
     // Sanity-check formatType through the full pipeline by triggering
     // a type_mismatch and confirming the rendered expected/actual differ.
     const source =
-        \\enum Option(T) { some(T), none }
         \\fn want_int(x: Option(i64)) -> i64 { return 0 }
         \\fn main() -> i64 {
         \\    let s: Option(str) = Option.some("hi")
@@ -802,6 +795,125 @@ test "Option(i64) and Option(str) format distinctly" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "generic fn infers single type parameter from argument" {
+    try expectClean(testing.allocator,
+        \\fn id<T>(x: T) -> T { return x }
+        \\fn main() -> i64 { return id(42) }
+    );
+}
+
+test "generic fn infers multiple type parameters from Result argument and default" {
+    try expectClean(testing.allocator,
+        \\fn unwrap_or<T, E>(r: Result(T, E), default: T) -> T {
+        \\    return match r {
+        \\        Result.ok(x) => x,
+        \\        Result.err(_) => default,
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.not_found)
+        \\    return unwrap_or(r, 7)
+        \\}
+    );
+}
+
+test "generic fn infers return type from let annotation" {
+    try expectClean(testing.allocator,
+        \\fn none<T>() -> Option(T) { return Option.none }
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = none()
+        \\    return match x {
+        \\        Option.some(n) => n,
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    );
+}
+
+test "generic fn uses mixed argument and return-context inference" {
+    try expectClean(testing.allocator,
+        \\fn ok_as<T, E>(x: T) -> Result(T, E) { return Result.ok(x) }
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = ok_as(9)
+        \\    return match r {
+        \\        Result.ok(n) => n,
+        \\        Result.err(_) => 0,
+        \\    }
+        \\}
+    );
+}
+
+test "cannot infer generic fn type args without argument or return context" {
+    try expectKinds(testing.allocator,
+        \\fn none<T>() -> Option(T) { return Option.none }
+        \\fn main() -> i64 {
+        \\    let x = none()
+        \\    return 0
+        \\}
+    , &.{.cannot_infer_fn_type_args});
+}
+
+test "generic fn contracts typecheck with type parameters" {
+    try expectClean(testing.allocator,
+        \\fn same<T>(x: T, y: T) -> T
+        \\    requires x == y
+        \\{
+        \\    return x
+        \\}
+        \\fn main() -> i64 { return same(3, 3) }
+    );
+}
+
+test "generic fn can call generic fn with caller-context substitution" {
+    try expectClean(testing.allocator,
+        \\fn id<T>(x: T) -> T { return x }
+        \\fn wrap<T>(x: T) -> Option(T) {
+        \\    return Option.some(id(x))
+        \\}
+        \\fn main() -> i64 {
+        \\    let x = wrap(5)
+        \\    return match x {
+        \\        Option.some(n) => n,
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    );
+}
+
+test "generic main is rejected with has_type_params reason" {
+    var outcome = try checkSource(testing.allocator,
+        \\fn main<T>() -> i64 { return 0 }
+    );
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    switch (outcome.check_result.type_errors[0]) {
+        .main_signature_invalid => |x| try testing.expectEqual(squid.MainSignatureInvalidReason.has_type_params, x.reason),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "generic fn uses expected type to check deferred variant argument" {
+    try expectClean(testing.allocator,
+        \\fn id<T>(x: T) -> T { return x }
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = id(Option.none)
+        \\    return match x {
+        \\        Option.some(n) => n,
+        \\        Option.none => 0,
+        \\    }
+        \\}
+    );
+}
+
+test "generic fn reports mismatch when inferred type args conflict" {
+    try expectKinds(testing.allocator,
+        \\fn choose<T>(a: T, b: T) -> T { return a }
+        \\fn main() -> i64 {
+        \\    return choose(1, "two")
+        \\}
+    , &.{.type_mismatch});
 }
 
 // -----------------------------------------------------------------------------

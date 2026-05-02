@@ -72,9 +72,12 @@ pub const CheckResult = effect_check_mod.CheckResult;
 pub const checkEffects = effect_check_mod.check;
 
 pub const TypeKind = type_check_mod.TypeKind;
+pub const TypeParamOwner = type_check_mod.TypeParamOwner;
 pub const Type = type_check_mod.Type;
 pub const TypeErrorKind = type_check_mod.TypeErrorKind;
 pub const TypeError = type_check_mod.TypeError;
+pub const FnCallInstantiation = type_check_mod.FnCallInstantiation;
+pub const MainSignatureInvalidReason = type_check_mod.MainSignatureInvalidReason;
 pub const StaticCheckResult = type_check_mod.StaticCheckResult;
 pub const formatType = type_check_mod.formatType;
 pub const instantiate = type_check_mod.instantiate;

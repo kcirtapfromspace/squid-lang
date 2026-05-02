@@ -123,6 +123,10 @@ const Printer = struct {
         try writeIndent(self.writer, indent);
         try self.writer.writeAll("fn ");
         try self.writer.writeAll(node.name);
+        if (node.type_params.len != 0) {
+            const bounds = try self.findDelimitedAfter(node.name_span.end, node.body.span.start, '<', '>');
+            try self.formatFnTypeParamList(node.type_params, indent, bounds.open, bounds.close);
+        }
         try self.formatParamList(node.params, indent, params_bounds.open, params_bounds.close);
 
         for (node.effects) |effect| {
@@ -585,6 +589,42 @@ const Printer = struct {
         try self.emitStandaloneCommentsBefore(close_start, indent + 4);
         try writeIndent(self.writer, indent);
         try self.writer.writeByte(')');
+    }
+
+    fn formatFnTypeParamList(
+        self: *Printer,
+        params: []const squid.Ident,
+        indent: usize,
+        open_start: u32,
+        close_start: u32,
+    ) anyerror!void {
+        if (!self.hasCommentInRange(open_start, close_start)) {
+            try self.writer.writeByte('<');
+            for (params, 0..) |param, i| {
+                if (i != 0) try self.writer.writeAll(", ");
+                try self.writer.writeAll(param.name);
+            }
+            try self.writer.writeByte('>');
+            return;
+        }
+
+        try self.writer.writeAll("<\n");
+        for (params, 0..) |param, i| {
+            try self.emitStandaloneCommentsBefore(param.span.start, indent + 4);
+            try writeIndent(self.writer, indent + 4);
+            try self.writer.writeAll(param.name);
+            try self.writer.writeByte(',');
+            const next_limit = if (i + 1 < params.len)
+                params[i + 1].span.start
+            else
+                close_start;
+            _ = try self.emitTrailingCommentIfAny(param.span.end, next_limit);
+            try self.writer.writeByte('\n');
+        }
+
+        try self.emitStandaloneCommentsBefore(close_start, indent + 4);
+        try writeIndent(self.writer, indent);
+        try self.writer.writeByte('>');
     }
 
     fn formatExprList(

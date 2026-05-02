@@ -660,6 +660,14 @@ fn writeCodegenErrors(io: Io, errors: []const squid.CodegenError) anyerror!void 
                 "codegen error: recursive_enum: enum `{s}` cannot be lowered by the LLVM backend at {d}..{d}\n",
                 .{ x.enum_name, x.span.start, x.span.end },
             ),
+            .infinite_instantiation => |x| try stderr.print(
+                "codegen error: infinite_instantiation: instantiation depth limit exceeded ({d}) while lowering `{s}` at {d}..{d}\n",
+                .{ x.depth, x.fn_name, x.span.start, x.span.end },
+            ),
+            .eq_unsupported_at_instantiation => |x| try stderr.print(
+                "codegen error: eq_unsupported_at_instantiation: equality is unsupported for `{s}` in `{s}` at {d}..{d}\n",
+                .{ x.instantiated_type, x.fn_name, x.span.start, x.span.end },
+            ),
             .llvm_verify_failed => |x| try stderr.print(
                 "codegen error: llvm_verify_failed: {s}\n",
                 .{x.detail},
@@ -819,8 +827,9 @@ fn writeTypeError(
         ),
         .main_missing => try w.writeAll("type error: main_missing\n"),
         .main_signature_invalid => |x| try w.print(
-            "type error: main_signature_invalid: `main` must be `fn main() -> i64` at {d}..{d}\n  at: {d}..{d}\n",
+            "type error: main_signature_invalid: {s} at {d}..{d}\n  at: {d}..{d}\n",
             .{
+                mainSignatureReasonText(x.reason),
                 x.fn_name_span.start,
                 x.fn_name_span.end,
                 x.decl_span.start,
@@ -1065,6 +1074,26 @@ fn writeTypeError(
                 x.span.end,
             },
         ),
+        .cannot_infer_fn_type_args => |x| {
+            try w.print(
+                "type error: cannot_infer_fn_type_args: `{s}` needs type argument(s) ",
+                .{sliceSpan(source, x.callee_name_span)},
+            );
+            for (x.unconstrained, 0..) |name, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.writeAll(name);
+            }
+            try w.print(
+                " in fn `{s}` at {d}..{d}\n  call: {d}..{d}\n",
+                .{
+                    sliceSpan(source, x.fn_name_span),
+                    x.fn_name_span.start,
+                    x.fn_name_span.end,
+                    x.callee_name_span.start,
+                    x.callee_name_span.end,
+                },
+            );
+        },
     }
 }
 
@@ -1121,6 +1150,13 @@ fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {
 fn printFnDecl(w: *Io.Writer, decl: squid.FnDecl, indent: usize) anyerror!void {
     try writeIndent(w, indent);
     try w.print("(fn {s} ", .{decl.name});
+    if (decl.type_params.len != 0) {
+        try w.writeAll("(type-params");
+        for (decl.type_params) |type_param| {
+            try w.print(" {s}", .{type_param.name});
+        }
+        try w.writeAll(") ");
+    }
     try printParams(w, decl.params);
     try w.writeAll(" (return-type ");
     try printTypeExpr(w, decl.return_type);
@@ -1415,6 +1451,14 @@ fn contractKindText(kind: squid.ContractKind) []const u8 {
     return switch (kind) {
         .requires_ => "requires",
         .ensures_ => "ensures",
+    };
+}
+
+fn mainSignatureReasonText(reason: squid.MainSignatureInvalidReason) []const u8 {
+    return switch (reason) {
+        .has_value_params => "has value parameters",
+        .wrong_return_type => "wrong return type",
+        .has_type_params => "has type parameters",
     };
 }
 

@@ -1,8 +1,3 @@
-enum Option(T) {
-    some(T),
-    none,
-}
-
 fn add(opt: Option(i64), acc: i64) -> i64 {
     return match opt {
         Option.some(n) => acc + n,

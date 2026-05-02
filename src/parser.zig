@@ -15,6 +15,7 @@ pub const ParseErrorKind = enum {
     expected_ident_before_dot,
     expected_lparen,
     expected_rparen,
+    expected_rangle,
     expected_lbrace,
     expected_rbrace,
     expected_arrow,
@@ -109,6 +110,11 @@ const Parser = struct {
         const fn_token = self.advanceRaw();
         const name = try self.parseRequiredIdentOrDummy(.expected_ident);
 
+        var type_params: []const ast.Ident = &.{};
+        if (self.matchRaw(.lt)) {
+            type_params = try self.parseTypeParamListAfterLangle();
+        }
+
         var params: []const ast.Param = &.{};
         if (self.matchRaw(.lparen)) {
             params = try self.parseParamList();
@@ -130,12 +136,14 @@ const Parser = struct {
         return .{
             .name = name.name,
             .name_span = name.span,
+            .type_params = type_params,
             .params = params,
             .effects = effects,
             .return_type = return_type,
             .contracts = contracts,
             .body = body,
             .span = spanFromTo(fn_token.span, body.span),
+            .synthetic = false,
         };
     }
 
@@ -462,6 +470,54 @@ const Parser = struct {
 
         if (!self.match(.rparen)) {
             try self.addError(.expected_rparen, self.currentRaw().span);
+        }
+
+        return items.toOwnedSlice(self.alloc);
+    }
+
+    fn parseTypeParamListAfterLangle(self: *Parser) Allocator.Error![]const ast.Ident {
+        var items: std.ArrayList(ast.Ident) = .empty;
+
+        self.paren_depth += 1;
+        defer self.paren_depth -= 1;
+
+        self.skipNewlinesInParens();
+        if (self.at(.gt)) {
+            try self.addError(.expected_ident, self.current().span);
+        }
+
+        while (!self.at(.eof) and !self.at(.gt)) {
+            if (!self.at(.ident)) {
+                try self.addError(.expected_ident, self.current().span);
+                self.recoverInAngleList();
+                break;
+            }
+
+            const token = self.advance();
+            try items.append(self.alloc, .{
+                .name = self.sliceForSpan(token.span),
+                .span = token.span,
+            });
+
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            if (self.at(.gt)) break;
+
+            try self.addError(.unexpected_token, self.current().span);
+            self.recoverInAngleList();
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            break;
+        }
+
+        if (!self.match(.gt)) {
+            try self.addError(.expected_rangle, self.currentRaw().span);
         }
 
         return items.toOwnedSlice(self.alloc);
@@ -1250,6 +1306,16 @@ const Parser = struct {
             const kind = self.currentRaw().kind;
             switch (kind) {
                 .eof, .comma, .rparen, .newline => return,
+                else => _ = self.advanceRaw(),
+            }
+        }
+    }
+
+    fn recoverInAngleList(self: *Parser) void {
+        while (true) {
+            const kind = self.currentRaw().kind;
+            switch (kind) {
+                .eof, .comma, .gt, .newline => return,
                 else => _ = self.advanceRaw(),
             }
         }

@@ -74,6 +74,7 @@ pub fn buildParse(arena: Allocator, source: []const u8, err: squid.ParseError) !
         .expected_ident_before_dot => diag(codeForParseErrorKind(err.kind), err.span, "identifier expected before `.`", "expected identifier before `.`", &.{}),
         .expected_lparen => diag(codeForParseErrorKind(err.kind), err.span, "`(` expected here", "expected `(`", &.{}),
         .expected_rparen => diag(codeForParseErrorKind(err.kind), err.span, "`)` expected here", "expected `)`", &.{}),
+        .expected_rangle => diag(codeForParseErrorKind(err.kind), err.span, "`>` expected here", "expected `>`", &.{}),
         .expected_lbrace => diag(codeForParseErrorKind(err.kind), err.span, "`{` expected here", "expected `{`", &.{}),
         .expected_rbrace => diag(codeForParseErrorKind(err.kind), err.span, "`}` expected here", "expected `}`", &.{}),
         .expected_arrow => diag(codeForParseErrorKind(err.kind), err.span, "`->` expected here", "expected `->`", &.{}),
@@ -220,7 +221,7 @@ pub fn buildType(
             codeForTypeErrorKind(kind),
             x.decl_span,
             "invalid `main` signature",
-            "`main` must be `fn main() -> i64`",
+            try std.fmt.allocPrint(arena, "main signature invalid: {s}", .{mainSignatureReasonText(x.reason)}),
             try oneSecondary(arena, x.fn_name_span, "`main` declared here"),
         ),
         .unknown_type => |x| blk: {
@@ -444,6 +445,17 @@ pub fn buildType(
             "`result` cannot be used outside an `ensures` clause",
             try fnContext(arena, source, x.fn_name_span),
         ),
+        .cannot_infer_fn_type_args => |x| blk: {
+            const callee = sliceSpan(source, x.callee_name_span);
+            const names = try joinNames(arena, x.unconstrained);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.callee_name_span,
+                "type annotation or expected type is required",
+                try std.fmt.allocPrint(arena, "cannot infer type argument(s) for generic function `{s}`: {s}", .{ callee, names }),
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
     };
 }
 
@@ -499,6 +511,20 @@ pub fn buildCodegen(arena: Allocator, err: squid.CodegenError) !StructuredDiagno
             try std.fmt.allocPrint(arena, "recursive enum `{s}` cannot be lowered by the LLVM backend", .{x.enum_name}),
             &.{},
         ),
+        .infinite_instantiation => |x| diag(
+            codeForCodegenErrorKind(kind),
+            x.span,
+            "generic function instantiation chain is too deep",
+            try std.fmt.allocPrint(arena, "instantiation depth limit exceeded ({d}) while lowering `{s}`", .{ x.depth, x.fn_name }),
+            &.{},
+        ),
+        .eq_unsupported_at_instantiation => |x| diag(
+            codeForCodegenErrorKind(kind),
+            x.span,
+            "equality is unsupported for this instantiated type",
+            try std.fmt.allocPrint(arena, "equality is unsupported for instantiated type `{s}` in `{s}`", .{ x.instantiated_type, x.fn_name }),
+            &.{},
+        ),
         .llvm_verify_failed => |x| diagNoPrimary(
             codeForCodegenErrorKind(kind),
             try std.fmt.allocPrint(arena, "LLVM verifier rejected generated module: {s}", .{x.detail}),
@@ -523,6 +549,7 @@ pub fn codeForParseErrorKind(kind: squid.ParseErrorKind) []const u8 {
         .expected_ident_before_dot => "PRS_EXPECTED_IDENT_BEFORE_DOT",
         .expected_lparen => "PRS_EXPECTED_LPAREN",
         .expected_rparen => "PRS_EXPECTED_RPAREN",
+        .expected_rangle => "PRS_EXPECTED_RANGLE",
         .expected_lbrace => "PRS_EXPECTED_LBRACE",
         .expected_rbrace => "PRS_EXPECTED_RBRACE",
         .expected_arrow => "PRS_EXPECTED_ARROW",
@@ -571,6 +598,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .contract_not_bool => "TYP_CONTRACT_NOT_BOOL",
         .contract_has_effects => "TYP_CONTRACT_HAS_EFFECTS",
         .result_outside_ensures => "TYP_RESULT_OUTSIDE_ENSURES",
+        .cannot_infer_fn_type_args => "TYP_CANNOT_INFER_FN_TYPE_ARGS",
     };
 }
 
@@ -587,6 +615,8 @@ pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
         .backend_disabled => "CGN_BACKEND_DISABLED",
         .builtin_not_supported => "CGN_BUILTIN_NOT_SUPPORTED",
         .recursive_enum => "CGN_RECURSIVE_ENUM",
+        .infinite_instantiation => "CGN_INFINITE_INSTANTIATION",
+        .eq_unsupported_at_instantiation => "CGN_EQ_UNSUPPORTED_AT_INSTANTIATION",
         .llvm_verify_failed => "CGN_LLVM_VERIFY_FAILED",
     };
 }
@@ -688,6 +718,24 @@ fn contractKindText(kind: squid.ContractKind) []const u8 {
         .requires_ => "requires",
         .ensures_ => "ensures",
     };
+}
+
+fn mainSignatureReasonText(reason: squid.MainSignatureInvalidReason) []const u8 {
+    return switch (reason) {
+        .has_value_params => "has value parameters",
+        .wrong_return_type => "wrong return type",
+        .has_type_params => "has type parameters",
+    };
+}
+
+fn joinNames(arena: Allocator, names: []const []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    for (names, 0..) |name, i| {
+        if (i != 0) try out.writer.writeAll(", ");
+        try out.writer.writeAll(name);
+    }
+    return out.toOwnedSlice();
 }
 
 fn sliceSpan(source: []const u8, span: Span) []const u8 {

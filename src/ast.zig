@@ -12,12 +12,14 @@ pub const Decl = union(enum) {
 pub const FnDecl = struct {
     name: []const u8,
     name_span: Span,
+    type_params: []const Ident,
     params: []const Param,
     effects: []const EffectRef,
     return_type: TypeExpr,
     contracts: []const ContractClause,
     body: Block,
     span: Span,
+    synthetic: bool = false,
 };
 
 pub const EnumDecl = struct {
@@ -259,6 +261,6 @@ pub const PatternBinding = union(enum) {
 pub fn isSyntheticDecl(decl: Decl) bool {
     return switch (decl) {
         .enum_ => |enum_decl| enum_decl.synthetic,
-        .fn_ => false,
+        .fn_ => |fn_decl| fn_decl.synthetic,
     };
 }

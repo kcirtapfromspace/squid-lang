@@ -895,6 +895,7 @@ pub fn runWithIo(io: Io, gpa: Allocator, module: *const ast.Module) anyerror!Run
     };
 
     if (main_decl.params.len != 0 or
+        main_decl.type_params.len != 0 or
         !std.mem.eql(u8, main_decl.return_type.name, "i64") or
         main_decl.return_type.args.len != 0)
     {

@@ -423,6 +423,47 @@ test "hover on fn name in CallExpr returns signature" {
     try testing.expect(std.mem.indexOf(u8, resp, "i64") != null);
 }
 
+test "hover on fn type parameter use returns owner" {
+    const allocator = testing.allocator;
+    const source =
+        "fn id<T>(x: T) -> T {\n" ++
+        "    let y: T = x\n" ++
+        "    return y\n" ++
+        "}\n" ++
+        "fn main() -> i64 { return id(41) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 81, "file:///t.sq", 1, 11);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(81) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "type parameter T of fn id") != null);
+}
+
+test "hover on generic call returns substituted signature" {
+    const allocator = testing.allocator;
+    const source =
+        "fn id<T>(x: T) -> T { return x }\n" ++
+        "fn main() -> i64 { return id(41) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 82, "file:///t.sq", 1, 26);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(82) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "fn id(x: i64) -> i64") != null);
+}
+
 test "hover inside defer expression returns nested expression type" {
     const allocator = testing.allocator;
     const source =
@@ -530,20 +571,15 @@ test "post-shutdown non-exit request → -32099" {
 
 test "hover on Option.some variant ctor returns Option(i64)" {
     const allocator = testing.allocator;
-    // Source has Option(T) enum + a let with Option.some(42); hover on `s` of `some` (line 6, col 32).
+    // Hover on `s` of `some` in the stdlib Option constructor.
     const source =
-        "enum Option(T) {\n" ++
-        "    some(T),\n" ++
-        "    none,\n" ++
-        "}\n" ++
-        "\n" ++
         "fn main() -> i64 {\n" ++
         "    let x: Option(i64) = Option.some(42)\n" ++
         "    return 0\n" ++
         "}\n";
     const open = try buildDidOpen(allocator, "file:///t.sq", source);
     defer allocator.free(open);
-    const hover_req = try buildHover(allocator, 11, "file:///t.sq", 6, 32);
+    const hover_req = try buildHover(allocator, 11, "file:///t.sq", 1, 32);
     defer allocator.free(hover_req);
 
     var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });

@@ -121,10 +121,14 @@ fn writeTypeErrorJson(
         .arith_requires_i64,
         .cmp_requires_i64,
         .main_missing,
-        .main_signature_invalid,
         .unreachable_arm,
         .cannot_infer_variant_type,
         => try writeEmptyFieldsClose(w),
+        .main_signature_invalid => |x| {
+            var fields = try beginFields(w);
+            try fields.string("reason", mainSignatureReasonText(x.reason));
+            try endFieldsClose(&fields);
+        },
         .eq_requires_same_type => |x| {
             var fields = try beginFields(w);
             try fields.type_("lhs", module, x.lhs);
@@ -255,6 +259,12 @@ fn writeTypeErrorJson(
             try endFieldsClose(&fields);
         },
         .result_outside_ensures => try writeEmptyFieldsClose(w),
+        .cannot_infer_fn_type_args => |x| {
+            var fields = try beginFields(w);
+            try fields.string("callee", sliceSpan(source, x.callee_name_span));
+            try fields.stringArray("unconstrained", x.unconstrained);
+            try endFieldsClose(&fields);
+        },
     }
 }
 
@@ -304,6 +314,20 @@ fn writeCodegenErrorJson(
         .recursive_enum => |x| {
             var fields = try beginFields(w);
             try fields.string("enum_name", x.enum_name);
+            try endFieldsClose(&fields);
+        },
+        .infinite_instantiation => |x| {
+            var fields = try beginFields(w);
+            try fields.string("fn_name", x.fn_name);
+            try fields.int("depth", x.depth);
+            try fields.stringArray("chain", x.chain);
+            try endFieldsClose(&fields);
+        },
+        .eq_unsupported_at_instantiation => |x| {
+            var fields = try beginFields(w);
+            try fields.string("instantiated_type", x.instantiated_type);
+            try fields.string("fn_name", x.fn_name);
+            try fields.stringArray("type_args", x.type_args);
             try endFieldsClose(&fields);
         },
         .llvm_verify_failed => |x| {
@@ -487,6 +511,17 @@ const FieldWriter = struct {
         try self.w.writeAll(if (value) "true" else "false");
     }
 
+    fn stringArray(self: *FieldWriter, key: []const u8, values: []const []const u8) !void {
+        try self.sep();
+        try writeJsonString(self.w, key);
+        try self.w.writeAll(":[");
+        for (values, 0..) |value, i| {
+            if (i != 0) try self.w.writeByte(',');
+            try writeJsonString(self.w, value);
+        }
+        try self.w.writeByte(']');
+    }
+
     fn type_(self: *FieldWriter, key: []const u8, module: *const squid.Module, ty: *const squid.Type) !void {
         try self.sep();
         try writeJsonString(self.w, key);
@@ -535,6 +570,14 @@ fn contractKindText(kind: squid.ContractKind) []const u8 {
     return switch (kind) {
         .requires_ => "requires",
         .ensures_ => "ensures",
+    };
+}
+
+fn mainSignatureReasonText(reason: squid.MainSignatureInvalidReason) []const u8 {
+    return switch (reason) {
+        .has_value_params => "has_value_params",
+        .wrong_return_type => "wrong_return_type",
+        .has_type_params => "has_type_params",
     };
 }
 

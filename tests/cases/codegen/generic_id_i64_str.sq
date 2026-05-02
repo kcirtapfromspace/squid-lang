@@ -1,0 +1,9 @@
+fn id<T>(x: T) -> T {
+    return x
+}
+
+fn main() -> i64 {
+    let n = id(40)
+    let s = id("hi")
+    return n + str_len(s)
+}

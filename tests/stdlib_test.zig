@@ -70,12 +70,12 @@ test "stdlib builtin table has locked allocator signatures" {
     try testing.expect(read_file.effects.contains(.alloc));
 }
 
-test "parser injects stdlib Result and FsError at locked indices" {
+test "parser injects stdlib Result FsError and Option at locked indices" {
     var parsed = try parseAndCheck(testing.allocator,
         \\fn main() -> i64 { return 0 }
     );
     defer parsed.deinit();
-    try testing.expect(parsed.parse_result.module.decls.len >= 3);
+    try testing.expect(parsed.parse_result.module.decls.len >= 9);
     const result_decl = switch (parsed.parse_result.module.decls[0]) {
         .enum_ => |decl| decl,
         else => return error.UnexpectedDecl,
@@ -90,6 +90,72 @@ test "parser injects stdlib Result and FsError at locked indices" {
     try testing.expectEqualStrings("FsError", fs_decl.name);
     try testing.expectEqual(@as(usize, 2), result_decl.variants.len);
     try testing.expectEqual(@as(usize, 16), fs_decl.variants.len);
+    const option_decl = switch (parsed.parse_result.module.decls[2]) {
+        .enum_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    try testing.expect(option_decl.synthetic);
+    try testing.expectEqualStrings("Option", option_decl.name);
+    try testing.expectEqual(@as(usize, 1), option_decl.type_params.len);
+    try testing.expectEqual(@as(usize, 2), option_decl.variants.len);
+}
+
+test "stdlib option_unwrap_or signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    return option_unwrap_or(x, 5)
+        \\}
+    , 5);
+}
+
+test "stdlib option_is_some signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.some(1)
+        \\    if option_is_some(x) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib option_is_none signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let x: Option(i64) = Option.none
+        \\    if option_is_none(x) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib result_unwrap_or signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(9)
+        \\    return result_unwrap_or(r, 0)
+        \\}
+    , 9);
+}
+
+test "stdlib result_is_ok signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.ok(1)
+        \\    if result_is_ok(r) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
+}
+
+test "stdlib result_is_err signature typechecks" {
+    try expectOk(
+        \\fn main() -> i64 {
+        \\    let r: Result(i64, FsError) = Result.err(FsError.other)
+        \\    if result_is_err(r) { return 1 }
+        \\    return 0
+        \\}
+    , 1);
 }
 
 test "allocator type formats as lowercase primitive" {

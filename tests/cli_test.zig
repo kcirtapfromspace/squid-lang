@@ -284,6 +284,82 @@ test "squidc check JSON for parse error" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_") != null);
 }
 
+test "squidc check JSON for missing generic type-param close" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn id<T(x: T) -> T { return x }
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"parse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_EXPECTED_RANGLE\"") != null);
+}
+
+test "squidc check JSON for uninferred fn type args" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn make_none<T>() -> Option(T) {
+        \\    return Option.none
+        \\}
+        \\fn main() -> i64 {
+        \\    let x = make_none()
+        \\    return 0
+        \\}
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"type\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_CANNOT_INFER_FN_TYPE_ARGS\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"callee\":\"make_none\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"unconstrained\":[\"T\"]") != null);
+}
+
+test "squidc check JSON for generic main signature reason" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main<T>() -> i64 {
+        \\    return 0
+        \\}
+        \\
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_MAIN_SIGNATURE_INVALID\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"reason\":\"has_type_params\"") != null);
+}
+
 test "squidc check JSON for lex error (unterminated string)" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -342,6 +342,81 @@ test "codegen: defer_shadow.sq parity and stdout" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_shadow.sq", "outer\n0\n");
 }
 
+test "codegen: generic id monomorphizes i64 and str" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try assertParityWithStdout(allocator, "tests/cases/codegen/generic_id_i64_str.sq", "42\n");
+
+    const fixture_abs = try fixturePath(allocator, "tests/cases/codegen/generic_id_i64_str.sq");
+    defer allocator.free(fixture_abs);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
+    var ll_path_buf: [1024]u8 = undefined;
+    const ll_len = try tmp.dir.realPathFile(testing.io, "out.ll", &ll_path_buf);
+    const ll_path = ll_path_buf[0..ll_len];
+    var outcome = try runArgv(allocator, &.{ squidcBinary(), "compile", fixture_abs, "-o", ll_path });
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const ir = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1024 * 1024));
+    defer allocator.free(ir);
+    try testing.expect(std.mem.indexOf(u8, ir, "@sq_2_id_3_i64") != null);
+    try testing.expect(std.mem.indexOf(u8, ir, "@sq_2_id_3_str") != null);
+}
+
+test "codegen: stdlib option_unwrap_or parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_unwrap_or.sq", "42\n");
+}
+
+test "codegen: stdlib option_is_some parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_is_some.sq", "42\n");
+}
+
+test "codegen: stdlib option_is_none parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_is_none.sq", "42\n");
+}
+
+test "codegen: stdlib result_unwrap_or parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_unwrap_or.sq", "42\n");
+}
+
+test "codegen: stdlib result_is_ok parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_is_ok.sq", "42\n");
+}
+
+test "codegen: stdlib result_is_err parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_is_err.sq", "42\n");
+}
+
+test "codegen: generic mangling avoids delimiter collision" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_mangling_collision.sq", "42\n");
+}
+
+test "codegen: generic mangling emits distinct length-prefixed symbols" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_mangling_collision.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+
+    const ll_bytes = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1 << 20));
+    defer allocator.free(ll_bytes);
+
+    // Both the generic instantiation and the user fn must emit distinct
+    // length-prefixed symbols. A collision (regression of the Phase 9 lock)
+    // would either produce one symbol shadowing the other or fail to link.
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_9_unwrap_or_3_i64") != null);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_13_unwrap_or_i64") != null);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_main") != null);
+}
+
+test "codegen: generic let binding substitutes annotation" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_let_binding.sq", "42\n");
+}
+
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================
@@ -373,6 +448,38 @@ test "codegen: recursive enum rejects with CGN_RECURSIVE_ENUM" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_RECURSIVE_ENUM\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"enum_name\":\"Tree\"") != null);
+}
+
+test "codegen: infinite generic instantiation rejects with CGN_INFINITE_INSTANTIATION" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_infinite_instantiation.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_INFINITE_INSTANTIATION\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"depth\":64") != null);
+}
+
+test "codegen: generic equality rejects unsupported instantiation" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_eq_unsupported.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_EQ_UNSUPPORTED_AT_INSTANTIATION\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"fn_name\":\"same\"") != null);
+    // Pin the instantiated-type and type-args fields so a regression that
+    // mis-labels the unsupported type or the bound type args is caught.
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"instantiated_type\":\"unit\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"type_args\":[\"unit\"]") != null);
 }
 
 // ============================================================================

@@ -19,7 +19,7 @@ Keys are emitted in this fixed order:
 ```
 {
   "severity": "error",
-  "phase":    "lex" | "parse" | "type" | "effect",
+  "phase":    "lex" | "parse" | "type" | "effect" | "codegen",
   "code":     "<PHASE_PREFIX>_<KIND_UPPER>",
   "kind":     "<zig_enum_tag>",
   "message":  "<human-readable headline>",
@@ -30,8 +30,8 @@ Keys are emitted in this fixed order:
 ```
 
 - `severity` is hardcoded `"error"` in v0. Reserved for `"warning"` / `"note"` later.
-- `phase` is `"lex"`, `"parse"`, `"type"`, or `"effect"`. (`"runtime"` is reserved.)
-- `code` is hand-curated, exhaustively switched in `src/diagnostics_json.zig`. Adding a new `*ErrorKind` enum variant without giving it a code is a compile error. `code` is the stable identifier — tools should pin to it. Format: `<PHASE_PREFIX>_<KIND_UPPER>` where prefix is `LEX_`, `PRS_`, `TYP_`, or `EFF_`.
+- `phase` is `"lex"`, `"parse"`, `"type"`, `"effect"`, or `"codegen"`. (`"runtime"` is reserved.)
+- `code` is hand-curated, exhaustively switched in `src/diagnostics_json.zig`. Adding a new `*ErrorKind` enum variant without giving it a code is a compile error. `code` is the stable identifier — tools should pin to it. Format: `<PHASE_PREFIX>_<KIND_UPPER>` where prefix is `LEX_`, `PRS_`, `TYP_`, `EFF_`, or `CGN_`.
 - `kind` is the Zig enum tag (`@tagName`). Convenience for human reading; not a stable identifier across phases. Renames in Zig change `kind` but not `code`.
 - `message` is a short headline. May reference type names (`` `i64` `` etc.), names (`` `Color` ``), or counts. Never byte spans — those live in `primary`/`secondary`.
 - `primary` is exactly one span — the most useful single location. `label` is short (≤ 80 chars) or `null`.
@@ -61,6 +61,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `PRS_EXPECTED_IDENT_BEFORE_DOT` | `expected_ident_before_dot` | (none) |
 | `PRS_EXPECTED_LPAREN` | `expected_lparen` | (none) |
 | `PRS_EXPECTED_RPAREN` | `expected_rparen` | (none) |
+| `PRS_EXPECTED_RANGLE` | `expected_rangle` | (none) |
 | `PRS_EXPECTED_LBRACE` | `expected_lbrace` | (none) |
 | `PRS_EXPECTED_RBRACE` | `expected_rbrace` | (none) |
 | `PRS_EXPECTED_ARROW` | `expected_arrow` | (none) |
@@ -89,7 +90,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_UNDEFINED_FUNCTION` | `undefined_function` | `name` |
 | `TYP_ARITY_MISMATCH` | `arity_mismatch` | `callee`, `expected` (int), `actual` (int) |
 | `TYP_MAIN_MISSING` | `main_missing` | (none) |
-| `TYP_MAIN_SIGNATURE_INVALID` | `main_signature_invalid` | (none) |
+| `TYP_MAIN_SIGNATURE_INVALID` | `main_signature_invalid` | `reason` (`has_value_params`, `wrong_return_type`, or `has_type_params`) |
 | `TYP_UNKNOWN_TYPE` | `unknown_type` | `name` |
 | `TYP_TYPE_ARG_ARITY_MISMATCH` | `type_arg_arity_mismatch` | `name`, `expected` (int), `actual` (int) |
 | `TYP_DECL_REDECLARED` | `decl_redeclared` | `name`, `reserved_by_stdlib` (bool) |
@@ -106,6 +107,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_CANNOT_INFER_VARIANT_TYPE` | `cannot_infer_variant_type` | `enum`, `variant` |
 | `TYP_ASSIGN_TO_UNDEFINED` | `assign_to_undefined` | `name` |
 | `TYP_ASSIGN_TYPE_MISMATCH` | `assign_type_mismatch` | `expected`, `actual` |
+| `TYP_CANNOT_INFER_FN_TYPE_ARGS` | `cannot_infer_fn_type_args` | `callee`, `unconstrained` (array of type-param names) |
 
 ### Effect (`EFF_*`)
 
@@ -114,6 +116,17 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `EFF_MISSING_EFFECT` | `missing_effect` | `effect` (one of `alloc, fs, io, net, panic, rand, time`) |
 | `EFF_UNKNOWN_EFFECT` | `unknown_effect` | `effect` (the unknown effect-name slice) |
 | `EFF_DUPLICATE_EFFECT` | `duplicate_effect` | `effect` |
+
+### Codegen (`CGN_*`)
+
+| `code` | `kind` | `fields` |
+|---|---|---|
+| `CGN_BACKEND_DISABLED` | `backend_disabled` | (none) |
+| `CGN_BUILTIN_NOT_SUPPORTED` | `builtin_not_supported` | `name` |
+| `CGN_RECURSIVE_ENUM` | `recursive_enum` | `enum_name` |
+| `CGN_LLVM_VERIFY_FAILED` | `llvm_verify_failed` | `detail` |
+| `CGN_INFINITE_INSTANTIATION` | `infinite_instantiation` | `fn_name`, `depth`, `chain` |
+| `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` | `eq_unsupported_at_instantiation` | `instantiated_type`, `fn_name`, `type_args` |
 
 ## Examples
 

@@ -12,6 +12,8 @@ pub const CodegenErrorKind = enum {
     backend_disabled,
     builtin_not_supported,
     recursive_enum,
+    infinite_instantiation,
+    eq_unsupported_at_instantiation,
     llvm_verify_failed,
 };
 
@@ -19,6 +21,18 @@ pub const CodegenError = union(CodegenErrorKind) {
     backend_disabled,
     builtin_not_supported: struct { name: []const u8, span: Span },
     recursive_enum: struct { enum_name: []const u8, span: Span },
+    infinite_instantiation: struct {
+        fn_name: []const u8,
+        span: Span,
+        depth: u32,
+        chain: []const []const u8,
+    },
+    eq_unsupported_at_instantiation: struct {
+        instantiated_type: []const u8,
+        span: Span,
+        fn_name: []const u8,
+        type_args: []const []const u8,
+    },
     llvm_verify_failed: struct { detail: []const u8 },
 };
 
@@ -71,6 +85,7 @@ const DeferEntry = struct {
 };
 
 const FnInfo = struct {
+    decl_index: u32,
     decl: *const ast.FnDecl,
     param_types: []const *const Type,
     llvm_param_types: []const llvm.LLVMTypeRef,
@@ -133,6 +148,19 @@ const EnumKey = struct {
     type_args: []const *const Type,
 };
 
+const FnKey = struct {
+    decl_index: u32,
+    type_args: []const *const Type,
+};
+
+const FnInstantiation = struct {
+    key: FnKey,
+    info: FnInfo,
+    mangled_name: []const u8,
+};
+
+const max_instantiation_depth: usize = 64;
+
 const Codegen = struct {
     gpa: Allocator,
     arena: Allocator,
@@ -171,8 +199,13 @@ const Codegen = struct {
     arg_snapshots: std.ArrayList(Binding) = .empty,
     defer_stack: std.ArrayListUnmanaged(DeferEntry) = .empty,
     fn_table: std.StringHashMap(FnInfo),
+    fn_table_generic: std.ArrayList(FnInstantiation) = .empty,
     type_cache: std.ArrayList(TypeCacheEntry) = .empty,
     in_flight_enums: std.ArrayList(EnumKey) = .empty,
+    in_flight_fns: std.ArrayList(FnKey) = .empty,
+    active_fn_decl_index: ?u32 = null,
+    active_type_args: []const *const Type = &.{},
+    current_decl: ?*const ast.FnDecl = null,
     runtime: RuntimeFns,
     temp_index: u32 = 0,
 
@@ -245,7 +278,10 @@ const Codegen = struct {
         try self.declareUserFns();
         for (self.ast_module.decls) |*decl| {
             switch (decl.*) {
-                .fn_ => |*fn_decl| try self.lowerFn(fn_decl),
+                .fn_ => |*fn_decl| {
+                    if (fn_decl.type_params.len != 0) continue;
+                    try self.lowerFn(fn_decl);
+                },
                 .enum_ => {},
             }
         }
@@ -326,6 +362,7 @@ const Codegen = struct {
                 .fn_ => |*f| f,
                 .enum_ => continue,
             };
+            if (fn_decl.type_params.len != 0) continue;
 
             var param_types = try self.arena.alloc(*const Type, fn_decl.params.len);
             var llvm_param_types = try self.arena.alloc(llvm.LLVMTypeRef, fn_decl.params.len);
@@ -336,9 +373,10 @@ const Codegen = struct {
             const return_type = try self.resolveTypeExpr(fn_decl.return_type, null);
             const llvm_return_type = try self.lowerType(return_type, .return_);
             const fn_type = llvm.functionType(llvm_return_type, llvm_param_types, false);
-            const symbol = try self.mangleFnName(fn_decl.name);
+            const symbol = try self.mangleFnName(fn_decl.name, &.{});
             const value = llvm.addFunction(self.llvm_module, symbol, fn_type);
             try self.fn_table.put(fn_decl.name, .{
+                .decl_index = @intCast(self.findFnDeclIndex(fn_decl) orelse unreachable),
                 .decl = fn_decl,
                 .param_types = param_types,
                 .llvm_param_types = llvm_param_types,
@@ -352,7 +390,12 @@ const Codegen = struct {
 
     fn lowerFn(self: *Codegen, decl: *const ast.FnDecl) !void {
         const fn_info = self.fn_table.get(decl.name) orelse unreachable;
+        try self.lowerFnWithInfo(decl, fn_info);
+    }
+
+    fn lowerFnWithInfo(self: *Codegen, decl: *const ast.FnDecl, fn_info: FnInfo) !void {
         self.current_fn = fn_info.value;
+        self.current_decl = decl;
         self.current_return_type = fn_info.return_type;
         self.pending_ensures = decl.contracts;
         self.result_slot = null;
@@ -401,6 +444,7 @@ const Codegen = struct {
         }
 
         self.current_fn = null;
+        self.current_decl = null;
         self.current_return_type = null;
         self.pending_ensures = &.{};
         self.defer_stack.clearRetainingCapacity();
@@ -426,7 +470,7 @@ const Codegen = struct {
         switch (stmt) {
             .let_ => |node| {
                 const value = try self.lowerExpr(node.value);
-                const ty = self.check_result.typeOf(node.value) orelse self.err_type;
+                const ty = try self.substitute(self.check_result.typeOf(node.value) orelse self.err_type);
                 const slot = try self.createAlloca(ty, node.name);
                 _ = llvm.buildStore(self.builder, value, slot.ptr);
                 try self.bindings.append(self.arena, slot);
@@ -584,7 +628,10 @@ const Codegen = struct {
             .gt => return llvm.buildICmp(self.builder, llvm.int_sgt, lhs, rhs, "gt"),
             .gte => return llvm.buildICmp(self.builder, llvm.int_sge, lhs, rhs, "gte"),
             .eq, .neq => {
-                const ty = self.check_result.typeOf(node.lhs) orelse self.err_type;
+                const ty = try self.substitute(self.check_result.typeOf(node.lhs) orelse self.err_type);
+                if (!(try self.equalitySupported(ty))) {
+                    return self.failEqualityUnsupported(ty, node.span);
+                }
                 const eq = try self.emitEquality(ty, lhs, rhs);
                 if (node.op == .eq) return eq;
                 return llvm.buildNot(self.builder, eq, "neq");
@@ -601,6 +648,17 @@ const Codegen = struct {
     fn lowerCall(self: *Codegen, expr: *const ast.Expr, node: ast.CallExpr) !llvm.LLVMValueRef {
         var args = try self.arena.alloc(llvm.LLVMValueRef, node.args.len);
         for (node.args, 0..) |arg, i| args[i] = try self.lowerExpr(arg);
+
+        if (self.check_result.fn_call_instantiations.get(expr)) |instantiation| {
+            var type_args = try self.arena.alloc(*const Type, instantiation.type_args.len);
+            for (instantiation.type_args, 0..) |arg, i| {
+                type_args[i] = try self.substitute(arg);
+            }
+            const fn_info = try self.instantiateFn(instantiation.callee_decl_index, type_args);
+            const call = llvm.buildCall2(self.builder, fn_info.fn_type, fn_info.value, args, if (isUnit(fn_info.return_type)) "" else "call");
+            if (isUnit(fn_info.return_type)) return llvm.getUndef(self.unit_ty);
+            return call;
+        }
 
         if (self.fn_table.get(node.callee.name)) |fn_info| {
             const call = llvm.buildCall2(self.builder, fn_info.fn_type, fn_info.value, args, if (isUnit(fn_info.return_type)) "" else "call");
@@ -686,7 +744,7 @@ const Codegen = struct {
         path: StrParts,
         span: Span,
     ) !llvm.LLVMValueRef {
-        const result_type = self.check_result.typeOf(expr) orelse unreachable;
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
         const fs_error_type = switch (result_type.*) {
             .enum_ => |enum_ty| enum_ty.type_args[1],
             else => unreachable,
@@ -731,7 +789,7 @@ const Codegen = struct {
     }
 
     fn lowerVariantCtor(self: *Codegen, expr: *const ast.Expr, node: ast.VariantCtorExpr) !llvm.LLVMValueRef {
-        const ty = self.check_result.typeOf(expr) orelse unreachable;
+        const ty = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
         const variant_index = self.lookupVariantIndex(ty.enum_.decl_index, node.variant_name) orelse unreachable;
         var payloads = try self.arena.alloc(llvm.LLVMValueRef, node.args.len);
         for (node.args, 0..) |arg, i| {
@@ -769,9 +827,9 @@ const Codegen = struct {
     }
 
     fn lowerMatch(self: *Codegen, expr: *const ast.Expr, node: ast.MatchExpr) !llvm.LLVMValueRef {
-        const scrutinee_type = self.check_result.typeOf(node.scrutinee) orelse unreachable;
+        const scrutinee_type = try self.substitute(self.check_result.typeOf(node.scrutinee) orelse unreachable);
         const layout = try self.layoutEnum(scrutinee_type);
-        const result_type = self.check_result.typeOf(expr) orelse self.unit_type;
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse self.unit_type);
         const result_slot = try self.createScratchAlloca(result_type, "match.result");
         const scrutinee_value = try self.lowerExpr(node.scrutinee);
         const scrutinee_slot = try self.createScratchAlloca(scrutinee_type, "scrut");
@@ -1007,6 +1065,108 @@ const Codegen = struct {
         llvm.positionBuilderAtEnd(self.builder, ok_block);
     }
 
+    fn substitute(self: *Codegen, ty: *const Type) !*const Type {
+        const active_decl = self.active_fn_decl_index orelse return ty;
+        return type_check.instantiate(self.arena, .fn_, active_decl, self.active_type_args, ty);
+    }
+
+    fn instantiateFn(self: *Codegen, decl_index: u32, type_args: []const *const Type) !FnInfo {
+        const key: FnKey = .{ .decl_index = decl_index, .type_args = type_args };
+        if (self.findFnInstantiation(key)) |entry| return entry.info;
+
+        if (self.in_flight_fns.items.len >= max_instantiation_depth) {
+            const decl = self.fnDecl(decl_index);
+            return self.fail(.{
+                .infinite_instantiation = .{
+                    .fn_name = decl.name,
+                    .span = decl.name_span,
+                    .depth = @intCast(max_instantiation_depth),
+                    .chain = try self.instantiationChainNames(),
+                },
+            });
+        }
+
+        const decl = self.fnDecl(decl_index);
+        const ctx: TypeParamContext = .{
+            .decl_index = decl_index,
+            .names = decl.type_params,
+            .args = type_args,
+        };
+
+        var param_types = try self.arena.alloc(*const Type, decl.params.len);
+        var llvm_param_types = try self.arena.alloc(llvm.LLVMTypeRef, decl.params.len);
+        for (decl.params, 0..) |param, i| {
+            param_types[i] = try self.resolveTypeExpr(param.type_ann, ctx);
+            llvm_param_types[i] = try self.lowerType(param_types[i], .value);
+        }
+        const return_type = try self.resolveTypeExpr(decl.return_type, ctx);
+        const llvm_return_type = try self.lowerType(return_type, .return_);
+        const fn_type = llvm.functionType(llvm_return_type, llvm_param_types, false);
+        const symbol = try self.mangleFnName(decl.name, type_args);
+        const value = llvm.addFunction(self.llvm_module, symbol, fn_type);
+        const info: FnInfo = .{
+            .decl_index = decl_index,
+            .decl = decl,
+            .param_types = param_types,
+            .llvm_param_types = llvm_param_types,
+            .return_type = return_type,
+            .llvm_return_type = llvm_return_type,
+            .fn_type = fn_type,
+            .value = value,
+        };
+        try self.fn_table_generic.append(self.arena, .{
+            .key = .{
+                .decl_index = decl_index,
+                .type_args = try self.arena.dupe(*const Type, type_args),
+            },
+            .info = info,
+            .mangled_name = symbol[0..symbol.len],
+        });
+
+        try self.in_flight_fns.append(self.arena, key);
+        defer _ = self.in_flight_fns.pop();
+
+        const saved_active_decl = self.active_fn_decl_index;
+        const saved_active_args = self.active_type_args;
+        const saved_current_fn = self.current_fn;
+        const saved_current_decl = self.current_decl;
+        const saved_current_return_type = self.current_return_type;
+        const saved_pending_ensures = self.pending_ensures;
+        const saved_result_slot = self.result_slot;
+        const saved_use_arg_snapshots = self.use_arg_snapshots;
+        const saved_entry_alloca_sentinel = self.entry_alloca_sentinel;
+        const saved_bindings = self.bindings;
+        const saved_arg_snapshots = self.arg_snapshots;
+        const saved_defer_stack = self.defer_stack;
+        const saved_builder_block = if (saved_current_fn != null) llvm.getInsertBlock(self.builder) else null;
+        const saved_entry_builder_block = if (saved_entry_alloca_sentinel != null) llvm.getInsertBlock(self.entry_builder) else null;
+
+        self.active_fn_decl_index = decl_index;
+        self.active_type_args = type_args;
+        self.bindings = .empty;
+        self.arg_snapshots = .empty;
+        self.defer_stack = .empty;
+        defer {
+            self.active_fn_decl_index = saved_active_decl;
+            self.active_type_args = saved_active_args;
+            self.current_fn = saved_current_fn;
+            self.current_decl = saved_current_decl;
+            self.current_return_type = saved_current_return_type;
+            self.pending_ensures = saved_pending_ensures;
+            self.result_slot = saved_result_slot;
+            self.use_arg_snapshots = saved_use_arg_snapshots;
+            self.entry_alloca_sentinel = saved_entry_alloca_sentinel;
+            self.bindings = saved_bindings;
+            self.arg_snapshots = saved_arg_snapshots;
+            self.defer_stack = saved_defer_stack;
+            if (saved_builder_block) |block| llvm.positionBuilderAtEnd(self.builder, block);
+            if (saved_entry_builder_block) |block| llvm.positionBuilderAtEnd(self.entry_builder, block);
+        }
+
+        try self.lowerFnWithInfo(decl, info);
+        return info;
+    }
+
     fn lowerType(self: *Codegen, ty: *const Type, use: TypeUse) anyerror!llvm.LLVMTypeRef {
         return switch (ty.*) {
             .i64_ => self.i64_ty,
@@ -1015,7 +1175,13 @@ const Codegen = struct {
             .allocator_ => self.ptr_ty,
             .unit_ => if (use == .return_) self.void_ty else self.unit_ty,
             .enum_ => (try self.layoutEnum(ty)).llvm_type,
-            .type_param, .err_ => unreachable,
+            .type_param => |type_param| {
+                if (type_param.owner == .fn_ and self.active_fn_decl_index != null and type_param.decl_index == self.active_fn_decl_index.?) {
+                    return self.lowerType(self.active_type_args[type_param.param_index], use);
+                }
+                unreachable;
+            },
+            .err_ => unreachable,
         };
     }
 
@@ -1213,24 +1379,40 @@ const Codegen = struct {
         llvm.setDataLayout(self.llvm_module, layout);
     }
 
-    fn mangleFnName(self: *Codegen, name: []const u8) ![:0]const u8 {
-        const slice = try std.fmt.allocPrint(self.arena, "sq_{s}", .{name});
-        return self.arena.dupeZ(u8, slice);
-    }
+    fn mangleFnName(self: *Codegen, name: []const u8, type_args: []const *const Type) ![:0]const u8 {
+        if (std.mem.eql(u8, name, "main") and type_args.len == 0) {
+            return self.arena.dupeZ(u8, "sq_main");
+        }
 
-    fn mangleTypeName(self: *Codegen, ty: *const Type) ![:0]const u8 {
         var out: std.Io.Writer.Allocating = .init(self.arena);
-        const enum_decl = self.enumDecl(ty.enum_.decl_index);
-        try out.writer.writeAll(enum_decl.name);
-        for (ty.enum_.type_args) |arg| {
-            try out.writer.writeByte('_');
-            try self.writeTypeMangle(&out.writer, arg);
+        errdefer out.deinit();
+        try out.writer.writeAll("sq");
+        try self.writeMangleSegment(&out.writer, name);
+        for (type_args) |arg| {
+            const payload = try self.typeManglePayload(arg);
+            try self.writeMangleSegment(&out.writer, payload);
         }
         const slice = try out.toOwnedSlice();
         return self.arena.dupeZ(u8, slice);
     }
 
-    fn writeTypeMangle(self: *Codegen, w: *std.Io.Writer, ty: *const Type) !void {
+    fn mangleTypeName(self: *Codegen, ty: *const Type) ![:0]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.arena);
+        errdefer out.deinit();
+        try out.writer.writeAll("sq_");
+        try out.writer.writeAll(try self.typeManglePayload(ty));
+        const slice = try out.toOwnedSlice();
+        return self.arena.dupeZ(u8, slice);
+    }
+
+    fn typeManglePayload(self: *Codegen, ty: *const Type) anyerror![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.arena);
+        errdefer out.deinit();
+        try self.writeTypeManglePayload(&out.writer, ty);
+        return out.toOwnedSlice();
+    }
+
+    fn writeTypeManglePayload(self: *Codegen, w: *std.Io.Writer, ty: *const Type) anyerror!void {
         switch (ty.*) {
             .i64_ => try w.writeAll("i64"),
             .bool_ => try w.writeAll("bool"),
@@ -1238,14 +1420,107 @@ const Codegen = struct {
             .allocator_ => try w.writeAll("allocator"),
             .unit_ => try w.writeAll("unit"),
             .enum_ => |enum_ty| {
-                try w.writeAll(self.enumDecl(enum_ty.decl_index).name);
+                const enum_name = self.enumDecl(enum_ty.decl_index).name;
+                try w.print("{d}_{s}", .{ enum_name.len, enum_name });
                 for (enum_ty.type_args) |arg| {
-                    try w.writeByte('_');
-                    try self.writeTypeMangle(w, arg);
+                    const payload = try self.typeManglePayload(arg);
+                    try self.writeMangleSegment(w, payload);
                 }
             },
             .type_param, .err_ => unreachable,
         }
+    }
+
+    fn writeMangleSegment(_: *Codegen, w: *std.Io.Writer, text: []const u8) !void {
+        try w.print("_{d}_{s}", .{ text.len, text });
+    }
+
+    fn equalitySupported(self: *Codegen, ty: *const Type) !bool {
+        var stack: std.ArrayList(EnumKey) = .empty;
+        return self.equalitySupportedInner(ty, &stack);
+    }
+
+    fn equalitySupportedInner(self: *Codegen, ty: *const Type, stack: *std.ArrayList(EnumKey)) !bool {
+        const concrete = try self.substitute(ty);
+        return switch (concrete.*) {
+            .i64_, .bool_, .str_, .allocator_ => true,
+            .unit_, .err_ => false,
+            .type_param => false,
+            .enum_ => |enum_ty| blk: {
+                const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
+                for (stack.items) |entry| {
+                    if (self.enumKeyEqual(entry, key)) break :blk false;
+                }
+                try stack.append(self.arena, key);
+                defer _ = stack.pop();
+
+                const enum_decl = self.enumDecl(enum_ty.decl_index);
+                const ctx: TypeParamContext = .{
+                    .decl_index = enum_ty.decl_index,
+                    .names = enum_decl.type_params,
+                    .args = enum_ty.type_args,
+                };
+                for (enum_decl.variants) |variant| {
+                    for (variant.payload_types) |payload_expr| {
+                        const payload_ty = try self.resolveTypeExpr(payload_expr, ctx);
+                        if (!(try self.equalitySupportedInner(payload_ty, stack))) break :blk false;
+                    }
+                }
+                break :blk true;
+            },
+        };
+    }
+
+    fn failEqualityUnsupported(self: *Codegen, ty: *const Type, span: Span) anyerror {
+        const decl = self.current_decl orelse if (self.active_fn_decl_index) |idx| self.fnDecl(idx) else unreachable;
+        return self.fail(.{
+            .eq_unsupported_at_instantiation = .{
+                .instantiated_type = try self.typeStringGpa(ty),
+                .span = span,
+                .fn_name = decl.name,
+                .type_args = try self.typeArgsStringsGpa(self.active_type_args),
+            },
+        });
+    }
+
+    fn typeStringGpa(self: *Codegen, ty: *const Type) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.gpa);
+        errdefer out.deinit();
+        try type_check.formatType(ty, self.ast_module, &out.writer);
+        return out.toOwnedSlice();
+    }
+
+    fn typeArgsStringsGpa(self: *Codegen, type_args: []const *const Type) ![]const []const u8 {
+        const items = try self.gpa.alloc([]const u8, type_args.len);
+        for (type_args, 0..) |arg, i| {
+            items[i] = try self.typeStringGpa(arg);
+        }
+        return items;
+    }
+
+    fn instantiationChainNames(self: *Codegen) ![]const []const u8 {
+        const names = try self.gpa.alloc([]const u8, self.in_flight_fns.items.len);
+        for (self.in_flight_fns.items, 0..) |key, i| {
+            names[i] = self.fnDecl(key.decl_index).name;
+        }
+        return names;
+    }
+
+    fn findFnInstantiation(self: *Codegen, key: FnKey) ?FnInstantiation {
+        for (self.fn_table_generic.items) |entry| {
+            if (self.fnKeyEqual(entry.key, key)) return entry;
+        }
+        return null;
+    }
+
+    fn fnKeyEqual(self: *Codegen, a: FnKey, b: FnKey) bool {
+        _ = self;
+        if (a.decl_index != b.decl_index) return false;
+        if (a.type_args.len != b.type_args.len) return false;
+        for (a.type_args, b.type_args) |lhs, rhs| {
+            if (!type_check.equal(lhs, rhs)) return false;
+        }
+        return true;
     }
 
     fn enumKeyEqual(self: *Codegen, a: EnumKey, b: EnumKey) bool {
@@ -1256,6 +1531,13 @@ const Codegen = struct {
             if (!type_check.equal(lhs, rhs)) return false;
         }
         return true;
+    }
+
+    fn fnDecl(self: *Codegen, decl_index: u32) *const ast.FnDecl {
+        return switch (self.ast_module.decls[decl_index]) {
+            .fn_ => |*decl| decl,
+            else => unreachable,
+        };
     }
 
     fn enumDecl(self: *Codegen, decl_index: u32) *const ast.EnumDecl {
@@ -1270,6 +1552,16 @@ const Codegen = struct {
             switch (decl) {
                 .enum_ => |enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return @intCast(i),
                 .fn_ => {},
+            }
+        }
+        return null;
+    }
+
+    fn findFnDeclIndex(self: *Codegen, target: *const ast.FnDecl) ?u32 {
+        for (self.ast_module.decls, 0..) |*decl, i| {
+            switch (decl.*) {
+                .fn_ => |*fn_decl| if (fn_decl == target) return @intCast(i),
+                .enum_ => {},
             }
         }
         return null;
@@ -1313,6 +1605,8 @@ const Codegen = struct {
             .backend_disabled => error.LlvmBackendDisabled,
             .builtin_not_supported => error.BuiltinNotSupported,
             .recursive_enum => error.RecursiveEnum,
+            .infinite_instantiation => error.InfiniteInstantiation,
+            .eq_unsupported_at_instantiation => error.EqUnsupportedAtInstantiation,
             .llvm_verify_failed => error.LlvmVerifyFailed,
         };
     }

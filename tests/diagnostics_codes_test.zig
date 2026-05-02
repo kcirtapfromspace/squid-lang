@@ -28,6 +28,7 @@ test "parse code strings are stable" {
     try testing.expectEqualStrings("PRS_EXPECTED_IDENT_BEFORE_DOT", diagnostics_json.codeForParseErrorKind(.expected_ident_before_dot));
     try testing.expectEqualStrings("PRS_EXPECTED_LPAREN", diagnostics_json.codeForParseErrorKind(.expected_lparen));
     try testing.expectEqualStrings("PRS_EXPECTED_RPAREN", diagnostics_json.codeForParseErrorKind(.expected_rparen));
+    try testing.expectEqualStrings("PRS_EXPECTED_RANGLE", diagnostics_json.codeForParseErrorKind(.expected_rangle));
     try testing.expectEqualStrings("PRS_EXPECTED_LBRACE", diagnostics_json.codeForParseErrorKind(.expected_lbrace));
     try testing.expectEqualStrings("PRS_EXPECTED_RBRACE", diagnostics_json.codeForParseErrorKind(.expected_rbrace));
     try testing.expectEqualStrings("PRS_EXPECTED_ARROW", diagnostics_json.codeForParseErrorKind(.expected_arrow));
@@ -74,6 +75,7 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_CONTRACT_NOT_BOOL", diagnostics_json.codeForTypeErrorKind(.contract_not_bool));
     try testing.expectEqualStrings("TYP_CONTRACT_HAS_EFFECTS", diagnostics_json.codeForTypeErrorKind(.contract_has_effects));
     try testing.expectEqualStrings("TYP_RESULT_OUTSIDE_ENSURES", diagnostics_json.codeForTypeErrorKind(.result_outside_ensures));
+    try testing.expectEqualStrings("TYP_CANNOT_INFER_FN_TYPE_ARGS", diagnostics_json.codeForTypeErrorKind(.cannot_infer_fn_type_args));
 }
 
 test "effect code strings are stable" {
@@ -86,6 +88,8 @@ test "codegen code strings are stable" {
     try testing.expectEqualStrings("CGN_BACKEND_DISABLED", diagnostics_json.codeForCodegenErrorKind(.backend_disabled));
     try testing.expectEqualStrings("CGN_BUILTIN_NOT_SUPPORTED", diagnostics_json.codeForCodegenErrorKind(.builtin_not_supported));
     try testing.expectEqualStrings("CGN_RECURSIVE_ENUM", diagnostics_json.codeForCodegenErrorKind(.recursive_enum));
+    try testing.expectEqualStrings("CGN_INFINITE_INSTANTIATION", diagnostics_json.codeForCodegenErrorKind(.infinite_instantiation));
+    try testing.expectEqualStrings("CGN_EQ_UNSUPPORTED_AT_INSTANTIATION", diagnostics_json.codeForCodegenErrorKind(.eq_unsupported_at_instantiation));
     try testing.expectEqualStrings("CGN_LLVM_VERIFY_FAILED", diagnostics_json.codeForCodegenErrorKind(.llvm_verify_failed));
 }
 
@@ -101,8 +105,8 @@ test "every error-kind enum tag has a code string (counts match)" {
     const codegen_tag_count = @typeInfo(squid.CodegenErrorKind).@"enum".fields.len;
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
-    try testing.expectEqual(@as(usize, 17), parse_tag_count);
-    try testing.expectEqual(@as(usize, 32), type_tag_count);
+    try testing.expectEqual(@as(usize, 18), parse_tag_count);
+    try testing.expectEqual(@as(usize, 33), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
-    try testing.expectEqual(@as(usize, 4), codegen_tag_count);
+    try testing.expectEqual(@as(usize, 6), codegen_tag_count);
 }

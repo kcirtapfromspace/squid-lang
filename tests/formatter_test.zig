@@ -126,6 +126,20 @@ test "fn decl: two params, compact input expands" {
     );
 }
 
+test "fn decl: generic type params print before value params" {
+    try expectFormat(
+        "fn id<T>(x:T)->T{return x}\n",
+        "fn id<T>(x: T) -> T {\n    return x\n}\n",
+    );
+}
+
+test "fn decl: generic type params with comments print vertically" {
+    try expectFormat(
+        "fn pair<\n// first\nT,\nU,\n>(x:T,y:U)->T{return x}\n",
+        "fn pair<\n    // first\n    T,\n    U,\n>(x: T, y: U) -> T {\n    return x\n}\n",
+    );
+}
+
 test "fn decl: single effect emits with one space before !" {
     try expectFormat(
         "fn fetch(url: str) !net -> str { return get(url) }\n",
@@ -205,8 +219,8 @@ test "enum: nullary variants always vertical with trailing comma" {
 
 test "enum: type param + payload variant" {
     try expectFormat(
-        "enum Option(T) { some(T), none }\nfn main() -> i64 { return 0 }\n",
-        "enum Option(T) {\n    some(T),\n    none,\n}\n\nfn main() -> i64 {\n    return 0\n}\n",
+        "enum MyOption(T) { some(T), none }\nfn main() -> i64 { return 0 }\n",
+        "enum MyOption(T) {\n    some(T),\n    none,\n}\n\nfn main() -> i64 {\n    return 0\n}\n",
     );
 }
 

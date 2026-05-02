@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 8 source of truth for compiler-known stdlib
+This document is the Phase 9 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -89,8 +89,44 @@ order: `not_found`, `permission_denied`, `is_directory`, `not_directory`,
 `too_many_open_files_system`, `symlink_loop`, `no_space`, `busy`,
 `file_too_large`, `no_device`, `already_exists`, `other`.
 
-`Result` and `FsError` are reserved stdlib type names. User declarations with
-those names produce `TYP_DECL_REDECLARED` with `reserved_by_stdlib=true`.
+`Result(T, E)` is a synthetic stdlib enum with:
+
+```squid
+enum Result(T, E) {
+    ok(T),
+    err(E),
+}
+```
+
+`Option(T)` is a synthetic stdlib enum with:
+
+```squid
+enum Option(T) {
+    some(T),
+    none,
+}
+```
+
+`Result`, `FsError`, and `Option` are reserved stdlib type names. User
+declarations with those names produce `TYP_DECL_REDECLARED` with
+`reserved_by_stdlib=true`.
+
+## Generic Helpers
+
+The prelude also injects six synthetic generic helper functions:
+
+| Helper | Signature | Behavior |
+|---|---|---|
+| `option_unwrap_or` | `fn option_unwrap_or<T>(opt: Option(T), default: T) -> T` | returns `some` payload or `default` |
+| `option_is_some` | `fn option_is_some<T>(opt: Option(T)) -> bool` | true for `Option.some` |
+| `option_is_none` | `fn option_is_none<T>(opt: Option(T)) -> bool` | true for `Option.none` |
+| `result_unwrap_or` | `fn result_unwrap_or<T, E>(r: Result(T, E), default: T) -> T` | returns `ok` payload or `default` |
+| `result_is_ok` | `fn result_is_ok<T, E>(r: Result(T, E)) -> bool` | true for `Result.ok` |
+| `result_is_err` | `fn result_is_err<T, E>(r: Result(T, E)) -> bool` | true for `Result.err` |
+
+These are ordinary Squid functions after injection: the interpreter executes
+their match bodies directly, and LLVM codegen monomorphizes them on demand. See
+`docs/generics.md` for the generic inference and monomorphization rules.
 
 ## Byte Strings
 

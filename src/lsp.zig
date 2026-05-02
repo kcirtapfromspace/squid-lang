@@ -498,10 +498,19 @@ const Server = struct {
 pub const HoverTarget = union(enum) {
     expr: *const squid.Expr,
     fn_name: *const squid.FnDecl,
+    fn_call: struct {
+        decl: *const squid.FnDecl,
+        call_expr: *const squid.Expr,
+    },
     enum_name: *const squid.EnumDecl,
     variant_ctor: struct {
         decl: *const squid.EnumDecl,
         variant_index: u32,
+    },
+    type_param_use: struct {
+        decl: *const squid.FnDecl,
+        param_index: u32,
+        span: Span,
     },
 };
 
@@ -510,8 +519,17 @@ pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarg
         switch (decl.*) {
             .fn_ => |*fn_decl| {
                 if (contains(fn_decl.name_span, byte_offset)) return .{ .fn_name = fn_decl };
+                for (fn_decl.type_params, 0..) |param, i| {
+                    if (contains(param.span, byte_offset)) {
+                        return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = param.span } };
+                    }
+                }
+                for (fn_decl.params) |param| {
+                    if (findHoverTargetInTypeExpr(fn_decl, param.type_ann, byte_offset)) |target| return target;
+                }
+                if (findHoverTargetInTypeExpr(fn_decl, fn_decl.return_type, byte_offset)) |target| return target;
                 for (fn_decl.contracts) |contract| {
-                    if (findHoverTargetInExpr(module, contract.expr, byte_offset)) |target| return target;
+                    if (findHoverTargetInExpr(module, fn_decl, contract.expr, byte_offset)) |target| return target;
                 }
             },
             .enum_ => |*enum_decl| {
@@ -527,64 +545,69 @@ pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarg
 
     for (module.decls) |*decl| {
         switch (decl.*) {
-            .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, fn_decl.body, byte_offset)) |target| return target,
+            .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, fn_decl, fn_decl.body, byte_offset)) |target| return target,
             .enum_ => {},
         }
     }
     return null;
 }
 
-fn findHoverTargetInBlock(module: *const squid.Module, block: squid.Block, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInBlock(module: *const squid.Module, fn_decl: *const squid.FnDecl, block: squid.Block, byte_offset: u32) ?HoverTarget {
     if (!contains(block.span, byte_offset)) return null;
     for (block.stmts) |stmt| {
         switch (stmt) {
-            .let_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-            .return_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-            .defer_ => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+            .let_ => |node| {
+                if (node.type_ann) |type_ann| {
+                    if (findHoverTargetInTypeExpr(fn_decl, type_ann, byte_offset)) |target| return target;
+                }
+                if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target;
+            },
+            .return_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
+            .defer_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
             .if_ => |node| {
-                if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
-                if (findHoverTargetInBlock(module, node.then_block, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
+                if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
                 if (node.else_branch) |branch| switch (branch) {
-                    .block => |else_block| if (findHoverTargetInBlock(module, else_block, byte_offset)) |target| return target,
-                    .if_ => |nested| if (findHoverTargetInIf(module, nested, byte_offset)) |target| return target,
+                    .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
+                    .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
                 };
             },
             .while_ => |node| {
-                if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
-                if (findHoverTargetInBlock(module, node.body, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
+                if (findHoverTargetInBlock(module, fn_decl, node.body, byte_offset)) |target| return target;
             },
-            .assign => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-            .expr => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+            .assign => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
+            .expr => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
         }
     }
     return null;
 }
 
-fn findHoverTargetInIf(module: *const squid.Module, node: *const squid.IfStmt, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInIf(module: *const squid.Module, fn_decl: *const squid.FnDecl, node: *const squid.IfStmt, byte_offset: u32) ?HoverTarget {
     if (!contains(node.span, byte_offset)) return null;
-    if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
-    if (findHoverTargetInBlock(module, node.then_block, byte_offset)) |target| return target;
+    if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
+    if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
     if (node.else_branch) |branch| switch (branch) {
-        .block => |else_block| if (findHoverTargetInBlock(module, else_block, byte_offset)) |target| return target,
-        .if_ => |nested| if (findHoverTargetInIf(module, nested, byte_offset)) |target| return target,
+        .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
+        .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
     };
     return null;
 }
 
-fn findHoverTargetInExpr(module: *const squid.Module, expr: *const squid.Expr, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInExpr(module: *const squid.Module, fn_decl: *const squid.FnDecl, expr: *const squid.Expr, byte_offset: u32) ?HoverTarget {
     if (!contains(exprSpan(expr), byte_offset)) return null;
     switch (expr.*) {
         .binary => |node| {
-            if (findHoverTargetInExpr(module, node.lhs, byte_offset)) |target| return target;
-            if (findHoverTargetInExpr(module, node.rhs, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, fn_decl, node.lhs, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, fn_decl, node.rhs, byte_offset)) |target| return target;
         },
-        .unary => |node| if (findHoverTargetInExpr(module, node.operand, byte_offset)) |target| return target,
+        .unary => |node| if (findHoverTargetInExpr(module, fn_decl, node.operand, byte_offset)) |target| return target,
         .call => |node| {
             if (contains(node.callee.span, byte_offset)) {
-                if (findFnDecl(module, node.callee.name)) |decl| return .{ .fn_name = decl };
+                if (findFnDecl(module, node.callee.name)) |decl| return .{ .fn_call = .{ .decl = decl, .call_expr = expr } };
             }
             for (node.args) |arg| {
-                if (findHoverTargetInExpr(module, arg, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, fn_decl, arg, byte_offset)) |target| return target;
             }
         },
         .variant_ctor => |node| {
@@ -596,13 +619,13 @@ fn findHoverTargetInExpr(module: *const squid.Module, expr: *const squid.Expr, b
                 }
             }
             for (node.args) |arg| {
-                if (findHoverTargetInExpr(module, arg, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, fn_decl, arg, byte_offset)) |target| return target;
             }
         },
         .match_ => |node| {
-            if (findHoverTargetInExpr(module, node.scrutinee, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, fn_decl, node.scrutinee, byte_offset)) |target| return target;
             for (node.arms) |arm| {
-                if (findHoverTargetInArmBody(module, arm.body, byte_offset)) |target| return target;
+                if (findHoverTargetInArmBody(module, fn_decl, arm.body, byte_offset)) |target| return target;
             }
         },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
@@ -610,38 +633,58 @@ fn findHoverTargetInExpr(module: *const squid.Module, expr: *const squid.Expr, b
     return .{ .expr = expr };
 }
 
-fn findHoverTargetInArmBody(module: *const squid.Module, body: squid.ArmBody, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInArmBody(module: *const squid.Module, fn_decl: *const squid.FnDecl, body: squid.ArmBody, byte_offset: u32) ?HoverTarget {
     return switch (body) {
-        .expr => |expr| findHoverTargetInExpr(module, expr, byte_offset),
+        .expr => |expr| findHoverTargetInExpr(module, fn_decl, expr, byte_offset),
         .block => |block| blk: {
             if (!contains(block.span, byte_offset)) break :blk null;
             for (block.stmts) |stmt| {
-                if (findHoverTargetInStmt(module, stmt, byte_offset)) |target| break :blk target;
+                if (findHoverTargetInStmt(module, fn_decl, stmt, byte_offset)) |target| break :blk target;
             }
-            break :blk findHoverTargetInExpr(module, block.value, byte_offset);
+            break :blk findHoverTargetInExpr(module, fn_decl, block.value, byte_offset);
         },
     };
 }
 
-fn findHoverTargetInStmt(module: *const squid.Module, stmt: squid.Stmt, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInStmt(module: *const squid.Module, fn_decl: *const squid.FnDecl, stmt: squid.Stmt, byte_offset: u32) ?HoverTarget {
     switch (stmt) {
-        .let_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-        .return_ => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-        .defer_ => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+        .let_ => |node| {
+            if (node.type_ann) |type_ann| {
+                if (findHoverTargetInTypeExpr(fn_decl, type_ann, byte_offset)) |target| return target;
+            }
+            if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target;
+        },
+        .return_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
+        .defer_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
         .if_ => |node| {
-            if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
-            if (findHoverTargetInBlock(module, node.then_block, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
             if (node.else_branch) |branch| switch (branch) {
-                .block => |else_block| if (findHoverTargetInBlock(module, else_block, byte_offset)) |target| return target,
-                .if_ => |nested| if (findHoverTargetInIf(module, nested, byte_offset)) |target| return target,
+                .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
+                .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
             };
         },
         .while_ => |node| {
-            if (findHoverTargetInExpr(module, node.cond, byte_offset)) |target| return target;
-            if (findHoverTargetInBlock(module, node.body, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, fn_decl, node.body, byte_offset)) |target| return target;
         },
-        .assign => |node| if (findHoverTargetInExpr(module, node.value, byte_offset)) |target| return target,
-        .expr => |node| if (findHoverTargetInExpr(module, node.expr, byte_offset)) |target| return target,
+        .assign => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
+        .expr => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
+    }
+    return null;
+}
+
+fn findHoverTargetInTypeExpr(fn_decl: *const squid.FnDecl, ty: squid.TypeExpr, byte_offset: u32) ?HoverTarget {
+    if (!contains(ty.span, byte_offset)) return null;
+    if (contains(ty.name_span, byte_offset)) {
+        for (fn_decl.type_params, 0..) |param, i| {
+            if (std.mem.eql(u8, param.name, ty.name)) {
+                return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = ty.name_span } };
+            }
+        }
+    }
+    for (ty.args) |arg| {
+        if (findHoverTargetInTypeExpr(fn_decl, arg, byte_offset)) |target| return target;
     }
     return null;
 }
@@ -668,6 +711,18 @@ fn buildHoverValue(
             .value = try fnSignature(arena, decl),
             .span = fnHoverSpan(module, byte_offset, decl),
         },
+        .fn_call => |call| {
+            if (check_result.fn_call_instantiations.get(call.call_expr)) |instantiation| {
+                return .{
+                    .value = try fnSignatureInstantiated(arena, module, call.decl, instantiation.type_args),
+                    .span = call.call_expr.call.callee.span,
+                };
+            }
+            return .{
+                .value = try fnSignature(arena, call.decl),
+                .span = call.call_expr.call.callee.span,
+            };
+        },
         .enum_name => |decl| return .{
             .value = try enumHeader(arena, decl),
             .span = decl.name_span,
@@ -684,6 +739,13 @@ fn buildHoverValue(
                 .value = try variantSignature(arena, ctor.decl, ctor.variant_index),
                 .span = ctor.decl.variants[ctor.variant_index].name_span,
             };
+        },
+        .type_param_use => |use| return .{
+            .value = try std.fmt.allocPrint(arena, "type parameter {s} of fn {s}", .{
+                use.decl.type_params[use.param_index].name,
+                use.decl.name,
+            }),
+            .span = use.span,
         },
     }
 }
@@ -1129,6 +1191,14 @@ fn fnSignature(arena: Allocator, decl: *const squid.FnDecl) ![]const u8 {
     errdefer out.deinit();
     try out.writer.writeAll("fn ");
     try out.writer.writeAll(decl.name);
+    if (decl.type_params.len != 0) {
+        try out.writer.writeByte('<');
+        for (decl.type_params, 0..) |param, i| {
+            if (i != 0) try out.writer.writeAll(", ");
+            try out.writer.writeAll(param.name);
+        }
+        try out.writer.writeByte('>');
+    }
     try out.writer.writeByte('(');
     for (decl.params, 0..) |param, i| {
         if (i != 0) try out.writer.writeAll(", ");
@@ -1151,6 +1221,60 @@ fn fnSignature(arena: Allocator, decl: *const squid.FnDecl) ![]const u8 {
         try writeExprText(&out.writer, contract.expr);
     }
     return out.toOwnedSlice();
+}
+
+fn fnSignatureInstantiated(
+    arena: Allocator,
+    module: *const squid.Module,
+    decl: *const squid.FnDecl,
+    type_args: []const *const squid.Type,
+) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try out.writer.writeAll("fn ");
+    try out.writer.writeAll(decl.name);
+    try out.writer.writeByte('(');
+    for (decl.params, 0..) |param, i| {
+        if (i != 0) try out.writer.writeAll(", ");
+        try out.writer.writeAll(param.name);
+        try out.writer.writeAll(": ");
+        try writeTypeExprSubstituted(&out.writer, module, decl, type_args, param.type_ann);
+    }
+    try out.writer.writeByte(')');
+    for (decl.effects) |effect| {
+        try out.writer.writeAll(" !");
+        try out.writer.writeAll(effect.name);
+    }
+    try out.writer.writeAll(" -> ");
+    try writeTypeExprSubstituted(&out.writer, module, decl, type_args, decl.return_type);
+    return out.toOwnedSlice();
+}
+
+fn writeTypeExprSubstituted(
+    w: *Io.Writer,
+    module: *const squid.Module,
+    decl: *const squid.FnDecl,
+    type_args: []const *const squid.Type,
+    ty: squid.TypeExpr,
+) !void {
+    if (ty.args.len == 0) {
+        for (decl.type_params, 0..) |param, i| {
+            if (std.mem.eql(u8, param.name, ty.name)) {
+                try squid.formatType(type_args[i], module, w);
+                return;
+            }
+        }
+    }
+
+    try w.writeAll(ty.name);
+    if (ty.args.len != 0) {
+        try w.writeByte('(');
+        for (ty.args, 0..) |arg, i| {
+            if (i != 0) try w.writeAll(", ");
+            try writeTypeExprSubstituted(w, module, decl, type_args, arg);
+        }
+        try w.writeByte(')');
+    }
 }
 
 fn enumHeader(arena: Allocator, decl: *const squid.EnumDecl) ![]const u8 {

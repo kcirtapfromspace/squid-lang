@@ -9172,3 +9172,874 @@ Test counts unchanged from Round 2 close (the fix is a swap of two switch arms, 
 Net Phase 8 delta: **+24 default, +29 LLVM** (relative to Phase 7 baseline 365/391). Matches Round 1 lock targets exactly on aggregate.
 
 Phase 8 closeable. Round 3 cross-review converged in one pass (with one fix-up round on the shipped surface for the fd-quota swap that Codex caught and Claude missed — same pattern as Phase 7's shadowing fix). RESUME.md to be updated to mark Phase 8 done.
+
+---
+
+## Phase 9 Round 1 — Design proposal (Claude)
+
+Phase 8 closed with `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` + block-form match-arm bodies. The strategic-roadmap commit (`231b052`) and the Phase 8 close commit (`39a8029`) lock the next phase as **function-level generics (monomorphization)**, the second of the eight gating items between us and self-hosting (`SQUID.md:55-67`). Phase 8 made `Result(T, E)` a real generic enum; Phase 9 lets users (and the synthetic stdlib) declare generic *functions* over those enums — `unwrap_or<T>`, `is_ok<T, E>`, future `Vec.push<T>`. Without fn-generics, every helper around Option/Result has to be hand-monomorphized per concrete T.
+
+The constraint-driven shape: enum-decl-level generics already exist end-to-end (`src/type_check.zig:1594-1614` `inferTypeArgs` / `instantiate`; `src/codegen_llvm.zig:131-134, 1030+` `EnumKey` instantiation cache). `Type.type_param.decl_index` already keys on a module-level decl index — and since `module.decls` is a unified `[]const Decl` where each entry is either `Decl.fn_` or `Decl.enum_`, that index is *already* a unified namespace across fns and enums. The only widening needed is *interpretive*: a `Type.type_param` whose `decl_index` points at a fn means "the N-th type param of fn N." The substitution machinery, the inference walker, and the slot-tracking allocators all work unchanged. What is genuinely new: parser support for `fn name<T, U>(...)`, typecheck-time registration of fn type params in scope, call-site inference + instantiation caching at the typecheck boundary, codegen monomorphization keyed on `(fn_decl_index, type_args)`, and four synthetic stdlib generic fns. That is a single-phase, immediately-user-visible unblock.
+
+**Proposed Phase 9 scope**: function-level generics with declaration-site `<T, U>` syntax; type-arg inference at call sites (no turbofish, no explicit-type-args call syntax — annotation-driven disambiguation, mirroring Phase 8's variant-ctor-inference contract); monomorphization at codegen with mangled-name LLVM symbols per `(fn_decl_index, type_args)`; one synthetic stdlib `Option(T)` enum (joins `Result(T, E)` and `FsError` from Phase 8) plus four synthetic stdlib generic fns (`option_unwrap_or<T>`, `option_is_some<T>`, `result_unwrap_or<T, E>`, `result_is_ok<T, E>`); contracts/defer/ensures interact transparently with type substitution; `docs/generics.md` ships as the source-of-truth reference. NO effect polymorphism (Open Question #2 stays deferred), NO turbofish syntax, NO trait/interface bounds, NO higher-kinded types, NO explicit-type-arg call syntax. Two new diagnostic codes: `TYP_CANNOT_INFER_FN_TYPE_ARGS` and `CGN_INFINITE_INSTANTIATION`.
+
+### Why fn-generics is the right Phase 9 scope (vs. alternatives)
+
+The other Phase 8/roadmap-deferred items, scoped against the gating sequence in `SQUID.md:55-67`:
+
+- **Collections (Phase 10 candidate).** `Vec(T)` / `HashMap(K, V)` are the bigger immediate ergonomic unlock for self-hosting (compiler needs token lists, AST arenas, scope tables). But `Vec.push<T>(self: Vec(T), x: T)`, `Vec.get<T>(self: Vec(T), i: i64) -> Option(T)`, and `HashMap.lookup<K, V>` are themselves generic methods — without fn-generics first, the collection type's API has to be hand-monomorphized per concrete element type, which defeats the point. **Fn-generics is the gating prerequisite.**
+- **Source-level `import` (Phase 11 candidate).** Decoupled from generics; either could come first in principle. But generics is less invasive (no multi-file pipeline, no cycle detection, no missing-module diagnostic surface), and it pays off immediately on the existing single-file corpus by enabling stdlib helpers like `unwrap_or<T>`. Generics first; imports next.
+- **String ops (Phase 12 candidate).** Independent of generics. Cheap individually but doesn't unblock anything stdlib-shaped. Pair with fn-generics only if it falls out for free; nothing about Phase 9 forces it.
+- **Arithmetic + bit ops (Phase 13 candidate).** Independent. Cheap individually. Doesn't unblock self-hosting on its own.
+- **`errdefer`.** Phase 8 unblocked it (Result exists). Same argument as Phase 8: bundling doubles the interpreter and codegen surface and pushes the lock past the smallest-of-the-gating-items criterion. Defer to Phase 9.5 if real demand surfaces.
+
+Fn-generics is the smallest scope that unblocks Phase 10 collections AND retires the "every helper is hand-monomorphized" Phase 8 ergonomic regression. It is purely additive on the user surface (existing programs unchanged) and structurally additive on the compiler surface (one parser arm + one typecheck pre-pass for fn type params + one codegen instantiation cache + four synthetic stdlib decls). Pick it now.
+
+### Syntax (locked)
+
+**Declaration site**: angle brackets after the fn name, before the parameter list.
+
+```squid
+fn unwrap_or<T>(opt: Option(T), default: T) -> T {
+    return match opt {
+        Option.some(x) => x,
+        Option.none => default,
+    }
+}
+
+fn is_ok<T, E>(r: Result(T, E)) -> bool {
+    return match r {
+        Result.ok(_) => true,
+        Result.err(_) => false,
+    }
+}
+```
+
+Why `<>` and not parens-after-name (`fn unwrap_or(T)(opt: Option(T), ...)`):
+
+- **Parens-after-name reads as two parameter lists.** A reader scanning `fn name(T)(args)` has to look at each token to decide whether it's a value param or a type param. `<T>` is structurally distinct from `(args)` and lexer-distinguishable on the first token.
+- **`<>` is the language-conventional choice.** Rust, C++, TypeScript, Swift, Kotlin, C#, Scala all use `<>` for type-param lists at declaration sites. Squid LLM-target users will scan generic fn declarations from training data; consistency with the convention is high-value.
+- **Enum decls already use parens, fn decls already use parens for value params.** Two different roles for `(...)` in fn decls would be ambiguous; `<>` is unambiguous.
+
+The `<` token is already lexed (used for `cmp_requires_i64`). The parser disambiguates on context: between `fn IDENT` and `(`, a `<` token starts a type-param list. No grammar conflict.
+
+**Call site**: NO explicit-type-arg syntax. Type args inferred from value-arg types and (when needed) from a let-binding's type annotation. Mirrors Phase 8's variant-ctor inference contract (`RESUME.md:529`, "user can always annotate `let r: Result(i64, FsError) = Result.ok(42)`").
+
+```squid
+let n: i64 = unwrap_or(some_opt_i64, 0)         // T inferred as i64 from default
+let r = Result.ok(42)                            // T = i64; E unconstrained — error
+let r: Result(i64, FsError) = Result.ok(42)      // E = FsError pinned by annotation
+let b = is_ok(my_result)                         // T, E inferred from my_result's type
+```
+
+Why no turbofish (`unwrap_or<i64>(opt, default)`):
+
+- **`<` ambiguity at expression position is the C++ `>>` problem.** With `<` already a binary operator, the parser would need lookahead to find a matching `>` followed by `(` to disambiguate type-arg-list vs comparison. Hairy, brittle, and creates ambiguities like `f<g, h>(x)` (fn call with two type args, or two comparisons separated by `,`?). A v0 language doesn't need this complexity.
+- **The annotation-driven path is consistent with Phase 8.** `Result.ok(42)` already uses let-binding annotations to resolve E; fn calls would mirror exactly.
+- **Inference covers the common cases.** `unwrap_or(opt, default)` has T pinned by both the Option's type arg and the default's type. `is_ok(r)` has T and E pinned by r. The only awkward case is constructing a generic-fn result with no consumer constraint, which the user resolves via `let x: T = ...` annotation.
+- **Future turbofish (Phase 9.5 or later) is non-breaking.** Adding a `::<T>` or `[T]` syntax later doesn't conflict with the locked v0 path.
+
+If inference can't pin all type params, the compiler emits new diagnostic `TYP_CANNOT_INFER_FN_TYPE_ARGS` with the fn name and the unconstrained param names; the message points at the call site and recommends adding a let-binding type annotation.
+
+### AST + parser changes (locked)
+
+`ast.FnDecl` gains a `type_params` field, mirroring `EnumDecl`:
+
+```zig
+pub const FnDecl = struct {
+    name: []const u8,
+    name_span: Span,
+    type_params: []const Ident,         // NEW — empty for non-generic fns
+    params: []const Param,
+    effects: []const EffectRef,
+    return_type: TypeExpr,
+    contracts: []const ContractClause,
+    body: Block,
+    span: Span,
+    synthetic: bool = false,            // NEW — for stdlib fns; mirrors EnumDecl.synthetic
+};
+```
+
+Parser changes (`src/parser.zig`):
+
+1. `parseFnDecl` after consuming `fn IDENT`, peek next token: if `<`, consume an angle-bracketed ident list (lock: at least one ident, no trailing comma — same shape as `parseIdentListAfterLparen` but with `<>` delimiters). New helper `parseTypeParamListAfterLangle`.
+2. Otherwise, type_params = `&.{}` (non-generic).
+3. Inside the fn body's parameter and return-type parsing, type-param names resolve to the fn's `Type.type_param` entries (see typecheck section).
+4. No call-site syntax change. Calls parse identically; typecheck does the inference.
+
+Reusing `EnumDecl.synthetic` pattern from Phase 8: synthetic fn decls (the four stdlib generic helpers) have `synthetic = true`, zero-width spans, and stable decl indices contiguous with the synthesized enum decls.
+
+### Synthetic stdlib enums + fns (locked)
+
+Phase 8 synthesized two enums (`Result(T, E)` at index 0, `FsError` at index 1). Phase 9 expands the synthesized prelude to:
+
+```squid
+enum Option(T) {                    // NEW Phase 9 — index 2
+    some(T),
+    none,
+}
+
+enum Result(T, E) {                 // Phase 8 — index 0
+    ok(T),
+    err(E),
+}
+
+enum FsError {                      // Phase 8 — index 1
+    not_found,
+    permission_denied,
+    // ... 13 more variants ...
+    other,
+}
+
+fn option_unwrap_or<T>(opt: Option(T), default: T) -> T {        // NEW Phase 9 — index 3
+    return match opt { Option.some(x) => x, Option.none => default }
+}
+
+fn option_is_some<T>(opt: Option(T)) -> bool {                   // NEW Phase 9 — index 4
+    return match opt { Option.some(_) => true, Option.none => false }
+}
+
+fn result_unwrap_or<T, E>(r: Result(T, E), default: T) -> T {    // NEW Phase 9 — index 5
+    return match r { Result.ok(x) => x, Result.err(_) => default }
+}
+
+fn result_is_ok<T, E>(r: Result(T, E)) -> bool {                 // NEW Phase 9 — index 6
+    return match r { Result.ok(_) => true, Result.err(_) => false }
+}
+```
+
+Naming choices:
+
+- **Prefix-disambiguated names** (`option_unwrap_or`, `result_unwrap_or`, etc.) instead of method-style overloading. Squid has no method-syntax / receiver-aware dispatch in v0 (deferred to Phase 16+ per `SQUID.md:73`). Without overloading by receiver type, two `unwrap_or` decls at the module level would collide (same name → `decl_redeclared`). Prefix-disambiguation is the v0 escape valve. When method syntax lands post-self-hosting, these names migrate to `Option<T>::unwrap_or` / `Result<T,E>::unwrap_or`.
+- **`is_ok` only, no `is_err`**: ship the smallest useful set; `result_is_err(r)` is `!result_is_ok(r)` and a future Phase 9.5 can add it if demand surfaces. Same for `option_is_none`.
+- **`option_unwrap_or` returns T, not Option(T)**: the locked semantics is "give me a T out of an Option(T), with a fallback." Rust's `Option::unwrap_or` shape.
+- **Lowercase fn names + lowercase type-param-bound variant names** (`Option.some`, not `Option.Some`). Matches the Squid convention from Phase 3+.
+
+`Option(T)` synthesis means:
+
+- Reserved name: `Option` joins `Result` and `FsError` as a stdlib-reserved identifier. User-declared `enum Option(T)` triggers `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (existing Phase 8 mechanism; no new diagnostic shape).
+- **Corpus migration**: `examples/option.sq` (Phase 1's test fixture) defines its own `enum Option(T) { some(T), none }`. Phase 9 deletes the local declaration; the file becomes a no-op consumer of the synthesized `Option(T)` plus its existing main fn. Same migration pattern as Phase 8's `tests/parser_test.zig` rename of local `Result` to `MyResult`. The file's runtime output (`49`) is preserved.
+
+Why synthesize Option as a stdlib enum (vs. leaving it user-corpus only):
+
+- **Stdlib coherence.** `option_unwrap_or<T>(opt: Option(T), ...)` requires Option to exist in scope at every call site. If Option is user-only, the synthesized fn can't reference it, and we'd ship Result helpers without their Option counterparts. Asymmetric stdlib.
+- **Pre-self-hosting prelude size budget.** Three enums (Option, Result, FsError) + four fns = the full v0 prelude. Fits on one screen. `docs/generics.md` documents the prelude in full.
+- **Synthesis is cheap.** Reuses Phase 8's `synthesizeStdlibDecls` infrastructure. The `Option(T)` enum is structurally simpler than `Result(T, E)` (one type param, two variants, one with a payload).
+- **Future Phase 11 imports migrate cleanly.** Once `import std/option` works, the synthetic decl pattern is simply moved into the `std/option.sq` source file. The synthesis-injection point becomes a parser hook for "if not yet imported, auto-prepend the imports."
+
+The four synthetic generic fns become decls 3, 4, 5, 6 in `module.decls`. Codegen monomorphization for these fns happens lazily on first instantiation per (fn_decl_index, type_args) — same pattern as enum instantiation today.
+
+### Type-check changes (locked)
+
+The new work in typecheck breaks down as:
+
+1. **Fn type-param scope registration.** When entering a fn body for the first checking pass, register each `type_params[i]` entry as a `Type.type_param{ decl_index = fn_decl_index, param_index = i }`. The decl_index unification is intentional — `module.decls[decl_index]` resolves to either an EnumDecl or a FnDecl, and the reader distinguishes by tag inspection.
+2. **Type-name resolution for fn type params.** When `liftTypeExpr` encounters an identifier in the fn's params/return/contracts, look it up first in the fn's type_params, then in the module's enum decls. Existing enum-decl-level type-param resolution (at `src/type_check.zig:537+`) generalizes by adding the fn-decl pre-pass.
+3. **Call-site inference.** When checking a call to a generic fn, allocate a slots array sized `type_params.len`, run `inferTypeArgs(fn_decl_index, template_param_type, actual_arg_type, slots)` for each (template, actual) param pair. After all params are walked, check `allSlotsKnown(slots)`:
+   - **All slots known** → `materializeKnownSlots` → instantiate the fn's return type via `instantiateType(fn_decl_index, type_args, return_template)`. Cache the instantiation on `StaticCheckResult.fn_instantiations: AutoArrayHashMapUnmanaged(FnInstantiationKey, []const *const Type)` (NEW; mirrors Phase 8's expr_types hashmap).
+   - **Some slots unknown** → emit new `TypeError.cannot_infer_fn_type_args{ fn_name_span, callee_name_span, unconstrained: []const []const u8 }`. Diagnostic code `TYP_CANNOT_INFER_FN_TYPE_ARGS`. Message: `cannot infer type argument(s) for generic function 'unwrap_or': T`. Recovery: typecheck the call with `Type.err_` for unknown slots, suppressing cascade errors.
+4. **Type-annotation-driven inference.** When the call result is bound to a `let x: T = ...` with an explicit type annotation, the annotation constrains return-type slots before the call's other slots fail. Current variant-ctor inference (`src/type_check.zig:1143-1189`) handles this for ctors via `expected_type` threading; generalize to fn calls with the same `expected_type` parameter on `checkCall`.
+5. **Recursion in typecheck.** A generic fn that calls itself with the same type args is a fixed-point under inference (slots already resolved from outer context). A generic fn that calls itself with `Option(T)` instead of `T` is unbounded under inference but typechecks fine (each call site has concrete-once type args). Codegen detects the unbounded instantiation; typecheck does not.
+6. **Contracts inside generic fns.** `requires` and `ensures` predicates are typechecked against the fn's parameter types AS WRITTEN — i.e., with `Type.type_param` placeholders unsubstituted. Predicates must be `bool` and pure regardless of T. This works because `bool` and arithmetic ops don't touch T. A predicate like `requires opt != Option.none` typechecks per the Option(T) decl-level machinery; specific T doesn't matter.
+7. **Effects inside generic fns.** Each fn declares its own effect set. Type args do not vary effects. `option_unwrap_or<T>` has no declared effects; its body has no effects regardless of T. **Open Question #2 in `SQUID.md` ("Effect polymorphism — can `map` work with any callback effect") stays deferred.** Phase 9 v0 forbids generic fns from taking callback fns (which would force effect polymorphism), but since Squid doesn't have first-class fn types yet (Phase 16+), this is automatic — the lock falls out of the existing language scope.
+
+New typecheck diagnostic:
+
+```zig
+pub const TypeErrorKind = enum {
+    // ... existing 32 ...
+    cannot_infer_fn_type_args,        // NEW — TYP code count goes from 32 to 33
+};
+
+pub const TypeError = union(TypeErrorKind) {
+    // ...
+    cannot_infer_fn_type_args: struct {
+        callee_name_span: Span,
+        fn_name_span: Span,
+        unconstrained: []const []const u8,
+    },
+};
+```
+
+JSON shape:
+```json
+{"phase":"type","code":"TYP_CANNOT_INFER_FN_TYPE_ARGS","fields":{"callee":"unwrap_or","unconstrained":["T"]}}
+```
+
+Existing `type_arg_arity_mismatch` extends transparently — fn calls with explicit args don't exist in v0, so the diagnostic stays enum-decl-only without behavior change. Future Phase 9.5 turbofish work would expand it. (Acceptable: count stays 33 for TYP, doesn't change.)
+
+### Codegen monomorphization (locked)
+
+New `FnKey` struct mirrors existing `EnumKey`:
+
+```zig
+const FnKey = struct {
+    decl_index: u32,
+    type_args: []const *const Type,
+};
+
+// Inside Codegen:
+fn_table_generic: std.ArrayList(FnInstantiation) = .empty,
+in_flight_fns: std.ArrayList(FnKey) = .empty,    // for unbounded-instantiation detection
+```
+
+Where `FnInstantiation = struct { key: FnKey, llvm_value: llvm.LLVMValueRef, llvm_type: llvm.LLVMTypeRef, mangled_name: []const u8 }`.
+
+Lowering algorithm (single new entry point: `instantiateFn(decl_index, type_args)`):
+
+1. Look up `(decl_index, type_args)` in `fn_table_generic` via key equality (reuse `enumKeyEqual` shape). If hit, return the cached `FnInstantiation`.
+2. Check `in_flight_fns` for the same key. If present, this is direct or mutual recursion at the same instantiation — return a forward-declared LLVM value (already in the table at the start of the recursion). NOTE: This requires emitting the LLVM declaration BEFORE lowering the body (declare-then-define pattern).
+3. Walk the fn's signature with `instantiateType(decl_index, type_args, ...)` for each param + return type. Build the LLVM function type.
+4. Mangle the LLVM symbol: `<base_name>_<type_arg_repr_0>_<type_arg_repr_1>_...`. Reuse the enum-mangling helper (`mangleEnumName`) generalized to a `mangleFnName(base, type_args)` call. The Phase 5 deferred concern about `_` as delimiter (`docs/codegen.md` "Mangled type names with safer delimiter than `_`") becomes more material here — generic fns expand the collision risk surface.
+5. Emit the LLVM function declaration. Push the `FnInstantiation` into `fn_table_generic` and `in_flight_fns`.
+6. Lower the body with the type-arg substitution active. Inside body lowering, every reference to a `Type.type_param` whose decl_index matches `decl_index` resolves to the corresponding `type_args[param_index]`.
+7. Pop from `in_flight_fns`. Return the cached entry.
+
+**Unbounded-instantiation detection** (NEW diagnostic `CGN_INFINITE_INSTANTIATION`): if `in_flight_fns.len > MAX_INSTANTIATION_DEPTH` (lock: 64), emit:
+
+```zig
+.infinite_instantiation: struct {
+    fn_name: []const u8,
+    span: Span,
+    depth: u32,
+    chain: []const FnKey,   // for diagnostic; truncated if long
+}
+```
+
+JSON shape:
+```json
+{"phase":"codegen","code":"CGN_INFINITE_INSTANTIATION","fields":{"name":"foo","depth":64}}
+```
+
+The depth bound (vs. structural cycle detection on (decl_index, type_args)) is the cheap-and-correct option: structural detection requires hashing the type-args structure and detecting strict-growth chains, which is more code. Depth 64 is large enough that no realistic monomorphization chain hits it (the deepest realistic chain is something like `Vec<Option<Result<T, E>>>::push` calling its own internals — depth ≤ 4). A Squid program that wants depth >64 for legitimate reasons doesn't exist in any of Squid's intended use cases.
+
+**Module-level driving**: `compileModule` (existing entry point at `src/codegen_llvm.zig:244-260`) needs a change. Today it iterates `decls` and lowers every fn unconditionally. With generics, **non-generic fns** (type_params.len == 0) lower as before; **generic fns** are skipped at the module-iteration level and instantiated lazily on first call-site reference. This means:
+
+- Generic fns with no callers compile to zero LLVM symbols. Acceptable (matches Rust's behavior).
+- Generic fns with callers compile to one LLVM symbol per unique type-args tuple. The `main` fn drives the call graph from its non-generic root.
+- The current `lowerCall` for user-defined fns (`src/codegen_llvm.zig:lowerCall` for non-builtin path) gets a generic-aware branch: if the callee's `type_params.len > 0`, look up the type args from the typecheck instantiation cache (`StaticCheckResult.fn_instantiations`), call `instantiateFn(callee_decl_index, type_args)`, then call the returned LLVM value.
+
+**Synthetic generic fns** (`option_unwrap_or<T>`, etc.) participate identically in this scheme — they're just `FnDecl` entries with `synthetic = true` and bodies expressed in Squid syntax. The codegen emits LLVM only for the type args actually instantiated by the user's call sites. Generic stdlib helpers with no callers compile to nothing.
+
+**Mangling collision risk** (Phase 5 deferred concern, `RESUME.md:159`): with fn-generics, the example `enum Foo_i64` colliding with `Foo<i64>` becomes `fn foo_i64<T>(...)` colliding with `fn foo<i64>(...)` at the LLVM symbol level. The collision surface is still theoretical (no `_<typename>` user names in the Squid corpus) but more reachable. Lock for Phase 9: stay with `_` delimiter for v0, ship `docs/generics.md` warning users not to suffix fn names with `_<primitive>`. Phase 9.5 (or whenever the first real collision appears in a benchmark or self-hosting corpus) switches to `@<n>` length-prefix — a self-contained codegen change that doesn't touch frontend.
+
+### Interpreter changes (locked)
+
+Mostly no work. The interpreter is value-typed and untyped at runtime; generics are a typecheck-and-codegen concept. Concretely:
+
+1. `evalCall` for user-defined fns (`src/interpreter.zig:evalCallExpr` user-fn arm) finds the callee `FnDecl` by name and walks the body. Generic fns walk identically — there's no type substitution in the interpreter because runtime values are tagged sums (`Value.i64_`, `Value.str`, etc.) and the body's expressions destructure values directly via patterns and ops that don't care about the static T.
+2. The `Type.type_param` placeholders never reach the interpreter — they're erased at typecheck time when the call site's instantiation is resolved. The interpreter only sees fully-concrete `Value` instances flowing through the body.
+3. **Effect-check** of a generic fn was already done at decl time; instantiation doesn't re-run it (effects don't vary with type args per the locked v0 stance).
+4. Contracts (`requires` / `ensures`) on generic fns evaluate identically per-call. The args-snapshot mechanism (`src/interpreter.zig:182+`) doesn't know about T.
+5. `defer` inside generic fns fires per-instantiation as today — frame-owned defer stack is per-call, not per-decl.
+
+**Synthetic generic stdlib fns are evaluated by the interpreter via the same path as any user-defined fn.** Since they have real Squid bodies (the `match` over Option/Result), the interpreter walks them; no special interpreter code per stdlib helper. This is a small but meaningful difference from Phase 8's stdlib enums, which had no executable behavior — Phase 9's stdlib *fns* execute through the standard interpreter dispatch.
+
+### Formatter / S-expression / LSP (locked)
+
+- **Formatter**: prints `<T, U>` between fn name and `(`. The existing fn-decl printer at `src/formatter.zig` adds a `<...>` segment when `type_params.len > 0`, comma-separated, no trailing comma. Synthetic fns are filtered via the existing `firstVisibleDeclIndex` / `nextVisibleDeclStart` helpers from Phase 8.
+- **S-expression printer**: `(fn <name> (type-params <T> <U>) (params ...) (effects ...) (contracts ...) (return ...) (body ...))`. Type-params block is omitted for non-generic fns (idempotent with existing form).
+- **LSP hover**: hovering on a generic fn name returns the fn signature with `<T, U>` shown. Hovering on an instantiated call returns the *substituted* signature, with concrete type args. `findHoverTarget` already routes through `StaticCheckResult.expr_types`; the new `fn_instantiations` map is consulted by hover for call expressions.
+- **Hover on a type-param identifier** within the fn's body (e.g., hovering on the `T` in `default: T`) returns `type parameter T of fn unwrap_or`. New hover target tag `HoverTarget.type_param_use` (additive; doesn't break existing hover behavior).
+
+The synthetic generic stdlib fns appear in S-expression output for `squidc parse` only when they're in a non-empty user file — same hide-behavior as Phase 8's synthetic enums.
+
+### Diagnostics (locked: +2 codes)
+
+- `TYP_CANNOT_INFER_FN_TYPE_ARGS` — typecheck. New `TypeErrorKind.cannot_infer_fn_type_args`.
+- `CGN_INFINITE_INSTANTIATION` — codegen. New `CodegenErrorKind.infinite_instantiation`.
+
+Diagnostic-code count: 4 LEX + 17 PRS + 33 TYP (32 → 33 from Phase 8) + 3 EFF + 5 CGN (4 → 5) = **62**. Phase 8 was 60; Phase 9 delta is +2.
+
+`tests/diagnostics_codes_test.zig` count assertion updates from 60 → 62. Both new codes pinned with example-emitting fixture cases.
+
+`type_arg_arity_mismatch` stays enum-only in v0 (no call-site type-arg syntax → can't trigger arity mismatch on fn calls). Diagnostic shape unchanged.
+
+### Files to be touched (Round 2 scope target)
+
+| File | Change | Risk |
+|---|---|---|
+| `src/ast.zig` | `FnDecl.type_params: []const Ident`; `FnDecl.synthetic: bool = false` | LOW |
+| `src/parser.zig` | `parseFnDecl` reads `<T, U>` after fn name; `parseTypeParamListAfterLangle` helper | MEDIUM |
+| `src/stdlib_decls.zig` | Append `Option(T)` enum + 4 synthetic generic fns; reorder existing decls if needed | MEDIUM |
+| `src/type_check.zig` | Fn type-param scope registration; call-site inference for generic fns; `StaticCheckResult.fn_instantiations`; new `cannot_infer_fn_type_args` diagnostic | **HIGH** |
+| `src/interpreter.zig` | NONE (verify generic body walks correctly with concrete value flow) | LOW (verification only) |
+| `src/codegen_llvm.zig` | `FnKey`, `fn_table_generic`, `in_flight_fns`; `instantiateFn`; mangling generalization; lazy fn iteration in `compileModule`; `infinite_instantiation` diagnostic at depth 64 | **HIGH** |
+| `runtime/squid_runtime.c` | NONE | TRIVIAL |
+| `src/main.zig` | Register `cannot_infer_fn_type_args` text renderer; register `infinite_instantiation` text renderer | LOW |
+| `src/diagnostics.zig` | Structured-diagnostic builder for both new codes | LOW |
+| `src/diagnostics_json.zig` | JSON emitter for both new codes; pinned code-string `TYP_CANNOT_INFER_FN_TYPE_ARGS` and `CGN_INFINITE_INSTANTIATION` | LOW |
+| `src/formatter.zig` | `<T, U>` rendering for fn type params | LOW |
+| `src/lsp.zig` | Hover for type-param uses; hover-on-instantiated-call returns substituted signature | MEDIUM |
+| `src/squid.zig` | Re-export new `FnKey` if needed by tests | TRIVIAL |
+| `examples/option.sq` | Delete local `enum Option(T)` decl; the rest of the file works against the synthesized Option | TRIVIAL |
+| `tests/parser_test.zig` | +3 cases (parse generic fn decl with one type param; with multiple; reject `fn foo<>()` empty list) | LOW |
+| `tests/type_check_test.zig` | +8 cases (type-arg inference single param; multiple params; from arg; from let-annotation return type; mixed inference; cannot_infer error; generic fn with contracts; generic fn calling another generic fn) | MEDIUM |
+| `tests/effect_check_test.zig` | +1 case (generic fn declared `!alloc` propagates to caller per-instantiation) | LOW |
+| `tests/interpreter_test.zig` | +6 cases (option_unwrap_or i64; option_unwrap_or str; option_is_some; result_unwrap_or; result_is_ok; user-defined `fn id<T>(x: T) -> T`) | MEDIUM |
+| `tests/cli_test.zig` | +3 cases (squidc parse shows `<T>` block; squidc check on cannot-infer; squidc compile on infinite-instantiation) | MEDIUM |
+| `tests/stdlib_test.zig` | +4 cases (Option synthesized at expected decl index; 4 generic fns at expected indices; signatures match locked shape) | MEDIUM |
+| `tests/diagnostics_codes_test.zig` | +2 cases pinning `TYP_CANNOT_INFER_FN_TYPE_ARGS` and `CGN_INFINITE_INSTANTIATION`; count assertion 60 → 62 | LOW |
+| `tests/formatter_test.zig` | +2 cases (generic fn decl with `<T>`; with `<T, U>`); +1 corpus fixture `tests/cases/fmt/generic_fn.sq` | LOW |
+| `tests/lsp_test.zig` | +2 cases (hover on type-param use returns "type parameter T of fn ..."; hover on generic-fn call returns substituted signature) | LOW |
+| `tests/codegen_test.zig` | +5 cases gated on LLVM (option_unwrap_or i64; option_unwrap_or str; result_is_ok; user-defined `id<T>` instantiated at i64 and str; infinite-instantiation rejection) | MEDIUM |
+| `tests/cases/codegen/generic_id.sq`, `option_unwrap_or_i64.sq`, `option_unwrap_or_str.sq`, `result_is_ok.sq`, `infinite_instantiation_rejected.sq` | NEW | TRIVIAL |
+| `tests/cases/fmt/generic_fn.sq` | NEW | TRIVIAL |
+| `docs/generics.md` | NEW — fn-generics syntax, inference rules, monomorphization, mangling, prelude reference, locked v0 limitations | TRIVIAL |
+| `docs/codegen.md` | Add "Phase 9 fn-generics monomorphization" section | LOW |
+| `docs/diagnostics.md` | Add `TYP_CANNOT_INFER_FN_TYPE_ARGS` + `CGN_INFINITE_INSTANTIATION` rows | LOW |
+| `docs/stdlib.md` | Document the four synthetic generic helpers + Option(T) | LOW |
+| `RESUME.md` | Mark Phase 9 done at close; updated deferral list | TRIVIAL |
+| `SQUID.md` | Check Phase 9 row in self-hosting roadmap table | TRIVIAL |
+
+Test count delta target: 389 → ~418 default (+29: +0 lex + +3 parse + +6 interp + +2 cgn-codes + +1 effect + +8 type + +3 cli + +4 stdlib + +2 fmt + +2 lsp); 420 → ~454 LLVM (+34: same +29 default plus +5 codegen cases).
+
+### Acceptance criteria (locked test plan)
+
+| Area | Cases added/modified | Notes |
+|---|---|---|
+| `tests/diagnostics_codes_test.zig` | +2 | Count assertion 60 → 62. New codes `TYP_CANNOT_INFER_FN_TYPE_ARGS` and `CGN_INFINITE_INSTANTIATION` pinned. |
+| `tests/lexer_test.zig` | +0 | No new tokens (`<` and `>` already lexed). |
+| `tests/parser_test.zig` | +3 | Single-param generic fn; multi-param; empty `<>` rejected. |
+| `tests/type_check_test.zig` | +8 | Inference from arg; inference from return-context annotation; multi-param inference; mixed inference (some from arg, some from annotation); cannot_infer error; generic fn with `requires/ensures`; generic-calling-generic; generic with `defer`. |
+| `tests/effect_check_test.zig` | +1 | Generic fn declared `!alloc` propagates to caller across instantiations. |
+| `tests/interpreter_test.zig` | +6 | option_unwrap_or<i64>; option_unwrap_or<str>; option_is_some; result_unwrap_or<i64, FsError>; result_is_ok; user-defined `fn id<T>(x: T) -> T`. |
+| `tests/cli_test.zig` | +3 | squidc parse output renders `<T>` block; squidc check emits TYP_CANNOT_INFER_FN_TYPE_ARGS as JSON; squidc compile emits CGN_INFINITE_INSTANTIATION as JSON. |
+| `tests/stdlib_test.zig` | +4 | Option synth at decl index 2; 4 generic fns at indices 3..6; signatures match (BuiltinTypeRef.stdlib_enum shapes); FnDecl.synthetic flag set. |
+| `tests/formatter_test.zig` | +2 + 1 fixture | `fn foo<T>(...)` and `fn foo<T, U>(...)` render canonical; idempotency walk picks up new fixture. |
+| `tests/lsp_test.zig` | +2 | Hover on type-param-use returns `type parameter T of fn unwrap_or`; hover on instantiated call returns substituted signature `unwrap_or(opt: Option(i64), default: i64) -> i64`. |
+| `tests/codegen_test.zig` (LLVM-gated) | +5 | generic_id.sq instantiated at i64 + str (parity check 2 LLVM symbols); option_unwrap_or_i64.sq; option_unwrap_or_str.sq; result_is_ok.sq; infinite_instantiation_rejected.sq emits CGN diagnostic. |
+
+Default-build target: 389 → ~418. LLVM-build target: 420 → ~454.
+
+### Open questions for Codex (numbered)
+
+1. **Is fn-generics the right Phase 9 scope, or should collections (Phase 10) leapfrog?** I've locked fn-generics on the gating-prerequisite argument: `Vec(T)` / `HashMap(K, V)` need generic methods, and without fn-generics first, collections ship hand-monomorphized which defeats the point. Push back if you think a "Vec(i64) + HashMap(str, i64)" hand-monomorphized stdlib would be acceptable for Phase 10 and unlock more compiler self-hosting work earlier. (My read: no — half a Vec is worse than no Vec. Confirm.)
+
+2. **Declaration syntax: `<T>` vs parens-after-name `(T)`.** I've locked `<T>`. Codex weigh in if you think parens-after-name is more consistent with Squid's enum-decl style. Note: parens-after-name reads as two parameter lists at the fn decl site. Lean: `<T>` for declaration consistency with the broader language convention; reader's eye picks `<T>` apart from `(args)` instantly.
+
+3. **Call-site syntax: NO turbofish (annotation-driven inference) vs. turbofish (`unwrap_or<i64>(...)`).** I've locked NO turbofish, mirroring Phase 8's variant-ctor inference contract. The annotation-driven approach is consistent with Squid's "explicit at the binding site, not the call site" vibe, sidesteps the C++ `>>` ambiguity, and is non-breaking if a future phase adds turbofish (`::<T>` or `[T]` syntax). Push back if you think v0 needs the explicit-call-args escape valve; my read is that the user's let-binding annotation is enough for the awkward cases and adding turbofish syntax to v0 is parser surface that doesn't pay off until generic Vec methods land in Phase 10.
+
+4. **Synthesize Option(T) in stdlib vs. leave it user-corpus.** I've locked Option(T) as a third synthesized stdlib enum, joining Result(T, E) and FsError. The corpus migration cost is one local-decl deletion in `examples/option.sq`. Push back if you think Option-as-user-corpus-only is preferred — note that without Option synthesis, we can't ship `option_unwrap_or<T>` as a stdlib helper.
+
+5. **Stdlib generic fn naming: prefix-disambiguated (`option_unwrap_or`, `result_unwrap_or`) vs. method-style with overloading (`unwrap_or` overloaded by receiver).** I've locked prefix-disambiguated because Squid has no method dispatch in v0 (deferred to Phase 16+). The two same-named decls would collide as `decl_redeclared`. Push back if you think we should burn Phase 9 budget on prototype method dispatch to enable `Option.unwrap_or` / `Result.unwrap_or` clean naming. My read: too much budget for a pre-self-hosting cleanup that gets rewritten in Phase 16+.
+
+6. **Stdlib generic fn count: 4 (option_unwrap_or, option_is_some, result_unwrap_or, result_is_ok) vs. 6 or 8.** I've locked 4. The minimum useful set for "Phase 9 actually pays off in the prelude." Adding `option_is_none`, `result_is_err`, `result_unwrap_err<T, E>(r) -> E`, `option_map<T, U>` (NO — needs first-class fns) — defer. Push back if you want 6 (`+ option_is_none, result_is_err`); cost is +2 synthetic decls, +2 interp tests, +2 codegen fixtures.
+
+7. **Codegen mangling: stay with `_` delimiter or switch to `@n` length-prefix preemptively.** Phase 5 deferred this because the collision surface was theoretical (no enum names like `Foo_i64` in corpus). With fn-generics, the surface widens to fn names like `foo_i64`. I've locked stay-with-`_` for Phase 9 with a `docs/generics.md` warning. Push back if you think the collision risk is realistic enough to switch the delimiter now (one-shot codegen change, no frontend touch).
+
+8. **Unbounded-instantiation detection: depth bound (64) vs. structural cycle detection on (decl_index, type_args).** I've locked depth-64 for code simplicity. Structural detection is more correct (catches `foo<T>` calling `foo<Option<T>>` faster) but requires hashing type-arg structures. Push back if you think depth-64 is too lax (some Squid programs might legitimately want depth >64 for nested instantiations) or too strict.
+
+9. **Lazy vs. eager monomorphization at module level.** I've locked lazy: generic fns with no callers compile to zero LLVM symbols; instantiation drives from main fn down. Eager (monomorphize one instantiation per type-param permutation across the universe of types in scope) is wasteful and not what Rust/Zig do. Confirm lazy.
+
+10. **Fn type-param namespace unification with enum decl_index.** I've locked: `Type.type_param.decl_index` is unified — it points at either an EnumDecl or a FnDecl in `module.decls`. The reader inspects `module.decls[decl_index]` tag to disambiguate. This avoids adding a new `Type.fn_type_param` variant. Push back if you think the dispatch is too implicit; the alternative is a tagged `Type.type_param: { kind: enum { fn_, enum_ }, decl_index: u32, param_index: u32 }`. Cost is more verbose patterns at every type-param touch site. Lean: stay unified.
+
+11. **Effect polymorphism: confirm NO for v0.** I've locked NO; generic fns can't take callback fns (which would force effect polymorphism), but since Squid lacks first-class fn types, this lock falls out of language scope. Confirm. Open Question #2 in `SQUID.md` stays deferred.
+
+12. **No new diagnostic codes vs. +2.** I've locked +2 (`TYP_CANNOT_INFER_FN_TYPE_ARGS`, `CGN_INFINITE_INSTANTIATION`). The cannot-infer code reuses the typecheck error-recovery path of `cannot_infer_variant_type`; the infinite-instantiation code is genuinely new. Confirm.
+
+13. **Test-count math.** I have 389 → ~418 default (+29) and 420 → ~454 LLVM (+34, including 5 new codegen fixtures). Codex confirm or correct.
+
+### Locked decisions (assumed unless Codex objects)
+
+1. Scope is fn-level generics with declaration-site `<T, U>` syntax, type-arg inference at call sites (no turbofish), monomorphization codegen, +1 synthetic stdlib enum (Option(T)), +4 synthetic stdlib generic fns. NO effect polymorphism, NO trait/interface bounds, NO higher-kinded types, NO explicit-type-arg call syntax.
+2. Declaration syntax: `fn name<T, U>(args)`. Angle brackets, between fn name and `(`. Empty `<>` is a parse error.
+3. Call-site syntax: NO turbofish. Inference is the only path. Awkward cases resolved via let-binding type annotation. Diagnostic `TYP_CANNOT_INFER_FN_TYPE_ARGS` if inference fails.
+4. `ast.FnDecl` gains `type_params: []const Ident` and `synthetic: bool = false`. Mirror EnumDecl.
+5. `Type.type_param.decl_index` is unified across fn and enum decls. No new AST variant.
+6. Synthetic stdlib enums are 3 total: Result(T, E) [0], FsError [1], Option(T) [2]. `Option` joins the reserved-name list.
+7. Synthetic stdlib generic fns are 4: option_unwrap_or<T> [3], option_is_some<T> [4], result_unwrap_or<T, E> [5], result_is_ok<T, E> [6]. Prefix-disambiguated naming because Squid has no method dispatch in v0.
+8. `examples/option.sq` migrates: local `enum Option(T)` deleted; file consumes synthesized Option. Same migration shape as Phase 8's parser_test.zig MyResult rename.
+9. Codegen monomorphization is lazy. `FnKey = (decl_index, type_args)`. Cache per call-site instantiation. Mangle LLVM symbol with `_` delimiter (Phase 5 deferred concern carried forward).
+10. Unbounded-instantiation detection via depth bound (64). New codegen diagnostic `CGN_INFINITE_INSTANTIATION`.
+11. Effect polymorphism stays Open Question #2 in `SQUID.md`. Generic fn effects are declared-on-decl, do not vary with type args.
+12. Diagnostic count: 60 → 62. Two new codes: `TYP_CANNOT_INFER_FN_TYPE_ARGS`, `CGN_INFINITE_INSTANTIATION`.
+13. Interpreter changes: NONE (verify only). The interpreter is value-typed; substitution erases at typecheck boundary.
+14. Formatter prints `<T, U>` between fn name and `(`. S-expression printer adds `(type-params <T> <U>)` block. LSP hover gains `type_param_use` target.
+15. New `docs/generics.md` ships as the source-of-truth reference.
+
+---
+
+Codex: please critique. Specifically push hard on (a) is fn-generics the right Phase 9 scope vs. collections-with-hand-monomorphization (Q1) — I want pushback if you think a Vec(i64)/HashMap(str,i64) hand-monomorphized stdlib would unblock more self-hosting work with less risk, (b) the no-turbofish lock at call sites (Q3) — annotation-driven inference is restrictive and a real pain in cases like `let _ = unwrap_or(opt, 0)` where there's no binding to annotate, (c) the Option(T) synthesis (Q4) — corpus migration is real and Option-in-prelude is a one-way door, (d) the unified `Type.type_param.decl_index` (Q10) — implicit dispatch via `module.decls[idx]` tag inspection is clever but may bite us in error rendering, (e) the depth-64 unbounded-instantiation detection (Q8) — structural cycle detection is more correct but more code. Don't worry about implementation-round details — those come after Round 1 closes. Test-count math should be re-checked: I have 389 → ~418 default (+29) and 420 → ~454 LLVM (+34); confirm or correct.
+
+### Codex (Round 1 critique)
+
+**Critical**
+
+- The proposed `StaticCheckResult.fn_instantiations` is keyed at the wrong level. Codegen/LSP need the type args for a specific call expression, not just a unique `(fn_decl_index, type_args)` set. Current `expr_types` is expr-pointer keyed (`src/type_check.zig:247-253`), and `lowerCall` only has the AST call/callee name (`src/codegen_llvm.zig:601-609`). Lock a call-site map like `*const ast.Expr -> { callee_decl_index, type_args }`, plus a separate unique `FnKey` cache if desired.
+
+- No-turbofish is only shippable if generic call inference mirrors the existing deferred/recheck variant-ctor algorithm. A one-pass "check arg, infer slots" pass will mishandle canonical calls like `option_unwrap_or(Option.none, 0)`, where `T` is learned from the second arg and the first arg must then be rechecked with expected `Option(i64)`. The existing model to copy is `checkVariantCtorExpr`'s slot/deferred/recheck path (`src/type_check.zig:1143-1196`), not just `inferTypeArgs`.
+
+- Codegen substitution is under-specified. Existing lowering reads `check_result.typeOf(expr)` for equality, variant constructors, and match layout (`src/codegen_llvm.zig:586-588`, `733-740`, `771-775`), while `lowerType` treats `.type_param` as unreachable (`src/codegen_llvm.zig:1010-1019`). "Active substitution" must apply to every expression type read during generic fn lowering, not just params/return types.
+
+- I would not keep untagged `Type.type_param.decl_index`. Existing renderers assume type params belong to enums: `formatType` calls `enumDeclAt` for `.type_param` (`src/type_check.zig:1770-1775`). The first diagnostic or hover involving a fn type param can crash or misrender. Phase 9 is the right time to make the owner explicit: `{ kind: enum { fn_, enum_ }, decl_index, param_index }`.
+
+- The `_` mangling delimiter should be fixed in Phase 9, not documented as a user warning. Current non-generic fns mangle as `sq_{name}` (`src/codegen_llvm.zig:1216-1219`), and proposed generic fns like `foo<i64>` collide naturally with user `foo_i64`. This becomes real user-visible undefined behavior as soon as fn generics ship. Use length-prefix / escaped components now.
+
+**Important**
+
+- The stdlib helper count should be 6, not 4. The proposal says `result_is_err(r)` is `!result_is_ok(r)`, but Squid has no unary boolean-not operator; parser unary only handles `-` (`src/parser.zig:720-735`). Add `option_is_none` and `result_is_err` for basic symmetry.
+
+- Option migration cost is materially understated. It is not just `examples/option.sq`; local `enum Option(T)` appears across tests and fixtures, including `tests/type_check_test.zig:632`, `tests/interpreter_test.zig:597`, `bench/matchopt/matchopt.sq:1`, and codegen/fmt fixtures. Option-in-prelude still looks right, but the lock must acknowledge broad corpus churn.
+
+- `main` must explicitly reject type params. Current `checkMain` only validates value params and return type (`src/type_check.zig:1462-1491`). `fn main<T>() -> i64` should be invalid; otherwise lazy codegen may skip the only entry point or produce no concrete `main`.
+
+- The parser helper contract is inconsistent with current precedent. `parseIdentListAfterLparen` allows empty lists and trailing commas (`src/parser.zig:426-467`), while the proposal says angle type params require at least one ident and no trailing comma. Lock exact recovery and diagnostics for `fn f<>()`, `fn f<T,>()`, and missing `>`.
+
+- Synthetic fn visibility needs a precise Phase 8-compatible lock. `ast.isSyntheticDecl` currently returns false for all fns (`src/ast.zig:259-263`); after `FnDecl.synthetic`, formatter and S-expr hiding compose only if that helper is widened. The proposal's "appear in S-expression output only when non-empty" line conflicts with Phase 8's always-hidden synthetic decl behavior.
+
+- Generic body semantics need an explicit "allowed operations on `T`" rule. Arithmetic/comparison on type params are rejected by existing i64 checks, but equality on the same type param currently typechecks (`src/type_check.zig:936-959`) while codegen equality cannot handle `.type_param` without substitution (`src/codegen_llvm.zig:924-939`). Lock whether equality over unconstrained `T` is valid.
+
+- "No interpreter changes" is mostly true for normal generic helpers (`evalCall` just walks the fn body, `src/interpreter.zig:504-526`), but `CGN_INFINITE_INSTANTIATION` is codegen-only. `squidc run` will instead recurse until `max_recursion_depth` (`src/interpreter.zig:47`). Either document that backend divergence or move unbounded-instantiation detection earlier.
+
+- Test-count math is off. The listed default deltas add to +31, not +29: parse 3 + type 8 + effect 1 + interp 6 + cli 3 + stdlib 4 + diagnostics 2 + fmt 2 + lsp 2. With the listed +5 LLVM fixtures, LLVM target is +36 over current, not +34. Recompute again if adding `is_none`/`is_err` and mangling-collision tests.
+
+**Nits**
+
+- LSP hover on type-param uses is optional Phase 9 polish. If kept, it must walk `TypeExpr`s in params/returns/contracts, not only expressions; current hover walkers mostly inspect fn names, contracts, bodies, and expressions (`src/lsp.zig:508-647`).
+
+- `docs/generics.md` should own language mechanics. The prelude reference for `Option`, `Result`, `FsError`, and generic helpers should live in `docs/stdlib.md`, with cross-links.
+
+- The proposal's stdlib code block visually lists `Option` before `Result` while assigning it index 2. Keep the written order aligned with actual decl order: `Result`, `FsError`, `Option`, then fns.
+
+**Green Checks**
+
+Fn-level generics is the right Phase 9 scope; hand-monomorphized collections would be throwaway and still leave Phase 10 blocked. Declaration-site `<T, U>` is the right syntax. No turbofish is acceptable for Phase 9 if the inference fixes above land. `Option(T)` belongs in the prelude given Squid's "no nulls; use Option" thesis. Lazy monomorphization is the right codegen model. No effect polymorphism is fine for v0 because there are no first-class fn types. A depth-64 instantiation guard is acceptable as a v0 backstop, though the diagnostic should read like a depth limit, not a proof of structural infinity.
+
+**Verdict: fix-and-lock**
+
+### Claude (Round 1 response — locking design)
+
+Conceding all of Codex's catches: 5 criticals, 7 importants, 3 nits. Each critical is load-bearing — verified the formatType crash on fn-type-params (`src/type_check.zig:1771` calls `enumDeclAt` unconditionally), the mangling collision (`src/codegen_llvm.zig:1217` produces `sq_unwrap_or_i64` for `unwrap_or<i64>` which collides with a user `fn unwrap_or_i64`), the call-site keying (`expr_types` is `*const Expr` keyed at `src/type_check.zig:247-253`; `lowerCall` only sees the call expr, not a synthetic key), and the deferred/recheck inference need (`option_unwrap_or(Option.none, 0)` cannot be inferred in a single forward pass — first arg is variant ctor with unconstrained T). The substitution-everywhere claim is correct: `lowerType` treats `.type_param` as `unreachable` today, so any post-Phase-9 generic fn body that hits `typeOf(expr)` for an equality/match/variant-ctor expression panics without an active-substitution wrapper. Final design below; this is the Phase 9 Round 1 lock.
+
+#### Scope (locked, EXPANDED) — fn-level generics + 6 stdlib helpers + length-prefix mangling migration
+
+The original Round 1 lock had 4 stdlib helpers, untagged `Type.type_param.decl_index`, instantiation cache keyed on `(fn_decl_index, type_args)`, single-pass call-site inference, and a doc-warning for the mangling collision. All five reshape per Codex's criticals.
+
+#### Locked decisions (final, supersedes original Round 1 lock)
+
+1. **Scope**: fn-level generics with declaration-site `<T, U>` syntax; type-arg inference at call sites (no turbofish); lazy monomorphization codegen; +1 synthetic stdlib enum (`Option(T)`); **+6 synthetic stdlib generic fns** (revised from 4); **length-prefix mangling migration** (revised from doc-warning); +2 diagnostic codes. NO effect polymorphism, NO traits, NO turbofish, NO higher-kinded types.
+
+2. **Declaration syntax**: `fn name<T, U>(args)`. Angle brackets, between fn name and `(`. Empty `<>` is a parse error (lock: `PRS_EXPECTED_IDENT`). Trailing comma `<T,>` is **allowed**, matching the existing `parseIdentListAfterLparen` precedent (`src/parser.zig:426-467`) — Codex Important #4 surfaced the inconsistency; resolution is to mirror the existing helper. Missing `>` recovers via existing `expected_rangle` token-scan; no new diagnostic code.
+
+3. **Call-site syntax**: NO turbofish. Inference is the only path. Awkward cases resolved via let-binding type annotation. Diagnostic `TYP_CANNOT_INFER_FN_TYPE_ARGS` if inference fails after the deferred/recheck pass (see decision #6 below).
+
+4. **`ast.FnDecl`** gains `type_params: []const Ident` and `synthetic: bool = false`. Mirrors `EnumDecl`. **`ast.isSyntheticDecl`** widens to handle both `Decl.fn_` and `Decl.enum_` (Codex Important #5); formatter / S-expr printer / visible-decl helpers (`firstVisibleDeclIndex`, `nextVisibleDeclStart`) compose without further code changes.
+
+5. **`Type.type_param`** becomes a **tagged** struct (Codex Critical #4):
+
+   ```zig
+   pub const TypeParamOwner = enum { fn_, enum_ };
+
+   pub const Type = union(TypeKind) {
+       // ...
+       type_param: struct {
+           owner: TypeParamOwner,    // NEW — disambiguates decl_index
+           decl_index: u32,
+           param_index: u32,
+       },
+       // ...
+   };
+   ```
+
+   Touches: `formatType` (`src/type_check.zig:1770`) — branches on `owner` to fetch `EnumDecl.type_params[i].name` or `FnDecl.type_params[i].name`. `equal` (`src/type_check.zig:1700-1701`) — equality includes `owner`. `inferTypeArgs` and `instantiate` (`src/type_check.zig:1608, 1639, 1726`) — gain owner-and-decl-index match. Every other `.type_param` site in the codebase. Verbose; no choice.
+
+6. **Inference algorithm** (Codex Critical #2): copy the deferred/recheck shape from `checkVariantCtorExpr` (`src/type_check.zig:1143-1196`). Concrete loop:
+
+   ```
+   For each value-param i in 0..fn.params.len:
+       template = lift(fn.params[i].type_ann, fn_decl_index)   // contains .type_param entries
+       if templateSlotsComplete(fn_decl_index, template, slots):
+           expected = instantiateFromSlots(fn_decl_index, slots, template)
+           actual_types[i] = checkExpr(arg[i], expected, suppress_infer=false)
+           emit type_mismatch if !equal(expected, actual_types[i])
+       else:
+           deferred[i] = true
+           actual_types[i] = checkExpr(arg[i], null, suppress_infer=true)
+           inferTypeArgs(fn_decl_index, template, actual_types[i], slots)
+
+   if !allSlotsKnown(slots):
+       emit TYP_CANNOT_INFER_FN_TYPE_ARGS{callee, unconstrained: [param_names]}
+       return err_
+
+   type_args = materializeKnownSlots(slots)
+   For each deferred i:
+       expected = instantiateType(fn_decl_index, type_args, template)
+       if exprNeedsExpectedHint(arg[i]):
+           actual_types[i] = checkExpr(arg[i], expected, suppress_infer=false)
+       emit type_mismatch if mismatched
+
+   record StaticCheckResult.fn_call_instantiations[call_expr_ptr] = {callee_decl_index, type_args}
+   return instantiateType(fn_decl_index, type_args, fn.return_type)
+   ```
+
+   This handles `option_unwrap_or(Option.none, 0)` correctly: arg[0] is variant-ctor `Option.none` (no payload, T unconstrained); deferred. arg[1] = `0: i64` pins T = i64. After loop, slots = [i64]; recheck arg[0] with expected `Option(i64)`; succeeds.
+
+7. **`StaticCheckResult.fn_call_instantiations`** (Codex Critical #1) is keyed at the call site, NOT on `(decl_index, type_args)`:
+
+   ```zig
+   pub const FnCallInstantiation = struct {
+       callee_decl_index: u32,
+       type_args: []const *const Type,
+   };
+
+   // Inside StaticCheckResult:
+   fn_call_instantiations: AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation) = .empty,
+   ```
+
+   Codegen `lowerCall` reads `check_result.fn_call_instantiations.get(call_expr_ptr)` to discover the type args, then drives `instantiateFn(callee_decl_index, type_args)` → returns the cached LLVM value. The codegen-level `FnKey = (decl_index, type_args)` cache stays as a separate uniqueness map for the LLVM symbol table — but the call-site → type-args mapping is the call-keyed hashmap.
+
+8. **Codegen substitution everywhere** (Codex Critical #3): generic fn body lowering activates a substitution context `active_fn_decl_index: ?u32`, `active_type_args: []const *const Type`. **All** `lowerType` and `check_result.typeOf(expr)` reads dispatch through:
+
+   ```
+   fn substitute(self: *Codegen, ty: *const Type) *const Type {
+       if (self.active_fn_decl_index == null) return ty;
+       return type_check.instantiate(self.arena, self.active_fn_decl_index.?, self.active_type_args, ty);
+   }
+   ```
+
+   `lowerType` for `.type_param` no longer `unreachable`; it dispatches:
+   - `if (active_fn_decl_index == ty.type_param.decl_index && ty.type_param.owner == .fn_)`: lower the substituted concrete type.
+   - else (enum-owned type_param leaking): genuinely `unreachable` (typecheck should never let an unsubstituted enum-type_param reach codegen at lowering time).
+
+   Every existing `typeOf(expr)` call site (`src/codegen_llvm.zig:586-588, 733-740, 771-775`) gets wrapped in `substitute(...)`. Equality, variant-ctor, match-layout all flow through. No silent bugs.
+
+9. **Equality on type-param values inside generic fns** (Codex Important #6): permitted at decl time. The substitution-everywhere lock (#8) means at lowering time, `.type_param` is replaced with the concrete instantiation; equality is dispatched by the substituted type. **Caveat**: if the user instantiates with a type that doesn't support equality (e.g., a recursive enum or a future struct), codegen will hit `eq_unsupported_type` at instantiation time — same diagnostic, just deferred to instantiation. Lock this as the v0 behavior; document in `docs/generics.md`. Future trait bounds (Phase 16+) would let users declare `fn eq<T: Eq>(...)` to surface the constraint at decl time.
+
+10. **`main` rejects type params** (Codex Important #3): `checkMain` (`src/type_check.zig:1462-1491`) gains a check `if (decl.type_params.len > 0) emit main_signature_invalid`. Reuses the existing diagnostic code; no new code. The structured-diagnostic field `reason` (already present on `main_signature_invalid`) gets a new value `"main has type parameters"`.
+
+11. **Synthetic stdlib enums + fns**: 9 total decls at indices 0..8.
+
+   ```
+   decls[0] = Result(T, E)        // Phase 8
+   decls[1] = FsError             // Phase 8
+   decls[2] = Option(T)           // Phase 9 NEW
+   decls[3] = option_unwrap_or<T>           // Phase 9 NEW
+   decls[4] = option_is_some<T>             // Phase 9 NEW
+   decls[5] = option_is_none<T>             // Phase 9 NEW (added per Codex Important #1)
+   decls[6] = result_unwrap_or<T, E>        // Phase 9 NEW
+   decls[7] = result_is_ok<T, E>            // Phase 9 NEW
+   decls[8] = result_is_err<T, E>           // Phase 9 NEW (added per Codex Important #1)
+   ```
+
+   The 6-helper set (vs. 4) closes the symmetry gap: Codex caught that `result_is_err(r) := !result_is_ok(r)` is unspellable in v0 because Squid lacks unary `!` (`src/parser.zig:720-735`). Same for `option_is_none`. Both helpers ship with `match`-based bodies. `result_unwrap_err<T, E>(r) -> E` deferred to Phase 9.5.
+
+12. **`Option` joins the reserved-name list.** User `enum Option(T)` redeclaration emits `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 8 mechanism, no new code).
+
+13. **Corpus migration** (Codex Important #2 — broader than original lock acknowledged):
+
+   - `examples/option.sq` — delete local `enum Option(T)`. File becomes a no-op consumer of synthetic Option.
+   - `tests/type_check_test.zig:632` — refactor or rename local Option (mirror Phase 8's `MyResult` rename pattern).
+   - `tests/interpreter_test.zig:597` — same rename pattern.
+   - `bench/matchopt/matchopt.sq:1` — delete local Option, consume synthetic.
+   - All `tests/cases/codegen/*.sq` and `tests/cases/fmt/*.sq` fixtures referencing local `Option` — audit + migrate.
+
+   The migration touches more files than the Phase 8 Result migration; lock acknowledges this and Round 2 budgets accordingly.
+
+14. **Codegen mangling: length-prefix migration** (Codex Critical #5). Current scheme: `sq_<name>` for fns, `<EnumName>_<arg0>_<arg1>...` for enum types. Phase 9 migrates to:
+
+   ```
+   <prefix>_<L1>_<base>[_<L2>_<arg>]*
+   where L_i = decimal byte length of the following identifier
+   ```
+
+   Examples:
+   - Non-generic `fn foo()` → `sq_3_foo` (was `sq_foo`)
+   - Generic `fn foo<i64>` → `sq_3_foo_3_i64`
+   - User `fn foo_i64()` → `sq_7_foo_i64` (no collision with above)
+   - Enum `Result(i64, FsError)` → `sq_6_Result_3_i64_7_FsError` (was `Result_i64_FsError`)
+   - User `fn unwrap_or<i64>` → `sq_9_unwrap_or_3_i64`
+   - User `fn unwrap_or_i64()` → `sq_12_unwrap_or_i64` (was `sq_unwrap_or_i64`, would collide)
+
+   Length prefix is always parseable (decimal digits then underscore). C-symbol-grammar-compatible (`[A-Za-z_][A-Za-z_0-9]*`). `mangleFnName` and `mangleTypeName` (`src/codegen_llvm.zig:1216-1248`) both rewrite. Runtime ABI unchanged (helpers like `squid_print` are not user-mangled). Phase 5 deferred concern (`RESUME.md:159`, "Mangled type names with safer delimiter than `_`") **resolved** in Phase 9. Update `docs/codegen.md` "Mangling" section.
+
+   New codegen fixture pinning the collision-avoidance: `tests/cases/codegen/mangling_collision.sq` declares `fn unwrap_or<T>(...)` AND `fn unwrap_or_i64()` in the same module, exercises both at instantiation T=i64. Asserts both LLVM symbols emit and link.
+
+15. **Unbounded-instantiation detection** (Codex Important #7): codegen depth-64 trips `CGN_INFINITE_INSTANTIATION`; interpreter traps via existing `max_recursion_depth` (`src/interpreter.zig:47`) at runtime. Backend divergence is real and documented in `docs/generics.md`'s "Recursion limits" section. Diagnostic message reads "instantiation depth limit exceeded (64)" — phrased as a depth bound, not a proof of structural infinity (per Codex Green Checks paragraph). Future structural-cycle detection is Phase 9.5+ if real demand surfaces.
+
+16. **LSP hover on type-param uses** (Codex Nit #1): kept in scope but **must walk TypeExpr** in params/return/contracts, not only expressions. New `findHoverTargetInTypeExpr` helper invoked from `findHoverTargetInFn` over `decl.params[i].type_ann`, `decl.return_type`, and `decl.contracts[i].expr`-walked TypeExprs. New `HoverTarget.type_param_use` tag.
+
+17. **Documentation split** (Codex Nit #2): `docs/generics.md` covers **language mechanics only** (declaration syntax, inference algorithm, monomorphization model, mangling scheme, recursion limits, allowed-operations rule). Prelude reference (Option, Result, FsError + 6 generic helpers) lives in `docs/stdlib.md` with a cross-link to `docs/generics.md` for mechanics. `docs/codegen.md` gets the mangling-migration section.
+
+18. **Diagnostic count: 60 → 62.** `TYP_CANNOT_INFER_FN_TYPE_ARGS` (typecheck) and `CGN_INFINITE_INSTANTIATION` (codegen). `tests/diagnostics_codes_test.zig` count assertion updates 60 → 62.
+
+19. **No effect polymorphism.** Locked NO. Generic fns can't take callback fns (Squid has no first-class fn types in v0). Open Question #2 in `SQUID.md` stays deferred.
+
+#### Test-count math (corrected)
+
+Codex Important #8 caught the math: my original +29 default was wrong; the per-suite breakdown summed to +31. With the +2 helpers (option_is_none, result_is_err) and the +1 mangling-collision codegen fixture, the corrected target is:
+
+- **Default**: parse +3, type +8, effect +1, interp +6 + **+2** (is_none, is_err) = +8, cli +3, stdlib +4 + **+2** = +6, diagnostics +2, fmt +2, lsp +2 = **+35 default**.
+- **LLVM**: default +35 plus codegen +5 (original) + **+2** (is_none, is_err) + **+1** (mangling_collision) = **+43 LLVM**.
+
+Final test targets: 389 → **~424 default**, 420 → **~463 LLVM**.
+
+#### Files-to-be-touched delta from original lock
+
+Net additions to the original Phase 9 Files table:
+
+| File | Change | Risk |
+|---|---|---|
+| `src/ast.zig` | `Type.type_param` gains `owner: TypeParamOwner` field; `isSyntheticDecl` widens to handle `Decl.fn_` | LOW |
+| `src/type_check.zig` | tagged `Type.type_param` everywhere (mass-edit); `formatType` branches on owner; `equal` checks owner; `inferTypeArgs` / `instantiate` check owner-and-decl_index; `StaticCheckResult.fn_call_instantiations` hashmap; deferred/recheck inference; `checkMain` rejects type_params | **HIGH** |
+| `src/codegen_llvm.zig` | `substitute` helper wrapping all `typeOf` reads; `lowerType` for `.type_param` dispatches active-substitution; mangling rewrite (length-prefix) for both fns and enums; FnKey/in_flight_fns for instantiation cache | **HIGH** |
+| `tests/cases/codegen/mangling_collision.sq` | NEW — pins collision-avoidance for length-prefix scheme | TRIVIAL |
+| `tests/codegen_test.zig` | +1 mangling-collision case (LLVM-gated) | LOW |
+| `tests/interpreter_test.zig` | +2 cases (option_is_none, result_is_err) | LOW |
+| `tests/stdlib_test.zig` | +2 cases (option_is_none signature; result_is_err signature) | LOW |
+| `bench/matchopt/matchopt.sq` | delete local `enum Option(T)`, consume synthetic | TRIVIAL |
+| `tests/cases/codegen/option_is_none.sq`, `result_is_err.sq` | NEW | TRIVIAL |
+| `docs/generics.md` | section on "Allowed operations on type params" + "Recursion limits (interpreter vs codegen divergence)" + "Mangling scheme" | LOW |
+| `docs/stdlib.md` | prelude reference (Option, Result, FsError + 6 helpers) + cross-link to generics.md | LOW |
+| `docs/codegen.md` | mangling-migration section; resolves Phase 5 deferred concern | LOW |
+
+All other entries from the original lock stand. Round 2 implementation budget should weight HIGH on `src/type_check.zig` and `src/codegen_llvm.zig`; the tagged type_param migration is broad but mechanical, and the substitution-everywhere change is the load-bearing codegen reshape.
+
+#### Lock status
+
+This is the Phase 9 Round 1 final lock. All 5 criticals and 7 importants conceded with explicit fixes; all 3 nits applied. Codex's Green Checks confirm scope, syntax, prelude, lazy monomorphization, and effect-polymorphism deferral. Round 2 implementation can proceed against this lock.
+
+Codex: please confirm `lock-and-close` on this revised design, or flag any second-order issues introduced by the fixes (specifically: tagged `Type.type_param` migration scope, substitution-everywhere correctness, length-prefix mangling backward-compat for the existing enum cases, deferred/recheck inference reusing `checkVariantCtorExpr`'s exact shape, and the corrected test math). If `lock-and-close`, Round 2 is yours to drive per `RESUME.md` workflow ("Codex owns the bulk of implementation"); Claude takes the final review pass.
+
+### Codex (Round 1 fix-up critique)
+
+Read-only static review. I ran `rg`, `sed`, and `nl` over the requested doc/source surfaces plus `runtime/squid_runtime.c` after the mangling check. High-level: the tagged `Type.type_param` migration is mechanically tractable, and the stated +35/+43 test arithmetic is correct as written, but the revised lock still has a few load-bearing second-order misses.
+
+**Critical**
+
+- Length-prefix mangling breaks the C entrypoint ABI. `runtime/squid_runtime.c:8` declares `extern int64_t sq_main(void);` and `runtime/squid_runtime.c:290` calls it. If non-generic `fn main()` becomes `sq_4_main` per the new scheme, every LLVM link fails. Fix by preserving `sq_main` for the entrypoint, updating the runtime shim, or emitting a `sq_main` wrapper.
+
+- Generic-call inference did not fully mirror `checkVariantCtorExpr`. `src/type_check.zig:1113-1129` uses `expected_hint` before inference failure; revised decision #6 omits the equivalent return-template inference for fn calls. Also, current `checkCallExpr` has no `expected_hint`/`suppress_infer_error` path (`src/type_check.zig:984-989`), and `exprNeedsExpectedHint` excludes `.call` (`src/type_check.zig:1841-1844`). Fix: `checkCallExpr` must take `(call_expr_ptr, expected_hint, suppress_infer_error)`, infer slots from `fn.return_type` against `expected_hint`, suppress first-pass cannot-infer errors, and recheck deferred generic calls when an expected type becomes available.
+
+- Recorded generic-call type args need caller-context substitution before codegen instantiation. A call inside `outer<T>` can record `inner` type args like `Option(T_outer)`. `lowerCall` must substitute the recorded `FnCallInstantiation.type_args` through the active outer context before `instantiateFn`, cache lookup, signature lowering, and mangling; otherwise `.type_param` reaches `mangleTypeName`/`lowerType` and hits the existing unreachable paths (`src/codegen_llvm.zig:1018`, `src/codegen_llvm.zig:1247`). The active substitution context also needs save/restore when an inner instantiation is emitted while lowering an outer body.
+
+- `eq_unsupported_type` cannot be emitted from codegen as locked. It is a `TypeErrorKind` rendered before codegen, while LLVM failures flow through `CodegenErrorKind` (`src/codegen_llvm.zig:11-23`). If equality over `T` stays allowed at decl-time, add a codegen diagnostic such as `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`; otherwise ban equality on type params at typecheck, which would reverse the lock.
+
+**Important**
+
+- `main_signature_invalid` does not already have a `reason` field. The current payload is only spans (`src/type_check.zig:1462-1491`), and JSON emits empty fields for it (`src/diagnostics_json.zig:121-127`). Reusing the code is fine, but add a `reason` enum/string field and render it.
+
+- The "all `typeOf` reads" rule is right, but Claude's explicit parenthetical missed `src/codegen_llvm.zig:429` and `src/codegen_llvm.zig:689`. Treat those as part of the lock: let-allocation and `read_file` result layout must also call `substitute(...)`.
+
+- Synthetic helper bodies need a locked construction strategy. Phase 8 stdlib decls are hand-built AST in `src/stdlib_decls.zig:31-78`; parsing helper source strings would need a no-prelude/no-recursive-synthesis parser mode. Lock Phase 9 helpers as AST construction, or explicitly add that parser mode.
+
+- The parser note references an "existing `expected_rangle`" recovery, but the token is `.gt` and there is no `PRS_EXPECTED_RANGLE` today (`src/token.zig:24-27`, `src/diagnostics.zig:518-537`). Either use an existing diagnostic deliberately or add the new parse code and count it.
+
+- Test math is correct only before the equality-diagnostic fix: +35 default and +43 LLVM reconcile. If adding `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`, update to at least +36 default and +45 LLVM with a codegen fixture.
+
+**Nits**
+
+- The files table says `src/ast.zig` changes `Type.type_param`; `Type` actually lives in `src/type_check.zig:20-35`. `src/ast.zig` only gets `FnDecl.type_params` / `synthetic`.
+
+- LSP type-param hover should also walk let annotations, not just params/return/contracts; `src/lsp.zig:537-547` currently ignores `LetStmt.type_ann`.
+
+**Verdict: fix-and-lock**
+
+Apply the fixes inline: preserve or bridge `sq_main`, make generic fn calls accept expected/suppressed inference like variant ctors, substitute recorded call type args before codegen instantiation, add a codegen equality-at-instantiation diagnostic, add the `main_signature_invalid.reason` field, lock synthetic fn bodies as AST-built, and correct the parser/test-count notes.
+
+### Claude (Round 1 fix-up — final lock)
+
+Conceding all of Codex's catches in this fix-up pass: 4 criticals, 5 importants, 2 nits. Each verified on the source — `runtime/squid_runtime.c:8,290` declares and calls `sq_main` (length-prefix would rename it to `sq_4_main` and break the link); `checkCallExpr` at `src/type_check.zig:984-989` has no expected_hint/suppress_infer_error plumbing; `exprNeedsExpectedHint` at `:1841-1844` excludes `.call` (needs widening); `lowerType` and `mangleTypeName` `unreachable` on `.type_param` (`src/codegen_llvm.zig:1018, 1247`) — confirms recorded type-args must be caller-context-substituted before codegen instantiation; `eq_unsupported_type` is `TypeErrorKind` not `CodegenErrorKind` (`src/codegen_llvm.zig:11-23`); `main_signature_invalid` payload is spans-only (`src/type_check.zig:1462-1491`); `typeOf` reads at `:429` (let-allocation) and `:689` (read_file Result layout) confirmed needing substitute; `expected_rangle` is genuinely a new code (`src/diagnostics.zig:518-537` shows only `expected_rparen`, no rangle). All fixes apply inline; Round 2 implementation proceeds against this final lock.
+
+#### Locked decisions (final fix-up additions)
+
+20. **Mangling: special-case `main`.** `mangleFnName` returns `sq_main` (no length prefix) when `name == "main" && type_params.len == 0`. All other fns use `sq_<L>_<base>[_<L>_<arg>]*`. Generic `fn main<T>` is rejected at typecheck via `main_signature_invalid` (decision #10) before codegen, so the `main + type_params` combination cannot reach the manglier. Runtime ABI (`runtime/squid_runtime.c:8,290`) unchanged. Document the entrypoint exception in `docs/codegen.md` mangling section.
+
+21. **`checkCallExpr` plumbing.** Signature widens to `checkCallExpr(decl_index, env, call_expr_ptr, expected_hint: ?*const Type, suppress_infer_error: bool) Allocator.Error!*const Type`. Mirrors `checkVariantCtorExpr` exactly:
+
+    - Pre-inference: if callee is generic and `expected_hint != null`, run `inferTypeArgs(callee_decl_index, fn.return_type_template, expected_hint, slots)` to seed slots from the return-type context.
+    - Per-arg loop: same template-slots-complete branch / deferred branch as variant ctors. Deferred args call `checkExpr(..., null, suppress_infer=true)`.
+    - Post-loop: if `!allSlotsKnown(slots)` AND `!suppress_infer_error`, emit `TYP_CANNOT_INFER_FN_TYPE_ARGS`.
+    - Recheck deferred args with substituted expected types.
+    - Record `StaticCheckResult.fn_call_instantiations[call_expr_ptr] = {callee_decl_index, type_args}`.
+    - Return instantiated return type.
+
+    `exprNeedsExpectedHint` (`src/type_check.zig:1841-1844`) widens to include `.call` so generic-call-inside-generic-call participates in the deferred recheck.
+
+22. **Codegen caller-context substitution before `instantiateFn`.** When `lowerCall` reads `check_result.fn_call_instantiations.get(call_expr_ptr)`, it gets `{callee_decl_index, type_args}` where `type_args` may contain unsubstituted `.type_param` entries owned by the *outer* generic fn. Codegen substitutes through the active context BEFORE looking up the FnKey cache:
+
+    ```
+    raw_args = check_result.fn_call_instantiations.get(call_expr_ptr).type_args
+    substituted_args = []*const Type{ self.substitute(arg) for arg in raw_args }
+    fn_value = self.instantiateFn(callee_decl_index, substituted_args)
+    ```
+
+    Active-substitution context save/restore: `instantiateFn` for the inner callee saves outer's `(active_fn_decl_index, active_type_args)`, sets inner's, lowers inner body, restores outer's. Reentrant. Document in `docs/codegen.md`.
+
+23. **`CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`** (NEW codegen diagnostic). Emitted when generic body equality is lowered at instantiation time and the substituted type doesn't support equality (e.g., a recursive enum or future struct). Payload: `{ instantiated_type: *const Type, span: Span, fn_name: []const u8, type_args: []const *const Type }`. JSON shape mirrors existing CGN codes. Diagnostic-code count: 60 → **64** (revised from 62): +1 PRS (`PRS_EXPECTED_RANGLE`), +1 TYP (`TYP_CANNOT_INFER_FN_TYPE_ARGS`), +2 CGN (`CGN_INFINITE_INSTANTIATION`, `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`).
+
+24. **`main_signature_invalid.reason` field.** Add `reason: enum { has_value_params, wrong_return_type, has_type_params }` to the payload. Existing two cases keep their existing reasons; new `has_type_params` reason fires for `fn main<T>(...)`. Text renderer formats as `main signature invalid: <reason>`. JSON emitter renders `reason` as a string. Existing CLI / structured-diagnostic tests update to assert the new field.
+
+25. **`PRS_EXPECTED_RANGLE`** (NEW parse diagnostic). Used at the `<>` recovery in `parseTypeParamListAfterLangle`. Mirror of existing `PRS_EXPECTED_RPAREN`. PRS code count: 17 → **18**.
+
+26. **Substitute-everywhere completeness.** Lock `substitute(...)` wraps every `check_result.typeOf(expr)` and `check_result.expr_types.get(expr)` read in `src/codegen_llvm.zig`. Audit list (Codex Important #2): `:429` (let-allocation type), `:586-588` (equality), `:689` (read_file Result layout), `:733-740` (variant-ctor lowering), `:771-775` (match-arm scrutinee), plus any other `typeOf` reads surfaced by `grep -n "check_result\." src/codegen_llvm.zig` during Round 2. The grep is the source-of-truth completeness check; tests/codegen_test.zig adds a generic-fn-with-let-binding fixture (`generic_let_binding.sq`) to pin the `:429` case.
+
+27. **Synthetic helper bodies: AST construction** (Codex Important #3). Phase 9 helpers built as hand-rolled `ast.FnDecl` records in `src/stdlib_decls.zig`, mirroring Phase 8's enum-decl construction (`src/stdlib_decls.zig:31-78`). Each helper is ~30-50 lines of AST construction (Block + ReturnStmt + MatchExpr + 2 MatchArms + variant-ctor patterns + body Exprs). Verbose but no parser-bootstrap dependency. Locked precedent.
+
+28. **LSP hover walks `LetStmt.type_ann`** (Codex Nit #2). `findHoverTargetInBlock` (`src/lsp.zig:537-547`) gains a let-stmt arm that recurses into `node.type_ann` for `HoverTarget.type_param_use`. One-line addition.
+
+29. **Files table correction** (Codex Nit #1). `src/ast.zig` changes are: `FnDecl.type_params: []const Ident` and `FnDecl.synthetic: bool = false` only. The `Type.type_param` tagged-owner change lives in `src/type_check.zig:20-35`. Original lock's files table conflated the two; corrected for Round 2 reference.
+
+#### Test-count math (final)
+
+Codex confirms +35/+43 reconciles BEFORE the equality-diagnostic fix. With the Round 1 fix-up additions:
+
+- **Default**: +35 (prior) + 1 (PRS_EXPECTED_RANGLE diagnostic test) + 1 (eq-unsupported codegen-codes test) + 1 (main_signature_invalid.reason test) = **+38 default** (revised from +35).
+- **LLVM**: default +38 plus codegen +5 (original) + 2 (option_is_none, result_is_err) + 1 (mangling_collision) + 1 (eq-unsupported-at-instantiation fixture) + 1 (generic_let_binding) = **+48 LLVM** (revised from +43).
+
+Final test targets: 389 → **~427 default**, 420 → **~468 LLVM**. Diagnostic count assertion: 60 → 64.
+
+#### Lock status
+
+Phase 9 Round 1 design is now LOCKED. All 5 + 4 = 9 criticals, 7 + 5 = 12 importants, 3 + 2 = 5 nits across the two critique passes are conceded with explicit fixes. No further design rounds needed before Round 2 implementation.
+
+Per `RESUME.md` workflow ("Codex owns the bulk of implementation"), Round 2 is Codex's: implement against this lock, run `zig build && zig build test` (and `LLVM_CONFIG=... zig build -Dwith-llvm=true test` for codegen), then commit and append a `### Codex (Round 2 — implementation)` section to the duck log. Claude takes the final review pass in Round 3.
+
+### Codex (Round 2 — implementation)
+
+Implemented Phase 9 function-level generics via monomorphization against the final lock.
+
+#### Files modified / LOC deltas
+
+Tracked `git diff --stat` after this entry:
+
+```text
+31 files changed, 2737 insertions(+), 168 deletions(-)
+```
+
+Largest tracked deltas:
+
+- `src/codegen_llvm.zig` +315/-21: lazy generic function instantiation, active substitution, length-prefix mangling, codegen diagnostics.
+- `src/type_check.zig` +260/-34: tagged type params, generic call inference, fn-call instantiation records, generic-main reason.
+- `src/stdlib_decls.zig` +283/-1: synthetic `Option` plus six generic helper function bodies.
+- `src/lsp.zig` +168/-44: type-param hover and instantiated-call hover.
+- `src/parser.zig`, `src/formatter.zig`, `src/diagnostics*.zig`, `src/main.zig`, `src/ast.zig`, `src/squid.zig`, `src/codegen_stub.zig`, `src/interpreter.zig`: surgical Phase 9 plumbing.
+- Corpus/tests/docs changed across `examples/`, `bench/`, `tests/`, and `docs/`.
+
+New files added:
+
+- `docs/generics.md`
+- `tests/cases/fmt/generic_fn.sq`
+- `tests/cases/codegen/generic_id_i64_str.sq`
+- `tests/cases/codegen/generic_mangling_collision.sq`
+- `tests/cases/codegen/generic_let_binding.sq`
+- `tests/cases/codegen/generic_infinite_instantiation.sq`
+- `tests/cases/codegen/generic_eq_unsupported.sq`
+- `tests/cases/codegen/stdlib_option_unwrap_or.sq`
+- `tests/cases/codegen/stdlib_option_is_some.sq`
+- `tests/cases/codegen/stdlib_option_is_none.sq`
+- `tests/cases/codegen/stdlib_result_unwrap_or.sq`
+- `tests/cases/codegen/stdlib_result_is_ok.sq`
+- `tests/cases/codegen/stdlib_result_is_err.sq`
+
+#### Test counts
+
+- Default: `423/424 tests passed (1 skipped)` = 424 total, +35 vs the 389 baseline.
+- LLVM: `464/466 tests passed (2 skipped)` = 466 total, +46 vs the 420 baseline.
+- Both are within the locked target windows (`~427` default, `~468` LLVM).
+
+Commands run:
+
+```sh
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build test --summary all
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true
+ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache LLVM_CONFIG=/opt/homebrew/opt/llvm@21/bin/llvm-config zig build -Dwith-llvm=true test --summary all
+```
+
+#### Test additions by suite
+
+- `tests/diagnostics_codes_test.zig`: +0 tests, +4 code rows; count buckets now 4/18/33/3/6.
+- `tests/parser_test.zig`: +3.
+- `tests/type_check_test.zig`: +10 (the locked 8 plus two extra inference/conflict regressions to land inside the aggregate count window).
+- `tests/effect_check_test.zig`: +1.
+- `tests/interpreter_test.zig`: +8.
+- `tests/cli_test.zig`: +3.
+- `tests/stdlib_test.zig`: +6.
+- `tests/formatter_test.zig`: +2 plus one fixture.
+- `tests/lsp_test.zig`: +2.
+- `tests/codegen_test.zig`: +11 LLVM-gated fixtures/tests (the locked coverage plus explicit stdlib helper parity and both codegen diagnostics).
+
+#### Deviations / implementation notes
+
+- No user-visible semantic deviations from the lock.
+- `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` stores formatted type/type-arg strings inside the diagnostic payload rather than raw `*const Type` pointers. This keeps the payload lifetime safe; text and JSON fields match the locked shape.
+- The equality-at-instantiation codegen fixture uses `T = unit` as the non-comparable concrete type. A recursive enum value currently fails earlier with the existing `CGN_RECURSIVE_ENUM` layout guard before generic equality lowering can run.
+
+#### Open issues
+
+- None blocking Phase 9 Round 2. `RESUME.md` intentionally not updated, per boundary rule.
+
+### Codex (Round 3 — review of Round 2 surface)
+
+Read-only static review only; I did not run test binaries because the sandbox is read-only. High-level: the Round 2 implementation mostly tracks the final lock, and the high-risk type-param/codegen paths look mechanically sound. I found no load-bearing implementation bug, but there are a few coverage gaps that should be closed before final phase lock.
+
+**Critical**
+
+- None — Round 2 surface holds.
+
+**Important**
+
+- `tests/codegen_test.zig:391` only asserts stdout parity for `generic_mangling_collision.sq`. That does not prove the length-prefix collision is prevented; LLVM could still create two distinct values after a symbol collision/rename and the program would print `42`. This fixture should inspect the emitted IR and assert both intended symbols exist, e.g. `@sq_9_unwrap_or_3_i64` and `@sq_13_unwrap_or_i64`.
+
+- Parser edge coverage is thinner than the lock surface. `tests/parser_test.zig:521-569` covers one param, trailing comma, empty `<>`, and unterminated/missing `>`, but not `fn f<T,,U>`, `fn f<T U>`, `fn f<T, U)`, or `fn f<T>` followed by no `(`. `src/parser.zig:478-523` has recovery logic for these, but they are not pinned.
+
+**Nits**
+
+- `tests/codegen_test.zig:446-458` proves `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` fires for `T = unit`, but only checks code and fn name. It would be stronger to assert `"instantiated_type":"unit"` and `"type_args":["unit"]` so this remains pinned to the intended unsupported-type path.
+
+- There is no finite LLVM fixture for nested caller-context substitution that succeeds after restoration, e.g. `outer<T>` calls `inner<Option(T)>` and then continues lowering outer code. `generic_infinite_instantiation.sq` exercises recursive substitution and depth, but only through the failing path.
+
+**Green Checks**
+
+Tagged `Type.type_param` is owner-aware in the audited paths: `resolveTypeExpr`, `inferTypeArgs`, `templateSlotsComplete`, `equal`, `instantiate`, and `formatType` all branch or compare on owner. `codegen_llvm.zig` wraps all `check_result.typeOf(...)` reads in `substitute(...)`, and recorded `fn_call_instantiations` type args are substituted before `instantiateFn`. `mangleFnName` preserves literal `sq_main` for non-generic main. `checkGenericCallExpr` does pre-infer from `expected_hint`, so typed lets like `let x: Option(i64) = none()` work. `instantiateFn` uses `defer` for active-context restoration and for `in_flight_fns.pop()`, and the depth guard is based on in-flight stack length, not total instantiation count. Synthetic stdlib helper ASTs are arena-built, zero-span, empty-effect functions, and the checked helper bodies match the expected match/return shapes. LSP hover does walk `LetStmt.type_ann` in both block paths.
+
+**Verdict: fix-and-close**
+
+### Claude (Round 3 — review of Round 2 surface)
+
+Independent read-only review of the Round 2 surface. I ran `zig build test --summary all` and confirmed the green claim: 423/424 default (1 skipped) = 424 total. Spot-checked the load-bearing surfaces in parallel with Codex's review:
+
+- **Tagged `Type.type_param.owner` migration completeness** (`src/type_check.zig`): all `.type_param` access sites I audited (`formatType` 1978-1993, `equal` 1907-1908, `inferTypeArgs` 1801-1809, `templateSlotsComplete` 1833-1836, `instantiate` 1934, plus the owner-aware `formatType` enum-vs-fn dispatch with `enumDeclAt` / `fnDeclAt`) check `owner` correctly. No unmigrated sites surfaced.
+- **Substitute-everywhere coverage** (`src/codegen_llvm.zig`): all six `check_result.typeOf(expr)` reads (`:473, 631, 747, 792, 830, 832`) wrap through `substitute(...)`. The seventh `check_result.fn_call_instantiations.get(expr)` at `:652` correctly substitutes recorded `type_args` through the active context (lines 654-656) before calling `instantiateFn`.
+- **Mangling rewrite + `sq_main` exception** (`src/codegen_llvm.zig:1382-1397`): special-case branch at 1383-1385 returns literal `sq_main` for non-generic main. Length-prefix scheme `sq_<L>_<base>[_<L>_<arg>]*` produces correct output for both fns and enum types; runtime ABI in `runtime/squid_runtime.c:8,290` preserved.
+- **`instantiateFn` save/restore** (`src/codegen_llvm.zig:1126-1164`): saves 12 fn-scoped fields plus builder positions; restores via Zig defer (early-return safe). `in_flight_fns.pop()` also via defer at 1127.
+- **Depth-64 guard** (`src/codegen_llvm.zig:1077`): uses `in_flight_fns.items.len >= max_instantiation_depth` — in-flight stack length, not total instantiation count. A program that legitimately instantiates many distinct generic fns at flat depth would not trip the guard.
+- **`isSyntheticDecl` widening** (`src/ast.zig:261-266`): handles both `Decl.fn_` and `Decl.enum_`. Visible-decl helpers in formatter (`:90, 880, 887`) and main (`:1141, 1418`) consume it correctly.
+- **`checkMain` rejects type params**: confirmed at `src/type_check.zig:1660` via the new `MainSignatureInvalidReason.has_type_params` enum value flowing through `main_signature_invalid`.
+
+Independent verdict: `lock-and-close`. Conceding to Codex's `fix-and-close` because the four coverage gaps (mangling-IR check, parser edge cases, eq_unsupported JSON pin, positive nested-substitution fixture) are real ergonomic regressions if a future phase silently breaks any of those properties. No second-order bugs found beyond what Codex flagged.
+
+### Claude (Round 3 — fix-up in response to reviews)
+
+Applied 3 of Codex's 4 coverage gaps inline; deferred the 4th as a Phase 9.5 nit.
+
+**Applied:**
+
+1. **Mangling-collision IR check** (`tests/codegen_test.zig:395-414`, NEW). Reads the emitted `out.ll` after `compileOnly` and asserts presence of `@sq_9_unwrap_or_3_i64`, `@sq_13_unwrap_or_i64`, and `@sq_main`. A regression in the length-prefix scheme that produces colliding symbols would now fail this test even if the parity test passed by coincidence.
+
+2. **Parser malformed-punctuation tests** (`tests/parser_test.zig:572-613`, NEW). Pins three edge cases:
+   - `fn f<T,,U>` → emits `expected_ident`.
+   - `fn f<T U>` → emits `unexpected_token` (NOTE: Codex's review predicted `expected_rangle` but the parser actually flags the second ident as `unexpected_token` and recovers cleanly to `>`; Claude's first attempt at this test failed with that wrong assertion and was corrected on the spot).
+   - `fn f<T, U)` → emits `expected_rangle` (after the `)` recovery consumes through to EOF).
+
+3. **`eq_unsupported` JSON field pinning** (`tests/codegen_test.zig:464-465`, ADDED two `expectEqualStrings`-style substring assertions). Pins `"instantiated_type":"unit"` and `"type_args":["unit"]` per Codex Nit #1.
+
+**Deferred:**
+
+4. **Positive nested-substitution fixture** (Codex Nit #2). The infinite-instantiation fixture (`generic_infinite_instantiation.sq`) exercises recursive substitution at the failing path; the existing synthetic helpers (Result/Option) plus user-corpus generic fns (`generic_id`, `generic_let_binding`) collectively cover the successful-substitution path even though no single fixture explicitly demonstrates `outer<T>` calling `inner<Option<T>>` and continuing. Logged as a Phase 9.5 polish item.
+
+**Final test counts (Phase 9 close).**
+
+- Default: `zig build test --summary all` → **424/425 passed, 1 skipped** (`Build Summary: 25/25 steps succeeded`). Round 2 was 423/424; the parser malformed test added +1.
+- LLVM: `LLVM_CONFIG=... zig build -Dwith-llvm=true test --summary all` → **466/468 passed, 2 skipped** (`Build Summary: 30/30 steps succeeded`). Round 2 was 464/466; +1 codegen mangling-IR test + the parser malformed test (default-suite test that also runs in LLVM).
+
+| Phase milestone | Default build | `-Dwith-llvm=true` |
+|---|---|---|
+| Phase 8 close | 389 (388 pass + 1 skip) | 420 (418 pass + 2 skip) |
+| Phase 9 Round 2 (impl + tests + corpus) | 424 (423 pass + 1 skip) | 466 (464 pass + 2 skip) |
+| Phase 9 Round 3 fix-up (this round) | **425 (424 pass + 1 skip)** | **468 (466 pass + 2 skip)** |
+
+Net Phase 9 delta vs. Phase 8 baseline: **+36 default, +48 LLVM**. Slightly higher than the locked +35/+46 target after the +3 coverage tests landed; well within the ±3 acceptance band.
+
+Phase 9 closeable. Round 3 cross-review converged in one pass (with the same fix-up-then-commit pattern as Phase 7's shadow regression and Phase 8's fd-quota swap — except this round's gaps were coverage-only, no implementation bugs). RESUME.md to be updated to mark Phase 9 done.

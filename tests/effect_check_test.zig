@@ -609,3 +609,23 @@ test "over-declared alloc effect with no allocations is accepted" {
     ;
     try expectClean(testing.allocator, source);
 }
+
+test "generic fn declared alloc propagates effect across instantiation" {
+    const source =
+        \\fn make<T>(a: allocator, x: T) !alloc -> T {
+        \\    let s = int_to_str(a, 1)
+        \\    str_free(a, s)
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    return make(c_allocator(), 4)
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "make(c_allocator(), 4)",
+            .fn_name_slice = "main",
+        } },
+    });
+}

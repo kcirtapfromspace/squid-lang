@@ -122,12 +122,20 @@ structural enum key already in the in-flight stack, codegen reports
 
 ## Function Lowering
 
-Every user function is emitted with an `sq_` prefix:
+Every user function is emitted with a length-prefixed `sq_` symbol:
 
 ```text
-fn fib(...)  -> @sq_fib(...)
-fn main()    -> @sq_main()
+fn fib(...)                 -> @sq_3_fib(...)
+fn unwrap_or_i64(...)       -> @sq_13_unwrap_or_i64(...)
+fn unwrap_or<T>(i64)        -> @sq_9_unwrap_or_3_i64(...)
+fn unwrap_or<T>(Option(i64))-> @sq_9_unwrap_or_14_6_Option_3_i64(...)
+fn main()                   -> @sq_main()
 ```
+
+The general form is `sq_<L>_<base>[_<L>_<arg>]*`, where every base name and
+type-argument payload is length-prefixed. This avoids delimiter collisions such
+as a monomorphized `unwrap_or<i64>` colliding with a source function named
+`unwrap_or_i64`.
 
 The C runtime owns the real process entrypoint:
 
@@ -136,6 +144,8 @@ int main(int argc, char** argv);
 ```
 
 That wrapper calls `sq_main()`, prints the returned `i64`, and exits `0`.
+`sq_main` is the only non-length-prefixed function symbol; generic `main<T>` is
+rejected by typecheck before codegen.
 
 The lowered function shape is intentionally stack-slot-heavy:
 
@@ -161,6 +171,17 @@ Each parameter gets two slots:
 
 User function lookup wins over builtin lookup, matching the typechecker and
 effect checker. This lets a source function named `print` shadow the builtin.
+
+Generic functions are not emitted during the module iteration pass. Codegen
+emits non-generic functions eagerly and lazily instantiates generic functions at
+call sites, keyed by `(fn_decl_index, type_args)`. Instantiation declares the
+LLVM function before lowering the body, then lowers under an active substitution
+context so every type read from `StaticCheckResult` is rewritten from type
+parameters to the concrete type arguments.
+
+An in-flight instantiation stack rejects unbounded generic recursion at depth
+64 with `CGN_INFINITE_INSTANTIATION`. This is separate from the interpreter's
+runtime recursion-depth guard.
 
 ## Statement Lowering
 
@@ -206,6 +227,11 @@ String equality calls `squid_str_eq` and converts its `i32` result to `i1` via
 
 Enum equality compares tags first. For equal tags it extracts variant payloads
 by their concrete payload types and compares fields recursively.
+
+Generic equality is checked again after substitution. If a generic body compares
+values of `T`, typecheck accepts the template, but LLVM lowering rejects an
+instantiation whose concrete type has no supported equality lowering with
+`CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`.
 
 ## Contract Lowering
 
@@ -415,6 +441,8 @@ See `docs/defer.md` for the source-level ordering and trap contract.
 | `CGN_BUILTIN_NOT_SUPPORTED` | `name` |
 | `CGN_RECURSIVE_ENUM` | `enum_name` |
 | `CGN_LLVM_VERIFY_FAILED` | `detail` |
+| `CGN_INFINITE_INSTANTIATION` | `fn_name`, `depth`, `chain` |
+| `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` | `instantiated_type`, `fn_name`, `type_args` |
 
 `CGN_BACKEND_DISABLED` and `CGN_LLVM_VERIFY_FAILED` have no primary source span.
 Their JSON `primary` field is `null`.

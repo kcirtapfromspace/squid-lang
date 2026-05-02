@@ -1,0 +1,8 @@
+fn id<T>(x: T) -> T {
+    let y: T = x
+    return y
+}
+
+fn main() -> i64 {
+    return id(42)
+}

@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    let r: Result(i64, FsError) = Result.err(FsError.other)
+    return result_unwrap_or(r, 42)
+}

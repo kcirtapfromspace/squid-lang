@@ -1,0 +1,7 @@
+fn main() -> i64 {
+    let r: Result(i64, FsError) = Result.err(FsError.other)
+    if result_is_err(r) {
+        return 42
+    }
+    return 0
+}
