@@ -31,8 +31,9 @@ fn checkSource(allocator: std.mem.Allocator, source: []const u8) !Outcome {
     return .{ .parse_result = parse_result, .check_result = check_result };
 }
 
-fn sliceSpan(source: []const u8, span: squid.Span) []const u8 {
-    return source[span.start..span.end];
+fn sliceSpan(source: []const u8, span: anytype) []const u8 {
+    const raw = if (@TypeOf(span) == squid.FileSpan) span.span else span;
+    return source[raw.start..raw.end];
 }
 
 fn expectClean(allocator: std.mem.Allocator, source: []const u8) !void {
@@ -130,6 +131,80 @@ fn formatTypeAlloc(allocator: std.mem.Allocator, ty: *const squid.Type, module: 
     defer aw.deinit();
     try squid.formatType(ty, module, &aw.writer);
     return aw.toOwnedSlice();
+}
+
+const GraphFixture = struct {
+    path: []const u8,
+    source: []const u8,
+};
+
+fn writeGraphFixtures(
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) ![]const u8 {
+    for (fixtures) |fixture| {
+        if (std.fs.path.dirname(fixture.path)) |dir| {
+            try tmp.dir.createDirPath(testing.io, dir);
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.path, .data = fixture.source });
+    }
+    const len = try tmp.dir.realPathFile(testing.io, root_path, path_buf);
+    return path_buf[0..len];
+}
+
+fn parseFixtureGraph(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) !squid.GraphParseResult {
+    const root = try writeGraphFixtures(tmp, fixtures, root_path, path_buf);
+    return squid.parseGraph(testing.io, allocator, root);
+}
+
+fn expectGraphFrontendClean(graph: squid.GraphParseResult) !void {
+    try testing.expectEqual(@as(usize, 0), graph.import_errors.len);
+    for (graph.files) |file| {
+        try testing.expectEqual(@as(usize, 0), file.lex_result.errors.len);
+        if (file.parse_result) |parse_result| {
+            try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+        }
+    }
+}
+
+const GraphCheckOutcome = struct {
+    merged: squid.MergeResult,
+    check_result: squid.StaticCheckResult,
+
+    fn deinit(self: *GraphCheckOutcome) void {
+        self.check_result.deinit();
+    }
+};
+
+fn checkFixtureGraph(allocator: std.mem.Allocator, graph: *squid.GraphParseResult) !GraphCheckOutcome {
+    try expectGraphFrontendClean(graph.*);
+    const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+    var check_result = try squid.checkGraph(allocator, &merged.module, &merged.graph);
+    errdefer check_result.deinit();
+    return .{ .merged = merged, .check_result = check_result };
+}
+
+fn expectGraphClean(allocator: std.mem.Allocator, graph: *squid.GraphParseResult) !void {
+    var checked = try checkFixtureGraph(allocator, graph);
+    defer checked.deinit();
+    if (checked.check_result.type_errors.len != 0) {
+        std.debug.print("expected clean graph typecheck, got {d} type error(s):\n", .{checked.check_result.type_errors.len});
+        for (checked.check_result.type_errors) |err| std.debug.print("  {s}\n", .{@tagName(err)});
+        return error.UnexpectedTypeErrors;
+    }
+    if (checked.check_result.effect_errors.len != 0) {
+        std.debug.print("expected clean graph effect-check, got {d} effect error(s):\n", .{checked.check_result.effect_errors.len});
+        for (checked.check_result.effect_errors) |err| std.debug.print("  {s}\n", .{@tagName(err)});
+        return error.UnexpectedEffectErrors;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -369,7 +444,7 @@ test "decl_redeclared payload spans (first vs second name spans)" {
             try testing.expectEqualStrings("foo", sliceSpan(source, x.first_name_span));
             try testing.expectEqualStrings("foo", sliceSpan(source, x.second_name_span));
             // The first declaration must precede the second in the source.
-            try testing.expect(x.first_name_span.start < x.second_name_span.start);
+            try testing.expect(x.first_name_span.span.start < x.second_name_span.span.start);
         },
         else => return error.TestUnexpectedResult,
     }
@@ -1327,6 +1402,23 @@ test "collections: HashMap is reserved by stdlib" {
     , &.{.decl_redeclared});
 }
 
+test "stdlib: NumError is reserved by stdlib" {
+    const source =
+        \\enum NumError { invalid_format }
+        \\fn main() -> i64 { return 0 }
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    switch (outcome.check_result.type_errors[0]) {
+        .decl_redeclared => |x| {
+            try testing.expect(x.reserved_by_stdlib);
+            try testing.expectEqualStrings("NumError", sliceSpan(source, x.second_name_span));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "collections: equality on Vec is rejected" {
     try expectKinds(testing.allocator,
         \\fn same(v: Vec(i64), w: Vec(i64)) -> bool {
@@ -1361,4 +1453,73 @@ test "collections: recursive enum collection equality walk is cycle-safe" {
         \\}
         \\fn main() -> i64 { return 0 }
     , &.{.eq_unsupported_collection});
+}
+
+test "imports: cross-file fn call typechecks with correct arguments" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return add(20, 22) }\n" },
+        .{ .path = "lib.sq", .source = "fn add(a: i64, b: i64) -> i64 { return a + b }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try expectGraphClean(allocator, &graph);
+}
+
+test "imports: Result payload may be enum declared in imported file" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 {\n    let r: Result(Status, FsError) = Result.ok(Status.ready)\n    if result_is_ok(r) { return 1 }\n    return 0\n}\n" },
+        .{ .path = "lib.sq", .source = "enum Status { ready, blocked }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try expectGraphClean(allocator, &graph);
+}
+
+test "imports: HashMap key validation fixpoint follows imported generic fn instantiations" {
+    const allocator = testing.allocator;
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [1024]u8 = undefined;
+        var graph = try parseFixtureGraph(allocator, &tmp, &.{
+            .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() !alloc -> i64 {\n    let m = box_keyed(c_allocator(), \"k\")\n    hashmap_free(m)\n    return 0\n}\n" },
+            .{ .path = "lib.sq", .source = "fn box_keyed<K>(a: allocator, key: K) !alloc -> HashMap(K, i64) {\n    let m: HashMap(K, i64) = hashmap_new(a)\n    hashmap_insert(m, key, 1)\n    return m\n}\n" },
+        }, "main.sq", &path_buf);
+        defer graph.deinit();
+        try expectGraphClean(allocator, &graph);
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [1024]u8 = undefined;
+        var graph = try parseFixtureGraph(allocator, &tmp, &.{
+            .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() !alloc -> i64 {\n    let v: Vec(i64) = vec_new(c_allocator())\n    let m = box_keyed(c_allocator(), v)\n    hashmap_free(m)\n    vec_free(v)\n    return 0\n}\n" },
+            .{ .path = "lib.sq", .source = "fn box_keyed<K>(a: allocator, key: K) !alloc -> HashMap(K, i64) {\n    let m: HashMap(K, i64) = hashmap_new(a)\n    hashmap_insert(m, key, 1)\n    return m\n}\n" },
+        }, "main.sq", &path_buf);
+        defer graph.deinit();
+        var checked = try checkFixtureGraph(allocator, &graph);
+        defer checked.deinit();
+
+        try testing.expectEqual(@as(usize, 1), checked.check_result.type_errors.len);
+        const err = checked.check_result.type_errors[0];
+        switch (err) {
+            .hashmap_unsupported_key => |x| {
+                const site_span = x.site_span orelse return error.MissingInstantiationSiteSpan;
+                try testing.expectEqual(@as(squid.FileId, 0), site_span.file);
+            },
+            else => return error.UnexpectedTypeError,
+        }
+    }
 }

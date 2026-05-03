@@ -154,6 +154,17 @@ fn compileOnly(allocator: std.mem.Allocator, fixture_subpath: []const u8, tmp_di
     });
 }
 
+fn countLlvmDefinitions(ir: []const u8, symbol: []const u8) usize {
+    var count: usize = 0;
+    var lines = std.mem.splitScalar(u8, ir, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "define ") and std.mem.indexOf(u8, line, symbol) != null) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
 fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -255,6 +266,26 @@ test "codegen: str_concat stdlib parity" {
 
 test "codegen: int_to_str stdlib parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/stdlib_int_to_str.sq");
+}
+
+test "codegen: str_starts_with parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_starts_with.sq", "42\n");
+}
+
+test "codegen: str_ends_with parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_ends_with.sq", "42\n");
+}
+
+test "codegen: str_index_of parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_index_of.sq", "42\n");
+}
+
+test "codegen: str_split parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_split.sq", "42\n");
+}
+
+test "codegen: str_to_int parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_to_int.sq", "42\n");
 }
 
 test "codegen: read_file success parity" {
@@ -413,6 +444,53 @@ test "codegen: generic mangling emits distinct length-prefixed symbols" {
     try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_main") != null);
 }
 
+test "codegen: multi-file program lowers to one LLVM IR file" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/imports/cross_fn_main.sq", &tmp);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+
+    const ll_bytes = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1 << 20));
+    defer allocator.free(ll_bytes);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_main") != null);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_6_answer") != null);
+}
+
+test "codegen: cross-file generic mangling keeps length-prefix symbols" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/imports/cross_file_generic_symbols.sq", &tmp);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+
+    const ll_bytes = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1 << 20));
+    defer allocator.free(ll_bytes);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_5_carry_3_i64") != null);
+    try testing.expect(std.mem.indexOf(u8, ll_bytes, "@sq_5_carry_3_str") != null);
+}
+
+test "codegen: cross-file generic instantiation emits one specialization per type tuple" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try assertParityWithStdout(allocator, "tests/cases/imports/cross_file_generic_symbols.sq", "42\n");
+    var outcome = try compileOnly(allocator, "tests/cases/imports/cross_file_generic_symbols.sq", &tmp);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+
+    const ll_bytes = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1 << 20));
+    defer allocator.free(ll_bytes);
+    try testing.expectEqual(@as(usize, 1), countLlvmDefinitions(ll_bytes, "@sq_5_carry_3_i64"));
+    try testing.expectEqual(@as(usize, 1), countLlvmDefinitions(ll_bytes, "@sq_5_carry_3_str"));
+    try testing.expectEqual(@as(usize, 0), countLlvmDefinitions(ll_bytes, "@sq_5_carry("));
+}
+
 test "codegen: generic let binding substitutes annotation" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_let_binding.sq", "42\n");
 }
@@ -508,6 +586,22 @@ test "codegen: generic equality rejects unsupported instantiation" {
     // mis-labels the unsupported type or the bound type args is caught.
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"instantiated_type\":\"unit\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"type_args\":[\"unit\"]") != null);
+}
+
+test "codegen: cross-file generic equality JSON carries imported file annotation" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try compileOnly(allocator, "tests/cases/imports/cross_file_codegen_eq_unsupported.sq", &tmp);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_EQ_UNSUPPORTED_AT_INSTANTIATION\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"fn_name\":\"same\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"primary\":{\"start\":") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"file\":1") != null);
 }
 
 // ============================================================================

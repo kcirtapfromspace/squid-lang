@@ -1,0 +1,5 @@
+fn keyed<K>(a: allocator, key: K) !alloc -> HashMap(K, i64) {
+    let m: HashMap(K, i64) = hashmap_new(a)
+    hashmap_insert(m, key, 1)
+    return m
+}

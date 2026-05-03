@@ -38,7 +38,9 @@ pub const Builtin = struct {
 const t_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const k_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const v_ref: BuiltinTypeRef = .{ .type_param = 1 };
+const str_ref: BuiltinTypeRef = .str_;
 const vec_t_ref: BuiltinTypeRef = .{ .vec_t = .{ .elem = &t_ref } };
+const vec_str_ref: BuiltinTypeRef = .{ .vec_t = .{ .elem = &str_ref } };
 const hashmap_kv_ref: BuiltinTypeRef = .{ .hashmap_kv = .{ .key = &k_ref, .value = &v_ref } };
 const option_t_ref: BuiltinTypeRef = .{
     .stdlib_enum = .{
@@ -50,6 +52,24 @@ const option_v_ref: BuiltinTypeRef = .{
     .stdlib_enum = .{
         .name = "Option",
         .args = &.{v_ref},
+    },
+};
+const option_i64_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Option",
+        .args = &.{.i64_},
+    },
+};
+const numerror_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "NumError",
+        .args = &.{},
+    },
+};
+const result_i64_numerror_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Result",
+        .args = &.{ .i64_, numerror_ref },
     },
 };
 
@@ -87,6 +107,11 @@ pub const all = [_]Builtin{
     .{ .name = "hashmap_get", .type_params = &.{ "K", "V" }, .params = &.{ hashmap_kv_ref, k_ref }, .return_type = option_v_ref, .effects = .empty },
     .{ .name = "hashmap_len", .type_params = &.{ "K", "V" }, .params = &.{hashmap_kv_ref}, .return_type = .i64_, .effects = .empty },
     .{ .name = "hashmap_free", .type_params = &.{ "K", "V" }, .params = &.{hashmap_kv_ref}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "str_ends_with", .type_params = &.{}, .params = &.{ .str_, .str_ }, .return_type = .bool_, .effects = .empty },
+    .{ .name = "str_index_of", .type_params = &.{}, .params = &.{ .str_, .str_ }, .return_type = option_i64_ref, .effects = .empty },
+    .{ .name = "str_split", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = vec_str_ref, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "str_starts_with", .type_params = &.{}, .params = &.{ .str_, .str_ }, .return_type = .bool_, .effects = .empty },
+    .{ .name = "str_to_int", .type_params = &.{}, .params = &.{.str_}, .return_type = result_i64_numerror_ref, .effects = .empty },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

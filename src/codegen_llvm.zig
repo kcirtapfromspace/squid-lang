@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
+const import_driver = @import("import_driver.zig");
 const llvm = @import("llvm_c.zig");
 const type_check = @import("type_check.zig");
 const Span = @import("token.zig").Span;
@@ -19,17 +20,17 @@ pub const CodegenErrorKind = enum {
 
 pub const CodegenError = union(CodegenErrorKind) {
     backend_disabled,
-    builtin_not_supported: struct { name: []const u8, span: Span },
-    recursive_enum: struct { enum_name: []const u8, span: Span },
+    builtin_not_supported: struct { name: []const u8, span: import_driver.FileSpan },
+    recursive_enum: struct { enum_name: []const u8, span: import_driver.FileSpan },
     infinite_instantiation: struct {
         fn_name: []const u8,
-        span: Span,
+        span: import_driver.FileSpan,
         depth: u32,
         chain: []const []const u8,
     },
     eq_unsupported_at_instantiation: struct {
         instantiated_type: []const u8,
-        span: Span,
+        span: import_driver.FileSpan,
         fn_name: []const u8,
         type_args: []const []const u8,
     },
@@ -44,7 +45,7 @@ pub fn lastError() ?CodegenError {
 
 pub fn compile(
     gpa: Allocator,
-    source: []const u8,
+    files: []const import_driver.ParsedFile,
     module: *const ast.Module,
     check_result: *const type_check.StaticCheckResult,
     output_path: []const u8,
@@ -53,7 +54,7 @@ pub fn compile(
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    var cg = try Codegen.init(gpa, arena_state.allocator(), source, module, check_result);
+    var cg = try Codegen.init(gpa, arena_state.allocator(), files, module, check_result);
     defer cg.deinit();
     try cg.compileModule(output_path);
 }
@@ -120,6 +121,16 @@ const RuntimeFns = struct {
     str_slice_value: llvm.LLVMValueRef,
     str_free_type: llvm.LLVMTypeRef,
     str_free_value: llvm.LLVMValueRef,
+    str_starts_with_type: llvm.LLVMTypeRef,
+    str_starts_with_value: llvm.LLVMValueRef,
+    str_ends_with_type: llvm.LLVMTypeRef,
+    str_ends_with_value: llvm.LLVMValueRef,
+    str_index_of_type: llvm.LLVMTypeRef,
+    str_index_of_value: llvm.LLVMValueRef,
+    str_split_type: llvm.LLVMTypeRef,
+    str_split_value: llvm.LLVMValueRef,
+    str_to_int_type: llvm.LLVMTypeRef,
+    str_to_int_value: llvm.LLVMValueRef,
     read_file_type: llvm.LLVMTypeRef,
     read_file_value: llvm.LLVMValueRef,
     vec_new_type: llvm.LLVMTypeRef,
@@ -184,6 +195,7 @@ const max_instantiation_depth: usize = 64;
 const Codegen = struct {
     gpa: Allocator,
     arena: Allocator,
+    files: []const import_driver.ParsedFile,
     source: []const u8,
     ast_module: *const ast.Module,
     check_result: *const type_check.StaticCheckResult,
@@ -226,13 +238,14 @@ const Codegen = struct {
     active_fn_decl_index: ?u32 = null,
     active_type_args: []const *const Type = &.{},
     current_decl: ?*const ast.FnDecl = null,
+    current_decl_index: ?u32 = null,
     runtime: RuntimeFns,
     temp_index: u32 = 0,
 
     fn init(
         gpa: Allocator,
         arena: Allocator,
-        source: []const u8,
+        files: []const import_driver.ParsedFile,
         ast_module: *const ast.Module,
         check_result: *const type_check.StaticCheckResult,
     ) !Codegen {
@@ -253,7 +266,8 @@ const Codegen = struct {
         var cg = Codegen{
             .gpa = gpa,
             .arena = arena,
-            .source = source,
+            .files = files,
+            .source = if (files.len > 0) files[0].source else "",
             .ast_module = ast_module,
             .check_result = check_result,
             .context = context,
@@ -294,6 +308,17 @@ const Codegen = struct {
         llvm.contextDispose(self.context);
     }
 
+    fn fileSpanForDecl(self: *const Codegen, decl_index: u32, span: Span) import_driver.FileSpan {
+        const file = if (decl_index < self.check_result.decl_files.len) self.check_result.decl_files[decl_index] else 0;
+        return .{ .span = span, .file = file };
+    }
+
+    fn fileSpanForCurrentDecl(self: *const Codegen, span: Span) import_driver.FileSpan {
+        if (self.current_decl_index) |decl_index| return self.fileSpanForDecl(decl_index, span);
+        if (self.active_fn_decl_index) |decl_index| return self.fileSpanForDecl(decl_index, span);
+        return .{ .span = span, .file = 0 };
+    }
+
     fn compileModule(self: *Codegen, output_path: []const u8) !void {
         try self.declareUserFns();
         for (self.ast_module.decls) |*decl| {
@@ -302,7 +327,7 @@ const Codegen = struct {
                     if (fn_decl.type_params.len != 0) continue;
                     try self.lowerFn(fn_decl);
                 },
-                .enum_ => {},
+                .enum_, .import => {},
             }
         }
         try self.setHostTargetAndLayout();
@@ -329,6 +354,10 @@ const Codegen = struct {
         const str_concat_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_slice_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.i64_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_free_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty };
+        const str_predicate_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty };
+        const str_index_of_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty };
+        const str_split_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
+        const str_to_int_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty };
         const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
         const vec_new_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const vec_push_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
@@ -353,6 +382,10 @@ const Codegen = struct {
         const str_concat_type = llvm.functionType(self.str_ty, &str_concat_params, false);
         const str_slice_type = llvm.functionType(self.str_ty, &str_slice_params, false);
         const str_free_type = llvm.functionType(self.void_ty, &str_free_params, false);
+        const str_predicate_type = llvm.functionType(self.i32_ty, &str_predicate_params, false);
+        const str_index_of_type = llvm.functionType(self.i64_ty, &str_index_of_params, false);
+        const str_split_type = llvm.functionType(self.ptr_ty, &str_split_params, false);
+        const str_to_int_type = llvm.functionType(self.i64_ty, &str_to_int_params, false);
         const read_file_type = llvm.functionType(self.str_ty, &read_file_params, false);
         const vec_new_type = llvm.functionType(self.ptr_ty, &vec_new_params, false);
         const vec_push_type = llvm.functionType(self.void_ty, &vec_push_params, false);
@@ -391,6 +424,16 @@ const Codegen = struct {
             .str_slice_value = llvm.addFunction(self.llvm_module, "squid_str_slice", str_slice_type),
             .str_free_type = str_free_type,
             .str_free_value = llvm.addFunction(self.llvm_module, "squid_str_free", str_free_type),
+            .str_starts_with_type = str_predicate_type,
+            .str_starts_with_value = llvm.addFunction(self.llvm_module, "squid_str_starts_with", str_predicate_type),
+            .str_ends_with_type = str_predicate_type,
+            .str_ends_with_value = llvm.addFunction(self.llvm_module, "squid_str_ends_with", str_predicate_type),
+            .str_index_of_type = str_index_of_type,
+            .str_index_of_value = llvm.addFunction(self.llvm_module, "squid_str_index_of", str_index_of_type),
+            .str_split_type = str_split_type,
+            .str_split_value = llvm.addFunction(self.llvm_module, "squid_str_split", str_split_type),
+            .str_to_int_type = str_to_int_type,
+            .str_to_int_value = llvm.addFunction(self.llvm_module, "squid_str_to_int", str_to_int_type),
             .read_file_type = read_file_type,
             .read_file_value = llvm.addFunction(self.llvm_module, "squid_read_file", read_file_type),
             .vec_new_type = vec_new_type,
@@ -420,7 +463,7 @@ const Codegen = struct {
         for (self.ast_module.decls) |*decl| {
             const fn_decl = switch (decl.*) {
                 .fn_ => |*f| f,
-                .enum_ => continue,
+                .enum_, .import => continue,
             };
             if (fn_decl.type_params.len != 0) continue;
 
@@ -456,6 +499,7 @@ const Codegen = struct {
     fn lowerFnWithInfo(self: *Codegen, decl: *const ast.FnDecl, fn_info: FnInfo) !void {
         self.current_fn = fn_info.value;
         self.current_decl = decl;
+        self.current_decl_index = fn_info.decl_index;
         self.current_return_type = fn_info.return_type;
         self.pending_ensures = decl.contracts;
         self.result_slot = null;
@@ -505,6 +549,7 @@ const Codegen = struct {
 
         self.current_fn = null;
         self.current_decl = null;
+        self.current_decl_index = null;
         self.current_return_type = null;
         self.pending_ensures = &.{};
         self.defer_stack.clearRetainingCapacity();
@@ -773,6 +818,45 @@ const Codegen = struct {
                 _ = llvm.buildCall2(self.builder, self.runtime.str_free_type, self.runtime.str_free_value, &runtime_args, "");
                 return llvm.getUndef(self.unit_ty);
             }
+            if (std.mem.eql(u8, node.callee.name, "str_starts_with")) {
+                const s = self.strParts(args[0]);
+                const prefix = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, prefix.ptr, prefix.len };
+                const ret = llvm.buildCall2(self.builder, self.runtime.str_starts_with_type, self.runtime.str_starts_with_value, &runtime_args, "str.starts");
+                return llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.starts.bool");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_ends_with")) {
+                const s = self.strParts(args[0]);
+                const suffix = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, suffix.ptr, suffix.len };
+                const ret = llvm.buildCall2(self.builder, self.runtime.str_ends_with_type, self.runtime.str_ends_with_value, &runtime_args, "str.ends");
+                return llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.ends.bool");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_index_of")) {
+                const s = self.strParts(args[0]);
+                const needle = self.strParts(args[1]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, needle.ptr, needle.len };
+                const index = llvm.buildCall2(self.builder, self.runtime.str_index_of_type, self.runtime.str_index_of_value, &runtime_args, "str.index");
+                return try self.lowerStrIndexOf(expr, index);
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_split")) {
+                const src = self.strParts(args[1]);
+                const sep = self.strParts(args[2]);
+                const runtime_args = [_]llvm.LLVMValueRef{
+                    args[0],
+                    src.ptr,
+                    src.len,
+                    sep.ptr,
+                    sep.len,
+                    self.constI32(node.span.start),
+                    self.constI32(node.span.end),
+                };
+                return llvm.buildCall2(self.builder, self.runtime.str_split_type, self.runtime.str_split_value, &runtime_args, "str.split");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_to_int")) {
+                const s = self.strParts(args[0]);
+                return try self.lowerStrToInt(expr, s);
+            }
             if (std.mem.eql(u8, node.callee.name, "read_file")) {
                 const path = self.strParts(args[1]);
                 return try self.lowerReadFile(expr, args[0], path, node.span);
@@ -860,7 +944,7 @@ const Codegen = struct {
                 return llvm.getUndef(self.unit_ty);
             }
             if (std.mem.eql(u8, node.callee.name, "get")) {
-                return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = node.span } });
+                return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = self.fileSpanForCurrentDecl(node.span) } });
             }
         }
 
@@ -951,6 +1035,70 @@ const Codegen = struct {
 
         llvm.positionBuilderAtEnd(self.builder, done_block);
         return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "collection.result");
+    }
+
+    fn lowerStrIndexOf(self: *Codegen, expr: *const ast.Expr, index: llvm.LLVMValueRef) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const result_slot = try self.createScratchAlloca(result_type, "str.index.result");
+        const found = llvm.buildICmp(self.builder, llvm.int_sge, index, self.constI64(0), "str.index.found");
+
+        const fn_value = self.current_fn orelse unreachable;
+        const some_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.index.some");
+        const none_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.index.none");
+        const done_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.index.end");
+        _ = llvm.buildCondBr(self.builder, found, some_block, none_block);
+
+        llvm.positionBuilderAtEnd(self.builder, some_block);
+        const some_payloads = [_]llvm.LLVMValueRef{index};
+        const some_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &some_payloads);
+        _ = llvm.buildStore(self.builder, some_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, none_block);
+        const none_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &.{});
+        _ = llvm.buildStore(self.builder, none_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, done_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.index.result");
+    }
+
+    fn lowerStrToInt(self: *Codegen, expr: *const ast.Expr, s: StrParts) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const num_error_type = switch (result_type.*) {
+            .enum_ => |enum_ty| enum_ty.type_args[1],
+            else => unreachable,
+        };
+        const result_slot = try self.createScratchAlloca(result_type, "str.to.int.result");
+        const out_tag = try self.createRawAlloca(self.i32_ty, "str.to.int.tag");
+        _ = llvm.buildStore(self.builder, self.constI32Signed(-1), out_tag);
+
+        const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, out_tag };
+        const parsed = llvm.buildCall2(self.builder, self.runtime.str_to_int_type, self.runtime.str_to_int_value, &runtime_args, "str.to.int");
+        const tag = llvm.buildLoad2(self.builder, self.i32_ty, out_tag, "num.tag");
+        const is_err = llvm.buildICmp(self.builder, llvm.int_sge, tag, self.constI32(0), "num.is.err");
+
+        const fn_value = self.current_fn orelse unreachable;
+        const err_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.int.err");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.int.ok");
+        const after_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.int.end");
+        _ = llvm.buildCondBr(self.builder, is_err, err_block, ok_block);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        const ok_payloads = [_]llvm.LLVMValueRef{parsed};
+        const ok_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &ok_payloads);
+        _ = llvm.buildStore(self.builder, ok_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, err_block);
+        const num_value = try self.lowerVariantCtorRaw(num_error_type, tag, null, &.{});
+        const err_payloads = [_]llvm.LLVMValueRef{num_value};
+        const err_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &err_payloads);
+        _ = llvm.buildStore(self.builder, err_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, after_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.to.int.result");
     }
 
     fn lowerReadFile(
@@ -1295,7 +1443,7 @@ const Codegen = struct {
             return self.fail(.{
                 .infinite_instantiation = .{
                     .fn_name = decl.name,
-                    .span = decl.name_span,
+                    .span = self.fileSpanForDecl(decl_index, decl.name_span),
                     .depth = @intCast(max_instantiation_depth),
                     .chain = try self.instantiationChainNames(),
                 },
@@ -1346,6 +1494,7 @@ const Codegen = struct {
         const saved_active_args = self.active_type_args;
         const saved_current_fn = self.current_fn;
         const saved_current_decl = self.current_decl;
+        const saved_current_decl_index = self.current_decl_index;
         const saved_current_return_type = self.current_return_type;
         const saved_pending_ensures = self.pending_ensures;
         const saved_result_slot = self.result_slot;
@@ -1367,6 +1516,7 @@ const Codegen = struct {
             self.active_type_args = saved_active_args;
             self.current_fn = saved_current_fn;
             self.current_decl = saved_current_decl;
+            self.current_decl_index = saved_current_decl_index;
             self.current_return_type = saved_current_return_type;
             self.pending_ensures = saved_pending_ensures;
             self.result_slot = saved_result_slot;
@@ -1414,7 +1564,7 @@ const Codegen = struct {
         for (self.in_flight_enums.items) |in_flight| {
             if (self.enumKeyEqual(in_flight, key)) {
                 const enum_decl = self.enumDecl(enum_ty.decl_index);
-                return self.fail(.{ .recursive_enum = .{ .enum_name = enum_decl.name, .span = enum_decl.name_span } });
+                return self.fail(.{ .recursive_enum = .{ .enum_name = enum_decl.name, .span = self.fileSpanForDecl(enum_ty.decl_index, enum_decl.name_span) } });
             }
         }
 
@@ -1733,7 +1883,7 @@ const Codegen = struct {
         return self.fail(.{
             .eq_unsupported_at_instantiation = .{
                 .instantiated_type = try self.typeStringGpa(ty),
-                .span = span,
+                .span = self.fileSpanForCurrentDecl(span),
                 .fn_name = decl.name,
                 .type_args = try self.typeArgsStringsGpa(self.active_type_args),
             },
@@ -1808,7 +1958,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |decl, i| {
             switch (decl) {
                 .enum_ => |enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return @intCast(i),
-                .fn_ => {},
+                .fn_, .import => {},
             }
         }
         return null;
@@ -1818,7 +1968,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == target) return @intCast(i),
-                .enum_ => {},
+                .enum_, .import => {},
             }
         }
         return null;

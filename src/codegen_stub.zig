@@ -1,7 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const import_driver = @import("import_driver.zig");
 const type_check = @import("type_check.zig");
-const Span = @import("token.zig").Span;
 
 pub const CodegenErrorKind = enum {
     backend_disabled,
@@ -14,17 +14,17 @@ pub const CodegenErrorKind = enum {
 
 pub const CodegenError = union(CodegenErrorKind) {
     backend_disabled,
-    builtin_not_supported: struct { name: []const u8, span: Span },
-    recursive_enum: struct { enum_name: []const u8, span: Span },
+    builtin_not_supported: struct { name: []const u8, span: import_driver.FileSpan },
+    recursive_enum: struct { enum_name: []const u8, span: import_driver.FileSpan },
     infinite_instantiation: struct {
         fn_name: []const u8,
-        span: Span,
+        span: import_driver.FileSpan,
         depth: u32,
         chain: []const []const u8,
     },
     eq_unsupported_at_instantiation: struct {
         instantiated_type: []const u8,
-        span: Span,
+        span: import_driver.FileSpan,
         fn_name: []const u8,
         type_args: []const []const u8,
     },
@@ -39,13 +39,13 @@ pub fn lastError() ?CodegenError {
 
 pub fn compile(
     gpa: std.mem.Allocator,
-    source: []const u8,
+    files: []const import_driver.ParsedFile,
     module: *const ast.Module,
     check_result: *const type_check.StaticCheckResult,
     output_path: []const u8,
 ) !void {
     _ = gpa;
-    _ = source;
+    _ = files;
     _ = module;
     _ = check_result;
     _ = output_path;

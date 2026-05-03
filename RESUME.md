@@ -27,6 +27,8 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 8 | `Result(T, E)` + `FsError` + `read_file -> Result(str, FsError)` | done | Phase 8 commit |
 | 9 | Function-level generics (monomorphization) + `Option(T)` + 6 stdlib helpers + length-prefix mangling | done | Phase 9 commit |
 | 10 | Collections: `Vec(T)` + `HashMap(K, V)` opaque heap handles + 10 generic builtins + SquidAllocator realloc + HashMap K-validation fixpoint pass + FNV-1a hash + 2 new diagnostics | done | Phase 10 commit |
+| 11 | Source-level imports (`import "<relpath>"`) + `src/import_driver.zig` graph driver + per-file `VisibilityTable` (direct-only) + end-to-end `FileSpan` migration through 5 error types + non-root-`main` pre-pass + 5 new diagnostics + new `docs/imports.md` | done | Phase 11 commit |
+| 12 | String ops: 5 new builtins (`str_split`, `str_index_of`, `str_starts_with`, `str_ends_with`, `str_to_int`) + new synthetic stdlib enum `NumError(invalid_format \| overflow \| underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + new `bench/wordfreq` lexical-token frequency benchmark + 5 new C runtime helpers + ASCII-syntax / byte-string-content lock | done | Phase 12 commit |
 
 ## Workflow
 
@@ -64,9 +66,72 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 11 kickoff
+## Phase 13 kickoff
 
-Phase 10 collections (Vec(T) + HashMap(K, V) as opaque heap handles + 10 generic builtins + SquidAllocator realloc ABI extension + HashMap K-constraint fixpoint pass + FNV-1a hash + 2 new diagnostics + new `docs/collections.md`) is now closed. Phase 10 landed via a 4-round Round 1 design cycle (7 Crits → 3 → 1 → 0 → accept-as-final-lock), Codex-led Round 2 implementation (~3478 LOC across 25+7 files), and Round 3 independent reviews from both Claude and Codex with 1 Critical (interpreter substitution ordering bug at `src/interpreter.zig:553-559`) + 5 Importants + 1 coverage Nit applied as inline fix-up. Final test counts: **481/482 default** (+56 from baseline 425), **530/532 LLVM** (+62 from baseline 468). Both within the locked ±3 acceptance band.
+Phase 12 string ops (5 new byte-level builtins `str_split` / `str_index_of` / `str_starts_with` / `str_ends_with` / `str_to_int` + new synthetic stdlib enum `NumError(invalid_format | overflow | underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + 5 new C runtime helpers + new `bench/wordfreq` lexical-token frequency benchmark) is now closed. Phase 12 landed via a clean 1-sub-round Round 1 design cycle (3 Crits initial → 0 = `fix-and-lock` after Codex's first critique caught 7 Importants + 3 Nits, all conceded inline by Claude as the Round 1 fix-up — much cleaner than Phase 11's 6 sub-rounds), Codex-led Round 2 implementation (26 files; +14 default + +20 LLVM tests with two self-found-and-fixed issues during impl: reserved-name self-rejection bug at `src/type_check.zig:524` and bench/wordfreq leak under debug allocator at `bench/wordfreq/wordfreq.sq:13`), and Round 3 dual independent reviews from Codex (1 Important: `docs/stdlib.md` lifetime-recipe examples used `return` as match-arm expression — parser-illegal in v0; 2 Nits: missing `sep_len > src_len` test pin + missing `+0`/`-0` sign-zero pins) + Claude (0 Importants; 2 cosmetic Nits already-in-band), with all 3 actionable catches resolved as inline Round 3 fix-up. Final test counts: **554/555 default** (+15 from baseline 539), **612/614 LLVM** (+20 from baseline 592). Both within the locked ±3 acceptance band.
+
+Phase 12 user-visible surface:
+
+- 5 new byte-level builtins in `src/builtins.zig:110-114` (locked indices [21..25] alphabetical, append-only after `hashmap_free`): `str_ends_with(str, str) -> bool`, `str_index_of(str, str) -> Option(i64)`, `str_split(allocator, str, str) -> Vec(str) !alloc`, `str_starts_with(str, str) -> bool`, `str_to_int(str) -> Result(i64, NumError)`.
+- New synthetic stdlib enum `NumError` with 3 payload-less variants (`invalid_format`, `overflow`, `underflow`) at synth-decl index [9] (appended after `result_is_err` to preserve helper indices [3..8]; reserved-name list grows to {Vec, HashMap, Result, FsError, Option, NumError}). User redecls of `NumError` emit existing `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 8 mechanism, no new diagnostic code).
+- `str_split` semantics: Python-eager split. Empty input → 1 empty element; consecutive separators → empty elements between; leading/trailing separators → empty boundary elements; multi-byte separator → byte-sequence search via naive O(n*m) `memcmp`-at-each-position (no Boyer-Moore in v0); separator-bigger-than-source → 1 element equal to source. Element strings are slice descriptors **borrowing from input source bytes** — NOT copies. The Vec backbone is allocator-owned; freeing the input string before the Vec invalidates all elements (locked v0 borrow rule, documented with concrete recipe in `docs/stdlib.md`).
+- `str_split` empty-separator misuse → fail-fast trap `squid_str_split_empty_sep` (locked default text format `runtime error: str_split_empty_sep at <span>`, byte-equal between interpreter and codegen via the same default-format machinery used by `str_oob_at` etc. at `src/main.zig:417`). Codegen calls only `squid_str_split(..., span_start, span_end)`; the C helper checks `sep_len == 0` on entry and routes to the trap internally. Interpreter uses parallel `RuntimeErrorKind.str_split_empty_sep` arm.
+- `str_to_int` strict `^[+-]?[0-9]+$` parse with locked boundary cases: empty / sign-without-digits / non-digit / leading-or-trailing whitespace / hex-prefix → `NumError.invalid_format`; magnitude > i64::MAX positive → `NumError.overflow`; magnitude < i64::MIN negative → `NumError.underflow`; "0" / "+0" / "-0" → ok 0 (no negative-zero distinction); leading zeros allowed; INT64_MAX exact → ok; INT64_MIN exact (`"-9223372036854775808"`) → ok via special-case `acc == limit ? INT64_MIN : -(int64_t)acc`. Implementation: out-tag pattern (`int32_t* out_tag` with -1=ok, 0/1/2=NumError variant index) mirrors Phase 8's `read_file` `out_fs_tag` lowering at `src/codegen_llvm.zig:1066-1102`.
+- `str_index_of` returns `Option.some(byte_index_of_first_match)` or `Option.none`. Empty needle → `Option.some(0)` (every position is a vacuous match); non-empty needle in empty haystack → `Option.none`; needle bigger than haystack → `Option.none`. Locked at `src/interpreter.zig:1160-1168` and `runtime/squid_runtime.c:241-253`.
+- `str_starts_with` / `str_ends_with`: empty prefix/suffix → true (vacuous); empty haystack with non-empty prefix/suffix → false; both empty → true. Otherwise `memcmp` at `s[0..p_len]` or `s[s_len-p_len..s_len]`.
+- 5 new C runtime helpers + 1 new trap helper in `runtime/squid_runtime.c:221-333`: signatures take `int64_t` for byte offsets within strings (matches existing `s_len` shape) and `uint32_t` for source-position spans (matches existing trap helpers like `squid_alloc_failed`). The element layout for `str_split`'s Vec(str) is 16-byte slice descriptors `{const char* ptr; int64_t len}` stored via the existing Phase 10 `SquidVecHeader` machinery with `element_size = sizeof(SquidStr) = 16`. Phase 11's overflow-guard at `runtime/squid_runtime.c:459-461` (`new_cap > INT64_MAX / h->elem_size`) protects against the new larger element size.
+- Interpreter `str_split` at `src/interpreter.zig:727-756` allocates a native `VecHeader` + `ArrayListUnmanaged(Value)` (NOT the C runtime ABI — interpreter Vec is always interpreter-side per Phase 10) and pushes `Value.str` slice descriptors borrowing from source. On allocation failure the partial Vec is cleaned up via `header.items.deinit(a); a.destroy(header)`. Empty-sep traps before any allocation at `:734-736`.
+- `parseStrictI64` at `src/interpreter.zig:1175-1202` mirrors the C runtime `squid_str_to_int` byte-for-byte: same magnitude-based overflow check `acc > (limit - digit) / 10`, same negative-magnitude special case for INT64_MIN, same variant-index encoding (0=invalid_format, 1=overflow, 2=underflow matching `num_error_variants` order in `src/stdlib_decls.zig:40-44`).
+- Reserved-name self-rejection fix at `src/type_check.zig:524`: `if (!ast.isSyntheticDecl(decl.*) and isReservedBuiltinTypeName(name))` correctly exempts the synthetic decls that introduce the reserved names from being rejected by themselves, while still rejecting user redecls. `isReservedBuiltinTypeName` at `:2785-2791` widens to {Vec, HashMap, Result, FsError, Option, NumError}.
+- Codegen `lowerStrToInt` at `src/codegen_llvm.zig:1066-1102` and `lowerStrIndexOf` at `:1040-1064` use the existing `lowerVariantCtorRaw` to wrap runtime-tag-driven variant indices into Result/Option Values. Dynamic NumError construction via `lowerVariantCtorRaw(num_error_type, tag, null, &.{})` mirrors Phase 8's `read_file` FsError pattern.
+- ASCII rationale wording lock: `docs/stdlib.md` documents "Squid syntax is ASCII; string literal contents are arbitrary bytes" (NOT "Squid source files are ASCII-pinned"). The lexer admits arbitrary non-newline bytes in string literals at `src/lexer.zig:148,171` while restricting identifiers/keywords/operators to strict ASCII at `:228`. The self-hosted lexer can stay byte-level because the syntactic surface is ASCII; string contents pass through as opaque bytes. Future UTF-8 codepoint-aware ops would be additive new builtins, NOT replacements.
+- `str_split` borrow-lifetime recipe in `docs/stdlib.md:138-178` — the locked v0 ownership story is "free Vec(str) BEFORE the source it borrows from"; HashMap-extension warning documents that storing split elements in a `HashMap(str, _)` extends the source's required lifetime through every map probe/get/insert that hashes those keys. Documentation-only; the v0 type system does not track borrow provenance.
+- New bench fixture `bench/wordfreq/` (Squid + C + Rust + Zig + input.txt) exercises all 5 new ops on the hot path: lexical-token frequency counter that reads source, splits on `\n`, skips `//` comments via `str_starts_with`, finds first space via `str_index_of`, splits tokens via `str_split`, drops trailing colons via `str_ends_with`, classifies INTEGER buckets via `str_to_int`, accumulates into `HashMap(str, i64)`, prints the count of "INTEGER". Wired into `bench/run.zig:15-22`. All 4 implementations print byte-equal `10698` (oracle).
+- 0 new diagnostic codes. Per-phase counts stay at 4 LEX + 19 PRS + 36 TYP + 3 EFF + 6 CGN + 3 IMP = **71** (unchanged from Phase 11).
+- New `RuntimeErrorKind.str_split_empty_sep` variant in `src/interpreter.zig:31`. No payload; uses default trap-text emit path at `src/main.zig:417` for byte-equal interpreter/codegen text rendering.
+
+Round 3 fix-up (this phase): three inline fixes applied before commit — (1) `docs/stdlib.md:143,162` lifetime-recipe examples replaced `Result.err(_) => return 1` with `Result.err(_) => ""` (parser-legal sentinel; verified via `squidc check` exit 0 for both fixed snippets); (2) `tests/interpreter_test.zig:1339-1346` and `tests/cases/codegen/str_split.sq:43-46` added `str_split(a, "ab", "abc")` test pin (sep > src case → 1 element equal to "ab"); (3) `tests/interpreter_test.zig:1417-1418` and `tests/cases/codegen/str_to_int.sq:60-61` added `str_to_int("+0")` and `str_to_int("-0")` test pins (both → `Result.ok(0)`). All Round 3 catches resolved with no source code changes; verification re-ran clean at the same 554/555 default and 612/614 LLVM counts (the new sub-cases got appended to existing test functions, so test-count stayed flat but coverage broadened).
+
+Phase 12 deferrals → Phase 13+:
+- **`str_trim` / `str_repeat` / `str_replace` / `str_to_upper` / `str_to_lower` / `str_contains` / `str_count_substring`.** Locked NOT in v0; additive when concrete demand surfaces during self-host. `contains` is already spellable as `option_is_some(str_index_of(s, needle))` once Phase 12 lands.
+- **UTF-8 codepoint-aware ops** (`str_codepoint_at`, `str_byte_count_to_codepoint`, etc.). Reserved for Phase 16+ when Squid grows Unicode source support. The byte-level v0 ops are NOT deprecated; they coexist as the "I want bytes" path.
+- **`str_to_uint` / `str_to_float`.** Squid has no float type today (separate phase); `str_to_uint` is a 5-line additive variant of `str_to_int` if demand surfaces.
+- **Pattern alternation `|` in match arms.** The proposal claimed users could collapse `NumError.overflow | NumError.underflow => ...` but `src/parser.zig:1093` parses only single enum-variant patterns and `src/ast.zig:245` has no alternation AST. Codex caught this in Round 1 critique. v0 ergonomic story: write two arms with the same body, or a helper fn collapsing the variants. Pattern alternation lands in Phase 16+ alongside other match ergonomics.
+- **`str_split` non-allocating iterator variant** (`str_split_iter` returning a lazy iterator). Blocked on first-class fn types / closures (Phase 16+). The eager Vec-returning form is the v0 path.
+
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~10800 LOC after Phase 12's 5-builtin string-ops cluster + NumError synth enum + new C runtime helpers + bench/wordfreq. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports ✓ → string ops ✓ → arithmetic/bit ops → fs/process builtins → backend FFI-or-C-source-emit. Phases 13–15 remain.
+
+Where Squid stands at end of Phase 12: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, with fn-level generics, opaque generic collections (Vec + HashMap), source-level imports + per-file visibility, byte-level string ops sufficient for a self-hosted lexer/parser, and a small generic stdlib. Still missing: FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, `write_file`/`spawn_process`, and most of a real stdlib. Pre-v0 prototype.
+
+### Phase 13 — recommended scope: arithmetic + bit ops
+
+The self-hosted Squid lexer/parser/typechecker will need richer arithmetic beyond the existing `+`/`-`/`==`/`!=`/`<`/`>`/etc. Hash-quality work (FNV-1a in C runtime today) needs `*` and `^`. Span arithmetic, length-prefix mangling math, and tag encoding need `*` / `/` / `%` and bit ops. Phase 13 ships the minimum viable set.
+
+Two design questions to settle in Round 1:
+
+1. **Op count.** Minimum viable for self-hosted compiler: `*`, `/`, `%` (the three missing arithmetic ops), `&`, `|`, `^`, `<<`, `>>`, `~` (bit ops). That's 9 new operators. Keep all? Defer `~` (bitwise NOT, equivalent to `^ -1`)? Lean: ship all 9 to avoid awkward "this op didn't make it" gaps mid-self-host.
+2. **Overflow semantics.** Phase 5 locked checked arithmetic for `+`/`-` via `llvm.sadd.with.overflow.i64`. `*` should be checked via `llvm.smul.with.overflow.i64`. `/` and `%` need divide-by-zero traps + INT64_MIN/-1 trap (signed-division undefined in C). Bit ops are pure / no overflow. New runtime trap codes: `divide_by_zero`, `division_overflow` (INT64_MIN / -1 case). Lean: same checked-arithmetic stance as Phase 5.
+
+Other Phase 13 design questions:
+3. **Operator precedence.** Standard Rust/C-like: `*` `/` `%` higher than `+` `-`; `<<` `>>` between arithmetic and comparison; `&` higher than `^` higher than `|`; all bit ops lower than comparison (matches Rust, NOT C). Confirm via Codex critique.
+4. **Diagnostic surface.** Probably +2 codes (`CGN_DIVIDE_BY_ZERO_TRAP`, `CGN_DIVISION_OVERFLOW_TRAP` — though these may collapse into existing arithmetic-overflow infra; or +0 codes if traps reuse existing emit machinery).
+5. **Bench corpus extension.** Possibly +1 hashing-quality bench (FNV-1a in pure Squid using new `*` and `^`); compare against the C runtime baseline. Or defer; Phase 12's wordfreq already exercises HashMap.
+
+Phase 13 candidates if Codex pushes back during Round 1: **fs/process builtins (Phase 14; doesn't unblock self-hosting compiler-driver until backend lands)**, **backend choice (Phase 15; terminal — don't reorder)**. Phase 13 is the right next phase; arithmetic + bit ops are load-bearing for hashing + tag encoding in the self-hosted compiler.
+
+### Closed: Phase 12 design — reference
+
+(See `docs/duck-log.md` lines 12906-13495 for the full Round 1 design proposal + Codex Round 1 critique + Claude Round 1 fix-up + Codex Round 2 implementation summary + Codex Round 3 review + Claude Round 3 review + Claude Round 3 fix-up close. The canonical lock is the union of the original Round 1 proposal at `:12906-13208` plus the Round 1 fix-up decisions 1-14 at `:13260-13371`, with later fix-ups taking precedence on conflicts. Convergence pattern: 7 Crits-Imps-Nits initial → `fix-and-lock` at sub-round 1, much cleaner than Phase 11's 6 sub-rounds.)
+
+### Closed: Phase 11 design — reference
+
+(See `docs/duck-log.md` lines 11240-12905 for the full Round 1 design lock + 5 fix-up rounds, Round 2 implementation summary, Round 3 dual independent reviews, and Round 3 fix-up entries. The canonical Round 1 lock is the union of all "Locked decisions (final, supersedes ...)" sections, with later fix-ups taking precedence on conflicts. Convergence pattern: 3 Crits → 2 → 1 → 1 → 0+2 Imp → 0+0+0 = accept-as-final-lock at sub-round 6.)
+
+### Closed: Phase 10 design — reference
+
+Phase 10 collections (Vec(T) + HashMap(K, V) as opaque heap handles + 10 generic builtins + SquidAllocator realloc ABI extension + HashMap K-constraint fixpoint pass + FNV-1a hash + 2 new diagnostics + new `docs/collections.md`) closed via a 4-round Round 1 design cycle (7 Crits → 3 → 1 → 0 → accept-as-final-lock), Codex-led Round 2 implementation (~3478 LOC across 25+7 files), and Round 3 independent reviews from both Claude and Codex with 1 Critical (interpreter substitution ordering bug at `src/interpreter.zig:553-559`) + 5 Importants + 1 coverage Nit applied as inline fix-up. Final test counts: 481/482 default (+56 from baseline 425), 530/532 LLVM (+62 from baseline 468). Both within the locked ±3 acceptance band.
 
 Phase 10 user-visible surface:
 
@@ -86,31 +151,9 @@ Phase 10 user-visible surface:
 - `lookupIndex(name) ?u32` helper added to `src/builtins.zig` for stable index keying of builtin generics.
 - New `docs/collections.md` source-of-truth: surface, handle semantics + shared-state aliasing, double-free / use-after-free / use-after-handle-free UB callout, runtime ABI, FNV-1a hash spec, allocator-realloc breaking change vs Phase 6, str-key non-ownership rule (descriptors stored, NOT byte copies — Round 3 Codex Important catch corrected the original "copy" wording), zero-sized-type behavior (`Vec(unit)`, `HashMap(_, unit)` skip data buffer alloc), future Result-returning additive variants (`vec_try_push`, `hashmap_try_insert` — NOT replacements per Round 1 fix-up #2 decision #11).
 
-Round 3 fix-up (this phase): seven inline fixes applied before commit — (1) interpreter substitution-ordering bug at `src/interpreter.zig:553-566` (substitute against outer context BEFORE switching to callee), (2) docs string-key ownership wording in `docs/collections.md`, (3) C runtime overflow guards in `squid_vec_push` + `squid_hashmap_grow`, (4) `recordHashMapKeyCheck` sig-vs-body context dispatch via new `is_body_context: bool` parameter threaded through `resolveTypeExprIn`, (5) explicit depth-64 cycle guard in `validateDeferredHashMapKeys`, (6) C ABI signature docs corrected with span args, (7) FNV-1a constant docs corrected (`14695981039346656037` not `1469598103934665603`); plus +1 nested-generic HashMap interpreter fixture pinning the Critical fix.
+Round 3 fix-up (Phase 10): seven inline fixes applied before commit — (1) interpreter substitution-ordering bug at `src/interpreter.zig:553-566` (substitute against outer context BEFORE switching to callee), (2) docs string-key ownership wording in `docs/collections.md`, (3) C runtime overflow guards in `squid_vec_push` + `squid_hashmap_grow`, (4) `recordHashMapKeyCheck` sig-vs-body context dispatch via new `is_body_context: bool` parameter threaded through `resolveTypeExprIn`, (5) explicit depth-64 cycle guard in `validateDeferredHashMapKeys`, (6) C ABI signature docs corrected with span args, (7) FNV-1a constant docs corrected (`14695981039346656037` not `1469598103934665603`); plus +1 nested-generic HashMap interpreter fixture pinning the Critical fix.
 
-### Strategic context — path to self-hosting
-
-The Zig-hosted compiler is now ~10000 LOC after Phase 10's collection machinery + runtime ABI extension + fixpoint K-validation + 10 generic builtins. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports → string ops → arithmetic/bit ops → fs/process builtins → backend FFI-or-C-source-emit. Phases 11–15 remain.
-
-Where Squid stands at end of Phase 10: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, with fn-level generics, opaque generic collections (Vec + HashMap) suitable for token lists / AST arenas / scope tables / type tables / error lists, and a small generic stdlib. Still missing: source-level imports, FFI, threads, closures, traits, references, `*`/`/`/`%`/bit ops, string ops beyond byte-level, `write_file`/`spawn_process`, and most of a real stdlib. Pre-v0 prototype.
-
-### Phase 11 — recommended scope: source-level `import` (file = module)
-
-`SQUID.md:23` locks "file = module, explicit imports, no globs" but Phase 10 leaves everything as a single file. The Zig compiler is ~25 files; the self-hosted Squid compiler will be similar. Phase 11 ships the multi-file pipeline.
-
-Two design questions to settle in Round 1:
-
-1. **Import path resolution.** Relative paths (`import "./parser"` resolving to `parser.sq` in the same directory) vs. namespace paths (`import std.option`) vs. both. Lean: relative paths only for v0; namespaces ship with the package manager (Phase 19+). Today's synthesized stdlib decls (Result / FsError / Option / Vec / HashMap + 6 generic helpers) stay synthesized; `import` is for user-authored multi-file projects.
-2. **Cycle detection and partial typecheck.** A imports B imports A. Reject at parse time? Defer typecheck across files? Lean: reject at parse time (forward-declare-then-typecheck is bigger machinery; defer until concrete need).
-
-Other Phase 11 design questions:
-3. **Visibility / export control.** All decls in a file become module-level; need `pub` keyword? Or is everything exported? Lean: everything exported in v0 (mirrors Zig's pub-by-default-for-files); add `pub` in Phase 16+ when traits land.
-4. **Diagnostic surface.** New codes: `IMP_NOT_FOUND`, `IMP_CIRCULAR`, `IMP_PARSE_FAILED`. Probably +3 to +5 codes.
-5. **CLI surface.** `squidc check src/main.sq` discovers and walks the import graph from main.sq. Or: explicit `squidc check src/*.sq`? Lean: import-graph discovery from a single entry point.
-
-Phase 11 candidates if Codex pushes back during Round 1: **string ops (Phase 12; smaller individually)**, or **arithmetic/bit ops (Phase 13)**. Phase 11 is the right next phase; multi-file ergonomics is the load-bearing self-hosting unblock.
-
-### Closed: Phase 10 design — reference
+### Closed: Phase 9 design — reference (Phase 10 closure narrative for posterity)
 
 Phase 9 function-level generics (monomorphization) + `Option(T)` synth + 6 stdlib helpers + length-prefix mangling migration is now closed (Round 1 design with Codex `fix-and-lock` twice — original critique then fix-up critique, Round 2 Codex implementation, Round 3 Claude+Codex independent reviews + Claude fix-up applying 3 of 4 coverage gaps inline). Phase 9 landed the Round 1 final lock with the following user-visible surface:
 
@@ -430,10 +473,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 8 close:
-- `git log --oneline` shows Phase 0–7 commits plus the Phase 8 close commit.
-- Working tree clean (after Phase 8 close commit).
-- `zig build` and `zig build test` are green (**388/389 passed, 1 skipped** in default build: 21 lexer + 36 parser + 80 interpreter + 29 effect_check + 71 type_check + 49 cli (1 skipped under LLVM-mode behavior pin) + 6 diagnostics_codes + 7 stdlib + 56 formatter + 34 lsp). With `-Dwith-llvm=true`: **418/420 passed, 2 skipped** (the +31 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
+After Phase 12 close:
+- `git log --oneline` shows Phase 0–10 commits plus the Phase 11+12 close commit (Phase 11 landed batched with Phase 12 since Phase 11's working tree was ready-for-commit when Phase 12 started).
+- Working tree clean (after Phase 12 close commit).
+- `zig build` and `zig build test` are green (**554/555 passed, 1 skipped** in default build: 22 lexer + 47 parser + 110 interpreter + 36 effect_check + 108 type_check + 68 cli (1 skipped under LLVM-mode behavior pin) + 13 diagnostics_codes + 27 stdlib + 63 formatter + 43 lsp + 18 import). With `-Dwith-llvm=true`: **612/614 passed, 2 skipped** (the +59 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -482,7 +525,25 @@ After Phase 8 close:
 - `./zig-out/bin/squidc check --format=text /tmp/redecl.sq` (with `enum Result(T) { ... }`) prints `type error: decl_redeclared: name `Result` is reserved by stdlib at <span>` and exits 1 (Phase 8 reserved-name diagnostic; no fake first-decl secondary).
 - `./zig-out/bin/squidc parse <user-only-program>.sq` does NOT emit `(enum Result ...)` or `(enum FsError ...)` prefixes (Phase 8: synthetic decls hidden from S-expression output via visible-decl filter).
 
-If any of those aren't true, fix that before starting Phase 9.
+- `./zig-out/bin/squidc check src/main.sq` walks the import graph from `main.sq` (Phase 11). Every transitively-imported file is parsed + typechecked; cross-file diagnostics carry `"file":<n>` JSON annotations.
+- `./zig-out/bin/squidc check missing.sq` (where `import "./missing"` resolves to a nonexistent file) emits NDJSON `phase:"import"` + `code:"IMP_NOT_FOUND"` and exits 1 (Phase 11).
+- `./zig-out/bin/squidc check a.sq` where `a` imports `b` and `b` imports `a` emits `code:"IMP_CIRCULAR"` with `cycle_files:[...]` (Phase 11).
+- `./zig-out/bin/squidc check escape.sq` (with `import "../../etc/passwd"`) emits `code:"IMP_PATH_ESCAPES_ROOT"` with the resolved canonical path and root_dir for clarity (Phase 11).
+- `./zig-out/bin/squidc check lib.sq` where lib declares `fn main() -> i64` and root does not declare `main` emits ONLY `TYP_MAIN_IN_NON_ROOT_FILE` (Phase 11; Round 3 fix-up suppresses the redundant `TYP_MAIN_MISSING`).
+- `./zig-out/bin/squidc compile src/main.sq -o out.ll` (LLVM build) lowers the merged multi-file module into a single `.ll`. Length-prefix mangling stays consistent across files; cross-file generic instantiation lowers correctly.
+- `./zig-out/bin/squidc fmt src/parser.sq` formats ONE file in isolation (does NOT walk imports). `import "./<path>"` renders at file top before fn/enum decls, with one blank line after the last import. Roundtrip-stable.
+- `./zig-out/bin/squidc parse src/main.sq` emits `(import "./parser")` lines as-is in S-expression output; synthetic stdlib decls stay hidden via the visible-decl filter.
+- `./zig-out/bin/squidc lsp` (Phase 11) resolves imports per-open-document on `didOpen`/`didChange` via `parseGraphWithOverlay`. Cross-file diagnostics published per-URI; `DiagnosticRelatedInformation` entries for cross-file secondary spans include the foreign file's URI + foreign line/col. Hover at imported-name positions returns the merged-module signature; hover filters by FileId for overlapping byte offsets across files.
+- A Phase 11 multi-file program where lib's generic fn returns `HashMap(K, _)` and root instantiates it with an unsupported K (e.g., `Vec(i64)`) emits `TYP_HASHMAP_UNSUPPORTED_KEY` with the primary span carrying lib's FileId (lift site) and `"site_span"` carrying root's FileId (terminal call site).
+
+- `./zig-out/bin/squidc run` on a fixture `match str_to_int("abc") { Result.err(NumError.invalid_format) => 0, _ => 1 }` exits 0 (Phase 12: strict-decimal parser rejects non-digit input).
+- `./zig-out/bin/squidc run` on a fixture `let _ = str_split(c_allocator(), "x", "")` produces `runtime error: str_split_empty_sep at <span>` on stderr and exits 1 (Phase 12: empty-separator trap routed via C runtime, byte-equal to interpreter).
+- `./zig-out/bin/squidc parse` on a fixture using all 5 new builtins emits `(call str_split ...)`, `(call str_index_of ...)`, `(call str_starts_with ...)`, `(call str_ends_with ...)`, `(call str_to_int ...)` in S-expression form (Phase 12).
+- `./zig-out/bin/squidc check` on a user fn `enum NumError { ... }` emits `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 12: NumError joins the reserved-name list at synth-decl [9]).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/wordfreq/wordfreq.{sq,c,rs,zig}` all print byte-equal `10698` (Phase 12 bench oracle).
+- `./zig-out/bin/squidc compile tests/cases/codegen/str_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 5 Phase 12 codegen fixtures.
+
+If any of those aren't true, fix that before starting Phase 13.
 
 ## Phase 2 errata (for posterity)
 

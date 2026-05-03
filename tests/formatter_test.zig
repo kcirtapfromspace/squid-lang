@@ -112,6 +112,27 @@ fn forEachSqFile(
 // Per-construct unit tests
 // ============================================================================
 
+test "import decl: basic" {
+    try expectFormat(
+        "import \"./lib\"\n",
+        "import \"./lib\"\n",
+    );
+}
+
+test "import decl: multiple imports stay at top" {
+    try expectFormat(
+        "import \"./a\"\nimport \"../b.sq\"\n",
+        "import \"./a\"\nimport \"../b.sq\"\n",
+    );
+}
+
+test "import decl: blank line separates imports from fn decls" {
+    try expectFormat(
+        "import \"./lib\"\nfn main() -> i64 { return 0 }\n",
+        "import \"./lib\"\n\nfn main() -> i64 {\n    return 0\n}\n",
+    );
+}
+
 test "fn decl: no params, single return" {
     try expectFormat(
         "fn main() -> i64 { return 0 }\n",

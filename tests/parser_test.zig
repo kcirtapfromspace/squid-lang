@@ -20,6 +20,13 @@ fn moduleFn(module: squid.Module, index: usize) !squid.FnDecl {
     };
 }
 
+fn moduleImport(module: squid.Module, index: usize) !squid.ImportDecl {
+    return switch (try visibleDecl(module, index)) {
+        .import => |decl| decl,
+        else => error.TestUnexpectedResult,
+    };
+}
+
 fn visibleDecl(module: squid.Module, index: usize) !squid.Decl {
     var seen: usize = 0;
     for (module.decls) |decl| {
@@ -68,6 +75,68 @@ fn expectIntArmBody(body: squid.ArmBody, value: i64) !void {
 
 fn readExample(path: []const u8) ![]u8 {
     return std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(std.math.maxInt(usize)));
+}
+
+test "import decl captures relative path" {
+    var result = try parseSource(
+        \\import "./parser"
+        \\fn main() -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    try testing.expectEqual(@as(usize, 2), visibleDeclCount(result.module));
+    const import_decl = try moduleImport(result.module, 0);
+    try testing.expectEqualStrings("./parser", import_decl.path);
+}
+
+test "multiple import decls parse before functions" {
+    var result = try parseSource(
+        \\import "./a"
+        \\import "../b.sq"
+        \\fn main() -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    try testing.expectEqualStrings("./a", (try moduleImport(result.module, 0)).path);
+    try testing.expectEqualStrings("../b.sq", (try moduleImport(result.module, 1)).path);
+}
+
+test "import-only file parses with parseFile" {
+    const source =
+        \\import "./lib"
+        \\
+    ;
+    var lexed = try squid.tokenize(testing.allocator, source);
+    defer lexed.deinit(testing.allocator);
+    var result = try squid.parseFile(testing.allocator, source, lexed.tokens);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    try testing.expectEqual(@as(usize, 1), result.module.decls.len);
+    try testing.expectEqualStrings("./lib", result.module.decls[0].import.path);
+}
+
+test "import after fn reports top-level-decl error" {
+    var result = try parseSource(
+        \\fn main() -> i64 { return 0 }
+        \\import "./late"
+        \\
+    );
+    defer result.deinit();
+    try testing.expect(result.errors.len >= 1);
+    try testing.expectEqual(squid.ParseErrorKind.expected_top_level_decl, result.errors[0].kind);
+}
+
+test "import requires string literal path" {
+    var result = try parseSource(
+        \\import 123
+        \\fn main() -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try testing.expect(result.errors.len >= 1);
+    try testing.expectEqual(squid.ParseErrorKind.expected_import_path, result.errors[0].kind);
 }
 
 test "literal exprs preserve int bool and decoded string text" {

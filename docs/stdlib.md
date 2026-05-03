@@ -1,8 +1,12 @@
 # Squid Stdlib
 
-This document is the Phase 10 source of truth for compiler-known stdlib
+This document is the Phase 12 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
+
+Synthetic stdlib declarations are injected only when parsing the root file.
+Imported files use `parseFile` and do not prepend their own copies. After graph
+merge, the root synthetic declarations are visible from every file.
 
 ## Builtins
 
@@ -15,6 +19,11 @@ builtins. The stdlib is not source-imported in v0; these names are registered in
 | `str_concat(a: allocator, x: str, y: str) -> str` | `!alloc` | allocates `x ++ y` |
 | `str_slice(a: allocator, s: str, start: i64, end: i64) -> str` | `!alloc` | allocates half-open byte slice `[start, end)`; traps on out-of-bounds |
 | `str_free(a: allocator, s: str) -> unit` | `!alloc` | frees allocator-owned strings |
+| `str_ends_with(s: str, suffix: str) -> bool` | none | byte suffix predicate; empty suffix is true |
+| `str_index_of(s: str, needle: str) -> Option(i64)` | none | first byte index or `Option.none`; empty needle returns `Option.some(0)` |
+| `str_split(a: allocator, s: str, sep: str) -> Vec(str)` | `!alloc` | eager byte split; elements borrow from `s`; traps when `sep` is empty |
+| `str_starts_with(s: str, prefix: str) -> bool` | none | byte prefix predicate; empty prefix is true |
+| `str_to_int(s: str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
 | `read_file(a: allocator, path: str) -> Result(str, FsError)` | `!fs !alloc` | reads entire file into allocator-owned bytes on `Result.ok`; filesystem errors return `Result.err(FsError.*)` |
 | `print(s: str) -> unit` | `!io` | writes bytes and newline |
 | `now() -> i64` | `!time` | monotonic nanoseconds |
@@ -88,12 +97,91 @@ the same fixed messages:
 runtime error: str_at oob: index <i> len <n>
 runtime error: str_slice oob: start <s> end <e> len <n>
 runtime error: alloc_failed
+runtime error: str_split_empty_sep at <start>..<end>
 ```
 
 All messages include a trailing newline and exit with status `1` in compiled
 code. `read_file` no longer traps on filesystem errors; it returns
 `Result.err(FsError.<variant>)`. Allocator OOM during `read_file` still traps as
 `alloc_failed`, matching the other allocator-returning builtins.
+
+## Phase 12 String Ops
+
+Phase 12 string operations are byte operations. Squid syntax is ASCII in v0:
+keywords, identifiers, operators, delimiters, and whitespace are ASCII. String
+literal contents are arbitrary bytes and are passed through as opaque byte
+strings. These builtins do not validate UTF-8 and do not know about Unicode
+scalar values or grapheme clusters.
+
+`str_starts_with` and `str_ends_with` compare byte prefixes/suffixes. Empty
+prefixes and suffixes are true, including on an empty input string.
+
+`str_index_of(s, needle)` returns `Option.some(i)` with the first matching byte
+offset, or `Option.none` when no match exists. The empty needle matches at byte
+offset `0`, including in the empty string. The v0 implementation is a simple
+byte loop, not a substring-search optimized algorithm.
+
+`str_split(a, s, sep)` eagerly returns a `Vec(str)`. Consecutive separators,
+leading separators, and trailing separators produce empty elements. Splitting
+the empty string on a non-empty separator returns a one-element Vec containing
+the empty string. A multi-byte separator is matched as a byte sequence with no
+overlap rescan. Passing an empty separator traps with:
+
+```text
+runtime error: str_split_empty_sep at <start>..<end>
+```
+
+The returned Vec owns only its backbone. Each element is a slice descriptor that
+borrows from the input `s`; element bytes are not copied. The locked lifetime
+recipe is: free the Vec before freeing the source it borrows from.
+
+```squid
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let source = match read_file(a, "input.txt") {
+        Result.ok(s) => s,
+        Result.err(_) => "",
+    }
+    let parts = str_split(a, source, ",")
+    let n = vec_len(parts)
+    vec_free(parts)
+    str_free(a, source)
+    return n
+}
+```
+
+Storing split elements in a `HashMap(str, _)` extends the required lifetime of
+the source string through every map probe/get/insert that hashes those keys.
+Free the map first, then the split Vec, then the source:
+
+```squid
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let source = match read_file(a, "input.txt") {
+        Result.ok(s) => s,
+        Result.err(_) => "",
+    }
+    let parts = str_split(a, source, ",")
+    let map: HashMap(str, i64) = hashmap_new(a)
+    hashmap_insert(map, match vec_get(parts, 0) {
+        Option.some(s) => s,
+        Option.none => "",
+    }, 1)
+    hashmap_free(map)
+    vec_free(parts)
+    str_free(a, source)
+    return 0
+}
+```
+
+This is documentation-only; the v0 type system does not track borrow
+provenance.
+
+`str_to_int(s)` accepts only `^[+-]?[0-9]+$` over ASCII bytes. Empty input,
+bare signs, whitespace, radix prefixes, and trailing garbage return
+`Result.err(NumError.invalid_format)`. Positive values greater than
+`9223372036854775807` return `NumError.overflow`; negative values less than
+`-9223372036854775808` return `NumError.underflow`. Leading zeros are accepted.
 
 ## File Errors
 
@@ -121,9 +209,19 @@ enum Option(T) {
 }
 ```
 
-`Result`, `FsError`, `Option`, `Vec`, and `HashMap` are reserved stdlib type names. User
-declarations with those names produce `TYP_DECL_REDECLARED` with
-`reserved_by_stdlib=true`.
+`NumError` is a synthetic stdlib enum with payload-less variants:
+
+```squid
+enum NumError {
+    invalid_format,
+    overflow,
+    underflow,
+}
+```
+
+`Result`, `FsError`, `Option`, `NumError`, `Vec`, and `HashMap` are reserved
+stdlib type names. User declarations with those names produce
+`TYP_DECL_REDECLARED` with `reserved_by_stdlib=true`.
 
 ## Generic Helpers
 

@@ -1,0 +1,6 @@
+import "./diamond_a"
+import "./diamond_b"
+
+fn main() -> i64 {
+    return from_a() + from_b()
+}

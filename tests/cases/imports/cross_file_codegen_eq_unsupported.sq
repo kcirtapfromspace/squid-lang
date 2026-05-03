@@ -1,0 +1,5 @@
+import "./cross_file_codegen_eq_unsupported_lib"
+
+fn main() !io -> i64 {
+    return same_unit()
+}

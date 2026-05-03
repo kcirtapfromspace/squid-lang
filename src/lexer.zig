@@ -24,6 +24,7 @@ pub const LexResult = struct {
 const keywords = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "fn", .kw_fn },
     .{ "enum", .kw_enum },
+    .{ "import", .kw_import },
     .{ "let", .kw_let },
     .{ "return", .kw_return },
     .{ "defer", .kw_defer },

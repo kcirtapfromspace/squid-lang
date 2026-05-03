@@ -56,9 +56,10 @@ fn expectClean(allocator: std.mem.Allocator, source: []const u8) !void {
     }
 }
 
-fn sliceForSpan(source: []const u8, span: squid.Span) []const u8 {
-    const start: usize = @intCast(span.start);
-    const end: usize = @intCast(span.end);
+fn sliceForSpan(source: []const u8, span: anytype) []const u8 {
+    const raw = if (@TypeOf(span) == squid.FileSpan) span.span else span;
+    const start: usize = @intCast(raw.start);
+    const end: usize = @intCast(raw.end);
     return source[start..end];
 }
 
@@ -111,6 +112,65 @@ fn expectErrors(
             },
         }
     }
+}
+
+const GraphFixture = struct {
+    path: []const u8,
+    source: []const u8,
+};
+
+fn writeGraphFixtures(
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) ![]const u8 {
+    for (fixtures) |fixture| {
+        if (std.fs.path.dirname(fixture.path)) |dir| {
+            try tmp.dir.createDirPath(testing.io, dir);
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.path, .data = fixture.source });
+    }
+    const len = try tmp.dir.realPathFile(testing.io, root_path, path_buf);
+    return path_buf[0..len];
+}
+
+fn parseFixtureGraph(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) !squid.GraphParseResult {
+    const root = try writeGraphFixtures(tmp, fixtures, root_path, path_buf);
+    return squid.parseGraph(testing.io, allocator, root);
+}
+
+fn expectGraphFrontendClean(graph: squid.GraphParseResult) !void {
+    try testing.expectEqual(@as(usize, 0), graph.import_errors.len);
+    for (graph.files) |file| {
+        try testing.expectEqual(@as(usize, 0), file.lex_result.errors.len);
+        if (file.parse_result) |parse_result| {
+            try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+        }
+    }
+}
+
+const GraphCheckOutcome = struct {
+    merged: squid.MergeResult,
+    check_result: squid.StaticCheckResult,
+
+    fn deinit(self: *GraphCheckOutcome) void {
+        self.check_result.deinit();
+    }
+};
+
+fn checkFixtureGraph(allocator: std.mem.Allocator, graph: *squid.GraphParseResult) !GraphCheckOutcome {
+    try expectGraphFrontendClean(graph.*);
+    const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+    var check_result = try squid.checkGraph(allocator, &merged.module, &merged.graph);
+    errdefer check_result.deinit();
+    return .{ .merged = merged, .check_result = check_result };
 }
 
 test "fib is effect-clean" {
@@ -662,4 +722,99 @@ test "collections: vec_get is pure" {
         \\fn main() -> i64 { return 0 }
     ;
     try expectClean(testing.allocator, source);
+}
+
+test "string phase 12 builtin effects are locked" {
+    const source =
+        \\fn pure_ops() -> i64 {
+        \\    let a = str_starts_with("abc", "a")
+        \\    let b = str_ends_with("abc", "c")
+        \\    let c = str_index_of("abc", "b")
+        \\    let d = str_to_int("42")
+        \\    return 0
+        \\}
+        \\fn split_without_alloc(a: allocator) -> i64 {
+        \\    let _ = str_split(a, "a,b", ",")
+        \\    return 0
+        \\}
+        \\fn main() -> i64 { return pure_ops() + split_without_alloc(c_allocator()) }
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "str_split(a, \"a,b\", \",\")",
+            .fn_name_slice = "split_without_alloc",
+        } },
+    });
+}
+
+test "imports: cross-file fn call propagates missing io effect" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return noisy() }\n" },
+        .{ .path = "lib.sq", .source = "fn noisy() !io -> i64 {\n    print(\"x\")\n    return 1\n}\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    try testing.expectEqual(@as(usize, 0), checked.check_result.type_errors.len);
+    try testing.expectEqual(@as(usize, 1), checked.check_result.effect_errors.len);
+    switch (checked.check_result.effect_errors[0]) {
+        .missing_effect => |x| {
+            try testing.expectEqual(squid.Effect.io, x.effect);
+            try testing.expectEqual(@as(squid.FileId, 0), x.call_span.file);
+        },
+        else => return error.UnexpectedEffectError,
+    }
+}
+
+test "imports: contract effect collector sees imported helper effects" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn guarded() -> i64\n    requires ok()\n{\n    return 1\n}\nfn main() -> i64 { return guarded() }\n" },
+        .{ .path = "lib.sq", .source = "fn ok() !io -> bool {\n    print(\"checking\")\n    return true\n}\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    try testing.expectEqual(@as(usize, 1), checked.check_result.type_errors.len);
+    switch (checked.check_result.type_errors[0]) {
+        .contract_has_effects => |x| {
+            try testing.expectEqual(squid.ContractKind.requires_, x.clause_kind);
+            try testing.expect(x.effects.contains(.io));
+            try testing.expectEqual(@as(squid.FileId, 0), x.span.file);
+        },
+        else => return error.UnexpectedTypeError,
+    }
+}
+
+test "imports: effect lookup respects direct visibility boundary" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./b\"\nimport \"./c\"\nfn main() -> i64 { return bar() }\n" },
+        .{ .path = "b.sq", .source = "fn bar() -> i64 { return foo() }\n" },
+        .{ .path = "c.sq", .source = "fn foo() !io -> i64 {\n    print(\"hidden\")\n    return 1\n}\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    try testing.expectEqual(@as(usize, 1), checked.check_result.type_errors.len);
+    const kind: squid.TypeErrorKind = checked.check_result.type_errors[0];
+    try testing.expectEqual(squid.TypeErrorKind.undefined_function, kind);
+    try testing.expectEqual(@as(usize, 0), checked.check_result.effect_errors.len);
 }

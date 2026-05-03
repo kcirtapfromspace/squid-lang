@@ -1,0 +1,6 @@
+import "./cross_file_hashmap_unsupported_lib"
+
+fn main() -> i64 {
+    let b: Box(bool) = Box.empty
+    return 0
+}

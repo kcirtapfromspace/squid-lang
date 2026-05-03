@@ -50,7 +50,7 @@ pub fn run(io: Io, gpa: Allocator, args: LspArgs) !u8 {
     }
     defer if (log_writer_storage) |*log_writer| log_writer.interface.flush() catch {};
 
-    var server = Server.init(gpa, &stdout_writer.interface, if (log_writer_storage) |*log_writer| &log_writer.interface else null);
+    var server = Server.init(io, gpa, &stdout_writer.interface, if (log_writer_storage) |*log_writer| &log_writer.interface else null);
     defer server.deinit();
 
     return server.loop(&stdin_reader.interface);
@@ -81,6 +81,7 @@ const Request = struct {
 };
 
 const Server = struct {
+    io: Io,
     gpa: Allocator,
     stdout: *Io.Writer,
     log: ?*Io.Writer,
@@ -89,8 +90,9 @@ const Server = struct {
     initialized: bool = false,
     shutdown_received: bool = false,
 
-    fn init(gpa: Allocator, stdout: *Io.Writer, log: ?*Io.Writer) Server {
+    fn init(io: Io, gpa: Allocator, stdout: *Io.Writer, log: ?*Io.Writer) Server {
         return .{
+            .io = io,
             .gpa = gpa,
             .stdout = stdout,
             .log = log,
@@ -221,7 +223,7 @@ const Server = struct {
         const text = stringField(td, "text") orelse return error.InvalidParams;
         const version = optionalI64Field(td, "version");
         try self.upsertDoc(uri, text, version);
-        if (self.initialized) try self.publishDiagnostics(uri);
+        if (self.initialized) try self.publishDiagnosticsForOpenDocs(uri);
     }
 
     fn didChange(self: *Server, params: JsonValue) HandlerError!void {
@@ -232,7 +234,7 @@ const Server = struct {
         if (changes.items.len == 0) return error.InvalidParams;
         const text = stringField(changes.items[0], "text") orelse return error.InvalidParams;
         try self.upsertDoc(uri, text, version);
-        if (self.initialized) try self.publishDiagnostics(uri);
+        if (self.initialized) try self.publishDiagnosticsForOpenDocs(uri);
     }
 
     fn didClose(self: *Server, params: JsonValue) HandlerError!void {
@@ -263,7 +265,67 @@ const Server = struct {
         });
     }
 
+    fn publishDiagnosticsForOpenDocs(self: *Server, changed_uri: []const u8) HandlerError!void {
+        try self.publishDiagnostics(changed_uri);
+        var it = self.docs.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.eql(u8, entry.key_ptr.*, changed_uri)) continue;
+            try self.publishDiagnostics(entry.key_ptr.*);
+        }
+    }
+
+    fn buildSourceOverlay(self: *Server, arena: Allocator) !squid.SourceOverlay {
+        var paths: std.ArrayList([]const u8) = .empty;
+        var sources: std.ArrayList([]const u8) = .empty;
+        var it = self.docs.iterator();
+        while (it.next()) |entry| {
+            const path = fileUriPath(entry.key_ptr.*) orelse continue;
+            try paths.append(arena, try canonicalPath(arena, path));
+            try sources.append(arena, entry.value_ptr.source);
+        }
+        return .{
+            .paths = try paths.toOwnedSlice(arena),
+            .sources = try sources.toOwnedSlice(arena),
+        };
+    }
+
+    fn graphUris(self: *Server, arena: Allocator, files: []const squid.ParsedFile) ![]const []const u8 {
+        var uris = try arena.alloc([]const u8, files.len);
+        for (files, 0..) |file, i| {
+            uris[i] = (try self.uriForCanonicalPath(arena, file.canonical_path)) orelse
+                try std.fmt.allocPrint(arena, "file://{s}", .{file.canonical_path});
+        }
+        return uris;
+    }
+
+    fn uriForCanonicalPath(self: *Server, arena: Allocator, canonical_path: []const u8) !?[]const u8 {
+        var it = self.docs.iterator();
+        while (it.next()) |entry| {
+            const path = fileUriPath(entry.key_ptr.*) orelse continue;
+            const canonical = try canonicalPath(arena, path);
+            if (std.mem.eql(u8, canonical, canonical_path)) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
+    fn fileIdForUri(self: *Server, arena: Allocator, files: []const squid.ParsedFile, uri: []const u8) !?squid.FileId {
+        _ = self;
+        const path = fileUriPath(uri) orelse return null;
+        const canonical = try canonicalPath(arena, path);
+        for (files) |file| {
+            if (std.mem.eql(u8, file.canonical_path, canonical)) return file.id;
+        }
+        return null;
+    }
+
+    fn versionForUri(self: *Server, uri: []const u8) ?i64 {
+        if (self.docs.get(uri)) |doc| return doc.version;
+        return null;
+    }
+
     fn publishDiagnostics(self: *Server, uri: []const u8) HandlerError!void {
+        if (try self.publishGraphDiagnostics(uri)) return;
+
         const doc = self.docs.get(uri) orelse return;
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
@@ -314,6 +376,91 @@ const Server = struct {
         try self.finishAndSend(&body.writer, "]}}");
     }
 
+    fn publishGraphDiagnostics(self: *Server, uri: []const u8) HandlerError!bool {
+        const root_path = fileUriPath(uri) orelse return false;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const overlay = try self.buildSourceOverlay(arena);
+        var graph = squid.parseGraphWithOverlay(self.io, self.gpa, root_path, overlay) catch return false;
+        defer graph.deinit();
+        if (graph.files.len == 0) return false;
+
+        const uris = try self.graphUris(arena, graph.files);
+        var sources = try arena.alloc([]const u8, graph.files.len);
+        var line_starts = try arena.alloc(LineStarts, graph.files.len);
+        for (graph.files, 0..) |file, i| {
+            sources[i] = file.source;
+            line_starts[i] = try LineStarts.build(arena, file.source);
+        }
+        const lsp_sources: LspSourceContext = .{
+            .uris = uris,
+            .sources = sources,
+            .line_starts = line_starts,
+        };
+
+        var merged: squid.MergeResult = undefined;
+        var check_result: ?squid.StaticCheckResult = null;
+        defer if (check_result) |*result| result.deinit();
+        if (!graphHasFrontendErrors(&graph)) {
+            merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+            check_result = try squid.checkGraph(self.gpa, &merged.module, &merged.graph);
+        }
+
+        for (graph.files, 0..) |file, file_index| {
+            var body: std.Io.Writer.Allocating = .init(self.gpa);
+            defer body.deinit();
+            const file_uri = uris[file_index];
+            try self.writePublishDiagnosticsStart(&body.writer, file_uri, self.versionForUri(file_uri));
+            var first = true;
+
+            if (file.lex_result.errors.len > 0) {
+                for (file.lex_result.errors) |err| {
+                    var diag = try diagnostics.buildLex(arena, file.source, err);
+                    annotateDiagnosticPrimaryFile(&diag, file.id);
+                    try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+                }
+            } else if (file.parse_result) |parse_result| {
+                if (parse_result.errors.len > 0) {
+                    for (parse_result.errors) |err| {
+                        var diag = try diagnostics.buildParse(arena, file.source, err);
+                        annotateDiagnosticPrimaryFile(&diag, file.id);
+                        try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+                    }
+                }
+            }
+
+            for (graph.import_errors) |err| {
+                const import_span = importErrorSpan(err);
+                if (import_span.file != file.id) continue;
+                const diag = try diagnostics.buildImport(arena, err);
+                try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+            }
+
+            if (check_result) |*result| {
+                if (result.type_errors.len > 0) {
+                    for (result.type_errors) |err| {
+                        const diag = try diagnostics.buildTypeFiles(arena, graph.files, &merged.module, err);
+                        const primary = diag.primary orelse continue;
+                        if (primary.file != file.id) continue;
+                        try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+                    }
+                } else {
+                    for (result.effect_errors) |err| {
+                        const diag = try diagnostics.buildEffectFiles(arena, graph.files, err);
+                        const primary = diag.primary orelse continue;
+                        if (primary.file != file.id) continue;
+                        try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+                    }
+                }
+            }
+
+            try self.finishAndSend(&body.writer, "]}}");
+        }
+        return true;
+    }
+
     fn publishDiagnosticsEmpty(self: *Server, uri: []const u8, version: ?i64) HandlerError!void {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
@@ -340,6 +487,8 @@ const Server = struct {
             try self.sendRawResult(id, "null");
             return;
         };
+
+        if (try self.hoverGraph(id, parsed, doc)) return;
 
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
@@ -373,6 +522,7 @@ const Server = struct {
             arena,
             &parse_result.module,
             &check_result,
+            .{},
             target,
             byte_offset,
         ) orelse {
@@ -389,6 +539,54 @@ const Server = struct {
         try writeRange(&body.writer, doc.source, line_starts, hover_value.span);
         try body.writer.writeAll("}}");
         try self.sendBody(try body.toOwnedSlice());
+    }
+
+    fn hoverGraph(self: *Server, id: RequestId, parsed: TextDocumentPosition, doc: DocState) HandlerError!bool {
+        const root_path = fileUriPath(parsed.uri) orelse return false;
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const overlay = try self.buildSourceOverlay(arena);
+        var graph = squid.parseGraphWithOverlay(self.io, self.gpa, root_path, overlay) catch return false;
+        defer graph.deinit();
+        if (graphHasFrontendErrors(&graph)) return false;
+
+        const file_id = (try self.fileIdForUri(arena, graph.files, parsed.uri)) orelse return false;
+        const line_starts = try LineStarts.build(arena, doc.source);
+        const byte_offset = source_map.positionToByte(line_starts, doc.source, parsed.position, .utf16);
+
+        const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+        var check_result = try squid.checkGraph(self.gpa, &merged.module, &merged.graph);
+        defer check_result.deinit();
+
+        const search: HoverSearch = .{ .graph = &merged.graph, .file_id = file_id };
+        const target = findHoverTargetWithSearch(&merged.module, search, byte_offset) orelse {
+            try self.sendRawResult(id, "null");
+            return true;
+        };
+        const hover_value = try buildHoverValue(
+            arena,
+            &merged.module,
+            &check_result,
+            search,
+            target,
+            byte_offset,
+        ) orelse {
+            try self.sendRawResult(id, "null");
+            return true;
+        };
+
+        var body: std.Io.Writer.Allocating = .init(self.gpa);
+        defer body.deinit();
+        try writeResponsePrefix(&body.writer, id);
+        try body.writer.writeAll("\"result\":{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        try writeJsonString(&body.writer, hover_value.value);
+        try body.writer.writeAll("},\"range\":");
+        try writeRange(&body.writer, doc.source, line_starts, hover_value.span);
+        try body.writer.writeAll("}}");
+        try self.sendBody(try body.toOwnedSlice());
+        return true;
     }
 
     fn formatting(self: *Server, id: RequestId, params: JsonValue) HandlerError!void {
@@ -522,9 +720,20 @@ pub const HoverTarget = union(enum) {
     },
 };
 
+const HoverSearch = struct {
+    graph: ?*const squid.GraphContext = null,
+    file_id: squid.FileId = 0,
+};
+
 pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarget {
-    for (module.decls) |*decl| {
+    return findHoverTargetWithSearch(module, .{}, byte_offset);
+}
+
+fn findHoverTargetWithSearch(module: *const squid.Module, search: HoverSearch, byte_offset: u32) ?HoverTarget {
+    for (module.decls, 0..) |*decl, decl_index| {
+        if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl.*) {
+            .import => {},
             .fn_ => |*fn_decl| {
                 if (contains(fn_decl.name_span, byte_offset)) return .{ .fn_name = fn_decl };
                 for (fn_decl.type_params, 0..) |param, i| {
@@ -537,7 +746,7 @@ pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarg
                 }
                 if (findHoverTargetInTypeExpr(fn_decl, fn_decl.return_type, byte_offset)) |target| return target;
                 for (fn_decl.contracts) |contract| {
-                    if (findHoverTargetInExpr(module, fn_decl, contract.expr, byte_offset)) |target| return target;
+                    if (findHoverTargetInExpr(module, search, fn_decl, contract.expr, byte_offset)) |target| return target;
                 }
             },
             .enum_ => |*enum_decl| {
@@ -551,16 +760,17 @@ pub fn findHoverTarget(module: *const squid.Module, byte_offset: u32) ?HoverTarg
         }
     }
 
-    for (module.decls) |*decl| {
+    for (module.decls, 0..) |*decl, decl_index| {
+        if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl.*) {
-            .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, fn_decl, fn_decl.body, byte_offset)) |target| return target,
-            .enum_ => {},
+            .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, search, fn_decl, fn_decl.body, byte_offset)) |target| return target,
+            .enum_, .import => {},
         }
     }
     return null;
 }
 
-fn findHoverTargetInBlock(module: *const squid.Module, fn_decl: *const squid.FnDecl, block: squid.Block, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInBlock(module: *const squid.Module, search: HoverSearch, fn_decl: *const squid.FnDecl, block: squid.Block, byte_offset: u32) ?HoverTarget {
     if (!contains(block.span, byte_offset)) return null;
     for (block.stmts) |stmt| {
         switch (stmt) {
@@ -568,76 +778,76 @@ fn findHoverTargetInBlock(module: *const squid.Module, fn_decl: *const squid.FnD
                 if (node.type_ann) |type_ann| {
                     if (findHoverTargetInTypeExpr(fn_decl, type_ann, byte_offset)) |target| return target;
                 }
-                if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target;
             },
-            .return_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
-            .defer_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
+            .return_ => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target,
+            .defer_ => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.expr, byte_offset)) |target| return target,
             .if_ => |node| {
-                if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
-                if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, search, fn_decl, node.cond, byte_offset)) |target| return target;
+                if (findHoverTargetInBlock(module, search, fn_decl, node.then_block, byte_offset)) |target| return target;
                 if (node.else_branch) |branch| switch (branch) {
-                    .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
-                    .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
+                    .block => |else_block| if (findHoverTargetInBlock(module, search, fn_decl, else_block, byte_offset)) |target| return target,
+                    .if_ => |nested| if (findHoverTargetInIf(module, search, fn_decl, nested, byte_offset)) |target| return target,
                 };
             },
             .while_ => |node| {
-                if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
-                if (findHoverTargetInBlock(module, fn_decl, node.body, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, search, fn_decl, node.cond, byte_offset)) |target| return target;
+                if (findHoverTargetInBlock(module, search, fn_decl, node.body, byte_offset)) |target| return target;
             },
-            .assign => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
-            .expr => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
+            .assign => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target,
+            .expr => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.expr, byte_offset)) |target| return target,
         }
     }
     return null;
 }
 
-fn findHoverTargetInIf(module: *const squid.Module, fn_decl: *const squid.FnDecl, node: *const squid.IfStmt, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInIf(module: *const squid.Module, search: HoverSearch, fn_decl: *const squid.FnDecl, node: *const squid.IfStmt, byte_offset: u32) ?HoverTarget {
     if (!contains(node.span, byte_offset)) return null;
-    if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
-    if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
+    if (findHoverTargetInExpr(module, search, fn_decl, node.cond, byte_offset)) |target| return target;
+    if (findHoverTargetInBlock(module, search, fn_decl, node.then_block, byte_offset)) |target| return target;
     if (node.else_branch) |branch| switch (branch) {
-        .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
-        .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
+        .block => |else_block| if (findHoverTargetInBlock(module, search, fn_decl, else_block, byte_offset)) |target| return target,
+        .if_ => |nested| if (findHoverTargetInIf(module, search, fn_decl, nested, byte_offset)) |target| return target,
     };
     return null;
 }
 
-fn findHoverTargetInExpr(module: *const squid.Module, fn_decl: *const squid.FnDecl, expr: *const squid.Expr, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInExpr(module: *const squid.Module, search: HoverSearch, fn_decl: *const squid.FnDecl, expr: *const squid.Expr, byte_offset: u32) ?HoverTarget {
     if (!contains(exprSpan(expr), byte_offset)) return null;
     switch (expr.*) {
         .binary => |node| {
-            if (findHoverTargetInExpr(module, fn_decl, node.lhs, byte_offset)) |target| return target;
-            if (findHoverTargetInExpr(module, fn_decl, node.rhs, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.lhs, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.rhs, byte_offset)) |target| return target;
         },
-        .unary => |node| if (findHoverTargetInExpr(module, fn_decl, node.operand, byte_offset)) |target| return target,
+        .unary => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.operand, byte_offset)) |target| return target,
         .call => |node| {
             if (contains(node.callee.span, byte_offset)) {
-                if (findFnDecl(module, node.callee.name)) |decl| return .{ .fn_call = .{ .decl = decl, .call_expr = expr } };
+                if (findFnDecl(module, search, node.callee.name)) |decl| return .{ .fn_call = .{ .decl = decl, .call_expr = expr } };
                 if (squid.lookupIndex(node.callee.name) != null) return .{ .builtin_call = .{
                     .name = node.callee.name,
                     .call_expr = expr,
                 } };
             }
             for (node.args) |arg| {
-                if (findHoverTargetInExpr(module, fn_decl, arg, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, search, fn_decl, arg, byte_offset)) |target| return target;
             }
         },
         .variant_ctor => |node| {
             if (contains(node.enum_name_span, byte_offset) or contains(node.variant_name_span, byte_offset)) {
-                if (findEnumDecl(module, node.enum_name)) |decl| {
+                if (findEnumDecl(module, search, node.enum_name)) |decl| {
                     if (variantIndex(decl, node.variant_name)) |index| {
                         return .{ .variant_ctor = .{ .decl = decl, .variant_index = @intCast(index) } };
                     }
                 }
             }
             for (node.args) |arg| {
-                if (findHoverTargetInExpr(module, fn_decl, arg, byte_offset)) |target| return target;
+                if (findHoverTargetInExpr(module, search, fn_decl, arg, byte_offset)) |target| return target;
             }
         },
         .match_ => |node| {
-            if (findHoverTargetInExpr(module, fn_decl, node.scrutinee, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.scrutinee, byte_offset)) |target| return target;
             for (node.arms) |arm| {
-                if (findHoverTargetInArmBody(module, fn_decl, arm.body, byte_offset)) |target| return target;
+                if (findHoverTargetInArmBody(module, search, fn_decl, arm.body, byte_offset)) |target| return target;
             }
         },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
@@ -645,43 +855,43 @@ fn findHoverTargetInExpr(module: *const squid.Module, fn_decl: *const squid.FnDe
     return .{ .expr = expr };
 }
 
-fn findHoverTargetInArmBody(module: *const squid.Module, fn_decl: *const squid.FnDecl, body: squid.ArmBody, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInArmBody(module: *const squid.Module, search: HoverSearch, fn_decl: *const squid.FnDecl, body: squid.ArmBody, byte_offset: u32) ?HoverTarget {
     return switch (body) {
-        .expr => |expr| findHoverTargetInExpr(module, fn_decl, expr, byte_offset),
+        .expr => |expr| findHoverTargetInExpr(module, search, fn_decl, expr, byte_offset),
         .block => |block| blk: {
             if (!contains(block.span, byte_offset)) break :blk null;
             for (block.stmts) |stmt| {
-                if (findHoverTargetInStmt(module, fn_decl, stmt, byte_offset)) |target| break :blk target;
+                if (findHoverTargetInStmt(module, search, fn_decl, stmt, byte_offset)) |target| break :blk target;
             }
-            break :blk findHoverTargetInExpr(module, fn_decl, block.value, byte_offset);
+            break :blk findHoverTargetInExpr(module, search, fn_decl, block.value, byte_offset);
         },
     };
 }
 
-fn findHoverTargetInStmt(module: *const squid.Module, fn_decl: *const squid.FnDecl, stmt: squid.Stmt, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInStmt(module: *const squid.Module, search: HoverSearch, fn_decl: *const squid.FnDecl, stmt: squid.Stmt, byte_offset: u32) ?HoverTarget {
     switch (stmt) {
         .let_ => |node| {
             if (node.type_ann) |type_ann| {
                 if (findHoverTargetInTypeExpr(fn_decl, type_ann, byte_offset)) |target| return target;
             }
-            if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target;
         },
-        .return_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
-        .defer_ => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
+        .return_ => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target,
+        .defer_ => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.expr, byte_offset)) |target| return target,
         .if_ => |node| {
-            if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
-            if (findHoverTargetInBlock(module, fn_decl, node.then_block, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, search, fn_decl, node.then_block, byte_offset)) |target| return target;
             if (node.else_branch) |branch| switch (branch) {
-                .block => |else_block| if (findHoverTargetInBlock(module, fn_decl, else_block, byte_offset)) |target| return target,
-                .if_ => |nested| if (findHoverTargetInIf(module, fn_decl, nested, byte_offset)) |target| return target,
+                .block => |else_block| if (findHoverTargetInBlock(module, search, fn_decl, else_block, byte_offset)) |target| return target,
+                .if_ => |nested| if (findHoverTargetInIf(module, search, fn_decl, nested, byte_offset)) |target| return target,
             };
         },
         .while_ => |node| {
-            if (findHoverTargetInExpr(module, fn_decl, node.cond, byte_offset)) |target| return target;
-            if (findHoverTargetInBlock(module, fn_decl, node.body, byte_offset)) |target| return target;
+            if (findHoverTargetInExpr(module, search, fn_decl, node.cond, byte_offset)) |target| return target;
+            if (findHoverTargetInBlock(module, search, fn_decl, node.body, byte_offset)) |target| return target;
         },
-        .assign => |node| if (findHoverTargetInExpr(module, fn_decl, node.value, byte_offset)) |target| return target,
-        .expr => |node| if (findHoverTargetInExpr(module, fn_decl, node.expr, byte_offset)) |target| return target,
+        .assign => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.value, byte_offset)) |target| return target,
+        .expr => |node| if (findHoverTargetInExpr(module, search, fn_decl, node.expr, byte_offset)) |target| return target,
     }
     return null;
 }
@@ -713,6 +923,7 @@ fn buildHoverValue(
     arena: Allocator,
     module: *const squid.Module,
     check_result: *const squid.StaticCheckResult,
+    search: HoverSearch,
     target: HoverTarget,
     byte_offset: u32,
 ) !?HoverValue {
@@ -724,7 +935,7 @@ fn buildHoverValue(
         },
         .fn_name => |decl| return .{
             .value = try fnSignature(arena, decl),
-            .span = fnHoverSpan(module, byte_offset, decl),
+            .span = fnHoverSpan(module, search, byte_offset, decl),
         },
         .fn_call => |call| {
             if (check_result.fn_call_instantiations.get(call.call_expr)) |instantiation| {
@@ -751,7 +962,7 @@ fn buildHoverValue(
             .span = builtin.span,
         },
         .variant_ctor => |ctor| {
-            if (findDeepestExpr(module, byte_offset)) |expr| {
+            if (findDeepestExpr(module, search, byte_offset)) |expr| {
                 if (check_result.typeOf(expr)) |ty| {
                     if (!isErrType(ty)) {
                         return .{ .value = try typeString(arena, module, ty), .span = exprSpan(expr) };
@@ -773,8 +984,9 @@ fn buildHoverValue(
     }
 }
 
-fn findDeepestExpr(module: *const squid.Module, byte_offset: u32) ?*const squid.Expr {
-    for (module.decls) |decl| {
+fn findDeepestExpr(module: *const squid.Module, search: HoverSearch, byte_offset: u32) ?*const squid.Expr {
+    for (module.decls, 0..) |decl, decl_index| {
+        if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl) {
             .fn_ => |fn_decl| {
                 for (fn_decl.contracts) |contract| {
@@ -782,7 +994,7 @@ fn findDeepestExpr(module: *const squid.Module, byte_offset: u32) ?*const squid.
                 }
                 if (findDeepestExprInBlock(fn_decl.body, byte_offset)) |expr| return expr;
             },
-            .enum_ => {},
+            .enum_, .import => {},
         }
     }
     return null;
@@ -886,8 +1098,8 @@ fn findDeepestExprInStmt(stmt: squid.Stmt, byte_offset: u32) ?*const squid.Expr 
     return null;
 }
 
-fn fnHoverSpan(module: *const squid.Module, byte_offset: u32, decl: *const squid.FnDecl) Span {
-    if (findDeepestExpr(module, byte_offset)) |expr| {
+fn fnHoverSpan(module: *const squid.Module, search: HoverSearch, byte_offset: u32, decl: *const squid.FnDecl) Span {
+    if (findDeepestExpr(module, search, byte_offset)) |expr| {
         switch (expr.*) {
             .call => |node| {
                 if (std.mem.eql(u8, node.callee.name, decl.name) and contains(node.callee.span, byte_offset)) {
@@ -1037,6 +1249,50 @@ fn jsonI64(value: JsonValue) ?i64 {
     };
 }
 
+fn fileUriPath(uri: []const u8) ?[]const u8 {
+    const prefix = "file://";
+    if (!std.mem.startsWith(u8, uri, prefix)) return null;
+    var path = uri[prefix.len..];
+    if (std.mem.startsWith(u8, path, "localhost/")) path = path["localhost".len..];
+    return path;
+}
+
+fn canonicalPath(arena: Allocator, path: []const u8) ![]const u8 {
+    return std.fs.path.resolve(arena, &.{path});
+}
+
+fn graphHasFrontendErrors(graph: *const squid.GraphParseResult) bool {
+    if (graph.import_errors.len != 0) return true;
+    for (graph.files) |file| {
+        if (file.lex_result.errors.len != 0) return true;
+        if (file.parse_result) |parse_result| {
+            if (parse_result.errors.len != 0) return true;
+        }
+    }
+    return false;
+}
+
+fn importErrorSpan(err: squid.ImportError) squid.FileSpan {
+    return switch (err) {
+        .not_found => |x| x.import_span,
+        .circular => |x| x.import_span,
+        .path_escapes_root => |x| x.import_span,
+    };
+}
+
+fn annotateDiagnosticPrimaryFile(diag: *diagnostics.StructuredDiagnostic, file_id: squid.FileId) void {
+    if (file_id == 0) return;
+    if (diag.primary) |primary| {
+        diag.primary = .{ .span = primary.span, .file = file_id };
+    }
+}
+
+const LspSourceContext = struct {
+    uris: []const []const u8,
+    sources: []const []const u8,
+    line_starts: []const LineStarts,
+};
+
 fn writeLspDiagnostic(
     w: *Io.Writer,
     uri: []const u8,
@@ -1052,7 +1308,8 @@ fn writeLspDiagnostic(
     }
 
     try w.writeAll("{\"range\":");
-    try writeRange(w, source, line_starts, diag.primary orelse .{ .start = 0, .end = 0 });
+    const primary = if (diag.primary) |span| span.span else Span{ .start = 0, .end = 0 };
+    try writeRange(w, source, line_starts, primary);
     try w.writeAll(",\"severity\":");
     try w.print("{d}", .{lspSeverity(diag.severity)});
     try w.writeAll(",\"code\":");
@@ -1066,7 +1323,50 @@ fn writeLspDiagnostic(
             try w.writeAll("{\"location\":{\"uri\":");
             try writeJsonString(w, uri);
             try w.writeAll(",\"range\":");
-            try writeRange(w, source, line_starts, secondary.span);
+            try writeRange(w, source, line_starts, secondary.span.span);
+            try w.writeAll("},\"message\":");
+            try writeJsonString(w, secondary.message);
+            try w.writeByte('}');
+        }
+        try w.writeByte(']');
+    }
+    try w.writeByte('}');
+}
+
+fn writeLspDiagnosticGraph(
+    w: *Io.Writer,
+    sources: LspSourceContext,
+    diag: diagnostics.StructuredDiagnostic,
+    first: *bool,
+) !void {
+    if (first.*) {
+        first.* = false;
+    } else {
+        try w.writeByte(',');
+    }
+
+    const primary_file = if (diag.primary) |primary| primary.file else 0;
+    const primary_index: usize = if (primary_file < sources.sources.len) primary_file else 0;
+    const primary_span = if (diag.primary) |primary| primary.span else Span{ .start = 0, .end = 0 };
+
+    try w.writeAll("{\"range\":");
+    try writeRange(w, sources.sources[primary_index], sources.line_starts[primary_index], primary_span);
+    try w.writeAll(",\"severity\":");
+    try w.print("{d}", .{lspSeverity(diag.severity)});
+    try w.writeAll(",\"code\":");
+    try writeJsonString(w, diag.code);
+    try w.writeAll(",\"source\":\"squidc\",\"message\":");
+    try writeJsonString(w, diag.message);
+    if (diag.secondary.len != 0) {
+        try w.writeAll(",\"relatedInformation\":[");
+        for (diag.secondary, 0..) |secondary, i| {
+            if (i != 0) try w.writeByte(',');
+            const secondary_file = secondary.span.file;
+            const secondary_index: usize = if (secondary_file < sources.sources.len) secondary_file else 0;
+            try w.writeAll("{\"location\":{\"uri\":");
+            try writeJsonString(w, sources.uris[secondary_index]);
+            try w.writeAll(",\"range\":");
+            try writeRange(w, sources.sources[secondary_index], sources.line_starts[secondary_index], secondary.span.span);
             try w.writeAll("},\"message\":");
             try writeJsonString(w, secondary.message);
             try w.writeByte('}');
@@ -1468,24 +1768,46 @@ fn writeStringLiteral(w: *Io.Writer, value: []const u8) !void {
     try w.writeByte('"');
 }
 
-fn findFnDecl(module: *const squid.Module, name: []const u8) ?*const squid.FnDecl {
-    for (module.decls) |*decl| {
+fn findFnDecl(module: *const squid.Module, search: HoverSearch, name: []const u8) ?*const squid.FnDecl {
+    for (module.decls, 0..) |*decl, decl_index| {
+        if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
             .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
-            .enum_ => {},
+            .enum_, .import => {},
         }
     }
     return null;
 }
 
-fn findEnumDecl(module: *const squid.Module, name: []const u8) ?*const squid.EnumDecl {
-    for (module.decls) |*decl| {
+fn findEnumDecl(module: *const squid.Module, search: HoverSearch, name: []const u8) ?*const squid.EnumDecl {
+    for (module.decls, 0..) |*decl, decl_index| {
+        if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
-            .fn_ => {},
+            .fn_, .import => {},
             .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return enum_decl,
         }
     }
     return null;
+}
+
+fn declInSearchFile(module: *const squid.Module, search: HoverSearch, decl_index: usize) bool {
+    const graph = search.graph orelse return true;
+    if (decl_index >= graph.decl_files.len) return false;
+    if (squid.isSyntheticDecl(module.decls[decl_index])) return true;
+    return graph.decl_files[decl_index] == search.file_id;
+}
+
+fn declVisibleFromSearch(module: *const squid.Module, search: HoverSearch, decl_index: usize) bool {
+    const graph = search.graph orelse return true;
+    if (decl_index >= graph.decl_files.len) return false;
+    if (squid.isSyntheticDecl(module.decls[decl_index])) return true;
+    const decl_file = graph.decl_files[decl_index];
+    if (decl_file == search.file_id) return true;
+    if (search.file_id >= graph.file_imports.len) return false;
+    for (graph.file_imports[search.file_id]) |imported_file| {
+        if (decl_file == imported_file) return true;
+    }
+    return false;
 }
 
 fn variantIndex(decl: *const squid.EnumDecl, name: []const u8) ?usize {

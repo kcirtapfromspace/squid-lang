@@ -16,18 +16,33 @@ test "empty source emits only eof and frees cleanly via deinit" {
 }
 
 test "single keywords and idents" {
-    const src = "fn let return if else while true false foo _bar baz123";
+    const src = "fn let return if else while import true false foo _bar baz123";
     var r = try lex(src);
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .kw_fn,   .kw_let,   .kw_return, .kw_if, .kw_else, .kw_while,
-        .kw_true, .kw_false, .ident,     .ident, .ident,   .eof,
+        .kw_fn,     .kw_let,  .kw_return, .kw_if, .kw_else, .kw_while,
+        .kw_import, .kw_true, .kw_false,  .ident, .ident,   .ident,
+        .eof,
     };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
         try testing.expectEqual(kind, r.tokens[idx].kind);
     }
+}
+
+test "import path tokenizes as keyword string eof" {
+    const src = "import \"./parser\"";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(usize, 3), r.tokens.len);
+    try testing.expectEqual(squid.TokenKind.kw_import, r.tokens[0].kind);
+    try testing.expectEqual(squid.TokenKind.str_lit, r.tokens[1].kind);
+    try testing.expectEqual(squid.TokenKind.eof, r.tokens[2].kind);
+    try testing.expectEqualStrings("import", src[r.tokens[0].span.start..r.tokens[0].span.end]);
+    try testing.expectEqualStrings("\"./parser\"", src[r.tokens[1].span.start..r.tokens[1].span.end]);
+    try testing.expectEqualStrings("./parser", src[r.tokens[1].span.start + 1 .. r.tokens[1].span.end - 1]);
 }
 
 test "contract words are reserved keywords" {

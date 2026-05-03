@@ -18,6 +18,7 @@ const benchmarks = [_]Benchmark{
     .{ .name = "matchopt", .stem = "matchopt" },
     .{ .name = "wordcount", .stem = "wordcount" },
     .{ .name = "scan", .stem = "scan" },
+    .{ .name = "wordfreq", .stem = "wordfreq" },
 };
 
 const RunResult = struct {

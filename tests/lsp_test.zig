@@ -423,6 +423,106 @@ test "hover on fn name in CallExpr returns signature" {
     try testing.expect(std.mem.indexOf(u8, resp, "i64") != null);
 }
 
+test "hover on imported fn call returns merged signature" {
+    const allocator = testing.allocator;
+    const lib_source = "fn answer() -> i64 { return 42 }\n";
+    const main_source = "import \"./lib\"\nfn main() -> i64 { return answer() }\n";
+    const open_lib = try buildDidOpen(allocator, "file:///lib.sq", lib_source);
+    defer allocator.free(open_lib);
+    const open_main = try buildDidOpen(allocator, "file:///main.sq", main_source);
+    defer allocator.free(open_main);
+    const hover_req = try buildHover(allocator, 85, "file:///main.sq", 1, 26);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, open_lib, open_main, REQ_INITIALIZED, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(85) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"fn answer() -> i64\"") != null);
+}
+
+test "hover on root decl ignores imported decl at same byte offset" {
+    const allocator = testing.allocator;
+    const lib_source = "               fn same() -> bool { return true }\n";
+    const main_source =
+        "import \"./lib\"\n" ++
+        "fn same() -> i64 { return 0 }\n" ++
+        "fn main() -> i64 { return same() }\n";
+    const open_lib = try buildDidOpen(allocator, "file:///lib.sq", lib_source);
+    defer allocator.free(open_lib);
+    const open_main = try buildDidOpen(allocator, "file:///main.sq", main_source);
+    defer allocator.free(open_main);
+    const hover_req = try buildHover(allocator, 86, "file:///main.sq", 1, 3);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, open_lib, open_main, REQ_INITIALIZED, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(86) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"fn same() -> i64\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "fn same() -> bool") == null);
+}
+
+test "didChange on imported file republishes importing diagnostics" {
+    const allocator = testing.allocator;
+    const lib_good = "fn answer() -> i64 { return 42 }\n";
+    const lib_bad = "fn answer() -> bool { return true }\n";
+    const main_source = "import \"./lib\"\nfn main() -> i64 { return answer() }\n";
+    const open_lib = try buildDidOpen(allocator, "file:///lib.sq", lib_good);
+    defer allocator.free(open_lib);
+    const open_main = try buildDidOpen(allocator, "file:///main.sq", main_source);
+    defer allocator.free(open_main);
+    const change_lib = try buildDidChange(allocator, "file:///lib.sq", 2, lib_bad);
+    defer allocator.free(change_lib);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, open_lib, open_main, REQ_INITIALIZED, change_lib, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    var saw_importing_error = false;
+    for (outcome.frames) |frame| {
+        if (std.mem.indexOf(u8, frame.body, "\"method\":\"textDocument/publishDiagnostics\"") == null) continue;
+        if (std.mem.indexOf(u8, frame.body, "\"uri\":\"file:///main.sq\"") == null) continue;
+        if (std.mem.indexOf(u8, frame.body, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null) saw_importing_error = true;
+    }
+    try testing.expect(saw_importing_error);
+}
+
+test "didChange on imported file re-emits imported-file diagnostics through importer graph" {
+    const allocator = testing.allocator;
+    const lib_good = "fn helper() -> i64 { return 1 }\n";
+    const lib_bad = "fn helper() -> i64 { return true }\n";
+    const main_source = "import \"./lib\"\nfn main() -> i64 { return helper() }\n";
+    const open_lib = try buildDidOpen(allocator, "file:///lib.sq", lib_good);
+    defer allocator.free(open_lib);
+    const open_main = try buildDidOpen(allocator, "file:///main.sq", main_source);
+    defer allocator.free(open_main);
+    const change_lib = try buildDidChange(allocator, "file:///lib.sq", 2, lib_bad);
+    defer allocator.free(change_lib);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, open_lib, open_main, REQ_INITIALIZED, change_lib, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    var lib_error_publish_count: usize = 0;
+    var saw_main_republish = false;
+    for (outcome.frames) |frame| {
+        if (std.mem.indexOf(u8, frame.body, "\"method\":\"textDocument/publishDiagnostics\"") == null) continue;
+        if (std.mem.indexOf(u8, frame.body, "\"uri\":\"file:///lib.sq\"") != null and
+            std.mem.indexOf(u8, frame.body, "\"code\":\"TYP_RETURN_TYPE_MISMATCH\"") != null)
+        {
+            lib_error_publish_count += 1;
+        }
+        if (std.mem.indexOf(u8, frame.body, "\"uri\":\"file:///main.sq\"") != null) {
+            saw_main_republish = true;
+        }
+    }
+    try testing.expect(lib_error_publish_count >= 2);
+    try testing.expect(saw_main_republish);
+}
+
 test "hover on fn type parameter use returns owner" {
     const allocator = testing.allocator;
     const source =
@@ -673,6 +773,34 @@ test "decl_redeclared diagnostic carries relatedInformation pointing at first de
     // The relatedInformation entry must contain a `location.range` whose
     // start.line is 0 (first declaration is on line 0).
     try testing.expect(std.mem.indexOf(u8, diags, "\"location\":{\"uri\":\"file:///t.sq\",\"range\":{\"start\":{\"line\":0") != null);
+}
+
+test "cross-file decl_redeclared relatedInformation points at imported URI" {
+    const allocator = testing.allocator;
+    const lib_source = "fn dup() -> i64 { return 1 }\n";
+    const main_source =
+        "import \"./lib\"\n" ++
+        "fn dup() -> i64 { return 2 }\n" ++
+        "fn main() -> i64 { return dup() }\n";
+    const open_lib = try buildDidOpen(allocator, "file:///lib.sq", lib_source);
+    defer allocator.free(open_lib);
+    const open_main = try buildDidOpen(allocator, "file:///main.sq", main_source);
+    defer allocator.free(open_main);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open_lib, open_main, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    var saw = false;
+    for (outcome.frames) |frame| {
+        if (std.mem.indexOf(u8, frame.body, "\"method\":\"textDocument/publishDiagnostics\"") == null) continue;
+        if (std.mem.indexOf(u8, frame.body, "\"uri\":\"file:///main.sq\"") == null) continue;
+        if (std.mem.indexOf(u8, frame.body, "\"code\":\"TYP_DECL_REDECLARED\"") == null) continue;
+        try testing.expect(std.mem.indexOf(u8, frame.body, "\"relatedInformation\":[") != null);
+        try testing.expect(std.mem.indexOf(u8, frame.body, "\"location\":{\"uri\":\"file:///lib.sq\"") != null);
+        saw = true;
+    }
+    try testing.expect(saw);
 }
 
 test "non-ASCII string literal: diagnostic range counts UTF-16 surrogate pairs" {

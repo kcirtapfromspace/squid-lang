@@ -1,0 +1,6 @@
+import "./cross_file_fn_call_hashmap_terminal_lib"
+
+fn main() !alloc -> i64 {
+    let m = keyed(c_allocator(), true)
+    return 0
+}

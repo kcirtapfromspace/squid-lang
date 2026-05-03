@@ -1,0 +1,26 @@
+fn is_some_at(opt: Option(i64), want: i64) -> bool {
+    return match opt {
+        Option.some(i) => i == want,
+        Option.none => false,
+    }
+}
+
+fn is_none(opt: Option(i64)) -> bool {
+    return match opt {
+        Option.some(_) => false,
+        Option.none => true,
+    }
+}
+
+fn main() -> i64 {
+    if is_some_at(str_index_of("", ""), 0) == false { return 1 }
+    if is_some_at(str_index_of("abc", ""), 0) == false { return 2 }
+    if is_none(str_index_of("", "a")) == false { return 3 }
+    if is_none(str_index_of("abc", "z")) == false { return 4 }
+    if is_some_at(str_index_of("abc", "a"), 0) == false { return 5 }
+    if is_some_at(str_index_of("abc", "b"), 1) == false { return 6 }
+    if is_some_at(str_index_of("abc", "c"), 2) == false { return 7 }
+    if is_some_at(str_index_of("zzabaz", "aba"), 2) == false { return 8 }
+    return 42
+}
+

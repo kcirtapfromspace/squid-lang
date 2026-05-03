@@ -1,8 +1,10 @@
 # Squid LLVM Backend
 
-This document is the Phase 10 v0 reference for `squidc compile`.
+This document is the Phase 12 v0 reference for `squidc compile`.
 
-The backend lowers a typechecked single-file Squid module to textual LLVM IR.
+The backend lowers a typechecked Squid module to textual LLVM IR. `compile`
+discovers imports from the root file, merges the reachable files, and passes
+that merged module to codegen.
 It does not invoke `clang`; callers link the emitted `.ll` with
 `runtime/squid_runtime.c`.
 
@@ -55,11 +57,12 @@ If `-o` is omitted, `.sq` is replaced with `.ll`. If the input path has no
 The command runs the same frontend pipeline as `squidc check`:
 
 ```text
-lex -> parse -> typecheck -> effect-check -> codegen
+lex -> parse/import -> typecheck -> effect-check -> codegen
 ```
 
 Frontend diagnostics use the existing `lex`, `parse`, `type`, and `effect`
-phases. Backend diagnostics use the `codegen` phase and `CGN_*` codes.
+phases. Import-loader diagnostics use the `import` phase and `IMP_*` codes.
+Backend diagnostics use the `codegen` phase and `CGN_*` codes.
 
 ## Output Contract
 
@@ -151,6 +154,9 @@ int main(int argc, char** argv);
 That wrapper calls `sq_main()`, prints the returned `i64`, and exits `0`.
 `sq_main` is the only non-length-prefixed function symbol; generic `main<T>` is
 rejected by typecheck before codegen.
+
+Imports do not change symbol mangling. File names are not encoded into LLVM
+symbols; the merged module still uses the length-prefixed source function name.
 
 The lowered function shape is intentionally stack-slot-heavy:
 
@@ -250,6 +256,17 @@ Comparison operators lower to signed integer `icmp`.
 
 String equality calls `squid_str_eq` and converts its `i32` result to `i1` via
 `icmp ne i32 %ret, 0`.
+
+Phase 12 string helpers use the same C-runtime call pattern. `str_starts_with`
+and `str_ends_with` call `squid_str_starts_with` / `squid_str_ends_with` and
+convert the returned `i32` to `i1`. `str_index_of` calls
+`squid_str_index_of`, where `-1` is the not-found sentinel, then constructs
+`Option.some(i)` or `Option.none` in LLVM. `str_split` calls
+`squid_str_split(a, src.ptr, src.len, sep.ptr, sep.len, span.start, span.end)`;
+the C helper owns the empty-separator trap routing. `str_to_int` mirrors
+`read_file`'s out-tag protocol: codegen allocates an `i32` tag slot, calls
+`squid_str_to_int(s.ptr, s.len, &out_tag)`, branches on `out_tag >= 0`, and
+constructs either `Result.ok(i64)` or `Result.err(NumError.<tag>)`.
 
 Enum equality compares tags first. For equal tags it extracts variant payloads
 by their concrete payload types and compares fields recursively.
@@ -356,6 +373,11 @@ block. Typecheck guarantees exhaustiveness; a generated default block is
 | `squid_contract_violation` | `void(int32_t kind, uint32_t start, uint32_t end)` | prints contract runtime error and exits 1 |
 | `squid_integer_overflow` | `void(uint32_t start, uint32_t end)` | prints overflow runtime error and exits 1 |
 | `squid_str_eq` | `int32_t(const char* a, int64_t alen, const char* b, int64_t blen)` | returns 1 if byte-equal, else 0 |
+| `squid_str_starts_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte prefix predicate |
+| `squid_str_ends_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte suffix predicate |
+| `squid_str_index_of` | `int64_t(const char*, int64_t, const char*, int64_t)` | first byte index or `-1` |
+| `squid_str_to_int` | `int64_t(const char*, int64_t, int32_t*)` | writes `-1` for ok, `0..2` for `NumError` tag |
+| `squid_str_split` | `SquidVecHeader*(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | eager split into borrowed `SquidStr` descriptors |
 | `main` | `int(int argc, char** argv)` | calls `sq_main`, prints result, returns 0 |
 
 Contract kind values:
@@ -378,6 +400,11 @@ Supported in both interpreter and LLVM backend:
 | `str_concat(a: allocator, x: str, y: str) !alloc -> str` | `squid_str_concat(a, x.ptr, x.len, y.ptr, y.len, span.start, span.end)` |
 | `str_slice(a: allocator, s: str, start: i64, end: i64) !alloc -> str` | `squid_str_slice(a, s.ptr, s.len, start, end, span.start, span.end)` |
 | `str_free(a: allocator, s: str) !alloc -> unit` | `squid_str_free(a, s.ptr, s.len)` |
+| `str_ends_with(s: str, suffix: str) -> bool` | `squid_str_ends_with(s.ptr, s.len, suffix.ptr, suffix.len)` then `icmp != 0` |
+| `str_index_of(s: str, needle: str) -> Option(i64)` | `squid_str_index_of(s.ptr, s.len, needle.ptr, needle.len)` then construct `Option.some/none` |
+| `str_split(a: allocator, s: str, sep: str) !alloc -> Vec(str)` | `squid_str_split(a, s.ptr, s.len, sep.ptr, sep.len, span.start, span.end)` |
+| `str_starts_with(s: str, prefix: str) -> bool` | `squid_str_starts_with(s.ptr, s.len, prefix.ptr, prefix.len)` then `icmp != 0` |
+| `str_to_int(s: str) -> Result(i64, NumError)` | `squid_str_to_int(s.ptr, s.len, &out_tag)` then construct `Result.ok/err` |
 | `read_file(a: allocator, path: str) !fs !alloc -> Result(str, FsError)` | `squid_read_file(a, path.ptr, path.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
 
 Rejected by the LLVM backend:
@@ -403,6 +430,12 @@ runtime-error text.
 | `squid_str_concat` | `SquidStr(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | allocates joined bytes |
 | `squid_str_slice` | `SquidStr(SquidAllocator*, const char*, int64_t, int64_t, int64_t, uint32_t, uint32_t)` | half-open byte slice; traps on bounds |
 | `squid_str_free` | `void(SquidAllocator*, const char*, int64_t)` | no-op for null/zero-length, otherwise allocator free |
+| `squid_str_starts_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | returns 1 for byte-prefix match |
+| `squid_str_ends_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | returns 1 for byte-suffix match |
+| `squid_str_index_of` | `int64_t(const char*, int64_t, const char*, int64_t)` | returns first byte index or `-1` |
+| `squid_str_to_int` | `int64_t(const char*, int64_t, int32_t*)` | writes `-1` for ok, `0..2` for `NumError` tag |
+| `squid_str_split` | `SquidVecHeader*(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | returns `Vec(str)` of borrowed slice descriptors; routes empty-separator trap |
+| `squid_str_split_empty_sep` | `void(uint32_t, uint32_t)` | fixed stderr + `_exit(1)` |
 | `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | writes `-1` for ok, `0..15` for `FsError` tag |
 | `squid_str_oob_at` | `void(uint32_t, uint32_t, int64_t, int64_t)` | fixed stderr + exit 1 |
 | `squid_str_oob_slice` | `void(uint32_t, uint32_t, int64_t, int64_t, int64_t)` | fixed stderr + exit 1 |
@@ -460,6 +493,16 @@ and end in `unreachable`.
 See `docs/defer.md` for the source-level ordering and trap contract.
 
 ## Diagnostics
+
+Codegen errors carry `FileSpan` provenance where they have a source location.
+`Codegen.current_decl_index` tracks the declaration currently being lowered.
+The FileId rules are:
+
+- `CGN_BUILTIN_NOT_SUPPORTED`: current declaration file
+- `CGN_RECURSIVE_ENUM`: enum declaration file
+- `CGN_INFINITE_INSTANTIATION`: callee function declaration file
+- `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`: current declaration file
+- `CGN_LLVM_VERIFY_FAILED`: spanless
 
 | Code | Fields |
 |---|---|

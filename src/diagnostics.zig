@@ -3,6 +3,12 @@ const squid = @import("squid");
 
 const Allocator = std.mem.Allocator;
 const Span = squid.Span;
+const FileSpan = squid.FileSpan;
+
+const SourceContext = struct {
+    root_source: []const u8,
+    files: []const squid.ParsedFile = &.{},
+};
 
 pub const Severity = enum {
     error_,
@@ -12,14 +18,14 @@ pub const Severity = enum {
 };
 
 pub const SecondarySpan = struct {
-    span: Span,
+    span: FileSpan,
     message: []const u8,
 };
 
 pub const StructuredDiagnostic = struct {
     code: []const u8,
     severity: Severity,
-    primary: ?Span,
+    primary: ?FileSpan,
     primary_label: ?[]const u8,
     message: []const u8,
     secondary: []const SecondarySpan,
@@ -83,6 +89,7 @@ pub fn buildParse(arena: Allocator, source: []const u8, err: squid.ParseError) !
         .expected_expression => diag(codeForParseErrorKind(err.kind), err.span, "expression expected here", "expected expression", &.{}),
         .expected_statement_terminator => diag(codeForParseErrorKind(err.kind), err.span, "statement must end here", "expected newline or `}`", &.{}),
         .expected_top_level_decl => diag(codeForParseErrorKind(err.kind), err.span, "top-level declaration expected here", "expected `fn` or `enum`", &.{}),
+        .expected_import_path => diag(codeForParseErrorKind(err.kind), err.span, "string literal import path expected here", "expected import path", &.{}),
         .expected_eq => diag(codeForParseErrorKind(err.kind), err.span, "`=` expected here", "expected `=`", &.{}),
         .expected_return_value => diag(codeForParseErrorKind(err.kind), err.span, "return value expected here", "expected return value", &.{}),
         .integer_too_large => diag(codeForParseErrorKind(err.kind), err.span, "integer literal overflows `i64`", "integer literal is too large", &.{}),
@@ -92,6 +99,24 @@ pub fn buildParse(arena: Allocator, source: []const u8, err: squid.ParseError) !
 pub fn buildType(
     arena: Allocator,
     source: []const u8,
+    module: *const squid.Module,
+    err: squid.TypeError,
+) !StructuredDiagnostic {
+    return buildTypeWithSources(arena, .{ .root_source = source }, module, err);
+}
+
+pub fn buildTypeFiles(
+    arena: Allocator,
+    files: []const squid.ParsedFile,
+    module: *const squid.Module,
+    err: squid.TypeError,
+) !StructuredDiagnostic {
+    return buildTypeWithSources(arena, .{ .root_source = files[0].source, .files = files }, module, err);
+}
+
+fn buildTypeWithSources(
+    arena: Allocator,
+    source: SourceContext,
     module: *const squid.Module,
     err: squid.TypeError,
 ) !StructuredDiagnostic {
@@ -180,12 +205,21 @@ pub fn buildType(
         },
         .hashmap_unsupported_key => |x| blk: {
             const key_type = try typeString(arena, module, x.key_type);
+            const fn_context = try fnContextItem(arena, source, x.fn_name_span);
+            const secondary = if (x.site_span) |site_span|
+                try twoSecondaries(
+                    arena,
+                    .{ .span = site_span, .message = "instantiation site" },
+                    fn_context,
+                )
+            else
+                try oneSecondary(arena, fn_context.span, fn_context.message);
             break :blk diag(
                 codeForTypeErrorKind(kind),
                 x.span,
                 try std.fmt.allocPrint(arena, "`HashMap` key type `{s}` is unsupported", .{key_type}),
                 try std.fmt.allocPrint(arena, "`HashMap` keys must be `i64` or `str`, got `{s}`", .{key_type}),
-                try fnContext(arena, source, x.fn_name_span),
+                secondary,
             );
         },
         .neg_requires_i64 => |x| blk: {
@@ -242,6 +276,13 @@ pub fn buildType(
             x.decl_span,
             "invalid `main` signature",
             try std.fmt.allocPrint(arena, "main signature invalid: {s}", .{mainSignatureReasonText(x.reason)}),
+            try oneSecondary(arena, x.fn_name_span, "`main` declared here"),
+        ),
+        .main_in_non_root_file => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.decl_span,
+            "`main` must be declared in the root file",
+            "`main` declared in an imported file",
             try oneSecondary(arena, x.fn_name_span, "`main` declared here"),
         ),
         .unknown_type => |x| blk: {
@@ -480,6 +521,14 @@ pub fn buildType(
 }
 
 pub fn buildEffect(arena: Allocator, source: []const u8, err: squid.EffectError) !StructuredDiagnostic {
+    return buildEffectWithSources(arena, .{ .root_source = source }, err);
+}
+
+pub fn buildEffectFiles(arena: Allocator, files: []const squid.ParsedFile, err: squid.EffectError) !StructuredDiagnostic {
+    return buildEffectWithSources(arena, .{ .root_source = files[0].source, .files = files }, err);
+}
+
+fn buildEffectWithSources(arena: Allocator, source: SourceContext, err: squid.EffectError) !StructuredDiagnostic {
     const kind: squid.EffectErrorKind = err;
     return switch (err) {
         .missing_effect => |x| diag(
@@ -552,6 +601,33 @@ pub fn buildCodegen(arena: Allocator, err: squid.CodegenError) !StructuredDiagno
     };
 }
 
+pub fn buildImport(arena: Allocator, err: squid.ImportError) !StructuredDiagnostic {
+    const kind: squid.ImportErrorKind = err;
+    return switch (err) {
+        .not_found => |x| diag(
+            codeForImportErrorKind(kind),
+            x.import_span,
+            "import path could not be resolved",
+            try std.fmt.allocPrint(arena, "import `{s}` was not found", .{x.requested_path}),
+            &.{},
+        ),
+        .circular => |x| diag(
+            codeForImportErrorKind(kind),
+            x.import_span,
+            "this import participates in a cycle",
+            try std.fmt.allocPrint(arena, "circular import while loading `{s}`", .{x.importing_file}),
+            &.{},
+        ),
+        .path_escapes_root => |x| diag(
+            codeForImportErrorKind(kind),
+            x.import_span,
+            "import path escapes the root file directory",
+            try std.fmt.allocPrint(arena, "import `{s}` resolves outside `{s}`", .{ x.requested_path, x.root_dir }),
+            &.{},
+        ),
+    };
+}
+
 pub fn codeForLexErrorKind(kind: squid.LexErrorKind) []const u8 {
     return switch (kind) {
         .unterminated_string => "LEX_UNTERMINATED_STRING",
@@ -578,6 +654,7 @@ pub fn codeForParseErrorKind(kind: squid.ParseErrorKind) []const u8 {
         .expected_expression => "PRS_EXPECTED_EXPRESSION",
         .expected_statement_terminator => "PRS_EXPECTED_STATEMENT_TERMINATOR",
         .expected_top_level_decl => "PRS_EXPECTED_TOP_LEVEL_DECL",
+        .expected_import_path => "PRS_EXPECTED_IMPORT_PATH",
         .expected_eq => "PRS_EXPECTED_EQ",
         .expected_return_value => "PRS_EXPECTED_RETURN_VALUE",
         .integer_too_large => "PRS_INTEGER_TOO_LARGE",
@@ -599,6 +676,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .arity_mismatch => "TYP_ARITY_MISMATCH",
         .main_missing => "TYP_MAIN_MISSING",
         .main_signature_invalid => "TYP_MAIN_SIGNATURE_INVALID",
+        .main_in_non_root_file => "TYP_MAIN_IN_NON_ROOT_FILE",
         .unknown_type => "TYP_UNKNOWN_TYPE",
         .type_arg_arity_mismatch => "TYP_TYPE_ARG_ARITY_MISMATCH",
         .decl_redeclared => "TYP_DECL_REDECLARED",
@@ -643,9 +721,17 @@ pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
     };
 }
 
+pub fn codeForImportErrorKind(kind: squid.ImportErrorKind) []const u8 {
+    return switch (kind) {
+        .not_found => "IMP_NOT_FOUND",
+        .circular => "IMP_CIRCULAR",
+        .path_escapes_root => "IMP_PATH_ESCAPES_ROOT",
+    };
+}
+
 fn diag(
     code: []const u8,
-    primary: Span,
+    primary: anytype,
     primary_label: ?[]const u8,
     message: []const u8,
     secondary: []const SecondarySpan,
@@ -653,7 +739,7 @@ fn diag(
     return .{
         .code = code,
         .severity = .error_,
-        .primary = primary,
+        .primary = toFileSpan(primary),
         .primary_label = primary_label,
         .message = message,
         .secondary = secondary,
@@ -671,9 +757,9 @@ fn diagNoPrimary(code: []const u8, message: []const u8) StructuredDiagnostic {
     };
 }
 
-fn oneSecondary(arena: Allocator, span: Span, message: []const u8) ![]const SecondarySpan {
+fn oneSecondary(arena: Allocator, span: anytype, message: []const u8) ![]const SecondarySpan {
     const items = try arena.alloc(SecondarySpan, 1);
-    items[0] = .{ .span = span, .message = message };
+    items[0] = .{ .span = toFileSpan(span), .message = message };
     return items;
 }
 
@@ -692,22 +778,22 @@ fn threeSecondaries(arena: Allocator, a: SecondarySpan, b: SecondarySpan, c: Sec
     return items;
 }
 
-fn fnContext(arena: Allocator, source: []const u8, fn_name_span: Span) ![]const SecondarySpan {
+fn fnContext(arena: Allocator, source: anytype, fn_name_span: anytype) ![]const SecondarySpan {
     return oneSecondary(arena, fn_name_span, try std.fmt.allocPrint(arena, "in fn `{s}`", .{sliceSpan(source, fn_name_span)}));
 }
 
-fn fnContextItem(arena: Allocator, source: []const u8, fn_name_span: Span) !SecondarySpan {
+fn fnContextItem(arena: Allocator, source: anytype, fn_name_span: anytype) !SecondarySpan {
     return .{
-        .span = fn_name_span,
+        .span = toFileSpan(fn_name_span),
         .message = try std.fmt.allocPrint(arena, "in fn `{s}`", .{sliceSpan(source, fn_name_span)}),
     };
 }
 
-fn declContext(arena: Allocator, source: []const u8, decl_name_span: Span) ![]const SecondarySpan {
+fn declContext(arena: Allocator, source: anytype, decl_name_span: anytype) ![]const SecondarySpan {
     return oneSecondary(arena, decl_name_span, try std.fmt.allocPrint(arena, "in decl `{s}`", .{sliceSpan(source, decl_name_span)}));
 }
 
-fn expectedBecauseOfFn(arena: Allocator, source: []const u8, fn_name_span: Span) ![]const u8 {
+fn expectedBecauseOfFn(arena: Allocator, source: anytype, fn_name_span: anytype) ![]const u8 {
     return std.fmt.allocPrint(arena, "expected because of fn `{s}`", .{sliceSpan(source, fn_name_span)});
 }
 
@@ -760,6 +846,24 @@ fn joinNames(arena: Allocator, names: []const []const u8) ![]const u8 {
     return out.toOwnedSlice();
 }
 
-fn sliceSpan(source: []const u8, span: Span) []const u8 {
-    return source[span.start..span.end];
+fn sliceSpan(source: anytype, span: anytype) []const u8 {
+    const raw = rawSpan(span);
+    const bytes = sourceBytes(source, if (@TypeOf(span) == FileSpan) span.file else 0);
+    return bytes[raw.start..raw.end];
+}
+
+fn rawSpan(span: anytype) Span {
+    return if (@TypeOf(span) == FileSpan) span.span else span;
+}
+
+fn toFileSpan(span: anytype) FileSpan {
+    return if (@TypeOf(span) == FileSpan) span else .{ .span = span, .file = 0 };
+}
+
+fn sourceBytes(source: anytype, file: squid.FileId) []const u8 {
+    if (@TypeOf(source) == SourceContext) {
+        if (file < source.files.len) return source.files[file].source;
+        return source.root_source;
+    }
+    return source;
 }

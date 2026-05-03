@@ -9,6 +9,7 @@ const synthetic_span: Span = .{ .start = 0, .end = 0 };
 pub const result_name = "Result";
 pub const fs_error_name = "FsError";
 pub const option_name = "Option";
+pub const num_error_name = "NumError";
 
 pub const option_unwrap_or_name = "option_unwrap_or";
 pub const option_is_some_name = "option_is_some";
@@ -34,6 +35,12 @@ pub const fs_error_variants = [_][]const u8{
     "no_device",
     "already_exists",
     "other",
+};
+
+pub const num_error_variants = [_][]const u8{
+    "invalid_format",
+    "overflow",
+    "underflow",
 };
 
 pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl {
@@ -82,7 +89,17 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
         .span = synthetic_span,
     };
 
-    const decls = try arena.alloc(ast.Decl, 9);
+    const num_variants = try arena.alloc(ast.EnumVariant, num_error_variants.len);
+    for (num_error_variants, 0..) |name, i| {
+        num_variants[i] = .{
+            .name = name,
+            .name_span = synthetic_span,
+            .payload_types = &.{},
+            .span = synthetic_span,
+        };
+    }
+
+    const decls = try arena.alloc(ast.Decl, 10);
     decls[0] = .{ .enum_ = .{
         .name = result_name,
         .name_span = synthetic_span,
@@ -113,6 +130,14 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
     decls[6] = .{ .fn_ = try resultUnwrapOr(arena) };
     decls[7] = .{ .fn_ = try resultIsOk(arena) };
     decls[8] = .{ .fn_ = try resultIsErr(arena) };
+    decls[9] = .{ .enum_ = .{
+        .name = num_error_name,
+        .name_span = synthetic_span,
+        .type_params = &.{},
+        .variants = num_variants,
+        .span = synthetic_span,
+        .synthetic = true,
+    } };
     return decls;
 }
 

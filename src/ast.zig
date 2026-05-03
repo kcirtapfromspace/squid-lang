@@ -7,6 +7,13 @@ pub const Module = struct {
 pub const Decl = union(enum) {
     fn_: FnDecl,
     enum_: EnumDecl,
+    import: ImportDecl,
+};
+
+pub const ImportDecl = struct {
+    path: []const u8,
+    path_span: Span,
+    span: Span,
 };
 
 pub const FnDecl = struct {
@@ -262,5 +269,6 @@ pub fn isSyntheticDecl(decl: Decl) bool {
     return switch (decl) {
         .enum_ => |enum_decl| enum_decl.synthetic,
         .fn_ => |fn_decl| fn_decl.synthetic,
+        .import => false,
     };
 }

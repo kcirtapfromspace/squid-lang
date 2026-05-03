@@ -19,26 +19,26 @@ Keys are emitted in this fixed order:
 ```
 {
   "severity": "error",
-  "phase":    "lex" | "parse" | "type" | "effect" | "codegen",
+  "phase":    "lex" | "parse" | "import" | "type" | "effect" | "codegen",
   "code":     "<PHASE_PREFIX>_<KIND_UPPER>",
   "kind":     "<zig_enum_tag>",
   "message":  "<human-readable headline>",
-  "primary":   { "start": <int>, "end": <int>, "label": "<string>" | null },
-  "secondary": [ { "start": <int>, "end": <int>, "label": "<string>" | null }, ... ],
+  "primary":   { "start": <int>, "end": <int>, "file": <int>?, "label": "<string>" | null },
+  "secondary": [ { "start": <int>, "end": <int>, "file": <int>?, "label": "<string>" | null }, ... ],
   "fields":    { ... kind-specific keys ... }
 }
 ```
 
 - `severity` is hardcoded `"error"` in v0. Reserved for `"warning"` / `"note"` later.
-- `phase` is `"lex"`, `"parse"`, `"type"`, `"effect"`, or `"codegen"`. (`"runtime"` is reserved.)
-- `code` is hand-curated, exhaustively switched in `src/diagnostics_json.zig`. Adding a new `*ErrorKind` enum variant without giving it a code is a compile error. `code` is the stable identifier — tools should pin to it. Format: `<PHASE_PREFIX>_<KIND_UPPER>` where prefix is `LEX_`, `PRS_`, `TYP_`, `EFF_`, or `CGN_`.
+- `phase` is `"lex"`, `"parse"`, `"import"`, `"type"`, `"effect"`, or `"codegen"`. (`"runtime"` is reserved.)
+- `code` is hand-curated, exhaustively switched in `src/diagnostics_json.zig`. Adding a new `*ErrorKind` enum variant without giving it a code is a compile error. `code` is the stable identifier — tools should pin to it. Format: `<PHASE_PREFIX>_<KIND_UPPER>` where prefix is `LEX_`, `PRS_`, `IMP_`, `TYP_`, `EFF_`, or `CGN_`.
 - `kind` is the Zig enum tag (`@tagName`). Convenience for human reading; not a stable identifier across phases. Renames in Zig change `kind` but not `code`.
 - `message` is a short headline. May reference type names (`` `i64` `` etc.), names (`` `Color` ``), or counts. Never byte spans — those live in `primary`/`secondary`.
 - `primary` is exactly one span — the most useful single location. `label` is short (≤ 80 chars) or `null`.
 - `secondary` is zero or more contextual spans, ordered most-relevant-first (e.g., the original declaration for a redeclaration, the fn name for a body error). Each has the same `{start, end, label}` shape as `primary`.
 - `fields` is kind-specific. Empty `{}` is valid for kinds with no fields. Documented per-kind below.
 
-Spans are byte offsets into the source file; `start` inclusive, `end` exclusive. UTF-8 boundaries respected by upstream lexer.
+Spans are byte offsets into the source file; `start` inclusive, `end` exclusive. UTF-8 boundaries respected by upstream lexer. Multi-file diagnostics may include `"file": N`; root file spans use FileId `0` and omit the field for backward compatibility.
 
 ## Stable codes — full list
 
@@ -70,6 +70,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `PRS_EXPECTED_EXPRESSION` | `expected_expression` | (none) |
 | `PRS_EXPECTED_STATEMENT_TERMINATOR` | `expected_statement_terminator` | (none) |
 | `PRS_EXPECTED_TOP_LEVEL_DECL` | `expected_top_level_decl` | (none) |
+| `PRS_EXPECTED_IMPORT_PATH` | `expected_import_path` | (none) |
 | `PRS_EXPECTED_EQ` | `expected_eq` | (none) |
 | `PRS_EXPECTED_RETURN_VALUE` | `expected_return_value` | (none) |
 | `PRS_INTEGER_TOO_LARGE` | `integer_too_large` | `literal` (the oversized integer text slice) |
@@ -91,6 +92,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_ARITY_MISMATCH` | `arity_mismatch` | `callee`, `expected` (int), `actual` (int) |
 | `TYP_MAIN_MISSING` | `main_missing` | (none) |
 | `TYP_MAIN_SIGNATURE_INVALID` | `main_signature_invalid` | `reason` (`has_value_params`, `wrong_return_type`, or `has_type_params`) |
+| `TYP_MAIN_IN_NON_ROOT_FILE` | `main_in_non_root_file` | (none) |
 | `TYP_UNKNOWN_TYPE` | `unknown_type` | `name` |
 | `TYP_TYPE_ARG_ARITY_MISMATCH` | `type_arg_arity_mismatch` | `name`, `expected` (int), `actual` (int) |
 | `TYP_DECL_REDECLARED` | `decl_redeclared` | `name`, `reserved_by_stdlib` (bool) |
@@ -108,7 +110,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_ASSIGN_TO_UNDEFINED` | `assign_to_undefined` | `name` |
 | `TYP_ASSIGN_TYPE_MISMATCH` | `assign_type_mismatch` | `expected`, `actual` |
 | `TYP_CANNOT_INFER_FN_TYPE_ARGS` | `cannot_infer_fn_type_args` | `callee`, `unconstrained` (array of type-param names) |
-| `TYP_HASHMAP_UNSUPPORTED_KEY` | `hashmap_unsupported_key` | `key_type` |
+| `TYP_HASHMAP_UNSUPPORTED_KEY` | `hashmap_unsupported_key` | `key_type`, optional `site_span` |
 | `TYP_EQ_UNSUPPORTED_COLLECTION` | `eq_unsupported_collection` | `operand_type` |
 
 ### Effect (`EFF_*`)
@@ -129,6 +131,14 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `CGN_LLVM_VERIFY_FAILED` | `llvm_verify_failed` | `detail` |
 | `CGN_INFINITE_INSTANTIATION` | `infinite_instantiation` | `fn_name`, `depth`, `chain` |
 | `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` | `eq_unsupported_at_instantiation` | `instantiated_type`, `fn_name`, `type_args` |
+
+### Import (`IMP_*`)
+
+| `code` | `kind` | `fields` |
+|---|---|---|
+| `IMP_NOT_FOUND` | `not_found` | `importing_file`, `requested_path` |
+| `IMP_CIRCULAR` | `circular` | `importing_file`, `cycle_files` |
+| `IMP_PATH_ESCAPES_ROOT` | `path_escapes_root` | `importing_file`, `requested_path`, `canonical_path`, `root_dir` |
 
 ## Examples
 

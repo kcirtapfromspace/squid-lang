@@ -24,6 +24,7 @@ pub const ParseErrorKind = enum {
     expected_expression,
     expected_statement_terminator,
     expected_top_level_decl,
+    expected_import_path,
     expected_eq,
     expected_return_value,
     integer_too_large,
@@ -52,6 +53,23 @@ pub fn parse(
     source: []const u8,
     tokens: []const Token,
 ) Allocator.Error!ParseResult {
+    return parseInner(gpa, source, tokens, true);
+}
+
+pub fn parseFile(
+    gpa: Allocator,
+    source: []const u8,
+    tokens: []const Token,
+) Allocator.Error!ParseResult {
+    return parseInner(gpa, source, tokens, false);
+}
+
+fn parseInner(
+    gpa: Allocator,
+    source: []const u8,
+    tokens: []const Token,
+    include_stdlib: bool,
+) Allocator.Error!ParseResult {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -61,6 +79,7 @@ pub fn parse(
         .source = source,
         .tokens = tokens,
         .alloc = arena.allocator(),
+        .include_stdlib = include_stdlib,
     };
 
     const module = try parser.parseModule();
@@ -78,20 +97,38 @@ const Parser = struct {
     source: []const u8,
     tokens: []const Token,
     alloc: Allocator,
+    include_stdlib: bool,
     index: usize = 0,
     paren_depth: usize = 0,
     errors: std.ArrayList(ParseError) = .empty,
 
     fn parseModule(self: *Parser) Allocator.Error!ast.Module {
         var decls: std.ArrayList(ast.Decl) = .empty;
-        try decls.appendSlice(self.alloc, try stdlib_decls.synthesizeStdlibDecls(self.alloc));
+        if (self.include_stdlib) {
+            try decls.appendSlice(self.alloc, try stdlib_decls.synthesizeStdlibDecls(self.alloc));
+        }
 
+        var seen_non_import_decl = false;
         self.consumeNewlines();
         while (!self.atRaw(.eof)) {
             const start_index = self.index;
             switch (self.currentRaw().kind) {
-                .kw_fn => try decls.append(self.alloc, .{ .fn_ = try self.parseFnDecl() }),
-                .kw_enum => try decls.append(self.alloc, .{ .enum_ = try self.parseEnumDecl() }),
+                .kw_import => {
+                    if (seen_non_import_decl) {
+                        try self.addError(.expected_top_level_decl, self.currentRaw().span);
+                        self.recoverToTopLevel();
+                    } else {
+                        try decls.append(self.alloc, .{ .import = try self.parseImportDecl() });
+                    }
+                },
+                .kw_fn => {
+                    seen_non_import_decl = true;
+                    try decls.append(self.alloc, .{ .fn_ = try self.parseFnDecl() });
+                },
+                .kw_enum => {
+                    seen_non_import_decl = true;
+                    try decls.append(self.alloc, .{ .enum_ = try self.parseEnumDecl() });
+                },
                 else => {
                     try self.addError(.expected_top_level_decl, self.currentRaw().span);
                     self.recoverToTopLevel();
@@ -104,6 +141,26 @@ const Parser = struct {
         }
 
         return .{ .decls = try decls.toOwnedSlice(self.alloc) };
+    }
+
+    fn parseImportDecl(self: *Parser) Allocator.Error!ast.ImportDecl {
+        const import_token = self.advanceRaw();
+        if (!self.atRaw(.str_lit)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_import_path, span);
+            return .{
+                .path = self.emptySliceAt(span),
+                .path_span = span,
+                .span = spanFromTo(import_token.span, span),
+            };
+        }
+
+        const path_token = self.advanceRaw();
+        return .{
+            .path = try self.decodeStringLiteral(path_token.span),
+            .path_span = path_token.span,
+            .span = spanFromTo(import_token.span, path_token.span),
+        };
     }
 
     fn parseFnDecl(self: *Parser) Allocator.Error!ast.FnDecl {

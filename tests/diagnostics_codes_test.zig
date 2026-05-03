@@ -14,6 +14,38 @@ const testing = std.testing;
 const squid = @import("squid");
 const diagnostics_json = @import("diagnostics_json");
 
+const GraphFixture = struct {
+    path: []const u8,
+    source: []const u8,
+};
+
+fn writeGraphFixtures(
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) ![]const u8 {
+    for (fixtures) |fixture| {
+        if (std.fs.path.dirname(fixture.path)) |dir| {
+            try tmp.dir.createDirPath(testing.io, dir);
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.path, .data = fixture.source });
+    }
+    const len = try tmp.dir.realPathFile(testing.io, root_path, path_buf);
+    return path_buf[0..len];
+}
+
+fn parseFixtureGraph(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) !squid.GraphParseResult {
+    const root = try writeGraphFixtures(tmp, fixtures, root_path, path_buf);
+    return squid.parseGraph(testing.io, allocator, root);
+}
+
 test "lex code strings are stable" {
     try testing.expectEqualStrings("LEX_UNTERMINATED_STRING", diagnostics_json.codeForLexErrorKind(.unterminated_string));
     try testing.expectEqualStrings("LEX_INVALID_CHAR", diagnostics_json.codeForLexErrorKind(.invalid_char));
@@ -37,6 +69,7 @@ test "parse code strings are stable" {
     try testing.expectEqualStrings("PRS_EXPECTED_EXPRESSION", diagnostics_json.codeForParseErrorKind(.expected_expression));
     try testing.expectEqualStrings("PRS_EXPECTED_STATEMENT_TERMINATOR", diagnostics_json.codeForParseErrorKind(.expected_statement_terminator));
     try testing.expectEqualStrings("PRS_EXPECTED_TOP_LEVEL_DECL", diagnostics_json.codeForParseErrorKind(.expected_top_level_decl));
+    try testing.expectEqualStrings("PRS_EXPECTED_IMPORT_PATH", diagnostics_json.codeForParseErrorKind(.expected_import_path));
     try testing.expectEqualStrings("PRS_EXPECTED_EQ", diagnostics_json.codeForParseErrorKind(.expected_eq));
     try testing.expectEqualStrings("PRS_EXPECTED_RETURN_VALUE", diagnostics_json.codeForParseErrorKind(.expected_return_value));
     try testing.expectEqualStrings("PRS_INTEGER_TOO_LARGE", diagnostics_json.codeForParseErrorKind(.integer_too_large));
@@ -56,6 +89,7 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_ARITY_MISMATCH", diagnostics_json.codeForTypeErrorKind(.arity_mismatch));
     try testing.expectEqualStrings("TYP_MAIN_MISSING", diagnostics_json.codeForTypeErrorKind(.main_missing));
     try testing.expectEqualStrings("TYP_MAIN_SIGNATURE_INVALID", diagnostics_json.codeForTypeErrorKind(.main_signature_invalid));
+    try testing.expectEqualStrings("TYP_MAIN_IN_NON_ROOT_FILE", diagnostics_json.codeForTypeErrorKind(.main_in_non_root_file));
     try testing.expectEqualStrings("TYP_UNKNOWN_TYPE", diagnostics_json.codeForTypeErrorKind(.unknown_type));
     try testing.expectEqualStrings("TYP_TYPE_ARG_ARITY_MISMATCH", diagnostics_json.codeForTypeErrorKind(.type_arg_arity_mismatch));
     try testing.expectEqualStrings("TYP_DECL_REDECLARED", diagnostics_json.codeForTypeErrorKind(.decl_redeclared));
@@ -95,6 +129,12 @@ test "codegen code strings are stable" {
     try testing.expectEqualStrings("CGN_LLVM_VERIFY_FAILED", diagnostics_json.codeForCodegenErrorKind(.llvm_verify_failed));
 }
 
+test "import code strings are stable" {
+    try testing.expectEqualStrings("IMP_NOT_FOUND", diagnostics_json.codeForImportErrorKind(.not_found));
+    try testing.expectEqualStrings("IMP_CIRCULAR", diagnostics_json.codeForImportErrorKind(.circular));
+    try testing.expectEqualStrings("IMP_PATH_ESCAPES_ROOT", diagnostics_json.codeForImportErrorKind(.path_escapes_root));
+}
+
 test "every error-kind enum tag has a code string (counts match)" {
     // Cross-check: the number of tests above equals the number of enum tags.
     // If a kind is added in the future, the exhaustive switch in
@@ -105,12 +145,114 @@ test "every error-kind enum tag has a code string (counts match)" {
     const type_tag_count = @typeInfo(squid.TypeErrorKind).@"enum".fields.len;
     const effect_tag_count = @typeInfo(squid.EffectErrorKind).@"enum".fields.len;
     const codegen_tag_count = @typeInfo(squid.CodegenErrorKind).@"enum".fields.len;
+    const import_tag_count = @typeInfo(squid.ImportErrorKind).@"enum".fields.len;
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
-    try testing.expectEqual(@as(usize, 18), parse_tag_count);
-    try testing.expectEqual(@as(usize, 35), type_tag_count);
+    try testing.expectEqual(@as(usize, 19), parse_tag_count);
+    try testing.expectEqual(@as(usize, 36), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 6), codegen_tag_count);
+    try testing.expectEqual(@as(usize, 3), import_tag_count);
+    try testing.expectEqual(@as(usize, 71), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+}
+
+test "fixture pins PRS_EXPECTED_IMPORT_PATH" {
+    const source = "import 123\nfn main() -> i64 { return 0 }\n";
+    var lex_result = try squid.tokenize(testing.allocator, source);
+    defer lex_result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), lex_result.errors.len);
+
+    var parse_result = try squid.parse(testing.allocator, source, lex_result.tokens);
+    defer parse_result.deinit();
+
+    var saw = false;
+    for (parse_result.errors) |err| {
+        if (err.kind == .expected_import_path) {
+            saw = true;
+            try testing.expectEqualStrings("PRS_EXPECTED_IMPORT_PATH", diagnostics_json.codeForParseErrorKind(err.kind));
+        }
+    }
+    try testing.expect(saw);
+}
+
+test "fixture pins TYP_MAIN_IN_NON_ROOT_FILE" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return 0 }\n" },
+        .{ .path = "lib.sq", .source = "fn main() -> i64 { return 1 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+    const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+    var check_result = try squid.checkGraph(allocator, &merged.module, &merged.graph);
+    defer check_result.deinit();
+
+    var saw = false;
+    for (check_result.type_errors) |err| {
+        const kind: squid.TypeErrorKind = err;
+        if (kind == .main_in_non_root_file) {
+            saw = true;
+            try testing.expectEqualStrings("TYP_MAIN_IN_NON_ROOT_FILE", diagnostics_json.codeForTypeErrorKind(kind));
+        }
+    }
+    try testing.expect(saw);
+}
+
+test "fixture pins IMP_NOT_FOUND" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./missing\"\nfn main() -> i64 { return 0 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try testing.expectEqual(@as(usize, 1), graph.import_errors.len);
+    const kind: squid.ImportErrorKind = graph.import_errors[0];
+    try testing.expectEqual(squid.ImportErrorKind.not_found, kind);
+    try testing.expectEqualStrings("IMP_NOT_FOUND", diagnostics_json.codeForImportErrorKind(kind));
+}
+
+test "fixtures pin IMP_CIRCULAR and IMP_PATH_ESCAPES_ROOT" {
+    const allocator = testing.allocator;
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buf: [1024]u8 = undefined;
+        var graph = try parseFixtureGraph(allocator, &tmp, &.{
+            .{ .path = "a.sq", .source = "import \"./b\"\nfn main() -> i64 { return 0 }\n" },
+            .{ .path = "b.sq", .source = "import \"./a\"\nfn b() -> i64 { return 1 }\n" },
+        }, "a.sq", &path_buf);
+        defer graph.deinit();
+
+        try testing.expectEqual(@as(usize, 1), graph.import_errors.len);
+        const kind: squid.ImportErrorKind = graph.import_errors[0];
+        try testing.expectEqual(squid.ImportErrorKind.circular, kind);
+        try testing.expectEqualStrings("IMP_CIRCULAR", diagnostics_json.codeForImportErrorKind(kind));
+    }
+
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(testing.io, "root");
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.sq", .data = "fn outside() -> i64 { return 1 }\n" });
+        var path_buf: [1024]u8 = undefined;
+        var graph = try parseFixtureGraph(allocator, &tmp, &.{
+            .{ .path = "root/main.sq", .source = "import \"../outside\"\nfn main() -> i64 { return 0 }\n" },
+        }, "root/main.sq", &path_buf);
+        defer graph.deinit();
+
+        try testing.expectEqual(@as(usize, 1), graph.import_errors.len);
+        const kind: squid.ImportErrorKind = graph.import_errors[0];
+        try testing.expectEqual(squid.ImportErrorKind.path_escapes_root, kind);
+        try testing.expectEqualStrings("IMP_PATH_ESCAPES_ROOT", diagnostics_json.codeForImportErrorKind(kind));
+    }
 }
 
 test "Phase 10 pins TYP_HASHMAP_UNSUPPORTED_KEY" {

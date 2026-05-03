@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 extern int64_t sq_main(void);
 
@@ -37,6 +38,9 @@ typedef struct {
     int64_t value_size;
     int32_t key_kind;
 } SquidHashMapHeader;
+
+SquidVecHeader* squid_vec_new(SquidAllocator* a, int64_t elem_size, uint32_t span_start, uint32_t span_end);
+void squid_vec_push(SquidVecHeader* h, const void* elem_in, uint32_t span_start, uint32_t span_end);
 
 static void* squid_libc_alloc(int64_t size) {
     if (size <= 0) {
@@ -212,6 +216,120 @@ void squid_str_free(SquidAllocator* a, const char* s, int64_t len) {
         return;
     }
     a->free((void*)s);
+}
+
+int32_t squid_str_starts_with(const char* s_ptr, int64_t s_len, const char* p_ptr, int64_t p_len) {
+    if (p_len > s_len) {
+        return 0;
+    }
+    if (p_len == 0) {
+        return 1;
+    }
+    return memcmp(s_ptr, p_ptr, (size_t)p_len) == 0 ? 1 : 0;
+}
+
+int32_t squid_str_ends_with(const char* s_ptr, int64_t s_len, const char* p_ptr, int64_t p_len) {
+    if (p_len > s_len) {
+        return 0;
+    }
+    if (p_len == 0) {
+        return 1;
+    }
+    return memcmp(s_ptr + (s_len - p_len), p_ptr, (size_t)p_len) == 0 ? 1 : 0;
+}
+
+int64_t squid_str_index_of(const char* s_ptr, int64_t s_len, const char* n_ptr, int64_t n_len) {
+    if (n_len == 0) {
+        return 0;
+    }
+    if (n_len > s_len) {
+        return -1;
+    }
+    for (int64_t i = 0; i + n_len <= s_len; i++) {
+        if (memcmp(s_ptr + i, n_ptr, (size_t)n_len) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+int64_t squid_str_to_int(const char* s_ptr, int64_t s_len, int32_t* out_tag) {
+    if (s_len <= 0) {
+        *out_tag = 0;
+        return 0;
+    }
+
+    int64_t i = 0;
+    int negative = 0;
+    if (s_ptr[0] == '-' || s_ptr[0] == '+') {
+        negative = s_ptr[0] == '-';
+        i = 1;
+        if (i == s_len) {
+            *out_tag = 0;
+            return 0;
+        }
+    }
+
+    uint64_t acc = 0;
+    const uint64_t positive_limit = (uint64_t)INT64_MAX;
+    const uint64_t limit = negative ? positive_limit + 1ULL : positive_limit;
+    for (; i < s_len; i++) {
+        unsigned char c = (unsigned char)s_ptr[i];
+        if (c < '0' || c > '9') {
+            *out_tag = 0;
+            return 0;
+        }
+        uint64_t digit = (uint64_t)(c - '0');
+        if (acc > (limit - digit) / 10ULL) {
+            *out_tag = negative ? 2 : 1;
+            return 0;
+        }
+        acc = acc * 10ULL + digit;
+    }
+
+    *out_tag = -1;
+    if (negative) {
+        if (acc == limit) {
+            return INT64_MIN;
+        }
+        return -(int64_t)acc;
+    }
+    return (int64_t)acc;
+}
+
+void squid_str_split_empty_sep(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: str_split_empty_sep at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
+SquidVecHeader* squid_str_split(
+    SquidAllocator* a,
+    const char* src_ptr,
+    int64_t src_len,
+    const char* sep_ptr,
+    int64_t sep_len,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    if (sep_len == 0) {
+        squid_str_split_empty_sep(span_start, span_end);
+    }
+
+    SquidVecHeader* out = squid_vec_new(a, (int64_t)sizeof(SquidStr), span_start, span_end);
+    int64_t start = 0;
+    while (1) {
+        const char* cursor = src_ptr == NULL ? NULL : src_ptr + start;
+        int64_t rel = src_len == start ? -1 : squid_str_index_of(cursor, src_len - start, sep_ptr, sep_len);
+        int64_t end = rel >= 0 ? start + rel : src_len;
+        SquidStr piece = { (char*)cursor, end - start };
+        squid_vec_push(out, &piece, span_start, span_end);
+        if (end == src_len) {
+            break;
+        }
+        start = end + sep_len;
+    }
+    return out;
 }
 
 static int32_t squid_fs_error_tag(int err) {

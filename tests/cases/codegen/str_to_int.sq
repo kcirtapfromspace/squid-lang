@@ -1,0 +1,65 @@
+fn min_i64() -> i64 {
+    return (0 - 9223372036854775807) - 1
+}
+
+fn ok_is(r: Result(i64, NumError), want: i64) -> bool {
+    return match r {
+        Result.ok(n) => n == want,
+        Result.err(_) => false,
+    }
+}
+
+fn err_invalid(r: Result(i64, NumError)) -> bool {
+    return match r {
+        Result.ok(_) => false,
+        Result.err(e) => match e {
+            NumError.invalid_format => true,
+            NumError.overflow => false,
+            NumError.underflow => false,
+        },
+    }
+}
+
+fn err_overflow(r: Result(i64, NumError)) -> bool {
+    return match r {
+        Result.ok(_) => false,
+        Result.err(e) => match e {
+            NumError.invalid_format => false,
+            NumError.overflow => true,
+            NumError.underflow => false,
+        },
+    }
+}
+
+fn err_underflow(r: Result(i64, NumError)) -> bool {
+    return match r {
+        Result.ok(_) => false,
+        Result.err(e) => match e {
+            NumError.invalid_format => false,
+            NumError.overflow => false,
+            NumError.underflow => true,
+        },
+    }
+}
+
+fn main() -> i64 {
+    if ok_is(str_to_int("0"), 0) == false { return 1 }
+    if ok_is(str_to_int("+42"), 42) == false { return 2 }
+    if ok_is(str_to_int("-42"), 0 - 42) == false { return 3 }
+    if ok_is(str_to_int("9223372036854775807"), 9223372036854775807) == false { return 4 }
+    if ok_is(str_to_int("-9223372036854775808"), min_i64()) == false { return 5 }
+    if err_overflow(str_to_int("9223372036854775808")) == false { return 6 }
+    if err_underflow(str_to_int("-9223372036854775809")) == false { return 7 }
+    if err_invalid(str_to_int("")) == false { return 8 }
+    if err_invalid(str_to_int("abc")) == false { return 9 }
+    if err_invalid(str_to_int("12x")) == false { return 10 }
+    if err_invalid(str_to_int(" 12")) == false { return 11 }
+    if err_invalid(str_to_int("12 ")) == false { return 12 }
+    if err_invalid(str_to_int("-")) == false { return 13 }
+    if err_invalid(str_to_int("+")) == false { return 14 }
+    if ok_is(str_to_int("007"), 7) == false { return 15 }
+    if ok_is(str_to_int("+0"), 0) == false { return 16 }
+    if ok_is(str_to_int("-0"), 0) == false { return 17 }
+    return 42
+}
+

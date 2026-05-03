@@ -154,6 +154,202 @@ test "squidc check (default JSON) is silent on a clean module" {
     try testing.expectEqualStrings("", outcome.stderr);
 }
 
+test "squidc check loads direct import graph" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.sq", .data = "fn answer() -> i64 { return 42 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.sq", .data = "import \"./lib\"\nfn main() -> i64 { return answer() }\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run loads direct import graph" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.sq", .data = "fn answer() -> i64 { return 42 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.sq", .data = "import \"./lib\"\nfn main() -> i64 { return answer() }\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("42\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc compile loads direct import graph before backend handoff" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "lib.sq", .data = "fn answer() -> i64 { return 42 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.sq", .data = "import \"./lib\"\nfn main() -> i64 { return answer() }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+    var out_buf: [1024]u8 = undefined;
+    const out_len = try tmp.dir.realPathFile(testing.io, "out.ll", &out_buf);
+    const out_path = out_buf[0..out_len];
+
+    var outcome = try runSquidc(allocator, &.{ "compile", "-o", out_path }, path);
+    defer outcome.deinit(allocator);
+
+    if (build_options.with_llvm) {
+        try testing.expectEqual(@as(u8, 0), outcome.exit);
+        try testing.expectEqualStrings("", outcome.stdout);
+        try testing.expectEqualStrings("", outcome.stderr);
+        const ir = try tmp.dir.readFileAlloc(testing.io, "out.ll", allocator, .limited(1024 * 1024));
+        defer allocator.free(ir);
+        try testing.expect(std.mem.indexOf(u8, ir, "@sq_main") != null);
+    } else {
+        try testing.expectEqual(@as(u8, 1), outcome.exit);
+        try testing.expectEqualStrings("", outcome.stdout);
+        try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BACKEND_DISABLED\"") != null);
+    }
+}
+
+test "squidc fmt keeps imports at top with blank line before fn" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source = "import\"./lib\"\nfn main()->i64{return 0}\n";
+    const expected = "import \"./lib\"\n\nfn main() -> i64 {\n    return 0\n}\n";
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"fmt"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings(expected, outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc check JSON for cross-file TYP_DECL_REDECLARED carries both file ids" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.sq", .data = "fn dup() -> i64 { return 1 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.sq", .data = "fn dup() -> i64 { return 2 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.sq", .data = "import \"./a\"\nimport \"./b\"\nfn main() -> i64 { return dup() }\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_DECL_REDECLARED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"file\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"file\":2") != null);
+    try testing.expect(std.mem.count(u8, outcome.stderr, "\"file\":") >= 2);
+}
+
+test "squidc check emits IMP_NOT_FOUND JSON" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "main.sq", .data = "import \"./missing\"\nfn main() -> i64 { return 0 }\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"import\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"IMP_NOT_FOUND\"") != null);
+}
+
+test "squidc check emits IMP_CIRCULAR JSON" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.sq", .data = "import \"./b\"\nfn main() -> i64 { return 0 }\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.sq", .data = "import \"./a\"\nfn b() -> i64 { return 1 }\n" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "a.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"import\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"IMP_CIRCULAR\"") != null);
+}
+
+test "squidc check JSON for cross-file HashMap key includes site_span" {
+    const allocator = testing.allocator;
+    const fixture_path = try std.fs.path.join(
+        allocator,
+        &.{
+            testing.environ.getPosix("SQUID_ROOT") orelse ".",
+            "tests",
+            "cases",
+            "imports",
+            "cross_file_fn_call_hashmap_terminal.sq",
+        },
+    );
+    defer allocator.free(fixture_path);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, fixture_path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_HASHMAP_UNSUPPORTED_KEY\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"primary\":{\"start\":") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"file\":1,\"label\":\"`HashMap` key type") != null);
+    const site_start = std.mem.indexOf(u8, outcome.stderr, "\"site_span\":{") orelse return error.MissingSiteSpan;
+    const site_end = std.mem.indexOfPos(u8, outcome.stderr, site_start, "}") orelse return error.MissingSiteSpanEnd;
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr[site_start..site_end], "\"file\"") == null);
+}
+
+test "squidc check text prefixes imported-file type error" {
+    const allocator = testing.allocator;
+    const fixture_path = try std.fs.path.join(
+        allocator,
+        &.{
+            testing.environ.getPosix("SQUID_ROOT") orelse ".",
+            "tests",
+            "cases",
+            "imports",
+            "cross_file_hashmap_unsupported.sq",
+        },
+    );
+    defer allocator.free(fixture_path);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=text" }, fixture_path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.startsWith(u8, outcome.stderr, "cross_file_hashmap_unsupported_lib.sq: type error: hashmap_unsupported_key"));
+}
+
 test "squidc check JSON for type_mismatch carries expected/actual fields" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -282,6 +478,33 @@ test "squidc check JSON for parse error" {
     try testing.expectEqual(@as(u8, 1), outcome.exit);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"parse\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_") != null);
+}
+
+test "squidc check JSON for parse error in imported file carries file id" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "main.sq",
+        .data = "import \"./lib\"\nfn main() -> i64 { return 0 }\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "lib.sq",
+        .data = "fn helper i64 { return 0 }\n",
+    });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "main.sq", &path_buf);
+    const path = path_buf[0..path_len];
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"parse\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"PRS_") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"primary\":{\"start\":") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"file\":1") != null);
 }
 
 test "squidc check JSON for missing generic type-param close" {
@@ -1343,6 +1566,34 @@ test "squidc run: str_at OOB prints byte-locked runtime message" {
     try testing.expectEqualStrings("runtime error: str_at oob: index 9 len 3\n", outcome.stderr);
 }
 
+test "squidc run: str_split empty separator prints default trap text" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let _ = str_split(c_allocator(), "x", "")
+        \\    return 0
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    const call = "str_split(c_allocator(), \"x\", \"\")";
+    const start = std.mem.indexOf(u8, source, call) orelse return error.MissingCallSlice;
+    const expected = try std.fmt.allocPrint(allocator, "runtime error: str_split_empty_sep at {d}..{d}\n", .{ start, start + call.len });
+    defer allocator.free(expected);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings(expected, outcome.stderr);
+}
+
 test "squidc compile: get remains CGN_BUILTIN_NOT_SUPPORTED under LLVM" {
     if (!build_options.with_llvm) return error.SkipZigTest;
 
@@ -1387,6 +1638,38 @@ test "squidc parse renders collection type expressions" {
     defer outcome.deinit(allocator);
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expect(std.mem.indexOf(u8, outcome.stdout, "HashMap(str, Vec(i64))") != null);
+}
+
+test "squidc parse resolves Phase 12 string builtin calls" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn main() -> i64 {
+        \\    let a = str_ends_with("abc", "c")
+        \\    let b = str_index_of("abc", "b")
+        \\    let c = str_split(c_allocator(), "a,b", ",")
+        \\    let d = str_starts_with("abc", "a")
+        \\    let e = str_to_int("42")
+        \\    return 0
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"parse"}, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    inline for (.{
+        "(call str_ends_with",
+        "(call str_index_of",
+        "(call str_split",
+        "(call str_starts_with",
+        "(call str_to_int",
+    }) |needle| {
+        try testing.expect(std.mem.indexOf(u8, outcome.stdout, needle) != null);
+    }
 }
 
 test "squidc check JSON for TYP_HASHMAP_UNSUPPORTED_KEY at decl site" {

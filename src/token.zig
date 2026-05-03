@@ -33,6 +33,7 @@ pub const TokenKind = enum {
 
     kw_fn,
     kw_enum,
+    kw_import,
     kw_let,
     kw_return,
     kw_defer,

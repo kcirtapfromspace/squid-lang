@@ -4,6 +4,12 @@ const diagnostics = @import("diagnostics.zig");
 const squid = @import("squid");
 
 const Span = squid.Span;
+const FileSpan = squid.FileSpan;
+
+const SourceContext = struct {
+    root_source: []const u8,
+    files: []const squid.ParsedFile = &.{},
+};
 
 pub fn writeAllJson(
     io: Io,
@@ -45,6 +51,94 @@ pub fn writeAllJson(
     }
 
     try stderr.flush();
+}
+
+pub fn writeAllJsonFiles(
+    io: Io,
+    files: []const squid.ParsedFile,
+    module: *const squid.Module,
+    type_errors: []const squid.TypeError,
+    effect_errors: []const squid.EffectError,
+    codegen_errors: []const squid.CodegenError,
+) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+    const source: SourceContext = .{ .root_source = files[0].source, .files = files };
+
+    for (type_errors) |err| {
+        const diag = try diagnostics.buildTypeFiles(alloc, files, module, err);
+        try writeTypeErrorJson(stderr, source, module, err, diag);
+    }
+    for (effect_errors) |err| {
+        const diag = try diagnostics.buildEffectFiles(alloc, files, err);
+        try writeEffectErrorJson(stderr, source, err, diag);
+    }
+    for (codegen_errors) |err| {
+        const diag = try diagnostics.buildCodegen(alloc, err);
+        try writeCodegenErrorJson(stderr, err, diag);
+    }
+
+    try stderr.flush();
+}
+
+pub fn writeFrontEndJsonFile(
+    io: Io,
+    source: []const u8,
+    file_id: squid.FileId,
+    module: *const squid.Module,
+    lex_errors: []const squid.LexError,
+    parse_errors: []const squid.ParseError,
+) anyerror!void {
+    _ = module;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    for (lex_errors) |err| {
+        var diag = try diagnostics.buildLex(alloc, source, err);
+        annotatePrimaryFile(&diag, file_id);
+        try writeLexErrorJson(stderr, source, err, diag);
+    }
+    for (parse_errors) |err| {
+        var diag = try diagnostics.buildParse(alloc, source, err);
+        annotatePrimaryFile(&diag, file_id);
+        try writeParseErrorJson(stderr, source, err, diag);
+    }
+
+    try stderr.flush();
+}
+
+pub fn writeImportErrorsJson(io: Io, errors: []const squid.ImportError) anyerror!void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_writer.interface;
+
+    for (errors) |err| {
+        const diag = try diagnostics.buildImport(alloc, err);
+        try writeImportErrorJson(stderr, err, diag);
+    }
+
+    try stderr.flush();
+}
+
+fn annotatePrimaryFile(diag: *diagnostics.StructuredDiagnostic, file_id: squid.FileId) void {
+    if (file_id == 0) return;
+    if (diag.primary) |primary| {
+        diag.primary = .{ .span = primary.span, .file = file_id };
+    }
 }
 
 fn writeLexErrorJson(
@@ -93,7 +187,7 @@ fn writeParseErrorJson(
 
 fn writeTypeErrorJson(
     w: *Io.Writer,
-    source: []const u8,
+    source: anytype,
     module: *const squid.Module,
     err: squid.TypeError,
     diag: diagnostics.StructuredDiagnostic,
@@ -129,6 +223,7 @@ fn writeTypeErrorJson(
             try fields.string("reason", mainSignatureReasonText(x.reason));
             try endFieldsClose(&fields);
         },
+        .main_in_non_root_file => try writeEmptyFieldsClose(w),
         .eq_requires_same_type => |x| {
             var fields = try beginFields(w);
             try fields.type_("lhs", module, x.lhs);
@@ -149,6 +244,7 @@ fn writeTypeErrorJson(
             var fields = try beginFields(w);
             try fields.type_("key_type", module, x.key_type);
             try fields.stringArray("supported", &.{ "i64", "str" });
+            if (x.site_span) |site_span| try fields.span("site_span", site_span);
             try endFieldsClose(&fields);
         },
         .neg_requires_i64 => |x| {
@@ -279,9 +375,40 @@ fn writeTypeErrorJson(
     }
 }
 
+fn writeImportErrorJson(
+    w: *Io.Writer,
+    err: squid.ImportError,
+    diag: diagnostics.StructuredDiagnostic,
+) !void {
+    const kind: squid.ImportErrorKind = err;
+    try writeDiagnosticBase(w, "import", @tagName(kind), diag);
+    switch (err) {
+        .not_found => |x| {
+            var fields = try beginFields(w);
+            try fields.string("importing_file", x.importing_file);
+            try fields.string("requested_path", x.requested_path);
+            try endFieldsClose(&fields);
+        },
+        .circular => |x| {
+            var fields = try beginFields(w);
+            try fields.string("importing_file", x.importing_file);
+            try fields.stringArray("cycle_files", x.cycle_files);
+            try endFieldsClose(&fields);
+        },
+        .path_escapes_root => |x| {
+            var fields = try beginFields(w);
+            try fields.string("importing_file", x.importing_file);
+            try fields.string("requested_path", x.requested_path);
+            try fields.string("canonical_path", x.canonical_path);
+            try fields.string("root_dir", x.root_dir);
+            try endFieldsClose(&fields);
+        },
+    }
+}
+
 fn writeEffectErrorJson(
     w: *Io.Writer,
-    source: []const u8,
+    source: anytype,
     err: squid.EffectError,
     diag: diagnostics.StructuredDiagnostic,
 ) !void {
@@ -379,8 +506,13 @@ fn writeDiagnosticBase(
     try w.writeByte(']');
 }
 
-fn writeSpan(w: *Io.Writer, span: Span, label: ?[]const u8) !void {
-    try w.print("{{\"start\":{d},\"end\":{d},\"label\":", .{ span.start, span.end });
+fn writeSpan(w: *Io.Writer, file_span: FileSpan, label: ?[]const u8) !void {
+    const span = file_span.span;
+    try w.print("{{\"start\":{d},\"end\":{d}", .{ span.start, span.end });
+    if (file_span.file != 0) {
+        try w.print(",\"file\":{d}", .{file_span.file});
+    }
+    try w.writeAll(",\"label\":");
     if (label) |text| {
         try writeJsonString(w, text);
     } else {
@@ -393,8 +525,19 @@ fn writeEmptyFieldsClose(w: *Io.Writer) !void {
     try w.writeAll(",\"fields\":{}}\n");
 }
 
-fn sliceSpan(source: []const u8, span: Span) []const u8 {
-    return source[span.start..span.end];
+fn sliceSpan(source: anytype, span: anytype) []const u8 {
+    const raw = if (@TypeOf(span) == FileSpan) span.span else span;
+    const file = if (@TypeOf(span) == FileSpan) span.file else 0;
+    const bytes = sourceBytes(source, file);
+    return bytes[raw.start..raw.end];
+}
+
+fn sourceBytes(source: anytype, file: squid.FileId) []const u8 {
+    if (@TypeOf(source) == SourceContext) {
+        if (file < source.files.len) return source.files[file].source;
+        return source.root_source;
+    }
+    return source;
 }
 
 fn severityText(severity: diagnostics.Severity) []const u8 {
@@ -559,6 +702,13 @@ const FieldWriter = struct {
         try self.w.writeByte(']');
     }
 
+    fn span(self: *FieldWriter, key: []const u8, value: FileSpan) !void {
+        try self.sep();
+        try writeJsonString(self.w, key);
+        try self.w.writeByte(':');
+        try writeSpan(self.w, value, null);
+    }
+
     fn sep(self: *FieldWriter) !void {
         if (self.first) {
             self.first = false;
@@ -610,4 +760,8 @@ pub fn codeForEffectErrorKind(kind: squid.EffectErrorKind) []const u8 {
 
 pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
     return diagnostics.codeForCodegenErrorKind(kind);
+}
+
+pub fn codeForImportErrorKind(kind: squid.ImportErrorKind) []const u8 {
+    return diagnostics.codeForImportErrorKind(kind);
 }

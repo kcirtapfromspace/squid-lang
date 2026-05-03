@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
+const import_driver = @import("import_driver.zig");
 const type_check = @import("type_check.zig");
 const Span = @import("token.zig").Span;
 
@@ -27,11 +28,12 @@ pub const RuntimeErrorKind = enum {
     str_oob_at,
     str_oob_slice,
     alloc_failed,
+    str_split_empty_sep,
 };
 
 pub const RuntimeError = struct {
     kind: RuntimeErrorKind,
-    span: Span,
+    span: import_driver.FileSpan,
     contract_kind: ?ast.ContractKind = null,
     builtin_name: ?[]const u8 = null,
     index: i64 = 0,
@@ -100,6 +102,7 @@ const StdlibIndices = struct {
     result_decl_index: u32,
     fs_error_decl_index: u32,
     option_decl_index: u32,
+    num_error_decl_index: u32,
 };
 
 /// One pending `defer EXPR`. `binding_mark` is the `bindings.items.len` recorded
@@ -115,6 +118,7 @@ const DeferEntry = struct {
 const Frame = struct {
     bindings: std.ArrayListUnmanaged(Binding) = .empty,
     defers: std.ArrayListUnmanaged(DeferEntry) = .empty,
+    decl_index: ?u32 = null,
 
     fn deinit(self: *Frame, allocator: Allocator) void {
         self.defers.deinit(allocator);
@@ -160,11 +164,13 @@ const Interpreter = struct {
     active_fn_decl_index: ?u32 = null,
     active_type_args: []const *const type_check.Type = &.{},
 
-    fn lookupFn(self: *const Interpreter, name: []const u8) ?*const ast.FnDecl {
-        for (self.module.decls) |*decl| {
+    fn lookupFn(self: *const Interpreter, name: []const u8) ?struct { decl: *const ast.FnDecl, decl_index: u32 } {
+        for (self.module.decls, 0..) |*decl, decl_index| {
             switch (decl.*) {
-                .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
-                .enum_ => {},
+                .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) {
+                    return .{ .decl = fn_decl, .decl_index = @intCast(decl_index) };
+                },
+                .enum_, .import => {},
             }
         }
         return null;
@@ -179,10 +185,20 @@ const Interpreter = struct {
                 .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) {
                     return .{ .decl = enum_decl, .decl_index = @intCast(decl_index) };
                 },
-                .fn_ => {},
+                .fn_, .import => {},
             }
         }
         return null;
+    }
+
+    fn fileSpanForDecl(self: *const Interpreter, decl_index: u32, span: Span) import_driver.FileSpan {
+        const file = if (decl_index < self.check_result.decl_files.len) self.check_result.decl_files[decl_index] else 0;
+        return .{ .span = span, .file = file };
+    }
+
+    fn fileSpanForFrame(self: *const Interpreter, frame: *const Frame, span: Span) import_driver.FileSpan {
+        if (frame.decl_index) |decl_index| return self.fileSpanForDecl(decl_index, span);
+        return .{ .span = span, .file = 0 };
     }
 
     fn lookupVariantIndex(self: *const Interpreter, decl: *const ast.EnumDecl, name: []const u8) ?usize {
@@ -196,24 +212,25 @@ const Interpreter = struct {
     fn callFunction(
         self: *Interpreter,
         decl: *const ast.FnDecl,
+        decl_index: u32,
         args: []const Value,
         call_span: Span,
     ) anyerror!Outcome {
         if (args.len != decl.params.len) {
-            return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .err = .{ .kind = .arity_mismatch, .span = self.fileSpanForDecl(decl_index, call_span) } };
         }
         if (self.depth >= max_recursion_depth) {
-            return .{ .err = .{ .kind = .recursion_limit_exceeded, .span = call_span } };
+            return .{ .err = .{ .kind = .recursion_limit_exceeded, .span = self.fileSpanForDecl(decl_index, call_span) } };
         }
 
-        var frame: Frame = .{};
+        var frame: Frame = .{ .decl_index = decl_index };
         defer frame.deinit(self.gpa);
         try frame.bindings.ensureTotalCapacity(self.gpa, decl.params.len);
         for (decl.params, args) |param, value| {
             frame.bindings.appendAssumeCapacity(.{ .name = param.name, .value = value });
         }
 
-        var args_frame: Frame = .{};
+        var args_frame: Frame = .{ .decl_index = decl_index };
         defer args_frame.deinit(self.gpa);
         try args_frame.bindings.appendSlice(self.gpa, frame.bindings.items);
 
@@ -227,7 +244,7 @@ const Interpreter = struct {
         const outcome = try self.evalFnBody(&frame, decl.body);
         return switch (outcome) {
             .returning => |v| blk: {
-                var ensures_frame: Frame = .{};
+                var ensures_frame: Frame = .{ .decl_index = decl_index };
                 defer ensures_frame.deinit(self.gpa);
                 try ensures_frame.bindings.appendSlice(self.gpa, args_frame.bindings.items);
                 try ensures_frame.bind(self.gpa, "result", v);
@@ -264,12 +281,12 @@ const Interpreter = struct {
                 .value => |v| switch (v) {
                     .bool => |b| if (!b) return RuntimeError{
                         .kind = .contract_violation,
-                        .span = exprSpan(clause.expr),
+                        .span = self.fileSpanForFrame(frame, exprSpan(clause.expr)),
                         .contract_kind = kind,
                     },
                     else => return RuntimeError{
                         .kind = .type_mismatch_cond,
-                        .span = exprSpan(clause.expr),
+                        .span = self.fileSpanForFrame(frame, exprSpan(clause.expr)),
                     },
                 },
             }
@@ -385,7 +402,7 @@ const Interpreter = struct {
                             },
                             else => return .{ .err = .{
                                 .kind = .type_mismatch_cond,
-                                .span = exprSpan(node.cond),
+                                .span = self.fileSpanForFrame(frame, exprSpan(node.cond)),
                             } },
                         },
                     }
@@ -398,7 +415,7 @@ const Interpreter = struct {
                     .value => |v| {
                         if (!frame.assign(node.target, v)) return .{ .err = .{
                             .kind = .assign_to_undefined,
-                            .span = node.target_span,
+                            .span = self.fileSpanForFrame(frame, node.target_span),
                         } };
                         return .{ .value = .unit };
                     },
@@ -429,7 +446,7 @@ const Interpreter = struct {
                 },
                 else => return .{ .err = .{
                     .kind = .type_mismatch_cond,
-                    .span = exprSpan(node.cond),
+                    .span = self.fileSpanForFrame(frame, exprSpan(node.cond)),
                 } },
             },
         }
@@ -442,11 +459,11 @@ const Interpreter = struct {
             .str_lit => |node| return .{ .value = .{ .str = node.value } },
             .ident => |node| {
                 if (frame.lookup(node.name)) |v| return .{ .value = v };
-                return .{ .err = .{ .kind = .undefined_identifier, .span = node.span } };
+                return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.span) } };
             },
             .result_ref => |node| {
                 if (frame.lookup("result")) |v| return .{ .value = v };
-                return .{ .err = .{ .kind = .undefined_identifier, .span = node.span } };
+                return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.span) } };
             },
             .binary => |node| return try self.evalBinary(frame, node),
             .unary => |node| {
@@ -458,13 +475,13 @@ const Interpreter = struct {
                             const sub = @subWithOverflow(@as(i64, 0), n);
                             if (sub[1] != 0) return .{ .err = .{
                                 .kind = .integer_overflow,
-                                .span = node.span,
+                                .span = self.fileSpanForFrame(frame, node.span),
                             } };
                             return .{ .value = .{ .int = sub[0] } };
                         },
                         else => return .{ .err = .{
                             .kind = .type_mismatch_neg,
-                            .span = node.span,
+                            .span = self.fileSpanForFrame(frame, node.span),
                         } },
                     },
                 }
@@ -492,7 +509,7 @@ const Interpreter = struct {
         switch (node.op) {
             .add, .sub => {
                 if (lhs != .int or rhs != .int) {
-                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = node.span } };
+                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 const result = switch (node.op) {
                     .add => @addWithOverflow(lhs.int, rhs.int),
@@ -501,13 +518,13 @@ const Interpreter = struct {
                 };
                 if (result[1] != 0) return .{ .err = .{
                     .kind = .integer_overflow,
-                    .span = node.span,
+                    .span = self.fileSpanForFrame(frame, node.span),
                 } };
                 return .{ .value = .{ .int = result[0] } };
             },
             .lt, .lte, .gt, .gte => {
                 if (lhs != .int or rhs != .int) {
-                    return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } };
+                    return .{ .err = .{ .kind = .type_mismatch_cmp, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 const a = lhs.int;
                 const b = rhs.int;
@@ -522,7 +539,7 @@ const Interpreter = struct {
             },
             .eq, .neq => {
                 const equal = valueEqual(lhs, rhs) orelse {
-                    return .{ .err = .{ .kind = .type_mismatch_cmp, .span = node.span } };
+                    return .{ .err = .{ .kind = .type_mismatch_cmp, .span = self.fileSpanForFrame(frame, node.span) } };
                 };
                 return .{ .value = .{ .bool = if (node.op == .eq) equal else !equal } };
             },
@@ -530,9 +547,9 @@ const Interpreter = struct {
     }
 
     fn evalCall(self: *Interpreter, frame: *Frame, call_expr_ptr: *const ast.Expr, node: ast.CallExpr) anyerror!Outcome {
-        const decl = self.lookupFn(node.callee.name);
-        if (decl == null and builtins.lookup(node.callee.name) == null) {
-            return .{ .err = .{ .kind = .undefined_function, .span = node.callee.span } };
+        const decl_info = self.lookupFn(node.callee.name);
+        if (decl_info == null and builtins.lookup(node.callee.name) == null) {
+            return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, node.callee.span) } };
         }
 
         var stack_buf: [8]Value = undefined;
@@ -550,7 +567,7 @@ const Interpreter = struct {
             }
         }
 
-        if (decl) |fn_decl| {
+        if (decl_info) |fn_info| {
             const previous_decl = self.active_fn_decl_index;
             const previous_args = self.active_type_args;
             if (self.check_result.fn_call_instantiations.get(call_expr_ptr)) |inst| {
@@ -565,9 +582,9 @@ const Interpreter = struct {
                 self.active_fn_decl_index = previous_decl;
                 self.active_type_args = previous_args;
             }
-            return try self.callFunction(fn_decl, arg_values, node.span);
+            return try self.callFunction(fn_info.decl, fn_info.decl_index, arg_values, node.span);
         }
-        return try self.evalBuiltin(call_expr_ptr, node.callee.name, arg_values, node.span);
+        return try self.evalBuiltin(call_expr_ptr, node.callee.name, arg_values, self.fileSpanForFrame(frame, node.span));
     }
 
     fn evalBuiltin(
@@ -575,7 +592,7 @@ const Interpreter = struct {
         call_expr_ptr: *const ast.Expr,
         name: []const u8,
         args: []const Value,
-        call_span: Span,
+        call_span: import_driver.FileSpan,
     ) anyerror!Outcome {
         if (std.mem.eql(u8, name, "c_allocator")) {
             if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
@@ -681,6 +698,71 @@ const Interpreter = struct {
             }
             if (args[1].str.len != 0) args[0].allocator.free(args[1].str);
             return .{ .value = .unit };
+        }
+
+        if (std.mem.eql(u8, name, "str_starts_with")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .bool = std.mem.startsWith(u8, args[0].str, args[1].str) } };
+        }
+
+        if (std.mem.eql(u8, name, "str_ends_with")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .bool = std.mem.endsWith(u8, args[0].str, args[1].str) } };
+        }
+
+        if (std.mem.eql(u8, name, "str_index_of")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            if (indexOfBytes(args[0].str, args[1].str)) |i| {
+                return .{ .value = try self.makeOption(.{ .int = @intCast(i) }) };
+            }
+            return .{ .value = try self.makeOption(null) };
+        }
+
+        if (std.mem.eql(u8, name, "str_split")) {
+            if (args.len != 3 or args[0] != .allocator or args[1] != .str or args[2] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const a = args[0].allocator;
+            const src = args[1].str;
+            const sep = args[2].str;
+            if (sep.len == 0) {
+                return .{ .err = .{ .kind = .str_split_empty_sep, .span = call_span } };
+            }
+            const header = a.create(VecHeader) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            header.* = .{ .allocator = a };
+
+            var start: usize = 0;
+            while (true) {
+                const piece_end = if (indexOfBytes(src[start..], sep)) |rel| start + rel else src.len;
+                header.items.append(a, .{ .str = src[start..piece_end] }) catch |err| switch (err) {
+                    error.OutOfMemory => {
+                        header.items.deinit(a);
+                        a.destroy(header);
+                        return .{ .err = .{ .kind = .alloc_failed, .span = call_span } };
+                    },
+                };
+                if (piece_end == src.len) break;
+                start = piece_end + sep.len;
+            }
+            return .{ .value = .{ .vec = header } };
+        }
+
+        if (std.mem.eql(u8, name, "str_to_int")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = switch (parseStrictI64(args[0].str)) {
+                .ok => |value| try self.makeResultOkI64(value),
+                .err => |variant_index| try self.makeResultErrNumError(variant_index),
+            } };
         }
 
         if (std.mem.eql(u8, name, "read_file")) {
@@ -850,10 +932,10 @@ const Interpreter = struct {
 
     fn evalVariantCtor(self: *Interpreter, frame: *Frame, node: ast.VariantCtorExpr) anyerror!Outcome {
         const enum_info = self.lookupEnum(node.enum_name) orelse {
-            return .{ .err = .{ .kind = .undefined_identifier, .span = node.enum_name_span } };
+            return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.enum_name_span) } };
         };
         const variant_index = self.lookupVariantIndex(enum_info.decl, node.variant_name) orelse {
-            return .{ .err = .{ .kind = .undefined_identifier, .span = node.variant_name_span } };
+            return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.variant_name_span) } };
         };
 
         var payloads = try self.value_alloc.alloc(Value, node.args.len);
@@ -890,7 +972,7 @@ const Interpreter = struct {
             },
         }
 
-        return .{ .err = .{ .kind = .non_exhaustive_match, .span = node.span } };
+        return .{ .err = .{ .kind = .non_exhaustive_match, .span = self.fileSpanForFrame(frame, node.span) } };
     }
 
     fn evalArmBody(self: *Interpreter, frame: *Frame, body: ast.ArmBody) anyerror!Outcome {
@@ -976,6 +1058,31 @@ const Interpreter = struct {
         } };
     }
 
+    fn makeResultOkI64(self: *Interpreter, value: i64) Allocator.Error!Value {
+        const payloads = try self.value_alloc.alloc(Value, 1);
+        payloads[0] = .{ .int = value };
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.result_decl_index,
+            .variant_index = 0,
+            .payloads = payloads,
+        } };
+    }
+
+    fn makeResultErrNumError(self: *Interpreter, variant_index: u32) Allocator.Error!Value {
+        const num_value = Value{ .enum_variant = .{
+            .decl_index = self.stdlib.num_error_decl_index,
+            .variant_index = variant_index,
+            .payloads = &.{},
+        } };
+        const payloads = try self.value_alloc.alloc(Value, 1);
+        payloads[0] = num_value;
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.result_decl_index,
+            .variant_index = 1,
+            .payloads = payloads,
+        } };
+    }
+
     fn collectionBuiltinTypeArgs(self: *Interpreter, call_expr_ptr: *const ast.Expr) Allocator.Error![]const *const type_check.Type {
         const inst = self.check_result.builtin_call_instantiations.get(call_expr_ptr) orelse return &.{};
         return self.substituteTypeArgs(inst.type_args);
@@ -1050,6 +1157,50 @@ fn hashMapKeysEqual(a: Value, b: Value) bool {
     };
 }
 
+fn indexOfBytes(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.mem.eql(u8, haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+const ParseIntResult = union(enum) {
+    ok: i64,
+    err: u32,
+};
+
+fn parseStrictI64(bytes: []const u8) ParseIntResult {
+    if (bytes.len == 0) return .{ .err = 0 };
+
+    var i: usize = 0;
+    var negative = false;
+    if (bytes[0] == '-' or bytes[0] == '+') {
+        negative = bytes[0] == '-';
+        i = 1;
+        if (i == bytes.len) return .{ .err = 0 };
+    }
+
+    const positive_limit: u64 = @intCast(std.math.maxInt(i64));
+    const limit = if (negative) positive_limit + 1 else positive_limit;
+    var acc: u64 = 0;
+    while (i < bytes.len) : (i += 1) {
+        const b = bytes[i];
+        if (b < '0' or b > '9') return .{ .err = 0 };
+        const digit: u64 = @intCast(b - '0');
+        if (acc > (limit - digit) / 10) return .{ .err = if (negative) 2 else 1 };
+        acc = acc * 10 + digit;
+    }
+
+    if (negative) {
+        if (acc == limit) return .{ .ok = std.math.minInt(i64) };
+        return .{ .ok = -@as(i64, @intCast(acc)) };
+    }
+    return .{ .ok = @intCast(acc) };
+}
+
 fn fsErrorTag(err: anyerror) u32 {
     return switch (err) {
         error.FileNotFound => 0,
@@ -1112,12 +1263,13 @@ pub fn runWithIo(
         .stdlib = findStdlibIndices(module),
     };
 
-    const main_decl = interp.lookupFn("main") orelse {
+    const main_info = interp.lookupFn("main") orelse {
         return .{ .runtime_error = .{
             .kind = .main_missing,
-            .span = .{ .start = 0, .end = 0 },
+            .span = .{ .span = .{ .start = 0, .end = 0 }, .file = 0 },
         } };
     };
+    const main_decl = main_info.decl;
 
     if (main_decl.params.len != 0 or
         main_decl.type_params.len != 0 or
@@ -1126,11 +1278,11 @@ pub fn runWithIo(
     {
         return .{ .runtime_error = .{
             .kind = .main_signature_invalid,
-            .span = main_decl.span,
+            .span = .{ .span = main_decl.span, .file = 0 },
         } };
     }
 
-    const outcome = try interp.callFunction(main_decl, &[_]Value{}, main_decl.span);
+    const outcome = try interp.callFunction(main_decl, main_info.decl_index, &[_]Value{}, main_decl.span);
     return switch (outcome) {
         .err => |e| .{ .runtime_error = e },
         .returning => unreachable, // callFunction unwraps `returning`
@@ -1138,7 +1290,7 @@ pub fn runWithIo(
             .int => |n| .{ .ok = n },
             else => .{ .runtime_error = .{
                 .kind = .main_signature_invalid,
-                .span = main_decl.span,
+                .span = .{ .span = main_decl.span, .file = 0 },
             } },
         },
     };
@@ -1148,6 +1300,7 @@ fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
     var result_decl_index: ?u32 = null;
     var fs_error_decl_index: ?u32 = null;
     var option_decl_index: ?u32 = null;
+    var num_error_decl_index: ?u32 = null;
     for (module.decls, 0..) |decl, i| {
         switch (decl) {
             .enum_ => |enum_decl| {
@@ -1155,13 +1308,15 @@ fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
                 if (std.mem.eql(u8, enum_decl.name, "Result")) result_decl_index = @intCast(i);
                 if (std.mem.eql(u8, enum_decl.name, "FsError")) fs_error_decl_index = @intCast(i);
                 if (std.mem.eql(u8, enum_decl.name, "Option")) option_decl_index = @intCast(i);
+                if (std.mem.eql(u8, enum_decl.name, "NumError")) num_error_decl_index = @intCast(i);
             },
-            .fn_ => {},
+            .fn_, .import => {},
         }
     }
     return .{
         .result_decl_index = result_decl_index orelse unreachable,
         .fs_error_decl_index = fs_error_decl_index orelse unreachable,
         .option_decl_index = option_decl_index orelse unreachable,
+        .num_error_decl_index = num_error_decl_index orelse unreachable,
     };
 }

@@ -2,9 +2,13 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const effect_check = @import("effect_check.zig");
+const import_driver = @import("import_driver.zig");
 const Span = @import("token.zig").Span;
 
 const Allocator = std.mem.Allocator;
+pub const FileId = import_driver.FileId;
+pub const FileSpan = import_driver.FileSpan;
+pub const GraphContext = import_driver.GraphContext;
 
 pub const TypeKind = enum {
     i64_,
@@ -54,6 +58,7 @@ pub const FnCallInstantiation = struct {
     callee_decl_index: u32,
     type_args: []const *const Type,
     caller_owner: DeferredHashMapKeyOwner,
+    call_span: FileSpan,
 };
 
 pub const BuiltinCallInstantiation = struct {
@@ -71,14 +76,14 @@ pub const DeferredHashMapKeyOwner = union(enum) {
 pub const DeferredHashMapKeyCheck = struct {
     key_type: *const Type,
     owner: DeferredHashMapKeyOwner,
-    lift_span: Span,
+    lift_span: FileSpan,
 };
 
 pub const EnumInstantiationSite = struct {
     enum_decl_index: u32,
     type_args: []const *const Type,
     caller_owner: DeferredHashMapKeyOwner,
-    site_span: Span,
+    site_span: FileSpan,
 };
 
 pub const MainSignatureInvalidReason = enum {
@@ -101,6 +106,7 @@ pub const TypeErrorKind = enum {
     arity_mismatch,
     main_missing,
     main_signature_invalid,
+    main_in_non_root_file,
     unknown_type,
     type_arg_arity_mismatch,
     decl_redeclared,
@@ -129,190 +135,195 @@ pub const TypeError = union(TypeErrorKind) {
     type_mismatch: struct {
         expected: *const Type,
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     return_type_mismatch: struct {
         expected: *const Type,
         actual: *const Type,
-        return_span: Span,
-        fn_name_span: Span,
+        return_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     cond_must_be_bool: struct {
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     arith_requires_i64: struct {
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     cmp_requires_i64: struct {
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     eq_requires_same_type: struct {
         lhs: *const Type,
         rhs: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     eq_unsupported_type: struct {
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     neg_requires_i64: struct {
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     undefined_identifier: struct {
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     undefined_function: struct {
-        call_span: Span,
-        callee_name_span: Span,
-        fn_name_span: Span,
+        call_span: FileSpan,
+        callee_name_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     arity_mismatch: struct {
-        callee_name_span: Span,
-        call_span: Span,
+        callee_name_span: FileSpan,
+        call_span: FileSpan,
         expected: u32,
         actual: u32,
-        fn_name_span: Span,
+        fn_name_span: FileSpan,
     },
     main_missing: struct {
-        span: Span,
+        span: FileSpan,
     },
     main_signature_invalid: struct {
-        decl_span: Span,
-        fn_name_span: Span,
+        decl_span: FileSpan,
+        fn_name_span: FileSpan,
         reason: MainSignatureInvalidReason,
     },
+    main_in_non_root_file: struct {
+        decl_span: FileSpan,
+        fn_name_span: FileSpan,
+    },
     unknown_type: struct {
-        type_span: Span,
-        name_span: Span,
-        decl_name_span: Span,
+        type_span: FileSpan,
+        name_span: FileSpan,
+        decl_name_span: FileSpan,
     },
     type_arg_arity_mismatch: struct {
-        type_span: Span,
-        name_span: Span,
-        decl_name_span: Span,
+        type_span: FileSpan,
+        name_span: FileSpan,
+        decl_name_span: FileSpan,
         expected: u32,
         actual: u32,
     },
     decl_redeclared: struct {
-        first_name_span: Span,
-        second_name_span: Span,
+        first_name_span: FileSpan,
+        second_name_span: FileSpan,
         reserved_by_stdlib: bool = false,
     },
     enum_variant_redeclared: struct {
-        enum_name_span: Span,
-        first_name_span: Span,
-        second_name_span: Span,
+        enum_name_span: FileSpan,
+        first_name_span: FileSpan,
+        second_name_span: FileSpan,
     },
     duplicate_param: struct {
-        fn_name_span: Span,
-        first_name_span: Span,
-        second_name_span: Span,
+        fn_name_span: FileSpan,
+        first_name_span: FileSpan,
+        second_name_span: FileSpan,
     },
     not_an_enum: struct {
-        enum_name_span: Span,
-        use_span: Span,
-        fn_name_span: Span,
+        enum_name_span: FileSpan,
+        use_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     unknown_variant: struct {
-        enum_name_span: Span,
-        variant_name_span: Span,
-        use_span: Span,
-        fn_name_span: Span,
+        enum_name_span: FileSpan,
+        variant_name_span: FileSpan,
+        use_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     variant_arity_mismatch: struct {
-        enum_name_span: Span,
-        variant_name_span: Span,
-        use_span: Span,
+        enum_name_span: FileSpan,
+        variant_name_span: FileSpan,
+        use_span: FileSpan,
         expected: u32,
         actual: u32,
-        fn_name_span: Span,
+        fn_name_span: FileSpan,
     },
     pattern_arity_mismatch: struct {
         enum_name: []const u8,
         variant_name: []const u8,
-        variant_name_span: Span,
-        pattern_span: Span,
+        variant_name_span: FileSpan,
+        pattern_span: FileSpan,
         expected: u32,
         actual: u32,
-        fn_name_span: Span,
+        fn_name_span: FileSpan,
     },
     match_scrutinee_must_be_enum: struct {
-        span: Span,
+        span: FileSpan,
         actual: *const Type,
-        fn_name_span: Span,
+        fn_name_span: FileSpan,
     },
     non_exhaustive_match: struct {
-        match_span: Span,
-        fn_name_span: Span,
+        match_span: FileSpan,
+        fn_name_span: FileSpan,
         enum_name: []const u8,
         missing_variant_name: []const u8,
     },
     unreachable_arm: struct {
-        arm_span: Span,
-        fn_name_span: Span,
+        arm_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     match_arm_type_mismatch: struct {
         expected: *const Type,
         actual: *const Type,
-        arm_span: Span,
-        fn_name_span: Span,
+        arm_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     cannot_infer_variant_type: struct {
-        ctor_span: Span,
-        enum_name_span: Span,
-        variant_name_span: Span,
-        fn_name_span: Span,
+        ctor_span: FileSpan,
+        enum_name_span: FileSpan,
+        variant_name_span: FileSpan,
+        fn_name_span: FileSpan,
     },
     assign_to_undefined: struct {
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     assign_type_mismatch: struct {
         expected: *const Type,
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     contract_not_bool: struct {
         actual: *const Type,
         clause_kind: ast.ContractKind,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     contract_has_effects: struct {
         effects: effect_check.EffectSet,
         clause_kind: ast.ContractKind,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     result_outside_ensures: struct {
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
     cannot_infer_fn_type_args: struct {
-        callee_name_span: Span,
-        fn_name_span: Span,
+        callee_name_span: FileSpan,
+        fn_name_span: FileSpan,
         unconstrained: []const []const u8,
     },
     hashmap_unsupported_key: struct {
         key_type: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
+        site_span: ?FileSpan = null,
     },
     eq_unsupported_collection: struct {
         actual: *const Type,
-        span: Span,
-        fn_name_span: Span,
+        span: FileSpan,
+        fn_name_span: FileSpan,
     },
 };
 
@@ -321,6 +332,9 @@ pub const StaticCheckResult = struct {
     effect_errors: []const effect_check.EffectError,
     arena: *std.heap.ArenaAllocator,
     gpa: Allocator,
+    files: []const import_driver.ParsedFile,
+    decl_files: []const FileId,
+    file_imports: []const []const FileId,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
     builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
@@ -424,6 +438,7 @@ const TypeParamScope = struct {
 const Checker = struct {
     alloc: Allocator,
     module: *const ast.Module,
+    graph: *const GraphContext,
     namespace: std.StringHashMap(DeclLookup),
     fn_sigs: []?FnSig,
     enum_infos: []?EnumInfo,
@@ -444,10 +459,11 @@ const Checker = struct {
     deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
     enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
 
-    fn init(alloc: Allocator, module: *const ast.Module) Allocator.Error!Checker {
+    fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!Checker {
         var checker = Checker{
             .alloc = alloc,
             .module = module,
+            .graph = graph,
             .namespace = std.StringHashMap(DeclLookup).init(alloc),
             .fn_sigs = try alloc.alloc(?FnSig, module.decls.len),
             .enum_infos = try alloc.alloc(?EnumInfo, module.decls.len),
@@ -488,6 +504,7 @@ const Checker = struct {
 
     fn analyze(self: *Checker) Allocator.Error![]const TypeError {
         try self.registerDecls();
+        try self.checkNonRootMainDecls();
         try self.resolveAllSignatures();
         try self.checkAllBodies();
         try self.validateDeferredHashMapKeys();
@@ -501,13 +518,14 @@ const Checker = struct {
             const name, const name_span, const kind = switch (decl.*) {
                 .fn_ => |*fn_decl| .{ fn_decl.name, fn_decl.name_span, DeclKind.fn_ },
                 .enum_ => |*enum_decl| .{ enum_decl.name, enum_decl.name_span, DeclKind.enum_ },
+                .import => continue,
             };
 
-            if (isReservedBuiltinTypeName(name)) {
+            if (!ast.isSyntheticDecl(decl.*) and isReservedBuiltinTypeName(name)) {
                 try self.pushSigError(decl_index_usize, .{
                     .decl_redeclared = .{
-                        .first_name_span = .{ .start = 0, .end = 0 },
-                        .second_name_span = name_span,
+                        .first_name_span = self.fileSpanForFile(.{ .start = 0, .end = 0 }, 0),
+                        .second_name_span = self.fileSpanForDecl(decl_index_usize, name_span),
                         .reserved_by_stdlib = true,
                     },
                 });
@@ -523,8 +541,25 @@ const Checker = struct {
             try self.pushSigError(decl_index_usize, .{
                 .decl_redeclared = .{
                     .first_name_span = self.declNameSpan(gop.value_ptr.decl_index),
-                    .second_name_span = name_span,
+                    .second_name_span = self.fileSpanForDecl(decl_index_usize, name_span),
                     .reserved_by_stdlib = ast.isSyntheticDecl(self.module.decls[gop.value_ptr.decl_index]),
+                },
+            });
+        }
+    }
+
+    fn checkNonRootMainDecls(self: *Checker) Allocator.Error!void {
+        for (self.module.decls, 0..) |decl, decl_index| {
+            const fn_decl = switch (decl) {
+                .fn_ => |node| node,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, fn_decl.name, "main")) continue;
+            if (self.fileOfDecl(decl_index) == 0) continue;
+            try self.pushBodyError(decl_index, .{
+                .main_in_non_root_file = .{
+                    .decl_span = self.fileSpanForDecl(decl_index, fn_decl.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, fn_decl.name_span),
                 },
             });
         }
@@ -566,9 +601,9 @@ const Checker = struct {
             if (seen_variants.get(variant.name)) |first_name_span| {
                 try self.pushSigError(decl_index, .{
                     .enum_variant_redeclared = .{
-                        .enum_name_span = decl.name_span,
-                        .first_name_span = first_name_span,
-                        .second_name_span = variant.name_span,
+                        .enum_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                        .first_name_span = self.fileSpanForDecl(decl_index, first_name_span),
+                        .second_name_span = self.fileSpanForDecl(decl_index, variant.name_span),
                     },
                 });
             } else {
@@ -630,9 +665,9 @@ const Checker = struct {
             if (seen_params.get(param.name)) |first_name_span| {
                 try self.pushSigError(decl_index, .{
                     .duplicate_param = .{
-                        .fn_name_span = decl.name_span,
-                        .first_name_span = first_name_span,
-                        .second_name_span = param.name_span,
+                        .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                        .first_name_span = self.fileSpanForDecl(decl_index, first_name_span),
+                        .second_name_span = self.fileSpanForDecl(decl_index, param.name_span),
                     },
                 });
             } else {
@@ -677,9 +712,9 @@ const Checker = struct {
                 if (type_expr.args.len != 0) {
                     try self.pushSigError(decl_index, .{
                         .type_arg_arity_mismatch = .{
-                            .type_span = type_expr.span,
-                            .name_span = type_expr.name_span,
-                            .decl_name_span = decl_name_span,
+                            .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                            .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                            .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                             .expected = 0,
                             .actual = @intCast(type_expr.args.len),
                         },
@@ -721,9 +756,9 @@ const Checker = struct {
             if (type_expr.args.len != 1) {
                 try self.pushSigError(decl_index, .{
                     .type_arg_arity_mismatch = .{
-                        .type_span = type_expr.span,
-                        .name_span = type_expr.name_span,
-                        .decl_name_span = decl_name_span,
+                        .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                        .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                        .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                         .expected = 1,
                         .actual = @intCast(type_expr.args.len),
                     },
@@ -740,9 +775,9 @@ const Checker = struct {
             if (type_expr.args.len != 2) {
                 try self.pushSigError(decl_index, .{
                     .type_arg_arity_mismatch = .{
-                        .type_span = type_expr.span,
-                        .name_span = type_expr.name_span,
-                        .decl_name_span = decl_name_span,
+                        .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                        .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                        .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                         .expected = 2,
                         .actual = @intCast(type_expr.args.len),
                     },
@@ -760,12 +795,12 @@ const Checker = struct {
             });
         }
 
-        const lookup = self.namespace.get(type_expr.name) orelse {
+        const lookup = self.lookupDecl(type_expr.name, self.fileOfDecl(decl_index)) orelse {
             try self.pushSigError(decl_index, .{
                 .unknown_type = .{
-                    .type_span = type_expr.span,
-                    .name_span = type_expr.name_span,
-                    .decl_name_span = decl_name_span,
+                    .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                    .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                 },
             });
             return self.err_type;
@@ -773,9 +808,9 @@ const Checker = struct {
         if (lookup.kind != .enum_) {
             try self.pushSigError(decl_index, .{
                 .unknown_type = .{
-                    .type_span = type_expr.span,
-                    .name_span = type_expr.name_span,
-                    .decl_name_span = decl_name_span,
+                    .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                    .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                 },
             });
             return self.err_type;
@@ -790,9 +825,9 @@ const Checker = struct {
         if (expected_arity != actual_arity) {
             try self.pushSigError(decl_index, .{
                 .type_arg_arity_mismatch = .{
-                    .type_span = type_expr.span,
-                    .name_span = type_expr.name_span,
-                    .decl_name_span = decl_name_span,
+                    .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                    .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                     .expected = expected_arity,
                     .actual = actual_arity,
                 },
@@ -816,7 +851,7 @@ const Checker = struct {
                 lookup.decl_index,
                 type_args,
                 ownerFromScope(maybe_type_params),
-                type_expr.span,
+                self.fileSpanForDecl(decl_index, type_expr.span),
             );
         }
         return self.allocEnumType(lookup.decl_index, type_args);
@@ -833,9 +868,9 @@ const Checker = struct {
         if (actual_arity == expected_arity) return;
         try self.pushSigError(decl_index, .{
             .type_arg_arity_mismatch = .{
-                .type_span = type_expr.span,
-                .name_span = type_expr.name_span,
-                .decl_name_span = decl_name_span,
+                .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
                 .expected = expected_arity,
                 .actual = actual_arity,
             },
@@ -846,7 +881,7 @@ const Checker = struct {
         for (self.module.decls, 0..) |decl, decl_index| {
             switch (decl) {
                 .fn_ => try self.checkFnBody(decl_index),
-                .enum_ => {},
+                .enum_, .import => {},
             }
         }
     }
@@ -902,20 +937,20 @@ const Checker = struct {
                 .contract_not_bool = .{
                     .actual = actual,
                     .clause_kind = clause.kind,
-                    .span = exprSpan(clause.expr),
-                    .fn_name_span = env.fn_name_span,
+                    .span = self.fileSpanForDecl(decl_index, exprSpan(clause.expr)),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
 
-        const effects = try effect_check.collectEffectsInExpr(self.alloc, self.module, clause.expr);
+        const effects = try effect_check.collectEffectsInExpr(self.alloc, self.module, self.graph, self.fileOfDecl(decl_index), clause.expr);
         if (!effects.eql(.empty)) {
             try self.pushBodyError(decl_index, .{
                 .contract_has_effects = .{
                     .effects = effects,
                     .clause_kind = clause.kind,
-                    .span = exprSpan(clause.expr),
-                    .fn_name_span = env.fn_name_span,
+                    .span = self.fileSpanForDecl(decl_index, exprSpan(clause.expr)),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -951,8 +986,8 @@ const Checker = struct {
                             .type_mismatch = .{
                                 .expected = expected,
                                 .actual = value_type,
-                                .span = exprSpan(node.value),
-                                .fn_name_span = env.fn_name_span,
+                                .span = self.fileSpanForDecl(decl_index, exprSpan(node.value)),
+                                .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                             },
                         });
                     }
@@ -968,8 +1003,8 @@ const Checker = struct {
                         .return_type_mismatch = .{
                             .expected = env.return_type,
                             .actual = actual,
-                            .return_span = exprSpan(node.value),
-                            .fn_name_span = env.fn_name_span,
+                            .return_span = self.fileSpanForDecl(decl_index, exprSpan(node.value)),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -983,8 +1018,8 @@ const Checker = struct {
                     try self.pushBodyError(decl_index, .{
                         .cond_must_be_bool = .{
                             .actual = cond_type,
-                            .span = exprSpan(node.cond),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.cond)),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1001,8 +1036,8 @@ const Checker = struct {
                     try self.pushBodyError(decl_index, .{
                         .cond_must_be_bool = .{
                             .actual = cond_type,
-                            .span = exprSpan(node.cond),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.cond)),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1013,8 +1048,8 @@ const Checker = struct {
                 const target_type = env.lookup(node.target) orelse {
                     try self.pushBodyError(decl_index, .{
                         .assign_to_undefined = .{
-                            .span = node.target_span,
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, node.target_span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     _ = try self.checkExpr(decl_index, env, node.value, null, false);
@@ -1027,8 +1062,8 @@ const Checker = struct {
                         .assign_type_mismatch = .{
                             .expected = target_type,
                             .actual = actual,
-                            .span = exprSpan(node.value),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.value)),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1055,8 +1090,8 @@ const Checker = struct {
             .ident => |node| env.lookup(node.name) orelse blk: {
                 try self.pushBodyError(decl_index, .{
                     .undefined_identifier = .{
-                        .span = node.span,
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, node.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
                 break :blk self.err_type;
@@ -1065,8 +1100,8 @@ const Checker = struct {
                 if (env.result_ref_allowed) break :blk env.return_type;
                 try self.pushBodyError(decl_index, .{
                     .result_outside_ensures = .{
-                        .span = node.span,
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, node.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
                 break :blk self.err_type;
@@ -1100,8 +1135,8 @@ const Checker = struct {
                     if (!isErr(lhs) and !isErr(rhs)) {
                         try self.pushBodyError(decl_index, .{
                             .arith_requires_i64 = .{
-                                .span = node.span,
-                                .fn_name_span = env.fn_name_span,
+                                .span = self.fileSpanForDecl(decl_index, node.span),
+                                .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                             },
                         });
                     }
@@ -1114,8 +1149,8 @@ const Checker = struct {
                     if (!isErr(lhs) and !isErr(rhs)) {
                         try self.pushBodyError(decl_index, .{
                             .cmp_requires_i64 = .{
-                                .span = node.span,
-                                .fn_name_span = env.fn_name_span,
+                                .span = self.fileSpanForDecl(decl_index, node.span),
+                                .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                             },
                         });
                     }
@@ -1130,8 +1165,8 @@ const Checker = struct {
                         .eq_requires_same_type = .{
                             .lhs = lhs,
                             .rhs = rhs,
-                            .span = node.span,
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     break :blk self.err_type;
@@ -1140,8 +1175,8 @@ const Checker = struct {
                     try self.pushBodyError(decl_index, .{
                         .eq_unsupported_type = .{
                             .actual = lhs,
-                            .span = node.span,
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     break :blk self.err_type;
@@ -1150,8 +1185,8 @@ const Checker = struct {
                     try self.pushBodyError(decl_index, .{
                         .eq_unsupported_collection = .{
                             .actual = lhs,
-                            .span = node.span,
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     break :blk self.err_type;
@@ -1173,8 +1208,8 @@ const Checker = struct {
             try self.pushBodyError(decl_index, .{
                 .neg_requires_i64 = .{
                     .actual = operand,
-                    .span = node.span,
-                    .fn_name_span = env.fn_name_span,
+                    .span = self.fileSpanForDecl(decl_index, node.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1195,7 +1230,7 @@ const Checker = struct {
         var callee_decl_index: ?u32 = null;
         var callee_found = false;
 
-        if (self.lookupFn(node.callee.name)) |fn_sig| {
+        if (self.lookupFn(node.callee.name, self.fileOfDecl(decl_index))) |fn_sig| {
             expected_params = fn_sig.param_types;
             return_type = fn_sig.return_type;
             callee_decl_index = fn_sig.decl_index;
@@ -1222,9 +1257,9 @@ const Checker = struct {
         if (!callee_found) {
             try self.pushBodyError(decl_index, .{
                 .undefined_function = .{
-                    .call_span = node.span,
-                    .callee_name_span = node.callee.span,
-                    .fn_name_span = env.fn_name_span,
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
             for (node.args) |arg| {
@@ -1251,11 +1286,11 @@ const Checker = struct {
         if (expected_params.len != node.args.len) {
             try self.pushBodyError(decl_index, .{
                 .arity_mismatch = .{
-                    .callee_name_span = node.callee.span,
-                    .call_span = node.span,
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
                     .expected = @intCast(expected_params.len),
                     .actual = @intCast(node.args.len),
-                    .fn_name_span = env.fn_name_span,
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1268,8 +1303,8 @@ const Checker = struct {
                     .type_mismatch = .{
                         .expected = expected_param,
                         .actual = actual,
-                        .span = exprSpan(arg),
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(arg)),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1306,11 +1341,11 @@ const Checker = struct {
         if (param_templates.len != node.args.len) {
             try self.pushBodyError(decl_index, .{
                 .arity_mismatch = .{
-                    .callee_name_span = node.callee.span,
-                    .call_span = node.span,
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
                     .expected = @intCast(param_templates.len),
                     .actual = @intCast(node.args.len),
-                    .fn_name_span = env.fn_name_span,
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1330,8 +1365,8 @@ const Checker = struct {
                         .type_mismatch = .{
                             .expected = concrete_arg_type,
                             .actual = actual_types[i],
-                            .span = exprSpan(node.args[i]),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1349,8 +1384,8 @@ const Checker = struct {
             if (!suppress_infer_error) {
                 try self.pushBodyError(decl_index, .{
                     .cannot_infer_fn_type_args = .{
-                        .callee_name_span = node.callee.span,
-                        .fn_name_span = env.fn_name_span,
+                        .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         .unconstrained = try self.unconstrainedSlotNames(builtin.type_params, inferred_slots),
                     },
                 });
@@ -1368,8 +1403,8 @@ const Checker = struct {
                     .type_mismatch = .{
                         .expected = concrete_arg_type,
                         .actual = actual_types[i],
-                        .span = exprSpan(node.args[i]),
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1383,7 +1418,7 @@ const Checker = struct {
             .type_args = try self.alloc.dupe(*const Type, type_args),
             .caller_owner = caller_owner,
         });
-        try self.recordBuiltinHashMapChecks(builtin_index, type_args, caller_owner, node.span);
+        try self.recordBuiltinHashMapChecks(builtin_index, type_args, caller_owner, self.fileSpanForDecl(decl_index, node.span));
         return self.instantiateType(.builtin_, builtin_index, type_args, return_template);
     }
 
@@ -1408,11 +1443,11 @@ const Checker = struct {
         if (fn_sig.param_types.len != node.args.len) {
             try self.pushBodyError(decl_index, .{
                 .arity_mismatch = .{
-                    .callee_name_span = node.callee.span,
-                    .call_span = node.span,
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
                     .expected = @intCast(fn_sig.param_types.len),
                     .actual = @intCast(node.args.len),
-                    .fn_name_span = env.fn_name_span,
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1432,8 +1467,8 @@ const Checker = struct {
                         .type_mismatch = .{
                             .expected = concrete_arg_type,
                             .actual = actual_types[i],
-                            .span = exprSpan(node.args[i]),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1451,8 +1486,8 @@ const Checker = struct {
             if (!suppress_infer_error) {
                 try self.pushBodyError(decl_index, .{
                     .cannot_infer_fn_type_args = .{
-                        .callee_name_span = node.callee.span,
-                        .fn_name_span = env.fn_name_span,
+                        .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         .unconstrained = try self.unconstrainedTypeParamNames(fn_sig.decl, inferred_slots),
                     },
                 });
@@ -1470,8 +1505,8 @@ const Checker = struct {
                     .type_mismatch = .{
                         .expected = concrete_arg_type,
                         .actual = actual_types[i],
-                        .span = exprSpan(node.args[i]),
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1483,6 +1518,7 @@ const Checker = struct {
             .callee_decl_index = fn_sig.decl_index,
             .type_args = try self.alloc.dupe(*const Type, type_args),
             .caller_owner = ownerFromScope(env.type_param_scope),
+            .call_span = self.fileSpanForDecl(decl_index, node.span),
         });
         return self.instantiateType(.fn_, fn_sig.decl_index, type_args, fn_sig.return_type);
     }
@@ -1495,12 +1531,12 @@ const Checker = struct {
         expected_hint: ?*const Type,
         suppress_infer_error: bool,
     ) Allocator.Error!*const Type {
-        const enum_lookup = self.namespace.get(node.enum_name) orelse {
+        const enum_lookup = self.lookupDecl(node.enum_name, self.fileOfDecl(decl_index)) orelse {
             try self.pushBodyError(decl_index, .{
                 .not_an_enum = .{
-                    .enum_name_span = node.enum_name_span,
-                    .use_span = node.span,
-                    .fn_name_span = env.fn_name_span,
+                    .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
+                    .use_span = self.fileSpanForDecl(decl_index, node.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
             for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
@@ -1509,9 +1545,9 @@ const Checker = struct {
         if (enum_lookup.kind != .enum_) {
             try self.pushBodyError(decl_index, .{
                 .not_an_enum = .{
-                    .enum_name_span = node.enum_name_span,
-                    .use_span = node.span,
-                    .fn_name_span = env.fn_name_span,
+                    .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
+                    .use_span = self.fileSpanForDecl(decl_index, node.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
             for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
@@ -1522,10 +1558,10 @@ const Checker = struct {
         const variant_index = self.lookupVariantIndex(enum_info, node.variant_name) orelse {
             try self.pushBodyError(decl_index, .{
                 .unknown_variant = .{
-                    .enum_name_span = node.enum_name_span,
-                    .variant_name_span = node.variant_name_span,
-                    .use_span = node.span,
-                    .fn_name_span = env.fn_name_span,
+                    .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
+                    .variant_name_span = self.fileSpanForDecl(decl_index, node.variant_name_span),
+                    .use_span = self.fileSpanForDecl(decl_index, node.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
             for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
@@ -1536,12 +1572,12 @@ const Checker = struct {
         if (variant.payload_types.len != node.args.len) {
             try self.pushBodyError(decl_index, .{
                 .variant_arity_mismatch = .{
-                    .enum_name_span = node.enum_name_span,
-                    .variant_name_span = node.variant_name_span,
-                    .use_span = node.span,
+                    .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
+                    .variant_name_span = self.fileSpanForDecl(decl_index, node.variant_name_span),
+                    .use_span = self.fileSpanForDecl(decl_index, node.span),
                     .expected = @intCast(variant.payload_types.len),
                     .actual = @intCast(node.args.len),
-                    .fn_name_span = env.fn_name_span,
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1559,7 +1595,7 @@ const Checker = struct {
                 enum_lookup.decl_index,
                 type_args,
                 ownerFromScope(env.type_param_scope),
-                node.span,
+                self.fileSpanForDecl(decl_index, node.span),
             );
             try self.checkVariantArgsWithConcreteType(
                 decl_index,
@@ -1601,8 +1637,8 @@ const Checker = struct {
                         .type_mismatch = .{
                             .expected = concrete_arg_type,
                             .actual = actual_types[i],
-                            .span = exprSpan(node.args[i]),
-                            .fn_name_span = env.fn_name_span,
+                            .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1620,10 +1656,10 @@ const Checker = struct {
             if (!suppress_infer_error) {
                 try self.pushBodyError(decl_index, .{
                     .cannot_infer_variant_type = .{
-                        .ctor_span = node.span,
-                        .enum_name_span = node.enum_name_span,
-                        .variant_name_span = node.variant_name_span,
-                        .fn_name_span = env.fn_name_span,
+                        .ctor_span = self.fileSpanForDecl(decl_index, node.span),
+                        .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
+                        .variant_name_span = self.fileSpanForDecl(decl_index, node.variant_name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1635,7 +1671,7 @@ const Checker = struct {
             enum_lookup.decl_index,
             type_args,
             ownerFromScope(env.type_param_scope),
-            node.span,
+            self.fileSpanForDecl(decl_index, node.span),
         );
         for (0..shared_len) |i| {
             if (!deferred[i]) continue;
@@ -1648,8 +1684,8 @@ const Checker = struct {
                     .type_mismatch = .{
                         .expected = concrete_arg_type,
                         .actual = actual_types[i],
-                        .span = exprSpan(node.args[i]),
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(node.args[i])),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1676,8 +1712,8 @@ const Checker = struct {
                     .type_mismatch = .{
                         .expected = expected,
                         .actual = actual,
-                        .span = exprSpan(arg),
-                        .fn_name_span = env.fn_name_span,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(arg)),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                     },
                 });
             }
@@ -1703,9 +1739,9 @@ const Checker = struct {
         if (scrutinee_enum == null and !isErr(scrutinee_type)) {
             try self.pushBodyError(decl_index, .{
                 .match_scrutinee_must_be_enum = .{
-                    .span = exprSpan(node.scrutinee),
+                    .span = self.fileSpanForDecl(decl_index, exprSpan(node.scrutinee)),
                     .actual = scrutinee_type,
-                    .fn_name_span = env.fn_name_span,
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                 },
             });
         }
@@ -1749,8 +1785,8 @@ const Checker = struct {
                 if (arm_is_unreachable) {
                     try self.pushBodyError(decl_index, .{
                         .unreachable_arm = .{
-                            .arm_span = arm.span,
-                            .fn_name_span = env.fn_name_span,
+                            .arm_span = self.fileSpanForDecl(decl_index, arm.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 } else {
@@ -1772,8 +1808,8 @@ const Checker = struct {
                         .match_arm_type_mismatch = .{
                             .expected = expected,
                             .actual = actual,
-                            .arm_span = arm.span,
-                            .fn_name_span = env.fn_name_span,
+                            .arm_span = self.fileSpanForDecl(decl_index, arm.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1792,8 +1828,8 @@ const Checker = struct {
                 const missing_variant = enum_decl.variants[missing_variant_index];
                 try self.pushBodyError(decl_index, .{
                     .non_exhaustive_match = .{
-                        .match_span = node.span,
-                        .fn_name_span = env.fn_name_span,
+                        .match_span = self.fileSpanForDecl(decl_index, node.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         .enum_name = try self.alloc.dupe(u8, enum_decl.name),
                         .missing_variant_name = try self.alloc.dupe(u8, missing_variant.name),
                     },
@@ -1836,12 +1872,12 @@ const Checker = struct {
         switch (pattern) {
             .wildcard => return null,
             .variant => |variant_pattern| {
-                const lookup = self.namespace.get(variant_pattern.enum_name) orelse {
+                const lookup = self.lookupDecl(variant_pattern.enum_name, self.fileOfDecl(decl_index)) orelse {
                     try self.pushBodyError(decl_index, .{
                         .not_an_enum = .{
-                            .enum_name_span = variant_pattern.enum_name_span,
-                            .use_span = variant_pattern.span,
-                            .fn_name_span = env.fn_name_span,
+                            .enum_name_span = self.fileSpanForDecl(decl_index, variant_pattern.enum_name_span),
+                            .use_span = self.fileSpanForDecl(decl_index, variant_pattern.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     return null;
@@ -1849,9 +1885,9 @@ const Checker = struct {
                 if (lookup.kind != .enum_) {
                     try self.pushBodyError(decl_index, .{
                         .not_an_enum = .{
-                            .enum_name_span = variant_pattern.enum_name_span,
-                            .use_span = variant_pattern.span,
-                            .fn_name_span = env.fn_name_span,
+                            .enum_name_span = self.fileSpanForDecl(decl_index, variant_pattern.enum_name_span),
+                            .use_span = self.fileSpanForDecl(decl_index, variant_pattern.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     return null;
@@ -1861,10 +1897,10 @@ const Checker = struct {
                 if (lookup.decl_index != scrutinee_decl_index) {
                     try self.pushBodyError(decl_index, .{
                         .unknown_variant = .{
-                            .enum_name_span = variant_pattern.enum_name_span,
-                            .variant_name_span = variant_pattern.variant_name_span,
-                            .use_span = variant_pattern.span,
-                            .fn_name_span = env.fn_name_span,
+                            .enum_name_span = self.fileSpanForDecl(decl_index, variant_pattern.enum_name_span),
+                            .variant_name_span = self.fileSpanForDecl(decl_index, variant_pattern.variant_name_span),
+                            .use_span = self.fileSpanForDecl(decl_index, variant_pattern.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     return null;
@@ -1873,10 +1909,10 @@ const Checker = struct {
                 const variant_index = self.lookupVariantIndex(enum_info, variant_pattern.variant_name) orelse {
                     try self.pushBodyError(decl_index, .{
                         .unknown_variant = .{
-                            .enum_name_span = variant_pattern.enum_name_span,
-                            .variant_name_span = variant_pattern.variant_name_span,
-                            .use_span = variant_pattern.span,
-                            .fn_name_span = env.fn_name_span,
+                            .enum_name_span = self.fileSpanForDecl(decl_index, variant_pattern.enum_name_span),
+                            .variant_name_span = self.fileSpanForDecl(decl_index, variant_pattern.variant_name_span),
+                            .use_span = self.fileSpanForDecl(decl_index, variant_pattern.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                     return null;
@@ -1887,11 +1923,11 @@ const Checker = struct {
                         .pattern_arity_mismatch = .{
                             .enum_name = try self.alloc.dupe(u8, variant_pattern.enum_name),
                             .variant_name = try self.alloc.dupe(u8, variant_pattern.variant_name),
-                            .variant_name_span = variant_pattern.variant_name_span,
-                            .pattern_span = variant_pattern.span,
+                            .variant_name_span = self.fileSpanForDecl(decl_index, variant_pattern.variant_name_span),
+                            .pattern_span = self.fileSpanForDecl(decl_index, variant_pattern.span),
                             .expected = @intCast(variant.payload_types.len),
                             .actual = @intCast(variant_pattern.bindings.len),
-                            .fn_name_span = env.fn_name_span,
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
                         },
                     });
                 }
@@ -1911,21 +1947,27 @@ const Checker = struct {
 
     fn checkMain(self: *Checker) Allocator.Error!void {
         var main_sig: ?FnSig = null;
+        var has_non_root_main = false;
         for (self.module.decls, 0..) |decl, decl_index| {
             switch (decl) {
-                .fn_ => {
-                    const sig = self.fn_sigs[decl_index] orelse continue;
-                    if (std.mem.eql(u8, sig.decl.name, "main")) {
-                        main_sig = sig;
-                        break;
+                .fn_ => |fn_decl| {
+                    if (!std.mem.eql(u8, fn_decl.name, "main")) continue;
+                    if (self.fileOfDecl(decl_index) != 0) {
+                        has_non_root_main = true;
+                        continue;
                     }
+                    const sig = self.fn_sigs[decl_index] orelse continue;
+                    main_sig = sig;
+                    break;
                 },
-                .enum_ => {},
+                .enum_, .import => {},
             }
         }
 
         if (main_sig == null) {
-            try self.pushBodyError(0, .{ .main_missing = .{ .span = .{ .start = 0, .end = 0 } } });
+            if (!has_non_root_main) {
+                try self.pushBodyError(0, .{ .main_missing = .{ .span = self.fileSpanForFile(.{ .start = 0, .end = 0 }, 0) } });
+            }
             return;
         }
 
@@ -1942,8 +1984,8 @@ const Checker = struct {
             const decl_index = self.findFnDeclIndex(sig.decl).?;
             try self.pushBodyError(decl_index, .{
                 .main_signature_invalid = .{
-                    .decl_span = sig.decl.span,
-                    .fn_name_span = sig.decl.name_span,
+                    .decl_span = self.fileSpanForDecl(decl_index, sig.decl.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, sig.decl.name_span),
                     .reason = invalid_reason,
                 },
             });
@@ -1954,7 +1996,7 @@ const Checker = struct {
         for (self.module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == decl_ptr) return i,
-                .enum_ => {},
+                .enum_, .import => {},
             }
         }
         return null;
@@ -1984,17 +2026,49 @@ const Checker = struct {
         try self.body_buffers[idx].append(self.alloc, err);
     }
 
-    fn declNameSpan(self: *const Checker, decl_index: u32) Span {
+    fn declNameSpan(self: *const Checker, decl_index: u32) FileSpan {
         return switch (self.module.decls[decl_index]) {
-            .fn_ => |decl| decl.name_span,
-            .enum_ => |decl| decl.name_span,
+            .fn_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
+            .enum_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
+            .import => unreachable,
         };
     }
 
-    fn lookupFn(self: *Checker, name: []const u8) ?FnSig {
-        const lookup = self.namespace.get(name) orelse return null;
+    fn lookupFn(self: *Checker, name: []const u8, visible_from_file: FileId) ?FnSig {
+        const lookup = self.lookupDecl(name, visible_from_file) orelse return null;
         if (lookup.kind != .fn_) return null;
         return self.fn_sigs[lookup.decl_index];
+    }
+
+    fn lookupDecl(self: *const Checker, name: []const u8, visible_from_file: FileId) ?DeclLookup {
+        const lookup = self.namespace.get(name) orelse return null;
+        if (!self.declVisibleFrom(lookup.decl_index, visible_from_file)) return null;
+        return lookup;
+    }
+
+    fn declVisibleFrom(self: *const Checker, decl_index: u32, visible_from_file: FileId) bool {
+        const decl = self.module.decls[decl_index];
+        if (ast.isSyntheticDecl(decl)) return true;
+        const decl_file = self.fileOfDecl(decl_index);
+        if (decl_file == visible_from_file) return true;
+        if (visible_from_file >= self.graph.file_imports.len) return false;
+        for (self.graph.file_imports[visible_from_file]) |imported_file| {
+            if (decl_file == imported_file) return true;
+        }
+        return false;
+    }
+
+    fn fileOfDecl(self: *const Checker, decl_index: usize) FileId {
+        if (decl_index >= self.graph.decl_files.len) return 0;
+        return self.graph.decl_files[decl_index];
+    }
+
+    fn fileSpanForDecl(self: *const Checker, decl_index: usize, span: Span) FileSpan {
+        return self.fileSpanForFile(span, self.fileOfDecl(decl_index));
+    }
+
+    fn fileSpanForFile(_: *const Checker, span: Span, file: FileId) FileSpan {
+        return .{ .span = span, .file = file };
     }
 
     fn lookupVariantIndex(_: *const Checker, enum_info: EnumInfo, name: []const u8) ?usize {
@@ -2237,15 +2311,15 @@ const Checker = struct {
             try self.deferred_hashmap_key_checks.append(self.alloc, .{
                 .key_type = key_type,
                 .owner = ownerFromScope(scope),
-                .lift_span = span,
+                .lift_span = self.fileSpanForDecl(decl_index, span),
             });
             return;
         }
         if (!isErr(key_type)) {
             const err = TypeError{ .hashmap_unsupported_key = .{
                 .key_type = key_type,
-                .span = span,
-                .fn_name_span = fn_name_span,
+                .span = self.fileSpanForDecl(decl_index, span),
+                .fn_name_span = self.fileSpanForDecl(decl_index, fn_name_span),
             } };
             // Body-context lifts (e.g. let-annotation `let m: HashMap(bool, V) = ...`)
             // route to pushBodyError so the diagnostic appears in source order with
@@ -2263,13 +2337,13 @@ const Checker = struct {
         builtin_index: u32,
         type_args: []const *const Type,
         caller_owner: DeferredHashMapKeyOwner,
-        span: Span,
+        span: FileSpan,
     ) Allocator.Error!void {
         const builtin = builtins.all[builtin_index];
         if (!std.mem.startsWith(u8, builtin.name, "hashmap_")) return;
         if (type_args.len == 0) return;
         if (type_args[0].* != .type_param) return;
-        try self.classifyDeferredHashMapKey(type_args[0], caller_owner, span, caller_owner);
+        try self.classifyDeferredHashMapKey(type_args[0], caller_owner, span, caller_owner, span);
     }
 
     fn recordEnumInstantiationSite(
@@ -2277,7 +2351,7 @@ const Checker = struct {
         enum_decl_index: u32,
         type_args: []const *const Type,
         caller_owner: DeferredHashMapKeyOwner,
-        site_span: Span,
+        site_span: FileSpan,
     ) Allocator.Error!void {
         if (type_args.len == 0) return;
         const site: EnumInstantiationSite = .{
@@ -2289,7 +2363,9 @@ const Checker = struct {
         for (self.enum_instantiation_sites.items) |existing| {
             if (existing.enum_decl_index != site.enum_decl_index) continue;
             if (!ownerEqual(existing.caller_owner, site.caller_owner)) continue;
-            if (existing.site_span.start != site.site_span.start or existing.site_span.end != site.site_span.end) continue;
+            if (existing.site_span.file != site.site_span.file or
+                existing.site_span.span.start != site.site_span.span.start or
+                existing.site_span.span.end != site.site_span.span.end) continue;
             if (existing.type_args.len != site.type_args.len) continue;
             var same = true;
             for (existing.type_args, site.type_args) |lhs, rhs| {
@@ -2315,19 +2391,19 @@ const Checker = struct {
             if (i >= max_depth) break;
             const deferred_check = self.deferred_hashmap_key_checks.items[i];
             switch (deferred_check.owner) {
-                .none => try self.classifyDeferredHashMapKey(deferred_check.key_type, deferred_check.owner, deferred_check.lift_span, .none),
+                .none => try self.classifyDeferredHashMapKey(deferred_check.key_type, deferred_check.owner, deferred_check.lift_span, .none, null),
                 .fn_ => |fn_decl_index| {
                     for (self.fn_call_instantiations.values()) |inst| {
                         if (inst.callee_decl_index != fn_decl_index) continue;
                         const substituted = try self.instantiateType(.fn_, fn_decl_index, inst.type_args, deferred_check.key_type);
-                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, inst.caller_owner);
+                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, inst.caller_owner, inst.call_span);
                     }
                 },
                 .enum_ => |enum_decl_index| {
                     for (self.enum_instantiation_sites.items) |site| {
                         if (site.enum_decl_index != enum_decl_index) continue;
                         const substituted = try self.instantiateType(.enum_, enum_decl_index, site.type_args, deferred_check.key_type);
-                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, site.caller_owner);
+                        try self.classifyDeferredHashMapKey(substituted, deferred_check.owner, deferred_check.lift_span, site.caller_owner, site.site_span);
                     }
                 },
             }
@@ -2338,8 +2414,9 @@ const Checker = struct {
         self: *Checker,
         key_type: *const Type,
         original_owner: DeferredHashMapKeyOwner,
-        span: Span,
+        span: FileSpan,
         caller_owner: DeferredHashMapKeyOwner,
+        site_span: ?FileSpan,
     ) Allocator.Error!void {
         if (isErr(key_type) or isSupportedHashMapKey(key_type)) return;
         if (key_type.* == .type_param) {
@@ -2350,8 +2427,9 @@ const Checker = struct {
                 .lift_span = span,
             };
             for (self.deferred_hashmap_key_checks.items) |existing| {
-                if (existing.lift_span.start == propagated.lift_span.start and
-                    existing.lift_span.end == propagated.lift_span.end and
+                if (existing.lift_span.file == propagated.lift_span.file and
+                    existing.lift_span.span.start == propagated.lift_span.span.start and
+                    existing.lift_span.span.end == propagated.lift_span.span.end and
                     ownerEqual(existing.owner, propagated.owner) and
                     equal(existing.key_type, propagated.key_type))
                 {
@@ -2361,19 +2439,21 @@ const Checker = struct {
             try self.deferred_hashmap_key_checks.append(self.alloc, propagated);
             return;
         }
-        try self.emitDeferredHashMapKeyError(original_owner, key_type, span);
+        try self.emitDeferredHashMapKeyError(original_owner, key_type, span, site_span);
     }
 
     fn emitDeferredHashMapKeyError(
         self: *Checker,
         owner: DeferredHashMapKeyOwner,
         key_type: *const Type,
-        span: Span,
+        span: FileSpan,
+        site_span: ?FileSpan,
     ) Allocator.Error!void {
         const err = TypeError{ .hashmap_unsupported_key = .{
             .key_type = key_type,
             .span = span,
-            .fn_name_span = ownerNameSpan(self.module, owner),
+            .fn_name_span = self.ownerNameSpan(owner),
+            .site_span = site_span,
         } };
         switch (owner) {
             .fn_ => |decl_index| {
@@ -2446,6 +2526,14 @@ const Checker = struct {
             if (!is_set) return i;
         }
         return null;
+    }
+
+    fn ownerNameSpan(self: *const Checker, owner: DeferredHashMapKeyOwner) FileSpan {
+        return switch (owner) {
+            .fn_ => |decl_index| self.fileSpanForDecl(decl_index, fnDeclAt(self.module, decl_index).name_span),
+            .enum_ => |decl_index| self.fileSpanForDecl(decl_index, enumDeclAt(self.module, decl_index).name_span),
+            .none => self.fileSpanForFile(.{ .start = 0, .end = 0 }, 0),
+        };
     }
 };
 
@@ -2591,18 +2679,44 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
 }
 
 pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!StaticCheckResult {
+    return checkWithGraph(gpa, module, null);
+}
+
+pub fn checkGraph(gpa: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!StaticCheckResult {
+    return checkWithGraph(gpa, module, graph);
+}
+
+fn checkWithGraph(
+    gpa: Allocator,
+    module: *const ast.Module,
+    maybe_graph: ?*const GraphContext,
+) Allocator.Error!StaticCheckResult {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
 
     const alloc = arena.allocator();
-    var checker = try Checker.init(alloc, module);
+    var default_graph: GraphContext = undefined;
+    const graph = maybe_graph orelse blk: {
+        const decl_files = try alloc.alloc(FileId, module.decls.len);
+        @memset(decl_files, 0);
+        const file_imports = try alloc.alloc([]const FileId, 1);
+        file_imports[0] = &.{};
+        default_graph = .{
+            .files = &.{},
+            .decl_files = decl_files,
+            .file_imports = file_imports,
+        };
+        break :blk &default_graph;
+    };
+
+    var checker = try Checker.init(alloc, module, graph);
     const type_errors = try checker.analyze();
 
     var effect_errors: []const effect_check.EffectError = &.{};
     if (type_errors.len == 0) {
-        var effect_result = try effect_check.check(gpa, module);
+        var effect_result = try effect_check.checkGraph(gpa, module, graph);
         defer effect_result.deinit();
         effect_errors = try alloc.dupe(effect_check.EffectError, effect_result.errors);
     }
@@ -2612,6 +2726,9 @@ pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!StaticCh
         .effect_errors = effect_errors,
         .arena = arena,
         .gpa = gpa,
+        .files = graph.files,
+        .decl_files = graph.decl_files,
+        .file_imports = graph.file_imports,
         .expr_types = checker.expr_types,
         .fn_call_instantiations = checker.fn_call_instantiations,
         .builtin_call_instantiations = checker.builtin_call_instantiations,
@@ -2666,7 +2783,12 @@ fn hasHashMapUnsupportedKeyError(errors: []const TypeError, key_type: *const Typ
 }
 
 fn isReservedBuiltinTypeName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "Vec") or std.mem.eql(u8, name, "HashMap");
+    return std.mem.eql(u8, name, "Vec") or
+        std.mem.eql(u8, name, "HashMap") or
+        std.mem.eql(u8, name, "Result") or
+        std.mem.eql(u8, name, "FsError") or
+        std.mem.eql(u8, name, "Option") or
+        std.mem.eql(u8, name, "NumError");
 }
 
 fn ownerFromScope(scope: ?TypeParamScope) DeferredHashMapKeyOwner {
@@ -2691,14 +2813,6 @@ fn ownerEqual(a: DeferredHashMapKeyOwner, b: DeferredHashMapKeyOwner) bool {
             .enum_ => |bi| ai == bi,
             else => false,
         },
-    };
-}
-
-fn ownerNameSpan(module: *const ast.Module, owner: DeferredHashMapKeyOwner) Span {
-    return switch (owner) {
-        .fn_ => |decl_index| fnDeclAt(module, decl_index).name_span,
-        .enum_ => |decl_index| enumDeclAt(module, decl_index).name_span,
-        .none => .{ .start = 0, .end = 0 },
     };
 }
 

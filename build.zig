@@ -122,6 +122,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_type_check_tests = b.addRunArtifact(type_check_tests);
 
+    const import_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/import_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+            },
+        }),
+    });
+    const run_import_tests = b.addRunArtifact(import_tests);
+
     const cli_test_mod = b.createModule(.{
         .root_source_file = b.path("tests/cli_test.zig"),
         .target = target,
@@ -299,6 +311,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_stdlib_tests.step);
     test_step.dependOn(&run_effect_check_tests.step);
     test_step.dependOn(&run_type_check_tests.step);
+    test_step.dependOn(&run_import_tests.step);
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_diagnostics_codes_tests.step);
     test_step.dependOn(&run_formatter_tests.step);

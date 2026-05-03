@@ -23,13 +23,74 @@ fn runSourceWithIo(io: std.Io, allocator: std.mem.Allocator, source: []const u8)
     return squid.runWithIo(io, allocator, &parse_result.module, &check_result);
 }
 
+const GraphFixture = struct {
+    path: []const u8,
+    source: []const u8,
+};
+
+fn writeGraphFixtures(
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) ![]const u8 {
+    for (fixtures) |fixture| {
+        if (std.fs.path.dirname(fixture.path)) |dir| {
+            try tmp.dir.createDirPath(testing.io, dir);
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.path, .data = fixture.source });
+    }
+    const len = try tmp.dir.realPathFile(testing.io, root_path, path_buf);
+    return path_buf[0..len];
+}
+
+fn parseFixtureGraph(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) !squid.GraphParseResult {
+    const root = try writeGraphFixtures(tmp, fixtures, root_path, path_buf);
+    return squid.parseGraph(testing.io, allocator, root);
+}
+
+fn expectGraphFrontendClean(graph: squid.GraphParseResult) !void {
+    try testing.expectEqual(@as(usize, 0), graph.import_errors.len);
+    for (graph.files) |file| {
+        try testing.expectEqual(@as(usize, 0), file.lex_result.errors.len);
+        if (file.parse_result) |parse_result| {
+            try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+        }
+    }
+}
+
+const GraphCheckOutcome = struct {
+    merged: squid.MergeResult,
+    check_result: squid.StaticCheckResult,
+
+    fn deinit(self: *GraphCheckOutcome) void {
+        self.check_result.deinit();
+    }
+};
+
+fn checkFixtureGraph(allocator: std.mem.Allocator, graph: *squid.GraphParseResult) !GraphCheckOutcome {
+    try expectGraphFrontendClean(graph.*);
+    const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+    var check_result = try squid.checkGraph(allocator, &merged.module, &merged.graph);
+    errdefer check_result.deinit();
+    try testing.expectEqual(@as(usize, 0), check_result.type_errors.len);
+    try testing.expectEqual(@as(usize, 0), check_result.effect_errors.len);
+    return .{ .merged = merged, .check_result = check_result };
+}
+
 fn expectOk(allocator: std.mem.Allocator, source: []const u8, expected: i64) !void {
     const result = try runSource(allocator, source);
     switch (result) {
         .ok => |v| try testing.expectEqual(expected, v),
         .runtime_error => |e| {
             std.debug.print("unexpected runtime error: {s} at {d}..{d}\n", .{
-                @tagName(e.kind), e.span.start, e.span.end,
+                @tagName(e.kind), e.span.span.start, e.span.span.end,
             });
             return error.UnexpectedRuntimeError;
         },
@@ -64,8 +125,8 @@ fn expectRuntimeErrorAt(
         .ok => return error.ExpectedRuntimeError,
         .runtime_error => |e| {
             try testing.expectEqual(expected_kind, e.kind);
-            const start: usize = @intCast(e.span.start);
-            const end: usize = @intCast(e.span.end);
+            const start: usize = @intCast(e.span.span.start);
+            const end: usize = @intCast(e.span.span.end);
             try testing.expectEqualStrings(expected_slice, source[start..end]);
         },
     }
@@ -749,8 +810,8 @@ test "contracts: multi-clause requires fails on second clause (span check)" {
             try testing.expectEqual(squid.RuntimeErrorKind.contract_violation, e.kind);
             const ck = e.contract_kind orelse return error.MissingContractKind;
             try testing.expectEqual(squid.ContractKind.requires_, ck);
-            const start: usize = @intCast(e.span.start);
-            const end: usize = @intCast(e.span.end);
+            const start: usize = @intCast(e.span.span.start);
+            const end: usize = @intCast(e.span.span.end);
             // The span should match the SECOND predicate (`b >= 0`), not the first.
             try testing.expectEqualStrings("b >= 0", source[start..end]);
         },
@@ -1186,6 +1247,184 @@ test "builtin: str_free accepts allocator-returned string" {
     , 7);
 }
 
+test "builtin: str_starts_with covers byte-prefix edges" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if str_starts_with("abc", "") == false { return 1 }
+        \\    if str_starts_with("", "a") { return 2 }
+        \\    if str_starts_with("", "") == false { return 3 }
+        \\    if str_starts_with("abc", "abc") == false { return 4 }
+        \\    if str_starts_with("abc", "ab") == false { return 5 }
+        \\    if str_starts_with("abc", "bc") { return 6 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "builtin: str_ends_with covers byte-suffix edges" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if str_ends_with("abc", "") == false { return 1 }
+        \\    if str_ends_with("", "a") { return 2 }
+        \\    if str_ends_with("", "") == false { return 3 }
+        \\    if str_ends_with("abc", "abc") == false { return 4 }
+        \\    if str_ends_with("abc", "bc") == false { return 5 }
+        \\    if str_ends_with("abc", "ab") { return 6 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "builtin: str_index_of covers byte-search edges" {
+    try expectOk(testing.allocator,
+        \\fn is_some_at(opt: Option(i64), want: i64) -> bool {
+        \\    return match opt {
+        \\        Option.some(i) => i == want,
+        \\        Option.none => false,
+        \\    }
+        \\}
+        \\fn is_none(opt: Option(i64)) -> bool {
+        \\    return match opt {
+        \\        Option.some(_) => false,
+        \\        Option.none => true,
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    if is_some_at(str_index_of("", ""), 0) == false { return 1 }
+        \\    if is_some_at(str_index_of("abc", ""), 0) == false { return 2 }
+        \\    if is_none(str_index_of("", "a")) == false { return 3 }
+        \\    if is_none(str_index_of("abc", "z")) == false { return 4 }
+        \\    if is_some_at(str_index_of("abc", "a"), 0) == false { return 5 }
+        \\    if is_some_at(str_index_of("abc", "b"), 1) == false { return 6 }
+        \\    if is_some_at(str_index_of("abc", "c"), 2) == false { return 7 }
+        \\    if is_some_at(str_index_of("zzabaz", "aba"), 2) == false { return 8 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "builtin: str_split covers eager borrowed slice edges" {
+    try expectOk(testing.allocator,
+        \\fn get_or_empty(v: Vec(str), i: i64) -> str {
+        \\    return match vec_get(v, i) {
+        \\        Option.some(s) => s,
+        \\        Option.none => "",
+        \\    }
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let v1 = str_split(a, "a,b,c", ",")
+        \\    if vec_len(v1) != 3 { return 1 }
+        \\    if get_or_empty(v1, 0) != "a" { return 2 }
+        \\    if get_or_empty(v1, 1) != "b" { return 3 }
+        \\    if get_or_empty(v1, 2) != "c" { return 4 }
+        \\    vec_free(v1)
+        \\    let v2 = str_split(a, "a,,b", ",")
+        \\    if vec_len(v2) != 3 { return 5 }
+        \\    if get_or_empty(v2, 1) != "" { return 6 }
+        \\    vec_free(v2)
+        \\    let v3 = str_split(a, ",", ",")
+        \\    if vec_len(v3) != 2 { return 7 }
+        \\    if get_or_empty(v3, 0) != "" { return 8 }
+        \\    if get_or_empty(v3, 1) != "" { return 9 }
+        \\    vec_free(v3)
+        \\    let v4 = str_split(a, "a,", ",")
+        \\    if vec_len(v4) != 2 { return 10 }
+        \\    if get_or_empty(v4, 1) != "" { return 11 }
+        \\    vec_free(v4)
+        \\    let v5 = str_split(a, "", ",")
+        \\    if vec_len(v5) != 1 { return 12 }
+        \\    if get_or_empty(v5, 0) != "" { return 13 }
+        \\    vec_free(v5)
+        \\    let v6 = str_split(a, "ababa", "aba")
+        \\    if vec_len(v6) != 2 { return 14 }
+        \\    if get_or_empty(v6, 0) != "" { return 15 }
+        \\    if get_or_empty(v6, 1) != "ba" { return 16 }
+        \\    vec_free(v6)
+        \\    let v7 = str_split(a, "ab", "abc")
+        \\    if vec_len(v7) != 1 { return 17 }
+        \\    if get_or_empty(v7, 0) != "ab" { return 18 }
+        \\    vec_free(v7)
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "builtin: str_split empty separator traps" {
+    try expectRuntimeErrorAt(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let _ = str_split(c_allocator(), "x", "")
+        \\    return 0
+        \\}
+        \\
+    , squid.RuntimeErrorKind.str_split_empty_sep, "str_split(c_allocator(), \"x\", \"\")");
+}
+
+test "builtin: str_to_int returns strict Result with NumError variants" {
+    try expectOk(testing.allocator,
+        \\fn min_i64() -> i64 {
+        \\    return (0 - 9223372036854775807) - 1
+        \\}
+        \\fn ok_is(r: Result(i64, NumError), want: i64) -> bool {
+        \\    return match r {
+        \\        Result.ok(n) => n == want,
+        \\        Result.err(_) => false,
+        \\    }
+        \\}
+        \\fn err_invalid(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => true,
+        \\            NumError.overflow => false,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn err_overflow(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => false,
+        \\            NumError.overflow => true,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn err_underflow(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => false,
+        \\            NumError.overflow => false,
+        \\            NumError.underflow => true,
+        \\        },
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    if ok_is(str_to_int("0"), 0) == false { return 1 }
+        \\    if ok_is(str_to_int("42"), 42) == false { return 2 }
+        \\    if ok_is(str_to_int("-42"), 0 - 42) == false { return 3 }
+        \\    if ok_is(str_to_int("+42"), 42) == false { return 4 }
+        \\    if ok_is(str_to_int("9223372036854775807"), 9223372036854775807) == false { return 5 }
+        \\    if ok_is(str_to_int("-9223372036854775808"), min_i64()) == false { return 6 }
+        \\    if err_overflow(str_to_int("9223372036854775808")) == false { return 7 }
+        \\    if err_underflow(str_to_int("-9223372036854775809")) == false { return 8 }
+        \\    if err_invalid(str_to_int("")) == false { return 9 }
+        \\    if err_invalid(str_to_int("abc")) == false { return 10 }
+        \\    if err_invalid(str_to_int("12x")) == false { return 11 }
+        \\    if err_invalid(str_to_int(" 12")) == false { return 12 }
+        \\    if err_invalid(str_to_int("12 ")) == false { return 13 }
+        \\    if err_invalid(str_to_int("-")) == false { return 14 }
+        \\    if err_invalid(str_to_int("+")) == false { return 15 }
+        \\    if ok_is(str_to_int("007"), 7) == false { return 16 }
+        \\    if ok_is(str_to_int("+0"), 0) == false { return 17 }
+        \\    if ok_is(str_to_int("-0"), 0) == false { return 18 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
 test "builtin: read_file missing path returns Result.err not_found" {
     const allocator = testing.allocator;
     const path = "/tmp/squid-phase6-definitely-missing-file.txt";
@@ -1584,4 +1823,94 @@ test "collections: nested generic HashMap call substitutes outer T to str" {
         \\    return outer(c_allocator(), "answer", 42)
         \\}
     , 42);
+}
+
+test "imports: runWithIo executes merged multi-file program" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./math\"\nfn main() -> i64 { return triple(7) }\n" },
+        .{ .path = "math.sq", .source = "fn triple(n: i64) -> i64 { return n + n + n }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    const result = try squid.runWithIo(.failing, allocator, &checked.merged.module, &checked.check_result);
+    switch (result) {
+        .ok => |value| try testing.expectEqual(@as(i64, 21), value),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "imports: cross-file fn call result flows through caller expression" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return helper() + helper() }\n" },
+        .{ .path = "lib.sq", .source = "fn helper() -> i64 { return 42 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    const result = try squid.runWithIo(.failing, allocator, &checked.merged.module, &checked.check_result);
+    switch (result) {
+        .ok => |value| try testing.expectEqual(@as(i64, 84), value),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "imports: generic imported fn trap carries imported FileId" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return boom(1) }\n" },
+        .{ .path = "lib.sq", .source = "fn boom<T>(x: T) -> i64 { return str_at(\"x\", 2) }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    const result = try squid.runWithIo(.failing, allocator, &checked.merged.module, &checked.check_result);
+    switch (result) {
+        .runtime_error => |err| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, err.kind);
+            try testing.expectEqual(@as(squid.FileId, 1), err.span.file);
+        },
+        .ok => return error.ExpectedRuntimeError,
+    }
+}
+
+test "imports: non-generic imported fn trap carries imported FileId" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return boom() }\n" },
+        .{ .path = "lib.sq", .source = "fn boom() -> i64 { return str_at(\"abc\", 9) }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    var checked = try checkFixtureGraph(allocator, &graph);
+    defer checked.deinit();
+    const result = try squid.runWithIo(.failing, allocator, &checked.merged.module, &checked.check_result);
+    switch (result) {
+        .runtime_error => |err| {
+            try testing.expectEqual(squid.RuntimeErrorKind.str_oob_at, err.kind);
+            try testing.expectEqual(@as(squid.FileId, 1), err.span.file);
+        },
+        .ok => return error.ExpectedRuntimeError,
+    }
 }

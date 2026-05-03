@@ -32,6 +32,48 @@ fn runSourceWithIo(io: std.Io, allocator: std.mem.Allocator, source: []const u8)
     return squid.runWithIo(io, allocator, &parsed.parse_result.module, &parsed.check_result);
 }
 
+const GraphFixture = struct {
+    path: []const u8,
+    source: []const u8,
+};
+
+fn writeGraphFixtures(
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) ![]const u8 {
+    for (fixtures) |fixture| {
+        if (std.fs.path.dirname(fixture.path)) |dir| {
+            try tmp.dir.createDirPath(testing.io, dir);
+        }
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = fixture.path, .data = fixture.source });
+    }
+    const len = try tmp.dir.realPathFile(testing.io, root_path, path_buf);
+    return path_buf[0..len];
+}
+
+fn parseFixtureGraph(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    fixtures: []const GraphFixture,
+    root_path: []const u8,
+    path_buf: []u8,
+) !squid.GraphParseResult {
+    const root = try writeGraphFixtures(tmp, fixtures, root_path, path_buf);
+    return squid.parseGraph(testing.io, allocator, root);
+}
+
+fn expectGraphFrontendClean(graph: squid.GraphParseResult) !void {
+    try testing.expectEqual(@as(usize, 0), graph.import_errors.len);
+    for (graph.files) |file| {
+        try testing.expectEqual(@as(usize, 0), file.lex_result.errors.len);
+        if (file.parse_result) |parse_result| {
+            try testing.expectEqual(@as(usize, 0), parse_result.errors.len);
+        }
+    }
+}
+
 fn expectOk(source: []const u8, expected: i64) !void {
     const result = try runSourceWithIo(.failing, testing.allocator, source);
     switch (result) {
@@ -75,7 +117,7 @@ test "parser injects stdlib Result FsError and Option at locked indices" {
         \\fn main() -> i64 { return 0 }
     );
     defer parsed.deinit();
-    try testing.expect(parsed.parse_result.module.decls.len >= 9);
+    try testing.expect(parsed.parse_result.module.decls.len >= 10);
     const result_decl = switch (parsed.parse_result.module.decls[0]) {
         .enum_ => |decl| decl,
         else => return error.UnexpectedDecl,
@@ -98,6 +140,17 @@ test "parser injects stdlib Result FsError and Option at locked indices" {
     try testing.expectEqualStrings("Option", option_decl.name);
     try testing.expectEqual(@as(usize, 1), option_decl.type_params.len);
     try testing.expectEqual(@as(usize, 2), option_decl.variants.len);
+    const num_decl = switch (parsed.parse_result.module.decls[9]) {
+        .enum_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    try testing.expect(num_decl.synthetic);
+    try testing.expectEqualStrings("NumError", num_decl.name);
+    try testing.expectEqual(@as(usize, 0), num_decl.type_params.len);
+    try testing.expectEqual(@as(usize, 3), num_decl.variants.len);
+    try testing.expectEqualStrings("invalid_format", num_decl.variants[0].name);
+    try testing.expectEqualStrings("overflow", num_decl.variants[1].name);
+    try testing.expectEqualStrings("underflow", num_decl.variants[2].name);
 }
 
 test "stdlib option_unwrap_or signature typechecks" {
@@ -261,6 +314,31 @@ test "read_file missing path returns FsError.not_found" {
     }
 }
 
+test "synthetic Result FsError Option decls are visible in imported files" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return pick() }\n" },
+        .{ .path = "lib.sq", .source = "fn pick() -> i64 {\n    let r: Result(i64, FsError) = Result.ok(42)\n    let o: Option(i64) = Option.some(result_unwrap_or(r, 0))\n    return option_unwrap_or(o, 0)\n}\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+    try expectGraphFrontendClean(graph);
+    const merged = try squid.mergeModules(graph.arena.allocator(), graph.files, graph.topo_order);
+    var check_result = try squid.checkGraph(allocator, &merged.module, &merged.graph);
+    defer check_result.deinit();
+    try testing.expectEqual(@as(usize, 0), check_result.type_errors.len);
+    try testing.expectEqual(@as(usize, 0), check_result.effect_errors.len);
+
+    const result = try squid.runWithIo(.failing, allocator, &merged.module, &check_result);
+    switch (result) {
+        .ok => |value| try testing.expectEqual(@as(i64, 42), value),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
 test "collections builtins are present" {
     inline for (.{
         "vec_new",
@@ -281,6 +359,11 @@ test "collections builtins are present" {
 test "collections lookupIndex returns stable builtin positions" {
     try testing.expectEqual(@as(?u32, 11), squid.lookupIndex("vec_new"));
     try testing.expectEqual(@as(?u32, 20), squid.lookupIndex("hashmap_free"));
+    try testing.expectEqual(@as(?u32, 21), squid.lookupIndex("str_ends_with"));
+    try testing.expectEqual(@as(?u32, 22), squid.lookupIndex("str_index_of"));
+    try testing.expectEqual(@as(?u32, 23), squid.lookupIndex("str_split"));
+    try testing.expectEqual(@as(?u32, 24), squid.lookupIndex("str_starts_with"));
+    try testing.expectEqual(@as(?u32, 25), squid.lookupIndex("str_to_int"));
 }
 
 test "vec_new builtin signature shape" {
@@ -342,4 +425,66 @@ test "collection builtin effects are locked" {
     try testing.expect(!(squid.lookup("vec_get") orelse return error.MissingBuiltin).effects.contains(.alloc));
     try testing.expect((squid.lookup("hashmap_insert") orelse return error.MissingBuiltin).effects.contains(.alloc));
     try testing.expect(!(squid.lookup("hashmap_get") orelse return error.MissingBuiltin).effects.contains(.alloc));
+}
+
+test "str_ends_with builtin signature shape" {
+    const b = squid.lookup("str_ends_with") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .str_, .str_ }, b.params);
+    try testing.expectEqual(squid.BuiltinTypeRef.bool_, b.return_type);
+    try testing.expect(!b.effects.contains(.alloc));
+}
+
+test "str_index_of builtin signature shape" {
+    const b = squid.lookup("str_index_of") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .str_, .str_ }, b.params);
+    const ret = switch (b.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Option", ret.name);
+    try testing.expectEqual(@as(usize, 1), ret.args.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.i64_, ret.args[0]);
+    try testing.expect(!b.effects.contains(.alloc));
+}
+
+test "str_split builtin signature shape" {
+    const b = squid.lookup("str_split") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .allocator_, .str_, .str_ }, b.params);
+    const ret = switch (b.return_type) {
+        .vec_t => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqual(squid.BuiltinTypeRef.str_, ret.elem.*);
+    try testing.expect(b.effects.contains(.alloc));
+}
+
+test "str_starts_with builtin signature shape" {
+    const b = squid.lookup("str_starts_with") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .str_, .str_ }, b.params);
+    try testing.expectEqual(squid.BuiltinTypeRef.bool_, b.return_type);
+    try testing.expect(!b.effects.contains(.alloc));
+}
+
+test "str_to_int builtin signature shape" {
+    const b = squid.lookup("str_to_int") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.str_}, b.params);
+    const ret = switch (b.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Result", ret.name);
+    try testing.expectEqual(@as(usize, 2), ret.args.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.i64_, ret.args[0]);
+    const err_ref = switch (ret.args[1]) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("NumError", err_ref.name);
+    try testing.expectEqual(@as(usize, 0), err_ref.args.len);
+    try testing.expect(!b.effects.contains(.alloc));
 }

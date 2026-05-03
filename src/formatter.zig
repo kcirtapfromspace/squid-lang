@@ -86,13 +86,17 @@ const Printer = struct {
         try self.emitStandaloneCommentsBefore(declStart(self.module.decls[first_visible.?]), 0);
 
         var emitted_any = false;
+        var previous_was_import = false;
         for (self.module.decls, 0..) |decl, i| {
             if (squid.isSyntheticDecl(decl)) continue;
+            const current_is_import = decl == .import;
             if (emitted_any) {
-                try self.writer.writeAll("\n\n");
+                try self.writer.writeByte('\n');
+                if (!previous_was_import or !current_is_import) try self.writer.writeByte('\n');
                 try self.emitStandaloneCommentsBefore(declStart(decl), 0);
             }
             emitted_any = true;
+            previous_was_import = current_is_import;
 
             const limit_after = nextVisibleDeclStart(self.module, i + 1) orelse @as(u32, @intCast(self.source.len));
             try self.formatDecl(decl, 0, limit_after);
@@ -112,9 +116,18 @@ const Printer = struct {
 
     fn formatDecl(self: *Printer, decl: squid.Decl, indent: usize, limit_after: u32) anyerror!void {
         switch (decl) {
+            .import => |node| try self.formatImportDecl(node, indent, limit_after),
             .fn_ => |node| try self.formatFnDecl(node, indent, limit_after),
             .enum_ => |node| try self.formatEnumDecl(node, indent, limit_after),
         }
+    }
+
+    fn formatImportDecl(self: *Printer, node: squid.ImportDecl, indent: usize, limit_after: u32) anyerror!void {
+        try writeIndent(self.writer, indent);
+        try self.writer.writeAll("import \"");
+        try self.writer.writeAll(node.path);
+        try self.writer.writeByte('"');
+        _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
     }
 
     fn formatFnDecl(self: *Printer, node: squid.FnDecl, indent: usize, limit_after: u32) anyerror!void {
@@ -870,6 +883,7 @@ fn exprClass(expr: *const squid.Expr) ExprClass {
 
 fn declStart(decl: squid.Decl) u32 {
     return switch (decl) {
+        .import => |node| node.span.start,
         .fn_ => |node| node.span.start,
         .enum_ => |node| node.span.start,
     };
