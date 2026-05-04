@@ -1,4 +1,5 @@
-#include <stdint.h>
+#include "squid_runtime.h"
+
 #include <errno.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -8,42 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern int64_t sq_main(void);
 extern char** environ;
-
-typedef struct {
-    char* ptr;
-    int64_t len;
-} SquidStr;
-
-typedef struct SquidAllocator {
-    void* (*alloc)(int64_t size);
-    void (*free)(void* ptr);
-    void* (*realloc)(void* ptr, int64_t old_size, int64_t new_size);
-} SquidAllocator;
-
-typedef struct {
-    void* data;
-    int64_t len;
-    int64_t cap;
-    SquidAllocator* a;
-    int64_t elem_size;
-} SquidVecHeader;
-
-typedef struct {
-    void* keys;
-    void* values;
-    int8_t* states;
-    int64_t cap;
-    int64_t len;
-    SquidAllocator* a;
-    int64_t key_size;
-    int64_t value_size;
-    int32_t key_kind;
-} SquidHashMapHeader;
-
-SquidVecHeader* squid_vec_new(SquidAllocator* a, int64_t elem_size, uint32_t span_start, uint32_t span_end);
-void squid_vec_push(SquidVecHeader* h, const void* elem_in, uint32_t span_start, uint32_t span_end);
 
 static void* squid_libc_alloc(int64_t size) {
     if (size <= 0) {

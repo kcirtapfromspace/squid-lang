@@ -120,4 +120,6 @@ pub const CodegenErrorKind = codegen_mod.CodegenErrorKind;
 pub const CodegenError = codegen_mod.CodegenError;
 pub const codegenSupported = codegen_mod.supported;
 pub const compile = codegen_mod.compile;
+pub const compile_llvm = codegen_mod.compile_llvm;
+pub const compile_c = codegen_mod.compile_c;
 pub const lastCodegenError = codegen_mod.lastError;

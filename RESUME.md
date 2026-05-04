@@ -31,6 +31,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 12 | String ops: 5 new builtins (`str_split`, `str_index_of`, `str_starts_with`, `str_ends_with`, `str_to_int`) + new synthetic stdlib enum `NumError(invalid_format \| overflow \| underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + new `bench/wordfreq` lexical-token frequency benchmark + 5 new C runtime helpers + ASCII-syntax / byte-string-content lock | done | Phase 12 commit |
 | 13 | Arithmetic + bit ops: 9 new operators (`*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>`, `~`) with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants (`divide_by_zero`, `division_overflow`, `shift_out_of_range`) + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle + +0 JSON diagnostic codes (TYP_NEG_REQUIRES_I64 broadened, kept stable) | done | Phase 13 commit |
 | 14 | fs/process builtins: `write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect (8th, alphabetically inserted after `panic`) + 2 new RuntimeErrorKind variants (`spawn_process_empty_argv`, `spawn_process_failed`) + interior-NUL argv rejection + write-error checking on `fwrite`/`ferror`/`fclose` + `posix_spawnp` PATH search with EINTR-loop `waitpid` + inherited stdio (no capture) + `bench/fileroundtrip` write+read+hash benchmark | done | Phase 14 commit |
+| 15 | Squid→C source emit (terminal phase): new `squidc emit-c <input.sq>` subcommand + `src/codegen_c.zig` always-built C emitter + `runtime/squid_runtime.h` extracted from runtime + named per-instantiation enum typedefs `sqt_<key>` + `__builtin_*_overflow` for checked arithmetic + trap-before-op for div/rem/shift + `memcpy` enum pack/unpack (strict-aliasing-safe) + defer/ensures/return ordering with `binding_mark` semantics + 8 C-emit parity fixtures (including `defer_shadow_emit_c` and `defer_eval_time_emit_c`) + clang discovery in `build.zig` + `CGN_C_EMIT_FAILED` diagnostic | done | Phase 15 commit |
 
 ## Workflow
 
@@ -68,7 +69,80 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 15 kickoff
+## Self-hosting unblocked
+
+**The Phase 8-15 gating sequence is complete.** Squid can now bootstrap itself:
+
+1. **Write the Squid lexer/parser/typechecker/codegen in `.sq` source files** using:
+   - Phase 8 `Result(T, E)` for error handling.
+   - Phase 9 fn-level generics for reusable helpers.
+   - Phase 10 `Vec(T)` / `HashMap(K, V)` for tokens/ASTs/scope tables.
+   - Phase 11 source-level imports for multi-file structure.
+   - Phase 12 string ops (`str_split`, `str_to_int`, `str_index_of`, etc.) for tokenization + parser plumbing.
+   - Phase 13 arithmetic + bit ops (`*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `~`) for hashing, span math, tag encoding.
+   - Phase 14 `read_file`, `write_file`, `spawn_process` for the compiler driver.
+   - Phase 15 `squidc emit-c` to produce C source.
+2. **Compile with the Zig-hosted `squidc emit-c`** → `.c` source.
+3. **Link the emitted C with `runtime/squid_runtime.c`** via `clang -Iruntime` → executable Squid compiler.
+4. The executable is the self-hosted Squid compiler. It can compile its own source.
+5. **Stage 2 bootstrap**: the self-hosted compiler emits its own C source, links via clang, produces Stage 3. Convergence verified by byte-equal `.c` output across stages.
+
+The actual self-hosted compiler implementation is a separate project (a pre-v0 / v0 milestone, not part of this gating sequence). Phase 16+ is post-self-hosting work: closures, traits, FFI, package manager, real concurrency, etc.
+
+## Phase 16+ kickoff (post-self-hosting)
+
+Phase 15 closed the terminal gating phase. The next phases are no longer "gating self-hosting" but "growing v1 capability". Recommended next-up scope per `SQUID.md` "Stretch":
+
+- **Phase 16**: closures / first-class fns (unblocks effect polymorphism — Open Question #2 in SQUID.md), method syntax, traits or interfaces.
+- **Phase 17**: concurrency (Open Question #3), memory safety beyond manual `defer` (Open Question #4).
+- **Phase 18**: effect polymorphism, `errdefer`, block-form `defer { ... }`.
+- **Phase 19+**: real `get` / HTTP (TLS dependency story), package manager, cross-compilation.
+
+These are all post-v0 / v1+ work. The Squid compiler can now be rewritten in Squid; that rewrite is the natural next milestone before tackling Phase 16+.
+
+Phase 15 user-visible surface:
+
+- New `squidc emit-c <input.sq> [-o <output.c>]` subcommand parallel to existing `squidc compile` (LLVM IR emit). Default output: input path with `.sq` → `.c`. Same frontend pipeline (lex → parse/import → typecheck → effect-check → emit-c). Frontend errors emit identical JSON to `squidc check` / `compile`.
+- New `src/codegen_c.zig` (~1500 LOC) — always-built C emitter, no LLVM dependency. Mirrors `codegen_llvm.zig` structure: same `(decl_index, type_args)` monomorphization key, same length-prefix mangling (`sq_<L>_<name>` plus `sqt_<key>` for enum typedefs and `sql_<idx>` for string literals).
+- New `runtime/squid_runtime.h` extracted from `runtime/squid_runtime.c`. Declares `SquidStr`, `SquidAllocator`, `SquidVecHeader`, `SquidHashMapHeader`, all extern fn signatures (`squid_print` / `squid_str_*` / `squid_vec_*` / `squid_hashmap_*` / `squid_read_file` / `squid_write_file` / `squid_spawn_process` / etc.), and the trap helpers (`squid_alloc_failed` / `squid_integer_overflow` / `squid_divide_by_zero` / `squid_division_overflow` / `squid_shift_out_of_range` / `squid_str_oob_*` / `squid_str_split_empty_sep` / `squid_spawn_process_empty_argv` / `squid_spawn_process_failed` / `squid_contract_violation`). The `.c` file `#include`s the new header; behavioral output unchanged.
+- `src/codegen.zig` split into `compile_llvm` (gated behind `-Dwith-llvm=true`, calls `codegen_llvm` or `codegen_stub`) and `compile_c` (always built, calls `codegen_c`). Both re-exported through `src/squid.zig`.
+- Emitted C structure (per locked emit shape):
+  1. `#include "squid_runtime.h"` at the top.
+  2. `typedef struct sqe_<key> { int32_t tag; int64_t payload[N]; } sqt_<key>;` per concrete enum instantiation. Zero-payload enums (e.g. `FsError` variants) get `typedef struct sqe_<key> { int32_t tag; } sqt_<key>;` (C99 forbids zero-length arrays; round 3 fix-up #1).
+  3. Forward `static int64_t sq_<L>_<name>(...)` prototypes for every non-generic Squid fn + lazy-monomorphized generic specialization.
+  4. String literal byte-array constants `static const uint8_t sql_<idx>[N] = { 0xHH, ... };`. Empty literals get a 1-byte placeholder array (length still 0 in the SquidStr; round 3 fix-up #1).
+  5. Each fn body as `static int64_t sq_<L>_<name>(...) { ... }`. `sq_main` is the only non-static (the C runtime's wrapper at `runtime/squid_runtime.c:876-879` calls it).
+- Checked arithmetic via `__builtin_*_overflow` (clang+gcc): `+` / `-` / `*` use `__builtin_add_overflow` / `__builtin_sub_overflow` / `__builtin_mul_overflow` and trap on overflow via `squid_integer_overflow`. Unary `-` uses `__builtin_sub_overflow((int64_t)0, x, &result)`.
+- Trap-before-op for `/` `%` `<<` `>>`: precheck zero-divisor / INT64_MIN-(-1) / shift-out-of-range conditions in plain C `if` statements before the actual op. `<<` uses `(int64_t)((uint64_t)lhs << rhs)` to avoid signed-left-shift UB while preserving bit-pattern semantics.
+- `memcpy` for enum pack/unpack (round 1 fix-up #4): `memcpy(&result.payload[0], &payload_value, sizeof(payload_value))` and `memcpy(&binding, &scrut.payload[<offset>], sizeof(binding))` instead of typed pointer punning. Avoids strict-aliasing UB; optimizes away under `-O2`.
+- Defer + ensures + return ordering at every return site (round 1 sub-round 2 corrected #3): `temp ← <expr>; result ← temp; <ensures predicates>; <LIFO defers with binding_mark resolution>; return temp;`. Block fallthrough fires only block-local defers in LIFO. Defer body re-evaluated at firing time but identifiers resolved against the registration mark — Phase 7 `binding_mark` semantics preserved at the C source level.
+- 8 parity fixtures at `tests/cases/codegen_c/` covering `fib`, `contracts`, `cross_file_generic_symbols`, `wordfreq` (collections + strings + arithmetic), `arith_phase13` + traps, `defer_shadow` (binding_mark identity-at-registration), `defer_eval_time` (Zig-like value-at-firing), `read_file_missing` (Phase 8 fs + Phase 14 errors). Each: `squidc emit-c → clang -Iruntime → run` byte-equal vs `squidc run`.
+- Clang discovery in `build.zig`: probes `${LLVM_BINDIR}/clang` first then PATH; C-emit parity tests skip cleanly if clang isn't found (NOT fail). Independent of `-Dwith-llvm=true` gating.
+- 1 new `CodegenError` variant + JSON code: `c_emit_failed` / `CGN_C_EMIT_FAILED` (round 3 fix-up #2). Replaces the original mis-routing through `llvm_verify_failed`. The LLVM verifier path stays as `llvm_verify_failed`. Per-phase counts: 4 LEX / 19 PRS / 36 TYP / 3 EFF / 7 CGN / 3 IMP = **72** (was 71; +1 from `CGN_C_EMIT_FAILED`).
+- Unit-fn `return` now runs ensures (round 3 fix-up #3): the original C emitter gated postconditions on `!isUnit(return_type)`, which silently skipped ensures for unit-returning fns — interpreter and LLVM backend both run them. Fix at `src/codegen_c.zig:393-407` binds a dummy unit-valued `result` slot for unit returns so contract predicates resolve correctly.
+
+Round 3 fix-up (this phase): three inline fixes applied before commit per Codex Round 3 review — (1) C99 zero-length array UB fix for zero-payload enums and empty string literals; (2) `c_emit_failed` `CodegenError` variant + `CGN_C_EMIT_FAILED` JSON code routing; (3) unit-fn `return` runs ensures via dummy `result` slot binding.
+
+Phase 15 deferrals → post-self-hosting:
+- **FFI to LLVM-C** (option A from Round 1) — Phase 19+ when package manager / cross-compile create real demand.
+- **Object file / bitcode emission from C-emit path** — currently text-C → clang only.
+- **`compile --backend={llvm,c}` flag merging** — keep `compile` and `emit-c` as separate subcommands until both paths are stress-tested.
+- **C-emit benchmark fixture** — Phase 15 is correctness-only. Perf comparison between LLVM and C-emit is post-self-hosting.
+- **POSIX-portable build for non-clang compilers** — `__builtin_*_overflow` is a clang+gcc extension. Other C99 compilers (MSVC, tcc) would need a fallback path.
+
+### Strategic context — self-hosting
+
+After Phase 15: the Zig-hosted compiler is ~13000 LOC. The plan to rewrite it in Squid is feasible end-to-end. The committed gating sequence is fully shipped: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports ✓ → string ops ✓ → arithmetic/bit ops ✓ → fs/process builtins ✓ → backend (Squid→C source emit) ✓. **All 8 phases done.**
+
+Where Squid stands at end of Phase 15: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics + per-instantiation named C types + checked arithmetic with default-format runtime traps. Has fn-level generics, opaque generic collections, source-level imports + per-file visibility, byte-level string ops, full integer arithmetic + bit ops, fs + process builtins, AND a self-hosting-capable backend. **Pre-v0 prototype, but the gating constraints are all closed.** The Squid compiler in Squid is now a writable project; that's the v0 milestone.
+
+Still missing for v1 and beyond: closures, first-class fn types, traits/interfaces, FFI to C/LLVM-C, threads, structured concurrency, references / borrow checker, `_Bool`-aware FFI, real `get` / HTTP, package manager, cross-compilation, POSIX-portable C-emit (gcc + clang only today).
+
+### Closed: Phase 15 design — reference
+
+(See `docs/duck-log.md` lines 14310-14750 for the full Round 1 design proposal + 2 sub-rounds of Codex critique + Claude fix-ups + Round 2 implementation summary + Round 3 review + Round 3 fix-up close. The canonical lock is decisions 1-12 from Round 1 fix-up sub-round 1 plus the corrected #3 and #9 from sub-round 2. Convergence pattern: 4 Crit + 7 Imp + 3 Nits → fix-up → 0 Crit + 1 Imp → fix-up → final lock at sub-round 2. Two design sub-rounds, within the 8-cap.)
+
+### Closed: Phase 14 design — reference (kickoff narrative for posterity)
 
 Phase 14 fs/process builtins (`write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect + 2 new RuntimeErrorKind variants + new `bench/fileroundtrip` write+read+hash benchmark) is now closed. Phase 14 landed via a clean 1-sub-round Round 1 design cycle (1 Critical + 7 Importants + 3 Nits → `fix-and-lock` after Codex's first critique; Critical was the original `spawn_process(argv) -> i64` signature hiding allocation — fixed to `spawn_process(a, argv) !proc !alloc`), Codex-led Round 2 implementation (~22 files; 2 new builtins + new effect + 2 new traps + bench fixture), and Round 3 dual independent reviews from Codex (1 Important: missing interior-NUL argv regression test) + Claude (0 Importants; concur), with the catch resolved as inline Round 3 fix-up. Final test counts: **593/594 default** (+13 from baseline 580), **661/663 LLVM** (+16 from baseline 645). Both within Phase 13's "estimate, not lock" framing (estimates were +18 and +23).
 
@@ -595,10 +669,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 14 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, and Phase 14 close commits.
-- Working tree clean (after Phase 14 close commit).
-- `zig build` and `zig build test` are green (**593/594 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **661/663 passed, 2 skipped**.
+After Phase 15 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, Phase 14 close, and Phase 15 close commits.
+- Working tree clean (after Phase 15 close commit).
+- `zig build` and `zig build test` are green (**604/605 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **673/675 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -679,7 +753,15 @@ After Phase 14 close:
 - `./zig-out/bin/squidc run` on a fixture pushing `"bad\x00arg"` to argv produces `runtime error: spawn_process_failed at <span>` (Phase 14: interior-NUL rejection).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/fileroundtrip/fileroundtrip.{sq,c,rs,zig}` all print byte-equal `4224778513` (Phase 14 bench oracle).
 
-If any of those aren't true, fix that before starting Phase 15.
+- `./zig-out/bin/squidc emit-c examples/fib.sq -o /tmp/fib.c && clang /tmp/fib.c runtime/squid_runtime.c -Iruntime -o /tmp/fib && /tmp/fib` prints `832040` (Phase 15: Squid→C source emit + clang link + run = byte-equal to `squidc run examples/fib.sq`).
+- `./zig-out/bin/squidc emit-c examples/option.sq -o /tmp/option.c && clang /tmp/option.c runtime/squid_runtime.c -Iruntime -o /tmp/option && /tmp/option` prints `49`.
+- `./zig-out/bin/squidc emit-c <broken>.sq` exits 1 with the same JSON diagnostic as `squidc check <broken>.sq` (Phase 15: same frontend pipeline).
+- `./zig-out/bin/squidc emit-c -o /readonly/path.c <fixture>.sq` produces JSON `code:"CGN_C_EMIT_FAILED"` and exits 1 (Phase 15 Round 3 fix-up: dedicated emit-failure CGN code).
+- All 8 fixtures under `tests/cases/codegen_c/` produce byte-equal stdout/stderr/exit when run via `squidc run` vs `squidc emit-c → clang -Iruntime → run` (Phase 15).
+
+The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "rewrite the Squid compiler in Squid", which uses every shipped phase (Result, fn-generics, collections, imports, string ops, arithmetic + bit ops, fs/process, C-emit) but is not itself a phase — it's a pre-v0 self-hosting project.
+
+If any of those aren't true, fix that before starting the self-hosted-compiler rewrite.
 
 ## Phase 2 errata (for posterity)
 

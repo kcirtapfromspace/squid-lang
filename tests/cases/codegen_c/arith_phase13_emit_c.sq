@@ -1,0 +1,13 @@
+fn main() -> i64 {
+    let a = 6 * 7
+    let b = 20 / 3
+    let c = 20 % 3
+    let d = 10 & 12
+    let e = 10 | 5
+    let f = 10 ^ 3
+    let g = 3 << 4
+    let h = -16 >> 2
+    let i = ~(-43)
+    let total = a + b + c + d + e + f + g + h + i
+    return 1 / (total - 168)
+}

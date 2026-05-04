@@ -69,6 +69,11 @@ pub fn main(init: std.process.Init) !void {
         try cmdCompile(io, init.gpa, compile_args);
         return;
     }
+    if (std.mem.eql(u8, cmd, "emit-c")) {
+        const emit_c_args = try parseEmitCArgs(arena, args[2..]);
+        try cmdEmitC(io, init.gpa, emit_c_args);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "run")) {
         try cmdRun(io, init.gpa, parseRunPathArg(args[2..]));
         return;
@@ -88,6 +93,7 @@ fn usageAndExit() noreturn {
         \\  squidc fmt --stdin
         \\  squidc lsp [--log <path>]
         \\  squidc compile [--format=json|text] <file.sq> [-o <output.ll>]
+        \\  squidc emit-c [--format=json|text] <file.sq> [-o <output.c>]
         \\  squidc run <file.sq>
     });
     std.process.exit(2);
@@ -158,6 +164,20 @@ fn parseCompileArgs(arena: std.mem.Allocator, args: []const []const u8) !Compile
     };
 }
 
+fn parseEmitCArgs(arena: std.mem.Allocator, args: []const []const u8) !CompileArgs {
+    var parsed = try parseCompileArgs(arena, args);
+    var explicit_output = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "-o")) {
+            explicit_output = true;
+            break;
+        }
+    }
+    if (!explicit_output) parsed.output_path = try defaultEmitCOutputPath(arena, parsed.path);
+    return parsed;
+}
+
 fn parseRunPathArg(args: []const []const u8) []const u8 {
     var path: ?[]const u8 = null;
 
@@ -178,6 +198,13 @@ fn defaultCompileOutputPath(arena: std.mem.Allocator, input_path: []const u8) ![
         return std.fmt.allocPrint(arena, "{s}.ll", .{input_path[0 .. input_path.len - 3]});
     }
     return std.fmt.allocPrint(arena, "{s}.ll", .{input_path});
+}
+
+fn defaultEmitCOutputPath(arena: std.mem.Allocator, input_path: []const u8) ![]const u8 {
+    if (std.mem.endsWith(u8, input_path, ".sq")) {
+        return std.fmt.allocPrint(arena, "{s}.c", .{input_path[0 .. input_path.len - 3]});
+    }
+    return std.fmt.allocPrint(arena, "{s}.c", .{input_path});
 }
 
 fn parseFmtArgs(args: []const []const u8) FmtArgs {
@@ -357,10 +384,48 @@ fn cmdCompile(io: Io, gpa: std.mem.Allocator, args: CompileArgs) !void {
         std.process.exit(1);
     }
 
-    squid.compile(gpa, graph_result.files, &merged.module, &check_result, args.output_path) catch |err| {
+    squid.compile_llvm(gpa, graph_result.files, &merged.module, &check_result, args.output_path) catch |err| {
         if (err == error.OutOfMemory) return err;
         const codegen_error = squid.lastCodegenError() orelse squid.CodegenError{
             .llvm_verify_failed = .{ .detail = @errorName(err) },
+        };
+        const errors = [_]squid.CodegenError{codegen_error};
+        switch (args.format) {
+            .text => try writeCodegenErrors(io, errors[0..]),
+            .json => try diagnostics_json.writeAllJsonFiles(io, graph_result.files, &merged.module, &.{}, &.{}, errors[0..]),
+        }
+        std.process.exit(1);
+    };
+}
+
+fn cmdEmitC(io: Io, gpa: std.mem.Allocator, args: CompileArgs) !void {
+    var graph_result = try squid.parseGraph(io, gpa, args.path);
+    defer graph_result.deinit();
+    if (try emitGraphFrontEndErrors(io, args.format, &graph_result)) std.process.exit(1);
+
+    const merged = try squid.mergeModules(graph_result.arena.allocator(), graph_result.files, graph_result.topo_order);
+    var check_result = try squid.checkGraph(gpa, &merged.module, &merged.graph);
+    defer check_result.deinit();
+
+    if (check_result.type_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeTypeErrors(io, graph_result.files, &merged.module, check_result.type_errors),
+            .json => try diagnostics_json.writeAllJsonFiles(io, graph_result.files, &merged.module, check_result.type_errors, &.{}, &.{}),
+        }
+        std.process.exit(1);
+    }
+    if (check_result.effect_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeEffectErrors(io, graph_result.files, check_result.effect_errors),
+            .json => try diagnostics_json.writeAllJsonFiles(io, graph_result.files, &merged.module, &.{}, check_result.effect_errors, &.{}),
+        }
+        std.process.exit(1);
+    }
+
+    squid.compile_c(gpa, graph_result.files, &merged.module, &check_result, args.output_path) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const codegen_error = squid.lastCodegenError() orelse squid.CodegenError{
+            .c_emit_failed = .{ .detail = @errorName(err) },
         };
         const errors = [_]squid.CodegenError{codegen_error};
         switch (args.format) {
@@ -660,11 +725,11 @@ fn writeCodegenErrors(io: Io, errors: []const squid.CodegenError) anyerror!void 
                 "codegen error: backend_disabled: squidc was built without LLVM support; rebuild with -Dwith-llvm=true\n",
             ),
             .builtin_not_supported => |x| try stderr.print(
-                "codegen error: builtin_not_supported: builtin `{s}` is not supported by the LLVM backend at {d}..{d}\n",
+                "codegen error: builtin_not_supported: builtin `{s}` is not supported by the codegen backend at {d}..{d}\n",
                 .{ x.name, x.span.span.start, x.span.span.end },
             ),
             .recursive_enum => |x| try stderr.print(
-                "codegen error: recursive_enum: enum `{s}` cannot be lowered by the LLVM backend at {d}..{d}\n",
+                "codegen error: recursive_enum: enum `{s}` cannot be lowered by the codegen backend at {d}..{d}\n",
                 .{ x.enum_name, x.span.span.start, x.span.span.end },
             ),
             .infinite_instantiation => |x| try stderr.print(
@@ -677,6 +742,10 @@ fn writeCodegenErrors(io: Io, errors: []const squid.CodegenError) anyerror!void 
             ),
             .llvm_verify_failed => |x| try stderr.print(
                 "codegen error: llvm_verify_failed: {s}\n",
+                .{x.detail},
+            ),
+            .c_emit_failed => |x| try stderr.print(
+                "codegen error: c_emit_failed: {s}\n",
                 .{x.detail},
             ),
         }

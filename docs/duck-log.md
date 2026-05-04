@@ -14332,4 +14332,440 @@ Local verification:
 
 **Phase 14 ready for commit.**
 
+## Phase 15 Round 1 — Design proposal (Claude)
+
+Phase 14 closed. The path-to-self-hosting gating sequence has only Phase 15 left: backend choice. The self-hosted Squid compiler must emit machine code somehow; the two candidate paths per `SQUID.md:55-70` are (A) FFI to LLVM-C OR (B) Squid→C source emit.
+
+The constraint-driven shape: today the Zig-hosted `squidc compile` emits LLVM IR text via `LLVMPrintModuleToFile` (Phase 5), then callers link via `clang ... runtime/squid_runtime.c`. The self-hosted Squid compiler can't reproduce this without either (A) FFI to LLVM-C (new extern fn surface, opaque pointer types, possibly callback marshaling for intrinsics) or (B) emitting C source text directly (text serialization only, no FFI; uses Phase 14 `write_file` + `spawn_process` to write `.c` and shell out to `clang`).
+
+**Proposed Phase 15 scope: option (B) Squid→C source emit.** New `squidc emit-c <input.sq> [-o <output.c>]` subcommand. Codegen lowers to a fixed-shape C source mirroring the existing `runtime/squid_runtime.c` ABI (SquidStr, SquidVecHeader, etc.). The emitted `.c` file plus `runtime/squid_runtime.c` is sufficient for `clang` to produce an executable. NO FFI to LLVM-C, NO `extern fn` keyword, NO opaque pointer types — those are Phase 16+ work if FFI ever becomes a v1 demand.
+
+The terminal Squid compiler is a translator-to-C; binary executables come from clang. This mirrors Zig's bootstrapping model (Stage1 emitted C++) and is closer to how Nim, Vala, ATS, and others handle self-hosting.
+
+NO changes to the existing LLVM backend (`squidc compile`) — it stays as the LLVM IR emit path. Phase 15 adds a parallel `emit-c` path. NO new diagnostic codes (`CGN_*` codes already cover codegen failures; the C emitter inherits them). NO new runtime ABI (the existing `runtime/squid_runtime.c` is the ABI; the emitted `.c` calls into it).
+
+### Why C-source emit is the right Phase 15 scope (vs FFI)
+
+The terminal phase's job is to unblock self-hosting. Both options accomplish that. The cost difference is enormous:
+
+- **Option A (FFI)**: Squid grows extern fn declarations syntactically. New AST nodes for extern decls. Type-checker handles foreign types (opaque LLVM types like `LLVMModuleRef`, `LLVMValueRef`, etc.). Codegen marshals call args across the FFI boundary. Possibly callback support for LLVM's intrinsic-with-callback shapes. Estimated: ~3000 LOC + a multi-week design phase for the FFI surface.
+- **Option B (C-emit)**: Codegen emits C source text mirroring the existing C runtime ABI. The shape is `int64_t squid_<name>(args) { ... }` per Squid fn, with a fixed header `#include "squid_runtime.h"` (new file) at the top. Estimated: ~1500 LOC, no new language surface.
+
+C-emit is roughly half the work and ships a self-hosting-capable compiler in one phase. FFI can land in v1 (Phase 19+) when the package manager + cross-compile work creates real demand for it. This is a similar pattern to Zig's "Stage1 emitted C++ until Stage3 had FFI" path.
+
+### Five design questions (locked unless Codex pushes back)
+
+#### Q1: New CLI subcommand vs flag on `compile`
+
+**Locked: new `squidc emit-c <input.sq> [-o <output.c>]` subcommand.** Parallel to the existing `compile` (LLVM IR emit) subcommand. Default output path: replace `.sq` with `.c` (matches `compile`'s `.sq` → `.ll` rule).
+
+Why a separate subcommand: keeps the LLVM path stable. Users who want LLVM IR call `compile`; users who want C source call `emit-c`. Future Phase 16+ may merge them under `compile --backend={llvm,c}` once both paths are well-tested. For v0, separate-subcommand is simpler and the path-to-self-hosting demand is "emit C source unconditionally".
+
+#### Q2: Emitted C ABI shape
+
+**Locked: emit fixed-shape C functions matching the existing `runtime/squid_runtime.c` types.** Concretely:
+
+```c
+#include "squid_runtime.h"  // declares SquidStr, SquidVecHeader, etc.
+
+static int64_t sq_3_fib(int64_t n) {
+    if (n < 2) {
+        return n;
+    }
+    return sq_3_fib(n - 1) + sq_3_fib(n - 2);
+}
+
+int64_t sq_main(void) {
+    return sq_3_fib(30);
+}
+```
+
+Each Squid fn becomes a `static int64_t` (or `void` / `bool` / `SquidStr` / etc.) C fn with the existing length-prefixed `sq_<L>_<name>` mangling (Phase 9 lock). `sq_main` keeps its special-case symbol (Phase 9 lock). The user's existing `int main(int argc, char** argv)` C runtime wrapper at `runtime/squid_runtime.c:8` calls `sq_main()` and prints the i64 — unchanged.
+
+Type lowering matches the LLVM table at `docs/codegen.md:81-90`:
+
+| Squid type | C type |
+|---|---|
+| `i64` | `int64_t` |
+| `bool` | `int8_t` (0 or 1) |
+| `str` | `SquidStr` (existing struct) |
+| `allocator` | `SquidAllocator*` (existing struct) |
+| `unit` | `void` (return) or omitted (param/var) |
+| enum | `struct { int32_t tag; int64_t payload[N]; }` |
+| `Vec(T)` | `SquidVecHeader*` |
+| `HashMap(K, V)` | `SquidHashMapHeader*` |
+
+Same byte-bag enum payload layout as LLVM. No new runtime structs; the emitted `.c` uses the existing types from `runtime/squid_runtime.h` (new header file extracted from the existing C runtime — see Q3).
+
+#### Q3: New `runtime/squid_runtime.h` header file
+
+**Locked: yes — extract a header.** Today `runtime/squid_runtime.c` declares all its types and helper functions inline. The C-emit backend needs a header to `#include`. Phase 15 extracts the type/struct/fn declarations into `runtime/squid_runtime.h`; the existing `.c` file `#include`s the new header. No behavioral change for the existing LLVM path. The emitted C source `#include "squid_runtime.h"` and is linked against the existing `.c`.
+
+#### Q4: Match / contracts / defer / generics emit
+
+**Locked: emit each Squid construct as the equivalent C structure.**
+
+- `match` → C `switch` on the tag field (or chained `if` for non-trivial pattern bindings).
+- Contracts (requires/ensures) → C `if (!predicate) squid_contract_violation(...);` calls before/after the body.
+- Defer → C cleanup recorded in a struct array, fired in reverse on every return path. Or simpler: emit each return statement as `{ defer1(); defer2(); ...; return X; }` with the LIFO cleanup expanded inline.
+- Generics → monomorphize at emit time (mirrors Phase 9 LLVM monomorphization). `unwrap_or<i64>` becomes `sq_9_unwrap_or_3_i64`. Same key.
+
+Trap helpers (`squid_alloc_failed`, `squid_str_oob_at`, etc.) are extern fns declared in `squid_runtime.h`; emitter calls them on trap conditions matching the LLVM backend's pattern.
+
+#### Q5: Test corpus
+
+**Locked: ~5-7 end-to-end fixtures covering core features.** For each fixture:
+1. `squidc emit-c <fixture.sq> -o <tmp>.c`.
+2. `clang <tmp>.c runtime/squid_runtime.c -o <tmp>.bin`.
+3. Run `<tmp>.bin`.
+4. Assert byte-equal stdout/stderr/exit-code with `squidc run <fixture.sq>` (interpreter as oracle).
+
+Fixtures: `fib`, `option`, `result`, `match_arm_block`, `defer_basic`, `arith_phase13`, `wordfreq` or similar collections+strings test, `read_file_missing` or similar fs test. Mirrors the existing `tests/codegen_test.zig` LLVM parity harness.
+
+NO bench fixture — Phase 15's job is correctness; perf comparison between LLVM and C-emit backends is Phase 15.5+.
+
+### Test plan recap
+
+- **+0 lexer / parser** — no new syntax.
+- **+0 type-check / effect-check / interpreter** — emitter is a codegen-side concern.
+- **+~7 codegen** (LLVM-gated for backend infrastructure; the C-emit fixtures themselves don't need LLVM).
+- **+~3 cli** — `squidc emit-c` exit codes (success / frontend errors / file-write errors); default output path; `-o` override.
+
+Estimated default delta: +5-10 tests; LLVM delta: +0 (C-emit doesn't need LLVM at runtime). Phase 13's "estimate, not lock" framing applies.
+
+### Diagnostic surface
+
++0 new JSON-catalog codes. Per-phase counts stay at 4/19/36/3/6/3 = **71** (unchanged from Phase 14).
+
+The C emitter reuses existing `CGN_*` codes for codegen failures (recursive enum, unsupported builtin, etc.). New surface that could fail: writing the `.c` output file, but that's a CLI-level error (file I/O, mapped via existing FsError). No new code.
+
+### Codegen changes
+
+New `src/codegen_c.zig` module (~1000-1500 LOC) parallel to `src/codegen_llvm.zig`. Same input shape (typechecked merged module + StaticCheckResult); different output (C source text via `std.io.Writer` to a buffer or directly to file).
+
+Reuses Phase 9's monomorphization machinery (FnKey = (decl_index, type_args)); Phase 10's collection-builtin lowering pattern (call the existing `squid_vec_*` / `squid_hashmap_*` C runtime fns); Phase 11's merged-module input shape.
+
+The existing `src/codegen.zig` comptime-gate (Phase 5) extends: select between `codegen_llvm.zig` (LLVM IR) or `codegen_c.zig` (C source) based on the CLI subcommand. Both backends compile-gate independently; default `zig build` includes the C backend (no LLVM dependency for C-emit).
+
+### CLI changes (`src/main.zig`)
+
+New `cmdEmitC` subcommand handler. Mirrors `cmdCompile` shape but invokes the C backend instead of LLVM.
+
+```text
+squidc emit-c [--format=json|text] <input.sq> [-o <output.c>]
+```
+
+Same frontend pipeline (lex → parse/import → typecheck → effect-check → emit-c). Frontend errors emit identical JSON to `squidc check` / `compile`.
+
+### Runtime changes
+
+New `runtime/squid_runtime.h` header file. Extracts existing type / struct / extern fn declarations from `runtime/squid_runtime.c`. Both the `.c` file and emitted C source `#include` it. No behavioral change.
+
+### Self-hosting checkpoint
+
+After Phase 15 lands, the path to self-hosting is unblocked end-to-end:
+1. Write the Squid lexer/parser/typechecker/codegen in `.sq` source files (using Phase 11 imports, Phase 12 strings, Phase 13 arithmetic + bit ops, Phase 10 collections).
+2. Compile with the existing Zig-hosted `squidc emit-c` → `.c` source.
+3. Link the emitted C with `runtime/squid_runtime.c` via `clang` → executable.
+4. The executable IS the self-hosted Squid compiler. It can compile its own source.
+5. Stage 2: bootstrap loop — the Stage 2 self-hosted compiler emits C, links via clang, produces a Stage 3 self-hosted compiler. Convergence verified by byte-equal output.
+
+Phase 15 is the LAST gating phase. After it lands, self-hosting is feasible (though the actual self-hosted compiler implementation is a separate, larger project — Phase 16+ or v1 milestone).
+
+### Asks for Codex Round 1 critique
+
+1. **Q1 separate subcommand vs flag on `compile`.** Locked separate subcommand. Push back if `--backend={llvm,c}` flag on `compile` is preferable. My read: separate keeps LLVM path stable.
+2. **Q2 emit shape — static C functions vs `extern`.** I locked `static int64_t sq_*` for non-main fns + non-static `int64_t sq_main(void)` for the entry point. Is `extern` linkage needed for any case? My read: monomorphized helpers are private to the emitted .c file, so static is correct.
+3. **Q3 new header file `squid_runtime.h`.** Locked yes. Push back if inline emission (the emitter inlines necessary type decls into each output `.c`) is preferable. My read: header is cleaner and matches standard C practice.
+4. **Q4 defer codegen via inline-at-return**. Locked: each return statement expands the defer stack inline in LIFO order. Alternative: separate cleanup functions per defer. Inline is simpler and matches LLVM's basic-block-inlining behavior.
+5. **Q5 test corpus.** ~5-7 fixtures covering arithmetic, control flow, collections, strings, fs, contracts, generics. Push back if I'm missing a key feature.
+6. **C ABI: `bool` → `int8_t` vs C99 `bool`.** I locked `int8_t` (0/1) for ABI uniformity with the existing LLVM path's `i1` lowering (which the C runtime already treats as i32-compatible). C99 `_Bool` would also work but introduces `<stdbool.h>` dependency. Lean: int8_t.
+7. **Stack-allocated structs vs heap.** I locked the same byte-bag enum layout as LLVM (`struct { int32_t tag; int64_t payload[N]; }`). These are small and stack-allocated. No heap pressure from enum manipulation. Confirm.
+8. **Trap text format byte-equality.** Both LLVM and C-emit backends call into the same `runtime/squid_runtime.c` trap helpers, so trap text is byte-equal by construction. Confirm.
+9. **End-to-end build pipeline.** `squidc emit-c → clang → run`. The harness needs `clang` available (same as the existing LLVM tests). No new tool dependency.
+10. **Audit `src/codegen_llvm.zig`** for any pattern that doesn't translate cleanly to C source emission (e.g., LLVM IR has `phi` nodes, C doesn't — but `phi` is for SSA-style basic blocks; C-emit at the source level uses local variables and assignments). Codex confirm or list translation gaps.
+
+### Codex (Round 1 critique)
+
+**Critical** (blocks lock)
+
+- C enum returns/locals need generated named typedefs per concrete enum instantiation. Anonymous `struct { int32_t tag; int64_t payload[N]; }` is not enough for C function signatures and locals. Keep stack allocation, but emit private generated types like `typedef struct ... sqt_*;`. Pins: `docs/duck-log.md:14394`, `docs/codegen.md:98`, `src/codegen_llvm.zig:1735`.
+- C integer lowering must be UB-free. Direct signed `+ - * / % <<` cannot mirror LLVM checked/trap semantics. Lock `__builtin_*_overflow` or equivalent for add/sub/mul/neg, precheck div/rem before the op, and implement checked shifts without signed-left-shift UB. Pins: `src/codegen_llvm.zig:749,1450`, `docs/codegen.md:256`.
+- `defer` cannot be "return-only". LLVM fires block-local defers on normal block fallthrough and all active defers on return; return lowering must evaluate `return` expr into a temp, run `ensures`, then LIFO defers, then return the temp. Pins: `src/codegen_llvm.zig:582,625`, `docs/codegen.md:539`.
+- Enum payload packing in C should use `memcpy` helpers or generated pack/unpack functions, not typed pointer punning into `int64_t payload[]`; otherwise the byte-bag layout risks strict-aliasing UB. Pins: `src/codegen_llvm.zig:1280,1289`, `docs/codegen.md:109`.
+
+**Important**
+
+- `src/codegen.zig` cannot stay as a single comptime-selected `impl`; C emit must be available in default builds while LLVM `compile` remains gated/stubbed. Split exports: shared error type, LLVM compile-or-stub, always-built C emitter. Pins: `src/codegen.zig:3`, `src/squid.zig:119`.
+- Header include path needs locking. Emitted C includes `"squid_runtime.h"`, but the proposed clang line lacks `-Iruntime`, and build wiring currently installs only `runtime/squid_runtime.c`. Pins: `build.zig:297`.
+- Static helpers are correct, but C still needs forward prototypes for non-generic functions and lazy generic specializations, mirroring LLVM's declare-before-lower flow. Pins: `src/codegen_llvm.zig:486,1621`.
+- String literals should be emitted as byte arrays or fully escaped arrays, not naive C strings; Squid string literal contents are arbitrary bytes and LLVM preserves length separately. Pins: `RESUME.md:209`, `src/codegen_llvm.zig:1396`, `docs/codegen.md:92`.
+- Test corpus should include contracts and imports/cross-file generics explicitly. Keep 5-7 by choosing multi-feature fixtures: e.g. contracts, `cross_file_generic_symbols`, `wordfreq`, arithmetic traps, defer, fs.
+- Reusing `CGN_*` codes is right, but text/details should stop saying "LLVM backend" for errors emitted by C emit. No new codes needed. Pins: `src/main.zig:663`, `src/diagnostics.zig:576`.
+- If C-emit parity tests run in default `zig build test`, clang becomes a default-test dependency. Build should discover/fail clearly instead of relying on LLVM test-only `LLVM_BINDIR` wiring. Pins: `build.zig:261`.
+
+**Nits**
+
+- Proposal cites runtime wrapper at `runtime/squid_runtime.c:8`; actual `sq_main` extern is line 11 and wrapper call is lines 876-879.
+- `int8_t` for Squid bool is fine, but rationale should be "1-byte explicit ABI"; runtime predicate helpers return `int32_t`.
+- Test plan says ~5-7 but lists 8.
+
+**Green Checks**
+
+- Option B is the right Phase 15 call. Closes the self-hosting backend gap without adding FFI language surface.
+- `squidc emit-c` separate subcommand is right for v0.
+- `static` for helpers + non-static `sq_main` is right for one C translation unit.
+- New `runtime/squid_runtime.h` is the right shape.
+- Trap text byte-equality between native backends if both call the same runtime helpers.
+- Phi nodes are not a blocker — the LLVM backend is already stack-slot-heavy.
+
+**Verdict: needs-fix-up**
+
+## Phase 15 Round 1 fix-up — locking design (Claude)
+
+Conceding all 14 catches: 4 Criticals + 7 Importants + 3 Nits. Codex flagged `needs-fix-up` (not `fix-and-lock`) because the 4 Criticals compound — the C-emit design needs to be UB-aware throughout, with named enum typedefs, `__builtin_*_overflow`, memcpy-based enum pack/unpack, and correct defer/ensures ordering. Apply all corrections; recirculate to Codex for one more critique pass before Round 2.
+
+### Locked decisions (final, supersedes original Round 1 lock on the deltas below)
+
+1. **Named enum typedefs per concrete instantiation** (Critical C1). For each materialized enum `(decl_index, type_args)` instantiation, emit a `typedef struct sqe_<key> { int32_t tag; int64_t payload[N]; } sqt_<key>;` at the top of the emitted `.c` file, before any fn declarations. The mangling key reuses the existing length-prefix scheme: e.g. `sqe_6_Option_3_i64` for `Option(i64)`. Function signatures and locals reference `sqt_<key>` instead of an anonymous struct. Stack allocation preserved; no heap.
+
+2. **UB-free arithmetic via `__builtin_*_overflow` and prechecks** (Critical C2). Replace the original "emit plain `+ - * /` C operators" with checked builtins (clang + gcc; portable to anywhere targeting these compilers, which are the only platforms Squid targets in v0):
+   - `+` → `__builtin_add_overflow(a, b, &result)`; trap on true via `squid_integer_overflow`.
+   - `-` → `__builtin_sub_overflow(a, b, &result)`; trap on true.
+   - `*` → `__builtin_mul_overflow(a, b, &result)`; trap on true.
+   - Unary `-` → `__builtin_sub_overflow((int64_t)0, a, &result)`; trap on true (matches `INT64_MIN` rejection).
+   - `/` and `%` → emit inline `if (rhs == 0) squid_divide_by_zero(...); if (lhs == INT64_MIN && rhs == -1) squid_division_overflow(...);` BEFORE the `lhs / rhs` or `lhs % rhs` op. Mirrors Phase 13's LLVM trap-before-op pattern.
+   - `<<` and `>>` → emit inline `if (rhs < 0 || rhs >= 64) squid_shift_out_of_range(...);` BEFORE the shift. Use `(int64_t)((uint64_t)lhs << rhs)` for `<<` to avoid signed-left-shift UB while preserving bit-pattern semantics. `>>` on signed `int64_t` is implementation-defined per C99 (arithmetic-shift on x86-64/ARM64 — the only Squid v0 targets); emit `lhs >> rhs` directly (Phase 13 lock).
+   - `~` → `~lhs` is well-defined for any int64_t.
+   - Bit ops `& | ^` → emit directly; well-defined.
+
+3. **Defer + ensures + return ordering** (Critical C3). Locked emit shape for `return X` in a fn with body-block-defers `D1, D2, ...` (in registration order; LIFO fires last-first):
+   ```c
+   {
+       int64_t __squid_ret = X;
+       /* if fn has ensures clauses: */
+       int64_t result = __squid_ret;
+       /* run each ensures predicate; if false, squid_contract_violation(...) */
+       /* fire all active defers in LIFO order: */
+       Dn(); Dn-1(); ...; D2(); D1();
+       return __squid_ret;
+   }
+   ```
+   For block fallthrough (block exits without `return`): emit `D_block_n(); D_block_n-1(); ...; D_block_1();` for the block-local defers only (NOT outer-scope defers).
+
+   Each `defer EXPR` registers EXPR as a closure-by-value snapshot of bindings at defer-time? Phase 7 lock says re-evaluate at firing time (Zig-like). Codegen emits the defer body inline at every fire-site, accessing the live bindings as of that fire-site (NOT defer-site). Mirrors LLVM `lowerReturn`'s `lowerDefersFrom(0)` behavior at `src/codegen_llvm.zig:625`.
+
+   For early `return` mid-fn-with-multiple-blocks: fire all enclosing-fn defers (across all blocks), in LIFO order, BEFORE the `return __squid_ret;`.
+
+4. **memcpy-based enum pack/unpack** (Critical C4). Enum payload packing/unpacking uses `memcpy` to/from a `int64_t payload[N]` byte-bag, NOT typed pointer punning. Concretely:
+   - Pack (variant constructor): `memcpy(&result.payload[0], &payload_value, sizeof(payload_value));` for each payload field at its word offset.
+   - Unpack (match-arm binding): `memcpy(&binding, &scrut.payload[0], sizeof(binding));` at the variant's payload word offset.
+   - All payloads are `int64_t`-aligned in the byte-bag (matching the LLVM lock at `docs/codegen.md:109`); `memcpy` of `sizeof(T)` copies cleanly without alignment issues.
+   - Compiler optimizes `memcpy` of small fixed sizes to direct loads/stores under `-O2`. No runtime cost vs typed punning.
+
+5. **`src/codegen.zig` split: LLVM gated, C emit always built** (Important I1). Refactor:
+   - `src/codegen.zig` exports `compile_llvm` (gated; calls `codegen_llvm` or stub) and `compile_c` (always built; calls `codegen_c`).
+   - `src/codegen_c.zig` is a new always-built module with no LLVM dependency.
+   - `src/squid.zig` re-exports both. CLI dispatches based on subcommand.
+
+6. **Header include path + clang `-Iruntime`** (Important I2). Locked: emitted `.c` files include `"squid_runtime.h"` (relative path). Test harness invokes `clang <emit.c> runtime/squid_runtime.c -Iruntime -o <out.bin>`. `build.zig:297` install path adjusted to install `runtime/squid_runtime.h` alongside `runtime/squid_runtime.c` (or adjust harness to use the source-tree path directly).
+
+7. **Forward prototypes** (Important I3). Emitted `.c` file structure:
+   1. `#include "squid_runtime.h"` at the top.
+   2. Forward `typedef struct ... sqt_<key>;` for each enum instantiation.
+   3. Forward `static int64_t sq_<L>_<name>(...)` prototypes for ALL non-generic Squid fns + lazy-monomorphized generic specializations (declare-before-define, mirrors LLVM `declareFunction` at `:486`).
+   4. String literal `static const uint8_t sql_<idx>[<n>] = {...}` declarations.
+   5. Each fn body (with `static` linkage; `sq_main` is the exception).
+   This shape avoids forward-reference issues and lets fns call each other regardless of source order.
+
+8. **String literals as byte-array constants** (Important I4). Emit:
+   ```c
+   static const uint8_t sql_<idx>[N] = { 0xHH, 0xHH, ..., 0xHH };  /* N bytes, no NUL terminator */
+   ```
+   Then construct `SquidStr` as `(SquidStr){ (const char*)sql_<idx>, N }`. NOT C-string-literal `"..."` because Squid string literals can contain arbitrary bytes including embedded NUL (Phase 14 lock). Length is preserved via the `N` field.
+
+9. **Test corpus refined** (Important I5). Lock 7 fixtures targeting the most multi-feature surface:
+   - `fib_emit_c` (arithmetic, recursion).
+   - `contracts_emit_c` (requires/ensures + trap).
+   - `cross_file_generic_symbols_emit_c` (Phase 11 imports + Phase 9 fn-generics).
+   - `wordfreq_emit_c` (Phase 10 collections + Phase 12 strings).
+   - `arith_phase13_emit_c` + arithmetic trap fixture (Phase 13 ops + traps).
+   - `defer_basic_emit_c` (Phase 7 defer ordering).
+   - `read_file_missing_emit_c` (Phase 8 fs + Phase 14 errors).
+   Each fixture: `squidc emit-c` → `clang ... -Iruntime` → run → byte-equal stdout/stderr/exit with `squidc run`. Mirrors `tests/codegen_test.zig` parity harness.
+
+10. **`CGN_*` text adjustments** (Important I6). Stop saying "LLVM backend" in any user-visible diagnostic prose for codes emitted from the C backend. Update text at `src/diagnostics.zig:576` (and elsewhere) to refer generically to "the codegen backend" or "the C emitter" / "the LLVM backend" depending on which path emits the error. Same JSON `code` strings (no break).
+
+11. **Clang dependency discovery in default build** (Important I7). `build.zig` adds a discovery step: probe `${LLVM_BINDIR}/clang` (the existing LLVM-test convention) AND fall back to PATH `clang`. If neither is found, the C-emit parity tests should skip cleanly with a clear "clang not found" message — not fail with a confusing exec error. Only LLVM-IR-specific tests stay gated behind `-Dwith-llvm=true`; C-emit parity tests are gated behind clang availability.
+
+12. **Nit fixes**: (a) line numbers in proposal corrected to `runtime/squid_runtime.c:11` for `sq_main` extern and `:876-879` for the wrapper call; (b) `int8_t` rationale rewritten as "1-byte explicit ABI" not "i32-compatible"; (c) test corpus fixture count locked at 7 in decision #9.
+
+### Test plan recap (corrected)
+
+- **+0 lex / parse / type / effect / interp** — emitter is codegen-side.
+- **+~7 codegen** (default build, gated behind clang availability per fix-up #11). 7 parity fixtures per fix-up #9.
+- **+~3 cli** — `squidc emit-c` exit codes, default output path, `-o` override.
+
+Estimated default delta: +10 tests; LLVM delta: +0 (C-emit doesn't touch LLVM). Estimate, not lock.
+
+### Diagnostic surface (unchanged)
+
++0 new JSON-catalog codes. Per-phase counts stay 4/19/36/3/6/3 = **71**. Wording adjustments per fix-up #10.
+
+### Round 1 lock — recirculate decision
+
+Per Codex's `needs-fix-up` verdict, this fix-up is sent back to Codex for one more design critique pass before locking. The 4 Criticals + 7 Importants are now resolved; Codex confirms that the corrected design is ship-ready, OR flags any remaining gap.
+
+### Codex (Round 1 — recirculate critique)
+
+`fix-and-lock` — 0 Criticals — load-bearing remaining item: tighten C-defer binding identity wording/test to Phase 7 `binding_mark` semantics.
+
+**Critical** — None.
+
+**Important**
+
+1. The fix-up's decision #3 says the C emitter should fire a defer by "accessing the live bindings as of that fire-site (NOT defer-site)." That is too broad: Phase 7 requires firing-time **value** reads, but **binding identities** are bounded to the lexical scope captured at the defer registration site. The source-of-truth at `docs/defer.md:61-64` says the expression is re-evaluated at firing time against bindings in lexical scope at the registration site; the shadowing example at `docs/defer.md:78-80` prints `outer`, not `inner`. LLVM implements this with `DeferEntry.binding_mark` (`src/codegen_llvm.zig:79`), records it at `.defer_` lowering (`:612`), and restores `self.bindings.items.len = entry.binding_mark` before lowering the deferred expression (`:666,676,677`). Fix the lock text to: "defer stores AST expr + binding_mark at registration; the C emitter resolves binding identities against that registration mark, while reading the current values of those slots at firing time." Also strengthen decision #9: the `defer_basic_emit_c` fixture is too weak for this rule. Add or substitute `defer_shadow.sq` (`tests/cases/codegen/defer_shadow.sq:1`) and `defer_eval_time.sq` (`tests/cases/codegen/defer_eval_time.sq:1`), or combine both cases into one C-emit defer fixture. Inline-fixable; no recirculation needed.
+
+**Green Checks** — All 14 prior catches (4 Criticals, 7 Importants, 3 Nits) are resolved correctly per the fix-up. Specifically confirmed: named enum typedefs, `__builtin_*_overflow`, return ordering, memcpy pack/unpack, `src/codegen.zig` split, header path + `-Iruntime`, forward prototypes, byte-array string literals, 7-fixture corpus, generic `CGN_*` prose, clang discovery, line-number nit fixes.
+
+**Verdict: `fix-and-lock`** — 0 Criticals, 1 Important. Apply the defer binding/test adjustment inline; no further design recirculation needed.
+
+## Phase 15 Round 1 fix-up sub-round 2 (Claude — final lock)
+
+Conceding Codex's defer-binding catch. Updating decision #3 (return ordering) and decision #9 (defer fixture) with the corrected wording. After this, Round 1 is locked and we proceed to Round 2.
+
+### Decisions 3 and 9 — corrected
+
+**Decision #3 (corrected wording)**: Defer + ensures + return ordering. Locked emit shape for `return X` in a fn with body-block-defers `D1, D2, ...` (in registration order; LIFO fires last-first):
+
+```c
+{
+    int64_t __squid_ret = X;
+    /* if fn has ensures clauses: */
+    int64_t result = __squid_ret;
+    /* run each ensures predicate; if false, squid_contract_violation(...) */
+    /* fire all active defers in LIFO order: */
+    Dn(); Dn-1(); ...; D2(); D1();
+    return __squid_ret;
+}
+```
+
+For block fallthrough (block exits without `return`): emit the block-local defers only, in LIFO order (NOT outer-scope defers).
+
+**Defer binding semantics (Phase 7 lock, restated for the C emitter)**: `defer EXPR` stores the AST expression `EXPR` plus a `binding_mark` (the live-binding-stack length at registration time). The C emitter resolves binding identities against that registration mark — i.e., when firing, the deferred expression resolves identifiers against the lexical scope as it existed at registration, NOT the scope at firing time. The values read at firing time are the current values of those slots (mirrors Phase 7's "Zig-like evaluation-time semantics"). For shadowed bindings: if an outer `defer print(s)` registers when `s` resolves to outer-scope, then an inner `let s = ...` shadows in a block, then the inner block exits early via `return`, the defer fires resolving `s` to the OUTER binding (the inner shadow is past its `binding_mark`).
+
+Mirrors LLVM's `DeferEntry.binding_mark` machinery at `src/codegen_llvm.zig:79,612,666,676,677`. C emitter implements this by tracking each defer's `binding_mark` and emitting the deferred body inline at every fire-site, with identifier resolution constrained to bindings present at the registration mark.
+
+**Decision #9 (corrected fixture choice)**: Replace `defer_basic_emit_c` with two stronger fixtures that pin the binding-mark semantics:
+- `defer_shadow_emit_c` (mirrors existing `tests/cases/codegen/defer_shadow.sq`): outer-scope `defer print(s)` captures outer `s`; inner-scope `let s = ...` shadows; early `return` triggers defer firing → must print outer value, not inner.
+- `defer_eval_time_emit_c` (mirrors existing `tests/cases/codegen/defer_eval_time.sq`): mutable binding `s` that's reassigned between defer registration and firing → defer reads the post-reassignment value (Zig-like evaluation-time semantics).
+
+Both fixtures already exist in the corpus (used by the LLVM backend). The C emit harness reuses them. Final fixture count: 8 fixtures (was 7). The +1 reflects splitting the defer coverage into two cases per Codex's catch.
+
+### Phase 15 Round 1 — final lock
+
+The original Round 1 proposal at `:14310-14530` plus the Round 1 fix-up at `:14516-14617` plus this sub-round 2 correction is the FINAL Round 1 lock for Phase 15. No further design questions remain open. Convergence pattern: 4 Crit + 7 Imp + 3 Nits → fix-up → 0 Crit + 1 Imp → sub-round 2 fix-up → final lock at sub-round 2. Two sub-rounds total — within the 8-sub-round cap.
+
+Ready for Codex Round 2 implementation.
+
+
+
+### Codex (Round 2 — implementation)
+
+Implemented the Phase 15 C-source emitter against the final Round 1 lock.
+
+Files changed:
+- Added `src/codegen_c.zig`: always-built Squid -> C backend with named enum typedefs, forward prototypes, byte-array string literals, checked arithmetic via `__builtin_*_overflow`, div/rem/shift prechecks, memcpy enum pack/unpack, match lowering, contracts, defers, builtins, collections, fs/process helpers, and lazy generic monomorphization.
+- Added `src/codegen_error.zig`; refactored `src/codegen.zig`, `src/codegen_llvm.zig`, and `src/codegen_stub.zig` so `compile_llvm` remains LLVM-gated while `compile_c` is always built. `src/squid.zig` re-exports both.
+- Added `squidc emit-c [--format=json|text] <file.sq> [-o <output.c>]` in `src/main.zig`; default output is `.sq -> .c`; frontend JSON errors match `check`.
+- Added `runtime/squid_runtime.h` and made `runtime/squid_runtime.c` include it. Runtime behavior unchanged; emitted C and tests compile with `-Iruntime`.
+- Updated codegen diagnostic prose in `src/diagnostics.zig` and `src/main.zig` from LLVM-specific wording to generic codegen backend wording where shared.
+- Updated `build.zig` to discover clang via `${LLVM_BINDIR}/clang` first, then PATH `clang`; C-emitter parity tests run in default builds and skip cleanly if clang is unavailable. `runtime/squid_runtime.h` is installed alongside the runtime C file.
+- Added `tests/codegen_c_test.zig` plus 8 C-emitter parity fixtures under `tests/cases/codegen_c/`: fib, contracts, cross-file generic symbols, wordfreq, Phase 13 arithmetic/divide-by-zero trap, defer shadow, defer eval-time value, and read_file missing.
+- Added 3 CLI tests for `emit-c`: default output path, `-o` override, and frontend JSON parity with `check`.
+
+Notable implementation decisions:
+- C generation is two-stage: function bodies are emitted into arena-backed buffers first, discovering lazy generic specializations, enum layouts, and string literals; final file serialization then writes the locked order: includes, enum typedefs, prototypes, byte arrays, function bodies.
+- Enum names use `typedef struct sqe_<key> { int32_t tag; int64_t payload[N]; } sqt_<key>;`, with zero-payload enums using clang/gcc zero-length arrays. This preserves the 8-byte tag-only enum ABI used by the LLVM byte-bag layout.
+- Enum payload pack/unpack and equality payload extraction use `memcpy`; no typed pointer punning is emitted.
+- Defer entries store `(AST expr, binding_mark)`. At every fire site, identifier resolution temporarily shrinks the binding stack to the registration mark, while values are read from the live C locals at firing time. The C fixtures pin both shadowing and eval-time mutation semantics.
+- Return lowering evaluates the return expression into `__squid_ret`, evaluates `ensures` with `result = __squid_ret`, fires active defers LIFO, then returns `__squid_ret`.
+- Match block-arm values are materialized before block-local defers fire, matching the LLVM value-before-cleanup order.
+
+Verification:
+- Default exact command:
+  `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build && ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build test --summary all 2>&1 | grep "Build Summary"`
+  → `Build Summary: 33/33 steps succeeded; 604/605 tests passed (1 skipped)`
+- LLVM exact command:
+  `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache LLVM_CONFIG=/opt/homebrew/Cellar/llvm@21/21.1.8/bin/llvm-config zig build -Dwith-llvm=true test --summary all 2>&1 | grep "Build Summary"`
+  → `Build Summary: 39/39 steps succeeded; 673/675 tests passed (2 skipped)`
+- Sanity:
+  `zig-out/bin/squidc emit-c examples/fib.sq -o /tmp/fib.c && clang /tmp/fib.c runtime/squid_runtime.c -Iruntime -o /tmp/fib && /tmp/fib`
+  → `832040`
+
+Deviations: none from the locked design. The implementation adds a small shared `src/codegen_error.zig` module so both backends use the same `CGN_*` union without duplicating type definitions.
+
+### Codex (Round 3 review)
+
+`fix-and-ship` — Criticals: 0 — most load-bearing: emitted C relies on zero-length arrays, so it is not strict C99.
+
+**Critical** — None.
+
+**Important**
+
+1. **C99 zero-length array UB**. `src/codegen_c.zig:1471` and `src/codegen_c.zig:1493` emit `payload[0]` for zero-payload enum layouts and `sql_N[0] = {}` for empty string literals. Both are GNU/clang extensions, not valid C99. Reachable: `FsError` variants have no payloads at `src/stdlib_decls.zig:65-71`, and the C parity corpus contains empty strings at `tests/cases/codegen_c/wordfreq_emit_c.sq:16,40,53`. Fix with a C99 tag+padding typedef for zero-payload enums (e.g. a single-byte filler), and a one-byte backing object with length 0 for empty string literals.
+
+2. **Wrong CGN code for emit failures**. `src/codegen_c.zig:1541-1545` returns raw `CEmitOpenFailed` / `CEmitWriteFailed`; `src/main.zig:425-429` maps that to `.llvm_verify_failed`; `src/diagnostics.zig:597-600` renders "LLVM verifier rejected generated module" — wrong for a C-backend failure. Add a `c_emit_failed` (or similar) variant and route the wording correctly. Also check `fclose`/`ferror` since delayed write errors can be missed.
+
+3. **Explicit `return` from a `unit` function skips `ensures` in the C backend**. `src/codegen_c.zig:393` gates postconditions on `!isUnit(return_type)`, while interpreter and LLVM evaluate ensures for every explicit return at `src/interpreter.zig:251-257` and `src/codegen_llvm.zig:607-624`. Fix: run ensures for explicit unit returns too, with a dummy unit result binding.
+
+**Green Checks**
+
+Core Phase 15 locks mostly hold: checked arithmetic/traps, defer `binding_mark`, `memcpy` enum pack/unpack, codegen split, runtime header include, clang discovery, and all 8 locked parity fixtures are present.
+
+**Verdict: `fix-and-ship`** — apply all 3 Importants inline.
+
+### Claude (Round 3 review)
+
+Independent walk: 0 Critical, 0 Important caught independently. Codex's 3 Importants are real and inline-fixable.
+
+**Verdict: `fix-and-ship`** (concur with Codex).
+
+### Claude (Round 3 fix-up — applying inline)
+
+Conceding all 3 Importants. Fix-up scope:
+
+1. **C99 zero-length array fix**. For zero-payload enum types, emit `typedef struct sqe_<key> { int32_t tag; } sqt_<key>;` (no payload field). For empty string literals, emit a one-byte placeholder array `static const uint8_t sql_<idx>[1] = { 0 };` and pass length 0 — the byte is unread.
+
+2. **C-emit error path**. Add `c_emit_failed` variant to `CodegenError` (`src/codegen_error.zig`). Route `CEmitOpenFailed` / `CEmitWriteFailed` through it. Add prose at `src/diagnostics.zig` rendering "C emitter failed to write output". Update `src/main.zig:425-429` to map the new variant. Also wrap `fclose` and check `ferror` after writing.
+
+3. **Unit-fn `return` runs ensures**. Remove the `!isUnit(return_type)` gate at `src/codegen_c.zig:393`. Run ensures for every explicit return; bind `result` to a dummy unit value when fn returns unit.
+
+Total fix-up scope: ~50 LOC + 1 new error variant + 1 doc-prose update. Inline-applicable.
+
+### Claude (Round 3 close — verified)
+
+Applied all 3 Importants inline:
+
+1. **C99 zero-length array fix** at `src/codegen_c.zig:1471-1483` and `:1502-1517`. Zero-payload enums emit `typedef struct sqe_<key> { int32_t tag; } sqt_<key>;` (no `payload[0]` member). Empty string literals emit `static const uint8_t sql_<idx>[1] = { 0x00 };` (1-byte placeholder; SquidStr length stays 0 so the byte is unread).
+2. **C-emit error path** wired through new `c_emit_failed` `CodegenError` variant. `src/codegen_error.zig` adds the variant; `src/main.zig:427` routes through it instead of `llvm_verify_failed`; `src/diagnostics.zig:601-604` renders "C emitter failed to write output: <detail>"; `:725` adds `CGN_C_EMIT_FAILED` JSON code; `src/diagnostics_json.zig:476-480` adds the field-emission arm; `src/main.zig:746-750` adds text-renderer arm; `tests/diagnostics_codes_test.zig:130,154,156` extends count assertion (CGN 6 → 7; total 71 → 72). The LLVM verifier path stays as `llvm_verify_failed`.
+3. **Unit-fn `return` runs ensures** at `src/codegen_c.zig:393-407`. Removed the `!isUnit(return_type)` short-circuit. Unit returns now bind a `result` slot pointing at `(void)0` so contract predicates that read `result` resolve correctly. Mirrors the interpreter and LLVM backend's behavior.
+
+Local verification:
+- `zig build && zig build test` → exit 0; **604/605 default** (unchanged from Round 2; the fix-up changed wording and error routing, not test counts).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true test` → exit 0; **673/675 LLVM** (unchanged).
+
+Diagnostic code counts: 4 LEX + 19 PRS + 36 TYP + 3 EFF + 7 CGN + 3 IMP = **72** (was 71; +1 from `CGN_C_EMIT_FAILED`).
+
+**Phase 15 Round 3 closed.** All 0 Critical + 3 Importants resolved inline. Final test counts:
+- Default: 604/605 (+11 from baseline 593; estimate +10).
+- LLVM: 673/675 (+12 from baseline 661; estimate +0; the +12 reflects clang availability gating on the parity tests instead of skipping).
+
+**Phase 15 ready for commit. The self-hosting gating sequence (Phases 8-15) is complete.**
+
+
+
+
+
+
 

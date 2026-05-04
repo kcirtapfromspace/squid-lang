@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
         b.graph.environ_map.get("LLVM_CONFIG") orelse
         "llvm-config";
     const llvm_info = if (with_llvm) discoverLlvm(b, llvm_config_exe) else null;
+    const clang_path = discoverClang(b, if (llvm_info) |info| info.bindir else b.graph.environ_map.get("LLVM_BINDIR"));
 
     // The interpreter is recursion-heavy; Debug builds make `fib(30)` take
     // minutes. Default the test build to ReleaseSafe (still has bounds /
@@ -258,6 +259,45 @@ pub fn build(b: *std.Build) void {
         bench_step.dependOn(&run_bench.step);
     }
 
+    // C emitter parity tests are available in default builds. They subprocess
+    // squidc, compile emitted C with clang, then compare against the interpreter.
+    const codegen_c_exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    codegen_c_exe_mod.addOptions("build_options", build_options);
+    if (llvm_info) |info| applyLlvmConfig(codegen_c_exe_mod, info);
+    const codegen_c_exe = b.addExecutable(.{
+        .name = "squidc-codegen-c-tests",
+        .root_module = codegen_c_exe_mod,
+    });
+    const install_codegen_c_exe = b.addInstallArtifact(codegen_c_exe, .{});
+
+    const codegen_c_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/codegen_c_test.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    codegen_c_test_mod.addOptions("build_options", build_options);
+    const codegen_c_tests = b.addTest(.{ .root_module = codegen_c_test_mod });
+    const run_codegen_c_tests = b.addRunArtifact(codegen_c_tests);
+    run_codegen_c_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc-codegen-c-tests"));
+    run_codegen_c_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+    if (clang_path) |path| run_codegen_c_tests.setEnvironmentVariable("CLANG_PATH", path);
+    if (llvm_info) |info| run_codegen_c_tests.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
+    const runtime_c_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.c"), .prefix, "runtime/squid_runtime.c");
+    const runtime_h_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.h"), .prefix, "runtime/squid_runtime.h");
+    run_codegen_c_tests.step.dependOn(&runtime_c_install.step);
+    run_codegen_c_tests.step.dependOn(&runtime_h_install.step);
+    run_codegen_c_tests.step.dependOn(&install_codegen_c_exe.step);
+
     var maybe_run_codegen_tests: ?*std.Build.Step.Run = null;
     if (with_llvm) {
         // Codegen tests subprocess `squidc run` for parity comparison; the
@@ -299,7 +339,9 @@ pub fn build(b: *std.Build) void {
         run_codegen_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
         if (llvm_info) |info| run_codegen_tests.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
         const runtime_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.c"), .prefix, "runtime/squid_runtime.c");
+        const runtime_header_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.h"), .prefix, "runtime/squid_runtime.h");
         run_codegen_tests.step.dependOn(&runtime_install.step);
+        run_codegen_tests.step.dependOn(&runtime_header_install.step);
         run_codegen_tests.step.dependOn(&install_codegen_exe.step);
         maybe_run_codegen_tests = run_codegen_tests;
     }
@@ -316,6 +358,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_diagnostics_codes_tests.step);
     test_step.dependOn(&run_formatter_tests.step);
     test_step.dependOn(&run_lsp_tests.step);
+    test_step.dependOn(&run_codegen_c_tests.step);
     if (maybe_run_codegen_tests) |run_codegen_tests| {
         test_step.dependOn(&run_codegen_tests.step);
     }
@@ -424,4 +467,21 @@ fn applyLlvmConfig(module: *std.Build.Module, info: LlvmConfig) void {
     }
     for (info.lib_names) |name| module.linkSystemLibrary(name, .{});
     module.linkSystemLibrary("c", .{});
+}
+
+fn discoverClang(b: *std.Build, llvm_bindir: ?[]const u8) ?[]const u8 {
+    if (llvm_bindir) |bindir| {
+        const candidate = b.pathJoin(&.{ bindir, "clang" });
+        if (probeClang(b, candidate)) return candidate;
+    }
+    const path_clang = b.findProgram(&.{"clang"}, &.{}) catch return null;
+    if (probeClang(b, path_clang)) return path_clang;
+    return null;
+}
+
+fn probeClang(b: *std.Build, clang: []const u8) bool {
+    var code: u8 = 0;
+    const stdout = b.runAllowFail(&.{ clang, "--version" }, &code, .ignore) catch return false;
+    b.allocator.free(stdout);
+    return true;
 }

@@ -473,6 +473,11 @@ fn writeCodegenErrorJson(
             try fields.string("detail", x.detail);
             try endFieldsClose(&fields);
         },
+        .c_emit_failed => |x| {
+            var fields = try beginFields(w);
+            try fields.string("detail", x.detail);
+            try endFieldsClose(&fields);
+        },
     }
 }
 

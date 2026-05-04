@@ -1,0 +1,14 @@
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let r = read_file(a, "/tmp/squid-codegen-missing-file.txt")
+    return match r {
+        Result.ok(s) => {
+            defer str_free(a, s)
+            0
+        },
+        Result.err(e) => match e {
+            FsError.not_found => 1,
+            _ => 0,
+        },
+    }
+}

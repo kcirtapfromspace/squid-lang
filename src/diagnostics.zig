@@ -569,15 +569,15 @@ pub fn buildCodegen(arena: Allocator, err: squid.CodegenError) !StructuredDiagno
         .builtin_not_supported => |x| diag(
             codeForCodegenErrorKind(kind),
             x.span,
-            "this builtin has no LLVM backend lowering",
-            try std.fmt.allocPrint(arena, "builtin `{s}` is not supported by the LLVM backend", .{x.name}),
+            "this builtin has no codegen backend lowering",
+            try std.fmt.allocPrint(arena, "builtin `{s}` is not supported by the codegen backend", .{x.name}),
             &.{},
         ),
         .recursive_enum => |x| diag(
             codeForCodegenErrorKind(kind),
             x.span,
             "recursive enum layout reaches itself here",
-            try std.fmt.allocPrint(arena, "recursive enum `{s}` cannot be lowered by the LLVM backend", .{x.enum_name}),
+            try std.fmt.allocPrint(arena, "recursive enum `{s}` cannot be lowered by the codegen backend", .{x.enum_name}),
             &.{},
         ),
         .infinite_instantiation => |x| diag(
@@ -597,6 +597,10 @@ pub fn buildCodegen(arena: Allocator, err: squid.CodegenError) !StructuredDiagno
         .llvm_verify_failed => |x| diagNoPrimary(
             codeForCodegenErrorKind(kind),
             try std.fmt.allocPrint(arena, "LLVM verifier rejected generated module: {s}", .{x.detail}),
+        ),
+        .c_emit_failed => |x| diagNoPrimary(
+            codeForCodegenErrorKind(kind),
+            try std.fmt.allocPrint(arena, "C emitter failed to write output: {s}", .{x.detail}),
         ),
     };
 }
@@ -718,6 +722,7 @@ pub fn codeForCodegenErrorKind(kind: squid.CodegenErrorKind) []const u8 {
         .infinite_instantiation => "CGN_INFINITE_INSTANTIATION",
         .eq_unsupported_at_instantiation => "CGN_EQ_UNSUPPORTED_AT_INSTANTIATION",
         .llvm_verify_failed => "CGN_LLVM_VERIFY_FAILED",
+        .c_emit_failed => "CGN_C_EMIT_FAILED",
     };
 }
 

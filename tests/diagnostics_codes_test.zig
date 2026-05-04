@@ -127,6 +127,7 @@ test "codegen code strings are stable" {
     try testing.expectEqualStrings("CGN_INFINITE_INSTANTIATION", diagnostics_json.codeForCodegenErrorKind(.infinite_instantiation));
     try testing.expectEqualStrings("CGN_EQ_UNSUPPORTED_AT_INSTANTIATION", diagnostics_json.codeForCodegenErrorKind(.eq_unsupported_at_instantiation));
     try testing.expectEqualStrings("CGN_LLVM_VERIFY_FAILED", diagnostics_json.codeForCodegenErrorKind(.llvm_verify_failed));
+    try testing.expectEqualStrings("CGN_C_EMIT_FAILED", diagnostics_json.codeForCodegenErrorKind(.c_emit_failed));
 }
 
 test "import code strings are stable" {
@@ -151,9 +152,9 @@ test "every error-kind enum tag has a code string (counts match)" {
     try testing.expectEqual(@as(usize, 19), parse_tag_count);
     try testing.expectEqual(@as(usize, 36), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
-    try testing.expectEqual(@as(usize, 6), codegen_tag_count);
+    try testing.expectEqual(@as(usize, 7), codegen_tag_count);
     try testing.expectEqual(@as(usize, 3), import_tag_count);
-    try testing.expectEqual(@as(usize, 71), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 72), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

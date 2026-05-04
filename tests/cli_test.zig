@@ -224,6 +224,80 @@ test "squidc compile loads direct import graph before backend handoff" {
     }
 }
 
+test "squidc emit-c writes default .c output path" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 { return 42 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"emit-c"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+
+    const out_path = try std.fmt.allocPrint(allocator, "{s}.c", .{path[0 .. path.len - 3]});
+    defer allocator.free(out_path);
+    try std.Io.Dir.accessAbsolute(testing.io, out_path, .{});
+}
+
+test "squidc emit-c honors -o output path" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 { return 42 }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "custom.c", .data = "" });
+    var out_buf: [1024]u8 = undefined;
+    const out_len = try tmp.dir.realPathFile(testing.io, "custom.c", &out_buf);
+    const out_path = out_buf[0..out_len];
+
+    var outcome = try runSquidc(allocator, &.{ "emit-c", "-o", out_path }, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+    const c_source = try tmp.dir.readFileAlloc(testing.io, "custom.c", allocator, .limited(1024 * 1024));
+    defer allocator.free(c_source);
+    try testing.expect(std.mem.indexOf(u8, c_source, "int64_t sq_main(void)") != null);
+}
+
+test "squidc emit-c frontend JSON errors match check" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 { return true }
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var check_outcome = try runSquidc(allocator, &.{"check"}, path);
+    defer check_outcome.deinit(allocator);
+    var emit_outcome = try runSquidc(allocator, &.{"emit-c"}, path);
+    defer emit_outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 1), check_outcome.exit);
+    try testing.expectEqual(@as(u8, 1), emit_outcome.exit);
+    try testing.expectEqualStrings(check_outcome.stdout, emit_outcome.stdout);
+    try testing.expectEqualStrings(check_outcome.stderr, emit_outcome.stderr);
+}
+
 test "squidc fmt keeps imports at top with blank line before fn" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
