@@ -402,12 +402,16 @@ block. Typecheck guarantees exhaustiveness; a generated default block is
 | `squid_divide_by_zero` | `void(uint32_t start, uint32_t end)` | prints divide-by-zero runtime error and exits 1 (Phase 13) |
 | `squid_division_overflow` | `void(uint32_t start, uint32_t end)` | prints division-overflow runtime error (`INT64_MIN / -1` or `INT64_MIN % -1`) and exits 1 (Phase 13) |
 | `squid_shift_out_of_range` | `void(uint32_t start, uint32_t end)` | prints shift-out-of-range runtime error (count `< 0` or `>= 64`) and exits 1 (Phase 13) |
+| `squid_spawn_process_empty_argv` | `void(uint32_t start, uint32_t end)` | prints empty-argv runtime error and exits 1 (Phase 14) |
+| `squid_spawn_process_failed` | `void(uint32_t start, uint32_t end)` | prints spawn-failed runtime error and exits 1 (Phase 14) |
 | `squid_str_eq` | `int32_t(const char* a, int64_t alen, const char* b, int64_t blen)` | returns 1 if byte-equal, else 0 |
 | `squid_str_starts_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte prefix predicate |
 | `squid_str_ends_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte suffix predicate |
 | `squid_str_index_of` | `int64_t(const char*, int64_t, const char*, int64_t)` | first byte index or `-1` |
 | `squid_str_to_int` | `int64_t(const char*, int64_t, int32_t*)` | writes `-1` for ok, `0..2` for `NumError` tag |
 | `squid_str_split` | `SquidVecHeader*(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | eager split into borrowed `SquidStr` descriptors |
+| `squid_write_file` | `void(SquidAllocator*, const char*, int64_t, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | writes `-1` for ok, `0..15` for `FsError` tag |
+| `squid_spawn_process` | `int64_t(SquidAllocator*, SquidVecHeader*, uint32_t, uint32_t)` | materializes argv, calls `posix_spawnp`, waits, returns shell-style exit code |
 | `main` | `int(int argc, char** argv)` | calls `sq_main`, prints result, returns 0 |
 
 Contract kind values:
@@ -436,6 +440,8 @@ Supported in both interpreter and LLVM backend:
 | `str_starts_with(s: str, prefix: str) -> bool` | `squid_str_starts_with(s.ptr, s.len, prefix.ptr, prefix.len)` then `icmp != 0` |
 | `str_to_int(s: str) -> Result(i64, NumError)` | `squid_str_to_int(s.ptr, s.len, &out_tag)` then construct `Result.ok/err` |
 | `read_file(a: allocator, path: str) !fs !alloc -> Result(str, FsError)` | `squid_read_file(a, path.ptr, path.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
+| `write_file(a: allocator, path: str, contents: str) !fs !alloc -> Result(unit, FsError)` | `squid_write_file(a, path.ptr, path.len, contents.ptr, contents.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
+| `spawn_process(a: allocator, argv: Vec(str)) !proc !alloc -> i64` | `squid_spawn_process(a, argv, span.start, span.end)` |
 
 Rejected by the LLVM backend:
 
@@ -467,6 +473,10 @@ runtime-error text.
 | `squid_str_split` | `SquidVecHeader*(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | returns `Vec(str)` of borrowed slice descriptors; routes empty-separator trap |
 | `squid_str_split_empty_sep` | `void(uint32_t, uint32_t)` | fixed stderr + `_exit(1)` |
 | `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | writes `-1` for ok, `0..15` for `FsError` tag |
+| `squid_write_file` | `void(SquidAllocator*, const char*, int64_t, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | truncates/overwrites; writes `-1` for ok, `0..15` for `FsError` tag |
+| `squid_spawn_process` | `int64_t(SquidAllocator*, SquidVecHeader*, uint32_t, uint32_t)` | copies `Vec(str)` into NUL-terminated argv, calls `posix_spawnp`, waits |
+| `squid_spawn_process_empty_argv` | `void(uint32_t, uint32_t)` | fixed stderr + `_exit(1)` |
+| `squid_spawn_process_failed` | `void(uint32_t, uint32_t)` | fixed stderr + `_exit(1)` |
 | `squid_str_oob_at` | `void(uint32_t, uint32_t, int64_t, int64_t)` | fixed stderr + exit 1 |
 | `squid_str_oob_slice` | `void(uint32_t, uint32_t, int64_t, int64_t, int64_t)` | fixed stderr + exit 1 |
 | `squid_alloc_failed` | `void(uint32_t, uint32_t)` | fixed stderr + exit 1 |
@@ -504,6 +514,21 @@ payloads)` is the shared helper. `static_variant_index == null` is only valid
 with no payloads and is used for runtime-tag `FsError` construction. Static AST
 variant constructors still go through `lowerVariantCtor`, now a thin wrapper
 that passes a constant tag and the known variant index.
+
+## Phase 14 Write And Process Lowering
+
+`write_file` reuses the Phase 8 filesystem out-tag protocol. LLVM lowering
+allocates an `i32` tag slot initialized to `-1`, calls `squid_write_file`, then
+branches on `out_fs_tag >= 0`. The ok branch constructs
+`Result.ok(unit)`; the err branch constructs `FsError.<tag>` dynamically and
+wraps it in `Result.err`.
+
+`spawn_process` lowers to `squid_spawn_process(a, argv, span.start, span.end)`.
+The C helper owns the runtime-only argv materialization: it copies borrowed
+`Vec(str)` elements into allocator-owned NUL-terminated strings, rejects
+interior NUL bytes, calls `posix_spawnp`, loops `waitpid` on `EINTR`, and returns
+the shell-style exit code. Empty argv and spawn/materialization failures route
+through the two Phase 14 trap helpers.
 
 ## Phase 7 Defer Lowering
 

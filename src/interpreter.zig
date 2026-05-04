@@ -32,6 +32,8 @@ pub const RuntimeErrorKind = enum {
     division_overflow,
     shift_out_of_range,
     str_split_empty_sep,
+    spawn_process_empty_argv,
+    spawn_process_failed,
 };
 
 pub const RuntimeError = struct {
@@ -834,20 +836,7 @@ const Interpreter = struct {
                 .limited(std.math.maxInt(usize)),
             ) catch |err| switch (err) {
                 error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
-                else => {
-                    const fs_value = Value{ .enum_variant = .{
-                        .decl_index = self.stdlib.fs_error_decl_index,
-                        .variant_index = fsErrorTag(err),
-                        .payloads = &.{},
-                    } };
-                    const payloads = try self.value_alloc.alloc(Value, 1);
-                    payloads[0] = fs_value;
-                    return .{ .value = .{ .enum_variant = .{
-                        .decl_index = self.stdlib.result_decl_index,
-                        .variant_index = 1,
-                        .payloads = payloads,
-                    } } };
-                },
+                else => return .{ .value = try self.makeResultErrFsError(fsErrorTag(err)) },
             };
             const payloads = try self.value_alloc.alloc(Value, 1);
             payloads[0] = .{ .str = bytes };
@@ -856,6 +845,60 @@ const Interpreter = struct {
                 .variant_index = 0,
                 .payloads = payloads,
             } } };
+        }
+
+        if (std.mem.eql(u8, name, "write_file")) {
+            if (args.len != 3 or args[0] != .allocator or args[1] != .str or args[2] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            _ = args[0].allocator;
+            std.Io.Dir.cwd().writeFile(self.io, .{
+                .sub_path = args[1].str,
+                .data = args[2].str,
+            }) catch |err| {
+                return .{ .value = try self.makeResultErrFsError(fsErrorTag(err)) };
+            };
+            return .{ .value = try self.makeResultOkUnit() };
+        }
+
+        if (std.mem.eql(u8, name, "spawn_process")) {
+            if (args.len != 2 or args[0] != .allocator or args[1] != .vec) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            const items = args[1].vec.items.items;
+            if (items.len == 0) {
+                return .{ .err = .{ .kind = .spawn_process_empty_argv, .span = call_span } };
+            }
+            const a = args[0].allocator;
+            const argv = a.alloc([]const u8, items.len) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+            };
+            defer a.free(argv);
+
+            for (items, 0..) |item, i| {
+                if (item != .str) {
+                    return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+                }
+                if (std.mem.indexOfScalar(u8, item.str, 0) != null) {
+                    return .{ .err = .{ .kind = .spawn_process_failed, .span = call_span } };
+                }
+                argv[i] = item.str;
+            }
+
+            var child = std.process.spawn(self.io, .{
+                .argv = argv,
+                .stdin = .inherit,
+                .stdout = .inherit,
+                .stderr = .inherit,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return .{ .err = .{ .kind = .alloc_failed, .span = call_span } },
+                else => return .{ .err = .{ .kind = .spawn_process_failed, .span = call_span } },
+            };
+            defer child.kill(self.io);
+            const term = child.wait(self.io) catch {
+                return .{ .err = .{ .kind = .spawn_process_failed, .span = call_span } };
+            };
+            return .{ .value = .{ .int = exitCodeFromTerm(term) } };
         }
 
         if (std.mem.eql(u8, name, "vec_new")) {
@@ -1141,6 +1184,31 @@ const Interpreter = struct {
         } };
     }
 
+    fn makeResultOkUnit(self: *Interpreter) Allocator.Error!Value {
+        const payloads = try self.value_alloc.alloc(Value, 1);
+        payloads[0] = .unit;
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.result_decl_index,
+            .variant_index = 0,
+            .payloads = payloads,
+        } };
+    }
+
+    fn makeResultErrFsError(self: *Interpreter, variant_index: u32) Allocator.Error!Value {
+        const fs_value = Value{ .enum_variant = .{
+            .decl_index = self.stdlib.fs_error_decl_index,
+            .variant_index = variant_index,
+            .payloads = &.{},
+        } };
+        const payloads = try self.value_alloc.alloc(Value, 1);
+        payloads[0] = fs_value;
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.result_decl_index,
+            .variant_index = 1,
+            .payloads = payloads,
+        } };
+    }
+
     fn collectionBuiltinTypeArgs(self: *Interpreter, call_expr_ptr: *const ast.Expr) Allocator.Error![]const *const type_check.Type {
         const inst = self.check_result.builtin_call_instantiations.get(call_expr_ptr) orelse return &.{};
         return self.substituteTypeArgs(inst.type_args);
@@ -1266,7 +1334,7 @@ fn fsErrorTag(err: anyerror) u32 {
         error.IsDir => 2,
         error.NotDir => 3,
         error.NameTooLong => 4,
-        error.SystemResources => 5,
+        error.OutOfMemory, error.SystemResources => 5,
         error.InputOutput => 6,
         error.ProcessFdQuotaExceeded => 7,
         error.SystemFdQuotaExceeded => 8,
@@ -1277,6 +1345,14 @@ fn fsErrorTag(err: anyerror) u32 {
         error.NoDevice => 13,
         error.PathAlreadyExists => 14,
         else => 15,
+    };
+}
+
+fn exitCodeFromTerm(term: std.process.Child.Term) i64 {
+    return switch (term) {
+        .exited => |code| @intCast(code),
+        .signal => |signal| 128 + @as(i64, @intFromEnum(signal)),
+        else => -1,
     };
 }
 

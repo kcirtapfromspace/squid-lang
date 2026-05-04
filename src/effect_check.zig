@@ -15,6 +15,7 @@ pub const Effect = enum {
     io,
     net,
     panic,
+    proc,
     rand,
     time,
 };

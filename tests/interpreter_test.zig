@@ -1565,6 +1565,153 @@ test "builtin: read_file missing path returns Result.err not_found" {
     }
 }
 
+test "builtin: write_file writes bytes then read_file observes them" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.txt", .data = "" });
+    var path_buf: [1024]u8 = undefined;
+    const path_len = try tmp.dir.realPathFile(testing.io, "out.txt", &path_buf);
+    const path = path_buf[0..path_len];
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn write_ok(r: Result(unit, FsError)) -> bool {{
+        \\    return match r {{
+        \\        Result.ok(_) => true,
+        \\        Result.err(_) => false,
+        \\    }}
+        \\}}
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let a = c_allocator()
+        \\    if write_ok(write_file(a, "{s}", "hello")) == false {{ return 1 }}
+        \\    let r = read_file(a, "{s}")
+        \\    return match r {{
+        \\        Result.ok(s) => {{
+        \\            defer str_free(a, s)
+        \\            if s != "hello" {{ return 2 }}
+        \\            5
+        \\        }},
+        \\        Result.err(_) => 3,
+        \\    }}
+        \\}}
+        \\
+    , .{ path, path });
+    defer allocator.free(source);
+    const result = try runSourceWithIo(testing.io, allocator, source);
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 5), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "builtin: write_file missing parent returns Result.err not_found" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(testing.io, &root_buf);
+    const path = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "missing-parent", "out.txt" });
+    defer allocator.free(path);
+    const source = try std.fmt.allocPrint(allocator,
+        \\fn main() !fs !alloc -> i64 {{
+        \\    let r = write_file(c_allocator(), "{s}", "hello")
+        \\    return match r {{
+        \\        Result.ok(_) => 0,
+        \\        Result.err(e) => match e {{
+        \\            FsError.not_found => 1,
+        \\            _ => 0,
+        \\        }},
+        \\    }}
+        \\}}
+        \\
+    , .{path});
+    defer allocator.free(source);
+    const result = try runSourceWithIo(testing.io, allocator, source);
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 1), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "builtin: spawn_process true returns exit 0" {
+    const result = try runSourceWithIo(testing.io, testing.allocator,
+        \\fn main() !proc !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let argv: Vec(str) = vec_new(a)
+        \\    vec_push(argv, "true")
+        \\    let code = spawn_process(a, argv)
+        \\    vec_free(argv)
+        \\    return code
+        \\}
+        \\
+    );
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 0), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "builtin: spawn_process false returns exit 1" {
+    const result = try runSourceWithIo(testing.io, testing.allocator,
+        \\fn main() !proc !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let argv: Vec(str) = vec_new(a)
+        \\    vec_push(argv, "false")
+        \\    let code = spawn_process(a, argv)
+        \\    vec_free(argv)
+        \\    return code
+        \\}
+        \\
+    );
+    switch (result) {
+        .ok => |v| try testing.expectEqual(@as(i64, 1), v),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}
+
+test "builtin: spawn_process interior NUL in argv element traps" {
+    // The Squid source contains a string literal with a NUL byte (0x00) between
+    // 'd' and 'a'. The lexer accepts arbitrary non-newline bytes inside string
+    // literals (per `docs/stdlib.md` Phase 14 byte-string-content lock); the
+    // spawn_process implementation must reject interior NULs in argv elements
+    // because C argv is NUL-terminated and silent truncation would be a bug.
+    const source = "fn main() !proc !alloc -> i64 {\n" ++
+        "    let a = c_allocator()\n" ++
+        "    let argv: Vec(str) = vec_new(a)\n" ++
+        "    vec_push(argv, \"bad\x00arg\")\n" ++
+        "    return spawn_process(a, argv)\n" ++
+        "}\n";
+    const result = try runSource(std.heap.page_allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.spawn_process_failed, e.kind);
+        },
+    }
+}
+
+test "builtin: spawn_process empty argv traps" {
+    const source =
+        \\fn main() !proc !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let argv: Vec(str) = vec_new(a)
+        \\    return spawn_process(a, argv)
+        \\}
+        \\
+    ;
+    const result = try runSource(std.heap.page_allocator, source);
+    switch (result) {
+        .ok => return error.ExpectedRuntimeError,
+        .runtime_error => |e| {
+            try testing.expectEqual(squid.RuntimeErrorKind.spawn_process_empty_argv, e.kind);
+            const start: usize = @intCast(e.span.span.start);
+            const end: usize = @intCast(e.span.span.end);
+            try testing.expectEqualStrings("spawn_process(a, argv)", source[start..end]);
+        },
+    }
+}
+
 test "stdlib Result.ok payload matches directly" {
     try expectOk(testing.allocator,
         \\fn main() -> i64 {

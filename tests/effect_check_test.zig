@@ -254,6 +254,47 @@ test "no-effect fn calling read_file produces alloc then fs" {
     });
 }
 
+test "no-effect fn calling spawn_process produces alloc then proc" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let _ = spawn_process(1, 2)
+        \\    return 0
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .alloc,
+            .call_slice = "spawn_process(1, 2)",
+            .fn_name_slice = "main",
+        } },
+        .{ .missing_effect = .{
+            .effect = .proc,
+            .call_slice = "spawn_process(1, 2)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "spawn_process missing proc is rejected separately from alloc" {
+    const source =
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let v: Vec(str) = vec_new(a)
+        \\    vec_push(v, "true")
+        \\    let code = spawn_process(a, v)
+        \\    vec_free(v)
+        \\    return code
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .proc,
+            .call_slice = "spawn_process(a, v)",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
 test "effects propagate through match arm block statements" {
     const source =
         \\fn main() -> i64 {

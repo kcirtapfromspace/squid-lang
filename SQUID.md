@@ -14,7 +14,7 @@ Squid's single design rule: **reading a function signature must tell you everyth
 
 - **Host language**: Zig (comptime, no GC, clean LLVM-C interop)
 - **Backend**: tree-walking interpreter first, LLVM later
-- **Effects**: declared in signatures: `!io`, `!net`, `!fs`, `!alloc`, `!panic`, `!rand`, `!time`. Compiler enforces.
+- **Effects**: declared in signatures: `!alloc`, `!fs`, `!io`, `!net`, `!panic`, `!proc`, `!rand`, `!time`. Compiler enforces.
 - **Memory**: explicit allocators passed as args (Zig-style), `defer` for cleanup, no GC
 - **Errors**: result types `T | Err`, no exceptions
 - **Nulls**: don't exist; use `Option(T)`

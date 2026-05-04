@@ -1,0 +1,10 @@
+fn main() !fs !alloc -> i64 {
+    let r = write_file(c_allocator(), ".zig-cache/squid-codegen-missing-parent-phase14/output.txt", "hello")
+    return match r {
+        Result.ok(_) => 0,
+        Result.err(e) => match e {
+            FsError.not_found => 42,
+            _ => 1,
+        },
+    }
+}

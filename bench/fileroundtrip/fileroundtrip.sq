@@ -1,0 +1,37 @@
+fn fnv1a32(bytes: str) -> i64 {
+    let hash = 2166136261
+    let i = 0
+    while i < str_len(bytes) {
+        hash = hash ^ str_at(bytes, i)
+        hash = (hash * 16777619) & 4294967295
+        i = i + 1
+    }
+    return hash
+}
+
+fn write_ok(r: Result(unit, FsError)) -> bool {
+    return match r {
+        Result.ok(_) => true,
+        Result.err(_) => false,
+    }
+}
+
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let source = match read_file(a, "bench/fileroundtrip/input.txt") {
+        Result.ok(s) => s,
+        Result.err(_) => "",
+    }
+    if write_ok(write_file(a, ".zig-cache/bench/fileroundtrip.tmp", source)) == false {
+        str_free(a, source)
+        return 0 - 1
+    }
+    let roundtrip = match read_file(a, ".zig-cache/bench/fileroundtrip.tmp") {
+        Result.ok(s) => s,
+        Result.err(_) => "",
+    }
+    let hash = fnv1a32(roundtrip)
+    str_free(a, roundtrip)
+    str_free(a, source)
+    return hash
+}

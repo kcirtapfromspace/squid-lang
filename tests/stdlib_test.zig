@@ -364,6 +364,8 @@ test "collections lookupIndex returns stable builtin positions" {
     try testing.expectEqual(@as(?u32, 23), squid.lookupIndex("str_split"));
     try testing.expectEqual(@as(?u32, 24), squid.lookupIndex("str_starts_with"));
     try testing.expectEqual(@as(?u32, 25), squid.lookupIndex("str_to_int"));
+    try testing.expectEqual(@as(?u32, 26), squid.lookupIndex("spawn_process"));
+    try testing.expectEqual(@as(?u32, 27), squid.lookupIndex("write_file"));
 }
 
 test "vec_new builtin signature shape" {
@@ -487,4 +489,40 @@ test "str_to_int builtin signature shape" {
     try testing.expectEqualStrings("NumError", err_ref.name);
     try testing.expectEqual(@as(usize, 0), err_ref.args.len);
     try testing.expect(!b.effects.contains(.alloc));
+}
+
+test "spawn_process builtin signature shape" {
+    const b = squid.lookup("spawn_process") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqual(@as(usize, 2), b.params.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.allocator_, b.params[0]);
+    const argv_ref = switch (b.params[1]) {
+        .vec_t => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqual(squid.BuiltinTypeRef.str_, argv_ref.elem.*);
+    try testing.expectEqual(squid.BuiltinTypeRef.i64_, b.return_type);
+    try testing.expect(b.effects.contains(.proc));
+    try testing.expect(b.effects.contains(.alloc));
+}
+
+test "write_file builtin signature shape" {
+    const b = squid.lookup("write_file") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), b.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{ .allocator_, .str_, .str_ }, b.params);
+    const ret = switch (b.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Result", ret.name);
+    try testing.expectEqual(@as(usize, 2), ret.args.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.unit_, ret.args[0]);
+    const err_ref = switch (ret.args[1]) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("FsError", err_ref.name);
+    try testing.expectEqual(@as(usize, 0), err_ref.args.len);
+    try testing.expect(b.effects.contains(.fs));
+    try testing.expect(b.effects.contains(.alloc));
 }

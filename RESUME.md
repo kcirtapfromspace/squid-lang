@@ -30,6 +30,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 11 | Source-level imports (`import "<relpath>"`) + `src/import_driver.zig` graph driver + per-file `VisibilityTable` (direct-only) + end-to-end `FileSpan` migration through 5 error types + non-root-`main` pre-pass + 5 new diagnostics + new `docs/imports.md` | done | Phase 11 commit |
 | 12 | String ops: 5 new builtins (`str_split`, `str_index_of`, `str_starts_with`, `str_ends_with`, `str_to_int`) + new synthetic stdlib enum `NumError(invalid_format \| overflow \| underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + new `bench/wordfreq` lexical-token frequency benchmark + 5 new C runtime helpers + ASCII-syntax / byte-string-content lock | done | Phase 12 commit |
 | 13 | Arithmetic + bit ops: 9 new operators (`*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>`, `~`) with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants (`divide_by_zero`, `division_overflow`, `shift_out_of_range`) + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle + +0 JSON diagnostic codes (TYP_NEG_REQUIRES_I64 broadened, kept stable) | done | Phase 13 commit |
+| 14 | fs/process builtins: `write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect (8th, alphabetically inserted after `panic`) + 2 new RuntimeErrorKind variants (`spawn_process_empty_argv`, `spawn_process_failed`) + interior-NUL argv rejection + write-error checking on `fwrite`/`ferror`/`fclose` + `posix_spawnp` PATH search with EINTR-loop `waitpid` + inherited stdio (no capture) + `bench/fileroundtrip` write+read+hash benchmark | done | Phase 14 commit |
 
 ## Workflow
 
@@ -67,7 +68,70 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 14 kickoff
+## Phase 15 kickoff
+
+Phase 14 fs/process builtins (`write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect + 2 new RuntimeErrorKind variants + new `bench/fileroundtrip` write+read+hash benchmark) is now closed. Phase 14 landed via a clean 1-sub-round Round 1 design cycle (1 Critical + 7 Importants + 3 Nits → `fix-and-lock` after Codex's first critique; Critical was the original `spawn_process(argv) -> i64` signature hiding allocation — fixed to `spawn_process(a, argv) !proc !alloc`), Codex-led Round 2 implementation (~22 files; 2 new builtins + new effect + 2 new traps + bench fixture), and Round 3 dual independent reviews from Codex (1 Important: missing interior-NUL argv regression test) + Claude (0 Importants; concur), with the catch resolved as inline Round 3 fix-up. Final test counts: **593/594 default** (+13 from baseline 580), **661/663 LLVM** (+16 from baseline 645). Both within Phase 13's "estimate, not lock" framing (estimates were +18 and +23).
+
+Phase 14 user-visible surface:
+
+- 2 new builtins at `src/builtins.zig:121-122` (locked indices [26..27]):
+  - `write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError) !fs !alloc` — symmetric to Phase 8's `read_file`. Reuses existing FsError enum. Out-tag pattern via `squid_write_file(a, path_ptr, path_len, contents_ptr, contents_len, &out_fs_tag, span_start, span_end)`. Truncate-and-overwrite (no append, no atomic rename in v0).
+  - `spawn_process(a: allocator, argv: Vec(str)) -> i64 !proc !alloc` — synchronous spawn with PATH search via `posix_spawnp`. Inherits stdin/stdout/stderr from parent. Returns exit code 0..255 or `128 + signal` if killed by signal.
+- New `Effect.proc` enum variant at `src/effect_check.zig:12-20`, alphabetically inserted between `panic` and `rand`. Final effect set: `alloc, fs, io, net, panic, proc, rand, time` (8 effects). NO new lexer keyword token — the existing `bang` + `ident` syntax handles `!proc` automatically (Round 1 fix-up #2).
+- 2 new `RuntimeErrorKind` variants in `src/interpreter.zig`: `spawn_process_empty_argv` (argv Vec is empty) and `spawn_process_failed` (interior NUL in argv element OR `posix_spawnp` syscall failure OR `child.spawn()` Zig error). Default trap-text format `runtime error: <kind> at <span>` via existing default-format machinery.
+- Interior-NUL argv rejection: Squid strings are length-bearing byte slices, so an argv element containing `\0` would silently truncate when copied to NUL-terminated C string. Both interpreter (`src/interpreter.zig:878-884`) and C runtime (`runtime/squid_runtime.c:562-570`) scan each argv element for embedded NUL and trap `spawn_process_failed` if found.
+- `write_file` write-error checking: short `fwrite` return, `ferror(fp)` true, or `fclose(fp) != 0` all return `Result.err(FsError.io)`. Buffered write errors that surface only on close are caught.
+- C runtime helpers at `runtime/squid_runtime.c:483-612`:
+  - `squid_write_file`: `fopen("wb")` + `fwrite` + `fclose` with error checking on each step. Maps errno via existing `squid_fs_error_tag` switch.
+  - `squid_spawn_process`: allocates `char**` argv via the passed allocator, copies each Squid str element to NUL-terminated C string (rejecting interior NULs), calls `posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ)`, blocks on `waitpid(pid, &status, 0)` looping on `EINTR`, computes exit code via `WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1)`, frees all allocations.
+  - `squid_spawn_process_empty_argv` and `squid_spawn_process_failed`: noreturn trap helpers, default trap-text format.
+- Interpreter at `src/interpreter.zig:888-896` uses explicit `.Inherit` stdio behavior (NOT `Child.run` which would capture). Matches the C runtime's inherit-from-parent behavior.
+- New bench fixture `bench/fileroundtrip/`: writes a fixed corpus to `.zig-cache/bench/fileroundtrip.tmp`, reads it back, computes 32-bit FNV-1a hash via Phase 13 algorithm, prints. All 4 implementations (Squid + C + Rust + Zig) print byte-equal hash `4224778513`.
+- 0 new JSON-catalog diagnostic codes. Per-phase counts stay at 4/19/36/3/6/3 = **71** (unchanged from Phase 13).
+- Effect lists updated in `SQUID.md:17`, `docs/diagnostics.md:120`, `docs/contracts.md:70` to include `proc` in alphabetical position. `docs/stdlib.md` extended with Phase 14 section covering `write_file` truncate-and-overwrite semantics, `spawn_process` PATH-search + inherit-stdio + interior-NUL rejection, and the 2 new trap text formats.
+
+Round 3 fix-up (this phase): one inline fix applied before commit — added interpreter test "builtin: spawn_process interior NUL in argv element traps" at `tests/interpreter_test.zig:1673-1690`. Uses Zig's `"bad\x00arg"` byte-literal to construct a Squid string with embedded NUL; asserts `RuntimeErrorKind.spawn_process_failed`. Implementation already rejected interior NULs; the test pins the locked behavior. No impl change.
+
+Phase 14 deferrals → Phase 15+:
+- **`spawn_process_capture(a, argv) -> Result(ProcessResult, ProcessError) !proc !alloc`** with stdout/stderr capture. Locked NOT in v0; the self-hosted compiler driver inherits clang's stderr directly, which is sufficient. Defer until concrete demand surfaces.
+- **`fork`+`execvp` fallback for non-POSIX platforms.** v0 requires `posix_spawnp`. If a Windows or other platform port surfaces, add the fallback.
+- **Atomic write (`write-to-temp-then-rename`).** Crashed-process partial-write corruption is a real risk for compiler-driver use cases. Defer until concrete demand.
+- **Append mode for `write_file`.** Truncate-only in v0. Add as a separate `append_file` builtin if needed.
+- **`delete_file`, `rename_file`, `mkdir`, `read_dir`.** Out of scope. Add as additive Phase 14.5+ when self-hosted compiler driver demands.
+- **`env` manipulation.** Child inherits parent env unchanged. Add `env_get` / `env_set` if needed.
+- **LLVM-side interior-NUL fixture coverage.** The interpreter regression pins the behavior at the byte-string level. Codegen would need a fixture using the same `\x00` byte-literal trick at the Squid source level; defer until a parity gap is observed.
+
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~11500 LOC after Phase 14's 2 fs/process builtins + new effect + bench. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports ✓ → string ops ✓ → arithmetic/bit ops ✓ → fs/process builtins ✓ → backend FFI-or-C-source-emit. **Only Phase 15 remains.**
+
+Where Squid stands at end of Phase 14: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics. Has fn-level generics, opaque generic collections (Vec + HashMap), source-level imports + per-file visibility, byte-level string ops, full integer arithmetic + bit ops with checked overflow + named runtime traps, and now `read_file` / `write_file` / `spawn_process` + new `!proc` effect. Still missing: FFI to LLVM-C (or alternative backend), threads, closures, traits, references, and most of a real stdlib. **Self-hosting unblocked from a stdlib standpoint** — Phase 15's job is to give the Squid compiler the LLVM bindings (or C-source emit) it needs to actually emit code.
+
+### Phase 15 — recommended scope: backend choice (FFI to LLVM-C OR Squid→C source emit)
+
+The terminal phase of the gating sequence. The self-hosted Squid compiler must emit machine code somehow; the two candidate paths are:
+
+(A) **FFI to LLVM-C from Squid.** Squid grows a foreign-function-interface that lets the self-hosted compiler call `LLVMBuildAdd`, `LLVMVerifyModule`, etc. directly. Reuses the existing C runtime ABI machinery. Requires real FFI: extern fn declarations, opaque pointer types, possibly ABI annotations.
+
+(B) **Squid→C source emit.** Squid compiler emits C source code (similar to Nim, Vala, ATS). The user (or a wrapper script) then runs `clang` on the emitted C. Simpler runtime story (no FFI to LLVM); the Squid compiler emits text and `spawn_process(["clang", ...])` does the rest.
+
+Two design questions to settle in Round 1:
+
+1. **(A) FFI vs (B) C-source emit.** Lean: **(B) C-source emit** for v0 self-hosting. FFI is a much larger surface (extern decl syntax, opaque pointer types, possibly callback marshaling for LLVM intrinsic forms) and Phase 11 imports + Phase 13 arithmetic + Phase 14 spawn_process give us everything we need to: emit C source via `write_file`, then `spawn_process(["clang", "out.c", "-o", "out"])`. The terminal Squid compiler is a translator-to-C; binary executables come from clang. This is closer to Zig's bootstrapping model (Stage1 emitted C++) and avoids the FFI/extern phase entirely.
+2. **C-emit ABI.** What shape should the emitted C look like? Lean: emit a fixed-shape `int64_t squid_*(args) { ... }` per Squid fn, with a `SquidStr`/`SquidVecHeader`/etc. matching the existing `runtime/squid_runtime.c` structs. The runtime stays as-is. The emitted `.c` file looks like a bigger version of what `clang` would have produced from the LLVM IR.
+
+Other Phase 15 design questions:
+3. **Diagnostic surface.** Probably +0 codes — emit succeeds or fails at the syscall level (fixed by Phase 14 `write_file` + `spawn_process`).
+4. **Test corpus.** End-to-end: Squid program → C source → `clang` → run. Target ~5-10 fixtures covering core features (arithmetic, ops, strings, collections, control flow, contracts, imports).
+5. **CLI surface change.** New `squidc emit-c` subcommand alongside `compile`? Or extend `compile` to take a backend choice flag (`--backend=llvm | --backend=c`)? Lean: new `emit-c` subcommand for v0 to keep the LLVM path stable.
+
+Phase 15 is the LAST gating phase. After it lands, the path to self-hosting is unblocked; Squid itself can then write the Squid compiler.
+
+### Closed: Phase 14 design — reference
+
+(See `docs/duck-log.md` lines 13902-14306 for the full Round 1 design proposal + Codex Round 1 critique + Claude Round 1 fix-up + Codex Round 2 implementation summary + Codex Round 3 review + Claude Round 3 review + Claude Round 3 fix-up close. The canonical lock is the original Round 1 proposal plus the Round 1 fix-up decisions 1-10. Convergence pattern: 1 Crit + 7 Imp + 3 Nits → `fix-and-lock` at sub-round 1.)
+
+### Closed: Phase 13 design — reference (kickoff narrative for posterity)
 
 Phase 13 arithmetic + bit ops (9 new operators `*` / `/` / `%` / `&` / `|` / `^` / `<<` / `>>` / `~` with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants `divide_by_zero` / `division_overflow` / `shift_out_of_range` + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle) is now closed. Phase 13 landed via a clean 1-sub-round Round 1 design cycle (1 Critical + 5 Importants + 1 Nit → `fix-and-lock` after Codex's first critique; the Critical was the original 64-bit FNV-1a bench oracle being incompatible with checked-i64 arithmetic — replaced with a 32-bit FNV-1a oracle), Codex-led Round 2 implementation (~22 files; full operator pipeline through lexer/parser/AST/typecheck/interpreter/codegen/formatter/LSP + 3 trap helpers + bench fixture), and Round 3 dual independent reviews from Codex (0 Critical + 2 Importants: missing LLVM trap parity for `% 0` / `INT64_MIN % -1` / negative shift, stale `docs/codegen.md` for Phase 13) + Claude (0 Importants; concur with Codex), with both Importants resolved as inline Round 3 fix-up. Final test counts: **580/581 default** (+26 from baseline 554), **645/647 LLVM** (+33 from baseline 612). Both within the Round 1 fix-up's "estimate, not lock" framing (+25-30 default, +30-37 LLVM).
 
@@ -531,10 +595,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 13 close:
-- `git log --oneline` shows Phase 0–10 commits plus the Phase 11+12 close commit plus the Phase 13 close commit.
-- Working tree clean (after Phase 13 close commit).
-- `zig build` and `zig build test` are green (**580/581 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **645/647 passed, 2 skipped** (codegen tests fire including the 6 trap parity fixtures from Phase 13).
+After Phase 14 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, and Phase 14 close commits.
+- Working tree clean (after Phase 14 close commit).
+- `zig build` and `zig build test` are green (**593/594 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **661/663 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -609,7 +673,13 @@ After Phase 13 close:
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/fnv1a/fnv1a.{sq,c,rs,zig}` all print byte-equal `3340942853` (Phase 13 bench oracle).
 - `./zig-out/bin/squidc compile tests/cases/codegen/divide_by_zero_rem.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stderr to `squidc run` for all 6 Phase 13 trap parity fixtures.
 
-If any of those aren't true, fix that before starting Phase 14.
+- `./zig-out/bin/squidc run` on a fixture using `write_file(c_allocator(), "/tmp/squid_phase14_test.txt", "hello")` followed by `read_file(...)` returns the written contents (Phase 14: write_file + read_file round-trip).
+- `./zig-out/bin/squidc run` on a fixture calling `spawn_process(c_allocator(), argv)` with argv = empty Vec produces `runtime error: spawn_process_empty_argv at <span>` and exits 1 (Phase 14).
+- `./zig-out/bin/squidc run` on a fixture spawning `true` returns `0`; spawning `false` returns `1` (Phase 14: PATH-search via `posix_spawnp`, exit code propagates).
+- `./zig-out/bin/squidc run` on a fixture pushing `"bad\x00arg"` to argv produces `runtime error: spawn_process_failed at <span>` (Phase 14: interior-NUL rejection).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/fileroundtrip/fileroundtrip.{sq,c,rs,zig}` all print byte-equal `4224778513` (Phase 14 bench oracle).
+
+If any of those aren't true, fix that before starting Phase 15.
 
 ## Phase 2 errata (for posterity)
 

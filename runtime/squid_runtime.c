@@ -1,12 +1,15 @@
 #include <stdint.h>
 #include <errno.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 extern int64_t sq_main(void);
+extern char** environ;
 
 typedef struct {
     char* ptr;
@@ -137,6 +140,18 @@ void squid_division_overflow(uint32_t span_start, uint32_t span_end) {
 
 void squid_shift_out_of_range(uint32_t span_start, uint32_t span_end) {
     fprintf(stderr, "runtime error: shift_out_of_range at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
+void squid_spawn_process_empty_argv(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: spawn_process_empty_argv at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
+void squid_spawn_process_failed(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: spawn_process_failed at %u..%u\n", span_start, span_end);
     fflush(stderr);
     _exit(1);
 }
@@ -449,6 +464,152 @@ SquidStr squid_read_file(
     fclose(f);
     a->free(pathz);
     return (SquidStr){ buf, file_len };
+}
+
+void squid_write_file(
+    SquidAllocator* a,
+    const char* path,
+    int64_t pathlen,
+    const char* contents,
+    int64_t contents_len,
+    int32_t* out_fs_tag,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    *out_fs_tag = -1;
+    if (pathlen < 0 || pathlen == INT64_MAX || contents_len < 0) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    char* pathz = (char*)a->alloc(pathlen + 1);
+    if (pathz == NULL) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    if (pathlen > 0) {
+        memcpy(pathz, path, (size_t)pathlen);
+    }
+    pathz[pathlen] = '\0';
+
+    FILE* f = fopen(pathz, "wb");
+    if (f == NULL) {
+        int err = errno;
+        *out_fs_tag = squid_fs_error_tag(err);
+        a->free(pathz);
+        return;
+    }
+
+    size_t nwritten = 0;
+    if (contents_len > 0) {
+        nwritten = fwrite(contents, 1, (size_t)contents_len, f);
+    }
+    if (nwritten != (size_t)contents_len) {
+        fclose(f);
+        *out_fs_tag = 6;
+        a->free(pathz);
+        return;
+    }
+    if (ferror(f)) {
+        fclose(f);
+        *out_fs_tag = 6;
+        a->free(pathz);
+        return;
+    }
+    if (fclose(f) != 0) {
+        *out_fs_tag = 6;
+        a->free(pathz);
+        return;
+    }
+
+    a->free(pathz);
+    *out_fs_tag = -1;
+}
+
+static void squid_spawn_free_argv(SquidAllocator* a, char** argv, int64_t count) {
+    if (argv == NULL) {
+        return;
+    }
+    for (int64_t i = 0; i < count; i++) {
+        if (argv[i] != NULL) {
+            a->free(argv[i]);
+        }
+    }
+    a->free(argv);
+}
+
+int64_t squid_spawn_process(
+    SquidAllocator* a,
+    SquidVecHeader* argv_vec,
+    uint32_t span_start,
+    uint32_t span_end
+) {
+    if (argv_vec == NULL || argv_vec->len == 0) {
+        squid_spawn_process_empty_argv(span_start, span_end);
+    }
+    if (argv_vec->len < 0 || argv_vec->len > (INT64_MAX / (int64_t)sizeof(char*)) - 1) {
+        squid_alloc_failed(span_start, span_end);
+    }
+
+    int64_t argc = argv_vec->len;
+    char** argv = (char**)a->alloc((argc + 1) * (int64_t)sizeof(char*));
+    if (argv == NULL) {
+        squid_alloc_failed(span_start, span_end);
+    }
+    for (int64_t i = 0; i <= argc; i++) {
+        argv[i] = NULL;
+    }
+
+    SquidStr* elems = (SquidStr*)argv_vec->data;
+    int64_t allocated = 0;
+    for (int64_t i = 0; i < argc; i++) {
+        SquidStr s = elems[i];
+        if (s.len < 0 || (s.len > 0 && s.ptr == NULL) || s.len == INT64_MAX) {
+            squid_spawn_free_argv(a, argv, allocated);
+            squid_spawn_process_failed(span_start, span_end);
+        }
+        if (s.len > 0 && memchr(s.ptr, '\0', (size_t)s.len) != NULL) {
+            squid_spawn_free_argv(a, argv, allocated);
+            squid_spawn_process_failed(span_start, span_end);
+        }
+
+        char* copy = (char*)a->alloc(s.len + 1);
+        if (copy == NULL) {
+            squid_spawn_free_argv(a, argv, allocated);
+            squid_alloc_failed(span_start, span_end);
+        }
+        if (s.len > 0) {
+            memcpy(copy, s.ptr, (size_t)s.len);
+        }
+        copy[s.len] = '\0';
+        argv[i] = copy;
+        allocated += 1;
+    }
+    argv[argc] = NULL;
+
+    pid_t pid;
+    int spawn_rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
+    if (spawn_rc != 0) {
+        squid_spawn_free_argv(a, argv, allocated);
+        squid_spawn_process_failed(span_start, span_end);
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited < 0) {
+        squid_spawn_free_argv(a, argv, allocated);
+        squid_spawn_process_failed(span_start, span_end);
+    }
+
+    int64_t exit_code = -1;
+    if (WIFEXITED(status)) {
+        exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        exit_code = 128 + WTERMSIG(status);
+    }
+
+    squid_spawn_free_argv(a, argv, allocated);
+    return exit_code;
 }
 
 SquidVecHeader* squid_vec_new(SquidAllocator* a, int64_t elem_size, uint32_t span_start, uint32_t span_end) {

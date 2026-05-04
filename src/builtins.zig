@@ -72,6 +72,12 @@ const result_i64_numerror_ref: BuiltinTypeRef = .{
         .args = &.{ .i64_, numerror_ref },
     },
 };
+const result_unit_fserror_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Result",
+        .args = &.{ .unit_, .{ .stdlib_enum = .{ .name = "FsError", .args = &.{} } } },
+    },
+};
 
 pub const all = [_]Builtin{
     .{ .name = "c_allocator", .type_params = &.{}, .params = &.{}, .return_type = .allocator_, .effects = .empty },
@@ -112,6 +118,8 @@ pub const all = [_]Builtin{
     .{ .name = "str_split", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = vec_str_ref, .effects = effect_check.EffectSet.initOne(.alloc) },
     .{ .name = "str_starts_with", .type_params = &.{}, .params = &.{ .str_, .str_ }, .return_type = .bool_, .effects = .empty },
     .{ .name = "str_to_int", .type_params = &.{}, .params = &.{.str_}, .return_type = result_i64_numerror_ref, .effects = .empty },
+    .{ .name = "spawn_process", .type_params = &.{}, .params = &.{ .allocator_, vec_str_ref }, .return_type = .i64_, .effects = effect_check.EffectSet.initMany(&.{ .proc, .alloc }) },
+    .{ .name = "write_file", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = result_unit_fserror_ref, .effects = effect_check.EffectSet.initMany(&.{ .fs, .alloc }) },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

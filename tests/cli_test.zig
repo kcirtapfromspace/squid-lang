@@ -1544,6 +1544,62 @@ test "squidc run: read_file missing returns Result.err without stderr" {
     try testing.expectEqualStrings("", outcome.stderr);
 }
 
+test "squidc run: spawn_process exit code is observable" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !proc !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let argv: Vec(str) = vec_new(a)
+        \\    vec_push(argv, "false")
+        \\    let code = spawn_process(a, argv)
+        \\    vec_free(argv)
+        \\    return code
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings("1\n", outcome.stdout);
+    try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc run: spawn_process empty argv prints default trap text" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() !proc !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let argv: Vec(str) = vec_new(a)
+        \\    return spawn_process(a, argv)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"run"}, path);
+    defer outcome.deinit(allocator);
+
+    const call = "spawn_process(a, argv)";
+    const start = std.mem.indexOf(u8, source, call) orelse return error.MissingCallSlice;
+    const expected = try std.fmt.allocPrint(allocator, "runtime error: spawn_process_empty_argv at {d}..{d}\n", .{ start, start + call.len });
+    defer allocator.free(expected);
+
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    try testing.expectEqualStrings(expected, outcome.stderr);
+}
+
 test "squidc run: str_at OOB prints byte-locked runtime message" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

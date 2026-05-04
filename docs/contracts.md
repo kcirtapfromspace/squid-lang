@@ -67,7 +67,7 @@ The typechecker enforces three rules on every contract clause:
    (predicate type `i64`) emits `TYP_CONTRACT_NOT_BOOL` with the actual
    inferred type in the diagnostic's `actual` field.
 2. **Predicate must be pure.** A clause whose expression invokes any
-   effect (`!io`, `!net`, `!fs`, `!alloc`, `!panic`, `!rand`, `!time`)
+   effect (`!alloc`, `!fs`, `!io`, `!net`, `!panic`, `!proc`, `!rand`, `!time`)
    emits `TYP_CONTRACT_HAS_EFFECTS` with the effect set in alphabetical
    order in the diagnostic's `effects` field.
 3. **`result` is bound only in `ensures` clauses.** The `result`

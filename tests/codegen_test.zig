@@ -335,6 +335,23 @@ test "codegen: read_file on a directory (EISDIR) parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/read_file_isdir.sq");
 }
 
+test "codegen: write_file success parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/write_file_success.sq", "42\n");
+}
+
+test "codegen: write_file missing-parent parity" {
+    try std.Io.Dir.cwd().deleteTree(testing.io, ".zig-cache/squid-codegen-missing-parent-phase14");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/write_file_missing_parent.sq", "42\n");
+}
+
+test "codegen: spawn_process exit-code parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/spawn_process_exit.sq", "42\n");
+}
+
+test "codegen: spawn_process empty-argv trap parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/spawn_process_empty.sq");
+}
+
 test "codegen: result_basic.sq parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/result_basic.sq", "33\n");
 }

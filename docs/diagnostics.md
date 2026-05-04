@@ -117,7 +117,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 
 | `code` | `kind` | `fields` |
 |---|---|---|
-| `EFF_MISSING_EFFECT` | `missing_effect` | `effect` (one of `alloc, fs, io, net, panic, rand, time`) |
+| `EFF_MISSING_EFFECT` | `missing_effect` | `effect` (one of `alloc, fs, io, net, panic, proc, rand, time`) |
 | `EFF_UNKNOWN_EFFECT` | `unknown_effect` | `effect` (the unknown effect-name slice) |
 | `EFF_DUPLICATE_EFFECT` | `duplicate_effect` | `effect` |
 

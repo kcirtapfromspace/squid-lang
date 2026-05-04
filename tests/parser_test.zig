@@ -413,6 +413,23 @@ test "fn decl captures effects" {
     try testing.expectEqualStrings("io", decl.effects[1].name);
 }
 
+test "fn decl captures proc effects without lexer keyword" {
+    const src =
+        \\fn run(argv: Vec(str)) !proc !alloc -> i64 {
+        \\    return spawn_process(c_allocator(), argv)
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 2), decl.effects.len);
+    try testing.expectEqualStrings("proc", decl.effects[0].name);
+    try testing.expectEqualStrings("alloc", decl.effects[1].name);
+}
+
 test "if else supports else on a new line after closing brace" {
     const src =
         \\fn main(a: bool) -> i64 {

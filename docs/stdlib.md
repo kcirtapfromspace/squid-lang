@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 12 source of truth for compiler-known stdlib
+This document is the Phase 14 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -25,6 +25,8 @@ merge, the root synthetic declarations are visible from every file.
 | `str_starts_with(s: str, prefix: str) -> bool` | none | byte prefix predicate; empty prefix is true |
 | `str_to_int(s: str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
 | `read_file(a: allocator, path: str) -> Result(str, FsError)` | `!fs !alloc` | reads entire file into allocator-owned bytes on `Result.ok`; filesystem errors return `Result.err(FsError.*)` |
+| `write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError)` | `!fs !alloc` | truncates or creates `path`, writes `contents`, and returns filesystem errors as `Result.err(FsError.*)` |
+| `spawn_process(a: allocator, argv: Vec(str)) -> i64` | `!proc !alloc` | synchronously spawns `argv[0]` with inherited stdio and returns the shell-style exit code |
 | `print(s: str) -> unit` | `!io` | writes bytes and newline |
 | `now() -> i64` | `!time` | monotonic nanoseconds |
 | `get(url: str) -> str` | `!net` | still unsupported at runtime/codegen as of Phase 8 |
@@ -98,12 +100,45 @@ runtime error: str_at oob: index <i> len <n>
 runtime error: str_slice oob: start <s> end <e> len <n>
 runtime error: alloc_failed
 runtime error: str_split_empty_sep at <start>..<end>
+runtime error: spawn_process_empty_argv at <start>..<end>
+runtime error: spawn_process_failed at <start>..<end>
 ```
 
 All messages include a trailing newline and exit with status `1` in compiled
 code. `read_file` no longer traps on filesystem errors; it returns
 `Result.err(FsError.<variant>)`. Allocator OOM during `read_file` still traps as
 `alloc_failed`, matching the other allocator-returning builtins.
+
+## Phase 14 File And Process Ops
+
+`write_file(a, path, contents)` opens `path`, truncates any existing file, writes
+`contents`, and closes the file before returning. It does not append and does
+not do an atomic temp-file-and-rename write in v0. Missing parent directories
+return `Result.err(FsError.not_found)`. Short writes, stream errors, and close
+failures return `Result.err(FsError.io)`.
+
+`spawn_process(a, argv)` expects a `Vec(str)` whose first element is the program
+name and whose remaining elements are arguments. `argv[0]` is resolved with
+PATH search when it is not a path. The child inherits stdin, stdout, and stderr;
+there is no output capture, cwd override, environment override, pipeline, or
+background mode in v0. The call blocks until the child exits and returns `0..255`
+for normal exits, or `128 + signal` if the child dies by signal.
+
+`spawn_process` borrows from the caller's Vec. It does not take ownership of the
+Vec handle or the element strings; callers still free the Vec and any owned
+strings by their normal lifetime rules. The implementation uses `a` only to
+materialize the temporary C argv array and NUL-terminated copies needed by the
+runtime boundary.
+
+An empty argv Vec traps:
+
+```text
+runtime error: spawn_process_empty_argv at <start>..<end>
+```
+
+Squid strings are length-bearing byte slices, so argv elements containing an
+interior NUL byte are rejected and trap as `spawn_process_failed`; silent C-string
+truncation is not allowed.
 
 ## Phase 12 String Ops
 

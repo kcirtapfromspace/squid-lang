@@ -1,0 +1,21 @@
+fn write_ok(r: Result(unit, FsError)) -> bool {
+    return match r {
+        Result.ok(_) => true,
+        Result.err(_) => false,
+    }
+}
+
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let path = ".zig-cache/squid-codegen-write-file.txt"
+    if write_ok(write_file(a, path, "phase14\n")) == false { return 1 }
+    let r = read_file(a, path)
+    return match r {
+        Result.ok(s) => {
+            defer str_free(a, s)
+            if s != "phase14\n" { return 2 }
+            42
+        },
+        Result.err(_) => 3,
+    }
+}

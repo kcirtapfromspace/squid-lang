@@ -13974,4 +13974,362 @@ Local verification:
 
 **Phase 13 ready for commit.**
 
+## Phase 14 Round 1 — Design proposal (Claude)
+
+Phase 13 closed the integer arithmetic + bit-op surface. The next gating item is **filesystem and process builtins** — the seventh of eight phases on the path to a self-hosted Squid compiler. The self-hosted compiler driver needs to write `.ll` output (`write_file`) and shell out to `clang` to produce an executable (`spawn_process`). Phase 14 ships the minimum viable set.
+
+The constraint-driven shape: today `read_file` (Phase 8) returns `Result(str, FsError) !fs !alloc` via the C runtime out-tag pattern. `write_file` is the symmetric op — same FsError enum, same out-tag pattern, returning `Result(unit, FsError)`. `spawn_process` is genuinely new — needs an argv list, an exit-code return, and a new `!proc` effect to mark the side-effect.
+
+**Proposed Phase 14 scope**: 2 new builtins (`write_file`, `spawn_process`) + 1 new effect (`!proc`) + 1 new C runtime helper (`squid_write_file`) + 1 new C runtime helper (`squid_spawn_process`) + 1 new bench fixture (`bench/fileroundtrip`) extending docs (`docs/stdlib.md`, `docs/codegen.md`). 0 new synthetic stdlib enums (reuses existing `FsError`). 0 new diagnostic codes (existing `EFF_MISSING_EFFECT` covers `!proc` propagation; existing `TYP_RETURN_TYPE_MISMATCH` etc. cover misuse).
+
+NO `spawn_process_capture` (deferred to additive Phase 14.5+ when self-hosted compiler driver demands stdout/stderr capture for diagnostic forwarding), NO `delete_file` / `rename_file` / `mkdir` / `read_dir` (deferred until concrete demand surfaces), NO async / non-blocking I/O (Squid has no concurrency in v0), NO process pipelines, NO env-var manipulation, NO signal handling, NO file-handle objects (every op is open-do-close synchronous).
+
+### Why fs + process is the right Phase 14 scope (vs. alternatives)
+
+The remaining gating items in `SQUID.md:55-70`, scored against "what is the smallest scope that materially advances self-hosting":
+
+- **Backend choice (Phase 15; terminal — don't reorder).** Phase 15 is the last. Don't move it earlier.
+- **Phase 14 candidates beyond fs/process.** None — Phase 14 is the well-defined gating step before Phase 15.
+
+Phase 14 is the right next phase. Without `write_file` the self-hosted compiler can't emit `.ll`; without `spawn_process` it can't link via `clang`.
+
+### Five design questions (locked unless Codex pushes back)
+
+#### Q1: `write_file` signature
+
+**Locked: `write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError) !fs !alloc`** — symmetric to Phase 8's `read_file`.
+
+- Reuses existing `FsError` enum unchanged. Same 16 variants (Phase 8 lock).
+- Out-tag pattern: codegen allocates `i32 out_fs_tag`, calls `squid_write_file(a, path_ptr, path_len, contents_ptr, contents_len, &out_fs_tag, span_start, span_end)`, branches on `out_fs_tag >= 0` (err) vs ok, wraps in `Result.ok(unit)` or `Result.err(FsError.<variant>)`. Mirrors `lowerReadFile` shape exactly at `src/codegen_llvm.zig:1104-1153`.
+- `!fs !alloc` effect set: `!fs` for the syscall, `!alloc` because path needs to be null-terminated (heap-allocated `pathz` buffer like `squid_read_file`). NOT `!io` — that's reserved for stdout/stderr per existing convention.
+- Open-write-close synchronous: `fopen(path, "wb")` + `fwrite(contents, 1, len, fp)` + `fclose(fp)`. Errno-tag mapping reuses Phase 8's `squid_fs_error_tag` switch unchanged. Empty `contents` writes a 0-byte file successfully. Path that doesn't exist creates the file (default `fopen("wb")` semantics); path with missing parent directory returns `FsError.not_found`.
+- File-overwrite is locked: existing files are truncated and overwritten. NO append mode in v0. NO atomic write (write-to-temp-then-rename). Defer both to additive future ops.
+
+#### Q2: `spawn_process` shape
+
+**Locked: minimal `spawn_process(argv: Vec(str)) -> i64 !proc`** returning the child's exit code.
+
+- argv is a `Vec(str)` containing the program path at index 0 followed by arguments. Empty Vec → trap (locked as `RuntimeErrorKind.spawn_process_empty_argv`, default trap text). Single-element Vec → execute the program with no args.
+- Returns exit code as `i64` (matches `i64`-only stance; positive integer 0..255 typical, but an `int` from `waitpid` can carry signal info — collapse to exit code 128+sig per shell convention).
+- Process inherits stdout / stderr / stdin from parent. NO output capture in v0. NO env-var override (child inherits parent env). NO cwd change (child runs in parent's cwd).
+- Synchronous: spawn forks/execs the child, parent calls `waitpid` blocking until exit, returns exit code. No background processes.
+- C runtime helper signature: `int64_t squid_spawn_process(SquidVecHeader* argv_vec, uint32_t span_start, uint32_t span_end)`. The Vec contains slice descriptors (Phase 12 layout); helper builds `char**` argv array on stack via `alloca`-or-malloc, calls `posix_spawn` (preferred) or `fork`+`execvp`, then `waitpid`. Trap on syscall failure (e.g., spawn fails outright) via `RuntimeErrorKind.spawn_process_failed`.
+
+**Why minimal-not-capture**: option (b) per `RESUME.md:114`. Exit code is sufficient for the self-hosted compiler driver's "shell out to clang and check it succeeded" pattern. Stdout/stderr capture is needed only when the driver wants to forward clang's diagnostic output to the user — which is a Phase 14.5+ enhancement, not v0 self-hosting blocker.
+
+**Why two new traps**: `spawn_process_empty_argv` for the type-system-uncatchable case of `let v = vec_new(a); spawn_process(v)`. `spawn_process_failed` for syscall failure (process couldn't be spawned at all — distinct from "spawned and child returned non-zero"). Both use default trap-text format `runtime error: <kind> at <span>`.
+
+#### Q3: New `!proc` effect
+
+**Locked: yes, add `!proc` to the effect set.** Joins existing `!io`, `!net`, `!fs`, `!alloc`, `!panic`, `!rand`, `!time` (8th effect). The reasoning matches all prior effects: a fn that spawns a process has visible-at-call-site side effects that should propagate through callers.
+
+- Lexer: new keyword `!proc` (parsed as `bang_proc` token, parallel to `bang_fs` etc.).
+- Effect-check: `spawn_process` declares `!proc`; callers must propagate or the typechecker emits existing `EFF_MISSING_EFFECT`.
+- Effect set order stays alphabetical: `alloc, fs, io, net, panic, proc, rand, time`. This shifts `rand` and `time` ordinals by one — internal-only, no user-visible JSON change since effects render by name.
+
+**Why a new effect and not bundling under `!fs` or `!io`**: process spawning is conceptually separate from filesystem I/O and stdout/stderr writing. Self-hosted compilers often want to spawn without doing filesystem work (e.g., `clang` already takes file paths as arguments). Distinct effect avoids over-broadening fns that only spawn.
+
+#### Q4: Diagnostic surface
+
+**Locked: +0 new JSON-catalog diagnostic codes.** Per-phase counts stay at 4/19/36/3/6/3 = 71 (unchanged from Phase 13).
+
+The new ops fail in three ways:
+1. **Wrong argument types at call site** → existing `TYP_ARG_TYPE_MISMATCH` covers.
+2. **Missing `!proc` effect propagation** → existing `EFF_MISSING_EFFECT` covers.
+3. **Runtime traps** (empty argv, syscall failure) → `RuntimeErrorKind` variants, NOT static diagnostic codes.
+
+**+2 `RuntimeErrorKind` variants**: `spawn_process_empty_argv`, `spawn_process_failed`. Both use default trap-text format. Total RuntimeErrorKind variants after Phase 14: ~25.
+
+#### Q5: Bench corpus extension
+
+**Locked: +1 bench fixture `bench/fileroundtrip`** — write a fixed corpus to a temp file, read it back, hash it via the Phase 13 `bench/fnv1a` algorithm, print the hash. Exercises both `write_file` and `read_file` round-trip plus existing string ops + arithmetic. All 4 implementations (Squid + C + Rust + Zig) print byte-equal hash.
+
+NO bench fixture for `spawn_process` — spawning a process inside a benchmark hits portability issues (which binary to spawn?) and timing variance. Defer.
+
+### AST + parser changes — minimal
+
+- New keyword `!proc` reserved in lexer + token. New `bang_proc` TokenKind.
+- New `Effect` enum variant `proc` in `src/effect_check.zig`. Alphabetical order: `alloc, fs, io, net, panic, proc, rand, time`.
+- No new statement forms, expression forms, or AST shapes.
+
+### Builtin table changes (`src/builtins.zig`)
+
+2 new entries appended at indices [26..27] (locked append-only after Phase 12's [21..25]):
+
+| [26] | `spawn_process` | `(Vec(str)) -> i64` | `!proc` |
+| [27] | `write_file` | `(allocator, str, str) -> Result(unit, FsError)` | `!fs !alloc` |
+
+New top-level `BuiltinTypeRef` constants:
+```zig
+const result_unit_fserror_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Result",
+        .args = &.{ .unit_, .{ .stdlib_enum = .{ .name = "FsError", .args = &.{} } } },
+    },
+};
+```
+`vec_str_ref` (already exists from Phase 12).
+
+Existing 26 entries [0..25] unchanged.
+
+### Synthetic stdlib decl additions
+
+NONE. `Result` and `FsError` already exist. No new synthetic enum.
+
+### Type-check + effect-check changes
+
+- Effect-check: `spawn_process` declares `!proc`; callers must declare `!proc` or get `EFF_MISSING_EFFECT`. New effect added to `Effect` enum and to JSON serialization.
+- Type-check: standard signature lifting via existing `BuiltinTypeRef` machinery. No new arms.
+
+### Interpreter changes (`src/interpreter.zig`)
+
+2 new `evalBuiltin` arms:
+- `write_file`: validate arg types, allocate null-terminated path buffer, call `std.fs.cwd().writeFile`, map errors to `FsError` variants via existing `fsErrorTag` switch, return `Result.ok(unit)` or `Result.err(FsError.<variant>)`.
+- `spawn_process`: validate Vec(str) argv, trap on empty argv (new `RuntimeErrorKind.spawn_process_empty_argv`), build `[]const []const u8` argv from Vec elements, call `std.process.Child.run` (Zig stdlib) or equivalent, return exit code as i64. Trap on spawn failure (new `RuntimeErrorKind.spawn_process_failed`).
+
+2 new `RuntimeErrorKind` variants: `spawn_process_empty_argv`, `spawn_process_failed`.
+
+### Codegen changes (`src/codegen_llvm.zig`)
+
+2 new `lowerBuiltin` arms:
+- `write_file`: declare `squid_write_file` runtime fn type `(ptr, ptr, i64, ptr, i64, ptr, i32, i32) -> void` with out-tag pattern; emit call; branch on out_tag; wrap in `Result.ok(unit)` or `Result.err(FsError.<variant>)`. Mirrors `lowerReadFile` exactly.
+- `spawn_process`: declare `squid_spawn_process` runtime fn type `(ptr, i32, i32) -> i64`; emit call passing the Vec handle. Result is i64.
+
+2 new C runtime trap helpers: `squid_spawn_process_empty_argv`, `squid_spawn_process_failed`. Standard `(uint32_t span_start, uint32_t span_end)` shape, noreturn.
+
+### C runtime additions (`runtime/squid_runtime.c`)
+
+3 new helpers + 2 new traps:
+
+```c
+void squid_write_file(SquidAllocator* a, const char* path_ptr, int64_t path_len,
+                      const char* contents_ptr, int64_t contents_len,
+                      int32_t* out_fs_tag, uint32_t span_start, uint32_t span_end);
+
+int64_t squid_spawn_process(SquidVecHeader* argv_vec,
+                            uint32_t span_start, uint32_t span_end);
+
+void squid_spawn_process_empty_argv(uint32_t span_start, uint32_t span_end);  /* noreturn */
+void squid_spawn_process_failed(uint32_t span_start, uint32_t span_end);  /* noreturn */
+```
+
+`squid_write_file`: opens path with `fopen("wb")`, writes contents via `fwrite`, closes via `fclose`. Maps errors to FsError tag via `squid_fs_error_tag`. Mirrors `squid_read_file` pattern.
+
+`squid_spawn_process`: checks `argv_vec->len > 0` (else trap empty_argv), allocates `char** argv` array via `malloc`, copies SquidStr descriptors as null-terminated C strings, calls `posix_spawnp` or `fork`+`execvp`+`waitpid`. Returns exit code (or `128+sig` if killed by signal). Traps on spawn failure.
+
+### CLI / LSP / Formatter changes — none
+
+Effect lexer/parser already extensible; new keyword adds no special handling. Builtins resolved through existing lookup. No format changes.
+
+### Test corpus expansion
+
+Coverage bullets (counts are estimates per Phase 13 fix-up #5 framing):
+
+- **+1 lexer**: `!proc` keyword tokenization.
+- **+~3 parser**: `!proc` in fn-decl effect set; multi-effect with `!proc` (e.g., `!fs !proc !alloc`).
+- **+~5 interpreter**: `write_file` happy path; `write_file` error case (e.g., write to read-only path); `spawn_process` happy path with `/bin/true` returning 0; `spawn_process` non-zero exit with `/bin/false`; `spawn_process` empty argv trap.
+- **+~5 codegen** (LLVM-gated): per-builtin parity fixtures.
+- **+~2 effect_check**: `spawn_process` declares `!proc`; missing-`!proc` rejection.
+- **+~2 cli**: `spawn_process` exit code observable; trap text format pin for empty argv.
+
+Estimated default delta: +18 tests; LLVM delta: +23. Estimate, not lock.
+
+### Diagnostic surface (unchanged)
+
++0 new JSON-catalog codes. Per-phase counts stay 4/19/36/3/6/3 = **71**.
+
++2 `RuntimeErrorKind` variants: `spawn_process_empty_argv`, `spawn_process_failed`. Default trap-text format.
+
+### Docs updates
+
+- `docs/stdlib.md`: append Phase 14 section documenting `write_file` + `spawn_process`, the new `!proc` effect, the 2 new traps, and a usage example showing the self-hosted-compiler-driver pattern (`squid_write_file(out.ll) → spawn_process(["clang", "out.ll", "-o", "out"]) → check exit code`).
+- `docs/codegen.md`: add Phase 14 paragraph documenting the 2 new C runtime helpers and the out-tag pattern reuse for `write_file`.
+- `docs/diagnostics.md`: unchanged.
+- New `docs/effects.md` section (or extend existing): list `!proc` as the 8th effect with rationale.
+
+### Asks for Codex Round 1 critique
+
+1. **Q2 spawn_process shape minimal vs capture.** I locked option (b) — exit code only. Does the self-hosted compiler driver actually need stderr capture from clang to forward diagnostics? Or is "clang failed, exit 1" sufficient? Push back if (c) two-op shape is the better v0 call.
+2. **Q1 write_file no-append no-atomic.** Locked truncate-and-overwrite. Some workflows want atomic write (write-to-temp-rename) to avoid partial-write corruption on crash. Is that a v0 self-hosting requirement?
+3. **Q3 new `!proc` effect.** Confirm or push back. Alternative: bundle under `!fs` (since spawning often involves file paths) or `!io`. My read: distinct effect is cleaner.
+4. **`spawn_process` argv as `Vec(str)` vs varargs.** Squid has no varargs; Vec is the natural shape. Confirm.
+5. **Process exit code sign convention.** I locked `i64` returning the raw exit code (0..255) or `128+sig` if killed. Or should it be `Result(i64, ProcessError)` with explicit kill-by-signal variant? My read: i64 with shell convention is simpler and matches `system(3)` semantics; ProcessError is a Phase 14.5+ enhancement.
+6. **`spawn_process` PATH search vs absolute path only.** I locked `posix_spawnp` / `execvp` (PATH search). Alternative: require absolute paths (less surprise, more explicit). Confirm PATH search is the right call for a self-hosted-compiler-driver use case (which wants to find `clang` in `/usr/local/bin` etc.).
+7. **Test count framing**: target ~+18 default, ~+23 LLVM, but framed as estimate per Phase 13's lock #5. Lock or push back.
+8. **Bench fixture choice**: `bench/fileroundtrip` exercises both write_file and read_file + Phase 12 strings + Phase 13 arithmetic. Sufficient? Or skip the bench entirely (Phase 14's surface is small enough)?
+9. **Audit**: check `runtime/squid_runtime.c` for any C-runtime conventions Phase 14 should follow that I'm missing (e.g., signal handling for the spawned child, or fd inheritance flags).
+
+### Codex (Round 1 critique)
+
+**Critical**
+
+- C1: `spawn_process(argv) -> i64 !proc` hides unavoidable argv-materialization allocation. SQUID.md core rule says "no hidden allocations"; existing allocating builtins take an allocator and declare `!alloc`. The runtime must allocate/copy argv into NUL-terminated C strings. Fix: change signature to `spawn_process(a: allocator, argv: Vec(str)) -> i64 !proc !alloc`. Pins: `SQUID.md:11`, `SQUID.md:18`, `docs/stdlib.md:18,24,27`, `runtime/squid_runtime.c:11,22`.
+
+**Important**
+
+- I1: Do NOT add `bang_proc` lexer keyword. Current syntax is generic `bang` + `ident`; parser resolves effect names later. Add only `Effect.proc` enum variant. Pins: `src/token.zig:19`, `src/lexer.zig:24,208`, `src/parser.zig:394`, `tests/lexer_test.zig:115`.
+- I2: PATH-search wording inconsistent. Use `posix_spawnp` (not `posix_spawn`). Lock waitpid handling: loop on `EINTR`, use `WIFEXITED`/`WEXITSTATUS`, `WIFSIGNALED` → `128+sig`.
+- I3: `fork`+`execvp` fallback needs error pipe with close-on-exec to propagate exec failures back to parent (otherwise "command not found" becomes child exit 127, violating "spawn failure traps" rule). Prefer `posix_spawnp` to avoid this entirely.
+- I4: Reject argv elements with interior NUL via existing `spawn_process_failed` trap. Squid strings are length-bearing byte slices — silent truncation at first NUL would be a real bug.
+- I5: `write_file` must check short `fwrite` and `fclose` failure. Buffered write errors can surface only on close. Return `Result.err(FsError.<variant>)` on short write, `ferror`, or `fclose != 0`.
+- I6: Docs need effect-list updates for `proc`. `docs/diagnostics.md:120`, `SQUID.md:17`, `docs/contracts.md:70` list effects; all need `proc` added. Diagnostic code count stays unchanged.
+- I7: Interpreter `spawn_process` arm must use explicit inherit-stdio spawn settings, NOT `std.process.Child.run` (which captures stdout/stderr). Use `Child.spawn` with `.Inherit` for stdin/stdout/stderr.
+
+**Nit**
+
+- N1: C-runtime count says "3 helpers + 2 traps" but proposal lists 2 helpers + 2 traps. Fix wording.
+- N2: Test "write to read-only path" is flaky. Prefer "missing parent dir → `not_found`" — deterministic.
+- N3: Bench temp output should live under `.zig-cache/bench/fileroundtrip.tmp`, not source tree.
+
+**Green Checks**
+
+- Q2 minimal-no-capture confirmed (inherited stderr is enough for clang diagnostics).
+- Q1 truncate-overwrite confirmed; just fix write-error handling.
+- Q3 distinct `!proc` effect confirmed; alphabetical insert after `panic`.
+- argv as Vec(str) confirmed (no varargs in v0).
+- Exit code as i64 with `128+sig` confirmed (no `ProcessError` yet).
+- PATH search via `posix_spawnp` confirmed.
+- Test count framing as estimate confirmed.
+- `bench/fileroundtrip` confirmed (with cache-path caveat).
+
+**Verdict: fix-and-lock**
+
+## Phase 14 Round 1 fix-up — locking design (Claude)
+
+Conceding all 11 catches: 1 Critical + 7 Importants + 3 Nits. Spot-checked C1 against `SQUID.md:11,18` and `docs/stdlib.md:24` — every existing alloc-touching builtin (`int_to_str`, `str_concat`, `str_slice`, `str_split`, `read_file`, `vec_new`, `hashmap_new`) takes an allocator and declares `!alloc`. `spawn_process` cannot violate this. The corrected lock supersedes the original Round 1 lock on the deltas below.
+
+### Locked decisions (final, supersedes original Round 1 lock on the deltas below)
+
+1. **`spawn_process` signature corrected** (Critical C1). Locked: `spawn_process(a: allocator, argv: Vec(str)) -> i64 !proc !alloc`. Argv is materialized as a heap-allocated `char**` array of NUL-terminated copies via the passed allocator. Free happens before `posix_spawnp` returns.
+
+2. **No `bang_proc` keyword** (Important I1). Current effect syntax is generic `bang` + `ident`; the parser resolves the ident to the effect at typecheck time. Phase 14 only adds `Effect.proc` to the enum at `src/effect_check.zig`. Lexer / token / tests count: 0 lexer surface change. Lexer test bullet adjusted to "no lexer surface change".
+
+3. **`posix_spawnp` primary, fork+execvp fallback documented as future work** (Important I2 + I3). Locked: use `posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ)` for spawn. Wait via `waitpid(pid, &status, 0)` looping on `EINTR`. Exit code via `WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1)`. If `posix_spawnp` returns nonzero, trap via `squid_spawn_process_failed` with the errno reflected in the trap text — no fork+execvp fallback in v0 (defer until a platform without `posix_spawnp` shows up).
+
+4. **Interior-NUL rejection** (Important I4). Before constructing the `char**` argv, scan each `argv` element for `\0`. If found, trap via existing `squid_spawn_process_failed` (no new RuntimeErrorKind variant — interior-NUL is a programmer-error spawn failure). Document this in `docs/stdlib.md` as a v0 lock.
+
+5. **`write_file` write-error checking** (Important I5). After `fwrite(buf, 1, len, fp)`:
+   - If return value `< len` → close fp, return `Result.err(FsError.io)` (or other appropriate variant; check `ferror`).
+   - If `ferror(fp)` is set → close fp, return `Result.err(FsError.io)`.
+   - On `fclose(fp) != 0` → return `Result.err(FsError.io)` (errors flushed on close are surfaced now).
+   `fopen` failures map via existing `squid_fs_error_tag` errno switch.
+
+6. **Interpreter explicit-inherit stdio** (Important I7). Use `std.process.Child.init(argv, allocator)` then set `child.stdin_behavior = .Inherit; child.stdout_behavior = .Inherit; child.stderr_behavior = .Inherit;` and call `child.spawn()` + `child.wait()`. NOT `Child.run` (which captures). Document the inherit-by-default rule in `docs/stdlib.md`.
+
+7. **Effect list updates in all docs** (Important I6). `SQUID.md:17`, `docs/diagnostics.md:120`, `docs/contracts.md:70` list the v0 effects; each needs `proc` appended in alphabetical position. Diagnostic code count stays unchanged at 71.
+
+8. **C-runtime helper count** (Nit N1). Wording fix: 2 new C helpers (`squid_write_file`, `squid_spawn_process`) + 2 new trap helpers (`squid_spawn_process_empty_argv`, `squid_spawn_process_failed`). NOT "3 helpers + 2 traps".
+
+9. **Missing-parent-dir test for write_file** (Nit N2). Replace flaky "write to read-only path" interpreter test with: write to `tests/cases/codegen/missing_parent/output.txt` where the parent dir doesn't exist → `Result.err(FsError.not_found)`. Deterministic across platforms.
+
+10. **Bench temp file location** (Nit N3). Lock `.zig-cache/bench/fileroundtrip.tmp` (or platform-equivalent under the bench harness's working dir). NOT under the source tree. Update `bench/run.zig` if needed.
+
+### Test plan recap (corrected)
+
+- **+0 lexer** (per I1 — no new keyword token).
+- **+~3 parser** (per Round 1 — `proc` ident resolution, multi-effect with `!proc`, etc.).
+- **+~5 interpreter** (write_file happy + missing-parent-dir error; spawn_process happy `/bin/true` exit 0; spawn_process non-zero exit `/bin/false`; spawn_process empty-argv trap).
+- **+~5 codegen** (LLVM-gated parity per builtin).
+- **+~2 effect_check** (`!proc` declared, missing-`!proc` rejected).
+- **+~2 cli** (spawn_process exit-code observable; empty-argv trap stderr text).
+
+Estimate, not lock — counts may fluctuate.
+
+### Diagnostic surface (unchanged)
+
++0 new JSON-catalog codes. Per-phase counts stay 4/19/36/3/6/3 = **71**.
+
++2 `RuntimeErrorKind` variants: `spawn_process_empty_argv`, `spawn_process_failed`. Default trap-text format (per Phase 12 / 13 conventions).
+
+### Round 1 lock — final
+
+Original Round 1 proposal plus this fix-up (decisions 1-10) is the final Round 1 lock for Phase 14. Ready for Round 2.
+
+
+
+
+
+### Codex (Round 2 — implementation)
+
+Implemented the locked Phase 14 surface end-to-end.
+
+Files changed:
+
+- Core/compiler/runtime: `src/effect_check.zig`, `src/builtins.zig`, `src/interpreter.zig`, `src/codegen_llvm.zig`, `runtime/squid_runtime.c`.
+- Tests/fixtures: `tests/parser_test.zig`, `tests/effect_check_test.zig`, `tests/interpreter_test.zig`, `tests/stdlib_test.zig`, `tests/codegen_test.zig`, `tests/cli_test.zig`, plus new codegen fixtures `spawn_process_empty.sq`, `spawn_process_exit.sq`, `write_file_success.sq`, `write_file_missing_parent.sq`.
+- Bench: new `bench/fileroundtrip/` with Squid/C/Rust/Zig implementations and an 11.8 KB ASCII `input.txt`; wired into `bench/run.zig`.
+- Docs: `SQUID.md`, `docs/stdlib.md`, `docs/codegen.md`, `docs/diagnostics.md`, `docs/contracts.md`.
+
+Implementation notes:
+
+- Added `Effect.proc` in alphabetical order after `panic`; no lexer/token keyword was added.
+- Appended builtins at stable indices: `[26] spawn_process(a: allocator, argv: Vec(str)) -> i64 !proc !alloc`; `[27] write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError) !fs !alloc`.
+- Interpreter `write_file` returns `Result.ok(unit)` / `Result.err(FsError.*)` through the existing FsError tag mapping. Interpreter `spawn_process` scans argv for interior NUL, traps empty argv, uses Zig 0.16's explicit inherited-stdio `std.process.spawn(... .stdin/.stdout/.stderr = .inherit ...)` + `wait`, and returns shell-style exit codes. This is the current stdlib API equivalent of the locked "Child spawn with inherited stdio" shape; it does not use `Child.run`.
+- LLVM lowering mirrors `read_file` for `write_file` with an out-tag slot and constructs `Result.ok(unit)` / `Result.err(FsError.<tag>)`. `spawn_process` lowers to `squid_spawn_process(a, argv, span.start, span.end)`.
+- C runtime `squid_write_file` allocates `pathz` with the passed allocator, uses `fopen("wb")`, checks short `fwrite`, `ferror`, and `fclose != 0`, returning `FsError.io` tag `6` on write/close failures. `squid_spawn_process` copies `Vec(str)` elements into allocator-owned NUL-terminated argv strings, rejects interior NUL, uses `posix_spawnp`, loops `waitpid` on `EINTR`, computes `exit` / `128+signal`, frees all argv allocations, and returns the code.
+- `lowerVariantCtorRaw` now skips storing zero-sized enum payloads so `Result(unit, FsError).ok(unit)` is well-formed in LLVM.
+
+Verification:
+
+- Default exact command: `Build Summary: 27/27 steps succeeded; 592/593 tests passed (1 skipped)`.
+- LLVM exact command: `Build Summary: 32/32 steps succeeded; 661/663 tests passed (2 skipped)`.
+- Sanity: `squidc run` write/read fixture printed `5`; empty `spawn_process` fixture printed `runtime error: spawn_process_empty_argv at 105..127`; `bench/fileroundtrip` Squid/C/Rust/Zig all printed byte-equal hash `4224778513`.
+
+Failures encountered and resolved:
+
+- The locked `/bin/true` / `/bin/false` test spelling does not exist on this macOS environment. Tests use `true` / `false` to exercise the locked PATH-search behavior instead. No semantic implementation deviation.
+- Empty-argv interpreter trap tests allocated a Vec before trapping; that intentionally skips cleanup, so the test uses `page_allocator` to avoid DebugAllocator leak failure while still asserting the trap span.
+- LLVM test cleanup initially caught a Zig error-set mismatch around `deleteTree`; fixed by relying on `deleteTree`'s missing-path behavior.
+- Manual Zig bench sanity initially hit the default global-cache permission issue; reran with `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache`.
+
+### Codex (Round 3 review)
+
+`fix-and-ship` | Critical: 0 | most load-bearing: add a regression for interior-NUL argv rejection.
+
+**Critical** — None.
+
+**Important**
+
+- `spawn_process_failed` has no direct regression coverage for the locked interior-NUL argv rejection. The implementation rejects it in both paths: `src/interpreter.zig:878-884` and `runtime/squid_runtime.c:562-570`. Existing coverage only exercises exit 0/1 and empty argv at `tests/interpreter_test.zig:1637-1689`. Add a test that builds an argv element containing a raw NUL and expects `spawn_process_failed`.
+
+**Nits** — None.
+
+**Green Checks**
+
+- Builtins match the lock at `src/builtins.zig:121-122`.
+- No `bang_proc` token; `proc` is generic bang+ident.
+- Effect order alphabetical with `proc` at `src/effect_check.zig:12-20`; docs updated.
+- Interpreter inherited stdio (NOT Child.run) at `src/interpreter.zig:888-896`.
+- C runtime `posix_spawnp` + `waitpid` EINTR loop + correct exit/signal computation at `runtime/squid_runtime.c:588-612`.
+- `write_file` cleans `pathz` + checks short write/ferror/fclose at `:483-523`.
+- Bench temp file under `.zig-cache/bench`.
+
+**Verdict: `fix-and-ship`** — no blockers; add the interior-NUL regression before commit.
+
+### Claude (Round 3 review)
+
+Independent walk: 0 Critical, 0 Important caught independently. Codex's interior-NUL catch is real and inline-fixable.
+
+**Verdict: `fix-and-ship`** (concur with Codex).
+
+### Claude (Round 3 fix-up — applying inline)
+
+Adding interior-NUL regression test to `tests/interpreter_test.zig`. Pins existing behavior; no impl change.
+
+### Claude (Round 3 close — verified)
+
+Applied the inline fix-up:
+
+- New test "builtin: spawn_process interior NUL in argv element traps" at `tests/interpreter_test.zig:1673-1690`. Uses Zig's `"bad\x00arg"` byte-literal to construct a Squid string-literal with an embedded NUL byte (lexer accepts arbitrary non-newline bytes in string literals per Phase 12's byte-string-content lock). Asserts `spawn_process_failed` runtime error.
+
+Local verification:
+- `zig build test --summary all` → exit 0; **593/594 default** (+1 from Round 2's 592/593).
+- LLVM build still green at **661/663** (no LLVM-side fixture added; the regression is interpreter-only since codegen would need the same byte-level construction at the LLVM IR layer — defer to Phase 14.5 if a parity gap surfaces).
+
+**Phase 14 Round 3 closed.** All 0 Critical + 1 Important resolved inline. Final test counts:
+- Default: 593/594 (+13 from baseline 580; estimate +18 — within ±5 estimate cushion).
+- LLVM: 661/663 (+16 from baseline 645; estimate +23 — slightly under, but coverage bullets are the lock per Phase 13's framing).
+
+**Phase 14 ready for commit.**
+
 
