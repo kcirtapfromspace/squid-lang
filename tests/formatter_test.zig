@@ -224,6 +224,35 @@ test "binary expr: single space around + and -" {
     );
 }
 
+test "binary expr: phase 13 operators and precedence parens" {
+    try expectFormat(
+        "fn f(x:i64,y:i64)->i64{return ~x*y+(1+2)<<3&4^5|6}\n",
+        "fn f(x: i64, y: i64) -> i64 {\n    return ~x * y + (1 + 2) << 3 & 4 ^ 5 | 6\n}\n",
+    );
+    try expectFormat(
+        "fn g()->i64{return (1|2)&3}\n",
+        "fn g() -> i64 {\n    return (1 | 2) & 3\n}\n",
+    );
+}
+
+test "binary expr: phase 13 equal-precedence rhs keeps parens" {
+    try expectFormat(
+        "fn f()->i64{return 1-(2-3)}\n",
+        "fn f() -> i64 {\n    return 1 - (2 - 3)\n}\n",
+    );
+    try expectFormat(
+        "fn g()->i64{return 1<<(2>>3)}\n",
+        "fn g() -> i64 {\n    return 1 << (2 >> 3)\n}\n",
+    );
+}
+
+test "binary expr: phase 13 tighter parent wraps looser child" {
+    try expectFormat(
+        "fn f()->i64{return 1*(2+3)}\n",
+        "fn f() -> i64 {\n    return 1 * (2 + 3)\n}\n",
+    );
+}
+
 test "unary expr: no space between - and operand" {
     try expectFormat(
         "fn f(x: i64) -> i64 { return -x }\n",

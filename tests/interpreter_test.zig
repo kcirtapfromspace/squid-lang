@@ -308,6 +308,45 @@ test "unary negation" {
     try expectOk(testing.allocator, source, -7);
 }
 
+test "phase 13 arithmetic and bit operators" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let a = 6 * 7
+        \\    let b = 20 / 3
+        \\    let c = 20 % 3
+        \\    let d = 10 & 12
+        \\    let e = 10 | 5
+        \\    let f = 10 ^ 3
+        \\    let g = 3 << 4
+        \\    let h = -16 >> 2
+        \\    let i = ~(-43)
+        \\    return a + b + c + d + e + f + g + h + i
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 168);
+}
+
+test "division truncates toward zero and remainder keeps dividend sign" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return (-7 / 3) * 10 + (-7 % 3)
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, -21);
+}
+
+test "right shift is arithmetic for negative i64" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return -9 >> 1
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, -5);
+}
+
 test "undefined identifier" {
     const source =
         \\fn main() -> i64 {
@@ -375,6 +414,79 @@ test "integer overflow on add" {
         \\
     ;
     try expectRuntimeError(testing.allocator, source, .integer_overflow);
+}
+
+test "integer overflow on multiply" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let big = 9223372036854775807
+        \\    return big * 2
+        \\}
+        \\
+    ;
+    try expectRuntimeError(testing.allocator, source, .integer_overflow);
+}
+
+test "divide by zero traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return 1 / 0
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .divide_by_zero, "1 / 0");
+}
+
+test "remainder by zero traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return 1 % 0
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .divide_by_zero, "1 % 0");
+}
+
+test "division overflow traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let min = -9223372036854775807 - 1
+        \\    return min / -1
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .division_overflow, "min / -1");
+}
+
+test "remainder division overflow traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let min = -9223372036854775807 - 1
+        \\    return min % -1
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .division_overflow, "min % -1");
+}
+
+test "shift out of range traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return 1 << 64
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .shift_out_of_range, "1 << 64");
+}
+
+test "negative shift count traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return 1 >> -1
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .shift_out_of_range, "1 >> -1");
 }
 
 test "assign to undefined" {

@@ -228,7 +228,7 @@ fn buildTypeWithSources(
                 codeForTypeErrorKind(kind),
                 x.span,
                 try std.fmt.allocPrint(arena, "this expression has type `{s}`", .{actual}),
-                try std.fmt.allocPrint(arena, "negation requires `i64`, got `{s}`", .{actual}),
+                try std.fmt.allocPrint(arena, "unary operator requires `i64`, got `{s}`", .{actual}),
                 try fnContext(arena, source, x.fn_name_span),
             );
         },

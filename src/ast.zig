@@ -177,6 +177,14 @@ pub const ResultRef = struct {
 pub const BinaryOp = enum {
     add,
     sub,
+    mul_,
+    div_,
+    rem_,
+    bit_and_,
+    bit_or_,
+    bit_xor_,
+    shl_,
+    shr_,
     eq,
     neq,
     lt,
@@ -195,6 +203,7 @@ pub const BinaryExpr = struct {
 
 pub const UnaryOp = enum {
     neg,
+    bitnot,
 };
 
 pub const UnaryExpr = struct {

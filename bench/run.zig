@@ -19,6 +19,7 @@ const benchmarks = [_]Benchmark{
     .{ .name = "wordcount", .stem = "wordcount" },
     .{ .name = "scan", .stem = "scan" },
     .{ .name = "wordfreq", .stem = "wordfreq" },
+    .{ .name = "fnv1a", .stem = "fnv1a" },
 };
 
 const RunResult = struct {

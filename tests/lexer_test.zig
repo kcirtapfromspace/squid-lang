@@ -69,18 +69,46 @@ test "defer is a reserved keyword" {
 }
 
 test "punctuation and operators" {
-    const src = "(){}, : . -> ! = == != < <= > >= + -";
+    const src = "(){}, : . -> ! = == != < <= << > >= >> + - * / % & | ^ ~";
     var r = try lex(src);
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .lparen, .rparen, .lbrace, .rbrace, .comma, .colon, .dot, .arrow,
-        .bang,   .eq,     .eqeq,   .bangeq, .lt,    .lteq,  .gt,  .gteq,
-        .plus,   .minus,  .eof,
+        .lparen, .rparen, .lbrace, .rbrace, .comma, .colon, .dot,     .arrow,
+        .bang,   .eq,     .eqeq,   .bangeq, .lt,    .lteq,  .lshift,  .gt,
+        .gteq,   .rshift, .plus,   .minus,  .star,  .slash, .percent, .amp,
+        .pipe,   .caret,  .tilde,  .eof,
     };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
         try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
+test "slash token does not steal line comments" {
+    const src = "/ // comment\n/";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    const expected = [_]squid.TokenKind{ .slash, .newline, .slash, .eof };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+    try testing.expectEqual(@as(usize, 1), r.comments.len);
+    try testing.expectEqualStrings("// comment", src[r.comments[0].span.start..r.comments[0].span.end]);
+}
+
+test "phase 13 operator token spans" {
+    const src = "* / % & | ^ << >> ~";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    const expected_text = [_][]const u8{ "*", "/", "%", "&", "|", "^", "<<", ">>", "~" };
+    try testing.expectEqual(expected_text.len + 1, r.tokens.len);
+    for (expected_text, 0..) |text, idx| {
+        const token = r.tokens[idx];
+        try testing.expectEqualStrings(text, src[token.span.start..token.span.end]);
     }
 }
 

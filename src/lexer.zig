@@ -117,8 +117,18 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
             i += 2;
             continue;
         }
+        if (c == '<' and i + 1 < source.len and source[i + 1] == '<') {
+            try tokens.append(allocator, .{ .kind = .lshift, .span = span(i, i + 2) });
+            i += 2;
+            continue;
+        }
         if (c == '>' and i + 1 < source.len and source[i + 1] == '=') {
             try tokens.append(allocator, .{ .kind = .gteq, .span = span(i, i + 2) });
+            i += 2;
+            continue;
+        }
+        if (c == '>' and i + 1 < source.len and source[i + 1] == '>') {
+            try tokens.append(allocator, .{ .kind = .rshift, .span = span(i, i + 2) });
             i += 2;
             continue;
         }
@@ -137,6 +147,13 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
             '>' => .gt,
             '+' => .plus,
             '-' => .minus,
+            '*' => .star,
+            '/' => .slash,
+            '%' => .percent,
+            '&' => .amp,
+            '|' => .pipe,
+            '^' => .caret,
+            '~' => .tilde,
             else => null,
         };
         if (single) |kind| {

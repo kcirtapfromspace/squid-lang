@@ -1,6 +1,6 @@
 # Squid LLVM Backend
 
-This document is the Phase 12 v0 reference for `squidc compile`.
+This document is the Phase 13 v0 reference for `squidc compile`.
 
 The backend lowers a typechecked Squid module to textual LLVM IR. `compile`
 discovers imports from the root file, merges the reachable files, and passes
@@ -245,12 +245,39 @@ Arithmetic uses LLVM overflow intrinsics:
 
 - `llvm.sadd.with.overflow.i64`
 - `llvm.ssub.with.overflow.i64`
+- `llvm.smul.with.overflow.i64` (Phase 13: checked `*`)
 
 On overflow, codegen branches to an `ovf.*.fail` block that calls:
 
 ```c
 void squid_integer_overflow(uint32_t start, uint32_t end);
 ```
+
+Phase 13 division and remainder use a trap-before-op pattern: `emitCheckedDivRem`
+emits a zero-divisor check as `icmp eq rhs, 0` branching to a `div.zero.fail`
+trap block, then in the non-zero block emits a paired `lhs == INT64_MIN AND
+rhs == -1` check branching to a `div.overflow.fail` trap block, and finally
+positions the builder at `div.ok` to emit `sdiv` or `srem`. The trap blocks
+dominate any path to the `sdiv`/`srem` instruction, so LLVM cannot speculate
+the dangerous op past the basic-block boundary. The trap blocks call:
+
+```c
+void squid_divide_by_zero(uint32_t start, uint32_t end);
+void squid_division_overflow(uint32_t start, uint32_t end);
+```
+
+Phase 13 shifts use the same trap-before-op pattern: `emitCheckedShift` emits
+an `[0, 64)` range check (`rhs >= 0 AND rhs < 64`) branching to a
+`shift.fail` trap block, then in the ok block emits `shl` for `<<` or `ashr`
+(arithmetic right shift, sign-extending) for `>>`. The trap block calls:
+
+```c
+void squid_shift_out_of_range(uint32_t start, uint32_t end);
+```
+
+Phase 13 bit operators lower to direct LLVM instructions: `&` → `and`,
+`|` → `or`, `^` → `xor`. Bitwise NOT (`~`) lowers to the LLVM idiom
+`xor i64 arg, -1`.
 
 Comparison operators lower to signed integer `icmp`.
 
@@ -372,6 +399,9 @@ block. Typecheck guarantees exhaustiveness; a generated default block is
 | `squid_now` | `int64_t(void)` | monotonic nanoseconds via `clock_gettime(CLOCK_MONOTONIC)` |
 | `squid_contract_violation` | `void(int32_t kind, uint32_t start, uint32_t end)` | prints contract runtime error and exits 1 |
 | `squid_integer_overflow` | `void(uint32_t start, uint32_t end)` | prints overflow runtime error and exits 1 |
+| `squid_divide_by_zero` | `void(uint32_t start, uint32_t end)` | prints divide-by-zero runtime error and exits 1 (Phase 13) |
+| `squid_division_overflow` | `void(uint32_t start, uint32_t end)` | prints division-overflow runtime error (`INT64_MIN / -1` or `INT64_MIN % -1`) and exits 1 (Phase 13) |
+| `squid_shift_out_of_range` | `void(uint32_t start, uint32_t end)` | prints shift-out-of-range runtime error (count `< 0` or `>= 64`) and exits 1 (Phase 13) |
 | `squid_str_eq` | `int32_t(const char* a, int64_t alen, const char* b, int64_t blen)` | returns 1 if byte-equal, else 0 |
 | `squid_str_starts_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte prefix predicate |
 | `squid_str_ends_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | byte suffix predicate |

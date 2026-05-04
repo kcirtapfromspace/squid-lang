@@ -1709,7 +1709,7 @@ fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) an
             try writeExprTextPrec(w, node.rhs, prec + 1);
         },
         .unary => |node| {
-            try w.writeByte('-');
+            try w.writeAll(unaryOpText(node.op));
             try writeExprTextPrec(w, node.operand, prec);
         },
         .call => |node| {
@@ -1747,10 +1747,15 @@ fn exprPrecedence(expr: *const squid.Expr) u8 {
     return switch (expr.*) {
         .binary => |node| switch (node.op) {
             .eq, .neq, .lt, .lte, .gt, .gte => 1,
-            .add, .sub => 2,
+            .bit_or_ => 2,
+            .bit_xor_ => 3,
+            .bit_and_ => 4,
+            .shl_, .shr_ => 5,
+            .add, .sub => 6,
+            .mul_, .div_, .rem_ => 7,
         },
-        .unary => 3,
-        else => 4,
+        .unary => 8,
+        else => 9,
     };
 }
 
@@ -1828,12 +1833,27 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
     return switch (op) {
         .add => "+",
         .sub => "-",
+        .mul_ => "*",
+        .div_ => "/",
+        .rem_ => "%",
+        .bit_and_ => "&",
+        .bit_or_ => "|",
+        .bit_xor_ => "^",
+        .shl_ => "<<",
+        .shr_ => ">>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",
         .lte => "<=",
         .gt => ">",
         .gte => ">=",
+    };
+}
+
+fn unaryOpText(op: squid.UnaryOp) []const u8 {
+    return switch (op) {
+        .neg => "-",
+        .bitnot => "~",
     };
 }
 

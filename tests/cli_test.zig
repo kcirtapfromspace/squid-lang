@@ -1594,6 +1594,73 @@ test "squidc run: str_split empty separator prints default trap text" {
     try testing.expectEqualStrings(expected, outcome.stderr);
 }
 
+test "squidc run: phase 13 traps print default trap text" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cases = [_]struct {
+        source: []const u8,
+        needle: []const u8,
+        kind: []const u8,
+    }{
+        .{
+            .source =
+            \\fn main() -> i64 {
+            \\    let _ = 1 / 0
+            \\    return 0
+            \\}
+            \\
+            ,
+            .needle = "1 / 0",
+            .kind = "divide_by_zero",
+        },
+        .{
+            .source =
+            \\fn main() -> i64 {
+            \\    let min = -9223372036854775807 - 1
+            \\    let _ = min / -1
+            \\    return 0
+            \\}
+            \\
+            ,
+            .needle = "min / -1",
+            .kind = "division_overflow",
+        },
+        .{
+            .source =
+            \\fn main() -> i64 {
+            \\    let _ = 1 << 64
+            \\    return 0
+            \\}
+            \\
+            ,
+            .needle = "1 << 64",
+            .kind = "shift_out_of_range",
+        },
+    };
+
+    for (cases) |case| {
+        var path_buf: [1024]u8 = undefined;
+        const path = try writeSourceAndPath(&tmp, case.source, &path_buf);
+
+        var outcome = try runSquidc(allocator, &.{"run"}, path);
+        defer outcome.deinit(allocator);
+
+        const start = std.mem.indexOf(u8, case.source, case.needle) orelse return error.MissingTrapSlice;
+        const expected = try std.fmt.allocPrint(allocator, "runtime error: {s} at {d}..{d}\n", .{
+            case.kind,
+            start,
+            start + case.needle.len,
+        });
+        defer allocator.free(expected);
+
+        try testing.expectEqual(@as(u8, 1), outcome.exit);
+        try testing.expectEqualStrings("", outcome.stdout);
+        try testing.expectEqualStrings(expected, outcome.stderr);
+    }
+}
+
 test "squidc compile: get remains CGN_BUILTIN_NOT_SUPPORTED under LLVM" {
     if (!build_options.with_llvm) return error.SkipZigTest;
 

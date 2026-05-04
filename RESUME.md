@@ -29,6 +29,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 10 | Collections: `Vec(T)` + `HashMap(K, V)` opaque heap handles + 10 generic builtins + SquidAllocator realloc + HashMap K-validation fixpoint pass + FNV-1a hash + 2 new diagnostics | done | Phase 10 commit |
 | 11 | Source-level imports (`import "<relpath>"`) + `src/import_driver.zig` graph driver + per-file `VisibilityTable` (direct-only) + end-to-end `FileSpan` migration through 5 error types + non-root-`main` pre-pass + 5 new diagnostics + new `docs/imports.md` | done | Phase 11 commit |
 | 12 | String ops: 5 new builtins (`str_split`, `str_index_of`, `str_starts_with`, `str_ends_with`, `str_to_int`) + new synthetic stdlib enum `NumError(invalid_format \| overflow \| underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + new `bench/wordfreq` lexical-token frequency benchmark + 5 new C runtime helpers + ASCII-syntax / byte-string-content lock | done | Phase 12 commit |
+| 13 | Arithmetic + bit ops: 9 new operators (`*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>`, `~`) with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants (`divide_by_zero`, `division_overflow`, `shift_out_of_range`) + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle + +0 JSON diagnostic codes (TYP_NEG_REQUIRES_I64 broadened, kept stable) | done | Phase 13 commit |
 
 ## Workflow
 
@@ -66,9 +67,66 @@ Use `read-only` for design critique and review rounds. Use `workspace-write` whe
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
 
-## Phase 13 kickoff
+## Phase 14 kickoff
 
-Phase 12 string ops (5 new byte-level builtins `str_split` / `str_index_of` / `str_starts_with` / `str_ends_with` / `str_to_int` + new synthetic stdlib enum `NumError(invalid_format | overflow | underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + 5 new C runtime helpers + new `bench/wordfreq` lexical-token frequency benchmark) is now closed. Phase 12 landed via a clean 1-sub-round Round 1 design cycle (3 Crits initial → 0 = `fix-and-lock` after Codex's first critique caught 7 Importants + 3 Nits, all conceded inline by Claude as the Round 1 fix-up — much cleaner than Phase 11's 6 sub-rounds), Codex-led Round 2 implementation (26 files; +14 default + +20 LLVM tests with two self-found-and-fixed issues during impl: reserved-name self-rejection bug at `src/type_check.zig:524` and bench/wordfreq leak under debug allocator at `bench/wordfreq/wordfreq.sq:13`), and Round 3 dual independent reviews from Codex (1 Important: `docs/stdlib.md` lifetime-recipe examples used `return` as match-arm expression — parser-illegal in v0; 2 Nits: missing `sep_len > src_len` test pin + missing `+0`/`-0` sign-zero pins) + Claude (0 Importants; 2 cosmetic Nits already-in-band), with all 3 actionable catches resolved as inline Round 3 fix-up. Final test counts: **554/555 default** (+15 from baseline 539), **612/614 LLVM** (+20 from baseline 592). Both within the locked ±3 acceptance band.
+Phase 13 arithmetic + bit ops (9 new operators `*` / `/` / `%` / `&` / `|` / `^` / `<<` / `>>` / `~` with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants `divide_by_zero` / `division_overflow` / `shift_out_of_range` + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle) is now closed. Phase 13 landed via a clean 1-sub-round Round 1 design cycle (1 Critical + 5 Importants + 1 Nit → `fix-and-lock` after Codex's first critique; the Critical was the original 64-bit FNV-1a bench oracle being incompatible with checked-i64 arithmetic — replaced with a 32-bit FNV-1a oracle), Codex-led Round 2 implementation (~22 files; full operator pipeline through lexer/parser/AST/typecheck/interpreter/codegen/formatter/LSP + 3 trap helpers + bench fixture), and Round 3 dual independent reviews from Codex (0 Critical + 2 Importants: missing LLVM trap parity for `% 0` / `INT64_MIN % -1` / negative shift, stale `docs/codegen.md` for Phase 13) + Claude (0 Importants; concur with Codex), with both Importants resolved as inline Round 3 fix-up. Final test counts: **580/581 default** (+26 from baseline 554), **645/647 LLVM** (+33 from baseline 612). Both within the Round 1 fix-up's "estimate, not lock" framing (+25-30 default, +30-37 LLVM).
+
+Phase 13 user-visible surface:
+
+- 9 new operators in `src/ast.zig` BinaryOp + UnaryOp: `mul_`, `div_`, `rem_`, `bit_and_`, `bit_or_`, `bit_xor_`, `shl_`, `shr_` (binary); `bitnot` (unary). New tokens in `src/token.zig`: `star`, `percent`, `amp`, `pipe`, `caret`, `lshift`, `rshift`, `tilde`. `slash` already existed for `//` comment lookahead — preserved.
+- Rust-style precedence (low → high) wedged into the parser at `src/parser.zig:777-946`: `comparison < bit_or < bit_xor < bit_and < shift < additive < multiplicative < unary`. `flags & MASK == EXPECTED` parses as `(flags & MASK) == EXPECTED` (Rust-style; "no hidden footguns" stance per SQUID.md).
+- Lexer at `src/lexer.zig:88-131` greedily disambiguates `<<` / `<` / `<=` and `>>` / `>` / `>=`. The `//` comment branch fires before `/` punctuation so `// comment` stays a comment, not a divide-by-comment-start.
+- 3 new `RuntimeErrorKind` variants at `src/interpreter.zig:31-33`: `divide_by_zero`, `division_overflow`, `shift_out_of_range`. Default trap text format `runtime error: <kind> at <span>` via existing default-format machinery at `src/main.zig:401-432`. NO new diagnostic codes (the broadened `TYP_NEG_REQUIRES_I64` covers `bitnot` typechecking — kind enum stays `neg_requires_i64`, only the rendered prose at `src/diagnostics.zig:225-232` widens from "negation requires `i64`" to "unary operator requires `i64`").
+- LLVM lowering at `src/codegen_llvm.zig:1369-1417`:
+  - `*`: `llvm.smul.with.overflow.i64` with branch-to-trap on the i1 overflow bit.
+  - `/` and `%`: trap-before-op pattern. Builder emits zero-divisor check (`icmp eq rhs, 0`) branching to `div.zero.fail` trap or `div.nonzero` continuation, then INT64_MIN/-1 check (`lhs == INT64_MIN AND rhs == -1`) branching to `div.overflow.fail` trap or `div.ok`. Only the `div.ok` block contains `sdiv` / `srem`. LLVM does not speculate across basic-block boundaries, so the trap is reliable — Round 1 fix-up #4 lock.
+  - Bit ops: direct `and` / `or` / `xor` LLVM instructions.
+  - `<<` and `>>`: trap-before-op for `[0, 64)` range check, then `shl` for `<<` or `ashr` (arithmetic right shift, sign-extending) for `>>` in the ok block.
+  - `~`: lowers to `xor i64 arg, -1` (LLVM idiom).
+- Interpreter at `src/interpreter.zig:534-581`: same trap conditions as codegen. `divide_by_zero` and `division_overflow` traps fire BEFORE `@divTrunc` / `@rem`. Shift uses `Log2Int(i64)` cast for shift-amount type discipline; `>>` is Zig's signed shift (arithmetic, sign-extending).
+- 3 new C runtime trap helpers at `runtime/squid_runtime.c:85-125`: `squid_divide_by_zero`, `squid_division_overflow`, `squid_shift_out_of_range`. Each takes `(uint32_t span_start, uint32_t span_end)`, writes `runtime error: <kind> at <span>` to stderr, calls `_exit(1)`. Mirrors the existing `squid_integer_overflow` / `squid_alloc_failed` shape.
+- Formatter at `src/formatter.zig`: new `unaryOpText` helper returning `"-"` for `.neg` and `"~"` for `.bitnot`; new `binaryOpText` cases for the 8 new binary ops; corrected precedence rule (parent-tighter-than-child needs parens around child; child-tighter does not) wired into the precedence-class table at `:12-30`.
+- New `bench/fnv1a/` fixture: 32-bit FNV-1a with seed `2166136261` and prime `16777619`, masked with `& 4294967295` after every multiply to keep state in `[0, 2^32)`. Original Round 1 lock used 64-bit FNV-1a; Codex Critical caught that checked-i64 arithmetic cannot reproduce the 64-bit unsigned wrapping (the prime exceeds `i64::MAX` magnitude). Replacement is checked-i64-safe. C/Rust/Zig implementations match the 32-bit oracle. All 4 implementations print byte-equal `3340942853`.
+- 0 new diagnostic codes. Per-phase counts stay at 4 LEX + 19 PRS + 36 TYP + 3 EFF + 6 CGN + 3 IMP = **71** (unchanged from Phase 12).
+- `>>` token disambiguation: confirmed not ambiguous with fn type-param `>` close-bracket. Squid uses paren-style `(...)` for type instantiation in expressions; fn type params at `src/parser.zig:535-576` use single `>`. `>>` only ever appears in expression context.
+
+Round 3 fix-up (this phase): two inline fixes applied before commit — (1) added 3 new LLVM trap parity fixtures (`tests/cases/codegen/divide_by_zero_rem.sq` for `1 % 0`, `division_overflow_rem.sq` for `INT64_MIN % -1`, `shift_out_of_range_negative.sq` for `1 >> -1`), wired into `tests/codegen_test.zig:271-281`; (2) refreshed `docs/codegen.md` for Phase 13 — header bumped, `llvm.smul.with.overflow.i64` added to overflow-intrinsics list, new sections for div/rem trap-before-op + shift-range trap pattern + bit ops + `ashr` + `xor i64 -1` for `~`, runtime ABI table extended with the 3 new C helpers.
+
+Phase 13 deferrals → Phase 14+:
+- **Pattern alternation `|` in match arms.** Still deferred from Phase 12. Users write two arms with the same body for variants like `NumError.overflow` + `underflow` collapsed handling. Lands in Phase 16+.
+- **Unsigned int type and `u64` shifts.** Squid is signed-i64-only in v0. Logical right shift (`lshr`) lands when `u64` lands. The current `>>` is locked as arithmetic shift on signed `i64`.
+- **Rotation operators (`rol` / `ror`).** Not locked. Spellable via `(x << n) | (x >> (64 - n))` once `|` and `>>` are available; defer to a real demand surfaces.
+- **Compile-time const folding.** `1 / 0` traps at runtime. A future const-folding pass could lift trap-able expressions to compile-time errors. Defer.
+
+### Strategic context — path to self-hosting
+
+The Zig-hosted compiler is now ~11200 LOC after Phase 13's 9-operator pipeline + 3 trap helpers + bench/fnv1a. The committed plan (see `SQUID.md` "Path to self-hosting") is a **gating sequence of 8 phases (8–15)** that together unlock writing the Squid compiler in Squid itself: `Result(T,E)` ✓ → fn-generics ✓ → collections ✓ → imports ✓ → string ops ✓ → arithmetic/bit ops ✓ → fs/process builtins → backend FFI-or-C-source-emit. Phases 14–15 remain.
+
+Where Squid stands at end of Phase 13: in the same complexity class as Rust/Zig on micro-benchmarks, genuinely novel on effects-in-signatures + contracts + LLM-friendly diagnostics, with fn-level generics, opaque generic collections (Vec + HashMap), source-level imports + per-file visibility, byte-level string ops, full integer arithmetic + bit ops with checked overflow + named runtime traps. Still missing: FFI, threads, closures, traits, references, `write_file`/`spawn_process`, and most of a real stdlib. Pre-v0 prototype.
+
+### Phase 14 — recommended scope: write_file + spawn_process + Result-returning fs
+
+The self-hosted Squid compiler driver needs to write `.ll` output and shell out to `clang`. Phase 14 ships the minimum viable set.
+
+Two design questions to settle in Round 1:
+
+1. **`write_file` signature and trap matrix.** `write_file(allocator, path, contents) -> Result(unit, FsError) !fs !alloc` — symmetric to Phase 8's `read_file` shape. Reuses existing `FsError` enum (`not_found`, `permission_denied`, `is_directory`, etc.). Lean: same out-tag pattern as `read_file`.
+2. **`spawn_process` shape.** Options: (a) `spawn_process(allocator, argv: Vec(str)) -> Result(ProcessResult, ProcessError) !proc !alloc` where `ProcessResult` carries `{exit_code, stdout, stderr}` — full-featured but adds 2 new synthetic enums. (b) Minimal `spawn_process(argv) -> i64 !proc` returning just exit code — sufficient for "shell out to clang and check exit". (c) Two ops: `spawn_process_simple(argv) -> i64 !proc` + `spawn_process_capture(allocator, argv) -> Result(ProcessResult, ProcessError) !proc !alloc`. Lean: (b) for v0, additive (c) when self-hosted compiler-driver demands stdout capture for diagnostic forwarding.
+
+Other Phase 14 design questions:
+3. **New effect `!proc` for process spawning.** Existing effect set is `!io`, `!net`, `!fs`, `!alloc`, `!panic`, `!rand`, `!time`. Adding `!proc` keeps process spawning visible in fn signatures. Lean: yes.
+4. **Diagnostic surface.** Probably +0 codes (existing `EFF_MISSING_EFFECT` covers `!proc` propagation).
+5. **Bench corpus extension.** Possibly +1 fixture exercising `write_file` + `read_file` round-trip. Or defer.
+
+Phase 14 candidates if Codex pushes back during Round 1: **backend choice (Phase 15; terminal — don't reorder)**. Phase 14 is the right next phase; fs/process builtins are load-bearing for the self-hosted compiler driver.
+
+### Closed: Phase 13 design — reference
+
+(See `docs/duck-log.md` lines 13529-14000 for the full Round 1 design proposal + Codex Round 1 critique + Claude Round 1 fix-up + Codex Round 2 implementation summary + Codex Round 3 review + Claude Round 3 review + Claude Round 3 fix-up close. The canonical lock is the original Round 1 proposal at `:13529-13770` plus the Round 1 fix-up decisions 1-8 at `:13772-13900`. Convergence pattern: 1 Crit + 5 Imp + 1 Nit → `fix-and-lock` at sub-round 1.)
+
+### Closed: Phase 12 design — reference (kickoff narrative for posterity)
+
+Phase 12 string ops (5 new byte-level builtins `str_split` / `str_index_of` / `str_starts_with` / `str_ends_with` / `str_to_int` + new synthetic stdlib enum `NumError(invalid_format | overflow | underflow)` at synth-decl [9] + `str_split_empty_sep` runtime trap + 5 new C runtime helpers + new `bench/wordfreq` lexical-token frequency benchmark) was closed. Phase 12 landed via a clean 1-sub-round Round 1 design cycle (3 Crits initial → 0 = `fix-and-lock` after Codex's first critique caught 7 Importants + 3 Nits, all conceded inline by Claude as the Round 1 fix-up — much cleaner than Phase 11's 6 sub-rounds), Codex-led Round 2 implementation (26 files; +14 default + +20 LLVM tests with two self-found-and-fixed issues during impl: reserved-name self-rejection bug at `src/type_check.zig:524` and bench/wordfreq leak under debug allocator at `bench/wordfreq/wordfreq.sq:13`), and Round 3 dual independent reviews from Codex (1 Important: `docs/stdlib.md` lifetime-recipe examples used `return` as match-arm expression — parser-illegal in v0; 2 Nits: missing `sep_len > src_len` test pin + missing `+0`/`-0` sign-zero pins) + Claude (0 Importants; 2 cosmetic Nits already-in-band), with all 3 actionable catches resolved as inline Round 3 fix-up. Final test counts: **554/555 default** (+15 from baseline 539), **612/614 LLVM** (+20 from baseline 592). Both within the locked ±3 acceptance band.
 
 Phase 12 user-visible surface:
 
@@ -473,10 +531,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 12 close:
-- `git log --oneline` shows Phase 0–10 commits plus the Phase 11+12 close commit (Phase 11 landed batched with Phase 12 since Phase 11's working tree was ready-for-commit when Phase 12 started).
-- Working tree clean (after Phase 12 close commit).
-- `zig build` and `zig build test` are green (**554/555 passed, 1 skipped** in default build: 22 lexer + 47 parser + 110 interpreter + 36 effect_check + 108 type_check + 68 cli (1 skipped under LLVM-mode behavior pin) + 13 diagnostics_codes + 27 stdlib + 63 formatter + 43 lsp + 18 import). With `-Dwith-llvm=true`: **612/614 passed, 2 skipped** (the +59 codegen tests fire; 2 of the cli tests pinning `-Dwith-llvm=false` behavior skip cleanly).
+After Phase 13 close:
+- `git log --oneline` shows Phase 0–10 commits plus the Phase 11+12 close commit plus the Phase 13 close commit.
+- Working tree clean (after Phase 13 close commit).
+- `zig build` and `zig build test` are green (**580/581 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **645/647 passed, 2 skipped** (codegen tests fire including the 6 trap parity fixtures from Phase 13).
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -543,7 +601,15 @@ After Phase 12 close:
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/wordfreq/wordfreq.{sq,c,rs,zig}` all print byte-equal `10698` (Phase 12 bench oracle).
 - `./zig-out/bin/squidc compile tests/cases/codegen/str_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 5 Phase 12 codegen fixtures.
 
-If any of those aren't true, fix that before starting Phase 13.
+- `./zig-out/bin/squidc run` on `fn main() -> i64 { return 6 * 7 }` prints `42` (Phase 13: `*` operator).
+- `./zig-out/bin/squidc run` on a fixture using `1 / 0` produces `runtime error: divide_by_zero at <span>` on stderr and exits 1 (Phase 13).
+- `./zig-out/bin/squidc run` on a fixture using `INT64_MIN / -1` produces `runtime error: division_overflow at <span>` and exits 1 (Phase 13).
+- `./zig-out/bin/squidc run` on a fixture using `1 << 64` produces `runtime error: shift_out_of_range at <span>` and exits 1 (Phase 13).
+- `./zig-out/bin/squidc run` on a fixture using `~0` returns `-1` (Phase 13: bitwise NOT lowers to `xor i64 -1`).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/fnv1a/fnv1a.{sq,c,rs,zig}` all print byte-equal `3340942853` (Phase 13 bench oracle).
+- `./zig-out/bin/squidc compile tests/cases/codegen/divide_by_zero_rem.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stderr to `squidc run` for all 6 Phase 13 trap parity fixtures.
+
+If any of those aren't true, fix that before starting Phase 14.
 
 ## Phase 2 errata (for posterity)
 

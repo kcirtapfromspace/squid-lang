@@ -252,6 +252,34 @@ test "codegen: integer_overflow parity (stderr + exit 1)" {
     try assertParity(testing.allocator, "tests/cases/codegen/integer_overflow.sq");
 }
 
+test "codegen: phase 13 arithmetic and bit ops parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/arith_phase13.sq", "168\n");
+}
+
+test "codegen: divide_by_zero parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/divide_by_zero.sq");
+}
+
+test "codegen: division_overflow parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/division_overflow.sq");
+}
+
+test "codegen: shift_out_of_range parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/shift_out_of_range.sq");
+}
+
+test "codegen: divide_by_zero on rem parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/divide_by_zero_rem.sq");
+}
+
+test "codegen: division_overflow on rem parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/division_overflow_rem.sq");
+}
+
+test "codegen: shift_out_of_range negative count parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/shift_out_of_range_negative.sq");
+}
+
 test "codegen: builtin_shadowed.sq parity (user fn shadows builtin name)" {
     // Mirrors the type/effect-checker shadowing pin (`tests/effect_check_test.zig:226-236`)
     // and the interpreter pin (`tests/interpreter_test.zig:850-858`). Pin that the

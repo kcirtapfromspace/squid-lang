@@ -1430,7 +1430,7 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
             try w.writeByte(')');
         },
         .unary => |node| {
-            try w.writeAll("(- ");
+            try w.print("({s} ", .{unaryOpText(node.op)});
             try printExpr(w, node.operand);
             try w.writeByte(')');
         },
@@ -1540,12 +1540,27 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
     return switch (op) {
         .add => "+",
         .sub => "-",
+        .mul_ => "*",
+        .div_ => "/",
+        .rem_ => "%",
+        .bit_and_ => "&",
+        .bit_or_ => "|",
+        .bit_xor_ => "^",
+        .shl_ => "<<",
+        .shr_ => ">>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",
         .lte => "<=",
         .gt => ">",
         .gte => ">=",
+    };
+}
+
+fn unaryOpText(op: squid.UnaryOp) []const u8 {
+    return switch (op) {
+        .neg => "-",
+        .bitnot => "~",
     };
 }
 

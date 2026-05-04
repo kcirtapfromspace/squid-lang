@@ -182,6 +182,30 @@ pub fn buildAnd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, n
     return c.LLVMBuildAnd(builder, lhs, rhs, name);
 }
 
+pub fn buildOr(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildOr(builder, lhs, rhs, name);
+}
+
+pub fn buildXor(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildXor(builder, lhs, rhs, name);
+}
+
+pub fn buildShl(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildShl(builder, lhs, rhs, name);
+}
+
+pub fn buildAShr(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildAShr(builder, lhs, rhs, name);
+}
+
+pub fn buildSDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildSDiv(builder, lhs, rhs, name);
+}
+
+pub fn buildSRem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildSRem(builder, lhs, rhs, name);
+}
+
 pub fn buildNot(builder: LLVMBuilderRef, value: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildNot(builder, value, name);
 }

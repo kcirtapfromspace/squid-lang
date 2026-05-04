@@ -1130,7 +1130,7 @@ const Checker = struct {
         const rhs = try self.checkExpr(decl_index, env, node.rhs, null, false);
 
         return switch (node.op) {
-            .add, .sub => blk: {
+            .add, .sub, .mul_, .div_, .rem_, .bit_and_, .bit_or_, .bit_xor_, .shl_, .shr_ => blk: {
                 if (!equal(lhs, self.i64_type) or !equal(rhs, self.i64_type)) {
                     if (!isErr(lhs) and !isErr(rhs)) {
                         try self.pushBodyError(decl_index, .{

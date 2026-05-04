@@ -320,6 +320,43 @@ test "arith requires i64" {
     try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
 }
 
+test "phase 13 binary operators require i64" {
+    const sources = [_][]const u8{
+        "fn main() -> i64 { return true * 1 }\n",
+        "fn main() -> i64 { return true / 1 }\n",
+        "fn main() -> i64 { return true % 1 }\n",
+        "fn main() -> i64 { return true & 1 }\n",
+        "fn main() -> i64 { return true | 1 }\n",
+        "fn main() -> i64 { return true ^ 1 }\n",
+        "fn main() -> i64 { return true << 1 }\n",
+        "fn main() -> i64 { return true >> 1 }\n",
+    };
+    for (sources) |source| {
+        try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+    }
+}
+
+test "phase 13 multiplicative operators reject non-i64 rhs" {
+    const source =
+        \\fn main() -> i64 { return 1 * true }
+    ;
+    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+}
+
+test "phase 13 bitwise operators reject non-i64 rhs" {
+    const source =
+        \\fn main() -> i64 { return 1 & true }
+    ;
+    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+}
+
+test "phase 13 shift operators reject non-i64 rhs" {
+    const source =
+        \\fn main() -> i64 { return 1 << true }
+    ;
+    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+}
+
 test "cmp requires i64" {
     const source =
         \\fn main() -> i64 {
@@ -375,6 +412,16 @@ test "neg requires i64" {
     const source =
         \\fn main() -> i64 {
         \\    let x = -true
+        \\    return 0
+        \\}
+    ;
+    try expectKinds(testing.allocator, source, &.{.neg_requires_i64});
+}
+
+test "bitnot requires i64 through stable neg diagnostic" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let x = ~true
         \\    return 0
         \\}
     ;

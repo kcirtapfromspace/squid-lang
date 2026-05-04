@@ -28,6 +28,9 @@ pub const RuntimeErrorKind = enum {
     str_oob_at,
     str_oob_slice,
     alloc_failed,
+    divide_by_zero,
+    division_overflow,
+    shift_out_of_range,
     str_split_empty_sep,
 };
 
@@ -472,12 +475,17 @@ const Interpreter = struct {
                     .err, .returning => return inner,
                     .value => |v| switch (v) {
                         .int => |n| {
-                            const sub = @subWithOverflow(@as(i64, 0), n);
-                            if (sub[1] != 0) return .{ .err = .{
-                                .kind = .integer_overflow,
-                                .span = self.fileSpanForFrame(frame, node.span),
-                            } };
-                            return .{ .value = .{ .int = sub[0] } };
+                            return switch (node.op) {
+                                .neg => blk: {
+                                    const sub = @subWithOverflow(@as(i64, 0), n);
+                                    if (sub[1] != 0) return .{ .err = .{
+                                        .kind = .integer_overflow,
+                                        .span = self.fileSpanForFrame(frame, node.span),
+                                    } };
+                                    break :blk .{ .value = .{ .int = sub[0] } };
+                                },
+                                .bitnot => .{ .value = .{ .int = ~n } },
+                            };
                         },
                         else => return .{ .err = .{
                             .kind = .type_mismatch_neg,
@@ -507,13 +515,14 @@ const Interpreter = struct {
         const rhs = rhs_result.value;
 
         switch (node.op) {
-            .add, .sub => {
+            .add, .sub, .mul_ => {
                 if (lhs != .int or rhs != .int) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 const result = switch (node.op) {
                     .add => @addWithOverflow(lhs.int, rhs.int),
                     .sub => @subWithOverflow(lhs.int, rhs.int),
+                    .mul_ => @mulWithOverflow(lhs.int, rhs.int),
                     else => unreachable,
                 };
                 if (result[1] != 0) return .{ .err = .{
@@ -521,6 +530,55 @@ const Interpreter = struct {
                     .span = self.fileSpanForFrame(frame, node.span),
                 } };
                 return .{ .value = .{ .int = result[0] } };
+            },
+            .div_, .rem_ => {
+                if (lhs != .int or rhs != .int) {
+                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
+                }
+                const a = lhs.int;
+                const b = rhs.int;
+                if (b == 0) return .{ .err = .{
+                    .kind = .divide_by_zero,
+                    .span = self.fileSpanForFrame(frame, node.span),
+                } };
+                if (a == std.math.minInt(i64) and b == -1) return .{ .err = .{
+                    .kind = .division_overflow,
+                    .span = self.fileSpanForFrame(frame, node.span),
+                } };
+                const value = switch (node.op) {
+                    .div_ => @divTrunc(a, b),
+                    .rem_ => @rem(a, b),
+                    else => unreachable,
+                };
+                return .{ .value = .{ .int = value } };
+            },
+            .bit_and_, .bit_or_, .bit_xor_ => {
+                if (lhs != .int or rhs != .int) {
+                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
+                }
+                const value = switch (node.op) {
+                    .bit_and_ => lhs.int & rhs.int,
+                    .bit_or_ => lhs.int | rhs.int,
+                    .bit_xor_ => lhs.int ^ rhs.int,
+                    else => unreachable,
+                };
+                return .{ .value = .{ .int = value } };
+            },
+            .shl_, .shr_ => {
+                if (lhs != .int or rhs != .int) {
+                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
+                }
+                if (rhs.int < 0 or rhs.int >= 64) return .{ .err = .{
+                    .kind = .shift_out_of_range,
+                    .span = self.fileSpanForFrame(frame, node.span),
+                } };
+                const amount: std.math.Log2Int(i64) = @intCast(rhs.int);
+                const value = switch (node.op) {
+                    .shl_ => lhs.int << amount,
+                    .shr_ => lhs.int >> amount,
+                    else => unreachable,
+                };
+                return .{ .value = .{ .int = value } };
             },
             .lt, .lte, .gt, .gte => {
                 if (lhs != .int or rhs != .int) {

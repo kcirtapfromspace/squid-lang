@@ -59,6 +59,26 @@ fn expectIntExpr(expr: *const squid.Expr, value: i64) !void {
     }
 }
 
+fn expectBinaryExpr(expr: *const squid.Expr, op: squid.BinaryOp) !squid.BinaryExpr {
+    return switch (expr.*) {
+        .binary => |node| blk: {
+            try testing.expectEqual(op, node.op);
+            break :blk node;
+        },
+        else => return error.TestUnexpectedResult,
+    };
+}
+
+fn expectUnaryExpr(expr: *const squid.Expr, op: squid.UnaryOp) !squid.UnaryExpr {
+    return switch (expr.*) {
+        .unary => |node| blk: {
+            try testing.expectEqual(op, node.op);
+            break :blk node;
+        },
+        else => return error.TestUnexpectedResult,
+    };
+}
+
 fn expectIdentArmBody(body: squid.ArmBody, name: []const u8) !void {
     switch (body) {
         .expr => |expr| try expectIdentExpr(expr, name),
@@ -213,6 +233,129 @@ test "binary precedence and associativity" {
         .binary => |eq| try testing.expectEqual(squid.BinaryOp.eq, eq.op),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "phase 13 operator precedence and bitnot" {
+    const src =
+        \\fn mul_add(a: i64, b: i64, c: i64) -> i64 {
+        \\    return a + b * c
+        \\}
+        \\
+        \\fn mul_chain(a: i64, b: i64, c: i64, d: i64) -> i64 {
+        \\    return a * b / c % d
+        \\}
+        \\
+        \\fn shift_add(a: i64, b: i64, c: i64, d: i64) -> i64 {
+        \\    return a + b << c + d
+        \\}
+        \\
+        \\fn bit_layers(a: i64, b: i64, c: i64, d: i64) -> i64 {
+        \\    return a & b ^ c | d
+        \\}
+        \\
+        \\fn bit_cmp(a: i64, b: i64, c: i64) -> bool {
+        \\    return a & b == c
+        \\}
+        \\
+        \\fn unary_bitnot(a: i64, b: i64) -> i64 {
+        \\    return ~a * b
+        \\}
+        \\
+        \\fn grouped(a: i64, b: i64, c: i64) -> i64 {
+        \\    return a * (b + c)
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const mul_add = (try moduleFn(result.module, 0)).body.stmts[0].return_.value;
+    const add = try expectBinaryExpr(mul_add, .add);
+    _ = try expectBinaryExpr(add.rhs, .mul_);
+
+    const mul_chain = (try moduleFn(result.module, 1)).body.stmts[0].return_.value;
+    const rem = try expectBinaryExpr(mul_chain, .rem_);
+    const div = try expectBinaryExpr(rem.lhs, .div_);
+    _ = try expectBinaryExpr(div.lhs, .mul_);
+
+    const shift_add = (try moduleFn(result.module, 2)).body.stmts[0].return_.value;
+    const shl = try expectBinaryExpr(shift_add, .shl_);
+    _ = try expectBinaryExpr(shl.lhs, .add);
+    _ = try expectBinaryExpr(shl.rhs, .add);
+
+    const bit_layers = (try moduleFn(result.module, 3)).body.stmts[0].return_.value;
+    const bit_or = try expectBinaryExpr(bit_layers, .bit_or_);
+    const bit_xor = try expectBinaryExpr(bit_or.lhs, .bit_xor_);
+    _ = try expectBinaryExpr(bit_xor.lhs, .bit_and_);
+
+    const bit_cmp = (try moduleFn(result.module, 4)).body.stmts[0].return_.value;
+    const eq = try expectBinaryExpr(bit_cmp, .eq);
+    _ = try expectBinaryExpr(eq.lhs, .bit_and_);
+
+    const unary_bitnot = (try moduleFn(result.module, 5)).body.stmts[0].return_.value;
+    const mul = try expectBinaryExpr(unary_bitnot, .mul_);
+    _ = try expectUnaryExpr(mul.lhs, .bitnot);
+
+    const grouped = (try moduleFn(result.module, 6)).body.stmts[0].return_.value;
+    const grouped_mul = try expectBinaryExpr(grouped, .mul_);
+    _ = try expectBinaryExpr(grouped_mul.rhs, .add);
+}
+
+test "phase 13 shift operators are left associative" {
+    var result = try parseSource(
+        \\fn f(a: i64, b: i64, c: i64) -> i64 {
+        \\    return a << b >> c
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const root = (try moduleFn(result.module, 0)).body.stmts[0].return_.value;
+    const shr = try expectBinaryExpr(root, .shr_);
+    _ = try expectBinaryExpr(shr.lhs, .shl_);
+}
+
+test "phase 13 bit-or operators are left associative" {
+    var result = try parseSource(
+        \\fn f(a: i64, b: i64, c: i64) -> i64 {
+        \\    return a | b | c
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const root = (try moduleFn(result.module, 0)).body.stmts[0].return_.value;
+    const rhs_or = try expectBinaryExpr(root, .bit_or_);
+    _ = try expectBinaryExpr(rhs_or.lhs, .bit_or_);
+}
+
+test "phase 13 bitwise binds tighter than comparison" {
+    var result = try parseSource(
+        \\fn f(a: i64, b: i64, c: i64) -> bool {
+        \\    return a | b == c
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const root = (try moduleFn(result.module, 0)).body.stmts[0].return_.value;
+    const eq = try expectBinaryExpr(root, .eq);
+    _ = try expectBinaryExpr(eq.lhs, .bit_or_);
+}
+
+test "phase 13 unary bitnot nests with negation" {
+    var result = try parseSource(
+        \\fn f(a: i64) -> i64 {
+        \\    return ~-a
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const root = (try moduleFn(result.module, 0)).body.stmts[0].return_.value;
+    const bitnot = try expectUnaryExpr(root, .bitnot);
+    _ = try expectUnaryExpr(bitnot.operand, .neg);
 }
 
 test "non associative comparison reports an error" {

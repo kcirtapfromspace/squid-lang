@@ -107,6 +107,12 @@ const RuntimeFns = struct {
     contract_violation_value: llvm.LLVMValueRef,
     integer_overflow_type: llvm.LLVMTypeRef,
     integer_overflow_value: llvm.LLVMValueRef,
+    divide_by_zero_type: llvm.LLVMTypeRef,
+    divide_by_zero_value: llvm.LLVMValueRef,
+    division_overflow_type: llvm.LLVMTypeRef,
+    division_overflow_value: llvm.LLVMValueRef,
+    shift_out_of_range_type: llvm.LLVMTypeRef,
+    shift_out_of_range_value: llvm.LLVMValueRef,
     str_eq_type: llvm.LLVMTypeRef,
     str_eq_value: llvm.LLVMValueRef,
     str_len_type: llvm.LLVMTypeRef,
@@ -410,6 +416,12 @@ const Codegen = struct {
             .contract_violation_value = llvm.addFunction(self.llvm_module, "squid_contract_violation", contract_type),
             .integer_overflow_type = overflow_type,
             .integer_overflow_value = llvm.addFunction(self.llvm_module, "squid_integer_overflow", overflow_type),
+            .divide_by_zero_type = overflow_type,
+            .divide_by_zero_value = llvm.addFunction(self.llvm_module, "squid_divide_by_zero", overflow_type),
+            .division_overflow_type = overflow_type,
+            .division_overflow_value = llvm.addFunction(self.llvm_module, "squid_division_overflow", overflow_type),
+            .shift_out_of_range_type = overflow_type,
+            .shift_out_of_range_value = llvm.addFunction(self.llvm_module, "squid_shift_out_of_range", overflow_type),
             .str_eq_type = str_eq_type,
             .str_eq_value = llvm.addFunction(self.llvm_module, "squid_str_eq", str_eq_type),
             .str_len_type = str_len_type,
@@ -728,6 +740,14 @@ const Codegen = struct {
         switch (node.op) {
             .add => return try self.emitOverflowIntrinsic("llvm.sadd.with.overflow.i64", lhs, rhs, node.span),
             .sub => return try self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", lhs, rhs, node.span),
+            .mul_ => return try self.emitOverflowIntrinsic("llvm.smul.with.overflow.i64", lhs, rhs, node.span),
+            .div_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .div_),
+            .rem_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .rem_),
+            .bit_and_ => return llvm.buildAnd(self.builder, lhs, rhs, "and"),
+            .bit_or_ => return llvm.buildOr(self.builder, lhs, rhs, "or"),
+            .bit_xor_ => return llvm.buildXor(self.builder, lhs, rhs, "xor"),
+            .shl_ => return self.emitCheckedShift(lhs, rhs, node.span, .shl_),
+            .shr_ => return self.emitCheckedShift(lhs, rhs, node.span, .shr_),
             .lt => return llvm.buildICmp(self.builder, llvm.int_slt, lhs, rhs, "lt"),
             .lte => return llvm.buildICmp(self.builder, llvm.int_sle, lhs, rhs, "lte"),
             .gt => return llvm.buildICmp(self.builder, llvm.int_sgt, lhs, rhs, "gt"),
@@ -746,8 +766,13 @@ const Codegen = struct {
 
     fn lowerUnary(self: *Codegen, node: ast.UnaryExpr) !llvm.LLVMValueRef {
         const value = try self.lowerExpr(node.operand);
-        const zero = llvm.constInt(self.i64_ty, 0, false);
-        return self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", zero, value, node.span);
+        return switch (node.op) {
+            .neg => blk: {
+                const zero = llvm.constInt(self.i64_ty, 0, false);
+                break :blk try self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", zero, value, node.span);
+            },
+            .bitnot => llvm.buildXor(self.builder, value, self.constI64(-1), "bitnot"),
+        };
     }
 
     fn lowerCall(self: *Codegen, expr: *const ast.Expr, node: ast.CallExpr) !llvm.LLVMValueRef {
@@ -1335,12 +1360,67 @@ const Codegen = struct {
         _ = llvm.buildCondBr(self.builder, overflow, fail_block, ok_block);
 
         llvm.positionBuilderAtEnd(self.builder, fail_block);
-        const runtime_args = [_]llvm.LLVMValueRef{ self.constI32(span.start), self.constI32(span.end) };
-        _ = llvm.buildCall2(self.builder, self.runtime.integer_overflow_type, self.runtime.integer_overflow_value, &runtime_args, "");
-        _ = llvm.buildUnreachable(self.builder);
+        self.emitRuntimeTrap(self.runtime.integer_overflow_type, self.runtime.integer_overflow_value, span);
 
         llvm.positionBuilderAtEnd(self.builder, ok_block);
         return value;
+    }
+
+    fn emitCheckedDivRem(self: *Codegen, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef, span: Span, op: ast.BinaryOp) llvm.LLVMValueRef {
+        const fn_current = self.current_fn orelse unreachable;
+        const zero_fail = llvm.appendBasicBlockInContext(self.context, fn_current, "div.zero.fail");
+        const nonzero = llvm.appendBasicBlockInContext(self.context, fn_current, "div.nonzero");
+        const overflow_fail = llvm.appendBasicBlockInContext(self.context, fn_current, "div.overflow.fail");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_current, "div.ok");
+
+        const is_zero = llvm.buildICmp(self.builder, llvm.int_eq, rhs, self.constI64(0), "div.is_zero");
+        _ = llvm.buildCondBr(self.builder, is_zero, zero_fail, nonzero);
+
+        llvm.positionBuilderAtEnd(self.builder, zero_fail);
+        self.emitRuntimeTrap(self.runtime.divide_by_zero_type, self.runtime.divide_by_zero_value, span);
+
+        llvm.positionBuilderAtEnd(self.builder, nonzero);
+        const lhs_min = llvm.buildICmp(self.builder, llvm.int_eq, lhs, self.constI64(std.math.minInt(i64)), "div.lhs_min");
+        const rhs_neg_one = llvm.buildICmp(self.builder, llvm.int_eq, rhs, self.constI64(-1), "div.rhs_neg_one");
+        const overflows = llvm.buildAnd(self.builder, lhs_min, rhs_neg_one, "div.overflows");
+        _ = llvm.buildCondBr(self.builder, overflows, overflow_fail, ok_block);
+
+        llvm.positionBuilderAtEnd(self.builder, overflow_fail);
+        self.emitRuntimeTrap(self.runtime.division_overflow_type, self.runtime.division_overflow_value, span);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        return switch (op) {
+            .div_ => llvm.buildSDiv(self.builder, lhs, rhs, "div"),
+            .rem_ => llvm.buildSRem(self.builder, lhs, rhs, "rem"),
+            else => unreachable,
+        };
+    }
+
+    fn emitCheckedShift(self: *Codegen, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef, span: Span, op: ast.BinaryOp) llvm.LLVMValueRef {
+        const fn_current = self.current_fn orelse unreachable;
+        const fail_block = llvm.appendBasicBlockInContext(self.context, fn_current, "shift.fail");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_current, "shift.ok");
+
+        const ge_zero = llvm.buildICmp(self.builder, llvm.int_sge, rhs, self.constI64(0), "shift.ge_zero");
+        const lt_bits = llvm.buildICmp(self.builder, llvm.int_slt, rhs, self.constI64(64), "shift.lt_bits");
+        const in_range = llvm.buildAnd(self.builder, ge_zero, lt_bits, "shift.in_range");
+        _ = llvm.buildCondBr(self.builder, in_range, ok_block, fail_block);
+
+        llvm.positionBuilderAtEnd(self.builder, fail_block);
+        self.emitRuntimeTrap(self.runtime.shift_out_of_range_type, self.runtime.shift_out_of_range_value, span);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        return switch (op) {
+            .shl_ => llvm.buildShl(self.builder, lhs, rhs, "shl"),
+            .shr_ => llvm.buildAShr(self.builder, lhs, rhs, "ashr"),
+            else => unreachable,
+        };
+    }
+
+    fn emitRuntimeTrap(self: *Codegen, fn_type: llvm.LLVMTypeRef, fn_value: llvm.LLVMValueRef, span: Span) void {
+        const runtime_args = [_]llvm.LLVMValueRef{ self.constI32(span.start), self.constI32(span.end) };
+        _ = llvm.buildCall2(self.builder, fn_type, fn_value, &runtime_args, "");
+        _ = llvm.buildUnreachable(self.builder);
     }
 
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef) anyerror!llvm.LLVMValueRef {

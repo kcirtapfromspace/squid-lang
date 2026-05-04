@@ -1,0 +1,21 @@
+fn fnv1a32(bytes: str) -> i64 {
+    let hash = 2166136261
+    let i = 0
+    while i < str_len(bytes) {
+        hash = hash ^ str_at(bytes, i)
+        hash = (hash * 16777619) & 4294967295
+        i = i + 1
+    }
+    return hash
+}
+
+fn main() !fs !alloc -> i64 {
+    let a = c_allocator()
+    let source = match read_file(a, "bench/fnv1a/input.txt") {
+        Result.ok(s) => s,
+        Result.err(_) => "",
+    }
+    let hash = fnv1a32(source)
+    str_free(a, source)
+    return hash
+}

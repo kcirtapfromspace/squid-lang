@@ -123,6 +123,24 @@ void squid_integer_overflow(uint32_t start, uint32_t end) {
     exit(1);
 }
 
+void squid_divide_by_zero(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: divide_by_zero at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
+void squid_division_overflow(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: division_overflow at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
+void squid_shift_out_of_range(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: shift_out_of_range at %u..%u\n", span_start, span_end);
+    fflush(stderr);
+    _exit(1);
+}
+
 int32_t squid_str_eq(const char* a, int64_t alen, const char* b, int64_t blen) {
     if (alen != blen) {
         return 0;

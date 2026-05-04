@@ -779,11 +779,11 @@ const Parser = struct {
     }
 
     fn parseComparison(self: *Parser) Allocator.Error!?*const ast.Expr {
-        var lhs = (try self.parseAdditive()) orelse return null;
+        var lhs = (try self.parseBitOr()) orelse return null;
 
         if (comparisonOp(self.currentKind())) |op| {
             const op_token = self.advance();
-            const rhs = (try self.parseAdditive()) orelse try self.dummyExpr(self.current().span);
+            const rhs = (try self.parseBitOr()) orelse try self.dummyExpr(self.current().span);
             lhs = try self.allocExpr(.{
                 .binary = .{
                     .op = op,
@@ -797,20 +797,148 @@ const Parser = struct {
             while (comparisonOp(self.currentKind()) != null) {
                 const extra_op = self.advance();
                 try self.addError(.unexpected_token, extra_op.span);
-                _ = (try self.parseAdditive()) orelse try self.dummyExpr(self.current().span);
+                _ = (try self.parseBitOr()) orelse try self.dummyExpr(self.current().span);
             }
         }
 
         return lhs;
     }
 
+    fn parseBitOr(self: *Parser) Allocator.Error!?*const ast.Expr {
+        var lhs = (try self.parseBitXor()) orelse return null;
+
+        while (true) {
+            const op = switch (self.currentKind()) {
+                .pipe => ast.BinaryOp.bit_or_,
+                else => break,
+            };
+
+            const op_token = self.advance();
+            const rhs = (try self.parseBitXor()) orelse try self.dummyExpr(self.current().span);
+            lhs = try self.allocExpr(.{
+                .binary = .{
+                    .op = op,
+                    .op_span = op_token.span,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .span = spanFromTo(exprSpan(lhs), exprSpan(rhs)),
+                },
+            });
+        }
+
+        return lhs;
+    }
+
+    fn parseBitXor(self: *Parser) Allocator.Error!?*const ast.Expr {
+        var lhs = (try self.parseBitAnd()) orelse return null;
+
+        while (true) {
+            const op = switch (self.currentKind()) {
+                .caret => ast.BinaryOp.bit_xor_,
+                else => break,
+            };
+
+            const op_token = self.advance();
+            const rhs = (try self.parseBitAnd()) orelse try self.dummyExpr(self.current().span);
+            lhs = try self.allocExpr(.{
+                .binary = .{
+                    .op = op,
+                    .op_span = op_token.span,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .span = spanFromTo(exprSpan(lhs), exprSpan(rhs)),
+                },
+            });
+        }
+
+        return lhs;
+    }
+
+    fn parseBitAnd(self: *Parser) Allocator.Error!?*const ast.Expr {
+        var lhs = (try self.parseShift()) orelse return null;
+
+        while (true) {
+            const op = switch (self.currentKind()) {
+                .amp => ast.BinaryOp.bit_and_,
+                else => break,
+            };
+
+            const op_token = self.advance();
+            const rhs = (try self.parseShift()) orelse try self.dummyExpr(self.current().span);
+            lhs = try self.allocExpr(.{
+                .binary = .{
+                    .op = op,
+                    .op_span = op_token.span,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .span = spanFromTo(exprSpan(lhs), exprSpan(rhs)),
+                },
+            });
+        }
+
+        return lhs;
+    }
+
+    fn parseShift(self: *Parser) Allocator.Error!?*const ast.Expr {
+        var lhs = (try self.parseAdditive()) orelse return null;
+
+        while (true) {
+            const op = switch (self.currentKind()) {
+                .lshift => ast.BinaryOp.shl_,
+                .rshift => ast.BinaryOp.shr_,
+                else => break,
+            };
+
+            const op_token = self.advance();
+            const rhs = (try self.parseAdditive()) orelse try self.dummyExpr(self.current().span);
+            lhs = try self.allocExpr(.{
+                .binary = .{
+                    .op = op,
+                    .op_span = op_token.span,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .span = spanFromTo(exprSpan(lhs), exprSpan(rhs)),
+                },
+            });
+        }
+
+        return lhs;
+    }
+
     fn parseAdditive(self: *Parser) Allocator.Error!?*const ast.Expr {
-        var lhs = (try self.parseUnary()) orelse return null;
+        var lhs = (try self.parseMultiplicative()) orelse return null;
 
         while (true) {
             const op = switch (self.currentKind()) {
                 .plus => ast.BinaryOp.add,
                 .minus => ast.BinaryOp.sub,
+                else => break,
+            };
+
+            const op_token = self.advance();
+            const rhs = (try self.parseMultiplicative()) orelse try self.dummyExpr(self.current().span);
+            lhs = try self.allocExpr(.{
+                .binary = .{
+                    .op = op,
+                    .op_span = op_token.span,
+                    .lhs = lhs,
+                    .rhs = rhs,
+                    .span = spanFromTo(exprSpan(lhs), exprSpan(rhs)),
+                },
+            });
+        }
+
+        return lhs;
+    }
+
+    fn parseMultiplicative(self: *Parser) Allocator.Error!?*const ast.Expr {
+        var lhs = (try self.parseUnary()) orelse return null;
+
+        while (true) {
+            const op = switch (self.currentKind()) {
+                .star => ast.BinaryOp.mul_,
+                .slash => ast.BinaryOp.div_,
+                .percent => ast.BinaryOp.rem_,
                 else => break,
             };
 
@@ -831,20 +959,23 @@ const Parser = struct {
     }
 
     fn parseUnary(self: *Parser) Allocator.Error!?*const ast.Expr {
-        if (self.currentKind() == .minus) {
+        const op = switch (self.currentKind()) {
+            .minus => ast.UnaryOp.neg,
+            .tilde => ast.UnaryOp.bitnot,
+            else => return self.parsePostfix(),
+        };
+        {
             const op_token = self.advance();
             const operand = (try self.parseUnary()) orelse try self.dummyExpr(self.current().span);
             return self.allocExpr(.{
                 .unary = .{
-                    .op = .neg,
+                    .op = op,
                     .op_span = op_token.span,
                     .operand = operand,
                     .span = spanFromTo(op_token.span, exprSpan(operand)),
                 },
             });
         }
-
-        return self.parsePostfix();
     }
 
     fn parsePostfix(self: *Parser) Allocator.Error!?*const ast.Expr {

@@ -11,7 +11,12 @@ const Comment = std.meta.Child(CommentSlice);
 
 const ExprClass = enum {
     comparison,
+    bit_or,
+    bit_xor,
+    bit_and,
+    shift,
     additive,
+    multiplicative,
     unary,
     primary,
 };
@@ -19,7 +24,12 @@ const ExprClass = enum {
 const ExprParent = union(enum) {
     none,
     unary,
+    binary_multiplicative: Side,
     binary_additive: Side,
+    binary_shift: Side,
+    binary_bit_and: Side,
+    binary_bit_xor: Side,
+    binary_bit_or: Side,
     binary_comparison,
 };
 
@@ -347,7 +357,7 @@ const Printer = struct {
                 try self.formatExpr(node.rhs, indent, self.binaryParent(node.op, .right));
             },
             .unary => |node| {
-                try self.writer.writeByte('-');
+                try self.writer.writeAll(unaryOpText(node.op));
                 try self.formatExpr(node.operand, indent, .unary);
             },
             .call => |node| {
@@ -716,19 +726,25 @@ const Printer = struct {
         return switch (parent) {
             .none => false,
             .unary => child_class != .primary,
-            .binary_additive => |side| switch (child_class) {
-                .comparison => true,
-                .additive => side == .right,
-                else => false,
-            },
-            .binary_comparison => child_class == .comparison,
+            .binary_multiplicative => |side| binaryExprNeedsParens(.multiplicative, child_class, side),
+            .binary_additive => |side| binaryExprNeedsParens(.additive, child_class, side),
+            .binary_shift => |side| binaryExprNeedsParens(.shift, child_class, side),
+            .binary_bit_and => |side| binaryExprNeedsParens(.bit_and, child_class, side),
+            .binary_bit_xor => |side| binaryExprNeedsParens(.bit_xor, child_class, side),
+            .binary_bit_or => |side| binaryExprNeedsParens(.bit_or, child_class, side),
+            .binary_comparison => binaryComparisonNeedsParens(child_class),
         };
     }
 
     fn binaryParent(self: *Printer, op: squid.BinaryOp, side: Side) ExprParent {
         _ = self;
         return switch (op) {
+            .mul_, .div_, .rem_ => .{ .binary_multiplicative = side },
             .add, .sub => .{ .binary_additive = side },
+            .shl_, .shr_ => .{ .binary_shift = side },
+            .bit_and_ => .{ .binary_bit_and = side },
+            .bit_xor_ => .{ .binary_bit_xor = side },
+            .bit_or_ => .{ .binary_bit_or = side },
             .eq, .neq, .lt, .lte, .gt, .gte => .binary_comparison,
         };
     }
@@ -873,12 +889,29 @@ const Printer = struct {
 fn exprClass(expr: *const squid.Expr) ExprClass {
     return switch (expr.*) {
         .binary => |node| switch (node.op) {
+            .mul_, .div_, .rem_ => .multiplicative,
             .add, .sub => .additive,
+            .shl_, .shr_ => .shift,
+            .bit_and_ => .bit_and,
+            .bit_xor_ => .bit_xor,
+            .bit_or_ => .bit_or,
             .eq, .neq, .lt, .lte, .gt, .gte => .comparison,
         },
         .unary => .unary,
         else => .primary,
     };
+}
+
+fn binaryExprNeedsParens(parent_class: ExprClass, child_class: ExprClass, side: Side) bool {
+    const parent_prec = @intFromEnum(parent_class);
+    const child_prec = @intFromEnum(child_class);
+    if (parent_prec > child_prec) return true;
+    if (parent_prec < child_prec) return false;
+    return side == .right;
+}
+
+fn binaryComparisonNeedsParens(child_class: ExprClass) bool {
+    return child_class == .comparison;
 }
 
 fn declStart(decl: squid.Decl) u32 {
@@ -963,12 +996,27 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
     return switch (op) {
         .add => "+",
         .sub => "-",
+        .mul_ => "*",
+        .div_ => "/",
+        .rem_ => "%",
+        .bit_and_ => "&",
+        .bit_or_ => "|",
+        .bit_xor_ => "^",
+        .shl_ => "<<",
+        .shr_ => ">>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",
         .lte => "<=",
         .gt => ">",
         .gte => ">=",
+    };
+}
+
+fn unaryOpText(op: squid.UnaryOp) []const u8 {
+    return switch (op) {
+        .neg => "-",
+        .bitnot => "~",
     };
 }
 

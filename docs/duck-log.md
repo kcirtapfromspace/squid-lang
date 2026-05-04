@@ -13523,3 +13523,455 @@ Local verification:
 
 **Phase 12 ready for commit.**
 
+
+---
+
+## Phase 13 Round 1 — Design proposal (Claude)
+
+Phase 12 string ops shipped at commit `e9cec79` (5 new byte-level builtins + `NumError` synth enum + `bench/wordfreq`). `RESUME.md:108-122` locks Phase 13 scope as **arithmetic + bit ops** — the sixth of the eight gating items between today's Zig-hosted compiler and a Squid compiler written in Squid (`SQUID.md:55-70`). Phase 13 ships `*` `/` `%` (the three missing arithmetic ops) and `&` `|` `^` `<<` `>>` `~` (bit ops). Without these, the self-hosted lexer cannot do span arithmetic (`token_end - token_start` works but `(line_index + 1) * line_size` doesn't), the self-hosted hash map cannot reimplement FNV-1a (needs `*` and `^`), the self-hosted parser cannot pack tag bits into u32 type-handles, and length-prefix mangling math (`base_name.len * 10 + digit`) is unspellable.
+
+Today's binary-op surface is locked at `src/ast.zig:177-186` (`BinaryOp = { add, sub, eq, neq, lt, lte, gt, gte }`), `src/parser.zig:807-831` (`parseAdditive`) + `:781-805` (`parseComparison`), `src/type_check.zig:1133-1160` (arith / cmp arms), `src/interpreter.zig:509-547` (binary eval), `src/codegen_llvm.zig:725-745` (binary lowering), `src/formatter.zig:13-24` + `:728-733` + `:875-878` + `:962-973` (precedence-class machinery + op text). Phase 5's checked-arithmetic stance is locked at `src/codegen_llvm.zig:729-730` via `llvm.sadd.with.overflow.i64` / `llvm.ssub.with.overflow.i64`. Phase 13 extends every one of those sites; no new AST shape beyond extending `BinaryOp`'s tag set and adding one new `UnaryOp` (`bitnot`).
+
+**Proposed Phase 13 scope**: 8 new binary operators (`*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`) + 1 new unary operator (`~`) + 2 new runtime traps (`divide_by_zero`, `division_overflow` for INT64_MIN / -1) + 4 new lexer token kinds (`star`, `slash`, `percent`, `tilde` — the bit ops `&` `|` `^` `<<` `>>` need `amp`, `pipe`, `caret`, `lshift`, `rshift`) so 9 new tokens total + 2 new diagnostic codes (`CGN_DIVIDE_BY_ZERO_TRAP`, `CGN_DIVISION_OVERFLOW_TRAP` — same fail-fast trap-code shape as `integer_overflow`) + 1 new bench fixture (`bench/fnv1a` reimplementing FNV-1a string hash in pure Squid) + extended docs (`docs/codegen.md` arithmetic + bit ops section, `docs/stdlib.md` updated with the new operator table). NO new keywords (the 9 new ops are pure punctuation), NO new statement forms, NO compound-assignment operators (`+=` / `-=` / `*=` etc. — defer; user writes `x = x + y`).
+
+NO floating-point ops in v0 (Squid has no float type today; separate phase, possibly Phase 16+). NO arbitrary-precision integers. NO unsigned integer type (i64 is the only integer; `<<` / `>>` arithmetic-shift for negative LHS is a per-LLVM-spec sign-extending right shift, lock as locked semantics). NO power operator `**` (defer; user writes a small `pow` fn). NO logical `&&` / `||` boolean operators (would conflict with bitwise `&` / `|` in non-bool contexts; v0 keeps `match` / `if-else` for short-circuit boolean composition; revisit when contracts ergonomics surface real demand per `RESUME.md` Phase 4.6 deferrals).
+
+### Why arithmetic + bit ops is the right Phase 13 scope (vs. alternatives)
+
+The remaining gating items in `SQUID.md:55-70`, scored against "what is the smallest scope that materially advances self-hosting":
+
+- **`write_file` / `spawn_process` (Phase 14 candidate).** Independent. Compiler-driver-level need — only matters once the self-hosted compiler emits `.ll` and shells out to `clang`. The lexer / parser / typecheck / hash-quality phases of the self-hosted compiler don't write files or spawn. Defer.
+- **Backend FFI vs. C-source emit (Phase 15).** Terminal. Don't reorder.
+- **Closures / first-class fn types** (post-self-hosting v1, `SQUID.md:75-79`). Out-of-scope; defer to Phase 16+.
+
+Arithmetic + bit ops is the right Phase 13 scope. It's **the smallest scope that unblocks hashing-quality, span arithmetic, and tag encoding in the self-hosted compiler** — exactly the surface a Squid lexer/parser/typecheck/codegen needs. Phases 14–15 will pile onto a per-file structure (Phase 11) with a string-aware stdlib (Phase 12) plus arithmetic (Phase 13).
+
+### Five design questions named in `RESUME.md` (Q1-Q5, locked here for Codex to confirm/push back)
+
+#### Q1: Op count
+
+**Locked: 9 new operators (`*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `~`).** Ship all 9 in v0 to avoid awkward "this op didn't make it" gaps mid-self-host. Specifically:
+
+| Op | Token kind(s) | Semantics |
+|---|---|---|
+| `*` | `star` | i64 multiplication, checked overflow (trap on `INT64_MIN * -1` etc.) |
+| `/` | `slash` | i64 signed division, traps on divisor=0 and on `INT64_MIN / -1` |
+| `%` | `percent` | i64 signed remainder, traps on divisor=0 and on `INT64_MIN % -1` (per C99 undefined behavior; trap conservatively) |
+| `&` | `amp` | i64 bitwise AND, no overflow |
+| `\|` | `pipe` | i64 bitwise OR, no overflow |
+| `^` | `caret` | i64 bitwise XOR, no overflow |
+| `<<` | `lshift` | i64 logical left shift; shift count outside `[0, 63]` traps as `division_overflow`-style fail-fast — wait, actually, lock SEPARATE: see Q-shift below |
+| `>>` | `rshift` | i64 arithmetic right shift (sign-extending); shift count outside `[0, 63]` traps |
+| `~` | `tilde` | i64 bitwise complement; no traps |
+
+**Why all 9 and not defer `~`**: Codex Phase 13 Q1 question is "defer `~`?" The self-hosted compiler's tag-encoding code uses `tag = ~mask & raw_word` to clear bit positions; the alternative `tag = (raw_word ^ mask)` only works if mask has all bits set in the target positions. `~` is independent and small (~10 LOC across lexer/parser/typecheck/interpreter/codegen). Lean: ship.
+
+**Why no `**` (power)**: v0 user-facing math is arithmetic + bitwise. Power is rarely needed in compiler bootstrap; user writes a tiny `pow` fn. Defer.
+
+**Why no compound-assignment**: each `x += y` desugars to `x = x + y`. Adding 9 new compound forms would ~doubling parser binary-op surface. Defer.
+
+#### Q2: Overflow semantics
+
+**Locked: same checked-arithmetic stance as Phase 5 (`+` / `-`).** Specifically:
+- **`*`**: emit `llvm.smul.with.overflow.i64`; on overflow, call `squid_integer_overflow(span_start, span_end)` (existing trap). Interpreter uses Zig `@mulWithOverflow`.
+- **`/`**: emit two pre-checks before `sdiv`: (1) `rhs == 0` → call new `squid_divide_by_zero(span_start, span_end)`; (2) `lhs == INT64_MIN && rhs == -1` → call new `squid_division_overflow(span_start, span_end)`. Interpreter performs the same two checks before `@divTrunc`. Both traps are fail-fast `_exit(1)` (no Result-typed return; division-by-zero is a programming bug).
+- **`%`**: same two pre-checks as `/`, then `srem`. Interpreter uses `@rem` (NOT `@mod` — Squid `%` is C-style truncated remainder, sign of result matches sign of dividend). The INT64_MIN-by--1 case for `%` is C99 undefined behavior; trap conservatively for parity with `/`.
+- **`<<` / `>>`**: shift count must be in `[0, 63]`. Out-of-range count → trap as new `squid_shift_out_of_range(span_start, span_end)`. Locked sign-extending arithmetic right shift for `>>`. NOTE: this adds a third new trap. Updating Q4 below.
+- **`&` / `|` / `^` / `~`**: no traps possible.
+
+**Why fail-fast trap and not Result-typed**: divide-by-zero and shift-out-of-range are programming bugs, not domain errors. Result-typing them would force every arithmetic call site to match — same bad-ergonomics argument as Phase 12 `str_split` empty-sep.
+
+**Why `@rem` and not `@mod` for `%`**: Rust's `%` is `rem` (sign-of-dividend), Zig's `%` is also `rem` for signed. C99 likewise. Squid follows. The "modulo" sign convention can be expressed as `((a % b) + b) % b` if needed.
+
+**Why trap shift-out-of-range**: LLVM's `shl` / `ashr` on i64 is undefined behavior for shift counts ≥ 64 or negative. Without a trap, `x << 100` would silently produce poison. Conservative trap matches the project's "no hidden footguns" stance.
+
+#### Q3: Operator precedence
+
+**Locked: Rust-style precedence (NOT C-style).** The new precedence tower from highest to lowest:
+
+```
+1. primary (literals, idents, calls, parens)
+2. unary (`-`, `~`)
+3. multiplicative (`*`, `/`, `%`)
+4. additive (`+`, `-`)
+5. shift (`<<`, `>>`)
+6. bit-and (`&`)
+7. bit-xor (`^`)
+8. bit-or (`|`)
+9. comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) — non-associative (single arm only, existing `unexpected_token` recovery)
+```
+
+All binary operators are **left-associative** (matches C, Rust, Zig). Comparison stays single-arm-only (Phase 1 lock — `a < b < c` is a parse error).
+
+**Why Rust and not C**: in C, `a & b == c` parses as `a & (b == c)` (precedence inversion footgun). Rust hoists comparison below all bit ops so `flags & MASK == EXPECTED` parses as `(flags & MASK) == EXPECTED`. Squid's "LLM ergonomics" / "no hidden footguns" stance prefers Rust. Bonus: Rust precedence is what ChatGPT et al. emit by default for this style of code, so an LLM-written Squid program is more likely to parse the way the LLM expected.
+
+**Concrete parser change**: extend the recursive-descent chain. Today: `parseExpression → parseComparison → parseAdditive → parseUnary → parsePostfix → parsePrimary`. New: `parseExpression → parseComparison → parseBitOr → parseBitXor → parseBitAnd → parseShift → parseAdditive → parseMultiplicative → parseUnary → parsePostfix → parsePrimary`. Each new layer is a 5-line copy of `parseAdditive`'s shape. Plus extend `parseUnary` to handle `~`.
+
+**Existing precedence parens behavior**: `parsePrimary` already handles `lparen … rparen` parenthesized sub-expressions (`src/parser.zig:1240-1260` area). No change to that arm.
+
+**Formatter parens**: extend `ExprClass` from `{ comparison, additive, unary, primary }` to `{ comparison, bit_or, bit_xor, bit_and, shift, additive, multiplicative, unary, primary }` (8 levels). `binaryParent` and `exprClass` both grow new arms. `exprNeedsParens` extends to wrap the new precedence relationships. Round-trip tests pin this.
+
+#### Q4: Diagnostic surface
+
+**Locked: +3 new diagnostic codes (UPDATED from RESUME.md's "+2" estimate).** Per-phase counts: 4 LEX + 19 PRS + 36 TYP + 3 EFF + **9** CGN + 3 IMP = **74** (was 71). The 3 new codes:
+
+- `CGN_DIVIDE_BY_ZERO_TRAP` — runtime trap fired when `/` or `%` divisor is 0. Fields: `span` (op span). Same shape as existing `integer_overflow` trap (Phase 5).
+- `CGN_DIVISION_OVERFLOW_TRAP` — runtime trap fired when `INT64_MIN / -1` or `INT64_MIN % -1`. Fields: `span` (op span).
+- `CGN_SHIFT_OUT_OF_RANGE_TRAP` — runtime trap fired when shift count is outside `[0, 63]`. Fields: `span` (op span), `count` (the bad shift value).
+
+**Why diagnostic codes for traps**: Phase 5 set the precedent. `integer_overflow` is a runtime trap but has a JSON code so tools (LSP / diagnostic JSON consumers) can pin it. The same machinery emits the runtime trap text on stderr; the diagnostic code is the stable identifier for the trap kind. New codes in `src/diagnostics.zig` `RuntimeKind` enum (or whichever enum holds `integer_overflow` today) plus their stringification in `src/diagnostics_json.zig`. Mirrors the `str_oob_at` / `str_oob_slice` / `alloc_failed` / `str_split_empty_sep` runtime trap kinds (which have RuntimeErrorKind enum entries but emit plain-text trap lines on stderr per `src/main.zig:417-422`).
+
+Wait — re-reading `src/main.zig:417-422`: those runtime traps emit text via the `runtime_error` arm in `cmdRun`, NOT via the diagnostic JSON code path. Trap text format is `runtime error: <kind> at <span>` for the default arm at `:424-428`. The "+0/+2/+3 diagnostic codes" question depends on whether traps need formal diagnostic codes or just `RuntimeErrorKind` enum entries.
+
+**Reframed Q4 answer**: +0 new `*ErrorKind`-enum-resident diagnostic codes (the JSON-keyed catalog stays at 71). +3 new `RuntimeErrorKind` variants in `src/interpreter.zig:11-32` (`divide_by_zero`, `division_overflow`, `shift_out_of_range`). +3 new C runtime trap helpers (`squid_divide_by_zero`, `squid_division_overflow`, `squid_shift_out_of_range`). Per-phase diagnostic code counts unchanged: **71**. Codex should confirm this read of the JSON-codes-vs-runtime-traps distinction; my read is the JSON catalog tracks compile-time/static errors only, runtime traps are stderr-text-only and don't add to the diagnostic JSON code count.
+
+#### Q5: Bench corpus extension
+
+**Locked: +1 bench fixture `bench/fnv1a`.** FNV-1a string hash benchmark in pure Squid using new `*` and `^`. Reads `bench/fnv1a/input.txt` (a fixed corpus, possibly the same `input.txt` from `bench/wordfreq` for cross-bench comparison), runs FNV-1a hash over the bytes, prints the final 64-bit hash on stdout. Matches the FNV-1a hash already in `runtime/squid_runtime.c:445+` (Phase 10 HashMap key hashing) — print-byte-equal between the Squid impl and a C oracle. Squid + C + Rust + Zig implementations + harness wiring (mirrors existing `bench/wordfreq` shape from Phase 12). Wires into `bench/run.zig:15-22` row schema.
+
+**Why FNV-1a specifically**: it exercises `*` (multiply by FNV prime `0x100000001b3`), `^` (XOR with byte), and i64 arithmetic in a tight loop. Single bench, max coverage of the new arithmetic + bit-op surface in a real-world hashing kernel. Cross-checks the C runtime FNV-1a impl byte-equally.
+
+### AST + parser changes — minimal but surface-extending
+
+Phase 13 introduces no new AST shape — just extends `BinaryOp` and `UnaryOp` enums and the parser precedence chain. Specifically:
+
+- `src/ast.zig:177-186` — extend `BinaryOp` from 8 to 16 variants: `add, sub, mul, div, rem, bitand, bitor, bitxor, shl, shr, eq, neq, lt, lte, gt, gte`. (Order chosen to group by precedence class but the ordering is arbitrary; existing call sites switch exhaustively.)
+- `src/ast.zig:196-198` — extend `UnaryOp` from 1 to 2 variants: `neg, bitnot`.
+- `src/token.zig:6-51` — add 9 new token kinds: `star, slash, percent, amp, pipe, caret, lshift, rshift, tilde`.
+- `src/lexer.zig:80-140` — add 9 single-char / two-char tokenizer arms. `<<` and `>>` need 2-char lookahead (parallel to existing `==` / `!=` / `<=` / `>=` / `->` / `=>`). The `<` and `>` single-char comparison ops still tokenize as `lt` / `gt` when not followed by `<` / `>`; lexer disambiguates in 2 chars of peek. Note: `>>` lexing inside generic types (e.g., `Result(Vec(i64), str)>` with paren-style — Squid uses `(...)` for type args, NOT `<...>` like Rust, per Phase 9 `RESUME.md:204-205`'s lock; angle brackets are used only at the **fn-decl** site `<T, U>`, where `>>` won't appear because the parser is in fn-decl-header-mode and explicitly looks for single `>`. So no `Result<Vec<i64>>` ambiguity. NOT an issue. But the fn-decl parser at `parseFnTypeParams` should be audited to confirm; its use of `gt` as single-char close is fine, and `>>` will only tokenize where the lexer is in expression-mode.
+- `src/parser.zig:777-848` — extend the parsePrecedence chain. Insert `parseMultiplicative` between `parseAdditive` and `parseUnary`. Insert `parseShift` between `parseAdditive` and `parseComparison`. Insert `parseBitAnd` / `parseBitXor` / `parseBitOr` between `parseShift` and `parseComparison` (3 layers). `parseUnary` extended to handle `tilde` analogous to `minus`.
+
+### Type-check changes (`src/type_check.zig`)
+
+- `:1133` arith arm extended with `mul, div, rem, bitand, bitor, bitxor, shl, shr` cases. All 8 require both operands to be `i64`; emit `arith_requires_i64` on mismatch (existing diagnostic; same pattern as `add` / `sub`). Return type `i64` for all.
+- `:1147` cmp arm unchanged.
+- `src/type_check.zig` unary arm — extend `neg_requires_i64` arm pattern to also handle `bitnot` (same diagnostic, same arity-1 i64 requirement).
+
+NO new diagnostic codes from typecheck. The existing `arith_requires_i64` covers all 8 new binary arithmetic/bit ops; the existing `neg_requires_i64` covers `bitnot` (rename to `unary_requires_i64`? Defer — adding a rename is bigger than the win). Codex critique should weigh whether to rename or keep `neg_requires_i64` as the catch-all unary diagnostic.
+
+### Effect-check changes — none
+
+All 9 new operators are pure (no `!io`, `!alloc`, etc.). The 3 new traps (`divide_by_zero`, `division_overflow`, `shift_out_of_range`) are programming-bug fail-fast traps, NOT effects in the v0 effect set (per Phase 5 / Phase 12 stance: traps are not effects).
+
+### Interpreter changes (`src/interpreter.zig`)
+
+- `:11-32` extend `RuntimeErrorKind` with 3 new variants: `divide_by_zero, division_overflow, shift_out_of_range`.
+- `:495-547` extend `evalBinary` with arms for `mul, div, rem, bitand, bitor, bitxor, shl, shr`. Each i64-checks both operands (return `type_mismatch_arith` if either isn't i64), then applies the op. Mul uses `@mulWithOverflow`. Div/rem pre-check rhs==0 → `divide_by_zero`, then lhs==`INT64_MIN` && rhs==`-1` → `division_overflow`, then `@divTrunc` / `@rem`. Shift pre-checks `rhs >= 0` and `rhs < 64` → `shift_out_of_range` otherwise; then `@shlExact` won't work for arithmetic shift, so use `lhs << @intCast(rhs)` + cast for shl, `lhs >> @intCast(rhs)` for shr (Zig's `>>` on signed integers is arithmetic shift, matches LLVM `ashr`).
+- `:469-487` extend unary arm with `bitnot` case: `~n = ~lhs.int` (Zig `~` on signed i64 flips all bits, same as LLVM `xor lhs, -1`).
+
+Span attribution for the 3 new traps follows `integer_overflow` pattern: `span` = the binary expression's span (`node.span`).
+
+### Codegen changes (`src/codegen_llvm.zig`)
+
+- `:725-745` extend `lowerBinary` switch with arms for the 8 new binary ops:
+  - `mul`: `emitOverflowIntrinsic("llvm.smul.with.overflow.i64", lhs, rhs, span)` (parallel to add/sub).
+  - `div`: emit two pre-check basic blocks (rhs-zero → trap, then lhs-INT64_MIN && rhs--1 → trap), then `llvm.buildSDiv(builder, lhs, rhs, "div")`.
+  - `rem`: same two pre-checks as div, then `llvm.buildSRem(builder, lhs, rhs, "rem")`.
+  - `bitand`: `llvm.buildAnd(builder, lhs, rhs, "and")`.
+  - `bitor`: `llvm.buildOr(builder, lhs, rhs, "or")`.
+  - `bitxor`: `llvm.buildXor(builder, lhs, rhs, "xor")`.
+  - `shl`: pre-check `rhs >= 0 && rhs < 64` else trap, then `llvm.buildShl(builder, lhs, rhs, "shl")`.
+  - `shr`: same pre-check, then `llvm.buildAShr(builder, lhs, rhs, "ashr")`.
+- `:747-751` extend `lowerUnary` with `bitnot` case: `llvm.buildXor(builder, value, llvm.constInt(self.i64_ty, -1, true), "bitnot")`.
+- New runtime fn declarations (`squid_divide_by_zero`, `squid_division_overflow`, `squid_shift_out_of_range`) registered in `Runtime.init` (`src/codegen_llvm.zig:404-470` area).
+- New helper `emitDivisionTraps(lhs, rhs, span)` that emits the 2-check pre-block sequence and returns control to the post-check block. Similar shape to `emitOverflowIntrinsic` but with sequential rather than intrinsic-derived trap.
+
+### Runtime changes (`runtime/squid_runtime.c`)
+
+3 new trap helpers (parallel to `squid_alloc_failed` / `squid_integer_overflow` / `squid_str_split_empty_sep`):
+
+```c
+void squid_divide_by_zero(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: divide_by_zero at %u..%u\n", span_start, span_end);
+    exit(1);
+}
+
+void squid_division_overflow(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: division_overflow at %u..%u\n", span_start, span_end);
+    exit(1);
+}
+
+void squid_shift_out_of_range(uint32_t span_start, uint32_t span_end) {
+    fprintf(stderr, "runtime error: shift_out_of_range at %u..%u\n", span_start, span_end);
+    exit(1);
+}
+```
+
+All 3 follow the existing trap text format and are byte-equal to the interpreter's default-format trap-text emit at `src/main.zig:424-428`.
+
+### Formatter changes (`src/formatter.zig`)
+
+- `:12-17` extend `ExprClass` from 4 to 9 variants: `comparison, bit_or, bit_xor, bit_and, shift, additive, multiplicative, unary, primary`.
+- `:19-24` extend `ExprParent` to mirror, adding 4 new variants for `binary_multiplicative, binary_shift, binary_bit_and, binary_bit_xor, binary_bit_or` (each carries `Side`).
+- `:728-733` extend `binaryParent` with arms for the 8 new ops.
+- `:875-878` extend `exprClass` switch.
+- `:962-973` extend `binaryOpText` with the 8 new op strings (`*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`).
+- `:713-725` extend `exprNeedsParens` with the new precedence relationships. Concretely: parent precedence-class > child precedence-class → no parens; parent < child → no parens; parent == child → parens on right side only (left-associativity).
+
+Round-trip fmt tests (`tests/cases/fmt/*.sq`) pin canonical formatting of each new op alone and in nested expressions of mixed precedence (e.g., `a + b * c == d & e`, `a << b | c >> d`).
+
+### LSP changes (`src/lsp.zig`)
+
+The LSP hover machinery (`HoverTarget` machinery from Phase 9/4.7) walks expressions but doesn't case-analyze on `BinaryOp` variant text — it reads types, not op strings. No changes expected. Confirm no `.add` / `.sub` literal references.
+
+### Diagnostics changes (`src/diagnostics.zig` + `src/diagnostics_json.zig`)
+
+- `src/interpreter.zig:11-32` `RuntimeErrorKind` extended with 3 new variants (already covered above).
+- `src/main.zig:401-432` `runtime_error` text-emit arm gains nothing new (the default `runtime error: <kind> at <span>` emit at `:424-428` covers all 3 new kinds via `@tagName(e.kind)`).
+- `src/diagnostics.zig` and `src/diagnostics_json.zig` JSON catalog unchanged. Per-phase diagnostic code counts: 4 LEX + 19 PRS + 36 TYP + 3 EFF + 6 CGN + 3 IMP = **71** (unchanged from Phase 12).
+
+### Builtin table changes — none
+
+No new builtins. The existing `c_allocator` / `print` / `now` / `read_file` / `str_*` / `vec_*` / `hashmap_*` / `int_to_str` set is unchanged. All 9 new ops are syntactic.
+
+### Test corpus expansion
+
+Estimated test count delta:
+
+- **Lexer tests** (`tests/lexer_test.zig`): +9 tests, one per new token kind. Each pins single-char or two-char tokenization and span end.
+- **Parser tests** (`tests/parser_test.zig`): +12 tests covering single-op parse, precedence pins (mul-vs-add, shift-vs-add, bit-vs-shift, bit-vs-cmp), associativity (left-assoc on each new layer), and `~` unary.
+- **Type-check tests** (`tests/type_check_test.zig`): +6 tests — one per new arith op that exercises `arith_requires_i64`, plus one for `bitnot` exercising `neg_requires_i64`.
+- **Effect-check tests**: +0 (all new ops are pure).
+- **Interpreter tests** (`tests/interpreter_test.zig`): +18 tests — one per new binary op exercising the happy path, plus `divide_by_zero`, `division_overflow` (`INT64_MIN / -1`, `INT64_MIN % -1`), `shift_out_of_range` (negative + too-big), `mul_overflow` (`INT64_MAX * 2`), `bitnot` happy path.
+- **Codegen tests** (`tests/codegen_test.zig`): +18 tests parallel to interpreter (codegen-parity).
+- **Formatter tests** (`tests/formatter_test.zig`): +6 tests pinning round-trip on each new precedence boundary.
+- **CLI tests** (`tests/cli_test.zig`): +0 (no new CLI surface).
+- **Diagnostics codes test** (`tests/diagnostics_codes_test.zig`): +0 (no new codes).
+- **LSP tests** (`tests/lsp_test.zig`): +0 (no new LSP surface).
+
+**Total estimated delta: ~+69 default tests (lexer + parser + typecheck + interpreter + formatter), ~+18 LLVM codegen tests.** Target test counts: **~623 default** (554 + 69 = 623, ±3 band → 620-626), **~630 LLVM** (612 + 18 = 630, ±3 band → 627-633).
+
+This is a large delta — driven by op-count × test-class fanout (9 ops × ~3 tests-per-op average). Codex critique should weigh whether the test count is realistic or padded; my estimate is upper-bound and might land in the 615-625 range.
+
+### Locked decisions summary (Q1-Q5)
+
+1. **Q1 op count**: 9 new ops (`*` `/` `%` `&` `|` `^` `<<` `>>` `~`). Ship all; no defer.
+2. **Q2 overflow**: checked everywhere (`smul.with.overflow.i64`, div/rem dual-trap, shift range check). Fail-fast traps; not Result-typed.
+3. **Q3 precedence**: Rust-style 9-layer tower (mul > add > shift > and > xor > or > cmp). Comparison stays single-arm-only.
+4. **Q4 diagnostics**: +0 JSON-catalog codes. +3 RuntimeErrorKind variants (`divide_by_zero`, `division_overflow`, `shift_out_of_range`).
+5. **Q5 bench**: +1 fixture `bench/fnv1a` (FNV-1a string hash in pure Squid, cross-checked byte-equal vs C runtime FNV-1a).
+
+### Asks for Codex Round 1 critique
+
+Specifically push back or confirm on:
+
+- **Q3 precedence.** Rust-style or C-style? Phase 13 lean is Rust because of the `flags & MASK == EXPECTED` footgun. C-style would require the user to write `(flags & MASK) == EXPECTED`. But Rust-style might surprise C/Zig users who expect bitops at higher-than-comparison precedence. Codex weigh in.
+- **Q4 diagnostics framing.** Is the JSON-codes-vs-RuntimeErrorKind distinction correct? Re-reading `src/main.zig:401-432`, runtime trap text is emitted purely via stderr; no JSON code is emitted at trap time. The JSON catalog tracks compile-time errors only. So +3 RuntimeErrorKind / +0 JSON codes is the right framing — confirm.
+- **Q2 INT64_MIN / -1 trap for `%`.** C99 says `INT64_MIN % -1` is undefined behavior (because `INT64_MIN / -1` overflows). LLVM `srem` follows the same UB. Trap conservatively (matches `/` behavior). Confirm.
+- **Q2 shift-out-of-range trap.** LLVM `shl` / `ashr` on i64 with shift count ≥ 64 or negative is poison. Trap conservatively. Confirm trap kind name (`shift_out_of_range`) is good — alternatives: `shift_count_invalid`, `shift_amount_oob`.
+- **Q2 `>>` arithmetic vs logical.** Locked arithmetic right shift (sign-extending). Rust uses arithmetic shift on signed. Squid has only signed i64. Confirm. Logical right shift on negative i64 isn't expressible in v0; if needed, user does `((x as u64) >> n) as i64` once Squid grows unsigned types (Phase 16+).
+- **Q3 `~` (tilde) precedence.** Locked at unary level alongside `-`. Some langs put `~` at primary. Locked at unary for parse-tree consistency with `-`.
+- **Test count band.** Lock the ±3 band around my estimate of **623 default / 630 LLVM**. Codex confirm or propose tighter target.
+- **Bench scope.** `bench/fnv1a` is the right shape (single bench, max op coverage). Codex weigh whether also adding a `bench/bitcount` or similar.
+- **`>>` lexing inside generic-fn-decl**. The parser's `parseFnTypeParams` looks for single `>` close-bracket. Squid uses paren-style `(...)` for type instantiation in expressions, so `Vec(i64)>` won't appear — but `fn foo<T, U>(...)` is the only place `>` appears as a closer. Could `>>` ever lex where `>` is expected? My read: no, because `>>` only occurs in expression context, and fn-decl `>` is always followed by `(`. Confirm.
+- **`~` in fmt round-trip**. New `binaryOpText` extension — does the formatter need to add a `unaryOpText` helper? Today only `-` exists, formatted as `-x`. Extending with `~x` requires ~3 LOC. Confirm.
+- **`/` and `%` overflow-trap semantics in the optimizer.** LLVM's `sdiv` / `srem` are UB on the trap conditions. The pre-check basic blocks must emit the trap call BEFORE the `sdiv` / `srem` — otherwise LLVM may speculatively reorder. Phase 5's overflow intrinsic handles this implicitly because the intrinsic returns `{i64, i1}`. Phase 13 div/rem must use explicit basic-block branches. Codex audit the reordering risk.
+- **`bench/fnv1a` cross-impl byte-equal output target.** The C runtime FNV-1a impl uses initial seed `0xcbf29ce484222325ULL` and prime `0x100000001b3ULL`. The Squid impl must use the same constants. Locked: print byte-equal hash output across all 4 impls (Squid / C / Rust / Zig).
+
+### Codex (Round 1 critique)
+
+Sandbox is read-only here, so emitting stdout.
+
+**Critical** (blocks lock — must address before Round 2)
+
+- `bench/fnv1a` cannot be byte-equal to the current runtime's 64-bit FNV-1a under checked signed `i64`. Runtime uses unsigned wrapping state and constants (`runtime/squid_runtime.c:499-504`), Squid literals reject values above `i64::MAX` (`src/parser.zig:1203-1208`), and checked arithmetic is the established codegen model (`src/codegen_llvm.zig:729-730`). Fix: keep one `bench/fnv1a`, but lock it to a checked-i64-safe oracle, e.g. 32-bit FNV-1a with `& 4294967295` after multiply, across Squid/C/Rust/Zig. Drop "byte-equal to runtime C 64-bit FNV-1a." Do not add `bench/bitcount`.
+
+**Important** (don't block lock but should land in Round 2)
+
+- `~` formatting needs an explicit unary op text path. Formatter currently hardcodes `-` for every unary expr (`src/formatter.zig:349-351`). Fix: add `unaryOpText(.neg="-", .bitnot="~")` and round-trip tests.
+- Formatter precedence rule must be corrected before implementation. Existing additive parents wrap lower-precedence comparison children (`src/formatter.zig:719-724`) with classes ordered low-to-high (`src/formatter.zig:12-16`). Fix: parent tighter than child needs parens; child tighter does not; equal precedence wraps RHS for left-assoc, with comparison kept non-assoc.
+- LLVM `/` and `%` must build `sdiv`/`srem` only in the checked continuation block. Current `lowerBinary` only pre-lowers operands (`src/codegen_llvm.zig:725-727`); the safe shape is the overflow helper's branch-to-trap/ok structure (`src/codegen_llvm.zig:1332-1343`). Fix: no `sdiv`/`srem` instruction before zero and `INT64_MIN/-1` checks.
+- Test count target is padded as an acceptance lock. Existing tests group many token/subcase checks inside one `test` (`tests/lexer_test.zig:71-79`, `tests/interpreter_test.zig:1363-1425`). Fix: treat `623/630 ±3` as an estimate, or lock coverage bullets instead of exact default count.
+- Do not rename the stable JSON diagnostic code for `neg_requires_i64`; broaden the human text. The code is currently `TYP_NEG_REQUIRES_I64` (`src/diagnostics.zig:673`) and typechecker emits that union arm (`src/type_check.zig:1208-1214`), but prose says "negation requires" (`src/diagnostics.zig:231`). Fix: keep catalog stable, change message to "unary operator requires `i64`."
+- Remove the stale "shift count field" framing unless adding special-case text in both paths. Runtime errors have only generic optional fields (`src/interpreter.zig:34-42`), and default stderr emits only kind/span (`src/main.zig:423-428`). Fix: lock no count payload for `shift_out_of_range`.
+
+**Nit** (address if cheap, otherwise log)
+
+- Add a lexer regression that `/` tokenization does not steal `//` comments. The comment branch is before single-token punctuation (`src/lexer.zig:88-93`, `src/lexer.zig:126-140`). Fix: test both `/` and `//`.
+
+**Green Checks**
+
+- Rust-style precedence is the right call: bitwise operators should bind tighter than comparison.
+- Q4 reframed correctly: +0 JSON-catalog codes, +3 RuntimeErrorKind variants.
+- Trap names are good: `divide_by_zero`, `division_overflow`, `shift_out_of_range`.
+- Ship `~` in Phase 13 (small surface, useful).
+- Trap `INT64_MIN % -1`, use truncated remainder semantics.
+- `>>` should be arithmetic/sign-extending (Squid is signed-only).
+- `~` belongs at unary precedence alongside `-`.
+- `>>` has no valid generic-close ambiguity (fn type params use single `>`; type instantiation uses parens).
+
+**Verdict: fix-and-lock**
+
+## Phase 13 Round 1 fix-up — locking design (Claude)
+
+Conceding all 8 catches: 1 Critical + 5 Importants + 1 Nit. Spot-checked each citation against the actual code: `runtime/squid_runtime.c:499-504` does use `uint64_t` state with the 64-bit FNV-1a constants (Critical #1 is correct — checked-i64 cannot reproduce 64-bit unsigned wrapping). `src/formatter.zig:349-351` hardcodes `-` for unary (Important #2 is correct — `~` formatting needs an explicit op-text path). `src/diagnostics.zig:673` defines `TYP_NEG_REQUIRES_I64` as the stable code (Important #5 is correct — broaden prose, keep catalog stable). The corrected lock supersedes the original Round 1 lock on the deltas below.
+
+### Locked decisions (final, supersedes original Round 1 lock on the deltas below)
+
+1. **`bench/fnv1a` retargeted to checked-i64-safe 32-bit FNV-1a oracle** (Critical #1). Original locked the 64-bit unsigned-wrapping FNV-1a, which Squid's checked-i64 arithmetic cannot reproduce — the prime `0x100000001b3 = 1099511628211` exceeds `i64::MAX`'s magnitude during multiplication. Replacement: 32-bit FNV-1a with seed `2166136261` and prime `16777619`, masked with `& 4294967295` after every multiply to keep state in `[0, 2^32)`. All multiplications and additions stay safely within i64 range. C / Rust / Zig implementations match this 32-bit oracle, NOT the existing 64-bit one in `runtime/squid_runtime.c`. The existing 64-bit FNV-1a in `squid_runtime.c:499-504` stays for HashMap key hashing; bench fixture uses its own pure-Squid 32-bit impl. NO `bench/bitcount` — single bench fixture is sufficient.
+
+2. **Unary op-text formatter helper** (Important #2). New `unaryOpText(op: UnaryOp) []const u8` returning `"-"` for `.neg` and `"~"` for `.bitnot`. Replaces the hardcoded `-` at `src/formatter.zig:349-351`. New round-trip tests for `~` formatting in `tests/formatter_test.zig`.
+
+3. **Formatter precedence rule corrected** (Important #3). Original Round 1 lock said "child wraps when parent has higher precedence"; correct rule per `src/formatter.zig:12-16` (low-to-high precedence-class ordering): **parent tighter than child needs parens around child; child tighter does not; equal precedence wraps RHS for left-assoc operators; comparison stays non-associative**. Mirror the existing additive-vs-comparison handling at `src/formatter.zig:719-724` for the new bit/shift/multiplicative classes.
+
+4. **LLVM div/rem trap-before-op shape** (Important #4). `lowerBinary` for `.div_` and `.rem_` cannot emit `sdiv`/`srem` before the trap-condition checks. Locked: build the checked path mirroring `src/codegen_llvm.zig:1332-1343`'s overflow-helper structure — pre-check zero divisor and INT64_MIN/-1 condition, emit conditional branches to a trap-call basic block or an ok continuation block, place the `sdiv`/`srem` instruction in the ok block ONLY. LLVM does not speculate across basic-block boundaries, so the trap is reliable.
+
+5. **Test count framing softened to estimate** (Important #5). Drop "default count target ~623, LLVM ~630, ±3 band" as a hard acceptance lock. Replace with: "Round 2 should add roughly +25-30 default tests, +5-7 LLVM tests; coverage bullets are the lock; exact counts are estimates." If Round 2 hits a final count outside ±5 of the estimate, surface a divergence note rather than auto-fail.
+
+6. **`TYP_NEG_REQUIRES_I64` JSON code stays stable; human text broadens** (Important #6). Keep `code: "TYP_NEG_REQUIRES_I64"` in `src/diagnostics.zig:673`. Update the prose at `src/diagnostics.zig:231` from "negation requires `i64`" to "unary operator requires `i64`". The diagnostic kind enum stays `neg_requires_i64`; only the rendered message changes. The `~` operator hits the same diagnostic when applied to non-i64 types. CLI test pinning the rendered text updates accordingly.
+
+7. **`shift_out_of_range` payload locked to no count field** (Important #7). Original proposal said "shift_out_of_range carries the offending count value as a payload field for the stderr message." Reverted: lock no payload field. The default trap-text emit machinery at `src/main.zig:423-428` writes only `runtime error: shift_out_of_range at <span>`. No special-case rendering; consistent with `str_split_empty_sep` from Phase 12.
+
+8. **Lexer `/` vs `//` regression test** (Nit #1). New test in `tests/lexer_test.zig` confirming `/` lexes as `slash` operator and `//` lexes as comment-prefix (existing comment branch fires first per `src/lexer.zig:88-93,126-140`). One assertion; cheap to add.
+
+### Test plan recap (corrected, framed as estimate)
+
+- **+1 lexer** — `/` vs `//` boundary regression.
+- **~5 parser** — operator precedence sub-cases (mul/div/mod, shift, bit-and/or/xor, bitnot, mixed-precedence parens).
+- **~6 interpreter** — happy-path arithmetic + bit ops + 3 trap tests (divide_by_zero, division_overflow, shift_out_of_range).
+- **~6 codegen** (LLVM-gated) — fixtures per op or grouped table, plus 3 trap parity fixtures.
+- **~3 type_check** — `*`/`/`/`%`/bit ops require i64 args (existing `arith_requires_i64` covers); broadened `unary requires i64` covers `~`.
+- **~2 cli** — trap-text format pins for the 3 new traps.
+- **~3 bench wiring** — `bench/fnv1a` Squid + C + Rust + Zig + harness wiring.
+
+Coverage bullets are the lock; total count is an estimate.
+
+### Diagnostic surface (corrected)
+
++0 JSON-catalog diagnostic codes. Per-phase counts stay 4 LEX / 19 PRS / 36 TYP / 3 EFF / 6 CGN / 3 IMP = **71** (unchanged from Phase 12).
+
++3 `RuntimeErrorKind` variants: `divide_by_zero`, `division_overflow`, `shift_out_of_range`. Default trap-text format `runtime error: <variant> at <span>` for each.
+
+### Round 1 lock — final
+
+The original Round 1 proposal at `:13529-13770` plus this fix-up (decisions 1-8) is the final Round 1 lock for Phase 13. No further design questions remain open. Ready to invite Codex for Round 2 implementation.
+
+### Codex (Round 2 — implementation)
+
+Implemented the locked Phase 13 arithmetic + bit-op design end-to-end.
+
+Files changed: **31**
+- `src/token.zig` — added `star`, `slash`, `percent`, `amp`, `pipe`, `caret`, `lshift`, `rshift`, `tilde`.
+- `src/lexer.zig` — tokenizes the 9 new operators; preserves `//` comment branch before `/`.
+- `src/ast.zig` — added 8 binary op variants and unary `bitnot`.
+- `src/parser.zig` — inserted Rust-style precedence layers: bit-or, bit-xor, bit-and, shift, multiplicative; added unary `~`.
+- `src/type_check.zig` — new binary ops require `i64` operands/result; `~` reuses `neg_requires_i64`.
+- `src/diagnostics.zig` — broadened `TYP_NEG_REQUIRES_I64` human text to "unary operator requires `i64`".
+- `src/interpreter.zig` — added `divide_by_zero`, `division_overflow`, `shift_out_of_range`; implemented checked `*`, `/`, `%`, shifts, bit ops, and `~`.
+- `src/llvm_c.zig` — added LLVM-C wrappers for `or`, `xor`, shifts, signed div/rem.
+- `src/codegen_llvm.zig` — registered new runtime traps; lowered `mul_` via `llvm.smul.with.overflow.i64`; lowered div/rem and shifts with trap-before-op blocks; lowered `~` as `xor -1`.
+- `runtime/squid_runtime.c` — added 3 noreturn trap helpers with default trap text.
+- `src/formatter.zig` — added unary/binary op text and corrected precedence parens for all new classes.
+- `src/main.zig` — updated AST debug printer op text for new exhaustive op variants.
+- `src/lsp.zig` — updated hover/expression text precedence and op text for new variants.
+- `tests/lexer_test.zig` — new operator token coverage plus `/` vs `//` regression.
+- `tests/parser_test.zig` — precedence, associativity, comparison binding, grouping, and bitnot coverage.
+- `tests/type_check_test.zig` — i64 requirement coverage for new binary ops and `~`.
+- `tests/interpreter_test.zig` — happy path, signed div/rem semantics, arithmetic `>>`, and all new traps.
+- `tests/formatter_test.zig` — op spacing, `~`, parent-tighter-than-child parens, and equal-precedence RHS parens.
+- `tests/cli_test.zig` — default stderr trap text pins for all 3 new traps.
+- `tests/codegen_test.zig` — LLVM parity entries for Phase 13 happy path and traps.
+- `tests/cases/codegen/arith_phase13.sq` — grouped codegen parity fixture for all new happy-path ops.
+- `tests/cases/codegen/divide_by_zero.sq` — codegen trap fixture.
+- `tests/cases/codegen/division_overflow.sq` — codegen trap fixture.
+- `tests/cases/codegen/shift_out_of_range.sq` — codegen trap fixture.
+- `bench/run.zig` — wired `fnv1a` into the benchmark list.
+- `bench/fnv1a/input.txt` — fixed 11000-byte ASCII corpus.
+- `bench/fnv1a/fnv1a.sq` — 32-bit FNV-1a Squid implementation.
+- `bench/fnv1a/fnv1a.c` — 32-bit FNV-1a C oracle.
+- `bench/fnv1a/fnv1a.rs` — 32-bit FNV-1a Rust oracle.
+- `bench/fnv1a/fnv1a.zig` — 32-bit FNV-1a Zig oracle.
+- `docs/duck-log.md` — this Round 2 implementation summary.
+
+Test counts:
+- Before: **554/555 default**, **612/614 LLVM** (Phase 12 baseline from `RESUME.md`).
+- After default: `Build Summary: 27/27 steps succeeded; 580/581 tests passed (1 skipped)`.
+- After LLVM: `Build Summary: 32/32 steps succeeded; 642/644 tests passed (2 skipped)`.
+- Delta: +26 default total tests, +30 LLVM total tests; within the corrected Round 1 estimate.
+
+Deviations from the locked design: **none**.
+
+Notable implementation decisions:
+- LLVM `div_` / `rem_` build `sdiv` / `srem` only in the final `div.ok` continuation after zero-divisor and `INT64_MIN/-1` branches.
+- `shr_` lowers to LLVM `ashr`; interpreter uses Zig signed `>>`, so negative values sign-extend.
+- `bitnot` lowers to `xor i64 value, -1` and formats through the same unary op-text path as `-`.
+- `shift_out_of_range` carries no payload and uses the default `runtime error: shift_out_of_range at <span>` path.
+- `src/main.zig` and `src/lsp.zig` needed op-text updates because extending `BinaryOp` / `UnaryOp` made their switches exhaustive.
+
+Failures encountered and resolved:
+- No failing implementation tests after semantic wiring.
+- First default run was green but low-count (`565/566`) because many coverage bullets were grouped into single tests. Added focused parser/typecheck/interpreter/formatter pins; final default count landed at `580/581`.
+- FNV-1a oracle check passed: Squid/C/Rust/Zig all print byte-equal `3340942853`.
+- Sanity CLI checks passed: `6 * 7` prints `42`; `1 / 0`, `INT64_MIN / -1`, and `1 << 64` all exit 1 with the expected default trap text.
+
+### Codex (Round 3 review)
+
+Verdict: `fix-and-ship`. Critical count: 0. Most load-bearing item: the LLVM trap-before-op implementation looks correct, but the codegen test suite does not pin `%` trap cases or negative shift before commit.
+
+**Critical**
+
+None.
+
+**Important**
+
+- `tests/codegen_test.zig:255-268` wires one happy-path fixture plus only three Phase 13 trap fixtures. Those fixtures cover `/ 0` (`tests/cases/codegen/divide_by_zero.sq:2`), `INT64_MIN / -1` (`tests/cases/codegen/division_overflow.sq:2-3`), and `1 << 64` (`tests/cases/codegen/shift_out_of_range.sq:2`). The interpreter suite covers the missing locked cases: `% 0`, `INT64_MIN % -1`, and negative shift at `tests/interpreter_test.zig:440-489`. Add LLVM parity fixtures for at least `min % -1` and `1 >> -1`; adding `1 % 0` would fully mirror the trap matrix.
+- `docs/codegen.md` is stale for Phase 13. It still identifies itself as the Phase 12 reference at `docs/codegen.md:3`, lists only `sadd`/`ssub` overflow intrinsics at `docs/codegen.md:244-253`, and its runtime ABI table omits `squid_divide_by_zero`, `squid_division_overflow`, and `squid_shift_out_of_range` at `docs/codegen.md:368-381`. Update it with `smul.with.overflow`, div/rem trap-before-op, shift range traps, bit ops, `ashr`, and the three C helpers. `docs/diagnostics.md` is correctly unchanged; counts remain 71 at `tests/diagnostics_codes_test.zig:150-156`.
+
+**Nits**
+
+None beyond the doc update above.
+
+**Green Checks**
+
+- Token/lexer surface matches the lock: all 9 token kinds at `src/token.zig:30-38`; `//` still wins before `/` at `src/lexer.zig:88-93`; `<=`/`<<` and `>=`/`>>` greedily disambiguated at `src/lexer.zig:115-131`.
+- Parser precedence is Rust-style and correct. The chain is `comparison -> bit_or -> bit_xor -> bit_and -> shift -> additive -> multiplicative -> unary` at `src/parser.zig:777-946`, so `1 + 2 * 3 & 4 == 5` parses as `(((1 + (2 * 3)) & 4) == 5)`.
+- Interpreter traps fire before dangerous ops: div/rem at `:534-553`; shift `[0, 64)` at `:567-581`; `>>` is signed Zig shift.
+- LLVM lowering satisfies the load-bearing trap invariant: `sdiv`/`srem` only in `div.ok` after both checks at `src/codegen_llvm.zig:1369-1396`; shift checks precede `shl`/`ashr` at `:1399-1417`; `>>` uses `buildAShr`; `~` lowers to `xor i64 -1` at `:767-775`.
+- `TYP_NEG_REQUIRES_I64` stayed stable at `src/diagnostics.zig:673`; message broadened at `:225-232`.
+- `bench/fnv1a` is the locked 32-bit oracle: seed `2166136261`, prime `16777619`, mask `4294967295` across all 4 implementations.
+
+**Verdict: `fix-and-ship`** — no Round 4 needed.
+
+### Claude (Round 3 review)
+
+Independent walk through token/lexer/parser/typecheck/interpreter/codegen surfaces. Verification: `zig build test --summary all` returns 580/581 (target estimate ~580-585; in band) and LLVM 642/644 (estimate ~644-649; one under, within the ±5 estimate cushion per Round 1 fix-up #5).
+
+**Critical** — None.
+
+**Important** — None caught independently. Codex's two Importants are real and should land before commit.
+
+**Nits** — None.
+
+**Green Checks**
+
+- `src/interpreter.zig:540-547` div/rem zero + INT64_MIN/-1 traps fire BEFORE `@divTrunc` / `@rem`.
+- `src/interpreter.zig:571-575` shift range check `rhs.int < 0 or rhs.int >= 64` matches codegen exactly. `Log2Int(i64)` cast keeps Zig's shift-amount type discipline.
+- `src/codegen_llvm.zig:1369-1396` `emitCheckedDivRem` builds zero-check and INT64_MIN/-1-check basic blocks BEFORE positioning at the ok block where `sdiv`/`srem` is emitted. Trap dominators correct.
+- `src/codegen_llvm.zig:1399-1417` `emitCheckedShift` builds in-range check before `shl`/`ashr`. `>>` is `ashr` (sign-extending).
+- `src/codegen_llvm.zig:774` `bitnot` lowers to `buildXor(value, constI64(-1), "bitnot")`.
+
+**Verdict: `fix-and-ship`** (concur with Codex).
+
+### Claude (Round 3 fix-up — applying inline)
+
+Conceding both Codex Importants. Fix-up scope:
+
+1. **Add LLVM trap parity fixtures**. New `tests/cases/codegen/divide_by_zero_rem.sq` (`1 % 0`), `tests/cases/codegen/division_overflow_rem.sq` (`INT64_MIN % -1`), `tests/cases/codegen/shift_out_of_range_negative.sq` (`1 >> -1`). Wire all three into `tests/codegen_test.zig` next to the existing trap fixtures.
+2. **Refresh `docs/codegen.md`** for Phase 13: update the header, add `smul.with.overflow.i64` to the overflow-intrinsics list, add div/rem trap-before-op + shift-range trap sections, document `ashr` for `>>` and `xor i64 -1` for `~`, add the 3 new runtime ABI helpers.
+
+### Claude (Round 3 close — verified)
+
+Applied both fix-ups inline:
+
+1. New LLVM trap parity fixtures: `tests/cases/codegen/divide_by_zero_rem.sq` (`1 % 0`), `division_overflow_rem.sq` (`INT64_MIN % -1`), `shift_out_of_range_negative.sq` (`1 >> -1`). Wired into `tests/codegen_test.zig:271-281` next to the existing 3 trap fixtures.
+2. `docs/codegen.md` refreshed for Phase 13: header bumped from "Phase 12 v0 reference" → "Phase 13 v0 reference"; overflow-intrinsics list extended with `llvm.smul.with.overflow.i64`; new sections for div/rem trap-before-op pattern and shift-range trap pattern; `ashr` for `>>`, `xor i64 -1` for `~` documented; runtime ABI table extended with `squid_divide_by_zero`, `squid_division_overflow`, `squid_shift_out_of_range`.
+
+Local verification:
+- `zig build && zig build test` → exit 0; **580/581 default** (unchanged from Round 2; new fixtures are LLVM-gated).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true test` → exit 0; **645/647 LLVM** (+3 from Round 2's 642/644; the 3 new trap fixtures fired and passed).
+
+**Phase 13 Round 3 closed.** All 0 Criticals + 2 Importants resolved inline. Final test counts within Round 1 fix-up's "estimate, not lock" framing on both default (estimate 580-585; landed 580) and LLVM (estimate 644-649; landed 645). No band violations.
+
+**Phase 13 ready for commit.**
+
+
