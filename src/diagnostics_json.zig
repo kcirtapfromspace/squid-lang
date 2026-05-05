@@ -372,6 +372,7 @@ fn writeTypeErrorJson(
             try fields.stringArray("unconstrained", x.unconstrained);
             try endFieldsClose(&fields);
         },
+        .lambda_needs_allocator => try writeEmptyFieldsClose(w),
     }
 }
 

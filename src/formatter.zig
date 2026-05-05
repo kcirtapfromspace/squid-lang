@@ -349,6 +349,7 @@ const Printer = struct {
             .str_lit => |node| try self.writer.writeAll(self.slice(node.span)),
             .ident => |node| try self.writer.writeAll(node.name),
             .result_ref => try self.writer.writeAll("result"),
+            .lambda => |node| try self.formatLambdaExpr(node, indent),
             .binary => |node| {
                 try self.formatExpr(node.lhs, indent, self.binaryParent(node.op, .left));
                 try self.writer.writeByte(' ');
@@ -378,6 +379,19 @@ const Printer = struct {
         }
 
         if (wrapped) try self.writer.writeByte(')');
+    }
+
+    fn formatLambdaExpr(self: *Printer, node: squid.LambdaExpr, indent: usize) anyerror!void {
+        try self.writer.writeByte('|');
+        for (node.params, 0..) |param, i| {
+            if (i != 0) try self.writer.writeAll(", ");
+            try self.formatParam(param, indent);
+        }
+        try self.writer.writeAll("| ");
+        switch (node.body) {
+            .expr => |body| try self.formatExpr(body, indent, .none),
+            .block => |block| try self.formatBlockArmBody(block, indent),
+        }
     }
 
     fn formatMatchExpr(self: *Printer, node: squid.MatchExpr, indent: usize) anyerror!void {
@@ -499,11 +513,27 @@ const Printer = struct {
     }
 
     fn formatTypeExpr(self: *Printer, type_expr: squid.TypeExpr, indent: usize) anyerror!void {
-        try self.writer.writeAll(type_expr.name);
-        if (type_expr.args.len == 0) return;
+        switch (type_expr) {
+            .ident => |node| {
+                try self.writer.writeAll(node.name);
+                if (node.args.len == 0) return;
 
-        const bounds = try self.findDelimitedAfter(type_expr.name_span.end, type_expr.span.end, '(', ')');
-        try self.formatTypeList(type_expr.args, indent, bounds.open, bounds.close);
+                const bounds = try self.findDelimitedAfter(node.name_span.end, node.span.end, '(', ')');
+                try self.formatTypeList(node.args, indent, bounds.open, bounds.close);
+            },
+            .fn_ => |node| {
+                try self.writer.writeAll("fn(");
+                for (node.params, 0..) |param, i| {
+                    if (i != 0) try self.writer.writeAll(", ");
+                    try self.formatTypeExpr(param, indent);
+                }
+                try self.writer.writeAll(") -> ");
+                try self.formatTypeExpr(node.return_type.*, indent);
+                for (node.effects) |effect| {
+                    try self.writer.print(" !{s}", .{effect.name});
+                }
+            },
+        }
     }
 
     fn formatTypeList(
@@ -525,15 +555,15 @@ const Printer = struct {
 
         try self.writer.writeAll("(\n");
         for (args, 0..) |arg, i| {
-            try self.emitStandaloneCommentsBefore(arg.span.start, indent + 4);
+            try self.emitStandaloneCommentsBefore(typeExprSpan(arg).start, indent + 4);
             try writeIndent(self.writer, indent + 4);
             try self.formatTypeExpr(arg, indent + 4);
             try self.writer.writeByte(',');
             const next_limit = if (i + 1 < args.len)
-                args[i + 1].span.start
+                typeExprSpan(args[i + 1]).start
             else
                 close_start;
-            _ = try self.emitTrailingCommentIfAny(arg.span.end, next_limit);
+            _ = try self.emitTrailingCommentIfAny(typeExprSpan(arg).end, next_limit);
             try self.writer.writeByte('\n');
         }
 
@@ -959,6 +989,7 @@ fn exprSpan(expr: *const squid.Expr) squid.Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
@@ -975,7 +1006,14 @@ fn elseBranchStart(branch: squid.ElseBranch) u32 {
 }
 
 fn paramEnd(param: squid.Param) u32 {
-    return param.type_ann.span.end;
+    return typeExprSpan(param.type_ann).end;
+}
+
+fn typeExprSpan(type_expr: squid.TypeExpr) squid.Span {
+    return switch (type_expr) {
+        .ident => |node| node.span,
+        .fn_ => |node| node.span,
+    };
 }
 
 fn patternBindingStart(binding: squid.PatternBinding) u32 {

@@ -57,6 +57,12 @@ pub const CheckResult = struct {
     }
 };
 
+pub const TypedContext = struct {
+    lambda_construction: *const std.AutoArrayHashMapUnmanaged(*const ast.Expr, EffectSet),
+    closure_call_effects: *const std.AutoArrayHashMapUnmanaged(*const ast.Expr, EffectSet),
+    expr_types: ?*const anyopaque = null,
+};
+
 const FnInfo = struct {
     effects: EffectSet,
     decl: *const ast.FnDecl,
@@ -67,16 +73,18 @@ const Checker = struct {
     alloc: Allocator,
     module: *const ast.Module,
     graph: *const GraphContext,
+    typed_ctx: ?*const TypedContext,
     errors: std.ArrayList(EffectError) = .empty,
     fn_table: std.StringHashMap(FnInfo),
     resolved_effects: []EffectSet,
     signature_errors: [][]const EffectError,
 
-    fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!Checker {
+    fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext, typed_ctx: ?*const TypedContext) Allocator.Error!Checker {
         return .{
             .alloc = alloc,
             .module = module,
             .graph = graph,
+            .typed_ctx = typed_ctx,
             .fn_table = std.StringHashMap(FnInfo).init(alloc),
             .resolved_effects = try alloc.alloc(EffectSet, module.decls.len),
             .signature_errors = try alloc.alloc([]const EffectError, module.decls.len),
@@ -223,13 +231,28 @@ const Checker = struct {
     ) Allocator.Error!void {
         switch (expr.*) {
             .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+            .lambda => {
+                if (self.typed_ctx) |ctx| {
+                    if (ctx.lambda_construction.get(expr)) |effects| {
+                        try self.checkEffectSet(caller_effects, fn_name_span, caller_file, exprSpan(expr), effects);
+                    }
+                }
+            },
             .binary => |node| {
                 try self.walkExpr(caller_effects, fn_name_span, caller_file, node.lhs);
                 try self.walkExpr(caller_effects, fn_name_span, caller_file, node.rhs);
             },
             .unary => |node| try self.walkExpr(caller_effects, fn_name_span, caller_file, node.operand),
             .call => |node| {
-                try self.checkCall(caller_effects, fn_name_span, caller_file, node);
+                if (self.typed_ctx) |ctx| {
+                    if (ctx.closure_call_effects.get(expr)) |effects| {
+                        try self.checkEffectSet(caller_effects, fn_name_span, caller_file, node.span, effects);
+                    } else {
+                        try self.checkCall(caller_effects, fn_name_span, caller_file, node);
+                    }
+                } else {
+                    try self.checkCall(caller_effects, fn_name_span, caller_file, node);
+                }
                 for (node.args) |arg| {
                     try self.walkExpr(caller_effects, fn_name_span, caller_file, arg);
                 }
@@ -275,13 +298,24 @@ const Checker = struct {
         call: ast.CallExpr,
     ) Allocator.Error!void {
         const callee_effects = self.lookupEffects(call.callee.name, caller_file) orelse return;
+        try self.checkEffectSet(caller_effects, fn_name_span, caller_file, call.span, callee_effects);
+    }
+
+    fn checkEffectSet(
+        self: *Checker,
+        caller_effects: EffectSet,
+        fn_name_span: Span,
+        caller_file: FileId,
+        call_span: Span,
+        callee_effects: EffectSet,
+    ) Allocator.Error!void {
         var missing = callee_effects.differenceWith(caller_effects);
         var iter = missing.iterator();
         while (iter.next()) |effect| {
             try self.errors.append(self.alloc, .{
                 .missing_effect = .{
                     .effect = effect,
-                    .call_span = .{ .span = call.span, .file = caller_file },
+                    .call_span = .{ .span = call_span, .file = caller_file },
                     .fn_name_span = .{ .span = fn_name_span, .file = caller_file },
                 },
             });
@@ -314,14 +348,16 @@ const ExprEffectCollector = struct {
     module: *const ast.Module,
     graph: *const GraphContext,
     visible_from_file: FileId,
+    typed_ctx: ?*const TypedContext,
     fn_table: std.StringHashMap(EffectSet),
 
-    fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext, visible_from_file: FileId) ExprEffectCollector {
+    fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext, visible_from_file: FileId, typed_ctx: ?*const TypedContext) ExprEffectCollector {
         return .{
             .alloc = alloc,
             .module = module,
             .graph = graph,
             .visible_from_file = visible_from_file,
+            .typed_ctx = typed_ctx,
             .fn_table = std.StringHashMap(EffectSet).init(alloc),
         };
     }
@@ -350,13 +386,22 @@ const ExprEffectCollector = struct {
         var effects: EffectSet = .empty;
         switch (expr.*) {
             .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+            .lambda => {
+                if (self.typed_ctx) |ctx| {
+                    if (ctx.lambda_construction.get(expr)) |construction_effects| {
+                        effects.setUnion(construction_effects);
+                    }
+                }
+            },
             .binary => |node| {
                 effects.setUnion(try self.collectExpr(node.lhs));
                 effects.setUnion(try self.collectExpr(node.rhs));
             },
             .unary => |node| effects.setUnion(try self.collectExpr(node.operand)),
             .call => |node| {
-                if (self.lookupEffects(node.callee.name)) |callee_effects| {
+                if (self.typed_ctx != null and self.typed_ctx.?.closure_call_effects.get(expr) != null) {
+                    effects.setUnion(self.typed_ctx.?.closure_call_effects.get(expr).?);
+                } else if (self.lookupEffects(node.callee.name)) |callee_effects| {
                     effects.setUnion(callee_effects);
                 }
                 for (node.args) |arg| {
@@ -449,20 +494,56 @@ pub fn collectEffectsInExpr(
     visible_from_file: FileId,
     expr: *const ast.Expr,
 ) Allocator.Error!EffectSet {
-    var collector = ExprEffectCollector.init(alloc, module, graph, visible_from_file);
+    return collectEffectsInExprWithContext(alloc, module, graph, visible_from_file, expr, null);
+}
+
+pub fn collectEffectsInExprWithContext(
+    alloc: Allocator,
+    module: *const ast.Module,
+    graph: *const GraphContext,
+    visible_from_file: FileId,
+    expr: *const ast.Expr,
+    typed_ctx: ?*const TypedContext,
+) Allocator.Error!EffectSet {
+    var collector = ExprEffectCollector.init(alloc, module, graph, visible_from_file, typed_ctx);
     try collector.buildFnTable();
     return collector.collectExpr(expr);
 }
 
+pub fn collectEffectsInLambdaBody(
+    alloc: Allocator,
+    module: *const ast.Module,
+    graph: *const GraphContext,
+    visible_from_file: FileId,
+    body: ast.LambdaBody,
+    typed_ctx: ?*const TypedContext,
+) Allocator.Error!EffectSet {
+    var collector = ExprEffectCollector.init(alloc, module, graph, visible_from_file, typed_ctx);
+    try collector.buildFnTable();
+    return switch (body) {
+        .expr => |expr| try collector.collectExpr(expr),
+        .block => |block| blk: {
+            var effects: EffectSet = .empty;
+            for (block.stmts) |stmt| effects.setUnion(try collector.collectStmt(stmt));
+            effects.setUnion(try collector.collectExpr(block.value));
+            break :blk effects;
+        },
+    };
+}
+
 pub fn check(gpa: Allocator, module: *const ast.Module) Allocator.Error!CheckResult {
-    return checkWithGraph(gpa, module, null);
+    return checkWithGraph(gpa, module, null, null);
 }
 
 pub fn checkGraph(gpa: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!CheckResult {
-    return checkWithGraph(gpa, module, graph);
+    return checkWithGraph(gpa, module, graph, null);
 }
 
-fn checkWithGraph(gpa: Allocator, module: *const ast.Module, maybe_graph: ?*const GraphContext) Allocator.Error!CheckResult {
+pub fn checkGraphWithTypedContext(gpa: Allocator, module: *const ast.Module, graph: *const GraphContext, typed_ctx: ?*const TypedContext) Allocator.Error!CheckResult {
+    return checkWithGraph(gpa, module, graph, typed_ctx);
+}
+
+fn checkWithGraph(gpa: Allocator, module: *const ast.Module, maybe_graph: ?*const GraphContext, typed_ctx: ?*const TypedContext) Allocator.Error!CheckResult {
     const arena = try gpa.create(std.heap.ArenaAllocator);
     errdefer gpa.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(gpa);
@@ -482,7 +563,7 @@ fn checkWithGraph(gpa: Allocator, module: *const ast.Module, maybe_graph: ?*cons
         };
         break :blk &default_graph;
     };
-    var checker = try Checker.init(alloc, module, graph);
+    var checker = try Checker.init(alloc, module, graph, typed_ctx);
     try checker.analyze();
 
     return .{
@@ -502,4 +583,20 @@ fn declVisibleFrom(module: *const ast.Module, graph: *const GraphContext, decl_i
         if (decl_file == imported_file) return true;
     }
     return false;
+}
+
+fn exprSpan(expr: *const ast.Expr) Span {
+    return switch (expr.*) {
+        .int_lit => |node| node.span,
+        .bool_lit => |node| node.span,
+        .str_lit => |node| node.span,
+        .ident => |node| node.span,
+        .result_ref => |node| node.span,
+        .lambda => |node| node.span,
+        .binary => |node| node.span,
+        .unary => |node| node.span,
+        .call => |node| node.span,
+        .variant_ctor => |node| node.span,
+        .match_ => |node| node.span,
+    };
 }

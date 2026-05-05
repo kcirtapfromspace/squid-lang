@@ -1570,3 +1570,91 @@ test "imports: HashMap key validation fixpoint follows imported generic fn insta
         }
     }
 }
+
+test "closures: zero-capture lambda unifies with fn type and calls locally" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let inc: fn(i64) -> i64 = |x: i64| x + 1
+        \\    return inc(41)
+        \\}
+    );
+}
+
+test "closures: capture without enclosing allocator is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let base = 40
+        \\    let add: fn(i64) -> i64 = |x: i64| x + base
+        \\    return add(2)
+        \\}
+    , &.{.lambda_needs_allocator});
+}
+
+test "closures: capturing lambda construction requires alloc effect" {
+    try expectGatedEffectKinds(testing.allocator,
+        \\fn run(a: allocator) -> i64 {
+        \\    let base = 40
+        \\    let add: fn(i64) -> i64 = |x: i64| x + base
+        \\    return add(2)
+        \\}
+        \\fn main() -> i64 { return run(c_allocator()) }
+    , &.{.missing_effect});
+}
+
+test "closures: closure call propagates callback effects" {
+    try expectGatedEffectKinds(testing.allocator,
+        \\fn loud() !io -> i64 {
+        \\    print("x")
+        \\    return 1
+        \\}
+        \\fn main() -> i64 {
+        \\    let f: fn() -> i64 !io = || loud()
+        \\    return f()
+        \\}
+    , &.{.missing_effect});
+}
+
+test "closures: stdlib helpers reject impure callbacks" {
+    try expectKinds(testing.allocator,
+        \\fn loud(x: i64) !io -> i64 {
+        \\    print("x")
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    let opt: Option(i64) = Option.some(1)
+        \\    let mapped: Option(i64) = option_map(opt, |x: i64| loud(x))
+        \\    return option_unwrap_or(mapped, 0)
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "closures: closure_free accepts only fn-typed values" {
+    try expectKinds(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    closure_free(c_allocator(), 1)
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "closures: transitive allocator capture through three-deep nested lambdas typechecks" {
+    try expectClean(testing.allocator,
+        \\fn run(a: allocator) !alloc -> i64 {
+        \\    let f = |x: i64| {
+        \\        |y: i64| {
+        \\            |z: i64| x + y + z
+        \\        }
+        \\    }
+        \\    let g = f(10)
+        \\    let h = g(20)
+        \\    let out = h(12)
+        \\    closure_free(a, h)
+        \\    closure_free(a, g)
+        \\    closure_free(a, f)
+        \\    return out
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return run(c_allocator())
+        \\}
+    );
+}

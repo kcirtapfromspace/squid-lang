@@ -850,6 +850,22 @@ fn findHoverTargetInExpr(module: *const squid.Module, search: HoverSearch, fn_de
                 if (findHoverTargetInArmBody(module, search, fn_decl, arm.body, byte_offset)) |target| return target;
             }
         },
+        .lambda => |node| {
+            for (node.params) |param| {
+                if (findHoverTargetInTypeExpr(fn_decl, param.type_ann, byte_offset)) |target| return target;
+            }
+            switch (node.body) {
+                .expr => |body| if (findHoverTargetInExpr(module, search, fn_decl, body, byte_offset)) |target| return target,
+                .block => |block| {
+                    if (contains(block.span, byte_offset)) {
+                        for (block.stmts) |stmt| {
+                            if (findHoverTargetInStmt(module, search, fn_decl, stmt, byte_offset)) |target| return target;
+                        }
+                        if (findHoverTargetInExpr(module, search, fn_decl, block.value, byte_offset)) |target| return target;
+                    }
+                },
+            }
+        },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return .{ .expr = expr };
@@ -897,19 +913,29 @@ fn findHoverTargetInStmt(module: *const squid.Module, search: HoverSearch, fn_de
 }
 
 fn findHoverTargetInTypeExpr(fn_decl: *const squid.FnDecl, ty: squid.TypeExpr, byte_offset: u32) ?HoverTarget {
-    if (!contains(ty.span, byte_offset)) return null;
-    if (contains(ty.name_span, byte_offset)) {
-        if (std.mem.eql(u8, ty.name, "Vec") or std.mem.eql(u8, ty.name, "HashMap")) {
-            return .{ .builtin_type = .{ .name = ty.name, .span = ty.name_span } };
-        }
-        for (fn_decl.type_params, 0..) |param, i| {
-            if (std.mem.eql(u8, param.name, ty.name)) {
-                return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = ty.name_span } };
+    if (!contains(typeExprSpan(ty), byte_offset)) return null;
+    switch (ty) {
+        .ident => |ident_ty| {
+            if (contains(ident_ty.name_span, byte_offset)) {
+                if (std.mem.eql(u8, ident_ty.name, "Vec") or std.mem.eql(u8, ident_ty.name, "HashMap")) {
+                    return .{ .builtin_type = .{ .name = ident_ty.name, .span = ident_ty.name_span } };
+                }
+                for (fn_decl.type_params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, ident_ty.name)) {
+                        return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = ident_ty.name_span } };
+                    }
+                }
             }
-        }
-    }
-    for (ty.args) |arg| {
-        if (findHoverTargetInTypeExpr(fn_decl, arg, byte_offset)) |target| return target;
+            for (ident_ty.args) |arg| {
+                if (findHoverTargetInTypeExpr(fn_decl, arg, byte_offset)) |target| return target;
+            }
+        },
+        .fn_ => |fn_ty| {
+            for (fn_ty.params) |param| {
+                if (findHoverTargetInTypeExpr(fn_decl, param, byte_offset)) |target| return target;
+            }
+            if (findHoverTargetInTypeExpr(fn_decl, fn_ty.return_type.*, byte_offset)) |target| return target;
+        },
     }
     return null;
 }
@@ -1056,6 +1082,15 @@ fn findDeepestExprInExpr(expr: *const squid.Expr, byte_offset: u32) ?*const squi
             for (node.arms) |arm| {
                 if (findDeepestExprInArmBody(arm.body, byte_offset)) |child| return child;
             }
+        },
+        .lambda => |node| switch (node.body) {
+            .expr => |body| if (findDeepestExprInExpr(body, byte_offset)) |child| return child,
+            .block => |block| {
+                if (contains(block.span, byte_offset)) {
+                    if (findDeepestExprInBlock(.{ .stmts = block.stmts, .span = block.span }, byte_offset)) |child| return child;
+                    if (findDeepestExprInExpr(block.value, byte_offset)) |child| return child;
+                }
+            },
         },
         .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
@@ -1615,23 +1650,37 @@ fn writeTypeExprSubstituted(
     type_args: []const *const squid.Type,
     ty: squid.TypeExpr,
 ) !void {
-    if (ty.args.len == 0) {
-        for (decl.type_params, 0..) |param, i| {
-            if (std.mem.eql(u8, param.name, ty.name)) {
-                try squid.formatType(type_args[i], module, w);
-                return;
+    switch (ty) {
+        .ident => |ident_ty| {
+            if (ident_ty.args.len == 0) {
+                for (decl.type_params, 0..) |param, i| {
+                    if (std.mem.eql(u8, param.name, ident_ty.name)) {
+                        try squid.formatType(type_args[i], module, w);
+                        return;
+                    }
+                }
             }
-        }
-    }
 
-    try w.writeAll(ty.name);
-    if (ty.args.len != 0) {
-        try w.writeByte('(');
-        for (ty.args, 0..) |arg, i| {
-            if (i != 0) try w.writeAll(", ");
-            try writeTypeExprSubstituted(w, module, decl, type_args, arg);
-        }
-        try w.writeByte(')');
+            try w.writeAll(ident_ty.name);
+            if (ident_ty.args.len != 0) {
+                try w.writeByte('(');
+                for (ident_ty.args, 0..) |arg, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try writeTypeExprSubstituted(w, module, decl, type_args, arg);
+                }
+                try w.writeByte(')');
+            }
+        },
+        .fn_ => |fn_ty| {
+            try w.writeAll("fn(");
+            for (fn_ty.params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeTypeExprSubstituted(w, module, decl, type_args, param);
+            }
+            try w.writeAll(") -> ");
+            try writeTypeExprSubstituted(w, module, decl, type_args, fn_ty.return_type.*);
+            for (fn_ty.effects) |effect| try w.print(" !{s}", .{effect.name});
+        },
     }
 }
 
@@ -1676,14 +1725,28 @@ fn variantSignature(arena: Allocator, decl: *const squid.EnumDecl, variant_index
 }
 
 fn writeTypeExprText(w: *Io.Writer, ty: squid.TypeExpr) !void {
-    try w.writeAll(ty.name);
-    if (ty.args.len != 0) {
-        try w.writeByte('(');
-        for (ty.args, 0..) |arg, i| {
-            if (i != 0) try w.writeAll(", ");
-            try writeTypeExprText(w, arg);
-        }
-        try w.writeByte(')');
+    switch (ty) {
+        .ident => |ident_ty| {
+            try w.writeAll(ident_ty.name);
+            if (ident_ty.args.len != 0) {
+                try w.writeByte('(');
+                for (ident_ty.args, 0..) |arg, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try writeTypeExprText(w, arg);
+                }
+                try w.writeByte(')');
+            }
+        },
+        .fn_ => |fn_ty| {
+            try w.writeAll("fn(");
+            for (fn_ty.params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeTypeExprText(w, param);
+            }
+            try w.writeAll(") -> ");
+            try writeTypeExprText(w, fn_ty.return_type.*);
+            for (fn_ty.effects) |effect| try w.print(" !{s}", .{effect.name});
+        },
     }
 }
 
@@ -1701,6 +1764,19 @@ fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) an
         .str_lit => |node| try writeStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
         .result_ref => try w.writeAll("result"),
+        .lambda => |node| {
+            try w.writeByte('|');
+            for (node.params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.print("{s}: ", .{param.name});
+                try writeTypeExprText(w, param.type_ann);
+            }
+            try w.writeAll("| ");
+            switch (node.body) {
+                .expr => |body| try writeExprText(w, body),
+                .block => try w.writeAll("{ ... }"),
+            }
+        },
         .binary => |node| {
             try writeExprTextPrec(w, node.lhs, prec);
             try w.writeByte(' ');
@@ -1868,11 +1944,19 @@ fn exprSpan(expr: *const squid.Expr) Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
+    };
+}
+
+fn typeExprSpan(ty: squid.TypeExpr) Span {
+    return switch (ty) {
+        .ident => |node| node.span,
+        .fn_ => |node| node.span,
     };
 }
 

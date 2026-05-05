@@ -384,6 +384,10 @@ test "codegen: allocator pass-through across user fn parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/allocator_passthrough.sq");
 }
 
+test "codegen: Phase 16 closures and stdlib helpers parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/lambda_phase16.sq", "42\n");
+}
+
 test "codegen: scan benchmark parity" {
     try assertParity(testing.allocator, "bench/scan/scan.sq");
 }

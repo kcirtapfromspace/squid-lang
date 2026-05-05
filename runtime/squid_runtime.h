@@ -17,6 +17,11 @@ typedef struct SquidAllocator {
 } SquidAllocator;
 
 typedef struct {
+    void (*fn_ptr)();
+    void* env_ptr;
+} SquidClosure;
+
+typedef struct {
     void* data;
     int64_t len;
     int64_t cap;

@@ -40,6 +40,7 @@ merge, the root synthetic declarations are visible from every file.
 | `hashmap_get<K, V>(m: HashMap(K, V), k: K) -> Option(V)` | none | returns `Option.none` when absent |
 | `hashmap_len<K, V>(m: HashMap(K, V)) -> i64` | none | current entry count |
 | `hashmap_free<K, V>(m: HashMap(K, V)) -> unit` | `!alloc` | frees the map handle |
+| `closure_free<F: fn_typed>(a: allocator, c: F) -> unit` | `!alloc` | frees a captured closure environment; zero-capture closures are a no-op |
 
 `allocator` is a primitive type, spelled lowercase like `i64`, `bool`, `str`,
 and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
@@ -47,6 +48,27 @@ and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
 `Vec` and `HashMap` are opaque builtin type constructors. See
 `docs/collections.md` for handle ownership, key constraints, runtime ABI, and
 zero-sized-type behavior.
+
+## Phase 16 Closure Helpers
+
+Four synthetic generic helpers are injected after `NumError` at declaration
+indices `[10..13]`:
+
+| Index | Helper | Effects | Callback |
+|---:|---|---|---|
+| 10 | `option_map<T, U>(opt: Option(T), f: fn(T) -> U) -> Option(U)` | none | pure |
+| 11 | `vec_map<T, U>(a: allocator, v: Vec(T), f: fn(T) -> U) -> Vec(U)` | `!alloc` | pure |
+| 12 | `vec_filter<T>(a: allocator, v: Vec(T), pred: fn(T) -> bool) -> Vec(T)` | `!alloc` | pure |
+| 13 | `vec_fold<T, A>(v: Vec(T), init: A, f: fn(A, T) -> A) -> A` | none | pure |
+
+The callback parameter's function type has an empty effect set. Passing a
+closure that calls `print`, allocates, or otherwise has effects is a type error.
+Effect-polymorphic callback helpers are deferred to Phase 17.
+
+`closure_free` is a builtin rather than a synthetic Squid helper because it
+operates on the erased closure environment. Its generic parameter is constrained
+to function types; `closure_free(a, 1)` is rejected with the existing type
+mismatch diagnostic.
 
 ## Ownership
 

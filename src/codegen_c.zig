@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const codegen_error = @import("codegen_error.zig");
+const effect_check = @import("effect_check.zig");
 const import_driver = @import("import_driver.zig");
 const type_check = @import("type_check.zig");
 const Span = @import("token.zig").Span;
@@ -105,6 +106,11 @@ const FunctionBody = struct {
     code: []const u8,
 };
 
+const LambdaEnvDef = struct {
+    name: []const u8,
+    code: []const u8,
+};
+
 const StringLiteral = struct {
     bytes: []const u8,
 };
@@ -149,6 +155,8 @@ const Codegen = struct {
     current_decl_index: ?u32 = null,
     string_literals: std.ArrayList(StringLiteral) = .empty,
     bodies: std.ArrayList(FunctionBody) = .empty,
+    lambda_env_defs: std.ArrayList(LambdaEnvDef) = .empty,
+    lambda_counter: u32 = 0,
     temp_index: u32 = 0,
 
     fn init(
@@ -477,12 +485,181 @@ const Codegen = struct {
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
             .result_ref => try self.lowerResultRef(),
+            .lambda => |node| try self.lowerLambda(expr, node),
             .binary => |node| try self.lowerBinary(node),
             .unary => |node| try self.lowerUnary(node),
             .call => |node| try self.lowerCall(expr, node),
             .variant_ctor => |node| try self.lowerVariantCtor(expr, node),
             .match_ => |node| try self.lowerMatch(expr, node),
         };
+    }
+
+    fn lowerLambda(self: *Codegen, expr: *const ast.Expr, node: ast.LambdaExpr) !ExprValue {
+        const info = self.check_result.lambda_construction.get(expr) orelse unreachable;
+        const fn_ty = switch (info.fn_type.*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => unreachable,
+        };
+        const id = self.lambda_counter;
+        self.lambda_counter += 1;
+        const symbol = try std.fmt.allocPrint(self.arena, "sq_lambda_{d}", .{id});
+        const env_name = try std.fmt.allocPrint(self.arena, "SquidLambdaEnv_{d}", .{id});
+
+        try self.emitLambdaEnvDef(env_name, info.captures);
+        try self.emitLambdaThunk(symbol, env_name, node, fn_ty, info.captures);
+
+        if (info.captures.len == 0) {
+            return .{
+                .code = try std.fmt.allocPrint(self.arena, "(SquidClosure){{ (void (*)()){s}, NULL }}", .{symbol}),
+                .ty = info.fn_type,
+            };
+        }
+
+        const allocator_binding = self.findAllocatorForLambda(info.captures) orelse {
+            return self.fail(.{ .builtin_not_supported = .{ .name = "lambda_allocator", .span = self.fileSpanForCurrentDecl(node.span) } });
+        };
+        const env_var = try self.tempName("lambda_env");
+        try self.line("{s}* {s} = ({s}*){s}->alloc((int64_t)sizeof({s}));", .{ env_name, env_var, env_name, allocator_binding.c_name, env_name });
+        try self.line("if ({s} == NULL) squid_alloc_failed({d}, {d});", .{ env_var, node.span.start, node.span.end });
+        for (info.captures, 0..) |capture, i| {
+            const captured = self.lookupLive(capture.name) orelse unreachable;
+            try self.line("{s}->f_{d} = {s};", .{ env_var, i, captured.c_name });
+        }
+        const closure_var = try self.tempName("closure");
+        try self.line("SquidClosure {s} = (SquidClosure){{ (void (*)()){s}, {s} }};", .{ closure_var, symbol, env_var });
+        return .{ .code = closure_var, .ty = info.fn_type };
+    }
+
+    fn emitLambdaEnvDef(self: *Codegen, env_name: []const u8, captures: []const type_check.LambdaCapture) !void {
+        var out: std.Io.Writer.Allocating = .init(self.arena);
+        try out.writer.print("typedef struct {s} {{\n", .{env_name});
+        if (captures.len == 0) {
+            try out.writer.writeAll("    int8_t _unused;\n");
+        } else {
+            for (captures, 0..) |capture, i| {
+                try out.writer.print("    {s} f_{d};\n", .{ try self.cType(capture.ty, .value), i });
+            }
+        }
+        try out.writer.print("}} {s};\n", .{env_name});
+        try self.lambda_env_defs.append(self.arena, .{ .name = env_name, .code = try out.toOwnedSlice() });
+    }
+
+    fn emitLambdaThunk(
+        self: *Codegen,
+        symbol: []const u8,
+        env_name: []const u8,
+        node: ast.LambdaExpr,
+        fn_ty: type_check.FnType,
+        captures: []const type_check.LambdaCapture,
+    ) !void {
+        var body: std.Io.Writer.Allocating = .init(self.arena);
+        const saved_writer = self.writer;
+        const saved_indent = self.indent;
+        const saved_return = self.current_return_type;
+        const saved_pending = self.pending_ensures;
+        const saved_result = self.result_slot;
+        const saved_bindings = self.bindings;
+        const saved_arg_snapshots = self.arg_snapshots;
+        const saved_defer_stack = self.defer_stack;
+        self.writer = &body.writer;
+        self.indent = 0;
+        self.current_return_type = fn_ty.return_type;
+        self.pending_ensures = &.{};
+        self.result_slot = null;
+        self.bindings = .empty;
+        self.arg_snapshots = .empty;
+        self.defer_stack = .empty;
+        defer {
+            self.writer = saved_writer;
+            self.indent = saved_indent;
+            self.current_return_type = saved_return;
+            self.pending_ensures = saved_pending;
+            self.result_slot = saved_result;
+            self.bindings = saved_bindings;
+            self.arg_snapshots = saved_arg_snapshots;
+            self.defer_stack = saved_defer_stack;
+        }
+
+        try self.w().print("static {s} {s}(void* env_raw", .{ try self.cType(fn_ty.return_type, .return_), symbol });
+        for (node.params, fn_ty.params, 0..) |_, param_ty, i| {
+            if (isUnit(param_ty)) continue;
+            try self.w().print(", {s} lp_{d}", .{ try self.cType(param_ty, .value), i });
+        }
+        try self.w().writeAll(") {\n");
+        self.indent += 1;
+        try self.line("{s}* env = ({s}*)env_raw;", .{ env_name, env_name });
+
+        for (captures, 0..) |capture, i| {
+            const local = try self.localCName(capture.name);
+            try self.line("{s} {s} = env->f_{d};", .{ try self.cType(capture.ty, .value), local, i });
+            try self.bindings.append(self.arena, .{ .name = capture.name, .ty = capture.ty, .c_name = local });
+        }
+        for (node.params, fn_ty.params, 0..) |param, param_ty, i| {
+            if (isUnit(param_ty)) continue;
+            const local = try std.fmt.allocPrint(self.arena, "lp_{d}", .{i});
+            try self.bindings.append(self.arena, .{ .name = param.name, .ty = param_ty, .c_name = local });
+        }
+
+        switch (node.body) {
+            .expr => |body_expr| {
+                if (isUnit(fn_ty.return_type)) {
+                    _ = try self.lowerExpr(body_expr);
+                    try self.line("return;", .{});
+                } else {
+                    const value = try self.lowerExpr(body_expr);
+                    try self.line("return {s};", .{value.code});
+                }
+            },
+            .block => |block| {
+                const result = try self.lowerLambdaBlockBody(block, fn_ty.return_type);
+                if (!result.terminated) {
+                    if (isUnit(fn_ty.return_type)) try self.line("return;", .{}) else try self.line("__builtin_unreachable();", .{});
+                }
+            },
+        }
+
+        self.indent -= 1;
+        try self.w().writeAll("}\n\n");
+        try self.bodies.append(self.arena, .{ .symbol = symbol, .code = try body.toOwnedSlice() });
+    }
+
+    fn lowerLambdaBlockBody(self: *Codegen, block: ast.BlockArmBody, return_type: *const Type) !BlockResult {
+        const scope_mark = self.bindings.items.len;
+        defer self.bindings.shrinkRetainingCapacity(scope_mark);
+        const defer_mark = self.defer_stack.items.len;
+        defer self.defer_stack.shrinkRetainingCapacity(defer_mark);
+
+        for (block.stmts) |stmt| {
+            const result = try self.lowerStmt(stmt);
+            if (result.terminated) return result;
+        }
+        if (isUnit(return_type)) {
+            _ = try self.lowerExpr(block.value);
+            try self.lowerDefersFrom(defer_mark);
+            try self.line("return;", .{});
+        } else {
+            const value = try self.lowerExpr(block.value);
+            const ret_name = try self.tempName("lambda_ret");
+            try self.line("{s} {s} = {s};", .{ try self.cType(return_type, .value), ret_name, value.code });
+            try self.lowerDefersFrom(defer_mark);
+            try self.line("return {s};", .{ret_name});
+        }
+        return .{ .terminated = true };
+    }
+
+    fn findAllocatorForLambda(self: *Codegen, captures: []const type_check.LambdaCapture) ?Binding {
+        // Reverse-scan kept as fallback for nested-thunk env-alloc sites; see
+        // mirror in src/codegen_llvm.zig:findAllocatorForLambda for rationale.
+        for (captures) |capture| {
+            if (!capture.synthetic) continue;
+            if (self.lookupLive(capture.name)) |binding| return binding;
+        }
+        var i = self.bindings.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (type_check.equal(self.bindings.items[i].ty, self.allocator_type)) return self.bindings.items[i];
+        }
+        return null;
     }
 
     fn lowerIdent(self: *Codegen, name: []const u8) !ExprValue {
@@ -601,6 +778,11 @@ const Codegen = struct {
             args[i] = try self.materialize(args[i], "arg");
         }
 
+        if (self.check_result.closure_call_effects.get(expr) != null) {
+            const callee = try self.lowerIdent(node.callee.name);
+            return try self.emitClosureCall(callee, args);
+        }
+
         if (self.check_result.fn_call_instantiations.get(expr)) |instantiation| {
             var type_args = try self.arena.alloc(*const Type, instantiation.type_args.len);
             for (instantiation.type_args, 0..) |arg, i| type_args[i] = try self.substitute(arg);
@@ -631,10 +813,48 @@ const Codegen = struct {
         };
     }
 
+    fn emitClosureCall(self: *Codegen, callee: ExprValue, args: []const ExprValue) !ExprValue {
+        const fn_ty = switch ((try self.substitute(callee.ty)).*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => unreachable,
+        };
+        var cast = std.Io.Writer.Allocating.init(self.arena);
+        try cast.writer.print("(({s} (*)(void*", .{try self.cType(fn_ty.return_type, .return_)});
+        for (fn_ty.params) |param_ty| {
+            if (isUnit(param_ty)) continue;
+            try cast.writer.print(", {s}", .{try self.cType(param_ty, .value)});
+        }
+        try cast.writer.print(")){s}.fn_ptr)", .{callee.code});
+        const cast_code = try cast.toOwnedSlice();
+
+        var call_args = std.Io.Writer.Allocating.init(self.arena);
+        try call_args.writer.print("{s}.env_ptr", .{callee.code});
+        for (args) |arg| {
+            if (isUnit(arg.ty)) continue;
+            try call_args.writer.print(", {s}", .{arg.code});
+        }
+        const arg_code = try call_args.toOwnedSlice();
+
+        if (isUnit(fn_ty.return_type)) {
+            try self.line("{s}({s});", .{ cast_code, arg_code });
+            return .{ .code = "0", .ty = self.unit_type };
+        }
+        return .{
+            .code = try std.fmt.allocPrint(self.arena, "{s}({s})", .{ cast_code, arg_code }),
+            .ty = fn_ty.return_type,
+        };
+    }
+
     fn lowerBuiltinCall(self: *Codegen, expr: *const ast.Expr, node: ast.CallExpr, args: []const ExprValue) !ExprValue {
         const name = node.callee.name;
         if (std.mem.eql(u8, name, "c_allocator")) {
             return .{ .code = "squid_c_allocator()", .ty = self.allocator_type };
+        }
+        if (std.mem.eql(u8, name, "closure_free")) {
+            if (args.len >= 2) {
+                try self.line("if ({s}.env_ptr != NULL) {s}->free({s}.env_ptr);", .{ args[1].code, args[0].code, args[1].code });
+            }
+            return .{ .code = "0", .ty = self.unit_type };
         }
         if (std.mem.eql(u8, name, "print")) {
             const s = try self.materialize(args[0], "str");
@@ -1049,7 +1269,7 @@ const Codegen = struct {
                 return self.simpleTemp(self.bool_type, "streq", "(squid_str_eq({s}.ptr, {s}.len, {s}.ptr, {s}.len) != 0)", .{ l.code, l.code, r.code, r.code });
             },
             .enum_ => try self.emitEnumEquality(concrete, lhs, rhs),
-            .unit_, .builtin_vec, .builtin_hashmap, .type_param, .err_ => unreachable,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .err_ => unreachable,
         };
     }
 
@@ -1275,6 +1495,7 @@ const Codegen = struct {
             .bool_ => "int8_t",
             .str_ => "SquidStr",
             .allocator_ => "SquidAllocator*",
+            .fn_ => "SquidClosure",
             .unit_ => if (use == .return_) "void" else "int8_t",
             .builtin_vec => "SquidVecHeader*",
             .builtin_hashmap => "SquidHashMapHeader*",
@@ -1347,6 +1568,7 @@ const Codegen = struct {
             .i64_, .bool_, .allocator_ => 1,
             .str_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
+            .fn_ => 2,
             .unit_ => 0,
             .enum_ => blk: {
                 const layout = try self.layoutEnum(concrete);
@@ -1361,14 +1583,35 @@ const Codegen = struct {
         return switch (concrete.*) {
             .i64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
-            .str_ => 16,
+            .str_, .fn_ => 16,
             .unit_ => 0,
             .enum_ => 8 * try self.typeWordSize(concrete),
             .type_param, .err_ => unreachable,
         };
     }
 
-    fn resolveTypeExpr(self: *Codegen, type_expr: ast.TypeExpr, context: ?TypeParamContext) !*const Type {
+    fn resolveTypeExpr(self: *Codegen, type_expr: ast.TypeExpr, context: ?TypeParamContext) anyerror!*const Type {
+        switch (type_expr) {
+            .fn_ => |fn_expr| {
+                var params = try self.arena.alloc(*const Type, fn_expr.params.len);
+                for (fn_expr.params, 0..) |param_expr, i| {
+                    params[i] = try self.resolveTypeExpr(param_expr, context);
+                }
+                var effects: effect_check.EffectSet = .empty;
+                for (fn_expr.effects) |effect_ref| {
+                    if (std.meta.stringToEnum(effect_check.Effect, effect_ref.name)) |effect| effects.insert(effect);
+                }
+                return self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.resolveTypeExpr(fn_expr.return_type.*, context),
+                    .effects = effects,
+                } });
+            },
+            .ident => |ident_expr| return self.resolveIdentTypeExpr(ident_expr, context),
+        }
+    }
+
+    fn resolveIdentTypeExpr(self: *Codegen, type_expr: ast.IdentTypeExpr, context: ?TypeParamContext) anyerror!*const Type {
         if (context) |ctx| {
             for (ctx.names, 0..) |param, i| {
                 if (std.mem.eql(u8, param.name, type_expr.name)) return ctx.args[i];
@@ -1410,7 +1653,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .builtin_vec, .builtin_hashmap, .err_ => false,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -1490,6 +1733,9 @@ const Codegen = struct {
             }
         }
         if (self.type_cache.items.len != 0) try out_writer.writeByte('\n');
+
+        for (self.lambda_env_defs.items) |def| try out_writer.writeAll(def.code);
+        if (self.lambda_env_defs.items.len != 0) try out_writer.writeByte('\n');
 
         for (self.ast_module.decls) |decl| {
             switch (decl) {
@@ -1647,6 +1893,19 @@ const Codegen = struct {
                 const value = try self.typeManglePayload(map_ty.value);
                 try self.writeMangleSegment(out_writer, key);
                 try self.writeMangleSegment(out_writer, value);
+            },
+            .fn_ => |fn_ty| {
+                try out_writer.writeAll("2_fn");
+                for (fn_ty.params) |param| {
+                    const payload = try self.typeManglePayload(param);
+                    try self.writeMangleSegment(out_writer, payload);
+                }
+                const ret = try self.typeManglePayload(fn_ty.return_type);
+                try self.writeMangleSegment(out_writer, ret);
+                var effects = fn_ty.effects.iterator();
+                while (effects.next()) |effect| {
+                    try self.writeMangleSegment(out_writer, @tagName(effect));
+                }
             },
             .type_param, .err_ => unreachable,
         }
@@ -1812,6 +2071,12 @@ fn containsTypeParam(ty: *const Type) bool {
         .type_param => true,
         .builtin_vec => |vec_ty| containsTypeParam(vec_ty.elem),
         .builtin_hashmap => |map_ty| containsTypeParam(map_ty.key) or containsTypeParam(map_ty.value),
+        .fn_ => |fn_ty| {
+            for (fn_ty.params) |param| {
+                if (containsTypeParam(param)) return true;
+            }
+            return containsTypeParam(fn_ty.return_type);
+        },
         .enum_ => |enum_ty| {
             for (enum_ty.type_args) |arg| {
                 if (containsTypeParam(arg)) return true;
@@ -1828,6 +2093,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,

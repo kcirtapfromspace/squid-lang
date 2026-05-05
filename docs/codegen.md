@@ -1,12 +1,13 @@
-# Squid LLVM Backend
+# Squid Codegen Backends
 
-This document is the Phase 13 v0 reference for `squidc compile`.
+This document is the Phase 16 v0 reference for `squidc compile` and
+`squidc emit-c`.
 
-The backend lowers a typechecked Squid module to textual LLVM IR. `compile`
-discovers imports from the root file, merges the reachable files, and passes
-that merged module to codegen.
-It does not invoke `clang`; callers link the emitted `.ll` with
-`runtime/squid_runtime.c`.
+`compile` lowers a typechecked Squid module to textual LLVM IR. It does not
+invoke `clang`; callers link the emitted `.ll` with `runtime/squid_runtime.c`.
+
+`emit-c` lowers the same checked module to C source. The emitted `.c` file plus
+`runtime/squid_runtime.c` is sufficient for `clang` to produce an executable.
 
 ## Build
 
@@ -88,6 +89,7 @@ message in `fields.detail`.
 | enum | `{ i32, [N x i64] }` | same |
 | `Vec(T)` | `ptr` | `ptr` |
 | `HashMap(K, V)` | `ptr` | `ptr` |
+| `fn(...) -> ...` | `{ ptr, ptr }` | `{ ptr, ptr }` |
 
 Strings are pointer-plus-length. String literals are emitted as private global
 byte arrays. The length field excludes any convenience padding byte.
@@ -118,6 +120,7 @@ Payload fields are packed into the `[N x i64]` bag at word granularity:
 | enum | `1 + payload_words` |
 | `Vec(T)` | 1 |
 | `HashMap(K, V)` | 1 |
+| `fn(...) -> ...` | 2 |
 
 The layout cache is keyed structurally by `(decl_index, type_args)`. Pointer
 identity is not used because the typechecker can allocate fresh but equal
@@ -222,6 +225,7 @@ Blocks push a binding mark before lowering and pop local bindings afterward.
 | identifier | `LLVMBuildLoad2` from local slot |
 | `result` | `LLVMBuildLoad2` from current ensures result slot |
 | call | user function first, then builtin runtime lowering |
+| lambda | closure aggregate `{fn_ptr, env_ptr}` |
 | variant constructor | scratch alloca, tag store, payload stores, aggregate load |
 | match | scrutinee scratch alloca, tag switch, arm payload loads |
 
@@ -302,6 +306,50 @@ Generic equality is checked again after substitution. If a generic body compares
 values of `T`, typecheck accepts the template, but LLVM lowering rejects an
 instantiation whose concrete type has no supported equality lowering with
 `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`.
+
+## Phase 16 Closure Lowering
+
+Both backends represent a closure as two words:
+
+```c
+typedef struct { void (*fn_ptr)(); void* env_ptr; } SquidClosure;
+```
+
+Zero-capture lambdas lower to `{ sq_lambda_<id>, null }` and do not allocate.
+Capturing lambdas allocate a per-lambda environment struct through the
+transitively captured allocator and store captured values by value.
+
+LLVM emits one internal lambda function per lambda expression:
+
+```text
+define internal R @sq_lambda_<id>(ptr %env, <typed user params>)
+```
+
+Closure calls extract the two aggregate fields, bitcast the function pointer to
+the concrete `(ptr env, params...) -> return` function-pointer type, and call it
+with `env_ptr` as the first argument.
+
+The C emitter declares each environment type near the top of the output:
+
+```c
+typedef struct {
+    <captured fields>
+} SquidLambdaEnv_<id>;
+```
+
+Each lambda body is emitted as:
+
+```c
+static R sq_lambda_<id>(void* env_raw, <typed user params>) {
+    SquidLambdaEnv_<id>* env = (SquidLambdaEnv_<id>*)env_raw;
+    ...
+}
+```
+
+Call sites cast `closure.fn_ptr` through a per-call concrete typedef before
+invocation. `closure_free(a, c)` checks `c.env_ptr != NULL` and calls the
+allocator's `free` function on non-null environments. There is no runtime
+ownership tracker, so missing `closure_free` leaks silently.
 
 ## Contract Lowering
 

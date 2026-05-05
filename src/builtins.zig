@@ -10,6 +10,7 @@ pub const BuiltinTypeRef = union(enum) {
     stdlib_enum: StdlibEnumRef,
     vec_t: VecTypeRef,
     hashmap_kv: HashMapTypeRef,
+    fn_: FnTypeRef,
     type_param: u32,
 };
 
@@ -27,15 +28,28 @@ pub const HashMapTypeRef = struct {
     value: *const BuiltinTypeRef,
 };
 
+pub const FnTypeRef = struct {
+    params: []const BuiltinTypeRef,
+    return_type: *const BuiltinTypeRef,
+    effects: effect_check.EffectSet,
+};
+
+pub const TypeParamConstraint = enum {
+    unconstrained,
+    fn_typed,
+};
+
 pub const Builtin = struct {
     name: []const u8,
     type_params: []const []const u8,
+    type_param_constraints: []const TypeParamConstraint = &.{},
     params: []const BuiltinTypeRef,
     return_type: BuiltinTypeRef,
     effects: effect_check.EffectSet,
 };
 
 const t_ref: BuiltinTypeRef = .{ .type_param = 0 };
+const f_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const k_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const v_ref: BuiltinTypeRef = .{ .type_param = 1 };
 const str_ref: BuiltinTypeRef = .str_;
@@ -120,6 +134,7 @@ pub const all = [_]Builtin{
     .{ .name = "str_to_int", .type_params = &.{}, .params = &.{.str_}, .return_type = result_i64_numerror_ref, .effects = .empty },
     .{ .name = "spawn_process", .type_params = &.{}, .params = &.{ .allocator_, vec_str_ref }, .return_type = .i64_, .effects = effect_check.EffectSet.initMany(&.{ .proc, .alloc }) },
     .{ .name = "write_file", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = result_unit_fserror_ref, .effects = effect_check.EffectSet.initMany(&.{ .fs, .alloc }) },
+    .{ .name = "closure_free", .type_params = &.{"F"}, .type_param_constraints = &.{.fn_typed}, .params = &.{ .allocator_, f_ref }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

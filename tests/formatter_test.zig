@@ -274,6 +274,20 @@ test "collections: HashMap type expression formats canonically" {
     );
 }
 
+test "closures: lambda and fn type expressions format canonically" {
+    try expectFormat(
+        "fn main()->i64{let f:fn(i64)->i64=|x:i64|x+1\nreturn f(41)}\n",
+        "fn main() -> i64 {\n    let f: fn(i64) -> i64 = |x: i64| x + 1\n    return f(41)\n}\n",
+    );
+}
+
+test "closures: block lambda body formats like value block" {
+    try expectFormat(
+        "fn main()->i64{let f:fn(i64)->i64=|x:i64|{let y=x+1\ny}\nreturn f(41)}\n",
+        "fn main() -> i64 {\n    let f: fn(i64) -> i64 = |x: i64| {\n        let y = x + 1\n        y\n    }\n    return f(41)\n}\n",
+    );
+}
+
 test "enum: nullary variants always vertical with trailing comma" {
     try expectFormat(
         "enum Color { red, green, blue }\nfn main() -> i64 { return 0 }\n",

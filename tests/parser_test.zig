@@ -79,6 +79,30 @@ fn expectUnaryExpr(expr: *const squid.Expr, op: squid.UnaryOp) !squid.UnaryExpr 
     };
 }
 
+fn expectIdentType(ty: squid.TypeExpr, name: []const u8) !squid.IdentTypeExpr {
+    return switch (ty) {
+        .ident => |ident| blk: {
+            try testing.expectEqualStrings(name, ident.name);
+            break :blk ident;
+        },
+        else => return error.TestUnexpectedResult,
+    };
+}
+
+fn expectFnType(ty: squid.TypeExpr) !squid.FnTypeExpr {
+    return switch (ty) {
+        .fn_ => |fn_ty| fn_ty,
+        else => return error.TestUnexpectedResult,
+    };
+}
+
+fn expectLambdaExpr(expr: *const squid.Expr) !squid.LambdaExpr {
+    return switch (expr.*) {
+        .lambda => |lambda| lambda,
+        else => return error.TestUnexpectedResult,
+    };
+}
+
 fn expectIdentArmBody(body: squid.ArmBody, name: []const u8) !void {
     switch (body) {
         .expr => |expr| try expectIdentExpr(expr, name),
@@ -393,6 +417,92 @@ test "call with multiple args" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "lambda expressions parse empty single multi and block bodies" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let empty: fn() -> i64 = || 42
+        \\    let single: fn(i64) -> i64 = |x: i64| x + 1
+        \\    let multi: fn(i64, i64) -> i64 = |x: i64, y: i64| x + y
+        \\    let blocky: fn(i64) -> i64 = |x: i64| {
+        \\        let y = x + 1
+        \\        y
+        \\    }
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    const empty = try expectLambdaExpr(decl.body.stmts[0].let_.value);
+    try testing.expectEqual(@as(usize, 0), empty.params.len);
+    switch (empty.body) {
+        .expr => |expr| try expectIntExpr(expr, 42),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const single = try expectLambdaExpr(decl.body.stmts[1].let_.value);
+    try testing.expectEqual(@as(usize, 1), single.params.len);
+    try testing.expectEqualStrings("x", single.params[0].name);
+    _ = try expectIdentType(single.params[0].type_ann, "i64");
+
+    const multi = try expectLambdaExpr(decl.body.stmts[2].let_.value);
+    try testing.expectEqual(@as(usize, 2), multi.params.len);
+    try testing.expectEqualStrings("x", multi.params[0].name);
+    try testing.expectEqualStrings("y", multi.params[1].name);
+
+    const blocky = try expectLambdaExpr(decl.body.stmts[3].let_.value);
+    switch (blocky.body) {
+        .block => |body| {
+            try testing.expectEqual(@as(usize, 1), body.stmts.len);
+            try expectIdentExpr(body.value, "y");
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "fn type expressions parse params return and effects" {
+    const src =
+        \\fn main() -> i64 {
+        \\    let f: fn(i64, bool) -> str !io !alloc = |x: i64, b: bool| "ok"
+        \\    return 0
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    const fn_ty = try expectFnType(decl.body.stmts[0].let_.type_ann.?);
+    try testing.expectEqual(@as(usize, 2), fn_ty.params.len);
+    _ = try expectIdentType(fn_ty.params[0], "i64");
+    _ = try expectIdentType(fn_ty.params[1], "bool");
+    _ = try expectIdentType(fn_ty.return_type.*, "str");
+    try testing.expectEqual(@as(usize, 2), fn_ty.effects.len);
+    try testing.expectEqualStrings("io", fn_ty.effects[0].name);
+    try testing.expectEqualStrings("alloc", fn_ty.effects[1].name);
+}
+
+test "lambda IIFE is rejected because call callee must be ident" {
+    const src =
+        \\fn main() -> i64 {
+        \\    return (|x: i64| x)(1)
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try testing.expect(result.errors.len > 0);
+    var saw = false;
+    for (result.errors) |err| {
+        if (err.kind == .expected_callee_ident) saw = true;
+    }
+    try testing.expect(saw);
 }
 
 test "fn decl captures effects" {
@@ -758,8 +868,8 @@ test "generic fn decl parses one type parameter" {
     try testing.expectEqualStrings("id", decl.name);
     try testing.expectEqual(@as(usize, 1), decl.type_params.len);
     try testing.expectEqualStrings("T", decl.type_params[0].name);
-    try testing.expectEqualStrings("T", decl.params[0].type_ann.name);
-    try testing.expectEqualStrings("T", decl.return_type.name);
+    _ = try expectIdentType(decl.params[0].type_ann, "T");
+    _ = try expectIdentType(decl.return_type, "T");
 }
 
 test "generic fn decl parses multiple type parameters with trailing comma" {
@@ -891,10 +1001,10 @@ test "enum decl with nullary and payload variants" {
 
     try testing.expectEqualStrings("ok", decl.variants[0].name);
     try testing.expectEqual(@as(usize, 1), decl.variants[0].payload_types.len);
-    try testing.expectEqualStrings("T", decl.variants[0].payload_types[0].name);
+    _ = try expectIdentType(decl.variants[0].payload_types[0], "T");
 
     try testing.expectEqualStrings("err", decl.variants[1].name);
-    try testing.expectEqualStrings("E", decl.variants[1].payload_types[0].name);
+    _ = try expectIdentType(decl.variants[1].payload_types[0], "E");
 
     try testing.expectEqualStrings("pending", decl.variants[2].name);
     try testing.expectEqual(@as(usize, 0), decl.variants[2].payload_types.len);
@@ -913,11 +1023,10 @@ test "parametric type in fn signature" {
     const fn_decl = try moduleFn(result.module, 1);
     try testing.expectEqualStrings("use", fn_decl.name);
     try testing.expectEqual(@as(usize, 1), fn_decl.params.len);
-    const ty = fn_decl.params[0].type_ann;
-    try testing.expectEqualStrings("Option", ty.name);
+    const ty = try expectIdentType(fn_decl.params[0].type_ann, "Option");
     try testing.expectEqual(@as(usize, 1), ty.args.len);
-    try testing.expectEqualStrings("i64", ty.args[0].name);
-    try testing.expectEqual(@as(usize, 0), ty.args[0].args.len);
+    const arg_ty = try expectIdentType(ty.args[0], "i64");
+    try testing.expectEqual(@as(usize, 0), arg_ty.args.len);
 }
 
 test "typed-let parses with type annotation" {
@@ -937,9 +1046,9 @@ test "typed-let parses with type annotation" {
     const let_stmt = main_fn.body.stmts[0].let_;
     try testing.expectEqualStrings("x", let_stmt.name);
     const type_ann = let_stmt.type_ann orelse return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("Option", type_ann.name);
-    try testing.expectEqual(@as(usize, 1), type_ann.args.len);
-    try testing.expectEqualStrings("i64", type_ann.args[0].name);
+    const option_ty = try expectIdentType(type_ann, "Option");
+    try testing.expectEqual(@as(usize, 1), option_ty.args.len);
+    _ = try expectIdentType(option_ty.args[0], "i64");
 
     switch (let_stmt.value.*) {
         .variant_ctor => |ctor| {
@@ -1228,9 +1337,9 @@ test "collections: Vec(i64) parses in return type" {
     defer result.deinit();
     try expectNoParseErrors(result);
     const decl = try moduleFn(result.module, 0);
-    try testing.expectEqualStrings("Vec", decl.return_type.name);
-    try testing.expectEqual(@as(usize, 1), decl.return_type.args.len);
-    try testing.expectEqualStrings("i64", decl.return_type.args[0].name);
+    const ret_ty = try expectIdentType(decl.return_type, "Vec");
+    try testing.expectEqual(@as(usize, 1), ret_ty.args.len);
+    _ = try expectIdentType(ret_ty.args[0], "i64");
 }
 
 test "collections: nested HashMap(str, Vec(i64)) parses in type annotation" {
@@ -1244,8 +1353,7 @@ test "collections: nested HashMap(str, Vec(i64)) parses in type annotation" {
     try expectNoParseErrors(result);
     const decl = try moduleFn(result.module, 0);
     const let_stmt = decl.body.stmts[0].let_;
-    const ty = let_stmt.type_ann.?;
-    try testing.expectEqualStrings("HashMap", ty.name);
+    const ty = try expectIdentType(let_stmt.type_ann.?, "HashMap");
     try testing.expectEqual(@as(usize, 2), ty.args.len);
-    try testing.expectEqualStrings("Vec", ty.args[1].name);
+    _ = try expectIdentType(ty.args[1], "Vec");
 }

@@ -19,6 +19,7 @@ pub const TypeKind = enum {
     enum_,
     builtin_vec,
     builtin_hashmap,
+    fn_,
     type_param,
     err_,
 };
@@ -46,12 +47,31 @@ pub const Type = union(TypeKind) {
         key: *const Type,
         value: *const Type,
     },
+    fn_: FnType,
     type_param: struct {
         owner: TypeParamOwner,
         decl_index: u32,
         param_index: u32,
     },
     err_,
+};
+
+pub const FnType = struct {
+    params: []const *const Type,
+    return_type: *const Type,
+    effects: effect_check.EffectSet,
+};
+
+pub const LambdaCapture = struct {
+    name: []const u8,
+    ty: *const Type,
+    synthetic: bool = false,
+};
+
+pub const LambdaConstructionInfo = struct {
+    fn_type: *const Type,
+    captures: []const LambdaCapture,
+    construction_effects: effect_check.EffectSet,
 };
 
 pub const FnCallInstantiation = struct {
@@ -127,6 +147,7 @@ pub const TypeErrorKind = enum {
     contract_has_effects,
     result_outside_ensures,
     cannot_infer_fn_type_args,
+    lambda_needs_allocator,
     hashmap_unsupported_key,
     eq_unsupported_collection,
 };
@@ -314,6 +335,10 @@ pub const TypeError = union(TypeErrorKind) {
         fn_name_span: FileSpan,
         unconstrained: []const []const u8,
     },
+    lambda_needs_allocator: struct {
+        lambda_span: FileSpan,
+        fn_name_span: FileSpan,
+    },
     hashmap_unsupported_key: struct {
         key_type: *const Type,
         span: FileSpan,
@@ -336,6 +361,9 @@ pub const StaticCheckResult = struct {
     decl_files: []const FileId,
     file_imports: []const []const FileId,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
+    lambda_construction: std.AutoArrayHashMapUnmanaged(*const ast.Expr, LambdaConstructionInfo),
+    lambda_construction_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
+    closure_call_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
     builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
     deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
@@ -391,6 +419,8 @@ const EnumInfo = struct {
 const LocalBinding = struct {
     name: []const u8,
     ty: *const Type,
+    scope_depth: u32,
+    is_lambda_param: bool,
 };
 
 const LocalEnv = struct {
@@ -399,20 +429,29 @@ const LocalEnv = struct {
     return_type: *const Type,
     type_param_scope: ?TypeParamScope = null,
     result_ref_allowed: bool = false,
+    scope_depth: u32 = 0,
     bindings: std.ArrayList(LocalBinding) = .empty,
 
-    fn lookup(self: *const LocalEnv, name: []const u8) ?*const Type {
+    fn lookupBinding(self: *const LocalEnv, name: []const u8) ?LocalBinding {
         var i: usize = self.bindings.items.len;
         while (i > 0) {
             i -= 1;
             const binding = self.bindings.items[i];
-            if (std.mem.eql(u8, binding.name, name)) return binding.ty;
+            if (std.mem.eql(u8, binding.name, name)) return binding;
         }
         return null;
     }
 
+    fn lookup(self: *const LocalEnv, name: []const u8) ?*const Type {
+        return if (self.lookupBinding(name)) |binding| binding.ty else null;
+    }
+
     fn bind(self: *LocalEnv, name: []const u8, ty: *const Type) Allocator.Error!void {
-        try self.bindings.append(self.alloc, .{ .name = name, .ty = ty });
+        try self.bindings.append(self.alloc, .{ .name = name, .ty = ty, .scope_depth = self.scope_depth, .is_lambda_param = false });
+    }
+
+    fn bindLambdaParam(self: *LocalEnv, name: []const u8, ty: *const Type) Allocator.Error!void {
+        try self.bindings.append(self.alloc, .{ .name = name, .ty = ty, .scope_depth = self.scope_depth, .is_lambda_param = true });
     }
 
     fn assign(self: *LocalEnv, name: []const u8, ty: *const Type) ?*const Type {
@@ -433,6 +472,12 @@ const TypeParamScope = struct {
     owner: TypeParamOwner,
     decl_index: u32,
     map: *const std.StringHashMap(u32),
+};
+
+const LambdaFrame = struct {
+    depth: u32,
+    captures: std.ArrayListUnmanaged(LambdaCapture) = .empty,
+    needs_allocator_capture: bool = false,
 };
 
 const Checker = struct {
@@ -458,6 +503,12 @@ const Checker = struct {
     builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
     deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
     enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
+    lambda_construction: std.AutoArrayHashMapUnmanaged(*const ast.Expr, LambdaConstructionInfo),
+    lambda_construction_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
+    closure_call_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
+    lambda_frames: std.ArrayListUnmanaged(LambdaFrame),
+    current_lambda_depth: u32 = 0,
+    current_allocator_binding: ?LocalBinding = null,
 
     fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!Checker {
         var checker = Checker{
@@ -479,10 +530,14 @@ const Checker = struct {
             .unit_type = undefined,
             .err_type = undefined,
             .expr_types = .empty,
+            .lambda_construction = .empty,
+            .lambda_construction_effects = .empty,
+            .closure_call_effects = .empty,
             .fn_call_instantiations = .empty,
             .builtin_call_instantiations = .empty,
             .deferred_hashmap_key_checks = .empty,
             .enum_instantiation_sites = .empty,
+            .lambda_frames = .empty,
         };
 
         for (checker.fn_sigs) |*slot| slot.* = null;
@@ -707,6 +762,42 @@ const Checker = struct {
         maybe_type_params: ?TypeParamScope,
         is_body_context: bool,
     ) Allocator.Error!*const Type {
+        switch (type_expr) {
+            .fn_ => |fn_expr| {
+                var params = try self.alloc.alloc(*const Type, fn_expr.params.len);
+                for (fn_expr.params, 0..) |param_expr, i| {
+                    params[i] = try self.resolveTypeExprIn(decl_index, decl_name_span, param_expr, maybe_type_params, is_body_context);
+                }
+                var effects: effect_check.EffectSet = .empty;
+                for (fn_expr.effects) |effect_ref| {
+                    if (std.meta.stringToEnum(effect_check.Effect, effect_ref.name)) |effect| {
+                        effects.insert(effect);
+                    }
+                }
+                return self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.resolveTypeExprIn(decl_index, decl_name_span, fn_expr.return_type.*, maybe_type_params, is_body_context),
+                    .effects = effects,
+                } });
+            },
+            .ident => |type_expr_ident| return self.resolveIdentTypeExprIn(
+                decl_index,
+                decl_name_span,
+                type_expr_ident,
+                maybe_type_params,
+                is_body_context,
+            ),
+        }
+    }
+
+    fn resolveIdentTypeExprIn(
+        self: *Checker,
+        decl_index: usize,
+        decl_name_span: Span,
+        type_expr: ast.IdentTypeExpr,
+        maybe_type_params: ?TypeParamScope,
+        is_body_context: bool,
+    ) Allocator.Error!*const Type {
         if (maybe_type_params) |type_params| {
             if (type_params.map.get(type_expr.name)) |param_index| {
                 if (type_expr.args.len != 0) {
@@ -861,7 +952,7 @@ const Checker = struct {
         self: *Checker,
         decl_index: usize,
         decl_name_span: Span,
-        type_expr: ast.TypeExpr,
+        type_expr: ast.IdentTypeExpr,
         expected_arity: u32,
     ) Allocator.Error!void {
         const actual_arity: u32 = @intCast(type_expr.args.len);
@@ -899,8 +990,20 @@ const Checker = struct {
                 .map = sig.type_param_map,
             },
         };
+        const saved_allocator_binding = self.current_allocator_binding;
+        self.current_allocator_binding = null;
+        defer self.current_allocator_binding = saved_allocator_binding;
+
         for (sig.decl.params, sig.param_types) |param, param_type| {
             try env.bind(param.name, param_type);
+            if (self.current_allocator_binding == null and equal(param_type, self.allocator_type)) {
+                self.current_allocator_binding = .{
+                    .name = param.name,
+                    .ty = param_type,
+                    .scope_depth = env.scope_depth,
+                    .is_lambda_param = false,
+                };
+            }
         }
 
         try self.checkContracts(decl_index, &env, sig.decl.contracts);
@@ -943,7 +1046,12 @@ const Checker = struct {
             });
         }
 
-        const effects = try effect_check.collectEffectsInExpr(self.alloc, self.module, self.graph, self.fileOfDecl(decl_index), clause.expr);
+        // Contract predicates can call closures whose effects must be propagated
+        // via the typed-context sidecar; the legacy name-based collector falls
+        // back to fn-table lookups and silently drops closure-call effects
+        // (caught by Codex Round 3 Critical 2).
+        const typed_ctx = self.effectTypedContext();
+        const effects = try effect_check.collectEffectsInExprWithContext(self.alloc, self.module, self.graph, self.fileOfDecl(decl_index), clause.expr, &typed_ctx);
         if (!effects.eql(.empty)) {
             try self.pushBodyError(decl_index, .{
                 .contract_has_effects = .{
@@ -1087,14 +1195,18 @@ const Checker = struct {
             .int_lit => self.i64_type,
             .bool_lit => self.bool_type,
             .str_lit => self.str_type,
-            .ident => |node| env.lookup(node.name) orelse blk: {
-                try self.pushBodyError(decl_index, .{
-                    .undefined_identifier = .{
-                        .span = self.fileSpanForDecl(decl_index, node.span),
-                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
-                    },
-                });
-                break :blk self.err_type;
+            .ident => |node| blk: {
+                const binding = env.lookupBinding(node.name) orelse {
+                    try self.pushBodyError(decl_index, .{
+                        .undefined_identifier = .{
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                };
+                try self.recordCaptureForBinding(binding);
+                break :blk binding.ty;
             },
             .result_ref => |node| blk: {
                 if (env.result_ref_allowed) break :blk env.return_type;
@@ -1106,6 +1218,7 @@ const Checker = struct {
                 });
                 break :blk self.err_type;
             },
+            .lambda => |node| try self.checkLambdaExpr(decl_index, env, expr, node, expected_hint),
             .binary => |node| try self.checkBinaryExpr(decl_index, env, node),
             .unary => |node| try self.checkUnaryExpr(decl_index, env, node),
             .call => |node| try self.checkCallExpr(decl_index, env, expr, node, expected_hint, suppress_infer_error),
@@ -1118,6 +1231,165 @@ const Checker = struct {
 
     fn recordExprType(self: *Checker, expr: *const ast.Expr, ty: *const Type) Allocator.Error!void {
         try self.expr_types.put(self.alloc, expr, ty);
+    }
+
+    fn checkLambdaExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        expr_ptr: *const ast.Expr,
+        node: ast.LambdaExpr,
+        expected_hint: ?*const Type,
+    ) Allocator.Error!*const Type {
+        const hint_fn = if (expected_hint) |hint| switch (hint.*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => null,
+        } else null;
+
+        var param_types = try self.alloc.alloc(*const Type, node.params.len);
+        for (node.params, 0..) |param, i| {
+            param_types[i] = try self.resolveTypeExprIn(decl_index, env.fn_name_span, param.type_ann, env.type_param_scope, true);
+        }
+
+        const frame_depth = self.current_lambda_depth + 1;
+        const frame_index = self.lambda_frames.items.len;
+        try self.lambda_frames.append(self.alloc, .{ .depth = frame_depth });
+        errdefer self.lambda_frames.items = self.lambda_frames.items[0..frame_index];
+
+        const saved_lambda_depth = self.current_lambda_depth;
+        const saved_env_depth = env.scope_depth;
+        const scope_mark = env.bindings.items.len;
+        self.current_lambda_depth = frame_depth;
+        env.scope_depth = frame_depth;
+
+        for (node.params, param_types) |param, param_ty| {
+            try env.bindLambdaParam(param.name, param_ty);
+        }
+
+        const body_hint = if (hint_fn) |fn_ty| blk: {
+            if (fn_ty.params.len != param_types.len) break :blk null;
+            for (fn_ty.params, param_types) |expected_param, actual_param| {
+                if (!equal(expected_param, actual_param)) break :blk null;
+            }
+            break :blk fn_ty.return_type;
+        } else null;
+        const body_type = try self.checkLambdaBody(decl_index, env, node.body, body_hint);
+
+        env.bindings.shrinkRetainingCapacity(scope_mark);
+        env.scope_depth = saved_env_depth;
+        self.current_lambda_depth = saved_lambda_depth;
+
+        var frame = self.lambda_frames.items[frame_index];
+        self.lambda_frames.items = self.lambda_frames.items[0..frame_index];
+
+        var allocator_missing_reported = false;
+        if (frame.needs_allocator_capture) {
+            if (self.current_allocator_binding) |allocator_binding| {
+                try self.addCapture(&frame, allocator_binding.name, allocator_binding.ty, true);
+            } else {
+                try self.pushBodyError(decl_index, .{
+                    .lambda_needs_allocator = .{
+                        .lambda_span = self.fileSpanForDecl(decl_index, node.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                    },
+                });
+                allocator_missing_reported = true;
+            }
+        }
+
+        const captures = try self.copyCaptures(frame.captures.items);
+        var construction_effects: effect_check.EffectSet = .empty;
+        if (captures.len != 0) {
+            construction_effects.insert(.alloc);
+            if (self.current_allocator_binding == null and !allocator_missing_reported) {
+                try self.pushBodyError(decl_index, .{
+                    .lambda_needs_allocator = .{
+                        .lambda_span = self.fileSpanForDecl(decl_index, node.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                    },
+                });
+            }
+            if (self.lambda_frames.items.len != 0) {
+                self.lambda_frames.items[self.lambda_frames.items.len - 1].needs_allocator_capture = true;
+            }
+        }
+
+        const typed_ctx = self.effectTypedContext();
+        const body_effects = try effect_check.collectEffectsInLambdaBody(
+            self.alloc,
+            self.module,
+            self.graph,
+            self.fileOfDecl(decl_index),
+            node.body,
+            &typed_ctx,
+        );
+
+        const fn_type = try self.allocType(.{ .fn_ = .{
+            .params = param_types,
+            .return_type = body_type,
+            .effects = body_effects,
+        } });
+        try self.lambda_construction.put(self.alloc, expr_ptr, .{
+            .fn_type = fn_type,
+            .captures = captures,
+            .construction_effects = construction_effects,
+        });
+        try self.lambda_construction_effects.put(self.alloc, expr_ptr, construction_effects);
+        return fn_type;
+    }
+
+    fn checkLambdaBody(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        body: ast.LambdaBody,
+        expected_hint: ?*const Type,
+    ) Allocator.Error!*const Type {
+        return switch (body) {
+            .expr => |body_expr| try self.checkExpr(decl_index, env, body_expr, expected_hint, false),
+            .block => |block| blk: {
+                const scope_mark = env.bindings.items.len;
+                defer env.bindings.shrinkRetainingCapacity(scope_mark);
+                for (block.stmts) |stmt| {
+                    try self.walkStmt(decl_index, env, stmt);
+                }
+                break :blk try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+            },
+        };
+    }
+
+    fn recordCaptureForBinding(self: *Checker, binding: LocalBinding) Allocator.Error!void {
+        for (self.lambda_frames.items) |*frame| {
+            if (binding.scope_depth < frame.depth) {
+                try self.addCapture(frame, binding.name, binding.ty, false);
+            }
+        }
+    }
+
+    fn addCapture(
+        self: *Checker,
+        frame: *LambdaFrame,
+        name: []const u8,
+        ty: *const Type,
+        synthetic: bool,
+    ) Allocator.Error!void {
+        for (frame.captures.items) |capture| {
+            if (std.mem.eql(u8, capture.name, name)) return;
+        }
+        try frame.captures.append(self.alloc, .{ .name = name, .ty = ty, .synthetic = synthetic });
+    }
+
+    fn copyCaptures(self: *Checker, captures: []const LambdaCapture) Allocator.Error![]const LambdaCapture {
+        if (captures.len == 0) return &.{};
+        return self.alloc.dupe(LambdaCapture, captures);
+    }
+
+    fn effectTypedContext(self: *Checker) effect_check.TypedContext {
+        return .{
+            .lambda_construction = &self.lambda_construction_effects,
+            .closure_call_effects = &self.closure_call_effects,
+            .expr_types = &self.expr_types,
+        };
     }
 
     fn checkBinaryExpr(
@@ -1230,6 +1502,26 @@ const Checker = struct {
         var callee_decl_index: ?u32 = null;
         var callee_found = false;
 
+        if (env.lookupBinding(node.callee.name)) |binding| {
+            if (binding.ty.* == .fn_) {
+                return self.checkClosureCallExpr(decl_index, env, call_expr_ptr, node, binding.ty);
+            }
+            // Local non-fn binding shadows the call-site lookup. Don't fall
+            // through to top-level fn / builtin (Codex Round 3 Important 2:
+            // `let print = 1; print("x")` must NOT silently resolve to the
+            // builtin `print`). Emit not-callable diagnostic.
+            if (!isErr(binding.ty)) {
+                try self.pushBodyError(decl_index, .{
+                    .undefined_function = .{
+                        .call_span = self.fileSpanForDecl(decl_index, node.span),
+                        .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                    },
+                });
+                return self.err_type;
+            }
+        }
+
         if (self.lookupFn(node.callee.name, self.fileOfDecl(decl_index))) |fn_sig| {
             expected_params = fn_sig.param_types;
             return_type = fn_sig.return_type;
@@ -1317,6 +1609,54 @@ const Checker = struct {
         return return_type;
     }
 
+    fn checkClosureCallExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        call_expr_ptr: *const ast.Expr,
+        node: ast.CallExpr,
+        callee_type: *const Type,
+    ) Allocator.Error!*const Type {
+        const fn_ty = switch (callee_type.*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => unreachable,
+        };
+
+        if (fn_ty.params.len != node.args.len) {
+            try self.pushBodyError(decl_index, .{
+                .arity_mismatch = .{
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .expected = @intCast(fn_ty.params.len),
+                    .actual = @intCast(node.args.len),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+        }
+
+        const shared_len = @min(fn_ty.params.len, node.args.len);
+        for (node.args[0..shared_len], fn_ty.params[0..shared_len]) |arg, expected_param| {
+            const actual = try self.checkExpr(decl_index, env, arg, expected_param, false);
+            if (!equal(expected_param, actual) and !isErr(expected_param) and !isErr(actual)) {
+                try self.pushBodyError(decl_index, .{
+                    .type_mismatch = .{
+                        .expected = expected_param,
+                        .actual = actual,
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(arg)),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                    },
+                });
+            }
+        }
+        for (node.args[shared_len..]) |arg| {
+            _ = try self.checkExpr(decl_index, env, arg, null, false);
+        }
+
+        try self.closure_call_effects.put(self.alloc, call_expr_ptr, fn_ty.effects);
+        if (fn_ty.params.len != node.args.len) return self.err_type;
+        return fn_ty.return_type;
+    }
+
     fn checkGenericBuiltinCallExpr(
         self: *Checker,
         decl_index: usize,
@@ -1394,6 +1734,9 @@ const Checker = struct {
         }
 
         const type_args = try self.materializeKnownSlots(inferred_slots);
+        if (!(try self.checkBuiltinTypeParamConstraints(decl_index, env, node, builtin, type_args))) {
+            return self.err_type;
+        }
         for (0..shared_len) |i| {
             if (!deferred[i]) continue;
             const concrete_arg_type = try self.instantiateType(.builtin_, builtin_index, type_args, param_templates[i]);
@@ -1420,6 +1763,45 @@ const Checker = struct {
         });
         try self.recordBuiltinHashMapChecks(builtin_index, type_args, caller_owner, self.fileSpanForDecl(decl_index, node.span));
         return self.instantiateType(.builtin_, builtin_index, type_args, return_template);
+    }
+
+    fn checkBuiltinTypeParamConstraints(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        node: ast.CallExpr,
+        builtin: builtins.Builtin,
+        type_args: []const *const Type,
+    ) Allocator.Error!bool {
+        var ok = true;
+        for (builtin.type_param_constraints, 0..) |constraint, i| {
+            if (i >= type_args.len) break;
+            switch (constraint) {
+                .unconstrained => {},
+                .fn_typed => {
+                    if (type_args[i].* != .fn_ and !isErr(type_args[i])) {
+                        try self.pushBodyError(decl_index, .{
+                            .type_mismatch = .{
+                                .expected = try self.emptyFnType(),
+                                .actual = type_args[i],
+                                .span = self.fileSpanForDecl(decl_index, node.callee.span),
+                                .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                            },
+                        });
+                        ok = false;
+                    }
+                },
+            }
+        }
+        return ok;
+    }
+
+    fn emptyFnType(self: *Checker) Allocator.Error!*const Type {
+        return self.allocType(.{ .fn_ = .{
+            .params = &.{},
+            .return_type = self.unit_type,
+            .effects = .empty,
+        } });
     }
 
     fn checkGenericCallExpr(
@@ -2103,6 +2485,17 @@ const Checker = struct {
                     .value = try self.liftBuiltinType(builtin_index, map_ref.value.*),
                 },
             }),
+            .fn_ => |fn_ref| blk: {
+                var params = try self.alloc.alloc(*const Type, fn_ref.params.len);
+                for (fn_ref.params, 0..) |param_ref, i| {
+                    params[i] = try self.liftBuiltinType(builtin_index, param_ref);
+                }
+                break :blk try self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.liftBuiltinType(builtin_index, fn_ref.return_type.*),
+                    .effects = fn_ref.effects,
+                } });
+            },
             .stdlib_enum => |enum_ref| blk: {
                 const lookup = self.namespace.get(enum_ref.name) orelse unreachable;
                 if (lookup.kind != .enum_) unreachable;
@@ -2195,6 +2588,18 @@ const Checker = struct {
                 },
                 else => false,
             },
+            .fn_ => |template_fn| switch (actual.*) {
+                .fn_ => |actual_fn| blk: {
+                    if (template_fn.params.len != actual_fn.params.len) break :blk false;
+                    if (!template_fn.effects.eql(actual_fn.effects)) break :blk false;
+                    for (template_fn.params, actual_fn.params) |template_param, actual_param| {
+                        if (!self.inferTypeArgs(owner, decl_index, template_param, actual_param, slots)) break :blk false;
+                    }
+                    if (!self.inferTypeArgs(owner, decl_index, template_fn.return_type, actual_fn.return_type, slots)) break :blk false;
+                    break :blk true;
+                },
+                else => false,
+            },
         };
     }
 
@@ -2220,6 +2625,12 @@ const Checker = struct {
             .builtin_vec => |vec_ty| self.templateSlotsComplete(owner, decl_index, vec_ty.elem, slots),
             .builtin_hashmap => |map_ty| self.templateSlotsComplete(owner, decl_index, map_ty.key, slots) and
                 self.templateSlotsComplete(owner, decl_index, map_ty.value, slots),
+            .fn_ => |fn_ty| blk: {
+                for (fn_ty.params) |param| {
+                    if (!self.templateSlotsComplete(owner, decl_index, param, slots)) break :blk false;
+                }
+                break :blk self.templateSlotsComplete(owner, decl_index, fn_ty.return_type, slots);
+            },
         };
     }
 
@@ -2294,6 +2705,17 @@ const Checker = struct {
                     .value = try self.instantiateFromSlots(owner, decl_index, slots, map_ty.value),
                 },
             }),
+            .fn_ => |fn_ty| blk: {
+                var params = try self.alloc.alloc(*const Type, fn_ty.params.len);
+                for (fn_ty.params, 0..) |param, i| {
+                    params[i] = try self.instantiateFromSlots(owner, decl_index, slots, param);
+                }
+                break :blk try self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.instantiateFromSlots(owner, decl_index, slots, fn_ty.return_type),
+                    .effects = fn_ty.effects,
+                } });
+            },
         };
     }
 
@@ -2488,7 +2910,7 @@ const Checker = struct {
     ) Allocator.Error!bool {
         return switch (ty.*) {
             .builtin_vec, .builtin_hashmap => true,
-            .i64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .err_ => false,
             .enum_ => |enum_ty| blk: {
                 for (enum_ty.type_args) |arg| {
                     if (try self.containsCollectionInner(arg, stack)) break :blk true;
@@ -2566,6 +2988,17 @@ pub fn equal(a: *const Type, b: *const Type) bool {
             .builtin_hashmap => |bx| equal(ax.key, bx.key) and equal(ax.value, bx.value),
             else => unreachable,
         },
+        .fn_ => |ax| switch (b.*) {
+            .fn_ => |bx| blk: {
+                if (ax.params.len != bx.params.len) break :blk false;
+                if (!ax.effects.eql(bx.effects)) break :blk false;
+                for (ax.params, bx.params) |lhs, rhs| {
+                    if (!equal(lhs, rhs)) break :blk false;
+                }
+                break :blk equal(ax.return_type, bx.return_type);
+            },
+            else => unreachable,
+        },
     };
 }
 
@@ -2618,6 +3051,19 @@ pub fn instantiate(
             };
             break :blk ptr;
         },
+        .fn_ => |fn_ty| blk: {
+            var params = try alloc.alloc(*const Type, fn_ty.params.len);
+            for (fn_ty.params, 0..) |param, i| {
+                params[i] = try instantiate(alloc, owner, decl_index, type_args, param);
+            }
+            const ptr = try alloc.create(Type);
+            ptr.* = .{ .fn_ = .{
+                .params = params,
+                .return_type = try instantiate(alloc, owner, decl_index, type_args, fn_ty.return_type),
+                .effects = fn_ty.effects,
+            } };
+            break :blk ptr;
+        },
     };
 }
 
@@ -2652,6 +3098,19 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
             try w.writeAll(", ");
             try formatType(map_ty.value, module, w);
             try w.writeByte(')');
+        },
+        .fn_ => |fn_ty| {
+            try w.writeAll("fn(");
+            for (fn_ty.params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try formatType(param, module, w);
+            }
+            try w.writeAll(") -> ");
+            try formatType(fn_ty.return_type, module, w);
+            var iter = fn_ty.effects.iterator();
+            while (iter.next()) |effect| {
+                try w.print(" !{s}", .{@tagName(effect)});
+            }
         },
         .type_param => |type_param| {
             switch (type_param.owner) {
@@ -2716,7 +3175,8 @@ fn checkWithGraph(
 
     var effect_errors: []const effect_check.EffectError = &.{};
     if (type_errors.len == 0) {
-        var effect_result = try effect_check.checkGraph(gpa, module, graph);
+        const typed_ctx = checker.effectTypedContext();
+        var effect_result = try effect_check.checkGraphWithTypedContext(gpa, module, graph, &typed_ctx);
         defer effect_result.deinit();
         effect_errors = try alloc.dupe(effect_check.EffectError, effect_result.errors);
     }
@@ -2730,6 +3190,9 @@ fn checkWithGraph(
         .decl_files = graph.decl_files,
         .file_imports = graph.file_imports,
         .expr_types = checker.expr_types,
+        .lambda_construction = checker.lambda_construction,
+        .lambda_construction_effects = checker.lambda_construction_effects,
+        .closure_call_effects = checker.closure_call_effects,
         .fn_call_instantiations = checker.fn_call_instantiations,
         .builtin_call_instantiations = checker.builtin_call_instantiations,
         .deferred_hashmap_key_checks = checker.deferred_hashmap_key_checks,
@@ -2832,6 +3295,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
@@ -2842,7 +3306,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
 
 fn exprNeedsExpectedHint(expr: *const ast.Expr) bool {
     return switch (expr.*) {
-        .call, .variant_ctor, .match_ => true,
+        .call, .variant_ctor, .match_, .lambda => true,
         else => false,
     };
 }

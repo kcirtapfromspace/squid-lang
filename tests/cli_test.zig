@@ -1837,6 +1837,44 @@ test "squidc parse renders collection type expressions" {
     try testing.expect(std.mem.indexOf(u8, outcome.stdout, "HashMap(str, Vec(i64))") != null);
 }
 
+test "squidc parse renders lambda S-expression" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn main() -> i64 {
+        \\    let f: fn(i64) -> i64 = |x: i64| x + 1
+        \\    return f(41)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"parse"}, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "(type fn(i64) -> i64)") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "(lambda (params (param x i64)) (body (+ x 1)))") != null);
+}
+
+test "squidc fmt renders lambda canonical form" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source = "fn main()->i64{let f:fn(i64)->i64=|x:i64|x+1\nreturn f(41)}\n";
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{"fmt"}, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expectEqualStrings(
+        "fn main() -> i64 {\n    let f: fn(i64) -> i64 = |x: i64| x + 1\n    return f(41)\n}\n",
+        outcome.stdout,
+    );
+}
+
 test "squidc parse resolves Phase 12 string builtin calls" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

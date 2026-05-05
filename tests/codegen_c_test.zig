@@ -186,3 +186,7 @@ test "codegen-c: read_file missing parity" {
     };
     try assertParity(testing.allocator, "tests/cases/codegen_c/read_file_missing_emit_c.sq");
 }
+
+test "codegen-c: Phase 16 closures and stdlib helpers parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/lambda_phase16.sq");
+}

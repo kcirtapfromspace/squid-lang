@@ -517,6 +517,13 @@ fn buildTypeWithSources(
                 try fnContext(arena, source, x.fn_name_span),
             );
         },
+        .lambda_needs_allocator => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.lambda_span,
+            "this capturing lambda needs an allocator",
+            "capturing lambdas allocate a closure environment; add an allocator parameter to the enclosing function",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
     };
 }
 
@@ -701,6 +708,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .contract_has_effects => "TYP_CONTRACT_HAS_EFFECTS",
         .result_outside_ensures => "TYP_RESULT_OUTSIDE_ENSURES",
         .cannot_infer_fn_type_args => "TYP_CANNOT_INFER_FN_TYPE_ARGS",
+        .lambda_needs_allocator => "TYP_LAMBDA_NEEDS_ALLOCATOR",
         .hashmap_unsupported_key => "TYP_HASHMAP_UNSUPPORTED_KEY",
         .eq_unsupported_collection => "TYP_EQ_UNSUPPORTED_COLLECTION",
     };

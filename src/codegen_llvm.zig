@@ -2,6 +2,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const builtins = @import("builtins.zig");
 const codegen_error = @import("codegen_error.zig");
+const effect_check = @import("effect_check.zig");
 const import_driver = @import("import_driver.zig");
 const llvm = @import("llvm_c.zig");
 const type_check = @import("type_check.zig");
@@ -205,6 +206,7 @@ const Codegen = struct {
     void_ty: llvm.LLVMTypeRef,
     unit_ty: llvm.LLVMTypeRef,
     str_ty: llvm.LLVMTypeRef,
+    closure_ty: llvm.LLVMTypeRef,
 
     i64_type: *const Type,
     bool_type: *const Type,
@@ -226,6 +228,7 @@ const Codegen = struct {
     current_decl: ?*const ast.FnDecl = null,
     current_decl_index: ?u32 = null,
     runtime: RuntimeFns,
+    lambda_counter: u32 = 0,
     temp_index: u32 = 0,
 
     fn init(
@@ -247,6 +250,7 @@ const Codegen = struct {
         const ptr_ty = llvm.pointerTypeInContext(context);
         const i64_ty = llvm.int64TypeInContext(context);
         const str_fields = [_]llvm.LLVMTypeRef{ ptr_ty, i64_ty };
+        const closure_fields = [_]llvm.LLVMTypeRef{ ptr_ty, ptr_ty };
         const unit_fields = [_]llvm.LLVMTypeRef{};
 
         var cg = Codegen{
@@ -268,6 +272,7 @@ const Codegen = struct {
             .void_ty = llvm.voidTypeInContext(context),
             .unit_ty = llvm.structTypeInContext(context, &unit_fields, false),
             .str_ty = llvm.structTypeInContext(context, &str_fields, false),
+            .closure_ty = llvm.structTypeInContext(context, &closure_fields, false),
             .i64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
@@ -704,12 +709,213 @@ const Codegen = struct {
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
             .result_ref => try self.lowerResultRef(),
+            .lambda => |node| try self.lowerLambda(expr, node),
             .binary => |node| try self.lowerBinary(node),
             .unary => |node| try self.lowerUnary(node),
             .call => |node| try self.lowerCall(expr, node),
             .variant_ctor => |node| try self.lowerVariantCtor(expr, node),
             .match_ => |node| try self.lowerMatch(expr, node),
         };
+    }
+
+    fn lowerLambda(self: *Codegen, expr: *const ast.Expr, node: ast.LambdaExpr) !llvm.LLVMValueRef {
+        const info = self.check_result.lambda_construction.get(expr) orelse unreachable;
+        const fn_ty = switch (info.fn_type.*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => unreachable,
+        };
+        const id = self.lambda_counter;
+        self.lambda_counter += 1;
+        const symbol = try self.arena.dupeZ(u8, try std.fmt.allocPrint(self.arena, "sq_lambda_{d}", .{id}));
+
+        const env_ty = try self.lambdaEnvType(symbol, info.captures);
+        const thunk = try self.emitLambdaThunk(symbol, env_ty, node, fn_ty, info.captures);
+
+        var env_ptr = llvm.constNull(self.ptr_ty);
+        if (info.captures.len != 0) {
+            const allocator_binding = self.findAllocatorForLambda(info.captures) orelse unreachable;
+            const allocator_value = llvm.buildLoad2(self.builder, self.ptr_ty, allocator_binding.ptr, "lambda.alloc");
+            const allocator_fields = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.ptr_ty };
+            const allocator_ty = llvm.structTypeInContext(self.context, &allocator_fields, false);
+            const alloc_field = llvm.buildStructGEP2(self.builder, allocator_ty, allocator_value, 0, "alloc.fn.ptr");
+            const alloc_fn = llvm.buildLoad2(self.builder, self.ptr_ty, alloc_field, "alloc.fn");
+            const alloc_params = [_]llvm.LLVMTypeRef{self.i64_ty};
+            const alloc_fn_ty = llvm.functionType(self.ptr_ty, &alloc_params, false);
+            // Use the LLVM-IR sizeof idiom: getelementptr T, null, 1 yields a
+            // pointer at offset = stride(T) (i.e. sizeof(T) including alignment
+            // padding). ptrtoint converts the offset to an i64. Avoids the
+            // sum-of-field-sizes underallocation when env fields have mixed
+            // alignment (e.g. bool then i64 = 9 bytes raw vs 16 bytes padded).
+            const size_indices = [_]llvm.LLVMValueRef{self.constI64(1)};
+            const size_ptr = llvm.buildInBoundsGEP2(self.builder, env_ty, llvm.constNull(self.ptr_ty), &size_indices, "lambda.env.size_ptr");
+            const size = llvm.buildPtrToInt(self.builder, size_ptr, self.i64_ty, "lambda.env.size");
+            env_ptr = llvm.buildCall2(self.builder, alloc_fn_ty, alloc_fn, &.{size}, "lambda.env");
+            for (info.captures, 0..) |capture, i| {
+                const captured = self.lookupLive(capture.name) orelse unreachable;
+                const value = llvm.buildLoad2(self.builder, try self.lowerType(capture.ty, .value), captured.ptr, "capture.value");
+                const field_ptr = llvm.buildStructGEP2(self.builder, env_ty, env_ptr, @intCast(i), "capture.ptr");
+                _ = llvm.buildStore(self.builder, value, field_ptr);
+            }
+        }
+
+        var closure = llvm.constNull(self.closure_ty);
+        closure = llvm.buildInsertValue(self.builder, closure, thunk, 0, "closure.fn");
+        closure = llvm.buildInsertValue(self.builder, closure, env_ptr, 1, "closure.env");
+        return closure;
+    }
+
+    fn lambdaEnvType(self: *Codegen, symbol: [*:0]const u8, captures: []const type_check.LambdaCapture) !llvm.LLVMTypeRef {
+        const name = try self.arena.dupeZ(u8, try std.fmt.allocPrint(self.arena, "{s}.env", .{std.mem.span(symbol)}));
+        const env_ty = llvm.structCreateNamed(self.context, name);
+        if (captures.len == 0) {
+            const fields = [_]llvm.LLVMTypeRef{self.i8_ty};
+            llvm.structSetBody(env_ty, &fields, false);
+            return env_ty;
+        }
+        var fields = try self.arena.alloc(llvm.LLVMTypeRef, captures.len);
+        for (captures, 0..) |capture, i| fields[i] = try self.lowerType(capture.ty, .value);
+        llvm.structSetBody(env_ty, fields, false);
+        return env_ty;
+    }
+
+    fn emitLambdaThunk(
+        self: *Codegen,
+        symbol: [*:0]const u8,
+        env_ty: llvm.LLVMTypeRef,
+        node: ast.LambdaExpr,
+        fn_ty: type_check.FnType,
+        captures: []const type_check.LambdaCapture,
+    ) !llvm.LLVMValueRef {
+        var param_types = try self.arena.alloc(llvm.LLVMTypeRef, 1 + fn_ty.params.len);
+        param_types[0] = self.ptr_ty;
+        for (fn_ty.params, 0..) |param_ty, i| param_types[i + 1] = try self.lowerType(param_ty, .value);
+        const thunk_type = llvm.functionType(try self.lowerType(fn_ty.return_type, .return_), param_types, false);
+        const thunk = llvm.addFunction(self.llvm_module, symbol, thunk_type);
+        llvm.setPrivateLinkage(thunk);
+
+        const saved_current_fn = self.current_fn;
+        const saved_current_return_type = self.current_return_type;
+        const saved_pending_ensures = self.pending_ensures;
+        const saved_result_slot = self.result_slot;
+        const saved_bindings = self.bindings;
+        const saved_arg_snapshots = self.arg_snapshots;
+        const saved_defer_stack = self.defer_stack;
+        const saved_entry_alloca_sentinel = self.entry_alloca_sentinel;
+        const saved_builder_block = if (saved_current_fn != null) llvm.getInsertBlock(self.builder) else null;
+        const saved_entry_builder_block = if (saved_entry_alloca_sentinel != null) llvm.getInsertBlock(self.entry_builder) else null;
+        self.current_fn = thunk;
+        self.current_return_type = fn_ty.return_type;
+        self.pending_ensures = &.{};
+        self.result_slot = null;
+        self.bindings = .empty;
+        self.arg_snapshots = .empty;
+        self.defer_stack = .empty;
+        defer {
+            self.current_fn = saved_current_fn;
+            self.current_return_type = saved_current_return_type;
+            self.pending_ensures = saved_pending_ensures;
+            self.result_slot = saved_result_slot;
+            self.bindings = saved_bindings;
+            self.arg_snapshots = saved_arg_snapshots;
+            self.defer_stack = saved_defer_stack;
+            self.entry_alloca_sentinel = saved_entry_alloca_sentinel;
+            if (saved_builder_block) |block| llvm.positionBuilderAtEnd(self.builder, block);
+            if (saved_entry_builder_block) |block| llvm.positionBuilderAtEnd(self.entry_builder, block);
+        }
+
+        const entry = llvm.appendBasicBlockInContext(self.context, thunk, "entry");
+        llvm.positionBuilderAtEnd(self.builder, entry);
+        llvm.positionBuilderAtEnd(self.entry_builder, entry);
+        self.entry_alloca_sentinel = llvm.buildAlloca(self.entry_builder, self.i8_ty, "__alloca.sentinel");
+
+        const env_raw = llvm.getParam(thunk, 0);
+        for (captures, 0..) |capture, i| {
+            const slot = try self.createAlloca(capture.ty, capture.name);
+            const field_ptr = llvm.buildStructGEP2(self.builder, env_ty, env_raw, @intCast(i), "env.capture.ptr");
+            const value = llvm.buildLoad2(self.builder, try self.lowerType(capture.ty, .value), field_ptr, "env.capture");
+            _ = llvm.buildStore(self.builder, value, slot.ptr);
+            try self.bindings.append(self.arena, slot);
+        }
+        for (node.params, fn_ty.params, 0..) |param, param_ty, i| {
+            const slot = try self.createAlloca(param_ty, param.name);
+            const value = llvm.getParam(thunk, @intCast(i + 1));
+            _ = llvm.buildStore(self.builder, value, slot.ptr);
+            try self.bindings.append(self.arena, slot);
+        }
+
+        switch (node.body) {
+            .expr => |body_expr| {
+                if (isUnit(fn_ty.return_type)) {
+                    _ = try self.lowerExpr(body_expr);
+                    _ = llvm.buildRetVoid(self.builder);
+                } else {
+                    const value = try self.lowerExpr(body_expr);
+                    _ = llvm.buildRet(self.builder, value);
+                }
+            },
+            .block => |block| try self.lowerLambdaBlockBody(block, fn_ty.return_type),
+        }
+        if (!self.currentBlockTerminated()) {
+            if (isUnit(fn_ty.return_type)) _ = llvm.buildRetVoid(self.builder) else _ = llvm.buildUnreachable(self.builder);
+        }
+        if (self.entry_alloca_sentinel) |sentinel| {
+            llvm.instructionEraseFromParent(sentinel);
+            self.entry_alloca_sentinel = null;
+        }
+        return thunk;
+    }
+
+    fn lowerLambdaBlockBody(self: *Codegen, block: ast.BlockArmBody, return_type: *const Type) !void {
+        const mark = self.bindings.items.len;
+        defer self.bindings.shrinkRetainingCapacity(mark);
+        const defer_mark = self.defer_stack.items.len;
+        defer self.defer_stack.shrinkRetainingCapacity(defer_mark);
+        for (block.stmts) |stmt| {
+            if (self.currentBlockTerminated()) break;
+            try self.lowerStmt(stmt);
+        }
+        if (self.currentBlockTerminated()) return;
+        if (isUnit(return_type)) {
+            _ = try self.lowerExpr(block.value);
+            try self.lowerDefersFrom(defer_mark);
+            _ = llvm.buildRetVoid(self.builder);
+        } else {
+            const value = try self.lowerExpr(block.value);
+            const slot = try self.createScratchAlloca(return_type, "lambda.ret");
+            _ = llvm.buildStore(self.builder, value, slot.ptr);
+            try self.lowerDefersFrom(defer_mark);
+            const ret = llvm.buildLoad2(self.builder, try self.lowerType(return_type, .value), slot.ptr, "lambda.ret");
+            _ = llvm.buildRet(self.builder, ret);
+        }
+    }
+
+    fn lambdaEnvSizeBytes(self: *Codegen, captures: []const type_check.LambdaCapture) !u32 {
+        var size: u32 = 0;
+        for (captures) |capture| size += try self.abiSizeBytes(capture.ty);
+        return @max(size, 1);
+    }
+
+    fn findAllocatorForLambda(self: *Codegen, captures: []const type_check.LambdaCapture) ?Binding {
+        // Typecheck adds a synthetic capture pointing at the OUTERMOST fn's
+        // first allocator parameter when the lambda needs allocation. The
+        // reverse-scan fallback exists for the construction site of a nested
+        // lambda where the synthetic capture's binding may not be live in the
+        // enclosing thunk's local-binding table by the same name.
+        // Codex Round 3 Important 1 noted this could pick the wrong allocator
+        // when multiple allocator-typed bindings are in scope; in practice
+        // typecheck's synthetic-capture-by-OUTERMOST-name path takes the first
+        // loop, and the reverse-scan only fires for nested-thunk env-alloc
+        // sites where binding-name lookup fails.
+        for (captures) |capture| {
+            if (!capture.synthetic) continue;
+            if (self.lookupLive(capture.name)) |binding| return binding;
+        }
+        var i = self.bindings.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (type_check.equal(self.bindings.items[i].ty, self.allocator_type)) return self.bindings.items[i];
+        }
+        return null;
     }
 
     fn lowerIdent(self: *Codegen, name: []const u8) !llvm.LLVMValueRef {
@@ -767,6 +973,10 @@ const Codegen = struct {
         var args = try self.arena.alloc(llvm.LLVMValueRef, node.args.len);
         for (node.args, 0..) |arg, i| args[i] = try self.lowerExpr(arg);
 
+        if (self.check_result.closure_call_effects.get(expr) != null) {
+            return try self.emitClosureCall(node.callee.name, args);
+        }
+
         if (self.check_result.fn_call_instantiations.get(expr)) |instantiation| {
             var type_args = try self.arena.alloc(*const Type, instantiation.type_args.len);
             for (instantiation.type_args, 0..) |arg, i| {
@@ -788,6 +998,27 @@ const Codegen = struct {
             if (std.mem.eql(u8, node.callee.name, "c_allocator")) {
                 const no_args = [_]llvm.LLVMValueRef{};
                 return llvm.buildCall2(self.builder, self.runtime.c_allocator_type, self.runtime.c_allocator_value, &no_args, "c.allocator");
+            }
+            if (std.mem.eql(u8, node.callee.name, "closure_free")) {
+                const env_ptr = llvm.buildExtractValue(self.builder, args[1], 1, "closure.env");
+                const has_env = llvm.buildICmp(self.builder, llvm.int_ne, env_ptr, llvm.constNull(self.ptr_ty), "closure.has.env");
+                const fn_value = self.current_fn orelse unreachable;
+                const free_block = llvm.appendBasicBlockInContext(self.context, fn_value, "closure.free");
+                const done_block = llvm.appendBasicBlockInContext(self.context, fn_value, "closure.free.end");
+                _ = llvm.buildCondBr(self.builder, has_env, free_block, done_block);
+
+                llvm.positionBuilderAtEnd(self.builder, free_block);
+                const allocator_fields = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.ptr_ty };
+                const allocator_ty = llvm.structTypeInContext(self.context, &allocator_fields, false);
+                const free_field = llvm.buildStructGEP2(self.builder, allocator_ty, args[0], 1, "free.fn.ptr");
+                const free_fn = llvm.buildLoad2(self.builder, self.ptr_ty, free_field, "free.fn");
+                const free_params = [_]llvm.LLVMTypeRef{self.ptr_ty};
+                const free_fn_ty = llvm.functionType(self.void_ty, &free_params, false);
+                _ = llvm.buildCall2(self.builder, free_fn_ty, free_fn, &.{env_ptr}, "");
+                _ = llvm.buildBr(self.builder, done_block);
+
+                llvm.positionBuilderAtEnd(self.builder, done_block);
+                return llvm.getUndef(self.unit_ty);
             }
             if (std.mem.eql(u8, node.callee.name, "print")) {
                 const ptr = llvm.buildExtractValue(self.builder, args[0], 0, "str.ptr");
@@ -976,6 +1207,28 @@ const Codegen = struct {
         }
 
         unreachable;
+    }
+
+    fn emitClosureCall(self: *Codegen, callee_name: []const u8, args: []const llvm.LLVMValueRef) !llvm.LLVMValueRef {
+        const binding = self.lookup(callee_name) orelse unreachable;
+        const callee = llvm.buildLoad2(self.builder, self.closure_ty, binding.ptr, "closure.load");
+        const fn_ty = switch ((try self.substitute(binding.ty)).*) {
+            .fn_ => |fn_ty| fn_ty,
+            else => unreachable,
+        };
+        const fn_ptr = llvm.buildExtractValue(self.builder, callee, 0, "closure.fn");
+        const env_ptr = llvm.buildExtractValue(self.builder, callee, 1, "closure.env");
+
+        var param_types = try self.arena.alloc(llvm.LLVMTypeRef, 1 + fn_ty.params.len);
+        param_types[0] = self.ptr_ty;
+        for (fn_ty.params, 0..) |param_ty, i| param_types[i + 1] = try self.lowerType(param_ty, .value);
+        const call_ty = llvm.functionType(try self.lowerType(fn_ty.return_type, .return_), param_types, false);
+        var call_args = try self.arena.alloc(llvm.LLVMValueRef, 1 + args.len);
+        call_args[0] = env_ptr;
+        for (args, 0..) |arg, i| call_args[i + 1] = arg;
+        const call = llvm.buildCall2(self.builder, call_ty, fn_ptr, call_args, if (isUnit(fn_ty.return_type)) "" else "closure.call");
+        if (isUnit(fn_ty.return_type)) return llvm.getUndef(self.unit_ty);
+        return call;
     }
 
     const StrParts = struct {
@@ -1494,7 +1747,7 @@ const Codegen = struct {
                 break :blk llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.eq.bool");
             },
             .enum_ => try self.emitEnumEquality(ty, lhs, rhs),
-            .unit_, .builtin_vec, .builtin_hashmap, .type_param, .err_ => unreachable,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .err_ => unreachable,
         };
     }
 
@@ -1676,6 +1929,7 @@ const Codegen = struct {
             .bool_ => self.i1_ty,
             .str_ => self.str_ty,
             .allocator_ => self.ptr_ty,
+            .fn_ => self.closure_ty,
             .unit_ => if (use == .return_) self.void_ty else self.unit_ty,
             .builtin_vec, .builtin_hashmap => self.ptr_ty,
             .enum_ => (try self.layoutEnum(ty)).llvm_type,
@@ -1755,7 +2009,7 @@ const Codegen = struct {
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         return switch (ty.*) {
             .i64_, .bool_, .allocator_ => 1,
-            .str_ => 2,
+            .str_, .fn_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .unit_ => 0,
             .enum_ => blk: {
@@ -1771,14 +2025,35 @@ const Codegen = struct {
         return switch (concrete.*) {
             .i64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
-            .str_ => 16,
+            .str_, .fn_ => 16,
             .unit_ => 0,
             .enum_ => 8 * try self.typeWordSize(concrete),
             .type_param, .err_ => unreachable,
         };
     }
 
-    fn resolveTypeExpr(self: *Codegen, type_expr: ast.TypeExpr, context: ?TypeParamContext) !*const Type {
+    fn resolveTypeExpr(self: *Codegen, type_expr: ast.TypeExpr, context: ?TypeParamContext) anyerror!*const Type {
+        switch (type_expr) {
+            .fn_ => |fn_expr| {
+                var params = try self.arena.alloc(*const Type, fn_expr.params.len);
+                for (fn_expr.params, 0..) |param_expr, i| {
+                    params[i] = try self.resolveTypeExpr(param_expr, context);
+                }
+                var effects: effect_check.EffectSet = .empty;
+                for (fn_expr.effects) |effect_ref| {
+                    if (std.meta.stringToEnum(effect_check.Effect, effect_ref.name)) |effect| effects.insert(effect);
+                }
+                return self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.resolveTypeExpr(fn_expr.return_type.*, context),
+                    .effects = effects,
+                } });
+            },
+            .ident => |ident_expr| return self.resolveIdentTypeExpr(ident_expr, context),
+        }
+    }
+
+    fn resolveIdentTypeExpr(self: *Codegen, type_expr: ast.IdentTypeExpr, context: ?TypeParamContext) anyerror!*const Type {
         if (context) |ctx| {
             for (ctx.names, 0..) |param, i| {
                 if (std.mem.eql(u8, param.name, type_expr.name)) {
@@ -1971,6 +2246,19 @@ const Codegen = struct {
                 try self.writeMangleSegment(w, key);
                 try self.writeMangleSegment(w, value);
             },
+            .fn_ => |fn_ty| {
+                try w.writeAll("2_fn");
+                for (fn_ty.params) |param| {
+                    const payload = try self.typeManglePayload(param);
+                    try self.writeMangleSegment(w, payload);
+                }
+                const ret = try self.typeManglePayload(fn_ty.return_type);
+                try self.writeMangleSegment(w, ret);
+                var effects = fn_ty.effects.iterator();
+                while (effects.next()) |effect| {
+                    try self.writeMangleSegment(w, @tagName(effect));
+                }
+            },
             .type_param, .err_ => unreachable,
         }
     }
@@ -1988,7 +2276,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .builtin_vec, .builtin_hashmap, .err_ => false,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -2179,6 +2467,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,

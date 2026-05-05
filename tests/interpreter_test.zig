@@ -2173,3 +2173,87 @@ test "imports: non-generic imported fn trap carries imported FileId" {
         .ok => return error.ExpectedRuntimeError,
     }
 }
+
+test "closures: zero-capture lambda call evaluates" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let f: fn(i64) -> i64 = |x: i64| x + 1
+        \\    return f(42)
+        \\}
+    , 43);
+}
+
+test "closures: captured value is restored when called" {
+    try expectOk(testing.allocator,
+        \\fn run(a: allocator) !alloc -> i64 {
+        \\    let base = 40
+        \\    let f: fn(i64) -> i64 = |x: i64| base + x
+        \\    let out = f(2)
+        \\    closure_free(a, f)
+        \\    return out
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return run(c_allocator())
+        \\}
+    , 42);
+}
+
+test "closures: three-deep nested capture evaluates" {
+    try expectOk(testing.allocator,
+        \\fn run(a: allocator) !alloc -> i64 {
+        \\    let f = |x: i64| {
+        \\        |y: i64| {
+        \\            |z: i64| x + y + z
+        \\        }
+        \\    }
+        \\    let g = f(10)
+        \\    let h = g(20)
+        \\    let out = h(12)
+        \\    closure_free(a, h)
+        \\    closure_free(a, g)
+        \\    closure_free(a, f)
+        \\    return out
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return run(c_allocator())
+        \\}
+    , 42);
+}
+
+test "closures: option_map invokes pure callback" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let opt: Option(i64) = Option.some(3)
+        \\    return option_unwrap_or(option_map(opt, |x: i64| x * 2), 0)
+        \\}
+    , 6);
+}
+
+test "closures: vec_map filter and fold invoke pure callbacks" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let a = c_allocator()
+        \\    let v: Vec(i64) = vec_new(a)
+        \\    vec_push(v, 1)
+        \\    vec_push(v, 2)
+        \\    vec_push(v, 3)
+        \\    let filtered = vec_filter(a, v, |x: i64| x > 1)
+        \\    let mapped = vec_map(a, filtered, |x: i64| x * 10)
+        \\    let total = vec_fold(mapped, 0, |acc: i64, x: i64| acc + x)
+        \\    vec_free(mapped)
+        \\    vec_free(filtered)
+        \\    vec_free(v)
+        \\    return total
+        \\}
+    , 50);
+}
+
+test "closures: closure_free is no-op for zero-capture closure" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let f: fn() -> i64 = || 42
+        \\    closure_free(c_allocator(), f)
+        \\    return f()
+        \\}
+    , 42);
+}

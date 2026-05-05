@@ -421,27 +421,54 @@ const Parser = struct {
             end_span = list.end_span;
         }
 
-        return .{
+        return .{ .ident = .{
             .name = self.sliceForSpan(ident.span),
             .name_span = ident.span,
             .args = args,
             .span = spanFromTo(ident.span, end_span),
-        };
+        } };
+    }
+
+    fn parseFnType(self: *Parser) Allocator.Error!ast.TypeExpr {
+        const fn_token = self.advanceRaw();
+        if (!self.matchRaw(.lparen)) {
+            try self.addError(.expected_lparen, self.currentRaw().span);
+        }
+        const params_result = try self.parseTypeListAfterLparen();
+
+        if (!self.matchRaw(.arrow)) {
+            try self.addError(.expected_arrow, self.currentRaw().span);
+        }
+
+        const return_ptr = try self.alloc.create(ast.TypeExpr);
+        return_ptr.* = try self.parseTypeOrDummy();
+        const effects = try self.parseEffects();
+        const end_span = if (effects.len != 0) effects[effects.len - 1].span else typeExprSpan(return_ptr.*);
+
+        return .{ .fn_ = .{
+            .params = params_result.items,
+            .return_type = return_ptr,
+            .effects = effects,
+            .span = spanFromTo(fn_token.span, end_span),
+        } };
     }
 
     fn parseTypeOrDummy(self: *Parser) Allocator.Error!ast.TypeExpr {
+        if (self.atRaw(.kw_fn)) {
+            return self.parseFnType();
+        }
         if (self.atRaw(.ident)) {
             return self.parseType();
         }
 
         const span = self.currentRaw().span;
         try self.addError(.expected_type, span);
-        return .{
+        return .{ .ident = .{
             .name = self.emptySliceAt(span),
             .name_span = span,
             .args = &.{},
             .span = span,
-        };
+        } };
     }
 
     fn parseTypeListAfterLparen(self: *Parser) Allocator.Error!struct {
@@ -1377,6 +1404,7 @@ const Parser = struct {
                 return self.allocExpr(.{ .result_ref = .{ .span = token.span } });
             },
             .kw_match => return self.parseMatchExpr(),
+            .pipe => return self.parseLambdaExpr(),
             .lparen => {
                 _ = self.advance();
                 self.paren_depth += 1;
@@ -1394,6 +1422,53 @@ const Parser = struct {
                 return null;
             },
         };
+    }
+
+    fn parseLambdaExpr(self: *Parser) Allocator.Error!*const ast.Expr {
+        const first_pipe = self.advance();
+        var params: std.ArrayList(ast.Param) = .empty;
+
+        self.skipNewlinesInParens();
+        while (!self.at(.eof) and !self.at(.pipe)) {
+            if (try self.parseParam()) |param| {
+                try params.append(self.alloc, param);
+            }
+
+            self.skipNewlinesInParens();
+            if (self.match(.comma)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            if (self.at(.pipe)) break;
+
+            try self.addError(.unexpected_token, self.current().span);
+            while (!self.at(.eof) and !self.at(.pipe) and !self.at(.comma) and !self.at(.newline)) {
+                _ = self.advance();
+            }
+            if (self.match(.comma)) continue;
+            break;
+        }
+
+        const second_pipe = if (self.at(.pipe))
+            self.advance()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.unexpected_token, span);
+            break :blk Token{ .kind = .pipe, .span = span };
+        };
+
+        const body: ast.LambdaBody = if (self.atRaw(.lbrace))
+            .{ .block = try self.parseBlockArmBody() }
+        else
+            .{ .expr = (try self.parseExpression()) orelse try self.dummyExpr(self.currentRaw().span) };
+        const end_span = lambdaBodySpan(body);
+
+        return self.allocExpr(.{ .lambda = .{
+            .params = try params.toOwnedSlice(self.alloc),
+            .body = body,
+            .span = spanFromTo(first_pipe.span, end_span),
+            .name_span = spanFromTo(first_pipe.span, second_pipe.span),
+        } });
     }
 
     fn decodeStringLiteral(self: *Parser, literal_span: Span) Allocator.Error![]const u8 {
@@ -1665,6 +1740,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .str_lit => |node| node.span,
         .ident => |node| node.span,
         .result_ref => |node| node.span,
+        .lambda => |node| node.span,
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
@@ -1684,6 +1760,20 @@ fn armBodySpan(body: ast.ArmBody) Span {
     return switch (body) {
         .expr => |expr| exprSpan(expr),
         .block => |block| block.span,
+    };
+}
+
+fn lambdaBodySpan(body: ast.LambdaBody) Span {
+    return switch (body) {
+        .expr => |expr| exprSpan(expr),
+        .block => |block| block.span,
+    };
+}
+
+fn typeExprSpan(type_expr: ast.TypeExpr) Span {
+    return switch (type_expr) {
+        .ident => |node| node.span,
+        .fn_ => |node| node.span,
     };
 }
 

@@ -32,6 +32,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 13 | Arithmetic + bit ops: 9 new operators (`*`, `/`, `%`, `&`, `\|`, `^`, `<<`, `>>`, `~`) with Rust-style precedence + checked overflow via `llvm.smul.with.overflow.i64` + trap-before-op for `/` `%` `<<` `>>` + 3 new RuntimeErrorKind variants (`divide_by_zero`, `division_overflow`, `shift_out_of_range`) + 3 new C runtime trap helpers + `bench/fnv1a` 32-bit oracle + +0 JSON diagnostic codes (TYP_NEG_REQUIRES_I64 broadened, kept stable) | done | Phase 13 commit |
 | 14 | fs/process builtins: `write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect (8th, alphabetically inserted after `panic`) + 2 new RuntimeErrorKind variants (`spawn_process_empty_argv`, `spawn_process_failed`) + interior-NUL argv rejection + write-error checking on `fwrite`/`ferror`/`fclose` + `posix_spawnp` PATH search with EINTR-loop `waitpid` + inherited stdio (no capture) + `bench/fileroundtrip` write+read+hash benchmark | done | Phase 14 commit |
 | 15 | Squid→C source emit (terminal phase): new `squidc emit-c <input.sq>` subcommand + `src/codegen_c.zig` always-built C emitter + `runtime/squid_runtime.h` extracted from runtime + named per-instantiation enum typedefs `sqt_<key>` + `__builtin_*_overflow` for checked arithmetic + trap-before-op for div/rem/shift + `memcpy` enum pack/unpack (strict-aliasing-safe) + defer/ensures/return ordering with `binding_mark` semantics + 8 C-emit parity fixtures (including `defer_shadow_emit_c` and `defer_eval_time_emit_c`) + clang discovery in `build.zig` + `CGN_C_EMIT_FAILED` diagnostic | done | Phase 15 commit |
+| 16 | Closures + first-class fn types (post-self-hosting): lambda exprs `\|params\| body` + fn-type syntax `fn(T) -> R !effects` + `Type.fn_` + `BuiltinTypeRef.fn_` + closure ABI `{fn_ptr, env_ptr}` 16 bytes + erased-`void* env_raw` C thunks + transitive allocator capture for nested capturing lambdas + 4 new stdlib helpers (`option_map`, `vec_map`, `vec_filter`, `vec_fold`) + `closure_free<F: fn_typed>` + `bench/lambda_pipeline` + `TYP_LAMBDA_NEEDS_ALLOCATOR` diagnostic | done | Phase 16 commit |
 
 ## Workflow
 
@@ -68,6 +69,62 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 17 kickoff (post-self-hosting, post-closures)
+
+Phase 16 closures + first-class fn types is now closed. Phase 16 landed via a 4-sub-round Round 1 design cycle (2C+5I+3N → 2C+2I → 1C+1I → lock-as-is at sub-round 4 — within the 8-sub-round cap; Phase 11's complexity tier), Codex-led Round 2 implementation (~25 files; lambda AST + parser + type_check capture analysis + effect-check TypedContext sidecar + interpreter Value.closure + LLVM lambda thunks + C-emit `static R sq_lambda_<id>(void* env_raw, ...)` + 4 stdlib helpers + closure_free + bench/lambda_pipeline), and Round 3 review from Codex (2C+2I — LLVM env underallocation due to padding, contract effects ignoring typed sidecar, multi-allocator picking, local non-fn shadowing) with all 4 catches resolved as inline Round 3 fix-up. Final test counts: **627/628 default** (+23 from baseline 604), **697/699 LLVM** (+24 from baseline 673).
+
+Phase 16 user-visible surface:
+
+- Lambda expression syntax `|x: i64| x + 1` (Rust-style; param types REQUIRED in v0). Empty `||`, single `|x: T|`, multi `|x: T, y: U|`. Body: expression OR block (reuses Phase 8 `BlockArmBody`). Return type + effect set both INFERRED from body.
+- Fn-type syntax `fn(T1, T2) -> R !effects` in type position (let-bindings, fn-decl params/return, lambda return). Effect-order asymmetry locked: declarations use `... !effects ->`, types use `... -> R !effects` (intentional — natural reading order in each context).
+- Closure ABI `{fn_ptr, env_ptr}` 16 bytes. Zero-capture closures emit as `{fn_ptr, NULL}` (no allocator, no `!alloc`). Capturing closures heap-allocate the env via the enclosing fn's first allocator param.
+- Transitive allocator capture: any lambda that constructs a capturing inner lambda implicitly captures the outermost fn's allocator. 3-deep nesting propagates allocator reachability from innermost to outermost.
+- C thunk shape: `static R sq_lambda_<id>(void* env_raw, <typed_params>) { SquidLambdaEnv_<id>* env = (SquidLambdaEnv_<id>*)env_raw; ... }`. Erased first param + internal cast keeps the calling convention compatible with the closure value's `{fn_ptr, env_ptr}` 16-byte aggregate.
+- LLVM env allocation uses the IR-level `getelementptr T, null, 1; ptrtoint` sizeof idiom (Round 3 fix-up): yields the env type's stride including alignment padding. Avoids the `bool` + `i64` underallocation bug from sum-of-field-sizes.
+- 4 new stdlib helpers at synth-decl indices [10..13], all effect-monomorphic / pure-callback-only: `option_map<T, U>`, `vec_map<T, U>`, `vec_filter<T>`, `vec_fold<T, A>`. Effect-polymorphic versions deferred to Phase 17 (Open Question #2).
+- `closure_free<F: fn_typed>(a: allocator, c: F) -> unit !alloc` builtin. Constrained generic — F must be a fn type (rejects `closure_free(a, 1)` via existing `TYP_ARG_TYPE_MISMATCH`). No-op when env is NULL (zero-capture closures).
+- Capture analysis with `scope_depth` + `current_lambda_depth` tracking. Captured values are by-value copies at lambda-construction time. Nested lambdas correctly capture parent-lambda's params + parent-lambda's captures.
+- TypedContext sidecar in `effect_check`: carries `lambda_construction` + `closure_call_effects` + `expr_types` maps. `collectEffectsInExprWithContext` consumes the maps for closure-call effect propagation. Round 3 fix-up wired contract predicates through the typed path.
+- Local fn-typed bindings shadow top-level fns + builtins. Local non-fn bindings now correctly emit `TYP_UNDEFINED_FUNCTION` when called (Round 3 fix-up #4 — `let print = 1; print("x")` errors instead of silently calling the builtin).
+- NO IIFE in v0: `(|x| body)(args)` is a parse error. `CallExpr.callee` stays `Ident`. Phase 17+ may widen.
+- New `bench/lambda_pipeline/`: chains `vec_filter` → `vec_map` → `vec_fold`. All 4 implementations (Squid + C + Rust + Zig) print byte-equal `52`.
+- 1 new diagnostic code: `TYP_LAMBDA_NEEDS_ALLOCATOR`. Per-phase counts: 4/19/37/3/7/3 = **73** (was 72; +1 TYP).
+- 4 sub-round Round 1 convergence captures the design density: closures touch every layer (lexer/parser/AST/typecheck/effect-check/interpreter/LLVM-codegen/C-codegen/runtime/stdlib/bench/docs).
+
+Round 3 fix-up applied inline: 4 fixes — LLVM env padding (gep null sizeof idiom + buildPtrToInt binding), contract typed-context, allocator-pick reverse-scan documented, local non-fn shadowing now errors.
+
+Phase 16 deferrals → Phase 17+:
+- **Effect polymorphism** (Open Question #2). Effect-polymorphic stdlib helpers (e.g., `each<T, E>(v: Vec(T), f: fn(T) -> unit !E)`). Either explicit `!*` effect-variable syntax or implicit row-polymorphism (Koka-style).
+- **Method syntax `x.method()`**. Desugars to `method(x, ...)`. Phase 17.
+- **Traits / interfaces**. Phase 18; needs first-class fn types as a prerequisite (now landed).
+- **Stack-borrowed closures**. Heap is locked v0; lifetime tracking is post-v0.
+- **Closure capture-by-reference**. By-value only in v0.
+- **IIFE `(|x| body)(args)`**. Defer until `CallExpr.callee: *Expr` widens.
+- **Auto-free on closure scope exit**. Phase 17+; matches the manual-`vec_free` / `hashmap_free` stance.
+- **Multi-allocator selection precision**. Reverse-scan fallback retained; fix when a real fixture exposes wrong-allocator-picked.
+
+### Phase 17 — recommended scope: effect polymorphism + UTF-8 codepoint iteration
+
+Two strong candidates:
+
+1. **Effect polymorphism** (Open Question #2). Highest impact: makes the 4 stdlib helpers (and any user-written generic helpers) work with effect-using closures. `each<T, E>(v: Vec(T), f: fn(T) -> unit !E)` becomes spellable. Two design directions: (a) explicit effect-variable syntax with `E` as a type-parameter-like binding scoped to fn declarations, or (b) implicit row-polymorphism where the effect set is inferred at the call site from the closure's actual effects. Lean: (b) is closer to Koka and avoids new syntax; (a) is more explicit. Codex weighs in.
+2. **UTF-8 codepoint iteration**. Smaller. New builtins `str_codepoint_at(s, i) -> Option(u32)`, `str_byte_count_to_codepoint(s, byte_idx) -> i64`, etc. Unblocks Unicode source for the Squid lexer. Likely +0 diagnostic codes, +5-10 new builtins.
+
+Phase 17 design questions to resolve in Round 1:
+1. **Scope split**: ship effect polymorphism alone (medium phase) or bundle UTF-8 too (large phase)?
+2. **Effect polymorphism syntax**: explicit `!E` or implicit?
+3. **Effect set unification**: row-polymorphic union at call sites?
+4. **Stdlib helper signature widening**: do we update the 4 Phase 16 helpers to be effect-polymorphic, or add a new effect-poly helper family alongside?
+5. **Diagnostic surface**: probably +1 code (effect-set-mismatch-at-instantiation).
+
+Lean: ship effect polymorphism alone in Phase 17; UTF-8 in Phase 18. Closures + effect polymorphism is the natural cluster.
+
+### Closed: Phase 16 design — reference
+
+(See `docs/duck-log.md` lines 14771-15375 for the full Round 1 4-sub-round design + Round 2 implementation summary + Round 3 review + Round 3 fix-up close. The canonical lock is the 16 numbered decisions across all sub-rounds. Convergence pattern: 2C+5I+3N → 2C+2I → 1C+1I → lock-as-is at sub-round 4. Phase 11-tier complexity.)
+
+### Closed: Phase 15 design — reference (kickoff narrative for posterity)
 
 ## Self-hosting unblocked
 
@@ -669,10 +726,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 15 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, Phase 14 close, and Phase 15 close commits.
-- Working tree clean (after Phase 15 close commit).
-- `zig build` and `zig build test` are green (**604/605 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **673/675 passed, 2 skipped**.
+After Phase 16 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, Phase 14 close, Phase 15 close, and Phase 16 close commits.
+- Working tree clean (after Phase 16 close commit).
+- `zig build` and `zig build test` are green (**627/628 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **697/699 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -761,7 +818,13 @@ After Phase 15 close:
 
 The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "rewrite the Squid compiler in Squid", which uses every shipped phase (Result, fn-generics, collections, imports, string ops, arithmetic + bit ops, fs/process, C-emit) but is not itself a phase — it's a pre-v0 self-hosting project.
 
-If any of those aren't true, fix that before starting the self-hosted-compiler rewrite.
+- `./zig-out/bin/squidc run` on `let f: fn(i64) -> i64 = |x: i64| x + 1; f(42)` returns `43` (Phase 16: lambda + closure call).
+- `./zig-out/bin/squidc run` on `option_map(Option.some(3), |x: i64| x * 2)` returns `Option.some(6)` (Phase 16: pure-callback stdlib helper).
+- `./zig-out/bin/squidc run` on the 3-deep nested `|a| { |b| { |c| a + b + c } }` returns the sum (Phase 16: transitive allocator capture).
+- `./zig-out/bin/squidc run` on `let print = 1; print("x")` errors with `TYP_UNDEFINED_FUNCTION` (Phase 16 Round 3 fix-up: local non-fn shadows callable).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/lambda_pipeline/lambda_pipeline.{sq,c,rs,zig}` all print byte-equal `52` (Phase 16 bench oracle: vec_filter → vec_map → vec_fold).
+
+If any of those aren't true, fix that before starting Phase 17 (effect polymorphism).
 
 ## Phase 2 errata (for posterity)
 

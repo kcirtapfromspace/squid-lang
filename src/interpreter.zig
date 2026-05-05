@@ -81,6 +81,17 @@ const HashMapHeader = struct {
     entries: std.ArrayListUnmanaged(HashMapEntry) = .empty,
 };
 
+const ClosureCaptureValue = struct {
+    name: []const u8,
+    value: Value,
+};
+
+const ClosureValue = struct {
+    expr: *const ast.Expr,
+    captures: []const ClosureCaptureValue,
+    decl_index: ?u32,
+};
+
 const Value = union(enum) {
     int: i64,
     bool: bool,
@@ -89,6 +100,7 @@ const Value = union(enum) {
     enum_variant: EnumVariantValue,
     vec: *VecHeader,
     hashmap: *HashMapHeader,
+    closure: ClosureValue,
     unit,
 };
 
@@ -96,6 +108,11 @@ const Outcome = union(enum) {
     value: Value,
     returning: Value,
     err: RuntimeError,
+};
+
+const ArgValuesResult = union(enum) {
+    values: []Value,
+    outcome: Outcome,
 };
 
 const Binding = struct {
@@ -470,6 +487,7 @@ const Interpreter = struct {
                 if (frame.lookup("result")) |v| return .{ .value = v };
                 return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.span) } };
             },
+            .lambda => |node| return try self.evalLambda(frame, expr, node),
             .binary => |node| return try self.evalBinary(frame, node),
             .unary => |node| {
                 const inner = try self.evalExpr(frame, node.operand);
@@ -500,6 +518,24 @@ const Interpreter = struct {
             .variant_ctor => |node| return try self.evalVariantCtor(frame, node),
             .match_ => |node| return try self.evalMatch(frame, node),
         }
+    }
+
+    fn evalLambda(self: *Interpreter, frame: *Frame, expr_ptr: *const ast.Expr, node: ast.LambdaExpr) anyerror!Outcome {
+        const info = self.check_result.lambda_construction.get(expr_ptr) orelse {
+            return .{ .err = .{ .kind = .not_callable, .span = self.fileSpanForFrame(frame, node.span) } };
+        };
+        const captures = try self.value_alloc.alloc(ClosureCaptureValue, info.captures.len);
+        for (info.captures, 0..) |capture, i| {
+            const value = frame.lookup(capture.name) orelse {
+                return .{ .err = .{ .kind = .undefined_identifier, .span = self.fileSpanForFrame(frame, node.span) } };
+            };
+            captures[i] = .{ .name = capture.name, .value = value };
+        }
+        return .{ .value = .{ .closure = .{
+            .expr = expr_ptr,
+            .captures = captures,
+            .decl_index = frame.decl_index,
+        } } };
     }
 
     fn evalBinary(self: *Interpreter, frame: *Frame, node: ast.BinaryExpr) anyerror!Outcome {
@@ -607,25 +643,30 @@ const Interpreter = struct {
     }
 
     fn evalCall(self: *Interpreter, frame: *Frame, call_expr_ptr: *const ast.Expr, node: ast.CallExpr) anyerror!Outcome {
+        if (frame.lookup(node.callee.name)) |callee_value| {
+            if (callee_value == .closure) {
+                const arg_result = try self.evalCallArgs(frame, node.args);
+                switch (arg_result) {
+                    .outcome => |outcome| return outcome,
+                    .values => |arg_values| {
+                        defer self.freeArgValues(arg_values);
+                        return try self.callClosure(callee_value.closure, arg_values, self.fileSpanForFrame(frame, node.span));
+                    },
+                }
+            }
+        }
+
         const decl_info = self.lookupFn(node.callee.name);
         if (decl_info == null and builtins.lookup(node.callee.name) == null) {
             return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, node.callee.span) } };
         }
 
-        var stack_buf: [8]Value = undefined;
-        const arg_values: []Value = if (node.args.len <= stack_buf.len)
-            stack_buf[0..node.args.len]
-        else
-            try self.gpa.alloc(Value, node.args.len);
-        defer if (node.args.len > stack_buf.len) self.gpa.free(arg_values);
-
-        for (node.args, 0..) |arg, i| {
-            const result = try self.evalExpr(frame, arg);
-            switch (result) {
-                .err, .returning => return result,
-                .value => |v| arg_values[i] = v,
-            }
-        }
+        const arg_result = try self.evalCallArgs(frame, node.args);
+        const arg_values = switch (arg_result) {
+            .outcome => |outcome| return outcome,
+            .values => |values| values,
+        };
+        defer self.freeArgValues(arg_values);
 
         if (decl_info) |fn_info| {
             const previous_decl = self.active_fn_decl_index;
@@ -647,6 +688,101 @@ const Interpreter = struct {
         return try self.evalBuiltin(call_expr_ptr, node.callee.name, arg_values, self.fileSpanForFrame(frame, node.span));
     }
 
+    fn evalCallArgs(self: *Interpreter, frame: *Frame, args: []const *const ast.Expr) anyerror!ArgValuesResult {
+        const arg_values = try self.gpa.alloc(Value, args.len);
+        errdefer self.gpa.free(arg_values);
+
+        for (args, 0..) |arg, i| {
+            const result = try self.evalExpr(frame, arg);
+            switch (result) {
+                .err, .returning => {
+                    self.gpa.free(arg_values);
+                    return .{ .outcome = result };
+                },
+                .value => |v| arg_values[i] = v,
+            }
+        }
+        return .{ .values = arg_values };
+    }
+
+    fn freeArgValues(self: *Interpreter, arg_values: []Value) void {
+        self.gpa.free(arg_values);
+    }
+
+    fn callClosure(
+        self: *Interpreter,
+        closure: ClosureValue,
+        args: []const Value,
+        call_span: import_driver.FileSpan,
+    ) anyerror!Outcome {
+        const lambda = switch (closure.expr.*) {
+            .lambda => |node| node,
+            else => unreachable,
+        };
+        if (args.len != lambda.params.len) {
+            return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+        }
+        if (self.depth >= max_recursion_depth) {
+            return .{ .err = .{ .kind = .recursion_limit_exceeded, .span = call_span } };
+        }
+
+        var frame: Frame = .{ .decl_index = closure.decl_index };
+        defer frame.deinit(self.gpa);
+        try frame.bindings.ensureTotalCapacity(self.gpa, closure.captures.len + lambda.params.len);
+        for (closure.captures) |capture| {
+            frame.bindings.appendAssumeCapacity(.{ .name = capture.name, .value = capture.value });
+        }
+        for (lambda.params, args) |param, value| {
+            frame.bindings.appendAssumeCapacity(.{ .name = param.name, .value = value });
+        }
+
+        self.depth += 1;
+        defer self.depth -= 1;
+
+        const outcome = try self.evalLambdaBody(&frame, lambda.body);
+        return switch (outcome) {
+            .returning => |v| blk: {
+                if (try self.fireDefers(&frame, 0, frame.defers.items.len)) |err| break :blk .{ .err = err };
+                break :blk .{ .value = v };
+            },
+            .value => |v| blk: {
+                if (try self.fireDefers(&frame, 0, frame.defers.items.len)) |err| break :blk .{ .err = err };
+                break :blk .{ .value = v };
+            },
+            .err => |err| .{ .err = err },
+        };
+    }
+
+    fn evalLambdaBody(self: *Interpreter, frame: *Frame, body: ast.LambdaBody) anyerror!Outcome {
+        return switch (body) {
+            .expr => |expr| try self.evalExpr(frame, expr),
+            .block => |block| blk: {
+                const scope_mark = frame.bindings.items.len;
+                const defer_mark = frame.defers.items.len;
+                for (block.stmts) |stmt| {
+                    const outcome = try self.evalStmt(frame, stmt);
+                    switch (outcome) {
+                        .value => continue,
+                        .returning => |v| {
+                            frame.defers.shrinkRetainingCapacity(defer_mark);
+                            frame.bindings.shrinkRetainingCapacity(scope_mark);
+                            break :blk .{ .returning = v };
+                        },
+                        .err => |err| {
+                            frame.defers.shrinkRetainingCapacity(defer_mark);
+                            frame.bindings.shrinkRetainingCapacity(scope_mark);
+                            break :blk .{ .err = err };
+                        },
+                    }
+                }
+                const value = try self.evalExpr(frame, block.value);
+                frame.defers.shrinkRetainingCapacity(defer_mark);
+                frame.bindings.shrinkRetainingCapacity(scope_mark);
+                break :blk value;
+            },
+        };
+    }
+
     fn evalBuiltin(
         self: *Interpreter,
         call_expr_ptr: *const ast.Expr,
@@ -657,6 +793,13 @@ const Interpreter = struct {
         if (std.mem.eql(u8, name, "c_allocator")) {
             if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
             return .{ .value = .{ .allocator = self.gpa } };
+        }
+
+        if (std.mem.eql(u8, name, "closure_free")) {
+            if (args.len != 2 or args[0] != .allocator or args[1] != .closure) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .unit };
         }
 
         if (std.mem.eql(u8, name, "print")) {
@@ -1255,7 +1398,7 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
             },
             else => null,
         },
-        .vec, .hashmap => null,
+        .vec, .hashmap, .closure => null,
         .unit => null,
     };
 }
@@ -1363,6 +1506,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .str_lit => |n| n.span,
         .ident => |n| n.span,
         .result_ref => |n| n.span,
+        .lambda => |n| n.span,
         .binary => |n| n.span,
         .unary => |n| n.span,
         .call => |n| n.span,
@@ -1405,10 +1549,13 @@ pub fn runWithIo(
     };
     const main_decl = main_info.decl;
 
+    const main_returns_i64 = switch (main_decl.return_type) {
+        .ident => |ty| std.mem.eql(u8, ty.name, "i64") and ty.args.len == 0,
+        .fn_ => false,
+    };
     if (main_decl.params.len != 0 or
         main_decl.type_params.len != 0 or
-        !std.mem.eql(u8, main_decl.return_type.name, "i64") or
-        main_decl.return_type.args.len != 0)
+        !main_returns_i64)
     {
         return .{ .runtime_error = .{
             .kind = .main_signature_invalid,

@@ -1,0 +1,37 @@
+fn bonus(a: allocator) !alloc -> i64 {
+    let make = |x: i64| {
+        |y: i64| x + y
+    }
+    let add = make(40)
+    let out = add(2)
+    closure_free(a, add)
+    closure_free(a, make)
+    return out
+}
+
+fn main() !alloc -> i64 {
+    let a = c_allocator()
+    let opt: Option(i64) = Option.some(3)
+    if option_unwrap_or(option_map(opt, |x: i64| x * 2), 0) != 6 {
+        return 1
+    }
+
+    let v: Vec(i64) = vec_new(a)
+    vec_push(v, 1)
+    vec_push(v, 2)
+    vec_push(v, 3)
+    vec_push(v, 4)
+
+    let filtered = vec_filter(a, v, |x: i64| x > 2)
+    let mapped = vec_map(a, filtered, |x: i64| x * 5)
+    let total = vec_fold(mapped, 7, |acc: i64, x: i64| acc + x)
+
+    vec_free(mapped)
+    vec_free(filtered)
+    vec_free(v)
+
+    if total != 42 {
+        return 2
+    }
+    return bonus(a)
+}

@@ -166,6 +166,10 @@ pub fn buildPointerCast(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTy
     return c.LLVMBuildPointerCast(builder, value, ty, name);
 }
 
+pub fn buildPtrToInt(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildPtrToInt(builder, value, ty, name);
+}
+
 pub fn buildExtractValue(builder: LLVMBuilderRef, aggregate: LLVMValueRef, index: u32, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildExtractValue(builder, aggregate, @intCast(index), name);
 }
@@ -316,6 +320,10 @@ pub fn disposeTargetData(data: LLVMTargetDataRef) void {
 
 pub fn copyStringRepOfTargetData(data: LLVMTargetDataRef) [*c]u8 {
     return c.LLVMCopyStringRepOfTargetData(data);
+}
+
+pub fn abiSizeOfType(data: LLVMTargetDataRef, ty: LLVMTypeRef) u64 {
+    return c.LLVMABISizeOfType(data, ty);
 }
 
 pub fn setDataLayout(module: LLVMModuleRef, layout: [*c]const u8) void {

@@ -153,6 +153,36 @@ test "parser injects stdlib Result FsError and Option at locked indices" {
     try testing.expectEqualStrings("underflow", num_decl.variants[2].name);
 }
 
+test "parser injects Phase 16 closure helpers at locked indices" {
+    var parsed = try parseAndCheck(testing.allocator,
+        \\fn main() -> i64 { return 0 }
+    );
+    defer parsed.deinit();
+    try testing.expect(parsed.parse_result.module.decls.len >= 14);
+
+    inline for (.{
+        .{ 10, "option_map" },
+        .{ 11, "vec_map" },
+        .{ 12, "vec_filter" },
+        .{ 13, "vec_fold" },
+    }) |expected| {
+        const decl = switch (parsed.parse_result.module.decls[expected[0]]) {
+            .fn_ => |fn_decl| fn_decl,
+            else => return error.UnexpectedDecl,
+        };
+        try testing.expect(decl.synthetic);
+        try testing.expectEqualStrings(expected[1], decl.name);
+    }
+
+    const option_map = parsed.parse_result.module.decls[10].fn_;
+    const callback_ty = switch (option_map.params[1].type_ann) {
+        .fn_ => |fn_ty| fn_ty,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqual(@as(usize, 1), callback_ty.params.len);
+    try testing.expectEqual(@as(usize, 0), callback_ty.effects.len);
+}
+
 test "stdlib option_unwrap_or signature typechecks" {
     try expectOk(
         \\fn main() -> i64 {
@@ -366,6 +396,17 @@ test "collections lookupIndex returns stable builtin positions" {
     try testing.expectEqual(@as(?u32, 25), squid.lookupIndex("str_to_int"));
     try testing.expectEqual(@as(?u32, 26), squid.lookupIndex("spawn_process"));
     try testing.expectEqual(@as(?u32, 27), squid.lookupIndex("write_file"));
+    try testing.expectEqual(@as(?u32, 28), squid.lookupIndex("closure_free"));
+}
+
+test "closure_free builtin signature and fn constraint are locked" {
+    const b = squid.lookup("closure_free") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices([]const u8, &.{"F"}, b.type_params);
+    try testing.expectEqualSlices(squid.TypeParamConstraint, &.{.fn_typed}, b.type_param_constraints);
+    try testing.expectEqual(@as(usize, 2), b.params.len);
+    try testing.expectEqual(squid.BuiltinTypeRef.allocator_, b.params[0]);
+    try testing.expectEqual(squid.BuiltinTypeRef.unit_, b.return_type);
+    try testing.expect(b.effects.contains(.alloc));
 }
 
 test "vec_new builtin signature shape" {

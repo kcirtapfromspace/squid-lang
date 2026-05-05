@@ -67,10 +67,22 @@ pub const ContractClause = struct {
     span: Span,
 };
 
-pub const TypeExpr = struct {
+pub const TypeExpr = union(enum) {
+    ident: IdentTypeExpr,
+    fn_: FnTypeExpr,
+};
+
+pub const IdentTypeExpr = struct {
     name: []const u8,
     name_span: Span,
     args: []const TypeExpr,
+    span: Span,
+};
+
+pub const FnTypeExpr = struct {
+    params: []const TypeExpr,
+    return_type: *const TypeExpr,
+    effects: []const EffectRef,
     span: Span,
 };
 
@@ -143,6 +155,7 @@ pub const Expr = union(enum) {
     str_lit: StrLit,
     ident: Ident,
     result_ref: ResultRef,
+    lambda: LambdaExpr,
     binary: BinaryExpr,
     unary: UnaryExpr,
     call: CallExpr,
@@ -172,6 +185,18 @@ pub const Ident = struct {
 
 pub const ResultRef = struct {
     span: Span,
+};
+
+pub const LambdaExpr = struct {
+    params: []const Param,
+    body: LambdaBody,
+    span: Span,
+    name_span: Span,
+};
+
+pub const LambdaBody = union(enum) {
+    expr: *const Expr,
+    block: BlockArmBody,
 };
 
 pub const BinaryOp = enum {

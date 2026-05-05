@@ -1202,6 +1202,16 @@ fn writeTypeError(
                 },
             );
         },
+        .lambda_needs_allocator => |x| try w.print(
+            "type error: lambda_needs_allocator in fn `{s}` at {d}..{d}\n  lambda: {d}..{d}\n",
+            .{
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.lambda_span.span.start,
+                x.lambda_span.span.end,
+            },
+        ),
     }
 }
 
@@ -1241,6 +1251,7 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .contract_has_effects => |x| x.span.file,
         .result_outside_ensures => |x| x.span.file,
         .cannot_infer_fn_type_args => |x| x.callee_name_span.file,
+        .lambda_needs_allocator => |x| x.lambda_span.file,
         .hashmap_unsupported_key => |x| x.span.file,
         .eq_unsupported_collection => |x| x.span.file,
     };
@@ -1491,6 +1502,17 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
         .str_lit => |node| try printStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
         .result_ref => try w.writeAll("result"),
+        .lambda => |node| {
+            try w.writeAll("(lambda (params");
+            for (node.params) |param| {
+                try w.print(" (param {s} ", .{param.name});
+                try printTypeExpr(w, param.type_ann);
+                try w.writeByte(')');
+            }
+            try w.writeAll(") (body ");
+            try printLambdaBody(w, node.body);
+            try w.writeAll("))");
+        },
         .binary => |node| {
             try w.print("({s} ", .{binaryOpText(node.op)});
             try printExpr(w, node.lhs);
@@ -1534,6 +1556,24 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
     }
 }
 
+fn printLambdaBody(w: *Io.Writer, body: squid.LambdaBody) anyerror!void {
+    switch (body) {
+        .expr => |expr| try printExpr(w, expr),
+        .block => |block| {
+            try w.writeAll("(block");
+            if (block.stmts.len != 0) {
+                for (block.stmts) |stmt| {
+                    try w.writeByte(' ');
+                    try printStmt(w, stmt, 0);
+                }
+            }
+            try w.writeAll(" (value ");
+            try printExpr(w, block.value);
+            try w.writeAll("))");
+        },
+    }
+}
+
 fn printArmBody(w: *Io.Writer, body: squid.ArmBody) anyerror!void {
     switch (body) {
         .expr => |expr| try printExpr(w, expr),
@@ -1553,15 +1593,29 @@ fn printArmBody(w: *Io.Writer, body: squid.ArmBody) anyerror!void {
 }
 
 fn printTypeExpr(w: *Io.Writer, type_expr: squid.TypeExpr) anyerror!void {
-    try w.writeAll(type_expr.name);
-    if (type_expr.args.len == 0) return;
+    switch (type_expr) {
+        .ident => |node| {
+            try w.writeAll(node.name);
+            if (node.args.len == 0) return;
 
-    try w.writeByte('(');
-    for (type_expr.args, 0..) |arg, i| {
-        if (i != 0) try w.writeAll(", ");
-        try printTypeExpr(w, arg);
+            try w.writeByte('(');
+            for (node.args, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try printTypeExpr(w, arg);
+            }
+            try w.writeByte(')');
+        },
+        .fn_ => |node| {
+            try w.writeAll("fn(");
+            for (node.params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try printTypeExpr(w, param);
+            }
+            try w.writeAll(") -> ");
+            try printTypeExpr(w, node.return_type.*);
+            for (node.effects) |effect| try w.print(" !{s}", .{effect.name});
+        },
     }
-    try w.writeByte(')');
 }
 
 fn printPattern(w: *Io.Writer, pattern: squid.Pattern) anyerror!void {
