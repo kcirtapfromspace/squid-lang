@@ -779,8 +779,10 @@ const Codegen = struct {
         }
 
         if (self.check_result.closure_call_effects.get(expr) != null) {
-            const callee = try self.lowerIdent(node.callee.name);
-            return try self.emitClosureCall(callee, args);
+            if (self.lookup(node.callee.name)) |_| {
+                const callee = try self.lowerIdent(node.callee.name);
+                return try self.emitClosureCall(callee, args);
+            }
         }
 
         if (self.check_result.fn_call_instantiations.get(expr)) |instantiation| {

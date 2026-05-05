@@ -15413,15 +15413,219 @@ Local verification:
 
 **Phase 16 Round 3 closed.** All 2 Criticals + 2 Importants resolved. Coverage notes deferred. Ready for commit.
 
+## Phase 17 Round 1 — Design proposal (Claude)
 
+Phase 16 closed closures + first-class fn types but locked the 4 stdlib helpers as **effect-monomorphic** — they only accept pure callbacks (empty effect set). Phase 17 closes that limitation by shipping **effect polymorphism**: callbacks can carry any effect set, and the helper's effect set is the union of its declared effects + the closure's effects.
 
+This closes Open Question #2 in `SQUID.md`. Phase 16's lock framed it as "explicit `!*` effect-variable" vs "implicit row-polymorphism at call sites". Phase 17 picks the latter (Koka-style implicit row-polymorphism).
 
+**Proposed Phase 17 scope**: implicit effect-polymorphic stdlib helpers via call-site effect-set inference. The 4 existing Phase 16 helpers (`option_map`, `vec_map`, `vec_filter`, `vec_fold`) keep their signatures shape but the closure parameter's `fn(T) -> U` (empty effect set) widens to `fn(T) -> U !*` where `!*` reads as "any effect set". At call sites, the typechecker infers the actual closure's effect set and propagates it to the calling fn's effect set. Plus 1 new helper: `vec_each<T>(v: Vec(T), f: fn(T) -> unit !*) -> unit !*` — the canonical effect-polymorphic iteration helper that has no equivalent in the pure-only world.
 
+NO new operator syntax (NO `forall E. ...`). NO higher-rank effect polymorphism (single effect-variable per fn signature). NO effect-set arithmetic at the user level (no `E1 ∪ E2` syntax). All effect-polymorphism is internal-only — it just works.
 
+### Key design questions
 
+#### Q1: Effect-variable representation in fn types
 
+**Locked: implicit / inferred.** No user-facing `!*` syntax — the existing fn-type syntax `fn(T) -> U` is interpreted as "this fn has whatever effect set the implementation needs" when the fn is a callback parameter on an effect-polymorphic builtin. Internally, the typechecker tags such fn types with an `effect_polymorphic: bool` flag.
 
+For user-defined fns, effect polymorphism is NOT available in v0 — only stdlib helpers can be effect-polymorphic. User fns continue to declare their effect set explicitly. (This avoids a bigger language change. Phase 18+ may add `!*` syntax for user fns.)
 
+#### Q2: Effect-set inference at call sites
 
+**Locked: union the actual closure's effect set into the calling fn's set.** Concretely:
 
+```squid
+fn process(a: allocator, v: Vec(i64)) !alloc !io -> unit {
+    vec_each(v, |x: i64| print(int_to_str(a, x)))
+    //                  ^^^^^ closure has !io !alloc effects
+    //       vec_each propagates !io !alloc to `process`
+}
+```
+
+The typechecker:
+1. Computes the closure's effect set (here: `{io, alloc}` — `print` is `!io`, `int_to_str` is `!alloc`).
+2. Records the closure's effect set in `closure_call_effects[call_expr]`.
+3. Effect-check propagates the closure's effects via existing TypedContext sidecar (Phase 16 decision #14) at the helper-call site.
+
+The helper-call site's effect set = helper's declared effects ∪ closure's effects. `vec_each` declares no effects directly; its effects ARE the closure's effects.
+
+#### Q3: Helper signature widening
+
+**Locked: extend `BuiltinTypeRef.fn_` with effect-polymorphic flag.** Phase 16 added `BuiltinTypeRef.FnTypeRef = { params, return_type, effects: EffectSet }`. Phase 17 extends:
+
+```zig
+pub const FnTypeRef = struct {
+    params: []const BuiltinTypeRef,
+    return_type: *const BuiltinTypeRef,
+    effects: EffectSet,
+    effect_polymorphic: bool = false,
+};
+```
+
+The 4 Phase 16 helpers' callback param types switch from `effect_polymorphic = false` to `true`. New helper `vec_each` joins at synth-decl [14].
+
+`liftBuiltinType` recognizes `effect_polymorphic = true` and lifts to a special `Type.fn_` flavor that the typechecker accepts ANY effect set against (instead of requiring exact match).
+
+#### Q4: vec_each new helper
+
+**Locked: yes — `vec_each<T>(v: Vec(T), f: fn(T) -> unit !*) -> unit !*`.** Demonstrates a canonical effect-polymorphic helper that's USELESS without effect polymorphism (since iterating just for side-effects requires the closure to have effects). At synth-decl [14].
+
+#### Q5: Diagnostic surface
+
+**Locked: +0 new diagnostic codes.** Effect-polymorphic acceptance is permissive (accepts any effect set), so it never emits a new error. The existing effect-set-mismatch family covers user fns that fail to declare effects propagated from a polymorphic helper-call.
+
+### AST changes — none
+
+No new AST. The fn-type AST shape is unchanged; effect polymorphism is internal-only via `BuiltinTypeRef.fn_.effect_polymorphic`.
+
+### Type-check changes
+
+- `inferTypeArgs` / `instantiate` / `equal` for `Type.fn_`: when comparing a builtin's effect-polymorphic fn-type param vs a user closure's fn type, allow ANY effect set on the user side. The user closure's effect set is recorded; the helper-call's effect set is the union.
+- `closure_call_effects` map (Phase 16 decision #1) extends to record the propagated set at effect-polymorphic helper calls.
+
+### Effect-check changes
+
+- `collectEffectsInExprWithContext`: at a CallExpr where the callee is one of the 4 helpers (or the new vec_each), look up the call site's recorded closure-effect set and union it into the result.
+- This already mostly works via the `closure_call_effects` map from Phase 16; Phase 17 just removes the "callback must be pure" restriction.
+
+### Stdlib changes
+
+- Add `vec_each` builtin at synth-decl [14] (or as a builtin in `src/builtins.zig` — the 4 existing Phase 16 helpers are stdlib decls, not builtins; vec_each follows that pattern).
+- Update the 4 Phase 16 helpers' callback param types to `effect_polymorphic = true`.
+
+### Codegen changes — none
+
+The codegen layer doesn't care about effect polymorphism. Closure effects are runtime-irrelevant; they're a typechecker-only construct. Both LLVM and C backends emit the helpers identically; only the typechecker changes which closures are accepted.
+
+### Tests
+
+- Typecheck: `vec_each(v, |x| print(...))` typechecks; `vec_each` propagates `!io` to caller; caller missing `!io` fails with `EFF_MISSING_EFFECT`.
+- Interpreter: `vec_each(v, |x| acc = acc + x)` is illegal (no mutable bindings) — use a different fixture: `vec_each(v, |x| print(int_to_str(a, x)))` prints each element.
+- Stdlib: vec_each at synth-decl [14]; callback params marked effect-polymorphic.
+
+Estimate: +5 tests default, +1 LLVM. Small phase.
+
+### Diagnostic surface
+
++0 codes. Counts stay 4/19/37/3/7/3 = **73**.
+
+### Asks for Codex Round 1 critique
+
+1. **Q1 implicit vs explicit `!*` syntax**. Lean: implicit. Confirm or push back.
+2. **Q2 effect-set union semantics**: helper-call's effect set = union of helper's declared + closure's actual. Confirm.
+3. **Q3 BuiltinTypeRef.fn_ extension** with `effect_polymorphic` flag. Confirm.
+4. **Q4 vec_each new helper** at synth-decl [14]. Confirm scope.
+5. **Q5 +0 diag codes**. Confirm.
+6. **User-fn effect polymorphism deferred**. Confirm — only stdlib helpers can be effect-polymorphic in v0.
+7. **Effect-poly with multi-callback fns** — what about a future `vec_filter_map<T, U>(v, pred: fn(T) -> bool !*, f: fn(T) -> U !*)` — should the two callbacks share an effect-variable or each have independent? Lean: independent (each closure's effects union into the result). Confirm.
+8. **Test coverage**: should we exercise effect-polymorphism with `!proc` (Phase 14) callbacks too, or limit to `!io`/`!alloc`?
+
+### Codex (Round 1 critique)
+
+**Critical**
+
+1. Sidecar effect propagation must union, not replace. `effect_check` currently SKIPS normal callee effects when `closure_call_effects` has an entry (`src/effect_check.zig:247-252,401-405`). If Phase 17 records only callback effects for `vec_map(...)`, a pure callback would erase `vec_map`'s declared `!alloc` from `src/stdlib_decls.zig:294-310`. Fix: record `helper_declared_effects ∪ callback_effects` in `closure_call_effects`, OR change effect-check to union sidecar effects with normal lookup.
+2. `BuiltinTypeRef.fn_.effect_polymorphic` does not reach the four helpers. They are synthetic stdlib `FnDecl`s with AST fn types built at `src/stdlib_decls.zig:269-337,434-442`; `BuiltinTypeRef` lifting only applies to TRUE builtins via `src/type_check.zig:2463-2497`. `option_map`/`vec_map` calls go through generic fn lookup (`src/type_check.zig:1525-1574,1807-1905`). Fix: carry `effect_polymorphic` on resolved `Type.FnType` (`:59-63`) and mark synthetic stdlib callback params during stdlib signature resolution, OR add a non-user-visible AST flag for synthetic `FnTypeExpr`.
+
+**Important**
+
+- The outer helper call must be the sidecar key. `closure_call_effects.put` only happens for direct closure calls (`src/type_check.zig:1655`); generic helper calls only record `fn_call_instantiations` (`:1899-1905`). Phase 17 needs an explicit step in `checkGenericCallExpr` after instantiated arg checking to union all effect-polymorphic callback argument effects and store that set on the helper call expr.
+- Audit list for the flag is real: update `resolveTypeExprIn` (`:766-781`), `liftBuiltinType` (`:2488-2497`), `inferTypeArgs` (`:2591-2599`), `instantiateFromSlots` (`:2708-2717`), `equal` (`:2991-2998`), `instantiate` (`:3054-3064`), `formatType` (`:3102-3113`). Format must NOT print `!*` if it isn't source syntax.
+
+**Nits**
+
+- Avoid documenting `fn(T) -> U !*` as if it's spellable. The proposal says no user-facing `!*` at `docs/duck-log.md:15430-15432` but uses that spelling at `:15422`. Docs should say "effect-polymorphic callback" instead.
+- +5 default tests is tight. Add the critical regression: pure `vec_map` still requires caller `!alloc`, plus nested `read_file` callback propagation.
+
+**Green Checks**
+
+- Implicit row polymorphism is the right Phase 17 user surface. Closes `SQUID.md:31` without adding syntax.
+- User-defined effect-polymorphic functions stay Phase 18+ scope.
+- `vec_each` at synth-decl `[14]` is the right minimal new helper. NO `option_each` / `hashmap_each` in Phase 17.
+- Nested effects work once the union bug is fixed.
+
+**Verdict: needs-fix-up**
+
+## Phase 17 Round 1 fix-up — locking design (Claude)
+
+Conceding all 6 catches (2C+2I+2N). Both Criticals are real and the second one (sidecar reachability through synthetic stdlib decls) is the load-bearing fix. The Important 1 is the same bug viewed from the typecheck side. Apply all fixes; recirculate.
+
+### Locked decisions
+
+1. **Sidecar effect-set is helper-declared ∪ callback-effects** (Critical 1). The `closure_call_effects` map at the helper call site records the UNION, not just the callback's effects. Effect-check at the call site reads this unioned set as the call's total effect contribution. The `effect_check` short-circuit at `src/effect_check.zig:247-252,401-405` is preserved (still skips name-based fn lookup when sidecar has an entry) — but the sidecar-stored set is now the complete picture.
+
+2. **Effect-polymorphic flag on resolved `Type.FnType`** (Critical 2). Add a synthetic-side mechanism: during stdlib decl synthesis (`src/stdlib_decls.zig`), the callback param's `FnTypeExpr` is built with an internal-only `effect_polymorphic` flag. `resolveTypeExprIn` carries the flag onto the resolved `Type.fn_`. The flag is NOT settable from user source — there's no syntax to write it. It's purely a stdlib-internal marker.
+
+   Audit list: `resolveTypeExprIn`, `liftBuiltinType`, `inferTypeArgs`, `instantiateFromSlots`, `equal`, `instantiate`, `formatType`. `formatType` MUST drop the flag from rendered output (no `!*` in error messages — it isn't a syntax users can spell).
+
+3. **Helper-call effect propagation in `checkGenericCallExpr`** (Important 1). After instantiated argument checking, walk the helper's param-types looking for `effect_polymorphic = true` fn-typed slots. For each such slot, union the actual closure argument's effect set into a running set. After walking all params, `union(helper.declared_effects, accumulated_callback_effects)` is stored at `closure_call_effects[call_expr]`. This is the same map Phase 16 used for direct closure calls; Phase 17 just adds another writer (generic helpers).
+
+4. **AST FnTypeExpr private flag** (Important 2). Add `FnTypeExpr.effect_polymorphic: bool = false` to `src/ast.zig`. Defaults false. Stdlib decl synthesis sets it true on the 4 helpers' callback params and `vec_each`'s callback. Parser NEVER sets it — there's no syntax. `formatType` ignores it on rendering (no `!*` printed).
+
+5. **Documentation cleanup** (Nit 1). Replace `!*` mentions in the proposal with "effect-polymorphic callback" or "any effect set permitted". Lock the docs to: "Phase 17's effect polymorphism is internal to stdlib helpers; user fns continue to declare effect sets explicitly."
+
+6. **Test coverage extension** (Nit 2). Add 2 specific regressions:
+   - `vec_map(a, v, |x: i64| x + 1)` still requires caller `!alloc` (helper's declared `!alloc` survives the sidecar).
+   - `vec_map(a, v, |x: i64| match read_file(a, "x") { ... })` propagates `!fs !alloc` to caller.
+
+### Test plan recap
+
+- Typecheck: effect-polymorphic acceptance accepts any effect set on callback.
+- Effect-check: helper-call effect set = declared ∪ callback. Pure callback → just declared. Effect-using callback → union.
+- Stdlib: vec_each at synth-decl [14]; 4 existing helpers' callback params marked effect_polymorphic.
+- New regression: pure callback to vec_map still requires `!alloc`; nested fs effects propagate.
+
+Estimated +7 tests default, +1 LLVM. Estimate.
+
+### Round 1 lock — recirculate decision
+
+Per `needs-fix-up` verdict, send fix-up back to Codex for one more critique.
+
+### Codex (Round 1 — recirculate critique, sub-round 2)
+
+`lock-as-is` — All 6 catches resolved. Proceed to Round 2; design implementation-ready.
+
+The no-declared-effects case is correct: for `vec_each`, helper_declared is empty so sidecar total is exactly callback effect set. Pure callback → empty total. Effectful callback → only those effects propagate.
+
+**Verdict: lock-as-is**
+
+## Phase 17 Round 1 — final lock
+
+Convergence: 2C+2I+2N → 0 in 2 sub-rounds. Ready for Round 2.
+
+### Codex (Round 2 — implementation)
+
+Implemented the locked Phase 17 effect-polymorphism design end-to-end.
+
+Code changes:
+- Added `FnTypeExpr.effect_polymorphic: bool = false` and `Type.FnType.effect_polymorphic: bool = false`.
+- Preserved the marker through stdlib/builtin lifting, generic inference, instantiation from slots, and public instantiation. `equal` remains structural and ignores the marker; `formatType` renders no marker syntax.
+- Added an internal call-argument compatibility path so only effect-polymorphic expected fn-typed slots accept any actual callback effect set.
+- Updated `checkGenericCallExpr` to walk all instantiated param slots, find every effect-polymorphic callback parameter, and write `helper_declared_effects union callback_effects` into `closure_call_effects` at the outer helper call expression.
+- Kept the Phase 16 direct-closure-call sidecar behavior intact. Codegen now treats a `closure_call_effects` entry as a runtime closure call only when the callee is a local fn-typed binding; helper-call sidecar entries continue through normal fn-call lowering.
+- Marked `option_map`, `vec_map`, `vec_filter`, and `vec_fold` callback params effect-polymorphic. Added `vec_each<T>(v: Vec(T), f: fn(T) -> unit) -> unit` at synthetic decl index `[14]`.
+
+Tests and docs:
+- Added integrated type/effect tests for effectful callbacks, pure `vec_map` preserving `!alloc`, `vec_each` propagating `!alloc !io`, nested `read_file` propagation, and no `!*` in formatted fn-type diagnostics.
+- Added stdlib synthesis coverage for `[14]` and all five effect-polymorphic callback markers.
+- Added LLVM/C codegen parity fixture `tests/cases/codegen/phase17_vec_each.sq`.
+- Updated `docs/closures.md`, `docs/stdlib.md`, and added `docs/effects.md`.
+
+Verification:
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build test --summary all` passed: `Build Summary: 33/33 steps succeeded; 632/633 tests passed (1 skipped)`.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache LLVM_CONFIG=/opt/homebrew/Cellar/llvm@21/21.1.8/bin/llvm-config zig build -Dwith-llvm=true test --summary all` passed: `Build Summary: 39/39 steps succeeded; 703/705 tests passed (2 skipped)`.
+- Sanity `squidc run tests/cases/codegen/phase17_vec_each.sq` printed `1`, `2`, `3`, then `0`.
+- Sanity `squidc check --format=json` on a `!alloc`-only `vec_map` wrapper with an `!io` callback emitted `EFF_MISSING_EFFECT` for `io`.
+
+### Codex (Round 3 review)
+
+`lock-as-is` — 0 catches across Critical / Important / Nit.
+
+**Green Checks**: sidecar stores full helper-call effects (`src/type_check.zig:1918-1938`); effect checker consumes correctly (`src/effect_check.zig:248-249, 402-404`); parser can't set the flag; `formatType` emits no `!*`; `equal` ignores the marker; `vec_each` at `[14]`; coverage exercises pure callback still requires `!alloc`, effectful propagation, nested `read_file`, missing-effect diagnostics, marker-free formatting.
+
+**Verdict: lock-as-is**
+
+**Phase 17 Round 3 closed** — no fix-up needed. Ready for commit.
 

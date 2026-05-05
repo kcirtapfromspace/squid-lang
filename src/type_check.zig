@@ -60,6 +60,7 @@ pub const FnType = struct {
     params: []const *const Type,
     return_type: *const Type,
     effects: effect_check.EffectSet,
+    effect_polymorphic: bool = false,
 };
 
 pub const LambdaCapture = struct {
@@ -778,6 +779,7 @@ const Checker = struct {
                     .params = params,
                     .return_type = try self.resolveTypeExprIn(decl_index, decl_name_span, fn_expr.return_type.*, maybe_type_params, is_body_context),
                     .effects = effects,
+                    .effect_polymorphic = fn_expr.effect_polymorphic,
                 } });
             },
             .ident => |type_expr_ident| return self.resolveIdentTypeExprIn(
@@ -1590,7 +1592,7 @@ const Checker = struct {
         const shared_len = @min(expected_params.len, node.args.len);
         for (node.args[0..shared_len], expected_params[0..shared_len]) |arg, expected_param| {
             const actual = try self.checkExpr(decl_index, env, arg, expected_param, false);
-            if (!equal(expected_param, actual) and !isErr(expected_param) and !isErr(actual)) {
+            if (!acceptsExpectedType(expected_param, actual) and !isErr(expected_param) and !isErr(actual)) {
                 try self.pushBodyError(decl_index, .{
                     .type_mismatch = .{
                         .expected = expected_param,
@@ -1637,7 +1639,7 @@ const Checker = struct {
         const shared_len = @min(fn_ty.params.len, node.args.len);
         for (node.args[0..shared_len], fn_ty.params[0..shared_len]) |arg, expected_param| {
             const actual = try self.checkExpr(decl_index, env, arg, expected_param, false);
-            if (!equal(expected_param, actual) and !isErr(expected_param) and !isErr(actual)) {
+            if (!acceptsExpectedType(expected_param, actual) and !isErr(expected_param) and !isErr(actual)) {
                 try self.pushBodyError(decl_index, .{
                     .type_mismatch = .{
                         .expected = expected_param,
@@ -1700,7 +1702,7 @@ const Checker = struct {
             if (self.templateSlotsComplete(.builtin_, builtin_index, template, inferred_slots)) {
                 const concrete_arg_type = try self.instantiateFromSlots(.builtin_, builtin_index, inferred_slots, template);
                 actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
-                if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+                if (!acceptsExpectedType(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
                     try self.pushBodyError(decl_index, .{
                         .type_mismatch = .{
                             .expected = concrete_arg_type,
@@ -1741,7 +1743,7 @@ const Checker = struct {
             if (!deferred[i]) continue;
             const concrete_arg_type = try self.instantiateType(.builtin_, builtin_index, type_args, param_templates[i]);
             actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
-            if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+            if (!acceptsExpectedType(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
                 try self.pushBodyError(decl_index, .{
                     .type_mismatch = .{
                         .expected = concrete_arg_type,
@@ -1844,7 +1846,7 @@ const Checker = struct {
             if (self.templateSlotsComplete(.fn_, fn_sig.decl_index, template, inferred_slots)) {
                 const concrete_arg_type = try self.instantiateFromSlots(.fn_, fn_sig.decl_index, inferred_slots, template);
                 actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
-                if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+                if (!acceptsExpectedType(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
                     try self.pushBodyError(decl_index, .{
                         .type_mismatch = .{
                             .expected = concrete_arg_type,
@@ -1882,7 +1884,7 @@ const Checker = struct {
             if (!deferred[i]) continue;
             const concrete_arg_type = try self.instantiateType(.fn_, fn_sig.decl_index, type_args, fn_sig.param_types[i]);
             actual_types[i] = try self.checkExpr(decl_index, env, node.args[i], concrete_arg_type, false);
-            if (!equal(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
+            if (!acceptsExpectedType(concrete_arg_type, actual_types[i]) and !isErr(concrete_arg_type) and !isErr(actual_types[i])) {
                 try self.pushBodyError(decl_index, .{
                     .type_mismatch = .{
                         .expected = concrete_arg_type,
@@ -1896,6 +1898,7 @@ const Checker = struct {
 
         if (fn_sig.param_types.len != node.args.len) return self.err_type;
 
+        try self.recordEffectPolymorphicHelperCallEffects(call_expr_ptr, fn_sig, type_args, actual_types);
         try self.fn_call_instantiations.put(self.alloc, call_expr_ptr, .{
             .callee_decl_index = fn_sig.decl_index,
             .type_args = try self.alloc.dupe(*const Type, type_args),
@@ -1903,6 +1906,37 @@ const Checker = struct {
             .call_span = self.fileSpanForDecl(decl_index, node.span),
         });
         return self.instantiateType(.fn_, fn_sig.decl_index, type_args, fn_sig.return_type);
+    }
+
+    fn recordEffectPolymorphicHelperCallEffects(
+        self: *Checker,
+        call_expr_ptr: *const ast.Expr,
+        fn_sig: FnSig,
+        type_args: []const *const Type,
+        actual_types: []const *const Type,
+    ) Allocator.Error!void {
+        var total = effectSetFromRefs(fn_sig.decl.effects);
+        var found_effect_polymorphic_slot = false;
+
+        for (fn_sig.param_types, actual_types) |param_template, actual_type| {
+            const concrete_param = try self.instantiateType(.fn_, fn_sig.decl_index, type_args, param_template);
+            const param_fn = switch (concrete_param.*) {
+                .fn_ => |fn_ty| fn_ty,
+                else => continue,
+            };
+            if (!param_fn.effect_polymorphic) continue;
+
+            found_effect_polymorphic_slot = true;
+            switch (actual_type.*) {
+                .fn_ => |actual_fn| total.setUnion(actual_fn.effects),
+                .err_ => {},
+                else => {},
+            }
+        }
+
+        if (found_effect_polymorphic_slot) {
+            try self.closure_call_effects.put(self.alloc, call_expr_ptr, total);
+        }
     }
 
     fn checkVariantCtorExpr(
@@ -2494,6 +2528,7 @@ const Checker = struct {
                     .params = params,
                     .return_type = try self.liftBuiltinType(builtin_index, fn_ref.return_type.*),
                     .effects = fn_ref.effects,
+                    .effect_polymorphic = fn_ref.effect_polymorphic,
                 } });
             },
             .stdlib_enum => |enum_ref| blk: {
@@ -2591,7 +2626,7 @@ const Checker = struct {
             .fn_ => |template_fn| switch (actual.*) {
                 .fn_ => |actual_fn| blk: {
                     if (template_fn.params.len != actual_fn.params.len) break :blk false;
-                    if (!template_fn.effects.eql(actual_fn.effects)) break :blk false;
+                    if (!template_fn.effect_polymorphic and !template_fn.effects.eql(actual_fn.effects)) break :blk false;
                     for (template_fn.params, actual_fn.params) |template_param, actual_param| {
                         if (!self.inferTypeArgs(owner, decl_index, template_param, actual_param, slots)) break :blk false;
                     }
@@ -2714,6 +2749,7 @@ const Checker = struct {
                     .params = params,
                     .return_type = try self.instantiateFromSlots(owner, decl_index, slots, fn_ty.return_type),
                     .effects = fn_ty.effects,
+                    .effect_polymorphic = fn_ty.effect_polymorphic,
                 } });
             },
         };
@@ -3002,6 +3038,62 @@ pub fn equal(a: *const Type, b: *const Type) bool {
     };
 }
 
+fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
+    if (isErr(expected) or isErr(actual)) return true;
+    if (std.meta.activeTag(expected.*) != std.meta.activeTag(actual.*)) return false;
+
+    return switch (expected.*) {
+        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
+        .type_param => |expected_param| switch (actual.*) {
+            .type_param => |actual_param| expected_param.owner == actual_param.owner and
+                expected_param.decl_index == actual_param.decl_index and
+                expected_param.param_index == actual_param.param_index,
+            else => unreachable,
+        },
+        .enum_ => |expected_enum| switch (actual.*) {
+            .enum_ => |actual_enum| blk: {
+                if (expected_enum.decl_index != actual_enum.decl_index) break :blk false;
+                if (expected_enum.type_args.len != actual_enum.type_args.len) break :blk false;
+                for (expected_enum.type_args, actual_enum.type_args) |expected_arg, actual_arg| {
+                    if (!acceptsExpectedType(expected_arg, actual_arg)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => unreachable,
+        },
+        .builtin_vec => |expected_vec| switch (actual.*) {
+            .builtin_vec => |actual_vec| acceptsExpectedType(expected_vec.elem, actual_vec.elem),
+            else => unreachable,
+        },
+        .builtin_hashmap => |expected_map| switch (actual.*) {
+            .builtin_hashmap => |actual_map| acceptsExpectedType(expected_map.key, actual_map.key) and
+                acceptsExpectedType(expected_map.value, actual_map.value),
+            else => unreachable,
+        },
+        .fn_ => |expected_fn| switch (actual.*) {
+            .fn_ => |actual_fn| blk: {
+                if (expected_fn.params.len != actual_fn.params.len) break :blk false;
+                if (!expected_fn.effect_polymorphic and !expected_fn.effects.eql(actual_fn.effects)) break :blk false;
+                for (expected_fn.params, actual_fn.params) |expected_param, actual_param| {
+                    if (!acceptsExpectedType(expected_param, actual_param)) break :blk false;
+                }
+                break :blk acceptsExpectedType(expected_fn.return_type, actual_fn.return_type);
+            },
+            else => unreachable,
+        },
+    };
+}
+
+fn effectSetFromRefs(refs: []const ast.EffectRef) effect_check.EffectSet {
+    var effects: effect_check.EffectSet = .empty;
+    for (refs) |effect_ref| {
+        if (std.meta.stringToEnum(effect_check.Effect, effect_ref.name)) |effect| {
+            effects.insert(effect);
+        }
+    }
+    return effects;
+}
+
 pub fn instantiate(
     alloc: Allocator,
     owner: TypeParamOwner,
@@ -3061,6 +3153,7 @@ pub fn instantiate(
                 .params = params,
                 .return_type = try instantiate(alloc, owner, decl_index, type_args, fn_ty.return_type),
                 .effects = fn_ty.effects,
+                .effect_polymorphic = fn_ty.effect_polymorphic,
             } };
             break :blk ptr;
         },

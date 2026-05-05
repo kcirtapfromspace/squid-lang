@@ -83,6 +83,7 @@ pub const FnTypeExpr = struct {
     params: []const TypeExpr,
     return_type: *const TypeExpr,
     effects: []const EffectRef,
+    effect_polymorphic: bool = false,
     span: Span,
 };
 

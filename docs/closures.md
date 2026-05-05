@@ -31,8 +31,9 @@ fn(i64, str) -> bool !io
 fn() -> unit !alloc
 ```
 
-Effects are part of the function type. Two function types match only when their
-parameter types, return type, and effect set match structurally.
+Effects are part of source-level function types. Two user-written function
+types match only when their parameter types, return type, and effect set match
+structurally.
 
 Immediate invocation of a lambda is not in v0. Calls still use an identifier
 callee, so `(|x: i64| x)(1)` is a parse error.
@@ -79,8 +80,13 @@ zero-capture lambdas, `!alloc` for capturing lambdas. A lambda body's effects ar
 part of the resulting `fn(...) -> ... !effects` type and are charged when the
 closure is called.
 
-The Phase 16 stdlib helpers are effect-monomorphic and accept pure callbacks
-only:
+Phase 17 makes the stdlib callback helpers effect-polymorphic internally. Their
+callback parameters accept any callback effect set. At each helper call site,
+the helper's effects are:
+
+```text
+helper declared effects union callback effects
+```
 
 | Helper | Callback |
 |---|---|
@@ -88,9 +94,10 @@ only:
 | `vec_map<T, U>(a, v, f)` | `fn(T) -> U` |
 | `vec_filter<T>(a, v, pred)` | `fn(T) -> bool` |
 | `vec_fold<T, A>(v, init, f)` | `fn(A, T) -> A` |
+| `vec_each<T>(v, f)` | `fn(T) -> unit` |
 
-Passing a callback with a non-empty effect set is rejected during typecheck.
-Effect-polymorphic helpers are deferred to Phase 17.
+This is an internal stdlib marker, not user syntax. User functions still declare
+concrete effect sets explicitly.
 
 ## ABI
 

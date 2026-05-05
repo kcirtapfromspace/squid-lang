@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 14 source of truth for compiler-known stdlib
+This document is the Phase 17 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -49,21 +49,23 @@ and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
 `docs/collections.md` for handle ownership, key constraints, runtime ABI, and
 zero-sized-type behavior.
 
-## Phase 16 Closure Helpers
+## Phase 17 Closure Helpers
 
-Four synthetic generic helpers are injected after `NumError` at declaration
-indices `[10..13]`:
+Five synthetic generic helpers are injected after `NumError` at declaration
+indices `[10..14]`:
 
 | Index | Helper | Effects | Callback |
 |---:|---|---|---|
-| 10 | `option_map<T, U>(opt: Option(T), f: fn(T) -> U) -> Option(U)` | none | pure |
-| 11 | `vec_map<T, U>(a: allocator, v: Vec(T), f: fn(T) -> U) -> Vec(U)` | `!alloc` | pure |
-| 12 | `vec_filter<T>(a: allocator, v: Vec(T), pred: fn(T) -> bool) -> Vec(T)` | `!alloc` | pure |
-| 13 | `vec_fold<T, A>(v: Vec(T), init: A, f: fn(A, T) -> A) -> A` | none | pure |
+| 10 | `option_map<T, U>(opt: Option(T), f: fn(T) -> U) -> Option(U)` | callback effects | any effect set |
+| 11 | `vec_map<T, U>(a: allocator, v: Vec(T), f: fn(T) -> U) -> Vec(U)` | `!alloc` plus callback effects | any effect set |
+| 12 | `vec_filter<T>(a: allocator, v: Vec(T), pred: fn(T) -> bool) -> Vec(T)` | `!alloc` plus callback effects | any effect set |
+| 13 | `vec_fold<T, A>(v: Vec(T), init: A, f: fn(A, T) -> A) -> A` | callback effects | any effect set |
+| 14 | `vec_each<T>(v: Vec(T), f: fn(T) -> unit) -> unit` | callback effects | any effect set |
 
-The callback parameter's function type has an empty effect set. Passing a
-closure that calls `print`, allocates, or otherwise has effects is a type error.
-Effect-polymorphic callback helpers are deferred to Phase 17.
+The printed signatures stay ordinary source syntax. Internally, each callback
+parameter is effect-polymorphic: the typechecker accepts any callback effect set
+and charges the caller for the helper's declared effects union the callback's
+actual effects. User-defined functions do not get this marker in v0.
 
 `closure_free` is a builtin rather than a synthetic Squid helper because it
 operates on the erased closure environment. Its generic parameter is constrained

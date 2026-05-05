@@ -388,6 +388,10 @@ test "codegen: Phase 16 closures and stdlib helpers parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/lambda_phase16.sq", "42\n");
 }
 
+test "codegen: Phase 17 vec_each effect-polymorphic callback parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq", "1\n2\n3\n0\n");
+}
+
 test "codegen: scan benchmark parity" {
     try assertParity(testing.allocator, "bench/scan/scan.sq");
 }

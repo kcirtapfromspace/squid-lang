@@ -190,3 +190,7 @@ test "codegen-c: read_file missing parity" {
 test "codegen-c: Phase 16 closures and stdlib helpers parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/lambda_phase16.sq");
 }
+
+test "codegen-c: Phase 17 vec_each effect-polymorphic callback parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq");
+}

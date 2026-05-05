@@ -124,6 +124,38 @@ fn expectGatedEffectKinds(
     }
 }
 
+fn expectGatedMissingEffects(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    expected: []const squid.Effect,
+) !void {
+    var outcome = try checkSource(allocator, source);
+    defer outcome.deinit();
+    if (outcome.check_result.type_errors.len != 0) {
+        std.debug.print("expected typecheck to pass, got {d} type error(s):\n", .{outcome.check_result.type_errors.len});
+        for (outcome.check_result.type_errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.UnexpectedTypeErrors;
+    }
+    const errors = outcome.check_result.effect_errors;
+    if (errors.len != expected.len) {
+        std.debug.print(
+            "expected {d} missing effect error(s), got {d}:\n",
+            .{ expected.len, errors.len },
+        );
+        for (errors) |e| std.debug.print("  {s}\n", .{@tagName(e)});
+        return error.WrongEffectErrorCount;
+    }
+    for (errors, expected, 0..) |actual, want, i| {
+        switch (actual) {
+            .missing_effect => |payload| try testing.expectEqual(want, payload.effect),
+            else => {
+                std.debug.print("effect error {d}: expected missing_effect, got {s}\n", .{ i, @tagName(actual) });
+                return error.WrongEffectErrorKind;
+            },
+        }
+    }
+}
+
 fn formatTypeAlloc(allocator: std.mem.Allocator, ty: *const squid.Type, module: *const squid.Module) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
@@ -1614,18 +1646,86 @@ test "closures: closure call propagates callback effects" {
     , &.{.missing_effect});
 }
 
-test "closures: stdlib helpers reject impure callbacks" {
-    try expectKinds(testing.allocator,
+test "closures: stdlib helpers accept effect-polymorphic callbacks when caller declares effects" {
+    try expectClean(testing.allocator,
         \\fn loud(x: i64) !io -> i64 {
         \\    print("x")
         \\    return x
         \\}
-        \\fn main() -> i64 {
+        \\fn main() !io -> i64 {
         \\    let opt: Option(i64) = Option.some(1)
         \\    let mapped: Option(i64) = option_map(opt, |x: i64| loud(x))
         \\    return option_unwrap_or(mapped, 0)
         \\}
-    , &.{.type_mismatch});
+    );
+}
+
+test "closures: pure effect-polymorphic vec_map still propagates helper alloc" {
+    try expectGatedMissingEffects(testing.allocator,
+        \\fn run(a: allocator, v: Vec(i64)) -> i64 {
+        \\    let mapped = vec_map(a, v, |x: i64| x + 1)
+        \\    return vec_len(mapped)
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{.alloc});
+}
+
+test "closures: vec_each propagates callback io and alloc effects" {
+    try expectGatedMissingEffects(testing.allocator,
+        \\fn run(a: allocator, v: Vec(i64)) -> unit {
+        \\    vec_each(v, |x: i64| print(int_to_str(a, x)))
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{ .alloc, .io, .alloc });
+}
+
+test "closures: nested fs callback effects propagate through vec_map" {
+    try expectGatedMissingEffects(testing.allocator,
+        \\fn run(a: allocator, v: Vec(i64)) -> Vec(str) {
+        \\    return vec_map(a, v, |x: i64| match read_file(a, "x") {
+        \\        Result.ok(s) => s,
+        \\        Result.err(_) => "",
+        \\    })
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{ .alloc, .fs, .alloc });
+}
+
+test "closures: effect-polymorphic fn type diagnostics do not print marker syntax" {
+    var outcome = try checkSource(testing.allocator,
+        \\fn loud(x: i64) !io -> i64 {
+        \\    print("x")
+        \\    return x
+        \\}
+        \\fn main() !io -> i64 {
+        \\    let opt: Option(i64) = Option.some(1)
+        \\    let mapped: Option(str) = option_map(opt, |x: i64| loud(x))
+        \\    return 0
+        \\}
+    );
+    defer outcome.deinit();
+
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    const err = outcome.check_result.type_errors[0];
+    switch (err) {
+        .type_mismatch => |payload| {
+            const expected = try formatTypeAlloc(testing.allocator, payload.expected, &outcome.parse_result.module);
+            defer testing.allocator.free(expected);
+            const actual = try formatTypeAlloc(testing.allocator, payload.actual, &outcome.parse_result.module);
+            defer testing.allocator.free(actual);
+            try testing.expectEqualStrings("fn(i64) -> str", expected);
+            try testing.expectEqualStrings("fn(i64) -> i64 !io", actual);
+            try testing.expect(std.mem.indexOf(u8, expected, "!*") == null);
+            try testing.expect(std.mem.indexOf(u8, actual, "!*") == null);
+        },
+        else => return error.UnexpectedTypeError,
+    }
 }
 
 test "closures: closure_free accepts only fn-typed values" {

@@ -99,7 +99,7 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
         };
     }
 
-    const decls = try arena.alloc(ast.Decl, 14);
+    const decls = try arena.alloc(ast.Decl, 15);
     decls[0] = .{ .enum_ = .{
         .name = result_name,
         .name_span = synthetic_span,
@@ -142,6 +142,7 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
     decls[11] = .{ .fn_ = try vecMap(arena) };
     decls[12] = .{ .fn_ = try vecFilter(arena) };
     decls[13] = .{ .fn_ = try vecFold(arena) };
+    decls[14] = .{ .fn_ = try vecEach(arena) };
     return decls;
 }
 
@@ -270,7 +271,7 @@ fn optionMap(arena: Allocator) Allocator.Error!ast.FnDecl {
     const type_params = try typeParams(arena, &.{ "T", "U" });
     const params = try paramsList(arena, &.{
         .{ .name = "opt", .ty = try appliedType(arena, option_name, &.{"T"}) },
-        .{ .name = "f", .ty = try fnType(arena, &.{"T"}, "U", &.{}) },
+        .{ .name = "f", .ty = try effectPolymorphicFnType(arena, &.{"T"}, "U", &.{}) },
     });
     return syntheticFn(
         "option_map",
@@ -289,7 +290,7 @@ fn vecMap(arena: Allocator) Allocator.Error!ast.FnDecl {
     const params = try paramsList(arena, &.{
         .{ .name = "a", .ty = simpleType("allocator") },
         .{ .name = "v", .ty = try appliedType(arena, "Vec", &.{"T"}) },
-        .{ .name = "f", .ty = try fnType(arena, &.{"T"}, "U", &.{}) },
+        .{ .name = "f", .ty = try effectPolymorphicFnType(arena, &.{"T"}, "U", &.{}) },
     });
     return syntheticFnWithEffects(
         "vec_map",
@@ -316,7 +317,7 @@ fn vecFilter(arena: Allocator) Allocator.Error!ast.FnDecl {
     const params = try paramsList(arena, &.{
         .{ .name = "a", .ty = simpleType("allocator") },
         .{ .name = "v", .ty = try appliedType(arena, "Vec", &.{"T"}) },
-        .{ .name = "pred", .ty = try fnType(arena, &.{"T"}, "bool", &.{}) },
+        .{ .name = "pred", .ty = try effectPolymorphicFnType(arena, &.{"T"}, "bool", &.{}) },
     });
     return syntheticFnWithEffects(
         "vec_filter",
@@ -333,7 +334,7 @@ fn vecFold(arena: Allocator) Allocator.Error!ast.FnDecl {
     const params = try paramsList(arena, &.{
         .{ .name = "v", .ty = try appliedType(arena, "Vec", &.{"T"}) },
         .{ .name = "init", .ty = simpleType("A") },
-        .{ .name = "f", .ty = try fnType(arena, &.{ "A", "T" }, "A", &.{}) },
+        .{ .name = "f", .ty = try effectPolymorphicFnType(arena, &.{ "A", "T" }, "A", &.{}) },
     });
     return syntheticFn(
         "vec_fold",
@@ -341,6 +342,21 @@ fn vecFold(arena: Allocator) Allocator.Error!ast.FnDecl {
         params,
         simpleType("A"),
         try vecFoldBody(arena),
+    );
+}
+
+fn vecEach(arena: Allocator) Allocator.Error!ast.FnDecl {
+    const type_params = try typeParams(arena, &.{"T"});
+    const params = try paramsList(arena, &.{
+        .{ .name = "v", .ty = try appliedType(arena, "Vec", &.{"T"}) },
+        .{ .name = "f", .ty = try effectPolymorphicFnType(arena, &.{"T"}, "unit", &.{}) },
+    });
+    return syntheticFn(
+        "vec_each",
+        type_params,
+        params,
+        simpleType("unit"),
+        try vecEachBody(arena),
     );
 }
 
@@ -432,12 +448,27 @@ fn appliedType(arena: Allocator, name: []const u8, arg_names: []const []const u8
 }
 
 fn fnType(arena: Allocator, param_names: []const []const u8, return_name: []const u8, effect_names: []const []const u8) Allocator.Error!ast.TypeExpr {
+    return fnTypeWithEffectPolymorphism(arena, param_names, return_name, effect_names, false);
+}
+
+fn effectPolymorphicFnType(arena: Allocator, param_names: []const []const u8, return_name: []const u8, effect_names: []const []const u8) Allocator.Error!ast.TypeExpr {
+    return fnTypeWithEffectPolymorphism(arena, param_names, return_name, effect_names, true);
+}
+
+fn fnTypeWithEffectPolymorphism(
+    arena: Allocator,
+    param_names: []const []const u8,
+    return_name: []const u8,
+    effect_names: []const []const u8,
+    effect_polymorphic: bool,
+) Allocator.Error!ast.TypeExpr {
     const ret = try arena.create(ast.TypeExpr);
     ret.* = simpleType(return_name);
     return .{ .fn_ = .{
         .params = try typeList(arena, param_names),
         .return_type = ret,
         .effects = try effectsList(arena, effect_names),
+        .effect_polymorphic = effect_polymorphic,
         .span = synthetic_span,
     } };
 }
@@ -535,6 +566,31 @@ fn vecFoldBody(arena: Allocator) Allocator.Error!ast.Block {
     } };
     stmts[3] = .{ .return_ = .{
         .value = try identExpr(arena, "acc"),
+        .span = synthetic_span,
+    } };
+    return .{ .stmts = stmts, .span = synthetic_span };
+}
+
+fn vecEachBody(arena: Allocator) Allocator.Error!ast.Block {
+    const stmts = try arena.alloc(ast.Stmt, 2);
+    stmts[0] = .{ .let_ = .{
+        .name = "i",
+        .name_span = synthetic_span,
+        .type_ann = null,
+        .value = try intExpr(arena, 0),
+        .span = synthetic_span,
+    } };
+    const some_block = ast.ArmBody{ .block = .{
+        .stmts = try stmtList(arena, &.{.{ .expr = .{
+            .expr = try callExpr(arena, "f", &.{try identExpr(arena, "x")}),
+            .span = synthetic_span,
+        } }}),
+        .value = try intExpr(arena, 0),
+        .span = synthetic_span,
+    } };
+    stmts[1] = .{ .while_ = .{
+        .cond = try binaryExpr(arena, .lt, try identExpr(arena, "i"), try callExpr(arena, "vec_len", &.{try identExpr(arena, "v")})),
+        .body = try vecLoopBody(arena, some_block),
         .span = synthetic_span,
     } };
     return .{ .stmts = stmts, .span = synthetic_span };

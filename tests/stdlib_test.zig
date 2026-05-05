@@ -153,18 +153,19 @@ test "parser injects stdlib Result FsError and Option at locked indices" {
     try testing.expectEqualStrings("underflow", num_decl.variants[2].name);
 }
 
-test "parser injects Phase 16 closure helpers at locked indices" {
+test "parser injects Phase 17 effect-polymorphic closure helpers at locked indices" {
     var parsed = try parseAndCheck(testing.allocator,
         \\fn main() -> i64 { return 0 }
     );
     defer parsed.deinit();
-    try testing.expect(parsed.parse_result.module.decls.len >= 14);
+    try testing.expect(parsed.parse_result.module.decls.len >= 15);
 
     inline for (.{
         .{ 10, "option_map" },
         .{ 11, "vec_map" },
         .{ 12, "vec_filter" },
         .{ 13, "vec_fold" },
+        .{ 14, "vec_each" },
     }) |expected| {
         const decl = switch (parsed.parse_result.module.decls[expected[0]]) {
             .fn_ => |fn_decl| fn_decl,
@@ -181,6 +182,22 @@ test "parser injects Phase 16 closure helpers at locked indices" {
     };
     try testing.expectEqual(@as(usize, 1), callback_ty.params.len);
     try testing.expectEqual(@as(usize, 0), callback_ty.effects.len);
+    try testing.expect(callback_ty.effect_polymorphic);
+
+    inline for (.{
+        .{ 11, 2 },
+        .{ 12, 2 },
+        .{ 13, 2 },
+        .{ 14, 1 },
+    }) |expected| {
+        const decl = parsed.parse_result.module.decls[expected[0]].fn_;
+        const fn_ty = switch (decl.params[expected[1]].type_ann) {
+            .fn_ => |ty| ty,
+            else => return error.UnexpectedBuiltinShape,
+        };
+        try testing.expectEqual(@as(usize, 0), fn_ty.effects.len);
+        try testing.expect(fn_ty.effect_polymorphic);
+    }
 }
 
 test "stdlib option_unwrap_or signature typechecks" {

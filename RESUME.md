@@ -33,6 +33,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 14 | fs/process builtins: `write_file(a, path, contents) -> Result(unit, FsError) !fs !alloc` + `spawn_process(a, argv: Vec(str)) -> i64 !proc !alloc` + new `!proc` effect (8th, alphabetically inserted after `panic`) + 2 new RuntimeErrorKind variants (`spawn_process_empty_argv`, `spawn_process_failed`) + interior-NUL argv rejection + write-error checking on `fwrite`/`ferror`/`fclose` + `posix_spawnp` PATH search with EINTR-loop `waitpid` + inherited stdio (no capture) + `bench/fileroundtrip` write+read+hash benchmark | done | Phase 14 commit |
 | 15 | Squid→C source emit (terminal phase): new `squidc emit-c <input.sq>` subcommand + `src/codegen_c.zig` always-built C emitter + `runtime/squid_runtime.h` extracted from runtime + named per-instantiation enum typedefs `sqt_<key>` + `__builtin_*_overflow` for checked arithmetic + trap-before-op for div/rem/shift + `memcpy` enum pack/unpack (strict-aliasing-safe) + defer/ensures/return ordering with `binding_mark` semantics + 8 C-emit parity fixtures (including `defer_shadow_emit_c` and `defer_eval_time_emit_c`) + clang discovery in `build.zig` + `CGN_C_EMIT_FAILED` diagnostic | done | Phase 15 commit |
 | 16 | Closures + first-class fn types (post-self-hosting): lambda exprs `\|params\| body` + fn-type syntax `fn(T) -> R !effects` + `Type.fn_` + `BuiltinTypeRef.fn_` + closure ABI `{fn_ptr, env_ptr}` 16 bytes + erased-`void* env_raw` C thunks + transitive allocator capture for nested capturing lambdas + 4 new stdlib helpers (`option_map`, `vec_map`, `vec_filter`, `vec_fold`) + `closure_free<F: fn_typed>` + `bench/lambda_pipeline` + `TYP_LAMBDA_NEEDS_ALLOCATOR` diagnostic | done | Phase 16 commit |
+| 17 | Effect polymorphism (Open Question #2): implicit row-polymorphism for stdlib helper callbacks via internal `effect_polymorphic` flag on `Type.FnType` (parser-unsettable; `formatType` drops it; `equal` ignores it) + helper-call effect set = helper's declared ∪ callback's actual + 4 Phase 16 helpers' callbacks now accept any effect set + new `vec_each<T>(v, f: fn(T) -> unit)` at synth-decl [14] | done | Phase 17 commit |
 
 ## Workflow
 
@@ -69,6 +70,56 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 18 kickoff (post-effect-polymorphism)
+
+Phase 17 effect polymorphism is now closed. Phase 17 landed via a clean 2-sub-round Round 1 design cycle (2C+2I+2N → lock-as-is at sub-round 2), Codex-led Round 2 implementation (~13 files; AST flag + Type.FnType extension + checkGenericCallExpr extension + 4 helpers' callback param markings + new vec_each at [14] + sidecar union semantics), and Round 3 review from Codex with 0 catches (`lock-as-is`). Final test counts: **632/633 default** (+5 from baseline 627), **703/705 LLVM** (+6 from baseline 697).
+
+Phase 17 user-visible surface:
+
+- Stdlib helpers `option_map`, `vec_map`, `vec_filter`, `vec_fold`, `vec_each` accept callbacks with ANY effect set (not just pure). The helper-call's effect set is the union of helper's declared effects + callback's actual effects.
+- New `vec_each<T>(v: Vec(T), f: fn(T) -> unit) -> unit` at synth-decl [14]. Effects = JUST callback's effects (helper declares none).
+- Internal `effect_polymorphic` flag on FnTypeExpr / Type.FnType: parser-unsettable, format-stripped, equality-ignored. Marks stdlib helper callback param slots as accepting any effect set.
+- `closure_call_effects` map (Phase 16 infrastructure) now stores the unioned set at generic-helper call sites. Effect-check sidecar consumption unchanged.
+- User-defined fns CANNOT be effect-polymorphic in v0 (no `!*` source syntax). Phase 18+ scope.
+- 0 new diagnostic codes. Per-phase counts stay 4/19/37/3/7/3 = **73**.
+- Closes Open Question #2 in `SQUID.md`.
+
+Phase 17 deferrals → Phase 18+:
+- **User-fn effect polymorphism** with explicit `!*` or `!E` syntax. Defer until concrete demand.
+- **Multi-callback helpers** (e.g., `vec_filter_map<T, U>(v, pred, f)` with two effect-poly callbacks). Implementation supports it; no helper exists yet.
+- **Effect subtraction** at boundaries (e.g., effect-handler-style "this fn handles `!io` and exposes `!*` minus `!io`"). Far future.
+
+### Phase 18 — recommended scope: UTF-8 codepoint iteration
+
+Phase 12's string ops are byte-level only. The self-hosted Squid lexer needs to handle non-ASCII string literals correctly when parsing user code. Phase 18 ships codepoint-aware ops:
+
+1. `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` — returns the codepoint starting at byte_idx, or `Option.none` if byte_idx isn't a codepoint boundary.
+2. `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` — returns the byte count of the codepoint starting at byte_idx (1, 2, 3, or 4 for valid UTF-8; 0 for invalid).
+3. `str_is_valid_utf8(s: str) -> bool` — validates UTF-8.
+4. `str_codepoint_count(s: str) -> i64` — counts codepoints (O(n)).
+
+NO new types (codepoint is `i64`). NO grapheme cluster support (defer to libicu-bound future). NO codepoint case mapping (`str_to_upper` etc., defer).
+
+Lean: 4 new builtins. +0 diagnostic codes. New `bench/utf8_count` fixture.
+
+### Phase 19 — recommended scope: traits / interfaces
+
+Closures (Phase 16) + effect polymorphism (Phase 17) unblock traits. A trait is essentially a vtable of fn types; trait methods dispatch through the vtable. Adding traits requires: trait declaration syntax, trait impl syntax (or impl-everywhere-by-shape), method-dispatch lookup, vtable codegen. Larger phase; multi-week.
+
+### Phase 20+ candidates
+
+- Unsigned ints (`u64`) + logical right shift (`>>>`).
+- Floats (`f64` + arithmetic + parse/print).
+- FFI to C (Open Question #5).
+- Concurrency (Open Question #3).
+- Closures-as-references / borrow checker (Open Question #4).
+
+### Closed: Phase 17 design — reference
+
+(See `docs/duck-log.md` lines 15428-15625 for the full Round 1 design + Round 2 + Round 3 with Codex `lock-as-is` verdict. Convergence pattern: 2C+2I+2N → lock-as-is at sub-round 2. Phase 16-tier complexity, but smaller scope.)
+
+### Closed: Phase 16 design — reference (kickoff narrative for posterity)
 
 ## Phase 17 kickoff (post-self-hosting, post-closures)
 
@@ -726,10 +777,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 16 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12 close, Phase 13 close, Phase 14 close, Phase 15 close, and Phase 16 close commits.
-- Working tree clean (after Phase 16 close commit).
-- `zig build` and `zig build test` are green (**627/628 passed, 1 skipped** in default build). With `-Dwith-llvm=true`: **697/699 passed, 2 skipped**.
+After Phase 17 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, and Phase 17 close commits.
+- Working tree clean.
+- `zig build` and `zig build test` are green (**632/633 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **703/705 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -824,7 +875,10 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc run` on `let print = 1; print("x")` errors with `TYP_UNDEFINED_FUNCTION` (Phase 16 Round 3 fix-up: local non-fn shadows callable).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/lambda_pipeline/lambda_pipeline.{sq,c,rs,zig}` all print byte-equal `52` (Phase 16 bench oracle: vec_filter → vec_map → vec_fold).
 
-If any of those aren't true, fix that before starting Phase 17 (effect polymorphism).
+- `./zig-out/bin/squidc run` on `vec_each(v, |x: i64| print(int_to_str(a, x)))` prints each element (Phase 17: effect-polymorphic callback propagates `!io !alloc`).
+- `./zig-out/bin/squidc check` on a `!alloc`-only fn calling `vec_map(a, v, |x: i64| print(...))` emits `EFF_MISSING_EFFECT` for `io` (Phase 17: caller missing the propagated effect).
+
+If any of those aren't true, fix that before starting Phase 18 (UTF-8 codepoints).
 
 ## Phase 2 errata (for posterity)
 

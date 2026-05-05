@@ -32,6 +32,7 @@ pub const FnTypeRef = struct {
     params: []const BuiltinTypeRef,
     return_type: *const BuiltinTypeRef,
     effects: effect_check.EffectSet,
+    effect_polymorphic: bool = false,
 };
 
 pub const TypeParamConstraint = enum {

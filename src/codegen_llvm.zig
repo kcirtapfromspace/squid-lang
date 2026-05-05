@@ -974,7 +974,9 @@ const Codegen = struct {
         for (node.args, 0..) |arg, i| args[i] = try self.lowerExpr(arg);
 
         if (self.check_result.closure_call_effects.get(expr) != null) {
-            return try self.emitClosureCall(node.callee.name, args);
+            if (self.lookup(node.callee.name) != null) {
+                return try self.emitClosureCall(node.callee.name, args);
+            }
         }
 
         if (self.check_result.fn_call_instantiations.get(expr)) |instantiation| {
