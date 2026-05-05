@@ -1212,6 +1212,29 @@ fn writeTypeError(
                 x.lambda_span.span.end,
             },
         ),
+        .trait_constraint_not_satisfied => |x| {
+            try w.writeAll("type error: trait_constraint_not_satisfied: `");
+            try squid.formatType(x.type_arg, module, w);
+            try w.print("` does not implement `{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                x.trait_name,
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.span.span.start,
+                x.span.span.end,
+            });
+        },
+        .trait_method_ambiguous => |x| try w.print(
+            "type error: trait_method_ambiguous: `{s}` in fn `{s}` at {d}..{d}\n  call: {d}..{d}\n",
+            .{
+                x.method_name,
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.call_span.span.start,
+                x.call_span.span.end,
+            },
+        ),
     }
 }
 
@@ -1254,6 +1277,8 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .lambda_needs_allocator => |x| x.lambda_span.file,
         .hashmap_unsupported_key => |x| x.span.file,
         .eq_unsupported_collection => |x| x.span.file,
+        .trait_constraint_not_satisfied => |x| x.span.file,
+        .trait_method_ambiguous => |x| x.call_span.file,
     };
 }
 
@@ -1319,6 +1344,8 @@ fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {
             .import => |import_decl| try printImportDecl(w, import_decl, 2),
             .fn_ => |fn_decl| try printFnDecl(w, fn_decl, 2),
             .enum_ => |enum_decl| try printEnumDecl(w, enum_decl, 2),
+            .trait_ => |trait_decl| try printTraitDecl(w, trait_decl, 2),
+            .impl => |impl_decl| try printImplDecl(w, impl_decl, 2),
         }
     }
     try w.writeByte(')');
@@ -1385,6 +1412,37 @@ fn printEnumDecl(w: *Io.Writer, decl: squid.EnumDecl, indent: usize) anyerror!vo
         }
         try w.writeByte(')');
         try w.writeByte('\n');
+    }
+    try writeIndent(w, indent);
+    try w.writeByte(')');
+    try w.writeByte('\n');
+}
+
+fn printTraitDecl(w: *Io.Writer, decl: squid.TraitDecl, indent: usize) anyerror!void {
+    try writeIndent(w, indent);
+    try w.print("(trait {s}", .{decl.name});
+    for (decl.methods) |method| {
+        try w.writeByte('\n');
+        try writeIndent(w, indent + 2);
+        try w.print("(method {s} ", .{method.name});
+        try printParams(w, method.params);
+        try w.writeAll(" (return-type ");
+        try printTypeExpr(w, method.return_type);
+        try w.writeAll(") ");
+        try printEffects(w, method.effects);
+        try w.writeByte(')');
+    }
+    try w.writeByte(')');
+    try w.writeByte('\n');
+}
+
+fn printImplDecl(w: *Io.Writer, decl: squid.ImplDecl, indent: usize) anyerror!void {
+    try writeIndent(w, indent);
+    try w.print("(impl {s} ", .{decl.trait_name});
+    try printTypeExpr(w, decl.type_expr);
+    for (decl.methods) |method| {
+        try w.writeByte('\n');
+        try printFnDecl(w, method, indent + 2);
     }
     try writeIndent(w, indent);
     try w.writeByte(')');
@@ -1527,6 +1585,14 @@ fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
         },
         .call => |node| {
             try w.print("(call {s}", .{node.callee.name});
+            for (node.args) |arg| {
+                try w.writeByte(' ');
+                try printExpr(w, arg);
+            }
+            try w.writeByte(')');
+        },
+        .qualified_call => |node| {
+            try w.print("(qualified-call {s}::{s}", .{ node.trait_name.name, node.method_name.name });
             for (node.args) |arg| {
                 try w.writeByte(' ');
                 try printExpr(w, arg);

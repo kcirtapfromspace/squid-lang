@@ -119,6 +119,13 @@ test "import decl: basic" {
     );
 }
 
+test "traits: declarations and UFCS format canonically" {
+    try expectFormat(
+        "trait Hashable{fn hash<T:Hash+Eq>(self:Self)->i64}\nimpl Hashable for i64{fn hash(self:Self)->i64{return Hashable::hash(self)}}\n",
+        "trait Hashable {\n    fn hash<T: Hash + Eq>(self: Self) -> i64\n}\n\nimpl Hashable for i64 {\n    fn hash(self: Self) -> i64 {\n        return Hashable::hash(self)\n    }\n}\n",
+    );
+}
+
 test "import decl: multiple imports stay at top" {
     try expectFormat(
         "import \"./a\"\nimport \"../b.sq\"\n",

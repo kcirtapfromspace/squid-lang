@@ -24,6 +24,9 @@ pub const LexResult = struct {
 const keywords = std.StaticStringMap(TokenKind).initComptime(.{
     .{ "fn", .kw_fn },
     .{ "enum", .kw_enum },
+    .{ "trait", .kw_trait },
+    .{ "impl", .kw_impl },
+    .{ "for", .kw_for },
     .{ "import", .kw_import },
     .{ "let", .kw_let },
     .{ "return", .kw_return },
@@ -129,6 +132,11 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         }
         if (c == '>' and i + 1 < source.len and source[i + 1] == '>') {
             try tokens.append(allocator, .{ .kind = .rshift, .span = span(i, i + 2) });
+            i += 2;
+            continue;
+        }
+        if (c == ':' and i + 1 < source.len and source[i + 1] == ':') {
+            try tokens.append(allocator, .{ .kind = .colon_colon, .span = span(i, i + 2) });
             i += 2;
             continue;
         }

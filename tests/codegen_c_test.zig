@@ -195,6 +195,14 @@ test "codegen-c: Phase 17 vec_each effect-polymorphic callback parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq");
 }
 
+test "codegen-c: trait generic dispatch parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/traits_emit_c.sq");
+}
+
+test "codegen-c: trait str hash parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/traits_str_hash_emit_c.sq");
+}
+
 test "codegen-c: UTF-8 str_codepoint_at parity" {
     try assertParity(testing.allocator, "tests/cases/codegen_c/utf8_codepoint_at_emit_c.sq");
 }

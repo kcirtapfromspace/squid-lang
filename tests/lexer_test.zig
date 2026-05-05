@@ -16,14 +16,14 @@ test "empty source emits only eof and frees cleanly via deinit" {
 }
 
 test "single keywords and idents" {
-    const src = "fn let return if else while import true false foo _bar baz123";
+    const src = "fn let return if else while import trait impl for true false Self foo _bar baz123";
     var r = try lex(src);
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .kw_fn,     .kw_let,  .kw_return, .kw_if, .kw_else, .kw_while,
-        .kw_import, .kw_true, .kw_false,  .ident, .ident,   .ident,
-        .eof,
+        .kw_fn,     .kw_let,   .kw_return, .kw_if,  .kw_else, .kw_while,
+        .kw_import, .kw_trait, .kw_impl,   .kw_for, .kw_true, .kw_false,
+        .ident,     .ident,    .ident,     .ident,  .eof,
     };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
@@ -69,16 +69,28 @@ test "defer is a reserved keyword" {
 }
 
 test "punctuation and operators" {
-    const src = "(){}, : . -> ! = == != < <= << > >= >> + - * / % & | ^ ~";
+    const src = "(){}, : :: . -> ! = == != < <= << > >= >> + - * / % & | ^ ~";
     var r = try lex(src);
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .lparen, .rparen, .lbrace, .rbrace, .comma, .colon, .dot,     .arrow,
-        .bang,   .eq,     .eqeq,   .bangeq, .lt,    .lteq,  .lshift,  .gt,
-        .gteq,   .rshift, .plus,   .minus,  .star,  .slash, .percent, .amp,
-        .pipe,   .caret,  .tilde,  .eof,
+        .lparen, .rparen, .lbrace, .rbrace, .comma,  .colon, .colon_colon, .dot,
+        .arrow,  .bang,   .eq,     .eqeq,   .bangeq, .lt,    .lteq,        .lshift,
+        .gt,     .gteq,   .rshift, .plus,   .minus,  .star,  .slash,       .percent,
+        .amp,    .pipe,   .caret,  .tilde,  .eof,
     };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
+test "colon_colon tokenizes greedily before colon" {
+    const src = ":: : :::";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+
+    const expected = [_]squid.TokenKind{ .colon_colon, .colon, .colon_colon, .colon, .eof };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
         try testing.expectEqual(kind, r.tokens[idx].kind);

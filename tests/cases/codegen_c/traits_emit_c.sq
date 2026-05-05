@@ -1,0 +1,10 @@
+fn score<T: Hash + Eq>(x: T, y: T) -> i64 {
+    if eq(x, y) {
+        return hash(x)
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    return score(42, 42)
+}

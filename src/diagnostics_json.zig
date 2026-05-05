@@ -247,6 +247,19 @@ fn writeTypeErrorJson(
             if (x.site_span) |site_span| try fields.span("site_span", site_span);
             try endFieldsClose(&fields);
         },
+        .trait_constraint_not_satisfied => |x| {
+            var fields = try beginFields(w);
+            try fields.type_("type_arg", module, x.type_arg);
+            try fields.string("trait_name", x.trait_name);
+            try fields.span("trait_name_span", x.trait_name_span);
+            try endFieldsClose(&fields);
+        },
+        .trait_method_ambiguous => |x| {
+            var fields = try beginFields(w);
+            try fields.string("method_name", x.method_name);
+            try fields.span("method_name_span", x.method_name_span);
+            try endFieldsClose(&fields);
+        },
         .neg_requires_i64 => |x| {
             var fields = try beginFields(w);
             try fields.type_("actual", module, x.actual);

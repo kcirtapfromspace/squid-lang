@@ -200,6 +200,49 @@ test "parser injects Phase 17 effect-polymorphic closure helpers at locked indic
     }
 }
 
+test "parser injects Phase 19 traits and impls at locked indices" {
+    var parsed = try parseAndCheck(testing.allocator,
+        \\fn main() -> i64 { return 0 }
+    );
+    defer parsed.deinit();
+    try testing.expect(parsed.parse_result.module.decls.len >= 21);
+
+    const hash_trait = switch (parsed.parse_result.module.decls[15]) {
+        .trait_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    const eq_trait = switch (parsed.parse_result.module.decls[16]) {
+        .trait_ => |decl| decl,
+        else => return error.UnexpectedDecl,
+    };
+    try testing.expect(hash_trait.synthetic);
+    try testing.expect(eq_trait.synthetic);
+    try testing.expectEqualStrings("Hash", hash_trait.name);
+    try testing.expectEqualStrings("Eq", eq_trait.name);
+    try testing.expectEqualStrings("hash", hash_trait.methods[0].name);
+    try testing.expectEqualStrings("eq", eq_trait.methods[0].name);
+
+    inline for (.{
+        .{ 17, "Hash", "i64", "hash" },
+        .{ 18, "Eq", "i64", "eq" },
+        .{ 19, "Hash", "str", "hash" },
+        .{ 20, "Eq", "str", "eq" },
+    }) |expected| {
+        const impl_decl = switch (parsed.parse_result.module.decls[expected[0]]) {
+            .impl => |decl| decl,
+            else => return error.UnexpectedDecl,
+        };
+        try testing.expect(impl_decl.synthetic);
+        try testing.expectEqualStrings(expected[1], impl_decl.trait_name);
+        const impl_ty = switch (impl_decl.type_expr) {
+            .ident => |ident| ident,
+            else => return error.UnexpectedDecl,
+        };
+        try testing.expectEqualStrings(expected[2], impl_ty.name);
+        try testing.expectEqualStrings(expected[3], impl_decl.methods[0].name);
+    }
+}
+
 test "stdlib option_unwrap_or signature typechecks" {
     try expectOk(
         \\fn main() -> i64 {

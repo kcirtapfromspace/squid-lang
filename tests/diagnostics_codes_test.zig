@@ -113,6 +113,8 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_HASHMAP_UNSUPPORTED_KEY", diagnostics_json.codeForTypeErrorKind(.hashmap_unsupported_key));
     try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_COLLECTION", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_collection));
     try testing.expectEqualStrings("TYP_LAMBDA_NEEDS_ALLOCATOR", diagnostics_json.codeForTypeErrorKind(.lambda_needs_allocator));
+    try testing.expectEqualStrings("TYP_TRAIT_CONSTRAINT_NOT_SATISFIED", diagnostics_json.codeForTypeErrorKind(.trait_constraint_not_satisfied));
+    try testing.expectEqualStrings("TYP_TRAIT_METHOD_AMBIGUOUS", diagnostics_json.codeForTypeErrorKind(.trait_method_ambiguous));
 }
 
 test "effect code strings are stable" {
@@ -151,11 +153,11 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 19), parse_tag_count);
-    try testing.expectEqual(@as(usize, 37), type_tag_count);
+    try testing.expectEqual(@as(usize, 39), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 7), codegen_tag_count);
     try testing.expectEqual(@as(usize, 3), import_tag_count);
-    try testing.expectEqual(@as(usize, 73), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 75), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

@@ -21,6 +21,7 @@ pub const TypeKind = enum {
     builtin_hashmap,
     fn_,
     type_param,
+    self_marker,
     err_,
 };
 
@@ -28,6 +29,8 @@ pub const TypeParamOwner = enum {
     fn_,
     enum_,
     builtin_,
+    trait_,
+    impl_,
 };
 
 pub const Type = union(TypeKind) {
@@ -53,6 +56,7 @@ pub const Type = union(TypeKind) {
         decl_index: u32,
         param_index: u32,
     },
+    self_marker,
     err_,
 };
 
@@ -86,6 +90,20 @@ pub const BuiltinCallInstantiation = struct {
     builtin_index: u32,
     type_args: []const *const Type,
     caller_owner: DeferredHashMapKeyOwner,
+};
+
+pub const ImplMethodKey = struct {
+    impl_decl_index: u32,
+    method_name: []const u8,
+    type_args: []const *const Type,
+};
+
+pub const ImplCallInstantiation = struct {
+    key: ?ImplMethodKey,
+    trait_decl_index: u32,
+    method_name: []const u8,
+    receiver_type: *const Type,
+    type_args: []const *const Type,
 };
 
 pub const DeferredHashMapKeyOwner = union(enum) {
@@ -151,6 +169,8 @@ pub const TypeErrorKind = enum {
     lambda_needs_allocator,
     hashmap_unsupported_key,
     eq_unsupported_collection,
+    trait_constraint_not_satisfied,
+    trait_method_ambiguous,
 };
 
 pub const TypeError = union(TypeErrorKind) {
@@ -351,6 +371,19 @@ pub const TypeError = union(TypeErrorKind) {
         span: FileSpan,
         fn_name_span: FileSpan,
     },
+    trait_constraint_not_satisfied: struct {
+        type_arg: *const Type,
+        trait_name: []const u8,
+        trait_name_span: FileSpan,
+        span: FileSpan,
+        fn_name_span: FileSpan,
+    },
+    trait_method_ambiguous: struct {
+        method_name: []const u8,
+        method_name_span: FileSpan,
+        call_span: FileSpan,
+        fn_name_span: FileSpan,
+    },
 };
 
 pub const StaticCheckResult = struct {
@@ -367,6 +400,7 @@ pub const StaticCheckResult = struct {
     closure_call_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
     builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
+    impl_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, ImplCallInstantiation),
     deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
     enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
 
@@ -391,6 +425,7 @@ pub const StaticCheckResult = struct {
 const DeclKind = enum {
     fn_,
     enum_,
+    trait_,
 };
 
 const DeclLookup = struct {
@@ -415,6 +450,35 @@ const EnumVariantInfo = struct {
 const EnumInfo = struct {
     decl: *const ast.EnumDecl,
     variants: []const EnumVariantInfo,
+};
+
+const TraitMethodInfo = struct {
+    sig: *const ast.TraitMethodSig,
+    param_types: []const *const Type,
+    return_type: *const Type,
+    effects: effect_check.EffectSet,
+};
+
+const TraitInfo = struct {
+    decl: *const ast.TraitDecl,
+    decl_index: u32,
+    methods: []const TraitMethodInfo,
+};
+
+const ImplMethodInfo = struct {
+    decl: *const ast.FnDecl,
+    trait_method_index: u32,
+    param_types: []const *const Type,
+    return_type: *const Type,
+    effects: effect_check.EffectSet,
+};
+
+const ImplInfo = struct {
+    decl: *const ast.ImplDecl,
+    decl_index: u32,
+    trait_decl_index: u32,
+    impl_type: *const Type,
+    methods: []const ImplMethodInfo,
 };
 
 const LocalBinding = struct {
@@ -473,6 +537,8 @@ const TypeParamScope = struct {
     owner: TypeParamOwner,
     decl_index: u32,
     map: *const std.StringHashMap(u32),
+    self_type: ?*const Type = null,
+    self_allowed: bool = false,
 };
 
 const LambdaFrame = struct {
@@ -488,8 +554,12 @@ const Checker = struct {
     namespace: std.StringHashMap(DeclLookup),
     fn_sigs: []?FnSig,
     enum_infos: []?EnumInfo,
+    trait_infos: []?TraitInfo,
+    impl_infos: []?ImplInfo,
     fn_sig_resolved: []bool,
     enum_resolved: []bool,
+    trait_resolved: []bool,
+    impl_resolved: []bool,
     file_errors: std.ArrayList(TypeError),
     signature_buffers: []std.ArrayList(TypeError),
     body_buffers: []std.ArrayList(TypeError),
@@ -502,6 +572,7 @@ const Checker = struct {
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
     fn_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, FnCallInstantiation),
     builtin_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, BuiltinCallInstantiation),
+    impl_call_instantiations: std.AutoArrayHashMapUnmanaged(*const ast.Expr, ImplCallInstantiation),
     deferred_hashmap_key_checks: std.ArrayListUnmanaged(DeferredHashMapKeyCheck),
     enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
     lambda_construction: std.AutoArrayHashMapUnmanaged(*const ast.Expr, LambdaConstructionInfo),
@@ -519,8 +590,12 @@ const Checker = struct {
             .namespace = std.StringHashMap(DeclLookup).init(alloc),
             .fn_sigs = try alloc.alloc(?FnSig, module.decls.len),
             .enum_infos = try alloc.alloc(?EnumInfo, module.decls.len),
+            .trait_infos = try alloc.alloc(?TraitInfo, module.decls.len),
+            .impl_infos = try alloc.alloc(?ImplInfo, module.decls.len),
             .fn_sig_resolved = try alloc.alloc(bool, module.decls.len),
             .enum_resolved = try alloc.alloc(bool, module.decls.len),
+            .trait_resolved = try alloc.alloc(bool, module.decls.len),
+            .impl_resolved = try alloc.alloc(bool, module.decls.len),
             .file_errors = .empty,
             .signature_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .body_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
@@ -536,6 +611,7 @@ const Checker = struct {
             .closure_call_effects = .empty,
             .fn_call_instantiations = .empty,
             .builtin_call_instantiations = .empty,
+            .impl_call_instantiations = .empty,
             .deferred_hashmap_key_checks = .empty,
             .enum_instantiation_sites = .empty,
             .lambda_frames = .empty,
@@ -543,8 +619,12 @@ const Checker = struct {
 
         for (checker.fn_sigs) |*slot| slot.* = null;
         for (checker.enum_infos) |*slot| slot.* = null;
+        for (checker.trait_infos) |*slot| slot.* = null;
+        for (checker.impl_infos) |*slot| slot.* = null;
         @memset(checker.fn_sig_resolved, false);
         @memset(checker.enum_resolved, false);
+        @memset(checker.trait_resolved, false);
+        @memset(checker.impl_resolved, false);
         for (checker.signature_buffers) |*buf| buf.* = .empty;
         for (checker.body_buffers) |*buf| buf.* = .empty;
 
@@ -574,6 +654,8 @@ const Checker = struct {
             const name, const name_span, const kind = switch (decl.*) {
                 .fn_ => |*fn_decl| .{ fn_decl.name, fn_decl.name_span, DeclKind.fn_ },
                 .enum_ => |*enum_decl| .{ enum_decl.name, enum_decl.name_span, DeclKind.enum_ },
+                .trait_ => |*trait_decl| .{ trait_decl.name, trait_decl.name_span, DeclKind.trait_ },
+                .impl => continue,
                 .import => continue,
             };
 
@@ -625,6 +707,10 @@ const Checker = struct {
         for (self.module.decls, 0..) |_, decl_index| {
             try self.ensureEnumInfo(decl_index);
             try self.ensureFnSig(decl_index);
+            try self.ensureTraitInfo(decl_index);
+        }
+        for (self.module.decls, 0..) |_, decl_index| {
+            try self.ensureImplInfo(decl_index);
         }
     }
 
@@ -745,6 +831,299 @@ const Checker = struct {
         };
     }
 
+    fn ensureTraitInfo(self: *Checker, decl_index: usize) Allocator.Error!void {
+        if (decl_index >= self.module.decls.len or self.trait_resolved[decl_index]) return;
+
+        const decl = switch (self.module.decls[decl_index]) {
+            .trait_ => |*trait_decl| trait_decl,
+            else => return,
+        };
+
+        self.trait_resolved[decl_index] = true;
+
+        var seen_methods = std.StringHashMap(Span).init(self.alloc);
+        var methods: std.ArrayList(TraitMethodInfo) = .empty;
+        for (decl.methods) |*method| {
+            if (seen_methods.get(method.name)) |first_name_span| {
+                try self.pushSigError(decl_index, .{
+                    .decl_redeclared = .{
+                        .first_name_span = self.fileSpanForDecl(decl_index, first_name_span),
+                        .second_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                    },
+                });
+            } else {
+                try seen_methods.put(method.name, method.name_span);
+            }
+
+            const type_param_map = try self.alloc.create(std.StringHashMap(u32));
+            type_param_map.* = std.StringHashMap(u32).init(self.alloc);
+            for (method.type_params, 0..) |type_param, i| {
+                if (!type_param_map.contains(type_param.name)) {
+                    try type_param_map.put(type_param.name, @intCast(i));
+                }
+            }
+            const type_param_scope = TypeParamScope{
+                .owner = .trait_,
+                .decl_index = @intCast(decl_index),
+                .map = type_param_map,
+                .self_allowed = true,
+            };
+
+            var param_types: std.ArrayList(*const Type) = .empty;
+            for (method.params) |param| {
+                try param_types.append(
+                    self.alloc,
+                    try self.resolveTypeExpr(decl_index, method.name_span, param.type_ann, type_param_scope),
+                );
+            }
+            const return_ty = try self.resolveTypeExpr(decl_index, method.name_span, method.return_type, type_param_scope);
+
+            // Codex Round 3 Important 1: reject trait methods without a Self
+            // input. Such methods would typecheck via err_type fallback and hit
+            // backend `unreachable` at dispatch time. v0 requires every trait
+            // method to have at least one Self-typed parameter so receiver
+            // inference can succeed.
+            var has_self = false;
+            for (param_types.items) |pt| {
+                if (typeContainsSelf(pt)) { has_self = true; break; }
+            }
+            if (!has_self) {
+                try self.pushSigError(decl_index, .{
+                    .undefined_function = .{
+                        .call_span = self.fileSpanForDecl(decl_index, method.name_span),
+                        .callee_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                    },
+                });
+            }
+
+            try methods.append(self.alloc, .{
+                .sig = method,
+                .param_types = try param_types.toOwnedSlice(self.alloc),
+                .return_type = return_ty,
+                .effects = effectSetFromRefs(method.effects),
+            });
+        }
+
+        self.trait_infos[decl_index] = .{
+            .decl = decl,
+            .decl_index = @intCast(decl_index),
+            .methods = try methods.toOwnedSlice(self.alloc),
+        };
+    }
+
+    fn ensureImplInfo(self: *Checker, decl_index: usize) Allocator.Error!void {
+        if (decl_index >= self.module.decls.len or self.impl_resolved[decl_index]) return;
+
+        const decl = switch (self.module.decls[decl_index]) {
+            .impl => |*impl_decl| impl_decl,
+            else => return,
+        };
+
+        self.impl_resolved[decl_index] = true;
+
+        const trait_lookup = self.lookupDecl(decl.trait_name, self.fileOfDecl(decl_index)) orelse {
+            try self.pushSigError(decl_index, .{
+                .unknown_type = .{
+                    .type_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                    .name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                },
+            });
+            return;
+        };
+        if (trait_lookup.kind != .trait_) {
+            try self.pushSigError(decl_index, .{
+                .unknown_type = .{
+                    .type_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                    .name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                },
+            });
+            return;
+        }
+
+        try self.ensureTraitInfo(trait_lookup.decl_index);
+        const trait_info = self.trait_infos[trait_lookup.decl_index] orelse return;
+        const empty_map = try self.alloc.create(std.StringHashMap(u32));
+        empty_map.* = std.StringHashMap(u32).init(self.alloc);
+        const impl_type = try self.resolveTypeExpr(decl_index, decl.trait_name_span, decl.type_expr, .{
+            .owner = .impl_,
+            .decl_index = @intCast(decl_index),
+            .map = empty_map,
+        });
+
+        // Codex Round 3 Critical 2: reject duplicate impls of (trait, type)
+        // BEFORE registering this one. The first impl seen wins; subsequent
+        // impls are flagged as redeclarations. Without this, "first match
+        // wins" silently shadows synthetic stdlib impls.
+        for (self.impl_infos, 0..) |maybe_existing, existing_idx| {
+            if (existing_idx == decl_index) continue;
+            const existing = maybe_existing orelse continue;
+            if (existing.trait_decl_index != trait_lookup.decl_index) continue;
+            if (!equal(existing.impl_type, impl_type)) continue;
+            try self.pushSigError(decl_index, .{
+                .decl_redeclared = .{
+                    .first_name_span = self.fileSpanForDecl(@intCast(existing_idx), existing.decl.trait_name_span),
+                    .second_name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                },
+            });
+            return;
+        }
+
+        var seen_methods = std.StringHashMap(Span).init(self.alloc);
+        var methods: std.ArrayList(ImplMethodInfo) = .empty;
+        for (decl.methods) |*method| {
+            if (seen_methods.get(method.name)) |first_name_span| {
+                try self.pushSigError(decl_index, .{
+                    .decl_redeclared = .{
+                        .first_name_span = self.fileSpanForDecl(decl_index, first_name_span),
+                        .second_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                    },
+                });
+            } else {
+                try seen_methods.put(method.name, method.name_span);
+            }
+
+            const trait_method_index = self.lookupTraitMethodIndex(trait_info, method.name) orelse {
+                try self.pushSigError(decl_index, .{
+                    .undefined_function = .{
+                        .call_span = self.fileSpanForDecl(decl_index, method.span),
+                        .callee_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, method.name_span),
+                    },
+                });
+                continue;
+            };
+            const trait_method = trait_info.methods[trait_method_index];
+
+            const type_param_map = try self.alloc.create(std.StringHashMap(u32));
+            type_param_map.* = std.StringHashMap(u32).init(self.alloc);
+            for (method.type_params, 0..) |type_param, i| {
+                if (!type_param_map.contains(type_param.name)) {
+                    try type_param_map.put(type_param.name, @intCast(i));
+                }
+            }
+            const type_param_scope = TypeParamScope{
+                .owner = .impl_,
+                .decl_index = @intCast(decl_index),
+                .map = type_param_map,
+                .self_type = impl_type,
+            };
+
+            var param_types: std.ArrayList(*const Type) = .empty;
+            for (method.params) |param| {
+                try param_types.append(
+                    self.alloc,
+                    try self.resolveTypeExpr(decl_index, method.name_span, param.type_ann, type_param_scope),
+                );
+            }
+
+            const method_info = ImplMethodInfo{
+                .decl = method,
+                .trait_method_index = @intCast(trait_method_index),
+                .param_types = try param_types.toOwnedSlice(self.alloc),
+                .return_type = try self.resolveTypeExpr(decl_index, method.name_span, method.return_type, type_param_scope),
+                .effects = effectSetFromRefs(method.effects),
+            };
+
+            try self.checkImplMethodMatchesTrait(decl_index, impl_type, trait_method, method_info);
+            try methods.append(self.alloc, method_info);
+        }
+
+        // Verify the impl provides every trait method (Codex Round 3 Critical 1:
+        // incomplete impls were silently satisfying the trait, leading to
+        // backend `orelse unreachable` at dispatch).
+        for (trait_info.methods) |trait_method| {
+            var found = false;
+            var iter = seen_methods.iterator();
+            while (iter.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, trait_method.sig.name)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                try self.pushSigError(decl_index, .{
+                    .undefined_function = .{
+                        .call_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                        .callee_name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
+                    },
+                });
+            }
+        }
+
+        self.impl_infos[decl_index] = .{
+            .decl = decl,
+            .decl_index = @intCast(decl_index),
+            .trait_decl_index = trait_lookup.decl_index,
+            .impl_type = impl_type,
+            .methods = try methods.toOwnedSlice(self.alloc),
+        };
+    }
+
+    fn lookupTraitMethodIndex(self: *Checker, trait_info: TraitInfo, method_name: []const u8) ?usize {
+        _ = self;
+        for (trait_info.methods, 0..) |method, i| {
+            if (std.mem.eql(u8, method.sig.name, method_name)) return i;
+        }
+        return null;
+    }
+
+    fn lookupImplMethodIndex(self: *Checker, impl_info: ImplInfo, method_name: []const u8) ?usize {
+        _ = self;
+        for (impl_info.methods, 0..) |method, i| {
+            if (std.mem.eql(u8, method.decl.name, method_name)) return i;
+        }
+        return null;
+    }
+
+    fn checkImplMethodMatchesTrait(
+        self: *Checker,
+        decl_index: usize,
+        impl_type: *const Type,
+        trait_method: TraitMethodInfo,
+        method_info: ImplMethodInfo,
+    ) Allocator.Error!void {
+        var ok = true;
+        if (trait_method.param_types.len != method_info.param_types.len) {
+            ok = false;
+        } else {
+            for (trait_method.param_types, method_info.param_types) |trait_param, impl_param| {
+                const expected = try self.replaceSelf(trait_param, impl_type);
+                if (!equal(expected, impl_param)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        const expected_return = try self.replaceSelf(trait_method.return_type, impl_type);
+        if (!equal(expected_return, method_info.return_type)) ok = false;
+        if (!trait_method.effects.eql(method_info.effects)) ok = false;
+
+        if (!ok) {
+            const expected_fn = try self.allocType(.{ .fn_ = .{
+                .params = try self.replaceSelfList(trait_method.param_types, impl_type),
+                .return_type = expected_return,
+                .effects = trait_method.effects,
+            } });
+            const actual_fn = try self.allocType(.{ .fn_ = .{
+                .params = method_info.param_types,
+                .return_type = method_info.return_type,
+                .effects = method_info.effects,
+            } });
+            try self.pushSigError(decl_index, .{
+                .type_mismatch = .{
+                    .expected = expected_fn,
+                    .actual = actual_fn,
+                    .span = self.fileSpanForDecl(decl_index, method_info.decl.name_span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, method_info.decl.name_span),
+                },
+            });
+        }
+    }
+
     fn resolveTypeExpr(
         self: *Checker,
         decl_index: usize,
@@ -800,6 +1179,33 @@ const Checker = struct {
         maybe_type_params: ?TypeParamScope,
         is_body_context: bool,
     ) Allocator.Error!*const Type {
+        if (std.mem.eql(u8, type_expr.name, "Self")) {
+            if (type_expr.args.len != 0) {
+                try self.pushSigError(decl_index, .{
+                    .type_arg_arity_mismatch = .{
+                        .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                        .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                        .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
+                        .expected = 0,
+                        .actual = @intCast(type_expr.args.len),
+                    },
+                });
+                return self.err_type;
+            }
+            if (maybe_type_params) |type_params| {
+                if (type_params.self_type) |self_type| return self_type;
+                if (type_params.self_allowed) return self.allocType(.self_marker);
+            }
+            try self.pushSigError(decl_index, .{
+                .unknown_type = .{
+                    .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
+                    .name_span = self.fileSpanForDecl(decl_index, type_expr.name_span),
+                    .decl_name_span = self.fileSpanForDecl(decl_index, decl_name_span),
+                },
+            });
+            return self.err_type;
+        }
+
         if (maybe_type_params) |type_params| {
             if (type_params.map.get(type_expr.name)) |param_index| {
                 if (type_expr.args.len != 0) {
@@ -974,7 +1380,8 @@ const Checker = struct {
         for (self.module.decls, 0..) |decl, decl_index| {
             switch (decl) {
                 .fn_ => try self.checkFnBody(decl_index),
-                .enum_, .import => {},
+                .impl => try self.checkImplBody(decl_index),
+                .enum_, .trait_, .import => {},
             }
         }
     }
@@ -1010,6 +1417,48 @@ const Checker = struct {
 
         try self.checkContracts(decl_index, &env, sig.decl.contracts);
         try self.walkBlock(decl_index, &env, sig.decl.body);
+    }
+
+    fn checkImplBody(self: *Checker, decl_index: usize) Allocator.Error!void {
+        const impl_info = self.impl_infos[decl_index] orelse return;
+        for (impl_info.methods) |method_info| {
+            var env = LocalEnv{
+                .alloc = self.alloc,
+                .fn_name_span = method_info.decl.name_span,
+                .return_type = method_info.return_type,
+                .type_param_scope = .{
+                    .owner = .impl_,
+                    .decl_index = @intCast(decl_index),
+                    .map = try self.emptyTypeParamMap(),
+                    .self_type = impl_info.impl_type,
+                },
+            };
+
+            const saved_allocator_binding = self.current_allocator_binding;
+            self.current_allocator_binding = null;
+
+            for (method_info.decl.params, method_info.param_types) |param, param_type| {
+                try env.bind(param.name, param_type);
+                if (self.current_allocator_binding == null and equal(param_type, self.allocator_type)) {
+                    self.current_allocator_binding = .{
+                        .name = param.name,
+                        .ty = param_type,
+                        .scope_depth = env.scope_depth,
+                        .is_lambda_param = false,
+                    };
+                }
+            }
+
+            try self.checkContracts(decl_index, &env, method_info.decl.contracts);
+            try self.walkBlock(decl_index, &env, method_info.decl.body);
+            self.current_allocator_binding = saved_allocator_binding;
+        }
+    }
+
+    fn emptyTypeParamMap(self: *Checker) Allocator.Error!*const std.StringHashMap(u32) {
+        const map = try self.alloc.create(std.StringHashMap(u32));
+        map.* = std.StringHashMap(u32).init(self.alloc);
+        return map;
     }
 
     fn checkContracts(
@@ -1224,6 +1673,7 @@ const Checker = struct {
             .binary => |node| try self.checkBinaryExpr(decl_index, env, node),
             .unary => |node| try self.checkUnaryExpr(decl_index, env, node),
             .call => |node| try self.checkCallExpr(decl_index, env, expr, node, expected_hint, suppress_infer_error),
+            .qualified_call => |node| try self.checkQualifiedCallExpr(decl_index, env, expr, node),
             .variant_ctor => |node| try self.checkVariantCtorExpr(decl_index, env, node, expected_hint, suppress_infer_error),
             .match_ => |node| try self.checkMatchExpr(decl_index, env, node, expected_hint),
         };
@@ -1549,6 +1999,9 @@ const Checker = struct {
         }
 
         if (!callee_found) {
+            if (try self.checkUnqualifiedTraitMethodCallExpr(decl_index, env, call_expr_ptr, node)) |ty| {
+                return ty;
+            }
             try self.pushBodyError(decl_index, .{
                 .undefined_function = .{
                     .call_span = self.fileSpanForDecl(decl_index, node.span),
@@ -1609,6 +2062,233 @@ const Checker = struct {
 
         if (expected_params.len != node.args.len) return self.err_type;
         return return_type;
+    }
+
+    fn checkUnqualifiedTraitMethodCallExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        call_expr_ptr: *const ast.Expr,
+        node: ast.CallExpr,
+    ) Allocator.Error!?*const Type {
+        var found_trait: ?TraitInfo = null;
+        var found_method_index: usize = 0;
+        var matches: usize = 0;
+
+        for (self.trait_infos) |maybe_trait| {
+            const trait_info = maybe_trait orelse continue;
+            if (self.lookupTraitMethodIndex(trait_info, node.callee.name)) |method_index| {
+                matches += 1;
+                found_trait = trait_info;
+                found_method_index = method_index;
+            }
+        }
+
+        if (matches == 0) return null;
+        if (matches > 1) {
+            try self.pushBodyError(decl_index, .{
+                .trait_method_ambiguous = .{
+                    .method_name = try self.alloc.dupe(u8, node.callee.name),
+                    .method_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+            for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
+            return self.err_type;
+        }
+
+        return try self.checkTraitMethodCallExpr(
+            decl_index,
+            env,
+            call_expr_ptr,
+            found_trait.?,
+            found_method_index,
+            node.callee.span,
+            node.args,
+            node.span,
+        );
+    }
+
+    fn checkQualifiedCallExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        call_expr_ptr: *const ast.Expr,
+        node: ast.QualifiedCallExpr,
+    ) Allocator.Error!*const Type {
+        const trait_lookup = self.lookupDecl(node.trait_name.name, self.fileOfDecl(decl_index)) orelse {
+            try self.pushBodyError(decl_index, .{
+                .undefined_function = .{
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.trait_name.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+            for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
+            return self.err_type;
+        };
+        if (trait_lookup.kind != .trait_) {
+            try self.pushBodyError(decl_index, .{
+                .undefined_function = .{
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.trait_name.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+            for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
+            return self.err_type;
+        }
+
+        const trait_info = self.trait_infos[trait_lookup.decl_index] orelse unreachable;
+        const method_index = self.lookupTraitMethodIndex(trait_info, node.method_name.name) orelse {
+            try self.pushBodyError(decl_index, .{
+                .undefined_function = .{
+                    .call_span = self.fileSpanForDecl(decl_index, node.span),
+                    .callee_name_span = self.fileSpanForDecl(decl_index, node.method_name.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+            for (node.args) |arg| _ = try self.checkExpr(decl_index, env, arg, null, false);
+            return self.err_type;
+        };
+
+        return self.checkTraitMethodCallExpr(
+            decl_index,
+            env,
+            call_expr_ptr,
+            trait_info,
+            method_index,
+            node.method_name.span,
+            node.args,
+            node.span,
+        );
+    }
+
+    fn checkTraitMethodCallExpr(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        call_expr_ptr: *const ast.Expr,
+        trait_info: TraitInfo,
+        method_index: usize,
+        method_name_span: Span,
+        args: []const *const ast.Expr,
+        call_span: Span,
+    ) Allocator.Error!*const Type {
+        const method = trait_info.methods[method_index];
+        if (method.param_types.len != args.len) {
+            try self.pushBodyError(decl_index, .{
+                .arity_mismatch = .{
+                    .callee_name_span = self.fileSpanForDecl(decl_index, method_name_span),
+                    .call_span = self.fileSpanForDecl(decl_index, call_span),
+                    .expected = @intCast(method.param_types.len),
+                    .actual = @intCast(args.len),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+        }
+
+        var actual_types = try self.alloc.alloc(*const Type, args.len);
+        const shared_len = @min(method.param_types.len, args.len);
+        var receiver_type: ?*const Type = null;
+        for (0..shared_len) |i| {
+            actual_types[i] = try self.checkExpr(decl_index, env, args[i], null, false);
+            if (receiver_type == null and typeContainsSelf(method.param_types[i])) {
+                receiver_type = actual_types[i];
+            }
+        }
+        for (shared_len..args.len) |i| {
+            actual_types[i] = try self.checkExpr(decl_index, env, args[i], null, false);
+        }
+
+        const self_type = receiver_type orelse blk: {
+            if (actual_types.len != 0) break :blk actual_types[0];
+            break :blk self.err_type;
+        };
+
+        for (0..shared_len) |i| {
+            const expected = try self.replaceSelf(method.param_types[i], self_type);
+            if (!acceptsExpectedType(expected, actual_types[i]) and !isErr(expected) and !isErr(actual_types[i])) {
+                try self.pushBodyError(decl_index, .{
+                    .type_mismatch = .{
+                        .expected = expected,
+                        .actual = actual_types[i],
+                        .span = self.fileSpanForDecl(decl_index, exprSpan(args[i])),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                    },
+                });
+            }
+        }
+
+        var impl_info: ?ImplInfo = null;
+        if (!(try self.checkTraitSatisfiedForType(
+            decl_index,
+            env,
+            trait_info,
+            self_type,
+            self.fileSpanForDecl(decl_index, method.sig.name_span),
+            self.fileSpanForDecl(decl_index, call_span),
+        ))) {
+            return self.err_type;
+        }
+        impl_info = self.lookupImplForTraitAndType(trait_info.decl_index, self_type);
+
+        const key: ?ImplMethodKey = if (impl_info) |info| .{
+            .impl_decl_index = info.decl_index,
+            .method_name = method.sig.name,
+            .type_args = &.{},
+        } else null;
+        try self.impl_call_instantiations.put(self.alloc, call_expr_ptr, .{
+            .key = key,
+            .trait_decl_index = trait_info.decl_index,
+            .method_name = method.sig.name,
+            .receiver_type = self_type,
+            .type_args = &.{},
+        });
+        try self.closure_call_effects.put(self.alloc, call_expr_ptr, method.effects);
+
+        if (method.param_types.len != args.len) return self.err_type;
+        return self.replaceSelf(method.return_type, self_type);
+    }
+
+    fn checkTraitSatisfiedForType(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        trait_info: TraitInfo,
+        ty: *const Type,
+        trait_name_span: FileSpan,
+        use_span: FileSpan,
+    ) Allocator.Error!bool {
+        if (isErr(ty)) return true;
+        if (typeParamHasTraitConstraint(self.module, ty, trait_info.decl.name)) return true;
+        if (self.lookupImplForTraitAndType(trait_info.decl_index, ty) != null) return true;
+
+        try self.pushBodyError(decl_index, .{
+            .trait_constraint_not_satisfied = .{
+                .type_arg = ty,
+                .trait_name = try self.alloc.dupe(u8, trait_info.decl.name),
+                .trait_name_span = trait_name_span,
+                .span = use_span,
+                .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+            },
+        });
+        return false;
+    }
+
+    fn lookupImplForTraitAndType(
+        self: *Checker,
+        trait_decl_index: u32,
+        ty: *const Type,
+    ) ?ImplInfo {
+        if (ty.* == .type_param or ty.* == .err_) return null;
+        for (self.impl_infos) |maybe_impl| {
+            const impl_info = maybe_impl orelse continue;
+            if (impl_info.trait_decl_index != trait_decl_index) continue;
+            if (equal(impl_info.impl_type, ty)) return impl_info;
+        }
+        return null;
     }
 
     fn checkClosureCallExpr(
@@ -1880,6 +2560,9 @@ const Checker = struct {
         }
 
         const type_args = try self.materializeKnownSlots(inferred_slots);
+        if (!(try self.checkFnTypeParamConstraints(decl_index, env, fn_sig, type_args, self.fileSpanForDecl(decl_index, node.span)))) {
+            return self.err_type;
+        }
         for (0..shared_len) |i| {
             if (!deferred[i]) continue;
             const concrete_arg_type = try self.instantiateType(.fn_, fn_sig.decl_index, type_args, fn_sig.param_types[i]);
@@ -1937,6 +2620,56 @@ const Checker = struct {
         if (found_effect_polymorphic_slot) {
             try self.closure_call_effects.put(self.alloc, call_expr_ptr, total);
         }
+    }
+
+    fn checkFnTypeParamConstraints(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        fn_sig: FnSig,
+        type_args: []const *const Type,
+        call_span: FileSpan,
+    ) Allocator.Error!bool {
+        var ok = true;
+        for (fn_sig.decl.type_params, 0..) |type_param, i| {
+            if (i >= type_args.len) break;
+            for (type_param.constraints) |constraint| {
+                const trait_lookup = self.lookupDecl(constraint.name, self.fileOfDecl(fn_sig.decl_index)) orelse {
+                    try self.pushBodyError(decl_index, .{
+                        .unknown_type = .{
+                            .type_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
+                            .name_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
+                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, fn_sig.decl.name_span),
+                        },
+                    });
+                    ok = false;
+                    continue;
+                };
+                if (trait_lookup.kind != .trait_) {
+                    try self.pushBodyError(decl_index, .{
+                        .unknown_type = .{
+                            .type_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
+                            .name_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
+                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, fn_sig.decl.name_span),
+                        },
+                    });
+                    ok = false;
+                    continue;
+                }
+                const trait_info = self.trait_infos[trait_lookup.decl_index] orelse continue;
+                if (!(try self.checkTraitSatisfiedForType(
+                    decl_index,
+                    env,
+                    trait_info,
+                    type_args[i],
+                    self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
+                    call_span,
+                ))) {
+                    ok = false;
+                }
+            }
+        }
+        return ok;
     }
 
     fn checkVariantCtorExpr(
@@ -2376,7 +3109,7 @@ const Checker = struct {
                     main_sig = sig;
                     break;
                 },
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
 
@@ -2412,7 +3145,7 @@ const Checker = struct {
         for (self.module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == decl_ptr) return i,
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -2446,6 +3179,8 @@ const Checker = struct {
         return switch (self.module.decls[decl_index]) {
             .fn_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
             .enum_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
+            .trait_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
+            .impl => |decl| self.fileSpanForDecl(decl_index, decl.trait_name_span),
             .import => unreachable,
         };
     }
@@ -2590,7 +3325,7 @@ const Checker = struct {
     ) bool {
         if (isErr(actual) or isErr(template)) return true;
         return switch (template.*) {
-            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => equal(template, actual),
+            .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => equal(template, actual),
             .type_param => |type_param| blk: {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) break :blk equal(template, actual);
                 const slot = &slots[type_param.param_index];
@@ -2646,7 +3381,7 @@ const Checker = struct {
         slots: []?*const Type,
     ) bool {
         return switch (template.*) {
-            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return true;
                 return slots[type_param.param_index] != null;
@@ -2717,7 +3452,7 @@ const Checker = struct {
         template: *const Type,
     ) Allocator.Error!*const Type {
         return switch (template.*) {
-            .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => template,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return template;
                 return slots[type_param.param_index] orelse unreachable;
@@ -2748,6 +3483,55 @@ const Checker = struct {
                 break :blk try self.allocType(.{ .fn_ = .{
                     .params = params,
                     .return_type = try self.instantiateFromSlots(owner, decl_index, slots, fn_ty.return_type),
+                    .effects = fn_ty.effects,
+                    .effect_polymorphic = fn_ty.effect_polymorphic,
+                } });
+            },
+        };
+    }
+
+    fn replaceSelfList(
+        self: *Checker,
+        templates: []const *const Type,
+        self_type: *const Type,
+    ) Allocator.Error![]const *const Type {
+        var out = try self.alloc.alloc(*const Type, templates.len);
+        for (templates, 0..) |template, i| {
+            out[i] = try self.replaceSelf(template, self_type);
+        }
+        return out;
+    }
+
+    fn replaceSelf(
+        self: *Checker,
+        template: *const Type,
+        self_type: *const Type,
+    ) Allocator.Error!*const Type {
+        return switch (template.*) {
+            .self_marker => self_type,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => template,
+            .enum_ => |enum_ty| blk: {
+                var type_args = try self.alloc.alloc(*const Type, enum_ty.type_args.len);
+                for (enum_ty.type_args, 0..) |arg, i| {
+                    type_args[i] = try self.replaceSelf(arg, self_type);
+                }
+                break :blk try self.allocEnumType(enum_ty.decl_index, type_args);
+            },
+            .builtin_vec => |vec_ty| try self.allocType(.{ .builtin_vec = .{
+                .elem = try self.replaceSelf(vec_ty.elem, self_type),
+            } }),
+            .builtin_hashmap => |map_ty| try self.allocType(.{ .builtin_hashmap = .{
+                .key = try self.replaceSelf(map_ty.key, self_type),
+                .value = try self.replaceSelf(map_ty.value, self_type),
+            } }),
+            .fn_ => |fn_ty| blk: {
+                var params = try self.alloc.alloc(*const Type, fn_ty.params.len);
+                for (fn_ty.params, 0..) |param, i| {
+                    params[i] = try self.replaceSelf(param, self_type);
+                }
+                break :blk try self.allocType(.{ .fn_ = .{
+                    .params = params,
+                    .return_type = try self.replaceSelf(fn_ty.return_type, self_type),
                     .effects = fn_ty.effects,
                     .effect_polymorphic = fn_ty.effect_polymorphic,
                 } });
@@ -2946,7 +3730,7 @@ const Checker = struct {
     ) Allocator.Error!bool {
         return switch (ty.*) {
             .builtin_vec, .builtin_hashmap => true,
-            .i64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .err_ => false,
+            .i64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .self_marker, .err_ => false,
             .enum_ => |enum_ty| blk: {
                 for (enum_ty.type_args) |arg| {
                     if (try self.containsCollectionInner(arg, stack)) break :blk true;
@@ -3000,7 +3784,7 @@ pub fn equal(a: *const Type, b: *const Type) bool {
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
 
     return switch (a.*) {
-        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |ax| switch (b.*) {
             .type_param => |bx| ax.owner == bx.owner and ax.decl_index == bx.decl_index and ax.param_index == bx.param_index,
             else => unreachable,
@@ -3043,7 +3827,7 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
     if (std.meta.activeTag(expected.*) != std.meta.activeTag(actual.*)) return false;
 
     return switch (expected.*) {
-        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => true,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |expected_param| switch (actual.*) {
             .type_param => |actual_param| expected_param.owner == actual_param.owner and
                 expected_param.decl_index == actual_param.decl_index and
@@ -3084,6 +3868,44 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
     };
 }
 
+fn typeContainsSelf(ty: *const Type) bool {
+    return switch (ty.*) {
+        .self_marker => true,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
+        .enum_ => |enum_ty| blk: {
+            for (enum_ty.type_args) |arg| {
+                if (typeContainsSelf(arg)) break :blk true;
+            }
+            break :blk false;
+        },
+        .builtin_vec => |vec_ty| typeContainsSelf(vec_ty.elem),
+        .builtin_hashmap => |map_ty| typeContainsSelf(map_ty.key) or typeContainsSelf(map_ty.value),
+        .fn_ => |fn_ty| blk: {
+            for (fn_ty.params) |param| {
+                if (typeContainsSelf(param)) break :blk true;
+            }
+            break :blk typeContainsSelf(fn_ty.return_type);
+        },
+    };
+}
+
+fn typeParamHasTraitConstraint(module: *const ast.Module, ty: *const Type, trait_name: []const u8) bool {
+    return switch (ty.*) {
+        .type_param => |type_param| blk: {
+            const constraints: []const ast.Ident = switch (type_param.owner) {
+                .fn_ => fnDeclAt(module, type_param.decl_index).type_params[type_param.param_index].constraints,
+                .enum_ => enumDeclAt(module, type_param.decl_index).type_params[type_param.param_index].constraints,
+                .builtin_, .trait_, .impl_ => &.{},
+            };
+            for (constraints) |constraint| {
+                if (std.mem.eql(u8, constraint.name, trait_name)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 fn effectSetFromRefs(refs: []const ast.EffectRef) effect_check.EffectSet {
     var effects: effect_check.EffectSet = .empty;
     for (refs) |effect_ref| {
@@ -3102,7 +3924,7 @@ pub fn instantiate(
     template: *const Type,
 ) Allocator.Error!*const Type {
     return switch (template.*) {
-        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => template,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
         .type_param => |type_param| if (type_param.owner == owner and type_param.decl_index == decl_index)
             type_args[type_param.param_index]
         else blk: {
@@ -3167,6 +3989,7 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
         .str_ => try w.writeAll("str"),
         .allocator_ => try w.writeAll("allocator"),
         .unit_ => try w.writeAll("unit"),
+        .self_marker => try w.writeAll("Self"),
         .err_ => try w.writeAll("<error>"),
         .enum_ => |enum_ty| {
             const enum_decl = enumDeclAt(module, enum_ty.decl_index);
@@ -3225,6 +4048,8 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
                     try w.writeByte('.');
                     try w.writeAll(builtin.type_params[type_param.param_index]);
                 },
+                .trait_ => try w.print("trait#{d}.{d}", .{ type_param.decl_index, type_param.param_index }),
+                .impl_ => try w.print("impl#{d}.{d}", .{ type_param.decl_index, type_param.param_index }),
             }
         },
     }
@@ -3288,6 +4113,7 @@ fn checkWithGraph(
         .closure_call_effects = checker.closure_call_effects,
         .fn_call_instantiations = checker.fn_call_instantiations,
         .builtin_call_instantiations = checker.builtin_call_instantiations,
+        .impl_call_instantiations = checker.impl_call_instantiations,
         .deferred_hashmap_key_checks = checker.deferred_hashmap_key_checks,
         .enum_instantiation_sites = checker.enum_instantiation_sites,
     };
@@ -3352,7 +4178,7 @@ fn ownerFromScope(scope: ?TypeParamScope) DeferredHashMapKeyOwner {
         return switch (s.owner) {
             .fn_ => .{ .fn_ = s.decl_index },
             .enum_ => .{ .enum_ = s.decl_index },
-            .builtin_ => .none,
+            .builtin_, .trait_, .impl_ => .none,
         };
     }
     return .none;
@@ -3392,6 +4218,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };
@@ -3399,7 +4226,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
 
 fn exprNeedsExpectedHint(expr: *const ast.Expr) bool {
     return switch (expr.*) {
-        .call, .variant_ctor, .match_, .lambda => true,
+        .call, .qualified_call, .variant_ctor, .match_, .lambda => true,
         else => false,
     };
 }

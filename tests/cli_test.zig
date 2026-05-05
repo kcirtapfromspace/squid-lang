@@ -1950,6 +1950,56 @@ test "squidc check JSON for TYP_HASHMAP_UNSUPPORTED_KEY at instantiation" {
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_HASHMAP_UNSUPPORTED_KEY\"") != null);
 }
 
+test "squidc check JSON for TYP_TRAIT_CONSTRAINT_NOT_SATISFIED" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\fn hash_one<T: Hash>(x: T) -> i64 {
+        \\    return Hash::hash(x)
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash_one(true)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_TRAIT_CONSTRAINT_NOT_SATISFIED\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"trait_name\":\"Hash\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"type_arg\":\"bool\"") != null);
+}
+
+test "squidc check JSON for TYP_TRAIT_METHOD_AMBIGUOUS" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source =
+        \\trait A {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\trait B {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\fn main() -> i64 {
+        \\    return go(1)
+        \\}
+        \\
+    ;
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "check", "--format=json" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"TYP_TRAIT_METHOD_AMBIGUOUS\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"method_name\":\"go\"") != null);
+}
+
 test "squidc check JSON for TYP_EQ_UNSUPPORTED_COLLECTION" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

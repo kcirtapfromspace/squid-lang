@@ -35,6 +35,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 16 | Closures + first-class fn types (post-self-hosting): lambda exprs `\|params\| body` + fn-type syntax `fn(T) -> R !effects` + `Type.fn_` + `BuiltinTypeRef.fn_` + closure ABI `{fn_ptr, env_ptr}` 16 bytes + erased-`void* env_raw` C thunks + transitive allocator capture for nested capturing lambdas + 4 new stdlib helpers (`option_map`, `vec_map`, `vec_filter`, `vec_fold`) + `closure_free<F: fn_typed>` + `bench/lambda_pipeline` + `TYP_LAMBDA_NEEDS_ALLOCATOR` diagnostic | done | Phase 16 commit |
 | 17 | Effect polymorphism (Open Question #2): implicit row-polymorphism for stdlib helper callbacks via internal `effect_polymorphic` flag on `Type.FnType` (parser-unsettable; `formatType` drops it; `equal` ignores it) + helper-call effect set = helper's declared ∪ callback's actual + 4 Phase 16 helpers' callbacks now accept any effect set + new `vec_each<T>(v, f: fn(T) -> unit)` at synth-decl [14] | done | Phase 17 commit |
 | 18 | UTF-8 codepoint iteration: 4 new builtins (`str_codepoint_at`, `str_codepoint_byte_count`, `str_is_valid_utf8`, `str_codepoint_count`) + strict RFC 3629 (overlong / surrogate / > 0x10FFFF rejected) + permissive invalid-byte handling (Option.none / 0 / false) + whole-string `codepoint_count` returns 0 on invalid + out-tag pattern for `codepoint_at` Option lowering + new `bench/utf8_count` cross-language fixture | done | Phase 18 commit |
+| 19 | Traits / interfaces (type-class-style, monomorphized): `trait` / `impl` / `for` keywords + UFCS `Trait::method(args)` with new `::` token + `<T: TraitA + TraitB>` constraints + Self contextual keyword + 2 stdlib traits (Hash + Eq) at synth-decl [15..16] + 4 stdlib impls for i64/str at [17..20] + ImplMethodKey monomorphization parallel to FnKey + sealed HashMap K (still {i64, str} via stdlib impls only) + 2 new diagnostic codes (TYP_TRAIT_CONSTRAINT_NOT_SATISFIED, TYP_TRAIT_METHOD_AMBIGUOUS) + Round 3 fix-up: incomplete impl rejection + duplicate impl rejection + Self-input requirement | done | Phase 19 commit |
 
 ## Workflow
 
@@ -71,6 +72,51 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 20 kickoff (post-traits)
+
+Phase 19 traits/interfaces is closed. Phase 19 landed via 2-sub-round Round 1 design (4C+8I+2N → block-on-criticals → re-scope+14fixes → 0C+3 remaining → fix-and-lock at sub-round 2), Codex Round 2 implementation (~22 files; trait/impl/UFCS/constraints + 4 synthetic Hash/Eq impls + ImplMethodKey monomorphization + sealed HashMap K + bench/dedup_traits), and Round 3 review (2C+1I soundness bugs: incomplete impls satisfy trait, duplicate impls accepted, Self-less methods typecheck-then-fail) with all 3 catches resolved as inline fix-up. Final test counts: **668/669 default** (+28 from baseline 640), **745/747 LLVM** (+30 from baseline 715).
+
+Phase 19 user-visible surface:
+- `trait Name { fn method(self: Self, ...) -> R }` declaration syntax.
+- `impl Trait for Type { ... }` block (concrete types only; no `impl<T>` in v0).
+- `<T: TraitA + TraitB>` type-param constraints in fn-generics.
+- UFCS `Trait::method(args)` for explicit dispatch (new `::` token).
+- Unqualified method dispatch with precedence: local → top-level → builtin → trait method.
+- 2 stdlib traits (Hash, Eq) at synth-decl [15..16]; 4 stdlib impls for i64/str at [17..20].
+- HashMap K SEALED to {i64, str} via stdlib-only Hash+Eq satisfaction; user impls don't extend.
+- ImplMethodKey monomorphization (parallel to Phase 9 fn-generics FnKey).
+- Length-prefix mangling `sq_impl_<L>_<TraitName>_<L>_<TypeName>_<L>_<MethodName>`.
+- 2 new diagnostic codes: `TYP_TRAIT_CONSTRAINT_NOT_SATISFIED`, `TYP_TRAIT_METHOD_AMBIGUOUS`.
+- Per-phase counts: 4/19/39/3/7/3 = **75**.
+- New `bench/dedup_traits/`: dedup using generic `<T: Hash + Eq>` + HashMap.
+
+Round 3 fix-up: 3 soundness fixes — incomplete impls + duplicate impls + trait methods without Self all now error at typecheck.
+
+Phase 19 deferrals → Phase 20+:
+- Generic impls (`impl<T> Hash for Vec(T)`).
+- Vtable / dyn-trait dispatch.
+- Supertrait inheritance.
+- Default methods on traits.
+- Method-syntax sugar `x.method()`.
+- Effect-polymorphic trait methods.
+- Coverage fixtures for the 3 Round 3 soundness checks.
+
+### Phase 20 — recommended scope: unsigned integers + floats
+
+Smaller phase. Adds:
+- New `u64` primitive type. Logical right shift `>>>` operator.
+- New `f64` primitive type. Float arithmetic `+f`, `-f`, `*f`, `/f` (or operator overloading?). Float literals `1.5` / `1.5e3`.
+- `int_to_float(n: i64) -> f64`, `float_to_int(f: f64) -> i64`, `str_to_float(s: str) -> Result(f64, NumError)`.
+- Hash + Eq impls for `u64` (and possibly `f64` — though IEEE 754 NaN makes `Eq` tricky).
+
+Lean: ship u64 alone in Phase 20; f64 in Phase 21. Floats are larger surface (NaN handling, IEEE 754 semantics).
+
+### Closed: Phase 19 design — reference
+
+(See `docs/duck-log.md` lines 15822-16115 for full Round 1 + Round 2 + Round 3 + fix-up. Convergence: 4C+8I+2N → block → re-scope → 0+3 → fix-and-lock → R3 block-on-criticals → 3 inline fixes.)
+
+### Closed: Phase 18 design — reference (kickoff narrative for posterity)
 
 ## Phase 19 kickoff (post-UTF-8)
 
@@ -813,10 +859,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 18 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, and Phase 18 close commits.
+After Phase 19 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, and Phase 19 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**640/641 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **715/717 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**668/669 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **745/747 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -917,7 +963,12 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc run` on a fixture iterating "Hello, 世界! 🌍" via `str_codepoint_at` + `str_codepoint_byte_count` prints all 12 codepoints (Phase 18: UTF-8 iteration).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/utf8_count/utf8_count.{sq,c,rs,zig}` all print byte-equal `1800000` (Phase 18 bench).
 
-If any of those aren't true, fix that before starting Phase 19 (traits/interfaces).
+- `./zig-out/bin/squidc check` on a generic fn `<T: Hash + Eq>` with concrete T = i64 typechecks; with T = bool fails `TYP_TRAIT_CONSTRAINT_NOT_SATISFIED` (Phase 19).
+- `./zig-out/bin/squidc check` on `HashMap(bool, V)` still fails `TYP_HASHMAP_UNSUPPORTED_KEY` (Phase 19: K sealed to {i64, str}).
+- `./zig-out/bin/squidc run` on a fixture using `Hash::hash(42)` returns `42` (Phase 19: stdlib Hash impl for i64).
+- `./zig-out/bin/squidc run bench/dedup_traits/dedup_traits.sq` prints `5` (Phase 19: trait-constrained dedup).
+
+If any of those aren't true, fix that before starting Phase 20 (unsigned ints + floats).
 
 ## Phase 2 errata (for posterity)
 

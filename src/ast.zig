@@ -7,6 +7,8 @@ pub const Module = struct {
 pub const Decl = union(enum) {
     fn_: FnDecl,
     enum_: EnumDecl,
+    trait_: TraitDecl,
+    impl: ImplDecl,
     import: ImportDecl,
 };
 
@@ -34,6 +36,33 @@ pub const EnumDecl = struct {
     name_span: Span,
     type_params: []const Ident,
     variants: []const EnumVariant,
+    span: Span,
+    synthetic: bool = false,
+};
+
+pub const TraitDecl = struct {
+    name: []const u8,
+    name_span: Span,
+    methods: []const TraitMethodSig,
+    span: Span,
+    synthetic: bool = false,
+};
+
+pub const TraitMethodSig = struct {
+    name: []const u8,
+    name_span: Span,
+    type_params: []const Ident,
+    params: []const Param,
+    effects: []const EffectRef,
+    return_type: TypeExpr,
+    span: Span,
+};
+
+pub const ImplDecl = struct {
+    trait_name: []const u8,
+    trait_name_span: Span,
+    type_expr: TypeExpr,
+    methods: []const FnDecl,
     span: Span,
     synthetic: bool = false,
 };
@@ -160,6 +189,7 @@ pub const Expr = union(enum) {
     binary: BinaryExpr,
     unary: UnaryExpr,
     call: CallExpr,
+    qualified_call: QualifiedCallExpr,
     variant_ctor: VariantCtorExpr,
     match_: MatchExpr,
 };
@@ -182,6 +212,7 @@ pub const StrLit = struct {
 pub const Ident = struct {
     name: []const u8,
     span: Span,
+    constraints: []const Ident = &.{},
 };
 
 pub const ResultRef = struct {
@@ -245,6 +276,13 @@ pub const CallExpr = struct {
     span: Span,
 };
 
+pub const QualifiedCallExpr = struct {
+    trait_name: Ident,
+    method_name: Ident,
+    args: []const *const Expr,
+    span: Span,
+};
+
 pub const VariantCtorExpr = struct {
     enum_name: []const u8,
     enum_name_span: Span,
@@ -304,6 +342,8 @@ pub fn isSyntheticDecl(decl: Decl) bool {
     return switch (decl) {
         .enum_ => |enum_decl| enum_decl.synthetic,
         .fn_ => |fn_decl| fn_decl.synthetic,
+        .trait_ => |trait_decl| trait_decl.synthetic,
+        .impl => |impl_decl| impl_decl.synthetic,
         .import => false,
     };
 }

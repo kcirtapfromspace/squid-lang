@@ -2239,6 +2239,60 @@ test "collections: nested generic HashMap call substitutes outer T to str" {
     , 42);
 }
 
+test "traits: UFCS and unqualified dispatch run" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    return Hash::hash(21) + hash(21)
+        \\}
+    , 42);
+}
+
+test "traits: top-level function shadows trait method at runtime" {
+    try expectOk(testing.allocator,
+        \\fn hash(x: i64) -> i64 {
+        \\    return x + 1
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash(41)
+        \\}
+    , 42);
+}
+
+test "traits: synthetic str hash dispatches through runtime FNV helper" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if Hash::hash("phase") == hash("phase") {
+        \\        return 42
+        \\    }
+        \\    return 0
+        \\}
+    , 42);
+}
+
+test "traits: generic Hash and Eq constraints run through HashMap" {
+    try expectOk(testing.allocator,
+        \\fn insert_if_new<T: Hash + Eq>(m: HashMap(T, bool), item: T) !alloc -> i64 {
+        \\    let seen = option_unwrap_or(hashmap_get(m, item), false)
+        \\    if seen {
+        \\        return 0
+        \\    }
+        \\    hashmap_insert(m, item, true)
+        \\    return 1
+        \\}
+        \\fn dedup3<T: Hash + Eq>(a: allocator, a0: T, a1: T, a2: T) !alloc -> i64 {
+        \\    let m: HashMap(T, bool) = hashmap_new(a)
+        \\    let n0 = insert_if_new(m, a0)
+        \\    let n1 = insert_if_new(m, a1)
+        \\    let n2 = insert_if_new(m, a2)
+        \\    hashmap_free(m)
+        \\    return n0 + n1 + n2
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    return dedup3(c_allocator(), 7, 7, 9)
+        \\}
+    , 2);
+}
+
 test "imports: runWithIo executes merged multi-file program" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -222,6 +222,27 @@ fn buildTypeWithSources(
                 secondary,
             );
         },
+        .trait_constraint_not_satisfied => |x| blk: {
+            const type_arg = try typeString(arena, module, x.type_arg);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "`{s}` does not implement trait `{s}`", .{ type_arg, x.trait_name }),
+                try std.fmt.allocPrint(arena, "trait constraint `{s}` is not satisfied for `{s}`", .{ x.trait_name, type_arg }),
+                try twoSecondaries(
+                    arena,
+                    .{ .span = x.trait_name_span, .message = "required trait" },
+                    try fnContextItem(arena, source, x.fn_name_span),
+                ),
+            );
+        },
+        .trait_method_ambiguous => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.call_span,
+            try std.fmt.allocPrint(arena, "trait method `{s}` is ambiguous", .{x.method_name}),
+            "use `Trait::method(...)` to choose a trait method explicitly",
+            try oneSecondary(arena, x.fn_name_span, try expectedBecauseOfFn(arena, source, x.fn_name_span)),
+        ),
         .neg_requires_i64 => |x| blk: {
             const actual = try typeString(arena, module, x.actual);
             break :blk diag(
@@ -711,6 +732,8 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .lambda_needs_allocator => "TYP_LAMBDA_NEEDS_ALLOCATOR",
         .hashmap_unsupported_key => "TYP_HASHMAP_UNSUPPORTED_KEY",
         .eq_unsupported_collection => "TYP_EQ_UNSUPPORTED_COLLECTION",
+        .trait_constraint_not_satisfied => "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED",
+        .trait_method_ambiguous => "TYP_TRAIT_METHOD_AMBIGUOUS",
     };
 }
 

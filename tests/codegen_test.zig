@@ -592,6 +592,14 @@ test "codegen: hashmap overwrite and len parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_overwrite_len.sq", "5\n");
 }
 
+test "codegen: trait generic dispatch parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/traits_generic_dispatch.sq", "42\n");
+}
+
+test "codegen: trait str hash parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/traits_str_hash.sq", "42\n");
+}
+
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================

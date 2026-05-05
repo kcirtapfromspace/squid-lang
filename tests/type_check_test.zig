@@ -1375,6 +1375,206 @@ test "collections: generic HashMap key rejects unsupported instantiation" {
     , &.{.hashmap_unsupported_key});
 }
 
+test "traits: constrained generic accepts stdlib Hash and Eq impls" {
+    try expectClean(testing.allocator,
+        \\fn hash_if_equal<T: Hash + Eq>(x: T, y: T) -> i64 {
+        \\    if Eq::eq(x, y) {
+        \\        return Hash::hash(x)
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash_if_equal(7, 7)
+        \\}
+    );
+}
+
+test "traits: missing constraint impl rejects generic instantiation" {
+    try expectKinds(testing.allocator,
+        \\fn hash_one<T: Hash>(x: T) -> i64 {
+        \\    return Hash::hash(x)
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash_one(true)
+        \\}
+    , &.{.trait_constraint_not_satisfied});
+}
+
+test "traits: UFCS and unqualified trait calls typecheck" {
+    try expectClean(testing.allocator,
+        \\fn via_ufcs() -> i64 {
+        \\    return Hash::hash(7)
+        \\}
+        \\fn via_unqualified() -> i64 {
+        \\    return hash(7)
+        \\}
+        \\fn main() -> i64 {
+        \\    return via_ufcs() + via_unqualified()
+        \\}
+    );
+}
+
+test "traits: UFCS bypasses unqualified ambiguity" {
+    try expectClean(testing.allocator,
+        \\trait A {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\trait B {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\impl A for i64 {
+        \\    fn go(self: Self) -> i64 {
+        \\        return 1
+        \\    }
+        \\}
+        \\impl B for i64 {
+        \\    fn go(self: Self) -> i64 {
+        \\        return 2
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return A::go(1) + B::go(1)
+        \\}
+    );
+}
+
+test "traits: top-level function wins before trait method lookup" {
+    try expectClean(testing.allocator,
+        \\trait LocalHash {
+        \\    fn hash(self: Self) -> i64
+        \\}
+        \\impl LocalHash for i64 {
+        \\    fn hash(self: Self) -> i64 {
+        \\        return 1
+        \\    }
+        \\}
+        \\fn hash(x: i64) -> i64 {
+        \\    return x + 1
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash(41)
+        \\}
+    );
+}
+
+test "traits: direct unconstrained bool trait call is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    return hash(true)
+        \\}
+    , &.{.trait_constraint_not_satisfied});
+}
+
+test "traits: unqualified duplicate method names are ambiguous" {
+    try expectKinds(testing.allocator,
+        \\trait A {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\trait B {
+        \\    fn go(self: Self) -> i64
+        \\}
+        \\impl A for i64 {
+        \\    fn go(self: Self) -> i64 {
+        \\        return 1
+        \\    }
+        \\}
+        \\impl B for i64 {
+        \\    fn go(self: Self) -> i64 {
+        \\        return 2
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return go(1)
+        \\}
+    , &.{.trait_method_ambiguous});
+}
+
+test "traits: user Hash and Eq impls do not extend HashMap key set" {
+    try expectKinds(testing.allocator,
+        \\enum Key { only }
+        \\impl Hash for Key {
+        \\    fn hash(self: Self) -> i64 {
+        \\        return 1
+        \\    }
+        \\}
+        \\impl Eq for Key {
+        \\    fn eq(self: Self, other: Self) -> bool {
+        \\        return self == other
+        \\    }
+        \\}
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(Key, i64) = hashmap_new(c_allocator())
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    , &.{.hashmap_unsupported_key});
+}
+
+test "traits: impl return type must match trait method" {
+    try expectKinds(testing.allocator,
+        \\trait WantsI64 {
+        \\    fn value(self: Self) -> i64
+        \\}
+        \\impl WantsI64 for i64 {
+        \\    fn value(self: Self) -> bool {
+        \\        return true
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "traits: impl parameter types must match trait method" {
+    try expectKinds(testing.allocator,
+        \\trait Same {
+        \\    fn same(self: Self, other: Self) -> bool
+        \\}
+        \\impl Same for i64 {
+        \\    fn same(self: Self, other: bool) -> bool {
+        \\        return other
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "traits: impl method effects must match trait signature" {
+    try expectKinds(testing.allocator,
+        \\trait NeedsIo {
+        \\    fn value(self: Self) !io -> i64
+        \\}
+        \\impl NeedsIo for i64 {
+        \\    fn value(self: Self) -> i64 {
+        \\        return self
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    , &.{.type_mismatch});
+}
+
+test "traits: trait call effects are checked at call site" {
+    try expectGatedEffectKinds(testing.allocator,
+        \\trait Printer {
+        \\    fn write(self: Self) !io -> unit
+        \\}
+        \\impl Printer for i64 {
+        \\    fn write(self: Self) !io -> unit {
+        \\        print("x")
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    write(1)
+        \\    return 0
+        \\}
+    , &.{.missing_effect});
+}
+
 test "collections: nested Vec(Option(i64)) accepted" {
     try expectClean(testing.allocator,
         \\fn main() !alloc -> i64 {

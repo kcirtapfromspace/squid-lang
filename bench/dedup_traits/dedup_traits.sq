@@ -1,0 +1,26 @@
+fn add_if_new<T: Hash + Eq>(m: HashMap(T, bool), item: T) !alloc -> i64 {
+    let seen = option_unwrap_or(hashmap_get(m, item), false)
+    if seen {
+        return 0
+    }
+    hashmap_insert(m, item, true)
+    return 1
+}
+
+fn dedup<T: Hash + Eq>(a: allocator, a0: T, a1: T, a2: T, a3: T, a4: T, a5: T, a6: T, a7: T) !alloc -> i64 {
+    let m: HashMap(T, bool) = hashmap_new(a)
+    let n0 = add_if_new(m, a0)
+    let n1 = add_if_new(m, a1)
+    let n2 = add_if_new(m, a2)
+    let n3 = add_if_new(m, a3)
+    let n4 = add_if_new(m, a4)
+    let n5 = add_if_new(m, a5)
+    let n6 = add_if_new(m, a6)
+    let n7 = add_if_new(m, a7)
+    hashmap_free(m)
+    return n0 + n1 + n2 + n3 + n4 + n5 + n6 + n7
+}
+
+fn main() !alloc -> i64 {
+    return dedup(c_allocator(), 1, 2, 2, 3, 1, 4, 4, 5)
+}

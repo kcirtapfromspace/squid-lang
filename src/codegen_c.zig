@@ -43,6 +43,7 @@ const TypeParamContext = struct {
     decl_index: u32,
     names: []const ast.Ident,
     args: []const *const Type,
+    self_type: ?*const Type = null,
 };
 
 const Binding = struct {
@@ -96,6 +97,17 @@ const FnInstantiation = struct {
     info: FnInfo,
 };
 
+const ImplKey = struct {
+    impl_decl_index: u32,
+    method_name: []const u8,
+    type_args: []const *const Type,
+};
+
+const ImplInstantiation = struct {
+    key: ImplKey,
+    info: FnInfo,
+};
+
 const ExprValue = struct {
     code: []const u8,
     ty: *const Type,
@@ -146,9 +158,11 @@ const Codegen = struct {
     defer_stack: std.ArrayListUnmanaged(DeferEntry) = .empty,
     fn_table: std.StringHashMap(FnInfo),
     fn_table_generic: std.ArrayList(FnInstantiation) = .empty,
+    impl_table: std.ArrayList(ImplInstantiation) = .empty,
     type_cache: std.ArrayList(TypeCacheEntry) = .empty,
     in_flight_enums: std.ArrayList(EnumKey) = .empty,
     in_flight_fns: std.ArrayList(FnKey) = .empty,
+    in_flight_impls: std.ArrayList(ImplKey) = .empty,
     active_fn_decl_index: ?u32 = null,
     active_type_args: []const *const Type = &.{},
     current_decl: ?*const ast.FnDecl = null,
@@ -199,7 +213,14 @@ const Codegen = struct {
                     if (fn_decl.type_params.len != 0) continue;
                     try self.lowerFn(fn_decl);
                 },
-                .enum_, .import => {},
+                .impl => |*impl_decl| {
+                    for (impl_decl.methods) |*method| {
+                        if (method.type_params.len != 0) continue;
+                        const impl_index = self.findImplDeclIndex(impl_decl) orelse unreachable;
+                        _ = try self.instantiateImplMethod(@intCast(impl_index), method.name, &.{});
+                    }
+                },
+                .enum_, .trait_, .import => {},
             }
         }
 
@@ -215,7 +236,7 @@ const Codegen = struct {
         for (self.ast_module.decls) |*decl| {
             const fn_decl = switch (decl.*) {
                 .fn_ => |*f| f,
-                .enum_, .import => continue,
+                .enum_, .trait_, .impl, .import => continue,
             };
             if (fn_decl.type_params.len != 0) continue;
 
@@ -489,6 +510,7 @@ const Codegen = struct {
             .binary => |node| try self.lowerBinary(node),
             .unary => |node| try self.lowerUnary(node),
             .call => |node| try self.lowerCall(expr, node),
+            .qualified_call => |node| try self.lowerQualifiedCall(expr, node),
             .variant_ctor => |node| try self.lowerVariantCtor(expr, node),
             .match_ => |node| try self.lowerMatch(expr, node),
         };
@@ -792,6 +814,10 @@ const Codegen = struct {
             return try self.emitUserCall(fn_info, args);
         }
 
+        if (self.check_result.impl_call_instantiations.get(expr) != null) {
+            return self.lowerImplCall(expr, args);
+        }
+
         if (self.fn_table.get(node.callee.name)) |fn_info| {
             return try self.emitUserCall(fn_info, args);
         }
@@ -801,6 +827,27 @@ const Codegen = struct {
         }
 
         unreachable;
+    }
+
+    fn lowerQualifiedCall(self: *Codegen, expr: *const ast.Expr, node: ast.QualifiedCallExpr) !ExprValue {
+        var args = try self.arena.alloc(ExprValue, node.args.len);
+        for (node.args, 0..) |arg, i| {
+            args[i] = try self.lowerExpr(arg);
+            args[i] = try self.materialize(args[i], "arg");
+        }
+        return self.lowerImplCall(expr, args);
+    }
+
+    fn lowerImplCall(self: *Codegen, expr: *const ast.Expr, args: []const ExprValue) !ExprValue {
+        const inst = self.check_result.impl_call_instantiations.get(expr) orelse unreachable;
+        const impl_decl_index = if (inst.key) |key|
+            key.impl_decl_index
+        else blk: {
+            const receiver_type = try self.substitute(inst.receiver_type);
+            break :blk (try self.findImplDeclIndexForTraitAndType(inst.trait_decl_index, receiver_type)) orelse unreachable;
+        };
+        const info = try self.instantiateImplMethod(impl_decl_index, inst.method_name, &.{});
+        return self.emitUserCall(info, args);
     }
 
     fn emitUserCall(self: *Codegen, fn_info: FnInfo, args: []const ExprValue) !ExprValue {
@@ -1308,7 +1355,7 @@ const Codegen = struct {
                 return self.simpleTemp(self.bool_type, "streq", "(squid_str_eq({s}.ptr, {s}.len, {s}.ptr, {s}.len) != 0)", .{ l.code, l.code, r.code, r.code });
             },
             .enum_ => try self.emitEnumEquality(concrete, lhs, rhs),
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .err_ => unreachable,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .self_marker, .err_ => unreachable,
         };
     }
 
@@ -1527,6 +1574,133 @@ const Codegen = struct {
         return info;
     }
 
+    fn instantiateImplMethod(
+        self: *Codegen,
+        impl_decl_index: u32,
+        method_name: []const u8,
+        type_args: []const *const Type,
+    ) !FnInfo {
+        const key: ImplKey = .{ .impl_decl_index = impl_decl_index, .method_name = method_name, .type_args = type_args };
+        if (self.findImplInstantiation(key)) |entry| return entry.info;
+
+        const impl_decl = self.implDecl(impl_decl_index);
+        const method = self.implMethod(impl_decl, method_name) orelse unreachable;
+        const impl_type = try self.resolveTypeExpr(impl_decl.type_expr, null);
+        const ctx: TypeParamContext = .{
+            .decl_index = impl_decl_index,
+            .names = method.type_params,
+            .args = type_args,
+            .self_type = impl_type,
+        };
+
+        var param_types = try self.arena.alloc(*const Type, method.params.len);
+        for (method.params, 0..) |param, i| {
+            param_types[i] = try self.resolveTypeExpr(param.type_ann, ctx);
+            _ = try self.cType(param_types[i], .value);
+        }
+        const return_type = try self.resolveTypeExpr(method.return_type, ctx);
+        _ = try self.cType(return_type, .return_);
+        const symbol = try self.mangleImplName(impl_decl, impl_type, method.name, type_args);
+        const info: FnInfo = .{
+            .decl_index = impl_decl_index,
+            .decl = method,
+            .param_types = param_types,
+            .return_type = return_type,
+            .symbol = symbol,
+        };
+        try self.impl_table.append(self.arena, .{
+            .key = .{
+                .impl_decl_index = impl_decl_index,
+                .method_name = method_name,
+                .type_args = try self.arena.dupe(*const Type, type_args),
+            },
+            .info = info,
+        });
+
+        if (self.in_flight_impls.items.len >= max_instantiation_depth) {
+            return self.fail(.{
+                .infinite_instantiation = .{
+                    .fn_name = method.name,
+                    .span = self.fileSpanForDecl(impl_decl_index, method.name_span),
+                    .depth = @intCast(max_instantiation_depth),
+                    .chain = try self.instantiationChainNames(),
+                },
+            });
+        }
+
+        try self.in_flight_impls.append(self.arena, key);
+        defer _ = self.in_flight_impls.pop();
+
+        const saved_active_decl = self.active_fn_decl_index;
+        const saved_active_args = self.active_type_args;
+        const saved_current_decl = self.current_decl;
+        const saved_current_decl_index = self.current_decl_index;
+        const saved_current_return_type = self.current_return_type;
+        const saved_pending_ensures = self.pending_ensures;
+        const saved_result_slot = self.result_slot;
+        const saved_use_arg_snapshots = self.use_arg_snapshots;
+        const saved_bindings = self.bindings;
+        const saved_arg_snapshots = self.arg_snapshots;
+        const saved_defer_stack = self.defer_stack;
+
+        self.active_fn_decl_index = null;
+        self.active_type_args = &.{};
+        self.bindings = .empty;
+        self.arg_snapshots = .empty;
+        self.defer_stack = .empty;
+        defer {
+            self.active_fn_decl_index = saved_active_decl;
+            self.active_type_args = saved_active_args;
+            self.current_decl = saved_current_decl;
+            self.current_decl_index = saved_current_decl_index;
+            self.current_return_type = saved_current_return_type;
+            self.pending_ensures = saved_pending_ensures;
+            self.result_slot = saved_result_slot;
+            self.use_arg_snapshots = saved_use_arg_snapshots;
+            self.bindings = saved_bindings;
+            self.arg_snapshots = saved_arg_snapshots;
+            self.defer_stack = saved_defer_stack;
+        }
+
+        if (self.isSyntheticStrHashImpl(impl_decl, method)) {
+            try self.lowerSyntheticStrHashImpl(info);
+        } else {
+            try self.lowerFnWithInfo(method, info);
+        }
+        return info;
+    }
+
+    fn lowerSyntheticStrHashImpl(self: *Codegen, fn_info: FnInfo) !void {
+        var body: std.Io.Writer.Allocating = .init(self.arena);
+        const saved_writer = self.writer;
+        const saved_indent = self.indent;
+        self.writer = &body.writer;
+        self.indent = 0;
+        defer {
+            self.writer = saved_writer;
+            self.indent = saved_indent;
+        }
+
+        try self.writeFnSignature(fn_info, true);
+        try self.w().writeAll(" {\n");
+        self.indent += 1;
+        try self.line("return squid_str_hash(sqp_0_self.ptr, sqp_0_self.len);", .{});
+        self.indent -= 1;
+        try self.w().writeAll("}\n\n");
+
+        const code = try body.toOwnedSlice();
+        try self.bodies.append(self.arena, .{ .symbol = fn_info.symbol, .code = code });
+    }
+
+    fn isSyntheticStrHashImpl(self: *Codegen, impl_decl: *const ast.ImplDecl, method: *const ast.FnDecl) bool {
+        _ = self;
+        return impl_decl.synthetic and
+            method.synthetic and
+            std.mem.eql(u8, impl_decl.trait_name, "Hash") and
+            std.mem.eql(u8, method.name, "hash") and
+            typeExprIsName(impl_decl.type_expr, "str");
+    }
+
     fn cType(self: *Codegen, ty: *const Type, use: TypeUse) anyerror![]const u8 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
@@ -1545,7 +1719,7 @@ const Codegen = struct {
                 }
                 unreachable;
             },
-            .err_ => unreachable,
+            .self_marker, .err_ => unreachable,
         };
     }
 
@@ -1613,7 +1787,7 @@ const Codegen = struct {
                 const layout = try self.layoutEnum(concrete);
                 break :blk 1 + layout.payload_words;
             },
-            .type_param, .err_ => unreachable,
+            .type_param, .self_marker, .err_ => unreachable,
         };
     }
 
@@ -1625,7 +1799,7 @@ const Codegen = struct {
             .str_, .fn_ => 16,
             .unit_ => 0,
             .enum_ => 8 * try self.typeWordSize(concrete),
-            .type_param, .err_ => unreachable,
+            .type_param, .self_marker, .err_ => unreachable,
         };
     }
 
@@ -1651,6 +1825,12 @@ const Codegen = struct {
     }
 
     fn resolveIdentTypeExpr(self: *Codegen, type_expr: ast.IdentTypeExpr, context: ?TypeParamContext) anyerror!*const Type {
+        if (std.mem.eql(u8, type_expr.name, "Self")) {
+            if (context) |ctx| {
+                if (ctx.self_type) |self_type| return self_type;
+            }
+            unreachable;
+        }
         if (context) |ctx| {
             for (ctx.names, 0..) |param, i| {
                 if (std.mem.eql(u8, param.name, type_expr.name)) return ctx.args[i];
@@ -1692,7 +1872,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .err_ => false,
+            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -1783,11 +1963,12 @@ const Codegen = struct {
                     const info = self.fn_table.get(fn_decl.name) orelse unreachable;
                     try self.writePrototype(out_writer, info);
                 },
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
         for (self.fn_table_generic.items) |inst| try self.writePrototype(out_writer, inst.info);
-        if (self.fn_table.count() != 0 or self.fn_table_generic.items.len != 0) try out_writer.writeByte('\n');
+        for (self.impl_table.items) |inst| try self.writePrototype(out_writer, inst.info);
+        if (self.fn_table.count() != 0 or self.fn_table_generic.items.len != 0 or self.impl_table.items.len != 0) try out_writer.writeByte('\n');
 
         for (self.string_literals.items, 0..) |lit, i| {
             // Empty literals get a 1-byte placeholder (length is still 0 in the SquidStr).
@@ -1892,6 +2073,24 @@ const Codegen = struct {
         return out.toOwnedSlice();
     }
 
+    fn mangleImplName(
+        self: *Codegen,
+        impl_decl: *const ast.ImplDecl,
+        impl_type: *const Type,
+        method_name: []const u8,
+        type_args: []const *const Type,
+    ) ![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(self.arena);
+        try out.writer.writeAll("sq_impl");
+        try self.writeMangleSegment(&out.writer, impl_decl.trait_name);
+        try self.writeMangleSegment(&out.writer, try self.typeManglePayload(impl_type));
+        try self.writeMangleSegment(&out.writer, method_name);
+        for (type_args) |arg| {
+            try self.writeMangleSegment(&out.writer, try self.typeManglePayload(arg));
+        }
+        return out.toOwnedSlice();
+    }
+
     fn mangleTypeName(self: *Codegen, ty: *const Type) ![]const u8 {
         var out: std.Io.Writer.Allocating = .init(self.arena);
         try out.writer.writeAll("sqt_");
@@ -1946,7 +2145,7 @@ const Codegen = struct {
                     try self.writeMangleSegment(out_writer, @tagName(effect));
                 }
             },
-            .type_param, .err_ => unreachable,
+            .type_param, .self_marker, .err_ => unreachable,
         }
     }
 
@@ -1991,6 +2190,24 @@ const Codegen = struct {
         return true;
     }
 
+    fn findImplInstantiation(self: *Codegen, key: ImplKey) ?ImplInstantiation {
+        for (self.impl_table.items) |entry| {
+            if (self.implKeyEqual(entry.key, key)) return entry;
+        }
+        return null;
+    }
+
+    fn implKeyEqual(self: *Codegen, a: ImplKey, b: ImplKey) bool {
+        _ = self;
+        if (a.impl_decl_index != b.impl_decl_index) return false;
+        if (!std.mem.eql(u8, a.method_name, b.method_name)) return false;
+        if (a.type_args.len != b.type_args.len) return false;
+        for (a.type_args, b.type_args) |lhs, rhs| {
+            if (!type_check.equal(lhs, rhs)) return false;
+        }
+        return true;
+    }
+
     fn enumKeyEqual(self: *Codegen, a: EnumKey, b: EnumKey) bool {
         _ = self;
         if (a.decl_index != b.decl_index) return false;
@@ -2008,6 +2225,21 @@ const Codegen = struct {
         };
     }
 
+    fn implDecl(self: *Codegen, decl_index: u32) *const ast.ImplDecl {
+        return switch (self.ast_module.decls[decl_index]) {
+            .impl => |*decl| decl,
+            else => unreachable,
+        };
+    }
+
+    fn implMethod(self: *Codegen, impl_decl: *const ast.ImplDecl, method_name: []const u8) ?*const ast.FnDecl {
+        _ = self;
+        for (impl_decl.methods) |*method| {
+            if (std.mem.eql(u8, method.name, method_name)) return method;
+        }
+        return null;
+    }
+
     fn enumDecl(self: *Codegen, decl_index: u32) *const ast.EnumDecl {
         return switch (self.ast_module.decls[decl_index]) {
             .enum_ => |*decl| decl,
@@ -2019,8 +2251,35 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |decl, i| {
             switch (decl) {
                 .enum_ => |enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return @intCast(i),
-                .fn_, .import => {},
+                .fn_, .trait_, .impl, .import => {},
             }
+        }
+        return null;
+    }
+
+    fn findImplDeclIndex(self: *Codegen, target: *const ast.ImplDecl) ?u32 {
+        for (self.ast_module.decls, 0..) |*decl, i| {
+            switch (decl.*) {
+                .impl => |*impl_decl| if (impl_decl == target) return @intCast(i),
+                .fn_, .enum_, .trait_, .import => {},
+            }
+        }
+        return null;
+    }
+
+    fn findImplDeclIndexForTraitAndType(self: *Codegen, trait_decl_index: u32, receiver_type: *const Type) !?u32 {
+        const trait_name = switch (self.ast_module.decls[trait_decl_index]) {
+            .trait_ => |decl| decl.name,
+            else => return null,
+        };
+        for (self.ast_module.decls, 0..) |decl, i| {
+            const impl_decl = switch (decl) {
+                .impl => |node| node,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, impl_decl.trait_name, trait_name)) continue;
+            const impl_type = try self.resolveTypeExpr(impl_decl.type_expr, null);
+            if (type_check.equal(impl_type, receiver_type)) return @intCast(i);
         }
         return null;
     }
@@ -2029,7 +2288,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == target) return @intCast(i),
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -2104,9 +2363,16 @@ fn hashMapKeyKind(ty: *const Type) u32 {
     };
 }
 
+fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
+    return switch (type_expr) {
+        .ident => |ident| std.mem.eql(u8, ident.name, name) and ident.args.len == 0,
+        .fn_ => false,
+    };
+}
+
 fn containsTypeParam(ty: *const Type) bool {
     return switch (ty.*) {
-        .i64_, .bool_, .str_, .allocator_, .unit_, .err_ => false,
+        .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
         .type_param => true,
         .builtin_vec => |vec_ty| containsTypeParam(vec_ty.elem),
         .builtin_hashmap => |map_ty| containsTypeParam(map_ty.key) or containsTypeParam(map_ty.value),
@@ -2136,6 +2402,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };

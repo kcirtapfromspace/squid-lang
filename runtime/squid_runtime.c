@@ -774,13 +774,13 @@ void squid_vec_free(SquidVecHeader* h) {
     h->a->free(h);
 }
 
-static uint64_t squid_str_hash(const char* s, int64_t len) {
+int64_t squid_str_hash(const char* s, int64_t len) {
     uint64_t h = 0xcbf29ce484222325ULL;
     for (int64_t i = 0; i < len; i++) {
         h ^= (uint64_t)(uint8_t)s[i];
         h *= 0x100000001b3ULL;
     }
-    return h;
+    return (int64_t)h;
 }
 
 static uint64_t squid_hashmap_hash_key(int32_t key_kind, const void* key) {
@@ -788,7 +788,7 @@ static uint64_t squid_hashmap_hash_key(int32_t key_kind, const void* key) {
         return (uint64_t)(*(const int64_t*)key);
     }
     const SquidStr* s = (const SquidStr*)key;
-    return squid_str_hash(s->ptr, s->len);
+    return (uint64_t)squid_str_hash(s->ptr, s->len);
 }
 
 static int32_t squid_hashmap_key_eq(int32_t key_kind, const void* a, const void* b) {

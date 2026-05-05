@@ -10,6 +10,8 @@ pub const result_name = "Result";
 pub const fs_error_name = "FsError";
 pub const option_name = "Option";
 pub const num_error_name = "NumError";
+pub const hash_trait_name = "Hash";
+pub const eq_trait_name = "Eq";
 
 pub const option_unwrap_or_name = "option_unwrap_or";
 pub const option_is_some_name = "option_is_some";
@@ -17,6 +19,8 @@ pub const option_is_none_name = "option_is_none";
 pub const result_unwrap_or_name = "result_unwrap_or";
 pub const result_is_ok_name = "result_is_ok";
 pub const result_is_err_name = "result_is_err";
+pub const hash_method_name = "hash";
+pub const eq_method_name = "eq";
 
 pub const fs_error_variants = [_][]const u8{
     "not_found",
@@ -99,7 +103,7 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
         };
     }
 
-    const decls = try arena.alloc(ast.Decl, 15);
+    const decls = try arena.alloc(ast.Decl, 21);
     decls[0] = .{ .enum_ = .{
         .name = result_name,
         .name_span = synthetic_span,
@@ -143,6 +147,12 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
     decls[12] = .{ .fn_ = try vecFilter(arena) };
     decls[13] = .{ .fn_ = try vecFold(arena) };
     decls[14] = .{ .fn_ = try vecEach(arena) };
+    decls[15] = .{ .trait_ = try hashTrait(arena) };
+    decls[16] = .{ .trait_ = try eqTrait(arena) };
+    decls[17] = .{ .impl = try hashI64Impl(arena) };
+    decls[18] = .{ .impl = try eqI64Impl(arena) };
+    decls[19] = .{ .impl = try hashStrImpl(arena) };
+    decls[20] = .{ .impl = try eqStrImpl(arena) };
     return decls;
 }
 
@@ -360,6 +370,99 @@ fn vecEach(arena: Allocator) Allocator.Error!ast.FnDecl {
     );
 }
 
+fn hashTrait(arena: Allocator) Allocator.Error!ast.TraitDecl {
+    const methods = try arena.alloc(ast.TraitMethodSig, 1);
+    methods[0] = traitMethodSig(
+        hash_method_name,
+        &.{},
+        try paramsList(arena, &.{.{ .name = "self", .ty = simpleType("Self") }}),
+        simpleType("i64"),
+        &.{},
+    );
+    return .{
+        .name = hash_trait_name,
+        .name_span = synthetic_span,
+        .methods = methods,
+        .span = synthetic_span,
+        .synthetic = true,
+    };
+}
+
+fn eqTrait(arena: Allocator) Allocator.Error!ast.TraitDecl {
+    const methods = try arena.alloc(ast.TraitMethodSig, 1);
+    methods[0] = traitMethodSig(
+        eq_method_name,
+        &.{},
+        try paramsList(arena, &.{
+            .{ .name = "self", .ty = simpleType("Self") },
+            .{ .name = "other", .ty = simpleType("Self") },
+        }),
+        simpleType("bool"),
+        &.{},
+    );
+    return .{
+        .name = eq_trait_name,
+        .name_span = synthetic_span,
+        .methods = methods,
+        .span = synthetic_span,
+        .synthetic = true,
+    };
+}
+
+fn hashI64Impl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        hash_method_name,
+        &.{},
+        try paramsList(arena, &.{.{ .name = "self", .ty = simpleType("Self") }}),
+        simpleType("i64"),
+        try returnExprBlock(arena, try identExpr(arena, "self")),
+    );
+    return syntheticImpl(hash_trait_name, simpleType("i64"), methods);
+}
+
+fn eqI64Impl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        eq_method_name,
+        &.{},
+        try paramsList(arena, &.{
+            .{ .name = "self", .ty = simpleType("Self") },
+            .{ .name = "other", .ty = simpleType("Self") },
+        }),
+        simpleType("bool"),
+        try returnExprBlock(arena, try binaryExpr(arena, .eq, try identExpr(arena, "self"), try identExpr(arena, "other"))),
+    );
+    return syntheticImpl(eq_trait_name, simpleType("i64"), methods);
+}
+
+fn hashStrImpl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        hash_method_name,
+        &.{},
+        try paramsList(arena, &.{.{ .name = "self", .ty = simpleType("Self") }}),
+        simpleType("i64"),
+        try returnExprBlock(arena, try intExpr(arena, 0)),
+    );
+    return syntheticImpl(hash_trait_name, simpleType("str"), methods);
+}
+
+fn eqStrImpl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        eq_method_name,
+        &.{},
+        try paramsList(arena, &.{
+            .{ .name = "self", .ty = simpleType("Self") },
+            .{ .name = "other", .ty = simpleType("Self") },
+        }),
+        simpleType("bool"),
+        try returnExprBlock(arena, try binaryExpr(arena, .eq, try identExpr(arena, "self"), try identExpr(arena, "other"))),
+    );
+    return syntheticImpl(eq_trait_name, simpleType("str"), methods);
+}
+
 const ParamSpec = struct {
     name: []const u8,
     ty: ast.TypeExpr,
@@ -424,6 +527,39 @@ fn syntheticFnWithEffects(
         .return_type = return_type,
         .contracts = &.{},
         .body = body,
+        .span = synthetic_span,
+        .synthetic = true,
+    };
+}
+
+fn traitMethodSig(
+    name: []const u8,
+    type_params: []const ast.Ident,
+    params: []const ast.Param,
+    return_type: ast.TypeExpr,
+    effect_names: []const []const u8,
+) ast.TraitMethodSig {
+    return .{
+        .name = name,
+        .name_span = synthetic_span,
+        .type_params = type_params,
+        .params = params,
+        .effects = effectsListStatic(effect_names),
+        .return_type = return_type,
+        .span = synthetic_span,
+    };
+}
+
+fn syntheticImpl(
+    trait_name: []const u8,
+    type_expr: ast.TypeExpr,
+    methods: []const ast.FnDecl,
+) ast.ImplDecl {
+    return .{
+        .trait_name = trait_name,
+        .trait_name_span = synthetic_span,
+        .type_expr = type_expr,
+        .methods = methods,
         .span = synthetic_span,
         .synthetic = true,
     };
@@ -646,6 +782,15 @@ fn returnMatch(arena: Allocator, scrutinee_name: []const u8, specs: []const Matc
             .span = synthetic_span,
         },
     };
+    return .{ .stmts = stmts, .span = synthetic_span };
+}
+
+fn returnExprBlock(arena: Allocator, expr: *const ast.Expr) Allocator.Error!ast.Block {
+    const stmts = try arena.alloc(ast.Stmt, 1);
+    stmts[0] = .{ .return_ = .{
+        .value = expr,
+        .span = synthetic_span,
+    } };
     return .{ .stmts = stmts, .span = synthetic_span };
 }
 

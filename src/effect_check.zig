@@ -113,6 +113,22 @@ const Checker = struct {
                     self.resolved_effects[i] = .empty;
                     self.signature_errors[i] = &.{};
                 },
+                .trait_ => |*trait_decl| {
+                    var decl_signature_errors: std.ArrayList(EffectError) = .empty;
+                    for (trait_decl.methods) |*method| {
+                        _ = try self.resolveEffectRefs(i, method.name_span, method.effects, &decl_signature_errors);
+                    }
+                    self.resolved_effects[i] = .empty;
+                    self.signature_errors[i] = try decl_signature_errors.toOwnedSlice(self.alloc);
+                },
+                .impl => |*impl_decl| {
+                    var decl_signature_errors: std.ArrayList(EffectError) = .empty;
+                    for (impl_decl.methods) |*method| {
+                        _ = try self.resolveEffects(i, method, &decl_signature_errors);
+                    }
+                    self.resolved_effects[i] = .empty;
+                    self.signature_errors[i] = try decl_signature_errors.toOwnedSlice(self.alloc);
+                },
                 .import => {
                     self.resolved_effects[i] = .empty;
                     self.signature_errors[i] = &.{};
@@ -126,7 +142,13 @@ const Checker = struct {
             }
             switch (decl) {
                 .fn_ => |fn_decl| try self.walkBlock(self.resolved_effects[i], fn_decl.name_span, self.fileOfDecl(i), fn_decl.body),
-                .enum_, .import => {},
+                .impl => |impl_decl| {
+                    for (impl_decl.methods) |method| {
+                        const effects = effectSetFromRefs(method.effects);
+                        try self.walkBlock(effects, method.name_span, self.fileOfDecl(i), method.body);
+                    }
+                },
+                .enum_, .trait_, .import => {},
             }
         }
     }
@@ -137,14 +159,24 @@ const Checker = struct {
         decl: *const ast.FnDecl,
         decl_errors: *std.ArrayList(EffectError),
     ) Allocator.Error!EffectSet {
+        return self.resolveEffectRefs(decl_index, decl.name_span, decl.effects, decl_errors);
+    }
+
+    fn resolveEffectRefs(
+        self: *Checker,
+        decl_index: usize,
+        fn_name_span: Span,
+        effect_refs: []const ast.EffectRef,
+        decl_errors: *std.ArrayList(EffectError),
+    ) Allocator.Error!EffectSet {
         var resolved: EffectSet = .empty;
 
-        for (decl.effects) |effect_ref| {
+        for (effect_refs) |effect_ref| {
             const effect = std.meta.stringToEnum(Effect, effect_ref.name) orelse {
                 try decl_errors.append(self.alloc, .{
                     .unknown_effect = .{
                         .ref_span = self.fileSpanForDecl(decl_index, effect_ref.span),
-                        .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, fn_name_span),
                     },
                 });
                 continue;
@@ -155,7 +187,7 @@ const Checker = struct {
                     .duplicate_effect = .{
                         .effect = effect,
                         .ref_span = self.fileSpanForDecl(decl_index, effect_ref.span),
-                        .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, fn_name_span),
                     },
                 });
                 continue;
@@ -252,6 +284,16 @@ const Checker = struct {
                     }
                 } else {
                     try self.checkCall(caller_effects, fn_name_span, caller_file, node);
+                }
+                for (node.args) |arg| {
+                    try self.walkExpr(caller_effects, fn_name_span, caller_file, arg);
+                }
+            },
+            .qualified_call => |node| {
+                if (self.typed_ctx) |ctx| {
+                    if (ctx.closure_call_effects.get(expr)) |effects| {
+                        try self.checkEffectSet(caller_effects, fn_name_span, caller_file, node.span, effects);
+                    }
                 }
                 for (node.args) |arg| {
                     try self.walkExpr(caller_effects, fn_name_span, caller_file, arg);
@@ -377,7 +419,7 @@ const ExprEffectCollector = struct {
                         try self.fn_table.put(fn_decl.name, effects);
                     }
                 },
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
     }
@@ -403,6 +445,14 @@ const ExprEffectCollector = struct {
                     effects.setUnion(self.typed_ctx.?.closure_call_effects.get(expr).?);
                 } else if (self.lookupEffects(node.callee.name)) |callee_effects| {
                     effects.setUnion(callee_effects);
+                }
+                for (node.args) |arg| {
+                    effects.setUnion(try self.collectExpr(arg));
+                }
+            },
+            .qualified_call => |node| {
+                if (self.typed_ctx != null and self.typed_ctx.?.closure_call_effects.get(expr) != null) {
+                    effects.setUnion(self.typed_ctx.?.closure_call_effects.get(expr).?);
                 }
                 for (node.args) |arg| {
                     effects.setUnion(try self.collectExpr(arg));
@@ -585,6 +635,16 @@ fn declVisibleFrom(module: *const ast.Module, graph: *const GraphContext, decl_i
     return false;
 }
 
+fn effectSetFromRefs(refs: []const ast.EffectRef) EffectSet {
+    var effects: EffectSet = .empty;
+    for (refs) |effect_ref| {
+        if (std.meta.stringToEnum(Effect, effect_ref.name)) |effect| {
+            effects.insert(effect);
+        }
+    }
+    return effects;
+}
+
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
@@ -596,6 +656,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };

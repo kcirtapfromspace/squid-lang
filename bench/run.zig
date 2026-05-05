@@ -23,6 +23,7 @@ const benchmarks = [_]Benchmark{
     .{ .name = "fnv1a", .stem = "fnv1a" },
     .{ .name = "fileroundtrip", .stem = "fileroundtrip" },
     .{ .name = "utf8_count", .stem = "utf8_count" },
+    .{ .name = "dedup_traits", .stem = "dedup_traits" },
 };
 
 const RunResult = struct {

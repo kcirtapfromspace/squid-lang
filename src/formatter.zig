@@ -129,6 +129,8 @@ const Printer = struct {
             .import => |node| try self.formatImportDecl(node, indent, limit_after),
             .fn_ => |node| try self.formatFnDecl(node, indent, limit_after),
             .enum_ => |node| try self.formatEnumDecl(node, indent, limit_after),
+            .trait_ => |node| try self.formatTraitDecl(node, indent, limit_after),
+            .impl => |node| try self.formatImplDecl(node, indent, limit_after),
         }
     }
 
@@ -214,6 +216,70 @@ const Printer = struct {
             else
                 closer_start;
             _ = try self.emitTrailingCommentIfAny(variant.span.end, next_limit);
+            try self.writer.writeByte('\n');
+        }
+
+        try self.emitStandaloneCommentsBefore(closer_start, indent + 4);
+        try writeIndent(self.writer, indent);
+        try self.writer.writeByte('}');
+        _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
+    }
+
+    fn formatTraitDecl(self: *Printer, node: squid.TraitDecl, indent: usize, limit_after: u32) anyerror!void {
+        try writeIndent(self.writer, indent);
+        try self.writer.writeAll("trait ");
+        try self.writer.writeAll(node.name);
+        try self.writer.writeAll(" {\n");
+        const closer_start = node.span.end - 1;
+
+        for (node.methods, 0..) |method, i| {
+            try self.emitStandaloneCommentsBefore(method.span.start, indent + 4);
+            try writeIndent(self.writer, indent + 4);
+            try self.formatTraitMethodSig(method, indent + 4);
+            const next_limit = if (i + 1 < node.methods.len)
+                node.methods[i + 1].span.start
+            else
+                closer_start;
+            _ = try self.emitTrailingCommentIfAny(method.span.end, next_limit);
+            try self.writer.writeByte('\n');
+        }
+
+        try self.emitStandaloneCommentsBefore(closer_start, indent + 4);
+        try writeIndent(self.writer, indent);
+        try self.writer.writeByte('}');
+        _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
+    }
+
+    fn formatTraitMethodSig(self: *Printer, node: squid.TraitMethodSig, indent: usize) anyerror!void {
+        try self.writer.writeAll("fn ");
+        try self.writer.writeAll(node.name);
+        if (node.type_params.len != 0) {
+            const bounds = try self.findDelimitedAfter(node.name_span.end, node.span.end, '<', '>');
+            try self.formatFnTypeParamList(node.type_params, indent, bounds.open, bounds.close);
+        }
+        const params_bounds = try self.findDelimitedAfter(node.name_span.end, node.span.end, '(', ')');
+        try self.formatParamList(node.params, indent, params_bounds.open, params_bounds.close);
+        for (node.effects) |effect| {
+            try self.writer.writeByte(' ');
+            try self.writer.writeByte('!');
+            try self.writer.writeAll(effect.name);
+        }
+        try self.writer.writeAll(" -> ");
+        try self.formatTypeExpr(node.return_type, indent);
+    }
+
+    fn formatImplDecl(self: *Printer, node: squid.ImplDecl, indent: usize, limit_after: u32) anyerror!void {
+        try writeIndent(self.writer, indent);
+        try self.writer.writeAll("impl ");
+        try self.writer.writeAll(node.trait_name);
+        try self.writer.writeAll(" for ");
+        try self.formatTypeExpr(node.type_expr, indent);
+        try self.writer.writeAll(" {\n");
+        const closer_start = node.span.end - 1;
+
+        for (node.methods, 0..) |method, i| {
+            try self.emitStandaloneCommentsBefore(method.span.start, indent + 4);
+            try self.formatFnDecl(method, indent + 4, if (i + 1 < node.methods.len) node.methods[i + 1].span.start else closer_start);
             try self.writer.writeByte('\n');
         }
 
@@ -364,6 +430,13 @@ const Printer = struct {
             .call => |node| {
                 try self.writer.writeAll(node.callee.name);
                 const bounds = try self.findDelimitedAfter(node.callee.span.end, node.span.end, '(', ')');
+                try self.formatExprList(node.args, indent, bounds.open, bounds.close);
+            },
+            .qualified_call => |node| {
+                try self.writer.writeAll(node.trait_name.name);
+                try self.writer.writeAll("::");
+                try self.writer.writeAll(node.method_name.name);
+                const bounds = try self.findDelimitedAfter(node.method_name.span.end, node.span.end, '(', ')');
                 try self.formatExprList(node.args, indent, bounds.open, bounds.close);
             },
             .variant_ctor => |node| {
@@ -619,7 +692,7 @@ const Printer = struct {
             try self.writer.writeByte('(');
             for (params, 0..) |param, i| {
                 if (i != 0) try self.writer.writeAll(", ");
-                try self.writer.writeAll(param.name);
+                try self.formatTypeParam(param);
             }
             try self.writer.writeByte(')');
             return;
@@ -629,7 +702,7 @@ const Printer = struct {
         for (params, 0..) |param, i| {
             try self.emitStandaloneCommentsBefore(param.span.start, indent + 4);
             try writeIndent(self.writer, indent + 4);
-            try self.writer.writeAll(param.name);
+            try self.formatTypeParam(param);
             try self.writer.writeByte(',');
             const next_limit = if (i + 1 < params.len)
                 params[i + 1].span.start
@@ -655,7 +728,7 @@ const Printer = struct {
             try self.writer.writeByte('<');
             for (params, 0..) |param, i| {
                 if (i != 0) try self.writer.writeAll(", ");
-                try self.writer.writeAll(param.name);
+                try self.formatTypeParam(param);
             }
             try self.writer.writeByte('>');
             return;
@@ -665,7 +738,7 @@ const Printer = struct {
         for (params, 0..) |param, i| {
             try self.emitStandaloneCommentsBefore(param.span.start, indent + 4);
             try writeIndent(self.writer, indent + 4);
-            try self.writer.writeAll(param.name);
+            try self.formatTypeParam(param);
             try self.writer.writeByte(',');
             const next_limit = if (i + 1 < params.len)
                 params[i + 1].span.start
@@ -678,6 +751,16 @@ const Printer = struct {
         try self.emitStandaloneCommentsBefore(close_start, indent + 4);
         try writeIndent(self.writer, indent);
         try self.writer.writeByte('>');
+    }
+
+    fn formatTypeParam(self: *Printer, param: squid.Ident) anyerror!void {
+        try self.writer.writeAll(param.name);
+        if (param.constraints.len == 0) return;
+        try self.writer.writeAll(": ");
+        for (param.constraints, 0..) |constraint, i| {
+            if (i != 0) try self.writer.writeAll(" + ");
+            try self.writer.writeAll(constraint.name);
+        }
     }
 
     fn formatExprList(
@@ -949,6 +1032,8 @@ fn declStart(decl: squid.Decl) u32 {
         .import => |node| node.span.start,
         .fn_ => |node| node.span.start,
         .enum_ => |node| node.span.start,
+        .trait_ => |node| node.span.start,
+        .impl => |node| node.span.start,
     };
 }
 
@@ -993,6 +1078,7 @@ fn exprSpan(expr: *const squid.Expr) squid.Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };

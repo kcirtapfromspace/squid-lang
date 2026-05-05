@@ -129,6 +129,14 @@ const Parser = struct {
                     seen_non_import_decl = true;
                     try decls.append(self.alloc, .{ .enum_ = try self.parseEnumDecl() });
                 },
+                .kw_trait => {
+                    seen_non_import_decl = true;
+                    try decls.append(self.alloc, .{ .trait_ = try self.parseTraitDecl() });
+                },
+                .kw_impl => {
+                    seen_non_import_decl = true;
+                    try decls.append(self.alloc, .{ .impl = try self.parseImplDecl() });
+                },
                 else => {
                     try self.addError(.expected_top_level_decl, self.currentRaw().span);
                     self.recoverToTopLevel();
@@ -248,6 +256,188 @@ const Parser = struct {
             .variants = body.variants,
             .span = spanFromTo(enum_token.span, body.span),
             .synthetic = false,
+        };
+    }
+
+    fn parseTraitDecl(self: *Parser) Allocator.Error!ast.TraitDecl {
+        const trait_token = self.advanceRaw();
+        const name = try self.parseRequiredIdentOrDummy(.expected_ident);
+        const body = try self.parseTraitBody();
+        return .{
+            .name = name.name,
+            .name_span = name.span,
+            .methods = body.methods,
+            .span = spanFromTo(trait_token.span, body.span),
+            .synthetic = false,
+        };
+    }
+
+    fn parseTraitBody(self: *Parser) Allocator.Error!struct {
+        methods: []const ast.TraitMethodSig,
+        span: Span,
+    } {
+        if (!self.atRaw(.lbrace)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_lbrace, span);
+            return .{ .methods = &.{}, .span = span };
+        }
+        _ = self.advanceRaw();
+
+        var methods: std.ArrayList(ast.TraitMethodSig) = .empty;
+        self.consumeNewlines();
+        while (!self.atRaw(.eof) and !self.atRaw(.rbrace)) {
+            const start_index = self.index;
+            if (self.atRaw(.kw_fn)) {
+                try methods.append(self.alloc, try self.parseTraitMethodSig());
+            } else {
+                try self.addError(.unexpected_token, self.currentRaw().span);
+                self.recoverInBraceList();
+            }
+
+            self.consumeNewlines();
+            if (self.matchRaw(.comma)) {
+                self.consumeNewlines();
+                continue;
+            }
+            if (self.atRaw(.rbrace)) break;
+            if (self.atRaw(.newline)) {
+                self.consumeNewlines();
+                continue;
+            }
+
+            if (self.index == start_index and !self.atRaw(.eof)) {
+                _ = self.advanceRaw();
+            }
+            self.consumeNewlines();
+        }
+
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rbrace, span);
+            break :blk Token{ .kind = .rbrace, .span = span };
+        };
+
+        return .{
+            .methods = try methods.toOwnedSlice(self.alloc),
+            .span = rbrace.span,
+        };
+    }
+
+    fn parseTraitMethodSig(self: *Parser) Allocator.Error!ast.TraitMethodSig {
+        const fn_token = self.advanceRaw();
+        const name = try self.parseRequiredIdentOrDummy(.expected_ident);
+
+        var type_params: []const ast.Ident = &.{};
+        if (self.matchRaw(.lt)) {
+            type_params = try self.parseTypeParamListAfterLangle();
+        }
+
+        var params: []const ast.Param = &.{};
+        if (self.matchRaw(.lparen)) {
+            params = try self.parseParamList();
+        } else {
+            try self.addError(.expected_lparen, self.currentRaw().span);
+            self.recoverFnHeader();
+        }
+
+        const effects = try self.parseEffects();
+
+        if (!self.matchRaw(.arrow)) {
+            try self.addError(.expected_arrow, self.currentRaw().span);
+        }
+
+        const return_type = try self.parseTypeOrDummy();
+        return .{
+            .name = name.name,
+            .name_span = name.span,
+            .type_params = type_params,
+            .params = params,
+            .effects = effects,
+            .return_type = return_type,
+            .span = spanFromTo(fn_token.span, typeExprSpan(return_type)),
+        };
+    }
+
+    fn parseImplDecl(self: *Parser) Allocator.Error!ast.ImplDecl {
+        const impl_token = self.advanceRaw();
+        if (self.atRaw(.lt)) {
+            try self.addError(.unexpected_token, self.currentRaw().span);
+            self.recoverToTopLevel();
+            const span = spanFromTo(impl_token.span, self.currentRaw().span);
+            return .{
+                .trait_name = self.emptySliceAt(impl_token.span),
+                .trait_name_span = impl_token.span,
+                .type_expr = self.dummyTypeExpr(impl_token.span),
+                .methods = &.{},
+                .span = span,
+                .synthetic = false,
+            };
+        }
+
+        const trait_name = try self.parseRequiredIdentOrDummy(.expected_ident);
+        if (!self.matchRaw(.kw_for)) {
+            try self.addError(.unexpected_token, self.currentRaw().span);
+        }
+        const type_expr = try self.parseTypeOrDummy();
+        const body = try self.parseImplBody();
+        return .{
+            .trait_name = trait_name.name,
+            .trait_name_span = trait_name.span,
+            .type_expr = type_expr,
+            .methods = body.methods,
+            .span = spanFromTo(impl_token.span, body.span),
+            .synthetic = false,
+        };
+    }
+
+    fn parseImplBody(self: *Parser) Allocator.Error!struct {
+        methods: []const ast.FnDecl,
+        span: Span,
+    } {
+        if (!self.atRaw(.lbrace)) {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_lbrace, span);
+            return .{ .methods = &.{}, .span = span };
+        }
+        _ = self.advanceRaw();
+
+        var methods: std.ArrayList(ast.FnDecl) = .empty;
+        self.consumeNewlines();
+        while (!self.atRaw(.eof) and !self.atRaw(.rbrace)) {
+            const start_index = self.index;
+            if (self.atRaw(.kw_fn)) {
+                try methods.append(self.alloc, try self.parseFnDecl());
+            } else {
+                try self.addError(.unexpected_token, self.currentRaw().span);
+                self.recoverInBraceList();
+            }
+
+            self.consumeNewlines();
+            if (self.atRaw(.rbrace)) break;
+            if (self.atRaw(.newline)) {
+                self.consumeNewlines();
+                continue;
+            }
+
+            if (self.index == start_index and !self.atRaw(.eof)) {
+                _ = self.advanceRaw();
+            }
+            self.consumeNewlines();
+        }
+
+        const rbrace = if (self.atRaw(.rbrace))
+            self.advanceRaw()
+        else blk: {
+            const span = self.currentRaw().span;
+            try self.addError(.expected_rbrace, span);
+            break :blk Token{ .kind = .rbrace, .span = span };
+        };
+
+        return .{
+            .methods = try methods.toOwnedSlice(self.alloc),
+            .span = rbrace.span,
         };
     }
 
@@ -471,6 +661,15 @@ const Parser = struct {
         } };
     }
 
+    fn dummyTypeExpr(self: *Parser, span: Span) ast.TypeExpr {
+        return .{ .ident = .{
+            .name = self.emptySliceAt(span),
+            .name_span = span,
+            .args = &.{},
+            .span = span,
+        } };
+    }
+
     fn parseTypeListAfterLparen(self: *Parser) Allocator.Error!struct {
         items: []const ast.TypeExpr,
         end_span: Span,
@@ -578,9 +777,14 @@ const Parser = struct {
             }
 
             const token = self.advance();
+            var constraints: []const ast.Ident = &.{};
+            if (self.match(.colon)) {
+                constraints = try self.parseTypeParamConstraints();
+            }
             try items.append(self.alloc, .{
                 .name = self.sliceForSpan(token.span),
                 .span = token.span,
+                .constraints = constraints,
             });
 
             self.skipNewlinesInParens();
@@ -602,6 +806,33 @@ const Parser = struct {
 
         if (!self.match(.gt)) {
             try self.addError(.expected_rangle, self.currentRaw().span);
+        }
+
+        return items.toOwnedSlice(self.alloc);
+    }
+
+    fn parseTypeParamConstraints(self: *Parser) Allocator.Error![]const ast.Ident {
+        var items: std.ArrayList(ast.Ident) = .empty;
+
+        while (!self.at(.eof) and !self.at(.comma) and !self.at(.gt) and !self.at(.rparen)) {
+            if (!self.at(.ident)) {
+                try self.addError(.expected_ident, self.current().span);
+                self.recoverInAngleList();
+                break;
+            }
+
+            const token = self.advance();
+            try items.append(self.alloc, .{
+                .name = self.sliceForSpan(token.span),
+                .span = token.span,
+            });
+
+            self.skipNewlinesInParens();
+            if (self.match(.plus)) {
+                self.skipNewlinesInParens();
+                continue;
+            }
+            break;
         }
 
         return items.toOwnedSlice(self.alloc);
@@ -1040,6 +1271,38 @@ const Parser = struct {
                             .variant_name_span = variant_token.span,
                             .args = args,
                             .span = spanFromTo(receiver.span, end_span),
+                        },
+                    });
+                },
+                .colon_colon => {
+                    const receiver = asIdent(expr) orelse {
+                        try self.addError(.expected_callee_ident, self.current().span);
+                        _ = self.advance();
+                        continue;
+                    };
+                    _ = self.advance();
+
+                    if (!self.at(.ident)) {
+                        try self.addError(.expected_ident, self.current().span);
+                        continue;
+                    }
+                    const method_token = self.advance();
+                    const method_ident: ast.Ident = .{
+                        .name = self.sliceForSpan(method_token.span),
+                        .span = method_token.span,
+                    };
+                    if (!self.match(.lparen)) {
+                        try self.addError(.expected_lparen, self.currentRaw().span);
+                        continue;
+                    }
+                    const args_result = try self.parseArgListAfterLparen();
+
+                    expr = try self.allocExpr(.{
+                        .qualified_call = .{
+                            .trait_name = receiver,
+                            .method_name = method_ident,
+                            .args = args_result.args,
+                            .span = spanFromTo(receiver.span, args_result.end_span),
                         },
                     });
                 },
@@ -1608,7 +1871,7 @@ const Parser = struct {
         while (true) {
             const kind = self.currentRaw().kind;
             switch (kind) {
-                .eof, .newline, .kw_fn, .kw_enum => return,
+                .eof, .newline, .kw_fn, .kw_enum, .kw_trait, .kw_impl => return,
                 else => _ = self.advanceRaw(),
             }
         }
@@ -1744,6 +2007,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };

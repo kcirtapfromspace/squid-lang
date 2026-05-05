@@ -757,6 +757,7 @@ fn findHoverTargetWithSearch(module: *const squid.Module, search: HoverSearch, b
                     }
                 }
             },
+            .trait_, .impl => {},
         }
     }
 
@@ -764,7 +765,7 @@ fn findHoverTargetWithSearch(module: *const squid.Module, search: HoverSearch, b
         if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl.*) {
             .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, search, fn_decl, fn_decl.body, byte_offset)) |target| return target,
-            .enum_, .import => {},
+            .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -828,6 +829,11 @@ fn findHoverTargetInExpr(module: *const squid.Module, search: HoverSearch, fn_de
                     .call_expr = expr,
                 } };
             }
+            for (node.args) |arg| {
+                if (findHoverTargetInExpr(module, search, fn_decl, arg, byte_offset)) |target| return target;
+            }
+        },
+        .qualified_call => |node| {
             for (node.args) |arg| {
                 if (findHoverTargetInExpr(module, search, fn_decl, arg, byte_offset)) |target| return target;
             }
@@ -1020,7 +1026,7 @@ fn findDeepestExpr(module: *const squid.Module, search: HoverSearch, byte_offset
                 }
                 if (findDeepestExprInBlock(fn_decl.body, byte_offset)) |expr| return expr;
             },
-            .enum_, .import => {},
+            .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -1072,6 +1078,9 @@ fn findDeepestExprInExpr(expr: *const squid.Expr, byte_offset: u32) ?*const squi
         },
         .unary => |node| if (findDeepestExprInExpr(node.operand, byte_offset)) |child| return child,
         .call => |node| for (node.args) |arg| {
+            if (findDeepestExprInExpr(arg, byte_offset)) |child| return child;
+        },
+        .qualified_call => |node| for (node.args) |arg| {
             if (findDeepestExprInExpr(arg, byte_offset)) |child| return child;
         },
         .variant_ctor => |node| for (node.args) |arg| {
@@ -1797,6 +1806,14 @@ fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) an
             }
             try w.writeByte(')');
         },
+        .qualified_call => |node| {
+            try w.print("{s}::{s}(", .{ node.trait_name.name, node.method_name.name });
+            for (node.args, 0..) |arg, i| {
+                if (i != 0) try w.writeAll(", ");
+                try writeExprText(w, arg);
+            }
+            try w.writeByte(')');
+        },
         .variant_ctor => |node| {
             try w.writeAll(node.enum_name);
             try w.writeByte('.');
@@ -1854,7 +1871,7 @@ fn findFnDecl(module: *const squid.Module, search: HoverSearch, name: []const u8
         if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
             .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
-            .enum_, .import => {},
+            .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -1864,7 +1881,7 @@ fn findEnumDecl(module: *const squid.Module, search: HoverSearch, name: []const 
     for (module.decls, 0..) |*decl, decl_index| {
         if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
-            .fn_, .import => {},
+            .fn_, .trait_, .impl, .import => {},
             .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return enum_decl,
         }
     }
@@ -1948,6 +1965,7 @@ fn exprSpan(expr: *const squid.Expr) Span {
         .binary => |node| node.span,
         .unary => |node| node.span,
         .call => |node| node.span,
+        .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
     };

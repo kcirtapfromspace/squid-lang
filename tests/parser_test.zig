@@ -20,6 +20,20 @@ fn moduleFn(module: squid.Module, index: usize) !squid.FnDecl {
     };
 }
 
+fn moduleTrait(module: squid.Module, index: usize) !squid.TraitDecl {
+    return switch (try visibleDecl(module, index)) {
+        .trait_ => |decl| decl,
+        else => error.TestUnexpectedResult,
+    };
+}
+
+fn moduleImpl(module: squid.Module, index: usize) !squid.ImplDecl {
+    return switch (try visibleDecl(module, index)) {
+        .impl => |decl| decl,
+        else => error.TestUnexpectedResult,
+    };
+}
+
 fn moduleImport(module: squid.Module, index: usize) !squid.ImportDecl {
     return switch (try visibleDecl(module, index)) {
         .import => |decl| decl,
@@ -99,6 +113,13 @@ fn expectFnType(ty: squid.TypeExpr) !squid.FnTypeExpr {
 fn expectLambdaExpr(expr: *const squid.Expr) !squid.LambdaExpr {
     return switch (expr.*) {
         .lambda => |lambda| lambda,
+        else => return error.TestUnexpectedResult,
+    };
+}
+
+fn expectQualifiedCall(expr: *const squid.Expr) !squid.QualifiedCallExpr {
+    return switch (expr.*) {
+        .qualified_call => |node| node,
         else => return error.TestUnexpectedResult,
     };
 }
@@ -1356,4 +1377,94 @@ test "collections: nested HashMap(str, Vec(i64)) parses in type annotation" {
     const ty = try expectIdentType(let_stmt.type_ann.?, "HashMap");
     try testing.expectEqual(@as(usize, 2), ty.args.len);
     _ = try expectIdentType(ty.args[1], "Vec");
+}
+
+test "traits: trait and impl declarations parse" {
+    var result = try parseSource(
+        \\trait Hashable {
+        \\    fn hash(self: Self) -> i64
+        \\}
+        \\impl Hashable for i64 {
+        \\    fn hash(self: Self) -> i64 {
+        \\        return self
+        \\    }
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    try testing.expectEqual(@as(usize, 2), visibleDeclCount(result.module));
+
+    const trait_decl = try moduleTrait(result.module, 0);
+    try testing.expectEqualStrings("Hashable", trait_decl.name);
+    try testing.expectEqual(@as(usize, 1), trait_decl.methods.len);
+    try testing.expectEqualStrings("hash", trait_decl.methods[0].name);
+    try testing.expectEqual(@as(usize, 1), trait_decl.methods[0].params.len);
+    _ = try expectIdentType(trait_decl.methods[0].params[0].type_ann, "Self");
+
+    const impl_decl = try moduleImpl(result.module, 1);
+    try testing.expectEqualStrings("Hashable", impl_decl.trait_name);
+    _ = try expectIdentType(impl_decl.type_expr, "i64");
+    try testing.expectEqual(@as(usize, 1), impl_decl.methods.len);
+    try testing.expectEqualStrings("hash", impl_decl.methods[0].name);
+}
+
+test "traits: constrained type params parse" {
+    var result = try parseSource(
+        \\fn dedup<T: Hash + Eq>(x: T) -> T {
+        \\    return x
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    try testing.expectEqual(@as(usize, 1), decl.type_params.len);
+    try testing.expectEqualStrings("T", decl.type_params[0].name);
+    try testing.expectEqual(@as(usize, 2), decl.type_params[0].constraints.len);
+    try testing.expectEqualStrings("Hash", decl.type_params[0].constraints[0].name);
+    try testing.expectEqualStrings("Eq", decl.type_params[0].constraints[1].name);
+}
+
+test "traits: trait method effects parse" {
+    var result = try parseSource(
+        \\trait Logger {
+        \\    fn write(self: Self, s: str) !io !alloc -> unit
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const trait_decl = try moduleTrait(result.module, 0);
+    try testing.expectEqual(@as(usize, 1), trait_decl.methods.len);
+    try testing.expectEqual(@as(usize, 2), trait_decl.methods[0].effects.len);
+    try testing.expectEqualStrings("io", trait_decl.methods[0].effects[0].name);
+    try testing.expectEqualStrings("alloc", trait_decl.methods[0].effects[1].name);
+}
+
+test "traits: UFCS qualified call parses as qualified_call" {
+    var result = try parseSource(
+        \\fn main() -> i64 {
+        \\    return Hash::hash(7)
+        \\}
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const decl = try moduleFn(result.module, 0);
+    const call = try expectQualifiedCall(decl.body.stmts[0].return_.value);
+    try testing.expectEqualStrings("Hash", call.trait_name.name);
+    try testing.expectEqualStrings("hash", call.method_name.name);
+    try testing.expectEqual(@as(usize, 1), call.args.len);
+}
+
+test "traits: generic impl syntax is rejected" {
+    var result = try parseSource(
+        \\impl<T> Hash for T {
+        \\    fn hash(self: Self) -> i64 {
+        \\        return 0
+        \\    }
+        \\}
+    );
+    defer result.deinit();
+    try testing.expect(result.errors.len > 0);
 }

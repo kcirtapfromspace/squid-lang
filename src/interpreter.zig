@@ -192,7 +192,7 @@ const Interpreter = struct {
                 .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) {
                     return .{ .decl = fn_decl, .decl_index = @intCast(decl_index) };
                 },
-                .enum_, .import => {},
+                .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -207,7 +207,7 @@ const Interpreter = struct {
                 .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) {
                     return .{ .decl = enum_decl, .decl_index = @intCast(decl_index) };
                 },
-                .fn_, .import => {},
+                .fn_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -515,6 +515,7 @@ const Interpreter = struct {
                 }
             },
             .call => |node| return try self.evalCall(frame, expr, node),
+            .qualified_call => |node| return try self.evalQualifiedCall(frame, expr, node),
             .variant_ctor => |node| return try self.evalVariantCtor(frame, node),
             .match_ => |node| return try self.evalMatch(frame, node),
         }
@@ -656,6 +657,10 @@ const Interpreter = struct {
             }
         }
 
+        if (self.check_result.impl_call_instantiations.get(call_expr_ptr) != null) {
+            return try self.evalImplCall(frame, call_expr_ptr, node.args, node.span);
+        }
+
         const decl_info = self.lookupFn(node.callee.name);
         if (decl_info == null and builtins.lookup(node.callee.name) == null) {
             return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, node.callee.span) } };
@@ -686,6 +691,58 @@ const Interpreter = struct {
             return try self.callFunction(fn_info.decl, fn_info.decl_index, arg_values, node.span);
         }
         return try self.evalBuiltin(call_expr_ptr, node.callee.name, arg_values, self.fileSpanForFrame(frame, node.span));
+    }
+
+    fn evalQualifiedCall(
+        self: *Interpreter,
+        frame: *Frame,
+        call_expr_ptr: *const ast.Expr,
+        node: ast.QualifiedCallExpr,
+    ) anyerror!Outcome {
+        return self.evalImplCall(frame, call_expr_ptr, node.args, node.span);
+    }
+
+    fn evalImplCall(
+        self: *Interpreter,
+        frame: *Frame,
+        call_expr_ptr: *const ast.Expr,
+        args: []const *const ast.Expr,
+        call_span: Span,
+    ) anyerror!Outcome {
+        const inst = self.check_result.impl_call_instantiations.get(call_expr_ptr) orelse {
+            return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, call_span) } };
+        };
+        const arg_result = try self.evalCallArgs(frame, args);
+        const arg_values = switch (arg_result) {
+            .outcome => |outcome| return outcome,
+            .values => |values| values,
+        };
+        defer self.freeArgValues(arg_values);
+
+        const impl_decl_index = if (inst.key) |key|
+            key.impl_decl_index
+        else blk: {
+            const receiver_type = try self.substituteType(inst.receiver_type);
+            break :blk self.lookupImplDeclIndex(inst.trait_decl_index, receiver_type) orelse {
+                return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, call_span) } };
+            };
+        };
+        const impl_decl = switch (self.module.decls[impl_decl_index]) {
+            .impl => |*decl| decl,
+            else => unreachable,
+        };
+        const method = self.lookupImplMethod(impl_decl, inst.method_name) orelse {
+            return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, call_span) } };
+        };
+
+        if (self.isSyntheticStrHash(impl_decl, method)) {
+            if (arg_values.len != 1 or arg_values[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = self.fileSpanForFrame(frame, call_span) } };
+            }
+            return .{ .value = .{ .int = @bitCast(strHash(arg_values[0].str)) } };
+        }
+
+        return self.callFunction(method, impl_decl_index, arg_values, call_span);
     }
 
     fn evalCallArgs(self: *Interpreter, frame: *Frame, args: []const *const ast.Expr) anyerror!ArgValuesResult {
@@ -1399,7 +1456,100 @@ const Interpreter = struct {
         }
         return out;
     }
+
+    fn substituteType(self: *Interpreter, ty: *const type_check.Type) Allocator.Error!*const type_check.Type {
+        const active_decl = self.active_fn_decl_index orelse return ty;
+        return type_check.instantiate(self.value_alloc, .fn_, active_decl, self.active_type_args, ty);
+    }
+
+    fn lookupImplDeclIndex(self: *const Interpreter, trait_decl_index: u32, receiver_type: *const type_check.Type) ?u32 {
+        const trait_name = switch (self.module.decls[trait_decl_index]) {
+            .trait_ => |decl| decl.name,
+            else => return null,
+        };
+        for (self.module.decls, 0..) |decl, i| {
+            const impl_decl = switch (decl) {
+                .impl => |node| node,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, impl_decl.trait_name, trait_name)) continue;
+            if (self.typeExprMatchesType(impl_decl.type_expr, receiver_type)) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn lookupImplMethod(self: *const Interpreter, impl_decl: *const ast.ImplDecl, method_name: []const u8) ?*const ast.FnDecl {
+        _ = self;
+        for (impl_decl.methods) |*method| {
+            if (std.mem.eql(u8, method.name, method_name)) return method;
+        }
+        return null;
+    }
+
+    fn typeExprMatchesType(self: *const Interpreter, type_expr: ast.TypeExpr, ty: *const type_check.Type) bool {
+        return switch (type_expr) {
+            .fn_ => false,
+            .ident => |ident| self.identTypeExprMatchesType(ident, ty),
+        };
+    }
+
+    fn identTypeExprMatchesType(self: *const Interpreter, ident: ast.IdentTypeExpr, ty: *const type_check.Type) bool {
+        if (std.mem.eql(u8, ident.name, "i64")) return ty.* == .i64_;
+        if (std.mem.eql(u8, ident.name, "bool")) return ty.* == .bool_;
+        if (std.mem.eql(u8, ident.name, "str")) return ty.* == .str_;
+        if (std.mem.eql(u8, ident.name, "unit")) return ty.* == .unit_;
+        if (std.mem.eql(u8, ident.name, "allocator")) return ty.* == .allocator_;
+        if (std.mem.eql(u8, ident.name, "Vec")) return switch (ty.*) {
+            .builtin_vec => |vec_ty| ident.args.len == 1 and self.typeExprMatchesType(ident.args[0], vec_ty.elem),
+            else => false,
+        };
+        if (std.mem.eql(u8, ident.name, "HashMap")) return switch (ty.*) {
+            .builtin_hashmap => |map_ty| ident.args.len == 2 and
+                self.typeExprMatchesType(ident.args[0], map_ty.key) and
+                self.typeExprMatchesType(ident.args[1], map_ty.value),
+            else => false,
+        };
+        return switch (ty.*) {
+            .enum_ => |enum_ty| blk: {
+                const enum_decl = switch (self.module.decls[enum_ty.decl_index]) {
+                    .enum_ => |decl| decl,
+                    else => break :blk false,
+                };
+                if (!std.mem.eql(u8, enum_decl.name, ident.name)) break :blk false;
+                if (ident.args.len != enum_ty.type_args.len) break :blk false;
+                for (ident.args, enum_ty.type_args) |arg_expr, arg_ty| {
+                    if (!self.typeExprMatchesType(arg_expr, arg_ty)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn isSyntheticStrHash(self: *const Interpreter, impl_decl: *const ast.ImplDecl, method: *const ast.FnDecl) bool {
+        _ = self;
+        return impl_decl.synthetic and
+            std.mem.eql(u8, impl_decl.trait_name, "Hash") and
+            std.mem.eql(u8, method.name, "hash") and
+            typeExprIsName(impl_decl.type_expr, "str");
+    }
 };
+
+fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
+    return switch (type_expr) {
+        .ident => |ident| ident.args.len == 0 and std.mem.eql(u8, ident.name, name),
+        .fn_ => false,
+    };
+}
+
+fn strHash(bytes: []const u8) u64 {
+    var hash: u64 = 14695981039346656037;
+    for (bytes) |b| {
+        hash ^= b;
+        hash *%= 1099511628211;
+    }
+    return hash;
+}
 
 fn valueEqual(lhs: Value, rhs: Value) ?bool {
     return switch (lhs) {
@@ -1609,6 +1759,7 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .binary => |n| n.span,
         .unary => |n| n.span,
         .call => |n| n.span,
+        .qualified_call => |n| n.span,
         .variant_ctor => |n| n.span,
         .match_ => |n| n.span,
     };
@@ -1690,7 +1841,7 @@ fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
                 if (std.mem.eql(u8, enum_decl.name, "Option")) option_decl_index = @intCast(i);
                 if (std.mem.eql(u8, enum_decl.name, "NumError")) num_error_decl_index = @intCast(i);
             },
-            .fn_, .import => {},
+            .fn_, .trait_, .impl, .import => {},
         }
     }
     return .{
