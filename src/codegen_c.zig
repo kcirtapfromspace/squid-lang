@@ -141,6 +141,7 @@ const Codegen = struct {
     check_result: *const type_check.StaticCheckResult,
 
     i64_type: *const Type,
+    u64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
     allocator_type: *const Type,
@@ -187,6 +188,7 @@ const Codegen = struct {
             .ast_module = ast_module,
             .check_result = check_result,
             .i64_type = undefined,
+            .u64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
             .allocator_type = undefined,
@@ -195,6 +197,7 @@ const Codegen = struct {
             .fn_table = std.StringHashMap(FnInfo).init(arena),
         };
         cg.i64_type = try cg.allocType(.i64_);
+        cg.u64_type = try cg.allocType(.u64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
         cg.allocator_type = try cg.allocType(.allocator_);
@@ -501,7 +504,18 @@ const Codegen = struct {
 
     fn lowerExpr(self: *Codegen, expr: *const ast.Expr) anyerror!ExprValue {
         return switch (expr.*) {
-            .int_lit => |node| .{ .code = try std.fmt.allocPrint(self.arena, "INT64_C({d})", .{node.value}), .ty = self.i64_type },
+            .int_lit => |node| blk: {
+                if (node.is_unsigned) {
+                    break :blk .{
+                        .code = try std.fmt.allocPrint(self.arena, "UINT64_C({d})", .{node.value}),
+                        .ty = self.u64_type,
+                    };
+                }
+                break :blk .{
+                    .code = try std.fmt.allocPrint(self.arena, "INT64_C({d})", .{node.value}),
+                    .ty = self.i64_type,
+                };
+            },
             .bool_lit => |node| .{ .code = if (node.value) "1" else "0", .ty = self.bool_type },
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
@@ -699,37 +713,62 @@ const Codegen = struct {
         lhs = try self.materialize(lhs, "lhs");
         var rhs = try self.lowerExpr(node.rhs);
         rhs = try self.materialize(rhs, "rhs");
+        const lhs_ty = try self.substitute(lhs.ty);
+        const is_unsigned = lhs_ty.* == .u64_;
         const result_ty = switch (node.op) {
             .lt, .lte, .gt, .gte, .eq, .neq => self.bool_type,
-            else => self.i64_type,
+            else => lhs_ty,
         };
 
         switch (node.op) {
             .add, .sub, .mul_ => {
                 const out = try self.tempName("ovf");
-                const builtin = switch (node.op) {
-                    .add => "__builtin_add_overflow",
-                    .sub => "__builtin_sub_overflow",
-                    .mul_ => "__builtin_mul_overflow",
-                    else => unreachable,
-                };
-                try self.line("int64_t {s};", .{out});
-                try self.line("if ({s}({s}, {s}, &{s})) squid_integer_overflow({d}, {d});", .{
-                    builtin,
-                    lhs.code,
-                    rhs.code,
-                    out,
-                    node.span.start,
-                    node.span.end,
-                });
-                return .{ .code = out, .ty = self.i64_type };
+                if (is_unsigned) {
+                    const builtin = switch (node.op) {
+                        .add => "__builtin_uaddll_overflow",
+                        .sub => "__builtin_usubll_overflow",
+                        .mul_ => "__builtin_umulll_overflow",
+                        else => unreachable,
+                    };
+                    const tmp = try self.tempName("ovf_tmp");
+                    try self.line("uint64_t {s};", .{out});
+                    try self.line("unsigned long long {s};", .{tmp});
+                    try self.line("if ({s}((unsigned long long){s}, (unsigned long long){s}, &{s})) squid_integer_overflow({d}, {d});", .{
+                        builtin,
+                        lhs.code,
+                        rhs.code,
+                        tmp,
+                        node.span.start,
+                        node.span.end,
+                    });
+                    try self.line("{s} = (uint64_t){s};", .{ out, tmp });
+                } else {
+                    const builtin = switch (node.op) {
+                        .add => "__builtin_add_overflow",
+                        .sub => "__builtin_sub_overflow",
+                        .mul_ => "__builtin_mul_overflow",
+                        else => unreachable,
+                    };
+                    try self.line("int64_t {s};", .{out});
+                    try self.line("if ({s}({s}, {s}, &{s})) squid_integer_overflow({d}, {d});", .{
+                        builtin,
+                        lhs.code,
+                        rhs.code,
+                        out,
+                        node.span.start,
+                        node.span.end,
+                    });
+                }
+                return .{ .code = out, .ty = lhs_ty };
             },
             .div_, .rem_ => {
                 const out = try self.tempName("div");
                 try self.line("if ({s} == 0) squid_divide_by_zero({d}, {d});", .{ rhs.code, node.span.start, node.span.end });
-                try self.line("if ({s} == INT64_MIN && {s} == -1) squid_division_overflow({d}, {d});", .{ lhs.code, rhs.code, node.span.start, node.span.end });
-                try self.line("int64_t {s} = {s} {s} {s};", .{ out, lhs.code, if (node.op == .div_) "/" else "%", rhs.code });
-                return .{ .code = out, .ty = self.i64_type };
+                if (!is_unsigned) {
+                    try self.line("if ({s} == INT64_MIN && {s} == -1) squid_division_overflow({d}, {d});", .{ lhs.code, rhs.code, node.span.start, node.span.end });
+                }
+                try self.line("{s} {s} = {s} {s} {s};", .{ try self.cType(lhs_ty, .value), out, lhs.code, if (node.op == .div_) "/" else "%", rhs.code });
+                return .{ .code = out, .ty = lhs_ty };
             },
             .bit_and_, .bit_or_, .bit_xor_ => {
                 const op = switch (node.op) {
@@ -738,17 +777,38 @@ const Codegen = struct {
                     .bit_xor_ => "^",
                     else => unreachable,
                 };
-                return self.simpleTemp(self.i64_type, "bit", "({s} {s} {s})", .{ lhs.code, op, rhs.code });
+                return self.simpleTemp(lhs_ty, "bit", "({s} {s} {s})", .{ lhs.code, op, rhs.code });
             },
-            .shl_, .shr_ => {
+            .shl_, .shr_, .lshr_ => {
                 const out = try self.tempName("shift");
-                try self.line("if ({s} < 0 || {s} >= 64) squid_shift_out_of_range({d}, {d});", .{ rhs.code, rhs.code, node.span.start, node.span.end });
-                if (node.op == .shl_) {
-                    try self.line("int64_t {s} = (int64_t)((uint64_t){s} << {s});", .{ out, lhs.code, rhs.code });
+                if (is_unsigned) {
+                    try self.line("if ({s} >= UINT64_C(64)) squid_shift_out_of_range({d}, {d});", .{ rhs.code, node.span.start, node.span.end });
                 } else {
-                    try self.line("int64_t {s} = {s} >> {s};", .{ out, lhs.code, rhs.code });
+                    try self.line("if ({s} < 0 || {s} >= 64) squid_shift_out_of_range({d}, {d});", .{ rhs.code, rhs.code, node.span.start, node.span.end });
                 }
-                return .{ .code = out, .ty = self.i64_type };
+                if (node.op == .shl_) {
+                    if (is_unsigned) {
+                        try self.line("uint64_t {s} = {s} << {s};", .{ out, lhs.code, rhs.code });
+                    } else {
+                        try self.line("int64_t {s} = (int64_t)((uint64_t){s} << {s});", .{ out, lhs.code, rhs.code });
+                    }
+                } else if (node.op == .lshr_) {
+                    if (is_unsigned) {
+                        try self.line("uint64_t {s} = {s} >> {s};", .{ out, lhs.code, rhs.code });
+                    } else {
+                        const bits = try self.tempName("shift_bits");
+                        try self.line("uint64_t {s} = ((uint64_t){s}) >> {s};", .{ bits, lhs.code, rhs.code });
+                        try self.line("int64_t {s};", .{out});
+                        try self.line("memcpy(&{s}, &{s}, sizeof({s}));", .{ out, bits, out });
+                    }
+                } else {
+                    if (is_unsigned) {
+                        try self.line("uint64_t {s} = {s} >> {s};", .{ out, lhs.code, rhs.code });
+                    } else {
+                        try self.line("int64_t {s} = {s} >> {s};", .{ out, lhs.code, rhs.code });
+                    }
+                }
+                return .{ .code = out, .ty = lhs_ty };
             },
             .lt, .lte, .gt, .gte => {
                 const op = switch (node.op) {
@@ -777,6 +837,7 @@ const Codegen = struct {
     fn lowerUnary(self: *Codegen, node: ast.UnaryExpr) !ExprValue {
         var value = try self.lowerExpr(node.operand);
         value = try self.materialize(value, "un");
+        const value_ty = try self.substitute(value.ty);
         return switch (node.op) {
             .neg => blk: {
                 const out = try self.tempName("neg");
@@ -789,7 +850,7 @@ const Codegen = struct {
                 });
                 break :blk .{ .code = out, .ty = self.i64_type };
             },
-            .bitnot => self.simpleTemp(self.i64_type, "bitnot", "(~{s})", .{value.code}),
+            .bitnot => self.simpleTemp(value_ty, "bitnot", "(~{s})", .{value.code}),
         };
     }
 
@@ -912,6 +973,18 @@ const Codegen = struct {
         }
         if (std.mem.eql(u8, name, "now")) {
             return .{ .code = "squid_now()", .ty = self.i64_type };
+        }
+        if (std.mem.eql(u8, name, "u64_to_i64")) {
+            const out = try self.tempName("u64_to_i64");
+            try self.line("int64_t {s};", .{out});
+            try self.line("memcpy(&{s}, &{s}, sizeof({s}));", .{ out, args[0].code, out });
+            return .{ .code = out, .ty = self.i64_type };
+        }
+        if (std.mem.eql(u8, name, "i64_to_u64")) {
+            const out = try self.tempName("i64_to_u64");
+            try self.line("uint64_t {s};", .{out});
+            try self.line("memcpy(&{s}, &{s}, sizeof({s}));", .{ out, args[0].code, out });
+            return .{ .code = out, .ty = self.u64_type };
         }
         if (std.mem.eql(u8, name, "str_len")) {
             const s = try self.materialize(args[0], "str");
@@ -1348,7 +1421,7 @@ const Codegen = struct {
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: ExprValue, rhs: ExprValue) anyerror!ExprValue {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .bool_, .allocator_ => self.simpleTemp(self.bool_type, "eq", "({s} == {s})", .{ lhs.code, rhs.code }),
+            .i64_, .u64_, .bool_, .allocator_ => self.simpleTemp(self.bool_type, "eq", "({s} == {s})", .{ lhs.code, rhs.code }),
             .str_ => {
                 const l = try self.materialize(lhs, "eqs");
                 const r = try self.materialize(rhs, "eqs");
@@ -1705,6 +1778,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_ => "int64_t",
+            .u64_ => "uint64_t",
             .bool_ => "int8_t",
             .str_ => "SquidStr",
             .allocator_ => "SquidAllocator*",
@@ -1778,7 +1852,7 @@ const Codegen = struct {
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .bool_, .allocator_ => 1,
             .str_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .fn_ => 2,
@@ -1794,7 +1868,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -1838,6 +1912,7 @@ const Codegen = struct {
         }
 
         if (std.mem.eql(u8, type_expr.name, "i64")) return self.i64_type;
+        if (std.mem.eql(u8, type_expr.name, "u64")) return self.u64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
@@ -1871,7 +1946,7 @@ const Codegen = struct {
     fn equalitySupportedInner(self: *Codegen, ty: *const Type, stack: *std.ArrayList(EnumKey)) !bool {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .bool_, .str_, .allocator_ => true,
+            .i64_, .u64_, .bool_, .str_, .allocator_ => true,
             .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
@@ -2108,6 +2183,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         switch (concrete.*) {
             .i64_ => try out_writer.writeAll("i64"),
+            .u64_ => try out_writer.writeAll("u64"),
             .bool_ => try out_writer.writeAll("bool"),
             .str_ => try out_writer.writeAll("str"),
             .allocator_ => try out_writer.writeAll("allocator"),
@@ -2359,6 +2435,7 @@ fn hashMapKeyKind(ty: *const Type) u32 {
     return switch (ty.*) {
         .i64_ => 0,
         .str_ => 1,
+        .u64_ => 2,
         else => unreachable,
     };
 }
@@ -2372,7 +2449,7 @@ fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
 
 fn containsTypeParam(ty: *const Type) bool {
     return switch (ty.*) {
-        .i64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
+        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
         .type_param => true,
         .builtin_vec => |vec_ty| containsTypeParam(vec_ty.elem),
         .builtin_hashmap => |map_ty| containsTypeParam(map_ty.key) or containsTypeParam(map_ty.value),

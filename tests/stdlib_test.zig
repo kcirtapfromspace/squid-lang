@@ -205,7 +205,7 @@ test "parser injects Phase 19 traits and impls at locked indices" {
         \\fn main() -> i64 { return 0 }
     );
     defer parsed.deinit();
-    try testing.expect(parsed.parse_result.module.decls.len >= 21);
+    try testing.expect(parsed.parse_result.module.decls.len >= 23);
 
     const hash_trait = switch (parsed.parse_result.module.decls[15]) {
         .trait_ => |decl| decl,
@@ -227,6 +227,8 @@ test "parser injects Phase 19 traits and impls at locked indices" {
         .{ 18, "Eq", "i64", "eq" },
         .{ 19, "Hash", "str", "hash" },
         .{ 20, "Eq", "str", "eq" },
+        .{ 21, "Hash", "u64", "hash" },
+        .{ 22, "Eq", "u64", "eq" },
     }) |expected| {
         const impl_decl = switch (parsed.parse_result.module.decls[expected[0]]) {
             .impl => |decl| decl,
@@ -441,6 +443,8 @@ test "collections builtins are present" {
         "hashmap_get",
         "hashmap_len",
         "hashmap_free",
+        "u64_to_i64",
+        "i64_to_u64",
     }) |name| {
         try testing.expect(squid.lookup(name) != null);
     }
@@ -457,6 +461,8 @@ test "collections lookupIndex returns stable builtin positions" {
     try testing.expectEqual(@as(?u32, 26), squid.lookupIndex("spawn_process"));
     try testing.expectEqual(@as(?u32, 27), squid.lookupIndex("write_file"));
     try testing.expectEqual(@as(?u32, 28), squid.lookupIndex("closure_free"));
+    try testing.expectEqual(@as(?u32, 33), squid.lookupIndex("u64_to_i64"));
+    try testing.expectEqual(@as(?u32, 34), squid.lookupIndex("i64_to_u64"));
 }
 
 test "closure_free builtin signature and fn constraint are locked" {
@@ -467,6 +473,20 @@ test "closure_free builtin signature and fn constraint are locked" {
     try testing.expectEqual(squid.BuiltinTypeRef.allocator_, b.params[0]);
     try testing.expectEqual(squid.BuiltinTypeRef.unit_, b.return_type);
     try testing.expect(b.effects.contains(.alloc));
+}
+
+test "u64 conversion builtin signatures are locked" {
+    const to_i64 = squid.lookup("u64_to_i64") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), to_i64.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.u64_}, to_i64.params);
+    try testing.expectEqual(squid.BuiltinTypeRef.i64_, to_i64.return_type);
+    try testing.expect(to_i64.effects.eql(.empty));
+
+    const to_u64 = squid.lookup("i64_to_u64") orelse return error.MissingBuiltin;
+    try testing.expectEqual(@as(usize, 0), to_u64.type_params.len);
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.i64_}, to_u64.params);
+    try testing.expectEqual(squid.BuiltinTypeRef.u64_, to_u64.return_type);
+    try testing.expect(to_u64.effects.eql(.empty));
 }
 
 test "vec_new builtin signature shape" {

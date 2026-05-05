@@ -68,7 +68,20 @@ fn expectIdentExpr(expr: *const squid.Expr, name: []const u8) !void {
 
 fn expectIntExpr(expr: *const squid.Expr, value: i64) !void {
     switch (expr.*) {
-        .int_lit => |int_lit| try testing.expectEqual(value, int_lit.value),
+        .int_lit => |int_lit| {
+            try testing.expectEqual(@as(u64, @intCast(value)), int_lit.value);
+            try testing.expect(!int_lit.is_unsigned);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectUnsignedIntExpr(expr: *const squid.Expr, value: u64) !void {
+    switch (expr.*) {
+        .int_lit => |int_lit| {
+            try testing.expectEqual(value, int_lit.value);
+            try testing.expect(int_lit.is_unsigned);
+        },
         else => return error.TestUnexpectedResult,
     }
 }
@@ -278,6 +291,25 @@ test "binary precedence and associativity" {
         .binary => |eq| try testing.expectEqual(squid.BinaryOp.eq, eq.op),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "unsigned int literal and logical shift parse" {
+    const src =
+        \\fn main() -> u64 {
+        \\    return 18446744073709551615u >>> 1u
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const main_fn = try moduleFn(result.module, 0);
+    _ = try expectIdentType(main_fn.return_type, "u64");
+    const ret = main_fn.body.stmts[0].return_.value;
+    const shift = try expectBinaryExpr(ret, .lshr_);
+    try expectUnsignedIntExpr(shift.lhs, std.math.maxInt(u64));
+    try expectUnsignedIntExpr(shift.rhs, 1);
 }
 
 test "phase 13 operator precedence and bitnot" {

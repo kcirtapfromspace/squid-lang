@@ -404,6 +404,73 @@ test "right shift is arithmetic for negative i64" {
     try expectOk(testing.allocator, source, -5);
 }
 
+test "u64 arithmetic comparisons and logical shifts evaluate" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let a: u64 = 40u
+        \\    let b: u64 = 2u
+        \\    let sum = a + b
+        \\    let prod = sum * 2u
+        \\    let div = prod / 2u
+        \\    let mask = (255u & 63u) ^ 21u
+        \\    let shifted = (21u << 1u) >>> 0u
+        \\    if sum == 42u {
+        \\        if prod > div {
+        \\            return u64_to_i64(mask + shifted - 42u)
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    ;
+    try expectOk(testing.allocator, source, 42);
+}
+
+test "u64 conversions preserve bit patterns at max boundary" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let max = i64_to_u64(-1)
+        \\    if max == 18446744073709551615u {
+        \\        return u64_to_i64(max)
+        \\    }
+        \\    return 0
+        \\}
+        \\
+    , -1);
+}
+
+test "u64 bitnot and logical right shift evaluate" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let max = ~0u
+        \\    let top = max >>> 63u
+        \\    return u64_to_i64(top)
+        \\}
+        \\
+    , 1);
+}
+
+test "u64 multiply overflow traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let max = 18446744073709551615u
+        \\    return u64_to_i64(max * 2u)
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .integer_overflow, "max * 2u");
+}
+
+test "u64 shift out of range traps" {
+    const source =
+        \\fn main() -> i64 {
+        \\    return u64_to_i64(1u << 64u)
+        \\}
+        \\
+    ;
+    try expectRuntimeErrorAt(testing.allocator, source, .shift_out_of_range, "1u << 64u");
+}
+
 test "undefined identifier" {
     const source =
         \\fn main() -> i64 {
@@ -2165,6 +2232,25 @@ test "collections: hashmap roundtrip i64 to i64" {
     , 9);
 }
 
+test "collections: hashmap roundtrip u64 to str" {
+    try expectOk(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(u64, str) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, i64_to_u64(-1), "max")
+        \\    hashmap_insert(m, 42u, "answer")
+        \\    let a = option_unwrap_or(hashmap_get(m, 18446744073709551615u), "missing")
+        \\    let b = option_unwrap_or(hashmap_get(m, 42u), "missing")
+        \\    hashmap_free(m)
+        \\    if a == "max" {
+        \\        if b == "answer" {
+        \\            return 42
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    , 42);
+}
+
 test "collections: hashmap roundtrip str to i64" {
     try expectOk(testing.allocator,
         \\fn main() !alloc -> i64 {
@@ -2267,6 +2353,17 @@ test "traits: synthetic str hash dispatches through runtime FNV helper" {
         \\    return 0
         \\}
     , 42);
+}
+
+test "traits: synthetic u64 Hash and Eq impls dispatch" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if Eq::eq(18446744073709551615u, i64_to_u64(-1)) {
+        \\        return Hash::hash(18446744073709551615u)
+        \\    }
+        \\    return 0
+        \\}
+    , -1);
 }
 
 test "traits: generic Hash and Eq constraints run through HashMap" {

@@ -36,6 +36,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 17 | Effect polymorphism (Open Question #2): implicit row-polymorphism for stdlib helper callbacks via internal `effect_polymorphic` flag on `Type.FnType` (parser-unsettable; `formatType` drops it; `equal` ignores it) + helper-call effect set = helper's declared ∪ callback's actual + 4 Phase 16 helpers' callbacks now accept any effect set + new `vec_each<T>(v, f: fn(T) -> unit)` at synth-decl [14] | done | Phase 17 commit |
 | 18 | UTF-8 codepoint iteration: 4 new builtins (`str_codepoint_at`, `str_codepoint_byte_count`, `str_is_valid_utf8`, `str_codepoint_count`) + strict RFC 3629 (overlong / surrogate / > 0x10FFFF rejected) + permissive invalid-byte handling (Option.none / 0 / false) + whole-string `codepoint_count` returns 0 on invalid + out-tag pattern for `codepoint_at` Option lowering + new `bench/utf8_count` cross-language fixture | done | Phase 18 commit |
 | 19 | Traits / interfaces (type-class-style, monomorphized): `trait` / `impl` / `for` keywords + UFCS `Trait::method(args)` with new `::` token + `<T: TraitA + TraitB>` constraints + Self contextual keyword + 2 stdlib traits (Hash + Eq) at synth-decl [15..16] + 4 stdlib impls for i64/str at [17..20] + ImplMethodKey monomorphization parallel to FnKey + sealed HashMap K (still {i64, str} via stdlib impls only) + 2 new diagnostic codes (TYP_TRAIT_CONSTRAINT_NOT_SATISFIED, TYP_TRAIT_METHOD_AMBIGUOUS) + Round 3 fix-up: incomplete impl rejection + duplicate impl rejection + Self-input requirement | done | Phase 19 commit |
+| 20 | Unsigned integers (u64): new `u64` primitive type + literal suffix `42u` + logical right shift `>>>` + checked arithmetic via `__builtin_u*_overflow` (LLVM `umul.with.overflow.i64` etc.) + zero-only div/rem precheck (no INT64_MIN trap) + `[0, 64)` shift check + bit-reinterpret conversions `u64_to_i64` / `i64_to_u64` + unary `~` accepts both / unary `-` stays i64-only + Hash + Eq impls for u64 at synth-decl [21..22] + HashMap(u64, V) via aliasing-safe runtime path + new `TYP_ARITH_TYPE_MISMATCH` diagnostic | done | Phase 20 commit |
 
 ## Workflow
 
@@ -72,6 +73,48 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 21 kickoff (post-u64)
+
+Phase 20 unsigned integers (u64) is closed. Final test counts: **688/689 default** (+20 from baseline 668), **771/773 LLVM** (+26 from baseline 745).
+
+Phase 20 user-visible surface:
+- New `u64` primitive type. Distinct token, distinct AST `Type.u64_`, distinct codegen path.
+- Literal suffix `42u` (decimal-only; no hex literals in v0). Max u64 = `18446744073709551615u`.
+- Logical right shift `>>>` operator. Distinct `BinaryOp.lshr_`. Lowers to LLVM `LShr` / C unsigned `>>`.
+- Checked u64 arithmetic via `__builtin_uadd_overflow` / `__builtin_usub_overflow` / `__builtin_umul_overflow` (C); LLVM `uadd.with.overflow.i64` / `usub.with.overflow.i64` / `umul.with.overflow.i64`.
+- u64 div/rem prechecks zero divisor only (NO INT64_MIN/-1 trap; unsigned has no signed-overflow).
+- u64 shift prechecks `[0, 64)` range.
+- Conversions `u64_to_i64` / `i64_to_u64` via bitcast (LLVM) / memcpy or union (C). Pure builtins.
+- Unary `~` accepts i64 OR u64; unary `-` stays i64-only (no negation on unsigned).
+- 2 new synthetic impls at [21..22]: `impl Hash for u64`, `impl Eq for u64`.
+- HashMap K extends to {i64, str, u64} via aliasing-safe runtime path (key_kind enum gains u64 variant).
+- 1 new diagnostic code: `TYP_ARITH_TYPE_MISMATCH`. Per-phase counts: 4/19/40/3/7/3 = **76**.
+- NO operator overloading; mixed i64/u64 errors. NO smaller unsigned widths (u8/u16/u32) in v0.
+
+Phase 20 deferrals → Phase 21+:
+- f64 / floating point arithmetic (Phase 21 — separate phase due to NaN handling complexity).
+- Hex literals (0xFF...). Currently decimal-only.
+- Smaller unsigned widths (u8/u16/u32). Defer indefinitely.
+- u64 shift-OOB C-emit parity fixture and direct `i64 >>>` fixture (coverage TODO).
+
+### Phase 21 — recommended scope: f64 / floating point
+
+Adds:
+- New `f64` primitive type.
+- Float literals `1.5`, `1.5e3`, `-0.0`.
+- Float arithmetic operators (probably distinct: `+f`, `-f`, `*f`, `/f` to avoid overloading), or extend existing operators with explicit-type-required.
+- IEEE 754 semantics: NaN, Inf, signed zero. Equality on NaN is false (matches IEEE 754, but breaks `Eq` trait if we impl it).
+- Conversions: `int_to_float(n: i64) -> f64`, `float_to_int(f: f64) -> i64` (truncation), `str_to_float(s: str) -> Result(f64, NumError)`.
+- NO `impl Hash for f64` (NaN equality breaks it). MAYBE `impl Eq for f64` with documented IEEE 754 caveat.
+
+Lean: defer Hash/Eq for f64 entirely (HashMap(f64, V) is bad design anyway). Just ship arithmetic + conversions.
+
+### Closed: Phase 20 design — reference
+
+(See `docs/duck-log.md` lines 16096-16285 for full Round 1 + Round 2 + Round 3 + lock-as-is verdict. Convergence: 0C+8 fixes → fix-and-lock at sub-round 1; R3 lock-as-is.)
+
+### Closed: Phase 19 design — reference (kickoff narrative for posterity)
 
 ## Phase 20 kickoff (post-traits)
 
@@ -859,10 +902,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 19 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, and Phase 19 close commits.
+After Phase 20 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, and Phase 20 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**668/669 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **745/747 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**688/689 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **771/773 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -968,7 +1011,12 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc run` on a fixture using `Hash::hash(42)` returns `42` (Phase 19: stdlib Hash impl for i64).
 - `./zig-out/bin/squidc run bench/dedup_traits/dedup_traits.sq` prints `5` (Phase 19: trait-constrained dedup).
 
-If any of those aren't true, fix that before starting Phase 20 (unsigned ints + floats).
+- `./zig-out/bin/squidc check` on `let x: u64 = 5u; let y: i64 = x + 1` errors with `TYP_ARITH_TYPE_MISMATCH` (Phase 20: mixed types rejected).
+- `./zig-out/bin/squidc run` on `i64_to_u64(0 - 1)` returns `18446744073709551615` (Phase 20: bit reinterpret).
+- `./zig-out/bin/squidc run` on `let x: u64 = 1u; x >>> 0` returns `1u` typed result.
+- `./zig-out/bin/squidc check` on `HashMap(u64, str)` typechecks (Phase 20: K extends with u64).
+
+If any of those aren't true, fix that before starting Phase 21 (f64 / floats).
 
 ## Phase 2 errata (for posterity)
 

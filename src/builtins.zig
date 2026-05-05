@@ -3,6 +3,7 @@ const effect_check = @import("effect_check.zig");
 
 pub const BuiltinTypeRef = union(enum) {
     i64_,
+    u64_,
     bool_,
     str_,
     allocator_,
@@ -140,6 +141,8 @@ pub const all = [_]Builtin{
     .{ .name = "str_codepoint_byte_count", .type_params = &.{}, .params = &.{ .str_, .i64_ }, .return_type = .i64_, .effects = .empty },
     .{ .name = "str_is_valid_utf8", .type_params = &.{}, .params = &.{.str_}, .return_type = .bool_, .effects = .empty },
     .{ .name = "str_codepoint_count", .type_params = &.{}, .params = &.{.str_}, .return_type = .i64_, .effects = .empty },
+    .{ .name = "u64_to_i64", .type_params = &.{}, .params = &.{.u64_}, .return_type = .i64_, .effects = .empty },
+    .{ .name = "i64_to_u64", .type_params = &.{}, .params = &.{.i64_}, .return_type = .u64_, .effects = .empty },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

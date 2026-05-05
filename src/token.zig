@@ -36,9 +36,11 @@ pub const TokenKind = enum {
     caret,
     lshift,
     rshift,
+    rshift_logical,
     tilde,
 
     int_lit,
+    int_lit_unsigned,
     str_lit,
 
     kw_fn,

@@ -171,6 +171,22 @@ test "codegen-c: phase 13 arithmetic divide_by_zero parity" {
     try assertParity(testing.allocator, "tests/cases/codegen_c/arith_phase13_emit_c.sq");
 }
 
+test "codegen-c: u64 arithmetic and logical shift parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_ops.sq");
+}
+
+test "codegen-c: u64 bit reinterpret conversions parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_conversions.sq");
+}
+
+test "codegen-c: HashMap(u64, str) parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_hashmap.sq");
+}
+
+test "codegen-c: u64 multiply overflow parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_mul_overflow.sq");
+}
+
 test "codegen-c: defer shadow binding_mark parity" {
     try assertParity(testing.allocator, "tests/cases/codegen_c/defer_shadow_emit_c.sq");
 }

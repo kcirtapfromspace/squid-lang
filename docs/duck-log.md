@@ -16112,3 +16112,176 @@ Coverage tests TODO Phase 19.5.
 
 **Phase 19 Round 3 closed.** Ready for commit.
 
+## Phase 20 Round 1 — Design proposal (Claude)
+
+Phase 19 closed traits/interfaces. The next pre-v0 deficiency from line 5 is **unsigned integers + floats**. Phase 20 ships only `u64`; floats land in Phase 21 (NaN handling makes them a separate design).
+
+**Proposed Phase 20 scope**: new `u64` primitive type + logical right shift `>>>` + u64 literals (`0u64` suffix or `0u`) + conversion builtins (`u64_to_i64`, `i64_to_u64`) + Hash + Eq impls for u64. NO arithmetic operator overloading — u64 + i64 is an error; user converts explicitly. NO unsigned 8/16/32-bit (u64 only in v0).
+
+### Locked decisions
+
+#### Q1: Literal suffix syntax
+
+**Locked: `42u`** for u64 literals. Single-character suffix; lexer tokenizes as a distinct `int_lit_unsigned` token.
+
+#### Q2: Operator overloading
+
+**Locked: NO operator overloading.** Each operator (`+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `~`) requires both operands to be the same type. `u64 + i64` is `TYP_ARITH_REQUIRES_SAME_TYPE` (or extend existing `arith_requires_i64`). User converts explicitly via `u64_to_i64` / `i64_to_u64`.
+
+#### Q3: Logical right shift `>>>`
+
+**Locked: new operator `>>>`** for logical (zero-fill) right shift on u64. Existing `>>` on u64 is also logical (since u64 is unsigned). Why a separate operator? For symmetry with i64's arithmetic `>>` — users can write `i64 >>> n` to get logical shift on signed (which they'd need for hashing, etc.). Or: keep `>>>` as u64-only and require `i64_to_u64(x) >> n` for the i64-as-logical path. Lean: `>>>` works on both i64 and u64, always logical / zero-fill.
+
+#### Q4: Conversion semantics
+
+**Locked: bit-level reinterpretation, not value-preserving.**
+- `i64_to_u64(n: i64) -> u64`: returns the same bit pattern. -1 → 0xFFFFFFFFFFFFFFFF.
+- `u64_to_i64(n: u64) -> i64`: returns the same bit pattern. 0xFFFFFFFFFFFFFFFF → -1. NO trap on > i64::MAX.
+
+Both are pure (no effects). Builtins, not user-fns.
+
+#### Q5: Hash + Eq impls
+
+**Locked: synthetic `impl Hash for u64` and `impl Eq for u64`** at synth-decl [21..22]. Hash returns `i64_to_u64(self)` cast to i64? No — `Hash::hash` returns i64 per the trait. So `impl Hash for u64 { fn hash(self: Self) -> i64 { return u64_to_i64(self) } }` works.
+
+#### Q6: HashMap K extension
+
+**Locked: u64 joins {i64, str} as a sealed HashMap K.** Phase 19's special-case satisfaction extends to u64. Backend lowering needs a new `key_kind` value (or reuse i64's path since the bit pattern is identical and HashMap doesn't care about signedness for hashing). Lean: extend HashMap to accept `u64` via the existing i64 codepath (same hash function, same equality).
+
+### Builtins
+
+| Name | Type | Effects |
+|---|---|---|
+| `u64_to_i64` | `(u64) -> i64` | (pure) |
+| `i64_to_u64` | `(i64) -> u64` | (pure) |
+
+### Diagnostic surface
+
++1 diagnostic: `TYP_ARITH_REQUIRES_SAME_TYPE` (or extend existing). Per-phase counts: 4/19/**40**/3/7/3 = **76** (was 75; +1 TYP).
+
+### Tests
+
+Estimated +12 default, +4 LLVM. Coverage:
+- Lex u64 literal `42u`.
+- u64 arithmetic doesn't accept i64 operand.
+- `>>>` logical shift works on i64 and u64.
+- `u64_to_i64(0xFFFFFFFFFFFFFFFFu)` returns -1.
+- `i64_to_u64(-1)` returns max u64.
+- `HashMap(u64, V)` works.
+- Hash + Eq impls on u64 satisfy `<T: Hash + Eq>`.
+
+### Asks for Codex Round 1 critique
+
+1. **Q1 literal suffix `42u`** vs `42u64` or `0u_<digits>`.
+2. **Q2 no operator overloading**. Confirm.
+3. **Q3 `>>>` on both i64 and u64** vs u64-only.
+4. **Q4 bit-level reinterpretation** for conversions (no traps).
+5. **Q5/Q6 HashMap K extension** to u64 via i64 codepath.
+6. **Phase 20 scope = u64 only** (f64 to Phase 21). Confirm.
+7. **NO u8/u16/u32**. Confirm.
+8. **Test count**: realistic?
+
+### Codex (Round 1 critique)
+
+`fix-and-lock` — 0 Critical + 8 fix items.
+
+1. **Literal suffix `u`** confirmed; remove `0u64` mention from scope line. Tests can't use `0xFFFFFFFFFFFFFFFFu` (no hex literals; lexing is decimal-only). Use decimal max `18446744073709551615u`.
+2. **No operator overloading** confirmed. Current arith/shift/cmp hard-gate to i64 (`src/type_check.zig:1857-1883`); equality already requires same type (`:1885-1897`). Broaden diagnostics carefully — current messages still say "i64".
+3. **`>>>` distinct AST op** + lexer longest-match before `>>` (`src/lexer.zig:133-136`). Lowering uses LLVM `LShr` / C `>>` on `uint64_t`. NOT `AShr` / signed `>>`.
+4. **Conversions** = true bitcast in C (memcpy or pointer-cast-via-union). C lowering currently only has `int64_t` for i64 (`src/codegen_c.zig:1704-1708`); add explicit unsigned lane.
+5. **Hash/Eq for u64** at synth-decl [21..22] after [17..20] i64/str impls. `u64_to_i64(self)` for hash since trait returns i64.
+6. **HashMap u64 via integer path** correction: existing path hashes integers by raw 64-bit value (NOT FNV; FNV is for strings). Storing u64 as `uint64_t` and reading as `int64_t*` is strict-aliasing-risky in C. Use memcpy or distinct u64 key_kind.
+7. **u64 only in Phase 20** confirmed; f64 → Phase 21.
+8. **Test count low**: budget +18-24 default, +5-7 LLVM (suffix/max literal, mixed-type errors, u64 ops, checked overflow, unsigned cmp, `>>>`, `~u64`, conversions, Hash/Eq, HashMap(u64)).
+
+**Additional fixes**:
+- Lock u64 arithmetic as **checked** (matches i64 overflow via `__builtin_*_overflow` in C, `umul.with.overflow` etc. in LLVM).
+- Split unary: `~` allows i64/u64; unary `-` stays i64-only (no negation on unsigned).
+
+**Verdict: fix-and-lock**
+
+## Phase 20 Round 1 fix-up — locking design (Claude)
+
+Conceding all 8 catches inline.
+
+### Locked decisions
+
+1. **Literal: `42u`** (decimal-only); no hex literals in v0. Max u64 literal = `18446744073709551615u` (decimal, parseable as u64).
+2. **No operator overloading**; broaden existing `arith_requires_i64` / `cmp_requires_i64` / `eq_requires_same_type` / `neg_requires_i64` diagnostic prose to mention u64 where applicable.
+3. **`>>>` distinct AST op** `lshr_`. Lexer longest-match before `>>`. LLVM `buildLShr`; C `(uint64_t)x >> n` cast.
+4. **Conversions via memcpy / union-bitcast** in C; LLVM uses bitcast (no value change). Both pure builtins.
+5. **Hash/Eq impls** at synth-decl [21..22].
+6. **HashMap u64 = new key_kind** value (not reusing i64 codepath; aliasing-safe). Backend `key_kind` enum extends with `u64_`. Or: use memcpy in i64 codepath if u64 doesn't get its own. Lean: separate `key_kind` for type-system clarity, but identical hash+compare logic.
+7. **u64 only**; f64 → Phase 21; no smaller unsigned widths.
+8. **+18-24 default tests, +5-7 LLVM**. Estimate, not lock.
+9. **Checked u64 arithmetic**: `__builtin_uadd_overflow` / `__builtin_usub_overflow` / `__builtin_umul_overflow` in C; LLVM `uadd.with.overflow.i64` / `usub.with.overflow.i64` / `umul.with.overflow.i64`. `/` and `%` precheck zero-divisor (NO INT64_MIN/-1 trap — unsigned has no signed-overflow). `<<` precheck shift count `[0, 64)`; `>>` and `>>>` same.
+10. **Unary `~`** allows i64/u64; unary `-` stays i64-only.
+
+### Diagnostic surface
+
++1 code is enough — broaden existing `TYP_ARITH_REQUIRES_I64` to be `TYP_ARITH_REQUIRES_INTEGER` (matches both i64 and u64) OR keep `TYP_ARITH_REQUIRES_I64` and add `TYP_ARITH_TYPE_MISMATCH` for u64-i64 mixing. Lean: keep stable code, add new `TYP_ARITH_TYPE_MISMATCH`. Per-phase counts: 4/19/**40**/3/7/3 = **76**.
+
+### Round 1 lock — final
+
+Convergence: 0C+8 fixes → fix-and-lock at sub-round 1. Ready for Round 2.
+
+## Phase 20 Round 2 — implementation summary (Codex)
+
+Implemented the locked u64 slice.
+
+### Frontend
+
+- Added `int_lit_unsigned` for decimal `u`-suffixed integer literals and kept signed literals capped at `i64::MAX`.
+- Added greedy lexer handling for `>>>` before `>>`.
+- Added `Type.u64_` / `TypeKind.u64_` and `BinaryOp.lshr_`.
+- Formatter, LSP, AST printing, and parser round-tripping now preserve unsigned literal suffixes and `>>>`.
+
+### Type checking and diagnostics
+
+- `u64` is accepted in function params, let bindings, return types, builtin signatures, and HashMap keys.
+- Arithmetic, bitwise, comparison, equality, and shift operators now require both operands to be the same integer type (`i64` or `u64`).
+- Mixed `i64`/`u64` emits the new `TYP_ARITH_TYPE_MISMATCH` diagnostic; diagnostic totals are locked at `4/19/40/3/7/3 = 76`.
+- Unary `~` accepts `i64` and `u64`; unary `-` remains `i64`-only.
+- `HashMap` key validation now allows `u64`.
+
+### Runtime and codegen
+
+- Interpreter, LLVM, and C lowering all support u64 values while keeping LLVM as `i64` bits and C as `uint64_t`.
+- u64 add/sub/mul are checked (`llvm.u*.with.overflow.i64` in LLVM, unsigned overflow builtins in C).
+- u64 div/rem precheck only zero divisors; no signed `INT64_MIN / -1` trap is applied to u64.
+- u64 shifts precheck `[0, 64)`; `>>>` lowers to LLVM `LShr` and unsigned C shifting.
+- `u64_to_i64` / `i64_to_u64` are bit reinterpretations (`memcpy` in C, no-op same-bit value in LLVM/interpreter).
+- Runtime HashMap uses distinct `key_kind = 2` for `u64` and compares/hashes integer keys through `memcpy` to avoid aliasing hazards.
+
+### Stdlib
+
+- Added builtins:
+  - `u64_to_i64(u64) -> i64`
+  - `i64_to_u64(i64) -> u64`
+- Added synthetic impls at locked indices:
+  - `[21] impl Hash for u64`
+  - `[22] impl Eq for u64`
+
+### Tests
+
+- Added coverage for unsigned literal lexing/parsing, `>>>`, u64 arithmetic/comparison/shifts, mixed i64/u64 diagnostics, conversions at max boundary, unary `~` and rejected unary `-`, Hash/Eq for u64, HashMap(u64), and checked u64 multiply overflow.
+- Added LLVM and C parity fixtures for u64 ops, conversions, HashMap, logical shift, overflow, and shift range traps.
+
+Verification:
+
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test --summary all`
+  - `33/33 steps succeeded; 688/689 tests passed (1 skipped)`
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global LLVM_CONFIG=/opt/homebrew/opt/llvm@20/bin/llvm-config zig build test -Dwith-llvm=true --summary all`
+  - `39/39 steps succeeded; 771/773 tests passed (2 skipped)`
+
+### Codex (Round 3 review)
+
+`lock-as-is` — 0 Critical / 0 Important / 2 Nits (coverage-only: missing C-emit u64 shift-OOB trap fixture, missing direct `i64 >>>` fixture; both implementations correct).
+
+Green Checks: `42u` distinct token, `>>>` LShr lowering, TYP_ARITH_TYPE_MISMATCH, checked u64 arithmetic, zero-only div/rem precheck, `[0, 64)` shift check, bit-reinterpret conversions, unary `~` for u64 / unary `-` rejects u64, HashMap(u64, V) aliasing-safe, Hash/Eq impls [21..22].
+
+**Verdict: lock-as-is**
+
+**Phase 20 Round 3 closed.** Ready for commit.
+
+

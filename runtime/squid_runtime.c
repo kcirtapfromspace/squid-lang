@@ -784,16 +784,22 @@ int64_t squid_str_hash(const char* s, int64_t len) {
 }
 
 static uint64_t squid_hashmap_hash_key(int32_t key_kind, const void* key) {
-    if (key_kind == 0) {
-        return (uint64_t)(*(const int64_t*)key);
+    if (key_kind == 0 || key_kind == 2) {
+        uint64_t value = 0;
+        memcpy(&value, key, sizeof(value));
+        return value;
     }
     const SquidStr* s = (const SquidStr*)key;
     return (uint64_t)squid_str_hash(s->ptr, s->len);
 }
 
 static int32_t squid_hashmap_key_eq(int32_t key_kind, const void* a, const void* b) {
-    if (key_kind == 0) {
-        return *(const int64_t*)a == *(const int64_t*)b;
+    if (key_kind == 0 || key_kind == 2) {
+        uint64_t x = 0;
+        uint64_t y = 0;
+        memcpy(&x, a, sizeof(x));
+        memcpy(&y, b, sizeof(y));
+        return x == y;
     }
     const SquidStr* x = (const SquidStr*)a;
     const SquidStr* y = (const SquidStr*)b;

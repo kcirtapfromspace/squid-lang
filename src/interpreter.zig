@@ -67,6 +67,7 @@ const VecHeader = struct {
 
 const HashMapKeyKind = enum {
     i64_,
+    u64_,
     str_,
 };
 
@@ -94,6 +95,7 @@ const ClosureValue = struct {
 
 const Value = union(enum) {
     int: i64,
+    uint: u64,
     bool: bool,
     str: []const u8,
     allocator: Allocator,
@@ -476,7 +478,7 @@ const Interpreter = struct {
 
     fn evalExpr(self: *Interpreter, frame: *Frame, expr: *const ast.Expr) anyerror!Outcome {
         switch (expr.*) {
-            .int_lit => |node| return .{ .value = .{ .int = node.value } },
+            .int_lit => |node| return .{ .value = if (node.is_unsigned) .{ .uint = node.value } else .{ .int = @intCast(node.value) } },
             .bool_lit => |node| return .{ .value = .{ .bool = node.value } },
             .str_lit => |node| return .{ .value = .{ .str = node.value } },
             .ident => |node| {
@@ -506,6 +508,13 @@ const Interpreter = struct {
                                 },
                                 .bitnot => .{ .value = .{ .int = ~n } },
                             };
+                        },
+                        .uint => |n| switch (node.op) {
+                            .bitnot => return .{ .value = .{ .uint = ~n } },
+                            .neg => return .{ .err = .{
+                                .kind = .type_mismatch_neg,
+                                .span = self.fileSpanForFrame(frame, node.span),
+                            } },
                         },
                         else => return .{ .err = .{
                             .kind = .type_mismatch_neg,
@@ -555,81 +564,153 @@ const Interpreter = struct {
 
         switch (node.op) {
             .add, .sub, .mul_ => {
-                if (lhs != .int or rhs != .int) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
-                const result = switch (node.op) {
-                    .add => @addWithOverflow(lhs.int, rhs.int),
-                    .sub => @subWithOverflow(lhs.int, rhs.int),
-                    .mul_ => @mulWithOverflow(lhs.int, rhs.int),
+                switch (lhs) {
+                    .int => {
+                        const result = switch (node.op) {
+                            .add => @addWithOverflow(lhs.int, rhs.int),
+                            .sub => @subWithOverflow(lhs.int, rhs.int),
+                            .mul_ => @mulWithOverflow(lhs.int, rhs.int),
+                            else => unreachable,
+                        };
+                        if (result[1] != 0) return .{ .err = .{
+                            .kind = .integer_overflow,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        return .{ .value = .{ .int = result[0] } };
+                    },
+                    .uint => {
+                        const result = switch (node.op) {
+                            .add => @addWithOverflow(lhs.uint, rhs.uint),
+                            .sub => @subWithOverflow(lhs.uint, rhs.uint),
+                            .mul_ => @mulWithOverflow(lhs.uint, rhs.uint),
+                            else => unreachable,
+                        };
+                        if (result[1] != 0) return .{ .err = .{
+                            .kind = .integer_overflow,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        return .{ .value = .{ .uint = result[0] } };
+                    },
                     else => unreachable,
-                };
-                if (result[1] != 0) return .{ .err = .{
-                    .kind = .integer_overflow,
-                    .span = self.fileSpanForFrame(frame, node.span),
-                } };
-                return .{ .value = .{ .int = result[0] } };
+                }
             },
             .div_, .rem_ => {
-                if (lhs != .int or rhs != .int) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
-                const a = lhs.int;
-                const b = rhs.int;
-                if (b == 0) return .{ .err = .{
-                    .kind = .divide_by_zero,
-                    .span = self.fileSpanForFrame(frame, node.span),
-                } };
-                if (a == std.math.minInt(i64) and b == -1) return .{ .err = .{
-                    .kind = .division_overflow,
-                    .span = self.fileSpanForFrame(frame, node.span),
-                } };
-                const value = switch (node.op) {
-                    .div_ => @divTrunc(a, b),
-                    .rem_ => @rem(a, b),
+                switch (lhs) {
+                    .int => {
+                        const a = lhs.int;
+                        const b = rhs.int;
+                        if (b == 0) return .{ .err = .{
+                            .kind = .divide_by_zero,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        if (a == std.math.minInt(i64) and b == -1) return .{ .err = .{
+                            .kind = .division_overflow,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        const value = switch (node.op) {
+                            .div_ => @divTrunc(a, b),
+                            .rem_ => @rem(a, b),
+                            else => unreachable,
+                        };
+                        return .{ .value = .{ .int = value } };
+                    },
+                    .uint => {
+                        const a = lhs.uint;
+                        const b = rhs.uint;
+                        if (b == 0) return .{ .err = .{
+                            .kind = .divide_by_zero,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        const value = switch (node.op) {
+                            .div_ => @divTrunc(a, b),
+                            .rem_ => @rem(a, b),
+                            else => unreachable,
+                        };
+                        return .{ .value = .{ .uint = value } };
+                    },
                     else => unreachable,
-                };
-                return .{ .value = .{ .int = value } };
+                }
             },
             .bit_and_, .bit_or_, .bit_xor_ => {
-                if (lhs != .int or rhs != .int) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
-                const value = switch (node.op) {
-                    .bit_and_ => lhs.int & rhs.int,
-                    .bit_or_ => lhs.int | rhs.int,
-                    .bit_xor_ => lhs.int ^ rhs.int,
+                return switch (lhs) {
+                    .int => .{ .value = .{ .int = switch (node.op) {
+                        .bit_and_ => lhs.int & rhs.int,
+                        .bit_or_ => lhs.int | rhs.int,
+                        .bit_xor_ => lhs.int ^ rhs.int,
+                        else => unreachable,
+                    } } },
+                    .uint => .{ .value = .{ .uint = switch (node.op) {
+                        .bit_and_ => lhs.uint & rhs.uint,
+                        .bit_or_ => lhs.uint | rhs.uint,
+                        .bit_xor_ => lhs.uint ^ rhs.uint,
+                        else => unreachable,
+                    } } },
                     else => unreachable,
                 };
-                return .{ .value = .{ .int = value } };
             },
-            .shl_, .shr_ => {
-                if (lhs != .int or rhs != .int) {
+            .shl_, .shr_, .lshr_ => {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
-                if (rhs.int < 0 or rhs.int >= 64) return .{ .err = .{
-                    .kind = .shift_out_of_range,
-                    .span = self.fileSpanForFrame(frame, node.span),
-                } };
-                const amount: std.math.Log2Int(i64) = @intCast(rhs.int);
-                const value = switch (node.op) {
-                    .shl_ => lhs.int << amount,
-                    .shr_ => lhs.int >> amount,
+                return switch (lhs) {
+                    .int => blk: {
+                        if (rhs.int < 0 or rhs.int >= 64) return .{ .err = .{
+                            .kind = .shift_out_of_range,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        const amount: std.math.Log2Int(i64) = @intCast(rhs.int);
+                        const value = switch (node.op) {
+                            .shl_ => lhs.int << amount,
+                            .shr_ => lhs.int >> amount,
+                            .lshr_ => @as(i64, @bitCast(@as(u64, @bitCast(lhs.int)) >> amount)),
+                            else => unreachable,
+                        };
+                        break :blk .{ .value = .{ .int = value } };
+                    },
+                    .uint => blk: {
+                        if (rhs.uint >= 64) return .{ .err = .{
+                            .kind = .shift_out_of_range,
+                            .span = self.fileSpanForFrame(frame, node.span),
+                        } };
+                        const amount: std.math.Log2Int(u64) = @intCast(rhs.uint);
+                        const value = switch (node.op) {
+                            .shl_ => lhs.uint << amount,
+                            .shr_, .lshr_ => lhs.uint >> amount,
+                            else => unreachable,
+                        };
+                        break :blk .{ .value = .{ .uint = value } };
+                    },
                     else => unreachable,
                 };
-                return .{ .value = .{ .int = value } };
             },
             .lt, .lte, .gt, .gte => {
-                if (lhs != .int or rhs != .int) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
                     return .{ .err = .{ .kind = .type_mismatch_cmp, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
-                const a = lhs.int;
-                const b = rhs.int;
-                const r = switch (node.op) {
-                    .lt => a < b,
-                    .lte => a <= b,
-                    .gt => a > b,
-                    .gte => a >= b,
+                const r = switch (lhs) {
+                    .int => switch (node.op) {
+                        .lt => lhs.int < rhs.int,
+                        .lte => lhs.int <= rhs.int,
+                        .gt => lhs.int > rhs.int,
+                        .gte => lhs.int >= rhs.int,
+                        else => unreachable,
+                    },
+                    .uint => switch (node.op) {
+                        .lt => lhs.uint < rhs.uint,
+                        .lte => lhs.uint <= rhs.uint,
+                        .gt => lhs.uint > rhs.uint,
+                        .gte => lhs.uint >= rhs.uint,
+                        else => unreachable,
+                    },
                     else => unreachable,
                 };
                 return .{ .value = .{ .bool = r } };
@@ -876,6 +957,20 @@ const Interpreter = struct {
             if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
             const timestamp = Io.Timestamp.now(self.io, .awake);
             return .{ .value = .{ .int = @intCast(timestamp.nanoseconds) } };
+        }
+
+        if (std.mem.eql(u8, name, "u64_to_i64")) {
+            if (args.len != 1 or args[0] != .uint) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .int = @bitCast(args[0].uint) } };
+        }
+
+        if (std.mem.eql(u8, name, "i64_to_u64")) {
+            if (args.len != 1 or args[0] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .uint = @bitCast(args[0].int) } };
         }
 
         if (std.mem.eql(u8, name, "str_len")) {
@@ -1495,6 +1590,7 @@ const Interpreter = struct {
 
     fn identTypeExprMatchesType(self: *const Interpreter, ident: ast.IdentTypeExpr, ty: *const type_check.Type) bool {
         if (std.mem.eql(u8, ident.name, "i64")) return ty.* == .i64_;
+        if (std.mem.eql(u8, ident.name, "u64")) return ty.* == .u64_;
         if (std.mem.eql(u8, ident.name, "bool")) return ty.* == .bool_;
         if (std.mem.eql(u8, ident.name, "str")) return ty.* == .str_;
         if (std.mem.eql(u8, ident.name, "unit")) return ty.* == .unit_;
@@ -1557,6 +1653,10 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
             .int => |b| a == b,
             else => null,
         },
+        .uint => |a| switch (rhs) {
+            .uint => |b| a == b,
+            else => null,
+        },
         .bool => |a| switch (rhs) {
             .bool => |b| a == b,
             else => null,
@@ -1590,6 +1690,7 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
 fn keyKindFromType(ty: *const type_check.Type) HashMapKeyKind {
     return switch (ty.*) {
         .i64_ => .i64_,
+        .u64_ => .u64_,
         .str_ => .str_,
         else => unreachable,
     };
@@ -1598,6 +1699,7 @@ fn keyKindFromType(ty: *const type_check.Type) HashMapKeyKind {
 fn hashMapKeyMatches(kind: HashMapKeyKind, value: Value) bool {
     return switch (kind) {
         .i64_ => value == .int,
+        .u64_ => value == .uint,
         .str_ => value == .str,
     };
 }
@@ -1605,6 +1707,7 @@ fn hashMapKeyMatches(kind: HashMapKeyKind, value: Value) bool {
 fn hashMapKeysEqual(a: Value, b: Value) bool {
     return switch (a) {
         .int => |x| b == .int and x == b.int,
+        .uint => |x| b == .uint and x == b.uint,
         .str => |x| b == .str and std.mem.eql(u8, x, b.str),
         else => false,
     };

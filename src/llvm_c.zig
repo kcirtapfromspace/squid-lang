@@ -21,6 +21,10 @@ pub const LLVMIntPredicate = c.LLVMIntPredicate;
 
 pub const int_eq = c.LLVMIntEQ;
 pub const int_ne = c.LLVMIntNE;
+pub const int_ult = c.LLVMIntULT;
+pub const int_ule = c.LLVMIntULE;
+pub const int_ugt = c.LLVMIntUGT;
+pub const int_uge = c.LLVMIntUGE;
 pub const int_slt = c.LLVMIntSLT;
 pub const int_sle = c.LLVMIntSLE;
 pub const int_sgt = c.LLVMIntSGT;
@@ -202,12 +206,24 @@ pub fn buildAShr(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, 
     return c.LLVMBuildAShr(builder, lhs, rhs, name);
 }
 
+pub fn buildLShr(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildLShr(builder, lhs, rhs, name);
+}
+
 pub fn buildSDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildSDiv(builder, lhs, rhs, name);
 }
 
+pub fn buildUDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildUDiv(builder, lhs, rhs, name);
+}
+
 pub fn buildSRem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildSRem(builder, lhs, rhs, name);
+}
+
+pub fn buildURem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildURem(builder, lhs, rhs, name);
 }
 
 pub fn buildNot(builder: LLVMBuilderRef, value: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {

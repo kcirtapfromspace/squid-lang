@@ -256,6 +256,30 @@ test "codegen: phase 13 arithmetic and bit ops parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/arith_phase13.sq", "168\n");
 }
 
+test "codegen: u64 arithmetic and logical shift parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_ops.sq", "42\n");
+}
+
+test "codegen: u64 bit reinterpret conversions parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_conversions.sq", "-1\n");
+}
+
+test "codegen: HashMap(u64, str) parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_hashmap.sq", "42\n");
+}
+
+test "codegen: u64 logical right shift parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_logical_shift.sq", "42\n");
+}
+
+test "codegen: u64 multiply overflow parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_mul_overflow.sq");
+}
+
+test "codegen: u64 shift_out_of_range parity (stderr + exit 1)" {
+    try assertParity(testing.allocator, "tests/cases/codegen/u64_shift_out_of_range.sq");
+}
+
 test "codegen: divide_by_zero parity (stderr + exit 1)" {
     try assertParity(testing.allocator, "tests/cases/codegen/divide_by_zero.sq");
 }

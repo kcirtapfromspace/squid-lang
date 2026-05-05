@@ -822,6 +822,19 @@ fn writeTypeError(
                 x.span.span.end,
             },
         ),
+        .arith_type_mismatch => |x| {
+            try w.writeAll("type error: arith_type_mismatch: `");
+            try squid.formatType(x.lhs, module, w);
+            try w.writeAll("` vs `");
+            try squid.formatType(x.rhs, module, w);
+            try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.span.span.start,
+                x.span.span.end,
+            });
+        },
         .cmp_requires_i64 => |x| try w.print(
             "type error: cmp_requires_i64 in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
             .{
@@ -1244,6 +1257,7 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .return_type_mismatch => |x| x.return_span.file,
         .cond_must_be_bool => |x| x.span.file,
         .arith_requires_i64 => |x| x.span.file,
+        .arith_type_mismatch => |x| x.span.file,
         .cmp_requires_i64 => |x| x.span.file,
         .eq_requires_same_type => |x| x.span.file,
         .eq_unsupported_type => |x| x.span.file,
@@ -1555,7 +1569,7 @@ fn printStmt(w: *Io.Writer, stmt: squid.Stmt, indent: usize) anyerror!void {
 
 fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
     switch (expr.*) {
-        .int_lit => |node| try w.print("{d}", .{node.value}),
+        .int_lit => |node| try printIntLiteral(w, node),
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
         .str_lit => |node| try printStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
@@ -1737,6 +1751,7 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
         .bit_xor_ => "^",
         .shl_ => "<<",
         .shr_ => ">>",
+        .lshr_ => ">>>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",
@@ -1751,6 +1766,11 @@ fn unaryOpText(op: squid.UnaryOp) []const u8 {
         .neg => "-",
         .bitnot => "~",
     };
+}
+
+fn printIntLiteral(w: *Io.Writer, node: squid.IntLit) !void {
+    try w.print("{d}", .{node.value});
+    if (node.is_unsigned) try w.writeByte('u');
 }
 
 fn contractKindText(kind: squid.ContractKind) []const u8 {

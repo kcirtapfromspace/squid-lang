@@ -232,6 +232,7 @@ const Codegen = struct {
     closure_ty: llvm.LLVMTypeRef,
 
     i64_type: *const Type,
+    u64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
     allocator_type: *const Type,
@@ -299,6 +300,7 @@ const Codegen = struct {
             .str_ty = llvm.structTypeInContext(context, &str_fields, false),
             .closure_ty = llvm.structTypeInContext(context, &closure_fields, false),
             .i64_type = undefined,
+            .u64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
             .allocator_type = undefined,
@@ -308,6 +310,7 @@ const Codegen = struct {
             .runtime = undefined,
         };
         cg.i64_type = try cg.allocType(.i64_);
+        cg.u64_type = try cg.allocType(.u64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
         cg.allocator_type = try cg.allocType(.allocator_);
@@ -755,7 +758,7 @@ const Codegen = struct {
 
     fn lowerExpr(self: *Codegen, expr: *const ast.Expr) anyerror!llvm.LLVMValueRef {
         return switch (expr.*) {
-            .int_lit => |node| llvm.constInt(self.i64_ty, @as(u64, @bitCast(node.value)), true),
+            .int_lit => |node| llvm.constInt(self.i64_ty, node.value, !node.is_unsigned),
             .bool_lit => |node| llvm.constInt(self.i1_ty, if (node.value) 1 else 0, false),
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
@@ -983,21 +986,24 @@ const Codegen = struct {
     fn lowerBinary(self: *Codegen, node: ast.BinaryExpr) !llvm.LLVMValueRef {
         const lhs = try self.lowerExpr(node.lhs);
         const rhs = try self.lowerExpr(node.rhs);
+        const lhs_ty = try self.substitute(self.check_result.typeOf(node.lhs) orelse self.err_type);
+        const is_unsigned = lhs_ty.* == .u64_;
         switch (node.op) {
-            .add => return try self.emitOverflowIntrinsic("llvm.sadd.with.overflow.i64", lhs, rhs, node.span),
-            .sub => return try self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", lhs, rhs, node.span),
-            .mul_ => return try self.emitOverflowIntrinsic("llvm.smul.with.overflow.i64", lhs, rhs, node.span),
-            .div_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .div_),
-            .rem_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .rem_),
+            .add => return try self.emitOverflowIntrinsic(if (is_unsigned) "llvm.uadd.with.overflow.i64" else "llvm.sadd.with.overflow.i64", lhs, rhs, node.span),
+            .sub => return try self.emitOverflowIntrinsic(if (is_unsigned) "llvm.usub.with.overflow.i64" else "llvm.ssub.with.overflow.i64", lhs, rhs, node.span),
+            .mul_ => return try self.emitOverflowIntrinsic(if (is_unsigned) "llvm.umul.with.overflow.i64" else "llvm.smul.with.overflow.i64", lhs, rhs, node.span),
+            .div_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .div_, is_unsigned),
+            .rem_ => return self.emitCheckedDivRem(lhs, rhs, node.span, .rem_, is_unsigned),
             .bit_and_ => return llvm.buildAnd(self.builder, lhs, rhs, "and"),
             .bit_or_ => return llvm.buildOr(self.builder, lhs, rhs, "or"),
             .bit_xor_ => return llvm.buildXor(self.builder, lhs, rhs, "xor"),
-            .shl_ => return self.emitCheckedShift(lhs, rhs, node.span, .shl_),
-            .shr_ => return self.emitCheckedShift(lhs, rhs, node.span, .shr_),
-            .lt => return llvm.buildICmp(self.builder, llvm.int_slt, lhs, rhs, "lt"),
-            .lte => return llvm.buildICmp(self.builder, llvm.int_sle, lhs, rhs, "lte"),
-            .gt => return llvm.buildICmp(self.builder, llvm.int_sgt, lhs, rhs, "gt"),
-            .gte => return llvm.buildICmp(self.builder, llvm.int_sge, lhs, rhs, "gte"),
+            .shl_ => return self.emitCheckedShift(lhs, rhs, node.span, .shl_, is_unsigned),
+            .shr_ => return self.emitCheckedShift(lhs, rhs, node.span, .shr_, is_unsigned),
+            .lshr_ => return self.emitCheckedShift(lhs, rhs, node.span, .lshr_, is_unsigned),
+            .lt => return llvm.buildICmp(self.builder, if (is_unsigned) llvm.int_ult else llvm.int_slt, lhs, rhs, "lt"),
+            .lte => return llvm.buildICmp(self.builder, if (is_unsigned) llvm.int_ule else llvm.int_sle, lhs, rhs, "lte"),
+            .gt => return llvm.buildICmp(self.builder, if (is_unsigned) llvm.int_ugt else llvm.int_sgt, lhs, rhs, "gt"),
+            .gte => return llvm.buildICmp(self.builder, if (is_unsigned) llvm.int_uge else llvm.int_sge, lhs, rhs, "gte"),
             .eq, .neq => {
                 const ty = try self.substitute(self.check_result.typeOf(node.lhs) orelse self.err_type);
                 if (!(try self.equalitySupported(ty))) {
@@ -1088,6 +1094,9 @@ const Codegen = struct {
             if (std.mem.eql(u8, node.callee.name, "now")) {
                 const no_args = [_]llvm.LLVMValueRef{};
                 return llvm.buildCall2(self.builder, self.runtime.now_type, self.runtime.now_value, &no_args, "now");
+            }
+            if (std.mem.eql(u8, node.callee.name, "u64_to_i64") or std.mem.eql(u8, node.callee.name, "i64_to_u64")) {
+                return args[0];
             }
             if (std.mem.eql(u8, node.callee.name, "str_len")) {
                 const s = self.strParts(args[0]);
@@ -1805,44 +1814,73 @@ const Codegen = struct {
         return value;
     }
 
-    fn emitCheckedDivRem(self: *Codegen, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef, span: Span, op: ast.BinaryOp) llvm.LLVMValueRef {
+    fn emitCheckedDivRem(
+        self: *Codegen,
+        lhs: llvm.LLVMValueRef,
+        rhs: llvm.LLVMValueRef,
+        span: Span,
+        op: ast.BinaryOp,
+        is_unsigned: bool,
+    ) llvm.LLVMValueRef {
         const fn_current = self.current_fn orelse unreachable;
         const zero_fail = llvm.appendBasicBlockInContext(self.context, fn_current, "div.zero.fail");
-        const nonzero = llvm.appendBasicBlockInContext(self.context, fn_current, "div.nonzero");
-        const overflow_fail = llvm.appendBasicBlockInContext(self.context, fn_current, "div.overflow.fail");
         const ok_block = llvm.appendBasicBlockInContext(self.context, fn_current, "div.ok");
 
         const is_zero = llvm.buildICmp(self.builder, llvm.int_eq, rhs, self.constI64(0), "div.is_zero");
-        _ = llvm.buildCondBr(self.builder, is_zero, zero_fail, nonzero);
+        if (is_unsigned) {
+            _ = llvm.buildCondBr(self.builder, is_zero, zero_fail, ok_block);
+        } else {
+            const nonzero = llvm.appendBasicBlockInContext(self.context, fn_current, "div.nonzero");
+            _ = llvm.buildCondBr(self.builder, is_zero, zero_fail, nonzero);
+
+            llvm.positionBuilderAtEnd(self.builder, nonzero);
+            const overflow_fail = llvm.appendBasicBlockInContext(self.context, fn_current, "div.overflow.fail");
+            const lhs_min = llvm.buildICmp(self.builder, llvm.int_eq, lhs, self.constI64(std.math.minInt(i64)), "div.lhs_min");
+            const rhs_neg_one = llvm.buildICmp(self.builder, llvm.int_eq, rhs, self.constI64(-1), "div.rhs_neg_one");
+            const overflows = llvm.buildAnd(self.builder, lhs_min, rhs_neg_one, "div.overflows");
+            _ = llvm.buildCondBr(self.builder, overflows, overflow_fail, ok_block);
+
+            llvm.positionBuilderAtEnd(self.builder, overflow_fail);
+            self.emitRuntimeTrap(self.runtime.division_overflow_type, self.runtime.division_overflow_value, span);
+        }
 
         llvm.positionBuilderAtEnd(self.builder, zero_fail);
         self.emitRuntimeTrap(self.runtime.divide_by_zero_type, self.runtime.divide_by_zero_value, span);
 
-        llvm.positionBuilderAtEnd(self.builder, nonzero);
-        const lhs_min = llvm.buildICmp(self.builder, llvm.int_eq, lhs, self.constI64(std.math.minInt(i64)), "div.lhs_min");
-        const rhs_neg_one = llvm.buildICmp(self.builder, llvm.int_eq, rhs, self.constI64(-1), "div.rhs_neg_one");
-        const overflows = llvm.buildAnd(self.builder, lhs_min, rhs_neg_one, "div.overflows");
-        _ = llvm.buildCondBr(self.builder, overflows, overflow_fail, ok_block);
-
-        llvm.positionBuilderAtEnd(self.builder, overflow_fail);
-        self.emitRuntimeTrap(self.runtime.division_overflow_type, self.runtime.division_overflow_value, span);
-
         llvm.positionBuilderAtEnd(self.builder, ok_block);
+        if (is_unsigned) {
+            return switch (op) {
+                .div_ => llvm.buildUDiv(self.builder, lhs, rhs, "udiv"),
+                .rem_ => llvm.buildURem(self.builder, lhs, rhs, "urem"),
+                else => unreachable,
+            };
+        }
         return switch (op) {
-            .div_ => llvm.buildSDiv(self.builder, lhs, rhs, "div"),
-            .rem_ => llvm.buildSRem(self.builder, lhs, rhs, "rem"),
+            .div_ => llvm.buildSDiv(self.builder, lhs, rhs, "sdiv"),
+            .rem_ => llvm.buildSRem(self.builder, lhs, rhs, "srem"),
             else => unreachable,
         };
     }
 
-    fn emitCheckedShift(self: *Codegen, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef, span: Span, op: ast.BinaryOp) llvm.LLVMValueRef {
+    fn emitCheckedShift(
+        self: *Codegen,
+        lhs: llvm.LLVMValueRef,
+        rhs: llvm.LLVMValueRef,
+        span: Span,
+        op: ast.BinaryOp,
+        is_unsigned: bool,
+    ) llvm.LLVMValueRef {
         const fn_current = self.current_fn orelse unreachable;
         const fail_block = llvm.appendBasicBlockInContext(self.context, fn_current, "shift.fail");
         const ok_block = llvm.appendBasicBlockInContext(self.context, fn_current, "shift.ok");
 
-        const ge_zero = llvm.buildICmp(self.builder, llvm.int_sge, rhs, self.constI64(0), "shift.ge_zero");
-        const lt_bits = llvm.buildICmp(self.builder, llvm.int_slt, rhs, self.constI64(64), "shift.lt_bits");
-        const in_range = llvm.buildAnd(self.builder, ge_zero, lt_bits, "shift.in_range");
+        const in_range = if (is_unsigned)
+            llvm.buildICmp(self.builder, llvm.int_ult, rhs, self.constI64(64), "shift.in_range")
+        else blk: {
+            const ge_zero = llvm.buildICmp(self.builder, llvm.int_sge, rhs, self.constI64(0), "shift.ge_zero");
+            const lt_bits = llvm.buildICmp(self.builder, llvm.int_slt, rhs, self.constI64(64), "shift.lt_bits");
+            break :blk llvm.buildAnd(self.builder, ge_zero, lt_bits, "shift.in_range");
+        };
         _ = llvm.buildCondBr(self.builder, in_range, ok_block, fail_block);
 
         llvm.positionBuilderAtEnd(self.builder, fail_block);
@@ -1851,7 +1889,8 @@ const Codegen = struct {
         llvm.positionBuilderAtEnd(self.builder, ok_block);
         return switch (op) {
             .shl_ => llvm.buildShl(self.builder, lhs, rhs, "shl"),
-            .shr_ => llvm.buildAShr(self.builder, lhs, rhs, "ashr"),
+            .shr_ => if (is_unsigned) llvm.buildLShr(self.builder, lhs, rhs, "lshr") else llvm.buildAShr(self.builder, lhs, rhs, "ashr"),
+            .lshr_ => llvm.buildLShr(self.builder, lhs, rhs, "lshr"),
             else => unreachable,
         };
     }
@@ -1864,7 +1903,7 @@ const Codegen = struct {
 
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef) anyerror!llvm.LLVMValueRef {
         return switch (ty.*) {
-            .i64_, .bool_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
+            .i64_, .u64_, .bool_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
             .allocator_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
             .str_ => blk: {
                 const lhs_ptr = llvm.buildExtractValue(self.builder, lhs, 0, "lhs.ptr");
@@ -2195,7 +2234,7 @@ const Codegen = struct {
 
     fn lowerType(self: *Codegen, ty: *const Type, use: TypeUse) anyerror!llvm.LLVMTypeRef {
         return switch (ty.*) {
-            .i64_ => self.i64_ty,
+            .i64_, .u64_ => self.i64_ty,
             .bool_ => self.i1_ty,
             .str_ => self.str_ty,
             .allocator_ => self.ptr_ty,
@@ -2278,7 +2317,7 @@ const Codegen = struct {
 
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         return switch (ty.*) {
-            .i64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .bool_, .allocator_ => 1,
             .str_, .fn_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .unit_ => 0,
@@ -2293,7 +2332,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -2339,6 +2378,7 @@ const Codegen = struct {
         }
 
         if (std.mem.eql(u8, type_expr.name, "i64")) return self.i64_type;
+        if (std.mem.eql(u8, type_expr.name, "u64")) return self.u64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
@@ -2518,6 +2558,7 @@ const Codegen = struct {
     fn writeTypeManglePayload(self: *Codegen, w: *std.Io.Writer, ty: *const Type) anyerror!void {
         switch (ty.*) {
             .i64_ => try w.writeAll("i64"),
+            .u64_ => try w.writeAll("u64"),
             .bool_ => try w.writeAll("bool"),
             .str_ => try w.writeAll("str"),
             .allocator_ => try w.writeAll("allocator"),
@@ -2571,7 +2612,7 @@ const Codegen = struct {
     fn equalitySupportedInner(self: *Codegen, ty: *const Type, stack: *std.ArrayList(EnumKey)) !bool {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .bool_, .str_, .allocator_ => true,
+            .i64_, .u64_, .bool_, .str_, .allocator_ => true,
             .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
@@ -2812,6 +2853,7 @@ fn hashMapKeyKind(ty: *const Type) u32 {
     return switch (ty.*) {
         .i64_ => 0,
         .str_ => 1,
+        .u64_ => 2,
         else => unreachable,
     };
 }

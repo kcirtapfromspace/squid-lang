@@ -213,11 +213,17 @@ fn writeTypeErrorJson(
             try endFieldsClose(&fields);
         },
         .arith_requires_i64,
-        .cmp_requires_i64,
         .main_missing,
         .unreachable_arm,
         .cannot_infer_variant_type,
         => try writeEmptyFieldsClose(w),
+        .arith_type_mismatch => |x| {
+            var fields = try beginFields(w);
+            try fields.type_("lhs", module, x.lhs);
+            try fields.type_("rhs", module, x.rhs);
+            try endFieldsClose(&fields);
+        },
+        .cmp_requires_i64 => try writeEmptyFieldsClose(w),
         .main_signature_invalid => |x| {
             var fields = try beginFields(w);
             try fields.string("reason", mainSignatureReasonText(x.reason));
@@ -243,7 +249,7 @@ fn writeTypeErrorJson(
         .hashmap_unsupported_key => |x| {
             var fields = try beginFields(w);
             try fields.type_("key_type", module, x.key_type);
-            try fields.stringArray("supported", &.{ "i64", "str" });
+            try fields.stringArray("supported", &.{ "i64", "u64", "str" });
             if (x.site_span) |site_span| try fields.span("site_span", site_span);
             try endFieldsClose(&fields);
         },

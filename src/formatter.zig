@@ -410,7 +410,10 @@ const Printer = struct {
         if (wrapped) try self.writer.writeByte('(');
 
         switch (expr.*) {
-            .int_lit => |node| try self.writer.print("{d}", .{node.value}),
+            .int_lit => |node| {
+                try self.writer.print("{d}", .{node.value});
+                if (node.is_unsigned) try self.writer.writeByte('u');
+            },
             .bool_lit => |node| try self.writer.writeAll(if (node.value) "true" else "false"),
             .str_lit => |node| try self.writer.writeAll(self.slice(node.span)),
             .ident => |node| try self.writer.writeAll(node.name),
@@ -854,7 +857,7 @@ const Printer = struct {
         return switch (op) {
             .mul_, .div_, .rem_ => .{ .binary_multiplicative = side },
             .add, .sub => .{ .binary_additive = side },
-            .shl_, .shr_ => .{ .binary_shift = side },
+            .shl_, .shr_, .lshr_ => .{ .binary_shift = side },
             .bit_and_ => .{ .binary_bit_and = side },
             .bit_xor_ => .{ .binary_bit_xor = side },
             .bit_or_ => .{ .binary_bit_or = side },
@@ -1004,7 +1007,7 @@ fn exprClass(expr: *const squid.Expr) ExprClass {
         .binary => |node| switch (node.op) {
             .mul_, .div_, .rem_ => .multiplicative,
             .add, .sub => .additive,
-            .shl_, .shr_ => .shift,
+            .shl_, .shr_, .lshr_ => .shift,
             .bit_and_ => .bit_and,
             .bit_xor_ => .bit_xor,
             .bit_or_ => .bit_or,
@@ -1128,6 +1131,7 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
         .bit_xor_ => "^",
         .shl_ => "<<",
         .shr_ => ">>",
+        .lshr_ => ">>>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",

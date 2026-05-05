@@ -362,6 +362,7 @@ test "phase 13 binary operators require i64" {
         "fn main() -> i64 { return true ^ 1 }\n",
         "fn main() -> i64 { return true << 1 }\n",
         "fn main() -> i64 { return true >> 1 }\n",
+        "fn main() -> i64 { return true >>> 1 }\n",
     };
     for (sources) |source| {
         try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
@@ -387,6 +388,41 @@ test "phase 13 shift operators reject non-i64 rhs" {
         \\fn main() -> i64 { return 1 << true }
     ;
     try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+}
+
+test "u64 primitive annotations, arithmetic, comparisons, and shifts typecheck" {
+    try expectClean(testing.allocator,
+        \\fn id(x: u64) -> u64 {
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    let a: u64 = id(40u)
+        \\    let b: u64 = 2u
+        \\    let sum = a + b
+        \\    let prod = sum * 2u
+        \\    let div = prod / 2u
+        \\    let mask = (255u & 63u) ^ 21u
+        \\    let shifted = (21u << 1u) >>> 0u
+        \\    if sum == 42u {
+        \\        if prod >= div {
+        \\            return u64_to_i64(mask + shifted - 42u)
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    );
+}
+
+test "mixed i64 and u64 integer operations are rejected" {
+    const sources = [_][]const u8{
+        "fn main() -> i64 { return 1 + 1u }\n",
+        "fn main() -> i64 { return 1u << 1 }\n",
+        "fn main() -> i64 {\n    if 1u < 1 { return 1 }\n    return 0\n}\n",
+        "fn main() -> i64 {\n    if 1u == 1 { return 1 }\n    return 0\n}\n",
+    };
+    for (sources) |source| {
+        try expectKinds(testing.allocator, source, &.{.arith_type_mismatch});
+    }
 }
 
 test "cmp requires i64" {
@@ -458,6 +494,22 @@ test "bitnot requires i64 through stable neg diagnostic" {
         \\}
     ;
     try expectKinds(testing.allocator, source, &.{.neg_requires_i64});
+}
+
+test "bitnot accepts u64 but unary minus rejects u64" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = ~0u
+        \\    return u64_to_i64(x)
+        \\}
+    );
+
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = -1u
+        \\    return 0
+        \\}
+    , &.{.neg_requires_i64});
 }
 
 test "undefined identifier" {
@@ -1318,6 +1370,17 @@ test "collections: HashMap(i64, str) type annotation accepted" {
     );
 }
 
+test "collections: HashMap(u64, str) type annotation accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() !alloc -> i64 {
+        \\    let m: HashMap(u64, str) = hashmap_new(c_allocator())
+        \\    hashmap_insert(m, 1u, "one")
+        \\    hashmap_free(m)
+        \\    return 0
+        \\}
+    );
+}
+
 test "collections: HashMap(str, Vec(i64)) type annotation accepted" {
     try expectClean(testing.allocator,
         \\fn main() !alloc -> i64 {
@@ -1385,6 +1448,20 @@ test "traits: constrained generic accepts stdlib Hash and Eq impls" {
         \\}
         \\fn main() -> i64 {
         \\    return hash_if_equal(7, 7)
+        \\}
+    );
+}
+
+test "traits: constrained generic accepts stdlib u64 Hash and Eq impls" {
+    try expectClean(testing.allocator,
+        \\fn hash_if_equal<T: Hash + Eq>(x: T, y: T) -> i64 {
+        \\    if Eq::eq(x, y) {
+        \\        return Hash::hash(x)
+        \\    }
+        \\    return 0
+        \\}
+        \\fn main() -> i64 {
+        \\    return hash_if_equal(7u, 7u)
         \\}
     );
 }

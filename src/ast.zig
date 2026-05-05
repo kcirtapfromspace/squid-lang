@@ -195,7 +195,8 @@ pub const Expr = union(enum) {
 };
 
 pub const IntLit = struct {
-    value: i64,
+    value: u64,
+    is_unsigned: bool = false,
     span: Span,
 };
 
@@ -242,6 +243,7 @@ pub const BinaryOp = enum {
     bit_xor_,
     shl_,
     shr_,
+    lshr_,
     eq,
     neq,
     lt,

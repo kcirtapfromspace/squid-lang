@@ -125,6 +125,11 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
             i += 2;
             continue;
         }
+        if (c == '>' and i + 2 < source.len and source[i + 1] == '>' and source[i + 2] == '>') {
+            try tokens.append(allocator, .{ .kind = .rshift_logical, .span = span(i, i + 3) });
+            i += 3;
+            continue;
+        }
         if (c == '>' and i + 1 < source.len and source[i + 1] == '=') {
             try tokens.append(allocator, .{ .kind = .gteq, .span = span(i, i + 2) });
             i += 2;
@@ -209,7 +214,11 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         if (isDigit(c)) {
             const start = i;
             while (i < source.len and isDigit(source[i])) i += 1;
-            try tokens.append(allocator, .{ .kind = .int_lit, .span = span(start, i) });
+            const kind: TokenKind = if (i < source.len and source[i] == 'u') blk: {
+                i += 1;
+                break :blk .int_lit_unsigned;
+            } else .int_lit;
+            try tokens.append(allocator, .{ .kind = kind, .span = span(start, i) });
             continue;
         }
 

@@ -1768,7 +1768,10 @@ fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) an
     const wrapped = prec < parent_prec;
     if (wrapped) try w.writeByte('(');
     switch (expr.*) {
-        .int_lit => |node| try w.print("{d}", .{node.value}),
+        .int_lit => |node| {
+            try w.print("{d}", .{node.value});
+            if (node.is_unsigned) try w.writeByte('u');
+        },
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
         .str_lit => |node| try writeStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
@@ -1843,7 +1846,7 @@ fn exprPrecedence(expr: *const squid.Expr) u8 {
             .bit_or_ => 2,
             .bit_xor_ => 3,
             .bit_and_ => 4,
-            .shl_, .shr_ => 5,
+            .shl_, .shr_, .lshr_ => 5,
             .add, .sub => 6,
             .mul_, .div_, .rem_ => 7,
         },
@@ -1934,6 +1937,7 @@ fn binaryOpText(op: squid.BinaryOp) []const u8 {
         .bit_xor_ => "^",
         .shl_ => "<<",
         .shr_ => ">>",
+        .lshr_ => ">>>",
         .eq => "==",
         .neq => "!=",
         .lt => "<",

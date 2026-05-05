@@ -103,7 +103,7 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
         };
     }
 
-    const decls = try arena.alloc(ast.Decl, 21);
+    const decls = try arena.alloc(ast.Decl, 23);
     decls[0] = .{ .enum_ = .{
         .name = result_name,
         .name_span = synthetic_span,
@@ -153,6 +153,8 @@ pub fn synthesizeStdlibDecls(arena: Allocator) Allocator.Error![]const ast.Decl 
     decls[18] = .{ .impl = try eqI64Impl(arena) };
     decls[19] = .{ .impl = try hashStrImpl(arena) };
     decls[20] = .{ .impl = try eqStrImpl(arena) };
+    decls[21] = .{ .impl = try hashU64Impl(arena) };
+    decls[22] = .{ .impl = try eqU64Impl(arena) };
     return decls;
 }
 
@@ -434,6 +436,33 @@ fn eqI64Impl(arena: Allocator) Allocator.Error!ast.ImplDecl {
         try returnExprBlock(arena, try binaryExpr(arena, .eq, try identExpr(arena, "self"), try identExpr(arena, "other"))),
     );
     return syntheticImpl(eq_trait_name, simpleType("i64"), methods);
+}
+
+fn hashU64Impl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        hash_method_name,
+        &.{},
+        try paramsList(arena, &.{.{ .name = "self", .ty = simpleType("Self") }}),
+        simpleType("i64"),
+        try returnExprBlock(arena, try callExpr(arena, "u64_to_i64", &.{try identExpr(arena, "self")})),
+    );
+    return syntheticImpl(hash_trait_name, simpleType("u64"), methods);
+}
+
+fn eqU64Impl(arena: Allocator) Allocator.Error!ast.ImplDecl {
+    const methods = try arena.alloc(ast.FnDecl, 1);
+    methods[0] = syntheticFn(
+        eq_method_name,
+        &.{},
+        try paramsList(arena, &.{
+            .{ .name = "self", .ty = simpleType("Self") },
+            .{ .name = "other", .ty = simpleType("Self") },
+        }),
+        simpleType("bool"),
+        try returnExprBlock(arena, try binaryExpr(arena, .eq, try identExpr(arena, "self"), try identExpr(arena, "other"))),
+    );
+    return syntheticImpl(eq_trait_name, simpleType("u64"), methods);
 }
 
 fn hashStrImpl(arena: Allocator) Allocator.Error!ast.ImplDecl {
@@ -850,7 +879,7 @@ fn boolExpr(arena: Allocator, value: bool) Allocator.Error!*const ast.Expr {
 }
 
 fn intExpr(arena: Allocator, value: i64) Allocator.Error!*const ast.Expr {
-    return allocExpr(arena, .{ .int_lit = .{ .value = value, .span = synthetic_span } });
+    return allocExpr(arena, .{ .int_lit = .{ .value = @intCast(value), .span = synthetic_span } });
 }
 
 fn callExpr(arena: Allocator, callee: []const u8, args: []const *const ast.Expr) Allocator.Error!*const ast.Expr {

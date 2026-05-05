@@ -1144,6 +1144,7 @@ const Parser = struct {
             const op = switch (self.currentKind()) {
                 .lshift => ast.BinaryOp.shl_,
                 .rshift => ast.BinaryOp.shr_,
+                .rshift_logical => ast.BinaryOp.lshr_,
                 else => break,
             };
 
@@ -1631,7 +1632,24 @@ const Parser = struct {
                 }
                 return self.allocExpr(.{
                     .int_lit = .{
-                        .value = @intCast(unsigned),
+                        .value = unsigned,
+                        .is_unsigned = false,
+                        .span = token.span,
+                    },
+                });
+            },
+            .int_lit_unsigned => {
+                const token = self.advance();
+                const text = self.sliceForSpan(token.span);
+                const digits = text[0 .. text.len - 1];
+                const unsigned = std.fmt.parseUnsigned(u64, digits, 10) catch {
+                    try self.addError(.integer_too_large, token.span);
+                    return self.dummyExpr(token.span);
+                };
+                return self.allocExpr(.{
+                    .int_lit = .{
+                        .value = unsigned,
+                        .is_unsigned = true,
                         .span = token.span,
                     },
                 });

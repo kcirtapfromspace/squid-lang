@@ -161,15 +161,26 @@ fn buildTypeWithSources(
         .arith_requires_i64 => |x| diag(
             codeForTypeErrorKind(kind),
             x.span,
-            "this expression must use `i64` operands",
-            "arithmetic operands must be `i64`",
+            "this expression must use integer operands",
+            "arithmetic operands must be `i64` or `u64`",
             try fnContext(arena, source, x.fn_name_span),
         ),
+        .arith_type_mismatch => |x| blk: {
+            const lhs = try typeString(arena, module, x.lhs);
+            const rhs = try typeString(arena, module, x.rhs);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "lhs is `{s}`, rhs is `{s}`", .{ lhs, rhs }),
+                "integer operands must have the same type",
+                try fnContext(arena, source, x.fn_name_span),
+            );
+        },
         .cmp_requires_i64 => |x| diag(
             codeForTypeErrorKind(kind),
             x.span,
-            "this expression must use `i64` operands",
-            "comparison operands must be `i64`",
+            "this expression must use integer operands",
+            "comparison operands must be `i64` or `u64`",
             try fnContext(arena, source, x.fn_name_span),
         ),
         .eq_requires_same_type => |x| blk: {
@@ -218,7 +229,7 @@ fn buildTypeWithSources(
                 codeForTypeErrorKind(kind),
                 x.span,
                 try std.fmt.allocPrint(arena, "`HashMap` key type `{s}` is unsupported", .{key_type}),
-                try std.fmt.allocPrint(arena, "`HashMap` keys must be `i64` or `str`, got `{s}`", .{key_type}),
+                try std.fmt.allocPrint(arena, "`HashMap` keys must be `i64`, `u64`, or `str`, got `{s}`", .{key_type}),
                 secondary,
             );
         },
@@ -699,6 +710,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .return_type_mismatch => "TYP_RETURN_TYPE_MISMATCH",
         .cond_must_be_bool => "TYP_COND_MUST_BE_BOOL",
         .arith_requires_i64 => "TYP_ARITH_REQUIRES_I64",
+        .arith_type_mismatch => "TYP_ARITH_TYPE_MISMATCH",
         .cmp_requires_i64 => "TYP_CMP_REQUIRES_I64",
         .eq_requires_same_type => "TYP_EQ_REQUIRES_SAME_TYPE",
         .eq_unsupported_type => "TYP_EQ_UNSUPPORTED_TYPE",

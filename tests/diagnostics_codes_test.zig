@@ -80,6 +80,7 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_RETURN_TYPE_MISMATCH", diagnostics_json.codeForTypeErrorKind(.return_type_mismatch));
     try testing.expectEqualStrings("TYP_COND_MUST_BE_BOOL", diagnostics_json.codeForTypeErrorKind(.cond_must_be_bool));
     try testing.expectEqualStrings("TYP_ARITH_REQUIRES_I64", diagnostics_json.codeForTypeErrorKind(.arith_requires_i64));
+    try testing.expectEqualStrings("TYP_ARITH_TYPE_MISMATCH", diagnostics_json.codeForTypeErrorKind(.arith_type_mismatch));
     try testing.expectEqualStrings("TYP_CMP_REQUIRES_I64", diagnostics_json.codeForTypeErrorKind(.cmp_requires_i64));
     try testing.expectEqualStrings("TYP_EQ_REQUIRES_SAME_TYPE", diagnostics_json.codeForTypeErrorKind(.eq_requires_same_type));
     try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_TYPE", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_type));
@@ -153,11 +154,11 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 19), parse_tag_count);
-    try testing.expectEqual(@as(usize, 39), type_tag_count);
+    try testing.expectEqual(@as(usize, 40), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 7), codegen_tag_count);
     try testing.expectEqual(@as(usize, 3), import_tag_count);
-    try testing.expectEqual(@as(usize, 75), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 76), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

@@ -69,15 +69,15 @@ test "defer is a reserved keyword" {
 }
 
 test "punctuation and operators" {
-    const src = "(){}, : :: . -> ! = == != < <= << > >= >> + - * / % & | ^ ~";
+    const src = "(){}, : :: . -> ! = == != < <= << > >= >> >>> + - * / % & | ^ ~";
     var r = try lex(src);
     defer r.deinit(testing.allocator);
 
     const expected = [_]squid.TokenKind{
-        .lparen, .rparen, .lbrace, .rbrace, .comma,  .colon, .colon_colon, .dot,
-        .arrow,  .bang,   .eq,     .eqeq,   .bangeq, .lt,    .lteq,        .lshift,
-        .gt,     .gteq,   .rshift, .plus,   .minus,  .star,  .slash,       .percent,
-        .amp,    .pipe,   .caret,  .tilde,  .eof,
+        .lparen,  .rparen, .lbrace, .rbrace,         .comma,  .colon, .colon_colon, .dot,
+        .arrow,   .bang,   .eq,     .eqeq,           .bangeq, .lt,    .lteq,        .lshift,
+        .gt,      .gteq,   .rshift, .rshift_logical, .plus,   .minus, .star,        .slash,
+        .percent, .amp,    .pipe,   .caret,          .tilde,  .eof,
     };
     try testing.expectEqual(expected.len, r.tokens.len);
     for (expected, 0..) |kind, idx| {
@@ -156,6 +156,27 @@ test "int literals" {
     try testing.expectEqual(squid.TokenKind.int_lit, r.tokens[1].kind);
     try testing.expectEqual(squid.TokenKind.int_lit, r.tokens[2].kind);
     try testing.expectEqualStrings("1234567890", src[r.tokens[2].span.start..r.tokens[2].span.end]);
+}
+
+test "unsigned int literals use distinct token and include suffix span" {
+    const src = "0u 42u 18446744073709551615u";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(squid.TokenKind.int_lit_unsigned, r.tokens[0].kind);
+    try testing.expectEqual(squid.TokenKind.int_lit_unsigned, r.tokens[1].kind);
+    try testing.expectEqual(squid.TokenKind.int_lit_unsigned, r.tokens[2].kind);
+    try testing.expectEqualStrings("18446744073709551615u", src[r.tokens[2].span.start..r.tokens[2].span.end]);
+}
+
+test "logical right shift tokenizes greedily before arithmetic right shift" {
+    const src = ">>> >> >>>>";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    const expected = [_]squid.TokenKind{ .rshift_logical, .rshift, .rshift_logical, .gt, .eof };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
 }
 
 test "string literal with allowed escapes" {
