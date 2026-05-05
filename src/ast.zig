@@ -181,6 +181,7 @@ pub const ExprStmt = struct {
 
 pub const Expr = union(enum) {
     int_lit: IntLit,
+    float_lit: FloatLit,
     bool_lit: BoolLit,
     str_lit: StrLit,
     ident: Ident,
@@ -197,6 +198,11 @@ pub const Expr = union(enum) {
 pub const IntLit = struct {
     value: u64,
     is_unsigned: bool = false,
+    span: Span,
+};
+
+pub const FloatLit = struct {
+    value: f64,
     span: Span,
 };
 

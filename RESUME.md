@@ -37,6 +37,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 18 | UTF-8 codepoint iteration: 4 new builtins (`str_codepoint_at`, `str_codepoint_byte_count`, `str_is_valid_utf8`, `str_codepoint_count`) + strict RFC 3629 (overlong / surrogate / > 0x10FFFF rejected) + permissive invalid-byte handling (Option.none / 0 / false) + whole-string `codepoint_count` returns 0 on invalid + out-tag pattern for `codepoint_at` Option lowering + new `bench/utf8_count` cross-language fixture | done | Phase 18 commit |
 | 19 | Traits / interfaces (type-class-style, monomorphized): `trait` / `impl` / `for` keywords + UFCS `Trait::method(args)` with new `::` token + `<T: TraitA + TraitB>` constraints + Self contextual keyword + 2 stdlib traits (Hash + Eq) at synth-decl [15..16] + 4 stdlib impls for i64/str at [17..20] + ImplMethodKey monomorphization parallel to FnKey + sealed HashMap K (still {i64, str} via stdlib impls only) + 2 new diagnostic codes (TYP_TRAIT_CONSTRAINT_NOT_SATISFIED, TYP_TRAIT_METHOD_AMBIGUOUS) + Round 3 fix-up: incomplete impl rejection + duplicate impl rejection + Self-input requirement | done | Phase 19 commit |
 | 20 | Unsigned integers (u64): new `u64` primitive type + literal suffix `42u` + logical right shift `>>>` + checked arithmetic via `__builtin_u*_overflow` (LLVM `umul.with.overflow.i64` etc.) + zero-only div/rem precheck (no INT64_MIN trap) + `[0, 64)` shift check + bit-reinterpret conversions `u64_to_i64` / `i64_to_u64` + unary `~` accepts both / unary `-` stays i64-only + Hash + Eq impls for u64 at synth-decl [21..22] + HashMap(u64, V) via aliasing-safe runtime path + new `TYP_ARITH_TYPE_MISMATCH` diagnostic | done | Phase 20 commit |
+| 21 | Floating point (f64): new `f64` primitive type + float literals `1.5` / `1e3` / `1.5e-3` (no suffix; reject `.5`/`5.`/`1e`/`5f`) + IEEE 754 arith with NaN/Inf propagation (no traps) + ordered cmp (`< <= > >=` `==`) and unordered `!=` (so `nan != nan` is true) + bit ops rejected on f64 (incl unary `~`) + `int_to_float` + `float_to_int -> Result(i64, NumError)` + `str_to_float` (allocation-free; stack-256-byte parse buffer) + special-value builtins `f64_inf` / `f64_neg_inf` / `f64_nan` + NO `Hash` / `Eq` impls for f64 + HashMap(f64, V) rejected via existing TYP_HASHMAP_UNSUPPORTED_KEY + 2 new diagnostic codes (`PRS_FLOAT_LITERAL_NOT_FINITE`, `TYP_BIT_OP_REQUIRES_INTEGER`) | done | Phase 21 commit |
 
 ## Workflow
 
@@ -73,6 +74,48 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 22 kickoff (post-floats)
+
+Phase 21 floating point (f64) is closed. Final test counts: **704/705 default** (+16 from baseline 688), **789/791 LLVM** (+18 from baseline 771).
+
+Phase 21 user-visible surface:
+- New `f64` primitive type. Float literals via `.`/`e` discriminator: `1.5`, `1e3`, `1.5e-3`, `-0.0`. Rejects `.5`, `5.`, `1e`, `5f`.
+- IEEE 754 arithmetic: NaN/Inf propagate; div-by-zero produces ±Inf or NaN (no trap).
+- Ordered cmp for `==`/`<`/`<=`/`>`/`>=`; **unordered `!=`** so `nan != nan` is true.
+- Bit ops (`& | ^ << >> >>> ~`) rejected on f64 with new `TYP_BIT_OP_REQUIRES_INTEGER`.
+- Conversions: `int_to_float(i64) -> f64`, `float_to_int(f64) -> Result(i64, NumError)` (NaN → invalid_format; ±Inf → over/underflow), `str_to_float(str) -> Result(f64, NumError)` allocation-free via 256-byte stack buffer.
+- Special-value builtins: `f64_inf()`, `f64_neg_inf()`, `f64_nan()`.
+- NO Hash + Eq impls for f64 (NaN inequality breaks reflexive equality contract).
+- HashMap(f64, V) rejected via existing `TYP_HASHMAP_UNSUPPORTED_KEY` (key admission sealed).
+- `-0.0` preserved through unary `-` (LLVM `fneg`).
+- Float `%` NOT in v0.
+- 2 new diagnostic codes: `PRS_FLOAT_LITERAL_NOT_FINITE`, `TYP_BIT_OP_REQUIRES_INTEGER`. Per-phase counts: 4/20/41/3/7/3 = **78**.
+
+Round 3 fix-up: `squid_str_to_float` was allocating a NUL-terminated copy via libc `malloc` (Codex caught — violates SQUID.md "no hidden allocations" rule). Fixed inline with 256-byte stack buffer.
+
+Phase 21 deferrals → Phase 22+:
+- Float `%` (modulo).
+- f64 total-order comparator.
+- 32-bit floats.
+- Float literal hex form `0x1.fp10`.
+
+### Phase 22 — recommended scope: FFI to C
+
+The last big line-5 deficiency. Adds:
+- `extern fn` declarations: `extern fn fopen(path: str, mode: str) -> ptr !fs` etc.
+- New `ptr` primitive type for opaque C pointers.
+- C-ABI marshaling: i64↔int64_t, f64↔double, str↔(const char*, int64_t), bool↔bool.
+- Linker integration: `squidc compile` accepts `-l<libname>` flags or `extern fn ... from "library_name"` syntax.
+- Effect requirement: every extern fn must declare an effect set (typically `!*` since C is unrestricted).
+
+Lean: ship FFI in Phase 22. Concurrency (Phase 23+) and remaining stretch features (FFI to LLVM-C, package manager, async/await) come after.
+
+### Closed: Phase 21 design — reference
+
+(See `docs/duck-log.md` lines 16285-16420 for full Round 1 + critique + fix-up + Round 2 + Round 3 + Round 3 fix-up. Convergence: 0C+8 fixes → fix-and-lock at sub-round 1; R3 1C inline-fixed.)
+
+### Closed: Phase 20 design — reference (kickoff narrative for posterity)
 
 ## Phase 21 kickoff (post-u64)
 
@@ -902,10 +945,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 20 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, and Phase 20 close commits.
+After Phase 21 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, 20, and Phase 21 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**688/689 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **771/773 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**704/705 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **789/791 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -1016,7 +1059,12 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc run` on `let x: u64 = 1u; x >>> 0` returns `1u` typed result.
 - `./zig-out/bin/squidc check` on `HashMap(u64, str)` typechecks (Phase 20: K extends with u64).
 
-If any of those aren't true, fix that before starting Phase 21 (f64 / floats).
+- `./zig-out/bin/squidc run` on `let x: f64 = 1.0 / 0.0` returns `+Inf` (Phase 21: IEEE 754, no trap).
+- `./zig-out/bin/squidc run` on `let n = f64_nan(); n != n` returns `true` (Phase 21: unordered `!=`).
+- `./zig-out/bin/squidc check` on `let x: f64 = 1.5 & 2` errors `TYP_BIT_OP_REQUIRES_INTEGER` (Phase 21: bit ops rejected).
+- `./zig-out/bin/squidc run` on `float_to_int(f64_nan())` returns `Result.err(NumError.invalid_format)`.
+
+If any of those aren't true, fix that before starting Phase 22 (FFI to C).
 
 ## Phase 2 errata (for posterity)
 

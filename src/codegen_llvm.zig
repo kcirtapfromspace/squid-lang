@@ -117,6 +117,14 @@ const RuntimeFns = struct {
     str_split_value: llvm.LLVMValueRef,
     str_to_int_type: llvm.LLVMTypeRef,
     str_to_int_value: llvm.LLVMValueRef,
+    str_to_float_type: llvm.LLVMTypeRef,
+    str_to_float_value: llvm.LLVMValueRef,
+    float_inf_type: llvm.LLVMTypeRef,
+    float_inf_value: llvm.LLVMValueRef,
+    float_neg_inf_type: llvm.LLVMTypeRef,
+    float_neg_inf_value: llvm.LLVMValueRef,
+    float_nan_type: llvm.LLVMTypeRef,
+    float_nan_value: llvm.LLVMValueRef,
     str_codepoint_at_type: llvm.LLVMTypeRef,
     str_codepoint_at_value: llvm.LLVMValueRef,
     str_codepoint_byte_count_type: llvm.LLVMTypeRef,
@@ -225,6 +233,7 @@ const Codegen = struct {
     i8_ty: llvm.LLVMTypeRef,
     i32_ty: llvm.LLVMTypeRef,
     i64_ty: llvm.LLVMTypeRef,
+    f64_ty: llvm.LLVMTypeRef,
     ptr_ty: llvm.LLVMTypeRef,
     void_ty: llvm.LLVMTypeRef,
     unit_ty: llvm.LLVMTypeRef,
@@ -233,6 +242,7 @@ const Codegen = struct {
 
     i64_type: *const Type,
     u64_type: *const Type,
+    f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
     allocator_type: *const Type,
@@ -294,6 +304,7 @@ const Codegen = struct {
             .i8_ty = llvm.int8TypeInContext(context),
             .i32_ty = llvm.int32TypeInContext(context),
             .i64_ty = i64_ty,
+            .f64_ty = llvm.doubleTypeInContext(context),
             .ptr_ty = ptr_ty,
             .void_ty = llvm.voidTypeInContext(context),
             .unit_ty = llvm.structTypeInContext(context, &unit_fields, false),
@@ -301,6 +312,7 @@ const Codegen = struct {
             .closure_ty = llvm.structTypeInContext(context, &closure_fields, false),
             .i64_type = undefined,
             .u64_type = undefined,
+            .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
             .allocator_type = undefined,
@@ -311,6 +323,7 @@ const Codegen = struct {
         };
         cg.i64_type = try cg.allocType(.i64_);
         cg.u64_type = try cg.allocType(.u64_);
+        cg.f64_type = try cg.allocType(.f64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
         cg.allocator_type = try cg.allocType(.allocator_);
@@ -385,6 +398,8 @@ const Codegen = struct {
         const str_hash_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty };
         const str_split_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_to_int_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty };
+        const str_to_float_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty };
+        const float_const_params = [_]llvm.LLVMTypeRef{};
         const str_codepoint_at_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty, self.ptr_ty };
         const str_codepoint_byte_count_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty };
         const str_utf8_whole_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty };
@@ -419,6 +434,8 @@ const Codegen = struct {
         const str_hash_type = llvm.functionType(self.i64_ty, &str_hash_params, false);
         const str_split_type = llvm.functionType(self.ptr_ty, &str_split_params, false);
         const str_to_int_type = llvm.functionType(self.i64_ty, &str_to_int_params, false);
+        const str_to_float_type = llvm.functionType(self.f64_ty, &str_to_float_params, false);
+        const float_const_type = llvm.functionType(self.f64_ty, &float_const_params, false);
         const str_codepoint_at_type = llvm.functionType(self.i64_ty, &str_codepoint_at_params, false);
         const str_codepoint_byte_count_type = llvm.functionType(self.i64_ty, &str_codepoint_byte_count_params, false);
         const str_is_valid_utf8_type = llvm.functionType(self.i32_ty, &str_utf8_whole_params, false);
@@ -481,6 +498,14 @@ const Codegen = struct {
             .str_split_value = llvm.addFunction(self.llvm_module, "squid_str_split", str_split_type),
             .str_to_int_type = str_to_int_type,
             .str_to_int_value = llvm.addFunction(self.llvm_module, "squid_str_to_int", str_to_int_type),
+            .str_to_float_type = str_to_float_type,
+            .str_to_float_value = llvm.addFunction(self.llvm_module, "squid_str_to_float", str_to_float_type),
+            .float_inf_type = float_const_type,
+            .float_inf_value = llvm.addFunction(self.llvm_module, "squid_float_inf", float_const_type),
+            .float_neg_inf_type = float_const_type,
+            .float_neg_inf_value = llvm.addFunction(self.llvm_module, "squid_float_neg_inf", float_const_type),
+            .float_nan_type = float_const_type,
+            .float_nan_value = llvm.addFunction(self.llvm_module, "squid_float_nan", float_const_type),
             .str_codepoint_at_type = str_codepoint_at_type,
             .str_codepoint_at_value = llvm.addFunction(self.llvm_module, "squid_str_codepoint_at", str_codepoint_at_type),
             .str_codepoint_byte_count_type = str_codepoint_byte_count_type,
@@ -759,6 +784,7 @@ const Codegen = struct {
     fn lowerExpr(self: *Codegen, expr: *const ast.Expr) anyerror!llvm.LLVMValueRef {
         return switch (expr.*) {
             .int_lit => |node| llvm.constInt(self.i64_ty, node.value, !node.is_unsigned),
+            .float_lit => |node| llvm.constReal(self.f64_ty, node.value),
             .bool_lit => |node| llvm.constInt(self.i1_ty, if (node.value) 1 else 0, false),
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
@@ -988,6 +1014,21 @@ const Codegen = struct {
         const rhs = try self.lowerExpr(node.rhs);
         const lhs_ty = try self.substitute(self.check_result.typeOf(node.lhs) orelse self.err_type);
         const is_unsigned = lhs_ty.* == .u64_;
+        if (lhs_ty.* == .f64_) {
+            return switch (node.op) {
+                .add => llvm.buildFAdd(self.builder, lhs, rhs, "fadd"),
+                .sub => llvm.buildFSub(self.builder, lhs, rhs, "fsub"),
+                .mul_ => llvm.buildFMul(self.builder, lhs, rhs, "fmul"),
+                .div_ => llvm.buildFDiv(self.builder, lhs, rhs, "fdiv"),
+                .lt => llvm.buildFCmp(self.builder, llvm.real_olt, lhs, rhs, "flt"),
+                .lte => llvm.buildFCmp(self.builder, llvm.real_ole, lhs, rhs, "fle"),
+                .gt => llvm.buildFCmp(self.builder, llvm.real_ogt, lhs, rhs, "fgt"),
+                .gte => llvm.buildFCmp(self.builder, llvm.real_oge, lhs, rhs, "fge"),
+                .eq => llvm.buildFCmp(self.builder, llvm.real_oeq, lhs, rhs, "feq"),
+                .neq => llvm.buildFCmp(self.builder, llvm.real_une, lhs, rhs, "fneq"),
+                .rem_, .bit_and_, .bit_or_, .bit_xor_, .shl_, .shr_, .lshr_ => unreachable,
+            };
+        }
         switch (node.op) {
             .add => return try self.emitOverflowIntrinsic(if (is_unsigned) "llvm.uadd.with.overflow.i64" else "llvm.sadd.with.overflow.i64", lhs, rhs, node.span),
             .sub => return try self.emitOverflowIntrinsic(if (is_unsigned) "llvm.usub.with.overflow.i64" else "llvm.ssub.with.overflow.i64", lhs, rhs, node.span),
@@ -1018,8 +1059,10 @@ const Codegen = struct {
 
     fn lowerUnary(self: *Codegen, node: ast.UnaryExpr) !llvm.LLVMValueRef {
         const value = try self.lowerExpr(node.operand);
+        const value_ty = try self.substitute(self.check_result.typeOf(node.operand) orelse self.err_type);
         return switch (node.op) {
             .neg => blk: {
+                if (value_ty.* == .f64_) break :blk llvm.buildFNeg(self.builder, value, "fneg");
                 const zero = llvm.constInt(self.i64_ty, 0, false);
                 break :blk try self.emitOverflowIntrinsic("llvm.ssub.with.overflow.i64", zero, value, node.span);
             },
@@ -1097,6 +1140,24 @@ const Codegen = struct {
             }
             if (std.mem.eql(u8, node.callee.name, "u64_to_i64") or std.mem.eql(u8, node.callee.name, "i64_to_u64")) {
                 return args[0];
+            }
+            if (std.mem.eql(u8, node.callee.name, "int_to_float")) {
+                return llvm.buildSIToFP(self.builder, args[0], self.f64_ty, "int.to.float");
+            }
+            if (std.mem.eql(u8, node.callee.name, "float_to_int")) {
+                return try self.lowerFloatToInt(expr, args[0]);
+            }
+            if (std.mem.eql(u8, node.callee.name, "f64_inf")) {
+                const no_args = [_]llvm.LLVMValueRef{};
+                return llvm.buildCall2(self.builder, self.runtime.float_inf_type, self.runtime.float_inf_value, &no_args, "f64.inf");
+            }
+            if (std.mem.eql(u8, node.callee.name, "f64_neg_inf")) {
+                const no_args = [_]llvm.LLVMValueRef{};
+                return llvm.buildCall2(self.builder, self.runtime.float_neg_inf_type, self.runtime.float_neg_inf_value, &no_args, "f64.neg.inf");
+            }
+            if (std.mem.eql(u8, node.callee.name, "f64_nan")) {
+                const no_args = [_]llvm.LLVMValueRef{};
+                return llvm.buildCall2(self.builder, self.runtime.float_nan_type, self.runtime.float_nan_value, &no_args, "f64.nan");
             }
             if (std.mem.eql(u8, node.callee.name, "str_len")) {
                 const s = self.strParts(args[0]);
@@ -1192,6 +1253,10 @@ const Codegen = struct {
             if (std.mem.eql(u8, node.callee.name, "str_to_int")) {
                 const s = self.strParts(args[0]);
                 return try self.lowerStrToInt(expr, s);
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_to_float")) {
+                const s = self.strParts(args[0]);
+                return try self.lowerStrToFloat(expr, s);
             }
             if (std.mem.eql(u8, node.callee.name, "read_file")) {
                 const path = self.strParts(args[1]);
@@ -1481,6 +1546,72 @@ const Codegen = struct {
         return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.codepoint.result");
     }
 
+    fn lowerFloatToInt(self: *Codegen, expr: *const ast.Expr, value: llvm.LLVMValueRef) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const num_error_type = switch (result_type.*) {
+            .enum_ => |enum_ty| enum_ty.type_args[1],
+            else => unreachable,
+        };
+        const result_slot = try self.createScratchAlloca(result_type, "float.to.int.result");
+        const fn_value = self.current_fn orelse unreachable;
+
+        const nan_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.nan");
+        const overflow_check_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.overflow.check");
+        const overflow_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.overflow");
+        const underflow_check_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.underflow.check");
+        const underflow_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.underflow");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.ok");
+        const after_block = llvm.appendBasicBlockInContext(self.context, fn_value, "float.to.int.end");
+
+        const is_nan = llvm.buildFCmp(self.builder, llvm.real_uno, value, value, "float.is.nan");
+        _ = llvm.buildCondBr(self.builder, is_nan, nan_block, overflow_check_block);
+
+        llvm.positionBuilderAtEnd(self.builder, nan_block);
+        try self.storeNumErrorResult(result_slot.ptr, result_type, num_error_type, 0);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, overflow_check_block);
+        const overflow_limit = llvm.constReal(self.f64_ty, 9223372036854775808.0);
+        const is_overflow = llvm.buildFCmp(self.builder, llvm.real_oge, value, overflow_limit, "float.is.overflow");
+        _ = llvm.buildCondBr(self.builder, is_overflow, overflow_block, underflow_check_block);
+
+        llvm.positionBuilderAtEnd(self.builder, overflow_block);
+        try self.storeNumErrorResult(result_slot.ptr, result_type, num_error_type, 1);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, underflow_check_block);
+        const underflow_limit = llvm.constReal(self.f64_ty, -9223372036854775808.0);
+        const is_underflow = llvm.buildFCmp(self.builder, llvm.real_olt, value, underflow_limit, "float.is.underflow");
+        _ = llvm.buildCondBr(self.builder, is_underflow, underflow_block, ok_block);
+
+        llvm.positionBuilderAtEnd(self.builder, underflow_block);
+        try self.storeNumErrorResult(result_slot.ptr, result_type, num_error_type, 2);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        const parsed = llvm.buildFPToSI(self.builder, value, self.i64_ty, "float.to.int");
+        const ok_payloads = [_]llvm.LLVMValueRef{parsed};
+        const ok_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &ok_payloads);
+        _ = llvm.buildStore(self.builder, ok_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, after_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "float.to.int.result");
+    }
+
+    fn storeNumErrorResult(
+        self: *Codegen,
+        result_ptr: llvm.LLVMValueRef,
+        result_type: *const Type,
+        num_error_type: *const Type,
+        variant_index: u32,
+    ) !void {
+        const num_value = try self.lowerVariantCtorRaw(num_error_type, self.constI32(@intCast(variant_index)), variant_index, &.{});
+        const err_payloads = [_]llvm.LLVMValueRef{num_value};
+        const err_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &err_payloads);
+        _ = llvm.buildStore(self.builder, err_value, result_ptr);
+    }
+
     fn lowerStrToInt(self: *Codegen, expr: *const ast.Expr, s: StrParts) !llvm.LLVMValueRef {
         const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
         const num_error_type = switch (result_type.*) {
@@ -1517,6 +1648,44 @@ const Codegen = struct {
 
         llvm.positionBuilderAtEnd(self.builder, after_block);
         return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.to.int.result");
+    }
+
+    fn lowerStrToFloat(self: *Codegen, expr: *const ast.Expr, s: StrParts) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const num_error_type = switch (result_type.*) {
+            .enum_ => |enum_ty| enum_ty.type_args[1],
+            else => unreachable,
+        };
+        const result_slot = try self.createScratchAlloca(result_type, "str.to.float.result");
+        const out_tag = try self.createRawAlloca(self.i32_ty, "str.to.float.tag");
+        _ = llvm.buildStore(self.builder, self.constI32Signed(-1), out_tag);
+
+        const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, out_tag };
+        const parsed = llvm.buildCall2(self.builder, self.runtime.str_to_float_type, self.runtime.str_to_float_value, &runtime_args, "str.to.float");
+        const tag = llvm.buildLoad2(self.builder, self.i32_ty, out_tag, "num.tag");
+        const is_err = llvm.buildICmp(self.builder, llvm.int_sge, tag, self.constI32(0), "num.is.err");
+
+        const fn_value = self.current_fn orelse unreachable;
+        const err_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.float.err");
+        const ok_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.float.ok");
+        const after_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.to.float.end");
+        _ = llvm.buildCondBr(self.builder, is_err, err_block, ok_block);
+
+        llvm.positionBuilderAtEnd(self.builder, ok_block);
+        const ok_payloads = [_]llvm.LLVMValueRef{parsed};
+        const ok_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &ok_payloads);
+        _ = llvm.buildStore(self.builder, ok_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, err_block);
+        const num_value = try self.lowerVariantCtorRaw(num_error_type, tag, null, &.{});
+        const err_payloads = [_]llvm.LLVMValueRef{num_value};
+        const err_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &err_payloads);
+        _ = llvm.buildStore(self.builder, err_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, after_block);
+
+        llvm.positionBuilderAtEnd(self.builder, after_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.to.float.result");
     }
 
     fn lowerReadFile(
@@ -1904,6 +2073,7 @@ const Codegen = struct {
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: llvm.LLVMValueRef, rhs: llvm.LLVMValueRef) anyerror!llvm.LLVMValueRef {
         return switch (ty.*) {
             .i64_, .u64_, .bool_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
+            .f64_ => llvm.buildFCmp(self.builder, llvm.real_oeq, lhs, rhs, "feq"),
             .allocator_ => llvm.buildICmp(self.builder, llvm.int_eq, lhs, rhs, "eq"),
             .str_ => blk: {
                 const lhs_ptr = llvm.buildExtractValue(self.builder, lhs, 0, "lhs.ptr");
@@ -2235,6 +2405,7 @@ const Codegen = struct {
     fn lowerType(self: *Codegen, ty: *const Type, use: TypeUse) anyerror!llvm.LLVMTypeRef {
         return switch (ty.*) {
             .i64_, .u64_ => self.i64_ty,
+            .f64_ => self.f64_ty,
             .bool_ => self.i1_ty,
             .str_ => self.str_ty,
             .allocator_ => self.ptr_ty,
@@ -2317,7 +2488,7 @@ const Codegen = struct {
 
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         return switch (ty.*) {
-            .i64_, .u64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .f64_, .bool_, .allocator_ => 1,
             .str_, .fn_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .unit_ => 0,
@@ -2332,7 +2503,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .f64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -2379,6 +2550,7 @@ const Codegen = struct {
 
         if (std.mem.eql(u8, type_expr.name, "i64")) return self.i64_type;
         if (std.mem.eql(u8, type_expr.name, "u64")) return self.u64_type;
+        if (std.mem.eql(u8, type_expr.name, "f64")) return self.f64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
@@ -2559,6 +2731,7 @@ const Codegen = struct {
         switch (ty.*) {
             .i64_ => try w.writeAll("i64"),
             .u64_ => try w.writeAll("u64"),
+            .f64_ => try w.writeAll("f64"),
             .bool_ => try w.writeAll("bool"),
             .str_ => try w.writeAll("str"),
             .allocator_ => try w.writeAll("allocator"),
@@ -2612,7 +2785,7 @@ const Codegen = struct {
     fn equalitySupportedInner(self: *Codegen, ty: *const Type, stack: *std.ArrayList(EnumKey)) !bool {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .bool_, .str_, .allocator_ => true,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_ => true,
             .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
@@ -2868,6 +3041,7 @@ fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

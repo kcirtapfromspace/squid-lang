@@ -86,6 +86,10 @@ int32_t squid_str_ends_with(const char* s_ptr, int64_t s_len, const char* p_ptr,
 int64_t squid_str_index_of(const char* s_ptr, int64_t s_len, const char* n_ptr, int64_t n_len);
 int64_t squid_str_hash(const char* s_ptr, int64_t s_len);
 int64_t squid_str_to_int(const char* s_ptr, int64_t s_len, int32_t* out_tag);
+double squid_str_to_float(const char* s_ptr, int64_t s_len, int32_t* out_tag);
+double squid_float_inf(void);
+double squid_float_neg_inf(void);
+double squid_float_nan(void);
 int64_t squid_str_codepoint_at(const char* s_ptr, int64_t s_len, int64_t byte_idx, int32_t* out_present);
 int64_t squid_str_codepoint_byte_count(const char* s_ptr, int64_t s_len, int64_t byte_idx);
 int32_t squid_str_is_valid_utf8(const char* s_ptr, int64_t s_len);

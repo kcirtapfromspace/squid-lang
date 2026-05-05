@@ -822,6 +822,16 @@ fn writeTypeError(
                 x.span.span.end,
             },
         ),
+        .bit_op_requires_integer => |x| try w.print(
+            "type error: bit_op_requires_integer in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.span.span.start,
+                x.span.span.end,
+            },
+        ),
         .arith_type_mismatch => |x| {
             try w.writeAll("type error: arith_type_mismatch: `");
             try squid.formatType(x.lhs, module, w);
@@ -1258,6 +1268,7 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .cond_must_be_bool => |x| x.span.file,
         .arith_requires_i64 => |x| x.span.file,
         .arith_type_mismatch => |x| x.span.file,
+        .bit_op_requires_integer => |x| x.span.file,
         .cmp_requires_i64 => |x| x.span.file,
         .eq_requires_same_type => |x| x.span.file,
         .eq_unsupported_type => |x| x.span.file,
@@ -1570,6 +1581,7 @@ fn printStmt(w: *Io.Writer, stmt: squid.Stmt, indent: usize) anyerror!void {
 fn printExpr(w: *Io.Writer, expr: *const squid.Expr) anyerror!void {
     switch (expr.*) {
         .int_lit => |node| try printIntLiteral(w, node),
+        .float_lit => |node| try w.print("{d}", .{node.value}),
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
         .str_lit => |node| try printStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),

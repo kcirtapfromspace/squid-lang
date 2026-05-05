@@ -93,6 +93,7 @@ pub fn buildParse(arena: Allocator, source: []const u8, err: squid.ParseError) !
         .expected_eq => diag(codeForParseErrorKind(err.kind), err.span, "`=` expected here", "expected `=`", &.{}),
         .expected_return_value => diag(codeForParseErrorKind(err.kind), err.span, "return value expected here", "expected return value", &.{}),
         .integer_too_large => diag(codeForParseErrorKind(err.kind), err.span, "integer literal overflows `i64`", "integer literal is too large", &.{}),
+        .float_literal_not_finite => diag(codeForParseErrorKind(err.kind), err.span, "float literal must be finite", "float literal is not finite", &.{}),
     };
 }
 
@@ -161,8 +162,15 @@ fn buildTypeWithSources(
         .arith_requires_i64 => |x| diag(
             codeForTypeErrorKind(kind),
             x.span,
-            "this expression must use integer operands",
-            "arithmetic operands must be `i64` or `u64`",
+            "this expression must use numeric operands",
+            "arithmetic operands must be matching `i64`, `u64`, or `f64` values; `%` is integer-only",
+            try fnContext(arena, source, x.fn_name_span),
+        ),
+        .bit_op_requires_integer => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.span,
+            "this bit operation must use integer operands",
+            "bit operations require `i64` or `u64` operands",
             try fnContext(arena, source, x.fn_name_span),
         ),
         .arith_type_mismatch => |x| blk: {
@@ -172,15 +180,15 @@ fn buildTypeWithSources(
                 codeForTypeErrorKind(kind),
                 x.span,
                 try std.fmt.allocPrint(arena, "lhs is `{s}`, rhs is `{s}`", .{ lhs, rhs }),
-                "integer operands must have the same type",
+                "numeric operands must have the same type",
                 try fnContext(arena, source, x.fn_name_span),
             );
         },
         .cmp_requires_i64 => |x| diag(
             codeForTypeErrorKind(kind),
             x.span,
-            "this expression must use integer operands",
-            "comparison operands must be `i64` or `u64`",
+            "this expression must use numeric operands",
+            "comparison operands must be matching `i64`, `u64`, or `f64` values",
             try fnContext(arena, source, x.fn_name_span),
         ),
         .eq_requires_same_type => |x| blk: {
@@ -701,6 +709,7 @@ pub fn codeForParseErrorKind(kind: squid.ParseErrorKind) []const u8 {
         .expected_eq => "PRS_EXPECTED_EQ",
         .expected_return_value => "PRS_EXPECTED_RETURN_VALUE",
         .integer_too_large => "PRS_INTEGER_TOO_LARGE",
+        .float_literal_not_finite => "PRS_FLOAT_LITERAL_NOT_FINITE",
     };
 }
 
@@ -711,6 +720,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .cond_must_be_bool => "TYP_COND_MUST_BE_BOOL",
         .arith_requires_i64 => "TYP_ARITH_REQUIRES_I64",
         .arith_type_mismatch => "TYP_ARITH_TYPE_MISMATCH",
+        .bit_op_requires_integer => "TYP_BIT_OP_REQUIRES_INTEGER",
         .cmp_requires_i64 => "TYP_CMP_REQUIRES_I64",
         .eq_requires_same_type => "TYP_EQ_REQUIRES_SAME_TYPE",
         .eq_unsupported_type => "TYP_EQ_UNSUPPORTED_TYPE",

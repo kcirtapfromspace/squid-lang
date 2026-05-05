@@ -28,6 +28,7 @@ pub const ParseErrorKind = enum {
     expected_eq,
     expected_return_value,
     integer_too_large,
+    float_literal_not_finite,
 };
 
 pub const ParseError = struct {
@@ -1654,6 +1655,24 @@ const Parser = struct {
                     },
                 });
             },
+            .float_lit => {
+                const token = self.advance();
+                const text = self.sliceForSpan(token.span);
+                const value = std.fmt.parseFloat(f64, text) catch {
+                    try self.addError(.unexpected_token, token.span);
+                    return self.dummyExpr(token.span);
+                };
+                if (!std.math.isFinite(value)) {
+                    try self.addError(.float_literal_not_finite, token.span);
+                    return self.dummyExpr(token.span);
+                }
+                return self.allocExpr(.{
+                    .float_lit = .{
+                        .value = value,
+                        .span = token.span,
+                    },
+                });
+            },
             .kw_true => {
                 const token = self.advance();
                 return self.allocExpr(.{ .bool_lit = .{ .value = true, .span = token.span } });
@@ -2017,6 +2036,7 @@ fn spanFromTo(start: Span, end: Span) Span {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

@@ -168,6 +168,37 @@ test "unsigned int literals use distinct token and include suffix span" {
     try testing.expectEqualStrings("18446744073709551615u", src[r.tokens[2].span.start..r.tokens[2].span.end]);
 }
 
+test "float literals accept decimal and exponent forms" {
+    const src = "1.5 1e3 1.5e-3 2E+4";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), r.errors.len);
+    const expected = [_][]const u8{ "1.5", "1e3", "1.5e-3", "2E+4" };
+    for (expected, 0..) |text, idx| {
+        try testing.expectEqual(squid.TokenKind.float_lit, r.tokens[idx].kind);
+        try testing.expectEqualStrings(text, src[r.tokens[idx].span.start..r.tokens[idx].span.end]);
+    }
+    try testing.expectEqual(squid.TokenKind.eof, r.tokens[expected.len].kind);
+}
+
+test "invalid float spellings do not form float tokens" {
+    const src = ".5 5. 1e";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), r.errors.len);
+
+    const expected = [_]squid.TokenKind{
+        .dot,     .int_lit,
+        .int_lit, .dot,
+        .int_lit, .ident,
+        .eof,
+    };
+    try testing.expectEqual(expected.len, r.tokens.len);
+    for (expected, 0..) |kind, idx| {
+        try testing.expectEqual(kind, r.tokens[idx].kind);
+    }
+}
+
 test "logical right shift tokenizes greedily before arithmetic right shift" {
     const src = ">>> >> >>>>";
     var r = try lex(src);

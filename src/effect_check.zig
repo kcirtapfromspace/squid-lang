@@ -262,7 +262,7 @@ const Checker = struct {
         expr: *const ast.Expr,
     ) Allocator.Error!void {
         switch (expr.*) {
-            .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+            .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
             .lambda => {
                 if (self.typed_ctx) |ctx| {
                     if (ctx.lambda_construction.get(expr)) |effects| {
@@ -427,7 +427,7 @@ const ExprEffectCollector = struct {
     fn collectExpr(self: *ExprEffectCollector, expr: *const ast.Expr) Allocator.Error!EffectSet {
         var effects: EffectSet = .empty;
         switch (expr.*) {
-            .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+            .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
             .lambda => {
                 if (self.typed_ctx) |ctx| {
                     if (ctx.lambda_construction.get(expr)) |construction_effects| {
@@ -648,6 +648,7 @@ fn effectSetFromRefs(refs: []const ast.EffectRef) EffectSet {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

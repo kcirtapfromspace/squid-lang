@@ -872,7 +872,7 @@ fn findHoverTargetInExpr(module: *const squid.Module, search: HoverSearch, fn_de
                 },
             }
         },
-        .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+        .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return .{ .expr = expr };
 }
@@ -1101,7 +1101,7 @@ fn findDeepestExprInExpr(expr: *const squid.Expr, byte_offset: u32) ?*const squi
                 }
             },
         },
-        .int_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+        .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
     }
     return expr;
 }
@@ -1772,6 +1772,7 @@ fn writeExprTextPrec(w: *Io.Writer, expr: *const squid.Expr, parent_prec: u8) an
             try w.print("{d}", .{node.value});
             if (node.is_unsigned) try w.writeByte('u');
         },
+        .float_lit => |node| try w.print("{d}", .{node.value}),
         .bool_lit => |node| try w.writeAll(if (node.value) "true" else "false"),
         .str_lit => |node| try writeStringLiteral(w, node.value),
         .ident => |node| try w.writeAll(node.name),
@@ -1961,6 +1962,7 @@ fn contains(span: Span, byte_offset: u32) bool {
 fn exprSpan(expr: *const squid.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

@@ -4,6 +4,7 @@ const effect_check = @import("effect_check.zig");
 pub const BuiltinTypeRef = union(enum) {
     i64_,
     u64_,
+    f64_,
     bool_,
     str_,
     allocator_,
@@ -88,6 +89,12 @@ const result_i64_numerror_ref: BuiltinTypeRef = .{
         .args = &.{ .i64_, numerror_ref },
     },
 };
+const result_f64_numerror_ref: BuiltinTypeRef = .{
+    .stdlib_enum = .{
+        .name = "Result",
+        .args = &.{ .f64_, numerror_ref },
+    },
+};
 const result_unit_fserror_ref: BuiltinTypeRef = .{
     .stdlib_enum = .{
         .name = "Result",
@@ -143,6 +150,12 @@ pub const all = [_]Builtin{
     .{ .name = "str_codepoint_count", .type_params = &.{}, .params = &.{.str_}, .return_type = .i64_, .effects = .empty },
     .{ .name = "u64_to_i64", .type_params = &.{}, .params = &.{.u64_}, .return_type = .i64_, .effects = .empty },
     .{ .name = "i64_to_u64", .type_params = &.{}, .params = &.{.i64_}, .return_type = .u64_, .effects = .empty },
+    .{ .name = "int_to_float", .type_params = &.{}, .params = &.{.i64_}, .return_type = .f64_, .effects = .empty },
+    .{ .name = "float_to_int", .type_params = &.{}, .params = &.{.f64_}, .return_type = result_i64_numerror_ref, .effects = .empty },
+    .{ .name = "str_to_float", .type_params = &.{}, .params = &.{.str_}, .return_type = result_f64_numerror_ref, .effects = .empty },
+    .{ .name = "f64_inf", .type_params = &.{}, .params = &.{}, .return_type = .f64_, .effects = .empty },
+    .{ .name = "f64_neg_inf", .type_params = &.{}, .params = &.{}, .return_type = .f64_, .effects = .empty },
+    .{ .name = "f64_nan", .type_params = &.{}, .params = &.{}, .return_type = .f64_, .effects = .empty },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

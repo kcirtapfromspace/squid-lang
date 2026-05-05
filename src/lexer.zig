@@ -214,10 +214,27 @@ pub fn tokenize(allocator: Allocator, source: []const u8) Allocator.Error!LexRes
         if (isDigit(c)) {
             const start = i;
             while (i < source.len and isDigit(source[i])) i += 1;
-            const kind: TokenKind = if (i < source.len and source[i] == 'u') blk: {
+
+            var kind: TokenKind = .int_lit;
+            if (i < source.len and source[i] == '.' and i + 1 < source.len and isDigit(source[i + 1])) {
                 i += 1;
-                break :blk .int_lit_unsigned;
-            } else .int_lit;
+                while (i < source.len and isDigit(source[i])) i += 1;
+                kind = .float_lit;
+            }
+            if (i < source.len and (source[i] == 'e' or source[i] == 'E')) {
+                var j = i + 1;
+                if (j < source.len and (source[j] == '+' or source[j] == '-')) j += 1;
+                if (j < source.len and isDigit(source[j])) {
+                    i = j + 1;
+                    while (i < source.len and isDigit(source[i])) i += 1;
+                    kind = .float_lit;
+                }
+            }
+
+            if (kind == .int_lit and i < source.len and source[i] == 'u') {
+                i += 1;
+                kind = .int_lit_unsigned;
+            }
             try tokens.append(allocator, .{ .kind = kind, .span = span(start, i) });
             continue;
         }

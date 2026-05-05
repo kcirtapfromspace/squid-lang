@@ -187,6 +187,14 @@ test "codegen-c: u64 multiply overflow parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/u64_mul_overflow.sq");
 }
 
+test "codegen-c: f64 operations and conversions parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/f64_ops.sq");
+}
+
+test "codegen-c: str_to_float parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen/f64_str_to_float.sq");
+}
+
 test "codegen-c: defer shadow binding_mark parity" {
     try assertParity(testing.allocator, "tests/cases/codegen_c/defer_shadow_emit_c.sq");
 }

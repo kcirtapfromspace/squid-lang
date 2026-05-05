@@ -1,0 +1,39 @@
+fn ok_f64(r: Result(f64, NumError), want: f64) -> bool {
+    return match r {
+        Result.ok(n) => n == want,
+        Result.err(_) => false,
+    }
+}
+
+fn err_invalid(r: Result(f64, NumError)) -> bool {
+    return match r {
+        Result.ok(_) => false,
+        Result.err(e) => match e {
+            NumError.invalid_format => true,
+            NumError.overflow => false,
+            NumError.underflow => false,
+        },
+    }
+}
+
+fn err_overflow(r: Result(f64, NumError)) -> bool {
+    return match r {
+        Result.ok(_) => false,
+        Result.err(e) => match e {
+            NumError.invalid_format => false,
+            NumError.overflow => true,
+            NumError.underflow => false,
+        },
+    }
+}
+
+fn main() -> i64 {
+    if ok_f64(str_to_float("1.5"), 1.5) == false { return 1 }
+    if ok_f64(str_to_float("1e3"), 1000.0) == false { return 2 }
+    if ok_f64(str_to_float("-1.5e-3"), -0.0015) == false { return 3 }
+    if err_invalid(str_to_float(".5")) == false { return 4 }
+    if err_invalid(str_to_float("5.")) == false { return 5 }
+    if err_invalid(str_to_float("1e")) == false { return 6 }
+    if err_overflow(str_to_float("1e4000")) == false { return 7 }
+    return 42
+}

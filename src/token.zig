@@ -41,6 +41,7 @@ pub const TokenKind = enum {
 
     int_lit,
     int_lit_unsigned,
+    float_lit,
     str_lit,
 
     kw_fn,

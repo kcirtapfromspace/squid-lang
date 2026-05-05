@@ -414,6 +414,7 @@ const Printer = struct {
                 try self.writer.print("{d}", .{node.value});
                 if (node.is_unsigned) try self.writer.writeByte('u');
             },
+            .float_lit => |node| try self.writer.writeAll(self.slice(node.span)),
             .bool_lit => |node| try self.writer.writeAll(if (node.value) "true" else "false"),
             .str_lit => |node| try self.writer.writeAll(self.slice(node.span)),
             .ident => |node| try self.writer.writeAll(node.name),
@@ -1073,6 +1074,7 @@ fn stmtSpan(stmt: squid.Stmt) squid.Span {
 fn exprSpan(expr: *const squid.Expr) squid.Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

@@ -18,6 +18,7 @@ pub const LLVMTargetRef = c.LLVMTargetRef;
 pub const LLVMTargetMachineRef = c.LLVMTargetMachineRef;
 pub const LLVMTargetDataRef = c.LLVMTargetDataRef;
 pub const LLVMIntPredicate = c.LLVMIntPredicate;
+pub const LLVMRealPredicate = c.LLVMRealPredicate;
 
 pub const int_eq = c.LLVMIntEQ;
 pub const int_ne = c.LLVMIntNE;
@@ -29,6 +30,13 @@ pub const int_slt = c.LLVMIntSLT;
 pub const int_sle = c.LLVMIntSLE;
 pub const int_sgt = c.LLVMIntSGT;
 pub const int_sge = c.LLVMIntSGE;
+pub const real_oeq = c.LLVMRealOEQ;
+pub const real_olt = c.LLVMRealOLT;
+pub const real_ole = c.LLVMRealOLE;
+pub const real_ogt = c.LLVMRealOGT;
+pub const real_oge = c.LLVMRealOGE;
+pub const real_une = c.LLVMRealUNE;
+pub const real_uno = c.LLVMRealUNO;
 
 pub fn contextCreate() LLVMContextRef {
     return c.LLVMContextCreate();
@@ -72,6 +80,10 @@ pub fn int32TypeInContext(ctx: LLVMContextRef) LLVMTypeRef {
 
 pub fn int64TypeInContext(ctx: LLVMContextRef) LLVMTypeRef {
     return c.LLVMInt64TypeInContext(ctx);
+}
+
+pub fn doubleTypeInContext(ctx: LLVMContextRef) LLVMTypeRef {
+    return c.LLVMDoubleTypeInContext(ctx);
 }
 
 pub fn pointerTypeInContext(ctx: LLVMContextRef) LLVMTypeRef {
@@ -186,6 +198,10 @@ pub fn buildICmp(builder: LLVMBuilderRef, pred: LLVMIntPredicate, lhs: LLVMValue
     return c.LLVMBuildICmp(builder, pred, lhs, rhs, name);
 }
 
+pub fn buildFCmp(builder: LLVMBuilderRef, pred: LLVMRealPredicate, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFCmp(builder, pred, lhs, rhs, name);
+}
+
 pub fn buildAnd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildAnd(builder, lhs, rhs, name);
 }
@@ -218,6 +234,22 @@ pub fn buildUDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, 
     return c.LLVMBuildUDiv(builder, lhs, rhs, name);
 }
 
+pub fn buildFAdd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFAdd(builder, lhs, rhs, name);
+}
+
+pub fn buildFSub(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFSub(builder, lhs, rhs, name);
+}
+
+pub fn buildFMul(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFMul(builder, lhs, rhs, name);
+}
+
+pub fn buildFDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFDiv(builder, lhs, rhs, name);
+}
+
 pub fn buildSRem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildSRem(builder, lhs, rhs, name);
 }
@@ -228,6 +260,18 @@ pub fn buildURem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, 
 
 pub fn buildNot(builder: LLVMBuilderRef, value: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
     return c.LLVMBuildNot(builder, value, name);
+}
+
+pub fn buildFNeg(builder: LLVMBuilderRef, value: LLVMValueRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFNeg(builder, value, name);
+}
+
+pub fn buildSIToFP(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildSIToFP(builder, value, ty, name);
+}
+
+pub fn buildFPToSI(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildFPToSI(builder, value, ty, name);
 }
 
 pub fn buildBr(builder: LLVMBuilderRef, dest: LLVMBasicBlockRef) LLVMValueRef {
@@ -260,6 +304,10 @@ pub fn buildUnreachable(builder: LLVMBuilderRef) LLVMValueRef {
 
 pub fn constInt(ty: LLVMTypeRef, value: u64, sign_extend: bool) LLVMValueRef {
     return c.LLVMConstInt(ty, value, @intFromBool(sign_extend));
+}
+
+pub fn constReal(ty: LLVMTypeRef, value: f64) LLVMValueRef {
+    return c.LLVMConstReal(ty, value);
 }
 
 pub fn constNull(ty: LLVMTypeRef) LLVMValueRef {

@@ -181,6 +181,11 @@ fn writeParseErrorJson(
             try fields.string("literal", sliceSpan(source, err.span));
             try endFieldsClose(&fields);
         },
+        .float_literal_not_finite => {
+            var fields = try beginFields(w);
+            try fields.string("literal", sliceSpan(source, err.span));
+            try endFieldsClose(&fields);
+        },
         else => try writeEmptyFieldsClose(w),
     }
 }
@@ -213,6 +218,7 @@ fn writeTypeErrorJson(
             try endFieldsClose(&fields);
         },
         .arith_requires_i64,
+        .bit_op_requires_integer,
         .main_missing,
         .unreachable_arm,
         .cannot_infer_variant_type,

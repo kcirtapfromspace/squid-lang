@@ -142,6 +142,7 @@ const Codegen = struct {
 
     i64_type: *const Type,
     u64_type: *const Type,
+    f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
     allocator_type: *const Type,
@@ -189,6 +190,7 @@ const Codegen = struct {
             .check_result = check_result,
             .i64_type = undefined,
             .u64_type = undefined,
+            .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
             .allocator_type = undefined,
@@ -198,6 +200,7 @@ const Codegen = struct {
         };
         cg.i64_type = try cg.allocType(.i64_);
         cg.u64_type = try cg.allocType(.u64_);
+        cg.f64_type = try cg.allocType(.f64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
         cg.allocator_type = try cg.allocType(.allocator_);
@@ -516,6 +519,7 @@ const Codegen = struct {
                     .ty = self.i64_type,
                 };
             },
+            .float_lit => |node| .{ .code = try self.floatLiteralCode(node.value), .ty = self.f64_type },
             .bool_lit => |node| .{ .code = if (node.value) "1" else "0", .ty = self.bool_type },
             .str_lit => |node| try self.lowerStrLiteral(node.value),
             .ident => |node| try self.lowerIdent(node.name),
@@ -720,6 +724,34 @@ const Codegen = struct {
             else => lhs_ty,
         };
 
+        if (lhs_ty.* == .f64_) {
+            return switch (node.op) {
+                .add, .sub, .mul_, .div_ => blk: {
+                    const op = switch (node.op) {
+                        .add => "+",
+                        .sub => "-",
+                        .mul_ => "*",
+                        .div_ => "/",
+                        else => unreachable,
+                    };
+                    break :blk self.simpleTemp(lhs_ty, "fop", "({s} {s} {s})", .{ lhs.code, op, rhs.code });
+                },
+                .lt, .lte, .gt, .gte => blk: {
+                    const op = switch (node.op) {
+                        .lt => "<",
+                        .lte => "<=",
+                        .gt => ">",
+                        .gte => ">=",
+                        else => unreachable,
+                    };
+                    break :blk self.simpleTemp(result_ty, "fcmp", "({s} {s} {s})", .{ lhs.code, op, rhs.code });
+                },
+                .eq => self.simpleTemp(result_ty, "feq", "({s} == {s})", .{ lhs.code, rhs.code }),
+                .neq => self.simpleTemp(result_ty, "fneq", "({s} != {s} || {s} != {s} || {s} != {s})", .{ lhs.code, lhs.code, rhs.code, rhs.code, lhs.code, rhs.code }),
+                .rem_, .bit_and_, .bit_or_, .bit_xor_, .shl_, .shr_, .lshr_ => unreachable,
+            };
+        }
+
         switch (node.op) {
             .add, .sub, .mul_ => {
                 const out = try self.tempName("ovf");
@@ -840,6 +872,9 @@ const Codegen = struct {
         const value_ty = try self.substitute(value.ty);
         return switch (node.op) {
             .neg => blk: {
+                if (value_ty.* == .f64_) {
+                    break :blk try self.simpleTemp(value_ty, "fneg", "(-{s})", .{value.code});
+                }
                 const out = try self.tempName("neg");
                 try self.line("int64_t {s};", .{out});
                 try self.line("if (__builtin_sub_overflow((int64_t)0, {s}, &{s})) squid_integer_overflow({d}, {d});", .{
@@ -986,6 +1021,21 @@ const Codegen = struct {
             try self.line("memcpy(&{s}, &{s}, sizeof({s}));", .{ out, args[0].code, out });
             return .{ .code = out, .ty = self.u64_type };
         }
+        if (std.mem.eql(u8, name, "int_to_float")) {
+            return self.simpleTemp(self.f64_type, "int_to_float", "((double){s})", .{args[0].code});
+        }
+        if (std.mem.eql(u8, name, "float_to_int")) {
+            return try self.lowerFloatToIntResult(expr, args[0]);
+        }
+        if (std.mem.eql(u8, name, "f64_inf")) {
+            return .{ .code = "squid_float_inf()", .ty = self.f64_type };
+        }
+        if (std.mem.eql(u8, name, "f64_neg_inf")) {
+            return .{ .code = "squid_float_neg_inf()", .ty = self.f64_type };
+        }
+        if (std.mem.eql(u8, name, "f64_nan")) {
+            return .{ .code = "squid_float_nan()", .ty = self.f64_type };
+        }
         if (std.mem.eql(u8, name, "str_len")) {
             const s = try self.materialize(args[0], "str");
             return .{ .code = try std.fmt.allocPrint(self.arena, "squid_str_len({s}.ptr, {s}.len)", .{ s.code, s.code }), .ty = self.i64_type };
@@ -1120,6 +1170,28 @@ const Codegen = struct {
             try self.line("}}", .{});
             return .{ .code = out, .ty = result_ty };
         }
+        if (std.mem.eql(u8, name, "str_to_float")) {
+            const s = try self.materialize(args[0], "str");
+            const result_ty = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+            const num_error_type = result_ty.enum_.type_args[1];
+            const out = try self.declareZeroed(result_ty, "str_to_float");
+            const out_tag = try self.tempName("tag");
+            const parsed = try self.tempName("parsed");
+            try self.line("int32_t {s} = -1;", .{out_tag});
+            try self.line("double {s} = squid_str_to_float({s}.ptr, {s}.len, &{s});", .{ parsed, s.code, s.code, out_tag });
+            try self.line("if ({s} >= 0) {{", .{out_tag});
+            self.indent += 1;
+            const num = try self.declareZeroed(num_error_type, "numerr");
+            try self.emitVariantAssignDynamicTag(num, num_error_type, out_tag);
+            try self.emitVariantAssign(out, result_ty, 1, &.{.{ .code = num, .ty = num_error_type }});
+            self.indent -= 1;
+            try self.line("}} else {{", .{});
+            self.indent += 1;
+            try self.emitVariantAssign(out, result_ty, 0, &.{.{ .code = parsed, .ty = self.f64_type }});
+            self.indent -= 1;
+            try self.line("}}", .{});
+            return .{ .code = out, .ty = result_ty };
+        }
         if (std.mem.eql(u8, name, "read_file")) {
             const path = try self.materialize(args[1], "str");
             return try self.lowerReadFileLike(expr, args[0].code, path, null, node.span);
@@ -1203,6 +1275,44 @@ const Codegen = struct {
         }
 
         unreachable;
+    }
+
+    fn lowerFloatToIntResult(self: *Codegen, expr: *const ast.Expr, arg: ExprValue) !ExprValue {
+        const value = try self.materialize(arg, "float_to_int_arg");
+        const result_ty = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const num_error_type = result_ty.enum_.type_args[1];
+        const out = try self.declareZeroed(result_ty, "float_to_int");
+
+        try self.line("if ({s} != {s}) {{", .{ value.code, value.code });
+        self.indent += 1;
+        const nan_err = try self.declareZeroed(num_error_type, "numerr");
+        try self.emitVariantAssign(nan_err, num_error_type, 0, &.{});
+        try self.emitVariantAssign(out, result_ty, 1, &.{.{ .code = nan_err, .ty = num_error_type }});
+        self.indent -= 1;
+
+        try self.line("}} else if ({s} >= 9223372036854775808.0) {{", .{value.code});
+        self.indent += 1;
+        const overflow_err = try self.declareZeroed(num_error_type, "numerr");
+        try self.emitVariantAssign(overflow_err, num_error_type, 1, &.{});
+        try self.emitVariantAssign(out, result_ty, 1, &.{.{ .code = overflow_err, .ty = num_error_type }});
+        self.indent -= 1;
+
+        try self.line("}} else if ({s} < -9223372036854775808.0) {{", .{value.code});
+        self.indent += 1;
+        const underflow_err = try self.declareZeroed(num_error_type, "numerr");
+        try self.emitVariantAssign(underflow_err, num_error_type, 2, &.{});
+        try self.emitVariantAssign(out, result_ty, 1, &.{.{ .code = underflow_err, .ty = num_error_type }});
+        self.indent -= 1;
+
+        try self.line("}} else {{", .{});
+        self.indent += 1;
+        const parsed = try self.tempName("parsed_int");
+        try self.line("int64_t {s} = (int64_t){s};", .{ parsed, value.code });
+        try self.emitVariantAssign(out, result_ty, 0, &.{.{ .code = parsed, .ty = self.i64_type }});
+        self.indent -= 1;
+        try self.line("}}", .{});
+
+        return .{ .code = out, .ty = result_ty };
     }
 
     fn lowerReadFileLike(
@@ -1418,10 +1528,22 @@ const Codegen = struct {
         };
     }
 
+    fn floatLiteralCode(self: *Codegen, value: f64) ![]const u8 {
+        if (value == 0.0) return "0.0";
+        const text = try std.fmt.allocPrint(self.arena, "{d}", .{value});
+        if (std.mem.indexOfScalar(u8, text, '.') != null or
+            std.mem.indexOfScalar(u8, text, 'e') != null or
+            std.mem.indexOfScalar(u8, text, 'E') != null)
+        {
+            return text;
+        }
+        return std.fmt.allocPrint(self.arena, "{s}.0", .{text});
+    }
+
     fn emitEquality(self: *Codegen, ty: *const Type, lhs: ExprValue, rhs: ExprValue) anyerror!ExprValue {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .bool_, .allocator_ => self.simpleTemp(self.bool_type, "eq", "({s} == {s})", .{ lhs.code, rhs.code }),
+            .i64_, .u64_, .f64_, .bool_, .allocator_ => self.simpleTemp(self.bool_type, "eq", "({s} == {s})", .{ lhs.code, rhs.code }),
             .str_ => {
                 const l = try self.materialize(lhs, "eqs");
                 const r = try self.materialize(rhs, "eqs");
@@ -1779,6 +1901,7 @@ const Codegen = struct {
         return switch (concrete.*) {
             .i64_ => "int64_t",
             .u64_ => "uint64_t",
+            .f64_ => "double",
             .bool_ => "int8_t",
             .str_ => "SquidStr",
             .allocator_ => "SquidAllocator*",
@@ -1852,7 +1975,7 @@ const Codegen = struct {
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .f64_, .bool_, .allocator_ => 1,
             .str_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .fn_ => 2,
@@ -1868,7 +1991,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .f64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -1913,6 +2036,7 @@ const Codegen = struct {
 
         if (std.mem.eql(u8, type_expr.name, "i64")) return self.i64_type;
         if (std.mem.eql(u8, type_expr.name, "u64")) return self.u64_type;
+        if (std.mem.eql(u8, type_expr.name, "f64")) return self.f64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
@@ -1946,7 +2070,7 @@ const Codegen = struct {
     fn equalitySupportedInner(self: *Codegen, ty: *const Type, stack: *std.ArrayList(EnumKey)) !bool {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .bool_, .str_, .allocator_ => true,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_ => true,
             .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
@@ -2184,6 +2308,7 @@ const Codegen = struct {
         switch (concrete.*) {
             .i64_ => try out_writer.writeAll("i64"),
             .u64_ => try out_writer.writeAll("u64"),
+            .f64_ => try out_writer.writeAll("f64"),
             .bool_ => try out_writer.writeAll("bool"),
             .str_ => try out_writer.writeAll("str"),
             .allocator_ => try out_writer.writeAll("allocator"),
@@ -2449,7 +2574,7 @@ fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
 
 fn containsTypeParam(ty: *const Type) bool {
     return switch (ty.*) {
-        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
         .type_param => true,
         .builtin_vec => |vec_ty| containsTypeParam(vec_ty.elem),
         .builtin_hashmap => |map_ty| containsTypeParam(map_ty.key) or containsTypeParam(map_ty.value),
@@ -2471,6 +2596,7 @@ fn containsTypeParam(ty: *const Type) bool {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

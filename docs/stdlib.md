@@ -24,6 +24,12 @@ merge, the root synthetic declarations are visible from every file.
 | `str_split(a: allocator, s: str, sep: str) -> Vec(str)` | `!alloc` | eager byte split; elements borrow from `s`; traps when `sep` is empty |
 | `str_starts_with(s: str, prefix: str) -> bool` | none | byte prefix predicate; empty prefix is true |
 | `str_to_int(s: str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
+| `int_to_float(n: i64) -> f64` | none | casts `i64` to `f64`; large magnitudes round per IEEE 754 |
+| `float_to_int(f: f64) -> Result(i64, NumError)` | none | truncates toward zero; NaN/Inf/out-of-range return `NumError` |
+| `str_to_float(s: str) -> Result(f64, NumError)` | none | strict decimal/exponent parse |
+| `f64_inf() -> f64` | none | positive infinity |
+| `f64_neg_inf() -> f64` | none | negative infinity |
+| `f64_nan() -> f64` | none | quiet NaN |
 | `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` | none | UTF-8 scalar value starting at `byte_idx`, or `Option.none` |
 | `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` | none | UTF-8 sequence width at `byte_idx`, or `0` |
 | `str_is_valid_utf8(s: str) -> bool` | none | strict whole-string RFC 3629 validation |
@@ -288,6 +294,16 @@ bare signs, whitespace, radix prefixes, and trailing garbage return
 `Result.err(NumError.invalid_format)`. Positive values greater than
 `9223372036854775807` return `NumError.overflow`; negative values less than
 `-9223372036854775808` return `NumError.underflow`. Leading zeros are accepted.
+
+`str_to_float(s)` accepts strict decimal/exponent forms with at least one digit
+before the decimal point and at least one exponent digit when `e`/`E` is used.
+Examples: `1.5`, `1e3`, `-1.5e-3`, `+2E4`. Rejected forms include `.5`,
+`5.`, `1e`, whitespace, radix prefixes, `nan`, and `inf`. Overflow returns
+`NumError.overflow`; underflow to zero returns `NumError.underflow`.
+
+`float_to_int(f)` truncates toward zero. NaN returns
+`NumError.invalid_format`, positive infinity or values `>= 2^63` return
+`NumError.overflow`, and values `< -2^63` return `NumError.underflow`.
 
 ## File Errors
 

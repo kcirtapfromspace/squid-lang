@@ -1661,6 +1661,113 @@ test "builtin: str_to_int returns strict Result with NumError variants" {
     , 0);
 }
 
+test "f64 arithmetic comparisons and special values evaluate" {
+    try expectOk(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if 1.5 + 2.5 != 4.0 { return 1 }
+        \\    if -1.5 + 2.5 != 1.0 { return 2 }
+        \\    if 1.0 / 0.0 != f64_inf() { return 3 }
+        \\    if 1.0 / -0.0 != f64_neg_inf() { return 4 }
+        \\    let z = 0.0 / 0.0
+        \\    if z == z { return 5 }
+        \\    if (z != z) == false { return 6 }
+        \\    if 1.0 < 2.0 { return 0 }
+        \\    return 7
+        \\}
+    , 0);
+}
+
+test "float conversion builtins return Result with NumError variants" {
+    try expectOk(testing.allocator,
+        \\fn ok_is(r: Result(i64, NumError), want: i64) -> bool {
+        \\    return match r {
+        \\        Result.ok(n) => n == want,
+        \\        Result.err(_) => false,
+        \\    }
+        \\}
+        \\fn err_invalid(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => true,
+        \\            NumError.overflow => false,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn err_overflow(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => false,
+        \\            NumError.overflow => true,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn err_underflow(r: Result(i64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => false,
+        \\            NumError.overflow => false,
+        \\            NumError.underflow => true,
+        \\        },
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    if int_to_float(7) != 7.0 { return 1 }
+        \\    if ok_is(float_to_int(1.7), 1) == false { return 2 }
+        \\    if ok_is(float_to_int(-1.7), 0 - 1) == false { return 3 }
+        \\    if err_invalid(float_to_int(f64_nan())) == false { return 4 }
+        \\    if err_overflow(float_to_int(f64_inf())) == false { return 5 }
+        \\    if err_underflow(float_to_int(f64_neg_inf())) == false { return 6 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
+test "str_to_float parses strict decimal exponent forms" {
+    try expectOk(testing.allocator,
+        \\fn ok_is(r: Result(f64, NumError), want: f64) -> bool {
+        \\    return match r {
+        \\        Result.ok(n) => n == want,
+        \\        Result.err(_) => false,
+        \\    }
+        \\}
+        \\fn err_invalid(r: Result(f64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => true,
+        \\            NumError.overflow => false,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn err_overflow(r: Result(f64, NumError)) -> bool {
+        \\    return match r {
+        \\        Result.ok(_) => false,
+        \\        Result.err(e) => match e {
+        \\            NumError.invalid_format => false,
+        \\            NumError.overflow => true,
+        \\            NumError.underflow => false,
+        \\        },
+        \\    }
+        \\}
+        \\fn main() -> i64 {
+        \\    if ok_is(str_to_float("1.5"), 1.5) == false { return 1 }
+        \\    if ok_is(str_to_float("1e3"), 1000.0) == false { return 2 }
+        \\    if ok_is(str_to_float("-1.5e-3"), -0.0015) == false { return 3 }
+        \\    if err_invalid(str_to_float(".5")) == false { return 4 }
+        \\    if err_invalid(str_to_float("5.")) == false { return 5 }
+        \\    if err_invalid(str_to_float("1e")) == false { return 6 }
+        \\    if err_overflow(str_to_float("1e4000")) == false { return 7 }
+        \\    return 0
+        \\}
+    , 0);
+}
+
 test "builtin: str_codepoint_at covers UTF-8 boundaries" {
     const Case = struct {
         bytes: []const u8,

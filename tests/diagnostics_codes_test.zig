@@ -73,6 +73,7 @@ test "parse code strings are stable" {
     try testing.expectEqualStrings("PRS_EXPECTED_EQ", diagnostics_json.codeForParseErrorKind(.expected_eq));
     try testing.expectEqualStrings("PRS_EXPECTED_RETURN_VALUE", diagnostics_json.codeForParseErrorKind(.expected_return_value));
     try testing.expectEqualStrings("PRS_INTEGER_TOO_LARGE", diagnostics_json.codeForParseErrorKind(.integer_too_large));
+    try testing.expectEqualStrings("PRS_FLOAT_LITERAL_NOT_FINITE", diagnostics_json.codeForParseErrorKind(.float_literal_not_finite));
 }
 
 test "type code strings are stable" {
@@ -81,6 +82,7 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_COND_MUST_BE_BOOL", diagnostics_json.codeForTypeErrorKind(.cond_must_be_bool));
     try testing.expectEqualStrings("TYP_ARITH_REQUIRES_I64", diagnostics_json.codeForTypeErrorKind(.arith_requires_i64));
     try testing.expectEqualStrings("TYP_ARITH_TYPE_MISMATCH", diagnostics_json.codeForTypeErrorKind(.arith_type_mismatch));
+    try testing.expectEqualStrings("TYP_BIT_OP_REQUIRES_INTEGER", diagnostics_json.codeForTypeErrorKind(.bit_op_requires_integer));
     try testing.expectEqualStrings("TYP_CMP_REQUIRES_I64", diagnostics_json.codeForTypeErrorKind(.cmp_requires_i64));
     try testing.expectEqualStrings("TYP_EQ_REQUIRES_SAME_TYPE", diagnostics_json.codeForTypeErrorKind(.eq_requires_same_type));
     try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_TYPE", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_type));
@@ -153,12 +155,12 @@ test "every error-kind enum tag has a code string (counts match)" {
     const import_tag_count = @typeInfo(squid.ImportErrorKind).@"enum".fields.len;
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
-    try testing.expectEqual(@as(usize, 19), parse_tag_count);
-    try testing.expectEqual(@as(usize, 40), type_tag_count);
+    try testing.expectEqual(@as(usize, 20), parse_tag_count);
+    try testing.expectEqual(@as(usize, 41), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 7), codegen_tag_count);
     try testing.expectEqual(@as(usize, 3), import_tag_count);
-    try testing.expectEqual(@as(usize, 76), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 78), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

@@ -612,6 +612,44 @@ test "str_to_int builtin signature shape" {
     try testing.expect(!b.effects.contains(.alloc));
 }
 
+test "f64 conversion builtin signature shapes" {
+    const int_to_float = squid.lookup("int_to_float") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.i64_}, int_to_float.params);
+    try testing.expectEqual(squid.BuiltinTypeRef.f64_, int_to_float.return_type);
+    try testing.expect(!int_to_float.effects.contains(.alloc));
+
+    const float_to_int = squid.lookup("float_to_int") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.f64_}, float_to_int.params);
+    const int_ret = switch (float_to_int.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Result", int_ret.name);
+    try testing.expectEqual(squid.BuiltinTypeRef.i64_, int_ret.args[0]);
+
+    const str_to_float = squid.lookup("str_to_float") orelse return error.MissingBuiltin;
+    try testing.expectEqualSlices(squid.BuiltinTypeRef, &.{.str_}, str_to_float.params);
+    const float_ret = switch (str_to_float.return_type) {
+        .stdlib_enum => |ref| ref,
+        else => return error.UnexpectedBuiltinShape,
+    };
+    try testing.expectEqualStrings("Result", float_ret.name);
+    try testing.expectEqual(squid.BuiltinTypeRef.f64_, float_ret.args[0]);
+}
+
+test "f64 special-value builtin signature shapes" {
+    inline for (.{
+        "f64_inf",
+        "f64_neg_inf",
+        "f64_nan",
+    }) |name| {
+        const b = squid.lookup(name) orelse return error.MissingBuiltin;
+        try testing.expectEqual(@as(usize, 0), b.params.len);
+        try testing.expectEqual(squid.BuiltinTypeRef.f64_, b.return_type);
+        try testing.expect(!b.effects.contains(.alloc));
+    }
+}
+
 test "spawn_process builtin signature shape" {
     const b = squid.lookup("spawn_process") orelse return error.MissingBuiltin;
     try testing.expectEqual(@as(usize, 0), b.type_params.len);

@@ -86,6 +86,13 @@ fn expectUnsignedIntExpr(expr: *const squid.Expr, value: u64) !void {
     }
 }
 
+fn expectFloatExpr(expr: *const squid.Expr, value: f64) !void {
+    switch (expr.*) {
+        .float_lit => |float_lit| try testing.expectEqual(value, float_lit.value),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 fn expectBinaryExpr(expr: *const squid.Expr, op: squid.BinaryOp) !squid.BinaryExpr {
     return switch (expr.*) {
         .binary => |node| blk: {
@@ -252,6 +259,42 @@ test "literal exprs preserve int bool and decoded string text" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "float literal exprs preserve f64 values" {
+    const src =
+        \\fn floats() -> f64 {
+        \\    1.5
+        \\    1e3
+        \\    return 1.5e-3
+        \\}
+    ;
+
+    var result = try parseSource(src);
+    defer result.deinit();
+    try expectNoParseErrors(result);
+
+    const stmts = (try moduleFn(result.module, 0)).body.stmts;
+    try testing.expectEqual(@as(usize, 3), stmts.len);
+    switch (stmts[0]) {
+        .expr => |node| try expectFloatExpr(node.expr, 1.5),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (stmts[1]) {
+        .expr => |node| try expectFloatExpr(node.expr, 1000.0),
+        else => return error.TestUnexpectedResult,
+    }
+    try expectFloatExpr(stmts[2].return_.value, 0.0015);
+}
+
+test "non-finite float literals report parse error" {
+    var lexed = try squid.tokenize(testing.allocator, "fn main() -> f64 { return 1e4000 }\n");
+    defer lexed.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), lexed.errors.len);
+    var result = try squid.parse(testing.allocator, "fn main() -> f64 { return 1e4000 }\n", lexed.tokens);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 1), result.errors.len);
+    try testing.expectEqual(squid.ParseErrorKind.float_literal_not_finite, result.errors[0].kind);
 }
 
 test "binary precedence and associativity" {

@@ -340,6 +340,14 @@ test "codegen: str_to_int parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_to_int.sq", "42\n");
 }
 
+test "codegen: f64 operations and conversions parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/f64_ops.sq", "42\n");
+}
+
+test "codegen: str_to_float parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/f64_str_to_float.sq", "42\n");
+}
+
 test "codegen: UTF-8 str_codepoint_at parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_at.sq", "42\n");
 }

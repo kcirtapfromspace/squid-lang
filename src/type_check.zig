@@ -13,6 +13,7 @@ pub const GraphContext = import_driver.GraphContext;
 pub const TypeKind = enum {
     i64_,
     u64_,
+    f64_,
     bool_,
     str_,
     allocator_,
@@ -37,6 +38,7 @@ pub const TypeParamOwner = enum {
 pub const Type = union(TypeKind) {
     i64_,
     u64_,
+    f64_,
     bool_,
     str_,
     allocator_,
@@ -139,6 +141,7 @@ pub const TypeErrorKind = enum {
     cond_must_be_bool,
     arith_requires_i64,
     arith_type_mismatch,
+    bit_op_requires_integer,
     cmp_requires_i64,
     eq_requires_same_type,
     eq_unsupported_type,
@@ -201,6 +204,10 @@ pub const TypeError = union(TypeErrorKind) {
     arith_type_mismatch: struct {
         lhs: *const Type,
         rhs: *const Type,
+        span: FileSpan,
+        fn_name_span: FileSpan,
+    },
+    bit_op_requires_integer: struct {
         span: FileSpan,
         fn_name_span: FileSpan,
     },
@@ -574,6 +581,7 @@ const Checker = struct {
     body_buffers: []std.ArrayList(TypeError),
     i64_type: *const Type,
     u64_type: *const Type,
+    f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
     allocator_type: *const Type,
@@ -611,6 +619,7 @@ const Checker = struct {
             .body_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .i64_type = undefined,
             .u64_type = undefined,
+            .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
             .allocator_type = undefined,
@@ -641,6 +650,7 @@ const Checker = struct {
 
         checker.i64_type = try checker.allocType(.i64_);
         checker.u64_type = try checker.allocType(.u64_);
+        checker.f64_type = try checker.allocType(.f64_);
         checker.bool_type = try checker.allocType(.bool_);
         checker.str_type = try checker.allocType(.str_);
         checker.allocator_type = try checker.allocType(.allocator_);
@@ -1254,6 +1264,10 @@ const Checker = struct {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.u64_type;
         }
+        if (std.mem.eql(u8, type_expr.name, "f64")) {
+            try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
+            return self.f64_type;
+        }
         if (std.mem.eql(u8, type_expr.name, "bool")) {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.bool_type;
@@ -1663,6 +1677,7 @@ const Checker = struct {
     ) Allocator.Error!*const Type {
         const ty = switch (expr.*) {
             .int_lit => |node| if (node.is_unsigned) self.u64_type else self.i64_type,
+            .float_lit => self.f64_type,
             .bool_lit => self.bool_type,
             .str_lit => self.str_type,
             .ident => |node| blk: {
@@ -1873,9 +1888,9 @@ const Checker = struct {
         const rhs = try self.checkExpr(decl_index, env, node.rhs, null, false);
 
         return switch (node.op) {
-            .add, .sub, .mul_, .div_, .rem_, .bit_and_, .bit_or_, .bit_xor_, .shl_, .shr_, .lshr_ => blk: {
+            .add, .sub, .mul_, .div_, .rem_ => blk: {
                 if (isErr(lhs) or isErr(rhs)) break :blk self.err_type;
-                if (isIntegerType(lhs) and isIntegerType(rhs) and !equal(lhs, rhs)) {
+                if (isNumericType(lhs) and isNumericType(rhs) and !equal(lhs, rhs)) {
                     try self.pushBodyError(decl_index, .{
                         .arith_type_mismatch = .{
                             .lhs = lhs,
@@ -1886,7 +1901,25 @@ const Checker = struct {
                     });
                     break :blk self.err_type;
                 }
-                if (!isIntegerType(lhs) or !isIntegerType(rhs)) {
+                if (node.op == .rem_ and (!isIntegerType(lhs) or !isIntegerType(rhs))) {
+                    try self.pushBodyError(decl_index, .{
+                        .arith_requires_i64 = .{
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                }
+                if (!isNumericType(lhs) or !isNumericType(rhs)) {
+                    try self.pushBodyError(decl_index, .{
+                        .arith_requires_i64 = .{
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                }
+                if (equal(lhs, self.f64_type) and (node.op == .rem_)) {
                     try self.pushBodyError(decl_index, .{
                         .arith_requires_i64 = .{
                             .span = self.fileSpanForDecl(decl_index, node.span),
@@ -1897,7 +1930,7 @@ const Checker = struct {
                 }
                 break :blk lhs;
             },
-            .lt, .lte, .gt, .gte => blk: {
+            .bit_and_, .bit_or_, .bit_xor_, .shl_, .shr_, .lshr_ => blk: {
                 if (isErr(lhs) or isErr(rhs)) break :blk self.err_type;
                 if (isIntegerType(lhs) and isIntegerType(rhs) and !equal(lhs, rhs)) {
                     try self.pushBodyError(decl_index, .{
@@ -1911,6 +1944,30 @@ const Checker = struct {
                     break :blk self.err_type;
                 }
                 if (!isIntegerType(lhs) or !isIntegerType(rhs)) {
+                    try self.pushBodyError(decl_index, .{
+                        .bit_op_requires_integer = .{
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                }
+                break :blk lhs;
+            },
+            .lt, .lte, .gt, .gte => blk: {
+                if (isErr(lhs) or isErr(rhs)) break :blk self.err_type;
+                if (isNumericType(lhs) and isNumericType(rhs) and !equal(lhs, rhs)) {
+                    try self.pushBodyError(decl_index, .{
+                        .arith_type_mismatch = .{
+                            .lhs = lhs,
+                            .rhs = rhs,
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                }
+                if (!isNumericType(lhs) or !isNumericType(rhs)) {
                     try self.pushBodyError(decl_index, .{
                         .cmp_requires_i64 = .{
                             .span = self.fileSpanForDecl(decl_index, node.span),
@@ -1923,7 +1980,7 @@ const Checker = struct {
             },
             .eq, .neq => blk: {
                 if (isErr(lhs) or isErr(rhs)) break :blk self.err_type;
-                if (isIntegerType(lhs) and isIntegerType(rhs) and !equal(lhs, rhs)) {
+                if (isNumericType(lhs) and isNumericType(rhs) and !equal(lhs, rhs)) {
                     try self.pushBodyError(decl_index, .{
                         .arith_type_mismatch = .{
                             .lhs = lhs,
@@ -1976,13 +2033,23 @@ const Checker = struct {
         env: *LocalEnv,
         node: ast.UnaryExpr,
     ) Allocator.Error!*const Type {
-        const operand = try self.checkExpr(decl_index, env, node.operand, self.i64_type, false);
+        const operand = try self.checkExpr(decl_index, env, node.operand, null, false);
         switch (node.op) {
             .neg => {
                 if (equal(operand, self.i64_type)) return self.i64_type;
+                if (equal(operand, self.f64_type)) return self.f64_type;
             },
             .bitnot => {
                 if (isIntegerType(operand)) return operand;
+                if (!isErr(operand)) {
+                    try self.pushBodyError(decl_index, .{
+                        .bit_op_requires_integer = .{
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                }
+                return self.err_type;
             },
         }
         if (!isErr(operand)) {
@@ -3290,6 +3357,7 @@ const Checker = struct {
         return switch (builtin_type) {
             .i64_ => self.i64_type,
             .u64_ => self.u64_type,
+            .f64_ => self.f64_type,
             .bool_ => self.bool_type,
             .str_ => self.str_type,
             .allocator_ => self.allocator_type,
@@ -3383,7 +3451,7 @@ const Checker = struct {
     ) bool {
         if (isErr(actual) or isErr(template)) return true;
         return switch (template.*) {
-            .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => equal(template, actual),
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => equal(template, actual),
             .type_param => |type_param| blk: {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) break :blk equal(template, actual);
                 const slot = &slots[type_param.param_index];
@@ -3439,7 +3507,7 @@ const Checker = struct {
         slots: []?*const Type,
     ) bool {
         return switch (template.*) {
-            .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return true;
                 return slots[type_param.param_index] != null;
@@ -3510,7 +3578,7 @@ const Checker = struct {
         template: *const Type,
     ) Allocator.Error!*const Type {
         return switch (template.*) {
-            .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return template;
                 return slots[type_param.param_index] orelse unreachable;
@@ -3567,7 +3635,7 @@ const Checker = struct {
     ) Allocator.Error!*const Type {
         return switch (template.*) {
             .self_marker => self_type,
-            .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => template,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => template,
             .enum_ => |enum_ty| blk: {
                 var type_args = try self.alloc.alloc(*const Type, enum_ty.type_args.len);
                 for (enum_ty.type_args, 0..) |arg, i| {
@@ -3788,7 +3856,7 @@ const Checker = struct {
     ) Allocator.Error!bool {
         return switch (ty.*) {
             .builtin_vec, .builtin_hashmap => true,
-            .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .self_marker, .err_ => false,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .self_marker, .err_ => false,
             .enum_ => |enum_ty| blk: {
                 for (enum_ty.type_args) |arg| {
                     if (try self.containsCollectionInner(arg, stack)) break :blk true;
@@ -3842,7 +3910,7 @@ pub fn equal(a: *const Type, b: *const Type) bool {
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
 
     return switch (a.*) {
-        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |ax| switch (b.*) {
             .type_param => |bx| ax.owner == bx.owner and ax.decl_index == bx.decl_index and ax.param_index == bx.param_index,
             else => unreachable,
@@ -3885,7 +3953,7 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
     if (std.meta.activeTag(expected.*) != std.meta.activeTag(actual.*)) return false;
 
     return switch (expected.*) {
-        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |expected_param| switch (actual.*) {
             .type_param => |actual_param| expected_param.owner == actual_param.owner and
                 expected_param.decl_index == actual_param.decl_index and
@@ -3929,7 +3997,7 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
 fn typeContainsSelf(ty: *const Type) bool {
     return switch (ty.*) {
         .self_marker => true,
-        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
         .enum_ => |enum_ty| blk: {
             for (enum_ty.type_args) |arg| {
                 if (typeContainsSelf(arg)) break :blk true;
@@ -3982,7 +4050,7 @@ pub fn instantiate(
     template: *const Type,
 ) Allocator.Error!*const Type {
     return switch (template.*) {
-        .i64_, .u64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
         .type_param => |type_param| if (type_param.owner == owner and type_param.decl_index == decl_index)
             type_args[type_param.param_index]
         else blk: {
@@ -4044,6 +4112,7 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
     switch (t.*) {
         .i64_ => try w.writeAll("i64"),
         .u64_ => try w.writeAll("u64"),
+        .f64_ => try w.writeAll("f64"),
         .bool_ => try w.writeAll("bool"),
         .str_ => try w.writeAll("str"),
         .allocator_ => try w.writeAll("allocator"),
@@ -4213,6 +4282,13 @@ fn isIntegerType(ty: *const Type) bool {
     };
 }
 
+fn isNumericType(ty: *const Type) bool {
+    return switch (ty.*) {
+        .i64_, .u64_, .f64_ => true,
+        else => false,
+    };
+}
+
 fn isSupportedHashMapKey(ty: *const Type) bool {
     return switch (ty.*) {
         .i64_, .u64_, .str_ => true,
@@ -4276,6 +4352,7 @@ fn enumCollectionKeyEqual(a: anytype, b: @TypeOf(a)) bool {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |node| node.span,
+        .float_lit => |node| node.span,
         .bool_lit => |node| node.span,
         .str_lit => |node| node.span,
         .ident => |node| node.span,

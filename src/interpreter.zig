@@ -96,6 +96,7 @@ const ClosureValue = struct {
 const Value = union(enum) {
     int: i64,
     uint: u64,
+    float: f64,
     bool: bool,
     str: []const u8,
     allocator: Allocator,
@@ -479,6 +480,7 @@ const Interpreter = struct {
     fn evalExpr(self: *Interpreter, frame: *Frame, expr: *const ast.Expr) anyerror!Outcome {
         switch (expr.*) {
             .int_lit => |node| return .{ .value = if (node.is_unsigned) .{ .uint = node.value } else .{ .int = @intCast(node.value) } },
+            .float_lit => |node| return .{ .value = .{ .float = node.value } },
             .bool_lit => |node| return .{ .value = .{ .bool = node.value } },
             .str_lit => |node| return .{ .value = .{ .str = node.value } },
             .ident => |node| {
@@ -512,6 +514,13 @@ const Interpreter = struct {
                         .uint => |n| switch (node.op) {
                             .bitnot => return .{ .value = .{ .uint = ~n } },
                             .neg => return .{ .err = .{
+                                .kind = .type_mismatch_neg,
+                                .span = self.fileSpanForFrame(frame, node.span),
+                            } },
+                        },
+                        .float => |n| switch (node.op) {
+                            .neg => return .{ .value = .{ .float = -n } },
+                            .bitnot => return .{ .err = .{
                                 .kind = .type_mismatch_neg,
                                 .span = self.fileSpanForFrame(frame, node.span),
                             } },
@@ -564,7 +573,7 @@ const Interpreter = struct {
 
         switch (node.op) {
             .add, .sub, .mul_ => {
-                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint and lhs != .float)) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 switch (lhs) {
@@ -594,11 +603,23 @@ const Interpreter = struct {
                         } };
                         return .{ .value = .{ .uint = result[0] } };
                     },
+                    .float => {
+                        const value = switch (node.op) {
+                            .add => lhs.float + rhs.float,
+                            .sub => lhs.float - rhs.float,
+                            .mul_ => lhs.float * rhs.float,
+                            else => unreachable,
+                        };
+                        return .{ .value = .{ .float = value } };
+                    },
                     else => unreachable,
                 }
             },
             .div_, .rem_ => {
-                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint and lhs != .float)) {
+                    return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
+                }
+                if (lhs == .float and node.op == .rem_) {
                     return .{ .err = .{ .kind = .type_mismatch_arith, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 switch (lhs) {
@@ -634,6 +655,7 @@ const Interpreter = struct {
                         };
                         return .{ .value = .{ .uint = value } };
                     },
+                    .float => return .{ .value = .{ .float = lhs.float / rhs.float } },
                     else => unreachable,
                 }
             },
@@ -693,7 +715,7 @@ const Interpreter = struct {
                 };
             },
             .lt, .lte, .gt, .gte => {
-                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint)) {
+                if (std.meta.activeTag(lhs) != std.meta.activeTag(rhs) or (lhs != .int and lhs != .uint and lhs != .float)) {
                     return .{ .err = .{ .kind = .type_mismatch_cmp, .span = self.fileSpanForFrame(frame, node.span) } };
                 }
                 const r = switch (lhs) {
@@ -709,6 +731,13 @@ const Interpreter = struct {
                         .lte => lhs.uint <= rhs.uint,
                         .gt => lhs.uint > rhs.uint,
                         .gte => lhs.uint >= rhs.uint,
+                        else => unreachable,
+                    },
+                    .float => switch (node.op) {
+                        .lt => lhs.float < rhs.float,
+                        .lte => lhs.float <= rhs.float,
+                        .gt => lhs.float > rhs.float,
+                        .gte => lhs.float >= rhs.float,
                         else => unreachable,
                     },
                     else => unreachable,
@@ -973,6 +1002,35 @@ const Interpreter = struct {
             return .{ .value = .{ .uint = @bitCast(args[0].int) } };
         }
 
+        if (std.mem.eql(u8, name, "int_to_float")) {
+            if (args.len != 1 or args[0] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .float = @floatFromInt(args[0].int) } };
+        }
+
+        if (std.mem.eql(u8, name, "float_to_int")) {
+            if (args.len != 1 or args[0] != .float) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = try self.floatToIntResult(args[0].float) };
+        }
+
+        if (std.mem.eql(u8, name, "f64_inf")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .value = .{ .float = std.math.inf(f64) } };
+        }
+
+        if (std.mem.eql(u8, name, "f64_neg_inf")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .value = .{ .float = -std.math.inf(f64) } };
+        }
+
+        if (std.mem.eql(u8, name, "f64_nan")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .value = .{ .float = std.math.nan(f64) } };
+        }
+
         if (std.mem.eql(u8, name, "str_len")) {
             if (args.len != 1 or args[0] != .str) {
                 return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
@@ -1150,6 +1208,16 @@ const Interpreter = struct {
             }
             return .{ .value = switch (parseStrictI64(args[0].str)) {
                 .ok => |value| try self.makeResultOkI64(value),
+                .err => |variant_index| try self.makeResultErrNumError(variant_index),
+            } };
+        }
+
+        if (std.mem.eql(u8, name, "str_to_float")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = switch (parseStrictF64(args[0].str)) {
+                .ok => |value| try self.makeResultOkF64(value),
                 .err => |variant_index| try self.makeResultErrNumError(variant_index),
             } };
         }
@@ -1498,6 +1566,23 @@ const Interpreter = struct {
         } };
     }
 
+    fn makeResultOkF64(self: *Interpreter, value: f64) Allocator.Error!Value {
+        const payloads = try self.value_alloc.alloc(Value, 1);
+        payloads[0] = .{ .float = value };
+        return .{ .enum_variant = .{
+            .decl_index = self.stdlib.result_decl_index,
+            .variant_index = 0,
+            .payloads = payloads,
+        } };
+    }
+
+    fn floatToIntResult(self: *Interpreter, value: f64) Allocator.Error!Value {
+        if (std.math.isNan(value)) return self.makeResultErrNumError(0);
+        if (value >= @as(f64, 9223372036854775808.0)) return self.makeResultErrNumError(1);
+        if (value < @as(f64, -9223372036854775808.0)) return self.makeResultErrNumError(2);
+        return self.makeResultOkI64(@intFromFloat(@trunc(value)));
+    }
+
     fn makeResultErrNumError(self: *Interpreter, variant_index: u32) Allocator.Error!Value {
         const num_value = Value{ .enum_variant = .{
             .decl_index = self.stdlib.num_error_decl_index,
@@ -1591,6 +1676,7 @@ const Interpreter = struct {
     fn identTypeExprMatchesType(self: *const Interpreter, ident: ast.IdentTypeExpr, ty: *const type_check.Type) bool {
         if (std.mem.eql(u8, ident.name, "i64")) return ty.* == .i64_;
         if (std.mem.eql(u8, ident.name, "u64")) return ty.* == .u64_;
+        if (std.mem.eql(u8, ident.name, "f64")) return ty.* == .f64_;
         if (std.mem.eql(u8, ident.name, "bool")) return ty.* == .bool_;
         if (std.mem.eql(u8, ident.name, "str")) return ty.* == .str_;
         if (std.mem.eql(u8, ident.name, "unit")) return ty.* == .unit_;
@@ -1655,6 +1741,10 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
         },
         .uint => |a| switch (rhs) {
             .uint => |b| a == b,
+            else => null,
+        },
+        .float => |a| switch (rhs) {
+            .float => |b| a == b,
             else => null,
         },
         .bool => |a| switch (rhs) {
@@ -1793,6 +1883,11 @@ const ParseIntResult = union(enum) {
     err: u32,
 };
 
+const ParseFloatResult = union(enum) {
+    ok: f64,
+    err: u32,
+};
+
 fn parseStrictI64(bytes: []const u8) ParseIntResult {
     if (bytes.len == 0) return .{ .err = 0 };
 
@@ -1820,6 +1915,58 @@ fn parseStrictI64(bytes: []const u8) ParseIntResult {
         return .{ .ok = -@as(i64, @intCast(acc)) };
     }
     return .{ .ok = @intCast(acc) };
+}
+
+fn parseStrictF64(bytes: []const u8) ParseFloatResult {
+    if (bytes.len == 0) return .{ .err = 0 };
+
+    var i: usize = 0;
+    var negative = false;
+    if (bytes[0] == '-' or bytes[0] == '+') {
+        negative = bytes[0] == '-';
+        i = 1;
+        if (i == bytes.len) return .{ .err = 0 };
+    }
+
+    var int_digits: usize = 0;
+    var mantissa_nonzero = false;
+    while (i < bytes.len and isAsciiDigit(bytes[i])) : (i += 1) {
+        int_digits += 1;
+        mantissa_nonzero = mantissa_nonzero or bytes[i] != '0';
+    }
+    if (int_digits == 0) return .{ .err = 0 };
+
+    if (i < bytes.len and bytes[i] == '.') {
+        i += 1;
+        const frac_start = i;
+        while (i < bytes.len and isAsciiDigit(bytes[i])) : (i += 1) {
+            mantissa_nonzero = mantissa_nonzero or bytes[i] != '0';
+        }
+        if (i == frac_start) return .{ .err = 0 };
+    }
+
+    var has_negative_exponent = false;
+    if (i < bytes.len and (bytes[i] == 'e' or bytes[i] == 'E')) {
+        i += 1;
+        if (i < bytes.len and (bytes[i] == '+' or bytes[i] == '-')) {
+            has_negative_exponent = bytes[i] == '-';
+            i += 1;
+        }
+        const exp_start = i;
+        while (i < bytes.len and isAsciiDigit(bytes[i])) : (i += 1) {}
+        if (i == exp_start) return .{ .err = 0 };
+    }
+
+    if (i != bytes.len) return .{ .err = 0 };
+    const value = std.fmt.parseFloat(f64, bytes) catch return .{ .err = 0 };
+    if (std.math.isNan(value)) return .{ .err = 0 };
+    if (!std.math.isFinite(value)) return .{ .err = if (negative) 2 else 1 };
+    if (value == 0.0 and mantissa_nonzero and has_negative_exponent) return .{ .err = 2 };
+    return .{ .ok = value };
+}
+
+fn isAsciiDigit(b: u8) bool {
+    return b >= '0' and b <= '9';
 }
 
 fn fsErrorTag(err: anyerror) u32 {
@@ -1854,6 +2001,7 @@ fn exitCodeFromTerm(term: std.process.Child.Term) i64 {
 fn exprSpan(expr: *const ast.Expr) Span {
     return switch (expr.*) {
         .int_lit => |n| n.span,
+        .float_lit => |n| n.span,
         .bool_lit => |n| n.span,
         .str_lit => |n| n.span,
         .ident => |n| n.span,

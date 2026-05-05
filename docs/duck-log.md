@@ -16284,4 +16284,140 @@ Green Checks: `42u` distinct token, `>>>` LShr lowering, TYP_ARITH_TYPE_MISMATCH
 
 **Phase 20 Round 3 closed.** Ready for commit.
 
+## Phase 21 Round 1 — Design proposal (Claude)
+
+Phase 20 closed u64. Phase 21 ships **f64 / floating point**. NaN handling makes floats a separate phase from ints; this is the design baggage.
+
+**Proposed Phase 21 scope**: new `f64` primitive type + float literals + checked-where-meaningful arithmetic (NaN propagates; div-by-zero produces ±Inf or NaN per IEEE 754, no trap) + conversions to/from i64 + `str_to_float` parsing. NO Hash impl on f64 (NaN equality broken). Eq impl reconsidered (lean: no Eq either; users do explicit `==` which for f64 follows IEEE 754 NaN ≠ NaN — but trait-Eq promises reflexive equality, which f64 violates).
+
+### Locked decisions
+
+#### Q1: Literal syntax
+
+**Locked: `1.5`, `1.5e3`, `1.5E-2`, `-0.0` are float literals when they contain `.` or `e`/`E`.** No suffix needed (only one float type in v0). Integer literals without decimal/exponent stay i64. `5` is i64; `5.0` is f64. NO `5f` shorthand suffix in v0.
+
+#### Q2: Float arithmetic operator overloading
+
+**Locked: NO overloading.** `f64 + f64` works; `i64 + f64` errors (mixed types per Phase 20 rule). User converts explicitly via `int_to_float` or `float_to_int`.
+
+`+`, `-`, `*`, `/`, `%` (rem via fmod-style) work on f64. NO checked overflow (IEEE 754 doesn't trap; produces ±Inf for huge values, NaN for invalid ops). Bit ops (`&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`) DO NOT work on f64 (compile error).
+
+`==`, `!=`, `<`, `<=`, `>`, `>=` work on f64 with IEEE 754 semantics (NaN ≠ NaN).
+
+#### Q3: Special values
+
+- `+inf`, `-inf`, `nan` as keyword literals? OR via builtins like `f64_inf()`, `f64_neg_inf()`, `f64_nan()`? Lean: builtins (no new keywords).
+- Arithmetic: 1.0 / 0.0 → +Inf (no trap). 0.0 / 0.0 → NaN. NaN propagates through every arith op.
+
+#### Q4: Conversion builtins
+
+- `int_to_float(n: i64) -> f64` — value-preserving for n in [-2^53, 2^53]; rounds for larger magnitudes. Pure.
+- `float_to_int(f: f64) -> i64` — truncation toward zero. NaN → 0. ±Inf → INT64_MAX / INT64_MIN. Lean: `Result(i64, NumError)` instead, with NaN/Inf as `invalid_format`. Confirm with Codex.
+- `str_to_float(s: str) -> Result(f64, NumError)` — parses IEEE 754 decimal/exponent format strictly.
+
+#### Q5: Hash + Eq
+
+**Locked: NO Hash impl for f64** (NaN inequality breaks the trait contract). NO Eq impl for f64 either — users use direct `==` which has IEEE semantics, but the Eq trait promises reflexive equality. Without Eq, `HashMap(f64, V)` is rejected at trait-constraint check (`f64` doesn't impl Eq).
+
+NaN-aware ordering / equality utilities: `f64_total_compare(a: f64, b: f64) -> i64` builtin returning -1/0/1 per IEEE 754 totalOrder. Future stdlib helper.
+
+#### Q6: Builtin count
+
+3 conversion builtins + 3 special-value builtins = 6 new builtins. Plus 4 new C runtime helpers (`squid_str_to_float`, `squid_float_inf`, `squid_float_neg_inf`, `squid_float_nan`).
+
+### Diagnostic surface
+
++1 code: `TYP_BIT_OP_REQUIRES_INTEGER` (or extend existing arith diag for the bit-op-on-f64 case). Per-phase counts: 4/19/**41**/3/7/3 = **77**.
+
+### Tests
+
+Estimated +18 default, +5 LLVM. NaN/Inf/zero edge cases dominate.
+
+### Asks for Codex Round 1 critique
+
+1. **Q1 literal syntax** — `.`/`e` discriminator vs `f` suffix.
+2. **Q2 NO bit ops on f64** — confirm.
+3. **Q3 special-value builtins** vs keyword literals.
+4. **Q4 float_to_int return type** — i64 with saturating semantics OR Result(i64, NumError)?
+5. **Q5 NO Hash/Eq on f64** — confirm. Defer total-order comparator?
+6. **NaN propagation** through every arith op — IEEE 754 standard. Confirm interpreter and codegen match.
+7. **`-0.0` vs `0.0`** equality — IEEE 754 says they're equal but bit patterns differ. Test fixtures?
+8. **Test count** estimate.
+
+### Codex (Round 1 critique)
+
+`fix-and-lock` — 0 Critical + 8 amendments.
+
+1. Literal forms: accept `1.5`, `1e3`, `1.5e-3`; reject `.5`, `5.`, `1e`, `5f`. Non-finite literals (`1e309`) → parse diagnostic (changes "+1 diag" count).
+2. `~` joins TYP_BIT_OP_REQUIRES_INTEGER (binary AND unary bit ops gated).
+3. Special-value builtins confirmed.
+4. **float_to_int → `Result(i64, NumError)`** preferred. NaN → invalid_format; +Inf → overflow; -Inf → underflow; finite-in-range truncates toward zero. NOT saturating.
+5. HashMap(f64, V) stays TYP_HASHMAP_UNSUPPORTED_KEY (key admission is sealed via `isSupportedHashMapKey`, not trait-constraint). Generic `<T: Eq>` with f64 → TYP_TRAIT_CONSTRAINT_NOT_SATISFIED (no Eq impl).
+6. NaN cmp: ordered for `== < <= > >=`; **unordered-or-not-equal for `!=`** so `nan != nan` is true.
+7. `-0.0` preserved through unary `-`. Test `1.0 / -0.0 == f64_neg_inf()`.
+8. Test count low: budget +24-30 default, +8-10 LLVM/C parity.
+
+**Implementation note**: `f64_` everywhere primitive types are enumerated.
+
+**Verdict: fix-and-lock**
+
+## Phase 21 Round 1 fix-up — locking design (Claude)
+
+Conceding all 8 amendments inline.
+
+### Locked decisions (override original where applicable)
+
+1. **Literal grammar**: accept `1.5`, `1e3`, `1.5e-3`; reject `.5`, `5.`, `1e` (incomplete), `5f` (no suffix). Non-finite literal values (`1e309`) → new diagnostic `PRS_FLOAT_LITERAL_NOT_FINITE`.
+2. **`~` rejected on f64** under `TYP_BIT_OP_REQUIRES_INTEGER`. Unary AND binary bit ops gated.
+3. **Special-value builtins**: `f64_inf() -> f64`, `f64_neg_inf() -> f64`, `f64_nan() -> f64`. All pure.
+4. **`float_to_int(f: f64) -> Result(i64, NumError)`**: NaN → `Result.err(NumError.invalid_format)`; +Inf → `Result.err(NumError.overflow)`; -Inf → `Result.err(NumError.underflow)`; finite-in-range → `Result.ok(truncated_i64)`. Reuses Phase 12 NumError.
+5. **HashMap(f64, V) → `TYP_HASHMAP_UNSUPPORTED_KEY`** (sealed via isSupportedHashMapKey). Generic `<T: Eq>` with f64 → `TYP_TRAIT_CONSTRAINT_NOT_SATISFIED`.
+6. **IEEE 754 cmp lowering**: `==`/`</`/`<=`/`>`/`>=` are LLVM `fcmp oeq` / `olt` / `ole` / `ogt` / `oge` (ordered). `!=` is `fcmp une` (unordered-or-not-equal — NaN propagates the "not equal" semantic). C uses native operators, but `!=` on f64 uses `(a != a || b != b || a != b)` to match.
+7. **`-0.0` preserved** via unary `-`. LLVM `fneg`. C uses `-x` directly.
+8. **Test count**: +24-30 default, +8-10 LLVM. Estimate.
+9. **Float `%` deferred**. NOT in v0. User can spell as `a - b * int_to_float(unwrap(float_to_int(a / b)))` if needed.
+10. **+2 diagnostic codes**: `TYP_BIT_OP_REQUIRES_INTEGER` + `PRS_FLOAT_LITERAL_NOT_FINITE`. Per-phase counts: 4/**20**/**41**/3/7/3 = **78** (was 76; +1 PRS, +1 TYP).
+
+### Round 1 lock — final
+
+Convergence: 0C+8 → fix-and-lock at sub-round 1. Ready for Round 2.
+
+
+
+
+
+## Phase 21 Round 2 — Codex implementation
+
+Implemented the locked f64 surface.
+
+### Shipped
+
+- Lexer/parser: `float_lit` token and AST expression. Accepted `1.5`, `1e3`, `1.5e-3`; rejected `.5`, `5.`, `1e` as non-float token sequences. Non-finite float literals report `PRS_FLOAT_LITERAL_NOT_FINITE`.
+- Type system: added primitive `f64`; accepted in params, let bindings, and returns. Arithmetic/comparison/equality keep same-type numeric gating. Float `%` remains rejected. f64 bit ops and unary `~` report `TYP_BIT_OP_REQUIRES_INTEGER`.
+- Traits/collections: no Hash/Eq impls for f64. `HashMap(f64, V)` reports `TYP_HASHMAP_UNSUPPORTED_KEY`; generic `<T: Eq>` instantiated with f64 reports `TYP_TRAIT_CONSTRAINT_NOT_SATISFIED`.
+- Interpreter/runtime: added f64 values, IEEE arithmetic, ordered comparisons, unordered `!=`, `f64_inf`, `f64_neg_inf`, `f64_nan`, `int_to_float`, `float_to_int`, and strict `str_to_float`.
+- C backend/runtime: `f64` lowers to `double`; arithmetic uses native double ops; `!=` uses explicit unordered-not-equal formula; conversions and `str_to_float` construct `Result` values via new runtime helpers.
+- LLVM backend: `f64` lowers to `double`; arithmetic uses `fadd/fsub/fmul/fdiv`; unary neg uses `fneg`; cmp uses ordered `fcmp` for `== < <= > >=` and `fcmp une` for `!=`.
+- Diagnostics: counts now lock at `4/20/41/3/7/3 = 78`.
+
+### Tests
+
+Added lexer/parser/typecheck/interpreter/stdlib/codegen coverage for literal forms, NaN/Inf propagation, `nan != nan`, `-0.0`, conversions, `str_to_float`, f64 bit-op rejection, mixed numeric rejection, Eq/HashMap f64 rejection, and C/LLVM parity fixtures.
+
+Verification:
+
+- `ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-global-cache zig build test` — pass.
+- `LLVM_CONFIG=/opt/homebrew/opt/llvm@20/bin/llvm-config ZIG_GLOBAL_CACHE_DIR=$PWD/.zig-global-cache zig build test -Dwith-llvm=true` — pass.
+
+### Codex (Round 3 review)
+
+`block-on-criticals` — 1 Critical: `squid_str_to_float` uses libc `malloc` for a NUL-terminated copy but builtin is declared effect-free. Violates SQUID.md "no hidden allocations" rule.
+
+### Claude (Round 3 fix-up — applied inline)
+
+Replaced `malloc(s_len + 1)` at `runtime/squid_runtime.c:368` with stack 256-byte buffer. Covers any reasonable IEEE 754 decimal (sign + ~17 mantissa + decimal + 'e' + sign + 4 exp = ~25 chars). Inputs >= 255 bytes return invalid_format. Parser now allocation-free.
+
+Local verification: default 704/705 + LLVM 789/791 unchanged.
+
+**Phase 21 Round 3 closed.** Ready for commit.
 

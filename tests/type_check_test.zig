@@ -353,10 +353,16 @@ test "arith requires i64" {
 }
 
 test "phase 13 binary operators require i64" {
-    const sources = [_][]const u8{
+    const arithmetic_sources = [_][]const u8{
         "fn main() -> i64 { return true * 1 }\n",
         "fn main() -> i64 { return true / 1 }\n",
         "fn main() -> i64 { return true % 1 }\n",
+    };
+    for (arithmetic_sources) |source| {
+        try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+    }
+
+    const bit_sources = [_][]const u8{
         "fn main() -> i64 { return true & 1 }\n",
         "fn main() -> i64 { return true | 1 }\n",
         "fn main() -> i64 { return true ^ 1 }\n",
@@ -364,8 +370,8 @@ test "phase 13 binary operators require i64" {
         "fn main() -> i64 { return true >> 1 }\n",
         "fn main() -> i64 { return true >>> 1 }\n",
     };
-    for (sources) |source| {
-        try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+    for (bit_sources) |source| {
+        try expectKinds(testing.allocator, source, &.{.bit_op_requires_integer});
     }
 }
 
@@ -380,14 +386,14 @@ test "phase 13 bitwise operators reject non-i64 rhs" {
     const source =
         \\fn main() -> i64 { return 1 & true }
     ;
-    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+    try expectKinds(testing.allocator, source, &.{.bit_op_requires_integer});
 }
 
 test "phase 13 shift operators reject non-i64 rhs" {
     const source =
         \\fn main() -> i64 { return 1 << true }
     ;
-    try expectKinds(testing.allocator, source, &.{.arith_requires_i64});
+    try expectKinds(testing.allocator, source, &.{.bit_op_requires_integer});
 }
 
 test "u64 primitive annotations, arithmetic, comparisons, and shifts typecheck" {
@@ -423,6 +429,53 @@ test "mixed i64 and u64 integer operations are rejected" {
     for (sources) |source| {
         try expectKinds(testing.allocator, source, &.{.arith_type_mismatch});
     }
+}
+
+test "f64 primitive annotations arithmetic comparisons and unary minus typecheck" {
+    try expectClean(testing.allocator,
+        \\fn calc(a: f64, b: f64) -> f64 {
+        \\    return -((a + b) * 2.0 / 1.0)
+        \\}
+        \\fn main() -> i64 {
+        \\    let x: f64 = calc(1.5, 2.5)
+        \\    if x < 0.0 { return 0 }
+        \\    if x == x { return 1 }
+        \\    if x != x { return 2 }
+        \\    return 3
+        \\}
+    );
+}
+
+test "mixed integer and f64 numeric operations are rejected" {
+    const sources = [_][]const u8{
+        "fn main() -> i64 { let x = 1.0 + 1\nreturn 0 }\n",
+        "fn main() -> i64 { if 1.0 < 1 { return 1 }\nreturn 0 }\n",
+        "fn main() -> i64 { if 1.0 == 1u { return 1 }\nreturn 0 }\n",
+    };
+    for (sources) |source| {
+        try expectKinds(testing.allocator, source, &.{.arith_type_mismatch});
+    }
+}
+
+test "f64 rejects bit ops and remainder" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1.0 & 1.0
+        \\    return 0
+        \\}
+    , &.{.bit_op_requires_integer});
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = ~1.0
+        \\    return 0
+        \\}
+    , &.{.bit_op_requires_integer});
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1.0 % 1.0
+        \\    return 0
+        \\}
+    , &.{.arith_requires_i64});
 }
 
 test "cmp requires i64" {
@@ -486,14 +539,14 @@ test "neg requires i64" {
     try expectKinds(testing.allocator, source, &.{.neg_requires_i64});
 }
 
-test "bitnot requires i64 through stable neg diagnostic" {
+test "bitnot requires integer operands" {
     const source =
         \\fn main() -> i64 {
         \\    let x = ~true
         \\    return 0
         \\}
     ;
-    try expectKinds(testing.allocator, source, &.{.neg_requires_i64});
+    try expectKinds(testing.allocator, source, &.{.bit_op_requires_integer});
 }
 
 test "bitnot accepts u64 but unary minus rejects u64" {
@@ -1398,6 +1451,13 @@ test "collections: HashMap(bool, i64) key rejected" {
     , &.{.hashmap_unsupported_key});
 }
 
+test "collections: HashMap(f64, str) key rejected" {
+    try expectKinds(testing.allocator,
+        \\fn f() -> HashMap(f64, str) { return hashmap_new(c_allocator()) }
+        \\fn main() -> i64 { return 0 }
+    , &.{.hashmap_unsupported_key});
+}
+
 test "collections: HashMap(unit, i64) key rejected" {
     try expectKinds(testing.allocator,
         \\fn f() -> HashMap(unit, i64) { return hashmap_new(c_allocator()) }
@@ -1473,6 +1533,18 @@ test "traits: missing constraint impl rejects generic instantiation" {
         \\}
         \\fn main() -> i64 {
         \\    return hash_one(true)
+        \\}
+    , &.{.trait_constraint_not_satisfied});
+}
+
+test "traits: f64 does not satisfy Eq constraint" {
+    try expectKinds(testing.allocator,
+        \\fn same<T: Eq>(x: T, y: T) -> bool {
+        \\    return Eq::eq(x, y)
+        \\}
+        \\fn main() -> i64 {
+        \\    if same(1.0, 1.0) { return 1 }
+        \\    return 0
         \\}
     , &.{.trait_constraint_not_satisfied});
 }

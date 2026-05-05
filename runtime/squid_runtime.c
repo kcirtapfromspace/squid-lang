@@ -1,6 +1,7 @@
 #include "squid_runtime.h"
 
 #include <errno.h>
+#include <math.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,6 +295,127 @@ int64_t squid_str_to_int(const char* s_ptr, int64_t s_len, int32_t* out_tag) {
         return -(int64_t)acc;
     }
     return (int64_t)acc;
+}
+
+static int32_t squid_ascii_is_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+double squid_str_to_float(const char* s_ptr, int64_t s_len, int32_t* out_tag) {
+    if (s_len <= 0 || (s_ptr == NULL && s_len > 0)) {
+        *out_tag = 0;
+        return 0.0;
+    }
+
+    int64_t i = 0;
+    int negative = 0;
+    if (s_ptr[0] == '-' || s_ptr[0] == '+') {
+        negative = s_ptr[0] == '-';
+        i = 1;
+        if (i == s_len) {
+            *out_tag = 0;
+            return 0.0;
+        }
+    }
+
+    int64_t int_digits = 0;
+    int mantissa_nonzero = 0;
+    while (i < s_len && squid_ascii_is_digit((unsigned char)s_ptr[i])) {
+        int_digits++;
+        mantissa_nonzero = mantissa_nonzero || s_ptr[i] != '0';
+        i++;
+    }
+    if (int_digits == 0) {
+        *out_tag = 0;
+        return 0.0;
+    }
+
+    if (i < s_len && s_ptr[i] == '.') {
+        i++;
+        const int64_t frac_start = i;
+        while (i < s_len && squid_ascii_is_digit((unsigned char)s_ptr[i])) {
+            mantissa_nonzero = mantissa_nonzero || s_ptr[i] != '0';
+            i++;
+        }
+        if (i == frac_start) {
+            *out_tag = 0;
+            return 0.0;
+        }
+    }
+
+    int has_negative_exponent = 0;
+    if (i < s_len && (s_ptr[i] == 'e' || s_ptr[i] == 'E')) {
+        i++;
+        if (i < s_len && (s_ptr[i] == '+' || s_ptr[i] == '-')) {
+            has_negative_exponent = s_ptr[i] == '-';
+            i++;
+        }
+        const int64_t exp_start = i;
+        while (i < s_len && squid_ascii_is_digit((unsigned char)s_ptr[i])) {
+            i++;
+        }
+        if (i == exp_start) {
+            *out_tag = 0;
+            return 0.0;
+        }
+    }
+
+    if (i != s_len) {
+        *out_tag = 0;
+        return 0.0;
+    }
+
+    // Stack-allocated NUL-terminated copy. SQUID.md "no hidden allocations"
+    // rule means we cannot malloc here — the builtin is declared effect-free
+    // (no `!alloc`). 256 bytes is enough for any reasonable IEEE 754 decimal
+    // representation (sign + ~17 mantissa digits + decimal point + 'e' + sign
+    // + 4 exponent digits = ~25 chars). Reject longer inputs to keep the
+    // path strictly stack-bounded.
+    char buf[256];
+    if (s_len >= (int64_t)sizeof(buf)) {
+        *out_tag = 0;
+        return 0.0;
+    }
+    memcpy(buf, s_ptr, (size_t)s_len);
+    buf[s_len] = '\0';
+
+    errno = 0;
+    char* end = NULL;
+    double value = strtod(buf, &end);
+    const int parse_errno = errno;
+    const int consumed_all = end != NULL && end == buf + s_len;
+
+    if (!consumed_all) {
+        *out_tag = 0;
+        return 0.0;
+    }
+    if (isnan(value)) {
+        *out_tag = 0;
+        return 0.0;
+    }
+    if (!isfinite(value)) {
+        *out_tag = signbit(value) || negative ? 2 : 1;
+        return 0.0;
+    }
+    if (parse_errno == ERANGE && value == 0.0 && mantissa_nonzero && has_negative_exponent) {
+        *out_tag = 2;
+        return 0.0;
+    }
+
+    *out_tag = -1;
+    return value;
+}
+
+double squid_float_inf(void) {
+    return INFINITY;
+}
+
+double squid_float_neg_inf(void) {
+    return -INFINITY;
+}
+
+double squid_float_nan(void) {
+    return NAN;
 }
 
 static int32_t squid_utf8_is_continuation(unsigned char byte) {
