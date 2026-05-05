@@ -1,0 +1,9 @@
+fn main() -> i64 {
+    if str_codepoint_byte_count("", 0) != 0 { return 1 }
+    if str_codepoint_byte_count("A", 0) != 1 { return 2 }
+    if str_codepoint_byte_count("é", 0) != 2 { return 3 }
+    if str_codepoint_byte_count("é", 1) != 0 { return 4 }
+    if str_codepoint_byte_count("世", 0) != 3 { return 5 }
+    if str_codepoint_byte_count("🌍", 0) != 4 { return 6 }
+    return 42
+}

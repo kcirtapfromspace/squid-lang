@@ -1,0 +1,25 @@
+fn count_codepoints(s: str) -> i64 {
+    let i = 0
+    let count = 0
+    while i < str_len(s) {
+        let width = str_codepoint_byte_count(s, i)
+        if width == 0 {
+            return 0
+        }
+        count = count + 1
+        i = i + width
+    }
+    return count
+}
+
+fn main() -> i64 {
+    let corpus = "Hello, 世界! 🌍 Café naïve résumé. Greek: Καλημέρα. Arabic: مرحبا. Hindi: नमस्ते. Emoji: 🦑🚀✨."
+    let rounds = 20000
+    let i = 0
+    let total = 0
+    while i < rounds {
+        total = total + count_codepoints(corpus)
+        i = i + 1
+    }
+    return total
+}

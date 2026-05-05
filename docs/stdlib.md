@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 17 source of truth for compiler-known stdlib
+This document is the Phase 18 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -24,6 +24,10 @@ merge, the root synthetic declarations are visible from every file.
 | `str_split(a: allocator, s: str, sep: str) -> Vec(str)` | `!alloc` | eager byte split; elements borrow from `s`; traps when `sep` is empty |
 | `str_starts_with(s: str, prefix: str) -> bool` | none | byte prefix predicate; empty prefix is true |
 | `str_to_int(s: str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
+| `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` | none | UTF-8 scalar value starting at `byte_idx`, or `Option.none` |
+| `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` | none | UTF-8 sequence width at `byte_idx`, or `0` |
+| `str_is_valid_utf8(s: str) -> bool` | none | strict whole-string RFC 3629 validation |
+| `str_codepoint_count(s: str) -> i64` | none | strict whole-string codepoint count; invalid strings return `0` |
 | `read_file(a: allocator, path: str) -> Result(str, FsError)` | `!fs !alloc` | reads entire file into allocator-owned bytes on `Result.ok`; filesystem errors return `Result.err(FsError.*)` |
 | `write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError)` | `!fs !alloc` | truncates or creates `path`, writes `contents`, and returns filesystem errors as `Result.err(FsError.*)` |
 | `spawn_process(a: allocator, argv: Vec(str)) -> i64` | `!proc !alloc` | synchronously spawns `argv[0]` with inherited stdio and returns the shell-style exit code |
@@ -71,6 +75,49 @@ actual effects. User-defined functions do not get this marker in v0.
 operates on the erased closure environment. Its generic parameter is constrained
 to function types; `closure_free(a, 1)` is rejected with the existing type
 mismatch diagnostic.
+
+## Phase 18 UTF-8 Codepoint Ops
+
+Phase 18 adds strict UTF-8 codepoint helpers alongside the Phase 12 byte-level
+string operations. Squid strings remain arbitrary byte slices; these helpers
+validate when asked, but they do not make `str` a UTF-8-only type.
+
+`str_codepoint_at(s, byte_idx)` decodes the scalar value starting exactly at
+`byte_idx` and returns `Option.some(cp)` for a valid sequence. It returns
+`Option.none` when `byte_idx` is negative, out of bounds, points at a
+continuation byte in the middle of a valid codepoint, or starts an invalid
+sequence.
+
+`str_codepoint_byte_count(s, byte_idx)` uses the same boundary and validation
+rule, returning `1`, `2`, `3`, or `4` for a valid codepoint and `0` otherwise.
+The usual manual iteration pattern is:
+
+```squid
+fn count_valid_prefix(s: str) -> i64 {
+    let i = 0
+    let n = 0
+    while i < str_len(s) {
+        let width = str_codepoint_byte_count(s, i)
+        if width == 0 { return n }
+        n = n + 1
+        i = i + width
+    }
+    return n
+}
+```
+
+`str_is_valid_utf8(s)` validates the full string. Empty strings are valid.
+NUL bytes are valid codepoint U+0000. BOM bytes decode as ordinary U+FEFF;
+they are not stripped.
+
+`str_codepoint_count(s)` validates the full string before counting. It returns
+`0` if any invalid byte sequence appears anywhere in `s`; this is whole-string
+semantics, so `"abc\xFF"` counts as `0`, not `3`.
+
+The decoder follows RFC 3629: overlong encodings, surrogate codepoints
+U+D800..U+DFFF, lone continuation bytes, truncated sequences, and codepoints
+above U+10FFFF are invalid. Grapheme clusters, normalization, and case mapping
+remain out of scope.
 
 ## Ownership
 

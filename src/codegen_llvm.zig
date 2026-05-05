@@ -114,6 +114,14 @@ const RuntimeFns = struct {
     str_split_value: llvm.LLVMValueRef,
     str_to_int_type: llvm.LLVMTypeRef,
     str_to_int_value: llvm.LLVMValueRef,
+    str_codepoint_at_type: llvm.LLVMTypeRef,
+    str_codepoint_at_value: llvm.LLVMValueRef,
+    str_codepoint_byte_count_type: llvm.LLVMTypeRef,
+    str_codepoint_byte_count_value: llvm.LLVMValueRef,
+    str_is_valid_utf8_type: llvm.LLVMTypeRef,
+    str_is_valid_utf8_value: llvm.LLVMValueRef,
+    str_codepoint_count_type: llvm.LLVMTypeRef,
+    str_codepoint_count_value: llvm.LLVMValueRef,
     read_file_type: llvm.LLVMTypeRef,
     read_file_value: llvm.LLVMValueRef,
     write_file_type: llvm.LLVMTypeRef,
@@ -349,6 +357,9 @@ const Codegen = struct {
         const str_index_of_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty };
         const str_split_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.i32_ty, self.i32_ty };
         const str_to_int_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.ptr_ty };
+        const str_codepoint_at_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty, self.ptr_ty };
+        const str_codepoint_byte_count_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty, self.i64_ty };
+        const str_utf8_whole_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.i64_ty };
         const read_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
         const write_file_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i64_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
         const spawn_process_params = [_]llvm.LLVMTypeRef{ self.ptr_ty, self.ptr_ty, self.i32_ty, self.i32_ty };
@@ -379,6 +390,10 @@ const Codegen = struct {
         const str_index_of_type = llvm.functionType(self.i64_ty, &str_index_of_params, false);
         const str_split_type = llvm.functionType(self.ptr_ty, &str_split_params, false);
         const str_to_int_type = llvm.functionType(self.i64_ty, &str_to_int_params, false);
+        const str_codepoint_at_type = llvm.functionType(self.i64_ty, &str_codepoint_at_params, false);
+        const str_codepoint_byte_count_type = llvm.functionType(self.i64_ty, &str_codepoint_byte_count_params, false);
+        const str_is_valid_utf8_type = llvm.functionType(self.i32_ty, &str_utf8_whole_params, false);
+        const str_codepoint_count_type = llvm.functionType(self.i64_ty, &str_utf8_whole_params, false);
         const read_file_type = llvm.functionType(self.str_ty, &read_file_params, false);
         const write_file_type = llvm.functionType(self.void_ty, &write_file_params, false);
         const spawn_process_type = llvm.functionType(self.i64_ty, &spawn_process_params, false);
@@ -435,6 +450,14 @@ const Codegen = struct {
             .str_split_value = llvm.addFunction(self.llvm_module, "squid_str_split", str_split_type),
             .str_to_int_type = str_to_int_type,
             .str_to_int_value = llvm.addFunction(self.llvm_module, "squid_str_to_int", str_to_int_type),
+            .str_codepoint_at_type = str_codepoint_at_type,
+            .str_codepoint_at_value = llvm.addFunction(self.llvm_module, "squid_str_codepoint_at", str_codepoint_at_type),
+            .str_codepoint_byte_count_type = str_codepoint_byte_count_type,
+            .str_codepoint_byte_count_value = llvm.addFunction(self.llvm_module, "squid_str_codepoint_byte_count", str_codepoint_byte_count_type),
+            .str_is_valid_utf8_type = str_is_valid_utf8_type,
+            .str_is_valid_utf8_value = llvm.addFunction(self.llvm_module, "squid_str_is_valid_utf8", str_is_valid_utf8_type),
+            .str_codepoint_count_type = str_codepoint_count_type,
+            .str_codepoint_count_value = llvm.addFunction(self.llvm_module, "squid_str_codepoint_count", str_codepoint_count_type),
             .read_file_type = read_file_type,
             .read_file_value = llvm.addFunction(self.llvm_module, "squid_read_file", read_file_type),
             .write_file_type = write_file_type,
@@ -1043,6 +1066,31 @@ const Codegen = struct {
                 const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, args[1], self.constI32(node.span.start), self.constI32(node.span.end) };
                 return llvm.buildCall2(self.builder, self.runtime.str_at_type, self.runtime.str_at_value, &runtime_args, "str.at");
             }
+            if (std.mem.eql(u8, node.callee.name, "str_codepoint_at")) {
+                const s = self.strParts(args[0]);
+                const out_present = try self.createRawAlloca(self.i32_ty, "str.codepoint.present");
+                _ = llvm.buildStore(self.builder, self.constI32(0), out_present);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, args[1], out_present };
+                const codepoint = llvm.buildCall2(self.builder, self.runtime.str_codepoint_at_type, self.runtime.str_codepoint_at_value, &runtime_args, "str.codepoint");
+                const present = llvm.buildLoad2(self.builder, self.i32_ty, out_present, "str.codepoint.present.load");
+                return try self.lowerStrCodepointAt(expr, codepoint, present);
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_codepoint_byte_count")) {
+                const s = self.strParts(args[0]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len, args[1] };
+                return llvm.buildCall2(self.builder, self.runtime.str_codepoint_byte_count_type, self.runtime.str_codepoint_byte_count_value, &runtime_args, "str.codepoint.width");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_is_valid_utf8")) {
+                const s = self.strParts(args[0]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len };
+                const ret = llvm.buildCall2(self.builder, self.runtime.str_is_valid_utf8_type, self.runtime.str_is_valid_utf8_value, &runtime_args, "str.utf8.valid");
+                return llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.utf8.valid.bool");
+            }
+            if (std.mem.eql(u8, node.callee.name, "str_codepoint_count")) {
+                const s = self.strParts(args[0]);
+                const runtime_args = [_]llvm.LLVMValueRef{ s.ptr, s.len };
+                return llvm.buildCall2(self.builder, self.runtime.str_codepoint_count_type, self.runtime.str_codepoint_count_value, &runtime_args, "str.codepoint.count");
+            }
             if (std.mem.eql(u8, node.callee.name, "int_to_str")) {
                 const runtime_args = [_]llvm.LLVMValueRef{ args[0], args[1], self.constI32(node.span.start), self.constI32(node.span.end) };
                 return llvm.buildCall2(self.builder, self.runtime.int_to_str_type, self.runtime.int_to_str_value, &runtime_args, "int.to.str");
@@ -1343,6 +1391,32 @@ const Codegen = struct {
 
         llvm.positionBuilderAtEnd(self.builder, done_block);
         return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.index.result");
+    }
+
+    fn lowerStrCodepointAt(self: *Codegen, expr: *const ast.Expr, codepoint: llvm.LLVMValueRef, present: llvm.LLVMValueRef) !llvm.LLVMValueRef {
+        const result_type = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+        const result_slot = try self.createScratchAlloca(result_type, "str.codepoint.result");
+        const found = llvm.buildICmp(self.builder, llvm.int_ne, present, self.constI32(0), "str.codepoint.found");
+
+        const fn_value = self.current_fn orelse unreachable;
+        const some_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.codepoint.some");
+        const none_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.codepoint.none");
+        const done_block = llvm.appendBasicBlockInContext(self.context, fn_value, "str.codepoint.end");
+        _ = llvm.buildCondBr(self.builder, found, some_block, none_block);
+
+        llvm.positionBuilderAtEnd(self.builder, some_block);
+        const some_payloads = [_]llvm.LLVMValueRef{codepoint};
+        const some_value = try self.lowerVariantCtorRaw(result_type, self.constI32(0), 0, &some_payloads);
+        _ = llvm.buildStore(self.builder, some_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, none_block);
+        const none_value = try self.lowerVariantCtorRaw(result_type, self.constI32(1), 1, &.{});
+        _ = llvm.buildStore(self.builder, none_value, result_slot.ptr);
+        _ = llvm.buildBr(self.builder, done_block);
+
+        llvm.positionBuilderAtEnd(self.builder, done_block);
+        return llvm.buildLoad2(self.builder, try self.lowerType(result_type, .value), result_slot.ptr, "str.codepoint.result");
     }
 
     fn lowerStrToInt(self: *Codegen, expr: *const ast.Expr, s: StrParts) !llvm.LLVMValueRef {

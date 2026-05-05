@@ -487,6 +487,10 @@ Supported in both interpreter and LLVM backend:
 | `str_split(a: allocator, s: str, sep: str) !alloc -> Vec(str)` | `squid_str_split(a, s.ptr, s.len, sep.ptr, sep.len, span.start, span.end)` |
 | `str_starts_with(s: str, prefix: str) -> bool` | `squid_str_starts_with(s.ptr, s.len, prefix.ptr, prefix.len)` then `icmp != 0` |
 | `str_to_int(s: str) -> Result(i64, NumError)` | `squid_str_to_int(s.ptr, s.len, &out_tag)` then construct `Result.ok/err` |
+| `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` | `squid_str_codepoint_at(s.ptr, s.len, byte_idx, &out_present)` then construct `Option.some/none` |
+| `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` | `squid_str_codepoint_byte_count(s.ptr, s.len, byte_idx)` |
+| `str_is_valid_utf8(s: str) -> bool` | `squid_str_is_valid_utf8(s.ptr, s.len)` then `icmp != 0` |
+| `str_codepoint_count(s: str) -> i64` | `squid_str_codepoint_count(s.ptr, s.len)` |
 | `read_file(a: allocator, path: str) !fs !alloc -> Result(str, FsError)` | `squid_read_file(a, path.ptr, path.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
 | `write_file(a: allocator, path: str, contents: str) !fs !alloc -> Result(unit, FsError)` | `squid_write_file(a, path.ptr, path.len, contents.ptr, contents.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
 | `spawn_process(a: allocator, argv: Vec(str)) !proc !alloc -> i64` | `squid_spawn_process(a, argv, span.start, span.end)` |
@@ -518,6 +522,10 @@ runtime-error text.
 | `squid_str_ends_with` | `int32_t(const char*, int64_t, const char*, int64_t)` | returns 1 for byte-suffix match |
 | `squid_str_index_of` | `int64_t(const char*, int64_t, const char*, int64_t)` | returns first byte index or `-1` |
 | `squid_str_to_int` | `int64_t(const char*, int64_t, int32_t*)` | writes `-1` for ok, `0..2` for `NumError` tag |
+| `squid_str_codepoint_at` | `int64_t(const char*, int64_t, int64_t, int32_t*)` | strict UTF-8 decode at byte index; writes `1` for some, `0` for none |
+| `squid_str_codepoint_byte_count` | `int64_t(const char*, int64_t, int64_t)` | returns UTF-8 sequence width or `0` |
+| `squid_str_is_valid_utf8` | `int32_t(const char*, int64_t)` | whole-string strict RFC 3629 validation |
+| `squid_str_codepoint_count` | `int64_t(const char*, int64_t)` | whole-string validation, then codepoint count; returns `0` on invalid |
 | `squid_str_split` | `SquidVecHeader*(SquidAllocator*, const char*, int64_t, const char*, int64_t, uint32_t, uint32_t)` | returns `Vec(str)` of borrowed slice descriptors; routes empty-separator trap |
 | `squid_str_split_empty_sep` | `void(uint32_t, uint32_t)` | fixed stderr + `_exit(1)` |
 | `squid_read_file` | `SquidStr(SquidAllocator*, const char*, int64_t, int32_t*, uint32_t, uint32_t)` | writes `-1` for ok, `0..15` for `FsError` tag |

@@ -15629,3 +15629,194 @@ Verification:
 
 **Phase 17 Round 3 closed** — no fix-up needed. Ready for commit.
 
+## Phase 18 Round 1 — Design proposal (Claude)
+
+Phase 12 string ops are byte-level only. Phase 18 ships codepoint-aware UTF-8 iteration so the self-hosted Squid lexer can correctly handle non-ASCII string literals when parsing user code.
+
+**Proposed Phase 18 scope**: 4 new builtins covering the minimum-viable codepoint iteration surface:
+
+1. `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` — returns the codepoint at the byte position, or `Option.none` if `byte_idx` doesn't sit on a codepoint boundary OR is OOB OR points at invalid UTF-8.
+2. `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` — returns the byte width of the UTF-8 sequence at `byte_idx` (1, 2, 3, or 4 for valid UTF-8; 0 for invalid). Useful for advancing through a string codepoint-by-codepoint.
+3. `str_is_valid_utf8(s: str) -> bool` — full string validation.
+4. `str_codepoint_count(s: str) -> i64` — counts codepoints in O(n). Returns the number of valid codepoints; stops counting at the first invalid byte sequence.
+
+Plus: 1 new bench fixture (`bench/utf8_count`) for cross-language byte-equal-output.
+
+NO new types — codepoints are returned as `i64` (always fit). NO grapheme cluster support (libicu integration is out of scope; defer to v1+). NO codepoint case mapping (`str_to_upper` etc., defer). NO codepoint normalization (NFC/NFD/NFKC/NFKD; defer). NO Unicode source code (Squid syntax stays ASCII per Phase 12 lock).
+
+### Five design questions
+
+#### Q1: Codepoint return type — `i64` vs new `u32` / `codepoint` type
+
+**Locked: `i64`.** Squid v0 has only `i64`. A real codepoint is `u32` (max 0x10FFFF), so an i64 is more than enough. Returning i64 keeps the type system unchanged. When `u32` lands (Phase 20+), the existing builtins continue working — just narrower than necessary.
+
+#### Q2: Invalid UTF-8 handling
+
+**Locked: Permissive — return `Option.none` from `str_codepoint_at` for invalid bytes; return 0 from `str_codepoint_byte_count` for invalid bytes; `str_is_valid_utf8` returns false; `str_codepoint_count` stops at the first invalid byte.** No traps, no FsError-style enums. Invalid UTF-8 is a parse-level concern; the user can validate explicitly via `str_is_valid_utf8` before iteration.
+
+This matches Phase 12's "string contents are arbitrary bytes" stance — Squid strings aren't typed-as-UTF-8.
+
+#### Q3: BOM and overlong-sequence handling
+
+**Locked: Strict UTF-8 per RFC 3629.**
+- BOM (U+FEFF / 0xEF 0xBB 0xBF) at start of string: treated as a regular codepoint, NOT silently stripped. (User strips it explicitly if needed.)
+- Overlong sequences (e.g., 2-byte encoding of a 1-byte codepoint): rejected as invalid.
+- Surrogates (U+D800..U+DFFF): rejected as invalid (not valid UTF-8 codepoints).
+- Codepoints > 0x10FFFF: rejected as invalid.
+
+Implementation: standard "first-byte determines length, subsequent bytes match `10xxxxxx`, value stays within range" validation.
+
+#### Q4: Empty string and zero-byte handling
+
+**Locked: Empty string returns `Option.none` from `str_codepoint_at(s, 0)` and 0 from `str_codepoint_count`.** Validates as `true` (empty is trivially valid UTF-8). Zero bytes (0x00) inside a string are valid UTF-8 codepoint U+0000.
+
+#### Q5: Iteration pattern — separate ops vs combined iterator
+
+**Locked: separate ops.** No iterator object in v0 (Squid has no first-class fn types until Phase 16, but iterator-as-state-machine would need a struct type which Squid doesn't have). The user iterates manually:
+
+```squid
+fn print_codepoints(a: allocator, s: str) !io !alloc -> unit {
+    let i = 0
+    while i < str_len(s) {
+        match str_codepoint_at(s, i) {
+            Option.some(cp) => {
+                print(int_to_str(a, cp))
+                i = i + str_codepoint_byte_count(s, i)
+            }
+            Option.none => i = i + 1
+        }
+    }
+}
+```
+
+Future: a Phase 19+ codepoint iterator object (when struct types land).
+
+### Test corpus
+
+- All 4 builtins in interpreter test cases.
+- Codegen parity (LLVM + C-emit) for each.
+- Boundary cases: empty string, ASCII-only, multi-byte (Latin-1, CJK, emoji), invalid UTF-8 (truncated multi-byte, overlong, surrogate, > 0x10FFFF, lone continuation).
+- Cross-language bench: count codepoints in a fixed Unicode-laden corpus.
+
+Estimated +8 default tests, +4 LLVM (parity fixtures).
+
+### C runtime additions (`runtime/squid_runtime.c`)
+
+4 new helpers, all pure (no traps, no allocation):
+```c
+int64_t squid_str_codepoint_at(const char* s_ptr, int64_t s_len, int64_t byte_idx, int32_t* out_present);
+int64_t squid_str_codepoint_byte_count(const char* s_ptr, int64_t s_len, int64_t byte_idx);
+int32_t squid_str_is_valid_utf8(const char* s_ptr, int64_t s_len);
+int64_t squid_str_codepoint_count(const char* s_ptr, int64_t s_len);
+```
+
+`squid_str_codepoint_at` uses an `out_present: i32*` boolean (0 = none, 1 = some) following the same out-tag pattern as `read_file` / `str_to_int` for Option lowering.
+
+### Diagnostic surface
+
++0 new codes. Per-phase counts stay 4/19/37/3/7/3 = **73**.
+
+### Asks for Codex Round 1 critique
+
+1. **Q1 codepoint as `i64`** (not new `u32` type). Confirm.
+2. **Q2 permissive invalid-UTF-8** (return Option.none / 0 / false). Confirm vs strict trap.
+3. **Q3 strict RFC 3629** (no BOM stripping, surrogate rejection, overlong rejection). Confirm.
+4. **Q4 empty/zero handling**. Confirm.
+5. **Q5 separate ops** (no iterator). Confirm vs deferring everything until Phase 19+ iterators.
+6. **Out-tag pattern for `str_codepoint_at`** vs returning a tagged i64 (e.g., negative = none). Lean: out-tag, matches existing builtin patterns.
+7. **Test count estimate** (+8 default, +4 LLVM).
+8. **Bench fixture choice** (`bench/utf8_count` vs no bench).
+
+### Codex (Round 1 critique)
+
+`fix-and-lock` — 0 Critical + 4 Important + 3 Nits.
+
+**Critical** — None.
+
+**Important**
+
+1. Clarify `str_codepoint_count` on invalid UTF-8 before lock. Lock as: return `0` if any invalid sequence encountered (whole-string semantics, not valid-prefix count).
+2. Don't touch synthetic stdlib decl indices `[10..14]` (those are Phase 16/17 closure helpers + vec_each). Phase 18 appends 4 builtin-table entries in `src/builtins.zig` after `closure_free`.
+3. Test count is acceptable only if `+8 default` includes C-emitter coverage. Lock as `+4 interpreter/default semantics + +4 C-emit parity (in default build) + +4 LLVM parity (gated)`.
+4. Pin continuation-byte boundary behavior: `str_codepoint_at(U+00E9, 1)` → `Option.none`; `str_codepoint_byte_count(s, 1)` → `0`; full-string `str_is_valid_utf8` still `true`; `str_codepoint_count` still 1.
+
+**Nit**
+
+- Add Phase 18 runtime ABI docs near `docs/codegen.md:508-521` and declarations near `runtime/squid_runtime.h:61-88`.
+- Use unsigned-byte decoding in C; `squid_str_at` already casts to `unsigned char` (`runtime/squid_runtime.c:140-144`).
+- For NUL tests, embed raw `0x00` in host test source.
+
+**Green Checks** — i64 codepoints, permissive invalid UTF-8, strict RFC 3629, empty/0x00 handling, separate ops, out-tag pattern, bench fixture all confirmed.
+
+**Verdict: fix-and-lock**
+
+## Phase 18 Round 1 fix-up — locking design (Claude)
+
+Conceding all 7 catches (4 Imp + 3 Nits). Applying inline; proceed to Round 2.
+
+### Locked decisions
+
+1. **`str_codepoint_count` whole-string-validation semantics** (Important 1). Returns `0` if any invalid byte sequence is encountered anywhere in the string. NOT a valid-prefix count. `"abc\xFF"` returns `0`, not `3`. Use `str_is_valid_utf8` first if you want a valid/invalid check; use the loop pattern (codepoint_at + byte_count) if you want a partial-count behavior.
+
+2. **Phase 18 builtins in `src/builtins.zig`** (Important 2). Append 4 new entries at builtin-table end (after `closure_free`). NOT synthetic stdlib decl indices [10..14] — those are Phase 16/17 closure helpers + vec_each. The 4 new entries are pure-Squid builtins, not stdlib decls.
+
+3. **Test count breakdown** (Important 3). Lock: +4 interpreter (default semantics), +4 C-emit parity (default build, gated on clang per Phase 15), +4 LLVM parity (gated `-Dwith-llvm=true`). Total: +12 default, +4 LLVM. Estimate, not lock.
+
+4. **Continuation-byte boundary behavior** (Important 4). Pinned:
+   - For valid UTF-8 string `"é"` (U+00E9 = 0xC3 0xA9):
+     - `str_codepoint_at(s, 0)` → `Option.some(233)` (valid 2-byte sequence).
+     - `str_codepoint_at(s, 1)` → `Option.none` (mid-codepoint).
+     - `str_codepoint_byte_count(s, 0)` → `2`.
+     - `str_codepoint_byte_count(s, 1)` → `0` (mid-codepoint).
+     - `str_is_valid_utf8(s)` → `true` (whole string valid).
+     - `str_codepoint_count(s)` → `1`.
+
+5. **Docs locations** (Nit 1). `docs/codegen.md:508-521` runtime ABI table extended; `runtime/squid_runtime.h:61-88` extern declarations extended.
+
+6. **Unsigned-byte decoding** (Nit 2). C runtime uses `unsigned char` casts to avoid sign-extension gotchas (matches existing `squid_str_at` at `runtime/squid_runtime.c:140-144`).
+
+7. **NUL test bytes** (Nit 3). Use raw `0x00` bytes in host test source via `"\x00"` byte-literal in Zig multi-line strings.
+
+### Round 1 lock — final
+
+Phase 18 Round 1 locked at sub-round 1 via `fix-and-lock`. Convergence: 0C+4I+3N → 0 in 1 sub-round. Proceed to Round 2.
+
+
+
+
+### Codex (Round 2 — implementation)
+
+Implemented the locked Phase 18 UTF-8 codepoint iteration design end-to-end.
+
+Code changes:
+- Appended 4 pure builtins after `closure_free` in `src/builtins.zig`: `str_codepoint_at`, `str_codepoint_byte_count`, `str_is_valid_utf8`, and `str_codepoint_count`. Synthetic stdlib decl indices `[10..14]` were not touched.
+- Added strict RFC 3629 decoding to `runtime/squid_runtime.c` and declarations in `runtime/squid_runtime.h`. The decoder rejects overlong sequences, surrogates, truncated sequences, lone continuation bytes, and codepoints above U+10FFFF; it uses `unsigned char` casts throughout.
+- Mirrored the same semantics in the interpreter. `str_codepoint_at` returns `Option.none` for invalid/OOB/mid-codepoint indexes; byte count returns `0`; whole-string validation returns `false`; `str_codepoint_count` returns `0` on any invalid byte sequence.
+- Added LLVM lowering for all 4 helpers. `str_codepoint_at` uses the out-present alloca pattern and constructs `Option.some/none`, mirroring `lowerStrToInt`/`lowerStrIndexOf` style.
+- Added C-emitter lowering for all 4 helpers. `str_codepoint_at` calls the runtime helper with an `int32_t present` out param and packs the `Option(i64)` enum with the existing `memcpy`-based enum assignment path.
+
+Tests and bench:
+- Added 4 interpreter tests, one per builtin, with table-driven coverage for empty strings, ASCII, Latin-1, CJK, emoji, NUL, continuation-byte boundary, negative/OOB indexes, overlong sequences, surrogates, codepoints above U+10FFFF, truncation, lone continuation, and whole-string invalid count semantics.
+- Added 4 C-emitter parity fixtures under `tests/cases/codegen_c/utf8_*.sq` and wired them into `tests/codegen_c_test.zig`.
+- Added 4 LLVM parity fixtures under `tests/cases/codegen/utf8_*.sq` and wired them into `tests/codegen_test.zig`.
+- Added `bench/utf8_count/` with Squid, C, Rust, and Zig implementations over the same Unicode-laden corpus; quick parity output is `1800000`.
+
+Docs:
+- Extended the runtime ABI tables in `docs/codegen.md`.
+- Updated `docs/stdlib.md` with the Phase 18 UTF-8 codepoint section and builtin table rows.
+
+Verification:
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build test --summary all` passed: `Build Summary: 33/33 steps succeeded; 640/641 tests passed (1 skipped)`.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache LLVM_CONFIG=/opt/homebrew/Cellar/llvm@21/21.1.8/bin/llvm-config zig build -Dwith-llvm=true test --summary all` passed: `Build Summary: 39/39 steps succeeded; 715/717 tests passed (2 skipped)`.
+- Sanity `squidc run` over `Hello, 世界! 🌍` printed the scalar values `72 101 108 108 111 44 32 19990 30028 33 32 127757` followed by the CLI's final `0` return value.
+- Quick bench parity: Squid/C/Rust/Zig all printed `1800000` (Zig run used the project `ZIG_GLOBAL_CACHE_DIR`).
+
+### Codex (Round 3 review)
+
+`lock-as-is`. 0 Critical / Important / Nit. Green Checks confirm strict RFC 3629 (overlongs, surrogates, truncation, lone continuations, > 0x10FFFF rejected); mid-codepoint behavior matches lock; `str_codepoint_count` whole-string semantics; `str_codepoint_at` out-present tag preserves Option.some(0) for U+0000; builtins in `src/builtins.zig` (synth decls untouched); 0 diag-code change.
+
+**Verdict: lock-as-is**
+
+**Phase 18 Round 3 closed** — no fix-up needed. Ready for commit.
+

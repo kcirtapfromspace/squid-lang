@@ -846,6 +846,40 @@ const Interpreter = struct {
             return .{ .value = .{ .int = s[@intCast(index)] } };
         }
 
+        if (std.mem.eql(u8, name, "str_codepoint_at")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            if (decodeUtf8At(args[0].str, args[1].int)) |decoded| {
+                return .{ .value = try self.makeOption(.{ .int = decoded.codepoint }) };
+            }
+            return .{ .value = try self.makeOption(null) };
+        }
+
+        if (std.mem.eql(u8, name, "str_codepoint_byte_count")) {
+            if (args.len != 2 or args[0] != .str or args[1] != .int) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            if (decodeUtf8At(args[0].str, args[1].int)) |decoded| {
+                return .{ .value = .{ .int = @intCast(decoded.width) } };
+            }
+            return .{ .value = .{ .int = 0 } };
+        }
+
+        if (std.mem.eql(u8, name, "str_is_valid_utf8")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .bool = utf8CodepointCount(args[0].str) != null } };
+        }
+
+        if (std.mem.eql(u8, name, "str_codepoint_count")) {
+            if (args.len != 1 or args[0] != .str) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .int = utf8CodepointCount(args[0].str) orelse 0 } };
+        }
+
         if (std.mem.eql(u8, name, "int_to_str")) {
             if (args.len != 2 or args[0] != .allocator or args[1] != .int) {
                 return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
@@ -1434,6 +1468,71 @@ fn indexOfBytes(haystack: []const u8, needle: []const u8) ?usize {
         if (std.mem.eql(u8, haystack[i .. i + needle.len], needle)) return i;
     }
     return null;
+}
+
+const Utf8Decode = struct {
+    codepoint: i64,
+    width: usize,
+};
+
+fn isUtf8Continuation(byte: u8) bool {
+    return (byte & 0xC0) == 0x80;
+}
+
+fn decodeUtf8At(bytes: []const u8, byte_idx: i64) ?Utf8Decode {
+    if (byte_idx < 0) return null;
+    const i: usize = @intCast(byte_idx);
+    if (i >= bytes.len) return null;
+
+    const b0 = bytes[i];
+    if (b0 <= 0x7F) {
+        return .{ .codepoint = @intCast(b0), .width = 1 };
+    }
+
+    if ((b0 & 0xE0) == 0xC0) {
+        if (bytes.len - i < 2) return null;
+        const b1 = bytes[i + 1];
+        if (!isUtf8Continuation(b1)) return null;
+        const codepoint: u32 = (@as(u32, b0 & 0x1F) << 6) | @as(u32, b1 & 0x3F);
+        if (codepoint < 0x80) return null;
+        return .{ .codepoint = @intCast(codepoint), .width = 2 };
+    }
+
+    if ((b0 & 0xF0) == 0xE0) {
+        if (bytes.len - i < 3) return null;
+        const b1 = bytes[i + 1];
+        const b2 = bytes[i + 2];
+        if (!isUtf8Continuation(b1) or !isUtf8Continuation(b2)) return null;
+        const codepoint: u32 =
+            (@as(u32, b0 & 0x0F) << 12) | (@as(u32, b1 & 0x3F) << 6) | @as(u32, b2 & 0x3F);
+        if (codepoint < 0x800 or (codepoint >= 0xD800 and codepoint <= 0xDFFF)) return null;
+        return .{ .codepoint = @intCast(codepoint), .width = 3 };
+    }
+
+    if ((b0 & 0xF8) == 0xF0) {
+        if (bytes.len - i < 4) return null;
+        const b1 = bytes[i + 1];
+        const b2 = bytes[i + 2];
+        const b3 = bytes[i + 3];
+        if (!isUtf8Continuation(b1) or !isUtf8Continuation(b2) or !isUtf8Continuation(b3)) return null;
+        const codepoint: u32 =
+            (@as(u32, b0 & 0x07) << 18) | (@as(u32, b1 & 0x3F) << 12) | (@as(u32, b2 & 0x3F) << 6) | @as(u32, b3 & 0x3F);
+        if (codepoint < 0x10000 or codepoint > 0x10FFFF) return null;
+        return .{ .codepoint = @intCast(codepoint), .width = 4 };
+    }
+
+    return null;
+}
+
+fn utf8CodepointCount(bytes: []const u8) ?i64 {
+    var i: usize = 0;
+    var count: i64 = 0;
+    while (i < bytes.len) {
+        const decoded = decodeUtf8At(bytes, @intCast(i)) orelse return null;
+        i += decoded.width;
+        count += 1;
+    }
+    return count;
 }
 
 const ParseIntResult = union(enum) {

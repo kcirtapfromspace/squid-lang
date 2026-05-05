@@ -194,3 +194,19 @@ test "codegen-c: Phase 16 closures and stdlib helpers parity" {
 test "codegen-c: Phase 17 vec_each effect-polymorphic callback parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq");
 }
+
+test "codegen-c: UTF-8 str_codepoint_at parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/utf8_codepoint_at_emit_c.sq");
+}
+
+test "codegen-c: UTF-8 str_codepoint_byte_count parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/utf8_codepoint_byte_count_emit_c.sq");
+}
+
+test "codegen-c: UTF-8 str_is_valid_utf8 parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/utf8_is_valid_emit_c.sq");
+}
+
+test "codegen-c: UTF-8 str_codepoint_count parity" {
+    try assertParity(testing.allocator, "tests/cases/codegen_c/utf8_codepoint_count_emit_c.sq");
+}

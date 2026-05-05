@@ -132,6 +132,63 @@ fn expectRuntimeErrorAt(
     }
 }
 
+fn expectCodepointAtCase(allocator: std.mem.Allocator, bytes: []const u8, byte_idx: i64, expected: i64) !void {
+    const suffix = try std.fmt.allocPrint(allocator, "\", {d}), 0 - 1)\n}}\n", .{byte_idx});
+    defer allocator.free(suffix);
+    const source = try std.mem.concat(allocator, u8, &.{
+        "fn codepoint_or(opt: Option(i64), fallback: i64) -> i64 {\n" ++
+            "    return match opt {\n" ++
+            "        Option.some(cp) => cp,\n" ++
+            "        Option.none => fallback,\n" ++
+            "    }\n" ++
+            "}\n" ++
+            "fn main() -> i64 {\n" ++
+            "    return codepoint_or(str_codepoint_at(\"",
+        bytes,
+        suffix,
+    });
+    defer allocator.free(source);
+    try expectOk(allocator, source, expected);
+}
+
+fn expectCodepointByteCountCase(allocator: std.mem.Allocator, bytes: []const u8, byte_idx: i64, expected: i64) !void {
+    const suffix = try std.fmt.allocPrint(allocator, "\", {d})\n}}\n", .{byte_idx});
+    defer allocator.free(suffix);
+    const source = try std.mem.concat(allocator, u8, &.{
+        "fn main() -> i64 {\n" ++
+            "    return str_codepoint_byte_count(\"",
+        bytes,
+        suffix,
+    });
+    defer allocator.free(source);
+    try expectOk(allocator, source, expected);
+}
+
+fn expectUtf8ValidCase(allocator: std.mem.Allocator, bytes: []const u8, expected: i64) !void {
+    const source = try std.mem.concat(allocator, u8, &.{
+        "fn main() -> i64 {\n" ++
+            "    if str_is_valid_utf8(\"",
+        bytes,
+        "\") { return 1 }\n" ++
+            "    return 0\n" ++
+            "}\n",
+    });
+    defer allocator.free(source);
+    try expectOk(allocator, source, expected);
+}
+
+fn expectCodepointCountCase(allocator: std.mem.Allocator, bytes: []const u8, expected: i64) !void {
+    const source = try std.mem.concat(allocator, u8, &.{
+        "fn main() -> i64 {\n" ++
+            "    return str_codepoint_count(\"",
+        bytes,
+        "\")\n" ++
+            "}\n",
+    });
+    defer allocator.free(source);
+    try expectOk(allocator, source, expected);
+}
+
 test "fib(30) evaluates to 832040" {
     const source =
         \\fn fib(n: i64) -> i64 {
@@ -1535,6 +1592,104 @@ test "builtin: str_to_int returns strict Result with NumError variants" {
         \\    return 0
         \\}
     , 0);
+}
+
+test "builtin: str_codepoint_at covers UTF-8 boundaries" {
+    const Case = struct {
+        bytes: []const u8,
+        byte_idx: i64,
+        expected: i64,
+    };
+    const cases = [_]Case{
+        .{ .bytes = "", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "A", .byte_idx = 0, .expected = 65 },
+        .{ .bytes = "A", .byte_idx = 1, .expected = -1 },
+        .{ .bytes = "é", .byte_idx = 0, .expected = 233 },
+        .{ .bytes = "é", .byte_idx = 1, .expected = -1 },
+        .{ .bytes = "世", .byte_idx = 0, .expected = 19990 },
+        .{ .bytes = "🌍", .byte_idx = 0, .expected = 127757 },
+        .{ .bytes = "a\x00b", .byte_idx = 1, .expected = 0 },
+        .{ .bytes = "\xC0\xAF", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "\xED\xA0\x80", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "\xF4\x90\x80\x80", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "\xE2\x82", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "\x80", .byte_idx = 0, .expected = -1 },
+        .{ .bytes = "A", .byte_idx = -1, .expected = -1 },
+    };
+    for (cases) |tc| {
+        try expectCodepointAtCase(testing.allocator, tc.bytes, tc.byte_idx, tc.expected);
+    }
+}
+
+test "builtin: str_codepoint_byte_count covers UTF-8 boundaries" {
+    const Case = struct {
+        bytes: []const u8,
+        byte_idx: i64,
+        expected: i64,
+    };
+    const cases = [_]Case{
+        .{ .bytes = "", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "A", .byte_idx = 0, .expected = 1 },
+        .{ .bytes = "A", .byte_idx = 1, .expected = 0 },
+        .{ .bytes = "é", .byte_idx = 0, .expected = 2 },
+        .{ .bytes = "é", .byte_idx = 1, .expected = 0 },
+        .{ .bytes = "世", .byte_idx = 0, .expected = 3 },
+        .{ .bytes = "🌍", .byte_idx = 0, .expected = 4 },
+        .{ .bytes = "a\x00b", .byte_idx = 1, .expected = 1 },
+        .{ .bytes = "\xC0\xAF", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "\xED\xA0\x80", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "\xF4\x90\x80\x80", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "\xE2\x82", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "\x80", .byte_idx = 0, .expected = 0 },
+        .{ .bytes = "A", .byte_idx = -1, .expected = 0 },
+    };
+    for (cases) |tc| {
+        try expectCodepointByteCountCase(testing.allocator, tc.bytes, tc.byte_idx, tc.expected);
+    }
+}
+
+test "builtin: str_is_valid_utf8 covers strict RFC 3629 validity" {
+    const Case = struct {
+        bytes: []const u8,
+        expected: i64,
+    };
+    const cases = [_]Case{
+        .{ .bytes = "", .expected = 1 },
+        .{ .bytes = "abc", .expected = 1 },
+        .{ .bytes = "é世🌍", .expected = 1 },
+        .{ .bytes = "a\x00b", .expected = 1 },
+        .{ .bytes = "\xC0\xAF", .expected = 0 },
+        .{ .bytes = "\xED\xA0\x80", .expected = 0 },
+        .{ .bytes = "\xF4\x90\x80\x80", .expected = 0 },
+        .{ .bytes = "\xE2\x82", .expected = 0 },
+        .{ .bytes = "\x80", .expected = 0 },
+        .{ .bytes = "abc\xFF", .expected = 0 },
+    };
+    for (cases) |tc| {
+        try expectUtf8ValidCase(testing.allocator, tc.bytes, tc.expected);
+    }
+}
+
+test "builtin: str_codepoint_count validates whole string before counting" {
+    const Case = struct {
+        bytes: []const u8,
+        expected: i64,
+    };
+    const cases = [_]Case{
+        .{ .bytes = "", .expected = 0 },
+        .{ .bytes = "abc", .expected = 3 },
+        .{ .bytes = "é世🌍", .expected = 3 },
+        .{ .bytes = "a\x00b", .expected = 3 },
+        .{ .bytes = "\xC0\xAF", .expected = 0 },
+        .{ .bytes = "\xED\xA0\x80", .expected = 0 },
+        .{ .bytes = "\xF4\x90\x80\x80", .expected = 0 },
+        .{ .bytes = "\xE2\x82", .expected = 0 },
+        .{ .bytes = "\x80", .expected = 0 },
+        .{ .bytes = "abc\xFF", .expected = 0 },
+    };
+    for (cases) |tc| {
+        try expectCodepointCountCase(testing.allocator, tc.bytes, tc.expected);
+    }
 }
 
 test "builtin: read_file missing path returns Result.err not_found" {

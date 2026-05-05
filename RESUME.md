@@ -34,6 +34,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 15 | Squid→C source emit (terminal phase): new `squidc emit-c <input.sq>` subcommand + `src/codegen_c.zig` always-built C emitter + `runtime/squid_runtime.h` extracted from runtime + named per-instantiation enum typedefs `sqt_<key>` + `__builtin_*_overflow` for checked arithmetic + trap-before-op for div/rem/shift + `memcpy` enum pack/unpack (strict-aliasing-safe) + defer/ensures/return ordering with `binding_mark` semantics + 8 C-emit parity fixtures (including `defer_shadow_emit_c` and `defer_eval_time_emit_c`) + clang discovery in `build.zig` + `CGN_C_EMIT_FAILED` diagnostic | done | Phase 15 commit |
 | 16 | Closures + first-class fn types (post-self-hosting): lambda exprs `\|params\| body` + fn-type syntax `fn(T) -> R !effects` + `Type.fn_` + `BuiltinTypeRef.fn_` + closure ABI `{fn_ptr, env_ptr}` 16 bytes + erased-`void* env_raw` C thunks + transitive allocator capture for nested capturing lambdas + 4 new stdlib helpers (`option_map`, `vec_map`, `vec_filter`, `vec_fold`) + `closure_free<F: fn_typed>` + `bench/lambda_pipeline` + `TYP_LAMBDA_NEEDS_ALLOCATOR` diagnostic | done | Phase 16 commit |
 | 17 | Effect polymorphism (Open Question #2): implicit row-polymorphism for stdlib helper callbacks via internal `effect_polymorphic` flag on `Type.FnType` (parser-unsettable; `formatType` drops it; `equal` ignores it) + helper-call effect set = helper's declared ∪ callback's actual + 4 Phase 16 helpers' callbacks now accept any effect set + new `vec_each<T>(v, f: fn(T) -> unit)` at synth-decl [14] | done | Phase 17 commit |
+| 18 | UTF-8 codepoint iteration: 4 new builtins (`str_codepoint_at`, `str_codepoint_byte_count`, `str_is_valid_utf8`, `str_codepoint_count`) + strict RFC 3629 (overlong / surrogate / > 0x10FFFF rejected) + permissive invalid-byte handling (Option.none / 0 / false) + whole-string `codepoint_count` returns 0 on invalid + out-tag pattern for `codepoint_at` Option lowering + new `bench/utf8_count` cross-language fixture | done | Phase 18 commit |
 
 ## Workflow
 
@@ -70,6 +71,41 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 19 kickoff (post-UTF-8)
+
+Phase 18 UTF-8 codepoint iteration is now closed. Phase 18 landed via a clean 1-sub-round Round 1 design cycle (0C+4I+3N → fix-and-lock at sub-round 1), Codex-led Round 2 implementation (~13 files; 4 new C runtime helpers + 4 evalBuiltin arms + LLVM/C lowerings + bench), and Round 3 review with 0 catches (`lock-as-is`). Final test counts: **640/641 default** (+8 from baseline 632), **715/717 LLVM** (+12 from baseline 703).
+
+Phase 18 user-visible surface:
+- `str_codepoint_at(s, byte_idx) -> Option(i64)` — codepoint at byte position; Option.none for invalid / OOB / mid-codepoint.
+- `str_codepoint_byte_count(s, byte_idx) -> i64` — byte-width of UTF-8 sequence (1-4) or 0 for invalid.
+- `str_is_valid_utf8(s) -> bool` — full validation.
+- `str_codepoint_count(s) -> i64` — count codepoints; 0 if any invalid byte (whole-string).
+- Strict RFC 3629: overlong / surrogate (D800-DFFF) / > 0x10FFFF rejected.
+- BOM (U+FEFF) treated as regular codepoint, NOT stripped.
+- 0 new diagnostic codes. Per-phase counts stay 4/19/37/3/7/3 = **73**.
+- New `bench/utf8_count/`: Squid + C + Rust + Zig print byte-equal `1800000`.
+
+Phase 18 deferrals → Phase 19+:
+- Grapheme cluster support (libicu integration).
+- Codepoint case mapping (str_to_upper / str_to_lower).
+- Codepoint normalization (NFC/NFD/NFKC/NFKD).
+- Unicode source code (Squid syntax stays ASCII).
+- Codepoint iterator object (needs struct types — Phase 19+).
+
+### Phase 19 — recommended scope: traits / interfaces
+
+Closures + effect polymorphism unblock traits. Larger phase than Phase 17. Two design directions:
+- **Vtable-style traits** (Rust dyn / Java interfaces): trait declares method signatures; impls provide concrete methods; vtable dispatch at call sites. Requires struct types (none in v0) OR works only on enums + builtins.
+- **Type-class-style traits** (Haskell): trait constrains a type parameter; impls are looked up by compiler at call sites. No vtable; static dispatch only.
+
+Lean: type-class-style for v0 (matches Phase 9 generic monomorphization; no struct types needed).
+
+### Closed: Phase 18 design — reference
+
+(See `docs/duck-log.md` lines 15622-15820 for the Round 1 design + critique + fix-up + Round 2 + Round 3 with `lock-as-is`. Convergence pattern: 0C+4I+3N → fix-and-lock at sub-round 1.)
+
+### Closed: Phase 17 design — reference (kickoff narrative for posterity)
 
 ## Phase 18 kickoff (post-effect-polymorphism)
 
@@ -777,10 +813,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 17 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, and Phase 17 close commits.
+After Phase 18 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, and Phase 18 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**632/633 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **703/705 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**640/641 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **715/717 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -878,7 +914,10 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc run` on `vec_each(v, |x: i64| print(int_to_str(a, x)))` prints each element (Phase 17: effect-polymorphic callback propagates `!io !alloc`).
 - `./zig-out/bin/squidc check` on a `!alloc`-only fn calling `vec_map(a, v, |x: i64| print(...))` emits `EFF_MISSING_EFFECT` for `io` (Phase 17: caller missing the propagated effect).
 
-If any of those aren't true, fix that before starting Phase 18 (UTF-8 codepoints).
+- `./zig-out/bin/squidc run` on a fixture iterating "Hello, 世界! 🌍" via `str_codepoint_at` + `str_codepoint_byte_count` prints all 12 codepoints (Phase 18: UTF-8 iteration).
+- `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/utf8_count/utf8_count.{sq,c,rs,zig}` all print byte-equal `1800000` (Phase 18 bench).
+
+If any of those aren't true, fix that before starting Phase 19 (traits/interfaces).
 
 ## Phase 2 errata (for posterity)
 

@@ -22,6 +22,7 @@ const benchmarks = [_]Benchmark{
     .{ .name = "lambda_pipeline", .stem = "lambda_pipeline" },
     .{ .name = "fnv1a", .stem = "fnv1a" },
     .{ .name = "fileroundtrip", .stem = "fileroundtrip" },
+    .{ .name = "utf8_count", .stem = "utf8_count" },
 };
 
 const RunResult = struct {

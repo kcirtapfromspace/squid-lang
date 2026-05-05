@@ -877,6 +877,43 @@ const Codegen = struct {
                 .ty = self.i64_type,
             };
         }
+        if (std.mem.eql(u8, name, "str_codepoint_at")) {
+            const s = try self.materialize(args[0], "str");
+            const result_ty = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
+            const out = try self.declareZeroed(result_ty, "codepoint");
+            const out_present = try self.tempName("present");
+            const codepoint = try self.tempName("codepoint");
+            try self.line("int32_t {s} = 0;", .{out_present});
+            try self.line("int64_t {s} = squid_str_codepoint_at({s}.ptr, {s}.len, {s}, &{s});", .{ codepoint, s.code, s.code, args[1].code, out_present });
+            try self.line("if ({s} != 0) {{", .{out_present});
+            self.indent += 1;
+            try self.emitVariantAssign(out, result_ty, 0, &.{.{ .code = codepoint, .ty = self.i64_type }});
+            self.indent -= 1;
+            try self.line("}} else {{", .{});
+            self.indent += 1;
+            try self.emitVariantAssign(out, result_ty, 1, &.{});
+            self.indent -= 1;
+            try self.line("}}", .{});
+            return .{ .code = out, .ty = result_ty };
+        }
+        if (std.mem.eql(u8, name, "str_codepoint_byte_count")) {
+            const s = try self.materialize(args[0], "str");
+            return .{
+                .code = try std.fmt.allocPrint(self.arena, "squid_str_codepoint_byte_count({s}.ptr, {s}.len, {s})", .{ s.code, s.code, args[1].code }),
+                .ty = self.i64_type,
+            };
+        }
+        if (std.mem.eql(u8, name, "str_is_valid_utf8")) {
+            const s = try self.materialize(args[0], "str");
+            return self.simpleTemp(self.bool_type, "utf8valid", "(squid_str_is_valid_utf8({s}.ptr, {s}.len) != 0)", .{ s.code, s.code });
+        }
+        if (std.mem.eql(u8, name, "str_codepoint_count")) {
+            const s = try self.materialize(args[0], "str");
+            return .{
+                .code = try std.fmt.allocPrint(self.arena, "squid_str_codepoint_count({s}.ptr, {s}.len)", .{ s.code, s.code }),
+                .ty = self.i64_type,
+            };
+        }
         if (std.mem.eql(u8, name, "int_to_str")) {
             return .{
                 .code = try std.fmt.allocPrint(self.arena, "squid_int_to_str({s}, {s}, {d}, {d})", .{ args[0].code, args[1].code, node.span.start, node.span.end }),

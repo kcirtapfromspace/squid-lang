@@ -136,6 +136,10 @@ pub const all = [_]Builtin{
     .{ .name = "spawn_process", .type_params = &.{}, .params = &.{ .allocator_, vec_str_ref }, .return_type = .i64_, .effects = effect_check.EffectSet.initMany(&.{ .proc, .alloc }) },
     .{ .name = "write_file", .type_params = &.{}, .params = &.{ .allocator_, .str_, .str_ }, .return_type = result_unit_fserror_ref, .effects = effect_check.EffectSet.initMany(&.{ .fs, .alloc }) },
     .{ .name = "closure_free", .type_params = &.{"F"}, .type_param_constraints = &.{.fn_typed}, .params = &.{ .allocator_, f_ref }, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.alloc) },
+    .{ .name = "str_codepoint_at", .type_params = &.{}, .params = &.{ .str_, .i64_ }, .return_type = option_i64_ref, .effects = .empty },
+    .{ .name = "str_codepoint_byte_count", .type_params = &.{}, .params = &.{ .str_, .i64_ }, .return_type = .i64_, .effects = .empty },
+    .{ .name = "str_is_valid_utf8", .type_params = &.{}, .params = &.{.str_}, .return_type = .bool_, .effects = .empty },
+    .{ .name = "str_codepoint_count", .type_params = &.{}, .params = &.{.str_}, .return_type = .i64_, .effects = .empty },
 };
 
 pub fn lookup(name: []const u8) ?Builtin {

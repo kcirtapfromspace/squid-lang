@@ -316,6 +316,22 @@ test "codegen: str_to_int parity" {
     try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_to_int.sq", "42\n");
 }
 
+test "codegen: UTF-8 str_codepoint_at parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_at.sq", "42\n");
+}
+
+test "codegen: UTF-8 str_codepoint_byte_count parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_byte_count.sq", "42\n");
+}
+
+test "codegen: UTF-8 str_is_valid_utf8 parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_is_valid.sq", "42\n");
+}
+
+test "codegen: UTF-8 str_codepoint_count parity" {
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_count.sq", "42\n");
+}
+
 test "codegen: read_file success parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/read_file_success.sq");
 }

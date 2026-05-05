@@ -1,0 +1,7 @@
+fn main() -> i64 {
+    if str_codepoint_count("") != 0 { return 1 }
+    if str_codepoint_count("abc") != 3 { return 2 }
+    if str_codepoint_count("é世🌍") != 3 { return 3 }
+    if str_codepoint_count("Hello, 世界! 🌍") != 12 { return 4 }
+    return 42
+}

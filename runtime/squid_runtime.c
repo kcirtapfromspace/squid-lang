@@ -296,6 +296,139 @@ int64_t squid_str_to_int(const char* s_ptr, int64_t s_len, int32_t* out_tag) {
     return (int64_t)acc;
 }
 
+static int32_t squid_utf8_is_continuation(unsigned char byte) {
+    return (byte & 0xC0u) == 0x80u;
+}
+
+static int32_t squid_utf8_decode_at(const char* s_ptr, int64_t s_len, int64_t byte_idx, int64_t* out_codepoint, int64_t* out_width) {
+    if (s_len < 0 || byte_idx < 0 || byte_idx >= s_len || (s_ptr == NULL && s_len > 0)) {
+        return 0;
+    }
+
+    const unsigned char b0 = (unsigned char)s_ptr[byte_idx];
+    if (b0 <= 0x7Fu) {
+        *out_codepoint = (int64_t)b0;
+        *out_width = 1;
+        return 1;
+    }
+
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (s_len - byte_idx < 2) {
+            return 0;
+        }
+        const unsigned char b1 = (unsigned char)s_ptr[byte_idx + 1];
+        if (!squid_utf8_is_continuation(b1)) {
+            return 0;
+        }
+        const int64_t codepoint = (int64_t)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu));
+        if (codepoint < 0x80) {
+            return 0;
+        }
+        *out_codepoint = codepoint;
+        *out_width = 2;
+        return 1;
+    }
+
+    if ((b0 & 0xF0u) == 0xE0u) {
+        if (s_len - byte_idx < 3) {
+            return 0;
+        }
+        const unsigned char b1 = (unsigned char)s_ptr[byte_idx + 1];
+        const unsigned char b2 = (unsigned char)s_ptr[byte_idx + 2];
+        if (!squid_utf8_is_continuation(b1) || !squid_utf8_is_continuation(b2)) {
+            return 0;
+        }
+        const int64_t codepoint =
+            (int64_t)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu));
+        if (codepoint < 0x800 || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+            return 0;
+        }
+        *out_codepoint = codepoint;
+        *out_width = 3;
+        return 1;
+    }
+
+    if ((b0 & 0xF8u) == 0xF0u) {
+        if (s_len - byte_idx < 4) {
+            return 0;
+        }
+        const unsigned char b1 = (unsigned char)s_ptr[byte_idx + 1];
+        const unsigned char b2 = (unsigned char)s_ptr[byte_idx + 2];
+        const unsigned char b3 = (unsigned char)s_ptr[byte_idx + 3];
+        if (!squid_utf8_is_continuation(b1) || !squid_utf8_is_continuation(b2) || !squid_utf8_is_continuation(b3)) {
+            return 0;
+        }
+        const int64_t codepoint =
+            (int64_t)(((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu));
+        if (codepoint < 0x10000 || codepoint > 0x10FFFF) {
+            return 0;
+        }
+        *out_codepoint = codepoint;
+        *out_width = 4;
+        return 1;
+    }
+
+    return 0;
+}
+
+int64_t squid_str_codepoint_at(const char* s_ptr, int64_t s_len, int64_t byte_idx, int32_t* out_present) {
+    int64_t codepoint = 0;
+    int64_t width = 0;
+    if (!squid_utf8_decode_at(s_ptr, s_len, byte_idx, &codepoint, &width)) {
+        *out_present = 0;
+        return 0;
+    }
+    (void)width;
+    *out_present = 1;
+    return codepoint;
+}
+
+int64_t squid_str_codepoint_byte_count(const char* s_ptr, int64_t s_len, int64_t byte_idx) {
+    int64_t codepoint = 0;
+    int64_t width = 0;
+    if (!squid_utf8_decode_at(s_ptr, s_len, byte_idx, &codepoint, &width)) {
+        return 0;
+    }
+    (void)codepoint;
+    return width;
+}
+
+int32_t squid_str_is_valid_utf8(const char* s_ptr, int64_t s_len) {
+    if (s_len < 0 || (s_ptr == NULL && s_len > 0)) {
+        return 0;
+    }
+    int64_t i = 0;
+    while (i < s_len) {
+        int64_t codepoint = 0;
+        int64_t width = 0;
+        if (!squid_utf8_decode_at(s_ptr, s_len, i, &codepoint, &width)) {
+            return 0;
+        }
+        (void)codepoint;
+        i += width;
+    }
+    return 1;
+}
+
+int64_t squid_str_codepoint_count(const char* s_ptr, int64_t s_len) {
+    if (s_len < 0 || (s_ptr == NULL && s_len > 0)) {
+        return 0;
+    }
+    int64_t i = 0;
+    int64_t count = 0;
+    while (i < s_len) {
+        int64_t codepoint = 0;
+        int64_t width = 0;
+        if (!squid_utf8_decode_at(s_ptr, s_len, i, &codepoint, &width)) {
+            return 0;
+        }
+        (void)codepoint;
+        i += width;
+        count += 1;
+    }
+    return count;
+}
+
 void squid_str_split_empty_sep(uint32_t span_start, uint32_t span_end) {
     fprintf(stderr, "runtime error: str_split_empty_sep at %u..%u\n", span_start, span_end);
     fflush(stderr);
