@@ -1,0 +1,11 @@
+{
+  "id": "drr/lambda-needs-allocator",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_LAMBDA_NEEDS_ALLOCATOR",
+  "bug_class": "closure",
+  "comparability_tags": [
+    "lambda",
+    "alloc"
+  ],
+  "language_intent": "capturing lambda needs allocator"
+}

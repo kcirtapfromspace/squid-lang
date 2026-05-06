@@ -1,0 +1,11 @@
+{
+  "id": "drr/trait-constraint-unsatisfied",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED",
+  "bug_class": "trait",
+  "comparability_tags": [
+    "trait",
+    "constraint"
+  ],
+  "language_intent": "trait bound not satisfied"
+}

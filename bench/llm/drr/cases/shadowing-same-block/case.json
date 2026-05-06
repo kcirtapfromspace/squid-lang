@@ -1,0 +1,11 @@
+{
+  "id": "drr/shadowing-same-block",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_SHADOWED_BINDING",
+  "bug_class": "name",
+  "comparability_tags": [
+    "shadowing",
+    "phase22"
+  ],
+  "language_intent": "same-block binding shadowing"
+}

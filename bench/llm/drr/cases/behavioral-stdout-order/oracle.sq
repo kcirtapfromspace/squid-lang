@@ -1,0 +1,5 @@
+fn main() !io -> i64 {
+    print("first")
+    print("second")
+    return 0
+}

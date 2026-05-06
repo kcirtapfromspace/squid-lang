@@ -1,0 +1,11 @@
+{
+  "id": "drr/behavioral-off-by-one",
+  "kind": "behavioral",
+  "target_diag_code": "BEHAVIORAL_MISMATCH",
+  "bug_class": "behavior",
+  "comparability_tags": [
+    "behavior",
+    "return"
+  ],
+  "language_intent": "wrong returned value"
+}

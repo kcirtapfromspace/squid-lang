@@ -1,0 +1,8 @@
+{
+  "id": "drr/undefined-function",
+  "language": "python",
+  "language_intent": "undefined function call",
+  "bug_class": "name",
+  "comparable": true,
+  "notes": ""
+}

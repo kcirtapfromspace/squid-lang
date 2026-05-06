@@ -1,0 +1,11 @@
+{
+  "id": "drr/unused-binding",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_UNUSED_BINDING",
+  "bug_class": "lint",
+  "comparability_tags": [
+    "unused",
+    "phase22"
+  ],
+  "language_intent": "unused local binding rejected"
+}

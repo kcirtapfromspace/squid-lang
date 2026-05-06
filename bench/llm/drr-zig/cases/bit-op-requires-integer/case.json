@@ -1,0 +1,8 @@
+{
+  "id": "drr/bit-op-requires-integer",
+  "language": "zig",
+  "language_intent": "bit operation requires integer operands",
+  "bug_class": "type",
+  "comparable": true,
+  "notes": ""
+}

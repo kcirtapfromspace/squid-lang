@@ -1,0 +1,18 @@
+{
+  "id": "hrs/preserve-requires",
+  "kind": "hrs",
+  "before": "before.sq",
+  "after": "after.sq",
+  "prompt": "prompt.txt",
+  "allowed_deltas": {
+    "effects_widen": [],
+    "return_type_change": false,
+    "params_change": false,
+    "type_params_change": false,
+    "trait_constraints_change": false,
+    "requires_change": false,
+    "ensures_change": false,
+    "other_decls_change": false
+  },
+  "oracle": "oracle.sq"
+}

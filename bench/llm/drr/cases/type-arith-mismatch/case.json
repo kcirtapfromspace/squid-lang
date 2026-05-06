@@ -1,0 +1,11 @@
+{
+  "id": "drr/type-arith-mismatch",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_ARITH_TYPE_MISMATCH",
+  "bug_class": "type",
+  "comparability_tags": [
+    "type",
+    "arith"
+  ],
+  "language_intent": "mixed arithmetic type mismatch"
+}

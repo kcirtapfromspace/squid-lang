@@ -97,7 +97,7 @@ fn usageAndExit() noreturn {
         \\  squidc fmt --write <file.sq>
         \\  squidc fmt --stdin
         \\  squidc lsp [--log <path>]
-        \\  squidc llm-bench [--metric=ssc|cer|str|drr|all] [--lang=squid|rust|zig|python] [--format=tsv|json] <corpus_path>
+        \\  squidc llm-bench [--metric=ssc|cer|str|drr|hrs|all] [--lang=squid|rust|zig|python] [--format=tsv|json] [--corpus=<path>] [--baseline=synthetic|<run_path>] [corpus_path]
         \\  squidc compile [--format=json|text] <file.sq> [-o <output.ll>]
         \\  squidc emit-c [--format=json|text] <file.sq> [-o <output.c>]
         \\  squidc run <file.sq>

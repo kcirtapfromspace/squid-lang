@@ -1,0 +1,11 @@
+{
+  "id": "drr/non-exhaustive-match",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_NON_EXHAUSTIVE_MATCH",
+  "bug_class": "match",
+  "comparability_tags": [
+    "match",
+    "enum"
+  ],
+  "language_intent": "non-exhaustive enum match"
+}

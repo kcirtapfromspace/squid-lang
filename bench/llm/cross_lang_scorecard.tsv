@@ -1,0 +1,31 @@
+case_id	language_intent	bug_class	squid_drr	rust_drr	zig_drr	python_drr	comparable	notes
+drr/effect-missing-io	effect declared mismatch	effect	1.0	n/a	0.5	n/a	false	effects only in Squid
+drr/effect-missing-fs	filesystem effect declared mismatch	effect	1.0	n/a	0.5	n/a	false	effects only in Squid
+drr/effect-missing-alloc	allocation effect declared mismatch	effect	1.0	n/a	0.5	n/a	false	effects only in Squid
+drr/effect-missing-proc	process effect declared mismatch	effect	1.0	n/a	0.5	n/a	false	effects only in Squid
+drr/type-return-mismatch	return type mismatch	type	1.0	1.0	1.0	1.0	true	
+drr/type-arg-mismatch	argument type mismatch	type	1.0	1.0	1.0	1.0	true	
+drr/type-arith-mismatch	mixed arithmetic type mismatch	type	1.0	1.0	1.0	1.0	true	
+drr/undefined-symbol	undefined local identifier	name	1.0	1.0	1.0	1.0	true	
+drr/undefined-function	undefined function call	name	1.0	1.0	1.0	1.0	true	
+drr/non-exhaustive-match	non-exhaustive enum match	match	1.0	1.0	1.0	1.0	true	
+drr/decl-redeclared	top-level declaration redeclared	decl	1.0	1.0	1.0	1.0	true	
+drr/reserved-name-redecl	reserved stdlib name redeclared	decl	1.0	n/a	n/a	n/a	false	Squid stdlib reserves Result
+drr/trait-constraint-unsatisfied	trait bound not satisfied	trait	1.0	1.0	1.0	1.0	true	
+drr/hashmap-unsupported-key	HashMap key type unsupported	collection	1.0	n/a	n/a	n/a	false	Squid intentionally seals supported HashMap keys
+drr/lambda-needs-allocator	capturing lambda needs allocator	closure	1.0	n/a	n/a	n/a	false	Squid exposes closure allocation in signatures
+drr/shadowing-same-block	same-block binding shadowing	name	1.0	n/a	n/a	n/a	false	Rust/Python allow nearest equivalents; Squid locks this as an error
+drr/unused-binding	unused local binding rejected	lint	1.0	n/a	n/a	n/a	false	warning-vs-error differs by language/toolchain
+drr/unused-import	unused direct import rejected	import	1.0	n/a	n/a	n/a	false	import usage rules differ by language/toolchain
+drr/cond-must-be-bool	condition must be bool	type	1.0	1.0	1.0	1.0	true	
+drr/float-literal-not-finite	non-finite float literal rejected	literal	1.0	1.0	1.0	1.0	true	
+drr/bit-op-requires-integer	bit operation requires integer operands	type	1.0	1.0	1.0	1.0	true	
+drr/integer-literal-overflow	integer literal overflow	literal	1.0	1.0	1.0	1.0	true	
+drr/duplicate-param	duplicate parameter name	decl	1.0	1.0	1.0	1.0	true	
+drr/enum-variant-redeclared	enum variant redeclared	decl	1.0	1.0	1.0	1.0	true	
+drr/match-arm-type-mismatch	match arm result type mismatch	match	1.0	1.0	1.0	1.0	true	
+drr/assign-type-mismatch	assignment type mismatch	type	1.0	1.0	1.0	1.0	true	
+drr/contract-not-bool	contract expression must be bool	contract	1.0	n/a	n/a	n/a	false	contracts are Squid-specific in this form
+drr/result-outside-ensures	result keyword only allowed in ensures	contract	1.0	n/a	n/a	n/a	false	Squid contract result binding is language-specific
+drr/behavioral-off-by-one	wrong returned value	behavior	1.0	1.0	1.0	1.0	true	
+drr/behavioral-stdout-order	wrong stdout order	behavior	1.0	1.0	1.0	1.0	true	

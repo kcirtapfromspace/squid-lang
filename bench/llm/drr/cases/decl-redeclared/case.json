@@ -1,0 +1,11 @@
+{
+  "id": "drr/decl-redeclared",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_DECL_REDECLARED",
+  "bug_class": "decl",
+  "comparability_tags": [
+    "decl",
+    "redeclared"
+  ],
+  "language_intent": "top-level declaration redeclared"
+}

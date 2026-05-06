@@ -1,0 +1,12 @@
+{
+  "id": "drr/unused-import",
+  "kind": "compile_only",
+  "target_diag_code": "IMP_UNUSED_IMPORT",
+  "bug_class": "import",
+  "comparability_tags": [
+    "unused",
+    "import",
+    "phase22"
+  ],
+  "language_intent": "unused direct import rejected"
+}

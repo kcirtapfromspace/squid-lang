@@ -258,6 +258,8 @@ pub fn build(b: *std.Build) void {
     });
     const llm_bench_tests = b.addTest(.{ .root_module = llm_bench_test_mod });
     const run_llm_bench_tests = b.addRunArtifact(llm_bench_tests);
+    run_llm_bench_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_llm_bench_tests.step.dependOn(b.getInstallStep());
 
     const bench_step = b.step("bench", "Run Phase 6 native benchmark corpus");
     if (!with_llvm) {

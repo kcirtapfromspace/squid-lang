@@ -1,0 +1,8 @@
+{
+  "id": "drr/behavioral-off-by-one",
+  "language": "zig",
+  "language_intent": "wrong returned value",
+  "bug_class": "behavior",
+  "comparable": true,
+  "notes": ""
+}

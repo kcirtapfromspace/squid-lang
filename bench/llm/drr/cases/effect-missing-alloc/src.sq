@@ -1,0 +1,9 @@
+fn join(a: allocator) -> i64 {
+    let s = str_concat(a, "a", "b")
+    let n = str_len(s)
+    str_free(a, s)
+    return n
+}
+fn main() -> i64 {
+    return join(c_allocator())
+}

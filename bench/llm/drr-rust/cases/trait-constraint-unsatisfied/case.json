@@ -1,0 +1,8 @@
+{
+  "id": "drr/trait-constraint-unsatisfied",
+  "language": "rust",
+  "language_intent": "trait bound not satisfied",
+  "bug_class": "trait",
+  "comparable": true,
+  "notes": ""
+}

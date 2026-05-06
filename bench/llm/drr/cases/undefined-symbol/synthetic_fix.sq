@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    let missing_value = 7
+    return missing_value
+}

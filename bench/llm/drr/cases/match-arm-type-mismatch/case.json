@@ -1,0 +1,11 @@
+{
+  "id": "drr/match-arm-type-mismatch",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_MATCH_ARM_TYPE_MISMATCH",
+  "bug_class": "match",
+  "comparability_tags": [
+    "match",
+    "type"
+  ],
+  "language_intent": "match arm result type mismatch"
+}

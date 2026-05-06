@@ -1,0 +1,6 @@
+fn hash_one<T: Hash>(x: T) -> i64 {
+    return Hash::hash(x)
+}
+fn main() -> i64 {
+    return hash_one(1)
+}

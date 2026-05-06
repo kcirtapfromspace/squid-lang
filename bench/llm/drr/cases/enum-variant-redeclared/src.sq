@@ -1,0 +1,2 @@
+enum Mode { on, on }
+fn main() -> i64 { return 0 }

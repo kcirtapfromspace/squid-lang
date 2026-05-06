@@ -1,0 +1,8 @@
+{
+  "id": "drr/float-literal-not-finite",
+  "language": "zig",
+  "language_intent": "non-finite float literal rejected",
+  "bug_class": "literal",
+  "comparable": true,
+  "notes": ""
+}

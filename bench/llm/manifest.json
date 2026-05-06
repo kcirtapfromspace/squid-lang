@@ -1,0 +1,456 @@
+{
+  "schema_version": 1,
+  "corpus_version": "v1",
+  "squid_commit": "1b08e1a",
+  "zig_version": "0.16.0",
+  "scorer_versions": {
+    "ssc": 1,
+    "cer": 1,
+    "str": 2,
+    "drr": 2,
+    "hrs": 1
+  },
+  "cases": [
+    {
+      "id": "drr/effect-missing-io",
+      "path": "drr/cases/effect-missing-io",
+      "sha256": "21d396da69cf750eac9510c257dcaecb3833678b299f5a93d4f81e9e00b6799e",
+      "kind": "compile_only",
+      "target_diag_code": "EFF_MISSING_EFFECT",
+      "tags": [
+        "effect",
+        "io"
+      ]
+    },
+    {
+      "id": "drr/effect-missing-fs",
+      "path": "drr/cases/effect-missing-fs",
+      "sha256": "018427e7196e54c86a4699fe3c643ac273b71ff915f096b9bd826754c1294dae",
+      "kind": "compile_only",
+      "target_diag_code": "EFF_MISSING_EFFECT",
+      "tags": [
+        "effect",
+        "fs"
+      ]
+    },
+    {
+      "id": "drr/effect-missing-alloc",
+      "path": "drr/cases/effect-missing-alloc",
+      "sha256": "c57c2344c805c2d472b8f913e7ec1b56a115007fdd5d940680c8b6aa679aad09",
+      "kind": "compile_only",
+      "target_diag_code": "EFF_MISSING_EFFECT",
+      "tags": [
+        "effect",
+        "alloc"
+      ]
+    },
+    {
+      "id": "drr/effect-missing-proc",
+      "path": "drr/cases/effect-missing-proc",
+      "sha256": "803094498320b2078b72a98104dd6a0fcc87a88d2951b35dff6533873fc98cb3",
+      "kind": "compile_only",
+      "target_diag_code": "EFF_MISSING_EFFECT",
+      "tags": [
+        "effect",
+        "proc"
+      ]
+    },
+    {
+      "id": "drr/type-return-mismatch",
+      "path": "drr/cases/type-return-mismatch",
+      "sha256": "43dcbb7d8283b47b4196ec8afa4875b08f948adee275f9e0b74ac7f1e869ddf9",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_RETURN_TYPE_MISMATCH",
+      "tags": [
+        "type",
+        "return"
+      ]
+    },
+    {
+      "id": "drr/type-arg-mismatch",
+      "path": "drr/cases/type-arg-mismatch",
+      "sha256": "d31d528cfe632331cd5c1cbdfac9be7e31591d7e1042e469307ff5728b24997d",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_TYPE_MISMATCH",
+      "tags": [
+        "type",
+        "arg"
+      ]
+    },
+    {
+      "id": "drr/type-arith-mismatch",
+      "path": "drr/cases/type-arith-mismatch",
+      "sha256": "7d5613892c3d1be5af5adfb4166ed482057fd826ac3e0bdc6c5e1377c40550cc",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_ARITH_TYPE_MISMATCH",
+      "tags": [
+        "type",
+        "arith"
+      ]
+    },
+    {
+      "id": "drr/undefined-symbol",
+      "path": "drr/cases/undefined-symbol",
+      "sha256": "0dac5ae9c1bcc8b754f8558d97c550941d2de80bde2080945f28b2dbb05e078a",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_UNDEFINED_IDENTIFIER",
+      "tags": [
+        "undefined",
+        "identifier"
+      ]
+    },
+    {
+      "id": "drr/undefined-function",
+      "path": "drr/cases/undefined-function",
+      "sha256": "302e039da09b34f1d0f818e7fab67180c497f9d0c3556c2f638de8511fbccca2",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_UNDEFINED_FUNCTION",
+      "tags": [
+        "undefined",
+        "function"
+      ]
+    },
+    {
+      "id": "drr/non-exhaustive-match",
+      "path": "drr/cases/non-exhaustive-match",
+      "sha256": "0b87d16a60b234521bb93b990649922281826fcb05419ca56597fe777f7d7ee1",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_NON_EXHAUSTIVE_MATCH",
+      "tags": [
+        "match",
+        "enum"
+      ]
+    },
+    {
+      "id": "drr/decl-redeclared",
+      "path": "drr/cases/decl-redeclared",
+      "sha256": "384ced2100f92f944d7ef7e9edc8ed0fefe847700f086cd6e10ad19e32f600f3",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_DECL_REDECLARED",
+      "tags": [
+        "decl",
+        "redeclared"
+      ]
+    },
+    {
+      "id": "drr/reserved-name-redecl",
+      "path": "drr/cases/reserved-name-redecl",
+      "sha256": "57213298ca34557b6c36e21e9699bfbb4ccb94bd23069070a18f3e78739ebbf4",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_DECL_REDECLARED",
+      "tags": [
+        "decl",
+        "reserved"
+      ]
+    },
+    {
+      "id": "drr/trait-constraint-unsatisfied",
+      "path": "drr/cases/trait-constraint-unsatisfied",
+      "sha256": "6a13c97642a087e2a2e5cc2466741d80deae899ec9e2545e0e2d93bb33c6809e",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED",
+      "tags": [
+        "trait",
+        "constraint"
+      ]
+    },
+    {
+      "id": "drr/hashmap-unsupported-key",
+      "path": "drr/cases/hashmap-unsupported-key",
+      "sha256": "6f0b430686b9ab0852936c157f992234fcb73bd17008af194c70cb0695dba6c9",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_HASHMAP_UNSUPPORTED_KEY",
+      "tags": [
+        "hashmap",
+        "key"
+      ]
+    },
+    {
+      "id": "drr/lambda-needs-allocator",
+      "path": "drr/cases/lambda-needs-allocator",
+      "sha256": "ea919f31742008512ed497394fed342e2548ed861728f6cd1bf9ac872d85a906",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_LAMBDA_NEEDS_ALLOCATOR",
+      "tags": [
+        "lambda",
+        "alloc"
+      ]
+    },
+    {
+      "id": "drr/shadowing-same-block",
+      "path": "drr/cases/shadowing-same-block",
+      "sha256": "02eef299673d6566908115a9ee60def041f3f945a63760f94d053522db1b0ace",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_SHADOWED_BINDING",
+      "tags": [
+        "shadowing",
+        "phase22"
+      ]
+    },
+    {
+      "id": "drr/unused-binding",
+      "path": "drr/cases/unused-binding",
+      "sha256": "3bab307e03e7f58ec9f513d02c9feccc965846041dd8982fa46bb31ec273924e",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_UNUSED_BINDING",
+      "tags": [
+        "unused",
+        "phase22"
+      ]
+    },
+    {
+      "id": "drr/unused-import",
+      "path": "drr/cases/unused-import",
+      "sha256": "aa9f5a4ff2a12e2366d4fe8c40cc62acb81295fbf7550ea8b0940b19e54b4467",
+      "kind": "compile_only",
+      "target_diag_code": "IMP_UNUSED_IMPORT",
+      "tags": [
+        "unused",
+        "import",
+        "phase22"
+      ]
+    },
+    {
+      "id": "drr/cond-must-be-bool",
+      "path": "drr/cases/cond-must-be-bool",
+      "sha256": "b4ee19d9964c550fc9ff03caae887d4596381d75ab6c2f184c33ca6b18be023d",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_COND_MUST_BE_BOOL",
+      "tags": [
+        "type",
+        "condition"
+      ]
+    },
+    {
+      "id": "drr/float-literal-not-finite",
+      "path": "drr/cases/float-literal-not-finite",
+      "sha256": "cf1c40b2ae0f5856e36be9b1ef9ce839ba33b89c4eb0296beaaf726257592f26",
+      "kind": "compile_only",
+      "target_diag_code": "PRS_FLOAT_LITERAL_NOT_FINITE",
+      "tags": [
+        "float",
+        "literal"
+      ]
+    },
+    {
+      "id": "drr/bit-op-requires-integer",
+      "path": "drr/cases/bit-op-requires-integer",
+      "sha256": "790d605e64fb215ece3d9a94d10ac9dc3257748d0289246b68e75b4add750049",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_BIT_OP_REQUIRES_INTEGER",
+      "tags": [
+        "bit",
+        "integer"
+      ]
+    },
+    {
+      "id": "drr/integer-literal-overflow",
+      "path": "drr/cases/integer-literal-overflow",
+      "sha256": "ac71c2b9cc59119ec37a34b1b3031ac232cc542608ead69305873e5d88a0c1f3",
+      "kind": "compile_only",
+      "target_diag_code": "PRS_INTEGER_TOO_LARGE",
+      "tags": [
+        "integer",
+        "overflow"
+      ]
+    },
+    {
+      "id": "drr/duplicate-param",
+      "path": "drr/cases/duplicate-param",
+      "sha256": "f97f3ed727a0e6864404331b275fffaf8f30e61ad38ab514324d5b299a7414e5",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_DUPLICATE_PARAM",
+      "tags": [
+        "param",
+        "decl"
+      ]
+    },
+    {
+      "id": "drr/enum-variant-redeclared",
+      "path": "drr/cases/enum-variant-redeclared",
+      "sha256": "aa3d4ed7acab59a5fae5f936e3b929cab969d0975d0fc2cf9fd3bfb708cfe05f",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_ENUM_VARIANT_REDECLARED",
+      "tags": [
+        "enum",
+        "decl"
+      ]
+    },
+    {
+      "id": "drr/match-arm-type-mismatch",
+      "path": "drr/cases/match-arm-type-mismatch",
+      "sha256": "fced09e9d161f5e146566e98587c3e8f572e6a0ffbf6b5393a4c1ad26f0bb530",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_MATCH_ARM_TYPE_MISMATCH",
+      "tags": [
+        "match",
+        "type"
+      ]
+    },
+    {
+      "id": "drr/assign-type-mismatch",
+      "path": "drr/cases/assign-type-mismatch",
+      "sha256": "6fc62a2d2822138e2791d4e15f112d8e9482a46ba2e7b735f94770710298e00f",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_ASSIGN_TYPE_MISMATCH",
+      "tags": [
+        "assign",
+        "type"
+      ]
+    },
+    {
+      "id": "drr/contract-not-bool",
+      "path": "drr/cases/contract-not-bool",
+      "sha256": "f4af69af9411ee2aa27aebd7472fe4a0a873f70c5789d3dc49a1fc7057662232",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_CONTRACT_NOT_BOOL",
+      "tags": [
+        "contract",
+        "type"
+      ]
+    },
+    {
+      "id": "drr/result-outside-ensures",
+      "path": "drr/cases/result-outside-ensures",
+      "sha256": "3a33977e8a5f56d9b9276e2ad6c0bada90294318cda00511a1d202f971984b74",
+      "kind": "compile_only",
+      "target_diag_code": "TYP_RESULT_OUTSIDE_ENSURES",
+      "tags": [
+        "contract",
+        "result"
+      ]
+    },
+    {
+      "id": "drr/behavioral-off-by-one",
+      "path": "drr/cases/behavioral-off-by-one",
+      "sha256": "03923afb46bcce1f08b8301e63d69f08eb95a9a5507cc1484872376d8d4ca4a5",
+      "kind": "behavioral",
+      "target_diag_code": "BEHAVIORAL_MISMATCH",
+      "tags": [
+        "behavior",
+        "return"
+      ]
+    },
+    {
+      "id": "drr/behavioral-stdout-order",
+      "path": "drr/cases/behavioral-stdout-order",
+      "sha256": "c7c25e68d63e5325a16c7a519420dc2951b8636e4230f426ebead99c565e95c4",
+      "kind": "behavioral",
+      "target_diag_code": "BEHAVIORAL_MISMATCH",
+      "tags": [
+        "behavior",
+        "stdout"
+      ]
+    },
+    {
+      "id": "hrs/preserve-pure-add",
+      "path": "hrs/cases/preserve-pure-add",
+      "sha256": "c78078b348d0831441451507d0113de11ca18a1e606f13c32eaaf04f61ec9d3b",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/allow-io-effect",
+      "path": "hrs/cases/allow-io-effect",
+      "sha256": "3b8ebaa2689b31ad2db3f66623bb7b9a679d05906da35442dc5aa715a97ce10b",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-return-type",
+      "path": "hrs/cases/preserve-return-type",
+      "sha256": "0fc38de27a21397dc8d6cf7d583f7921d4042c17ab48c637ded4a0b0e45762a1",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-params",
+      "path": "hrs/cases/preserve-params",
+      "sha256": "f16f36b0881f662c6524ba90cb901c143d3aee91474474b13428f85bac3712b1",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-type-params",
+      "path": "hrs/cases/preserve-type-params",
+      "sha256": "234f028810a1d7d88685656ce46f4a4763b245c778187f2c8a7ddc31557d964d",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-trait-constraints",
+      "path": "hrs/cases/preserve-trait-constraints",
+      "sha256": "28e9923a93dcc47deea4eeb4433110205705753b55419cf96aa1feefc53e54f1",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-requires",
+      "path": "hrs/cases/preserve-requires",
+      "sha256": "bd1f221957bea0c1f24c1dda76418750967be2c6604b64ce062dcc4a11ef38d4",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-ensures",
+      "path": "hrs/cases/preserve-ensures",
+      "sha256": "eed403c59d7e02494a96511a985f0b365fdf111ea99755c762b96e0937ef11da",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-other-decls",
+      "path": "hrs/cases/preserve-other-decls",
+      "sha256": "f834f9bfa3d62e1987fa6d71a79699a4a67190c2de4d8d11ed6bc0cdbf934d57",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    },
+    {
+      "id": "hrs/preserve-stdout-oracle",
+      "path": "hrs/cases/preserve-stdout-oracle",
+      "sha256": "eb2ffd615e4a5b7c87f7e37b8906f4f9877f6ff1c5955095a6129f8fd6bc8b82",
+      "kind": "hrs",
+      "target_diag_code": "HRS_INVARIANT",
+      "tags": [
+        "hrs",
+        "invariant"
+      ]
+    }
+  ]
+}

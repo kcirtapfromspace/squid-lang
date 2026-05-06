@@ -1,0 +1,11 @@
+{
+  "id": "drr/effect-missing-fs",
+  "kind": "compile_only",
+  "target_diag_code": "EFF_MISSING_EFFECT",
+  "bug_class": "effect",
+  "comparability_tags": [
+    "effect",
+    "fs"
+  ],
+  "language_intent": "filesystem effect declared mismatch"
+}

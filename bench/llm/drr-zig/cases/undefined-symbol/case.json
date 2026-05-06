@@ -1,0 +1,8 @@
+{
+  "id": "drr/undefined-symbol",
+  "language": "zig",
+  "language_intent": "undefined local identifier",
+  "bug_class": "name",
+  "comparable": true,
+  "notes": ""
+}

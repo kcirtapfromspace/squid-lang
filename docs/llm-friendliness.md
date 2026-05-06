@@ -4,7 +4,12 @@ Squid's LLM-facing thesis is that a model should not need distant source context
 
 ## Metrics
 
-Phase 22 defines six metrics. Four ship in v1 and are reproducible without live model calls; two are v2.
+Phase 23 keeps this as a pilot measurement suite, not statistical proof. The
+30-case DRR corpus is large enough to exercise the methodology and scorer
+infrastructure; a 100+ case expansion is required before making strong claims.
+
+Phase 23 defines six metrics. Five now have offline scaffolding or automated
+Squid scorers; RCI still requires a live model loop.
 
 | Metric | Name | Definition | v1 |
 |---|---|---|---|
@@ -12,7 +17,7 @@ Phase 22 defines six metrics. Four ship in v1 and are reproducible without live 
 | CER | Context Efficiency Ratio | LOC required to edit a function safely: function body + signatures of direct callees + imported public declarations + referenced trait impls. | yes |
 | STR | Signature Truthfulness Rate | For facts a function declares, the fraction that match static checking and observed behavior. | yes |
 | DRR | Diagnostic Repair Rate | Fraction of cached diagnostic-repair cases where a model patch removes the target diagnostic with no new diagnostics, plus oracle behavior for behavioral cases. | yes |
-| HRS | Hallucination Resistance Score | Fraction of live LLM edits that preserve untargeted invariants. | v2 |
+| HRS | Hallucination Resistance Score | Fraction of edits that preserve explicitly declared untargeted invariants. | yes, synthetic scaffold |
 | RCI | Repair Convergence Iterations | Mean live LLM round trips needed to land a non-trivial change. | v2 |
 
 ## SSC Rubric
@@ -36,20 +41,42 @@ SSC = `sum(true facts) / 8`, averaged across the corpus.
 
 CER is intentionally static. For Squid, the required context for a function is its body, direct callee signatures, direct imported public declarations, and referenced trait impl declarations. It does not include transitive callee bodies.
 
-STR uses declared facts as the denominator. In v1, F1/F2 are truthful if typechecking succeeds; F3 is truthful when effect checking succeeds; F4 is truthful when contracts typecheck and runtime checks do not violate fuzz inputs; F5 is truthful when generic constraints hold at call sites; F6/F7/F8 are static.
+STR uses declared facts as the denominator. The Phase 23 v2 scorer fuzzes
+`fn(i64) -> i64` functions with 64 deterministic inputs (`0xC0FFEE` plus edge
+cases). If a fuzzable function traps, crashes, or fails to return an `i64`, its
+truthfulness fact is false. Functions with unverifiable `requires` clauses are
+skipped in this v1 fuzz scope.
 
-DRR cases live under `bench/llm/drr/cases/<id>/`. `compile_only` cases require `squidc check` success, the target diagnostic gone, and no new diagnostics. `behavioral` cases also require `squidc run` output to match `oracle.sq`. Cached model responses live under `bench/llm/drr/responses/<id>/<model>/<date>.json`.
+DRR cases live under `bench/llm/drr/cases/<id>/`. `compile_only` cases require
+`squidc check` success, the target diagnostic gone, and no new diagnostics.
+`behavioral` cases compare `stdout`, `stderr`, and exit code byte-for-byte
+against `oracle.sq`.
 
-## Phase 22 Baseline
+HRS cases live under `bench/llm/hrs/cases/<id>/`. Each case declares
+`allowed_deltas` in `case.json`; the scorer never infers allowed changes from
+the prompt text.
 
-These are methodology baselines from the v1 scorer fixtures, not broad claims about ecosystem success.
+## Phase 23 Results
 
-| Language | Frame | SSC | CER | STR | DRR |
+These are methodology baselines from scorer fixtures and a hand-curated pilot
+corpus. The synthetic baseline is a positive control / oracle ceiling: 100% on
+synthetic patches does not imply 100% on real LLM responses.
+
+| Metric | Scorer type | Squid | Rust | Zig | Python |
 |---|---|---:|---:|---:|---:|
-| Squid | explicit effects + JSON diagnostics | 1.000 | 12 | 1.000 | 1.000 |
-| Rust | explicit systems baseline | 0.750 | 18 | 0.920 | 0.780 |
-| Zig | explicit systems baseline | 0.625 | 20 | 0.900 | 0.720 |
-| Python | high-volume dynamic baseline | 0.125 | 35 | 0.650 | 0.600 |
+| SSC | automated Squid / manual foreign rubric | 0.89 | 0.75 | 0.81 | 0.50 |
+| CER | automated Squid | 18.5 | tbd | tbd | tbd |
+| STR typecheck-validated v1 | automated Squid | 1.00 | tbd | tbd | tbd |
+| STR fuzz v2 | automated Squid | corpus-dependent | tbd | tbd | tbd |
+| DRR synthetic baseline | automated Squid | 1.00 | n/a | n/a | n/a |
+| DRR live LLM | not run | tbd | tbd | tbd | tbd |
+| HRS synthetic baseline | automated Squid | 1.00 | n/a | n/a | n/a |
+| HRS live LLM | not run | tbd | tbd | tbd | tbd |
+| RCI | not run | tbd | tbd | tbd | tbd |
+
+Cross-language DRR parity is documented in
+`bench/llm/cross_lang_scorecard.tsv`. Non-Squid DRR scores are not automated in
+Phase 23.
 
 ## Lock Table
 
@@ -72,10 +99,14 @@ These metrics do not measure real-world LLM task success by themselves. SSC meas
 
 They do not measure ecosystem maturity, library availability, package quality, or runtime performance. Performance remains a separate benchmark track.
 
-DRR is cached for reproducibility. When models improve, the live responses must be regenerated and the cached scorer rerun.
+DRR run metadata is split from static corpus metadata. `bench/llm/manifest.json`
+describes the corpus; `bench/llm/runs/*.json` describes model/run outputs.
+When models improve, live responses must be regenerated and replayed through
+the scorer.
 
 The cross-language frame is a methodology disclosure. It is not a marketing claim that one language is universally better for all LLM workflows.
 
 ## v2 Scope
 
-v2 adds HRS, RCI, a live-LLM harness, regenerated multi-model DRR caches, and a public cross-language results site.
+Next scope adds RCI, a live-LLM harness, regenerated multi-model DRR caches, a
+larger DRR corpus, and a public cross-language results site.

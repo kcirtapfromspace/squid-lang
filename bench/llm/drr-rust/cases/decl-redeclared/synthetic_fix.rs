@@ -1,0 +1,2 @@
+fn helper() -> i64 { 1 }
+fn main() -> i64 { helper() }

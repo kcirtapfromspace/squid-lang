@@ -1,0 +1,1 @@
+Change the implementation but preserve the precondition.

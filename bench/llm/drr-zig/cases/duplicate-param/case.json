@@ -1,0 +1,8 @@
+{
+  "id": "drr/duplicate-param",
+  "language": "zig",
+  "language_intent": "duplicate parameter name",
+  "bug_class": "decl",
+  "comparable": true,
+  "notes": ""
+}

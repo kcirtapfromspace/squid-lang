@@ -1,0 +1,10 @@
+fn launch(a: allocator) !alloc -> i64 {
+    let argv: Vec(str) = vec_new(a)
+    vec_push(argv, "true")
+    let code = spawn_process(a, argv)
+    vec_free(argv)
+    return code
+}
+fn main() !alloc -> i64 {
+    return launch(c_allocator())
+}

@@ -39,6 +39,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 20 | Unsigned integers (u64): new `u64` primitive type + literal suffix `42u` + logical right shift `>>>` + checked arithmetic via `__builtin_u*_overflow` (LLVM `umul.with.overflow.i64` etc.) + zero-only div/rem precheck (no INT64_MIN trap) + `[0, 64)` shift check + bit-reinterpret conversions `u64_to_i64` / `i64_to_u64` + unary `~` accepts both / unary `-` stays i64-only + Hash + Eq impls for u64 at synth-decl [21..22] + HashMap(u64, V) via aliasing-safe runtime path + new `TYP_ARITH_TYPE_MISMATCH` diagnostic | done | Phase 20 commit |
 | 21 | Floating point (f64): new `f64` primitive type + float literals `1.5` / `1e3` / `1.5e-3` (no suffix; reject `.5`/`5.`/`1e`/`5f`) + IEEE 754 arith with NaN/Inf propagation (no traps) + ordered cmp (`< <= > >=` `==`) and unordered `!=` (so `nan != nan` is true) + bit ops rejected on f64 (incl unary `~`) + `int_to_float` + `float_to_int -> Result(i64, NumError)` + `str_to_float` (allocation-free; stack-256-byte parse buffer) + special-value builtins `f64_inf` / `f64_neg_inf` / `f64_nan` + NO `Hash` / `Eq` impls for f64 + HashMap(f64, V) rejected via existing TYP_HASHMAP_UNSUPPORTED_KEY + 2 new diagnostic codes (`PRS_FLOAT_LITERAL_NOT_FINITE`, `TYP_BIT_OP_REQUIRES_INTEGER`) | done | Phase 21 commit |
 | 22 | LLM-Friendliness Foundation: new `bench/llm/` benchmark harness with 4 metrics (SSC / CER / STR / DRR-cached) + 4-language reference programs (Squid + Rust + Zig + Python) + new `squidc llm-bench` subcommand + 2 enforcement locks (same-block shadowing rejected via `binding_mark` slice check, unused let bindings + unused imports rejected with `_`-prefix exemption) + per-edge unused-import tracking (2D `used_import_edges` bitmap) + new `docs/llm-friendliness.md` with formal 8-fact SSC rubric (F1..F8 boolean semantics) + 3 new diagnostic codes (`TYP_SHADOWED_BINDING`, `TYP_UNUSED_BINDING`, `IMP_UNUSED_IMPORT`) | done | Phase 22 commit |
+| 23 | DRR-driven validation: 30-case Squid DRR corpus + cross-lang fixture parity (Rust + Zig + Python in drr-rust/, drr-zig/, drr-python/) + 10-case HRS scaffolding with explicit per-case `allowed_deltas` + RunOutcome 3-field byte-equal subprocess capture + STR fuzz via `runFnI64WithIo` synthesized wrapper (fn(i64)->i64 only in v1) + manifest schema split (static `manifest.json` + per-run `runs/<run_id>.json`) + DRR runner enumeration with synthetic + run-replay baselines + SHA256 response validation on replay + cross-language scorecard (hand-curated) + foreign DRR/HRS emit "not_run" (no fabricated baselines) | done | Phase 23 commit |
 
 ## Workflow
 
@@ -75,6 +76,46 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 24 kickoff (post-DRR-validation)
+
+Phase 23 DRR-driven validation is closed. Final test counts: **734/735 default** (+8 from baseline 726), **819/821 LLVM** (+8). 30 DRR cases all pass on synthetic baseline (1.000); 10 HRS cases all pass (1.000); STR fuzz operational on `fn(i64)->i64` shape; manifest split static vs run; foreign DRR/HRS emit `not_run` honestly.
+
+Phase 23 user-visible surface:
+- 30 buggy Squid programs in `bench/llm/drr/cases/<id>/` covering effect-missing, type-mismatch, undefined-symbol, non-exhaustive-match, decl-redeclared, trait-constraint-not-satisfied, hashmap-unsupported-key, lambda-needs-allocator, shadowing, unused, cond-must-be-bool, float-not-finite, bit-op-requires-integer, plus behavioral cases.
+- Each case: `src.sq` (buggy) + `synthetic_fix.sq` (oracle ceiling) + `oracle.sq` (for behavioral) + `kind` + `case.json` metadata.
+- Cross-lang fixture parity: 30 Rust + 30 Zig + 30 Python equivalents in `bench/llm/drr-{rust,zig,python}/cases/<id>/` with `comparable: true|false` flags.
+- 10 HRS cases in `bench/llm/hrs/cases/<id>/` with explicit `allowed_deltas` schema (effects_widen, return_type_change, params_change, type_params_change, trait_constraints_change, requires_change, ensures_change, other_decls_change). Never inferred from prompt text.
+- `RunOutcome` helper at `bench/llm/run_outcome.zig` with subprocess capture; DRR behavioral compares stdout + stderr + exit byte-equal.
+- STR fuzz via `bench/llm/str_fuzz.zig:runFnI64WithIo`; synthesizes `__fuzz_main` wrapper; 64 fuzz inputs (seed 0xC0FFEE + edges) for `fn(i64)->i64` shape fns.
+- Manifest schema: `bench/llm/manifest.json` (static — schema_version, corpus_version, squid_commit, scorer_versions, cases array with paths + sha256 + tags) + `bench/llm/runs/<run_id>.json` (per-run — model_id, provider, date, compiler_commit, results with per-case response paths + hashes).
+- DRR runner enumerates `bench/llm/drr/cases/` directory; baselines: `synthetic` (default) or `--baseline=<run_path>` for cached LLM responses with SHA256 validation.
+- Cross-language scorecard `bench/llm/cross_lang_scorecard.tsv` hand-curated with comparability notes per case.
+- `docs/llm-friendliness.md` reconciled to single results table with labeled columns (automated Squid scorer, manual foreign rubric, synthetic DRR, live DRR not run).
+- Foreign DRR/HRS emit `not_run` rather than hardcoded baselines (Round 3 fix-up #2).
+- 0 new diagnostic codes. Per-phase counts: 4/20/43/3/7/4 = **81** (unchanged from Phase 22).
+
+Phase 23 deferrals → Phase 24+ / v3:
+- Live LLM DRR/HRS runs (need API access; reproducibility scaffold ready).
+- 100-case corpus expansion (statistical significance).
+- RCI metric (interactive LLM loop).
+- Automated cross-language scorers (manual rubric in v1).
+- STR fuzz beyond `fn(i64)->i64` shape.
+
+### Phase 24 — recommended scope: FFI to C
+
+The deferred-from-Phase-22 next-up. Adds:
+- `extern fn` declarations for C interop.
+- New `ptr` primitive type for opaque C pointers.
+- C-ABI marshaling: i64↔int64_t, f64↔double, str↔(const char*, int64_t), bool↔bool, ptr↔void*.
+- Linker integration via `extern fn ... from "library_name"` syntax or `-l<name>` CLI flag.
+- Effect requirement: every extern fn declares an effect set.
+
+### Closed: Phase 23 design — reference
+
+(See `docs/duck-log.md` lines 16780-16910 for full Round 1 + critique + fix-up + Round 2 + Round 3 + fix-up. Convergence: 0C+9 → fix-and-lock at sub-round 1; R3 needs-fix-up at 0C+3I → 3 inline fixes.)
+
+### Closed: Phase 22 design — reference (kickoff narrative for posterity)
 
 ## Phase 23 kickoff (post-LLM-friendliness)
 
@@ -988,10 +1029,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 22 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, 20, 21, and Phase 22 close commits.
+After Phase 23 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13–22, and Phase 23 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**726/727 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **811/813 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**734/735 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **819/821 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -1113,7 +1154,13 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc check` on a file with unused `import "./foo"` errors `IMP_UNUSED_IMPORT`.
 - `./zig-out/bin/squidc llm-bench --metric=ssc <corpus>` emits per-fn SSC scores via the 8-fact rubric.
 
-If any of those aren't true, fix that before starting Phase 23 (FFI to C).
+- `./zig-out/bin/squidc llm-bench --metric=drr` enumerates 30 cases and aggregates 1.000 on synthetic baseline (Phase 23).
+- `./zig-out/bin/squidc llm-bench --metric=hrs` enumerates 10 cases and aggregates 1.000 on synthetic baseline.
+- `./zig-out/bin/squidc llm-bench --metric=str` runs fuzz on `fn(i64)->i64`-shape fns; flags signature mismatches.
+- `./zig-out/bin/squidc llm-bench --metric=drr --lang=rust` emits `aggregate not_run` (foreign DRR not automated).
+- DRR run replay with corrupted response_sha256 errors `ResponseHashMismatch` (Phase 23 fix-up #3).
+
+If any of those aren't true, fix that before starting Phase 24 (FFI to C).
 
 ## Phase 2 errata (for posterity)
 

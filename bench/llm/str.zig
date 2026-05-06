@@ -1,8 +1,10 @@
 const std = @import("std");
 const squid = @import("squid");
 const ssc = @import("ssc.zig");
+const str_fuzz = @import("str_fuzz.zig");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 pub const FnTruthScore = struct {
     name: []const u8,
@@ -17,6 +19,10 @@ pub const CorpusScore = struct {
 };
 
 pub fn scoreSource(alloc: Allocator, source: []const u8) !CorpusScore {
+    return scoreSourceWithIo(alloc, .failing, source);
+}
+
+pub fn scoreSourceWithIo(alloc: Allocator, io: Io, source: []const u8) !CorpusScore {
     var lex_result = try squid.tokenize(alloc, source);
     defer lex_result.deinit(alloc);
     if (lex_result.errors.len != 0) return error.InvalidCorpus;
@@ -38,7 +44,10 @@ pub fn scoreSource(alloc: Allocator, source: []const u8) !CorpusScore {
         };
         if (fn_decl.synthetic) continue;
         const declared = ssc.factMask(fn_decl);
-        const truthful = if (typechecked) declared else staticTruthMask(fn_decl, declared);
+        const truthful = if (typechecked)
+            try dynamicTruthMask(alloc, io, &parse_result.module, fn_decl, declared)
+        else
+            staticTruthMask(fn_decl, declared);
         const declared_count = @popCount(declared);
         const score = if (declared_count == 0)
             1.0
@@ -71,12 +80,62 @@ fn staticTruthMask(fn_decl: squid.FnDecl, declared: u8) u8 {
     return declared & (f1 | f2 | f4 | f5);
 }
 
-// Note (Codex Round 3 Important #1): the v1 STR scorer credits typechecked fns
-// as "truthful = declared" without exercising fuzz inputs. The FuzzStream
-// scaffold below is preserved for v2 — full STR requires running fns at fuzz
-// inputs through the interpreter, observing return shapes, and verifying no
-// undeclared traps fire. This is a known v1 limitation; documented in
-// docs/llm-friendliness.md "What these metrics do not measure".
+fn dynamicTruthMask(
+    alloc: Allocator,
+    io: Io,
+    module: *const squid.Module,
+    fn_decl: squid.FnDecl,
+    declared: u8,
+) !u8 {
+    if (!isFuzzableI64Fn(fn_decl)) return declared;
+    if (!(try fuzzFnI64(alloc, io, module, fn_decl.name))) return 0;
+    return declared;
+}
+
+fn isFuzzableI64Fn(fn_decl: squid.FnDecl) bool {
+    if (std.mem.eql(u8, fn_decl.name, "main")) return false;
+    if (fn_decl.type_params.len != 0) return false;
+    if (fn_decl.params.len != 1) return false;
+    if (hasRequires(fn_decl)) return false;
+    return typeExprIsI64(fn_decl.params[0].type_ann) and typeExprIsI64(fn_decl.return_type);
+}
+
+fn hasRequires(fn_decl: squid.FnDecl) bool {
+    for (fn_decl.contracts) |contract| {
+        if (contract.kind == .requires_) return true;
+    }
+    return false;
+}
+
+fn typeExprIsI64(type_expr: squid.TypeExpr) bool {
+    return switch (type_expr) {
+        .ident => |ident| std.mem.eql(u8, ident.name, "i64") and ident.args.len == 0,
+        .fn_ => false,
+    };
+}
+
+fn fuzzFnI64(alloc: Allocator, io: Io, module: *const squid.Module, fn_name: []const u8) !bool {
+    const edges = [_]i64{
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        42,
+        -42,
+        std.math.maxInt(i64),
+        std.math.minInt(i64),
+    };
+    for (edges) |input| {
+        _ = str_fuzz.runFnI64WithIo(alloc, io, module, fn_name, input) catch return false;
+    }
+
+    var fuzz = fuzzInputs(0xC0FFEE, 64 - edges.len);
+    while (fuzz.next()) |input| {
+        _ = str_fuzz.runFnI64WithIo(alloc, io, module, fn_name, input) catch return false;
+    }
+    return true;
+}
 
 pub fn fuzzInputs(seed: u64, count: usize) FuzzStream {
     return .{ .state = seed, .remaining = count };
@@ -94,7 +153,7 @@ pub const FuzzStream = struct {
     }
 };
 
-test "str marks typechecked signatures truthful and exposes deterministic fuzz inputs" {
+test "str fuzzes fn(i64) -> i64 signatures and exposes deterministic fuzz inputs" {
     const source =
         \\fn id(n: i64) -> i64 {
         \\    return n
@@ -113,4 +172,21 @@ test "str marks typechecked signatures truthful and exposes deterministic fuzz i
     const second = fuzz.next() orelse return error.MissingFuzzInput;
     try std.testing.expect(first != second);
     try std.testing.expect(fuzz.next() == null);
+}
+
+test "str fuzz marks overflowing unchecked i64 function untruthful" {
+    const source =
+        \\fn inc(n: i64) -> i64 {
+        \\    return n + 1
+        \\}
+        \\
+        \\fn main() -> i64 {
+        \\    return inc(41)
+        \\}
+    ;
+    const score = try scoreSource(std.testing.allocator, source);
+    defer std.testing.allocator.free(score.functions);
+    try std.testing.expectEqual(@as(usize, 2), score.functions.len);
+    try std.testing.expectEqual(@as(f64, 0.0), score.functions[0].score);
+    try std.testing.expectEqual(@as(f64, 0.5), score.average);
 }

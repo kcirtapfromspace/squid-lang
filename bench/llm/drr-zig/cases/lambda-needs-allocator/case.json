@@ -1,0 +1,8 @@
+{
+  "id": "drr/lambda-needs-allocator",
+  "language": "zig",
+  "language_intent": "capturing lambda needs allocator",
+  "bug_class": "closure",
+  "comparable": false,
+  "notes": "Squid exposes closure allocation in signatures"
+}

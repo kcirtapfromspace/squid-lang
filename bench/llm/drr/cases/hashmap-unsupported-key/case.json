@@ -1,0 +1,11 @@
+{
+  "id": "drr/hashmap-unsupported-key",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_HASHMAP_UNSUPPORTED_KEY",
+  "bug_class": "collection",
+  "comparability_tags": [
+    "hashmap",
+    "key"
+  ],
+  "language_intent": "HashMap key type unsupported"
+}

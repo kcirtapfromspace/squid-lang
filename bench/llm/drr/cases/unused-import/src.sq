@@ -1,0 +1,4 @@
+import "./lib.sq"
+fn main() -> i64 {
+    return 0
+}

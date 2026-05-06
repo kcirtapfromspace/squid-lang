@@ -1,0 +1,11 @@
+{
+  "id": "drr/enum-variant-redeclared",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_ENUM_VARIANT_REDECLARED",
+  "bug_class": "decl",
+  "comparability_tags": [
+    "enum",
+    "decl"
+  ],
+  "language_intent": "enum variant redeclared"
+}

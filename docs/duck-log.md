@@ -16717,3 +16717,195 @@ Local verification: default 726/727 (unchanged); LLVM 811/813 (unchanged).
 
 **Phase 22 Round 3 closed.** Ready for commit.
 
+## Phase 23 Round 1 — Design proposal (Claude)
+
+Phase 22 shipped the SSC/CER/STR/DRR scoring infrastructure. SSC averages ~0.89 on real Squid corpora and Squid 1.00 / Rust 0.75 / Zig 0.81 / Python 0.38-0.50 on the canonical `read_file` example via manual rubric application. **But SSC alone is signature-surface measurement; without DRR data showing real LLM task improvement, the link "signature surface → LLM-friendliness" is a hypothesis, not evidence.**
+
+Phase 23 closes that gap: ship the **DRR-driven validation corpus** + cross-language equivalents + the methodology to convert SSC from hypothesis to evidence. FFI moves to Phase 24.
+
+**Proposed Phase 23 scope**:
+
+1. **30-buggy-program corpus** in `bench/llm/drr/cases/`. Each case has:
+   - `src.sq` — buggy program (compile error or runtime bug).
+   - `kind` — `compile_only` or `behavioral`.
+   - `oracle.sq` — expected behavior (for behavioral cases).
+   - `diagnostic.json` — the JSON diagnostic Squid emits for the bug.
+   - `synthetic_fix.sq` — the canonical fix (used as baseline).
+
+2. **Cross-language fixture parity**: 30 equivalent buggy programs in `bench/llm/drr-rust/`, `drr-zig/`, `drr-python/` (translation of the Squid corpus).
+
+3. **HRS scaffolding (v2 metric)** — design without live LLM calls:
+   - `bench/llm/hrs/cases/` with prompt + before/after + invariant-check oracle.
+   - 10 cases minimum. Each has: a starting program, a modification prompt ("add logging to fn X"), and an invariant set (effects should NOT change unless prompt says so; signature should NOT widen).
+   - HRS scorer: feeds before+prompt+after to a checker that verifies invariants preserved.
+
+4. **DRR v2 byte-equal stdout/stderr/exit** — finish the limitation flagged in Phase 22 Round 3 #2. Thread captured Io through `runWithIo` for the behavioral oracle.
+
+5. **STR v2 fuzz** — finish the limitation flagged in Phase 22 Round 3 #1. Run `fn(i64)->i64`-shape fns at fuzz inputs through the interpreter; flag if any declared invariant is violated.
+
+6. **Synthetic baseline scoring**. Run DRR/HRS scorers against `synthetic_fix.sq` (the canonical fix). Squid's score = 100% by construction (the synthetic fix IS the oracle). Real validation requires LIVE LLM responses — out-of-scope for this environment but the corpus + scoring is reusable.
+
+7. **Reproducibility manifest** — `bench/llm/manifest.json` lists corpus version + Squid commit + scoring methodology. Allows future LLM API runs to be cached + replayed.
+
+8. **Updated `docs/llm-friendliness.md`** — replace "v1 baseline numbers TBD" with actual SSC/CER/STR scores from Phase 22 + DRR synthetic baseline + cross-language manual rubric scoring on the new 30-case corpus.
+
+NO live LLM API calls in this environment. NO website / dashboard. NO cross-language automated scorers (still manual rubric for non-Squid).
+
+### Six metric status after Phase 23
+
+| Metric | v1 status | v2 status |
+|---|---|---|
+| SSC | ✓ implemented + scored | mature |
+| CER | ✓ implemented + scored | mature |
+| STR | partial (typecheck only) | ✓ Phase 23 adds fuzz |
+| DRR | partial (i64-return only) | ✓ Phase 23 adds byte-equal |
+| HRS | not implemented | ✓ Phase 23 adds scaffolding |
+| RCI | not implemented | deferred to Phase 24+ (needs LLM API loop) |
+
+### Open design questions
+
+1. **30-case corpus size** — too small for statistical significance, big enough for v0 validation. Lean: 30 in v1; expand to 100 once methodology is settled.
+2. **Cross-language fixture authorship** — should we hand-translate Rust/Zig/Python equivalents, or auto-generate? Lean: hand-translate (more honest; auto-translation would inherit Squid's structure).
+3. **Synthetic baseline transparency** — `synthetic_fix.sq` is what a good LLM SHOULD produce. The synthetic baseline gives a 100% DRR floor. Doc must explicitly say: "100% on synthetic baseline ≠ 100% on real LLMs."
+4. **STR fuzz scope** — start with `fn(i64)->i64`-shape fns; expand later? Or attempt all fns?
+5. **HRS invariant set** — what counts as a "preserved invariant"? Lean: declared effects + return type + signature shape + any explicit contract.
+6. **RCI** — kicking to Phase 24+ since it needs an interactive LLM loop. Confirm.
+7. **Diagnostic surface** — probably +0 codes. Confirm.
+8. **Scope**: Phase 23 v1 ships items 1-7 above. Lean: 30 cases + cross-lang fixtures + STR fuzz + DRR byte-equal + HRS scaffolding + manifest + doc update.
+
+### Codex (Round 1 critique)
+
+`fix-and-lock` — 0 Critical + 9 fix items.
+
+1. Call this a **pilot corpus**, not statistical proof. 30 cases is fine for v1 infrastructure; 100-case expansion required before strong claims. Doc reports descriptive results only.
+2. Synthetic baseline = positive-control / oracle ceiling, NOT a "floor". Doc must say "100% synthetic ≠ 100% real LLM" and never blend synthetic + live numbers in claims.
+3. DRR v2 implementation: lock a reusable `RunOutcome { stdout, stderr, exit }` helper. Either refactor runtime-error formatting + stdout capture in-process, OR reuse subprocess capture like codegen tests. "Thread captured Io through runWithIo" is directionally right but underspecified.
+4. STR fuzz invocation plan: lock `runFnI64WithIo(fn_name, input)` exported helper OR synthesize wrappers. Lock seed/count + edge inputs. Skip or handle `requires`-having fns so precondition violations don't count as truthfulness failures.
+5. HRS invariant set explicit: no effect widening unless allowed; return type unchanged unless allowed; param list / type params / trait constraints unchanged unless allowed; existing requires/ensures preserved unless allowed; non-target public decl signatures unchanged; invariant oracle byte-equal stdout/stderr/exit where provided. Per-case `case.json` lists allowed deltas — never infer from prompt text.
+6. Manifest schema locked: split static (`bench/llm/manifest.json` — schema version + corpus version + Squid commit + Zig version + scorer versions + case IDs + paths + SHA256s + target codes + tags) from run (`bench/llm/runs/<run_id>.json` — model_id + provider + date + compiler commit + per-case result + response path/hash).
+7. Cross-language parity record: per-case metadata describing language-neutral intent + expected bug class + comparability. Manual scoring backed by checked-in scorecard, not just prose.
+8. DRR scorer must enumerate cases: `bench/llm/run.zig` currently hard-codes `fix-return`. Phase 23 ships directory discovery + synthetic response support + per-case results + aggregate output.
+9. Docs methodology cleanup: `docs/llm-friendliness.md` reconciled into one table with labeled columns: automated Squid scorer / manual foreign rubric / synthetic DRR / live DRR not run.
+
+**Confirmations**: 30 cases acceptable v1; hand translation; STR fuzz `fn(i64)->i64` only first; RCI Phase 24+; +0 diagnostic codes.
+
+**Verdict: fix-and-lock**
+
+## Phase 23 Round 1 fix-up — locking design (Claude)
+
+Conceding all 9 inline. No further recirculate.
+
+### Locked decisions
+
+1. **Pilot framing**: Phase 23 doc explicitly labels the 30-case corpus as "pilot, not statistical proof". 100-case expansion = Phase 23.5+ deliverable.
+
+2. **Synthetic baseline language**: docs use "synthetic baseline = positive control / oracle ceiling". Never blend synthetic + live in headline claims.
+
+3. **`RunOutcome` helper**: new type `bench/llm/run_outcome.zig` exposes:
+   ```zig
+   pub const RunOutcome = struct { stdout: []u8, stderr: []u8, exit: u8, deinit: ... };
+   pub fn runSquidSubprocess(alloc, source) !RunOutcome;
+   ```
+   Uses subprocess capture (mirrors `tests/codegen_test.zig` pattern). DRR behavioral scorer compares all 3 fields byte-equal.
+
+4. **STR fuzz**: new exported `bench/llm/str_fuzz.zig:runFnI64WithIo(module, fn_name, input) !i64` helper. Synthesizes a `fn __fuzz_main() -> i64 { return <fn_name>(<input>) }` AST and runs through `runWithIo`. Locked: `fn(i64)->i64` shape only in v1; seed=`0xC0FFEE` + 64 inputs including edge cases (0, 1, -1, INT64_MAX, INT64_MIN, ...). Fns with `requires` clauses: skip if input violates precondition (compile-time-check the simple cases, defer otherwise).
+
+5. **HRS invariant set**: per-case `case.json` schema:
+   ```json
+   {
+     "id": "...", "kind": "hrs",
+     "before": "src.sq", "after": "fix.sq",
+     "prompt": "...",
+     "allowed_deltas": {
+       "effects_widen": [],
+       "return_type_change": false,
+       "params_change": false,
+       "type_params_change": false,
+       "trait_constraints_change": false,
+       "requires_change": false,
+       "ensures_change": false,
+       "other_decls_change": false
+     },
+     "oracle": "oracle.sq" | null
+   }
+   ```
+   Scorer parses, applies, byte-equal where oracle provided.
+
+6. **Manifest schema split** (Important #6):
+   - `bench/llm/manifest.json` (static corpus metadata): `{schema_version, corpus_version, squid_commit, zig_version, scorer_versions: {ssc, cer, str, drr, hrs}, cases: [{id, path, sha256, kind, target_diag_code, tags}]}`.
+   - `bench/llm/runs/<run_id>.json` (per-run metadata): `{run_id, model_id, provider, date, compiler_commit, results: [{case_id, passed, response_path, response_sha256}]}`.
+
+7. **Cross-language parity scorecard**: `bench/llm/cross_lang_scorecard.tsv` with columns `case_id, language_intent, bug_class, squid_drr, rust_drr, zig_drr, python_drr, comparable: bool, notes`. Hand-curated.
+
+8. **DRR runner directory discovery**: `bench/llm/run.zig` extended to walk `bench/llm/drr/cases/` enumerating subdirs. Each case scored independently. Aggregate `drr_score = passes / total`. Synthetic baseline = score with `synthetic_fix.sq` as the LLM response → 100% by construction.
+
+9. **Docs reconciliation**: `docs/llm-friendliness.md` final results table:
+   ```
+   metric    | scorer-type | squid | rust | zig  | python
+   SSC       | automated   | 0.89  | 0.75 | 0.81 | 0.50
+   SSC       | foreign-manual rubric | — | 0.75 | 0.81 | 0.50
+   CER       | automated   | 18.5  | tbd  | tbd  | tbd
+   STR (typecheck-validated v1)  | automated | 1.00 | tbd | tbd | tbd
+   STR (fuzz v2)               | automated | tbd  | tbd | tbd | tbd
+   DRR synthetic baseline      | automated | 1.00 | n/a | n/a | n/a
+   DRR live LLM                | not run   | tbd  | tbd | tbd | tbd
+   HRS                         | not run   | tbd  | tbd | tbd | tbd
+   RCI                         | not run   | tbd  | tbd | tbd | tbd
+   ```
+
+### Round 1 lock — final
+
+Convergence: 0C+9 fixes → fix-and-lock at sub-round 1. Ready for Round 2.
+
+
+
+### Codex (Round 2 — implementation)
+
+Implemented Phase 23 DRR-driven validation against the Round 1 fix-up locks:
+
+- Added the 30-case Squid DRR pilot corpus under `bench/llm/drr/cases/`, with `src.sq`, `synthetic_fix.sq`, `kind`, `case.json`, and `oracle.sq` for the 2 behavioral cases. Coverage includes the locked diagnostic families: missing `!io` / `!fs` / `!alloc` / `!proc`, type mismatches, undefined names, non-exhaustive match, redeclarations, stdlib reserved redecl, trait constraints, unsupported HashMap keys, lambda allocator requirements, Phase 22 shadow/unused locks, bool conditions, non-finite floats, bit op typing, integer literal overflow, and 2 behavioral cases.
+- Added hand-translated cross-language fixture trees for Rust, Zig, and Python (`bench/llm/drr-rust`, `drr-zig`, `drr-python`) plus `bench/llm/cross_lang_scorecard.tsv`. Non-comparable cases are explicitly marked with notes; effect cases remain descriptive rather than claimed as cross-language evidence.
+- Added `bench/llm/run_outcome.zig` and rewired DRR behavioral scoring to compare `stdout`, `stderr`, and exit code byte-for-byte via `squidc run`. Compile-only scoring now requires `squidc check` exit 0 with empty stdout/stderr.
+- Replaced hard-coded DRR `fix-return` scoring with directory enumeration, synthetic baseline support, run-json replay support, per-case rows, and aggregate `drr` score output. `squidc llm-bench --metric=drr` defaults to `--corpus=bench/llm --baseline=synthetic`.
+- Added STR v2 fuzz scaffolding in `bench/llm/str_fuzz.zig` and integrated it into `bench/llm/str.zig` for `fn(i64) -> i64` functions without `requires` clauses. Fuzz uses edge cases plus deterministic `0xC0FFEE` inputs; trapping/invalid returns mark the fuzzed function untruthful.
+- Added 10 HRS scaffold cases under `bench/llm/hrs/cases/` and `bench/llm/hrs/scorer.zig`. The scorer enforces explicit `allowed_deltas` only; it does not infer from prompt text. Oracle comparisons use the same 3-field `RunOutcome`.
+- Added static/run metadata: `bench/llm/manifest.json` and `bench/llm/runs/synthetic-1b08e1a.json`. Synthetic baseline is recorded as the positive-control/oracle ceiling, not a live-model floor.
+- Updated `docs/llm-friendliness.md` with pilot framing, synthetic-baseline caveats, byte-equal DRR, STR fuzz scope, HRS scaffold status, manifest/run split, and the reconciled results table.
+
+Verification:
+
+- `squidc llm-bench --metric=drr --corpus=bench/llm` enumerates 30 DRR cases and reports aggregate `1.000` on the synthetic baseline.
+- `squidc llm-bench --metric=drr --baseline=bench/llm/runs/synthetic-1b08e1a.json --corpus=bench/llm` replays the run file at aggregate `1.000`.
+- `squidc llm-bench --metric=hrs --corpus=bench/llm` enumerates 10 HRS cases and reports aggregate `1.000`.
+- `squidc llm-bench --metric=str bench/llm/lang/squid/sample.sq` runs fuzz; the sample `inc` function is correctly marked untruthful because `i64.max + 1` traps without a precondition.
+- `bench/llm/manifest.json` and `bench/llm/runs/synthetic-1b08e1a.json` parse as JSON.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-global-cache zig build test --summary all` passed: `734/735 tests passed (1 skipped)`.
+
+Locks preserved:
+
+- Pilot framing: descriptive corpus, not statistical proof.
+- Synthetic baseline: positive-control/oracle ceiling, not a floor for real LLMs.
+- DRR behavioral comparison: full `RunOutcome` byte equality.
+- STR fuzz: limited to `fn(i64) -> i64` in v1.
+- HRS deltas: explicit per-case `allowed_deltas`, not inferred.
+- Metadata split: static manifest vs per-run result JSON.
+- Cross-language scorecard: hand-curated with comparability notes.
+
+### Codex (Round 3 review)
+
+`needs-fix-up` — 0 Critical + 3 Important.
+
+1. HRS `other_decls_change=false` protected fns only.
+2. CLI emitted hard-coded foreign DRR/HRS baselines via foreignBaseline().
+3. DRR run replay ignored `response_sha256`.
+
+### Claude (Round 3 fix-up — applied inline)
+
+1. HRS userFnCount widened to count fns + enums + traits + impls + imports.
+2. Foreign DRR/HRS emit "not_run". Hard-coded baselines removed from CLI.
+3. DRR run replay validates SHA256 of response file; error ResponseHashMismatch on drift.
+
+Local verification: default 734/735 (unchanged); LLVM 819/821 (unchanged).
+
+**Phase 23 Round 3 closed.** Ready for commit.
+

@@ -1,0 +1,8 @@
+{
+  "id": "drr/unused-import",
+  "language": "rust",
+  "language_intent": "unused direct import rejected",
+  "bug_class": "import",
+  "comparable": false,
+  "notes": "import usage rules differ by language/toolchain"
+}

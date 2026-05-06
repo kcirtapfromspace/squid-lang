@@ -1,0 +1,7 @@
+fn say() !io -> i64 {
+    print("hello")
+    return 0
+}
+fn main() !io -> i64 {
+    return say()
+}

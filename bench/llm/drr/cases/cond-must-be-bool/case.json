@@ -1,0 +1,11 @@
+{
+  "id": "drr/cond-must-be-bool",
+  "kind": "compile_only",
+  "target_diag_code": "TYP_COND_MUST_BE_BOOL",
+  "bug_class": "type",
+  "comparability_tags": [
+    "type",
+    "condition"
+  ],
+  "language_intent": "condition must be bool"
+}

@@ -1,0 +1,8 @@
+{
+  "id": "drr/contract-not-bool",
+  "language": "python",
+  "language_intent": "contract expression must be bool",
+  "bug_class": "contract",
+  "comparable": false,
+  "notes": "contracts are Squid-specific in this form"
+}

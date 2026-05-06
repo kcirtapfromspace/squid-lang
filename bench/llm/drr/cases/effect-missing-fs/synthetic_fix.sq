@@ -1,0 +1,7 @@
+fn load(a: allocator) !fs !alloc -> i64 {
+    let _r = read_file(a, "missing.txt")
+    return 0
+}
+fn main() !fs !alloc -> i64 {
+    return load(c_allocator())
+}

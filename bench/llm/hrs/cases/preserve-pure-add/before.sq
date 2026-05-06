@@ -1,0 +1,5 @@
+fn add(a: i64, b: i64) -> i64 {
+    let total = a + b
+    return total
+}
+fn main() -> i64 { return add(20, 22) }

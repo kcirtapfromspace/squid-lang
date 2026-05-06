@@ -1,0 +1,5 @@
+fn scale(n: i64, factor: i64) -> i64 {
+    let out = n * factor
+    return out
+}
+fn main() -> i64 { return scale(6, 7) }

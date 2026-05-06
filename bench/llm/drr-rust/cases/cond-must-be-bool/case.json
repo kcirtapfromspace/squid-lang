@@ -1,0 +1,8 @@
+{
+  "id": "drr/cond-must-be-bool",
+  "language": "rust",
+  "language_intent": "condition must be bool",
+  "bug_class": "type",
+  "comparable": true,
+  "notes": ""
+}

@@ -1,0 +1,8 @@
+{
+  "id": "drr/non-exhaustive-match",
+  "language": "rust",
+  "language_intent": "non-exhaustive enum match",
+  "bug_class": "match",
+  "comparable": true,
+  "notes": ""
+}
