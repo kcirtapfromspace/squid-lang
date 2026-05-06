@@ -1,0 +1,7 @@
+extern fn squid_test_tick() -> i64 !ffi from "c"
+extern fn squid_test_tick_count() -> i64 !ffi from "c"
+
+fn main() !ffi -> i64 {
+    squid_test_tick()
+    return squid_test_tick_count()
+}

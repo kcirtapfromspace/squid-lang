@@ -40,6 +40,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 21 | Floating point (f64): new `f64` primitive type + float literals `1.5` / `1e3` / `1.5e-3` (no suffix; reject `.5`/`5.`/`1e`/`5f`) + IEEE 754 arith with NaN/Inf propagation (no traps) + ordered cmp (`< <= > >=` `==`) and unordered `!=` (so `nan != nan` is true) + bit ops rejected on f64 (incl unary `~`) + `int_to_float` + `float_to_int -> Result(i64, NumError)` + `str_to_float` (allocation-free; stack-256-byte parse buffer) + special-value builtins `f64_inf` / `f64_neg_inf` / `f64_nan` + NO `Hash` / `Eq` impls for f64 + HashMap(f64, V) rejected via existing TYP_HASHMAP_UNSUPPORTED_KEY + 2 new diagnostic codes (`PRS_FLOAT_LITERAL_NOT_FINITE`, `TYP_BIT_OP_REQUIRES_INTEGER`) | done | Phase 21 commit |
 | 22 | LLM-Friendliness Foundation: new `bench/llm/` benchmark harness with 4 metrics (SSC / CER / STR / DRR-cached) + 4-language reference programs (Squid + Rust + Zig + Python) + new `squidc llm-bench` subcommand + 2 enforcement locks (same-block shadowing rejected via `binding_mark` slice check, unused let bindings + unused imports rejected with `_`-prefix exemption) + per-edge unused-import tracking (2D `used_import_edges` bitmap) + new `docs/llm-friendliness.md` with formal 8-fact SSC rubric (F1..F8 boolean semantics) + 3 new diagnostic codes (`TYP_SHADOWED_BINDING`, `TYP_UNUSED_BINDING`, `IMP_UNUSED_IMPORT`) | done | Phase 22 commit |
 | 23 | DRR-driven validation: 30-case Squid DRR corpus + cross-lang fixture parity (Rust + Zig + Python in drr-rust/, drr-zig/, drr-python/) + 10-case HRS scaffolding with explicit per-case `allowed_deltas` + RunOutcome 3-field byte-equal subprocess capture + STR fuzz via `runFnI64WithIo` synthesized wrapper (fn(i64)->i64 only in v1) + manifest schema split (static `manifest.json` + per-run `runs/<run_id>.json`) + DRR runner enumeration with synthetic + run-replay baselines + SHA256 response validation on replay + cross-language scorecard (hand-curated) + foreign DRR/HRS emit "not_run" (no fabricated baselines) | done | Phase 23 commit |
+| 24 | FFI to C: `extern fn ... from "lib"` declarations + `ptr` primitive + `!ffi` effect + scalar/str C ABI marshaling + pointer builtins + extern sidecar linker args for LLVM/C emit + interpreter FFI trap + docs/fixtures | done | Phase 24 Round 2 implementation |
 
 ## Workflow
 
@@ -102,14 +103,14 @@ Phase 23 deferrals → Phase 24+ / v3:
 - Automated cross-language scorers (manual rubric in v1).
 - STR fuzz beyond `fn(i64)->i64` shape.
 
-### Phase 24 — recommended scope: FFI to C
+### Phase 24 — closed: FFI to C
 
-The deferred-from-Phase-22 next-up. Adds:
+Phase 24 landed the deferred FFI-to-C scope. Adds:
 - `extern fn` declarations for C interop.
 - New `ptr` primitive type for opaque C pointers.
 - C-ABI marshaling: i64↔int64_t, f64↔double, str↔(const char*, int64_t), bool↔bool, ptr↔void*.
-- Linker integration via `extern fn ... from "library_name"` syntax or `-l<name>` CLI flag.
-- Effect requirement: every extern fn declares an effect set.
+- Linker integration via `extern fn ... from "library_name"` and generated `<output>.link.txt` sidecars.
+- Effect requirement: every extern fn declares `!ffi`, and callers propagate it.
 
 ### Closed: Phase 23 design — reference
 

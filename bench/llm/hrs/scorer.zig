@@ -332,6 +332,7 @@ fn userFnCount(module: *const squid.Module) usize {
     for (module.decls) |decl| {
         switch (decl) {
             .fn_ => |fn_decl| count += @intFromBool(!fn_decl.synthetic),
+            .extern_fn => count += 1,
             .enum_ => |enum_decl| count += @intFromBool(!enum_decl.synthetic),
             .trait_ => count += 1,
             .impl => count += 1,

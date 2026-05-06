@@ -35,6 +35,10 @@ fn runtimePath(allocator: std.mem.Allocator) ![]const u8 {
     return std.fs.path.join(allocator, &.{ squidRoot(), "runtime", "squid_runtime.c" });
 }
 
+fn ffiHelpersPath(allocator: std.mem.Allocator) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ squidRoot(), "tests", "ffi_helpers.c" });
+}
+
 fn runtimeIncludePath(allocator: std.mem.Allocator) ![]const u8 {
     return std.fs.path.join(allocator, &.{ squidRoot(), "runtime" });
 }
@@ -68,6 +72,27 @@ fn runArgv(allocator: std.mem.Allocator, argv: []const []const u8) !Outcome {
             else => 255,
         },
     };
+}
+
+fn appendSidecarArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const u8), output_path: []const u8) !void {
+    const sidecar = try std.fmt.allocPrint(allocator, "{s}.link.txt", .{output_path});
+    defer allocator.free(sidecar);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        sidecar,
+        allocator,
+        .limited(64 * 1024),
+    ) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer allocator.free(bytes);
+
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try argv.append(allocator, try allocator.dupe(u8, line));
+    }
 }
 
 fn requireClang(allocator: std.mem.Allocator) ![]const u8 {
@@ -110,12 +135,21 @@ fn emitCCompileRun(allocator: std.mem.Allocator, fixture_subpath: []const u8, tm
     defer allocator.free(clang);
     const runtime = try runtimePath(allocator);
     defer allocator.free(runtime);
+    const ffi_helpers = try ffiHelpersPath(allocator);
+    defer allocator.free(ffi_helpers);
     const runtime_include = try runtimeIncludePath(allocator);
     defer allocator.free(runtime_include);
     const include_arg = try std.fmt.allocPrint(allocator, "-I{s}", .{runtime_include});
     defer allocator.free(include_arg);
 
-    var link_outcome = try runArgv(allocator, &.{ clang, c_path, runtime, include_arg, "-o", bin_path });
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{ clang, c_path, runtime, ffi_helpers, include_arg, "-o", bin_path });
+    const owned_arg_start = argv.items.len;
+    try appendSidecarArgs(allocator, &argv, c_path);
+    defer for (argv.items[owned_arg_start..]) |arg| allocator.free(arg);
+
+    var link_outcome = try runArgv(allocator, argv.items);
     defer link_outcome.deinit(allocator);
     if (link_outcome.exit != 0) {
         std.debug.print("clang failed for {s}: exit={d}\nstderr={s}\n", .{ fixture_subpath, link_outcome.exit, link_outcome.stderr });
@@ -149,6 +183,73 @@ fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void
         return err;
     };
     try testing.expectEqual(interp.exit, native.exit);
+}
+
+fn assertNativeStdout(allocator: std.mem.Allocator, fixture_subpath: []const u8, expected_stdout: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var native = try emitCCompileRun(allocator, fixture_subpath, &tmp);
+    defer native.deinit(allocator);
+
+    try testing.expectEqualStrings(expected_stdout, native.stdout);
+    try testing.expectEqualStrings("", native.stderr);
+    try testing.expectEqual(@as(u8, 0), native.exit);
+}
+
+fn assertCLinkSidecar(allocator: std.mem.Allocator, fixture_subpath: []const u8, expected: []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+
+    var c_path_buf: [1024]u8 = undefined;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.c", .data = "" });
+    const c_len = try tmp.dir.realPathFile(testing.io, "out.c", &c_path_buf);
+    const c_path = c_path_buf[0..c_len];
+
+    var emit_outcome = try runArgv(allocator, &.{ squidcBinary(), "emit-c", fixture_abs, "-o", c_path });
+    defer emit_outcome.deinit(allocator);
+    if (emit_outcome.exit != 0) {
+        std.debug.print("squidc emit-c failed for {s}: exit={d}\nstderr={s}\n", .{ fixture_subpath, emit_outcome.exit, emit_outcome.stderr });
+        return error.EmitCFailed;
+    }
+
+    const sidecar = try std.fmt.allocPrint(allocator, "{s}.link.txt", .{c_path});
+    defer allocator.free(sidecar);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, sidecar, allocator, .limited(64 * 1024));
+    defer allocator.free(bytes);
+    try testing.expectEqualStrings(expected, bytes);
+}
+
+fn assertCOutputContains(allocator: std.mem.Allocator, fixture_subpath: []const u8, needles: []const []const u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+
+    var c_path_buf: [1024]u8 = undefined;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.c", .data = "" });
+    const c_len = try tmp.dir.realPathFile(testing.io, "out.c", &c_path_buf);
+    const c_path = c_path_buf[0..c_len];
+
+    var emit_outcome = try runArgv(allocator, &.{ squidcBinary(), "emit-c", fixture_abs, "-o", c_path });
+    defer emit_outcome.deinit(allocator);
+    if (emit_outcome.exit != 0) {
+        std.debug.print("squidc emit-c failed for {s}: exit={d}\nstderr={s}\n", .{ fixture_subpath, emit_outcome.exit, emit_outcome.stderr });
+        return error.EmitCFailed;
+    }
+
+    const bytes = try tmp.dir.readFileAlloc(testing.io, "out.c", allocator, .limited(1024 * 1024));
+    defer allocator.free(bytes);
+    for (needles) |needle| {
+        if (std.mem.indexOf(u8, bytes, needle) == null) {
+            std.debug.print("C output for {s} missing `{s}`\n", .{ fixture_subpath, needle });
+            return error.MissingCNeedle;
+        }
+    }
 }
 
 test "codegen-c: fib parity" {
@@ -193,6 +294,44 @@ test "codegen-c: f64 operations and conversions parity" {
 
 test "codegen-c: str_to_float parity" {
     try assertParity(testing.allocator, "tests/cases/codegen/f64_str_to_float.sq");
+}
+
+test "codegen-c: extern strlen lowers str split and runs" {
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_strlen.sq", "4\n");
+}
+
+test "codegen-c: extern cos links libm and runs" {
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_cos.sq", "42\n");
+}
+
+test "codegen-c: extern sidecar dedupes and suppresses libc" {
+    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar.sq", "-lm\n");
+}
+
+test "codegen-c: extern sidecar includes unused mixed libraries" {
+    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar_multi.sq", "-lm\n-lssl\n");
+}
+
+test "codegen-c: non-unit extern expression statement is emitted and runs" {
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", "1\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", &.{
+        "(void)squid_test_tick();",
+    });
+}
+
+test "codegen-c: extern bool boundary uses int8_t ABI" {
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", "42\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", &.{
+        "extern int8_t squid_test_is_set(int8_t);",
+        "__squid_ffi_bool",
+    });
+}
+
+test "codegen-c: extern ptr parameter uses void pointer ABI" {
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", "42\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", &.{
+        "extern int64_t squid_test_use_ptr(void*);",
+    });
 }
 
 test "codegen-c: defer shadow binding_mark parity" {

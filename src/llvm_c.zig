@@ -274,6 +274,14 @@ pub fn buildFPToSI(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef
     return c.LLVMBuildFPToSI(builder, value, ty, name);
 }
 
+pub fn buildZExt(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildZExt(builder, value, ty, name);
+}
+
+pub fn buildTrunc(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: [*:0]const u8) LLVMValueRef {
+    return c.LLVMBuildTrunc(builder, value, ty, name);
+}
+
 pub fn buildBr(builder: LLVMBuilderRef, dest: LLVMBasicBlockRef) LLVMValueRef {
     return c.LLVMBuildBr(builder, dest);
 }

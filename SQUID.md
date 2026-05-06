@@ -14,7 +14,7 @@ Squid's single design rule: **reading a function signature must tell you everyth
 
 - **Host language**: Zig (comptime, no GC, clean LLVM-C interop)
 - **Backend**: tree-walking interpreter first, LLVM later
-- **Effects**: declared in signatures: `!alloc`, `!fs`, `!io`, `!net`, `!panic`, `!proc`, `!rand`, `!time`. Compiler enforces.
+- **Effects**: declared in signatures: `!alloc`, `!ffi`, `!fs`, `!io`, `!net`, `!panic`, `!proc`, `!rand`, `!time`. Compiler enforces.
 - **Memory**: explicit allocators passed as args (Zig-style), `defer` for cleanup, no GC
 - **Errors**: result types `T | Err`, no exceptions
 - **Nulls**: don't exist; use `Option(T)`
@@ -31,7 +31,7 @@ Deferred until v0 ships. To revisit before v0.2.
 2. **Effect polymorphism** — can `map` work with any callback effect
 3. **Concurrency** — async/await, structured concurrency, or threads
 4. **Memory safety** — borrow checker, regions, or stay manual
-5. **FFI to C** — what does the boundary look like
+5. **FFI to C** — landed in Phase 24 with explicit `extern fn ... from "lib"` declarations, `ptr`, and `!ffi`
 
 ## Phased roadmap
 

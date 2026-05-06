@@ -11,6 +11,7 @@ const GraphContext = import_driver.GraphContext;
 
 pub const Effect = enum {
     alloc,
+    ffi,
     fs,
     io,
     net,
@@ -65,7 +66,6 @@ pub const TypedContext = struct {
 
 const FnInfo = struct {
     effects: EffectSet,
-    decl: *const ast.FnDecl,
     decl_index: u32,
 };
 
@@ -104,7 +104,30 @@ const Checker = struct {
                     if (!gop.found_existing) {
                         gop.value_ptr.* = .{
                             .effects = effects,
-                            .decl = fn_decl,
+                            .decl_index = @intCast(i),
+                        };
+                    }
+                },
+                .extern_fn => |*extern_decl| {
+                    var decl_signature_errors: std.ArrayList(EffectError) = .empty;
+                    var effects = try self.resolveEffectRefs(i, extern_decl.name_span, extern_decl.effects, &decl_signature_errors);
+                    if (!effects.contains(.ffi)) {
+                        try decl_signature_errors.append(self.alloc, .{
+                            .missing_effect = .{
+                                .effect = .ffi,
+                                .call_span = self.fileSpanForDecl(i, effectListSpan(extern_decl.effects) orelse extern_decl.name_span),
+                                .fn_name_span = self.fileSpanForDecl(i, extern_decl.name_span),
+                            },
+                        });
+                        effects.insert(.ffi);
+                    }
+                    self.resolved_effects[i] = effects;
+                    self.signature_errors[i] = try decl_signature_errors.toOwnedSlice(self.alloc);
+
+                    const gop = try self.fn_table.getOrPut(extern_decl.name);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{
+                            .effects = effects,
                             .decl_index = @intCast(i),
                         };
                     }
@@ -148,7 +171,7 @@ const Checker = struct {
                         try self.walkBlock(effects, method.name_span, self.fileOfDecl(i), method.body);
                     }
                 },
-                .enum_, .trait_, .import => {},
+                .extern_fn, .enum_, .trait_, .import => {},
             }
         }
     }
@@ -419,6 +442,18 @@ const ExprEffectCollector = struct {
                         try self.fn_table.put(fn_decl.name, effects);
                     }
                 },
+                .extern_fn => |*extern_decl| {
+                    if (!declVisibleFrom(self.module, self.graph, @intCast(decl_index), self.visible_from_file)) continue;
+                    var effects: EffectSet = .empty;
+                    for (extern_decl.effects) |effect_ref| {
+                        if (std.meta.stringToEnum(Effect, effect_ref.name)) |effect| {
+                            effects.insert(effect);
+                        }
+                    }
+                    if (!self.fn_table.contains(extern_decl.name)) {
+                        try self.fn_table.put(extern_decl.name, effects);
+                    }
+                },
                 .enum_, .trait_, .impl, .import => {},
             }
         }
@@ -646,6 +681,14 @@ fn effectSetFromRefs(refs: []const ast.EffectRef) EffectSet {
         }
     }
     return effects;
+}
+
+fn effectListSpan(refs: []const ast.EffectRef) ?Span {
+    if (refs.len == 0) return null;
+    return .{
+        .start = refs[0].span.start,
+        .end = refs[refs.len - 1].span.end,
+    };
 }
 
 fn exprSpan(expr: *const ast.Expr) Span {

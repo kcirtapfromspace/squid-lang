@@ -21,6 +21,7 @@ pub const tokenize = lexer_mod.tokenize;
 pub const Module = ast_mod.Module;
 pub const Decl = ast_mod.Decl;
 pub const FnDecl = ast_mod.FnDecl;
+pub const ExternFnDecl = ast_mod.ExternFnDecl;
 pub const EnumDecl = ast_mod.EnumDecl;
 pub const TraitDecl = ast_mod.TraitDecl;
 pub const TraitMethodSig = ast_mod.TraitMethodSig;

@@ -580,6 +580,43 @@ test "hover on Vec type name returns opaque builtin type" {
     try testing.expect(std.mem.indexOf(u8, resp, "builtin opaque type Vec") != null);
 }
 
+test "hover on ptr type name returns ptr" {
+    const allocator = testing.allocator;
+    const source = "extern fn use_ptr(p: ptr) -> i64 !ffi from \"test\"\nfn main() -> i64 { return 0 }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 87, "file:///t.sq", 0, 22);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(87) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "\"value\":\"ptr\"") != null);
+}
+
+test "hover on extern fn returns ffi signature and library" {
+    const allocator = testing.allocator;
+    const source =
+        "extern fn use_ptr(p: ptr) -> i64 !ffi from \"test\"\n" ++
+        "fn main() !ffi -> i64 { return use_ptr(null_ptr()) }\n";
+    const open = try buildDidOpen(allocator, "file:///t.sq", source);
+    defer allocator.free(open);
+    const hover_req = try buildHover(allocator, 88, "file:///t.sq", 1, 31);
+    defer allocator.free(hover_req);
+
+    var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, REQ_SHUTDOWN, REQ_EXIT });
+    defer outcome.deinit(allocator);
+
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    const resp = outcome.responseFor(88) orelse return error.MissingHoverResponse;
+    try testing.expect(std.mem.indexOf(u8, resp, "\"kind\":\"plaintext\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp, "extern fn use_ptr(p: ptr) -&gt; i64 !ffi from \\\"test\\\"") == null);
+    try testing.expect(std.mem.indexOf(u8, resp, "extern fn use_ptr(p: ptr) -> i64 !ffi from \\\"test\\\"") != null);
+}
+
 test "hover on collection builtin call returns substituted signature" {
     const allocator = testing.allocator;
     const source =

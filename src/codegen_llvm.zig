@@ -74,6 +74,17 @@ const FnInfo = struct {
     value: llvm.LLVMValueRef,
 };
 
+const ExternInfo = struct {
+    decl_index: u32,
+    decl: *const ast.ExternFnDecl,
+    param_types: []const *const Type,
+    return_type: *const Type,
+    llvm_param_types: []const llvm.LLVMTypeRef,
+    llvm_return_type: llvm.LLVMTypeRef,
+    fn_type: llvm.LLVMTypeRef,
+    value: llvm.LLVMValueRef,
+};
+
 const RuntimeFns = struct {
     c_allocator_type: llvm.LLVMTypeRef,
     c_allocator_value: llvm.LLVMValueRef,
@@ -245,6 +256,7 @@ const Codegen = struct {
     f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
+    ptr_type: *const Type,
     allocator_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
@@ -253,6 +265,7 @@ const Codegen = struct {
     arg_snapshots: std.ArrayList(Binding) = .empty,
     defer_stack: std.ArrayListUnmanaged(DeferEntry) = .empty,
     fn_table: std.StringHashMap(FnInfo),
+    extern_table: std.StringHashMap(ExternInfo),
     fn_table_generic: std.ArrayList(FnInstantiation) = .empty,
     impl_table: std.ArrayList(ImplInstantiation) = .empty,
     type_cache: std.ArrayList(TypeCacheEntry) = .empty,
@@ -315,10 +328,12 @@ const Codegen = struct {
             .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
+            .ptr_type = undefined,
             .allocator_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
             .fn_table = std.StringHashMap(FnInfo).init(arena),
+            .extern_table = std.StringHashMap(ExternInfo).init(arena),
             .runtime = undefined,
         };
         cg.i64_type = try cg.allocType(.i64_);
@@ -326,6 +341,7 @@ const Codegen = struct {
         cg.f64_type = try cg.allocType(.f64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
+        cg.ptr_type = try cg.allocType(.ptr_);
         cg.allocator_type = try cg.allocType(.allocator_);
         cg.unit_type = try cg.allocType(.unit_);
         cg.err_type = try cg.allocType(.err_);
@@ -366,7 +382,7 @@ const Codegen = struct {
                         _ = try self.instantiateImplMethod(@intCast(impl_index), method.name, &.{});
                     }
                 },
-                .enum_, .trait_, .import => {},
+                .extern_fn, .enum_, .trait_, .import => {},
             }
         }
         try self.setHostTargetAndLayout();
@@ -377,6 +393,7 @@ const Codegen = struct {
         if (try llvm.printModuleToFile(self.llvm_module, output_z, self.gpa)) |detail| {
             return self.fail(.{ .llvm_verify_failed = .{ .detail = detail } });
         }
+        try self.emitLinkSidecar(output_path);
     }
 
     fn declareRuntimeFns(self: *Codegen) !RuntimeFns {
@@ -545,9 +562,35 @@ const Codegen = struct {
 
     fn declareUserFns(self: *Codegen) !void {
         for (self.ast_module.decls) |*decl| {
+            switch (decl.*) {
+                .extern_fn => |*extern_decl| {
+                    var param_types = try self.arena.alloc(*const Type, extern_decl.params.len);
+                    for (extern_decl.params, 0..) |param, i| {
+                        param_types[i] = try self.resolveTypeExpr(param.type_ann, null);
+                    }
+                    const return_type = try self.resolveTypeExpr(extern_decl.return_type, null);
+                    const llvm_param_types = try self.externLlvmParamTypes(param_types);
+                    const llvm_return_type = try self.externLlvmReturnType(return_type);
+                    const fn_type = llvm.functionType(llvm_return_type, llvm_param_types, false);
+                    const symbol = try self.arena.dupeZ(u8, extern_decl.name);
+                    const value = llvm.addFunction(self.llvm_module, symbol, fn_type);
+                    try self.extern_table.put(extern_decl.name, .{
+                        .decl_index = @intCast(self.findExternDeclIndex(extern_decl) orelse unreachable),
+                        .decl = extern_decl,
+                        .param_types = param_types,
+                        .return_type = return_type,
+                        .llvm_param_types = llvm_param_types,
+                        .llvm_return_type = llvm_return_type,
+                        .fn_type = fn_type,
+                        .value = value,
+                    });
+                    continue;
+                },
+                else => {},
+            }
             const fn_decl = switch (decl.*) {
                 .fn_ => |*f| f,
-                .enum_, .trait_, .impl, .import => continue,
+                .extern_fn, .enum_, .trait_, .impl, .import => continue,
             };
             if (fn_decl.type_params.len != 0) continue;
 
@@ -573,6 +616,32 @@ const Codegen = struct {
                 .value = value,
             });
         }
+    }
+
+    fn externLlvmParamTypes(self: *Codegen, param_types: []const *const Type) ![]const llvm.LLVMTypeRef {
+        var lowered: std.ArrayList(llvm.LLVMTypeRef) = .empty;
+        for (param_types) |param_ty| {
+            const concrete = try self.substitute(param_ty);
+            switch (concrete.*) {
+                .str_ => {
+                    try lowered.append(self.arena, self.ptr_ty);
+                    try lowered.append(self.arena, self.i64_ty);
+                },
+                .bool_ => try lowered.append(self.arena, self.i8_ty),
+                .ptr_ => try lowered.append(self.arena, self.ptr_ty),
+                else => try lowered.append(self.arena, try self.lowerType(concrete, .value)),
+            }
+        }
+        return lowered.toOwnedSlice(self.arena);
+    }
+
+    fn externLlvmReturnType(self: *Codegen, return_type: *const Type) !llvm.LLVMTypeRef {
+        const concrete = try self.substitute(return_type);
+        return switch (concrete.*) {
+            .bool_ => self.i8_ty,
+            .ptr_ => self.ptr_ty,
+            else => try self.lowerType(concrete, .return_),
+        };
     }
 
     fn lowerFn(self: *Codegen, decl: *const ast.FnDecl) !void {
@@ -1101,10 +1170,23 @@ const Codegen = struct {
             return call;
         }
 
+        if (self.extern_table.get(node.callee.name)) |extern_info| {
+            return try self.emitExternCall(extern_info, args);
+        }
+
         if (builtins.lookup(node.callee.name)) |_| {
             if (std.mem.eql(u8, node.callee.name, "c_allocator")) {
                 const no_args = [_]llvm.LLVMValueRef{};
                 return llvm.buildCall2(self.builder, self.runtime.c_allocator_type, self.runtime.c_allocator_value, &no_args, "c.allocator");
+            }
+            if (std.mem.eql(u8, node.callee.name, "null_ptr")) {
+                return llvm.constNull(self.ptr_ty);
+            }
+            if (std.mem.eql(u8, node.callee.name, "ptr_eq")) {
+                return llvm.buildICmp(self.builder, llvm.int_eq, args[0], args[1], "ptr.eq");
+            }
+            if (std.mem.eql(u8, node.callee.name, "ptr_is_null")) {
+                return llvm.buildICmp(self.builder, llvm.int_eq, args[0], llvm.constNull(self.ptr_ty), "ptr.is.null");
             }
             if (std.mem.eql(u8, node.callee.name, "closure_free")) {
                 const env_ptr = llvm.buildExtractValue(self.builder, args[1], 1, "closure.env");
@@ -1364,6 +1446,34 @@ const Codegen = struct {
         }
 
         unreachable;
+    }
+
+    fn emitExternCall(self: *Codegen, extern_info: ExternInfo, args: []const llvm.LLVMValueRef) !llvm.LLVMValueRef {
+        var lowered_args: std.ArrayList(llvm.LLVMValueRef) = .empty;
+        for (args, extern_info.param_types) |arg, param_ty| {
+            const concrete = try self.substitute(param_ty);
+            switch (concrete.*) {
+                .str_ => {
+                    try lowered_args.append(self.arena, llvm.buildExtractValue(self.builder, arg, 0, "ffi.str.ptr"));
+                    try lowered_args.append(self.arena, llvm.buildExtractValue(self.builder, arg, 1, "ffi.str.len"));
+                },
+                .bool_ => try lowered_args.append(self.arena, llvm.buildZExt(self.builder, arg, self.i8_ty, "ffi.bool.arg")),
+                else => try lowered_args.append(self.arena, arg),
+            }
+        }
+
+        const call = llvm.buildCall2(
+            self.builder,
+            extern_info.fn_type,
+            extern_info.value,
+            lowered_args.items,
+            if (isUnit(extern_info.return_type)) "" else "ffi.call",
+        );
+        if (isUnit(extern_info.return_type)) return llvm.getUndef(self.unit_ty);
+        if (type_check.equal(extern_info.return_type, self.bool_type)) {
+            return llvm.buildICmp(self.builder, llvm.int_ne, call, llvm.constInt(self.i8_ty, 0, false), "ffi.bool.ret");
+        }
+        return call;
     }
 
     fn lowerQualifiedCall(self: *Codegen, expr: *const ast.Expr, node: ast.QualifiedCallExpr) !llvm.LLVMValueRef {
@@ -2085,7 +2195,7 @@ const Codegen = struct {
                 break :blk llvm.buildICmp(self.builder, llvm.int_ne, ret, self.constI32(0), "str.eq.bool");
             },
             .enum_ => try self.emitEnumEquality(ty, lhs, rhs),
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .self_marker, .err_ => unreachable,
+            .ptr_, .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .self_marker, .err_ => unreachable,
         };
     }
 
@@ -2408,6 +2518,7 @@ const Codegen = struct {
             .f64_ => self.f64_ty,
             .bool_ => self.i1_ty,
             .str_ => self.str_ty,
+            .ptr_ => self.ptr_ty,
             .allocator_ => self.ptr_ty,
             .fn_ => self.closure_ty,
             .unit_ => if (use == .return_) self.void_ty else self.unit_ty,
@@ -2488,7 +2599,7 @@ const Codegen = struct {
 
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         return switch (ty.*) {
-            .i64_, .u64_, .f64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .f64_, .bool_, .ptr_, .allocator_ => 1,
             .str_, .fn_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .unit_ => 0,
@@ -2503,7 +2614,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .f64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .f64_, .ptr_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -2553,6 +2664,7 @@ const Codegen = struct {
         if (std.mem.eql(u8, type_expr.name, "f64")) return self.f64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
+        if (std.mem.eql(u8, type_expr.name, "ptr")) return self.ptr_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
         if (std.mem.eql(u8, type_expr.name, "unit")) return self.unit_type;
         if (std.mem.eql(u8, type_expr.name, "Vec")) {
@@ -2734,6 +2846,7 @@ const Codegen = struct {
             .f64_ => try w.writeAll("f64"),
             .bool_ => try w.writeAll("bool"),
             .str_ => try w.writeAll("str"),
+            .ptr_ => try w.writeAll("ptr"),
             .allocator_ => try w.writeAll("allocator"),
             .unit_ => try w.writeAll("unit"),
             .enum_ => |enum_ty| {
@@ -2786,7 +2899,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .u64_, .f64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
+            .ptr_, .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -2926,7 +3039,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |decl, i| {
             switch (decl) {
                 .enum_ => |enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return @intCast(i),
-                .fn_, .trait_, .impl, .import => {},
+                .fn_, .extern_fn, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -2936,7 +3049,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .impl => |*impl_decl| if (impl_decl == target) return @intCast(i),
-                .fn_, .enum_, .trait_, .import => {},
+                .fn_, .extern_fn, .enum_, .trait_, .import => {},
             }
         }
         return null;
@@ -2963,10 +3076,57 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == target) return @intCast(i),
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
+    }
+
+    fn findExternDeclIndex(self: *Codegen, target: *const ast.ExternFnDecl) ?u32 {
+        for (self.ast_module.decls, 0..) |*decl, i| {
+            switch (decl.*) {
+                .extern_fn => |*extern_decl| if (extern_decl == target) return @intCast(i),
+                .fn_, .enum_, .trait_, .impl, .import => {},
+            }
+        }
+        return null;
+    }
+
+    fn emitLinkSidecar(self: *Codegen, output_path: []const u8) !void {
+        const sidecar_path = try std.fmt.allocPrint(self.arena, "{s}.link.txt", .{output_path});
+        var seen = std.StringHashMap(void).init(self.arena);
+        var libs = std.ArrayList([]const u8).empty;
+        for (self.ast_module.decls) |decl| {
+            switch (decl) {
+                .extern_fn => |extern_decl| {
+                    if (std.mem.eql(u8, extern_decl.library, "c")) continue;
+                    const gop = try seen.getOrPut(extern_decl.library);
+                    if (!gop.found_existing) try libs.append(self.arena, extern_decl.library);
+                },
+                .fn_, .enum_, .trait_, .impl, .import => {},
+            }
+        }
+        std.mem.sort([]const u8, libs.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lessThan);
+
+        var out = std.Io.Writer.Allocating.init(self.arena);
+        for (libs.items) |lib| {
+            try out.writer.print("-l{s}\n", .{lib});
+        }
+        const bytes = try out.toOwnedSlice();
+        try self.writeOutputFile(sidecar_path, bytes);
+    }
+
+    fn writeOutputFile(self: *Codegen, output_path: []const u8, bytes: []const u8) !void {
+        const path_z = try self.arena.dupeZ(u8, output_path);
+        const file = std.c.fopen(path_z, "wb") orelse return error.CEmitOpenFailed;
+        defer _ = std.c.fclose(file);
+        if (bytes.len == 0) return;
+        const written = std.c.fwrite(bytes.ptr, 1, bytes.len, file);
+        if (written != bytes.len) return error.CEmitWriteFailed;
     }
 
     fn lookupVariantIndex(self: *Codegen, decl_index: u32, name: []const u8) ?usize {

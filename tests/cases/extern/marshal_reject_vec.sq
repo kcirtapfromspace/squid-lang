@@ -1,0 +1,3 @@
+extern fn bad(v: Vec(i64)) -> unit !ffi from "c"
+
+fn main() -> i64 { return 0 }

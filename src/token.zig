@@ -44,11 +44,13 @@ pub const TokenKind = enum {
     float_lit,
     str_lit,
 
+    kw_extern,
     kw_fn,
     kw_enum,
     kw_trait,
     kw_impl,
     kw_for,
+    kw_from,
     kw_import,
     kw_let,
     kw_return,

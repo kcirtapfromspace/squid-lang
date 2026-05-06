@@ -13,6 +13,9 @@ merge, the root synthetic declarations are visible from every file.
 | Builtin | Effects | Notes |
 |---|---|---|
 | `c_allocator() -> allocator` | none | returns the single v0 C/libc allocator handle |
+| `null_ptr() -> ptr` | none | returns the opaque null pointer |
+| `ptr_eq(a: ptr, b: ptr) -> bool` | none | compares opaque pointer identity |
+| `ptr_is_null(p: ptr) -> bool` | none | true when `p` is the null pointer |
 | `str_len(s: str) -> i64` | none | byte length |
 | `str_at(s: str, i: i64) -> i64` | none | byte at `i`; traps on out-of-bounds |
 | `int_to_str(a: allocator, n: i64) -> str` | `!alloc` | allocates decimal bytes |
@@ -52,8 +55,10 @@ merge, the root synthetic declarations are visible from every file.
 | `hashmap_free<K, V>(m: HashMap(K, V)) -> unit` | `!alloc` | frees the map handle |
 | `closure_free<F: fn_typed>(a: allocator, c: F) -> unit` | `!alloc` | frees a captured closure environment; zero-capture closures are a no-op |
 
-`allocator` is a primitive type, spelled lowercase like `i64`, `bool`, `str`,
-and `unit`. `c_allocator` is a zero-argument function call, not a bare value.
+`allocator` and `ptr` are primitive types, spelled lowercase like `i64`, `bool`,
+`str`, and `unit`. `ptr` is opaque and direct `==`/`!=` is rejected; use
+`ptr_eq` or `ptr_is_null`. `c_allocator` is a zero-argument function call, not a
+bare value.
 
 `Vec` and `HashMap` are opaque builtin type constructors. See
 `docs/collections.md` for handle ownership, key constraints, runtime ABI, and

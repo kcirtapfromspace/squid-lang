@@ -128,6 +128,7 @@ const Printer = struct {
         switch (decl) {
             .import => |node| try self.formatImportDecl(node, indent, limit_after),
             .fn_ => |node| try self.formatFnDecl(node, indent, limit_after),
+            .extern_fn => |node| try self.formatExternFnDecl(node, indent, limit_after),
             .enum_ => |node| try self.formatEnumDecl(node, indent, limit_after),
             .trait_ => |node| try self.formatTraitDecl(node, indent, limit_after),
             .impl => |node| try self.formatImplDecl(node, indent, limit_after),
@@ -138,6 +139,28 @@ const Printer = struct {
         try writeIndent(self.writer, indent);
         try self.writer.writeAll("import \"");
         try self.writer.writeAll(node.path);
+        try self.writer.writeByte('"');
+        _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
+    }
+
+    fn formatExternFnDecl(self: *Printer, node: squid.ExternFnDecl, indent: usize, limit_after: u32) anyerror!void {
+        const params_bounds = try self.findDelimitedAfter(node.name_span.end, typeExprSpan(node.return_type).start, '(', ')');
+
+        try writeIndent(self.writer, indent);
+        try self.writer.writeAll("extern fn ");
+        try self.writer.writeAll(node.name);
+        try self.formatParamList(node.params, indent, params_bounds.open, params_bounds.close);
+        try self.writer.writeAll(" -> ");
+        try self.formatTypeExpr(node.return_type, indent);
+
+        for (node.effects) |effect| {
+            try self.writer.writeByte(' ');
+            try self.writer.writeByte('!');
+            try self.writer.writeAll(effect.name);
+        }
+
+        try self.writer.writeAll(" from \"");
+        try self.writer.writeAll(node.library);
         try self.writer.writeByte('"');
         _ = try self.emitTrailingCommentIfAny(node.span.end, limit_after);
     }
@@ -1035,6 +1058,7 @@ fn declStart(decl: squid.Decl) u32 {
     return switch (decl) {
         .import => |node| node.span.start,
         .fn_ => |node| node.span.start,
+        .extern_fn => |node| node.span.start,
         .enum_ => |node| node.span.start,
         .trait_ => |node| node.span.start,
         .impl => |node| node.span.start,

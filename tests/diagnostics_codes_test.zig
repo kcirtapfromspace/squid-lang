@@ -114,6 +114,7 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_RESULT_OUTSIDE_ENSURES", diagnostics_json.codeForTypeErrorKind(.result_outside_ensures));
     try testing.expectEqualStrings("TYP_CANNOT_INFER_FN_TYPE_ARGS", diagnostics_json.codeForTypeErrorKind(.cannot_infer_fn_type_args));
     try testing.expectEqualStrings("TYP_HASHMAP_UNSUPPORTED_KEY", diagnostics_json.codeForTypeErrorKind(.hashmap_unsupported_key));
+    try testing.expectEqualStrings("TYP_FFI_TYPE_NOT_MARSHALABLE", diagnostics_json.codeForTypeErrorKind(.ffi_type_not_marshalable));
     try testing.expectEqualStrings("TYP_EQ_UNSUPPORTED_COLLECTION", diagnostics_json.codeForTypeErrorKind(.eq_unsupported_collection));
     try testing.expectEqualStrings("TYP_LAMBDA_NEEDS_ALLOCATOR", diagnostics_json.codeForTypeErrorKind(.lambda_needs_allocator));
     try testing.expectEqualStrings("TYP_TRAIT_CONSTRAINT_NOT_SATISFIED", diagnostics_json.codeForTypeErrorKind(.trait_constraint_not_satisfied));
@@ -159,11 +160,11 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 20), parse_tag_count);
-    try testing.expectEqual(@as(usize, 43), type_tag_count);
+    try testing.expectEqual(@as(usize, 44), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 7), codegen_tag_count);
     try testing.expectEqual(@as(usize, 4), import_tag_count);
-    try testing.expectEqual(@as(usize, 81), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 82), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

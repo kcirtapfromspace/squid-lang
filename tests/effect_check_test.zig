@@ -859,3 +859,86 @@ test "imports: effect lookup respects direct visibility boundary" {
     try testing.expectEqual(squid.TypeErrorKind.undefined_function, kind);
     try testing.expectEqual(@as(usize, 0), checked.check_result.effect_errors.len);
 }
+
+test "extern fn declaration must list ffi effect" {
+    const source =
+        \\extern fn bad() -> i64 from "c"
+        \\fn main() -> i64 { return 0 }
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .ffi,
+            .call_slice = "bad",
+            .fn_name_slice = "bad",
+        } },
+    });
+}
+
+test "extern declaration missing ffi still enforces callers transitively" {
+    const source =
+        \\extern fn bad() -> i64 from "c"
+        \\fn main() -> i64 {
+        \\    return bad()
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .ffi,
+            .call_slice = "bad",
+            .fn_name_slice = "bad",
+        } },
+        .{ .missing_effect = .{
+            .effect = .ffi,
+            .call_slice = "bad()",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "caller must list ffi when calling extern fn" {
+    const source =
+        \\extern fn squid_test_strlen(s: str) -> i64 !ffi from "c"
+        \\fn main() -> i64 {
+        \\    return squid_test_strlen("abc")
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .ffi,
+            .call_slice = "squid_test_strlen(\"abc\")",
+            .fn_name_slice = "main",
+        } },
+    });
+}
+
+test "extern ffi effect propagates through declared caller" {
+    const source =
+        \\extern fn squid_test_strlen(s: str) -> i64 !ffi from "c"
+        \\fn main() !ffi -> i64 {
+        \\    return squid_test_strlen("abc")
+        \\}
+    ;
+    try expectClean(testing.allocator, source);
+}
+
+test "extern ffi effect propagates through two declared callers to main" {
+    const source =
+        \\extern fn squid_test_strlen(s: str) -> i64 !ffi from "c"
+        \\fn b() !ffi -> i64 {
+        \\    return squid_test_strlen("abc")
+        \\}
+        \\fn a() !ffi -> i64 {
+        \\    return b()
+        \\}
+        \\fn main() -> i64 {
+        \\    return a()
+        \\}
+    ;
+    try expectErrors(testing.allocator, source, &.{
+        .{ .missing_effect = .{
+            .effect = .ffi,
+            .call_slice = "a()",
+            .fn_name_slice = "main",
+        } },
+    });
+}

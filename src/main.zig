@@ -913,6 +913,11 @@ fn writeTypeError(
                 x.span.span.start,
                 x.span.span.end,
             });
+            if (x.note) |note| try w.print("  note: {s}\n", .{note});
+            if (x.call_span) |call_span| try w.print("  instantiation site: {d}..{d}\n", .{
+                call_span.span.start,
+                call_span.span.end,
+            });
         },
         .eq_unsupported_collection => |x| {
             try w.writeAll("type error: eq_unsupported_collection: `");
@@ -929,6 +934,17 @@ fn writeTypeError(
             try w.writeAll("type error: hashmap_unsupported_key: key `");
             try squid.formatType(x.key_type, module, w);
             try w.print("` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.span.span.start,
+                x.span.span.end,
+            });
+        },
+        .ffi_type_not_marshalable => |x| {
+            try w.writeAll("type error: ffi_type_not_marshalable: `");
+            try squid.formatType(x.actual, module, w);
+            try w.print("` in extern fn `{s}` at {d}..{d}\n  at: {d}..{d}\n", .{
                 sliceSpan(files, x.fn_name_span),
                 x.fn_name_span.span.start,
                 x.fn_name_span.span.end,
@@ -1358,6 +1374,7 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .cannot_infer_fn_type_args => |x| x.callee_name_span.file,
         .lambda_needs_allocator => |x| x.lambda_span.file,
         .hashmap_unsupported_key => |x| x.span.file,
+        .ffi_type_not_marshalable => |x| x.span.file,
         .eq_unsupported_collection => |x| x.span.file,
         .trait_constraint_not_satisfied => |x| x.span.file,
         .trait_method_ambiguous => |x| x.call_span.file,
@@ -1427,6 +1444,7 @@ fn printModule(w: *Io.Writer, module: squid.Module) anyerror!void {
         switch (decl) {
             .import => |import_decl| try printImportDecl(w, import_decl, 2),
             .fn_ => |fn_decl| try printFnDecl(w, fn_decl, 2),
+            .extern_fn => |extern_decl| try printExternFnDecl(w, extern_decl, 2),
             .enum_ => |enum_decl| try printEnumDecl(w, enum_decl, 2),
             .trait_ => |trait_decl| try printTraitDecl(w, trait_decl, 2),
             .impl => |impl_decl| try printImplDecl(w, impl_decl, 2),
@@ -1465,6 +1483,17 @@ fn printFnDecl(w: *Io.Writer, decl: squid.FnDecl, indent: usize) anyerror!void {
     try writeIndent(w, indent);
     try w.writeByte(')');
     try w.writeByte('\n');
+}
+
+fn printExternFnDecl(w: *Io.Writer, decl: squid.ExternFnDecl, indent: usize) anyerror!void {
+    try writeIndent(w, indent);
+    try w.print("(extern-fn {s} ", .{decl.name});
+    try printParams(w, decl.params);
+    try w.writeAll(" (return-type ");
+    try printTypeExpr(w, decl.return_type);
+    try w.writeAll(") ");
+    try printEffects(w, decl.effects);
+    try w.print(" (from \"{s}\"))\n", .{decl.library});
 }
 
 fn printEnumDecl(w: *Io.Writer, decl: squid.EnumDecl, indent: usize) anyerror!void {

@@ -16,6 +16,7 @@ pub const TypeKind = enum {
     f64_,
     bool_,
     str_,
+    ptr_,
     allocator_,
     unit_,
     enum_,
@@ -41,6 +42,7 @@ pub const Type = union(TypeKind) {
     f64_,
     bool_,
     str_,
+    ptr_,
     allocator_,
     unit_,
     enum_: struct {
@@ -174,6 +176,7 @@ pub const TypeErrorKind = enum {
     cannot_infer_fn_type_args,
     lambda_needs_allocator,
     hashmap_unsupported_key,
+    ffi_type_not_marshalable,
     eq_unsupported_collection,
     trait_constraint_not_satisfied,
     trait_method_ambiguous,
@@ -227,6 +230,8 @@ pub const TypeError = union(TypeErrorKind) {
         actual: *const Type,
         span: FileSpan,
         fn_name_span: FileSpan,
+        note: ?[]const u8 = null,
+        call_span: ?FileSpan = null,
     },
     neg_requires_i64: struct {
         actual: *const Type,
@@ -384,6 +389,11 @@ pub const TypeError = union(TypeErrorKind) {
         fn_name_span: FileSpan,
         site_span: ?FileSpan = null,
     },
+    ffi_type_not_marshalable: struct {
+        actual: *const Type,
+        span: FileSpan,
+        fn_name_span: FileSpan,
+    },
     eq_unsupported_collection: struct {
         actual: *const Type,
         span: FileSpan,
@@ -453,6 +463,7 @@ pub const StaticCheckResult = struct {
 
 const DeclKind = enum {
     fn_,
+    extern_fn,
     enum_,
     trait_,
 };
@@ -463,11 +474,22 @@ const DeclLookup = struct {
 };
 
 const FnSig = struct {
-    decl: *const ast.FnDecl,
+    decl: ?*const ast.FnDecl = null,
+    extern_decl: ?*const ast.ExternFnDecl = null,
     decl_index: u32,
     param_types: []const *const Type,
     return_type: *const Type,
     type_param_map: *const std.StringHashMap(u32),
+
+    fn nameSpan(self: FnSig) Span {
+        if (self.decl) |decl| return decl.name_span;
+        return self.extern_decl.?.name_span;
+    }
+
+    fn effects(self: FnSig) []const ast.EffectRef {
+        if (self.decl) |decl| return decl.effects;
+        return self.extern_decl.?.effects;
+    }
 };
 
 const EnumVariantInfo = struct {
@@ -641,6 +663,7 @@ const Checker = struct {
     f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
+    ptr_type: *const Type,
     allocator_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
@@ -688,6 +711,7 @@ const Checker = struct {
             .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
+            .ptr_type = undefined,
             .allocator_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
@@ -730,6 +754,7 @@ const Checker = struct {
         checker.f64_type = try checker.allocType(.f64_);
         checker.bool_type = try checker.allocType(.bool_);
         checker.str_type = try checker.allocType(.str_);
+        checker.ptr_type = try checker.allocType(.ptr_);
         checker.allocator_type = try checker.allocType(.allocator_);
         checker.unit_type = try checker.allocType(.unit_);
         checker.err_type = try checker.allocType(.err_);
@@ -743,6 +768,7 @@ const Checker = struct {
         try self.resolveAllSignatures();
         try self.checkAllBodies();
         try self.validateDeferredHashMapKeys();
+        try self.validatePtrEqualityInstantiations();
         try self.checkMain();
         try self.checkUnusedImports();
         return self.collectTypeErrors();
@@ -753,6 +779,7 @@ const Checker = struct {
             const decl_index: u32 = @intCast(decl_index_usize);
             const name, const name_span, const kind = switch (decl.*) {
                 .fn_ => |*fn_decl| .{ fn_decl.name, fn_decl.name_span, DeclKind.fn_ },
+                .extern_fn => |*extern_decl| .{ extern_decl.name, extern_decl.name_span, DeclKind.extern_fn },
                 .enum_ => |*enum_decl| .{ enum_decl.name, enum_decl.name_span, DeclKind.enum_ },
                 .trait_ => |*trait_decl| .{ trait_decl.name, trait_decl.name_span, DeclKind.trait_ },
                 .impl => continue,
@@ -881,16 +908,21 @@ const Checker = struct {
     fn ensureFnSig(self: *Checker, decl_index: usize) Allocator.Error!void {
         if (decl_index >= self.module.decls.len or self.fn_sig_resolved[decl_index]) return;
 
-        const decl = switch (self.module.decls[decl_index]) {
-            .fn_ => |*fn_decl| fn_decl,
+        const fn_decl, const extern_decl = switch (self.module.decls[decl_index]) {
+            .fn_ => |*decl| .{ decl, null },
+            .extern_fn => |*decl| .{ null, decl },
             else => return,
         };
+        const name_span = if (fn_decl) |decl| decl.name_span else extern_decl.?.name_span;
+        const type_params = if (fn_decl) |decl| decl.type_params else &.{};
+        const params = if (fn_decl) |decl| decl.params else extern_decl.?.params;
+        const return_type_expr = if (fn_decl) |decl| decl.return_type else extern_decl.?.return_type;
 
         self.fn_sig_resolved[decl_index] = true;
 
         const type_param_map = try self.alloc.create(std.StringHashMap(u32));
         type_param_map.* = std.StringHashMap(u32).init(self.alloc);
-        for (decl.type_params, 0..) |type_param, i| {
+        for (type_params, 0..) |type_param, i| {
             if (!type_param_map.contains(type_param.name)) {
                 try type_param_map.put(type_param.name, @intCast(i));
             }
@@ -903,11 +935,11 @@ const Checker = struct {
 
         var seen_params = std.StringHashMap(Span).init(self.alloc);
         var param_types: std.ArrayList(*const Type) = .empty;
-        for (decl.params) |param| {
+        for (params) |param| {
             if (seen_params.get(param.name)) |first_name_span| {
                 try self.pushSigError(decl_index, .{
                     .duplicate_param = .{
-                        .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                        .fn_name_span = self.fileSpanForDecl(decl_index, name_span),
                         .first_name_span = self.fileSpanForDecl(decl_index, first_name_span),
                         .second_name_span = self.fileSpanForDecl(decl_index, param.name_span),
                     },
@@ -918,17 +950,49 @@ const Checker = struct {
 
             try param_types.append(
                 self.alloc,
-                try self.resolveTypeExpr(decl_index, decl.name_span, param.type_ann, type_param_scope),
+                try self.resolveTypeExpr(decl_index, name_span, param.type_ann, type_param_scope),
             );
         }
 
+        const return_type = try self.resolveTypeExpr(decl_index, name_span, return_type_expr, type_param_scope);
         self.fn_sigs[decl_index] = .{
-            .decl = decl,
+            .decl = fn_decl,
+            .extern_decl = extern_decl,
             .decl_index = @intCast(decl_index),
             .param_types = try param_types.toOwnedSlice(self.alloc),
-            .return_type = try self.resolveTypeExpr(decl_index, decl.name_span, decl.return_type, type_param_scope),
+            .return_type = return_type,
             .type_param_map = type_param_map,
         };
+        if (extern_decl) |decl| {
+            try self.checkExternMarshalability(decl_index, decl, self.fn_sigs[decl_index].?);
+        }
+    }
+
+    fn checkExternMarshalability(
+        self: *Checker,
+        decl_index: usize,
+        decl: *const ast.ExternFnDecl,
+        sig: FnSig,
+    ) Allocator.Error!void {
+        for (decl.params, sig.param_types) |param, param_ty| {
+            if (ffiParamMarshalable(param_ty)) continue;
+            try self.pushSigError(decl_index, .{
+                .ffi_type_not_marshalable = .{
+                    .actual = param_ty,
+                    .span = self.fileSpanForDecl(decl_index, typeExprSpan(param.type_ann)),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                },
+            });
+        }
+        if (!ffiReturnMarshalable(sig.return_type)) {
+            try self.pushSigError(decl_index, .{
+                .ffi_type_not_marshalable = .{
+                    .actual = sig.return_type,
+                    .span = self.fileSpanForDecl(decl_index, typeExprSpan(decl.return_type)),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
+                },
+            });
+        }
     }
 
     fn ensureTraitInfo(self: *Checker, decl_index: usize) Allocator.Error!void {
@@ -1354,6 +1418,10 @@ const Checker = struct {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.str_type;
         }
+        if (std.mem.eql(u8, type_expr.name, "ptr")) {
+            try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
+            return self.ptr_type;
+        }
         if (std.mem.eql(u8, type_expr.name, "allocator")) {
             try self.expectTypeArgArity(decl_index, decl_name_span, type_expr, 0);
             return self.allocator_type;
@@ -1492,17 +1560,18 @@ const Checker = struct {
             switch (decl) {
                 .fn_ => try self.checkFnBody(decl_index),
                 .impl => try self.checkImplBody(decl_index),
-                .enum_, .trait_, .import => {},
+                .extern_fn, .enum_, .trait_, .import => {},
             }
         }
     }
 
     fn checkFnBody(self: *Checker, decl_index: usize) Allocator.Error!void {
         const sig = self.fn_sigs[decl_index] orelse return;
+        const decl = sig.decl orelse return;
 
         var env = LocalEnv{
             .alloc = self.alloc,
-            .fn_name_span = sig.decl.name_span,
+            .fn_name_span = decl.name_span,
             .return_type = sig.return_type,
             .type_param_scope = .{
                 .owner = .fn_,
@@ -1514,7 +1583,7 @@ const Checker = struct {
         self.current_allocator_binding = null;
         defer self.current_allocator_binding = saved_allocator_binding;
 
-        for (sig.decl.params, sig.param_types) |param, param_type| {
+        for (decl.params, sig.param_types) |param, param_type| {
             try env.bindParam(param.name, param.name_span, param_type);
             if (self.current_allocator_binding == null and equal(param_type, self.allocator_type)) {
                 self.current_allocator_binding = .{
@@ -1528,8 +1597,8 @@ const Checker = struct {
             }
         }
 
-        try self.checkContracts(decl_index, &env, sig.decl.contracts);
-        try self.walkBlock(decl_index, &env, sig.decl.body);
+        try self.checkContracts(decl_index, &env, decl.contracts);
+        try self.walkBlock(decl_index, &env, decl.body);
     }
 
     fn checkImplBody(self: *Checker, decl_index: usize) Allocator.Error!void {
@@ -2165,6 +2234,16 @@ const Checker = struct {
                     });
                     break :blk self.err_type;
                 }
+                if (try self.containsPtrCycleSafe(lhs)) {
+                    try self.pushBodyError(decl_index, .{
+                        .eq_unsupported_type = .{
+                            .actual = lhs,
+                            .span = self.fileSpanForDecl(decl_index, node.span),
+                            .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                        },
+                    });
+                    break :blk self.err_type;
+                }
                 if (isUnit(lhs)) {
                     try self.pushBodyError(decl_index, .{
                         .eq_unsupported_type = .{
@@ -2306,7 +2385,7 @@ const Checker = struct {
 
         if (callee_decl_index) |fn_decl_index| {
             const fn_sig = self.fn_sigs[fn_decl_index] orelse unreachable;
-            if (fn_sig.decl.type_params.len != 0) {
+            if (fn_sig.decl != null and fn_sig.decl.?.type_params.len != 0) {
                 return self.checkGenericCallExpr(
                     decl_index,
                     env,
@@ -2785,7 +2864,8 @@ const Checker = struct {
         expected_hint: ?*const Type,
         suppress_infer_error: bool,
     ) Allocator.Error!*const Type {
-        const type_param_count = fn_sig.decl.type_params.len;
+        const decl = fn_sig.decl orelse unreachable;
+        const type_param_count = decl.type_params.len;
         const inferred_slots = try self.alloc.alloc(?*const Type, type_param_count);
         for (inferred_slots) |*slot| slot.* = null;
 
@@ -2841,7 +2921,7 @@ const Checker = struct {
                     .cannot_infer_fn_type_args = .{
                         .callee_name_span = self.fileSpanForDecl(decl_index, node.callee.span),
                         .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
-                        .unconstrained = try self.unconstrainedTypeParamNames(fn_sig.decl, inferred_slots),
+                        .unconstrained = try self.unconstrainedTypeParamNames(decl, inferred_slots),
                     },
                 });
             }
@@ -2887,7 +2967,7 @@ const Checker = struct {
         type_args: []const *const Type,
         actual_types: []const *const Type,
     ) Allocator.Error!void {
-        var total = effectSetFromRefs(fn_sig.decl.effects);
+        var total = effectSetFromRefs(fn_sig.effects());
         var found_effect_polymorphic_slot = false;
 
         for (fn_sig.param_types, actual_types) |param_template, actual_type| {
@@ -2920,7 +3000,8 @@ const Checker = struct {
         call_span: FileSpan,
     ) Allocator.Error!bool {
         var ok = true;
-        for (fn_sig.decl.type_params, 0..) |type_param, i| {
+        const decl = fn_sig.decl orelse unreachable;
+        for (decl.type_params, 0..) |type_param, i| {
             if (i >= type_args.len) break;
             for (type_param.constraints) |constraint| {
                 const trait_lookup = self.lookupDecl(constraint.name, self.fileOfDecl(fn_sig.decl_index), constraint.span) orelse {
@@ -2928,7 +3009,7 @@ const Checker = struct {
                         .unknown_type = .{
                             .type_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
                             .name_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
-                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, fn_sig.decl.name_span),
+                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, decl.name_span),
                         },
                     });
                     ok = false;
@@ -2939,7 +3020,7 @@ const Checker = struct {
                         .unknown_type = .{
                             .type_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
                             .name_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
-                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, fn_sig.decl.name_span),
+                            .decl_name_span = self.fileSpanForDecl(fn_sig.decl_index, decl.name_span),
                         },
                     });
                     ok = false;
@@ -3401,7 +3482,7 @@ const Checker = struct {
                     main_sig = sig;
                     break;
                 },
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
             }
         }
 
@@ -3413,7 +3494,8 @@ const Checker = struct {
         }
 
         const sig = main_sig.?;
-        const reason: ?MainSignatureInvalidReason = if (sig.decl.type_params.len != 0)
+        const decl = sig.decl orelse unreachable;
+        const reason: ?MainSignatureInvalidReason = if (decl.type_params.len != 0)
             .has_type_params
         else if (sig.param_types.len != 0)
             .has_value_params
@@ -3422,11 +3504,11 @@ const Checker = struct {
         else
             null;
         if (reason) |invalid_reason| {
-            const decl_index = self.findFnDeclIndex(sig.decl).?;
+            const decl_index = self.findFnDeclIndex(decl).?;
             try self.pushBodyError(decl_index, .{
                 .main_signature_invalid = .{
-                    .decl_span = self.fileSpanForDecl(decl_index, sig.decl.span),
-                    .fn_name_span = self.fileSpanForDecl(decl_index, sig.decl.name_span),
+                    .decl_span = self.fileSpanForDecl(decl_index, decl.span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, decl.name_span),
                     .reason = invalid_reason,
                 },
             });
@@ -3480,7 +3562,7 @@ const Checker = struct {
         for (self.module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == decl_ptr) return i,
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -3513,6 +3595,7 @@ const Checker = struct {
     fn declNameSpan(self: *const Checker, decl_index: u32) FileSpan {
         return switch (self.module.decls[decl_index]) {
             .fn_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
+            .extern_fn => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
             .enum_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
             .trait_ => |decl| self.fileSpanForDecl(decl_index, decl.name_span),
             .impl => |decl| self.fileSpanForDecl(decl_index, decl.trait_name_span),
@@ -3522,7 +3605,7 @@ const Checker = struct {
 
     fn lookupFn(self: *Checker, name: []const u8, visible_from_file: FileId, use_span: Span) ?FnSig {
         const lookup = self.lookupDecl(name, visible_from_file, use_span) orelse return null;
-        if (lookup.kind != .fn_) return null;
+        if (lookup.kind != .fn_ and lookup.kind != .extern_fn) return null;
         return self.fn_sigs[lookup.decl_index];
     }
 
@@ -3595,6 +3678,7 @@ const Checker = struct {
             .f64_ => self.f64_type,
             .bool_ => self.bool_type,
             .str_ => self.str_type,
+            .ptr_ => self.ptr_type,
             .allocator_ => self.allocator_type,
             .unit_ => self.unit_type,
             .type_param => |param_index| self.allocType(.{
@@ -3686,7 +3770,7 @@ const Checker = struct {
     ) bool {
         if (isErr(actual) or isErr(template)) return true;
         return switch (template.*) {
-            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => equal(template, actual),
+            .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => equal(template, actual),
             .type_param => |type_param| blk: {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) break :blk equal(template, actual);
                 const slot = &slots[type_param.param_index];
@@ -3742,7 +3826,7 @@ const Checker = struct {
         slots: []?*const Type,
     ) bool {
         return switch (template.*) {
-            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+            .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => true,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return true;
                 return slots[type_param.param_index] != null;
@@ -3813,7 +3897,7 @@ const Checker = struct {
         template: *const Type,
     ) Allocator.Error!*const Type {
         return switch (template.*) {
-            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
+            .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => template,
             .type_param => |type_param| {
                 if (type_param.owner != owner or type_param.decl_index != decl_index) return template;
                 return slots[type_param.param_index] orelse unreachable;
@@ -3870,7 +3954,7 @@ const Checker = struct {
     ) Allocator.Error!*const Type {
         return switch (template.*) {
             .self_marker => self_type,
-            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => template,
+            .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .type_param, .err_ => template,
             .enum_ => |enum_ty| blk: {
                 var type_args = try self.alloc.alloc(*const Type, enum_ty.type_args.len);
                 for (enum_ty.type_args, 0..) |arg, i| {
@@ -4013,6 +4097,377 @@ const Checker = struct {
         }
     }
 
+    fn validatePtrEqualityInstantiations(self: *Checker) Allocator.Error!void {
+        var worklist: std.ArrayList(FnCallInstantiation) = .empty;
+        var seen: std.ArrayList(FnCallInstantiation) = .empty;
+        for (self.fn_call_instantiations.values()) |inst| {
+            try self.appendPtrEqualityInstantiationIfNew(&worklist, &seen, inst);
+        }
+
+        var index: usize = 0;
+        while (index < worklist.items.len) : (index += 1) {
+            const inst = worklist.items[index];
+            if (!(try self.instantiationHasPtrBearingTypeArg(inst))) continue;
+
+            try self.enqueueNestedPtrEqualityInstantiations(&worklist, &seen, inst);
+
+            const sig = self.fn_sigs[inst.callee_decl_index] orelse continue;
+            const decl = sig.decl orelse continue;
+
+            var emitted = false;
+            for (decl.contracts) |clause| {
+                if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, clause.expr)) {
+                    emitted = true;
+                    break;
+                }
+            }
+            if (emitted) continue;
+            _ = try self.emitPtrEqualityInstantiationErrorInBlock(inst, decl.body);
+        }
+    }
+
+    fn instantiationHasPtrBearingTypeArg(self: *Checker, inst: FnCallInstantiation) Allocator.Error!bool {
+        for (inst.type_args) |type_arg| {
+            if (try self.containsPtrCycleSafe(type_arg)) return true;
+        }
+        return false;
+    }
+
+    fn appendPtrEqualityInstantiationIfNew(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+    ) Allocator.Error!void {
+        for (seen.items) |existing| {
+            if (existing.callee_decl_index != inst.callee_decl_index) continue;
+            if (!ownerEqual(existing.caller_owner, inst.caller_owner)) continue;
+            if (!fileSpanEqual(existing.call_span, inst.call_span)) continue;
+            if (existing.type_args.len != inst.type_args.len) continue;
+            var same = true;
+            for (existing.type_args, inst.type_args) |lhs, rhs| {
+                if (!equal(lhs, rhs)) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+        try seen.append(self.alloc, inst);
+        try worklist.append(self.alloc, inst);
+    }
+
+    fn enqueueNestedPtrEqualityInstantiations(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+    ) Allocator.Error!void {
+        const sig = self.fn_sigs[inst.callee_decl_index] orelse return;
+        const decl = sig.decl orelse return;
+        for (decl.contracts) |clause| {
+            try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, clause.expr);
+        }
+        try self.enqueueNestedPtrEqualityInstantiationsInBlock(worklist, seen, inst, decl.body);
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInBlock(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        block: ast.Block,
+    ) Allocator.Error!void {
+        for (block.stmts) |stmt| {
+            try self.enqueueNestedPtrEqualityInstantiationsInStmt(worklist, seen, inst, stmt);
+        }
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInStmt(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        stmt: ast.Stmt,
+    ) Allocator.Error!void {
+        switch (stmt) {
+            .let_ => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.value),
+            .return_ => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.value),
+            .defer_ => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.expr),
+            .assign => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.value),
+            .expr => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.expr),
+            .while_ => |node| {
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.cond);
+                try self.enqueueNestedPtrEqualityInstantiationsInBlock(worklist, seen, inst, node.body);
+            },
+            .if_ => |node| try self.enqueueNestedPtrEqualityInstantiationsInIf(worklist, seen, inst, &node),
+        }
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInIf(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        node: *const ast.IfStmt,
+    ) Allocator.Error!void {
+        try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.cond);
+        try self.enqueueNestedPtrEqualityInstantiationsInBlock(worklist, seen, inst, node.then_block);
+        if (node.else_branch) |branch| switch (branch) {
+            .block => |else_block| try self.enqueueNestedPtrEqualityInstantiationsInBlock(worklist, seen, inst, else_block),
+            .if_ => |nested| try self.enqueueNestedPtrEqualityInstantiationsInIf(worklist, seen, inst, nested),
+        };
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInExpr(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        expr: *const ast.Expr,
+    ) Allocator.Error!void {
+        if (self.fn_call_instantiations.get(expr)) |nested| {
+            if (nested.caller_owner == .fn_ and nested.caller_owner.fn_ == inst.callee_decl_index) {
+                var type_args = try self.alloc.alloc(*const Type, nested.type_args.len);
+                for (nested.type_args, 0..) |type_arg, i| {
+                    type_args[i] = try self.instantiateType(.fn_, inst.callee_decl_index, inst.type_args, type_arg);
+                }
+                const propagated = FnCallInstantiation{
+                    .callee_decl_index = nested.callee_decl_index,
+                    .type_args = type_args,
+                    .caller_owner = inst.caller_owner,
+                    .call_span = inst.call_span,
+                };
+                if (try self.instantiationHasPtrBearingTypeArg(propagated)) {
+                    try self.appendPtrEqualityInstantiationIfNew(worklist, seen, propagated);
+                }
+            }
+        }
+
+        switch (expr.*) {
+            .binary => |node| {
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.lhs);
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.rhs);
+            },
+            .unary => |node| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.operand),
+            .call => |node| {
+                for (node.args) |arg| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, arg);
+            },
+            .qualified_call => |node| {
+                for (node.args) |arg| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, arg);
+            },
+            .variant_ctor => |node| {
+                for (node.args) |arg| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, arg);
+            },
+            .match_ => |node| {
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, node.scrutinee);
+                for (node.arms) |arm| try self.enqueueNestedPtrEqualityInstantiationsInArmBody(worklist, seen, inst, arm.body);
+            },
+            .lambda => |node| try self.enqueueNestedPtrEqualityInstantiationsInLambdaBody(worklist, seen, inst, node.body),
+            .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => {},
+        }
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInLambdaBody(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        body: ast.LambdaBody,
+    ) Allocator.Error!void {
+        switch (body) {
+            .expr => |expr| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, expr),
+            .block => |block| {
+                for (block.stmts) |stmt| {
+                    try self.enqueueNestedPtrEqualityInstantiationsInStmt(worklist, seen, inst, stmt);
+                }
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, block.value);
+            },
+        }
+    }
+
+    fn enqueueNestedPtrEqualityInstantiationsInArmBody(
+        self: *Checker,
+        worklist: *std.ArrayList(FnCallInstantiation),
+        seen: *std.ArrayList(FnCallInstantiation),
+        inst: FnCallInstantiation,
+        body: ast.ArmBody,
+    ) Allocator.Error!void {
+        switch (body) {
+            .expr => |expr| try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, expr),
+            .block => |block| {
+                for (block.stmts) |stmt| {
+                    try self.enqueueNestedPtrEqualityInstantiationsInStmt(worklist, seen, inst, stmt);
+                }
+                try self.enqueueNestedPtrEqualityInstantiationsInExpr(worklist, seen, inst, block.value);
+            },
+        }
+    }
+
+    fn emitPtrEqualityInstantiationErrorInBlock(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        block: ast.Block,
+    ) Allocator.Error!bool {
+        for (block.stmts) |stmt| {
+            if (try self.emitPtrEqualityInstantiationErrorInStmt(inst, stmt)) return true;
+        }
+        return false;
+    }
+
+    fn emitPtrEqualityInstantiationErrorInStmt(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        stmt: ast.Stmt,
+    ) Allocator.Error!bool {
+        return switch (stmt) {
+            .let_ => |node| try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.value),
+            .return_ => |node| try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.value),
+            .defer_ => |node| try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.expr),
+            .assign => |node| try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.value),
+            .expr => |node| try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.expr),
+            .while_ => |node| (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.cond)) or
+                (try self.emitPtrEqualityInstantiationErrorInBlock(inst, node.body)),
+            .if_ => |node| blk: {
+                if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.cond)) break :blk true;
+                if (try self.emitPtrEqualityInstantiationErrorInBlock(inst, node.then_block)) break :blk true;
+                if (node.else_branch) |branch| switch (branch) {
+                    .block => |else_block| if (try self.emitPtrEqualityInstantiationErrorInBlock(inst, else_block)) break :blk true,
+                    .if_ => |nested| if (try self.emitPtrEqualityInstantiationErrorInIf(inst, nested)) break :blk true,
+                };
+                break :blk false;
+            },
+        };
+    }
+
+    fn emitPtrEqualityInstantiationErrorInIf(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        node: *const ast.IfStmt,
+    ) Allocator.Error!bool {
+        if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.cond)) return true;
+        if (try self.emitPtrEqualityInstantiationErrorInBlock(inst, node.then_block)) return true;
+        if (node.else_branch) |branch| switch (branch) {
+            .block => |else_block| if (try self.emitPtrEqualityInstantiationErrorInBlock(inst, else_block)) return true,
+            .if_ => |nested| if (try self.emitPtrEqualityInstantiationErrorInIf(inst, nested)) return true,
+        };
+        return false;
+    }
+
+    fn emitPtrEqualityInstantiationErrorInExpr(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        expr: *const ast.Expr,
+    ) Allocator.Error!bool {
+        switch (expr.*) {
+            .binary => |node| {
+                if (node.op == .eq or node.op == .neq) {
+                    if (try self.exprInstantiatesToPtrBearing(inst, node.lhs)) |actual| {
+                        try self.emitPtrEqualityInstantiationError(inst, actual, node.op_span);
+                        return true;
+                    }
+                    if (try self.exprInstantiatesToPtrBearing(inst, node.rhs)) |actual| {
+                        try self.emitPtrEqualityInstantiationError(inst, actual, node.op_span);
+                        return true;
+                    }
+                }
+                return (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.lhs)) or
+                    (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.rhs));
+            },
+            .unary => |node| return self.emitPtrEqualityInstantiationErrorInExpr(inst, node.operand),
+            .call => |node| {
+                for (node.args) |arg| {
+                    if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, arg)) return true;
+                }
+                return false;
+            },
+            .qualified_call => |node| {
+                for (node.args) |arg| {
+                    if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, arg)) return true;
+                }
+                return false;
+            },
+            .variant_ctor => |node| {
+                for (node.args) |arg| {
+                    if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, arg)) return true;
+                }
+                return false;
+            },
+            .match_ => |node| {
+                if (try self.emitPtrEqualityInstantiationErrorInExpr(inst, node.scrutinee)) return true;
+                for (node.arms) |arm| {
+                    if (try self.emitPtrEqualityInstantiationErrorInArmBody(inst, arm.body)) return true;
+                }
+                return false;
+            },
+            .lambda => |node| return self.emitPtrEqualityInstantiationErrorInLambdaBody(inst, node.body),
+            .int_lit, .float_lit, .bool_lit, .str_lit, .ident, .result_ref => return false,
+        }
+    }
+
+    fn emitPtrEqualityInstantiationErrorInLambdaBody(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        body: ast.LambdaBody,
+    ) Allocator.Error!bool {
+        return switch (body) {
+            .expr => |expr| try self.emitPtrEqualityInstantiationErrorInExpr(inst, expr),
+            .block => |block| blk: {
+                for (block.stmts) |stmt| {
+                    if (try self.emitPtrEqualityInstantiationErrorInStmt(inst, stmt)) break :blk true;
+                }
+                break :blk try self.emitPtrEqualityInstantiationErrorInExpr(inst, block.value);
+            },
+        };
+    }
+
+    fn emitPtrEqualityInstantiationErrorInArmBody(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        body: ast.ArmBody,
+    ) Allocator.Error!bool {
+        return switch (body) {
+            .expr => |expr| try self.emitPtrEqualityInstantiationErrorInExpr(inst, expr),
+            .block => |block| blk: {
+                for (block.stmts) |stmt| {
+                    if (try self.emitPtrEqualityInstantiationErrorInStmt(inst, stmt)) break :blk true;
+                }
+                break :blk try self.emitPtrEqualityInstantiationErrorInExpr(inst, block.value);
+            },
+        };
+    }
+
+    fn exprInstantiatesToPtrBearing(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        expr: *const ast.Expr,
+    ) Allocator.Error!?*const Type {
+        const template = self.expr_types.get(expr) orelse return null;
+        const substituted = try self.instantiateType(.fn_, inst.callee_decl_index, inst.type_args, template);
+        if (try self.containsPtrCycleSafe(substituted)) return substituted;
+        return null;
+    }
+
+    fn emitPtrEqualityInstantiationError(
+        self: *Checker,
+        inst: FnCallInstantiation,
+        actual: *const Type,
+        operator_span: Span,
+    ) Allocator.Error!void {
+        const err = TypeError{ .eq_unsupported_type = .{
+            .actual = actual,
+            .span = self.fileSpanForDecl(inst.callee_decl_index, operator_span),
+            .fn_name_span = self.ownerNameSpan(inst.caller_owner),
+            .note = "instantiation with ptr-bearing type forbids `==`/`!=`; compare with ptr_eq",
+            .call_span = inst.call_span,
+        } };
+        switch (inst.caller_owner) {
+            .fn_ => |decl_index| try self.pushBodyError(decl_index, err),
+            .enum_ => |decl_index| try self.pushSigError(decl_index, err),
+            .none => try self.file_errors.append(self.alloc, err),
+        }
+    }
+
     fn classifyDeferredHashMapKey(
         self: *Checker,
         key_type: *const Type,
@@ -4084,6 +4539,11 @@ const Checker = struct {
         return self.containsCollectionInner(ty, &stack);
     }
 
+    fn containsPtrCycleSafe(self: *Checker, ty: *const Type) Allocator.Error!bool {
+        var stack: std.ArrayList(EnumCollectionKey) = .empty;
+        return self.containsPtrInner(ty, &stack);
+    }
+
     fn containsCollectionInner(
         self: *Checker,
         ty: *const Type,
@@ -4091,7 +4551,7 @@ const Checker = struct {
     ) Allocator.Error!bool {
         return switch (ty.*) {
             .builtin_vec, .builtin_hashmap => true,
-            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .fn_, .type_param, .self_marker, .err_ => false,
+            .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .fn_, .type_param, .self_marker, .err_ => false,
             .enum_ => |enum_ty| blk: {
                 for (enum_ty.type_args) |arg| {
                     if (try self.containsCollectionInner(arg, stack)) break :blk true;
@@ -4108,6 +4568,46 @@ const Checker = struct {
                     for (variant.payload_types) |payload_template| {
                         const payload_ty = try self.instantiateType(.enum_, enum_ty.decl_index, enum_ty.type_args, payload_template);
                         if (try self.containsCollectionInner(payload_ty, stack)) break :blk true;
+                    }
+                }
+                break :blk false;
+            },
+        };
+    }
+
+    fn containsPtrInner(
+        self: *Checker,
+        ty: *const Type,
+        stack: *std.ArrayList(EnumCollectionKey),
+    ) Allocator.Error!bool {
+        return switch (ty.*) {
+            .ptr_ => true,
+            .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .self_marker, .err_ => false,
+            .builtin_vec => |vec_ty| try self.containsPtrInner(vec_ty.elem, stack),
+            .builtin_hashmap => |map_ty| (try self.containsPtrInner(map_ty.key, stack)) or
+                (try self.containsPtrInner(map_ty.value, stack)),
+            .fn_ => |fn_ty| blk: {
+                for (fn_ty.params) |param| {
+                    if (try self.containsPtrInner(param, stack)) break :blk true;
+                }
+                break :blk try self.containsPtrInner(fn_ty.return_type, stack);
+            },
+            .enum_ => |enum_ty| blk: {
+                for (enum_ty.type_args) |arg| {
+                    if (try self.containsPtrInner(arg, stack)) break :blk true;
+                }
+                const key: EnumCollectionKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
+                for (stack.items) |existing| {
+                    if (enumCollectionKeyEqual(existing, key)) break :blk false;
+                }
+                try stack.append(self.alloc, key);
+                defer _ = stack.pop();
+
+                const enum_info = self.enum_infos[enum_ty.decl_index] orelse break :blk false;
+                for (enum_info.variants) |variant| {
+                    for (variant.payload_types) |payload_template| {
+                        const payload_ty = try self.instantiateType(.enum_, enum_ty.decl_index, enum_ty.type_args, payload_template);
+                        if (try self.containsPtrInner(payload_ty, stack)) break :blk true;
                     }
                 }
                 break :blk false;
@@ -4145,7 +4645,7 @@ pub fn equal(a: *const Type, b: *const Type) bool {
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
 
     return switch (a.*) {
-        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+        .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |ax| switch (b.*) {
             .type_param => |bx| ax.owner == bx.owner and ax.decl_index == bx.decl_index and ax.param_index == bx.param_index,
             else => unreachable,
@@ -4188,7 +4688,7 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
     if (std.meta.activeTag(expected.*) != std.meta.activeTag(actual.*)) return false;
 
     return switch (expected.*) {
-        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => true,
+        .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => true,
         .type_param => |expected_param| switch (actual.*) {
             .type_param => |actual_param| expected_param.owner == actual_param.owner and
                 expected_param.decl_index == actual_param.decl_index and
@@ -4232,7 +4732,7 @@ fn acceptsExpectedType(expected: *const Type, actual: *const Type) bool {
 fn typeContainsSelf(ty: *const Type) bool {
     return switch (ty.*) {
         .self_marker => true,
-        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .err_ => false,
+        .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .type_param, .err_ => false,
         .enum_ => |enum_ty| blk: {
             for (enum_ty.type_args) |arg| {
                 if (typeContainsSelf(arg)) break :blk true;
@@ -4285,7 +4785,7 @@ pub fn instantiate(
     template: *const Type,
 ) Allocator.Error!*const Type {
     return switch (template.*) {
-        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => template,
+        .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => template,
         .type_param => |type_param| if (type_param.owner == owner and type_param.decl_index == decl_index)
             type_args[type_param.param_index]
         else blk: {
@@ -4343,6 +4843,27 @@ pub fn instantiate(
     };
 }
 
+pub fn containsPtr(ty: *const Type) bool {
+    return switch (ty.*) {
+        .ptr_ => true,
+        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .type_param, .self_marker, .err_ => false,
+        .enum_ => |enum_ty| blk: {
+            for (enum_ty.type_args) |arg| {
+                if (containsPtr(arg)) break :blk true;
+            }
+            break :blk false;
+        },
+        .builtin_vec => |vec_ty| containsPtr(vec_ty.elem),
+        .builtin_hashmap => |map_ty| containsPtr(map_ty.key) or containsPtr(map_ty.value),
+        .fn_ => |fn_ty| blk: {
+            for (fn_ty.params) |param| {
+                if (containsPtr(param)) break :blk true;
+            }
+            break :blk containsPtr(fn_ty.return_type);
+        },
+    };
+}
+
 pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) !void {
     switch (t.*) {
         .i64_ => try w.writeAll("i64"),
@@ -4350,6 +4871,7 @@ pub fn formatType(t: *const Type, module: *const ast.Module, w: *std.Io.Writer) 
         .f64_ => try w.writeAll("f64"),
         .bool_ => try w.writeAll("bool"),
         .str_ => try w.writeAll("str"),
+        .ptr_ => try w.writeAll("ptr"),
         .allocator_ => try w.writeAll("allocator"),
         .unit_ => try w.writeAll("unit"),
         .self_marker => try w.writeAll("Self"),
@@ -4538,6 +5060,22 @@ fn isSupportedHashMapKey(ty: *const Type) bool {
     };
 }
 
+fn ffiParamMarshalable(ty: *const Type) bool {
+    return switch (ty.*) {
+        .i64_, .u64_, .f64_, .bool_, .ptr_, .str_ => true,
+        .err_ => true,
+        else => false,
+    };
+}
+
+fn ffiReturnMarshalable(ty: *const Type) bool {
+    return switch (ty.*) {
+        .i64_, .u64_, .f64_, .bool_, .ptr_, .unit_ => true,
+        .err_ => true,
+        else => false,
+    };
+}
+
 fn hasHashMapUnsupportedKeyError(errors: []const TypeError, key_type: *const Type) bool {
     for (errors) |err| switch (err) {
         .hashmap_unsupported_key => |payload| {
@@ -4582,6 +5120,10 @@ fn ownerEqual(a: DeferredHashMapKeyOwner, b: DeferredHashMapKeyOwner) bool {
     };
 }
 
+fn fileSpanEqual(a: FileSpan, b: FileSpan) bool {
+    return a.file == b.file and a.span.start == b.span.start and a.span.end == b.span.end;
+}
+
 fn enumCollectionKeyEqual(a: anytype, b: @TypeOf(a)) bool {
     if (a.decl_index != b.decl_index) return false;
     if (a.type_args.len != b.type_args.len) return false;
@@ -4606,6 +5148,13 @@ fn exprSpan(expr: *const ast.Expr) Span {
         .qualified_call => |node| node.span,
         .variant_ctor => |node| node.span,
         .match_ => |node| node.span,
+    };
+}
+
+fn typeExprSpan(type_expr: ast.TypeExpr) Span {
+    return switch (type_expr) {
+        .ident => |node| node.span,
+        .fn_ => |node| node.span,
     };
 }
 

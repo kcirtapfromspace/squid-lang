@@ -1,0 +1,14 @@
+extern fn cos(x: f64) -> f64 !ffi from "m"
+extern fn malloc(n: u64) -> ptr !ffi from "c"
+
+fn main() !ffi -> i64 {
+    let x = cos(0.0)
+    let p = malloc(8u)
+    if x == 1.0 {
+        if ptr_is_null(p) {
+            return 0
+        }
+        return 42
+    }
+    return 0
+}

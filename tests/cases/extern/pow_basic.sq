@@ -1,0 +1,9 @@
+extern fn pow(x: f64, y: f64) -> f64 !ffi from "m"
+
+fn main() !ffi -> i64 {
+    let x = pow(2.0, 10.0)
+    if x == 1024.0 {
+        return 42
+    }
+    return 0
+}

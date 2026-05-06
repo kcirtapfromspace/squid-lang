@@ -115,6 +115,7 @@ fn importedPublicLoc(
         if (!directlyImported(ctx, file_id, other_file)) continue;
         total += switch (decl) {
             .fn_ => |fn_decl| signatureLoc(sourceForGraph(ctx, source, other_file), fn_decl),
+            .extern_fn => |extern_decl| locForSpan(sourceForGraph(ctx, source, other_file), extern_decl.span),
             .enum_ => |enum_decl| locForSpan(sourceForGraph(ctx, source, other_file), enum_decl.span),
             .trait_ => |trait_decl| locForSpan(sourceForGraph(ctx, source, other_file), trait_decl.span),
             .impl, .import => 0,

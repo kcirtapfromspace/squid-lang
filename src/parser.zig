@@ -122,6 +122,10 @@ const Parser = struct {
                         try decls.append(self.alloc, .{ .import = try self.parseImportDecl() });
                     }
                 },
+                .kw_extern => {
+                    seen_non_import_decl = true;
+                    try decls.append(self.alloc, .{ .extern_fn = try self.parseExternFnDecl() });
+                },
                 .kw_fn => {
                     seen_non_import_decl = true;
                     try decls.append(self.alloc, .{ .fn_ = try self.parseFnDecl() });
@@ -169,6 +173,58 @@ const Parser = struct {
             .path = try self.decodeStringLiteral(path_token.span),
             .path_span = path_token.span,
             .span = spanFromTo(import_token.span, path_token.span),
+        };
+    }
+
+    fn parseExternFnDecl(self: *Parser) Allocator.Error!ast.ExternFnDecl {
+        const extern_token = self.advanceRaw();
+        if (!self.matchRaw(.kw_fn)) {
+            try self.addError(.unexpected_token, self.currentRaw().span);
+        }
+
+        const name = try self.parseRequiredIdentOrDummy(.expected_ident);
+
+        var params: []const ast.Param = &.{};
+        if (self.matchRaw(.lparen)) {
+            params = try self.parseParamList();
+        } else {
+            try self.addError(.expected_lparen, self.currentRaw().span);
+            self.recoverFnHeader();
+        }
+
+        if (!self.matchRaw(.arrow)) {
+            try self.addError(.expected_arrow, self.currentRaw().span);
+        }
+
+        const return_type = try self.parseTypeOrDummy();
+        const effects = try self.parseEffects();
+
+        if (!self.matchRaw(.kw_from)) {
+            try self.addError(.unexpected_token, self.currentRaw().span);
+        }
+
+        var library: []const u8 = &.{};
+        var library_span = self.currentRaw().span;
+        if (!self.atRaw(.str_lit)) {
+            try self.addError(.expected_import_path, self.currentRaw().span);
+        } else {
+            const library_token = self.advanceRaw();
+            library_span = library_token.span;
+            library = try self.decodeStringLiteral(library_token.span);
+            if (library.len == 0) {
+                try self.addError(.expected_import_path, library_token.span);
+            }
+        }
+
+        return .{
+            .name = name.name,
+            .name_span = name.span,
+            .params = params,
+            .return_type = return_type,
+            .effects = effects,
+            .library = library,
+            .library_span = library_span,
+            .span = spanFromTo(extern_token.span, library_span),
         };
     }
 

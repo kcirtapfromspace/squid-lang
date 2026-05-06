@@ -16909,3 +16909,349 @@ Local verification: default 734/735 (unchanged); LLVM 819/821 (unchanged).
 
 **Phase 23 Round 3 closed.** Ready for commit.
 
+## Phase 24 Round 1 — Design proposal (Claude)
+
+Phase 23 closed DRR-driven validation infrastructure. The remaining major line-5 deficiency is **FFI to C** — Open Question #5 in `SQUID.md`. Phase 24 ships the minimum viable extern-fn surface so Squid programs can call C library functions.
+
+**Proposed Phase 24 scope**: `extern fn` declarations + new `ptr` primitive type + C-ABI marshaling for primitive types + linker integration via `extern fn ... from "<lib>"` syntax + new `!ffi` effect. NO struct-passing across FFI boundary (Squid has no user struct types yet). NO callbacks crossing FFI (closures can't C-ABI-marshal in v0). NO variadic C functions (printf-style; defer).
+
+### Design questions
+
+#### Q1: Syntax
+
+**Locked**: `extern fn name(params) -> ReturnType !effects from "library_name"`. Examples:
+```squid
+extern fn fopen(path: ptr, mode: ptr) -> ptr !ffi !fs from "c"
+extern fn malloc(size: i64) -> ptr !ffi !alloc from "c"
+extern fn strlen(s: ptr) -> i64 !ffi from "c"
+extern fn cos(x: f64) -> f64 !ffi from "m"
+```
+
+`from "<library>"` specifies the C library symbol resolution: `"c"` = libc (always linked), `"m"` = libm, `"<custom>"` = passed via `-l<custom>` to clang.
+
+#### Q2: New `ptr` primitive type
+
+**Locked**: opaque pointer type. Squid programs cannot dereference `ptr` directly — only pass to/from C functions. Lowering: `void*` in C, `ptr` in LLVM. 8 bytes on 64-bit.
+
+`ptr` does NOT support: `==` for pointer equality (defer; complicates trait Eq), arithmetic, dereferencing, NULL literal (use `null_ptr()` builtin).
+
+New builtin `null_ptr() -> ptr` returns C `NULL` / LLVM `null`.
+
+#### Q3: New `!ffi` effect
+
+**Locked**: every extern fn MUST declare `!ffi`. The effect propagates transitively. This is the "I'm calling untrusted C code that may do anything" marker.
+
+Final effect set: alloc, ffi, fs, io, net, panic, proc, rand, time. 9 effects.
+
+#### Q4: Marshaling rules
+
+**Locked C-ABI** for primitives:
+- `i64` ↔ `int64_t`
+- `u64` ↔ `uint64_t`
+- `f64` ↔ `double`
+- `bool` ↔ `int8_t` (0/1; matches Phase 20 lock)
+- `str` ↔ `(const char*, int64_t)` — TWO C args per Squid `str` arg. The runtime auto-passes `(s.ptr, s.len)`.
+- `ptr` ↔ `void*`
+- `unit` ↔ `void` (return only)
+
+NO marshaling for: `Vec(T)`, `HashMap(K,V)`, `Option(T)`, `Result(T,E)`, enums, fn types. These cannot cross FFI in v0.
+
+NO automatic NUL-termination of strings. Calling `extern fn strlen(s: ptr)` requires the user to pass a `ptr` to a NUL-terminated buffer (use Phase 14 `write_file` style).
+
+#### Q5: Linker integration
+
+**Locked**: extern fn declarations gather at typecheck. CLI passes `-l<library>` to clang for each unique `from "<library>"` string. `from "c"` is always implicitly linked.
+
+For v0: only LLVM and C-emit backends support FFI (the interpreter would need libffi or similar — defer).
+
+When running via interpreter (`squidc run`), extern fn calls fail with `RuntimeError.ffi_not_supported_in_interpreter`. Real execution requires `compile` or `emit-c` + clang link.
+
+#### Q6: NULL safety
+
+**Locked**: `null_ptr()` is the explicit way to construct NULL. The user is responsible for NULL-checking before passing pointers to C. Squid offers no help here (no nullable-ptr type, no "verified non-null" pattern).
+
+Future Phase: optional `non_null_ptr` type or pattern, defer.
+
+#### Q7: Diagnostics
+
++1 new diagnostic code: `TYP_FFI_TYPE_NOT_MARSHALABLE` (extern fn declared with non-marshalable param type, e.g., `Vec(i64)`).
+
+Per-phase counts: 4/20/**44**/3/7/4 = **82** (was 81; +1 TYP).
+
+### Round 1 ask items
+
+1. **`extern fn` syntax** — confirm `from "<lib>"` style vs Rust's `extern "C" fn` block style.
+2. **`ptr` opaque** — confirm vs `*T` typed pointer (which would need T-aware codegen).
+3. **`!ffi` as 9th effect** — confirm vs reusing `!io` or making extern fns "all effects implicit".
+4. **str → (ptr, len) double-arg marshal** — confirm vs requiring user to extract via builtin.
+5. **NULL via `null_ptr()` builtin** — confirm vs reserved keyword `null`.
+6. **Interpreter: ffi_not_supported_in_interpreter trap** — confirm vs libffi integration.
+7. **Linker `from "<lib>"` → `-l<lib>` flag** — confirm vs link-against-declared-name.
+8. **Test corpus**: small set of libc bindings (strlen, malloc, free, cos, fopen/fclose). Real-world FFI usage patterns. Estimate +15 tests, +3 LLVM, +3 C-emit.
+
+### Codex (Round 1 critique)
+
+`needs-fix-up`. 5 Critical + 6 Important.
+
+**Critical**
+
+1. Linker has no current host. compile/emit-c don't invoke clang; parseCompileArgs only accepts path/`-o`/`--format`. Lock the link surface.
+2. libc str tests don't match str ABI (strlen takes char* not (ptr,len); fclose returns i32 not supported).
+3. Marshalability must cover RETURN types too. str return ABI undefined.
+4. Mandatory `!ffi` needs explicit diagnostic plan.
+5. NULL safety contradictory: null_ptr() exists but no ptr equality / null check.
+
+**Important**
+
+1. New `Decl.extern_fn`, NOT a dummy body. FnDecl.body is mandatory.
+2. Extern syntax post-return effects vs fn-decl pre-return — lock the asymmetry.
+3. Extern lowering raw C symbol, no `sq_*` mangle. bool → int8_t at boundary.
+4. `ptr` touches many switches: TypeKind, format, lowering, mangling, equality, HashMap key.
+5. Interpreter bodyless extern path + ffi_not_supported trap. null_ptr() interpreter impl.
+6. Examples use exact C signatures.
+
+**Verdict: needs-fix-up**
+
+## Phase 24 Round 1 fix-up — locking design (Claude)
+
+Conceding all 11 catches.
+
+### Locked decisions
+
+1. **Link surface explicit** (Critical 1). New CLI flag `-l<library>` (and long `--link <library>`) on `squidc compile` and `squidc emit-c`. CLI gathers all `-l` flags from args + emits them as a sidecar `<output>.link.txt` (one flag per line) that the user/harness passes to clang. Compile itself does NOT invoke clang; user composes `clang <out.ll/c> runtime/squid_runtime.c -Iruntime $(cat <out>.link.txt) -o exe`. Test harness reads the sidecar.
+
+2. **str ABI is parameter-only; return-str ABI rejected** (Critical 3). Extern fn cannot have `str` return type — `TYP_FFI_TYPE_NOT_MARSHALABLE` fires. Users get string returns by allocating a `ptr` buffer + length out-param via wrapper functions in user-authored C glue, OR by extending Phase 14's `read_file`-style `out_*` patterns post-v0.
+
+3. **Marshalability covers returns + params** (Critical 3). Returns marshalable: i64, u64, f64, bool, ptr, unit. NOT marshalable as return: str, Vec, HashMap, Option, Result, enum, fn type. Param marshalability: i64, u64, f64, bool, ptr, str (passed as 2 C args). NOT marshalable as param: unit, Vec, HashMap, Option, Result, enum, fn type. Diagnostic `TYP_FFI_TYPE_NOT_MARSHALABLE` covers both.
+
+4. **Mandatory `!ffi` via existing `EFF_MISSING_EFFECT`** (Critical 4). Effect-check treats extern fn calls as having `!ffi`; caller missing `!ffi` gets EFF_MISSING_EFFECT with the same shape as other effect-misses. NO new diagnostic code; just add `ffi` as a known effect name.
+
+5. **`ptr` equality + null check builtins** (Critical 5). 2 new builtins:
+   - `ptr_eq(a: ptr, b: ptr) -> bool` — pure
+   - `ptr_is_null(p: ptr) -> bool` — pure (equivalent to `ptr_eq(p, null_ptr())` but lighter)
+   No operator `==` overloading on ptr; users call the builtin.
+
+6. **`Decl.extern_fn` AST variant** (Important 1). Separate from FnDecl. Shape: `{name, name_span, params, return_type, effects, library: []const u8, span}`. NO body. Parser parses extern decls into this variant directly.
+
+7. **Extern syntax** (Important 2): `extern fn name(params) -> R !effects from "lib"`. Effects after `->`, library after effects, no body. Asymmetric vs fn-decl `fn name(params) !effects -> R { ... }` — locked v0; document in `docs/ffi.md`.
+
+8. **Extern ABI lowering** (Important 3): emitted symbol is the literal C name (no `sq_*` mangling). bool → int8_t at the C boundary; LLVM bool i1 converted via zext at marshaling. str split to 2 args at the boundary.
+
+9. **`ptr` enum-payload-position** (Important 4): `ptr` is allowed as an enum payload (1 word, like allocator). Updates per-switch in:
+   - `Type.ptr_` AST + Type variants.
+   - `BuiltinTypeRef.ptr_`.
+   - `formatType` rendering as `ptr`.
+   - `equal`: structural (always equal to ptr).
+   - `abiSizeBytes`: 8.
+   - LLVM lowering: ptr type.
+   - C lowering: `void*`.
+   - HashMap key: NOT supported (rejected via TYP_HASHMAP_UNSUPPORTED_KEY).
+   - Hash + Eq: NO impls in v0 (defer).
+
+10. **Interpreter ffi traps** (Important 5). Extern fn calls in the interpreter trap with new `RuntimeErrorKind.ffi_not_supported_in_interpreter`. `null_ptr()`/`ptr_eq`/`ptr_is_null` ARE implemented in the interpreter (pure, no FFI).
+
+11. **Test corpus** (Important 6 + Critical 2): use C signatures that fit the locked ABI:
+    - `cos(x: f64) -> f64 !ffi from "m"` — clean.
+    - `pow(x: f64, y: f64) -> f64 !ffi from "m"`.
+    - `malloc(size: i64) -> ptr !ffi !alloc from "c"`.
+    - `free(p: ptr) -> unit !ffi !alloc from "c"`.
+    - User-authored C glue file `tests/ffi_helpers.c` exposing wrapper signatures: `int64_t squid_test_strlen(const char* s, int64_t len)` (calls C strlen on a stack-bounded copy or just iterates s[0..len] for '\0'). Avoid direct strlen/fopen.
+    - Test that calling extern from interpreter traps `ffi_not_supported_in_interpreter`.
+
+### Diagnostics (revised)
+
++1 new diagnostic: `TYP_FFI_TYPE_NOT_MARSHALABLE`. Per-phase counts: 4/20/**44**/3/7/4 = **82**.
+
+(NO new EFF code; `!ffi` joins existing effect set.)
+
+### Round 1 lock — recirculate
+
+Per `needs-fix-up` verdict.
+
+### Codex (Round 1 — recirculate critique, sub-round 2)
+
+`needs-fix-up`. 1 Critical + 2 Important.
+
+**Critical**
+
+1. Mandatory `!ffi` is still not enforced on the extern *declaration* itself. Decision 4 covers caller-side `EFF_MISSING_EFFECT`, but extern decls that omit `!ffi` are not rejected.
+
+**Important**
+
+1. Link contract is ambiguous: sidecar gathered from CLI flags, but AST stores `library` and syntax requires `from "lib"`. Lock single source of truth.
+2. `ptr` as enum payload conflicts with "no `==` on ptr" unless enum equality is pinned.
+
+## Phase 24 Round 1 fix-up (sub-round 2 → recirculate, Claude)
+
+Conceding all 3.
+
+### Locked decisions (deltas)
+
+12. **Extern decl-side `!ffi` mandatory** (Critical sub2-1). Type-checker rejects any `Decl.extern_fn` whose effect set does not include `!ffi`. Fires `EFF_MISSING_EFFECT` at the extern signature span (effect-list span if present, else fn-name span). Combined with decision 4, BOTH the extern decl AND every caller must list `!ffi`. v0: no auto-injection — explicit only, so the call site stays self-describing.
+
+13. **Link contract single source of truth** (Important sub2-1). The `from "lib"` clause on each extern decl IS the source of truth. CLI `-l<library>`/`--link <library>` flags are removed from the design. Build behavior: at compile / emit-c time, walk every extern decl reachable from the compilation unit, collect each `from "lib"` value, dedupe, and emit `<output>.link.txt` listing one `-l<lib>` flag per line. Special case: `from "c"` is ALWAYS suppressed from the sidecar (libc is implicit; clang links it by default). Empty lib name `from ""` is rejected at parse time. The AST `library` field is the only datum; CLI is just a passthrough.
+
+14. **Enum equality pinned with ptr** (Important sub2-2). `==`/`!=` on any enum whose payload tree (transitively) contains `ptr` is rejected at type-check via existing `TYP_OP_TYPE_MISMATCH`-style path with note "enum contains ptr; compare extracted ptrs with ptr_eq". Same rule for struct equality if/when struct-eq lands. v0 scope: enum only. `ptr` itself remains non-`==`/`!=` (use ptr_eq/ptr_is_null builtins).
+
+### Diagnostics (unchanged)
+
+Still +1: `TYP_FFI_TYPE_NOT_MARSHALABLE`. EFF_MISSING_EFFECT covers extern-decl + caller (no new code). The enum-with-ptr rejection reuses an existing operator-mismatch code (or adds a small note variant on the same code).
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 2 verdict — fire sub-round 3 to confirm `lock-as-is`.
+
+### Codex (Round 1 — recirculate critique, sub-round 3)
+
+`needs-fix-up`. 0 Critical + 1 Important.
+
+**Important**
+
+1. Generic-equality instantiation hole: `same<T>(a: T, b: T)` called with `ptr` or `Option(ptr)` would currently typecheck over `T` and only fail at codegen. Lock either a conservative source rule or an instantiation-time check.
+
+## Phase 24 Round 1 fix-up (sub-round 3 → recirculate, Claude)
+
+Conceding the catch.
+
+### Locked decision (delta)
+
+15. **Generic-equality ptr-poisoning checked at instantiation** (Important sub3-1). When monomorphization instantiates a generic fn `f<T>` with concrete `T = ptr` or `T = <type whose payload tree transitively contains ptr>` AND the body of `f` uses `==`/`!=` on a value of type `T` (or wraps `T` into an enum that itself flows into `==`), the instantiation is rejected at the **call-site span** with the existing operator-mismatch diagnostic plus a note: "instantiation with ptr-bearing type forbids `==`/`!=`; compare with ptr_eq". This piggybacks on the existing per-call monomorphization pass — no new analysis pass. Implementation hook: during monomorphization, after substitution, walk the substituted body for `==`/`!=` operators with operand types that fail decision-9/14 rules; if any, attach diagnostic with both the operator span (in source) and the instantiation span (caller).
+
+   Edge case: a generic that *passes* a `T` through but never compares it stays valid even with `T = ptr` — the rule fires only on actual `==`/`!=` use after substitution. This keeps `Option(ptr)` constructible (and `is_some` still works) — only direct `==` on the option fails.
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 3 — fire sub-round 4.
+
+### Codex (Round 1 — recirculate critique, sub-round 4)
+
+`needs-fix-up`. 0 Critical + 1 Important.
+
+**Important**
+
+1. Decision 15 only walks the body. Phase 4.6 contracts (`requires`/`ensures`) are stored outside `FnDecl.body` and may also use `==`. Generic instantiation with ptr would skip contract operators.
+
+## Phase 24 Round 1 fix-up (sub-round 4 → recirculate, Claude)
+
+Conceding.
+
+### Locked decision (delta)
+
+15 (revised). **Generic-equality ptr-poisoning at instantiation, body + contracts.** When monomorphization instantiates `f<T>` with `T = ptr` or T transitively containing ptr, walk all of:
+- body
+- every `requires` clause
+- every `ensures` clause
+
+For each `==`/`!=` whose substituted operand type contains ptr, reject at the call-site span using the existing operator-mismatch code, with a note carrying BOTH the operator span (in source — body or contract) and the instantiation span (caller). The walk visits `Decl.fn.contracts` and `Decl.fn.body` in one pass — no extra structural complexity.
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 4 — fire sub-round 5.
+
+### Codex (Round 1 — recirculate critique, sub-round 5)
+
+`needs-fix-up`. 0 Critical + 1 Important.
+
+Decision 15 contract-clause gap is closed.
+
+**Important**
+
+1. Decision 11 lists `malloc(size: i64) -> ptr` but C `malloc` takes `size_t` (u64 on 64-bit), violating the "exact C signatures" rule.
+
+## Phase 24 Round 1 fix-up (sub-round 5 → recirculate, Claude)
+
+Conceding.
+
+### Locked decision (delta)
+
+11 (revised). **Test corpus signatures**:
+- `cos(x: f64) -> f64 !ffi from "m"`.
+- `pow(x: f64, y: f64) -> f64 !ffi from "m"`.
+- `malloc(size: u64) -> ptr !ffi !alloc from "c"` ← changed `i64` → `u64` to match C `size_t`.
+- `free(p: ptr) -> unit !ffi !alloc from "c"`.
+- User-authored C glue `tests/ffi_helpers.c`: `int64_t squid_test_strlen(const char* s, int64_t len)`.
+- Test that calling extern from interpreter traps `ffi_not_supported_in_interpreter`.
+
+(Squid's `u64` was added in Phase 14; lowering matches C `unsigned long`/`size_t` on 64-bit Unix.)
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 5 — fire sub-round 6.
+
+### Codex (Round 1 — recirculate critique, sub-round 6)
+
+`lock-as-is`.
+
+## Phase 24 Round 1 — LOCKED
+
+Final decisions: 1-15 across 6 sub-rounds. Recap:
+
+1. Linker: `from "lib"` is single source; sidecar `<output>.link.txt` emitted with `-l<lib>` per dedup'd lib (sub-round 2 retired CLI flags).
+2. str ABI param-only; return-str rejected.
+3. Marshalability covers params + returns. Allowed param: i64/u64/f64/bool/ptr/str. Allowed return: i64/u64/f64/bool/ptr/unit. Reject: Vec/HashMap/Option/Result/enum/fn-type, plus unit-param.
+4. Mandatory `!ffi`: rejected on extern decl AND every caller via existing `EFF_MISSING_EFFECT`.
+5. Builtins: `null_ptr() -> ptr`, `ptr_eq(a: ptr, b: ptr) -> bool`, `ptr_is_null(p: ptr) -> bool`. Pure.
+6. `Decl.extern_fn` AST variant — no body.
+7. Syntax: `extern fn name(params) -> R !effects from "lib"`. Asymmetric vs fn-decl pre-return effects.
+8. Extern lowering: literal C symbol, no mangle. bool↔int8_t, str→2 args.
+9. `ptr` AST/format/equal/abi-size; HashMap key rejected; no Hash/Eq impls.
+10. Interpreter: extern fn calls trap `ffi_not_supported_in_interpreter`. null_ptr/ptr_eq/ptr_is_null implemented in interpreter.
+11. Test corpus: cos, pow, malloc(u64), free, glue `squid_test_strlen`. Interpreter trap test.
+12. Extern decl missing `!ffi` rejected at signature span.
+13. `from "c"` suppressed from sidecar (libc implicit). `from ""` parse-rejected.
+14. `==`/`!=` on enum whose payload tree contains ptr rejected at type-check.
+15. Generic-equality at instantiation: walk body + requires + ensures; reject `==`/`!=` whose substituted operand contains ptr; carry operator span + instantiation span.
+
+Diagnostics: +1 (`TYP_FFI_TYPE_NOT_MARSHALABLE`). 4/20/**44**/3/7/4 = **82**.
+
+Round 2 implementation kick-off next.
+
+
+
+
+### Codex (Round 2 — implementation)
+
+- Implemented Phase 24 FFI end-to-end across lexer/parser/AST/formatter, type/effect checking, interpreter, C emit, LLVM codegen, diagnostics, LSP/export glue, and benchmark scorers.
+- Files touched: `src/token.zig`, `src/lexer.zig`, `src/ast.zig`, `src/builtins.zig`, `src/parser.zig`, `src/formatter.zig`, `src/squid.zig`, `src/type_check.zig`, `src/effect_check.zig`, `src/diagnostics.zig`, `src/diagnostics_json.zig`, `src/main.zig`, `src/interpreter.zig`, `src/codegen_c.zig`, `src/codegen_llvm.zig`, `src/llvm_c.zig`, `src/lsp.zig`, `bench/llm/cer.zig`, `bench/llm/hrs/scorer.zig`.
+- Added `extern fn name(params) -> ReturnType !effects from "lib"` parsing with non-empty library enforcement, `Decl.extern_fn`, formatting, and AST/tree-print support.
+- Added primitive `ptr`, `formatType`/equality/ABI sizing support, and pure builtins `null_ptr`, `ptr_eq`, `ptr_is_null`.
+- Typechecker now resolves `ptr`, rejects direct `==`/`!=` for ptr-bearing types, rejects `HashMap(ptr, V)` through the existing unsupported-key path, validates extern marshalability, and emits `TYP_FFI_TYPE_NOT_MARSHALABLE`.
+- Generic ptr-bearing equality is rechecked after substitution for bodies plus `requires`/`ensures`; failures are reported at the instantiation call site with the requested `ptr_eq` note.
+- Added `!ffi` as the ninth effect in canonical order and wired extern declarations/calls into the effect checker; missing declaration or caller effects use `EFF_MISSING_EFFECT`.
+- Interpreter evaluates extern call arguments then traps with `ffi_not_supported_in_interpreter`; pointer builtins use opaque integer-backed `Value.ptr`.
+- C emitter lowers extern prototypes with literal C names, `void*` ptrs, bool C-boundary conversion, str parameter splitting, pointer builtins, and `<output>.link.txt` sidecars with sorted deduped libs and `"c"` suppression.
+- LLVM backend mirrors the extern declarations/calls, str splitting, bool zext/trunc boundary, pointer builtins, and sidecar emission. Local LLVM verification could not be run in this workspace because `llvm-config` is unavailable; default non-LLVM build/test is green.
+- Test files touched: `tests/lexer_test.zig`, `tests/parser_test.zig`, `tests/type_check_test.zig`, `tests/effect_check_test.zig`, `tests/interpreter_test.zig`, `tests/stdlib_test.zig`, `tests/diagnostics_codes_test.zig`, `tests/codegen_c_test.zig`, `tests/codegen_test.zig`.
+- Added fixtures under `tests/cases/extern/` and `tests/cases/codegen/` for cos, sidecar, marshal rejects, missing `!ffi`, empty lib, pointer builtins, enum/generic ptr equality, and interpreter trap.
+- Added `tests/ffi_helpers.c` with `squid_test_strlen(const char*, int64_t)` and updated C/LLVM harnesses to link it plus sidecar arguments.
+- Documentation touched: new `docs/ffi.md`, updates to `docs/diagnostics.md`, `docs/codegen.md`, `docs/stdlib.md`, `SQUID.md`, and Phase 24 status in `RESUME.md`.
+- Test counts: baseline from Phase 23 was **734/735 default**. Phase 24 Round 2 default suite is now **754/755 default** with 1 skipped test; growth is +20 tests.
+- Verification run: `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
+- Verification run: `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+### Codex (Round 3 — fix-up)
+
+- Fixed C expression-statement lowering so non-unit extern/user calls are emitted as discarded expressions instead of disappearing; LLVM already emits the call instruction for unused results.
+- Fixed extern effect normalization: decls missing `!ffi` still report the decl-side `EFF_MISSING_EFFECT`, and their effective call set now includes `.ffi` so callers are enforced transitively.
+- Fixed generic ptr-poisoning validation with a worklist that propagates substituted nested generic-call instantiations to a fixpoint, covering wrapper calls like `wrap<ptr>() -> same<ptr>()`.
+- Extended ptr-equality instantiation diagnostics to carry both operator span and instantiation call span; rendered diagnostics now anchor the primary span on `==`/`!=` and note the call site.
+- Switched C and LLVM link sidecar emission to an AST extern-declaration walk with sorted dedupe and `"c"` suppression, so unused reachable extern decls still contribute libraries.
+- Updated LSP hover for `ptr` type names and extern functions, including `!ffi` and `from "lib"`.
+- Files modified in this fix-up: `src/effect_check.zig`, `src/type_check.zig`, `src/diagnostics.zig`, `src/diagnostics_json.zig`, `src/main.zig`, `src/codegen_c.zig`, `src/codegen_llvm.zig`, `src/lsp.zig`, plus Round 3 tests/fixtures and `tests/ffi_helpers.c`.
+- Tests added/expanded: marshalability param/return matrix, transitive `!ffi`, missing-decl caller enforcement, ptr generic `!=`/`ensures`/`Option(ptr)`/enum-payload/wrapper cases, negative ptr passthrough, operator+call span assertion, mixed-lib sidecar, non-unit extern expression statement, bool/ptr FFI boundary, parser missing-`from`, formatter extern fixture, LSP ptr/extern hover, and a `tests/cases/extern/*` CLI check harness.
+- Fixtures added: `tests/cases/extern/pow_basic.sq`, `tests/cases/extern/free_after_malloc.sq`, `tests/cases/codegen/extern_link_sidecar_multi.sq`, `tests/cases/codegen/extern_expr_stmt_i64.sq`, `tests/cases/codegen/extern_bool_boundary.sq`, `tests/cases/codegen/extern_ptr_passthrough.sq`, `tests/cases/fmt/extern_basic.sq`.
+- Verification: plain `zig build` first hit sandbox `PermissionDenied` on `~/.cache/zig`; reran with `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global`.
+- Verification run: `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build && ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+### Codex (Round 3 — confirm sub-round 2)
+
+`clean`. All R3 catches landed:
+- C1 expr-stmt lowering, I-snd-1 extern !ffi normalization, I-snd-2 nested generic ptr-eq worklist, I-snd-3 operator+instantiation span carriage.
+- Cmp-1 sidecar AST walk, Cmp-11 pow/free fixtures.
+- Test gaps closed: marshalability matrix, transitive !ffi, generic ptr-poisoning variants, mixed sidecar, bool/ptr boundary, parser no-from, formatter extern fixture, LSP ptr/extern hover, extern fixture harness.
+
+Test counts: 774 pass / 775 total (1 skip), +20 from R2 baseline of 754.
+
+## Phase 24 — CLOSED
+
+Round 1 (6 critique sub-rounds) → Round 2 (impl) → Round 3 (3-way review + fix-up + confirm sub-round 2 clean). Ready to commit.

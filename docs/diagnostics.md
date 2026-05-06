@@ -42,6 +42,9 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 
 ## Stable codes — full list
 
+Phase 24 totals: Lex 4 / Parse 20 / Type 44 / Effect 3 / Codegen 7 /
+Import 4 = **82** stable diagnostic codes.
+
 ### Lex (`LEX_*`)
 
 | `code` | `kind` | `fields` |
@@ -74,6 +77,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `PRS_EXPECTED_EQ` | `expected_eq` | (none) |
 | `PRS_EXPECTED_RETURN_VALUE` | `expected_return_value` | (none) |
 | `PRS_INTEGER_TOO_LARGE` | `integer_too_large` | `literal` (the oversized integer text slice) |
+| `PRS_FLOAT_LITERAL_NOT_FINITE` | `float_literal_not_finite` | `literal` (the non-finite float literal text slice) |
 
 ### Type (`TYP_*`)
 
@@ -85,7 +89,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_ARITH_REQUIRES_I64` | `arith_requires_i64` | (none) |
 | `TYP_CMP_REQUIRES_I64` | `cmp_requires_i64` | (none) |
 | `TYP_EQ_REQUIRES_SAME_TYPE` | `eq_requires_same_type` | `lhs`, `rhs` |
-| `TYP_EQ_UNSUPPORTED_TYPE` | `eq_unsupported_type` | `actual` |
+| `TYP_EQ_UNSUPPORTED_TYPE` | `eq_unsupported_type` | `actual`, optional `note` |
 | `TYP_NEG_REQUIRES_I64` | `neg_requires_i64` | `actual` |
 | `TYP_UNDEFINED_IDENTIFIER` | `undefined_identifier` | `name` |
 | `TYP_UNDEFINED_FUNCTION` | `undefined_function` | `name` |
@@ -115,12 +119,13 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_EQ_UNSUPPORTED_COLLECTION` | `eq_unsupported_collection` | `operand_type` |
 | `TYP_SHADOWED_BINDING` | `shadowed_binding` | `name`, `first_name_span` |
 | `TYP_UNUSED_BINDING` | `unused_binding` | `name` |
+| `TYP_FFI_TYPE_NOT_MARSHALABLE` | `ffi_type_not_marshalable` | `actual` |
 
 ### Effect (`EFF_*`)
 
 | `code` | `kind` | `fields` |
 |---|---|---|
-| `EFF_MISSING_EFFECT` | `missing_effect` | `effect` (one of `alloc, fs, io, net, panic, proc, rand, time`) |
+| `EFF_MISSING_EFFECT` | `missing_effect` | `effect` (one of `alloc, ffi, fs, io, net, panic, proc, rand, time`) |
 | `EFF_UNKNOWN_EFFECT` | `unknown_effect` | `effect` (the unknown effect-name slice) |
 | `EFF_DUPLICATE_EFFECT` | `duplicate_effect` | `effect` |
 
@@ -134,6 +139,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `CGN_LLVM_VERIFY_FAILED` | `llvm_verify_failed` | `detail` |
 | `CGN_INFINITE_INSTANTIATION` | `infinite_instantiation` | `fn_name`, `depth`, `chain` |
 | `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` | `eq_unsupported_at_instantiation` | `instantiated_type`, `fn_name`, `type_args` |
+| `CGN_C_EMIT_FAILED` | `c_emit_failed` | `detail` |
 
 ### Import (`IMP_*`)
 
@@ -202,6 +208,12 @@ collection handle or on a type that recursively contains one.
 Phase 16 note: `TYP_LAMBDA_NEEDS_ALLOCATOR` is emitted when a lambda needs a
 captured environment but the enclosing function has no allocator-typed
 parameter from which the environment can be allocated.
+
+Phase 24 note: `TYP_FFI_TYPE_NOT_MARSHALABLE` is emitted for extern function
+parameter and return types that cannot cross the Phase 24 C ABI. Fix by using
+one of the supported parameter types (`i64`, `u64`, `f64`, `bool`, `ptr`, `str`)
+or return types (`i64`, `u64`, `f64`, `bool`, `ptr`, `unit`). `str` returns and
+`unit` parameters are intentionally rejected.
 
 ## Related files
 

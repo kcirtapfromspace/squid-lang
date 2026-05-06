@@ -707,6 +707,11 @@ pub const HoverTarget = union(enum) {
         decl: *const squid.FnDecl,
         call_expr: *const squid.Expr,
     },
+    extern_fn_name: *const squid.ExternFnDecl,
+    extern_fn_call: struct {
+        decl: *const squid.ExternFnDecl,
+        call_expr: *const squid.Expr,
+    },
     builtin_call: struct {
         name: []const u8,
         call_expr: *const squid.Expr,
@@ -741,6 +746,13 @@ fn findHoverTargetWithSearch(module: *const squid.Module, search: HoverSearch, b
         if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl.*) {
             .import => {},
+            .extern_fn => |*extern_decl| {
+                if (contains(extern_decl.name_span, byte_offset)) return .{ .extern_fn_name = extern_decl };
+                for (extern_decl.params) |param| {
+                    if (findHoverTargetInTypeExpr(null, param.type_ann, byte_offset)) |target| return target;
+                }
+                if (findHoverTargetInTypeExpr(null, extern_decl.return_type, byte_offset)) |target| return target;
+            },
             .fn_ => |*fn_decl| {
                 if (contains(fn_decl.name_span, byte_offset)) return .{ .fn_name = fn_decl };
                 for (fn_decl.type_params, 0..) |param, i| {
@@ -772,7 +784,7 @@ fn findHoverTargetWithSearch(module: *const squid.Module, search: HoverSearch, b
         if (!declInSearchFile(module, search, decl_index)) continue;
         switch (decl.*) {
             .fn_ => |*fn_decl| if (findHoverTargetInBlock(module, search, fn_decl, fn_decl.body, byte_offset)) |target| return target,
-            .enum_, .trait_, .impl, .import => {},
+            .extern_fn, .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -831,6 +843,7 @@ fn findHoverTargetInExpr(module: *const squid.Module, search: HoverSearch, fn_de
         .call => |node| {
             if (contains(node.callee.span, byte_offset)) {
                 if (findFnDecl(module, search, node.callee.name)) |decl| return .{ .fn_call = .{ .decl = decl, .call_expr = expr } };
+                if (findExternFnDecl(module, search, node.callee.name)) |decl| return .{ .extern_fn_call = .{ .decl = decl, .call_expr = expr } };
                 if (squid.lookupIndex(node.callee.name) != null) return .{ .builtin_call = .{
                     .name = node.callee.name,
                     .call_expr = expr,
@@ -925,17 +938,19 @@ fn findHoverTargetInStmt(module: *const squid.Module, search: HoverSearch, fn_de
     return null;
 }
 
-fn findHoverTargetInTypeExpr(fn_decl: *const squid.FnDecl, ty: squid.TypeExpr, byte_offset: u32) ?HoverTarget {
+fn findHoverTargetInTypeExpr(fn_decl: ?*const squid.FnDecl, ty: squid.TypeExpr, byte_offset: u32) ?HoverTarget {
     if (!contains(typeExprSpan(ty), byte_offset)) return null;
     switch (ty) {
         .ident => |ident_ty| {
             if (contains(ident_ty.name_span, byte_offset)) {
-                if (std.mem.eql(u8, ident_ty.name, "Vec") or std.mem.eql(u8, ident_ty.name, "HashMap")) {
+                if (std.mem.eql(u8, ident_ty.name, "Vec") or std.mem.eql(u8, ident_ty.name, "HashMap") or std.mem.eql(u8, ident_ty.name, "ptr")) {
                     return .{ .builtin_type = .{ .name = ident_ty.name, .span = ident_ty.name_span } };
                 }
-                for (fn_decl.type_params, 0..) |param, i| {
-                    if (std.mem.eql(u8, param.name, ident_ty.name)) {
-                        return .{ .type_param_use = .{ .decl = fn_decl, .param_index = @intCast(i), .span = ident_ty.name_span } };
+                if (fn_decl) |decl| {
+                    for (decl.type_params, 0..) |param, i| {
+                        if (std.mem.eql(u8, param.name, ident_ty.name)) {
+                            return .{ .type_param_use = .{ .decl = decl, .param_index = @intCast(i), .span = ident_ty.name_span } };
+                        }
                     }
                 }
             }
@@ -976,6 +991,10 @@ fn buildHoverValue(
             .value = try fnSignature(arena, decl),
             .span = fnHoverSpan(module, search, byte_offset, decl),
         },
+        .extern_fn_name => |decl| return .{
+            .value = try externSignature(arena, decl),
+            .span = decl.name_span,
+        },
         .fn_call => |call| {
             if (check_result.fn_call_instantiations.get(call.call_expr)) |instantiation| {
                 return .{
@@ -988,6 +1007,10 @@ fn buildHoverValue(
                 .span = call.call_expr.call.callee.span,
             };
         },
+        .extern_fn_call => |call| return .{
+            .value = try externSignature(arena, call.decl),
+            .span = call.call_expr.call.callee.span,
+        },
         .builtin_call => |call| return .{
             .value = try builtinSignatureInstantiated(arena, module, check_result, call.name, call.call_expr),
             .span = call.call_expr.call.callee.span,
@@ -997,7 +1020,7 @@ fn buildHoverValue(
             .span = decl.name_span,
         },
         .builtin_type => |builtin| return .{
-            .value = try std.fmt.allocPrint(arena, "builtin opaque type {s}", .{builtin.name}),
+            .value = if (std.mem.eql(u8, builtin.name, "ptr")) "ptr" else try std.fmt.allocPrint(arena, "builtin opaque type {s}", .{builtin.name}),
             .span = builtin.span,
         },
         .variant_ctor => |ctor| {
@@ -1033,7 +1056,7 @@ fn findDeepestExpr(module: *const squid.Module, search: HoverSearch, byte_offset
                 }
                 if (findDeepestExprInBlock(fn_decl.body, byte_offset)) |expr| return expr;
             },
-            .enum_, .trait_, .impl, .import => {},
+            .extern_fn, .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -1598,6 +1621,30 @@ fn fnSignature(arena: Allocator, decl: *const squid.FnDecl) ![]const u8 {
     return out.toOwnedSlice();
 }
 
+fn externSignature(arena: Allocator, decl: *const squid.ExternFnDecl) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try out.writer.writeAll("extern fn ");
+    try out.writer.writeAll(decl.name);
+    try out.writer.writeByte('(');
+    for (decl.params, 0..) |param, i| {
+        if (i != 0) try out.writer.writeAll(", ");
+        try out.writer.writeAll(param.name);
+        try out.writer.writeAll(": ");
+        try writeTypeExprText(&out.writer, param.type_ann);
+    }
+    try out.writer.writeAll(") -> ");
+    try writeTypeExprText(&out.writer, decl.return_type);
+    for (decl.effects) |effect| {
+        try out.writer.writeAll(" !");
+        try out.writer.writeAll(effect.name);
+    }
+    try out.writer.writeAll(" from \"");
+    try out.writer.writeAll(decl.library);
+    try out.writer.writeByte('"');
+    return out.toOwnedSlice();
+}
+
 fn fnSignatureInstantiated(
     arena: Allocator,
     module: *const squid.Module,
@@ -1883,7 +1930,18 @@ fn findFnDecl(module: *const squid.Module, search: HoverSearch, name: []const u8
         if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
             .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
-            .enum_, .trait_, .impl, .import => {},
+            .extern_fn, .enum_, .trait_, .impl, .import => {},
+        }
+    }
+    return null;
+}
+
+fn findExternFnDecl(module: *const squid.Module, search: HoverSearch, name: []const u8) ?*const squid.ExternFnDecl {
+    for (module.decls, 0..) |*decl, decl_index| {
+        if (!declVisibleFromSearch(module, search, decl_index)) continue;
+        switch (decl.*) {
+            .extern_fn => |*extern_decl| if (std.mem.eql(u8, extern_decl.name, name)) return extern_decl,
+            .fn_, .enum_, .trait_, .impl, .import => {},
         }
     }
     return null;
@@ -1893,7 +1951,7 @@ fn findEnumDecl(module: *const squid.Module, search: HoverSearch, name: []const 
     for (module.decls, 0..) |*decl, decl_index| {
         if (!declVisibleFromSearch(module, search, decl_index)) continue;
         switch (decl.*) {
-            .fn_, .trait_, .impl, .import => {},
+            .fn_, .extern_fn, .trait_, .impl, .import => {},
             .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return enum_decl,
         }
     }

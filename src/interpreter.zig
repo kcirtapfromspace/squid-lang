@@ -24,6 +24,7 @@ pub const RuntimeErrorKind = enum {
     assign_to_undefined,
     non_exhaustive_match,
     contract_violation,
+    ffi_not_supported_in_interpreter,
     builtin_not_supported,
     str_oob_at,
     str_oob_slice,
@@ -99,6 +100,7 @@ const Value = union(enum) {
     float: f64,
     bool: bool,
     str: []const u8,
+    ptr: i64,
     allocator: Allocator,
     enum_variant: EnumVariantValue,
     vec: *VecHeader,
@@ -195,7 +197,19 @@ const Interpreter = struct {
                 .fn_ => |*fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) {
                     return .{ .decl = fn_decl, .decl_index = @intCast(decl_index) };
                 },
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
+            }
+        }
+        return null;
+    }
+
+    fn lookupExternFn(self: *const Interpreter, name: []const u8) ?struct { decl: *const ast.ExternFnDecl, decl_index: u32 } {
+        for (self.module.decls, 0..) |*decl, decl_index| {
+            switch (decl.*) {
+                .extern_fn => |*extern_decl| if (std.mem.eql(u8, extern_decl.name, name)) {
+                    return .{ .decl = extern_decl, .decl_index = @intCast(decl_index) };
+                },
+                .fn_, .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -210,7 +224,7 @@ const Interpreter = struct {
                 .enum_ => |*enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) {
                     return .{ .decl = enum_decl, .decl_index = @intCast(decl_index) };
                 },
-                .fn_, .trait_, .impl, .import => {},
+                .fn_, .extern_fn, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -772,7 +786,8 @@ const Interpreter = struct {
         }
 
         const decl_info = self.lookupFn(node.callee.name);
-        if (decl_info == null and builtins.lookup(node.callee.name) == null) {
+        const extern_info = self.lookupExternFn(node.callee.name);
+        if (decl_info == null and extern_info == null and builtins.lookup(node.callee.name) == null) {
             return .{ .err = .{ .kind = .undefined_function, .span = self.fileSpanForFrame(frame, node.callee.span) } };
         }
 
@@ -782,6 +797,10 @@ const Interpreter = struct {
             .values => |values| values,
         };
         defer self.freeArgValues(arg_values);
+
+        if (extern_info != null) {
+            return .{ .err = .{ .kind = .ffi_not_supported_in_interpreter, .span = self.fileSpanForFrame(frame, node.span) } };
+        }
 
         if (decl_info) |fn_info| {
             const previous_decl = self.active_fn_decl_index;
@@ -960,6 +979,25 @@ const Interpreter = struct {
         if (std.mem.eql(u8, name, "c_allocator")) {
             if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
             return .{ .value = .{ .allocator = self.gpa } };
+        }
+
+        if (std.mem.eql(u8, name, "null_ptr")) {
+            if (args.len != 0) return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            return .{ .value = .{ .ptr = 0 } };
+        }
+
+        if (std.mem.eql(u8, name, "ptr_eq")) {
+            if (args.len != 2 or args[0] != .ptr or args[1] != .ptr) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .bool = args[0].ptr == args[1].ptr } };
+        }
+
+        if (std.mem.eql(u8, name, "ptr_is_null")) {
+            if (args.len != 1 or args[0] != .ptr) {
+                return .{ .err = .{ .kind = .arity_mismatch, .span = call_span } };
+            }
+            return .{ .value = .{ .bool = args[0].ptr == 0 } };
         }
 
         if (std.mem.eql(u8, name, "closure_free")) {
@@ -1755,6 +1793,7 @@ fn valueEqual(lhs: Value, rhs: Value) ?bool {
             .str => |b| std.mem.eql(u8, a, b),
             else => null,
         },
+        .ptr => null,
         .allocator => |a| switch (rhs) {
             .allocator => |b| a.ptr == b.ptr and a.vtable == b.vtable,
             else => null,
@@ -2092,7 +2131,7 @@ fn findStdlibIndices(module: *const ast.Module) StdlibIndices {
                 if (std.mem.eql(u8, enum_decl.name, "Option")) option_decl_index = @intCast(i);
                 if (std.mem.eql(u8, enum_decl.name, "NumError")) num_error_decl_index = @intCast(i);
             },
-            .fn_, .trait_, .impl, .import => {},
+            .fn_, .extern_fn, .trait_, .impl, .import => {},
         }
     }
     return .{

@@ -204,12 +204,26 @@ fn buildTypeWithSources(
         },
         .eq_unsupported_type => |x| blk: {
             const actual = try typeString(arena, module, x.actual);
+            const secondary = if (x.call_span) |call_span|
+                try twoSecondaries(
+                    arena,
+                    try fnContextItem(arena, source, x.fn_name_span),
+                    .{ .span = call_span, .message = x.note orelse "instantiation site" },
+                )
+            else if (x.note) |note|
+                try twoSecondaries(
+                    arena,
+                    try fnContextItem(arena, source, x.fn_name_span),
+                    .{ .span = toFileSpan(x.span), .message = note },
+                )
+            else
+                try fnContext(arena, source, x.fn_name_span);
             break :blk diag(
                 codeForTypeErrorKind(kind),
                 x.span,
                 try std.fmt.allocPrint(arena, "this expression has type `{s}`", .{actual}),
                 try std.fmt.allocPrint(arena, "equality is unsupported for `{s}`", .{actual}),
-                try fnContext(arena, source, x.fn_name_span),
+                secondary,
             );
         },
         .eq_unsupported_collection => |x| blk: {
@@ -239,6 +253,16 @@ fn buildTypeWithSources(
                 try std.fmt.allocPrint(arena, "`HashMap` key type `{s}` is unsupported", .{key_type}),
                 try std.fmt.allocPrint(arena, "`HashMap` keys must be `i64`, `u64`, or `str`, got `{s}`", .{key_type}),
                 secondary,
+            );
+        },
+        .ffi_type_not_marshalable => |x| blk: {
+            const actual = try typeString(arena, module, x.actual);
+            break :blk diag(
+                codeForTypeErrorKind(kind),
+                x.span,
+                try std.fmt.allocPrint(arena, "`{s}` cannot cross the FFI boundary", .{actual}),
+                try std.fmt.allocPrint(arena, "extern functions cannot marshal `{s}`", .{actual}),
+                try fnContext(arena, source, x.fn_name_span),
             );
         },
         .trait_constraint_not_satisfied => |x| blk: {
@@ -778,6 +802,7 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .cannot_infer_fn_type_args => "TYP_CANNOT_INFER_FN_TYPE_ARGS",
         .lambda_needs_allocator => "TYP_LAMBDA_NEEDS_ALLOCATOR",
         .hashmap_unsupported_key => "TYP_HASHMAP_UNSUPPORTED_KEY",
+        .ffi_type_not_marshalable => "TYP_FFI_TYPE_NOT_MARSHALABLE",
         .eq_unsupported_collection => "TYP_EQ_UNSUPPORTED_COLLECTION",
         .trait_constraint_not_satisfied => "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED",
         .trait_method_ambiguous => "TYP_TRAIT_METHOD_AMBIGUOUS",

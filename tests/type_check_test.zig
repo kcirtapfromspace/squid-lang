@@ -2237,3 +2237,284 @@ test "cond_must_be_bool remains strict for integer conditions" {
         \\}
     , &.{.cond_must_be_bool});
 }
+
+test "extern FFI pointer builtins typecheck" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if ptr_is_null(p) {
+        \\        if ptr_eq(p, null_ptr()) {
+        \\            return 42
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    );
+}
+
+test "extern FFI rejects non-marshalable Vec parameter" {
+    try expectKinds(testing.allocator,
+        \\extern fn bad(v: Vec(i64)) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+    , &.{.ffi_type_not_marshalable});
+}
+
+test "extern FFI rejects unit parameter" {
+    try expectKinds(testing.allocator,
+        \\extern fn bad(x: unit) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+    , &.{.ffi_type_not_marshalable});
+}
+
+test "extern FFI rejects str return" {
+    try expectKinds(testing.allocator,
+        \\extern fn bad() -> str !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+    , &.{.ffi_type_not_marshalable});
+}
+
+test "ptr equality must use pointer builtins" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if p == p {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "enum carrying ptr cannot use equality" {
+    try expectKinds(testing.allocator,
+        \\enum Handle {
+        \\    Some(ptr),
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = Handle.Some(null_ptr())
+        \\    if p == p {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic equality rejects ptr instantiation in body at call site" {
+    try expectKinds(testing.allocator,
+        \\fn same<T>(x: T, y: T) -> bool {
+        \\    return x == y
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if same(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic equality rejects ptr instantiation in requires at call site" {
+    try expectKinds(testing.allocator,
+        \\fn same<T>(x: T, y: T) -> T
+        \\    requires x == y
+        \\{
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    let q = same(p, p)
+        \\    if ptr_is_null(q) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "HashMap rejects ptr key" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let m: HashMap(ptr, i64) = hashmap_new(c_allocator())
+        \\    return hashmap_len(m)
+        \\}
+    , &.{.hashmap_unsupported_key});
+}
+
+test "extern FFI rejects expanded non-marshalable parameter matrix" {
+    const cases = [_][]const u8{
+        \\extern fn bad(v: HashMap(i64, i64)) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad(v: Option(i64)) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad(v: Result(i64, FsError)) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\enum Color {
+        \\    red,
+        \\}
+        \\extern fn bad(v: Color) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad(v: fn(i64) -> i64) -> unit !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+    };
+    for (cases) |source| {
+        try expectKinds(testing.allocator, source, &.{.ffi_type_not_marshalable});
+    }
+}
+
+test "extern FFI rejects expanded non-marshalable return matrix" {
+    const cases = [_][]const u8{
+        \\extern fn bad() -> Vec(i64) !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad() -> HashMap(i64, i64) !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\enum Color {
+        \\    red,
+        \\}
+        \\extern fn bad() -> Color !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad() -> Option(i64) !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+        \\extern fn bad() -> Result(i64, FsError) !ffi from "c"
+        \\fn main() -> i64 { return 0 }
+        ,
+    };
+    for (cases) |source| {
+        try expectKinds(testing.allocator, source, &.{.ffi_type_not_marshalable});
+    }
+}
+
+test "generic equality rejects ptr instantiation with not-equals in body" {
+    try expectKinds(testing.allocator,
+        \\fn different<T>(x: T, y: T) -> bool {
+        \\    return x != y
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if different(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic equality rejects ptr instantiation in ensures at call site" {
+    try expectKinds(testing.allocator,
+        \\fn same<T>(x: T, y: T) -> T
+        \\    ensures x == y
+        \\{
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    let q = same(p, p)
+        \\    if ptr_is_null(q) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic equality rejects Option(ptr) instantiation" {
+    try expectKinds(testing.allocator,
+        \\fn same_opt<T>(x: Option(T), y: Option(T)) -> bool {
+        \\    return x == y
+        \\}
+        \\fn main() -> i64 {
+        \\    let p: Option(ptr) = Option.some(null_ptr())
+        \\    if same_opt(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic equality rejects ptr-bearing enum payload instantiation" {
+    try expectKinds(testing.allocator,
+        \\enum Box(T) {
+        \\    some(T),
+        \\}
+        \\fn same<T>(x: T, y: T) -> bool {
+        \\    return x == y
+        \\}
+        \\fn main() -> i64 {
+        \\    let p: Box(ptr) = Box.some(null_ptr())
+        \\    if same(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic ptr equality propagates through nested generic call" {
+    try expectKinds(testing.allocator,
+        \\fn same<T>(x: T, y: T) -> bool {
+        \\    return x == y
+        \\}
+        \\fn wrap<U>(x: U, y: U) -> bool {
+        \\    return same(x, y)
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if wrap(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.eq_unsupported_type});
+}
+
+test "generic ptr passthrough without equality stays valid" {
+    try expectClean(testing.allocator,
+        \\fn id<T>(x: T) -> T {
+        \\    return x
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = id(null_ptr())
+        \\    if ptr_is_null(p) {
+        \\        return 42
+        \\    }
+        \\    return 0
+        \\}
+    );
+}
+
+test "generic ptr equality diagnostic carries operator and call spans" {
+    const source =
+        \\fn same<T>(x: T, y: T) -> bool {
+        \\    return x == y
+        \\}
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if same(p, p) {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    var outcome = try checkSource(testing.allocator, source);
+    defer outcome.deinit();
+    try testing.expectEqual(@as(usize, 1), outcome.check_result.type_errors.len);
+    switch (outcome.check_result.type_errors[0]) {
+        .eq_unsupported_type => |err| {
+            try testing.expectEqualStrings("==", sliceSpan(source, err.span));
+            const call_span = err.call_span orelse return error.MissingCallSpan;
+            try testing.expectEqualStrings("same(p, p)", sliceSpan(source, call_span));
+        },
+        else => return error.UnexpectedTypeError,
+    }
+}

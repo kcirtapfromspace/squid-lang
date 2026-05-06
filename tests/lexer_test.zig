@@ -301,6 +301,16 @@ test "spans round-trip the source slice" {
     try testing.expectEqualStrings("fetch", src[r.tokens[1].span.start..r.tokens[1].span.end]);
 }
 
+test "extern and from are keywords" {
+    const src = "extern fn cos(x: f64) -> f64 !ffi from \"m\"";
+    var r = try lex(src);
+    defer r.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), r.errors.len);
+    try testing.expectEqual(squid.TokenKind.kw_extern, r.tokens[0].kind);
+    try testing.expectEqual(squid.TokenKind.kw_fn, r.tokens[1].kind);
+    try testing.expectEqual(squid.TokenKind.kw_from, r.tokens[12].kind);
+}
+
 test "invalid char reports error and continues" {
     const src = "let @ x";
     var r = try lex(src);

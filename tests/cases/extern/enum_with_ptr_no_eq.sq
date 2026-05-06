@@ -1,0 +1,11 @@
+enum Handle {
+    Some(ptr),
+}
+
+fn main() -> i64 {
+    let p = Handle.Some(null_ptr())
+    if p == p {
+        return 1
+    }
+    return 0
+}

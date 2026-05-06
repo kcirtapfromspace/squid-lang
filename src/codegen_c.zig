@@ -65,6 +65,14 @@ const FnInfo = struct {
     symbol: []const u8,
 };
 
+const ExternInfo = struct {
+    decl_index: u32,
+    decl: *const ast.ExternFnDecl,
+    param_types: []const *const Type,
+    return_type: *const Type,
+    symbol: []const u8,
+};
+
 const VariantLayout = struct {
     payload_types: []const *const Type,
     payload_offsets: []const u32,
@@ -145,6 +153,7 @@ const Codegen = struct {
     f64_type: *const Type,
     bool_type: *const Type,
     str_type: *const Type,
+    ptr_type: *const Type,
     allocator_type: *const Type,
     unit_type: *const Type,
     err_type: *const Type,
@@ -159,6 +168,7 @@ const Codegen = struct {
     arg_snapshots: std.ArrayList(Binding) = .empty,
     defer_stack: std.ArrayListUnmanaged(DeferEntry) = .empty,
     fn_table: std.StringHashMap(FnInfo),
+    extern_table: std.StringHashMap(ExternInfo),
     fn_table_generic: std.ArrayList(FnInstantiation) = .empty,
     impl_table: std.ArrayList(ImplInstantiation) = .empty,
     type_cache: std.ArrayList(TypeCacheEntry) = .empty,
@@ -193,16 +203,19 @@ const Codegen = struct {
             .f64_type = undefined,
             .bool_type = undefined,
             .str_type = undefined,
+            .ptr_type = undefined,
             .allocator_type = undefined,
             .unit_type = undefined,
             .err_type = undefined,
             .fn_table = std.StringHashMap(FnInfo).init(arena),
+            .extern_table = std.StringHashMap(ExternInfo).init(arena),
         };
         cg.i64_type = try cg.allocType(.i64_);
         cg.u64_type = try cg.allocType(.u64_);
         cg.f64_type = try cg.allocType(.f64_);
         cg.bool_type = try cg.allocType(.bool_);
         cg.str_type = try cg.allocType(.str_);
+        cg.ptr_type = try cg.allocType(.ptr_);
         cg.allocator_type = try cg.allocType(.allocator_);
         cg.unit_type = try cg.allocType(.unit_);
         cg.err_type = try cg.allocType(.err_);
@@ -226,7 +239,7 @@ const Codegen = struct {
                         _ = try self.instantiateImplMethod(@intCast(impl_index), method.name, &.{});
                     }
                 },
-                .enum_, .trait_, .import => {},
+                .extern_fn, .enum_, .trait_, .import => {},
             }
         }
 
@@ -236,13 +249,33 @@ const Codegen = struct {
         const bytes = try out.toOwnedSlice();
         defer self.gpa.free(bytes);
         try self.writeOutputFile(output_path, bytes);
+        try self.emitLinkSidecar(output_path);
     }
 
     fn declareUserFns(self: *Codegen) !void {
         for (self.ast_module.decls) |*decl| {
+            switch (decl.*) {
+                .extern_fn => |*extern_decl| {
+                    var param_types = try self.arena.alloc(*const Type, extern_decl.params.len);
+                    for (extern_decl.params, 0..) |param, i| {
+                        param_types[i] = try self.resolveTypeExpr(param.type_ann, null);
+                    }
+                    const return_type = try self.resolveTypeExpr(extern_decl.return_type, null);
+                    try self.extern_table.put(extern_decl.name, .{
+                        .decl_index = @intCast(self.findExternDeclIndex(extern_decl) orelse unreachable),
+                        .decl = extern_decl,
+                        .param_types = param_types,
+                        .return_type = return_type,
+                        .symbol = extern_decl.name,
+                    });
+                    continue;
+                },
+                else => {},
+            }
             const fn_decl = switch (decl.*) {
                 .fn_ => |*f| f,
                 .enum_, .trait_, .impl, .import => continue,
+                .extern_fn => unreachable,
             };
             if (fn_decl.type_params.len != 0) continue;
 
@@ -403,7 +436,7 @@ const Codegen = struct {
                 return .{ .terminated = false };
             },
             .expr => |node| {
-                _ = try self.lowerExpr(node.expr);
+                try self.discardExpr(try self.lowerExpr(node.expr));
                 return .{ .terminated = false };
             },
         }
@@ -420,7 +453,7 @@ const Codegen = struct {
             try self.line("{s} {s} = {s};", .{ try self.cType(return_type, .value), ret_name, value.code });
             ret_code = ret_name;
         } else {
-            _ = try self.lowerExpr(node.value);
+            try self.discardExpr(try self.lowerExpr(node.value));
         }
 
         const previous_result = self.result_slot;
@@ -463,7 +496,7 @@ const Codegen = struct {
             const entry = self.defer_stack.items[i];
             const saved_len = self.bindings.items.len;
             self.bindings.items.len = entry.binding_mark;
-            _ = try self.lowerExpr(entry.expr);
+            try self.discardExpr(try self.lowerExpr(entry.expr));
             self.bindings.items.len = saved_len;
         }
     }
@@ -643,7 +676,7 @@ const Codegen = struct {
         switch (node.body) {
             .expr => |body_expr| {
                 if (isUnit(fn_ty.return_type)) {
-                    _ = try self.lowerExpr(body_expr);
+                    try self.discardExpr(try self.lowerExpr(body_expr));
                     try self.line("return;", .{});
                 } else {
                     const value = try self.lowerExpr(body_expr);
@@ -674,7 +707,7 @@ const Codegen = struct {
             if (result.terminated) return result;
         }
         if (isUnit(return_type)) {
-            _ = try self.lowerExpr(block.value);
+            try self.discardExpr(try self.lowerExpr(block.value));
             try self.lowerDefersFrom(defer_mark);
             try self.line("return;", .{});
         } else {
@@ -918,6 +951,10 @@ const Codegen = struct {
             return try self.emitUserCall(fn_info, args);
         }
 
+        if (self.extern_table.get(node.callee.name)) |extern_info| {
+            return try self.emitExternCall(extern_info, args);
+        }
+
         if (builtins.lookup(node.callee.name)) |_| {
             return try self.lowerBuiltinCall(expr, node, args);
         }
@@ -958,6 +995,42 @@ const Codegen = struct {
         };
     }
 
+    fn emitExternCall(self: *Codegen, extern_info: ExternInfo, args: []const ExprValue) !ExprValue {
+        const call_args = try self.externCallArgs(args);
+        if (isUnit(extern_info.return_type)) {
+            try self.line("{s}({s});", .{ extern_info.symbol, call_args });
+            return .{ .code = "0", .ty = self.unit_type };
+        }
+        if (type_check.equal(extern_info.return_type, self.bool_type)) {
+            const out = try self.tempName("ffi_bool");
+            try self.line("int8_t {s} = ({s}({s}) != 0);", .{ out, extern_info.symbol, call_args });
+            return .{ .code = out, .ty = self.bool_type };
+        }
+        return .{
+            .code = try std.fmt.allocPrint(self.arena, "{s}({s})", .{ extern_info.symbol, call_args }),
+            .ty = extern_info.return_type,
+        };
+    }
+
+    fn externCallArgs(self: *Codegen, args: []const ExprValue) ![]const u8 {
+        var out = std.Io.Writer.Allocating.init(self.arena);
+        var wrote = false;
+        for (args) |arg| {
+            const concrete = try self.substitute(arg.ty);
+            if (concrete.* == .str_) {
+                if (wrote) try out.writer.writeAll(", ");
+                try out.writer.print("{s}.ptr, {s}.len", .{ arg.code, arg.code });
+                wrote = true;
+                continue;
+            }
+            if (isUnit(concrete)) continue;
+            if (wrote) try out.writer.writeAll(", ");
+            try out.writer.writeAll(arg.code);
+            wrote = true;
+        }
+        return out.toOwnedSlice();
+    }
+
     fn emitClosureCall(self: *Codegen, callee: ExprValue, args: []const ExprValue) !ExprValue {
         const fn_ty = switch ((try self.substitute(callee.ty)).*) {
             .fn_ => |fn_ty| fn_ty,
@@ -994,6 +1067,15 @@ const Codegen = struct {
         const name = node.callee.name;
         if (std.mem.eql(u8, name, "c_allocator")) {
             return .{ .code = "squid_c_allocator()", .ty = self.allocator_type };
+        }
+        if (std.mem.eql(u8, name, "null_ptr")) {
+            return .{ .code = "NULL", .ty = self.ptr_type };
+        }
+        if (std.mem.eql(u8, name, "ptr_eq")) {
+            return self.simpleTemp(self.bool_type, "ptr_eq", "({s} == {s})", .{ args[0].code, args[1].code });
+        }
+        if (std.mem.eql(u8, name, "ptr_is_null")) {
+            return self.simpleTemp(self.bool_type, "ptr_null", "({s} == NULL)", .{args[0].code});
         }
         if (std.mem.eql(u8, name, "closure_free")) {
             if (args.len >= 2) {
@@ -1496,7 +1578,11 @@ const Codegen = struct {
 
     fn lowerArmBody(self: *Codegen, body: ast.ArmBody, result_type: *const Type) !ArmResult {
         return switch (body) {
-            .expr => |arm_expr| .{ .terminated = false, .value = try self.lowerExpr(arm_expr) },
+            .expr => |arm_expr| blk: {
+                const value = try self.lowerExpr(arm_expr);
+                if (isUnit(result_type)) try self.discardExpr(value);
+                break :blk .{ .terminated = false, .value = value };
+            },
             .block => |block| try self.lowerBlockArmBody(block, result_type),
         };
     }
@@ -1550,7 +1636,7 @@ const Codegen = struct {
                 return self.simpleTemp(self.bool_type, "streq", "(squid_str_eq({s}.ptr, {s}.len, {s}.ptr, {s}.len) != 0)", .{ l.code, l.code, r.code, r.code });
             },
             .enum_ => try self.emitEnumEquality(concrete, lhs, rhs),
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .self_marker, .err_ => unreachable,
+            .ptr_, .unit_, .builtin_vec, .builtin_hashmap, .fn_, .type_param, .self_marker, .err_ => unreachable,
         };
     }
 
@@ -1645,6 +1731,12 @@ const Codegen = struct {
         const name = try self.tempName(prefix);
         try self.line("{s} {s} = {s};", .{ try self.cType(concrete, .value), name, value.code });
         return .{ .code = name, .ty = concrete };
+    }
+
+    fn discardExpr(self: *Codegen, value: ExprValue) !void {
+        const concrete = try self.substitute(value.ty);
+        if (isUnit(concrete)) return;
+        try self.line("(void){s};", .{value.code});
     }
 
     fn simpleTemp(self: *Codegen, ty: *const Type, prefix: []const u8, comptime fmt: []const u8, args: anytype) !ExprValue {
@@ -1904,6 +1996,7 @@ const Codegen = struct {
             .f64_ => "double",
             .bool_ => "int8_t",
             .str_ => "SquidStr",
+            .ptr_ => "void*",
             .allocator_ => "SquidAllocator*",
             .fn_ => "SquidClosure",
             .unit_ => if (use == .return_) "void" else "int8_t",
@@ -1917,6 +2010,32 @@ const Codegen = struct {
                 unreachable;
             },
             .self_marker, .err_ => unreachable,
+        };
+    }
+
+    fn cExternValueType(self: *Codegen, ty: *const Type) anyerror![]const u8 {
+        const concrete = try self.substitute(ty);
+        return switch (concrete.*) {
+            .i64_ => "int64_t",
+            .u64_ => "uint64_t",
+            .f64_ => "double",
+            .bool_ => "int8_t",
+            .ptr_ => "void*",
+            .str_ => "const char*",
+            else => unreachable,
+        };
+    }
+
+    fn cExternReturnType(self: *Codegen, ty: *const Type) anyerror![]const u8 {
+        const concrete = try self.substitute(ty);
+        return switch (concrete.*) {
+            .i64_ => "int64_t",
+            .u64_ => "uint64_t",
+            .f64_ => "double",
+            .bool_ => "int8_t",
+            .ptr_ => "void*",
+            .unit_ => "void",
+            else => unreachable,
         };
     }
 
@@ -1975,7 +2094,7 @@ const Codegen = struct {
     fn typeWordSize(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .f64_, .bool_, .allocator_ => 1,
+            .i64_, .u64_, .f64_, .bool_, .ptr_, .allocator_ => 1,
             .str_ => 2,
             .builtin_vec, .builtin_hashmap => 1,
             .fn_ => 2,
@@ -1991,7 +2110,7 @@ const Codegen = struct {
     fn abiSizeBytes(self: *Codegen, ty: *const Type) anyerror!u32 {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
-            .i64_, .u64_, .f64_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
+            .i64_, .u64_, .f64_, .ptr_, .allocator_, .builtin_vec, .builtin_hashmap => 8,
             .bool_ => 1,
             .str_, .fn_ => 16,
             .unit_ => 0,
@@ -2039,6 +2158,7 @@ const Codegen = struct {
         if (std.mem.eql(u8, type_expr.name, "f64")) return self.f64_type;
         if (std.mem.eql(u8, type_expr.name, "bool")) return self.bool_type;
         if (std.mem.eql(u8, type_expr.name, "str")) return self.str_type;
+        if (std.mem.eql(u8, type_expr.name, "ptr")) return self.ptr_type;
         if (std.mem.eql(u8, type_expr.name, "allocator")) return self.allocator_type;
         if (std.mem.eql(u8, type_expr.name, "unit")) return self.unit_type;
         if (std.mem.eql(u8, type_expr.name, "Vec")) {
@@ -2071,7 +2191,7 @@ const Codegen = struct {
         const concrete = try self.substitute(ty);
         return switch (concrete.*) {
             .i64_, .u64_, .f64_, .bool_, .str_, .allocator_ => true,
-            .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
+            .ptr_, .unit_, .builtin_vec, .builtin_hashmap, .fn_, .self_marker, .err_ => false,
             .type_param => false,
             .enum_ => |enum_ty| blk: {
                 const key: EnumKey = .{ .decl_index = enum_ty.decl_index, .type_args = enum_ty.type_args };
@@ -2130,6 +2250,7 @@ const Codegen = struct {
     fn writeFinalC(self: *Codegen, out_writer: *std.Io.Writer) !void {
         try out_writer.writeAll("#include \"squid_runtime.h\"\n");
         try out_writer.writeAll("#include <limits.h>\n");
+        try out_writer.writeAll("#include <stddef.h>\n");
         try out_writer.writeAll("#include <string.h>\n\n");
 
         for (self.type_cache.items) |entry| {
@@ -2155,6 +2276,10 @@ const Codegen = struct {
         for (self.lambda_env_defs.items) |def| try out_writer.writeAll(def.code);
         if (self.lambda_env_defs.items.len != 0) try out_writer.writeByte('\n');
 
+        var extern_iter = self.extern_table.iterator();
+        while (extern_iter.next()) |entry| try self.writeExternPrototype(out_writer, entry.value_ptr.*);
+        if (self.extern_table.count() != 0) try out_writer.writeByte('\n');
+
         for (self.ast_module.decls) |decl| {
             switch (decl) {
                 .fn_ => |fn_decl| {
@@ -2162,7 +2287,7 @@ const Codegen = struct {
                     const info = self.fn_table.get(fn_decl.name) orelse unreachable;
                     try self.writePrototype(out_writer, info);
                 },
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
             }
         }
         for (self.fn_table_generic.items) |inst| try self.writePrototype(out_writer, inst.info);
@@ -2197,6 +2322,25 @@ const Codegen = struct {
             if (isUnit(ty)) continue;
             if (wrote) try out_writer.writeAll(", ");
             try out_writer.writeAll(try self.cType(ty, .value));
+            wrote = true;
+        }
+        if (!wrote) try out_writer.writeAll("void");
+        try out_writer.writeAll(");\n");
+    }
+
+    fn writeExternPrototype(self: *Codegen, out_writer: *std.Io.Writer, info: ExternInfo) !void {
+        try out_writer.print("extern {s} {s}(", .{ try self.cExternReturnType(info.return_type), info.symbol });
+        var wrote = false;
+        for (info.param_types) |ty| {
+            const concrete = try self.substitute(ty);
+            if (concrete.* == .str_) {
+                if (wrote) try out_writer.writeAll(", ");
+                try out_writer.writeAll("const char*, int64_t");
+                wrote = true;
+                continue;
+            }
+            if (wrote) try out_writer.writeAll(", ");
+            try out_writer.writeAll(try self.cExternValueType(concrete));
             wrote = true;
         }
         if (!wrote) try out_writer.writeAll("void");
@@ -2311,6 +2455,7 @@ const Codegen = struct {
             .f64_ => try out_writer.writeAll("f64"),
             .bool_ => try out_writer.writeAll("bool"),
             .str_ => try out_writer.writeAll("str"),
+            .ptr_ => try out_writer.writeAll("ptr"),
             .allocator_ => try out_writer.writeAll("allocator"),
             .unit_ => try out_writer.writeAll("unit"),
             .enum_ => |enum_ty| {
@@ -2452,7 +2597,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |decl, i| {
             switch (decl) {
                 .enum_ => |enum_decl| if (std.mem.eql(u8, enum_decl.name, name)) return @intCast(i),
-                .fn_, .trait_, .impl, .import => {},
+                .fn_, .extern_fn, .trait_, .impl, .import => {},
             }
         }
         return null;
@@ -2462,7 +2607,7 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .impl => |*impl_decl| if (impl_decl == target) return @intCast(i),
-                .fn_, .enum_, .trait_, .import => {},
+                .fn_, .extern_fn, .enum_, .trait_, .import => {},
             }
         }
         return null;
@@ -2489,10 +2634,47 @@ const Codegen = struct {
         for (self.ast_module.decls, 0..) |*decl, i| {
             switch (decl.*) {
                 .fn_ => |*fn_decl| if (fn_decl == target) return @intCast(i),
-                .enum_, .trait_, .impl, .import => {},
+                .extern_fn, .enum_, .trait_, .impl, .import => {},
             }
         }
         return null;
+    }
+
+    fn findExternDeclIndex(self: *Codegen, target: *const ast.ExternFnDecl) ?u32 {
+        for (self.ast_module.decls, 0..) |*decl, i| {
+            switch (decl.*) {
+                .extern_fn => |*extern_decl| if (extern_decl == target) return @intCast(i),
+                .fn_, .enum_, .trait_, .impl, .import => {},
+            }
+        }
+        return null;
+    }
+
+    fn emitLinkSidecar(self: *Codegen, output_path: []const u8) !void {
+        const sidecar_path = try std.fmt.allocPrint(self.arena, "{s}.link.txt", .{output_path});
+        var seen = std.StringHashMap(void).init(self.arena);
+        var libs = std.ArrayList([]const u8).empty;
+        for (self.ast_module.decls) |decl| {
+            switch (decl) {
+                .extern_fn => |extern_decl| {
+                    if (std.mem.eql(u8, extern_decl.library, "c")) continue;
+                    const gop = try seen.getOrPut(extern_decl.library);
+                    if (!gop.found_existing) try libs.append(self.arena, extern_decl.library);
+                },
+                .fn_, .enum_, .trait_, .impl, .import => {},
+            }
+        }
+        std.mem.sort([]const u8, libs.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lessThan);
+        var out = std.Io.Writer.Allocating.init(self.arena);
+        for (libs.items) |lib| {
+            try out.writer.print("-l{s}\n", .{lib});
+        }
+        const bytes = try out.toOwnedSlice();
+        try self.writeOutputFile(sidecar_path, bytes);
     }
 
     fn lookupVariantIndex(self: *Codegen, decl_index: u32, name: []const u8) ?usize {
@@ -2574,7 +2756,7 @@ fn typeExprIsName(type_expr: ast.TypeExpr, name: []const u8) bool {
 
 fn containsTypeParam(ty: *const Type) bool {
     return switch (ty.*) {
-        .i64_, .u64_, .f64_, .bool_, .str_, .allocator_, .unit_, .self_marker, .err_ => false,
+        .i64_, .u64_, .f64_, .bool_, .str_, .ptr_, .allocator_, .unit_, .self_marker, .err_ => false,
         .type_param => true,
         .builtin_vec => |vec_ty| containsTypeParam(vec_ty.elem),
         .builtin_hashmap => |map_ty| containsTypeParam(map_ty.key) or containsTypeParam(map_ty.value),

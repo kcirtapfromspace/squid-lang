@@ -1,0 +1,9 @@
+extern fn cos(x: f64) -> f64 !ffi from "m"
+
+fn main() !ffi -> i64 {
+    let x = cos(0.0)
+    if x == 1.0 {
+        return 42
+    }
+    return 0
+}

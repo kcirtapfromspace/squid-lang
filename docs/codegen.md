@@ -85,6 +85,7 @@ message in `fields.detail`.
 | `bool` | `i1` | `i1` |
 | `str` | `{ ptr, i64 }` | `{ ptr, i64 }` |
 | `allocator` | `ptr` | `ptr` |
+| `ptr` | `ptr` | `ptr` |
 | `unit` | `{}` | `void` |
 | enum | `{ i32, [N x i64] }` | same |
 | `Vec(T)` | `ptr` | `ptr` |
@@ -115,6 +116,7 @@ Payload fields are packed into the `[N x i64]` bag at word granularity:
 | `i64` | 1 |
 | `bool` | 1 |
 | `allocator` | 1 |
+| `ptr` | 1 |
 | `str` | 2 |
 | `unit` | 0 |
 | enum | `1 + payload_words` |
@@ -185,6 +187,17 @@ Each parameter gets two slots:
 
 User function lookup wins over builtin lookup, matching the typechecker and
 effect checker. This lets a source function named `print` shadow the builtin.
+
+Extern functions are declared, not defined. LLVM codegen emits external
+function declarations using the literal C symbol name, without `sq_` mangling.
+The C emitter writes `extern <ret> <name>(<args>);` prototypes in the prelude.
+Both backends flatten `str` parameters into `(ptr, i64 len)` at call sites,
+marshal `bool` as an 8-bit value at the C boundary, and lower `ptr` as an
+opaque pointer.
+
+After `compile` or `emit-c`, reachable extern declarations are scanned for
+their `from` libraries. The compiler writes `<output>.link.txt` with one
+deduplicated sorted `-l<library>` line per library and suppresses `"c"`.
 
 Generic functions are not emitted during the module iteration pass. Codegen
 emits non-generic functions eagerly and lazily instantiates generic functions at
@@ -476,6 +489,9 @@ Supported in both interpreter and LLVM backend:
 | `c_allocator() -> allocator` | `squid_c_allocator()` |
 | `print(s: str) !io -> unit` | `squid_print(s.ptr, s.len)` |
 | `now() !time -> i64` | `squid_now()` |
+| `null_ptr() -> ptr` | null pointer constant |
+| `ptr_eq(a: ptr, b: ptr) -> bool` | pointer equality compare |
+| `ptr_is_null(p: ptr) -> bool` | pointer compare against null |
 | `str_len(s: str) -> i64` | `squid_str_len(s.ptr, s.len)` |
 | `str_at(s: str, i: i64) -> i64` | `squid_str_at(s.ptr, s.len, i, span.start, span.end)` |
 | `int_to_str(a: allocator, n: i64) !alloc -> str` | `squid_int_to_str(a, n, span.start, span.end)` |

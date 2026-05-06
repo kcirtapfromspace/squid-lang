@@ -1,0 +1,9 @@
+fn main() -> i64 {
+    let p = null_ptr()
+    if ptr_is_null(p) {
+        if ptr_eq(p, null_ptr()) {
+            return 42
+        }
+    }
+    return 0
+}

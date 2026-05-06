@@ -7,6 +7,7 @@ pub const BuiltinTypeRef = union(enum) {
     f64_,
     bool_,
     str_,
+    ptr_,
     allocator_,
     unit_,
     stdlib_enum: StdlibEnumRef,
@@ -55,6 +56,7 @@ const t_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const f_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const k_ref: BuiltinTypeRef = .{ .type_param = 0 };
 const v_ref: BuiltinTypeRef = .{ .type_param = 1 };
+const ptr_ref: BuiltinTypeRef = .ptr_;
 const str_ref: BuiltinTypeRef = .str_;
 const vec_t_ref: BuiltinTypeRef = .{ .vec_t = .{ .elem = &t_ref } };
 const vec_str_ref: BuiltinTypeRef = .{ .vec_t = .{ .elem = &str_ref } };
@@ -104,6 +106,9 @@ const result_unit_fserror_ref: BuiltinTypeRef = .{
 
 pub const all = [_]Builtin{
     .{ .name = "c_allocator", .type_params = &.{}, .params = &.{}, .return_type = .allocator_, .effects = .empty },
+    .{ .name = "null_ptr", .type_params = &.{}, .params = &.{}, .return_type = .ptr_, .effects = .empty },
+    .{ .name = "ptr_eq", .type_params = &.{}, .params = &.{ ptr_ref, ptr_ref }, .return_type = .bool_, .effects = .empty },
+    .{ .name = "ptr_is_null", .type_params = &.{}, .params = &.{ptr_ref}, .return_type = .bool_, .effects = .empty },
     .{ .name = "get", .type_params = &.{}, .params = &.{.str_}, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.net) },
     .{ .name = "int_to_str", .type_params = &.{}, .params = &.{ .allocator_, .i64_ }, .return_type = .str_, .effects = effect_check.EffectSet.initOne(.alloc) },
     .{ .name = "print", .type_params = &.{}, .params = &.{.str_}, .return_type = .unit_, .effects = effect_check.EffectSet.initOne(.io) },

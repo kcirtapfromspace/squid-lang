@@ -6,6 +6,7 @@ pub const Module = struct {
 
 pub const Decl = union(enum) {
     fn_: FnDecl,
+    extern_fn: ExternFnDecl,
     enum_: EnumDecl,
     trait_: TraitDecl,
     impl: ImplDecl,
@@ -29,6 +30,17 @@ pub const FnDecl = struct {
     body: Block,
     span: Span,
     synthetic: bool = false,
+};
+
+pub const ExternFnDecl = struct {
+    name: []const u8,
+    name_span: Span,
+    params: []const Param,
+    return_type: TypeExpr,
+    effects: []const EffectRef,
+    library: []const u8,
+    library_span: Span,
+    span: Span,
 };
 
 pub const EnumDecl = struct {
@@ -350,6 +362,7 @@ pub fn isSyntheticDecl(decl: Decl) bool {
     return switch (decl) {
         .enum_ => |enum_decl| enum_decl.synthetic,
         .fn_ => |fn_decl| fn_decl.synthetic,
+        .extern_fn => false,
         .trait_ => |trait_decl| trait_decl.synthetic,
         .impl => |impl_decl| impl_decl.synthetic,
         .import => false,

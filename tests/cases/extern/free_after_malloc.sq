@@ -1,0 +1,8 @@
+extern fn malloc(size: u64) -> ptr !ffi !alloc from "c"
+extern fn free(p: ptr) -> unit !ffi !alloc from "c"
+
+fn main() !ffi !alloc -> i64 {
+    let p = malloc(8u)
+    free(p)
+    return 0
+}

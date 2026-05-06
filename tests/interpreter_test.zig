@@ -206,6 +206,31 @@ test "fib(30) evaluates to 832040" {
     try expectOk(testing.allocator, source, 832040);
 }
 
+test "interpreter traps extern call after evaluating args" {
+    const source =
+        \\extern fn squid_test_strlen(s: str) -> i64 !ffi from "c"
+        \\fn main() !ffi -> i64 {
+        \\    return squid_test_strlen("abc")
+        \\}
+    ;
+    try expectRuntimeError(testing.allocator, source, .ffi_not_supported_in_interpreter);
+}
+
+test "interpreter pointer builtins produce comparable opaque null" {
+    const source =
+        \\fn main() -> i64 {
+        \\    let p = null_ptr()
+        \\    if ptr_is_null(p) {
+        \\        if ptr_eq(p, null_ptr()) {
+        \\            return 42
+        \\        }
+        \\    }
+        \\    return 0
+        \\}
+    ;
+    try expectOk(testing.allocator, source, 42);
+}
+
 test "fib(10) evaluates to 55" {
     const source =
         \\fn fib(n: i64) -> i64 {

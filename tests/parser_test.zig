@@ -20,6 +20,13 @@ fn moduleFn(module: squid.Module, index: usize) !squid.FnDecl {
     };
 }
 
+fn moduleExternFn(module: squid.Module, index: usize) !squid.ExternFnDecl {
+    return switch (try visibleDecl(module, index)) {
+        .extern_fn => |decl| decl,
+        else => error.TestUnexpectedResult,
+    };
+}
+
 fn moduleTrait(module: squid.Module, index: usize) !squid.TraitDecl {
     return switch (try visibleDecl(module, index)) {
         .trait_ => |decl| decl,
@@ -222,6 +229,48 @@ test "import requires string literal path" {
     defer result.deinit();
     try testing.expect(result.errors.len >= 1);
     try testing.expectEqual(squid.ParseErrorKind.expected_import_path, result.errors[0].kind);
+}
+
+test "extern fn decl parses library effects and no body" {
+    var result = try parseSource(
+        \\extern fn cos(x: f64) -> f64 !ffi from "m"
+        \\fn main() !ffi -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try expectNoParseErrors(result);
+    try testing.expectEqual(@as(usize, 2), visibleDeclCount(result.module));
+
+    const decl = try moduleExternFn(result.module, 0);
+    try testing.expectEqualStrings("cos", decl.name);
+    try testing.expectEqual(@as(usize, 1), decl.params.len);
+    try testing.expectEqualStrings("x", decl.params[0].name);
+    _ = try expectIdentType(decl.params[0].type_ann, "f64");
+    _ = try expectIdentType(decl.return_type, "f64");
+    try testing.expectEqual(@as(usize, 1), decl.effects.len);
+    try testing.expectEqualStrings("ffi", decl.effects[0].name);
+    try testing.expectEqualStrings("m", decl.library);
+}
+
+test "extern fn rejects empty library string" {
+    var result = try parseSource(
+        \\extern fn bad() -> i64 !ffi from ""
+        \\fn main() -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try testing.expect(result.errors.len >= 1);
+    try testing.expectEqual(squid.ParseErrorKind.expected_import_path, result.errors[0].kind);
+}
+
+test "extern fn requires from library clause" {
+    var result = try parseSource(
+        \\extern fn bad() -> i64 !ffi
+        \\fn main() -> i64 { return 0 }
+        \\
+    );
+    defer result.deinit();
+    try testing.expect(result.errors.len >= 1);
 }
 
 test "literal exprs preserve int bool and decoded string text" {

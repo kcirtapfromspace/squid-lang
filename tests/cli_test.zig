@@ -14,6 +14,21 @@ fn squidcBinary() []const u8 {
     return "zig-out/bin/squidc";
 }
 
+fn squidRoot() []const u8 {
+    return testing.environ.getPosix("SQUID_ROOT") orelse ".";
+}
+
+fn expectedExternFixtureCode(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "empty_lib.sq")) return "PRS_EXPECTED_IMPORT_PATH";
+    if (std.mem.eql(u8, name, "enum_with_ptr_no_eq.sq")) return "TYP_EQ_UNSUPPORTED_TYPE";
+    if (std.mem.eql(u8, name, "generic_eq_ptr_contract.sq")) return "TYP_EQ_UNSUPPORTED_TYPE";
+    if (std.mem.eql(u8, name, "generic_eq_ptr_inst.sq")) return "TYP_EQ_UNSUPPORTED_TYPE";
+    if (std.mem.startsWith(u8, name, "marshal_reject_")) return "TYP_FFI_TYPE_NOT_MARSHALABLE";
+    if (std.mem.eql(u8, name, "missing_ffi_caller.sq")) return "EFF_MISSING_EFFECT";
+    if (std.mem.eql(u8, name, "missing_ffi_decl.sq")) return "EFF_MISSING_EFFECT";
+    return null;
+}
+
 const Outcome = struct {
     stdout: []u8,
     stderr: []u8,
@@ -174,6 +189,47 @@ test "squidc check (default JSON) is silent on a clean module" {
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expectEqualStrings("", outcome.stdout);
     try testing.expectEqualStrings("", outcome.stderr);
+}
+
+test "squidc check exercises every extern fixture" {
+    const allocator = testing.allocator;
+    const dir_path = try std.fs.path.join(allocator, &.{ squidRoot(), "tests", "cases", "extern" });
+    defer allocator.free(dir_path);
+
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, dir_path, .{ .iterate = true });
+    defer dir.close(testing.io);
+
+    var seen: usize = 0;
+    var iter = dir.iterate();
+    while (try iter.next(testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".sq")) continue;
+        seen += 1;
+
+        const fixture_path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+        defer allocator.free(fixture_path);
+
+        var outcome = try runSquidc(allocator, &.{"check"}, fixture_path);
+        defer outcome.deinit(allocator);
+
+        if (expectedExternFixtureCode(entry.name)) |code| {
+            if (outcome.exit == 0) {
+                std.debug.print("extern fixture {s} unexpectedly passed\n", .{entry.name});
+                return error.ExpectedExternFixtureFailure;
+            }
+            if (std.mem.indexOf(u8, outcome.stderr, code) == null) {
+                std.debug.print("extern fixture {s} missing diagnostic code {s}; stderr={s}\n", .{ entry.name, code, outcome.stderr });
+                return error.MissingExternFixtureDiagnostic;
+            }
+        } else {
+            if (outcome.exit != 0) {
+                std.debug.print("extern fixture {s} unexpectedly failed: stderr={s}\n", .{ entry.name, outcome.stderr });
+                return error.UnexpectedExternFixtureFailure;
+            }
+            try testing.expectEqualStrings("", outcome.stderr);
+        }
+    }
+    try testing.expect(seen >= 1);
 }
 
 test "squidc check loads direct import graph" {

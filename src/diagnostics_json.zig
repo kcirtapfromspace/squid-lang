@@ -245,6 +245,11 @@ fn writeTypeErrorJson(
         .eq_unsupported_type => |x| {
             var fields = try beginFields(w);
             try fields.type_("actual", module, x.actual);
+            if (x.note) |note| try fields.string("note", note);
+            if (x.call_span) |call_span| {
+                try fields.span("operator_span", x.span);
+                try fields.span("call_span", call_span);
+            }
             try endFieldsClose(&fields);
         },
         .eq_unsupported_collection => |x| {
@@ -257,6 +262,13 @@ fn writeTypeErrorJson(
             try fields.type_("key_type", module, x.key_type);
             try fields.stringArray("supported", &.{ "i64", "u64", "str" });
             if (x.site_span) |site_span| try fields.span("site_span", site_span);
+            try endFieldsClose(&fields);
+        },
+        .ffi_type_not_marshalable => |x| {
+            var fields = try beginFields(w);
+            try fields.type_("actual", module, x.actual);
+            try fields.stringArray("param_supported", &.{ "i64", "u64", "f64", "bool", "ptr", "str" });
+            try fields.stringArray("return_supported", &.{ "i64", "u64", "f64", "bool", "ptr", "unit" });
             try endFieldsClose(&fields);
         },
         .trait_constraint_not_satisfied => |x| {

@@ -440,6 +440,11 @@ test "comment-only file" {
     try expectFormat(src, src);
 }
 
+test "extern_basic.sq fixture round-trips" {
+    const src = @embedFile("cases/fmt/extern_basic.sq");
+    try expectFormat(src, src);
+}
+
 // ============================================================================
 // Acceptance shape: examples are canonical; unformatted_fib reformats to fib
 // ============================================================================
