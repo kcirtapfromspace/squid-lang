@@ -37,6 +37,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "squid", .module = squid_mod },
         },
     });
+    const llm_bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/llm/run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    exe_mod.addImport("llm_bench", llm_bench_mod);
     exe_mod.addOptions("build_options", build_options);
     if (llvm_info) |info| applyLlvmConfig(exe_mod, info);
     const exe = b.addExecutable(.{
@@ -239,6 +248,17 @@ pub fn build(b: *std.Build) void {
     run_lsp_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
     run_lsp_tests.step.dependOn(b.getInstallStep());
 
+    const llm_bench_test_mod = b.createModule(.{
+        .root_source_file = b.path("bench/llm/run.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+        },
+    });
+    const llm_bench_tests = b.addTest(.{ .root_module = llm_bench_test_mod });
+    const run_llm_bench_tests = b.addRunArtifact(llm_bench_tests);
+
     const bench_step = b.step("bench", "Run Phase 6 native benchmark corpus");
     if (!with_llvm) {
         bench_step.dependOn(&b.addFail("zig build bench requires -Dwith-llvm=true").step);
@@ -267,6 +287,7 @@ pub fn build(b: *std.Build) void {
         .optimize = test_optimize,
         .imports = &.{
             .{ .name = "squid", .module = squid_mod },
+            .{ .name = "llm_bench", .module = llm_bench_mod },
         },
     });
     codegen_c_exe_mod.addOptions("build_options", build_options);
@@ -310,6 +331,7 @@ pub fn build(b: *std.Build) void {
             .optimize = test_optimize,
             .imports = &.{
                 .{ .name = "squid", .module = squid_mod },
+                .{ .name = "llm_bench", .module = llm_bench_mod },
             },
         });
         codegen_exe_mod.addOptions("build_options", build_options);
@@ -358,6 +380,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_diagnostics_codes_tests.step);
     test_step.dependOn(&run_formatter_tests.step);
     test_step.dependOn(&run_lsp_tests.step);
+    test_step.dependOn(&run_llm_bench_tests.step);
     test_step.dependOn(&run_codegen_c_tests.step);
     if (maybe_run_codegen_tests) |run_codegen_tests| {
         test_step.dependOn(&run_codegen_tests.step);

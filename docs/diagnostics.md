@@ -113,6 +113,8 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `TYP_LAMBDA_NEEDS_ALLOCATOR` | `lambda_needs_allocator` | (none) |
 | `TYP_HASHMAP_UNSUPPORTED_KEY` | `hashmap_unsupported_key` | `key_type`, optional `site_span` |
 | `TYP_EQ_UNSUPPORTED_COLLECTION` | `eq_unsupported_collection` | `operand_type` |
+| `TYP_SHADOWED_BINDING` | `shadowed_binding` | `name`, `first_name_span` |
+| `TYP_UNUSED_BINDING` | `unused_binding` | `name` |
 
 ### Effect (`EFF_*`)
 
@@ -140,6 +142,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 | `IMP_NOT_FOUND` | `not_found` | `importing_file`, `requested_path` |
 | `IMP_CIRCULAR` | `circular` | `importing_file`, `cycle_files` |
 | `IMP_PATH_ESCAPES_ROOT` | `path_escapes_root` | `importing_file`, `requested_path`, `canonical_path`, `root_dir` |
+| `IMP_UNUSED_IMPORT` | `unused_import` | `importing_file`, `requested_path` |
 
 ## Examples
 

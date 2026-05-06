@@ -177,6 +177,8 @@ pub const TypeErrorKind = enum {
     eq_unsupported_collection,
     trait_constraint_not_satisfied,
     trait_method_ambiguous,
+    shadowed_binding,
+    unused_binding,
 };
 
 pub const TypeError = union(TypeErrorKind) {
@@ -400,16 +402,27 @@ pub const TypeError = union(TypeErrorKind) {
         call_span: FileSpan,
         fn_name_span: FileSpan,
     },
+    shadowed_binding: struct {
+        first_name_span: FileSpan,
+        second_name_span: FileSpan,
+        fn_name_span: FileSpan,
+    },
+    unused_binding: struct {
+        name_span: FileSpan,
+        fn_name_span: FileSpan,
+    },
 };
 
 pub const StaticCheckResult = struct {
     type_errors: []const TypeError,
+    import_errors: []const import_driver.ImportError,
     effect_errors: []const effect_check.EffectError,
     arena: *std.heap.ArenaAllocator,
     gpa: Allocator,
     files: []const import_driver.ParsedFile,
     decl_files: []const FileId,
     file_imports: []const []const FileId,
+    file_import_decls: []const []const import_driver.ImportDeclRef,
     expr_types: std.AutoArrayHashMapUnmanaged(*const ast.Expr, *const Type),
     lambda_construction: std.AutoArrayHashMapUnmanaged(*const ast.Expr, LambdaConstructionInfo),
     lambda_construction_effects: std.AutoArrayHashMapUnmanaged(*const ast.Expr, effect_check.EffectSet),
@@ -421,7 +434,7 @@ pub const StaticCheckResult = struct {
     enum_instantiation_sites: std.ArrayListUnmanaged(EnumInstantiationSite),
 
     pub fn ok(self: *const StaticCheckResult) bool {
-        return self.type_errors.len == 0 and self.effect_errors.len == 0;
+        return self.type_errors.len == 0 and self.import_errors.len == 0 and self.effect_errors.len == 0;
     }
 
     /// Expr keys are non-owning pointers into the parse arena, so the parse
@@ -499,9 +512,12 @@ const ImplInfo = struct {
 
 const LocalBinding = struct {
     name: []const u8,
+    name_span: Span,
     ty: *const Type,
     scope_depth: u32,
     is_lambda_param: bool,
+    is_let_binding: bool,
+    read_count: u32 = 0,
 };
 
 const LocalEnv = struct {
@@ -513,26 +529,66 @@ const LocalEnv = struct {
     scope_depth: u32 = 0,
     bindings: std.ArrayList(LocalBinding) = .empty,
 
-    fn lookupBinding(self: *const LocalEnv, name: []const u8) ?LocalBinding {
+    fn lookupBindingIndex(self: *const LocalEnv, name: []const u8) ?usize {
         var i: usize = self.bindings.items.len;
         while (i > 0) {
             i -= 1;
-            const binding = self.bindings.items[i];
-            if (std.mem.eql(u8, binding.name, name)) return binding;
+            if (std.mem.eql(u8, self.bindings.items[i].name, name)) return i;
         }
         return null;
+    }
+
+    fn lookupBinding(self: *const LocalEnv, name: []const u8) ?LocalBinding {
+        const index = self.lookupBindingIndex(name) orelse return null;
+        return self.bindings.items[index];
     }
 
     fn lookup(self: *const LocalEnv, name: []const u8) ?*const Type {
         return if (self.lookupBinding(name)) |binding| binding.ty else null;
     }
 
-    fn bind(self: *LocalEnv, name: []const u8, ty: *const Type) Allocator.Error!void {
-        try self.bindings.append(self.alloc, .{ .name = name, .ty = ty, .scope_depth = self.scope_depth, .is_lambda_param = false });
+    fn bindParam(self: *LocalEnv, name: []const u8, name_span: Span, ty: *const Type) Allocator.Error!void {
+        try self.bindings.append(self.alloc, .{
+            .name = name,
+            .name_span = name_span,
+            .ty = ty,
+            .scope_depth = self.scope_depth,
+            .is_lambda_param = false,
+            .is_let_binding = false,
+        });
     }
 
-    fn bindLambdaParam(self: *LocalEnv, name: []const u8, ty: *const Type) Allocator.Error!void {
-        try self.bindings.append(self.alloc, .{ .name = name, .ty = ty, .scope_depth = self.scope_depth, .is_lambda_param = true });
+    fn bindLet(self: *LocalEnv, name: []const u8, name_span: Span, ty: *const Type) Allocator.Error!void {
+        try self.bindings.append(self.alloc, .{
+            .name = name,
+            .name_span = name_span,
+            .ty = ty,
+            .scope_depth = self.scope_depth,
+            .is_lambda_param = false,
+            .is_let_binding = true,
+        });
+    }
+
+    fn bindPattern(self: *LocalEnv, name: []const u8, name_span: Span, ty: *const Type) Allocator.Error!void {
+        try self.bindings.append(self.alloc, .{
+            .name = name,
+            .name_span = name_span,
+            .ty = ty,
+            .scope_depth = self.scope_depth,
+            .is_lambda_param = false,
+            .is_let_binding = false,
+        });
+    }
+
+    fn bindLambdaParam(self: *LocalEnv, name: []const u8, name_span: Span, ty: *const Type) Allocator.Error!void {
+        try self.bindings.append(self.alloc, .{
+            .name = name,
+            .name_span = name_span,
+            .ty = ty,
+            .scope_depth = self.scope_depth,
+            .is_lambda_param = true,
+            .is_let_binding = false,
+        });
     }
 
     fn assign(self: *LocalEnv, name: []const u8, ty: *const Type) ?*const Type {
@@ -577,6 +633,7 @@ const Checker = struct {
     trait_resolved: []bool,
     impl_resolved: []bool,
     file_errors: std.ArrayList(TypeError),
+    import_errors: std.ArrayList(import_driver.ImportError),
     signature_buffers: []std.ArrayList(TypeError),
     body_buffers: []std.ArrayList(TypeError),
     i64_type: *const Type,
@@ -599,6 +656,14 @@ const Checker = struct {
     lambda_frames: std.ArrayListUnmanaged(LambdaFrame),
     current_lambda_depth: u32 = 0,
     current_allocator_binding: ?LocalBinding = null,
+    used_import_decls: []bool,
+    import_first_use_spans: []?FileSpan,
+    // Per-(importing_file_id, target_file_id) usage tracking. used_import_edges[i*N+j]
+    // is true iff importing file i ever referenced a decl owned by file j.
+    // Avoids the cross-file masking bug where file A's used import of B suppresses
+    // file C's UNUSED import of B (Codex Round 3 Important #3).
+    used_import_edges: []bool,
+    file_count: u32,
 
     fn init(alloc: Allocator, module: *const ast.Module, graph: *const GraphContext) Allocator.Error!Checker {
         var checker = Checker{
@@ -615,6 +680,7 @@ const Checker = struct {
             .trait_resolved = try alloc.alloc(bool, module.decls.len),
             .impl_resolved = try alloc.alloc(bool, module.decls.len),
             .file_errors = .empty,
+            .import_errors = .empty,
             .signature_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .body_buffers = try alloc.alloc(std.ArrayList(TypeError), module.decls.len),
             .i64_type = undefined,
@@ -635,6 +701,15 @@ const Checker = struct {
             .deferred_hashmap_key_checks = .empty,
             .enum_instantiation_sites = .empty,
             .lambda_frames = .empty,
+            .used_import_decls = try alloc.alloc(bool, module.decls.len),
+            .import_first_use_spans = try alloc.alloc(?FileSpan, module.decls.len),
+            .file_count = @intCast(graph.files.len),
+            .used_import_edges = blk: {
+                const n: usize = @intCast(graph.files.len);
+                const edges = try alloc.alloc(bool, n * n);
+                @memset(edges, false);
+                break :blk edges;
+            },
         };
 
         for (checker.fn_sigs) |*slot| slot.* = null;
@@ -647,6 +722,8 @@ const Checker = struct {
         @memset(checker.impl_resolved, false);
         for (checker.signature_buffers) |*buf| buf.* = .empty;
         for (checker.body_buffers) |*buf| buf.* = .empty;
+        @memset(checker.used_import_decls, false);
+        @memset(checker.import_first_use_spans, null);
 
         checker.i64_type = try checker.allocType(.i64_);
         checker.u64_type = try checker.allocType(.u64_);
@@ -667,6 +744,7 @@ const Checker = struct {
         try self.checkAllBodies();
         try self.validateDeferredHashMapKeys();
         try self.checkMain();
+        try self.checkUnusedImports();
         return self.collectTypeErrors();
     }
 
@@ -947,7 +1025,7 @@ const Checker = struct {
 
         self.impl_resolved[decl_index] = true;
 
-        const trait_lookup = self.lookupDecl(decl.trait_name, self.fileOfDecl(decl_index)) orelse {
+        const trait_lookup = self.lookupDecl(decl.trait_name, self.fileOfDecl(decl_index), decl.trait_name_span) orelse {
             try self.pushSigError(decl_index, .{
                 .unknown_type = .{
                     .type_span = self.fileSpanForDecl(decl_index, decl.trait_name_span),
@@ -1327,7 +1405,7 @@ const Checker = struct {
             });
         }
 
-        const lookup = self.lookupDecl(type_expr.name, self.fileOfDecl(decl_index)) orelse {
+        const lookup = self.lookupDecl(type_expr.name, self.fileOfDecl(decl_index), type_expr.name_span) orelse {
             try self.pushSigError(decl_index, .{
                 .unknown_type = .{
                     .type_span = self.fileSpanForDecl(decl_index, type_expr.span),
@@ -1437,13 +1515,15 @@ const Checker = struct {
         defer self.current_allocator_binding = saved_allocator_binding;
 
         for (sig.decl.params, sig.param_types) |param, param_type| {
-            try env.bind(param.name, param_type);
+            try env.bindParam(param.name, param.name_span, param_type);
             if (self.current_allocator_binding == null and equal(param_type, self.allocator_type)) {
                 self.current_allocator_binding = .{
                     .name = param.name,
+                    .name_span = param.name_span,
                     .ty = param_type,
                     .scope_depth = env.scope_depth,
                     .is_lambda_param = false,
+                    .is_let_binding = false,
                 };
             }
         }
@@ -1471,13 +1551,15 @@ const Checker = struct {
             self.current_allocator_binding = null;
 
             for (method_info.decl.params, method_info.param_types) |param, param_type| {
-                try env.bind(param.name, param_type);
+                try env.bindParam(param.name, param.name_span, param_type);
                 if (self.current_allocator_binding == null and equal(param_type, self.allocator_type)) {
                     self.current_allocator_binding = .{
                         .name = param.name,
+                        .name_span = param.name_span,
                         .ty = param_type,
                         .scope_depth = env.scope_depth,
                         .is_lambda_param = false,
+                        .is_let_binding = false,
                     };
                 }
             }
@@ -1553,11 +1635,88 @@ const Checker = struct {
         defer env.bindings.shrinkRetainingCapacity(scope_mark);
 
         for (block.stmts) |stmt| {
-            try self.walkStmt(decl_index, env, stmt);
+            try self.walkStmt(decl_index, env, stmt, scope_mark);
+        }
+        try self.checkUnusedBindings(decl_index, env, scope_mark);
+    }
+
+    fn bindLetInBlock(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        binding_mark: usize,
+        name: []const u8,
+        name_span: Span,
+        ty: *const Type,
+    ) Allocator.Error!void {
+        try self.checkSameBlockShadowing(decl_index, env, binding_mark, name, name_span);
+        try env.bindLet(name, name_span, ty);
+    }
+
+    fn bindPatternInArm(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        binding_mark: usize,
+        name: []const u8,
+        name_span: Span,
+        ty: *const Type,
+    ) Allocator.Error!void {
+        try self.checkSameBlockShadowing(decl_index, env, binding_mark, name, name_span);
+        try env.bindPattern(name, name_span, ty);
+    }
+
+    fn checkSameBlockShadowing(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        binding_mark: usize,
+        name: []const u8,
+        name_span: Span,
+    ) Allocator.Error!void {
+        if (std.mem.eql(u8, name, "_")) return;
+        for (env.bindings.items[binding_mark..]) |binding| {
+            if (!std.mem.eql(u8, binding.name, name)) continue;
+            try self.pushBodyError(decl_index, .{
+                .shadowed_binding = .{
+                    .first_name_span = self.fileSpanForDecl(decl_index, binding.name_span),
+                    .second_name_span = self.fileSpanForDecl(decl_index, name_span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+            return;
         }
     }
 
-    fn walkStmt(self: *Checker, decl_index: usize, env: *LocalEnv, stmt: ast.Stmt) Allocator.Error!void {
+    fn checkUnusedBindings(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        binding_mark: usize,
+    ) Allocator.Error!void {
+        if (decl_index < self.body_buffers.len and self.body_buffers[decl_index].items.len != 0) return;
+        for (env.bindings.items[binding_mark..]) |binding| {
+            if (!binding.is_let_binding) continue;
+            if (binding.read_count != 0) continue;
+            // Exempt `_` and any `_`-prefixed binding name. Convention from
+            // Rust/Zig: leading underscore signals intentional discard.
+            if (binding.name.len >= 1 and binding.name[0] == '_') continue;
+            try self.pushBodyError(decl_index, .{
+                .unused_binding = .{
+                    .name_span = self.fileSpanForDecl(decl_index, binding.name_span),
+                    .fn_name_span = self.fileSpanForDecl(decl_index, env.fn_name_span),
+                },
+            });
+        }
+    }
+
+    fn walkStmt(
+        self: *Checker,
+        decl_index: usize,
+        env: *LocalEnv,
+        stmt: ast.Stmt,
+        binding_mark: usize,
+    ) Allocator.Error!void {
         switch (stmt) {
             .let_ => |node| {
                 const annotated_type = if (node.type_ann) |type_ann|
@@ -1583,9 +1742,9 @@ const Checker = struct {
                             },
                         });
                     }
-                    try env.bind(node.name, expected);
+                    try self.bindLetInBlock(decl_index, env, binding_mark, node.name, node.name_span, expected);
                 } else {
-                    try env.bind(node.name, value_type);
+                    try self.bindLetInBlock(decl_index, env, binding_mark, node.name, node.name_span, value_type);
                 }
             },
             .return_ => |node| {
@@ -1619,7 +1778,7 @@ const Checker = struct {
                 try self.walkBlock(decl_index, env, node.then_block);
                 if (node.else_branch) |branch| switch (branch) {
                     .block => |else_block| try self.walkBlock(decl_index, env, else_block),
-                    .if_ => |nested_if| try self.walkStmt(decl_index, env, .{ .if_ = nested_if.* }),
+                    .if_ => |nested_if| try self.walkStmt(decl_index, env, .{ .if_ = nested_if.* }, binding_mark),
                 };
             },
             .while_ => |node| {
@@ -1681,7 +1840,7 @@ const Checker = struct {
             .bool_lit => self.bool_type,
             .str_lit => self.str_type,
             .ident => |node| blk: {
-                const binding = env.lookupBinding(node.name) orelse {
+                const binding_index = env.lookupBindingIndex(node.name) orelse {
                     try self.pushBodyError(decl_index, .{
                         .undefined_identifier = .{
                             .span = self.fileSpanForDecl(decl_index, node.span),
@@ -1690,6 +1849,8 @@ const Checker = struct {
                     });
                     break :blk self.err_type;
                 };
+                env.bindings.items[binding_index].read_count += 1;
+                const binding = env.bindings.items[binding_index];
                 try self.recordCaptureForBinding(binding);
                 break :blk binding.ty;
             },
@@ -1749,7 +1910,7 @@ const Checker = struct {
         env.scope_depth = frame_depth;
 
         for (node.params, param_types) |param, param_ty| {
-            try env.bindLambdaParam(param.name, param_ty);
+            try env.bindLambdaParam(param.name, param.name_span, param_ty);
         }
 
         const body_hint = if (hint_fn) |fn_ty| blk: {
@@ -1837,9 +1998,11 @@ const Checker = struct {
                 const scope_mark = env.bindings.items.len;
                 defer env.bindings.shrinkRetainingCapacity(scope_mark);
                 for (block.stmts) |stmt| {
-                    try self.walkStmt(decl_index, env, stmt);
+                    try self.walkStmt(decl_index, env, stmt, scope_mark);
                 }
-                break :blk try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+                const block_type = try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+                try self.checkUnusedBindings(decl_index, env, scope_mark);
+                break :blk block_type;
             },
         };
     }
@@ -2078,7 +2241,9 @@ const Checker = struct {
         var callee_decl_index: ?u32 = null;
         var callee_found = false;
 
-        if (env.lookupBinding(node.callee.name)) |binding| {
+        if (env.lookupBindingIndex(node.callee.name)) |binding_index| {
+            env.bindings.items[binding_index].read_count += 1;
+            const binding = env.bindings.items[binding_index];
             if (binding.ty.* == .fn_) {
                 return self.checkClosureCallExpr(decl_index, env, call_expr_ptr, node, binding.ty);
             }
@@ -2098,7 +2263,7 @@ const Checker = struct {
             }
         }
 
-        if (self.lookupFn(node.callee.name, self.fileOfDecl(decl_index))) |fn_sig| {
+        if (self.lookupFn(node.callee.name, self.fileOfDecl(decl_index), node.callee.span)) |fn_sig| {
             expected_params = fn_sig.param_types;
             return_type = fn_sig.return_type;
             callee_decl_index = fn_sig.decl_index;
@@ -2241,7 +2406,7 @@ const Checker = struct {
         call_expr_ptr: *const ast.Expr,
         node: ast.QualifiedCallExpr,
     ) Allocator.Error!*const Type {
-        const trait_lookup = self.lookupDecl(node.trait_name.name, self.fileOfDecl(decl_index)) orelse {
+        const trait_lookup = self.lookupDecl(node.trait_name.name, self.fileOfDecl(decl_index), node.trait_name.span) orelse {
             try self.pushBodyError(decl_index, .{
                 .undefined_function = .{
                     .call_span = self.fileSpanForDecl(decl_index, node.span),
@@ -2758,7 +2923,7 @@ const Checker = struct {
         for (fn_sig.decl.type_params, 0..) |type_param, i| {
             if (i >= type_args.len) break;
             for (type_param.constraints) |constraint| {
-                const trait_lookup = self.lookupDecl(constraint.name, self.fileOfDecl(fn_sig.decl_index)) orelse {
+                const trait_lookup = self.lookupDecl(constraint.name, self.fileOfDecl(fn_sig.decl_index), constraint.span) orelse {
                     try self.pushBodyError(decl_index, .{
                         .unknown_type = .{
                             .type_span = self.fileSpanForDecl(fn_sig.decl_index, constraint.span),
@@ -2804,7 +2969,7 @@ const Checker = struct {
         expected_hint: ?*const Type,
         suppress_infer_error: bool,
     ) Allocator.Error!*const Type {
-        const enum_lookup = self.lookupDecl(node.enum_name, self.fileOfDecl(decl_index)) orelse {
+        const enum_lookup = self.lookupDecl(node.enum_name, self.fileOfDecl(decl_index), node.enum_name_span) orelse {
             try self.pushBodyError(decl_index, .{
                 .not_an_enum = .{
                     .enum_name_span = self.fileSpanForDecl(decl_index, node.enum_name_span),
@@ -3127,9 +3292,11 @@ const Checker = struct {
                 defer env.bindings.shrinkRetainingCapacity(scope_mark);
 
                 for (block.stmts) |stmt| {
-                    try self.walkStmt(decl_index, env, stmt);
+                    try self.walkStmt(decl_index, env, stmt, scope_mark);
                 }
-                break :blk try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+                const block_type = try self.checkExpr(decl_index, env, block.value, expected_hint, false);
+                try self.checkUnusedBindings(decl_index, env, scope_mark);
+                break :blk block_type;
             },
         };
     }
@@ -3145,7 +3312,7 @@ const Checker = struct {
         switch (pattern) {
             .wildcard => return null,
             .variant => |variant_pattern| {
-                const lookup = self.lookupDecl(variant_pattern.enum_name, self.fileOfDecl(decl_index)) orelse {
+                const lookup = self.lookupDecl(variant_pattern.enum_name, self.fileOfDecl(decl_index), variant_pattern.enum_name_span) orelse {
                     try self.pushBodyError(decl_index, .{
                         .not_an_enum = .{
                             .enum_name_span = self.fileSpanForDecl(decl_index, variant_pattern.enum_name_span),
@@ -3206,10 +3373,11 @@ const Checker = struct {
                 }
 
                 const shared_len = @min(variant.payload_types.len, variant_pattern.bindings.len);
+                const pattern_binding_mark = env.bindings.items.len;
                 for (variant_pattern.bindings[0..shared_len], variant.payload_types[0..shared_len]) |binding, payload_template| {
                     const binding_type = try self.instantiateType(.enum_, scrutinee_decl_index, scrutinee_type_args, payload_template);
                     switch (binding) {
-                        .ident => |ident| try env.bind(ident.name, binding_type),
+                        .ident => |ident| try self.bindPatternInArm(decl_index, env, pattern_binding_mark, ident.name, ident.span, binding_type),
                         .wildcard => {},
                     }
                 }
@@ -3265,6 +3433,49 @@ const Checker = struct {
         }
     }
 
+    fn checkUnusedImports(self: *Checker) Allocator.Error!void {
+        if (self.hasTypeErrorsSoFar()) return;
+        if (self.graph.files.len == 0) return;
+
+        for (self.graph.file_import_decls, 0..) |imports, file_index| {
+            if (file_index >= self.graph.files.len) continue;
+            for (imports) |import_ref| {
+                // Per-edge check (Codex Round 3 Important #3): only this
+                // importing file's referenced-set matters; cross-file masking
+                // cannot hide an unused import.
+                const edge_idx: usize = file_index * @as(usize, self.file_count) + @as(usize, @intCast(import_ref.to));
+                if (edge_idx < self.used_import_edges.len and self.used_import_edges[edge_idx]) continue;
+                try self.import_errors.append(self.alloc, .{
+                    .unused_import = .{
+                        .import_span = import_ref.import_span,
+                        .importing_file = self.graph.files[file_index].path,
+                        .requested_path = import_ref.requested_path,
+                    },
+                });
+            }
+        }
+    }
+
+    fn importHasUsedDecl(self: *const Checker, file_id: FileId) bool {
+        for (self.module.decls, 0..) |decl, decl_index| {
+            if (ast.isSyntheticDecl(decl)) continue;
+            if (self.fileOfDecl(decl_index) != file_id) continue;
+            if (decl_index < self.used_import_decls.len and self.used_import_decls[decl_index]) return true;
+        }
+        return false;
+    }
+
+    fn hasTypeErrorsSoFar(self: *const Checker) bool {
+        if (self.file_errors.items.len != 0) return true;
+        for (self.signature_buffers) |buf| {
+            if (buf.items.len != 0) return true;
+        }
+        for (self.body_buffers) |buf| {
+            if (buf.items.len != 0) return true;
+        }
+        return false;
+    }
+
     fn findFnDeclIndex(self: *const Checker, decl_ptr: *const ast.FnDecl) ?usize {
         for (self.module.decls, 0..) |*decl, i| {
             switch (decl.*) {
@@ -3309,16 +3520,40 @@ const Checker = struct {
         };
     }
 
-    fn lookupFn(self: *Checker, name: []const u8, visible_from_file: FileId) ?FnSig {
-        const lookup = self.lookupDecl(name, visible_from_file) orelse return null;
+    fn lookupFn(self: *Checker, name: []const u8, visible_from_file: FileId, use_span: Span) ?FnSig {
+        const lookup = self.lookupDecl(name, visible_from_file, use_span) orelse return null;
         if (lookup.kind != .fn_) return null;
         return self.fn_sigs[lookup.decl_index];
     }
 
-    fn lookupDecl(self: *const Checker, name: []const u8, visible_from_file: FileId) ?DeclLookup {
+    fn lookupDecl(self: *Checker, name: []const u8, visible_from_file: FileId, use_span: Span) ?DeclLookup {
         const lookup = self.namespace.get(name) orelse return null;
         if (!self.declVisibleFrom(lookup.decl_index, visible_from_file)) return null;
+        self.markImportedDeclUse(lookup.decl_index, visible_from_file, use_span);
         return lookup;
+    }
+
+    fn markImportedDeclUse(self: *Checker, decl_index: u32, visible_from_file: FileId, use_span: Span) void {
+        if (decl_index >= self.used_import_decls.len) return;
+        if (ast.isSyntheticDecl(self.module.decls[decl_index])) return;
+        const decl_file = self.fileOfDecl(decl_index);
+        if (decl_file == visible_from_file) return;
+        if (visible_from_file >= self.graph.file_imports.len) return;
+        for (self.graph.file_imports[visible_from_file]) |imported_file| {
+            if (decl_file == imported_file) {
+                self.used_import_decls[decl_index] = true;
+                // Record the per-edge use so cross-file masking doesn't hide
+                // an unused import (Codex Round 3 Important #3).
+                const idx: usize = @as(usize, @intCast(visible_from_file)) * @as(usize, self.file_count) + @as(usize, @intCast(imported_file));
+                if (idx < self.used_import_edges.len) {
+                    self.used_import_edges[idx] = true;
+                }
+                if (self.import_first_use_spans[decl_index] == null) {
+                    self.import_first_use_spans[decl_index] = self.fileSpanForFile(use_span, visible_from_file);
+                }
+                return;
+            }
+        }
     }
 
     fn declVisibleFrom(self: *const Checker, decl_index: u32, visible_from_file: FileId) bool {
@@ -4208,10 +4443,13 @@ fn checkWithGraph(
         @memset(decl_files, 0);
         const file_imports = try alloc.alloc([]const FileId, 1);
         file_imports[0] = &.{};
+        const file_import_decls = try alloc.alloc([]const import_driver.ImportDeclRef, 1);
+        file_import_decls[0] = &.{};
         default_graph = .{
             .files = &.{},
             .decl_files = decl_files,
             .file_imports = file_imports,
+            .file_import_decls = file_import_decls,
         };
         break :blk &default_graph;
     };
@@ -4220,7 +4458,9 @@ fn checkWithGraph(
     const type_errors = try checker.analyze();
 
     var effect_errors: []const effect_check.EffectError = &.{};
-    if (type_errors.len == 0) {
+    const import_errors = try alloc.dupe(import_driver.ImportError, checker.import_errors.items);
+
+    if (type_errors.len == 0 and import_errors.len == 0) {
         const typed_ctx = checker.effectTypedContext();
         var effect_result = try effect_check.checkGraphWithTypedContext(gpa, module, graph, &typed_ctx);
         defer effect_result.deinit();
@@ -4229,12 +4469,14 @@ fn checkWithGraph(
 
     return .{
         .type_errors = type_errors,
+        .import_errors = import_errors,
         .effect_errors = effect_errors,
         .arena = arena,
         .gpa = gpa,
         .files = graph.files,
         .decl_files = graph.decl_files,
         .file_imports = graph.file_imports,
+        .file_import_decls = graph.file_import_decls,
         .expr_types = checker.expr_types,
         .lambda_construction = checker.lambda_construction,
         .lambda_construction_effects = checker.lambda_construction_effects,

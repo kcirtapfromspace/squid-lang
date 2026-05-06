@@ -3,6 +3,7 @@ fn main() !io -> i64 {
     defer print(s)
     if true {
         let s = "inner"
+        s
         return 0
     }
     return 0

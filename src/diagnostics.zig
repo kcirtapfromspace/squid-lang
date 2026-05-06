@@ -262,6 +262,24 @@ fn buildTypeWithSources(
             "use `Trait::method(...)` to choose a trait method explicitly",
             try oneSecondary(arena, x.fn_name_span, try expectedBecauseOfFn(arena, source, x.fn_name_span)),
         ),
+        .shadowed_binding => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.second_name_span,
+            "binding redeclared in this block",
+            try std.fmt.allocPrint(arena, "binding `{s}` is already declared in this block", .{sliceSpan(source, x.second_name_span)}),
+            try twoSecondaries(
+                arena,
+                .{ .span = x.first_name_span, .message = "first binding in this block" },
+                try fnContextItem(arena, source, x.fn_name_span),
+            ),
+        ),
+        .unused_binding => |x| diag(
+            codeForTypeErrorKind(kind),
+            x.name_span,
+            "binding is never read",
+            try std.fmt.allocPrint(arena, "binding `{s}` is never read", .{sliceSpan(source, x.name_span)}),
+            try fnContext(arena, source, x.fn_name_span),
+        ),
         .neg_requires_i64 => |x| blk: {
             const actual = try typeString(arena, module, x.actual);
             break :blk diag(
@@ -676,6 +694,13 @@ pub fn buildImport(arena: Allocator, err: squid.ImportError) !StructuredDiagnost
             try std.fmt.allocPrint(arena, "import `{s}` resolves outside `{s}`", .{ x.requested_path, x.root_dir }),
             &.{},
         ),
+        .unused_import => |x| diag(
+            codeForImportErrorKind(kind),
+            x.import_span,
+            "import is never referenced",
+            try std.fmt.allocPrint(arena, "import `{s}` is never referenced", .{x.requested_path}),
+            &.{},
+        ),
     };
 }
 
@@ -756,6 +781,8 @@ pub fn codeForTypeErrorKind(kind: squid.TypeErrorKind) []const u8 {
         .eq_unsupported_collection => "TYP_EQ_UNSUPPORTED_COLLECTION",
         .trait_constraint_not_satisfied => "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED",
         .trait_method_ambiguous => "TYP_TRAIT_METHOD_AMBIGUOUS",
+        .shadowed_binding => "TYP_SHADOWED_BINDING",
+        .unused_binding => "TYP_UNUSED_BINDING",
     };
 }
 
@@ -784,6 +811,7 @@ pub fn codeForImportErrorKind(kind: squid.ImportErrorKind) []const u8 {
         .not_found => "IMP_NOT_FOUND",
         .circular => "IMP_CIRCULAR",
         .path_escapes_root => "IMP_PATH_ESCAPES_ROOT",
+        .unused_import => "IMP_UNUSED_IMPORT",
     };
 }
 

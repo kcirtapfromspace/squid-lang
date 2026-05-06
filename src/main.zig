@@ -4,6 +4,7 @@ const squid = @import("squid");
 const diagnostics_json = @import("diagnostics_json.zig");
 const formatter = @import("formatter.zig");
 const lsp = @import("lsp.zig");
+const llm_bench = @import("llm_bench");
 
 const fatal = std.process.fatal;
 
@@ -64,6 +65,10 @@ pub fn main(init: std.process.Init) !void {
         try cmdLsp(io, init.gpa, parseLspArgs(args[2..]));
         return;
     }
+    if (std.mem.eql(u8, cmd, "llm-bench")) {
+        try llm_bench.runCli(io, init.gpa, args[2..]);
+        return;
+    }
     if (std.mem.eql(u8, cmd, "compile")) {
         const compile_args = try parseCompileArgs(arena, args[2..]);
         try cmdCompile(io, init.gpa, compile_args);
@@ -92,6 +97,7 @@ fn usageAndExit() noreturn {
         \\  squidc fmt --write <file.sq>
         \\  squidc fmt --stdin
         \\  squidc lsp [--log <path>]
+        \\  squidc llm-bench [--metric=ssc|cer|str|drr|all] [--lang=squid|rust|zig|python] [--format=tsv|json] <corpus_path>
         \\  squidc compile [--format=json|text] <file.sq> [-o <output.ll>]
         \\  squidc emit-c [--format=json|text] <file.sq> [-o <output.c>]
         \\  squidc run <file.sq>
@@ -351,6 +357,13 @@ fn cmdCheck(io: Io, gpa: std.mem.Allocator, path: []const u8, format: Diagnostic
         }
         std.process.exit(1);
     }
+    if (check_result.import_errors.len > 0) {
+        switch (format) {
+            .text => try writeImportErrors(io, check_result.import_errors),
+            .json => try diagnostics_json.writeImportErrorsJson(io, check_result.import_errors),
+        }
+        std.process.exit(1);
+    }
     if (check_result.effect_errors.len > 0) {
         switch (format) {
             .text => try writeEffectErrors(io, graph_result.files, check_result.effect_errors),
@@ -373,6 +386,13 @@ fn cmdCompile(io: Io, gpa: std.mem.Allocator, args: CompileArgs) !void {
         switch (args.format) {
             .text => try writeTypeErrors(io, graph_result.files, &merged.module, check_result.type_errors),
             .json => try diagnostics_json.writeAllJsonFiles(io, graph_result.files, &merged.module, check_result.type_errors, &.{}, &.{}),
+        }
+        std.process.exit(1);
+    }
+    if (check_result.import_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeImportErrors(io, check_result.import_errors),
+            .json => try diagnostics_json.writeImportErrorsJson(io, check_result.import_errors),
         }
         std.process.exit(1);
     }
@@ -414,6 +434,13 @@ fn cmdEmitC(io: Io, gpa: std.mem.Allocator, args: CompileArgs) !void {
         }
         std.process.exit(1);
     }
+    if (check_result.import_errors.len > 0) {
+        switch (args.format) {
+            .text => try writeImportErrors(io, check_result.import_errors),
+            .json => try diagnostics_json.writeImportErrorsJson(io, check_result.import_errors),
+        }
+        std.process.exit(1);
+    }
     if (check_result.effect_errors.len > 0) {
         switch (args.format) {
             .text => try writeEffectErrors(io, graph_result.files, check_result.effect_errors),
@@ -447,6 +474,10 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
 
     if (check_result.type_errors.len > 0) {
         try writeTypeErrors(io, graph_result.files, &merged.module, check_result.type_errors);
+        std.process.exit(1);
+    }
+    if (check_result.import_errors.len > 0) {
+        try writeImportErrors(io, check_result.import_errors);
         std.process.exit(1);
     }
     if (check_result.effect_errors.len > 0) {
@@ -652,6 +683,10 @@ fn writeImportErrors(io: Io, errors: []const squid.ImportError) anyerror!void {
             .path_escapes_root => |x| try stderr.print(
                 "import error: path_escapes_root: `{s}` resolved to `{s}` outside `{s}` at {d}..{d}\n",
                 .{ x.requested_path, x.canonical_path, x.root_dir, x.import_span.span.start, x.import_span.span.end },
+            ),
+            .unused_import => |x| try stderr.print(
+                "import error: unused_import: `{s}` imported from {s} at {d}..{d}\n",
+                .{ x.requested_path, x.importing_file, x.import_span.span.start, x.import_span.span.end },
             ),
         }
     }
@@ -1258,6 +1293,28 @@ fn writeTypeError(
                 x.call_span.span.end,
             },
         ),
+        .shadowed_binding => |x| try w.print(
+            "type error: shadowed_binding: `{s}` in fn `{s}` at {d}..{d}\n  first declared at: {d}..{d}\n",
+            .{
+                sliceSpan(files, x.second_name_span),
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.first_name_span.span.start,
+                x.first_name_span.span.end,
+            },
+        ),
+        .unused_binding => |x| try w.print(
+            "type error: unused_binding: `{s}` in fn `{s}` at {d}..{d}\n  at: {d}..{d}\n",
+            .{
+                sliceSpan(files, x.name_span),
+                sliceSpan(files, x.fn_name_span),
+                x.fn_name_span.span.start,
+                x.fn_name_span.span.end,
+                x.name_span.span.start,
+                x.name_span.span.end,
+            },
+        ),
     }
 }
 
@@ -1304,6 +1361,8 @@ fn typeErrorPrimaryFile(err: squid.TypeError) squid.FileId {
         .eq_unsupported_collection => |x| x.span.file,
         .trait_constraint_not_satisfied => |x| x.span.file,
         .trait_method_ambiguous => |x| x.call_span.file,
+        .shadowed_binding => |x| x.second_name_span.file,
+        .unused_binding => |x| x.name_span.file,
     };
 }
 

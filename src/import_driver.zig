@@ -34,6 +34,7 @@ pub const ImportErrorKind = enum {
     not_found,
     circular,
     path_escapes_root,
+    unused_import,
 };
 
 pub const ImportError = union(ImportErrorKind) {
@@ -54,12 +55,24 @@ pub const ImportError = union(ImportErrorKind) {
         canonical_path: []const u8,
         root_dir: []const u8,
     },
+    unused_import: struct {
+        import_span: FileSpan,
+        importing_file: []const u8,
+        requested_path: []const u8,
+    },
 };
 
 pub const GraphContext = struct {
     files: []const ParsedFile,
     decl_files: []const FileId,
     file_imports: []const []const FileId,
+    file_import_decls: []const []const ImportDeclRef,
+};
+
+pub const ImportDeclRef = struct {
+    to: FileId,
+    import_span: FileSpan,
+    requested_path: []const u8,
 };
 
 pub const GraphParseResult = struct {
@@ -378,26 +391,33 @@ pub fn mergeModules(alloc: Allocator, files: []const ParsedFile, topo_order: []c
         }
     }
 
-    const file_imports = try buildFileImports(alloc, files);
+    const file_imports, const file_import_decls = try buildFileImports(alloc, files);
     return .{
         .module = .{ .decls = try decls.toOwnedSlice(alloc) },
         .graph = .{
             .files = files,
             .decl_files = try decl_files.toOwnedSlice(alloc),
             .file_imports = file_imports,
+            .file_import_decls = file_import_decls,
         },
     };
 }
 
-fn buildFileImports(alloc: Allocator, files: []const ParsedFile) ![]const []const FileId {
+fn buildFileImports(alloc: Allocator, files: []const ParsedFile) !struct {
+    []const []const FileId,
+    []const []const ImportDeclRef,
+} {
     var by_file = try alloc.alloc([]const FileId, files.len);
+    var refs_by_file = try alloc.alloc([]const ImportDeclRef, files.len);
     for (by_file) |*slot| slot.* = &.{};
+    for (refs_by_file) |*slot| slot.* = &.{};
 
     for (files) |file| {
         const parse_result = file.parse_result orelse continue;
         if (parse_result.errors.len != 0) continue;
 
         var imports: std.ArrayList(FileId) = .empty;
+        var import_refs: std.ArrayList(ImportDeclRef) = .empty;
         for (parse_result.module.decls) |decl| {
             const import_decl = switch (decl) {
                 .import => |node| node,
@@ -411,10 +431,16 @@ fn buildFileImports(alloc: Allocator, files: []const ParsedFile) ![]const []cons
             const canonical_path = try std.fs.path.resolve(alloc, &.{ importing_dir, path_with_ext });
             const id = fileIdForPath(files, canonical_path) orelse continue;
             try imports.append(alloc, id);
+            try import_refs.append(alloc, .{
+                .to = id,
+                .import_span = fileSpan(import_decl.span, file.id),
+                .requested_path = import_decl.path,
+            });
         }
         by_file[file.id] = try imports.toOwnedSlice(alloc);
+        refs_by_file[file.id] = try import_refs.toOwnedSlice(alloc);
     }
-    return by_file;
+    return .{ by_file, refs_by_file };
 }
 
 fn fileIdForPath(files: []const ParsedFile, canonical_path: []const u8) ?FileId {

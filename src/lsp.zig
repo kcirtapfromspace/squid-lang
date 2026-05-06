@@ -446,6 +446,13 @@ const Server = struct {
                         if (primary.file != file.id) continue;
                         try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
                     }
+                } else if (result.import_errors.len > 0) {
+                    for (result.import_errors) |err| {
+                        const import_span = importErrorSpan(err);
+                        if (import_span.file != file.id) continue;
+                        const diag = try diagnostics.buildImport(arena, err);
+                        try writeLspDiagnosticGraph(&body.writer, lsp_sources, diag, &first);
+                    }
                 } else {
                     for (result.effect_errors) |err| {
                         const diag = try diagnostics.buildEffectFiles(arena, graph.files, err);
@@ -1321,6 +1328,7 @@ fn importErrorSpan(err: squid.ImportError) squid.FileSpan {
         .not_found => |x| x.import_span,
         .circular => |x| x.import_span,
         .path_escapes_root => |x| x.import_span,
+        .unused_import => |x| x.import_span,
     };
 }
 

@@ -118,6 +118,8 @@ test "type code strings are stable" {
     try testing.expectEqualStrings("TYP_LAMBDA_NEEDS_ALLOCATOR", diagnostics_json.codeForTypeErrorKind(.lambda_needs_allocator));
     try testing.expectEqualStrings("TYP_TRAIT_CONSTRAINT_NOT_SATISFIED", diagnostics_json.codeForTypeErrorKind(.trait_constraint_not_satisfied));
     try testing.expectEqualStrings("TYP_TRAIT_METHOD_AMBIGUOUS", diagnostics_json.codeForTypeErrorKind(.trait_method_ambiguous));
+    try testing.expectEqualStrings("TYP_SHADOWED_BINDING", diagnostics_json.codeForTypeErrorKind(.shadowed_binding));
+    try testing.expectEqualStrings("TYP_UNUSED_BINDING", diagnostics_json.codeForTypeErrorKind(.unused_binding));
 }
 
 test "effect code strings are stable" {
@@ -140,6 +142,7 @@ test "import code strings are stable" {
     try testing.expectEqualStrings("IMP_NOT_FOUND", diagnostics_json.codeForImportErrorKind(.not_found));
     try testing.expectEqualStrings("IMP_CIRCULAR", diagnostics_json.codeForImportErrorKind(.circular));
     try testing.expectEqualStrings("IMP_PATH_ESCAPES_ROOT", diagnostics_json.codeForImportErrorKind(.path_escapes_root));
+    try testing.expectEqualStrings("IMP_UNUSED_IMPORT", diagnostics_json.codeForImportErrorKind(.unused_import));
 }
 
 test "every error-kind enum tag has a code string (counts match)" {
@@ -156,11 +159,11 @@ test "every error-kind enum tag has a code string (counts match)" {
 
     try testing.expectEqual(@as(usize, 4), lex_tag_count);
     try testing.expectEqual(@as(usize, 20), parse_tag_count);
-    try testing.expectEqual(@as(usize, 41), type_tag_count);
+    try testing.expectEqual(@as(usize, 43), type_tag_count);
     try testing.expectEqual(@as(usize, 3), effect_tag_count);
     try testing.expectEqual(@as(usize, 7), codegen_tag_count);
-    try testing.expectEqual(@as(usize, 3), import_tag_count);
-    try testing.expectEqual(@as(usize, 78), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
+    try testing.expectEqual(@as(usize, 4), import_tag_count);
+    try testing.expectEqual(@as(usize, 81), lex_tag_count + parse_tag_count + type_tag_count + effect_tag_count + codegen_tag_count + import_tag_count);
 }
 
 test "fixture pins PRS_EXPECTED_IMPORT_PATH" {

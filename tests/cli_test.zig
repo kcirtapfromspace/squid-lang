@@ -104,6 +104,28 @@ test "squidc check emits NDJSON on stderr by default for hello.sq effect error" 
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"effect\":\"net\"") != null);
 }
 
+test "squidc llm-bench emits SSC TSV" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const source =
+        \\fn main() -> i64 {
+        \\    return 0
+        \\}
+    ;
+
+    var path_buf: [1024]u8 = undefined;
+    const path = try writeSourceAndPath(&tmp, source, &path_buf);
+
+    var outcome = try runSquidc(allocator, &.{ "llm-bench", "--metric=ssc" }, path);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 0), outcome.exit);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "metric\tlang\titem\tscore\n") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stdout, "ssc\tsquid\tmain\t1.000\n") != null);
+    try testing.expectEqual(@as(usize, 0), outcome.stderr.len);
+}
+
 test "squidc check --format=text preserves Phase 3 text diagnostic on stderr" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});

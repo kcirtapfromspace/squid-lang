@@ -73,6 +73,10 @@ fn expectTypeClean(allocator: std.mem.Allocator, graph: *squid.GraphParseResult)
         for (checked.check_result.type_errors) |err| std.debug.print("unexpected type error: {s}\n", .{@tagName(err)});
         return error.UnexpectedTypeErrors;
     }
+    if (checked.check_result.import_errors.len != 0) {
+        for (checked.check_result.import_errors) |err| std.debug.print("unexpected import error: {s}\n", .{@tagName(err)});
+        return error.UnexpectedImportErrors;
+    }
 }
 
 fn expectTypeError(
@@ -88,6 +92,21 @@ fn expectTypeError(
         if (kind == expected) return;
     }
     return error.MissingExpectedTypeError;
+}
+
+fn expectImportError(
+    allocator: std.mem.Allocator,
+    graph: *squid.GraphParseResult,
+    expected: squid.ImportErrorKind,
+) !void {
+    try expectNoFrontendErrors(graph.*);
+    var checked = try checkGraph(allocator, graph);
+    defer checked.deinit();
+    for (checked.check_result.import_errors) |err| {
+        const kind: squid.ImportErrorKind = err;
+        if (kind == expected) return;
+    }
+    return error.MissingExpectedImportError;
 }
 
 fn expectHashMapUnsupportedFiles(
@@ -289,7 +308,7 @@ test "imported enum payload typechecks" {
     var path_buf: [1024]u8 = undefined;
 
     var graph = try parseFixtureGraph(allocator, &tmp, &.{
-        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 {\n    let b: Box = Box.some(3)\n    return 0\n}\n" },
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 {\n    let _: Box = Box.some(3)\n    return 0\n}\n" },
         .{ .path = "lib.sq", .source = "enum Box { some(i64), none }\n" },
     }, "main.sq", &path_buf);
     defer graph.deinit();
@@ -404,4 +423,50 @@ test "synthetic stdlib declarations are visible in imported files" {
     defer graph.deinit();
 
     try expectTypeClean(allocator, &graph);
+}
+
+test "unused direct import emits IMP_UNUSED_IMPORT" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return 0 }\n" },
+        .{ .path = "lib.sq", .source = "fn helper() -> i64 { return 1 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try expectImportError(allocator, &graph, .unused_import);
+}
+
+test "used direct import does not emit unused import" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./lib\"\nfn main() -> i64 { return helper() }\n" },
+        .{ .path = "lib.sq", .source = "fn helper() -> i64 { return 1 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try expectTypeClean(allocator, &graph);
+}
+
+test "unused import is checked per imported file" {
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+
+    var graph = try parseFixtureGraph(allocator, &tmp, &.{
+        .{ .path = "main.sq", .source = "import \"./a\"\nfn main() -> i64 { return from_a() }\n" },
+        .{ .path = "a.sq", .source = "import \"./b\"\nfn from_a() -> i64 { return 1 }\n" },
+        .{ .path = "b.sq", .source = "fn from_b() -> i64 { return 2 }\n" },
+    }, "main.sq", &path_buf);
+    defer graph.deinit();
+
+    try expectImportError(allocator, &graph, .unused_import);
 }

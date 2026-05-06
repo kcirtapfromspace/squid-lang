@@ -79,6 +79,7 @@ pub const FileId = import_driver_mod.FileId;
 pub const FileSpan = import_driver_mod.FileSpan;
 pub const ParsedFile = import_driver_mod.ParsedFile;
 pub const ImportEdge = import_driver_mod.ImportEdge;
+pub const ImportDeclRef = import_driver_mod.ImportDeclRef;
 pub const ImportErrorKind = import_driver_mod.ImportErrorKind;
 pub const ImportError = import_driver_mod.ImportError;
 pub const GraphContext = import_driver_mod.GraphContext;

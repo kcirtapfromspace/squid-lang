@@ -903,7 +903,7 @@ test "stdlib Result(str, NetError) typechecks" {
     const source =
         \\enum NetError { timeout, refused }
         \\fn main() -> i64 {
-        \\    let r: Result(str, NetError) = Result.err(NetError.timeout)
+        \\    let _: Result(str, NetError) = Result.err(NetError.timeout)
         \\    return 0
         \\}
     ;
@@ -1014,7 +1014,7 @@ test "cannot_infer_variant_type — let without ascription" {
 test "typed-let with Option(i64) = Option.none works" {
     const source =
         \\fn main() -> i64 {
-        \\    let x: Option(i64) = Option.none
+        \\    let _: Option(i64) = Option.none
         \\    return 0
         \\}
     ;
@@ -2106,4 +2106,134 @@ test "closures: transitive allocator capture through three-deep nested lambdas t
         \\    return run(c_allocator())
         \\}
     );
+}
+
+test "same-block let shadowing is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    let x = 2
+        \\    return x
+        \\}
+    , &.{.shadowed_binding});
+}
+
+test "cross-block let shadowing is allowed" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    if true {
+        \\        let x = 2
+        \\        return x
+        \\    }
+        \\    return x
+        \\}
+    );
+}
+
+test "underscore bindings are exempt from shadowing and unused checks" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let _ = 1
+        \\    let _ = 2
+        \\    return 0
+        \\}
+    );
+}
+
+test "match-arm duplicate pattern binding is rejected within one arm" {
+    try expectKinds(testing.allocator,
+        \\enum Pair { both(i64, i64) }
+        \\fn main() -> i64 {
+        \\    let p = Pair.both(1, 2)
+        \\    return match p {
+        \\        Pair.both(x, x) => x,
+        \\    }
+        \\}
+    , &.{.shadowed_binding});
+}
+
+test "match-arm pattern may shadow outer binding" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    let opt: Option(i64) = Option.some(2)
+        \\    return match opt {
+        \\        Option.some(x) => x,
+        \\        Option.none => x,
+        \\    }
+        \\}
+    );
+}
+
+test "lambda block body rejects same-block shadowing" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let f: fn(i64) -> i64 = |n: i64| {
+        \\        let x = n
+        \\        let x = n + 1
+        \\        x
+        \\    }
+        \\    return f(1)
+        \\}
+    , &.{.shadowed_binding});
+}
+
+test "unused let binding is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let unused_var = 5
+        \\    return 0
+        \\}
+    , &.{.unused_binding});
+}
+
+test "read let binding is accepted" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let used_var = 5
+        \\    return used_var
+        \\}
+    );
+}
+
+test "unused let inside nested block is rejected" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if true {
+        \\        let inner_unused = 5
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.unused_binding});
+}
+
+test "assignment target does not count as a read for unused let" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let x = 1
+        \\    x = 2
+        \\    return 0
+        \\}
+    , &.{.unused_binding});
+}
+
+test "closure-valued let callee counts as a read" {
+    try expectClean(testing.allocator,
+        \\fn main() -> i64 {
+        \\    let f: fn(i64) -> i64 = |n: i64| n
+        \\    return f(3)
+        \\}
+    );
+}
+
+test "cond_must_be_bool remains strict for integer conditions" {
+    try expectKinds(testing.allocator,
+        \\fn main() -> i64 {
+        \\    if 5 {
+        \\        return 1
+        \\    }
+        \\    return 0
+        \\}
+    , &.{.cond_must_be_bool});
 }

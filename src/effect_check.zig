@@ -606,10 +606,13 @@ fn checkWithGraph(gpa: Allocator, module: *const ast.Module, maybe_graph: ?*cons
         @memset(decl_files, 0);
         const file_imports = try alloc.alloc([]const FileId, 1);
         file_imports[0] = &.{};
+        const file_import_decls = try alloc.alloc([]const import_driver.ImportDeclRef, 1);
+        file_import_decls[0] = &.{};
         default_graph = .{
             .files = &.{},
             .decl_files = decl_files,
             .file_imports = file_imports,
+            .file_import_decls = file_import_decls,
         };
         break :blk &default_graph;
     };

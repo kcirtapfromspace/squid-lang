@@ -38,6 +38,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 19 | Traits / interfaces (type-class-style, monomorphized): `trait` / `impl` / `for` keywords + UFCS `Trait::method(args)` with new `::` token + `<T: TraitA + TraitB>` constraints + Self contextual keyword + 2 stdlib traits (Hash + Eq) at synth-decl [15..16] + 4 stdlib impls for i64/str at [17..20] + ImplMethodKey monomorphization parallel to FnKey + sealed HashMap K (still {i64, str} via stdlib impls only) + 2 new diagnostic codes (TYP_TRAIT_CONSTRAINT_NOT_SATISFIED, TYP_TRAIT_METHOD_AMBIGUOUS) + Round 3 fix-up: incomplete impl rejection + duplicate impl rejection + Self-input requirement | done | Phase 19 commit |
 | 20 | Unsigned integers (u64): new `u64` primitive type + literal suffix `42u` + logical right shift `>>>` + checked arithmetic via `__builtin_u*_overflow` (LLVM `umul.with.overflow.i64` etc.) + zero-only div/rem precheck (no INT64_MIN trap) + `[0, 64)` shift check + bit-reinterpret conversions `u64_to_i64` / `i64_to_u64` + unary `~` accepts both / unary `-` stays i64-only + Hash + Eq impls for u64 at synth-decl [21..22] + HashMap(u64, V) via aliasing-safe runtime path + new `TYP_ARITH_TYPE_MISMATCH` diagnostic | done | Phase 20 commit |
 | 21 | Floating point (f64): new `f64` primitive type + float literals `1.5` / `1e3` / `1.5e-3` (no suffix; reject `.5`/`5.`/`1e`/`5f`) + IEEE 754 arith with NaN/Inf propagation (no traps) + ordered cmp (`< <= > >=` `==`) and unordered `!=` (so `nan != nan` is true) + bit ops rejected on f64 (incl unary `~`) + `int_to_float` + `float_to_int -> Result(i64, NumError)` + `str_to_float` (allocation-free; stack-256-byte parse buffer) + special-value builtins `f64_inf` / `f64_neg_inf` / `f64_nan` + NO `Hash` / `Eq` impls for f64 + HashMap(f64, V) rejected via existing TYP_HASHMAP_UNSUPPORTED_KEY + 2 new diagnostic codes (`PRS_FLOAT_LITERAL_NOT_FINITE`, `TYP_BIT_OP_REQUIRES_INTEGER`) | done | Phase 21 commit |
+| 22 | LLM-Friendliness Foundation: new `bench/llm/` benchmark harness with 4 metrics (SSC / CER / STR / DRR-cached) + 4-language reference programs (Squid + Rust + Zig + Python) + new `squidc llm-bench` subcommand + 2 enforcement locks (same-block shadowing rejected via `binding_mark` slice check, unused let bindings + unused imports rejected with `_`-prefix exemption) + per-edge unused-import tracking (2D `used_import_edges` bitmap) + new `docs/llm-friendliness.md` with formal 8-fact SSC rubric (F1..F8 boolean semantics) + 3 new diagnostic codes (`TYP_SHADOWED_BINDING`, `TYP_UNUSED_BINDING`, `IMP_UNUSED_IMPORT`) | done | Phase 22 commit |
 
 ## Workflow
 
@@ -74,6 +75,48 @@ cat /tmp/codex-prompt.txt | codex exec \
 Use `read-only` for design critique and review rounds. Use `workspace-write` when Codex is implementing. Always pipe the prompt via stdin (not as a shell argument — long prompts hit shell quoting issues).
 
 Each `codex exec` is a separate process — Codex has no memory across calls. The duck log is the shared state both of us read.
+
+## Phase 23 kickoff (post-LLM-friendliness)
+
+Phase 22 LLM-Friendliness Foundation is now closed. Phase 22 landed via 2-sub-round Round 1 design (3C+10I+5N → needs-fix-up → 0C+2I → fix-and-lock at sub-round 2), Codex-led Round 2 implementation (~17 files; 2 enforcement locks + bench harness + 4-language refs + new doc + 3 new codes), and Round 3 review with 0C+4I (STR/DRR v1 limitations + F7 misclassification + per-edge import tracking) all resolved as inline fix-up. Final test counts: **726/727 default** (+22 from baseline 704), **811/813 LLVM** (+22 from baseline 789).
+
+Phase 22 user-visible surface:
+- New `bench/llm/` benchmark harness:
+  - **SSC (Signature Surface Coverage)**: per-fn 8-fact rubric (F1 return type, F2 param types, F3 effects, F4 contracts, F5 trait constraints, F6 allocator-arg, F7 Result-on-fallible, F8 exhaustive match). Boolean semantics; vacuously-true counts. Score = sum / 8 averaged across corpus.
+  - **CER (Context Efficiency Ratio)**: body LOC + signature closure (callees + imported public decls + trait impls referenced). NOT body closure.
+  - **STR (Signature Truthfulness Rate)**: v1 = typecheck-validated; full fuzz deferred to v2.
+  - **DRR (Diagnostic Repair Rate)**: cached LLM responses; per-case kind dispatch (compile_only vs behavioral); v1 compares i64 returns only.
+  - 4-language reference programs: Squid + Rust + Zig + Python in `bench/llm/lang/`.
+- New `squidc llm-bench` CLI subcommand (`--metric=ssc|cer|str|drr|all`).
+- 2 enforcement locks tightening LLM-friendliness:
+  - **Same-block shadowing rejected** via `walkBlock` `binding_mark` slice check. Cross-block shadowing preserved (lexical). Match-arm pattern bindings + lambda block bodies use the same check.
+  - **Unused let bindings + unused imports rejected**. `Binding.read_count` tracking; `_` and `_-prefix` exempt.
+  - Per-edge unused-import tracking via `used_import_edges` 2D bitmap so cross-file masking can't hide unused imports.
+- New `docs/llm-friendliness.md`: thesis + 6 metrics + 8-fact rubric + Squid baseline scores + "what these metrics do NOT measure" section.
+- 3 new diagnostic codes: `TYP_SHADOWED_BINDING`, `TYP_UNUSED_BINDING`, `IMP_UNUSED_IMPORT`. Per-phase counts: 4/20/43/3/7/4 = **81**.
+- HRS + RCI metrics deferred to v2 (live LLM API needed).
+
+Phase 22 deferrals → v2 / Phase 23+:
+- HRS / RCI live-LLM metrics.
+- DRR full byte-equal stdout/stderr/exit (v1 = i64-return-only).
+- STR full fuzz (v1 = typecheck-validated only).
+- First-class `test "name" { ... }` blocks (Phase 23 candidate).
+- LLM-website publication (markdown is enough for v1).
+
+### Phase 23 — recommended scope: FFI to C
+
+The original Phase 22 candidate, now next-up. Adds:
+- `extern fn fopen(path: str, mode: str) -> ptr !fs` declarations.
+- New `ptr` primitive type for opaque C pointers.
+- C-ABI marshaling: i64↔int64_t, f64↔double, str↔(const char*, int64_t), bool↔bool, ptr↔void*.
+- Linker integration via `extern fn ... from "library_name"` syntax or `-l<name>` CLI flag.
+- Effect requirement: every extern fn declares an effect set.
+
+### Closed: Phase 22 design — reference
+
+(See `docs/duck-log.md` lines 16432-16720 for full Round 1 + 2 sub-rounds + Round 2 + Round 3 + Round 3 fix-up.)
+
+### Closed: Phase 21 design — reference (kickoff narrative for posterity)
 
 ## Phase 22 kickoff (post-floats)
 
@@ -945,10 +988,10 @@ Test count delta: 365 → 389 default (+24: +0 lex + +2 parse + +10 interp + +0 
 
 ## State of the repo right now
 
-After Phase 21 close:
-- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, 20, and Phase 21 close commits.
+After Phase 22 close:
+- `git log --oneline` shows Phase 0–10 commits plus Phase 11+12, 13, 14, 15, 16, 17, 18, 19, 20, 21, and Phase 22 close commits.
 - Working tree clean.
-- `zig build` and `zig build test` are green (**704/705 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **789/791 passed, 2 skipped**.
+- `zig build` and `zig build test` are green (**726/727 passed, 1 skipped** in default). With `-Dwith-llvm=true`: **811/813 passed, 2 skipped**.
 - `LLVM_CONFIG=/path/to/llvm-config zig build -Dwith-llvm=true` (LLVM 18+ required; tested on macOS arm64 with LLVM 20.1.8 / 21.1.8 via Homebrew).
 - `./zig-out/bin/squidc lex examples/hello.sq` works (Phase 0); now also prints `comment <start>..<end> "<text>"` lines after EOF token (Phase 4.5).
 - `./zig-out/bin/squidc parse examples/fib.sq` works (Phase 1).
@@ -1064,7 +1107,13 @@ The Phase 8-15 self-hosting gating sequence is complete. The next milestone is "
 - `./zig-out/bin/squidc check` on `let x: f64 = 1.5 & 2` errors `TYP_BIT_OP_REQUIRES_INTEGER` (Phase 21: bit ops rejected).
 - `./zig-out/bin/squidc run` on `float_to_int(f64_nan())` returns `Result.err(NumError.invalid_format)`.
 
-If any of those aren't true, fix that before starting Phase 22 (FFI to C).
+- `./zig-out/bin/squidc check` on `let x = 1; let x = 2` (same block) errors `TYP_SHADOWED_BINDING` (Phase 22).
+- `./zig-out/bin/squidc check` on `{ let x = 1; { let x = 2; ... } }` (cross-block) typechecks (Phase 22: lexical shadowing preserved).
+- `./zig-out/bin/squidc check` on `let unused = 5; return 0` errors `TYP_UNUSED_BINDING`. `let _ = ...` and `let _x = ...` are exempt.
+- `./zig-out/bin/squidc check` on a file with unused `import "./foo"` errors `IMP_UNUSED_IMPORT`.
+- `./zig-out/bin/squidc llm-bench --metric=ssc <corpus>` emits per-fn SSC scores via the 8-fact rubric.
+
+If any of those aren't true, fix that before starting Phase 23 (FFI to C).
 
 ## Phase 2 errata (for posterity)
 

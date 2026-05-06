@@ -272,6 +272,17 @@ fn writeTypeErrorJson(
             try fields.span("method_name_span", x.method_name_span);
             try endFieldsClose(&fields);
         },
+        .shadowed_binding => |x| {
+            var fields = try beginFields(w);
+            try fields.string("name", sliceSpan(source, x.second_name_span));
+            try fields.span("first_name_span", x.first_name_span);
+            try endFieldsClose(&fields);
+        },
+        .unused_binding => |x| {
+            var fields = try beginFields(w);
+            try fields.string("name", sliceSpan(source, x.name_span));
+            try endFieldsClose(&fields);
+        },
         .neg_requires_i64 => |x| {
             var fields = try beginFields(w);
             try fields.type_("actual", module, x.actual);
@@ -427,6 +438,12 @@ fn writeImportErrorJson(
             try fields.string("requested_path", x.requested_path);
             try fields.string("canonical_path", x.canonical_path);
             try fields.string("root_dir", x.root_dir);
+            try endFieldsClose(&fields);
+        },
+        .unused_import => |x| {
+            var fields = try beginFields(w);
+            try fields.string("importing_file", x.importing_file);
+            try fields.string("requested_path", x.requested_path);
             try endFieldsClose(&fields);
         },
     }
