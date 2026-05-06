@@ -1,0 +1,10 @@
+enum Color {
+    red,
+    green,
+    blue,
+}
+
+fn main() -> i64 {
+    let c = Color.red(1)
+    return 0
+}

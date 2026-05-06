@@ -470,3 +470,19 @@ test "unused import is checked per imported file" {
 
     try expectImportError(allocator, &graph, .unused_import);
 }
+
+test "deep import chain resolves through five levels and runs" {
+    const allocator = testing.allocator;
+    var graph = try parseRepoGraph(allocator, "tests/cases/imports/deep_chain_main.sq");
+    defer graph.deinit();
+
+    try expectTypeClean(allocator, &graph);
+
+    var checked = try checkGraph(allocator, &graph);
+    defer checked.deinit();
+    const result = try squid.runWithIo(.failing, allocator, &checked.merged.module, &checked.check_result);
+    switch (result) {
+        .ok => |value| try testing.expectEqual(@as(i64, 42), value),
+        .runtime_error => return error.UnexpectedRuntimeError,
+    }
+}

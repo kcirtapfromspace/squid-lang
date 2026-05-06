@@ -504,12 +504,6 @@ fn cmdRun(io: Io, gpa: std.mem.Allocator, path: []const u8) !void {
                     e.span.span.start,
                     e.span.span.end,
                 });
-            } else if (e.kind == .builtin_not_supported and e.builtin_name != null) {
-                try stderr.print("runtime error: builtin_not_supported '{s}' at {d}..{d}\n", .{
-                    e.builtin_name.?,
-                    e.span.span.start,
-                    e.span.span.end,
-                });
             } else if (e.kind == .str_oob_at) {
                 try stderr.print("runtime error: str_at oob: index {d} len {d}\n", .{ e.index, e.len });
             } else if (e.kind == .str_oob_slice) {

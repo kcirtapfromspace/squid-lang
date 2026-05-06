@@ -1,0 +1,4 @@
+fn main() !alloc -> i64 {
+    let parts = str_split(c_allocator(), "x", "")
+    return vec_len(parts)
+}

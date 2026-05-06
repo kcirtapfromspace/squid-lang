@@ -746,6 +746,13 @@ const Codegen = struct {
     }
 
     fn lowerBinary(self: *Codegen, node: ast.BinaryExpr) !ExprValue {
+        if (node.op == .eq or node.op == .neq) {
+            const ty = try self.substitute(self.check_result.typeOf(node.lhs) orelse self.err_type);
+            if (!(try self.equalitySupported(ty))) {
+                return self.failEqualityUnsupported(ty, node.span);
+            }
+        }
+
         var lhs = try self.lowerExpr(node.lhs);
         lhs = try self.materialize(lhs, "lhs");
         var rhs = try self.lowerExpr(node.rhs);
@@ -1352,10 +1359,6 @@ const Codegen = struct {
             try self.line("squid_hashmap_free({s});", .{args[0].code});
             return .{ .code = "0", .ty = self.unit_type };
         }
-        if (std.mem.eql(u8, name, "get")) {
-            return self.fail(.{ .builtin_not_supported = .{ .name = name, .span = self.fileSpanForCurrentDecl(node.span) } });
-        }
-
         unreachable;
     }
 
@@ -1471,7 +1474,7 @@ const Codegen = struct {
     ) !ExprValue {
         _ = span;
         const result_ty = try self.substitute(self.check_result.typeOf(expr) orelse unreachable);
-        const out = try self.declareZeroed(result_ty, "get");
+        const out = try self.declareZeroed(result_ty, "collection_lookup");
         const payload_out = if ((try self.abiSizeBytes(payload_ty)) == 0) "NULL" else try self.declareZeroed(payload_ty, "payload");
         const payload_arg = if ((try self.abiSizeBytes(payload_ty)) == 0)
             "NULL"

@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let min = -9223372036854775807 - 1
+    let x = min / -1
+    return x
+}

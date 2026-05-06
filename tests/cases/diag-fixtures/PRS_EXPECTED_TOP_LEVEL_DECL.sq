@@ -1,0 +1,4 @@
+let x = 1
+fn main() -> i64 {
+    return 0
+}

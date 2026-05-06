@@ -1,0 +1,22 @@
+fn lex(a: allocator, src: str) !alloc -> Vec(str) {
+    let lines = str_split(a, src, "\n")
+    let tokens: Vec(str) = vec_new(a)
+    let i = 0
+    while i < vec_len(lines) {
+        let raw = match vec_get(lines, i) {
+            Option.some(s) => s,
+            Option.none => "",
+        }
+        let line = raw
+        let n = str_len(raw)
+        if n > 0 {
+            if str_at(raw, n - 1) == 13 {
+                line = str_slice(a, raw, 0, n - 1)
+            }
+        }
+        vec_push(tokens, line)
+        i = i + 1
+    }
+    vec_free(lines)
+    return tokens
+}

@@ -87,11 +87,11 @@ test "squidc check emits NDJSON on stderr by default for hello.sq effect error" 
     defer tmp.cleanup();
 
     const source =
-        \\fn fetch(url: str) !net -> str {
-        \\    return get(url)
+        \\fn say(message: str) !io -> unit {
+        \\    print(message)
         \\}
         \\fn broken(a: i64) -> i64 {
-        \\    let _ = get("https://example.com")
+        \\    print("hello")
         \\    return a
         \\}
         \\fn main() -> i64 { return broken(1) }
@@ -116,7 +116,7 @@ test "squidc check emits NDJSON on stderr by default for hello.sq effect error" 
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"effect\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"EFF_MISSING_EFFECT\"") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"kind\":\"missing_effect\"") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"effect\":\"net\"") != null);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"effect\":\"io\"") != null);
 }
 
 test "squidc llm-bench emits SSC TSV" {
@@ -138,7 +138,7 @@ test "squidc llm-bench emits SSC TSV" {
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     try testing.expect(std.mem.indexOf(u8, outcome.stdout, "metric\tlang\titem\tscore\n") != null);
     try testing.expect(std.mem.indexOf(u8, outcome.stdout, "ssc\tsquid\tmain\t1.000\n") != null);
-    try testing.expectEqual(@as(usize, 0), outcome.stderr.len);
+    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "warning: squidc llm-bench is experimental") != null);
 }
 
 test "squidc check --format=text preserves Phase 3 text diagnostic on stderr" {
@@ -148,7 +148,7 @@ test "squidc check --format=text preserves Phase 3 text diagnostic on stderr" {
 
     const source =
         \\fn broken(a: i64) -> i64 {
-        \\    let _ = get("https://example.com")
+        \\    print("hello")
         \\    return a
         \\}
         \\fn main() -> i64 { return broken(1) }
@@ -165,7 +165,7 @@ test "squidc check --format=text preserves Phase 3 text diagnostic on stderr" {
     try testing.expectEqualStrings("", outcome.stdout);
 
     // Text format starts with the locked Phase 3 wording.
-    try testing.expect(std.mem.startsWith(u8, outcome.stderr, "effect error: missing_effect !net in fn `broken`"));
+    try testing.expect(std.mem.startsWith(u8, outcome.stderr, "effect error: missing_effect !io in fn `broken`"));
     try testing.expect(std.mem.indexOf(u8, outcome.stderr, "  call site:") != null);
 }
 
@@ -915,7 +915,7 @@ test "squidc check JSON for duplicate_effect carries effect field" {
     defer tmp.cleanup();
 
     const source =
-        \\fn fetch(url: str) !net !net -> str { return get(url) }
+        \\fn fetch(url: str) !net !net -> str { return url }
         \\fn main() -> i64 { return 0 }
         \\
     ;
@@ -1437,7 +1437,7 @@ test "squidc compile: effect error emits EFF_* JSON" {
 
     const source =
         \\fn broken(a: i64) -> i64 {
-        \\    let _ = get("https://example.com")
+        \\    print("hello")
         \\    return a
         \\}
         \\fn main() -> i64 { return broken(1) }
@@ -1867,32 +1867,6 @@ test "squidc run: phase 13 traps print default trap text" {
         try testing.expectEqualStrings("", outcome.stdout);
         try testing.expectEqualStrings(expected, outcome.stderr);
     }
-}
-
-test "squidc compile: get remains CGN_BUILTIN_NOT_SUPPORTED under LLVM" {
-    if (!build_options.with_llvm) return error.SkipZigTest;
-
-    const allocator = testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const source =
-        \\fn main() !net -> i64 {
-        \\    let _ = get("https://example.com")
-        \\    return 0
-        \\}
-        \\
-    ;
-    var path_buf: [1024]u8 = undefined;
-    const path = try writeSourceAndPath(&tmp, source, &path_buf);
-
-    var outcome = try runSquidc(allocator, &.{"compile"}, path);
-    defer outcome.deinit(allocator);
-
-    try testing.expectEqual(@as(u8, 1), outcome.exit);
-    try testing.expectEqualStrings("", outcome.stdout);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
 }
 
 test "squidc parse renders collection type expressions" {

@@ -1,0 +1,5 @@
+import "./IMP_CIRCULAR"
+
+fn b() -> i64 {
+    return 1
+}

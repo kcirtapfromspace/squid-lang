@@ -1,0 +1,5 @@
+import "./deep_chain_l5"
+
+fn level4() -> i64 {
+    return level5()
+}

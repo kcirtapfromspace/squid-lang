@@ -56,6 +56,10 @@ fn squidcBinary() []const u8 {
     return "zig-out/bin/squidc";
 }
 
+fn squidRoot() []const u8 {
+    return testing.environ.getPosix("SQUID_ROOT") orelse ".";
+}
+
 fn buildFramedScript(allocator: std.mem.Allocator, requests: []const []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
@@ -215,6 +219,28 @@ fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
 }
 
+fn lineColForOffset(source: []const u8, offset: usize) struct { line: u32, character: u32 } {
+    var line: u32 = 0;
+    var character: u32 = 0;
+    for (source[0..offset]) |byte| {
+        if (byte == '\n') {
+            line += 1;
+            character = 0;
+        } else {
+            character += 1;
+        }
+    }
+    return .{ .line = line, .character = character };
+}
+
+fn markdownExamplePath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
+    return std.fs.path.join(allocator, &.{ squidRoot(), "examples", "markdown", name });
+}
+
+fn markdownExampleUri(allocator: std.mem.Allocator, abs_path: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "file://{s}", .{abs_path});
+}
+
 // ============================================================================
 // End-to-end subprocess tests
 // ============================================================================
@@ -261,11 +287,11 @@ test "didOpen with clean source → publishDiagnostics with empty list" {
 test "didOpen with effect error → EFF_MISSING_EFFECT + relatedInformation" {
     const allocator = testing.allocator;
     const source =
-        "fn fetch(url: str) !net -> str {\n" ++
-        "    return get(url)\n" ++
+        "fn say(message: str) !io -> unit {\n" ++
+        "    print(message)\n" ++
         "}\n" ++
         "fn broken(a: i64) -> i64 {\n" ++
-        "    let _ = get(\"https://example.com\")\n" ++
+        "    print(\"hello\")\n" ++
         "    return a\n" ++
         "}\n" ++
         "fn main() -> i64 { return broken(1) }\n";
@@ -691,6 +717,41 @@ test "formatting on parse error → empty edits" {
     try testing.expectEqual(@as(u8, 0), outcome.exit);
     const resp = outcome.responseFor(10) orelse return error.MissingFormattingResponse;
     try testing.expect(std.mem.indexOf(u8, resp, "\"result\":[]") != null);
+}
+
+test "markdown exemplar files support LSP diagnostics hover and format" {
+    const allocator = testing.allocator;
+    const names = [_][]const u8{ "lexer.sq", "parser.sq", "render.sq", "main.sq" };
+
+    for (names) |name| {
+        const abs_path = try markdownExamplePath(allocator, name);
+        defer allocator.free(abs_path);
+        const source = try std.Io.Dir.cwd().readFileAlloc(testing.io, abs_path, allocator, .limited(256 * 1024));
+        defer allocator.free(source);
+        const uri = try markdownExampleUri(allocator, abs_path);
+        defer allocator.free(uri);
+
+        const fn_pos = std.mem.indexOf(u8, source, "fn ") orelse return error.MissingMarkdownFn;
+        const pos = lineColForOffset(source, fn_pos + "fn ".len);
+        const open = try buildDidOpen(allocator, uri, source);
+        defer allocator.free(open);
+        const hover_req = try buildHover(allocator, 300, uri, pos.line, pos.character);
+        defer allocator.free(hover_req);
+        const fmt_req = try buildFormatting(allocator, 301, uri);
+        defer allocator.free(fmt_req);
+
+        var outcome = try runScript(allocator, &.{ REQ_INITIALIZE, REQ_INITIALIZED, open, hover_req, fmt_req, REQ_SHUTDOWN, REQ_EXIT });
+        defer outcome.deinit(allocator);
+
+        try testing.expectEqual(@as(u8, 0), outcome.exit);
+        const diags = outcome.notification("textDocument/publishDiagnostics") orelse return error.MissingDiagnostics;
+        try testing.expect(std.mem.indexOf(u8, diags, "\"diagnostics\"") != null);
+        const hover_resp = outcome.responseFor(300) orelse return error.MissingHoverResponse;
+        try testing.expect(std.mem.indexOf(u8, hover_resp, "\"kind\":\"plaintext\"") != null);
+        try testing.expect(std.mem.indexOf(u8, hover_resp, "\"value\":\"\"") == null);
+        const fmt_resp = outcome.responseFor(301) orelse return error.MissingFormattingResponse;
+        try testing.expect(std.mem.indexOf(u8, fmt_resp, "\"result\":[") != null);
+    }
 }
 
 test "shutdown returns null then exit yields exit code 0" {

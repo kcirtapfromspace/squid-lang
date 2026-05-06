@@ -1,0 +1,9 @@
+enum Color {
+    red,
+    red,
+    green,
+}
+
+fn main() -> i64 {
+    return 0
+}

@@ -1,0 +1,5 @@
+import "./IMP_UNUSED_IMPORT_lib"
+
+fn main() -> i64 {
+    return 0
+}

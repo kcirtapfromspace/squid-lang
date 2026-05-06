@@ -1,0 +1,5 @@
+fn main() -> i64 {
+    let x = 0
+    x = true
+    return x
+}

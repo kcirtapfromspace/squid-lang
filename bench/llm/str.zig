@@ -33,11 +33,19 @@ pub fn scoreSourceWithIo(alloc: Allocator, io: Io, source: []const u8) !CorpusSc
 
     var check_result = try squid.check(alloc, &parse_result.module);
     defer check_result.deinit();
-    const typechecked = check_result.ok();
 
+    return scoreModuleWithIo(alloc, io, &parse_result.module, check_result.ok());
+}
+
+pub fn scoreModuleWithIo(
+    alloc: Allocator,
+    io: Io,
+    module: *const squid.Module,
+    typechecked: bool,
+) !CorpusScore {
     var rows: std.ArrayList(FnTruthScore) = .empty;
     var total: f64 = 0;
-    for (parse_result.module.decls) |decl| {
+    for (module.decls) |decl| {
         const fn_decl = switch (decl) {
             .fn_ => |node| node,
             else => continue,
@@ -45,7 +53,7 @@ pub fn scoreSourceWithIo(alloc: Allocator, io: Io, source: []const u8) !CorpusSc
         if (fn_decl.synthetic) continue;
         const declared = ssc.factMask(fn_decl);
         const truthful = if (typechecked)
-            try dynamicTruthMask(alloc, io, &parse_result.module, fn_decl, declared)
+            try dynamicTruthMask(alloc, io, module, fn_decl, declared)
         else
             staticTruthMask(fn_decl, declared);
         const declared_count = @popCount(declared);

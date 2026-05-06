@@ -21,8 +21,8 @@ zig build test
 LLVM builds are opt-in:
 
 ```sh
-zig build -Dwith-llvm=true
-zig build test -Dwith-llvm=true
+zig build -Dllvm=true
+zig build test -Dllvm=true
 ```
 
 Discovery uses `llvm-config` at build configuration time. The lookup order is:
@@ -30,6 +30,8 @@ Discovery uses `llvm-config` at build configuration time. The lookup order is:
 1. `-Dllvm-config=/path/to/llvm-config`
 2. `LLVM_CONFIG=/path/to/llvm-config`
 3. `llvm-config` on `PATH`
+
+`-Dwith-llvm=true` remains accepted as a backward-compatible alias.
 
 The build reads:
 
@@ -511,13 +513,9 @@ Supported in both interpreter and LLVM backend:
 | `write_file(a: allocator, path: str, contents: str) !fs !alloc -> Result(unit, FsError)` | `squid_write_file(a, path.ptr, path.len, contents.ptr, contents.len, &out_fs_tag, span.start, span.end)` then construct `Result.ok/err` |
 | `spawn_process(a: allocator, argv: Vec(str)) !proc !alloc -> i64` | `squid_spawn_process(a, argv, span.start, span.end)` |
 
-Rejected by the LLVM backend:
-
-| Builtin | Diagnostic |
-|---|---|
-| `get(s: str) !net -> str` | `CGN_BUILTIN_NOT_SUPPORTED` |
-
-The interpreter reports `builtin_not_supported` at runtime for `get`.
+All v0 compiler-known builtins in `src/builtins.zig` have interpreter, LLVM,
+and C-emitter support. `CGN_BUILTIN_NOT_SUPPORTED` is retained only as an
+internal fallback for lowering invariant violations.
 
 ## Phase 6 Stdlib Runtime ABI
 
@@ -630,6 +628,7 @@ The FileId rules are:
 - `CGN_INFINITE_INSTANTIATION`: callee function declaration file
 - `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION`: current declaration file
 - `CGN_LLVM_VERIFY_FAILED`: spanless
+- `CGN_C_EMIT_FAILED`: spanless
 
 | Code | Fields |
 |---|---|
@@ -637,6 +636,7 @@ The FileId rules are:
 | `CGN_BUILTIN_NOT_SUPPORTED` | `name` |
 | `CGN_RECURSIVE_ENUM` | `enum_name` |
 | `CGN_LLVM_VERIFY_FAILED` | `detail` |
+| `CGN_C_EMIT_FAILED` | `detail` |
 | `CGN_INFINITE_INSTANTIATION` | `fn_name`, `depth`, `chain` |
 | `CGN_EQ_UNSUPPORTED_AT_INSTANTIATION` | `instantiated_type`, `fn_name`, `type_args` |
 
@@ -650,7 +650,7 @@ Their JSON `primary` field is `null`.
 - No bitcode emission.
 - No LLVM optimization pipeline.
 - No recursive enum layouts.
-- `get` remains unsupported by design in Phase 6.
+- Bare HTTP is not part of the v0 builtin surface.
 - Host target triple only.
 - No debug info.
 - No multi-module codegen.

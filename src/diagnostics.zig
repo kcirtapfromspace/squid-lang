@@ -31,6 +31,118 @@ pub const StructuredDiagnostic = struct {
     secondary: []const SecondarySpan,
 };
 
+pub const DiagnosticClass = enum {
+    cli_fixture,
+    api_synth,
+    build_gated,
+    internal_fallback,
+};
+
+pub const DiagnosticSubcommand = enum {
+    check,
+    compile,
+    emit_c,
+};
+
+pub const DiagnosticRegistryEntry = struct {
+    code: []const u8,
+    class: DiagnosticClass,
+    subcommand: ?DiagnosticSubcommand = null,
+    fixture_path: ?[]const u8 = null,
+    untestable: bool = false,
+    note: []const u8 = "",
+};
+
+pub const registry = [_]DiagnosticRegistryEntry{
+    .{ .code = "LEX_UNTERMINATED_STRING", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/LEX_UNTERMINATED_STRING.sq" },
+    .{ .code = "LEX_INVALID_CHAR", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/LEX_INVALID_CHAR.sq" },
+    .{ .code = "LEX_INVALID_ESCAPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/LEX_INVALID_ESCAPE.sq" },
+    .{ .code = "LEX_SOURCE_TOO_LARGE", .class = .api_synth, .untestable = true, .note = "requires constructing a source buffer larger than u32::max" },
+
+    .{ .code = "PRS_UNEXPECTED_TOKEN", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_UNEXPECTED_TOKEN.sq" },
+    .{ .code = "PRS_EXPECTED_IDENT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_IDENT.sq" },
+    .{ .code = "PRS_EXPECTED_CALLEE_IDENT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_CALLEE_IDENT.sq" },
+    .{ .code = "PRS_EXPECTED_IDENT_BEFORE_DOT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_IDENT_BEFORE_DOT.sq" },
+    .{ .code = "PRS_EXPECTED_LPAREN", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_LPAREN.sq" },
+    .{ .code = "PRS_EXPECTED_RPAREN", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_RPAREN.sq" },
+    .{ .code = "PRS_EXPECTED_RANGLE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_RANGLE.sq" },
+    .{ .code = "PRS_EXPECTED_LBRACE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_LBRACE.sq" },
+    .{ .code = "PRS_EXPECTED_RBRACE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_RBRACE.sq" },
+    .{ .code = "PRS_EXPECTED_ARROW", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_ARROW.sq" },
+    .{ .code = "PRS_EXPECTED_FAT_ARROW", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_FAT_ARROW.sq" },
+    .{ .code = "PRS_EXPECTED_TYPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_TYPE.sq" },
+    .{ .code = "PRS_EXPECTED_EXPRESSION", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_EXPRESSION.sq" },
+    .{ .code = "PRS_EXPECTED_STATEMENT_TERMINATOR", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_STATEMENT_TERMINATOR.sq" },
+    .{ .code = "PRS_EXPECTED_TOP_LEVEL_DECL", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_TOP_LEVEL_DECL.sq" },
+    .{ .code = "PRS_EXPECTED_IMPORT_PATH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_IMPORT_PATH.sq" },
+    .{ .code = "PRS_EXPECTED_EQ", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_EQ.sq" },
+    .{ .code = "PRS_EXPECTED_RETURN_VALUE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_EXPECTED_RETURN_VALUE.sq" },
+    .{ .code = "PRS_INTEGER_TOO_LARGE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_INTEGER_TOO_LARGE.sq" },
+    .{ .code = "PRS_FLOAT_LITERAL_NOT_FINITE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/PRS_FLOAT_LITERAL_NOT_FINITE.sq" },
+
+    .{ .code = "TYP_TYPE_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_TYPE_MISMATCH.sq" },
+    .{ .code = "TYP_RETURN_TYPE_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_RETURN_TYPE_MISMATCH.sq" },
+    .{ .code = "TYP_COND_MUST_BE_BOOL", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_COND_MUST_BE_BOOL.sq" },
+    .{ .code = "TYP_ARITH_REQUIRES_I64", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ARITH_REQUIRES_I64.sq" },
+    .{ .code = "TYP_ARITH_TYPE_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ARITH_TYPE_MISMATCH.sq" },
+    .{ .code = "TYP_BIT_OP_REQUIRES_INTEGER", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_BIT_OP_REQUIRES_INTEGER.sq" },
+    .{ .code = "TYP_CMP_REQUIRES_I64", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_CMP_REQUIRES_I64.sq" },
+    .{ .code = "TYP_EQ_REQUIRES_SAME_TYPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_EQ_REQUIRES_SAME_TYPE.sq" },
+    .{ .code = "TYP_EQ_UNSUPPORTED_TYPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_EQ_UNSUPPORTED_TYPE.sq" },
+    .{ .code = "TYP_NEG_REQUIRES_I64", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_NEG_REQUIRES_I64.sq" },
+    .{ .code = "TYP_UNDEFINED_IDENTIFIER", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNDEFINED_IDENTIFIER.sq" },
+    .{ .code = "TYP_UNDEFINED_FUNCTION", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNDEFINED_FUNCTION.sq" },
+    .{ .code = "TYP_ARITY_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ARITY_MISMATCH.sq" },
+    .{ .code = "TYP_MAIN_MISSING", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_MAIN_MISSING.sq" },
+    .{ .code = "TYP_MAIN_SIGNATURE_INVALID", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_MAIN_SIGNATURE_INVALID.sq" },
+    .{ .code = "TYP_MAIN_IN_NON_ROOT_FILE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_MAIN_IN_NON_ROOT_FILE.sq" },
+    .{ .code = "TYP_UNKNOWN_TYPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNKNOWN_TYPE.sq" },
+    .{ .code = "TYP_TYPE_ARG_ARITY_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_TYPE_ARG_ARITY_MISMATCH.sq" },
+    .{ .code = "TYP_DECL_REDECLARED", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_DECL_REDECLARED.sq" },
+    .{ .code = "TYP_ENUM_VARIANT_REDECLARED", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ENUM_VARIANT_REDECLARED.sq" },
+    .{ .code = "TYP_DUPLICATE_PARAM", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_DUPLICATE_PARAM.sq" },
+    .{ .code = "TYP_NOT_AN_ENUM", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_NOT_AN_ENUM.sq" },
+    .{ .code = "TYP_UNKNOWN_VARIANT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNKNOWN_VARIANT.sq" },
+    .{ .code = "TYP_VARIANT_ARITY_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_VARIANT_ARITY_MISMATCH.sq" },
+    .{ .code = "TYP_PATTERN_ARITY_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_PATTERN_ARITY_MISMATCH.sq" },
+    .{ .code = "TYP_MATCH_SCRUTINEE_MUST_BE_ENUM", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_MATCH_SCRUTINEE_MUST_BE_ENUM.sq" },
+    .{ .code = "TYP_NON_EXHAUSTIVE_MATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_NON_EXHAUSTIVE_MATCH.sq" },
+    .{ .code = "TYP_UNREACHABLE_ARM", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNREACHABLE_ARM.sq" },
+    .{ .code = "TYP_MATCH_ARM_TYPE_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_MATCH_ARM_TYPE_MISMATCH.sq" },
+    .{ .code = "TYP_CANNOT_INFER_VARIANT_TYPE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_CANNOT_INFER_VARIANT_TYPE.sq" },
+    .{ .code = "TYP_ASSIGN_TO_UNDEFINED", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ASSIGN_TO_UNDEFINED.sq" },
+    .{ .code = "TYP_ASSIGN_TYPE_MISMATCH", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_ASSIGN_TYPE_MISMATCH.sq" },
+    .{ .code = "TYP_CONTRACT_NOT_BOOL", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_CONTRACT_NOT_BOOL.sq" },
+    .{ .code = "TYP_CONTRACT_HAS_EFFECTS", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_CONTRACT_HAS_EFFECTS.sq" },
+    .{ .code = "TYP_RESULT_OUTSIDE_ENSURES", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_RESULT_OUTSIDE_ENSURES.sq" },
+    .{ .code = "TYP_CANNOT_INFER_FN_TYPE_ARGS", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_CANNOT_INFER_FN_TYPE_ARGS.sq" },
+    .{ .code = "TYP_LAMBDA_NEEDS_ALLOCATOR", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_LAMBDA_NEEDS_ALLOCATOR.sq" },
+    .{ .code = "TYP_HASHMAP_UNSUPPORTED_KEY", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_HASHMAP_UNSUPPORTED_KEY.sq" },
+    .{ .code = "TYP_FFI_TYPE_NOT_MARSHALABLE", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_FFI_TYPE_NOT_MARSHALABLE.sq" },
+    .{ .code = "TYP_EQ_UNSUPPORTED_COLLECTION", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_EQ_UNSUPPORTED_COLLECTION.sq" },
+    .{ .code = "TYP_TRAIT_CONSTRAINT_NOT_SATISFIED", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_TRAIT_CONSTRAINT_NOT_SATISFIED.sq" },
+    .{ .code = "TYP_TRAIT_METHOD_AMBIGUOUS", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_TRAIT_METHOD_AMBIGUOUS.sq" },
+    .{ .code = "TYP_SHADOWED_BINDING", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_SHADOWED_BINDING.sq" },
+    .{ .code = "TYP_UNUSED_BINDING", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/TYP_UNUSED_BINDING.sq" },
+
+    .{ .code = "EFF_MISSING_EFFECT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/EFF_MISSING_EFFECT.sq" },
+    .{ .code = "EFF_UNKNOWN_EFFECT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/EFF_UNKNOWN_EFFECT.sq" },
+    .{ .code = "EFF_DUPLICATE_EFFECT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/EFF_DUPLICATE_EFFECT.sq" },
+
+    .{ .code = "CGN_BACKEND_DISABLED", .class = .build_gated, .subcommand = .compile, .untestable = true, .note = "requires running a compiler binary built with -Dwith-llvm=false" },
+    .{ .code = "CGN_BUILTIN_NOT_SUPPORTED", .class = .internal_fallback, .subcommand = .emit_c, .untestable = true, .note = "only retained for internal lowering invariant failures after HTTP builtin removal" },
+    .{ .code = "CGN_RECURSIVE_ENUM", .class = .cli_fixture, .subcommand = .emit_c, .fixture_path = "tests/cases/diag-fixtures/CGN_RECURSIVE_ENUM.sq" },
+    .{ .code = "CGN_INFINITE_INSTANTIATION", .class = .cli_fixture, .subcommand = .emit_c, .fixture_path = "tests/cases/diag-fixtures/CGN_INFINITE_INSTANTIATION.sq" },
+    .{ .code = "CGN_EQ_UNSUPPORTED_AT_INSTANTIATION", .class = .cli_fixture, .subcommand = .emit_c, .fixture_path = "tests/cases/diag-fixtures/CGN_EQ_UNSUPPORTED_AT_INSTANTIATION.sq" },
+    .{ .code = "CGN_LLVM_VERIFY_FAILED", .class = .internal_fallback, .subcommand = .compile, .untestable = true, .note = "requires LLVM verifier rejecting generated IR" },
+    .{ .code = "CGN_C_EMIT_FAILED", .class = .internal_fallback, .subcommand = .emit_c, .untestable = true, .note = "requires injected writer or filesystem failure" },
+
+    .{ .code = "IMP_NOT_FOUND", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/IMP_NOT_FOUND.sq" },
+    .{ .code = "IMP_CIRCULAR", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/IMP_CIRCULAR.sq" },
+    .{ .code = "IMP_PATH_ESCAPES_ROOT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/IMP_PATH_ESCAPES_ROOT.sq" },
+    .{ .code = "IMP_UNUSED_IMPORT", .class = .cli_fixture, .subcommand = .check, .fixture_path = "tests/cases/diag-fixtures/IMP_UNUSED_IMPORT.sq" },
+};
+
 pub fn buildLex(arena: Allocator, source: []const u8, err: squid.LexError) !StructuredDiagnostic {
     return switch (err.kind) {
         .unterminated_string => diag(

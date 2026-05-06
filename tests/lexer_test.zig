@@ -342,7 +342,7 @@ test "collects multiple errors in one pass" {
     try testing.expect(saw_unterminated_string);
 }
 
-test "tokenizes the SQUID.md fetch example end-to-end" {
+test "tokenizes lexer coverage multi-token sequence end-to-end" {
     const src =
         \\fn fetch(url: str) !net -> bytes {
         \\    let resp = http.get(url)
@@ -354,7 +354,7 @@ test "tokenizes the SQUID.md fetch example end-to-end" {
     try testing.expectEqual(@as(usize, 0), r.errors.len);
 
     const expected = [_]squid.TokenKind{
-        // fn fetch(url: str) !net -> bytes {
+        // lexer coverage — not a current builtin; lexer should still tokenize multi-token sequences correctly
         .kw_fn,  .ident,   .lparen,    .ident, .colon,  .ident,   .rparen,
         .bang,   .ident,   .arrow,     .ident, .lbrace, .newline,
         // let resp = http.get(url)

@@ -1440,9 +1440,6 @@ const Codegen = struct {
                 _ = llvm.buildCall2(self.builder, self.runtime.hashmap_free_type, self.runtime.hashmap_free_value, &runtime_args, "");
                 return llvm.getUndef(self.unit_ty);
             }
-            if (std.mem.eql(u8, node.callee.name, "get")) {
-                return self.fail(.{ .builtin_not_supported = .{ .name = node.callee.name, .span = self.fileSpanForCurrentDecl(node.span) } });
-            }
         }
 
         unreachable;

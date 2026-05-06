@@ -1,0 +1,6 @@
+fn main() -> i64 {
+    if 1 == true {
+        return 0
+    }
+    return 1
+}

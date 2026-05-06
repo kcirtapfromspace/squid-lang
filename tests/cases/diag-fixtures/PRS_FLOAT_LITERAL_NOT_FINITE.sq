@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    let x = 1e9999
+    return 0
+}

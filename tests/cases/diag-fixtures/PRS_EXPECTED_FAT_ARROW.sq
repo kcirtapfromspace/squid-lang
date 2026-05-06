@@ -1,0 +1,12 @@
+enum Color {
+    red,
+    green,
+}
+
+fn main() -> i64 {
+    let c = Color.red
+    return match c {
+        Color.red 1,
+        Color.green => 2,
+    }
+}

@@ -6,7 +6,7 @@
 //! stderr, exit code) byte-for-byte against `squidc run <fixture>`. The
 //! interpreter is the executable spec; the LLVM backend must match it.
 //!
-//! For codegen-error fixtures (recursive enums, unsupported builtins), the
+//! For codegen-error fixtures (recursive enums and generic lowering failures), the
 //! harness asserts `squidc compile` exits 1 with the expected `CGN_*` JSON
 //! diagnostic — clang is never invoked.
 //!
@@ -324,67 +324,67 @@ test "codegen: examples/print_hello.sq parity with interpreter" {
 }
 
 test "codegen: contract_violation requires parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/contract_violation_requires.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/contract_violation_requires.sq");
 }
 
 test "codegen: contract_violation ensures parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/contract_violation_ensures.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/contract_violation_ensures.sq");
 }
 
 test "codegen: integer_overflow parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/integer_overflow.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/integer_overflow.sq");
 }
 
 test "codegen: phase 13 arithmetic and bit ops parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/arith_phase13.sq", "168\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/arith_phase13.sq", "168\n");
 }
 
 test "codegen: u64 arithmetic and logical shift parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_ops.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/u64_ops.sq", "42\n");
 }
 
 test "codegen: u64 bit reinterpret conversions parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_conversions.sq", "-1\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/u64_conversions.sq", "-1\n");
 }
 
 test "codegen: HashMap(u64, str) parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_hashmap.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/u64_hashmap.sq", "42\n");
 }
 
 test "codegen: u64 logical right shift parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/u64_logical_shift.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/u64_logical_shift.sq", "42\n");
 }
 
 test "codegen: u64 multiply overflow parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_mul_overflow.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_mul_overflow.sq");
 }
 
 test "codegen: u64 shift_out_of_range parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_shift_out_of_range.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_shift_out_of_range.sq");
 }
 
 test "codegen: divide_by_zero parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/divide_by_zero.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/divide_by_zero.sq");
 }
 
 test "codegen: division_overflow parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/division_overflow.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/division_overflow.sq");
 }
 
 test "codegen: shift_out_of_range parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/shift_out_of_range.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/shift_out_of_range.sq");
 }
 
 test "codegen: divide_by_zero on rem parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/divide_by_zero_rem.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/divide_by_zero_rem.sq");
 }
 
 test "codegen: division_overflow on rem parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/division_overflow_rem.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/division_overflow_rem.sq");
 }
 
 test "codegen: shift_out_of_range negative count parity (stderr + exit 1)" {
-    try assertParity(testing.allocator, "tests/cases/codegen/shift_out_of_range_negative.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/shift_out_of_range_negative.sq");
 }
 
 test "codegen: builtin_shadowed.sq parity (user fn shadows builtin name)" {
@@ -392,67 +392,67 @@ test "codegen: builtin_shadowed.sq parity (user fn shadows builtin name)" {
     // and the interpreter pin (`tests/interpreter_test.zig:850-858`). Pin that the
     // codegen call-site lookup also resolves the user fn first, so the binary
     // returns 7 (the user `now()`), not whatever monotonic-ns the builtin would.
-    try assertParity(testing.allocator, "tests/cases/codegen/builtin_shadowed.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/builtin_shadowed.sq");
 }
 
 test "codegen: str_concat stdlib parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/stdlib_str_concat.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/stdlib_str_concat.sq");
 }
 
 test "codegen: int_to_str stdlib parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/stdlib_int_to_str.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/stdlib_int_to_str.sq");
 }
 
 test "codegen: str_starts_with parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_starts_with.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/str_starts_with.sq", "42\n");
 }
 
 test "codegen: str_ends_with parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_ends_with.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/str_ends_with.sq", "42\n");
 }
 
 test "codegen: str_index_of parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_index_of.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/str_index_of.sq", "42\n");
 }
 
 test "codegen: str_split parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_split.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/str_split.sq", "42\n");
 }
 
 test "codegen: str_to_int parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/str_to_int.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/str_to_int.sq", "42\n");
 }
 
 test "codegen: f64 operations and conversions parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/f64_ops.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/f64_ops.sq", "42\n");
 }
 
 test "codegen: extern strlen lowers str split and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_strlen.sq", "4\n");
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_strlen.sq", "4\n");
 }
 
 test "codegen: extern cos links libm and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_cos.sq", "42\n");
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_cos.sq", "42\n");
 }
 
 test "codegen: extern sidecar dedupes and suppresses libc" {
-    try assertLlvmLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar.sq", "-lm\n");
+    try assertLlvmLinkSidecar(testing.allocator, "tests/cases/codegen-parity-native/extern_link_sidecar.sq", "-lm\n");
 }
 
 test "codegen: extern sidecar includes unused mixed libraries" {
-    try assertLlvmLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar_multi.sq", "-lm\n-lssl\n");
+    try assertLlvmLinkSidecar(testing.allocator, "tests/cases/codegen-parity-native/extern_link_sidecar_multi.sq", "-lm\n-lpthread\n");
 }
 
 test "codegen: non-unit extern expression statement emits call and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", "1\n");
-    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_expr_stmt_i64.sq", "1\n");
+    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_expr_stmt_i64.sq", &.{
         "call i64 @squid_test_tick()",
     });
 }
 
 test "codegen: extern bool boundary uses zext and truncation checks" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", "42\n");
-    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_bool_boundary.sq", "42\n");
+    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_bool_boundary.sq", &.{
         "declare i8 @squid_test_is_set(i8)",
         "zext i1",
         "icmp ne i8",
@@ -460,34 +460,34 @@ test "codegen: extern bool boundary uses zext and truncation checks" {
 }
 
 test "codegen: extern ptr parameter uses opaque pointer ABI" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", "42\n");
-    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_ptr_passthrough.sq", "42\n");
+    try assertLlvmOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_ptr_passthrough.sq", &.{
         "declare i64 @squid_test_use_ptr(ptr)",
     });
 }
 
 test "codegen: str_to_float parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/f64_str_to_float.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/f64_str_to_float.sq", "42\n");
 }
 
 test "codegen: UTF-8 str_codepoint_at parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_at.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/utf8_codepoint_at.sq", "42\n");
 }
 
 test "codegen: UTF-8 str_codepoint_byte_count parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_byte_count.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/utf8_codepoint_byte_count.sq", "42\n");
 }
 
 test "codegen: UTF-8 str_is_valid_utf8 parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_is_valid.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/utf8_is_valid.sq", "42\n");
 }
 
 test "codegen: UTF-8 str_codepoint_count parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/utf8_codepoint_count.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/utf8_codepoint_count.sq", "42\n");
 }
 
 test "codegen: read_file success parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/read_file_success.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/read_file_success.sq");
 }
 
 test "codegen: read_file missing-file fail-fast parity" {
@@ -498,68 +498,68 @@ test "codegen: read_file missing-file fail-fast parity" {
         error.FileNotFound => {},
         else => return err,
     };
-    try assertParity(testing.allocator, "tests/cases/codegen/read_file_missing.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/read_file_missing.sq");
 }
 
 test "codegen: read_file on a directory (EISDIR) parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/read_file_isdir.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/read_file_isdir.sq");
 }
 
 test "codegen: write_file success parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/write_file_success.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/write_file_success.sq", "42\n");
 }
 
 test "codegen: write_file missing-parent parity" {
     try std.Io.Dir.cwd().deleteTree(testing.io, ".zig-cache/squid-codegen-missing-parent-phase14");
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/write_file_missing_parent.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/write_file_missing_parent.sq", "42\n");
 }
 
 test "codegen: spawn_process exit-code parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/spawn_process_exit.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/spawn_process_exit.sq", "42\n");
 }
 
 test "codegen: spawn_process empty-argv trap parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/spawn_process_empty.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/spawn_process_empty.sq");
 }
 
 test "codegen: result_basic.sq parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/result_basic.sq", "33\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/result_basic.sq", "33\n");
 }
 
 test "codegen: result_err_match.sq parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/result_err_match.sq", "5\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/result_err_match.sq", "5\n");
 }
 
 test "codegen: nested_match_fserror.sq parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/nested_match_fserror.sq", "9\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/nested_match_fserror.sq", "9\n");
 }
 
 test "codegen: match_arm_block_basic.sq parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/match_arm_block_basic.sq", "9\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/match_arm_block_basic.sq", "9\n");
 }
 
 test "codegen: match_arm_block_with_defer.sq parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/match_arm_block_with_defer.sq", "18\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/match_arm_block_with_defer.sq", "18\n");
 }
 
 test "codegen: str_at OOB fail-fast parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/str_at_oob.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/str_at_oob.sq");
 }
 
 test "codegen: str_slice OOB fail-fast parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/str_slice_oob.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/str_slice_oob.sq");
 }
 
 test "codegen: allocator pass-through across user fn parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/allocator_passthrough.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/allocator_passthrough.sq");
 }
 
 test "codegen: Phase 16 closures and stdlib helpers parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/lambda_phase16.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/lambda_phase16.sq", "42\n");
 }
 
 test "codegen: Phase 17 vec_each effect-polymorphic callback parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq", "1\n2\n3\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/phase17_vec_each.sq", "1\n2\n3\n0\n");
 }
 
 test "codegen: scan benchmark parity" {
@@ -567,33 +567,33 @@ test "codegen: scan benchmark parity" {
 }
 
 test "codegen: defer_basic.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_basic.sq", "hi\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_basic.sq", "hi\n0\n");
 }
 
 test "codegen: defer_lifo.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_lifo.sq", "second\nfirst\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_lifo.sq", "second\nfirst\n0\n");
 }
 
 test "codegen: defer_early_return_cross_scope.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_early_return_cross_scope.sq", "inner\nouter\n7\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_early_return_cross_scope.sq", "inner\nouter\n7\n");
 }
 
 test "codegen: defer_while_iteration.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_while_iteration.sq", "tick\ntick\ntick\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_while_iteration.sq", "tick\ntick\ntick\n0\n");
 }
 
 test "codegen: defer_after_ensures.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_after_ensures.sq", "after-ensures\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_after_ensures.sq", "after-ensures\n0\n");
 }
 
 test "codegen: defer_eval_time.sq parity and stdout" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_eval_time.sq", "second\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_eval_time.sq", "second\n0\n");
 }
 
 test "codegen: defer_shadow.sq parity and stdout" {
     // Regression for Phase 7 Round 3 critical: outer-scope defer must not
     // resolve to an inner-scope `let` shadow when firing on early return.
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/defer_shadow.sq", "outer\n0\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/defer_shadow.sq", "outer\n0\n");
 }
 
 test "codegen: generic id monomorphizes i64 and str" {
@@ -601,9 +601,9 @@ test "codegen: generic id monomorphizes i64 and str" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try assertParityWithStdout(allocator, "tests/cases/codegen/generic_id_i64_str.sq", "42\n");
+    try assertParityWithStdout(allocator, "tests/cases/codegen-parity-all/generic_id_i64_str.sq", "42\n");
 
-    const fixture_abs = try fixturePath(allocator, "tests/cases/codegen/generic_id_i64_str.sq");
+    const fixture_abs = try fixturePath(allocator, "tests/cases/codegen-parity-all/generic_id_i64_str.sq");
     defer allocator.free(fixture_abs);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "out.ll", .data = "" });
     var ll_path_buf: [1024]u8 = undefined;
@@ -619,31 +619,31 @@ test "codegen: generic id monomorphizes i64 and str" {
 }
 
 test "codegen: stdlib option_unwrap_or parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_unwrap_or.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_option_unwrap_or.sq", "42\n");
 }
 
 test "codegen: stdlib option_is_some parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_is_some.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_option_is_some.sq", "42\n");
 }
 
 test "codegen: stdlib option_is_none parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_option_is_none.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_option_is_none.sq", "42\n");
 }
 
 test "codegen: stdlib result_unwrap_or parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_unwrap_or.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_result_unwrap_or.sq", "42\n");
 }
 
 test "codegen: stdlib result_is_ok parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_is_ok.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_result_is_ok.sq", "42\n");
 }
 
 test "codegen: stdlib result_is_err parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/stdlib_result_is_err.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/stdlib_result_is_err.sq", "42\n");
 }
 
 test "codegen: generic mangling avoids delimiter collision" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_mangling_collision.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/generic_mangling_collision.sq", "42\n");
 }
 
 test "codegen: generic mangling emits distinct length-prefixed symbols" {
@@ -651,7 +651,7 @@ test "codegen: generic mangling emits distinct length-prefixed symbols" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_mangling_collision.sq", &tmp);
+    var outcome = try compileOnly(allocator, "tests/cases/codegen-parity-all/generic_mangling_collision.sq", &tmp);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 0), outcome.exit);
@@ -715,70 +715,55 @@ test "codegen: cross-file generic instantiation emits one specialization per typ
 }
 
 test "codegen: generic let binding substitutes annotation" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/generic_let_binding.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/generic_let_binding.sq", "42\n");
 }
 
 test "codegen: vec i64 roundtrip parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_i64.sq", "9\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_vec_i64.sq", "9\n");
 }
 
 test "codegen: vec str roundtrip parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_str.sq", "2\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_vec_str.sq", "2\n");
 }
 
 test "codegen: vec_get out of bounds returns none parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_get_oob.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_vec_get_oob.sq", "42\n");
 }
 
 test "codegen: zero-sized Vec(unit) length parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_vec_unit_len.sq", "1\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_vec_unit_len.sq", "1\n");
 }
 
 test "codegen: hashmap i64 to i64 roundtrip parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_i64_i64.sq", "9\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_hashmap_i64_i64.sq", "9\n");
 }
 
 test "codegen: hashmap str to i64 roundtrip parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_str_i64.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_hashmap_str_i64.sq", "42\n");
 }
 
 test "codegen: hashmap overwrite and len parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/collection_hashmap_overwrite_len.sq", "5\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/collection_hashmap_overwrite_len.sq", "5\n");
 }
 
 test "codegen: trait generic dispatch parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/traits_generic_dispatch.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/traits_generic_dispatch.sq", "42\n");
 }
 
 test "codegen: trait str hash parity" {
-    try assertParityWithStdout(testing.allocator, "tests/cases/codegen/traits_str_hash.sq", "42\n");
+    try assertParityWithStdout(testing.allocator, "tests/cases/codegen-parity-all/traits_str_hash.sq", "42\n");
 }
 
 // ============================================================================
 // Codegen-error fixtures (no clang invocation; assert CGN_* JSON)
 // ============================================================================
 
-test "codegen: calls_get rejects with CGN_BUILTIN_NOT_SUPPORTED" {
-    const allocator = testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/calls_get.sq", &tmp);
-    defer outcome.deinit(allocator);
-
-    try testing.expectEqual(@as(u8, 1), outcome.exit);
-    try testing.expectEqualStrings("", outcome.stdout);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"phase\":\"codegen\"") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"code\":\"CGN_BUILTIN_NOT_SUPPORTED\"") != null);
-    try testing.expect(std.mem.indexOf(u8, outcome.stderr, "\"name\":\"get\"") != null);
-}
-
 test "codegen: recursive enum rejects with CGN_RECURSIVE_ENUM" {
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/recursive_enum_rejected.sq", &tmp);
+    var outcome = try compileOnly(allocator, "tests/cases/codegen-error/recursive_enum_rejected.sq", &tmp);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -792,7 +777,7 @@ test "codegen: infinite generic instantiation rejects with CGN_INFINITE_INSTANTI
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_infinite_instantiation.sq", &tmp);
+    var outcome = try compileOnly(allocator, "tests/cases/codegen-error/generic_infinite_instantiation.sq", &tmp);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);
@@ -806,7 +791,7 @@ test "codegen: generic equality rejects unsupported instantiation" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var outcome = try compileOnly(allocator, "tests/cases/codegen/generic_eq_unsupported.sq", &tmp);
+    var outcome = try compileOnly(allocator, "tests/cases/codegen-error/generic_eq_unsupported.sq", &tmp);
     defer outcome.deinit(allocator);
 
     try testing.expectEqual(@as(u8, 1), outcome.exit);

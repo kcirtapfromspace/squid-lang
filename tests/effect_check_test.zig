@@ -189,10 +189,10 @@ test "fib is effect-clean" {
     try expectClean(testing.allocator, source);
 }
 
-test "hello.sq produces exactly one missing_effect on broken" {
+test "diagnostic fixture produces exactly one missing_effect on print" {
     const source = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
-        "examples/hello.sq",
+        "tests/cases/diag-fixtures/EFF_MISSING_EFFECT.sq",
         testing.allocator,
         .limited(std.math.maxInt(usize)),
     );
@@ -200,17 +200,17 @@ test "hello.sq produces exactly one missing_effect on broken" {
 
     try expectErrors(testing.allocator, source, &.{
         .{ .missing_effect = .{
-            .effect = .net,
-            .call_slice = "get(\"https://example.com\")",
-            .fn_name_slice = "broken",
+            .effect = .io,
+            .call_slice = "print(\"hello\")",
+            .fn_name_slice = "main",
         } },
     });
 }
 
-test "fn declaring !net can call get" {
+test "fn declaring !io can call print" {
     const source =
-        \\fn fetch(url: i64) !net -> i64 {
-        \\    let _ = get(url)
+        \\fn say(message: str) !io -> i64 {
+        \\    print(message)
         \\    return 0
         \\}
     ;
@@ -448,9 +448,7 @@ test "over-declared effects are not an error" {
 
 test "wrong-arity calls on user fns still pass effect check (deferred to runtime)" {
     // Effect-check is name-only; arity is a runtime concern. Locked test
-    // originally used `get(1, 2)` but builtins have no runtime impl in v0,
-    // so the runtime would fire `undefined_function` first, not `arity_mismatch`.
-    // Use a user-defined callee so the runtime layer actually exercises arity.
+    // uses a user-defined callee so the runtime layer actually exercises arity.
     const source =
         \\fn helper(a: i64) -> i64 {
         \\    return a
@@ -535,7 +533,7 @@ test "missing effect from a chain of calls only fires at the offending caller" {
 test "call inside if-else condition is checked" {
     const source =
         \\fn main() -> i64 {
-        \\    if get(1) == 0 {
+        \\    if now() == 0 {
         \\        return 1
         \\    }
         \\    return 0
@@ -543,8 +541,8 @@ test "call inside if-else condition is checked" {
     ;
     try expectErrors(testing.allocator, source, &.{
         .{ .missing_effect = .{
-            .effect = .net,
-            .call_slice = "get(1)",
+            .effect = .time,
+            .call_slice = "now()",
             .fn_name_slice = "main",
         } },
     });
@@ -573,19 +571,19 @@ test "call inside while body is checked" {
 test "nested call: outer error fires before inner" {
     const source =
         \\fn main() -> i64 {
-        \\    let _ = print(get(1))
+        \\    let _ = print(int_to_str(c_allocator(), 1))
         \\    return 0
         \\}
     ;
     try expectErrors(testing.allocator, source, &.{
         .{ .missing_effect = .{
             .effect = .io,
-            .call_slice = "print(get(1))",
+            .call_slice = "print(int_to_str(c_allocator(), 1))",
             .fn_name_slice = "main",
         } },
         .{ .missing_effect = .{
-            .effect = .net,
-            .call_slice = "get(1)",
+            .effect = .alloc,
+            .call_slice = "int_to_str(c_allocator(), 1)",
             .fn_name_slice = "main",
         } },
     });
@@ -634,7 +632,7 @@ test "errors across decls follow source order" {
         \\}
         \\
         \\fn second() -> i64 {
-        \\    let _ = get(1)
+        \\    let _ = now()
         \\    return 0
         \\}
     ;
@@ -645,8 +643,8 @@ test "errors across decls follow source order" {
             .fn_name_slice = "first",
         } },
         .{ .missing_effect = .{
-            .effect = .net,
-            .call_slice = "get(1)",
+            .effect = .time,
+            .call_slice = "now()",
             .fn_name_slice = "second",
         } },
     });

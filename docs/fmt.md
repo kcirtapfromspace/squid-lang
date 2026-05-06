@@ -314,8 +314,9 @@ For every input `s` that parses without errors:
 2. `fmt(fmt(s)) == fmt(s)` byte-for-byte.
 
 Enforced by the property test in `tests/formatter_test.zig` over every
-file under `examples/` and `tests/cases/fmt/`, including the deliberately
-non-canonical `tests/cases/fmt/unformatted_fib.sq`.
+file under `examples/` and `tests/cases/fmt-valid/`, including the deliberately
+non-canonical `tests/cases/fmt-valid/unformatted_fib.sq`. Invalid fixtures live
+under `tests/cases/fmt-invalid/` and must fail without stdout.
 
 ## Limitations
 

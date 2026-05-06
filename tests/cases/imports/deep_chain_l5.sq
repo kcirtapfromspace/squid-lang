@@ -1,0 +1,3 @@
+fn level5() -> i64 {
+    return 42
+}

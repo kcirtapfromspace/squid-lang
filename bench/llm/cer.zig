@@ -49,10 +49,11 @@ pub fn scoreModule(
         defer callees.deinit(alloc);
         try collectBlockCallees(alloc, fn_decl.body, &callees);
 
-        const body_loc = locForSpan(source, fn_decl.body.span);
-        const signature_loc = try calleeSignatureLoc(source, module, callees.items);
+        const decl_source = sourceForDecl(graph, source, decl_index);
+        const body_loc = locForSpan(decl_source, fn_decl.body.span);
+        const signature_loc = try calleeSignatureLoc(source, module, graph, callees.items);
         const imported_public_loc = importedPublicLoc(source, module, graph, decl_index);
-        const trait_impl_loc = traitImplLoc(source, module, fn_decl.body);
+        const trait_impl_loc = traitImplLoc(source, module, graph, fn_decl.body);
         const required = body_loc + signature_loc + imported_public_loc + trait_impl_loc;
 
         try rows.append(alloc, .{
@@ -75,6 +76,7 @@ pub fn scoreModule(
 
 pub fn locForSpan(source: []const u8, span: squid.Span) u32 {
     if (span.end <= span.start) return 0;
+    if (span.start >= source.len) return 0;
     var loc: u32 = 1;
     for (source[span.start..@min(span.end, source.len)]) |byte| {
         if (byte == '\n') loc += 1;
@@ -82,11 +84,16 @@ pub fn locForSpan(source: []const u8, span: squid.Span) u32 {
     return loc;
 }
 
-fn calleeSignatureLoc(source: []const u8, module: *const squid.Module, callees: []const []const u8) !u32 {
+fn calleeSignatureLoc(
+    source: []const u8,
+    module: *const squid.Module,
+    graph: ?*const squid.GraphContext,
+    callees: []const []const u8,
+) !u32 {
     var total: u32 = 0;
     for (callees) |callee| {
-        const decl = findFn(module, callee) orelse continue;
-        total += signatureLoc(source, decl);
+        const found = findFn(module, callee) orelse continue;
+        total += signatureLoc(sourceForDecl(graph, source, found.decl_index), found.decl);
     }
     return total;
 }
@@ -129,6 +136,12 @@ fn sourceForGraph(graph: *const squid.GraphContext, fallback: []const u8, file_i
     return fallback;
 }
 
+fn sourceForDecl(graph: ?*const squid.GraphContext, fallback: []const u8, decl_index: usize) []const u8 {
+    const ctx = graph orelse return fallback;
+    if (decl_index >= ctx.decl_files.len) return fallback;
+    return sourceForGraph(ctx, fallback, ctx.decl_files[decl_index]);
+}
+
 fn directlyImported(graph: *const squid.GraphContext, from: squid.FileId, to: squid.FileId) bool {
     if (from >= graph.file_imports.len) return false;
     for (graph.file_imports[from]) |imported| {
@@ -137,22 +150,30 @@ fn directlyImported(graph: *const squid.GraphContext, from: squid.FileId, to: sq
     return false;
 }
 
-fn traitImplLoc(source: []const u8, module: *const squid.Module, body: squid.Block) u32 {
+fn traitImplLoc(source: []const u8, module: *const squid.Module, graph: ?*const squid.GraphContext, body: squid.Block) u32 {
     if (!blockHasQualifiedCall(body)) return 0;
     var total: u32 = 0;
-    for (module.decls) |decl| {
+    for (module.decls, 0..) |decl, decl_index| {
         switch (decl) {
-            .impl => |impl_decl| total += locForSpan(source, impl_decl.span),
+            .impl => |impl_decl| total += locForSpan(sourceForDecl(graph, source, decl_index), impl_decl.span),
             else => {},
         }
     }
     return total;
 }
 
-fn findFn(module: *const squid.Module, name: []const u8) ?squid.FnDecl {
-    for (module.decls) |decl| {
+const FnDeclRef = struct {
+    decl_index: usize,
+    decl: squid.FnDecl,
+};
+
+fn findFn(module: *const squid.Module, name: []const u8) ?FnDeclRef {
+    for (module.decls, 0..) |decl, decl_index| {
         switch (decl) {
-            .fn_ => |fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return fn_decl,
+            .fn_ => |fn_decl| if (std.mem.eql(u8, fn_decl.name, name)) return .{
+                .decl_index = decl_index,
+                .decl = fn_decl,
+            },
             else => {},
         }
     }

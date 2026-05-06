@@ -260,13 +260,13 @@ test "fib.sq typechecks clean" {
 }
 
 // -----------------------------------------------------------------------------
-// Section 2: hello.sq pattern — typecheck clean, effect-check fires
+// Section 2: diagnostic fixture pattern — typecheck clean, effect-check fires
 // -----------------------------------------------------------------------------
 
-test "hello.sq typechecks then fires effect error on broken" {
+test "EFF_MISSING_EFFECT fixture typechecks then fires effect error" {
     const source = try std.Io.Dir.cwd().readFileAlloc(
         testing.io,
-        "examples/hello.sq",
+        "tests/cases/diag-fixtures/EFF_MISSING_EFFECT.sq",
         testing.allocator,
         .limited(std.math.maxInt(usize)),
     );
@@ -1282,10 +1282,10 @@ test "deferred call participates in integrated effect checking" {
 // Section 8: effect-check still works post-typecheck (gated layer)
 // -----------------------------------------------------------------------------
 
-test "effect-check fires on fn missing !net" {
+test "effect-check fires on fn missing !io" {
     const source =
         \\fn broken(a: i64) -> i64 {
-        \\    let _ = get("https://example.com")
+        \\    print("hello")
         \\    return a
         \\}
         \\fn main() -> i64 { return broken(1) }
@@ -1294,11 +1294,11 @@ test "effect-check fires on fn missing !net" {
 }
 
 test "effect-check skipped when typecheck fails" {
-    // Calls `get` with wrong arg type. Typecheck fails with type_mismatch;
+    // Calls `print` with wrong arg type. Typecheck fails with type_mismatch;
     // effect-check does NOT run, so no missing_effect fires.
     const source =
         \\fn broken() -> i64 {
-        \\    let _ = get(1)
+        \\    let _ = print(1)
         \\    return 0
         \\}
         \\fn main() -> i64 { return broken() }

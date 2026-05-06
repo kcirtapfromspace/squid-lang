@@ -25,7 +25,6 @@ pub const RuntimeErrorKind = enum {
     non_exhaustive_match,
     contract_violation,
     ffi_not_supported_in_interpreter,
-    builtin_not_supported,
     str_oob_at,
     str_oob_slice,
     alloc_failed,
@@ -41,7 +40,6 @@ pub const RuntimeError = struct {
     kind: RuntimeErrorKind,
     span: import_driver.FileSpan,
     contract_kind: ?ast.ContractKind = null,
-    builtin_name: ?[]const u8 = null,
     index: i64 = 0,
     start_index: i64 = 0,
     end_index: i64 = 0,
@@ -1453,14 +1451,6 @@ const Interpreter = struct {
             header.entries.deinit(header.allocator);
             header.allocator.destroy(header);
             return .{ .value = .unit };
-        }
-
-        if (std.mem.eql(u8, name, "get")) {
-            return .{ .err = .{
-                .kind = .builtin_not_supported,
-                .span = call_span,
-                .builtin_name = name,
-            } };
         }
 
         return .{ .err = .{ .kind = .undefined_function, .span = call_span } };

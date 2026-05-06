@@ -1,6 +1,6 @@
 fn main() !fs !alloc -> i64 {
     let a = c_allocator()
-    let r = read_file(a, "tests/cases/codegen/read_file_fixture.txt")
+    let r = read_file(a, "tests/cases/codegen-parity-all/read_file_fixture.txt")
     return match r {
         Result.ok(s) => {
             defer str_free(a, s)

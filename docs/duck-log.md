@@ -17255,3 +17255,611 @@ Test counts: 774 pass / 775 total (1 skip), +20 from R2 baseline of 754.
 ## Phase 24 — CLOSED
 
 Round 1 (6 critique sub-rounds) → Round 2 (impl) → Round 3 (3-way review + fix-up + confirm sub-round 2 clean). Ready to commit.
+
+# Phase 25 — v0 release prep
+
+Plan locked by user 2026-05-06: **v0 = usable language**, **v0.1 = self-hosted compiler**. v0 is not blocked on a feature gap — phases 0-24 cover the full surface (i64/u64/f64/bool/str/ptr, Vec/HashMap, generics, traits, closures, effects, contracts, defer, pattern matching, imports, LLVM/C-emit/interpreter, LSP, formatter, FFI). v0 is blocked on RELEASE PREP: exemplar, bug-bash, spec lock, tag.
+
+## Phase 25 Round 1 — design proposal (Claude)
+
+### Goals (in scope)
+
+1. **Exemplar program**: `examples/markdown/` — a small Markdown→HTML converter in Squid (~200-300 LOC). Proves the language works end-to-end on a real task. Exercises !fs/!alloc/!panic/Vec/HashMap/UTF-8/traits/pattern-match.
+2. **Bug bash**: systematic sweep of diagnostics, formatter idempotence, LSP smoke, CLI surface.
+3. **Spec lock**: `SQUID.md` v0-frozen section, `CHANGELOG.md` recap, root `README.md` user-facing.
+4. **Release**: git tag `v0`. (No remote yet; local tag is fine.)
+
+### Out of scope
+
+- Self-hosting (that's v0.1).
+- Concurrency / async (deferred indefinitely).
+- Package manager / module registry.
+- Windows support.
+- New language features.
+- Performance work beyond regression baseline.
+
+### Exemplar — Markdown-to-HTML converter
+
+**File layout**:
+```
+examples/markdown/
+  main.sq          - argv → read → convert → write
+  lexer.sq         - tokenize raw text
+  parser.sq        - tokens → Vec(Block) AST
+  render.sq        - Vec(Block) → str (HTML)
+  README.md        - what + how + LLM rationale
+  fixtures/
+    hello.md       - 1-line input
+    hello.html     - expected output
+    full.md        - all-features input
+    full.html      - expected output
+  test.sh          - run-and-diff harness
+```
+
+**Markdown subset (locked tight)**:
+- ATX headers `# h1` … `###### h6` (lines starting with 1-6 `#` then space).
+- Paragraphs (blank-line separated).
+- Bold `**x**`, italic `*x*`.
+- Inline code `` `x` ``.
+- Fenced code blocks ` ``` ... ``` ` (no language tag; literal copy).
+- Unordered lists `- item` (one level, no nesting).
+- Links `[text](url)`.
+- HTML escape `< > & " '`.
+
+**NOT supported in v0 exemplar**: ordered lists, nested lists, tables, blockquotes, horizontal rules, images, reference-style links, autolinks, setext headers, hard line breaks. Document the subset in `examples/markdown/README.md`.
+
+**Effects + features touched**:
+- `!fs` for input read + output write.
+- `!alloc` for Vec/HashMap usage.
+- `!panic` via Vec OOB or pattern-match exhaustion.
+- UTF-8 via Phase 18 (text content).
+- Pattern matching on `Block` and `Inline` enums.
+- Generics via `Vec(Block)` etc.
+- Traits not strictly required; skip unless natural.
+- FFI not required (covered by tests/cases/extern/*).
+
+**Success criteria**:
+- `squidc run examples/markdown/main.sq -- examples/markdown/fixtures/hello.md > /tmp/out.html` produces byte-equal output to `hello.html`.
+- Same for `full.md` → `full.html`.
+- Compiles via both `squidc compile` (LLVM) and `squidc emit-c` (C-emit), both produce the same output as the interpreter.
+- `squidc fmt` is idempotent on every file in the example.
+- Zero diagnostics on `squidc check` for the example.
+- Reachable LOC budget: target ≤300 lines across the 4 .sq files.
+
+### Bug bash plan
+
+1. **Diagnostic sweep**: read every active diagnostic code in `src/diagnostics.zig` (currently 82). For each, verify `docs/diagnostics.md` entry exists and is current. Spot-check that the "fix" suggestion is still accurate. Report any drift.
+2. **Formatter idempotence**: run `squidc fmt` on every `.sq` file under `tests/cases/`, `examples/`, `bench/`. Re-run; the second run must be a no-op. Any non-idempotent file is a bug.
+3. **CLI smoke**: each `squidc` subcommand (`lex`, `parse`, `check`, `fmt`, `compile`, `emit-c`, `run`, `lsp`, `llm-bench`) exercised on a known-good and known-bad input. Verify exit codes and stderr shape.
+4. **LSP smoke**: open the markdown exemplar files in the LSP, request hover/diagnostics on each, ensure no panics or empty responses.
+5. **Test count baseline**: record current pass count (774). Any drop during release prep is a regression.
+
+Acceptance: bug bash report appended to `docs/duck-log.md` with `### Codex (Phase 25 — bug bash)` and zero open Critical issues. Important issues fixed inline; Minor issues filed as `docs/v0-known-issues.md` entries.
+
+### Spec lock
+
+**`SQUID.md`**: add a top-level section `## v0 Frozen Surface` listing:
+- 9 effects with their precedence + canonical order (alphabetical).
+- All primitive types (i64, u64, f64, bool, str, unit, ptr).
+- All built-in generic types (Vec(T), HashMap(K, V), Option(T), Result(T, E)).
+- Synthetic stdlib decls (Hash + Eq traits + impls; FsError, NumError enums).
+- Diagnostic count = 82 (frozen for v0).
+- BNF-ish grammar pointer to `docs/grammar.md` (write if missing).
+
+**`CHANGELOG.md`** at repo root: 1-2 line summary per phase (0-24) + v0 release note.
+
+**`README.md`** at repo root: "What is Squid" (LLM-readability thesis, 1 paragraph), "Why" (1 paragraph), "Install" (clone + zig build), "Hello world" (10 lines of Squid + run command), "Examples" (link to `examples/`), "Workflow" (Claude↔Codex rubber-duck — 1 sentence + link to RESUME.md).
+
+**`docs/grammar.md`**: minimal EBNF for the locked v0 surface. Include `extern fn`, `import`, all primitives, all expression forms.
+
+### Release
+
+- `git tag v0` after all merges land.
+- Append `### Phase 25 — v0 RELEASED` to `docs/duck-log.md`.
+- Update `RESUME.md` Phase 25 row + add a "v0 shipped" banner.
+
+### Round structure
+
+This phase is unusual: it's mostly mechanical work, not design heavy. Rounds:
+- **R1 (this)**: design proposal + Codex critique. Lock scope.
+- **R2**: implementation in 3 sub-batches: (a) exemplar, (b) bug bash, (c) spec lock. Each can be a separate Codex `workspace-write` run.
+- **R3**: independent review. Soundness check on exemplar (does it actually work end-to-end?), accuracy check on spec lock (any drift between SQUID.md and code reality?), test-coverage check on exemplar fixtures.
+- **Tag v0** after R3 clean.
+
+### Asks for Codex (R1 critique)
+
+1. Is the markdown subset right-sized? Should I add/drop anything?
+2. Is the file layout sensible, or would 1 file be better for "exemplar fits in one screen" purposes?
+3. Bug bash plan — am I missing a category? (Coverage gaps, runtime crash modes, JSON diagnostic schema, deterministic output across backends?)
+4. Spec lock — anything missing from the v0-frozen list? Any surface I want to actually reduce/remove before tagging? (e.g., are there phase-N-only features that didn't pan out?)
+5. Should v0 also cut a `bench/llm` LLM-friendliness number against the exemplar to anchor the marketing claim? (My instinct: yes, run SSC/CER/STR on `examples/markdown/*.sq` and quote the score in README.)
+6. Verdict: `lock-as-is` or `needs-fix-up`.
+
+### Codex (Round 1 critique)
+
+`needs-fix-up`. 5 Critical + several Important.
+
+**Critical**
+
+1. Exemplar success command impossible today: `squidc run` takes one path, no argv passthrough; `main` has no argv; both interpreter and native wrappers print main's `i64` to stdout. The proposed `squidc run ... -- input.md > out.html` cannot produce byte-equal HTML.
+2. Output channel confused: design says read/convert/write but criteria diff stdout. Use `write_file` and diff the output file.
+3. Diagnostic docs already stale (codes missing from `docs/diagnostics.md`: TYP_CONTRACT_NOT_BOOL, TYP_CONTRACT_HAS_EFFECTS, TYP_RESULT_OUTSIDE_ENSURES, TYP_ARITH_TYPE_MISMATCH, TYP_BIT_OP_REQUIRES_INTEGER, trait codes…). Bug bash must be exhaustive + machine-checked.
+4. `fmt` sweep over every `.sq` will hit intentionally invalid DRR/negative fixtures. Split valid (idempotent) vs invalid (must fail cleanly).
+5. Markdown subset under-specified: nested inline, unmatched delimiters, CRLF, unclosed fences, blank-line/list grouping, URL rules, and "literal copy" conflicts with "HTML escape" inside fences.
+
+**Important**
+
+- Multi-file is right (imports demo). Drop forced HashMap/traits/!panic from exemplar (unnatural). Consider dropping italic — `*` vs `**` adds disproportionate parser complexity for a small example.
+- Bug bash gaps: backend parity (stdout/stderr/exit + output files across interpreter / LLVM-linked / C-emit-linked); build matrix (no-LLVM default, LLVM, C-emit+clang, link sidecars); JSON schema validation (one instance per active code, NDJSON parse, file spans on imports); runtime trap parity (OOB, alloc-fail, div/rem/shift, contract violations, spawn fail, FFI trap); import graph stress; LSP over imports; formatter AST round-trip.
+- Spec lock missing: allocator, all builtins, operator precedence, literals, comments, defer, contracts, closures/fn types, trait/impl rules, imports visibility, main/CLI contract, runtime output contract, memory ownership, FFI ABI, backend matrix, reserved features, formatter/LSP/JSON stability promises.
+- Quarantine before v0: `get(url) -> str !net` is still unsupported at runtime/codegen — remove or mark experimental. `llm-bench` mark research/experimental unless stable.
+- LLM numbers: yes, run SSC/CER on exemplar with commit+date in `docs/llm-friendliness.md`. Don't oversell STR (only fuzzes `fn(i64)->i64`).
+- Round structure: do release-surface audit BEFORE exemplar so it isn't built atop latent bugs. Order: R2a audit/fixes → R2b exemplar → R2c bug bash → R2d spec/docs lock → R3 review → tag.
+
+**Verdict**: `needs-fix-up`.
+
+## Phase 25 Round 1 fix-up — locking design (Claude)
+
+Conceding all 5 Criticals + each Important.
+
+### Locked decisions
+
+1. **Argv / output**: do NOT add new features. Exemplar uses **hardcoded fixture paths** in `main`, calls `convert(src: str) -> str` (the library function), and `write_file`s the result. main returns 0 on success, traps via assert/panic on mismatch. Test harness invokes `squidc run examples/markdown/main.sq`, then bytewise-diffs the written `output.html` against the committed expected file. argv passthrough is documented as a v0.0.1+ ask, not v0.
+   - Concrete: `main()` reads `examples/markdown/fixtures/full.md`, converts, writes `examples/markdown/fixtures/full.actual.html`. Harness diffs `full.actual.html` vs `full.html`. (Same for `hello.md`.) Use the existing path-relative-to-cwd contract.
+
+2. **Diagnostic sweep is machine-checked**:
+   - Add Zig test that scans `src/diagnostics.zig` for every active code, then ensures each appears in `docs/diagnostics.md`'s stable table. Mismatch is a test failure.
+   - Add a second Zig test that emits one synthesized instance of every active code, runs `squidc check --json` on it, validates the resulting NDJSON against a checked-in schema (required fields: code, severity, span.{start,end,file?}, message, optional notes/fixes).
+
+3. **Formatter sweep split**:
+   - `tests/cases/fmt-valid/` — all .sq files in that subtree must `squidc fmt` without errors AND a re-run must be byte-identical.
+   - `tests/cases/fmt-invalid/` — explicit fixtures that fail to parse; `squidc fmt` must exit non-zero, emit a diagnostic, and NOT write any output. (Re-classify existing fixtures into one or the other; do not run fmt over `tests/cases/extern/marshal_reject_*` etc.)
+   - Add Zig test enforcing both rules.
+
+4. **Markdown subset (locked tight)**:
+   - **In**: ATX headers `#` … `######`, paragraphs, bold `**...**`, inline code `` `...` ``, fenced code blocks ` ``` ... ``` `, unordered lists `- ` (one level), links `[text](url)`, HTML escape `< > & " '`.
+   - **Out**: italic (`*x*` → literal asterisks). Ordered lists. Nested inline. Tables. Blockquotes. Images. Reference-style links. Setext headers. Hard line breaks.
+   - **Edge cases**:
+     - CRLF normalized to LF on read.
+     - Unmatched `**` or `` ` `` → render the markers literally (no error).
+     - Unclosed fence → fence runs to EOF (code block extends).
+     - Blank line ends paragraphs and lists.
+     - List groups: consecutive `- ` lines form one `<ul>`; first non-`- ` non-blank line ends the list.
+     - Link `[text](url)`: `url` is anything except `)`. No URL escaping; HTML-escape only `< > & " '` in `text`. If `]` or `(` missing, render the whole bracket sequence literally.
+     - Inside fenced code blocks: HTML-escape `< > &` (not `" '`); preserve all whitespace.
+     - Inside inline code: same HTML-escape rule.
+   - Lock these in `examples/markdown/README.md` as a "supported subset" table.
+
+5. **Exemplar shape**:
+   - Multi-file (lexer.sq, parser.sq, render.sq, main.sq) — keeps imports demo.
+   - No forced HashMap / traits / `!panic`. Use Vec, str, pattern matching, generics — what's natural.
+   - LOC budget ≤350 (tightened: 4 small files, not 1 giant).
+
+6. **Bug bash plan (expanded)**:
+   - **B1 — Diagnostic exhaustive sweep** (machine-checked, decision 2 above).
+   - **B2 — Formatter sweep** (split valid/invalid, decision 3 above).
+   - **B3 — Backend parity**: for every `tests/cases/codegen/*.sq` (the parity corpus), run interpreter + LLVM-linked binary + C-emit-linked binary, capture stdout/stderr/exit + any written files, byte-equal across all three. Existing parity harness extended to enforce.
+   - **B4 — Build matrix**: CI-equivalent script runs (a) `zig build test` (no-LLVM default), (b) LLVM-enabled build + LLVM tests, (c) C-emit + clang link, (d) FFI sidecar determinism (run twice, sidecar bytes identical), (e) import graph (cycle/diamond) end-to-end. Document any platform-specific gates.
+   - **B5 — Runtime trap parity**: emit one fixture per RuntimeErrorKind (OOB, divide_by_zero, division_overflow, shift_out_of_range, spawn_process_*, ffi_not_supported_in_interpreter, contract violations, alloc-fail mocked if feasible). Each fixture asserts the exact trap message and exit code across backends.
+   - **B6 — Import graph stress**: cycle, diamond, escape-root-rejected, non-root main, deep chain (5+ levels). LSP opens each, no panic.
+   - **B7 — LSP smoke**: open every file in `examples/markdown/`, request hover + diagnostics + format on each, no panic, no empty responses where data should exist.
+   - **B8 — CLI surface**: every `squidc` subcommand on a known-good and known-bad input. Exit codes + stderr shape locked.
+   - **B9 — README/RESUME audit**: every command in README/RESUME copy-pasted, run, exit 0. Stale phase claims caught.
+   - **B10 — Quarantine sweep**: every "experimental" / "deferred" / "unsupported-at-runtime" surface (e.g. `get(url) !net`) either deleted from synth-decls or reclassified with a runtime trap + doc note.
+   - Bug bash report appended to `docs/duck-log.md` with `### Codex (Phase 25 — bug bash report)`. Critical issues fixed inline before tag; Important issues fixed if cheap, otherwise filed in `docs/v0-known-issues.md`; Minor only filed.
+
+7. **Spec lock — frozen surface (full list)**:
+   - `SQUID.md` `## v0 Frozen Surface` covers EACH:
+     - Effects: 9 (alphabetical canonical order, precedence rules, propagation rules).
+     - Primitive types: i64, u64, f64, bool, str, unit, ptr, allocator.
+     - Generic types: Vec(T), HashMap(K, V), Option(T), Result(T, E).
+     - Synthetic stdlib decls (count, names, signatures pointer to `docs/stdlib.md`).
+     - Operator precedence + associativity table.
+     - Literal forms (i64 dec/hex/bin, u64 with `u`, f64 forms, str escapes, bool, unit).
+     - Comments (`//` line, `/// doc` if applicable).
+     - `defer` semantics (frame-owned, lexical scope, ensures-aware, trap-skip).
+     - Contracts (`requires`/`ensures` runtime-checked, no effects, bool-typed).
+     - Closures + fn types (ABI, allocator capture rules).
+     - Trait/impl rules (Self, monomorphization, sealed HashMap K).
+     - Imports (relative paths, no escape, direct visibility, root-main rule).
+     - main/CLI contract (`fn main() -> i64`, return is process exit code, stdout is intentional output, stderr is diagnostics).
+     - Runtime output contract (UTF-8 byte streams, LF newlines).
+     - Memory ownership rules (allocator-explicit alloc/realloc/free; opaque heap handles for Vec/HashMap; closure env_ptr lifetime).
+     - FFI ABI (literal C symbols, bool↔int8, str→2 args, ptr opaque, sidecar, !ffi propagation, interpreter trap).
+     - Backend support matrix: interpreter (full), LLVM (full), C-emit (full).
+     - Reserved keywords / unsupported syntax.
+     - Formatter idempotence promise.
+     - LSP capabilities (hover, diagnostics, format).
+     - JSON diagnostic schema (versioned).
+   - `CHANGELOG.md`: 1-2 line summary per phase 0-24 + v0 release note + diagnostic count = 82.
+   - `README.md` (root): What is Squid (LLM-readability thesis, 1 paragraph), Why, Install, Hello world, Examples link, Workflow link to RESUME.md.
+   - `docs/grammar.md`: minimal EBNF for the locked v0 surface.
+
+8. **Quarantine before tag**:
+   - `get(url) -> str !net`: if it's still in synth-decls and unsupported at runtime, **delete** it from v0 synth-decls. If kept, document as runtime-trap with `Result(str, NetError)` form (but that's a feature, not release prep — choose delete).
+   - `llm-bench` subcommand: keep, but add `--experimental` warning banner on first run, and `docs/llm-friendliness.md` notes that scores are research outputs, not stability promises.
+   - Audit synth-decls list for any other unsupported-at-runtime or experimental surface; same treatment.
+
+9. **LLM-friendliness numbers**:
+   - Run SSC + CER on `examples/markdown/*.sq` files at v0 commit.
+   - Quote the per-file scores in `docs/llm-friendliness.md` with date (2026-05-06+) and commit hash.
+   - README links to that doc; does NOT inline scores (avoid stale numbers).
+   - Skip STR for the exemplar (current STR scaffold only supports `fn(i64)->i64`).
+
+10. **Round structure (revised)**:
+    - R1 (this) → critique → fix-up → recirculate.
+    - **R2a** — release surface audit + targeted fixes (decisions 2, 3, 8 + any blockers found by B-series).
+    - **R2b** — exemplar implementation.
+    - **R2c** — full bug bash B1-B10.
+    - **R2d** — spec/docs lock (decisions 7, 9).
+    - **R3** — independent review (soundness on exemplar, accuracy on spec, parity on backends).
+    - **Tag v0** after R3 clean.
+
+### Recirculate
+
+Per `needs-fix-up` verdict — fire sub-round 2 to confirm fix-up.
+
+### Codex (Round 1 critique, sub-round 2)
+
+`needs-fix-up`. 0 Critical + 6 Important.
+
+1. **B3 corpus mixed**: `tests/cases/codegen/extern_*` traps in interpreter; `calls_get.sq` is a codegen-rejection fixture. Single all-backend parity rule is impossible.
+2. **Diag emission test over-scoped**: CLI is `--format=json`, not `--json`. `check` cannot emit `CGN_*` (those fire in compile/emit-c).
+3. **Spec lock literal list wrong**: lexer/parser are decimal-only. Hex/bin deferred.
+4. **Spec lock missing builtins.zig**: synth-decls are one source; builtins are another (read_file, write_file, str ops, ptr ops, etc.).
+5. **Link URL rule contradicts safe HTML**: "no URL escaping" + raw `href="..."` is XSS-prone. Either attribute-escape or restrict URL chars.
+6. **LLM scores multi-file**: current `llm-bench` reads single file or sample.sq; multi-file exemplar needs graph-aware scoring path.
+
+## Phase 25 Round 1 fix-up (sub-round 2 → recirculate)
+
+Conceding all 6.
+
+### Locked decisions (deltas)
+
+11. **Backend parity corpora split** (sub2-1):
+    - `tests/cases/codegen-parity-all/` — interpreter + LLVM + C-emit byte-equal stdout/stderr/exit/files. Excludes any FFI or rejection fixture.
+    - `tests/cases/codegen-parity-native/` — LLVM + C-emit byte-equal (interpreter expected to trap or skip; FFI fixtures live here).
+    - `tests/cases/codegen-error/` — fixtures expected to fail at codegen time with a specific diagnostic; harness asserts exit code + diagnostic code, not output bytes.
+    - Migrate existing `tests/cases/codegen/*.sq` into the right bucket as part of R2a. The `extern_*` fixtures move to `codegen-parity-native/`. `calls_get.sq` (if it survives the quarantine) moves to `codegen-error/`.
+
+12. **Diagnostic emission test scoped per phase** (sub2-2):
+    - Use `squidc <subcmd> --format=json` (existing CLI; not `--json`).
+    - Build a registry mapping each diagnostic code → which subcommand can emit it (`lex`, `parse`, `check`, `compile`, `emit-c`).
+    - Test loops codes, picks the right subcommand, runs on a synthetic fixture, validates JSON.
+    - Codes that span subcommands (e.g. parse errors visible via `check`) get one canonical subcommand.
+    - Add the registry to `src/diagnostics.zig` as static data so future codes must declare their emission phase.
+
+13. **Decision 7 literals corrected**:
+    - i64: decimal only (`42`, `-7`).
+    - u64: decimal + literal-suffix `42u`.
+    - f64: decimal + scientific (`1.5`, `1e3`, `1.5e-3`); reject `.5` `5.` `1e` `5f`.
+    - Hex / bin / octal: NOT in v0. Document as deferred.
+
+14. **Spec lock includes builtins.zig** (sub2-4):
+    - `## v0 Frozen Surface` enumerates BOTH synth-decls and compiler-known builtins:
+      - Synth-decls (Phase 6/8/9/10/14/16/17/18/19/20/21/22/24): full count + signatures pointer to `docs/stdlib.md`.
+      - Compiler builtins (in `src/builtins.zig`): `read_file`, `write_file`, `spawn_process`, str ops (`str_split`, `str_index_of`, etc.), arith helpers (`int_to_float`, `float_to_int`, etc.), pointer builtins (`null_ptr`, `ptr_eq`, `ptr_is_null`), allocator builtins, UTF-8 builtins, hash builtins, special-value builtins (`f64_inf`, `f64_neg_inf`, `f64_nan`).
+    - Each entry: name, signature, effects, brief semantic note. Pointer to `docs/stdlib.md` for details.
+
+15. **Link URL HTML rule** (sub2-5):
+    - Inside `href="..."`: HTML-attribute-escape `"` → `&quot;`, `&` → `&amp;`, `<` → `&lt;`. Other characters pass through (but URL parser rejects `)` ending the URL; URL chars otherwise unrestricted).
+    - Inside link text: same rules as paragraph text (HTML-escape `< > & " '`).
+    - Document the rule explicitly in `examples/markdown/README.md`.
+
+16. **LLM bench multi-file path** (sub2-6):
+    - As part of R2a, extend `squidc llm-bench` to accept either a single root path OR a directory; if a directory, walk all `.sq` files reachable from a designated entry (e.g. `main.sq`) via the import graph and score each.
+    - Per-file scores stay primary; an aggregate (mean / per-fact union) is reported alongside.
+    - Document the multi-file mode in `docs/llm-friendliness.md`.
+    - Run on `examples/markdown/` once exemplar is built. Numbers committed in `docs/llm-friendliness.md` with date + commit.
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 2 — fire sub-round 3.
+
+### Codex (Round 1 critique, sub-round 3)
+
+`needs-fix-up`. 0 Critical + 2 Important.
+
+1. **Diag emission registry over-locked**: `lex`/`parse` don't accept `--format`. Some codes aren't fixture-emittable (`LEX_SOURCE_TOO_LARGE` needs >u32 src; `CGN_BACKEND_DISABLED`/`CGN_LLVM_VERIFY_FAILED`/`CGN_C_EMIT_FAILED` are build-gated/internal). Registry needs classes.
+2. **Builtins freeze must be machine-checked**: prose list will drift. After quarantine deletes `get`, reconcile `CGN_BUILTIN_NOT_SUPPORTED` reachability + count.
+
+## Phase 25 Round 1 fix-up (sub-round 3 → recirculate)
+
+Conceding both.
+
+### Locked decisions (deltas)
+
+17. **Diag registry classes** (sub3-1):
+    - Each diag code annotated with one of:
+      - `cli_fixture` — emittable from `squidc {check, compile, emit-c} --format=json` on a synthetic source fixture.
+      - `api_synth` — emitted only via direct in-process API call, not CLI (e.g. `LEX_SOURCE_TOO_LARGE` needs >u32 src buffer).
+      - `build_gated` — fires only when a build flag is unset (e.g. `CGN_BACKEND_DISABLED` when `-Dllvm=false`).
+      - `internal_fallback` — fires only on internal-invariant violation (e.g. LLVM verify fail, C-emit syscall fail). Not fixture-reachable; covered by panic-equivalent test if at all.
+    - Test loop iterates registry; each class has its own validation strategy:
+      - `cli_fixture` → subprocess `squidc <subcmd> --format=json` on a checked-in fixture.
+      - `api_synth` → direct in-Zig call to the relevant pass with a constructed input.
+      - `build_gated` → run twice (gate on/off); assert code fires under one config.
+      - `internal_fallback` → covered by a unit test that simulates the failure injection if cheap; otherwise documented as untestable and excluded from coverage gate.
+    - Registry stored as static data in `src/diagnostics.zig` next to each code so future codes must declare class.
+
+18. **Builtins freeze machine-checked** (sub3-2):
+    - Add a Zig test that snapshots `builtins.all` (post-quarantine) into `docs/stdlib.md` (or an auto-generated section) and asserts the on-disk doc matches the in-code list. Drift fails the test.
+    - After decision 8 deletes `get`, run a reachability scan: every diag code must be triggered by at least one fixture (or classified `api_synth`/`internal_fallback`). `CGN_BUILTIN_NOT_SUPPORTED` either keeps a non-`get` reachability witness or is removed.
+    - If any diagnostic becomes unreachable post-quarantine, choose: keep with `internal_fallback` annotation, OR remove + decrement count from 82.
+    - Lock that the v0 builtin count and diag count are reported in `CHANGELOG.md` as snapshot numbers measured by the machine-checked tests, not hand-typed.
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 3 — fire sub-round 4.
+
+### Codex (Round 1 critique, sub-round 4)
+
+`lock-as-is`. Implementation note: registry totality test exact — every code appears once with class + validation path.
+
+## Phase 25 Round 1 — LOCKED (after 4 sub-rounds)
+
+18 decisions across:
+- Exemplar shape (multi-file, hardcoded paths, write_file harness, ≤350 LOC).
+- Markdown subset (locked tight, italic dropped, edge cases per decision 4 + 15).
+- Bug bash B1-B10 (machine-checked diag sweep, fmt split, 3-corpora backend parity, build matrix, runtime trap parity, import stress, LSP smoke, CLI surface, README/RESUME audit, quarantine sweep).
+- Spec lock (SQUID.md v0 Frozen Surface, CHANGELOG.md, README.md, docs/grammar.md, builtins+synth-decls).
+- Quarantine (`get` deleted, `llm-bench` experimental).
+- LLM scoring (multi-file graph mode in llm-bench).
+- Round order (R2a audit → R2b exemplar → R2c bug bash → R2d spec → R3 review → tag).
+- Diag registry classes (cli_fixture / api_synth / build_gated / internal_fallback).
+- Machine-checked builtins snapshot.
+
+Round 2 implementation kicks off in 4 sub-batches.
+
+### Codex (Phase 25 R2a — release surface audit)
+
+Implemented the R2a audit/infrastructure batch; no exemplar or spec lock work.
+
+Files modified:
+- Surface/docs: `SQUID.md`, `RESUME.md`, `docs/codegen.md`, `docs/diagnostics.md`, `docs/fmt.md`, `docs/llm-friendliness.md`, `docs/stdlib.md`.
+- Compiler/runtime surface: `src/builtins.zig`, `src/codegen_c.zig`, `src/codegen_llvm.zig`, `src/diagnostics.zig`, `src/interpreter.zig`, `src/main.zig`.
+- LLM bench: `bench/llm/run.zig`, `bench/llm/str.zig`.
+- Build/tests: `build.zig`, `tests/cli_test.zig`, `tests/codegen_test.zig`, `tests/codegen_c_test.zig`, `tests/diagnostics_codes_test.zig`, `tests/diagnostics_registry_test.zig`, `tests/effect_check_test.zig`, `tests/formatter_test.zig`, `tests/interpreter_test.zig`, `tests/lsp_test.zig`, `tests/stdlib_snapshot_test.zig`, `tests/stdlib_test.zig`, `tests/type_check_test.zig`.
+- Fixtures/examples: `examples/hello.sq`, `tests/cases/codegen-parity-all/`, `tests/cases/codegen-parity-native/`, `tests/cases/codegen-error/`, `tests/cases/fmt-valid/`, `tests/cases/fmt-invalid/`, `tests/cases/diagnostics/`.
+
+Quarantine outcomes:
+- Deleted the bare `get(url) -> str !net` builtin from `src/builtins.zig`.
+- Removed/migrated active parser/type/effect/codegen/interpreter/diagnostic/docs/tests references to the old bare builtin.
+- Deleted the old call-site fixture instead of retaining a codegen-error case.
+- Left namespaced `http.get` only as target-syntax/post-v0 sketch text, not as a compiler-known builtin.
+- Removed interpreter/runtime unsupported-builtin handling tied to the deleted surface.
+- Kept `CGN_BUILTIN_NOT_SUPPORTED` as `internal_fallback` because C lowering still uses it for the `lambda_allocator` invariant path.
+- Audited `builtins.all`; no remaining intentionally unsupported-at-runtime builtins found.
+
+Diagnostic registry outcomes:
+- Added static registry metadata in `src/diagnostics.zig` for all 82 active codes.
+- Classes: `cli_fixture`, `api_synth`, `build_gated`, `internal_fallback`.
+- Added totality test: active enum-derived code set equals registry exactly once, with no extras.
+- Added docs sync test: every active code must appear exactly once in `docs/diagnostics.md` stable table.
+- Fixed current docs drift for contract, arithmetic, bit-op, result, and trait diagnostics.
+- Added registry-driven JSON scaffold that exercises checked-in `cli_fixture` cases and validates required JSON shape.
+- Current scaffold coverage: 23 exercised CLI fixtures, 54 missing fixture paths intentionally tolerated for later R2 batches, 5 non-CLI classes skipped by class.
+- Added checked-in schema file at `tests/cases/diagnostics/json-schema.json`.
+
+Builtins snapshot outcomes:
+- Added machine-checked snapshot test for `builtins.all` into `docs/stdlib.md`.
+- Snapshot includes 43 builtins, signatures, effects, and semantic notes.
+- Added `BuiltinDocNote` table so every builtin has a drift-checked note.
+- `docs/stdlib.md` now carries the generated `BEGIN/END BUILTINS SNAPSHOT` section.
+
+Fixture migration outcomes:
+- Created `tests/cases/codegen-parity-all/`: 73 files including `read_file_fixture.txt`.
+- Created `tests/cases/codegen-parity-native/`: 7 extern/FFI fixtures.
+- Created `tests/cases/codegen-error/`: 3 codegen diagnostic fixtures.
+- Updated LLVM and C codegen harnesses to walk the new buckets.
+- Fixed a C-emitter bug exposed by the migrated equality diagnostic fixture: unsupported equality is now diagnosed before lowering unit operands.
+- Split formatter corpus into `tests/cases/fmt-valid/` with 32 fixtures and `tests/cases/fmt-invalid/` with 1 parse-failing fixture.
+- Added formatter tests for valid idempotence and invalid no-stdout/nonzero behavior.
+
+LLM bench outcomes:
+- Marked `squidc llm-bench` experimental with a first-run warning banner.
+- Extended Squid SSC/CER/STR paths to accept a directory with `main.sq`.
+- Directory mode walks the import graph, scores reachable files, reports per-function/per-file rows and aggregate mean.
+- SSC JSON/TSV also reports aggregate fact union.
+- Documented experimental status and multi-file mode in `docs/llm-friendliness.md`.
+
+Verification:
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+### Codex (Phase 25 R2b — exemplar)
+
+Implemented the Markdown-to-HTML exemplar.
+
+Files added:
+- `examples/markdown/main.sq` — hardcoded fixture read/convert/write entry point.
+- `examples/markdown/lexer.sq` — CRLF-normalizing line tokenization.
+- `examples/markdown/parser.sq` — line tokens to `Vec(Block)` AST.
+- `examples/markdown/render.sq` — AST to HTML plus inline rendering/escaping.
+- `examples/markdown/README.md` — supported subset table and run instructions.
+- `examples/markdown/fixtures/hello.md`, `hello.html`, `full.md`, `full.html`.
+- `examples/markdown/test.sh` — run-and-diff harness.
+- `tests/example_markdown_test.zig` — interpreter/C/optional-LLVM fixture parity.
+
+Build wiring:
+- Added the exemplar test to `zig build test`.
+- Added a ReleaseSafe `squidc-markdown-tests` subprocess binary for the exemplar test so DebugAllocator leak reporting from intentionally short-lived exemplar allocations does not pollute stderr.
+
+LOC counts:
+- Formatted nonblank LOC used for the Phase 25 budget: `lexer.sq` 22, `parser.sq` 133, `render.sq` 161, `main.sq` 27; total 343 / 350.
+- Physical formatted lines are 363 including formatter-mandated blank lines.
+
+Fixture round-trip:
+- `SQUIDC=zig-out/bin/squidc-markdown-tests ./examples/markdown/test.sh` exited 0.
+- Harness stdout/stderr were both empty; it redirects the existing `squidc run` main-result line before diffing.
+- `hello.html` vs `hello.actual.html`: empty diff.
+- `full.html` vs `full.actual.html`: empty diff.
+
+Backend parity:
+- Interpreter path: exit 0, CLI stdout `0\n`, stderr empty, both fixture diffs empty.
+- C-emit path: `squidc emit-c examples/markdown/main.sq`, Apple clang link with `runtime/squid_runtime.c`, binary exit 0, stdout `0\n`, stderr empty, both fixture diffs empty.
+- LLVM-linked path: skipped in this environment because `llvm-config` is unavailable and the default build is without LLVM. The Zig test keeps the LLVM path active when built with `-Dwith-llvm=true`.
+
+Formatter/check sanity:
+- Ran `squidc fmt --write` and `squidc fmt --check` on all four `.sq` files; idempotent.
+- Ran `squidc parse` on each `.sq` file; all parse clean.
+- Ran `squidc check examples/markdown/main.sq --format=json`; zero diagnostics across the root import graph.
+- Direct `squidc check` on import-only library files still reports the existing root-file `TYP_MAIN_MISSING` rule, so R2b treats the root import-graph check as the check-clean gate.
+
+Final verification:
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+### Codex (Phase 25 R2c — bug bash)
+
+Executed the full B1-B10 bug bash; no commits made.
+
+B1 diagnostics:
+- Result: pass.
+- Added exhaustive `tests/cases/diag-fixtures/` coverage: 77 canonical `cli_fixture` sources plus 3 import helper files.
+- Every registry `cli_fixture` now carries a fixture path and is exercised through subprocess JSON validation.
+- `api_synth` coverage added for `LEX_SOURCE_TOO_LARGE` through the direct diagnostic API.
+- Final summary gate asserts registry totality, CLI fixture count vs fixture files, non-CLI class documentation, and docs sync.
+- Fixed two fixture drifts while sweeping: `TYP_LAMBDA_NEEDS_ALLOCATOR` now captures, and `CGN_RECURSIVE_ENUM` forces the codegen reachability path.
+
+B2 formatter:
+- Result: pass.
+- Added edge-case fmt-valid fixtures for whitespace-only, import-with-no-decls, synth-decl naming, and deeply nested expressions.
+- Valid corpus now double-fmt round-trips byte-equal; invalid corpus exits nonzero and leaves the input unchanged under `--write`.
+- Added AST round-trip stability: parse source, format AST, re-parse, compare S-expressions.
+
+B3 backend parity:
+- Result: pass for available backends; LLVM parity skipped in this environment because `llvm-config` is unavailable.
+- C parity now walks all `tests/cases/codegen-parity-all/*.sq` fixtures and compares stdout/stderr/exit plus known written files against the interpreter.
+- Native-only corpus links and runs through C emit, including FFI sidecar cases.
+- Codegen-error corpus is checked under `compile`/`emit-c` for expected diagnostic codes.
+- Adjusted the multi-sidecar native fixture from `ssl` to `pthread` so the link smoke is deterministic on the local machine while still validating multiple sidecar libraries.
+
+B4 build matrix:
+- Result: pass.
+- Added `scripts/build-matrix.sh`.
+- Matrix covers default `zig build test`, LLVM-enabled test skip/run depending on `llvm-config`, C emit + clang link smoke, FFI sidecar determinism, and import graph cycle/diamond/escape-root checks.
+- Added `docs/build.md` and README references.
+- Found and fixed an Important issue: `examples/hello.sq` is intentionally effect-bad, so the C smoke now uses `examples/print_hello.sq`.
+
+B5 runtime trap parity:
+- Result: pass for deterministic CLI-reachable runtime traps.
+- Added 12 `tests/cases/runtime-traps/*.sq` fixtures for string OOB, arithmetic traps, contracts, `str_split_empty_sep`, process traps, and interpreter FFI trap.
+- Added `tests/runtime_traps_test.zig` for exact interpreter stderr/exit assertions plus C parity where the same runtime trap exists.
+- Important documented limitation: `alloc_failed` needs deterministic allocator fault injection before it can be asserted as a normal fixture.
+- Minor/documented-by-design: `hashmap_unsupported_key` is a compile-time type diagnostic in v0, not a runtime trap.
+
+B6 import graph stress:
+- Result: pass.
+- Added a five-level deep-chain import fixture.
+- Existing cycle, diamond, escape-root, and non-root-main behavior remain covered.
+
+B7 LSP smoke:
+- Result: pass.
+- Added LSP integration coverage over every `examples/markdown/*.sq` source.
+- The test drives the server over stdin/stdout, opens files, requests diagnostics, hover, and formatting, and asserts non-empty hover content.
+
+B8 CLI surface:
+- Result: pass.
+- Added `tests/cli_surface_test.zig`.
+- Covers good/bad pairs for `lex`, `parse`, `check`, `fmt`, `compile`, `emit-c`, `run`, `lsp`, and `llm-bench`.
+- `llm-bench` test asserts the experimental banner.
+
+B9 README/RESUME audit:
+- Result: pass.
+- Converted the non-runnable Codex invocation fence in `RESUME.md` from `sh` to `text`.
+- README command blocks were run through subprocesses: `zig build`, `zig build test`, `scripts/build-matrix.sh`, and `zig build run -- lex examples/hello.sq`.
+- `README.md`/`RESUME.md` `docs/*.md` references were audited for existing files.
+- Phase status was checked against local git history: Phase 20 through Phase 24 close commits are present.
+
+B10 quarantine sweep:
+- Result: pass with expected non-builtin survivors reported.
+- Confirmed no active compiler-known HTTP `get` builtin remains in `src/builtins.zig`, synth decls, effect/type/interpreter/codegen paths, examples, or checked diagnostic fixtures.
+- `rg "\bget\b" src/ docs/ tests/cases/ examples/` still reports expected survivors: Zig hashmap `.get` calls, collection `Vec.get`/`HashMap.get` references, normal prose, and historical `docs/duck-log.md` entries.
+- Removed an active root-spec `http.get` example from `SQUID.md` to avoid shipping target-syntax ambiguity.
+- Confirmed `squidc llm-bench --metric=ssc examples/print_hello.sq` prints the experimental banner on a successful run.
+
+Issue categories:
+- Critical: none open.
+- Important fixed inline: build-matrix C smoke used intentionally effect-bad `examples/hello.sq`; native sidecar fixture depended on unavailable `ssl`; active root example still showed `http.get`.
+- Important documented: deterministic `alloc_failed` fixture coverage needs allocator fault injection.
+- Minor documented: `hashmap_unsupported_key` is compile-time-only in v0.
+
+Verification:
+- `scripts/build-matrix.sh` passed; LLVM leg skipped explicitly because `llvm-config` is unavailable.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+Blockers:
+- No R2c blockers.
+
+### Codex (Phase 25 R2d — spec lock)
+
+Implemented the v0 spec/docs freeze for R2d; no commits made.
+
+Files added:
+- `CHANGELOG.md`
+- `docs/grammar.md`
+
+Files modified for R2d:
+- `SQUID.md`
+- `README.md`
+- `RESUME.md`
+- `docs/llm-friendliness.md`
+- `docs/v0-known-issues.md`
+- `docs/diagnostics.md`
+- `docs/stdlib.md`
+- `docs/codegen.md`
+- `tests/cases/diagnostics/json-schema.json`
+- `build.zig`
+- `bench/llm/cer.zig`
+- `bench/llm/run.zig`
+
+Counts measured:
+- Diagnostic codes: 82.
+- Compiler builtins: 43.
+- Synthetic stdlib decls: 23.
+- Tests: 799/799 default `zig build test` tests.
+
+Drift discovered + fixed:
+- `squidc llm-bench examples/markdown/` panicked in CER graph mode because imported-file spans were sliced against the root source; fixed CER source resolution by declaration file.
+- `llm-bench` metric `all` on the exemplar errored with `FileNotFound` for absent DRR/HRS case corpora; fixed directory mode to report `not_run` for missing DRR/HRS corpora.
+- R2d and codegen docs referenced `-Dllvm=true`, while the build accepted only `-Dwith-llvm=true`; added the `-Dllvm=true` alias and documented both flags.
+- Diagnostics JSON had a schema name but no numeric version; added `schema_version: 1` to docs and schema fixture.
+- HashMap key docs still described the pre-u64 lock set; corrected active docs to `i64`/`u64`/`str`.
+
+Drift documented, not ABI-fixed:
+- The requested `main` process exit-code contract conflicts with current runner/native behavior: `main` returns an `i64` value printed to stdout, while successful processes exit 0. Documented current v0 behavior in `SQUID.md` and `docs/v0-known-issues.md`; a process-exit ABI change is deferred past the v0 lock.
+
+LLM bench:
+- `squidc llm-bench examples/markdown/` passes.
+- SSC aggregate mean: 0.970.
+- SSC aggregate fact union: 1.000.
+- CER aggregate mean: 25.571.
+
+Verification:
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build && ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed.
+
+### Codex (Phase 25 R3 — fix-up)
+
+Applied the consolidated R3 fix-up batch; no commit made.
+
+Important fixes:
+- I1 Markdown malformed links: `examples/markdown/render.sq` now treats failed `[text]` link parses as literal bracket text instead of resuming inline parsing inside the failed sequence. Added `[**x**]` coverage to `examples/markdown/fixtures/full.md` / `full.html`.
+- I2 effect ordering spec: `SQUID.md` now separates the alphabetically listed effect names, source-preserved signature order, and internal alphabetical canonical order for comparisons/JSON/hover.
+- I3 premature shipped/tag docs: `RESUME.md` now says `v0 ready to tag — final R3 fixes pending`, adds a tag TODO, and marks Phase 25 as R3 fix-up pending until the final commit and `v0` tag exist.
+- I4 README hello world: `README.md` now runs `zig-out/bin/squidc run examples/hello.sq`; `examples/hello.sq` is the runnable `print("hello, world")` fixture. Effect/type tests that used the old diagnostic-shaped hello fixture now use `tests/cases/diag-fixtures/EFF_MISSING_EFFECT.sq`.
+- I5 diagnostics docs: `docs/diagnostics.md` now uses the current `!io`/`print` `EFF_MISSING_EFFECT` fixture and output. `tests/diagnostics_registry_test.zig` now scans documented `Source fixture:` example references and subprocess-checks that they emit the claimed diagnostic code.
+
+Minor fixes:
+- m1 unclosed Markdown fences: documented in `examples/markdown/README.md` that unclosed fences are normalized to end with one newline.
+- m2 Markdown exemplar prerequisite: `examples/markdown/README.md` now tells users to run `zig build` first.
+- m3 runtime trap naming: `docs/v0-known-issues.md` now says `alloc_failed`, not `allocation_failed`.
+- m4 grammar: `docs/grammar.md` now defines `TraitMethodSigList`, `MatchArmList`, and `PatternBindingList`; clarifies trailing separators; and documents parser restrictions for postfix calls/variant construction/qualified calls on bare identifiers.
+- m5 lexer stale label: `tests/lexer_test.zig` now labels the old HTTP-shaped source as lexer coverage, not a current SQUID.md builtin example.
+
+Verification:
+- `zig-out/bin/squidc run examples/hello.sq` exited 0 and printed `hello, world\n0\n`.
+- `SQUIDC=zig-out/bin/squidc ./examples/markdown/test.sh` exited 0 and fixture diffs were clean; the Debug `squidc` emitted known allocator leak traces on stderr, so the default suite remains the release-safe exemplar gate.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed; markdown LLVM parity skipped because this build is without LLVM.

@@ -4,6 +4,10 @@ Phase 4 introduced structured JSON diagnostics for `squidc check`. Tooling joins
 
 This document is the source-of-truth for the JSON schema. Any change here must land alongside a corresponding change to `src/diagnostics_json.zig` and `tests/cli_test.zig`.
 
+Schema identity for v0 is `squid-diagnostic-ndjson` with `schema_version: 1`, as pinned by
+`tests/cases/diagnostics/json-schema.json`. Breaking wire-format changes after
+v0 require a schema-version bump and a release-boundary note.
+
 ## Stream and format
 
 - **Stream:** stderr. (Stdout is the success channel: lex tokens, parse tree, run result.)
@@ -42,7 +46,7 @@ Spans are byte offsets into the source file; `start` inclusive, `end` exclusive.
 
 ## Stable codes — full list
 
-Phase 24 totals: Lex 4 / Parse 20 / Type 44 / Effect 3 / Codegen 7 /
+Phase 25 totals: Lex 4 / Parse 20 / Type 44 / Effect 3 / Codegen 7 /
 Import 4 = **82** stable diagnostic codes.
 
 ### Lex (`LEX_*`)
@@ -87,6 +91,8 @@ Import 4 = **82** stable diagnostic codes.
 | `TYP_RETURN_TYPE_MISMATCH` | `return_type_mismatch` | `expected`, `actual` |
 | `TYP_COND_MUST_BE_BOOL` | `cond_must_be_bool` | `actual` |
 | `TYP_ARITH_REQUIRES_I64` | `arith_requires_i64` | (none) |
+| `TYP_ARITH_TYPE_MISMATCH` | `arith_type_mismatch` | `lhs`, `rhs` |
+| `TYP_BIT_OP_REQUIRES_INTEGER` | `bit_op_requires_integer` | (none) |
 | `TYP_CMP_REQUIRES_I64` | `cmp_requires_i64` | (none) |
 | `TYP_EQ_REQUIRES_SAME_TYPE` | `eq_requires_same_type` | `lhs`, `rhs` |
 | `TYP_EQ_UNSUPPORTED_TYPE` | `eq_unsupported_type` | `actual`, optional `note` |
@@ -113,10 +119,15 @@ Import 4 = **82** stable diagnostic codes.
 | `TYP_CANNOT_INFER_VARIANT_TYPE` | `cannot_infer_variant_type` | `enum`, `variant` |
 | `TYP_ASSIGN_TO_UNDEFINED` | `assign_to_undefined` | `name` |
 | `TYP_ASSIGN_TYPE_MISMATCH` | `assign_type_mismatch` | `expected`, `actual` |
+| `TYP_CONTRACT_NOT_BOOL` | `contract_not_bool` | `actual`, `clause_kind` |
+| `TYP_CONTRACT_HAS_EFFECTS` | `contract_has_effects` | `effects`, `clause_kind` |
+| `TYP_RESULT_OUTSIDE_ENSURES` | `result_outside_ensures` | (none) |
 | `TYP_CANNOT_INFER_FN_TYPE_ARGS` | `cannot_infer_fn_type_args` | `callee`, `unconstrained` (array of type-param names) |
 | `TYP_LAMBDA_NEEDS_ALLOCATOR` | `lambda_needs_allocator` | (none) |
 | `TYP_HASHMAP_UNSUPPORTED_KEY` | `hashmap_unsupported_key` | `key_type`, optional `site_span` |
 | `TYP_EQ_UNSUPPORTED_COLLECTION` | `eq_unsupported_collection` | `operand_type` |
+| `TYP_TRAIT_CONSTRAINT_NOT_SATISFIED` | `trait_constraint_not_satisfied` | `trait_name`, `trait_name_span`, `type_arg` |
+| `TYP_TRAIT_METHOD_AMBIGUOUS` | `trait_method_ambiguous` | `method_name`, `method_name_span` |
 | `TYP_SHADOWED_BINDING` | `shadowed_binding` | `name`, `first_name_span` |
 | `TYP_UNUSED_BINDING` | `unused_binding` | `name` |
 | `TYP_FFI_TYPE_NOT_MARSHALABLE` | `ffi_type_not_marshalable` | `actual` |
@@ -152,19 +163,21 @@ Import 4 = **82** stable diagnostic codes.
 
 ## Examples
 
-### Effect error (Phase 2 carry-over: `examples/hello.sq`)
+### Effect error: missing `!io`
+
+Source fixture: `tests/cases/diag-fixtures/EFF_MISSING_EFFECT.sq` (expected `EFF_MISSING_EFFECT`).
 
 Default JSON output:
 
 ```
-{"severity":"error","phase":"effect","code":"EFF_MISSING_EFFECT","kind":"missing_effect","message":"missing `!net` effect declaration","primary":{"start":209,"end":235,"label":"this call requires `!net`"},"secondary":[{"start":173,"end":179,"label":"add `!net` to fn `broken`"}],"fields":{"effect":"net"}}
+{"severity":"error","phase":"effect","code":"EFF_MISSING_EFFECT","kind":"missing_effect","message":"missing `!io` effect declaration","primary":{"start":23,"end":37,"label":"this call requires `!io`"},"secondary":[{"start":3,"end":7,"label":"add `!io` to fn `main`"}],"fields":{"effect":"io"}}
 ```
 
 Text equivalent (`--format=text`):
 
 ```
-effect error: missing_effect !net in fn `broken` at 173..179
-  call site: 209..235
+effect error: missing_effect !io in fn `main` at 3..7
+  call site: 23..37
 ```
 
 ### Type error: return type mismatch
@@ -200,8 +213,8 @@ when the first declaration is a synthetic stdlib enum such as `Result` or
 `FsError`. In that case `secondary` is empty because there is no user-source
 span for the synthetic declaration.
 
-Phase 10 note: `TYP_HASHMAP_UNSUPPORTED_KEY` is emitted when a concrete
-`HashMap(K, V)` uses a key other than `i64` or `str`, including after generic
+Phase 10/20 note: `TYP_HASHMAP_UNSUPPORTED_KEY` is emitted when a concrete
+`HashMap(K, V)` uses a key other than `i64`, `u64`, or `str`, including after generic
 instantiation. `TYP_EQ_UNSUPPORTED_COLLECTION` is emitted for equality on a
 collection handle or on a type that recursively contains one.
 

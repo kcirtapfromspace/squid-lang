@@ -1335,7 +1335,7 @@ test "defer captures outer binding when shadowed by inner returning block" {
 }
 
 // ============================================================================
-// Phase 5: builtin parity (print, now, get/read_file → builtin_not_supported)
+// Phase 5+: builtin parity
 // ============================================================================
 
 test "builtin: now() returns a non-negative i64" {
@@ -1351,27 +1351,6 @@ test "builtin: now() returns a non-negative i64" {
         \\
     ;
     try expectOk(allocator, source, 1);
-}
-
-test "builtin: get(...) returns runtime builtin_not_supported with name='get'" {
-    const allocator = testing.allocator;
-    const source =
-        \\fn fetch(url: str) !net -> str { return get(url) }
-        \\fn main() !net -> i64 {
-        \\    let _ = fetch("https://example.com")
-        \\    return 0
-        \\}
-        \\
-    ;
-    const result = try runSource(allocator, source);
-    switch (result) {
-        .ok => return error.ExpectedRuntimeError,
-        .runtime_error => |e| {
-            try testing.expectEqual(squid.RuntimeErrorKind.builtin_not_supported, e.kind);
-            try testing.expect(e.builtin_name != null);
-            try testing.expectEqualStrings("get", e.builtin_name.?);
-        },
-    }
 }
 
 test "builtin: read_file(...) reads bytes and returns allocated str" {

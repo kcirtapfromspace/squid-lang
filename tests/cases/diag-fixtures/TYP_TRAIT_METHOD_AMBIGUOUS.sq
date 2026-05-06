@@ -1,0 +1,23 @@
+trait A {
+    fn go(self: Self) -> i64
+}
+
+trait B {
+    fn go(self: Self) -> i64
+}
+
+impl A for i64 {
+    fn go(self: Self) -> i64 {
+        return 1
+    }
+}
+
+impl B for i64 {
+    fn go(self: Self) -> i64 {
+        return 2
+    }
+}
+
+fn main() -> i64 {
+    return go(1)
+}

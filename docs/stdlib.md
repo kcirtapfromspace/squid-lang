@@ -1,6 +1,6 @@
 # Squid Stdlib
 
-This document is the Phase 18 source of truth for compiler-known stdlib
+This document is the v0 source of truth for compiler-known stdlib
 builtins. The stdlib is not source-imported in v0; these names are registered in
 `src/builtins.zig`.
 
@@ -10,50 +10,55 @@ merge, the root synthetic declarations are visible from every file.
 
 ## Builtins
 
-| Builtin | Effects | Notes |
-|---|---|---|
-| `c_allocator() -> allocator` | none | returns the single v0 C/libc allocator handle |
-| `null_ptr() -> ptr` | none | returns the opaque null pointer |
-| `ptr_eq(a: ptr, b: ptr) -> bool` | none | compares opaque pointer identity |
-| `ptr_is_null(p: ptr) -> bool` | none | true when `p` is the null pointer |
-| `str_len(s: str) -> i64` | none | byte length |
-| `str_at(s: str, i: i64) -> i64` | none | byte at `i`; traps on out-of-bounds |
-| `int_to_str(a: allocator, n: i64) -> str` | `!alloc` | allocates decimal bytes |
-| `str_concat(a: allocator, x: str, y: str) -> str` | `!alloc` | allocates `x ++ y` |
-| `str_slice(a: allocator, s: str, start: i64, end: i64) -> str` | `!alloc` | allocates half-open byte slice `[start, end)`; traps on out-of-bounds |
-| `str_free(a: allocator, s: str) -> unit` | `!alloc` | frees allocator-owned strings |
-| `str_ends_with(s: str, suffix: str) -> bool` | none | byte suffix predicate; empty suffix is true |
-| `str_index_of(s: str, needle: str) -> Option(i64)` | none | first byte index or `Option.none`; empty needle returns `Option.some(0)` |
-| `str_split(a: allocator, s: str, sep: str) -> Vec(str)` | `!alloc` | eager byte split; elements borrow from `s`; traps when `sep` is empty |
-| `str_starts_with(s: str, prefix: str) -> bool` | none | byte prefix predicate; empty prefix is true |
-| `str_to_int(s: str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
-| `int_to_float(n: i64) -> f64` | none | casts `i64` to `f64`; large magnitudes round per IEEE 754 |
-| `float_to_int(f: f64) -> Result(i64, NumError)` | none | truncates toward zero; NaN/Inf/out-of-range return `NumError` |
-| `str_to_float(s: str) -> Result(f64, NumError)` | none | strict decimal/exponent parse |
-| `f64_inf() -> f64` | none | positive infinity |
-| `f64_neg_inf() -> f64` | none | negative infinity |
-| `f64_nan() -> f64` | none | quiet NaN |
-| `str_codepoint_at(s: str, byte_idx: i64) -> Option(i64)` | none | UTF-8 scalar value starting at `byte_idx`, or `Option.none` |
-| `str_codepoint_byte_count(s: str, byte_idx: i64) -> i64` | none | UTF-8 sequence width at `byte_idx`, or `0` |
-| `str_is_valid_utf8(s: str) -> bool` | none | strict whole-string RFC 3629 validation |
-| `str_codepoint_count(s: str) -> i64` | none | strict whole-string codepoint count; invalid strings return `0` |
-| `read_file(a: allocator, path: str) -> Result(str, FsError)` | `!fs !alloc` | reads entire file into allocator-owned bytes on `Result.ok`; filesystem errors return `Result.err(FsError.*)` |
-| `write_file(a: allocator, path: str, contents: str) -> Result(unit, FsError)` | `!fs !alloc` | truncates or creates `path`, writes `contents`, and returns filesystem errors as `Result.err(FsError.*)` |
-| `spawn_process(a: allocator, argv: Vec(str)) -> i64` | `!proc !alloc` | synchronously spawns `argv[0]` with inherited stdio and returns the shell-style exit code |
-| `print(s: str) -> unit` | `!io` | writes bytes and newline |
-| `now() -> i64` | `!time` | monotonic nanoseconds |
-| `get(url: str) -> str` | `!net` | still unsupported at runtime/codegen as of Phase 8 |
-| `vec_new<T>(a: allocator) -> Vec(T)` | `!alloc` | creates an empty vector handle |
-| `vec_push<T>(v: Vec(T), x: T) -> unit` | `!alloc` | appends to the shared handle state |
-| `vec_get<T>(v: Vec(T), i: i64) -> Option(T)` | none | returns `Option.none` when out of bounds |
-| `vec_len<T>(v: Vec(T)) -> i64` | none | current length |
-| `vec_free<T>(v: Vec(T)) -> unit` | `!alloc` | frees the vector handle |
-| `hashmap_new<K, V>(a: allocator) -> HashMap(K, V)` | `!alloc` | creates an empty hash map handle |
-| `hashmap_insert<K, V>(m: HashMap(K, V), k: K, v: V) -> unit` | `!alloc` | inserts or overwrites |
-| `hashmap_get<K, V>(m: HashMap(K, V), k: K) -> Option(V)` | none | returns `Option.none` when absent |
-| `hashmap_len<K, V>(m: HashMap(K, V)) -> i64` | none | current entry count |
-| `hashmap_free<K, V>(m: HashMap(K, V)) -> unit` | `!alloc` | frees the map handle |
-| `closure_free<F: fn_typed>(a: allocator, c: F) -> unit` | `!alloc` | frees a captured closure environment; zero-capture closures are a no-op |
+This table is machine-checked against `src/builtins.zig`.
+
+<!-- BEGIN BUILTINS SNAPSHOT -->
+| Name | Signature | Effects | Note |
+|---|---|---|---|
+| `c_allocator` | `c_allocator() -> allocator` | none | returns the single v0 C/libc allocator handle |
+| `null_ptr` | `null_ptr() -> ptr` | none | returns the opaque null pointer |
+| `ptr_eq` | `ptr_eq(ptr, ptr) -> bool` | none | compares opaque pointer identity |
+| `ptr_is_null` | `ptr_is_null(ptr) -> bool` | none | true when the pointer is null |
+| `int_to_str` | `int_to_str(allocator, i64) -> str` | !alloc | allocates decimal bytes for an i64 |
+| `print` | `print(str) -> unit` | !io | writes bytes and a trailing newline to stdout |
+| `read_file` | `read_file(allocator, str) -> Result(str, FsError)` | !alloc !fs | reads a file into allocator-owned bytes or returns FsError |
+| `now` | `now() -> i64` | !time | returns monotonic nanoseconds |
+| `str_at` | `str_at(str, i64) -> i64` | none | returns byte at index and traps on out-of-bounds |
+| `str_concat` | `str_concat(allocator, str, str) -> str` | !alloc | allocates concatenated bytes |
+| `str_free` | `str_free(allocator, str) -> unit` | !alloc | frees allocator-owned strings |
+| `str_len` | `str_len(str) -> i64` | none | returns byte length |
+| `str_slice` | `str_slice(allocator, str, i64, i64) -> str` | !alloc | allocates a half-open byte slice and traps on invalid bounds |
+| `vec_new` | `vec_new<T>(allocator) -> Vec(T)` | !alloc | creates an empty vector handle |
+| `vec_push` | `vec_push<T>(Vec(T), T) -> unit` | !alloc | appends to a vector handle |
+| `vec_get` | `vec_get<T>(Vec(T), i64) -> Option(T)` | none | returns Option.none when index is out of bounds |
+| `vec_len` | `vec_len<T>(Vec(T)) -> i64` | none | returns current vector length |
+| `vec_free` | `vec_free<T>(Vec(T)) -> unit` | !alloc | frees the vector handle |
+| `hashmap_new` | `hashmap_new<K, V>(allocator) -> HashMap(K, V)` | !alloc | creates an empty hash map handle |
+| `hashmap_insert` | `hashmap_insert<K, V>(HashMap(K, V), K, V) -> unit` | !alloc | inserts or overwrites a key/value pair |
+| `hashmap_get` | `hashmap_get<K, V>(HashMap(K, V), K) -> Option(V)` | none | returns Option.none when a key is absent |
+| `hashmap_len` | `hashmap_len<K, V>(HashMap(K, V)) -> i64` | none | returns current entry count |
+| `hashmap_free` | `hashmap_free<K, V>(HashMap(K, V)) -> unit` | !alloc | frees the map handle |
+| `str_ends_with` | `str_ends_with(str, str) -> bool` | none | byte suffix predicate |
+| `str_index_of` | `str_index_of(str, str) -> Option(i64)` | none | returns first byte index for a needle |
+| `str_split` | `str_split(allocator, str, str) -> Vec(str)` | !alloc | allocates a Vec of borrowed byte slices and traps on empty separator |
+| `str_starts_with` | `str_starts_with(str, str) -> bool` | none | byte prefix predicate |
+| `str_to_int` | `str_to_int(str) -> Result(i64, NumError)` | none | strict signed ASCII decimal parse |
+| `spawn_process` | `spawn_process(allocator, Vec(str)) -> i64` | !alloc !proc | spawns argv with inherited stdio and returns shell-style exit code |
+| `write_file` | `write_file(allocator, str, str) -> Result(unit, FsError)` | !alloc !fs | truncates or creates a file and returns FsError on failure |
+| `closure_free` | `closure_free<F: fn_typed>(allocator, F) -> unit` | !alloc | frees a captured closure environment |
+| `str_codepoint_at` | `str_codepoint_at(str, i64) -> Option(i64)` | none | decodes a UTF-8 scalar at a byte index |
+| `str_codepoint_byte_count` | `str_codepoint_byte_count(str, i64) -> i64` | none | returns UTF-8 sequence width or zero |
+| `str_is_valid_utf8` | `str_is_valid_utf8(str) -> bool` | none | validates the whole string as RFC 3629 UTF-8 |
+| `str_codepoint_count` | `str_codepoint_count(str) -> i64` | none | counts UTF-8 scalars or returns zero for invalid input |
+| `u64_to_i64` | `u64_to_i64(u64) -> i64` | none | bit-reinterprets u64 as i64 |
+| `i64_to_u64` | `i64_to_u64(i64) -> u64` | none | bit-reinterprets i64 as u64 |
+| `int_to_float` | `int_to_float(i64) -> f64` | none | casts i64 to f64 |
+| `float_to_int` | `float_to_int(f64) -> Result(i64, NumError)` | none | truncates f64 to i64 or returns NumError |
+| `str_to_float` | `str_to_float(str) -> Result(f64, NumError)` | none | strict decimal/exponent float parse |
+| `f64_inf` | `f64_inf() -> f64` | none | returns positive infinity |
+| `f64_neg_inf` | `f64_neg_inf() -> f64` | none | returns negative infinity |
+| `f64_nan` | `f64_nan() -> f64` | none | returns quiet NaN |
+<!-- END BUILTINS SNAPSHOT -->
 
 `allocator` and `ptr` are primitive types, spelled lowercase like `i64`, `bool`,
 `str`, and `unit`. `ptr` is opaque and direct `==`/`!=` is rejected; use

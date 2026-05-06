@@ -47,6 +47,26 @@ fn fixturePath(allocator: std.mem.Allocator, sub: []const u8) ![]const u8 {
     return std.fs.path.join(allocator, &.{ squidRoot(), sub });
 }
 
+fn forEachSqFile(
+    allocator: std.mem.Allocator,
+    rel_dir: []const u8,
+    op: *const fn (std.mem.Allocator, []const u8) anyerror!void,
+) !void {
+    const dir_path = try fixturePath(allocator, rel_dir);
+    defer allocator.free(dir_path);
+    var dir = try std.Io.Dir.cwd().openDir(testing.io, dir_path, .{ .iterate = true });
+    defer dir.close(testing.io);
+
+    var iter = dir.iterate();
+    while (try iter.next(testing.io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".sq")) continue;
+        const rel = try std.fs.path.join(allocator, &.{ rel_dir, entry.name });
+        defer allocator.free(rel);
+        try op(allocator, rel);
+    }
+}
+
 const Outcome = struct {
     stdout: []u8,
     stderr: []u8,
@@ -165,14 +185,51 @@ fn runInterpreter(allocator: std.mem.Allocator, fixture_subpath: []const u8) !Ou
     return runArgv(allocator, &.{ squidcBinary(), "run", fixture_abs });
 }
 
+const WrittenSnapshot = struct {
+    bytes: ?[]u8 = null,
+
+    fn deinit(self: *WrittenSnapshot, allocator: std.mem.Allocator) void {
+        if (self.bytes) |bytes| allocator.free(bytes);
+    }
+};
+
+fn clearKnownWrittenFiles() !void {
+    try std.Io.Dir.cwd().deleteTree(testing.io, ".zig-cache/squid-codegen-missing-parent-phase14");
+    std.Io.Dir.cwd().deleteFile(testing.io, ".zig-cache/squid-codegen-write-file.txt") catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+}
+
+fn readKnownWrittenSnapshot(allocator: std.mem.Allocator, fixture_subpath: []const u8) !WrittenSnapshot {
+    if (!std.mem.endsWith(u8, fixture_subpath, "write_file_success.sq")) return .{};
+    const bytes = std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        ".zig-cache/squid-codegen-write-file.txt",
+        allocator,
+        .limited(64 * 1024),
+    ) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    return .{ .bytes = bytes };
+}
+
 fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
+    try clearKnownWrittenFiles();
     var native = try emitCCompileRun(allocator, fixture_subpath, &tmp);
     defer native.deinit(allocator);
+    var native_written = try readKnownWrittenSnapshot(allocator, fixture_subpath);
+    defer native_written.deinit(allocator);
+
+    try clearKnownWrittenFiles();
     var interp = try runInterpreter(allocator, fixture_subpath);
     defer interp.deinit(allocator);
+    var interp_written = try readKnownWrittenSnapshot(allocator, fixture_subpath);
+    defer interp_written.deinit(allocator);
 
     testing.expectEqualStrings(interp.stdout, native.stdout) catch |err| {
         std.debug.print("stdout parity failed for {s}\n  interp: {s}\n  native: {s}\n", .{ fixture_subpath, interp.stdout, native.stdout });
@@ -183,6 +240,12 @@ fn assertParity(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void
         return err;
     };
     try testing.expectEqual(interp.exit, native.exit);
+    if (interp_written.bytes) |interp_bytes| {
+        const native_bytes = native_written.bytes orelse return error.MissingNativeWrittenFile;
+        try testing.expectEqualStrings(interp_bytes, native_bytes);
+    } else if (native_written.bytes != null) {
+        return error.UnexpectedNativeWrittenFile;
+    }
 }
 
 fn assertNativeStdout(allocator: std.mem.Allocator, fixture_subpath: []const u8, expected_stdout: []const u8) !void {
@@ -252,6 +315,70 @@ fn assertCOutputContains(allocator: std.mem.Allocator, fixture_subpath: []const 
     }
 }
 
+fn emitCOnly(allocator: std.mem.Allocator, fixture_subpath: []const u8, tmp_dir: *std.testing.TmpDir) !Outcome {
+    const fixture_abs = try fixturePath(allocator, fixture_subpath);
+    defer allocator.free(fixture_abs);
+
+    var c_path_buf: [1024]u8 = undefined;
+    try tmp_dir.dir.writeFile(testing.io, .{ .sub_path = "out.c", .data = "" });
+    const c_len = try tmp_dir.dir.realPathFile(testing.io, "out.c", &c_path_buf);
+    const c_path = c_path_buf[0..c_len];
+    return runArgv(allocator, &.{ squidcBinary(), "emit-c", "--format=json", fixture_abs, "-o", c_path });
+}
+
+fn expectedCodegenError(fixture_subpath: []const u8) ?[]const u8 {
+    if (std.mem.endsWith(u8, fixture_subpath, "recursive_enum_rejected.sq")) return "CGN_RECURSIVE_ENUM";
+    if (std.mem.endsWith(u8, fixture_subpath, "generic_infinite_instantiation.sq")) return "CGN_INFINITE_INSTANTIATION";
+    if (std.mem.endsWith(u8, fixture_subpath, "generic_eq_unsupported.sq")) return "CGN_EQ_UNSUPPORTED_AT_INSTANTIATION";
+    return null;
+}
+
+fn assertEmitCCodegenError(allocator: std.mem.Allocator, fixture_subpath: []const u8) !void {
+    const expected = expectedCodegenError(fixture_subpath) orelse return error.MissingExpectedCodegenError;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var outcome = try emitCOnly(allocator, fixture_subpath, &tmp);
+    defer outcome.deinit(allocator);
+    try testing.expectEqual(@as(u8, 1), outcome.exit);
+    try testing.expectEqualStrings("", outcome.stdout);
+    if (std.mem.indexOf(u8, outcome.stderr, expected) == null) {
+        std.debug.print("emit-c error fixture {s} missing {s}; stderr={s}\n", .{ fixture_subpath, expected, outcome.stderr });
+        return error.MissingCodegenDiagnostic;
+    }
+}
+
+fn assertCParityFile(allocator: std.mem.Allocator, fixture_subpath: []const u8) anyerror!void {
+    try assertParity(allocator, fixture_subpath);
+}
+
+fn assertNativeFileRuns(allocator: std.mem.Allocator, fixture_subpath: []const u8) anyerror!void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var native = try emitCCompileRun(allocator, fixture_subpath, &tmp);
+    defer native.deinit(allocator);
+    if (native.exit != 0) {
+        std.debug.print("native fixture {s} exited {d}; stdout={s} stderr={s}\n", .{ fixture_subpath, native.exit, native.stdout, native.stderr });
+        return error.NativeFixtureFailed;
+    }
+}
+
+fn assertEmitCErrorFile(allocator: std.mem.Allocator, fixture_subpath: []const u8) anyerror!void {
+    try assertEmitCCodegenError(allocator, fixture_subpath);
+}
+
+test "codegen-c: every codegen-parity-all fixture matches interpreter" {
+    try forEachSqFile(testing.allocator, "tests/cases/codegen-parity-all", &assertCParityFile);
+}
+
+test "codegen-c: every codegen-parity-native fixture links and runs" {
+    try forEachSqFile(testing.allocator, "tests/cases/codegen-parity-native", &assertNativeFileRuns);
+}
+
+test "codegen-c: every codegen-error fixture emits expected CGN diagnostic" {
+    try forEachSqFile(testing.allocator, "tests/cases/codegen-error", &assertEmitCErrorFile);
+}
+
 test "codegen-c: fib parity" {
     try assertParity(testing.allocator, "tests/cases/codegen_c/fib_emit_c.sq");
 }
@@ -273,63 +400,63 @@ test "codegen-c: phase 13 arithmetic divide_by_zero parity" {
 }
 
 test "codegen-c: u64 arithmetic and logical shift parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_ops.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_ops.sq");
 }
 
 test "codegen-c: u64 bit reinterpret conversions parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_conversions.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_conversions.sq");
 }
 
 test "codegen-c: HashMap(u64, str) parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_hashmap.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_hashmap.sq");
 }
 
 test "codegen-c: u64 multiply overflow parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/u64_mul_overflow.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/u64_mul_overflow.sq");
 }
 
 test "codegen-c: f64 operations and conversions parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/f64_ops.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/f64_ops.sq");
 }
 
 test "codegen-c: str_to_float parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/f64_str_to_float.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/f64_str_to_float.sq");
 }
 
 test "codegen-c: extern strlen lowers str split and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_strlen.sq", "4\n");
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_strlen.sq", "4\n");
 }
 
 test "codegen-c: extern cos links libm and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_cos.sq", "42\n");
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_cos.sq", "42\n");
 }
 
 test "codegen-c: extern sidecar dedupes and suppresses libc" {
-    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar.sq", "-lm\n");
+    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen-parity-native/extern_link_sidecar.sq", "-lm\n");
 }
 
 test "codegen-c: extern sidecar includes unused mixed libraries" {
-    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen/extern_link_sidecar_multi.sq", "-lm\n-lssl\n");
+    try assertCLinkSidecar(testing.allocator, "tests/cases/codegen-parity-native/extern_link_sidecar_multi.sq", "-lm\n-lpthread\n");
 }
 
 test "codegen-c: non-unit extern expression statement is emitted and runs" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", "1\n");
-    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_expr_stmt_i64.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_expr_stmt_i64.sq", "1\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_expr_stmt_i64.sq", &.{
         "(void)squid_test_tick();",
     });
 }
 
 test "codegen-c: extern bool boundary uses int8_t ABI" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", "42\n");
-    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_bool_boundary.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_bool_boundary.sq", "42\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_bool_boundary.sq", &.{
         "extern int8_t squid_test_is_set(int8_t);",
         "__squid_ffi_bool",
     });
 }
 
 test "codegen-c: extern ptr parameter uses void pointer ABI" {
-    try assertNativeStdout(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", "42\n");
-    try assertCOutputContains(testing.allocator, "tests/cases/codegen/extern_ptr_passthrough.sq", &.{
+    try assertNativeStdout(testing.allocator, "tests/cases/codegen-parity-native/extern_ptr_passthrough.sq", "42\n");
+    try assertCOutputContains(testing.allocator, "tests/cases/codegen-parity-native/extern_ptr_passthrough.sq", &.{
         "extern int64_t squid_test_use_ptr(void*);",
     });
 }
@@ -351,11 +478,11 @@ test "codegen-c: read_file missing parity" {
 }
 
 test "codegen-c: Phase 16 closures and stdlib helpers parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/lambda_phase16.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/lambda_phase16.sq");
 }
 
 test "codegen-c: Phase 17 vec_each effect-polymorphic callback parity" {
-    try assertParity(testing.allocator, "tests/cases/codegen/phase17_vec_each.sq");
+    try assertParity(testing.allocator, "tests/cases/codegen-parity-all/phase17_vec_each.sq");
 }
 
 test "codegen-c: trait generic dispatch parity" {

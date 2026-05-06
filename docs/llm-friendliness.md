@@ -4,9 +4,11 @@ Squid's LLM-facing thesis is that a model should not need distant source context
 
 ## Metrics
 
-Phase 23 keeps this as a pilot measurement suite, not statistical proof. The
-30-case DRR corpus is large enough to exercise the methodology and scorer
-infrastructure; a 100+ case expansion is required before making strong claims.
+Phase 25 marks `squidc llm-bench` as experimental. The command prints a warning
+banner on stderr because these scores are research outputs, not v0 stability
+guarantees or statistical proof. The 30-case DRR corpus is large enough to
+exercise the methodology and scorer infrastructure; a 100+ case expansion is
+required before making strong claims.
 
 Phase 23 defines six metrics. Five now have offline scaffolding or automated
 Squid scorers; RCI still requires a live model loop.
@@ -56,6 +58,18 @@ HRS cases live under `bench/llm/hrs/cases/<id>/`. Each case declares
 `allowed_deltas` in `case.json`; the scorer never infers allowed changes from
 the prompt text.
 
+## CLI Modes
+
+`squidc llm-bench` accepts either a single `.sq` source path or a directory for
+Squid SSC/CER/STR scoring. A directory is treated as an import graph rooted at
+`<dir>/main.sq`; every reachable `.sq` file is scored, per-file averages are
+reported, and aggregate rows include a mean. SSC also reports
+`aggregate:fact_union`, the union of the eight signature facts observed across
+the reachable functions.
+
+Directories without `main.sq` keep the legacy fallback of trying
+`<dir>/sample.sq` for single-file corpus compatibility.
+
 ## Phase 23 Results
 
 These are methodology baselines from scorer fixtures and a hand-curated pilot
@@ -77,6 +91,27 @@ synthetic patches does not imply 100% on real LLM responses.
 Cross-language DRR parity is documented in
 `bench/llm/cross_lang_scorecard.tsv`. Non-Squid DRR scores are not automated in
 Phase 23.
+
+## Phase 25 - Markdown Exemplar Scores
+
+Date: 2026-05-06. Commit: `6328ba3` plus uncommitted Phase 25 R2a-R2d release-prep worktree.
+
+Command:
+
+```sh
+squidc llm-bench examples/markdown/
+```
+
+Methodology: multi-file mode treats `examples/markdown/` as an import graph rooted at `main.sq`, walks every reachable `.sq` file, scores each reachable function, and reports per-file averages plus aggregate means. DRR/HRS are corpus-specific and report `not_run` for this exemplar directory.
+
+| File | SSC average | CER average |
+|---|---:|---:|
+| `examples/markdown/main.sq` | 0.875 | 25.000 |
+| `examples/markdown/render.sq` | 0.989 | 30.091 |
+| `examples/markdown/lexer.sq` | 1.000 | 22.000 |
+| `examples/markdown/parser.sq` | 0.964 | 19.143 |
+| Aggregate mean | 0.970 | 25.571 |
+| Aggregate SSC fact union | 1.000 | n/a |
 
 ## Lock Table
 

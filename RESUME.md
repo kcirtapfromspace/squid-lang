@@ -2,12 +2,20 @@
 
 Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversation. This file is the entry point — read it first, then act.
 
+## v0 ready to tag — final R3 fixes pending
+
+TODO: after final R3 fixes are committed and `git tag v0` exists locally, replace this banner with `v0 SHIPPED` and record the tag date.
+
 ## Read order for the next session
 
 1. `SQUID.md` — design thesis and locked choices
 2. `RESUME.md` — this file (phase status, workflow, next-up tasks)
 3. `docs/duck-log.md` — full conversation log (skim previous phase only; deeper history rarely matters)
 4. The relevant `src/*.zig` for whatever phase you're continuing
+
+## Next-up tasks
+
+v0.1 is the self-hosting bootstrap: start writing the Squid compiler in Squid, using the v0 frozen surface as the contract. Do not add new language surface unless the bootstrap proves it is necessary and it is tracked as a v0.1 design round.
 
 ## Phase status
 
@@ -41,6 +49,7 @@ Squid is built phase-by-phase. Each phase runs in a fresh Claude Code conversati
 | 22 | LLM-Friendliness Foundation: new `bench/llm/` benchmark harness with 4 metrics (SSC / CER / STR / DRR-cached) + 4-language reference programs (Squid + Rust + Zig + Python) + new `squidc llm-bench` subcommand + 2 enforcement locks (same-block shadowing rejected via `binding_mark` slice check, unused let bindings + unused imports rejected with `_`-prefix exemption) + per-edge unused-import tracking (2D `used_import_edges` bitmap) + new `docs/llm-friendliness.md` with formal 8-fact SSC rubric (F1..F8 boolean semantics) + 3 new diagnostic codes (`TYP_SHADOWED_BINDING`, `TYP_UNUSED_BINDING`, `IMP_UNUSED_IMPORT`) | done | Phase 22 commit |
 | 23 | DRR-driven validation: 30-case Squid DRR corpus + cross-lang fixture parity (Rust + Zig + Python in drr-rust/, drr-zig/, drr-python/) + 10-case HRS scaffolding with explicit per-case `allowed_deltas` + RunOutcome 3-field byte-equal subprocess capture + STR fuzz via `runFnI64WithIo` synthesized wrapper (fn(i64)->i64 only in v1) + manifest schema split (static `manifest.json` + per-run `runs/<run_id>.json`) + DRR runner enumeration with synthetic + run-replay baselines + SHA256 response validation on replay + cross-language scorecard (hand-curated) + foreign DRR/HRS emit "not_run" (no fabricated baselines) | done | Phase 23 commit |
 | 24 | FFI to C: `extern fn ... from "lib"` declarations + `ptr` primitive + `!ffi` effect + scalar/str C ABI marshaling + pointer builtins + extern sidecar linker args for LLVM/C emit + interpreter FFI trap + docs/fixtures | done | Phase 24 Round 2 implementation |
+| 25 | v0 release prep (exemplar + bug bash + spec lock + tag) | R3 fix-up pending | pending final commit + `v0` tag |
 
 ## Workflow
 
@@ -65,7 +74,7 @@ Default split going forward:
 
 Codex is at `/opt/homebrew/bin/codex` (`codex-cli`). Non-interactive form:
 
-```sh
+```text
 cat /tmp/codex-prompt.txt | codex exec \
   --cd /Users/thinkstudio/squid \
   --sandbox <read-only|workspace-write> \
@@ -589,7 +598,7 @@ Phase 13 user-visible surface:
 - 0 new diagnostic codes. Per-phase counts stay at 4 LEX + 19 PRS + 36 TYP + 3 EFF + 6 CGN + 3 IMP = **71** (unchanged from Phase 12).
 - `>>` token disambiguation: confirmed not ambiguous with fn type-param `>` close-bracket. Squid uses paren-style `(...)` for type instantiation in expressions; fn type params at `src/parser.zig:535-576` use single `>`. `>>` only ever appears in expression context.
 
-Round 3 fix-up (this phase): two inline fixes applied before commit — (1) added 3 new LLVM trap parity fixtures (`tests/cases/codegen/divide_by_zero_rem.sq` for `1 % 0`, `division_overflow_rem.sq` for `INT64_MIN % -1`, `shift_out_of_range_negative.sq` for `1 >> -1`), wired into `tests/codegen_test.zig:271-281`; (2) refreshed `docs/codegen.md` for Phase 13 — header bumped, `llvm.smul.with.overflow.i64` added to overflow-intrinsics list, new sections for div/rem trap-before-op + shift-range trap pattern + bit ops + `ashr` + `xor i64 -1` for `~`, runtime ABI table extended with the 3 new C helpers.
+Round 3 fix-up (this phase): two inline fixes applied before commit — (1) added 3 new LLVM trap parity fixtures (`tests/cases/codegen-parity-all/divide_by_zero_rem.sq` for `1 % 0`, `division_overflow_rem.sq` for `INT64_MIN % -1`, `shift_out_of_range_negative.sq` for `1 >> -1`), wired into `tests/codegen_test.zig:271-281`; (2) refreshed `docs/codegen.md` for Phase 13 — header bumped, `llvm.smul.with.overflow.i64` added to overflow-intrinsics list, new sections for div/rem trap-before-op + shift-range trap pattern + bit ops + `ashr` + `xor i64 -1` for `~`, runtime ABI table extended with the 3 new C helpers.
 
 Phase 13 deferrals → Phase 14+:
 - **Pattern alternation `|` in match arms.** Still deferred from Phase 12. Users write two arms with the same body for variants like `NumError.overflow` + `underflow` collapsed handling. Lands in Phase 16+.
@@ -647,7 +656,7 @@ Phase 12 user-visible surface:
 - 0 new diagnostic codes. Per-phase counts stay at 4 LEX + 19 PRS + 36 TYP + 3 EFF + 6 CGN + 3 IMP = **71** (unchanged from Phase 11).
 - New `RuntimeErrorKind.str_split_empty_sep` variant in `src/interpreter.zig:31`. No payload; uses default trap-text emit path at `src/main.zig:417` for byte-equal interpreter/codegen text rendering.
 
-Round 3 fix-up (this phase): three inline fixes applied before commit — (1) `docs/stdlib.md:143,162` lifetime-recipe examples replaced `Result.err(_) => return 1` with `Result.err(_) => ""` (parser-legal sentinel; verified via `squidc check` exit 0 for both fixed snippets); (2) `tests/interpreter_test.zig:1339-1346` and `tests/cases/codegen/str_split.sq:43-46` added `str_split(a, "ab", "abc")` test pin (sep > src case → 1 element equal to "ab"); (3) `tests/interpreter_test.zig:1417-1418` and `tests/cases/codegen/str_to_int.sq:60-61` added `str_to_int("+0")` and `str_to_int("-0")` test pins (both → `Result.ok(0)`). All Round 3 catches resolved with no source code changes; verification re-ran clean at the same 554/555 default and 612/614 LLVM counts (the new sub-cases got appended to existing test functions, so test-count stayed flat but coverage broadened).
+Round 3 fix-up (this phase): three inline fixes applied before commit — (1) `docs/stdlib.md:143,162` lifetime-recipe examples replaced `Result.err(_) => return 1` with `Result.err(_) => ""` (parser-legal sentinel; verified via `squidc check` exit 0 for both fixed snippets); (2) `tests/interpreter_test.zig:1339-1346` and `tests/cases/codegen-parity-all/str_split.sq:43-46` added `str_split(a, "ab", "abc")` test pin (sep > src case → 1 element equal to "ab"); (3) `tests/interpreter_test.zig:1417-1418` and `tests/cases/codegen-parity-all/str_to_int.sq:60-61` added `str_to_int("+0")` and `str_to_int("-0")` test pins (both → `Result.ok(0)`). All Round 3 catches resolved with no source code changes; verification re-ran clean at the same 554/555 default and 612/614 LLVM counts (the new sub-cases got appended to existing test functions, so test-count stayed flat but coverage broadened).
 
 Phase 12 deferrals → Phase 13+:
 - **`str_trim` / `str_repeat` / `str_replace` / `str_to_upper` / `str_to_lower` / `str_contains` / `str_count_substring`.** Locked NOT in v0; additive when concrete demand surfaces during self-host. `contains` is already spellable as `option_is_some(str_index_of(s, needle))` once Phase 12 lands.
@@ -861,7 +870,7 @@ Specific Phase 4.7 deferrals that a future phase should pick up:
 - **Variant ctor hover non-instantiated case** — when the ctor has no inferred type at the position (rare; happens if the surrounding context is itself errored), hover falls back to the variant signature. Could expose better info if `StaticCheckResult` retained partial inference results on errored expressions.
 
 Specific Phase 5 deferrals that Phase 6 should pick up:
-- **Real `get` / `read_file` implementations** — codegen errors with `CGN_BUILTIN_NOT_SUPPORTED` today; interpreter errors with `builtin_not_supported`. Phase 6 stdlib lands real impls (HTTP client + filesystem), at which point both errors are dead code paths but stay in place as compile-time guards.
+- **HTTP prototype / `read_file` implementations** — historical note: the old bare HTTP prototype was quarantined in Phase 25 R2a, while `read_file` later became the Result-returning filesystem builtin. `CGN_BUILTIN_NOT_SUPPORTED` remains only as an internal codegen fallback.
 - **Codegen parity for `while`/assignment, multi-payload enum layout, `str` payload byte-bag offsets, `now`-as-callable.** Round 1 IR-shape lock covers all of these; Round 4 corpus pins fib/option/print/contracts/overflow/shadow. Future fixtures with deterministic stdout would close the gap.
 - **Multi-clause contract span selection at codegen.** Codegen iterates clauses in source order and fires on the first violation, matching the interpreter; a fixture that pins second-clause-failure span at codegen would harden the parity.
 - **Args-snapshot `ensures result == n` after param mutation.** Squid has assignment; codegen reads ensures predicates from immutable `%args.<name>` allocas. Already correct (`src/codegen_llvm.zig:308-325, 388-399`); a parity fixture would lock it explicitly.
@@ -879,7 +888,7 @@ Specific Phase 6 deferrals that Phase 7+ should pick up (✓ = closed in Phase 7
 - **`Result(T, E)` and builtins-returning-enums.** `read_file` is fail-fast in v0 (locked as **temporary trap model**). The structural fix requires builtins to be able to return user/stdlib enum types; today `BuiltinTypeRef` is primitives-only (`src/builtins.zig:4-9`). Until then, `read_file` exits-on-error (matched byte-for-byte across interpreter/codegen via libc `strerror`).
 - **Function-level generics.** Required for `unwrap_or<T>`, `Vec(T)`, `Map(K,V)`. Phase 6 stdlib is monomorphic-only (every alloc-returning builtin is fixed at `str`).
 - **Collections.** `Vec(T)` / `Map(K,V)` blocked on fn-generics + an allocator-realloc ABI (Phase 6 ABI is alloc/free only).
-- **Real `get` / HTTP.** Still rejected with `CGN_BUILTIN_NOT_SUPPORTED` (codegen) and `builtin_not_supported` (interpreter). TLS dependency story is the gating cost.
+- **HTTP stdlib.** Bare HTTP is not in the v0 stdlib surface; the old prototype was removed in Phase 25 R2a. TLS dependency story remains the gating cost for any future namespaced HTTP module.
 - **Source-level `import`.** `file = module, explicit imports, no globs` (`SQUID.md:23`) is locked but unimplemented. Phase 6 stdlib lives as builtins (compiler-known names in `src/builtins.zig`), not as `.sq` files in a `std/` directory.
 - **POSIX-direct interpreter `read_file`.** Today the interpreter calls `std.Io.Dir.cwd().readFileAlloc` and maps Zig errors to errno via a hardcoded `fsErrorMessage` table (`src/interpreter.zig:701-732`); the C runtime calls `fopen`+`fread`+`strerror(errno)`. Errors not in the mapping table fall back to `@errorName(err)` with no errno → silent parity divergence. The Round 3 fix-up covered the common cases (ENOENT, EISDIR, EACCES, ENOTDIR, ENAMETOOLONG, ENOMEM, EIO, EMFILE, ENFILE, ELOOP, ENOSPC, EBUSY, EFBIG, ENODEV, EEXIST). Bypassing Zig's high-level fs API and calling POSIX `open`/`read` directly would let interpreter capture the real errno.
 - **MaxRSS: 9G in interpreter test summary.** New since Phase 6. Likely Debug GeneralPurposeAllocator overhead × `readFileAlloc(.limited(maxInt(usize)))` upper bound (`src/interpreter.zig:570`). Not a leak; tightening the limit to a fixture-sized constant should drop it. Cosmetic but worth investigating.
@@ -918,8 +927,8 @@ All ten acceptance criteria from the Phase 4 Round 1 lock are covered by `tests/
 All locked Phase 4.5 acceptance criteria covered:
 - Lexer side-channel `LexResult.comments` populated, parser tests unchanged (4 new lexer cases).
 - `squidc fmt` four modes (stdout/--check/--write/--stdin) with locked exit codes (8 new CLI cases).
-- 17 corpus fixtures under `tests/cases/fmt/` (12 comment-preservation positions + 1 unformatted_fib + 4 added Round 4: leading-before-stmt, leading-between-decls, comment_in_call_arg_list, comment_in_type_arg_list, comment_in_pattern_binding_list).
-- 17 per-construct unit tests + 17 byte-asserted comment-preservation tests + 4 acceptance-shape tests + 2 idempotency walking property tests over `examples/` and `tests/cases/fmt/`.
+- 17 corpus fixtures under `tests/cases/fmt-valid/` (12 comment-preservation positions + 1 unformatted_fib + 4 added Round 4: leading-before-stmt, leading-between-decls, comment_in_call_arg_list, comment_in_type_arg_list, comment_in_pattern_binding_list).
+- 17 per-construct unit tests + 17 byte-asserted comment-preservation tests + 4 acceptance-shape tests + 2 idempotency walking property tests over `examples/` and `tests/cases/fmt-valid/`.
 - `docs/fmt.md` source-of-truth reference for the formatter.
 - `examples/option.sq` reformatted to canonical vertical enum (still produces 49 at runtime).
 
@@ -942,11 +951,11 @@ Test count delta: 230 → 256 (+26 LSP cases).
 
 All locked Phase 5 acceptance criteria covered (per the Round 1 design lock + Codex's Round 1 fix-and-lock + Round 4 fix-up):
 - LLVM-C bindings via `@cImport` (LLVM 18+, opaque-pointer APIs only — `LLVMBuildLoad2`/`Call2`/`StructGEP2`/`GEP2`/`InBoundsGEP2`).
-- `src/codegen_llvm.zig` (1083 LOC) lowers fns, enums (byte-bag layout `{ i32 tag, [N x i64] payload }`), match (alloca + StructGEP2 + GEP2 + bitcast + Load2), contracts (entry-block `%args.<name>` snapshots + `requires`/`ensures` flip `use_arg_snapshots`), checked arithmetic (`llvm.sadd.with.overflow.i64` etc → `squid_integer_overflow`), strings (private constant globals + `squid_str_eq` runtime call), builtin lowering (`print` / `now` real; `get` / `read_file` → `CGN_BUILTIN_NOT_SUPPORTED`), recursion detection (in-flight stack + structural `(decl_index, type_args)` key).
+- `src/codegen_llvm.zig` (1083 LOC) lowers fns, enums (byte-bag layout `{ i32 tag, [N x i64] payload }`), match (alloca + StructGEP2 + GEP2 + bitcast + Load2), contracts (entry-block `%args.<name>` snapshots + `requires`/`ensures` flip `use_arg_snapshots`), checked arithmetic (`llvm.sadd.with.overflow.i64` etc → `squid_integer_overflow`), strings (private constant globals + `squid_str_eq` runtime call), builtin lowering (`print` / `now` real; the old HTTP prototype / `read_file` → `CGN_BUILTIN_NOT_SUPPORTED` at the time), recursion detection (in-flight stack + structural `(decl_index, type_args)` key).
 - `src/codegen.zig` comptime-gates between `codegen_llvm.zig` (real) and `codegen_stub.zig` (stub returning `error.LlvmBackendDisabled`) based on `build_options.with_llvm`.
 - `runtime/squid_runtime.c` (54 LOC): `squid_print`, `squid_print_i64`, `squid_now`, `squid_contract_violation`, `squid_integer_overflow`, `squid_str_eq`, real C `int main()` wrapper calling `extern int64_t sq_main(void)` — preserves exit-0-with-i64-stdout parity vs `squidc run`.
 - 4 new diagnostic codes: `CGN_BACKEND_DISABLED`, `CGN_BUILTIN_NOT_SUPPORTED`, `CGN_RECURSIVE_ENUM`, `CGN_LLVM_VERIFY_FAILED` — pinned by `tests/diagnostics_codes_test.zig` + count assertion.
-- Interpreter parity: `print` writes to stdout via threaded `Io`, `now` returns monotonic ns, `get`/`read_file` → `RuntimeErrorKind.builtin_not_supported`. New `runWithIo(io, gpa, module)` + `RuntimeError.builtin_name` field.
+- Interpreter parity at the time: `print` writes to stdout via threaded `Io`, `now` returns monotonic ns, and unsupported stdlib prototypes used a runtime unsupported-builtin fallback that was removed in Phase 25 R2a with the old HTTP prototype.
 - `squidc compile [--format=json|text] <file.sq> [-o <output.ll>]` registered. Frontend errors emit identical JSON to `squidc check`. Default output path = input path with `.sq` → `.ll`.
 - `build.zig` LLVM discovery via `llvm-config` (`--includedir`, `--libdir`, `--libnames core analysis bitwriter`, `--bindir`, `--ldflags`); honors `LLVM_CONFIG` env var. Module aliasing was infeasible under Zig 0.16 (Codex Round 2 deviation: same-module comptime branch in `src/codegen.zig` instead).
 - Separate `squidc-codegen-tests` artifact at `test_optimize` so `zig build -Dwith-llvm=true test` doesn't cliff on Debug interpreter.
@@ -960,7 +969,7 @@ Test count delta: 295 → 309 default / 318 LLVM (+14 / +25 — 2 of the LLVM ca
 All locked Phase 6 acceptance criteria covered (per the Round 1 design lock + Codex's Round 1 fix-and-lock + Round 3 cross-review fix-up):
 - New primitive type `allocator` (lowercase). `Type.allocator_` variant, `BuiltinTypeRef.allocator_` variant. Resolved as a primitive type-name alongside `i64`/`bool`/`str`/`unit`. LLVM lowering: opaque `ptr`, pass-by-value (single register copy).
 - 8 stdlib builtins in `src/builtins.zig`: `c_allocator() -> allocator` (zero-arg constructor; pure), `str_len(s)`, `str_at(s, i)` (byte at index), `int_to_str(a, n) !alloc`, `str_concat(a, x, y) !alloc`, `str_slice(a, s, start, end) !alloc` (half-open `[start, end)`), `str_free(a, s) !alloc`, `read_file(a, path) -> str !fs !alloc` (signature change vs Phase 5).
-- `get(url) !net` stays rejected: `CGN_BUILTIN_NOT_SUPPORTED` (codegen) and `builtin_not_supported` (interpreter). Locked v0 non-goal.
+- The old HTTP prototype was removed from `src/builtins.zig` during the Phase 25 v0 quarantine. `!net` remains a reserved effect with no v0 stdlib builtin.
 - C runtime `runtime/squid_runtime.c` (260 LOC): `SquidAllocator` struct (alloc/free fn pointers, no realloc), `squid_c_allocator()` returns address of static singleton wrapping libc malloc/free, 7 string/file helpers, fail-fast trap helpers (`squid_str_oob_at`, `squid_str_oob_slice`, `squid_alloc_failed`, `squid_fs_error`).
 - Locked stderr trap formats (byte-equal interpreter ↔ codegen): `runtime error: str_at oob: index <i> len <n>`, `runtime error: str_slice oob: start <s> end <e> len <n>`, `runtime error: alloc_failed`, `runtime error: fs_error: <path>: <strerror>`.
 - Interpreter `fsErrorMessage` (`src/interpreter.zig:701-732`) routes Zig fs errors through POSIX errno values + libc `strerror`, guaranteeing byte-equality with the C runtime's `strerror(errno)` for the mapped error set (ENOENT, EACCES, EISDIR, ENOTDIR, ENAMETOOLONG, ENOMEM, EIO, EMFILE, ENFILE, ELOOP, ENOSPC, EBUSY, EFBIG, ENODEV, EEXIST). Errors outside the mapping fall back to `@errorName(err)` (parity gap; logged as Phase 7 errata).
@@ -968,7 +977,7 @@ All locked Phase 6 acceptance criteria covered (per the Round 1 design lock + Co
 - No new diagnostic codes (counts stay 4/17/32/3/4 = 60). Allocator-arg requirements fall out of standard parameter checking; effect-check already enforces `!alloc` propagation.
 - Benchmark corpus: `bench/{fib,sum,matchopt,wordcount,scan}/` × 4 implementations (Squid + C + Rust + Zig) + `bench/run.zig` harness (compiles each, runs N=5, picks min wall-clock + peak RSS, asserts stdout byte-equality across all 4 impls, writes `bench/results.tsv`). Wired as `zig build bench` step gated on `-Dwith-llvm=true`; NOT run by `zig build test`. `bench/results.tsv` is schema-only until a manual run populates it.
 - New docs: `docs/stdlib.md` (signatures, ownership preconditions, runtime-error catalog, temporary-trap-model rationale, char-literal absence note); `docs/benchmarks.md` (methodology + results table + narrative); `docs/codegen.md` extended with "Phase 6 stdlib runtime ABI" section.
-- New corpus fixtures: `tests/cases/codegen/{stdlib_int_to_str,stdlib_str_concat,read_file_success,read_file_missing,read_file_isdir,str_at_oob,str_slice_oob,allocator_passthrough}.sq` + `read_file_fixture.txt`.
+- New corpus fixtures: `tests/cases/codegen-parity-all/{stdlib_int_to_str,stdlib_str_concat,read_file_success,read_file_missing,read_file_isdir,str_at_oob,str_slice_oob,allocator_passthrough}.sq` + `read_file_fixture.txt`.
 - New `tests/stdlib_test.zig` with 6 cases (builtin table shape, allocator type formatting, pure str ops, alloc roundtrip-and-free, read_file success, read_file ENOENT).
 
 Test count delta: 309 default → 335 default (+26: 0 lex + 0 parse + 9 interp + 0 cgn-codes + 2 effect + 4 type + 5 cli + 6 stdlib + 0 fmt + 0 lsp); 318 → 354 LLVM (+36: same +26 default plus +10 codegen cases — read_file success/missing/isdir, str_at_oob, str_slice_oob, allocator_passthrough, str_concat, int_to_str, scan benchmark, and the new isdir + OOBs + passthrough added in Round 3 fix-up).
@@ -985,7 +994,7 @@ All locked Phase 4.6 acceptance criteria covered:
 - Formatter: contract clauses on their own lines at fn-indent + 4; `{` pushed to fn-indent line when contracts present.
 - LSP: `fnSignature` includes contract clauses in plaintext hover. Hover on `result` returns fn return type. Hover on contract predicate expression returns its inferred type. New TYP codes flow through `src/diagnostics.zig` with no new LSP diagnostic code.
 - CLI: `squidc check` JSON for the 3 new codes (with `clause_kind`, `actual`/`effects` fields). `squidc run` text-renders `contract_violation` with `requires`/`ensures` distinction. `squidc parse` output includes `(contracts (requires <expr>) (ensures <expr>) ...)` after `(effects ...)`.
-- Corpus fixtures: `tests/cases/fmt/contracts_basic.sq`, `contracts_multi_clause.sq`, `contracts_with_leading_comment.sq`, `contracts_with_trailing_comment.sq` — all canonical, picked up by the formatter idempotency walk.
+- Corpus fixtures: `tests/cases/fmt-valid/contracts_basic.sq`, `contracts_multi_clause.sq`, `contracts_with_leading_comment.sq`, `contracts_with_trailing_comment.sq` — all canonical, picked up by the formatter idempotency walk.
 
 Test count delta: 256 → 295 (+39 across Phase 4.6: +1 lexer + +7 parser + +6 interpreter + +7 type-check + +5 cli + +6 lsp + +7 formatter).
 
@@ -1001,7 +1010,7 @@ All locked Phase 7 acceptance criteria covered (per the Round 1 design lock + Co
 - Formatter: `formatStmt` `.defer_` arm renders `<indent>defer <expr>` with trailing-comment support. `stmtSpan` + `stmtStart` arms added. New corpus fixtures: `defer_basic.sq`, `defer_in_nested_block.sq`, `defer_with_leading_comment.sq`, `defer_with_trailing_comment.sq`.
 - S-expression printer: `printStmt` `.defer_` arm emits `(defer <expr>)`. CLI test pins the canonical shape.
 - LSP: `findHoverTargetInBlock` and `findDeepestExprInBlock` recurse into `node.expr` for `.defer_`. Hovering inside a deferred expression returns the same target as anywhere else.
-- Trap-skips-defer rule: ALL traps (str OOB, alloc_failed, fs_error, contract_violation, integer_overflow, builtin_not_supported) skip pending defers. Verified via interpreter trapping-defer-as-signal tests AND a CLI test asserting `defer print("cleanup")` produces no "cleanup" on stdout when the body traps.
+- Trap-skips-defer rule: ALL runtime traps (str OOB, alloc_failed, fs_error, contract_violation, integer_overflow, and the historical unsupported-builtin trap before Phase 25 R2a) skip pending defers. Verified via interpreter trapping-defer-as-signal tests AND a CLI test asserting `defer print("cleanup")` produces no "cleanup" on stdout when the body traps.
 - Zig-like evaluation-time semantics: deferred expression is re-evaluated against current bindings at firing time (NOT a Go-style snapshot at defer-time). Pinned via interpreter + codegen parity fixtures (`defer_eval_time.sq`).
 - Lexical-scope-under-shadowing correctness (Round 3 critical fix): outer-scope `defer print(s)` resolves to the OUTER `s` even when an inner-scope `let s = ...` shadow is still alive at firing time (because early `return` propagated through without shrinking inner bindings). Pinned via interpreter test "defer captures outer binding when shadowed by inner returning block" + codegen parity fixture `defer_shadow.sq`.
 - No new C runtime helpers (`runtime/squid_runtime.c` LOC delta = 0). No new diagnostic codes (count stays 4/17/32/3/4 = 60). No effect-system changes.
@@ -1044,7 +1053,7 @@ After Phase 23 close:
 - `./zig-out/bin/squidc fmt examples/fib.sq` → exit 0, canonical fib on stdout (Phase 4.5).
 - `./zig-out/bin/squidc fmt --check examples/fib.sq` → exit 0 silent (already canonical).
 - `./zig-out/bin/squidc fmt --check examples/option.sq` → exit 0 silent (reformatted to vertical enum in Phase 4.5).
-- `./zig-out/bin/squidc fmt --check tests/cases/fmt/unformatted_fib.sq` → exit 1 silent (would change).
+- `./zig-out/bin/squidc fmt --check tests/cases/fmt-valid/unformatted_fib.sq` → exit 1 silent (would change).
 - `printf 'fn main()->i64{return 0}\n' | ./zig-out/bin/squidc fmt --stdin` → canonical form on stdout, exit 0.
 - `./zig-out/bin/squidc fmt --check --write file.sq` → exit 2 (mode conflict).
 - `./zig-out/bin/squidc run examples/hello.sq` → exit 1 with the Phase 3 text diagnostic (run does NOT accept `--format` in Phase 4).
@@ -1057,28 +1066,28 @@ After Phase 23 close:
 - `./zig-out/bin/squidc fmt` renders contract clauses canonically (each on its own indented line, `{` pushed to fn-indent line when contracts are present).
 - `./zig-out/bin/squidc compile examples/fib.sq -o /tmp/fib.ll` (LLVM build) produces a `.ll` that `LLVMVerifyModule` accepts; `clang /tmp/fib.ll runtime/squid_runtime.c -o /tmp/fib && /tmp/fib` prints `832040\n` and exits 0 (byte-equal to `squidc run examples/fib.sq`).
 - `./zig-out/bin/squidc compile examples/fib.sq -o /tmp/fib.ll` (default build) emits NDJSON `phase:"codegen"` + `code:"CGN_BACKEND_DISABLED"` + `primary:null` and exits 1.
-- `./zig-out/bin/squidc compile tests/cases/codegen/calls_get.sq` (LLVM build) emits `code:"CGN_BUILTIN_NOT_SUPPORTED"` + `name:"get"` and exits 1.
-- `./zig-out/bin/squidc compile tests/cases/codegen/recursive_enum_rejected.sq` (LLVM build) emits `code:"CGN_RECURSIVE_ENUM"` + `enum_name:"Tree"` and exits 1.
+- The old bare HTTP prototype fixture was deleted in Phase 25 R2a; there is no release-surface case for it.
+- `./zig-out/bin/squidc emit-c tests/cases/codegen-error/recursive_enum_rejected.sq` emits `code:"CGN_RECURSIVE_ENUM"` + `enum_name:"Tree"` and exits 1.
 - `./zig-out/bin/squidc run examples/print_hello.sq` prints `hello, world\n0\n` (interpreter `print` parity, Phase 5).
-- `./zig-out/bin/squidc run` on a fn calling `get` directly (with `!net` declared) emits `runtime error: builtin_not_supported 'get' at <span>` and exits 1.
+- Bare HTTP calls are no longer parseable as a builtin surface; `!net` remains reserved but has no v0 stdlib builtin.
 - A program calling `read_file(c_allocator(), "no.txt")` (with `!fs !alloc`) receives `Result.err(FsError.not_found)` and exits normally if the program handles that arm; filesystem errors no longer render `runtime error: fs_error` (Phase 8).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true bench` builds the bench harness; running it (manual) populates `bench/results.tsv` with min wall-clock + peak RSS for fib/sum/matchopt/wordcount/scan × {squid, c, rust, zig}.
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_basic.sq` prints `hi\n0\n` (Phase 7 defer keyword: deferred `print("hi")` fires before main's i64 result).
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_lifo.sq` prints `second\nfirst\n0\n` (LIFO firing within one scope).
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_early_return_cross_scope.sq` prints `inner\nouter\n7\n` (cross-scope LIFO on early return).
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_after_ensures.sq` prints `after-ensures\n0\n` (defer fires AFTER ensures completes).
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_eval_time.sq` prints `second\n0\n` (Zig-like evaluation-time semantics: re-reads `s` after assignment).
-- `./zig-out/bin/squidc run tests/cases/codegen/defer_shadow.sq` prints `outer\n0\n` (Round 3 critical fix: outer-scope defer captures outer binding even when shadowed by inner-scope `let`).
-- `./zig-out/bin/squidc compile tests/cases/codegen/defer_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 7 defer fixtures.
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_basic.sq` prints `hi\n0\n` (Phase 7 defer keyword: deferred `print("hi")` fires before main's i64 result).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_lifo.sq` prints `second\nfirst\n0\n` (LIFO firing within one scope).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_early_return_cross_scope.sq` prints `inner\nouter\n7\n` (cross-scope LIFO on early return).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_after_ensures.sq` prints `after-ensures\n0\n` (defer fires AFTER ensures completes).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_eval_time.sq` prints `second\n0\n` (Zig-like evaluation-time semantics: re-reads `s` after assignment).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/defer_shadow.sq` prints `outer\n0\n` (Round 3 critical fix: outer-scope defer captures outer binding even when shadowed by inner-scope `let`).
+- `./zig-out/bin/squidc compile tests/cases/codegen-parity-all/defer_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 7 defer fixtures.
 - `./zig-out/bin/squidc parse <fn-with-defer>` emits `(defer (call <name> <args>...))` in the canonical S-expression body.
 - `./zig-out/bin/squidc fmt` renders `defer <expr>` as `<indent>defer <expr>` on its own line; trailing comments preserved via the comment side-channel.
 
-- `./zig-out/bin/squidc run tests/cases/codegen/result_basic.sq` prints `33\n` (Phase 8: direct Result.ok construction).
-- `./zig-out/bin/squidc run tests/cases/codegen/result_err_match.sq` prints `5\n` (Phase 8: nested match Result.err → FsError variant).
-- `./zig-out/bin/squidc run tests/cases/codegen/match_arm_block_basic.sq` prints `9\n` (Phase 8: block-form match arm body with stmts + final expr).
-- `./zig-out/bin/squidc run tests/cases/codegen/match_arm_block_with_defer.sq` prints `read_file fixture\n18\n` (Phase 8: defer fires inside arm block, before str_len return).
-- `./zig-out/bin/squidc run tests/cases/codegen/read_file_missing.sq` exits 0 silently (Phase 8: NO trap; missing file returns Result.err(FsError.not_found); user-handled).
-- `./zig-out/bin/squidc compile tests/cases/codegen/match_arm_block_with_defer.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal `read_file fixture\n18\n` to `squidc run` (Phase 8 codegen parity).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/result_basic.sq` prints `33\n` (Phase 8: direct Result.ok construction).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/result_err_match.sq` prints `5\n` (Phase 8: nested match Result.err → FsError variant).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/match_arm_block_basic.sq` prints `9\n` (Phase 8: block-form match arm body with stmts + final expr).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/match_arm_block_with_defer.sq` prints `read_file fixture\n18\n` (Phase 8: defer fires inside arm block, before str_len return).
+- `./zig-out/bin/squidc run tests/cases/codegen-parity-all/read_file_missing.sq` exits 0 silently (Phase 8: NO trap; missing file returns Result.err(FsError.not_found); user-handled).
+- `./zig-out/bin/squidc compile tests/cases/codegen-parity-all/match_arm_block_with_defer.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal `read_file fixture\n18\n` to `squidc run` (Phase 8 codegen parity).
 - `./zig-out/bin/squidc check --format=text /tmp/redecl.sq` (with `enum Result(T) { ... }`) prints `type error: decl_redeclared: name `Result` is reserved by stdlib at <span>` and exits 1 (Phase 8 reserved-name diagnostic; no fake first-decl secondary).
 - `./zig-out/bin/squidc parse <user-only-program>.sq` does NOT emit `(enum Result ...)` or `(enum FsError ...)` prefixes (Phase 8: synthetic decls hidden from S-expression output via visible-decl filter).
 
@@ -1098,7 +1107,7 @@ After Phase 23 close:
 - `./zig-out/bin/squidc parse` on a fixture using all 5 new builtins emits `(call str_split ...)`, `(call str_index_of ...)`, `(call str_starts_with ...)`, `(call str_ends_with ...)`, `(call str_to_int ...)` in S-expression form (Phase 12).
 - `./zig-out/bin/squidc check` on a user fn `enum NumError { ... }` emits `TYP_DECL_REDECLARED` with `reserved_by_stdlib: true` (Phase 12: NumError joins the reserved-name list at synth-decl [9]).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/wordfreq/wordfreq.{sq,c,rs,zig}` all print byte-equal `10698` (Phase 12 bench oracle).
-- `./zig-out/bin/squidc compile tests/cases/codegen/str_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 5 Phase 12 codegen fixtures.
+- `./zig-out/bin/squidc compile tests/cases/codegen-parity-all/str_*.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stdout to `squidc run` for all 5 Phase 12 codegen fixtures.
 
 - `./zig-out/bin/squidc run` on `fn main() -> i64 { return 6 * 7 }` prints `42` (Phase 13: `*` operator).
 - `./zig-out/bin/squidc run` on a fixture using `1 / 0` produces `runtime error: divide_by_zero at <span>` on stderr and exits 1 (Phase 13).
@@ -1106,7 +1115,7 @@ After Phase 23 close:
 - `./zig-out/bin/squidc run` on a fixture using `1 << 64` produces `runtime error: shift_out_of_range at <span>` and exits 1 (Phase 13).
 - `./zig-out/bin/squidc run` on a fixture using `~0` returns `-1` (Phase 13: bitwise NOT lowers to `xor i64 -1`).
 - `LLVM_CONFIG=... zig build -Dwith-llvm=true && bench/fnv1a/fnv1a.{sq,c,rs,zig}` all print byte-equal `3340942853` (Phase 13 bench oracle).
-- `./zig-out/bin/squidc compile tests/cases/codegen/divide_by_zero_rem.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stderr to `squidc run` for all 6 Phase 13 trap parity fixtures.
+- `./zig-out/bin/squidc compile tests/cases/codegen-parity-all/divide_by_zero_rem.sq -o /tmp/x.ll && clang /tmp/x.ll runtime/squid_runtime.c -o /tmp/x && /tmp/x` produces byte-equal stderr to `squidc run` for all 6 Phase 13 trap parity fixtures.
 
 - `./zig-out/bin/squidc run` on a fixture using `write_file(c_allocator(), "/tmp/squid_phase14_test.txt", "hello")` followed by `read_file(...)` returns the written contents (Phase 14: write_file + read_file round-trip).
 - `./zig-out/bin/squidc run` on a fixture calling `spawn_process(c_allocator(), argv)` with argv = empty Vec produces `runtime error: spawn_process_empty_argv at <span>` and exits 1 (Phase 14).
@@ -1165,7 +1174,7 @@ If any of those aren't true, fix that before starting Phase 24 (FFI to C).
 
 ## Phase 2 errata (for posterity)
 
-- The Round 1 lock listed test #15 as `fn main !net -> i64 { return get(1, 2) }` expecting `arity_mismatch` at runtime. This was wrong: builtins have no Phase 2 runtime implementation, so the interpreter fires `undefined_function` first. Round 4 fixed the test to use a user-defined callee. Future "wrong-arity at runtime" assertions need a user-defined fn until Phase 6 stdlib lands.
+- The Round 1 lock listed test #15 as an old HTTP-prototype wrong-arity call expecting `arity_mismatch` at runtime. This was wrong: builtins had no Phase 2 runtime implementation, so the interpreter fired `undefined_function` first. Round 4 fixed the test to use a user-defined callee. Future wrong-arity assertions need a user-defined fn.
 - `Effect` enum order is alphabetical (`alloc, fs, io, net, panic, rand, time`) so `EnumSet` iteration is also alphabetical. Adding new effects in future phases must preserve alphabetical insertion.
 - `unknown_callee` is silently skipped by the effect checker — Phase 2 sanctioned unsoundness, closed by Phase 3's typechecker (`undefined_function` is now a compile-time error before effect-check runs).
 - Subprocess CLI tests for `cmdCheck`/`cmdRun` are deferred to Phase 4 (LLM ergonomics / JSON diagnostics) where the format will change anyway. The current text format is internally consistent and verified manually but not regression-tested at byte level.

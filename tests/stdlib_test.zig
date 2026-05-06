@@ -454,18 +454,18 @@ test "collections lookupIndex returns stable builtin positions" {
     try testing.expectEqual(@as(?u32, 1), squid.lookupIndex("null_ptr"));
     try testing.expectEqual(@as(?u32, 2), squid.lookupIndex("ptr_eq"));
     try testing.expectEqual(@as(?u32, 3), squid.lookupIndex("ptr_is_null"));
-    try testing.expectEqual(@as(?u32, 14), squid.lookupIndex("vec_new"));
-    try testing.expectEqual(@as(?u32, 23), squid.lookupIndex("hashmap_free"));
-    try testing.expectEqual(@as(?u32, 24), squid.lookupIndex("str_ends_with"));
-    try testing.expectEqual(@as(?u32, 25), squid.lookupIndex("str_index_of"));
-    try testing.expectEqual(@as(?u32, 26), squid.lookupIndex("str_split"));
-    try testing.expectEqual(@as(?u32, 27), squid.lookupIndex("str_starts_with"));
-    try testing.expectEqual(@as(?u32, 28), squid.lookupIndex("str_to_int"));
-    try testing.expectEqual(@as(?u32, 29), squid.lookupIndex("spawn_process"));
-    try testing.expectEqual(@as(?u32, 30), squid.lookupIndex("write_file"));
-    try testing.expectEqual(@as(?u32, 31), squid.lookupIndex("closure_free"));
-    try testing.expectEqual(@as(?u32, 36), squid.lookupIndex("u64_to_i64"));
-    try testing.expectEqual(@as(?u32, 37), squid.lookupIndex("i64_to_u64"));
+    try testing.expectEqual(@as(?u32, 13), squid.lookupIndex("vec_new"));
+    try testing.expectEqual(@as(?u32, 22), squid.lookupIndex("hashmap_free"));
+    try testing.expectEqual(@as(?u32, 23), squid.lookupIndex("str_ends_with"));
+    try testing.expectEqual(@as(?u32, 24), squid.lookupIndex("str_index_of"));
+    try testing.expectEqual(@as(?u32, 25), squid.lookupIndex("str_split"));
+    try testing.expectEqual(@as(?u32, 26), squid.lookupIndex("str_starts_with"));
+    try testing.expectEqual(@as(?u32, 27), squid.lookupIndex("str_to_int"));
+    try testing.expectEqual(@as(?u32, 28), squid.lookupIndex("spawn_process"));
+    try testing.expectEqual(@as(?u32, 29), squid.lookupIndex("write_file"));
+    try testing.expectEqual(@as(?u32, 30), squid.lookupIndex("closure_free"));
+    try testing.expectEqual(@as(?u32, 35), squid.lookupIndex("u64_to_i64"));
+    try testing.expectEqual(@as(?u32, 36), squid.lookupIndex("i64_to_u64"));
 }
 
 test "closure_free builtin signature and fn constraint are locked" {

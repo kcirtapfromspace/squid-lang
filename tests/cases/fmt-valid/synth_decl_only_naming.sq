@@ -1,0 +1,3 @@
+fn option_unwrap_or_local() -> i64 {
+    return 0
+}

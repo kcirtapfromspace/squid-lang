@@ -3,7 +3,9 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const with_llvm = b.option(bool, "with-llvm", "Build LLVM codegen backend") orelse false;
+    const with_llvm_flag = b.option(bool, "with-llvm", "Build LLVM codegen backend");
+    const llvm_flag = b.option(bool, "llvm", "Build LLVM codegen backend (alias for with-llvm)");
+    const with_llvm = llvm_flag orelse with_llvm_flag orelse false;
     const llvm_config_exe = b.option([]const u8, "llvm-config", "Path to llvm-config") orelse
         b.graph.environ_map.get("LLVM_CONFIG") orelse
         "llvm-config";
@@ -108,6 +110,23 @@ pub fn build(b: *std.Build) void {
     });
     const run_stdlib_tests = b.addRunArtifact(stdlib_tests);
 
+    const builtins_mod = b.createModule(.{
+        .root_source_file = b.path("src/builtins.zig"),
+        .target = target,
+        .optimize = test_optimize,
+    });
+    const stdlib_snapshot_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/stdlib_snapshot_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "builtins", .module = builtins_mod },
+            },
+        }),
+    });
+    const run_stdlib_snapshot_tests = b.addRunArtifact(stdlib_snapshot_tests);
+
     const effect_check_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/effect_check_test.zig"),
@@ -160,28 +179,16 @@ pub fn build(b: *std.Build) void {
     run_cli_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
     run_cli_tests.step.dependOn(b.getInstallStep());
 
-    // Constant-table contract test for diagnostic code strings. Imports the
-    // CLI-internal `diagnostics_json` module directly to pin every code value.
-    const diagnostics_json_mod = b.createModule(.{
-        .root_source_file = b.path("src/diagnostics_json.zig"),
+    const cli_surface_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/cli_surface_test.zig"),
         .target = target,
         .optimize = test_optimize,
-        .imports = &.{
-            .{ .name = "squid", .module = squid_mod },
-        },
     });
-    const diagnostics_codes_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/diagnostics_codes_test.zig"),
-            .target = target,
-            .optimize = test_optimize,
-            .imports = &.{
-                .{ .name = "squid", .module = squid_mod },
-                .{ .name = "diagnostics_json", .module = diagnostics_json_mod },
-            },
-        }),
-    });
-    const run_diagnostics_codes_tests = b.addRunArtifact(diagnostics_codes_tests);
+    cli_surface_test_mod.addOptions("build_options", build_options);
+    const cli_surface_tests = b.addTest(.{ .root_module = cli_surface_test_mod });
+    const run_cli_surface_tests = b.addRunArtifact(cli_surface_tests);
+    run_cli_surface_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_cli_surface_tests.step.dependOn(b.getInstallStep());
 
     const diagnostics_mod = b.createModule(.{
         .root_source_file = b.path("src/diagnostics.zig"),
@@ -191,12 +198,42 @@ pub fn build(b: *std.Build) void {
             .{ .name = "squid", .module = squid_mod },
         },
     });
+
+    // Constant-table contract test for diagnostic code strings.
+    const diagnostics_codes_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/diagnostics_codes_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+                .{ .name = "diagnostics", .module = diagnostics_mod },
+            },
+        }),
+    });
+    const run_diagnostics_codes_tests = b.addRunArtifact(diagnostics_codes_tests);
+
+    const diagnostics_registry_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/diagnostics_registry_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "squid", .module = squid_mod },
+                .{ .name = "diagnostics", .module = diagnostics_mod },
+            },
+        }),
+    });
+    const run_diagnostics_registry_tests = b.addRunArtifact(diagnostics_registry_tests);
+    run_diagnostics_registry_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_diagnostics_registry_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+    run_diagnostics_registry_tests.step.dependOn(b.getInstallStep());
+
     const source_map_mod = b.createModule(.{
         .root_source_file = b.path("src/source_map.zig"),
         .target = target,
         .optimize = test_optimize,
     });
-    _ = diagnostics_mod;
     _ = source_map_mod;
 
     const formatter_mod = b.createModule(.{
@@ -220,10 +257,12 @@ pub fn build(b: *std.Build) void {
     });
     const run_formatter_tests = b.addRunArtifact(formatter_tests);
     // The idempotency property test reads .sq files under examples/ and
-    // tests/cases/fmt/ at runtime. @embedFile can't reach outside the test
+    // tests/cases/fmt-valid/ at runtime. @embedFile can't reach outside the test
     // module's package, so SQUID_ROOT supplies an absolute path the test
     // joins against. Same pattern as SQUIDC_BIN above.
     run_formatter_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+    run_formatter_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_formatter_tests.step.dependOn(b.getInstallStep());
 
     const lsp_mod = b.createModule(.{
         .root_source_file = b.path("src/lsp.zig"),
@@ -246,7 +285,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_lsp_tests = b.addRunArtifact(lsp_tests);
     run_lsp_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_lsp_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
     run_lsp_tests.step.dependOn(b.getInstallStep());
+
+    const runtime_traps_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/runtime_traps_test.zig"),
+            .target = target,
+            .optimize = test_optimize,
+        }),
+    });
+    const run_runtime_traps_tests = b.addRunArtifact(runtime_traps_tests);
+    run_runtime_traps_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
+    run_runtime_traps_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+    if (clang_path) |path| run_runtime_traps_tests.setEnvironmentVariable("CLANG_PATH", path);
+    const runtime_traps_c_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.c"), .prefix, "runtime/squid_runtime.c");
+    const runtime_traps_h_install = b.addInstallFileWithDir(b.path("runtime/squid_runtime.h"), .prefix, "runtime/squid_runtime.h");
+    run_runtime_traps_tests.step.dependOn(&runtime_traps_c_install.step);
+    run_runtime_traps_tests.step.dependOn(&runtime_traps_h_install.step);
+    run_runtime_traps_tests.step.dependOn(b.getInstallStep());
 
     const llm_bench_test_mod = b.createModule(.{
         .root_source_file = b.path("bench/llm/run.zig"),
@@ -260,6 +317,37 @@ pub fn build(b: *std.Build) void {
     const run_llm_bench_tests = b.addRunArtifact(llm_bench_tests);
     run_llm_bench_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc"));
     run_llm_bench_tests.step.dependOn(b.getInstallStep());
+
+    const example_markdown_exe_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .imports = &.{
+            .{ .name = "squid", .module = squid_mod },
+            .{ .name = "llm_bench", .module = llm_bench_mod },
+        },
+    });
+    example_markdown_exe_mod.addOptions("build_options", build_options);
+    if (llvm_info) |info| applyLlvmConfig(example_markdown_exe_mod, info);
+    const example_markdown_exe = b.addExecutable(.{
+        .name = "squidc-markdown-tests",
+        .root_module = example_markdown_exe_mod,
+    });
+    const install_example_markdown_exe = b.addInstallArtifact(example_markdown_exe, .{});
+
+    const example_markdown_test_mod = b.createModule(.{
+        .root_source_file = b.path("tests/example_markdown_test.zig"),
+        .target = target,
+        .optimize = test_optimize,
+    });
+    example_markdown_test_mod.addOptions("build_options", build_options);
+    const example_markdown_tests = b.addTest(.{ .root_module = example_markdown_test_mod });
+    const run_example_markdown_tests = b.addRunArtifact(example_markdown_tests);
+    run_example_markdown_tests.setEnvironmentVariable("SQUIDC_BIN", b.getInstallPath(.bin, "squidc-markdown-tests"));
+    run_example_markdown_tests.setEnvironmentVariable("SQUID_ROOT", b.build_root.path orelse ".");
+    if (clang_path) |path| run_example_markdown_tests.setEnvironmentVariable("CLANG_PATH", path);
+    if (llvm_info) |info| run_example_markdown_tests.setEnvironmentVariable("LLVM_BINDIR", info.bindir);
+    run_example_markdown_tests.step.dependOn(&install_example_markdown_exe.step);
 
     const bench_step = b.step("bench", "Run Phase 6 native benchmark corpus");
     if (!with_llvm) {
@@ -375,14 +463,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_parser_tests.step);
     test_step.dependOn(&run_interpreter_tests.step);
     test_step.dependOn(&run_stdlib_tests.step);
+    test_step.dependOn(&run_stdlib_snapshot_tests.step);
     test_step.dependOn(&run_effect_check_tests.step);
     test_step.dependOn(&run_type_check_tests.step);
     test_step.dependOn(&run_import_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_cli_surface_tests.step);
     test_step.dependOn(&run_diagnostics_codes_tests.step);
+    test_step.dependOn(&run_diagnostics_registry_tests.step);
     test_step.dependOn(&run_formatter_tests.step);
     test_step.dependOn(&run_lsp_tests.step);
+    test_step.dependOn(&run_runtime_traps_tests.step);
     test_step.dependOn(&run_llm_bench_tests.step);
+    test_step.dependOn(&run_example_markdown_tests.step);
     test_step.dependOn(&run_codegen_c_tests.step);
     if (maybe_run_codegen_tests) |run_codegen_tests| {
         test_step.dependOn(&run_codegen_tests.step);

@@ -1,0 +1,7 @@
+{
+  "schema": "squid-diagnostic-ndjson",
+  "schema_version": 1,
+  "required": ["severity", "phase", "code", "kind", "message", "primary", "secondary", "fields"],
+  "span_required": ["start", "end"],
+  "optional": ["file", "notes", "fixes"]
+}
