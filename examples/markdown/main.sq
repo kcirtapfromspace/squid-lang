@@ -25,5 +25,9 @@ fn main() !fs !alloc -> i64 {
     if full != 0 {
         return full
     }
+    let edge = convert_file(a, "examples/markdown/fixtures/edge.md", "examples/markdown/fixtures/edge.actual.html")
+    if edge != 0 {
+        return edge
+    }
     return 0
 }

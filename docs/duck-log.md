@@ -17863,3 +17863,536 @@ Verification:
 - `SQUIDC=zig-out/bin/squidc ./examples/markdown/test.sh` exited 0 and fixture diffs were clean; the Debug `squidc` emitted known allocator leak traces on stderr, so the default suite remains the release-safe exemplar gate.
 - `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` passed.
 - `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` passed; markdown LLVM parity skipped because this build is without LLVM.
+
+# Phase 26 — cross-language exemplar comparison
+
+User direction 2026-05-06 (post v0 tag): build the Markdown→HTML exemplar in 6 other languages (x86_64 Assembly, C++, Zig, Rust, Python, TypeScript). Run a full product + code comparison + benchmark. The Squid exemplar is the reference; the same locked subset + same fixtures + byte-equal output rule applies to all ports.
+
+## Phase 26 Round 1 — design proposal (Claude)
+
+### Goals
+
+1. **6 ports** of `examples/markdown/` in: **aarch64 (Apple Silicon / macOS) assembly with libc** — use `_read`/`_write`/`_open`/`_close`/`_exit`/`_malloc`/`_free` via the AArch64 procedure call standard. NOT raw Mach syscalls (Apple doesn't ABI-stabilize syscall numbers; libc is the supported boundary). Build with `clang` to handle Mach-O assembly + libc linkage. C++17, Zig 0.16, Rust (stable, std OK), Python 3.11+, TypeScript (Node 22+, tsx for run).
+2. **Identical Markdown subset** — the locked rules from Phase 25 R1 decisions 4 + 15 (no italic; bold/inline-code/fenced-code/headers/paragraphs/lists/links/HTML-escape; CRLF normalize; unmatched markers literal; unclosed fence runs to EOF; malformed link bracket-sequence literal; href attribute-escape `" & <`).
+3. **Byte-equal output** for `hello.md` → `hello.html` and `full.md` → `full.html` across all 7 implementations.
+4. **Benchmark harness** measuring: cold-build time, warm-run time on a fixed input, peak RSS, binary/script size, LOC, file count.
+5. **Code comparison report** scoring each on: LOC density, "effects-visible" (Squid SSC-style 8-fact rubric adapted per language), error-handling-visibility, refactor-friendliness, deployment surface (single-binary vs interpreter dep).
+6. **Honest reporting**: report numbers regardless of whether Squid wins. The point is a defensible LLM-friendliness claim, not a sales pitch.
+
+### Out of scope
+
+- Optimizing each port for speed beyond "reasonable single-pass implementation."
+- Going beyond the locked Markdown subset.
+- WASM ports.
+- Running on Windows.
+
+### Layout
+
+```
+examples/markdown/                       (Squid — reference, already exists)
+examples/markdown-asm/                   (aarch64 macOS + libc)
+  src/main.S                             (single file)
+  Makefile                               (clang assemble + link)
+  README.md                              (libc rationale + AArch64 PCS notes)
+examples/markdown-cpp/
+  main.cpp lexer.cpp parser.cpp render.cpp Makefile README.md
+examples/markdown-zig/
+  src/main.zig src/lexer.zig src/parser.zig src/render.zig build.zig README.md
+examples/markdown-rust/
+  Cargo.toml src/main.rs src/lexer.rs src/parser.rs src/render.rs README.md
+examples/markdown-python/
+  main.py lexer.py parser.py render.py README.md
+examples/markdown-ts/
+  package.json tsconfig.json src/main.ts src/lexer.ts src/parser.ts src/render.ts README.md
+examples/markdown/fixtures/              (shared input + expected output — every port reads + diffs against these)
+bench/markdown-comparison/
+  run.sh                                 (build + run + measure each port; produce results.json)
+  results.json                           (machine-readable raw measurements)
+  results.md                             (human-readable comparison + analysis)
+  scoring/
+    ssc_python.py                        (SSC scorer adapted per language)
+    cer_python.py
+    rubric.json                          (8-fact rubric definitions)
+```
+
+### Methodology
+
+#### Build + run
+
+- Each port has a `make` or equivalent that: (a) builds, (b) runs against `examples/markdown/fixtures/full.md`, (c) writes `full.actual.html` next to its source. The benchmark harness then `diff -q full.actual.html ../markdown/fixtures/full.html` — must be empty.
+- Asm port: target macOS aarch64 (Apple Silicon, the dev machine). Use `clang -c` + `clang` to assemble + link a Mach-O binary against libc. Call `_read`/`_write`/`_open`/`_close`/`_exit`/`_malloc`/`_free` via AArch64 PCS (args in x0-x7, return in x0, syscall via `bl _name`). One file `src/main.S`, no other source. Document why we use libc (Apple's syscall numbers are not ABI-stable).
+
+#### Benchmarking
+
+- **Cold build time**: `time` of the build command from clean state.
+- **Warm run time**: 10 runs of the binary against `full.md`, take median (bash `time` to ms precision).
+- **Peak RSS**: `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux) max-resident-set-size.
+- **Binary/script size**: `wc -c` of the artifact (binary, .pyc, .js bundle, etc.).
+- **LOC**: `tokei` if available, else `cloc`, fallback `wc -l`. Count source-only, exclude generated files.
+- **File count**: `find ... -name "<source>" | wc -l`.
+
+#### Code-quality rubric (SSC-style adapted)
+
+For each port score 0/1 on each fact, then sum:
+- F1: Function signature lists all input types.
+- F2: Function signature lists return type.
+- F3: Function signature lists effects (or equivalent — Result types, exceptions declared, etc.).
+- F4: Errors are explicit in signatures (Result/Either/typed exceptions/return-code documented).
+- F5: Allocations are visible (allocator passing, `new`/`malloc` explicit, GC-ness called out).
+- F6: Mutability is visible (`mut`/`const`/`let`/`val` in signatures or syntax).
+- F7: I/O is visible at call site (effect markers, `IO` monad, `async`, syscall direct).
+- F8: Failure modes documented in code/comments.
+
+Score = sum / 8. Per-function average across the port.
+
+LLM-friendliness composite (CER-style): file size in tokens + signature-density. Adapted from Phase 22 Squid CER scorer.
+
+#### Report shape
+
+`bench/markdown-comparison/results.md`:
+
+1. Methodology summary.
+2. Headline table: LOC | files | build time | run time | RSS | bin size | SSC | CER, one row per port.
+3. Per-port subsection: idiomatic notes, what surprised us, what's hard to do, single representative function shown side-by-side.
+4. Side-by-side `convert(src) -> str` snippet across all 7.
+5. Side-by-side error handling for "input file missing" across all 7.
+6. Honest observations: where Squid is genuinely tighter, where it's actually clunkier, where the comparison is unfair.
+7. Tagging: `cross-language exemplar comparison v1, commit <hash>, date <date>`.
+
+### Round structure
+
+- **R1 (this)**: design + Codex critique. Lock methodology + subset + report shape.
+- **R2**: 6 parallel Codex implementations, one per language port. Each Codex gets: locked Markdown subset, fixture paths, byte-equal acceptance test, no scope creep. Workspace-write.
+- **R2.5**: aggregator Codex run that runs `bench/markdown-comparison/run.sh`, generates `results.json`, drafts `results.md`.
+- **R3**: independent review. Spot-check that each port actually produces byte-equal output. Spot-check the SSC rubric scoring for fairness. Spot-check the report for spin/exaggeration.
+- Commit Phase 26 after R3 clean.
+
+### Asks for Codex (R1 critique)
+
+1. Is the 6-language list right? Is asm worth including given the LOC blow-up, or does it muddy the comparison? Should we add Go / Java / OCaml / Haskell?
+2. Is the subset/fixture approach sound for cross-language comparison, or do we need to relax byte-equality for languages with different newline/encoding defaults?
+3. SSC adapted-per-language is subjective — is the 8-fact rubric defensible across all 6 languages, or do we need per-language adjustments?
+4. Benchmark methodology: is `time` + `/usr/bin/time -l` enough, or do we need hyperfine / criterion / similar? What about JIT warmup for Python/Node?
+5. Report shape: anything missing? Should we include token-count-for-LLM-context (treating the entire impl as a single LLM prompt)?
+6. Scope: 6 parallel Codex runs is a lot. Should we sequence sub-batches by language family (compiled-then-interpreted) for easier debugging, or fire all in parallel?
+7. Verdict: `lock-as-is` or `needs-fix-up`.
+
+### Codex (Round 1 critique)
+
+`needs-fix-up`. 1 Critical + 6 Important.
+
+**Critical**: Phase 26 contradicted itself on asm mid-flight (Claude's correction landed during the critique window — goal said macOS aarch64+libc, methodology section still said Linux x86_64). Lock single platform.
+
+**Important**:
+1. Asm doesn't belong in headline table — manual byte-pushing dominates the LOC and biases SSC. Demote to appendix. Add Go to headline. Final headline: Squid + C++ + Zig + Rust + **Go** + Python + TypeScript. Asm is appendix.
+2. Byte-equal rule needs explicit byte-rules locked: LF output only, no BOM, no Unicode normalization, exact CRLF rule (split on `\n`, strip ≤1 terminal `\r` per line). Python/Node default text I/O can silently diverge. Add `edge.md/edge.html` fixture covering CRLF, BOM, lone `\r`, malformed link, unclosed fence.
+3. 8-fact SSC is not one universal score. Bias: F3/F7 reward effect syntax, F5 favors allocator-explicit. Better axes (per-port, no aggregate): type-visibility-in-source, static-enforcement, failure-visibility, allocation/lifetime-visibility, I/O-visibility, mutability-visibility, documentation-burden. Python/TS: split "visible in source" vs "statically enforced". Asm: separate ABI/comment rubric or skip.
+4. `time` is too weak. Use `hyperfine` (warmups, 30+ runs, median+stddev). Three separate benchmarks: CLI startup E2E, in-process `convert(src)` loop, throughput on generated larger fixture. Warmup Python/Node. TS: don't measure `tsx` startup — compile to JS, run with `node`. Normalize RSS units across macOS/Linux. Record OS/CPU/toolchain/flags.
+5. Report adds: exact commands + toolchain versions, correctness corpus table (separate from benchmark table), LLM token count (per file + whole port), runtime dependency surface, unsafe/manual-memory surface, max function LOC. Drop "minutes to read cold". Define Squid benchmark mode — report **interpreter** AND **compiled native (LLVM and/or C-emit)** separately; comparing `squidc run` to native binaries is unfair to Squid.
+6. Round structure: split R2 into R2a (spec lock + edge fixtures + harness skeleton), R2b (compiled-typed: C++/Zig/Rust/Go in parallel), R2c (interpreted: Python/TS in parallel), R2d (asm appendix), R2.5 aggregate, R3 review.
+7. Bias call-out: report has explicit "where this comparison is unfair to / favors" section. Tilts-toward-Squid: subset designed from Squid exemplar, structure may force non-idiomatic ports, byte-oriented strings match Squid better. Tilts-against-Squid: current Squid impl is allocator-heavy + concat-heavy; debug builds emit leak traces; mature stdlibs in others ease string/IO.
+
+**Verdict**: `needs-fix-up`.
+
+## Phase 26 Round 1 fix-up — locking design (Claude)
+
+Conceding all 1+6.
+
+### Locked decisions (deltas)
+
+1. **Asm platform** (Critical 1): aarch64 macOS + libc (use `_read`/`_write`/`_open`/`_close`/`_exit`/`_malloc`/`_free` via AArch64 PCS). NOT raw Mach syscalls. Build with `clang -c` + `clang`. Asm is **appendix only**, not in headline table or aggregate metrics.
+
+2. **Language list** (Important 1): headline = Squid + C++17 + Zig 0.16 + Rust stable + Go 1.22+ + Python 3.11+ + TypeScript (Node 22+ via `tsx` for dev / `node` for measured runs after `tsc` compile). Asm = appendix.
+
+3. **Byte-equal contract** (Important 2): every port MUST:
+   - Output LF only (`\n`). No CRLF, no BOM. Files committed with LF.
+   - No Unicode normalization (NFC/NFD/etc).
+   - On input: split on `\n`, strip ≤1 trailing `\r` per line. Preserve all other bytes.
+   - No locale-dependent behavior (lower/upper, isdigit, etc. — markdown subset is ASCII-only for control chars).
+   - I/O: open files in binary mode where the language distinguishes (`'rb'`/`'wb'` in Python, `Buffer` in Node, etc.). Write bytes directly.
+   - Test harness diffs with `diff -q` on expected vs `*.actual.html`.
+
+4. **Edge fixture** (Important 2): add `examples/markdown/fixtures/edge.md` + `edge.html` covering: CRLF input lines, leading BOM (which must NOT be stripped — BOM is treated as literal text), lone `\r` mid-line, malformed link `[xxx]` no parens, malformed link `[xxx](`with no closing paren, unclosed fence at EOF, bold marker at EOF mid-token, inline code marker at EOF mid-token. The Squid impl must pass this fixture too — if it doesn't currently, this is a Phase 26 R2a fix.
+
+5. **Per-port rubric (no universal SSC)** (Important 3):
+   - 7 axes scored 0/1/2 per port (0=absent, 1=partial, 2=fully visible+enforced):
+     - A1: type visibility in source (function signatures show argument + return types).
+     - A2: static enforcement of A1 (compile-time vs runtime).
+     - A3: failure visibility (errors in signatures/return types/declared exceptions).
+     - A4: allocation/lifetime visibility (new/malloc/allocator/GC explicit at call site).
+     - A5: I/O visibility at call site (effect markers, monad, async, syscall direct).
+     - A6: mutability visibility (mut/const/let/val in signatures).
+     - A7: documentation burden (how much doc does the function need beyond signature?).
+   - Total = sum / 14. Per-port table; NO single aggregate across ports (each port stands alone).
+   - Asm uses a separate appendix rubric: B1 (calling convention documented), B2 (register usage commented), B3 (struct layout docs), B4 (error path documented).
+
+6. **Benchmarks** (Important 4):
+   - **Tool**: `hyperfine` if installed (preferred); else custom Bash with `gdate` (macOS) for ms-precision over 30 runs.
+   - **Three measurements** per port:
+     - **CLI startup E2E**: `<port-binary> < full.md > /dev/null`, 30 runs, 3 warmups.
+     - **In-process convert loop**: a "bench mode" inside each port that runs `convert(src)` 1000 times in a loop on a buffer-loaded `full.md`. Reports total wall-clock + per-iteration mean.
+     - **Throughput on big-fixture**: a generated `examples/markdown/fixtures/big.md` = `full.md` repeated 1000x with blank-line separators. CLI startup + convert; measure total time, compute MB/s.
+   - **TS measurement rule**: `tsc` to JS once (cold-build only); benchmark via `node` against the compiled `.js`. `tsx` is for development convenience only.
+   - **Squid measurement rule**: report **two** Squid rows in the table — `squid-interp` (interpreter via `squidc run`) and `squid-c-emit` (native binary from `squidc emit-c` + clang). LLVM row reported only if `llvm-config` available. Each row gets its own benchmark.
+   - **RSS**: `/usr/bin/time -l` (macOS) → parse `maximum resident set size` (bytes) → normalize to MB. Document the parse rule.
+   - **Toolchain header in results**: OS, CPU, compiler/interpreter versions, optimization flags, hyperfine version.
+
+7. **Report shape** (Important 5):
+   - Headline table columns: language | LOC (source-only) | files | cold build (s) | run E2E (ms median ± stddev) | convert/iter (μs) | throughput (MB/s) | RSS (MB) | binary/script size (bytes) | LLM tokens (whole port) | runtime deps | unsafe/manual-mem-surface | A1..A7 | total/14.
+   - Add: correctness-corpus row showing pass/fail on `hello`, `full`, `edge` per port.
+   - Add: max function LOC (cold-read proxy).
+   - Side-by-side `convert(src)` from each port.
+   - Side-by-side error handling for "input file missing".
+   - Side-by-side memory model commentary (1-2 sentences per port).
+   - Honest **bias section** with both directions per Codex's catch-list.
+
+8. **Round structure (revised)** (Important 6):
+   - R1 (this) → critique → fix-up → recirculate.
+   - **R2a**: spec lock + edge fixture + Squid-side edge-fixture conformance + harness skeleton + bench/markdown-comparison/run.sh stub.
+   - **R2b**: 4 parallel Codex impls — C++, Zig, Rust, Go.
+   - **R2c**: 2 parallel Codex impls — Python, TypeScript.
+   - **R2d**: asm appendix (single Codex run, can fail and we still ship without).
+   - **R2.5**: aggregator Codex run benchmarks all ports + writes results.md.
+   - **R3**: independent review (correctness spot-check, bias check, methodology check).
+   - Tag Phase 26 closed after R3 clean.
+
+### Recirculate
+
+Per `needs-fix-up` verdict. Fire sub-round 2 to confirm.
+
+### Codex (Round 1 critique, sub-round 2)
+
+`needs-fix-up`. 1 Critical + 2 Important.
+
+**Critical**: Bench command contract conflicts with Squid reality. Fix-up locked stdin-style `<bin> < full.md > /dev/null`, but Squid `main.sq` hardcodes paths and `squidc run` also prints the returned i64 to stdout. Lock exact per-port commands.
+
+**Important**:
+1. CR ambiguity: "output LF only" + "lone `\r` edge fixture preserves bytes" not reconciled. Lock lone-`\r` semantics.
+2. A7 polarity (documentation burden) is inverse to other 0/1/2 axes — total /14 ambiguous. Lock A7=2 means low burden or high burden.
+
+## Phase 26 Round 1 fix-up (sub-round 2 → recirculate, Claude)
+
+Conceding all 3.
+
+### Locked decisions (deltas)
+
+9. **Per-port CLI shape — fixture-driven, no stdin** (Critical sub2-1):
+   - Every port (including Squid) has a single binary/script that hardcodes the same fixture paths and writes the corresponding `*.actual.html` next to them. Matches existing Squid `main.sq` exactly — no port needs argv/stdin support.
+   - Drop the "in-process convert loop" benchmark from decision 6. It's implementation-dependent.
+   - Two retained measurements per port:
+     - **E2E correctness+timing on `full.md`+`hello.md`**: `<bin>` (no args), 30 runs, 3 warmups via `hyperfine`. After the loop, harness diffs `*.actual.html` against committed `*.html`.
+     - **Throughput on `big.md`**: separate binary entry (or build flag) running same shape on `big.md` (100x `full.md`). Reports MB/s.
+   - **Squid rows**: `squid-interp` (squidc run), `squid-c-emit` (compiled native via squidc emit-c + clang -O2). Trailing `0\n` from main's i64 return goes to stdout, not the written files — fixture diff reads written files, so unaffected.
+   - Per-port exact commands locked in `bench/markdown-comparison/run.sh` (R2a writes the script).
+
+10. **Lone `\r` semantics** (Important sub2-1): "output LF only" applies to LINE TERMINATORS, not all bytes.
+    - Input: split on `\n`. After split, strip ≤1 trailing `\r` per line. Any other `\r` bytes inside a line are preserved as literal data bytes.
+    - Output: lines joined with `\n`. Renderers MUST NOT inject CR. Literal `\r` bytes in input text pass through verbatim to output.
+    - HTML escape set: `< > & " '` only. `\r` is NOT escaped.
+    - Squid impl already conforms; document in `examples/markdown/README.md` (R2a updates).
+
+11. **A7 polarity locked** (Important sub2-2): all 7 axes use scale `0 = worst, 1 = partial, 2 = best`.
+    - A7 = "low documentation burden" (high score = good). 2 = signature self-evident, no docstring needed. 1 = signature plus 1 line of comment. 0 = needs multi-line docstring or external docs.
+    - Total = sum / 14. A7 contributes positively like every other axis.
+    - Document in `bench/markdown-comparison/scoring/rubric.md` (R2a writes it).
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 2 — fire sub-round 3.
+
+### Codex (Round 1 critique, sub-round 3)
+
+`needs-fix-up`. 0 Critical + 3 Important.
+
+1. Report table still lists `convert/iter (μs)` — decision 9 dropped that benchmark.
+2. Edge fixture vs single-driver tension: main.sq writes hello+full; edge fixture drift.
+3. `header_body` trims any byte ≤ 32 — non-terminal `\r` in heading silently dropped despite "preserve `\r` bytes" lock.
+
+## Phase 26 Round 1 fix-up (sub-round 3 → recirculate, Claude)
+
+Conceding all 3.
+
+### Locked decisions (deltas)
+
+12. **Report table column drop** (sub3-1): remove `convert/iter (μs)` from the headline table. Final columns: language | LOC (source-only) | files | cold build (s) | run E2E (ms median ± stddev) | throughput on big.md (MB/s) | RSS (MB) | binary/script size (bytes) | LLM tokens | runtime deps | unsafe/manual-mem-surface | A1..A7 | total/14 | correctness (hello/full/edge).
+
+13. **Single-driver fixture extension** (sub3-2): R2a updates each port's `main` (Squid first, then propagated to other ports as they're built) to write three fixtures: `hello.actual.html`, `full.actual.html`, `edge.actual.html`. The bench harness diffs all three. Throughput-mode uses a build-flag/separate-binary swap to point at `big.md` only — does NOT exercise the edge fixture in throughput.
+
+14. **Heading whitespace narrowing** (sub3-3): R2a tightens `header_body` (and any sibling helpers in lexer/parser) to trim ASCII space (0x20) and tab (0x09) only. Bytes `\r` (0x0D), `\n` (0x0A), VT, FF preserved when present mid-content. The CRLF rule already strips terminal `\r` per line; any surviving `\r` inside a heading is a literal byte and must reach the renderer, where existing HTML-escape rules pass it through verbatim. Edge fixture covers a heading with mid-line `\r`. Document the trim rule in `examples/markdown/README.md`.
+
+### Recirculate
+
+Per `needs-fix-up` sub-round 3 — fire sub-round 4.
+
+### Codex (Round 1 critique, sub-round 4)
+
+`lock-as-is`. ROUND 1 DONE.
+
+## Phase 26 Round 1 — LOCKED (after 4 sub-rounds)
+
+14 decisions covering: aarch64+libc asm (appendix), 7-language headline (Squid + C++ + Zig + Rust + Go + Python + TypeScript), strict byte-equal contract, edge fixture, per-port 7-axis rubric (no universal aggregate), hyperfine bench (E2E + throughput), Squid two-row report, fixture-driven CLI (no stdin), lone-`\r` mid-line preserved, A7=2=low-burden, single fixture driver, narrowed header trim, no convert/iter column.
+
+R2 sub-batches: R2a (spec+edge+harness) → R2b (4 parallel: C++/Zig/Rust/Go) → R2c (2 parallel: Python/TS) → R2d (asm appendix) → R2.5 (aggregate) → R3.
+
+### Codex (Phase 26 R2a — spec + edge + harness)
+
+Files modified:
+- `.gitignore` — ignored generated `big.md`, `big.actual.html`, the temporary Squid big runner, and harness `.build/`.
+- `examples/markdown/parser.sq` — narrowed `header_body` trailing trim to ASCII space (`0x20`) and tab (`0x09`) only.
+- `examples/markdown/main.sq` — added `edge.md` → `edge.actual.html` to the hardcoded driver.
+- `examples/markdown/test.sh` — diffs `hello`, `full`, and `edge`.
+- `tests/example_markdown_test.zig` — deletes, regenerates, byte-compares, and backend-parity-checks `edge.actual.html`.
+- `examples/markdown/README.md` — documented edge rules and appended the byte contract.
+
+Files added:
+- `examples/markdown/fixtures/edge.md`, `edge.html`, `edge.actual.html`.
+- `bench/markdown-comparison/README.md`, `run.sh`, `gen-big.sh`, `results.json`, `results.md`.
+- `bench/markdown-comparison/scoring/rubric.md`, `score.py`.
+
+Edge fixture hand-computation summary:
+- Leading `EF BB BF` is literal text, so expected output starts `<p>` then BOM bytes, not a file BOM.
+- Terminal CR from CRLF lines is stripped before parsing; the first two text lines become one paragraph joined by a space.
+- Mid-line `\r` in paragraph and heading is preserved verbatim in HTML output.
+- `[foo]` without `(` and `[foo](http://example.com` without `)` render literally.
+- Heading `# title\rmore # \t ` trims only trailing space/tab/space; the mid-line CR remains.
+- Unmatched final `**` and backtick render literally.
+- The EOF-open fence renders one code block, escapes `<`, `>`, and `&`, and normalizes code content to end with one LF.
+
+Squid conformance status:
+- `SQUIDC=zig-out/bin/squidc ./examples/markdown/test.sh` produced byte-clean diffs for `hello`, `full`, and `edge` (Debug allocator leak traces on stderr remain the known exemplar-run behavior).
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` exited 0.
+- `ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build test` exited 0; markdown LLVM parity skipped because this build lacks LLVM.
+
+Harness sanity:
+- `bench/markdown-comparison/run.sh` detects missing `hyperfine`, writes a valid single-row `results.json` with `squid-interp` status `not_run`, prints `install via brew: brew install hyperfine`, and exits 2.
+- `bench/markdown-comparison/scoring/score.py examples/markdown --language squid` emits the manual-scoring TODO JSON envelope.
+
+### Codex (Phase 26 R2b — Rust port)
+
+Files added:
+- `examples/markdown-rust/Cargo.toml` — Rust 2021 binary crate, no dependencies, release `opt-level = 2`.
+- `examples/markdown-rust/src/lexer.rs` — byte splitter on `\n`, stripping at most one trailing `\r`.
+- `examples/markdown-rust/src/parser.rs` — block parser mirroring the Squid enum/control-flow shape.
+- `examples/markdown-rust/src/render.rs` — byte renderer with Squid-equivalent inline parsing and escape modes.
+- `examples/markdown-rust/src/main.rs` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode.
+- `examples/markdown-rust/README.md` — run notes and subset summary.
+
+Files modified:
+- `.gitignore` — ignored generated Rust `target/` and `Cargo.lock` for the example port.
+
+Implementation notes:
+- The public conversion path is `convert(src: &[u8]) -> Vec<u8>` so BOM bytes and literal mid-line `\r` bytes are preserved without UTF-8 slicing assumptions.
+- Fixture paths are hardcoded relative to `examples/markdown-rust`: `../markdown/fixtures/{hello,full,edge}.md` to matching `*.actual.html`.
+- `MARKDOWN_BIG=1` reads `../markdown/fixtures/big.md` and writes `big.actual.html`.
+
+Rust conformance status:
+- `cd examples/markdown-rust && cargo build --release` exited 0.
+- `cd examples/markdown-rust && ./target/release/markdown-rust` exited 0.
+- `diff -u ../markdown/fixtures/hello.html ../markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u ../markdown/fixtures/full.html ../markdown/fixtures/full.actual.html` exited 0.
+- `diff -u ../markdown/fixtures/edge.html ../markdown/fixtures/edge.actual.html` exited 0.
+- `bench/markdown-comparison/gen-big.sh` generated `big.md`, and `MARKDOWN_BIG=1 ./target/release/markdown-rust` exited 0.
+
+### Codex (Phase 26 R2b — C++ port)
+
+Files added:
+- `examples/markdown-cpp/Makefile` — C++17 build/run/clean targets using `clang++ -std=c++17 -O2 -Wall -Wextra -Werror`.
+- `examples/markdown-cpp/src/lexer.hpp`, `lexer.cpp` — byte splitter on `\n`, stripping at most one terminal `\r` per line.
+- `examples/markdown-cpp/src/parser.hpp`, `parser.cpp` — block parser matching the Squid header/paragraph/fence/list rules.
+- `examples/markdown-cpp/src/render.hpp`, `render.cpp` — renderer with Squid-equivalent inline parsing and text/code/href escape modes.
+- `examples/markdown-cpp/src/main.cpp` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode.
+- `examples/markdown-cpp/README.md` — build/run notes, subset summary, and idiomatic C++ notes.
+
+LOC count:
+- 534 source LOC under `src/` (`*.cpp` + `*.hpp`).
+- 614 total LOC including `README.md` and `Makefile`.
+
+Build/toolchain:
+- `cd examples/markdown-cpp && /usr/bin/time -p make` exited 0.
+- Build time on this machine: real 1.78s, user 1.59s, sys 0.26s.
+- Compiler: Apple clang 21.0.0 targeting `arm64-apple-darwin25.4.0`.
+
+Conformance status:
+- `cd examples/markdown-cpp && ./bin/markdown-cpp` exited 0.
+- `diff -q ../markdown/fixtures/hello.actual.html ../markdown/fixtures/hello.html` exited 0.
+- `diff -q ../markdown/fixtures/full.actual.html ../markdown/fixtures/full.html` exited 0.
+- `diff -q ../markdown/fixtures/edge.actual.html ../markdown/fixtures/edge.html` exited 0.
+- Running from repo root via `./examples/markdown-cpp/bin/markdown-cpp` also exited 0 with byte-clean diffs for all three fixtures.
+- `bench/markdown-comparison/gen-big.sh` generated `big.md`, and `MARKDOWN_BIG=1 ./examples/markdown-cpp/bin/markdown-cpp` exited 0, writing `big.actual.html`.
+
+### Codex (Phase 26 R2b — Zig port)
+
+Files added:
+- `examples/markdown-zig/build.zig` — Zig 0.16 executable build using `addExecutable`, `addRunArtifact`, and `installArtifact`.
+- `examples/markdown-zig/src/lexer.zig` — byte splitter on `\n`, stripping at most one trailing `\r`.
+- `examples/markdown-zig/src/parser.zig` — block parser mirroring Squid's header/paragraph/fence/list flow.
+- `examples/markdown-zig/src/render.zig` — byte renderer with Squid-equivalent inline parsing and escape modes.
+- `examples/markdown-zig/src/main.zig` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode.
+- `examples/markdown-zig/README.md` — build/run notes and byte-contract summary.
+
+Implementation notes:
+- The core API is `convert(allocator: std.mem.Allocator, src: []const u8) ![]u8`.
+- The port uses an arena for lex/parse temporaries and returns rendered HTML owned by the caller allocator.
+- Zig 0.16's current file API is `std.Io.Dir.cwd().readFileAlloc` / `writeFile`, used in place of the older `std.fs.cwd()` spelling.
+- The fixture runner tries repo-root paths first and `../../` paths second so the requested `cd examples/markdown-zig && ./zig-out/bin/markdown-zig` command writes the shared fixture actuals.
+
+Zig conformance status:
+- `cd examples/markdown-zig && ZIG_GLOBAL_CACHE_DIR=/Users/thinkstudio/squid/.zig-cache/global zig build` exited 0.
+- `cd examples/markdown-zig && ./zig-out/bin/markdown-zig` exited 0.
+- `diff -u examples/markdown/fixtures/hello.html examples/markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/full.html examples/markdown/fixtures/full.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/edge.html examples/markdown/fixtures/edge.actual.html` exited 0.
+- `cd examples/markdown-zig && MARKDOWN_BIG=1 ./zig-out/bin/markdown-zig ../../examples/markdown/fixtures/full.md` exited 0 and preserved a byte-clean `full.actual.html`.
+
+### Codex (Phase 26 R2b — Go port)
+
+Files added:
+- `examples/markdown-go/go.mod` — module `markdown-go`, Go 1.22.
+- `examples/markdown-go/lexer.go` — byte splitter on `\n`, stripping at most one terminal `\r`.
+- `examples/markdown-go/parser.go` — block parser matching Squid headers, paragraphs, fences, and one-level lists.
+- `examples/markdown-go/render.go` — byte renderer with Squid-equivalent inline parsing and text/code/href escape modes.
+- `examples/markdown-go/main.go` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode.
+- `examples/markdown-go/README.md` — build/run notes and locked byte-contract summary.
+
+Implementation notes:
+- Core API is `func convert(src []byte) []byte`.
+- The implementation uses only the Go standard library: `os`, `bytes`, and `strings`.
+- The runner keeps the locked `examples/markdown/fixtures/*.md` paths and resolves them from either the repo root or `examples/markdown-go`.
+- `MARKDOWN_BIG=1` reads `big.md` and writes `big.actual.html` through the same conversion path.
+
+Go conformance status:
+- `cd examples/markdown-go && GOCACHE=/private/tmp/squid-go-build-cache go build -o bin/markdown-go . && ./bin/markdown-go` exited 0.
+- `diff -u examples/markdown/fixtures/hello.html examples/markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/full.html examples/markdown/fixtures/full.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/edge.html examples/markdown/fixtures/edge.actual.html` exited 0.
+- `cd examples/markdown-go && GOCACHE=/private/tmp/squid-go-build-cache go test ./...` exited 0 (`[no test files]`).
+- `bench/markdown-comparison/gen-big.sh` generated `big.md`, and `cd examples/markdown-go && MARKDOWN_BIG=1 ./bin/markdown-go` exited 0.
+
+### Codex (Phase 26 R2c — Python port)
+
+Files added:
+- `examples/markdown-python/main.py` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode, using binary `open(..., "rb")` / `open(..., "wb")`.
+- `examples/markdown-python/lexer.py` — byte splitter on `\n`, stripping at most one terminal `\r`.
+- `examples/markdown-python/parser.py` — typed dataclass block representation matching Squid headers, paragraphs, fences, and one-level lists.
+- `examples/markdown-python/render.py` — byte renderer with Squid-equivalent inline parsing and text/code/href escape modes; exposes `convert(src: bytes) -> bytes`.
+- `examples/markdown-python/README.md` — Python 3.11+ requirement, run notes, throughput mode, and locked byte-contract summary.
+
+Implementation notes:
+- The port uses only the Python standard library: `dataclasses`, `pathlib`, `os`, and `sys`.
+- Public function signatures carry explicit modern type hints such as `bytes`, `list[bytes]`, `Path`, and `int`.
+- The runner keeps the locked `examples/markdown/fixtures/*.md` paths and resolves them from either repo root or `examples/markdown-python`.
+- Leading UTF-8 BOM bytes and mid-line `\r` bytes stay in the byte stream; no text-mode file I/O is used.
+
+Python conformance status:
+- `python3 --version` reported Python 3.12.11.
+- `cd examples/markdown-python && python3 -m py_compile main.py lexer.py parser.py render.py` exited 0 (with a pyenv shim rehash warning on stderr).
+- `cd examples/markdown-python && python3 main.py` exited 0 (with the same pyenv warning).
+- `diff -u examples/markdown/fixtures/hello.html examples/markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/full.html examples/markdown/fixtures/full.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/edge.html examples/markdown/fixtures/edge.actual.html` exited 0.
+- `bench/markdown-comparison/gen-big.sh` generated `big.md`, and `cd examples/markdown-python && MARKDOWN_BIG=1 python3 main.py` exited 0.
+
+### Codex (Phase 26 R2c — TypeScript port)
+
+Files added:
+- `examples/markdown-ts/package.json` — Node ESM package with the locked scripts and `typescript` / `@types/node` dev dependencies.
+- `examples/markdown-ts/tsconfig.json` — strict TypeScript config targeting ES2022 with `moduleResolution: "bundler"`.
+- `examples/markdown-ts/src/lexer.ts` — Buffer splitter on `\n`, stripping at most one trailing `\r`.
+- `examples/markdown-ts/src/parser.ts` — Buffer-based block parser matching Squid headers, paragraphs, fences, and one-level lists.
+- `examples/markdown-ts/src/render.ts` — byte renderer with Squid-equivalent inline parsing and text/code/href escape modes; exposes `convert(src: Buffer): Buffer`.
+- `examples/markdown-ts/src/main.ts` — no-argument fixture runner plus `MARKDOWN_BIG=1` throughput mode, using `fs.readFileSync(path)` and `fs.writeFileSync(path, buf)`.
+- `examples/markdown-ts/README.md` — Node 22+ run notes, throughput mode, and locked byte-contract summary.
+
+Files modified:
+- `.gitignore` — ignored `examples/markdown-ts/node_modules/` and `examples/markdown-ts/dist/`.
+
+Implementation notes:
+- The conversion path stays byte-oriented with `Buffer` slices, so leading BOM bytes and literal mid-line `\r` bytes are preserved.
+- Source imports use `.js` specifiers so the emitted ESM runs directly under Node after `tsc`.
+- The runner keeps the locked `examples/markdown/fixtures/*.md` logical paths and resolves them from either repo root or `examples/markdown-ts`.
+
+TypeScript conformance status:
+- `cd examples/markdown-ts && npm install --omit=optional` failed because the sandbox could not resolve `registry.npmjs.org`; plain `npm install` failed the same way, and offline retry also failed due a missing cached `@types/node` metadata response.
+- Using an existing local TypeScript 5.9.3 compiler with cached Node 22 type roots, `cd examples/markdown-ts && tsc -p .` equivalent checking exited 0 and emitted `dist/`.
+- `cd examples/markdown-ts && node dist/main.js` exited 0.
+- `diff -u examples/markdown/fixtures/hello.html examples/markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/full.html examples/markdown/fixtures/full.actual.html` exited 0.
+- `diff -u examples/markdown/fixtures/edge.html examples/markdown/fixtures/edge.actual.html` exited 0.
+- With existing `big.md`, `cd examples/markdown-ts && MARKDOWN_BIG=1 node dist/main.js` exited 0.
+
+### Codex (Phase 26 R2d — asm appendix)
+
+Files added:
+- `examples/markdown-asm/src/main.S` — single-file aarch64 macOS assembly fixture driver and streaming Markdown renderer.
+- `examples/markdown-asm/Makefile` — requested `clang -arch arm64` build.
+- `examples/markdown-asm/README.md` — AArch64 PCS notes, libc rationale, fixed-buffer limits, and implemented subset.
+
+Implementation notes:
+- The port calls libc `_open`, `_read`, `_write`, `_close`, `_exit`, `_malloc`, `_free`, `_memcpy`, `_memmove`, and `_strlen`; no raw Mach syscalls.
+- It uses fixed buffers: 1 MiB input, 1 MiB paragraph accumulation, and 4 MiB output.
+- The parser streams blocks instead of building an AST: paragraph state is accumulated, lists/code blocks render when their boundaries are known, and block separators mirror Squid's `render_blocks`.
+- Fixture paths try Squid's repo-root hardcoded paths first and sibling `../markdown/fixtures/...` paths second so both repo-root runs and `cd examples/markdown-asm && ./bin/markdown-asm` work.
+
+LOC / build:
+- `src/main.S`: 1,074 lines.
+- `README.md`: 81 lines.
+- `Makefile`: 8 lines.
+- Build command: `cd examples/markdown-asm && /usr/bin/time -p make`.
+- Build time on this machine: real 0.08s, user 0.07s, sys 0.06s.
+- Binary size: 54,368 bytes.
+
+Conformance status:
+- `cd examples/markdown-asm && make && ./bin/markdown-asm` exited 0.
+- `diff -u ../markdown/fixtures/hello.html ../markdown/fixtures/hello.actual.html` exited 0.
+- `diff -u ../markdown/fixtures/full.html ../markdown/fixtures/full.actual.html` exited 0.
+- `diff -u ../markdown/fixtures/edge.html ../markdown/fixtures/edge.actual.html` exited 0.
+- Running from repo root via `./examples/markdown-asm/bin/markdown-asm` also exited 0 with byte-clean diffs for all three fixtures.
+
+Gaps:
+- Appendix-quality fixed-buffer implementation only; oversized input/output is out of scope.
+- No `MARKDOWN_BIG=1` throughput mode was added for asm because R2d asked only for the appendix fixture driver.
+
+### Codex (Phase 26 R2.5 — aggregate)
+
+Files modified/added:
+- `bench/markdown-comparison/run.sh` — replaced the hyperfine-required stub with the Bash fallback runner: 3 warmups + 30 E2E runs, 3 warmups + 5 big-file runs, `gdate +%s%N` timing with Python monotonic fallback, cold-build timing, correctness diffs, RSS collection, LOC/source-byte/token/binary-size aggregation.
+- `bench/markdown-comparison/scoring/scores.json` — manual A1..A7 rubric scores for Squid/C++/Zig/Rust/Go/Python/TypeScript plus separate B1..B4 asm appendix score.
+- `bench/markdown-comparison/results.json` — machine-readable benchmark capture.
+- `bench/markdown-comparison/results.md` — human-readable methodology, headline table, correctness table, commentary, snippets, error-handling comparison, memory model notes, bias section, observations, and tagging.
+
+Host/toolchain:
+- Host: Darwin 25.4.0, arm64, Apple M-series.
+- Tools: Apple clang 21.0.0, Zig 0.16.0, Rust 1.94.1, Go 1.26.2, Python 3.12.11, Node 25.9.0, npm/npx 11.12.1.
+- `hyperfine` was not installed, so the fallback path is the authoritative R2.5 timing path.
+- `/usr/bin/time -l` is blocked in this sandbox by `sysctl kern.clockrate: Operation not permitted`; RSS uses the harness fallback via Python `resource.getrusage(RUSAGE_CHILDREN).ru_maxrss`, normalized to MiB.
+
+Clean final harness wall time:
+- About 93 seconds from `.build` file timestamps.
+
+Bench failures / caveats:
+- No E2E/correctness benchmark failures: all rows pass `hello`, `full`, and `edge`.
+- Asm appendix throughput is `N/A`, matching R2d's documented lack of `MARKDOWN_BIG=1`.
+- TypeScript cold build includes a 20s `npx tsc -p .` timeout because local `node_modules` is absent; the harness then used cached TypeScript + cached `@types/node` and recorded the fallback note.
+
+Headline numbers:
+- E2E medians: C++ 17ms; Squid C emit 18ms; Rust 18ms; Zig/Go 19ms; Squid interp 21ms; asm 21ms; Python 45ms; TypeScript 84.5ms.
+- Big throughput: C++ 2.43 MiB/s; Rust/Go 2.30 MiB/s; Zig 2.18 MiB/s; Squid C emit 1.36 MiB/s; Python 0.74 MiB/s; TypeScript 0.46 MiB/s; Squid interp 0.30 MiB/s.
+- Cold build: Squid interp 0 by contract; Python py_compile 0.044s; Go 0.183s; Squid C emit 0.253s; Rust 0.369s; asm 0.099s; C++ 1.574s; Zig 10.299s; TypeScript 21.204s with the fallback caveat.
+- Manual score totals: Zig 14/14, Rust 14/14, Squid interp/C emit 13/14, C++ 10/14, Go 9/14, TypeScript 9/14, Python 6/14; asm appendix 6/8.
+
+### Codex (Phase 26 R3 — fix-up)
+
+Files modified:
+- `bench/markdown-comparison/run.sh` — added preflight for `zig-out/bin/squidc` and `zig-out/bin/squidc-markdown-tests`, switched timing to Python `time.monotonic_ns()`, renamed build semantics to project-clean, cleaned per-port build artifacts uniformly, made the TypeScript cache fallback `${HOME}/.npm`-based, and added post-throughput `big.md` byte-diff correctness against Squid C-emit.
+- `bench/markdown-comparison/README.md` — documented `zig build` prerequisite, TypeScript npm install/cache assumption, project-clean artifact cleanup, preserved compiler caches, throughput correctness, and 1ms/5ms timing precision guidance.
+- `bench/markdown-comparison/results.json` — regenerated from the final R3 harness run.
+- `bench/markdown-comparison/results.md` — updated methodology, headline numbers, correctness table with big diff status, bias notes against Python/TypeScript, and project-clean wording.
+- `examples/markdown-asm/src/main.S` — added `fchmod` after output create so repeated benchmark warmups leave normal `0644` fixture outputs instead of mode `000`.
+- `.gitignore` — ignored generated `examples/markdown/fixtures/big.html`.
+
+Final R3 harness run:
+- Command: `bench/markdown-comparison/run.sh`.
+- Result: exit 0; wrote `bench/markdown-comparison/results.json`.
+- Normal correctness: all 9 rows pass `hello`, `full`, and `edge`.
+- Throughput correctness: Squid interp, Squid C emit, C++17, Zig, Rust, Go, Python, and TypeScript all byte-match the Squid C-emit `big.html` reference; asm remains `not_available` because the appendix has no `MARKDOWN_BIG` mode.
+- TypeScript project-clean build still includes the expected 20s `npx` timeout before cached compiler fallback because `node_modules` is absent in this sandbox.

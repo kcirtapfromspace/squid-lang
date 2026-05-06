@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "scale": "A1..A7 use 0 = absent/hidden, 1 = partial/convention, 2 = visible and enforced. Asm appendix uses B1..B4 separately.",
+  "ports": {
+    "squid-interp": {
+      "axes": {"A1": 2, "A2": 2, "A3": 2, "A4": 2, "A5": 2, "A6": 1, "A7": 2},
+      "total_14": 13,
+      "reasoning": {
+        "A1": "Function signatures show argument, return, and effect types.",
+        "A2": "Squid type/effect checks visible signatures before execution.",
+        "A3": "Expected fs/alloc failures appear in signatures and Result matching.",
+        "A4": "Allocator values, !alloc, defer, vec_free, and str_free make ownership visible.",
+        "A5": "!fs and Result-based read/write calls mark I/O at function boundaries and call sites.",
+        "A6": "Assignments are local and visible, but declarations do not distinguish mutable from immutable bindings.",
+        "A7": "The signature plus local syntax usually carries the contract without docstrings."
+      }
+    },
+    "squid-c-emit": {
+      "axes": {"A1": 2, "A2": 2, "A3": 2, "A4": 2, "A5": 2, "A6": 1, "A7": 2},
+      "total_14": 13,
+      "reasoning": {
+        "A1": "Scored on the Squid source that feeds C emit; signatures remain explicit.",
+        "A2": "The Squid checker validates the source before C is emitted.",
+        "A3": "The source exposes fs/alloc effects and Result paths.",
+        "A4": "Allocator and defer/free responsibility are explicit in the source.",
+        "A5": "I/O is effect-marked in Squid even though the emitted C is native.",
+        "A6": "Mutation is visible through assignments but not declared with a separate mut marker.",
+        "A7": "The Squid source remains low-doc for normal use."
+      }
+    },
+    "cpp": {
+      "axes": {"A1": 2, "A2": 2, "A3": 1, "A4": 1, "A5": 1, "A6": 2, "A7": 1},
+      "total_14": 10,
+      "reasoning": {
+        "A1": "Headers and definitions consistently expose parameter and return types.",
+        "A2": "The compiler enforces those types.",
+        "A3": "File failures are FileError exceptions and exit codes, but signatures do not declare them.",
+        "A4": "RAII ownership is strong, but std::string/std::vector allocation is mostly implicit.",
+        "A5": "fstream calls make I/O obvious locally, without an effect or Result boundary.",
+        "A6": "const, references, and value parameters make mutability strong at function boundaries.",
+        "A7": "Normal use still needs some convention knowledge around exceptions and ownership."
+      }
+    },
+    "zig": {
+      "axes": {"A1": 2, "A2": 2, "A3": 2, "A4": 2, "A5": 2, "A6": 2, "A7": 2},
+      "total_14": 14,
+      "reasoning": {
+        "A1": "Signatures consistently include argument and return types.",
+        "A2": "Zig enforces these before execution.",
+        "A3": "Error unions and try make expected failures visible.",
+        "A4": "Allocator parameters, arenas, defer, and owned slices show allocation and lifetime.",
+        "A5": "I/O calls are fallible and visibly tried at the call site.",
+        "A6": "const/var and pointer types make mutability explicit.",
+        "A7": "The signatures and local syntax are usually sufficient without comments."
+      }
+    },
+    "rust": {
+      "axes": {"A1": 2, "A2": 2, "A3": 2, "A4": 2, "A5": 2, "A6": 2, "A7": 2},
+      "total_14": 14,
+      "reasoning": {
+        "A1": "Function signatures and enum payloads expose concrete types.",
+        "A2": "rustc enforces the visible types.",
+        "A3": "I/O failures surface as io::Result and ? in the driver.",
+        "A4": "Ownership, borrowing, and Vec ownership are enforced by the language.",
+        "A5": "fs calls return checked Results at call sites.",
+        "A6": "mut, & and &mut make mutation intent explicit.",
+        "A7": "The normal contract is readable from signatures and pattern matches."
+      }
+    },
+    "go": {
+      "axes": {"A1": 2, "A2": 2, "A3": 1, "A4": 1, "A5": 1, "A6": 1, "A7": 1},
+      "total_14": 9,
+      "reasoning": {
+        "A1": "Function signatures include concrete parameter and return types.",
+        "A2": "The Go compiler enforces those types.",
+        "A3": "The driver maps I/O errors to integer status codes instead of returning error values.",
+        "A4": "make, append, and buffers are visible, but GC lifetime is implicit.",
+        "A5": "os.ReadFile/os.WriteFile are obvious, but no effect marker exists.",
+        "A6": "Constants and assignments are visible, but function boundaries do not mark mutability.",
+        "A7": "The code is readable, though status-code conventions need a little context."
+      }
+    },
+    "python": {
+      "axes": {"A1": 2, "A2": 0, "A3": 1, "A4": 0, "A5": 1, "A6": 1, "A7": 1},
+      "total_14": 6,
+      "reasoning": {
+        "A1": "The port uses type hints and dataclasses throughout.",
+        "A2": "py_compile does not enforce the type hints.",
+        "A3": "File failures are caught and converted to int codes, but not typed as errors.",
+        "A4": "bytes concatenation and GC allocation are mostly hidden.",
+        "A5": "binary open calls make I/O locally visible.",
+        "A6": "Frozen dataclasses and bytes help, but local mutability is mostly conventional.",
+        "A7": "Hints help, but dynamic enforcement and return-code conventions need context."
+      }
+    },
+    "typescript": {
+      "axes": {"A1": 2, "A2": 2, "A3": 1, "A4": 1, "A5": 1, "A6": 1, "A7": 1},
+      "total_14": 9,
+      "reasoning": {
+        "A1": "Function signatures, interfaces, and union types expose the data model.",
+        "A2": "Strict tsc checks the TypeScript source before Node runs the emitted JS.",
+        "A3": "The driver returns status numbers after catching fs exceptions; errors are not in signatures.",
+        "A4": "Buffer.concat and arrays make some allocation visible, with GC lifetime hidden.",
+        "A5": "fs.readFileSync/writeFileSync call sites are explicit, but no effect type exists.",
+        "A6": "const/let marks local rebinding, while Buffer contents and parameters remain mutable by convention.",
+        "A7": "The types are useful, but runtime and status-code behavior still need some convention knowledge."
+      }
+    }
+  },
+  "asm_appendix": {
+    "axes": {"B1": 2, "B2": 1, "B3": 1, "B4": 2},
+    "total_8": 6,
+    "reasoning": {
+      "B1": "README documents AArch64 PCS, argument registers, return register, stack alignment, and Mach-O symbol spelling.",
+      "B2": "Major routines have comments, but register roles are not exhaustively documented at every block.",
+      "B3": "Fixed buffers and global state are documented, though there is no full layout table.",
+      "B4": "Status codes and input/output failure branches are documented in comments."
+    }
+  }
+}

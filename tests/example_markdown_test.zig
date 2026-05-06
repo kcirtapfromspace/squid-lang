@@ -90,7 +90,7 @@ fn appendSidecarArgs(allocator: std.mem.Allocator, argv: *std.ArrayList([]const 
 }
 
 fn deleteActuals(allocator: std.mem.Allocator) !void {
-    inline for (.{ "hello.actual.html", "full.actual.html" }) |name| {
+    inline for (.{ "hello.actual.html", "full.actual.html", "edge.actual.html" }) |name| {
         const path = try fixturePath(allocator, name);
         defer allocator.free(path);
         std.Io.Dir.cwd().deleteFile(testing.io, path) catch |err| switch (err) {
@@ -252,10 +252,13 @@ test "markdown exemplar: fixtures and backend parity" {
     try runInterpreter(allocator);
     try expectFixtureEqual(allocator, "hello.html", "hello.actual.html");
     try expectFixtureEqual(allocator, "full.html", "full.actual.html");
+    try expectFixtureEqual(allocator, "edge.html", "edge.actual.html");
     const interp_hello = try readFixture(allocator, "hello.actual.html");
     defer allocator.free(interp_hello);
     const interp_full = try readFixture(allocator, "full.actual.html");
     defer allocator.free(interp_full);
+    const interp_edge = try readFixture(allocator, "edge.actual.html");
+    defer allocator.free(interp_edge);
 
     var c_tmp = std.testing.tmpDir(.{});
     defer c_tmp.cleanup();
@@ -265,8 +268,11 @@ test "markdown exemplar: fixtures and backend parity" {
     defer allocator.free(c_hello);
     const c_full = try readFixture(allocator, "full.actual.html");
     defer allocator.free(c_full);
+    const c_edge = try readFixture(allocator, "edge.actual.html");
+    defer allocator.free(c_edge);
     try testing.expectEqualStrings(interp_hello, c_hello);
     try testing.expectEqualStrings(interp_full, c_full);
+    try testing.expectEqualStrings(interp_edge, c_edge);
 
     var llvm_tmp = std.testing.tmpDir(.{});
     defer llvm_tmp.cleanup();
@@ -277,8 +283,11 @@ test "markdown exemplar: fixtures and backend parity" {
         defer allocator.free(llvm_hello);
         const llvm_full = try readFixture(allocator, "full.actual.html");
         defer allocator.free(llvm_full);
+        const llvm_edge = try readFixture(allocator, "edge.actual.html");
+        defer allocator.free(llvm_edge);
         try testing.expectEqualStrings(interp_hello, llvm_hello);
         try testing.expectEqualStrings(interp_full, llvm_full);
+        try testing.expectEqualStrings(interp_edge, llvm_edge);
     } else {
         try runLlvm(allocator, &llvm_tmp);
     }
