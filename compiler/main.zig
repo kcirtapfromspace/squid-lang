@@ -382,7 +382,8 @@ const App = struct {
                 if (!std.mem.eql(u8, old, node_wasi_loader)) {
                     Io.Dir.cwd().writeFile(app.io, .{ .sub_path = loader, .data = node_wasi_loader }) catch |e| fatal("cannot write {s}: {t}", .{ loader, e });
                 }
-                argv.appendSlice(app.a, &.{ "node", "--no-warnings", "--stack-size=7000", loader, bin }) catch unreachable;
+                // Node 20 and 22 often crash at the end when their garbage collector uses threads and the memory grew.
+                argv.appendSlice(app.a, &.{ "node", "--no-warnings", "--single-threaded-gc", "--stack-size=7000", loader, bin }) catch unreachable;
                 argv.appendSlice(app.a, app.rest) catch unreachable;
                 fatal("cannot start node: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
             }
