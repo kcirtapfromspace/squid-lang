@@ -31,7 +31,8 @@ static SqHandle *sqx_sqlite__open(SqStr path, int64_t *code, SqStr *msg) {
         *code = sql_error(msg, SQLITE_CANTOPEN, "NUL in path");
         return &d->h;
     }
-    int rc = sqlite3_open(p, &d->db);
+    // `lock` is enough: SQLite needs none of its own around each call.
+    int rc = sqlite3_open_v2(p, &d->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL);
     free(p);
     if (!rc) rc = sqlite3_busy_timeout(d->db, 5000);
     if (!rc)

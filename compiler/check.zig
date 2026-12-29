@@ -1982,6 +1982,7 @@ const Ctx = struct {
                 .{ "length", "; it is `len()`" },              .{ "size", "; it is `len()`" },              .{ "append", "; it is `push(x)`, or `extend(xs)`" }, .{ "iter", "; loop over the value itself, or call `map`, `filter`... on it" },
                 .{ "is_some", "; write `if let .some(x) = ...`" }, .{ "to_owned", "; values are copied by themselves" }, .{ "as_str", "; it is a `str` already" }, .{ "collect", "; `map` and `filter` give a `Vec` already" },
                 .{ "push_str", "; write `s += text`" },        .{ "push", "; write `s += text`" },          .{ "contains_key", "; it is `contains(key)`" }, .{ "has", "; it is `contains(x)`" }, .{ "len_utf8", "; it is `len()`" },
+                .{ "min", "; write `min(a, b)`" },             .{ "max", "; write `max(a, b)`" },           .{ "clamp", "; write `clamp(x, low, high)`" },
             }) |h| if (std.mem.eql(u8, h[0], name.text)) break :blk h[1];
             const prefix: []const u8 = switch (s.types.kind(ty)) {
                 .vec => "Vec.",
