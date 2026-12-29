@@ -802,7 +802,7 @@ const Parser = struct {
                     e = try p.expr_(start, .{ .call = .{ .callee = e, .args = try p.arguments() } });
                 },
                 .lt => {
-                    if (!p.startsTypes(e)) break;
+                    if ((e.kind != .ident and e.kind != .field) or !lexer.startsTypes(p.tokens, p.i)) break;
                     _ = p.next();
                     var given: std.ArrayList(*const ast.TypeExpr) = .empty;
                     while (true) {
@@ -832,26 +832,6 @@ const Parser = struct {
             }
         }
         return e;
-    }
-
-    /// Whether `<` opens types, as in `json.decode<Config>(text)`: it touches the name before it, only
-    /// what can be in a type follows, and `>` touches the parenthesis.
-    fn startsTypes(p: *Parser, e: *const Expr) bool {
-        if (e.kind != .ident and e.kind != .field) return false;
-        if (p.tok().start != e.span.end) return false;
-        var i = p.i + 1;
-        var depth: u32 = 0;
-        while (i + 1 < p.tokens.len) : (i += 1) switch (p.tokens[i].tag) {
-            .ident, .dot, .comma, .kw_fn, .kw_mut, .arrow, .bang => {},
-            .l_paren => depth += 1,
-            .r_paren => {
-                if (depth == 0) return false;
-                depth -= 1;
-            },
-            .gt => return depth == 0 and i > p.i + 1 and p.tokens[i + 1].tag == .l_paren and p.tokens[i + 1].start == p.tokens[i].end,
-            else => return false,
-        };
-        return false;
     }
 
     fn isTypePath(e: *const Expr) bool {

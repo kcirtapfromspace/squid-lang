@@ -133,7 +133,7 @@ test "IPv6 loopback" {
     let l = listen("::1", 0)?
     let c = connect("::1", l.port(), 1.0)?
     let remote = l.accept()?
-    remote.write([0,255])?
+    remote.write([0, 255])?
     assert_eq(c.peer(), "::1")
     assert_eq(c.read(1)?, [0])
     assert_eq(c.read(1)?, [255])

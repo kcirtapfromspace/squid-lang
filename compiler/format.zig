@@ -46,7 +46,7 @@ fn role(ts: []const Token, i: usize, operand: bool, angle: bool, pipe: bool) Rol
         .minus => if (operand) .prefix else .normal,
         .pipe => if (pipe) .close_pipe else if (operand) .open_pipe else .normal,
         .lt => if ((i >= 2 and ts[i - 2].tag == .kw_fn and ts[i - 1].tag == .ident) or
-            (i >= 4 and ts[i - 4].tag == .kw_fn and ts[i - 2].tag == .dot)) .open_angle else .normal,
+            (i >= 4 and ts[i - 4].tag == .kw_fn and ts[i - 2].tag == .dot) or lex.startsTypes(ts, i)) .open_angle else .normal,
         .gt => if (angle) .close_angle else .normal,
         else => .normal,
     };
@@ -372,7 +372,8 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
         if (after_open) {
             if (tag == .l_brace) frame.signature = false;
             try stack.append(tmp, frame);
-            frame = .{ .indent = @max(indent, frame.indent) + 4, .margin = ts[i + 1].col };
+            // One step however many brackets the line opens.
+            frame = .{ .indent = indent + 4, .margin = ts[i + 1].col };
         }
         end = t.end;
         prev = tag;
@@ -473,12 +474,17 @@ fn roundTrip(source: Text) !void {
         noisy.clearRetainingCapacity();
         const offset = rng.random().int(u3);
         var end: usize = 0;
-        for (original) |t| {
+        var angle = false;
+        for (original, 0..) |t, i| {
+            // Between a name and its types a space means something.
+            const tight = angle or (t.tag == .lt and lex.startsTypes(original, i));
+            if (t.tag == .lt) angle = tight;
+            if (t.tag == .l_paren and i > 0 and original[i - 1].tag == .gt) angle = false;
             // Keep significant relative indentation, comments and literal contents.
             if (t.first) {
                 try noisy.appendSlice(a, source[end..t.start]);
                 try noisy.appendNTimes(a, ' ', offset);
-            } else {
+            } else if (!tight) {
                 if (end < t.start and std.mem.indexOfScalar(u8, "([{},:)", source[end - 1]) == null) try noisy.append(a, '\t');
                 try noisy.appendNTimes(a, ' ', rng.random().int(u2));
             }

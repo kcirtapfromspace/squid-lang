@@ -97,11 +97,11 @@ test "named fields, defaults, blobs and cached bindings" {
     let db = memory()?
     db.script("create table t(id integer primary key, name, data);")?
     let sql = "insert into t(name,data) values(?,?)"
-    assert_eq(db.exec(sql, [.text("a"), .blob([0,255])])?, 1)
+    assert_eq(db.exec(sql, [.text("a"), .blob([0, 255])])?, 1)
     let _ = db.exec(sql, [.text("b"), .blob([])])?
     assert_eq(db.last_id(), 2)
     let rows: Vec(Row) = db.query("select data, id, name, null score, 1 flag from t order by id", [])?
-    assert_eq(rows[0], Row { name: "a", id: 1, flag: true, data: [0,255], score: .none })
+    assert_eq(rows[0], Row { name: "a", id: 1, flag: true, data: [0, 255], score: .none })
     assert(rows[1].data.is_empty())
     assert(db.exec(sql, [.null]).is_err())
     assert(db.exec("select 1; select 2", []).is_err())
@@ -131,7 +131,7 @@ test "inner rollback leaves outer transaction usable" {
         db.script("insert into t values(3)")
     })?
     let values: Result(Vec(i64), DbError) = db.query("select x from t order by x", [])
-    assert_eq(values?, [1,3])
+    assert_eq(values?, [1, 3])
 }
 
 test "a deferred foreign key failure rolls back at commit" {

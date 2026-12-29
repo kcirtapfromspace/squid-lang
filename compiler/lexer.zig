@@ -38,6 +38,25 @@ const keywords = std.StaticStringMap(Tag).initComptime(.{
     .{ "ensures", .kw_ensures },
 });
 
+/// Whether the `<` at `at` opens types, as in `json.decode<Config>(text)`: it touches the name before it,
+/// only what can be in a type follows, and `>` touches the parenthesis.
+pub fn startsTypes(tokens: []const Token, at: usize) bool {
+    if (at == 0 or tokens[at - 1].tag != .ident or tokens[at - 1].end != tokens[at].start) return false;
+    var i = at + 1;
+    var depth: u32 = 0;
+    while (i + 1 < tokens.len) : (i += 1) switch (tokens[i].tag) {
+        .ident, .dot, .comma, .kw_fn, .kw_mut, .arrow, .bang => {},
+        .l_paren => depth += 1,
+        .r_paren => {
+            if (depth == 0) return false;
+            depth -= 1;
+        },
+        .gt => return depth == 0 and i > at + 1 and tokens[i + 1].tag == .l_paren and tokens[i + 1].start == tokens[i].end,
+        else => return false,
+    };
+    return false;
+}
+
 pub const Lexer = struct {
     arena: std.mem.Allocator,
     source: []const u8,

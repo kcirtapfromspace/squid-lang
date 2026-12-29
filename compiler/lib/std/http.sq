@@ -202,7 +202,7 @@ pub fn serve(options: Server, handler: fn(Incoming) !any -> Reply) !net !alloc -
 
 test "decoded components" {
     let req = _incoming("GET", "/a%2Fb/c?x=a+b%2B&x=2", [], [])
-    assert_eq(req.segments(), ["a/b","c"])
+    assert_eq(req.segments(), ["a/b", "c"])
     assert_eq(req.param("x"), .some("a b+"))
 }
 
@@ -230,7 +230,7 @@ test "curl follows redirects, keeps binary data and enforces limits" {
     s.run(|req| {
         if req.path == "/file" { return redirect(302, "file:///etc/passwd") }
         if req.path == "/gzip" {
-            let gzip: Vec(u8) = [31,139,8,0,0,0,0,0,2,255,43,205,75,206,207,45,40,74,45,46,78,77,1,0,221,174,66,177,12,0,0,0]
+            let gzip: Vec(u8) = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 43, 205, 75, 206, 207, 45, 40, 74, 45, 46, 78, 77, 1, 0, 221, 174, 66, 177, 12, 0, 0, 0]
             return Reply { status: 200, body: gzip }.with_header("Content-Encoding", "gzip")
         }
         if req.path == "/next" { return redirect(302, "/data") }
@@ -243,8 +243,8 @@ test "curl follows redirects, keeps binary data and enforces limits" {
         assert_eq(res.header("Content-Type"), .some("text/plain; charset=utf-8"))
         assert_eq(res.text(), "missing")
         assert(res.ok_status().is_err())
-        let upload = send(Request { method: "POST", url: base + "/post", body: [0,255] }).unwrap()
-        assert_eq(upload.body, [0,255])
+        let upload = send(Request { method: "POST", url: base + "/post", body: [0, 255] }).unwrap()
+        assert_eq(upload.body, [0, 255])
         assert(send(Request { url: base + "/data", max_bytes: 6 }).is_err())
         s.stop()
         empty(204)

@@ -98,6 +98,13 @@ match s {
     }
 }                                            // every case must be covered; `_ =>` for the rest
 
+match path.split("/") {                      // lists come apart too
+    ["", "flights", id] => show(id)
+    ["", "static", ..] => file(path)         // `..` is any number of elements: `[first, .., last]`
+    _ => missing()
+}
+let [host, port] = address.split(":") else { return .err(error("expected host:port")) }
+
 struct Pair(A, B) { a: A, b: B }             // generic types; an enum may contain itself
 ```
 
@@ -125,12 +132,15 @@ p.move(2.0)                                            // for a method's receive
 Parameters without `mut` are read-only, and so are the names in a `for`, `match` or `if let`: copy one
 with `let` to change it, or write to its owner (`xs[i].n = 1`).
 
+Types follow from the arguments and from what the result is used for. When neither tells, write them:
+`json.decode<Config>(text)`.
+
 Closures are `|x| x + 1`, or `|x: i64| -> i64 { ... }`. They hold **copies** of what they use, so they
 cannot change a variable outside; return the new value, or use a `Mutex`.
 
 ```squid
 fn largest<T: Ord>(xs: Vec(T)) -> Option(T) { ... }    // bounds: Eq Hash Ord Show, and your traits
-trait Area { fn area(self) -> f64 }
+trait Area { fn area(self) -> f64 }                    // `fn show(self)` in an `impl Show` is what prints
 impl Area for Shape { fn area(self) -> f64 { ... } }
 fn total<T: Area>(xs: Vec(T)) -> f64 { ... }
 ```
@@ -194,3 +204,64 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
 certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
+
+## The library
+
+`squidc doc std/NAME` lists everything in a module.
+
+| | |
+|---|---|
+| `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
+| `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
+| `http` `net` `url` | HTTP(S) client and server, TCP |
+| `sqlite` | a database in a file, rows into structs |
+| `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
+| `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
+
+A service with most of it:
+
+```squid
+import "std/env"
+import "std/http"
+import "std/json"
+import "std/sqlite"
+
+struct Note { id: i64, text: str }
+struct NewNote { text: str }
+
+fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
+    match req.segments() {
+        ["notes"] if req.method == "POST" => {
+            let new = json.decode<NewNote>(str.from_utf8_lossy(req.body))?
+            let _ = db.exec("insert into notes(text) values (?)", [.text(new.text)])?
+            .ok(http.empty(201))
+        }
+        ["notes"] => .ok(http.json_text(200, json.encode(db.query<Note>("select id, text from notes", [])?)))
+        ["notes", id] => match db.query_one<Note>("select id, text from notes where id = ?", [.int(id.to_i64() ?? 0)])? {
+            .some(note) => .ok(http.json_text(200, json.encode(note)))
+            .none => .ok(http.empty(404))
+        }
+        _ => .ok(http.empty(404))
+    }
+}
+
+fn main() !io !net !db !proc !thread !alloc -> Result(unit) {
+    let db = sqlite.open(env.get("DATABASE") ?? "notes.db")?
+    db.script("create table if not exists notes(id integer primary key, text text not null)")?
+    let server = http.listen(http.Server { port: 8080 })?
+    print("http://127.0.0.1:${server.port()}/notes")
+    // Runs until SIGTERM, on several threads. A closure copies `db`, and copies share the connection.
+    .ok(server.run(|req| match answer(db, req) {
+        .ok(reply) => reply
+        .err(e) => http.text(400, "${e}\n")
+    })?)
+}
+
+test "notes" {
+    let db = sqlite.memory()?
+    db.script("create table notes(id integer primary key, text text not null)")?
+    let _ = db.exec("insert into notes(text) values (?)", [.text("hello")])?
+    assert_eq(db.query<Note>("select * from notes", [])?, [Note { id: 1, text: "hello" }])
+}
+```
