@@ -173,6 +173,7 @@ static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr
 int sq_str_cmp(SqStr a, SqStr b);
 uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
 SqStr sq_str_new(const char *p, int64_t n);
+SqStr sq_str_room(int64_t n);
 SqStr sq_str_z(const char *p);
 SqStr sq_str_concat(SqStr a, SqStr b);
 /// `*s += t`, in place when nobody shares the buffer.

@@ -1232,6 +1232,21 @@ const Fun = struct {
                 f.pushFrame();
                 const place = f.prepare(a.target, &.{a.value});
                 const ty = a.target.ty;
+                if (a.op != null and ty == .str and a.value.kind == .interp and root(a.target) != null) {
+                    // The parts go straight to the end of it, unless one of them is made of it.
+                    var used: Count = .{ .id = root(a.target).? };
+                    walk(a.value, &used);
+                    if (used.n == 0) {
+                        const parts = a.value.kind.interp;
+                        const vals = f.partValues(parts);
+                        const to = f.temp();
+                        f.line("SqStr *{s} = {s};", .{ to, f.address(place, ty) });
+                        f.append(to, parts, vals);
+                        f.popFrame(true);
+                        f.line("}}", .{});
+                        return;
+                    }
+                }
                 var v = f.expr(a.value);
                 if (a.value.ty == .never) {
                     f.popFrame(false);
@@ -1633,18 +1648,18 @@ const Fun = struct {
                 return plain(n.ty, g.fmt("sq_to_{s}_{s}({s}, {s})", .{ @tagName(n.ty), suffix, v.code, f.site(n.span) }));
             },
             .interp => |parts| {
-                const vals = g.a.alloc(Val, parts.len) catch oom();
-                for (parts, vals, 0..) |p, *v, i| if (p == .node) {
-                    var later: std.ArrayList(*const Node) = .empty;
-                    for (parts[i + 1 ..]) |q| if (q == .node) later.append(g.a, q.node) catch oom();
-                    v.* = f.steady(p.node, f.expr(p.node), later.items);
-                };
+                const vals = f.partValues(parts);
                 const t = f.temp();
-                f.line("SqStr {s} = {{0}};", .{t});
+                var room: usize = 0;
+                var more: Buf = .empty;
                 for (parts, vals) |p, v| switch (p) {
-                    .text => |x| f.line("sq_str_append(&{s}, {s});", .{ t, g.strLit(x) }),
-                    .node => |x| f.showInto(t, x.ty, v),
+                    .text => |x| room += x.len,
+                    .node => |x| if (x.ty == .str) g.put(&more, " + ({s}).len", .{v.code}) else {
+                        room += 12;
+                    },
                 };
+                f.line("SqStr {s} = sq_str_room({d}{s});", .{ t, room, more.items });
+                f.append(g.fmt("&{s}", .{t}), parts, vals);
                 f.own(t, .str);
                 return .{ .code = t, .ty = .str, .owned = true, .cheap = true };
             },
@@ -1774,13 +1789,32 @@ const Fun = struct {
         }
     }
 
+    fn partValues(f: *Fun, parts: []const tir.Part) []const Val {
+        const g = f.g;
+        const vals = g.a.alloc(Val, parts.len) catch oom();
+        for (parts, vals, 0..) |p, *v, i| if (p == .node) {
+            var later: std.ArrayList(*const Node) = .empty;
+            for (parts[i + 1 ..]) |q| if (q == .node) later.append(g.a, q.node) catch oom();
+            v.* = f.steady(p.node, f.expr(p.node), later.items);
+        };
+        return vals;
+    }
+
+    /// Adds the parts of a string to the one that `to` points at.
+    fn append(f: *Fun, to: []const u8, parts: []const tir.Part, vals: []const Val) void {
+        for (parts, vals) |p, v| switch (p) {
+            .text => |x| f.line("sq_str_append({s}, {s});", .{ to, f.g.strLit(x) }),
+            .node => |x| f.showInto(to, x.ty, v),
+        };
+    }
+
     fn showInto(f: *Fun, t: []const u8, ty: Type, v: Val) void {
         const g = f.g;
-        if (ty == .str) return f.line("sq_str_append(&{s}, {s});", .{ t, v.code });
-        if (ty.isInt()) return f.line("sq_show_{s}64(&{s}, {s});", .{ if (ty.isSigned()) "i" else "u", t, v.code });
-        if (ty == .f64) return f.line("sq_show_f64(&{s}, {s});", .{ t, v.code });
+        if (ty == .str) return f.line("sq_str_append({s}, {s});", .{ t, v.code });
+        if (ty.isInt()) return f.line("sq_show_{s}64({s}, {s});", .{ if (ty.isSigned()) "i" else "u", t, v.code });
+        if (ty == .f64) return f.line("sq_show_f64({s}, {s});", .{ t, v.code });
         const a = if (v.owned or v.cheap and ty != .unit and v.code[0] != '(') v else f.alias(v);
-        f.line("sq_show(&{s}, &{s}, {s}, false);", .{ t, a.code, g.desc(ty) });
+        f.line("sq_show({s}, &{s}, {s}, false);", .{ t, a.code, g.desc(ty) });
     }
 
     fn opText(op: tir.BinOp) []const u8 {
@@ -1806,7 +1840,12 @@ const Fun = struct {
                 return plain(.bool_, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));
             },
             .bit_and, .bit_or, .bit_xor => return plain(n.ty, g.fmt("(({s})({s} {s} {s}))", .{ g.cType(n.ty), a.code, opText(op), b.code })),
-            .add => if (ty == .str) return f.owned(.str, g.fmt("sq_str_concat({s}, {s})", .{ a.code, b.code })),
+            .add => if (ty == .str) {
+                // The left side of a longer sum is nobody else's: the rest goes on its end.
+                if (!a.owned or l.kind != .binary) return f.owned(.str, g.fmt("sq_str_concat({s}, {s})", .{ a.code, b.code }));
+                f.line("sq_str_append(&{s}, {s});", .{ a.code, b.code });
+                return a;
+            },
             else => {},
         }
         if (ty == .f64) return plain(.f64, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));

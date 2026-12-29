@@ -148,6 +148,12 @@ SqStr sq_str_new(const char *p, int64_t n) {
     if (p) memcpy(b->data, p, (size_t)n);
     return (SqStr){&b->h, b->data, n};
 }
+/// An empty text that can grow by `n` bytes in place.
+SqStr sq_str_room(int64_t n) {
+    SqStr s = sq_str_new(0, n);
+    s.len = 0;
+    return s;
+}
 SqStr sq_str_z(const char *p) { return (SqStr){0, p, (int64_t)strlen(p)}; }
 int sq_str_cmp(SqStr a, SqStr b) {
     int64_t n = a.len < b.len ? a.len : b.len;
@@ -402,6 +408,22 @@ static SqStr sqx_f64_to_fixed(double x, int64_t digits) {
     if (digits < 0) digits = 0;
     if (digits > 60) digits = 60;
     if (isnan(x)) return SQ_LIT("nan");
+    if (digits <= 9 && fabs(x) < 1e6) {
+        // The product is `n + fraction + low` exactly, so this rounds just as the slow way does: a tie goes
+        // to the even digit.
+        static const double tens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
+        double y = fabs(x), high = y * tens[digits], low = fma(y, tens[digits], -high), whole = floor(high);
+        double over = high - whole - 0.5;
+        uint64_t n = (uint64_t)whole;
+        if (over > -low || (over == -low && (n & 1))) n++;
+        int i = sizeof b;
+        for (int64_t d = 0; d < digits; d++, n /= 10) b[--i] = (char)('0' + n % 10);
+        if (digits) b[--i] = '.';
+        do b[--i] = (char)('0' + n % 10);
+        while (n /= 10);
+        if (signbit(x)) b[--i] = '-';
+        return sq_str_new(b + i, (int64_t)sizeof b - i);
+    }
     return sq_str_new(b, snprintf(b, sizeof b, "%.*f", (int)digits, x));
 }
 

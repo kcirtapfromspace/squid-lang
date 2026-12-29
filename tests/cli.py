@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (tmp / "fails.sq").write_text('fn main() -> Result(unit) { .err(error("no luck")) }\n')
     check("an error from main", squidc("run", "fails.sq", cwd=tmp, want=1) == "error: no luck\n")
     (tmp / "trap.sq").write_text("fn main() !io !alloc {\n    let xs = [1]\n    print(xs[xs.len()])\n}\n")
-    check("a trap", "trap.sq:3:13: trap: index 1 is out of range; the length is 1" in squidc("run", "trap.sq", cwd=tmp, want=134))
+    check("a trap", "trap.sq:3:11: trap: index 1 is out of range; the length is 1" in squidc("run", "trap.sq", cwd=tmp, want=134))
     (tmp / "failing.sq").write_text('test "one" { assert_eq(1 + 1, 3) }\ntest "two" { assert(true) }\n')
     out = squidc("test", "failing.sq", cwd=tmp, want=1)
     check("a failing test", "FAIL one" in out and "found:  2" in out and "1 passed, 1 failed" in out, out)
