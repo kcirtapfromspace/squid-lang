@@ -1,0 +1,45 @@
+/// One lock for many threads: lock THREADS INSIDE OUTSIDE, in microseconds of work.
+import "std/env"
+import "std/task"
+import "std/time"
+
+/// Keeps a core busy.
+fn work(rounds: i64, from: i64) -> i64 {
+    let x = from
+    for _ in 0..rounds { x = (x * 31 + 7) % 1000003 }
+    x
+}
+
+fn main() !io !proc !thread !time !alloc -> Result(unit) {
+    let numbers: Vec(f64) = []
+    for a in env.args() { numbers.push(a.to_f64().ok_or(error("not a number: ${a}"))?) }
+    let [threads, inside, outside] = numbers else { return .err(error("usage: lock THREADS INSIDE OUTSIDE")) }
+    let start = time.monotonic()
+    let seed = work(20000000, 1)
+    let per_us = 20.0 / (time.monotonic() - start)
+    let shared = task.Mutex.new(seed)
+    let until = time.monotonic() + 1.0
+    let tasks: Vec(task.Task(i64)) = []
+    for t in 0..threads.to_i64() {
+        tasks.push(task.spawn(|| {
+            let n = 0
+            let x = t
+            while time.monotonic() < until {
+                shared.with(|mut s| { s = work((inside * per_us).to_i64(), s) })
+                x = work((outside * per_us).to_i64(), x)
+                n += 1
+            }
+            if x < 0 { 0 } else { n }
+        }))
+    }
+    let counts = tasks.map(|t| t.join())
+    let all = 0
+    let least = counts[0]
+    for n in counts {
+        all += n
+        least = min(least, n)
+    }
+    let best = min(1e6 / inside, threads * 1e6 / (inside + outside))
+    print("${threads.to_i64()} threads, ${inside} us inside, ${outside} us outside: ${all} a second, ${(100.0 * all.to_f64() / best).to_fixed(0)}% of what is possible; the slowest thread ${least}")
+    .ok
+}

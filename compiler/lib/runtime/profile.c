@@ -1,0 +1,309 @@
+#include "squid.h"
+// Only in programs built by `squidc profile`. It writes what it sees into a file that it shares with
+// squidc, so nothing is lost when the program is killed. compiler/profile.zig reads it.
+#include <dlfcn.h>
+#include <sys/mman.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <mach/mach.h>
+#include <pthread/qos.h>
+#else
+#include <sys/syscall.h>
+#include <ucontext.h>
+#ifndef sigev_notify_thread_id
+#define sigev_notify_thread_id _sigev_un._tid
+#endif
+#endif
+
+enum { SQ_P_CPU = 0, SQ_P_ALLOC = 1, SQ_P_COPY = 2, SQ_P_WAIT = 3, SQ_P_NAME = 4 };
+#define SQ_P_FRAMES 128
+#define SQ_P_SIZE (INT64_C(256) << 20)
+#define SQ_P_NAMES 4096
+/// A sample for each millisecond of processor time, if the system is as exact.
+#define SQ_P_TICK 1000000
+
+typedef struct {
+    char magic[8];
+    _Atomic int64_t used;
+    /// What to take off an address to find it in the file of the program.
+    uint64_t slide;
+    double start, end, cpu;
+    _Atomic int64_t lost;
+    _Atomic int64_t threads;
+} SqPFile;
+typedef struct {
+    uint32_t size;
+    uint16_t kind;
+    /// How many addresses follow. The second one is a guess: the caller, if the first is in a function that has not set up its frame.
+    uint16_t n;
+    uint32_t thread;
+    uint32_t count;
+    int64_t weight;
+    uint64_t at[];
+} SqPRecord;
+static SqPFile *sq_p_file;
+static _Thread_local struct {
+    uint32_t id;
+    uintptr_t top;
+#ifndef __APPLE__
+    timer_t timer;
+    bool timed;
+#endif
+    uint64_t rand;
+    struct {
+        int64_t weight, until;
+        uint32_t count;
+    } sum[4];
+} sq_p_me;
+
+static SqPRecord *sq_p_record(int kind, uint32_t thread, int n) {
+    int64_t size = (int64_t)sizeof(SqPRecord) + n * 8;
+    int64_t at = sq_p_file->used;
+    do {
+        if (at + size > SQ_P_SIZE) {
+            sq_p_file->lost++;
+            return 0;
+        }
+    } while (!atomic_compare_exchange_weak(&sq_p_file->used, &at, at + size));
+    SqPRecord *r = (SqPRecord *)((char *)sq_p_file + at);
+    *r = (SqPRecord){.size = (uint32_t)size, .kind = (uint16_t)kind, .thread = thread};
+    return r;
+}
+/// Follows the frame pointers up, not beyond the stack, whatever they are.
+static int sq_p_walk(uint64_t *at, int n, uintptr_t fp, uintptr_t low, uintptr_t top) {
+    while (n < SQ_P_FRAMES && fp > low && fp + 16 <= top && fp % 8 == 0) {
+        uint64_t *f = (uint64_t *)fp;
+        uint64_t back = f[1];
+#ifdef __arm64__
+        back &= 0x0000FFFFFFFFFFFFULL;
+#endif
+        if (!back) break;
+        at[n++] = back;
+        low = fp;
+        fp = f[0];
+    }
+    return n;
+}
+static void sq_p_put(int kind, uint32_t thread, int64_t weight, uint32_t count, const uint64_t *at, int n) {
+    SqPRecord *r = sq_p_record(kind, thread, n);
+    if (!r) return;
+    memcpy(r->at, at, (size_t)n * 8);
+    r->weight = weight;
+    r->count = count;
+    r->n = (uint16_t)n;
+}
+#ifdef __APPLE__
+// The timers of a Mac look at the time only when a thread enters the system, so they would see nothing
+// but system calls. Here a thread of our own stops each one that is running, looks, and lets it go on.
+typedef struct {
+    mach_port_t port;
+    uint32_t id;
+    uintptr_t top;
+} SqPThread;
+static pthread_mutex_t sq_p_lock = PTHREAD_MUTEX_INITIALIZER;
+static SqPThread sq_p_thread[1024];
+
+static void sq_p_look(int64_t took) {
+    pthread_mutex_lock(&sq_p_lock);
+    for (int i = 0; i < 1024; i++) {
+        SqPThread *t = &sq_p_thread[i];
+        if (!t->port) continue;
+        thread_basic_info_data_t x;
+        mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+        if (thread_info(t->port, THREAD_BASIC_INFO, (thread_info_t)&x, &n) || x.run_state != TH_STATE_RUNNING) continue;
+        if (thread_suspend(t->port)) continue;
+        uint64_t at[SQ_P_FRAMES];
+#ifdef __arm64__
+        arm_thread_state64_t s;
+        n = ARM_THREAD_STATE64_COUNT;
+        bool ok = !thread_get_state(t->port, ARM_THREAD_STATE64, (thread_state_t)&s, &n);
+        at[0] = arm_thread_state64_get_pc(s);
+        at[1] = arm_thread_state64_get_lr(s) & 0x0000FFFFFFFFFFFFULL;
+        uintptr_t fp = arm_thread_state64_get_fp(s), sp = arm_thread_state64_get_sp(s);
+#else
+        x86_thread_state64_t s;
+        n = x86_THREAD_STATE64_COUNT;
+        bool ok = !thread_get_state(t->port, x86_THREAD_STATE64, (thread_state_t)&s, &n);
+        uintptr_t fp = s.__rbp, sp = s.__rsp;
+        at[0] = s.__rip;
+        at[1] = ok && sp + 8 <= t->top ? *(uint64_t *)sp : 0;
+#endif
+        int k = ok ? sq_p_walk(at, 2, fp, sp - 1, t->top) : 0;
+        thread_resume(t->port);
+        if (k) sq_p_put(SQ_P_CPU, t->id, took, 1, at, k);
+    }
+    pthread_mutex_unlock(&sq_p_lock);
+}
+#else
+static void sq_p_on_tick(int sig SQ_UNUSED, siginfo_t *info SQ_UNUSED, void *ctx) {
+    if (!sq_p_me.top) return;
+    int e = errno;
+    ucontext_t *u = ctx;
+    uint64_t at[SQ_P_FRAMES];
+#if defined(__aarch64__)
+    uintptr_t fp = u->uc_mcontext.regs[29], sp = u->uc_mcontext.sp;
+    at[0] = u->uc_mcontext.pc;
+    at[1] = u->uc_mcontext.regs[30];
+#elif defined(__x86_64__)
+    uintptr_t fp = (uintptr_t)u->uc_mcontext.gregs[REG_RBP], sp = (uintptr_t)u->uc_mcontext.gregs[REG_RSP];
+    at[0] = (uint64_t)u->uc_mcontext.gregs[REG_RIP];
+    at[1] = sp + 8 <= sq_p_me.top ? *(uint64_t *)sp : 0;
+#else
+#error "squidc profile does not know this processor"
+#endif
+    sq_p_put(SQ_P_CPU, sq_p_me.id, SQ_P_TICK, 1, at, sq_p_walk(at, 2, fp, sp - 1, sq_p_me.top));
+    errno = e;
+}
+#endif
+/// Something of a certain size happened here. Only some are written down, each for all since the last.
+__attribute__((noinline)) void sq_profile_note(int kind, int64_t weight, int64_t every) {
+    if (!sq_p_me.top) return;
+    int64_t *until = &sq_p_me.sum[kind].until;
+    if (*until == 0) *until = 1 + (int64_t)(sq_p_me.rand % (uint64_t)every);
+    sq_p_me.sum[kind].weight += weight;
+    sq_p_me.sum[kind].count++;
+    if (sq_p_me.sum[kind].weight < *until) return;
+    uint64_t at[SQ_P_FRAMES] = {(uint64_t)__builtin_return_address(0), 0};
+    uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
+    sq_p_put(kind, sq_p_me.id, sq_p_me.sum[kind].weight, sq_p_me.sum[kind].count, at, sq_p_walk(at, 2, fp, fp - 1, sq_p_me.top));
+    sq_p_me.sum[kind].weight = 0;
+    sq_p_me.sum[kind].count = 0;
+    // At even distances, a program that repeats itself would show the same place each time.
+    sq_p_me.rand = sq_p_me.rand * 6364136223846793005ULL + 1442695040888963407ULL;
+    *until = every / 2 + (int64_t)((sq_p_me.rand >> 20) % (uint64_t)every);
+}
+
+void sq_profile_thread(void) {
+    if (!sq_p_file || sq_p_me.top) return;
+    pthread_t self = pthread_self();
+    sq_p_me.id = (uint32_t)++sq_p_file->threads;
+    sq_p_me.rand = sq_p_me.id * 0x9E3779B97F4A7C15ULL;
+    uintptr_t top;
+#ifdef __APPLE__
+    top = (uintptr_t)pthread_get_stackaddr_np(self);
+    pthread_mutex_lock(&sq_p_lock);
+    int i = 0;
+    while (i < 1023 && sq_p_thread[i].port) i++;
+    sq_p_thread[i] = (SqPThread){pthread_mach_thread_np(self), sq_p_me.id, top};
+    pthread_mutex_unlock(&sq_p_lock);
+#else
+    pthread_attr_t a;
+    void *low = 0;
+    size_t size = 0;
+    if (!pthread_getattr_np(self, &a)) {
+        pthread_attr_getstack(&a, &low, &size);
+        pthread_attr_destroy(&a);
+    }
+    top = (uintptr_t)low + size;
+    // A timer for the whole process would often stop the wrong thread.
+    struct sigevent e = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = SIGPROF};
+    e.sigev_notify_thread_id = (pid_t)syscall(SYS_gettid);
+    struct itimerspec every = {{0, SQ_P_TICK}, {0, SQ_P_TICK}};
+    sq_p_me.timed = !timer_create(CLOCK_THREAD_CPUTIME_ID, &e, &sq_p_me.timer) && !timer_settime(sq_p_me.timer, 0, &every, 0);
+#endif
+    sq_p_me.top = top;
+}
+void sq_profile_thread_end(void) {
+#ifdef __APPLE__
+    pthread_mutex_lock(&sq_p_lock);
+    for (int i = 0; i < 1024; i++)
+        if (sq_p_thread[i].port && sq_p_thread[i].id == sq_p_me.id) sq_p_thread[i].port = 0;
+    pthread_mutex_unlock(&sq_p_lock);
+#else
+    if (sq_p_me.timed) timer_delete(sq_p_me.timer);
+    sq_p_me.timed = false;
+#endif
+    sq_p_me.top = 0;
+}
+
+/// Writes down which function of which library an address is in; squidc cannot find out later.
+static void sq_p_name(uint64_t at, uint64_t low, uint64_t high) {
+    static uint64_t seen[SQ_P_NAMES];
+    if (!at || (at >= low && at < high)) return;
+    size_t i = (size_t)((at * 0x9E3779B97F4A7C15ULL) >> 52), k = 0;
+    for (; seen[i] && k < SQ_P_NAMES / 2; i = (i + 1) % SQ_P_NAMES, k++)
+        if (seen[i] == at) return;
+    if (seen[i]) return;
+    seen[i] = at;
+    Dl_info d;
+    if (!dladdr((void *)(uintptr_t)at, &d) || !d.dli_fname) return;
+    const char *file = strrchr(d.dli_fname, '/') ? strrchr(d.dli_fname, '/') + 1 : d.dli_fname;
+    char text[256];
+    int n = snprintf(text, sizeof text, "%s\n%s", file, d.dli_sname ? d.dli_sname : "");
+    if (n >= (int)sizeof text) n = sizeof text - 1;
+    SqPRecord *r = sq_p_record(SQ_P_NAME, 0, 1 + (n + 8) / 8);
+    if (!r) return;
+    r->at[0] = at;
+    memset(&r->at[1], 0, (size_t)(n + 8) / 8 * 8);
+    memcpy(&r->at[1], text, (size_t)n);
+    r->n = 1;
+}
+static uint64_t sq_p_low, sq_p_high;
+static void *sq_p_main(void *p SQ_UNUSED) {
+    int64_t read = sizeof(SqPFile);
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    for (int tick = 0;; tick++) {
+#ifdef __APPLE__
+        for (int i = 0; i < 10; i++) {
+            double before = sq_seconds();
+            nanosleep(&(struct timespec){0, SQ_P_TICK}, 0);
+            sq_p_look((int64_t)((sq_seconds() - before) * 1e9));
+        }
+#else
+        nanosleep(&(struct timespec){0, 10000000}, 0);
+#endif
+        struct timespec cpu;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+        sq_p_file->cpu = (double)cpu.tv_sec + (double)cpu.tv_nsec / 1e9;
+        sq_p_file->end = sq_seconds();
+        while (read < sq_p_file->used) {
+            SqPRecord *r = (SqPRecord *)((char *)sq_p_file + read);
+            // One that is still being written gets another chance.
+            if (!r->size || (!r->n && tick % 32)) break;
+            if (r->kind != SQ_P_NAME)
+                for (int i = 0; i < r->n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
+            read += r->size;
+        }
+    }
+    return 0;
+}
+static void sq_profile_start(void) {
+    const char *path = getenv("SQUID_PROFILE_FILE");
+    int fd = path ? open(path, O_RDWR | O_CLOEXEC) : -1;
+    if (fd < 0 || ftruncate(fd, SQ_P_SIZE)) return;
+    unsetenv("SQUID_PROFILE_FILE");
+    SqPFile *f = mmap(0, (size_t)SQ_P_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (f == MAP_FAILED) return;
+    f->used = sizeof *f;
+    f->start = f->end = sq_seconds();
+#ifdef __APPLE__
+    f->slide = (uint64_t)_dyld_get_image_vmaddr_slide(0);
+    unsigned long size = 0;
+    sq_p_low = (uint64_t)getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__TEXT", &size);
+    sq_p_high = sq_p_low + size;
+#else
+    extern const char __executable_start[], etext[];
+    sq_p_low = (uint64_t)(uintptr_t)__executable_start;
+    sq_p_high = (uint64_t)(uintptr_t)etext;
+    f->slide = sq_p_low;
+#endif
+    memcpy(f->magic, "squidp1", 8);
+    sq_p_file = f;
+#ifndef __APPLE__
+    struct sigaction sa = {.sa_sigaction = sq_p_on_tick, .sa_flags = SA_RESTART | SA_SIGINFO};
+    sigfillset(&sa.sa_mask);
+    sigaction(SIGPROF, &sa, 0);
+#endif
+    sq_profile_thread();
+    pthread_t t;
+    // The sampler itself takes no signals that are meant for the program.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    if (!pthread_create(&t, 0, sq_p_main, 0)) pthread_detach(t);
+    pthread_sigmask(SIG_SETMASK, &old, 0);
+}

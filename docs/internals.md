@@ -93,6 +93,25 @@ lock, or say so and trap.
 Blocking calls are fine: threads are real ones. `sq_threads` is false until the first thread starts;
 only `std/task` changes it.
 
+## The profiler
+
+`squidc profile` builds with `-DSQ_PROFILE`, `-g` and `#line` before every line of C, so that the system's
+own `atos` or `addr2line` turns an address into the Squid functions and lines around it, inlined ones too.
+`runtime/profile.c` takes the samples: on a Mac a thread stops each running thread for a moment every
+millisecond, on Linux each thread has a timer that counts its processor time. It follows frame pointers and
+writes the addresses into a file that `profile.zig` reads afterwards, so a program may end in any way.
+`sq_profile_note` counts things other than time; without `SQ_PROFILE` it is nothing.
+
+## Locks and the server
+
+`Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: at most two threads spin for 40 µs, the others sleep, and
+once in a millisecond the one that has waited longest gets the lock. The server has one thread that accepts
+and gives each connection to a worker, which waits for all of its own with one kqueue or epoll. `http_plan`
+decides ten times a second how many workers have connections: all of them, unless there are more than ten
+thousand small requests a second. Then few busy threads do more than many that wake each other.
+A worker that has been in a handler for 20 ms loses its other connections to one that is free.
+`bench/lock.sq` measures the lock, and `examples/load.sq` a server.
+
 ## Tests
 
 `zig build test` runs the compiler's own; `python3 tests/all.py` everything below, in about half a minute.
@@ -106,6 +125,7 @@ only `std/task` changes it.
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients |
+| `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
 
 Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
 `squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.

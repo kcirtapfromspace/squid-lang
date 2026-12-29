@@ -108,6 +108,16 @@ with tempfile.TemporaryDirectory() as tmp:
         f.seek(0, 2), f.write("after\n")
     check("output goes after what is there", log.read_text().startswith("before\n") and log.read_text().endswith("after\n"), log.read_text())
 
+    # This one does not end. C compilers like to think that every loop ends by itself.
+    (tmp / "loop.sq").write_text("fn main() !panic {\n    let x = 1\n    while true { x = x * 7 % 1000 }\n}\n")
+    for how in ("run", "build"):
+        if how == "build": squidc("build", "loop.sq", "-o", "loop", cwd=tmp)
+        try:
+            p = subprocess.run([SQUIDC, "run", "loop.sq"] if how == "run" else ["./loop"], cwd=tmp, env=ENV, capture_output=True, timeout=1.5)
+            check("an endless loop", False, f"{how}: {p}")
+        except subprocess.TimeoutExpired:
+            pass
+
     check("guide", "Squid in one page" in squidc("guide", cwd=tmp))
 
 print("\n".join(bad) if bad else "the command line works")

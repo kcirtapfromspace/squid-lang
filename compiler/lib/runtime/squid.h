@@ -22,6 +22,21 @@
 #include <time.h>
 #include <unistd.h>
 
+// What `squidc profile` counts besides time: bytes asked for, bytes copied because a value had two
+// holders, and nanoseconds spent waiting for a `Mutex`.
+#ifdef SQ_PROFILE
+enum { SQ_ALLOC = 1, SQ_COPY = 2, SQ_WAIT = 3 };
+void sq_profile_note(int kind, int64_t weight, int64_t every);
+void sq_profile_thread(void);
+void sq_profile_thread_end(void);
+static void sq_profile_start(void);
+#else
+#define sq_profile_note(kind, weight, every) ((void)0)
+#define sq_profile_thread() ((void)0)
+#define sq_profile_thread_end() ((void)0)
+#define sq_profile_start() ((void)0)
+#endif
+
 // With SQ_LEAKS, the program counts its heap blocks and says at the end how many were never freed.
 #ifdef SQ_LEAKS
 static _Atomic int64_t sq_live;
@@ -325,11 +340,27 @@ static inline void sq_handle_drop(SqHandle *p) {
 }
 void *sq_handle_new(size_t size, void (*drop)(SqHandle *));
 
+/// A lock for many threads that hold it for microseconds. See squid.c.
+typedef struct SqWaiter SqWaiter;
+typedef struct {
+    _Atomic bool held;
+    /// Threads that try again and again, and threads that sleep.
+    _Atomic int awake, asleep;
+    _Atomic(const void *) holder;
+    pthread_mutex_t door;
+    SqWaiter *first, **last;
+    double given;
+} SqLock;
+void sq_lock_init(SqLock *l);
+void sq_lock_end(SqLock *l);
+/// False when this thread holds it already.
+bool sq_lock(SqLock *l);
+void sq_unlock(SqLock *l);
+
 /// The start of a `Mutex`; the value it guards follows.
 typedef struct {
     SqHandle h;
-    pthread_mutex_t lock;
-    pthread_t holder;
+    SqLock lock;
     const SqType *type;
     char value[] __attribute__((aligned(16)));
 } SqMutex;

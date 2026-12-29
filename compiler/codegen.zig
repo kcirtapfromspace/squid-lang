@@ -16,23 +16,35 @@ const Node = tir.Node;
 const Sema = sema.Sema;
 const Buf = std.ArrayList(u8);
 
-pub const Options = struct { tests: bool = false, filter: ?[]const u8 = null };
+pub const Options = struct {
+    tests: bool = false,
+    filter: ?[]const u8 = null,
+    /// Tells the C compiler which line of the program each line of C comes from.
+    lines: bool = false,
+};
 
-pub const Output = struct { code: []const u8, libs: []const []const u8 };
+pub const Output = struct {
+    code: []const u8,
+    libs: []const []const u8,
+    /// What each C function is called in the program; only with `lines`.
+    names: std.StringHashMapUnmanaged(Name),
+};
+pub const Name = struct { name: []const u8, path: []const u8, line: u32, std_: bool };
 
 fn oom() noreturn {
     @panic("out of memory");
 }
 
 pub fn generate(s: *Sema, options: Options) Output {
-    var g: Gen = .{ .s = s, .a = s.arena };
+    var g: Gen = .{ .s = s, .a = s.arena, .lines = options.lines };
     g.program(options);
     var out: Buf = .empty;
     for ([_][]const u8{
-        "\n// types\n", g.types_out.items, "\n// constants and descriptions\n", g.decls.items,
-        "\n// functions\n", g.protos.items, "\n", g.sites.items, g.descs.items, "\n", g.bodies.items,
+        "\n// types\n",     g.types_out.items, "\n// constants and descriptions\n", g.decls.items,
+        "\n// functions\n", g.protos.items,    "\n",                                g.sites.items,
+        g.descs.items,      "\n",              g.bodies.items,
     }) |part| out.appendSlice(s.arena, part) catch oom();
-    return .{ .code = out.items, .libs = g.libs.keys() };
+    return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
 }
 
 const Gen = struct {
@@ -55,6 +67,8 @@ const Gen = struct {
     consts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     const_order: std.ArrayList(u32) = .empty,
     libs: std.StringArrayHashMapUnmanaged(void) = .empty,
+    lines: bool,
+    names: std.StringHashMapUnmanaged(Name) = .empty,
     n_sites: u32 = 0,
     n_lambdas: u32 = 0,
 
@@ -567,8 +581,9 @@ const Gen = struct {
 
     fn body(g: *Gen, b: *const tir.Body, header: []const u8, prologue: []const u8, drop_env: bool) void {
         _ = drop_env;
-        var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+        var f: Fun = .{ .g = g, .body = b, .ret = b.ret, .at = b.body.span };
         f.setBody(b);
+        if (g.lines) g.note(b, header);
         f.w.appendSlice(g.a, prologue) catch oom();
         for (b.params) |p| {
             const l = b.locals[p];
@@ -581,7 +596,22 @@ const Gen = struct {
         const v = f.expr(b.body);
         if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v, 0));
         f.popFrame(false);
-        g.put(&g.bodies, "{s} {{\n{s}}}\n\n", .{ header, f.w.items });
+        if (g.lines) g.put(&g.bodies, "{s}", .{g.lineMark(b.body.span)});
+        g.put(&g.bodies, "{s} {{\n{s}}}\n{s}\n", .{ header, f.w.items, if (g.lines) "#line 1 \"-\"\n" else "" });
+    }
+
+    fn lineMark(g: *Gen, at: ast.Span) []const u8 {
+        return g.fmt("#line {d} {s}\n", .{ g.s.diags.pos(at.file, at.start).line, g.cString(g.s.diags.files.items[at.file].path) });
+    }
+
+    /// Notes what the C function that starts with `header` is in the program.
+    fn note(g: *Gen, b: *const tir.Body, header: []const u8) void {
+        const end = std.mem.indexOfScalar(u8, header, '(').?;
+        const start = if (std.mem.lastIndexOfAny(u8, header[0..end], " *")) |i| i + 1 else 0;
+        const at = b.body.span;
+        const path = g.s.diags.files.items[at.file].path;
+        const text = if (header[start] == 'l') g.fmt("closure in {s}", .{b.name}) else b.name;
+        g.names.put(g.a, header[start..end], .{ .name = text, .path = path, .line = g.s.diags.pos(at.file, at.start).line, .std_ = std.mem.startsWith(u8, path, "std/") }) catch oom();
     }
 
     fn paramList(g: *Gen, b: *const tir.Body, first: []const u8) []const u8 {
@@ -808,6 +838,8 @@ const Fun = struct {
     text: [][]const u8 = &.{},
     n: u32 = 0,
     is_test: bool = false,
+    /// What the code written now is for.
+    at: ast.Span = .{},
     in_defer: u32 = 0,
 
     fn setBody(f: *Fun, b: *const tir.Body) void {
@@ -821,6 +853,7 @@ const Fun = struct {
     }
 
     fn line(f: *Fun, comptime fm: []const u8, args: anytype) void {
+        if (f.g.lines) f.w.appendSlice(f.g.a, f.g.lineMark(f.at)) catch oom();
         for (0..f.frames.items.len) |_| f.w.appendSlice(f.g.a, "    ") catch oom();
         if (f.frames.items.len == 0) f.w.appendSlice(f.g.a, "    ") catch oom();
         f.g.put(&f.w, fm ++ "\n", args);
@@ -1062,6 +1095,15 @@ const Fun = struct {
 
     fn statement(f: *Fun, s: tir.Stmt) void {
         const g = f.g;
+        f.at = switch (s) {
+            .let_ => |l| l.value.span,
+            .let_pattern => |l| l.value.span,
+            .assign => |a| a.span,
+            .expr, .defer_ => |e| e.span,
+            .while_ => |w| if (w.conds.len > 0) w.conds[0].node.span else w.body.span,
+            .for_range => |r| r.from.span,
+            .for_each => |e| e.iter.span,
+        };
         switch (s) {
             .let_ => |l| {
                 const local = f.body.locals[l.local];
@@ -1366,6 +1408,9 @@ const Fun = struct {
 
     fn expr(f: *Fun, n: *const Node) Val {
         const g = f.g;
+        const at = f.at;
+        f.at = n.span;
+        defer f.at = at;
         const s = g.s;
         switch (n.kind) {
             .bad => return plain(n.ty, "0"),
@@ -1701,8 +1746,22 @@ const Fun = struct {
 
     fn opText(op: tir.BinOp) []const u8 {
         return switch (op) {
-            .add => "+", .sub => "-", .mul => "*", .div => "/", .rem => "%", .bit_and => "&", .bit_or => "|", .bit_xor => "^",
-            .shl => "<<", .shr => ">>", .eq => "==", .ne => "!=", .lt => "<", .le => "<=", .gt => ">", .ge => ">=",
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .rem => "%",
+            .bit_and => "&",
+            .bit_or => "|",
+            .bit_xor => "^",
+            .shl => "<<",
+            .shr => ">>",
+            .eq => "==",
+            .ne => "!=",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
         };
     }
 

@@ -65,11 +65,13 @@ void sq_trap_convert(const SqSite *site, const char *to) {
 // ---- memory
 
 void *sq_alloc(size_t n) {
+    sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
     void *p = malloc(n);
     if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
     return p;
 }
 void *sq_realloc(void *p, size_t n) {
+    sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
     p = realloc(p, n);
     if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
     return p;
@@ -184,6 +186,7 @@ char *sq_str_grow(SqStr *s, int64_t n) {
         s->ptr = b->data;
         return b->data + s->len;
     }
+    if (b) sq_profile_note(SQ_COPY, s->len, 1 << 16);
     SqStr r = sq_str_new(0, cap);
     if (s->len) memcpy((char *)r.ptr, s->ptr, (size_t)s->len);
     r.len = s->len;
@@ -371,10 +374,33 @@ static bool sq_parse_i(SqStr s, int64_t *out) {
     return true;
 }
 static bool sq_parse_f(SqStr s, double *out) {
+    // Most numbers are short. Below 2^53 and 10^22, both are exact, so one division rounds as it should.
+    static const double power[] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                   1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    bool neg = s.len > 0 && s.ptr[0] == '-', point = false;
+    uint64_t m = 0;
+    int digits = 0, after = 0;
+    int64_t i = neg || (s.len > 0 && s.ptr[0] == '+');
+    for (; i < s.len && m < (UINT64_C(1) << 53) / 10; i++) {
+        char c = s.ptr[i];
+        if (c >= '0' && c <= '9') {
+            m = m * 10 + (uint64_t)(c - '0');
+            digits++;
+            after += point;
+        } else if (c == '.' && !point) point = true;
+        else break;
+    }
+    if (i == s.len && digits > 0 && after <= 22) {
+        double x = (double)m / power[after];
+        *out = neg ? -x : x;
+        return true;
+    }
     char buf[512];
     if (s.len == 0 || s.len >= (int64_t)sizeof buf) return false;
-    for (int64_t i = 0; i < s.len; i++)
-        if (!strchr("0123456789+-.eE", s.ptr[i]) || !s.ptr[i]) return false;
+    for (i = 0; i < s.len; i++) {
+        char c = s.ptr[i];
+        if (!(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E') return false;
+    }
     memcpy(buf, s.ptr, (size_t)s.len);
     buf[s.len] = 0;
     char *end;
@@ -599,6 +625,7 @@ void sq_vec_free(void *p, const SqType *t) {
     free(v);
 }
 SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
+    sq_profile_note(SQ_COPY, v->len * t->size, 1 << 16);
     SqVec *r = sq_vec_with(cap < 1 ? 1 : cap, t);
     memcpy(r->data, v->data, (size_t)v->len * t->size);
     r->len = v->len;
@@ -895,6 +922,7 @@ static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *
         free(m->index);
         free(m);
     } else {
+        sq_profile_note(SQ_COPY, m->len * m->stride, 1 << 16);
         for (int64_t i = 0; i < r->len; i++) {
             sq_retain_as(k, sq_map_key(r, i));
             sq_retain_as(v, sq_map_value(r, i));
@@ -1032,6 +1060,7 @@ static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED)
 }
 /// Each thread needs a stack of its own for reporting that its real one is full.
 static void *sq_guard_stack(void) {
+    sq_profile_thread();
 #ifdef SQ_LEAKS
     return 0; // The address sanitizer has its own.
 #endif
@@ -1040,6 +1069,7 @@ static void *sq_guard_stack(void) {
     return st.ss_sp;
 }
 static void sq_unguard_stack(void *p) {
+    sq_profile_thread_end();
     if (!p) return;
     stack_t st = {.ss_flags = SS_DISABLE, .ss_size = 65536};
     sigaltstack(&st, 0);
@@ -1052,6 +1082,7 @@ void sq_start(int argc, char **argv) {
     if (fd < 0 || read(fd, &sq_seed, 8) != 8) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
     if (fd >= 0) close(fd);
     signal(SIGPIPE, SIG_IGN);
+    sq_profile_start();
     // Ignored, as a parent may have left it, children would be gone before anyone can ask how they ended.
     signal(SIGCHLD, SIG_DFL);
     sq_guard_stack();
@@ -1082,13 +1113,137 @@ int sq_finish(int code) {
     return code;
 }
 
-// ---- tests: each in a process of its own, several at a time
-
+/// By a clock that nobody sets.
 static double sq_seconds(void) {
+#ifdef __APPLE__
+    return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9; // The plain one is ten times as slow.
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+#endif
 }
+
+// ---- a lock
+
+// Putting a thread to sleep and waking it takes longer than most locks are held. When each holder had to
+// wake the next one, a server with one lock would mostly wait for that. So one or two threads stay awake
+// and try again and again for a few microseconds, and only the others sleep.
+
+struct SqWaiter {
+    SqWaiter *next;
+    pthread_cond_t wake;
+    double since;
+    /// Taken off the list; with `mine`, the lock has been given to it.
+    bool up, mine;
+};
+enum { SQ_AWAKE = 2 };
+/// How many seconds this thread has waited for locks so far.
+static _Thread_local double sq_waited;
+
+void sq_lock_init(SqLock *l) {
+    *l = (SqLock){0};
+    l->last = &l->first;
+    pthread_mutex_init(&l->door, 0);
+}
+void sq_lock_end(SqLock *l) { pthread_mutex_destroy(&l->door); }
+static inline bool sq_lock_try(SqLock *l) {
+    bool no = false;
+    return !atomic_load_explicit(&l->held, memory_order_relaxed) && atomic_compare_exchange_strong(&l->held, &no, true);
+}
+static bool sq_lock_spin(SqLock *l) {
+    static _Atomic long cores;
+    if (!cores) cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores < 2) return false;
+    double until = sq_seconds() + 40e-6;
+    do
+        for (int i = 0; i < 64; i++) {
+            if (sq_lock_try(l)) return true;
+#ifdef __aarch64__
+            __asm__ volatile("isb");
+#elif defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        }
+    while (sq_seconds() < until);
+    return false;
+}
+static void sq_lock_wait(SqLock *l) {
+    SqWaiter w = {.since = sq_seconds()};
+    // Whoever wakes a thread has counted it as awake.
+    for (bool woken = false;; woken = true) {
+        if (woken || l->awake < SQ_AWAKE) {
+            if (!woken) l->awake++;
+            bool got = sq_lock_spin(l);
+            l->awake--;
+            if (got) break;
+        }
+        pthread_mutex_lock(&l->door);
+        l->asleep++;
+        // From here on, `sq_unlock` sees that someone sleeps. It may have looked just before.
+        if (sq_lock_try(l)) {
+            l->asleep--;
+            pthread_mutex_unlock(&l->door);
+            break;
+        }
+        if (!woken) pthread_cond_init(&w.wake, 0);
+        w.up = false;
+        w.next = woken ? l->first : 0;
+        if (woken) l->first = &w; // It has waited longest.
+        else *l->last = &w;
+        if (!w.next) l->last = &w.next;
+        while (!w.up) pthread_cond_wait(&w.wake, &l->door);
+        pthread_mutex_unlock(&l->door);
+        if (w.mine) break;
+    }
+    if (w.up) pthread_cond_destroy(&w.wake);
+}
+bool sq_lock(SqLock *l) {
+    static _Thread_local char me;
+    if (!sq_lock_try(l)) {
+        if (l->holder == &me) return false;
+        double start = sq_seconds();
+        sq_lock_wait(l);
+        double took = sq_seconds() - start;
+        sq_waited += took;
+        sq_profile_note(SQ_WAIT, (int64_t)(took * 1e9), 100000);
+    }
+    atomic_store_explicit(&l->holder, &me, memory_order_relaxed);
+    return true;
+}
+static void sq_lock_wake(SqLock *l, bool mine) {
+    SqWaiter *w = l->first;
+    l->first = w->next;
+    if (!w->next) l->last = &l->first;
+    l->asleep--;
+    if (!mine) l->awake++;
+    w->mine = mine;
+    w->up = true;
+    pthread_cond_signal(&w->wake);
+}
+void sq_unlock(SqLock *l) {
+    atomic_store_explicit(&l->holder, 0, memory_order_relaxed);
+    bool open = !l->asleep;
+    if (open) {
+        l->held = false;
+        if (!l->asleep) return;
+    }
+    pthread_mutex_lock(&l->door);
+    // Threads that come at the right moment could keep one that sleeps from ever getting the lock. So
+    // once in a millisecond it is given to the one that has waited longest, if that is as long.
+    double now = open || !l->first ? 0 : sq_seconds();
+    if (now && now - l->first->since > 1e-3 && now - l->given > 1e-3) {
+        l->given = now;
+        sq_lock_wake(l, true);
+    } else {
+        if (!open) l->held = false;
+        if (l->first && l->awake < SQ_AWAKE) sq_lock_wake(l, false);
+    }
+    pthread_mutex_unlock(&l->door);
+}
+
+// ---- tests: each in a process of its own, several at a time
+
 const SqSite *sq_failed_at;
 int sq_run_tests(const SqTest *tests, int n) {
     typedef struct { pid_t pid; int out; double start, end; int status; } Run;

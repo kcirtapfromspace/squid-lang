@@ -2,6 +2,11 @@
 #include "squid.h"
 #include <curl/curl.h>
 #include <poll.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#else
+#include <sys/event.h>
+#endif
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #include <netinet/in.h>
@@ -223,6 +228,13 @@ typedef struct {
     const SqType *field;
     unsigned epoch;
     HttpWorker *workers;
+    /// How many of them have connections; see `http_plan`.
+    atomic_int active;
+    struct {
+        int64_t requests;
+        double worked, slow;
+        int calm;
+    } plan;
 } HttpServer;
 typedef struct {
     SqHandle h;
@@ -293,11 +305,7 @@ static void http_interrupt(int signo) {
     if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) old->sa_handler(signo);
 }
 static bool http_stopping(HttpServer *s) { return s->stop || s->epoch != http_epoch || sq_stop_flag; }
-static int64_t http_now(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
+static int64_t http_now(void) { return (int64_t)(sq_seconds() * 1000); }
 
 typedef struct {
     enum { HTTP_START, HTTP_FIELDS, HTTP_FIXED, HTTP_SIZE, HTTP_CHUNK, HTTP_CRLF, HTTP_TRAILERS } state;
@@ -307,27 +315,43 @@ typedef struct {
     size_t head_bytes;
     uint64_t left;
 } HttpRequest;
-typedef struct {
+typedef struct HttpConn HttpConn;
+struct HttpConn {
+    int fd;
+    /// Its place in the worker's list.
+    int at;
+    HttpConn *next;
     HttpRequest req;
     SqStr in, out;
     size_t scan, sent;
     int64_t deadline;
+    /// Waits until it can write, not for something to read.
+    bool writing;
     bool closing;
     /// The request was refused and more of it may come. Closing with that unread would make the system
     /// send a reset, which can overtake the reply; so it is read and dropped for a while.
     bool linger;
-} HttpConn;
-/// A thread and its connections, from 1 on; 0 is for new ones.
+};
+/// A thread and its connections.
 struct HttpWorker {
     HttpServer *s;
-    /// Free only while a handler runs.
+    /// The system's list of what to wait for: a kqueue or an epoll.
+    int queue;
+    /// Free only while a handler runs. Then others can take over the connections that wait.
     pthread_mutex_t lock;
-    struct pollfd *fds;
-    HttpConn *cs;
+    HttpConn **cs;
     int n, cap;
-    /// The connection that the handler runs for. The others can be taken over: their descriptor becomes -1.
-    int at;
+    /// The one that the handler runs for.
+    _Atomic(HttpConn *) serving;
+    bool taken;
     int64_t woke;
+    /// Connections that the accepting thread has added, and all of them together.
+    pthread_mutex_t gate;
+    _Atomic(HttpConn *) fresh;
+    atomic_int load;
+    /// So far: requests, and seconds of work without waiting for locks, in all and in slow handlers.
+    _Atomic int64_t requests;
+    _Atomic double worked, slow;
 };
 static void http_clear(HttpRequest *q, const SqType *t) {
     sq_str_drop(q->method);
@@ -629,10 +653,15 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
     if (c->in.len && p != base) memmove(base, p, c->in.len);
     if (done) {
         typedef SqHandle *(*Handler)(SqEnv *, SqStr, SqStr, SqVec *, SqVec *);
-        w->at = (int)(c - w->cs);
+        w->serving = c;
+        double start = sq_seconds() - sq_waited;
         pthread_mutex_unlock(&w->lock);
         SqHandle *h = ((Handler)s->handler.fn)(s->handler.env, q->method, q->target, q->fields, q->body);
         pthread_mutex_lock(&w->lock);
+        w->serving = NULL;
+        double took = sq_seconds() - sq_waited - start;
+        if (took > 2e-3) w->slow += took;
+        w->requests++;
         if (http_stopping(s) && http_now() >= s->drain_until) {
             sq_handle_drop(h);
             c->closing = true;
@@ -647,8 +676,9 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
     return 0;
 }
 
-static bool http_io(HttpWorker *w, HttpConn *c, int fd, bool ready) {
+static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     HttpServer *s = w->s;
+    int fd = c->fd;
     int64_t now = http_now();
     if (c->linger && !c->out.len) {
         char rest[8192];
@@ -705,98 +735,227 @@ static bool http_io(HttpWorker *w, HttpConn *c, int fd, bool ready) {
         if (!c->out.len) return !c->closing;
     }
 }
-static void http_forget(HttpConn *c, const SqType *t, int fd) {
-    close(fd);
-    http_clear(&c->req, t);
-    sq_str_drop(c->in);
-    sq_str_drop(c->out);
+// ---- waiting for many connections
+
+#ifdef __linux__
+typedef struct epoll_event HttpEvent;
+static int http_queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
+static void http_watch(int queue, HttpConn *c, bool first) {
+    struct epoll_event e = {.events = c->writing ? EPOLLOUT : EPOLLIN, .data.ptr = c};
+    epoll_ctl(queue, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, c->fd, &e);
 }
-static void http_add(HttpWorker *w, struct pollfd fd, HttpConn c) {
+static void http_unwatch(int queue, HttpConn *c) { epoll_ctl(queue, EPOLL_CTL_DEL, c->fd, NULL); }
+static int http_wait(int queue, HttpEvent *e, int n, int ms) { return epoll_wait(queue, e, n, ms); }
+static HttpConn *http_ready(HttpEvent *e) { return e->data.ptr; }
+#else
+typedef struct kevent HttpEvent;
+static int http_queue(void) { return kqueue(); }
+static void http_watch(int queue, HttpConn *c, bool first) {
+    struct kevent e[2];
+    EV_SET(&e[0], c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, c);
+    EV_SET(&e[1], c->fd, c->writing ? EVFILT_READ : EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    kevent(queue, e, first ? 1 : 2, NULL, 0, NULL);
+}
+static void http_unwatch(int queue, HttpConn *c) {
+    struct kevent e;
+    EV_SET(&e, c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent(queue, &e, 1, NULL, 0, NULL);
+}
+static int http_wait(int queue, HttpEvent *e, int n, int ms) {
+    return kevent(queue, NULL, 0, e, n, &(struct timespec){0, ms * 1000000L});
+}
+static HttpConn *http_ready(HttpEvent *e) { return e->udata; }
+#endif
+
+static void http_add(HttpWorker *w, HttpConn *c) {
     if (w->n == w->cap) {
         w->cap = w->cap ? w->cap * 2 : 32;
-        w->fds = sq_realloc(w->fds, w->cap * sizeof *w->fds);
         w->cs = sq_realloc(w->cs, w->cap * sizeof *w->cs);
     }
-    fd.revents = 0;
-    w->fds[w->n] = fd;
+    c->at = w->n;
     w->cs[w->n++] = c;
+}
+static void http_forget(HttpWorker *w, HttpConn *c) {
+    w->cs[c->at] = w->cs[--w->n];
+    w->cs[c->at]->at = c->at;
+    w->load--;
+    http_unwatch(w->queue, c);
+    close(c->fd);
+    http_clear(&c->req, w->s->field);
+    sq_str_drop(c->in);
+    sq_str_drop(c->out);
+    free(c);
+}
+/// Puts what the accepting thread added to `from` into the list of `w`.
+static void http_adopt(HttpWorker *w, HttpWorker *from) {
+    if (!from->fresh) return;
+    pthread_mutex_lock(&from->gate);
+    HttpConn *c = from->fresh;
+    from->fresh = NULL;
+    pthread_mutex_unlock(&from->gate);
+    while (c) {
+        HttpConn *next = c->next;
+        http_add(w, c);
+        if (w != from) {
+            http_unwatch(from->queue, c);
+            from->load--;
+            w->load++;
+            http_watch(w->queue, c, true);
+        }
+        c = next;
+    }
 }
 /// Takes over what waits for a thread that has been in handlers for a while. Without this, one slow answer
 /// holds up everyone who happens to be on the same thread, while other threads have nothing to do.
 static void http_relieve(HttpWorker *w, int64_t now) {
     for (int k = 0; k < w->s->threads; k++) {
         HttpWorker *o = w->s->workers + k;
-        if (o == w || pthread_mutex_trylock(&o->lock)) continue;
-        for (int i = 1; i < o->n && now - o->woke > 20; i++)
-            if (i != o->at && o->fds[i].fd >= 0) {
-                http_add(w, o->fds[i], o->cs[i]);
-                o->fds[i].fd = -1;
+        if (o == w || !o->serving || pthread_mutex_trylock(&o->lock)) continue;
+        HttpConn *busy = o->serving;
+        if (busy && now - o->woke > 20) {
+            for (int i = 0; i < o->n; i++) {
+                HttpConn *c = o->cs[i];
+                if (c == busy) continue;
+                http_unwatch(o->queue, c);
+                o->load--;
+                http_add(w, c);
+                w->load++;
+                http_watch(w->queue, c, true);
             }
+            busy->at = 0;
+            o->cs[0] = busy;
+            o->n = 1;
+            o->taken = true;
+            http_adopt(w, o);
+        }
         pthread_mutex_unlock(&o->lock);
     }
+}
+static void http_step(HttpWorker *w, HttpConn *c, bool ready) {
+    if ((http_stopping(w->s) && !c->out.len) || !http_io(w, c, ready)) return http_forget(w, c);
+    if (c->writing == (c->out.len > 0)) return;
+    c->writing = !c->writing;
+    http_watch(w->queue, c, false);
+}
+/// The active thread that has the least to do.
+static HttpWorker *http_least(HttpServer *s) {
+    HttpWorker *best = s->workers;
+    for (int i = 0, least = INT_MAX, n = s->active; i < n; i++) {
+        HttpWorker *w = s->workers + i;
+        int load = w->load + (w->serving ? 1 << 20 : 0);
+        if (load >= least) continue;
+        least = load;
+        best = w;
+    }
+    return best;
+}
+static void http_give(HttpWorker *to, HttpConn *c) {
+    to->load++;
+    // Nobody can adopt it, and perhaps close it, before it is watched.
+    pthread_mutex_lock(&to->gate);
+    c->next = to->fresh;
+    to->fresh = c;
+    http_watch(to->queue, c, true);
+    pthread_mutex_unlock(&to->gate);
+}
+/// Gives connections away when others have fewer, and all of them when this thread is not active.
+static void http_share(HttpWorker *w) {
+    HttpServer *s = w->s;
+    int all = 0, n = s->active;
+    for (int i = 0; i < s->threads; i++) all += s->workers[i].load;
+    int fair = w - s->workers < n ? (all + n - 1) / n : 0;
+    while (w->n > fair) {
+        HttpWorker *to = http_least(s);
+        if (to == w || (fair && to->load >= fair)) return;
+        HttpConn *c = w->cs[--w->n];
+        w->load--;
+        http_unwatch(w->queue, c);
+        http_give(to, c);
+    }
+}
+/// Decides how many threads have connections. Normally all do, so that no request waits for another. But
+/// with very many small requests, threads would mostly fall asleep, wake each other and wait for the same
+/// locks. Then as few do it as can.
+static void http_plan(HttpServer *s, double seconds) {
+    static const double full = 0.6;
+    int64_t requests = 0;
+    double worked = 0, slow = 0;
+    for (int i = 0; i < s->threads; i++) {
+        requests += s->workers[i].requests;
+        worked += s->workers[i].worked;
+        slow += s->workers[i].slow;
+    }
+    double rate = (double)(requests - s->plan.requests) / seconds, cores = (worked - s->plan.worked) / seconds;
+    bool small = rate > 10000 && slow - s->plan.slow < 0.2 * (worked - s->plan.worked);
+    s->plan.requests = requests;
+    s->plan.worked = worked;
+    s->plan.slow = slow;
+    int want = small ? 1 + (int)(cores / full) : s->threads;
+    if (want > s->threads) want = s->threads;
+    // More at once, fewer only when it stays so.
+    if (want >= s->active) s->plan.calm = 0;
+    else if (++s->plan.calm < 4) return;
+    s->active = want;
 }
 static void *http_worker(void *arg) {
     HttpWorker *w = arg;
     HttpServer *s = w->s;
     void *stack = sq_guard_stack();
+    HttpEvent events[256];
     pthread_mutex_lock(&w->lock);
-    http_add(w, (struct pollfd){s->fd, POLLIN, 0}, (HttpConn){0});
-    for (int64_t accept_at = 0, look_at = 0;;) {
+    for (int64_t look_at = 0;;) {
         bool stop = http_stopping(s);
         int64_t now = http_now();
-        if (stop && (now >= s->drain_until || w->n == 1)) break;
-        if (!stop && now >= look_at) {
-            http_relieve(w, now);
-            look_at = now + 50;
+        if (stop && (now >= s->drain_until || (!w->n && !w->fresh))) break;
+        int n = http_wait(w->queue, events, 256, stop ? 1 : 50);
+        w->woke = http_now();
+        double start = sq_seconds() - sq_waited;
+        http_adopt(w, w);
+        // Another thread may take the rest over while a handler runs. It will be told of them again.
+        w->taken = false;
+        for (int i = 0; i < n && !w->taken; i++) http_step(w, http_ready(&events[i]), true);
+        w->worked += sq_seconds() - sq_waited - start;
+        // What came while a handler ran is in time: only the next round sees it.
+        now = w->woke;
+        if ((now < look_at || n == 256) && !http_stopping(s)) continue;
+        look_at = now + 50;
+        for (int i = w->n - 1; i >= 0; i--)
+            if (http_stopping(s) || now >= w->cs[i]->deadline) http_step(w, w->cs[i], false);
+        http_share(w);
+        http_relieve(w, now);
+    }
+    http_adopt(w, w);
+    while (w->n) http_forget(w, w->cs[w->n - 1]);
+    free(w->cs);
+    pthread_mutex_unlock(&w->lock);
+    sq_unguard_stack(stack);
+    return NULL;
+}
+static void http_accept_all(HttpServer *s) {
+    struct pollfd p = {s->fd, POLLIN, 0};
+    double planned = sq_seconds();
+    while (!http_stopping(s)) {
+        double now = sq_seconds();
+        if (now - planned > 0.1) {
+            http_plan(s, now - planned);
+            planned = now;
         }
-        w->fds[0].fd = stop || now < accept_at ? -1 : s->fd;
-        int rc = poll(w->fds, w->n, stop ? 1 : 50);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            s->error = errno;
-            s->stop = true;
-            break;
-        }
-        w->woke = now = http_now();
-        for (int i = w->n - 1; i > 0; i--) {
-            HttpConn *c = w->cs + i;
-            struct pollfd *p = w->fds + i;
-            if (p->fd >= 0) {
-                if (!stop && !p->revents && now < c->deadline) continue;
-                if ((!http_stopping(s) || c->out.len) && http_io(w, c, p->fd, p->revents != 0)) {
-                    p->events = c->out.len ? POLLOUT : POLLIN;
-                    continue;
-                }
-                http_forget(c, s->field, p->fd);
-            }
-            w->n--;
-            *c = w->cs[w->n];
-            *p = w->fds[w->n];
-        }
-        if (http_stopping(s) || !w->fds[0].revents) continue;
+        if (poll(&p, 1, 10) <= 0) continue;
         int fd = net_accept(s->fd);
         if (fd >= 0) {
             int one = 1, unsent = 65536;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             // With megabytes waiting in the system, a slow client would seem to have stopped reading.
             setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
-            http_add(w, (struct pollfd){fd, POLLIN, 0}, (HttpConn){.deadline = now + s->idle});
-        } else if (http_stopping(s) || errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) {
-            continue;
+            HttpConn *c = sq_alloc(sizeof *c);
+            *c = (HttpConn){.fd = fd, .deadline = http_now() + s->idle};
+            http_give(http_least(s), c);
         } else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
             s->error = errno;
             s->stop = true;
-        } else
-            accept_at = now + 50; // Out of descriptors or memory. Others will give theirs back.
+        } else if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED)
+            poll(NULL, 0, 50); // Out of descriptors or memory. Others will give theirs back.
     }
-    for (int i = 1; i < w->n; i++)
-        if (w->fds[i].fd >= 0) http_forget(w->cs + i, s->field, w->fds[i].fd);
-    w->n = 0;
-    free(w->cs);
-    free(w->fds);
-    pthread_mutex_unlock(&w->lock);
-    sq_unguard_stack(stack);
-    return NULL;
 }
 // Install process-wide signal handlers while at least one server is running.
 static pthread_mutex_t http_signals = PTHREAD_MUTEX_INITIALIZER;
@@ -830,11 +989,14 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     pthread_attr_t attr;
     pthread_t ids[1024];
     s->workers = sq_alloc(s->threads * sizeof *s->workers);
-    for (int i = 0; i < s->threads; i++) {
-        s->workers[i] = (HttpWorker){.s = s};
-        pthread_mutex_init(&s->workers[i].lock, NULL);
-    }
+    s->active = s->threads;
     int n = 0, e = pthread_attr_init(&attr);
+    for (int i = 0; i < s->threads; i++) {
+        s->workers[i] = (HttpWorker){.s = s, .queue = http_queue()};
+        if (s->workers[i].queue < 0 && !e) e = errno;
+        pthread_mutex_init(&s->workers[i].lock, NULL);
+        pthread_mutex_init(&s->workers[i].gate, NULL);
+    }
     if (!e) {
         e = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
         while (!e && n < s->threads && !http_stopping(s)) {
@@ -844,12 +1006,17 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
         pthread_attr_destroy(&attr);
     }
     if (e) s->stop = true;
-    // The caller keeps the shutdown deadline even when all workers are in handlers.
-    while (!http_stopping(s)) poll(NULL, 0, 10);
+    // This thread also keeps the time for stopping, even when all others are in handlers.
+    http_accept_all(s);
     s->drain_until = http_now() + 10000;
     shutdown(s->fd, SHUT_RDWR);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
-    for (int i = 0; i < s->threads; i++) pthread_mutex_destroy(&s->workers[i].lock);
+    for (int i = 0; i < s->threads; i++) {
+        HttpWorker *w = s->workers + i;
+        if (w->queue >= 0) close(w->queue);
+        pthread_mutex_destroy(&w->lock);
+        pthread_mutex_destroy(&w->gate);
+    }
     free(s->workers);
     close(s->fd);
     s->fd = -1;

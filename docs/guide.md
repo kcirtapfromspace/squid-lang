@@ -37,7 +37,9 @@ test "parse" {
 ```
 
 `squidc run file.sq`, `squidc test`, `squidc check --json`, `squidc fix` (applies the fixes the
-compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`.
+compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. `squidc profile file.sq`
+runs a program and says which functions and lines take the time and the memory, where a value was copied
+because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
 
 ## Statements
 

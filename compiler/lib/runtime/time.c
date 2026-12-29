@@ -5,7 +5,7 @@ static double sq_time_clock(clockid_t clock) {
 }
 
 static double sqx_time_now(void) { return sq_time_clock(CLOCK_REALTIME); }
-static double sqx_time_monotonic(void) { return sq_time_clock(CLOCK_MONOTONIC); }
+static double sqx_time_monotonic(void) { return sq_seconds(); }
 
 static int64_t sqx_time_now_ms(void) {
     struct timespec ts;

@@ -4,7 +4,9 @@
 
 typedef struct {
     SqHandle h;
-    pthread_mutex_t lock;
+    SqLock lock;
+    /// How often its holder has locked it: a transaction does so once, and the queries in it again.
+    int depth;
     sqlite3 *db;
     sqlite3_stmt *cache[64];
 } SqlDb;
@@ -13,7 +15,7 @@ static void sql_drop(SqHandle *h) {
     SqlDb *d = (void *)h;
     for (int i = 0; i < 64; i++) sqlite3_finalize(d->cache[i]);
     sqlite3_close(d->db);
-    pthread_mutex_destroy(&d->lock);
+    sq_lock_end(&d->lock);
     free(d);
 }
 static int sql_error(SqStr *msg, int code, const char *why) {
@@ -23,18 +25,7 @@ static int sql_error(SqStr *msg, int code, const char *why) {
 }
 static SqHandle *sqx_sqlite__open(SqStr path, int64_t *code, SqStr *msg) {
     SqlDb *d = sq_handle_new(sizeof *d, sql_drop);
-    pthread_mutexattr_t a;
-    int e = pthread_mutexattr_init(&a);
-    if (!e) {
-        e = pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        if (!e) e = pthread_mutex_init(&d->lock, &a);
-        pthread_mutexattr_destroy(&a);
-    }
-    if (e) {
-        free(d);
-        *code = sql_error(msg, SQLITE_ERROR, strerror(e));
-        return NULL;
-    }
+    sq_lock_init(&d->lock);
     char *p = sq_cstr(path);
     if (!p) {
         *code = sql_error(msg, SQLITE_CANTOPEN, "NUL in path");
@@ -49,8 +40,13 @@ static SqHandle *sqx_sqlite__open(SqStr path, int64_t *code, SqStr *msg) {
     if (rc) *code = sql_error(msg, rc, sqlite3_errmsg(d->db));
     return &d->h;
 }
-static void sqx_sqlite__lock(SqHandle *h) { pthread_mutex_lock(&((SqlDb *)h)->lock); }
-static void sqx_sqlite__unlock(SqHandle *h) { pthread_mutex_unlock(&((SqlDb *)h)->lock); }
+static void sqx_sqlite__lock(SqHandle *h) {
+    sq_lock(&((SqlDb *)h)->lock);
+    ((SqlDb *)h)->depth++;
+}
+static void sqx_sqlite__unlock(SqHandle *h) {
+    if (!--((SqlDb *)h)->depth) sq_unlock(&((SqlDb *)h)->lock);
+}
 static int64_t sqx_sqlite__id(SqHandle *h) {
     sqx_sqlite__lock(h);
     int64_t id = sqlite3_last_insert_rowid(((SqlDb *)h)->db);

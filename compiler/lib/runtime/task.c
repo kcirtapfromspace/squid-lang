@@ -100,24 +100,20 @@ static int64_t sqx_task_cores(void) {
 static void sq_mutex_drop(SqHandle *h) {
     SqMutex *m = (SqMutex *)h;
     sq_drop_as(m->type, m->value);
-    pthread_mutex_destroy(&m->lock);
+    sq_lock_end(&m->lock);
     free(m);
 }
 static SqHandle *sqx_task__mutex(void *x, const SqType *t) {
     SqMutex *m = sq_handle_new(sizeof *m + t->size, sq_mutex_drop);
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK);
-    pthread_mutex_init(&m->lock, &a);
-    pthread_mutexattr_destroy(&a);
+    sq_lock_init(&m->lock);
     m->type = t;
     memcpy(m->value, x, t->size);
     return &m->h;
 }
 static void sqx_task__lock(SqHandle *h, const SqSite *site) {
-    if (pthread_mutex_lock(&((SqMutex *)h)->lock)) sq_trap(site, "this thread holds the lock already");
+    if (!sq_lock(&((SqMutex *)h)->lock)) sq_trap(site, "this thread holds the lock already");
 }
-static void sqx_task__unlock(SqHandle *h) { pthread_mutex_unlock(&((SqMutex *)h)->lock); }
+static void sqx_task__unlock(SqHandle *h) { sq_unlock(&((SqMutex *)h)->lock); }
 
 // ---- Channel
 

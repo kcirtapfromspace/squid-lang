@@ -9,6 +9,7 @@ const parser = @import("parser.zig");
 const format = @import("format.zig");
 const doc = @import("doc.zig");
 const lsp = @import("lsp.zig");
+const profile = @import("profile.zig");
 const Allocator = std.mem.Allocator;
 
 pub const version = "1.0.0-dev";
@@ -21,6 +22,7 @@ const usage =
     \\  squidc run [PATH] [-- ARGS]   build and run
     \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c for its C code
+    \\  squidc profile [PATH] [-- ARGS]  where the time goes   --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
     \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
@@ -47,6 +49,8 @@ const App = struct {
     release: bool = false,
     out: ?[]const u8 = null,
     filter: ?[]const u8 = null,
+    folded: ?[]const u8 = null,
+    names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
     sanitize: bool = false,
     dep_path: ?[]const u8 = null,
     dep_git: ?[]const u8 = null,
@@ -134,11 +138,13 @@ const App = struct {
     /// The whole program as one C file.
     fn cCode(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) !struct { code: []const u8, libs: []const []const u8 } {
         const out = codegen.generate(s, options);
+        app.names = out.names;
         var c: std.ArrayList(u8) = .empty;
         var libs: std.ArrayList([]const u8) = .empty;
         try libs.appendSlice(app.a, out.libs);
         try c.appendSlice(app.a, project.runtime_h);
         try c.appendSlice(app.a, noInclude(project.runtime_c));
+        if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
         for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
             // `// link: curl` on the first line.
             if (std.mem.startsWith(u8, l.c, "// link: ")) {
@@ -162,14 +168,16 @@ const App = struct {
         const c = try app.cCode(p, s, options);
         const cc = app.env.get("SQUID_CC") orelse "cc";
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(app.a, &.{ cc, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-pthread" });
+        // C may assume that every loop ends. A `while true` that only computes would become a trap.
+        try argv.appendSlice(app.a, &.{ cc, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
         if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
+        if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
         if (app.env.get("SQUID_CFLAGS")) |x| {
             var it = std.mem.tokenizeScalar(u8, x, ' ');
             while (it.next()) |f| try argv.append(app.a, f);
         }
         const where = p.modules.items[p.root];
-        const name = p.diags.print("{s}-{x:0>16}{s}", .{ std.fs.path.basename(where.name), std.hash.Wyhash.hash(1, p.join(&.{ p.packages.items[where.package].dir, where.name })), if (options.tests) "-test" else if (app.release) "-release" else "" });
+        const name = p.diags.print("{s}-{x:0>16}{s}", .{ std.fs.path.basename(where.name), std.hash.Wyhash.hash(1, p.join(&.{ p.packages.items[where.package].dir, where.name })), if (options.tests) "-test" else if (options.lines) "-profile" else if (app.release) "-release" else "" });
         const dir = p.join(&.{ app.cacheDir(), "build", name });
         Io.Dir.cwd().createDirPath(app.io, dir) catch |e| fatal("cannot make {s}: {t}", .{ dir, e });
         const c_path = p.join(&.{ dir, "main.c" });
@@ -187,15 +195,18 @@ const App = struct {
         Io.Dir.cwd().deleteFile(app.io, key_path) catch {};
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = c_path, .data = c.code });
         // Built aside, so that a program that is running stays whole.
-        const fresh = p.diags.print("{s}.new", .{bin});
+        // The Mac keeps line numbers in a folder with the program's name, so there the name must be right.
+        const fresh = if (options.lines) bin else p.diags.print("{s}.new", .{bin});
+        if (options.lines) Io.Dir.cwd().deleteFile(app.io, bin) catch {};
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
         for (c.libs) |l| try argv.append(app.a, p.diags.print("-l{s}", .{l}));
+        if (options.lines and @import("builtin").os.tag == .linux) try argv.appendSlice(app.a, &.{ "-ldl", "-lrt" });
         const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set SQUID_CC to another one", .{ cc, e });
         if (r.term != .exited or r.term.exited != 0) {
             std.debug.print("{s}\nsquidc: the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}\n", .{ r.stderr, c_path });
             std.process.exit(3);
         }
-        try Io.Dir.rename(Io.Dir.cwd(), fresh, Io.Dir.cwd(), bin, app.io);
+        if (!options.lines) try Io.Dir.rename(Io.Dir.cwd(), fresh, Io.Dir.cwd(), bin, app.io);
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = key_path, .data = key });
         return bin;
     }
@@ -240,6 +251,92 @@ const App = struct {
         if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
         app.exec(try app.compile(f.p, f.s, .{}));
     }
+
+    fn cmdProfile(app: *App) !void {
+        app.release = true;
+        const f = try app.front(false);
+        if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
+        const bin = try app.compile(f.p, f.s, .{ .lines = true });
+        const file = f.p.diags.print("{s}.{d}", .{ bin, std.posix.system.getpid() });
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = "" });
+        const addresses = f.p.diags.print("{s}.at", .{file});
+        defer for ([_][]const u8{ file, addresses }) |x| Io.Dir.cwd().deleteFile(app.io, x) catch {};
+        var env = try app.env.clone(app.a);
+        try env.put("SQUID_PROFILE_FILE", file);
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.append(app.a, bin);
+        try argv.appendSlice(app.a, app.rest);
+        var child = std.process.spawn(app.io, .{ .argv = argv.items, .environ_map = &env }) catch |e| fatal("cannot start the program: {t}", .{e});
+        // Ctrl-C ends the program, and then comes the report.
+        Stop.child = child.id.?;
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stop.on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+        for ([_]std.posix.SIG{ .INT, .TERM }) |s| std.posix.sigaction(s, &act, null);
+        const term = try child.wait(app.io);
+        const d = Io.Dir.cwd().openFile(app.io, file, .{}) catch |e| fatal("cannot read the profile: {t}", .{e});
+        defer d.close(app.io);
+        var head: [16]u8 align(8) = undefined;
+        const n = d.readPositionalAll(app.io, &head, 0) catch 0;
+        const used: usize = if (n == 16) @intCast(@max(0, @min(1 << 28, std.mem.bytesToValue(i64, head[8..16])))) else 0;
+        const data = try app.a.alignedAlloc(u8, .@"8", used);
+        _ = d.readPositionalAll(app.io, data, 0) catch 0;
+        var p: profile.Profile = .{ .a = app.a, .io = app.io, .names = &app.names, .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")) };
+        p.read(data, bin, addresses) catch |e| switch (e) {
+            error.NotProfiled => fatal("the program left no profile", .{}),
+            error.NoSymbolizer => fatal("the profile needs {s}", .{if (@import("builtin").os.tag == .macos) "`atos`, which comes with Apple's command line tools: xcode-select --install" else "`addr2line`, which is in the package binutils"}),
+            else => |x| return x,
+        };
+        const ctx: ProfileText = .{ .app = app, .p = f.p };
+        var buf: [4096]u8 = undefined;
+        if (app.folded) |x| {
+            const o = Io.Dir.cwd().createFile(app.io, x, .{}) catch |e| app.cannotWrite(x, e);
+            defer o.close(app.io);
+            var w = o.writerStreaming(app.io, &buf);
+            try p.writeFolded(&w.interface);
+            try w.interface.flush();
+        }
+        // What the program prints stays apart from the report, unless a tool wants the report.
+        var w = (if (app.json) Io.File.stdout() else Io.File.stderr()).writerStreaming(app.io, &buf);
+        if (app.json) try p.json(&w.interface, ctx) else try p.report(&w.interface, ctx);
+        try w.interface.flush();
+        const code: u8 = switch (term) {
+            .exited => |c| c,
+            .signal => |s| @truncate(128 + @intFromEnum(s)),
+            else => 1,
+        };
+        for ([_][]const u8{ file, addresses }) |x| Io.Dir.cwd().deleteFile(app.io, x) catch {};
+        std.process.exit(code);
+    }
+
+    const Stop = struct {
+        var child: std.posix.pid_t = 0;
+        /// The terminal sends Ctrl-C to the program too; other signals come only here.
+        fn on(sig: std.posix.SIG) callconv(.c) void {
+            if (sig != .INT) std.posix.kill(child, sig) catch {};
+        }
+    };
+
+    const ProfileText = struct {
+        app: *App,
+        p: *project.Project,
+
+        pub fn short(c: ProfileText, path: []const u8) []const u8 {
+            return if (std.mem.startsWith(u8, path, "std/")) path else c.p.short(path);
+        }
+
+        /// The text of a line, cut to fit.
+        pub fn source(c: ProfileText, path: []const u8, line: u32) []const u8 {
+            const files = c.app.diags.files.items;
+            for (files, 0..) |f, i| if (line > 0 and std.mem.eql(u8, f.path, path)) {
+                if (line > f.line_starts.len) return "";
+                const rest = f.source[files[i].line_starts[line - 1]..];
+                const text = std.mem.trim(u8, std.mem.sliceTo(rest, '\n'), " \t\r");
+                var n = @min(text.len, 60);
+                while (n < text.len and n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+                return text[0..n];
+            };
+            return "";
+        }
+    };
 
     fn cmdTest(app: *App) !void {
         const f = try app.front(true);
@@ -336,7 +433,8 @@ const App = struct {
             .{ "squid.toml", app.diags.print("[package]\nname = \"{s}\"\nversion = \"0.1.0\"\n", .{name}) },
             .{ ".gitignore", "/build/\n" },
             .{ "AGENTS.md", "This project is written in Squid. `squidc guide` prints the language on one page, `squidc doc std/NAME`\na module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n" },
-            .{ "src/main.sq",
+            .{
+                "src/main.sq",
                 \\fn greeting(name: str) !alloc -> str { "hello, ${name}" }
                 \\
                 \\fn main() !io !alloc {
@@ -483,6 +581,7 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--path")) app.dep_path = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--folded")) app.folded = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
             else if (std.mem.startsWith(u8, x, "-")) fatal("there is no option {s}; see `squidc help`", .{x}) //
             else app.paths.append(app.a, x) catch @panic("out of memory");
@@ -531,6 +630,7 @@ fn run(init: std.process.Init) !void {
     else if (is(cmd, "build")) try app.cmdBuild() //
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
+    else if (is(cmd, "profile")) try app.cmdProfile() //
     else if (is(cmd, "version") or is(cmd, "--version")) return Io.File.stdout().writeStreamingAll(init.io, "squidc " ++ version ++ "\n") //
     else if (is(cmd, "help") or is(cmd, "--help")) return Io.File.stdout().writeStreamingAll(init.io, app.diags.print(usage, .{version})) //
     else App.fatal("there is no command `{s}`; see `squidc help`", .{cmd});

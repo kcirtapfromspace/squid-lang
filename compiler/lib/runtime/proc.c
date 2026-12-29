@@ -29,12 +29,6 @@ static SqStr sqx_proc__reason(int32_t e) {
     return sq_str_lossy(s, strlen(s));
 }
 
-static double sq_proc_clock(void) {
-    struct timespec t = {0};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
-
 static int sq_proc_ms(double seconds) {
     return seconds > 1000000 ? 1000000000 : seconds > 0 ? (int)ceil(seconds * 1000) : 0;
 }
@@ -100,9 +94,9 @@ static bool sqx_proc_catch_stop(void) {
 static bool sqx_proc_stopping(void) { return sq_stop_flag; }
 
 static bool sqx_proc_wait_stop(double seconds) {
-    double end = sq_proc_clock() + seconds;
+    double end = sq_seconds() + seconds;
     while (!sq_stop_flag) {
-        double left = end - sq_proc_clock();
+        double left = end - sq_seconds();
         if (!(left > 0)) break;
         // Never drain the pipe. Readability broadcasts to every waiter.
         struct pollfd p = {sq_stop_fd, POLLIN, 0};
@@ -152,7 +146,7 @@ static int sq_proc_spawn(pid_t *pid, int *pipes, char **args, char **env, char *
 
 static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout,
                         int64_t *code, SqVec **out, SqVec **err) {
-    double end = sq_proc_clock() + timeout;
+    double end = sq_seconds() + timeout;
     int status;
     for (;;) {
         bool done = p[1].fd < 0 && p[2].fd < 0;
@@ -165,7 +159,7 @@ static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout
             }
             if (r < 0 && errno != EINTR) return errno;
         }
-        double left = end - sq_proc_clock();
+        double left = end - sq_seconds();
         if (timeout >= 0 && left <= 0) return ETIMEDOUT;
         int ms = timeout < 0 ? -1 : sq_proc_ms(left);
         if (done && (ms < 0 || ms > 10)) ms = 10;

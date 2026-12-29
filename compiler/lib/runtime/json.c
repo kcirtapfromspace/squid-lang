@@ -137,7 +137,7 @@ static bool json_number(Json *j) {
 
 static int64_t json_token(Json *j) {
     if (j->cap == j->count) {
-        j->cap = j->cap ? j->cap * 2 : 16;
+        j->cap = j->cap ? j->cap * 2 : 16 + j->input.len / 16;
         j->tokens = sq_realloc(j->tokens, j->cap * sizeof(JsonToken));
     }
     int64_t i = j->count++;
