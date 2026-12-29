@@ -239,7 +239,13 @@ typedef struct {
     struct {
         int64_t requests;
         double worked, slow;
-        int calm;
+        /// Of the calls since the last change.
+        int calls;
+        double rate, cores;
+        /// How many threads there were before this attempt, or 0, and how much they did.
+        int before;
+        double usual;
+        int rest[2], pause[2];
     } plan;
     HttpTakeovers *takeovers;
 } HttpServer;
@@ -1115,12 +1121,10 @@ static void http_give(HttpWorker *to, HttpConn *c) {
 /// Gives connections away when others have fewer, and all of them when this thread is not active.
 static void http_share(HttpWorker *w) {
     HttpServer *s = w->s;
-    int all = 0, n = s->active;
-    for (int i = 0; i < s->threads; i++) all += s->workers[i].load;
-    int fair = w - s->workers < n ? (all + n - 1) / n : 0;
-    while (w->n > fair) {
+    bool active = w - s->workers < s->active;
+    while (w->n) {
         HttpWorker *to = http_least(s);
-        if (to == w || (fair && to->load >= fair)) return;
+        if (to == w || (active && to->load + 1 >= w->n)) return;
         HttpConn *c = w->cs[--w->n];
         w->load--;
         http_unwatch(w->queue, c);
@@ -1129,9 +1133,10 @@ static void http_share(HttpWorker *w) {
 }
 /// Decides how many threads have connections. Normally all do, so that no request waits for another. But
 /// with very many small requests, threads would mostly fall asleep, wake each other and wait for the same
-/// locks. Then as few do it as can.
+/// locks; then one can do more than two. How many are best depends on the machine and on the handler, so it
+/// is tried: fewer stay if they do as much, and more if they do more.
 static void http_plan(HttpServer *s, double seconds) {
-    static const double full = 0.6;
+    enum { DOWN, UP, FIRST = 10, LAST = 100 }; // Pauses between attempts, in calls of this function.
     int64_t requests = 0;
     double worked = 0, slow = 0;
     for (int i = 0; i < s->threads; i++) {
@@ -1144,12 +1149,48 @@ static void http_plan(HttpServer *s, double seconds) {
     s->plan.requests = requests;
     s->plan.worked = worked;
     s->plan.slow = slow;
-    int want = small ? 1 + (int)(cores / full) : s->threads;
-    if (want > s->threads) want = s->threads;
-    // More at once, fewer only when it stays so.
-    if (want >= s->active) s->plan.calm = 0;
-    else if (++s->plan.calm < 4) return;
-    s->active = want;
+    int *rest = s->plan.rest, *pause = s->plan.pause;
+    if (!small) {
+        s->active = s->threads;
+        s->plan.calls = s->plan.before = 0;
+        s->plan.usual = 0;
+        return;
+    }
+    for (int i = 0; i < 2; i++) rest[i] -= rest[i] > 0;
+    // At first the connections still move.
+    if (!s->plan.calls++) {
+        s->plan.rate = s->plan.cores = 0;
+        return;
+    }
+    s->plan.rate += rate;
+    s->plan.cores += cores;
+    int n = s->active, before = s->plan.before, to = n;
+    if (s->plan.calls < 4 && (!before || rate > 0.85 * s->plan.usual)) return;
+    rate = s->plan.rate / (s->plan.calls - 1);
+    cores = s->plan.cores / (s->plan.calls - 1);
+    s->plan.calls = 0;
+    if (before) {
+        int way = n > before ? UP : DOWN, back = !way;
+        s->plan.before = 0;
+        if (rate < s->plan.usual * (way == UP ? 1.03 : 0.99)) {
+            s->active = before;
+            back = way;
+        }
+        rest[back] = pause[back];
+        if (pause[back] < LAST) pause[back] *= 2;
+        if (back == way) return;
+    } else if (rate > 1.3 * s->plan.usual || rate < 0.7 * s->plan.usual) {
+        // Another load.
+        rest[DOWN] = rest[UP] = 0;
+        pause[DOWN] = pause[UP] = FIRST;
+    }
+    s->plan.usual = rate;
+    int enough = 1 + (int)(cores / 0.6);
+    if (n > 1 && !rest[DOWN]) to = enough < n ? enough : n - (n + 3) / 4;
+    else if (n < s->threads && !rest[UP] && cores > 0.85 * n) to = n + (n + 1) / 2;
+    if (to == n) return;
+    s->plan.before = n;
+    s->active = to < s->threads ? to : s->threads;
 }
 static bool http_is_ready(const HttpConn *c) {
     struct pollfd p = {c->fd, c->writing ? POLLOUT : POLLIN, 0};
