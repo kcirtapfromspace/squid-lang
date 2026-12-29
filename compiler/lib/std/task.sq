@@ -1,1 +1,223 @@
-/// Not written yet.
+/// Threads, and the things they may share: `Mutex`, `Channel` and `Event`. Everything else is copied
+/// into a thread when it starts.
+///
+///     let counter = task.Mutex.new(0)
+///     let jobs = [1, 2, 3].map(|n| task.spawn(|| counter.with(|mut c| c += n)))
+///     for job in jobs { job.join() }
+
+/// A thread that is running, or has run.
+pub struct Task(T) { _h: handle, _result: Mutex(Option(T)) }
+
+/// Runs `f` in a thread of its own. Without a `join` it goes on until the program ends.
+pub fn spawn<T>(f: fn() !any -> T) !alloc !thread -> Task(T) {
+    let result: Mutex(Option(T)) = Mutex.new(.none)
+    let h = _spawn(|| {
+        let x = f()
+        result.set(.some(x))
+    })
+    Task { _h: h, _result: result }
+}
+
+extern fn _spawn(f: fn() !any) !alloc !thread -> handle from "squid:site"
+
+/// Waits for the end and gives what the function returned.
+pub trusted fn Task.join<T>(self: Task(T)) !thread -> T {
+    _join(self._h)
+    self._result.get().unwrap()
+}
+
+extern fn _join(h: handle) !thread from "squid:site"
+
+/// How many threads can really run at once.
+pub extern fn cores() !thread -> i64 from "squid"
+
+/// `f` of every element, several at a time, in the order of `xs`.
+pub fn map<T, U>(xs: Vec(T), f: fn(T) !any -> U) !alloc !thread -> Vec(U) {
+    let n = xs.len()
+    let workers = min(cores(), n)
+    let next = Mutex.new(0)
+    let parts: Vec(Task(Vec(Numbered(U)))) = []
+    for _ in 0..workers {
+        parts.push(spawn(|| {
+            let done: Vec(Numbered(U)) = []
+            while let i = next.with(|mut k| { k += 1
+                k - 1 }) && i < n { done.push(Numbered { i, x: f(xs[i]) }) }
+            done
+        }))
+    }
+    let all: Vec(Numbered(U)) = []
+    for p in parts { all.extend(p.join()) }
+    all.sort_by_key(|r| r.i)
+    all.map(|r| r.x)
+}
+
+struct Numbered(U) { i: i64, x: U }
+
+// ---- Mutex
+
+/// A value that threads share. Copies of a `Mutex` are the same one.
+pub struct Mutex(T) { _h: handle }
+
+pub fn Mutex.new<T>(x: T) !alloc -> Mutex(T) { Mutex { _h: _mutex(x) } }
+
+extern fn _mutex<T>(x: T) !alloc -> handle from "squid:move"
+
+/// Runs `f` with the value while no one else can touch it: `cache.with(|mut c| c[key] = page)`.
+/// Asking for the same lock again inside `f` stops the program.
+pub trusted fn Mutex.with<T, R>(self: Mutex(T), f: fn(mut T) !any -> R) !thread -> R {
+    _lock(self._h)
+    defer _unlock(self._h)
+    f(mut self.guarded)
+}
+
+extern fn _lock(h: handle) !thread from "squid:site"
+extern fn _unlock(h: handle) !thread from "squid"
+
+/// A copy of the value.
+pub fn Mutex.get<T>(self: Mutex(T)) !thread -> T { self.with(|mut x| x) }
+
+pub trusted fn Mutex.set<T>(self: Mutex(T), x: T) !thread {
+    _lock(self._h)
+    let old = self.guarded
+    self.guarded = x
+    _unlock(self._h)
+    let _ = old
+}
+
+// ---- Channel
+
+/// A queue between threads. Copies are the same one.
+pub struct Channel(T) { _h: handle }
+
+/// Holds `room` values at most; `send` waits when it is full.
+pub fn Channel.new<T>(room: i64) !alloc -> Channel(T) {
+    let shape: Vec(T) = []
+    Channel { _h: _channel(max(room, 1), shape) }
+}
+
+extern fn _channel<T>(room: i64, shape: Vec(T)) !alloc -> handle from "squid"
+
+/// False when the channel is closed.
+pub fn Channel.send<T>(self: Channel(T), x: T) !thread -> bool { _send(self._h, x) }
+
+extern fn _send<T>(h: handle, x: T) !thread -> bool from "squid"
+
+/// Waits for a value. `.none` when the channel is closed and empty.
+pub fn Channel.receive<T>(self: Channel(T)) !alloc !thread -> Option(T) { self.receive_within(-1.0) }
+
+/// Waits this many seconds at most.
+pub fn Channel.receive_within<T>(self: Channel(T), seconds: f64) !alloc !thread -> Option(T) {
+    let out: Vec(T) = []
+    if _receive(self._h, seconds, mut out) { out.pop() } else { .none }
+}
+
+extern fn _receive<T>(h: handle, seconds: f64, mut out: Vec(T)) !alloc !thread -> bool from "squid"
+
+/// Nothing more can be sent. What is inside can still be received.
+pub fn Channel.close<T>(self: Channel(T)) !thread { _close(self._h) }
+
+extern fn _close(h: handle) !thread from "squid"
+
+// ---- Event
+
+/// Something that happens once, such as "stop now". Copies are the same one.
+pub struct Event { _h: handle }
+
+pub fn Event.new() !alloc -> Event { Event { _h: _event() } }
+
+extern fn _event() !alloc -> handle from "squid"
+
+pub fn Event.set(self: Event) !thread { _set(self._h) }
+
+extern fn _set(h: handle) !thread from "squid"
+
+pub fn Event.is_set(self: Event) !thread -> bool { self.wait(0.0) }
+
+/// Waits this many seconds at most, and says whether it happened.
+pub fn Event.wait(self: Event, seconds: f64) !thread -> bool { _wait(self._h, seconds) }
+
+extern fn _wait(h: handle, seconds: f64) !thread -> bool from "squid"
+
+test "threads add up" {
+    let counter = Mutex.new(0)
+    let tasks = [1, 2, 3, 4, 5, 6, 7, 8].map(|n| spawn(|| {
+        for _ in 0..1000 { counter.with(|mut c| c += n) }
+        n * n
+    }))
+    let squares = 0
+    for t in tasks { squares += t.join() }
+    assert_eq(counter.get(), 36000)
+    assert_eq(squares, 204)
+}
+
+test "values are copied into threads" {
+    let xs = ["a", "b"]
+    let words: HashMap(str, Vec(str)) = HashMap.new()
+    words["x"] = xs
+    let tasks: Vec(Task(i64)) = []
+    for i in 0..8 {
+        tasks.push(spawn(|| {
+            let mine = words
+            for k in 0..500 {
+                mine["x"].push("${i} ${k}")
+                let _ = mine.insert("${k % 7}", mine["x"])
+            }
+            mine["x"].len()
+        }))
+        xs.push("c")
+    }
+    for t in tasks { assert_eq(t.join(), 502) }
+    assert_eq(words["x"], ["a", "b"])
+    assert_eq(xs.len(), 10)
+}
+
+test "channel" {
+    let ch: Channel(str) = Channel.new(4)
+    let senders = [1, 2, 3].map(|n| spawn(|| {
+        for i in 0..100 { assert(ch.send("${n}:${i}")) }
+    }))
+    let closer = spawn(|| {
+        for s in senders { s.join() }
+        ch.close()
+    })
+    let got: HashSet(str) = HashSet.new()
+    while let .some(x) = ch.receive() { got.insert(x) }
+    closer.join()
+    assert_eq(got.len(), 300)
+    assert(!ch.send("late"))
+    assert_eq(ch.receive_within(0.01), .none)
+}
+
+test "what is left in a channel is freed" {
+    let ch: Channel(Vec(str)) = Channel.new(4)
+    assert(ch.send(["a", "b"]))
+    assert(ch.send(["${1 + 1}"]))
+    assert_eq(ch.receive(), .some(["a", "b"]))
+}
+
+test "event" {
+    let stop = Event.new()
+    assert(!stop.is_set())
+    let waiting = [1, 2, 3].map(|_| spawn(|| stop.wait(10.0)))
+    assert(!stop.wait(0.01))
+    stop.set()
+    for w in waiting { assert(w.join()) }
+    assert(stop.is_set())
+}
+
+test "map" {
+    let xs: Vec(i64) = []
+    for i in 0..1000 { xs.push(i) }
+    assert_eq(map(xs, |x| x * 2), xs.map(|x| x * 2))
+    let none: Vec(str) = []
+    assert_eq(map(none, |x| x.len()), [])
+}
+
+test "the same lock twice" {
+    let m = Mutex.new([1])
+    let same = m
+    same.with(|mut v| v.push(2))
+    assert_eq(m.get(), [1, 2])
+    m.set([])
+    assert_eq(same.get(), [])
+}

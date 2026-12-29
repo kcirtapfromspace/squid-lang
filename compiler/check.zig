@@ -863,6 +863,11 @@ const Ctx = struct {
             },
             .field => |f| {
                 if (c.path(f.obj) != null) return c.fail("MUT_NOT_A_PLACE", e.span, "this cannot be changed", .{});
+                // What a `Mutex` guards is shared, so any copy of the mutex leads to it.
+                if (s.isStd(c.module) and std.mem.eql(u8, f.name.text, "guarded")) {
+                    const obj = c.expr(f.obj, .hole);
+                    if (s.adtOf(obj.ty)) |a| if (std.mem.eql(u8, s.adts.items[a.id].name, "Mutex")) return c.fieldOf(obj, f.name, e.span);
+                }
                 const obj = c.place(f.obj);
                 return c.fieldOf(obj, f.name, e.span);
             },

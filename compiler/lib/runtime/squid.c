@@ -856,9 +856,10 @@ static void sqx_write(SqStr s) {
 }
 static void sqx_print(const void *x, const SqType *t) {
     if (t->kind == SQ_STR) {
+        flockfile(stdout);
         sqx_write(*(const SqStr *)x);
-        fputc('\n', stdout);
-        return;
+        putc_unlocked('\n', stdout);
+        return funlockfile(stdout);
     }
     SqStr b = {0};
     sq_show(&b, x, t, false);
@@ -892,9 +893,19 @@ static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED)
     raise(sig);
 }
 /// Each thread needs a stack of its own for reporting that its real one is full.
-static void sq_guard_stack(void) {
-    stack_t st = {.ss_sp = malloc(65536), .ss_size = 65536};
+static void *sq_guard_stack(void) {
+#ifdef SQ_LEAKS
+    return 0; // The address sanitizer has its own.
+#endif
+    stack_t st = {.ss_sp = sq_alloc(65536), .ss_size = 65536};
     sigaltstack(&st, 0);
+    return st.ss_sp;
+}
+static void sq_unguard_stack(void *p) {
+    if (!p) return;
+    stack_t st = {.ss_flags = SS_DISABLE, .ss_size = 65536};
+    sigaltstack(&st, 0);
+    free(p);
 }
 void sq_start(int argc, char **argv) {
     sq_argc = argc;

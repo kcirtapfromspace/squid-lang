@@ -324,7 +324,6 @@ typedef struct {
     SqHandle h;
     pthread_mutex_t lock;
     pthread_t holder;
-    bool held;
     const SqType *type;
     char value[] __attribute__((aligned(16)));
 } SqMutex;
