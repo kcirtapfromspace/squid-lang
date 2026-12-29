@@ -1177,7 +1177,7 @@ void sq_lock_init(SqLock *l) {
 void sq_lock_end(SqLock *l) { pthread_mutex_destroy(&l->door); }
 static inline bool sq_lock_try(SqLock *l) {
     bool no = false;
-    return !atomic_load_explicit(&l->held, memory_order_relaxed) && atomic_compare_exchange_strong(&l->held, &no, true);
+    return !l->held && atomic_compare_exchange_strong(&l->held, &no, true);
 }
 static bool sq_lock_spin(SqLock *l) {
     static _Atomic long cores;

@@ -57,6 +57,11 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
 static pthread_once_t http_once = PTHREAD_ONCE_INIT;
 static CURLcode http_init_code;
 static void http_init(void) { http_init_code = curl_global_init(CURL_GLOBAL_DEFAULT); }
+/// Also for std/ws: older versions of curl must not start twice at once.
+static CURLcode http_curl_start(void) {
+    pthread_once(&http_once, http_init);
+    return http_init_code;
+}
 static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static CURL *http_pool[8];
 static int http_count;
@@ -118,8 +123,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     struct curl_slist *list = NULL;
     long status = 0;
     int ms = net_ms(timeout);
-    pthread_once(&http_once, http_init);
-    CURLcode rc = http_init_code;
+    CURLcode rc = http_curl_start();
     CURL *c = NULL;
     if (rc) goto done;
     if (!u || !m || !http_token(m, method.len) || ms <= 0 || limit < 0 || !http_value(u, url.len) ||
@@ -342,8 +346,8 @@ struct HttpConn {
     bool writing;
     SqHandle *takeover;
     bool closing;
-    /// The request was refused and more of it may come. Closing with that unread would make the system
-    /// send a reset, which can overtake the reply; so it is read and dropped for a while.
+    /// The request was refused and more of it may come, or something else has. Closing with that unread would make
+    /// the system send a reset, which can overtake the reply; so it is read and dropped for a while.
     bool linger;
 };
 /// A thread and its connections.
@@ -835,10 +839,6 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     HttpTakeover *t = (HttpTakeover *)c->takeover;
     if (!ts || !t || atomic_exchange(&t->started, true)) return;
     pthread_mutex_lock(&ts->lock);
-    if (ts->stopped) {
-        pthread_mutex_unlock(&ts->lock);
-        return;
-    }
     t->server = s;
     http_unwatch(w->queue, c);
     t->fd = c->fd;
@@ -864,6 +864,8 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
         sq_handle_drop(&t->h);
         return;
     }
+    // The client has been promised a connection. If the server stops just now, it is told so there.
+    if (ts->stopped && t->stop) t->stop(t->ctx);
     pthread_mutex_unlock(&ts->lock);
     c->in = SQ_LIT("");
     sq_handle_drop(c->takeover);
@@ -992,6 +994,8 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
                 http_takeover_handoff(w, c);
                 return false;
             }
+            char more;
+            if (c->closing && !c->linger) c->linger = c->in.len || recv(fd, &more, 1, MSG_PEEK) > 0;
             if (c->closing && !c->linger) return false;
             c->sent = 0;
             c->out.len = 0;
@@ -1147,6 +1151,17 @@ static void http_plan(HttpServer *s, double seconds) {
     else if (++s->plan.calm < 4) return;
     s->active = want;
 }
+static bool http_is_ready(const HttpConn *c) {
+    struct pollfd p = {c->fd, c->writing ? POLLOUT : POLLIN, 0};
+    return poll(&p, 1, 0) > 0;
+}
+static void http_close_all(HttpWorker *w) {
+    http_adopt(w, w);
+    while (w->n) http_forget(w, w->cs[w->n - 1]);
+    free(w->cs);
+    w->cs = NULL;
+    w->cap = 0;
+}
 static void *http_worker(void *arg) {
     HttpWorker *w = arg;
     HttpServer *s = w->s;
@@ -1167,16 +1182,20 @@ static void *http_worker(void *arg) {
         w->worked = w->worked + (sq_seconds() - sq_waited - start); // Not `+=`: gcc needs a library for that.
         // What came while a handler ran is in time: only the next round sees it.
         now = w->woke;
-        if ((now < look_at || n == 256) && !http_stopping(s)) continue;
+        if (now < look_at && !http_stopping(s)) continue;
         look_at = now + 50;
-        for (int i = w->n - 1; i >= 0; i--)
-            if (http_stopping(s) || now >= w->cs[i]->deadline) http_step(w, w->cs[i], false);
-        http_share(w);
+        w->taken = false;
+        for (int i = w->n - 1; i >= 0 && !w->taken; i--) {
+            HttpConn *c = w->cs[i];
+            // When all 256 were used, others may be ready too.
+            if (http_stopping(s)) http_step(w, c, false);
+            else if (now >= c->deadline) http_step(w, c, n == 256 && http_is_ready(c));
+        }
+        // A thread that has ended would look as if it had the least to do.
+        if (!http_stopping(s)) http_share(w);
         http_relieve(w, now);
     }
-    http_adopt(w, w);
-    while (w->n) http_forget(w, w->cs[w->n - 1]);
-    free(w->cs);
+    http_close_all(w);
     pthread_mutex_unlock(&w->lock);
     sq_unguard_stack(stack);
     return NULL;
@@ -1269,6 +1288,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     shutdown(s->fd, SHUT_RDWR);
     http_takeover_stop(s);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
+    // Clients that were accepted when their thread had ended already.
+    for (int i = 0; i < s->threads; i++) http_close_all(s->workers + i);
     http_takeover_drain(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;

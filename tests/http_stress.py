@@ -351,7 +351,7 @@ def slow(tmp):
             reply(f, 200)
         assert time.monotonic() - start < 1
         reply(files[0], 200)
-    # Without descriptors, new clients wait.
+    # Without descriptors, new clients wait on Linux; a Mac turns them away.
     with server(4, lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (30, 30))) as (p, port):
         with contextlib.ExitStack() as stack:
             for _ in range(40):

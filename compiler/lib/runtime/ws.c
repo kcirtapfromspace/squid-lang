@@ -10,12 +10,9 @@
 static int net_open(SqStr, int64_t *, int, bool, int *);
 static int net_ms(double);
 static SqStr sqx_net__message(int64_t);
+static CURLcode http_curl_start(void);
 static SqHandle *http_takeover_new(void *, void (*)(void *, int, const char *, int64_t, int),
                                    void (*)(void *), void (*)(void *), void (*)(void *));
-
-static pthread_once_t ws_curl_once = PTHREAD_ONCE_INIT;
-static CURLcode ws_curl_code;
-static void ws_curl_init(void) { ws_curl_code = curl_global_init(CURL_GLOBAL_DEFAULT); }
 
 static int64_t ws_now(void) { return (int64_t)(sq_seconds() * 1000); }
 
@@ -35,6 +32,8 @@ typedef struct {
     atomic_bool close_received;
     atomic_bool server_stopping;
     atomic_bool cut;
+    /// What follows a violation of the protocol is not read.
+    atomic_bool failed;
     atomic_int timeout_ms;
     // Read-side state (guarded by read_lock).
     char *buf;
@@ -44,9 +43,23 @@ typedef struct {
     int64_t ping_timeout_ms;
     int64_t last_recv_ms;
     int64_t ping_sent_ms;
-    // Write-side state (guarded by write_lock).
-    int close_partial;
+    /// When `receive` gives up, or 0. Pings and the like do not move it, bytes of a message do.
+    int64_t read_until;
+    bool in_message;
+    /// For the handshake only.
+    int64_t write_until;
+    _Atomic int64_t close_at;
+    // Small frames that have to go out, and that `receive` must not wait for: another thread may be in the
+    // middle of a message, for a client that will only read once it has been heard. Whoever has
+    // `write_lock` sends them. The one that has been begun is in `tail` (guarded by write_lock).
+    pthread_mutex_t owed_lock;
+    char owed[3][136];
+    int owed_len[3];
+    atomic_bool owes;
+    char tail[136];
+    int tail_at, tail_end;
 } WsConn;
+enum { WS_PING, WS_PONG, WS_CLOSE };
 
 static void ws_conn_drop(SqHandle *h) {
     WsConn *c = (void *)h;
@@ -56,6 +69,7 @@ static void ws_conn_drop(SqHandle *h) {
     pthread_mutex_destroy(&c->read_lock);
     pthread_mutex_destroy(&c->write_lock);
     pthread_mutex_destroy(&c->io_lock);
+    pthread_mutex_destroy(&c->owed_lock);
     free(c);
 }
 
@@ -68,6 +82,7 @@ static WsConn *ws_conn_new(WsKind kind) {
     pthread_mutex_init(&c->read_lock, NULL);
     pthread_mutex_init(&c->write_lock, NULL);
     pthread_mutex_init(&c->io_lock, NULL);
+    pthread_mutex_init(&c->owed_lock, NULL);
     return c;
 }
 
@@ -99,6 +114,7 @@ static void ws_buf_reserve(WsConn *c, int64_t need) {
 }
 
 static void ws_set_err(SqStr *err, const char *msg) {
+    if (!err) return;
     sq_str_drop(*err);
     *err = sq_str_lossy(msg, strlen(msg));
 }
@@ -106,7 +122,8 @@ static void ws_set_err(SqStr *err, const char *msg) {
 // ---- locking and state
 
 static SqHandle *sqx_ws__connect_tcp(SqStr host, int64_t port, double timeout, SqStr *err) {
-    int fd = -1, e = net_open(host, &port, net_ms(timeout), false, &fd);
+    int64_t start = ws_now();
+    int fd = -1, ms = net_ms(timeout), e = net_open(host, &port, ms, false, &fd);
     if (e) {
         sq_str_drop(*err);
         *err = SQ_LIT("");
@@ -120,6 +137,7 @@ static SqHandle *sqx_ws__connect_tcp(SqStr host, int64_t port, double timeout, S
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     WsConn *c = ws_conn_new(WS_FD);
     c->fd = fd;
+    c->read_until = c->write_until = ms > 0 ? start + ms : 0;
     return &c->h;
 }
 static SqVec *sqx_ws__random(int64_t n) {
@@ -129,8 +147,21 @@ static SqVec *sqx_ws__random(int64_t n) {
 static void sqx_ws__read_lock(SqHandle *h) { pthread_mutex_lock(&((WsConn *)h)->read_lock); }
 static void sqx_ws__read_unlock(SqHandle *h) { pthread_mutex_unlock(&((WsConn *)h)->read_lock); }
 static void sqx_ws__write_lock(SqHandle *h) { pthread_mutex_lock(&((WsConn *)h)->write_lock); }
-static void sqx_ws__write_unlock(SqHandle *h) { pthread_mutex_unlock(&((WsConn *)h)->write_lock); }
 static void sqx_ws__shutdown(SqHandle *h) { ws_conn_shutdown((WsConn *)h); }
+/// A call of `receive` begins. The handshake is over.
+static void sqx_ws__read_begin(SqHandle *h) {
+    WsConn *c = (void *)h;
+    int ms = c->timeout_ms;
+    c->write_until = 0;
+    c->read_until = ms > 0 ? ws_now() + ms : 0;
+    c->in_message = false;
+}
+/// The frame that is being read is part of a message, or has ended.
+static void sqx_ws__in_message(SqHandle *h, bool yes) {
+    WsConn *c = (void *)h;
+    c->in_message = yes;
+    if (yes && c->read_until) c->read_until = ws_now() + c->timeout_ms;
+}
 
 static bool sqx_ws__set_timeout(SqHandle *h, double seconds) {
     int ms = net_ms(seconds);
@@ -147,22 +178,18 @@ static int64_t sqx_ws__flags(SqHandle *h) {
     if (c->closed) f |= 4;
     if (c->server_stopping) f |= 8;
     if (c->cut) f |= 16;
+    if (c->failed) f |= 32;
     return f;
 }
 
 static bool sqx_ws__mark_close_sent(SqHandle *h) {
-    return !atomic_exchange(&((WsConn *)h)->close_sent, true);
-}
-
-static void sqx_ws__mark_close_received(SqHandle *h) { ((WsConn *)h)->close_received = true; }
-
-static void sqx_ws__mark_activity(SqHandle *h, bool is_pong) {
     WsConn *c = (void *)h;
-    c->last_recv_ms = ws_now();
-    if (is_pong) c->ping_sent_ms = 0;
+    if (atomic_exchange(&c->close_sent, true)) return false;
+    c->close_at = ws_now();
+    return true;
 }
-
-static void sqx_ws__mark_ping_sent(SqHandle *h) { ((WsConn *)h)->ping_sent_ms = ws_now(); }
+static void sqx_ws__mark_close_received(SqHandle *h) { ((WsConn *)h)->close_received = true; }
+static void sqx_ws__mark_failed(SqHandle *h) { ((WsConn *)h)->failed = true; }
 
 // ---- read buffer helpers (called under read_lock)
 
@@ -223,74 +250,177 @@ static void sqx_ws__append_masked(SqVec **out, SqVec *payload, SqVec *mask) {
 
 // ---- raw transport I/O (WS_FD and WS_TLS)
 
+/// Gives what went out, 0 if nothing can now, or -1.
+static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
+    if (c->cut || c->closed) {
+        ws_set_err(err, "connection closed");
+        return -1;
+    }
+    if (c->kind == WS_FD) {
+        ssize_t n;
+        do n = send(c->fd, p, (size_t)len, 0);
+        while (n < 0 && errno == EINTR);
+        if (n > 0) return n;
+        if (n < 0 && errno == EAGAIN) return 0;
+        ws_set_err(err, n ? strerror(errno) : "connection closed");
+        return -1;
+    }
+    size_t n = 0;
+    pthread_mutex_lock(&c->io_lock);
+    CURLcode rc = c->closed ? CURLE_SEND_ERROR : curl_easy_send(c->curl, p, (size_t)len, &n);
+    pthread_mutex_unlock(&c->io_lock);
+    if (rc == CURLE_OK && n) return (int64_t)n;
+    if (rc == CURLE_AGAIN) return 0;
+    ws_set_err(err, rc ? curl_easy_strerror(rc) : "connection closed");
+    return -1;
+}
+static int ws_poll_ms(int64_t ms) { return ms > INT_MAX ? INT_MAX : ms < 0 ? 0 : (int)ms; }
+/// Called under write_lock.
+static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err) {
+    for (int64_t i = 0; i < len;) {
+        int64_t n = ws_send_some(c, data + i, len - i, err);
+        if (n < 0) return false;
+        i += n;
+        if (n) continue;
+        struct pollfd p = {c->fd, POLLOUT, 0};
+        // A server must not wait for ever for a client that stopped reading.
+        int64_t wait = c->write_until ? c->write_until - ws_now() : c->timeout_ms > 0 ? c->timeout_ms : c->ping_timeout_ms;
+        int r;
+        do r = poll(&p, 1, wait || c->write_until ? ws_poll_ms(wait) : -1);
+        while (r < 0 && errno == EINTR);
+        if (r > 0) continue;
+        ws_set_err(err, r ? strerror(errno) : "write timed out");
+        return false;
+    }
+    return true;
+}
+
+/// Sends what is owed. Called under write_lock. Gives 1 when all is out, 0 if nothing can go now, or -1.
+static int ws_pay(WsConn *c, bool wait) {
+    for (;;) {
+        if (c->tail_at == c->tail_end) {
+            pthread_mutex_lock(&c->owed_lock);
+            int k = 0;
+            while (k < 3 && !c->owed_len[k]) k++;
+            if (k == 3) c->owes = false;
+            else {
+                memcpy(c->tail, c->owed[k], (size_t)c->owed_len[k]);
+                c->tail_at = 0;
+                c->tail_end = c->owed_len[k];
+                c->owed_len[k] = 0;
+            }
+            pthread_mutex_unlock(&c->owed_lock);
+            if (k == 3) return 1;
+        }
+        int64_t n = c->tail_end - c->tail_at;
+        if (wait && !ws_write_bytes(c, c->tail + c->tail_at, n, NULL)) return -1;
+        if (!wait) n = ws_send_some(c, c->tail + c->tail_at, n, NULL);
+        if (n <= 0) return (int)n;
+        c->tail_at += (int)n;
+    }
+}
+/// The same without waiting for anything. True if it has to be tried again once the socket can be written.
+static bool ws_try_pay(WsConn *c) {
+    // One that has the lock pays before it gives it back.
+    if (!c->owes || pthread_mutex_trylock(&c->write_lock)) return false;
+    int r = ws_pay(c, false);
+    if (r < 0) {
+        pthread_mutex_lock(&c->owed_lock);
+        memset(c->owed_len, 0, sizeof c->owed_len);
+        c->owes = false;
+        pthread_mutex_unlock(&c->owed_lock);
+        c->tail_at = c->tail_end = 0;
+    }
+    pthread_mutex_unlock(&c->write_lock);
+    return r == 0;
+}
+static void ws_owe(WsConn *c, int kind, const void *frame, int64_t n) {
+    if (n > (int64_t)sizeof c->owed[0]) return;
+    pthread_mutex_lock(&c->owed_lock);
+    memcpy(c->owed[kind], frame, (size_t)n);
+    c->owed_len[kind] = (int)n;
+    c->owes = true;
+    pthread_mutex_unlock(&c->owed_lock);
+}
+static void ws_owe_1001(WsConn *c) {
+    if (sqx_ws__mark_close_sent(&c->h)) ws_owe(c, WS_CLOSE, "\x88\x02\x03\xe9", 4);
+}
+/// Only the latest one is needed, says the RFC.
+static void sqx_ws__pong(SqHandle *h, SqVec *frame) {
+    WsConn *c = (void *)h;
+    if (c->close_sent) return;
+    ws_owe(c, WS_PONG, frame->data, frame->len);
+    ws_try_pay(c);
+}
+static void sqx_ws__write_unlock(SqHandle *h) {
+    WsConn *c = (void *)h;
+    bool ok = true;
+    do {
+        if (c->owes) ok = ws_pay(c, true) > 0;
+        pthread_mutex_unlock(&c->write_lock);
+        if (!ok) return ws_conn_shutdown(c);
+    } while (c->owes && !pthread_mutex_trylock(&c->write_lock));
+}
+/// Called under write_lock.
+static bool sqx_ws__raw_write(SqHandle *h, SqVec *data, SqStr *err) {
+    WsConn *c = (void *)h;
+    if (c->tail_at < c->tail_end) {
+        if (!ws_write_bytes(c, c->tail + c->tail_at, c->tail_end - c->tail_at, err)) return false;
+        c->tail_at = c->tail_end;
+    }
+    int64_t n = sq_vec_len(data);
+    return !n || ws_write_bytes(c, data->data, n, err);
+}
+
+/// Gives what has come, 0 at the end, -1 for nothing now, or -2.
+static int64_t ws_receive_some(WsConn *c, char *p, size_t room, SqStr *err) {
+    if (c->kind == WS_FD) {
+        ssize_t n;
+        do n = recv(c->fd, p, room, 0);
+        while (n < 0 && errno == EINTR);
+        if (n >= 0) return n;
+        if (errno == EAGAIN) return -1;
+        if (c->cut || c->closed) return 0;
+        ws_set_err(err, strerror(errno));
+        return -2;
+    }
+    size_t n = 0;
+    pthread_mutex_lock(&c->io_lock);
+    CURLcode rc = c->closed ? CURLE_RECV_ERROR : curl_easy_recv(c->curl, p, room, &n);
+    pthread_mutex_unlock(&c->io_lock);
+    if (rc == CURLE_OK) return (int64_t)n;
+    if (rc == CURLE_AGAIN) return -1;
+    if (c->closed) return 0;
+    ws_set_err(err, curl_easy_strerror(rc));
+    return -2;
+}
 /// Fills at least one chunk into `c->buf`.
-/// Returns: 0 = got bytes, 1 = EOF, 2 = timeout, 3 = server stopping, 4 = ping due, 5 = ping dead, -1 = error.
+/// Returns: 0 = got bytes, 1 = EOF, 2 = timeout, 5 = ping dead, -1 = error.
 static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
     WsConn *c = (void *)h;
-    int64_t op_start = ws_now();
     for (;;) {
         if (c->cut) return 1;
-        if (c->kind == WS_FD && c->server_stopping && !c->stop_notified) {
+        if (c->server_stopping && !c->stop_notified) {
             c->stop_notified = true;
-            return 3;
+            ws_owe_1001(c);
         }
         if (c->closed) return c->close_sent ? 1 : (ws_set_err(err, "connection closed"), -1);
+        bool full = ws_try_pay(c);
 
-        int64_t now = ws_now();
-        int64_t wait_ms = -1;
-        int u_ms = c->timeout_ms;
-        if (u_ms > 0) {
-            int64_t left = (op_start + u_ms) - now;
-            if (left <= 0) return 2;
-            wait_ms = left;
-        }
-        if (c->kind == WS_FD && c->ping_every_ms > 0 && !c->close_sent) {
-            if (c->ping_sent_ms > 0) {
-                int64_t left = (c->ping_sent_ms + c->ping_timeout_ms) - now;
-                if (left <= 0) {
-                    ws_conn_shutdown(c);
-                    return 5;
-                }
-                if (wait_ms < 0 || left < wait_ms) wait_ms = left;
-            } else {
-                int64_t left = (c->last_recv_ms + c->ping_every_ms) - now;
-                if (left <= 0) return 4;
-                if (wait_ms < 0 || left < wait_ms) wait_ms = left;
-            }
-        }
-
+        // First what is there: it may have waited while this thread did something else.
         ws_buf_reserve(c, 16384);
-        size_t room = (size_t)(c->cap - c->end);
-        if (c->kind == WS_FD) {
-            ssize_t n;
-            do n = recv(c->fd, c->buf + c->end, room, 0);
-            while (n < 0 && errno == EINTR);
-            if (n > 0) {
-                c->end += n;
-                return 0;
-            }
-            if (n == 0) return 1;
-            if (errno != EAGAIN) {
-                if (c->cut || c->closed) return 1;
-                ws_set_err(err, strerror(errno));
-                return -1;
-            }
-        } else {
-            size_t n = 0;
-            pthread_mutex_lock(&c->io_lock);
-            CURLcode rc = c->closed ? CURLE_RECV_ERROR : curl_easy_recv(c->curl, c->buf + c->end, room, &n);
-            pthread_mutex_unlock(&c->io_lock);
-            if (rc == CURLE_OK) {
-                if (n == 0) return 1;
-                c->end += (int64_t)n;
-                return 0;
-            }
-            if (rc != CURLE_AGAIN) {
-                if (c->closed) return 1;
-                ws_set_err(err, curl_easy_strerror(rc));
-                return -1;
-            }
+        int64_t n = ws_receive_some(c, c->buf + c->end, (size_t)(c->cap - c->end), err);
+        int64_t now = ws_now();
+        if (n > 0) {
+            c->end += n;
+            // Whoever sends is alive. A client in the middle of a long message cannot answer a ping.
+            c->last_recv_ms = now;
+            c->ping_sent_ms = 0;
+            if (c->in_message && c->read_until) c->read_until = now + c->timeout_ms;
+            return 0;
         }
+        if (n == 0) return 1;
+        if (n == -2) return -1;
         // Most sockets wait most of the time. They need no buffer for that.
         if (c->at == c->end) {
             free(c->buf);
@@ -298,16 +428,37 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             c->at = c->end = c->cap = 0;
         }
 
-        struct pollfd fds[2];
-        nfds_t nfds = 1;
-        fds[0] = (struct pollfd){c->fd, POLLIN, 0};
-        if (c->kind == WS_FD && c->stop_fd >= 0 && !c->stop_notified) {
-            fds[1] = (struct pollfd){c->stop_fd, POLLIN, 0};
-            nfds = 2;
+        // It looks up now and then, as another thread may have sent a Close.
+        int64_t until = now + 5000, next = 0;
+        if (c->read_until) {
+            if (now >= c->read_until) return 2;
+            if (c->read_until < until) until = c->read_until;
         }
-        int pms = wait_ms < 0 ? -1 : wait_ms > INT_MAX ? INT_MAX : (int)wait_ms;
+        if (c->close_sent) {
+            next = c->close_at + (c->ping_timeout_ms ? c->ping_timeout_ms : 30000);
+            if (now >= next) {
+                ws_conn_shutdown(c);
+                return 1;
+            }
+        } else if (c->ping_every_ms && c->ping_sent_ms) {
+            next = c->ping_sent_ms + c->ping_timeout_ms;
+            if (now >= next) {
+                ws_conn_shutdown(c);
+                return 5;
+            }
+        } else if (c->ping_every_ms) {
+            next = c->last_recv_ms + c->ping_every_ms;
+            if (now >= next) {
+                ws_owe(c, WS_PING, "\x89\0", 2);
+                c->ping_sent_ms = now;
+                continue;
+            }
+        }
+        if (next && next < until) until = next;
+
+        struct pollfd fds[2] = {{c->fd, POLLIN | (full ? POLLOUT : 0), 0}, {c->stop_fd, POLLIN, 0}};
         int r;
-        do r = poll(fds, nfds, pms);
+        do r = poll(fds, c->stop_fd >= 0 && !c->stop_notified ? 2 : 1, ws_poll_ms(until - now));
         while (r < 0 && errno == EINTR);
         if (r < 0) {
             ws_set_err(err, strerror(errno));
@@ -315,97 +466,35 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
         }
     }
 }
-
-static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err) {
-    int64_t i = 0;
-    while (i < len) {
-        if (c->cut || c->closed) {
-            ws_set_err(err, "connection closed");
-            return false;
-        }
-        if (c->kind == WS_FD) {
-            ssize_t n;
-            do n = send(c->fd, data + i, (size_t)(len - i), 0);
-            while (n < 0 && errno == EINTR);
-            if (n > 0) {
-                i += n;
-                continue;
-            }
-            if (n == 0) {
-                ws_set_err(err, "connection closed");
-                return false;
-            }
-            if (errno != EAGAIN) {
-                ws_set_err(err, strerror(errno));
-                return false;
-            }
-        } else {
-            size_t n = 0;
-            pthread_mutex_lock(&c->io_lock);
-            CURLcode rc = c->closed ? CURLE_SEND_ERROR : curl_easy_send(c->curl, data + i, (size_t)(len - i), &n);
-            pthread_mutex_unlock(&c->io_lock);
-            if (rc == CURLE_OK) {
-                if (n == 0) {
-                    ws_set_err(err, "connection closed");
-                    return false;
-                }
-                i += (int64_t)n;
-                continue;
-            }
-            if (rc != CURLE_AGAIN) {
-                ws_set_err(err, curl_easy_strerror(rc));
-                return false;
-            }
-        }
-        struct pollfd p = {c->fd, POLLOUT, 0};
-        int r;
-        // A server must not wait for ever for a client that stopped reading.
-        do r = poll(&p, 1, c->timeout_ms > 0 ? c->timeout_ms : c->ping_timeout_ms > 0 ? (int)c->ping_timeout_ms : -1);
-        while (r < 0 && errno == EINTR);
-        if (r == 0) {
-            ws_set_err(err, "write timed out");
-            return false;
-        }
-        if (r < 0) {
-            ws_set_err(err, strerror(errno));
-            return false;
-        }
-    }
-    return true;
-}
-
-/// Called under write_lock.
-static bool sqx_ws__raw_write(SqHandle *h, SqVec *data, SqStr *err) {
+/// The end after a Close of ours. If the socket closed with something unread in it, the system would throw
+/// away what is still on its way to the other side, that Close first of all. `reading`: the caller has read_lock.
+static void sqx_ws__linger(SqHandle *h, bool reading) {
     WsConn *c = (void *)h;
-    if (c->close_partial > 0) {
-        static const char close1001[4] = {(char)0x88, 0x02, 0x03, (char)0xe9};
-        int left = 4 - c->close_partial;
-        if (!ws_write_bytes(c, close1001 + c->close_partial, left, err)) return false;
-        c->close_partial = 0;
+    if (!c->closed && !c->cut && !c->close_received && (reading || !pthread_mutex_trylock(&c->read_lock))) {
+        pthread_mutex_lock(&c->io_lock);
+        shutdown(c->fd, SHUT_WR);
+        pthread_mutex_unlock(&c->io_lock);
+        char rest[8192];
+        for (int64_t now, until = ws_now() + 2000; !c->cut && (now = ws_now()) < until;) {
+            int64_t n = ws_receive_some(c, rest, sizeof rest, NULL);
+            if (n == 0 || n == -2) break;
+            struct pollfd p = {c->fd, POLLIN, 0};
+            if (n < 0) poll(&p, 1, (int)(until - now));
+        }
+        if (!reading) pthread_mutex_unlock(&c->read_lock);
     }
-    int64_t n = sq_vec_len(data);
-    return !n || ws_write_bytes(c, data->data, n, err);
-}
-
-/// Finishes any partial 1001 close frame started during server stop. Called under write_lock.
-static bool sqx_ws__flush_partial_close(SqHandle *h, SqStr *err) {
-    WsConn *c = (void *)h;
-    if (c->close_partial <= 0) return true;
-    static const char close1001[4] = {(char)0x88, 0x02, 0x03, (char)0xe9};
-    int left = 4 - c->close_partial;
-    if (!ws_write_bytes(c, close1001 + c->close_partial, left, err)) return false;
-    c->close_partial = 0;
-    return true;
+    ws_conn_shutdown(c);
 }
 
 // ---- TLS client connect via libcurl CONNECT_ONLY (HTTP/1.1)
 
 static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca_file, SqStr *err) {
-    pthread_once(&ws_curl_once, ws_curl_init);
-    if (ws_curl_code) {
-        ws_set_err(err, curl_easy_strerror(ws_curl_code));
+    CURLcode rc = http_curl_start();
+    if (rc) {
+        ws_set_err(err, curl_easy_strerror(rc));
         return NULL;
     }
+    int64_t start = ws_now();
     int ms = net_ms(timeout);
     if (ms == -2) {
         ws_set_err(err, "invalid timeout");
@@ -426,7 +515,6 @@ static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca_file, S
         ws_set_err(err, "could not initialize TLS");
         return NULL;
     }
-    CURLcode rc = CURLE_OK;
 #define WS_SET(k, v)                                                                                                 \
     do {                                                                                                             \
         rc = curl_easy_setopt(c, CURLOPT_##k, v);                                                                    \
@@ -464,6 +552,7 @@ static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca_file, S
     WsConn *conn = ws_conn_new(WS_TLS);
     conn->curl = c;
     conn->fd = (int)sock;
+    conn->read_until = conn->write_until = ms > 0 ? start + ms : 0;
     return &conn->h;
 fail:
     ws_set_err(err, curl_easy_strerror(rc));
@@ -488,21 +577,8 @@ typedef struct {
 
 static void ws_stop_send_1001(WsConn *c) {
     c->server_stopping = true;
-    if (pthread_mutex_trylock(&c->write_lock) == 0) {
-        if (!c->close_sent && !c->closed && c->kind == WS_FD && c->fd >= 0) {
-            static const unsigned char frame[4] = {0x88, 0x02, 0x03, 0xe9};
-            ssize_t n;
-            do n = send(c->fd, frame, 4, 0);
-            while (n < 0 && errno == EINTR);
-            if (n == 4) {
-                c->close_sent = true;
-            } else if (n > 0 && n < 4) {
-                c->close_partial = (int)n;
-                c->close_sent = true;
-            }
-        }
-        pthread_mutex_unlock(&c->write_lock);
-    }
+    ws_owe_1001(c);
+    ws_try_pay(c);
 }
 
 static void ws_takeover_run(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd) {
@@ -577,9 +653,9 @@ static SqHandle *sqx_ws__takeover(double ping_every, double ping_timeout, SqFn f
     memset(t, 0, sizeof *t);
     t->fn = fn;
     sq_retain((SqHdr *)fn.env);
-    int pe = net_ms(ping_every), pt = net_ms(ping_timeout);
-    t->ping_every_ms = pe > 0 ? pe : 0;
-    t->ping_timeout_ms = pt;
+    // At least one, as zero means never, and at most thirty years.
+    t->ping_every_ms = ping_every > 0 ? (int64_t)(fmin(ping_every, 1e9) * 1000) + 1 : 0;
+    t->ping_timeout_ms = (int64_t)(fmin(ping_timeout, 1e9) * 1000) + 1;
     pthread_mutex_init(&t->lock, NULL);
     return http_takeover_new(t, ws_takeover_run, ws_takeover_stop, ws_takeover_cut, ws_takeover_drop);
 }
