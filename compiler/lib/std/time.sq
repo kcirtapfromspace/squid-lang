@@ -152,45 +152,54 @@ fn _offset(n: i64, sep: str) !alloc -> str {
 }
 
 /// English strftime subset. Date %Y %m %d %e %j %a %A %b %B, time %H %I %l %M %S %p,
-/// zone %z %Z, literal %%. Unknown escapes pass through.
+/// zone %z %Z, literal %%. A minus drops the padding: %-d. Unknown escapes pass through.
 pub fn DateTime.format(self: DateTime, pattern: str) !alloc -> str {
+    let text = ""
+    let escape = ""
+    for c in pattern.chars() {
+        if escape.is_empty() {
+            if c == "%" { escape = "%" } else { text += c }
+        } else if c == "-" && escape == "%" {
+            escape = "%-"
+        } else {
+            let piece = self._part(c) ?? "${escape}${c}"
+            if escape == "%-" {
+                while piece.len() > 1 && (piece.starts_with("0") || piece.starts_with(" ")) { piece = piece[1..piece.len()] }
+            }
+            text += piece
+            escape = ""
+        }
+    }
+    text + escape
+}
+
+const _DAYS = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday"
+const _MONTHS = "January February March April May June July August September October November December"
+
+fn DateTime._part(self: DateTime, letter: str) !alloc -> Option(str) {
     let d = self.date
     let h = (self.hour.mod(12) + 11) % 12 + 1
-    let text = ""
-    let escape = false
-    for c in pattern.chars() {
-        if !escape {
-            if c == "%" { escape = true } else { text += c }
-            continue
-        }
-        escape = false
-        if c == "Y" { text += _year(d.year) }
-        else if c == "m" { text += _two(d.month) }
-        else if c == "d" { text += _two(d.day) }
-        else if c == "e" { text += "${d.day}".pad_start(2, " ") }
-        else if c == "H" { text += _two(self.hour) }
-        else if c == "I" { text += _two(h) }
-        else if c == "l" { text += "${h}".pad_start(2, " ") }
-        else if c == "M" { text += _two(self.minute) }
-        else if c == "S" { text += _two(self.second) }
-        else if c == "p" { text += if self.hour < 12 { "AM" } else { "PM" } }
-        else if c == "a" || c == "A" {
-            let word = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".words()[d.weekday() - 1]
-            text += if c == "a" { word[0..3] } else { word }
-        } else if c == "b" || c == "B" {
-            let word = "January February March April May June July August September October November December".words()[clamp(d.month, 1, 12) - 1]
-            text += if c == "b" { word[0..3] } else { word }
-        } else if c == "j" {
-            let jan = Date { year: d.year, month: 1, day: 1 }
-            let n = d.days().wrapping_add(~jan.days()).wrapping_add(2)
-            text += "${n}".pad_start(3, "0")
-        } else if c == "z" { text += _offset(self.offset, "") }
-        else if c == "Z" { text += self.zone }
-        else if c == "%" { text += "%" }
-        else { text += "%" + c }
-    }
-    if escape { text += "%" }
-    text
+    .some(match letter {
+        "Y" => _year(d.year)
+        "m" => _two(d.month)
+        "d" => _two(d.day)
+        "e" => "${d.day}".pad_start(2, " ")
+        "j" => "${d.days().wrapping_add(~Date { year: d.year, month: 1, day: 1 }.days()).wrapping_add(2)}".pad_start(3, "0")
+        "a" => _DAYS.words()[d.weekday() - 1][0..3]
+        "A" => _DAYS.words()[d.weekday() - 1]
+        "b" => _MONTHS.words()[clamp(d.month, 1, 12) - 1][0..3]
+        "B" => _MONTHS.words()[clamp(d.month, 1, 12) - 1]
+        "H" => _two(self.hour)
+        "I" => _two(h)
+        "l" => "${h}".pad_start(2, " ")
+        "M" => _two(self.minute)
+        "S" => _two(self.second)
+        "p" => if self.hour < 12 { "AM" } else { "PM" }
+        "z" => _offset(self.offset, "")
+        "Z" => self.zone
+        "%" => "%"
+        _ => return .none
+    })
 }
 
 /// RFC 3339 with a minute-resolution offset.
@@ -530,4 +539,9 @@ test "rollback one minute after midnight" {
     let start = zone.midnight(day)
     assert_eq(zone.at(start).date, day)
     assert_eq(zone.at(start + 60).date, day.add_days(-1))
+}
+
+test "formats without padding" {
+    let t = DateTime { date: Date { year: 2026, month: 3, day: 5 }, hour: 0, minute: 7 }
+    assert_eq(t.format("%-d %B %Y, %-H:%M %-j %q %-"), "5 March 2026, 0:07 64 %q %-")
 }

@@ -1,0 +1,30 @@
+// What a closure returns follows from its body when only a part of it is known.
+import "std/json"
+
+struct Oops { why: str }
+enum Trouble { oops(Oops), bad(str) }
+
+fn attempt<T>(f: fn() !any -> Result(T, Oops)) -> Result(T, Oops) { f() }
+fn half(x: i64) -> Result(i64, Oops) { if x % 2 == 0 { .ok(x / 2) } else { .err(Oops { why: "odd" }) } }
+
+fn quarter(x: i64) !alloc -> Result(Vec(i64), Trouble) {
+    let r = attempt(|| {
+        if x > 100 { return .err(Oops { why: "large" }) }
+        let h = half(x)?
+        let q = attempt(|| {
+            let q = half(h)?
+            .ok(q)
+        })?
+        .ok([h, q])
+    })?
+    .ok(r)
+}
+
+fn main() !io !alloc -> Result(unit) {
+    for x in [8, 6, 7, 200] { print(quarter(x)) }
+    let rows: Vec(Vec(f64)) = json.decode("[[1.5]]").context("rows")?
+    print(rows)
+    let n: Result(i64, str) = json.decode("[").map_err(|e| "no: ${e}")
+    print(n)
+    .ok
+}

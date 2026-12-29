@@ -68,23 +68,17 @@ pub fn Conn.read(self: Conn, max: i64) !net !alloc -> Result(Vec(u8), NetError) 
     .ok(data)
 }
 
+extern fn _line(h: handle, limit: i64, mut line: str) !net !alloc -> i64 from "squid"
+
 /// Reads through LF, stripping CRLF or LF. Up to 64 KiB, with lossy UTF-8.
 pub fn Conn.read_line(self: Conn) !net !alloc -> Result(Option(str), NetError) {
-    let data: Vec(u8) = []
-    while true {
-        let part = self.read(1)?
-        if part.is_empty() {
-            if data.is_empty() { return .ok(.none) }
-            break
-        }
-        if part[0] == 10 {
-            if data.last() == .some(13) { let _ = data.pop() }
-            break
-        }
-        if data.len() == 65536 { return .err(NetError { doing: "read", message: "line too long", kind: 0 }) }
-        data.push(part[0])
+    let line = ""
+    match _line(self._h, 65536, mut line) {
+        0 => .ok(.some(line))
+        -1 => .ok(.none)
+        -2 => .err(NetError { doing: "read", message: "line too long", kind: 0 })
+        code => .err(_failure("read", code))
     }
-    .ok(.some(str.from_utf8_lossy(data)))
 }
 
 fn _check(doing: str, code: i64) !alloc -> Result(unit, NetError) {
@@ -143,4 +137,15 @@ test "IPv6 loopback" {
     assert_eq(c.peer(), "::1")
     assert_eq(c.read(1)?, [0])
     assert_eq(c.read(1)?, [255])
+}
+
+test "lines and bytes from one stream" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let s = l.accept()?
+    c.write_text("4\r\nbody" + "x".repeat(40000) + "\n" + "y".repeat(65537) + "\nz")?
+    assert_eq(s.read_line()?, .some("4"))
+    assert_eq(str.from_utf8(s.read(4)?), .some("body"))
+    assert_eq(s.read_line()?, .some("x".repeat(40000)))
+    assert(s.read_line().is_err())
 }

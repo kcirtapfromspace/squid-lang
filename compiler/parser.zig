@@ -591,6 +591,20 @@ const Parser = struct {
                 return p.create(ast.Pattern{ .span = at, .kind = .{ .str = if (parts.len == 0) "" else parts[0].text } });
             },
             .dot => return p.variantPattern(t.start, null),
+            .l_bracket => {
+                var parts: [2]std.ArrayList(*const ast.Pattern) = .{ .empty, .empty };
+                var rest = false;
+                while (!p.is(.r_bracket)) {
+                    if (p.is(.dot_dot)) {
+                        if (rest) return p.fail("PRS_PATTERN", p.here(), "one `..` is enough: it stands for any number of elements", .{});
+                        _ = p.next();
+                        rest = true;
+                    } else try parts[@intFromBool(rest)].append(p.arena, try p.pattern_());
+                    if (!p.eat(.comma)) break;
+                }
+                _ = try p.expect(.r_bracket, "`,` or `]`");
+                return p.create(ast.Pattern{ .span = p.from(t.start), .kind = .{ .list = .{ .front = parts[0].items, .back = parts[1].items, .rest = rest } } });
+            },
             .ident => {
                 const nm: Name = .{ .text = p.text(t), .span = at };
                 if (std.mem.eql(u8, nm.text, "_")) return p.create(ast.Pattern{ .span = at, .kind = .wildcard });
@@ -773,6 +787,11 @@ const Parser = struct {
             switch (t.tag) {
                 .dot => {
                     if (!p.continues()) break;
+                    if (t.first and e.kind == .dot) {
+                        const at = e.span.end;
+                        p.diags.add(.{ .severity = .@"error", .code = "PRS_COMMA", .span = p.span(t), .message = "this reads on from the line above; put a comma between the two", .fix = .{ .span = .{ .file = p.file, .start = at, .end = at }, .text = "," } });
+                        return error.Syntax;
+                    }
                     _ = p.next();
                     if (p.is(.int)) return p.fail("PRS_TUPLE", p.here(), "there are no tuples; give the parts names with a struct", .{});
                     const nm = try p.name("a field or method");

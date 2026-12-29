@@ -193,6 +193,8 @@ pub const Pattern = struct {
         variant: struct { enum_name: ?Name, name: Name, args: []const *const Pattern },
         struct_: struct { name: Name, fields: []const FieldPattern, rest: bool },
         or_: []const *const Pattern,
+        /// `[a, b]`, or with `..` for any number between `front` and `back`.
+        list: struct { front: []const *const Pattern, back: []const *const Pattern, rest: bool },
     },
 };
 

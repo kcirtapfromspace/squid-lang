@@ -640,6 +640,15 @@ const Ctx = struct {
                 if (c.scope().names.items.len != before) _ = c.fail("PAT_OR_BINDS", p.span, "alternatives joined by `|` cannot name parts; use `_`, or separate arms", .{});
                 out.kind = .{ .or_ = list_ };
             },
+            .list => |l| {
+                var elem: Type = .err;
+                if (s.types.kind(ty) == .vec) elem = s.types.kind(ty).vec else if (ty != .err) _ = c.fail("PAT_TYPE", p.span, "`[...]` matches a `Vec`, not {s}", .{s.show(ty)});
+                const front = c.list(*const tir.Pattern, l.front.len);
+                const back = c.list(*const tir.Pattern, l.back.len);
+                for (l.front, front) |x, *o| o.* = c.pattern(x, elem, kind);
+                for (l.back, back) |x, *o| o.* = c.pattern(x, elem, kind);
+                if (elem != .err) out.kind = .{ .list = .{ .front = front, .back = back, .rest = l.rest } };
+            },
             .variant => |v| {
                 if (ty == .err) {
                     for (v.args) |a| _ = c.pattern(a, .err, kind);
@@ -727,7 +736,7 @@ const Ctx = struct {
         // Alternatives become rows of their own.
         var flat: std.ArrayList([]const *const tir.Pattern) = .empty;
         for (rows) |r| c.flatten(r, &flat);
-        const Ctor = struct { name: []const u8, payload: []const Type };
+        const Ctor = struct { name: []const u8, payload: []const Type, more: bool = false };
         var ctors: std.ArrayList(Ctor) = .empty;
         const a = s.adtOf(tys[0]);
         var any_ctor = false;
@@ -739,6 +748,17 @@ const Ctx = struct {
             if (tys[0] == .bool_) {
                 ctors.append(s.arena, .{ .name = "false", .payload = &.{} }) catch @panic("out of memory");
                 ctors.append(s.arena, .{ .name = "true", .payload = &.{} }) catch @panic("out of memory");
+            } else if (s.types.kind(tys[0]) == .vec) {
+                // One for each length that a row can tell apart, and one for all that is longer.
+                var longest: usize = 0;
+                for (flat.items) |r| if (r[0].kind == .list) {
+                    longest = @max(longest, r[0].kind.list.front.len + r[0].kind.list.back.len);
+                };
+                for (0..longest + 2) |n| {
+                    const payload = c.list(Type, n);
+                    @memset(payload, s.types.kind(tys[0]).vec);
+                    ctors.append(s.arena, .{ .name = "[", .payload = payload, .more = n == longest + 1 }) catch @panic("out of memory");
+                }
             } else if (a) |x| {
                 const d = s.adts.items[x.id];
                 if (d.is_enum) {
@@ -785,6 +805,12 @@ const Ctx = struct {
                     .struct_ => |fs| for (fs) |f| {
                         row[f.index] = f.pattern;
                     },
+                    .list => |l| {
+                        const n = k.payload.len;
+                        if (if (l.rest) n < l.front.len + l.back.len else n != l.front.len) continue;
+                        @memcpy(row[0..l.front.len], l.front);
+                        @memcpy(row[n - l.back.len .. n], l.back);
+                    },
                     else => continue,
                 }
                 sub.append(s.arena, row) catch @panic("out of memory");
@@ -794,7 +820,13 @@ const Ctx = struct {
                 @memcpy(out[1..], w[k.payload.len..]);
                 var text: std.ArrayList(u8) = .empty;
                 text.appendSlice(s.arena, k.name) catch @panic("out of memory");
-                if (k.payload.len > 0) {
+                if (k.name[0] == '[') {
+                    if (k.more) text.appendSlice(s.arena, "..") catch @panic("out of memory") else for (w[0..k.payload.len], 0..) |x, j| {
+                        if (j > 0) text.appendSlice(s.arena, ", ") catch @panic("out of memory");
+                        text.appendSlice(s.arena, x) catch @panic("out of memory");
+                    }
+                    text.append(s.arena, ']') catch @panic("out of memory");
+                } else if (k.payload.len > 0) {
                     text.append(s.arena, '(') catch @panic("out of memory");
                     for (w[0..k.payload.len], 0..) |x, j| {
                         if (j > 0) text.appendSlice(s.arena, ", ") catch @panic("out of memory");
@@ -1157,6 +1189,10 @@ const Ctx = struct {
                 const a = s.adtOf(want) orelse {
                     // `.some(x)` says enough by itself.
                     if (want == .hole and d.args != null and std.mem.eql(u8, d.name.text, "some")) return c.variant(s.option, d.name, d.args, s.optionOf(.hole), e.span);
+                    // What is inside is still looked at, so that nothing there counts as unused.
+                    if (d.args) |args| for (args) |x| {
+                        _ = c.expr(x.expr, .err);
+                    };
                     if (want == .hole) return c.fail("TYP_CANNOT_INFER", e.span, "it is not clear which enum `.{s}` belongs to; write `SomeEnum.{s}`", .{ d.name.text, d.name.text });
                     return c.fail("TYP_MISMATCH", e.span, "expected {s}, which has no variant `{s}`", .{ s.show(want), d.name.text });
                 };
@@ -1228,7 +1264,7 @@ const Ctx = struct {
                 if (v) |x| {
                     if (c.is_test) return c.fail("FLW_NO_FUNCTION", e.span, "a test returns nothing", .{});
                     const n = c.expect(x, c.ret);
-                    if (c.ret == .hole) c.ret = n.ty;
+                    if (c.ret == .hole or (s.types.mentions(c.ret, .hole) and !s.types.mentions(n.ty, .hole) and n.ty != .err and n.ty != .never)) c.ret = n.ty;
                     return c.node(.never, e.span, .{ .return_ = n });
                 }
                 if (c.is_test) return c.node(.never, e.span, .{ .return_ = null });
@@ -1367,7 +1403,7 @@ const Ctx = struct {
         if (c.in_defer) return c.fail("FLW_IN_DEFER", span, "`defer` cannot leave the function; handle the error here", .{});
         if (c.is_const) return c.fail("FLW_NO_FUNCTION", span, "there is no function to return the error from", .{});
         const inner = a.?.args[0];
-        if (c.ret == .hole) return c.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) {{ ... }}`", .{});
+        if (c.ret == .hole or (s.adtOf(c.ret) != null and s.adtOf(c.ret).?.id == s.result and s.adtOf(c.ret).?.args[1] == .hole)) return c.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) {{ ... }}`", .{});
         const r = s.adtOf(c.ret);
         if (c.ret == .err) return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .none } });
         if (a.?.id == s.option) {
@@ -1417,7 +1453,7 @@ const Ctx = struct {
             c.pop();
             if (a.guard == null) {
                 rows.append(s.arena, pat) catch @panic("out of memory");
-                if (pat.kind == .wildcard or pat.kind == .bind) closed = true;
+                if (a.pattern.kind == .wildcard or a.pattern.kind == .bind) closed = true;
             }
             if (body.ty != .never) ends = false;
             if (body.ty == .err) failed = true;
@@ -1439,8 +1475,8 @@ const Ctx = struct {
         if (wf) |f| if (f.params.len != l.params.len) return c.fail("TYP_ARITY", span, "this closure should take {d} parameter{s}: {s}", .{ f.params.len, if (f.params.len == 1) "" else "s", s.show(want) });
         var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
         const loose = ret != .hole and s.types.mentions(ret, .hole);
-        const known = if (loose) Type.hole else ret;
-        var in: Ctx = .{ .s = s, .module = c.module, .ret = known, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .is_lambda = true, .in_contract = c.in_contract };
+        const before = .{ s.diags.list.items.len, s.diags.errors };
+        var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .is_lambda = true, .in_contract = c.in_contract };
         in.push();
         const params = c.list(types.FnParam, l.params.len);
         const ids = c.list(u32, l.params.len);
@@ -1459,8 +1495,18 @@ const Ctx = struct {
             o.* = .{ .ty = ty, .is_mut = is_mut };
             id.* = in.declare(p.name.text, ty, if (is_mut) .param_mut else .param, p.name.span);
         }
-        const body = in.expect(l.body, if (loose) ret else known);
+        const body = in.expect(l.body, ret);
         in.pop();
+        if (loose) {
+            // The body says the rest. With all of it known, look at the body again: what was vague
+            // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
+            const full = if (s.types.mentions(body.ty, .hole) or body.ty == .never or body.ty == .err) in.ret else body.ty;
+            if (!s.types.mentions(full, .hole) and full != .err and full != .never and wf != null and l.ret == null) {
+                s.diags.list.shrinkRetainingCapacity(before[0]);
+                s.diags.errors = before[1];
+                return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = wf.?.params, .effects = wf.?.effects, .ret = full } }), span);
+            }
+        }
         if (ret == .hole or loose) {
             ret = if (in.ret != .hole) in.ret else if (body.ty == .never) .never else body.ty;
             if (in.ret != .hole and body.ty != .never and body.ty != .err and !c.assignable(body.ty, in.ret)) _ = c.mismatch(body, in.ret);
@@ -1675,12 +1721,21 @@ const Ctx = struct {
             .field => |f| {
                 if (c.path(f.obj)) |p| return c.member(p, f.name, args, want, span);
                 // The receiver is changed in place when the method says `mut self`.
-                const obj = c.expr(f.obj, .hole);
+                const obj = c.expr(f.obj, c.receiverHint(f.name.text, want));
                 return c.methodCall(obj, f.obj, f.name, args, want, span);
             },
             else => {},
         }
         return c.callValue(c.expr(callee, .hole), args, span);
+    }
+
+    /// What the caller wants, seen from inside `decode(x).context("...")`.
+    fn receiverHint(c: *Ctx, name: []const u8, want: Type) Type {
+        const w = c.s.adtOf(want) orelse return .hole;
+        if (w.id != c.s.result) return .hole;
+        if (std.mem.eql(u8, name, "context") or std.mem.eql(u8, name, "map_err")) return c.s.resultOf(w.args[0], .hole);
+        if (std.mem.eql(u8, name, "ok_or")) return c.s.optionOf(w.args[0]);
+        return .hole;
     }
 
     const Method = union(enum) { fn_: struct { id: u32, args: []const Type }, trait: *const sema.Fn, convert: struct { to: Type, wrap: bool } };
@@ -1882,7 +1937,7 @@ const Ctx = struct {
         for (out) |o| if (o.node.ty == .err) return c.bad(span);
         c.distinct(out);
         for (info.type_params, slots[0..n]) |p, t| {
-            if (t == .hole or s.types.mentions(t, .hole)) return c.fail("TYP_CANNOT_INFER", span, "it is not clear what `{s}` is in `{s}`; say the type: `let x: T = ...`", .{ p.name, info.full_name });
+            if (t == .hole or s.types.mentions(t, .hole)) return c.fail("TYP_CANNOT_INFER", span, "it is not clear what `{s}` is in `{s}`; write it: `{s}<...>(...)`", .{ p.name, info.full_name, info.decl.name.text });
             if (!s.satisfies(t, p.bounds)) return c.fail("TYP_BOUND", span, "`{s}` needs {s}: {s}", .{ info.full_name, c.boundNames(p.bounds), s.whyNot(t, p.bounds) });
         }
         // What came in vague is settled by now.

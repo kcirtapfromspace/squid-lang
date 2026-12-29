@@ -1,0 +1,6 @@
+.ok([4, 2])
+.err(.oops(Oops { why: "odd" }))
+.err(.oops(Oops { why: "odd" }))
+.err(.oops(Oops { why: "large" }))
+[[1.5]]
+.err("no: JSON at byte 1 in [0]: expected JSON value")

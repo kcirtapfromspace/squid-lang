@@ -1080,7 +1080,18 @@ const Fun = struct {
         if (n.kind == .str or n.kind == .const_) return v;
         const r = root(n) orelse return f.keep(v);
         for (later) |x| if (Mutates.check_(x, r)) return f.keep(v);
-        return v;
+        // An index out of range has to stop the program now, not after what comes later.
+        if (f.isPlain(n)) return v;
+        const t = f.temp();
+        f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
+        return .{ .code = t, .ty = v.ty, .cheap = true };
+    }
+
+    /// A variable, or fields of one.
+    fn isPlain(_: *Fun, n: *const Node) bool {
+        var x = n;
+        while (x.kind == .field) x = x.kind.field.obj;
+        return x.kind == .local;
     }
 
     fn contract(f: *Fun, n: *const Node, what: []const u8) void {
@@ -1395,6 +1406,15 @@ const Fun = struct {
                 }
                 return out.items;
             },
+            .list => |l| {
+                var out: Buf = .empty;
+                g.put(&out, "sq_vec_len({s}) {s} {d}", .{ at, if (l.rest) ">=" else "==", l.front.len + l.back.len });
+                for ([_][]const *const tir.Pattern{ l.front, l.back }, 0..) |part, k| for (part, 0..) |x, i| {
+                    const m = f.matches(x, f.elementAt(p.ty, at, i, if (k == 0) 0 else l.back.len));
+                    if (!std.mem.eql(u8, m, "true")) g.put(&out, " && {s}", .{m});
+                };
+                return out.items;
+            },
             .struct_ => |fs| {
                 var out: Buf = .empty;
                 for (fs) |x| {
@@ -1412,9 +1432,21 @@ const Fun = struct {
         return f.g.fmt("{s}.u.v{d}.p{d}{s}", .{ at, variant, i, if (f.g.boxed(enum_, p)) "->v" else "" });
     }
 
+    /// Element `i` of a list, or of its last `back` elements.
+    fn elementAt(f: *Fun, list: Type, at: []const u8, i: usize, back: usize) []const u8 {
+        const g = f.g;
+        const t = g.cType(g.s.types.kind(list).vec);
+        if (back == 0) return g.fmt("(({s} *){s}->data)[{d}]", .{ t, at, i });
+        return g.fmt("(({s} *){s}->data)[{s}->len - {d}]", .{ t, at, at, back - i });
+    }
+
     fn bind(f: *Fun, p: *const tir.Pattern, at: []const u8) void {
         switch (p.kind) {
             .bind => |id| f.text[id] = at,
+            .list => |l| {
+                for (l.front, 0..) |x, i| f.bind(x, f.elementAt(p.ty, at, i, 0));
+                for (l.back, 0..) |x, i| f.bind(x, f.elementAt(p.ty, at, i, l.back.len));
+            },
             .variant => |v| for (v.args, 0..) |a, i| f.bind(a, f.payloadAt(p.ty, v.index, i, at)),
             .struct_ => |fs| for (fs) |x| f.bind(x.pattern, f.g.fmt("{s}.f{d}", .{ at, x.index })),
             else => {},
@@ -1424,6 +1456,7 @@ const Fun = struct {
     fn binds(f: *Fun, p: *const tir.Pattern, out: *std.ArrayList(u32)) void {
         switch (p.kind) {
             .bind => |id| out.append(f.g.a, id) catch oom(),
+            .list => |l| for ([_][]const *const tir.Pattern{ l.front, l.back }) |part| for (part) |x| f.binds(x, out),
             .variant => |v| for (v.args) |a| f.binds(a, out),
             .struct_ => |fs| for (fs) |x| f.binds(x.pattern, out),
             else => {},

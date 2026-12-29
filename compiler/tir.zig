@@ -126,6 +126,7 @@ pub const Pattern = struct {
         variant: struct { index: u32, args: []const *const Pattern },
         struct_: []const FieldPattern,
         or_: []const *const Pattern,
+        list: struct { front: []const *const Pattern, back: []const *const Pattern, rest: bool },
     },
 };
 

@@ -47,3 +47,29 @@ fn no_value(b: bool) -> i64 {
 }
 
 fn main() !io !alloc { print("${one(.b)} ${two(.b)} ${three(1)} ${four(.b)} ${five(.b)} ${six(true)} ${no_value(true)}") }
+
+fn lengths(xs: Vec(i64)) -> i64 {
+    match xs { //~ PAT_NOT_EXHAUSTIVE
+        [] => 0
+        [a] => a
+        [_, _] => 2
+    }
+}
+
+fn some_needed(xs: Vec(i64)) -> i64 {
+    match xs { //~ PAT_NOT_EXHAUSTIVE
+        [_, ..] => 1
+    }
+}
+
+fn list_types(xs: Vec(i64), n: i64) -> i64 {
+    let a = match n {
+        [1] => 1 //~ PAT_TYPE
+        _ => 2
+    }
+    let b = match xs {
+        ["a"] => 1 //~ PAT_TYPE
+        _ => 3
+    }
+    a + b
+}

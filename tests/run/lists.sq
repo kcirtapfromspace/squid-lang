@@ -1,0 +1,52 @@
+// Patterns that take a list apart.
+struct Word { text: str, tags: Vec(str) }
+
+fn route(path: str) !alloc -> str {
+    match path.split("/") {
+        ["", ""] => "home"
+        ["", "flights", id, ""] if id.to_i64().is_some() => "flight ${id}"
+        ["", "flights", ..] => "flights"
+        ["", .., "raw" | "text"] => "raw"
+        [first, .., last] => "${first}..${last}"
+        [only] => only
+        [] => "nothing"
+    }
+}
+
+fn sum(xs: Vec(i64)) -> i64 {
+    match xs {
+        [] => 0
+        [a] => a
+        [a, b] => a + b
+        [a, .., b] => a * b
+    }
+}
+
+fn describe(o: Option(Vec(Word))) !alloc -> str {
+    match o {
+        .some([Word { text, tags: [tag, ..] }, ..]) => "${text} ${tag}"
+        .some([_, Word { text, tags: [] }]) => text
+        .some(_) => "other"
+        .none => "none"
+    }
+}
+
+fn main() !io !alloc {
+    for p in ["/", "/flights/12/", "/flights/x/", "/flights/", "/a/b/raw", "a/b/c", "solo"] { print(route(p)) }
+    for xs in [[], [5], [5, 6], [5, 6, 7], [5, 6, 7, 8]] { print(sum(xs)) }
+    let w = Word { text: "w", tags: ["t", "u"] }
+    print(describe(.some([w, w])))
+    print(describe(.some([w, Word { text: "v", tags: [] }])))
+    print(describe(.some([Word { text: "x", tags: [] }, Word { text: "v", tags: [] }])))
+    print(describe(.some([])))
+    // The list may change while its parts are in use.
+    let names = ["ann", "bob"]
+    if let [a, b] = names {
+        names[0] = "new"
+        names.push(a + b)
+        print("${a} ${b} ${names}")
+    }
+    let [x, ..] = names else { return }
+    names.clear()
+    print("${x} ${names}")
+}
