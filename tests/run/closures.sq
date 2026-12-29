@@ -26,5 +26,20 @@ fn main() !io !alloc -> Result(unit) {
     print(rows)
     let n: Result(i64, str) = json.decode("[").map_err(|e| "no: ${e}")
     print(n)
+
+    // The first `?` or `return` says what kind of thing comes back.
+    let tail = |s: str| s.strip_prefix("<")?.strip_suffix(">")
+    print([tail("<a>"), tail("a>")])
+    let more = |n: i64| {
+        let h = half(n)?
+        if h == 1 { return .err(Oops { why: "one" }) }
+        .ok("got ${h}")
+    }
+    print([more(8), more(3), more(2)])
+    let second = |xs: Vec(i64)| {
+        let first = xs.first()?
+        .some(first + xs.get(1)?)
+    }
+    print([second([1, 2]), second([1])])
     .ok
 }

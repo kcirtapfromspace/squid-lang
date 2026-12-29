@@ -1,0 +1,15 @@
+/// Markdown to HTML: markdown README.md > readme.html
+import "std/env"
+import "std/fs"
+import "std/io"
+import "./markdown"
+
+fn main() !fs !io !proc !alloc -> Result(unit) {
+    let text = match env.args() {
+        [] => io.read_all()
+        [path] => fs.read_text(path)?
+        _ => return .err(error("usage: markdown [FILE]"))
+    }
+    let _ = io.write_bytes(markdown.to_html(text).bytes())
+    .ok
+}

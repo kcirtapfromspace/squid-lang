@@ -1,0 +1,17 @@
+fn half(n: i64) -> Option(i64) { if n % 2 == 0 { .some(n / 2) } else { .none } }
+fn whole(n: i64) -> Result(i64, str) { if n > 0 { .ok(n) } else { .err("no") } }
+
+fn main() !alloc {
+    let bad = |n: i64| {
+        let h = half(n)? //~ TYP_TRY
+        h + 1
+    }
+    let _ = bad(1)
+    let mixed = |n: i64| {
+        let h = half(n)?
+        let w = whole(h)? //~ TYP_TRY
+        .some(w)
+    }
+    let _ = mixed(1)
+    let _ = |x| x //~ TYP_CANNOT_INFER
+}

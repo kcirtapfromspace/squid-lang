@@ -836,17 +836,10 @@ const Parser = struct {
 
     fn isTypePath(e: *const Expr) bool {
         return switch (e.kind) {
-            .ident => |s| std.ascii.isUpper(s[0]) and !isConstant(s),
-            .field => |f| f.obj.kind == .ident and std.ascii.isUpper(f.name.text[0]) and !isConstant(f.name.text),
+            .ident => |s| std.ascii.isUpper(s[0]),
+            .field => |f| f.obj.kind == .ident and std.ascii.isUpper(f.name.text[0]),
             else => false,
         };
-    }
-
-    /// `LIMIT`, `MAX_AGE`: not a type, unless it is one letter long.
-    fn isConstant(s: []const u8) bool {
-        if (s.len < 2) return false;
-        for (s) |c| if (std.ascii.isLower(c)) return false;
-        return true;
     }
 
     fn arguments(p: *Parser) Error![]const ast.Arg {

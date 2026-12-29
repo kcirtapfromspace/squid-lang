@@ -4,3 +4,6 @@
 .err(.oops(Oops { why: "large" }))
 [[1.5]]
 .err("no: JSON at byte 1 in [0]: expected JSON value")
+[.some("a"), .none]
+[.ok("got 4"), .err(Oops { why: "odd" }), .err(Oops { why: "one" })]
+[.some(3), .none]

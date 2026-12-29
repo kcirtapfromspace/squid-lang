@@ -1404,7 +1404,9 @@ const Ctx = struct {
         if (c.in_defer) return c.fail("FLW_IN_DEFER", span, "`defer` cannot leave the function; handle the error here", .{});
         if (c.is_const) return c.fail("FLW_NO_FUNCTION", span, "there is no function to return the error from", .{});
         const inner = a.?.args[0];
-        if (c.ret == .hole or (s.adtOf(c.ret) != null and s.adtOf(c.ret).?.id == s.result and s.adtOf(c.ret).?.args[1] == .hole)) return c.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) {{ ... }}`", .{});
+        // In a closure that does not say what it returns, the first `?` decides.
+        if (s.types.mentions(c.ret, .hole)) c.ret = c.merged(c.ret, if (a.?.id == s.option) s.optionOf(.hole) else s.resultOf(.hole, a.?.args[1]));
+        if (s.adtOf(c.ret)) |r| if (r.id == s.result and r.args[1] == .hole) return c.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) {{ ... }}`", .{});
         const r = s.adtOf(c.ret);
         if (c.ret == .err) return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .none } });
         if (a.?.id == s.option) {
@@ -1469,6 +1471,18 @@ const Ctx = struct {
         return c.node(if (ends) .never else ty, span, .{ .match_ = .{ .subject = n, .arms = out } });
     }
 
+    /// What two half-known types say together: `Result(i64, _)` and `Result(_, E)` make `Result(i64, E)`.
+    fn merged(c: *Ctx, a: Type, b: Type) Type {
+        const s = c.s;
+        if (a == .hole) return b;
+        const x = s.adtOf(a) orelse return a;
+        const y = s.adtOf(b) orelse return a;
+        if (x.id != y.id) return a;
+        const args = c.list(Type, x.args.len);
+        for (x.args, y.args, args) |p, q, *o| o.* = c.merged(p, q);
+        return s.types.get(.{ .adt = .{ .id = x.id, .args = args } });
+    }
+
     fn lambda(c: *Ctx, l: ast.Lambda, want: Type, span: Span) *const Node {
         const s = c.s;
         const wf = if (s.types.kind(want) == .fn_) s.types.kind(want).fn_ else null;
@@ -1498,14 +1512,14 @@ const Ctx = struct {
         }
         const body = in.expect(l.body, ret);
         in.pop();
-        if (loose) {
+        if (l.ret == null and (loose or (ret == .hole and in.ret != .hole))) {
             // The body says the rest. With all of it known, look at the body again: what was vague
             // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
-            const full = if (s.types.mentions(body.ty, .hole) or body.ty == .never or body.ty == .err) in.ret else body.ty;
-            if (!s.types.mentions(full, .hole) and full != .err and full != .never and wf != null and l.ret == null) {
+            const full = if (body.ty == .never or body.ty == .err) in.ret else c.merged(body.ty, in.ret);
+            if ((ret == .hole or !s.types.mentions(full, .hole)) and full != .err and full != .never) {
                 s.diags.list.shrinkRetainingCapacity(before[0]);
                 s.diags.errors = before[1];
-                return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = wf.?.params, .effects = wf.?.effects, .ret = full } }), span);
+                return c.lambda(l, s.types.get(.{ .fn_ = .{ .params = params, .effects = if (wf) |f| f.effects else types.any_effect, .ret = full } }), span);
             }
         }
         if (ret == .hole or loose) {
