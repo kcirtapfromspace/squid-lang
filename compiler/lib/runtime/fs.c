@@ -71,6 +71,10 @@ static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) 
             if (!line && limit < (int64_t)want) want = limit;
             FS_TRY(n, read(f->fd, f->buf, want));
             if (n < 0) e = errno;
+#ifdef __wasi__
+            struct stat st;
+            if (e == EBADF && !fstat(f->fd, &st) && S_ISDIR(st.st_mode)) e = EISDIR; // It opens a folder like a file.
+#endif
             if (n <= 0) break;
             f->start = 0;
             f->end = n;
@@ -336,7 +340,12 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
     if (!p || !q) e = EINVAL;
     else switch (op) {
     case 0: e = sq_fs_mkdir(p); break;
-    case 1: FS_TRY(r, remove(p)); break;
+    case 1:
+        FS_TRY(r, remove(p));
+#ifdef __wasi__
+        if (r && errno == EPERM) FS_TRY(r, rmdir(p)); // What a Mac says about a folder, passed on as it is.
+#endif
+        break;
     case 2: FS_TRY(r, rename(p, q)); break;
     case 3: e = sq_fs_copy(p, q); break;
     case 4: FS_TRY(r, symlink(p, q)); break;

@@ -198,6 +198,10 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\  if (typeof x !== type) throw new TypeError(`expected a ${{type}}, got ${{x === null ? "null" : typeof x}}`);
         \\  return x;
         \\}}
+        \\function text(x) {{
+        \\  if (want("string", x).isWellFormed?.() === false) throw new TypeError("expected text, got half a character (a surrogate alone)");
+        \\  return x;
+        \\}}
         \\function int(x, low, high) {{
         \\  if (!Number.isInteger(want("number", x)) || x < low || x > high) throw new RangeError(`expected a whole number from ${{low}} to ${{high}}, got ${{x}}`);
         \\  return x;
@@ -230,10 +234,11 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\  let ex;
         \\  let dead = null;
         \\  let busy = false;
+        \\  let thrown = null;
         \\
         \\  function emit(fd, text) {{
         \\    if (printOpt) {{
-        \\      printOpt(text);
+        \\      try {{ printOpt(text); }} catch (error) {{ thrown ??= {{ error }}; }}
         \\      return;
         \\    }}
         \\    bufs[fd] += text;
@@ -272,7 +277,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\    fd_fdstat_get(fd, stat) {{
         \\      if (fd > 2) return 8;
         \\      const dv = new DataView(memory.buffer);
-        \\      dv.setUint8(stat, 2);
+        \\      dv.setUint8(stat, 0);
         \\      dv.setUint16(stat + 2, 0, true);
         \\      dv.setBigUint64(stat + 8, 0n, true);
         \\      dv.setBigUint64(stat + 16, 0n, true);
@@ -325,11 +330,9 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\      if (nsubs > 0 && dv.getUint8(inPtr + 8) === 0) {{
         \\        const ns = Number(dv.getBigUint64(inPtr + 24, true));
         \\        const flags = dv.getUint16(inPtr + 40, true);
-        \\        const ms = flags & 1 ? 0 : Math.min(ns / 1e6, 5000);
-        \\        if (ms > 0) {{
-        \\          const end = performance.now() + ms;
-        \\          while (performance.now() < end) {{}}
-        \\        }}
+        \\        const end = performance.now() + (flags & 1 ? 0 : ns / 1e6);
+        \\        try {{ Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, end - performance.now()); }} catch {{}}
+        \\        while (performance.now() < end) {{}} // The page itself is not allowed to sleep.
         \\        dv.setBigUint64(outPtr, dv.getBigUint64(inPtr, true), true);
         \\        dv.setUint16(outPtr + 8, 0, true);
         \\        dv.setUint8(outPtr + 10, 0);
@@ -343,7 +346,8 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\    proc_exit(code) {{ throw new Error(`exit ${{code}}`); }},
         \\  }};
         \\
-        \\  const wasi = new Proxy(wasiImpl, {{ get(t, k) {{ return k in t ? t[k] : () => 52; }} }});
+        \\  // An address beyond 2 GB arrives as a negative number.
+        \\  const wasi = new Proxy(wasiImpl, {{ get: (t, k) => (...a) => (k in t ? t[k](...a.map((x) => (typeof x === "number" ? x >>> 0 : x))) : 52) }});
         \\  const {{ instance }} = await WebAssembly.instantiate(bytes, {{ wasi_snapshot_preview1: wasi }});
         \\  ex = instance.exports;
         \\  memory = ex.memory;
@@ -353,15 +357,15 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\  }} catch (e) {{ fail(e); }}
         \\
         \\  function readStr(ptr, len) {{
-        \\    return len ? utf8().decode(new Uint8Array(memory.buffer, ptr, len)) : "";
+        \\    return len ? utf8().decode(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0)) : "";
         \\  }}
         \\  function readBytes(ptr, len) {{
-        \\    return len ? new Uint8Array(memory.buffer, ptr, len).slice() : new Uint8Array(0);
+        \\    return len ? new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice() : new Uint8Array(0);
         \\  }}
         \\  function putBytes(b) {{
         \\    if (!b.length) return [0, 0];
         \\    const p = ex.sq_web_alloc(b.length);
-        \\    new Uint8Array(memory.buffer, p, b.length).set(b);
+        \\    new Uint8Array(memory.buffer, p >>> 0, b.length).set(b);
         \\    return [p, b.length];
         \\  }}
         \\  // One call at a time: `print` must not call back into the module that is printing.
@@ -369,6 +373,16 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\    if (dead !== null) throw new Error(`module has trapped: ${{dead}}`);
         \\    if (busy) throw new Error("`print` cannot call the module that prints");
         \\    busy = true;
+        \\  }}
+        \\  // An error of the caller's own `print` waits until the call is over.
+        \\  function leave() {{
+        \\    busy = false;
+        \\    for (const fd of [1, 2]) if (bufs[fd]) emit(fd, "\n");
+        \\    if (thrown) {{
+        \\      const {{ error }} = thrown;
+        \\      thrown = null;
+        \\      throw error;
+        \\    }}
         \\  }}
         \\  function fail(e) {{
         \\    const n = ex.sq_web_trap_len();
@@ -387,7 +401,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\
         \\  return {{
         \\
-    , .{std.json.fmt(std.fmt.allocPrint(s.arena, "./{s}", .{wasm_name}) catch @panic("out of memory"), .{})});
+    , .{std.json.fmt(std.fmt.allocPrint(s.arena, "./{f}", .{std.fmt.alt(@as(std.Uri.Component, .{ .raw = wasm_name }), .formatEscaped)}) catch @panic("out of memory"), .{})});
 
     for (list) |ex| {
         if (isReserved(ex.name)) {
@@ -403,7 +417,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         // Validate and encode in JS before allocating anything in Wasm memory.
         for (ex.params, 0..) |p, i| {
             switch (p.base) {
-                .str => try w.print("      const b{d} = enc.encode(want(\"string\", a{d}));\n", .{ i, i }),
+                .str => try w.print("      const b{d} = enc.encode(text(a{d}));\n", .{ i, i }),
                 .bytes => try w.print("      if (!(a{d} instanceof Uint8Array)) throw new TypeError(\"expected Uint8Array\");\n      const b{d} = a{d};\n", .{ i, i, i }),
                 .bool_ => try w.print("      const b{d} = want(\"boolean\", a{d}) ? 1 : 0;\n", .{ i, i }),
                 .f64 => try w.print("      const b{d} = want(\"number\", a{d});\n", .{ i, i }),
@@ -443,7 +457,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
                 .u64 => try w.writeAll("        return BigInt.asUintN(64, r);\n"),
                 else => try w.writeAll("        return r;\n"),
             }
-            try w.writeAll("      } catch (e) { fail(e); } finally { busy = false; }\n    },\n");
+            try w.writeAll("      } catch (e) { fail(e); } finally { leave(); }\n    },\n");
         } else {
             try w.writeAll("      let out, err;\n      try {\n");
             for (ex.params, 0..) |p, i| {
@@ -468,7 +482,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
                     try w.writeAll("          }\n");
                 },
             }
-            try w.writeAll("        } finally { ex.sq_web_clear(); }\n      } catch (e) { fail(e); } finally { busy = false; }\n");
+            try w.writeAll("        } finally { ex.sq_web_clear(); }\n      } catch (e) { fail(e); } finally { leave(); }\n");
             if (ex.ret.wrap == .result) {
                 try w.writeAll("      if (err !== undefined) throw new Error(err);\n");
             }
@@ -479,7 +493,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
     if (s.main != null) {
         try w.writeAll(
             \\    main(args = []) {
-            \\      const list = ["app", ...args].map((x) => enc.encode(want("string", x)));
+            \\      const list = ["app", ...args].map((x) => enc.encode(text(x)));
             \\      enter();
             \\      try {
             \\        ex.sq_web_arg_init(list.length);
@@ -488,7 +502,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
             \\          ex.sq_web_arg_set(i, p, n);
             \\        }
             \\        return ex.sqw_main();
-            \\      } catch (e) { fail(e); } finally { busy = false; }
+            \\      } catch (e) { fail(e); } finally { leave(); }
             \\    },
             \\
         );
@@ -537,10 +551,20 @@ pub fn writeDts(w: *std.Io.Writer, s: *Sema) !void {
         }
         for (ex.params, 0..) |p, i| {
             if (i > 0) try w.writeAll(", ");
-            try w.print("{s}{s}: {s}", .{ p.name, if (isReserved(p.name)) "_" else "", if (p.base == .i64 or p.base == .u64) "bigint | number" else p.base.tsType() });
+            // `new` becomes `new_`, or `new__` if there is a `new_` too.
+            var name: []const u8 = p.name;
+            var taken = isReserved(name);
+            while (taken) {
+                name = std.fmt.allocPrint(s.arena, "{s}_", .{name}) catch @panic("out of memory");
+                taken = for (ex.params) |o| {
+                    if (std.mem.eql(u8, o.name, name)) break true;
+                } else false;
+            }
+            try w.print("{s}: {s}", .{ name, if (p.base == .i64 or p.base == .u64) "bigint | number" else p.base.tsType() });
         }
         try w.writeAll("): ");
-        try w.writeAll(ex.ret.base.tsType());
+        // What comes back has its own memory, which a `Blob` asks for; before TypeScript 5.7 there is no other word for it.
+        try w.writeAll(if (ex.ret.base == .bytes) "ReturnType<Uint8Array[\"slice\"]>" else ex.ret.base.tsType());
         if (ex.ret.wrap == .option) try w.writeAll(" | null");
         try w.writeAll(";\n");
     }

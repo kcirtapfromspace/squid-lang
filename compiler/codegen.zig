@@ -652,15 +652,16 @@ const Gen = struct {
         }
     }
 
+    /// `m` becomes the text of the error in `r`, a `Result`.
+    fn errorText(g: *Gen, result: Type) []const u8 {
+        const t = g.s.adtOf(result).?.args[1];
+        return g.fmt("SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0{s}, {s}, false);", .{ if (g.boxed(result, t)) "->v" else "", g.desc(t) });
+    }
+
     fn program(g: *Gen, o: Options) void {
         const s = g.s;
         g.types_out.appendSlice(g.a, "") catch oom();
         var main: Buf = .empty;
-        const err_text = struct {
-            fn get(gg: *Gen, t: Type) []const u8 {
-                return gg.fmt("SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0, {s}, false);", .{gg.desc(t)});
-            }
-        };
         if (o.tests) {
             var table: Buf = .empty;
             for (s.tests.items, 0..) |t, i| {
@@ -677,7 +678,7 @@ const Gen = struct {
                 if (b.body.ty != .never) f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
                 f.popFrame(false);
                 g.put(&g.bodies, "static {s} test_{d}(void) {{\n{s}}}\n", .{ ret, i, f.w.items });
-                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} sq_test_fail(m); sq_str_drop(m); {s} }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_), g.dropText(b.ret, "r") });
+                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} sq_test_fail(m); sq_str_drop(m); {s} }}\n}}\n", .{ i, ret, i, g.errorText(b.ret), g.dropText(b.ret, "r") });
                 const p = s.diags.pos(t.decl.span.file, t.decl.span.start);
                 g.put(&table, "    {{{s}, {s}, run_{d}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i });
             }
@@ -692,7 +693,7 @@ const Gen = struct {
             if (ret == .i64) {
                 g.put(&main, "    int64_t r = {s}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n", .{name});
             } else if (s.adtOf(ret)) |a| {
-                g.put(&main, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} return sq_finish(1); }}\n", .{ g.cType(ret), name, err_text.get(g, a.args[1]), g.dropText(ret, "r") });
+                g.put(&main, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} return sq_finish(1); }}\n", .{ g.cType(ret), name, g.errorText(ret), g.dropText(ret, "r") });
                 if (a.args[0] == .i64) g.put(&main, "    return sq_finish(r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int)r.u.v0.p0 : 255);\n", .{}) else g.put(&main, "    return sq_finish(0);\n", .{});
             } else g.put(&main, "    {s}();\n    return sq_finish(0);\n", .{name});
             g.put(&main, "}}\n", .{});
@@ -737,6 +738,7 @@ const Gen = struct {
             \\} sq_web_ret;
             \\
             \\__attribute__((export_name("sq_web_init"))) void sq_web_init(void) {
+            \\    setvbuf(stdout, 0, _IOLBF, 1024); // It is no terminal, but its lines are wanted as they come.
             \\    sq_start(0, 0);
             \\    init_constants();
             \\}
@@ -865,7 +867,7 @@ const Gen = struct {
             if (ret == .i64) {
                 g.put(out, "    int64_t r = {s}();\n    code = r >= 0 && r <= 255 ? (int32_t)r : 255;\n", .{name});
             } else if (s.adtOf(ret)) |a| {
-                g.put(out, "    {s} r = {s}();\n    if (r.tag != 0) {{ SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0, {s}, false); fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} code = 1; }}\n", .{ g.cType(ret), name, g.desc(a.args[1]), g.dropText(ret, "r") });
+                g.put(out, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} code = 1; }}\n", .{ g.cType(ret), name, g.errorText(ret), g.dropText(ret, "r") });
                 if (a.args[0] == .i64) g.put(out, "    else code = r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int32_t)r.u.v0.p0 : 255;\n", .{});
             } else {
                 g.put(out, "    {s}();\n", .{name});

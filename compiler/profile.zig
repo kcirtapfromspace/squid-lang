@@ -52,6 +52,7 @@ pub const Profile = struct {
         p.head = std.mem.bytesToValue(Head, data[0..@sizeOf(Head)]);
         const end: usize = @min(data.len, @as(usize, @intCast(p.head.used)));
         var own: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        try p.frames.put(p.a, 1, &.{.{ .fn_ = null, .text = "..." }}); // Where the middle of a deep stack is left out.
         var it: Records = .{ .data = data[0..end] };
         while (it.next()) |r| if (r.head.kind == .name) {
             const text = std.mem.sliceTo(std.mem.sliceAsBytes(r.rest), 0);
@@ -165,8 +166,8 @@ pub const Profile = struct {
         var known: ?*const codegen.Name = p.names.getPtr(name);
         // A generic function is one, however many types it is compiled for.
         if (known) |k| known = (try p.once.getOrPutValue(p.a, try std.fmt.allocPrint(p.a, "{s}:{d}:{s}", .{ k.path, k.line, k.name }), k)).value_ptr.*;
-        // A line of the C code says nothing. Then the function's own is better.
-        if (known) |k| if (!std.mem.endsWith(u8, at[0..colon], std.fs.path.basename(k.path))) {
+        // A line of the C code says nothing, and some instructions have none. Then the function's own is better.
+        if (known) |k| if (line == 0 or !std.mem.endsWith(u8, at[0..colon], std.fs.path.basename(k.path))) {
             line = k.line;
         };
         return .{ .fn_ = known, .text = if (known) |k| k.name else name, .line = line };

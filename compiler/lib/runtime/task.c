@@ -53,7 +53,7 @@ static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const S
     SqChannel *c = sq_handle_new(sizeof *c, sq_channel_drop);
     c->type = t;
     c->room = room;
-    c->ring = sq_alloc((size_t)room * t->size);
+    c->ring = sq_alloc_n(room, t->size);
     return &c->h;
 }
 static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
@@ -220,7 +220,7 @@ static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const S
     sq_task_cond(&c->taken);
     c->type = t;
     c->room = room;
-    c->ring = sq_alloc((size_t)room * t->size);
+    c->ring = sq_alloc_n(room, t->size);
     return &c->h;
 }
 static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {

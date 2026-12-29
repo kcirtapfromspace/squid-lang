@@ -228,15 +228,22 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
-| `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s; refuses `http`, `net`, `sqlite`, `gzip`, `proc` and `task.spawn` |
+| `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
 
-For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every `pub fn` taking and returning numbers (`i64`/`u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or `Result`/`Option` of those:
+For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every
+`pub fn` that takes and gives numbers (`i64` and `u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or a
+`Result` or `Option` of those. An `.err` is thrown, `.none` is `null`. After a trap the module is dead; load it again.
 
 ```js
 import load from "./app.js"
 const app = await load({ print: text => console.log(text) })
 app.greet("Ann")
 ```
+
+WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc` and `task.spawn`: the compiler says so. With
+`--target wasm`, files are those of the folder where the program starts, whose name is `/`, and `/tmp`. With
+`--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
+last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.
 
 A service with most of it:
 

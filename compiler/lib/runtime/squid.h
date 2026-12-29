@@ -32,11 +32,13 @@ void sq_profile_note(int kind, int64_t weight, int64_t every);
 void sq_profile_thread(void);
 void sq_profile_thread_end(void);
 static void sq_profile_start(void);
+void sq_profile_end(void);
 #else
 #define sq_profile_note(kind, weight, every) ((void)0)
 #define sq_profile_thread() ((void)0)
 #define sq_profile_thread_end() ((void)0)
 #define sq_profile_start() ((void)0)
+#define sq_profile_end() ((void)0)
 #endif
 
 // WebAssembly has one thread and no signals here. What the library asks of them does nothing.
@@ -117,6 +119,8 @@ static inline bool sq_unique(const SqHdr *h) {
 
 void *sq_alloc(size_t n);
 void *sq_realloc(void *p, size_t n);
+/// Room for `n` things. In WebAssembly a `size_t` has 32 bits, so the product may not fit.
+void *sq_alloc_n(int64_t n, size_t size);
 
 // ---- types, described for the generic parts of the runtime
 

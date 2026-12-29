@@ -174,6 +174,51 @@ fn main() !io !proc !fs !time !rand !alloc -> Result(i64) {
     if code != 134 or ("stack" not in err.lower() and "out of bounds" not in err.lower()):
         bad.append(f"wasm stack overflow: exit {code}, err={err!r}")
 
+    # As deep as a native program, and a size that does not fit in 32 bits
+    f = tmp / "sizes.sq"
+    f.write_text('''import "std/task"
+
+enum Tree { leaf, node(Tree) }
+struct Some { a: str = "a", b: str = "b", c: str = "c", d: str = "d" }
+struct Big { a: Some, b: Some, c: Some, d: Some }
+
+fn main() !io !alloc !thread {
+    let t = Tree.leaf
+    for _ in 0..20000 { t = .node(t) }
+    print("${t}".len())
+    let c: task.Channel(Big) = task.Channel.new(16777216)
+    let _ = c.send(Big { a: Some {}, b: Some {}, c: Some {}, d: Some {} })
+}
+''')
+    code, out, err = run([SQUIDC, "run", "--target", "wasm", str(f)])
+    if code != 134 or out != "140005\n" or "out of memory" not in err:
+        bad.append(f"wasm sizes: exit {code}, out={out!r}, err={err!r}")
+
+    # Tests go on after one that traps
+    f = tmp / "after.sq"
+    f.write_text('test "a" { assert_eq(1, 2) }\ntest "b" { let xs: Vec(i64) = []\n    assert_eq(xs[3], 1) }\ntest "c" { assert(true) }\n')
+    code, out, err = run([SQUIDC, "test", "--target", "wasm", str(f)])
+    if code != 1 or "FAIL a" not in out or "| " + str(f) + ":3:15: trap: index 3" not in out or "ok   c" not in out or "1 passed, 2 failed" not in out:
+        bad.append(f"wasm tests after a trap: exit {code}, out={out!r}, err={err!r}")
+
+    # A folder
+    f = tmp / "folder.sq"
+    f.write_text('''import "std/fs"
+
+fn main() !io !fs !alloc -> Result(unit) {
+    fs.make_dir("dir_w")?
+    print(fs.read_text("dir_w").map_err(|e| e.kind))
+    fs.write_text("dir_w/x", "x")?
+    print(fs.remove("dir_w").map_err(|e| e.kind))
+    fs.remove("dir_w/x")?
+    print(fs.remove("dir_w").map_err(|e| e.kind))
+    .ok
+}
+''')
+    code, out, err = run([SQUIDC, "run", "--target", "wasm", str(f)], cwd=tmp)
+    if (code, out) != (0, ".err(.is_directory)\n.err(.not_empty)\n.ok\n"):
+        bad.append(f"wasm folders: exit {code}, out={out!r}, err={err!r}")
+
     return bad
 
 
@@ -283,6 +328,7 @@ pub fn zone_missing() !fs !alloc -> Result(str) {
 pub fn time_and_rand() !time !rand !alloc -> bool {
     time.now() > 1700000000.0 && rand.bytes(32).len() == 32
 }
+pub fn nap(seconds: f64) !time { time.sleep(seconds) }
 pub fn do_trap(i: i64) !alloc -> i64 {
     let xs = [10, 20]
     xs[i]
@@ -307,7 +353,7 @@ pub fn bump(s: str) !alloc !thread -> i64 {
         if not (site / f"app{ext}").exists():
             bad.append(f"missing site/app{ext}")
     dts = (site / "app.d.ts").read_text()
-    for needle in ["greet(name: string): string;", "ints(a: bigint | number, b: bigint | number", "rev_bytes(xs: Uint8Array): Uint8Array;", "maybe(n: bigint | number): string | null;", "check_pos(n: bigint | number): string;"]:
+    for needle in ["greet(name: string): string;", "ints(a: bigint | number, b: bigint | number", 'rev_bytes(xs: Uint8Array): ReturnType<Uint8Array["slice"]>;', "maybe(n: bigint | number): string | null;", "check_pos(n: bigint | number): string;"]:
         if needle not in dts:
             bad.append(f"app.d.ts missing {needle!r}:\n{dts}")
 
@@ -386,6 +432,15 @@ const d = await loadApp({ print: () => { try { d.echo_u32(1); } catch (e) { inne
 assert.equal(d.greet("x"), "hi, x!");
 assert.match(String(inner), /cannot call the module that prints/);
 assert.equal(d.echo_u32(3), 3);
+
+// Its own error comes out after the call, and the module lives on
+const e1 = await loadApp({ print: () => { throw new RangeError("mine"); } });
+assert.throws(() => e1.greet("x"), (e) => e instanceof RangeError && e.message === "mine");
+assert.equal(e1.echo_u32(3), 3);
+assert.throws(() => a.greet("\\ud800"), /half a character/);
+const before = Date.now();
+a.nap(0.3);
+assert.ok(Date.now() - before >= 299);
 
 // Large string (1 MB) with emoji
 const big = "🦑".repeat(250_000);

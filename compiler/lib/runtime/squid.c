@@ -32,6 +32,8 @@ __attribute__((export_name("sq_web_trap_len"))) uint32_t sq_web_trap_len(void) {
 #endif
 #ifdef __wasi__
 static const SqTest *sq_cur_test;
+static int sq_tests_failed;
+static int sq_tests_go_on(void);
 #endif
 
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
@@ -68,15 +70,19 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
 #ifdef __wasi__
     if (sq_cur_test) {
         printf("FAIL %s\n     %s\n", sq_cur_test->name, sq_cur_test->at);
+        for (const char *l = b.ptr, *end = b.ptr + b.len, *nl; l < end && (nl = memchr(l, '\n', (size_t)(end - l))); l = nl + 1)
+            printf("     | %.*s\n", (int)(nl - l), l);
         fflush(stdout);
-        if (write(2, b.ptr, (size_t)b.len) < 0) {}
-        _exit(1);
+        // Nothing can unwind the stack here, so the other tests run on top of it.
+        sq_tests_failed++;
+        _exit(sq_tests_go_on());
     }
 #endif
     if (write(2, b.ptr, (size_t)b.len) < 0) {}
 #ifdef __wasi__
     __builtin_trap();
 #else
+    sq_profile_end();
     _exit(134);
 #endif
 #endif
@@ -107,6 +113,10 @@ void *sq_alloc(size_t n) {
     void *p = malloc(n);
     if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
     return p;
+}
+void *sq_alloc_n(int64_t n, size_t size) {
+    if (SQ_UNLIKELY(n < 0 || (uint64_t)n > PTRDIFF_MAX / (size ? size : 1))) sq_trap(0, "out of memory");
+    return sq_alloc((size_t)n * size);
 }
 void *sq_realloc(void *p, size_t n) {
     sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
@@ -912,7 +922,7 @@ static SqVec *sqx__order_by(SqVec *keys, const SqType *t) {
     int64_t *out = (int64_t *)r->data;
 #define SQ_ORDER(E, name, KEY)                                                                                                \
     {                                                                                                                         \
-        E *a = sq_alloc((size_t)n * 2 * sizeof(E));                                                                           \
+        E *a = sq_alloc_n(n, 2 * sizeof(E));                                                                                  \
         for (int64_t i = 0; i < n; i++) a[i] = (E){KEY, i};                                                                   \
         sq_sort_##name(a, a + n, n);                                                                                          \
         for (int64_t i = 0; i < n; i++) out[i] = a[i].i;                                                                      \
@@ -929,7 +939,7 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
     if (n < 2) return;
     if (t->kind == SQ_I64 || t->kind == SQ_F64) {
         sq_vec_own(v, 0, t);
-        void *room = sq_alloc((size_t)n * 8);
+        void *room = sq_alloc_n(n, 8);
         if (t->kind == SQ_I64) sq_sort_i64((int64_t *)(*v)->data, room, n);
         else sq_sort_f64((double *)(*v)->data, room, n);
         return free(room);
@@ -955,7 +965,7 @@ static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     int64_t slots = 8;
     while (slots * 3 < cap * 4) slots *= 2;
     m->mask = slots - 1;
-    m->index = sq_alloc((size_t)slots * 4);
+    m->index = sq_alloc_n(slots, 4);
     memset(m->index, 0xFF, (size_t)slots * 4);
     return m;
 }
@@ -1283,6 +1293,7 @@ int sq_finish(int code) {
     }
 #endif
     code = sq_flush(code);
+    sq_profile_end();
     // Threads may still run. `exit` would clean up C libraries that they are using.
     if (sq_threads) _exit(code);
     return code;
@@ -1322,10 +1333,13 @@ void sq_test_fail(SqStr msg) {
     }
     sq_str_append(&sq_test_err, msg);
 }
-int sq_run_tests(const SqTest *tests, int n) {
-    int failed = 0;
-    double begin = sq_seconds();
-    for (int i = 0; i < n; i++) {
+static const SqTest *sq_tests;
+static int sq_tests_n, sq_tests_next;
+static double sq_tests_begin;
+static int sq_tests_go_on(void) {
+    const SqTest *tests = sq_tests;
+    while (sq_tests_next < sq_tests_n) {
+        int i = sq_tests_next++;
         sq_test_failed = false;
         sq_cur_test = &tests[i];
         sq_leaks_from_here();
@@ -1340,7 +1354,7 @@ int sq_run_tests(const SqTest *tests, int n) {
 #endif
         printf("%s %s (%.0f ms)\n", ok ? "ok  " : "FAIL", tests[i].name, (end - start) * 1000);
         if (!ok) {
-            failed++;
+            sq_tests_failed++;
             printf("     %s\n", tests[i].at);
             if (sq_test_failed) printf("     | %.*s\n", (int)sq_test_err.len, sq_test_err.ptr);
 #ifdef SQ_LEAKS
@@ -1351,9 +1365,15 @@ int sq_run_tests(const SqTest *tests, int n) {
     }
     sq_str_drop(sq_test_err);
     sq_test_err = (SqStr){0};
-    printf("%d passed, %d failed (%.2f s)\n", n - failed, failed, sq_seconds() - begin);
+    printf("%d passed, %d failed (%.2f s)\n", sq_tests_n - sq_tests_failed, sq_tests_failed, sq_seconds() - sq_tests_begin);
     fflush(stdout);
-    return failed ? 1 : 0;
+    return sq_tests_failed ? 1 : 0;
+}
+int sq_run_tests(const SqTest *tests, int n) {
+    sq_tests = tests;
+    sq_tests_n = n;
+    sq_tests_begin = sq_seconds();
+    return sq_tests_go_on();
 }
 #else
 char *sq_mkdtemp(char *tmpl) {

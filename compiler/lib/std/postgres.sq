@@ -177,11 +177,11 @@ test "invalid options and URL are rejected cleanly" {
     let bad_url = open("not_a_keyword=1")
     assert(bad_url.is_err())
     assert_eq(bad_url.error().unwrap().code, "")
-    let at_url = open("postgres://u:p@ssword@127.0.0.1/db")
+    let at_url = open("postgres://u:s3c@ret@127.0.0.1/db")
     assert(at_url.is_err())
     let at_msg = at_url.error().unwrap().message
     assert(at_msg.contains("%40"))
-    assert(!at_msg.contains("ssword"))
+    assert(!at_msg.contains("s3c") && !at_msg.contains("ret@"))
     let nul_url = open("postgres://127.0.0.1/" + str.from_utf8([0]).unwrap())
     assert(nul_url.is_err())
 }

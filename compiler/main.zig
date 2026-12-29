@@ -196,7 +196,7 @@ const App = struct {
         }
         if (app.env.get("WASI_SDK_PATH")) |sdk| if (sdk.len > 0) {
             const sdk_cc = try std.fs.path.join(app.a, &.{ sdk, "bin", "clang" });
-            const cc = if (Io.Dir.cwd().access(app.io, sdk_cc, .{ .execute = true })) |_| sdk_cc else |_| "clang";
+            const cc = if (Io.Dir.cwd().access(app.io, sdk_cc, .{ .execute = true })) |_| sdk_cc else |_| fatal("there is no compiler at {s}; look at WASI_SDK_PATH", .{sdk_cc});
             const sysroot = app.diags.print("--sysroot={s}/share/wasi-sysroot", .{sdk});
             try argv.appendSlice(app.a, &.{ cc, "--target=wasm32-wasip1", sysroot });
             return .{ .name = cc, .is_zig = false };
@@ -365,7 +365,7 @@ const App = struct {
                 fatal("cannot start WebAssembly runtime: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
             };
             if (app.findInPath("wasmtime") != null) {
-                argv.appendSlice(app.a, &.{ "wasmtime", "run", "-S", "inherit-env", "--dir=." }) catch unreachable;
+                argv.appendSlice(app.a, &.{ "wasmtime", "run", "-W", "max-wasm-stack=7000000", "-S", "inherit-env", "--dir=." }) catch unreachable;
                 const tmp = app.env.get("TMPDIR") orelse "/tmp";
                 if (Io.Dir.cwd().access(app.io, tmp, .{})) |_| {
                     argv.append(app.a, if (std.mem.eql(u8, tmp, "/tmp")) "--dir=/tmp" else app.diags.print("--dir={s}::/tmp", .{tmp})) catch unreachable;
@@ -382,7 +382,7 @@ const App = struct {
                 if (!std.mem.eql(u8, old, node_wasi_loader)) {
                     Io.Dir.cwd().writeFile(app.io, .{ .sub_path = loader, .data = node_wasi_loader }) catch |e| fatal("cannot write {s}: {t}", .{ loader, e });
                 }
-                argv.appendSlice(app.a, &.{ "node", "--no-warnings", loader, bin }) catch unreachable;
+                argv.appendSlice(app.a, &.{ "node", "--no-warnings", "--stack-size=7000", loader, bin }) catch unreachable;
                 argv.appendSlice(app.a, app.rest) catch unreachable;
                 fatal("cannot start node: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
             }
@@ -396,6 +396,9 @@ const App = struct {
     /// Leaves out what wasmtime says after a trap of the program, which has said why and where itself.
     fn runWasmtime(app: *App, argv: []const []const u8) noreturn {
         var child = std.process.spawn(app.io, .{ .argv = argv, .stdin = .inherit, .stdout = .inherit, .stderr = .pipe }) catch |e| fatal("cannot start wasmtime: {t}", .{e});
+        Stop.child = child.id.?;
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stop.on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+        for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |s| std.posix.sigaction(s, &act, null);
         const marker = "Error: failed to run main module ";
         // Everything goes out as it comes, up to where wasmtime may have begun to speak.
         var held: std.ArrayList(u8) = .empty;
@@ -416,7 +419,16 @@ const App = struct {
             .signal => |s| @truncate(128 +% @intFromEnum(s)),
             else => 1,
         };
-        if (code != 134 or std.mem.indexOf(u8, held.items, "wasm trap: wasm `unreachable` instruction executed") == null)
+        const has = struct {
+            fn has(text: []const u8, part: []const u8) bool {
+                return std.mem.indexOf(u8, text, part) != null;
+            }
+        }.has;
+        if (has(held.items, "invalid exit status")) {
+            std.debug.print("squidc: wasmtime does not pass on an exit code above 125; this was one\n", .{});
+        } else if (has(held.items, "call stack exhausted") or has(held.items, "out of bounds memory access")) {
+            std.debug.print("trap: stack overflow, most likely a function that calls itself without end\n", .{});
+        } else if (code != 134 or !has(held.items, "wasm trap: wasm `unreachable` instruction executed"))
             Io.File.stderr().writeStreamingAll(app.io, held.items) catch {};
         std.process.exit(code);
     }
@@ -487,7 +499,7 @@ const App = struct {
         // Ctrl-C ends the program, and then comes the report.
         Stop.child = child.id.?;
         const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stop.on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
-        for ([_]std.posix.SIG{ .INT, .TERM }) |s| std.posix.sigaction(s, &act, null);
+        for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |s| std.posix.sigaction(s, &act, null);
         const term = try child.wait(app.io);
         const d = Io.Dir.cwd().openFile(app.io, file, .{}) catch |e| fatal("cannot read the profile: {t}", .{e});
         defer d.close(app.io);
@@ -515,6 +527,8 @@ const App = struct {
         var w = (if (app.json) Io.File.stdout() else Io.File.stderr()).writerStreaming(app.io, &buf);
         if (app.json) try p.json(&w.interface, ctx) else try p.report(&w.interface, ctx);
         try w.interface.flush();
+        if (term == .signal and (term.signal == .SEGV or term.signal == .BUS))
+            std.debug.print("\nThis may happen only here: while it is profiled, a program needs more room for deep calls.\n", .{});
         const code: u8 = switch (term) {
             .exited => |c| c,
             .signal => |s| @truncate(128 + @intFromEnum(s)),

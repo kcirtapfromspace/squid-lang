@@ -13,6 +13,7 @@ extern char **environ;
 static int64_t sqx_proc_pid(void) { return getpid(); }
 static _Noreturn void sqx_proc_exit(int64_t code) {
     int c = sq_flush((uint8_t)code);
+    sq_profile_end();
     if (sq_threads) _exit(c); // As in `sq_finish`.
     exit(c);
 }

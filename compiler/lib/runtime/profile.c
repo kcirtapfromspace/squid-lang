@@ -17,7 +17,11 @@
 #endif
 
 enum { SQ_P_CPU = 0, SQ_P_ALLOC = 1, SQ_P_COPY = 2, SQ_P_WAIT = 3, SQ_P_NAME = 4 };
+/// Of a deeper stack, the outermost are kept too, with a 1 where the others would be.
 #define SQ_P_FRAMES 128
+#define SQ_P_OUTER 32
+/// So far up it goes. A thread stands still for it, and beyond this the outer end is missing.
+#define SQ_P_STEPS 20000
 #define SQ_P_SIZE (INT64_C(256) << 20)
 #define SQ_P_NAMES 4096
 /// A sample for each millisecond of processor time, if the system is as exact.
@@ -72,18 +76,26 @@ static SqPRecord *sq_p_record(int kind, uint32_t thread, int n) {
 }
 /// Follows the frame pointers up, not beyond the stack, whatever they are.
 static int sq_p_walk(uint64_t *at, int n, uintptr_t fp, uintptr_t low, uintptr_t top) {
-    while (n < SQ_P_FRAMES && fp > low && fp + 16 <= top && fp % 8 == 0) {
+    const int inner = SQ_P_FRAMES - SQ_P_OUTER;
+    while (n < SQ_P_STEPS && fp > low && fp + 16 <= top && fp % 8 == 0) {
         uint64_t *f = (uint64_t *)fp;
         uint64_t back = f[1];
 #ifdef __arm64__
         back &= 0x0000FFFFFFFFFFFFULL;
 #endif
         if (!back) break;
-        at[n++] = back;
+        at[n < SQ_P_FRAMES ? n : inner + (n - inner) % SQ_P_OUTER] = back;
+        n++;
         low = fp;
         fp = f[0];
     }
-    return n;
+    if (n <= SQ_P_FRAMES) return n;
+    // The last places were used in turn. Now the oldest comes first, and makes room for the mark.
+    uint64_t outer[SQ_P_OUTER];
+    for (int i = 0; i < SQ_P_OUTER; i++) outer[i] = at[inner + (n - inner + i) % SQ_P_OUTER];
+    outer[0] = 1;
+    memcpy(at + inner, outer, sizeof outer);
+    return SQ_P_FRAMES;
 }
 static void sq_p_put(int kind, uint32_t thread, int64_t weight, uint32_t count, const uint64_t *at, int n) {
     SqPRecord *r = sq_p_record(kind, thread, n);
@@ -102,11 +114,12 @@ typedef struct {
     uintptr_t top;
 } SqPThread;
 static pthread_mutex_t sq_p_lock = PTHREAD_MUTEX_INITIALIZER;
-static SqPThread sq_p_thread[1024];
+static SqPThread sq_p_thread[8192];
+static int sq_p_threads;
 
 static void sq_p_look(int64_t took) {
     pthread_mutex_lock(&sq_p_lock);
-    for (int i = 0; i < 1024; i++) {
+    for (int i = 0; i < sq_p_threads; i++) {
         SqPThread *t = &sq_p_thread[i];
         if (!t->port) continue;
         thread_basic_info_data_t x;
@@ -184,8 +197,11 @@ void sq_profile_thread(void) {
     top = (uintptr_t)pthread_get_stackaddr_np(self);
     pthread_mutex_lock(&sq_p_lock);
     int i = 0;
-    while (i < 1023 && sq_p_thread[i].port) i++;
-    sq_p_thread[i] = (SqPThread){pthread_mach_thread_np(self), sq_p_me.id, top};
+    while (i < sq_p_threads && sq_p_thread[i].port) i++;
+    if (i < 8192) {
+        sq_p_thread[i] = (SqPThread){pthread_mach_thread_np(self), sq_p_me.id, top};
+        if (i == sq_p_threads) sq_p_threads++;
+    } else sq_p_file->lost++;
     pthread_mutex_unlock(&sq_p_lock);
 #else
     pthread_attr_t a;
@@ -207,7 +223,7 @@ void sq_profile_thread(void) {
 void sq_profile_thread_end(void) {
 #ifdef __APPLE__
     pthread_mutex_lock(&sq_p_lock);
-    for (int i = 0; i < 1024; i++)
+    for (int i = 0; i < sq_p_threads; i++)
         if (sq_p_thread[i].port && sq_p_thread[i].id == sq_p_me.id) sq_p_thread[i].port = 0;
     pthread_mutex_unlock(&sq_p_lock);
 #else
@@ -220,7 +236,7 @@ void sq_profile_thread_end(void) {
 /// Writes down which function of which library an address is in; squidc cannot find out later.
 static void sq_p_name(uint64_t at, uint64_t low, uint64_t high) {
     static uint64_t seen[SQ_P_NAMES];
-    if (!at || (at >= low && at < high)) return;
+    if (at < 2 || (at >= low && at < high)) return;
     size_t i = (size_t)((at * 0x9E3779B97F4A7C15ULL) >> 52), k = 0;
     for (; seen[i] && k < SQ_P_NAMES / 2; i = (i + 1) % SQ_P_NAMES, k++)
         if (seen[i] == at) return;
@@ -240,12 +256,46 @@ static void sq_p_name(uint64_t at, uint64_t low, uint64_t high) {
     r->n = 1;
 }
 static uint64_t sq_p_low, sq_p_high;
+static double sq_p_seconds(clockid_t clock) {
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+/// Brings the times up to date, and the names of what has been seen.
+static void sq_p_pass(bool all) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int64_t read = sizeof(SqPFile);
+    static double own;
+    static int tick;
+    // The one that ends the program does not wait for a sampler that may stand still by now.
+    for (int i = 0; pthread_mutex_trylock(&lock); i++) {
+        if (i == 20) return;
+        nanosleep(&(struct timespec){0, SQ_P_TICK}, 0);
+    }
+    // The sampler's own work is not the program's.
+    if (!all) own = sq_p_seconds(CLOCK_THREAD_CPUTIME_ID);
+    sq_p_file->cpu = sq_p_seconds(CLOCK_PROCESS_CPUTIME_ID) - own;
+    sq_p_file->end = sq_seconds();
+    tick++;
+    while (read < sq_p_file->used) {
+        SqPRecord *r = (SqPRecord *)((char *)sq_p_file + read);
+        // One that is still being written gets another chance.
+        if (!r->size || (!r->n && tick % 32)) break;
+        if (r->kind != SQ_P_NAME)
+            for (int i = 0; i < r->n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
+        read += r->size;
+    }
+    pthread_mutex_unlock(&lock);
+}
+/// Before the program ends. If it ends in another way, the last hundredth of a second is missing.
+void sq_profile_end(void) {
+    if (sq_p_file) sq_p_pass(true);
+}
 static void *sq_p_main(void *p SQ_UNUSED) {
-    int64_t read = sizeof(SqPFile);
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    for (int tick = 0;; tick++) {
+    for (;;) {
 #ifdef __APPLE__
         for (int i = 0; i < 10; i++) {
             double before = sq_seconds();
@@ -255,18 +305,7 @@ static void *sq_p_main(void *p SQ_UNUSED) {
 #else
         nanosleep(&(struct timespec){0, 10000000}, 0);
 #endif
-        struct timespec cpu;
-        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
-        sq_p_file->cpu = (double)cpu.tv_sec + (double)cpu.tv_nsec / 1e9;
-        sq_p_file->end = sq_seconds();
-        while (read < sq_p_file->used) {
-            SqPRecord *r = (SqPRecord *)((char *)sq_p_file + read);
-            // One that is still being written gets another chance.
-            if (!r->size || (!r->n && tick % 32)) break;
-            if (r->kind != SQ_P_NAME)
-                for (int i = 0; i < r->n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
-            read += r->size;
-        }
+        sq_p_pass(false);
     }
     return 0;
 }
