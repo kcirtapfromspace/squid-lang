@@ -1,3 +1,5 @@
+/// Taking URLs and query strings apart, and putting them together.
+
 /// One query entry. Repeated names keep their order.
 pub struct Param { name: str, value: str }
 

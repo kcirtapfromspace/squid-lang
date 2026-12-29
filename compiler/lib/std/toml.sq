@@ -1,3 +1,5 @@
+/// Reads TOML as a JSON tree.
+
 import "std/json"
 
 /// A syntax or redefinition error, with a one-based line number.

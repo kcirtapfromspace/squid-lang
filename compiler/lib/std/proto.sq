@@ -1,3 +1,5 @@
+/// Protocol Buffers, field by field, without generated code.
+
 import "std/bytes"
 
 /// A cursor over a message. Nested readers share the original bytes.

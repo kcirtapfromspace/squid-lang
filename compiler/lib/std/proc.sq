@@ -1,3 +1,5 @@
+/// Running other programs, and stopping this one well.
+
 /// A program and its arguments. Environment entries override inherited values.
 pub struct Command {
     program: str

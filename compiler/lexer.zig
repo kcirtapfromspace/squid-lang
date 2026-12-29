@@ -62,6 +62,8 @@ pub const Lexer = struct {
     source: []const u8,
     file: u32,
     diags: *diag.Diags,
+    /// A string did not end.
+    torn: bool = false,
     i: u32 = 0,
     end: u32,
     tokens: std.ArrayList(Token) = .empty,
@@ -207,7 +209,8 @@ pub const Lexer = struct {
     }
 
     fn unclosed(l: *Lexer, start: u32, tag: Tag) Tag {
-        l.diags.err("LEX_UNCLOSED_STRING", .{ .file = l.file, .start = start, .end = start + 1 }, "this string is never closed", .{});
+        l.torn = true;
+        l.diags.err("LEX_UNCLOSED_STRING", .{ .file = l.file, .start = start, .end = start + 1 }, "this string is never closed{s}", .{if (std.mem.startsWith(u8, l.source[start..], "\"\"\"")) "" else "; text over several lines goes between `\"\"\"`"});
         return tag;
     }
 

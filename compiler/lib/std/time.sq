@@ -1,3 +1,5 @@
+/// Clocks, dates and time zones.
+
 import "std/fs"
 
 /// Unix seconds, or NaN on clock failure.
@@ -321,6 +323,9 @@ pub fn Zone.midnight(self: Zone, date: Date) -> i64 {
     center.wrapping_add(lo)
 }
 
+/// The date and time in UTC. As text, it is ISO 8601: `"${time.utc_now()}"` gives `2026-12-29T18:30:00Z`.
+pub fn utc_now() !time -> DateTime { Zone.utc().at(now_ms().div_floor(1000)) }
+
 /// IMF-fixdate for HTTP headers.
 pub fn http_date(unix: i64) !alloc -> str {
     Zone.utc().at(unix).format("%a, %d %b %Y %H:%M:%S GMT")
@@ -556,3 +561,5 @@ test "clocks and dates that do not exist" {
     assert(Date { year: 2024, month: 2, day: 29 }.valid() && !Date { year: 2023, month: 2, day: 29 }.valid())
     assert(!Date { year: 2024, month: 13, day: 1 }.valid() && !Date { year: 2024, month: 4, day: 31 }.valid() && !Date { year: 2024, month: 1, day: 0 }.valid())
 }
+
+test "now in UTC" { assert(DateTime.parse("${utc_now()}").unwrap().to_unix() > 1700000000) }

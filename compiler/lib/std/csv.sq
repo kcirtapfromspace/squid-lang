@@ -1,22 +1,51 @@
-/// A byte position in the input.
-pub struct CsvError { at: i64, message: str }
+/// Comma-separated values, as in RFC 4180.
 
-/// Includes the byte position.
-pub fn CsvError.show(self: CsvError) !alloc -> str { "CSV at byte ${self.at}: ${self.message}" }
+/// A byte position in the input, and its line, from 1.
+pub struct CsvError { at: i64, line: i64, message: str }
+
+/// Includes the line.
+pub fn CsvError.show(self: CsvError) !alloc -> str { "CSV line ${self.line}: ${self.message}" }
+
+/// A record and the line it starts on. Records can be longer than a line.
+pub struct Record { line: i64, fields: Vec(str) }
 
 /// Comma-separated records with LF or CRLF endings.
 pub fn parse(text: str) !alloc -> Result(Vec(Vec(str)), CsvError) { parse_with(text, ",") }
 
 /// Uses a single ASCII separator. Unescaped fields share the input.
 pub fn parse_with(text: str, separator: str) !alloc -> Result(Vec(Vec(str)), CsvError) {
+    .ok(_records(text, separator)?.map(|r| r.fields))
+}
+
+/// Comma-separated records with line numbers.
+pub fn records(text: str) !alloc -> Result(Vec(Record), CsvError) { _records(text, ",") }
+
+fn _ends(text: str, from: i64, to: i64) -> i64 {
+    let n = 0
+    let i = from
+    while let .some(at) = text.find_from("\n", i) && at < to {
+        n += 1
+        i = at + 1
+    }
+    n
+}
+
+fn _wrong(text: str, at: i64, message: str) -> CsvError { CsvError { at, line: _ends(text, 0, at) + 1, message } }
+
+// A byte order mark in front is skipped.
+fn _records(text: str, separator: str) !alloc -> Result(Vec(Record), CsvError) {
     if separator.len() != 1 || separator == "\"" || separator == "\n" || separator == "\r" {
-        return .err(CsvError { at: 0, message: "invalid separator" })
+        return .err(CsvError { at: 0, line: 1, message: "invalid separator" })
     }
     let sep = separator.byte(0)
-    let out: Vec(Vec(str)) = []
-    let i = 0
+    let out: Vec(Record) = []
     let n = text.len()
+    let i = if n >= 3 && text.byte(0) == 239 && text.byte(1) == 187 && text.byte(2) == 191 { 3 } else { 0 }
+    let line = 1
+    let counted = i
     while i < n {
+        line += _ends(text, counted, i)
+        counted = i
         let row: Vec(str) = []
         while true {
             if i < n && text.byte(i) == 34 {
@@ -25,7 +54,7 @@ pub fn parse_with(text: str, separator: str) !alloc -> Result(Vec(Vec(str)), Csv
                 let doubled = false
                 while true {
                     i = text.find_from("\"", i) ?? n
-                    if i == n { return .err(CsvError { at: i, message: "unclosed quote" }) }
+                    if i == n { return .err(_wrong(text, counted, "a quote in this record is never closed")) }
                     i += 1
                     if i == n || text.byte(i) != 34 { break }
                     doubled = true
@@ -50,24 +79,24 @@ pub fn parse_with(text: str, separator: str) !alloc -> Result(Vec(Vec(str)), Csv
                 i += 1
                 break
             }
-            if b != sep { return .err(CsvError { at: i - 1, message: "expected separator or line end" }) }
+            if b != sep { return .err(_wrong(text, i - 1, "expected separator or line end")) }
         }
-        out.push(row)
+        out.push(Record { line, fields: row })
     }
     .ok(out)
 }
 
 /// The first record names the columns. Names must be unique and widths must agree.
 pub fn rows(text: str) !alloc -> Result(Vec(HashMap(str, str)), CsvError) {
-    let data = parse(text)?
+    let data = records(text)?
     let out: Vec(HashMap(str, str)) = []
     let .some(header) = data.first() else { return .ok(out) }
-    if HashSet.from(header).len() != header.len() { return .err(CsvError { at: 0, message: "duplicate header" }) }
-    for i in 1..data.len() {
-        let row = data[i]
-        if row.len() != header.len() { return .err(CsvError { at: 0, message: "wrong column count in record ${i + 1}" }) }
+    let names = header.fields
+    if HashSet.from(names).len() != names.len() { return .err(CsvError { at: 0, line: header.line, message: "duplicate header" }) }
+    for row in data[1..] {
+        if row.fields.len() != names.len() { return .err(CsvError { at: 0, line: row.line, message: "${row.fields.len()} columns instead of ${names.len()}" }) }
         let item: HashMap(str, str) = HashMap.new()
-        for j, name in header { item[name] = row[j] }
+        for j, name in names { item[name] = row.fields[j] }
         out.push(item)
     }
     .ok(out)
@@ -104,4 +133,13 @@ test "separator and header boundaries" {
     assert_eq(write([["plain", "a,b", "x\""]]), "plain,\"a,b\",\"x\"\"\"\r\n")
     assert(rows("a,a\n1,2").is_err())
     assert(parse_with("a", "").is_err())
+}
+
+test "line numbers and a byte order mark" {
+    let text = "a,b\r\n1,\"x\ny\"\r\n2,z\n"
+    assert_eq(records(text)?.map(|r| r.line), [1, 2, 4])
+    assert_eq(parse(str.from_code(65279) + "a\n")?, [["a"]])
+    assert_eq("${parse("a\nb\n\"c\nd").error().unwrap()}", "CSV line 3: a quote in this record is never closed")
+    assert_eq("${parse("a\n\"b\"c").error().unwrap()}", "CSV line 2: expected separator or line end")
+    assert_eq("${rows("a,b\n1,2\n3").error().unwrap()}", "CSV line 3: 1 columns instead of 2")
 }

@@ -1,7 +1,10 @@
+/// SQLite databases, with rows as your own structs.
+
 /// A shared SQLite connection. Statements run one at a time.
 pub struct Db { _h: handle }
 
-/// Positional values. SQLite stores NaN as NULL.
+/// Positional values. SQLite stores NaN as NULL. A value that may be
+/// missing: `title.map(|t| sqlite.Param.text(t)) ?? .null`.
 pub enum Param { null, int(i64), float(f64), text(str), blob(Vec(u8)) }
 
 /// A SQLite result code and the statement that failed.
@@ -154,6 +157,15 @@ test "a rollback by SQLite itself keeps its reason" {
     let failed: Result(unit, DbError) = db.transaction(| | db.script("insert into t values(1)"))
     assert(failed.error().unwrap().message.contains("UNIQUE"))
     db.transaction(| | db.script("insert into t values(2)"))?
+}
+
+test "values that may be missing" {
+    let db = memory()?
+    db.script("create table t(x)")?
+    for x in [Option.some("a"), .none] {
+        let back: Vec(Option(str)) = db.query("insert into t values(?) returning x", [x.map(|t| Param.text(t)) ?? .null])?
+        assert_eq(back, [x])
+    }
 }
 
 test "one statement and what may follow it" {

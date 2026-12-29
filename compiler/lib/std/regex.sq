@@ -1,10 +1,10 @@
-/// Regular expressions, without a pattern that can hang the program: the time grows with the length of the
-/// text times that of the pattern, whatever they are.
+/// Regular expressions. No pattern can hang the program: the time grows with the length of the text times
+/// that of the pattern, whatever they are.
 ///
 /// `.` `[a-z]` `[^a-z]` `\d \w \s` `\D \W \S` `\b \B` `^ $` `|` `( )` `(?: )` `(?<name> )` `* + ?` `{2}` `{2,}`
 /// `{2,5}`; as few as possible with a `?` after it, as in `.*?`. In front of all: `(?i)` ignores the case of a-z,
-/// `(?m)` lets `^ $` match at every line, `(?s)` lets `.` match a line end. `\d \w \s \b` are about ASCII. `$` is
-/// the very end. In a Squid string a `\` is written `\\`.
+/// `(?m)` lets `^ $` match at every line, `(?s)` lets `.` match a line end; `(?is)` is both.
+/// `\d \w \s \b` are about ASCII. `$` is the very end. In a Squid string a `\` is written `\\`.
 pub struct Regex {
     _code: Vec(Inst)
     _names: Vec(str)
@@ -586,6 +586,7 @@ test "preference, laziness and counts" {
     let first = |p: str, s: str| -> Option(str) { compile(p).unwrap().find(s).map(|m| m.text) }
     assert_eq([first("a|ab", "ab"), first("ab|a", "ab"), first("<.*>", "<a><b>"), first("<.*?>", "<a><b>")], [.some("a"), .some("ab"), .some("<a><b>"), .some("<a>")])
     assert_eq([first("a{2,3}", "aaaa"), first("a{2,3}?", "aaaa"), first("a{2}", "a"), first("a{0}b", "ab"), first("(ab){2,}", "xababab")], [.some("aaa"), .some("aa"), .none, .some("b"), .some("ababab")])
+    assert_eq(first("(?is)A.B", "a\nb"), .some("a\nb"))
     assert_eq([first("^b", "ab"), first("(?m)^b$", "a\nb\nc"), first("a$", "a\n"), first("a.b", "a\nb"), first("(?s)a.b", "a\nb"), first("(?i)straße [K-N]", "STRAßE l")], [.none, .some("b"), .none, .none, .some("a\nb"), .some("STRAßE l")])
     assert_eq([first("\\bfoo\\b", "food foo"), first("\\Boo", "oo foo"), first("[^\\s,]+", " ,é🦑,"), first("[]a-]+", "x-]a"), first("[α-ω]+", "abc λόγος".replace("ό", "ο"))], [.some("foo"), .some("oo"), .some("é🦑"), .some("-]a"), .some("λογος")])
     assert_eq([first("\\x41\\u{1F991}\\u00e9", "A🦑é"), first("\\D\\W\\S", "1a é"), first("(a*)*b", "aab"), first("(|a)+", "aa")], [.some("A🦑é"), .some("a é"), .some("aab"), .some("")])

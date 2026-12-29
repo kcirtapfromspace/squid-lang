@@ -76,10 +76,10 @@ the same name in the same block.
   `n.to_u8()` stops the program if it does not fit; `n.wrap_u8()` cuts bits off. A literal takes the
   type that is needed. `7 / 2` is `3`. `+ - *` that overflow stop the program.
 - `str` is UTF-8 and cannot be changed in place. Lengths and positions count bytes. `s[a..b]` is a
-  piece of it. `+` joins; `s += x` is fast in a loop. `"${any_value} \n \" \${"`. There is no char type:
-  `s.chars()` gives one-character strings, `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`),
-  so `s.byte(i) == '/'`. `"""` starts text over several lines;
-  the indent of the closing `"""` is taken off every line.
+  piece of it, and either end can be left out. `+` joins; `s += x` is fast in a loop.
+  `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,
+  `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`), so `s.byte(i) == '/'`. `"..."` stays on
+  one line; `"""` starts text over several, and the indent of the closing `"""` is taken off every line.
 - A missing value is `.none`. Nothing is ever null.
 
 ```squid
@@ -98,6 +98,7 @@ match s {
         "${area}"
     }
 }                                            // every case must be covered; `_ =>` for the rest
+match s { .empty => 0, _ => 1 }              // on one line, with commas
 
 match path.split("/") {                      // lists come apart too
     ["", "flights", id] => show(id)
@@ -133,8 +134,9 @@ p.move(2.0)                                            // for a method's receive
 Parameters without `mut` are read-only, and so are the names in a `for`, `match` or `if let`: copy one
 with `let` to change it, or write to its owner (`xs[i].n = 1`).
 
-Types follow from the arguments and from what the result is used for. When neither tells, write them:
-`json.decode<Config>(text)`.
+Types follow from the arguments, and from the type that is wanted where the call stands. What happens on
+later lines does not count. When neither tells, write them: `json.decode<Config>(text)`,
+`let seen: HashSet(i64) = HashSet.new()`.
 
 Closures are `|x| x + 1`, or `|x: i64| -> i64 { ... }`. They hold **copies** of what they use, so they
 cannot change a variable outside; return the new value, or use a `Mutex`. `?` and `return` in a closure

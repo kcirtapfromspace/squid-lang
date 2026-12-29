@@ -1,3 +1,5 @@
+/// Hex, base64, and numbers as bytes.
+
 const HEX = "0123456789abcdef"
 const BASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 

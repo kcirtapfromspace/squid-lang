@@ -1,4 +1,5 @@
 /// HTTP and HTTPS clients and a blocking HTTP/1 server.
+
 import "std/net"
 
 /// A header or query pair. Repeated names keep their order.
@@ -10,6 +11,7 @@ pub struct Request {
     method: str = "GET"
     headers: Vec(Header) = []
     body: Vec(u8) = []
+    /// Seconds for all of it: connecting, redirects and the whole body.
     timeout: f64 = 30.0
     follow: bool = true
     max_bytes: i64 = 67108864
@@ -186,6 +188,8 @@ pub fn Service.stop(self: Service) !net { _stop(self._h) }
 
 /// Runs once, calling handler concurrently until stop, SIGINT or SIGTERM.
 /// Responses have ten seconds to drain. Handlers must return before their threads can join.
+/// Before this, a signal ends the program as usual. After `proc.catch_stop` it is remembered, and this
+/// returns at once.
 pub fn Service.run(self: Service, handler: fn(Incoming) !any -> Reply) !net !alloc -> Result(unit, net.NetError) {
     let fields: Vec(Header) = []
     let code = _run(self._h, fields, |method, target, headers, body| {

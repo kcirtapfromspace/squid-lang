@@ -1,3 +1,5 @@
+/// Standard input and output, beyond `print`.
+
 extern fn _read(line: bool, mut bytes: Vec(u8)) !io !alloc -> bool from "squid"
 
 /// One line without LF or CRLF, replacing invalid UTF-8. None at EOF or on failure.

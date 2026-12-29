@@ -49,4 +49,6 @@ fn main() !io !alloc {
     let [x, ..] = names else { return }
     names.clear()
     print("${x} ${names}")
+    let n = [1, 2, 3, 4]
+    print("${n[1..]} ${n[..2]} ${n[..]} ${n[4..]} ${"héllo"[3..]} ${"héllo"[..n[0]]}")
 }

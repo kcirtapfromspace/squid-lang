@@ -18757,3 +18757,24 @@ Left as they are, knowingly:
 
 Not tested by anyone: HTTP/2, a full disk, running out of memory, real lossy networks, x86-64 hardware (only
 emulated).
+
+## v1, Round 4: someone who has never seen it
+
+Everything in Squid so far was written by those who built it. So a smaller model (Claude Sonnet) got the binary,
+`squidc guide` and `squidc doc`, was told not to look at the source, and had to write a web service: links in
+SQLite, titles fetched in the background, CSV in and out, a clean stop, tests.
+
+It worked: 579 lines, compiled on the third try, 68 checks from the outside passed, 200 posts from 20 clients
+at once. One run of one model proves little, but it found what we had not:
+
+- **A stop signal between `proc.catch_stop` and `server.run` was forgotten**, and the server ran on. Now `run`
+  returns at once.
+- A failing `?` in a test was reported at the test's first line. Now at the `?`.
+- `build -o` into a missing folder said `FileNotFound`, without a name.
+- `squidc doc` listed the first line of each module, whatever it was. `squidc doc std` did not exist.
+- A string over two lines gave six messages for two mistakes. Now one for each quote.
+- The guide promised more inference than there is: what later lines do with `HashSet.new()` does not count.
+- CSV errors gave a byte, not a line. Now lines, and `csv.records` gives the line of every record.
+- `fs.write_atomic` made new files private. Now they get the usual permissions.
+
+While fixing this, one of us wrote `data[1..]` by habit. It did not exist. It does now, and so does `data[..n]`.

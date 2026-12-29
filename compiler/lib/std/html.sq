@@ -1,3 +1,5 @@
+/// Escaping text for HTML, and back.
+
 /// Escapes text for HTML content and quoted attributes.
 pub fn escape(text: str) !alloc -> str {
     text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")

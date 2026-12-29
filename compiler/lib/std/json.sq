@@ -1,3 +1,5 @@
+/// JSON, from and to your own types or as a tree.
+
 /// A JSON tree. Objects keep insertion order.
 pub enum Value { null, bool(bool), int(i64), float(f64), str(str), list(Vec(Value)), object(HashMap(str, Value)) }
 
@@ -13,13 +15,14 @@ pub fn JsonError.show(self: JsonError) !alloc -> str {
 extern fn _encode<T: Show>(x: T, pretty: bool) !alloc -> str from "squid"
 extern fn _decode<T>(text: str, mut out: Vec(T), mut message: str, mut path: str) !alloc -> i64 from "squid"
 
-/// Compact JSON. Non-finite numbers become null. Unsupported types give a diagnostic string.
+/// Compact JSON. `.none` and non-finite numbers become null. Unsupported types give a diagnostic string.
 pub fn encode<T: Show>(x: T) !alloc -> str { _encode(x, false) }
 
 /// JSON indented by two spaces.
 pub fn encode_pretty<T: Show>(x: T) !alloc -> str { _encode(x, true) }
 
-/// Reads one JSON value. The expected result type selects the schema.
+/// Reads one JSON value. The expected result type selects the schema. A field that is missing takes its default,
+/// or `.none` if it is an `Option`; null is only right for an `Option`. Fields that the struct lacks are skipped.
 pub fn decode<T>(text: str) !alloc -> Result(T, JsonError) {
     let out: Vec(T) = []
     let message = ""
@@ -167,4 +170,15 @@ test "looking inside a value" {
     assert_eq(all.map(|x| x.as_bool()), [.none, .none, .none, .some(true), .none, .none])
     assert_eq([all[0].as_f64(), all[1].as_f64(), all[2].as_f64()], [.some(1.0), .some(1.5), .none])
     assert_eq([all[2].as_str(), all[3].as_str()], [.some("x"), .none])
+}
+
+struct Loose { a: i64 = 7, b: Option(str), c: Vec(str) = [] }
+
+test "fields that are missing, null or unknown" {
+    let x: Loose = decode("{\"z\": 1}")?
+    assert_eq(x, Loose { b: .none })
+    let y: Loose = decode("{\"a\": 1, \"b\": null, \"c\": [\"d\"]}")?
+    assert_eq(encode(y), "{\"a\":1,\"b\":null,\"c\":[\"d\"]}")
+    let z: Result(Loose, JsonError) = decode("{\"c\": null}")
+    assert(z.is_err())
 }

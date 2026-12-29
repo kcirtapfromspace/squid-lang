@@ -38,6 +38,12 @@ with tempfile.TemporaryDirectory() as tmp:
     squidc("new", "app", cwd=tmp, want=2)
     squidc("build", "-o", "out", cwd=app)
     check("built", subprocess.run([app / "out"], capture_output=True, text=True).stdout == "hello, world\n")
+    (tmp / "where.sq").write_text('fn bad() -> Result(unit) { .err(error("boom")) }\n\ntest "where" {\n    bad()?\n}\n')
+    check("the place of a failing ?", "where.sq:4:5: error: boom" in squidc("test", "where.sq", cwd=tmp, want=1))
+    check("a folder that is missing", "there is no folder none" in squidc("build", "app", "-o", "none/x", cwd=tmp, want=2))
+    (tmp / "torn.sq").write_text('fn main() !io {\n    print("a\n    b")\n}\n')
+    text = squidc("check", "torn.sq", cwd=tmp, want=1)
+    check("one message for one string", "2 errors" in text and "PRS_" not in text, text)
     for asked in ("version", "help"):
         p = subprocess.run([SQUIDC, asked], capture_output=True, text=True)
         check(f"{asked} goes to standard output", p.stdout.startswith("squidc ") and not p.stderr)

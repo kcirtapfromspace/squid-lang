@@ -292,7 +292,7 @@ static void http_interrupt(int signo) {
     struct sigaction *old = signo == SIGINT ? &http_int : &http_term;
     if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) old->sa_handler(signo);
 }
-static bool http_stopping(HttpServer *s) { return s->stop || s->epoch != http_epoch; }
+static bool http_stopping(HttpServer *s) { return s->stop || s->epoch != http_epoch || sq_stop_flag; }
 static int64_t http_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

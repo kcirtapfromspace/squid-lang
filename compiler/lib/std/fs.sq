@@ -1,3 +1,5 @@
+/// Files and folders.
+
 /// The common causes of a filesystem failure.
 pub enum FsErrorKind { not_found, denied, exists, not_empty, is_directory, not_directory, not_text, other(str) }
 
@@ -124,7 +126,8 @@ pub fn append_text(path: str, text: str) !fs !alloc -> Result(unit, FsError) {
 
 extern fn _atomic(path: str, bytes: Vec(u8)) !fs !alloc -> i32 from "squid"
 
-/// Syncs a private file beside path and renames it into place. Permissions that path has already stay.
+/// All or nothing: writes and syncs `.sq-PID-N` beside path, then renames it into place. Permissions that
+/// path has already stay. A program that is killed while it writes can leave the file beside it.
 pub fn write_atomic(path: str, bytes: Vec(u8)) !fs !alloc -> Result(unit, FsError) {
     _check(_atomic(path, bytes), path, "replace")
 }

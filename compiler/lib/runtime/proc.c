@@ -64,7 +64,6 @@ static int sq_proc_pipe(int *p) {
 
 static _Atomic int sq_stop_fd = -1;
 static _Atomic int sq_stop_writer = -1;
-static _Atomic bool sq_stop_flag;
 
 static void sq_proc_stop(int sig) {
     (void)sig;

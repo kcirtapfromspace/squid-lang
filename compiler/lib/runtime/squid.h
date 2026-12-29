@@ -58,6 +58,8 @@ typedef struct {
 
 extern bool sq_threads;
 extern _Atomic int sq_tasks;
+/// SIGINT or SIGTERM has come since `proc.catch_stop`.
+extern _Atomic bool sq_stop_flag;
 
 static inline void sq_retain(SqHdr *h) {
     if (!h) return;
@@ -376,6 +378,8 @@ typedef struct {
     const char *at;
     void (*run)(void);
 } SqTest;
+/// The `?` that ended the test.
+extern const SqSite *sq_failed_at;
 int sq_run_tests(const SqTest *tests, int n);
 
 #endif

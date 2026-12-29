@@ -1,3 +1,5 @@
+/// Lines with time and level on standard error.
+
 import "std/time"
 
 fn _line(level: str, text: str) !time !io !alloc {

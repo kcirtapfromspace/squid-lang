@@ -11,6 +11,7 @@
 bool sq_threads = false;
 /// Threads that have not ended.
 _Atomic int sq_tasks = 0;
+_Atomic bool sq_stop_flag = false;
 int sq_argc;
 char **sq_argv;
 _Thread_local const SqSite *sq_site;
@@ -253,6 +254,7 @@ static inline uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site) {
 }
 static inline bool sq_boundary(SqStr s, int64_t i) { return i == 0 || i == s.len || ((uint8_t)s.ptr[i] & 0xC0) != 0x80; }
 static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+    if (to == INT64_MAX) to = s.len; // `s[a..]`
     if (SQ_UNLIKELY(from < 0 || to > s.len || from > to)) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, s.len);
@@ -710,6 +712,7 @@ static void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t) {
 }
 static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
     int64_t n = sq_vec_len(v);
+    if (to == INT64_MAX) to = n; // `v[a..]`
     if (from < 0 || to > n || from > to) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, n);
@@ -1086,6 +1089,7 @@ static double sq_seconds(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
+const SqSite *sq_failed_at;
 int sq_run_tests(const SqTest *tests, int n) {
     typedef struct { pid_t pid; int out; double start, end; int status; } Run;
     Run *r = calloc((size_t)n + 1, sizeof *r);

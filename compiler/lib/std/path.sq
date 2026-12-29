@@ -1,3 +1,5 @@
+/// Paths as text. Nothing here looks at the disk.
+
 /// Starts at the filesystem root.
 pub fn is_absolute(path: str) -> bool { path.starts_with("/") }
 

@@ -154,17 +154,19 @@ static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
     char *tmp = sq_alloc(n + 40);
     memcpy(tmp, p, n);
     int fd, r, e = 0;
+    struct stat old;
+    FS_TRY(r, stat(p, &old));
+    bool there = !r;
     do {
         static _Atomic uint64_t serial;
         snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, (int)getpid(), atomic_fetch_add(&serial, 1));
         if (!strcmp(tmp, p)) { fd = -1; errno = EEXIST; continue; }
-        FS_TRY(fd, open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+        FS_TRY(fd, open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, there ? old.st_mode & 0777 : 0666));
     } while (fd < 0 && errno == EEXIST);
     if (fd < 0) e = errno;
     else {
         if (v) e = sq_file_send(fd, v->data, v->len);
-        struct stat old;
-        if (!e && !stat(p, &old)) FS_TRY(r, fchmod(fd, old.st_mode & 0777)); // Not every disk can.
+        if (!e && there) FS_TRY(r, fchmod(fd, old.st_mode & 0777)); // Not every disk can.
         if (!e) { FS_TRY(r, fsync(fd)); if (r) e = errno; }
         if (close(fd) && !e) e = errno;
         if (!e) { FS_TRY(r, rename(tmp, p)); if (r) e = errno; }

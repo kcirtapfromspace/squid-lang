@@ -82,6 +82,9 @@ Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-
 `spotter`, a real service of about 1,800 lines that was written in Rust and then in Blood, answers byte
 for byte the same in Squid on 231 pages and four replays of recorded traffic. Its binary is 0.4 MB.
 
+A model that had never seen Squid wrote a 579-line web service from `squidc guide` and `squidc doc` alone:
+SQLite, background threads, CSV, tests. It compiled on the third try.
+
 `python3 tests/all.py` runs the language's tests and all of the library under the address and
 undefined-behaviour sanitizers, compares random programs with a model of the language, builds the programs
 in the documents, and puts the server under load. It passes on macOS and Linux.

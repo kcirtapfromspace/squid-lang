@@ -1,3 +1,5 @@
+/// Command lines: options, help text, and what was given.
+
 /// A flag unless value names the argument it takes. Give names without dashes.
 pub struct Arg { name: str, short: str = "", value: str = "", help: str = "" }
 

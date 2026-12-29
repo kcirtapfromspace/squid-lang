@@ -20,10 +20,10 @@ const usage =
     \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
     \\  squidc run [PATH] [-- ARGS]   build and run
     \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
-    \\  squidc build [PATH] [-o OUT]  an optimised program       --emit-c for its C code
+    \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c for its C code
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
-    \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; no module lists std
+    \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
     \\  squidc guide                  the language on one page
     \\  squidc lsp                    the language server for editors
     \\  squidc add NAME --path DIR    use a package              or --git URL --rev TAG
@@ -216,7 +216,8 @@ const App = struct {
         if (app.emit_c) {
             const out = app.out orelse f.p.diags.print("{s}.c", .{name});
             const c = try app.cCode(f.p, f.s, .{});
-            return Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code });
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
+            return;
         }
         const bin = try app.compile(f.p, f.s, .{});
         const out = app.out orelse if (m.name.len > 0) blk: {
@@ -224,8 +225,14 @@ const App = struct {
             try Io.Dir.cwd().createDirPath(app.io, dir);
             break :blk f.p.join(&.{ dir, name });
         } else name;
-        try Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{});
+        Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{}) catch |e| app.cannotWrite(out, e);
         std.debug.print("{s}\n", .{f.p.short(out)});
+    }
+
+    fn cannotWrite(app: *App, out: []const u8, e: anyerror) noreturn {
+        const dir = std.fs.path.dirname(out) orelse ".";
+        Io.Dir.cwd().access(app.io, dir, .{}) catch fatal("cannot write {s}: there is no folder {s}", .{ out, dir });
+        fatal("cannot write {s}: {t}", .{ out, e });
     }
 
     fn cmdRun(app: *App) !void {
@@ -421,10 +428,16 @@ const App = struct {
     fn cmdDoc(app: *App) !void {
         var buf: [4096]u8 = undefined;
         var w = Io.File.stdout().writerStreaming(app.io, &buf);
-        if (app.paths.items.len == 0) {
+        if (app.paths.items.len == 0 or std.mem.eql(u8, app.paths.items[0], "std")) {
             for (project.libs) |l| {
-                const end = std.mem.indexOfScalar(u8, l.source, '\n') orelse l.source.len;
-                try w.interface.print("std/{s: <8} {s}\n", .{ l.name, std.mem.trimStart(u8, l.source[0..end], "/ ") });
+                // The first sentence.
+                var lines = std.mem.splitScalar(u8, l.source, '\n');
+                var intro: []const u8 = "";
+                while (lines.next()) |x| if (std.mem.startsWith(u8, x, "/// ")) {
+                    intro = app.diags.print("{s} {s}", .{ intro, x[4..] });
+                } else break;
+                const end = if (std.mem.indexOf(u8, intro, ". ")) |i| i + 1 else intro.len;
+                try w.interface.print("std/{s: <8} {s}\n", .{ l.name, std.mem.trimStart(u8, intro[0..end], " ") });
             }
             try w.interface.writeAll("std/core     What every file can use without an import.\n");
             return w.interface.flush();

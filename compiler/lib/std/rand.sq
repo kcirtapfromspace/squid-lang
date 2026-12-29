@@ -1,3 +1,5 @@
+/// Random numbers, for secrets and for repeatable runs.
+
 /// System random bytes. Empty on failure or for a nonpositive length.
 pub extern fn bytes(n: i64) !rand !alloc -> Vec(u8) from "squid"
 

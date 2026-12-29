@@ -638,15 +638,14 @@ const Gen = struct {
                 const ret = g.cType(b.ret);
                 g.put(&g.protos, "static {s} test_{d}(void);\nstatic void run_{d}(void);\n", .{ ret, i, i });
                 // The body gives nothing; `?` gives the error.
-                var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+                var f: Fun = .{ .g = g, .body = b, .ret = b.ret, .is_test = true };
                 f.setBody(b);
                 f.pushFrame();
                 _ = f.expr(b.body);
                 if (b.body.ty != .never) f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
                 f.popFrame(false);
-                f.is_test = true;
                 g.put(&g.bodies, "static {s} test_{d}(void) {{\n{s}}}\n", .{ ret, i, f.w.items });
-                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); exit(1); }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_) });
+                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} fprintf(stderr, \"%s: error: %.*s\\n\", sq_failed_at->at, (int)m.len, m.ptr); exit(1); }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_) });
                 const p = s.diags.pos(t.decl.span.file, t.decl.span.start);
                 g.put(&table, "    {{{s}, {s}, run_{d}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i });
             }
@@ -1748,6 +1747,7 @@ const Fun = struct {
         const ret = g.cType(f.ret);
         f.line("if (SQ_UNLIKELY({s}.tag != 0)) {{", .{v.code});
         f.pushFrame();
+        if (f.is_test) f.line("sq_failed_at = {s};", .{f.site(n.span)});
         switch (convert) {
             .option => f.ret_(g.fmt("(({s}){{ .tag = {d} }})", .{ ret, s.adts.items[s.option].variant("none").? })),
             else => {

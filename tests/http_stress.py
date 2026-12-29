@@ -46,6 +46,7 @@ fn main() !io !net !time !proc !alloc -> Result(unit) {
 # What to do is the first argument.
 PROGRAM = """
 import "std/env"
+import "std/http"
 import "std/net"
 import "std/proc"
 import "std/task"
@@ -62,6 +63,14 @@ fn main() !io !net !time !proc !thread !panic !alloc -> Result(unit) {
         eprint(l.port())
         time.sleep(0.3)
         print(l.accept()?.read_line()? ?? "")
+    }
+    if what == "early" {
+        let _ = proc.catch_stop()
+        let server = http.listen(http.Server { host: "127.0.0.1", port: 0 })?
+        let _ = proc.run(["sh", "-c", "kill -TERM ${proc.pid()}"])?
+        let _ = proc.wait_stop(5.0)
+        server.run(|_req| http.empty(204))?
+        print("stopped")
     }
     if what == "stuck" {
         let _ = task.spawn(|| { while true { print("tick") } })
@@ -97,6 +106,10 @@ test "threads that write do not mix their bytes" {
 test "permissions stay" {
     let d = fs.temp_dir()?
     let p = d + "/x"
+    fs.write_atomic(p, "a".bytes())?
+    fs.write_text(d + "/y", "a")?
+    assert_eq(mode(p), mode(d + "/y"))
+    let _ = proc.run(["chmod", "600", p])?
     fs.write_atomic(p, "a".bytes())?
     assert_eq(mode(p), "-rw-------")
     let _ = proc.run(["chmod", "4644", p])?
@@ -368,6 +381,8 @@ def programs(tmp):
     # A thread that waits for someone to read its output does not keep a panic from ending the program.
     with subprocess.Popen([binary, "stuck"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         assert p.wait(timeout=5) == 134 and b"out of here" in p.stderr.read()
+    # A stop that comes before the server runs is not forgotten.
+    assert subprocess.run([binary, "early"], stdout=subprocess.PIPE, timeout=5).stdout == b"stopped\n"
     # A client that is gone before `accept` does not hide the next one.
     with subprocess.Popen([binary, "accept"], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         port = int(p.stderr.readline())

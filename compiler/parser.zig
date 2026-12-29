@@ -21,7 +21,13 @@ pub fn parse(arena: Allocator, diags: *diag.Diags, file: u32) error{OutOfMemory}
     var lx: lexer.Lexer = .{ .arena = arena, .source = source, .file = file, .diags = diags, .end = @intCast(source.len) };
     try lx.run();
     var p: Parser = .{ .arena = arena, .source = source, .file = file, .diags = diags, .tokens = lx.tokens.items, .comments = lx.comments.items };
-    return p.module();
+    if (!lx.torn) return p.module();
+    // What follows a string that does not end reads as nonsense. One message is enough.
+    const before = .{ diags.list.items.len, diags.errors };
+    const m = try p.module();
+    diags.list.shrinkRetainingCapacity(before[0]);
+    diags.errors = before[1];
+    return m;
 }
 
 const Parser = struct {
@@ -684,6 +690,16 @@ const Parser = struct {
         return p.create(Expr{ .span = a.span.to(b.span), .kind = .{ .range = .{ .from = a, .to = b } } });
     }
 
+    /// `i`, `a..b`, `a..` or `..b`. The end that is left out is written as the largest number.
+    fn subscript(p: *Parser) Error!*const Expr {
+        const at = p.here();
+        const a = if (p.is(.dot_dot)) try p.create(Expr{ .span = at, .kind = .{ .int = 0 } }) else try p.expression();
+        const dots = p.here();
+        if (!p.eat(.dot_dot)) return a;
+        const b = if (p.is(.r_bracket)) try p.create(Expr{ .span = dots, .kind = .{ .int = std.math.maxInt(i64) } }) else try p.expression();
+        return p.create(Expr{ .span = a.span.to(b.span), .kind = .{ .range = .{ .from = a, .to = b } } });
+    }
+
     const Level = struct { op: ast.BinOp, prec: u8 };
 
     /// Above `&&`, which joins conditions.
@@ -816,7 +832,7 @@ const Parser = struct {
                 .l_bracket => {
                     if (t.first) break;
                     _ = p.next();
-                    const index = try p.inBrackets(rangeOr);
+                    const index = try p.inBrackets(subscript);
                     _ = try p.expect(.r_bracket, "`]`");
                     e = try p.expr_(start, .{ .index = .{ .obj = e, .index = index } });
                 },
