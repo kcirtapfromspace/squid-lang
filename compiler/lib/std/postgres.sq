@@ -1,0 +1,172 @@
+/// PostgreSQL databases, with pooled connections and rows as your own structs.
+
+/// A thread-safe pool of PostgreSQL connections. Copies share the pool.
+pub struct Db { _h: handle }
+
+/// A dedicated connection waiting for PostgreSQL NOTIFY messages.
+pub struct Listener { _h: handle }
+
+/// Pool and connection settings. `wait` is seconds to wait for a free connection.
+/// Set `prepared` to false behind a transaction pooler such as PgBouncer.
+pub struct Options {
+    url: str
+    connections: i64 = 8
+    wait: f64 = 30.0
+    prepared: bool = true
+}
+
+/// Positional values ($1, $2, ...). A value that may be missing:
+/// `title.map(|t| postgres.Param.text(t)) ?? .null`.
+pub enum Param { null, bool(bool), int(i64), float(f64), text(str), bytes(Vec(u8)) }
+
+/// A PostgreSQL error with its five-character SQLSTATE (`""` when the server was not reached).
+pub struct DbError { message: str, code: str, sql: str }
+
+/// Includes the SQLSTATE and SQL when available.
+pub fn DbError.show(self: DbError) !alloc -> str {
+    let head = if self.code.is_empty() { self.message } else { "${self.message} (${self.code})" }
+    if self.sql.is_empty() { head } else { "${head}: ${self.sql}" }
+}
+
+/// True when a unique constraint failed (SQLSTATE 23505).
+pub fn DbError.is_unique(self: DbError) -> bool { self.code == "23505" }
+
+extern fn _open(url: str, connections: i64, wait: f64, prepared: bool, mut code: str, mut message: str) !db !net !alloc -> handle from "squid"
+extern fn _run<P, T>(h: handle, sql: str, params: Vec(P), mode: i64, mut rows: Vec(T), mut changed: i64, mut code: str, mut message: str) !db !net !alloc -> bool from "squid"
+extern fn _tx_begin(h: handle, mut code: str, mut message: str) !db !net !alloc -> i64 from "squid"
+extern fn _tx_commit(h: handle, depth: i64, mut code: str, mut message: str) !db !net !alloc -> bool from "squid"
+extern fn _tx_rollback(h: handle, depth: i64) !db !net from "squid"
+extern fn _listen(h: handle, channel: str, mut code: str, mut message: str) !db !net !alloc -> handle from "squid"
+extern fn _next(h: handle, seconds: f64, mut payload: str, mut code: str, mut message: str) !db !net !alloc -> i64 from "squid"
+
+/// Opens a pool with the default settings (up to 8 connections, 30 s wait, prepared statements on).
+pub fn open(url: str) !db !net !alloc -> Result(Db, DbError) {
+    open_with(Options { url })
+}
+
+/// Opens a pool with custom settings. Connections beyond the first are opened as needed.
+pub fn open_with(options: Options) !db !net !alloc -> Result(Db, DbError) {
+    let code = ""
+    let message = ""
+    let h = _open(options.url, options.connections, options.wait, options.prepared, mut code, mut message)
+    if !message.is_empty() { return .err(DbError { message, code, sql: "" }) }
+    .ok(Db { _h: h })
+}
+
+fn Db._execute(self: Db, sql: str, params: Vec(Param), mode: i64) !db !net !alloc -> Result(i64, DbError) {
+    let code = ""
+    let message = ""
+    let changed = 0
+    let rows: Vec(i64) = []
+    if !_run(self._h, sql, params, mode, mut rows, mut changed, mut code, mut message) {
+        return .err(DbError { message, code, sql })
+    }
+    .ok(changed)
+}
+
+/// Runs one statement and returns the number of rows affected.
+pub fn Db.exec(self: Db, sql: str, params: Vec(Param)) !db !net !alloc -> Result(i64, DbError) {
+    self._execute(sql, params, 0)
+}
+
+/// Runs one or more statements separated by semicolons. Use `transaction` for atomicity.
+pub fn Db.script(self: Db, sql: str) !db !net !alloc -> Result(unit, DbError) {
+    let _ = self._execute(sql, [], 1)?
+    .ok
+}
+
+fn Db._rows<T>(self: Db, sql: str, params: Vec(Param), mode: i64) !db !net !alloc -> Result(Vec(T), DbError) {
+    let code = ""
+    let message = ""
+    let changed = 0
+    let rows: Vec(T) = []
+    if !_run(self._h, sql, params, mode, mut rows, mut changed, mut code, mut message) {
+        return .err(DbError { message, code, sql })
+    }
+    .ok(rows)
+}
+
+/// Matches struct fields by column name, or reads a single column as a scalar or 1D `Vec`.
+/// Extra columns are ignored; missing fields use Squid defaults, including `.none` for `Option`.
+pub fn Db.query<T>(self: Db, sql: str, params: Vec(Param)) !db !net !alloc -> Result(Vec(T), DbError) {
+    self._rows(sql, params, 2)
+}
+
+/// The first row, if any.
+pub fn Db.query_one<T>(self: Db, sql: str, params: Vec(Param)) !db !net !alloc -> Result(Option(T), DbError) {
+    let rows: Vec(T) = self._rows(sql, params, 3)?
+    .ok(rows.first())
+}
+
+/// Keeps one connection for this thread throughout `f`. Commits on success and rolls back on error.
+/// Nested calls use savepoints. Keep `BEGIN`/`COMMIT`/`ROLLBACK` out of `f`.
+pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !net !alloc -> Result(T, DbError) {
+    let code = ""
+    let message = ""
+    let depth = _tx_begin(self._h, mut code, mut message)
+    if depth == 0 {
+        let sql = if code.is_empty() && message.contains("connection") { "" } else { "BEGIN" }
+        return .err(DbError { message, code, sql })
+    }
+    let done = false
+    defer if !done { _tx_rollback(self._h, depth) }
+    let result = f()
+    if result.is_ok() {
+        done = true
+        let ccode = ""
+        let cmsg = ""
+        if !_tx_commit(self._h, depth, mut ccode, mut cmsg) {
+            let sql = if depth == 1 { "COMMIT" } else { "RELEASE SAVEPOINT squid_sp_${depth}" }
+            return .err(DbError { message: cmsg, code: ccode, sql })
+        }
+        return result
+    }
+    done = true
+    _tx_rollback(self._h, depth)
+    result
+}
+
+/// Sends a notification on `channel`. Inside a transaction it is delivered on commit.
+pub fn Db.notify(self: Db, channel: str, text: str) !db !net !alloc -> Result(unit, DbError) {
+    let _ = self.exec("select pg_notify($1, $2)", [.text(channel), .text(text)])?
+    .ok
+}
+
+/// Opens a dedicated connection and listens for notifications on `channel`.
+pub fn Db.listen(self: Db, channel: str) !db !net !alloc -> Result(Listener, DbError) {
+    let code = ""
+    let message = ""
+    let h = _listen(self._h, channel, mut code, mut message)
+    if !message.is_empty() { return .err(DbError { message, code, sql: "" }) }
+    .ok(Listener { _h: h })
+}
+
+/// Waits up to `seconds` for the next notification payload. Returns `.none` on timeout.
+pub fn Listener.next(self: Listener, seconds: f64) !db !net !alloc -> Result(Option(str), DbError) {
+    let payload = ""
+    let code = ""
+    let message = ""
+    let status = _next(self._h, seconds, mut payload, mut code, mut message)
+    if status < 0 { return .err(DbError { message, code, sql: "" }) }
+    if status == 0 { return .ok(.none) }
+    .ok(.some(payload))
+}
+
+test "error formatting and unique check" {
+    let e = DbError { message: "duplicate key", code: "23505", sql: "insert into t values ($1)" }
+    assert(e.is_unique())
+    assert_eq("${e}", "duplicate key (23505): insert into t values ($1)")
+    let net_err = DbError { message: "connection refused", code: "", sql: "" }
+    assert(!net_err.is_unique())
+    assert_eq("${net_err}", "connection refused")
+}
+
+test "invalid options and URL are rejected cleanly" {
+    assert(open_with(Options { url: "postgres://127.0.0.1/db", connections: 0 }).is_err())
+    assert(open_with(Options { url: "postgres://127.0.0.1/db", wait: -1.0 }).is_err())
+    let bad_url = open("not_a_keyword=1")
+    assert(bad_url.is_err())
+    assert_eq(bad_url.error().unwrap().code, "")
+    let nul_url = open("postgres://127.0.0.1/" + str.from_utf8([0]).unwrap())
+    assert(nul_url.is_err())
+}
