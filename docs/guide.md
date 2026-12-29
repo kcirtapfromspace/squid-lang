@@ -220,6 +220,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
 | `http` `net` `url` | HTTP(S) client and server, TCP |
 | `sqlite` | a database in a file, rows into structs |
+| `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
@@ -270,4 +271,15 @@ test "notes" {
     let _ = db.exec("insert into notes(text) values (?)", [.text("hello")])?
     assert_eq(db.query<Note>("select * from notes", [])?, [Note { id: 1, text: "hello" }])
 }
+```
+
+With PostgreSQL (`std/postgres`), the shape is the same; connections are pooled across threads, placeholders
+are `$1, $2, ...`, and calls carry `!db !net`:
+
+```squid
+import "std/postgres"
+
+let db = postgres.open_with(postgres.Options { url: "postgres://app@localhost/shop", connections: 8 })?
+let _ = db.exec("insert into notes(text) values ($1)", [.text("hello")])?
+let notes = db.query<Note>("select id, text from notes where id > $1", [.int(0)])?
 ```

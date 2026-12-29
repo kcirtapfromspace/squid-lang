@@ -1177,7 +1177,7 @@ const Ctx = struct {
             for (c.scopes.items) |sc| for (sc.names.items) |e| if (near(e.name, name)) break :blk s.diags.print("; did you mean `{s}`?", .{e.name});
             var it = s.modules[c.module].names.keyIterator();
             while (it.next()) |k| if (near(k.*, name)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*});
-            inline for (.{ "fs", "env", "io", "time", "proc", "math", "rand", "path", "json", "csv", "http", "net", "sqlite", "task", "bytes", "log" }) |m| if (std.mem.eql(u8, m, name)) {
+            inline for (.{ "fs", "env", "io", "time", "proc", "math", "rand", "path", "json", "csv", "http", "net", "sqlite", "postgres", "task", "bytes", "log" }) |m| if (std.mem.eql(u8, m, name)) {
                 break :blk "; add `import \"std/" ++ m ++ "\"`";
             };
             break :blk "";

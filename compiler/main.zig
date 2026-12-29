@@ -189,15 +189,60 @@ const App = struct {
         // Built aside, so that a program that is running stays whole.
         const fresh = p.diags.print("{s}.new", .{bin});
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
-        for (c.libs) |l| try argv.append(app.a, p.diags.print("-l{s}", .{l}));
+        for (c.libs) |l| {
+            if (std.mem.eql(u8, l, "pq")) {
+                if (app.pqLibDir(p)) |lib_dir| try argv.append(app.a, p.diags.print("-L{s}", .{lib_dir}));
+            }
+            try argv.append(app.a, p.diags.print("-l{s}", .{l}));
+        }
         const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set SQUID_CC to another one", .{ cc, e });
         if (r.term != .exited or r.term.exited != 0) {
-            std.debug.print("{s}\nsquidc: the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}\n", .{ r.stderr, c_path });
+            if (missingLibHint(c.libs, r.stderr)) |hint| {
+                std.debug.print("{s}\nsquidc: {s}\n", .{ r.stderr, hint });
+            } else {
+                std.debug.print("{s}\nsquidc: the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}\n", .{ r.stderr, c_path });
+            }
             std.process.exit(3);
         }
         try Io.Dir.rename(Io.Dir.cwd(), fresh, Io.Dir.cwd(), bin, app.io);
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = key_path, .data = key });
         return bin;
+    }
+
+    fn pqLibDir(app: *App, p: *project.Project) ?[]const u8 {
+        if (std.process.run(app.a, app.io, .{ .argv = &.{ "pg_config", "--libdir" } })) |res| {
+            if (res.term == .exited and res.term.exited == 0) {
+                const dir = std.mem.trim(u8, res.stdout, " \t\r\n");
+                if (dir.len > 0) return dir;
+            }
+        } else |_| {}
+        for ([_][]const u8{ "/opt/homebrew/opt/libpq/lib", "/usr/local/opt/libpq/lib" }) |dir| {
+            if (p.exists(dir)) return dir;
+        }
+        return null;
+    }
+
+    fn missingLibHint(libs: []const []const u8, stderr: []const u8) ?[]const u8 {
+        const hints = [_][4][]const u8{
+            .{ "pq", "-lpq", "libpq", "libpq was not found; install it with `brew install libpq` (macOS) or `apt install libpq-dev` (Debian/Ubuntu)" },
+            .{ "curl", "-lcurl", "curl/curl.h", "libcurl was not found; install it with `brew install curl` (macOS) or `apt install libcurl4-openssl-dev` (Debian/Ubuntu)" },
+            .{ "sqlite3", "-lsqlite3", "sqlite3.h", "libsqlite3 was not found; install it with `brew install sqlite` (macOS) or `apt install libsqlite3-dev` (Debian/Ubuntu)" },
+            .{ "z", "-lz", "zlib.h", "zlib was not found; install it with `brew install zlib` (macOS) or `apt install zlib1g-dev` (Debian/Ubuntu)" },
+        };
+        for (libs) |l| {
+            for (hints) |h| {
+                if (!std.mem.eql(u8, l, h[0])) continue;
+                var quoted_buf: [32]u8 = undefined;
+                const quoted = std.fmt.bufPrint(&quoted_buf, "'{s}'", .{l}) catch continue;
+                if (std.mem.indexOf(u8, stderr, h[1]) != null or
+                    std.mem.indexOf(u8, stderr, h[2]) != null or
+                    std.mem.indexOf(u8, stderr, quoted) != null)
+                {
+                    return h[3];
+                }
+            }
+        }
+        return null;
     }
 
     fn exec(app: *App, bin: []const u8) noreturn {
