@@ -44,7 +44,7 @@ Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.
 
 - **Libraries.** About 90 packages by its makers. Squid has 23 modules and no packages: nothing for
   regular expressions, PostgreSQL, Redis, WebSockets, HTTP/2 or QUIC, graphics or terminal interfaces.
-- **Targets.** Shared libraries, WebAssembly, Windows. Squid makes executables for macOS and Linux.
+- **Targets.** Shared libraries, WebAssembly and, as an experiment, Windows. Squid makes executables for macOS and Linux.
 - **Linear types**, for what must be closed exactly once. In Squid a handle closes when its last copy goes.
 - **Structured concurrency** with cancellation and a scheduler for tests. Squid has threads, locks,
   channels and events.
@@ -57,6 +57,8 @@ Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.
 
 ## What Squid has and Blood does not
 
-- Less to learn: no moves, views, regions, shared handles or linear values. The guide is one page.
+- Less to learn: no moves, views, shared or linear types. The guide is one page.
 - C as the output, readable with `build --emit-c`, for any machine with a C compiler.
-- A manifest that limits a dependency to named effects, checked in the types.
+- Numbers that never change silently: a conversion that does not fit stops the program.
+
+Both limit in the manifest what a dependency may do.
