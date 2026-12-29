@@ -1,4 +1,5 @@
-"""Build and exercise the Squid HTTP server. Run after zig build."""
+"""Build and exercise the Squid HTTP server, and what the rest of the runtime shows only from outside a
+program or across modules. Run after zig build."""
 import concurrent.futures
 import contextlib
 import email.utils
@@ -8,15 +9,98 @@ import resource
 import select
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 GET = b"GET / HTTP/1.1\r\nHost: local\r\n\r\n"
 POST = b"POST /echo HTTP/1.1\r\nHost: local\r\n"
 CHUNK = b"Transfer-Encoding: chunked\r\n"
 CL = b"Content-Length: 5\r\n"
+
+# Takes the number of threads. Time runs out after a second.
+SLOW = """
+import "std/env"
+import "std/http"
+import "std/proc"
+import "std/time"
+
+fn main() !io !net !time !proc !alloc -> Result(unit) {
+    let _ = proc.catch_stop()
+    let threads = env.args()[0].to_i64() ?? 1
+    let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: threads, idle: 1.0 })?
+    eprint(s.port())
+    s.run(|req| {
+        if req.path == "/sleep" { time.sleep(1.5) }
+        if req.path == "/big" { return http.text(200, "x".repeat(3000000)) }
+        http.text(200, "hello")
+    })?
+    print(proc.stopping())
+    .ok
+}
+"""
+
+# What to do is the first argument.
+PROGRAM = """
+import "std/env"
+import "std/net"
+import "std/proc"
+import "std/time"
+
+fn main() !io !net !time !proc !alloc -> Result(unit) {
+    let what = env.args()[0]
+    if what == "write" { write("x".repeat(100000)) }
+    if what == "run" { write(proc.run(["echo", "hi"])?.text()) }
+    if what == "sleep" { time.sleep(1e300) }
+    if what == "find" { print("x".repeat(3000000).find_last("yx").is_none()) }
+    if what == "accept" {
+        let l = net.listen("127.0.0.1", 0)?
+        eprint(l.port())
+        time.sleep(0.3)
+        print(l.accept()?.read_line()? ?? "")
+    }
+    .ok
+}
+"""
+
+TESTS = """
+import "std/fs"
+import "std/net"
+import "std/proc"
+import "std/task"
+
+fn mode(path: str) !proc !alloc !panic -> str { proc.run(["ls", "-l", path]).unwrap().text()[0..10] }
+
+test "threads that write do not mix their bytes" {
+    let l = net.listen("127.0.0.1", 0)?
+    let c = net.connect("127.0.0.1", l.port(), 1.0)?
+    let s = l.accept()?
+    let writers = ["a", "b", "c", "d"].map(|x| task.spawn(|| {
+        for _ in 0..20 { c.write_text(x.repeat(60000) + "\\n").unwrap() }
+    }))
+    for _ in 0..80 {
+        let line = s.read_line()?.unwrap()
+        assert_eq(line, line[0..1].repeat(60000))
+    }
+    for w in writers { w.join() }
+}
+
+test "permissions stay" {
+    let d = fs.temp_dir()?
+    let p = d + "/x"
+    fs.write_atomic(p, "a".bytes())?
+    assert_eq(mode(p), "-rw-------")
+    let _ = proc.run(["chmod", "4644", p])?
+    fs.make_executable(p)?
+    assert_eq(mode(p), "-rwsr--r--")
+    fs.write_atomic(p, "b".bytes())?
+    assert_eq(mode(p), "-rwxr--r--")
+    fs.remove_all(d)?
+}
+"""
 
 
 def connect(port):
@@ -62,6 +146,8 @@ def cases(port):
             c.sendall(chunk)
         assert reply(f, 200) == b"a\x00bcd"
         assert reply(f, 200) == b"hello"
+        c.sendall(POST + CL + b"\r\nhello\r\n" + GET)  # Some clients add an empty line.
+        assert reply(f, 200) == reply(f, 200) == b"hello"
         c.sendall(GET[:-2] + b"Connection: close\r\n\r\n" + GET)
         assert reply(f, 200) == b"hello"
         assert not f.read(1)
@@ -163,14 +249,146 @@ def benchmark(port):
     assert rate >= 40000
 
 
+def build(source, binary):
+    subprocess.run([SQUIDC, "build", source, "-o", binary], cwd=ROOT, check=True)
+
+
+def slow(tmp):
+    source, binary = Path(tmp, "slow.sq"), os.path.join(tmp, "slow")
+    source.write_text(SLOW)
+    build(source, binary)
+
+    @contextlib.contextmanager
+    def server(threads, before=None):
+        with subprocess.Popen([binary, str(threads)], stderr=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=before) as p:
+            try:
+                yield p, int(p.stderr.readline())
+                p.terminate()
+                # The program waits for the signal as well.
+                assert p.stdout.read() == b"true\n" and p.wait(timeout=5) == 0
+            finally:
+                p.kill()
+
+    sleep = GET.replace(b"/", b"/sleep", 1)
+    with server(1) as (_, port):
+        # A head has a second in all, however it comes.
+        with connect(port) as c, c.makefile("rb") as f:
+            c.sendall(GET[:-2] + b"X: ")
+            start = time.monotonic()
+            while not select.select([c], [], [], 0.01)[0]:
+                c.sendall(b"x")
+                assert time.monotonic() - start < 3
+            reply(f, 408)
+        # A body and a reply have it for each piece.
+        with connect(port) as c, c.makefile("rb") as f:
+            c.sendall(POST + b"Content-Length: 20\r\n\r\n")
+            for _ in range(20):
+                c.sendall(b"x")
+                time.sleep(0.1)
+            assert reply(f, 200) == b"hello"
+        with socket.socket() as c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            c.settimeout(6)
+            c.connect(("127.0.0.1", port))
+            c.sendall(GET.replace(b"/", b"/big", 1))
+            size = 0
+            while size < 3000000:
+                piece = c.recv(30000)
+                assert piece, size
+                size += len(piece)
+                time.sleep(0.03)
+        # What comes while the only thread is busy is in time.
+        with connect(port) as a, connect(port) as b, connect(port) as c:
+            c.sendall(GET[:9])
+            time.sleep(0.1)
+            a.sendall(sleep)
+            time.sleep(0.1)
+            b.sendall(GET)
+            c.sendall(GET[9:])
+            for x in (a, b, c):
+                with x.makefile("rb") as f:
+                    assert reply(f, 200) == b"hello"
+        # A refused client can finish sending, and then reads why.
+        with connect(port) as c, c.makefile("rb") as f:
+            c.sendall(POST + b"Content-Length: 200000000\r\n\r\n")
+            for _ in range(60):
+                c.sendall(b"x" * 100000)
+            reply(f, 413)
+    # One slow answer holds up nobody else while other threads are free.
+    with server(4) as (_, port), contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(connect(port)) for _ in range(40)]
+        files = [stack.enter_context(c.makefile("rb")) for c in clients]
+        for c, f in zip(clients, files):
+            c.sendall(GET)
+            reply(f, 200)
+        clients[0].sendall(sleep)
+        time.sleep(0.1)
+        start = time.monotonic()
+        for c in clients[1:]:
+            c.sendall(GET)
+        for f in files[1:]:
+            reply(f, 200)
+        assert time.monotonic() - start < 1
+        reply(files[0], 200)
+    # Without descriptors, new clients wait.
+    with server(4, lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (30, 30))) as (p, port):
+        with contextlib.ExitStack() as stack:
+            for _ in range(40):
+                stack.enter_context(connect(port))
+            time.sleep(0.3)
+            assert p.poll() is None
+        with connect(port) as c, c.makefile("rb") as f:
+            c.sendall(GET)
+            assert reply(f, 200) == b"hello"
+
+
+def programs(tmp):
+    source, binary = Path(tmp, "program.sq"), os.path.join(tmp, "program")
+    source.write_text(PROGRAM)
+    build(source, binary)
+    # Output that is lost is a failure, also when it is lost at the very end.
+    with open(os.devnull, "rb") as unwritable:
+        assert subprocess.run([binary, "write"], stdout=unwritable).returncode == 1
+    # Whoever starts a program can have told the system to forget its children.
+    forget = lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    assert subprocess.run([binary, "run"], stdout=subprocess.PIPE, preexec_fn=forget).stdout == b"hi\n"
+    assert subprocess.run([binary, "find"], stdout=subprocess.PIPE, timeout=5).stdout == b"true\n"
+    with subprocess.Popen([binary, "sleep"]) as p:
+        time.sleep(0.2)
+        assert p.poll() is None
+        p.kill()
+    # A client that is gone before `accept` does not hide the next one.
+    with subprocess.Popen([binary, "accept"], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+        port = int(p.stderr.readline())
+        with connect(port) as c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        with connect(port) as c:
+            c.sendall(b"next\n")
+            assert p.stdout.read() == b"next\n", p.stderr.read()
+
+    source = Path(tmp, "several.sq")
+    source.write_text(TESTS)
+    subprocess.run([SQUIDC, "test", "--sanitize", source], check=True)
+    # A test that cannot be started has failed, and says why.
+    source = Path(tmp, "start.sq")
+    source.write_text('test "one" {}\n')
+    env = dict(os.environ, SQUID_CACHE=os.path.join(tmp, "cache"))
+    subprocess.run([SQUIDC, "test", source], check=True, env=env, stdout=subprocess.DEVNULL)
+    binary = next(Path(tmp, "cache/build").glob("start-*/program"))
+    if os.getuid():  # Root has no such limit.
+        r = subprocess.run([binary], stdout=subprocess.PIPE, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1)))
+        assert r.returncode == 1 and b"cannot start a process" in r.stdout, r
+
+
 def main():
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < 1024:
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
     with tempfile.TemporaryDirectory() as tmp:
+        programs(tmp)
+        slow(tmp)
         binary = os.path.join(tmp, "server")
-        subprocess.run([os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc")), "build", "tests/programs/http_server.sq",
-                        "-o", binary], cwd=ROOT, check=True)
+        build("tests/programs/http_server.sq", binary)
         for sig in (signal.SIGTERM, signal.SIGINT):
             with subprocess.Popen([binary], stderr=subprocess.PIPE) as server:
                 try:

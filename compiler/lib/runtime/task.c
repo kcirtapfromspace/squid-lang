@@ -23,7 +23,15 @@ typedef struct {
     pthread_t thread;
     pthread_mutex_t lock;
     bool joined;
+    int64_t id;
 } SqTask;
+typedef struct {
+    SqFn f;
+    int64_t id;
+} SqTaskStart;
+/// Of the task this thread runs; 0 elsewhere. The system gives a `pthread_t` to a new thread as soon as
+/// the old one is joined, so that says nothing about who is who.
+static _Thread_local int64_t sq_task_id;
 
 static void sq_task_drop(SqHandle *h) {
     SqTask *t = (SqTask *)h;
@@ -32,7 +40,8 @@ static void sq_task_drop(SqHandle *h) {
     free(t);
 }
 static void *sq_task_main(void *p) {
-    SqFn f = *(SqFn *)p;
+    SqFn f = ((SqTaskStart *)p)->f;
+    sq_task_id = ((SqTaskStart *)p)->id;
     free(p);
     void *stack = sq_guard_stack();
     ((void (*)(SqEnv *))f.fn)(f.env);
@@ -44,19 +53,21 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     if (!sq_threads) sq_threads = true; // Once: other threads read it without a lock.
     SqTask *t = sq_handle_new(sizeof *t, sq_task_drop);
     pthread_mutex_init(&t->lock, 0);
-    SqFn *copy = sq_alloc(sizeof *copy);
-    *copy = f;
+    static _Atomic int64_t last;
+    t->id = ++last;
+    SqTaskStart *start = sq_alloc(sizeof *start);
+    *start = (SqTaskStart){f, t->id};
     sq_retain((SqHdr *)f.env);
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 8 << 20);
-    if (pthread_create(&t->thread, &a, sq_task_main, copy)) sq_trap(site, "the system cannot start another thread");
+    if (pthread_create(&t->thread, &a, sq_task_main, start)) sq_trap(site, "the system cannot start another thread");
     pthread_attr_destroy(&a);
     return &t->h;
 }
 static void sqx_task__join(SqHandle *h, const SqSite *site) {
     SqTask *t = (SqTask *)h;
-    if (pthread_equal(t->thread, pthread_self())) sq_trap(site, "a thread cannot wait for itself");
+    if (t->id == sq_task_id) sq_trap(site, "a thread cannot wait for itself");
     pthread_mutex_lock(&t->lock);
     if (!t->joined) pthread_join(t->thread, 0);
     t->joined = true;

@@ -142,3 +142,20 @@ test "ordered duplicate keys, controls and bounds" {
     let deep = "[".repeat(200) + "]".repeat(200)
     assert_eq(parse(deep)?.to_text(), deep)
 }
+
+test "large floats stay floats" {
+    for x in [1e14, 1e15, 12345678901234568.0, 1e16, 1e17, 1e300] {
+        let v = parse(encode(x))?
+        assert_eq(v.as_i64(), .none)
+        assert_eq(v.as_f64(), .some(x))
+    }
+}
+
+test "deep values are freed" {
+    let v: Value = .null
+    for _ in 0..500000 {
+        let fields: HashMap(str, Value) = HashMap.new()
+        fields["a"] = v
+        v = .object(fields)
+    }
+}

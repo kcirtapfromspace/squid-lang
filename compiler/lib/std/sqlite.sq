@@ -87,7 +87,8 @@ pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !allo
             result = .err(e)
         } else { return result }
     }
-    self.script("ROLLBACK TO squid_tx; RELEASE squid_tx")?
+    // This fails when SQLite has rolled back by itself, as it does when the disk is full. What counts is why.
+    let _ = self.script("ROLLBACK TO squid_tx; RELEASE squid_tx")
     result
 }
 
@@ -145,4 +146,24 @@ test "a deferred foreign key failure rolls back at commit" {
     assert_eq(enabled, [true])
     let nulls: Vec(Option(f64)) = db.query("select ?", [.float((-1.0).sqrt())])?
     assert_eq(nulls, [.none])
+}
+
+test "a rollback by SQLite itself keeps its reason" {
+    let db = memory()?
+    db.script("create table t(x unique on conflict rollback); insert into t values(1)")?
+    let failed: Result(unit, DbError) = db.transaction(| | db.script("insert into t values(1)"))
+    assert(failed.error().unwrap().message.contains("UNIQUE"))
+    db.transaction(| | db.script("insert into t values(2)"))?
+}
+
+test "one statement and what may follow it" {
+    let db = memory()?
+    for sql in ["select 1", "select 1;", "select 1; -- one", "select 1 /* one */ ; ; /* two */\n"] {
+        let values: Vec(i64) = db.query(sql, [])?
+        assert_eq(values, [1])
+    }
+    for sql in ["", ";", "-- none", "select 1; select 2", "select 1; -- one\nselect 2", "select 1; nonsense"] {
+        let bad: Result(Vec(i64), DbError) = db.query(sql, [])
+        assert(bad.is_err())
+    }
 }

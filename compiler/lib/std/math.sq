@@ -44,3 +44,9 @@ test "angles and gcd" {
     assert_eq(degrees(TAU), 360.0)
     assert_eq(gcd(12, -18), 6)
 }
+
+test "NaN inside a list" {
+    let xs: Vec(Option(f64)) = [.some((-1.0).sqrt())]
+    let same = xs
+    assert(xs != same)
+}

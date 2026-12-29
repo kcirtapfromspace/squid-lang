@@ -12,16 +12,18 @@ typedef struct {
     /// that means another file by now. Closing only shuts the connection down.
     _Atomic bool closed;
     _Atomic int ms;
-    /// Received and not yet asked for. One thread reads at a time.
-    pthread_mutex_t reading;
+    /// One thread reads at a time, and one writes.
+    pthread_mutex_t reading, writing;
+    /// Received and not yet asked for: from `at` to `end`.
     char *buf;
-    int at, end;
+    int64_t at, end, room;
 } NetSocket;
 enum { NET_ROOM = 16384 };
 static void net_drop(SqHandle *h) {
     NetSocket *s = (void *)h;
     if (s->fd >= 0) close(s->fd);
     pthread_mutex_destroy(&s->reading);
+    pthread_mutex_destroy(&s->writing);
     free(s->buf);
     free(s);
 }
@@ -60,6 +62,7 @@ static int net_accept(int fd) {
 static SqHandle *net_wrap(int fd, int64_t *code, SqStr *peer) {
     NetSocket *s = sq_handle_new(sizeof *s, net_drop);
     *code = pthread_mutex_init(&s->reading, NULL);
+    if (!*code) *code = pthread_mutex_init(&s->writing, NULL);
     if (*code) {
         free(s);
         close(fd);
@@ -141,8 +144,15 @@ static SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer) {
     int fd = ((NetSocket *)h)->fd;
     for (;;) {
         int c = net_accept(fd);
-        if (c >= 0) return net_wrap(c, code, peer);
-        if (errno == EINTR) continue;
+        if (c >= 0) {
+            SqHandle *s = net_wrap(c, code, peer);
+            if (!*code || !s) return s;
+            // The client is gone again. That says nothing about the next one.
+            sq_handle_drop(s);
+            *code = 0;
+            continue;
+        }
+        if (errno == EINTR || errno == ECONNABORTED) continue;
         *code = errno == EAGAIN ? net_wait(fd, POLLIN, -1) : errno;
         if (*code) return NULL;
     }
@@ -158,16 +168,22 @@ static int64_t sqx_net__close(SqHandle *h) {
     if (atomic_exchange(&s->closed, true)) return 0;
     return shutdown(s->fd, SHUT_RDWR) < 0 && errno != ENOTCONN ? errno : 0;
 }
-/// Waits for more once the buffer is used up. Nothing more has come at the end of the stream.
-static int net_fill(NetSocket *s) {
-    if (s->at < s->end) return 0;
-    if (!s->buf) s->buf = sq_alloc(NET_ROOM);
-    s->at = s->end = 0;
+/// Waits for more, and puts it behind what is there. Nothing more has come at the end of the stream.
+static int net_more(NetSocket *s) {
+    if (s->at == s->end) s->at = s->end = 0;
+    if (s->end == s->room && s->at) {
+        s->end -= s->at;
+        memmove(s->buf, s->buf + s->at, s->end);
+        s->at = 0;
+    } else if (s->end == s->room) {
+        s->room = s->room ? s->room * 2 : NET_ROOM;
+        s->buf = sq_realloc(s->buf, s->room);
+    }
     for (;;) {
         if (s->closed) return EBADF;
-        ssize_t n = recv(s->fd, s->buf, NET_ROOM, 0);
+        ssize_t n = recv(s->fd, s->buf + s->end, s->room - s->end, 0);
         if (n >= 0) {
-            s->end = (int)n;
+            s->end += n;
             return 0;
         }
         if (errno == EINTR) continue;
@@ -179,9 +195,9 @@ static int64_t sqx_net__read(SqHandle *h, int64_t limit, SqVec **data) {
     if (limit <= 0) return EINVAL;
     NetSocket *s = (void *)h;
     pthread_mutex_lock(&s->reading);
-    int e = net_fill(s);
+    int e = s->at < s->end ? 0 : net_more(s);
     if (!e) {
-        int n = limit < s->end - s->at ? (int)limit : s->end - s->at;
+        int64_t n = limit < s->end - s->at ? limit : s->end - s->at;
         sq_vec_drop(*data, &sq_t_u8);
         *data = sq_bytes_new(s->buf + s->at, n);
         s->at += n;
@@ -189,52 +205,45 @@ static int64_t sqx_net__read(SqHandle *h, int64_t limit, SqVec **data) {
     pthread_mutex_unlock(&s->reading);
     return e;
 }
-/// -1 at the end of the stream, -2 when no line ends within `limit`.
+/// -1 at the end of the stream, -2 when no line ends within `limit`. What has come of a line stays in the
+/// buffer until the rest is there, so that nothing is lost when time runs out in the middle.
 static int64_t sqx_net__line(SqHandle *h, int64_t limit, SqStr *line) {
     NetSocket *s = (void *)h;
-    SqStr part = {0};
-    int64_t e = 0;
+    int64_t e = 0, n = 0;
+    char *lf = NULL;
     pthread_mutex_lock(&s->reading);
     for (;;) {
-        e = net_fill(s);
-        if (e) break;
-        if (s->at == s->end) {
-            if (!part.len) e = -1;
-            break;
-        }
-        char *from = s->buf + s->at, *lf = memchr(from, '\n', s->end - s->at);
-        int64_t n = lf ? lf - from : s->end - s->at;
-        if (part.len + n > limit) {
-            e = -2;
-            break;
-        }
-        sq_str_append(&part, (SqStr){0, from, n});
-        s->at += (int)n + (lf != 0);
-        if (lf) {
-            if (part.len && part.ptr[part.len - 1] == '\r') part.len--;
-            break;
-        }
+        int64_t have = s->end - s->at;
+        if (have > n) lf = memchr(s->buf + s->at + n, '\n', have - n);
+        n = lf ? lf - s->buf - s->at : have;
+        if (n > limit) e = -2;
+        if (e || lf) break;
+        e = net_more(s);
+        if (e || s->end - s->at == have) break; // The end of the stream ends a line too.
+    }
+    if (!e && !lf && !n) e = -1;
+    if (!e) {
+        char *from = s->buf + s->at;
+        sq_str_drop(*line);
+        *line = sq_str_lossy(from, lf && n && from[n - 1] == '\r' ? n - 1 : n);
+        s->at += n + (lf != NULL);
     }
     pthread_mutex_unlock(&s->reading);
-    if (!e) {
-        sq_str_drop(*line);
-        *line = sq_str_lossy(part.ptr, part.len);
-    }
-    sq_str_drop(part);
     return e;
 }
+/// Another thread's bytes wait until all of `data` is out.
 static int64_t sqx_net__write(SqHandle *h, SqVec *data) {
     NetSocket *s = (void *)h;
-    for (int64_t i = 0; i < sq_vec_len(data);) {
-        if (s->closed) return EBADF;
-        ssize_t n = send(s->fd, data->data + i, data->len - i, 0);
-        if (n > 0) {
-            i += n;
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        int e = !n ? EPIPE : errno == EAGAIN ? net_wait(s->fd, POLLOUT, s->ms) : errno;
-        if (e) return e;
+    int e = 0;
+    pthread_mutex_lock(&s->writing);
+    for (int64_t i = 0; !e && i < sq_vec_len(data);) {
+        ssize_t n = s->closed ? 0 : send(s->fd, data->data + i, data->len - i, 0);
+        if (n > 0) i += n;
+        else if (s->closed) e = EBADF;
+        else if (!n) e = EPIPE;
+        else if (errno == EAGAIN) e = net_wait(s->fd, POLLOUT, s->ms);
+        else if (errno != EINTR) e = errno;
     }
-    return 0;
+    pthread_mutex_unlock(&s->writing);
+    return e;
 }

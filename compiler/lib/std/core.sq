@@ -188,13 +188,11 @@ pub fn str.find_from(self: str, part: str, from: i64) -> Option(i64) {
     if i < 0 { .none } else { .some(i) }
 }
 
+extern fn str._find_last(self: str, part: str) -> i64 from "squid"
+
 pub fn str.find_last(self: str, part: str) -> Option(i64) {
-    let i = self.len() - part.len()
-    while i >= 0 {
-        if self._find(part, i) == i { return .some(i) }
-        i -= 1
-    }
-    .none
+    let i = self._find_last(part)
+    if i < 0 { .none } else { .some(i) }
 }
 
 pub fn str.contains(self: str, part: str) -> bool { self._find(part, 0) >= 0 }

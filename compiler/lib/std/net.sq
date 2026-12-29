@@ -70,7 +70,8 @@ pub fn Conn.read(self: Conn, max: i64) !net !alloc -> Result(Vec(u8), NetError) 
 
 extern fn _line(h: handle, limit: i64, mut line: str) !net !alloc -> i64 from "squid"
 
-/// Reads through LF, stripping CRLF or LF. Up to 64 KiB, with lossy UTF-8.
+/// Reads through LF, stripping CRLF or LF. Up to 64 KiB, with lossy UTF-8. After an error, what has come
+/// of the line can still be read.
 pub fn Conn.read_line(self: Conn) !net !alloc -> Result(Option(str), NetError) {
     let line = ""
     match _line(self._h, 65536, mut line) {
@@ -86,7 +87,7 @@ fn _check(doing: str, code: i64) !alloc -> Result(unit, NetError) {
     .ok
 }
 
-/// Writes all bytes. An error can follow a partial write.
+/// Writes all bytes, with none of another thread's in between. An error can follow a partial write.
 pub fn Conn.write(self: Conn, bytes: Vec(u8)) !net !alloc -> Result(unit, NetError) {
     _check("write", _write(self._h, bytes))
 }
@@ -148,4 +149,21 @@ test "lines and bytes from one stream" {
     assert_eq(str.from_utf8(s.read(4)?), .some("body"))
     assert_eq(s.read_line()?, .some("x".repeat(40000)))
     assert(s.read_line().is_err())
+}
+
+test "a timeout in the middle of a line loses nothing" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("127.0.0.1", l.port(), 1.0)?
+    let s = l.accept()?
+    s.set_timeout(0.05)?
+    c.write_text("hel")?
+    assert(s.read_line().is_err())
+    c.write_text("lo\nrest")?
+    assert_eq(s.read_line()?, .some("hello"))
+    assert(s.read_line().is_err())
+    assert_eq(str.from_utf8(s.read(9)?), .some("rest"))
+    c.write_text("end")?
+    c.close()?
+    assert_eq(s.read_line()?, .some("end"))
+    assert_eq(s.read_line()?, .none)
 }

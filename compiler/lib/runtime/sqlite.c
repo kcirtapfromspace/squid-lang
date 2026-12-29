@@ -70,7 +70,11 @@ static int sql_prepare(SqlDb *d, const char *sql, sqlite3_stmt **out, SqStr *msg
         const char *tail;
         int rc = sqlite3_prepare_v2(d->db, sql, -1, &s, &tail);
         if (rc) return rc;
-        if (!s || tail[strspn(tail, " \r\n\t;")]) {
+        // Spaces and comments may follow.
+        sqlite3_stmt *more = NULL;
+        while (s && *tail && !more && !rc) rc = sqlite3_prepare_v2(d->db, tail, -1, &more, &tail);
+        sqlite3_finalize(more);
+        if (!s || more || rc) {
             sqlite3_finalize(s);
             return sql_error(msg, SQLITE_MISUSE, "expected one statement");
         }

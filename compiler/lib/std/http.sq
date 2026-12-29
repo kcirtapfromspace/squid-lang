@@ -250,3 +250,25 @@ test "curl follows redirects, keeps binary data and enforces limits" {
         empty(204)
     })?
 }
+
+test "redirects keep the method and body or ask for a GET" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
+    let base = "http://127.0.0.1:${s.port()}"
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        if req.path == "/seen" {
+            let empty_field = req.header("X-Empty").is_some()
+            return text(200, "${req.method} ${req.body.len()} ${empty_field}")
+        }
+        if let .some(code) = req.param("code") { return redirect(code.to_i64() ?? 0, "/seen") }
+        for line in ["PUT 301 PUT 4", "PUT 303 GET 0", "PATCH 302 PATCH 4", "DELETE 303 GET 0", "POST 302 GET 0", "POST 307 POST 4"] {
+            let parts = line.split(" ")
+            let headers = [Header { name: "X-Empty", value: "" }]
+            let res = send(Request { method: parts[0], url: "${base}/?code=${parts[1]}", body: "data".bytes(), headers: headers }).unwrap()
+            assert_eq("${parts[0]} ${parts[1]} ${res.text()}", line + " true")
+        }
+        s.stop()
+        empty(204)
+    })?
+}

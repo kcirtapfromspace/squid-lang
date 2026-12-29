@@ -163,6 +163,8 @@ static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
     if (fd < 0) e = errno;
     else {
         if (v) e = sq_file_send(fd, v->data, v->len);
+        struct stat old;
+        if (!e && !stat(p, &old)) FS_TRY(r, fchmod(fd, old.st_mode & 0777)); // Not every disk can.
         if (!e) { FS_TRY(r, fsync(fd)); if (r) e = errno; }
         if (close(fd) && !e) e = errno;
         if (!e) { FS_TRY(r, rename(tmp, p)); if (r) e = errno; }
@@ -284,13 +286,15 @@ static int sq_fs_copy(const char *p, const char *q) {
     int in, out, r, e = 0;
     FS_TRY(in, open(p, O_RDONLY | O_CLOEXEC));
     if (in < 0) return errno;
-    FS_TRY(out, open(q, O_WRONLY | O_CREAT | O_CLOEXEC, 0666));
-    if (out < 0) { e = errno; close(in); return e; }
     struct stat a, b;
     FS_TRY(r, fstat(in, &a));
-    if (!r) FS_TRY(r, fstat(out, &b));
     if (r) e = errno;
     else if (S_ISDIR(a.st_mode)) e = EISDIR;
+    if (e) { close(in); return e; }
+    FS_TRY(out, open(q, O_WRONLY | O_CREAT | O_CLOEXEC, 0666));
+    if (out < 0) { e = errno; close(in); return e; }
+    FS_TRY(r, fstat(out, &b));
+    if (r) e = errno;
     else if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) e = EINVAL;
     else if (S_ISREG(b.st_mode)) {
         FS_TRY(r, ftruncate(out, 0));
@@ -342,7 +346,7 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
     case 5: {
         struct stat st;
         FS_TRY(r, stat(p, &st));
-        if (!r) FS_TRY(r, chmod(p, (st.st_mode & 0777) | S_IXUSR));
+        if (!r) FS_TRY(r, chmod(p, (st.st_mode & 07777) | S_IXUSR));
         break;
     }
     case 6: {

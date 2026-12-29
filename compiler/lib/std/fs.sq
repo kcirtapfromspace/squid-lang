@@ -124,7 +124,7 @@ pub fn append_text(path: str, text: str) !fs !alloc -> Result(unit, FsError) {
 
 extern fn _atomic(path: str, bytes: Vec(u8)) !fs !alloc -> i32 from "squid"
 
-/// Syncs a new private file beside path and renames it into place.
+/// Syncs a private file beside path and renames it into place. Permissions that path has already stay.
 pub fn write_atomic(path: str, bytes: Vec(u8)) !fs !alloc -> Result(unit, FsError) {
     _check(_atomic(path, bytes), path, "replace")
 }
@@ -305,5 +305,12 @@ test "removal rejects symlink ancestors and unlinks a final link" {
     assert(remove_all(d + "/alias/x").is_err())
     remove_all(d + "/alias/")?
     assert(is_file(d + "/tree/x"))
+    remove_all(d)?
+}
+
+test "copying a directory leaves nothing behind" {
+    let d = temp_dir()?
+    assert(copy(d, d + "/new").is_err())
+    assert(!exists(d + "/new"))
     remove_all(d)?
 }

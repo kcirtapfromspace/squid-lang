@@ -11,7 +11,11 @@ extern char **environ;
 #endif
 
 static int64_t sqx_proc_pid(void) { return getpid(); }
-static _Noreturn void sqx_proc_exit(int64_t code) { exit((uint8_t)code); }
+static _Noreturn void sqx_proc_exit(int64_t code) {
+    int c = sq_flush((uint8_t)code);
+    if (sq_threads) _exit(c); // As in `sq_finish`.
+    exit(c);
+}
 static bool sqx_proc__timeout(int32_t e) { return e == ETIMEDOUT; }
 
 static SqStr sqx_proc__reason(int32_t e) {
@@ -122,7 +126,12 @@ static int sq_proc_spawn(pid_t *pid, int *pipes, char **args, char **env, char *
     sigaddset(&def, SIGTERM);
     if (!e) e = posix_spawnattr_setsigdefault(&attr, &def);
     if (!e) e = posix_spawnattr_setpgroup(&attr, 0);
-    if (!e) e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+    int flags = POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
+#ifdef __APPLE__
+    // Another thread may have a socket that is not marked FD_CLOEXEC yet: `accept` cannot do both at once.
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    if (!e) e = posix_spawnattr_setflags(&attr, flags);
 #if defined(__APPLE__) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
     if (!e && dir) e = posix_spawn_file_actions_addchdir(&actions, dir);
 #else

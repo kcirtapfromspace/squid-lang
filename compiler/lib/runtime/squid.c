@@ -108,6 +108,7 @@ void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
     h->drop = drop;
     return h;
 }
+void sq_handle_free(void *p, const SqType *t SQ_UNUSED) { ((SqHandle *)p)->drop(p); }
 
 // ---- hashing: wyhash's mixing, seeded anew for each run so that nobody can pick colliding keys
 
@@ -262,6 +263,11 @@ static int64_t sqx_str__find(SqStr s, SqStr p, int64_t from) {
     if (p.len == 0) return from;
     const char *r = p.len == 1 ? memchr(s.ptr + from, p.ptr[0], (size_t)(s.len - from)) : memmem(s.ptr + from, (size_t)(s.len - from), p.ptr, (size_t)p.len);
     return r ? r - s.ptr : -1;
+}
+static int64_t sqx_str__find_last(SqStr s, SqStr p) {
+    for (int64_t i = s.len - p.len; i >= 0; i--)
+        if (p.len == 0 || (s.ptr[i] == p.ptr[0] && memcmp(s.ptr + i, p.ptr, (size_t)p.len) == 0)) return i;
+    return -1;
 }
 static inline bool sq_space(char c) { return c == ' ' || (c >= 9 && c <= 13); }
 static SqStr sqx_str_trim_start(SqStr s) {
@@ -452,6 +458,8 @@ void sq_show_f64(SqStr *b, double x) {
             snprintf(s, sizeof s, "%.*g", p, x);
             if (strtod(s, 0) == x) break;
         }
+        // From 1e15 on, 17 digits may be all there is. It must not look like an integer.
+        if (!strpbrk(s, ".e")) strcat(s, ".0");
     }
     sq_str_append(b, sq_str_z(s));
 }
@@ -588,7 +596,7 @@ SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
     return r;
 }
 static bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t) {
-    if (a == b && t->kind != SQ_F64) return true;
+    if (a == b && t->hash) return true; // What has no hash may hold a NaN, which differs from itself.
     int64_t n = sq_vec_len(a);
     if (n != sq_vec_len(b)) return false;
     for (int64_t i = 0; i < n; i++)
@@ -828,6 +836,7 @@ static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     m->cap = cap;
     m->value_at = va;
     m->stride = stride;
+    m->value = v;
     int64_t slots = 8;
     while (slots * 3 < cap * 4) slots *= 2;
     m->mask = slots - 1;
@@ -835,15 +844,13 @@ static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     memset(m->index, 0xFF, (size_t)slots * 4);
     return m;
 }
-static void sq_map_drop_entries(SqMap *m, const SqType *k, const SqType *v) {
-    if (k->drop || v->drop)
+void sq_map_free(void *p, const SqType *k) {
+    SqMap *m = p;
+    if (k->drop || m->value->drop)
         for (int64_t i = 0; i < m->len; i++) {
             sq_drop_as(k, sq_map_key(m, i));
-            sq_drop_as(v, sq_map_value(m, i));
+            sq_drop_as(m->value, sq_map_value(m, i));
         }
-}
-void sq_map_free(SqMap *m, const SqType *k, const SqType *v) {
-    sq_map_drop_entries(m, k, v);
     free(m->index);
     free(m);
 }
@@ -1029,6 +1036,8 @@ void sq_start(int argc, char **argv) {
     if (fd < 0 || read(fd, &sq_seed, 8) != 8) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
     if (fd >= 0) close(fd);
     signal(SIGPIPE, SIG_IGN);
+    // Ignored, as a parent may have left it, children would be gone before anyone can ask how they ended.
+    signal(SIGCHLD, SIG_DFL);
     sq_guard_stack();
     struct sigaction sa = {.sa_sigaction = sq_on_fault, .sa_flags = SA_ONSTACK | SA_SIGINFO};
     sigaction(SIGSEGV, &sa, 0);
@@ -1040,6 +1049,8 @@ static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
 #else
 static void sq_leaks_from_here(void) {}
 #endif
+/// Text that did not get out is a failure, also when it was lost long ago.
+static int sq_flush(int code) { return (fflush(stdout) || ferror(stdout)) && code == 0 ? 1 : code; }
 int sq_finish(int code) {
 #ifdef SQ_LEAKS
     if (sq_live != sq_live_before) {
@@ -1048,7 +1059,9 @@ int sq_finish(int code) {
         code = 99;
     }
 #endif
-    if (fflush(stdout) != 0 && code == 0) code = 1;
+    code = sq_flush(code);
+    // Threads may still run. `exit` would clean up C libraries that they are using.
+    if (sq_threads) _exit(code);
     return code;
 }
 
@@ -1079,6 +1092,7 @@ int sq_run_tests(const SqTest *tests, int n) {
             fflush(stdout);
             x->start = sq_seconds();
             x->pid = fork();
+            if (x->pid < 0) dprintf(x->out, "cannot start a process: %s\n", strerror(errno));
             if (x->pid == 0) {
                 dup2(x->out, 1);
                 dup2(x->out, 2);
@@ -1089,10 +1103,11 @@ int sq_run_tests(const SqTest *tests, int n) {
             started++;
             running++;
         }
-        int status;
+        int status = 1 << 8; // For those that did not start: once no child is left, `p` is -1 too.
         pid_t p = waitpid(-1, &status, 0);
         for (int i = 0; i < started; i++)
             if (r[i].pid == p) {
+                r[i].pid = 0;
                 r[i].status = status;
                 r[i].end = sq_seconds();
                 running--;

@@ -17,7 +17,8 @@ static int64_t sqx_time_now_ms(void) {
 }
 
 static void sqx_time_sleep(double seconds) {
-    if (!(seconds > 0) || seconds >= 0x1p63) return;
+    if (!(seconds > 0)) return;
+    if (seconds > 1e9) seconds = 1e9; // 30 years, for "forever"
     time_t whole = (time_t)seconds;
     struct timespec ts = {whole, (long)((seconds - whole) * 1e9)};
     while (nanosleep(&ts, &ts) && errno == EINTR) {}

@@ -261,10 +261,11 @@ typedef struct {
     int64_t mask;
     uint32_t value_at;
     uint32_t stride;
+    const SqType *value;
     char data[] __attribute__((aligned(16)));
 } SqMap;
 
-void sq_map_free(SqMap *m, const SqType *k, const SqType *v);
+void sq_map_free(void *m, const SqType *k);
 /// The entry's number, or -1.
 int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k);
 /// Takes over key and value.
@@ -275,8 +276,8 @@ void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }
 static inline void *sq_map_key(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride); }
 static inline void *sq_map_value(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride + m->value_at); }
-static inline void sq_map_drop(SqMap *m, const SqType *k, const SqType *v) {
-    if (m && sq_release(&m->h)) sq_map_free(m, k, v);
+static inline void sq_map_drop(SqMap *m, const SqType *k, const SqType *v SQ_UNUSED) {
+    if (m && sq_release(&m->h)) sq_free_deep(m, sq_map_free, k);
 }
 static inline void *sq_map_at(const SqMap *m, const void *key, const SqType *k, const SqSite *site) {
     int64_t i = sq_map_find(m, key, k);
@@ -315,8 +316,9 @@ typedef struct SqHandle {
     void (*drop)(struct SqHandle *);
 } SqHandle;
 
+void sq_handle_free(void *p, const SqType *t);
 static inline void sq_handle_drop(SqHandle *p) {
-    if (p && sq_release(&p->h)) p->drop(p);
+    if (p && sq_release(&p->h)) sq_free_deep(p, sq_handle_free, 0);
 }
 void *sq_handle_new(size_t size, void (*drop)(SqHandle *));
 

@@ -89,7 +89,7 @@ pub trusted fn Mutex.set<T>(self: Mutex(T), x: T) !thread {
 /// A queue between threads. Copies are the same one.
 pub struct Channel(T) { _h: handle }
 
-/// Holds `room` values at most; `send` waits when it is full.
+/// Holds `room` values at most, and never more than 16 million; `send` waits when it is full.
 pub fn Channel.new<T>(room: i64) !alloc -> Channel(T) {
     let shape: Vec(T) = []
     Channel { _h: _channel(max(room, 1), shape) }
@@ -220,4 +220,21 @@ test "the same lock twice" {
     assert_eq(m.get(), [1, 2])
     m.set([])
     assert_eq(same.get(), [])
+}
+
+struct Link { next: Option(Mutex(Link)) }
+
+test "a long chain is freed" {
+    let chain = Link { next: .none }
+    for _ in 0..1000000 { chain = Link { next: .some(Mutex.new(chain)) } }
+}
+
+test "a later thread joins a finished one" {
+    for i in 0..200 {
+        let first = spawn(|| i)
+        assert_eq(first.join(), i)
+        // The system often gives it the identity of the first.
+        let second = spawn(|| first.join() + 1)
+        assert_eq(second.join(), i + 1)
+    }
 }

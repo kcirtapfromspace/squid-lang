@@ -56,6 +56,7 @@ static CURL *http_pool[8];
 static int http_count;
 
 typedef struct {
+    CURL *curl;
     SqVec **fields, **body;
     const SqType *type;
     int64_t limit;
@@ -86,6 +87,9 @@ static size_t http_header(char *p, size_t size, size_t count, void *data) {
         sq_vec_drop(*d->body, &sq_t_u8);
         *d->body = NULL;
         d->head = 0;
+        // "See other" asks for a GET. A method we have set would go along, without its body.
+        char *code = memchr(p, ' ', n);
+        if (code && p + n - code > 4 && !memcmp(code, " 303", 4)) curl_easy_setopt(d->curl, CURLOPT_CUSTOMREQUEST, NULL);
     }
     if (n > 65536 - d->head) {
         d->error = "response headers too large";
@@ -103,7 +107,7 @@ static size_t http_header(char *p, size_t size, size_t count, void *data) {
 }
 static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow,
                               int64_t limit, SqVec **fields, SqVec **data, SqStr *message, const SqType *t) {
-    HttpDownload d = {fields, data, t, limit, 0, NULL};
+    HttpDownload d = {NULL, fields, data, t, limit, 0, NULL};
     char *u = sq_cstr(url), *m = sq_cstr(method);
     struct curl_slist *list = NULL;
     long status = 0;
@@ -123,8 +127,10 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
             d.error = "invalid HTTP header";
             goto done;
         }
-        char *z = sq_cstr(line);
+        char *z = sq_cstr(line), *colon = strchr(z, ':');
         sq_str_drop(line);
+        // For curl, "Name:" means that it is not to be sent, and "Name;" that it has no value.
+        if (!colon[1 + strspn(colon + 1, " \t")]) strcpy(colon, ";");
         struct curl_slist *next = curl_slist_append(list, z);
         free(z);
         if (!next) {
@@ -141,6 +147,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
         rc = CURLE_FAILED_INIT;
         goto done;
     }
+    d.curl = c;
 #define HTTP_SET(k, v)                                                                                               \
     do {                                                                                                             \
         rc = curl_easy_setopt(c, CURLOPT_##k, v);                                                                    \
@@ -171,7 +178,11 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
             HTTP_SET(POSTFIELDSIZE_LARGE, (curl_off_t)sq_vec_len(body));
             HTTP_SET(POSTFIELDS, body ? body->data : "");
         }
-        if (strcmp(m, "POST") && (strcmp(m, "GET") || sq_vec_len(body))) HTTP_SET(CUSTOMREQUEST, m);
+        if (strcmp(m, "POST") && (strcmp(m, "GET") || sq_vec_len(body))) {
+            HTTP_SET(CUSTOMREQUEST, m);
+            // On 301 and 302 only POST becomes GET. The rest is sent again as it was, with its body.
+            HTTP_SET(POSTREDIR, (long)(CURL_REDIR_POST_301 | CURL_REDIR_POST_302));
+        }
     }
 #undef HTTP_SET
     rc = curl_easy_perform(c);
@@ -199,6 +210,7 @@ done:
 }
 
 // Each worker owns its connections, including partial reads and writes.
+typedef struct HttpWorker HttpWorker;
 typedef struct {
     SqHandle h;
     int fd, threads, idle;
@@ -209,6 +221,7 @@ typedef struct {
     SqFn handler;
     const SqType *field;
     unsigned epoch;
+    HttpWorker *workers;
 } HttpServer;
 typedef struct {
     SqHandle h;
@@ -271,9 +284,12 @@ static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, in
 }
 static void sqx_http__stop(SqHandle *h) { ((HttpServer *)h)->stop = true; }
 static atomic_uint http_epoch;
+static struct sigaction http_int, http_term;
 static void http_interrupt(int signo) {
-    (void)signo;
     http_epoch++;
+    // The program may wait for the signal too, with `proc.catch_stop`.
+    struct sigaction *old = signo == SIGINT ? &http_int : &http_term;
+    if (!(old->sa_flags & SA_SIGINFO) && old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) old->sa_handler(signo);
 }
 static bool http_stopping(HttpServer *s) { return s->stop || s->epoch != http_epoch; }
 static int64_t http_now(void) {
@@ -296,7 +312,22 @@ typedef struct {
     size_t scan, sent;
     int64_t deadline;
     bool closing;
+    /// The request was refused and more of it may come. Closing with that unread would make the system
+    /// send a reset, which can overtake the reply; so it is read and dropped for a while.
+    bool linger;
 } HttpConn;
+/// A thread and its connections, from 1 on; 0 is for new ones.
+struct HttpWorker {
+    HttpServer *s;
+    /// Free only while a handler runs.
+    pthread_mutex_t lock;
+    struct pollfd *fds;
+    HttpConn *cs;
+    int n, cap;
+    /// The connection that the handler runs for. The others can be taken over: their descriptor becomes -1.
+    int at;
+    int64_t woke;
+};
 static void http_clear(HttpRequest *q, const SqType *t) {
     sq_str_drop(q->method);
     sq_str_drop(q->target);
@@ -325,6 +356,7 @@ static const char *http_reason(int status) {
 }
 static void http_response(HttpConn *c, int status, HttpReply *r) {
     HttpRequest *q = &c->req;
+    c->linger = !r;
     c->closing = !r || r->close || q->close || (q->old && !q->keep);
     time_t now = time(NULL);
     static _Thread_local time_t last;
@@ -513,7 +545,8 @@ static int http_chunk_size(HttpRequest *q, char *p, char *end, int64_t limit) {
     return 0;
 }
 // Consume complete lines and body fragments. Keep only the unfinished line.
-static int http_parse(HttpServer *s, HttpConn *c) {
+static int http_parse(HttpWorker *w, HttpConn *c) {
+    HttpServer *s = w->s;
     HttpRequest *q = &c->req;
     char *base = (char *)c->in.ptr, *p = base, *end = base + c->in.len;
     bool done = false;
@@ -549,7 +582,9 @@ static int http_parse(HttpServer *s, HttpConn *c) {
         if (q->head_bytes > 65536) return 431;
         int err = 0;
         switch (q->state) {
-        case HTTP_START: err = http_start(q, line, e); break;
+        case HTTP_START:
+            if (line != e) err = http_start(q, line, e); // Some clients end a body with an empty line.
+            break;
         case HTTP_FIELDS:
             if (line != e)
                 err = http_parse_field(q, s->field, line, e);
@@ -564,6 +599,7 @@ static int http_parse(HttpServer *s, HttpConn *c) {
                 else
                     done = true;
                 q->head_bytes = 0;
+                if (!done) c->deadline = http_now() + s->idle;
                 if (q->expect && !done && !q->old) sq_str_append(&c->out, SQ_LIT("HTTP/1.1 100 Continue\r\n\r\n"));
             }
             break;
@@ -587,7 +623,10 @@ static int http_parse(HttpServer *s, HttpConn *c) {
     if (c->in.len && p != base) memmove(base, p, c->in.len);
     if (done) {
         typedef SqHandle *(*Handler)(SqEnv *, SqStr, SqStr, SqVec *, SqVec *);
+        w->at = (int)(c - w->cs);
+        pthread_mutex_unlock(&w->lock);
         SqHandle *h = ((Handler)s->handler.fn)(s->handler.env, q->method, q->target, q->fields, q->body);
+        pthread_mutex_lock(&w->lock);
         if (http_stopping(s) && http_now() >= s->drain_until) {
             sq_handle_drop(h);
             c->closing = true;
@@ -602,8 +641,15 @@ static int http_parse(HttpServer *s, HttpConn *c) {
     return 0;
 }
 
-static bool http_io(HttpServer *s, HttpConn *c, int fd, int64_t now, bool ready) {
-    if (now >= c->deadline) {
+static bool http_io(HttpWorker *w, HttpConn *c, int fd, bool ready) {
+    HttpServer *s = w->s;
+    int64_t now = http_now();
+    if (c->linger && !c->out.len) {
+        char rest[8192];
+        ssize_t n = recv(fd, rest, sizeof rest, 0);
+        return now < c->deadline && (n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR)));
+    }
+    if (now >= c->deadline && !ready) {
         if (c->out.len || (!c->in.len && c->req.state == HTTP_START)) return false;
         http_response(c, 408, NULL);
         c->deadline = now + 1000;
@@ -618,7 +664,9 @@ static bool http_io(HttpServer *s, HttpConn *c, int fd, int64_t now, bool ready)
             if (!c->in.len && c->req.state == HTTP_START) return false;
             http_response(c, 400, NULL);
         }
-        if (c->req.state == HTTP_START && !c->in.len) c->deadline = now + s->idle;
+        // A head has `idle` seconds in all, a body has them for each piece.
+        bool body = c->req.state >= HTTP_FIXED && c->req.state != HTTP_TRAILERS;
+        if (body || (c->req.state == HTTP_START && !c->in.len)) c->deadline = now + s->idle;
         c->in.len += n;
     }
     for (;;) {
@@ -627,17 +675,26 @@ static bool http_io(HttpServer *s, HttpConn *c, int fd, int64_t now, bool ready)
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return n < 0 && errno == EAGAIN;
             c->sent += n;
+            c->deadline = now + s->idle;
             if (c->sent < (size_t)c->out.len) return true;
-            if (c->closing) return false;
+            if (c->closing && !c->linger) return false;
             c->sent = 0;
             c->out.len = 0;
+            if (c->linger) {
+                shutdown(fd, SHUT_WR);
+                c->deadline = now + 2000;
+                return true;
+            }
             if (((SqStrBuf *)c->out.buf)->cap > 65536) {
                 sq_str_drop(c->out);
                 c->out = SQ_LIT("");
             }
         }
         if (!c->in.len || http_stopping(s)) return true;
-        int err = http_parse(s, c);
+        int err = http_parse(w, c);
+        now = http_now(); // A handler can take long.
+        // Only now, as all of it may have come in time, while this thread was in a handler.
+        if (!err && !c->out.len && !c->closing && now >= c->deadline) err = 408;
         if (err) http_response(c, err, NULL);
         if (!c->out.len) return !c->closing;
     }
@@ -648,74 +705,96 @@ static void http_forget(HttpConn *c, const SqType *t, int fd) {
     sq_str_drop(c->in);
     sq_str_drop(c->out);
 }
+static void http_add(HttpWorker *w, struct pollfd fd, HttpConn c) {
+    if (w->n == w->cap) {
+        w->cap = w->cap ? w->cap * 2 : 32;
+        w->fds = sq_realloc(w->fds, w->cap * sizeof *w->fds);
+        w->cs = sq_realloc(w->cs, w->cap * sizeof *w->cs);
+    }
+    fd.revents = 0;
+    w->fds[w->n] = fd;
+    w->cs[w->n++] = c;
+}
+/// Takes over what waits for a thread that has been in handlers for a while. Without this, one slow answer
+/// holds up everyone who happens to be on the same thread, while other threads have nothing to do.
+static void http_relieve(HttpWorker *w, int64_t now) {
+    for (int k = 0; k < w->s->threads; k++) {
+        HttpWorker *o = w->s->workers + k;
+        if (o == w || pthread_mutex_trylock(&o->lock)) continue;
+        for (int i = 1; i < o->n && now - o->woke > 20; i++)
+            if (i != o->at && o->fds[i].fd >= 0) {
+                http_add(w, o->fds[i], o->cs[i]);
+                o->fds[i].fd = -1;
+            }
+        pthread_mutex_unlock(&o->lock);
+    }
+}
 static void *http_worker(void *arg) {
-    HttpServer *s = arg;
+    HttpWorker *w = arg;
+    HttpServer *s = w->s;
     void *stack = sq_guard_stack();
-    int cap = 32, n = 1;
-    struct pollfd *fds = sq_alloc(cap * sizeof *fds);
-    HttpConn *cs = sq_alloc(cap * sizeof *cs);
-    fds[0] = (struct pollfd){s->fd, POLLIN, 0};
-    for (;;) {
+    pthread_mutex_lock(&w->lock);
+    http_add(w, (struct pollfd){s->fd, POLLIN, 0}, (HttpConn){0});
+    for (int64_t accept_at = 0, look_at = 0;;) {
         bool stop = http_stopping(s);
         int64_t now = http_now();
-        if (stop) {
-            if (now >= s->drain_until || n == 1) break;
-            fds[0].fd = -1;
+        if (stop && (now >= s->drain_until || w->n == 1)) break;
+        if (!stop && now >= look_at) {
+            http_relieve(w, now);
+            look_at = now + 50;
         }
-        int rc = poll(fds, n, stop ? 1 : 50);
+        w->fds[0].fd = stop || now < accept_at ? -1 : s->fd;
+        int rc = poll(w->fds, w->n, stop ? 1 : 50);
         if (rc < 0) {
             if (errno == EINTR) continue;
             s->error = errno;
             s->stop = true;
             break;
         }
-        now = http_now();
-        for (int i = n - 1; i > 0; i--) {
-            HttpConn *c = cs + i;
-            if (!stop && !fds[i].revents && now < c->deadline) continue;
-            if ((http_stopping(s) && !c->out.len) || !http_io(s, c, fds[i].fd, now, fds[i].revents != 0)) {
-                http_forget(c, s->field, fds[i].fd);
-                --n;
-                cs[i] = cs[n];
-                fds[i] = fds[n];
-            } else
-                fds[i].events = c->out.len ? POLLOUT : POLLIN;
-        }
-        if (!http_stopping(s) && fds[0].revents) {
-            int fd = net_accept(s->fd);
-            if (fd < 0) {
-                if (http_stopping(s) || errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) continue;
-                s->error = errno;
-                s->stop = true;
-                break;
-            }
-            int one = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-            if (n == cap) {
-                if (cap > INT_MAX / 2) {
-                    close(fd);
-                    s->error = EMFILE;
-                    s->stop = true;
-                    break;
+        w->woke = now = http_now();
+        for (int i = w->n - 1; i > 0; i--) {
+            HttpConn *c = w->cs + i;
+            struct pollfd *p = w->fds + i;
+            if (p->fd >= 0) {
+                if (!stop && !p->revents && now < c->deadline) continue;
+                if ((!http_stopping(s) || c->out.len) && http_io(w, c, p->fd, p->revents != 0)) {
+                    p->events = c->out.len ? POLLOUT : POLLIN;
+                    continue;
                 }
-                cap *= 2;
-                fds = sq_realloc(fds, cap * sizeof *fds);
-                cs = sq_realloc(cs, cap * sizeof *cs);
+                http_forget(c, s->field, p->fd);
             }
-            fds[n] = (struct pollfd){fd, POLLIN, 0};
-            cs[n++] = (HttpConn){.deadline = now + s->idle};
+            w->n--;
+            *c = w->cs[w->n];
+            *p = w->fds[w->n];
         }
+        if (http_stopping(s) || !w->fds[0].revents) continue;
+        int fd = net_accept(s->fd);
+        if (fd >= 0) {
+            int one = 1, unsent = 65536;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            // With megabytes waiting in the system, a slow client would seem to have stopped reading.
+            setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
+            http_add(w, (struct pollfd){fd, POLLIN, 0}, (HttpConn){.deadline = now + s->idle});
+        } else if (http_stopping(s) || errno == EINTR || errno == EAGAIN || errno == ECONNABORTED) {
+            continue;
+        } else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
+            s->error = errno;
+            s->stop = true;
+        } else
+            accept_at = now + 50; // Out of descriptors or memory. Others will give theirs back.
     }
-    for (int i = 1; i < n; i++) http_forget(cs + i, s->field, fds[i].fd);
-    free(cs);
-    free(fds);
+    for (int i = 1; i < w->n; i++)
+        if (w->fds[i].fd >= 0) http_forget(w->cs + i, s->field, w->fds[i].fd);
+    w->n = 0;
+    free(w->cs);
+    free(w->fds);
+    pthread_mutex_unlock(&w->lock);
     sq_unguard_stack(stack);
     return NULL;
 }
 // Install process-wide signal handlers while at least one server is running.
 static pthread_mutex_t http_signals = PTHREAD_MUTEX_INITIALIZER;
 static int http_running;
-static struct sigaction http_int, http_term;
 static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqType *t) {
     (void)fields;
     HttpServer *s = (void *)h;
@@ -728,9 +807,12 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     if (!http_running) {
         struct sigaction sa = {.sa_handler = http_interrupt};
         sigemptyset(&sa.sa_mask);
-        if (sigaction(SIGINT, &sa, &http_int) < 0)
+        // `http_interrupt` needs the old ones from its first moment on.
+        sigaction(SIGINT, NULL, &http_int);
+        sigaction(SIGTERM, NULL, &http_term);
+        if (sigaction(SIGINT, &sa, NULL) < 0)
             signal_error = errno;
-        else if (sigaction(SIGTERM, &sa, &http_term) < 0) {
+        else if (sigaction(SIGTERM, &sa, NULL) < 0) {
             signal_error = errno;
             sigaction(SIGINT, &http_int, NULL);
         }
@@ -741,11 +823,16 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     if (!sq_threads) sq_threads = true;
     pthread_attr_t attr;
     pthread_t ids[1024];
+    s->workers = sq_alloc(s->threads * sizeof *s->workers);
+    for (int i = 0; i < s->threads; i++) {
+        s->workers[i] = (HttpWorker){.s = s};
+        pthread_mutex_init(&s->workers[i].lock, NULL);
+    }
     int n = 0, e = pthread_attr_init(&attr);
     if (!e) {
         e = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
         while (!e && n < s->threads && !http_stopping(s)) {
-            e = pthread_create(&ids[n], &attr, http_worker, s);
+            e = pthread_create(&ids[n], &attr, http_worker, s->workers + n);
             if (!e) n++;
         }
         pthread_attr_destroy(&attr);
@@ -756,6 +843,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     s->drain_until = http_now() + 10000;
     shutdown(s->fd, SHUT_RDWR);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
+    for (int i = 0; i < s->threads; i++) pthread_mutex_destroy(&s->workers[i].lock);
+    free(s->workers);
     close(s->fd);
     s->fd = -1;
     pthread_mutex_lock(&http_signals);
