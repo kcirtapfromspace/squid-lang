@@ -1529,7 +1529,7 @@ const Ctx = struct {
         in.ret = ret;
         if (in.captures.items.len > 0) c.alloc(span, "making a closure that holds variables");
         const ty = s.types.get(.{ .fn_ = .{ .params = params, .effects = in.effects, .ret = ret } });
-        if (body.ty == .err) return c.bad(span);
+        if (body.ty == .err or (s.types.mentions(ret, .hole) and s.diags.errors != before[1])) return c.bad(span);
         return c.node(ty, span, .{ .lambda = in.finish("closure", ids, body) });
     }
 
