@@ -1,0 +1,33 @@
+import "std/http"
+import "std/sqlite"
+
+fn increment(db: sqlite.Db) !db !alloc -> Result(i64, sqlite.DbError) {
+    db.transaction(| | -> Result(i64, sqlite.DbError) {
+        let values: Vec(i64) = db.query("select n from counter", [])?
+        let n = values[0] + 1
+        let _ = db.exec("update counter set n = ?", [.int(n)])?
+        .ok(n)
+    })
+}
+
+fn main() !io !net !db !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("create table counter(n); insert into counter values(0)")?
+    let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 8, idle: 2.0 })?
+    eprint(s.port())
+    s.run(|req| {
+        if req.path == "/echo" { return http.Reply { status: 200, body: req.body } }
+        if req.path == "/inject" { return http.empty(200).with_header("X-Test", "a\r\nOops: b") }
+        if req.path == "/info" {
+            let name = req.param("name") ?? ""
+            let host = req.header("HOST") ?? ""
+            return http.text(200, "${req.method} ${name} ${host} ${req.raw_path}")
+        }
+        if req.path == "/count" {
+            let n = increment(db) ?? 0
+            return http.text(200, "${n}")
+        }
+        http.text(200, "hello")
+    })?
+    .ok
+}

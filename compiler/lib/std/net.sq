@@ -1,1 +1,146 @@
-/// Not written yet.
+/// TCP sockets. Copies share the socket, including timeouts and close.
+
+/// A failed operation and its system error number (negative for name lookup).
+pub struct NetError { doing: str, message: str, kind: i64 }
+
+/// Includes the operation.
+pub fn NetError.show(self: NetError) !alloc -> str { "${self.doing}: ${self.message}" }
+
+extern fn _message(code: i64) !alloc -> str from "squid"
+fn _failure(doing: str, kind: i64) !alloc -> NetError {
+    NetError { doing, kind, message: _message(kind) }
+}
+
+/// A listening socket. Drop the last copy to close it.
+pub struct Listener { _h: handle, _port: i64 }
+
+/// A connected byte stream.
+pub struct Conn { _h: handle, _peer: str }
+
+extern fn _open(host: str, mut port: i64, timeout: f64, server: bool, mut code: i64, mut peer: str) !net !alloc -> handle from "squid"
+extern fn _accept(h: handle, mut code: i64, mut peer: str) !net !alloc -> handle from "squid"
+
+/// Connects after name lookup. Timeout in seconds per address, zero waits indefinitely.
+pub fn connect(host: str, port: i64, timeout: f64) !net !alloc -> Result(Conn, NetError) {
+    let p = port
+    let code = 0
+    let peer = ""
+    let h = _open(host, mut p, timeout, false, mut code, mut peer)
+    if code != 0 { return .err(_failure("connect", code)) }
+    .ok(Conn { _h: h, _peer: peer })
+}
+
+/// Port zero asks the system to choose.
+pub fn listen(host: str, port: i64) !net !alloc -> Result(Listener, NetError) {
+    let p = port
+    let code = 0
+    let peer = ""
+    let h = _open(host, mut p, 0.0, true, mut code, mut peer)
+    if code != 0 { return .err(_failure("listen", code)) }
+    .ok(Listener { _h: h, _port: p })
+}
+
+/// The bound port.
+pub fn Listener.port(self: Listener) -> i64 { self._port }
+
+/// Waits for the next connection.
+pub fn Listener.accept(self: Listener) !net !alloc -> Result(Conn, NetError) {
+    let code = 0
+    let peer = ""
+    let h = _accept(self._h, mut code, mut peer)
+    if code != 0 { return .err(_failure("accept", code)) }
+    .ok(Conn { _h: h, _peer: peer })
+}
+
+/// Numeric address of the other end.
+pub fn Conn.peer(self: Conn) -> str { self._peer }
+
+extern fn _read(h: handle, limit: i64, mut data: Vec(u8)) !net !alloc -> i64 from "squid"
+extern fn _write(h: handle, data: Vec(u8)) !net -> i64 from "squid"
+extern fn _timeout(h: handle, seconds: f64) !net -> i64 from "squid"
+extern fn _close(h: handle) !net -> i64 from "squid"
+
+/// Reads up to max bytes (positive). Empty means end of stream.
+pub fn Conn.read(self: Conn, max: i64) !net !alloc -> Result(Vec(u8), NetError) {
+    let data: Vec(u8) = []
+    let code = _read(self._h, max, mut data)
+    if code != 0 { return .err(_failure("read", code)) }
+    .ok(data)
+}
+
+/// Reads through LF, stripping CRLF or LF. Up to 64 KiB, with lossy UTF-8.
+pub fn Conn.read_line(self: Conn) !net !alloc -> Result(Option(str), NetError) {
+    let data: Vec(u8) = []
+    while true {
+        let part = self.read(1)?
+        if part.is_empty() {
+            if data.is_empty() { return .ok(.none) }
+            break
+        }
+        if part[0] == 10 {
+            if data.last() == .some(13) { let _ = data.pop() }
+            break
+        }
+        if data.len() == 65536 { return .err(NetError { doing: "read", message: "line too long", kind: 0 }) }
+        data.push(part[0])
+    }
+    .ok(.some(str.from_utf8_lossy(data)))
+}
+
+fn _check(doing: str, code: i64) !alloc -> Result(unit, NetError) {
+    if code != 0 { return .err(_failure(doing, code)) }
+    .ok
+}
+
+/// Writes all bytes. An error can follow a partial write.
+pub fn Conn.write(self: Conn, bytes: Vec(u8)) !net !alloc -> Result(unit, NetError) {
+    _check("write", _write(self._h, bytes))
+}
+
+/// Writes UTF-8 without a line ending.
+pub fn Conn.write_text(self: Conn, text: str) !net !alloc -> Result(unit, NetError) {
+    self.write(text.bytes())
+}
+
+/// Seconds to wait for progress on reads and writes. Zero disables the timeout.
+pub fn Conn.set_timeout(self: Conn, seconds: f64) !net !alloc -> Result(unit, NetError) {
+    _check("timeout", _timeout(self._h, seconds))
+}
+
+/// Shuts down both directions for every copy. Safe to call twice.
+pub fn Conn.close(self: Conn) !net !alloc -> Result(unit, NetError) {
+    _check("close", _close(self._h))
+}
+
+test "lines, timeouts and shared shutdown" {
+    let l = listen("127.0.0.1", 0)?
+    let c = connect("localhost", l.port(), 1.0)?
+    let s = l.accept()?
+    assert_eq(s.peer(), "127.0.0.1")
+    s.set_timeout(0.01)?
+    assert(s.read(1).is_err())
+    assert(s.read(0).is_err())
+    c.write_text("hi\r\n\nend")?
+    let copy = c
+    copy.close()?
+    assert(c.write_text("late").is_err())
+    assert_eq(s.read_line()?, .some("hi"))
+    assert_eq(s.read_line()?, .some(""))
+    assert_eq(s.read_line()?, .some("end"))
+    assert_eq(s.read_line()?, .none)
+}
+
+test "invalid addresses" {
+    assert(listen("localhost", 65536).is_err())
+    assert(connect("localhost", 1, -1.0).is_err())
+}
+
+test "IPv6 loopback" {
+    let l = listen("::1", 0)?
+    let c = connect("::1", l.port(), 1.0)?
+    let remote = l.accept()?
+    remote.write([0,255])?
+    assert_eq(c.peer(), "::1")
+    assert_eq(c.read(1)?, [0])
+    assert_eq(c.read(1)?, [255])
+}
