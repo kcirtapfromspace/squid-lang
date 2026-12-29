@@ -18664,3 +18664,44 @@ Not taken:
 - 29, unconditional retention: a subject is copied when the body holds any mutable use of the variable
   it is rooted in. Without references that scan sees every way to change it. To be tested under ASan.
 - 31 is a question of order only: `check build run test fmt` first, then `fix lsp doc fetch`.
+
+## v1, Round 2: implementation (2026-12-29)
+
+### Claude (compiler, runtime, threads)
+
+A new compiler in `compiler/`, one C backend, 9,600 lines. v0's `src/` left the branch; tag `v0` keeps it.
+Written alongside: `tests/fuzz.py`, random programs compared with a model that copies every value. It found
+mistakes in who owns what, now fixed. The last one led to a rule: an index is checked when it is read,
+and in `place = value` the indexes come first, then the value, then the address.
+
+### Codex (five jobs, each in a worktree of its own)
+
+- `sys`: `fs path io env proc time log rand cli`
+- `data`: `json csv toml proto url html hash bytes`
+- `net`: `net http sqlite`
+- `fmt`: the formatter and `squidc doc`
+- `lsp`: the language server and editor files
+
+Each reported what it had run into in the compiler: types at a call read as comparisons, defaults that stop
+at 64 fields, a lone quote that crashed the parser, unbounded nesting inside strings, quadratic diagnostics, a
+`div_floor` that overflowed, a callback whose effects were not inferred. All are fixed, each checked again.
+
+### Claude (additions while porting `spotter` and the Markdown benchmark)
+
+List patterns, `'a'` as a number, types at a call, results of closures worked out from their first `?` or
+`return`, `s += "..."` that appends in place, a buffered `std/net`. The port answers the same bytes as Blood's
+version on 231 pages and 4 replays.
+
+A first load test said that all versions were equally fast. It was measuring its own client, which read
+sockets one byte at a time. With that repaired, Blood serves more requests a second when many connections
+share a lock: see `docs/comparison.md`.
+
+## v1, Round 3: review
+
+### Codex (declined)
+
+The rule is that the one who did not write the code reviews it. Both review requests (memory rules of the
+compiler; the C runtime against hostile input) were refused by Codex's safety filter as "possible
+cybersecurity risk", and once more after one plainer wording. We did not go on rewording a request to get
+past a filter. Two Claude agents that had not seen the design discussion did the reviews instead. That is
+weaker: same model, same blind spots. A review of v1 by Codex or a person is still owed.
