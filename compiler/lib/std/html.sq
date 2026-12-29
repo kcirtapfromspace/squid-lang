@@ -1,1 +1,68 @@
-/// Not written yet.
+/// Escapes text for HTML content and quoted attributes.
+pub fn escape(text: str) !alloc -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+fn entity(s: str) !alloc -> Option(str) {
+    match s {
+        "amp" => .some("&")
+        "lt" => .some("<")
+        "gt" => .some(">")
+        "quot" => .some("\"")
+        "apos" => .some("'")
+        _ => {
+            let digits = s.strip_prefix("#")?
+            let base = 10
+            if digits.starts_with("x") || digits.starts_with("X") {
+                digits = digits[1..digits.len()]
+                base = 16
+            }
+            if digits.is_empty() { return .none }
+            let n = 0
+            for i in 0..digits.len() {
+                let b = digits.byte(i)
+                if b >= 65 && b <= 70 { b += 32 }
+                let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { return .none }
+                if d.to_i64() >= base { return .none }
+                n = min(1114112, n * base + d.to_i64())
+            }
+            if n == 0 { n = 65533 }
+            // HTML interprets the C1 range as Windows-1252.
+            if n >= 128 && n < 160 {
+                let codes = [8364, 129, 8218, 402, 8222, 8230, 8224, 8225,
+                    710, 8240, 352, 8249, 338, 141, 381, 143,
+                    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212,
+                    732, 8482, 353, 8250, 339, 157, 382, 376]
+                n = codes[n - 128]
+            }
+            .some(str.from_code(n.to_u32()))
+        }
+    }
+}
+
+/// Decodes amp, lt, gt, quot, apos and numeric references once.
+pub fn unescape(text: str) !alloc -> str {
+    let out = ""
+    let start = 0
+    let mark = -1
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 38 { mark = i }
+        if b == 59 && mark >= 0 {
+            if let .some(value) = entity(text[mark + 1..i]) {
+                out += text[start..mark]
+                out += value
+                start = i + 1
+            }
+            mark = -1
+        }
+    }
+    out + text[start..text.len()]
+}
+
+test "one pass" {
+    let s = "<&lt;\"'>"
+    assert_eq(unescape(escape(s)), s)
+    assert_eq(unescape("&#128;&#x0;&#999999999999999999999999;"), "€��")
+    assert_eq(unescape("&&#x1f600;&#55296;&bad;"), "&😀�&bad;")
+}

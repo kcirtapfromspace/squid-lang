@@ -1,1 +1,409 @@
-/// Not written yet.
+import "std/json"
+
+/// A syntax or redefinition error, with a one-based line number.
+pub struct TomlError { line: i64, message: str }
+
+/// Includes the line number.
+pub fn TomlError.show(self: TomlError) !alloc -> str { "TOML line ${self.line}: ${self.message}" }
+
+struct Parser { s: str, pos: i64 = 0, line: i64 = 1 }
+
+fn Parser.bad(self: Parser, message: str) -> TomlError { TomlError { line: self.line, message } }
+
+fn Parser.peek(self: Parser) -> i64 {
+    if self.pos == self.s.len() { -1 } else { self.s.byte(self.pos).to_i64() }
+}
+
+fn Parser.take(mut self: Parser, b: i64) -> bool {
+    if self.peek() != b { return false }
+    self.pos += 1
+    if b == 10 { self.line += 1 }
+    true
+}
+
+fn Parser.space(mut self: Parser) {
+    while self.take(32) || self.take(9) {}
+}
+
+fn control(b: i64) -> bool { (b < 32 && b != 9 && b != 10) || b == 127 }
+
+fn Parser.comment(mut self: Parser) -> Result(unit, TomlError) {
+    self.space()
+    if self.take(35) {
+        while self.peek() >= 0 && self.peek() != 10 {
+            if control(self.peek()) { return .err(self.bad("control character in comment")) }
+            self.pos += 1
+        }
+    }
+    .ok
+}
+
+fn Parser.escape(mut self: Parser) !alloc -> Result(str, TomlError) {
+    let b = self.peek()
+    if b < 0 { return .err(self.bad("unfinished escape")) }
+    self.pos += 1
+    match b {
+        98 => .ok(str.from_code(8))
+        116 => .ok("\t")
+        110 => .ok("\n")
+        102 => .ok(str.from_code(12))
+        114 => .ok("\r")
+        34 => .ok("\"")
+        92 => .ok("\\")
+        117 | 85 => {
+            let n = if b == 117 { 4 } else { 8 }
+            let start = self.pos
+            for _ in 0..n {
+                if !hex_digit(self.peek()) { return .err(self.bad("expected hex digit")) }
+                self.pos += 1
+            }
+            let code = self.s[start..self.pos].hex_to_u64() ?? 1114112
+            if code > 1114111 || (code >= 55296 && code <= 57343) { return .err(self.bad("invalid Unicode scalar")) }
+            .ok(str.from_code(code.to_u32()))
+        }
+        _ => .err(self.bad("unknown escape"))
+    }
+}
+
+fn Parser.quoted(mut self: Parser, allow_multi: bool) !alloc -> Result(str, TomlError) {
+    let quote = self.peek()
+    self.pos += 1
+    let multi = false
+    if self.take(quote) {
+        if !allow_multi || !self.take(quote) { return .ok("") }
+        multi = true
+        let _ = self.take(10)
+    }
+    let out = ""
+    let start = self.pos
+    while self.peek() >= 0 {
+        let b = self.peek()
+        if b == quote {
+            let end = self.pos
+            self.pos += 1
+            if !multi { return .ok(out + self.s[start..end]) }
+            if !self.take(quote) || !self.take(quote) { continue }
+            if self.take(quote) { let _ = self.take(quote) }
+            return .ok(out + self.s[start..self.pos - 3])
+        }
+        if b == 92 && quote == 34 {
+            out += self.s[start..self.pos]
+            self.pos += 1
+            if multi && (self.peek() == 10 || self.peek() == 32 || self.peek() == 9) {
+                self.space()
+                if !self.take(10) { return .err(self.bad("expected line end")) }
+                self.space()
+                while self.take(10) { self.space() }
+            } else { out += self.escape()? }
+            start = self.pos
+        } else {
+            if control(b) || (b == 10 && !multi) { return .err(self.bad("invalid character in string")) }
+            if !self.take(10) { self.pos += 1 }
+        }
+    }
+    .err(self.bad("unclosed string"))
+}
+
+fn digit(b: i64) -> bool { b >= 48 && b <= 57 }
+
+fn hex_digit(b: i64) -> bool { digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) }
+
+fn bare(b: i64) -> bool {
+    digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+}
+
+fn Parser.key(mut self: Parser) !alloc -> Result(Vec(str), TomlError) {
+    let names: Vec(str) = []
+    while true {
+        self.space()
+        if names.len() >= 200 { return .err(self.bad("key too deep")) }
+        if self.peek() == 34 || self.peek() == 39 {
+            names.push(self.quoted(false)?)
+        } else {
+            let start = self.pos
+            while bare(self.peek()) { self.pos += 1 }
+            if start == self.pos { return .err(self.bad("expected key")) }
+            names.push(self.s[start..self.pos])
+        }
+        self.space()
+        if !self.take(46) { break }
+    }
+    .ok(names)
+}
+
+fn decimal(s: str, pos: i64, n: i64) -> i64 {
+    if s.len() - pos < n { return -1 }
+    let x = 0
+    for i in pos..(pos + n) {
+        let b = s.byte(i).to_i64()
+        if !digit(b) { return -1 }
+        x = x * 10 + b - 48
+    }
+    x
+}
+
+fn date(s: str) -> bool {
+    if s.len() < 10 || s.byte(4) != 45 || s.byte(7) != 45 { return false }
+    let year = decimal(s, 0, 4)
+    let month = decimal(s, 5, 2)
+    let day = decimal(s, 8, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = match month {
+        2 => if leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+    day <= days
+}
+
+fn clock_time(s: str, i: i64) -> bool {
+    if s.len() - i < 5 || s.byte(i + 2) != 58 { return false }
+    let hour = decimal(s, i, 2)
+    let minute = decimal(s, i + 3, 2)
+    hour >= 0 && hour < 24 && minute >= 0 && minute < 60
+}
+
+fn temporal(s: str) -> bool {
+    let i = 0
+    if date(s) {
+        if s.len() == 10 { return true }
+        let b = s.byte(10)
+        if b != 84 && b != 116 && b != 32 { return false }
+        i = 11
+    }
+    let local = i == 0
+    if !clock_time(s, i) || s.len() - i < 8 || s.byte(i + 5) != 58 { return false }
+    let sec = decimal(s, i + 6, 2)
+    if sec < 0 || sec > 59 { return false }
+    i += 8
+    if i < s.len() && s.byte(i) == 46 {
+        i += 1
+        let start = i
+        while i < s.len() && digit(s.byte(i).to_i64()) { i += 1 }
+        if i == start { return false }
+    }
+    if i == s.len() { return true }
+    if local { return false }
+    let zone = s.byte(i)
+    if zone == 90 || zone == 122 { return i + 1 == s.len() }
+    (zone == 43 || zone == 45) && s.len() - i == 6 && clock_time(s, i + 1)
+}
+
+fn based(s: str, base: i64) -> Option(json.Value) {
+    let x = 0
+    let prev = false
+    for i in 2..s.len() {
+        let b = s.byte(i).to_i64()
+        if b == 95 && prev {
+            prev = false
+            continue
+        }
+        if !hex_digit(b) { return .none }
+        let d = if digit(b) { b - 48 } else if b < 97 { b - 55 } else { b - 87 }
+        if d >= base || x > (9223372036854775807 - d) / base { return .none }
+        x = x * base + d
+        prev = true
+    }
+    if prev { .some(json.Value.int(x)) } else { .none }
+}
+
+fn scalar(s: str) !alloc -> Option(json.Value) {
+    if s == "true" || s == "false" { return .some(json.Value.bool(s == "true")) }
+    if temporal(s) { return .some(json.Value.str(s)) }
+    if s.starts_with("0x") { return based(s, 16) }
+    if s.starts_with("0o") { return based(s, 8) }
+    if s.starts_with("0b") { return based(s, 2) }
+    let v = s.strip_prefix("+") ?? s
+    if v == "inf" || s == "-inf" { return .some(json.Value.float(f64.from_bits(if s == "-inf" { 0xfff0000000000000 } else { 0x7ff0000000000000 }))) }
+    if v == "nan" || s == "-nan" { return .some(json.Value.float(f64.from_bits(0x7ff8000000000000))) }
+    let start = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    if start == s.len() || !digit(s.byte(start).to_i64()) { return .none }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 95 || b == 46 {
+            if i + 1 == s.len() || !digit(s.byte(i - 1).to_i64()) || !digit(s.byte(i + 1).to_i64()) { return .none }
+        }
+    }
+    let clean = v.replace("_", "")
+    let unsigned = clean.strip_prefix("-") ?? clean
+    if unsigned.len() > 1 && unsigned.byte(0) == 48 && digit(unsigned.byte(1).to_i64()) { return .none }
+    if clean.contains(".") || clean.contains("e") || clean.contains("E") {
+        return .some(json.Value.float(clean.to_f64()?))
+    }
+    .some(json.Value.int(clean.to_i64()?))
+}
+
+// Only implicit parents can later acquire their own header. Inline tables
+// are values, so subsequent dotted keys cannot extend them.
+enum Kind { implicit, dotted, explicit }
+enum Entry { value(json.Value), child(i64), many(i64) }
+struct Table { kind: Kind, entries: HashMap(str, Entry) = HashMap.new(), depth: i64 = 0, previous: i64 = -1 }
+
+fn descend(mut tables: Vec(Table), parent: i64, key: str, kind: Kind, array: bool, line: i64) !alloc -> Result(i64, TomlError) {
+    let depth = tables[parent].depth + 1
+    if depth > 200 { return .err(TomlError { line, message: "table too deep" }) }
+    let id = tables.len()
+    if let .some(entry) = tables[parent].entries.get(key) {
+        match entry {
+            .child(i) => {
+                if kind == .implicit { return .ok(i) }
+                if !array && (tables[i].kind == .implicit || (kind == .dotted && tables[i].kind == .dotted)) {
+                    tables[i].kind = kind
+                    return .ok(i)
+                }
+            }
+            .many(last) => {
+                if kind == .implicit { return .ok(last) }
+                if array {
+                    tables[parent].entries[key] = .many(id)
+                    tables.push(Table { kind, depth, previous: last })
+                    return .ok(id)
+                }
+            }
+            .value(_) => {}
+        }
+        return .err(TomlError { line, message: "table already defined" })
+    }
+    if array { tables[parent].entries[key] = .many(id) } else { tables[parent].entries[key] = .child(id) }
+    tables.push(Table { kind, depth })
+    .ok(id)
+}
+
+fn finish(tables: Vec(Table), id: i64) !alloc -> json.Value {
+    let out: HashMap(str, json.Value) = HashMap.new()
+    for key, entry in tables[id].entries {
+        match entry {
+            .value(v) => out[key] = v
+            .child(i) => out[key] = finish(tables, i)
+            .many(last) => {
+                let items: Vec(json.Value) = []
+                let i = last
+                while i >= 0 {
+                    items.push(finish(tables, i))
+                    i = tables[i].previous
+                }
+                items.reverse()
+                out[key] = .list(items)
+            }
+        }
+    }
+    .object(out)
+}
+
+fn Parser.assign(mut self: Parser, mut tables: Vec(Table), current: i64) !alloc -> Result(unit, TomlError) {
+    let keys = self.key()?
+    if !self.take(61) { return .err(self.bad("expected =")) }
+    let parent = current
+    for i in 0..(keys.len() - 1) {
+        parent = descend(mut tables, parent, keys[i], .dotted, false, self.line)?
+    }
+    let key = keys[keys.len() - 1]
+    if tables[parent].entries.contains(key) { return .err(self.bad("duplicate key")) }
+    let v = self.value(tables[parent].depth + 1)?
+    tables[parent].entries[key] = .value(v)
+    .ok
+}
+
+fn Parser.value(mut self: Parser, depth: i64) !alloc -> Result(json.Value, TomlError) {
+    if depth > 200 { return .err(self.bad("value too deep")) }
+    self.space()
+    if self.peek() == 34 || self.peek() == 39 { return .ok(json.Value.str(self.quoted(true)?)) }
+    if self.take(91) {
+        let items: Vec(json.Value) = []
+        let comma = false
+        while true {
+            self.comment()?
+            if self.take(10) { continue }
+            if self.take(93) { break }
+            if comma {
+                if !self.take(44) { return .err(self.bad("expected , or ]")) }
+                comma = false
+            } else {
+                items.push(self.value(depth + 1)?)
+                comma = true
+            }
+        }
+        return .ok(json.Value.list(items))
+    }
+    if self.take(123) {
+        let tables = [Table { kind: .explicit, depth }]
+        self.space()
+        if !self.take(125) {
+            while true {
+                self.assign(mut tables, 0)?
+                self.space()
+                if self.take(125) { break }
+                if !self.take(44) { return .err(self.bad("expected , or }")) }
+            }
+        }
+        return .ok(finish(tables, 0))
+    }
+    let start = self.pos
+    while self.peek() >= 0 {
+        let b = self.peek()
+        if b == 32 && self.pos - start == 10 && date(self.s[start..self.pos]) && clock_time(self.s, self.pos + 1) {
+            self.pos += 1
+            continue
+        }
+        if b == 32 || b == 9 || b == 10 || b == 35 || b == 44 || b == 93 || b == 125 { break }
+        self.pos += 1
+    }
+    scalar(self.s[start..self.pos]).ok_or(self.bad("invalid value"))
+}
+
+fn Parser.document(mut self: Parser) !alloc -> Result(json.Value, TomlError) {
+    let tables = [Table { kind: .explicit }]
+    let current = 0
+    while self.peek() >= 0 {
+        self.comment()?
+        if self.take(10) || self.peek() < 0 { continue }
+        if self.take(91) {
+            let array = self.take(91)
+            let keys = self.key()?
+            if !self.take(93) || (array && !self.take(93)) { return .err(self.bad("unclosed table header")) }
+            current = 0
+            for i, key in keys {
+                let last = i + 1 == keys.len()
+                let kind = if last { Kind.explicit } else { Kind.implicit }
+                current = descend(mut tables, current, key, kind, last && array, self.line)?
+            }
+        } else { self.assign(mut tables, current)? }
+        self.comment()?
+        if self.peek() >= 0 && !self.take(10) { return .err(self.bad("expected line end")) }
+    }
+    .ok(finish(tables, 0))
+}
+
+/// Reads TOML as a JSON tree. Dates and times retain their spelling.
+pub fn parse(text: str) !alloc -> Result(json.Value, TomlError) {
+    let p = Parser { s: text.replace("\r\n", "\n") }
+    p.document()
+}
+
+test "tables, dotted keys and arrays of tables" {
+    let s = "[[fruit]]\nname='apple'\n[fruit.color]\nred=true\n[[fruit]]\nname='pear'\nmeta.x = [0x1f, 0b10, # note\n 1_000,]"
+    assert_eq(parse(s)?.to_text(), "{\"fruit\":[{\"name\":\"apple\",\"color\":{\"red\":true}},{\"name\":\"pear\",\"meta\":{\"x\":[31,2,1000]}}]}")
+}
+
+test "strings, numbers and dates" {
+    let s = "x = { 'd.e' = 2024-02-29 12:15:30.123Z, f = +1.2e-3 }\r\ny = \"\"\"\nhi\\  \n  \\U0001F600\"\"\""
+    assert_eq(parse(s)?.to_text(), "{\"x\":{\"d.e\":\"2024-02-29 12:15:30.123Z\",\"f\":0.0012},\"y\":\"hi😀\"}")
+}
+
+test "errors" {
+    assert_eq(parse("a=1\na=2").error().unwrap().line, 2)
+    for s in ["a=[1,,2]", "a=01", "a=1_e3", "a='", "a=0x8000000000000000", "a=2023-02-29", "a=24:00:00", "a=\"\\ud800\"", "a={x=1,}", "a={}\na.b=1", "[x]\n[x]", "a.b=1\n[a]", "a=" + "[".repeat(300)] {
+        assert(parse(s).is_err())
+    }
+}
+
+test "implicit parents and closed tables" {
+    let doc = parse("[a.b]\nx=1\n[a]\ny=2\n[a.c]\nz=3")?
+    assert_eq(doc.to_text(), "{\"a\":{\"b\":{\"x\":1},\"y\":2,\"c\":{\"z\":3}}}")
+    for s in ["a=1\na.x=2", "[[a]]\n[a]", "a=[]\n[[a]]", "a=1__2", "a=12:00:00.12345678901Z", "a=2024-04-31", "a=-9223372036854775809"] {
+        assert(parse(s).is_err())
+    }
+    let n = parse("x=-9_223_372_036_854_775_808")?
+    assert_eq(n.get("x").unwrap().as_i64(), .some(-9223372036854775807 - 1))
+}

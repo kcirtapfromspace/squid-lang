@@ -1,1 +1,64 @@
-/// Not written yet.
+import "std/bytes"
+
+/// A 32-byte SHA-256 digest.
+pub extern fn sha256(data: Vec(u8)) !alloc -> Vec(u8) from "squid"
+
+/// For legacy formats only. SHA-1 is unsafe for collision resistance.
+pub extern fn sha1(data: Vec(u8)) !alloc -> Vec(u8) from "squid"
+
+/// Compares all bytes when lengths agree. Lengths are public.
+pub extern fn constant_time_eq(a: Vec(u8), b: Vec(u8)) -> bool from "squid"
+
+/// Text or bytes to hash.
+pub trait Input { fn hash_bytes(self) !alloc -> Vec(u8) }
+impl Input for str { fn hash_bytes(self) !alloc -> Vec(u8) { self.bytes() } }
+impl Input for Vec(u8) { fn hash_bytes(self) !alloc -> Vec(u8) { self } }
+
+/// Lower-case SHA-256 of bytes or UTF-8 text.
+pub fn sha256_hex<T: Input>(data: T) !alloc -> str { bytes.hex(sha256(data.hash_bytes())) }
+
+/// A 32-byte message authentication code.
+pub fn hmac_sha256(key: Vec(u8), data: Vec(u8)) !alloc -> Vec(u8) {
+    let k = if key.len() > 64 { sha256(key) } else { key }
+    let inner: Vec(u8) = []
+    let outer: Vec(u8) = []
+    for i in 0..64 {
+        let b = k.get(i) ?? 0
+        inner.push(b ^ 54)
+        outer.push(b ^ 92)
+    }
+    inner.extend(data)
+    outer.extend(sha256(inner))
+    sha256(outer)
+}
+
+/// The CRC-32 used by ZIP and gzip.
+pub fn crc32(data: Vec(u8)) -> u32 {
+    let c: u32 = 0xffffffff
+    for b in data {
+        c = c ^ b.to_u32()
+        for _ in 0..8 {
+            c = if (c & 1) == 1 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }
+        }
+    }
+    c ^ 0xffffffff
+}
+
+test "published digests" {
+    assert_eq(sha256_hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert_eq(sha256_hex("abc".bytes()), sha256_hex("abc"))
+    assert_eq(bytes.hex(sha1("abc".bytes())), "a9993e364706816aba3e25717850c26c9cd0d89d")
+    let mac = hmac_sha256("key".bytes(), "The quick brown fox jumps over the lazy dog".bytes())
+    assert(constant_time_eq(mac, bytes.from_hex("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")?))
+    assert(!constant_time_eq(mac, sha256([])))
+    assert_eq(crc32("123456789".bytes()), 0xcbf43926)
+}
+
+test "padding across blocks and long HMAC key" {
+    let s = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    assert_eq(sha256_hex(s), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+    assert_eq(bytes.hex(sha1(s.bytes())), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+    let mac = hmac_sha256(Vec.filled(131, 170), "Test Using Larger Than Block-Size Key - Hash Key First".bytes())
+    assert_eq(bytes.hex(mac), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+    assert(!constant_time_eq(mac, []))
+}
