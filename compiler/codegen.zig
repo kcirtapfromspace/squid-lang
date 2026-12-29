@@ -592,7 +592,7 @@ const Gen = struct {
         f.pushFrame();
         for (b.requires) |r| f.contract(r, "a `requires` contract is broken");
         const v = f.expr(b.body);
-        if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v));
+        if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v, 0));
         f.popFrame(false);
         g.put(&g.bodies, "{s} {{\n{s}}}\n\n", .{ header, f.w.items });
     }
@@ -1033,20 +1033,27 @@ const Fun = struct {
         return t;
     }
 
-    /// The same, for a value that ends the block or function: a variable about to go away is moved.
-    fn takeLeaving(f: *Fun, n: *const Node, v: Val) []const u8 {
-        if (v.owned or !f.g.managed(v.ty) or !f.movable(n)) return f.take(v);
+    /// The same, for a value that leaves the frames from `depth` on: a variable that goes away with
+    /// them is moved.
+    fn takeLeaving(f: *Fun, n: *const Node, v: Val, depth: usize) []const u8 {
+        if (v.owned or !f.g.managed(v.ty) or !f.movable(n, depth)) return f.take(v);
         const t = f.temp();
         f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
         f.line("memset(&{s}, 0, sizeof {s});", .{ v.code, v.code });
         return t;
     }
 
-    fn movable(f: *Fun, n: *const Node) bool {
-        if (n.kind == .block) if (n.kind.block.value) |v| return f.movable(v);
+    fn movable(f: *Fun, n: *const Node, depth: usize) bool {
         if (n.kind != .local or f.body.locals[n.kind.local].kind != .let_) return false;
-        for (f.frames.items) |fr| for (fr.items) |c| if (c == .defer_) return false;
-        return true;
+        const name = f.text[n.kind.local];
+        var found = false;
+        for (f.frames.items[depth..]) |fr| for (fr.items) |c| switch (c) {
+            .defer_ => return false, // It may still read the variable.
+            .drop => |d| if (std.mem.eql(u8, d.name, name)) {
+                found = true;
+            },
+        };
+        return found;
     }
 
     /// The value in a variable of its own, listed in the current frame.
@@ -1623,7 +1630,7 @@ const Fun = struct {
                 f.pushFrame();
                 for (b.stmts) |st| f.statement(st);
                 const v = f.expr(b.value.?);
-                f.line("{s} = {s};", .{ t, f.takeLeaving(b.value.?, v) });
+                f.line("{s} = {s};", .{ t, f.takeLeaving(b.value.?, v, f.frames.items.len - 1) });
                 f.popFrame(true);
                 f.line("}}", .{});
                 f.own(t, n.ty);
@@ -1716,7 +1723,7 @@ const Fun = struct {
                 if (r) |x| {
                     const v = f.expr(x);
                     if (x.ty == .never) return plain(.never, "0");
-                    f.ret_(if (f.ret == .unit or f.ret == .never) null else f.takeLeaving(x, v));
+                    f.ret_(if (f.ret == .unit or f.ret == .never) null else f.takeLeaving(x, v, 0));
                 } else if (f.g.s.adtOf(f.ret) != null) {
                     f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{g.cType(f.ret)})); // A test.
                 } else f.ret_(null);

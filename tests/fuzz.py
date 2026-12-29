@@ -1,0 +1,818 @@
+#!/usr/bin/env python3
+"""Random programs against a model that copies every value.
+
+The compiler shares buffers and borrows where it can. Whether it does so rightly shows only when values
+are read and changed in the same breath, so that is all these programs do. Each runs with the
+sanitizers and the leak count, and must print what the model prints.
+
+    tests/fuzz.py [COUNT] [FIRST_SEED]
+"""
+import concurrent.futures as cf, copy, os, pathlib, random, subprocess, sys, tempfile
+
+HERE = pathlib.Path(__file__).resolve().parent
+SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+
+I, S = "i64", "str"
+VI, VS, VVI, R, OS, OV, MV, T, F = "Vec(i64)", "Vec(str)", "Vec(Vec(i64))", "Rec", "Option(str)", "Option(Vec(str))", "HashMap(str, Vec(i64))", "Tree", "fn(str) !alloc -> str"
+DATA = [I, S, VI, VS, VVI, R, OS, OV, MV, T]
+FIELDS = {"n": I, "s": S, "v": VS, "g": VVI, "o": OV}
+
+PRELUDE = """
+struct Rec { n: i64, s: str, v: Vec(str), g: Vec(Vec(i64)), o: Option(Vec(str)) }
+enum Tree { leaf, node(Tree, str, Tree) }
+
+fn same<T>(x: T) -> T { x }
+fn first<T>(a: T, b: T) -> T { let _ = b
+    a }
+fn swap_in<T>(mut x: T, y: T) -> T {
+    let old = x
+    x = y
+    old
+}
+fn push_len<T>(mut xs: Vec(T), x: T) !alloc -> i64 {
+    xs.push(x)
+    xs.len()
+}
+fn both<T, U>(mut a: T, b: U, mut c: U, d: T) -> U {
+    let old = c
+    c = b
+    a = d
+    old
+}
+fn Rec.absorb(mut self: Rec, other: Rec) !alloc -> i64 {
+    self.v.extend(other.v)
+    self.s += other.s
+    self.g = other.g
+    self.v.len()
+}
+fn Tree.text(self: Tree) !alloc -> str {
+    match self {
+        .leaf => "."
+        .node(l, s, r) => "(" + l.text() + s + r.text() + ")"
+    }
+}
+fn Tree.grow(mut self: Tree, s: str) !alloc {
+    self = match self {
+        .leaf => .node(.leaf, s, .leaf)
+        .node(l, t, r) if t.len() % 2 == 0 => .node(r, s, .node(l, t, .leaf))
+        .node(l, t, r) => .node(l, t + s, r)
+    }
+}
+"""
+
+
+class Trap(Exception):
+    pass
+
+
+class Early(Exception):
+    pass
+
+
+def show(v, t, inner=True):
+    if t == I:
+        return str(v)
+    if t == S:
+        return '"' + v + '"' if inner else v
+    if t.startswith("Vec("):
+        return "[" + ", ".join(show(x, t[4:-1]) for x in v) + "]"
+    if t.startswith("Option("):
+        return ".none" if v is None else ".some(" + show(v[0], t[7:-1]) + ")"
+    if t == R:
+        return "Rec { " + ", ".join(f"{k}: {show(v[k], ft)}" for k, ft in FIELDS.items()) + " }"
+    if t == MV:
+        return "{" + ", ".join(show(k, S) + ": " + show(x, VI) for k, x in v.items()) + "}"
+    if t == T:
+        return ".leaf" if v is None else f".node({show(v[0], T)}, {show(v[1], S)}, {show(v[2], T)})"
+    raise ValueError(t)
+
+
+def tree_text(t):
+    return "." if t is None else "(" + tree_text(t[0]) + t[1] + tree_text(t[2]) + ")"
+
+
+def grow(t, s):
+    if t is None:
+        return (None, s, None)
+    l, x, r = t
+    return (r, s, (l, x, None)) if len(x) % 2 == 0 else (l, x + s, r)
+
+
+class Gen:
+    """Makes text and, next to it, functions on an environment (a list of scopes' one dict)."""
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+        self.n = 0
+        self.vars = []  # (name, type, writable)
+        self.locked = []  # roots that a `mut` argument of the call being built has taken
+
+    def fresh(self, p="v"):
+        self.n += 1
+        return f"{p}{self.n}"
+
+    def pick(self, t, writable=False):
+        c = [v for v in self.vars if v[1] == t and (v[2] or not writable) and not (writable and v[0] in self.locked)]
+        return self.r.choice(c) if c else None
+
+    def lit(self, t):
+        r = self.r
+        if t == I:
+            v = r.randrange(5)
+            return str(v), lambda e: v
+        if t == S:
+            v = r.choice(["", "a", "bc", "def"])
+            return f'"{v}"', lambda e: v
+        if t.startswith("Vec("):
+            if r.random() < 0.15:
+                return "[]", lambda e: []
+            xs = [self.lit(t[4:-1]) for _ in range(3)]
+            return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+        if t.startswith("Option("):
+            return ".none", lambda e: None
+        if t == R:
+            return 'Rec { n: 1, s: "r", v: ["x"], g: [[1]], o: .none }', lambda e: {"n": 1, "s": "r", "v": ["x"], "g": [[1]], "o": None}
+        if t == MV:
+            return "HashMap.new()", lambda e: {}
+        if t == T:
+            return ".leaf", lambda e: None
+
+    def expr(self, t, d):
+        """Text and evaluator. The evaluator returns a value nobody else holds."""
+        r = self.r
+        if d <= 0 or r.random() < 0.12:
+            v = self.pick(t)
+            if v and r.random() < 0.8:
+                n = v[0]
+                return n, lambda e: copy.deepcopy(e[n])
+            return self.lit(t)
+        ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both"]
+        ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], MV: ["put"]}.get(t, [])
+        if t.startswith("Vec("):
+            ways += ["vec", "vec", "vslice", "map"]
+        if t.startswith("Option("):
+            ways += ["some", "pop", "get"]
+        for _ in range(8):
+            x = getattr(self, "x_" + r.choice(ways))(t, d - 1)
+            if x:
+                return x
+        return self.lit(t)
+
+    def small(self, d):
+        """An index that is mostly in range."""
+        i, fi = self.expr(I, d) if self.r.random() < 0.1 else self.r.choice([("0", lambda e: 0)] * 3 + [("1", lambda e: 1)]) if self.r.random() < 0.7 else self.halved(d)
+        return i, fi
+
+    def halved(self, d):
+        a, fa = self.typed(I, d)
+        return f"{a} % 2", lambda e: fa(e) % 2
+
+    def x_var(self, t, d):
+        v = self.pick(t)
+        if v:
+            return v[0], lambda e, n=v[0]: copy.deepcopy(e[n])
+
+    def x_field(self, t, d):
+        f = [k for k, ft in FIELDS.items() if ft == t]
+        if f:
+            k = self.r.choice(f)
+            a, fa = self.expr(R, d if self.r.random() < 0.3 else 0)
+            if a.startswith("Rec {"):
+                a = f"({a})"
+            return f"{a}.{k}", lambda e: fa(e)[k]
+
+    def x_index(self, t, d):
+        w = f"Vec({t})"
+        if w in DATA:
+            a, fa = self.typed(w, d if self.r.random() < 0.3 else 0)
+            if a[0] in "[{":
+                a = f"({a})"
+            i, fi = self.small(d)
+
+            def f(e):
+                x, k = fa(e), fi(e)
+                if not 0 <= k < len(x):
+                    raise Trap
+                return x[k]
+
+            return f"{a}[{i}]", f
+        if t == VI and self.pick(MV):
+            m = self.pick(MV)[0]
+            k, fk = self.expr(S, d)
+            return f"({m}.get({k}) ?? [7])", lambda e: (lambda mm, kk: mm.get(kk, [7]))(copy.deepcopy(e[m]), fk(e))
+
+    def x_same(self, t, d):
+        a, fa = self.typed(t, d)
+        return f"same({a})", fa
+
+    def typed(self, t, d):
+        """An expression whose type is plain without help."""
+        a, fa = self.expr(t, d)
+        if a.startswith((".", "[", "HashMap.new", "{", "if", "match")):
+            v = self.fresh()
+            return "{ let " + f"{v}: {t} = {a}\n{v} " + "}", fa
+        return a, fa
+
+    def x_first(self, t, d):
+        (a, fa), (b, fb) = self.typed(t, d), self.expr(t, d)
+        return f"first({a}, {b})", lambda e: (fa(e), fb(e))[0]
+
+    def scoped(self, make):
+        n = len(self.vars)
+        x = make()
+        del self.vars[n:]
+        return x
+
+    def x_block(self, t, d):
+        def make():
+            u, v = self.r.choice(DATA), self.fresh()
+            a, fa = self.expr(u, d)
+            self.vars.append((v, u, True))
+            s, fs = self.stmts(self.r.randrange(3), d)
+            b, fb = self.expr(t, d)
+
+            def f(e):
+                e[v] = fa(e)
+                fs(e)
+                return fb(e)
+
+            return "{\n" + f"let {v}: {u} = {a}\nlet _ = {v}\n{s}{b}\n" + "}", f
+
+        return self.scoped(make)
+
+    def x_if(self, t, d):
+        (c, fc), (a, fa), (b, fb) = self.cond(d), self.expr(t, d), self.expr(t, d)
+        return f"if {c} {{ {a} }} else {{ {b} }}", lambda e: fa(e) if fc(e) else fb(e)
+
+    def cond(self, d):
+        t = self.r.choice([I, S, VI, OS, T, R])
+        a, fa = self.typed(t, d)
+        b, fb = self.typed(t, d)
+        k = self.r.randrange(3)
+        if k == 0:
+            return f"(({a}) == ({b}))", lambda e: (lambda x, y: x == y)(fa(e), fb(e))
+        c, fc = self.typed(I, d)
+        if k == 1:
+            return f"((({a}) != ({b})) && {c} > 1)", lambda e: (lambda x, y: x != y)(fa(e), fb(e)) and fc(e) > 1
+        return f"({c} < 2 || (({a}) == ({b})))", lambda e: fc(e) < 2 or (lambda x, y: x == y)(fa(e), fb(e))
+
+    def place(self, t, d):
+        """A writable place: text, the root, a function that works out its indexes, and one that finds it."""
+        r = self.r
+        v = self.pick(t, True)
+        ways = [k for k, ft in FIELDS.items() if ft == t]
+        if ways and r.random() < 0.4:
+            q = self.place(R, d)
+            if q:
+                k = r.choice(ways)
+                return q[0] + "." + k, q[1], q[2], lambda e, ix: (lambda box, key: (box[key], k))(*q[3](e, ix))
+        w = f"Vec({t})"
+        if w in DATA and r.random() < 0.5:
+            q = self.place(w, d)
+            if q:
+                i, fi = self.small(d)
+
+                def prep(e):
+                    ix = q[2](e)
+                    ix.append(fi(e))
+                    return ix
+
+                def at(e, ix):
+                    k = ix.pop()
+                    box, key = q[3](e, ix)
+                    if not 0 <= k < len(box[key]):
+                        raise Trap
+                    return box[key], k
+
+                return f"{q[0]}[{i}]", q[1], prep, at
+        if v:
+            return v[0], v[0], lambda e: [], lambda e, ix, n=v[0]: (e, n)
+
+    def x_swap(self, t, d):
+        q = self.place(t, d)
+        if q:
+            self.locked.append(q[1])
+            b, fb = self.expr(t, d)
+            self.locked.pop()
+
+            def f(e):
+                ix = q[2](e)
+                y = fb(e)
+                box, k = q[3](e, ix)
+                old = box[k]
+                box[k] = y
+                return old
+
+            return f"swap_in(mut {q[0]}, {b})", f
+
+    def x_both(self, t, d):
+        u = self.r.choice(DATA)
+        p = self.place(u, d)
+        if not p:
+            return
+        self.locked.append(p[1])
+        b, fb = self.typed(t, d)
+        q = self.place(t, d)
+        if q:
+            self.locked.append(q[1])
+            c, fc = self.typed(u, d)
+            self.locked.pop()
+        self.locked.pop()
+        if not q:
+            return
+
+        def f(e):
+            i1 = p[2](e)
+            y = fb(e)
+            i2 = q[2](e)
+            z = fc(e)
+            # Both addresses are found before the call changes anything.
+            b1, k1 = p[3](e, i1)
+            b2, k2 = q[3](e, i2)
+            old = b2[k2]
+            b2[k2] = y
+            b1[k1] = z
+            return old
+
+        return f"both(mut {p[0]}, {b}, mut {q[0]}, {c})", f
+
+    def x_match(self, t, d):
+        if self.r.random() < 0.3:
+            return self.x_tree(t, d)
+        u = self.r.choice([OS, OV])
+        a, fa = self.typed(u, d)
+
+        def make():
+            v = self.fresh("m")
+            self.vars.append((v, u[7:-1], False))
+            g, fg = self.expr(I, d)
+            s, fs = self.stmts(self.r.randrange(2), d)
+            b, fb = self.expr(t, d)
+            return v, g, fg, s, fs, b, fb
+
+        v, g, fg, s, fs, b, fb = self.scoped(make)
+        c, fc = self.expr(t, d)
+
+        def f(e):
+            x = fa(e)
+            if x is not None:
+                e[v] = x[0]
+                if fg(e) > 1:
+                    fs(e)
+                    return fb(e)
+            return fc(e)
+
+        return f"match {a} {{\n.some({v}) if {g} > 1 => {{\nlet _ = {v}\n{s}{b} }}\n_ => {c}\n}}", f
+
+    def x_tree(self, t, d):
+        a, fa = self.typed(T, d)
+
+        def make():
+            vs = [self.fresh("m") for _ in range(3)]
+            for v, u in zip(vs, (T, S, T)):
+                self.vars.append((v, u, False))
+            s, fs = self.stmts(self.r.randrange(2), d)
+            return vs, s, fs, *self.expr(t, d)
+
+        (l, x, r), s, fs, b, fb = self.scoped(make)
+        c, fc = self.expr(t, d)
+
+        def f(e):
+            v = fa(e)
+            if v is None:
+                return fc(e)
+            e[l], e[x], e[r] = v
+            fs(e)
+            return fb(e)
+
+        return f"match {a} {{\n.node({l}, {x}, {r}) => {{\nlet _ = {l}\nlet _ = {x}\nlet _ = {r}\n{s}{b} }}\n.leaf => {c}\n}}", f
+
+    def x_coalesce(self, t, d):
+        u = f"Option({t})"
+        if u in DATA:
+            a, fa = self.typed(u, d)
+            b, fb = self.expr(t, d)
+
+            def f(e):
+                x = fa(e)
+                return fb(e) if x is None else x[0]
+
+            return f"({a} ?? {b})", f
+
+    def x_sum(self, t, d):
+        (a, fa), (b, fb) = self.typed(I, d), self.typed(I, d)
+        return f"(({a} + {b}) % 7)", lambda e: (fa(e) + fb(e)) % 7
+
+    def x_len(self, t, d):
+        a, fa = self.typed(self.r.choice([VI, VS, VVI, S]), d)
+        return f"({a}).len()", lambda e: len(fa(e))
+
+    def x_push(self, t, d):
+        u = self.r.choice([VI, VS, VVI])
+        q = self.place(u, d)
+        if q:
+            self.locked.append(q[1])
+            b, fb = self.expr(u[4:-1], d)
+            self.locked.pop()
+
+            def f(e):
+                ix = q[2](e)
+                y = fb(e)
+                box, k = q[3](e, ix)
+                box[k].append(y)
+                return len(box[k])
+
+            return f"push_len(mut {q[0]}, {b})", f
+
+    def x_absorb(self, t, d):
+        q = self.place(R, d)
+        if q:
+            self.locked.append(q[1])
+            b, fb = self.expr(R, d)
+            self.locked.pop()
+
+            def f(e):
+                ix = q[2](e)
+                o = fb(e)
+                box, k = q[3](e, ix)
+                x = box[k]
+                x["v"] = x["v"] + o["v"]
+                x["s"] += o["s"]
+                x["g"] = o["g"]
+                return len(x["v"])
+
+            return f"{q[0]}.absorb({b})", f
+
+    def x_join(self, t, d):
+        (a, fa), (b, fb) = self.typed(S, d), self.typed(S, d)
+        return f"(({a} + {b})[0..min(12, ({a}).len() + ({b}).len())])" if False else f"cut({a} + {b})", lambda e: (fa(e) + fb(e))[:12]
+
+    def x_interp(self, t, d):
+        u = self.r.choice([I, S, VS, OS])
+        v, w = self.pick(u), self.pick(S)
+        if v and w:
+            return f'cut("${{{v[0]}}}-${{{w[0]}}}".replace("\\"", ""))', lambda e: (show(e[v[0]], u, False) + "-" + e[w[0]]).replace('"', "")[:12]
+
+    def x_slice(self, t, d):
+        v = self.pick(S)
+        if v:
+            return f"{v[0]}[{v[0]}.len() / 2..{v[0]}.len()]", lambda e: e[v[0]][len(e[v[0]]) // 2 :]
+
+    def x_text(self, t, d):
+        v = self.pick(T)
+        if v:
+            return f"cut({v[0]}.text())", lambda e: tree_text(e[v[0]])[:12]
+
+    def x_call(self, t, d):
+        v = self.pick(F)
+        if v:
+            a, fa = self.expr(S, d)
+            return f"{v[0]}({a})", lambda e: (lambda g, x: g(x))(e[v[0]], fa(e))
+
+    def x_vec(self, t, d):
+        xs = [self.expr(t[4:-1], d) for _ in range(self.r.randrange(1, 4))]
+        return "[" + ", ".join(x[0] for x in xs) + "]", lambda e: [x[1](e) for x in xs]
+
+    def x_vslice(self, t, d):
+        v = self.pick(t)
+        if v:
+            return f"{v[0]}[{v[0]}.len() / 2..{v[0]}.len()]", lambda e: copy.deepcopy(e[v[0]][len(e[v[0]]) // 2 :])
+
+    def x_map(self, t, d):
+        a, fa = self.typed(VS, d)
+
+        def make():
+            v = self.fresh("c")
+            keep = self.vars
+            # A closure may read what is outside, but not change it.
+            self.vars = [(n, u, False) for n, u, _ in keep] + [(v, S, False)]
+            x = self.typed(t[4:-1], d)
+            self.vars = keep
+            return v, *x
+
+        v, b, fb = make()
+
+        def f(e):
+            out = []
+            for x in fa(e):
+                inner = copy.deepcopy({k: w for k, w in e.items() if not callable(w)})
+                inner.update({k: w for k, w in e.items() if callable(w)})
+                inner["out"] = e["out"]
+                inner[v] = x
+                out.append(fb(inner))
+            return out
+
+        return f"({a}).map(|{v}| {{\nlet _ = {v}\n{b} }})", f
+
+    def x_some(self, t, d):
+        a, fa = self.expr(t[7:-1], d)
+        return f".some({a})", lambda e: (fa(e),)
+
+    def x_pop(self, t, d):
+        u = f"Vec({t[7:-1]})"
+        q = self.place(u, d) if u in DATA else None
+        if q:
+
+            def f(e):
+                box, k = q[3](e, q[2](e))
+                return (box[k].pop(),) if box[k] else None
+
+            return f"{q[0]}.pop()", f
+
+    def x_get(self, t, d):
+        u = f"Vec({t[7:-1]})"
+        v = self.pick(u) if u in DATA else None
+        if v:
+            i, fi = self.expr(I, d)
+
+            def f(e):
+                x = copy.deepcopy(e[v[0]])
+                k = fi(e)
+                return (x[k],) if k < len(x) else None
+
+            return f"{v[0]}.get({i})", f
+
+    def x_rec(self, t, d):
+        order = list(FIELDS)
+        self.r.shuffle(order)
+        xs = [(k, *self.expr(FIELDS[k], d)) for k in order]
+
+        def f(e):
+            got = {k: g(e) for k, _, g in xs}
+            return {k: got[k] for k in FIELDS}
+
+        return "Rec { " + ", ".join(f"{k}: {a}" for k, a, _ in xs) + " }", f
+
+    def x_node(self, t, d):
+        (a, fa), (b, fb), (c, fc) = self.expr(T, d), self.expr(S, d), self.expr(T, 0)
+        return f".node({a}, {b}, {c})", lambda e: (fa(e), fb(e), fc(e))
+
+    def x_put(self, t, d):
+        return None
+
+    # ---- statements
+
+    def stmts(self, n, d):
+        out = [self.stmt(d) for _ in range(n)]
+
+        def f(e):
+            for _, g in out:
+                g(e)
+
+        return "".join(t + "\n" for t, _ in out), f
+
+    def stmt(self, d):
+        for _ in range(8):
+            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "map", "iflet", "if", "grow", "print", "drop", "closure", "insert", "defer"]))(d - 1)
+            if s:
+                return s
+        return "", lambda e: None
+
+    def s_let(self, d):
+        t, v = self.r.choice(DATA), self.fresh()
+        a, fa = self.expr(t, d)
+        self.vars.append((v, t, True))
+        return f"let {v}: {t} = {a}\nlet _ = {v}", lambda e: e.__setitem__(v, fa(e))
+
+    def s_assign(self, d):
+        t = self.r.choice(DATA)
+        q = self.place(t, d)
+        if q:
+            a, fa = self.expr(t, d)
+
+            def f(e):
+                ix = q[2](e)
+                y = fa(e)
+                box, k = q[3](e, ix)
+                box[k] = y
+
+            return f"{q[0]} = {a}", f
+
+    def s_add(self, d):
+        q = self.place(S, d)
+        if q:
+            a, fa = self.expr(S, d)
+
+            def f(e):
+                ix = q[2](e)
+                y = fa(e)
+                box, k = q[3](e, ix)
+                box[k] += y
+
+            return f"{q[0]} += {a}", f
+
+    def s_push(self, d):
+        x = self.x_push(I, d)
+        return x and (f"let _ = {x[0]}", x[1])
+
+    def s_drop(self, d):
+        a, fa = self.typed(self.r.choice(DATA), d)
+        return f"let _ = {a}", fa
+
+    def s_print(self, d):
+        t = self.r.choice(DATA)
+        a, fa = self.typed(t, d)
+        return f"print({a})", lambda e: e["out"].append(show(fa(e), t, False))
+
+    def s_loop(self, d):
+        t = self.r.choice([VI, VS, VVI])
+        v = self.pick(t)
+        if not v:
+            return
+
+        def make():
+            i, x = self.fresh("i"), self.fresh("x")
+            self.vars += [(i, I, False), (x, t[4:-1], False)]
+            stop, fstop = self.cond(0)
+            s, fs = self.stmts(self.r.randrange(1, 3), d)
+            return i, x, s, fs, stop, fstop
+
+        i, x, s, fs, stop, fstop = self.scoped(make)
+
+        def f(e):
+            for k, y in enumerate(copy.deepcopy(e[v[0]])[:6]):
+                e[i], e[x] = k, y
+                if fstop(e):
+                    continue
+                fs(e)
+
+        return f"for {i}, {x} in {v[0]} {{\nlet _ = {x}\nif {i} == 6 {{ break }}\nif {stop} {{ continue }}\n{s}}}", f
+
+    def s_count(self, d):
+        s, fs = self.scoped(lambda: self.stmts(self.r.randrange(1, 3), d))
+        n = self.r.randrange(1, 4)
+
+        def f(e):
+            for _ in range(n):
+                fs(e)
+
+        return f"for _ in 0..{n} {{\n{s}}}", f
+
+    def s_map(self, d):
+        v = self.pick(MV)
+        if not v:
+            return
+
+        def make():
+            k, x = self.fresh("k"), self.fresh("x")
+            self.vars += [(k, S, False), (x, VI, False)]
+            return k, x, *self.stmts(self.r.randrange(1, 3), d)
+
+        k, x, s, fs = self.scoped(make)
+
+        def f(e):
+            for i, (a, b) in enumerate(copy.deepcopy(e[v[0]]).items()):
+                e[k], e[x] = a, b
+                fs(e)
+
+        return f"for {k}, {x} in {v[0]} {{\nlet _ = {k}\nlet _ = {x}\n{s}}}", f
+
+    def s_insert(self, d):
+        v = self.pick(MV, True)
+        if v:
+            a, fa = self.expr(VI, d)
+            k = self.r.choice(["a", "b", "c"])
+
+            def f(e):
+                y = fa(e)  # The value comes first, and may put another map in the variable.
+                e[v[0]][k] = y
+
+            return f'{v[0]}["{k}"] = {a}', f
+
+    def s_iflet(self, d):
+        u = self.r.choice([OS, OV])
+        a, fa = self.typed(u, d)
+
+        def make():
+            v = self.fresh("m")
+            self.vars.append((v, u[7:-1], False))
+            c = self.cond(d)
+            return v, c, self.stmts(self.r.randrange(1, 3), d)
+
+        v, (c, fc), (s, fs) = self.scoped(make)
+        z, fz = self.scoped(lambda: self.stmts(1, d))
+
+        def f(e):
+            x = fa(e)
+            if x is not None:
+                e[v] = x[0]
+                if fc(e):
+                    return fs(e)
+            fz(e)
+
+        return f"if let .some({v}) = {a} && {c} {{\nlet _ = {v}\n{s}}} else {{\n{z}}}", f
+
+    def s_if(self, d):
+        c, fc = self.cond(d)
+        s, fs = self.scoped(lambda: self.stmts(self.r.randrange(1, 3), d))
+        return f"if {c} {{\n{s}}}", lambda e: fs(e) if fc(e) else None
+
+    def s_grow(self, d):
+        q = self.place(T, d)
+        if q:
+            a, fa = self.expr(S, d)
+
+            def f(e):
+                ix = q[2](e)
+                y = fa(e)
+                box, k = q[3](e, ix)
+                box[k] = grow(box[k], y)
+
+            return f"{q[0]}.grow({a})", f
+
+    def s_closure(self, d):
+        w = self.pick(S)
+        if w:
+            v = self.fresh("f")
+            self.vars.append((v, F, False))
+
+            def f(e):
+                held = e[w[0]]
+                e[v] = lambda x: (x + held)[:12]
+
+            return f"let {v} = |x: str| cut(x + {w[0]})\nlet _ = {v}", f
+
+    def s_defer(self, d):
+        v = self.pick(S)
+        if v:
+            s, fs = self.scoped(lambda: self.stmts(1, d))
+
+            def f(e):
+                fs(e)
+                e["out"].append("deferred " + e[v[0]])
+
+            return f"{{\ndefer print(\"deferred \" + {v[0]})\n{s}}}", f
+
+    def program(self, size):
+        for t in DATA:
+            for _ in range(min(size, 2)):
+                v = self.fresh()
+                self.vars.append((v, t, True))
+        first = list(self.vars)
+        head, set_up = [], []
+        self.vars = []
+        for v, t, _ in first:
+            a, fa = self.expr(t, size - 1)
+            head.append(f"let {v}: {t} = {a}")
+            set_up.append((v, fa))
+            self.vars.append((v, t, True))
+        s, fs = self.stmts(4 * size, size)
+        tail = "".join(f"print({v})\n" for v, _, _ in first)
+        text = PRELUDE + "fn cut(s: str) -> str { s[0..min(12, s.len())] }\n\nfn main() !io !alloc {\n" + "\n".join(head) + "\n" + s + tail + "}\n"
+
+        e = {"out": []}
+        self.env = e
+        return text, set_up, fs, first
+
+    def model(self, set_up, fs, first):
+        e = self.env
+        try:
+            for v, fa in set_up:
+                e[v] = fa(e)
+            fs(e)
+        except Trap:
+            return e["out"], True
+        return e["out"] + [show(e[v], t, False) for v, t, _ in first], False
+
+
+def one(seed, folder):
+    g = Gen(seed)
+    text, *rest = g.program(seed % 3 + 1)
+    want, trap = g.model(*rest)
+    if sum(map(len, want)) > 1 << 20:
+        return None
+    path = pathlib.Path(folder) / f"fuzz{seed}.sq"
+    path.write_text(text)
+    env = dict(os.environ, SQUID_CACHE=str(pathlib.Path(folder) / "cache"))
+    p = subprocess.run([SQUIDC, "run", "--sanitize", str(path)], capture_output=True, text=True, env=env, timeout=300)
+    got = p.stdout.splitlines()
+    ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
+    if ok:
+        path.unlink()
+        for f in (pathlib.Path(folder) / "cache/build").glob(f"fuzz{seed}-*"):
+            subprocess.run(["rm", "-rf", str(f)])
+        return trap
+    at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+    return f"seed {seed}: {path}\n  line {at}: got {got[at:at + 1]}, wanted {want[at:at + 1]}{' and a trap' if trap else ''}; exit {p.returncode}\n  {p.stderr[:1500]}"
+
+
+def main():
+    count = int(sys.argv[1]) if len(sys.argv) > 1 else 200
+    start = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    folder = tempfile.mkdtemp(prefix="squid-fuzz-")
+    bad = traps = skipped = 0
+    worst = []
+    with cf.ThreadPoolExecutor(max(2, (os.cpu_count() or 4) - 4)) as ex:
+        for r in ex.map(lambda s: one(s, folder), range(start, start + count)):
+            if isinstance(r, str):
+                bad += 1
+                worst.append(r)
+            traps += r is True
+            skipped += r is None
+    size = lambda r: pathlib.Path(r.split()[2]).stat().st_size
+    print("\n".join(sorted(worst, key=size)[:4]))
+    print(f"{count - bad} of {count} programs agree with the model ({traps} end in the trap that it foresees, {skipped} too long to run)")
+    sys.exit(bad > 0)
+
+
+main()

@@ -702,6 +702,99 @@ static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
     *b = x;
 }
 
+// ---- sorting: a stable merge sort, made once for each kind of key
+
+/// Sorts `a` with `b` as room: runs of 12 by insertion, then merges, passing over those in order.
+#define SQ_SORT(name, E, LESS)                                                                                                \
+    static void sq_sort_##name(E *a, E *b, int64_t n) {                                                                       \
+        for (int64_t s = 0; s < n; s += 12)                                                                                   \
+            for (int64_t i = s + 1; i < n && i < s + 12; i++) {                                                               \
+                E x = a[i];                                                                                                   \
+                int64_t j = i;                                                                                                \
+                for (; j > s && LESS(x, a[j - 1]); j--) a[j] = a[j - 1];                                                      \
+                a[j] = x;                                                                                                     \
+            }                                                                                                                 \
+        E *from = a, *to = b;                                                                                                 \
+        for (int64_t w = 12; w < n; w *= 2) {                                                                                 \
+            for (int64_t s = 0; s < n; s += 2 * w) {                                                                          \
+                int64_t m = s + w < n ? s + w : n, e = s + 2 * w < n ? s + 2 * w : n, i = s, j = m, k = s;                    \
+                if (m == e || !(LESS(from[m], from[m - 1]))) {                                                                \
+                    memcpy(to + s, from + s, (size_t)(e - s) * sizeof(E));                                                    \
+                    continue;                                                                                                 \
+                }                                                                                                             \
+                while (i < m && j < e) {                                                                                      \
+                    bool right = LESS(from[j], from[i]);                                                                      \
+                    to[k++] = right ? from[j] : from[i];                                                                      \
+                    j += right;                                                                                               \
+                    i += !right;                                                                                              \
+                }                                                                                                             \
+                memcpy(to + k, from + i, (size_t)(m - i) * sizeof(E));                                                        \
+                memcpy(to + k + (m - i), from + j, (size_t)(e - j) * sizeof(E));                                              \
+            }                                                                                                                 \
+            E *x = from;                                                                                                      \
+            from = to;                                                                                                        \
+            to = x;                                                                                                           \
+        }                                                                                                                     \
+        if (from != a) memcpy(a, from, (size_t)n * sizeof(E));                                                                \
+    }
+typedef struct { int64_t k, i; } SqKeyI;
+typedef struct { uint64_t k; int64_t i; } SqKeyU;
+typedef struct { double k; int64_t i; } SqKeyF;
+typedef struct { SqStr k; int64_t i; } SqKeyS;
+#define SQ_LESS(a, b) ((a) < (b))
+#define SQ_LESS_K(a, b) ((a).k < (b).k)
+#define SQ_LESS_S(a, b) (sq_str_cmp((a).k, (b).k) < 0)
+SQ_SORT(i64, int64_t, SQ_LESS) SQ_SORT(f64, double, SQ_LESS)
+SQ_SORT(ki, SqKeyI, SQ_LESS_K) SQ_SORT(ku, SqKeyU, SQ_LESS_K) SQ_SORT(kf, SqKeyF, SQ_LESS_K) SQ_SORT(ks, SqKeyS, SQ_LESS_S)
+
+static int64_t sq_int_at(const SqVec *v, int64_t i, const SqType *t) {
+    const char *p = v->data + i * t->size;
+    switch (t->kind) {
+    case SQ_I8: return *(const int8_t *)p;
+    case SQ_I16: return *(const int16_t *)p;
+    case SQ_I32: return *(const int32_t *)p;
+    case SQ_U8: return *(const uint8_t *)p;
+    case SQ_U16: return *(const uint16_t *)p;
+    case SQ_U32: return *(const uint32_t *)p;
+    default: return *(const int64_t *)p;
+    }
+}
+/// The numbers of the keys, smallest key first.
+static SqVec *sqx__order_by(SqVec *keys, const SqType *t) {
+    int64_t n = sq_vec_len(keys);
+    SqVec *r = sq_vec_with(n, &sq_t_i64);
+    if (!r) return 0;
+    r->len = n;
+    int64_t *out = (int64_t *)r->data;
+#define SQ_ORDER(E, name, KEY)                                                                                                \
+    {                                                                                                                         \
+        E *a = sq_alloc((size_t)n * 2 * sizeof(E));                                                                           \
+        for (int64_t i = 0; i < n; i++) a[i] = (E){KEY, i};                                                                   \
+        sq_sort_##name(a, a + n, n);                                                                                          \
+        for (int64_t i = 0; i < n; i++) out[i] = a[i].i;                                                                      \
+        free(a);                                                                                                              \
+    }
+    if (t->kind == SQ_STR) SQ_ORDER(SqKeyS, ks, ((SqStr *)keys->data)[i])
+    else if (t->kind == SQ_F64) SQ_ORDER(SqKeyF, kf, ((double *)keys->data)[i])
+    else if (t->kind == SQ_U64) SQ_ORDER(SqKeyU, ku, ((uint64_t *)keys->data)[i])
+    else SQ_ORDER(SqKeyI, ki, sq_int_at(keys, i, t))
+    return r;
+}
+static void sqx_Vec_sort(SqVec **v, const SqType *t) {
+    int64_t n = sq_vec_len(*v);
+    if (n < 2) return;
+    if (t->kind == SQ_I64 || t->kind == SQ_F64) {
+        sq_vec_own(v, 0, t);
+        void *room = sq_alloc((size_t)n * 8);
+        if (t->kind == SQ_I64) sq_sort_i64((int64_t *)(*v)->data, room, n);
+        else sq_sort_f64((double *)(*v)->data, room, n);
+        return free(room);
+    }
+    SqVec *order = sqx__order_by(*v, t);
+    sqx_Vec__reorder(v, order, t);
+    free(order);
+}
+
 // ---- HashMap
 
 static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {

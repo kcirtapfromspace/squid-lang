@@ -458,14 +458,14 @@ pub extern fn Vec.reverse<T>(mut self: Vec(T)) !alloc from "squid"
 extern fn Vec._reorder<T>(mut self: Vec(T), order: Vec(i64)) !alloc from "squid"
 
 /// Smallest first. Equal elements keep their order.
-pub fn Vec.sort<T: Ord>(mut self: Vec(T)) !alloc { self.sort_by(|a, b| a < b) }
+pub extern fn Vec.sort<T: Ord>(mut self: Vec(T)) !alloc from "squid"
 
 /// Smallest key first: `flights.sort_by_key(|f| f.started)`.
 pub fn Vec.sort_by_key<T, K: Ord>(mut self: Vec(T), key: fn(T) !any -> K) !alloc {
-    let keys = self.map(key)
-    let order = _order(self.len(), |a, b| keys[a] < keys[b])
-    self._reorder(order)
+    self._reorder(_order_by(self.map(key)))
 }
+
+extern fn _order_by<K: Ord>(keys: Vec(K)) !alloc -> Vec(i64) from "squid"
 
 /// `before(a, b)` says whether `a` must come before `b`. Equal elements keep their order.
 pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc {

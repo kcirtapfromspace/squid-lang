@@ -1116,7 +1116,7 @@ const Ctx = struct {
                 return c.fieldOf(c.expr(f.obj, .hole), f.name, e.span);
             },
             .index => |x| {
-                const obj = c.expr(x.obj, .hole);
+                const obj = c.settled(c.expr(x.obj, .hole));
                 if (x.index.kind == .range) {
                     const r = x.index.kind.range;
                     const name: ast.Name = .{ .text = "slice", .span = x.index.span };

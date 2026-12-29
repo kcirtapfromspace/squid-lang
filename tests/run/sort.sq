@@ -1,0 +1,67 @@
+// Every kind of key, against a slow sort that is easy to trust.
+struct Row { k: i64, at: i64 }
+
+fn slow(xs: Vec(i64)) !alloc -> Vec(i64) {
+    let out = xs
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j] < out[j - 1] {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+fn random(n: i64, below: u64, seed: u64) !alloc -> Vec(i64) {
+    let x = seed
+    let out: Vec(i64) = []
+    for _ in 0..n {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((x >> 33) % below).to_i64() - 50)
+    }
+    out
+}
+
+fn main() !io !alloc !panic {
+    for n in [0, 1, 2, 11, 12, 13, 24, 25, 100, 577] {
+        let xs = random(n, 100, 7)
+        let want = slow(xs)
+        let a = xs
+        a.sort()
+        assert_eq(a, want)
+        let b = xs
+        b.sort_by(|x, y| x < y)
+        assert_eq(b, want)
+        let c = xs.map(|x| "${x + 2000}")
+        c.sort()
+        assert_eq(c, want.map(|x| "${x + 2000}"))
+        let d = xs.map(|x| x.to_f64() / 3.0)
+        d.sort()
+        assert_eq(d, want.map(|x| x.to_f64() / 3.0))
+        let e = xs.map(|x| (x + 50).to_u8())
+        e.sort()
+        assert_eq(e, want.map(|x| (x + 50).to_u8()))
+        let f = xs.map(|x| x.to_i16())
+        f.sort()
+        assert_eq(f, want.map(|x| x.to_i16()))
+        // Equal keys keep their order.
+        let rows: Vec(Row) = []
+        for i, x in xs { rows.push(Row { k: x % 5, at: i }) }
+        let by_key = rows
+        by_key.sort_by_key(|r| r.k)
+        let by = rows
+        by.sort_by(|r, s| r.k < s.k)
+        assert_eq(by_key, by)
+        for i in 1..rows.len() {
+            assert(by[i - 1].k < by[i].k || (by[i - 1].k == by[i].k && by[i - 1].at < by[i].at))
+        }
+    }
+    let big: Vec(u64) = [18446744073709551615, 1, 9223372036854775808, 0]
+    big.sort()
+    print(big)
+    let shared = [3, 1, 2]
+    let sorted = shared
+    sorted.sort()
+    print("${shared} ${sorted}")
+}
