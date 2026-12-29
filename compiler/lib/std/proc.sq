@@ -1,1 +1,104 @@
-/// Not written yet.
+/// A program and its arguments. Environment entries override inherited values.
+pub struct Command {
+    program: str
+    args: Vec(str) = []
+    cwd: Option(str) = .none
+    env: HashMap(str, str) = HashMap.new()
+    input: str = ""
+    timeout: Option(f64) = .none
+}
+
+/// Exit status (128 plus signal for a signal), standard output and standard error.
+pub struct Output { code: i64, out: Vec(u8), err: Vec(u8) }
+
+/// Standard output with malformed UTF-8 replaced.
+pub fn Output.text(self: Output) !alloc -> str { str.from_utf8_lossy(self.out) }
+
+/// Nonzero exit codes are normal output. Timeouts and system errors are failures.
+pub struct ProcError { program: str, message: str, timed_out: bool = false }
+
+/// A diagnostic including the program name.
+pub fn ProcError.show(self: ProcError) !alloc -> str { "cannot run ${self.program}: ${self.message}" }
+
+extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid"
+extern fn _reason(code: i32) !alloc -> str from "squid"
+extern fn _timeout(code: i32) -> bool from "squid"
+
+/// Runs without a shell. The timeout in seconds applies to the process group.
+pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
+    let program = self.program
+    let timeout = self.timeout ?? -1.0
+    if self.timeout.is_some() && (!timeout.is_finite() || timeout < 0.0) {
+        return .err(ProcError { program, message: "invalid timeout" })
+    }
+    let vars: Vec(str) = []
+    for k, v in self.env {
+        if k == "" || k.contains("=") { return .err(ProcError { program, message: "invalid environment name" }) }
+        vars.push("${k}=${v}")
+    }
+    let argv = [program]
+    argv.extend(self.args)
+    let code = 0
+    let out: Vec(u8) = []
+    let err: Vec(u8) = []
+    let e = _run(argv, vars, self.cwd.is_some(), self.cwd ?? "", self.input, timeout, mut code, mut out, mut err)
+    if e != 0 { return .err(ProcError { program, message: _reason(e), timed_out: _timeout(e) }) }
+    .ok(Output { code, out, err })
+}
+
+/// Runs a program followed by its arguments.
+pub fn run(argv: Vec(str)) !proc !alloc -> Result(Output, ProcError) {
+    if argv.is_empty() { return .err(ProcError { program: "", message: "missing program" }) }
+    let command = Command { program: argv[0], args: argv[1..argv.len()] }
+    command.run()
+}
+
+/// Flushes output and terminates with the low eight bits of code.
+pub extern fn exit(code: i64) !proc -> never from "squid"
+
+/// The current process ID.
+pub extern fn pid() !proc -> i64 from "squid"
+
+/// Turns SIGINT and SIGTERM into a persistent stop request. False on setup failure.
+pub extern fn catch_stop() !proc -> bool from "squid"
+
+/// Whether either signal has arrived since catch_stop.
+pub extern fn stopping() !proc -> bool from "squid"
+
+/// Same as stopping.
+pub fn stop_requested() !proc -> bool { stopping() }
+
+/// Waits up to seconds for a stop request. All waiters see the same request.
+pub extern fn wait_stop(seconds: f64) !proc -> bool from "squid"
+
+test "full pipes and input" {
+    let text = "x".repeat(200000)
+    let c = Command { program: "sh", args: ["-c", "head -c 200000 /dev/zero >&2; cat; exit 7"], input: text, timeout: .some(5.0) }
+    let r = c.run()?
+    assert_eq(r.text(), text)
+    assert_eq(r.err.len(), 200000)
+    assert_eq(r.code, 7)
+}
+
+test "errors, signals and timeout" {
+    assert(run([]).is_err())
+    assert(run(["/no/such/command"]).is_err())
+    assert(run(["echo", str.from_code(0)]).is_err())
+    assert_eq(run(["sh", "-c", "kill -TERM $$"])?.code, 143)
+    let c = Command { program: "sh", args: ["-c", "sleep 10 & wait"], timeout: .some(0.05) }
+    assert(c.run().error().unwrap().timed_out)
+}
+
+test "child environment and working directory" {
+    let c = Command { program: "sh", args: ["-c", "printf '%s' \"$SQUID_TEST\"; pwd"], cwd: .some("/") }
+    c.env["SQUID_TEST"] = "yes"
+    assert_eq(c.run()?.text(), "yes/\n")
+}
+
+test "stop is sticky" {
+    assert(catch_stop())
+    assert(!wait_stop(0.001))
+    let _ = run(["kill", "-INT", "${pid()}"])?
+    assert(wait_stop(1.0))
+    assert(stopping())
+}

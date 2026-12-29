@@ -1,1 +1,254 @@
-#include "squid.h"
+#include <poll.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#define SQ_PROC_ENV (*_NSGetEnviron())
+#else
+extern char **environ;
+#define SQ_PROC_ENV environ
+#endif
+
+static int64_t sqx_proc_pid(void) { return getpid(); }
+static _Noreturn void sqx_proc_exit(int64_t code) { exit((uint8_t)code); }
+static bool sqx_proc__timeout(int32_t e) { return e == ETIMEDOUT; }
+
+static SqStr sqx_proc__reason(int32_t e) {
+    char buf[256] = "unknown error";
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *s = strerror_r(e, buf, sizeof buf);
+#else
+    strerror_r(e, buf, sizeof buf);
+    const char *s = buf;
+#endif
+    return sq_str_lossy(s, strlen(s));
+}
+
+static double sq_proc_clock(void) {
+    struct timespec t = {0};
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static int sq_proc_ms(double seconds) {
+    return seconds > 1000000 ? 1000000000 : seconds > 0 ? (int)ceil(seconds * 1000) : 0;
+}
+
+// macOS lacks pipe2. Serialize the short interval before FD_CLOEXEC with spawn.
+static pthread_mutex_t sq_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int sq_proc_pipe(int *p) {
+    int r;
+#ifdef __APPLE__
+    do { r = pipe(p); } while (r && errno == EINTR);
+#else
+    do { r = pipe2(p, O_CLOEXEC); } while (r && errno == EINTR);
+#endif
+    if (r) return errno;
+    for (int i = 0; i < 2; i++) {
+        if (p[i] < 3) {
+            int fd = fcntl(p[i], F_DUPFD_CLOEXEC, 3);
+            if (fd < 0) return errno;
+            close(p[i]);
+            p[i] = fd;
+        }
+        if (fcntl(p[i], F_SETFD, FD_CLOEXEC)) return errno;
+    }
+    return 0;
+}
+
+static _Atomic int sq_stop_fd = -1;
+static _Atomic int sq_stop_writer = -1;
+static _Atomic bool sq_stop_flag;
+
+static void sq_proc_stop(int sig) {
+    (void)sig;
+    int saved = errno;
+    sq_stop_flag = true;
+    while (write(sq_stop_writer, "!", 1) < 0 && errno == EINTR) {}
+    errno = saved;
+}
+
+static bool sqx_proc_catch_stop(void) {
+    pthread_mutex_lock(&sq_spawn_lock);
+    if (sq_stop_fd < 0) {
+        int p[2] = {-1, -1};
+        if (sq_proc_pipe(p) || fcntl(p[1], F_SETFL, O_NONBLOCK)) {
+            if (p[0] >= 0) close(p[0]);
+            if (p[1] >= 0) close(p[1]);
+            pthread_mutex_unlock(&sq_spawn_lock);
+            return false;
+        }
+        sq_stop_writer = p[1];
+        sq_stop_fd = p[0];
+    }
+    struct sigaction sa = {.sa_handler = sq_proc_stop, .sa_flags = SA_RESTART}, old;
+    sigemptyset(&sa.sa_mask);
+    bool ok = sigaction(SIGINT, &sa, &old) == 0;
+    if (ok && sigaction(SIGTERM, &sa, NULL)) {
+        sigaction(SIGINT, &old, NULL);
+        ok = false;
+    }
+    pthread_mutex_unlock(&sq_spawn_lock);
+    return ok;
+}
+
+static bool sqx_proc_stopping(void) { return sq_stop_flag; }
+
+static bool sqx_proc_wait_stop(double seconds) {
+    double end = sq_proc_clock() + seconds;
+    while (!sq_stop_flag) {
+        double left = end - sq_proc_clock();
+        if (!(left > 0)) break;
+        // Never drain the pipe. Readability broadcasts to every waiter.
+        struct pollfd p = {sq_stop_fd, POLLIN, 0};
+        if (poll(&p, 1, sq_proc_ms(left)) < 0 && errno != EINTR) break;
+    }
+    return sq_stop_flag;
+}
+
+static int sq_proc_spawn(pid_t *pid, int *pipes, char **args, char **env, char *dir) {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    int e = posix_spawn_file_actions_init(&actions);
+    if (e) return e;
+    e = posix_spawnattr_init(&attr);
+    if (e) { posix_spawn_file_actions_destroy(&actions); return e; }
+    sigset_t def;
+    sigemptyset(&def);
+    sigaddset(&def, SIGPIPE);
+    sigaddset(&def, SIGINT);
+    sigaddset(&def, SIGTERM);
+    if (!e) e = posix_spawnattr_setsigdefault(&attr, &def);
+    if (!e) e = posix_spawnattr_setpgroup(&attr, 0);
+    if (!e) e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
+#if defined(__APPLE__) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+    if (!e && dir) e = posix_spawn_file_actions_addchdir(&actions, dir);
+#else
+    if (!e && dir) e = posix_spawn_file_actions_addchdir_np(&actions, dir);
+#endif
+    for (int i = 0; !e && i < 3; i++) {
+        int *p = pipes + 2*i;
+        e = sq_proc_pipe(p);
+        if (!e && fcntl(p[i == 0], F_SETFL, O_NONBLOCK)) e = errno;
+        if (!e) e = posix_spawn_file_actions_adddup2(&actions, p[i != 0], i);
+    }
+    if (!e) {
+        do { e = posix_spawnp(pid, args[0], &actions, &attr, args, env); } while (e == EINTR);
+    }
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    return e;
+}
+
+static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout,
+                        int64_t *code, SqVec **out, SqVec **err) {
+    double end = sq_proc_clock() + timeout;
+    int status;
+    for (;;) {
+        bool done = p[1].fd < 0 && p[2].fd < 0;
+        // Keep the leader unreaped while descendants can still hold a pipe.
+        if (done) {
+            pid_t r = waitpid(pid, &status, timeout < 0 && p[0].fd < 0 ? 0 : WNOHANG);
+            if (r == pid) {
+                *code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+                return 0;
+            }
+            if (r < 0 && errno != EINTR) return errno;
+        }
+        double left = end - sq_proc_clock();
+        if (timeout >= 0 && left <= 0) return ETIMEDOUT;
+        int ms = timeout < 0 ? -1 : sq_proc_ms(left);
+        if (done && (ms < 0 || ms > 10)) ms = 10;
+        if (poll(p, 3, ms) < 0) {
+            if (errno == EINTR) continue;
+            return errno;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (!p[i].revents) continue;
+            int fd = p[i].fd;
+            if (i == 0) {
+                ssize_t n = write(fd, input.ptr, input.len > 16384 ? 16384 : (size_t)input.len);
+                if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+                if (n < 0 && errno != EPIPE) return errno;
+                if (n > 0) {
+                    input.ptr += n;
+                    input.len -= n;
+                    if (input.len) continue;
+                }
+            } else {
+                char buf[16384];
+                ssize_t n = read(fd, buf, sizeof buf);
+                if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+                if (n < 0) return errno;
+                if (n) {
+                    SqVec **v = i == 1 ? out : err;
+                    sq_vec_own(v, n, &sq_t_u8);
+                    memcpy((*v)->data + (*v)->len, buf, n);
+                    (*v)->len += n;
+                    continue;
+                }
+            }
+            close(fd);
+            p[i].fd = -1;
+        }
+    }
+}
+
+static int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, SqStr input,
+                             double timeout, int64_t *code, SqVec **out, SqVec **err) {
+    char **parent = SQ_PROC_ENV;
+    size_t n = 0, extra = sq_vec_len(vars);
+    while (parent && parent[n]) n++;
+    char **args = calloc(argv->len + 1, sizeof(char *));
+    char **env = calloc(n + extra + 1, sizeof(char *));
+    char *dir = change ? sq_cstr(cwd) : NULL;
+    int e = !args || !env ? ENOMEM : change && !dir ? EINVAL : 0;
+    for (int64_t i = 0; !e && i < argv->len; i++) {
+        args[i] = sq_cstr(((SqStr *)argv->data)[i]);
+        if (!args[i]) e = EINVAL;
+    }
+    for (size_t i = 0; !e && i < extra; i++) {
+        env[i] = sq_cstr(((SqStr *)vars->data)[i]);
+        if (!env[i]) e = EINVAL;
+    }
+    size_t used = extra;
+    for (size_t i = 0; !e && i < n; i++) {
+        size_t j = 0;
+        for (; j < extra; j++) {
+            size_t len = strcspn(env[j], "=") + 1;
+            if (!strncmp(parent[i], env[j], len)) break;
+        }
+        if (j == extra) env[used++] = parent[i];
+    }
+    int pipes[6] = {-1,-1,-1,-1,-1,-1};
+    pid_t pid = 0;
+    if (!e) {
+        pthread_mutex_lock(&sq_spawn_lock);
+        e = sq_proc_spawn(&pid, pipes, args, env, dir);
+        pthread_mutex_unlock(&sq_spawn_lock);
+    }
+    if (args) for (int64_t i = 0; i < argv->len; i++) free(args[i]);
+    if (env) for (size_t i = 0; i < extra; i++) free(env[i]);
+    free(args);
+    free(env);
+    free(dir);
+    if (e) {
+        for (int i = 0; i < 6; i++) if (pipes[i] >= 0) close(pipes[i]);
+        return e;
+    }
+    close(pipes[0]);
+    close(pipes[3]);
+    close(pipes[5]);
+    struct pollfd p[] = {{pipes[1], POLLOUT, 0}, {pipes[2], POLLIN, 0}, {pipes[4], POLLIN, 0}};
+    if (!input.len) { close(p[0].fd); p[0].fd = -1; }
+    e = sq_proc_pump(pid, p, input, timeout, code, out, err);
+    if (e && e != ECHILD) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
+    for (int i = 0; i < 3; i++) if (p[i].fd >= 0) close(p[i].fd);
+    return e;
+}

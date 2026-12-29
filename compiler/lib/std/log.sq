@@ -1,1 +1,24 @@
-/// Not written yet.
+import "std/time"
+
+fn _line(level: str, text: str) !time !io !alloc {
+    let ms = time.now_ms()
+    let unix = if ms % 1000 < 0 { ms / 1000 - 1 } else { ms / 1000 }
+    let stamp = time.Zone.utc().at(unix)
+    eprint("${stamp} ${level} ${text}")
+}
+
+/// Writes a UTC timestamp and an informational message to stderr.
+pub fn info(text: str) !time !io !alloc { _line("INFO", text) }
+
+/// Writes a timestamped warning to stderr.
+pub fn warn(text: str) !time !io !alloc { _line("WARN", text) }
+
+/// Writes a timestamped error to stderr.
+pub fn error(text: str) !time !io !alloc { _line("ERROR", text) }
+
+/// Writes a timestamped diagnostic to stderr when called.
+pub fn debug(text: str) !time !io !alloc { _line("DEBUG", text) }
+
+test "UTC timestamp" {
+    assert_eq(time.Zone.utc().at(0).show(), "1970-01-01T00:00:00Z")
+}

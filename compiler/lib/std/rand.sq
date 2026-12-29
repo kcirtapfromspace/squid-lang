@@ -1,1 +1,100 @@
-/// Not written yet.
+/// System random bytes. Empty on failure or for a nonpositive length.
+pub extern fn bytes(n: i64) !rand !alloc -> Vec(u8) from "squid"
+
+/// A repeatable xoshiro256** stream, unsuitable for secrets.
+pub struct Rng { _a: u64, _b: u64, _c: u64, _d: u64 }
+
+fn _mix(mut seed: u64) -> u64 {
+    seed = seed.wrapping_add(0x9e3779b97f4a7c15)
+    let x = seed
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    x ^ (x >> 31)
+}
+
+/// Seeds the stream using SplitMix64, including for seed zero.
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = seed
+    let a = _mix(mut s)
+    let b = _mix(mut s)
+    let c = _mix(mut s)
+    let d = _mix(mut s)
+    Rng { _a: a, _b: b, _c: c, _d: d }
+}
+
+/// The next 64 bits.
+pub fn Rng.next(mut self: Rng) -> u64 {
+    let x = self._b.wrapping_mul(5)
+    let t = self._b << 17
+    self._c = self._c ^ self._a
+    self._d = self._d ^ self._b
+    self._b = self._b ^ self._c
+    self._a = self._a ^ self._d
+    self._c = self._c ^ t
+    self._d = (self._d << 45) | (self._d >> 19)
+    ((x << 7) | (x >> 57)).wrapping_mul(9)
+}
+
+/// Uniform on [low, high). Returns low for an empty interval.
+pub fn Rng.int(mut self: Rng, low: i64, high: i64) -> i64 {
+    if high <= low { return low }
+    let width = high.wrap_u64().wrapping_add((~low.wrap_u64()).wrapping_add(1))
+    // Discard the short residue classes at the bottom of the range.
+    let skip = (~width).wrapping_add(1) % width
+    let x = self.next()
+    while x < skip { x = self.next() }
+    low.wrapping_add((x % width).wrap_i64())
+}
+
+/// Uniform on [0, 1).
+pub fn Rng.float(mut self: Rng) -> f64 { (self.next() >> 11).to_f64() / 9007199254740992.0 }
+
+extern fn _word(mut seed: u64) !rand -> bool from "squid"
+
+fn _draw(low: i64, high: i64) !rand -> Option(i64) {
+    if high <= low { return .none }
+    let width = high.wrap_u64().wrapping_add((~low.wrap_u64()).wrapping_add(1))
+    let skip = (~width).wrapping_add(1) % width
+    let x: u64 = 0
+    while _word(mut x) {
+        if x >= skip { return .some(low.wrapping_add((x % width).wrap_i64())) }
+    }
+    .none
+}
+
+/// Uniform on [low, high). Returns low for an empty interval or system failure.
+pub fn int(low: i64, high: i64) !rand -> i64 { _draw(low, high) ?? low }
+
+/// Uniform on [0, 1). Zero on system failure.
+pub fn float() !rand -> f64 { int(0, 9007199254740992).to_f64() / 9007199254740992.0 }
+
+/// A random element, or none for an empty list or system failure.
+pub fn pick<T>(xs: Vec(T)) !rand -> Option(T) { xs.get(_draw(0, xs.len())?) }
+
+/// Permutes the list in place. Stops early on system failure.
+pub fn shuffle<T>(mut xs: Vec(T)) !rand !alloc {
+    let i = xs.len()
+    while i > 1 {
+        let .some(j) = _draw(0, i) else { return }
+        xs.swap(i - 1, j)
+        i -= 1
+    }
+}
+
+test "reference stream and wide intervals" {
+    let rng = Rng.new(1)
+    assert_eq(rng.next().to_hex(), "b3f2af6d0fc710c5")
+    for _ in 0..100 {
+        let x = rng.int(-9223372036854775807, 9223372036854775807)
+        assert(x < 9223372036854775807)
+        assert_eq(rng.int(-3, -2), -3)
+        assert(rng.float() < 1.0)
+    }
+    assert_eq(bytes(513).len(), 513)
+    assert(bytes(-1).is_empty())
+    let xs = [1, 2, 3]
+    shuffle(mut xs)
+    xs.sort()
+    assert_eq(xs, [1, 2, 3])
+    assert_eq(pick(["one"]), .some("one"))
+}

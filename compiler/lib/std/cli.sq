@@ -1,1 +1,75 @@
-/// Not written yet.
+/// A flag unless value names the argument it takes. Give names without dashes.
+pub struct Arg { name: str, short: str = "", value: str = "", help: str = "" }
+
+/// Usage line and accepted switches. --help and -h are built in.
+pub struct Parser { usage: str, options: Vec(Arg) = [] }
+
+/// Keys are long names. Flags have the value "true".
+pub struct Args { options: HashMap(str, str) = HashMap.new(), positionals: Vec(str) = [], help: bool = false }
+
+/// Usage followed by the available switches.
+pub fn Parser.help(self: Parser) !alloc -> str {
+    let text = "Usage: ${self.usage}\n\n  -h, --help  Show this help\n"
+    for arg in self.options {
+        let short = if arg.short == "" { "    " } else { "-${arg.short}, " }
+        let value = if arg.value == "" { "" } else { " " + arg.value }
+        text += "  ${short}--${arg.name}${value}  ${arg.help}\n"
+    }
+    text
+}
+
+/// Parses arguments after the program name. Stop at --help, or use -- to end option parsing.
+pub fn Parser.parse(self: Parser, argv: Vec(str)) !alloc -> Result(Args) {
+    let args = Args {}
+    let i = 0
+    while i < argv.len() {
+        let word = argv[i]
+        i += 1
+        if word == "--" {
+            args.positionals.extend(argv[i..argv.len()])
+            break
+        }
+        if word == "--help" || word == "-h" {
+            args.help = true
+            break
+        }
+        if word == "-" || !word.starts_with("-") {
+            args.positionals.push(word)
+            continue
+        }
+        let pair = word.split_once("=")
+        let key = pair.map(|p| p.before) ?? word
+        let found = self.options.find(|a| key == "--" + a.name || (a.short != "" && key == "-" + a.short))
+        let arg = found.ok_or(error("unknown option ${key} (try --help)"))?
+        if args.options.contains(arg.name) { return .err(error("repeated option --${arg.name}")) }
+        let value = "true"
+        if arg.value == "" {
+            if pair.is_some() { return .err(error("${key} takes no value")) }
+        } else if let .some(p) = pair {
+            value = p.after
+        } else {
+            if i == argv.len() || argv[i] == "--" || argv[i].starts_with("--") {
+                return .err(error("${key} needs ${arg.value}"))
+            }
+            value = argv[i]
+            i += 1
+        }
+        args.options[arg.name] = value
+    }
+    .ok(args)
+}
+
+test "switches and end of options" {
+    let parser = Parser { usage: "serve [options]", options: [Arg { name: "port", short: "p", value: "PORT" }, Arg { name: "quiet" }] }
+    let args = parser.parse(["a", "--quiet", "-p", "80", "--", "--help"])?
+    assert_eq(args.positionals, ["a", "--help"])
+    assert_eq(args.options["port"], "80")
+    assert_eq(args.options["quiet"], "true")
+    assert_eq(parser.parse(["--port=80"])?.options["port"], "80")
+    assert(parser.help().contains("-p, --port PORT"))
+    assert(parser.parse(["--help"])?.help)
+    assert(parser.parse(["--port"]).is_err())
+    assert(parser.parse(["--quiet=x"]).is_err())
+    assert(parser.parse(["--quiet", "--quiet"]).is_err())
+    assert(parser.parse(["--bad"]).is_err())
+}

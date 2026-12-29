@@ -1,1 +1,32 @@
-/// Not written yet.
+extern fn _read(line: bool, mut bytes: Vec(u8)) !io !alloc -> bool from "squid"
+
+/// One line without LF or CRLF, replacing invalid UTF-8. None at EOF or on failure.
+pub fn read_line() !io !alloc -> Option(str) {
+    let bytes: Vec(u8) = []
+    if !_read(true, mut bytes) { return .none }
+    .some(str.from_utf8_lossy(bytes))
+}
+
+/// Remaining standard input up to EOF or a read error.
+pub fn read_bytes() !io !alloc -> Vec(u8) {
+    let bytes: Vec(u8) = []
+    let _ = _read(false, mut bytes)
+    bytes
+}
+
+/// Remaining standard input with malformed UTF-8 replaced by U+FFFD.
+pub fn read_all() !io !alloc -> str { str.from_utf8_lossy(read_bytes()) }
+
+/// Writes to standard output. False on failure.
+pub extern fn write_bytes(bytes: Vec(u8)) !io -> bool from "squid"
+
+/// Flushes standard output. False on failure.
+pub extern fn flush() !io -> bool from "squid"
+
+/// Whether standard output goes to a terminal.
+pub extern fn is_terminal() !io -> bool from "squid"
+
+test "empty write" {
+    assert(write_bytes([]))
+    assert(flush())
+}

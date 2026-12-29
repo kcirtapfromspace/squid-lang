@@ -1,1 +1,309 @@
-/// Not written yet.
+/// The common causes of a filesystem failure.
+pub enum FsErrorKind { not_found, denied, exists, not_empty, is_directory, not_directory, not_text, other(str) }
+
+/// The path, cause and attempted operation.
+pub struct FsError { path: str, kind: FsErrorKind, doing: str }
+
+/// A message suitable for a command line.
+pub fn FsError.show(self: FsError) !alloc -> str {
+    let why = match self.kind {
+        .not_found => "no such file"
+        .denied => "permission denied"
+        .exists => "already exists"
+        .not_empty => "directory not empty"
+        .is_directory => "is a directory"
+        .not_directory => "not a directory"
+        .not_text => "invalid UTF-8"
+        .other(s) => s
+    }
+    "cannot ${self.doing} ${self.path}: ${why}"
+}
+
+extern fn _kind(code: i32) -> i64 from "squid"
+extern fn _reason(code: i32) !alloc -> str from "squid"
+
+fn _check(code: i32, path: str, doing: str) !alloc -> Result(unit, FsError) {
+    if code == 0 { return .ok }
+    let kind: FsErrorKind = match _kind(code) {
+        1 => .not_found
+        2 => .denied
+        3 => .exists
+        4 => .not_empty
+        5 => .is_directory
+        6 => .not_directory
+        7 => .not_text
+        _ => .other(_reason(code))
+    }
+    .err(FsError { path, doing, kind })
+}
+
+/// Copies share a position. The last copy closes the file.
+pub struct File { _h: handle, _path: str }
+
+extern fn _file(path: str, mode: i64, mut code: i32) !fs !alloc -> handle from "squid"
+
+fn _open(path: str, mode: i64, doing: str) !fs !alloc -> Result(File, FsError) {
+    let code: i32 = 0
+    let h = _file(path, mode, mut code)
+    _check(code, path, doing)?
+    .ok(File { _h: h, _path: path })
+}
+
+/// Opens for reading.
+pub fn open(path: str) !fs !alloc -> Result(File, FsError) { _open(path, 0, "open") }
+
+/// Opens for writing, discarding old contents.
+pub fn create(path: str) !fs !alloc -> Result(File, FsError) { _open(path, 1, "create") }
+
+/// Opens for writing at the end, creating if needed.
+pub fn append(path: str) !fs !alloc -> Result(File, FsError) { _open(path, 2, "append") }
+
+extern fn _read(h: handle, limit: i64, line: bool, mut bytes: Vec(u8)) !fs !alloc -> i32 from "squid"
+extern fn _write(h: handle, bytes: Vec(u8)) !fs -> i32 from "squid"
+extern fn _seek(h: handle, to: i64) !fs -> i32 from "squid"
+extern fn _sync(h: handle) !fs -> i32 from "squid"
+
+/// Up to max bytes, empty at EOF.
+pub fn File.read(self: File, max: i64) !fs !alloc -> Result(Vec(u8), FsError) {
+    let bytes: Vec(u8) = []
+    _check(_read(self._h, max, false, mut bytes), self._path, "read")?
+    .ok(bytes)
+}
+
+fn _text(bytes: Vec(u8), path: str) !alloc -> Result(str, FsError) {
+    str.from_utf8(bytes).ok_or(FsError { path, kind: .not_text, doing: "read" })
+}
+
+/// One UTF-8 line without LF or CRLF, or none at EOF.
+pub fn File.read_line(self: File) !fs !alloc -> Result(Option(str), FsError) {
+    let bytes: Vec(u8) = []
+    _check(_read(self._h, 9223372036854775807, true, mut bytes), self._path, "read")?
+    if bytes.is_empty() { return .ok(.none) }
+    let s = _text(bytes, self._path)?
+    let .some(line) = s.strip_suffix("\n") else { return .ok(.some(s)) }
+    .ok(.some(line.strip_suffix("\r") ?? line))
+}
+
+/// Writes all bytes.
+pub fn File.write(self: File, bytes: Vec(u8)) !fs !alloc -> Result(unit, FsError) {
+    _check(_write(self._h, bytes), self._path, "write")
+}
+
+/// Writes UTF-8 without adding a newline.
+pub fn File.write_text(self: File, text: str) !fs !alloc -> Result(unit, FsError) { self.write(text.bytes()) }
+
+/// Moves to an absolute byte position.
+pub fn File.seek(self: File, to: i64) !fs !alloc -> Result(unit, FsError) { _check(_seek(self._h, to), self._path, "seek") }
+
+/// Waits for pending writes to reach storage.
+pub fn File.sync(self: File) !fs !alloc -> Result(unit, FsError) { _check(_sync(self._h), self._path, "sync") }
+
+/// Reads the whole file.
+pub fn read(path: str) !fs !alloc -> Result(Vec(u8), FsError) {
+    let file = _open(path, 0, "read")?
+    file.read(9223372036854775807)
+}
+
+/// Reads the whole file, checking UTF-8.
+pub fn read_text(path: str) !fs !alloc -> Result(str, FsError) { _text(read(path)?, path) }
+
+extern fn _store(path: str, bytes: Vec(u8), append: bool) !fs !alloc -> i32 from "squid"
+
+/// Replaces the contents or creates the file.
+pub fn write(path: str, bytes: Vec(u8)) !fs !alloc -> Result(unit, FsError) {
+    _check(_store(path, bytes, false), path, "write")
+}
+
+/// Replaces the contents with UTF-8.
+pub fn write_text(path: str, text: str) !fs !alloc -> Result(unit, FsError) { write(path, text.bytes()) }
+
+/// Adds UTF-8 at the end, creating if needed.
+pub fn append_text(path: str, text: str) !fs !alloc -> Result(unit, FsError) {
+    _check(_store(path, text.bytes(), true), path, "append")
+}
+
+extern fn _atomic(path: str, bytes: Vec(u8)) !fs !alloc -> i32 from "squid"
+
+/// Syncs a new private file beside path and renames it into place.
+pub fn write_atomic(path: str, bytes: Vec(u8)) !fs !alloc -> Result(unit, FsError) {
+    _check(_atomic(path, bytes), path, "replace")
+}
+
+extern fn _stat(path: str, mut size: i64, mut modified: f64, mut kind: i64) !fs !alloc -> i32 from "squid"
+
+fn _type(path: str) !fs !alloc -> i64 {
+    let n = 0
+    let t = 0.0
+    let k = 0
+    let _ = _stat(path, mut n, mut t, mut k)
+    k
+}
+
+/// Follows symlinks. False on failure.
+pub fn exists(path: str) !fs !alloc -> bool { _type(path) != 0 }
+
+/// A regular file, following symlinks.
+pub fn is_file(path: str) !fs !alloc -> bool { _type(path) == 1 }
+
+/// A directory, following symlinks.
+pub fn is_dir(path: str) !fs !alloc -> bool { _type(path) == 2 }
+
+/// Size in bytes.
+pub fn size(path: str) !fs !alloc -> Result(i64, FsError) {
+    let n = 0
+    let t = 0.0
+    let k = 0
+    _check(_stat(path, mut n, mut t, mut k), path, "stat")?
+    .ok(n)
+}
+
+/// Last modification in Unix seconds.
+pub fn modified(path: str) !fs !alloc -> Result(f64, FsError) {
+    let n = 0
+    let t = 0.0
+    let k = 0
+    _check(_stat(path, mut n, mut t, mut k), path, "stat")?
+    .ok(t)
+}
+
+extern fn _tree(path: str, mode: i64, mut names: Vec(str)) !fs !alloc -> i32 from "squid"
+
+fn _names(path: str, mode: i64) !fs !alloc -> Result(Vec(str), FsError) {
+    let names: Vec(str) = []
+    _check(_tree(path, mode, mut names), path, "list")?
+    names.sort()
+    .ok(names)
+}
+
+/// Sorted names in the directory.
+pub fn list(path: str) !fs !alloc -> Result(Vec(str), FsError) { _names(path, 0) }
+
+/// Sorted relative paths of files and links, without descending into links.
+pub fn walk(path: str) !fs !alloc -> Result(Vec(str), FsError) { _names(path, 1) }
+
+/// Removes a tree without following symlinks.
+pub fn remove_all(path: str) !fs !alloc -> Result(unit, FsError) {
+    let names: Vec(str) = []
+    _check(_tree(path, 2, mut names), path, "remove")
+}
+
+extern fn _path(path: str, other: str, op: i64, mut out: str) !fs !alloc -> i32 from "squid"
+
+/// Creates missing directories, including parents.
+pub fn make_dir(path: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, "", 0, mut out), path, "make dir")
+}
+
+/// Removes a file, link or empty directory.
+pub fn remove(path: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, "", 1, mut out), path, "remove")
+}
+
+/// Moves path to dest.
+pub fn rename(path: str, dest: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, dest, 2, mut out), path, "rename")
+}
+
+/// Copies file contents to dest.
+pub fn copy(path: str, dest: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, dest, 3, mut out), path, "copy")
+}
+
+/// Creates a link at dest pointing to path.
+pub fn symlink(path: str, dest: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, dest, 4, mut out), path, "symlink")
+}
+
+/// Adds owner execute permission.
+pub fn make_executable(path: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, "", 5, mut out), path, "make executable")
+}
+
+/// The target as stored in the symlink.
+pub fn read_link(path: str) !fs !alloc -> Result(str, FsError) {
+    let out = ""
+    _check(_path(path, "", 6, mut out), path, "read link")?
+    .ok(out)
+}
+
+/// Creates a private temporary directory.
+pub fn temp_dir() !fs !alloc -> Result(str, FsError) {
+    let path = "/tmp"
+    let out = ""
+    _check(_path(path, "", 7, mut out), path, "temp dir")?
+    .ok(out)
+}
+
+test "files, mixed reads and errors" {
+    let d = temp_dir()?
+    let p = d + "/x"
+    assert_eq(read_text(p).error().unwrap().show(), "cannot read ${p}: no such file")
+    write_text(p, "a\r\nb")?
+    append_text(p, "c")?
+    let f = open(p)?
+    assert_eq(f.read_line()?, .some("a"))
+    assert_eq(f.read(1)?, "b".bytes())
+    assert_eq(f.read_line()?, .some("c"))
+    assert_eq(f.read_line()?, .none)
+    assert(f.read(-1).is_err())
+    f.seek(0)?
+    assert_eq(f.read(1)?, "a".bytes())
+    write_atomic(p, [255])?
+    assert_eq(read_text(p).error().unwrap().kind, .not_text)
+    assert_eq(size(p)?, 1)
+    assert(!exists(p + str.from_code(0)))
+    remove_all(d)?
+}
+
+test "tree and links" {
+    let d = temp_dir()?
+    let p = d + "/x"
+    make_dir(p + "/a/b")?
+    make_dir(p)?
+    write_text(d + "/keep", "ok")?
+    symlink(d, p + "/z")?
+    assert_eq(read_link(p + "/z")?, d)
+    copy(d + "/keep", p + "/a/y")?
+    assert_eq(walk(p)?, ["a/y", "z"])
+    assert_eq(list(p)?, ["a", "z"])
+    assert(remove(p).is_err())
+    remove_all(p)?
+    assert_eq(read_text(d + "/keep")?, "ok")
+    remove_all(d)?
+}
+
+test "handles, metadata and aliasing" {
+    let d = temp_dir()?
+    let p = d + "/data"
+    let f = create(p)?
+    f.write_text("x".repeat(10000) + "\n\nend\r")?
+    f.sync()?
+    assert(is_dir(d) && is_file(p))
+    assert(modified(p)? > 0.0)
+    assert(copy(p, p).is_err())
+    let reader = open(p)?
+    assert_eq(reader.read_line()?.unwrap().len(), 10000)
+    assert_eq(reader.read_line()?, .some(""))
+    assert_eq(reader.read_line()?, .some("end\r"))
+    assert(reader.seek(-1).is_err())
+    make_executable(p)?
+    rename(p, d + "/other")?
+    remove_all(d)?
+}
+
+test "removal rejects symlink ancestors and unlinks a final link" {
+    let d = temp_dir()?
+    make_dir(d + "/tree")?
+    write_text(d + "/tree/x", "keep")?
+    symlink(d + "/tree", d + "/alias")?
+    assert(remove_all(d + "/alias/x").is_err())
+    remove_all(d + "/alias/")?
+    assert(is_file(d + "/tree/x"))
+    remove_all(d)?
+}

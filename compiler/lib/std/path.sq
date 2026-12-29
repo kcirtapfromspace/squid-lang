@@ -1,1 +1,84 @@
-/// Not written yet.
+/// Starts at the filesystem root.
+pub fn is_absolute(path: str) -> bool { path.starts_with("/") }
+
+fn _trim(path: str) -> str {
+    let n = path.len()
+    while n > 1 && path.byte(n - 1) == 47 { n -= 1 }
+    path[0..n]
+}
+
+/// An absolute second path replaces the first.
+pub fn join(a: str, b: str) !alloc -> str {
+    if is_absolute(b) || a == "" { return b }
+    if b == "" { return a }
+    if a.ends_with("/") { a + b } else { a + "/" + b }
+}
+
+/// Directory before the last component. Root and bare names have no parent.
+pub fn parent(path: str) -> Option(str) {
+    let p = _trim(path)
+    if p == "/" { return .none }
+    let i = p.find_last("/")?
+    .some(_trim(p[0..max(1, i)]))
+}
+
+/// Last component, ignoring trailing slashes.
+pub fn name(path: str) -> str {
+    let p = _trim(path)
+    p[(p.find_last("/") ?? -1) + 1..p.len()]
+}
+
+/// Final suffix without the dot. A leading dot alone does not count.
+pub fn extension(path: str) -> Option(str) {
+    let s = name(path)
+    let i = s.find_last(".")?
+    if i == 0 || i + 1 == s.len() { .none } else { .some(s[i + 1..s.len()]) }
+}
+
+/// Last component without its extension.
+pub fn stem(path: str) -> str {
+    let s = name(path)
+    let .some(ext) = extension(s) else { return s }
+    s[0..s.len() - ext.len() - 1]
+}
+
+/// Resolves dots and redundant slashes lexically, ignoring symlinks.
+pub fn normalize(path: str) !alloc -> str {
+    let parts: Vec(str) = []
+    for s in path.split("/") {
+        if s == "" || s == "." { continue }
+        if s == ".." {
+            if !parts.is_empty() && parts.last() != .some("..") {
+                let _ = parts.pop()
+                continue
+            }
+            if is_absolute(path) { continue }
+        }
+        parts.push(s)
+    }
+    if is_absolute(path) { return "/" + parts.join("/") }
+    if parts.is_empty() { "." } else { parts.join("/") }
+}
+
+/// A lexical path from one directory to another path, if their roots agree.
+pub fn relative(from: str, to: str) !alloc -> Option(str) {
+    if is_absolute(from) != is_absolute(to) { return .none }
+    let a = normalize(from).split("/").filter(|x| x != "." && x != "")
+    let b = normalize(to).split("/").filter(|x| x != "." && x != "")
+    let i = 0
+    while i < min(a.len(), b.len()) && a[i] == b[i] { i += 1 }
+    if a.get(i) == .some("..") { return .none }
+    .some(normalize("../".repeat(a.len() - i) + b[i..b.len()].join("/")))
+}
+
+test "roots, dots and suffixes" {
+    assert_eq(parent("/file/"), .some("/"))
+    assert_eq(parent("/"), .none)
+    assert_eq(stem("a/.file"), ".file")
+    assert_eq(extension("a.x/b"), .none)
+    assert_eq(stem("é.tar.gz"), "é.tar")
+    assert_eq(normalize("/../../x//./y/.."), "/x")
+    assert_eq(normalize("../../a/.."), "../..")
+    assert_eq(relative("/a/b", "/a/c"), .some("../c"))
+    assert_eq(relative("..", "x"), .none)
+}
