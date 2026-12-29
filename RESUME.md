@@ -22,7 +22,7 @@ is still missing.
 ## Working on it
 
 ```sh
-zig build && zig build test && python3 tests/all.py     # half a minute; nothing is done before this passes
+zig build && zig build test && python3 tests/all.py     # 90 seconds; nothing is done before this passes
 python3 tests/fuzz.py 3000 1                            # after any change to codegen.zig or squid.c
 python3 tests/flow.py 3000 1                            # the same, about control flow
 python3 bench/run.py                                    # after any change meant to make it faster
@@ -32,13 +32,14 @@ python3 bench/run.py                                    # after any change meant
 - A bug gets a test that fails before it is fixed.
 - Every change of design and every review is a round in `docs/duck-log.md`. Append; never edit earlier ones.
 - The one who did not write the code reviews it. Codex's safety filter refused to review v1 (see the log), so
-  other Claude agents did.
+  other Claude agents did. It refused
+  the second round too; Gemini (Antigravity's `agy`) wrote and reviewed parts of that one.
 
 ## Next
 
 - Before a release: choose a licence, push, set `version` in `compiler/main.zig`, push a tag of the same name
   (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
-- WebSockets and PostgreSQL are the library's largest gaps.
-- `Mutex` holds its lock too long for services with many connections; `bench` has no case for it yet.
+- Still missing next to Blood: HTTP/2, Redis, structured concurrency with cancellation, vector instructions.
+- WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

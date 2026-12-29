@@ -48,7 +48,8 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 
 `squidc` itself needs only a C compiler (`cc`, or `$SQUID_CC`). Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
-`libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`.
+`libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`. `std/postgres` needs libpq (`brew install libpq`,
+`libpq-dev`), and WebAssembly a C compiler that makes it: Zig or a WASI SDK.
 
 ## Start
 
@@ -61,11 +62,13 @@ squidc doc std/http       # what a module offers
 
 | | |
 |---|---|
-| `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary |
+| `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary; `--target web` or `wasm` makes WebAssembly |
+| `profile` | where a program spends its time and memory, by function and line; `--folded` for flame graph viewers |
 | `fmt` `fix` | one style; `fix` applies what the compiler is sure about, such as missing effects |
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
 
+`std/http` serves and asks, `std/ws` does WebSockets, `std/sqlite` and `std/postgres` give rows as structs.
 `examples/` has a web service with a database, a Markdown converter and a load generator.
 
 ## How it holds up
@@ -92,8 +95,8 @@ in the documents, and puts the server under load. It passes on macOS and Linux.
 ## What is not there
 
 It is young: nobody but its makers has used it. There is no package registry and few packages, no async,
-no debugger support beyond C's, no Windows, no WebAssembly, and no graphics. The HTTP server speaks
-HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. Contracts are checked when the
+no debugger support beyond C's, no Windows, and no graphics. WebAssembly has no threads and no network. The
+HTTP server speaks HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. Contracts are checked when the
 program runs, not proved.
 
 ## Documents

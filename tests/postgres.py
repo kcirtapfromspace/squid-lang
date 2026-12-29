@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Integration tests for std/postgres against a throwaway local PostgreSQL server."""
+import glob
 import os
 import shutil
 import signal
@@ -1362,6 +1363,8 @@ def test_hangs_and_protocol(tmp, env):
 
 
 def main():
+    # Debian does not put them in PATH.
+    os.environ["PATH"] = os.pathsep.join([os.environ["PATH"], *sorted(glob.glob("/usr/lib/postgresql/*/bin"), reverse=True)])
     if not (shutil.which("initdb") and shutil.which("postgres")):
         if not os.environ.get("SQUID_PG_IN_NIX") and shutil.which("nix"):
             env = dict(os.environ, SQUID_PG_IN_NIX="1")

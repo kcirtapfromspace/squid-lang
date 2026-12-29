@@ -110,11 +110,25 @@ and gives each connection to a worker, which waits for all of its own with one k
 decides ten times a second how many workers have connections: all of them, unless there are more than ten
 thousand small requests a second. Then few busy threads do more than many that wake each other.
 A worker that has been in a handler for 20 ms loses its other connections to one that is free.
+
+`http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
+thread owns it. `std/ws` is built on that. A thread costs little while it waits: a thousand open sockets take
+about 32 MB.
 `bench/lock.sq` measures the lock, and `examples/load.sq` a server.
+
+## WebAssembly
+
+The same C goes through `zig cc`, a WASI SDK or `$SQUID_WASM_CC`; `main.zig` picks one. `sema.zig` refuses the
+modules that need threads, sockets or a library of the system (`unsupportedWasm`), at the `import`. In the
+runtime, `__wasi__` leaves out what WASI preview 1 does not have. A `Mutex` stays, without a thread to wait for.
+
+`--target web` adds `web.zig`: one C function for each `pub fn`, and a JavaScript module that checks every
+argument, copies text and bytes in and out, and supplies the few WASI calls that the runtime makes. A trap
+becomes a JavaScript error and ends the instance, because its memory may be half changed.
 
 ## Tests
 
-`zig build test` runs the compiler's own; `python3 tests/all.py` everything below, in about half a minute.
+`zig build test` runs the compiler's own; `python3 tests/all.py` everything below, in a minute and a half.
 
 | | |
 |---|---|
@@ -126,6 +140,9 @@ A worker that has been in a handler for 20 ms loses its other connections to one
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
+| `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |
+| `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |
+| `ws.py` | `std/ws` against a client and a server written in Python from the RFC, frame by frame |
 
 Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
 `squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.

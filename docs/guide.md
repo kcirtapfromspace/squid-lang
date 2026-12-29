@@ -115,9 +115,9 @@ struct Pair(A, B) { a: A, b: B }             // generic types; an enum may conta
 Fields and functions are visible in other files when marked `pub`; all fields of a `pub struct` are,
 except those that start with `_`.
 
-`==` works on everything that holds no function: two lists are equal when their elements are. `<` works
-on numbers and `str`. Any value can be printed and put in a string. A key of a map can be any value
-without `f64`, maps or functions in it.
+`==` works on everything that holds no function: two lists are equal when their elements are, two sockets,
+locks or databases when they are the same one. `<` works on numbers and `str`. Any value can be printed
+and put in a string. A key of a map can be any value without `f64`, maps or functions in it.
 
 ## Functions, methods, `mut`
 

@@ -20,7 +20,7 @@ jobs:
         with:
           version: 0.16.0
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm
       - run: zig build && zig build test
       - run: python3 tests/all.py
         env:

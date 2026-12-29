@@ -10,7 +10,9 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
   file, threads with `Mutex`, `Channel` and `Event`.
 - Every value has to be used. An error cannot be dropped by accident.
 - New effects `db` and `thread`; `!any` for callbacks.
-- A library of 24 modules: files, processes, HTTP(S) client and server, SQLite, JSON, CSV, TOML, protobuf,
+- WebAssembly: `--target wasm` for WASI, `--target web` for browsers and Node, with types for TypeScript.
+- `squidc profile`: time by function and line, memory, copies and waiting for locks; `--folded` for flame graph viewers.
+- A library of 26 modules: files, processes, HTTP(S) client and server, WebSockets, SQLite, PostgreSQL, JSON, CSV, TOML, protobuf,
   time zones, regular expressions, hashes, compression and more.
 - One C backend instead of an interpreter, LLVM and C. The compiler is rewritten (26,000 lines to 10,000).
 - `new`, `run`, `test`, `fix`, `doc`, `guide`, `add`, `fetch`; a complete language server.
