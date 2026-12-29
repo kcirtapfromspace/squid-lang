@@ -1,0 +1,13 @@
+/// Module.
+
+/// A function.
+fn example(){
+let value=things
+ .map(
+|n|n*-2,
+)
+.none
+}
+import "./m"//m
+import "external/pkg" as p
+import "std/fs"

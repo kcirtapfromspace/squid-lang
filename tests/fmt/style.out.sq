@@ -1,0 +1,39 @@
+/// Sample.
+
+import "std/fs"
+import "std/math"
+import "pkg/a"
+import "./z" as z // local
+pub fn Thing.f<T: Ord + Show>(mut x: Vec(T))
+    !io !alloc
+    -> bool
+    requires x.len() > 0
+    ensures result
+{
+    let a = [1, 2]
+    let b = [
+        -1,
+        2,
+    ]
+    let y = a.map(|n| -n + 1)
+        .filter(|n| n < 2)
+    let z = y[0..1]
+    if !(a[0] == 1 || a[1] != 2) { return false }
+    return (1 | 2) == 3
+}
+
+/// Second.
+fn other() {
+    // hello
+    //~error
+    //!note
+    let s = "a   b"
+    let t = """
+        foo
+          bar
+        """
+    match x {
+        .some(n) => .some(n)
+        .none => .none
+    }
+}
