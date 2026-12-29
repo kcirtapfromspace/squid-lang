@@ -16,7 +16,30 @@ fn std_(comptime name: []const u8, comptime c: bool) Lib {
 }
 
 pub const core: Lib = std_("core", false);
-pub const libs = [_]Lib{};
+pub const libs = [_]Lib{
+    std_("fs", true),
+    std_("env", true),
+    std_("proc", true),
+    std_("io", true),
+    std_("time", true),
+    std_("math", false),
+    std_("rand", true),
+    std_("path", false),
+    std_("bytes", false),
+    std_("hash", true),
+    std_("log", false),
+    std_("json", true),
+    std_("csv", false),
+    std_("toml", false),
+    std_("proto", false),
+    std_("url", false),
+    std_("net", true),
+    std_("http", true),
+    std_("sqlite", true),
+    std_("task", true),
+    std_("html", false),
+    std_("cli", false),
+};
 pub const runtime_h = @embedFile("lib/runtime/squid.h");
 pub const runtime_c = @embedFile("lib/runtime/squid.c");
 
@@ -99,7 +122,9 @@ pub const Project = struct {
         const given = name orelse m.name;
         // Only the program's own manifest gives rights.
         const grant: manifest.Dep = if (id == 1) .{ .name = given, .trusted = true } else p.manifests.items[1].dep(given) orelse .{ .name = given };
-        try p.packages.append(p.a, .{ .name = given, .dir = dir, .trusted = grant.trusted, .allowed = grant.effects });
+        // The compiler's own library, when it is the program: `squidc test compiler/lib/std/fs.sq`.
+        const own = id == 1 and std.mem.endsWith(u8, dir, "/lib/std");
+        try p.packages.append(p.a, .{ .name = given, .dir = dir, .trusted = grant.trusted, .allowed = grant.effects, .is_std = own });
         try p.manifests.append(p.a, m);
         return id;
     }
@@ -144,6 +169,7 @@ pub const Project = struct {
         var name = if (std.mem.startsWith(u8, path, dir) and path.len > dir.len) path[dir.len + 1 ..] else std.fs.path.basename(path);
         if (std.mem.endsWith(u8, name, ".sq")) name = name[0 .. name.len - 3];
         if (std.mem.startsWith(u8, name, "src/")) name = name[4..];
+        if (p.packages.items[package].is_std) name = p.diags.print("std/{s}", .{name});
         return try p.add(name, path, source, package);
     }
 
@@ -156,9 +182,13 @@ pub const Project = struct {
                 return null;
             };
             const path = p.diags.print("{s}.sq", .{im.path});
+            if (p.packages.items.len > 1 and p.packages.items[1].is_std) {
+                const file = p.join(&.{ p.packages.items[1].dir, p.diags.print("{s}.sq", .{im.path[4..]}) });
+                if (try p.load(file, 1)) |id| return id;
+            }
             return p.by_path.get(path) orelse try p.add(im.path, path, l.source, 0);
         }
-        if (p.packages.items[package].is_std) return null;
+        if (package == 0) return null;
         if (std.mem.startsWith(u8, im.path, "./") or std.mem.startsWith(u8, im.path, "../")) {
             const here = p.absolute(from);
             const path = p.join(&.{ std.fs.path.dirname(here) orelse "/", p.diags.print("{s}{s}", .{ im.path, if (std.mem.endsWith(u8, im.path, ".sq")) "" else ".sq" }) });
@@ -194,6 +224,13 @@ pub const Project = struct {
             p.diags.err("IMP_NOT_FOUND", im.path_span, missing, .{p.short(path)});
             return null;
         };
+    }
+
+    /// A module of the standard library by its short name.
+    pub fn standard(p: *Project, name: []const u8) Error!?u32 {
+        const l = lib(name) orelse return null;
+        const path = p.diags.print("std/{s}.sq", .{name});
+        return p.by_path.get(path) orelse try p.add(path[0 .. path.len - 3], path, l.source, 0);
     }
 
     fn names() []const u8 {

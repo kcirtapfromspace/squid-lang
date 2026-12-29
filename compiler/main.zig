@@ -5,6 +5,10 @@ const diag = @import("diag.zig");
 const sema = @import("sema.zig");
 const codegen = @import("codegen.zig");
 const project = @import("project.zig");
+const parser = @import("parser.zig");
+const format = @import("format.zig");
+const doc = @import("doc.zig");
+const lsp = @import("lsp.zig");
 const Allocator = std.mem.Allocator;
 
 pub const version = "1.0.0-dev";
@@ -17,6 +21,12 @@ const usage =
     \\  squidc run [PATH] [-- ARGS]   build and run
     \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
     \\  squidc build [PATH] [-o OUT]  an optimised program       --emit-c for its C code
+    \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
+    \\  squidc fix [PATH]             apply the fixes that `check` suggests
+    \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; no module lists std
+    \\  squidc lsp                    the language server for editors
+    \\  squidc add NAME --path DIR    use a package              or --git URL --rev TAG
+    \\  squidc fetch                  download the git packages
     \\  squidc version
     \\
     \\PATH is a .sq file or a folder with a squid.toml. Without one, it is the project you are in.
@@ -29,6 +39,8 @@ const App = struct {
     env: *std.process.Environ.Map,
     diags: diag.Diags,
     path: ?[]const u8 = null,
+    paths: std.ArrayList([]const u8) = .empty,
+    check: bool = false,
     json: bool = false,
     emit_c: bool = false,
     release: bool = false,
@@ -216,6 +228,80 @@ const App = struct {
         app.exec(try app.compile(f.p, f.s, .{ .tests = true, .filter = app.filter }));
     }
 
+    /// The .sq files named, or all those in the folders named.
+    fn sources(app: *App) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        const given: []const []const u8 = if (app.paths.items.len == 0) &.{"."} else app.paths.items;
+        for (given) |g| {
+            const stat = Io.Dir.cwd().statFile(app.io, g, .{}) catch fatal("there is no {s}", .{g});
+            if (stat.kind != .directory) {
+                try out.append(app.a, g);
+                continue;
+            }
+            var d = try Io.Dir.cwd().openDir(app.io, g, .{ .iterate = true });
+            defer d.close(app.io);
+            var w = try d.walk(app.a);
+            while (try w.next(app.io)) |e| {
+                if (e.kind == .directory and e.basename[0] == '.') w.leave(app.io);
+                if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq") and std.mem.indexOf(u8, e.path, "/.") == null) try out.append(app.a, try std.fs.path.join(app.a, &.{ g, e.path }));
+            }
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn f(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.f);
+        return out.items;
+    }
+
+    fn cmdFmt(app: *App) !void {
+        var bad = false;
+        for (try app.sources()) |path| {
+            const src = try Io.Dir.cwd().readFileAlloc(app.io, path, app.a, .limited(16 << 20));
+            const file: u32 = @intCast(app.diags.files.items.len);
+            try app.diags.files.append(app.a, .{ .path = path, .source = src, .line_starts = try diag.lineStarts(app.a, src) });
+            const before = app.diags.errors;
+            _ = try parser.parse(app.a, &app.diags, file);
+            if (app.diags.errors > before) continue;
+            const new = try format.format(app.a, src) orelse continue;
+            if (std.mem.eql(u8, src, new)) continue;
+            if (app.check) {
+                std.debug.print("{s}\n", .{path});
+                bad = true;
+            } else try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = path, .data = new });
+        }
+        try app.report();
+        if (bad) std.process.exit(1);
+    }
+
+    fn cmdDoc(app: *App) !void {
+        var buf: [4096]u8 = undefined;
+        var w = Io.File.stdout().writer(app.io, &buf);
+        if (app.paths.items.len == 0) {
+            for (project.libs) |l| {
+                const end = std.mem.indexOfScalar(u8, l.source, '\n') orelse l.source.len;
+                try w.interface.print("std/{s: <8} {s}\n", .{ l.name, std.mem.trimStart(u8, l.source[0..end], "/ ") });
+            }
+            try w.interface.writeAll("std/core     What every file can use without an import.\n");
+            return w.interface.flush();
+        }
+        const what = app.paths.items[0];
+        const p = try app.a.create(project.Project);
+        p.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
+        if (std.mem.eql(u8, what, "std/core")) p.root = 0 //
+        else if (std.mem.startsWith(u8, what, "std/")) p.root = try p.standard(what[4..]) orelse fatal("the standard library has no {s}", .{what}) //
+        else {
+            app.path = what;
+            try app.locate(p, false);
+        }
+        var s: sema.Sema = try .init(app.a, &app.diags, p.packages.items, p.modules.items, p.root);
+        if (app.diags.errors == 0) try s.run();
+        try app.report();
+        const item = if (app.paths.items.len > 1) app.paths.items[1] else null;
+        if (!try doc.write(&w.interface, &s, p.root, item)) fatal("{s} has no public `{s}`", .{ what, item orelse "items" });
+        try w.interface.flush();
+    }
+
     fn flags(app: *App, args: []const []const u8) void {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
@@ -234,12 +320,12 @@ const App = struct {
             if (std.mem.eql(u8, x, "--json")) app.json = true //
             else if (std.mem.eql(u8, x, "--emit-c")) app.emit_c = true //
             else if (std.mem.eql(u8, x, "--release")) app.release = true //
+            else if (std.mem.eql(u8, x, "--check")) app.check = true //
             else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
             else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
             else if (std.mem.startsWith(u8, x, "-")) fatal("there is no option {s}; see `squidc help`", .{x}) //
-            else if (app.path == null) app.path = x //
-            else fatal("one path at most; the program's own arguments go after `--`", .{});
+            else app.paths.append(app.a, x) catch @panic("out of memory");
         }
     }
 };
@@ -259,6 +345,11 @@ pub fn main(init: std.process.Init) !void {
             return std.mem.eql(u8, x, y);
         }
     }.f;
+    if (is(cmd, "fmt")) return app.cmdFmt();
+    if (is(cmd, "doc")) return app.cmdDoc();
+    if (is(cmd, "lsp")) return lsp.run(init.gpa, init.io, app.cacheDir());
+    if (app.paths.items.len > 1) App.fatal("one path at most; the program's own arguments go after `--`", .{});
+    if (app.paths.items.len == 1) app.path = app.paths.items[0];
     if (is(cmd, "check")) {
         _ = try app.front(true);
     } else if (is(cmd, "build")) try app.cmdBuild() //
@@ -271,4 +362,6 @@ pub fn main(init: std.process.Init) !void {
 
 test {
     _ = @import("manifest.zig");
+    _ = @import("format.zig");
+    _ = @import("lsp.zig");
 }

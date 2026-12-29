@@ -1,0 +1,46 @@
+/// Constants, and functions of more than one number. The rest are methods: `x.sqrt()`, `x.sin()`.
+
+pub const PI = 3.141592653589793
+
+/// A whole turn in radians.
+pub const TAU = 6.283185307179586
+
+pub const E = 2.718281828459045
+
+/// The length of the vector (x, y), without overflow in between.
+pub fn hypot(x: f64, y: f64) -> f64 {
+    let a = x.abs()
+    let b = y.abs()
+    let big = max(a, b)
+    if big == 0.0 || !big.is_finite() { return big }
+    let ratio = min(a, b) / big
+    big * (1.0 + ratio * ratio).sqrt()
+}
+
+pub fn radians(degrees: f64) -> f64 { degrees / 180.0 * PI }
+
+pub fn degrees(radians: f64) -> f64 { radians / PI * 180.0 }
+
+/// The greatest common divisor, never negative.
+pub fn gcd(a: i64, b: i64) -> i64 {
+    let x = a.abs()
+    let y = b.abs()
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+test "hypot" {
+    assert_eq(hypot(3.0, 4.0), 5.0)
+    assert_eq(hypot(0.0, 0.0), 0.0)
+    assert(hypot(3e200, 4e200).is_finite())
+}
+
+test "angles and gcd" {
+    assert_eq(radians(180.0), PI)
+    assert_eq(degrees(TAU), 360.0)
+    assert_eq(gcd(12, -18), 6)
+}
