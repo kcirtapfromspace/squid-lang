@@ -10,8 +10,10 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
+#ifndef __wasi__
 #include <pthread.h>
 #include <signal.h>
+#endif
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -21,6 +23,26 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+// Single-threaded WASI lacks pthreads and signals.
+#ifdef __wasi__
+typedef int SqLock;
+static inline int sq_lock_init(SqLock *l) { *l = 0; return 0; }
+static inline void sq_lock_destroy(SqLock *l) { (void)l; }
+static inline void sq_lock(SqLock *l) { (void)l; }
+static inline void sq_unlock(SqLock *l) { (void)l; }
+static inline int sq_pid(void) { return 1; }
+#define flockfile(f) ((void)(f))
+#define funlockfile(f) ((void)(f))
+#else
+typedef pthread_mutex_t SqLock;
+static inline int sq_lock_init(SqLock *l) { return pthread_mutex_init(l, NULL); }
+static inline void sq_lock_destroy(SqLock *l) { pthread_mutex_destroy(l); }
+static inline void sq_lock(SqLock *l) { pthread_mutex_lock(l); }
+static inline void sq_unlock(SqLock *l) { pthread_mutex_unlock(l); }
+static inline int sq_pid(void) { return (int)getpid(); }
+#endif
+char *sq_mkdtemp(char *tmpl);
 
 // With SQ_LEAKS, the program counts its heap blocks and says at the end how many were never freed.
 #ifdef SQ_LEAKS
@@ -212,7 +234,8 @@ static inline void sq_vec_drop(SqVec *v, const SqType *t) {
 }
 static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
     if (cap == 0) return 0;
-    if (SQ_UNLIKELY(cap > (INT64_C(1) << 44))) sq_trap(sq_site, "out of memory");
+    uint32_t sz = t->size ? t->size : 1;
+    if (SQ_UNLIKELY(cap < 0 || (uint64_t)cap > (SIZE_MAX - sizeof(SqVec)) / sz || cap > (INT64_C(1) << 44))) sq_trap(sq_site, "out of memory");
     SqVec *v = sq_alloc(sizeof(SqVec) + (size_t)cap * t->size);
     v->h.rc = 1;
     v->len = 0;
@@ -231,7 +254,12 @@ static inline void sq_vec_own(SqVec **v, int64_t extra, const SqType *t) {
         *v = sq_vec_copy(x, extra && cap < x->len * 2 ? x->len * 2 : cap, t);
         sq_vec_drop(x, t);
     } else if (SQ_UNLIKELY(x->len + extra > x->cap)) {
-        int64_t cap = x->cap * 2 < x->len + extra ? x->len + extra : x->cap * 2;
+        uint32_t sz = t->size ? t->size : 1;
+        uint64_t max = (SIZE_MAX - sizeof(SqVec)) / sz;
+        int64_t need = x->len + extra;
+        if (SQ_UNLIKELY(need < 0 || (uint64_t)need > max)) sq_trap(sq_site, "out of memory");
+        int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
+        if ((uint64_t)cap > max) cap = (int64_t)max;
         x = sq_realloc(x, sizeof(SqVec) + (size_t)cap * t->size);
         x->cap = cap;
         *v = x;
@@ -328,8 +356,12 @@ void *sq_handle_new(size_t size, void (*drop)(SqHandle *));
 /// The start of a `Mutex`; the value it guards follows.
 typedef struct {
     SqHandle h;
+#ifdef __wasi__
+    bool locked;
+#else
     pthread_mutex_t lock;
     pthread_t holder;
+#endif
     const SqType *type;
     char value[] __attribute__((aligned(16)));
 } SqMutex;
@@ -380,6 +412,7 @@ typedef struct {
 } SqTest;
 /// The `?` that ended the test.
 extern const SqSite *sq_failed_at;
+void sq_test_fail(SqStr msg);
 int sq_run_tests(const SqTest *tests, int n);
 
 #endif

@@ -30,7 +30,7 @@ static SqStr sqx_fs__reason(int32_t e) {
 
 typedef struct {
     SqHandle h;
-    pthread_mutex_t lock;
+    SqLock lock;
     int fd;
     size_t start, end;
     char buf[8192];
@@ -39,7 +39,7 @@ typedef struct {
 static void sq_file_drop(SqHandle *h) {
     SqFile *f = (SqFile *)h;
     close(f->fd);
-    pthread_mutex_destroy(&f->lock);
+    sq_lock_destroy(&f->lock);
     free(f);
 }
 
@@ -53,7 +53,7 @@ static SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e) {
     free(p);
     if (*e) return NULL;
     SqFile *f = sq_handle_new(sizeof *f, sq_file_drop);
-    *e = pthread_mutex_init(&f->lock, NULL);
+    *e = sq_lock_init(&f->lock);
     if (*e) { close(fd); free(f); return NULL; }
     f->fd = fd;
     return &f->h;
@@ -62,7 +62,7 @@ static SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e) {
 static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) {
     if (limit < 0) return EINVAL;
     SqFile *f = (SqFile *)h;
-    pthread_mutex_lock(&f->lock);
+    sq_lock(&f->lock);
     int e = 0;
     while (limit) {
         if (f->start == f->end) {
@@ -87,7 +87,7 @@ static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) 
         limit -= n;
         if (lf) break;
     }
-    pthread_mutex_unlock(&f->lock);
+    sq_unlock(&f->lock);
     return e;
 }
 
@@ -104,31 +104,31 @@ static int sq_file_send(int fd, const char *p, size_t len) {
 
 static int32_t sqx_fs__write(SqHandle *h, SqVec *v) {
     SqFile *f = (SqFile *)h;
-    pthread_mutex_lock(&f->lock);
+    sq_lock(&f->lock);
     int e = v ? sq_file_send(f->fd, v->data, v->len) : 0;
-    pthread_mutex_unlock(&f->lock);
+    sq_unlock(&f->lock);
     return e;
 }
 
 static int32_t sqx_fs__seek(SqHandle *h, int64_t to) {
     SqFile *f = (SqFile *)h;
     if (to < 0) return EINVAL;
-    pthread_mutex_lock(&f->lock);
+    sq_lock(&f->lock);
     off_t r;
     FS_TRY(r, lseek(f->fd, to, SEEK_SET));
     int e = r < 0 ? errno : 0;
     if (!e) f->start = f->end = 0;
-    pthread_mutex_unlock(&f->lock);
+    sq_unlock(&f->lock);
     return e;
 }
 
 static int32_t sqx_fs__sync(SqHandle *h) {
     SqFile *f = (SqFile *)h;
-    pthread_mutex_lock(&f->lock);
+    sq_lock(&f->lock);
     int r;
     FS_TRY(r, fsync(f->fd));
     int e = r ? errno : 0;
-    pthread_mutex_unlock(&f->lock);
+    sq_unlock(&f->lock);
     return e;
 }
 
@@ -159,7 +159,7 @@ static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
     bool there = !r;
     do {
         static _Atomic uint64_t serial;
-        snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, (int)getpid(), atomic_fetch_add(&serial, 1));
+        snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, sq_pid(), atomic_fetch_add(&serial, 1));
         if (!strcmp(tmp, p)) { fd = -1; errno = EEXIST; continue; }
         FS_TRY(fd, open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, there ? old.st_mode & 0777 : 0666));
     } while (fd < 0 && errno == EEXIST);
@@ -362,11 +362,7 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
 #else
         char tmp[] = "/tmp/squid.XXXXXX";
 #endif
-        char *dir;
-        do {
-            memcpy(tmp + sizeof tmp - 7, "XXXXXX", 7);
-            dir = mkdtemp(tmp);
-        } while (!dir && errno == EINTR);
+        char *dir = sq_mkdtemp(tmp);
         if (!dir) e = errno;
         else { sq_str_drop(*out); *out = sq_str_new(tmp, strlen(tmp)); }
         break;

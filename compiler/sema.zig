@@ -6,6 +6,7 @@ const diag = @import("diag.zig");
 const types = @import("types.zig");
 const tir = @import("tir.zig");
 const check = @import("check.zig");
+const web = @import("web.zig");
 const Allocator = std.mem.Allocator;
 const Type = types.Type;
 const Effects = types.Effects;
@@ -144,6 +145,7 @@ pub const Sema = struct {
     option: u32 = 0,
     result: u32 = 0,
     error_: Type = .err,
+    target: types.Target = .native,
 
     pub fn init(arena: Allocator, diags: *diag.Diags, packages: []const Package, modules: []Module, root: u32) !Sema {
         return .{ .arena = arena, .diags = diags, .types = try .init(arena), .packages = packages, .modules = modules, .root = root };
@@ -177,10 +179,36 @@ pub const Sema = struct {
         for (0..s.traits.items.len) |i| try s.resolveTrait(@intCast(i));
         for (0..s.modules.len) |m| try s.resolveFns(@intCast(m));
         try check.all(s);
+        if (s.target.isWasm()) s.checkTarget();
         for (s.keys.items) |k| if (!s.satisfies(k.ty, bound_hash)) s.diags.err("TYP_BAD_KEY", k.span, "{s} cannot be a key: {s}", .{ s.show(k.ty), s.whyNot(k.ty, bound_hash) });
         for (s.modules) |m| for (m.imports.values()) |im| if (!im.used and !s.packages[m.package].is_std) {
             s.diags.add(.{ .severity = .@"error", .code = "IMP_UNUSED_IMPORT", .span = im.span, .message = "this import is not used", .fix = .{ .span = s.wholeLine(im.span), .text = "" } });
         };
+        if (s.target == .web and s.diags.errors == 0) web.checkExports(s);
+    }
+
+    fn unsupportedWasm(name: []const u8) bool {
+        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc" }) |u| {
+            if (std.mem.eql(u8, name, u)) return true;
+        }
+        return false;
+    }
+
+    fn checkTarget(s: *Sema) void {
+        const root_mod = s.modules[s.root];
+        if (unsupportedWasm(root_mod.name)) {
+            s.diags.err("TGT_UNSUPPORTED", .{ .file = root_mod.file }, "{s} does not work in WebAssembly", .{root_mod.name});
+        }
+        for (s.modules, 0..) |*m, i| {
+            if (s.isStd(@intCast(i))) continue;
+            for (m.imports.values()) |*im| {
+                const name = s.modules[im.module].name;
+                if (unsupportedWasm(name)) {
+                    im.used = true;
+                    s.diags.err("TGT_UNSUPPORTED", im.span, "{s} does not work in WebAssembly", .{name});
+                }
+            }
+        }
     }
 
     fn wholeLine(s: *Sema, span: Span) Span {

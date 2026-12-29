@@ -11,12 +11,13 @@ const tir = @import("tir.zig");
 const sema = @import("sema.zig");
 const check = @import("check.zig");
 const constants = @import("constants.zig");
+const web = @import("web.zig");
 const Type = types.Type;
 const Node = tir.Node;
 const Sema = sema.Sema;
 const Buf = std.ArrayList(u8);
 
-pub const Options = struct { tests: bool = false, filter: ?[]const u8 = null };
+pub const Options = struct { tests: bool = false, filter: ?[]const u8 = null, target: types.Target = .native };
 
 pub const Output = struct { code: []const u8, libs: []const []const u8 };
 
@@ -645,11 +646,13 @@ const Gen = struct {
                 if (b.body.ty != .never) f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
                 f.popFrame(false);
                 g.put(&g.bodies, "static {s} test_{d}(void) {{\n{s}}}\n", .{ ret, i, f.w.items });
-                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} fprintf(stderr, \"%s: error: %.*s\\n\", sq_failed_at->at, (int)m.len, m.ptr); exit(1); }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_) });
+                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} sq_test_fail(m); sq_str_drop(m); {s} }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_), g.dropText(b.ret, "r") });
                 const p = s.diags.pos(t.decl.span.file, t.decl.span.start);
                 g.put(&table, "    {{{s}, {s}, run_{d}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i });
             }
             g.put(&main, "static const SqTest tests[] = {{\n{s}    {{0, 0, 0}},\n}};\n\nint main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}}\n", .{table.items});
+        } else if (o.target == .web) {
+            g.webProgram(&main);
         } else {
             const id = s.inst(s.main.?, &.{});
             const name = g.function(id);
@@ -687,6 +690,168 @@ const Gen = struct {
         }
         g.put(&g.protos, "static void init_constants(void);\n", .{});
         g.put(&g.bodies, "static void init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
+    }
+
+    fn webProgram(g: *Gen, out: *Buf) void {
+        const s = g.s;
+        out.appendSlice(g.a,
+            \\static struct {
+            \\    int32_t tag;
+            \\    uint32_t ptr;
+            \\    uint32_t len;
+            \\    int64_t i;
+            \\    double f;
+            \\    SqStr own_str;
+            \\    SqVec *own_vec;
+            \\} sq_web_ret;
+            \\
+            \\__attribute__((export_name("sq_web_init"))) void sq_web_init(void) {
+            \\    sq_start(0, 0);
+            \\    init_constants();
+            \\}
+            \\__attribute__((export_name("sq_web_alloc"))) uint32_t sq_web_alloc(uint32_t n) {
+            \\    return (uint32_t)(uintptr_t)sq_alloc(n ? n : 1);
+            \\}
+            \\__attribute__((export_name("sq_web_free"))) void sq_web_free(uint32_t p) {
+            \\    free((void *)(uintptr_t)p);
+            \\}
+            \\__attribute__((export_name("sq_web_clear"))) void sq_web_clear(void) {
+            \\    sq_str_drop(sq_web_ret.own_str);
+            \\    sq_vec_drop(sq_web_ret.own_vec, &sq_t_u8);
+            \\    memset(&sq_web_ret, 0, sizeof sq_web_ret);
+            \\}
+            \\__attribute__((export_name("sq_web_tag"))) int32_t sq_web_tag(void) { return sq_web_ret.tag; }
+            \\__attribute__((export_name("sq_web_ptr"))) uint32_t sq_web_ptr(void) { return sq_web_ret.ptr; }
+            \\__attribute__((export_name("sq_web_len"))) uint32_t sq_web_len(void) { return sq_web_ret.len; }
+            \\__attribute__((export_name("sq_web_i64"))) int64_t sq_web_i64(void) { return sq_web_ret.i; }
+            \\__attribute__((export_name("sq_web_f64"))) double sq_web_f64(void) { return sq_web_ret.f; }
+            \\static SqStr sq_web_take_str(uint32_t p, uint32_t n) {
+            \\    if (!n) return SQ_LIT("");
+            \\    SqStr s = sq_str_new((const char *)(uintptr_t)p, n);
+            \\    free((void *)(uintptr_t)p);
+            \\    return s;
+            \\}
+            \\static SqVec *sq_web_take_bytes(uint32_t p, uint32_t n) {
+            \\    if (!n) return 0;
+            \\    SqVec *v = sq_bytes_new((const void *)(uintptr_t)p, n);
+            \\    free((void *)(uintptr_t)p);
+            \\    return v;
+            \\}
+            \\
+        ) catch oom();
+
+        for (web.collect(s)) |ex| {
+            const inst_id = s.inst(ex.fn_id, &.{});
+            const target = g.function(inst_id);
+            const fn_ret_ty = s.fns.items[ex.fn_id].ret;
+            const c_ret: []const u8 = if (ex.ret.direct()) ex.ret.base.wasmCType() else if (ex.ret.wrap == .plain) "void" else "int32_t";
+            var ps: Buf = .empty;
+            for (ex.params, 0..) |p, i| {
+                if (i > 0) g.put(&ps, ", ", .{});
+                if (p.base.isBuf()) g.put(&ps, "uint32_t p{d}, uint32_t n{d}", .{ i, i }) else g.put(&ps, "{s} a{d}", .{ p.base.wasmCType(), i });
+            }
+            g.put(out, "__attribute__((export_name(\"sqw_{s}\"))) {s} sqw_{s}({s}) {{\n", .{ ex.name, c_ret, ex.name, if (ps.items.len == 0) "void" else ps.items });
+            if (!ex.ret.direct()) g.put(out, "    sq_web_clear();\n", .{});
+            var call_args: Buf = .empty;
+            for (ex.params, 0..) |p, i| {
+                if (i > 0) g.put(&call_args, ", ", .{});
+                switch (p.base) {
+                    .str => {
+                        g.put(out, "    SqStr s{d} = sq_web_take_str(p{d}, n{d});\n", .{ i, i, i });
+                        g.put(&call_args, "s{d}", .{i});
+                    },
+                    .bytes => {
+                        g.put(out, "    SqVec *v{d} = sq_web_take_bytes(p{d}, n{d});\n", .{ i, i, i });
+                        g.put(&call_args, "v{d}", .{i});
+                    },
+                    .bool_ => g.put(&call_args, "(bool)a{d}", .{i}),
+                    .i64, .f64 => g.put(&call_args, "a{d}", .{i}),
+                    else => g.put(&call_args, "({s})a{d}", .{ p.base.cType(), i }),
+                }
+            }
+            if (fn_ret_ty == .unit or fn_ret_ty == .never) {
+                g.put(out, "    {s}({s});\n", .{ target, call_args.items });
+            } else {
+                g.put(out, "    {s} r = {s}({s});\n", .{ g.cType(fn_ret_ty), target, call_args.items });
+            }
+            for (ex.params, 0..) |p, i| {
+                if (p.base == .str) g.put(out, "    sq_str_drop(s{d});\n", .{i});
+                if (p.base == .bytes) g.put(out, "    sq_vec_drop(v{d}, &sq_t_u8);\n", .{i});
+            }
+            g.put(out, "    fflush(stdout);\n", .{});
+            switch (ex.ret.wrap) {
+                .plain => switch (ex.ret.base) {
+                    .unit => {},
+                    .bool_ => g.put(out, "    return r ? 1 : 0;\n", .{}),
+                    .i8, .i16, .i32, .u8, .u16, .u32 => g.put(out, "    return (int32_t)r;\n", .{}),
+                    .i64, .f64 => g.put(out, "    return r;\n", .{}),
+                    .u64 => g.put(out, "    return (int64_t)r;\n", .{}),
+                    .str => g.put(out, "    sq_web_ret.own_str = r; sq_web_ret.ptr = (uint32_t)(uintptr_t)r.ptr; sq_web_ret.len = (uint32_t)r.len;\n", .{}),
+                    .bytes => g.put(out, "    sq_web_ret.own_vec = r; sq_web_ret.ptr = r ? (uint32_t)(uintptr_t)r->data : 0; sq_web_ret.len = (uint32_t)sq_vec_len(r);\n", .{}),
+                },
+                .option => {
+                    g.put(out, "    if (r.tag != 0) {{ sq_web_ret.tag = 2; return 2; }}\n", .{});
+                    g.webStoreVal(out, ex.ret.base, "r.u.v0.p0");
+                    g.put(out, "    return 0;\n", .{});
+                },
+                .result => {
+                    const arrow: []const u8 = if (g.boxed(fn_ret_ty, ex.ret.err_ty)) "->v" else "";
+                    g.put(out, "    if (r.tag != 0) {{ SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0{s}, {s}, false); {s} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }}\n", .{ arrow, g.desc(ex.ret.err_ty), g.dropText(fn_ret_ty, "r") });
+                    g.webStoreVal(out, ex.ret.base, "r.u.v0.p0");
+                    g.put(out, "    return 0;\n", .{});
+                },
+            }
+            g.put(out, "}}\n", .{});
+        }
+
+        if (s.main) |m| {
+            const id = s.inst(m, &.{});
+            const name = g.function(id);
+            const ret = s.fns.items[m].ret;
+            out.appendSlice(g.a,
+                \\static void sq_web_argv_free(void) {
+                \\    for (int i = 0; i < sq_argc; i++) free(sq_argv[i]);
+                \\    free(sq_argv);
+                \\    sq_argv = 0;
+                \\    sq_argc = 0;
+                \\}
+                \\__attribute__((export_name("sq_web_arg_init"))) void sq_web_arg_init(int32_t n) {
+                \\    sq_web_argv_free();
+                \\    sq_argc = n;
+                \\    sq_argv = sq_alloc((size_t)(n + 1) * sizeof(char *));
+                \\    memset(sq_argv, 0, (size_t)(n + 1) * sizeof(char *));
+                \\}
+                \\__attribute__((export_name("sq_web_arg_set"))) void sq_web_arg_set(int32_t i, uint32_t p, uint32_t n) {
+                \\    char *s = sq_alloc((size_t)n + 1);
+                \\    if (n) { memcpy(s, (const void *)(uintptr_t)p, n); free((void *)(uintptr_t)p); }
+                \\    s[n] = 0;
+                \\    sq_argv[i] = s;
+                \\}
+                \\__attribute__((export_name("sqw_main"))) int32_t sqw_main(void) {
+                \\    int32_t code = 0;
+                \\
+            ) catch oom();
+            if (ret == .i64) {
+                g.put(out, "    int64_t r = {s}();\n    code = r >= 0 && r <= 255 ? (int32_t)r : 255;\n", .{name});
+            } else if (s.adtOf(ret)) |a| {
+                g.put(out, "    {s} r = {s}();\n    if (r.tag != 0) {{ SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0, {s}, false); fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} code = 1; }}\n", .{ g.cType(ret), name, g.desc(a.args[1]), g.dropText(ret, "r") });
+                if (a.args[0] == .i64) g.put(out, "    else code = r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int32_t)r.u.v0.p0 : 255;\n", .{});
+            } else {
+                g.put(out, "    {s}();\n", .{name});
+            }
+            g.put(out, "    fflush(stdout);\n    sq_web_argv_free();\n    return code;\n}}\n", .{});
+        }
+    }
+
+    fn webStoreVal(g: *Gen, out: *Buf, base: web.Base, expr: []const u8) void {
+        switch (base) {
+            .unit => {},
+            .bool_ => g.put(out, "    sq_web_ret.i = {s} ? 1 : 0;\n", .{expr}),
+            .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64 => g.put(out, "    sq_web_ret.i = (int64_t){s};\n", .{expr}),
+            .f64 => g.put(out, "    sq_web_ret.f = {s};\n", .{expr}),
+            .str => g.put(out, "    sq_web_ret.own_str = {s}; sq_web_ret.ptr = (uint32_t)(uintptr_t){s}.ptr; sq_web_ret.len = (uint32_t){s}.len;\n", .{ expr, expr, expr }),
+            .bytes => g.put(out, "    sq_web_ret.own_vec = {s}; sq_web_ret.ptr = {s} ? (uint32_t)(uintptr_t){s}->data : 0; sq_web_ret.len = (uint32_t)sq_vec_len({s});\n", .{ expr, expr, expr, expr }),
+        }
     }
 };
 

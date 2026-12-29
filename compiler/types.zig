@@ -4,6 +4,16 @@ const Allocator = std.mem.Allocator;
 
 pub const Effects = u16;
 
+pub const Target = enum {
+    native,
+    wasm,
+    web,
+
+    pub fn isWasm(t: Target) bool {
+        return t == .wasm or t == .web;
+    }
+};
+
 pub const effect_names = [_][]const u8{ "alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time" };
 /// `!any`: whatever the callback does. Only a parameter's type can have it.
 pub const any_effect: Effects = 1 << 15;

@@ -1,8 +1,12 @@
 // The part of the runtime every program needs.
 #include "squid.h"
+#include <fcntl.h>
+#ifdef __wasi__
+#include <sys/stat.h>
+#else
 #include <sys/wait.h>
 #include <sys/resource.h>
-#include <fcntl.h>
+#endif
 
 #define SQ_STRINGIZE(x) #x
 #define SQ_STRINGIZE2(x) SQ_STRINGIZE(x)
@@ -18,7 +22,17 @@ _Thread_local const SqSite *sq_site;
 
 // ---- traps
 
+#ifdef SQ_WEB
+static SqStr sq_web_trap_msg;
+__attribute__((export_name("sq_web_trap_ptr"))) uint32_t sq_web_trap_ptr(void) { return (uint32_t)(uintptr_t)sq_web_trap_msg.ptr; }
+__attribute__((export_name("sq_web_trap_len"))) uint32_t sq_web_trap_len(void) { return (uint32_t)sq_web_trap_msg.len; }
+#endif
+#ifdef __wasi__
+static const SqTest *sq_cur_test;
+#endif
+
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
+#ifndef __wasi__
     // Another thread may be stuck in a `print` that nobody reads. It cannot hold up the end for long.
     for (int i = 0; i < 100; i++) {
         if (!ftrylockfile(stdout)) {
@@ -27,6 +41,9 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
         }
         usleep(10000);
     }
+#else
+    fflush(stdout);
+#endif
     // One write, so that threads do not mix their last words.
     SqStr b = {0};
     if (site) {
@@ -39,9 +56,27 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
         sq_str_append(&b, SQ_LIT("\n  in "));
         sq_str_append(&b, sq_str_z(site->fn));
     }
+#ifdef SQ_WEB
+    sq_str_drop(sq_web_trap_msg);
+    sq_web_trap_msg = b;
+    __builtin_trap();
+#else
     sq_str_append(&b, SQ_LIT("\n"));
+#ifdef __wasi__
+    if (sq_cur_test) {
+        printf("FAIL %s\n     %s\n", sq_cur_test->name, sq_cur_test->at);
+        fflush(stdout);
+        if (write(2, b.ptr, (size_t)b.len) < 0) {}
+        _exit(1);
+    }
+#endif
     if (write(2, b.ptr, (size_t)b.len) < 0) {}
+#ifdef __wasi__
+    __builtin_trap();
+#else
     _exit(134);
+#endif
+#endif
 }
 
 void sq_trap(const SqSite *site, const char *what) { sq_die(site, "trap: ", sq_str_z(what)); }
@@ -124,8 +159,17 @@ void sq_handle_free(void *p, const SqType *t SQ_UNUSED) { ((SqHandle *)p)->drop(
 
 static uint64_t sq_seed;
 static inline uint64_t sq_mix(uint64_t a, uint64_t b) {
+#ifdef __SIZEOF_INT128__
     __uint128_t r = (__uint128_t)a * b;
     return (uint64_t)r ^ (uint64_t)(r >> 64);
+#else
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+    uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+    uint64_t lo = (p0 & 0xffffffffu) | (mid << 32);
+    uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return lo ^ hi;
+#endif
 }
 static inline uint64_t sq_read64(const uint8_t *p) {
     uint64_t v;
@@ -153,6 +197,7 @@ uint64_t sq_hash_bytes(const void *data, size_t n, uint64_t h) {
 
 SqStr sq_str_new(const char *p, int64_t n) {
     if (n == 0) return (SqStr){0, "", 0};
+    if (SQ_UNLIKELY(n < 0 || (uint64_t)n > SIZE_MAX - sizeof(SqStrBuf) - 1)) sq_trap(sq_site, "out of memory");
     SqStrBuf *b = sq_alloc(sizeof(SqStrBuf) + (size_t)n);
     b->h.rc = 1;
     b->cap = n;
@@ -173,10 +218,14 @@ int sq_str_cmp(SqStr a, SqStr b) {
 }
 char *sq_str_grow(SqStr *s, int64_t n) {
     SqStrBuf *b = (SqStrBuf *)s->buf;
+    if (SQ_UNLIKELY(n < 0 || s->len > INT64_MAX - n)) sq_trap(sq_site, "out of memory");
     int64_t want = s->len + n;
+    uint64_t max = SIZE_MAX - sizeof(SqStrBuf) - 1;
+    if (SQ_UNLIKELY((uint64_t)want > max)) sq_trap(sq_site, "out of memory");
     if (b && sq_unique(&b->h) && (s->ptr - b->data) + want <= b->cap) return (char *)s->ptr + s->len;
     int64_t cap = want < 32 ? 32 : want;
     if (cap < s->len * 2) cap = s->len * 2;
+    if ((uint64_t)cap > max) cap = (int64_t)max;
     if (b && sq_unique(&b->h) && s->ptr == b->data) {
         b = sq_realloc(b, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
@@ -846,6 +895,7 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
 static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     if (cap > INT32_MAX / 2) sq_trap(sq_site, "a `HashMap` holds a billion entries at most");
     uint32_t va = (k->size + 7) & ~7u, stride = (va + v->size + 7) & ~7u;
+    if (SQ_UNLIKELY(cap < 0 || (uint64_t)cap > (SIZE_MAX - sizeof(SqMap)) / stride)) sq_trap(sq_site, "out of memory");
     SqMap *m = sq_alloc(sizeof(SqMap) + (size_t)cap * stride);
     m->h.rc = 1;
     m->len = 0;
@@ -1024,6 +1074,111 @@ _Noreturn static void sqx_panic_above(SqStr s) { sq_die(sq_site, "panic: ", s); 
 
 // ---- starting and stopping
 
+static double sq_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+#ifdef SQ_LEAKS
+static int64_t sq_live_before;
+static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
+#else
+static void sq_leaks_from_here(void) {}
+#endif
+/// Text that did not get out is a failure, also when it was lost long ago.
+static int sq_flush(int code) { return (fflush(stdout) || ferror(stdout)) && code == 0 ? 1 : code; }
+int sq_finish(int code) {
+#ifdef SQ_LEAKS
+    // Threads that nobody waited for still hold what they work with.
+    if (!sq_tasks && sq_live != sq_live_before) {
+        fflush(stdout);
+        fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
+        code = 99;
+    }
+#endif
+    code = sq_flush(code);
+    // Threads may still run. `exit` would clean up C libraries that they are using.
+    if (sq_threads) _exit(code);
+    return code;
+}
+
+const SqSite *sq_failed_at;
+
+#ifdef __wasi__
+char *sq_mkdtemp(char *tmpl) {
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX")) { errno = EINVAL; return 0; }
+    static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    for (int tries = 0; tries < 100; tries++) {
+        uint8_t r[6];
+        arc4random_buf(r, sizeof r);
+        for (int i = 0; i < 6; i++) tmpl[len - 6 + i] = alpha[r[i] % 36];
+        if (mkdir(tmpl, 0700) == 0) return tmpl;
+        if (errno != EEXIST) return 0;
+    }
+    errno = EEXIST;
+    return 0;
+}
+void sq_start(int argc, char **argv) {
+    sq_argc = argc;
+    sq_argv = argv;
+    arc4random_buf(&sq_seed, sizeof sq_seed);
+}
+static bool sq_test_failed;
+static SqStr sq_test_err;
+void sq_test_fail(SqStr msg) {
+    sq_test_failed = true;
+    sq_str_drop(sq_test_err);
+    sq_test_err = (SqStr){0};
+    if (sq_failed_at) {
+        sq_str_append(&sq_test_err, sq_str_z(sq_failed_at->at));
+        sq_str_append(&sq_test_err, SQ_LIT(": error: "));
+    }
+    sq_str_append(&sq_test_err, msg);
+}
+int sq_run_tests(const SqTest *tests, int n) {
+    int failed = 0;
+    double begin = sq_seconds();
+    for (int i = 0; i < n; i++) {
+        sq_test_failed = false;
+        sq_cur_test = &tests[i];
+        sq_leaks_from_here();
+        double start = sq_seconds();
+        tests[i].run();
+        double end = sq_seconds();
+        sq_cur_test = 0;
+        bool ok = !sq_test_failed;
+#ifdef SQ_LEAKS
+        int64_t leaked = sq_live - sq_live_before;
+        if (ok && leaked != 0) ok = false;
+#endif
+        printf("%s %s (%.0f ms)\n", ok ? "ok  " : "FAIL", tests[i].name, (end - start) * 1000);
+        if (!ok) {
+            failed++;
+            printf("     %s\n", tests[i].at);
+            if (sq_test_failed) printf("     | %.*s\n", (int)sq_test_err.len, sq_test_err.ptr);
+#ifdef SQ_LEAKS
+            else printf("     | leak: %" PRId64 " blocks\n", leaked);
+#endif
+        }
+        fflush(stdout);
+    }
+    sq_str_drop(sq_test_err);
+    sq_test_err = (SqStr){0};
+    printf("%d passed, %d failed (%.2f s)\n", n - failed, failed, sq_seconds() - begin);
+    fflush(stdout);
+    return failed ? 1 : 0;
+}
+#else
+char *sq_mkdtemp(char *tmpl) {
+    char *dir;
+    do {
+        size_t len = strlen(tmpl);
+        if (len >= 6) memcpy(tmpl + len - 6, "XXXXXX", 7);
+        dir = mkdtemp(tmpl);
+    } while (!dir && errno == EINTR);
+    return dir;
+}
 static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED) {
     static const char m[] = "trap: stack overflow, most likely a function that calls itself without end\n";
     if (write(2, m, sizeof m - 1) < 0) {}
@@ -1059,37 +1214,13 @@ void sq_start(int argc, char **argv) {
     sigaction(SIGSEGV, &sa, 0);
     sigaction(SIGBUS, &sa, 0);
 }
-#ifdef SQ_LEAKS
-static int64_t sq_live_before;
-static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
-#else
-static void sq_leaks_from_here(void) {}
-#endif
-/// Text that did not get out is a failure, also when it was lost long ago.
-static int sq_flush(int code) { return (fflush(stdout) || ferror(stdout)) && code == 0 ? 1 : code; }
-int sq_finish(int code) {
-#ifdef SQ_LEAKS
-    // Threads that nobody waited for still hold what they work with.
-    if (!sq_tasks && sq_live != sq_live_before) {
-        fflush(stdout);
-        fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
-        code = 99;
-    }
-#endif
-    code = sq_flush(code);
-    // Threads may still run. `exit` would clean up C libraries that they are using.
-    if (sq_threads) _exit(code);
-    return code;
+void sq_test_fail(SqStr msg) {
+    fprintf(stderr, "%s: error: %.*s\n", sq_failed_at->at, (int)msg.len, msg.ptr);
+    exit(1);
 }
 
 // ---- tests: each in a process of its own, several at a time
 
-static double sq_seconds(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
-}
-const SqSite *sq_failed_at;
 int sq_run_tests(const SqTest *tests, int n) {
     typedef struct { pid_t pid; int out; double start, end; int status; } Run;
     Run *r = calloc((size_t)n + 1, sizeof *r);
@@ -1156,3 +1287,4 @@ int sq_run_tests(const SqTest *tests, int n) {
     free(r);
     return failed ? 1 : 0;
 }
+#endif

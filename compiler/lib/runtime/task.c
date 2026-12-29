@@ -1,5 +1,99 @@
 #include "squid.h"
 
+#ifdef __wasi__
+
+// Single-threaded WebAssembly: no threads, but Mutex, Channel and Event work on one thread.
+static void sq_task_sleep(double seconds) {
+    if (!(seconds > 0)) return;
+    if (seconds > 3e7) seconds = 3e7;
+    time_t whole = (time_t)seconds;
+    struct timespec ts = {whole, (long)((seconds - whole) * 1e9)};
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+}
+static SqHandle *sqx_task__spawn(SqFn f SQ_UNUSED, const SqSite *site) { sq_trap(site, "threads do not work in WebAssembly"); }
+static void sqx_task__join(SqHandle *h SQ_UNUSED, const SqSite *site) { sq_trap(site, "threads do not work in WebAssembly"); }
+static int64_t sqx_task_cores(void) { return 1; }
+
+static void sq_mutex_drop(SqHandle *h) {
+    SqMutex *m = (SqMutex *)h;
+    sq_drop_as(m->type, m->value);
+    free(m);
+}
+static SqHandle *sqx_task__mutex(void *x, const SqType *t) {
+    SqMutex *m = sq_handle_new(sizeof *m + t->size, sq_mutex_drop);
+    m->type = t;
+    memcpy(m->value, x, t->size);
+    return &m->h;
+}
+static void sqx_task__lock(SqHandle *h, const SqSite *site) {
+    SqMutex *m = (SqMutex *)h;
+    if (m->locked) sq_trap(site, "this thread holds the lock already");
+    m->locked = true;
+}
+static void sqx_task__unlock(SqHandle *h) { ((SqMutex *)h)->locked = false; }
+
+typedef struct {
+    SqHandle h;
+    const SqType *type;
+    char *ring;
+    int64_t room, first, n;
+    bool closed;
+} SqChannel;
+
+static void sq_channel_drop(SqHandle *h) {
+    SqChannel *c = (SqChannel *)h;
+    for (int64_t i = 0; i < c->n; i++) sq_drop_as(c->type, c->ring + (c->first + i) % c->room * c->type->size);
+    free(c->ring);
+    free(c);
+}
+static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const SqType *t) {
+    if (room > 1 << 24) room = 1 << 24;
+    SqChannel *c = sq_handle_new(sizeof *c, sq_channel_drop);
+    c->type = t;
+    c->room = room;
+    c->ring = sq_alloc((size_t)room * t->size);
+    return &c->h;
+}
+static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
+    SqChannel *c = (SqChannel *)h;
+    if (c->closed) return false;
+    if (c->n == c->room) sq_trap(sq_site, "cannot send to a full channel without threads");
+    memcpy(c->ring + (c->first + c->n++) % c->room * t->size, x, t->size);
+    sq_retain_as(t, x);
+    return true;
+}
+static bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t) {
+    SqChannel *c = (SqChannel *)h;
+    sq_vec_own(out, 1, t);
+    if (c->n == 0) {
+        if (c->closed || seconds == 0) return false;
+        if (seconds < 0) sq_trap(sq_site, "cannot wait on an empty channel without threads");
+        sq_task_sleep(seconds);
+        return false;
+    }
+    memcpy((*out)->data + (*out)->len++ * t->size, c->ring + c->first * t->size, t->size);
+    c->first = (c->first + 1) % c->room;
+    c->n--;
+    return true;
+}
+static void sqx_task__close(SqHandle *h) { ((SqChannel *)h)->closed = true; }
+
+typedef struct {
+    SqHandle h;
+    bool set;
+} SqEvent;
+
+static void sq_event_drop(SqHandle *h) { free(h); }
+static SqHandle *sqx_task__event(void) { return sq_handle_new(sizeof(SqEvent), sq_event_drop); }
+static void sqx_task__set(SqHandle *h) { ((SqEvent *)h)->set = true; }
+static bool sqx_task__wait(SqHandle *h, double seconds) {
+    SqEvent *e = (SqEvent *)h;
+    if (!e->set && seconds > 0) sq_task_sleep(seconds);
+    return e->set;
+}
+
+#else
+
 // ---- time limits
 
 /// The moment `seconds` from now, by the clock that nobody sets. More than a year counts as forever.
@@ -229,3 +323,4 @@ static bool sqx_task__wait(SqHandle *h, double seconds) {
     pthread_mutex_unlock(&e->lock);
     return set;
 }
+#endif
