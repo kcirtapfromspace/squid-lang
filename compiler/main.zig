@@ -477,7 +477,18 @@ const App = struct {
     }
 };
 
+/// Long chains (a thousand `+`, `else if` after `else if`) are deep trees, so the work is done on a
+/// large stack. Untouched pages of it cost nothing.
 pub fn main(init: std.process.Init) !void {
+    const t = try std.Thread.spawn(.{ .stack_size = 512 << 20 }, start, .{init});
+    t.join();
+}
+
+fn start(init: std.process.Init) void {
+    run(init) catch |e| App.fatal("{s}", .{@errorName(e)});
+}
+
+fn run(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     var app: App = .{ .a = a, .io = init.io, .env = init.environ_map, .diags = .{ .arena = a } };

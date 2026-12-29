@@ -362,7 +362,7 @@ pub fn i64.mod(self: i64, n: i64) -> i64 {
 }
 
 /// The quotient rounded down, which goes with `mod`.
-pub fn i64.div_floor(self: i64, n: i64) -> i64 { (self - self.mod(n)) / n }
+pub fn i64.div_floor(self: i64, n: i64) -> i64 { if self % n < 0 { self / n - 1 } else { self / n } }
 
 pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"
 pub extern fn i64.wrapping_mul(self: i64, x: i64) -> i64 from "squid"

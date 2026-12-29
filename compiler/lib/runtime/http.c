@@ -650,14 +650,7 @@ static void http_forget(HttpConn *c, const SqType *t, int fd) {
 }
 static void *http_worker(void *arg) {
     HttpServer *s = arg;
-    // Restore any signal stack installed by the thread runtime (including ASan).
-    stack_t prior;
-    if (sigaltstack(NULL, &prior) < 0) {
-        s->error = errno;
-        s->stop = true;
-        return NULL;
-    }
-    sq_guard_stack();
+    void *stack = sq_guard_stack();
     int cap = 32, n = 1;
     struct pollfd *fds = sq_alloc(cap * sizeof *fds);
     HttpConn *cs = sq_alloc(cap * sizeof *cs);
@@ -716,8 +709,7 @@ static void *http_worker(void *arg) {
     for (int i = 1; i < n; i++) http_forget(cs + i, s->field, fds[i].fd);
     free(cs);
     free(fds);
-    stack_t old;
-    if (!sigaltstack(&prior, &old) && old.ss_sp != prior.ss_sp) free(old.ss_sp);
+    sq_unguard_stack(stack);
     return NULL;
 }
 // Install process-wide signal handlers while at least one server is running.

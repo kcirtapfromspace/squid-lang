@@ -1,0 +1,32 @@
+// Types written at a call, and closures whose type fills in what the call left open.
+import "std/json"
+
+fn pick<A, B>(a: A, b: B) -> B {
+    let _ = a
+    b
+}
+fn empty<T>() -> Vec(T) { [] }
+fn attempt<T>(f: fn() !any -> Result(T, str)) -> Result(T, str) { f() }
+struct Config { port: i64 = 80 }
+
+fn main() !io !alloc -> Result(unit) {
+    print(json.decode<i64>("1")? + 1)
+    print(json.decode<Vec(HashMap(str, f64))>("[{\"a\": 1.5}]")?)
+    print(json.decode<Config>("{}")?.port)
+    print(empty<fn(i64) -> i64>().len())
+    print(pick<str, Vec(i64)>("a", [1, 2]))
+    print([1, 2].map<str>(|x| "${x}!"))
+    // Still comparisons.
+    let a = 1
+    let b = 2
+    let c = 3
+    print(a < b && c > (a + b))
+    print(pick(a < b, c > (b)))
+    let r = attempt(|| -> Result(i64, str) { .ok(4) })
+    print(r)
+    let s = attempt(|| r)
+    print(s)
+    print((-9223372036854775807 - 1).div_floor(3))
+    print("${"${"${a}"}"}")
+    .ok
+}

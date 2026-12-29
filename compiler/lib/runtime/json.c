@@ -245,8 +245,11 @@ static void *json_slot(void *p, const SqField *f) {
 static bool json_read(Json *, int64_t, void *, const SqType *);
 
 static bool json_struct(Json *j, int64_t i, void *p, const SqType *t) {
-    int64_t local[64], *fields = t->n <= 64 ? local : sq_alloc(t->n * sizeof(int64_t));
-    memset(fields, 0, t->n * sizeof(int64_t));
+    // Where each field's value is, and after those a bit for each that has one.
+    size_t words = ((size_t)t->n + 63) / 64, room = ((size_t)t->n + words) * sizeof(int64_t);
+    int64_t local[66], *fields = t->n <= 64 ? local : sq_alloc(room);
+    memset(fields, 0, room);
+    uint64_t *given = (uint64_t *)fields + t->n;
     JsonToken *a = j->tokens;
     for (int64_t k = i + 1; k < a[i].next; k = a[k + 1].next) {
         for (int n = 0; n < t->n; n++) {
@@ -257,29 +260,23 @@ static bool json_struct(Json *j, int64_t i, void *p, const SqType *t) {
             }
         }
     }
-    uint64_t given = 0;
     bool ok = true;
     for (int n = 0; n < t->n; n++) {
         const SqField *f = t->fields + n;
         if (fields[n]) {
-            if (n < 64) given |= UINT64_C(1) << n;
+            given[n / 64] |= UINT64_C(1) << n % 64;
             ok = json_read(j, fields[n], json_slot(p, f), f->type);
-        } else if (n >= 64) {
-            j->pos = a[i].at;
-            if (json_option(f->type))
-                *(int32_t *)json_slot(p, f) = 1;
-            else
-                ok = json_fail(j, "missing field beyond compiler defaults limit");
         }
         if (!ok) {
             json_key_error(j, json_name(f));
             break;
         }
     }
+    int32_t lack = -1;
+    bool whole = ok && t->defaults(p, given, &lack);
     if (fields != local) free(fields);
     if (!ok) return false;
-    int32_t lack;
-    if (!t->defaults(p, given, &lack)) {
+    if (!whole) {
         j->pos = a[i].at;
         json_key_error(j, json_name(t->fields + lack));
         return json_fail(j, "missing required field");

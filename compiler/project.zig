@@ -28,6 +28,7 @@ pub const libs = [_]Lib{
     std_("bytes", false),
     std_("hash", true),
     std_("log", false),
+    std_("gzip", true),
     std_("json", true),
     std_("csv", false),
     std_("toml", false),

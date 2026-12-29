@@ -47,6 +47,8 @@ pub const Lexer = struct {
     end: u32,
     tokens: std.ArrayList(Token) = .empty,
     comments: std.ArrayList(Comment) = .empty,
+    /// How many strings we are inside of.
+    depth: u32 = 0,
 
     pub fn run(l: *Lexer) !void {
         var line_start: u32 = l.i;
@@ -98,7 +100,7 @@ pub const Lexer = struct {
                 if (l.at("\"\"\"")) {
                     const start = l.i;
                     l.i += 3;
-                    while (l.i < l.end and !l.at("\"\"\"")) l.skipStringPiece();
+                    while (l.i < l.end and !l.at("\"\"\"")) _ = l.skipStringPiece();
                     if (l.i >= l.end) return l.unclosed(start, .block_string);
                     l.i += 3;
                     return .block_string;
@@ -171,6 +173,13 @@ pub const Lexer = struct {
 
     fn string(l: *Lexer) Tag {
         const start = l.i;
+        l.depth += 1;
+        defer l.depth -= 1;
+        if (l.depth > 16) {
+            l.diags.err("LEX_TOO_DEEP", .{ .file = l.file, .start = start, .end = start + 1 }, "strings are inside each other 16 deep; give the inner ones names with `let`", .{});
+            l.i = l.end;
+            return .string;
+        }
         l.i += 1;
         while (l.i < l.end) {
             switch (l.source[l.i]) {
@@ -179,14 +188,15 @@ pub const Lexer = struct {
                     return .string;
                 },
                 '\n' => return l.unclosed(start, .string),
-                else => l.skipStringPiece(),
+                else => _ = l.skipStringPiece(),
             }
         }
         return l.unclosed(start, .string);
     }
 
-    /// One character, one escape, or one whole `${...}`, which may hold strings itself.
-    fn skipStringPiece(l: *Lexer) void {
+    /// One character, one escape, or one whole `${...}`, which may hold strings itself. False if that
+    /// is not closed.
+    pub fn skipStringPiece(l: *Lexer) bool {
         if (l.source[l.i] == '\\') {
             l.i = @min(l.i + 2, l.end);
         } else if (l.at("${")) {
@@ -202,9 +212,11 @@ pub const Lexer = struct {
                     l.i += 1;
                 },
                 '"' => _ = l.string(),
-                '\n' => return,
+                '\n' => return false,
                 else => l.i += 1,
             };
+            return depth == 0;
         } else l.i += 1;
+        return true;
     }
 };

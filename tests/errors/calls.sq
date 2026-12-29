@@ -1,0 +1,10 @@
+fn one<T>(x: T) -> T { x }
+fn plain(x: i64) -> i64 { x }
+
+fn main() !io {
+    print(one<i64, str>(1)) //~ TYP_ARITY
+    print(one<str>(1)) //~ TYP_MISMATCH
+    print(plain<i64>(1)) //~ TYP_ARITY
+    let f = |x: i64| x
+    print(f<i64>(1)) //~ TYP_NOT_GENERIC
+}

@@ -213,7 +213,7 @@ static int sql_rows(sqlite3_stmt *s, const SqType *t, SqVec **rows, bool one, Sq
         memset(p, 0, t->size);
         if (record) {
             int32_t lack;
-            if (!t->defaults(p, given, &lack)) {
+            if (!t->defaults(p, &given, &lack)) {
                 for (int i = 0; i < lack; i++)
                     if (cols[i] < 0) sq_drop_as(t->fields[i].type, p + t->fields[i].offset);
                 return sql_field_error(msg, "missing column: ", t->fields[lack].name);

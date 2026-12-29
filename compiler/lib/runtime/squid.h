@@ -118,8 +118,8 @@ struct SqType {
     const SqVariant *variants;
     const SqType *elem;
     const SqType *value;
-    /// Fills in the fields whose bit is not set. False if one has no default; its number goes to `lack`.
-    bool (*defaults)(void *, uint64_t given, int32_t *lack);
+    /// Fills in the fields whose bit is not set, 64 to a word. False if one has no default; its number goes to `lack`.
+    bool (*defaults)(void *, const uint64_t *given, int32_t *lack);
 };
 
 static inline void sq_retain_as(const SqType *t, const void *p) {

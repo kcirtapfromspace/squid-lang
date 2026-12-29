@@ -34,6 +34,9 @@ const Parser = struct {
     i: usize = 0,
     /// Column of the statement being read; see the note at the top. -1 inside parentheses.
     margin: i64 = 0,
+    /// How deep we are inside expressions, blocks, types and patterns.
+    depth: u32 = 0,
+    else_ifs: u32 = 0,
     /// In the header of `if`, `for`, `while` or `match`, where `{` starts the body.
     header: bool = false,
     semicolons: bool = false,
@@ -181,7 +184,7 @@ const Parser = struct {
     fn import(p: *Parser) Error!ast.Import {
         const start = p.next().start;
         const path_token = try p.expect(.string, "a path in quotes, such as \"std/fs\" or \"./flights\"");
-        const path = p.text(path_token)[1 .. p.text(path_token).len - 1];
+        const path = p.inside(path_token);
         const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
         const nm: Name = if (p.eat(.kw_as)) try p.name("a name for the import") else .{
             .text = if (std.mem.endsWith(u8, base, ".sq")) base[0 .. base.len - 3] else base,
@@ -203,7 +206,7 @@ const Parser = struct {
             const at = p.next();
             const title = try p.expect(.string, "the test's name in quotes");
             const body = try p.block();
-            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.text(title)[1 .. p.text(title).len - 1], .body = body } } };
+            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.inside(title), .body = body } } };
         }
         switch (t.tag) {
             .kw_fn, .kw_trusted, .kw_extern => return p.function(first.start, is_pub, doc, true),
@@ -316,7 +319,7 @@ const Parser = struct {
             if (!p.word("from")) return p.fail("PRS_EXPECTED", p.here(), "expected `from` and the C library's name, found {s}", .{p.describe(p.tok())});
             _ = p.next();
             const l = try p.expect(.string, "the C library's name in quotes");
-            lib = .{ .text = p.text(l)[1 .. p.text(l).len - 1], .span = p.span(l) };
+            lib = .{ .text = p.inside(l), .span = p.span(l) };
         }
         var contracts: std.ArrayList(ast.Contract) = .empty;
         while (p.is(.kw_requires) or p.is(.kw_ensures)) {
@@ -398,6 +401,8 @@ const Parser = struct {
     // ---- types
 
     fn typeExpr(p: *Parser) Error!*const ast.TypeExpr {
+        try p.enter();
+        defer p.depth -= 1;
         const start = p.tok().start;
         if (p.eat(.kw_fn)) {
             _ = try p.expect(.l_paren, "`(`");
@@ -437,6 +442,8 @@ const Parser = struct {
     // ---- statements
 
     fn block(p: *Parser) Error!*const ast.Block {
+        try p.enter();
+        defer p.depth -= 1;
         const save_margin = p.margin;
         const save_header = p.header;
         defer {
@@ -567,6 +574,8 @@ const Parser = struct {
     }
 
     fn onePattern(p: *Parser) Error!*const ast.Pattern {
+        try p.enter();
+        defer p.depth -= 1;
         const t = p.next();
         const at = p.span(t);
         switch (t.tag) {
@@ -702,8 +711,10 @@ const Parser = struct {
 
     fn binaryFrom(p: *Parser, first: *const Expr, min: u8) Error!*const Expr {
         var lhs = first;
+        var links: u32 = 0;
         while (level(p.tok().tag)) |l| {
             if (l.prec < min or !p.continues()) break;
+            try p.link(&links);
             // `??` groups to the right, and what follows may be `return`.
             const op = p.next();
             const rhs = try p.binary(if (l.op == .coalesce) l.prec else l.prec + 1);
@@ -715,7 +726,21 @@ const Parser = struct {
         return lhs;
     }
 
+    /// Everything that reads itself again passes here, so that no source can exhaust the stack.
+    fn enter(p: *Parser) Error!void {
+        p.depth += 1;
+        if (p.depth > 256) return p.fail("PRS_TOO_DEEP", p.here(), "this is nested too deeply; give parts of it names", .{});
+    }
+
+    /// The same for what goes on and on at one level. C compilers give up not far above this.
+    fn link(p: *Parser, n: *u32) Error!void {
+        n.* += 1;
+        if (n.* > 500) return p.fail("PRS_TOO_DEEP", p.here(), "this goes on for too long; give parts of it names", .{});
+    }
+
     fn unary(p: *Parser) Error!*const Expr {
+        try p.enter();
+        defer p.depth -= 1;
         const t = p.tok();
         switch (t.tag) {
             .minus => {
@@ -741,8 +766,10 @@ const Parser = struct {
     fn postfix(p: *Parser) Error!*const Expr {
         const start = p.tok().start;
         var e = try p.primary();
+        var links: u32 = 0;
         while (true) {
             const t = p.tok();
+            try p.link(&links);
             switch (t.tag) {
                 .dot => {
                     if (!p.continues()) break;
@@ -754,6 +781,17 @@ const Parser = struct {
                 .l_paren => {
                     if (t.first) break;
                     e = try p.expr_(start, .{ .call = .{ .callee = e, .args = try p.arguments() } });
+                },
+                .lt => {
+                    if (!p.startsTypes(e)) break;
+                    _ = p.next();
+                    var given: std.ArrayList(*const ast.TypeExpr) = .empty;
+                    while (true) {
+                        try given.append(p.arena, try p.typeExpr());
+                        if (!p.eat(.comma)) break;
+                    }
+                    _ = try p.expect(.gt, "`,` or `>`");
+                    e = try p.expr_(start, .{ .call = .{ .callee = e, .args = try p.arguments(), .types = given.items } });
                 },
                 .l_bracket => {
                     if (t.first) break;
@@ -775,6 +813,26 @@ const Parser = struct {
             }
         }
         return e;
+    }
+
+    /// Whether `<` opens types, as in `json.decode<Config>(text)`: it touches the name before it, only
+    /// what can be in a type follows, and `>` touches the parenthesis.
+    fn startsTypes(p: *Parser, e: *const Expr) bool {
+        if (e.kind != .ident and e.kind != .field) return false;
+        if (p.tok().start != e.span.end) return false;
+        var i = p.i + 1;
+        var depth: u32 = 0;
+        while (i + 1 < p.tokens.len) : (i += 1) switch (p.tokens[i].tag) {
+            .ident, .dot, .comma, .kw_fn, .kw_mut, .arrow, .bang => {},
+            .l_paren => depth += 1,
+            .r_paren => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .gt => return depth == 0 and i > p.i + 1 and p.tokens[i + 1].tag == .l_paren and p.tokens[i + 1].start == p.tokens[i].end,
+            else => return false,
+        };
+        return false;
     }
 
     fn isTypePath(e: *const Expr) bool {
@@ -920,7 +978,9 @@ const Parser = struct {
                     _ = p.next();
                     const at = p.tok().start;
                     if (p.is(.kw_if)) {
+                        try p.link(&p.else_ifs);
                         else_ = try p.primary();
+                        p.else_ifs -= 1;
                     } else {
                         const b = try p.block();
                         else_ = try p.expr_(at, .{ .block = b });
@@ -978,6 +1038,12 @@ const Parser = struct {
     }
 
     // ---- strings
+
+    /// A plain string without its quotes. One that is never closed has been reported.
+    fn inside(p: *Parser, t: Token) []const u8 {
+        const s = p.text(t);
+        return if (s.len < 2) "" else s[1 .. s.len - 1];
+    }
 
     fn stringParts(p: *Parser, t: Token) Error![]const ast.Part {
         const quotes: u32 = if (t.tag == .block_string) 3 else 1;
@@ -1040,33 +1106,14 @@ const Parser = struct {
                     try parts.append(p.arena, .{ .text = try p.arena.dupe(u8, out.items) });
                     out.clearRetainingCapacity();
                 }
-                // Find where it ends the way the lexer did, then read what is inside.
-                var lx: lexer.Lexer = .{ .arena = p.arena, .source = p.source, .file = p.file, .diags = p.diags, .i = i + 2, .end = end };
-                var depth: u32 = 1;
-                var j = i + 2;
-                while (j < end and depth > 0) : (j += 1) switch (p.source[j]) {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    '"' => {
-                        j += 1;
-                        while (j < end and p.source[j] != '"') : (j += 1) if (p.source[j] == '\\') {
-                            j += 1;
-                        } else if (p.source[j] == '$' and j + 1 < end and p.source[j + 1] == '{') {
-                            var inner: u32 = 1;
-                            j += 2;
-                            while (j < end and inner > 0) : (j += 1) {
-                                if (p.source[j] == '{') inner += 1;
-                                if (p.source[j] == '}') inner -= 1;
-                            }
-                            j -= 1;
-                        };
-                    },
-                    else => {},
-                };
-                if (depth > 0) return p.fail("PRS_INTERPOLATION", .{ .file = p.file, .start = i, .end = i + 2 }, "this `${{` is never closed; write `\\$` for a plain dollar sign", .{});
+                var lx: lexer.Lexer = .{ .arena = p.arena, .source = p.source, .file = p.file, .diags = p.diags, .i = i, .end = end };
+                const closed = lx.skipStringPiece();
+                const j = lx.i;
+                if (!closed) return p.fail("PRS_INTERPOLATION", .{ .file = p.file, .start = i, .end = i + 2 }, "this `${{` is never closed; write `\\$` for a plain dollar sign", .{});
+                lx.i = i + 2;
                 lx.end = j - 1;
                 try lx.run();
-                var sub: Parser = .{ .arena = p.arena, .source = p.source, .file = p.file, .diags = p.diags, .tokens = lx.tokens.items, .comments = &.{}, .margin = -1 };
+                var sub: Parser = .{ .arena = p.arena, .source = p.source, .file = p.file, .diags = p.diags, .tokens = lx.tokens.items, .comments = &.{}, .margin = -1, .depth = p.depth + 1 };
                 if (sub.is(.eof)) return p.fail("PRS_INTERPOLATION", .{ .file = p.file, .start = i, .end = j }, "there is nothing between the braces", .{});
                 const e = try sub.expression();
                 if (!sub.is(.eof)) return p.fail("PRS_INTERPOLATION", sub.here(), "expected `}}`, found {s}", .{sub.describe(sub.tok())});

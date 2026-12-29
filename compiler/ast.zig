@@ -161,7 +161,7 @@ pub const Expr = struct {
         index: struct { obj: *const Expr, index: *const Expr },
         /// Only in `for` headers and inside an index.
         range: struct { from: *const Expr, to: *const Expr },
-        call: struct { callee: *const Expr, args: []const Arg },
+        call: struct { callee: *const Expr, args: []const Arg, types: []const *const TypeExpr = &.{} },
         /// `.some(x)`: the enum comes from the context.
         dot: struct { name: Name, args: ?[]const Arg },
         struct_lit: struct { path: *const Expr, fields: []const FieldInit },

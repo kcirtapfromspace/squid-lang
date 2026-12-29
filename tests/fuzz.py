@@ -7,7 +7,7 @@ sanitizers and the leak count, and must print what the model prints.
 
     tests/fuzz.py [COUNT] [FIRST_SEED]
 """
-import concurrent.futures as cf, copy, os, pathlib, random, subprocess, sys, tempfile
+import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile, threading
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -65,8 +65,28 @@ class Trap(Exception):
     pass
 
 
-class Early(Exception):
+class TooBig(Exception):
     pass
+
+
+work = threading.local()
+
+
+def dup(v):
+    """A copy that shares nothing. Programs that double their data for ever are given up."""
+    work.left -= 1
+    if work.left < 0:
+        raise TooBig
+    if isinstance(v, str):
+        work.left -= len(v) // 16
+        return v
+    if isinstance(v, list):
+        return [dup(x) for x in v]
+    if isinstance(v, tuple):
+        return tuple(dup(x) for x in v)
+    if isinstance(v, dict):
+        return {k: dup(x) for k, x in v.items()}
+    return v
 
 
 def show(v, t, inner=True):
@@ -144,7 +164,7 @@ class Gen:
             v = self.pick(t)
             if v and r.random() < 0.8:
                 n = v[0]
-                return n, lambda e: copy.deepcopy(e[n])
+                return n, lambda e: dup(e[n])
             return self.lit(t)
         ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both"]
         ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], MV: ["put"]}.get(t, [])
@@ -170,7 +190,7 @@ class Gen:
     def x_var(self, t, d):
         v = self.pick(t)
         if v:
-            return v[0], lambda e, n=v[0]: copy.deepcopy(e[n])
+            return v[0], lambda e, n=v[0]: dup(e[n])
 
     def x_field(self, t, d):
         f = [k for k, ft in FIELDS.items() if ft == t]
@@ -199,7 +219,7 @@ class Gen:
         if t == VI and self.pick(MV):
             m = self.pick(MV)[0]
             k, fk = self.expr(S, d)
-            return f"({m}.get({k}) ?? [7])", lambda e: (lambda mm, kk: mm.get(kk, [7]))(copy.deepcopy(e[m]), fk(e))
+            return f"({m}.get({k}) ?? [7])", lambda e: (lambda mm, kk: mm.get(kk, [7]))(dup(e[m]), fk(e))
 
     def x_same(self, t, d):
         a, fa = self.typed(t, d)
@@ -437,7 +457,7 @@ class Gen:
                 box, k = q[3](e, ix)
                 x = box[k]
                 x["v"] = x["v"] + o["v"]
-                x["s"] += o["s"]
+                x["s"] = dup(x["s"] + o["s"])
                 x["g"] = o["g"]
                 return len(x["v"])
 
@@ -476,7 +496,7 @@ class Gen:
     def x_vslice(self, t, d):
         v = self.pick(t)
         if v:
-            return f"{v[0]}[{v[0]}.len() / 2..{v[0]}.len()]", lambda e: copy.deepcopy(e[v[0]][len(e[v[0]]) // 2 :])
+            return f"{v[0]}[{v[0]}.len() / 2..{v[0]}.len()]", lambda e: dup(e[v[0]][len(e[v[0]]) // 2 :])
 
     def x_map(self, t, d):
         a, fa = self.typed(VS, d)
@@ -495,7 +515,7 @@ class Gen:
         def f(e):
             out = []
             for x in fa(e):
-                inner = copy.deepcopy({k: w for k, w in e.items() if not callable(w)})
+                inner = dup({k: w for k, w in e.items() if not callable(w)})
                 inner.update({k: w for k, w in e.items() if callable(w)})
                 inner["out"] = e["out"]
                 inner[v] = x
@@ -526,7 +546,7 @@ class Gen:
             i, fi = self.expr(I, d)
 
             def f(e):
-                x = copy.deepcopy(e[v[0]])
+                x = dup(e[v[0]])
                 k = fi(e)
                 return (x[k],) if k < len(x) else None
 
@@ -597,7 +617,7 @@ class Gen:
                 ix = q[2](e)
                 y = fa(e)
                 box, k = q[3](e, ix)
-                box[k] += y
+                box[k] = dup(box[k] + y)
 
             return f"{q[0]} += {a}", f
 
@@ -630,7 +650,7 @@ class Gen:
         i, x, s, fs, stop, fstop = self.scoped(make)
 
         def f(e):
-            for k, y in enumerate(copy.deepcopy(e[v[0]])[:6]):
+            for k, y in enumerate(dup(e[v[0]])[:6]):
                 e[i], e[x] = k, y
                 if fstop(e):
                     continue
@@ -661,7 +681,7 @@ class Gen:
         k, x, s, fs = self.scoped(make)
 
         def f(e):
-            for i, (a, b) in enumerate(copy.deepcopy(e[v[0]]).items()):
+            for i, (a, b) in enumerate(dup(e[v[0]]).items()):
                 e[k], e[x] = a, b
                 fs(e)
 
@@ -778,7 +798,11 @@ class Gen:
 def one(seed, folder):
     g = Gen(seed)
     text, *rest = g.program(seed % 3 + 1)
-    want, trap = g.model(*rest)
+    work.left = 300_000
+    try:
+        want, trap = g.model(*rest)
+    except (TooBig, RecursionError):
+        return None
     if sum(map(len, want)) > 1 << 20:
         return None
     path = pathlib.Path(folder) / f"fuzz{seed}.sq"

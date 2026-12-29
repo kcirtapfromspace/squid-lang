@@ -55,6 +55,11 @@ pub const Diags = struct {
 
     pub fn add(d: *Diags, diag: Diag) void {
         // The same place is reported once: generic functions are checked once for each use.
+        // Nobody reads the five-hundredth mistake.
+        if (d.list.items.len >= 500) {
+            if (diag.severity == .@"error") d.errors += 1;
+            return;
+        }
         for (d.list.items) |old| {
             if (std.meta.eql(old.span, diag.span) and std.mem.eql(u8, old.code, diag.code)) return;
         }
@@ -89,11 +94,14 @@ pub const Diags = struct {
     fn snippet(d: *const Diags, w: *std.Io.Writer, span: Span) !void {
         const p = d.pos(span.file, span.start);
         const e = d.pos(span.file, span.end);
-        const line = d.lineText(span.file, p.line);
+        // Of a very long line, only the part around the place.
+        const whole = d.lineText(span.file, p.line);
+        const from = if (whole.len > 200) @min(p.col - 1, whole.len) -| 60 else 0;
+        const line = whole[from..@min(whole.len, from + 200)];
         try w.print("{d: >5} | {s}\n      | ", .{ p.line, line });
-        for (0..p.col - 1) |i| try w.writeByte(if (i < line.len and line[i] == '\t') '\t' else ' ');
-        const width = if (e.line == p.line) @max(1, e.col - p.col) else @max(1, line.len + 1 - @min(line.len, p.col));
-        for (0..width) |_| try w.writeByte('^');
+        for (0..p.col - 1 - from) |i| try w.writeByte(if (i < line.len and line[i] == '\t') '\t' else ' ');
+        const width = if (e.line == p.line) @max(1, e.col - p.col) else @max(1, whole.len + 1 - @min(whole.len, p.col));
+        for (0..@min(width, 200 -| (p.col - 1 - from))) |_| try w.writeByte('^');
         try w.writeByte('\n');
     }
 

@@ -379,14 +379,13 @@ const Gen = struct {
         const id = @intFromEnum(t);
         const a = g.s.adtOf(t).?;
         const d = g.s.adts.items[a.id];
-        g.put(&g.protos, "static bool defaults_T{d}(void *, uint64_t, int32_t *);\n", .{id});
+        g.put(&g.protos, "static bool defaults_T{d}(void *, const uint64_t *, int32_t *);\n", .{id});
         var f: Fun = .{ .g = g, .body = undefined, .ret = .bool_ };
         f.pushFrame();
         f.line("{s} *x = p;", .{g.cType(t)});
         f.line("(void)x; (void)given; (void)lack;", .{});
         for (g.fields(t), 0..) |ty, i| {
-            if (i >= 64) break;
-            f.line("if (!(given >> {d} & 1)) {{", .{i});
+            f.line("if (!(given[{d}] >> {d} & 1)) {{", .{ i / 64, i % 64 });
             f.pushFrame();
             if (d.fields[i].default) |e| {
                 const value = check.defaultValue(g.s, a.id, a.args, e, ty);
@@ -402,7 +401,7 @@ const Gen = struct {
             f.line("}}", .{});
         }
         f.line("return true;", .{});
-        g.put(&g.bodies, "static bool defaults_T{d}(void *p, uint64_t given, int32_t *lack) {{\n{s}}}\n", .{ id, f.w.items });
+        g.put(&g.bodies, "static bool defaults_T{d}(void *p, const uint64_t *given, int32_t *lack) {{\n{s}}}\n", .{ id, f.w.items });
     }
 
     fn eqText(g: *Gen, t: Type, a: []const u8, b: []const u8) []const u8 {

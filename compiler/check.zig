@@ -144,6 +144,8 @@ const EffectSite = struct { span: Span, why: []const u8 };
 
 const Ctx = struct {
     s: *Sema,
+    /// Types written at calls that are being checked.
+    given: std.ArrayList(struct { span: Span, types: []const *const ast.TypeExpr, used: bool = false }) = .empty,
     module: u32,
     ret: Type,
     tparams: []const sema.TypeParam = &.{},
@@ -329,9 +331,9 @@ const Ctx = struct {
         const b = t.kind(to);
         if (a == .fn_ and b == .fn_) {
             if (a.fn_.params.len != b.fn_.params.len) return false;
-            for (a.fn_.params, b.fn_.params) |p, q| if (p.is_mut != q.is_mut or !(p.ty == q.ty or q.ty == .hole)) return false;
+            for (a.fn_.params, b.fn_.params) |p, q| if (p.is_mut != q.is_mut or !(p.ty == q.ty or (t.mentions(q.ty, .hole) and c.assignable(p.ty, q.ty)))) return false;
             if (a.fn_.effects & ~b.fn_.effects != 0 and b.fn_.effects & types.any_effect == 0) return false;
-            return a.fn_.ret == b.fn_.ret or b.fn_.ret == .hole or a.fn_.ret == .never;
+            return a.fn_.ret == b.fn_.ret or a.fn_.ret == .never or (t.mentions(b.fn_.ret, .hole) and c.assignable(a.fn_.ret, b.fn_.ret));
         }
         if (t.mentions(to, .hole)) {
             // Only the known parts can disagree.
@@ -1036,6 +1038,7 @@ const Ctx = struct {
     fn unknown(c: *Ctx, name: []const u8, span: Span) *const Node {
         const s = c.s;
         const hint: []const u8 = blk: {
+            if (s.diags.errors > 100) break :blk ""; // The search is long, and nobody reads on.
             inline for (.{
                 .{ "null", "; there is no null, use `Option` and `.none`" }, .{ "nil", "; there is no nil, use `Option` and `.none`" }, .{ "None", "; write `.none`" },
                 .{ "Some", "; write `.some(...)`" },                         .{ "Ok", "; write `.ok(...)`" },                         .{ "Err", "; write `.err(...)`" },
@@ -1135,7 +1138,15 @@ const Ctx = struct {
                 return c.indexOf(obj, x.index, e.span);
             },
             .range => return c.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`", .{}),
-            .call => |k| return c.call(k.callee, k.args, want, e.span),
+            .call => |k| {
+                if (k.types.len == 0) return c.call(k.callee, k.args, want, e.span);
+                // The function to be called picks its types up again by where the call is.
+                c.given.append(s.arena, .{ .span = e.span, .types = k.types }) catch @panic("out of memory");
+                const had = s.diags.errors;
+                const n = c.call(k.callee, k.args, want, e.span);
+                if (c.given.pop()) |g| if (!g.used and s.diags.errors == had) return c.fail("TYP_NOT_GENERIC", e.span, "this call takes no types", .{});
+                return n;
+            },
             .dot => |d| {
                 if (want == .err) {
                     if (d.args) |args| for (args) |a| {
@@ -1849,6 +1860,13 @@ const Ctx = struct {
             @memcpy(slots[0..@min(n, r.args.len)], r.args[0..@min(n, r.args.len)]);
             s.types.infer(info.params[0].ty, r.node.ty, slots[0..n]);
         }
+        for (c.given.items) |*g| if (std.meta.eql(g.span, span)) {
+            // A method's own types come after those of its receiver.
+            const first = if (receiver) |r| @min(n, r.args.len) else 0;
+            g.used = true;
+            if (g.types.len != n - first) return c.fail("TYP_ARITY", span, "`{s}` takes {d} type{s} here, not {d}", .{ info.full_name, n - first, if (n - first == 1) "" else "s", g.types.len });
+            for (g.types, slots[first..n]) |t, *slot| slot.* = c.resolve(t);
+        };
         const out = c.list(tir.Arg, info.params.len);
         if (receiver) |r| out[0] = .{ .node = r.node, .is_mut = info.params[0].is_mut };
         // First what has a type of its own, then the caller's wishes, then literals, then closures.
