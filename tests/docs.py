@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     bad += 1
                     print(f"{doc.name}:{at}: squidc {command}\n{r.stdout}{r.stderr}")
                     break
-for example in [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown"]:
+for example in [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown", ROOT / "examples/web"]:
     count += 1
     for command in ("check", "test"):
         r = subprocess.run([SQUIDC, command, example], capture_output=True, text=True)

@@ -11,6 +11,7 @@ import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+TARGET = os.environ.get("SQUID_TARGET", "")
 I, B, S, O, R, V = "i64", "bool", "str", "Option(i64)", "Result(i64, str)", "Vec(i64)"
 
 PRELUDE = """fn say(text: str) !io { print(text) }
@@ -423,7 +424,8 @@ def one(seed, tmp):
     f = pathlib.Path(tmp) / f"flow{seed}.sq"
     f.write_text(text)
     env = dict(os.environ, SQUID_CACHE=os.environ.get("SQUID_CACHE", str(pathlib.Path(tmp) / "cache")), SQUID_CFLAGS="-O0")
-    try: p = subprocess.run([SQUIDC, "run", "--sanitize", str(f)], capture_output=True, text=True, timeout=120, env=env, errors="replace")
+    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), str(f)]
+    try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env, errors="replace")
     except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
     if p.returncode == code and p.stdout == want: return seed, "trap" if code else "ok", ""
     got, wanted = p.stdout.splitlines(), want.splitlines()

@@ -224,6 +224,15 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
+| `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s; refuses `http`, `net`, `sqlite`, `gzip`, `proc` and `task.spawn` |
+
+For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every `pub fn` taking and returning numbers (`i64`/`u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or `Result`/`Option` of those:
+
+```js
+import load from "./app.js"
+const app = await load({ print: text => console.log(text) })
+app.greet("Ann")
+```
 
 A service with most of it:
 

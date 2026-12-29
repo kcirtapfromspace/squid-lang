@@ -1,0 +1,11 @@
+/// Markdown renderer for the browser.
+/// Build with: squidc build --target web -o app.wasm
+
+import "markdown/markdown" as md
+
+/// Renders Markdown text into HTML.
+pub fn render(text: str) !alloc -> str { md.to_html(text) }
+
+test "render" {
+    assert_eq(render("# Hello\n\n**Squid** in the browser."), "<h1>Hello</h1>\n<p><strong>Squid</strong> in the browser.</p>\n")
+}
