@@ -14,6 +14,7 @@
 
 static int net_open(SqStr, int64_t *, int, bool, int *);
 static int net_accept(int);
+static int net_flags(int);
 static int net_ms(double);
 static SqStr sqx_net__message(int64_t);
 static SqStr sqx_http__message(int64_t e) { return sqx_net__message(e); }
@@ -217,6 +218,7 @@ done:
 
 // Each worker owns its connections, including partial reads and writes.
 typedef struct HttpWorker HttpWorker;
+typedef struct HttpTakeovers HttpTakeovers;
 typedef struct {
     SqHandle h;
     int fd, threads, idle;
@@ -235,12 +237,14 @@ typedef struct {
         double worked, slow;
         int calm;
     } plan;
+    HttpTakeovers *takeovers;
 } HttpServer;
 typedef struct {
     SqHandle h;
     int status;
     SqStr headers;
     SqVec *body;
+    SqHandle *takeover;
     bool close;
 } HttpReply;
 
@@ -248,12 +252,13 @@ static void http_reply_drop(SqHandle *h) {
     HttpReply *r = (void *)h;
     sq_str_drop(r->headers);
     sq_vec_drop(r->body, &sq_t_u8);
+    sq_handle_drop(r->takeover);
     free(h);
 }
-static SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t) {
+static SqHandle *http_make_reply(int64_t status, SqVec *fields, SqVec *body, SqHandle *takeover, const SqType *t) {
     HttpReply *r = sq_handle_new(sizeof *r, http_reply_drop);
     r->status = 500;
-    if (status < 200 || status > 599) return &r->h;
+    if (takeover ? status != 101 : (status < 200 || status > 599)) return &r->h;
     for (int64_t i = 0; i < sq_vec_len(fields); i++) {
         char *f = fields->data + i * t->size;
         if (http_eq(*(SqStr *)(f + t->fields[0].offset), "Connection") &&
@@ -271,7 +276,15 @@ static SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, con
     r->status = (int)status;
     r->body = body;
     if (body) sq_retain(&body->h);
+    r->takeover = takeover;
+    if (takeover) sq_retain(&takeover->h);
     return &r->h;
+}
+static SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t) {
+    return http_make_reply(status, fields, body, NULL, t);
+}
+static SqHandle *sqx_http__reply_upgrade(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t) {
+    return http_make_reply(status, fields, NULL, takeover, t);
 }
 static void http_server_drop(SqHandle *h) {
     HttpServer *s = (void *)h;
@@ -327,6 +340,7 @@ struct HttpConn {
     int64_t deadline;
     /// Waits until it can write, not for something to read.
     bool writing;
+    SqHandle *takeover;
     bool closing;
     /// The request was refused and more of it may come. Closing with that unread would make the system
     /// send a reset, which can overtake the reply; so it is read and dropped for a while.
@@ -362,6 +376,7 @@ static void http_clear(HttpRequest *q, const SqType *t) {
 }
 static const char *http_reason(int status) {
     switch (status) {
+    case 101: return "Switching Protocols";
     case 200: return "OK";
     case 201: return "Created";
     case 204: return "No Content";
@@ -373,6 +388,7 @@ static const char *http_reason(int status) {
     case 408: return "Request Timeout";
     case 413: return "Content Too Large";
     case 417: return "Expectation Failed";
+    case 426: return "Upgrade Required";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
     case 501: return "Not Implemented";
@@ -381,8 +397,13 @@ static const char *http_reason(int status) {
 }
 static void http_response(HttpConn *c, int status, HttpReply *r) {
     HttpRequest *q = &c->req;
+    bool upgrade = r && r->takeover && status == 101 && !q->old;
+    if (r && r->takeover && !upgrade) {
+        status = 426;
+        r = NULL;
+    }
     c->linger = !r;
-    c->closing = !r || r->close || q->close || (q->old && !q->keep);
+    c->closing = !upgrade && (!r || r->close || q->close || (q->old && !q->keep));
     time_t now = time(NULL);
     static _Thread_local time_t last;
     static _Thread_local char date[64];
@@ -397,16 +418,24 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
         snprintf(line, sizeof line, "HTTP/1.%d %d %s\r\nDate: %s\r\n", !q->old, status, http_reason(status), date);
     sq_str_append(&c->out, (SqStr){0, line, n});
     SqVec *body = r ? r->body : NULL;
-    if (status != 204 && status != 304) {
-        sq_str_append(&c->out, SQ_LIT("Content-Length: "));
-        sq_show_i64(&c->out, sq_vec_len(body));
-        sq_str_append(&c->out, SQ_LIT("\r\n"));
-    } else
+    if (upgrade) {
+        sq_str_append(&c->out, SQ_LIT("Connection: Upgrade\r\n"));
+        sq_handle_drop(c->takeover);
+        c->takeover = r->takeover;
+        sq_retain(&c->takeover->h);
         body = NULL;
-    if (c->closing)
-        sq_str_append(&c->out, SQ_LIT("Connection: close\r\n"));
-    else if (q->old)
-        sq_str_append(&c->out, SQ_LIT("Connection: keep-alive\r\n"));
+    } else {
+        if (status != 204 && status != 304) {
+            sq_str_append(&c->out, SQ_LIT("Content-Length: "));
+            sq_show_i64(&c->out, sq_vec_len(body));
+            sq_str_append(&c->out, SQ_LIT("\r\n"));
+        } else
+            body = NULL;
+        if (c->closing)
+            sq_str_append(&c->out, SQ_LIT("Connection: close\r\n"));
+        else if (q->old)
+            sq_str_append(&c->out, SQ_LIT("Connection: keep-alive\r\n"));
+    }
     if (r) sq_str_append(&c->out, r->headers);
     sq_str_append(&c->out, SQ_LIT("\r\n"));
     if (body && !q->head) sq_str_append(&c->out, (SqStr){0, body->data, body->len});
@@ -676,6 +705,252 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
     return 0;
 }
 
+// ---- waiting for many connections
+
+#ifdef __linux__
+typedef struct epoll_event HttpEvent;
+static int http_queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
+static void http_watch(int queue, HttpConn *c, bool first) {
+    struct epoll_event e = {.events = c->writing ? EPOLLOUT : EPOLLIN, .data.ptr = c};
+    epoll_ctl(queue, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, c->fd, &e);
+}
+static void http_unwatch(int queue, HttpConn *c) { epoll_ctl(queue, EPOLL_CTL_DEL, c->fd, NULL); }
+static int http_wait(int queue, HttpEvent *e, int n, int ms) { return epoll_wait(queue, e, n, ms); }
+static HttpConn *http_ready(HttpEvent *e) { return e->data.ptr; }
+#else
+typedef struct kevent HttpEvent;
+static int http_queue(void) { return kqueue(); }
+static void http_watch(int queue, HttpConn *c, bool first) {
+    struct kevent e[2];
+    EV_SET(&e[0], c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, c);
+    EV_SET(&e[1], c->fd, c->writing ? EVFILT_READ : EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+    kevent(queue, e, first ? 1 : 2, NULL, 0, NULL);
+}
+static void http_unwatch(int queue, HttpConn *c) {
+    struct kevent e;
+    EV_SET(&e, c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent(queue, &e, 1, NULL, 0, NULL);
+}
+static int http_wait(int queue, HttpEvent *e, int n, int ms) {
+    return kevent(queue, NULL, 0, e, n, &(struct timespec){0, ms * 1000000L});
+}
+static HttpConn *http_ready(HttpEvent *e) { return e->udata; }
+#endif
+
+// ---- protocol takeovers (such as WebSocket)
+// Kept in one block so the rest of http.c only has single-line hooks.
+typedef struct HttpTakeover HttpTakeover;
+struct HttpTakeover {
+    SqHandle h;
+    void *ctx;
+    void (*run)(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd);
+    void (*stop)(void *ctx);
+    void (*cut)(void *ctx);
+    void (*drop)(void *ctx);
+    atomic_bool started;
+    HttpServer *server;
+    pthread_t thread;
+    HttpTakeover *prev, *next;
+    int fd;
+    SqStr extra;
+};
+static void http_takeover_drop(SqHandle *h) {
+    HttpTakeover *t = (void *)h;
+    sq_str_drop(t->extra);
+    if (t->drop) t->drop(t->ctx);
+    free(t);
+}
+static SqHandle *http_takeover_new(void *ctx,
+                                   void (*run)(void *, int, const char *, int64_t, int),
+                                   void (*stop)(void *), void (*cut)(void *), void (*drop)(void *)) {
+    HttpTakeover *t = sq_handle_new(sizeof *t, http_takeover_drop);
+    t->ctx = ctx;
+    t->run = run;
+    t->stop = stop;
+    t->cut = cut;
+    t->drop = drop;
+    return &t->h;
+}
+struct HttpTakeovers {
+    pthread_mutex_t lock;
+    pthread_cond_t done_cond;
+    HttpTakeover *active;
+    HttpTakeover *done;
+    int stop_pipe[2];
+    bool stopped;
+};
+static int http_takeovers_init(HttpServer *s) {
+    HttpTakeovers *ts = sq_alloc(sizeof *ts);
+    memset(ts, 0, sizeof *ts);
+    ts->stop_pipe[0] = ts->stop_pipe[1] = -1;
+    if (pipe(ts->stop_pipe) < 0) {
+        int e = errno;
+        free(ts);
+        return e;
+    }
+    int e = net_flags(ts->stop_pipe[0]);
+    if (!e) e = net_flags(ts->stop_pipe[1]);
+    if (e) {
+        close(ts->stop_pipe[0]);
+        close(ts->stop_pipe[1]);
+        free(ts);
+        return e;
+    }
+    pthread_mutex_init(&ts->lock, NULL);
+#ifdef __APPLE__
+    pthread_cond_init(&ts->done_cond, NULL);
+#else
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&ts->done_cond, &ca);
+    pthread_condattr_destroy(&ca);
+#endif
+    s->takeovers = ts;
+    return 0;
+}
+static void *http_takeover_thread(void *arg) {
+    HttpTakeover *t = arg;
+    HttpTakeovers *ts = t->server->takeovers;
+    void *stack = sq_guard_stack();
+    t->run(t->ctx, t->fd, t->extra.ptr, t->extra.len, ts->stop_pipe[0]);
+    sq_str_drop(t->extra);
+    t->extra = SQ_LIT("");
+    sq_unguard_stack(stack);
+    pthread_mutex_lock(&ts->lock);
+    if (t->prev) t->prev->next = t->next;
+    else ts->active = t->next;
+    if (t->next) t->next->prev = t->prev;
+    t->prev = NULL;
+    t->next = ts->done;
+    ts->done = t;
+    pthread_cond_signal(&ts->done_cond);
+    pthread_mutex_unlock(&ts->lock);
+    return NULL;
+}
+/// On success the connection has no socket any more.
+static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
+    HttpServer *s = w->s;
+    HttpTakeovers *ts = s->takeovers;
+    HttpTakeover *t = (HttpTakeover *)c->takeover;
+    if (!ts || !t || atomic_exchange(&t->started, true)) return;
+    pthread_mutex_lock(&ts->lock);
+    if (ts->stopped) {
+        pthread_mutex_unlock(&ts->lock);
+        return;
+    }
+    t->server = s;
+    http_unwatch(w->queue, c);
+    t->fd = c->fd;
+    t->extra = c->in;
+    t->prev = NULL;
+    t->next = ts->active;
+    if (ts->active) ts->active->prev = t;
+    ts->active = t;
+    sq_retain(&t->h.h);
+    pthread_attr_t attr;
+    int e = pthread_attr_init(&attr);
+    if (!e) {
+        pthread_attr_setstacksize(&attr, 8 << 20);
+        e = pthread_create(&t->thread, &attr, http_takeover_thread, t);
+        pthread_attr_destroy(&attr);
+    }
+    if (e) {
+        ts->active = t->next;
+        if (ts->active) ts->active->prev = NULL;
+        t->next = NULL;
+        t->extra = SQ_LIT("");
+        pthread_mutex_unlock(&ts->lock);
+        sq_handle_drop(&t->h);
+        return;
+    }
+    pthread_mutex_unlock(&ts->lock);
+    c->in = SQ_LIT("");
+    sq_handle_drop(c->takeover);
+    c->takeover = NULL;
+    c->fd = -1;
+}
+static void http_takeover_reap(HttpServer *s) {
+    HttpTakeovers *ts = s->takeovers;
+    if (!ts) return;
+    pthread_mutex_lock(&ts->lock);
+    HttpTakeover *list = ts->done;
+    ts->done = NULL;
+    pthread_mutex_unlock(&ts->lock);
+    while (list) {
+        HttpTakeover *next = list->next;
+        pthread_join(list->thread, NULL);
+        sq_handle_drop(&list->h);
+        list = next;
+    }
+}
+static void http_takeover_stop(HttpServer *s) {
+    HttpTakeovers *ts = s->takeovers;
+    if (!ts) return;
+    pthread_mutex_lock(&ts->lock);
+    ts->stopped = true;
+    for (HttpTakeover *t = ts->active; t; t = t->next)
+        if (t->stop) t->stop(t->ctx);
+    if (ts->stop_pipe[1] >= 0) {
+        close(ts->stop_pipe[1]);
+        ts->stop_pipe[1] = -1;
+    }
+    pthread_mutex_unlock(&ts->lock);
+}
+static void http_takeover_drain(HttpServer *s) {
+    HttpTakeovers *ts = s->takeovers;
+    if (!ts) return;
+    bool cut_done = false;
+    for (;;) {
+        http_takeover_reap(s);
+        pthread_mutex_lock(&ts->lock);
+        if (!ts->active && !ts->done) {
+            pthread_mutex_unlock(&ts->lock);
+            break;
+        }
+        if (ts->done) {
+            pthread_mutex_unlock(&ts->lock);
+            continue;
+        }
+        int64_t now = http_now();
+        if (!cut_done && now >= s->drain_until) {
+            for (HttpTakeover *t = ts->active; t; t = t->next)
+                if (t->cut) t->cut(t->ctx);
+            cut_done = true;
+        }
+        if (cut_done) {
+            pthread_cond_wait(&ts->done_cond, &ts->lock);
+        } else {
+            int64_t wait_ms = s->drain_until - now;
+            if (wait_ms > 50) wait_ms = 50;
+            if (wait_ms < 1) wait_ms = 1;
+#ifdef __APPLE__
+            struct timespec rel = {wait_ms / 1000, (wait_ms % 1000) * 1000000L};
+            pthread_cond_timedwait_relative_np(&ts->done_cond, &ts->lock, &rel);
+#else
+            struct timespec abs;
+            clock_gettime(CLOCK_MONOTONIC, &abs);
+            abs.tv_sec += wait_ms / 1000;
+            abs.tv_nsec += (wait_ms % 1000) * 1000000L;
+            if (abs.tv_nsec >= 1000000000L) {
+                abs.tv_sec++;
+                abs.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&ts->done_cond, &ts->lock, &abs);
+#endif
+        }
+        pthread_mutex_unlock(&ts->lock);
+    }
+    if (ts->stop_pipe[0] >= 0) close(ts->stop_pipe[0]);
+    if (ts->stop_pipe[1] >= 0) close(ts->stop_pipe[1]);
+    pthread_cond_destroy(&ts->done_cond);
+    pthread_mutex_destroy(&ts->lock);
+    free(ts);
+    s->takeovers = NULL;
+}
+
+// ---- one connection
+
 static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     HttpServer *s = w->s;
     int fd = c->fd;
@@ -713,6 +988,10 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             c->sent += n;
             c->deadline = now + s->idle;
             if (c->sent < (size_t)c->out.len) return true;
+            if (c->takeover) {
+                http_takeover_handoff(w, c);
+                return false;
+            }
             if (c->closing && !c->linger) return false;
             c->sent = 0;
             c->out.len = 0;
@@ -735,38 +1014,6 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
         if (!c->out.len) return !c->closing;
     }
 }
-// ---- waiting for many connections
-
-#ifdef __linux__
-typedef struct epoll_event HttpEvent;
-static int http_queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
-static void http_watch(int queue, HttpConn *c, bool first) {
-    struct epoll_event e = {.events = c->writing ? EPOLLOUT : EPOLLIN, .data.ptr = c};
-    epoll_ctl(queue, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, c->fd, &e);
-}
-static void http_unwatch(int queue, HttpConn *c) { epoll_ctl(queue, EPOLL_CTL_DEL, c->fd, NULL); }
-static int http_wait(int queue, HttpEvent *e, int n, int ms) { return epoll_wait(queue, e, n, ms); }
-static HttpConn *http_ready(HttpEvent *e) { return e->data.ptr; }
-#else
-typedef struct kevent HttpEvent;
-static int http_queue(void) { return kqueue(); }
-static void http_watch(int queue, HttpConn *c, bool first) {
-    struct kevent e[2];
-    EV_SET(&e[0], c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, c);
-    EV_SET(&e[1], c->fd, c->writing ? EVFILT_READ : EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    kevent(queue, e, first ? 1 : 2, NULL, 0, NULL);
-}
-static void http_unwatch(int queue, HttpConn *c) {
-    struct kevent e;
-    EV_SET(&e, c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    kevent(queue, &e, 1, NULL, 0, NULL);
-}
-static int http_wait(int queue, HttpEvent *e, int n, int ms) {
-    return kevent(queue, NULL, 0, e, n, &(struct timespec){0, ms * 1000000L});
-}
-static HttpConn *http_ready(HttpEvent *e) { return e->udata; }
-#endif
-
 static void http_add(HttpWorker *w, HttpConn *c) {
     if (w->n == w->cap) {
         w->cap = w->cap ? w->cap * 2 : 32;
@@ -779,11 +1026,14 @@ static void http_forget(HttpWorker *w, HttpConn *c) {
     w->cs[c->at] = w->cs[--w->n];
     w->cs[c->at]->at = c->at;
     w->load--;
-    http_unwatch(w->queue, c);
-    close(c->fd);
+    if (c->fd >= 0) {
+        http_unwatch(w->queue, c);
+        close(c->fd);
+    }
     http_clear(&c->req, w->s->field);
     sq_str_drop(c->in);
     sq_str_drop(c->out);
+    sq_handle_drop(c->takeover);
     free(c);
 }
 /// Puts what the accepting thread added to `from` into the list of `w`.
@@ -938,6 +1188,7 @@ static void http_accept_all(HttpServer *s) {
         double now = sq_seconds();
         if (now - planned > 0.1) {
             http_plan(s, now - planned);
+            http_takeover_reap(s);
             planned = now;
         }
         if (poll(&p, 1, 10) <= 0) continue;
@@ -966,6 +1217,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     if (atomic_exchange(&s->started, true)) return EALREADY;
     s->handler = handler;
     s->field = t;
+    int e = http_takeovers_init(s);
+    if (e) return e;
     pthread_mutex_lock(&http_signals);
     s->epoch = http_epoch;
     int signal_error = 0;
@@ -984,13 +1237,17 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     }
     if (!signal_error) http_running++;
     pthread_mutex_unlock(&http_signals);
-    if (signal_error) return signal_error;
+    if (signal_error) {
+        http_takeover_drain(s);
+        return signal_error;
+    }
     if (!sq_threads) sq_threads = true;
     pthread_attr_t attr;
     pthread_t ids[1024];
     s->workers = sq_alloc(s->threads * sizeof *s->workers);
     s->active = s->threads;
-    int n = 0, e = pthread_attr_init(&attr);
+    int n = 0;
+    e = pthread_attr_init(&attr);
     for (int i = 0; i < s->threads; i++) {
         s->workers[i] = (HttpWorker){.s = s, .queue = http_queue()};
         if (s->workers[i].queue < 0 && !e) e = errno;
@@ -1010,7 +1267,9 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     http_accept_all(s);
     s->drain_until = http_now() + 10000;
     shutdown(s->fd, SHUT_RDWR);
+    http_takeover_stop(s);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
+    http_takeover_drain(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;
         if (w->queue >= 0) close(w->queue);

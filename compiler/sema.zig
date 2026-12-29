@@ -717,7 +717,8 @@ pub const Sema = struct {
         switch (s.types.kind(ty)) {
             .simple => return switch (ty) {
                 .err, .never, .hole => true,
-                .handle, .ptr => bit == bound_show,
+                .ptr => bit == bound_show,
+                .handle => bit != bound_ord,
                 .f64 => bit != bound_hash,
                 .bool_, .unit => bit != bound_ord,
                 else => true,

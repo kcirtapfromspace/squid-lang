@@ -53,6 +53,7 @@ static inline int sq_pid(void) { return 1; }
 static inline int sq_pid(void) { return (int)getpid(); }
 #endif
 char *sq_mkdtemp(char *tmpl);
+bool sq_random(void *dst, size_t n);
 
 // With SQ_LEAKS, the program counts its heap blocks and says at the end how many were never freed.
 #ifdef SQ_LEAKS

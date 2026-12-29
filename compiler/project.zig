@@ -37,6 +37,7 @@ pub const libs = [_]Lib{
     std_("regex", false),
     std_("net", true),
     std_("http", true),
+    std_("ws", true),
     std_("sqlite", true),
     std_("postgres", true),
     std_("task", true),

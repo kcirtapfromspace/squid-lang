@@ -1,6 +1,9 @@
 // The part of the runtime every program needs.
 #include "squid.h"
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #ifdef __wasi__
 #include <sys/stat.h>
 #else
@@ -160,6 +163,22 @@ void sq_handle_free(void *p, const SqType *t SQ_UNUSED) { ((SqHandle *)p)->drop(
 // ---- hashing: wyhash's mixing, seeded anew for each run so that nobody can pick colliding keys
 
 static uint64_t sq_seed;
+/// Bytes that nobody can guess.
+bool sq_random(void *dst, size_t n) {
+#if defined(__APPLE__) || defined(__wasi__)
+    arc4random_buf(dst, n);
+#else
+    char *p = dst;
+    while (n) {
+        ssize_t r = getrandom(p, n > 262144 ? 262144 : n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p += r;
+        n -= r;
+    }
+#endif
+    return true;
+}
 static inline uint64_t sq_mix(uint64_t a, uint64_t b) {
 #ifdef __SIZEOF_INT128__
     __uint128_t r = (__uint128_t)a * b;
@@ -660,7 +679,10 @@ static const SqType sq_t_str = {.kind = SQ_STR, .size = sizeof(SqStr), .name = "
 static const SqType sq_t_ptr SQ_UNUSED = {.kind = SQ_PTR, .size = sizeof(void *), .name = "ptr"};
 static void sq_t_handle_retain(const void *p) { sq_retain(*(SqHdr *const *)p); }
 static void sq_t_handle_drop(void *p) { sq_handle_drop(*(SqHandle **)p); }
-static const SqType sq_t_handle SQ_UNUSED = {.kind = SQ_HANDLE, .size = sizeof(void *), .name = "handle", .retain = sq_t_handle_retain, .drop = sq_t_handle_drop};
+// Two are equal when they are the same one.
+static bool sq_t_handle_eq(const void *a, const void *b) { return *(void *const *)a == *(void *const *)b; }
+static uint64_t sq_t_handle_hash(const void *a, uint64_t h) { return sq_hash_u64((uint64_t)*(const uintptr_t *)a, h); }
+static const SqType sq_t_handle SQ_UNUSED = {.kind = SQ_HANDLE, .size = sizeof(void *), .name = "handle", .retain = sq_t_handle_retain, .drop = sq_t_handle_drop, .eq = sq_t_handle_eq, .hash = sq_t_handle_hash};
 static void sq_t_fn_retain(const void *p) { sq_retain((SqHdr *)((const SqFn *)p)->env); }
 static void sq_t_fn_drop(void *p) { sq_fn_drop(*(SqFn *)p); }
 static const SqType sq_t_fn SQ_UNUSED = {.kind = SQ_FN, .size = sizeof(SqFn), .name = "fn", .retain = sq_t_fn_retain, .drop = sq_t_fn_drop};
@@ -1273,7 +1295,7 @@ char *sq_mkdtemp(char *tmpl) {
     static const char alpha[] = "0123456789abcdefghijklmnopqrstuvwxyz";
     for (int tries = 0; tries < 100; tries++) {
         uint8_t r[6];
-        arc4random_buf(r, sizeof r);
+        if (!sq_random(r, sizeof r)) return 0;
         for (int i = 0; i < 6; i++) tmpl[len - 6 + i] = alpha[r[i] % 36];
         if (mkdir(tmpl, 0700) == 0) return tmpl;
         if (errno != EEXIST) return 0;
@@ -1284,7 +1306,7 @@ char *sq_mkdtemp(char *tmpl) {
 void sq_start(int argc, char **argv) {
     sq_argc = argc;
     sq_argv = argv;
-    arc4random_buf(&sq_seed, sizeof sq_seed);
+    sq_random(&sq_seed, sizeof sq_seed);
 }
 static bool sq_test_failed;
 static SqStr sq_test_err;
@@ -1367,9 +1389,7 @@ static void sq_unguard_stack(void *p) {
 void sq_start(int argc, char **argv) {
     sq_argc = argc;
     sq_argv = argv;
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || read(fd, &sq_seed, 8) != 8) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
-    if (fd >= 0) close(fd);
+    if (!sq_random(&sq_seed, sizeof sq_seed)) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
     signal(SIGPIPE, SIG_IGN);
     sq_profile_start();
     // Ignored, as a parent may have left it, children would be gone before anyone can ask how they ended.

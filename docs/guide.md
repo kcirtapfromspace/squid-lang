@@ -221,6 +221,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
 | `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
 | `http` `net` `url` | HTTP(S) client and server, TCP |
+| `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
@@ -293,4 +294,19 @@ import "std/postgres"
 let db = postgres.open_with(postgres.Options { url: "postgres://app@localhost/shop", connections: 8 })?
 let _ = db.exec("insert into notes(text) values ($1)", [.text("hello")])?
 let notes = db.query<Note>("select id, text from notes where id > $1", [.int(0)])?
+```
+
+A WebSocket in an `http` handler, and its client. Each socket has a thread of its own, so the code just waits:
+
+```squid
+["echo"] => ws.accept(req, |socket| {
+    while let .some(m) = socket.receive()? {
+        if let .text(t) = m { socket.send(t)? }
+    }
+    .ok
+})
+
+let socket = ws.connect("wss://example.com/echo")?
+socket.send("hello")?
+let reply = socket.receive()?
 ```

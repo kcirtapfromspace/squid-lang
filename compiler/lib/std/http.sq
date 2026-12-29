@@ -123,7 +123,7 @@ fn _incoming(method: str, target: str, headers: Vec(Header), body: Vec(u8)) !all
 }
 
 /// A byte response. The server supplies framing and Date.
-pub struct Reply { status: i64, headers: Vec(Header) = [], body: Vec(u8) = [] }
+pub struct Reply { status: i64, headers: Vec(Header) = [], body: Vec(u8) = [], _takeover: Option(handle) = .none }
 
 /// Adds a header. Invalid names or values cause a 500 response.
 pub fn Reply.with_header(self: Reply, name: str, value: str) !alloc -> Reply {
@@ -153,6 +153,11 @@ pub fn json_text(status: i64, s: str) !alloc -> Reply {
 /// An empty reply with Location.
 pub fn redirect(status: i64, to: str) !alloc -> Reply { empty(status).with_header("Location", to) }
 
+/// A 101 Switching Protocols reply that hands the connection to a protocol handler.
+pub fn upgrade(headers: Vec(Header), takeover: handle) -> Reply {
+    Reply { status: 101, headers, _takeover: .some(takeover) }
+}
+
 /// Server settings. idle is in seconds and also limits the time to read a head.
 pub struct Server {
     host: str = "0.0.0.0"
@@ -168,6 +173,7 @@ pub struct Service { _h: handle, _port: i64 }
 extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
+extern fn _reply_upgrade<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
 extern fn _run<H>(h: handle, fields: Vec(H), f: fn(str, str, Vec(H), Vec(u8)) !any -> handle) !net !alloc -> i64 from "squid"
 extern fn _message(code: i64) !alloc -> str from "squid"
 
@@ -194,7 +200,10 @@ pub fn Service.run(self: Service, handler: fn(Incoming) !any -> Reply) !net !all
     let fields: Vec(Header) = []
     let code = _run(self._h, fields, |method, target, headers, body| {
         let r = handler(_incoming(method, target, headers, body))
-        _reply(r.status, r.headers, r.body)
+        match r._takeover {
+            .some(t) => _reply_upgrade(r.status, r.headers, t)
+            .none => _reply(r.status, r.headers, r.body)
+        }
     })
     if code != 0 { return .err(net.NetError { doing: "serve", kind: code, message: _message(code) }) }
     .ok
