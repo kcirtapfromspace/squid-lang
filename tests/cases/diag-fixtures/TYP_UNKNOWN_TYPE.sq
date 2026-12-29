@@ -1,3 +1,0 @@
-fn main(x: Mystery) -> i64 {
-    return 0
-}

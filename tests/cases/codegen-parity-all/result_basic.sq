@@ -1,7 +1,0 @@
-fn main() -> i64 {
-    let r: Result(i64, FsError) = Result.ok(33)
-    return match r {
-        Result.ok(n) => n,
-        Result.err(_) => 0,
-    }
-}

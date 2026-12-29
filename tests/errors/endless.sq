@@ -1,0 +1,9 @@
+struct A { b: B } //~ TYP_ENDLESS
+struct B { a: Option(i64), x: A } //~ TYP_ENDLESS
+struct Self1 { a: Self1 } //~ TYP_ENDLESS
+struct Wrap(T) { x: T }
+struct W { w: Wrap(W) } //~ TYP_ENDLESS
+enum N(T) { end, more(T, N(Vec(T))) } //~ TYP_ENDLESS
+struct G(T) { a: Option(G(Vec(T))), b: T } //~ TYP_ENDLESS
+struct Fine { a: Option(Fine), b: Vec(Fine), c: HashMap(str, Fine) }
+struct Swap(A, B) { a: A, b: B, next: Option(Swap(B, A)) }

@@ -48,6 +48,8 @@ pub fn Response.ok_status(self: Response) !alloc -> Result(Response, HttpError) 
 extern fn _send<H>(url: str, method: str, headers: Vec(H), body: Vec(u8), timeout: f64, follow: bool, limit: i64, mut fields: Vec(H), mut data: Vec(u8), mut message: str) !net !alloc -> i64 from "squid"
 
 /// Sends one request. Only HTTP and HTTPS are allowed, including redirects.
+/// A redirect to another host gets your headers too, all but `Authorization` and `Cookie`. When one of them is
+/// a secret, set `follow: false`.
 pub fn send(req: Request) !net !alloc -> Result(Response, HttpError) {
     let fields: Vec(Header) = []
     let data: Vec(u8) = []
@@ -271,4 +273,10 @@ test "redirects keep the method and body or ask for a GET" {
         s.stop()
         empty(204)
     })?
+}
+
+test "kinds of replies" {
+    assert_eq(html(200, "<p>").headers, [Header { name: "Content-Type", value: "text/html; charset=utf-8" }])
+    assert_eq(json_text(201, "{}").headers, [Header { name: "Content-Type", value: "application/json" }])
+    assert_eq([json_text(201, "{}").status, empty(204).status, redirect(303, "/x").status], [201, 204, 303])
 }

@@ -41,7 +41,8 @@ pub const Decl = struct {
     },
 };
 
-pub const TypeParam = struct { name: Name, bounds: []const Name };
+pub const TypeParam = struct { name: Name, bounds: []const Bound };
+pub const Bound = struct { module: ?Name, name: Name };
 
 pub const Param = struct {
     name: Name,

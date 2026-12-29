@@ -1,8 +1,0 @@
-{
-  "id": "drr/undefined-function",
-  "language": "rust",
-  "language_intent": "undefined function call",
-  "bug_class": "name",
-  "comparable": true,
-  "notes": ""
-}

@@ -82,3 +82,5 @@ test "roots, dots and suffixes" {
     assert_eq(relative("/a/b", "/a/c"), .some("../c"))
     assert_eq(relative("..", "x"), .none)
 }
+
+test "absolute" { assert(is_absolute("/a") && is_absolute("/") && !is_absolute("a/b") && !is_absolute("")) }

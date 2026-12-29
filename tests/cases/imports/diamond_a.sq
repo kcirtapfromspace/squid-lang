@@ -1,5 +1,0 @@
-import "./diamond_c"
-
-fn from_a() -> i64 {
-    return shared()
-}

@@ -1,8 +1,0 @@
-{
-  "id": "drr/shadowing-same-block",
-  "language": "zig",
-  "language_intent": "same-block binding shadowing",
-  "bug_class": "name",
-  "comparable": false,
-  "notes": "Rust/Python allow nearest equivalents; Squid locks this as an error"
-}

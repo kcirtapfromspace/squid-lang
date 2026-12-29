@@ -1,4 +1,0 @@
-fn main() !io -> i64 {
-    defer print("hi")
-    return 0
-}

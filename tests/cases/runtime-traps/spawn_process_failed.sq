@@ -1,6 +1,0 @@
-fn main() !proc !alloc -> i64 {
-    let a = c_allocator()
-    let argv: Vec(str) = vec_new(a)
-    vec_push(argv, "/definitely/not/a/squid-command")
-    return spawn_process(a, argv)
-}

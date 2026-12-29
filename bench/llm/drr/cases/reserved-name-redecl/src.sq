@@ -1,2 +1,0 @@
-enum Result(T, E) { ok(T), err(E) }
-fn main() -> i64 { return 0 }

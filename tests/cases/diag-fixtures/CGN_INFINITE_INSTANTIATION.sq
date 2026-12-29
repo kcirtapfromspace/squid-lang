@@ -1,8 +1,0 @@
-fn grow<T>(x: T) -> i64 {
-    let y: Option(T) = Option.some(x)
-    return grow(y)
-}
-
-fn main() -> i64 {
-    return grow(1)
-}

@@ -2,18 +2,33 @@
 
 // ---- time limits
 
-/// The moment `seconds` from now, for pthread's timed waits. More than a year counts as forever.
-static struct timespec sq_task_until(double seconds) {
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    if (!(seconds < 3e7)) seconds = 3e7;
-    t.tv_sec += (time_t)seconds;
-    t.tv_nsec += (long)((seconds - floor(seconds)) * 1e9);
-    if (t.tv_nsec >= 1000000000) {
-        t.tv_sec++;
-        t.tv_nsec -= 1000000000;
-    }
-    return t;
+/// The moment `seconds` from now, by the clock that nobody sets. More than a year counts as forever.
+static double sq_task_until(double seconds) { return sq_seconds() + (seconds < 3e7 ? seconds : 3e7); }
+static void sq_task_cond(pthread_cond_t *c) {
+#ifdef __APPLE__
+    pthread_cond_init(c, 0);
+#else
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+#endif
+}
+/// False once `until` has come.
+static bool sq_task_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
+#ifdef __APPLE__
+    double t = until - sq_seconds();
+    if (t <= 0) return false;
+#else
+    double t = until;
+#endif
+    struct timespec ts = {(time_t)t, (long)((t - floor(t)) * 1e9)};
+#ifdef __APPLE__
+    return pthread_cond_timedwait_relative_np(c, lock, &ts) != ETIMEDOUT;
+#else
+    return pthread_cond_timedwait(c, lock, &ts) != ETIMEDOUT;
+#endif
 }
 
 // ---- threads
@@ -47,6 +62,7 @@ static void *sq_task_main(void *p) {
     ((void (*)(SqEnv *))f.fn)(f.env);
     sq_fn_drop(f);
     sq_unguard_stack(stack);
+    sq_tasks--;
     return 0;
 }
 static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
@@ -58,6 +74,7 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     SqTaskStart *start = sq_alloc(sizeof *start);
     *start = (SqTaskStart){f, t->id};
     sq_retain((SqHdr *)f.env);
+    sq_tasks++;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 8 << 20);
@@ -127,8 +144,8 @@ static SqHandle *sqx_task__channel(int64_t room, SqVec *shape SQ_UNUSED, const S
     if (room > 1 << 24) room = 1 << 24;
     SqChannel *c = sq_handle_new(sizeof *c, sq_channel_drop);
     pthread_mutex_init(&c->lock, 0);
-    pthread_cond_init(&c->sent, 0);
-    pthread_cond_init(&c->taken, 0);
+    sq_task_cond(&c->sent);
+    sq_task_cond(&c->taken);
     c->type = t;
     c->room = room;
     c->ring = sq_alloc((size_t)room * t->size);
@@ -150,11 +167,11 @@ static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
 static bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t) {
     SqChannel *c = (SqChannel *)h;
     sq_vec_own(out, 1, t);
-    struct timespec until = sq_task_until(seconds < 0 ? 0 : seconds);
+    double until = sq_task_until(seconds < 0 ? 0 : seconds);
     pthread_mutex_lock(&c->lock);
     while (c->n == 0 && !c->closed)
         if (seconds < 0) pthread_cond_wait(&c->sent, &c->lock);
-        else if (pthread_cond_timedwait(&c->sent, &c->lock, &until) == ETIMEDOUT) break;
+        else if (!sq_task_wait(&c->sent, &c->lock, until)) break;
     bool ok = c->n > 0;
     if (ok) {
         memcpy((*out)->data + (*out)->len++ * t->size, c->ring + c->first * t->size, t->size);
@@ -192,7 +209,7 @@ static void sq_event_drop(SqHandle *h) {
 static SqHandle *sqx_task__event(void) {
     SqEvent *e = sq_handle_new(sizeof *e, sq_event_drop);
     pthread_mutex_init(&e->lock, 0);
-    pthread_cond_init(&e->happened, 0);
+    sq_task_cond(&e->happened);
     return &e->h;
 }
 static void sqx_task__set(SqHandle *h) {
@@ -204,10 +221,10 @@ static void sqx_task__set(SqHandle *h) {
 }
 static bool sqx_task__wait(SqHandle *h, double seconds) {
     SqEvent *e = (SqEvent *)h;
-    struct timespec until = sq_task_until(seconds > 0 ? seconds : 0);
+    double until = sq_task_until(seconds > 0 ? seconds : 0);
     pthread_mutex_lock(&e->lock);
     while (!e->set && seconds > 0)
-        if (pthread_cond_timedwait(&e->happened, &e->lock, &until) == ETIMEDOUT) break;
+        if (!sq_task_wait(&e->happened, &e->lock, until)) break;
     bool set = e->set;
     pthread_mutex_unlock(&e->lock);
     return set;

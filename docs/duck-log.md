@@ -18664,3 +18664,96 @@ Not taken:
 - 29, unconditional retention: a subject is copied when the body holds any mutable use of the variable
   it is rooted in. Without references that scan sees every way to change it. To be tested under ASan.
 - 31 is a question of order only: `check build run test fmt` first, then `fix lsp doc fetch`.
+
+## v1, Round 2: implementation (2026-12-29)
+
+### Claude (compiler, runtime, threads)
+
+A new compiler in `compiler/`, one C backend, 9,600 lines. v0's `src/` left the branch; tag `v0` keeps it.
+Written alongside: `tests/fuzz.py`, random programs compared with a model that copies every value. It found
+mistakes in who owns what, now fixed. The last one led to a rule: an index is checked when it is read,
+and in `place = value` the indexes come first, then the value, then the address.
+
+### Codex (five jobs, each in a worktree of its own)
+
+- `sys`: `fs path io env proc time log rand cli`
+- `data`: `json csv toml proto url html hash bytes`
+- `net`: `net http sqlite`
+- `fmt`: the formatter and `squidc doc`
+- `lsp`: the language server and editor files
+
+Each reported what it had run into in the compiler: types at a call read as comparisons, defaults that stop
+at 64 fields, a lone quote that crashed the parser, unbounded nesting inside strings, quadratic diagnostics, a
+`div_floor` that overflowed, a callback whose effects were not inferred. All are fixed, each checked again.
+
+### Claude (additions while porting `spotter` and the Markdown benchmark)
+
+List patterns, `'a'` as a number, types at a call, results of closures worked out from their first `?` or
+`return`, `s += "..."` that appends in place, a buffered `std/net`. The port answers the same bytes as Blood's
+version on 231 pages and 4 replays.
+
+A first load test said that all versions were equally fast. It was measuring its own client, which read
+sockets one byte at a time. With that repaired, Blood serves more requests a second when many connections
+share a lock: see `docs/comparison.md`.
+
+## v1, Round 3: review
+
+### Codex (declined)
+
+The rule is that the one who did not write the code reviews it. Both review requests (memory rules of the
+compiler; the C runtime against hostile input) were refused by Codex's safety filter as "possible
+cybersecurity risk", and once more after one plainer wording. We did not go on rewording a request to get
+past a filter. Two Claude agents that had not seen the design discussion did the reviews instead. That is
+weaker: same model, same blind spots. A review of v1 by Codex or a person is still owed.
+
+### Claude, reviewer 1 (compiler): 26 findings
+
+It wrote 238 programs against the compiler, without having seen the design discussion. The ones that matter most:
+
+- **Order.** The right side of `&&` and `||` could run although the left side had decided. A constant could be
+  read before it was set, when it was needed only by way of a `show` or a function.
+- **Effects that did not show.** A `show` method could print or trap without a word in any signature, and a
+  callback with `!any` lost its effects on the way through a trait. `show` now has one fixed signature.
+- **Privacy.** Private methods could be used as values, and private fields read in patterns.
+- **Wrong answers.** A list with a NaN in it equalled its own copy. `div_floor` rounded the wrong way for a
+  negative divisor.
+- **Programs that only the C compiler refused**, nine of them, such as `[.none, .some(1)]` before its type was known.
+- **Endless work.** Types that contain themselves, defaults that need themselves, and a `match` whose check took
+  exponential time.
+
+All 26 are fixed. Each has a program in `tests/run` or `tests/errors`. Its 238 programs then ran again under the
+sanitizers: no hang, no error from the C compiler, one stack overflow, on a value nested 300,000 deep that
+is printed; it stops with a message.
+
+It had suggested a second random tester, about control flow. `tests/flow.py` is that. The compiler from before
+these fixes fails 47 of its first 200 programs; the fixed one none of 3,200.
+
+### Claude, reviewer 2 (C runtime): 31 problems
+
+It reproduced each problem before fixing it. 29 of the fixes have a test, and it undid those one at a time to see
+the test fail. The other two are races too rare to test for: 3 of 700 and 2 of 800 runs before, none of 800 after.
+
+- **One slow answer held up strangers.** A connection stayed with the thread that had accepted it. While a handler
+  slept, 35 of 39 other connections waited, with three threads idle. Now an idle thread takes over what waits
+  for a busy one.
+- **Slow is not dead.** The server cut off steady but slow uploads and downloads, and it stopped for good when it
+  ran out of file descriptors.
+- **Lost without a word.** A timeout in the middle of a line threw away what had come. Output that could not be
+  written ended in exit code 0. A `PUT` redirected with 301 went out again without its body.
+- **Memory.** Freeing JSON objects nested 200,000 deep overflowed the stack; so did a long chain of `Mutex`.
+- **Files.** `write_atomic` changed the permissions of a file that was there before.
+
+It also listed what it had found and left. We then did these: `fs.remove_all` works below a symbolic link (on a
+Mac, `/tmp` is one), waits with a time limit follow a clock that nobody sets, a trap ends the program even if
+another thread is stuck in `print`, protobuf numbers with padding are read, `Connection: close,` and HTTP/1.2 are
+accepted, and a closure that never returns can be spawned.
+
+Left as they are, knowingly:
+
+- the HTTP client sends your own headers, such as `X-Api-Key`, along when it is redirected to another host;
+- it puts trailers among the headers;
+- the server does not replace `Host` when the request line has a full URL;
+- `fs.walk` and `fs.remove_all` stop at 256 levels.
+
+Not tested by anyone: HTTP/2, a full disk, running out of memory, real lossy networks, x86-64 hardware (only
+emulated).

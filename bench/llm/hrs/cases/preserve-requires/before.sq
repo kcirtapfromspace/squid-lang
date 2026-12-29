@@ -1,6 +1,0 @@
-fn dec_positive(n: i64) -> i64
-    requires n > 0
-{
-    return n - 1
-}
-fn main() -> i64 { return dec_positive(5) }

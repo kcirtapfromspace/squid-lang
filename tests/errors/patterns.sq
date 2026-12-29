@@ -1,0 +1,50 @@
+enum C { red, green, blue }
+struct Many { a: C, b: C, c: C, d: C, e: C, f: C, g: C, h: C, i: C, j: C, k: C, l: C }
+
+fn f(c: C, b: bool, xs: Vec(bool), m: Many) -> i64 {
+    let _ = match c {
+        .red => 1
+        .red => 2 //~ PAT_UNREACHABLE
+        .green | .blue => 3
+    }
+    let _ = match b {
+        true => 1
+        false => 2
+        true if b => 3 //~ PAT_UNREACHABLE
+    }
+    let _ = match c {
+        red => 1 //~ PAT_VARIANT_NAME
+        _ => 2
+    }
+    let _ = match xs { //~ PAT_NOT_EXHAUSTIVE
+        [true, ..] => 1
+        [.., false] => 2
+        [] => 3
+    }
+    match m { //~ PAT_NOT_EXHAUSTIVE
+        Many { a: .red | .green, .. } => 1
+        Many { b: .red | .green, .. } => 2
+        Many { c: .red | .green, .. } => 3
+        Many { d: .red | .green, .. } => 4
+        Many { e: .red | .green, .. } => 5
+        Many { f: .red | .green, .. } => 6
+        Many { g: .red | .green, .. } => 7
+        Many { h: .red | .green, .. } => 8
+        Many { i: .red | .green, .. } => 9
+        Many { j: .red | .green, .. } => 10
+        Many { k: .red | .green, .. } => 11
+        Many { l: .red | .green, .. } => 12
+    }
+}
+
+struct A { v: Vec(A) = [A {}] } //~ TYP_ENDLESS
+
+struct P { x: i64 }
+impl Show for P { fn show(self) !alloc -> str { "p" } } //~ TRT_BUILT_IN
+impl Eq for P { fn eq(self, other: P) -> bool { self.x == other.x } } //~ TRT_BUILT_IN
+
+fn main() !alloc {
+    let m = Many { a: .red, b: .red, c: .red, d: .red, e: .red, f: .red, g: .red, h: .red, i: .red, j: .red, k: .red, l: .red }
+    let _ = f(.red, true, [], m)
+    let _ = P { x: 7 / 2 * 1.5 } //~ TYP_MIXED_NUMBERS
+}

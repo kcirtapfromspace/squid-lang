@@ -197,7 +197,7 @@ static int32_t sqx_fs__stat(SqStr path, int64_t *size, double *time, int64_t *ki
 
 static int sq_fs_visit(int parent, const char *name, int mode, SqStr prefix, SqVec **out, int depth) {
     int r;
-    if (depth > 256) return ELOOP;
+    if (depth > 256) return ENAMETOOLONG;
     if (mode && (depth || mode == 2)) {
         struct stat st;
         FS_TRY(r, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW));
@@ -257,24 +257,19 @@ static int32_t sqx_fs__tree(SqStr path, int64_t mode, SqVec **out) {
     int parent = AT_FDCWD, e = 0;
     char *name = p;
     if (mode == 2) {
-        // Resolve each component separately, including the caller's path.
-        if (*p == '/') {
-            FS_TRY(parent, open("/", O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+        // Links on the way to it are followed as everywhere. Itself and what is inside are not.
+        size_t n = strlen(p);
+        while (n > 1 && p[n - 1] == '/') p[--n] = 0;
+        char *slash = strrchr(p, '/');
+        if (slash) {
+            name = slash + 1;
+            char keep = *name; // "/x" is in "/".
+            if (slash == p) *name = 0; else *slash = 0;
+            FS_TRY(parent, open(p, O_DIRECTORY | O_RDONLY | O_CLOEXEC));
             if (parent < 0) e = errno;
+            if (slash == p) *name = keep;
         }
-        char *save;
-        name = strtok_r(p, "/", &save);
-        while (!e && name) {
-            char *next = strtok_r(NULL, "/", &save);
-            if (!next) break;
-            int fd;
-            FS_TRY(fd, openat(parent, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
-            if (fd < 0) { e = errno; break; }
-            if (parent >= 0) close(parent);
-            parent = fd;
-            name = next;
-        }
-        if (!name || !strcmp(name, ".") || !strcmp(name, "..")) e = EINVAL;
+        if (!e && (!*name || !strcmp(name, ".") || !strcmp(name, ".."))) e = EINVAL;
     }
     if (!e) e = sq_fs_visit(parent, name, mode, SQ_LIT(""), out, 0);
     if (parent >= 0) close(parent);

@@ -1,8 +1,0 @@
-{
-  "id": "drr/match-arm-type-mismatch",
-  "language": "zig",
-  "language_intent": "match arm result type mismatch",
-  "bug_class": "match",
-  "comparable": true,
-  "notes": ""
-}

@@ -181,7 +181,7 @@ pub fn list(path: str) !fs !alloc -> Result(Vec(str), FsError) { _names(path, 0)
 /// Sorted relative paths of files and links, without descending into links.
 pub fn walk(path: str) !fs !alloc -> Result(Vec(str), FsError) { _names(path, 1) }
 
-/// Removes a tree without following symlinks.
+/// Removes a file, a link or a tree. Links inside are removed, not followed.
 pub fn remove_all(path: str) !fs !alloc -> Result(unit, FsError) {
     let names: Vec(str) = []
     _check(_tree(path, 2, mut names), path, "remove")
@@ -297,13 +297,18 @@ test "handles, metadata and aliasing" {
     remove_all(d)?
 }
 
-test "removal rejects symlink ancestors and unlinks a final link" {
+test "removal follows links on the way, not at the end or inside" {
     let d = temp_dir()?
     make_dir(d + "/tree")?
     write_text(d + "/tree/x", "keep")?
     symlink(d + "/tree", d + "/alias")?
-    assert(remove_all(d + "/alias/x").is_err())
+    make_dir(d + "/tree/sub")?
+    symlink(d + "/tree", d + "/tree/sub/up")?
+    remove_all(d + "/alias/sub")?
+    assert(!exists(d + "/tree/sub"))
     remove_all(d + "/alias/")?
+    assert(is_file(d + "/tree/x"))
+    for path in ["", d + "/tree/.", d + "/tree/..", d + "/none", d + "/none/x"] { assert(remove_all(path).is_err()) }
     assert(is_file(d + "/tree/x"))
     remove_all(d)?
 }
@@ -313,4 +318,18 @@ test "copying a directory leaves nothing behind" {
     assert(copy(d, d + "/new").is_err())
     assert(!exists(d + "/new"))
     remove_all(d)?
+}
+
+test "appending and raw bytes" {
+    let dir = temp_dir()?
+    defer { let _ = remove_all(dir) }
+    let path = "${dir}/log"
+    append_text(path, "a")?
+    append_text(path, "b")?
+    let f = append(path)?
+    f.write([0, 255])?
+    f.write_text("é")?
+    assert_eq(read(path)?, [97, 98, 0, 255, 195, 169])
+    write(path, [])?
+    assert_eq(read(path)?, [])
 }

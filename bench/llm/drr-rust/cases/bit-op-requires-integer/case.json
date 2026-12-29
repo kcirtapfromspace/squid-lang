@@ -1,8 +1,0 @@
-{
-  "id": "drr/bit-op-requires-integer",
-  "language": "rust",
-  "language_intent": "bit operation requires integer operands",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

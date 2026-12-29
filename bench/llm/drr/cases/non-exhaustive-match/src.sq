@@ -1,7 +1,0 @@
-enum Light { red, green }
-fn score(l: Light) -> i64 {
-    return match l { Light.red => 1 }
-}
-fn main() -> i64 {
-    return score(Light.green)
-}

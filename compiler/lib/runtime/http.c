@@ -166,6 +166,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     HTTP_SET(FOLLOWLOCATION, (long)follow);
     HTTP_SET(MAXREDIRS, 20L);
     HTTP_SET(ACCEPT_ENCODING, "gzip");
+    HTTP_SET(USERAGENT, "libcurl/" LIBCURL_VERSION); // Some servers refuse a request without one.
     HTTP_SET(HTTPHEADER, list);
     HTTP_SET(WRITEFUNCTION, http_body);
     HTTP_SET(WRITEDATA, &d);
@@ -396,7 +397,7 @@ static int http_start(HttpRequest *q, char *p, char *end) {
     char *a = memchr(p, ' ', end - p);
     if (!a || !http_token(p, a - p)) return 400;
     char *x = a + 1, *b = memchr(x, ' ', end - x);
-    if (!b || b == x || end - b != 9 || memcmp(b, " HTTP/1.", 8) || (b[8] != '0' && b[8] != '1')) return 400;
+    if (!b || b == x || end - b != 9 || memcmp(b, " HTTP/1.", 8) || b[8] < '0' || b[8] > '9') return 400;
     bool star = b - x == 1 && *x == '*';
     if (star && (a - p != 7 || memcmp(p, "OPTIONS", 7))) return 400;
     for (char *i = x; i < b; i++) {
@@ -434,6 +435,11 @@ static int http_tokens(HttpRequest *q, char *x, char *end, bool transfer) {
         while (x < end && http_ows(*x)) x++;
         char *start = x;
         while (x < end && *x != ',' && !http_ows(*x)) x++;
+        // A list may have empty places.
+        if (x == start && !transfer && (x == end || *x == ',')) {
+            if (x++ == end) return 0;
+            continue;
+        }
         if (!http_token(start, x - start)) return 400;
         SqStr word = {0, start, x - start};
         if (transfer) {

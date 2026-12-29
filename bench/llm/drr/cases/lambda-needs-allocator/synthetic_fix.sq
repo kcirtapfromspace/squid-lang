@@ -1,8 +1,0 @@
-fn run(a: allocator) !alloc -> i64 {
-    let base = 40
-    let add: fn(i64) -> i64 = |x: i64| x + base
-    return add(2)
-}
-fn main() !alloc -> i64 {
-    return run(c_allocator())
-}

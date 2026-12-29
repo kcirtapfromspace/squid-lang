@@ -1,6 +1,0 @@
-fn main() !alloc -> i64 {
-    let a = c_allocator()
-    let s = str_slice(a, "abc", 1, 5)
-    str_free(a, s)
-    return 0
-}

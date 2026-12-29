@@ -1,8 +1,0 @@
-fn make_none<T>() -> Option(T) {
-    return Option.none
-}
-
-fn main() -> i64 {
-    let x = make_none()
-    return 0
-}

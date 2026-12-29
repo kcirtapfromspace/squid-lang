@@ -1,8 +1,0 @@
-fn main() !alloc -> i64 {
-    let v: Vec(str) = vec_new(c_allocator())
-    vec_push(v, "hi")
-    let s = option_unwrap_or(vec_get(v, 0), "")
-    let n = str_len(s)
-    vec_free(v)
-    return n
-}

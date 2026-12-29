@@ -9,6 +9,8 @@
 #define SQ_SYMBOL(name) SQ_STRINGIZE2(__USER_LABEL_PREFIX__) #name
 
 bool sq_threads = false;
+/// Threads that have not ended.
+_Atomic int sq_tasks = 0;
 int sq_argc;
 char **sq_argv;
 _Thread_local const SqSite *sq_site;
@@ -16,7 +18,14 @@ _Thread_local const SqSite *sq_site;
 // ---- traps
 
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
-    fflush(stdout);
+    // Another thread may be stuck in a `print` that nobody reads. It cannot hold up the end for long.
+    for (int i = 0; i < 100; i++) {
+        if (!ftrylockfile(stdout)) {
+            fflush(stdout);
+            break;
+        }
+        usleep(10000);
+    }
     // One write, so that threads do not mix their last words.
     SqStr b = {0};
     if (site) {
@@ -596,7 +605,8 @@ SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
     return r;
 }
 static bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t) {
-    if (a == b && t->hash) return true; // What has no hash may hold a NaN, which differs from itself.
+    // What has a hash holds no NaN, which differs from itself.
+    if (a == b && (t->hash || !a)) return true;
     int64_t n = sq_vec_len(a);
     if (n != sq_vec_len(b)) return false;
     for (int64_t i = 0; i < n; i++)
@@ -774,8 +784,11 @@ typedef struct { SqStr k; int64_t i; } SqKeyS;
 #define SQ_LESS(a, b) ((a) < (b))
 #define SQ_LESS_K(a, b) ((a).k < (b).k)
 #define SQ_LESS_S(a, b) (sq_str_cmp((a).k, (b).k) < 0)
-SQ_SORT(i64, int64_t, SQ_LESS) SQ_SORT(f64, double, SQ_LESS)
-SQ_SORT(ki, SqKeyI, SQ_LESS_K) SQ_SORT(ku, SqKeyU, SQ_LESS_K) SQ_SORT(kf, SqKeyF, SQ_LESS_K) SQ_SORT(ks, SqKeyS, SQ_LESS_S)
+// NaN goes last. Compared as numbers it would leave everything around it unsorted.
+#define SQ_LESS_F(x, y) ((x) < (y) || ((y) != (y) && (x) == (x)))
+#define SQ_LESS_KF(x, y) SQ_LESS_F((x).k, (y).k)
+SQ_SORT(i64, int64_t, SQ_LESS) SQ_SORT(f64, double, SQ_LESS_F)
+SQ_SORT(ki, SqKeyI, SQ_LESS_K) SQ_SORT(ku, SqKeyU, SQ_LESS_K) SQ_SORT(kf, SqKeyF, SQ_LESS_KF) SQ_SORT(ks, SqKeyS, SQ_LESS_S)
 
 static int64_t sq_int_at(const SqVec *v, int64_t i, const SqType *t) {
     const char *p = v->data + i * t->size;
@@ -1053,7 +1066,8 @@ static void sq_leaks_from_here(void) {}
 static int sq_flush(int code) { return (fflush(stdout) || ferror(stdout)) && code == 0 ? 1 : code; }
 int sq_finish(int code) {
 #ifdef SQ_LEAKS
-    if (sq_live != sq_live_before) {
+    // Threads that nobody waited for still hold what they work with.
+    if (!sq_tasks && sq_live != sq_live_before) {
         fflush(stdout);
         fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
         code = 99;

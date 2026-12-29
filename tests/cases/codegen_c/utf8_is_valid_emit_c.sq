@@ -1,7 +1,0 @@
-fn main() -> i64 {
-    if str_is_valid_utf8("") == false { return 1 }
-    if str_is_valid_utf8("abc") == false { return 2 }
-    if str_is_valid_utf8("Hello, 世界! 🌍") == false { return 3 }
-    if str_is_valid_utf8("é") == false { return 4 }
-    return 42
-}

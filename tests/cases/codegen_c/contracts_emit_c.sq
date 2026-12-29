@@ -1,9 +1,0 @@
-fn neg() -> i64
-    ensures result >= 0
-{
-    return 0 - 1
-}
-
-fn main() -> i64 {
-    return neg()
-}

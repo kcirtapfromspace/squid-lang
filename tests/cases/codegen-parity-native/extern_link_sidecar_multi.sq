@@ -1,7 +1,0 @@
-extern fn cos(x: f64) -> f64 !ffi from "m"
-extern fn sin(x: f64) -> f64 !ffi from "m"
-extern fn pthread_self() -> u64 !ffi from "pthread"
-
-fn main() -> i64 {
-    return 0
-}

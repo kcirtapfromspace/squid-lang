@@ -98,7 +98,7 @@ test "child environment and working directory" {
 test "stop is sticky" {
     assert(catch_stop())
     assert(!wait_stop(0.001))
-    let _ = run(["kill", "-INT", "${pid()}"])?
+    let _ = run(["sh", "-c", "kill -INT ${pid()}"])?
     assert(wait_stop(1.0))
     assert(stopping())
 }

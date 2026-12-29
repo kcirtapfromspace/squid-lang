@@ -1,3 +1,0 @@
-fn main() !alloc -> i64 {
-    return str_len(str_slice(c_allocator(), "abc", 2, 5))
-}

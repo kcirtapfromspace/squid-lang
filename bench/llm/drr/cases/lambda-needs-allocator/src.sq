@@ -1,5 +1,0 @@
-fn main() -> i64 {
-    let base = 40
-    let add: fn(i64) -> i64 = |x: i64| x + base
-    return add(2)
-}

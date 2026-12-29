@@ -73,7 +73,7 @@ fn main() !io !alloc {
     let big: u8 = 200
     print(big.to_i64() + 100)
     print((big.to_i64() + 100).wrap_u8())
-    print(7 / 2, )
+    print(7 / 2)
     print(-7 / 2)
     print(-7 % 3)
     print((-7).mod(3))

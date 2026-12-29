@@ -1,8 +1,0 @@
-{
-  "id": "drr/cond-must-be-bool",
-  "language": "zig",
-  "language_intent": "condition must be bool",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

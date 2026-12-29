@@ -1,6 +1,6 @@
 # Squid — Claude context
 
-You're picking up an in-progress language-development project. **Read `RESUME.md` first.** It tells you what phase we're in and how the Claude↔Codex rubber-duck workflow runs.
+You're picking up an in-progress language-development project. **Read `RESUME.md` first.** It tells you where the project stands and how the Claude↔Codex rubber-duck workflow runs.
 
 ## Don't
 
@@ -12,7 +12,7 @@ You're picking up an in-progress language-development project. **Read `RESUME.md
 ## Do
 
 - Append every design round and review round to `docs/duck-log.md`.
-- Use `cat prompt.txt | codex exec --cd /Users/thinkstudio/squid -o /tmp/out.md -` for Codex calls. Pipe via stdin to avoid shell-quoting issues.
-- For Phase 1+, lean Codex for the bulk of implementation work (user direction).
-- Run `zig build && zig build test` before claiming any round is closed.
+- Use `cat prompt.txt | codex exec --cd <this repository> -o /tmp/out.md -` for Codex calls. Pipe via stdin to avoid shell-quoting issues.
+- Lean Codex for the bulk of implementation work (user direction).
+- Run `zig build && zig build test && python3 tests/all.py` before claiming any round is closed.
 - Commit at phase boundaries.

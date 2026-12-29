@@ -1,5 +1,0 @@
-import "./non_root_main_lib"
-
-fn main() -> i64 {
-    return 0
-}

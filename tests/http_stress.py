@@ -48,9 +48,10 @@ PROGRAM = """
 import "std/env"
 import "std/net"
 import "std/proc"
+import "std/task"
 import "std/time"
 
-fn main() !io !net !time !proc !alloc -> Result(unit) {
+fn main() !io !net !time !proc !thread !panic !alloc -> Result(unit) {
     let what = env.args()[0]
     if what == "write" { write("x".repeat(100000)) }
     if what == "run" { write(proc.run(["echo", "hi"])?.text()) }
@@ -61,6 +62,11 @@ fn main() !io !net !time !proc !alloc -> Result(unit) {
         eprint(l.port())
         time.sleep(0.3)
         print(l.accept()?.read_line()? ?? "")
+    }
+    if what == "stuck" {
+        let _ = task.spawn(|| { while true { print("tick") } })
+        time.sleep(0.3)
+        panic("out of here")
     }
     .ok
 }
@@ -148,7 +154,9 @@ def cases(port):
         assert reply(f, 200) == b"hello"
         c.sendall(POST + CL + b"\r\nhello\r\n" + GET)  # Some clients add an empty line.
         assert reply(f, 200) == reply(f, 200) == b"hello"
-        c.sendall(GET[:-2] + b"Connection: close\r\n\r\n" + GET)
+        c.sendall(GET.replace(b"HTTP/1.1", b"HTTP/1.2")[:-2] + b"Connection: , keep-alive,\r\n\r\n")
+        assert reply(f, 200) == b"hello"
+        c.sendall(GET[:-2] + b"Connection: close,\r\n\r\n" + GET)
         assert reply(f, 200) == b"hello"
         assert not f.read(1)
 
@@ -357,6 +365,9 @@ def programs(tmp):
         time.sleep(0.2)
         assert p.poll() is None
         p.kill()
+    # A thread that waits for someone to read its output does not keep a panic from ending the program.
+    with subprocess.Popen([binary, "stuck"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        assert p.wait(timeout=5) == 134 and b"out of here" in p.stderr.read()
     # A client that is gone before `accept` does not hide the next one.
     with subprocess.Popen([binary, "accept"], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         port = int(p.stderr.readline())

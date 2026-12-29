@@ -238,3 +238,5 @@ test "a later thread joins a finished one" {
         assert_eq(second.join(), i + 1)
     }
 }
+
+test "cores" { assert(cores() >= 1) }

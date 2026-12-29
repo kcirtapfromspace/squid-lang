@@ -1,8 +1,0 @@
-{
-  "id": "drr/hashmap-unsupported-key",
-  "language": "zig",
-  "language_intent": "HashMap key type unsupported",
-  "bug_class": "collection",
-  "comparable": false,
-  "notes": "Squid intentionally seals supported HashMap keys"
-}

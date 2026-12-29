@@ -1,8 +1,0 @@
-{
-  "id": "drr/behavioral-stdout-order",
-  "language": "rust",
-  "language_intent": "wrong stdout order",
-  "bug_class": "behavior",
-  "comparable": true,
-  "notes": ""
-}

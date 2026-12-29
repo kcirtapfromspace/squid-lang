@@ -1,8 +1,0 @@
-{
-  "id": "drr/type-arith-mismatch",
-  "language": "rust",
-  "language_intent": "mixed arithmetic type mismatch",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

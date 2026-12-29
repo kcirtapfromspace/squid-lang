@@ -1,8 +1,0 @@
-{
-  "id": "drr/type-return-mismatch",
-  "language": "python",
-  "language_intent": "return type mismatch",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

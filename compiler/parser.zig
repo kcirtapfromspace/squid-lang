@@ -353,9 +353,10 @@ const Parser = struct {
         } else return &.{};
         while (!p.is(close)) {
             const nm = try p.typeName();
-            var bounds: std.ArrayList(Name) = .empty;
+            var bounds: std.ArrayList(ast.Bound) = .empty;
             if (p.eat(.colon)) while (true) {
-                try bounds.append(p.arena, try p.name("a trait"));
+                const first = try p.name("a trait");
+                try bounds.append(p.arena, if (p.eat(.dot)) .{ .module = first, .name = try p.name("a trait") } else .{ .module = null, .name = first });
                 if (!p.eat(.plus)) break;
             };
             try out.append(p.arena, .{ .name = nm, .bounds = bounds.items });

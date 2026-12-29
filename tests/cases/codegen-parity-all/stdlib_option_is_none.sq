@@ -1,7 +1,0 @@
-fn main() -> i64 {
-    let none: Option(i64) = Option.none
-    if option_is_none(none) {
-        return 42
-    }
-    return 0
-}

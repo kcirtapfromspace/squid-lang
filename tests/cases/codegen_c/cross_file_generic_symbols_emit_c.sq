@@ -1,7 +1,0 @@
-import "./cross_file_generic_symbols_emit_c_lib"
-
-fn main() -> i64 {
-    let n = carry(40)
-    let s = carry("hi")
-    return n + str_len(s)
-}

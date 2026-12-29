@@ -1,6 +1,0 @@
-fn main() !alloc -> i64 {
-    let v: Vec(i64) = vec_new(c_allocator())
-    let x = option_unwrap_or(vec_get(v, 9), 42)
-    vec_free(v)
-    return x
-}

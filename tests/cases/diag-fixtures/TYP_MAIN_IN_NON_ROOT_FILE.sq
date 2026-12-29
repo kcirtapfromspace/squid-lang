@@ -1,5 +1,0 @@
-import "./TYP_MAIN_IN_NON_ROOT_FILE_lib"
-
-fn entry() -> i64 {
-    return 0
-}

@@ -77,7 +77,8 @@ the same name in the same block.
   type that is needed. `7 / 2` is `3`. `+ - *` that overflow stop the program.
 - `str` is UTF-8 and cannot be changed in place. Lengths and positions count bytes. `s[a..b]` is a
   piece of it. `+` joins; `s += x` is fast in a loop. `"${any_value} \n \" \${"`. There is no char type:
-  `s.chars()` gives one-character strings, `s.byte(i)` a `u8`. `"""` starts text over several lines;
+  `s.chars()` gives one-character strings, `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`),
+  so `s.byte(i) == '/'`. `"""` starts text over several lines;
   the indent of the closing `"""` is taken off every line.
 - A missing value is `.none`. Nothing is ever null.
 
@@ -136,13 +137,15 @@ Types follow from the arguments and from what the result is used for. When neith
 `json.decode<Config>(text)`.
 
 Closures are `|x| x + 1`, or `|x: i64| -> i64 { ... }`. They hold **copies** of what they use, so they
-cannot change a variable outside; return the new value, or use a `Mutex`.
+cannot change a variable outside; return the new value, or use a `Mutex`. `?` and `return` in a closure
+leave the closure.
 
 ```squid
 fn largest<T: Ord>(xs: Vec(T)) -> Option(T) { ... }    // bounds: Eq Hash Ord Show, and your traits
-trait Area { fn area(self) -> f64 }                    // `fn show(self)` in an `impl Show` is what prints
+trait Area { fn area(self) -> f64 }
 impl Area for Shape { fn area(self) -> f64 { ... } }
 fn total<T: Area>(xs: Vec(T)) -> f64 { ... }
+fn Point.show(self: Point) !alloc -> str { "(${self.x}, ${self.y})" }   // how it is printed; there is a default
 ```
 
 ## Errors
@@ -169,7 +172,7 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 
 | | |
 |---|---|
-| `!alloc` | makes or grows text, lists, maps, closures; also `xs[i] = x` (it may have to copy) |
+| `!alloc` | makes or grows text, lists, maps, closures, and values that contain their own type; also `xs[i] = x` (it may have to copy) |
 | `!io` | the terminal: `print`, reading standard input |
 | `!fs` `!net` `!db` | files, network, database |
 | `!time` `!rand` | the clock, random numbers |
@@ -217,6 +220,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `sqlite` | a database in a file, rows into structs |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
 
 A service with most of it:
@@ -246,7 +250,7 @@ fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
     }
 }
 
-fn main() !io !net !db !proc !thread !alloc -> Result(unit) {
+fn main() !io !net !db !proc !alloc -> Result(unit) {
     let db = sqlite.open(env.get("DATABASE") ?? "notes.db")?
     db.script("create table if not exists notes(id integer primary key, text text not null)")?
     let server = http.listen(http.Server { port: 8080 })?

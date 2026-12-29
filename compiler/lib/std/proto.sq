@@ -17,12 +17,10 @@ fn Reader.varint(mut self: Reader) -> Result(u64) {
         self._pos += 1
         if i == 9 && b > 1 { return .err(error("varint exceeds 64 bits")) }
         n = n | ((b & 127).to_u64() << (7 * i))
-        if b < 128 {
-            if i > 0 && b == 0 { return .err(error("overlong varint")) }
-            return .ok(n)
-        }
+        // Zeros at the end are allowed: some writers keep room for a number that they fill in later.
+        if b < 128 { return .ok(n) }
     }
-    .err(error("overlong varint"))
+    .err(error("varint exceeds 64 bits"))
 }
 
 fn Reader.field(mut self: Reader, number: i64, wire: i64) -> Result(Field) {
@@ -368,10 +366,12 @@ test "wire boundaries" {
 }
 
 test "malformed and bounded nested fields" {
-    for s in ["00", "0880", "088000", "08ffffffffffffffffff02", "0affffffffffffffffff01", "0d00", "0b"] {
+    for s in ["00", "0880", "08ffffffffffffffffff02", "0affffffffffffffffff01", "0d00", "0b"] {
         let r = Reader.new(bytes.from_hex(s)?)
         assert(r.next().is_err())
     }
+    let padded = Reader.new(bytes.from_hex("08818000")?)
+    assert_eq(padded.next()?.unwrap().uint()?, 1)
     let r = Reader.new(bytes.from_hex("0a010d0801")?)
     let child = r.next()?.unwrap().message()?
     assert(child.next().is_err())
@@ -401,4 +401,21 @@ test "packed types and float rounding" {
     assert_eq(r.next()?.unwrap().float()?, 1.0)
     let bad = Reader.new(bytes.from_hex("0a0180")?)
     assert(bad.next()?.unwrap().packed_uint().is_err())
+}
+
+test "one field of each kind" {
+    let w = Writer.new()
+    w.bool(1, true)?
+    w.fixed32(2, 4294967295)?
+    w.fixed64(3, 18446744073709551615)?
+    w.double(4, -0.5)?
+    assert_eq(bytes.hex(w.data), "0801" + "15ffffffff" + "19ffffffffffffffff" + "21000000000000e0bf")
+    let r = Reader.new(w.data)
+    let first = r.next()?.unwrap()
+    assert_eq(first.number, 1)
+    assert(first.bool()? && first.double().is_err())
+    assert_eq(r.next()?.unwrap().fixed32()?, 4294967295)
+    assert_eq(r.next()?.unwrap().fixed64()?, 18446744073709551615)
+    assert_eq(r.next()?.unwrap().double()?, -0.5)
+    assert(r.next()?.is_none())
 }

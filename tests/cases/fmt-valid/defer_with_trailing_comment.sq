@@ -1,4 +1,0 @@
-fn main() -> i64 {
-    defer cleanup() // release the temporary string
-    return 0
-}

@@ -1,8 +1,0 @@
-{
-  "id": "drr/effect-missing-alloc",
-  "language": "zig",
-  "language_intent": "allocation effect declared mismatch",
-  "bug_class": "effect",
-  "comparable": false,
-  "notes": "effects only in Squid"
-}

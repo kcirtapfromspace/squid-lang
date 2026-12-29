@@ -1,0 +1,8 @@
+const C = f() //~ CST_CYCLE
+fn f() -> i64 { C + 1 }
+
+const LIST = [show(P { x: 1 })] //~ CST_CYCLE
+struct P { x: i64 }
+fn P.show(self: P) !alloc -> str { "${self.x + LIST.len()}" }
+
+fn main() !io !alloc { print("${C} ${LIST}") }

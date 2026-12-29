@@ -57,6 +57,7 @@ typedef struct {
 } SqHdr;
 
 extern bool sq_threads;
+extern _Atomic int sq_tasks;
 
 static inline void sq_retain(SqHdr *h) {
     if (!h) return;

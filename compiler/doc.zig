@@ -66,7 +66,7 @@ fn definition(w: *Writer, s: *sema.Sema, a: sema.Adt, source: Text) !void {
         for (params, 0..) |p, i| {
             if (i != 0) try w.writeAll(", ");
             try w.writeAll(p.name.text);
-            for (p.bounds, 0..) |b, j| try w.print("{s}{s}", .{ if (j == 0) ": " else " + ", b.text });
+            for (p.bounds, 0..) |b, j| try w.print("{s}{s}{s}{s}", .{ if (j == 0) ": " else " + ", if (b.module) |m| m.text else "", if (b.module != null) "." else "", b.name.text });
         }
         try w.writeByte(')');
     }

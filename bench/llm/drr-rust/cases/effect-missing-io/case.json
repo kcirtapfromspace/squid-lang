@@ -1,8 +1,0 @@
-{
-  "id": "drr/effect-missing-io",
-  "language": "rust",
-  "language_intent": "effect declared mismatch",
-  "bug_class": "effect",
-  "comparable": false,
-  "notes": "effects only in Squid"
-}

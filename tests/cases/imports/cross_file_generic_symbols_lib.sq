@@ -1,3 +1,0 @@
-fn carry<T>(x: T) -> T {
-    return x
-}

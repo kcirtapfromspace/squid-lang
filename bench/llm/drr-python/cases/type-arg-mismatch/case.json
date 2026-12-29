@@ -1,8 +1,0 @@
-{
-  "id": "drr/type-arg-mismatch",
-  "language": "python",
-  "language_intent": "argument type mismatch",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

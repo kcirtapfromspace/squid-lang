@@ -159,3 +159,12 @@ test "deep values are freed" {
         v = .object(fields)
     }
 }
+
+test "looking inside a value" {
+    let v = parse("[1, 1.5, \"x\", true, null, 1e3]")?
+    let .list(all) = v else { panic("not a list") }
+    assert_eq(all.map(|x| x.as_i64()), [.some(1), .none, .none, .none, .none, .none])
+    assert_eq(all.map(|x| x.as_bool()), [.none, .none, .none, .some(true), .none, .none])
+    assert_eq([all[0].as_f64(), all[1].as_f64(), all[2].as_f64()], [.some(1.0), .some(1.5), .none])
+    assert_eq([all[2].as_str(), all[3].as_str()], [.some("x"), .none])
+}

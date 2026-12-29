@@ -7,6 +7,31 @@
 then the C parts of the `std` modules it imports, then the generated code: one translation unit, all
 of it `static` where possible.
 
+`check.zig` checks a generic function once by itself, for its errors, and once for each set of types it is
+used with. The second pass makes the typed tree, so the backend never sees a type parameter.
+
+## Memory in the generated code
+
+`codegen.zig` begins with the rule: every value is either *borrowed*, when someone else holds the count, or
+*owned*, when it is in a C variable that the innermost frame will drop. An all-zero value holds nothing, so
+moving means copying the bits and zeroing the source.
+
+- Arguments go borrowed. So `len(xs)` costs no counting.
+- A read of a variable stays C text until something later in the same expression could change that variable.
+  Then it is copied first (`Fun.steady`). There are no references in the language, so "could change it" is a
+  look at the tree: an assignment to the variable, or a `mut` argument rooted in it (`Mutates`).
+- `for` and `match` look into their subject in place, unless the body can change it.
+- A place such as `xs[i].name` is worked out in two steps: the indexes in reading order, then, after the right
+  side, the address. Taking the address gives every buffer on the way a single holder (`sq_vec_own`), so no
+  address is ever kept while other code runs.
+- Counts are plain until `sq_threads` is set, atomic after. That happens before the first thread exists.
+- Freeing goes 100 values deep by recursion; the rest waits in a list (`sq_later`), so a long chain cannot run
+  out of stack.
+
+`tests/fuzz.py` exists because of these rules. It writes programs that read and change values in the same
+breath, and compares what they print with a model that copies everything. Change anything here, and run it
+with a few thousand: `python3 tests/fuzz.py 3000 1`.
+
 ## The standard library
 
 `compiler/lib/std/NAME.sq` is `import "std/NAME"`. What Squid cannot do itself is in
@@ -68,9 +93,19 @@ lock, or say so and trap.
 Blocking calls are fine: threads are real ones. `sq_threads` is false until the first thread starts;
 only `std/task` changes it.
 
-### Tests
+## Tests
 
-`squidc test compiler/lib/std/NAME.sq` runs the `test "..." { }` blocks in the module itself. Keep them:
-they are the module's proof and its examples. `python3 tests/run.py` runs the language's own tests,
-each built with the address and undefined-behaviour sanitizers and a count of blocks that were never
-freed. `squidc test --sanitize PATH` does the same for one file. Both must be clean.
+`zig build test` runs the compiler's own; `python3 tests/all.py` everything below, in about half a minute.
+
+| | |
+|---|---|
+| `run.py` | `tests/run/*.sq` must print `*.out`; `tests/errors/*.sq` must give the errors written in them; `tests/fmt` |
+| `std.py` | the `test` blocks inside each module of the library: its proof and its examples |
+| `fuzz.py` | random programs about reading and changing values, against a model |
+| `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
+| `cli.py` `lsp.py` | every command and exit code; the language server's answers |
+| `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
+| `http_stress.py` | the server under load, with broken and slow clients |
+
+Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
+`squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.

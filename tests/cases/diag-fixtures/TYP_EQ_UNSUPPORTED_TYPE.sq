@@ -1,6 +1,0 @@
-fn main() !io -> i64 {
-    if print("a") == print("b") {
-        return 1
-    }
-    return 0
-}

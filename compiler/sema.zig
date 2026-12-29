@@ -41,6 +41,8 @@ pub const bound_eq: u64 = 1;
 pub const bound_hash: u64 = 2;
 pub const bound_ord: u64 = 4;
 pub const bound_show: u64 = 8;
+/// How deep one type may be inside another. More comes only from code that never stops.
+pub const max_depth = 60;
 /// The bit of trait number 0.
 pub const first_trait = 4;
 
@@ -99,6 +101,8 @@ pub const Const = struct {
     ty: Type = .hole,
     state: enum { new, busy, done } = .new,
     body: ?*const tir.Body = null,
+    /// See constants.zig.
+    needs: ?[]const u32 = null,
 };
 
 pub const Trait = struct { module: u32, name: []const u8, decl: *const ast.Decl, methods: []const Fn = &.{} };
@@ -130,6 +134,8 @@ pub const Sema = struct {
     /// Methods of built-in types, by `Vec.len`.
     core_methods: std.StringHashMapUnmanaged(u32) = .empty,
     /// Key types written down, looked at once every type is known.
+    /// Defaults being checked right now, to catch one that needs itself.
+    open_defaults: std.ArrayList(*const ast.Expr) = .empty,
     keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
     uses: ?std.ArrayList(Use) = null,
     main: ?u32 = null,
@@ -164,6 +170,10 @@ pub const Sema = struct {
         s.result = core.names.get("Result").?.adt;
         s.error_ = s.types.get(.{ .adt = .{ .id = core.names.get("Error").?.adt, .args = &.{} } });
         for (0..s.adts.items.len) |i| try s.resolveAdt(@intCast(i));
+        // Nothing below could cope with a type that has no end.
+        const before = s.diags.errors;
+        for (0..s.adts.items.len) |i| s.hasEnd(@intCast(i));
+        if (s.diags.errors > before) return;
         for (0..s.traits.items.len) |i| try s.resolveTrait(@intCast(i));
         for (0..s.modules.len) |m| try s.resolveFns(@intCast(m));
         try check.all(s);
@@ -239,7 +249,14 @@ pub const Sema = struct {
         return out[0..@min(8, out.len)];
     }
 
-    fn bound(s: *Sema, m: u32, b: ast.Name) u64 {
+    fn bound(s: *Sema, m: u32, full: ast.Bound) u64 {
+        if (full.module) |_| {
+            const sym = s.findType(m, full.module, full.name) orelse return 0;
+            if (sym == .trait_) return @as(u64, 1) << @intCast(first_trait + sym.trait_);
+            s.diags.err("TRT_NOT_A_TRAIT", full.name.span, "`{s}` is not a trait", .{full.name.text});
+            return 0;
+        }
+        const b = full.name;
         const table = .{ .{ "Eq", bound_eq }, .{ "Hash", bound_hash | bound_eq }, .{ "Ord", bound_ord | bound_eq }, .{ "Show", bound_show } };
         inline for (table) |t| if (std.mem.eql(u8, b.text, t[0])) return t[1];
         if (s.modules[m].names.get(b.text)) |sym| if (sym == .trait_) return @as(u64, 1) << @intCast(first_trait + sym.trait_);
@@ -283,6 +300,64 @@ pub const Sema = struct {
                 s.adts.items[id].variants = out;
             },
             else => unreachable,
+        }
+    }
+
+    /// Reports a struct that holds itself, and a type that needs ever bigger versions of itself.
+    fn hasEnd(s: *Sema, id: u32) void {
+        const a = s.adts.items[id];
+        const own = s.types.get(.{ .adt = .{ .id = id, .args = s.ownArgs(a.type_params) } });
+        var seen: std.AutoArrayHashMapUnmanaged(Type, void) = .empty;
+        s.inside(own, &seen, true);
+        if (!a.is_enum and seen.contains(own)) return s.diags.err("TYP_ENDLESS", a.decl.name.span, "`{s}` holds itself, so it would never end; use `Option({s})` or `Vec({s})` for the part that repeats", .{ a.name, a.name, a.name });
+        var k: usize = 0;
+        seen.clearRetainingCapacity();
+        s.inside(own, &seen, false);
+        while (k < seen.count()) : (k += 1) {
+            if (s.types.depth(seen.keys()[k]) > max_depth or k > 20000) return s.diags.err("TYP_ENDLESS", a.decl.name.span, "`{s}` needs ever bigger versions of itself, such as {s}", .{ a.name, s.show(seen.keys()[@min(2, k)]) });
+            s.inside(seen.keys()[k], &seen, false);
+        }
+    }
+
+    /// A payload that would make its own enum endless lives in a block of its own.
+    pub fn boxed(s: *Sema, enum_: Type, payload: Type) bool {
+        if (s.adtOf(payload) == null) return false;
+        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        return s.holds(payload, enum_, &seen);
+    }
+
+    /// Whether a `t` holds a `target` without a heap block in between.
+    fn holds(s: *Sema, t: Type, target: Type, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
+        if (t == target) return true;
+        const a = s.adtOf(t) orelse return false;
+        if ((seen.getOrPut(s.arena, t) catch @panic("out of memory")).found_existing) return false;
+        const d = s.adts.items[a.id];
+        for (d.fields) |f| if (s.holds(s.types.subst(f.ty, a.args), target, seen)) return true;
+        for (d.variants) |v| for (v.payload) |p| if (s.holds(s.types.subst(p, a.args), target, seen)) return true;
+        return false;
+    }
+
+    /// Adds the types that a `t` is made of. With `flat` only those that lie in it: an enum keeps a part
+    /// that contains it in a block of its own.
+    fn inside(s: *Sema, t: Type, seen: *std.AutoArrayHashMapUnmanaged(Type, void), flat: bool) void {
+        const add = struct {
+            fn add(z: *Sema, x: Type, set: *std.AutoArrayHashMapUnmanaged(Type, void), f: bool) void {
+                const new = !(set.getOrPut(z.arena, x) catch @panic("out of memory")).found_existing;
+                if (new and f and z.types.depth(x) <= max_depth) z.inside(x, set, f);
+            }
+        }.add;
+        switch (s.types.kind(t)) {
+            .vec => |e| if (!flat) add(s, e, seen, flat),
+            .map => |m| if (!flat) {
+                add(s, m.key, seen, flat);
+                add(s, m.value, seen, flat);
+            },
+            .adt => |a| {
+                const d = s.adts.items[a.id];
+                for (d.fields) |f| add(s, s.types.subst(f.ty, a.args), seen, flat);
+                if (!flat) for (d.variants) |v| for (v.payload) |p| add(s, s.types.subst(p, a.args), seen, flat);
+            },
+            else => {},
         }
     }
 
@@ -480,6 +555,11 @@ pub const Sema = struct {
             var self_default: Type = .hole;
             if (f.owner) |o| self_default = try s.attach(m, o, fun, args, @intCast(i));
             try s.signature(&fun, .{ .module = m, .params = fun.type_params, .args = args, .self_type = self_default }, self_default);
+            if (s.adtOf(self_default) != null and std.mem.eql(u8, fun.name, "show")) {
+                // Values are shown in places that do not say so: in `"${x}"`, by `print`, in a failed `assert_eq`.
+                const right = fun.params.len == 1 and !fun.params[0].is_mut and fun.ret == .str and fun.effects & ~types.effect("alloc").? == 0;
+                if (!right and !s.anyErr(fun)) s.diags.err("TYP_SHOW", fun.decl.name.span, "`show` says how a value is printed, so it is always `fn {s}.show(self: {s}) !alloc -> str`; pick another name for anything else", .{ f.owner.?.text, s.showPlain(self_default) });
+            }
             if ((f.trusted or fun.is_extern) and !pkg.trusted) s.diags.err("PKG_NOT_TRUSTED", fun.decl.name.span, "the package `{s}` uses `{s}`, which the program's squid.toml does not allow; add `trusted = true` to the dependency if you trust it", .{ pkg.name, if (f.trusted) "trusted" else "extern" });
             if (fun.is_extern and !pkg.is_std) {
                 if (fun.effects & types.effect("ffi").? == 0) s.diags.err("EFF_EXTERN_NEEDS_FFI", fun.decl.name.span, "an `extern fn` needs `!ffi`", .{});
@@ -529,6 +609,12 @@ pub const Sema = struct {
     }
 
     fn resolveImpl(s: *Sema, m: u32, im: *const ast.Impl, d: *const ast.Decl) !void {
+        if (im.trait_module == null and std.mem.eql(u8, im.trait.text, "Show") and s.modules[m].names.get("Show") == null) {
+            return s.diags.err("TRT_BUILT_IN", im.trait.span, "to say how a value is printed, write a method: `fn T.show(self: T) !alloc -> str {{ ... }}`", .{});
+        }
+        for ([_][]const u8{ "Eq", "Hash", "Ord" }) |b| if (im.trait_module == null and std.mem.eql(u8, im.trait.text, b) and s.modules[m].names.get(b) == null) {
+            return s.diags.err("TRT_BUILT_IN", im.trait.span, "`{s}` comes by itself for every type that can have it; drop this `impl`", .{b});
+        };
         const sym = s.findType(m, im.trait_module, im.trait) orelse return;
         if (sym != .trait_) return s.diags.err("TRT_NOT_A_TRAIT", im.trait.span, "`{s}` is not a trait", .{im.trait.text});
         const target = s.resolve(.{ .module = m }, im.target);
