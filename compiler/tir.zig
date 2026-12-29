@@ -12,7 +12,7 @@ pub const Local = struct {
     ty: Type,
     kind: LocalKind,
     span: Span,
-    used: bool = false,
+    used: bool = false, written: bool = false,
 };
 
 pub const Arg = struct { node: *const Node, is_mut: bool };

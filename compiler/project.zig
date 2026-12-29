@@ -62,6 +62,8 @@ pub const Project = struct {
     /// Text that takes the place of files, for editors.
     overlay: std.StringHashMapUnmanaged([]const u8) = .empty,
     cwd: []const u8 = "",
+    /// The commit of each git package, by address and `rev`.
+    lock: std.StringHashMapUnmanaged([]const u8) = .empty,
     root: u32 = 0,
 
     pub fn init(a: Allocator, io: Io, diags: *diag.Diags, cache: []const u8) !Project {
@@ -119,6 +121,7 @@ pub const Project = struct {
             };
         }
         const id: u32 = @intCast(p.packages.items.len);
+        if (id == 1) try p.readLock(p.read(p.join(&.{ dir, "squid.lock" })) orelse "");
         const given = name orelse m.name;
         // Only the program's own manifest gives rights.
         const grant: manifest.Dep = if (id == 1) .{ .name = given, .trusted = true } else p.manifests.items[1].dep(given) orelse .{ .name = given };
@@ -127,6 +130,18 @@ pub const Project = struct {
         try p.packages.append(p.a, .{ .name = given, .dir = dir, .trusted = grant.trusted, .allowed = grant.effects, .is_std = own });
         try p.manifests.append(p.a, m);
         return id;
+    }
+
+    fn readLock(p: *Project, text: []const u8) !void {
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |l| {
+            if (l[0] == '#') continue;
+            var it = std.mem.tokenizeScalar(u8, l, ' ');
+            _ = it.next();
+            const git = it.next() orelse continue;
+            const rev = it.next() orelse continue;
+            try p.lock.put(p.a, p.diags.print("{s} {s}", .{ git, rev }), it.next() orelse continue);
+        }
     }
 
     fn addFile(p: *Project, shown: []const u8, source: []const u8) Error!u32 {
@@ -213,7 +228,7 @@ pub const Project = struct {
             } else p.diags.err("IMP_NOT_FOUND", im.path_span, "squid.toml has no dependency `{s}`; add it with `squidc add {s} --path DIR` or `--git URL --rev TAG`", .{ name, name });
             return null;
         };
-        const dir = if (dep.path) |x| p.join(&.{ p.packages.items[package].dir, x }) else p.gitDir(dep);
+        const dir = if (dep.path) |x| p.join(&.{ p.packages.items[package].dir, x }) else p.gitDir(dep) orelse "/nowhere";
         if (!p.exists(p.join(&.{ dir, "squid.toml" }))) {
             if (dep.git != null) p.diags.err("PKG_NOT_FETCHED", im.path_span, "`{s}` is not here yet; run `squidc fetch`", .{name}) else p.diags.err("PKG_NOT_FOUND", im.path_span, "there is no package in {s}", .{p.short(dir)});
             return null;
@@ -245,13 +260,9 @@ pub const Project = struct {
         unreachable;
     }
 
-    /// Where a git dependency is kept.
-    pub fn gitDir(p: *Project, dep: manifest.Dep) []const u8 {
-        const h = std.hash.Wyhash.hash(0, dep.git.?);
-        const rev = p.a.dupe(u8, dep.rev.?) catch @panic("out of memory");
-        for (rev) |*c| if (!std.ascii.isAlphanumeric(c.*) and c.* != '.' and c.* != '-') {
-            c.* = '_';
-        };
-        return p.join(&.{ p.cache, "git", p.diags.print("{s}-{x:0>16}-{s}", .{ dep.name, h, rev }) });
+    /// Where a git dependency is kept. Null until `squidc fetch` has settled which commit it is.
+    pub fn gitDir(p: *Project, dep: manifest.Dep) ?[]const u8 {
+        const commit = p.lock.get(p.diags.print("{s} {s}", .{ dep.git.?, dep.rev.? })) orelse return null;
+        return p.join(&.{ p.cache, "git", p.diags.print("{s}-{s}", .{ dep.name, commit }) });
     }
 };

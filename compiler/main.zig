@@ -24,6 +24,7 @@ const usage =
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
     \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; no module lists std
+    \\  squidc guide                  the language on one page
     \\  squidc lsp                    the language server for editors
     \\  squidc add NAME --path DIR    use a package              or --git URL --rev TAG
     \\  squidc fetch                  download the git packages
@@ -47,6 +48,9 @@ const App = struct {
     out: ?[]const u8 = null,
     filter: ?[]const u8 = null,
     sanitize: bool = false,
+    dep_path: ?[]const u8 = null,
+    dep_git: ?[]const u8 = null,
+    dep_rev: ?[]const u8 = null,
     rest: []const []const u8 = &.{},
 
     fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
@@ -63,7 +67,15 @@ const App = struct {
     }
 
     /// Reads everything and checks it. Prints what is wrong and leaves if anything is.
-    fn front(app: *App, tests: bool) !struct { p: *project.Project, s: *sema.Sema } {
+    fn front(app: *App, tests: bool) !Program {
+        const f = try app.analyse(tests);
+        try app.report();
+        return f;
+    }
+
+    const Program = struct { p: *project.Project, s: *sema.Sema };
+
+    fn analyse(app: *App, tests: bool) !Program {
         const p = try app.a.create(project.Project);
         p.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
         try app.locate(p, tests);
@@ -71,7 +83,6 @@ const App = struct {
         s.* = try .init(app.a, &app.diags, p.packages.items, p.modules.items, p.root);
         // A file that does not parse would only add confusion.
         if (app.diags.errors == 0) try s.run();
-        try app.report();
         return .{ .p = p, .s = s };
     }
 
@@ -274,6 +285,139 @@ const App = struct {
         if (bad) std.process.exit(1);
     }
 
+    /// Applies what `check` suggests until nothing is left to suggest.
+    fn cmdFix(app: *App) !void {
+        var n: usize = 0;
+        for (0..20) |_| {
+            app.diags = .{ .arena = app.a };
+            const f = try app.analyse(true);
+            app.diags.sort();
+            var files = f.p.by_path.iterator();
+            const before = n;
+            while (files.next()) |e| {
+                const m = f.p.modules.items[e.value_ptr.*];
+                if (m.package != 1) continue;
+                const src = app.diags.files.items[m.file].source;
+                var out: std.ArrayList(u8) = .empty;
+                var at: usize = 0;
+                for (app.diags.list.items) |x| if (x.span.file == m.file) if (x.fix) |fix| {
+                    // Overlapping ones wait for the next round.
+                    if (fix.span.start < at) continue;
+                    try out.appendSlice(app.a, src[at..fix.span.start]);
+                    try out.appendSlice(app.a, fix.text);
+                    at = fix.span.end;
+                    n += 1;
+                };
+                if (at == 0 and out.items.len == 0) continue;
+                try out.appendSlice(app.a, src[at..]);
+                try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = e.key_ptr.*, .data = out.items });
+            }
+            if (n == before) break;
+        }
+        if (n > 0) std.debug.print("{d} fixed\n", .{n});
+        try app.report();
+    }
+
+    fn cmdNew(app: *App) !void {
+        const path = app.path orelse fatal("name the project: `squidc new NAME`", .{});
+        const name = std.fs.path.basename(path);
+        const cwd = Io.Dir.cwd();
+        if (cwd.access(app.io, path, .{})) |_| fatal("{s} is already there", .{path}) else |_| {}
+        const src = try std.fs.path.join(app.a, &.{ path, "src" });
+        cwd.createDirPath(app.io, src) catch |e| fatal("cannot make {s}: {t}", .{ src, e });
+        for ([_][2][]const u8{
+            .{ "squid.toml", app.diags.print("[package]\nname = \"{s}\"\nversion = \"0.1.0\"\n", .{name}) },
+            .{ ".gitignore", "/build/\n" },
+            .{ "AGENTS.md", "This project is written in Squid. `squidc guide` prints the language on one page, `squidc doc std/NAME`\na module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n" },
+            .{ "src/main.sq",
+                \\fn greeting(name: str) !alloc -> str { "hello, ${name}" }
+                \\
+                \\fn main() !io !alloc {
+                \\    print(greeting("world"))
+                \\}
+                \\
+                \\test "greeting" {
+                \\    assert_eq(greeting("squid"), "hello, squid")
+                \\}
+                \\
+            },
+        }) |f| try cwd.writeFile(app.io, .{ .sub_path = try std.fs.path.join(app.a, &.{ path, f[0] }), .data = f[1] });
+        std.debug.print("{s} is ready: `cd {s} && squidc run`\n", .{ name, path });
+    }
+
+    fn git(app: *App, argv: []const []const u8) []const u8 {
+        const r = std.process.run(app.a, app.io, .{ .argv = argv }) catch |e| fatal("cannot run git: {t}", .{e});
+        if (r.term != .exited or r.term.exited != 0) fatal("git failed: {s}", .{std.mem.trim(u8, r.stderr, "\n")});
+        return std.mem.trim(u8, r.stdout, " \n");
+    }
+
+    /// Downloads every git package, those of packages too, and writes down which commits they are.
+    fn cmdFetch(app: *App) !void {
+        const p = try app.a.create(project.Project);
+        p.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
+        const dir = p.findRoot(p.join(&.{ p.cwd, app.path orelse "." })) orelse fatal("there is no squid.toml here", .{});
+        _ = try p.openPackage(dir, null);
+        var lines: std.ArrayList(u8) = .empty;
+        try lines.appendSlice(app.a, "# Written by `squidc fetch`. Keep it under version control.\n");
+        var i: usize = 1;
+        while (i < p.packages.items.len) : (i += 1) {
+            for (p.manifests.items[i].deps) |d| {
+                if (d.path) |x| {
+                    _ = try p.openPackage(p.join(&.{ p.packages.items[i].dir, x }), d.name);
+                    continue;
+                }
+                const url = d.git.?;
+                const rev = d.rev.?;
+                for ([_][]const u8{ url, rev }) |x| if (x.len == 0 or x[0] == '-' or std.mem.indexOfAny(u8, x, " \n\t") != null) fatal("`{s}` is not something git can fetch", .{x});
+                const key = p.diags.print("{s} {s}", .{ url, rev });
+                const at = p.gitDir(d);
+                if (at == null or !p.exists(at.?)) {
+                    const tmp = p.join(&.{ p.cache, "git", p.diags.print("tmp-{s}", .{d.name}) });
+                    try Io.Dir.cwd().createDirPath(app.io, p.join(&.{ p.cache, "git" }));
+                    Io.Dir.cwd().deleteTree(app.io, tmp) catch {};
+                    _ = app.git(&.{ "git", "clone", "--quiet", "--", url, tmp });
+                    const locked = p.lock.get(key);
+                    _ = app.git(&.{ "git", "-C", tmp, "checkout", "--quiet", "--detach", locked orelse rev });
+                    const commit = app.git(&.{ "git", "-C", tmp, "rev-parse", "HEAD" });
+                    try p.lock.put(app.a, key, commit);
+                    const final = p.gitDir(d).?;
+                    if (!p.exists(final)) try Io.Dir.rename(Io.Dir.cwd(), tmp, Io.Dir.cwd(), final, app.io) else Io.Dir.cwd().deleteTree(app.io, tmp) catch {};
+                    std.debug.print("{s} {s} is {s}\n", .{ d.name, rev, commit[0..12] });
+                }
+                const line = p.diags.print("{s} {s} {s}\n", .{ d.name, key, p.lock.get(key).? });
+                if (std.mem.indexOf(u8, lines.items, line) == null) try lines.appendSlice(app.a, line);
+                _ = try p.openPackage(p.gitDir(d).?, d.name);
+            }
+        }
+        try app.report();
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = p.join(&.{ dir, "squid.lock" }), .data = lines.items });
+    }
+
+    fn cmdAdd(app: *App) !void {
+        const name = app.path orelse fatal("name the package: `squidc add NAME --path DIR`", .{});
+        const p = try app.a.create(project.Project);
+        p.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
+        const dir = p.findRoot(p.cwd) orelse fatal("there is no squid.toml here", .{});
+        const file = p.join(&.{ dir, "squid.toml" });
+        const old = try Io.Dir.cwd().readFileAlloc(app.io, file, app.a, .limited(1 << 20));
+        const value = if (app.dep_path) |x| blk: {
+            if (!p.exists(p.join(&.{ p.cwd, x, "squid.toml" }))) fatal("there is no package in {s}", .{x});
+            break :blk p.diags.print("{{ path = \"{s}\" }}", .{try std.fs.path.relative(app.a, p.cwd, null, dir, p.join(&.{ p.cwd, x }))});
+        } else if (app.dep_git) |x| p.diags.print("{{ git = \"{s}\", rev = \"{s}\" }}", .{ x, app.dep_rev orelse fatal("say which version: `--rev TAG`", .{}) }) else fatal("say where it is: `--path DIR`, or `--git URL --rev TAG`", .{});
+        const line = p.diags.print("{s} = {s}\n", .{ name, value });
+        var failure: @import("manifest.zig").Failure = .{};
+        const m = @import("manifest.zig").parse(app.a, old, &failure) catch fatal("squid.toml, line {d}: {s}", .{ failure.line, failure.message });
+        if (m.dep(name) != null) fatal("`{s}` is already in squid.toml", .{name});
+        const head = "[dependencies]\n";
+        const new = if (std.mem.indexOf(u8, old, head)) |i|
+            p.diags.print("{s}{s}{s}", .{ old[0 .. i + head.len], line, old[i + head.len ..] })
+        else
+            p.diags.print("{s}\n\n{s}{s}", .{ std.mem.trimEnd(u8, old, "\n"), head, line });
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = new });
+        app.path = null;
+        if (app.dep_git != null) try app.cmdFetch();
+    }
+
     fn cmdDoc(app: *App) !void {
         var buf: [4096]u8 = undefined;
         var w = Io.File.stdout().writer(app.io, &buf);
@@ -323,6 +467,9 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--check")) app.check = true //
             else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
             else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--path")) app.dep_path = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
             else if (std.mem.startsWith(u8, x, "-")) fatal("there is no option {s}; see `squidc help`", .{x}) //
             else app.paths.append(app.a, x) catch @panic("out of memory");
@@ -347,12 +494,17 @@ pub fn main(init: std.process.Init) !void {
     }.f;
     if (is(cmd, "fmt")) return app.cmdFmt();
     if (is(cmd, "doc")) return app.cmdDoc();
+    if (is(cmd, "guide")) return Io.File.stdout().writeStreamingAll(init.io, @embedFile("guide"));
     if (is(cmd, "lsp")) return lsp.run(init.gpa, init.io, app.cacheDir());
     if (app.paths.items.len > 1) App.fatal("one path at most; the program's own arguments go after `--`", .{});
     if (app.paths.items.len == 1) app.path = app.paths.items[0];
     if (is(cmd, "check")) {
         _ = try app.front(true);
-    } else if (is(cmd, "build")) try app.cmdBuild() //
+    } else if (is(cmd, "new")) try app.cmdNew() //
+    else if (is(cmd, "fix")) try app.cmdFix() //
+    else if (is(cmd, "add")) try app.cmdAdd() //
+    else if (is(cmd, "fetch")) try app.cmdFetch() //
+    else if (is(cmd, "build")) try app.cmdBuild() //
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
     else if (is(cmd, "version") or is(cmd, "--version")) std.debug.print("squidc {s}\n", .{version}) //

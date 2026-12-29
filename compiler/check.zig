@@ -208,7 +208,7 @@ const Ctx = struct {
                 .code = "TYP_UNUSED_BINDING",
                 .span = l.span,
                 .message = c.s.diags.print("`{s}` is never read", .{e.name}),
-                .fix = .{ .span = .{ .file = l.span.file, .start = l.span.start, .end = l.span.start }, .text = "_" },
+                .fix = if (l.written) null else .{ .span = .{ .file = l.span.file, .start = l.span.start, .end = l.span.start }, .text = "_" },
             });
         }
     }
@@ -852,6 +852,7 @@ const Ctx = struct {
                 const l = &c.locals.items[id];
                 s.use(.{ .span = e.span, .def = l.span, .what = .{ .value = .{ .name = name, .ty = l.ty } } });
                 if (l.kind != .let_ and l.kind != .param_mut) l.used = true; // One complaint is enough.
+                l.written = true;
                 switch (l.kind) {
                     .let_, .param_mut => {},
                     .param => return c.failNote("MUT_PARAM", e.span, l.span, "it is declared here", "the parameter `{s}` is read-only; write `mut {s}: ...` in the signature to change the caller's value, or copy it with `let`", .{ name, name }),

@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .ReleaseSafe });
     const mod = b.createModule(.{ .root_source_file = b.path("compiler/main.zig"), .target = target, .optimize = optimize });
+    mod.addAnonymousImport("guide", .{ .root_source_file = b.path("docs/guide.md") });
     const exe = b.addExecutable(.{ .name = "squidc", .root_module = mod });
     b.installArtifact(exe);
 
