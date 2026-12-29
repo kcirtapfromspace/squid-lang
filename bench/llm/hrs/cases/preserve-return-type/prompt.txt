@@ -1,1 +1,0 @@
-Make clamp handle negative values more directly.

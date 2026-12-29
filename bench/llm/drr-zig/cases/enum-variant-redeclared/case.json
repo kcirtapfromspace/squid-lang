@@ -1,8 +1,0 @@
-{
-  "id": "drr/enum-variant-redeclared",
-  "language": "zig",
-  "language_intent": "enum variant redeclared",
-  "bug_class": "decl",
-  "comparable": true,
-  "notes": ""
-}

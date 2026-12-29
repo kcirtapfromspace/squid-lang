@@ -1,8 +1,0 @@
-{
-  "id": "drr/unused-binding",
-  "language": "rust",
-  "language_intent": "unused local binding rejected",
-  "bug_class": "lint",
-  "comparable": false,
-  "notes": "warning-vs-error differs by language/toolchain"
-}

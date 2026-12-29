@@ -1,8 +1,0 @@
-enum Flag { yes, no }
-fn main() -> i64 {
-    let f = Flag.yes
-    return match f {
-        Flag.yes => 1,
-        Flag.no => 0
-    }
-}

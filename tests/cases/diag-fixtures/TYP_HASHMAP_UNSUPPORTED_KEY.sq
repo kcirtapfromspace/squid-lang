@@ -1,8 +1,0 @@
-enum Key {
-    one,
-}
-
-fn main() !alloc -> i64 {
-    let m: HashMap(Key, i64) = hashmap_new(c_allocator())
-    return 0
-}

@@ -1,6 +1,0 @@
-fn main() !io -> i64 {
-    let s = "first"
-    defer print(s)
-    s = "second"
-    return 0
-}

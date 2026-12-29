@@ -1,5 +1,0 @@
-fn hash_twice<T: Hash>(x: T) -> i64 {
-    let h = Hash::hash(x)
-    return h + h
-}
-fn main() -> i64 { return hash_twice(2) }

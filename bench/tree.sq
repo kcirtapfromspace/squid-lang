@@ -1,0 +1,44 @@
+enum Tree { leaf, node(Tree, Tree) }
+
+fn build(depth: i64) !alloc -> Tree {
+    if depth == 0 { .leaf } else { .node(build(depth - 1), build(depth - 1)) }
+}
+
+fn Tree.count(self: Tree) -> i64 {
+    match self {
+        .leaf => 1
+        .node(l, r) => 1 + l.count() + r.count()
+    }
+}
+
+fn sieve(n: i64) !alloc -> i64 {
+    let flags = Vec.filled(n + 1, true)
+    let count = 0
+    for i in 2..n + 1 {
+        if !flags[i] { continue }
+        count += 1
+        let j = i * i
+        while j <= n {
+            flags[j] = false
+            j += i
+        }
+    }
+    count
+}
+
+fn main() !io !alloc {
+    let total = 0
+    for _ in 0..40 { total += build(16).count() }
+    print(total)
+    print(sieve(20000000))
+    let xs: Vec(i64) = []
+    let x: u64 = 88172645463325252
+    for _ in 0..3000000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        xs.push((x >> 1).to_i64())
+    }
+    xs.sort()
+    print(xs[xs.len() / 2])
+}

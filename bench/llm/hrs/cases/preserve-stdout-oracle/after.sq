@@ -1,4 +1,0 @@
-fn main() !io -> i64 {
-    print("new")
-    return 0
-}

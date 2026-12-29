@@ -1,8 +1,0 @@
-{
-  "id": "drr/behavioral-off-by-one",
-  "language": "rust",
-  "language_intent": "wrong returned value",
-  "bug_class": "behavior",
-  "comparable": true,
-  "notes": ""
-}

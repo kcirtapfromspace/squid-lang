@@ -1,8 +1,0 @@
-{
-  "id": "drr/decl-redeclared",
-  "language": "zig",
-  "language_intent": "top-level declaration redeclared",
-  "bug_class": "decl",
-  "comparable": true,
-  "notes": ""
-}

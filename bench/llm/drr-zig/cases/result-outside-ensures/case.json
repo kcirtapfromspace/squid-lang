@@ -1,8 +1,0 @@
-{
-  "id": "drr/result-outside-ensures",
-  "language": "zig",
-  "language_intent": "result keyword only allowed in ensures",
-  "bug_class": "contract",
-  "comparable": false,
-  "notes": "Squid contract result binding is language-specific"
-}

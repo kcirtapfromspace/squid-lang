@@ -1,7 +1,0 @@
-fn make(a: allocator) !alloc -> HashMap(i64, i64) {
-    return hashmap_new(a)
-}
-fn main() !alloc -> i64 {
-    let _m = make(c_allocator())
-    return 0
-}

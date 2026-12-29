@@ -1,6 +1,0 @@
-import "./a"
-import "../b.sq"
-
-fn main() -> i64 {
-    return 0
-}

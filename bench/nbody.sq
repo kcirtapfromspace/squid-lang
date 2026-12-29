@@ -1,0 +1,53 @@
+struct Body { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, m: f64 }
+
+fn energy(bs: Vec(Body)) -> f64 {
+    let e = 0.0
+    for i, b in bs {
+        e += 0.5 * b.m * (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+        for j in i + 1..bs.len() {
+            let dx = b.x - bs[j].x
+            let dy = b.y - bs[j].y
+            let dz = b.z - bs[j].z
+            e -= b.m * bs[j].m / (dx * dx + dy * dy + dz * dz).sqrt()
+        }
+    }
+    e
+}
+
+fn advance(mut bs: Vec(Body), dt: f64) !alloc {
+    let n = bs.len()
+    for i in 0..n {
+        for j in i + 1..n {
+            let dx = bs[i].x - bs[j].x
+            let dy = bs[i].y - bs[j].y
+            let dz = bs[i].z - bs[j].z
+            let d2 = dx * dx + dy * dy + dz * dz
+            let mag = dt / (d2 * d2.sqrt())
+            let mj = bs[j].m
+            let mi = bs[i].m
+            bs[i].vx -= dx * mj * mag
+            bs[i].vy -= dy * mj * mag
+            bs[i].vz -= dz * mj * mag
+            bs[j].vx += dx * mi * mag
+            bs[j].vy += dy * mi * mag
+            bs[j].vz += dz * mi * mag
+        }
+    }
+    for i in 0..n {
+        bs[i].x += dt * bs[i].vx
+        bs[i].y += dt * bs[i].vy
+        bs[i].z += dt * bs[i].vz
+    }
+}
+
+fn main() !io !alloc {
+    let bs = [
+        Body { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, m: 39.47 },
+        Body { x: 4.84, y: -1.16, z: -0.10, vx: 0.6, vy: 2.8, vz: -0.02, m: 0.03 },
+        Body { x: 8.34, y: 4.12, z: -0.4, vx: -1.01, vy: 1.8, vz: 0.008, m: 0.01 },
+        Body { x: 12.89, y: -15.11, z: -0.22, vx: 1.08, vy: 0.86, vz: -0.01, m: 0.0017 },
+        Body { x: 15.37, y: -25.9, z: 0.179, vx: 0.97, vy: 0.59, vz: -0.034, m: 0.002 },
+    ]
+    for _ in 0..5000000 { advance(mut bs, 0.01) }
+    print(energy(bs))
+}

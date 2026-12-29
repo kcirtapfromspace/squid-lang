@@ -1,8 +1,0 @@
-{
-  "id": "drr/non-exhaustive-match",
-  "language": "python",
-  "language_intent": "non-exhaustive enum match",
-  "bug_class": "match",
-  "comparable": true,
-  "notes": ""
-}

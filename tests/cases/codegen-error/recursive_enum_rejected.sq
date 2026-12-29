@@ -1,9 +1,0 @@
-enum Tree(T) {
-    leaf,
-    node(Tree(T), Tree(T)),
-}
-
-fn main() -> i64 {
-    let _t: Tree(i64) = Tree.leaf
-    return 0
-}

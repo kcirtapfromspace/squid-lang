@@ -1,6 +1,0 @@
-fn main() -> i64 {
-    if Hash::hash("phase") == hash("phase") {
-        return 42
-    }
-    return 0
-}

@@ -1,8 +1,0 @@
-{
-  "id": "drr/undefined-symbol",
-  "language": "rust",
-  "language_intent": "undefined local identifier",
-  "bug_class": "name",
-  "comparable": true,
-  "notes": ""
-}

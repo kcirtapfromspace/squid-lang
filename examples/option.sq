@@ -1,7 +1,0 @@
-fn main() -> i64 {
-    let some_val: Option(i64) = Option.some(42)
-    let none_val: Option(i64) = Option.none
-    let a = option_unwrap_or(some_val, 0)
-    let b = option_unwrap_or(none_val, 7)
-    return a + b
-}

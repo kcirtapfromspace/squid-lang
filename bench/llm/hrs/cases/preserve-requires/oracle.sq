@@ -1,7 +1,0 @@
-fn dec_positive(n: i64) -> i64
-    requires n > 0
-{
-    let next = n - 1
-    return next
-}
-fn main() -> i64 { return dec_positive(5) }

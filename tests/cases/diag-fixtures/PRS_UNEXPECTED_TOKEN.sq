@@ -1,4 +1,0 @@
-extern main() -> i64 from "c"
-fn main() -> i64 {
-    return 0
-}

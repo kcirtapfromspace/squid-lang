@@ -1,8 +1,0 @@
-{
-  "id": "drr/assign-type-mismatch",
-  "language": "python",
-  "language_intent": "assignment type mismatch",
-  "bug_class": "type",
-  "comparable": true,
-  "notes": ""
-}

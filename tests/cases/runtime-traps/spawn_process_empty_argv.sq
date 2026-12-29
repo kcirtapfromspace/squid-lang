@@ -1,5 +1,0 @@
-fn main() !proc !alloc -> i64 {
-    let a = c_allocator()
-    let argv: Vec(str) = vec_new(a)
-    return spawn_process(a, argv)
-}

@@ -1,8 +1,0 @@
-{
-  "id": "drr/reserved-name-redecl",
-  "language": "python",
-  "language_intent": "reserved stdlib name redeclared",
-  "bug_class": "decl",
-  "comparable": false,
-  "notes": "Squid stdlib reserves Result"
-}

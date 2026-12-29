@@ -1,0 +1,16 @@
+fn main() !io !alloc {
+    // Words with a skewed frequency, counted.
+    let x: u32 = 12345
+    let words: Vec(str) = []
+    for _ in 0..2000000 {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        words.push("w${x % 5000}")
+    }
+    let counts: HashMap(str, i64) = HashMap.new()
+    for w in words { counts[w] = (counts.get(w) ?? 0) + 1 }
+    let top = counts.keys()
+    top.sort_by(|a, b| counts[a] > counts[b] || (counts[a] == counts[b] && a < b))
+    for w in top[0..3] { print("${w} ${counts[w]}") }
+}

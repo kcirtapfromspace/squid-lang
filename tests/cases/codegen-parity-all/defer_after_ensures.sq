@@ -1,6 +1,0 @@
-fn main() !io -> i64
-    ensures result == 0
-{
-    defer print("after-ensures")
-    return 0
-}

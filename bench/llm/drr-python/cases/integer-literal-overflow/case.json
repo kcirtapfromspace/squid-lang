@@ -1,8 +1,0 @@
-{
-  "id": "drr/integer-literal-overflow",
-  "language": "python",
-  "language_intent": "integer literal overflow",
-  "bug_class": "literal",
-  "comparable": true,
-  "notes": ""
-}
