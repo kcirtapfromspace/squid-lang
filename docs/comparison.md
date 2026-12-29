@@ -24,14 +24,14 @@ Requests a second, on a MacBook that also ran the clients (medians of five round
 | | Connections | Squid | Squid, SQLite from Homebrew | Blood |
 |---|---|---|---|---|
 | Health page | 1 | 70,000 | 70,000 | 36,000 |
-| | 16 | 245,000 | 246,000 | 208,000 |
-| | 64 | 214,000 | 215,000 | 223,000 |
+| | 16 | 241,000 | 241,000 | 209,000 |
+| | 64 | 220,000 | 221,000 | 223,000 |
 | List page | 1 | 32,000 | 32,000 | 24,000 |
-| | 16 | 119,000 | 119,000 | 99,000 |
-| | 64 | 121,000 | 122,000 | 109,000 |
+| | 16 | 107,000 | 107,000 | 99,000 |
+| | 64 | 115,000 | 115,000 | 108,000 |
 | Page read from the database | 1 | 28,000 | 31,000 | 21,000 |
-| | 16 | 53,000 | 62,000 | 55,000 |
-| | 64 | 53,000 | 62,000 | 58,000 |
+| | 16 | 53,000 | 61,000 | 55,000 |
+| | 64 | 54,000 | 62,000 | 59,000 |
 
 The SQLite that comes with macOS makes two system calls for each row that is looked up, which nothing turns
 off. A Mac that reads a lot can be given another one: `SQUID_CFLAGS="-I…/include -L…/lib"`.

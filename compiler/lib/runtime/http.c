@@ -245,6 +245,7 @@ typedef struct {
         /// How many threads there were before this attempt, or 0, and how much they did.
         int before;
         double usual;
+        bool changed;
         int rest[2], pause[2];
     } plan;
     HttpTakeovers *takeovers;
@@ -1154,8 +1155,27 @@ static void http_plan(HttpServer *s, double seconds) {
         s->active = s->threads;
         s->plan.calls = s->plan.before = 0;
         s->plan.usual = 0;
+        s->plan.changed = false;
         return;
     }
+    int n = s->active, before = s->plan.before, to = n;
+    double usual = s->plan.usual;
+    bool other = usual > 0 && (rate > 1.3 * usual || rate < 0.7 * usual);
+    if (other && !before && s->plan.calls && n < s->threads && cores > 0.85 * n) {
+        // More than these can do: perhaps all are needed at once. In the first call, the load may have changed
+        // in the middle of the time that was measured.
+        bool sure = s->plan.changed;
+        s->plan.changed = !sure;
+        if (!sure) return;
+        rest[DOWN] = rest[UP] = 0;
+        pause[DOWN] = pause[UP] = FIRST;
+        s->plan.calls = 0;
+        s->plan.before = n;
+        s->plan.usual = rate;
+        s->active = s->threads;
+        return;
+    }
+    s->plan.changed = false;
     for (int i = 0; i < 2; i++) rest[i] -= rest[i] > 0;
     // At first the connections still move.
     if (!s->plan.calls++) {
@@ -1164,23 +1184,21 @@ static void http_plan(HttpServer *s, double seconds) {
     }
     s->plan.rate += rate;
     s->plan.cores += cores;
-    int n = s->active, before = s->plan.before, to = n;
-    if (s->plan.calls < 4 && (!before || rate > 0.85 * s->plan.usual)) return;
+    if (s->plan.calls < 4 && (!before || rate > 0.85 * usual)) return;
     rate = s->plan.rate / (s->plan.calls - 1);
     cores = s->plan.cores / (s->plan.calls - 1);
     s->plan.calls = 0;
     if (before) {
         int way = n > before ? UP : DOWN, back = !way;
         s->plan.before = 0;
-        if (rate < s->plan.usual * (way == UP ? 1.03 : 0.99)) {
+        if (rate < usual * (way == UP ? 1.03 : 0.99)) {
             s->active = before;
             back = way;
         }
         rest[back] = pause[back];
         if (pause[back] < LAST) pause[back] *= 2;
         if (back == way) return;
-    } else if (rate > 1.3 * s->plan.usual || rate < 0.7 * s->plan.usual) {
-        // Another load.
+    } else if (rate > 1.3 * usual || rate < 0.7 * usual) {
         rest[DOWN] = rest[UP] = 0;
         pause[DOWN] = pause[UP] = FIRST;
     }
