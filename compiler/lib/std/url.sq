@@ -1,1 +1,184 @@
-/// Not written yet.
+/// One query entry. Repeated names keep their order.
+pub struct Param { name: str, value: str }
+
+/// A hierarchical URL. Host includes IPv6 brackets. Path and fragment retain escapes.
+pub struct Url {
+    scheme: str
+    host: str
+    port: Option(i64) = .none
+    path: str = ""
+    query: Vec(Param) = []
+    fragment: str = ""
+}
+
+fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Percent-encodes a UTF-8 component. Space becomes %20.
+pub fn encode(text: str) !alloc -> str {
+    let out = ""
+    let start = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if letter(b) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 { continue }
+        if start < i { out += text[start..i] }
+        out += "%"
+        out += b.to_hex().upper()
+        start = i + 1
+    }
+    out + text[start..text.len()]
+}
+
+fn digit(b: u8) -> Option(u8) {
+    if b >= 48 && b <= 57 { return .some(b - 48) }
+    if b >= 65 && b <= 70 { return .some(b - 55) }
+    if b >= 97 && b <= 102 { return .some(b - 87) }
+    .none
+}
+
+fn escaped(s: str, i: i64) -> Option(u8) {
+    if s.len() - i < 3 { return .none }
+    .some(digit(s.byte(i + 1))? * 16 + digit(s.byte(i + 2))?)
+}
+
+/// Decodes percent escapes as UTF-8. A literal plus stays a plus.
+pub fn decode(text: str) !alloc -> Result(str) {
+    if !text.contains("%") { return .ok(text) }
+    let out: Vec(u8) = []
+    let i = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 37 {
+            out.push(escaped(text, i).ok_or(error("bad percent escape"))?)
+            i += 3
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    str.from_utf8(out).ok_or(error("invalid UTF-8"))
+}
+
+fn form(s: str) !alloc -> str {
+    let text = s.replace("+", " ")
+    decode(text) ?? text
+}
+
+/// Splits on & and the first =. Plus means space. Invalid components stay escaped.
+pub fn parse_query(text: str) !alloc -> Vec(Param) {
+    let out: Vec(Param) = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        if let .some(p) = part.split_once("=") {
+            out.push(Param { name: form(p.before), value: form(p.after) })
+        } else { out.push(Param { name: form(part), value: "" }) }
+    }
+    out
+}
+
+/// Joins encoded pairs without a leading question mark.
+pub fn build_query(query: Vec(Param)) !alloc -> str {
+    let out = ""
+    for i, p in query {
+        if i > 0 { out += "&" }
+        out += encode(p.name)
+        out += "="
+        out += encode(p.value)
+    }
+    out
+}
+
+fn ipv4(s: str) !alloc -> bool {
+    let parts = s.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.len() > 1 && part.starts_with("0") { return false }
+        if (part.to_u64() ?? 256) > 255 { return false }
+    }
+    true
+}
+
+fn ipv6(s: str) !alloc -> bool {
+    if s.len() > 45 || !s.contains(":") || s.contains(":::") { return false }
+    if s.starts_with(":") && !s.starts_with("::") { return false }
+    if s.ends_with(":") && !s.ends_with("::") { return false }
+    let compressed = s.contains("::")
+    if compressed && s.find("::") != s.find_last("::") { return false }
+    let parts = s.split(":")
+    let count = 0
+    for i, part in parts {
+        if part.is_empty() { continue }
+        if i == parts.len() - 1 && part.contains(".") {
+            if !ipv4(part) { return false }
+            count += 2
+        } else {
+            if part.len() > 4 || part.hex_to_u64().is_none() { return false }
+            count += 1
+        }
+    }
+    if compressed { count < 8 } else { count == 8 }
+}
+
+/// Parses scheme://host[:port] URLs without user information.
+pub fn parse(text: str) !alloc -> Result(Url) {
+    let parts = text.split_once("://").ok_or(error("expected scheme://host"))?
+    let scheme = parts.before
+    if scheme.is_empty() || !letter(scheme.byte(0)) { return .err(error("bad scheme")) }
+    for b in scheme.bytes() {
+        if !letter(b) && (b < 48 || b > 57) && b != 43 && b != 45 && b != 46 { return .err(error("bad scheme")) }
+    }
+    let rest = parts.after
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32 || b == 127 || b == 92 { return .err(error("invalid URL character")) }
+        if b == 37 && escaped(rest, i).is_none() { return .err(error("bad percent escape")) }
+    }
+    let fragment = ""
+    if let .some(f) = rest.split_once("#") {
+        fragment = f.after
+        rest = f.before
+    }
+    let query: Vec(Param) = []
+    if let .some(q) = rest.split_once("?") {
+        query = parse_query(q.after)
+        rest = q.before
+    }
+    let slash = rest.find("/") ?? rest.len()
+    let path = rest[slash..rest.len()]
+    let authority = rest[0..slash]
+    if authority.contains("@") { return .err(error("user information unsupported")) }
+    let end = authority.find(":") ?? authority.len()
+    if authority.starts_with("[") {
+        end = authority.find("]").ok_or(error("missing ]"))? + 1
+        if end <= 2 || !ipv6(authority[1..end - 1]) { return .err(error("bad IPv6 host")) }
+    } else if authority.contains("[") || authority.contains("]") { return .err(error("bad host")) }
+    let host = authority[0..end]
+    if host.is_empty() && scheme.lower() != "file" { return .err(error("empty host")) }
+    let port: Option(i64) = .none
+    if end < authority.len() {
+        if authority.byte(end) != 58 { return .err(error("expected :port")) }
+        let n = authority[end + 1..authority.len()].to_u64().ok_or(error("bad port"))?
+        if n > 65535 { return .err(error("port out of range")) }
+        port = .some(n.to_i64())
+    }
+    .ok(Url { scheme, host, port, path, query, fragment })
+}
+
+/// Formats the URL with a normalized query.
+pub fn Url.show(self: Url) !alloc -> str {
+    let out = "${self.scheme}://${self.host}"
+    if let .some(p) = self.port { out += ":${p}" }
+    out += self.path
+    if !self.query.is_empty() { out += "?" + build_query(self.query) }
+    if !self.fragment.is_empty() { out += "#" + self.fragment }
+    out
+}
+
+test "components and repeated names" {
+    let u = parse("https://[::1]:443/a%2Fb?q=a+b&q=%2B#here")?
+    assert_eq(u.show(), "https://[::1]:443/a%2Fb?q=a%20b&q=%2B#here")
+    assert_eq(decode(encode("é &/"))?, "é &/")
+    for bad in ["%ff", "%é", "%1"] { assert(decode(bad).is_err()) }
+    assert(parse("http://a:65536").is_err())
+    assert(parse("http://[1::2::3]").is_err())
+    assert(parse("http://[::ffff:192.0.2.1]").is_ok())
+}

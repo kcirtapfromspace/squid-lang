@@ -1,1 +1,215 @@
-/// Not written yet.
+const HEX = "0123456789abcdef"
+const BASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Two lower-case digits per byte.
+pub fn hex(data: Vec(u8)) !alloc -> str {
+    let out = ""
+    for b in data {
+        let a = (b >> 4).to_i64()
+        let c = (b & 15).to_i64()
+        out += HEX[a..a + 1]
+        out += HEX[c..c + 1]
+    }
+    out
+}
+
+/// Accepts either case, without spaces or a prefix.
+pub fn from_hex(text: str) !alloc -> Result(Vec(u8)) {
+    if text.len() % 2 != 0 { return .err(error("odd number of hex digits")) }
+    let out: Vec(u8) = []
+    let n: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { return .err(error("bad hex digit at ${i}")) }
+        n = (n << 4) | d
+        if i % 2 == 1 { out.push(n) }
+    }
+    .ok(out)
+}
+
+/// Standard base64 with padding.
+pub fn base64(data: Vec(u8)) !alloc -> str {
+    let out = ""
+    let bits: u32 = 0
+    let left = 0
+    for b in data {
+        bits = (bits << 8) | b.to_u32()
+        left += 8
+        while left >= 6 {
+            left -= 6
+            let i = ((bits >> left) & 63).to_i64()
+            out += BASE[i..i + 1]
+        }
+    }
+    if left > 0 {
+        let i = ((bits << (6 - left)) & 63).to_i64()
+        out += BASE[i..i + 1]
+        out += if left == 2 { "==" } else { "=" }
+    }
+    out
+}
+
+/// URL-safe base64 without padding.
+pub fn base64_url(data: Vec(u8)) !alloc -> str {
+    base64(data).replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+/// Standard or URL-safe, with or without padding. Unused bits must be zero.
+pub fn from_base64(text: str) !alloc -> Result(Vec(u8)) {
+    let out: Vec(u8) = []
+    let bits: u32 = 0
+    let left = 0
+    let end = text.find("=") ?? text.len()
+    if end < text.len() && (text.len() % 4 != 0 || text.len() - end > 2 || !text.ends_with("=".repeat(text.len() - end))) {
+        return .err(error("bad base64 padding"))
+    }
+    for i in 0..end {
+        let b = text.byte(i)
+        let d = if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 { b - 71 } else if b >= 48 && b <= 57 { b + 4 } else if b == 43 || b == 45 { 62 } else if b == 47 || b == 95 { 63 } else { return .err(error("bad base64 digit at ${i}")) }
+        bits = (bits << 6) | d.to_u32()
+        left += 6
+        if left >= 8 {
+            left -= 8
+            out.push((bits >> left).wrap_u8())
+        }
+    }
+    if left == 6 || (bits << (8 - left)).wrap_u8() != 0 { return .err(error("bad base64 ending")) }
+    .ok(out)
+}
+
+/// A copy of a followed by b.
+pub fn concat(a: Vec(u8), b: Vec(u8)) !alloc -> Vec(u8) {
+    let out = a
+    out.extend(b)
+    out
+}
+
+fn matches(data: Vec(u8), at: i64, part: Vec(u8)) -> bool {
+    for i, b in part {
+        if data[at + i] != b { return false }
+    }
+    true
+}
+
+/// Whether the first bytes are prefix.
+pub fn starts_with(data: Vec(u8), prefix: Vec(u8)) -> bool {
+    data.len() >= prefix.len() && matches(data, 0, prefix)
+}
+
+/// First byte position of part.
+pub fn find(data: Vec(u8), part: Vec(u8)) -> Option(i64) {
+    for i in 0..(data.len() - part.len() + 1) {
+        if matches(data, i, part) { return .some(i) }
+    }
+    .none
+}
+
+fn read(data: Vec(u8), at: i64, n: i64, le: bool) -> Option(u64) {
+    if at < 0 || at > data.len() - n { return .none }
+    let x: u64 = 0
+    for i in 0..n {
+        let j = if le { n - i - 1 } else { i }
+        x = (x << 8) | data[at + j].to_u64()
+    }
+    .some(x)
+}
+
+fn put(mut data: Vec(u8), x: u64, n: i64, le: bool) !alloc {
+    for i in 0..n {
+        let j = if le { i } else { n - i - 1 }
+        data.push((x >> (8 * j)).wrap_u8())
+    }
+}
+
+/// Reads 16 bits little-endian, or none if out of bounds.
+pub fn read_u16_le(data: Vec(u8), at: i64) -> Option(u16) {
+    let x = read(data, at, 2, true)?
+    .some(x.to_u16())
+}
+
+/// Appends 16 bits little-endian.
+pub fn put_u16_le(mut data: Vec(u8), x: u16) !alloc {
+    put(mut data, x.to_u64(), 2, true)
+}
+
+/// Reads 16 bits big-endian, or none if out of bounds.
+pub fn read_u16_be(data: Vec(u8), at: i64) -> Option(u16) {
+    let x = read(data, at, 2, false)?
+    .some(x.to_u16())
+}
+
+/// Appends 16 bits big-endian.
+pub fn put_u16_be(mut data: Vec(u8), x: u16) !alloc {
+    put(mut data, x.to_u64(), 2, false)
+}
+
+/// Reads 32 bits little-endian, or none if out of bounds.
+pub fn read_u32_le(data: Vec(u8), at: i64) -> Option(u32) {
+    let x = read(data, at, 4, true)?
+    .some(x.to_u32())
+}
+
+/// Appends 32 bits little-endian.
+pub fn put_u32_le(mut data: Vec(u8), x: u32) !alloc {
+    put(mut data, x.to_u64(), 4, true)
+}
+
+/// Reads 32 bits big-endian, or none if out of bounds.
+pub fn read_u32_be(data: Vec(u8), at: i64) -> Option(u32) {
+    let x = read(data, at, 4, false)?
+    .some(x.to_u32())
+}
+
+/// Appends 32 bits big-endian.
+pub fn put_u32_be(mut data: Vec(u8), x: u32) !alloc {
+    put(mut data, x.to_u64(), 4, false)
+}
+
+/// Reads 64 bits little-endian, or none if out of bounds.
+pub fn read_u64_le(data: Vec(u8), at: i64) -> Option(u64) {
+    let x = read(data, at, 8, true)?
+    .some(x)
+}
+
+/// Appends 64 bits little-endian.
+pub fn put_u64_le(mut data: Vec(u8), x: u64) !alloc {
+    put(mut data, x, 8, true)
+}
+
+/// Reads 64 bits big-endian, or none if out of bounds.
+pub fn read_u64_be(data: Vec(u8), at: i64) -> Option(u64) {
+    let x = read(data, at, 8, false)?
+    .some(x)
+}
+
+/// Appends 64 bits big-endian.
+pub fn put_u64_be(mut data: Vec(u8), x: u64) !alloc {
+    put(mut data, x, 8, false)
+}
+
+test "binary encodings" {
+    let b = from_hex("fbFF")?
+    assert_eq(base64(b), "+/8=")
+    assert_eq(from_base64("-_8")?, b)
+    for bad in ["A", "AB==", "AA=", "A=A=", "é"] { assert(from_base64(bad).is_err()) }
+    assert(from_hex("0é0").is_err())
+    let data: Vec(u8) = []
+    put_u64_be(mut data, 0xff01020304050607)
+    assert_eq(hex(data), "ff01020304050607")
+    assert_eq(read_u16_le(data, 1), .some(513))
+    assert(read_u32_be(data, 9223372036854775807).is_none())
+    assert_eq(find(data, from_hex("0607")?), .some(6))
+}
+
+test "all byte values and final quanta" {
+    let data: Vec(u8) = []
+    for i in 0..256 {
+        data.push(i.to_u8())
+        assert_eq(from_base64(base64(data))?, data)
+        assert_eq(from_base64(base64_url(data))?, data)
+    }
+    assert_eq(from_hex(hex(data))?, data)
+    assert(read_u64_le(data, -1).is_none())
+    assert_eq(read_u64_be(data, 248), .some(0xf8f9fafbfcfdfeff))
+    assert_eq(read_u32_le(data, 252), .some(0xfffefdfc))
+}

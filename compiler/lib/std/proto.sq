@@ -1,1 +1,404 @@
-/// Not written yet.
+import "std/bytes"
+
+/// A cursor over a message. Nested readers share the original bytes.
+pub struct Reader { _data: Vec(u8), _pos: i64, _end: i64 }
+
+/// Starts at the first field.
+pub fn Reader.new(data: Vec(u8)) -> Reader { Reader { _data: data, _pos: 0, _end: data.len() } }
+
+/// One wire value. Use the accessor matching the schema.
+pub struct Field { number: i64, _wire: i64, _bits: u64, _body: Reader }
+
+fn Reader.varint(mut self: Reader) -> Result(u64) {
+    let n: u64 = 0
+    for i in 0..10 {
+        if self._pos == self._end { return .err(error("truncated varint")) }
+        let b = self._data[self._pos]
+        self._pos += 1
+        if i == 9 && b > 1 { return .err(error("varint exceeds 64 bits")) }
+        n = n | ((b & 127).to_u64() << (7 * i))
+        if b < 128 {
+            if i > 0 && b == 0 { return .err(error("overlong varint")) }
+            return .ok(n)
+        }
+    }
+    .err(error("overlong varint"))
+}
+
+fn Reader.field(mut self: Reader, number: i64, wire: i64) -> Result(Field) {
+    let bits: u64 = 0
+    let body = Reader.new([])
+    if wire == 0 {
+        bits = self.varint()?
+    } else if wire == 2 {
+        let n = self.varint()?
+        if n > (self._end - self._pos).to_u64() { return .err(error("invalid message length")) }
+        body = Reader { _data: self._data, _pos: self._pos, _end: self._pos + n.to_i64() }
+        self._pos = body._end
+    } else if wire == 1 || wire == 5 {
+        let width = if wire == 1 { 8 } else { 4 }
+        if self._end - self._pos < width { return .err(error("truncated fixed value")) }
+        for i in 0..width {
+            bits = bits | (self._data[self._pos + i].to_u64() << (8 * i))
+        }
+        self._pos += width
+    } else { return .err(error("unsupported wire type")) }
+    .ok(Field { number, _wire: wire, _bits: bits, _body: body })
+}
+
+/// Returns none at the end. Obsolete groups are unsupported.
+pub fn Reader.next(mut self: Reader) -> Result(Option(Field)) {
+    if self._pos == self._end { return .ok(.none) }
+    let tag = self.varint()?
+    if tag < 8 || tag > 0xffffffff { return .err(error("invalid field number")) }
+    .ok(.some(self.field((tag >> 3).to_i64(), (tag & 7).to_i64())?))
+}
+
+fn Field.check(self: Field, wire: i64) -> Result(unit) {
+    if self._wire != wire { return .err(error("wrong wire type")) }
+    .ok
+}
+
+/// A reader bounded by the length prefix.
+pub fn Field.message(self: Field) -> Result(Reader) {
+    self.check(2)?
+    .ok(self._body)
+}
+
+/// Copies the length-delimited bytes.
+pub fn Field.bytes(self: Field) !alloc -> Result(Vec(u8)) {
+    let r = self.message()?
+    .ok(r._data[r._pos..r._end])
+}
+
+/// UTF-8 with invalid sequences replaced.
+pub fn Field.text(self: Field) !alloc -> Result(str) { .ok(str.from_utf8_lossy(self.bytes()?)) }
+
+/// Accumulates a message in data.
+pub struct Writer { data: Vec(u8) = [] }
+
+/// Starts an empty message.
+pub fn Writer.new() -> Writer { Writer {} }
+
+fn Writer.varint(mut self: Writer, x: u64) !alloc {
+    let n = x
+    while n >= 128 {
+        self.data.push(n.wrap_u8() | 128)
+        n = n >> 7
+    }
+    self.data.push(n.to_u8())
+}
+
+fn Writer.tag(mut self: Writer, number: i64, wire: u64) !alloc -> Result(unit) {
+    if number < 1 || number > 536870911 { return .err(error("invalid field number")) }
+    self.varint((number.to_u64() << 3) | wire)
+    .ok
+}
+
+/// Appends a length-delimited field.
+pub fn Writer.bytes(mut self: Writer, number: i64, data: Vec(u8)) !alloc -> Result(unit) {
+    self.tag(number, 2)?
+    self.varint(data.len().to_u64())
+    self.data.extend(data)
+    .ok
+}
+
+/// Appends UTF-8 text.
+pub fn Writer.text(mut self: Writer, number: i64, text: str) !alloc -> Result(unit) { self.bytes(number, text.bytes()) }
+
+/// Appends a nested message.
+pub fn Writer.message(mut self: Writer, number: i64, child: Writer) !alloc -> Result(unit) { self.bytes(number, child.data) }
+
+fn widen(x: u32) -> f64 {
+    let sign = (x.to_u64() >> 31) << 63
+    let e = (x >> 23) & 255
+    let m = (x & 0x7fffff).to_u64()
+    if e == 0 {
+        let magnitude = m.to_f64() * f64.from_bits(874 << 52)
+        return f64.from_bits(sign | magnitude.to_bits())
+    }
+    let exp: u64 = if e == 255 { 2047 } else { e.to_u64() + 896 }
+    f64.from_bits(sign | (exp << 52) | (m << 29))
+}
+
+// Round once, ties to even, including at the normal/subnormal boundary.
+fn narrow(x: f64) -> u32 {
+    let bits = x.to_bits()
+    let sign = (bits >> 32).to_u32() & 0x80000000
+    let e = ((bits >> 52) & 2047).to_i64() - 896
+    if x.is_nan() { return sign | 0x7fc00000 }
+    if e >= 255 { return sign | 0x7f800000 }
+    if e < -23 { return sign }
+    let shift = 29 + max(0, 1 - e)
+    let m = (bits & 0xfffffffffffff) | 0x10000000000000
+    let half: u64 = 1
+    half = half << (shift - 1)
+    let rounded = (m + half - 1 + ((m >> shift) & 1)) >> shift
+    sign | ((max(0, e - 1).to_u32() << 23) + rounded.to_u32())
+}
+
+fn packed<T>(f: Field, wire: i64, read: fn(Field) -> Result(T)) !alloc -> Result(Vec(T)) {
+    let r = f.message()?
+    let out: Vec(T) = []
+    while r._pos < r._end { out.push(read(r.field(f.number, wire)?)?) }
+    .ok(out)
+}
+
+/// Reads a uint field.
+pub fn Field.uint(self: Field) -> Result(u64) {
+    self.check(0)?
+    let x = self._bits
+    .ok(x)
+}
+
+/// Reads packed uint values.
+pub fn Field.packed_uint(self: Field) !alloc -> Result(Vec(u64)) {
+    packed(self, 0, |f: Field| -> Result(u64) { f.uint() })
+}
+
+/// Appends a uint field.
+pub fn Writer.uint(mut self: Writer, number: i64, x: u64) !alloc -> Result(unit) {
+    self.tag(number, 0)?
+    self.varint(x)
+    .ok
+}
+
+/// Appends packed uint values.
+pub fn Writer.packed_uint(mut self: Writer, number: i64, values: Vec(u64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { body.varint(x) }
+    self.message(number, body)
+}
+
+/// Reads a int field.
+pub fn Field.int(self: Field) -> Result(i64) {
+    self.check(0)?
+    let x = self._bits
+    .ok(x.wrap_i64())
+}
+
+/// Reads packed int values.
+pub fn Field.packed_int(self: Field) !alloc -> Result(Vec(i64)) {
+    packed(self, 0, |f: Field| -> Result(i64) { f.int() })
+}
+
+/// Appends a int field.
+pub fn Writer.int(mut self: Writer, number: i64, x: i64) !alloc -> Result(unit) {
+    self.tag(number, 0)?
+    self.varint(x.wrap_u64())
+    .ok
+}
+
+/// Appends packed int values.
+pub fn Writer.packed_int(mut self: Writer, number: i64, values: Vec(i64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { body.varint(x.wrap_u64()) }
+    self.message(number, body)
+}
+
+/// Reads a sint field.
+pub fn Field.sint(self: Field) -> Result(i64) {
+    self.check(0)?
+    let x = self._bits
+    .ok((x >> 1).to_i64() ^ -(x & 1).to_i64())
+}
+
+/// Reads packed sint values.
+pub fn Field.packed_sint(self: Field) !alloc -> Result(Vec(i64)) {
+    packed(self, 0, |f: Field| -> Result(i64) { f.sint() })
+}
+
+/// Appends a sint field.
+pub fn Writer.sint(mut self: Writer, number: i64, x: i64) !alloc -> Result(unit) {
+    self.tag(number, 0)?
+    self.varint((x.wrap_u64() << 1) ^ (x >> 63).wrap_u64())
+    .ok
+}
+
+/// Appends packed sint values.
+pub fn Writer.packed_sint(mut self: Writer, number: i64, values: Vec(i64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { body.varint((x.wrap_u64() << 1) ^ (x >> 63).wrap_u64()) }
+    self.message(number, body)
+}
+
+/// Reads a bool field.
+pub fn Field.bool(self: Field) -> Result(bool) {
+    self.check(0)?
+    let x = self._bits
+    .ok(x != 0)
+}
+
+/// Reads packed bool values.
+pub fn Field.packed_bool(self: Field) !alloc -> Result(Vec(bool)) {
+    packed(self, 0, |f: Field| -> Result(bool) { f.bool() })
+}
+
+/// Appends a bool field.
+pub fn Writer.bool(mut self: Writer, number: i64, x: bool) !alloc -> Result(unit) {
+    self.tag(number, 0)?
+    self.varint(if x { 1 } else { 0 })
+    .ok
+}
+
+/// Appends packed bool values.
+pub fn Writer.packed_bool(mut self: Writer, number: i64, values: Vec(bool)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { body.varint(if x { 1 } else { 0 }) }
+    self.message(number, body)
+}
+
+/// Reads a fixed32 field.
+pub fn Field.fixed32(self: Field) -> Result(u32) {
+    self.check(5)?
+    let x = self._bits
+    .ok(x.to_u32())
+}
+
+/// Reads packed fixed32 values.
+pub fn Field.packed_fixed32(self: Field) !alloc -> Result(Vec(u32)) {
+    packed(self, 5, |f: Field| -> Result(u32) { f.fixed32() })
+}
+
+/// Appends a fixed32 field.
+pub fn Writer.fixed32(mut self: Writer, number: i64, x: u32) !alloc -> Result(unit) {
+    self.tag(number, 5)?
+    bytes.put_u32_le(mut self.data, x)
+    .ok
+}
+
+/// Appends packed fixed32 values.
+pub fn Writer.packed_fixed32(mut self: Writer, number: i64, values: Vec(u32)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { bytes.put_u32_le(mut body.data, x) }
+    self.message(number, body)
+}
+
+/// Reads a fixed64 field.
+pub fn Field.fixed64(self: Field) -> Result(u64) {
+    self.check(1)?
+    let x = self._bits
+    .ok(x)
+}
+
+/// Reads packed fixed64 values.
+pub fn Field.packed_fixed64(self: Field) !alloc -> Result(Vec(u64)) {
+    packed(self, 1, |f: Field| -> Result(u64) { f.fixed64() })
+}
+
+/// Appends a fixed64 field.
+pub fn Writer.fixed64(mut self: Writer, number: i64, x: u64) !alloc -> Result(unit) {
+    self.tag(number, 1)?
+    bytes.put_u64_le(mut self.data, x)
+    .ok
+}
+
+/// Appends packed fixed64 values.
+pub fn Writer.packed_fixed64(mut self: Writer, number: i64, values: Vec(u64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { bytes.put_u64_le(mut body.data, x) }
+    self.message(number, body)
+}
+
+/// Reads a float field.
+pub fn Field.float(self: Field) -> Result(f64) {
+    self.check(5)?
+    let x = self._bits
+    .ok(widen(x.to_u32()))
+}
+
+/// Reads packed float values.
+pub fn Field.packed_float(self: Field) !alloc -> Result(Vec(f64)) {
+    packed(self, 5, |f: Field| -> Result(f64) { f.float() })
+}
+
+/// Appends a float field.
+pub fn Writer.float(mut self: Writer, number: i64, x: f64) !alloc -> Result(unit) {
+    self.tag(number, 5)?
+    bytes.put_u32_le(mut self.data, narrow(x))
+    .ok
+}
+
+/// Appends packed float values.
+pub fn Writer.packed_float(mut self: Writer, number: i64, values: Vec(f64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { bytes.put_u32_le(mut body.data, narrow(x)) }
+    self.message(number, body)
+}
+
+/// Reads a double field.
+pub fn Field.double(self: Field) -> Result(f64) {
+    self.check(1)?
+    let x = self._bits
+    .ok(f64.from_bits(x))
+}
+
+/// Reads packed double values.
+pub fn Field.packed_double(self: Field) !alloc -> Result(Vec(f64)) {
+    packed(self, 1, |f: Field| -> Result(f64) { f.double() })
+}
+
+/// Appends a double field.
+pub fn Writer.double(mut self: Writer, number: i64, x: f64) !alloc -> Result(unit) {
+    self.tag(number, 1)?
+    bytes.put_u64_le(mut self.data, x.to_bits())
+    .ok
+}
+
+/// Appends packed double values.
+pub fn Writer.packed_double(mut self: Writer, number: i64, values: Vec(f64)) !alloc -> Result(unit) {
+    let body = Writer.new()
+    for x in values { bytes.put_u64_le(mut body.data, x.to_bits()) }
+    self.message(number, body)
+}
+
+test "wire boundaries" {
+    let w = Writer.new()
+    let low = -9223372036854775807 - 1
+    w.sint(1, low)?
+    w.int(2, -1)?
+    w.uint(3, 0xffffffffffffffff)?
+    w.packed_float(4, [1.5, -2.0, f64.from_bits(874 << 52)])?
+    let r = Reader.new(w.data)
+    assert_eq(r.next()?.unwrap().sint()?, low)
+    assert_eq(r.next()?.unwrap().int()?, -1)
+    assert_eq(r.next()?.unwrap().uint()?, 0xffffffffffffffff)
+    assert_eq(r.next()?.unwrap().packed_float()?, [1.5, -2.0, f64.from_bits(874 << 52)])
+    assert(r.next()?.is_none())
+}
+
+test "malformed and bounded nested fields" {
+    for s in ["00", "0880", "088000", "08ffffffffffffffffff02", "0affffffffffffffffff01", "0d00", "0b"] {
+        let r = Reader.new(bytes.from_hex(s)?)
+        assert(r.next().is_err())
+    }
+    let r = Reader.new(bytes.from_hex("0a010d0801")?)
+    let child = r.next()?.unwrap().message()?
+    assert(child.next().is_err())
+    assert_eq(r.next()?.unwrap().uint()?, 1)
+}
+
+test "packed types and float rounding" {
+    let w = Writer.new()
+    assert(w.uint(0, 1).is_err())
+    assert(w.uint(536870912, 1).is_err())
+    w.packed_uint(1, [0, 127, 128])?
+    w.packed_int(2, [-1, 2])?
+    w.packed_sint(3, [-2, -1, 0, 1])?
+    w.packed_bool(4, [true, false])?
+    w.packed_fixed32(5, [0x11223344])?
+    w.packed_fixed64(6, [0x1122334455667788])?
+    w.packed_double(7, [1.0, -2.0])?
+    w.float(8, 1.0000000596046448)?
+    let r = Reader.new(w.data)
+    assert_eq(r.next()?.unwrap().packed_uint()?, [0, 127, 128])
+    assert_eq(r.next()?.unwrap().packed_int()?, [-1, 2])
+    assert_eq(r.next()?.unwrap().packed_sint()?, [-2, -1, 0, 1])
+    assert_eq(r.next()?.unwrap().packed_bool()?, [true, false])
+    assert_eq(r.next()?.unwrap().packed_fixed32()?, [0x11223344])
+    assert_eq(r.next()?.unwrap().packed_fixed64()?, [0x1122334455667788])
+    assert_eq(r.next()?.unwrap().packed_double()?, [1.0, -2.0])
+    assert_eq(r.next()?.unwrap().float()?, 1.0)
+    let bad = Reader.new(bytes.from_hex("0a0180")?)
+    assert(bad.next()?.unwrap().packed_uint().is_err())
+}

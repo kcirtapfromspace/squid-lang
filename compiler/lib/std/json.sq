@@ -1,1 +1,144 @@
-/// Not written yet.
+/// A JSON tree. Objects keep insertion order.
+pub enum Value { null, bool(bool), int(i64), float(f64), str(str), list(Vec(Value)), object(HashMap(str, Value)) }
+
+/// Byte offset and field path of the first error.
+pub struct JsonError { message: str, at: i64, path: str }
+
+/// Includes the path when inside a container.
+pub fn JsonError.show(self: JsonError) !alloc -> str {
+    let where = if self.path.is_empty() { "" } else { " in ${self.path}" }
+    "JSON at byte ${self.at}${where}: ${self.message}"
+}
+
+extern fn _encode<T: Show>(x: T, pretty: bool) !alloc -> str from "squid"
+extern fn _decode<T>(text: str, mut out: Vec(T), mut message: str, mut path: str) !alloc -> i64 from "squid"
+
+/// Compact JSON. Non-finite numbers become null. Unsupported types give a diagnostic string.
+pub fn encode<T: Show>(x: T) !alloc -> str { _encode(x, false) }
+
+/// JSON indented by two spaces.
+pub fn encode_pretty<T: Show>(x: T) !alloc -> str { _encode(x, true) }
+
+/// Reads one JSON value. The expected result type selects the schema.
+pub fn decode<T>(text: str) !alloc -> Result(T, JsonError) {
+    let out: Vec(T) = []
+    let message = ""
+    let path = ""
+    let at = _decode(text, mut out, mut message, mut path)
+    if at >= 0 { return .err(JsonError { message, at, path }) }
+    .ok(out[0])
+}
+
+/// Reads JSON without a schema.
+pub fn parse(text: str) !alloc -> Result(Value, JsonError) { decode(text) }
+
+/// Looks up an object member.
+pub fn Value.get(self: Value, key: str) -> Option(Value) {
+    match self {
+        .object(m) => m.get(key)
+        _ => .none
+    }
+}
+
+/// Looks up an array element.
+pub fn Value.at(self: Value, i: i64) -> Option(Value) {
+    match self {
+        .list(xs) => xs.get(i)
+        _ => .none
+    }
+}
+
+/// Returns the str if present.
+pub fn Value.as_str(self: Value) -> Option(str) {
+    match self {
+        .str(v) => .some(v)
+        _ => .none
+    }
+}
+
+/// Returns the i64 if present.
+pub fn Value.as_i64(self: Value) -> Option(i64) {
+    match self {
+        .int(v) => .some(v)
+        _ => .none
+    }
+}
+
+/// Returns the number as f64 if present.
+pub fn Value.as_f64(self: Value) -> Option(f64) {
+    match self {
+        .float(v) => .some(v)
+        .int(v) => .some(v.to_f64())
+        _ => .none
+    }
+}
+
+/// Returns the bool if present.
+pub fn Value.as_bool(self: Value) -> Option(bool) {
+    match self {
+        .bool(v) => .some(v)
+        _ => .none
+    }
+}
+
+/// Compact JSON text.
+pub fn Value.to_text(self: Value) !alloc -> str { encode(self) }
+
+struct Trip { type_: str, trail: Vec(u64) = [], note: Option(str), _local: i64 = 4 }
+struct Feed { flights: Vec(Trip), extra: Value }
+enum Shape { empty, point(i64), rect(i64, str) }
+
+test "typed and dynamic" {
+    let s = "{\"flights\":[{\"type\":false,\"type\":\"a\",\"ignore\":1}],\"extra\":{\"b\":null,\"a\":[true]}}"
+    let result: Result(Feed, JsonError) = decode(s)
+    let f = result?
+    assert_eq(f.flights[0]._local, 4)
+    assert_eq(encode(f), "{\"flights\":[{\"type\":\"a\",\"trail\":[],\"note\":null}],\"extra\":{\"b\":null,\"a\":[true]}}")
+    let again: Result(Feed, JsonError) = decode(encode_pretty(f))
+    assert_eq(again?, f)
+    let bad: Result(Feed, JsonError) = decode("{\"flights\":[{\"type\":\"ok\",\"trail\":[1,-1]}]}")
+    assert_eq(bad.error().unwrap().path, "flights[0].trail[1]")
+}
+
+test "numeric limits and variants" {
+    let m: Result(HashMap(i64, u64), JsonError) = decode("{\"-9223372036854775808\":18446744073709551615}")
+    assert_eq(encode(m?), "{\"-9223372036854775808\":18446744073709551615}")
+    let shapes: Vec(Shape) = [.empty, .point(-1), .rect(2, "x")]
+    let r: Result(Vec(Shape), JsonError) = decode(encode(shapes))
+    assert_eq(r?, shapes)
+}
+
+test "strict syntax" {
+    for s in ["", "01", "-.2", "1.", "1e+", "[1,]", "{\"a\":0,}", "true false", "\"\\uD800\"", "\"\\uDC00\"", "\"\\x\"", "\"\n\"", "[".repeat(201) + "]".repeat(201)] {
+        assert(parse(s).is_err())
+    }
+    assert_eq(parse("\"\\ud83d\\ude00\"")?.as_str(), .some("😀"))
+}
+
+enum Chain { link(str, Chain), end }
+
+test "boxed values and cleanup on failure" {
+    let chain: Chain = .link("a\n", .link("b", .end))
+    let copy: Result(Chain, JsonError) = decode(encode(chain))
+    assert_eq(copy?, chain)
+    let broken: Result(Chain, JsonError) = decode("{\"link\":[\"a\\n\",{\"link\":[\"b\",0]}]}")
+    assert(broken.is_err())
+    let bad: Result(HashMap(str, Vec(str)), JsonError) = decode("{\"x\":[\"a\\t\"],\"y\":[\"b\",0]}")
+    assert_eq(bad.error().unwrap().path, "y[1]")
+    let unsupported: Result(fn(i64) -> i64, JsonError) = decode("null")
+    assert(unsupported.error().unwrap().message.contains("fn"))
+}
+
+test "ordered duplicate keys, controls and bounds" {
+    let v = parse("{\"a\":null,\"b\":false,\"a\":[-9223372036854775808,1.5]}")?
+    assert_eq(v.to_text(), "{\"a\":[-9223372036854775808,1.5],\"b\":false}")
+    assert_eq(v.get("a").unwrap().at(1).unwrap().as_f64(), .some(1.5))
+    assert_eq(parse(encode(str.from_code(0) + "\\\n"))?.as_str(), .some(str.from_code(0) + "\\\n"))
+    let large: Result(u64, JsonError) = decode("18446744073709551616")
+    assert(large.is_err())
+    let small: Result(i8, JsonError) = decode("-129")
+    assert(small.is_err())
+    assert_eq(encode(f64.from_bits(0x7ff0000000000000)), "null")
+    let deep = "[".repeat(200) + "]".repeat(200)
+    assert_eq(parse(deep)?.to_text(), deep)
+}

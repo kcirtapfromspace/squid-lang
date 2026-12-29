@@ -1,1 +1,608 @@
 #include "squid.h"
+
+// Preorder, with a jump past each subtree. This lets us resolve duplicate
+// fields before applying defaults or checking the final value's type.
+typedef struct {
+    int64_t at, next;
+    SqStr text;
+} JsonToken;
+
+typedef struct {
+    SqStr input, message, path;
+    int64_t pos, count, cap;
+    JsonToken *tokens;
+} Json;
+
+static bool json_fail(Json *j, const char *message) {
+    j->message = sq_str_z(message);
+    return false;
+}
+
+static bool json_type_error(Json *j, const SqType *t) {
+    sq_str_append(&j->message, SQ_LIT("cannot decode as "));
+    sq_str_append(&j->message, sq_str_z(t->name));
+    return false;
+}
+
+static void json_key_error(Json *j, SqStr key) {
+    SqStr path = {0};
+    sq_str_append(&path, key);
+    if (j->path.len && j->path.ptr[0] != '[') sq_str_append(&path, SQ_LIT("."));
+    sq_str_append(&path, j->path);
+    sq_str_drop(j->path);
+    j->path = path;
+}
+
+static bool json_index_error(Json *j, int64_t index) {
+    SqStr path = {0};
+    sq_str_append(&path, SQ_LIT("["));
+    sq_show_i64(&path, index);
+    sq_str_append(&path, SQ_LIT("]"));
+    json_key_error(j, path);
+    sq_str_drop(path);
+    return false;
+}
+
+static int json_peek(Json *j) { return j->pos < j->input.len ? (unsigned char)j->input.ptr[j->pos] : -1; }
+
+static bool json_take(Json *j, int c) {
+    if (json_peek(j) != c) return false;
+    j->pos++;
+    return true;
+}
+
+static void json_space(Json *j) {
+    for (;;) {
+        int c = json_peek(j);
+        if (c != ' ' && c != '\t' && c != '\n' && c != '\r') return;
+        j->pos++;
+    }
+}
+
+static int json_hex(Json *j) {
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        int c = json_peek(j);
+        if (c >= '0' && c <= '9')
+            n = n * 16 + c - '0';
+        else if (c >= 'a' && c <= 'f')
+            n = n * 16 + c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            n = n * 16 + c - 'A' + 10;
+        else
+            return -1;
+        j->pos++;
+    }
+    return n;
+}
+
+static bool json_string(Json *j, SqStr *out) {
+    int64_t start = ++j->pos;
+    for (;;) {
+        int c = json_peek(j);
+        if (c < 32) return json_fail(j, c < 0 ? "unterminated string" : "control byte in string");
+        if (c != '"' && c != '\\') {
+            j->pos++;
+            continue;
+        }
+        SqStr part = {j->input.buf, j->input.ptr + start, j->pos - start};
+        j->pos++;
+        if (c == '"' && !out->len) {
+            *out = part;
+            sq_str_retain(part);
+            return true;
+        }
+        sq_str_append(out, part);
+        if (c == '"') return true;
+        if (json_take(j, 'u')) {
+            int u = json_hex(j);
+            if (u >= 0xd800 && u < 0xdc00) {
+                if (!json_take(j, '\\') || !json_take(j, 'u')) return json_fail(j, "missing low surrogate");
+                int v = json_hex(j);
+                if (v < 0xdc00 || v > 0xdfff) return json_fail(j, "expected low surrogate");
+                u = 0x10000 + (u - 0xd800) * 1024 + v - 0xdc00;
+            }
+            if (u < 0 || (u >= 0xdc00 && u <= 0xdfff)) return json_fail(j, "invalid Unicode escape");
+            SqStr ch = sqx_str_from_code((uint32_t)u);
+            sq_str_append(out, ch);
+            sq_str_drop(ch);
+        } else {
+            const char *esc = "\"\\/bfnrt";
+            int e = json_peek(j);
+            const char *p = e > 0 ? strchr(esc, e) : NULL;
+            if (!p) return json_fail(j, "invalid escape");
+            sq_str_append(out, (SqStr){0, "\"\\/\b\f\n\r\t" + (p - esc), 1});
+            j->pos++;
+        }
+        start = j->pos;
+    }
+}
+
+static bool json_digits(Json *j) {
+    int64_t start = j->pos;
+    while (json_peek(j) >= '0' && json_peek(j) <= '9') j->pos++;
+    return j->pos > start || json_fail(j, "expected digit");
+}
+
+static bool json_number(Json *j) {
+    json_take(j, '-');
+    if (!json_take(j, '0') && !json_digits(j)) return false;
+    if (json_take(j, '.') && !json_digits(j)) return false;
+    if (json_take(j, 'e') || json_take(j, 'E')) {
+        if (!json_take(j, '-')) json_take(j, '+');
+        return json_digits(j);
+    }
+    return true;
+}
+
+static int64_t json_token(Json *j) {
+    if (j->cap == j->count) {
+        j->cap = j->cap ? j->cap * 2 : 16;
+        j->tokens = sq_realloc(j->tokens, j->cap * sizeof(JsonToken));
+    }
+    int64_t i = j->count++;
+    j->tokens[i] = (JsonToken){.at = j->pos, .next = i + 1};
+    return i;
+}
+
+static bool json_scan(Json *j, int depth) {
+    json_space(j);
+    int64_t i = json_token(j);
+    int c = json_peek(j);
+    if (c == '"') return json_string(j, &j->tokens[i].text);
+    if (c == '[' || c == '{') {
+        if (depth == 200) return json_fail(j, "nesting exceeds 200");
+        j->pos++;
+        json_space(j);
+        int end = c == '[' ? ']' : '}';
+        if (json_take(j, end)) return true;
+        for (int64_t n = 0;; n++) {
+            if (c == '{') {
+                if (json_peek(j) != '"') return json_fail(j, "expected quoted key");
+                int64_t key = json_token(j);
+                if (!json_string(j, &j->tokens[key].text)) return false;
+                json_space(j);
+                if (!json_take(j, ':')) return json_fail(j, "expected colon");
+                if (!json_scan(j, depth + 1)) {
+                    json_key_error(j, j->tokens[key].text);
+                    return false;
+                }
+            } else if (!json_scan(j, depth + 1))
+                return json_index_error(j, n);
+            json_space(j);
+            if (json_take(j, end)) break;
+            if (!json_take(j, ',')) return json_fail(j, "expected comma or closing delimiter");
+            json_space(j);
+        }
+        j->tokens[i].next = j->count;
+        return true;
+    }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        if (!json_number(j)) return false;
+    } else {
+        const char *word = c == 'n' ? "null" : c == 't' ? "true" : "false";
+        while (*word)
+            if (!json_take(j, *word++)) return json_fail(j, "expected JSON value");
+    }
+    int64_t at = j->tokens[i].at;
+    j->tokens[i].text = (SqStr){0, j->input.ptr + at, j->pos - at};
+    return true;
+}
+
+static bool json_option(const SqType *t) {
+    return t->kind == SQ_ENUM && t->n == 2 && !strncmp(t->name, "Option(", 7) && t->variants[0].n == 1 &&
+           !t->variants[1].n;
+}
+
+static bool json_dynamic(const SqType *t) {
+    if (t->kind != SQ_ENUM || t->n != 7 || strcmp(t->name, "Value")) return false;
+    const char *names[] = {"null", "bool", "int", "float", "str", "list", "object"};
+    int kinds[] = {0, SQ_BOOL, SQ_I64, SQ_F64, SQ_STR, SQ_VEC, SQ_MAP};
+    for (int i = 0; i < 7; i++) {
+        const SqVariant *v = t->variants + i;
+        if (strcmp(v->name, names[i]) || v->n != (i != 0) || (i && v->fields->type->kind != kinds[i]))
+            return false;
+    }
+    return t->variants[5].fields->type->elem == t && t->variants[6].fields->type->value == t &&
+           t->variants[6].fields->type->elem->kind == SQ_STR;
+}
+
+static SqStr json_name(const SqField *f) {
+    SqStr name = sq_str_z(f->name);
+    if (name.len && name.ptr[name.len - 1] == '_') name.len--;
+    return name;
+}
+
+static bool json_integer(SqStr s, void *p, const SqType *t) {
+    int64_t a;
+    uint64_t b;
+    if (t->kind <= SQ_I64) {
+        if (!sq_parse_i(s, &a)) return false;
+    } else if (!sq_parse_u(s, &b))
+        return false;
+    switch (t->kind) {
+    case SQ_I8: return !__builtin_add_overflow(a, 0, (int8_t *)p);
+    case SQ_I16: return !__builtin_add_overflow(a, 0, (int16_t *)p);
+    case SQ_I32: return !__builtin_add_overflow(a, 0, (int32_t *)p);
+    case SQ_I64: *(int64_t *)p = a; return true;
+    case SQ_U8: return !__builtin_add_overflow(b, 0, (uint8_t *)p);
+    case SQ_U16: return !__builtin_add_overflow(b, 0, (uint16_t *)p);
+    case SQ_U32: return !__builtin_add_overflow(b, 0, (uint32_t *)p);
+    case SQ_U64: *(uint64_t *)p = b; return true;
+    default: return false;
+    }
+}
+
+static void *json_slot(void *p, const SqField *f) {
+    char *at = (char *)p + f->offset;
+    if (!f->boxed) return at;
+    SqHdr *box = sq_alloc(sizeof(SqHdr) + f->type->size);
+    box->rc = 1;
+    memcpy(at, &box, sizeof box);
+    return memset(box + 1, 0, f->type->size);
+}
+
+static bool json_read(Json *, int64_t, void *, const SqType *);
+
+static bool json_struct(Json *j, int64_t i, void *p, const SqType *t) {
+    int64_t local[64], *fields = t->n <= 64 ? local : sq_alloc(t->n * sizeof(int64_t));
+    memset(fields, 0, t->n * sizeof(int64_t));
+    JsonToken *a = j->tokens;
+    for (int64_t k = i + 1; k < a[i].next; k = a[k + 1].next) {
+        for (int n = 0; n < t->n; n++) {
+            const SqField *f = t->fields + n;
+            if (*f->name != '_' && sq_str_eq(a[k].text, json_name(f))) {
+                fields[n] = k + 1;
+                break;
+            }
+        }
+    }
+    uint64_t given = 0;
+    bool ok = true;
+    for (int n = 0; n < t->n; n++) {
+        const SqField *f = t->fields + n;
+        if (fields[n]) {
+            if (n < 64) given |= UINT64_C(1) << n;
+            ok = json_read(j, fields[n], json_slot(p, f), f->type);
+        } else if (n >= 64) {
+            j->pos = a[i].at;
+            if (json_option(f->type))
+                *(int32_t *)json_slot(p, f) = 1;
+            else
+                ok = json_fail(j, "missing field beyond compiler defaults limit");
+        }
+        if (!ok) {
+            json_key_error(j, json_name(f));
+            break;
+        }
+    }
+    if (fields != local) free(fields);
+    if (!ok) return false;
+    int32_t lack;
+    if (!t->defaults(p, given, &lack)) {
+        j->pos = a[i].at;
+        json_key_error(j, json_name(t->fields + lack));
+        return json_fail(j, "missing required field");
+    }
+    return true;
+}
+
+static bool json_map(Json *j, int64_t i, SqMap **out, const SqType *t) {
+    const SqType *key = t->elem, *value = t->value;
+    if (key->kind != SQ_STR && (key->kind < SQ_I8 || key->kind > SQ_U64)) return json_type_error(j, key);
+    JsonToken *a = j->tokens;
+    int64_t n = 0;
+    for (int64_t k = i + 1; k < a[i].next; k = a[k + 1].next) n++;
+    if (!n) return true;
+    int64_t *last = sq_alloc(n * sizeof(int64_t));
+    void *empty = memset(sq_alloc(value->size), 0, value->size);
+    bool ok = true;
+    for (int64_t k = i + 1; k < a[i].next; k = a[k + 1].next) {
+        SqStr name = a[k].text;
+        union {
+            int64_t s;
+            uint64_t u;
+        } number;
+        void *slot = &number;
+        if (key->kind == SQ_STR)
+            slot = &name;
+        else if (!json_integer(name, slot, key)) {
+            j->pos = a[k].at;
+            json_key_error(j, name);
+            ok = json_type_error(j, key);
+            break;
+        }
+        int64_t at = sq_map_find(*out, slot, key);
+        if (at < 0) {
+            at = sq_map_len(*out);
+            sq_retain_as(key, slot);
+            sq_map_insert(out, slot, empty, key, value);
+        }
+        last[at] = k;
+    }
+    free(empty);
+    for (int64_t k = 0; ok && k < sq_map_len(*out); k++) {
+        ok = json_read(j, last[k] + 1, sq_map_value(*out, k), value);
+        if (!ok) json_key_error(j, a[last[k]].text);
+    }
+    free(last);
+    return ok;
+}
+
+static bool json_enum(Json *j, int64_t i, void *p, const SqType *t, int c) {
+    JsonToken *a = j->tokens;
+    if (json_option(t)) {
+        if (c == 'n') {
+            *(int32_t *)p = 1;
+            return true;
+        }
+        const SqField *f = t->variants->fields;
+        return json_read(j, i, json_slot(p, f), f->type);
+    }
+    if (json_dynamic(t)) {
+        int64_t num;
+        int tag = c == 'n'                      ? 0
+                  : c == 't' || c == 'f'        ? 1
+                  : c == '"'                    ? 4
+                  : c == '['                    ? 5
+                  : c == '{'                    ? 6
+                  : sq_parse_i(a[i].text, &num) ? 2
+                                                : 3;
+        if (!tag) return true;
+        *(int32_t *)p = tag;
+        const SqField *f = t->variants[tag].fields;
+        return json_read(j, i, json_slot(p, f), f->type);
+    }
+    bool obj = c == '{';
+    if (obj ? a[i].next == i + 1 : c != '"') return json_type_error(j, t);
+    SqStr name = a[i + obj].text;
+    int64_t k = i + 2;
+    if (obj)
+        while (a[k].next < a[i].next) {
+            k = a[k].next + 1;
+            if (!sq_str_eq(name, a[k - 1].text)) return json_fail(j, "expected one variant");
+        }
+    for (int n = 0; n < t->n; n++) {
+        const SqVariant *v = t->variants + n;
+        if (!sq_str_eq(name, sq_str_z(v->name)) || obj != (v->n != 0)) continue;
+        *(int32_t *)p = n;
+        if (!obj) return true;
+        if (v->n > 1) {
+            if (j->input.ptr[a[k].at] != '[') return json_fail(j, "expected variant array");
+            k++;
+        }
+        for (int z = 0; z < v->n; z++) {
+            if (k >= a[i].next) return json_fail(j, "missing variant argument");
+            const SqField *f = v->fields + z;
+            if (!json_read(j, k, json_slot(p, f), f->type)) {
+                if (v->n > 1) json_index_error(j, z);
+                json_key_error(j, name);
+                return false;
+            }
+            k = a[k].next;
+        }
+        return k == a[i].next || json_fail(j, "extra variant argument");
+    }
+    return json_type_error(j, t);
+}
+
+static bool json_read(Json *j, int64_t i, void *p, const SqType *t) {
+    JsonToken *a = j->tokens;
+    j->pos = a[i].at;
+    int c = j->input.ptr[j->pos];
+    SqStr s = a[i].text;
+    bool number = c == '-' || (c >= '0' && c <= '9');
+    if (t->kind >= SQ_I8 && t->kind <= SQ_U64 && number && json_integer(s, p, t)) return true;
+    switch (t->kind) {
+    case SQ_UNIT:
+        if (c == 'n') return true;
+        break;
+    case SQ_STR:
+        if (c != '"') break;
+        sq_str_retain(s);
+        *(SqStr *)p = s;
+        return true;
+    case SQ_BOOL:
+        if (c != 't' && c != 'f') break;
+        *(bool *)p = c == 't';
+        return true;
+    case SQ_F64:
+        if (!number) break;
+        if (s.len < 512) {
+            if (sq_parse_f(s, p)) return true;
+        } else {
+            char *buf = sq_cstr(s);
+            double x = strtod(buf, NULL);
+            free(buf);
+            if (isfinite(x)) {
+                *(double *)p = x;
+                return true;
+            }
+        }
+        break;
+    case SQ_VEC: {
+        if (c != '[') break;
+        int64_t count = 0;
+        for (int64_t k = i + 1; k < a[i].next; k = a[k].next) count++;
+        SqVec *v = sq_vec_with(count, t->elem);
+        *(SqVec **)p = v;
+        for (int64_t k = i + 1; k < a[i].next; k = a[k].next) {
+            void *at = v->data + v->len++ * t->elem->size;
+            memset(at, 0, t->elem->size);
+            if (!json_read(j, k, at, t->elem)) return json_index_error(j, v->len - 1);
+        }
+        return true;
+    }
+    case SQ_MAP:
+        if (c == '{') return json_map(j, i, p, t);
+        break;
+    case SQ_STRUCT:
+        if (c == '{') return json_struct(j, i, p, t);
+        break;
+    case SQ_ENUM: return json_enum(j, i, p, t, c);
+    }
+    return json_type_error(j, t);
+}
+
+static int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t) {
+    Json j = {.input = text};
+    if (json_scan(&j, 0)) {
+        json_space(&j);
+        if (j.pos != text.len)
+            json_fail(&j, "trailing input");
+        else {
+            sq_vec_own(out, 1, t);
+            void *p = (*out)->data + (*out)->len * t->size;
+            memset(p, 0, t->size);
+            if (json_read(&j, 0, p, t)) {
+                (*out)->len++;
+                j.pos = -1;
+            } else
+                sq_drop_as(t, p);
+        }
+    }
+    for (int64_t i = 0; i < j.count; i++) sq_str_drop(j.tokens[i].text);
+    free(j.tokens);
+    sq_str_drop(*msg);
+    sq_str_drop(*path);
+    *msg = j.message;
+    *path = j.path;
+    return j.pos;
+}
+
+typedef struct {
+    SqStr out;
+    bool pretty;
+    const char *error;
+} JsonWriter;
+
+static void json_char(JsonWriter *w, char c) {
+    *sq_str_grow(&w->out, 1) = c;
+    w->out.len++;
+}
+
+static void json_quote(JsonWriter *w, SqStr s) {
+    json_char(w, '"');
+    int64_t start = 0;
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char c = s.ptr[i];
+        if (c >= 32 && c != '"' && c != '\\') continue;
+        sq_str_append(&w->out, (SqStr){0, s.ptr + start, i - start});
+        start = i + 1;
+        json_char(w, '\\');
+        if (c >= 32)
+            json_char(w, c);
+        else {
+            const char *hex = "0123456789abcdef";
+            sq_str_append(&w->out, SQ_LIT("u00"));
+            json_char(w, hex[c >> 4]);
+            json_char(w, hex[c & 15]);
+        }
+    }
+    if (start < s.len) sq_str_append(&w->out, (SqStr){0, s.ptr + start, s.len - start});
+    json_char(w, '"');
+}
+
+static void json_line(JsonWriter *w, int depth, bool comma) {
+    if (comma) json_char(w, ',');
+    if (!w->pretty) return;
+    json_char(w, '\n');
+    if (depth) {
+        memset(sq_str_grow(&w->out, depth * 2), ' ', depth * 2);
+        w->out.len += depth * 2;
+    }
+}
+
+static void json_colon(JsonWriter *w) {
+    json_char(w, ':');
+    if (w->pretty) json_char(w, ' ');
+}
+
+static void json_write(JsonWriter *w, const void *p, const SqType *t, int depth) {
+    if (w->error) return;
+    if (t->kind == SQ_ENUM) {
+        const SqVariant *v = t->variants + *(const int32_t *)p;
+        if (json_dynamic(t) || json_option(t)) {
+            if (!v->n) return sq_str_append(&w->out, SQ_LIT("null"));
+            return json_write(w, sq_field(p, v->fields), v->fields->type, depth);
+        }
+        if (!v->n) return json_quote(w, sq_str_z(v->name));
+    }
+    if (t->kind == SQ_UNIT || (t->kind == SQ_F64 && !isfinite(*(const double *)p)))
+        return sq_str_append(&w->out, SQ_LIT("null"));
+    if (t->kind <= SQ_F64) return sq_show(&w->out, p, t, false);
+    if (t->kind == SQ_STR) return json_quote(w, *(const SqStr *)p);
+    if (depth >= 200) {
+        w->error = "nesting exceeds 200";
+        return;
+    }
+    bool array = t->kind == SQ_VEC;
+    json_char(w, array ? '[' : '{');
+    int64_t count = 0;
+    if (array) {
+        SqVec *v = *(SqVec *const *)p;
+        for (int64_t i = 0; i < sq_vec_len(v); i++) {
+            json_line(w, depth + 1, count++ != 0);
+            json_write(w, v->data + i * t->elem->size, t->elem, depth + 1);
+        }
+    } else if (t->kind == SQ_MAP) {
+        SqMap *m = *(SqMap *const *)p;
+        if (t->elem->kind != SQ_STR && (t->elem->kind < SQ_I8 || t->elem->kind > SQ_U64)) {
+            w->error = t->elem->name;
+            return;
+        }
+        for (int64_t i = 0; i < sq_map_len(m); i++) {
+            json_line(w, depth + 1, count++ != 0);
+            if (t->elem->kind == SQ_STR)
+                json_quote(w, *(SqStr *)sq_map_key(m, i));
+            else {
+                json_char(w, '"');
+                sq_show(&w->out, sq_map_key(m, i), t->elem, false);
+                json_char(w, '"');
+            }
+            json_colon(w);
+            json_write(w, sq_map_value(m, i), t->value, depth + 1);
+        }
+    } else if (t->kind == SQ_STRUCT) {
+        for (int n = 0; n < t->n; n++) {
+            const SqField *f = t->fields + n;
+            if (*f->name == '_') continue;
+            json_line(w, depth + 1, count++ != 0);
+            json_quote(w, json_name(f));
+            json_colon(w);
+            json_write(w, sq_field(p, f), f->type, depth + 1);
+        }
+    } else if (t->kind == SQ_ENUM) {
+        const SqVariant *v = t->variants + *(const int32_t *)p;
+        count = 1;
+        json_line(w, depth + 1, false);
+        json_quote(w, sq_str_z(v->name));
+        json_colon(w);
+        bool many = v->n > 1;
+        if (many && depth == 199) {
+            w->error = "nesting exceeds 200";
+            return;
+        }
+        if (many) json_char(w, '[');
+        for (int n = 0; n < v->n; n++) {
+            if (many) json_line(w, depth + 2, n != 0);
+            const SqField *f = v->fields + n;
+            json_write(w, sq_field(p, f), f->type, depth + 1 + many);
+        }
+        if (many) {
+            json_line(w, depth + 1, false);
+            json_char(w, ']');
+        }
+    } else
+        w->error = t->name;
+    if (count) json_line(w, depth, false);
+    json_char(w, array ? ']' : '}');
+}
+
+static SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t) {
+    JsonWriter w = {.pretty = pretty};
+    json_write(&w, p, t, 0);
+    if (!w.error) return w.out;
+    sq_str_drop(w.out);
+    return sq_str_concat(SQ_LIT("cannot encode JSON: "), sq_str_z(w.error));
+}
