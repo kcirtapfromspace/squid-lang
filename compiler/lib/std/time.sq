@@ -1,1 +1,533 @@
-/// Not written yet.
+import "std/fs"
+
+/// Unix seconds, or NaN on clock failure.
+pub extern fn now() !time -> f64 from "squid"
+
+/// Unix milliseconds, or zero on clock failure.
+pub extern fn now_ms() !time -> i64 from "squid"
+
+/// Seconds from an unspecified origin, for measuring elapsed time.
+pub extern fn monotonic() !time -> f64 from "squid"
+
+/// Pauses for a positive number of seconds.
+pub extern fn sleep(seconds: f64) !time from "squid"
+
+/// A date in the proleptic Gregorian calendar.
+pub struct Date { year: i64, month: i64, day: i64 }
+
+fn _leap(y: i64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+fn _length(y: i64, m: i64) -> i64 {
+    if m == 2 { return if _leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// Whether this date exists.
+pub fn Date.valid(self: Date) -> bool {
+    self.month >= 1 && self.month <= 12 && self.day >= 1 && self.day <= _length(self.year, self.month)
+}
+
+// Subtracting a positive remainder first would overflow at i64 minimum.
+fn _floor(n: i64, d: i64) -> i64 {
+    if n % d < 0 { n / d - 1 } else { n / d }
+}
+
+// March starts each year so leap days come last in the 400-year cycle.
+/// Days since 1970-01-01, wrapping outside i64.
+pub fn Date.days(self: Date) -> i64 {
+    let y = self.year
+    let m = self.month - 3
+    if m < 0 {
+        y = y.wrapping_add(-1)
+        m += 12
+    }
+    let a = y.mod(400)
+    let d = 365 * a + a / 4 - a / 100 + (153 * m + 2) / 5 + self.day - 719469
+    _floor(y, 400).wrapping_mul(146097).wrapping_add(d)
+}
+
+/// Converts days since 1970-01-01 to a date.
+pub fn Date.from_days(days: i64) -> Date {
+    let shifted = days.mod(146097) + 719468
+    let era = _floor(days, 146097) + shifted / 146097
+    let d = shifted % 146097
+    let y = (d - d / 1460 + d / 36524 - d / 146096) / 365
+    let ordinal = d - (365 * y + y / 4 - y / 100)
+    let m = (5 * ordinal + 2) / 153
+    let day = ordinal - (153 * m + 2) / 5 + 1
+    let year = era * 400 + y
+    if m >= 10 { year += 1 }
+    Date { year, month: (m + 2) % 12 + 1, day }
+}
+
+/// Monday is 1 and Sunday is 7.
+pub fn Date.weekday(self: Date) -> i64 { (self.days().mod(7) + 3) % 7 + 1 }
+
+/// Moves by calendar days.
+pub fn Date.add_days(self: Date, n: i64) -> Date { Date.from_days(self.days().wrapping_add(n)) }
+
+fn _digits(s: str, start: i64, n: i64) -> Option(i64) {
+    if start + n > s.len() { return .none }
+    let v = 0
+    for i in start..start + n {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .none }
+        v = v * 10 + (b - 48).to_i64()
+    }
+    .some(v)
+}
+
+/// Parses exactly YYYY-MM-DD.
+pub fn Date.parse(s: str) -> Option(Date) {
+    if s.len() != 10 || s.byte(4) != 45 || s.byte(7) != 45 { return .none }
+    let d = Date { year: _digits(s, 0, 4)?, month: _digits(s, 5, 2)?, day: _digits(s, 8, 2)? }
+    if d.valid() { .some(d) } else { .none }
+}
+
+fn _two(n: i64) !alloc -> str { "${n}".pad_start(2, "0") }
+
+fn _year(y: i64) !alloc -> str {
+    if y < 0 {
+        let s = "${y}"
+        return "-" + s[1..s.len()].pad_start(4, "0")
+    }
+    "${y}".pad_start(4, "0")
+}
+
+/// ISO calendar date.
+pub fn Date.show(self: Date) !alloc -> str { "${_year(self.year)}-${_two(self.month)}-${_two(self.day)}" }
+
+/// Local calendar fields, seconds east of UTC and a zone abbreviation.
+pub struct DateTime {
+    date: Date
+    hour: i64 = 0
+    minute: i64 = 0
+    second: i64 = 0
+    offset: i64 = 0
+    zone: str = ""
+}
+
+/// Whole Unix seconds, wrapping outside i64.
+pub fn DateTime.to_unix(self: DateTime) -> i64 {
+    let seconds = self.hour * 3600 + self.minute * 60 + self.second - self.offset
+    self.date.days().wrapping_mul(86400).wrapping_add(seconds)
+}
+
+/// Parses RFC 3339 to whole seconds, discarding fractional digits. No leap seconds.
+pub fn DateTime.parse(s: str) -> Option(DateTime) {
+    if s.len() < 20 || (s.byte(10) != 84 && s.byte(10) != 116) || s.byte(13) != 58 || s.byte(16) != 58 { return .none }
+    let date = Date.parse(s[0..10])?
+    let hour = _digits(s, 11, 2)?
+    let minute = _digits(s, 14, 2)?
+    let second = _digits(s, 17, 2)?
+    if hour > 23 || minute > 59 || second > 59 { return .none }
+    let i = 19
+    if s.byte(i) == 46 {
+        i += 1
+        let first = i
+        while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+        if i == first || i == s.len() { return .none }
+    }
+    let sign = s.byte(i)
+    let offset = 0
+    let zone = ""
+    if sign == 90 || sign == 122 {
+        if i + 1 != s.len() { return .none }
+        zone = "UTC"
+    } else {
+        if (sign != 43 && sign != 45) || i + 6 != s.len() || s.byte(i + 3) != 58 { return .none }
+        let h = _digits(s, i + 1, 2)?
+        let m = _digits(s, i + 4, 2)?
+        if h > 23 || m > 59 { return .none }
+        offset = h * 3600 + m * 60
+        if sign == 45 { offset = -offset }
+    }
+    .some(DateTime { date, hour, minute, second, offset, zone })
+}
+
+fn _offset(n: i64, sep: str) !alloc -> str {
+    let sign = if n < 0 { "-" } else { "+" }
+    let minutes = (n / 60).abs()
+    "${sign}${_two(minutes / 60)}${sep}${_two(minutes % 60)}"
+}
+
+/// English strftime subset. Date %Y %m %d %e %j %a %A %b %B, time %H %I %l %M %S %p,
+/// zone %z %Z, literal %%. Unknown escapes pass through.
+pub fn DateTime.format(self: DateTime, pattern: str) !alloc -> str {
+    let d = self.date
+    let h = (self.hour.mod(12) + 11) % 12 + 1
+    let text = ""
+    let escape = false
+    for c in pattern.chars() {
+        if !escape {
+            if c == "%" { escape = true } else { text += c }
+            continue
+        }
+        escape = false
+        if c == "Y" { text += _year(d.year) }
+        else if c == "m" { text += _two(d.month) }
+        else if c == "d" { text += _two(d.day) }
+        else if c == "e" { text += "${d.day}".pad_start(2, " ") }
+        else if c == "H" { text += _two(self.hour) }
+        else if c == "I" { text += _two(h) }
+        else if c == "l" { text += "${h}".pad_start(2, " ") }
+        else if c == "M" { text += _two(self.minute) }
+        else if c == "S" { text += _two(self.second) }
+        else if c == "p" { text += if self.hour < 12 { "AM" } else { "PM" } }
+        else if c == "a" || c == "A" {
+            let word = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".words()[d.weekday() - 1]
+            text += if c == "a" { word[0..3] } else { word }
+        } else if c == "b" || c == "B" {
+            let word = "January February March April May June July August September October November December".words()[clamp(d.month, 1, 12) - 1]
+            text += if c == "b" { word[0..3] } else { word }
+        } else if c == "j" {
+            let jan = Date { year: d.year, month: 1, day: 1 }
+            let n = d.days().wrapping_add(~jan.days()).wrapping_add(2)
+            text += "${n}".pad_start(3, "0")
+        } else if c == "z" { text += _offset(self.offset, "") }
+        else if c == "Z" { text += self.zone }
+        else if c == "%" { text += "%" }
+        else { text += "%" + c }
+    }
+    if escape { text += "%" }
+    text
+}
+
+/// RFC 3339 with a minute-resolution offset.
+pub fn DateTime.show(self: DateTime) !alloc -> str {
+    let suffix = if self.offset == 0 { "Z" } else { _offset(self.offset, ":") }
+    "${self.date}T${_two(self.hour)}:${_two(self.minute)}:${_two(self.second)}${suffix}"
+}
+
+test "calendar" {
+    assert_eq(Date.from_days(0).show(), "1970-01-01")
+    assert_eq(Date.from_days(-1).weekday(), 3)
+    assert(Date.parse("1900-02-29").is_none())
+    assert_eq(Date.parse("2000-02-29").unwrap().add_days(1).show(), "2000-03-01")
+    for n in [-9223372036854775807, -719469, -1, 0, 100000, 9223372036854775807] {
+        assert_eq(Date.from_days(n).days(), n)
+    }
+    let dt = DateTime.parse("1969-12-31T18:29:59.123-05:30").unwrap()
+    assert_eq(dt.to_unix(), -1)
+    assert_eq(dt.format("%a %B %j %I:%M %p %z %%"), "Wed December 365 06:29 PM -0530 %")
+    assert(DateTime.parse("2020-01-01T00:00:00+24:00").is_none())
+    assert(DateTime.parse("2020-01-01T00:00:00.Z").is_none())
+}
+
+struct Info { offset: i64, name: str }
+struct Change { at: i64, info: Info }
+struct Rule { month: i64 = 0, week: i64 = 0, day: i64, julian: bool = false, seconds: i64 = 7200 }
+struct Season { summer: Info, start: Rule, end: Rule }
+struct Future { standard: Info, season: Option(Season) = .none }
+
+/// A TZif transition table and its rule for future years.
+pub struct Zone { _first: Info, _changes: Vec(Change) = [], _future: Option(Future) = .none }
+
+/// The fixed UTC zone.
+pub fn Zone.utc() -> Zone { Zone { _first: Info { offset: 0, name: "UTC" } } }
+
+fn _day(unix: i64, offset: i64) -> i64 {
+    _floor(unix, 86400) + _floor(unix.mod(86400) + offset, 86400)
+}
+
+fn Rule.days(self: Rule, year: i64) -> i64 {
+    if self.month == 0 {
+        let jan = Date { year, month: 1, day: 1 }
+        if !self.julian { return jan.days() + self.day }
+        if self.day >= 60 && _leap(year) { return jan.days() + self.day }
+        return jan.days() + self.day - 1
+    }
+    let first = Date { year, month: self.month, day: 1 }
+    let n = (self.day - first.weekday()).mod(7) + 7 * (self.week - 1)
+    if n >= _length(year, self.month) { n -= 7 }
+    first.days() + n
+}
+
+// Compare as day and second so a transition just outside i64 cannot wrap.
+fn Rule.since(self: Rule, year: i64, unix: i64, before: i64) -> i64 {
+    (_floor(unix, 86400) - self.days(year)) * 86400 + unix.mod(86400) - self.seconds + before
+}
+
+fn Future.at(self: Future, unix: i64) -> Info {
+    let .some(s) = self.season else { return self.standard }
+    let year = Date.from_days(_floor(unix, 86400)).year
+    let latest = 100000000
+    let info = self.standard
+    // Signed transition hours can move an event into an adjacent year.
+    for y in year - 1..year + 2 {
+        let start = s.start.since(y, unix, self.standard.offset)
+        let end = s.end.since(y, unix, s.summer.offset)
+        if start >= 0 && start < latest {
+            latest = start
+            info = s.summer
+        }
+        if end >= 0 && end <= latest {
+            latest = end
+            info = self.standard
+        }
+    }
+    info
+}
+
+fn Zone._info(self: Zone, unix: i64) -> Info {
+    let lo = 0
+    let hi = self._changes.len()
+    if let .some(rule) = self._future {
+        if hi == 0 || unix > self._changes[hi - 1].at { return rule.at(unix) }
+    }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if self._changes[mid].at <= unix { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { self._first } else { self._changes[lo - 1].info }
+}
+
+/// Seconds east of UTC at this instant.
+pub fn Zone.offset(self: Zone, unix: i64) -> i64 { self._info(unix).offset }
+
+/// Local calendar fields at this instant.
+pub fn Zone.at(self: Zone, unix: i64) -> DateTime {
+    let info = self._info(unix)
+    let date = Date.from_days(_day(unix, info.offset))
+    let n = (unix.mod(86400) + info.offset).mod(86400)
+    DateTime { date, hour: n / 3600, minute: n / 60 % 60, second: n % 60, offset: info.offset, zone: info.name }
+}
+
+/// First instant of this local day, or the next day if skipped entirely.
+pub fn Zone.midnight(self: Zone, date: Date) -> i64 {
+    let days = date.days()
+    let center = days.wrapping_mul(86400)
+    // A rollback just after midnight can return to yesterday. Try the earlier
+    // offset first, before searching for the end of a gap.
+    let before = self.offset(center.wrapping_add(-100000))
+    let early = center.wrapping_add(-before)
+    if self.offset(early) == before { return early }
+    let lo = -100000
+    let hi = 100000
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let t = center.wrapping_add(mid)
+        if mid + self.offset(t) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    center.wrapping_add(lo)
+}
+
+/// IMF-fixdate for HTTP headers.
+pub fn http_date(unix: i64) !alloc -> str {
+    Zone.utc().at(unix).format("%a, %d %b %Y %H:%M:%S GMT")
+}
+
+// POSIX TZ footer. Only ASCII reaches this cursor.
+struct Cursor { s: str, i: i64 = 0 }
+
+fn Cursor.peek(self: Cursor) -> u8 {
+    if self.i == self.s.len() { 0 } else { self.s.byte(self.i) }
+}
+
+fn Cursor.take(mut self: Cursor, b: u8) -> bool {
+    if self.peek() != b { return false }
+    self.i += 1
+    true
+}
+
+fn Cursor.number(mut self: Cursor, limit: i64) -> Option(i64) {
+    let start = self.i
+    let n = 0
+    while self.peek() >= 48 && self.peek() <= 57 {
+        n = n * 10 + (self.peek() - 48).to_i64()
+        if n > limit { return .none }
+        self.i += 1
+    }
+    if self.i == start { .none } else { .some(n) }
+}
+
+fn Cursor.name(mut self: Cursor) -> Option(str) {
+    let quoted = self.take(60)
+    let start = self.i
+    while self.i < self.s.len() {
+        let b = self.peek()
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !letter && !(quoted && (b == 43 || b == 45 || (b >= 48 && b <= 57))) { break }
+        self.i += 1
+    }
+    let end = self.i
+    if end - start < 3 || (quoted && !self.take(62)) { return .none }
+    .some(self.s[start..end])
+}
+
+fn Cursor.clock(mut self: Cursor, limit: i64) -> Option(i64) {
+    let negative = self.take(45)
+    if !negative { let _ = self.take(43) }
+    let n = self.number(limit)? * 3600
+    if self.take(58) {
+        n += self.number(59)? * 60
+        if self.take(58) { n += self.number(59)? }
+    }
+    if negative { .some(-n) } else { .some(n) }
+}
+
+fn Cursor.rule(mut self: Cursor) -> Option(Rule) {
+    if !self.take(44) { return .none }
+    let r = Rule { day: 0 }
+    if self.take(77) {
+        r.month = self.number(12)?
+        if r.month == 0 || !self.take(46) { return .none }
+        r.week = self.number(5)?
+        if r.week == 0 || !self.take(46) { return .none }
+        r.day = self.number(6)?
+    } else if self.take(74) {
+        r.julian = true
+        r.day = self.number(365)?
+        if r.day == 0 { return .none }
+    } else { r.day = self.number(365)? }
+    if self.take(47) { r.seconds = self.clock(167)? }
+    .some(r)
+}
+
+fn _footer(s: str) -> Option(Future) {
+    let c = Cursor { s }
+    let name = c.name()?
+    let west = c.clock(24)?
+    let standard = Info { name, offset: -west }
+    if c.i == s.len() { return .some(Future { standard }) }
+    let dst = c.name()?
+    let east = 3600 - west
+    if c.peek() != 44 { east = 0 - c.clock(24)? }
+    let summer = Info { name: dst, offset: east }
+    let start = c.rule()?
+    let end = c.rule()?
+    if c.i != s.len() { return .none }
+    .some(Future { standard, season: .some(Season { summer, start, end }) })
+}
+
+// The counts are unsigned 32-bit. Even their weighted sum fits i64.
+struct Block { times: i64, types: i64, chars: i64, end: i64 }
+
+fn _num(b: Vec(u8), at: i64, width: i64) -> i64 {
+    let n: u64 = 0
+    for i in at..at + width { n = (n << 8) | b[i].to_u64() }
+    n.wrap_i64()
+}
+
+fn _header(b: Vec(u8), at: i64, width: i64) -> Option(Block) {
+    if at + 44 > b.len() || _num(b, at, 4) != 0x545a6966 || b[at + 4] < 50 || b[at + 4] > 52 { return .none }
+    let utc = _num(b, at + 20, 4)
+    let std = _num(b, at + 24, 4)
+    let leaps = _num(b, at + 28, 4)
+    let times = _num(b, at + 32, 4)
+    let types = _num(b, at + 36, 4)
+    let chars = _num(b, at + 40, 4)
+    if types < 1 || types > 256 || chars == 0 || (utc != 0 && utc != types) || (std != 0 && std != types) { return .none }
+    let end = at + 44 + times * (width + 1) + types * 6 + chars + leaps * (width + 4) + std + utc
+    if end > b.len() { return .none }
+    .some(Block { times, types, chars, end })
+}
+
+fn _tzif(b: Vec(u8)) !alloc -> Option(Zone) {
+    let first = _header(b, 0, 4)?
+    let block = _header(b, first.end, 8)?
+    let times = first.end + 44
+    let indices = times + block.times * 8
+    let types = indices + block.times
+    let chars = types + block.types * 6
+    let infos: Vec(Info) = []
+    for i in 0..block.types {
+        let p = types + 6 * i
+        let offset = _num(b, p, 4).wrap_i32().to_i64()
+        if offset < -89999 || offset > 93599 || b[p + 4] > 1 { return .none }
+        let start = chars + b[p + 5].to_i64()
+        let end = start
+        while end < chars + block.chars && b[end] != 0 { end += 1 }
+        if end >= chars + block.chars { return .none }
+        let name = str.from_utf8(b[start..end])?
+        infos.push(Info { offset, name })
+    }
+    let changes: Vec(Change) = []
+    for i in 0..block.times {
+        let at = _num(b, times + i * 8, 8)
+        if i > 0 && at <= changes[i - 1].at { return .none }
+        let info = infos.get(b[indices + i].to_i64())?
+        changes.push(Change { at, info })
+    }
+    let zone = Zone { _first: infos[0], _changes: changes }
+    if block.end + 2 > b.len() || b[block.end] != 10 || b[b.len() - 1] != 10 { return .none }
+    if block.end + 2 < b.len() {
+        let footer = str.from_utf8(b[block.end + 1..b.len() - 1])?
+        zone._future = .some(_footer(footer)?)
+    }
+    .some(zone)
+}
+
+fn _load(path: str) !fs !alloc -> Result(Zone) {
+    let b = fs.read(path)?
+    _tzif(b).ok_or(error("invalid TZif file: ${path}"))
+}
+
+/// Loads a name such as America/Denver from /usr/share/zoneinfo.
+pub fn Zone.load(name: str) !fs !alloc -> Result(Zone) {
+    if name == "" || name.starts_with("/") || name.contains("..") { return .err(error("invalid zone name")) }
+    _load("/usr/share/zoneinfo/" + name)
+}
+
+/// Reads /etc/localtime.
+pub fn Zone.local() !fs !alloc -> Result(Zone) { _load("/etc/localtime") }
+
+test "Denver transitions and future rules" {
+    let z = Zone.load("America/Denver")?
+    for year in [2026, 2200] {
+        let march = Date { year, month: 3, day: 8 }
+        let sunday = march.add_days((7 - march.weekday()) % 7)
+        let start = z.midnight(sunday)
+        assert_eq(z.at(start).hour, 0)
+        assert_eq(z.at(start + 7199).hour, 1)
+        assert_eq(z.at(start + 7200).hour, 3)
+        assert_eq(z.midnight(sunday.add_days(1)) - start, 82800)
+    }
+    assert_eq(z.at(-1).to_unix(), -1)
+    assert_eq(http_date(784111777), "Sun, 06 Nov 1994 08:49:37 GMT")
+    assert(Zone.load("../passwd").is_err())
+    assert(Zone.load("/etc/localtime").is_err())
+}
+
+test "truncated tables and invalid rules" {
+    let data = fs.read("/usr/share/zoneinfo/America/Denver")?
+    for n in [0, 44, 100, data.len() - 1] { assert(_tzif(data[0..n]).is_none()) }
+    let block = _header(data, 0, 4).unwrap()
+    data[block.end + 32] = 255
+    assert(_tzif(data).is_none())
+    assert(_footer("EST5EDT,M13.1.1,M11.1.0").is_none())
+    assert(_footer("EST5EDT,M3.2.0,M11.1.0/9999999999").is_none())
+    assert(_footer("<+03>-3").is_some())
+}
+
+test "southern summer, skipped day and repeated midnight" {
+    let sydney = Zone.load("Australia/Sydney")?
+    let jan = DateTime.parse("2200-01-01T00:00:00Z").unwrap()
+    assert_eq(sydney.offset(jan.to_unix()), 39600)
+    let apia = Zone.load("Pacific/Apia")?
+    let skipped = Date.parse("2011-12-30").unwrap()
+    assert_eq(apia.midnight(skipped), apia.midnight(skipped.add_days(1)))
+    let havana = Zone.load("America/Havana")?
+    let fall = Date.parse("2020-11-01").unwrap()
+    let start = havana.midnight(fall)
+    assert_eq(havana.at(start).hour, 0)
+    assert_eq(havana.at(start + 3600).hour, 0)
+    assert_eq(havana.midnight(fall.add_days(1)) - start, 90000)
+    for unix in [-9223372036854775807, 9223372036854775807] {
+        assert_eq(sydney.at(unix).to_unix(), unix)
+    }
+}
+
+test "floor limit" {
+    let x = -9223372036854775807 - 1
+    assert_eq(_floor(x, 3), -3074457345618258603)
+    assert_eq(Date.from_days(x).days(), x)
+}
+
+test "rollback one minute after midnight" {
+    let zone = Zone.load("America/St_Johns")?
+    let day = Date.parse("2009-11-01").unwrap()
+    let start = zone.midnight(day)
+    assert_eq(zone.at(start).date, day)
+    assert_eq(zone.at(start + 60).date, day.add_days(-1))
+}

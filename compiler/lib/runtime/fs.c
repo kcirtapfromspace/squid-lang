@@ -1,1 +1,379 @@
-#include "squid.h"
+#include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+#define FS_TRY(r, call) do { (r) = (call); } while ((r) == -1 && errno == EINTR)
+
+static int64_t sqx_fs__kind(int32_t e) {
+    switch (e) {
+    case ENOENT: return 1;
+    case EACCES: case EPERM: return 2;
+    case EEXIST: return 3;
+    case ENOTEMPTY: return 4;
+    case EISDIR: return 5;
+    case ENOTDIR: return 6;
+    case EILSEQ: return 7;
+    default: return 0;
+    }
+}
+
+static SqStr sqx_fs__reason(int32_t e) {
+    char buf[256] = "unknown error";
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    const char *p = strerror_r(e, buf, sizeof buf);
+#else
+    strerror_r(e, buf, sizeof buf);
+    const char *p = buf;
+#endif
+    return sq_str_lossy(p, strlen(p));
+}
+
+typedef struct {
+    SqHandle h;
+    pthread_mutex_t lock;
+    int fd;
+    size_t start, end;
+    char buf[8192];
+} SqFile;
+
+static void sq_file_drop(SqHandle *h) {
+    SqFile *f = (SqFile *)h;
+    close(f->fd);
+    pthread_mutex_destroy(&f->lock);
+    free(f);
+}
+
+static SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e) {
+    char *p = sq_cstr(path);
+    if (!p) { *e = EINVAL; return NULL; }
+    int flags = mode ? O_WRONLY | O_CREAT | (mode == 1 ? O_TRUNC : O_APPEND) : O_RDONLY;
+    int fd;
+    FS_TRY(fd, open(p, flags | O_CLOEXEC, 0666));
+    *e = fd < 0 ? errno : 0;
+    free(p);
+    if (*e) return NULL;
+    SqFile *f = sq_handle_new(sizeof *f, sq_file_drop);
+    *e = pthread_mutex_init(&f->lock, NULL);
+    if (*e) { close(fd); free(f); return NULL; }
+    f->fd = fd;
+    return &f->h;
+}
+
+static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) {
+    if (limit < 0) return EINVAL;
+    SqFile *f = (SqFile *)h;
+    pthread_mutex_lock(&f->lock);
+    int e = 0;
+    while (limit) {
+        if (f->start == f->end) {
+            ssize_t n;
+            size_t want = sizeof f->buf;
+            if (!line && limit < (int64_t)want) want = limit;
+            FS_TRY(n, read(f->fd, f->buf, want));
+            if (n < 0) e = errno;
+            if (n <= 0) break;
+            f->start = 0;
+            f->end = n;
+        }
+        char *p = f->buf + f->start;
+        size_t n = f->end - f->start;
+        if ((int64_t)n > limit) n = limit;
+        char *lf = line ? memchr(p, '\n', n) : NULL;
+        if (lf) n = lf - p + 1;
+        sq_vec_own(out, n, &sq_t_u8);
+        memcpy((*out)->data + (*out)->len, p, n);
+        (*out)->len += n;
+        f->start += n;
+        limit -= n;
+        if (lf) break;
+    }
+    pthread_mutex_unlock(&f->lock);
+    return e;
+}
+
+static int sq_file_send(int fd, const char *p, size_t len) {
+    while (len) {
+        ssize_t n;
+        FS_TRY(n, write(fd, p, len > INT_MAX ? INT_MAX : len));
+        if (n <= 0) return n ? errno : EIO;
+        p += n;
+        len -= n;
+    }
+    return 0;
+}
+
+static int32_t sqx_fs__write(SqHandle *h, SqVec *v) {
+    SqFile *f = (SqFile *)h;
+    pthread_mutex_lock(&f->lock);
+    int e = v ? sq_file_send(f->fd, v->data, v->len) : 0;
+    pthread_mutex_unlock(&f->lock);
+    return e;
+}
+
+static int32_t sqx_fs__seek(SqHandle *h, int64_t to) {
+    SqFile *f = (SqFile *)h;
+    if (to < 0) return EINVAL;
+    pthread_mutex_lock(&f->lock);
+    off_t r;
+    FS_TRY(r, lseek(f->fd, to, SEEK_SET));
+    int e = r < 0 ? errno : 0;
+    if (!e) f->start = f->end = 0;
+    pthread_mutex_unlock(&f->lock);
+    return e;
+}
+
+static int32_t sqx_fs__sync(SqHandle *h) {
+    SqFile *f = (SqFile *)h;
+    pthread_mutex_lock(&f->lock);
+    int r;
+    FS_TRY(r, fsync(f->fd));
+    int e = r ? errno : 0;
+    pthread_mutex_unlock(&f->lock);
+    return e;
+}
+
+// Whole-file writes can report delayed errors from close.
+static int32_t sqx_fs__store(SqStr path, SqVec *v, bool append) {
+    char *p = sq_cstr(path);
+    if (!p) return EINVAL;
+    int fd;
+    FS_TRY(fd, open(p, O_CLOEXEC | O_CREAT | O_WRONLY | (append ? O_APPEND : O_TRUNC), 0666));
+    int e = fd < 0 ? errno : 0;
+    free(p);
+    if (e) return e;
+    if (v) e = sq_file_send(fd, v->data, v->len);
+    if (close(fd) && !e) e = errno;
+    return e;
+}
+
+static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
+    char *p = sq_cstr(path);
+    if (!p) return EINVAL;
+    char *slash = strrchr(p, '/');
+    size_t n = slash ? (size_t)(slash + 1 - p) : 0;
+    char *tmp = sq_alloc(n + 40);
+    memcpy(tmp, p, n);
+    int fd, r, e = 0;
+    do {
+        static _Atomic uint64_t serial;
+        snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, (int)getpid(), atomic_fetch_add(&serial, 1));
+        if (!strcmp(tmp, p)) { fd = -1; errno = EEXIST; continue; }
+        FS_TRY(fd, open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600));
+    } while (fd < 0 && errno == EEXIST);
+    if (fd < 0) e = errno;
+    else {
+        if (v) e = sq_file_send(fd, v->data, v->len);
+        if (!e) { FS_TRY(r, fsync(fd)); if (r) e = errno; }
+        if (close(fd) && !e) e = errno;
+        if (!e) { FS_TRY(r, rename(tmp, p)); if (r) e = errno; }
+        if (e) FS_TRY(r, unlink(tmp));
+    }
+    free(tmp);
+    free(p);
+    return e;
+}
+
+static int32_t sqx_fs__stat(SqStr path, int64_t *size, double *time, int64_t *kind) {
+    char *p = sq_cstr(path);
+    if (!p) return EINVAL;
+    struct stat st;
+    int r;
+    FS_TRY(r, stat(p, &st));
+    int e = r ? errno : 0;
+    free(p);
+    if (e) return e;
+    *size = st.st_size;
+#ifdef __APPLE__
+    struct timespec t = st.st_mtimespec;
+#else
+    struct timespec t = st.st_mtim;
+#endif
+    *time = (double)t.tv_sec + t.tv_nsec * 1e-9;
+    *kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : 3;
+    return 0;
+}
+
+static int sq_fs_visit(int parent, const char *name, int mode, SqStr prefix, SqVec **out, int depth) {
+    int r;
+    if (depth > 256) return ELOOP;
+    if (mode && (depth || mode == 2)) {
+        struct stat st;
+        FS_TRY(r, fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW));
+        if (r) return errno;
+        if (!S_ISDIR(st.st_mode)) {
+            if (mode == 2) {
+                FS_TRY(r, unlinkat(parent, name, 0));
+                return r ? errno : 0;
+            }
+            sq_str_retain(prefix);
+            sq_vec_push(out, &prefix, &sq_t_str);
+            return 0;
+        }
+    }
+    int fd;
+    FS_TRY(fd, openat(parent, name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | (mode ? O_NOFOLLOW : 0)));
+    if (fd < 0) return errno;
+    DIR *dir;
+    do { dir = fdopendir(fd); } while (!dir && errno == EINTR);
+    if (!dir) { int e = errno; close(fd); return e; }
+    int e = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno == EINTR) continue;
+            e = errno;
+            break;
+        }
+        const char *s = entry->d_name;
+        if (!strcmp(s, ".") || !strcmp(s, "..")) continue;
+        SqStr child = SQ_LIT("");
+        if (mode != 2) {
+            size_t len = strlen(s);
+            if (!sq_utf8_ok((const uint8_t *)s, len)) { e = EILSEQ; break; }
+            if (depth) child = sq_str_concat(prefix, SQ_LIT("/"));
+            sq_str_append(&child, (SqStr){NULL, s, len});
+        }
+        if (!mode) sq_vec_push(out, &child, &sq_t_str);
+        else {
+            e = sq_fs_visit(fd, s, mode, child, out, depth + 1);
+            sq_str_drop(child);
+            if (e) break;
+        }
+    }
+    closedir(dir);
+    if (!e && mode == 2) {
+        FS_TRY(r, unlinkat(parent, name, AT_REMOVEDIR));
+        if (r) e = errno;
+    }
+    return e;
+}
+
+static int32_t sqx_fs__tree(SqStr path, int64_t mode, SqVec **out) {
+    char *p = sq_cstr(path);
+    if (!p) return EINVAL;
+    int parent = AT_FDCWD, e = 0;
+    char *name = p;
+    if (mode == 2) {
+        // Resolve each component separately, including the caller's path.
+        if (*p == '/') {
+            FS_TRY(parent, open("/", O_DIRECTORY | O_RDONLY | O_CLOEXEC));
+            if (parent < 0) e = errno;
+        }
+        char *save;
+        name = strtok_r(p, "/", &save);
+        while (!e && name) {
+            char *next = strtok_r(NULL, "/", &save);
+            if (!next) break;
+            int fd;
+            FS_TRY(fd, openat(parent, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+            if (fd < 0) { e = errno; break; }
+            if (parent >= 0) close(parent);
+            parent = fd;
+            name = next;
+        }
+        if (!name || !strcmp(name, ".") || !strcmp(name, "..")) e = EINVAL;
+    }
+    if (!e) e = sq_fs_visit(parent, name, mode, SQ_LIT(""), out, 0);
+    if (parent >= 0) close(parent);
+    free(p);
+    return e;
+}
+
+static int sq_fs_copy(const char *p, const char *q) {
+    int in, out, r, e = 0;
+    FS_TRY(in, open(p, O_RDONLY | O_CLOEXEC));
+    if (in < 0) return errno;
+    FS_TRY(out, open(q, O_WRONLY | O_CREAT | O_CLOEXEC, 0666));
+    if (out < 0) { e = errno; close(in); return e; }
+    struct stat a, b;
+    FS_TRY(r, fstat(in, &a));
+    if (!r) FS_TRY(r, fstat(out, &b));
+    if (r) e = errno;
+    else if (S_ISDIR(a.st_mode)) e = EISDIR;
+    else if (a.st_dev == b.st_dev && a.st_ino == b.st_ino) e = EINVAL;
+    else if (S_ISREG(b.st_mode)) {
+        FS_TRY(r, ftruncate(out, 0));
+        if (r) e = errno;
+    }
+    while (!e) {
+        char buf[16384];
+        ssize_t n;
+        FS_TRY(n, read(in, buf, sizeof buf));
+        if (n < 0) e = errno;
+        if (n <= 0) break;
+        e = sq_file_send(out, buf, n);
+    }
+    close(in);
+    if (close(out) && !e) e = errno;
+    return e;
+}
+
+static int sq_fs_mkdir(char *p) {
+    if (!*p) return ENOENT;
+    for (char *s = p + 1;; s++) {
+        if (*s && *s != '/') continue;
+        char c = *s;
+        *s = 0;
+        int r;
+        FS_TRY(r, mkdir(p, 0777));
+        if (r) {
+            if (errno != EEXIST) return errno;
+            struct stat st;
+            FS_TRY(r, stat(p, &st));
+            if (r) return errno;
+            if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+        }
+        if (!c) return 0;
+        *s = c;
+    }
+}
+
+static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
+    char *p = sq_cstr(path), *q = sq_cstr(other);
+    int r = 0, e = 0;
+    if (!p || !q) e = EINVAL;
+    else switch (op) {
+    case 0: e = sq_fs_mkdir(p); break;
+    case 1: FS_TRY(r, remove(p)); break;
+    case 2: FS_TRY(r, rename(p, q)); break;
+    case 3: e = sq_fs_copy(p, q); break;
+    case 4: FS_TRY(r, symlink(p, q)); break;
+    case 5: {
+        struct stat st;
+        FS_TRY(r, stat(p, &st));
+        if (!r) FS_TRY(r, chmod(p, (st.st_mode & 0777) | S_IXUSR));
+        break;
+    }
+    case 6: {
+        char buf[PATH_MAX];
+        ssize_t n;
+        FS_TRY(n, readlink(p, buf, sizeof buf));
+        if (n < 0) e = errno;
+        else if (n == sizeof buf) e = ENAMETOOLONG;
+        else if (!sq_utf8_ok((uint8_t *)buf, n)) e = EILSEQ;
+        else { sq_str_drop(*out); *out = sq_str_new(buf, n); }
+        break;
+    }
+    case 7: {
+#ifdef __APPLE__
+        char tmp[] = "/private/tmp/squid.XXXXXX";
+#else
+        char tmp[] = "/tmp/squid.XXXXXX";
+#endif
+        char *dir;
+        do {
+            memcpy(tmp + sizeof tmp - 7, "XXXXXX", 7);
+            dir = mkdtemp(tmp);
+        } while (!dir && errno == EINTR);
+        if (!dir) e = errno;
+        else { sq_str_drop(*out); *out = sq_str_new(tmp, strlen(tmp)); }
+        break;
+    }
+    }
+    if (r) e = errno;
+    free(p);
+    free(q);
+    return e;
+}
+#undef FS_TRY
