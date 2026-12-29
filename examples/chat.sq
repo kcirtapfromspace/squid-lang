@@ -1,0 +1,109 @@
+/// A WebSocket chat room in one file: open http://127.0.0.1:8080 in two tabs.
+import "std/env"
+import "std/http"
+import "std/task"
+import "std/ws"
+
+struct Client { id: i64, socket: ws.Socket }
+
+struct Room { next_id: i64 = 1, clients: Vec(Client) = [] }
+
+fn broadcast(room: task.Mutex(Room), line: str) !net !rand !thread !alloc {
+    let targets = room.with(|mut r| r.clients.map(|c| c.socket))
+    for sock in targets {
+        let _ = sock.send(line)
+    }
+}
+
+fn chat_handler(room: task.Mutex(Room), socket: ws.Socket) !net !rand !thread !alloc -> Result(unit) {
+    let id = room.with(|mut r| {
+        let id = r.next_id
+        r.next_id += 1
+        r.clients.push(Client { id, socket })
+        id
+    })
+    defer {
+        room.with(|mut r| {
+            r.clients = r.clients.filter(|c| c.id != id)
+        })
+        broadcast(room, "* user ${id} left")
+    }
+    broadcast(room, "* user ${id} joined")
+    while let .some(msg) = socket.receive()? {
+        match msg {
+            .text(t) => broadcast(room, "user ${id}: ${t}")
+            .binary(_) => {}
+        }
+    }
+    .ok
+}
+
+const PAGE = """
+    <!doctype html>
+    <meta charset="utf-8">
+    <title>Squid Chat</title>
+    <style>
+      body { font: 15px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+      #log { border: 1px solid #ccc; height: 22rem; overflow: auto; padding: .75rem; margin-bottom: .75rem; white-space: pre-wrap; }
+      form { display: flex; gap: .5rem; }
+      input { flex: 1; font: inherit; padding: .4rem .6rem; }
+      button { font: inherit; padding: .4rem 1rem; }
+    </style>
+    <h1>Squid Chat</h1>
+    <div id="log"></div>
+    <form id="f"><input id="m" autocomplete="off" placeholder="Say something..."><button>Send</button></form>
+    <script>
+      const log = document.getElementById("log");
+      const input = document.getElementById("m");
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(proto + "//" + location.host + "/chat");
+      const add = (line) => { log.textContent += line + "\n"; log.scrollTop = log.scrollHeight; };
+      ws.onmessage = (e) => add(e.data);
+      ws.onclose = () => add("* disconnected");
+      document.getElementById("f").onsubmit = (e) => {
+        e.preventDefault();
+        if (input.value && ws.readyState === 1) { ws.send(input.value); input.value = ""; }
+      };
+    </script>
+    """
+
+fn route(room: task.Mutex(Room), req: http.Incoming) !net !rand !thread !alloc -> http.Reply {
+    match req.segments() {
+        [] => http.html(200, PAGE)
+        ["chat"] => ws.accept(req, |socket| chat_handler(room, socket))
+        _ => http.text(404, "not found\n")
+    }
+}
+
+fn main() !io !net !rand !thread !proc !alloc -> Result(unit) {
+    let port = (env.get("PORT") ?? "8080").to_i64() ?? 8080
+    let room = task.Mutex.new(Room {})
+    let server = http.listen(http.Server { host: "127.0.0.1", port })?
+    print("http://127.0.0.1:${server.port()}/")
+    server.run(|req| route(room, req))?
+    .ok
+}
+
+test "chat broadcasts between clients" {
+    let room = task.Mutex.new(Room {})
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let port = server.port()
+    let srv = task.spawn(|| {
+        server.run(|req| route(room, req)).unwrap()
+    })
+    let a = ws.connect("ws://127.0.0.1:${port}/chat")?
+    assert_eq(a.receive()?, .some(.text("* user 1 joined")))
+    let b = ws.connect("ws://127.0.0.1:${port}/chat")?
+    assert_eq(a.receive()?, .some(.text("* user 2 joined")))
+    assert_eq(b.receive()?, .some(.text("* user 2 joined")))
+    a.send("hello")?
+    assert_eq(a.receive()?, .some(.text("user 1: hello")))
+    assert_eq(b.receive()?, .some(.text("user 1: hello")))
+    a.close(1000, "")?
+    assert_eq(a.receive()?, .none)
+    assert_eq(b.receive()?, .some(.text("* user 1 left")))
+    b.close(1000, "")?
+    assert_eq(b.receive()?, .none)
+    server.stop()
+    srv.join()
+}

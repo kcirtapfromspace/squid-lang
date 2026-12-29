@@ -1,0 +1,910 @@
+/// WebSocket client and server (RFC 6455). Does not offer or accept compression (`permessage-deflate`).
+
+import "std/bytes"
+import "std/hash"
+import "std/http"
+import "std/net"
+import "std/rand"
+import "std/url"
+
+const _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// A received WebSocket message.
+pub enum Message { text(str), binary(Vec(u8)) }
+
+/// A WebSocket error. `code` is the RFC 6455 close status code when the connection failed at the protocol level, or zero.
+pub struct WsError { message: str, code: i64 = 0 }
+
+/// The reason the operation failed.
+pub fn WsError.show(self: WsError) -> str { self.message }
+
+/// Settings for accepting a WebSocket upgrade.
+pub struct Accept {
+    /// Subprotocols the server speaks, in preference order. The first one the client also offers is chosen.
+    subprotocols: Vec(str) = []
+    /// Allowed `Origin` header values. Browsers attach cookies to cross-site WebSocket handshakes and do not
+    /// enforce CORS on them, so a server that uses cookies should list allowed origins here to prevent
+    /// cross-site WebSocket hijacking. Empty allows any origin.
+    origins: Vec(str) = []
+    /// Largest message accepted, in bytes. Default 1 MiB.
+    max_message: i64 = 1048576
+    /// Seconds of silence before the server pings an idle client. Zero disables keepalive pings.
+    ping_every: f64 = 30.0
+    /// Seconds to wait for the pong after a keepalive ping before closing the connection.
+    ping_timeout: f64 = 30.0
+}
+
+/// Settings for opening a WebSocket client connection.
+pub struct Connect {
+    /// Extra headers sent with the upgrade request.
+    headers: Vec(http.Header) = []
+    /// Subprotocols offered to the server, in preference order.
+    subprotocols: Vec(str) = []
+    /// Seconds to wait for connecting and the upgrade handshake. Zero waits without limit.
+    timeout: f64 = 30.0
+    /// Largest message accepted, in bytes. Default 1 MiB.
+    max_message: i64 = 1048576
+    /// Path to a PEM CA certificate bundle for `wss://`, overriding the system store when non-empty.
+    ca_file: str = ""
+}
+
+/// A WebSocket connection. Copies share the socket and may be used from several threads at once:
+/// one thread may receive while others send, and messages of several senders do not mix.
+pub struct Socket {
+    _h: handle
+    _tcp: Option(net.Conn)
+    _subprotocol: Option(str)
+    _is_client: bool
+    _max_message: i64
+}
+
+extern fn _conn_tcp() !alloc -> handle from "squid"
+extern fn _connect_tls(url: str, timeout: f64, ca_file: str, mut err: str) !net !alloc -> handle from "squid"
+extern fn _read_lock(h: handle) !net from "squid"
+extern fn _read_unlock(h: handle) !net from "squid"
+extern fn _write_lock(h: handle) !net from "squid"
+extern fn _write_unlock(h: handle) !net from "squid"
+extern fn _shutdown(h: handle) !net from "squid"
+extern fn _set_timeout(h: handle, seconds: f64) !net -> bool from "squid"
+extern fn _flags(h: handle) !net -> i64 from "squid"
+extern fn _mark_close_sent(h: handle) !net -> bool from "squid"
+extern fn _mark_close_received(h: handle) !net from "squid"
+extern fn _mark_activity(h: handle, is_pong: bool) !net from "squid"
+extern fn _mark_ping_sent(h: handle) !net from "squid"
+extern fn _buf_available(h: handle) !net -> i64 from "squid"
+extern fn _buf_push(h: handle, data: Vec(u8)) !net !alloc from "squid"
+extern fn _buf_take(h: handle, n: i64, mut out: Vec(u8)) !net !alloc -> bool from "squid"
+extern fn _buf_find_head(h: handle, limit: i64) !net -> i64 from "squid"
+extern fn _raw_fill(h: handle, mut err: str) !net !alloc -> i64 from "squid"
+extern fn _raw_write(h: handle, data: Vec(u8), mut err: str) !net !alloc -> bool from "squid"
+extern fn _flush_partial_close(h: handle, mut err: str) !net !alloc -> bool from "squid"
+extern fn _mask_in_place(mut data: Vec(u8), mask: Vec(u8)) !alloc from "squid"
+extern fn _append_masked(mut out: Vec(u8), payload: Vec(u8), mask: Vec(u8)) !alloc from "squid"
+extern fn _takeover(ping_every: f64, ping_timeout: f64, f: fn(handle) !any -> i64) !alloc -> handle from "squid"
+
+// ---- RFC 6455 helpers
+
+fn _is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' ||
+        b == '*' || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' ||
+        b == '`' || b == '|' || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+fn _is_header_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < 32 && b != '\t') || b == 127 { return false }
+    }
+    true
+}
+
+fn _header_values(headers: Vec(http.Header), name: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    for h in headers {
+        if h.name == name { out.push(h.value) }
+    }
+    out
+}
+
+fn _header_has_token(headers: Vec(http.Header), name: str, token: str) !alloc -> bool {
+    for h in headers {
+        if h.name != name { continue }
+        for part in h.value.split(",") {
+            if part.trim().lower() == token { return true }
+        }
+    }
+    false
+}
+
+fn _valid_key(key: str) !alloc -> bool {
+    if key.len() != 24 || !key.ends_with("==") { return false }
+    if key.contains("-") || key.contains("_") { return false }
+    match bytes.from_base64(key) {
+        .ok(raw) => raw.len() == 16
+        .err(_) => false
+    }
+}
+
+fn _accept_key(key: str) !alloc -> str {
+    bytes.base64(hash.sha1((key + _GUID).bytes()))
+}
+
+fn _valid_close_code(code: i64) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+}
+
+// Incremental RFC 3629 UTF-8 checker so fragmented text fails as soon as an invalid byte arrives.
+struct Utf8 { need: i64 = 0, lo: u8 = 0x80, hi: u8 = 0xbf }
+
+fn Utf8.feed(mut self: Utf8, data: Vec(u8)) -> bool {
+    for b in data {
+        if self.need > 0 {
+            if b < self.lo || b > self.hi { return false }
+            self.need -= 1
+            self.lo = 0x80
+            self.hi = 0xbf
+        } else if b <= 0x7f {
+            continue
+        } else if b >= 0xc2 && b <= 0xdf {
+            self.need = 1
+            self.lo = 0x80
+            self.hi = 0xbf
+        } else if b == 0xe0 {
+            self.need = 2
+            self.lo = 0xa0
+            self.hi = 0xbf
+        } else if (b >= 0xe1 && b <= 0xec) || b == 0xee || b == 0xef {
+            self.need = 2
+            self.lo = 0x80
+            self.hi = 0xbf
+        } else if b == 0xed {
+            self.need = 2
+            self.lo = 0x80
+            self.hi = 0x9f
+        } else if b == 0xf0 {
+            self.need = 3
+            self.lo = 0x90
+            self.hi = 0xbf
+        } else if b >= 0xf1 && b <= 0xf3 {
+            self.need = 3
+            self.lo = 0x80
+            self.hi = 0xbf
+        } else if b == 0xf4 {
+            self.need = 3
+            self.lo = 0x80
+            self.hi = 0x8f
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn _build_frame(opcode: u8, payload: Vec(u8), mask: Option(Vec(u8))) !alloc -> Vec(u8) {
+    let n = payload.len()
+    let masked = mask.is_some()
+    let hdr_len = 2 + (if n <= 125 { 0 } else if n <= 65535 { 2 } else { 8 }) + (if masked { 4 } else { 0 })
+    let out: Vec(u8) = []
+    out.reserve(hdr_len + n)
+    out.push(0x80 | opcode)
+    let mask_bit: u8 = if masked { 0x80 } else { 0 }
+    if n <= 125 {
+        out.push(mask_bit | n.to_u8())
+    } else if n <= 65535 {
+        out.push(mask_bit | 126)
+        bytes.put_u16_be(mut out, n.to_u16())
+    } else {
+        out.push(mask_bit | 127)
+        bytes.put_u64_be(mut out, n.to_u64())
+    }
+    match mask {
+        .some(m) => {
+            out.extend(m)
+            _append_masked(mut out, payload, m)
+        }
+        .none => out.extend(payload)
+    }
+    out
+}
+
+// ---- server handshake
+
+/// Checks a WebSocket upgrade request and returns a 101 reply with default settings, or 400/426 on failure.
+pub fn accept(req: http.Incoming, handler: fn(Socket) !any -> Result(unit)) !net !alloc -> http.Reply {
+    accept_with(req, Accept {}, handler)
+}
+
+/// Checks a WebSocket upgrade request with explicit settings.
+pub fn accept_with(req: http.Incoming, options: Accept, handler: fn(Socket) !any -> Result(unit)) !net !alloc -> http.Reply {
+    if req.method != "GET" { return http.text(400, "WebSocket requires GET") }
+    if req.header("host").is_none() { return http.text(400, "missing Host header") }
+    if !_header_has_token(req.headers, "upgrade", "websocket") {
+        return http.text(400, "missing or invalid Upgrade header")
+    }
+    if !_header_has_token(req.headers, "connection", "upgrade") {
+        return http.text(400, "missing or invalid Connection header")
+    }
+    let versions = _header_values(req.headers, "sec-websocket-version")
+    if versions.len() != 1 || versions[0].trim() != "13" {
+        return http.text(426, "unsupported WebSocket version").with_header("Sec-WebSocket-Version", "13")
+    }
+    let keys = _header_values(req.headers, "sec-websocket-key")
+    if keys.len() != 1 || !_valid_key(keys[0].trim()) {
+        return http.text(400, "invalid Sec-WebSocket-Key")
+    }
+    if !options.origins.is_empty() {
+        let .some(origin) = req.header("origin") else { return http.text(403, "missing Origin header") }
+        let low = origin.trim().lower()
+        let allowed = false
+        for o in options.origins {
+            if o.trim().lower() == low {
+                allowed = true
+                break
+            }
+        }
+        if !allowed { return http.text(403, "origin not allowed") }
+    }
+    let offered: Vec(str) = []
+    for raw in _header_values(req.headers, "sec-websocket-protocol") {
+        for part in raw.split(",") {
+            let p = part.trim()
+            if !_is_token(p) { return http.text(400, "invalid Sec-WebSocket-Protocol") }
+            offered.push(p)
+        }
+    }
+    let chosen: Option(str) = .none
+    if !options.subprotocols.is_empty() && !offered.is_empty() {
+        for p in options.subprotocols {
+            if offered.contains(p) {
+                chosen = .some(p)
+                break
+            }
+        }
+    }
+    if options.max_message < 0 { return http.text(500, "invalid max_message") }
+    if !options.ping_every.is_finite() || options.ping_every < 0.0 || !options.ping_timeout.is_finite() || options.ping_timeout < 0.0 {
+        return http.text(500, "invalid ping settings")
+    }
+    let reply_headers = [
+        http.Header { name: "Upgrade", value: "websocket" },
+        http.Header { name: "Sec-WebSocket-Accept", value: _accept_key(keys[0].trim()) },
+    ]
+    if let .some(p) = chosen {
+        reply_headers.push(http.Header { name: "Sec-WebSocket-Protocol", value: p })
+    }
+    let max_msg = options.max_message
+    let sub = chosen
+    let takeover = _takeover(options.ping_every, options.ping_timeout, |h| {
+        let sock = Socket { _h: h, _tcp: .none, _subprotocol: sub, _is_client: false, _max_message: max_msg }
+        match handler(sock) {
+            .ok(_) => {
+                sock._finish_server(1000)
+                0
+            }
+            .err(_) => {
+                sock._finish_server(1011)
+                1
+            }
+        }
+    })
+    http.upgrade(reply_headers, takeover)
+}
+
+// ---- client handshake
+
+fn _raw_target(address: str) !alloc -> str {
+    let .some(after_scheme) = address.split_once("://") else { return "/" }
+    let rest = after_scheme.after
+    if let .some(before_hash) = rest.split_once("#") { rest = before_hash.before }
+    if let .some(i) = rest.find("/") { return rest[i..rest.len()] }
+    if let .some(i) = rest.find("?") { return "/" + rest[i..rest.len()] }
+    "/"
+}
+
+/// Connects to a `ws://` or `wss://` URL with default settings.
+pub fn connect(address: str) !net !rand !alloc -> Result(Socket, WsError) {
+    connect_with(address, Connect {})
+}
+
+/// Connects to a `ws://` or `wss://` URL with explicit settings.
+pub fn connect_with(address: str, options: Connect) !net !rand !alloc -> Result(Socket, WsError) {
+    if !options.timeout.is_finite() || options.timeout < 0.0 {
+        return .err(WsError { message: "invalid timeout" })
+    }
+    if options.max_message < 0 { return .err(WsError { message: "invalid max_message" }) }
+    let parsed = match url.parse(address) {
+        .ok(u) => u
+        .err(e) => return .err(WsError { message: "invalid URL: ${e}" })
+    }
+    let scheme = parsed.scheme.lower()
+    if scheme != "ws" && scheme != "wss" {
+        return .err(WsError { message: "URL must use ws:// or wss://" })
+    }
+    if !parsed.fragment.is_empty() {
+        return .err(WsError { message: "WebSocket URL must not have a fragment" })
+    }
+    let tls = scheme == "wss"
+    let default_port = if tls { 443 } else { 80 }
+    let port = parsed.port ?? default_port
+    if port <= 0 || port > 65535 { return .err(WsError { message: "port out of range" }) }
+
+    let has_custom_host = false
+    for h in options.headers {
+        if !_is_token(h.name) || !_is_header_value(h.value) {
+            return .err(WsError { message: "invalid header: ${h.name}" })
+        }
+        let low = h.name.lower()
+        if low == "upgrade" || low == "connection" || low == "sec-websocket-key" ||
+        low == "sec-websocket-version" || low == "sec-websocket-extensions" ||
+        low == "sec-websocket-protocol" {
+            return .err(WsError { message: "cannot override handshake header: ${h.name}" })
+        }
+        if low == "host" { has_custom_host = true }
+    }
+    let seen_proto: HashSet(str) = HashSet.new()
+    for p in options.subprotocols {
+        if !_is_token(p) { return .err(WsError { message: "invalid subprotocol: ${p}" }) }
+        if seen_proto.contains(p) { return .err(WsError { message: "duplicate subprotocol: ${p}" }) }
+        seen_proto.insert(p)
+    }
+
+    let key_bytes = rand.bytes(16)
+    if key_bytes.len() != 16 { return .err(WsError { message: "random bytes unavailable" }) }
+    let key = bytes.base64(key_bytes)
+    let expected = _accept_key(key)
+
+    let target = _raw_target(address)
+    let host_hdr = if port == default_port { parsed.host } else { "${parsed.host}:${port}" }
+    let req = "GET ${target} HTTP/1.1\r\n"
+    if !has_custom_host { req += "Host: ${host_hdr}\r\n" }
+    req += "Upgrade: websocket\r\n"
+    req += "Connection: Upgrade\r\n"
+    req += "Sec-WebSocket-Key: ${key}\r\n"
+    req += "Sec-WebSocket-Version: 13\r\n"
+    if !options.subprotocols.is_empty() {
+        let joined = options.subprotocols.join(", ")
+        req += "Sec-WebSocket-Protocol: ${joined}\r\n"
+    }
+    for h in options.headers {
+        req += "${h.name}: ${h.value}\r\n"
+    }
+    req += "\r\n"
+
+    let tcp: Option(net.Conn) = .none
+    let h = if tls {
+        let tls_url = "https://${parsed.host}:${port}/"
+        let err = ""
+        let raw = _connect_tls(tls_url, options.timeout, options.ca_file, mut err)
+        if !err.is_empty() { return .err(WsError { message: err }) }
+        if options.timeout > 0.0 { let _ = _set_timeout(raw, options.timeout) }
+        raw
+    } else {
+        let connect_host = parsed.host
+        if connect_host.starts_with("[") && connect_host.ends_with("]") {
+            connect_host = connect_host[1..connect_host.len() - 1]
+        }
+        let conn = match net.connect(connect_host, port, options.timeout) {
+            .ok(c) => c
+            .err(e) => return .err(WsError { message: "${e}" })
+        }
+        if options.timeout > 0.0 {
+            if let .err(e) = conn.set_timeout(options.timeout) {
+                let _ = conn.close()
+                return .err(WsError { message: "${e}" })
+            }
+        }
+        tcp = .some(conn)
+        _conn_tcp()
+    }
+
+    let sock = Socket { _h: h, _tcp: tcp, _subprotocol: .none, _is_client: true, _max_message: options.max_message }
+    if let .err(e) = sock._write_raw_unlocked(req.bytes()) {
+        sock._shutdown_stream()
+        return .err(e)
+    }
+
+    // Read HTTP response headers without losing any WebSocket frames that arrived right after.
+    let head_len = -1
+    while head_len < 0 {
+        let found = _buf_find_head(h, 65536)
+        if found == -2 {
+            sock._shutdown_stream()
+            return .err(WsError { message: "handshake response headers too large" })
+        }
+        if found > 0 {
+            head_len = found
+            break
+        }
+        match sock._fill_once() {
+            .ok(0) => {
+                sock._shutdown_stream()
+                return .err(WsError { message: "connection closed during handshake" })
+            }
+            .ok(_) => continue
+            .err(e) => {
+                sock._shutdown_stream()
+                return .err(e)
+            }
+        }
+    }
+    let head_bytes: Vec(u8) = []
+    let _ = _buf_take(h, head_len, mut head_bytes)
+    let head_text = str.from_utf8_lossy(head_bytes)
+    let lines = head_text.lines()
+    if lines.is_empty() {
+        sock._shutdown_stream()
+        return .err(WsError { message: "empty handshake response" })
+    }
+    let status_line = lines[0]
+    let status_parts = status_line.split(" ")
+    if status_parts.len() < 2 || !status_parts[0].starts_with("HTTP/1.") || status_parts[0] == "HTTP/1.0" {
+        sock._shutdown_stream()
+        return .err(WsError { message: "invalid HTTP status line: ${status_line}" })
+    }
+    if status_parts[1] != "101" {
+        sock._shutdown_stream()
+        return .err(WsError { message: "handshake rejected: ${status_line}" })
+    }
+    let resp_headers: Vec(http.Header) = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { break }
+        let .some(pair) = line.split_once(":") else {
+            sock._shutdown_stream()
+            return .err(WsError { message: "malformed handshake header" })
+        }
+        let name = pair.before.trim().lower()
+        let value = pair.after.trim()
+        resp_headers.push(http.Header { name, value })
+    }
+    if !_header_has_token(resp_headers, "upgrade", "websocket") {
+        sock._shutdown_stream()
+        return .err(WsError { message: "missing Upgrade: websocket in handshake" })
+    }
+    if !_header_has_token(resp_headers, "connection", "upgrade") {
+        sock._shutdown_stream()
+        return .err(WsError { message: "missing Connection: Upgrade in handshake" })
+    }
+    let accepts = _header_values(resp_headers, "sec-websocket-accept")
+    if accepts.len() != 1 || accepts[0] != expected {
+        sock._shutdown_stream()
+        return .err(WsError { message: "invalid Sec-WebSocket-Accept" })
+    }
+    if !_header_values(resp_headers, "sec-websocket-extensions").is_empty() {
+        sock._shutdown_stream()
+        return .err(WsError { message: "server negotiated unrequested WebSocket extension" })
+    }
+    let protos = _header_values(resp_headers, "sec-websocket-protocol")
+    if protos.len() > 1 {
+        sock._shutdown_stream()
+        return .err(WsError { message: "multiple Sec-WebSocket-Protocol headers" })
+    }
+    if protos.len() == 1 {
+        let p = protos[0]
+        if !options.subprotocols.contains(p) {
+            sock._shutdown_stream()
+            return .err(WsError { message: "server chose unrequested subprotocol: ${p}" })
+        }
+        sock._subprotocol = .some(p)
+    }
+
+    // Clear handshake timeout so subsequent operations wait normally unless the caller sets one.
+    if options.timeout > 0.0 {
+        let _ = sock.set_timeout(0.0)
+    }
+    .ok(sock)
+}
+
+// ---- Socket transport helpers
+
+fn Socket._shutdown_stream(self: Socket) !net !alloc {
+    _shutdown(self._h)
+    if let .some(conn) = self._tcp { let _ = conn.close() }
+}
+
+fn Socket._write_raw_unlocked(self: Socket, data: Vec(u8)) !net !alloc -> Result(unit, WsError) {
+    match self._tcp {
+        .some(conn) => match conn.write(data) {
+            .ok(_) => .ok
+            .err(e) => .err(WsError { message: "${e}" })
+        }
+        .none => {
+            let err = ""
+            if _raw_write(self._h, data, mut err) { .ok } else { .err(WsError { message: err }) }
+        }
+    }
+}
+
+/// Returns 1 if more bytes were buffered, 0 on EOF, 3 on server stop, 4 on ping due.
+fn Socket._fill_once(self: Socket) !net !alloc -> Result(i64, WsError) {
+    match self._tcp {
+        .some(conn) => match conn.read(32768) {
+            .ok(chunk) => {
+                if chunk.is_empty() { return .ok(0) }
+                _buf_push(self._h, chunk)
+                .ok(1)
+            }
+            .err(e) => .err(WsError { message: "${e}" })
+        }
+        .none => {
+            let err = ""
+            match _raw_fill(self._h, mut err) {
+                0 => .ok(1)
+                1 => .ok(0)
+                2 => .err(WsError { message: "read timed out" })
+                3 => .ok(3)
+                4 => .ok(4)
+                5 => .err(WsError { message: "keepalive ping timed out" })
+                _ => .err(WsError { message: err })
+            }
+        }
+    }
+}
+
+fn Socket._send_unmasked_close(self: Socket, code: i64) !net !alloc {
+    _write_lock(self._h)
+    defer _write_unlock(self._h)
+    if _mark_close_sent(self._h) {
+        let payload: Vec(u8) = [((code >> 8) & 255).to_u8(), (code & 255).to_u8()]
+        let frame = _build_frame(8, payload, .none)
+        let _ = self._write_raw_unlocked(frame)
+    } else {
+        let err = ""
+        let _ = _flush_partial_close(self._h, mut err)
+    }
+}
+
+fn Socket._finish_server(self: Socket, code: i64) !net !alloc {
+    let f = _flags(self._h)
+    if (f & 1) == 0 && (f & 4) == 0 && (f & 16) == 0 {
+        self._send_unmasked_close(code)
+    }
+    self._shutdown_stream()
+}
+
+fn Socket._send_frame(self: Socket, opcode: u8, payload: Vec(u8)) !net !rand !alloc -> Result(unit, WsError) {
+    let mask: Option(Vec(u8)) = if self._is_client {
+        let m = rand.bytes(4)
+        if m.len() != 4 { return .err(WsError { message: "random bytes unavailable" }) }
+        .some(m)
+    } else { .none }
+    let frame = _build_frame(opcode, payload, mask)
+    _write_lock(self._h)
+    defer _write_unlock(self._h)
+    if (_flags(self._h) & 5) != 0 {
+        return .err(WsError { message: "connection closed" })
+    }
+    self._write_raw_unlocked(frame)
+}
+
+fn Socket._send_close_frame(self: Socket, code: i64, reason: str) !net !rand !alloc -> Result(unit, WsError) {
+    let payload: Vec(u8) = [((code >> 8) & 255).to_u8(), (code & 255).to_u8()]
+    payload.extend(reason.bytes())
+    let mask: Option(Vec(u8)) = if self._is_client {
+        let m = rand.bytes(4)
+        if m.len() != 4 { return .err(WsError { message: "random bytes unavailable" }) }
+        .some(m)
+    } else { .none }
+    let frame = _build_frame(8, payload, mask)
+    _write_lock(self._h)
+    defer _write_unlock(self._h)
+    if !_mark_close_sent(self._h) { return .ok }
+    self._write_raw_unlocked(frame)
+}
+
+fn Socket._fail(self: Socket, code: i64, message: str) !net !rand !alloc -> Result(Option(Message), WsError) {
+    let _ = self._send_close_frame(code, "")
+    self._shutdown_stream()
+    .err(WsError { message, code })
+}
+
+/// Reads exactly `n` bytes while handling server stop and keepalive pings.
+/// Returns `.ok(.some(data))`, or `.ok(.none)` on EOF before any byte of this call (when `allow_eof` is true).
+fn Socket._read_exact(self: Socket, n: i64, allow_eof: bool) !net !rand !alloc -> Result(Option(Vec(u8)), WsError) {
+    if n == 0 { return .ok(.some([])) }
+    let out: Vec(u8) = []
+    while !_buf_take(self._h, n, mut out) {
+        let have_before = _buf_available(self._h)
+        match self._fill_once()? {
+            1 => continue
+            0 => {
+                if allow_eof && have_before == 0 { return .ok(.none) }
+                if (_flags(self._h) & 17) != 0 { return .ok(.none) }
+                self._shutdown_stream()
+                return .err(WsError { message: "unexpected end of stream", code: 1006 })
+            }
+            3 => {
+                // Server is stopping: notify peer with 1001 and keep waiting for its Close frame.
+                self._send_unmasked_close(1001)
+            }
+            4 => {
+                // Server idle keepalive ping.
+                if let .err(e) = self._send_frame(9, []) {
+                    self._shutdown_stream()
+                    return .err(e)
+                }
+                _mark_ping_sent(self._h)
+            }
+            _ => continue
+        }
+    }
+    .ok(.some(out))
+}
+
+// ---- public Socket methods
+
+/// The negotiated subprotocol, if any.
+pub fn Socket.subprotocol(self: Socket) -> Option(str) { self._subprotocol }
+
+/// Seconds to wait for progress on reads and writes. Zero disables the timeout.
+pub fn Socket.set_timeout(self: Socket, seconds: f64) !net !alloc -> Result(unit, WsError) {
+    if !seconds.is_finite() || seconds < 0.0 { return .err(WsError { message: "invalid timeout" }) }
+    match self._tcp {
+        .some(conn) => match conn.set_timeout(seconds) {
+            .ok(_) => .ok
+            .err(e) => .err(WsError { message: "${e}" })
+        }
+        .none => {
+            if _set_timeout(self._h, seconds) { .ok } else { .err(WsError { message: "invalid timeout" }) }
+        }
+    }
+}
+
+/// Sends a UTF-8 text message.
+pub fn Socket.send(self: Socket, text: str) !net !rand !alloc -> Result(unit, WsError) {
+    self._send_frame(1, text.bytes())
+}
+
+/// Sends a binary message.
+pub fn Socket.send_bytes(self: Socket, data: Vec(u8)) !net !rand !alloc -> Result(unit, WsError) {
+    self._send_frame(2, data)
+}
+
+/// Sends a Ping control frame. Payload must be at most 125 bytes.
+pub fn Socket.ping(self: Socket, data: Vec(u8)) !net !rand !alloc -> Result(unit, WsError) {
+    if data.len() > 125 { return .err(WsError { message: "ping payload exceeds 125 bytes" }) }
+    self._send_frame(9, data)
+}
+
+/// Sends a Close frame with an RFC 6455 status code and UTF-8 reason (at most 123 bytes). Safe to call twice.
+pub fn Socket.close(self: Socket, code: i64, reason: str) !net !rand !alloc -> Result(unit, WsError) {
+    if !_valid_close_code(code) { return .err(WsError { message: "invalid close code: ${code}" }) }
+    if reason.len() > 123 { return .err(WsError { message: "close reason exceeds 123 bytes" }) }
+    self._send_close_frame(code, reason)
+}
+
+/// Receives the next message, or `.none` after a proper close. Answers pings and closes automatically,
+/// joins fragments, and checks UTF-8, masking, reserved bits, control frame rules and size limits.
+pub fn Socket.receive(self: Socket) !net !rand !alloc -> Result(Option(Message), WsError) {
+    _read_lock(self._h)
+    defer _read_unlock(self._h)
+    let flags = _flags(self._h)
+    if (flags & 2) != 0 { return .ok(.none) }
+    if (flags & 16) != 0 { return .ok(.none) }
+
+    let frag_op: u8 = 0
+    let frag_buf: Vec(u8) = []
+    let utf8 = Utf8 {}
+
+    while true {
+        let .some(head) = self._read_exact(2, frag_op == 0)? else {
+            let f = _flags(self._h)
+            if (f & 17) != 0 {
+                self._shutdown_stream()
+                return .ok(.none)
+            }
+            self._shutdown_stream()
+            return .err(WsError { message: "unexpected end of stream", code: 1006 })
+        }
+        let b0 = head[0]
+        let b1 = head[1]
+        let fin = (b0 & 0x80) != 0
+        let rsv = b0 & 0x70
+        let op = b0 & 0x0f
+        let masked = (b1 & 0x80) != 0
+        let len7 = (b1 & 0x7f).to_i64()
+
+        if rsv != 0 { return self._fail(1002, "non-zero reserved bits") }
+        if self._is_client && masked { return self._fail(1002, "server sent a masked frame") }
+        if !self._is_client && !masked { return self._fail(1002, "client sent an unmasked frame") }
+
+        let is_control = op >= 8
+        if op > 10 || (op >= 3 && op <= 7) { return self._fail(1002, "unknown opcode") }
+        if is_control && !fin { return self._fail(1002, "fragmented control frame") }
+        if is_control && len7 > 125 { return self._fail(1002, "control frame payload exceeds 125 bytes") }
+
+        let plen = len7
+        if len7 == 126 {
+            let .some(ext) = self._read_exact(2, false)? else {
+                return .err(WsError { message: "unexpected end of stream", code: 1006 })
+            }
+            plen = ((ext[0].to_i64() << 8) | ext[1].to_i64())
+            if plen < 126 { return self._fail(1002, "non-minimal 16-bit payload length") }
+        } else if len7 == 127 {
+            let .some(ext) = self._read_exact(8, false)? else {
+                return .err(WsError { message: "unexpected end of stream", code: 1006 })
+            }
+            if (ext[0] & 0x80) != 0 { return self._fail(1002, "payload length MSB must be zero") }
+            let raw_len = bytes.read_u64_be(ext, 0) ?? 0
+            if raw_len < 65536 { return self._fail(1002, "non-minimal 64-bit payload length") }
+            if raw_len > self._max_message.to_u64() {
+                return self._fail(1009, "message exceeds limit of ${self._max_message} bytes")
+            }
+            plen = raw_len.to_i64()
+        }
+
+        if !is_control && (plen > self._max_message || frag_buf.len() + plen > self._max_message) {
+            return self._fail(1009, "message exceeds limit of ${self._max_message} bytes")
+        }
+
+        let mask_key: Vec(u8) = []
+        if masked {
+            let .some(mk) = self._read_exact(4, false)? else {
+                return .err(WsError { message: "unexpected end of stream", code: 1006 })
+            }
+            mask_key = mk
+        }
+
+        let .some(payload) = self._read_exact(plen, false)? else {
+            return .err(WsError { message: "unexpected end of stream", code: 1006 })
+        }
+        if masked && !payload.is_empty() {
+            _mask_in_place(mut payload, mask_key)
+        }
+        _mark_activity(self._h, op == 10)
+
+        if op == 8 {
+            if payload.len() == 1 { return self._fail(1002, "invalid 1-byte close payload") }
+            let reply_code = 1000
+            if payload.len() >= 2 {
+                let code = (payload[0].to_i64() << 8) | payload[1].to_i64()
+                if !_valid_close_code(code) { return self._fail(1002, "invalid close code ${code}") }
+                if payload.len() > 2 && str.from_utf8(payload[2..payload.len()]).is_none() {
+                    return self._fail(1007, "invalid UTF-8 in close reason")
+                }
+                reply_code = code
+            }
+            _mark_close_received(self._h)
+            let _ = self._send_close_frame(reply_code, "")
+            self._shutdown_stream()
+            return .ok(.none)
+        }
+        if op == 9 {
+            // Answer Ping with Pong unless we have already sent Close.
+            if (_flags(self._h) & 1) == 0 {
+                self._send_frame(10, payload)?
+            }
+            continue
+        }
+        if op == 10 {
+            continue
+        }
+
+        // Data frame: continuation (0), text (1), or binary (2).
+        if frag_op == 0 {
+            if op == 0 { return self._fail(1002, "unexpected continuation frame") }
+            if fin {
+                if op == 1 {
+                    let .some(t) = str.from_utf8(payload) else {
+                        return self._fail(1007, "invalid UTF-8 in text message")
+                    }
+                    return .ok(.some(.text(t)))
+                }
+                return .ok(.some(.binary(payload)))
+            }
+            frag_op = op
+            if frag_op == 1 && !utf8.feed(payload) {
+                return self._fail(1007, "invalid UTF-8 in text fragment")
+            }
+            frag_buf = payload
+        } else {
+            if op != 0 { return self._fail(1002, "data frame started before fragmented message ended") }
+            if frag_op == 1 && !utf8.feed(payload) {
+                return self._fail(1007, "invalid UTF-8 in text fragment")
+            }
+            frag_buf.extend(payload)
+            if fin {
+                if frag_op == 1 {
+                    if utf8.need != 0 { return self._fail(1007, "incomplete UTF-8 sequence at end of text message") }
+                    let .some(t) = str.from_utf8(frag_buf) else {
+                        return self._fail(1007, "invalid UTF-8 in text message")
+                    }
+                    return .ok(.some(.text(t)))
+                }
+                return .ok(.some(.binary(frag_buf)))
+            }
+        }
+    }
+}
+
+test "RFC 6455 handshake key and validation" {
+    assert_eq(_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert(_valid_key("dGhlIHNhbXBsZSBub25jZQ=="))
+    assert(!_valid_key("not-a-valid-key"))
+    assert(!_valid_key("dGhlIHNhbXBsZSBub25jZQ"))
+    assert(!_valid_key("dGhlIHNhbXBsZSBub25j-Q=="))
+    assert(_valid_close_code(1000) && _valid_close_code(1001) && _valid_close_code(3000) && _valid_close_code(4999))
+    assert(!_valid_close_code(999) && !_valid_close_code(1004) && !_valid_close_code(1005) && !_valid_close_code(1006))
+    assert(!_valid_close_code(1015) && !_valid_close_code(2999) && !_valid_close_code(5000))
+}
+
+test "accept checks headers, version, origin and subprotocols" {
+    let base = http.Incoming {
+        method: "GET"
+        raw_path: "/chat"
+        path: "/chat"
+        query: []
+        headers: [
+            http.Header { name: "host", value: "example.com" },
+            http.Header { name: "upgrade", value: "websocket" },
+            http.Header { name: "connection", value: "keep-alive, Upgrade" },
+            http.Header { name: "sec-websocket-version", value: "13" },
+            http.Header { name: "sec-websocket-key", value: "dGhlIHNhbXBsZSBub25jZQ==" },
+            http.Header { name: "origin", value: "https://app.example" },
+            http.Header { name: "sec-websocket-protocol", value: "chat, superchat" },
+        ]
+        body: []
+    }
+    let ok_reply = accept_with(base, Accept { subprotocols: ["superchat", "chat"], origins: ["https://app.example"] }, |_s| .ok)
+    assert_eq(ok_reply.status, 101)
+    assert_eq(ok_reply.headers, [
+        http.Header { name: "Upgrade", value: "websocket" },
+        http.Header { name: "Sec-WebSocket-Accept", value: "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" },
+        http.Header { name: "Sec-WebSocket-Protocol", value: "superchat" },
+    ])
+
+    let wrong_origin = accept_with(base, Accept { origins: ["https://other.example"] }, |_s| .ok)
+    assert_eq(wrong_origin.status, 403)
+
+    let bad_method = base
+    bad_method.method = "POST"
+    assert_eq(accept(bad_method, |_s| .ok).status, 400)
+
+    let bad_ver = base
+    bad_ver.headers[3] = http.Header { name: "sec-websocket-version", value: "8" }
+    let r426 = accept(bad_ver, |_s| .ok)
+    assert_eq(r426.status, 426)
+}
+
+test "loopback echo, binary, ping, subprotocol and clean close" {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let port = server.port()
+    let c = net.connect("127.0.0.1", port, 2.0)?
+    c.write_text("GET /trigger HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    server.run(|req| match req.segments() {
+        ["ws"] => accept_with(req, Accept { subprotocols: ["echo"] }, |socket| {
+            assert_eq(socket.subprotocol(), .some("echo"))
+            while let .some(msg) = socket.receive()? {
+                match msg {
+                    .text(t) => socket.send(t)?
+                    .binary(b) => socket.send_bytes(b)?
+                }
+            }
+            .ok
+        })
+        ["trigger"] => {
+            let client = connect_with("ws://127.0.0.1:${port}/ws", Connect { subprotocols: ["echo", "other"], timeout: 5.0 }).unwrap()
+            assert_eq(client.subprotocol(), .some("echo"))
+            client.send("hello world").unwrap()
+            assert_eq(client.receive().unwrap(), .some(.text("hello world")))
+            let bin: Vec(u8) = [0, 1, 2, 254, 255]
+            client.send_bytes(bin).unwrap()
+            assert_eq(client.receive().unwrap(), .some(.binary(bin)))
+            client.ping("ok".bytes()).unwrap()
+            client.send("after ping").unwrap()
+            assert_eq(client.receive().unwrap(), .some(.text("after ping")))
+            client.close(1000, "done").unwrap()
+            assert_eq(client.receive().unwrap(), .none)
+            server.stop()
+            http.empty(204)
+        }
+        _ => http.empty(404)
+    })?
+}

@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""End-to-end WebSocket tests against raw Python client and server implementations (stdlib only)."""
+import base64
+import concurrent.futures
+import contextlib
+import hashlib
+import os
+from pathlib import Path
+import resource
+import select
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+SERVER_SQ = """
+import "std/env"
+import "std/http"
+import "std/task"
+import "std/ws"
+
+fn main() !io !net !rand !thread !proc !alloc -> Result(unit) {
+    let ping_every = (env.get("WS_PING_EVERY") ?? "30.0").to_f64() ?? 30.0
+    let ping_timeout = (env.get("WS_PING_TIMEOUT") ?? "30.0").to_f64() ?? 30.0
+    let max_msg = (env.get("WS_MAX_MSG") ?? "1048576").to_i64() ?? 1048576
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 4 })?
+    eprint(server.port())
+    server.run(|req| match req.segments() {
+        ["http"] => http.text(200, "ok")
+        ["stop"] => {
+            server.stop()
+            http.text(200, "stopping")
+        }
+        ["echo"] => ws.accept_with(req, ws.Accept {
+            max_message: max_msg
+            ping_every: ping_every
+            ping_timeout: ping_timeout
+        }, |socket| {
+            while let .some(msg) = socket.receive()? {
+                match msg {
+                    .text(t) => socket.send(t)?
+                    .binary(b) => socket.send_bytes(b)?
+                }
+            }
+            .ok
+        })
+        ["origin"] => ws.accept_with(req, ws.Accept {
+            origins: ["https://good.example"]
+            subprotocols: ["chat", "json"]
+        }, |socket| {
+            socket.send(socket.subprotocol() ?? "none")?
+            while let .some(msg) = socket.receive()? {
+                match msg {
+                    .text(t) => socket.send(t)?
+                    .binary(b) => socket.send_bytes(b)?
+                }
+            }
+            .ok
+        })
+        ["multi"] => ws.accept(req, |socket| {
+            let writers = ["A", "B", "C", "D"].map(|ch| task.spawn(|| {
+                for _ in 0..25 {
+                    let _ = socket.send(ch.repeat(4096))
+                }
+            }))
+            for w in writers { w.join() }
+            socket.close(1000, "done")?
+            while let .some(_) = socket.receive()? {}
+            .ok
+        })
+        ["timeout"] => ws.accept(req, |socket| {
+            socket.set_timeout(0.15)?
+            match socket.receive() {
+                .ok(_) => socket.send("unexpected")?
+                .err(_) => {
+                    socket.set_timeout(2.0)?
+                    socket.send("timed_out")?
+                }
+            }
+            .ok
+        })
+        _ => http.text(404, "not found")
+    })?
+    .ok
+}
+"""
+
+CLIENT_SQ = """
+import "std/env"
+import "std/http"
+import "std/task"
+import "std/ws"
+
+fn main() !io !net !rand !thread !proc !alloc !panic -> Result(unit) {
+    let args = env.args()
+    let mode = args[0]
+    let url = args[1]
+    let ca = if args.len() > 2 { args[2] } else { "" }
+
+    if mode == "echo" {
+        let s = ws.connect_with(url, ws.Connect {
+            headers: [http.Header { name: "X-Custom", value: "squid-test" }]
+            subprotocols: ["alpha", "beta"]
+            timeout: 5.0
+            max_message: 65536
+            ca_file: ca
+        })?
+        print("proto:" + (s.subprotocol() ?? "none"))
+        s.send("hello")?
+        match s.receive()? {
+            .some(.text(t)) => print("text:" + t)
+            _ => return .err(error("expected text"))
+        }
+        s.send_bytes([0, 1, 2, 255])?
+        match s.receive()? {
+            .some(.binary(b)) => print("bin:${b.len()}:${b[3]}")
+            _ => return .err(error("expected binary"))
+        }
+        s.ping("pingdata".bytes())?
+        s.send("after-ping")?
+        match s.receive()? {
+            .some(.text(t)) => print("text2:" + t)
+            _ => return .err(error("expected text2"))
+        }
+        s.close(1000, "bye")?
+        s.close(1000, "bye")?
+        match s.receive()? {
+            .none => print("closed:ok")
+            _ => return .err(error("expected none"))
+        }
+        return .ok
+    }
+
+    if mode == "connect_fail" {
+        match ws.connect_with(url, ws.Connect { subprotocols: ["alpha"], timeout: 0.4, ca_file: ca }) {
+            .ok(_) => return .err(error("expected connect failure"))
+            .err(e) => {
+                print("err:${e}")
+                return .ok
+            }
+        }
+    }
+
+    if mode == "recv_one" {
+        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, max_message: 1024, ca_file: ca })?
+        match s.receive() {
+            .ok(.some(.text(t))) => print("text:" + t)
+            .ok(.some(.binary(b))) => print("bin:${b.len()}")
+            .ok(.none) => print("none")
+            .err(e) => print("err:${e.code}:${e.message}")
+        }
+        return .ok
+    }
+
+    if mode == "concurrent" {
+        let s = ws.connect(url)?
+        let senders = ["X", "Y", "Z"].map(|ch| task.spawn(|| {
+            for _ in 0..20 { s.send(ch.repeat(2048)).unwrap() }
+        }))
+        for _ in 0..60 {
+            match s.receive()?.unwrap() {
+                .text(t) => {
+                    assert_eq(t.len(), 2048)
+                    assert_eq(t, t[0..1].repeat(2048))
+                }
+                .binary(_) => panic("expected text")
+            }
+        }
+        for t in senders { t.join() }
+        s.close(1000, "")?
+        assert_eq(s.receive()?, .none)
+        print("concurrent:ok")
+        return .ok
+    }
+
+    if mode == "bad_args" {
+        let s = ws.connect(url)?
+        assert(s.ping(Vec.filled(126, 1)).is_err())
+        assert(s.close(1005, "").is_err())
+        assert(s.close(1000, "x".repeat(124)).is_err())
+        assert(s.set_timeout(-1.0).is_err())
+        s.close(1000, "")?
+        assert(s.send("after-close").is_err())
+        assert_eq(s.receive()?, .none)
+        print("bad_args:ok")
+        return .ok
+    }
+
+    .err(error("unknown mode: ${mode}"))
+}
+"""
+
+
+# ---- raw RFC 6455 helpers in Python stdlib only
+
+def ws_accept_value(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+
+
+def build_frame(opcode: int, payload: bytes, fin: bool = True, rsv: int = 0,
+                mask_key: bytes | None = None, force_len7: int | None = None) -> bytes:
+    b0 = (0x80 if fin else 0) | ((rsv & 7) << 4) | (opcode & 0x0F)
+    n = len(payload)
+    mask_bit = 0x80 if mask_key is not None else 0
+    if force_len7 == 126:
+        hdr = bytes([b0, mask_bit | 126]) + struct.pack("!H", n)
+    elif force_len7 == 127:
+        hdr = bytes([b0, mask_bit | 127]) + struct.pack("!Q", n)
+    elif n <= 125:
+        hdr = bytes([b0, mask_bit | n])
+    elif n <= 65535:
+        hdr = bytes([b0, mask_bit | 126]) + struct.pack("!H", n)
+    else:
+        hdr = bytes([b0, mask_bit | 127]) + struct.pack("!Q", n)
+    if mask_key is not None:
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        return hdr + mask_key + masked
+    return hdr + payload
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError(f"got {len(buf)} of {n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def read_frame(sock: socket.socket):
+    """Returns (fin, rsv, opcode, masked, mask_key, payload)."""
+    b0, b1 = recv_exact(sock, 2)
+    fin = bool(b0 & 0x80)
+    rsv = (b0 >> 4) & 7
+    op = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", recv_exact(sock, 2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", recv_exact(sock, 8))[0]
+    mkey = recv_exact(sock, 4) if masked else None
+    payload = recv_exact(sock, n)
+    if mkey is not None:
+        payload = bytes(b ^ mkey[i & 3] for i, b in enumerate(payload))
+    return fin, rsv, op, masked, mkey, payload
+
+
+def read_http_head(sock: socket.socket) -> tuple[bytes, bytes]:
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    idx = buf.find(b"\r\n\r\n")
+    if idx < 0:
+        return bytes(buf), b""
+    return bytes(buf[:idx + 4]), bytes(buf[idx + 4:])
+
+
+def ws_handshake(port: int, path: str = "/echo", extra_headers: list[str] | None = None,
+                 pipelined: bytes = b"", timeout: float = 5.0):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: 127.0.0.1:{port}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if extra_headers:
+        lines.extend(extra_headers)
+    req = ("\r\n".join(lines) + "\r\n\r\n").encode() + pipelined
+    sock.sendall(req)
+    head, rest = read_http_head(sock)
+    status_line = head.split(b"\r\n", 1)[0].decode()
+    hdrs = {}
+    for line in head.split(b"\r\n")[1:]:
+        if not line:
+            break
+        k, v = line.decode().split(":", 1)
+        hdrs[k.strip().lower()] = v.strip()
+    return sock, status_line, hdrs, key, rest
+
+
+def expect_close_code(sock: socket.socket, want_code: int):
+    fin, rsv, op, masked, _, payload = read_frame(sock)
+    assert fin and rsv == 0 and op == 8 and not masked, (fin, rsv, op, masked)
+    assert len(payload) >= 2, payload
+    code = struct.unpack("!H", payload[:2])[0]
+    assert code == want_code, f"got close code {code}, wanted {want_code}"
+
+
+def build_sq(src: str, name: str, tmp: Path, sanitize: bool = True) -> str:
+    sq = tmp / f"{name}.sq"
+    out = tmp / name
+    sq.write_text(src)
+    cmd = [SQUIDC, "build", *(["--sanitize"] if sanitize else []), str(sq), "-o", str(out)]
+    subprocess.run(cmd, cwd=ROOT, check=True)
+    return str(out)
+
+
+@contextlib.contextmanager
+def run_server(binary: str, env_extra: dict | None = None):
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    p = subprocess.Popen([binary], stderr=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    try:
+        port = int(p.stderr.readline())
+        yield p, port
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+
+
+def test_server_handshakes(port: int):
+    # Valid handshake, checking no permessage-deflate even when client offers it
+    sock, status, hdrs, key, _ = ws_handshake(port, "/echo", ["Sec-WebSocket-Extensions: permessage-deflate"])
+    with sock:
+        assert status == "HTTP/1.1 101 Switching Protocols", status
+        assert hdrs["upgrade"].lower() == "websocket"
+        assert hdrs["connection"].lower() == "upgrade"
+        assert hdrs["sec-websocket-accept"] == ws_accept_value(key)
+        assert "sec-websocket-extensions" not in hdrs
+        assert "content-length" not in hdrs
+        sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=b"\x11\x22\x33\x44"))
+        expect_close_code(sock, 1000)
+
+    # Pipelined bytes right after handshake are not lost!
+    first_frame = build_frame(1, b"pipelined-hello", mask_key=b"\x01\x02\x03\x04")
+    sock, status, _, _, rest = ws_handshake(port, "/echo", pipelined=first_frame)
+    with sock:
+        assert "101" in status
+        if rest:
+            # Server may have already replied in the same read
+            assert rest.endswith(b"pipelined-hello")
+        else:
+            fin, _, op, masked, _, payload = read_frame(sock)
+            assert fin and op == 1 and not masked and payload == b"pipelined-hello"
+        sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=b"\x05\x06\x07\x08"))
+        expect_close_code(sock, 1000)
+
+    # Rejected handshakes: method, Upgrade, Connection, version (426), bad key, HTTP/1.0 (426)
+    def raw_req(raw: bytes, want_status: str, want_hdr: tuple[str, str] | None = None):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            c.sendall(raw)
+            head, _ = read_http_head(c)
+            line = head.split(b"\r\n", 1)[0].decode()
+            assert f" {want_status} " in line, (line, want_status)
+            if want_hdr:
+                assert f"{want_hdr[0]}: {want_hdr[1]}".lower().encode() in head.lower(), head
+
+    key = base64.b64encode(b"0123456789abcdef").decode()
+    raw_req(f"POST /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode(), "400")
+    raw_req(f"GET /echo HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode(), "400")
+    raw_req(f"GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode(), "400")
+    raw_req(f"GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 8\r\n\r\n".encode(), "426", ("Sec-WebSocket-Version", "13"))
+    raw_req(b"GET /echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: short\r\nSec-WebSocket-Version: 13\r\n\r\n", "400")
+    raw_req(f"GET /echo HTTP/1.0\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode(), "426")
+
+    # Origins & subprotocols
+    sock, status, _, _, _ = ws_handshake(port, "/origin", ["Origin: https://evil.example"])
+    sock.close()
+    assert " 403 " in status, status
+    sock, status, _, _, _ = ws_handshake(port, "/origin")
+    sock.close()
+    assert " 403 " in status, status
+    sock, status, hdrs, _, _ = ws_handshake(port, "/origin", ["Origin: https://good.example", "Sec-WebSocket-Protocol: other, json, chat"])
+    with sock:
+        assert " 101 " in status
+        assert hdrs["sec-websocket-protocol"] == "chat"  # server preference order
+        _, _, op, _, _, payload = read_frame(sock)
+        assert op == 1 and payload == b"chat"
+        sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=b"\x01\x02\x03\x04"))
+        expect_close_code(sock, 1000)
+
+
+def test_server_frames(port: int):
+    mk = b"\x37\xfa\x21\x3d"
+
+    # Fragmentation + multi-byte UTF-8 split across fragments + interleaved Ping!
+    sock, _, _, _, _ = ws_handshake(port, "/echo")
+    with sock:
+        # "héllo 😀" split mid-UTF-8 sequences: é = c3 a9, 😀 = f0 9f 98 80
+        sock.sendall(build_frame(1, b"h\xc3", fin=False, mask_key=mk))
+        sock.sendall(build_frame(9, b"mid-ping", fin=True, mask_key=mk))
+        fin, _, op, masked, _, payload = read_frame(sock)
+        assert fin and op == 10 and not masked and payload == b"mid-ping"
+        sock.sendall(build_frame(0, b"\xa9llo \xf0\x9f", fin=False, mask_key=mk))
+        sock.sendall(build_frame(0, b"\x98\x80", fin=True, mask_key=mk))
+        fin, _, op, masked, _, payload = read_frame(sock)
+        assert fin and op == 1 and not masked and payload == "héllo 😀".encode()
+        sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=mk))
+        expect_close_code(sock, 1000)
+
+    # Slow sender: 1 byte at a time across header, mask, payload
+    sock, _, _, _, _ = ws_handshake(port, "/echo")
+    with sock:
+        frame = build_frame(1, b"slow-bytes", mask_key=mk)
+        for b in frame:
+            sock.sendall(bytes([b]))
+            time.sleep(0.002)
+        _, _, op, _, _, payload = read_frame(sock)
+        assert op == 1 and payload == b"slow-bytes"
+        sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=mk))
+        expect_close_code(sock, 1000)
+
+    # Broken frames -> exact close codes (1002, 1007, 1009)
+    bad_cases = [
+        ("unmasked client frame", [build_frame(1, b"hi", mask_key=None)], 1002),
+        ("RSV1 set", [build_frame(1, b"hi", rsv=4, mask_key=mk)], 1002),
+        ("RSV2 set", [build_frame(1, b"hi", rsv=2, mask_key=mk)], 1002),
+        ("RSV3 set", [build_frame(1, b"hi", rsv=1, mask_key=mk)], 1002),
+        ("reserved opcode 3", [build_frame(3, b"", mask_key=mk)], 1002),
+        ("reserved control opcode 11", [build_frame(11, b"", mask_key=mk)], 1002),
+        ("fragmented ping", [build_frame(9, b"x", fin=False, mask_key=mk)], 1002),
+        ("control frame > 125", [build_frame(9, b"x" * 126, mask_key=mk)], 1002),
+        ("non-minimal 16-bit length", [build_frame(2, b"x" * 10, mask_key=mk, force_len7=126)], 1002),
+        ("non-minimal 64-bit length", [build_frame(2, b"x" * 10, mask_key=mk, force_len7=127)], 1002),
+        ("64-bit length MSB set", [bytes([0x82, 0xFF]) + struct.pack("!Q", 1 << 63) + mk], 1002),
+        ("unexpected continuation", [build_frame(0, b"hi", mask_key=mk)], 1002),
+        ("data during fragmentation", [build_frame(1, b"a", fin=False, mask_key=mk), build_frame(1, b"b", fin=True, mask_key=mk)], 1002),
+        ("1-byte close payload", [build_frame(8, b"\x03", mask_key=mk)], 1002),
+        ("invalid close code 1005", [build_frame(8, struct.pack("!H", 1005), mask_key=mk)], 1002),
+        ("invalid close code 1006", [build_frame(8, struct.pack("!H", 1006), mask_key=mk)], 1002),
+        ("invalid close code 1015", [build_frame(8, struct.pack("!H", 1015), mask_key=mk)], 1002),
+        ("invalid close code 2999", [build_frame(8, struct.pack("!H", 2999), mask_key=mk)], 1002),
+        ("invalid close code 5000", [build_frame(8, struct.pack("!H", 5000), mask_key=mk)], 1002),
+        ("invalid UTF-8 single text", [build_frame(1, b"\xff\xfe", mask_key=mk)], 1007),
+        ("UTF-16 surrogate in text", [build_frame(1, b"\xed\xa0\x80", mask_key=mk)], 1007),
+        ("invalid UTF-8 fail-fast mid-fragment", [build_frame(1, b"\xc3\x28", fin=False, mask_key=mk)], 1007),
+        ("incomplete UTF-8 at FIN", [build_frame(1, b"\xc3", fin=False, mask_key=mk), build_frame(0, b"", fin=True, mask_key=mk)], 1007),
+        ("invalid UTF-8 in close reason", [build_frame(8, struct.pack("!H", 1000) + b"\xff", mask_key=mk)], 1007),
+        ("single frame > max_message", [build_frame(2, b"x" * 5000, mask_key=mk)], 1009),
+        ("fragmented > max_message", [build_frame(2, b"x" * 3000, fin=False, mask_key=mk), build_frame(0, b"x" * 2000, fin=True, mask_key=mk)], 1009),
+    ]
+    for name, frames, want_code in bad_cases:
+        sock, _, _, _, _ = ws_handshake(port, "/echo")
+        with sock:
+            for f in frames:
+                sock.sendall(f)
+            try:
+                expect_close_code(sock, want_code)
+            except Exception as e:
+                raise AssertionError(f"case {name!r} failed: {e}") from e
+
+    # Half/truncated frames: server closes cleanly without crashing or hanging
+    for cut in (1, 3, 7):
+        sock, _, _, _, _ = ws_handshake(port, "/echo")
+        with sock:
+            full = build_frame(1, b"hello world", mask_key=mk)
+            sock.sendall(full[:cut])
+            sock.shutdown(socket.SHUT_WR)
+            # Server should close quickly
+            sock.settimeout(2)
+            assert sock.recv(64) == b""
+
+    # Concurrent server senders on one Socket never mix messages
+    sock, _, _, _, _ = ws_handshake(port, "/multi")
+    with sock:
+        counts = {"A": 0, "B": 0, "C": 0, "D": 0}
+        while True:
+            fin, _, op, masked, _, payload = read_frame(sock)
+            if op == 8:
+                sock.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=mk))
+                break
+            assert fin and op == 1 and not masked and len(payload) == 4096
+            ch = chr(payload[0])
+            assert payload == ch.encode() * 4096
+            counts[ch] += 1
+        assert counts == {"A": 25, "B": 25, "C": 25, "D": 25}, counts
+
+    # Server set_timeout
+    sock, _, _, _, _ = ws_handshake(port, "/timeout")
+    with sock:
+        _, _, op, _, _, payload = read_frame(sock)
+        assert op == 1 and payload == b"timed_out", (op, payload)
+
+
+def test_keepalive_ping(server_bin: str):
+    mk = b"\xaa\xbb\xcc\xdd"
+    with run_server(server_bin, {"WS_PING_EVERY": "0.2", "WS_PING_TIMEOUT": "0.2"}) as (p, port):
+        # 1. Idle client that answers server Ping stays alive
+        s_alive, _, _, _, _ = ws_handshake(port, "/echo")
+        with s_alive:
+            s_alive.settimeout(2.0)
+            _, _, op, _, _, ping_data = read_frame(s_alive)
+            assert op == 9, f"expected ping, got {op}"
+            s_alive.sendall(build_frame(10, ping_data, mask_key=mk))
+            # Wait for a second ping to prove the connection survived the first
+            _, _, op2, _, _, ping_data2 = read_frame(s_alive)
+            assert op2 == 9
+            s_alive.sendall(build_frame(10, ping_data2, mask_key=mk))
+            s_alive.sendall(build_frame(1, b"still-here", mask_key=mk))
+            _, _, op3, _, _, echo = read_frame(s_alive)
+            assert op3 == 1 and echo == b"still-here"
+            s_alive.sendall(build_frame(8, struct.pack("!H", 1000), mask_key=mk))
+            expect_close_code(s_alive, 1000)
+
+        # 2. Idle client that ignores server Ping is dropped after ping_every + ping_timeout
+        s_dead, _, _, _, _ = ws_handshake(port, "/echo")
+        with s_dead:
+            s_dead.settimeout(2.0)
+            t0 = time.monotonic()
+            _, _, op, _, _, _ = read_frame(s_dead)
+            assert op == 9
+            # Ignore the ping; server must close the TCP connection after ~0.2s
+            data = s_dead.recv(64)
+            elapsed = time.monotonic() - t0
+            assert data == b"", data
+            assert 0.3 <= elapsed < 1.5, elapsed
+
+        p.terminate()
+        assert p.wait(timeout=5) == 0
+
+
+def test_1000_open_sockets(server_bin_release: str):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft < 4096:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(4096, hard), hard))
+    mk = b"\x12\x34\x56\x78"
+    with run_server(server_bin_release) as (p, port):
+        sockets = []
+        try:
+            def open_one(_):
+                s, status, _, _, _ = ws_handshake(port, "/echo", timeout=10.0)
+                assert " 101 " in status
+                return s
+
+            with concurrent.futures.ThreadPoolExecutor(32) as pool:
+                sockets = list(pool.map(open_one, range(1000)))
+
+            # Measure RSS of the server holding 1,000 open WebSocket threads
+            rss_kb = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(p.pid)]).strip())
+            print(f"  1,000 open WebSockets RSS: {rss_kb / 1024:.1f} MiB", flush=True)
+
+            # While 1,000 sockets are open, HTTP requests are still answered promptly!
+            t0 = time.monotonic()
+            for _ in range(50):
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+                    c.sendall(b"GET /http HTTP/1.1\r\nHost: local\r\n\r\n")
+                    head, body = read_http_head(c)
+                    assert b"200 OK" in head
+            assert time.monotonic() - t0 < 2.0
+
+            # Spot-check echo on a few of the 1,000 sockets
+            for idx in (0, 499, 999):
+                sockets[idx].sendall(build_frame(1, f"msg-{idx}".encode(), mask_key=mk))
+                _, _, op, _, _, payload = read_frame(sockets[idx])
+                assert op == 1 and payload == f"msg-{idx}".encode()
+
+            # Now stop the server via SIGTERM: every open socket gets Close(1001)!
+            p.terminate()
+
+            def finish_one(s):
+                s.settimeout(5.0)
+                expect_close_code(s, 1001)
+                s.sendall(build_frame(8, struct.pack("!H", 1001), mask_key=mk))
+                s.close()
+
+            with concurrent.futures.ThreadPoolExecutor(32) as pool:
+                list(pool.map(finish_one, sockets))
+            sockets.clear()
+            assert p.wait(timeout=5) == 0
+        finally:
+            for s in sockets:
+                s.close()
+
+
+def test_stop_and_10s_cut(server_bin: str):
+    mk = b"\x55\x66\x77\x88"
+    # 1. Server stopped via server.stop() with cooperative client -> 1001 and quick exit, 0 leaks
+    with run_server(server_bin) as (p, port):
+        s, _, _, _, _ = ws_handshake(port, "/echo")
+        with s:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+                c.sendall(b"GET /stop HTTP/1.1\r\nHost: local\r\n\r\n")
+                head, _ = read_http_head(c)
+                assert b"200 OK" in head
+            s.settimeout(3.0)
+            expect_close_code(s, 1001)
+            s.sendall(build_frame(8, struct.pack("!H", 1001), mask_key=mk))
+        assert p.wait(timeout=5) == 0
+
+    # 2. Server stopped with an uncooperative client that ignores 1001 -> cut after ~10s, 0 leaks!
+    with run_server(server_bin) as (p, port):
+        s, _, _, _, _ = ws_handshake(port, "/echo")
+        with s:
+            t0 = time.monotonic()
+            p.terminate()
+            s.settimeout(3.0)
+            expect_close_code(s, 1001)
+            # Do NOT reply to 1001 and do NOT close `s`. Server must cut after ~10 seconds.
+            rc = p.wait(timeout=15)
+            elapsed = time.monotonic() - t0
+            assert rc == 0, f"server exited {rc}: {p.stderr.read().decode()}"
+            assert 9.5 <= elapsed <= 12.5, f"expected ~10s drain cut, got {elapsed:.2f}s"
+
+
+def test_client_against_raw_python_server(client_bin: str, tmp: Path):
+    # Generate self-signed cert for wss:// test
+    cert = tmp / "cert.pem"
+    key = tmp / "key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048",
+        "-keyout", str(key), "-out", str(cert),
+        "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+        "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+    ], check=True, capture_output=True)
+
+    def start_raw_server(handler, use_tls: bool = False):
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        port = srv.getsockname()[1]
+        ctx = None
+        if use_tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(str(cert), str(key))
+            ctx.set_alpn_protocols(["http/1.1"])
+        stop = threading.Event()
+
+        def loop():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    c, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+                def run_conn(conn=c):
+                    try:
+                        conn.settimeout(5)
+                        if ctx is not None:
+                            conn = ctx.wrap_socket(conn, server_side=True)
+                        with conn:
+                            handler(conn)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=run_conn, daemon=True).start()
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+
+        def close():
+            stop.set()
+            srv.close()
+            t.join(timeout=2)
+
+        return port, close
+
+    def do_server_handshake(conn, accept_override=None, extra_reply_headers=None, pipelined_frame=b""):
+        head, _ = read_http_head(conn)
+        lines = head.decode().split("\r\n")
+        hdrs = {}
+        for line in lines[1:]:
+            if not line:
+                break
+            k, v = line.split(":", 1)
+            hdrs[k.strip().lower()] = v.strip()
+        assert "sec-websocket-extensions" not in hdrs, "client must not offer compression"
+        accept = accept_override if accept_override is not None else ws_accept_value(hdrs["sec-websocket-key"])
+        reply = [
+            "HTTP/1.1 101 Switching Protocols",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Accept: {accept}",
+        ]
+        if extra_reply_headers:
+            reply.extend(extra_reply_headers)
+        conn.sendall(("\r\n".join(reply) + "\r\n\r\n").encode() + pipelined_frame)
+        return hdrs
+
+    # 1. Full client test over both ws:// and wss:// (also checks random masks, extra header, subprotocol, ping/pong, close)
+    for use_tls in (False, True):
+        seen_masks = []
+        seen_headers = {}
+
+        def echo_handler(conn):
+            hdrs = do_server_handshake(conn, extra_reply_headers=["Sec-WebSocket-Protocol: beta"])
+            seen_headers.update(hdrs)
+            if use_tls:
+                assert conn.selected_alpn_protocol() in (None, "http/1.1")
+            while True:
+                fin, rsv, op, masked, mkey, payload = read_frame(conn)
+                assert fin and rsv == 0 and masked and mkey is not None
+                seen_masks.append(mkey)
+                if op == 8:
+                    conn.sendall(build_frame(8, payload[:2]))
+                    break
+                elif op == 9:
+                    conn.sendall(build_frame(10, payload))
+                elif op in (1, 2):
+                    conn.sendall(build_frame(op, payload))
+
+        port, close_srv = start_raw_server(echo_handler, use_tls=use_tls)
+        try:
+            scheme = "wss" if use_tls else "ws"
+            if use_tls:
+                # Without ca_file, self-signed cert MUST be rejected!
+                r_bad = subprocess.run([client_bin, "connect_fail", f"wss://127.0.0.1:{port}/chat"],
+                                       capture_output=True, text=True, check=True)
+                assert r_bad.stdout.startswith("err:"), r_bad.stdout
+
+            r = subprocess.run([client_bin, "echo", f"{scheme}://127.0.0.1:{port}/chat", str(cert) if use_tls else ""],
+                               capture_output=True, text=True, check=True)
+            assert r.stdout.splitlines() == [
+                "proto:beta",
+                "text:hello",
+                "bin:4:255",
+                "text2:after-ping",
+                "closed:ok",
+            ], r.stdout
+            assert seen_headers.get("x-custom") == "squid-test"
+            assert len(set(seen_masks)) >= 3, f"masks should be random: {seen_masks}"
+        finally:
+            close_srv()
+
+    # 2. Client rejects bad Sec-WebSocket-Accept, unsolicited extensions, unsolicited subprotocol
+    for label, kwargs in [
+        ("bad accept", dict(accept_override="AAAAAAAAAAAAAAAAAAAAAAAAAAA=")),
+        ("unsolicited extension", dict(extra_reply_headers=["Sec-WebSocket-Extensions: permessage-deflate"])),
+        ("unsolicited subprotocol", dict(extra_reply_headers=["Sec-WebSocket-Protocol: evil"])),
+    ]:
+        port, close_srv = start_raw_server(lambda c, kw=kwargs: do_server_handshake(c, **kw))
+        try:
+            r = subprocess.run([client_bin, "connect_fail", f"ws://127.0.0.1:{port}/"],
+                               capture_output=True, text=True, check=True)
+            assert r.stdout.startswith("err:"), (label, r.stdout)
+        finally:
+            close_srv()
+
+    # 3. Client connect timeout on hanging server (never replies to handshake)
+    def hang_handler(conn):
+        time.sleep(2.0)
+
+    port, close_srv = start_raw_server(hang_handler)
+    try:
+        t0 = time.monotonic()
+        r = subprocess.run([client_bin, "connect_fail", f"ws://127.0.0.1:{port}/"],
+                           capture_output=True, text=True, check=True)
+        elapsed = time.monotonic() - t0
+        assert r.stdout.startswith("err:") and elapsed < 2.0, (r.stdout, elapsed)
+    finally:
+        close_srv()
+
+    # 4. Client receives frame pipelined right after 101 response (no lost bytes!)
+    port, close_srv = start_raw_server(
+        lambda c: do_server_handshake(c, pipelined_frame=build_frame(1, b"right-after-101"))
+    )
+    try:
+        r = subprocess.run([client_bin, "recv_one", f"ws://127.0.0.1:{port}/"],
+                           capture_output=True, text=True, check=True)
+        assert r.stdout.strip() == "text:right-after-101", r.stdout
+    finally:
+        close_srv()
+
+    # 5. Client rejects masked server frame (1002), bad UTF-8 (1007), oversized message (1009), truncated frame (1006)
+    for label, frame, want_code in [
+        ("masked server frame", build_frame(1, b"hi", mask_key=b"\x01\x02\x03\x04"), 1002),
+        ("server RSV1", build_frame(1, b"hi", rsv=4), 1002),
+        ("server invalid UTF-8", build_frame(1, b"\xff\xfe"), 1007),
+        ("server > max_message", build_frame(2, b"x" * 2048), 1009),
+        ("truncated server frame", build_frame(1, b"hello world")[:5], 1006),
+    ]:
+        def bad_srv(conn, raw=frame):
+            do_server_handshake(conn, pipelined_frame=raw)
+            time.sleep(0.05)
+
+        port, close_srv = start_raw_server(bad_srv)
+        try:
+            r = subprocess.run([client_bin, "recv_one", f"ws://127.0.0.1:{port}/"],
+                               capture_output=True, text=True, check=True)
+            assert r.stdout.startswith(f"err:{want_code}:"), (label, r.stdout)
+        finally:
+            close_srv()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        server_san = build_sq(SERVER_SQ, "ws_server_san", tmp, sanitize=True)
+        server_rel = build_sq(SERVER_SQ, "ws_server_rel", tmp, sanitize=False)
+        client_san = build_sq(CLIENT_SQ, "ws_client_san", tmp, sanitize=True)
+
+        with run_server(server_san, {"WS_MAX_MSG": "4096"}) as (p, port):
+            test_server_handshakes(port)
+            test_server_frames(port)
+            # Client concurrent send + receive and bad argument validation against Squid server
+            r = subprocess.run([client_san, "concurrent", f"ws://127.0.0.1:{port}/echo"],
+                               capture_output=True, text=True, check=True)
+            assert r.stdout.strip() == "concurrent:ok", r.stdout
+            r = subprocess.run([client_san, "bad_args", f"ws://127.0.0.1:{port}/echo"],
+                               capture_output=True, text=True, check=True)
+            assert r.stdout.strip() == "bad_args:ok", r.stdout
+            p.terminate()
+            assert p.wait(timeout=5) == 0
+
+        test_keepalive_ping(server_san)
+        test_client_against_raw_python_server(client_san, tmp)
+        test_1000_open_sockets(server_rel)
+        test_stop_and_10s_cut(server_san)
+    print("all WebSocket checks passed")
+
+
+if __name__ == "__main__":
+    main()

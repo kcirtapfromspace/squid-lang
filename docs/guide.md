@@ -219,6 +219,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
 | `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
 | `http` `net` `url` | HTTP(S) client and server, TCP |
+| `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
@@ -270,4 +271,27 @@ test "notes" {
     let _ = db.exec("insert into notes(text) values (?)", [.text("hello")])?
     assert_eq(db.query<Note>("select * from notes", [])?, [Note { id: 1, text: "hello" }])
 }
+```
+
+A WebSocket echo route and client:
+
+```squid
+import "std/http"
+import "std/ws"
+
+// Inside server.run(|req| ...):
+let _ = ws.accept(req, |socket| {
+    while let .some(msg) = socket.receive()? {
+        match msg {
+            .text(t) => socket.send(t)?
+            .binary(b) => socket.send_bytes(b)?
+        }
+    }
+    .ok
+})
+
+// Client (supports ws:// and wss://):
+let socket = ws.connect("wss://example.com/chat")?
+socket.send("hello")?
+let reply = socket.receive()?
 ```
