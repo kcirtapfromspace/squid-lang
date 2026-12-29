@@ -1,1 +1,148 @@
-/// Not written yet.
+/// A shared SQLite connection. Statements run one at a time.
+pub struct Db { _h: handle }
+
+/// Positional values. SQLite stores NaN as NULL.
+pub enum Param { null, int(i64), float(f64), text(str), blob(Vec(u8)) }
+
+/// A SQLite result code and the statement that failed.
+pub struct DbError { message: str, code: i64, sql: str }
+
+/// Includes the SQL when available.
+pub fn DbError.show(self: DbError) !alloc -> str {
+    if self.sql.is_empty() { self.message } else { "${self.message}: ${self.sql}" }
+}
+
+extern fn _open(path: str, mut code: i64, mut message: str) !db !alloc -> handle from "squid"
+extern fn _run<P, T>(h: handle, sql: str, params: Vec(P), mode: i64, mut rows: Vec(T), mut changed: i64, mut message: str) !db !alloc -> i64 from "squid"
+extern fn _lock(h: handle) !db from "squid"
+extern fn _unlock(h: handle) !db from "squid"
+extern fn _id(h: handle) !db -> i64 from "squid"
+
+/// Opens or creates a database with foreign keys, WAL, NORMAL sync and a five second busy timeout.
+pub fn open(path: str) !db !alloc -> Result(Db, DbError) {
+    let code = 0
+    let message = ""
+    let h = _open(path, mut code, mut message)
+    if code != 0 { return .err(DbError { code, message, sql: "" }) }
+    .ok(Db { _h: h })
+}
+
+/// A fresh private database.
+pub fn memory() !db !alloc -> Result(Db, DbError) { open(":memory:") }
+
+fn Db._execute(self: Db, sql: str, params: Vec(Param), mode: i64) !db !alloc -> Result(i64, DbError) {
+    let message = ""
+    let changed = 0
+    let rows: Vec(i64) = []
+    let code = _run(self._h, sql, params, mode, mut rows, mut changed, mut message)
+    if code != 0 { return .err(DbError { code, message, sql }) }
+    .ok(changed)
+}
+
+/// Runs one statement and returns the number of rows directly changed.
+pub fn Db.exec(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Result(i64, DbError) {
+    self._execute(sql, params, 0)
+}
+
+/// Runs several statements. Use transaction for atomicity.
+pub fn Db.script(self: Db, sql: str) !db !alloc -> Result(unit, DbError) {
+    let _ = self._execute(sql, [], 1)?
+    .ok
+}
+
+fn Db._rows<T>(self: Db, sql: str, params: Vec(Param), mode: i64) !db !alloc -> Result(Vec(T), DbError) {
+    let message = ""
+    let changed = 0
+    let rows: Vec(T) = []
+    let code = _run(self._h, sql, params, mode, mut rows, mut changed, mut message)
+    if code != 0 { return .err(DbError { code, message, sql }) }
+    .ok(rows)
+}
+
+/// Matches fields by name or reads a scalar column. Invalid text and NUL become U+FFFD.
+/// Up to 64 fields. Missing fields use Squid defaults, including .none for Option.
+/// Give the result a type, as in `let ids: Vec(i64) = db.query("select id from t", [])?`.
+pub fn Db.query<T>(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Result(Vec(T), DbError) {
+    self._rows(sql, params, 2)
+}
+
+/// The first row, if any.
+pub fn Db.query_one<T>(self: Db, sql: str, params: Vec(Param)) !db !alloc -> Result(Option(T), DbError) {
+    let rows: Vec(T) = self._rows(sql, params, 3)?
+    .ok(rows.first())
+}
+
+/// Last insert on this connection. Use inside transaction to exclude other writers.
+pub fn Db.last_id(self: Db) !db -> i64 { _id(self._h) }
+
+/// Holds the connection throughout f. Commits on success and rolls back on error.
+/// May nest. Keep transaction control SQL out of f.
+pub fn Db.transaction<T>(self: Db, f: fn() !any -> Result(T, DbError)) !db !alloc -> Result(T, DbError) {
+    _lock(self._h)
+    defer _unlock(self._h)
+    self.script("SAVEPOINT squid_tx")?
+    let result = f()
+    if result.is_ok() {
+        if let .err(e) = self.script("RELEASE squid_tx") {
+            result = .err(e)
+        } else { return result }
+    }
+    self.script("ROLLBACK TO squid_tx; RELEASE squid_tx")?
+    result
+}
+
+struct Row { name: str, id: u8, flag: bool, data: Vec(u8), score: Option(f64), extra: str = "default" }
+
+test "named fields, defaults, blobs and cached bindings" {
+    let db = memory()?
+    db.script("create table t(id integer primary key, name, data);")?
+    let sql = "insert into t(name,data) values(?,?)"
+    assert_eq(db.exec(sql, [.text("a"), .blob([0,255])])?, 1)
+    let _ = db.exec(sql, [.text("b"), .blob([])])?
+    assert_eq(db.last_id(), 2)
+    let rows: Vec(Row) = db.query("select data, id, name, null score, 1 flag from t order by id", [])?
+    assert_eq(rows[0], Row { name: "a", id: 1, flag: true, data: [0,255], score: .none })
+    assert(rows[1].data.is_empty())
+    assert(db.exec(sql, [.null]).is_err())
+    assert(db.exec("select 1; select 2", []).is_err())
+    let missing: Result(Vec(Row), DbError) = db.query("select 1 id", [])
+    assert(missing.error().unwrap().message.contains("name"))
+    let overflow: Result(Vec(Row), DbError) = db.query("select 256 id, 'a' name, 1 flag, x'' data, null score", [])
+    assert(overflow.is_err())
+    let lossy: Result(Option(str), DbError) = db.query_one("select cast(x'6100ff' as text)", [])
+    assert_eq(lossy?, .some("a��"))
+    let nullable: Result(Option(Option(i64)), DbError) = db.query_one("select ?", [.null])
+    assert_eq(nullable?, .some(.none))
+    let absent: Result(Option(i64), DbError) = db.query_one("select 1 where 0", [])
+    assert_eq(absent?, .none)
+    for i in 0..70 {
+        let cached: Result(Option(i64), DbError) = db.query_one("select ${i}", [])
+        assert_eq(cached?, .some(i))
+    }
+}
+
+test "inner rollback leaves outer transaction usable" {
+    let db = memory()?
+    db.script("create table t(x unique)")?
+    db.transaction(| | -> Result(unit, DbError) {
+        db.script("insert into t values(1)")?
+        let bad: Result(unit, DbError) = db.transaction(| | db.script("insert into t values(2); insert into t values(1)"))
+        if bad.is_ok() { return .err(DbError { message: "expected constraint", code: 1, sql: "" }) }
+        db.script("insert into t values(3)")
+    })?
+    let values: Result(Vec(i64), DbError) = db.query("select x from t order by x", [])
+    assert_eq(values?, [1,3])
+}
+
+test "a deferred foreign key failure rolls back at commit" {
+    let db = memory()?
+    db.script("create table parent(id primary key); create table child(id references parent(id) deferrable initially deferred)")?
+    let failed: Result(unit, DbError) = db.transaction(| | db.script("insert into child values(1)"))
+    assert(failed.is_err())
+    let count: Vec(i64) = db.query("select count(*) from child", [])?
+    assert_eq(count, [0])
+    let enabled: Vec(bool) = db.query("pragma foreign_keys", [])?
+    assert_eq(enabled, [true])
+    let nulls: Vec(Option(f64)) = db.query("select ?", [.float((-1.0).sqrt())])?
+    assert_eq(nulls, [.none])
+}

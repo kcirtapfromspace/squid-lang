@@ -1,1 +1,252 @@
-/// Not written yet.
+/// HTTP and HTTPS clients and a blocking HTTP/1 server.
+import "std/net"
+
+/// A header or query pair. Repeated names keep their order.
+pub struct Header { name: str, value: str }
+
+/// A client request. Timeout in seconds, max_bytes after decompression.
+pub struct Request {
+    url: str
+    method: str = "GET"
+    headers: Vec(Header) = []
+    body: Vec(u8) = []
+    timeout: f64 = 30.0
+    follow: bool = true
+    max_bytes: i64 = 67108864
+}
+
+/// Transport errors have status zero.
+pub struct HttpError { message: str, status: i64 = 0 }
+
+/// The reason the request failed.
+pub fn HttpError.show(self: HttpError) -> str { self.message }
+
+/// The final response after redirects.
+pub struct Response { status: i64, headers: Vec(Header), body: Vec(u8) }
+
+/// Decodes the body as lossy UTF-8.
+pub fn Response.text(self: Response) !alloc -> str { str.from_utf8_lossy(self.body) }
+
+fn _find(headers: Vec(Header), name: str) -> Option(str) {
+    for h in headers {
+        if h.name == name { return .some(h.value) }
+    }
+    .none
+}
+
+/// First value, ignoring case.
+pub fn Response.header(self: Response, name: str) !alloc -> Option(str) { _find(self.headers, name.lower()) }
+
+/// Treats 4xx and 5xx as errors.
+pub fn Response.ok_status(self: Response) !alloc -> Result(Response, HttpError) {
+    if self.status >= 400 && self.status < 600 {
+        return .err(HttpError { message: "HTTP ${self.status}", status: self.status })
+    }
+    .ok(self)
+}
+
+extern fn _send<H>(url: str, method: str, headers: Vec(H), body: Vec(u8), timeout: f64, follow: bool, limit: i64, mut fields: Vec(H), mut data: Vec(u8), mut message: str) !net !alloc -> i64 from "squid"
+
+/// Sends one request. Only HTTP and HTTPS are allowed, including redirects.
+pub fn send(req: Request) !net !alloc -> Result(Response, HttpError) {
+    let fields: Vec(Header) = []
+    let data: Vec(u8) = []
+    let message = ""
+    let status = _send(req.url, req.method, req.headers, req.body, req.timeout, req.follow, req.max_bytes, mut fields, mut data, mut message)
+    if status == 0 { return .err(HttpError { message }) }
+    .ok(Response { status, headers: fields, body: data })
+}
+
+/// GET with the default limits.
+pub fn get(url: str) !net !alloc -> Result(Response, HttpError) { send(Request { url }) }
+
+/// A parsed request. raw_path excludes the query and keeps percent escapes.
+pub struct Incoming {
+    method: str
+    raw_path: str
+    path: str
+    query: Vec(Header)
+    headers: Vec(Header)
+    body: Vec(u8)
+}
+
+/// First value, ignoring case.
+pub fn Incoming.header(self: Incoming, name: str) !alloc -> Option(str) { _find(self.headers, name.lower()) }
+
+/// First query value, case sensitive.
+pub fn Incoming.param(self: Incoming, name: str) -> Option(str) { _find(self.query, name) }
+
+fn _decode(s: str, form: bool) !alloc -> str {
+    if !s.contains("%") && (!form || !s.contains("+")) { return s }
+    let bytes: Vec(u8) = []
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && s.len() - i >= 3 && s.byte(i + 1) < 128 && s.byte(i + 2) < 128 {
+            if let .some(x) = s[i + 1..i + 3].hex_to_u64() {
+                bytes.push(x.to_u8())
+                i += 3
+                continue
+            }
+        }
+        if form && b == 43 { bytes.push(32) } else { bytes.push(b) }
+        i += 1
+    }
+    str.from_utf8_lossy(bytes)
+}
+
+/// Nonempty path components. An escaped slash stays in its component.
+pub fn Incoming.segments(self: Incoming) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    for part in self.raw_path.split("/") {
+        if !part.is_empty() { out.push(_decode(part, false)) }
+    }
+    out
+}
+
+fn _incoming(method: str, target: str, headers: Vec(Header), body: Vec(u8)) !alloc -> Incoming {
+    let raw = target
+    let query: Vec(Header) = []
+    if let .some(parts) = target.split_once("?") {
+        raw = parts.before
+        for item in parts.after.split("&") {
+            if item.is_empty() { continue }
+            let pair = item.split_once("=") ?? Halves { before: item, after: "" }
+            query.push(Header { name: _decode(pair.before, true), value: _decode(pair.after, true) })
+        }
+    }
+    Incoming { method, raw_path: raw, path: _decode(raw, false), query, headers, body }
+}
+
+/// A byte response. The server supplies framing and Date.
+pub struct Reply { status: i64, headers: Vec(Header) = [], body: Vec(u8) = [] }
+
+/// Adds a header. Invalid names or values cause a 500 response.
+pub fn Reply.with_header(self: Reply, name: str, value: str) !alloc -> Reply {
+    let out = self
+    out.headers.push(Header { name, value })
+    out
+}
+
+/// No body.
+pub fn empty(status: i64) -> Reply { Reply { status } }
+
+/// Plain UTF-8.
+pub fn text(status: i64, s: str) !alloc -> Reply {
+    Reply { status, body: s.bytes() }.with_header("Content-Type", "text/plain; charset=utf-8")
+}
+
+/// UTF-8 HTML.
+pub fn html(status: i64, s: str) !alloc -> Reply {
+    Reply { status, body: s.bytes() }.with_header("Content-Type", "text/html; charset=utf-8")
+}
+
+/// Already encoded JSON.
+pub fn json_text(status: i64, s: str) !alloc -> Reply {
+    Reply { status, body: s.bytes() }.with_header("Content-Type", "application/json")
+}
+
+/// An empty reply with Location.
+pub fn redirect(status: i64, to: str) !alloc -> Reply { empty(status).with_header("Location", to) }
+
+/// Server settings. idle is in seconds and also limits the time to read a head.
+pub struct Server {
+    host: str = "0.0.0.0"
+    port: i64 = 8080
+    threads: i64 = 16
+    max_body: i64 = 1048576
+    idle: f64 = 60.0
+}
+
+/// A bound server. Copies share the stop signal.
+pub struct Service { _h: handle, _port: i64 }
+
+extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
+extern fn _stop(h: handle) !net from "squid"
+extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
+extern fn _run<H>(h: handle, fields: Vec(H), f: fn(str, str, Vec(H), Vec(u8)) !any -> handle) !net !alloc -> i64 from "squid"
+extern fn _message(code: i64) !alloc -> str from "squid"
+
+/// Binds now. Port zero chooses an available port.
+pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
+    let port = options.port
+    let code = 0
+    let h = _listen(options.host, mut port, options.threads, options.max_body, options.idle, mut code)
+    if code != 0 { return .err(net.NetError { doing: "listen", kind: code, message: _message(code) }) }
+    .ok(Service { _h: h, _port: port })
+}
+
+/// The bound port.
+pub fn Service.port(self: Service) -> i64 { self._port }
+
+/// Requests shutdown. Safe inside a handler.
+pub fn Service.stop(self: Service) !net { _stop(self._h) }
+
+/// Runs once, calling handler concurrently until stop, SIGINT or SIGTERM.
+/// Responses have ten seconds to drain. Handlers must return before their threads can join.
+pub fn Service.run(self: Service, handler: fn(Incoming) !any -> Reply) !net !alloc -> Result(unit, net.NetError) {
+    let fields: Vec(Header) = []
+    let code = _run(self._h, fields, |method, target, headers, body| {
+        let r = handler(_incoming(method, target, headers, body))
+        _reply(r.status, r.headers, r.body)
+    })
+    if code != 0 { return .err(net.NetError { doing: "serve", kind: code, message: _message(code) }) }
+    .ok
+}
+
+/// Binds and runs until interrupted.
+pub fn serve(options: Server, handler: fn(Incoming) !any -> Reply) !net !alloc -> Result(unit, net.NetError) {
+    let server = listen(options)?
+    server.run(handler)
+}
+
+test "decoded components" {
+    let req = _incoming("GET", "/a%2Fb/c?x=a+b%2B&x=2", [], [])
+    assert_eq(req.segments(), ["a/b","c"])
+    assert_eq(req.param("x"), .some("a b+"))
+}
+
+test "local server can stop from a handler" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        s.stop()
+        text(200, req.header("HOST") ?? "")
+    })?
+    assert_eq(c.read_line()?, .some("HTTP/1.1 200 OK"))
+}
+
+test "client rejects file URLs and injection" {
+    assert(get("file:///etc/passwd").is_err())
+    assert(send(Request { url: "http://localhost", method: "GET\r\n" }).is_err())
+}
+
+test "curl follows redirects, keeps binary data and enforces limits" {
+    let s = listen(Server { host: "127.0.0.1", port: 0, threads: 3 })?
+    let base = "http://127.0.0.1:${s.port()}"
+    let c = net.connect("127.0.0.1", s.port(), 1.0)?
+    c.write_text("GET /start HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    s.run(|req| {
+        if req.path == "/file" { return redirect(302, "file:///etc/passwd") }
+        if req.path == "/gzip" {
+            let gzip: Vec(u8) = [31,139,8,0,0,0,0,0,2,255,43,205,75,206,207,45,40,74,45,46,78,77,1,0,221,174,66,177,12,0,0,0]
+            return Reply { status: 200, body: gzip }.with_header("Content-Encoding", "gzip")
+        }
+        if req.path == "/next" { return redirect(302, "/data") }
+        if req.path == "/data" { return text(404, "missing") }
+        if req.path == "/post" { return Reply { status: 200, body: req.body } }
+        assert(get(base + "/file").is_err())
+        assert_eq(get(base + "/gzip").unwrap().text(), "uncompressed")
+        let res = get(base + "/next").unwrap()
+        assert_eq(res.status, 404)
+        assert_eq(res.header("Content-Type"), .some("text/plain; charset=utf-8"))
+        assert_eq(res.text(), "missing")
+        assert(res.ok_status().is_err())
+        let upload = send(Request { method: "POST", url: base + "/post", body: [0,255] }).unwrap()
+        assert_eq(upload.body, [0,255])
+        assert(send(Request { url: base + "/data", max_bytes: 6 }).is_err())
+        s.stop()
+        empty(204)
+    })?
+}
