@@ -1392,7 +1392,7 @@ const Ctx = struct {
         var closed = false;
         var failed = false;
         for (arms, out) |a, *o| {
-            if (closed) s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches everything", .{});
+            if (closed and n.ty != .err) s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches everything", .{});
             c.push();
             const pat = c.pattern(a.pattern, n.ty, .bind);
             const guard = if (a.guard) |g| c.expect(g, .bool_) else null;
