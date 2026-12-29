@@ -37,3 +37,11 @@ fn other() {
         .none => .none
     }
 }
+
+fn ranges(xs: Vec(i64), n: i64) -> i64 {
+    for i in (n + 1)..xs[0] { let _ = i }
+    match xs {
+        [a, .., b] => a + b
+        [..] => 0
+    }
+}

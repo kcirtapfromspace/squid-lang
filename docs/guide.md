@@ -250,7 +250,7 @@ fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
     }
 }
 
-fn main() !io !net !db !proc !thread !alloc -> Result(unit) {
+fn main() !io !net !db !proc !alloc -> Result(unit) {
     let db = sqlite.open(env.get("DATABASE") ?? "notes.db")?
     db.script("create table if not exists notes(id integer primary key, text text not null)")?
     let server = http.listen(http.Server { port: 8080 })?

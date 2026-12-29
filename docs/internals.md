@@ -101,7 +101,8 @@ only `std/task` changes it.
 |---|---|
 | `run.py` | `tests/run/*.sq` must print `*.out`; `tests/errors/*.sq` must give the errors written in them; `tests/fmt` |
 | `std.py` | the `test` blocks inside each module of the library: its proof and its examples |
-| `fuzz.py` | random programs against the model |
+| `fuzz.py` | random programs about reading and changing values, against a model |
+| `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients |

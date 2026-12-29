@@ -66,8 +66,8 @@ fn space(p: Tag, pr: Role, t: Tag, r: Role) bool {
     if (p == .l_paren or p == .l_bracket or p == .dot or p == .dot_dot or pr == .prefix or pr == .open_pipe or pr == .open_angle) return false;
     if (r == .open_angle or r == .close_angle or r == .close_pipe) return false;
     return switch (t) {
-        .comma, .colon, .semicolon, .r_paren, .r_bracket, .question, .dot_dot => false,
-        .dot, .l_bracket => !value(p),
+        .comma, .colon, .semicolon, .r_paren, .r_bracket, .question => false,
+        .dot, .dot_dot, .l_bracket => !value(p),
         .l_paren => !value(p) and p != .kw_fn and pr != .close_angle,
         else => true,
     };

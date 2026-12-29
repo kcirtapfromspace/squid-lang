@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as tmp:
             f.write_text(m[1])
             for command in ("check", "test", "fmt"):
                 r = subprocess.run([SQUIDC, command, *(["--check"] if command == "fmt" else []), f], capture_output=True, text=True)
-                if r.returncode:
+                if r.returncode or command == "check" and r.stdout + r.stderr:
                     bad += 1
                     print(f"{doc.name}:{at}: squidc {command}\n{r.stdout}{r.stderr}")
                     break
@@ -26,7 +26,7 @@ for example in [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/mark
     count += 1
     for command in ("check", "test"):
         r = subprocess.run([SQUIDC, command, example], capture_output=True, text=True)
-        if r.returncode:
+        if r.returncode or command == "check" and r.stdout + r.stderr:
             bad += 1
             print(f"{example}: squidc {command}\n{r.stdout}{r.stderr}")
 print(f"{count} programs, {bad} bad")

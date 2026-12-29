@@ -24,6 +24,7 @@ is still missing.
 ```sh
 zig build && zig build test && python3 tests/all.py     # half a minute; nothing is done before this passes
 python3 tests/fuzz.py 3000 1                            # after any change to codegen.zig or squid.c
+python3 tests/flow.py 3000 1                            # the same, about control flow
 python3 bench/run.py                                    # after any change meant to make it faster
 ```
 
