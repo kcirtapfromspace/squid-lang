@@ -34,7 +34,7 @@ fn names(n: i64) !alloc -> i64 {
 fn main() !io !proc !alloc !thread !time !panic -> i64 {
     match env.args() {
         ["trap"] => {
-            let _ = heavy(100000000)
+            print(heavy(100000000))
             panic("on purpose")
         }
         ["wait"] => {
@@ -45,7 +45,7 @@ fn main() !io !proc !alloc !thread !time !panic -> i64 {
             for t in ts { t.join() }
         }
         // The C compiler must not take it for a loop that ends.
-        ["forever"] => while true { let _ = heavy(1000000) }
+        ["forever"] => while true { if heavy(1000000) == -1 { print(1) } }
         _ => {
             print(heavy(150000000) + light(15000000))
             print(names(300000))
@@ -77,7 +77,7 @@ def main():
         for text in ("memory asked for", "copied because", "x * 31", "copy.push"):
             assert text in r.stderr, r.stderr
         stacks = dict(l.rsplit(" ", 1) for l in folded.read_text().splitlines())
-        assert any(k.endswith("main;heavy") for k in stacks), stacks
+        assert any(k.startswith("main;heavy") for k in stacks), stacks
 
         # For tools.
         p = json.loads(profile(source, before=["--json"]).stdout.split("\n", 2)[2])

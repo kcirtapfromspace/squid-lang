@@ -184,6 +184,7 @@ static bool sqx_ws__buf_take(SqHandle *h, int64_t n, SqVec **out) {
 static int64_t sqx_ws__buf_find_head(SqHandle *h, int64_t limit) {
     WsConn *c = (void *)h;
     int64_t have = c->end - c->at;
+    if (!have) return -1;
     const char *p = c->buf + c->at;
     for (int64_t i = 0; i + 4 <= have; i++) {
         if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i + 4;

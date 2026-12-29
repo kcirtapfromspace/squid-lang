@@ -1265,6 +1265,8 @@ void sq_unlock(SqLock *l) {
 
 #ifdef SQ_LEAKS
 static int64_t sq_live_before;
+/// This counts blocks itself, and constants are never freed.
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
 static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
 #else
 static void sq_leaks_from_here(void) {}

@@ -689,7 +689,7 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
         pthread_mutex_lock(&w->lock);
         w->serving = NULL;
         double took = sq_seconds() - sq_waited - start;
-        if (took > 2e-3) w->slow += took;
+        if (took > 2e-3) w->slow = w->slow + took;
         w->requests++;
         if (http_stopping(s) && http_now() >= s->drain_until) {
             sq_handle_drop(h);
@@ -1164,7 +1164,7 @@ static void *http_worker(void *arg) {
         // Another thread may take the rest over while a handler runs. It will be told of them again.
         w->taken = false;
         for (int i = 0; i < n && !w->taken; i++) http_step(w, http_ready(&events[i]), true);
-        w->worked += sq_seconds() - sq_waited - start;
+        w->worked = w->worked + (sq_seconds() - sq_waited - start); // Not `+=`: gcc needs a library for that.
         // What came while a handler ran is in time: only the next round sees it.
         now = w->woke;
         if ((now < look_at || n == 256) && !http_stopping(s)) continue;

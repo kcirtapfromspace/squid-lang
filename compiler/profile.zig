@@ -120,7 +120,8 @@ pub const Profile = struct {
         const tries: []const []const []const u8 = if (mac)
             &.{&.{ "atos", "-i", "-fullPath", "-o", bin, "-f", tmp }}
         else
-            &.{ &.{ "sh", "-c", "exec addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp }, &.{ "sh", "-c", "exec llvm-addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp } };
+            // The one of LLVM first: the other mixes up inlined functions in what clang writes.
+            &.{ &.{ "sh", "-c", "exec llvm-addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp }, &.{ "sh", "-c", "exec addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp } };
         const text = for (tries) |argv| {
             const r = std.process.run(p.a, p.io, .{ .argv = argv }) catch continue;
             if (r.term == .exited and r.term.exited == 0) break r.stdout;
@@ -133,8 +134,7 @@ pub const Profile = struct {
             while (lines.next()) |l| {
                 if (l.len > 0) {
                     const name = l[0 .. std.mem.indexOf(u8, l, " (in ") orelse l.len];
-                    const line = if (std.mem.lastIndexOfScalar(u8, l, ':')) |k| std.fmt.parseInt(u32, std.mem.trimEnd(u8, l[k + 1 ..], ")"), 10) catch 0 else 0;
-                    try here.append(p.a, try p.frame(name, line));
+                    try here.append(p.a, try p.frame(name, std.mem.trimEnd(u8, l[name.len..], ")")));
                 } else if (here.items.len > 0) {
                     if (i < own.len) try p.frames.put(p.a, own[i], try here.toOwnedSlice(p.a));
                     here = .empty;
@@ -152,18 +152,23 @@ pub const Profile = struct {
                 continue;
             }
             const at = lines.next() orelse break;
-            const k = std.mem.lastIndexOfScalar(u8, at, ':') orelse continue;
-            const digits = std.mem.sliceTo(at[k + 1 ..], ' ');
-            if (i < own.len) try here.append(p.a, try p.frame(l, std.fmt.parseInt(u32, digits, 10) catch 0));
+            if (i < own.len) try here.append(p.a, try p.frame(l, std.mem.sliceTo(at, ' ')));
         }
     }
 
-    fn frame(p: *Profile, c_name: []const u8, line: u32) !Frame {
+    /// `at` ends in "/path/file:12".
+    fn frame(p: *Profile, c_name: []const u8, at: []const u8) !Frame {
+        const colon = std.mem.lastIndexOfScalar(u8, at, ':') orelse at.len;
+        var line = if (colon < at.len) std.fmt.parseInt(u32, at[colon + 1 ..], 10) catch 0 else 0;
         // The compiler may have split a function: `f12_main.part.0`.
         const name = std.mem.sliceTo(c_name, '.');
         var known: ?*const codegen.Name = p.names.getPtr(name);
         // A generic function is one, however many types it is compiled for.
         if (known) |k| known = (try p.once.getOrPutValue(p.a, try std.fmt.allocPrint(p.a, "{s}:{d}:{s}", .{ k.path, k.line, k.name }), k)).value_ptr.*;
+        // A line of the C code says nothing. Then the function's own is better.
+        if (known) |k| if (!std.mem.endsWith(u8, at[0..colon], std.fs.path.basename(k.path))) {
+            line = k.line;
+        };
         return .{ .fn_ = known, .text = if (known) |k| k.name else name, .line = line };
     }
 
@@ -210,7 +215,10 @@ pub const Profile = struct {
             };
             if (under.len > 0) (try p.below.getOrPutValue(p.a, under, 0)).value_ptr.* += r.head.weight;
             var key: std.ArrayList(u8) = .empty;
+            // What the system calls before the program begins is the same everywhere.
             var i = s.len;
+            while (i > 0 and s[i - 1].fn_ == null) i -= 1;
+            if (i == 0) i = s.len;
             while (i > 0) {
                 i -= 1;
                 if (key.items.len > 0) try key.append(p.a, ';');
