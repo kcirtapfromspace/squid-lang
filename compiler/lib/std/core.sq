@@ -353,8 +353,10 @@ pub extern fn str.from_code(code: u32) !alloc -> str from "squid"
 
 pub fn i64.abs(self: i64) -> i64 { if self < 0 { -self } else { self } }
 
-/// Traps when the result does not fit.
-pub fn i64.pow(self: i64, n: i64) -> i64 {
+/// Traps when the result does not fit, or when `n` is negative.
+pub fn i64.pow(self: i64, n: i64) -> i64
+    requires n >= 0
+{
     let out = 1
     for i in 0..n { out *= self }
     out
@@ -366,8 +368,11 @@ pub fn i64.mod(self: i64, n: i64) -> i64 {
     if r < 0 { r + n } else { r }
 }
 
-/// The quotient rounded down, which goes with `mod`.
-pub fn i64.div_floor(self: i64, n: i64) -> i64 { if self % n < 0 { self / n - 1 } else { self / n } }
+/// The quotient rounded down.
+pub fn i64.div_floor(self: i64, n: i64) -> i64 {
+    let r = self % n
+    if r != 0 && (r < 0) != (n < 0) { self / n - 1 } else { self / n }
+}
 
 pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"
 pub extern fn i64.wrapping_mul(self: i64, x: i64) -> i64 from "squid"

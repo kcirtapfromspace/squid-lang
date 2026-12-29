@@ -194,6 +194,24 @@ pub const Types = struct {
         }
     }
 
+    /// How many types stand inside each other: 3 for `Vec(Option(i64))`.
+    pub fn depth(t: *const Types, ty: Type) u32 {
+        var most: u32 = 0;
+        switch (t.kind(ty)) {
+            .simple, .param => {},
+            .vec => |e| most = t.depth(e),
+            .map => |m| most = @max(t.depth(m.key), t.depth(m.value)),
+            .adt => |a| for (a.args) |x| {
+                most = @max(most, t.depth(x));
+            },
+            .fn_ => |f| {
+                most = t.depth(f.ret);
+                for (f.params) |p| most = @max(most, t.depth(p.ty));
+            },
+        }
+        return most + 1;
+    }
+
     /// Whether `what` holds for the type or anything it is made of by name.
     pub fn mentions(t: *const Types, ty: Type, what: enum { hole, param, err }) bool {
         switch (t.kind(ty)) {

@@ -9,6 +9,8 @@
 #define SQ_SYMBOL(name) SQ_STRINGIZE2(__USER_LABEL_PREFIX__) #name
 
 bool sq_threads = false;
+/// Threads that have not ended.
+_Atomic int sq_tasks = 0;
 int sq_argc;
 char **sq_argv;
 _Thread_local const SqSite *sq_site;
@@ -452,6 +454,7 @@ void sq_show_f64(SqStr *b, double x) {
             snprintf(s, sizeof s, "%.*g", p, x);
             if (strtod(s, 0) == x) break;
         }
+        if (!strpbrk(s, ".e")) strcat(s, ".0");
     }
     sq_str_append(b, sq_str_z(s));
 }
@@ -588,7 +591,8 @@ SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
     return r;
 }
 static bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t) {
-    if (a == b && t->kind != SQ_F64) return true;
+    // What has a hash holds no NaN, which differs from itself.
+    if (a == b && (t->hash || !a)) return true;
     int64_t n = sq_vec_len(a);
     if (n != sq_vec_len(b)) return false;
     for (int64_t i = 0; i < n; i++)
@@ -845,10 +849,16 @@ static void sq_map_drop_entries(SqMap *m, const SqType *k, const SqType *v) {
             sq_drop_as(v, sq_map_value(m, i));
         }
 }
-void sq_map_free(SqMap *m, const SqType *k, const SqType *v) {
-    sq_map_drop_entries(m, k, v);
-    free(m->index);
+static void sq_map_free_block(void *p, const SqType *k) {
+    SqMap *m = p;
+    sq_map_drop_entries(m, k, (const SqType *)(const void *)m->index);
     free(m);
+}
+void sq_map_free(SqMap *m, const SqType *k, const SqType *v) {
+    // The index is of no use any more. Its place carries the second type.
+    free(m->index);
+    m->index = (int32_t *)(void *)(uintptr_t)v;
+    sq_free_deep(m, sq_map_free_block, k);
 }
 static inline int64_t sq_map_slot(const SqMap *m, const void *key, const SqType *k) {
     int64_t s = (int64_t)k->hash(key, sq_seed) & m->mask;
@@ -1045,7 +1055,8 @@ static void sq_leaks_from_here(void) {}
 #endif
 int sq_finish(int code) {
 #ifdef SQ_LEAKS
-    if (sq_live != sq_live_before) {
+    // Threads that nobody waited for still hold what they work with.
+    if (!sq_tasks && sq_live != sq_live_before) {
         fflush(stdout);
         fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
         code = 99;

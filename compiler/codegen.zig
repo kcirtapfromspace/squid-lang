@@ -10,6 +10,7 @@ const types = @import("types.zig");
 const tir = @import("tir.zig");
 const sema = @import("sema.zig");
 const check = @import("check.zig");
+const constants = @import("constants.zig");
 const Type = types.Type;
 const Node = tir.Node;
 const Sema = sema.Sema;
@@ -117,21 +118,8 @@ const Gen = struct {
         return g.s.adts.items[g.s.adtOf(t).?.id].is_enum;
     }
 
-    /// Whether a `t` holds a `target` without a heap block in between.
-    fn holds(g: *Gen, t: Type, target: Type, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
-        if (t == target) return true;
-        if (g.s.adtOf(t) == null) return false;
-        if ((seen.getOrPut(g.a, t) catch oom()).found_existing) return false;
-        for (g.fields(t)) |f| if (g.holds(f, target, seen)) return true;
-        for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| for (g.payload(t, v)) |p| if (g.holds(p, target, seen)) return true;
-        return false;
-    }
-
-    /// A payload that would make its own enum endless lives in a block of its own.
     fn boxed(g: *Gen, enum_: Type, p: Type) bool {
-        if (g.s.adtOf(p) == null) return false;
-        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
-        return g.holds(p, enum_, &seen);
+        return g.s.boxed(enum_, p);
     }
 
     fn make(g: *Gen, t: Type) void {
@@ -615,36 +603,13 @@ const Gen = struct {
         return name;
     }
 
-    /// Constants in an order where each comes after those it needs, also through functions.
-    fn order(g: *Gen, id: u32, seen: *std.AutoHashMapUnmanaged(u32, void), seen_fns: *std.AutoHashMapUnmanaged(u32, void)) void {
+    /// Constants in an order where each comes after those it needs.
+    fn order(g: *Gen, id: u32, seen: *std.AutoHashMapUnmanaged(u32, void)) void {
         if ((seen.getOrPut(g.a, id) catch oom()).found_existing) return;
         _ = g.constant(id);
-        var ctx: Deps = .{ .g = g, .seen = seen, .seen_fns = seen_fns };
-        walk(g.s.consts.items[id].body.?.body, &ctx);
+        for (constants.needs(g.s, id)) |n| g.order(n, seen);
         g.const_order.append(g.a, id) catch oom();
     }
-
-    const Deps = struct {
-        g: *Gen,
-        seen: *std.AutoHashMapUnmanaged(u32, void),
-        seen_fns: *std.AutoHashMapUnmanaged(u32, void),
-
-        pub fn visit(d: *Deps, n: *const Node) bool {
-            switch (n.kind) {
-                .const_ => |id| d.g.order(id, d.seen, d.seen_fns),
-                .call => |c| d.function(c.inst),
-                .fn_ref => |id| d.function(id),
-                else => {},
-            }
-            return true;
-        }
-
-        fn function(d: *Deps, id: u32) void {
-            if ((d.seen_fns.getOrPut(d.g.a, id) catch oom()).found_existing) return;
-            check.ensure(d.g.s, id);
-            if (d.g.s.insts.items[id].body) |b| walk(b.body, d);
-        }
-    };
 
     fn drain(g: *Gen) void {
         while (g.queue.pop()) |id| {
@@ -702,12 +667,11 @@ const Gen = struct {
         g.drain();
         // Constants may need functions, which may need constants.
         var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
-        var seen_fns: std.AutoHashMapUnmanaged(u32, void) = .empty;
         var init: Buf = .empty;
         var i: usize = 0;
         var k: usize = 0;
         while (k < g.consts.count()) : (k += 1) {
-            g.order(g.consts.keys()[k], &seen, &seen_fns);
+            g.order(g.consts.keys()[k], &seen);
             while (i < g.const_order.items.len) : (i += 1) {
                 const id = g.const_order.items[i];
                 const b = s.consts.items[id].body.?;
@@ -734,90 +698,7 @@ fn cleanName(a: std.mem.Allocator, name: []const u8) []const u8 {
 
 // ---- looking through the tree
 
-/// Calls `ctx.visit` for every expression below and including `n`, closures' bodies too. Goes no
-/// deeper where it returns false.
-fn walk(n: *const Node, ctx: anytype) void {
-    if (!ctx.visit(n)) return;
-    switch (n.kind) {
-        .bad, .unit, .int, .float, .bool_, .str, .local, .const_, .fn_ref, .break_, .continue_ => {},
-        .field => |f| walk(f.obj, ctx),
-        .index => |x| {
-            walk(x.obj, ctx);
-            walk(x.index, ctx);
-        },
-        .cell, .neg, .not, .bit_not => |x| walk(x, ctx),
-        .call => |c| for (c.args) |a| walk(a.node, ctx),
-        .call_value => |c| {
-            walk(c.callee, ctx);
-            for (c.args) |a| walk(a.node, ctx);
-        },
-        .lambda => |b| walk(b.body, ctx),
-        .struct_new => |fs| for (fs) |f| walk(f.node, ctx),
-        .enum_new => |e| for (e.args) |x| walk(x, ctx),
-        .vec_new => |xs| for (xs) |x| walk(x, ctx),
-        .binary => |b| {
-            walk(b.lhs, ctx);
-            walk(b.rhs, ctx);
-        },
-        .and_, .or_ => |b| {
-            walk(b.lhs, ctx);
-            walk(b.rhs, ctx);
-        },
-        .coalesce => |b| {
-            walk(b.value, ctx);
-            walk(b.other, ctx);
-        },
-        .convert => |c| walk(c.node, ctx),
-        .interp => |ps| for (ps) |p| if (p == .node) walk(p.node, ctx),
-        .try_ => |t| walk(t.value, ctx),
-        .block => |b| {
-            for (b.stmts) |s| walkStmt(s, ctx);
-            if (b.value) |v| walk(v, ctx);
-        },
-        .if_ => |f| {
-            for (f.conds) |c| walk(c.node, ctx);
-            walk(f.then, ctx);
-            if (f.else_) |e| walk(e, ctx);
-        },
-        .match_ => |m| {
-            walk(m.subject, ctx);
-            for (m.arms) |a| {
-                if (a.guard) |g| walk(g, ctx);
-                walk(a.body, ctx);
-            }
-        },
-        .return_ => |r| if (r) |x| walk(x, ctx),
-    }
-}
-
-fn walkStmt(s: tir.Stmt, ctx: anytype) void {
-    switch (s) {
-        .let_ => |l| walk(l.value, ctx),
-        .let_pattern => |l| {
-            walk(l.value, ctx);
-            if (l.else_) |e| walk(e, ctx);
-        },
-        .assign => |a| {
-            if (@hasDecl(@TypeOf(ctx.*), "assigned")) ctx.assigned(a.target);
-            walk(a.target, ctx);
-            walk(a.value, ctx);
-        },
-        .expr, .defer_ => |e| walk(e, ctx),
-        .while_ => |w| {
-            for (w.conds) |c| walk(c.node, ctx);
-            walk(w.body, ctx);
-        },
-        .for_range => |f| {
-            walk(f.from, ctx);
-            walk(f.to, ctx);
-            walk(f.body, ctx);
-        },
-        .for_each => |f| {
-            walk(f.iter, ctx);
-            walk(f.body, ctx);
-        },
-    }
-}
+const walk = tir.walk;
 
 fn root(n: *const Node) ?u32 {
     return switch (n.kind) {
@@ -1598,15 +1479,17 @@ const Fun = struct {
             .binary => |b| return f.binary(n, b.op, b.lhs, b.rhs),
             .and_, .or_ => |b| {
                 const is_and = n.kind == .and_;
-                if (Quiet.check_(b.rhs)) {
-                    const l = f.expr(b.lhs);
-                    return plain(.bool_, g.fmt("({s} {s} {s})", .{ l.code, if (is_and) "&&" else "||", f.expr(b.rhs).code }));
-                }
-                const t = f.temp();
-                f.line("bool {s} = {s};", .{ t, f.expr(b.lhs).code });
-                f.line("if ({s}{s}) {{", .{ if (is_and) "" else "!", t });
+                const l = f.expr(b.lhs);
+                const before = f.w.items.len;
                 f.pushFrame();
                 const r = f.expr(b.rhs);
+                if (f.w.items.len == before) {
+                    f.popFrame(false);
+                    return plain(.bool_, g.fmt("({s} {s} {s})", .{ l.code, if (is_and) "&&" else "||", r.code }));
+                }
+                // The right side needs statements of its own. They may only run when the left side says so.
+                const t = f.temp();
+                f.w.insertSlice(g.a, before, g.fmt("bool {s} = {s};\nif ({s}{s}) {{\n", .{ t, l.code, if (is_and) "" else "!", t })) catch oom();
                 if (b.rhs.ty != .never) f.line("{s} = {s};", .{ t, r.code });
                 f.popFrame(b.rhs.ty != .never);
                 f.line("}}", .{});
@@ -1813,7 +1696,7 @@ const Fun = struct {
         if (ty == .str) return f.line("sq_str_append({s}, {s});", .{ t, v.code });
         if (ty.isInt()) return f.line("sq_show_{s}64({s}, {s});", .{ if (ty.isSigned()) "i" else "u", t, v.code });
         if (ty == .f64) return f.line("sq_show_f64({s}, {s});", .{ t, v.code });
-        const a = if (v.owned or v.cheap and ty != .unit and v.code[0] != '(') v else f.alias(v);
+        const a = if (v.owned or v.cheap and ty != .unit and ty != .bool_ and v.code[0] != '(') v else f.alias(v);
         f.line("sq_show({s}, &{s}, {s}, false);", .{ t, a.code, g.desc(ty) });
     }
 

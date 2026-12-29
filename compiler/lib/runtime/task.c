@@ -38,6 +38,7 @@ static void *sq_task_main(void *p) {
     ((void (*)(SqEnv *))f.fn)(f.env);
     sq_fn_drop(f);
     sq_unguard_stack(stack);
+    sq_tasks--;
     return 0;
 }
 static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
@@ -47,6 +48,7 @@ static SqHandle *sqx_task__spawn(SqFn f, const SqSite *site) {
     SqFn *copy = sq_alloc(sizeof *copy);
     *copy = f;
     sq_retain((SqHdr *)f.env);
+    sq_tasks++;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 8 << 20);

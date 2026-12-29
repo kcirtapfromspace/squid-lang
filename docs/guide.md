@@ -142,9 +142,10 @@ leave the closure.
 
 ```squid
 fn largest<T: Ord>(xs: Vec(T)) -> Option(T) { ... }    // bounds: Eq Hash Ord Show, and your traits
-trait Area { fn area(self) -> f64 }                    // `fn show(self)` in an `impl Show` is what prints
+trait Area { fn area(self) -> f64 }
 impl Area for Shape { fn area(self) -> f64 { ... } }
 fn total<T: Area>(xs: Vec(T)) -> f64 { ... }
+fn Point.show(self: Point) !alloc -> str { "(${self.x}, ${self.y})" }   // how it is printed; there is a default
 ```
 
 ## Errors
@@ -171,7 +172,7 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 
 | | |
 |---|---|
-| `!alloc` | makes or grows text, lists, maps, closures; also `xs[i] = x` (it may have to copy) |
+| `!alloc` | makes or grows text, lists, maps, closures, and values that contain their own type; also `xs[i] = x` (it may have to copy) |
 | `!io` | the terminal: `print`, reading standard input |
 | `!fs` `!net` `!db` | files, network, database |
 | `!time` `!rand` | the clock, random numbers |

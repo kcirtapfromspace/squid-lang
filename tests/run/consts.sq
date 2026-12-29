@@ -1,0 +1,20 @@
+// Constants come after what they need, also when only `show` or a function needs it.
+const LABEL = "p"
+struct P { x: i64 }
+fn P.show(self: P) !alloc -> str { "${LABEL}${NAMES[self.x]}" }
+const A = "${P { x: 1 }}"
+const B = text([Option.some(P { x: 0 })])
+const NAMES = ["zero", "one"]
+const C = twice()
+const BASE = 21
+fn twice() -> i64 { BASE * 2 }
+fn text<T: Show>(x: T) !alloc -> str { "<${x}>" }
+
+fn main() !io !alloc !panic {
+    print("${A} ${B} ${C}")
+    let nan = 0.0 / 0.0
+    let ys = [[nan]]
+    let zs = ys
+    assert(ys != zs && [nan] != [nan] && [1.5] == [1.5] && ys[0..0] == zs[0..0])
+    assert_eq([7.div_floor(-2), (-7).div_floor(-2), (-7).div_floor(2), 7.div_floor(2), 6.div_floor(-2)], [-4, 3, -4, 3, -3])
+}

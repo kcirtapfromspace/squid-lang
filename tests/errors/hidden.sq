@@ -1,0 +1,40 @@
+// Nothing gets past the signature.
+import "std/task"
+
+trait Each { fn each(self, f: fn(i64) !any) }
+struct R { n: i64 }
+impl Each for R { fn each(self, f: fn(i64) !any) { f(self.n) } }
+fn go<T: Each>(x: T) { x.each(|i| print(i)) } //~ EFF_MISSING
+
+struct P { x: i64 }
+fn P.show(self: P) !io -> str { //~ TYP_SHOW
+    print("side effect")
+    "p"
+}
+
+struct Q { x: i64, f: fn(i64) -> i64 }
+fn Q.show(self: Q, n: i64) -> i64 { self.x + n } //~ TYP_SHOW
+
+struct Node { v: i64, next: Option(Node) }
+fn grow(n: Node) -> Node { Node { v: 1, next: .some(n) } } //~ EFF_MISSING
+
+fn bump(mut n: i64) -> i64 {
+    n += 1
+    n
+}
+fn h(mut n: i64) -> i64 requires bump(mut n) > 0 { n } //~ CTR_EFFECT
+
+fn handle_of(m: task.Mutex(i64)) !thread {
+    let task.Mutex { _h: h } = m //~ NAM_PRIVATE
+    let _ = h
+}
+
+fn main() !io !thread !alloc {
+    go(R { n: 3 })
+    print(P { x: 1 })
+    print(grow(Node { v: 1, next: .none }).v)
+    let n = 1
+    print(h(mut n))
+    handle_of(task.Mutex.new(1))
+    print(Q { x: 1, f: |x| x }.show(1))
+}

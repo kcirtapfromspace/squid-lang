@@ -42,13 +42,15 @@ payloads are reference counted underneath, and a write to a shared buffer copies
 - `for`, `match` and `if let` bindings are read-only.
 - No global variables; `const` only.
 - Evaluation goes from left to right. In `place = value` the indexes come first, then the value, then the
-  place is looked up. An index that is read is checked there and then.
+  place is looked up. An index that is read is checked there and then. `x += e` adds to what `x` is after
+  `e` was worked out.
 - Counts turn atomic when the first thread starts. A thread can only write buffers it alone holds, so
   data races cannot be written either. Shared state goes through `Mutex(T)` and `Channel(T)`.
 - Recursive enums box the recursive payload by themselves. Cycles are only possible through
   `Mutex`, and leak.
 - `!alloc` stays, and is honest: string building, growing, and writes through a `Vec` (which may have
-  to copy) all carry it. The compiler can add it for you.
+  to copy) all carry it. The compiler can add it for you. One thing stays unsaid: a generic function that
+  puts a `T` in an `Option` needs a block for it when that `T` contains an `Option(T)`.
 
 Implementation notes for the C backend: by-value arguments are passed at +0. An argument read from a
 variable is copied (+1) first if any later argument, or the call itself, can mutate that variable.

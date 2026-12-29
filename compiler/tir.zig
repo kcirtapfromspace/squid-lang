@@ -131,3 +131,88 @@ pub const Pattern = struct {
 };
 
 pub const FieldPattern = struct { index: u32, pattern: *const Pattern };
+
+/// Calls `ctx.visit` for every expression below and including `n`, closures' bodies too. Goes no
+/// deeper where it returns false.
+pub fn walk(n: *const Node, ctx: anytype) void {
+    if (!ctx.visit(n)) return;
+    switch (n.kind) {
+        .bad, .unit, .int, .float, .bool_, .str, .local, .const_, .fn_ref, .break_, .continue_ => {},
+        .field => |f| walk(f.obj, ctx),
+        .index => |x| {
+            walk(x.obj, ctx);
+            walk(x.index, ctx);
+        },
+        .cell, .neg, .not, .bit_not => |x| walk(x, ctx),
+        .call => |c| for (c.args) |a| walk(a.node, ctx),
+        .call_value => |c| {
+            walk(c.callee, ctx);
+            for (c.args) |a| walk(a.node, ctx);
+        },
+        .lambda => |b| walk(b.body, ctx),
+        .struct_new => |fs| for (fs) |f| walk(f.node, ctx),
+        .enum_new => |e| for (e.args) |x| walk(x, ctx),
+        .vec_new => |xs| for (xs) |x| walk(x, ctx),
+        .binary => |b| {
+            walk(b.lhs, ctx);
+            walk(b.rhs, ctx);
+        },
+        .and_, .or_ => |b| {
+            walk(b.lhs, ctx);
+            walk(b.rhs, ctx);
+        },
+        .coalesce => |b| {
+            walk(b.value, ctx);
+            walk(b.other, ctx);
+        },
+        .convert => |c| walk(c.node, ctx),
+        .interp => |ps| for (ps) |p| if (p == .node) walk(p.node, ctx),
+        .try_ => |t| walk(t.value, ctx),
+        .block => |b| {
+            for (b.stmts) |s| walkStmt(s, ctx);
+            if (b.value) |v| walk(v, ctx);
+        },
+        .if_ => |f| {
+            for (f.conds) |c| walk(c.node, ctx);
+            walk(f.then, ctx);
+            if (f.else_) |e| walk(e, ctx);
+        },
+        .match_ => |m| {
+            walk(m.subject, ctx);
+            for (m.arms) |a| {
+                if (a.guard) |g| walk(g, ctx);
+                walk(a.body, ctx);
+            }
+        },
+        .return_ => |r| if (r) |x| walk(x, ctx),
+    }
+}
+
+fn walkStmt(s: Stmt, ctx: anytype) void {
+    switch (s) {
+        .let_ => |l| walk(l.value, ctx),
+        .let_pattern => |l| {
+            walk(l.value, ctx);
+            if (l.else_) |e| walk(e, ctx);
+        },
+        .assign => |a| {
+            if (@hasDecl(@TypeOf(ctx.*), "assigned")) ctx.assigned(a.target);
+            walk(a.target, ctx);
+            walk(a.value, ctx);
+        },
+        .expr, .defer_ => |e| walk(e, ctx),
+        .while_ => |w| {
+            for (w.conds) |c| walk(c.node, ctx);
+            walk(w.body, ctx);
+        },
+        .for_range => |f| {
+            walk(f.from, ctx);
+            walk(f.to, ctx);
+            walk(f.body, ctx);
+        },
+        .for_each => |f| {
+            walk(f.iter, ctx);
+            walk(f.body, ctx);
+        },
+    }
+}
