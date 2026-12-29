@@ -1,0 +1,616 @@
+/// Regular expressions, without a pattern that can hang the program: the time grows with the length of the
+/// text times that of the pattern, whatever they are.
+///
+/// `.` `[a-z]` `[^a-z]` `\d \w \s` `\D \W \S` `\b \B` `^ $` `|` `( )` `(?: )` `(?<name> )` `* + ?` `{2}` `{2,}`
+/// `{2,5}`; as few as possible with a `?` after it, as in `.*?`. In front of all: `(?i)` ignores the case of a-z,
+/// `(?m)` lets `^ $` match at every line, `(?s)` lets `.` match a line end. `\d \w \s \b` are about ASCII. `$` is
+/// the very end. In a Squid string a `\` is written `\\`.
+pub struct Regex {
+    _code: Vec(Inst)
+    _names: Vec(str)
+    _prefix: str = ""
+    _first: Option(Set) = .none
+    _anchored: bool = false
+}
+
+/// `groups[0]` is the whole match. A group that took no part is `.none`.
+pub struct Match { start: i64, end: i64, text: str, groups: Vec(Option(str)), _names: Vec(str) }
+
+/// What `(?<name>...)` matched.
+pub fn Match.group(self: Match, name: str) -> Option(str) { self.groups[self._names.index_of(name)?] }
+
+struct Range { low: u32, high: u32 }
+
+// Bits for the first 128 characters, ranges for the rest.
+struct Set { low: u64 = 0, high: u64 = 0, ranges: Vec(Range) = [], negated: bool = false }
+
+enum Inst {
+    char(u32)
+    set(Set)
+    any
+    not_line_end
+    split(i64, i64)
+    jump(i64)
+    save(i64)
+    start
+    end
+    line_start
+    line_end
+    word_edge(bool)
+    done
+}
+
+enum Node {
+    one(Inst)
+    all(Vec(Node))
+    either(Vec(Node))
+    group(i64, Node)
+    repeat(Node, Times)
+}
+
+// `most` is -1 when there is no end.
+struct Times { least: i64, most: i64, greedy: bool = true }
+
+const LAST: u32 = 0x10FFFF
+
+fn Set.add(mut self: Set, r: Range) !alloc {
+    for c in r.low.to_i64()..min(r.high.to_i64(), 127) + 1 {
+        if c < 64 { self.low = self.low | 1 << c } else { self.high = self.high | 1 << c - 64 }
+    }
+    if r.high > 127 { self.ranges.push(Range { low: max(r.low, 128), high: r.high }) }
+}
+
+fn Set.has(self: Set, c: u32) -> bool {
+    let found = if c < 64 {
+        self.low >> c.to_i64() & 1 == 1
+    } else if c < 128 {
+        self.high >> c.to_i64() - 64 & 1 == 1
+    } else { self.in_ranges(c) }
+    found != self.negated
+}
+
+fn Set.in_ranges(self: Set, c: u32) -> bool {
+    for r in self.ranges {
+        if c >= r.low && c <= r.high { return true }
+    }
+    false
+}
+
+// Bits 1 to 26 are the upper case letters, 33 to 58 the lower case ones.
+fn Set.both_cases(mut self: Set) {
+    let letters = (self.high >> 1 | self.high >> 33) & 0x3FFFFFF
+    self.high = self.high | letters << 1 | letters << 33
+}
+
+fn class(letter: u32) !alloc -> Option(Vec(Range)) {
+    let some = match letter {
+        'd' | 'D' => [Range { low: '0', high: '9' }]
+        's' | 'S' => [Range { low: 9, high: 13 }, Range { low: ' ', high: ' ' }]
+        'w' | 'W' => [Range { low: '0', high: '9' }, Range { low: 'A', high: 'Z' }, Range { low: '_', high: '_' }, Range { low: 'a', high: 'z' }]
+        _ => { return .none }
+    }
+    if letter >= 'a' { return .some(some) }
+    let rest: Vec(Range) = []
+    let from: u32 = 0
+    for r in some {
+        rest.push(Range { low: from, high: r.low - 1 })
+        from = r.high + 1
+    }
+    rest.push(Range { low: from, high: LAST })
+    .some(rest)
+}
+
+struct Parser { s: str, i: i64 = 0, names: Vec(str) = [""], ignore_case: bool = false, lines: bool = false, dot_all: bool = false, depth: i64 = 0 }
+
+fn Parser.over(self: Parser) -> bool { self.i >= self.s.len() }
+
+fn Parser.sees(self: Parser, b: u8) -> bool { self.i < self.s.len() && self.s.byte(self.i) == b }
+
+fn Parser.eat(mut self: Parser, text: str) -> bool {
+    let there = self.s[self.i..self.s.len()].starts_with(text)
+    if there { self.i += text.len() }
+    there
+}
+
+fn width(c: u32) -> i64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+
+fn Parser.next(mut self: Parser) !alloc -> Result(u32) {
+    if self.over() { return .err(self.wrong("the pattern ends too early")) }
+    let c = self.s.code_at(self.i)
+    self.i += width(c)
+    .ok(c)
+}
+
+fn Parser.wrong(self: Parser, why: str) !alloc -> Error { error("${why}, at byte ${self.i} of the pattern ${self.s}") }
+
+fn Parser.flags(mut self: Parser) !alloc {
+    let .some(end) = self.s.find(")") else { return }
+    let letters = self.s[0..end]
+    if letters.len() < 3 || !letters.starts_with("(?") { return }
+    if !letters.bytes().slice(2, end).all(|b| b == 'i' || b == 'm' || b == 's') { return }
+    self.ignore_case = letters.contains("i")
+    self.lines = letters.contains("m")
+    self.dot_all = letters.contains("s")
+    self.i = end + 1
+}
+
+fn Parser.either(mut self: Parser) !alloc -> Result(Node) {
+    self.depth += 1
+    if self.depth > 100 { return .err(self.wrong("groups go more than 100 deep")) }
+    let ways = [self.all()?]
+    while self.eat("|") { ways.push(self.all()?) }
+    self.depth -= 1
+    .ok(if ways.len() == 1 { ways[0] } else { .either(ways) })
+}
+
+fn Parser.all(mut self: Parser) !alloc -> Result(Node) {
+    let out: Vec(Node) = []
+    while !self.over() && !self.sees('|') && !self.sees(')') {
+        let node = self.one()?
+        if let .some(times) = self.times()? {
+            node = .repeat(node, times)
+            if self.times()?.is_some() { return .err(self.wrong("this repeats what is repeated already; use a group")) }
+        }
+        out.push(node)
+    }
+    .ok(.all(out))
+}
+
+fn Parser.times(mut self: Parser) !alloc -> Result(Option(Times)) {
+    let out = Times { least: 0, most: -1 }
+    if self.eat("+") { out.least = 1 } else if self.eat("?") { out.most = 1 } else if self.eat("{") {
+        out.least = self.number()?
+        out.most = if !self.eat(",") { out.least } else if self.sees('}') { -1 } else { self.number()? }
+        if !self.eat("}") { return .err(self.wrong("expected `}`; a brace itself is `\\{`")) }
+        if out.most >= 0 && out.most < out.least { return .err(self.wrong("at most is less than at least")) }
+    } else if !self.eat("*") { return .ok(.none) }
+    out.greedy = !self.eat("?")
+    .ok(.some(out))
+}
+
+fn Parser.number(mut self: Parser) !alloc -> Result(i64) {
+    let start = self.i
+    while !self.over() && self.s.byte(self.i) >= '0' && self.s.byte(self.i) <= '9' { self.i += 1 }
+    let n = self.s[start..self.i].to_i64() ?? -1
+    if n < 0 || n > 1000 { return .err(self.wrong("expected a number up to 1000; a brace itself is `\\{`")) }
+    .ok(n)
+}
+
+fn Parser.one(mut self: Parser) !alloc -> Result(Node) {
+    let c = self.next()?
+    match c {
+        '(' => self.group()
+        '[' => .ok(.one(.set(self.set()?)))
+        '.' => .ok(.one(if self.dot_all { .any } else { .not_line_end }))
+        '^' => .ok(.one(if self.lines { .line_start } else { .start }))
+        '$' => .ok(.one(if self.lines { .line_end } else { .end }))
+        '*' | '+' | '?' | '{' => .err(self.wrong("there is nothing here to repeat"))
+        '\\' => {
+            let e = self.next()?
+            match e {
+                'b' | 'B' => { return .ok(.one(.word_edge(e == 'b'))) }
+                'A' => { return .ok(.one(.start)) }
+                'z' => { return .ok(.one(.end)) }
+                _ => {}
+            }
+            if let .some(ranges) = class(e) {
+                let set = Set {}
+                for r in ranges { set.add(r) }
+                return .ok(.one(.set(set)))
+            }
+            .ok(self.char(self.escaped(e)?))
+        }
+        _ => .ok(self.char(c))
+    }
+}
+
+fn Parser.char(self: Parser, c: u32) !alloc -> Node {
+    if !self.ignore_case || c > 127 { return .one(.char(c)) }
+    let set = Set {}
+    set.add(Range { low: c, high: c })
+    set.both_cases()
+    if set.low.count_ones() + set.high.count_ones() == 1 { .one(.char(c)) } else { .one(.set(set)) }
+}
+
+fn Parser.escaped(mut self: Parser, c: u32) !alloc -> Result(u32) {
+    match c {
+        'n' => .ok('\n')
+        't' => .ok('\t')
+        'r' => .ok('\r')
+        'f' => .ok(12)
+        'v' => .ok(11)
+        '0' => .ok(0)
+        'x' | 'u' => {
+            let braces = self.eat("{")
+            let start = self.i
+            let n = if c == 'x' { 2 } else { 4 }
+            while !self.over() && !self.sees('}') && (braces || self.i < start + n) { let _ = self.next()? }
+            let digits = self.s[start..self.i]
+            let code = digits.hex_to_u64() ?? 0x110000
+            if code > 0x10FFFF || braces && !self.eat("}") || !braces && digits.len() != n { return .err(self.wrong("expected `\\x41`, `\\u0041` or `\\u{1F600}`")) }
+            .ok(code.to_u32())
+        }
+        _ if c >= '1' && c <= '9' => .err(self.wrong("a pattern cannot refer back to a group"))
+        _ => {
+            if c > 127 || is_word(c.wrap_u8()) { return .err(self.wrong("there is no `\\${str.from_code(c)}`")) }
+            .ok(c)
+        }
+    }
+}
+
+fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+
+fn Parser.set(mut self: Parser) !alloc -> Result(Set) {
+    let out = Set { negated: self.eat("^") }
+    let first = true
+    while first || !self.sees(']') {
+        first = false
+        let low = self.next()?
+        if low == '\\' {
+            let e = self.next()?
+            if let .some(ranges) = class(e) {
+                for r in ranges { out.add(r) }
+                continue
+            }
+            low = self.escaped(e)?
+        }
+        let high = low
+        if self.sees('-') && !self.s[self.i..self.s.len()].starts_with("-]") {
+            self.i += 1
+            high = self.next()?
+            if high == '\\' {
+                let e = self.next()?
+                high = self.escaped(e)?
+            }
+            if high < low { return .err(self.wrong("this range goes backwards")) }
+        }
+        out.add(Range { low, high })
+    }
+    self.i += 1
+    if self.ignore_case { out.both_cases() }
+    .ok(out)
+}
+
+fn Parser.group(mut self: Parser) !alloc -> Result(Node) {
+    let number = -1
+    if !self.eat("?:") {
+        let name = ""
+        if self.eat("?<") || self.eat("?P<") {
+            let start = self.i
+            while !self.over() && is_word(self.s.byte(self.i)) { self.i += 1 }
+            name = self.s[start..self.i]
+            if name.is_empty() || !self.eat(">") { return .err(self.wrong("expected `(?<name>`")) }
+            if self.names.contains(name) { return .err(self.wrong("there are two groups with the name ${name}")) }
+        } else if self.sees('?') { return .err(self.wrong("only `(?:` and `(?<name>` are known here, and `(?i)`, `(?m)`, `(?s)` in front of all")) }
+        number = self.names.len()
+        self.names.push(name)
+    }
+    let inside = self.either()?
+    if !self.eat(")") { return .err(self.wrong("expected `)`")) }
+    .ok(if number < 0 { inside } else { .group(number, inside) })
+}
+
+fn emit(mut code: Vec(Inst), node: Node) !alloc -> Result(unit) {
+    if code.len() > 20000 { return .err(error("the pattern is too large when its repetitions are written out")) }
+    match node {
+        .one(i) => code.push(i)
+        .all(nodes) => for n in nodes { emit(mut code, n)? }
+        .either(ways) => {
+            let ends: Vec(i64) = []
+            for i, way in ways {
+                let at = code.len()
+                if i + 1 < ways.len() { code.push(.split(at + 1, 0)) }
+                emit(mut code, way)?
+                if i + 1 < ways.len() {
+                    ends.push(code.len())
+                    code.push(.jump(0))
+                    code[at] = .split(at + 1, code.len())
+                }
+            }
+            for e in ends { code[e] = .jump(code.len()) }
+        }
+        .group(n, inside) => {
+            code.push(.save(2 * n))
+            emit(mut code, inside)?
+            code.push(.save(2 * n + 1))
+        }
+        .repeat(inside, t) => {
+            let start = code.len()
+            for _ in 0..t.least {
+                start = code.len()
+                emit(mut code, inside)?
+            }
+            if t.most < 0 && t.least > 0 {
+                let after = code.len() + 1
+                code.push(if t.greedy { .split(start, after) } else { .split(after, start) })
+            } else {
+                let skips: Vec(i64) = []
+                for _ in 0..if t.most < 0 { 1 } else { t.most - t.least } {
+                    skips.push(code.len())
+                    code.push(.jump(0))
+                    emit(mut code, inside)?
+                }
+                if t.most < 0 { code.push(.jump(start)) }
+                let after = code.len()
+                for at in skips { code[at] = if t.greedy { .split(at + 1, after) } else { .split(after, at + 1) } }
+            }
+        }
+    }
+    .ok
+}
+
+/// Reads a pattern. Do it once, outside the loop.
+pub fn compile(pattern: str) !alloc -> Result(Regex) {
+    let p = Parser { s: pattern }
+    p.flags()
+    let tree = p.either()?
+    if !p.over() { return .err(p.wrong("this `)` closes nothing; the character itself is `\\)`")) }
+    let code: Vec(Inst) = []
+    emit(mut code, tree)?
+    code.push(.done)
+    let out = Regex { _code: code, _names: p.names }
+    out._anchored = if let .start = code[0] { true } else { false }
+    for i in code {
+        let .char(c) = i else { break }
+        out._prefix += str.from_code(c)
+    }
+    let first = Set {}
+    let seen = Vec.filled(code.len(), false)
+    if out._starts(0, mut seen, mut first) { out._first = .some(first) }
+    .ok(out)
+}
+
+// Adds every character that a match can begin with. False when it can be any, or none at all.
+fn Regex._starts(self: Regex, from: i64, mut seen: Vec(bool), mut out: Set) !alloc -> bool {
+    let i = from
+    while !seen[i] {
+        seen[i] = true
+        match self._code[i] {
+            .char(c) => {
+                out.add(Range { low: c, high: c })
+                return true
+            }
+            .set(s) => {
+                if s.negated { return false }
+                out.low = out.low | s.low
+                out.high = out.high | s.high
+                out.ranges.extend(s.ranges)
+                return true
+            }
+            .any | .not_line_end | .done => { return false }
+            .split(a, b) => {
+                if !self._starts(a, mut seen, mut out) { return false }
+                i = b
+            }
+            .jump(to) => { i = to }
+            _ => { i += 1 }
+        }
+    }
+    true
+}
+
+// One way in which the match may still go: the next instruction, and where its groups were.
+struct Way { at: i64, start: i64, marks: Vec(i64) }
+
+struct Search { s: str, seen: Vec(i64), groups: bool }
+
+// Follows what takes no character. Ways stand in the order in which they are preferred.
+fn Regex._add(self: Regex, mut ways: Vec(Way), mut look: Search, pos: i64, way: Way) !alloc {
+    let w = way
+    while look.seen[w.at] != pos {
+        look.seen[w.at] = pos
+        let on = match self._code[w.at] {
+            .split(a, b) => {
+                w.at = a
+                self._add(mut ways, mut look, pos, w)
+                w.at = b
+                continue
+            }
+            .jump(to) => {
+                w.at = to
+                continue
+            }
+            .save(n) => {
+                if look.groups { w.marks[n] = pos }
+                true
+            }
+            .start => pos == 0
+            .end => pos == look.s.len()
+            .line_start => pos == 0 || look.s.byte(pos - 1) == '\n'
+            .line_end => pos == look.s.len() || look.s.byte(pos) == '\n'
+            .word_edge(wanted) => {
+                let before = pos > 0 && is_word(look.s.byte(pos - 1))
+                let after = pos < look.s.len() && is_word(look.s.byte(pos))
+                (before != after) == wanted
+            }
+            _ => {
+                ways.push(w)
+                false
+            }
+        }
+        if !on { return }
+        w.at += 1
+    }
+}
+
+// The marks of the first match that begins at `from` or later: start and end, then those of the groups.
+fn Regex._search(self: Regex, s: str, from: i64, groups: bool) !alloc -> Vec(i64) {
+    let look = Search { s, seen: Vec.filled(self._code.len(), -1), groups }
+    let now: Vec(Way) = []
+    let next: Vec(Way) = []
+    let none = if groups { Vec.filled(2 * self._names.len(), -1) } else { [] }
+    let found: Vec(i64) = []
+    let pos = from
+    while true {
+        if found.is_empty() {
+            if now.is_empty() {
+                if self._anchored && pos > 0 { break }
+                if !self._prefix.is_empty() {
+                    let .some(p) = s.find_from(self._prefix, pos) else { break }
+                    pos = p
+                } else if let .some(first) = self._first {
+                    while pos < s.len() {
+                        let c = s.code_at(pos)
+                        if first.has(c) { break }
+                        pos += width(c)
+                    }
+                    if pos == s.len() { break }
+                }
+            }
+            self._add(mut now, mut look, pos, Way { at: 0, start: pos, marks: none })
+        } else if now.is_empty() { break }
+        let over = pos == s.len()
+        let c = if over { 0 } else { s.code_at(pos) }
+        let after = pos + width(c)
+        for w in now {
+            let goes = match self._code[w.at] {
+                .char(x) => x == c && !over
+                .set(x) => !over && x.has(c)
+                .any => !over
+                .not_line_end => c != '\n' && !over
+                .done => {
+                    found = w.marks
+                    if found.is_empty() { found = [0, 0] }
+                    found[0] = w.start
+                    found[1] = pos
+                    break
+                }
+                _ => false
+            }
+            if goes { self._add(mut next, mut look, after, Way { at: w.at + 1, start: w.start, marks: w.marks }) }
+        }
+        if over { break }
+        now = next
+        next = []
+        pos = after
+    }
+    found
+}
+
+/// Whether it matches anywhere in the text. For the whole text, write `^...$`.
+pub fn Regex.matches(self: Regex, s: str) !alloc -> bool { !self._search(s, 0, false).is_empty() }
+
+/// The first match.
+pub fn Regex.find(self: Regex, s: str) !alloc -> Option(Match) { self.find_from(s, 0) }
+
+/// The first match that begins at byte `from` or later.
+pub fn Regex.find_from(self: Regex, s: str, from: i64) !alloc -> Option(Match) {
+    let marks = self._search(s, from, true)
+    if marks.is_empty() { return .none }
+    let groups: Vec(Option(str)) = []
+    for i in 0..self._names.len() { groups.push(if marks[2 * i + 1] < 0 { .none } else { .some(s[marks[2 * i]..marks[2 * i + 1]]) }) }
+    .some(Match { start: marks[0], end: marks[1], text: s[marks[0]..marks[1]], groups, _names: self._names })
+}
+
+/// Every match, from left to right, without overlaps.
+pub fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(Match) {
+    let out: Vec(Match) = []
+    let from = 0
+    while from <= s.len() {
+        let .some(m) = self.find_from(s, from) else { break }
+        // An empty match must not be found again.
+        from = if m.end > m.start { m.end } else if m.end < s.len() { m.end + width(s.code_at(m.end)) } else { m.end + 1 }
+        out.push(m)
+    }
+    out
+}
+
+/// Puts what `f` makes of each match in its place.
+pub fn Regex.replace_with(self: Regex, s: str, f: fn(Match) !any -> str) !alloc -> str {
+    let out = ""
+    let from = 0
+    for m in self.find_all(s) {
+        out += s[from..m.start]
+        out += f(m)
+        from = m.end
+    }
+    out + s[from..s.len()]
+}
+
+/// `$1` to `$9` in `with` stand for the groups, `$0` for the match and `$$` for a dollar.
+pub fn Regex.replace(self: Regex, s: str, with: str) !alloc -> str {
+    let parts = with.split("$")
+    self.replace_with(s, |m| {
+        let out = parts[0]
+        let i = 1
+        while i < parts.len() {
+            let part = parts[i]
+            if part.is_empty() && i + 1 < parts.len() {
+                i += 1
+                out += "$" + parts[i]
+            } else if !part.is_empty() && part.byte(0) >= '0' && part.byte(0) <= '9' {
+                if let .some(.some(group)) = m.groups.get(part.byte(0).to_i64() - '0') { out += group }
+                out += part[1..part.len()]
+            } else { out += "$" + part }
+            i += 1
+        }
+        out
+    })
+}
+
+/// What stands between the matches.
+pub fn Regex.split(self: Regex, s: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let from = 0
+    for m in self.find_all(s) {
+        out.push(s[from..m.start])
+        from = m.end
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// A pattern that matches exactly this text.
+pub fn escape(text: str) !alloc -> str {
+    let out = ""
+    for c in text.chars() {
+        if c.len() == 1 && c.byte(0) >= ' ' && !is_word(c.byte(0)) { out += "\\" }
+        out += c
+    }
+    out
+}
+
+test "finding" {
+    let re = compile("(?<name>\\w+)@(\\w+)\\.(com|org)")?
+    let m = re.find("write to ann@example.org or bob@site.com").unwrap()
+    assert_eq([m.start, m.end], [9, 24])
+    assert_eq(m.groups, [.some("ann@example.org"), .some("ann"), .some("example"), .some("org")])
+    assert_eq(m.group("name"), .some("ann"))
+    assert_eq(m.group("nobody"), .none)
+    assert_eq(re.find_all("a@b.com, c@d.org").map(|m| m.text), ["a@b.com", "c@d.org"])
+    assert(!re.matches("a@b.net"))
+    assert_eq(compile("a|(b)")?.find("a").unwrap().groups, [.some("a"), .none])
+}
+
+test "preference, laziness and counts" {
+    let first = |p: str, s: str| -> Option(str) { compile(p).unwrap().find(s).map(|m| m.text) }
+    assert_eq([first("a|ab", "ab"), first("ab|a", "ab"), first("<.*>", "<a><b>"), first("<.*?>", "<a><b>")], [.some("a"), .some("ab"), .some("<a><b>"), .some("<a>")])
+    assert_eq([first("a{2,3}", "aaaa"), first("a{2,3}?", "aaaa"), first("a{2}", "a"), first("a{0}b", "ab"), first("(ab){2,}", "xababab")], [.some("aaa"), .some("aa"), .none, .some("b"), .some("ababab")])
+    assert_eq([first("^b", "ab"), first("(?m)^b$", "a\nb\nc"), first("a$", "a\n"), first("a.b", "a\nb"), first("(?s)a.b", "a\nb"), first("(?i)straße [K-N]", "STRAßE l")], [.none, .some("b"), .none, .none, .some("a\nb"), .some("STRAßE l")])
+    assert_eq([first("\\bfoo\\b", "food foo"), first("\\Boo", "oo foo"), first("[^\\s,]+", " ,é🦑,"), first("[]a-]+", "x-]a"), first("[α-ω]+", "abc λόγος".replace("ό", "ο"))], [.some("foo"), .some("oo"), .some("é🦑"), .some("-]a"), .some("λογος")])
+    assert_eq([first("\\x41\\u{1F991}\\u00e9", "A🦑é"), first("\\D\\W\\S", "1a é"), first("(a*)*b", "aab"), first("(|a)+", "aa")], [.some("A🦑é"), .some("a é"), .some("aab"), .some("")])
+}
+
+test "replacing and splitting" {
+    let re = compile("(\\d+)-(\\d+)")?
+    assert_eq(re.replace("1-2, 30-40", "$2-$1"), "2-1, 40-30")
+    assert_eq(re.replace("1-2", "$$1 $0 $9 $x$"), "$1 1-2  $x$")
+    assert_eq(re.replace_with("1-2, 3-4", |m| "${m.end - m.start}"), "3, 3")
+    assert_eq(compile(",\\s*")?.split("a, b,c,"), ["a", "b", "c", ""])
+    assert_eq(compile("")?.find_all("é!").map(|m| m.start), [0, 2, 3])
+    assert_eq(compile("x*")?.replace("abc", "-"), "-a-b-c-")
+    assert(compile("^${escape("a.b*[c] é_1\n")}$")?.matches("a.b*[c] é_1\n"))
+}
+
+test "mistakes in patterns" {
+    for p in ["(", ")", "a)", "[a", "[b-a]", "*", "a**", "a{2", "a{3,2}", "a{,2}", "a{5000}", "\\", "\\q", "(a)\\1", "(?=a)", "(?<n>a)(?<n>b)", "\\x4", "\\u{110000}", "((a{1000}){1000}){1000}", "(".repeat(200)] {
+        assert(compile(p).is_err())
+    }
+}
+
+test "no pattern takes forever" {
+    let n = 2000
+    assert(!compile("(a*)*(a*)*b")?.matches("a".repeat(n)))
+    assert(compile("(a?){30}a{30}")?.matches("a".repeat(30)))
+    assert(!compile("(x+x+)+y")?.matches("x".repeat(n)))
+}

@@ -42,8 +42,8 @@ Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.
 
 ## What Blood has and Squid does not
 
-- **Libraries.** About 90 packages by its makers. Squid has 23 modules and no packages: nothing for
-  regular expressions, PostgreSQL, Redis, WebSockets, HTTP/2 or QUIC, graphics or terminal interfaces.
+- **Libraries.** About 90 packages by its makers. Squid has 24 modules and no packages: nothing for
+  PostgreSQL, Redis, WebSockets, HTTP/2 or QUIC, graphics or terminal interfaces.
 - **Targets.** Shared libraries, WebAssembly and, as an experiment, Windows. Squid makes executables for macOS and Linux.
 - **Linear types**, for what must be closed exactly once. In Squid a handle closes when its last copy goes.
 - **Structured concurrency** with cancellation and a scheduler for tests. Squid has threads, locks,

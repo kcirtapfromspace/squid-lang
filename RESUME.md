@@ -36,6 +36,6 @@ python3 bench/run.py                                    # after any change meant
 ## Next
 
 - Before a release: choose a licence, push, tag, and publish binaries.
-- Regular expressions, WebSockets and PostgreSQL are the library's largest gaps.
+- WebSockets and PostgreSQL are the library's largest gaps.
 - `Mutex` holds its lock too long for services with many connections; `bench` has no case for it yet.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

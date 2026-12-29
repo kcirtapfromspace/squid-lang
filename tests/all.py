@@ -16,7 +16,7 @@ def run(name, *args):
 
 
 with ThreadPoolExecutor() as pool:
-    good = list(pool.map(run, ["run", "std", "cli", "docs", "lsp"]))
+    good = list(pool.map(run, ["run", "std", "cli", "docs", "lsp", "regex"]))
 # These two measure time or keep every core busy.
 good += [run("fuzz", *(sys.argv[1:] or ["200", "1"])), run("http_stress")]
 print(f"{sum(good)} of {len(good)} in {time.time() - start:.0f} s")

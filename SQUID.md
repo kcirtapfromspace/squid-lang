@@ -137,7 +137,7 @@ commit) and what each may do.
 ## Library
 
 Written in Squid, over a small C runtime: `bytes cli csv env fs gzip hash html http io json log math net
-path proc proto rand sqlite task time toml url`. HTTPS comes from libcurl, SQL from libsqlite3 and gzip
+path proc proto rand regex sqlite task time toml url`. HTTPS comes from libcurl, SQL from libsqlite3 and gzip
 from zlib, linked only when used.
 
 ## Limits

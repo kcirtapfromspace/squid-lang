@@ -219,6 +219,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `sqlite` | a database in a file, rows into structs |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
 
 A service with most of it:

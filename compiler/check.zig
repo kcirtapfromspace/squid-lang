@@ -1097,9 +1097,11 @@ const Ctx = struct {
             .neg => |x| needsContext(x),
             .vec_lit => |xs| xs.len == 0 or needsContext(xs[0]),
             .binary => |b| switch (b.op) {
-                .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => needsContext(b.lhs) and needsContext(b.rhs),
+                .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor => needsContext(b.lhs) and needsContext(b.rhs),
+                .shl, .shr => needsContext(b.lhs),
                 else => false,
             },
+            .block => |b| b.stmts.len == 0 and b.value != null and needsContext(b.value.?),
             .call => |k| k.callee.kind == .field and k.args.len == 0 and k.callee.kind.field.obj.kind == .ident and std.ascii.isUpper(k.callee.kind.field.obj.kind.ident[0]),
             else => false,
         };
@@ -1244,10 +1246,12 @@ const Ctx = struct {
                     if (want != .unit and want != .hole and want != .err) return c.fail("TYP_NO_VALUE", e.span, "this `if` has no `else`, so it has no value; expected {s}", .{s.show(want)});
                     return c.node(.unit, e.span, .{ .if_ = .{ .conds = conds, .then = then, .else_ = null } });
                 }
-                var then = c.block(f.then, want);
-                c.pop();
                 const partial = want == .hole or s.types.mentions(want, .hole);
-                const other = c.expect(f.else_.?, if (partial and then.ty != .never and then.ty != .err) then.ty else want);
+                // `if x { 0 } else { n }`: the 0 is what n is.
+                const first: ?*const Node = if (partial and needsContext(&.{ .kind = .{ .block = f.then }, .span = f.then.span }) and !needsContext(f.else_.?)) c.expr(f.else_.?, want) else null;
+                var then = c.block(f.then, if (first) |x| (if (x.ty != .never and x.ty != .err) x.ty else want) else want);
+                c.pop();
+                const other = first orelse c.expect(f.else_.?, if (partial and then.ty != .never and then.ty != .err) then.ty else want);
                 var ty = if (then.ty == .never) other.ty else then.ty;
                 // The first branch may have been vague, such as `.none`.
                 if (partial and s.types.mentions(ty, .hole) and other.ty != .never) {
@@ -1350,7 +1354,8 @@ const Ctx = struct {
         const hint: Type = if (compares) .hole else want;
         var a: *const Node = undefined;
         var b: *const Node = undefined;
-        if (needsContext(l) and !needsContext(r)) {
+        // How far to shift says nothing about what is shifted.
+        if (needsContext(l) and !needsContext(r) and op != .shl and op != .shr) {
             b = c.expr(r, hint);
             a = c.expr(l, b.ty);
         } else {
@@ -1445,23 +1450,26 @@ const Ctx = struct {
         const partial = want == .hole or s.types.mentions(want, .hole);
         var ty: Type = if (partial) .never else want;
         var ends = true;
-        var closed = false;
         var failed = false;
-        for (arms, out) |a, *o| {
-            if (closed and n.ty != .err) s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches everything", .{});
+        // Arms that are only a literal or `.name` come last, when the others have said what the type is.
+        for (0..2) |round| for (arms, out) |a, *o| {
+            if (@intFromBool(partial and needsContext(a.body)) != round) continue;
             c.push();
             const pat = c.pattern(a.pattern, n.ty, .bind);
             const guard = if (a.guard) |g| c.expect(g, .bool_) else null;
             const body = c.expect(a.body, if (partial and ty != .never) ty else want);
             c.pop();
-            if (a.guard == null) {
-                rows.append(s.arena, pat) catch @panic("out of memory");
-                if (a.pattern.kind == .wildcard or a.pattern.kind == .bind) closed = true;
-            }
             if (body.ty != .never) ends = false;
             if (body.ty == .err) failed = true;
             if (partial and body.ty != .never and body.ty != .err and (ty == .never or s.types.mentions(ty, .hole))) ty = body.ty;
             o.* = .{ .pattern = pat, .guard = guard, .body = body };
+        };
+        var closed = false;
+        for (arms, out) |a, o| {
+            if (closed and n.ty != .err) s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches everything", .{});
+            if (a.guard != null) continue;
+            rows.append(s.arena, o.pattern) catch @panic("out of memory");
+            if (a.pattern.kind == .wildcard or a.pattern.kind == .bind) closed = true;
         }
         c.exhaustive(n.ty, rows.items, .{ .file = span.file, .start = span.start, .end = span.start + 5 }, "add an arm for it, or `_ => ...`");
         if (failed) return c.bad(span);

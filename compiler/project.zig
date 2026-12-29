@@ -34,6 +34,7 @@ pub const libs = [_]Lib{
     std_("toml", false),
     std_("proto", false),
     std_("url", false),
+    std_("regex", false),
     std_("net", true),
     std_("http", true),
     std_("sqlite", true),
