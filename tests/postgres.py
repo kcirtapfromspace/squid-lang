@@ -4,9 +4,11 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -114,6 +116,11 @@ fn test_basic_and_errors(url: str) !db !net !panic !alloc -> Result(unit, postgr
     // Single-column scalar query and update/delete row counts.
     let ids = db.query<i64>("select id from notes order by id", [])?
     assert_eq(ids, [1, 2])
+    assert_eq(db.exec("select 1", [])?, 0)
+    assert_eq(db.exec("select * from notes", [])?, 0)
+    assert_eq(db.exec("insert into notes(text) values ($1) returning id", [.text("ret")])?, 1)
+    assert_eq(db.exec("update notes set text = text returning id", [])?, 3)
+    assert_eq(db.exec("delete from notes where text = $1 returning id", [.text("ret")])?, 1)
     assert_eq(db.exec("update notes set text = $1 where id = $2", [.text("hello"), .int(1)])?, 1)
     assert_eq(db.exec("delete from notes where id = $1", [.int(2)])?, 1)
 
@@ -226,8 +233,34 @@ fn test_params_and_injection(url: str) !db !net !panic !alloc -> Result(unit, po
     assert(nul_res.is_err())
     assert_eq(nul_res.error().unwrap().code, "")
 
+    // .int goes as bigint (int8) and .float as float8, so numeric comparisons and arithmetic work.
+    assert_eq(db.query_one<bool>("select $1 < $2", [.int(10), .int(2)])?, .some(false))
+    assert_eq(db.query_one<i64>("select $1 + $2", [.int(1), .int(2)])?, .some(3))
+    assert_eq(db.query_one<bool>("select $1 < $2", [.float(10.5), .float(2.5)])?, .some(false))
+    assert_eq(db.query_one<f64>("select $1 + $2", [.float(1.5), .float(2.25)])?, .some(3.75))
+
+    // Operations requiring int4 fail with 42883 and include the bigint hint only when an int was given.
+    let date_add: Result(Option(str), postgres.DbError) = db.query_one("select ('2026-01-01'::date + $1)::text", [.int(1)])
+    assert(date_add.is_err())
+    let dae = date_add.error().unwrap()
+    assert_eq(dae.code, "42883")
+    assert(dae.message.contains("bigint") && dae.message.contains("$1::int"))
+    let rep_err: Result(Option(str), postgres.DbError) = db.query_one("select repeat('x', $1)", [.int(3)])
+    assert(rep_err.is_err() && rep_err.error().unwrap().code == "42883")
+    assert(rep_err.error().unwrap().message.contains("$1::int"))
+    assert_eq(db.query_one<str>("select repeat('x', $1::int)", [.int(3)])?, .some("xxx"))
+    // Without an int parameter, 42883 has no bigint hint.
+    let no_int_42883: Result(Option(str), postgres.DbError) = db.query_one("select repeat('x', $1)", [.float(3.0)])
+    assert(no_int_42883.is_err() && no_int_42883.error().unwrap().code == "42883")
+    assert(!no_int_42883.error().unwrap().message.contains("whole number"))
+    // Also check 42883 hint with prepared: false.
+    let np_hint = postgres.open_with(postgres.Options { url, connections: 1, prepared: false })?
+    let rep_np: Result(Option(str), postgres.DbError) = np_hint.query_one("select repeat('x', $1)", [.int(3)])
+    assert(rep_np.is_err() && rep_np.error().unwrap().code == "42883")
+    assert(rep_np.error().unwrap().message.contains("$1::int"))
+
     // Type inference failures return 42P18 / 42725 with a clear cast hint.
-    let ambig_op: Result(Option(i64), postgres.DbError) = db.query_one("select $1 + $2", [.int(1), .int(2)])
+    let ambig_op: Result(Option(str), postgres.DbError) = db.query_one("select $1 + $2", [.null, .null])
     assert(ambig_op.is_err())
     let ae1 = ambig_op.error().unwrap()
     assert_eq(ae1.code, "42725")
@@ -237,6 +270,32 @@ fn test_params_and_injection(url: str) !db !net !panic !alloc -> Result(unit, po
     let ae2 = ambig_param.error().unwrap()
     assert_eq(ae2.code, "42P18")
     assert(ae2.message.contains("cast"))
+
+    // Unused parameter is caught before sending; $12 does not satisfy $1.
+    let extra_p: Result(Vec(i64), postgres.DbError) = db.query("select $1, $2", [.int(1), .int(2), .int(3)])
+    assert(extra_p.is_err())
+    assert_eq(extra_p.error().unwrap().code, "")
+    assert_eq(extra_p.error().unwrap().message, "there are 3 values but no $3")
+    let digit_p: Result(Vec(i64), postgres.DbError) = db.query("select $12", [.int(1), .int(2)])
+    assert(digit_p.is_err() && digit_p.error().unwrap().message == "there are 2 values but no $1")
+    let one_p: Result(Vec(i64), postgres.DbError) = db.query("select 1", [.int(1)])
+    assert(one_p.is_err() && one_p.error().unwrap().message == "there is 1 value but no $1")
+
+    // 08P01 (too few values) does not close the connection (both prepared true and false).
+    for prep in [true, false] {
+        let p1 = postgres.open_with(postgres.Options { url, connections: 1, prepared: prep })?
+        let pid_a = p1.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
+        let few: Result(Vec(i64), postgres.DbError) = p1.query("select $1::bigint + $2::bigint", [.int(1)])
+        assert(few.is_err() && few.error().unwrap().code == "08P01")
+        let pid_b = p1.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
+        assert_eq(pid_a, pid_b)
+    }
+
+    // Large parameters (2 MB) flush and read without blocking or deadlocking.
+    let big_text = "abcdefgh".repeat(262144)
+    assert_eq(db.query_one<i64>("select octet_length($1::text)", [.text(big_text)])?, .some(2097152))
+    let big_bytes: Vec(u8) = Vec.filled(1048576, 42)
+    assert_eq(db.query_one<i64>("select octet_length($1)", [.bytes(big_bytes)])?, .some(1048576))
 
     // Nullable parameter via .null.
     let null_out = db.query_one<Option(str)>("select $1::text", [.null])?
@@ -390,6 +449,27 @@ fn test_types_and_limits(url: str) !db !net !panic !alloc -> Result(unit, postgr
     assert_eq(arr.null_arr, .none)
     assert_eq(arr.some_arr, .some([10, 20, 30]))
 
+    // Missing built-in array types decode as text arrays; semicolon-delimited box[] stays rejected.
+    assert_eq(db.query_one<Vec(str)>("select array['10.0.0.1'::inet, '192.168.1.2'::inet]", [])?, .some(["10.0.0.1", "192.168.1.2"]))
+    assert_eq(db.query_one<Vec(str)>("select array['10.0.0.0/8'::cidr]", [])?, .some(["10.0.0.0/8"]))
+    assert_eq(db.query_one<Vec(str)>("select array['08:00:2b:01:02:03'::macaddr]", [])?, .some(["08:00:2b:01:02:03"]))
+    assert_eq(db.query_one<Vec(str)>("select array['08:00:2b:01:02:03:04:05'::macaddr8]", [])?, .some(["08:00:2b:01:02:03:04:05"]))
+    assert_eq(db.query_one<Vec(str)>("select array['12:34:56'::time]", [])?, .some(["12:34:56"]))
+    assert_eq(db.query_one<Vec(str)>("select array['12:34:56+00'::timetz]", [])?, .some(["12:34:56+00"]))
+    assert_eq(db.query_one<Vec(str)>("select array['1 day'::interval]", [])?, .some(["1 day"]))
+    assert_eq(db.query_one<Vec(str)>("select array['<a/>'::xml]", [])?, .some(["<a/>"]))
+    assert_eq(db.query_one<Vec(str)>("select array[1.25::numeric::money]", [])?.unwrap().len(), 1)
+    assert_eq(db.query_one<Vec(str)>("select array[B'1010'::bit(4)]", [])?, .some(["1010"]))
+    assert_eq(db.query_one<Vec(str)>("select array[B'101'::varbit]", [])?, .some(["101"]))
+    assert_eq(db.query_one<Vec(str)>("select array[int4range(1, 5), int4range(10, 20)]", [])?, .some(["[1,5)", "[10,20)"]))
+    assert_eq(db.query_one<Vec(str)>("select array[int8range(1, 5)]", [])?, .some(["[1,5)"]))
+    assert_eq(db.query_one<Vec(str)>("select array[numrange(1.5, 2.5)]", [])?, .some(["[1.5,2.5)"]))
+    assert_eq(db.query_one<Vec(str)>("select array[daterange('2026-01-01', '2026-02-01')]", [])?, .some(["[2026-01-01,2026-02-01)"]))
+    assert_eq(db.query_one<Vec(str)>("select array['a fat cat'::tsvector]", [])?.unwrap().len(), 1)
+    assert_eq(db.query_one<Vec(str)>("select array[int4multirange(int4range(1, 3))]", [])?, .some(["{[1,3)}"]))
+    let bad_box: Result(Vec(OneArrStr), postgres.DbError) = db.query("select array['(1,2),(3,4)'::box] as v", [])
+    assert(bad_box.is_err() && bad_box.error().unwrap().message.contains("v"))
+
     // 2D array, NULL inside non-Option array, non-array text into Vec(str), and element overflow all fail naming column.
     let bad_2d: Result(Vec(OneArrI64), postgres.DbError) = db.query("select array[[1,2],[3,4]]::bigint[] as v", [])
     assert(bad_2d.is_err() && bad_2d.error().unwrap().message.contains("v"))
@@ -459,6 +539,30 @@ fn test_transactions(url: str) !db !net !thread !panic !alloc -> Result(unit, po
     assert(fk.is_err())
     assert_eq(fk.error().unwrap().code, "23503")
     assert_eq(db.query_one<i64>("select count(*) from tx_child", [])?, .some(0))
+
+    // Failed statement ignored inside transaction: COMMIT must NOT report .ok, returns 25P02 and rolls back.
+    let aborted = db.transaction(|| -> Result(unit, postgres.DbError) {
+        let _ = db.exec("insert into tx_items values ($1)", [.int(777)])?
+        let _ = db.exec("select 1 / 0", [])
+        .ok
+    })
+    assert(aborted.is_err())
+    let abe = aborted.error().unwrap()
+    assert_eq(abe.code, "25P02")
+    assert_eq(abe.sql, "COMMIT")
+    assert(abe.message.contains("nothing was saved"))
+    assert_eq(db.query<i64>("select x from tx_items where x = 777", [])?, [])
+    // Connection remains healthy after rollback.
+    assert_eq(db.query_one<i64>("select 99", [])?, .some(99))
+
+    // _tx_begin reports exact SQL: SAVEPOINT when nested savepoint fails, "" when no connection.
+    let sp_err: Result(unit, postgres.DbError) = db.transaction(|| -> Result(unit, postgres.DbError) {
+        let _ = db.exec("select 1 / 0", [])
+        db.transaction(|| -> Result(unit, postgres.DbError) { .ok })
+    })
+    assert(sp_err.is_err())
+    assert_eq(sp_err.error().unwrap().code, "25P02")
+    assert_eq(sp_err.error().unwrap().sql, "SAVEPOINT squid_sp_2")
     .ok
 }
 
@@ -500,9 +604,43 @@ fn test_pool_parallel_and_timeout(url: str) !db !net !thread !time !panic !alloc
     assert_eq(we.code, "")
     assert(we.message.contains("timed out"))
     assert(wait_dt >= 0.08 && wait_dt < 0.45)
+    // _tx_begin with no connection available reports sql == "".
+    let tx_wait = small.transaction(|| -> Result(unit, postgres.DbError) { .ok })
+    assert(tx_wait.is_err())
+    assert_eq(tx_wait.error().unwrap().sql, "")
+    assert_eq(tx_wait.error().unwrap().code, "")
     let _ = holder.join()
     // Next call succeeds once the connection is back.
     assert_eq(small.query_one<i64>("select 7", [])?, .some(7))
+
+    // Statement timeout: prepared: true sets server statement_timeout -> 57014 and keeps connection.
+    let st_prep = postgres.open_with(postgres.Options { url, connections: 1, timeout: 0.2, prepared: true })?
+    let pid_st = st_prep.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
+    let t_st = time.monotonic()
+    let st_res = st_prep.query_one<str>("select pg_sleep(5)::text", [])
+    let st_dt = time.monotonic() - t_st
+    assert(st_res.is_err())
+    assert_eq(st_res.error().unwrap().code, "57014")
+    assert(st_dt < 1.5)
+    assert_eq(st_prep.query_one<i64>("select pg_backend_pid()", [])?, .some(pid_st))
+
+    // Statement timeout: prepared: false uses client deadline -> closes connection, next call works.
+    let st_noprep = postgres.open_with(postgres.Options { url, connections: 1, timeout: 0.2, prepared: false })?
+    let pid_np = st_noprep.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
+    let t_np = time.monotonic()
+    let np_res = st_noprep.query_one<str>("select pg_sleep(5)::text", [])
+    let np_dt = time.monotonic() - t_np
+    assert(np_res.is_err())
+    assert_eq(np_res.error().unwrap().code, "")
+    assert(np_dt >= 0.15 && np_dt < 1.5)
+    let pid_np2 = st_noprep.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
+    assert(pid_np2 != pid_np)
+
+    // Startup params: default fallback_application_name is "squid", user can override, UTF8 wins over URL.
+    assert_eq(db.query_one<str>("show application_name", [])?, .some("squid"))
+    let custom_app = postgres.open("${url}?application_name=myapp&client_encoding=LATIN1")?
+    assert_eq(custom_app.query_one<str>("show application_name", [])?, .some("myapp"))
+    assert_eq(custom_app.query_one<str>("show client_encoding", [])?, .some("UTF8"))
     .ok
 }
 
@@ -516,28 +654,86 @@ fn test_prepared_statements(url: str) !db !net !panic !alloc -> Result(unit, pos
     let count = db.query_one<i64>("select count(*) from pg_prepared_statements", [])?.unwrap()
     assert(count <= 64 && count > 0)
 
-    // Schema change triggers 0A000 ("cached plan must not change result type"); retried once outside tx.
+    // Schema change triggers 0A000 (RevalidateCachedQuery); retried once outside tx.
     db.script("create table morph(a int, b int); insert into morph values (1, 2)")?
     assert_eq(db.query_one<i64>("select a from morph", [])?, .some(1))
     db.script("alter table morph alter column a type text using a::text")?
     assert_eq(db.query_one<str>("select a from morph", [])?, .some("1"))
 
-    // Prepared statement disappearing (DEALLOCATE ALL -> 26000) is recovered once outside tx.
+    // 0A000 NOT from RevalidateCachedQuery and 26000 NOT naming our statement must NOT be retried.
+    db.script("""
+        create sequence retry_seq;
+        create function fail_0a000() returns bigint language plpgsql as $$
+        begin
+            perform nextval('retry_seq');
+            raise exception 'not supported here' using errcode = '0A000';
+        end $$;
+        create function fail_26000() returns bigint language plpgsql as $$
+        begin
+            perform nextval('retry_seq');
+            raise exception 'prepared statement "other_stmt" does not exist' using errcode = '26000';
+        end $$;
+        create function wipe_stmts() returns void language plpgsql as $$
+        begin
+            deallocate all;
+        end $$;
+    """)?
+    // First call prepares and caches; second call hits cache and must run only once (seq += 1, not 2).
+    assert(db.query_one<i64>("select fail_0a000()", []).is_err())
+    let s1 = db.query_one<i64>("select last_value from retry_seq", [])?.unwrap()
+    let r0a = db.query_one<i64>("select fail_0a000()", [])
+    assert(r0a.is_err() && r0a.error().unwrap().code == "0A000")
+    assert_eq(db.query_one<i64>("select last_value from retry_seq", [])?, .some(s1 + 1))
+
+    assert(db.query_one<i64>("select fail_26000()", []).is_err())
+    let s2 = db.query_one<i64>("select last_value from retry_seq", [])?.unwrap()
+    let r26 = db.query_one<i64>("select fail_26000()", [])
+    assert(r26.is_err() && r26.error().unwrap().code == "26000")
+    assert_eq(db.query_one<i64>("select last_value from retry_seq", [])?, .some(s2 + 1))
+
+    // script containing DEALLOCATE or DISCARD (any case) forgets cached statements on that connection.
     let q = "select $1::bigint + 10"
     assert_eq(db.query_one<i64>(q, [.int(5)])?, .some(15))
-    db.script("deallocate all")?
-    assert_eq(db.query_one<i64>(q, [.int(6)])?, .some(16))
+    db.transaction(|| -> Result(unit, postgres.DbError) {
+        db.script("DeAlLoCaTe AlL")?
+        assert_eq(db.query_one<i64>(q, [.int(6)])?, .some(16))
+        .ok
+    })?
+    db.script("DISCARD ALL")?
+    db.transaction(|| -> Result(unit, postgres.DbError) {
+        assert_eq(db.query_one<i64>(q, [.int(8)])?, .some(18))
+        .ok
+    })?
 
-    // Inside a transaction, a vanished prepared statement is NOT silently retried.
+    // Secretly vanished prepared statement (26000 naming our stmt): recovered outside tx, not inside tx.
+    assert_eq(db.query_one<i64>(q, [.int(5)])?, .some(15))
+    let _ = db.query_one<str>("select wipe_stmts()::text", [])?
+    assert_eq(db.query_one<i64>(q, [.int(6)])?, .some(16))
     let tx_err = db.transaction(|| -> Result(i64, postgres.DbError) {
-        db.script("deallocate all")?
+        let _ = db.query_one<str>("select wipe_stmts()::text", [])?
         let v = db.query_one<i64>(q, [.int(7)])?
         .ok(v ?? 0)
     })
     assert(tx_err.is_err())
     assert_eq(tx_err.error().unwrap().code, "26000")
-    // After the failed tx, the next call works again.
     assert_eq(db.query_one<i64>(q, [.int(7)])?, .some(17))
+
+    // Class 22 and class 42 errors evict cached statement (do not retry same call), so next call sees new schema.
+    db.script("create table col_morph(x int)")?
+    assert_eq(db.exec("insert into col_morph values ($1)", [.text("1")])?, 1)
+    db.script("alter table col_morph alter column x type text")?
+    let c22 = db.exec("insert into col_morph values ($1)", [.text("hello")])
+    assert(c22.is_err() && c22.error().unwrap().code == "22P02")
+    assert_eq(db.exec("insert into col_morph values ($1)", [.text("hello")])?, 1)
+
+    db.script("create table col_drop(x int)")?
+    assert_eq(db.exec("insert into col_drop values ($1)", [.text("1")])?, 1)
+    db.script("drop table col_drop")?
+    let c42 = db.exec("insert into col_drop values ($1)", [.text("hi")])
+    // Before version 15 or so, the server reads the value first.
+    assert(["42P01", "22P02"].contains(c42.error().unwrap().code))
+    db.script("create table col_drop(x text)")?
+    assert_eq(db.exec("insert into col_drop values ($1)", [.text("hi")])?, 1)
 
     // prepared: false (PgBouncer mode) prepares zero statements on the server.
     let noprep = postgres.open_with(postgres.Options { url, connections: 1, prepared: false })?
@@ -555,7 +751,7 @@ fn test_killed_connections(url: str) !db !net !thread !time !panic !alloc -> Res
 
     // 1. Killed BETWEEN queries: dead idle connection is thrown away and query runs once on a fresh one.
     let pid1 = victim.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
-    assert_eq(admin.query_one<bool>("select pg_terminate_backend($1)", [.int(pid1)])?, .some(true))
+    assert_eq(admin.query_one<bool>("select pg_terminate_backend($1::int)", [.int(pid1)])?, .some(true))
     time.sleep(0.05)
     assert_eq(victim.exec("insert into kill_log values ($1)", [.int(1)])?, 1)
     let pid2 = victim.query_one<i64>("select pg_backend_pid()", [])?.unwrap()
@@ -565,7 +761,7 @@ fn test_killed_connections(url: str) !db !net !thread !time !panic !alloc -> Res
     // 2. Killed DURING a query: caller gets the error (no silent retry), next call works again.
     let killer = task.spawn(|| {
         time.sleep(0.1)
-        let _ = admin.query_one<bool>("select pg_terminate_backend($1)", [.int(pid2)]).unwrap()
+        let _ = admin.query_one<bool>("select pg_terminate_backend($1::int)", [.int(pid2)]).unwrap()
     })
     let mid = victim.query_one<str>("select pg_sleep(5)::text", [])
     killer.join()
@@ -580,7 +776,7 @@ fn test_killed_connections(url: str) !db !net !thread !time !panic !alloc -> Res
         let _ = victim.exec("insert into kill_log values ($1)", [.int(999)])?
         let k2 = task.spawn(|| {
             time.sleep(0.08)
-            let _ = admin.query_one<bool>("select pg_terminate_backend($1)", [.int(tx_pid)]).unwrap()
+            let _ = admin.query_one<bool>("select pg_terminate_backend($1::int)", [.int(tx_pid)]).unwrap()
         })
         let r = victim.query_one<str>("select pg_sleep(5)::text", [])
         k2.join()
@@ -636,9 +832,73 @@ fn test_listen_notify(url: str) !db !net !thread !time !panic !alloc -> Result(u
     assert_eq(got, .some("async-hi"))
     assert(dt < 2.0)
 
-    // Empty channel or NUL in channel is an error.
+    // Empty, NUL, or > 63 byte channel is an error; 63 bytes is allowed.
     assert(db.listen("").is_err())
     assert(db.listen("a" + str.from_utf8([0]).unwrap()).is_err())
+    let ch63 = "a".repeat(63)
+    let l63 = db.listen(ch63)?
+    db.notify(ch63, "ok63")?
+    assert_eq(l63.next(2.0)?, .some("ok63"))
+    let bad64 = db.listen("a".repeat(64))
+    assert(bad64.is_err() && bad64.error().unwrap().code == "")
+    let bad_utf8_len = db.listen("🦑".repeat(16))
+    assert(bad_utf8_len.is_err() && bad_utf8_len.error().unwrap().code == "")
+
+    // Listener.next(infinity) waits forever, and two threads on the same listener keep their own limits.
+    let inf = 1.0 / 0.0
+    let w1 = task.spawn(|| { listener.next(inf).unwrap() })
+    time.sleep(0.05)
+    let t2 = time.monotonic()
+    let short_res = listener.next(0.12)?
+    let dt2 = time.monotonic() - t2
+    assert_eq(short_res, .none)
+    assert(dt2 >= 0.08 && dt2 < 0.5)
+    db.notify(ch, "wake-inf")?
+    assert_eq(w1.join(), .some("wake-inf"))
+
+    // Reverse: short poller times out first, longer waiter takes over polling and gets the notification.
+    let w_short = task.spawn(|| { listener.next(0.10).unwrap() })
+    time.sleep(0.03)
+    let w_long = task.spawn(|| { listener.next(2.0).unwrap() })
+    time.sleep(0.16)
+    db.notify(ch, "for-long")?
+    assert_eq(w_short.join(), .none)
+    assert_eq(w_long.join(), .some("for-long"))
+    .ok
+}
+
+fn test_passwords_and_encoding(url: str) !db !net !panic !alloc -> Result(unit, postgres.DbError) {
+    // No wrong URL may ever leak any part of a password.
+    let secret = "S3CR3T_PW_99"
+    let bad_urls = [
+        "postgres://user:p@${secret}@127.0.0.1/db",
+        "postgres://user:${secret}%ZZ@127.0.0.1/db",
+        "postgres://user:a\"${secret}%ZZ@127.0.0.1/db",
+        "postgres://user:${secret}/evil@127.0.0.1/db",
+        "host=127.0.0.1 password=ok ${secret}",
+        "not_a_keyword=${secret}",
+    ]
+    for u in bad_urls {
+        let r = postgres.open(u)
+        assert(r.is_err())
+        let e = r.error().unwrap()
+        assert_eq(e.code, "")
+        assert(!e.message.contains(secret))
+        assert(!e.message.contains("evil"))
+    }
+    let at_err = postgres.open("postgres://user:p@${secret}@127.0.0.1/db").error().unwrap()
+    assert_eq(at_err.message, "an @ in the user name or password must be written as %40")
+    let eq_err = postgres.open("host=127.0.0.1 password=ok ${secret}").error().unwrap()
+    assert(eq_err.message.contains("\"=\"") && eq_err.message.contains("\"...\""))
+
+    // DISCARD ALL on a non-UTF-8 database keeps client_encoding = UTF8 because startup params set it.
+    let admin = postgres.open(url)?
+    admin.script("create database ascii_db encoding 'SQL_ASCII' template template0")?
+    let ascii_url = url.replace("/postgres", "/ascii_db")
+    let adb = postgres.open(ascii_url)?
+    assert_eq(adb.query_one<str>("show client_encoding", [])?, .some("UTF8"))
+    adb.script("DISCARD ALL")?
+    assert_eq(adb.query_one<str>("show client_encoding", [])?, .some("UTF8"))
     .ok
 }
 
@@ -652,7 +912,108 @@ fn main() !io !db !net !thread !time !proc !panic !alloc -> Result(unit) {
     test_prepared_statements(url)?
     test_killed_connections(url)?
     test_listen_notify(url)?
+    test_passwords_and_encoding(url)?
     print("main suite ok")
+    .ok
+}
+'''
+
+HANG_PROG = r'''
+import "std/env"
+import "std/postgres"
+import "std/time"
+
+fn main() !io !db !net !time !proc !panic !alloc -> Result(unit) {
+    let port_connect = env.args()[0]
+    let port_settings = env.args()[1]
+    let port_listen = env.args()[2]
+    let port_query = env.args()[3]
+    let port_idle = env.args()[4]
+    let port_rollback_tag = env.args()[5]
+    let port_begin_err = env.args()[6]
+
+    // 1. Hang during connect -> times out in wait.
+    let t0 = time.monotonic()
+    let r1 = postgres.open_with(postgres.Options { url: "postgres://u@127.0.0.1:${port_connect}/db", wait: 0.25 })
+    let dt1 = time.monotonic() - t0
+    assert(r1.is_err() && r1.error().unwrap().code == "")
+    assert(dt1 >= 0.15 && dt1 < 1.5)
+
+    // 2. Hang during initial SET statement_timeout -> times out in remaining wait.
+    let t1 = time.monotonic()
+    let r2 = postgres.open_with(postgres.Options {
+        url: "postgres://u@127.0.0.1:${port_settings}/db",
+        wait: 0.25,
+        timeout: 1.0,
+        prepared: true,
+    })
+    let dt2 = time.monotonic() - t1
+    assert(r2.is_err() && r2.error().unwrap().code == "")
+    assert(dt2 >= 0.15 && dt2 < 1.5)
+
+    // 3. Hang during LISTEN -> times out in remaining wait.
+    let db_l = postgres.open_with(postgres.Options { url: "postgres://u@127.0.0.1:${port_listen}/db", wait: 0.25, prepared: false })?
+    let t2 = time.monotonic()
+    let r3 = db_l.listen("ch")
+    let dt3 = time.monotonic() - t2
+    assert(r3.is_err() && r3.error().unwrap().code == "")
+    assert(dt3 >= 0.15 && dt3 < 1.5)
+
+    // 4. Hang during statement (including large parameter) -> times out in timeout and closes connection.
+    let db_q = postgres.open_with(postgres.Options {
+        url: "postgres://u@127.0.0.1:${port_query}/db",
+        connections: 1,
+        wait: 1.0,
+        timeout: 0.25,
+        prepared: false,
+    })?
+    let t3 = time.monotonic()
+    let r4 = db_q.exec("select $1", [.text("x".repeat(524288))])
+    let dt4 = time.monotonic() - t3
+    assert(r4.is_err() && r4.error().unwrap().code == "")
+    assert(dt4 >= 0.15 && dt4 < 1.5)
+
+    // 5. Hang during idle connection check (NoticeResponse triggers check, empty query hangs) -> times out in wait.
+    let db_i = postgres.open_with(postgres.Options {
+        url: "postgres://u@127.0.0.1:${port_idle}/db",
+        connections: 1,
+        wait: 0.25,
+        timeout: 1.0,
+        prepared: false,
+    })?
+    assert_eq(db_i.exec("select 1", [])?, 0)
+    time.sleep(0.05)
+    let t4 = time.monotonic()
+    let r5 = db_i.exec("select 2", [])
+    let dt5 = time.monotonic() - t4
+    assert(r5.is_err() && r5.error().unwrap().code == "")
+    assert(dt5 >= 0.15 && dt5 < 1.5)
+
+    // 6. COMMIT answered with tag ROLLBACK -> error with code 25P02.
+    let db_c = postgres.open_with(postgres.Options {
+        url: "postgres://u@127.0.0.1:${port_rollback_tag}/db",
+        connections: 1,
+        wait: 1.0,
+        prepared: false,
+    })?
+    let r6 = db_c.transaction(|| -> Result(unit, postgres.DbError) { .ok })
+    assert(r6.is_err())
+    assert_eq(r6.error().unwrap().code, "25P02")
+    assert_eq(r6.error().unwrap().sql, "COMMIT")
+
+    // 7. BEGIN returns server error -> _tx_begin reports sql == "BEGIN".
+    let db_b = postgres.open_with(postgres.Options {
+        url: "postgres://u@127.0.0.1:${port_begin_err}/db",
+        connections: 1,
+        wait: 1.0,
+        prepared: false,
+    })?
+    let r7 = db_b.transaction(|| -> Result(unit, postgres.DbError) { .ok })
+    assert(r7.is_err())
+    assert_eq(r7.error().unwrap().sql, "BEGIN")
+    assert_eq(r7.error().unwrap().code, "53300")
+
+    print("HANG_AND_PROTO_OK")
     .ok
 }
 '''
@@ -839,6 +1200,167 @@ def test_effects_enforced(tmp, env):
     assert "!net" in (r.stdout + r.stderr), r.stdout + r.stderr
 
 
+class FakePgServer:
+    """Minimal PostgreSQL v3 wire-protocol server to test hangs and edge tags."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.stop_ev = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        while True:
+            self.port = free_port()
+            try:
+                self.sock.bind(("127.0.0.1", self.port))
+                break
+            except OSError:
+                continue
+        self.sock.listen(16)
+        self.sock.settimeout(0.2)
+        self.conns = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _recv_exact(self, conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _handshake(self, conn):
+        while True:
+            hdr = self._recv_exact(conn, 8)
+            if not hdr:
+                return False
+            length, code = struct.unpack("!II", hdr)
+            if code == 80877103:  # SSLRequest
+                conn.sendall(b"N")
+                continue
+            if length > 8 and self._recv_exact(conn, length - 8) is None:
+                return False
+            break
+        auth_ok = b"R" + struct.pack("!II", 8, 0)
+        ready = b"Z" + struct.pack("!I", 5) + b"I"
+        conn.sendall(auth_ok + ready)
+        return True
+
+    def _read_msg(self, conn):
+        hdr = self._recv_exact(conn, 5)
+        if not hdr:
+            return None, None
+        mtype = hdr[0:1]
+        length = struct.unpack("!I", hdr[1:5])[0]
+        body = self._recv_exact(conn, length - 4) if length > 4 else b""
+        return mtype, body
+
+    def _cmd_complete(self, tag, tx=b"I"):
+        t = tag.encode() + b"\x00"
+        return b"C" + struct.pack("!I", 4 + len(t)) + t + b"Z" + struct.pack("!I", 5) + tx
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(5.0)
+            if self.mode == "hang_connect":
+                self.stop_ev.wait(5.0)
+                return
+            if not self._handshake(conn):
+                return
+            if self.mode in ("hang_settings", "hang_listen", "hang_query"):
+                self.stop_ev.wait(5.0)
+                return
+            if self.mode == "hang_idle":
+                # Answer first Parse/Bind/Describe/Execute/Sync (extended) or Simple Query, then push NoticeResponse and hang.
+                while True:
+                    mtype, _ = self._read_msg(conn)
+                    if mtype is None:
+                        return
+                    if mtype == b"Q":
+                        conn.sendall(self._cmd_complete("SELECT 0"))
+                        break
+                    if mtype == b"S":
+                        # Extended protocol: ParseComplete, BindComplete, NoData, CommandComplete, ReadyForQuery
+                        resp = (
+                            b"1" + struct.pack("!I", 4)
+                            + b"2" + struct.pack("!I", 4)
+                            + b"n" + struct.pack("!I", 4)
+                            + self._cmd_complete("SELECT 0")
+                        )
+                        conn.sendall(resp)
+                        break
+                notice = b"SNOTICE\x00Mping\x00\x00"
+                conn.sendall(b"N" + struct.pack("!I", 4 + len(notice)) + notice)
+                self.stop_ev.wait(5.0)
+                return
+            if self.mode == "commit_rollback_tag":
+                while True:
+                    mtype, body = self._read_msg(conn)
+                    if mtype is None or mtype == b"X":
+                        return
+                    if mtype == b"Q":
+                        sql = body.rstrip(b"\x00").decode(errors="replace").strip().upper()
+                        if sql == "BEGIN":
+                            conn.sendall(self._cmd_complete("BEGIN", tx=b"T"))
+                        elif sql == "COMMIT":
+                            conn.sendall(self._cmd_complete("ROLLBACK", tx=b"I"))
+                        else:
+                            conn.sendall(self._cmd_complete("OK", tx=b"I"))
+            if self.mode == "begin_error":
+                while True:
+                    mtype, body = self._read_msg(conn)
+                    if mtype is None or mtype == b"X":
+                        return
+                    if mtype == b"Q":
+                        err = b"SERROR\x00C53300\x00Mtoo many connections\x00\x00"
+                        conn.sendall(b"E" + struct.pack("!I", 4 + len(err)) + err + b"Z" + struct.pack("!I", 5) + b"I")
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _serve(self):
+        while not self.stop_ev.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.conns.append(conn)
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def close(self):
+        self.stop_ev.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        for c in self.conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        self.thread.join(timeout=2.0)
+
+
+def test_hangs_and_protocol(tmp, env):
+    modes = ["hang_connect", "hang_settings", "hang_listen", "hang_query", "hang_idle", "commit_rollback_tag", "begin_error"]
+    servers = [FakePgServer(m) for m in modes]
+    try:
+        prog = tmp / "hang_proto.sq"
+        prog.write_text(HANG_PROG)
+        out = run_squid(prog, [str(s.port) for s in servers], env, sanitize=True)
+        assert "HANG_AND_PROTO_OK" in out, out
+    finally:
+        for s in servers:
+            s.close()
+
+
 def main():
     if not (shutil.which("initdb") and shutil.which("postgres")):
         if not os.environ.get("SQUID_PG_IN_NIX") and shutil.which("nix"):
@@ -854,9 +1376,10 @@ def main():
         tmp = Path(td)
         env = dict(os.environ, SQUID_CACHE=str(tmp / "cache"))
 
-        # 1. Effect check and missing-libpq linker diagnostic.
+        # 1. Effect check, missing-libpq linker diagnostic, and hang/protocol mock tests.
         test_effects_enforced(tmp, env)
         test_missing_libpq_hint(tmp, env)
+        test_hangs_and_protocol(tmp, env)
 
         # 2. Main feature suite under --sanitize.
         port = free_port()

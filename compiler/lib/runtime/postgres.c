@@ -15,6 +15,16 @@ typedef struct pgNotify {
     struct pgNotify *next;
 } PGnotify;
 
+typedef struct _PQconninfoOption {
+    char *keyword;
+    char *envvar;
+    char *compiled;
+    char *val;
+    char *label;
+    char *dispchar;
+    int dispsize;
+} PQconninfoOption;
+
 enum { PG_CONN_OK = 0, PG_CONN_BAD = 1 };
 enum {
     PG_RES_EMPTY_QUERY = 0,
@@ -38,49 +48,33 @@ enum {
     PG_OID_INT4 = 23,
     PG_OID_TEXT = 25,
     PG_OID_OID = 26,
-    PG_OID_JSON = 114,
     PG_OID_FLOAT4 = 700,
     PG_OID_FLOAT8 = 701,
-    PG_OID_NUMERIC = 1700,
-    PG_OID_BOOL_ARR = 1000,
-    PG_OID_BYTEA_ARR = 1001,
-    PG_OID_CHAR_ARR = 1002,
-    PG_OID_NAME_ARR = 1003,
-    PG_OID_INT2_ARR = 1005,
-    PG_OID_INT4_ARR = 1007,
-    PG_OID_TEXT_ARR = 1009,
-    PG_OID_BPCHAR_ARR = 1014,
-    PG_OID_VARCHAR_ARR = 1015,
-    PG_OID_INT8_ARR = 1016,
-    PG_OID_FLOAT4_ARR = 1021,
-    PG_OID_FLOAT8_ARR = 1022,
-    PG_OID_OID_ARR = 1028,
-    PG_OID_JSON_ARR = 199,
-    PG_OID_TIMESTAMP_ARR = 1115,
-    PG_OID_DATE_ARR = 1182,
-    PG_OID_TIMESTAMPTZ_ARR = 1185,
-    PG_OID_NUMERIC_ARR = 1231,
-    PG_OID_UUID_ARR = 2951,
-    PG_OID_JSONB_ARR = 3807
+    PG_OID_NUMERIC = 1700
 };
 
-extern PGconn *PQconnectStart(const char *conninfo);
+extern PGconn *PQconnectStartParams(const char *const *keywords, const char *const *values, int expand_dbname);
 extern int PQconnectPoll(PGconn *conn);
+extern PQconninfoOption *PQconninfoParse(const char *conninfo, char **errmsg);
+extern void PQconninfoFree(PQconninfoOption *connOptions);
 extern void PQfinish(PGconn *conn);
 extern int PQstatus(const PGconn *conn);
 extern int PQtransactionStatus(const PGconn *conn);
+extern int PQserverVersion(const PGconn *conn);
 extern char *PQerrorMessage(const PGconn *conn);
 extern int PQsocket(const PGconn *conn);
-extern int PQsetClientEncoding(PGconn *conn, const char *encoding);
+extern int PQsetnonblocking(PGconn *conn, int arg);
+extern int PQflush(PGconn *conn);
+extern int PQisBusy(PGconn *conn);
 extern void *PQsetNoticeReceiver(PGconn *conn, void (*proc)(void *, const PGresult *), void *arg);
-extern PGresult *PQexec(PGconn *conn, const char *query);
-extern PGresult *PQexecParams(PGconn *conn, const char *command, int nParams, const PgOid *paramTypes,
-                              const char *const *paramValues, const int *paramLengths, const int *paramFormats,
-                              int resultFormat);
-extern PGresult *PQprepare(PGconn *conn, const char *stmtName, const char *query, int nParams,
-                           const PgOid *paramTypes);
-extern PGresult *PQexecPrepared(PGconn *conn, const char *stmtName, int nParams, const char *const *paramValues,
-                                const int *paramLengths, const int *paramFormats, int resultFormat);
+extern int PQsendQuery(PGconn *conn, const char *query);
+extern int PQsendQueryParams(PGconn *conn, const char *command, int nParams, const PgOid *paramTypes,
+                             const char *const *paramValues, const int *paramLengths, const int *paramFormats,
+                             int resultFormat);
+extern int PQsendPrepare(PGconn *conn, const char *stmtName, const char *query, int nParams, const PgOid *paramTypes);
+extern int PQsendQueryPrepared(PGconn *conn, const char *stmtName, int nParams, const char *const *paramValues,
+                               const int *paramLengths, const int *paramFormats, int resultFormat);
+extern PGresult *PQgetResult(PGconn *conn);
 extern int PQresultStatus(const PGresult *res);
 extern char *PQresultErrorMessage(const PGresult *res);
 extern char *PQresultErrorField(const PGresult *res, int fieldcode);
@@ -88,6 +82,7 @@ extern int PQntuples(const PGresult *res);
 extern int PQnfields(const PGresult *res);
 extern char *PQfname(const PGresult *res, int field_num);
 extern PgOid PQftype(const PGresult *res, int field_num);
+extern char *PQcmdStatus(PGresult *res);
 extern char *PQcmdTuples(PGresult *res);
 extern char *PQgetvalue(const PGresult *res, int tup_num, int field_num);
 extern int PQgetlength(const PGresult *res, int tup_num, int field_num);
@@ -114,18 +109,44 @@ static void pg_cond_init(pthread_cond_t *c) {
 }
 
 static bool pg_cond_wait(pthread_cond_t *c, pthread_mutex_t *lock, double until) {
+    if (isinf(until)) {
+        pthread_cond_wait(c, lock);
+        return true;
+    }
+    double left = until - sq_seconds();
+    if (left <= 0) return false;
+    double step = left > 1000.0 ? 1000.0 : left;
 #ifdef __APPLE__
-    double t = until - sq_seconds();
-    if (t <= 0) return false;
+    struct timespec ts = {(time_t)step, (long)((step - floor(step)) * 1e9)};
+    int rc = pthread_cond_timedwait_relative_np(c, lock, &ts);
 #else
-    double t = until;
+    double target = sq_seconds() + step;
+    struct timespec ts = {(time_t)target, (long)((target - floor(target)) * 1e9)};
+    int rc = pthread_cond_timedwait(c, lock, &ts);
 #endif
-    struct timespec ts = {(time_t)t, (long)((t - floor(t)) * 1e9)};
-#ifdef __APPLE__
-    return pthread_cond_timedwait_relative_np(c, lock, &ts) != ETIMEDOUT;
-#else
-    return pthread_cond_timedwait(c, lock, &ts) != ETIMEDOUT;
-#endif
+    return rc != ETIMEDOUT || sq_seconds() < until;
+}
+
+/// Polls `fd` for `events` until monotonic deadline `until` (`INFINITY` for no limit).
+/// Returns 1 when ready, 0 on timeout, -1 on poll error.
+static int pg_poll_fd(int fd, short events, double until, short *revents) {
+    for (;;) {
+        int ms = -1;
+        if (!isinf(until)) {
+            double left = until - sq_seconds();
+            if (left <= 0) return 0;
+            ms = left >= 1000.0 ? 1000000 : (int)ceil(left * 1000.0);
+            if (ms < 1) ms = 1;
+        }
+        struct pollfd pfd = {fd, events, 0};
+        int r = poll(&pfd, 1, ms);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return -1;
+        if (r > 0) {
+            if (revents) *revents = pfd.revents;
+            return 1;
+        }
+    }
 }
 
 static void pg_set_err(SqStr *code, SqStr *msg, const char *sqlstate, const char *why) {
@@ -146,7 +167,7 @@ static void pg_col_err(SqStr *code, SqStr *msg, const char *why, const char *col
     }
 }
 
-static void pg_res_err(PGconn *conn, const PGresult *res, SqStr *code, SqStr *msg) {
+static void pg_res_err(PGconn *conn, const PGresult *res, bool has_int, SqStr *code, SqStr *msg) {
     const char *state = res ? PQresultErrorField(res, 'C') : NULL;
     const char *primary = res ? PQresultErrorField(res, 'M') : NULL;
     const char *detail = res ? PQresultErrorField(res, 'D') : NULL;
@@ -160,6 +181,8 @@ static void pg_res_err(PGconn *conn, const PGresult *res, SqStr *code, SqStr *ms
         }
         if (state && (!strcmp(state, "42P18") || !strcmp(state, "42725")))
             sq_str_append(msg, SQ_LIT(" (add a cast such as $1::bigint or $1::text)"));
+        else if (has_int && state && !strcmp(state, "42883"))
+            sq_str_append(msg, SQ_LIT(" (a whole number goes as bigint; write $1::int where an int is wanted)"));
         return;
     }
     const char *m = res ? PQresultErrorMessage(res) : NULL;
@@ -168,13 +191,96 @@ static void pg_res_err(PGconn *conn, const PGresult *res, SqStr *code, SqStr *ms
 }
 
 static bool pg_state_broken(const char *state) {
-    if (!state) return false;
+    if (!state || !strcmp(state, "08P01")) return false;
     return !strncmp(state, "08", 2) || !strncmp(state, "57P0", 4);
 }
 
 static bool pg_conn_dead(PGconn *c, const PGresult *res) {
     if (!c || PQstatus(c) != PG_CONN_OK) return true;
     return res && pg_state_broken(PQresultErrorField(res, 'C'));
+}
+
+/// Drains ready results without blocking. Returns a COPY result immediately, else NULL.
+static PGresult *pg_drain(PGconn *conn, PGresult **last, PGresult **err) {
+    while (!PQisBusy(conn)) {
+        PGresult *r = PQgetResult(conn);
+        if (!r) return NULL;
+        int st = PQresultStatus(r);
+        if (st == PG_RES_COPY_IN || st == PG_RES_COPY_OUT || st == PG_RES_COPY_BOTH) {
+            PQclear(*err);
+            PQclear(*last);
+            return r;
+        }
+        if (st == PG_RES_FATAL_ERROR || st == PG_RES_BAD_RESPONSE) {
+            if (!*err) *err = r;
+            else PQclear(r);
+        } else {
+            PQclear(*last);
+            *last = r;
+        }
+    }
+    return NULL;
+}
+
+/// Flushes, polls with a deadline, consumes input, and collects results like PQexec
+/// (last result, first error wins, stops immediately at COPY).
+static PGresult *pg_wait_result(PGconn *conn, double until, bool *timed_out) {
+    if (timed_out) *timed_out = false;
+    PGresult *last = NULL, *err = NULL;
+    for (;;) {
+        int flushed = PQflush(conn);
+        if (flushed < 0) {
+            (void)PQconsumeInput(conn);
+            break;
+        }
+        if (!PQisBusy(conn)) {
+            PGresult *copy = pg_drain(conn, &last, &err);
+            if (copy) return copy;
+            if (!PQisBusy(conn)) break;
+        }
+        int fd = PQsocket(conn);
+        if (fd < 0) break;
+        short revents = 0;
+        int pr = pg_poll_fd(fd, (short)(POLLIN | (flushed > 0 ? POLLOUT : 0)), until, &revents);
+        if (pr == 0) {
+            if (timed_out) *timed_out = true;
+            PQclear(err);
+            PQclear(last);
+            return NULL;
+        }
+        if (pr < 0 || ((revents & (POLLIN | POLLERR | POLLHUP)) && !PQconsumeInput(conn))) break;
+    }
+    PGresult *copy = pg_drain(conn, &last, &err);
+    if (copy) return copy;
+    if (err) {
+        PQclear(last);
+        return err;
+    }
+    return last;
+}
+
+static PGresult *pg_run_simple(PGconn *conn, const char *sql, double until, bool *timed_out) {
+    if (timed_out) *timed_out = false;
+    if (!PQsendQuery(conn, sql)) return NULL;
+    return pg_wait_result(conn, until, timed_out);
+}
+
+static bool pg_exec_simple(PGconn *conn, const char *sql, double until, SqStr *code, SqStr *msg, bool *dead,
+                           bool *timed_out) {
+    bool to = false;
+    PGresult *res = pg_run_simple(conn, sql, until, &to);
+    if (timed_out) *timed_out = to;
+    if (to || !res) {
+        if (dead) *dead = true;
+        if (code && msg) pg_set_err(code, msg, "", to ? "database command timed out" : PQerrorMessage(conn));
+        return false;
+    }
+    int st = PQresultStatus(res);
+    bool ok = st == PG_RES_COMMAND_OK || st == PG_RES_TUPLES_OK;
+    if (dead) *dead = pg_conn_dead(conn, res);
+    if (!ok && code && msg) pg_res_err(conn, res, false, code, msg);
+    PQclear(res);
+    return ok;
 }
 
 // ---- connections and prepared statement cache
@@ -204,6 +310,7 @@ typedef struct PgPool {
     char *url;
     int max_conns;
     double wait;
+    double timeout;
     bool prepared;
     pthread_mutex_t lock;
     pthread_cond_t avail;
@@ -222,10 +329,17 @@ static _Thread_local PgTx *pg_tx_head = NULL;
 
 static void pg_no_notice(void *arg SQ_UNUSED, const PGresult *res SQ_UNUSED) {}
 
+static double pg_ctrl_deadline(const PgPool *p) { return sq_seconds() + (p->timeout > 30.0 ? p->timeout : 30.0); }
+
 static void pg_stmt_free(PgStmt *s) {
     free(s->sql);
     free(s->types);
     memset(s, 0, sizeof *s);
+}
+
+static void pg_cache_clear(PgConn *slot) {
+    for (int i = 0; i < slot->ncache; i++) pg_stmt_free(&slot->cache[i]);
+    slot->ncache = 0;
 }
 
 static void pg_defer_dealloc(PgConn *slot, const char *name) {
@@ -240,15 +354,28 @@ static void pg_defer_dealloc(PgConn *slot, const char *name) {
     slot->dealloc[slot->ndealloc++] = copy;
 }
 
-static void pg_flush_dealloc(PgConn *slot) {
+static void pg_close_conn(PgConn *slot) {
+    if (slot && slot->conn) {
+        PQfinish(slot->conn);
+        slot->conn = NULL;
+    }
+}
+
+static void pg_flush_dealloc(PgPool *p, PgConn *slot) {
     if (!slot->ndealloc || !slot->conn || PQstatus(slot->conn) != PG_CONN_OK ||
         PQtransactionStatus(slot->conn) != PG_TRANS_IDLE)
         return;
+    double until = pg_ctrl_deadline(p);
     for (int i = 0; i < slot->ndealloc; i++) {
-        char q[48];
-        snprintf(q, sizeof q, "DEALLOCATE %s", slot->dealloc[i]);
-        PGresult *r = PQexec(slot->conn, q);
-        PQclear(r);
+        if (slot->conn) {
+            char q[48];
+            snprintf(q, sizeof q, "DEALLOCATE %s", slot->dealloc[i]);
+            bool to = false;
+            PGresult *r = pg_run_simple(slot->conn, q, until, &to);
+            bool dead = to || pg_conn_dead(slot->conn, r);
+            PQclear(r);
+            if (dead) pg_close_conn(slot);
+        }
         free(slot->dealloc[i]);
     }
     slot->ndealloc = 0;
@@ -270,17 +397,18 @@ static PgStmt *pg_cache_find(PgConn *slot, const char *sql, int nparams, const P
     return NULL;
 }
 
-static void pg_cache_remove(PgConn *slot, int idx, bool dealloc_server) {
+static void pg_cache_remove(PgPool *p, PgConn *slot, int idx, bool dealloc_server) {
     if (dealloc_server) pg_defer_dealloc(slot, slot->cache[idx].name);
     pg_stmt_free(&slot->cache[idx]);
     if (idx + 1 < slot->ncache)
         memmove(slot->cache + idx, slot->cache + idx + 1, (size_t)(slot->ncache - idx - 1) * sizeof(PgStmt));
     slot->ncache--;
-    if (dealloc_server) pg_flush_dealloc(slot);
+    if (dealloc_server) pg_flush_dealloc(p, slot);
 }
 
-static PgStmt *pg_cache_put(PgConn *slot, const char *sql, int nparams, const PgOid *types, const char *name) {
-    if (slot->ncache == PG_CACHE_MAX) pg_cache_remove(slot, PG_CACHE_MAX - 1, true);
+static PgStmt *pg_cache_put(PgPool *p, PgConn *slot, const char *sql, int nparams, const PgOid *types,
+                            const char *name) {
+    if (slot->ncache == PG_CACHE_MAX) pg_cache_remove(p, slot, PG_CACHE_MAX - 1, true);
     if (slot->ncache > 0) memmove(slot->cache + 1, slot->cache, (size_t)slot->ncache * sizeof(PgStmt));
     slot->ncache++;
     PgStmt *s = &slot->cache[0];
@@ -303,74 +431,119 @@ static void pg_conn_free(PgConn *slot) {
     free(slot);
 }
 
+static bool pg_check_url(const char *url, SqStr *code, SqStr *msg) {
+    char *err = NULL;
+    PQconninfoOption *opts = PQconninfoParse(url, &err);
+    if (!opts) {
+        if (!err) {
+            pg_set_err(code, msg, "", "invalid connection URL");
+            return false;
+        }
+        SqStr out = SQ_LIT("");
+        size_t len = strlen(err);
+        while (len > 0 && (err[len - 1] == '\n' || err[len - 1] == '\r')) len--;
+        for (size_t i = 0; i < len;) {
+            if (err[i] == '"') {
+                if (i + 2 < len && err[i + 1] == '=' && err[i + 2] == '"') {
+                    sq_str_append(&out, SQ_LIT("\"=\""));
+                    i += 3;
+                } else {
+                    sq_str_append(&out, SQ_LIT("\"...\""));
+                    size_t j = len;
+                    while (j > i + 1 && err[j - 1] != '"') j--;
+                    i = j > i + 1 ? j : len;
+                }
+            } else {
+                size_t start = i;
+                while (i < len && err[i] != '"') i++;
+                SqStr chunk = sq_str_lossy(err + start, (int64_t)(i - start));
+                sq_str_append(&out, chunk);
+                sq_str_drop(chunk);
+            }
+        }
+        PQfreemem(err);
+        sq_str_drop(*code);
+        sq_str_drop(*msg);
+        *code = SQ_LIT("");
+        *msg = out.len ? out : SQ_LIT("invalid connection URL");
+        return false;
+    }
+    bool ok = true;
+    for (PQconninfoOption *o = opts; o->keyword && ok; o++) {
+        if (!o->val) continue;
+        if (!strcmp(o->keyword, "host") && strchr(o->val, '@')) {
+            pg_set_err(code, msg, "", "an @ in the user name or password must be written as %40");
+            ok = false;
+        } else if (!strcmp(o->keyword, "port")) {
+            for (const char *p = o->val; *p; p++)
+                if ((*p < '0' || *p > '9') && *p != ',') {
+                    pg_set_err(code, msg, "", "invalid port in connection URL");
+                    ok = false;
+                    break;
+                }
+        }
+    }
+    PQconninfoFree(opts);
+    return ok;
+}
+
 static PGconn *pg_dial(const char *url, double until, SqStr *code, SqStr *msg) {
-    PGconn *c = PQconnectStart(url);
-    if (!c) {
-        pg_set_err(code, msg, "", "out of memory");
-        return NULL;
-    }
-    if (PQstatus(c) == PG_CONN_BAD) {
-        pg_set_err(code, msg, "", PQerrorMessage(c));
-        PQfinish(c);
-        return NULL;
-    }
+    const char *kws[] = {"fallback_application_name", "keepalives_idle", "keepalives_interval", "keepalives_count",
+                         "tcp_user_timeout",          "dbname",          "client_encoding",     NULL};
+    const char *vals[] = {"squid", "30", "10", "3", "60000", url, "UTF8", NULL};
+    PGconn *c = PQconnectStartParams(kws, vals, 1);
+    if (!c) { pg_set_err(code, msg, "", "out of memory"); return NULL; }
+    const char *err = NULL;
+    if (PQstatus(c) == PG_CONN_BAD) goto fail;
     int status = PG_POLL_WRITING;
     while (status != PG_POLL_OK && status != PG_POLL_FAILED) {
         int fd = PQsocket(c);
         if (fd >= 0) {
-            double left = until - sq_seconds();
-            if (left <= 0) {
-                pg_set_err(code, msg, "", "timed out connecting to PostgreSQL");
-                PQfinish(c);
-                return NULL;
-            }
-            int ms = left > 1e6 ? 1000000 : (int)ceil(left * 1000);
-            struct pollfd pfd = {fd, (short)(status == PG_POLL_READING ? POLLIN : POLLOUT), 0};
-            int r = poll(&pfd, 1, ms);
-            if (r < 0 && errno == EINTR) continue;
-            if (r == 0) {
-                pg_set_err(code, msg, "", "timed out connecting to PostgreSQL");
-                PQfinish(c);
-                return NULL;
-            }
-            if (r < 0) {
-                pg_set_err(code, msg, "", strerror(errno));
-                PQfinish(c);
-                return NULL;
+            int pr = pg_poll_fd(fd, (short)(status == PG_POLL_READING ? POLLIN : POLLOUT), until, NULL);
+            if (pr <= 0) {
+                err = pr == 0 ? "timed out connecting to PostgreSQL" : strerror(errno);
+                goto fail;
             }
         }
         status = PQconnectPoll(c);
     }
-    if (status != PG_POLL_OK || PQstatus(c) != PG_CONN_OK) {
-        pg_set_err(code, msg, "", PQerrorMessage(c));
-        PQfinish(c);
-        return NULL;
-    }
+    if (status != PG_POLL_OK || PQstatus(c) != PG_CONN_OK || PQsetnonblocking(c, 1) != 0) goto fail;
     int fd = PQsocket(c);
     if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
     PQsetNoticeReceiver(c, pg_no_notice, NULL);
-    if (PQsetClientEncoding(c, "UTF8") != 0) {
-        pg_set_err(code, msg, "", PQerrorMessage(c));
-        PQfinish(c);
-        return NULL;
-    }
     return c;
+fail:
+    pg_set_err(code, msg, "", err ? err : PQerrorMessage(c));
+    PQfinish(c);
+    return NULL;
 }
 
-static PgConn *pg_connect(const char *url, double until, SqStr *code, SqStr *msg) {
+static PgConn *pg_connect(const char *url, double until, bool prepared, double timeout, SqStr *code, SqStr *msg) {
     PGconn *c = pg_dial(url, until, code, msg);
     if (!c) return NULL;
-    PgConn *slot = calloc(1, sizeof *slot);
-    if (!slot) {
-        PQfinish(c);
-        sq_trap(0, "out of memory");
+    if (prepared) {
+        int ver = PQserverVersion(c);
+        if (ver > 0 && ver < 120000 && !pg_exec_simple(c, "SET extra_float_digits = 3", until, code, msg, NULL, NULL))
+            goto fail;
+        if (timeout > 0) {
+            double ms_d = ceil(timeout * 1000.0);
+            int64_t ms = ms_d >= 2147483647.0 ? 2147483647 : (ms_d < 1.0 ? 1 : (int64_t)ms_d);
+            char q[64];
+            snprintf(q, sizeof q, "SET statement_timeout = %" PRId64, ms);
+            if (!pg_exec_simple(c, q, until, code, msg, NULL, NULL)) goto fail;
+        }
     }
+    PgConn *slot = calloc(1, sizeof *slot);
+    if (!slot) { PQfinish(c); sq_trap(0, "out of memory"); }
     slot->conn = c;
     return slot;
+fail:
+    PQfinish(c);
+    return NULL;
 }
 
 /// Checks whether a pooled idle connection is still open before sending a query on it.
-static bool pg_conn_alive(PgConn *slot) {
+static bool pg_conn_alive(PgConn *slot, double until) {
     PGconn *c = slot->conn;
     if (!c || PQstatus(c) != PG_CONN_OK || PQtransactionStatus(c) != PG_TRANS_IDLE) return false;
     int fd = PQsocket(c);
@@ -382,8 +555,9 @@ static bool pg_conn_alive(PgConn *slot) {
     if (r < 0) return false;
     if (r == 0) return true;
     if (!PQconsumeInput(c) || PQstatus(c) != PG_CONN_OK) return false;
-    PGresult *res = PQexec(c, "");
-    bool ok = res && PQresultStatus(res) == PG_RES_EMPTY_QUERY && PQstatus(c) == PG_CONN_OK;
+    bool to = false;
+    PGresult *res = pg_run_simple(c, "", until, &to);
+    bool ok = !to && res && PQresultStatus(res) == PG_RES_EMPTY_QUERY && PQstatus(c) == PG_CONN_OK;
     PQclear(res);
     return ok;
 }
@@ -406,7 +580,7 @@ static void pg_pool_drop(SqHandle *h) {
 
 static void pg_return(PgPool *p, PgConn *slot, bool healthy) {
     if (healthy) {
-        pg_flush_dealloc(slot);
+        pg_flush_dealloc(p, slot);
         healthy = slot->conn && PQstatus(slot->conn) == PG_CONN_OK &&
                   PQtransactionStatus(slot->conn) == PG_TRANS_IDLE;
     }
@@ -426,9 +600,7 @@ static void pg_return(PgPool *p, PgConn *slot, bool healthy) {
 }
 
 static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqStr *msg) {
-    double now = sq_seconds();
-    double until = now + (p->wait < 3e7 ? p->wait : 3e7);
-    double dial_until = p->wait > 0 ? until : now + 30.0;
+    double until = sq_seconds() + p->wait;
     pthread_mutex_lock(&p->lock);
     for (;;) {
         if (p->idle) {
@@ -436,7 +608,7 @@ static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqSt
             p->idle = slot->next_idle;
             slot->next_idle = NULL;
             pthread_mutex_unlock(&p->lock);
-            if (pg_conn_alive(slot)) {
+            if (pg_conn_alive(slot, until)) {
                 *out = slot;
                 *is_fresh = false;
                 return true;
@@ -445,12 +617,14 @@ static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqSt
             pthread_mutex_lock(&p->lock);
             p->total--;
             pthread_cond_signal(&p->avail);
+            if (sq_seconds() >= until) goto timed_out;
             continue;
         }
         if (p->total < p->max_conns) {
+            if (sq_seconds() >= until) goto timed_out;
             p->total++;
             pthread_mutex_unlock(&p->lock);
-            PgConn *slot = pg_connect(p->url, dial_until, code, msg);
+            PgConn *slot = pg_connect(p->url, until, p->prepared, p->timeout, code, msg);
             if (!slot) {
                 pthread_mutex_lock(&p->lock);
                 p->total--;
@@ -462,12 +636,12 @@ static bool pg_borrow(PgPool *p, PgConn **out, bool *is_fresh, SqStr *code, SqSt
             *is_fresh = true;
             return true;
         }
-        if (!pg_cond_wait(&p->avail, &p->lock, until)) {
-            pthread_mutex_unlock(&p->lock);
-            pg_set_err(code, msg, "", "timed out waiting for a database connection");
-            return false;
-        }
+        if (!pg_cond_wait(&p->avail, &p->lock, until)) goto timed_out;
     }
+timed_out:
+    pthread_mutex_unlock(&p->lock);
+    pg_set_err(code, msg, "", "timed out waiting for a database connection");
+    return false;
 }
 
 static PgTx *pg_tx_find(PgPool *p) {
@@ -488,31 +662,29 @@ static void pg_tx_pop(PgPool *p, PgTx *target) {
     }
 }
 
-static SqHandle *sqx_postgres__open(SqStr url, int64_t connections, double wait, bool prepared, SqStr *code,
-                                    SqStr *msg) {
+static SqHandle *sqx_postgres__open(SqStr url, int64_t connections, double wait, double timeout, bool prepared,
+                                    SqStr *code, SqStr *msg) {
     if (connections < 1 || connections > 10000) {
         pg_set_err(code, msg, "", "connections must be between 1 and 10000");
         return NULL;
     }
-    if (isnan(wait) || isinf(wait) || wait < 0) {
-        pg_set_err(code, msg, "", "wait must be a non-negative finite number");
+    if (isnan(wait) || isinf(wait) || wait <= 0) {
+        pg_set_err(code, msg, "", "wait must be a positive finite number");
+        return NULL;
+    }
+    if (isnan(timeout) || isinf(timeout) || timeout < 0) {
+        pg_set_err(code, msg, "", "timeout must be a non-negative finite number");
         return NULL;
     }
     char *u = sq_cstr(url);
-    if (!u) {
-        pg_set_err(code, msg, "", "NUL byte in URL");
-        return NULL;
-    }
-    double dial_until = sq_seconds() + (wait > 0 && wait < 3e7 ? wait : 30.0);
-    PgConn *first = pg_connect(u, dial_until, code, msg);
-    if (!first) {
-        free(u);
-        return NULL;
-    }
+    if (!u) { pg_set_err(code, msg, "", "NUL byte in URL"); return NULL; }
+    PgConn *first = pg_check_url(u, code, msg) ? pg_connect(u, sq_seconds() + wait, prepared, timeout, code, msg) : NULL;
+    if (!first) { free(u); return NULL; }
     PgPool *p = sq_handle_new(sizeof *p, pg_pool_drop);
     p->url = u;
     p->max_conns = (int)connections;
     p->wait = wait;
+    p->timeout = timeout;
     p->prepared = prepared;
     pthread_mutex_init(&p->lock, NULL);
     pg_cond_init(&p->avail);
@@ -525,6 +697,7 @@ static SqHandle *sqx_postgres__open(SqStr url, int64_t connections, double wait,
 
 typedef struct {
     int n;
+    bool has_int;
     PgOid *types;
     const char **vals;
     int *lens;
@@ -540,6 +713,7 @@ static void pg_params_free(PgParams *pp) {
     free(pp->vals);
     free(pp->lens);
     free(pp->fmts);
+    memset(pp, 0, sizeof *pp);
 }
 
 static bool pg_params_build(SqVec *params, const SqType *pt, PgParams *pp, SqStr *code, SqStr *msg) {
@@ -572,11 +746,14 @@ static bool pg_params_build(SqVec *params, const SqType *pt, PgParams *pp, SqStr
             char *buf = sq_alloc(32);
             snprintf(buf, 32, "%" PRId64, *(int64_t *)p);
             pp->owned[pp->nowned++] = buf;
+            pp->types[i] = PG_OID_INT8;
+            pp->has_int = true;
             pp->vals[i] = buf;
             break;
         }
         case 3: { // float
             double x = *(double *)p;
+            pp->types[i] = PG_OID_FLOAT8;
             if (isnan(x)) pp->vals[i] = "NaN";
             else if (isinf(x)) pp->vals[i] = x < 0 ? "-Infinity" : "Infinity";
             else {
@@ -654,28 +831,27 @@ static bool pg_oid_is_float(PgOid oid) {
 
 static PgOid pg_array_elem_oid(PgOid oid) {
     switch (oid) {
-    case PG_OID_BOOL_ARR: return PG_OID_BOOL;
-    case PG_OID_BYTEA_ARR: return PG_OID_BYTEA;
-    case PG_OID_INT2_ARR: return PG_OID_INT2;
-    case PG_OID_INT4_ARR: return PG_OID_INT4;
-    case PG_OID_INT8_ARR: return PG_OID_INT8;
-    case PG_OID_OID_ARR: return PG_OID_OID;
-    case PG_OID_FLOAT4_ARR: return PG_OID_FLOAT4;
-    case PG_OID_FLOAT8_ARR: return PG_OID_FLOAT8;
-    case PG_OID_NUMERIC_ARR: return PG_OID_NUMERIC;
-    case PG_OID_TEXT_ARR:
-    case PG_OID_VARCHAR_ARR:
-    case PG_OID_BPCHAR_ARR:
-    case PG_OID_CHAR_ARR:
-    case PG_OID_NAME_ARR:
-    case PG_OID_UUID_ARR:
-    case PG_OID_JSON_ARR:
-    case PG_OID_JSONB_ARR:
-    case PG_OID_DATE_ARR:
-    case PG_OID_TIMESTAMP_ARR:
-    case PG_OID_TIMESTAMPTZ_ARR: return PG_OID_TEXT;
-    default: return oid >= 16384 ? PG_OID_TEXT : 0;
+    case 1000: return PG_OID_BOOL;
+    case 1001: return PG_OID_BYTEA;
+    case 1005: return PG_OID_INT2;
+    case 1007: return PG_OID_INT4;
+    case 1016: return PG_OID_INT8;
+    case 1028: return PG_OID_OID;
+    case 1021: return PG_OID_FLOAT4;
+    case 1022: return PG_OID_FLOAT8;
+    case 1231: return PG_OID_NUMERIC;
+    default: break;
     }
+    if (oid >= 16384) return PG_OID_TEXT;
+    // Built-in comma-delimited array types (pg_type where typcategory='A' and oid<10000 and typdelim=',' and array_out).
+    static const PgOid text_arrs[] = {
+        143,  199,  210,  270,  271,  272,  273,  629,  651,  719,  775,  791,  1002, 1003, 1006, 1008, 1009, 1010,
+        1011, 1012, 1013, 1014, 1015, 1017, 1018, 1019, 1027, 1034, 1040, 1041, 1115, 1182, 1183, 1185, 1187, 1263,
+        1270, 1561, 1563, 2201, 2207, 2208, 2209, 2210, 2211, 2949, 2951, 3221, 3643, 3644, 3645, 3735, 3770, 3807,
+        3905, 3907, 3909, 3911, 3913, 3927, 4073, 4090, 4097, 4192, 5039, 6150, 6151, 6152, 6153, 6155, 6157};
+    for (size_t i = 0; i < sizeof text_arrs / sizeof text_arrs[0]; i++)
+        if (text_arrs[i] == oid) return PG_OID_TEXT;
+    return 0;
 }
 
 /// Decodes one non-null scalar value from NUL-terminated text `val` of byte length `len`.
@@ -970,28 +1146,76 @@ done:
 
 // ---- query execution
 
+static bool pg_ident_char(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static bool pg_mentions_stmt(const char *primary, const char *name) {
+    if (!primary || !name || !*name) return false;
+    size_t n = strlen(name);
+    for (const char *p = primary; (p = strstr(p, name)) != NULL; p += n)
+        if ((p == primary || !pg_ident_char((unsigned char)p[-1])) && !pg_ident_char((unsigned char)p[n])) return true;
+    return false;
+}
+
+static bool pg_check_params(const char *sql, int n, SqStr *code, SqStr *msg) {
+    if (n == 0) return true;
+    bool stack[64] = {0};
+    bool *seen = n <= 64 ? stack : calloc((size_t)n, sizeof(bool));
+    if (!seen) sq_trap(0, "out of memory");
+    for (const char *p = sql; *p; p++) {
+        if (*p == '$' && p[1] >= '1' && p[1] <= '9') {
+            int num = 0;
+            const char *d = p + 1;
+            while (*d >= '0' && *d <= '9') {
+                if (num <= n) num = num * 10 + (*d - '0');
+                d++;
+            }
+            if (num >= 1 && num <= n) seen[num - 1] = true;
+            p = d - 1;
+        }
+    }
+    bool ok = true;
+    for (int i = 0; i < n; i++) {
+        if (!seen[i]) {
+            char buf[96];
+            snprintf(buf, sizeof buf, "there %s %d %s but no $%d", n == 1 ? "is" : "are", n,
+                     n == 1 ? "value" : "values", i + 1);
+            pg_set_err(code, msg, "", buf);
+            ok = false;
+            break;
+        }
+    }
+    if (seen != stack) free(seen);
+    return ok;
+}
+
+static bool pg_is_dml_tag(const char *tag) {
+    return tag && (!strncmp(tag, "INSERT ", 7) || !strncmp(tag, "UPDATE ", 7) || !strncmp(tag, "DELETE ", 7) ||
+                   !strncmp(tag, "MERGE ", 6));
+}
+
+static int64_t pg_cmd_tuples(PGresult *res) {
+    const char *ct = PQcmdTuples(res);
+    int64_t n = 0;
+    if (ct && *ct) sq_parse_i((SqStr){0, ct, (int64_t)strlen(ct)}, &n);
+    return n;
+}
+
 static bool sqx_postgres__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mode, SqVec **rows, int64_t *changed,
                               SqStr *code, SqStr *msg, const SqType *param_t, const SqType *row_t) {
     PgPool *pool = (PgPool *)h;
     char *q = sq_cstr(sql);
-    if (!q) {
-        pg_set_err(code, msg, "", "NUL byte in SQL");
-        return false;
-    }
+    if (!q) { pg_set_err(code, msg, "", "NUL byte in SQL"); return false; }
     PgParams pp = {0};
-    if (mode != 1 && !pg_params_build(params, param_t, &pp, code, msg)) {
+    if (mode != 1 && (!pg_params_build(params, param_t, &pp, code, msg) || !pg_check_params(q, pp.n, code, msg))) {
+        pg_params_free(&pp);
         free(q);
         return false;
     }
     PgTx *tx = pg_tx_find(pool);
-    bool in_tx = tx != NULL;
+    bool in_tx = tx != NULL, is_fresh = false, ok = false, healthy = true, retried_conn = false, retried_prep = false;
     PgConn *slot = NULL;
-    bool is_fresh = false;
-    bool ok = false;
-    bool healthy = true;
-    bool retried_conn = false;
-    bool retried_prep = false;
-
     if (in_tx) {
         slot = tx->slot;
         if (!slot || !slot->conn || PQstatus(slot->conn) != PG_CONN_OK) {
@@ -1003,12 +1227,15 @@ static bool sqx_postgres__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mod
     }
 
 again:;
+    double until = pool->timeout > 0 ? sq_seconds() + pool->timeout + (pool->prepared ? 5.0 : 0.0) : INFINITY;
     PGresult *res = NULL;
-    bool was_cached = false;
+    bool timed_out = false, was_cached = false;
     if (mode == 1) {
-        res = PQexec(slot->conn, q);
+        res = pg_run_simple(slot->conn, q, until, &timed_out);
+        if (strcasestr(q, "discard") || strcasestr(q, "deallocate")) pg_cache_clear(slot);
     } else if (!pool->prepared) {
-        res = PQexecParams(slot->conn, q, pp.n, pp.types, pp.vals, pp.lens, pp.fmts, 0);
+        if (PQsendQueryParams(slot->conn, q, pp.n, pp.types, pp.vals, pp.lens, pp.fmts, 0))
+            res = pg_wait_result(slot->conn, until, &timed_out);
     } else {
         PgStmt *st = pg_cache_find(slot, q, pp.n, pp.types);
         if (st) {
@@ -1016,7 +1243,8 @@ again:;
         } else {
             char name[24];
             snprintf(name, sizeof name, "sq_%" PRIu64, ++slot->next_stmt);
-            PGresult *pr = PQprepare(slot->conn, name, q, pp.n, pp.types);
+            PGresult *pr = PQsendPrepare(slot->conn, name, q, pp.n, pp.types) ? pg_wait_result(slot->conn, until, &timed_out) : NULL;
+            if (timed_out) { PQclear(pr); goto timed_out_err; }
             if (!pr || PQresultStatus(pr) != PG_RES_COMMAND_OK) {
                 bool dead = pg_conn_dead(slot->conn, pr);
                 if (dead && !in_tx && !is_fresh && !retried_conn) {
@@ -1027,74 +1255,67 @@ again:;
                     if (!pg_borrow(pool, &slot, &is_fresh, code, msg)) goto cleanup;
                     goto again;
                 }
-                pg_res_err(slot->conn, pr, code, msg);
+                pg_res_err(slot->conn, pr, pp.has_int, code, msg);
                 healthy = !dead;
                 PQclear(pr);
                 goto finish;
             }
             PQclear(pr);
-            st = pg_cache_put(slot, q, pp.n, pp.types, name);
+            st = pg_cache_put(pool, slot, q, pp.n, pp.types, name);
+            if (!slot->conn) { pg_set_err(code, msg, "", "connection closed"); healthy = false; goto finish; }
         }
-        res = PQexecPrepared(slot->conn, st->name, pp.n, pp.vals, pp.lens, pp.fmts, 0);
-        if (was_cached && res && PQresultStatus(res) == PG_RES_FATAL_ERROR) {
+        if (PQsendQueryPrepared(slot->conn, st->name, pp.n, pp.vals, pp.lens, pp.fmts, 0))
+            res = pg_wait_result(slot->conn, until, &timed_out);
+        if (!timed_out && was_cached && res && PQresultStatus(res) == PG_RES_FATAL_ERROR) {
             const char *state = PQresultErrorField(res, 'C');
-            if (state && (!strcmp(state, "0A000") || !strcmp(state, "26000"))) {
-                bool dealloc_server = !strcmp(state, "0A000");
-                pg_cache_remove(slot, 0, dealloc_server);
-                if (!in_tx && !retried_prep && PQstatus(slot->conn) == PG_CONN_OK) {
+            const char *routine = PQresultErrorField(res, 'R');
+            const char *primary = PQresultErrorField(res, 'M');
+            bool reval = state && !strcmp(state, "0A000") && routine && !strcmp(routine, "RevalidateCachedQuery");
+            bool missing = state && !strcmp(state, "26000") && pg_mentions_stmt(primary, st->name);
+            if (reval || missing) {
+                pg_cache_remove(pool, slot, 0, reval);
+                if (!in_tx && !retried_prep && slot->conn && PQstatus(slot->conn) == PG_CONN_OK) {
                     PQclear(res);
                     retried_prep = true;
                     goto again;
                 }
+            } else if (state && (!strncmp(state, "22", 2) || !strncmp(state, "42", 2))) {
+                pg_cache_remove(pool, slot, 0, true);
             }
         }
     }
 
-    if (!res) {
-        pg_set_err(code, msg, "", PQerrorMessage(slot->conn));
+    if (timed_out) {
+    timed_out_err:
+        pg_set_err(code, msg, "", "statement timed out");
         healthy = false;
         goto finish;
     }
+    if (!res) { pg_set_err(code, msg, "", PQerrorMessage(slot->conn)); healthy = false; goto finish; }
     int st = PQresultStatus(res);
     if (st == PG_RES_COPY_IN || st == PG_RES_COPY_OUT || st == PG_RES_COPY_BOTH) {
         pg_set_err(code, msg, "", "COPY streaming is not supported");
         healthy = false;
     } else if (mode == 1) {
         if (st == PG_RES_COMMAND_OK || st == PG_RES_TUPLES_OK || st == PG_RES_EMPTY_QUERY) ok = true;
-        else {
-            pg_res_err(slot->conn, res, code, msg);
-            healthy = !pg_conn_dead(slot->conn, res);
-        }
+        else { pg_res_err(slot->conn, res, false, code, msg); healthy = !pg_conn_dead(slot->conn, res); }
     } else if (st == PG_RES_EMPTY_QUERY) {
         pg_set_err(code, msg, "", "expected one statement");
     } else if (st == PG_RES_COMMAND_OK) {
-        if (mode == 0) {
-            const char *ct = PQcmdTuples(res);
-            int64_t n = 0;
-            if (ct && *ct) sq_parse_i((SqStr){0, ct, (int64_t)strlen(ct)}, &n);
-            *changed = n;
-            ok = true;
-        } else {
-            pg_set_err(code, msg, "", "query returned no columns");
-        }
+        if (mode == 0) { *changed = pg_cmd_tuples(res); ok = true; }
+        else pg_set_err(code, msg, "", "query returned no columns");
     } else if (st == PG_RES_TUPLES_OK) {
-        if (mode == 0) {
-            const char *ct = PQcmdTuples(res);
-            int64_t n = 0;
-            if (ct && *ct) sq_parse_i((SqStr){0, ct, (int64_t)strlen(ct)}, &n);
-            *changed = n;
-            ok = true;
-        } else {
-            ok = pg_rows(res, row_t, rows, mode == 3, code, msg);
-        }
+        if (mode == 0) { *changed = pg_is_dml_tag(PQcmdStatus(res)) ? pg_cmd_tuples(res) : 0; ok = true; }
+        else ok = pg_rows(res, row_t, rows, mode == 3, code, msg);
     } else {
-        pg_res_err(slot->conn, res, code, msg);
+        pg_res_err(slot->conn, res, pp.has_int, code, msg);
         healthy = !pg_conn_dead(slot->conn, res);
     }
     PQclear(res);
 
 finish:
-    if (!in_tx && slot) pg_return(pool, slot, healthy);
+    if (in_tx) { if (!healthy) pg_close_conn(slot); }
+    else if (slot) pg_return(pool, slot, healthy);
 cleanup:
     pg_params_free(&pp);
     free(q);
@@ -1103,24 +1324,19 @@ cleanup:
 
 // ---- transactions
 
-static bool pg_exec_simple(PGconn *conn, const char *sql, SqStr *code, SqStr *msg, bool *dead) {
-    PGresult *res = PQexec(conn, sql);
-    if (!res) {
-        if (dead) *dead = true;
-        if (code && msg) pg_set_err(code, msg, "", PQerrorMessage(conn));
-        return false;
-    }
-    int st = PQresultStatus(res);
-    bool ok = st == PG_RES_COMMAND_OK || st == PG_RES_TUPLES_OK;
-    if (dead) *dead = pg_conn_dead(conn, res);
-    if (!ok && code && msg) pg_res_err(conn, res, code, msg);
-    PQclear(res);
-    return ok;
+static void pg_sp_rollback(PgConn *slot, int64_t depth, double until) {
+    if (!slot || !slot->conn || PQstatus(slot->conn) != PG_CONN_OK) return;
+    char sql[96];
+    snprintf(sql, sizeof sql, "ROLLBACK TO SAVEPOINT squid_sp_%" PRId64 "; RELEASE SAVEPOINT squid_sp_%" PRId64, depth,
+             depth);
+    bool to = false;
+    if (!pg_exec_simple(slot->conn, sql, until, NULL, NULL, NULL, &to) && to) pg_close_conn(slot);
 }
 
-static int64_t sqx_postgres__tx_begin(SqHandle *h, SqStr *code, SqStr *msg) {
+static int64_t sqx_postgres__tx_begin(SqHandle *h, SqStr *sql_out, SqStr *code, SqStr *msg) {
     PgPool *pool = (PgPool *)h;
     PgTx *tx = pg_tx_find(pool);
+    double until = pg_ctrl_deadline(pool);
     if (tx) {
         if (!tx->slot || !tx->slot->conn || PQstatus(tx->slot->conn) != PG_CONN_OK) {
             pg_set_err(code, msg, "", "connection closed");
@@ -1129,30 +1345,38 @@ static int64_t sqx_postgres__tx_begin(SqHandle *h, SqStr *code, SqStr *msg) {
         int next = tx->depth + 1;
         char sql[48];
         snprintf(sql, sizeof sql, "SAVEPOINT squid_sp_%d", next);
-        if (!pg_exec_simple(tx->slot->conn, sql, code, msg, NULL)) return 0;
+        bool to = false;
+        if (!pg_exec_simple(tx->slot->conn, sql, until, code, msg, NULL, &to)) {
+            if (to) pg_close_conn(tx->slot);
+            sq_str_drop(*sql_out);
+            *sql_out = sq_str_lossy(sql, (int64_t)strlen(sql));
+            return 0;
+        }
         tx->depth = next;
         return next;
     }
     PgConn *slot = NULL;
     bool is_fresh = false;
     if (!pg_borrow(pool, &slot, &is_fresh, code, msg)) return 0;
-    bool dead = false;
-    if (!pg_exec_simple(slot->conn, "BEGIN", code, msg, &dead)) {
+    bool dead = false, to = false;
+    if (!pg_exec_simple(slot->conn, "BEGIN", until, code, msg, &dead, &to)) {
         pg_return(pool, slot, !dead);
-        if (!dead || is_fresh) return 0;
-        // Dead idle connection before BEGIN ran: retry once on a fresh connection.
+        if (to || !dead || is_fresh) {
+            sq_str_drop(*sql_out);
+            *sql_out = SQ_LIT("BEGIN");
+            return 0;
+        }
         if (!pg_borrow(pool, &slot, &is_fresh, code, msg)) return 0;
         dead = false;
-        if (!pg_exec_simple(slot->conn, "BEGIN", code, msg, &dead)) {
+        if (!pg_exec_simple(slot->conn, "BEGIN", pg_ctrl_deadline(pool), code, msg, &dead, NULL)) {
             pg_return(pool, slot, !dead);
+            sq_str_drop(*sql_out);
+            *sql_out = SQ_LIT("BEGIN");
             return 0;
         }
     }
     tx = sq_alloc(sizeof *tx);
-    tx->pool = pool;
-    tx->slot = slot;
-    tx->depth = 1;
-    tx->next = pg_tx_head;
+    *tx = (PgTx){pool, slot, 1, pg_tx_head};
     pg_tx_head = tx;
     return 1;
 }
@@ -1164,24 +1388,53 @@ static bool sqx_postgres__tx_commit(SqHandle *h, int64_t depth, SqStr *code, SqS
         pg_set_err(code, msg, "", "no active transaction");
         return false;
     }
+    double until = pg_ctrl_deadline(pool);
     if (depth == 1) {
         PgConn *slot = tx->slot;
         pg_tx_pop(pool, tx);
-        bool dead = false;
-        bool ok = pg_exec_simple(slot->conn, "COMMIT", code, msg, &dead);
-        bool healthy = !dead && PQstatus(slot->conn) == PG_CONN_OK &&
+        bool dead = false, ok = false;
+        const char *aborted = "a statement in this transaction failed, so nothing was saved";
+        if (!slot || !slot->conn || PQstatus(slot->conn) != PG_CONN_OK) {
+            pg_set_err(code, msg, "", "connection closed");
+            dead = true;
+        } else if (PQtransactionStatus(slot->conn) == PG_TRANS_INERROR) {
+            pg_exec_simple(slot->conn, "ROLLBACK", until, NULL, NULL, &dead, NULL);
+            pg_set_err(code, msg, "25P02", aborted);
+        } else {
+            bool to = false;
+            PGresult *res = pg_run_simple(slot->conn, "COMMIT", until, &to);
+            if (to || !res) {
+                dead = true;
+                pg_set_err(code, msg, "", to ? "COMMIT timed out" : PQerrorMessage(slot->conn));
+            } else {
+                dead = pg_conn_dead(slot->conn, res);
+                if (PQresultStatus(res) == PG_RES_COMMAND_OK) {
+                    const char *tag = PQcmdStatus(res);
+                    if (tag && !strcmp(tag, "COMMIT")) ok = true;
+                    else if (tag && !strcmp(tag, "ROLLBACK")) pg_set_err(code, msg, "25P02", aborted);
+                    else pg_set_err(code, msg, "", "COMMIT did not commit");
+                } else {
+                    pg_res_err(slot->conn, res, false, code, msg);
+                }
+                PQclear(res);
+            }
+        }
+        bool healthy = !dead && slot && slot->conn && PQstatus(slot->conn) == PG_CONN_OK &&
                        PQtransactionStatus(slot->conn) == PG_TRANS_IDLE;
-        pg_return(pool, slot, healthy);
+        if (slot) pg_return(pool, slot, healthy);
         return ok;
     }
-    char sql[96];
-    snprintf(sql, sizeof sql, "RELEASE SAVEPOINT squid_sp_%" PRId64, depth);
-    bool ok = pg_exec_simple(tx->slot->conn, sql, code, msg, NULL);
-    if (!ok && PQstatus(tx->slot->conn) == PG_CONN_OK) {
-        snprintf(sql, sizeof sql, "ROLLBACK TO SAVEPOINT squid_sp_%" PRId64 "; RELEASE SAVEPOINT squid_sp_%" PRId64,
-                 depth, depth);
-        pg_exec_simple(tx->slot->conn, sql, NULL, NULL, NULL);
+    if (!tx->slot || !tx->slot->conn || PQstatus(tx->slot->conn) != PG_CONN_OK) {
+        pg_set_err(code, msg, "", "connection closed");
+        tx->depth = (int)depth - 1;
+        return false;
     }
+    char sql[64];
+    snprintf(sql, sizeof sql, "RELEASE SAVEPOINT squid_sp_%" PRId64, depth);
+    bool to = false;
+    bool ok = pg_exec_simple(tx->slot->conn, sql, until, code, msg, NULL, &to);
+    if (to) pg_close_conn(tx->slot);
+    else if (!ok) pg_sp_rollback(tx->slot, depth, until);
     tx->depth = (int)depth - 1;
     return ok;
 }
@@ -1190,22 +1443,19 @@ static void sqx_postgres__tx_rollback(SqHandle *h, int64_t depth) {
     PgPool *pool = (PgPool *)h;
     PgTx *tx = pg_tx_find(pool);
     if (!tx) return;
+    double until = pg_ctrl_deadline(pool);
     if (depth == 1) {
         PgConn *slot = tx->slot;
         pg_tx_pop(pool, tx);
         bool dead = false;
-        if (PQstatus(slot->conn) == PG_CONN_OK) pg_exec_simple(slot->conn, "ROLLBACK", NULL, NULL, &dead);
-        bool healthy = !dead && PQstatus(slot->conn) == PG_CONN_OK &&
+        if (slot && slot->conn && PQstatus(slot->conn) == PG_CONN_OK)
+            pg_exec_simple(slot->conn, "ROLLBACK", until, NULL, NULL, &dead, NULL);
+        bool healthy = !dead && slot && slot->conn && PQstatus(slot->conn) == PG_CONN_OK &&
                        PQtransactionStatus(slot->conn) == PG_TRANS_IDLE;
-        pg_return(pool, slot, healthy);
+        if (slot) pg_return(pool, slot, healthy);
         return;
     }
-    if (PQstatus(tx->slot->conn) == PG_CONN_OK) {
-        char sql[96];
-        snprintf(sql, sizeof sql, "ROLLBACK TO SAVEPOINT squid_sp_%" PRId64 "; RELEASE SAVEPOINT squid_sp_%" PRId64,
-                 depth, depth);
-        pg_exec_simple(tx->slot->conn, sql, NULL, NULL, NULL);
-    }
+    pg_sp_rollback(tx->slot, depth, until);
     tx->depth = (int)depth - 1;
 }
 
@@ -1214,104 +1464,91 @@ static void sqx_postgres__tx_rollback(SqHandle *h, int64_t depth) {
 typedef struct {
     SqHandle h;
     pthread_mutex_t lock;
+    pthread_cond_t cond;
     PGconn *conn;
+    bool polling;
 } PgListener;
 
 static void pg_listener_drop(SqHandle *h) {
     PgListener *l = (PgListener *)h;
     if (l->conn) PQfinish(l->conn);
+    pthread_cond_destroy(&l->cond);
     pthread_mutex_destroy(&l->lock);
     free(l);
 }
 
 static SqHandle *sqx_postgres__listen(SqHandle *h, SqStr channel, SqStr *code, SqStr *msg) {
     PgPool *pool = (PgPool *)h;
-    if (channel.len == 0) {
-        pg_set_err(code, msg, "", "channel name cannot be empty");
-        return NULL;
-    }
-    if (memchr(channel.ptr, 0, (size_t)channel.len)) {
-        pg_set_err(code, msg, "", "NUL byte in channel name");
-        return NULL;
-    }
-    double dial_until = sq_seconds() + (pool->wait > 0 && pool->wait < 3e7 ? pool->wait : 30.0);
-    PGconn *c = pg_dial(pool->url, dial_until, code, msg);
+    if (channel.len == 0) { pg_set_err(code, msg, "", "channel name cannot be empty"); return NULL; }
+    if (channel.len > 63) { pg_set_err(code, msg, "", "channel name cannot be longer than 63 bytes"); return NULL; }
+    if (memchr(channel.ptr, 0, (size_t)channel.len)) { pg_set_err(code, msg, "", "NUL byte in channel name"); return NULL; }
+    double until = sq_seconds() + pool->wait;
+    PGconn *c = pg_dial(pool->url, until, code, msg);
     if (!c) return NULL;
     char *ident = PQescapeIdentifier(c, channel.ptr, (size_t)channel.len);
-    if (!ident) {
-        pg_set_err(code, msg, "", PQerrorMessage(c));
-        PQfinish(c);
-        return NULL;
-    }
+    if (!ident) { pg_set_err(code, msg, "", PQerrorMessage(c)); PQfinish(c); return NULL; }
     size_t qlen = strlen(ident) + 8;
     char *q = sq_alloc(qlen);
     snprintf(q, qlen, "LISTEN %s", ident);
     PQfreemem(ident);
-    bool ok = pg_exec_simple(c, q, code, msg, NULL);
+    bool ok = pg_exec_simple(c, q, until, code, msg, NULL, NULL);
     free(q);
-    if (!ok) {
-        PQfinish(c);
-        return NULL;
-    }
+    if (!ok) { PQfinish(c); return NULL; }
     PgListener *l = sq_handle_new(sizeof *l, pg_listener_drop);
     pthread_mutex_init(&l->lock, NULL);
+    pg_cond_init(&l->cond);
     l->conn = c;
+    l->polling = false;
     return &l->h;
 }
 
 /// Returns 1 with a notification, 0 on timeout, -1 on error.
 static int64_t sqx_postgres__next(SqHandle *h, double seconds, SqStr *payload, SqStr *code, SqStr *msg) {
-    if (isnan(seconds) || seconds < 0) {
-        pg_set_err(code, msg, "", "seconds must be non-negative");
-        return -1;
-    }
+    if (isnan(seconds) || seconds < 0) { pg_set_err(code, msg, "", "seconds must be non-negative"); return -1; }
+    double until = isinf(seconds) ? INFINITY : sq_seconds() + seconds;
     PgListener *l = (PgListener *)h;
-    pthread_mutex_lock(&l->lock);
-    if (!l->conn || PQstatus(l->conn) != PG_CONN_OK) {
-        pg_set_err(code, msg, "", "listener connection closed");
-        pthread_mutex_unlock(&l->lock);
-        return -1;
-    }
-    double until = sq_seconds() + (seconds < 3e7 ? seconds : 3e7);
     bool polled = false;
+    int64_t ret = 0;
+    pthread_mutex_lock(&l->lock);
     for (;;) {
+        if (l->polling) {
+            if (!pg_cond_wait(&l->cond, &l->lock, until)) break;
+            continue;
+        }
+        int fd = l->conn && PQstatus(l->conn) == PG_CONN_OK ? PQsocket(l->conn) : -1;
+        if (fd < 0) { pg_set_err(code, msg, "", "listener connection closed"); ret = -1; break; }
         PGnotify *n = PQnotifies(l->conn);
         if (n) {
             sq_str_drop(*payload);
             *payload = n->extra ? sq_str_lossy(n->extra, (int64_t)strlen(n->extra)) : SQ_LIT("");
             PQfreemem(n);
-            pthread_mutex_unlock(&l->lock);
-            return 1;
+            ret = 1;
+            break;
         }
-        int fd = PQsocket(l->conn);
-        if (fd < 0) {
-            pg_set_err(code, msg, "", "listener connection closed");
-            pthread_mutex_unlock(&l->lock);
-            return -1;
+        if (!isinf(until) && until - sq_seconds() <= 0 && polled) break;
+        l->polling = true;
+        pthread_mutex_unlock(&l->lock);
+        int r;
+        if (!polled && !isinf(until) && until - sq_seconds() <= 0) {
+            struct pollfd pfd = {fd, POLLIN, 0};
+            do r = poll(&pfd, 1, 0); while (r < 0 && errno == EINTR);
+        } else {
+            r = pg_poll_fd(fd, POLLIN, until, NULL);
         }
-        double left = until - sq_seconds();
-        if (left <= 0 && polled) {
-            pthread_mutex_unlock(&l->lock);
-            return 0;
-        }
-        int ms = left <= 0 ? 0 : (left > 1e6 ? 1000000 : (int)ceil(left * 1000));
-        struct pollfd pfd = {fd, POLLIN, 0};
-        int r = poll(&pfd, 1, ms);
-        if (r < 0 && errno == EINTR) continue;
+        int err = r < 0 ? errno : 0;
+        pthread_mutex_lock(&l->lock);
         polled = true;
-        if (r == 0) {
-            pthread_mutex_unlock(&l->lock);
-            return 0;
-        }
-        if (r < 0) {
-            pg_set_err(code, msg, "", strerror(errno));
-            pthread_mutex_unlock(&l->lock);
-            return -1;
-        }
-        if (!PQconsumeInput(l->conn) || PQstatus(l->conn) != PG_CONN_OK) {
-            pg_set_err(code, msg, "", PQerrorMessage(l->conn));
-            pthread_mutex_unlock(&l->lock);
-            return -1;
+        bool ok = r > 0 && PQconsumeInput(l->conn) && PQstatus(l->conn) == PG_CONN_OK;
+        l->polling = false;
+        if (r == 0) break;
+        if (r < 0 || !ok) {
+            pg_set_err(code, msg, "", r < 0 ? strerror(err) : PQerrorMessage(l->conn));
+            ret = -1;
+            break;
         }
     }
+    if (ret < 0) pthread_cond_broadcast(&l->cond);
+    else pthread_cond_signal(&l->cond);
+    pthread_mutex_unlock(&l->lock);
+    return ret;
 }
