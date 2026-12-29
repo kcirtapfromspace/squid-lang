@@ -159,7 +159,7 @@ static int32_t sqx_fs__atomic(SqStr path, SqVec *v) {
     bool there = !r;
     do {
         static _Atomic uint64_t serial;
-        snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, (int)getpid(), atomic_fetch_add(&serial, 1));
+        snprintf(tmp + n, 40, ".sq-%d-%" PRIu64, sq_pid(), atomic_fetch_add(&serial, 1));
         if (!strcmp(tmp, p)) { fd = -1; errno = EEXIST; continue; }
         FS_TRY(fd, open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, there ? old.st_mode & 0777 : 0666));
     } while (fd < 0 && errno == EEXIST);
@@ -362,11 +362,7 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
 #else
         char tmp[] = "/tmp/squid.XXXXXX";
 #endif
-        char *dir;
-        do {
-            memcpy(tmp + sizeof tmp - 7, "XXXXXX", 7);
-            dir = mkdtemp(tmp);
-        } while (!dir && errno == EINTR);
+        char *dir = sq_mkdtemp(tmp);
         if (!dir) e = errno;
         else { sq_str_drop(*out); *out = sq_str_new(tmp, strlen(tmp)); }
         break;

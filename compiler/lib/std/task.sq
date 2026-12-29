@@ -35,6 +35,7 @@ pub extern fn cores() !thread -> i64 from "squid"
 pub fn map<T, U>(xs: Vec(T), f: fn(T) !any -> U) !alloc !thread -> Vec(U) {
     let n = xs.len()
     let workers = min(cores(), n)
+    if workers <= 1 { return xs.map(f) }
     let next = Mutex.new(0)
     let parts: Vec(Task(Vec(Numbered(U)))) = []
     for _ in 0..workers {

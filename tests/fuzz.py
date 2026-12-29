@@ -11,6 +11,7 @@ import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile,
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+TARGET = os.environ.get("SQUID_TARGET", "")
 
 I, S = "i64", "str"
 VI, VS, VVI, R, OS, OV, MV, T, F = "Vec(i64)", "Vec(str)", "Vec(Vec(i64))", "Rec", "Option(str)", "Option(Vec(str))", "HashMap(str, Vec(i64))", "Tree", "fn(str) !alloc -> str"
@@ -808,7 +809,8 @@ def one(seed, folder):
     path = pathlib.Path(folder) / f"fuzz{seed}.sq"
     path.write_text(text)
     env = dict(os.environ, SQUID_CACHE=str(pathlib.Path(folder) / "cache"))
-    p = subprocess.run([SQUIDC, "run", "--sanitize", str(path)], capture_output=True, text=True, env=env, timeout=300)
+    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), str(path)]
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
     got = p.stdout.splitlines()
     ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
     if ok:

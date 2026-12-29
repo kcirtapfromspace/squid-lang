@@ -1,9 +1,9 @@
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__wasi__)
 #include <sys/random.h>
 #endif
 
 static bool sq_random_fill(void *dst, size_t n) {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__wasi__)
     arc4random_buf(dst, n);
 #else
     char *p = dst;

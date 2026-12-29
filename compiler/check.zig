@@ -2092,6 +2092,17 @@ const Ctx = struct {
             if (o.node.ty != wanted) return c.mismatch(o.node, wanted);
         };
         c.addEffects(info.effects, name_span, s.diags.print("`{s}`", .{info.full_name}));
+        if (s.target.isWasm() and std.mem.eql(u8, s.modules[info.module].name, "std/task") and
+            (std.mem.eql(u8, info.name, "spawn") or std.mem.eql(u8, info.name, "_spawn")))
+        {
+            var top: *const Ctx = c;
+            while (top.parent) |p| top = p;
+            const allow_spawn = (top.is_test and s.modules[top.module].package != s.modules[s.root].package) or
+                (!top.is_test and top.fn_id != null and
+                    std.mem.eql(u8, s.modules[top.module].name, "std/task") and
+                    (std.mem.eql(u8, s.fns.items[top.fn_id.?].name, "map") or std.mem.eql(u8, s.fns.items[top.fn_id.?].name, "spawn")));
+            if (!allow_spawn) s.diags.err("TGT_NO_THREADS", name_span, "threads do not work in WebAssembly; `task.spawn` cannot be used here", .{});
+        }
         for (out, info.params) |o, p| c.passed(o.node, p.ty, info.full_name);
         const inst = c.instance(id, slots[0..n]);
         return c.node(s.types.subst(info.ret, slots[0..n]), span, .{ .call = .{ .inst = inst, .args = out } });

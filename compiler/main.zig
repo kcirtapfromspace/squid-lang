@@ -10,6 +10,8 @@ const format = @import("format.zig");
 const doc = @import("doc.zig");
 const lsp = @import("lsp.zig");
 const profile = @import("profile.zig");
+const types = @import("types.zig");
+const web = @import("web.zig");
 const Allocator = std.mem.Allocator;
 
 pub const version = "1.0.0-dev";
@@ -19,10 +21,10 @@ const usage =
     \\
     \\  squidc new NAME               start a project
     \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
-    \\  squidc run [PATH] [-- ARGS]   build and run
+    \\  squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
     \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
-    \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c for its C code
-    \\  squidc profile [PATH] [-- ARGS]  where the time goes   --folded FILE for a flame graph viewer; --json
+    \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+    \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
     \\  squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
@@ -52,6 +54,7 @@ const App = struct {
     folded: ?[]const u8 = null,
     names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
     sanitize: bool = false,
+    target: types.Target = .native,
     dep_path: ?[]const u8 = null,
     dep_git: ?[]const u8 = null,
     dep_rev: ?[]const u8 = null,
@@ -85,6 +88,7 @@ const App = struct {
         try app.locate(p, tests);
         const s = try app.a.create(sema.Sema);
         s.* = try .init(app.a, &app.diags, p.packages.items, p.modules.items, p.root);
+        s.target = app.target;
         // A file that does not parse would only add confusion.
         if (app.diags.errors == 0) try s.run();
         return .{ .p = p, .s = s };
@@ -163,25 +167,84 @@ const App = struct {
         return c[i + line.len ..];
     }
 
+    fn findInPath(app: *App, name: []const u8) ?[]const u8 {
+        const path = app.env.get("PATH") orelse return null;
+        var it = std.mem.splitScalar(u8, path, ':');
+        while (it.next()) |dir| {
+            if (dir.len == 0) continue;
+            const full = std.fs.path.join(app.a, &.{ dir, name }) catch @panic("out of memory");
+            const stat = Io.Dir.cwd().statFile(app.io, full, .{}) catch continue;
+            if (stat.kind == .file) {
+                Io.Dir.cwd().access(app.io, full, .{ .execute = true }) catch continue;
+                return full;
+            }
+        }
+        return null;
+    }
+
+    fn wasmCompiler(app: *App, argv: *std.ArrayList([]const u8)) !struct { name: []const u8, is_zig: bool } {
+        if (app.env.get("SQUID_WASM_CC")) |x| if (x.len > 0) {
+            var it = std.mem.tokenizeScalar(u8, x, ' ');
+            const first = it.next() orelse fatal("SQUID_WASM_CC is empty", .{});
+            try argv.append(app.a, first);
+            while (it.next()) |tok| try argv.append(app.a, tok);
+            return .{ .name = first, .is_zig = std.mem.eql(u8, std.fs.path.basename(first), "zig") };
+        };
+        if (app.findInPath("zig") != null) {
+            try argv.appendSlice(app.a, &.{ "zig", "cc", "-target", "wasm32-wasi" });
+            return .{ .name = "zig", .is_zig = true };
+        }
+        if (app.env.get("WASI_SDK_PATH")) |sdk| if (sdk.len > 0) {
+            const sdk_cc = try std.fs.path.join(app.a, &.{ sdk, "bin", "clang" });
+            const cc = if (Io.Dir.cwd().access(app.io, sdk_cc, .{ .execute = true })) |_| sdk_cc else |_| "clang";
+            const sysroot = app.diags.print("--sysroot={s}/share/wasi-sysroot", .{sdk});
+            try argv.appendSlice(app.a, &.{ cc, "--target=wasm32-wasip1", sysroot });
+            return .{ .name = cc, .is_zig = false };
+        };
+        fatal("no WebAssembly C compiler found; install zig or wasi-sdk (set WASI_SDK_PATH), or set SQUID_WASM_CC", .{});
+    }
+
     /// Runs the C compiler unless the same code was built before. Gives the program's path.
     fn compile(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) ![]const u8 {
-        const c = try app.cCode(p, s, options);
-        const cc = app.env.get("SQUID_CC") orelse "cc";
+        var opts = options;
+        opts.target = app.target;
+        const c = try app.cCode(p, s, opts);
         var argv: std.ArrayList([]const u8) = .empty;
         // C may assume that every loop ends. A `while true` that only computes would become a trap.
-        try argv.appendSlice(app.a, &.{ cc, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
-        if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
-        if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
+        var cc_name: []const u8 = undefined;
+        if (app.target.isWasm()) {
+            const wcc = try app.wasmCompiler(&argv);
+            cc_name = wcc.name;
+            try argv.appendSlice(app.a, &.{ "-std=gnu17", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-Wl,-z,stack-size=8388608" });
+            if (!wcc.is_zig) try argv.append(app.a, "-Wl,--stack-first");
+            if (app.target == .web) {
+                try argv.appendSlice(app.a, &.{ "-Oz", "-DSQ_WEB", "-mexec-model=reactor", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-s" });
+            } else {
+                try argv.append(app.a, if (app.release) "-O2" else "-O1");
+                if (app.release) try argv.appendSlice(app.a, &.{ "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-s" });
+            }
+            if (app.sanitize) try argv.append(app.a, "-DSQ_LEAKS");
+        } else {
+            cc_name = app.env.get("SQUID_CC") orelse "cc";
+            try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
+            if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
+            if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
+        }
         if (app.env.get("SQUID_CFLAGS")) |x| {
             var it = std.mem.tokenizeScalar(u8, x, ' ');
             while (it.next()) |f| try argv.append(app.a, f);
         }
         const where = p.modules.items[p.root];
-        const name = p.diags.print("{s}-{x:0>16}{s}", .{ std.fs.path.basename(where.name), std.hash.Wyhash.hash(1, p.join(&.{ p.packages.items[where.package].dir, where.name })), if (options.tests) "-test" else if (options.lines) "-profile" else if (app.release) "-release" else "" });
+        const tag = switch (app.target) {
+            .native => "",
+            .wasm => "-wasm",
+            .web => "-web",
+        };
+        const name = p.diags.print("{s}-{x:0>16}{s}{s}", .{ std.fs.path.basename(where.name), std.hash.Wyhash.hash(1, p.join(&.{ p.packages.items[where.package].dir, where.name })), tag, if (options.tests) "-test" else if (options.lines) "-profile" else if (app.release) "-release" else "" });
         const dir = p.join(&.{ app.cacheDir(), "build", name });
         Io.Dir.cwd().createDirPath(app.io, dir) catch |e| fatal("cannot make {s}: {t}", .{ dir, e });
         const c_path = p.join(&.{ dir, "main.c" });
-        const bin = p.join(&.{ dir, "program" });
+        const bin = p.join(&.{ dir, if (app.target.isWasm()) "program.wasm" else "program" });
         const key_path = p.join(&.{ dir, "key" });
         var h: std.hash.Wyhash = .init(2);
         for (argv.items) |x| {
@@ -196,12 +259,12 @@ const App = struct {
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = c_path, .data = c.code });
         // Built aside, so that a program that is running stays whole.
         // The Mac keeps line numbers in a folder with the program's name, so there the name must be right.
-        const fresh = if (options.lines) bin else p.diags.print("{s}.new", .{bin});
+        const fresh = if (options.lines) bin else if (app.target.isWasm()) p.join(&.{ dir, "program.new.wasm" }) else p.diags.print("{s}.new", .{bin});
         if (options.lines) Io.Dir.cwd().deleteFile(app.io, bin) catch {};
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
         for (c.libs) |l| try argv.append(app.a, p.diags.print("-l{s}", .{l}));
         if (options.lines and @import("builtin").os.tag == .linux) try argv.appendSlice(app.a, &.{ "-ldl", "-lrt" });
-        const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set SQUID_CC to another one", .{ cc, e });
+        const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set {s} to another one", .{ cc_name, e, if (app.target.isWasm()) "SQUID_WASM_CC" else "SQUID_CC" });
         if (r.term != .exited or r.term.exited != 0) {
             std.debug.print("{s}\nsquidc: the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}\n", .{ r.stderr, c_path });
             std.process.exit(3);
@@ -211,22 +274,117 @@ const App = struct {
         return bin;
     }
 
+    const node_wasi_loader =
+        \\import { existsSync, readFileSync } from "node:fs";
+        \\import { tmpdir } from "node:os";
+        \\import { WASI } from "node:wasi";
+        \\
+        \\const [wasmPath, ...rest] = process.argv.slice(2);
+        \\const preopens = { ".": process.cwd() };
+        \\const tmp = process.env.TMPDIR || tmpdir();
+        \\if (existsSync(tmp)) preopens["/tmp"] = tmp;
+        \\const wasi = new WASI({
+        \\  version: "preview1",
+        \\  args: [wasmPath, ...rest],
+        \\  env: process.env,
+        \\  preopens,
+        \\  returnOnExit: true,
+        \\});
+        \\const mod = await WebAssembly.compile(readFileSync(wasmPath));
+        \\const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+        \\try {
+        \\  process.exit(wasi.start(inst));
+        \\} catch (e) {
+        \\  const msg = String(e && e.message || e);
+        \\  if (msg === "unreachable") {
+        \\    // Squid already wrote the trap message to stderr.
+        \\  } else if (e instanceof RangeError || msg.includes("out of bounds") || msg.includes("call stack")) {
+        \\    process.stderr.write("trap: stack overflow, most likely a function that calls itself without end\n");
+        \\  } else {
+        \\    process.stderr.write(`trap: ${msg}\n`);
+        \\  }
+        \\  process.exit(134);
+        \\}
+        \\
+    ;
+
     fn exec(app: *App, bin: []const u8) noreturn {
         var argv: std.ArrayList([]const u8) = .empty;
+        if (app.target == .wasm) {
+            if (app.env.get("SQUID_WASM")) |x| if (x.len > 0) {
+                var it = std.mem.tokenizeScalar(u8, x, ' ');
+                while (it.next()) |tok| argv.append(app.a, tok) catch unreachable;
+                argv.append(app.a, bin) catch unreachable;
+                argv.appendSlice(app.a, app.rest) catch unreachable;
+                fatal("cannot start WebAssembly runtime: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
+            };
+            if (app.findInPath("wasmtime") != null) {
+                argv.appendSlice(app.a, &.{ "wasmtime", "run", "-S", "inherit-env", "--dir=." }) catch unreachable;
+                const tmp = app.env.get("TMPDIR") orelse "/tmp";
+                if (Io.Dir.cwd().access(app.io, tmp, .{})) |_| {
+                    argv.append(app.a, if (std.mem.eql(u8, tmp, "/tmp")) "--dir=/tmp" else app.diags.print("--dir={s}::/tmp", .{tmp})) catch unreachable;
+                } else |_| {}
+                argv.append(app.a, bin) catch unreachable;
+                argv.appendSlice(app.a, app.rest) catch unreachable;
+                app.runWasmtime(argv.items);
+            }
+            if (app.findInPath("node") != null) {
+                const cache = app.cacheDir();
+                Io.Dir.cwd().createDirPath(app.io, cache) catch {};
+                const loader = std.fs.path.join(app.a, &.{ cache, "run-wasi.mjs" }) catch unreachable;
+                const old = Io.Dir.cwd().readFileAlloc(app.io, loader, app.a, .limited(4096)) catch "";
+                if (!std.mem.eql(u8, old, node_wasi_loader)) {
+                    Io.Dir.cwd().writeFile(app.io, .{ .sub_path = loader, .data = node_wasi_loader }) catch |e| fatal("cannot write {s}: {t}", .{ loader, e });
+                }
+                argv.appendSlice(app.a, &.{ "node", "--no-warnings", loader, bin }) catch unreachable;
+                argv.appendSlice(app.a, app.rest) catch unreachable;
+                fatal("cannot start node: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
+            }
+            fatal("no WebAssembly runtime found; install wasmtime or node, or set SQUID_WASM", .{});
+        }
         argv.append(app.a, bin) catch unreachable;
         argv.appendSlice(app.a, app.rest) catch unreachable;
         fatal("cannot start the program: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
     }
 
+    /// Leaves out what wasmtime says after a trap of the program, which has said why and where itself.
+    fn runWasmtime(app: *App, argv: []const []const u8) noreturn {
+        var child = std.process.spawn(app.io, .{ .argv = argv, .stdin = .inherit, .stdout = .inherit, .stderr = .pipe }) catch |e| fatal("cannot start wasmtime: {t}", .{e});
+        const marker = "Error: failed to run main module ";
+        // Everything goes out as it comes, up to where wasmtime may have begun to speak.
+        var held: std.ArrayList(u8) = .empty;
+        var tmp: [4096]u8 = undefined;
+        var r = child.stderr.?.readerStreaming(app.io, &tmp);
+        while (r.interface.peekGreedy(1)) |new| {
+            held.appendSlice(app.a, new) catch unreachable;
+            r.interface.tossBuffered();
+            const keep = std.mem.indexOf(u8, held.items, marker) orelse for (0..held.items.len) |i| {
+                if (std.mem.startsWith(u8, marker, held.items[i..])) break i;
+            } else held.items.len;
+            Io.File.stderr().writeStreamingAll(app.io, held.items[0..keep]) catch {};
+            held.replaceRangeAssumeCapacity(0, keep, "");
+        } else |_| {}
+        const term = child.wait(app.io) catch |e| fatal("wasmtime failed: {t}", .{e});
+        const code: u8 = switch (term) {
+            .exited => |c| c,
+            .signal => |s| @truncate(128 +% @intFromEnum(s)),
+            else => 1,
+        };
+        if (code != 134 or std.mem.indexOf(u8, held.items, "wasm trap: wasm `unreachable` instruction executed") == null)
+            Io.File.stderr().writeStreamingAll(app.io, held.items) catch {};
+        std.process.exit(code);
+    }
+
     fn cmdBuild(app: *App) !void {
         app.release = true;
         const f = try app.front(false);
-        if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
+        if (app.target != .web and f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
         const m = f.p.manifests.items[1];
-        const name = if (m.name.len > 0) m.name else std.fs.path.basename(f.p.modules.items[f.p.root].name);
+        const base = if (m.name.len > 0) m.name else std.fs.path.basename(f.p.modules.items[f.p.root].name);
+        const name = if (app.target.isWasm()) f.p.diags.print("{s}.wasm", .{base}) else base;
         if (app.emit_c) {
-            const out = app.out orelse f.p.diags.print("{s}.c", .{name});
-            const c = try app.cCode(f.p, f.s, .{});
+            const out = app.out orelse f.p.diags.print("{s}.c", .{base});
+            const c = try app.cCode(f.p, f.s, .{ .target = app.target });
             Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
             return;
         }
@@ -237,6 +395,17 @@ const App = struct {
             break :blk f.p.join(&.{ dir, name });
         } else name;
         Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{}) catch |e| app.cannotWrite(out, e);
+        if (app.target == .web) {
+            const stem = if (std.mem.endsWith(u8, out, ".wasm")) out[0 .. out.len - 5] else out;
+            const js_path = f.p.diags.print("{s}.js", .{stem});
+            const dts_path = f.p.diags.print("{s}.d.ts", .{stem});
+            var js: std.Io.Writer.Allocating = .init(app.a);
+            try web.writeJs(&js.writer, f.s, std.fs.path.basename(out));
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = js_path, .data = js.written() }) catch |e| app.cannotWrite(js_path, e);
+            var dts: std.Io.Writer.Allocating = .init(app.a);
+            try web.writeDts(&dts.writer, f.s);
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = dts_path, .data = dts.written() }) catch |e| app.cannotWrite(dts_path, e);
+        }
         std.debug.print("{s}\n", .{f.p.short(out)});
     }
 
@@ -247,12 +416,14 @@ const App = struct {
     }
 
     fn cmdRun(app: *App) !void {
+        if (app.target == .web) fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run", .{});
         const f = try app.front(false);
         if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
         app.exec(try app.compile(f.p, f.s, .{}));
     }
 
     fn cmdProfile(app: *App) !void {
+        if (app.target != .native) fatal("`squidc profile` works for native programs only", .{});
         app.release = true;
         const f = try app.front(false);
         if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
@@ -339,6 +510,7 @@ const App = struct {
     };
 
     fn cmdTest(app: *App) !void {
+        if (app.target == .web) fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly", .{});
         const f = try app.front(true);
         app.exec(try app.compile(f.p, f.s, .{ .tests = true, .filter = app.filter }));
     }
@@ -583,6 +755,13 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--folded")) app.folded = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--target")) {
+                const v = next.get(args, &i);
+                if (std.mem.eql(u8, v, "native")) app.target = .native //
+                else if (std.mem.eql(u8, v, "wasm")) app.target = .wasm //
+                else if (std.mem.eql(u8, v, "web")) app.target = .web //
+                else fatal("unknown target `{s}`; use native, wasm or web", .{v});
+            } //
             else if (std.mem.startsWith(u8, x, "-")) fatal("there is no option {s}; see `squidc help`", .{x}) //
             else app.paths.append(app.a, x) catch @panic("out of memory");
         }

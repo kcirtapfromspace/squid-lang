@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Squid Markdown in WebAssembly</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.25rem; font-weight: 600; margin: 0 0 1rem; }
+  .panes { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  textarea { width: 100%; min-height: 24rem; font: 14px/1.5 ui-monospace, monospace; padding: 0.75rem; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; }
+  #out { border: 1px solid #e0e0e0; border-radius: 4px; padding: 0.75rem 1rem; min-height: 24rem; }
+  #out pre { background: #f5f5f5; padding: 0.75rem; overflow-x: auto; border-radius: 4px; }
+  #out code { background: #f5f5f5; padding: 0.1em 0.3em; border-radius: 3px; }
+  #out pre code { background: none; padding: 0; }
+  .hint { color: #666; font-size: 0.9rem; margin-top: 0.75rem; }
+</style>
+</head>
+<body>
+<h1>Squid Markdown (WebAssembly)</h1>
+<div class="panes">
+  <textarea id="in"># Squid in the browser
+
+This page renders **Markdown** using `examples/markdown`, compiled with:
+
+```
+squidc build --target web -o app.wasm
+```
+
+- Headings, paragraphs, lists and code blocks
+- Inline `code`, **bold**, and [links](https://example.com)
+</textarea>
+  <div id="out">Loading WebAssembly…</div>
+</div>
+<p class="hint">Build with <code>squidc build --target web -o app.wasm</code> and serve this folder over HTTP.</p>
+<script type="module">
+  import load from "./app.js";
+  const input = document.getElementById("in");
+  const out = document.getElementById("out");
+  try {
+    const app = await load();
+    const update = () => { out.innerHTML = app.render(input.value); };
+    input.addEventListener("input", update);
+    update();
+  } catch (err) {
+    out.textContent = String(err);
+  }
+</script>
+</body>
+</html>
