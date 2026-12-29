@@ -1,0 +1,35 @@
+{
+  "name": "squid-language",
+  "displayName": "Squid",
+  "description": "Squid syntax highlighting and language support through squidc.",
+  "version": "1.0.0",
+  "publisher": "squid-lang",
+  "engines": { "vscode": "^1.82.0" },
+  "main": "./extension.js",
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [{
+      "id": "squid",
+      "aliases": ["Squid", "squid"],
+      "extensions": [".sq"],
+      "configuration": "./language-configuration.json"
+    }],
+    "grammars": [{
+      "language": "squid",
+      "scopeName": "source.squid",
+      "path": "./syntaxes/squid.tmLanguage.json"
+    }],
+    "configuration": {
+      "title": "Squid",
+      "properties": {
+        "squid.compilerPath": {
+          "type": "string",
+          "default": "squidc",
+          "scope": "machine",
+          "description": "Path to squidc. Reload the window after changing it."
+        }
+      }
+    }
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}

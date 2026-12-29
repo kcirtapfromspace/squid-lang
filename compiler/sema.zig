@@ -519,6 +519,7 @@ pub const Sema = struct {
             return .err;
         }
         const a = &s.adts.items[sym.adt];
+        s.use(.{ .span = owner.span, .def = s.symSpan(sym), .what = .{ .adt = sym.adt } });
         if (a.variant(nm.text) != null or a.field(nm.text) != null) s.diags.err("NAM_DUPLICATE", nm.span, "`{s}` already has a {s} called `{s}`", .{ owner.text, if (a.is_enum) "variant" else "field", nm.text });
         const slot = try a.methods.getOrPut(s.arena, nm.text);
         if (slot.found_existing) s.diags.err("NAM_DUPLICATE", nm.span, "`{s}` already has a method `{s}`", .{ owner.text, nm.text });
