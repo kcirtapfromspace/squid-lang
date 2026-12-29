@@ -12,16 +12,29 @@ tests, and answer the same bytes on 231 pages and 4 replays of recorded traffic 
 
 | | Squid | Blood |
 |---|---|---|
-| Building from nothing | 1.8 s | 9.6 s |
+| Building from nothing | 1.9 s | 9.6 s |
 | Binary | 0.4 MB | 7 MB |
 | Replaying recorded traffic | 0.03 s | 0.05 s |
-| Memory while serving | 17 MB | 17 MB |
-| Health page, requests a second, 16 connections | 156,000 | 200,000 |
-| List page, the same | 97,000 | 98,000 |
-| Page read from the database, the same | 38,700 | 53,800 |
-| Health page, one connection | 21,300 | 20,900 |
+| Memory while serving | 16 MB | 17 MB |
 
 Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.
+
+Requests a second, on a MacBook that also ran the clients (medians of five rounds in turns):
+
+| | Connections | Squid | Squid, SQLite from Homebrew | Blood |
+|---|---|---|---|---|
+| Health page | 1 | 70,000 | 70,000 | 36,000 |
+| | 16 | 245,000 | 246,000 | 208,000 |
+| | 64 | 214,000 | 215,000 | 223,000 |
+| List page | 1 | 32,000 | 32,000 | 24,000 |
+| | 16 | 119,000 | 119,000 | 99,000 |
+| | 64 | 121,000 | 122,000 | 109,000 |
+| Page read from the database | 1 | 28,000 | 31,000 | 21,000 |
+| | 16 | 53,000 | 62,000 | 55,000 |
+| | 64 | 53,000 | 62,000 | 58,000 |
+
+The SQLite that comes with macOS makes two system calls for each row that is looked up, which nothing turns
+off. A Mac that reads a lot can be given another one: `SQUID_CFLAGS="-I…/include -L…/lib"`.
 
 ## The same mistakes in both
 
@@ -42,17 +55,17 @@ Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.
 
 ## What Blood has and Squid does not
 
-- **Libraries.** About 90 packages by its makers. Squid has 24 modules and no packages: nothing for
-  PostgreSQL, Redis, WebSockets, HTTP/2 or QUIC, graphics or terminal interfaces.
-- **Targets.** Shared libraries, WebAssembly and, as an experiment, Windows. Squid makes executables for macOS and Linux.
+- **Libraries.** About 90 packages by its makers. Squid has 26 modules and no packages: nothing for
+  Redis, HTTP/2 or QUIC, graphics or terminal interfaces.
+- **Targets.** Shared libraries and, as an experiment, Windows. Squid makes executables for macOS and Linux,
+  and WebAssembly.
 - **Linear types**, for what must be closed exactly once. In Squid a handle closes when its last copy goes.
 - **Structured concurrency** with cancellation and a scheduler for tests. Squid has threads, locks,
   channels and events.
 - **Services with replaceable handlers**, to give a test a false clock or file system. In Squid you pass a
   function.
-- **Tools**: a profiler, a benchmark harness, an installer that manages versions.
-- **Speed at the top**: vector instructions, control over allocation, and more requests a second when many
-  connections wait for one lock.
+- **Tools**: a benchmark harness, an installer that manages versions.
+- **Speed at the top**: vector instructions and control over allocation.
 - **Users.**
 
 ## What Squid has and Blood does not

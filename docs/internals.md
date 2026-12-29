@@ -107,8 +107,9 @@ writes the addresses into a file that `profile.zig` reads afterwards, so a progr
 `Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: at most two threads spin for 40 µs, the others sleep, and
 once in a millisecond the one that has waited longest gets the lock. The server has one thread that accepts
 and gives each connection to a worker, which waits for all of its own with one kqueue or epoll. `http_plan`
-decides ten times a second how many workers have connections: all of them, unless there are more than ten
-thousand small requests a second. Then few busy threads do more than many that wake each other.
+decides how many workers have connections: all of them, unless there are more than ten thousand small
+requests a second. Then few busy threads often do more than many that wake each other, so it tries for 0.3 s
+what fewer do, or more, and keeps that if it is better. Each attempt that fails makes the next one rarer.
 A worker that has been in a handler for 20 ms loses its other connections to one that is free.
 
 `http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
@@ -136,9 +137,10 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `std.py` | the `test` blocks inside each module of the library: its proof and its examples |
 | `fuzz.py` | random programs about reading and changing values, against a model |
 | `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
+| `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
-| `http_stress.py` | the server under load, with broken and slow clients |
+| `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
 | `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |
 | `postgres.py` | `std/postgres` against a real server that it starts, and against a false one that breaks off or falls silent; skipped without PostgreSQL |
