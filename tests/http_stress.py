@@ -351,6 +351,43 @@ def slow(tmp):
             reply(f, 200)
         assert time.monotonic() - start < 1
         reply(files[0], 200)
+    # Time limits hold while one thread is kept busy by hundreds of clients.
+    with server(1) as (_, port), contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(connect(port)) for _ in range(400)]
+        with connect(port) as late, late.makefile("rb") as f:
+            late.sendall(GET[:9])
+            start = time.monotonic()
+            for c in clients:
+                c.sendall(GET * 20)
+            while not select.select([late], [], [], 0)[0]:
+                for c in select.select(clients, [], [], 1)[0]:
+                    assert c.recv(65536)
+                    c.sendall(GET * 20)
+                assert time.monotonic() - start < 3
+            reply(f, 408)
+    # Downloads that go on while the server stops are finished, also when some threads have nothing left to do.
+    with server(2) as (p, port), contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(connect(port)) for _ in range(4)]
+        for c in clients:
+            c.sendall(GET.replace(b"/", b"/big", 1))
+        time.sleep(0.2)
+        p.terminate()
+
+        def download(c, wait):
+            size = 0
+            while piece := c.recv(65536):
+                size += len(piece)
+                time.sleep(wait)
+            return size
+
+        with concurrent.futures.ThreadPoolExecutor(4) as executor:
+            sizes = list(executor.map(download, clients, (0, 0.002, 0, 0.002)))
+        assert min(sizes) > 3000000, sizes
+    # The reply arrives whole although something of the client is left unread.
+    with server(1) as (_, port), connect(port) as c:
+        c.sendall(GET.replace(b"/", b"/big", 1)[:-2] + b"Connection: close\r\n\r\n" + b"x" * 100000)
+        time.sleep(0.1)
+        assert len(c.makefile("rb").read()) > 3000000
     # Without descriptors, new clients wait on Linux; a Mac turns them away.
     with server(4, lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (30, 30))) as (p, port):
         with contextlib.ExitStack() as stack:

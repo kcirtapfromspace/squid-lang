@@ -32,15 +32,17 @@ SERVER_SQ = """
 import "std/env"
 import "std/http"
 import "std/task"
+import "std/time"
 import "std/ws"
 
-fn main() !io !net !thread !proc !alloc -> Result(unit) {
+fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
     let ping_every = (env.get("WS_PING_EVERY") ?? "30.0").to_f64() ?? 30.0
     let ping_timeout = (env.get("WS_PING_TIMEOUT") ?? "30.0").to_f64() ?? 30.0
     let max_msg = (env.get("WS_MAX_MSG") ?? "1048576").to_i64() ?? 1048576
     let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 4 })?
     eprint(server.port())
     let ended = task.Mutex.new("")
+    let limits = ws.Accept { max_message: max_msg, ping_every, ping_timeout }
     server.run(|req| match req.segments() {
         ["http"] => http.text(200, "ok")
         ["stop"] => {
@@ -91,6 +93,56 @@ fn main() !io !net !thread !proc !alloc -> Result(unit) {
             .ok
         })
         ["ended"] => http.text(200, ended.get())
+        // The handler works longer than a client may be silent.
+        ["work"] => ws.accept_with(req, limits, |socket| {
+            while let .some(_) = socket.receive()? {
+                time.sleep(0.5)
+                socket.send("done")?
+            }
+            .ok
+        })
+        // It is done although the client still sends.
+        ["last"] => ws.accept_with(req, limits, |socket| {
+            let _ = socket.receive()?
+            time.sleep(0.1)
+            socket.send("x".repeat(200000) + "END")?
+            .ok
+        })
+        ["limit"] => ws.accept_with(req, limits, |socket| {
+            socket.set_timeout(0.5)?
+            let start = time.monotonic()
+            let r = socket.receive()
+            let took = time.monotonic() - start
+            ended.set("${r} ${took > 0.4 && took < 1.0}")
+            .ok
+        })
+        ["again"] => ws.accept_with(req, limits, |socket| {
+            ended.set("${socket.receive().is_err()} ${socket.receive()}")
+            .ok
+        })
+        ["closer"] => ws.accept_with(req, limits, |socket| {
+            socket.close(1000, "bye")?
+            ended.set("${socket.receive()}")
+            .ok
+        })
+        // One thread sends 30 MB while the other receives as much.
+        ["both"] => ws.accept_with(req, limits, |socket| {
+            let sender = task.spawn(|| {
+                for _ in 0..300 { if let .err(e) = socket.send("x".repeat(100000)) { return "${e}" } }
+                "sent"
+            })
+            let n = 0
+            while n < 30 && socket.receive()?.is_some() { n += 1 }
+            ended.set("${n} ${sender.join()}")
+            .ok
+        })
+        ["late"] => {
+            time.sleep(0.4)
+            ws.accept(req, |socket| {
+                let _ = socket.receive()?
+                .ok
+            })
+        }
         ["patient"] => ws.accept(req, |socket| {
             socket.set_timeout(0.1)?
             let waited = false
@@ -665,6 +717,120 @@ def test_stop_and_10s_cut(server_bin: str):
             assert 9.5 <= elapsed <= 12.5, f"expected ~10s drain cut, got {elapsed:.2f}s"
 
 
+def test_life_and_limits(server_bin: str):
+    mk = b"\x01\x02\x03\x04"
+
+    def ended(port: int) -> str:
+        # The handler may need a moment to say how it went.
+        for _ in range(100):
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as c:
+                c.sendall(b"GET /ended HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                text = c.makefile("rb").read().split(b"\r\n\r\n", 1)[1].decode()
+            if text:
+                return text
+            time.sleep(0.05)
+        raise AssertionError("the handler has not ended")
+
+    with run_server(server_bin, {"WS_PING_EVERY": "0.2", "WS_PING_TIMEOUT": "0.2"}) as (_, port):
+        # A client is alive when its messages wait for a handler that is busy,
+        s = ws_handshake(port, "/work")[0]
+        with s:
+            for _ in range(3):
+                s.sendall(build_frame(1, b"job", mask_key=mk))
+            done = 0
+            while done < 3:
+                _, _, op, _, _, payload = read_frame(s)
+                if op == 9:
+                    s.sendall(build_frame(10, payload, mask_key=mk))
+                done += op == 1
+        # and in the middle of a long message.
+        s = ws_handshake(port, "/echo")[0]
+        with s:
+            message = build_frame(2, b"x" * 50000, mask_key=mk)
+            for i in range(0, len(message), 5000):
+                s.sendall(message[i:i + 5000])
+                time.sleep(0.1)
+            while (frame := read_frame(s))[2] == 9:
+                pass
+            assert frame[2] == 2 and frame[5] == b"x" * 50000
+        # A client that never answers a Close does not keep the handler.
+        s = ws_handshake(port, "/closer")[0]
+        with s:
+            expect_close_code(s, 1000)
+            assert ended(port) == ".ok(.none)"
+
+    # The time of `receive` goes on while pings are answered.
+    with run_server(server_bin, {"WS_PING_EVERY": "0.1", "WS_PING_TIMEOUT": "3000000"}) as (_, port):
+        s = ws_handshake(port, "/limit")[0]
+        with s:
+            pings = 0
+            while (frame := read_frame(s))[2] == 9:
+                s.sendall(build_frame(10, frame[5], mask_key=mk))
+                pings += 1
+            assert pings >= 2 and "timed out" in ended(port) and ended(port).endswith(" true"), (pings, ended(port))
+
+    with run_server(server_bin) as (_, port):
+        # What follows a violation of the protocol is not read, whatever it looks like.
+        s = ws_handshake(port, "/again")[0]
+        with s:
+            s.sendall(b"\x81\x0a" + build_frame(1, b"evil", mask_key=mk))
+            expect_close_code(s, 1002)
+            s.shutdown(socket.SHUT_WR)
+            assert ended(port).startswith("true .err("), ended(port)
+        # The last message arrives, and the Close, although the client still sends.
+        s = ws_handshake(port, "/last")[0]
+        with s:
+            stop = threading.Event()
+
+            def chatter():
+                with contextlib.suppress(OSError):
+                    while not stop.wait(0.001):
+                        s.sendall(build_frame(1, b"more" * 100, mask_key=mk))
+
+            t = threading.Thread(target=chatter)
+            t.start()
+            try:
+                time.sleep(0.3)
+                assert read_frame(s)[5].endswith(b"END")
+                expect_close_code(s, 1000)
+            finally:
+                stop.set()
+                t.join()
+
+    # `receive` waits for nobody who sends. The client reads only when it has sent everything, a ping as well.
+    with run_server(server_bin, {"WS_PING_TIMEOUT": "3"}) as (_, port):
+        s = ws_handshake(port, "/both", timeout=10.0)[0]
+        with s:
+            for i in range(30):
+                if i == 5:
+                    s.sendall(build_frame(9, b"hi", mask_key=mk))
+                s.sendall(build_frame(2, b"x" * 900000, mask_key=mk))
+            texts = pongs = 0
+            while (frame := read_frame(s))[2] != 8:
+                texts += frame[2] == 1
+                pongs += frame[2] == 10 and frame[5] == b"hi"
+            assert (texts, pongs, ended(port)) == (300, 1, "30 sent"), (texts, pongs, ended(port))
+
+    # The largest limit there is. The sum of two lengths must not go beyond it.
+    with run_server(server_bin, {"WS_MAX_MSG": str(2**63 - 1)}) as (p, port):
+        s = ws_handshake(port, "/echo")[0]
+        with s:
+            s.sendall(build_frame(2, b"a", fin=False, mask_key=mk) + b"\x80\xff" + struct.pack("!Q", 2**63 - 1) + mk)
+            expect_close_code(s, 1009)
+            assert p.poll() is None
+
+    # An upgrade that is decided while the server stops is told so.
+    with run_server(server_bin) as (p, port):
+        threading.Timer(0.2, p.terminate).start()
+        s, status, _, _, rest = ws_handshake(port, "/late")
+        with s:
+            assert " 101 " in status
+            while len(rest) < 4:
+                rest += s.recv(4 - len(rest)) or b"end!"
+            assert rest == b"\x88\x02\x03\xe9", rest
+        assert p.wait(timeout=5) == 0
+
+
 def test_client_against_raw_python_server(client_bin: str, tmp: Path):
     # Generate self-signed cert for wss:// test
     cert = tmp / "cert.pem"
@@ -816,6 +982,33 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
     finally:
         close_srv()
 
+    # The time is for all of it, not for each piece.
+    def drip_handler(conn):
+        read_http_head(conn)
+        for b in b"HTTP/1.1 101 Switching Protocols\r\n" + b"X: y\r\n" * 20:
+            conn.sendall(bytes([b]))
+            time.sleep(0.05)
+
+    port, close_srv = start_raw_server(drip_handler)
+    try:
+        t0 = time.monotonic()
+        r = subprocess.run([client_bin, "connect_fail", f"ws://127.0.0.1:{port}/"],
+                           capture_output=True, text=True, check=True)
+        elapsed = time.monotonic() - t0
+        assert r.stdout.startswith("err:") and elapsed < 2.0, (r.stdout, elapsed)
+    finally:
+        close_srv()
+
+    # The path ends where the query begins.
+    for url, want in [("?topic=a/b", "/?topic=a/b"), ("", "/"), ("/a?b=/c", "/a?b=/c")]:
+        asked = []
+        port, close_srv = start_raw_server(lambda c: asked.append(read_http_head(c)[0].split(b" ")[1].decode()))
+        try:
+            subprocess.run([client_bin, "connect_fail", f"ws://127.0.0.1:{port}{url}"], capture_output=True, check=True)
+            assert asked == [want], (url, asked)
+        finally:
+            close_srv()
+
     # 4. Client receives frame pipelined right after 101 response (no lost bytes!)
     port, close_srv = start_raw_server(
         lambda c: do_server_handshake(c, pipelined_frame=build_frame(1, b"right-after-101"))
@@ -869,6 +1062,7 @@ def main():
             assert p.wait(timeout=5) == 0
 
         test_keepalive_ping(server_san)
+        test_life_and_limits(server_san)
         test_client_against_raw_python_server(client_san, tmp)
         test_1000_open_sockets(server_rel)
         test_stop_and_10s_cut(server_san)
