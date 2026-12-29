@@ -1,0 +1,38 @@
+{
+  "name": "Squid",
+  "scopeName": "source.squid",
+  "patterns": [
+    { "name": "comment.line.documentation.squid", "match": "///(?!/).*$" },
+    { "name": "comment.line.double-slash.squid", "match": "//.*$" },
+    { "name": "string.quoted.triple.squid", "begin": "\"\"\"", "end": "\"\"\"", "patterns": [{ "include": "#pieces" }] },
+    { "name": "string.quoted.double.squid", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#pieces" }] },
+    { "name": "keyword.control.squid", "match": "\\b(import|as|for|in|let|return|defer|if|else|match|while|break|continue|requires|ensures|test|from)\\b" },
+    { "name": "storage.modifier.squid", "match": "\\b(pub|extern|trusted|mut)\\b" },
+    { "name": "storage.type.squid", "match": "\\b(fn|struct|enum|trait|impl|const)\\b" },
+    { "name": "constant.language.squid", "match": "\\b(true|false)\\b" },
+    { "name": "storage.type.primitive.squid", "match": "\\b([iu](8|16|32|64)|f64|str|bool|unit|never|handle)\\b" },
+    { "name": "support.type.effect.squid", "match": "![a-z]+\\b" },
+    { "name": "constant.numeric.squid", "match": "\\b(0x[\\da-fA-F_]+|0b[01_]+|[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?)\\b" },
+    { "name": "entity.name.type.squid", "match": "\\b[A-Z]\\w*\\b" },
+    { "name": "entity.name.function.squid", "match": "\\b[a-z_]\\w*(?=\\s*[(<])" },
+    { "name": "keyword.operator.squid", "match": "[-+*/%=<>!&|^~?]+" }
+  ],
+  "repository": {
+    "pieces": {
+      "patterns": [
+        { "name": "constant.character.escape.squid", "match": "\\\\." },
+        {
+          "name": "meta.interpolation.squid",
+          "begin": "\\$\\{",
+          "end": "}",
+          "patterns": [{ "include": "#braces" }, { "include": "$self" }]
+        }
+      ]
+    },
+    "braces": {
+      "begin": "\\{",
+      "end": "}",
+      "patterns": [{ "include": "#braces" }, { "include": "$self" }]
+    }
+  }
+}

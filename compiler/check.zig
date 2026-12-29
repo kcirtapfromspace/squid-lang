@@ -652,7 +652,9 @@ const Ctx = struct {
                 if (v.enum_name) |n| if (!std.mem.eql(u8, n.text, d.name)) {
                     _ = c.fail("PAT_TYPE", n.span, "`{s}` cannot match {s}", .{ n.text, s.show(ty) });
                 };
+                if (v.enum_name) |n| s.use(.{ .span = n.span, .def = d.decl.name.span, .what = .{ .adt = a.id } });
                 const i = d.variant(v.name.text) orelse {
+                    s.use(.{ .span = v.name.span, .def = null, .what = .{ .adt = a.id } });
                     _ = c.fail("PAT_UNKNOWN_VARIANT", v.name.span, "{s} has no variant `{s}`{s}", .{ s.show(ty), v.name.text, c.variantList(d) });
                     for (v.args) |x| _ = c.pattern(x, .err, kind);
                     return out;
@@ -676,6 +678,7 @@ const Ctx = struct {
                     return out;
                 }
                 const d = s.adts.items[a.?.id];
+                s.use(.{ .span = v.name.span, .def = d.decl.name.span, .what = .{ .adt = a.?.id } });
                 var fields: std.ArrayList(tir.FieldPattern) = .empty;
                 for (v.fields) |x| {
                     const i = d.field(x.name.text) orelse {
@@ -683,6 +686,7 @@ const Ctx = struct {
                         _ = c.pattern(x.pattern, .err, kind);
                         continue;
                     };
+                    s.use(.{ .span = x.name.span, .def = d.fields[i].span, .what = .{ .value = .{ .name = x.name.text, .ty = d.fields[i].ty } } });
                     fields.append(s.arena, .{ .index = i, .pattern = c.pattern(x.pattern, s.types.subst(d.fields[i].ty, a.?.args), kind) }) catch @panic("out of memory");
                 }
                 if (!v.rest and v.fields.len < d.fields.len) _ = c.fail("PAT_FIELDS", p.span, "{d} fields are left out; name them or end with `..`", .{d.fields.len - v.fields.len});
@@ -895,12 +899,14 @@ const Ctx = struct {
         const s = c.s;
         if (obj.ty == .err) return c.bad(span);
         const a = s.adtOf(obj.ty) orelse {
+            s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (c.method(obj.ty, name.text) != null) return c.fail("TYP_METHOD_NOT_CALLED", name.span, "`{s}` is a method; call it: `.{s}()`", .{ name.text, name.text });
             return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} has no field `{s}`", .{ s.show(obj.ty), name.text });
         };
         const d = s.adts.items[a.id];
         if (s.isStd(c.module) and std.mem.eql(u8, name.text, "guarded") and std.mem.eql(u8, d.name, "Mutex")) return c.node(a.args[0], span, .{ .cell = obj });
         const i = d.field(name.text) orelse {
+            s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (d.methods.get(name.text) != null) return c.fail("TYP_METHOD_NOT_CALLED", name.span, "`{s}` is a method; call it: `.{s}()`", .{ name.text, name.text });
             if (a.id == s.option) return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} may be empty; look inside first: `if let .some(x) = ...`", .{s.show(obj.ty)});
             if (a.id == s.result) return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} may be an error; use `?` or `match` first", .{s.show(obj.ty)});
@@ -1527,6 +1533,7 @@ const Ctx = struct {
         const s = c.s;
         const d = s.adts.items[id];
         const i = d.variant(name.text) orelse {
+            s.use(.{ .span = name.span, .def = null, .what = .{ .adt = id } });
             if (args) |list_| for (list_) |a| {
                 _ = c.expr(a.expr, .hole);
             };
@@ -1699,6 +1706,7 @@ const Ctx = struct {
             return if (obj.ty == .never) obj else c.bad(span);
         }
         const m = c.method(obj.ty, name.text) orelse {
+            s.use(.{ .span = name.span, .def = null, .what = .{ .value = .{ .name = name.text, .ty = obj.ty } } });
             if (s.adtOf(obj.ty)) |a| if (s.adts.items[a.id].field(name.text) != null) return c.callValue(c.fieldOf(obj, name, name.span), args, span);
             for (args) |a| if (a.expr.kind != .lambda and a.expr.kind != .dot) {
                 _ = c.expr(a.expr, .hole);
