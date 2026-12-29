@@ -1,0 +1,1898 @@
+//! Checks bodies and turns them into the typed tree.
+const std = @import("std");
+const ast = @import("ast.zig");
+const types = @import("types.zig");
+const tir = @import("tir.zig");
+const sema = @import("sema.zig");
+const Type = types.Type;
+const Effects = types.Effects;
+const Span = ast.Span;
+const Sema = sema.Sema;
+const Node = tir.Node;
+
+pub fn all(s: *Sema) !void {
+    for (0..s.consts.items.len) |i| constant(s, @intCast(i), null);
+    // Generic code is checked by itself first, so that mistakes show even when nobody uses it.
+    const count = s.fns.items.len;
+    for (0..count) |i| {
+        const f = s.fns.items[i];
+        if (f.is_extern) continue;
+        if (f.type_params.len == 0) {
+            _ = s.inst(@intCast(i), &.{});
+        } else _ = function(s, @intCast(i), s.ownArgs(f.type_params), true);
+    }
+    for (0..s.adts.items.len) |i| defaults(s, @intCast(i));
+    for (0..s.tests.items.len) |i| {
+        const t = s.tests.items[i];
+        const ret = s.resultOf(.unit, s.error_);
+        var c: Ctx = .{ .s = s, .module = t.module, .ret = ret, .is_test = true };
+        const body = c.fnBody(t.decl.kind.test_.body, ret, true);
+        s.tests.items[i].body = c.finish(s.diags.print("test \"{s}\"", .{t.title}), &.{}, body);
+    }
+    if (s.main) |m| mainSignature(s, m);
+    var done: usize = 0;
+    while (done < s.insts.items.len) : (done += 1) {
+        const in = s.insts.items[done];
+        if (s.fns.items[in.fn_].is_extern) continue;
+        if (done > 20000) {
+            const f = s.fns.items[in.fn_];
+            s.diags.err("TYP_ENDLESS_GENERIC", f.decl.name.span, "`{s}` needs ever new versions of itself", .{f.full_name});
+            break;
+        }
+        ensure(s, @intCast(done));
+    }
+}
+
+/// Checks an instance unless that is done. The backend asks for some late, such as `show`.
+pub fn ensure(s: *Sema, id: u32) void {
+    const in = s.insts.items[id];
+    if (in.body != null or s.fns.items[in.fn_].is_extern) return;
+    const body = function(s, in.fn_, in.args, false);
+    s.insts.items[id].body = body;
+}
+
+fn mainSignature(s: *Sema, m: u32) void {
+    const f = s.fns.items[m];
+    const ok = f.ret == .unit or f.ret == .i64 or f.ret == .err or f.ret == .never or
+        (s.adtOf(f.ret) != null and s.adtOf(f.ret).?.id == s.result and (s.adtOf(f.ret).?.args[0] == .unit or s.adtOf(f.ret).?.args[0] == .i64) and s.satisfies(s.adtOf(f.ret).?.args[1], sema.bound_show));
+    if (f.params.len != 0 or f.type_params.len != 0 or !ok)
+        s.diags.err("TYP_MAIN", f.decl.name.span, "`main` takes nothing and returns nothing, `i64` (the exit code), or `Result(unit)`; arguments come from `env.args()`", .{});
+}
+
+fn constant(s: *Sema, id: u32, from: ?Span) void {
+    const k = s.consts.items[id];
+    if (k.state == .done) return;
+    if (k.state == .busy) {
+        s.diags.err("CST_CYCLE", from orelse k.decl.name.span, "the constant `{s}` depends on itself", .{k.name});
+        s.consts.items[id].ty = .err;
+        return;
+    }
+    s.consts.items[id].state = .busy;
+    const d = k.decl.kind.const_;
+    const want: Type = if (d.ty) |t| s.resolve(.{ .module = k.module }, t) else .hole;
+    if (d.ty != null) s.consts.items[id].ty = want;
+    var c: Ctx = .{ .s = s, .module = k.module, .ret = .hole, .is_const = true };
+    c.push();
+    const node = c.expect(d.value, want);
+    c.pop();
+    const bad = c.effects & ~types.effect("alloc").?;
+    if (bad != 0) s.diags.err("CST_EFFECT", c.effectSpan(bad), "a constant cannot use {s}: {s} does", .{ s.showEffects(bad), c.effectWhy(bad) });
+    s.consts.items[id].ty = if (want != .hole and want != .err) want else node.ty;
+    s.consts.items[id].body = c.finish(k.name, &.{}, node);
+    s.consts.items[id].state = .done;
+}
+
+fn defaults(s: *Sema, id: u32) void {
+    const a = s.adts.items[id];
+    const args = s.ownArgs(a.type_params);
+    for (a.fields) |f| if (f.default) |e| {
+        var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
+        c.push();
+        _ = c.expect(e, f.ty);
+        const bad = c.effects & ~types.effect("alloc").?;
+        if (bad != 0) s.diags.err("CST_EFFECT", c.effectSpan(bad), "a default cannot use {s}: {s} does", .{ s.showEffects(bad), c.effectWhy(bad) });
+    };
+}
+
+fn function(s: *Sema, id: u32, args: []const Type, generic: bool) ?*const tir.Body {
+    const info = s.fns.items[id];
+    const f = info.f;
+    const block = f.body orelse return null;
+    const ret = s.types.subst(info.ret, args);
+    var c: Ctx = .{ .s = s, .module = info.module, .ret = ret, .tparams = info.type_params, .targs = args, .generic = generic, .fn_id = id };
+    if (info.self_type != .hole) c.self_type = info.self_type else if (f.owner != null and info.params.len > 0 and info.has_self) c.self_type = s.types.subst(info.params[0].ty, args);
+    c.push();
+    const params = s.arena.alloc(u32, info.params.len) catch @panic("out of memory");
+    for (info.params, params) |p, *o| o.* = c.declare(p.name, s.types.subst(p.ty, args), if (p.is_mut) .param_mut else .param, p.span);
+
+    var requires: std.ArrayList(*const Node) = .empty;
+    var ensures: std.ArrayList(*const Node) = .empty;
+    var result_local: ?u32 = null;
+    for (f.contracts) |k| {
+        const before = c.effects;
+        c.push();
+        if (k.ensures and ret != .unit) {
+            if (result_local == null) result_local = c.newLocal("result", ret, .result, k.span);
+            c.scope().names.append(s.arena, .{ .name = "result", .local = result_local.? }) catch @panic("out of memory");
+        }
+        c.in_contract = true;
+        const e = c.expect(k.expr, .bool_);
+        c.in_contract = false;
+        c.pop();
+        if (c.effects != before) s.diags.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses {s}", .{s.showEffects(c.effects & ~before)});
+        c.effects = before;
+        (if (k.ensures) &ensures else &requires).append(s.arena, e) catch @panic("out of memory");
+    }
+    const body = c.fnBody(block, ret, false);
+    c.pop();
+    if (generic or info.type_params.len == 0) c.reportEffects(info);
+    const out = c.finish(info.full_name, params, body);
+    const b = s.arena.create(tir.Body) catch @panic("out of memory");
+    b.* = out.*;
+    b.requires = requires.items;
+    b.ensures = ensures.items;
+    b.result_local = result_local;
+    return b;
+}
+
+const NameEntry = struct { name: []const u8, local: u32 };
+const Scope = struct { names: std.ArrayList(NameEntry) = .empty };
+
+const Loop = struct { has_break: bool = false };
+
+const EffectSite = struct { span: Span, why: []const u8 };
+
+const Ctx = struct {
+    s: *Sema,
+    module: u32,
+    ret: Type,
+    tparams: []const sema.TypeParam = &.{},
+    targs: []const Type = &.{},
+    self_type: Type = .hole,
+    generic: bool = false,
+    fn_id: ?u32 = null,
+    is_test: bool = false,
+    is_const: bool = false,
+    in_contract: bool = false,
+    in_defer: bool = false,
+    parent: ?*Ctx = null,
+    is_lambda: bool = false,
+    locals: std.ArrayList(tir.Local) = .empty,
+    scopes: std.ArrayList(Scope) = .empty,
+    loops: std.ArrayList(Loop) = .empty,
+    captures: std.ArrayList(tir.Capture) = .empty,
+    effects: Effects = 0,
+    sites: [16]EffectSite = undefined,
+
+    // ---- plumbing
+
+    fn node(c: *Ctx, ty: Type, span: Span, kind: Node.Kind) *const Node {
+        const n = c.s.arena.create(Node) catch @panic("out of memory");
+        n.* = .{ .ty = ty, .span = span, .kind = kind };
+        return n;
+    }
+
+    /// Checking a generic function for one use: `T` may turn out to be `unit`, which is no mistake.
+    fn isInstance(c: *const Ctx) bool {
+        return c.targs.len > 0 and !c.generic;
+    }
+
+    fn bad(c: *Ctx, span: Span) *const Node {
+        return c.node(.err, span, .bad);
+    }
+
+    fn fail(c: *Ctx, code: []const u8, span: Span, comptime fmt: []const u8, args: anytype) *const Node {
+        c.s.diags.err(code, span, fmt, args);
+        return c.bad(span);
+    }
+
+    fn list(c: *Ctx, comptime T: type, n: usize) []T {
+        return c.s.arena.alloc(T, n) catch @panic("out of memory");
+    }
+
+    fn scope(c: *Ctx) *Scope {
+        return &c.scopes.items[c.scopes.items.len - 1];
+    }
+
+    fn push(c: *Ctx) void {
+        c.scopes.append(c.s.arena, .{}) catch @panic("out of memory");
+    }
+
+    fn pop(c: *Ctx) void {
+        const sc = c.scopes.pop().?;
+        for (sc.names.items) |e| {
+            const l = c.locals.items[e.local];
+            if (l.used or l.kind == .param or l.kind == .param_mut or l.kind == .result or e.name[0] == '_') continue;
+            c.s.diags.add(.{
+                .severity = .@"error",
+                .code = "TYP_UNUSED_BINDING",
+                .span = l.span,
+                .message = c.s.diags.print("`{s}` is never read", .{e.name}),
+                .fix = .{ .span = .{ .file = l.span.file, .start = l.span.start, .end = l.span.start }, .text = "_" },
+            });
+        }
+    }
+
+    fn newLocal(c: *Ctx, name: []const u8, ty: Type, kind: tir.LocalKind, span: Span) u32 {
+        const id: u32 = @intCast(c.locals.items.len);
+        c.locals.append(c.s.arena, .{ .name = name, .ty = ty, .kind = kind, .span = span }) catch @panic("out of memory");
+        c.s.use(.{ .span = span, .def = span, .what = .{ .value = .{ .name = name, .ty = ty } } });
+        return id;
+    }
+
+    fn declare(c: *Ctx, name: []const u8, ty: Type, kind: tir.LocalKind, span: Span) u32 {
+        const id = c.newLocal(name, ty, kind, span);
+        if (std.mem.eql(u8, name, "_")) return id;
+        for (c.scope().names.items) |e| if (std.mem.eql(u8, e.name, name)) {
+            c.s.diags.add(.{ .severity = .@"error", .code = "TYP_SHADOWED_BINDING", .span = span, .message = c.s.diags.print("`{s}` already exists in this block; assign to it with `{s} = ...`, or pick another name", .{ name, name }), .notes = c.s.notes(&.{.{ .span = c.locals.items[e.local].span, .text = "it is declared here" }}) });
+            break;
+        };
+        c.scope().names.append(c.s.arena, .{ .name = name, .local = id }) catch @panic("out of memory");
+        return id;
+    }
+
+    /// A variable of this function, or of one around it, which is then captured by value.
+    fn lookup(c: *Ctx, name: []const u8) ?u32 {
+        var i = c.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const names = c.scopes.items[i].names.items;
+            var j = names.len;
+            while (j > 0) {
+                j -= 1;
+                if (std.mem.eql(u8, names[j].name, name)) return names[j].local;
+            }
+        }
+        const p = c.parent orelse return null;
+        const outer = p.lookup(name) orelse return null;
+        for (c.captures.items) |k| if (k.outer == outer) return k.inner;
+        p.locals.items[outer].used = true;
+        const l = p.locals.items[outer];
+        const inner: u32 = @intCast(c.locals.items.len);
+        c.locals.append(c.s.arena, .{ .name = l.name, .ty = l.ty, .kind = .captured, .span = l.span, .used = true }) catch @panic("out of memory");
+        c.captures.append(c.s.arena, .{ .outer = outer, .inner = inner }) catch @panic("out of memory");
+        return inner;
+    }
+
+    fn hasLocal(c: *Ctx, name: []const u8) bool {
+        for (c.scopes.items) |sc| for (sc.names.items) |e| if (std.mem.eql(u8, e.name, name)) return true;
+        return if (c.parent) |p| p.hasLocal(name) else false;
+    }
+
+    fn finish(c: *Ctx, name: []const u8, params: []const u32, body: *const Node) *const tir.Body {
+        const b = c.s.arena.create(tir.Body) catch @panic("out of memory");
+        b.* = .{ .name = name, .locals = c.locals.items, .params = params, .captures = c.captures.items, .ret = c.ret, .body = body };
+        return b;
+    }
+
+    fn resolve(c: *Ctx, t: *const ast.TypeExpr) Type {
+        return c.s.resolve(.{ .module = c.module, .params = c.tparams, .args = c.targs, .self_type = c.self_type }, t);
+    }
+
+    // ---- effects
+
+    fn addEffects(c: *Ctx, e: Effects, span: Span, why: []const u8) void {
+        const new = e & ~c.effects;
+        if (new == 0) return;
+        for (0..16) |i| if (new & (@as(Effects, 1) << @intCast(i)) != 0) {
+            c.sites[i] = .{ .span = span, .why = why };
+        };
+        c.effects |= new;
+    }
+
+    fn alloc(c: *Ctx, span: Span, why: []const u8) void {
+        c.addEffects(types.effect("alloc").?, span, why);
+    }
+
+    fn effectSpan(c: *Ctx, e: Effects) Span {
+        return c.sites[@ctz(e)].span;
+    }
+
+    fn effectWhy(c: *Ctx, e: Effects) []const u8 {
+        return c.sites[@ctz(e)].why;
+    }
+
+    fn reportEffects(c: *Ctx, info: sema.Fn) void {
+        const used = c.effects & ~types.any_effect;
+        const absent = used & ~info.effects;
+        const nm = info.decl.name;
+        if (absent != 0 and !info.f.trusted) {
+            var notes: std.ArrayList(@import("diag.zig").Note) = .empty;
+            for (0..types.effect_names.len) |i| if (absent & (@as(Effects, 1) << @intCast(i)) != 0) {
+                notes.append(c.s.arena, .{ .span = c.sites[i].span, .text = c.s.diags.print("`!{s}` comes from {s}", .{ types.effect_names[i], c.sites[i].why }) }) catch @panic("out of memory");
+            };
+            const at: Span = .{ .file = nm.span.file, .start = info.f.effects_end, .end = info.f.effects_end };
+            c.s.diags.add(.{
+                .severity = .@"error",
+                .code = "EFF_MISSING",
+                .span = nm.span,
+                .message = c.s.diags.print("`{s}` uses {s} but its signature does not say so", .{ info.full_name, c.s.showEffects(absent) }),
+                .notes = notes.items,
+                .fix = .{ .span = at, .text = c.s.diags.print(" {s}", .{c.s.showEffects(absent)}) },
+            });
+        }
+        const idle = info.effects & ~used;
+        // A trait's method may promise more than one type needs.
+        if (idle != 0 and !info.f.trusted and info.self_type == .hole and c.s.diags.errors == 0) for (info.f.effects) |e| {
+            const bit = types.effect(e.text) orelse continue;
+            if (bit & idle != 0) c.s.diags.add(.{ .severity = .warning, .code = "EFF_UNUSED", .span = e.span, .message = c.s.diags.print("`{s}` never uses `!{s}`", .{ info.full_name, e.text }), .fix = .{ .span = .{ .file = e.span.file, .start = e.span.start - 1, .end = e.span.end }, .text = "" } });
+        };
+    }
+
+    // ---- fitting types together
+
+    fn assignable(c: *Ctx, from: Type, to: Type) bool {
+        if (from == to or from == .err or to == .err or from == .never or to == .hole) return true;
+        const t = &c.s.types;
+        if (t.mentions(from, .err) or t.mentions(to, .err)) return true;
+        const a = t.kind(from);
+        const b = t.kind(to);
+        if (a == .fn_ and b == .fn_) {
+            if (a.fn_.params.len != b.fn_.params.len) return false;
+            for (a.fn_.params, b.fn_.params) |p, q| if (p.is_mut != q.is_mut or !(p.ty == q.ty or q.ty == .hole)) return false;
+            if (a.fn_.effects & ~b.fn_.effects != 0 and b.fn_.effects & types.any_effect == 0) return false;
+            return a.fn_.ret == b.fn_.ret or b.fn_.ret == .hole or a.fn_.ret == .never;
+        }
+        if (t.mentions(to, .hole)) {
+            // Only the known parts can disagree.
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                .vec => c.assignable(a.vec, b.vec),
+                .map => c.assignable(a.map.key, b.map.key) and c.assignable(a.map.value, b.map.value),
+                .adt => blk: {
+                    if (a.adt.id != b.adt.id) break :blk false;
+                    for (a.adt.args, b.adt.args) |x, y| if (!c.assignable(x, y)) break :blk false;
+                    break :blk true;
+                },
+                else => false,
+            };
+        }
+        return false;
+    }
+
+    fn mismatch(c: *Ctx, n: *const Node, want: Type) *const Node {
+        const s = c.s;
+        const got = n.ty;
+        var hint: []const u8 = "";
+        if (want == .unit) {
+            if (s.adtOf(got)) |a| if (a.id == s.result) return c.fail("TYP_UNUSED_RESULT", n.span, "this can fail and nothing looks at the error; use `?`, `match`, or `let _ = ...` to ignore it", .{});
+            return c.fail("TYP_UNUSED_VALUE", n.span, "this value ({s}) is not used; write `let _ = ...` to drop it", .{s.show(got)});
+        }
+        if (s.adtOf(got)) |a| {
+            if (a.id == s.result and c.assignable(a.args[0], want)) hint = "; `?` passes the error on, `??` gives a default";
+            if (a.id == s.option and c.assignable(a.args[0], want)) hint = "; `??` gives a default, `if let .some(x) = ...` looks inside";
+        }
+        if (s.adtOf(want)) |a| {
+            if (a.id == s.option and c.assignable(got, a.args[0])) hint = "; wrap it: `.some(...)`";
+            if (a.id == s.result and c.assignable(got, a.args[0])) hint = "; wrap it: `.ok(...)`";
+        }
+        if (got.isNumber() and want.isNumber()) hint = s.diags.print("; convert it with `.to_{s}()`", .{@tagName(want)});
+        if (want == .str and got != .unit and hint.len == 0) hint = "; put it in a string: `\"${...}\"`";
+        if (got == .unit and hint.len == 0) hint = "; it has no value";
+        const a = s.types.kind(got);
+        const b = s.types.kind(want);
+        if (a == .fn_ and b == .fn_ and a.fn_.effects & ~b.fn_.effects != 0) hint = s.diags.print("; the function uses {s}, which this place does not allow", .{s.showEffects(a.fn_.effects & ~b.fn_.effects)});
+        return c.fail("TYP_MISMATCH", n.span, "expected {s}, found {s}{s}", .{ s.show(want), s.show(got), hint });
+    }
+
+    fn fit(c: *Ctx, n: *const Node, want: Type) *const Node {
+        if (want == .hole or c.assignable(n.ty, want)) return n;
+        return c.mismatch(n, want);
+    }
+
+    fn expect(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
+        return c.fit(c.expr(e, want), want);
+    }
+
+    /// A part of something bigger, which has to be there: not a `return` or `panic`.
+    fn part(c: *Ctx, n: *const Node) *const Node {
+        if (n.ty != .never) return n;
+        return c.fail("FLW_NEVER_HERE", n.span, "this never gives a value, so what is around it would not run; make it a statement of its own", .{});
+    }
+
+    /// The type of a value that must be known by now.
+    fn settled(c: *Ctx, n: *const Node) *const Node {
+        if (!c.s.types.mentions(n.ty, .hole)) return n;
+        return c.fail("TYP_CANNOT_INFER", n.span, "the type is not clear here ({s}); say it: `let x: T = ...`", .{c.s.show(n.ty)});
+    }
+
+    // ---- blocks and statements
+
+    fn fnBody(c: *Ctx, b: *const ast.Block, ret: Type, is_test: bool) *const Node {
+        if (is_test) {
+            const n = c.block(b, .unit);
+            return n;
+        }
+        return c.block(b, ret);
+    }
+
+    fn block(c: *Ctx, b: *const ast.Block, want: Type) *const Node {
+        c.push();
+        defer c.pop();
+        var stmts: std.ArrayList(tir.Stmt) = .empty;
+        var ends = false;
+        for (b.stmts) |*st| {
+            if (ends) {
+                c.s.diags.err("FLW_UNREACHABLE", st.span, "this is never reached", .{});
+                break;
+            }
+            ends = c.statement(st, &stmts);
+        }
+        if (b.value) |v| {
+            if (ends) {
+                c.s.diags.err("FLW_UNREACHABLE", v.span, "this is never reached", .{});
+                return c.node(.never, b.span, .{ .block = .{ .stmts = stmts.items, .value = null } });
+            }
+            const n = c.expect(v, want);
+            if (n.ty == .unit or n.ty == .never) {
+                stmts.append(c.s.arena, .{ .expr = n }) catch @panic("out of memory");
+                return c.node(n.ty, b.span, .{ .block = .{ .stmts = stmts.items, .value = null } });
+            }
+            return c.node(n.ty, b.span, .{ .block = .{ .stmts = stmts.items, .value = n } });
+        }
+        if (!ends and want != .unit and want != .hole and want != .err) {
+            const end: Span = .{ .file = b.span.file, .start = b.span.end - 1, .end = b.span.end };
+            c.s.diags.err("TYP_NO_VALUE", end, "this block ends without a value; expected {s}", .{c.s.show(want)});
+            return c.bad(b.span);
+        }
+        return c.node(if (ends) .never else .unit, b.span, .{ .block = .{ .stmts = stmts.items, .value = null } });
+    }
+
+    /// Returns whether control never gets past it.
+    fn statement(c: *Ctx, st: *const ast.Stmt, out: *std.ArrayList(tir.Stmt)) bool {
+        const s = c.s;
+        switch (st.kind) {
+            .let_ => |l| {
+                const want: Type = if (l.ty) |t| c.resolve(t) else .hole;
+                const value = c.settled(c.expect(l.value, want));
+                const ty = if (want != .hole) want else value.ty;
+                if (l.pattern.kind == .bind) {
+                    if (l.else_) |e| s.diags.err("PAT_ALWAYS_MATCHES", e.span, "a plain name always matches, so `else` never runs", .{});
+                    if (ty == .unit and !c.isInstance()) s.diags.err("TYP_UNIT_BINDING", l.value.span, "there is no value here to give a name to", .{});
+                    const id = c.declare(l.pattern.kind.bind, ty, .let_, l.pattern.span);
+                    out.append(s.arena, .{ .let_ = .{ .local = id, .value = value } }) catch @panic("out of memory");
+                    return value.ty == .never;
+                }
+                if (l.pattern.kind == .wildcard) {
+                    const id = c.newLocal("_", ty, .let_, l.pattern.span);
+                    out.append(s.arena, .{ .let_ = .{ .local = id, .value = value } }) catch @panic("out of memory");
+                    return value.ty == .never;
+                }
+                var else_: ?*const Node = null;
+                if (l.else_) |e| {
+                    const n = c.block(e, .hole);
+                    if (n.ty != .never and n.ty != .err) s.diags.err("FLW_ELSE_FALLS_THROUGH", e.span, "this `else` must leave: `return`, `break`, `continue` or `panic`", .{});
+                    else_ = n;
+                }
+                const pat = c.pattern(l.pattern, ty, .let_);
+                if (l.else_ == null) c.exhaustive(ty, &.{pat}, l.pattern.span, "add `else { ... }`");
+                out.append(s.arena, .{ .let_pattern = .{ .pattern = pat, .value = value, .else_ = else_ } }) catch @panic("out of memory");
+                return value.ty == .never;
+            },
+            .assign => |a| {
+                // `map[key] = value` inserts.
+                if (a.op == null and a.target.kind == .index) {
+                    const quiet = c.placeType(a.target.kind.index.obj);
+                    if (quiet != null and s.types.kind(quiet.?) == .map) {
+                        const m = s.types.kind(quiet.?).map;
+                        const obj = c.place(a.target.kind.index.obj);
+                        const key = c.expect(a.target.kind.index.index, m.key);
+                        const value = c.expect(a.value, m.value);
+                        c.alloc(st.span, "inserting into a `HashMap`");
+                        const args = c.list(tir.Arg, 3);
+                        args[0] = .{ .node = obj, .is_mut = true };
+                        args[1] = .{ .node = key, .is_mut = false };
+                        args[2] = .{ .node = value, .is_mut = false };
+                        const inst = c.instance(s.core_methods.get("HashMap.insert").?, &.{ m.key, m.value });
+                        out.append(s.arena, .{ .expr = c.node(.unit, st.span, .{ .call = .{ .inst = inst, .args = args } }) }) catch @panic("out of memory");
+                        return false;
+                    }
+                }
+                const target = c.place(a.target);
+                const want = target.ty;
+                var op: ?tir.BinOp = null;
+                if (a.op) |o| {
+                    op = std.meta.stringToEnum(tir.BinOp, @tagName(o)).?;
+                    if (want != .err and !want.isNumber() and !(want == .str and o == .add)) s.diags.err("TYP_OPERATOR", st.span, "`{s}=` works on numbers{s}, not on {s}", .{ o.text(), if (o == .add) " and `str`" else "", s.show(want) });
+                    if (want == .f64 and o == .rem) s.diags.err("TYP_OPERATOR", st.span, "`%` works on integers", .{});
+                    if (want == .str) c.alloc(st.span, "adding to a `str`");
+                }
+                const value = c.expect(a.value, want);
+                if (value.ty == .unit and !c.isInstance()) s.diags.err("TYP_NO_VALUE", a.value.span, "there is no value here to assign", .{});
+                out.append(s.arena, .{ .assign = .{ .target = target, .op = op, .value = value, .span = st.span } }) catch @panic("out of memory");
+                return value.ty == .never;
+            },
+            .expr => |e| {
+                const n = c.expect(e, .unit);
+                out.append(s.arena, .{ .expr = n }) catch @panic("out of memory");
+                return n.ty == .never;
+            },
+            .while_ => |w| {
+                c.push();
+                defer c.pop();
+                const conds = c.conditions(w.conds);
+                c.loops.append(s.arena, .{}) catch @panic("out of memory");
+                const body = c.block(w.body, .unit);
+                const loop = c.loops.pop().?;
+                out.append(s.arena, .{ .while_ = .{ .conds = conds, .body = body } }) catch @panic("out of memory");
+                return w.conds.len == 1 and w.conds[0].pattern == null and w.conds[0].expr.kind == .bool_ and w.conds[0].expr.kind.bool_ and !loop.has_break;
+            },
+            .for_ => |f| {
+                c.push();
+                defer c.pop();
+                if (f.iter.kind == .range) {
+                    const r = f.iter.kind.range;
+                    var from: *const Node = undefined;
+                    var to: *const Node = undefined;
+                    if (needsContext(r.from) and !needsContext(r.to)) {
+                        to = c.expr(r.to, .hole);
+                        from = c.expect(r.from, to.ty);
+                    } else {
+                        from = c.expr(r.from, .hole);
+                        to = c.expect(r.to, from.ty);
+                    }
+                    if (from.ty != .err and !from.ty.isInt()) s.diags.err("TYP_RANGE", f.iter.span, "a range counts integers, not {s}", .{s.show(from.ty)});
+                    if (f.second) |n| s.diags.err("TYP_FOR_NAMES", n.span, "a range gives one value", .{});
+                    const id = c.declare(f.first.text, from.ty, .bind, f.first.span);
+                    c.locals.items[id].used = true; // Counting without looking at the number is fine.
+                    c.loops.append(s.arena, .{}) catch @panic("out of memory");
+                    const body = c.block(f.body, .unit);
+                    _ = c.loops.pop();
+                    out.append(s.arena, .{ .for_range = .{ .local = id, .from = from, .to = to, .body = body } }) catch @panic("out of memory");
+                    return false;
+                }
+                const iter = c.settled(c.expr(f.iter, .hole));
+                var first: ?u32 = null;
+                var second: ?u32 = null;
+                switch (s.types.kind(iter.ty)) {
+                    .vec => |t| if (f.second) |n| {
+                        first = c.declare(f.first.text, .i64, .bind, f.first.span);
+                        second = c.declare(n.text, t, .bind, n.span);
+                    } else {
+                        second = c.declare(f.first.text, t, .bind, f.first.span);
+                    },
+                    .map => |m| if (f.second) |n| {
+                        first = c.declare(f.first.text, m.key, .bind, f.first.span);
+                        second = c.declare(n.text, m.value, .bind, n.span);
+                    } else {
+                        first = c.declare(f.first.text, m.key, .bind, f.first.span);
+                    },
+                    else => {
+                        if (iter.ty != .err) {
+                            const hint: []const u8 = if (iter.ty.isInt()) "; count with `0..n`" else if (iter.ty == .str) "; use `.chars()`, `.bytes()`, `.lines()` or `.split(...)`" else "";
+                            s.diags.err("TYP_NOT_ITERABLE", f.iter.span, "`for` goes over a range, a `Vec` or a `HashMap`, not {s}{s}", .{ s.show(iter.ty), hint });
+                        }
+                        first = c.declare(f.first.text, .err, .bind, f.first.span);
+                        if (f.second) |n| second = c.declare(n.text, .err, .bind, n.span);
+                        c.locals.items[first.?].used = true;
+                    },
+                }
+                c.loops.append(s.arena, .{}) catch @panic("out of memory");
+                const body = c.block(f.body, .unit);
+                _ = c.loops.pop();
+                out.append(s.arena, .{ .for_each = .{ .first = first, .second = second, .iter = iter, .body = body } }) catch @panic("out of memory");
+                return false;
+            },
+            .defer_ => |e| {
+                const saved = c.loops;
+                c.loops = .empty;
+                const was = c.in_defer;
+                c.in_defer = true;
+                const n = c.expect(e, .unit);
+                c.in_defer = was;
+                c.loops = saved;
+                out.append(s.arena, .{ .defer_ = n }) catch @panic("out of memory");
+                return false;
+            },
+        }
+    }
+
+    fn conditions(c: *Ctx, conds: []const ast.Cond) []const tir.Cond {
+        const out = c.list(tir.Cond, conds.len);
+        for (conds, out) |k, *o| {
+            if (k.pattern) |p| {
+                const n = c.settled(c.expr(k.expr, .hole));
+                o.* = .{ .pattern = c.pattern(p, n.ty, .bind), .node = n };
+            } else {
+                const n = c.expr(k.expr, .bool_);
+                if (n.ty != .bool_ and n.ty != .err and n.ty != .never) {
+                    const hint: []const u8 = if (c.s.adtOf(n.ty)) |a| (if (a.id == c.s.option) "; write `if let .some(x) = ...`" else if (a.id == c.s.result) "; write `if let .ok(x) = ...`" else "") else if (n.ty.isNumber()) "; compare it with something" else "";
+                    c.s.diags.err("TYP_CONDITION", k.expr.span, "a condition is a `bool`, not {s}{s}", .{ c.s.show(n.ty), hint });
+                }
+                o.* = .{ .pattern = null, .node = n };
+            }
+        }
+        return out;
+    }
+
+    // ---- patterns
+
+    fn pattern(c: *Ctx, p: *const ast.Pattern, ty: Type, kind: tir.LocalKind) *const tir.Pattern {
+        const s = c.s;
+        const out = s.arena.create(tir.Pattern) catch @panic("out of memory");
+        out.* = .{ .ty = ty, .kind = .wildcard };
+        switch (p.kind) {
+            .wildcard => {},
+            .bind => |name| out.kind = .{ .bind = c.declare(name, ty, kind, p.span) },
+            .int => |n| {
+                if (ty == .err) return out;
+                if (!ty.isInt()) {
+                    _ = c.fail("PAT_TYPE", p.span, "a number cannot match {s}", .{s.show(ty)});
+                    return out;
+                }
+                _ = c.intLiteral(n.value, n.negative, ty, p.span);
+                out.kind = .{ .int = if (n.negative) 0 -% n.value else n.value };
+            },
+            .bool_ => |b| {
+                if (ty != .bool_ and ty != .err) _ = c.fail("PAT_TYPE", p.span, "`true` and `false` cannot match {s}", .{s.show(ty)});
+                if (ty == .bool_) out.kind = .{ .bool_ = b };
+            },
+            .str => |t| {
+                if (ty != .str and ty != .err) _ = c.fail("PAT_TYPE", p.span, "a string cannot match {s}", .{s.show(ty)});
+                if (ty == .str) out.kind = .{ .str = t };
+            },
+            .or_ => |alts| {
+                const list_ = c.list(*const tir.Pattern, alts.len);
+                const before = c.scope().names.items.len;
+                for (alts, list_) |a, *o| o.* = c.pattern(a, ty, kind);
+                if (c.scope().names.items.len != before) _ = c.fail("PAT_OR_BINDS", p.span, "alternatives joined by `|` cannot name parts; use `_`, or separate arms", .{});
+                out.kind = .{ .or_ = list_ };
+            },
+            .variant => |v| {
+                if (ty == .err) {
+                    for (v.args) |a| _ = c.pattern(a, .err, kind);
+                    return out;
+                }
+                const a = s.adtOf(ty) orelse {
+                    _ = c.fail("PAT_TYPE", p.span, "`.{s}` cannot match {s}, which is not an enum", .{ v.name.text, s.show(ty) });
+                    for (v.args) |x| _ = c.pattern(x, .err, kind);
+                    return out;
+                };
+                const d = s.adts.items[a.id];
+                if (v.enum_name) |n| if (!std.mem.eql(u8, n.text, d.name)) {
+                    _ = c.fail("PAT_TYPE", n.span, "`{s}` cannot match {s}", .{ n.text, s.show(ty) });
+                };
+                const i = d.variant(v.name.text) orelse {
+                    _ = c.fail("PAT_UNKNOWN_VARIANT", v.name.span, "{s} has no variant `{s}`{s}", .{ s.show(ty), v.name.text, c.variantList(d) });
+                    for (v.args) |x| _ = c.pattern(x, .err, kind);
+                    return out;
+                };
+                s.use(.{ .span = v.name.span, .def = d.variants[i].span, .what = .{ .adt = a.id } });
+                const payload = d.variants[i].payload;
+                if (payload.len != v.args.len) {
+                    _ = c.fail("PAT_ARITY", p.span, "`.{s}` holds {d} value{s}, not {d}", .{ v.name.text, payload.len, if (payload.len == 1) "" else "s", v.args.len });
+                    for (v.args) |x| _ = c.pattern(x, .err, kind);
+                    return out;
+                }
+                const args = c.list(*const tir.Pattern, payload.len);
+                for (v.args, payload, args) |x, t, *o| o.* = c.pattern(x, s.types.subst(t, a.args), kind);
+                out.kind = .{ .variant = .{ .index = i, .args = args } };
+            },
+            .struct_ => |v| {
+                const a = s.adtOf(ty);
+                if (a == null or s.adts.items[a.?.id].is_enum or !std.mem.eql(u8, s.adts.items[a.?.id].name, v.name.text)) {
+                    if (ty != .err) _ = c.fail("PAT_TYPE", v.name.span, "`{s}` cannot match {s}", .{ v.name.text, s.show(ty) });
+                    for (v.fields) |x| _ = c.pattern(x.pattern, .err, kind);
+                    return out;
+                }
+                const d = s.adts.items[a.?.id];
+                var fields: std.ArrayList(tir.FieldPattern) = .empty;
+                for (v.fields) |x| {
+                    const i = d.field(x.name.text) orelse {
+                        _ = c.fail("NAM_UNKNOWN_FIELD", x.name.span, "{s} has no field `{s}`", .{ s.show(ty), x.name.text });
+                        _ = c.pattern(x.pattern, .err, kind);
+                        continue;
+                    };
+                    fields.append(s.arena, .{ .index = i, .pattern = c.pattern(x.pattern, s.types.subst(d.fields[i].ty, a.?.args), kind) }) catch @panic("out of memory");
+                }
+                if (!v.rest and v.fields.len < d.fields.len) _ = c.fail("PAT_FIELDS", p.span, "{d} fields are left out; name them or end with `..`", .{d.fields.len - v.fields.len});
+                out.kind = .{ .struct_ = fields.items };
+            },
+        }
+        return out;
+    }
+
+    fn variantList(c: *Ctx, d: sema.Adt) []const u8 {
+        if (!d.is_enum or d.variants.len == 0 or d.variants.len > 12) return "";
+        var out: std.ArrayList(u8) = .empty;
+        out.appendSlice(c.s.arena, "; it has ") catch @panic("out of memory");
+        for (d.variants, 0..) |v, i| {
+            if (i > 0) out.appendSlice(c.s.arena, ", ") catch @panic("out of memory");
+            out.appendSlice(c.s.arena, v.name) catch @panic("out of memory");
+        }
+        return out.items;
+    }
+
+    const any_pattern: tir.Pattern = .{ .ty = .hole, .kind = .wildcard };
+
+    fn exhaustive(c: *Ctx, ty: Type, rows: []const *const tir.Pattern, span: Span, hint: []const u8) void {
+        if (ty == .err) return;
+        const table = c.list([]const *const tir.Pattern, rows.len);
+        for (rows, table) |r, *o| o.* = c.s.arena.dupe(*const tir.Pattern, &.{r}) catch @panic("out of memory");
+        if (c.missing(&.{ty}, table)) |w| {
+            if (std.mem.eql(u8, w[0], "_")) c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "not every {s} is covered; {s}", .{ c.s.show(ty), hint }) else c.s.diags.err("PAT_NOT_EXHAUSTIVE", span, "`{s}` is not covered; {s}", .{ w[0], hint });
+        }
+    }
+
+    /// A combination of values that no row matches.
+    fn missing(c: *Ctx, tys: []const Type, rows: []const []const *const tir.Pattern) ?[]const []const u8 {
+        const s = c.s;
+        if (tys.len == 0) return if (rows.len == 0) &.{} else null;
+        // Alternatives become rows of their own.
+        var flat: std.ArrayList([]const *const tir.Pattern) = .empty;
+        for (rows) |r| c.flatten(r, &flat);
+        const Ctor = struct { name: []const u8, payload: []const Type };
+        var ctors: std.ArrayList(Ctor) = .empty;
+        const a = s.adtOf(tys[0]);
+        var any_ctor = false;
+        for (flat.items) |r| switch (r[0].kind) {
+            .wildcard, .bind => {},
+            else => any_ctor = true,
+        };
+        if (any_ctor) {
+            if (tys[0] == .bool_) {
+                ctors.append(s.arena, .{ .name = "false", .payload = &.{} }) catch @panic("out of memory");
+                ctors.append(s.arena, .{ .name = "true", .payload = &.{} }) catch @panic("out of memory");
+            } else if (a) |x| {
+                const d = s.adts.items[x.id];
+                if (d.is_enum) {
+                    for (d.variants) |v| {
+                        const payload = c.list(Type, v.payload.len);
+                        for (v.payload, payload) |p, *o| o.* = s.types.subst(p, x.args);
+                        ctors.append(s.arena, .{ .name = s.diags.print(".{s}", .{v.name}), .payload = payload }) catch @panic("out of memory");
+                    }
+                } else {
+                    const payload = c.list(Type, d.fields.len);
+                    for (d.fields, payload) |f, *o| o.* = s.types.subst(f.ty, x.args);
+                    ctors.append(s.arena, .{ .name = d.name, .payload = payload }) catch @panic("out of memory");
+                }
+            }
+        }
+        if (ctors.items.len == 0) {
+            var rest: std.ArrayList([]const *const tir.Pattern) = .empty;
+            for (flat.items) |r| switch (r[0].kind) {
+                .wildcard, .bind => rest.append(s.arena, r[1..]) catch @panic("out of memory"),
+                else => {},
+            };
+            const w = c.missing(tys[1..], rest.items) orelse return null;
+            const out = c.list([]const u8, tys.len);
+            out[0] = "_";
+            @memcpy(out[1..], w);
+            return out;
+        }
+        for (ctors.items, 0..) |k, i| {
+            const sub_types = c.list(Type, k.payload.len + tys.len - 1);
+            @memcpy(sub_types[0..k.payload.len], k.payload);
+            @memcpy(sub_types[k.payload.len..], tys[1..]);
+            var sub: std.ArrayList([]const *const tir.Pattern) = .empty;
+            for (flat.items) |r| {
+                const row = c.list(*const tir.Pattern, sub_types.len);
+                @memcpy(row[k.payload.len..], r[1..]);
+                for (row[0..k.payload.len]) |*o| o.* = &any_pattern;
+                switch (r[0].kind) {
+                    .wildcard, .bind => {},
+                    .bool_ => |b| if (b != (i == 1)) continue,
+                    .variant => |v| {
+                        if (v.index != i) continue;
+                        @memcpy(row[0..k.payload.len], v.args);
+                    },
+                    .struct_ => |fs| for (fs) |f| {
+                        row[f.index] = f.pattern;
+                    },
+                    else => continue,
+                }
+                sub.append(s.arena, row) catch @panic("out of memory");
+            }
+            if (c.missing(sub_types, sub.items)) |w| {
+                const out = c.list([]const u8, tys.len);
+                @memcpy(out[1..], w[k.payload.len..]);
+                var text: std.ArrayList(u8) = .empty;
+                text.appendSlice(s.arena, k.name) catch @panic("out of memory");
+                if (k.payload.len > 0) {
+                    text.append(s.arena, '(') catch @panic("out of memory");
+                    for (w[0..k.payload.len], 0..) |x, j| {
+                        if (j > 0) text.appendSlice(s.arena, ", ") catch @panic("out of memory");
+                        text.appendSlice(s.arena, x) catch @panic("out of memory");
+                    }
+                    text.append(s.arena, ')') catch @panic("out of memory");
+                }
+                out[0] = text.items;
+                return out;
+            }
+        }
+        return null;
+    }
+
+    fn flatten(c: *Ctx, row: []const *const tir.Pattern, out: *std.ArrayList([]const *const tir.Pattern)) void {
+        if (row[0].kind != .or_) return out.append(c.s.arena, row) catch @panic("out of memory");
+        for (row[0].kind.or_) |alt| {
+            const r = c.s.arena.dupe(*const tir.Pattern, row) catch @panic("out of memory");
+            r[0] = alt;
+            c.flatten(r, out);
+        }
+    }
+
+    // ---- places: what can be assigned to
+
+    /// The type of a place without reporting anything, or null.
+    fn placeType(c: *Ctx, e: *const ast.Expr) ?Type {
+        const s = c.s;
+        switch (e.kind) {
+            .ident => |name| {
+                const id = c.lookup(name) orelse return null;
+                return c.locals.items[id].ty;
+            },
+            .field => |f| {
+                const o = c.placeType(f.obj) orelse return null;
+                const a = s.adtOf(o) orelse return null;
+                const d = &s.adts.items[a.id];
+                const i = d.field(f.name.text) orelse return null;
+                return s.types.subst(d.fields[i].ty, a.args);
+            },
+            .index => |x| {
+                const o = c.placeType(x.obj) orelse return null;
+                return switch (s.types.kind(o)) {
+                    .vec => |t| t,
+                    .map => |m| m.value,
+                    else => null,
+                };
+            },
+            else => return null,
+        }
+    }
+
+    fn place(c: *Ctx, e: *const ast.Expr) *const Node {
+        const s = c.s;
+        switch (e.kind) {
+            .ident => |name| {
+                const id = c.lookup(name) orelse {
+                    if (s.modules[c.module].names.get(name)) |sym| if (sym == .const_) return c.fail("MUT_CONST", e.span, "`{s}` is a constant; copy it first: `let x = {s}`", .{ name, name });
+                    return c.expr(e, .hole);
+                };
+                const l = &c.locals.items[id];
+                s.use(.{ .span = e.span, .def = l.span, .what = .{ .value = .{ .name = name, .ty = l.ty } } });
+                if (l.kind != .let_ and l.kind != .param_mut) l.used = true; // One complaint is enough.
+                switch (l.kind) {
+                    .let_, .param_mut => {},
+                    .param => return c.failNote("MUT_PARAM", e.span, l.span, "it is declared here", "the parameter `{s}` is read-only; write `mut {s}: ...` in the signature to change the caller's value, or copy it with `let`", .{ name, name }),
+                    .bind => return c.fail("MUT_BINDING", e.span, "`{s}` is a read-only view of what was matched or looped over; copy it with `let`, or change it through its owner (`xs[i] = ...`)", .{name}),
+                    .captured => return c.fail("MUT_CAPTURED", e.span, "a closure holds a copy of `{s}`, so changing it here would be lost; return the new value, or share a `Mutex`", .{name}),
+                    .result => return c.fail("MUT_RESULT", e.span, "`result` is read-only", .{}),
+                }
+                return c.node(l.ty, e.span, .{ .local = id });
+            },
+            .field => |f| {
+                if (c.path(f.obj) != null) return c.fail("MUT_NOT_A_PLACE", e.span, "this cannot be changed", .{});
+                const obj = c.place(f.obj);
+                return c.fieldOf(obj, f.name, e.span);
+            },
+            .index => |x| {
+                const obj = c.place(x.obj);
+                if (obj.ty == .str) return c.fail("MUT_STR", e.span, "a `str` cannot be changed in place; build a new one", .{});
+                c.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared");
+                return c.indexOf(obj, x.index, e.span);
+            },
+            else => return c.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed", .{}),
+        }
+    }
+
+    fn failNote(c: *Ctx, code: []const u8, span: Span, note: Span, note_text: []const u8, comptime fmt: []const u8, args: anytype) *const Node {
+        c.s.diags.add(.{ .severity = .@"error", .code = code, .span = span, .message = c.s.diags.print(fmt, args), .notes = c.s.notes(&.{.{ .span = note, .text = note_text }}) });
+        return c.bad(span);
+    }
+
+    /// The variable a place belongs to.
+    fn root(n: *const Node) ?u32 {
+        return switch (n.kind) {
+            .local => |i| i,
+            .field => |f| root(f.obj),
+            .index => |x| root(x.obj),
+            else => null,
+        };
+    }
+
+    fn fieldOf(c: *Ctx, obj: *const Node, name: ast.Name, span: Span) *const Node {
+        const s = c.s;
+        if (obj.ty == .err) return c.bad(span);
+        const a = s.adtOf(obj.ty) orelse {
+            if (c.method(obj.ty, name.text) != null) return c.fail("TYP_METHOD_NOT_CALLED", name.span, "`{s}` is a method; call it: `.{s}()`", .{ name.text, name.text });
+            return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} has no field `{s}`", .{ s.show(obj.ty), name.text });
+        };
+        const d = s.adts.items[a.id];
+        if (s.isStd(c.module) and std.mem.eql(u8, name.text, "guarded") and std.mem.eql(u8, d.name, "Mutex")) return c.node(a.args[0], span, .{ .cell = obj });
+        const i = d.field(name.text) orelse {
+            if (d.methods.get(name.text) != null) return c.fail("TYP_METHOD_NOT_CALLED", name.span, "`{s}` is a method; call it: `.{s}()`", .{ name.text, name.text });
+            if (a.id == s.option) return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} may be empty; look inside first: `if let .some(x) = ...`", .{s.show(obj.ty)});
+            if (a.id == s.result) return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} may be an error; use `?` or `match` first", .{s.show(obj.ty)});
+            return c.fail("NAM_UNKNOWN_FIELD", name.span, "{s} has no field `{s}`{s}", .{ s.show(obj.ty), name.text, c.closest(d, name.text) });
+        };
+        if (name.text[0] == '_' and d.module != c.module) return c.fail("NAM_PRIVATE", name.span, "`{s}` is private: a name that starts with `_` stays in its file", .{name.text});
+        s.use(.{ .span = name.span, .def = d.fields[i].span, .what = .{ .value = .{ .name = d.fields[i].name, .ty = s.types.subst(d.fields[i].ty, a.args) } } });
+        return c.node(s.types.subst(d.fields[i].ty, a.args), span, .{ .field = .{ .obj = obj, .index = i } });
+    }
+
+    fn closest(c: *Ctx, d: sema.Adt, name: []const u8) []const u8 {
+        for (d.fields) |f| if (near(f.name, name)) return c.s.diags.print("; did you mean `{s}`?", .{f.name});
+        return "";
+    }
+
+    fn near(a: []const u8, b: []const u8) bool {
+        if (a.len > 64 or b.len > 64) return false;
+        var row: [65]usize = undefined;
+        for (0..b.len + 1) |j| row[j] = j;
+        for (a, 0..) |x, i| {
+            var diag_ = row[0];
+            row[0] = i + 1;
+            for (b, 0..) |y, j| {
+                const old = row[j + 1];
+                row[j + 1] = @min(@min(row[j], old) + 1, diag_ + @intFromBool(std.ascii.toLower(x) != std.ascii.toLower(y)));
+                diag_ = old;
+            }
+        }
+        return row[b.len] <= @max(1, @min(a.len, b.len) / 4);
+    }
+
+    fn indexOf(c: *Ctx, obj: *const Node, index: *const ast.Expr, span: Span) *const Node {
+        const s = c.s;
+        switch (s.types.kind(obj.ty)) {
+            .vec => |t| {
+                const i = c.expr(index, .i64);
+                if (i.ty != .i64 and i.ty != .err and i.ty != .never) _ = c.mismatch(i, .i64);
+                return c.node(t, span, .{ .index = .{ .obj = obj, .index = i } });
+            },
+            .map => |m| {
+                const k = c.expect(index, m.key);
+                return c.node(m.value, span, .{ .index = .{ .obj = obj, .index = k } });
+            },
+            else => {
+                if (obj.ty == .err) return c.bad(span);
+                if (obj.ty == .str) return c.fail("TYP_INDEX", span, "a `str` is not indexed by number; use `.byte(i)`, `s[a..b]` or `.chars()`", .{});
+                return c.fail("TYP_INDEX", span, "{s} cannot be indexed", .{s.show(obj.ty)});
+            },
+        }
+    }
+
+    // ---- names
+
+    const Path = union(enum) { module: u32, adt: u32, builtin: struct { name: []const u8, ty: Type } };
+
+    /// Whether the expression names a module or a type, not a value.
+    fn path(c: *Ctx, e: *const ast.Expr) ?Path {
+        const s = c.s;
+        switch (e.kind) {
+            .ident => |name| {
+                if (c.hasLocal(name)) return null;
+                if (s.modules[c.module].imports.getPtr(name)) |im| {
+                    im.used = true;
+                    s.use(.{ .span = e.span, .def = null, .what = .{ .module = im.module } });
+                    return .{ .module = im.module };
+                }
+                for (c.tparams, c.targs) |p, t| if (std.mem.eql(u8, p.name, name)) return .{ .builtin = .{ .name = name, .ty = t } };
+                if (std.mem.eql(u8, name, "Self") and c.self_type != .hole) return if (s.adtOf(c.self_type)) |a| .{ .adt = a.id } else .{ .builtin = .{ .name = name, .ty = c.self_type } };
+                if (types.primitives.get(name)) |t| return .{ .builtin = .{ .name = name, .ty = t } };
+                if (std.mem.eql(u8, name, "Vec") or std.mem.eql(u8, name, "HashMap")) return .{ .builtin = .{ .name = name, .ty = .hole } };
+                const sym = s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name) orelse return null;
+                if (sym != .adt) return null;
+                s.use(.{ .span = e.span, .def = s.symSpan(sym), .what = .{ .adt = sym.adt } });
+                return .{ .adt = sym.adt };
+            },
+            .field => |f| {
+                const p = c.path(f.obj) orelse return null;
+                if (p != .module) return null;
+                const sym = s.modules[p.module].names.get(f.name.text) orelse return null;
+                if (sym != .adt) return null;
+                if (!s.isPub(sym)) c.private(f.name, p.module);
+                s.use(.{ .span = f.name.span, .def = s.symSpan(sym), .what = .{ .adt = sym.adt } });
+                return .{ .adt = sym.adt };
+            },
+            else => return null,
+        }
+    }
+
+    fn private(c: *Ctx, name: ast.Name, module: u32) void {
+        c.s.diags.err("NAM_PRIVATE", name.span, "`{s}` is private to `{s}`; put `pub` before it there", .{ name.text, c.s.modules[module].name });
+    }
+
+    fn symbol(c: *Ctx, sym: sema.Sym, span: Span) *const Node {
+        const s = c.s;
+        s.use(.{ .span = span, .def = s.symSpan(sym), .what = Sema.asUse(sym) });
+        switch (sym) {
+            .const_ => |i| {
+                constant(s, i, span);
+                return c.node(s.consts.items[i].ty, span, .{ .const_ = i });
+            },
+            .fn_ => |i| {
+                const f = s.fns.items[i];
+                if (f.type_params.len > 0) return c.fail("TYP_GENERIC_VALUE", span, "`{s}` is generic, so it cannot be a value; wrap it in a closure", .{f.full_name});
+                if (f.takesAny(&s.types)) return c.fail("TYP_GENERIC_VALUE", span, "`{s}` takes a function with `!any` effects, so it cannot be a value; wrap it in a closure", .{f.full_name});
+                if (f.is_extern) return c.fail("TYP_GENERIC_VALUE", span, "`{s}` is C code, so it cannot be a value; wrap it in a closure", .{f.full_name});
+                const params = c.list(types.FnParam, f.params.len);
+                for (f.params, params) |p, *o| o.* = .{ .ty = p.ty, .is_mut = p.is_mut };
+                const ty = s.types.get(.{ .fn_ = .{ .params = params, .effects = f.effects, .ret = f.ret } });
+                return c.node(ty, span, .{ .fn_ref = c.instance(i, &.{}) });
+            },
+            .adt => |i| return c.fail("NAM_TYPE_AS_VALUE", span, "`{s}` is a type, not a value", .{s.adts.items[i].name}),
+            .trait_ => |i| return c.fail("NAM_TYPE_AS_VALUE", span, "`{s}` is a trait, not a value", .{s.traits.items[i].name}),
+        }
+    }
+
+    fn instance(c: *Ctx, fn_: u32, args: []const Type) u32 {
+        for (args) |a| if (c.s.types.mentions(a, .param) or c.s.types.mentions(a, .hole) or c.s.types.mentions(a, .err)) return 0;
+        return c.s.inst(fn_, args);
+    }
+
+    fn unknown(c: *Ctx, name: []const u8, span: Span) *const Node {
+        const s = c.s;
+        const hint: []const u8 = blk: {
+            inline for (.{
+                .{ "null", "; there is no null, use `Option` and `.none`" }, .{ "nil", "; there is no nil, use `Option` and `.none`" }, .{ "None", "; write `.none`" },
+                .{ "Some", "; write `.some(...)`" },                         .{ "Ok", "; write `.ok(...)`" },                         .{ "Err", "; write `.err(...)`" },
+                .{ "println", "; write `print(...)`, which ends the line" }, .{ "eprintln", "; write `eprint(...)`" },                 .{ "len", "; it is a method: `x.len()`" },
+                .{ "String", "; text is `str`" },                            .{ "this", "; the receiver is `self`" },
+            }) |h| if (std.mem.eql(u8, h[0], name)) break :blk h[1];
+            for (c.scopes.items) |sc| for (sc.names.items) |e| if (near(e.name, name)) break :blk s.diags.print("; did you mean `{s}`?", .{e.name});
+            var it = s.modules[c.module].names.keyIterator();
+            while (it.next()) |k| if (near(k.*, name)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*});
+            inline for (.{ "fs", "env", "io", "time", "proc", "math", "rand", "path", "json", "csv", "http", "net", "sqlite", "task", "bytes", "log" }) |m| if (std.mem.eql(u8, m, name)) {
+                break :blk "; add `import \"std/" ++ m ++ "\"`";
+            };
+            break :blk "";
+        };
+        return c.fail("NAM_UNKNOWN", span, "there is no `{s}` here{s}", .{ name, hint });
+    }
+
+    // ---- expressions
+
+    /// Whether the type of a literal like this comes from around it.
+    fn needsContext(e: *const ast.Expr) bool {
+        return switch (e.kind) {
+            .int, .float, .dot, .lambda => true,
+            .neg => |x| needsContext(x),
+            .vec_lit => |xs| xs.len == 0 or needsContext(xs[0]),
+            .binary => |b| switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => needsContext(b.lhs) and needsContext(b.rhs),
+                else => false,
+            },
+            .call => |k| k.callee.kind == .field and k.args.len == 0 and k.callee.kind.field.obj.kind == .ident and std.ascii.isUpper(k.callee.kind.field.obj.kind.ident[0]),
+            else => false,
+        };
+    }
+
+    fn intLiteral(c: *Ctx, value: u64, negative: bool, want: Type, span: Span) *const Node {
+        if (want == .f64) {
+            const v: f64 = @floatFromInt(value);
+            return c.node(.f64, span, .{ .float = if (negative) -v else v });
+        }
+        const ty: Type = if (want.isInt()) want else .i64;
+        const bits = ty.bits();
+        const max: u64 = if (ty.isSigned()) (@as(u64, 1) << @intCast(bits - 1)) - 1 + @intFromBool(negative) else if (negative) 0 else if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+        if (value > max) return c.fail("TYP_LITERAL_RANGE", span, "`{s}{d}` does not fit in {s}", .{ if (negative) "-" else "", value, c.s.show(ty) });
+        return c.node(ty, span, .{ .int = if (negative) 0 -% value else value });
+    }
+
+    pub fn expr(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
+        const s = c.s;
+        switch (e.kind) {
+            .int => |v| return c.intLiteral(v, false, want, e.span),
+            .float => |v| return c.node(.f64, e.span, .{ .float = v }),
+            .bool_ => |v| return c.node(.bool_, e.span, .{ .bool_ = v }),
+            .str => |v| return c.node(.str, e.span, .{ .str = v }),
+            .interp => |parts| {
+                const out = c.list(tir.Part, parts.len);
+                for (parts, out) |p, *o| switch (p) {
+                    .text => |t| o.* = .{ .text = t },
+                    .expr => |x| {
+                        const n = c.part(c.settled(c.expr(x, .hole)));
+                        if (n.ty == .unit and !c.isInstance()) _ = c.fail("TYP_NO_VALUE", x.span, "there is no value here to show", .{});
+                        c.need(n.ty, sema.bound_show, x.span, "be shown");
+                        o.* = .{ .node = n };
+                    },
+                };
+                c.alloc(e.span, "building a string");
+                return c.node(.str, e.span, .{ .interp = out });
+            },
+            .ident => |name| {
+                if (c.lookup(name)) |id| {
+                    const l = &c.locals.items[id];
+                    l.used = true;
+                    s.use(.{ .span = e.span, .def = l.span, .what = .{ .value = .{ .name = name, .ty = l.ty } } });
+                    return c.node(l.ty, e.span, .{ .local = id });
+                }
+                if (s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name)) |sym| return c.symbol(sym, e.span);
+                if (s.modules[c.module].imports.getPtr(name)) |im| {
+                    im.used = true;
+                    return c.fail("NAM_MODULE_AS_VALUE", e.span, "`{s}` is a module; use something in it: `{s}.name`", .{ name, name });
+                }
+                return c.unknown(name, e.span);
+            },
+            .field => |f| {
+                if (c.path(f.obj)) |p| return c.member(p, f.name, null, want, e.span);
+                return c.fieldOf(c.expr(f.obj, .hole), f.name, e.span);
+            },
+            .index => |x| {
+                const obj = c.expr(x.obj, .hole);
+                if (x.index.kind == .range) {
+                    const r = x.index.kind.range;
+                    const name: ast.Name = .{ .text = "slice", .span = x.index.span };
+                    if (obj.ty != .str and s.types.kind(obj.ty) != .vec and obj.ty != .err) return c.fail("TYP_INDEX", e.span, "{s} has no slices", .{s.show(obj.ty)});
+                    const args = c.list(ast.Arg, 2);
+                    args[0] = .{ .is_mut = false, .expr = r.from };
+                    args[1] = .{ .is_mut = false, .expr = r.to };
+                    return c.methodCall(obj, null, name, args, want, e.span);
+                }
+                return c.indexOf(obj, x.index, e.span);
+            },
+            .range => return c.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`", .{}),
+            .call => |k| return c.call(k.callee, k.args, want, e.span),
+            .dot => |d| {
+                if (want == .err) {
+                    if (d.args) |args| for (args) |a| {
+                        _ = c.expr(a.expr, .err);
+                    };
+                    return c.bad(e.span);
+                }
+                const a = s.adtOf(want) orelse {
+                    // `.some(x)` says enough by itself.
+                    if (want == .hole and d.args != null and std.mem.eql(u8, d.name.text, "some")) return c.variant(s.option, d.name, d.args, s.optionOf(.hole), e.span);
+                    if (want == .hole) return c.fail("TYP_CANNOT_INFER", e.span, "it is not clear which enum `.{s}` belongs to; write `SomeEnum.{s}`", .{ d.name.text, d.name.text });
+                    return c.fail("TYP_MISMATCH", e.span, "expected {s}, which has no variant `{s}`", .{ s.show(want), d.name.text });
+                };
+                return c.variant(a.id, d.name, d.args, want, e.span);
+            },
+            .struct_lit => |l| return c.structLit(l.path, l.fields, want, e.span),
+            .vec_lit => |xs| {
+                const want_elem: Type = if (s.types.kind(want) == .vec) s.types.kind(want).vec else .hole;
+                if (xs.len == 0) return c.node(s.types.get(.{ .vec = want_elem }), e.span, .{ .vec_new = &.{} });
+                const out = c.list(*const Node, xs.len);
+                var elem = want_elem;
+                for (xs, out) |x, *o| {
+                    o.* = c.part(c.expect(x, elem));
+                    if ((elem == .hole or s.types.mentions(elem, .hole)) and o.*.ty != .never) elem = o.*.ty;
+                    if (o.*.ty == .unit) _ = c.fail("TYP_NO_VALUE", x.span, "there is no value here", .{});
+                }
+                c.alloc(e.span, "making a `Vec`");
+                return c.node(s.types.get(.{ .vec = elem }), e.span, .{ .vec_new = out });
+            },
+            .lambda => |l| return c.lambda(l, want, e.span),
+            .neg => |x| {
+                if (x.kind == .int) return c.intLiteral(x.kind.int, true, want, e.span);
+                const n = c.expr(x, want);
+                if (n.ty == .err) return n;
+                if (!n.ty.isSigned() and n.ty != .f64) return c.fail("TYP_OPERATOR", e.span, "`-` works on signed numbers, not on {s}", .{s.show(n.ty)});
+                return c.node(n.ty, e.span, .{ .neg = n });
+            },
+            .not => |x| {
+                const n = c.expr(x, .bool_);
+                if (n.ty != .bool_ and n.ty != .err and n.ty != .never) return c.fail("TYP_OPERATOR", e.span, "`!` works on `bool`, not on {s}", .{s.show(n.ty)});
+                return c.node(.bool_, e.span, .{ .not = n });
+            },
+            .bit_not => |x| {
+                const n = c.expr(x, want);
+                if (n.ty == .err) return n;
+                if (!n.ty.isInt()) return c.fail("TYP_OPERATOR", e.span, "`~` works on integers, not on {s}", .{s.show(n.ty)});
+                return c.node(n.ty, e.span, .{ .bit_not = n });
+            },
+            .binary => |b| return c.binary(b.op, b.op_span, b.lhs, b.rhs, want, e.span),
+            .try_ => |x| return c.try_(x, want, e.span),
+            .block => |b| return c.block(b, want),
+            .if_ => |f| {
+                c.push();
+                const conds = c.conditions(f.conds);
+                if (f.else_ == null) {
+                    const then = c.block(f.then, .unit);
+                    c.pop();
+                    if (want != .unit and want != .hole and want != .err) return c.fail("TYP_NO_VALUE", e.span, "this `if` has no `else`, so it has no value; expected {s}", .{s.show(want)});
+                    return c.node(.unit, e.span, .{ .if_ = .{ .conds = conds, .then = then, .else_ = null } });
+                }
+                var then = c.block(f.then, want);
+                c.pop();
+                const partial = want == .hole or s.types.mentions(want, .hole);
+                const other = c.expect(f.else_.?, if (partial and then.ty != .never and then.ty != .err) then.ty else want);
+                var ty = if (then.ty == .never) other.ty else then.ty;
+                // The first branch may have been vague, such as `.none`.
+                if (partial and s.types.mentions(ty, .hole) and other.ty != .never) {
+                    ty = other.ty;
+                    then = c.retype(then, ty);
+                }
+                if (!partial and ty != .never and ty != .err) ty = want;
+                if (then.ty == .err or other.ty == .err) ty = .err;
+                return c.node(ty, e.span, .{ .if_ = .{ .conds = conds, .then = then, .else_ = other } });
+            },
+            .match_ => |m| return c.match(m.subject, m.arms, want, e.span),
+            .return_ => |v| {
+                if (c.in_defer) return c.fail("FLW_IN_DEFER", e.span, "`defer` cannot leave the function", .{});
+                if (c.is_const) return c.fail("FLW_NO_FUNCTION", e.span, "there is no function to return from", .{});
+                if (v) |x| {
+                    if (c.is_test) return c.fail("FLW_NO_FUNCTION", e.span, "a test returns nothing", .{});
+                    const n = c.expect(x, c.ret);
+                    if (c.ret == .hole) c.ret = n.ty;
+                    return c.node(.never, e.span, .{ .return_ = n });
+                }
+                if (c.is_test) return c.node(.never, e.span, .{ .return_ = null });
+                if (c.ret == .hole) c.ret = .unit;
+                if (c.ret != .unit and c.ret != .err) return c.fail("TYP_MISMATCH", e.span, "expected {s} after `return`", .{s.show(c.ret)});
+                return c.node(.never, e.span, .{ .return_ = null });
+            },
+            .break_, .continue_ => {
+                if (c.loops.items.len == 0) return c.fail("FLW_NO_LOOP", e.span, "there is no loop here{s}", .{if (c.in_defer) " that `defer` could leave" else ""});
+                if (e.kind == .break_) {
+                    c.loops.items[c.loops.items.len - 1].has_break = true;
+                    return c.node(.never, e.span, .break_);
+                }
+                return c.node(.never, e.span, .continue_);
+            },
+        }
+    }
+
+    /// The same node with a type that was filled in later.
+    fn retype(c: *Ctx, n: *const Node, ty: Type) *const Node {
+        if (n.ty == .never or n.ty == .err) return n;
+        var kind = n.kind;
+        switch (kind) {
+            .block => |*b| if (b.value) |v| {
+                b.value = c.retype(v, ty);
+            },
+            .if_ => |*f| {
+                f.then = c.retype(f.then, ty);
+                if (f.else_) |x| f.else_ = c.retype(x, ty);
+            },
+            .match_ => |*m| {
+                const arms = c.list(tir.Arm, m.arms.len);
+                for (m.arms, arms) |a, *o| o.* = .{ .pattern = a.pattern, .guard = a.guard, .body = c.retype(a.body, ty) };
+                m.arms = arms;
+            },
+            else => {},
+        }
+        return c.node(ty, n.span, kind);
+    }
+
+    fn need(c: *Ctx, ty: Type, bounds: u64, span: Span, what: []const u8) void {
+        if (ty == .err or c.s.satisfies(ty, bounds)) return;
+        if (c.s.types.kind(ty) == .param) {
+            const p = c.s.types.kind(ty).param;
+            const nm = if (bounds & sema.bound_ord != 0) "Ord" else if (bounds & sema.bound_hash != 0) "Hash" else if (bounds & sema.bound_eq != 0) "Eq" else "Show";
+            return c.s.diags.err("TYP_BOUND", span, "`{s}` can be anything, so it may not {s}; write `<{s}: {s}>`", .{ p.name, what, p.name, nm });
+        }
+        c.s.diags.err("TYP_BOUND", span, "{s} cannot {s}: {s}", .{ c.s.show(ty), what, c.s.whyNot(ty, bounds) });
+    }
+
+    fn binary(c: *Ctx, op: ast.BinOp, op_span: Span, l: *const ast.Expr, r: *const ast.Expr, want: Type, span: Span) *const Node {
+        const s = c.s;
+        switch (op) {
+            .and_, .or_ => {
+                const a = c.expr(l, .bool_);
+                const b = c.expr(r, .bool_);
+                for ([_]*const Node{ a, b }) |n| if (n.ty != .bool_ and n.ty != .err and n.ty != .never) {
+                    return c.fail("TYP_OPERATOR", n.span, "`{s}` joins `bool`s, not {s}", .{ op.text(), s.show(n.ty) });
+                };
+                return c.node(.bool_, span, if (op == .and_) .{ .and_ = .{ .lhs = a, .rhs = b } } else .{ .or_ = .{ .lhs = a, .rhs = b } });
+            },
+            .coalesce => {
+                const a = c.expr(l, .hole);
+                if (a.ty == .err) {
+                    _ = c.expr(r, want);
+                    return c.bad(span);
+                }
+                const x = s.adtOf(a.ty);
+                if (x == null or (x.?.id != s.option and x.?.id != s.result)) return c.fail("TYP_OPERATOR", op_span, "`??` gives a default for an `Option` or a `Result`, not for {s}", .{s.show(a.ty)});
+                const inner = x.?.args[0];
+                // `a ?? b` where b may be missing too.
+                const other = c.expr(r, inner);
+                if (other.ty == a.ty and other.ty != inner) return c.node(a.ty, span, .{ .coalesce = .{ .value = a, .other = other } });
+                return c.node(if (inner == .hole) other.ty else inner, span, .{ .coalesce = .{ .value = a, .other = c.fit(other, inner) } });
+            },
+            else => {},
+        }
+        const compares = switch (op) {
+            .eq, .ne, .lt, .le, .gt, .ge => true,
+            else => false,
+        };
+        const hint: Type = if (compares) .hole else want;
+        var a: *const Node = undefined;
+        var b: *const Node = undefined;
+        if (needsContext(l) and !needsContext(r)) {
+            b = c.expr(r, hint);
+            a = c.expr(l, b.ty);
+        } else {
+            a = c.expr(l, hint);
+            b = c.expr(r, a.ty);
+        }
+        if (a.ty == .err or b.ty == .err) return c.bad(span);
+        if (a.ty == .never) return c.part(a);
+        if (b.ty == .never) return c.part(b);
+        const out_op = std.meta.stringToEnum(tir.BinOp, @tagName(op)).?;
+        if (a.ty != b.ty and !(op == .shl or op == .shr)) {
+            const partial = s.types.mentions(a.ty, .hole) and c.assignable(b.ty, a.ty);
+            if (partial) a = c.retype(a, b.ty) else {
+                if (a.ty.isNumber() and b.ty.isNumber()) return c.fail("TYP_MIXED_NUMBERS", op_span, "`{s}` needs the same type on both sides: {s} and {s}; convert one with `.to_{s}()`", .{ op.text(), s.show(a.ty), s.show(b.ty), @tagName(a.ty) });
+                if (op == .add and (a.ty == .str or b.ty == .str)) return c.fail("TYP_OPERATOR", op_span, "`+` cannot join {s} and {s}; write `\"${{a}}${{b}}\"`", .{ s.show(a.ty), s.show(b.ty) });
+                return c.fail("TYP_OPERATOR", op_span, "`{s}` needs the same type on both sides, not {s} and {s}", .{ op.text(), s.show(a.ty), s.show(b.ty) });
+            }
+        }
+        const ty = a.ty;
+        switch (op) {
+            .eq, .ne => {
+                if (ty == .unit) return c.fail("TYP_NO_VALUE", span, "there is no value here to compare", .{});
+                c.need(ty, sema.bound_eq, op_span, "be compared");
+                return c.node(.bool_, span, .{ .binary = .{ .op = out_op, .lhs = a, .rhs = b } });
+            },
+            .lt, .le, .gt, .ge => {
+                c.need(ty, sema.bound_ord, op_span, "be ordered");
+                return c.node(.bool_, span, .{ .binary = .{ .op = out_op, .lhs = a, .rhs = b } });
+            },
+            .add => if (ty == .str) {
+                c.alloc(span, "joining strings");
+                return c.node(.str, span, .{ .binary = .{ .op = .add, .lhs = a, .rhs = b } });
+            },
+            .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => if (ty == .f64) return c.fail("TYP_OPERATOR", op_span, "`{s}` works on integers, not on `f64`", .{op.text()}),
+            else => {},
+        }
+        if (!ty.isNumber()) return c.fail("TYP_OPERATOR", op_span, "`{s}` works on numbers, not on {s}", .{ op.text(), s.show(ty) });
+        if ((op == .shl or op == .shr) and !b.ty.isInt()) return c.fail("TYP_OPERATOR", b.span, "shift by an integer", .{});
+        return c.node(ty, span, .{ .binary = .{ .op = out_op, .lhs = a, .rhs = b } });
+    }
+
+    fn try_(c: *Ctx, x: *const ast.Expr, want: Type, span: Span) *const Node {
+        const s = c.s;
+        // Ask for what the caller wants inside, whatever the error is.
+        const hint: Type = if (want == .hole or want == .err) .hole else if (s.adtOf(c.ret) != null and s.adtOf(c.ret).?.id == s.option) s.optionOf(want) else s.resultOf(want, .hole);
+        const n = c.expr(x, hint);
+        if (n.ty == .err) return n;
+        if (n.ty == .never) return n;
+        const a = s.adtOf(n.ty);
+        if (a == null or (a.?.id != s.option and a.?.id != s.result)) return c.fail("TYP_TRY", span, "`?` works on a `Result` or an `Option`, not on {s}", .{s.show(n.ty)});
+        if (c.in_defer) return c.fail("FLW_IN_DEFER", span, "`defer` cannot leave the function; handle the error here", .{});
+        if (c.is_const) return c.fail("FLW_NO_FUNCTION", span, "there is no function to return the error from", .{});
+        const inner = a.?.args[0];
+        if (c.ret == .hole) return c.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) {{ ... }}`", .{});
+        const r = s.adtOf(c.ret);
+        if (c.ret == .err) return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .none } });
+        if (a.?.id == s.option) {
+            if (r == null or r.?.id != s.option) return c.fail("TYP_TRY", span, "`?` on an `Option` needs a function that returns an `Option`; this one returns {s}. Use `?? return ...`, or `.ok_or(...)?`", .{s.show(c.ret)});
+            return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .option } });
+        }
+        if (r == null or r.?.id != s.result) return c.fail("TYP_TRY", span, "`?` passes the error on, so the function must return a `Result`; this one returns {s}", .{s.show(c.ret)});
+        const from = a.?.args[1];
+        const to = r.?.args[1];
+        if (from == to or from == .hole or from == .err or to == .err) return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .none } });
+        if (to == s.error_) {
+            if (!s.satisfies(from, sema.bound_show)) return c.fail("TYP_TRY", span, "{s} cannot become an `Error`: {s}", .{ s.show(from), s.whyNot(from, sema.bound_show) });
+            c.alloc(span, "turning an error into `Error`");
+            return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .show } });
+        }
+        if (s.adtOf(to)) |t| {
+            const d = s.adts.items[t.id];
+            var found: ?u32 = null;
+            for (d.variants, 0..) |v, i| if (v.payload.len == 1 and s.types.subst(v.payload[0], t.args) == from) {
+                if (found != null) return c.fail("TYP_TRY", span, "both `{s}` and `{s}` hold {s}; choose with `.map_err(...)`", .{ d.variants[found.?].name, v.name, s.show(from) });
+                found = @intCast(i);
+            };
+            if (found) |i| {
+                c.alloc(span, "wrapping an error");
+                return c.node(inner, span, .{ .try_ = .{ .value = n, .convert = .{ .wrap = i } } });
+            }
+        }
+        return c.fail("TYP_TRY", span, "the error here is {s}, but this function's is {s}; add a variant that holds it, or use `.map_err(...)`", .{ s.show(from), s.show(to) });
+    }
+
+    fn match(c: *Ctx, subject: *const ast.Expr, arms: []const ast.Arm, want: Type, span: Span) *const Node {
+        const s = c.s;
+        const n = c.settled(c.expr(subject, .hole));
+        const out = c.list(tir.Arm, arms.len);
+        var rows: std.ArrayList(*const tir.Pattern) = .empty;
+        const partial = want == .hole or s.types.mentions(want, .hole);
+        var ty: Type = if (partial) .never else want;
+        var ends = true;
+        var closed = false;
+        var failed = false;
+        for (arms, out) |a, *o| {
+            if (closed) s.diags.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches everything", .{});
+            c.push();
+            const pat = c.pattern(a.pattern, n.ty, .bind);
+            const guard = if (a.guard) |g| c.expect(g, .bool_) else null;
+            const body = c.expect(a.body, if (partial and ty != .never) ty else want);
+            c.pop();
+            if (a.guard == null) {
+                rows.append(s.arena, pat) catch @panic("out of memory");
+                if (pat.kind == .wildcard or pat.kind == .bind) closed = true;
+            }
+            if (body.ty != .never) ends = false;
+            if (body.ty == .err) failed = true;
+            if (partial and body.ty != .never and body.ty != .err and (ty == .never or s.types.mentions(ty, .hole))) ty = body.ty;
+            o.* = .{ .pattern = pat, .guard = guard, .body = body };
+        }
+        c.exhaustive(n.ty, rows.items, .{ .file = span.file, .start = span.start, .end = span.start + 5 }, "add an arm for it, or `_ => ...`");
+        if (failed) return c.bad(span);
+        if (partial) for (out) |*o| if (s.types.mentions(o.body.ty, .hole)) {
+            o.body = c.retype(o.body, ty);
+        };
+        return c.node(if (ends) .never else ty, span, .{ .match_ = .{ .subject = n, .arms = out } });
+    }
+
+    fn lambda(c: *Ctx, l: ast.Lambda, want: Type, span: Span) *const Node {
+        const s = c.s;
+        const wf = if (s.types.kind(want) == .fn_) s.types.kind(want).fn_ else null;
+        if (wf == null and want != .hole and want != .err) return c.fail("TYP_MISMATCH", span, "expected {s}, found a closure", .{s.show(want)});
+        if (wf) |f| if (f.params.len != l.params.len) return c.fail("TYP_ARITY", span, "this closure should take {d} parameter{s}: {s}", .{ f.params.len, if (f.params.len == 1) "" else "s", s.show(want) });
+        var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
+        const loose = ret != .hole and s.types.mentions(ret, .hole);
+        const known = if (loose) Type.hole else ret;
+        var in: Ctx = .{ .s = s, .module = c.module, .ret = known, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .is_lambda = true, .in_contract = c.in_contract };
+        in.push();
+        const params = c.list(types.FnParam, l.params.len);
+        const ids = c.list(u32, l.params.len);
+        for (l.params, params, ids, 0..) |p, *o, *id, i| {
+            const given: Type = if (wf) |f| f.params[i].ty else .hole;
+            var ty: Type = if (p.ty) |t| c.resolve(t) else given;
+            if (ty == .hole or s.types.mentions(ty, .hole)) {
+                s.diags.err("TYP_CANNOT_INFER", p.name.span, "the type of `{s}` is not clear; write `|{s}: T|`", .{ p.name.text, p.name.text });
+                ty = .err;
+            }
+            if (wf) |f| {
+                if (given != .hole and !s.types.mentions(given, .hole) and ty != given and ty != .err and given != .err) s.diags.err("TYP_MISMATCH", p.name.span, "expected {s}, found {s}", .{ s.show(given), s.show(ty) });
+                if (f.params[i].is_mut != p.is_mut) s.diags.err("TYP_MUT_MISMATCH", p.name.span, "{s}", .{if (p.is_mut) "this parameter cannot be `mut`: the caller does not allow changes" else "write `mut` before the name: the function is called to change it"});
+            }
+            const is_mut = if (wf) |f| f.params[i].is_mut else p.is_mut;
+            o.* = .{ .ty = ty, .is_mut = is_mut };
+            id.* = in.declare(p.name.text, ty, if (is_mut) .param_mut else .param, p.name.span);
+        }
+        const body = in.expect(l.body, if (loose) ret else known);
+        in.pop();
+        if (ret == .hole or loose) {
+            ret = if (in.ret != .hole) in.ret else if (body.ty == .never) .never else body.ty;
+            if (in.ret != .hole and body.ty != .never and body.ty != .err and !c.assignable(body.ty, in.ret)) _ = c.mismatch(body, in.ret);
+        }
+        in.ret = ret;
+        if (in.captures.items.len > 0) c.alloc(span, "making a closure that holds variables");
+        const ty = s.types.get(.{ .fn_ = .{ .params = params, .effects = in.effects, .ret = ret } });
+        if (body.ty == .err) return c.bad(span);
+        return c.node(ty, span, .{ .lambda = in.finish("closure", ids, body) });
+    }
+
+    fn structLit(c: *Ctx, p: *const ast.Expr, inits: []const ast.FieldInit, want: Type, span: Span) *const Node {
+        const s = c.s;
+        const found = c.path(p) orelse {
+            for (inits) |f| _ = c.expr(f.value, .hole);
+            return c.fail("TYP_UNKNOWN", p.span, "there is no struct with this name here", .{});
+        };
+        const id = switch (found) {
+            .adt => |i| i,
+            else => return c.fail("TYP_NOT_A_STRUCT", p.span, "this is not a struct", .{}),
+        };
+        const d = s.adts.items[id];
+        if (d.is_enum) return c.fail("TYP_NOT_A_STRUCT", p.span, "`{s}` is an enum; make a value with `{s}.variant(...)`", .{ d.name, d.name });
+        var slots: [8]Type = @splat(.hole);
+        const n = d.type_params.len;
+        if (s.adtOf(want)) |w| if (w.id == id) @memcpy(slots[0..n], w.args);
+        const out = c.list(tir.FieldInit, d.fields.len);
+        var count: usize = 0;
+        for (inits, 0..) |f, k| {
+            const i = d.field(f.name.text) orelse {
+                _ = c.expr(f.value, .hole);
+                _ = c.fail("NAM_UNKNOWN_FIELD", f.name.span, "`{s}` has no field `{s}`{s}", .{ d.name, f.name.text, c.closest(d, f.name.text) });
+                continue;
+            };
+            for (inits[0..k]) |g| if (std.mem.eql(u8, g.name.text, f.name.text)) {
+                _ = c.fail("NAM_DUPLICATE", f.name.span, "`{s}` is given twice", .{f.name.text});
+            };
+            if (f.name.text[0] == '_' and d.module != c.module) _ = c.fail("NAM_PRIVATE", f.name.span, "`{s}` is private: a name that starts with `_` stays in its file", .{f.name.text});
+            s.use(.{ .span = f.name.span, .def = d.fields[i].span, .what = .{ .value = .{ .name = f.name.text, .ty = d.fields[i].ty } } });
+            const v = c.part(c.expect(f.value, s.types.subst(d.fields[i].ty, slots[0..n])));
+            s.types.infer(d.fields[i].ty, v.ty, slots[0..n]);
+            if (count < out.len) {
+                out[count] = .{ .index = i, .node = v };
+                count += 1;
+            }
+        }
+        var lacking: std.ArrayList(u8) = .empty;
+        for (d.fields, 0..) |f, i| {
+            const given = for (inits) |g| {
+                if (std.mem.eql(u8, g.name.text, f.name)) break true;
+            } else false;
+            if (given) continue;
+            if (f.default) |e| {
+                // Defaults see the names of the struct's own file.
+                const v = c.elsewhere(d.module, d.type_params, slots[0..n], e, s.types.subst(f.ty, slots[0..n]));
+                if (count < out.len) {
+                    out[count] = .{ .index = @intCast(i), .node = v };
+                    count += 1;
+                }
+                continue;
+            }
+            if (lacking.items.len > 0) lacking.appendSlice(s.arena, ", ") catch @panic("out of memory");
+            lacking.appendSlice(s.arena, f.name) catch @panic("out of memory");
+        }
+        if (lacking.items.len > 0) return c.fail("TYP_MISSING_FIELDS", span, "`{s}` also needs: {s}", .{ d.name, lacking.items });
+        if (count < out.len) return c.bad(span);
+        const ty = s.types.get(.{ .adt = .{ .id = id, .args = slots[0..n] } });
+        // Boxed parts of recursive types live on the heap.
+        return c.settled(c.node(ty, span, .{ .struct_new = out[0..count] }));
+    }
+
+    fn elsewhere(c: *Ctx, module: u32, tparams: []const sema.TypeParam, targs: []const Type, e: *const ast.Expr, want: Type) *const Node {
+        const saved = .{ c.module, c.tparams, c.targs, c.scopes, c.parent };
+        c.module = module;
+        c.tparams = tparams;
+        c.targs = c.s.arena.dupe(Type, targs) catch @panic("out of memory");
+        c.scopes = .empty;
+        c.parent = null;
+        c.push();
+        const n = c.expect(e, want);
+        c.pop();
+        c.module, c.tparams, c.targs, c.scopes, c.parent = saved;
+        return n;
+    }
+
+    fn variant(c: *Ctx, id: u32, name: ast.Name, args: ?[]const ast.Arg, want: Type, span: Span) *const Node {
+        const s = c.s;
+        const d = s.adts.items[id];
+        const i = d.variant(name.text) orelse {
+            if (args) |list_| for (list_) |a| {
+                _ = c.expr(a.expr, .hole);
+            };
+            return c.fail("NAM_UNKNOWN_VARIANT", name.span, "`{s}` has no {s} `{s}`{s}", .{ d.name, if (d.is_enum) "variant" else "function", name.text, c.variantList(d) });
+        };
+        s.use(.{ .span = name.span, .def = d.variants[i].span, .what = .{ .adt = id } });
+        const payload = d.variants[i].payload;
+        const given = args orelse &.{};
+        // `.ok` is a whole value when all it would hold is `unit`.
+        if (given.len == 0 and payload.len > 0) if (s.adtOf(want)) |w| if (w.id == id) {
+            const units = for (payload) |p| {
+                if (s.types.subst(p, w.args) != .unit) break false;
+            } else true;
+            if (units) {
+                const out = c.list(*const Node, payload.len);
+                for (out) |*o| o.* = c.node(.unit, span, .unit);
+                return c.node(want, span, .{ .enum_new = .{ .variant = i, .args = out } });
+            }
+        };
+        if (payload.len != given.len) {
+            for (given) |a| _ = c.expr(a.expr, .hole);
+            return c.fail("TYP_ARITY", span, "`.{s}` holds {d} value{s}, not {d}", .{ name.text, payload.len, if (payload.len == 1) "" else "s", given.len });
+        }
+        var slots: [8]Type = @splat(.hole);
+        const n = d.type_params.len;
+        if (s.adtOf(want)) |w| if (w.id == id) @memcpy(slots[0..n], w.args);
+        const out = c.list(*const Node, payload.len);
+        for (given, payload, out) |a, p, *o| {
+            if (a.is_mut) s.diags.err("TYP_MUT_MISMATCH", a.expr.span, "a variant holds a value; drop the `mut`", .{});
+            o.* = c.part(c.expect(a.expr, s.types.subst(p, slots[0..n])));
+            s.types.infer(p, o.*.ty, slots[0..n]);
+            if (o.*.ty == .unit and p != .unit and s.types.subst(p, slots[0..n]) != .unit) _ = c.fail("TYP_NO_VALUE", a.expr.span, "there is no value here", .{});
+        }
+        if (payload.len > 0 and c.recursive(id)) c.alloc(span, "a recursive enum, which keeps its parts on the heap");
+        return c.node(s.types.get(.{ .adt = .{ .id = id, .args = slots[0..n] } }), span, .{ .enum_new = .{ .variant = i, .args = out } });
+    }
+
+    fn recursive(c: *Ctx, id: u32) bool {
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        const s = c.s;
+        const Walk = struct {
+            fn go(sm: *Sema, ty: Type, target: u32, set: *std.AutoHashMapUnmanaged(u32, void)) bool {
+                const a = sm.adtOf(ty) orelse return false;
+                if (a.id == target) return true;
+                for (a.args) |x| if (go(sm, x, target, set)) return true;
+                if ((set.getOrPut(sm.arena, a.id) catch @panic("out of memory")).found_existing) return false;
+                const d = &sm.adts.items[a.id];
+                for (d.fields) |f| if (go(sm, f.ty, target, set)) return true;
+                for (d.variants) |v| for (v.payload) |p| if (go(sm, p, target, set)) return true;
+                return false;
+            }
+        };
+        for (s.adts.items[id].variants) |v| for (v.payload) |p| if (Walk.go(s, p, id, &seen)) return true;
+        return false;
+    }
+
+    // ---- calls
+
+    /// `module.name`, `Type.name`, `Enum.variant`, called or not.
+    fn member(c: *Ctx, p: Path, name: ast.Name, args: ?[]const ast.Arg, want: Type, span: Span) *const Node {
+        const s = c.s;
+        switch (p) {
+            .module => |m| {
+                const sym = s.modules[m].names.get(name.text) orelse {
+                    if (args) |list_| for (list_) |a| {
+                        _ = c.expr(a.expr, .hole);
+                    };
+                    var it = s.modules[m].names.keyIterator();
+                    const hint: []const u8 = while (it.next()) |k| {
+                        if (near(k.*, name.text)) break s.diags.print("; did you mean `{s}`?", .{k.*});
+                    } else "";
+                    return c.fail("NAM_UNKNOWN", name.span, "`{s}` has no `{s}`{s}", .{ s.modules[m].name, name.text, hint });
+                };
+                if (!s.isPub(sym)) c.private(name, m);
+                if (args == null) return c.symbol(sym, name.span);
+                if (sym == .fn_) {
+                    s.use(.{ .span = name.span, .def = s.symSpan(sym), .what = .{ .fn_ = sym.fn_ } });
+                    return c.callFn(sym.fn_, null, args.?, want, name.span, span);
+                }
+                return c.callValue(c.symbol(sym, name.span), args.?, span);
+            },
+            .adt => |id| {
+                const d = &s.adts.items[id];
+                if (d.methods.get(name.text)) |f| {
+                    s.use(.{ .span = name.span, .def = s.fns.items[f].decl.name.span, .what = .{ .fn_ = f } });
+                    if (args == null) return c.symbol(.{ .fn_ = f }, name.span);
+                    if (!s.fns.items[f].is_pub and d.module != c.module) c.private(name, d.module);
+                    return c.callFn(f, null, args.?, want, name.span, span);
+                }
+                return c.variant(id, name, args, want, span);
+            },
+            .builtin => |b| {
+                const key = s.diags.print("{s}.{s}", .{ b.name, name.text });
+                if (s.core_methods.get(key)) |f| {
+                    s.use(.{ .span = name.span, .def = s.fns.items[f].decl.name.span, .what = .{ .fn_ = f } });
+                    if (args == null) return c.symbol(.{ .fn_ = f }, name.span);
+                    return c.callFn(f, null, args.?, want, name.span, span);
+                }
+                if (args) |list_| for (list_) |a| {
+                    _ = c.expr(a.expr, .hole);
+                };
+                return c.fail("NAM_UNKNOWN", name.span, "`{s}` has no `{s}`", .{ b.name, name.text });
+            },
+        }
+    }
+
+    fn call(c: *Ctx, callee: *const ast.Expr, args: []const ast.Arg, want: Type, span: Span) *const Node {
+        const s = c.s;
+        switch (callee.kind) {
+            .ident => |name| if (!c.hasLocal(name)) {
+                const sym = s.modules[c.module].names.get(name) orelse s.modules[0].names.get(name) orelse {
+                    for (args) |a| _ = c.expr(a.expr, .hole);
+                    if (types.primitives.has(name)) return c.fail("NAM_TYPE_AS_VALUE", callee.span, "convert a number with a method: `x.to_{s}()`", .{name});
+                    return c.unknown(name, callee.span);
+                };
+                if (sym == .fn_) {
+                    s.use(.{ .span = callee.span, .def = s.symSpan(sym), .what = .{ .fn_ = sym.fn_ } });
+                    return c.callFn(sym.fn_, null, args, want, callee.span, span);
+                }
+                if (sym == .adt) return c.fail("NAM_TYPE_AS_VALUE", callee.span, "`{s}` is a type; make a value with `{s} {{ ... }}`", .{ name, name });
+            },
+            .field => |f| {
+                if (c.path(f.obj)) |p| return c.member(p, f.name, args, want, span);
+                // The receiver is changed in place when the method says `mut self`.
+                const obj = c.expr(f.obj, .hole);
+                return c.methodCall(obj, f.obj, f.name, args, want, span);
+            },
+            else => {},
+        }
+        return c.callValue(c.expr(callee, .hole), args, span);
+    }
+
+    const Method = union(enum) { fn_: struct { id: u32, args: []const Type }, trait: *const sema.Fn, convert: struct { to: Type, wrap: bool } };
+
+    fn method(c: *Ctx, ty: Type, name: []const u8) ?Method {
+        const s = c.s;
+        if (ty.isNumber()) {
+            for ([_][]const u8{ "to_", "wrap_" }, 0..) |prefix, i| if (std.mem.startsWith(u8, name, prefix)) {
+                const to = types.primitives.get(name[prefix.len..]) orelse continue;
+                if (to.isInt() or (to == .f64 and i == 0)) return .{ .convert = .{ .to = to, .wrap = i == 1 } };
+            };
+        }
+        switch (s.types.kind(ty)) {
+            .adt => |a| if (s.adts.items[a.id].methods.get(name)) |id| return .{ .fn_ = .{ .id = id, .args = a.args } },
+            .vec => |e| if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = .{ .id = id, .args = s.arena.dupe(Type, &.{e}) catch @panic("out of memory") } },
+            .map => |m| if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = .{ .id = id, .args = s.arena.dupe(Type, &.{ m.key, m.value }) catch @panic("out of memory") } },
+            .param => |p| {
+                var b = p.bounds >> sema.first_trait;
+                while (b != 0) : (b &= b - 1) for (s.traits.items[@ctz(b)].methods) |*m| {
+                    if (std.mem.eql(u8, m.name, name)) return .{ .trait = m };
+                };
+                return null;
+            },
+            .simple => {
+                const prim = if (ty == .bool_) "bool" else @tagName(ty);
+                if (s.core_methods.get(s.diags.print("{s}.{s}", .{ prim, name }))) |id| return .{ .fn_ = .{ .id = id, .args = &.{} } };
+            },
+            .fn_ => {},
+        }
+        for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
+            if (id != 0 and std.mem.eql(u8, m.name, name)) return .{ .fn_ = .{ .id = id, .args = &.{} } };
+        };
+        return null;
+    }
+
+    fn methodCall(c: *Ctx, obj: *const Node, obj_ast: ?*const ast.Expr, name: ast.Name, args: []const ast.Arg, want: Type, span: Span) *const Node {
+        const s = c.s;
+        if (obj.ty == .err or obj.ty == .never) {
+            for (args) |a| _ = c.expr(a.expr, .err);
+            return if (obj.ty == .never) obj else c.bad(span);
+        }
+        const m = c.method(obj.ty, name.text) orelse {
+            if (s.adtOf(obj.ty)) |a| if (s.adts.items[a.id].field(name.text) != null) return c.callValue(c.fieldOf(obj, name, name.span), args, span);
+            for (args) |a| if (a.expr.kind != .lambda and a.expr.kind != .dot) {
+                _ = c.expr(a.expr, .hole);
+            };
+            return c.noMethod(obj.ty, name);
+        };
+        switch (m) {
+            .convert => |k| {
+                if (args.len != 0) return c.fail("TYP_ARITY", span, "`{s}` takes nothing", .{name.text});
+                return c.node(k.to, span, .{ .convert = .{ .node = obj, .wrap = k.wrap } });
+            },
+            .trait => |t| {
+                // Only while generic code is checked by itself: with real types it is a plain function.
+                s.use(.{ .span = name.span, .def = t.decl.name.span, .what = .{ .trait_ = 0 } });
+                if (args.len + 1 != t.params.len) return c.fail("TYP_ARITY", span, "`{s}` takes {d} argument{s}, not {d}", .{ name.text, t.params.len - 1, if (t.params.len == 2) "" else "s", args.len });
+                if (t.params[0].is_mut) {
+                    if (obj_ast) |o| _ = c.place(o);
+                }
+                for (args, t.params[1..]) |a, p| {
+                    if (p.is_mut) _ = c.fit(c.place(a.expr), s.types.subst(p.ty, &.{obj.ty})) else _ = c.expect(a.expr, s.types.subst(p.ty, &.{obj.ty}));
+                }
+                c.addEffects(t.effects, name.span, s.diags.print("`{s}`", .{t.full_name}));
+                return c.node(s.types.subst(t.ret, &.{obj.ty}), span, .bad);
+            },
+            .fn_ => |f| {
+                const info = &s.fns.items[f.id];
+                s.use(.{ .span = name.span, .def = info.decl.name.span, .what = .{ .fn_ = f.id } });
+                if (!info.has_self) return c.fail("TYP_NOT_A_METHOD", name.span, "`{s}` has no `self`; call it on the type: `{s}(...)`", .{ info.full_name, info.full_name });
+                if (!info.is_pub and info.module != c.module) c.private(name, info.module);
+                var receiver = obj;
+                if (info.params[0].is_mut) {
+                    const o = obj_ast orelse return c.bad(span);
+                    switch (o.kind) {
+                        .ident, .field, .index => receiver = c.place(o),
+                        else => return c.fail("MUT_NOT_A_PLACE", o.span, "`{s}` changes its receiver, but this value would be thrown away; give it a name with `let` first", .{name.text}),
+                    }
+                    if (receiver.ty == .err) {
+                        for (args) |a| _ = c.expr(a.expr, .hole);
+                        return receiver;
+                    }
+                }
+                return c.callFn(f.id, .{ .node = receiver, .args = f.args }, args, want, name.span, span);
+            },
+        }
+    }
+
+    fn noMethod(c: *Ctx, ty: Type, name: ast.Name) *const Node {
+        const s = c.s;
+        const hint: []const u8 = blk: {
+            if (s.adtOf(ty)) |a| {
+                if (a.id == s.option) if (c.method(a.args[0], name.text) != null) break :blk "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`";
+                if (a.id == s.result) if (c.method(a.args[0], name.text) != null) break :blk "; it may be an error, use `?` first";
+                var it = s.adts.items[a.id].methods.keyIterator();
+                while (it.next()) |k| if (near(k.*, name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*});
+            }
+            inline for (.{
+                .{ "to_string", "; write `\"${x}\"`" },        .{ "to_str", "; write `\"${x}\"`" },         .{ "unwrap_or", "; write `x ?? default`" }, .{ "clone", "; values are copied by themselves" },
+                .{ "length", "; it is `len()`" },              .{ "size", "; it is `len()`" },              .{ "append", "; it is `push(x)`, or `extend(xs)`" }, .{ "iter", "; loop over the value itself, or call `map`, `filter`... on it" },
+                .{ "is_some", "; write `if let .some(x) = ...`" }, .{ "to_owned", "; values are copied by themselves" }, .{ "as_str", "; it is a `str` already" }, .{ "collect", "; `map` and `filter` give a `Vec` already" },
+                .{ "push_str", "; write `s += text`" },        .{ "push", "; write `s += text`" },          .{ "contains_key", "; it is `contains(key)`" }, .{ "has", "; it is `contains(x)`" }, .{ "len_utf8", "; it is `len()`" },
+            }) |h| if (std.mem.eql(u8, h[0], name.text)) break :blk h[1];
+            const prefix: []const u8 = switch (s.types.kind(ty)) {
+                .vec => "Vec.",
+                .map => "HashMap.",
+                .simple => s.diags.print("{s}.", .{if (ty == .bool_) "bool" else @tagName(ty)}),
+                else => break :blk "",
+            };
+            var it = s.core_methods.keyIterator();
+            while (it.next()) |k| if (std.mem.startsWith(u8, k.*, prefix) and near(k.*[prefix.len..], name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*[prefix.len..]});
+            break :blk "";
+        };
+        return c.fail("NAM_UNKNOWN_METHOD", name.span, "{s} has no method `{s}`{s}", .{ s.show(ty), name.text, hint });
+    }
+
+    fn callValue(c: *Ctx, callee: *const Node, args: []const ast.Arg, span: Span) *const Node {
+        const s = c.s;
+        if (callee.ty == .err) {
+            for (args) |a| _ = c.expr(a.expr, .err);
+            return c.bad(span);
+        }
+        if (s.types.kind(callee.ty) != .fn_) return c.fail("TYP_NOT_CALLABLE", callee.span, "{s} cannot be called", .{s.show(callee.ty)});
+        const f = s.types.kind(callee.ty).fn_;
+        if (args.len != f.params.len) return c.fail("TYP_ARITY", span, "this takes {d} argument{s}, not {d}: {s}", .{ f.params.len, if (f.params.len == 1) "" else "s", args.len, s.show(callee.ty) });
+        const out = c.list(tir.Arg, args.len);
+        for (args, f.params, out) |a, p, *o| o.* = c.argument(a, p.ty, p.is_mut, null);
+        c.distinct(out);
+        c.addEffects(f.effects, span, "the function called here");
+        return c.node(f.ret, span, .{ .call_value = .{ .callee = callee, .args = out } });
+    }
+
+    fn argument(c: *Ctx, a: ast.Arg, want: Type, is_mut: bool, name: ?[]const u8) tir.Arg {
+        if (is_mut) {
+            if (!a.is_mut) {
+                _ = c.expr(a.expr, .hole);
+                c.s.diags.add(.{ .severity = .@"error", .code = "MUT_ARGUMENT", .span = a.expr.span, .message = c.s.diags.print("the function changes {s}{s}{s}; say so at the call: `mut ...`", .{ if (name != null) "`" else "", name orelse "this argument", if (name != null) "`" else "" }), .fix = .{ .span = .{ .file = a.expr.span.file, .start = a.expr.span.start, .end = a.expr.span.start }, .text = "mut " } });
+                return .{ .node = c.bad(a.expr.span), .is_mut = true };
+            }
+            const n = c.place(a.expr);
+            if (root(n)) |r| c.locals.items[r].used = true;
+            // Invariant: the function may write anything of its own type.
+            const same = if (c.s.types.mentions(want, .hole)) c.assignable(n.ty, want) else n.ty == want or n.ty == .err or want == .err;
+            if (!same) return .{ .node = c.mismatch(n, want), .is_mut = true };
+            return .{ .node = n, .is_mut = true };
+        }
+        if (a.is_mut) c.s.diags.err("TYP_MUT_MISMATCH", a.expr.span, "the function only reads this; drop the `mut`", .{});
+        const n = c.part(c.expect(a.expr, want));
+        if (n.ty == .unit and want != .unit and want != .hole and !c.isInstance()) return .{ .node = c.fail("TYP_NO_VALUE", a.expr.span, "there is no value here to pass", .{}), .is_mut = false };
+        return .{ .node = n, .is_mut = false };
+    }
+
+    /// Two arguments of one call may not change the same variable.
+    fn distinct(c: *Ctx, args: []const tir.Arg) void {
+        for (args, 0..) |a, i| if (a.is_mut) if (root(a.node)) |r| for (args[0..i]) |b| if (b.is_mut and root(b.node) == r) {
+            _ = c.failNote("MUT_TWICE", a.node.span, b.node.span, "it is already changed here", "one call cannot change `{s}` through two arguments", .{c.locals.items[r].name});
+        };
+    }
+
+    const Receiver = struct { node: *const Node, args: []const Type };
+
+    fn callFn(c: *Ctx, id: u32, receiver: ?Receiver, args: []const ast.Arg, want: Type, name_span: Span, span: Span) *const Node {
+        const s = c.s;
+        const info = s.fns.items[id];
+        const skip: usize = if (receiver != null) 1 else 0;
+        if (args.len + skip != info.params.len) {
+            for (args) |a| if (a.expr.kind != .lambda and a.expr.kind != .dot) {
+                _ = c.expr(a.expr, .hole);
+            };
+            s.diags.add(.{ .severity = .@"error", .code = "TYP_ARITY", .span = span, .message = s.diags.print("`{s}` takes {d} argument{s}, not {d}", .{ info.full_name, info.params.len - skip, if (info.params.len - skip == 1) "" else "s", args.len }), .notes = s.notes(&.{.{ .span = info.decl.name.span, .text = s.showSignature(&info) }}) });
+            return c.bad(span);
+        }
+        var slots: [8]Type = @splat(.hole);
+        const n = info.type_params.len;
+        if (receiver) |r| {
+            @memcpy(slots[0..@min(n, r.args.len)], r.args[0..@min(n, r.args.len)]);
+            s.types.infer(info.params[0].ty, r.node.ty, slots[0..n]);
+        }
+        const out = c.list(tir.Arg, info.params.len);
+        if (receiver) |r| out[0] = .{ .node = r.node, .is_mut = info.params[0].is_mut };
+        // First what has a type of its own, then the caller's wishes, then literals, then closures.
+        for (0..3) |round| {
+            if (round == 1 and want != .hole and want != .err) s.types.infer(info.ret, want, slots[0..n]);
+            for (args, info.params[skip..], out[skip..]) |a, p, *o| {
+                const turn: usize = if (n == 0) 0 else if (a.expr.kind == .lambda) 2 else if (needsContext(a.expr)) 1 else 0;
+                if (turn != round) continue;
+                o.* = c.argument(a, s.types.subst(p.ty, slots[0..n]), p.is_mut, p.name);
+                s.types.infer(p.ty, o.node.ty, slots[0..n]);
+            }
+        }
+        for (out) |o| if (o.node.ty == .err) return c.bad(span);
+        c.distinct(out);
+        for (info.type_params, slots[0..n]) |p, t| {
+            if (t == .hole or s.types.mentions(t, .hole)) return c.fail("TYP_CANNOT_INFER", span, "it is not clear what `{s}` is in `{s}`; say the type: `let x: T = ...`", .{ p.name, info.full_name });
+            if (!s.satisfies(t, p.bounds)) return c.fail("TYP_BOUND", span, "`{s}` needs {s}: {s}", .{ info.full_name, c.boundNames(p.bounds), s.whyNot(t, p.bounds) });
+        }
+        // What came in vague is settled by now.
+        for (out, info.params) |*o, p| if (s.types.mentions(o.node.ty, .hole)) {
+            o.node = c.retype(o.node, s.types.subst(p.ty, slots[0..n]));
+        };
+        for (out, info.params) |o, p| if (p.is_mut and n > 0) {
+            const wanted = s.types.subst(p.ty, slots[0..n]);
+            if (o.node.ty != wanted) return c.mismatch(o.node, wanted);
+        };
+        c.addEffects(info.effects, name_span, s.diags.print("`{s}`", .{info.full_name}));
+        for (out, info.params) |o, p| if (s.types.kind(p.ty) == .fn_ and s.types.kind(p.ty).fn_.effects & types.any_effect != 0 and s.types.kind(o.node.ty) == .fn_) {
+            c.addEffects(s.types.kind(o.node.ty).fn_.effects, o.node.span, s.diags.print("the function given to `{s}`", .{info.full_name}));
+        };
+        const inst = c.instance(id, slots[0..n]);
+        return c.node(s.types.subst(info.ret, slots[0..n]), span, .{ .call = .{ .inst = inst, .args = out } });
+    }
+
+    fn boundNames(c: *Ctx, bounds: u64) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        const s = c.s;
+        const w = struct {
+            fn add(o: *std.ArrayList(u8), a: std.mem.Allocator, t: []const u8) void {
+                if (o.items.len > 0) o.appendSlice(a, " + ") catch @panic("out of memory");
+                o.appendSlice(a, t) catch @panic("out of memory");
+            }
+        };
+        if (bounds & sema.bound_ord != 0) w.add(&out, s.arena, "Ord");
+        if (bounds & sema.bound_hash != 0) w.add(&out, s.arena, "Hash");
+        if (bounds & sema.bound_eq != 0 and bounds & (sema.bound_ord | sema.bound_hash) == 0) w.add(&out, s.arena, "Eq");
+        if (bounds & sema.bound_show != 0) w.add(&out, s.arena, "Show");
+        for (s.traits.items, 0..) |t, i| if (bounds & (@as(u64, 1) << @intCast(@min(63, sema.first_trait + i))) != 0) w.add(&out, s.arena, t.name);
+        return out.items;
+    }
+};
+
+/// A field's default for one use of its struct, for decoders.
+pub fn defaultValue(s: *Sema, adt: u32, args: []const Type, e: *const ast.Expr, ty: Type) *const tir.Body {
+    const a = s.adts.items[adt];
+    var c: Ctx = .{ .s = s, .module = a.module, .ret = .hole, .tparams = a.type_params, .targs = args, .is_const = true };
+    c.push();
+    const n = c.expect(e, ty);
+    c.pop();
+    return c.finish(a.name, &.{}, n);
+}

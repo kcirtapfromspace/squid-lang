@@ -1,0 +1,84 @@
+// Values, control flow, text.
+const limit = 3
+const names: Vec(str) = ["ann", "bob"]
+
+struct Point { x: i64, y: i64 = 7 }
+
+enum Shape {
+    circle(f64)
+    rect(f64, f64)
+    empty
+}
+
+fn Shape.area(self: Shape) -> f64 {
+    match self {
+        .circle(r) => 3.0 * r * r
+        .rect(w, h) => w * h
+        .empty => 0.0
+    }
+}
+
+fn Point.shift(mut self: Point, by: i64) {
+    self.x += by
+    self.y += by
+}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { return n }
+    fib(n - 1) + fib(n - 2)
+}
+
+fn classify(n: i64) -> str {
+    if n < 0 { "negative" } else if n == 0 { "zero" } else { "positive" }
+}
+
+fn collatz(n: i64) -> i64 {
+    let steps = 0
+    let x = n
+    while x != 1 {
+        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+        steps += 1
+    }
+    steps
+}
+
+fn main() !io !alloc {
+    print("hello")
+    print(fib(20))
+    print(classify(-4) + " " + classify(0) + " " + classify(9))
+    print("collatz(27) = ${collatz(27)}")
+    let p = Point { x: 1 }
+    p.shift(2)
+    print(p)
+    print("${p.x} and ${p.y}, limit ${limit}, ${names}")
+    let shapes = [Shape.circle(2.0), .rect(2.0, 3.5), .empty]
+    for i, s in shapes { print("${i}: ${s} has area ${s.area()}") }
+    let total = 0
+    for i in 0..10 {
+        if i == 3 { continue }
+        if i == 8 { break }
+        total += i
+    }
+    print(total)
+    print(1.0 / 3.0)
+    print([1.5, 2.0, -0.25])
+    print("a\tb \"quoted\" \${not} ünï")
+    print(["a\tb", "q\"q"])
+    print(names[1].upper().len())
+    print("""
+        A block
+          keeps its indents
+        and ${1 + 1} values.
+        """)
+    let big: u8 = 200
+    print(big.to_i64() + 100)
+    print((big.to_i64() + 100).wrap_u8())
+    print(7 / 2, )
+    print(-7 / 2)
+    print(-7 % 3)
+    print((-7).mod(3))
+    print(6 & 3 | 8 ^ 1)
+    print(1 << 10 >> 3)
+    print(true && !false || false)
+    print("abc" < "abd")
+}

@@ -1,0 +1,2023 @@
+//! The typed tree to one C file.
+//!
+//! Every value is either borrowed (someone else holds the count) or owned (in a C variable listed in
+//! the innermost frame that will drop it). An all-zero value holds nothing, so moving is copying the
+//! bits and zeroing the source. A read of a variable stays plain text until something later could
+//! change that variable; then it is copied first.
+const std = @import("std");
+const ast = @import("ast.zig");
+const types = @import("types.zig");
+const tir = @import("tir.zig");
+const sema = @import("sema.zig");
+const check = @import("check.zig");
+const Type = types.Type;
+const Node = tir.Node;
+const Sema = sema.Sema;
+const Buf = std.ArrayList(u8);
+
+pub const Options = struct { tests: bool = false, filter: ?[]const u8 = null };
+
+pub const Output = struct { code: []const u8, libs: []const []const u8 };
+
+fn oom() noreturn {
+    @panic("out of memory");
+}
+
+pub fn generate(s: *Sema, options: Options) Output {
+    var g: Gen = .{ .s = s, .a = s.arena };
+    g.program(options);
+    var out: Buf = .empty;
+    for ([_][]const u8{
+        "\n// types\n", g.types_out.items, "\n// constants and descriptions\n", g.decls.items,
+        "\n// functions\n", g.protos.items, "\n", g.sites.items, g.descs.items, "\n", g.bodies.items,
+    }) |part| out.appendSlice(s.arena, part) catch oom();
+    return .{ .code = out.items, .libs = g.libs.keys() };
+}
+
+const Gen = struct {
+    s: *Sema,
+    a: std.mem.Allocator,
+    types_out: Buf = .empty,
+    decls: Buf = .empty,
+    protos: Buf = .empty,
+    sites: Buf = .empty,
+    descs: Buf = .empty,
+    bodies: Buf = .empty,
+    /// Types whose C struct exists or is being made.
+    made: std.AutoHashMapUnmanaged(Type, void) = .empty,
+    described: std.AutoHashMapUnmanaged(Type, void) = .empty,
+    managed_: std.AutoHashMapUnmanaged(Type, bool) = .empty,
+    helpers: std.StringHashMapUnmanaged(void) = .empty,
+    fns: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    thunks: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    queue: std.ArrayList(u32) = .empty,
+    consts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
+    const_order: std.ArrayList(u32) = .empty,
+    libs: std.StringArrayHashMapUnmanaged(void) = .empty,
+    n_sites: u32 = 0,
+    n_lambdas: u32 = 0,
+
+    fn fmt(g: *Gen, comptime f: []const u8, args: anytype) []const u8 {
+        return std.fmt.allocPrint(g.a, f, args) catch oom();
+    }
+
+    fn put(g: *Gen, b: *Buf, comptime f: []const u8, args: anytype) void {
+        b.print(g.a, f, args) catch oom();
+    }
+
+    // ---- types
+
+    fn cType(g: *Gen, t: Type) []const u8 {
+        switch (g.s.types.kind(t)) {
+            .simple => return switch (t) {
+                .unit, .never => "SqUnit",
+                .bool_ => "bool",
+                .i8 => "int8_t",
+                .i16 => "int16_t",
+                .i32 => "int32_t",
+                .i64 => "int64_t",
+                .u8 => "uint8_t",
+                .u16 => "uint16_t",
+                .u32 => "uint32_t",
+                .u64 => "uint64_t",
+                .f64 => "double",
+                .str => "SqStr",
+                .ptr => "void *",
+                .handle => "SqHandle *",
+                else => "SqUnit",
+            },
+            .vec => return "SqVec *",
+            .map => return "SqMap *",
+            .fn_ => return "SqFn",
+            .param => return "SqUnit",
+            .adt => {
+                g.make(t);
+                return g.fmt("T{d}", .{@intFromEnum(t)});
+            },
+        }
+    }
+
+    fn payload(g: *Gen, t: Type, variant: usize) []const Type {
+        const a = g.s.adtOf(t).?;
+        const v = g.s.adts.items[a.id].variants[variant];
+        const out = g.a.alloc(Type, v.payload.len) catch oom();
+        for (v.payload, out) |p, *o| o.* = g.s.types.subst(p, a.args);
+        return out;
+    }
+
+    fn fields(g: *Gen, t: Type) []const Type {
+        const a = g.s.adtOf(t).?;
+        const d = g.s.adts.items[a.id];
+        const out = g.a.alloc(Type, d.fields.len) catch oom();
+        for (d.fields, out) |f, *o| o.* = g.s.types.subst(f.ty, a.args);
+        return out;
+    }
+
+    fn isEnum(g: *Gen, t: Type) bool {
+        return g.s.adts.items[g.s.adtOf(t).?.id].is_enum;
+    }
+
+    /// Whether a `t` holds a `target` without a heap block in between.
+    fn holds(g: *Gen, t: Type, target: Type, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
+        if (t == target) return true;
+        if (g.s.adtOf(t) == null) return false;
+        if ((seen.getOrPut(g.a, t) catch oom()).found_existing) return false;
+        for (g.fields(t)) |f| if (g.holds(f, target, seen)) return true;
+        for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| for (g.payload(t, v)) |p| if (g.holds(p, target, seen)) return true;
+        return false;
+    }
+
+    /// A payload that would make its own enum endless lives in a block of its own.
+    fn boxed(g: *Gen, enum_: Type, p: Type) bool {
+        if (g.s.adtOf(p) == null) return false;
+        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        return g.holds(p, enum_, &seen);
+    }
+
+    fn make(g: *Gen, t: Type) void {
+        if ((g.made.getOrPut(g.a, t) catch oom()).found_existing) return;
+        const id = @intFromEnum(t);
+        const a = g.s.adtOf(t).?;
+        const d = g.s.adts.items[a.id];
+        var out: Buf = .empty;
+        if (d.is_enum) {
+            var any = false;
+            var inner: Buf = .empty;
+            for (0..d.variants.len) |v| {
+                const ps = g.payload(t, v);
+                if (ps.len == 0) continue;
+                any = true;
+                g.put(&inner, "        struct {{ ", .{});
+                for (ps, 0..) |p, i| {
+                    if (g.boxed(t, p)) {
+                        g.box(p);
+                        g.put(&inner, "struct B{d} *p{d}; ", .{ @intFromEnum(p), i });
+                    } else g.put(&inner, "{s} p{d}; ", .{ g.cType(p), i });
+                }
+                g.put(&inner, "}} v{d};\n", .{v});
+            }
+            g.put(&out, "typedef struct {{ // {s}\n    int32_t tag;\n", .{g.s.showPlain(t)});
+            if (any) g.put(&out, "    union {{\n{s}    }} u;\n", .{inner.items});
+        } else {
+            g.put(&out, "typedef struct {{ // {s}\n", .{g.s.showPlain(t)});
+            for (g.fields(t), 0..) |f, i| g.put(&out, "    {s} f{d}; // {s}\n", .{ g.cType(f), i, d.fields[i].name });
+            if (d.fields.len == 0) g.put(&out, "    SqUnit empty;\n", .{});
+        }
+        g.put(&out, "}} T{d};\n", .{id});
+        g.types_out.appendSlice(g.a, out.items) catch oom();
+    }
+
+    fn once(g: *Gen, name: []const u8) bool {
+        return !(g.helpers.getOrPut(g.a, name) catch oom()).found_existing;
+    }
+
+    /// `struct B12 { header, value }`, and how to free one. Its value's type may not be complete yet,
+    /// so the struct itself comes last.
+    fn box(g: *Gen, p: Type) void {
+        const id = @intFromEnum(p);
+        if (!g.once(g.fmt("box{d}", .{id}))) return;
+        const c = g.cType(p);
+        g.put(&g.decls, "struct B{d} {{ SqHdr h; {s} v; }};\nstatic void free_B{d}(void *, const SqType *);\n", .{ id, c, id });
+        g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} free(b); }}\n", .{ id, id, g.dropText(p, "b->v") });
+    }
+
+    /// Whether copies are counted.
+    fn managed(g: *Gen, t: Type) bool {
+        switch (g.s.types.kind(t)) {
+            .simple => return t == .str or t == .handle,
+            .vec, .map, .fn_ => return true,
+            .param => return false,
+            .adt => {
+                const found = g.managed_.getOrPut(g.a, t) catch oom();
+                if (found.found_existing) return found.value_ptr.*;
+                found.value_ptr.* = true; // Only a boxed payload leads back here, and that is counted.
+                const m = blk: {
+                    for (g.fields(t)) |f| if (g.managed(f)) break :blk true;
+                    for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| for (g.payload(t, v)) |p| if (g.boxed(t, p) or g.managed(p)) break :blk true;
+                    break :blk false;
+                };
+                g.managed_.put(g.a, t, m) catch oom();
+                return m;
+            },
+        }
+    }
+
+    /// One statement that gives up the count held by the C lvalue `x`.
+    fn dropText(g: *Gen, t: Type, x: []const u8) []const u8 {
+        if (!g.managed(t)) return "";
+        return switch (g.s.types.kind(t)) {
+            .simple => if (t == .str) g.fmt("sq_str_drop({s});", .{x}) else g.fmt("sq_handle_drop({s});", .{x}),
+            .vec => |e| g.fmt("sq_vec_drop({s}, {s});", .{ x, g.desc(e) }),
+            .map => |m| g.fmt("sq_map_drop({s}, {s}, {s});", .{ x, g.desc(m.key), g.desc(m.value) }),
+            .fn_ => g.fmt("sq_fn_drop({s});", .{x}),
+            .adt => blk: {
+                g.counting(t);
+                break :blk g.fmt("drop_T{d}(&{s});", .{ @intFromEnum(t), x });
+            },
+            .param => "",
+        };
+    }
+
+    fn retainText(g: *Gen, t: Type, x: []const u8) []const u8 {
+        if (!g.managed(t)) return "";
+        return switch (g.s.types.kind(t)) {
+            .simple => if (t == .str) g.fmt("sq_str_retain({s});", .{x}) else g.fmt("sq_retain((SqHdr *){s});", .{x}),
+            .vec, .map => g.fmt("sq_retain((SqHdr *){s});", .{x}),
+            .fn_ => g.fmt("sq_retain((SqHdr *){s}.env);", .{x}),
+            .adt => blk: {
+                g.counting(t);
+                break :blk g.fmt("retain_T{d}(&{s});", .{ @intFromEnum(t), x });
+            },
+            .param => "",
+        };
+    }
+
+    /// `retain_T12` and `drop_T12`.
+    fn counting(g: *Gen, t: Type) void {
+        const id = @intFromEnum(t);
+        if (!g.once(g.fmt("count{d}", .{id}))) return;
+        const c = g.cType(t);
+        g.put(&g.protos, "static void retain_T{d}(const void *);\nstatic void drop_T{d}(void *);\n", .{ id, id });
+        var r: Buf = .empty;
+        var d: Buf = .empty;
+        g.put(&r, "static void retain_T{d}(const void *p) {{\n    const {s} *x = p;\n", .{ id, c });
+        g.put(&d, "static void drop_T{d}(void *p) {{\n    {s} *x = p;\n", .{ id, c });
+        if (g.isEnum(t)) {
+            for ([_]*Buf{ &r, &d }) |b| g.put(b, "    switch (x->tag) {{\n", .{});
+            for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| {
+                var rs: Buf = .empty;
+                var ds: Buf = .empty;
+                for (g.payload(t, v), 0..) |p, i| {
+                    const at = g.fmt("x->u.v{d}.p{d}", .{ v, i });
+                    if (g.boxed(t, p)) {
+                        g.put(&rs, " sq_retain((SqHdr *){s});", .{at});
+                        g.put(&ds, " if ({s} && sq_release((SqHdr *){s})) sq_free_deep({s}, free_B{d}, 0);", .{ at, at, at, @intFromEnum(p) });
+                    } else if (g.managed(p)) {
+                        g.put(&rs, " {s}", .{g.retainText(p, at)});
+                        g.put(&ds, " {s}", .{g.dropText(p, at)});
+                    }
+                }
+                if (rs.items.len == 0) continue;
+                g.put(&r, "    case {d}:{s} break;\n", .{ v, rs.items });
+                g.put(&d, "    case {d}:{s} break;\n", .{ v, ds.items });
+            }
+            for ([_]*Buf{ &r, &d }) |b| g.put(b, "    }}\n", .{});
+        } else for (g.fields(t), 0..) |f, i| if (g.managed(f)) {
+            g.put(&r, "    {s}\n", .{g.retainText(f, g.fmt("x->f{d}", .{i}))});
+            g.put(&d, "    {s}\n", .{g.dropText(f, g.fmt("x->f{d}", .{i}))});
+        };
+        g.put(&g.bodies, "{s}}}\n{s}}}\n", .{ r.items, d.items });
+    }
+
+    /// `&D12`, the type's description for the runtime.
+    fn desc(g: *Gen, t: Type) []const u8 {
+        const prim: ?[]const u8 = switch (g.s.types.kind(t)) {
+            .simple => switch (t) {
+                .unit, .never, .err, .hole => "sq_t_unit",
+                .bool_ => "sq_t_bool",
+                .str => "sq_t_str",
+                .handle => "sq_t_handle",
+                .ptr => "sq_t_ptr",
+                else => g.fmt("sq_t_{s}", .{@tagName(t)}),
+            },
+            .fn_ => "sq_t_fn",
+            .param => "sq_t_unit",
+            else => null,
+        };
+        if (prim) |p| return g.fmt("&{s}", .{p});
+        const id = @intFromEnum(t);
+        const name = g.fmt("&D{d}", .{id});
+        if ((g.described.getOrPut(g.a, t) catch oom()).found_existing) return name;
+        const c = g.cType(t);
+        g.put(&g.decls, "static const SqType D{d};\n", .{id});
+        const shown = g.s.showPlain(t);
+        var b: Buf = .empty;
+        switch (g.s.types.kind(t)) {
+            .vec => |e| {
+                const ed = g.desc(e);
+                const has_eq = g.s.satisfies(t, sema.bound_eq);
+                const has_hash = g.s.satisfies(t, sema.bound_hash);
+                g.put(&g.protos, "static void retain_D{d}(const void *);\nstatic void drop_D{d}(void *);\n", .{ id, id });
+                g.put(&g.bodies, "static void retain_D{d}(const void *p) {{ sq_retain(*(SqHdr *const *)p); }}\nstatic void drop_D{d}(void *p) {{ sq_vec_drop(*(SqVec **)p, {s}); }}\n", .{ id, id, ed });
+                if (has_eq) g.put(&g.bodies, "static bool eq_D{d}(const void *a, const void *b) {{ return sq_vec_eq(*(SqVec *const *)a, *(SqVec *const *)b, {s}); }}\n", .{ id, ed });
+                if (has_hash) g.put(&g.bodies, "static uint64_t hash_D{d}(const void *a, uint64_t s) {{ return sq_vec_hash(*(SqVec *const *)a, {s}, s); }}\n", .{ id, ed });
+                g.put(&b, ".kind = SQ_VEC, .elem = {s}", .{ed});
+                g.put(&b, ", .retain = retain_D{d}, .drop = drop_D{d}", .{ id, id });
+                if (has_eq) {
+                    g.put(&b, ", .eq = eq_D{d}", .{id});
+                    g.put(&g.protos, "static bool eq_D{d}(const void *, const void *);\n", .{id});
+                }
+                if (has_hash) {
+                    g.put(&b, ", .hash = hash_D{d}", .{id});
+                    g.put(&g.protos, "static uint64_t hash_D{d}(const void *, uint64_t);\n", .{id});
+                }
+            },
+            .map => |m| {
+                const kd = g.desc(m.key);
+                const vd = g.desc(m.value);
+                g.put(&g.protos, "static void retain_D{d}(const void *);\nstatic void drop_D{d}(void *);\n", .{ id, id });
+                g.put(&g.bodies, "static void retain_D{d}(const void *p) {{ sq_retain(*(SqHdr *const *)p); }}\nstatic void drop_D{d}(void *p) {{ sq_map_drop(*(SqMap **)p, {s}, {s}); }}\n", .{ id, id, kd, vd });
+                g.put(&b, ".kind = SQ_MAP, .elem = {s}, .value = {s}, .retain = retain_D{d}, .drop = drop_D{d}", .{ kd, vd, id, id });
+                if (g.s.satisfies(t, sema.bound_eq)) {
+                    g.put(&g.protos, "static bool eq_D{d}(const void *, const void *);\n", .{id});
+                    g.put(&g.bodies, "static bool eq_D{d}(const void *a, const void *b) {{ return sq_map_eq(*(SqMap *const *)a, *(SqMap *const *)b, {s}, {s}); }}\n", .{ id, kd, vd });
+                    g.put(&b, ", .eq = eq_D{d}", .{id});
+                }
+            },
+            .adt => |a| {
+                const d = g.s.adts.items[a.id];
+                if (g.managed(t)) {
+                    g.counting(t);
+                    g.put(&b, ".retain = retain_T{d}, .drop = drop_T{d}, ", .{ id, id });
+                }
+                if (g.s.satisfies(t, sema.bound_eq)) {
+                    g.eqFn(t);
+                    g.put(&b, ".eq = eq_T{d}, ", .{id});
+                }
+                if (g.s.satisfies(t, sema.bound_hash)) {
+                    g.hashFn(t);
+                    g.put(&b, ".hash = hash_T{d}, ", .{id});
+                }
+                if (d.methods.get("show")) |m| if (g.s.fns.items[m].params.len == 1 and g.s.fns.items[m].ret == .str and !g.s.fns.items[m].params[0].is_mut) {
+                    const f = g.function(g.s.inst(m, a.args));
+                    g.put(&g.protos, "static SqStr show_T{d}(const void *);\n", .{id});
+                    g.put(&g.bodies, "static SqStr show_T{d}(const void *p) {{ return {s}(*(const {s} *)p); }}\n", .{ id, f, c });
+                    g.put(&b, ".show = show_T{d}, ", .{id});
+                };
+                if (d.is_enum) {
+                    var vs: Buf = .empty;
+                    for (d.variants, 0..) |v, i| {
+                        const ps = g.payload(t, i);
+                        if (ps.len > 0) {
+                            var fs: Buf = .empty;
+                            for (ps, 0..) |p, j| g.put(&fs, "{{0, offsetof({s}, u.v{d}.p{d}), {}, {s}}}, ", .{ c, i, j, g.boxed(t, p), g.desc(p) });
+                            g.put(&g.descs, "static const SqField F{d}_{d}[] = {{{s}}};\n", .{ id, i, fs.items });
+                            g.put(&vs, "{{\"{s}\", {d}, F{d}_{d}}}, ", .{ v.name, ps.len, id, i });
+                        } else g.put(&vs, "{{\"{s}\", 0, 0}}, ", .{v.name});
+                    }
+                    if (d.variants.len > 0) g.put(&g.descs, "static const SqVariant V{d}[] = {{{s}}};\n", .{ id, vs.items });
+                    g.put(&b, ".kind = SQ_ENUM, .n = {d}", .{d.variants.len});
+                    if (d.variants.len > 0) g.put(&b, ", .variants = V{d}", .{id});
+                } else {
+                    var fs: Buf = .empty;
+                    for (g.fields(t), 0..) |f, i| g.put(&fs, "{{\"{s}\", offsetof({s}, f{d}), false, {s}}}, ", .{ d.fields[i].name, c, i, g.desc(f) });
+                    if (d.fields.len > 0) g.put(&g.descs, "static const SqField F{d}[] = {{{s}}};\n", .{ id, fs.items });
+                    g.put(&b, ".kind = SQ_STRUCT, .n = {d}", .{d.fields.len});
+                    if (d.fields.len > 0) g.put(&b, ", .fields = F{d}", .{id});
+                    g.defaultsFn(t);
+                    g.put(&b, ", .defaults = defaults_T{d}", .{id});
+                }
+            },
+            else => unreachable,
+        }
+        g.put(&g.descs, "static const SqType D{d} = {{ .size = sizeof({s}), .name = \"{s}\", {s} }};\n", .{ id, c, shown, b.items });
+        return name;
+    }
+
+    /// Fills in what a decoder did not find.
+    fn defaultsFn(g: *Gen, t: Type) void {
+        const id = @intFromEnum(t);
+        const a = g.s.adtOf(t).?;
+        const d = g.s.adts.items[a.id];
+        g.put(&g.protos, "static bool defaults_T{d}(void *, uint64_t, int32_t *);\n", .{id});
+        var f: Fun = .{ .g = g, .body = undefined, .ret = .bool_ };
+        f.pushFrame();
+        f.line("{s} *x = p;", .{g.cType(t)});
+        f.line("(void)x; (void)given; (void)lack;", .{});
+        for (g.fields(t), 0..) |ty, i| {
+            if (i >= 64) break;
+            f.line("if (!(given >> {d} & 1)) {{", .{i});
+            f.pushFrame();
+            if (d.fields[i].default) |e| {
+                const value = check.defaultValue(g.s, a.id, a.args, e, ty);
+                f.setBody(value);
+                f.line("x->f{d} = {s};", .{ i, f.take(f.expr(value.body)) });
+            } else if (g.s.adtOf(ty) != null and g.s.adtOf(ty).?.id == g.s.option) {
+                f.line("x->f{d} = ({s}){{ .tag = {d} }};", .{ i, g.cType(ty), g.s.adts.items[g.s.option].variant("none").? });
+            } else {
+                f.line("*lack = {d};", .{i});
+                f.line("return false;", .{});
+            }
+            f.popFrame(true);
+            f.line("}}", .{});
+        }
+        f.line("return true;", .{});
+        g.put(&g.bodies, "static bool defaults_T{d}(void *p, uint64_t given, int32_t *lack) {{\n{s}}}\n", .{ id, f.w.items });
+    }
+
+    fn eqText(g: *Gen, t: Type, a: []const u8, b: []const u8) []const u8 {
+        return switch (g.s.types.kind(t)) {
+            .simple => switch (t) {
+                .str => g.fmt("sq_str_eq({s}, {s})", .{ a, b }),
+                .unit => "true",
+                else => g.fmt("({s} == {s})", .{ a, b }),
+            },
+            .vec => |e| g.fmt("sq_vec_eq({s}, {s}, {s})", .{ a, b, g.desc(e) }),
+            .map => |m| g.fmt("sq_map_eq({s}, {s}, {s}, {s})", .{ a, b, g.desc(m.key), g.desc(m.value) }),
+            .adt => blk: {
+                g.eqFn(t);
+                break :blk g.fmt("eq_T{d}(&{s}, &{s})", .{ @intFromEnum(t), a, b });
+            },
+            else => "false",
+        };
+    }
+
+    fn eqFn(g: *Gen, t: Type) void {
+        const id = @intFromEnum(t);
+        if (!g.once(g.fmt("eq{d}", .{id}))) return;
+        const c = g.cType(t);
+        g.put(&g.protos, "static bool eq_T{d}(const void *, const void *);\n", .{id});
+        var b: Buf = .empty;
+        g.put(&b, "static bool eq_T{d}(const void *p, const void *q) {{\n    const {s} *a = p, *b = q;\n", .{ id, c });
+        if (g.isEnum(t)) {
+            g.put(&b, "    if (a->tag != b->tag) return false;\n    switch (a->tag) {{\n", .{});
+            for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| {
+                const ps = g.payload(t, v);
+                if (ps.len == 0) continue;
+                g.put(&b, "    case {d}: return true", .{v});
+                for (ps, 0..) |p, i| {
+                    const arrow: []const u8 = if (g.boxed(t, p)) "->v" else "";
+                    g.put(&b, " && {s}", .{g.eqText(p, g.fmt("a->u.v{d}.p{d}{s}", .{ v, i, arrow }), g.fmt("b->u.v{d}.p{d}{s}", .{ v, i, arrow }))});
+                }
+                g.put(&b, ";\n", .{});
+            }
+            g.put(&b, "    }}\n    return true;\n}}\n", .{});
+        } else {
+            g.put(&b, "    (void)a; (void)b;\n    return true", .{});
+            for (g.fields(t), 0..) |f, i| g.put(&b, " && {s}", .{g.eqText(f, g.fmt("a->f{d}", .{i}), g.fmt("b->f{d}", .{i}))});
+            g.put(&b, ";\n}}\n", .{});
+        }
+        g.bodies.appendSlice(g.a, b.items) catch oom();
+    }
+
+    fn hashText(g: *Gen, t: Type, a: []const u8) []const u8 {
+        return switch (g.s.types.kind(t)) {
+            .simple => switch (t) {
+                .str => g.fmt("sq_hash_bytes({s}.ptr, (size_t){s}.len, h)", .{ a, a }),
+                .unit => "h",
+                else => g.fmt("sq_hash_u64((uint64_t){s}, h)", .{a}),
+            },
+            .vec => |e| g.fmt("sq_vec_hash({s}, {s}, h)", .{ a, g.desc(e) }),
+            .adt => blk: {
+                g.hashFn(t);
+                break :blk g.fmt("hash_T{d}(&{s}, h)", .{ @intFromEnum(t), a });
+            },
+            else => "h",
+        };
+    }
+
+    fn hashFn(g: *Gen, t: Type) void {
+        const id = @intFromEnum(t);
+        if (!g.once(g.fmt("hash{d}", .{id}))) return;
+        const c = g.cType(t);
+        g.put(&g.protos, "static uint64_t hash_T{d}(const void *, uint64_t);\n", .{id});
+        var b: Buf = .empty;
+        g.put(&b, "static uint64_t hash_T{d}(const void *p, uint64_t h) {{\n    const {s} *a = p;\n    (void)a;\n", .{ id, c });
+        if (g.isEnum(t)) {
+            g.put(&b, "    h = sq_hash_u64((uint64_t)a->tag, h);\n    switch (a->tag) {{\n", .{});
+            for (0..g.s.adts.items[g.s.adtOf(t).?.id].variants.len) |v| {
+                const ps = g.payload(t, v);
+                if (ps.len == 0) continue;
+                g.put(&b, "    case {d}:", .{v});
+                for (ps, 0..) |p, i| g.put(&b, " h = {s};", .{g.hashText(p, g.fmt("a->u.v{d}.p{d}{s}", .{ v, i, if (g.boxed(t, p)) "->v" else "" }))});
+                g.put(&b, " break;\n", .{});
+            }
+            g.put(&b, "    }}\n", .{});
+        } else for (g.fields(t), 0..) |f, i| g.put(&b, "    h = {s};\n", .{g.hashText(f, g.fmt("a->f{d}", .{i}))});
+        g.put(&b, "    return h;\n}}\n", .{});
+        g.bodies.appendSlice(g.a, b.items) catch oom();
+    }
+
+    // ---- text
+
+    fn cString(g: *Gen, s: []const u8) []const u8 {
+        var out: Buf = .empty;
+        out.append(g.a, '"') catch oom();
+        for (s) |c| switch (c) {
+            '"' => out.appendSlice(g.a, "\\\"") catch oom(),
+            '\\' => out.appendSlice(g.a, "\\\\") catch oom(),
+            '\n' => out.appendSlice(g.a, "\\n") catch oom(),
+            '?' => out.appendSlice(g.a, "\\?") catch oom(),
+            32...33, 35...62, 64...91, 93...126 => out.append(g.a, c) catch oom(),
+            else => g.put(&out, "\\{o:0>3}", .{c}),
+        };
+        out.append(g.a, '"') catch oom();
+        return out.items;
+    }
+
+    fn strLit(g: *Gen, s: []const u8) []const u8 {
+        if (s.len == 0) return "((SqStr){0, \"\", 0})";
+        return g.fmt("((SqStr){{0, {s}, {d}}})", .{ g.cString(s), s.len });
+    }
+
+    fn intLit(g: *Gen, v: u64, t: Type) []const u8 {
+        if (t.isSigned()) {
+            const x: i64 = @bitCast(v);
+            if (x == std.math.minInt(i64)) return "INT64_MIN";
+            return if (x < 0) g.fmt("(({s})-{d}LL)", .{ g.cType(t), -x }) else g.fmt("(({s}){d})", .{ g.cType(t), x });
+        }
+        return g.fmt("(({s}){d}ULL)", .{ g.cType(t), v });
+    }
+
+    fn site(g: *Gen, span: ast.Span, fn_name: []const u8) []const u8 {
+        const p = g.s.diags.pos(span.file, span.start);
+        const name = g.fmt("&S{d}", .{g.n_sites});
+        g.put(&g.sites, "static const SqSite S{d} = {{{s}, {s}}};\n", .{ g.n_sites, g.cString(g.fmt("{s}:{d}:{d}", .{ g.s.diags.files.items[span.file].path, p.line, p.col })), g.cString(fn_name) });
+        g.n_sites += 1;
+        return name;
+    }
+
+    // ---- functions
+
+    fn retType(g: *Gen, t: Type) []const u8 {
+        return if (t == .unit or t == .never) "void" else g.cType(t);
+    }
+
+    fn symbol(g: *Gen, id: u32) []const u8 {
+        const f = g.s.fns.items[g.s.insts.items[id].fn_];
+        const clean = g.a.dupe(u8, f.full_name) catch oom();
+        for (clean) |*c| if (!std.ascii.isAlphanumeric(c.*)) {
+            c.* = '_';
+        };
+        return g.fmt("f{d}_{s}", .{ id, clean });
+    }
+
+    /// The C name of an instance, whose code is written later if it is not there yet.
+    fn function(g: *Gen, id: u32) []const u8 {
+        const name = g.symbol(id);
+        if ((g.fns.getOrPut(g.a, id) catch oom()).found_existing) return name;
+        check.ensure(g.s, id);
+        g.queue.append(g.a, id) catch oom();
+        const in = g.s.insts.items[id];
+        const f = g.s.fns.items[in.fn_];
+        var ps: Buf = .empty;
+        for (f.params, 0..) |p, i| {
+            if (i > 0) g.put(&ps, ", ", .{});
+            g.put(&ps, "{s}{s}", .{ g.cType(g.s.types.subst(p.ty, in.args)), if (p.is_mut) " *" else "" });
+        }
+        g.put(&g.protos, "static {s}{s} {s}({s});\n", .{ if (f.ret == .never) "_Noreturn " else "", g.retType(g.s.types.subst(f.ret, in.args)), name, if (ps.items.len == 0) "void" else ps.items });
+        return name;
+    }
+
+    /// The same function, callable as a value: with an environment it ignores.
+    fn thunk(g: *Gen, id: u32) []const u8 {
+        const name = g.fmt("k{d}", .{id});
+        if ((g.thunks.getOrPut(g.a, id) catch oom()).found_existing) return name;
+        const target = g.function(id);
+        const in = g.s.insts.items[id];
+        const f = g.s.fns.items[in.fn_];
+        var ps: Buf = .empty;
+        var as: Buf = .empty;
+        for (f.params, 0..) |p, i| {
+            g.put(&ps, ", {s}{s} a{d}", .{ g.cType(g.s.types.subst(p.ty, in.args)), if (p.is_mut) " *" else "", i });
+            g.put(&as, "{s}a{d}", .{ if (i > 0) ", " else "", i });
+        }
+        const ret = g.retType(g.s.types.subst(f.ret, in.args));
+        g.put(&g.protos, "static {s} {s}(SqEnv *{s});\n", .{ ret, name, ps.items });
+        g.put(&g.bodies, "static {s} {s}(SqEnv *e SQ_UNUSED{s}) {{ {s}{s}({s}); }}\n", .{ ret, name, ps.items, if (std.mem.eql(u8, ret, "void")) "" else "return ", target, as.items });
+        return name;
+    }
+
+    fn body(g: *Gen, b: *const tir.Body, header: []const u8, prologue: []const u8, drop_env: bool) void {
+        _ = drop_env;
+        var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+        f.setBody(b);
+        f.w.appendSlice(g.a, prologue) catch oom();
+        for (b.params) |p| {
+            const l = b.locals[p];
+            f.text[p] = if (l.kind == .param_mut) g.fmt("(*{s})", .{f.cName(p)}) else f.cName(p);
+            f.line("(void){s};", .{f.cName(p)});
+        }
+        for (b.captures) |k| f.text[k.inner] = g.fmt("env->c{d}", .{k.inner});
+        f.pushFrame();
+        for (b.requires) |r| f.contract(r, "a `requires` contract is broken");
+        const v = f.expr(b.body);
+        if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v));
+        f.popFrame(false);
+        g.put(&g.bodies, "{s} {{\n{s}}}\n\n", .{ header, f.w.items });
+    }
+
+    fn paramList(g: *Gen, b: *const tir.Body, first: []const u8) []const u8 {
+        var ps: Buf = .empty;
+        ps.appendSlice(g.a, first) catch oom();
+        for (b.params) |p| {
+            const l = b.locals[p];
+            if (ps.items.len > 0) g.put(&ps, ", ", .{});
+            g.put(&ps, "{s}{s} {s}_{d}", .{ g.cType(l.ty), if (l.kind == .param_mut) " *" else "", cleanName(g.a, l.name), p });
+        }
+        return if (ps.items.len == 0) "void" else ps.items;
+    }
+
+    fn constant(g: *Gen, id: u32) []const u8 {
+        const name = g.fmt("c{d}", .{id});
+        if ((g.consts.getOrPut(g.a, id) catch oom()).found_existing) return name;
+        const k = g.s.consts.items[id];
+        g.put(&g.decls, "static {s} c{d}; // {s}\n", .{ g.cType(k.ty), id, k.name });
+        return name;
+    }
+
+    /// Constants in an order where each comes after those it needs, also through functions.
+    fn order(g: *Gen, id: u32, seen: *std.AutoHashMapUnmanaged(u32, void), seen_fns: *std.AutoHashMapUnmanaged(u32, void)) void {
+        if ((seen.getOrPut(g.a, id) catch oom()).found_existing) return;
+        _ = g.constant(id);
+        var ctx: Deps = .{ .g = g, .seen = seen, .seen_fns = seen_fns };
+        walk(g.s.consts.items[id].body.?.body, &ctx);
+        g.const_order.append(g.a, id) catch oom();
+    }
+
+    const Deps = struct {
+        g: *Gen,
+        seen: *std.AutoHashMapUnmanaged(u32, void),
+        seen_fns: *std.AutoHashMapUnmanaged(u32, void),
+
+        pub fn visit(d: *Deps, n: *const Node) bool {
+            switch (n.kind) {
+                .const_ => |id| d.g.order(id, d.seen, d.seen_fns),
+                .call => |c| d.function(c.inst),
+                .fn_ref => |id| d.function(id),
+                else => {},
+            }
+            return true;
+        }
+
+        fn function(d: *Deps, id: u32) void {
+            if ((d.seen_fns.getOrPut(d.g.a, id) catch oom()).found_existing) return;
+            check.ensure(d.g.s, id);
+            if (d.g.s.insts.items[id].body) |b| walk(b.body, d);
+        }
+    };
+
+    fn drain(g: *Gen) void {
+        while (g.queue.pop()) |id| {
+            const in = g.s.insts.items[id];
+            const b = in.body orelse continue;
+            const f = g.s.fns.items[in.fn_];
+            g.body(b, g.fmt("static {s}{s} {s}({s})", .{ if (f.ret == .never) "_Noreturn " else "", g.retType(b.ret), g.symbol(id), g.paramList(b, "") }), "", false);
+        }
+    }
+
+    fn program(g: *Gen, o: Options) void {
+        const s = g.s;
+        g.types_out.appendSlice(g.a, "") catch oom();
+        var main: Buf = .empty;
+        const err_text = struct {
+            fn get(gg: *Gen, t: Type) []const u8 {
+                return gg.fmt("SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0, {s}, false);", .{gg.desc(t)});
+            }
+        };
+        if (o.tests) {
+            var table: Buf = .empty;
+            for (s.tests.items, 0..) |t, i| {
+                if (s.modules[t.module].package != s.modules[s.root].package) continue;
+                if (o.filter) |x| if (std.mem.indexOf(u8, t.title, x) == null and std.mem.indexOf(u8, s.modules[t.module].name, x) == null) continue;
+                const b = t.body orelse continue;
+                const ret = g.cType(b.ret);
+                g.put(&g.protos, "static {s} test_{d}(void);\nstatic void run_{d}(void);\n", .{ ret, i, i });
+                // The body gives nothing; `?` gives the error.
+                var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+                f.setBody(b);
+                f.pushFrame();
+                _ = f.expr(b.body);
+                if (b.body.ty != .never) f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
+                f.popFrame(false);
+                f.is_test = true;
+                g.put(&g.bodies, "static {s} test_{d}(void) {{\n{s}}}\n", .{ ret, i, f.w.items });
+                g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); exit(1); }}\n}}\n", .{ i, ret, i, err_text.get(g, s.error_) });
+                const p = s.diags.pos(t.decl.span.file, t.decl.span.start);
+                g.put(&table, "    {{{s}, {s}, run_{d}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i });
+            }
+            g.put(&main, "static const SqTest tests[] = {{\n{s}    {{0, 0, 0}},\n}};\n\nint main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}}\n", .{table.items});
+        } else {
+            const id = s.inst(s.main.?, &.{});
+            const name = g.function(id);
+            const ret = s.fns.items[s.main.?].ret;
+            g.put(&main, "int main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n", .{});
+            if (ret == .i64) {
+                g.put(&main, "    int64_t r = {s}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n", .{name});
+            } else if (s.adtOf(ret)) |a| {
+                g.put(&main, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); return sq_finish(1); }}\n", .{ g.cType(ret), name, err_text.get(g, a.args[1]) });
+                if (a.args[0] == .i64) g.put(&main, "    return sq_finish(r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int)r.u.v0.p0 : 255);\n", .{}) else g.put(&main, "    return sq_finish(0);\n", .{});
+            } else g.put(&main, "    {s}();\n    return sq_finish(0);\n", .{name});
+            g.put(&main, "}}\n", .{});
+        }
+        g.drain();
+        // Constants may need functions, which may need constants.
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var seen_fns: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var init: Buf = .empty;
+        var i: usize = 0;
+        var k: usize = 0;
+        while (k < g.consts.count()) : (k += 1) {
+            g.order(g.consts.keys()[k], &seen, &seen_fns);
+            while (i < g.const_order.items.len) : (i += 1) {
+                const id = g.const_order.items[i];
+                const b = s.consts.items[id].body.?;
+                var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+                f.setBody(b);
+                f.pushFrame();
+                f.line("c{d} = {s};", .{ id, f.take(f.expr(b.body)) });
+                f.popFrame(true);
+                g.put(&g.protos, "static void init_c{d}(void);\n", .{id});
+                g.put(&g.bodies, "static void init_c{d}(void) {{\n{s}}}\n", .{ id, f.w.items });
+                g.put(&init, "    init_c{d}();\n", .{id});
+            }
+            g.drain();
+        }
+        g.put(&g.protos, "static void init_constants(void);\n", .{});
+        g.put(&g.bodies, "static void init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
+    }
+};
+
+fn cleanName(a: std.mem.Allocator, name: []const u8) []const u8 {
+    _ = a;
+    return name;
+}
+
+// ---- looking through the tree
+
+/// Calls `ctx.visit` for every expression below and including `n`, closures' bodies too. Goes no
+/// deeper where it returns false.
+fn walk(n: *const Node, ctx: anytype) void {
+    if (!ctx.visit(n)) return;
+    switch (n.kind) {
+        .bad, .unit, .int, .float, .bool_, .str, .local, .const_, .fn_ref, .break_, .continue_ => {},
+        .field => |f| walk(f.obj, ctx),
+        .index => |x| {
+            walk(x.obj, ctx);
+            walk(x.index, ctx);
+        },
+        .cell, .neg, .not, .bit_not => |x| walk(x, ctx),
+        .call => |c| for (c.args) |a| walk(a.node, ctx),
+        .call_value => |c| {
+            walk(c.callee, ctx);
+            for (c.args) |a| walk(a.node, ctx);
+        },
+        .lambda => |b| walk(b.body, ctx),
+        .struct_new => |fs| for (fs) |f| walk(f.node, ctx),
+        .enum_new => |e| for (e.args) |x| walk(x, ctx),
+        .vec_new => |xs| for (xs) |x| walk(x, ctx),
+        .binary => |b| {
+            walk(b.lhs, ctx);
+            walk(b.rhs, ctx);
+        },
+        .and_, .or_ => |b| {
+            walk(b.lhs, ctx);
+            walk(b.rhs, ctx);
+        },
+        .coalesce => |b| {
+            walk(b.value, ctx);
+            walk(b.other, ctx);
+        },
+        .convert => |c| walk(c.node, ctx),
+        .interp => |ps| for (ps) |p| if (p == .node) walk(p.node, ctx),
+        .try_ => |t| walk(t.value, ctx),
+        .block => |b| {
+            for (b.stmts) |s| walkStmt(s, ctx);
+            if (b.value) |v| walk(v, ctx);
+        },
+        .if_ => |f| {
+            for (f.conds) |c| walk(c.node, ctx);
+            walk(f.then, ctx);
+            if (f.else_) |e| walk(e, ctx);
+        },
+        .match_ => |m| {
+            walk(m.subject, ctx);
+            for (m.arms) |a| {
+                if (a.guard) |g| walk(g, ctx);
+                walk(a.body, ctx);
+            }
+        },
+        .return_ => |r| if (r) |x| walk(x, ctx),
+    }
+}
+
+fn walkStmt(s: tir.Stmt, ctx: anytype) void {
+    switch (s) {
+        .let_ => |l| walk(l.value, ctx),
+        .let_pattern => |l| {
+            walk(l.value, ctx);
+            if (l.else_) |e| walk(e, ctx);
+        },
+        .assign => |a| {
+            if (@hasDecl(@TypeOf(ctx.*), "assigned")) ctx.assigned(a.target);
+            walk(a.target, ctx);
+            walk(a.value, ctx);
+        },
+        .expr, .defer_ => |e| walk(e, ctx),
+        .while_ => |w| {
+            for (w.conds) |c| walk(c.node, ctx);
+            walk(w.body, ctx);
+        },
+        .for_range => |f| {
+            walk(f.from, ctx);
+            walk(f.to, ctx);
+            walk(f.body, ctx);
+        },
+        .for_each => |f| {
+            walk(f.iter, ctx);
+            walk(f.body, ctx);
+        },
+    }
+}
+
+fn root(n: *const Node) ?u32 {
+    return switch (n.kind) {
+        .local => |i| i,
+        .field => |f| root(f.obj),
+        .index => |x| root(x.obj),
+        else => null,
+    };
+}
+
+/// Whether anything in there can change the variable. Without references, only an assignment to it
+/// or a `mut` argument rooted in it can.
+const Mutates = struct {
+    id: u32,
+    found: bool = false,
+
+    fn check_(n: *const Node, id: u32) bool {
+        var m: Mutates = .{ .id = id };
+        walk(n, &m);
+        return m.found;
+    }
+
+    pub fn visit(m: *Mutates, n: *const Node) bool {
+        switch (n.kind) {
+            .call => |c| m.args(c.args),
+            .call_value => |c| m.args(c.args),
+            // Closures hold copies.
+            .lambda => return false,
+            else => {},
+        }
+        return !m.found;
+    }
+
+    fn args(m: *Mutates, list: []const tir.Arg) void {
+        for (list) |a| if (a.is_mut and root(a.node) == m.id) {
+            m.found = true;
+        };
+    }
+
+    pub fn assigned(m: *Mutates, target: *const Node) void {
+        if (root(target) == m.id) m.found = true;
+    }
+};
+
+/// Whether it is only reading and arithmetic, so that it can run late.
+const Quiet = struct {
+    loud: bool = false,
+
+    fn check_(n: *const Node) bool {
+        var q: Quiet = .{};
+        walk(n, &q);
+        return !q.loud;
+    }
+
+    pub fn visit(q: *Quiet, n: *const Node) bool {
+        switch (n.kind) {
+            .bad, .unit, .int, .float, .bool_, .str, .local, .const_, .fn_ref, .field, .index, .neg, .not, .bit_not, .binary, .and_, .or_, .convert, .cell => {},
+            else => q.loud = true,
+        }
+        return !q.loud;
+    }
+};
+
+const Count = struct {
+    id: u32,
+    n: u32 = 0,
+    in_lambda: bool = false,
+
+    pub fn visit(c: *Count, n: *const Node) bool {
+        switch (n.kind) {
+            .local => |i| if (i == c.id) {
+                c.n += 1;
+            },
+            .lambda => |b| {
+                for (b.captures) |k| if (k.outer == c.id) {
+                    c.n += 1;
+                };
+                return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+};
+
+// ---- one function
+
+const Val = struct {
+    code: []const u8,
+    ty: Type,
+    /// A C variable listed in a frame.
+    owned: bool = false,
+    /// Reading it again gives the same without work: a variable or a literal.
+    cheap: bool = false,
+};
+
+const Cleanup = union(enum) { drop: struct { name: []const u8, ty: Type }, defer_: *const Node };
+
+const Fun = struct {
+    g: *Gen,
+    body: *const tir.Body,
+    ret: Type,
+    w: Buf = .empty,
+    frames: std.ArrayList(std.ArrayList(Cleanup)) = .empty,
+    /// How many frames were there when the loop's body began.
+    loops: std.ArrayList(usize) = .empty,
+    /// How each variable is read in C.
+    text: [][]const u8 = &.{},
+    n: u32 = 0,
+    is_test: bool = false,
+    in_defer: u32 = 0,
+
+    fn setBody(f: *Fun, b: *const tir.Body) void {
+        f.body = b;
+        f.text = f.g.a.alloc([]const u8, b.locals.len) catch oom();
+        for (0..b.locals.len) |i| f.text[i] = f.cName(@intCast(i));
+    }
+
+    fn cName(f: *Fun, id: u32) []const u8 {
+        return f.g.fmt("{s}_{d}", .{ f.body.locals[id].name, id });
+    }
+
+    fn line(f: *Fun, comptime fm: []const u8, args: anytype) void {
+        for (0..f.frames.items.len) |_| f.w.appendSlice(f.g.a, "    ") catch oom();
+        if (f.frames.items.len == 0) f.w.appendSlice(f.g.a, "    ") catch oom();
+        f.g.put(&f.w, fm ++ "\n", args);
+    }
+
+    fn temp(f: *Fun) []const u8 {
+        f.n += 1;
+        return f.g.fmt("t{d}", .{f.n});
+    }
+
+    fn site(f: *Fun, span: ast.Span) []const u8 {
+        return f.g.site(span, f.body.name);
+    }
+
+    // ---- frames
+
+    fn pushFrame(f: *Fun) void {
+        f.frames.append(f.g.a, .empty) catch oom();
+    }
+
+    fn popFrame(f: *Fun, reached: bool) void {
+        if (reached) f.unwind(f.frames.items.len - 1);
+        _ = f.frames.pop();
+    }
+
+    /// Code that leaves every frame from the innermost down to `depth`.
+    fn unwind(f: *Fun, depth: usize) void {
+        var i = f.frames.items.len;
+        while (i > depth) {
+            i -= 1;
+            var j = f.frames.items[i].items.len;
+            while (j > 0) {
+                j -= 1;
+                switch (f.frames.items[i].items[j]) {
+                    .drop => |d| f.line("{s}", .{f.g.dropText(d.ty, d.name)}),
+                    .defer_ => |n| {
+                        f.line("{{ // defer", .{});
+                        f.pushFrame();
+                        _ = f.expr(n);
+                        f.popFrame(true);
+                        f.line("}}", .{});
+                    },
+                }
+            }
+        }
+    }
+
+    fn own(f: *Fun, name: []const u8, ty: Type) void {
+        if (!f.g.managed(ty)) return;
+        f.frames.items[f.frames.items.len - 1].append(f.g.a, .{ .drop = .{ .name = name, .ty = ty } }) catch oom();
+    }
+
+    fn disown(f: *Fun, name: []const u8) void {
+        var i = f.frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            const items = &f.frames.items[i];
+            var j = items.items.len;
+            while (j > 0) {
+                j -= 1;
+                if (items.items[j] == .drop and std.mem.eql(u8, items.items[j].drop.name, name)) {
+                    _ = items.orderedRemove(j);
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- values
+
+    /// A new variable that owns the value given.
+    fn owned(f: *Fun, ty: Type, code: []const u8) Val {
+        const t = f.temp();
+        f.line("{s} {s} = {s};", .{ f.g.cType(ty), t, code });
+        f.own(t, ty);
+        return .{ .code = t, .ty = ty, .owned = f.g.managed(ty), .cheap = true };
+    }
+
+    /// C text whose count the caller now holds and must store at once.
+    fn take(f: *Fun, v: Val) []const u8 {
+        if (v.owned) {
+            f.disown(v.code);
+            return v.code;
+        }
+        if (!f.g.managed(v.ty)) return v.code;
+        const t = f.temp();
+        f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
+        f.line("{s}", .{f.g.retainText(v.ty, t)});
+        return t;
+    }
+
+    /// The same, for a value that ends the block or function: a variable about to go away is moved.
+    fn takeLeaving(f: *Fun, n: *const Node, v: Val) []const u8 {
+        if (v.owned or !f.g.managed(v.ty) or !f.movable(n)) return f.take(v);
+        const t = f.temp();
+        f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
+        f.line("memset(&{s}, 0, sizeof {s});", .{ v.code, v.code });
+        return t;
+    }
+
+    fn movable(f: *Fun, n: *const Node) bool {
+        if (n.kind == .block) if (n.kind.block.value) |v| return f.movable(v);
+        if (n.kind != .local or f.body.locals[n.kind.local].kind != .let_) return false;
+        for (f.frames.items) |fr| for (fr.items) |c| if (c == .defer_) return false;
+        return true;
+    }
+
+    /// The value in a variable of its own, listed in the current frame.
+    fn keep(f: *Fun, v: Val) Val {
+        if (v.owned) return v;
+        const code = f.take(v);
+        if (!f.g.managed(v.ty)) return f.owned(v.ty, code);
+        f.own(code, v.ty);
+        return .{ .code = code, .ty = v.ty, .owned = true, .cheap = true };
+    }
+
+    /// Makes sure the value read here is still the same after `later` has run.
+    fn steady(f: *Fun, n: *const Node, v: Val, later: []const *const Node) Val {
+        if (v.owned) return v;
+        const loud = for (later) |x| {
+            if (!Quiet.check_(x)) break true;
+        } else false;
+        if (!loud) return v;
+        if (!f.g.managed(v.ty)) {
+            return switch (n.kind) {
+                .int, .float, .bool_, .str, .unit => v,
+                else => f.owned(v.ty, v.code),
+            };
+        }
+        if (n.kind == .str or n.kind == .const_) return v;
+        const r = root(n) orelse return f.keep(v);
+        for (later) |x| if (Mutates.check_(x, r)) return f.keep(v);
+        return v;
+    }
+
+    fn contract(f: *Fun, n: *const Node, what: []const u8) void {
+        f.line("{{", .{});
+        f.pushFrame();
+        const v = f.expr(n);
+        f.line("if (SQ_UNLIKELY(!{s})) sq_trap({s}, \"{s}\");", .{ v.code, f.site(n.span), what });
+        f.popFrame(true);
+        f.line("}}", .{});
+    }
+
+    /// Leaves the function. `code` is owned.
+    fn ret_(f: *Fun, code: ?[]const u8) void {
+        var name: []const u8 = "";
+        if (code) |c| {
+            name = f.temp();
+            f.line("{s} {s} = {s};", .{ f.g.cType(f.ret), name, c });
+        }
+        f.unwind(0);
+        if (f.body.ensures.len > 0) {
+            if (f.body.result_local) |r| f.text[r] = name;
+            const saved = f.frames;
+            f.frames = .empty;
+            f.pushFrame();
+            for (f.body.ensures) |e| f.contract(e, "an `ensures` contract is broken");
+            f.frames = saved;
+        }
+        if (code != null) f.line("return {s};", .{name}) else f.line("return;", .{});
+    }
+
+    // ---- places
+
+    /// A place with its indexes worked out, waiting for its address.
+    const Place = union(enum) {
+        local: u32,
+        field: struct { obj: *const Place, index: u32 },
+        elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span },
+        entry: struct { obj: *const Place, key: Val, k: Type, v: Type, span: ast.Span },
+        cell: []const u8,
+    };
+
+    fn prepare(f: *Fun, n: *const Node, later: []const *const Node) *const Place {
+        const p = f.g.a.create(Place) catch oom();
+        p.* = switch (n.kind) {
+            .local => |i| .{ .local = i },
+            .field => |x| .{ .field = .{ .obj = f.prepare(x.obj, later), .index = x.index } },
+            .index => |x| blk: {
+                const obj = f.prepare(x.obj, later);
+                const i = f.expr(x.index);
+                switch (f.g.s.types.kind(x.obj.ty)) {
+                    .vec => |e| break :blk .{ .elem = .{ .obj = obj, .index = if (x.index.kind == .int) i else f.owned(.i64, i.code), .elem = e, .span = n.span } },
+                    .map => |m| {
+                        // The key may sit in the map that is about to be written.
+                        const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.keep(i);
+                        break :blk .{ .entry = .{ .obj = obj, .key = own_key, .k = m.key, .v = m.value, .span = n.span } };
+                    },
+                    else => unreachable,
+                }
+            },
+            .cell => |x| .{ .cell = f.expr(x).code },
+            else => unreachable,
+        };
+        return p;
+    }
+
+    /// A C pointer to the place, all of whose buffers now have one holder.
+    fn address(f: *Fun, p: *const Place, ty: Type) []const u8 {
+        switch (p.*) {
+            .local => |i| return f.g.fmt("(&{s})", .{f.text[i]}),
+            .cell => |h| return f.g.fmt("(({s} *)((SqMutex *){s}.f0)->value)", .{ f.g.cType(ty), h }),
+            .field => |x| return f.g.fmt("(&{s}->f{d})", .{ f.address(x.obj, .unit), x.index }),
+            .elem => |x| {
+                const v = f.address(x.obj, .unit);
+                const t = f.temp();
+                f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
+                return t;
+            },
+            .entry => |x| {
+                const v = f.address(x.obj, .unit);
+                const t = f.temp();
+                f.line("{s} *{s} = sq_map_mut({s}, &{s}, {s}, {s}, {s});", .{ f.g.cType(x.v), t, v, x.key.code, f.g.desc(x.k), f.g.desc(x.v), f.site(x.span) });
+                return t;
+            },
+        }
+    }
+
+    // ---- statements
+
+    fn statement(f: *Fun, s: tir.Stmt) void {
+        const g = f.g;
+        switch (s) {
+            .let_ => |l| {
+                const local = f.body.locals[l.local];
+                const name = f.cName(l.local);
+                f.line("{s} {s};", .{ g.cType(local.ty), name });
+                f.line("{{", .{});
+                f.pushFrame();
+                const v = f.expr(l.value);
+                if (l.value.ty != .never) f.line("{s} = {s};", .{ name, f.take(v) });
+                f.popFrame(l.value.ty != .never);
+                f.line("}}", .{});
+                if (l.value.ty == .never) return;
+                f.line("(void){s};", .{name});
+                f.own(name, local.ty);
+            },
+            .let_pattern => |l| {
+                // What it was taken from stays until the names have their own copies.
+                var names: std.ArrayList(u32) = .empty;
+                f.binds(l.pattern, &names);
+                for (names.items) |b| f.line("{s} {s};", .{ g.cType(f.body.locals[b].ty), f.cName(b) });
+                f.line("{{", .{});
+                f.pushFrame();
+                const v = f.subject(l.value, &.{});
+                if (l.else_) |e| {
+                    f.line("if (!({s})) {{", .{f.matches(l.pattern, v.code)});
+                    f.pushFrame();
+                    _ = f.expr(e);
+                    f.popFrame(false);
+                    f.line("}}", .{});
+                }
+                f.bind(l.pattern, v.code);
+                for (names.items) |b| {
+                    const from = f.text[b];
+                    const name = f.cName(b);
+                    f.line("{s} = {s};", .{ name, from });
+                    f.line("{s}", .{g.retainText(f.body.locals[b].ty, name)});
+                    f.text[b] = name;
+                }
+                f.popFrame(true);
+                f.line("}}", .{});
+                for (names.items) |b| {
+                    f.line("(void){s};", .{f.cName(b)});
+                    f.own(f.cName(b), f.body.locals[b].ty);
+                }
+            },
+            .assign => |a| {
+                f.line("{{", .{});
+                f.pushFrame();
+                const place = f.prepare(a.target, &.{a.value});
+                const ty = a.target.ty;
+                var v = f.expr(a.value);
+                if (a.value.ty == .never) {
+                    f.popFrame(false);
+                    f.line("}}", .{});
+                    return;
+                }
+                if (a.op) |op| {
+                    if (ty == .str) {
+                        // `s += s[1..3]`: the text added may live in the buffer that grows.
+                        if (!v.owned and a.value.kind != .str and root(a.value) != null and root(a.value) == root(a.target)) v = f.keep(v);
+                        f.line("sq_str_append({s}, {s});", .{ f.address(place, ty), v.code });
+                    } else {
+                        const x = f.owned(ty, v.code);
+                        const p = f.address(place, ty);
+                        if (ty == .f64) f.line("*{s} = *{s} {s} {s};", .{ p, p, opText(op), x.code }) else f.line("*{s} = sq_{s}_{s}(*{s}, {s}, {s});", .{ p, @tagName(op), @tagName(ty), p, x.code, f.site(a.span) });
+                    }
+                } else if (g.managed(ty)) {
+                    const code = f.take(v);
+                    const p = f.address(place, ty);
+                    const old = f.temp();
+                    f.line("{s} {s} = *{s};", .{ g.cType(ty), old, p });
+                    f.line("*{s} = {s};", .{ p, code });
+                    f.line("{s}", .{g.dropText(ty, old)});
+                } else {
+                    const x = if (Quiet.check_(a.value) and place.* == .local) v else f.owned(ty, v.code);
+                    f.line("*{s} = {s};", .{ f.address(place, ty), x.code });
+                }
+                f.popFrame(true);
+                f.line("}}", .{});
+            },
+            .expr => |n| {
+                f.line("{{", .{});
+                f.pushFrame();
+                const v = f.expr(n);
+                if (!v.owned and v.code.len > 0 and n.ty != .unit and n.ty != .never) f.line("(void){s};", .{v.code});
+                f.popFrame(n.ty != .never);
+                f.line("}}", .{});
+            },
+            .while_ => |w| {
+                f.line("for (;;) {{", .{});
+                f.loops.append(g.a, f.frames.items.len) catch oom();
+                const go = f.temp();
+                f.pushFrame();
+                f.line("bool {s} = false;", .{go});
+                f.conditions(w.conds, 0, go, w.body, null);
+                f.line("if (!{s}) break;", .{go});
+                f.popFrame(true);
+                _ = f.loops.pop();
+                f.line("}}", .{});
+            },
+            .for_range => |r| {
+                f.line("{{", .{});
+                f.pushFrame();
+                const from = f.steady(r.from, f.expr(r.from), &.{r.to});
+                const to = f.owned(r.from.ty, f.expr(r.to).code);
+                const i = f.cName(r.local);
+                f.line("for ({s} {s} = {s}; {s} < {s}; {s}++) {{", .{ g.cType(r.from.ty), i, from.code, i, to.code, i });
+                f.loops.append(g.a, f.frames.items.len) catch oom();
+                f.pushFrame();
+                _ = f.expr(r.body);
+                f.popFrame(r.body.ty != .never);
+                _ = f.loops.pop();
+                f.line("}}", .{});
+                f.popFrame(true);
+                f.line("}}", .{});
+            },
+            .for_each => |r| {
+                f.line("{{", .{});
+                f.pushFrame();
+                var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
+                if (!it.cheap) it = f.alias(it);
+                const i = if (r.first != null and g.s.types.kind(r.iter.ty) == .vec) f.cName(r.first.?) else f.temp();
+                switch (g.s.types.kind(r.iter.ty)) {
+                    .vec => |e| {
+                        f.line("for (int64_t {s} = 0; {s} < sq_vec_len({s}); {s}++) {{", .{ i, i, it.code, i });
+                        if (r.second) |x| f.text[x] = g.fmt("(({s} *){s}->data)[{s}]", .{ g.cType(e), it.code, i });
+                    },
+                    .map => |m| {
+                        f.line("for (int64_t {s} = 0; {s} < sq_map_len({s}); {s}++) {{", .{ i, i, it.code, i });
+                        if (r.first) |x| f.text[x] = g.fmt("(*({s} *)sq_map_key({s}, {s}))", .{ g.cType(m.key), it.code, i });
+                        if (r.second) |x| f.text[x] = g.fmt("(*({s} *)sq_map_value({s}, {s}))", .{ g.cType(m.value), it.code, i });
+                    },
+                    else => unreachable,
+                }
+                f.loops.append(g.a, f.frames.items.len) catch oom();
+                f.pushFrame();
+                _ = f.expr(r.body);
+                f.popFrame(r.body.ty != .never);
+                _ = f.loops.pop();
+                f.line("}}", .{});
+                f.popFrame(true);
+                f.line("}}", .{});
+            },
+            .defer_ => |n| f.frames.items[f.frames.items.len - 1].append(g.a, .{ .defer_ = n }) catch oom(),
+        }
+    }
+
+    /// The value read once; still borrowed.
+    fn alias(f: *Fun, v: Val) Val {
+        const t = f.temp();
+        f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
+        return .{ .code = t, .ty = v.ty, .cheap = true };
+    }
+
+    /// What a pattern looks into: an owned variable, or a pointer to where it is.
+    fn subject(f: *Fun, n: *const Node, later: []const *const Node) Val {
+        const v = f.steady(n, f.expr(n), later);
+        if (v.owned or v.cheap) return v;
+        if (root(n) != null and n.kind != .local) {
+            const t = f.temp();
+            f.line("const {s} *{s} = &{s};", .{ f.g.cType(n.ty), t, v.code });
+            return .{ .code = f.g.fmt("(*{s})", .{t}), .ty = n.ty, .cheap = true };
+        }
+        if (n.kind == .local) return v;
+        return f.alias(v);
+    }
+
+    /// Nested `if`s for the conditions, with the body inside, where what they bound is still there.
+    fn conditions(f: *Fun, conds: []const tir.Cond, i: usize, go: []const u8, then: *const Node, out: ?[]const u8) void {
+        if (i == conds.len) {
+            f.line("{s} = true;", .{go});
+            f.into(then, out);
+            return;
+        }
+        const c = conds[i];
+        f.line("{{", .{});
+        f.pushFrame();
+        if (c.pattern) |p| {
+            // Everything after it can see the names, so it may not change under them.
+            var later: std.ArrayList(*const Node) = .empty;
+            for (conds[i + 1 ..]) |x| later.append(f.g.a, x.node) catch oom();
+            later.append(f.g.a, then) catch oom();
+            const v = f.subject(c.node, later.items);
+            f.line("if ({s}) {{", .{f.matches(p, v.code)});
+            f.bind(p, v.code);
+        } else f.line("if ({s}) {{", .{f.expr(c.node).code});
+        f.pushFrame();
+        f.conditions(conds, i + 1, go, then, out);
+        f.popFrame(then.ty != .never);
+        f.line("}}", .{});
+        f.popFrame(true);
+        f.line("}}", .{});
+    }
+
+    /// Runs `n` and stores its value, owned, in `out`.
+    fn into(f: *Fun, n: *const Node, out: ?[]const u8) void {
+        const v = f.expr(n);
+        if (n.ty == .never) return;
+        if (out) |r| f.line("{s} = {s};", .{ r, f.take(v) });
+    }
+
+    // ---- patterns
+
+    fn matches(f: *Fun, p: *const tir.Pattern, at: []const u8) []const u8 {
+        const g = f.g;
+        switch (p.kind) {
+            .wildcard, .bind => return "true",
+            .int => |v| return g.fmt("{s} == {s}", .{ at, g.intLit(v, p.ty) }),
+            .bool_ => |b| return if (b) at else g.fmt("!{s}", .{at}),
+            .str => |s| return g.fmt("sq_str_eq({s}, {s})", .{ at, g.strLit(s) }),
+            .or_ => |alts| {
+                var out: Buf = .empty;
+                for (alts, 0..) |a, i| g.put(&out, "{s}({s})", .{ if (i > 0) " || " else "", f.matches(a, at) });
+                return g.fmt("({s})", .{out.items});
+            },
+            .variant => |v| {
+                var out: Buf = .empty;
+                g.put(&out, "{s}.tag == {d}", .{ at, v.index });
+                for (v.args, 0..) |a, i| {
+                    const m = f.matches(a, f.payloadAt(p.ty, v.index, i, at));
+                    if (!std.mem.eql(u8, m, "true")) g.put(&out, " && {s}", .{m});
+                }
+                return out.items;
+            },
+            .struct_ => |fs| {
+                var out: Buf = .empty;
+                for (fs) |x| {
+                    const m = f.matches(x.pattern, g.fmt("{s}.f{d}", .{ at, x.index }));
+                    if (!std.mem.eql(u8, m, "true")) g.put(&out, "{s}{s}", .{ if (out.items.len > 0) " && " else "", m });
+                }
+                return if (out.items.len == 0) "true" else out.items;
+            },
+        }
+    }
+
+    fn payloadAt(f: *Fun, enum_: Type, variant: usize, i: usize, at: []const u8) []const u8 {
+        const p = f.g.payload(enum_, variant)[i];
+        _ = f.g.cType(enum_);
+        return f.g.fmt("{s}.u.v{d}.p{d}{s}", .{ at, variant, i, if (f.g.boxed(enum_, p)) "->v" else "" });
+    }
+
+    fn bind(f: *Fun, p: *const tir.Pattern, at: []const u8) void {
+        switch (p.kind) {
+            .bind => |id| f.text[id] = at,
+            .variant => |v| for (v.args, 0..) |a, i| f.bind(a, f.payloadAt(p.ty, v.index, i, at)),
+            .struct_ => |fs| for (fs) |x| f.bind(x.pattern, f.g.fmt("{s}.f{d}", .{ at, x.index })),
+            else => {},
+        }
+    }
+
+    fn binds(f: *Fun, p: *const tir.Pattern, out: *std.ArrayList(u32)) void {
+        switch (p.kind) {
+            .bind => |id| out.append(f.g.a, id) catch oom(),
+            .variant => |v| for (v.args) |a| f.binds(a, out),
+            .struct_ => |fs| for (fs) |x| f.binds(x.pattern, out),
+            else => {},
+        }
+    }
+
+    // ---- expressions
+
+    fn plain(ty: Type, code: []const u8) Val {
+        return .{ .code = code, .ty = ty };
+    }
+
+    fn expr(f: *Fun, n: *const Node) Val {
+        const g = f.g;
+        const s = g.s;
+        switch (n.kind) {
+            .bad => return plain(n.ty, "0"),
+            .unit => return .{ .code = "0", .ty = .unit, .cheap = true },
+            .int => |v| return .{ .code = g.intLit(v, n.ty), .ty = n.ty, .cheap = true },
+            .float => |v| return .{ .code = if (std.math.isFinite(v)) g.fmt("({x})", .{v}) else "NAN", .ty = .f64, .cheap = true },
+            .bool_ => |v| return .{ .code = if (v) "true" else "false", .ty = .bool_, .cheap = true },
+            .str => |v| return .{ .code = g.strLit(v), .ty = .str },
+            .local => |id| return .{ .code = f.text[id], .ty = n.ty, .cheap = true },
+            .const_ => |id| return .{ .code = g.constant(id), .ty = n.ty, .cheap = true },
+            .field => |x| {
+                const o = f.expr(x.obj);
+                return plain(n.ty, g.fmt("{s}.f{d}", .{ o.code, x.index }));
+            },
+            .cell => |x| return plain(n.ty, g.fmt("(*({s} *)((SqMutex *){s}.f0)->value)", .{ g.cType(n.ty), f.expr(x).code })),
+            .index => |x| {
+                const o = f.steady(x.obj, f.expr(x.obj), &.{x.index});
+                const i = f.expr(x.index);
+                switch (s.types.kind(x.obj.ty)) {
+                    .vec => |e| {
+                        const c = g.cType(e);
+                        return plain(n.ty, g.fmt("(*({s} *)sq_vec_at({s}, {s}, sizeof({s}), {s}))", .{ c, o.code, i.code, c, f.site(n.span) }));
+                    },
+                    .map => |m| {
+                        const k = if (i.cheap and x.index.kind == .local) i else if (i.owned) i else f.alias(i);
+                        return plain(n.ty, g.fmt("(*({s} *)sq_map_at({s}, &{s}, {s}, {s}))", .{ g.cType(m.value), o.code, k.code, g.desc(m.key), f.site(n.span) }));
+                    },
+                    else => unreachable,
+                }
+            },
+            .call => |c| return f.call(n, c.inst, c.args),
+            .call_value => |c| {
+                // The function itself is the first argument.
+                var later: std.ArrayList(*const Node) = .empty;
+                for (c.args) |a| later.append(g.a, a.node) catch oom();
+                var callee = f.steady(c.callee, f.expr(c.callee), later.items);
+                if (!callee.owned) {
+                    const r = root(c.callee);
+                    const hit = for (c.args) |a| {
+                        if (a.is_mut and r != null and root(a.node) == r) break true;
+                    } else false;
+                    callee = if (hit) f.keep(callee) else f.alias(callee);
+                }
+                const args = f.arguments(c.args);
+                var ps: Buf = .empty;
+                var as: Buf = .empty;
+                for (c.args, args) |a, code| {
+                    g.put(&ps, ", {s}{s}", .{ g.cType(a.node.ty), if (a.is_mut) " *" else "" });
+                    g.put(&as, ", {s}", .{code});
+                }
+                return f.result(n, g.fmt("(({s} (*)(SqEnv *{s})){s}.fn)({s}.env{s})", .{ g.retType(n.ty), ps.items, callee.code, callee.code, as.items }));
+            },
+            .fn_ref => |id| return plain(n.ty, g.fmt("((SqFn){{(void (*)(void)){s}, 0}})", .{g.thunk(id)})),
+            .lambda => |b| return f.lambda(n, b),
+            .struct_new => |fs| {
+                const c = g.cType(n.ty);
+                const vals = g.a.alloc(Val, fs.len) catch oom();
+                for (fs, vals, 0..) |x, *v, i| {
+                    const later = g.a.alloc(*const Node, fs.len - i - 1) catch oom();
+                    for (fs[i + 1 ..], later) |y, *o| o.* = y.node;
+                    v.* = f.steady(x.node, f.expr(x.node), later);
+                }
+                var out: Buf = .empty;
+                for (fs, vals) |x, v| g.put(&out, "{s}.f{d} = {s}", .{ if (out.items.len > 0) ", " else "", x.index, f.take(v) });
+                if (fs.len == 0) g.put(&out, "0", .{});
+                return f.owned(n.ty, g.fmt("({s}){{ {s} }}", .{ c, out.items }));
+            },
+            .enum_new => |e| {
+                const c = g.cType(n.ty);
+                if (e.args.len == 0) return .{ .code = g.fmt("(({s}){{ .tag = {d} }})", .{ c, e.variant }), .ty = n.ty };
+                const vals = g.a.alloc(Val, e.args.len) catch oom();
+                for (e.args, vals, 0..) |x, *v, i| v.* = f.steady(x, f.expr(x), e.args[i + 1 ..]);
+                var out: Buf = .empty;
+                const ps = g.payload(n.ty, e.variant);
+                for (vals, ps, 0..) |v, p, i| {
+                    var code = f.take(v);
+                    if (g.boxed(n.ty, p)) {
+                        const b = f.temp();
+                        f.line("struct B{d} *{s} = sq_alloc(sizeof *{s});", .{ @intFromEnum(p), b, b });
+                        f.line("{s}->h.rc = 1;", .{b});
+                        f.line("{s}->v = {s};", .{ b, code });
+                        code = b;
+                    }
+                    g.put(&out, ", .u.v{d}.p{d} = {s}", .{ e.variant, i, code });
+                }
+                return f.owned(n.ty, g.fmt("({s}){{ .tag = {d}{s} }}", .{ c, e.variant, out.items }));
+            },
+            .vec_new => |xs| {
+                if (xs.len == 0) return .{ .code = "((SqVec *)0)", .ty = n.ty, .cheap = true };
+                const e = s.types.kind(n.ty).vec;
+                const v = f.owned(n.ty, g.fmt("sq_vec_with({d}, {s})", .{ xs.len, g.desc(e) }));
+                for (xs, 0..) |x, i| {
+                    f.line("{{", .{});
+                    f.pushFrame();
+                    const code = f.take(f.expr(x));
+                    f.line("(({s} *){s}->data)[{d}] = {s};", .{ g.cType(e), v.code, i, code });
+                    f.line("{s}->len = {d};", .{ v.code, i + 1 });
+                    f.popFrame(true);
+                    f.line("}}", .{});
+                }
+                return v;
+            },
+            .neg => |x| {
+                const v = f.expr(x);
+                if (n.ty == .f64) return plain(.f64, g.fmt("(-{s})", .{v.code}));
+                return plain(n.ty, g.fmt("sq_neg_{s}({s}, {s})", .{ @tagName(n.ty), v.code, f.site(n.span) }));
+            },
+            .not => |x| return plain(.bool_, g.fmt("(!{s})", .{f.expr(x).code})),
+            .bit_not => |x| return plain(n.ty, g.fmt("(({s})~{s})", .{ g.cType(n.ty), f.expr(x).code })),
+            .binary => |b| return f.binary(n, b.op, b.lhs, b.rhs),
+            .and_, .or_ => |b| {
+                const is_and = n.kind == .and_;
+                if (Quiet.check_(b.rhs)) {
+                    const l = f.expr(b.lhs);
+                    return plain(.bool_, g.fmt("({s} {s} {s})", .{ l.code, if (is_and) "&&" else "||", f.expr(b.rhs).code }));
+                }
+                const t = f.temp();
+                f.line("bool {s} = {s};", .{ t, f.expr(b.lhs).code });
+                f.line("if ({s}{s}) {{", .{ if (is_and) "" else "!", t });
+                f.pushFrame();
+                const r = f.expr(b.rhs);
+                if (b.rhs.ty != .never) f.line("{s} = {s};", .{ t, r.code });
+                f.popFrame(b.rhs.ty != .never);
+                f.line("}}", .{});
+                return .{ .code = t, .ty = .bool_, .cheap = true };
+            },
+            .coalesce => |c| {
+                const t = f.temp();
+                f.line("{s} {s};", .{ g.cType(n.ty), t });
+                f.line("{{", .{});
+                f.pushFrame();
+                const v = f.subject(c.value, &.{});
+                // `a ?? b` where `b` may be empty too gives the whole of `a`.
+                const whole = c.value.ty == n.ty;
+                f.line("if ({s}.tag == 0) {{", .{v.code});
+                f.pushFrame();
+                const inner = if (whole) v.code else f.payloadAt(c.value.ty, 0, 0, v.code);
+                f.line("{s} = {s};", .{ t, inner });
+                f.line("{s}", .{g.retainText(n.ty, t)});
+                f.popFrame(true);
+                f.line("}} else {{", .{});
+                f.pushFrame();
+                f.into(c.other, t);
+                f.popFrame(c.other.ty != .never);
+                f.line("}}", .{});
+                f.popFrame(true);
+                f.line("}}", .{});
+                f.own(t, n.ty);
+                return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+            },
+            .convert => |c| {
+                const v = f.expr(c.node);
+                const from = c.node.ty;
+                if (n.ty == from) return v;
+                if (n.ty == .f64) return plain(.f64, g.fmt("((double){s})", .{v.code}));
+                if (c.wrap and from != .f64) return plain(n.ty, g.fmt("(({s}){s})", .{ g.cType(n.ty), v.code }));
+                const suffix: []const u8 = if (from == .f64) "f" else if (from.isSigned()) "s" else "u";
+                // No check where every value fits.
+                if (from != .f64 and (n.ty.bits() > from.bits() and (n.ty.isSigned() or !from.isSigned()))) return plain(n.ty, g.fmt("(({s}){s})", .{ g.cType(n.ty), v.code }));
+                return plain(n.ty, g.fmt("sq_to_{s}_{s}({s}, {s})", .{ @tagName(n.ty), suffix, v.code, f.site(n.span) }));
+            },
+            .interp => |parts| {
+                const vals = g.a.alloc(Val, parts.len) catch oom();
+                for (parts, vals, 0..) |p, *v, i| if (p == .node) {
+                    var later: std.ArrayList(*const Node) = .empty;
+                    for (parts[i + 1 ..]) |q| if (q == .node) later.append(g.a, q.node) catch oom();
+                    v.* = f.steady(p.node, f.expr(p.node), later.items);
+                };
+                const t = f.temp();
+                f.line("SqStr {s} = {{0}};", .{t});
+                for (parts, vals) |p, v| switch (p) {
+                    .text => |x| f.line("sq_str_append(&{s}, {s});", .{ t, g.strLit(x) }),
+                    .node => |x| f.showInto(t, x.ty, v),
+                };
+                f.own(t, .str);
+                return .{ .code = t, .ty = .str, .owned = true, .cheap = true };
+            },
+            .try_ => |t| return f.try_(n, t.value, t.convert),
+            .block => |b| {
+                if (b.value == null) {
+                    f.pushFrame();
+                    for (b.stmts) |st| f.statement(st);
+                    f.popFrame(n.ty != .never);
+                    return .{ .code = "0", .ty = .unit, .cheap = true };
+                }
+                const t = f.temp();
+                f.line("{s} {s};", .{ g.cType(n.ty), t });
+                f.line("{{", .{});
+                f.pushFrame();
+                for (b.stmts) |st| f.statement(st);
+                const v = f.expr(b.value.?);
+                f.line("{s} = {s};", .{ t, f.takeLeaving(b.value.?, v) });
+                f.popFrame(true);
+                f.line("}}", .{});
+                f.own(t, n.ty);
+                return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+            },
+            .if_ => |x| {
+                const has = n.ty != .unit and n.ty != .never;
+                const t: ?[]const u8 = if (has) f.temp() else null;
+                if (t) |r| f.line("{s} {s};", .{ g.cType(n.ty), r });
+                if (x.conds.len == 1 and x.conds[0].pattern == null and Quiet.check_(x.conds[0].node)) {
+                    f.line("if ({s}) {{", .{f.expr(x.conds[0].node).code});
+                    f.pushFrame();
+                    f.into(x.then, t);
+                    f.popFrame(x.then.ty != .never);
+                    if (x.else_) |e| {
+                        f.line("}} else {{", .{});
+                        f.pushFrame();
+                        f.into(e, t);
+                        f.popFrame(e.ty != .never);
+                    }
+                    f.line("}}", .{});
+                } else {
+                    const go = f.temp();
+                    f.line("bool {s} = false;", .{go});
+                    f.conditions(x.conds, 0, go, x.then, t);
+                    if (x.else_) |e| {
+                        f.line("if (!{s}) {{", .{go});
+                        f.pushFrame();
+                        f.into(e, t);
+                        f.popFrame(e.ty != .never);
+                        f.line("}}", .{});
+                    } else f.line("(void){s};", .{go});
+                }
+                if (n.ty == .never) f.line("__builtin_unreachable();", .{});
+                if (!has) return .{ .code = "0", .ty = .unit, .cheap = true };
+                f.own(t.?, n.ty);
+                return .{ .code = t.?, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+            },
+            .match_ => |m| {
+                const has = n.ty != .unit and n.ty != .never;
+                const t: ?[]const u8 = if (has) f.temp() else null;
+                if (t) |r| f.line("{s} {s};", .{ g.cType(n.ty), r });
+                f.line("{{", .{});
+                f.pushFrame();
+                var later: std.ArrayList(*const Node) = .empty;
+                for (m.arms) |a| {
+                    if (a.guard) |x| later.append(g.a, x) catch oom();
+                    later.append(g.a, a.body) catch oom();
+                }
+                const v = f.subject(m.subject, later.items);
+                const end = f.temp();
+                const chain = for (m.arms) |a| {
+                    if (a.guard != null) break false;
+                } else true;
+                for (m.arms, 0..) |a, i| {
+                    const last = i + 1 == m.arms.len;
+                    f.line("{s}if ({s}) {{", .{ if (chain and i > 0) "else " else "", if (last and chain) "true" else f.matches(a.pattern, v.code) });
+                    f.bind(a.pattern, v.code);
+                    f.pushFrame();
+                    if (a.guard) |x| {
+                        f.line("if ({s}) {{", .{f.expr(x).code});
+                        f.pushFrame();
+                        f.into(a.body, t);
+                        f.popFrame(a.body.ty != .never);
+                        if (a.body.ty != .never) {
+                            f.unwind(f.frames.items.len - 1);
+                            f.line("goto {s};", .{end});
+                        }
+                        f.line("}}", .{});
+                        f.popFrame(true);
+                    } else {
+                        f.into(a.body, t);
+                        f.popFrame(a.body.ty != .never);
+                        if (!chain and a.body.ty != .never) f.line("goto {s};", .{end});
+                    }
+                    f.line("}}", .{});
+                }
+                if (!chain) {
+                    f.line("__builtin_unreachable();", .{});
+                    f.line("{s}:;", .{end});
+                }
+                f.popFrame(n.ty != .never);
+                f.line("}}", .{});
+                if (n.ty == .never) f.line("__builtin_unreachable();", .{});
+                if (!has) return .{ .code = "0", .ty = .unit, .cheap = true };
+                f.own(t.?, n.ty);
+                return .{ .code = t.?, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+            },
+            .return_ => |r| {
+                if (r) |x| {
+                    const v = f.expr(x);
+                    if (x.ty == .never) return plain(.never, "0");
+                    f.ret_(if (f.ret == .unit or f.ret == .never) null else f.takeLeaving(x, v));
+                } else if (f.g.s.adtOf(f.ret) != null) {
+                    f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{g.cType(f.ret)})); // A test.
+                } else f.ret_(null);
+                return plain(.never, "0");
+            },
+            .break_ => {
+                f.unwind(f.loops.items[f.loops.items.len - 1]);
+                f.line("break;", .{});
+                return plain(.never, "0");
+            },
+            .continue_ => {
+                f.unwind(f.loops.items[f.loops.items.len - 1]);
+                f.line("continue;", .{});
+                return plain(.never, "0");
+            },
+        }
+    }
+
+    fn showInto(f: *Fun, t: []const u8, ty: Type, v: Val) void {
+        const g = f.g;
+        if (ty == .str) return f.line("sq_str_append(&{s}, {s});", .{ t, v.code });
+        if (ty.isInt()) return f.line("sq_show_{s}64(&{s}, {s});", .{ if (ty.isSigned()) "i" else "u", t, v.code });
+        if (ty == .f64) return f.line("sq_show_f64(&{s}, {s});", .{ t, v.code });
+        const a = if (v.owned or v.cheap and ty != .unit and v.code[0] != '(') v else f.alias(v);
+        f.line("sq_show(&{s}, &{s}, {s}, false);", .{ t, a.code, g.desc(ty) });
+    }
+
+    fn opText(op: tir.BinOp) []const u8 {
+        return switch (op) {
+            .add => "+", .sub => "-", .mul => "*", .div => "/", .rem => "%", .bit_and => "&", .bit_or => "|", .bit_xor => "^",
+            .shl => "<<", .shr => ">>", .eq => "==", .ne => "!=", .lt => "<", .le => "<=", .gt => ">", .ge => ">=",
+        };
+    }
+
+    fn binary(f: *Fun, n: *const Node, op: tir.BinOp, l: *const Node, r: *const Node) Val {
+        const g = f.g;
+        const a = f.steady(l, f.expr(l), &.{r});
+        const b = f.expr(r);
+        const ty = l.ty;
+        switch (op) {
+            .eq, .ne => {
+                const x = if (g.s.adtOf(ty) != null) (if (a.owned or a.cheap) a else f.pointed(l, a)) else a;
+                const y = if (g.s.adtOf(ty) != null) (if (b.owned or b.cheap) b else f.pointed(r, b)) else b;
+                return plain(.bool_, g.fmt("({s}{s})", .{ if (op == .ne) "!" else "", g.eqText(ty, x.code, y.code) }));
+            },
+            .lt, .le, .gt, .ge => {
+                if (ty == .str) return plain(.bool_, g.fmt("(sq_str_cmp({s}, {s}) {s} 0)", .{ a.code, b.code, opText(op) }));
+                return plain(.bool_, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));
+            },
+            .bit_and, .bit_or, .bit_xor => return plain(n.ty, g.fmt("(({s})({s} {s} {s}))", .{ g.cType(n.ty), a.code, opText(op), b.code })),
+            .add => if (ty == .str) return f.owned(.str, g.fmt("sq_str_concat({s}, {s})", .{ a.code, b.code })),
+            else => {},
+        }
+        if (ty == .f64) return plain(.f64, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));
+        if (op == .shl or op == .shr) return plain(n.ty, g.fmt("sq_{s}_{s}({s}, (uint64_t){s}, {s})", .{ @tagName(op), @tagName(ty), a.code, b.code, f.site(n.span) }));
+        return plain(n.ty, g.fmt("sq_{s}_{s}({s}, {s}, {s})", .{ @tagName(op), @tagName(ty), a.code, b.code, f.site(n.span) }));
+    }
+
+    /// Something whose address can be taken.
+    fn pointed(f: *Fun, n: *const Node, v: Val) Val {
+        return if (root(n) != null) v else f.alias(v);
+    }
+
+    fn try_(f: *Fun, n: *const Node, x: *const Node, convert: tir.Convert) Val {
+        const g = f.g;
+        const s = g.s;
+        const v = f.subject(x, &.{});
+        const ret = g.cType(f.ret);
+        f.line("if (SQ_UNLIKELY({s}.tag != 0)) {{", .{v.code});
+        f.pushFrame();
+        switch (convert) {
+            .option => f.ret_(g.fmt("(({s}){{ .tag = {d} }})", .{ ret, s.adts.items[s.option].variant("none").? })),
+            else => {
+                const from = s.adtOf(x.ty).?.args[1];
+                const e = f.payloadAt(x.ty, 1, 0, v.code);
+                const to = s.adtOf(f.ret).?.args[1];
+                var code: []const u8 = undefined;
+                switch (convert) {
+                    .none => {
+                        code = f.temp();
+                        f.line("{s} {s} = {s};", .{ g.cType(from), code, e });
+                        f.line("{s}", .{g.retainText(from, code)});
+                    },
+                    .wrap => |i| {
+                        const t = f.temp();
+                        f.line("{s} {s} = {s};", .{ g.cType(from), t, e });
+                        f.line("{s}", .{g.retainText(from, t)});
+                        const c = g.cType(to);
+                        var inner = t;
+                        if (g.boxed(to, from)) {
+                            inner = f.temp();
+                            f.line("struct B{d} *{s} = sq_alloc(sizeof *{s});", .{ @intFromEnum(from), inner, inner });
+                            f.line("{s}->h.rc = 1; {s}->v = {s};", .{ inner, inner, t });
+                        }
+                        code = f.temp();
+                        f.line("{s} {s} = ({s}){{ .tag = {d}, .u.v{d}.p0 = {s} }};", .{ c, code, c, i, i, inner });
+                    },
+                    .show => {
+                        const t = f.temp();
+                        f.line("SqStr {s} = {{0}};", .{t});
+                        f.line("sq_show(&{s}, &{s}, {s}, false);", .{ t, e, g.desc(from) });
+                        code = f.temp();
+                        f.line("{s} {s} = ({s}){{ .f0 = {s} }};", .{ g.cType(to), code, g.cType(to), t });
+                    },
+                    .option => unreachable,
+                }
+                f.ret_(g.fmt("({s}){{ .tag = 1, .u.v1.p0 = {s} }}", .{ ret, code }));
+            },
+        }
+        f.popFrame(false);
+        f.line("}}", .{});
+        const inner = f.payloadAt(x.ty, 0, 0, v.code);
+        if (n.ty == .unit) return .{ .code = "0", .ty = .unit, .cheap = true };
+        if (v.owned) {
+            // The value moves out of the result, which is then empty.
+            f.disown(v.code);
+            return f.owned(n.ty, inner);
+        }
+        return plain(n.ty, inner);
+    }
+
+    fn result(f: *Fun, n: *const Node, code: []const u8) Val {
+        if (n.ty == .unit) {
+            f.line("{s};", .{code});
+            return .{ .code = "0", .ty = .unit, .cheap = true };
+        }
+        if (n.ty == .never) {
+            f.line("{s};", .{code});
+            f.line("__builtin_unreachable();", .{});
+            return plain(.never, "0");
+        }
+        return f.owned(n.ty, code);
+    }
+
+    /// Works out the arguments left to right, then the addresses of the `mut` ones.
+    fn arguments(f: *Fun, args: []const tir.Arg) []const []const u8 {
+        const g = f.g;
+        const places = g.a.alloc(?*const Place, args.len) catch oom();
+        const out = g.a.alloc([]const u8, args.len) catch oom();
+        for (args, places, out, 0..) |a, *p, *o, i| {
+            p.* = null;
+            const later = g.a.alloc(*const Node, args.len - i - 1) catch oom();
+            for (args[i + 1 ..], later) |x, *y| y.* = x.node;
+            if (a.is_mut) {
+                p.* = f.prepare(a.node, later);
+                continue;
+            }
+            var v = f.steady(a.node, f.expr(a.node), later);
+            // Read from a variable that the call itself changes.
+            if (!v.owned and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
+                if (x.is_mut and root(x.node) == r) {
+                    v = f.keep(v);
+                    break;
+                }
+            };
+            o.* = v.code;
+        }
+        for (args, places, out) |a, p, *o| if (p) |x| {
+            o.* = f.address(x, a.node.ty);
+        };
+        return out;
+    }
+
+    fn call(f: *Fun, n: *const Node, id: u32, args: []const tir.Arg) Val {
+        const g = f.g;
+        const in = g.s.insts.items[id];
+        const info = g.s.fns.items[in.fn_];
+        if (info.is_extern) return f.externCall(n, in, info, args);
+        const list = f.arguments(args);
+        const name = g.function(id);
+        // `unwrap` and `assert` report the line that called them.
+        if (info.effects & types.effect("panic").? != 0 and info.module == 0) f.line("sq_site = {s};", .{f.site(n.span)});
+        return f.result(n, g.fmt("{s}({s})", .{ name, std.mem.join(g.a, ", ", list) catch oom() }));
+    }
+
+    fn externCall(f: *Fun, n: *const Node, in: sema.Inst, info: sema.Fn, args: []const tir.Arg) Val {
+        const g = f.g;
+        const lib = info.f.extern_lib.?.text;
+        var out: Buf = .empty;
+        if (!std.mem.startsWith(u8, lib, "squid")) {
+            // Plain C: text goes as a pointer and a length.
+            if (!std.mem.eql(u8, lib, "c") and lib.len > 0) g.libs.put(g.a, lib, {}) catch oom();
+            const list = f.arguments(args);
+            var ps: Buf = .empty;
+            for (args, list, 0..) |a, code, i| {
+                if (i > 0) {
+                    g.put(&ps, ", ", .{});
+                    g.put(&out, ", ", .{});
+                }
+                if (a.node.ty == .str) {
+                    const v = f.alias(plain(.str, code));
+                    g.put(&ps, "const char *, int64_t", .{});
+                    g.put(&out, "{s}.ptr, {s}.len", .{ v.code, v.code });
+                } else {
+                    g.put(&ps, "{s}", .{g.cType(a.node.ty)});
+                    g.put(&out, "{s}", .{code});
+                }
+            }
+            if (g.once(g.fmt("extern {s}", .{info.name}))) g.put(&g.protos, "extern {s} x_{s}({s}) __asm__(SQ_SYMBOL({s}));\n", .{ g.retType(n.ty), info.name, if (ps.items.len == 0) "void" else ps.items, info.name });
+            return f.result(n, g.fmt("x_{s}({s})", .{ info.name, out.items }));
+        }
+        // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
+        const moves = std.mem.indexOf(u8, lib, ":move") != null;
+        const site_ = std.mem.indexOf(u8, lib, ":site") != null;
+        const vals = f.externArgs(args, info, moves);
+        const generic_ret = g.s.types.kind(info.ret) == .param;
+        for (vals) |code| g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", code });
+        for (in.args) |t| g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", g.desc(t) });
+        if (site_) g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", f.site(n.span) });
+        const name = g.a.dupe(u8, info.full_name) catch oom();
+        for (name) |*c| if (c.* == '.') {
+            c.* = '_';
+        };
+        const mod = g.s.modules[info.module].name;
+        const prefix = if (std.mem.startsWith(u8, mod, "std/") and info.module != 0) g.fmt("{s}_", .{mod[4..]}) else "";
+        if (generic_ret) {
+            const t = f.temp();
+            f.line("{s} {s};", .{ g.cType(n.ty), t });
+            f.line("sqx_{s}{s}(&{s}{s}{s});", .{ prefix, name, t, if (out.items.len > 0) ", " else "", out.items });
+            f.own(t, n.ty);
+            return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+        }
+        return f.result(n, g.fmt("sqx_{s}{s}({s})", .{ prefix, name, out.items }));
+    }
+
+    fn externArgs(f: *Fun, args: []const tir.Arg, info: sema.Fn, moves: bool) []const []const u8 {
+        const g = f.g;
+        const out = g.a.alloc([]const u8, args.len) catch oom();
+        const places = g.a.alloc(?*const Place, args.len) catch oom();
+        const given = g.a.alloc(Val, args.len) catch oom();
+        for (args, 0..) |a, i| {
+            places[i] = null;
+            const later = g.a.alloc(*const Node, args.len - i - 1) catch oom();
+            for (args[i + 1 ..], later) |x, *y| y.* = x.node;
+            if (a.is_mut) {
+                places[i] = f.prepare(a.node, later);
+                continue;
+            }
+            var v = f.steady(a.node, f.expr(a.node), later);
+            const generic = g.s.types.kind(info.params[i].ty) == .param;
+            if (generic and moves) v = f.keep(v) else if (!v.owned and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
+                if (x.is_mut and root(x.node) == r) {
+                    v = f.keep(v);
+                    break;
+                }
+            };
+            given[i] = v;
+        }
+        for (args, 0..) |a, i| if (places[i]) |p| {
+            out[i] = f.address(p, a.node.ty);
+        };
+        for (args, 0..) |a, i| {
+            if (places[i] != null) continue;
+            if (g.s.types.kind(info.params[i].ty) != .param) {
+                out[i] = given[i].code;
+                continue;
+            }
+            const v = given[i];
+            if (moves) {
+                out[i] = g.fmt("&{s}", .{f.take(v)});
+                continue;
+            }
+            out[i] = g.fmt("&{s}", .{if (v.owned or (v.cheap and a.node.kind == .local)) v.code else f.alias(v).code});
+        }
+        return out;
+    }
+
+    fn lambda(f: *Fun, n: *const Node, b: *const tir.Body) Val {
+        const g = f.g;
+        const id = g.n_lambdas;
+        g.n_lambdas += 1;
+        const ps = g.paramList(b, "SqEnv *e");
+        const ret = g.retType(b.ret);
+        g.put(&g.protos, "static {s} l{d}({s});\n", .{ ret, id, ps });
+        const header = g.fmt("static {s} l{d}({s})", .{ ret, id, ps });
+        const named = g.a.create(tir.Body) catch oom();
+        named.* = b.*;
+        named.name = f.body.name;
+        if (b.captures.len == 0) {
+            g.body(named, header, "    (void)e;\n", false);
+            return plain(n.ty, g.fmt("((SqFn){{(void (*)(void))l{d}, 0}})", .{id}));
+        }
+        var fs: Buf = .empty;
+        var drops: Buf = .empty;
+        for (b.captures) |k| {
+            const ty = b.locals[k.inner].ty;
+            g.put(&fs, " {s} c{d};", .{ g.cType(ty), k.inner });
+            g.put(&drops, " {s}", .{g.dropText(ty, g.fmt("env->c{d}", .{k.inner}))});
+        }
+        g.put(&g.decls, "struct L{d} {{ SqEnv e;{s} }};\n", .{ id, fs.items });
+        g.put(&g.protos, "static void drop_L{d}(void *, const SqType *);\n", .{id});
+        g.put(&g.bodies, "static void drop_L{d}(void *p, const SqType *t SQ_UNUSED) {{ struct L{d} *env = p;{s} free(env); }}\n", .{ id, id, drops.items });
+        g.body(named, header, g.fmt("    struct L{d} *env = (struct L{d} *)e;\n    (void)env;\n", .{ id, id }), false);
+        const env = f.temp();
+        f.line("struct L{d} *{s} = sq_alloc(sizeof *{s});", .{ id, env, env });
+        f.line("{s}->e.h.rc = 1; {s}->e.drop = drop_L{d};", .{ env, env, id });
+        for (b.captures) |k| {
+            const at = g.fmt("{s}->c{d}", .{ env, k.inner });
+            f.line("{s} = {s};", .{ at, f.text[k.outer] });
+            f.line("{s}", .{g.retainText(b.locals[k.inner].ty, at)});
+        }
+        return f.owned(n.ty, g.fmt("(SqFn){{(void (*)(void))l{d}, (SqEnv *){s}}}", .{ id, env }));
+    }
+};

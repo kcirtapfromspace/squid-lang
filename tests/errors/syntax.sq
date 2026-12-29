@@ -1,0 +1,19 @@
+fn a() -> i64 {
+    let x = 1; //~ PRS_SEMICOLON
+    let y = 2;
+    x + y
+}
+
+fn b() -> i64 { let x = (1, 2) } //~ PRS_TUPLE
+
+fn c(x i64) {} //~ PRS_PARAM_TYPE
+
+fn d() { while (true) } //~ PRS_EXPECTED
+
+let counter = 0 //~ PRS_GLOBAL_LET
+
+fn e() { () } //~ PRS_UNIT
+
+fn f() -> i64 { 1 } }  //~ PRS_EXPECTED_DECL
+
+fn main() {}

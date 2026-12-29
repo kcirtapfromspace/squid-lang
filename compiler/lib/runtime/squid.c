@@ -1,0 +1,999 @@
+// The part of the runtime every program needs.
+#include "squid.h"
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+
+#define SQ_STRINGIZE(x) #x
+#define SQ_STRINGIZE2(x) SQ_STRINGIZE(x)
+#define SQ_SYMBOL(name) SQ_STRINGIZE2(__USER_LABEL_PREFIX__) #name
+
+bool sq_threads = false;
+int sq_argc;
+char **sq_argv;
+_Thread_local const SqSite *sq_site;
+
+// ---- traps
+
+static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
+    fflush(stdout);
+    // One write, so that threads do not mix their last words.
+    SqStr b = {0};
+    if (site) {
+        sq_str_append(&b, sq_str_z(site->at));
+        sq_str_append(&b, SQ_LIT(": "));
+    }
+    sq_str_append(&b, sq_str_z(kind));
+    sq_str_append(&b, what);
+    if (site) {
+        sq_str_append(&b, SQ_LIT("\n  in "));
+        sq_str_append(&b, sq_str_z(site->fn));
+    }
+    sq_str_append(&b, SQ_LIT("\n"));
+    if (write(2, b.ptr, (size_t)b.len) < 0) {}
+    _exit(134);
+}
+
+void sq_trap(const SqSite *site, const char *what) { sq_die(site, "trap: ", sq_str_z(what)); }
+void sq_trap_index(const SqSite *site, int64_t i, int64_t len) {
+    char s[96];
+    snprintf(s, sizeof s, "index %" PRId64 " is out of range; the length is %" PRId64, i, len);
+    sq_trap(site, s);
+}
+void sq_trap_key(const SqSite *site, const void *key, const SqType *t) {
+    SqStr b = {0};
+    sq_str_append(&b, SQ_LIT("the key is not in the map: "));
+    sq_show(&b, key, t, true);
+    sq_die(site, "trap: ", b);
+}
+void sq_trap_convert(const SqSite *site, const char *to) {
+    char s[64];
+    snprintf(s, sizeof s, "the number does not fit in `%s`", to);
+    sq_trap(site, s);
+}
+
+// ---- memory
+
+void *sq_alloc(size_t n) {
+    void *p = malloc(n);
+    if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
+    return p;
+}
+void *sq_realloc(void *p, size_t n) {
+    p = realloc(p, n);
+    if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
+    return p;
+}
+
+typedef struct {
+    void *block;
+    void (*free_block)(void *, const SqType *);
+    const SqType *t;
+} SqLater;
+static _Thread_local struct {
+    int depth;
+    SqLater *list;
+    size_t n, cap;
+} sq_later;
+
+void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t) {
+    if (sq_later.depth >= 100) {
+        if (sq_later.n == sq_later.cap) {
+            sq_later.cap = sq_later.cap ? sq_later.cap * 2 : 64;
+            sq_later.list = sq_realloc(sq_later.list, sq_later.cap * sizeof(SqLater));
+        }
+        sq_later.list[sq_later.n++] = (SqLater){block, free_block, t};
+        return;
+    }
+    sq_later.depth++;
+    free_block(block, t);
+    sq_later.depth--;
+    while (sq_later.depth == 0 && sq_later.n > 0) {
+        SqLater x = sq_later.list[--sq_later.n];
+        sq_later.depth++;
+        x.free_block(x.block, x.t);
+        sq_later.depth--;
+        if (sq_later.n == 0) {
+            free(sq_later.list);
+            sq_later.list = 0;
+            sq_later.cap = 0;
+        }
+    }
+}
+
+void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
+    SqHandle *h = calloc(1, size);
+    if (!h) sq_trap(0, "out of memory");
+    h->h.rc = 1;
+    h->drop = drop;
+    return h;
+}
+
+// ---- hashing: wyhash's mixing, seeded anew for each run so that nobody can pick colliding keys
+
+static uint64_t sq_seed;
+static inline uint64_t sq_mix(uint64_t a, uint64_t b) {
+    __uint128_t r = (__uint128_t)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+static inline uint64_t sq_read64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+static inline uint64_t sq_hash_u64(uint64_t x, uint64_t h) { return sq_mix(x ^ 0xa0761d6478bd642fULL, h ^ 0xe7037ed1a0b428dbULL); }
+uint64_t sq_hash_bytes(const void *data, size_t n, uint64_t h) {
+    const uint8_t *p = data;
+    size_t left = n;
+    while (left > 16) {
+        h = sq_mix(sq_read64(p) ^ 0xa0761d6478bd642fULL, sq_read64(p + 8) ^ h);
+        p += 16;
+        left -= 16;
+    }
+    uint64_t a = 0, b = 0;
+    if (left >= 8) {
+        a = sq_read64(p);
+        b = sq_read64(p + left - 8);
+    } else if (left > 0) memcpy(&a, p, left);
+    return sq_mix(0xe7037ed1a0b428dbULL ^ n, sq_mix(a ^ 0x8ebc6af09c88c6e3ULL, b ^ h));
+}
+
+// ---- str
+
+SqStr sq_str_new(const char *p, int64_t n) {
+    if (n == 0) return (SqStr){0, "", 0};
+    SqStrBuf *b = sq_alloc(sizeof(SqStrBuf) + (size_t)n);
+    b->h.rc = 1;
+    b->cap = n;
+    if (p) memcpy(b->data, p, (size_t)n);
+    return (SqStr){&b->h, b->data, n};
+}
+SqStr sq_str_z(const char *p) { return (SqStr){0, p, (int64_t)strlen(p)}; }
+int sq_str_cmp(SqStr a, SqStr b) {
+    int64_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.ptr, b.ptr, (size_t)n) : 0;
+    return c ? c : (a.len > b.len) - (a.len < b.len);
+}
+char *sq_str_grow(SqStr *s, int64_t n) {
+    SqStrBuf *b = (SqStrBuf *)s->buf;
+    int64_t want = s->len + n;
+    if (b && sq_unique(&b->h) && (s->ptr - b->data) + want <= b->cap) return (char *)s->ptr + s->len;
+    int64_t cap = want < 32 ? 32 : want;
+    if (cap < s->len * 2) cap = s->len * 2;
+    if (b && sq_unique(&b->h) && s->ptr == b->data) {
+        b = sq_realloc(b, sizeof(SqStrBuf) + (size_t)cap);
+        b->cap = cap;
+        s->buf = &b->h;
+        s->ptr = b->data;
+        return b->data + s->len;
+    }
+    SqStr r = sq_str_new(0, cap);
+    if (s->len) memcpy((char *)r.ptr, s->ptr, (size_t)s->len);
+    r.len = s->len;
+    sq_str_drop(*s);
+    *s = r;
+    return (char *)r.ptr + r.len;
+}
+void sq_str_append(SqStr *s, SqStr t) {
+    if (t.len == 0) return;
+    memcpy(sq_str_grow(s, t.len), t.ptr, (size_t)t.len);
+    s->len += t.len;
+}
+SqStr sq_str_concat(SqStr a, SqStr b) {
+    SqStr r = sq_str_new(0, a.len + b.len);
+    if (a.len) memcpy((char *)r.ptr, a.ptr, (size_t)a.len);
+    if (b.len) memcpy((char *)r.ptr + a.len, b.ptr, (size_t)b.len);
+    return r;
+}
+char *sq_cstr(SqStr s) {
+    if (s.len && memchr(s.ptr, 0, (size_t)s.len)) return 0;
+    char *p = sq_alloc((size_t)s.len + 1);
+    if (s.len) memcpy(p, s.ptr, (size_t)s.len);
+    p[s.len] = 0;
+    return p;
+}
+
+/// Bytes in the character at `p`, or 0 when it is not valid UTF-8.
+static int sq_utf8_len(const uint8_t *p, int64_t left) {
+    uint8_t c = p[0];
+    if (c < 0x80) return 1;
+    if (c < 0xC2 || c > 0xF4) return 0;
+    int n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    if (left < n) return 0;
+    for (int i = 1; i < n; i++)
+        if ((p[i] & 0xC0) != 0x80) return 0;
+    if (c == 0xE0 && p[1] < 0xA0) return 0;
+    if (c == 0xED && p[1] > 0x9F) return 0;
+    if (c == 0xF0 && p[1] < 0x90) return 0;
+    if (c == 0xF4 && p[1] > 0x8F) return 0;
+    return n;
+}
+static bool sq_utf8_ok(const uint8_t *p, int64_t n) {
+    for (int64_t i = 0; i < n;) {
+        int k = sq_utf8_len(p + i, n - i);
+        if (!k) return false;
+        i += k;
+    }
+    return true;
+}
+/// Text from outside: what is not UTF-8 becomes U+FFFD.
+static SqStr sq_str_lossy(const void *data, int64_t n) {
+    const uint8_t *p = data;
+    if (sq_utf8_ok(p, n)) return sq_str_new(data, n);
+    SqStr b = {0};
+    for (int64_t i = 0; i < n;) {
+        int k = sq_utf8_len(p + i, n - i);
+        if (k) sq_str_append(&b, (SqStr){0, (const char *)p + i, k});
+        else sq_str_append(&b, SQ_LIT("\xEF\xBF\xBD"));
+        i += k ? k : 1;
+    }
+    return b;
+}
+
+static inline int64_t sqx_str_len(SqStr s) { return s.len; }
+static inline uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)s.len)) sq_trap_index(site, i, s.len);
+    return (uint8_t)s.ptr[i];
+}
+static inline bool sq_boundary(SqStr s, int64_t i) { return i == 0 || i == s.len || ((uint8_t)s.ptr[i] & 0xC0) != 0x80; }
+static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+    if (SQ_UNLIKELY(from < 0 || to > s.len || from > to)) {
+        char m[112];
+        snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, s.len);
+        sq_trap(site, m);
+    }
+    if (SQ_UNLIKELY(!sq_boundary(s, from) || !sq_boundary(s, to))) sq_trap(site, "the slice cuts a character in two");
+    if (from == to) return (SqStr){0, "", 0};
+    sq_retain(s.buf);
+    return (SqStr){s.buf, s.ptr + from, to - from};
+}
+static inline SqStr sq_sub(SqStr s, int64_t from, int64_t to) { return sqx_str_slice(s, from, to, 0); }
+static inline bool sqx_str_starts_with(SqStr s, SqStr p) { return s.len >= p.len && (p.len == 0 || memcmp(s.ptr, p.ptr, (size_t)p.len) == 0); }
+static inline bool sqx_str_ends_with(SqStr s, SqStr p) { return s.len >= p.len && (p.len == 0 || memcmp(s.ptr + s.len - p.len, p.ptr, (size_t)p.len) == 0); }
+static int64_t sqx_str__find(SqStr s, SqStr p, int64_t from) {
+    if (from < 0) from = 0;
+    if (from > s.len || p.len > s.len - from) return -1;
+    if (p.len == 0) return from;
+    const char *r = p.len == 1 ? memchr(s.ptr + from, p.ptr[0], (size_t)(s.len - from)) : memmem(s.ptr + from, (size_t)(s.len - from), p.ptr, (size_t)p.len);
+    return r ? r - s.ptr : -1;
+}
+static inline bool sq_space(char c) { return c == ' ' || (c >= 9 && c <= 13); }
+static SqStr sqx_str_trim_start(SqStr s) {
+    int64_t i = 0;
+    while (i < s.len && sq_space(s.ptr[i])) i++;
+    return sq_sub(s, i, s.len);
+}
+static SqStr sqx_str_trim_end(SqStr s) {
+    int64_t n = s.len;
+    while (n > 0 && sq_space(s.ptr[n - 1])) n--;
+    return sq_sub(s, 0, n);
+}
+static SqStr sqx_str_trim(SqStr s) {
+    int64_t i = 0, n = s.len;
+    while (i < n && sq_space(s.ptr[i])) i++;
+    while (n > i && sq_space(s.ptr[n - 1])) n--;
+    return sq_sub(s, i, n);
+}
+static int64_t sqx_str__char_len(SqStr s, int64_t i) {
+    int k = sq_utf8_len((const uint8_t *)s.ptr + i, s.len - i);
+    return k ? k : 1;
+}
+static uint32_t sqx_str_code_at(SqStr s, int64_t i, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)s.len)) sq_trap_index(site, i, s.len);
+    const uint8_t *p = (const uint8_t *)s.ptr + i;
+    switch (sq_utf8_len(p, s.len - i)) {
+    case 1: return p[0];
+    case 2: return (uint32_t)(p[0] & 0x1F) << 6 | (p[1] & 0x3F);
+    case 3: return (uint32_t)(p[0] & 0x0F) << 12 | (uint32_t)(p[1] & 0x3F) << 6 | (p[2] & 0x3F);
+    case 4: return (uint32_t)(p[0] & 0x07) << 18 | (uint32_t)(p[1] & 0x3F) << 12 | (uint32_t)(p[2] & 0x3F) << 6 | (p[3] & 0x3F);
+    }
+    return 0xFFFD;
+}
+static int64_t sqx_str_count_chars(SqStr s) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < s.len; i++) n += ((uint8_t)s.ptr[i] & 0xC0) != 0x80;
+    return n;
+}
+static SqStr sqx_str_replace(SqStr s, SqStr p, SqStr with) {
+    if (p.len == 0 || sqx_str__find(s, p, 0) < 0) {
+        sq_str_retain(s);
+        return s;
+    }
+    SqStr b = {0};
+    int64_t from = 0, i;
+    while ((i = sqx_str__find(s, p, from)) >= 0) {
+        sq_str_append(&b, (SqStr){0, s.ptr + from, i - from});
+        sq_str_append(&b, with);
+        from = i + p.len;
+    }
+    sq_str_append(&b, (SqStr){0, s.ptr + from, s.len - from});
+    return b;
+}
+static SqStr sqx_str_repeat(SqStr s, int64_t times, const SqSite *site) {
+    int64_t n;
+    if (times <= 0 || s.len == 0) return (SqStr){0, "", 0};
+    if (__builtin_mul_overflow(times, s.len, &n)) sq_trap(site, "out of memory");
+    SqStr b = sq_str_new(0, n);
+    for (int64_t i = 0; i < times; i++) memcpy((char *)b.ptr + i * s.len, s.ptr, (size_t)s.len);
+    return b;
+}
+static SqStr sqx_str_upper(SqStr s) {
+    SqStr b = sq_str_new(s.ptr, s.len);
+    for (int64_t i = 0; i < b.len; i++)
+        if (b.ptr[i] >= 'a' && b.ptr[i] <= 'z') ((char *)b.ptr)[i] -= 32;
+    return b;
+}
+static SqStr sqx_str_lower(SqStr s) {
+    SqStr b = sq_str_new(s.ptr, s.len);
+    for (int64_t i = 0; i < b.len; i++)
+        if (b.ptr[i] >= 'A' && b.ptr[i] <= 'Z') ((char *)b.ptr)[i] += 32;
+    return b;
+}
+static bool sq_parse_u(SqStr s, uint64_t *out) {
+    if (s.len == 0) return false;
+    uint64_t n = 0;
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned d = (unsigned char)s.ptr[i] - '0';
+        if (d > 9 || __builtin_mul_overflow(n, 10, &n) || __builtin_add_overflow(n, d, &n)) return false;
+    }
+    *out = n;
+    return true;
+}
+static bool sq_parse_i(SqStr s, int64_t *out) {
+    bool neg = s.len > 0 && s.ptr[0] == '-';
+    uint64_t n;
+    if (!sq_parse_u((SqStr){0, s.ptr + neg, s.len - neg}, &n)) return false;
+    if (n > (uint64_t)INT64_MAX + neg) return false;
+    *out = neg ? (int64_t)(0 - n) : (int64_t)n;
+    return true;
+}
+static bool sq_parse_f(SqStr s, double *out) {
+    char buf[512];
+    if (s.len == 0 || s.len >= (int64_t)sizeof buf) return false;
+    for (int64_t i = 0; i < s.len; i++)
+        if (!strchr("0123456789+-.eE", s.ptr[i]) || !s.ptr[i]) return false;
+    memcpy(buf, s.ptr, (size_t)s.len);
+    buf[s.len] = 0;
+    char *end;
+    double x = strtod(buf, &end);
+    if (*end || !isfinite(x)) return false;
+    *out = x;
+    return true;
+}
+static bool sqx_str__is_int(SqStr s) { int64_t n; return sq_parse_i(s, &n); }
+static int64_t sqx_str__int(SqStr s) { int64_t n = 0; sq_parse_i(s, &n); return n; }
+static bool sqx_str__is_uint(SqStr s) { uint64_t n; return sq_parse_u(s, &n); }
+static uint64_t sqx_str__uint(SqStr s) { uint64_t n = 0; sq_parse_u(s, &n); return n; }
+static bool sqx_str__is_float(SqStr s) { double n; return sq_parse_f(s, &n); }
+static double sqx_str__float(SqStr s) { double n = 0; sq_parse_f(s, &n); return n; }
+static SqStr sqx_str_from_code(uint32_t c) {
+    char b[4];
+    if (c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) c = 0xFFFD;
+    if (c < 0x80) { b[0] = (char)c; return sq_str_new(b, 1); }
+    if (c < 0x800) { b[0] = (char)(0xC0 | c >> 6); b[1] = (char)(0x80 | (c & 63)); return sq_str_new(b, 2); }
+    if (c < 0x10000) { b[0] = (char)(0xE0 | c >> 12); b[1] = (char)(0x80 | (c >> 6 & 63)); b[2] = (char)(0x80 | (c & 63)); return sq_str_new(b, 3); }
+    b[0] = (char)(0xF0 | c >> 18); b[1] = (char)(0x80 | (c >> 12 & 63)); b[2] = (char)(0x80 | (c >> 6 & 63)); b[3] = (char)(0x80 | (c & 63));
+    return sq_str_new(b, 4);
+}
+
+// ---- numbers
+
+static inline int64_t sqx_i64_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t sqx_i64_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+static inline uint64_t sqx_u64_wrapping_add(uint64_t a, uint64_t b) { return a + b; }
+static inline uint64_t sqx_u64_wrapping_mul(uint64_t a, uint64_t b) { return a * b; }
+static inline uint32_t sqx_u32_wrapping_add(uint32_t a, uint32_t b) { return a + b; }
+static inline int64_t sqx_u64_count_ones(uint64_t a) { return __builtin_popcountll(a); }
+static SqStr sqx_u64_to_hex(uint64_t n) {
+    char b[20];
+    return sq_str_new(b, snprintf(b, sizeof b, "%" PRIx64, n));
+}
+#define SQ_F1(name, fn) static inline double sqx_f64_##name(double x) { return fn(x); }
+SQ_F1(abs, fabs) SQ_F1(floor, floor) SQ_F1(ceil, ceil) SQ_F1(round, round) SQ_F1(trunc, trunc) SQ_F1(sqrt, sqrt) SQ_F1(exp, exp) SQ_F1(ln, log) SQ_F1(log2, log2)
+SQ_F1(log10, log10) SQ_F1(sin, sin) SQ_F1(cos, cos) SQ_F1(tan, tan) SQ_F1(asin, asin) SQ_F1(acos, acos) SQ_F1(atan, atan)
+static inline double sqx_f64_pow(double x, double y) { return pow(x, y); }
+static inline double sqx_f64_atan2(double y, double x) { return atan2(y, x); }
+static inline double sqx_f64_rem(double x, double y) { return fmod(x, y); }
+static inline bool sqx_f64_is_finite(double x) { return isfinite(x); }
+static inline uint64_t sqx_f64_to_bits(double x) { uint64_t n; memcpy(&n, &x, 8); return n; }
+static inline double sqx_f64_from_bits(uint64_t n) { double x; memcpy(&x, &n, 8); return x; }
+static SqStr sqx_f64_to_fixed(double x, int64_t digits) {
+    char b[400];
+    if (digits < 0) digits = 0;
+    if (digits > 60) digits = 60;
+    if (isnan(x)) return SQ_LIT("nan");
+    return sq_str_new(b, snprintf(b, sizeof b, "%.*f", (int)digits, x));
+}
+
+// ---- showing
+
+void sq_show_u64(SqStr *b, uint64_t n) {
+    char s[20];
+    int i = 20;
+    do s[--i] = (char)('0' + n % 10);
+    while (n /= 10);
+    sq_str_append(b, (SqStr){0, s + i, 20 - i});
+}
+void sq_show_i64(SqStr *b, int64_t n) {
+    if (n < 0) sq_str_append(b, SQ_LIT("-"));
+    sq_show_u64(b, n < 0 ? 0 - (uint64_t)n : (uint64_t)n);
+}
+/// The shortest text that reads back as the same number.
+void sq_show_f64(SqStr *b, double x) {
+    char s[40];
+    if (isnan(x)) return sq_str_append(b, SQ_LIT("nan"));
+    if (isinf(x)) return sq_str_append(b, x < 0 ? SQ_LIT("-inf") : SQ_LIT("inf"));
+    if (x == floor(x) && fabs(x) < 1e15) {
+        snprintf(s, sizeof s, "%.1f", x);
+    } else {
+        for (int p = 15; p <= 17; p++) {
+            snprintf(s, sizeof s, "%.*g", p, x);
+            if (strtod(s, 0) == x) break;
+        }
+    }
+    sq_str_append(b, sq_str_z(s));
+}
+static void sq_show_quoted(SqStr *b, SqStr s) {
+    sq_str_append(b, SQ_LIT("\""));
+    int64_t from = 0;
+    for (int64_t i = 0; i < s.len; i++) {
+        const char *e = s.ptr[i] == '"' ? "\\\"" : s.ptr[i] == '\\' ? "\\\\" : s.ptr[i] == '\n' ? "\\n" : s.ptr[i] == '\t' ? "\\t" : s.ptr[i] == '\r' ? "\\r" : 0;
+        if (!e) continue;
+        sq_str_append(b, (SqStr){0, s.ptr + from, i - from});
+        sq_str_append(b, sq_str_z(e));
+        from = i + 1;
+    }
+    sq_str_append(b, (SqStr){0, s.ptr + from, s.len - from});
+    sq_str_append(b, SQ_LIT("\""));
+}
+static inline const void *sq_field(const void *p, const SqField *f) {
+    const char *at = (const char *)p + f->offset;
+    // A box starts with a header, then the value at its alignment, which is 8 at most here.
+    return f->boxed ? *(const char *const *)at + sizeof(SqHdr) : at;
+}
+void sq_show(SqStr *b, const void *p, const SqType *t, bool inner) {
+    if (t->show) {
+        SqStr s = t->show(p);
+        sq_str_append(b, s);
+        return sq_str_drop(s);
+    }
+    switch (t->kind) {
+    case SQ_UNIT: return sq_str_append(b, SQ_LIT("()"));
+    case SQ_BOOL: return sq_str_append(b, *(const bool *)p ? SQ_LIT("true") : SQ_LIT("false"));
+    case SQ_I8: return sq_show_i64(b, *(const int8_t *)p);
+    case SQ_I16: return sq_show_i64(b, *(const int16_t *)p);
+    case SQ_I32: return sq_show_i64(b, *(const int32_t *)p);
+    case SQ_I64: return sq_show_i64(b, *(const int64_t *)p);
+    case SQ_U8: return sq_show_u64(b, *(const uint8_t *)p);
+    case SQ_U16: return sq_show_u64(b, *(const uint16_t *)p);
+    case SQ_U32: return sq_show_u64(b, *(const uint32_t *)p);
+    case SQ_U64: return sq_show_u64(b, *(const uint64_t *)p);
+    case SQ_F64: return sq_show_f64(b, *(const double *)p);
+    case SQ_STR: return inner ? sq_show_quoted(b, *(const SqStr *)p) : sq_str_append(b, *(const SqStr *)p);
+    case SQ_VEC: {
+        const SqVec *v = *(SqVec *const *)p;
+        sq_str_append(b, SQ_LIT("["));
+        for (int64_t i = 0; i < sq_vec_len(v); i++) {
+            if (i) sq_str_append(b, SQ_LIT(", "));
+            sq_show(b, v->data + i * t->elem->size, t->elem, true);
+        }
+        return sq_str_append(b, SQ_LIT("]"));
+    }
+    case SQ_MAP: {
+        const SqMap *m = *(SqMap *const *)p;
+        sq_str_append(b, SQ_LIT("{"));
+        for (int64_t i = 0; i < sq_map_len(m); i++) {
+            if (i) sq_str_append(b, SQ_LIT(", "));
+            sq_show(b, sq_map_key(m, i), t->elem, true);
+            sq_str_append(b, SQ_LIT(": "));
+            sq_show(b, sq_map_value(m, i), t->value, true);
+        }
+        return sq_str_append(b, SQ_LIT("}"));
+    }
+    case SQ_STRUCT: {
+        const char *end = strchr(t->name, '(');
+        sq_str_append(b, (SqStr){0, t->name, end ? end - t->name : (int64_t)strlen(t->name)});
+        sq_str_append(b, SQ_LIT(" {"));
+        for (int i = 0; i < t->n; i++) {
+            sq_str_append(b, i ? SQ_LIT(", ") : SQ_LIT(" "));
+            sq_str_append(b, sq_str_z(t->fields[i].name));
+            sq_str_append(b, SQ_LIT(": "));
+            sq_show(b, sq_field(p, &t->fields[i]), t->fields[i].type, true);
+        }
+        return sq_str_append(b, SQ_LIT(" }"));
+    }
+    case SQ_ENUM: {
+        const SqVariant *v = &t->variants[*(const int32_t *)p];
+        sq_str_append(b, SQ_LIT("."));
+        sq_str_append(b, sq_str_z(v->name));
+        if (!v->n || (v->n == 1 && v->fields[0].type->kind == SQ_UNIT)) return;
+        sq_str_append(b, SQ_LIT("("));
+        for (int i = 0; i < v->n; i++) {
+            if (i) sq_str_append(b, SQ_LIT(", "));
+            sq_show(b, sq_field(p, &v->fields[i]), v->fields[i].type, true);
+        }
+        return sq_str_append(b, SQ_LIT(")"));
+    }
+    case SQ_FN: return sq_str_append(b, SQ_LIT("<fn>"));
+    default: return sq_str_append(b, SQ_LIT("<handle>"));
+    }
+}
+
+// ---- the simple types' descriptions
+
+#define SQ_PRIM(id, text, T, K)                                                                                                \
+    static _Bool sq_t_##id##_eq(const void *a, const void *b) { return *(const T *)a == *(const T *)b; }                         \
+    static uint64_t sq_t_##id##_hash(const void *a, uint64_t h) { return sq_hash_u64((uint64_t)*(const T *)a, h); }             \
+    static const SqType sq_t_##id = {.kind = K, .size = sizeof(T), .name = text, .eq = sq_t_##id##_eq, .hash = sq_t_##id##_hash};
+#undef bool
+SQ_PRIM(bool, "bool", _Bool, SQ_BOOL)
+#define bool _Bool
+SQ_PRIM(i8, "i8", int8_t, SQ_I8) SQ_PRIM(i16, "i16", int16_t, SQ_I16) SQ_PRIM(i32, "i32", int32_t, SQ_I32) SQ_PRIM(i64, "i64", int64_t, SQ_I64)
+SQ_PRIM(u8, "u8", uint8_t, SQ_U8) SQ_PRIM(u16, "u16", uint16_t, SQ_U16) SQ_PRIM(u32, "u32", uint32_t, SQ_U32) SQ_PRIM(u64, "u64", uint64_t, SQ_U64)
+typedef uint8_t SqUnit;
+static bool sq_eq_f64(const void *a, const void *b) { return *(const double *)a == *(const double *)b; }
+static const SqType sq_t_f64 = {.kind = SQ_F64, .size = 8, .name = "f64", .eq = sq_eq_f64};
+static bool sq_eq_unit(const void *a SQ_UNUSED, const void *b SQ_UNUSED) { return true; }
+static uint64_t sq_hash_unit(const void *a SQ_UNUSED, uint64_t h) { return h; }
+static const SqType sq_t_unit = {.kind = SQ_UNIT, .size = 1, .name = "unit", .eq = sq_eq_unit, .hash = sq_hash_unit};
+static void sq_t_str_retain(const void *p) { sq_str_retain(*(const SqStr *)p); }
+static void sq_t_str_drop(void *p) { sq_str_drop(*(SqStr *)p); }
+static bool sq_t_str_eq(const void *a, const void *b) { return sq_str_eq(*(const SqStr *)a, *(const SqStr *)b); }
+static uint64_t sq_t_str_hash(const void *a, uint64_t h) { return sq_hash_bytes(((const SqStr *)a)->ptr, (size_t)((const SqStr *)a)->len, h); }
+static const SqType sq_t_str = {.kind = SQ_STR, .size = sizeof(SqStr), .name = "str", .retain = sq_t_str_retain, .drop = sq_t_str_drop, .eq = sq_t_str_eq, .hash = sq_t_str_hash};
+static const SqType sq_t_ptr SQ_UNUSED = {.kind = SQ_PTR, .size = sizeof(void *), .name = "ptr"};
+static void sq_t_handle_retain(const void *p) { sq_retain(*(SqHdr *const *)p); }
+static void sq_t_handle_drop(void *p) { sq_handle_drop(*(SqHandle **)p); }
+static const SqType sq_t_handle SQ_UNUSED = {.kind = SQ_HANDLE, .size = sizeof(void *), .name = "handle", .retain = sq_t_handle_retain, .drop = sq_t_handle_drop};
+static void sq_t_fn_retain(const void *p) { sq_retain((SqHdr *)((const SqFn *)p)->env); }
+static void sq_t_fn_drop(void *p) { sq_fn_drop(*(SqFn *)p); }
+static const SqType sq_t_fn SQ_UNUSED = {.kind = SQ_FN, .size = sizeof(SqFn), .name = "fn", .retain = sq_t_fn_retain, .drop = sq_t_fn_drop};
+
+// ---- Vec
+
+void sq_vec_free(void *p, const SqType *t) {
+    SqVec *v = p;
+    if (t->drop)
+        for (int64_t i = 0; i < v->len; i++) t->drop(v->data + i * t->size);
+    free(v);
+}
+SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
+    SqVec *r = sq_vec_with(cap < 1 ? 1 : cap, t);
+    memcpy(r->data, v->data, (size_t)v->len * t->size);
+    r->len = v->len;
+    if (t->retain)
+        for (int64_t i = 0; i < r->len; i++) t->retain(r->data + i * t->size);
+    return r;
+}
+static bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t) {
+    if (a == b && t->kind != SQ_F64) return true;
+    int64_t n = sq_vec_len(a);
+    if (n != sq_vec_len(b)) return false;
+    for (int64_t i = 0; i < n; i++)
+        if (!t->eq(a->data + i * t->size, b->data + i * t->size)) return false;
+    return true;
+}
+static uint64_t sq_vec_hash(const SqVec *v, const SqType *t, uint64_t h) {
+    int64_t n = sq_vec_len(v);
+    h = sq_hash_u64((uint64_t)n, h);
+    if (t->kind == SQ_U8 && n) return sq_hash_bytes(v->data, (size_t)n, h);
+    for (int64_t i = 0; i < n; i++) h = t->hash(v->data + i * t->size, h);
+    return h;
+}
+/// `n` bytes of a new `Vec(u8)`.
+static SqVec *sq_bytes_new(const void *p, int64_t n) {
+    SqVec *v = sq_vec_with(n, &sq_t_u8);
+    if (v) {
+        if (p) memcpy(v->data, p, (size_t)n);
+        v->len = n;
+    }
+    return v;
+}
+static SqVec *sqx_str_bytes(SqStr s) { return sq_bytes_new(s.ptr, s.len); }
+static bool sqx__utf8_ok(SqVec *v) { return !v || sq_utf8_ok((const uint8_t *)v->data, v->len); }
+static SqStr sqx__from_bytes(SqVec *v) { return v ? sq_str_new(v->data, v->len) : (SqStr){0, "", 0}; }
+static SqStr sqx_str_from_utf8_lossy(SqVec *v) { return v ? sq_str_lossy(v->data, v->len) : (SqStr){0, "", 0}; }
+
+static inline int64_t sqx_Vec_len(SqVec *v, const SqType *t SQ_UNUSED) { return sq_vec_len(v); }
+static inline void sqx_Vec_push(SqVec **v, void *x, const SqType *t) { sq_vec_push(v, x, t); }
+static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site) {
+    if (n < 0 || n > (INT64_C(1) << 40)) sq_trap(site, n < 0 ? "a `Vec` cannot have a negative length" : "out of memory");
+    SqVec *v = sq_vec_with(n, t);
+    for (int64_t i = 0; i < n; i++) {
+        memcpy(v->data + i * t->size, x, t->size);
+        sq_retain_as(t, x);
+    }
+    if (v) v->len = n;
+    return v;
+}
+static void sqx_Vec_clear(SqVec **v, const SqType *t) {
+    SqVec *old = *v;
+    if (old && sq_unique(&old->h)) {
+        // Keeps its room, for the next round.
+        int64_t n = old->len;
+        old->len = 0;
+        if (t->drop)
+            for (int64_t i = 0; i < n; i++) t->drop(old->data + i * t->size);
+        return;
+    }
+    *v = 0;
+    sq_vec_drop(old, t);
+}
+static void sqx_Vec_truncate(SqVec **v, int64_t n, const SqType *t) {
+    if (n < 0) n = 0;
+    if (n >= sq_vec_len(*v)) return;
+    sq_vec_own(v, 0, t);
+    int64_t old = (*v)->len;
+    (*v)->len = n;
+    if (t->drop)
+        for (int64_t i = n; i < old; i++) t->drop((*v)->data + i * t->size);
+}
+static void sqx_Vec_reserve(SqVec **v, int64_t n, const SqType *t, const SqSite *site) {
+    if (n > (INT64_C(1) << 40)) sq_trap(site, "out of memory");
+    if (n > 0 && (!*v || (*v)->cap - (*v)->len < n || !sq_unique(&(*v)->h))) sq_vec_own(v, n, t);
+}
+static void sqx_Vec_insert(SqVec **v, int64_t i, void *x, const SqType *t, const SqSite *site) {
+    int64_t n = sq_vec_len(*v);
+    if (i < 0 || i > n) sq_trap_index(site, i, n);
+    sq_vec_own(v, 1, t);
+    char *at = (*v)->data + i * t->size;
+    memmove(at + t->size, at, (size_t)(n - i) * t->size);
+    memcpy(at, x, t->size);
+    (*v)->len++;
+}
+static void sqx_Vec_remove(void *out, SqVec **v, int64_t i, const SqType *t, const SqSite *site) {
+    int64_t n = sq_vec_len(*v);
+    if (i < 0 || i >= n) sq_trap_index(site, i, n);
+    sq_vec_own(v, 0, t);
+    char *at = (*v)->data + i * t->size;
+    memcpy(out, at, t->size);
+    memmove(at, at + t->size, (size_t)(n - i - 1) * t->size);
+    (*v)->len--;
+}
+static void sqx_Vec_swap(SqVec **v, int64_t i, int64_t j, const SqType *t, const SqSite *site) {
+    char *a = sq_vec_mut(v, i, t, site), *b = sq_vec_mut(v, j, t, site);
+    for (uint32_t k = 0; k < t->size; k++) {
+        char c = a[k];
+        a[k] = b[k];
+        b[k] = c;
+    }
+}
+static void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t) {
+    int64_t n = sq_vec_len(more);
+    if (n == 0) return;
+    sq_vec_own(v, n, t);
+    char *at = (*v)->data + (*v)->len * t->size;
+    memcpy(at, more->data, (size_t)n * t->size);
+    if (t->retain)
+        for (int64_t i = 0; i < n; i++) t->retain(at + i * t->size);
+    (*v)->len += n;
+}
+static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
+    int64_t n = sq_vec_len(v);
+    if (from < 0 || to > n || from > to) {
+        char m[112];
+        snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, n);
+        sq_trap(site, m);
+    }
+    SqVec *r = sq_vec_with(to - from, t);
+    if (!r) return 0;
+    memcpy(r->data, v->data + from * t->size, (size_t)(to - from) * t->size);
+    r->len = to - from;
+    if (t->retain)
+        for (int64_t i = 0; i < r->len; i++) t->retain(r->data + i * t->size);
+    return r;
+}
+static void sqx_Vec_reverse(SqVec **v, const SqType *t) {
+    for (int64_t i = 0, j = sq_vec_len(*v) - 1; i < j; i++, j--) sqx_Vec_swap(v, i, j, t, 0);
+}
+static void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t) {
+    int64_t n = sq_vec_len(*v);
+    if (n < 2) return;
+    sq_vec_own(v, 0, t);
+    SqVec *r = sq_vec_with(n, t);
+    for (int64_t i = 0; i < n; i++) memcpy(r->data + i * t->size, (*v)->data + ((int64_t *)order->data)[i] * t->size, t->size);
+    r->len = n;
+    free(*v);
+    *v = r;
+}
+static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
+    SqVec *x = *a;
+    *a = *b;
+    *b = x;
+}
+
+// ---- HashMap
+
+static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
+    if (cap > INT32_MAX / 2) sq_trap(sq_site, "a `HashMap` holds a billion entries at most");
+    uint32_t va = (k->size + 7) & ~7u, stride = (va + v->size + 7) & ~7u;
+    SqMap *m = sq_alloc(sizeof(SqMap) + (size_t)cap * stride);
+    m->h.rc = 1;
+    m->len = 0;
+    m->cap = cap;
+    m->value_at = va;
+    m->stride = stride;
+    int64_t slots = 8;
+    while (slots * 3 < cap * 4) slots *= 2;
+    m->mask = slots - 1;
+    m->index = sq_alloc((size_t)slots * 4);
+    memset(m->index, 0xFF, (size_t)slots * 4);
+    return m;
+}
+static void sq_map_drop_entries(SqMap *m, const SqType *k, const SqType *v) {
+    if (k->drop || v->drop)
+        for (int64_t i = 0; i < m->len; i++) {
+            sq_drop_as(k, sq_map_key(m, i));
+            sq_drop_as(v, sq_map_value(m, i));
+        }
+}
+void sq_map_free(SqMap *m, const SqType *k, const SqType *v) {
+    sq_map_drop_entries(m, k, v);
+    free(m->index);
+    free(m);
+}
+static inline int64_t sq_map_slot(const SqMap *m, const void *key, const SqType *k) {
+    int64_t s = (int64_t)k->hash(key, sq_seed) & m->mask;
+    while (m->index[s] >= 0 && !k->eq(sq_map_key(m, m->index[s]), key)) s = (s + 1) & m->mask;
+    return s;
+}
+int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+    if (!m || m->len == 0) return -1;
+    return m->index[sq_map_slot(m, key, k)];
+}
+static void sq_map_reindex(SqMap *m, const SqType *k) {
+    memset(m->index, 0xFF, (size_t)(m->mask + 1) * 4);
+    for (int64_t i = 0; i < m->len; i++) {
+        int64_t s = (int64_t)k->hash(sq_map_key(m, i), sq_seed) & m->mask;
+        while (m->index[s] >= 0) s = (s + 1) & m->mask;
+        m->index[s] = (int32_t)i;
+    }
+}
+static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *v) {
+    SqMap *m = *mp, *r = sq_map_with(cap, k, v);
+    r->len = m->len;
+    memcpy(r->data, m->data, (size_t)m->len * m->stride);
+    if (sq_unique(&m->h)) {
+        free(m->index);
+        free(m);
+    } else {
+        for (int64_t i = 0; i < r->len; i++) {
+            sq_retain_as(k, sq_map_key(r, i));
+            sq_retain_as(v, sq_map_value(r, i));
+        }
+        sq_map_drop(m, k, v);
+    }
+    sq_map_reindex(r, k);
+    *mp = r;
+}
+void sq_map_own(SqMap **m, const SqType *k, const SqType *v) {
+    if (*m && !sq_unique(&(*m)->h)) sq_map_room(m, (*m)->cap, k, v);
+}
+void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const SqType *v) {
+    if (!*mp) *mp = sq_map_with(8, k, v);
+    else if (!sq_unique(&(*mp)->h)) sq_map_room(mp, (*mp)->len == (*mp)->cap ? (*mp)->cap * 2 : (*mp)->cap, k, v);
+    SqMap *m = *mp;
+    int64_t s = sq_map_slot(m, key, k);
+    int32_t i = m->index[s];
+    if (i >= 0) {
+        // The old value goes last: dropping it may run into this map again.
+        char old[256], *at = sq_map_value(m, i);
+        char *o = v->size <= sizeof old ? old : sq_alloc(v->size);
+        memcpy(o, at, v->size);
+        memcpy(at, value, v->size);
+        sq_drop_as(k, key);
+        sq_drop_as(v, o);
+        if (o != old) free(o);
+        return;
+    }
+    if (m->len == m->cap) {
+        sq_map_room(mp, m->cap * 2, k, v);
+        m = *mp;
+        s = sq_map_slot(m, key, k);
+    }
+    memcpy(sq_map_key(m, m->len), key, k->size);
+    memcpy(sq_map_value(m, m->len), value, v->size);
+    m->index[s] = (int32_t)m->len++;
+}
+bool sq_map_remove(SqMap **mp, const void *key, void *out, const SqType *k, const SqType *v) {
+    if (sq_map_find(*mp, key, k) < 0) return false;
+    sq_map_own(mp, k, v);
+    SqMap *m = *mp;
+    int64_t s = sq_map_slot(m, key, k);
+    int64_t i = m->index[s], last = m->len - 1;
+    memcpy(out, sq_map_value(m, i), v->size);
+    // Close the gap in the run of slots.
+    int64_t hole = s, t = (s + 1) & m->mask;
+    while (m->index[t] >= 0) {
+        int64_t home = (int64_t)k->hash(sq_map_key(m, m->index[t]), sq_seed) & m->mask;
+        if (((t - home) & m->mask) >= ((t - hole) & m->mask)) {
+            m->index[hole] = m->index[t];
+            hole = t;
+        }
+        t = (t + 1) & m->mask;
+    }
+    m->index[hole] = -1;
+    if (i != last) {
+        int64_t q = (int64_t)k->hash(sq_map_key(m, last), sq_seed) & m->mask;
+        while (m->index[q] != last) q = (q + 1) & m->mask;
+        m->index[q] = (int32_t)i;
+    }
+    char dead[256];
+    char *d = k->size <= sizeof dead ? dead : sq_alloc(k->size);
+    memcpy(d, sq_map_key(m, i), k->size);
+    if (i != last) memcpy(sq_map_key(m, i), sq_map_key(m, last), m->stride);
+    m->len--;
+    sq_drop_as(k, d);
+    if (d != dead) free(d);
+    return true;
+}
+static bool sq_map_eq(const SqMap *a, const SqMap *b, const SqType *k, const SqType *v) {
+    if (sq_map_len(a) != sq_map_len(b)) return false;
+    for (int64_t i = 0; i < sq_map_len(a); i++) {
+        int64_t j = sq_map_find(b, sq_map_key(a, i), k);
+        if (j < 0 || !v->eq(sq_map_value(a, i), sq_map_value(b, j))) return false;
+    }
+    return true;
+}
+static inline SqMap *sqx_HashMap_new(const SqType *k SQ_UNUSED, const SqType *v SQ_UNUSED) { return 0; }
+static inline int64_t sqx_HashMap_len(SqMap *m, const SqType *k SQ_UNUSED, const SqType *v SQ_UNUSED) { return sq_map_len(m); }
+static inline void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v) { sq_map_insert(m, key, value, k, v); }
+static inline bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) { return sq_map_find(m, key, k) >= 0; }
+static void sqx_HashMap__remove(SqMap **m, const void *key, SqVec **out, const SqType *k, const SqType *v) {
+    sq_vec_own(out, 1, v);
+    if (sq_map_remove(m, key, (*out)->data + (*out)->len * v->size, k, v)) (*out)->len++;
+}
+static void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v) {
+    SqMap *old = *m;
+    *m = 0;
+    sq_map_drop(old, k, v);
+}
+
+// ---- output
+
+static void sqx_write(SqStr s) {
+    if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+static void sqx_print(const void *x, const SqType *t) {
+    if (t->kind == SQ_STR) {
+        sqx_write(*(const SqStr *)x);
+        fputc('\n', stdout);
+        return;
+    }
+    SqStr b = {0};
+    sq_show(&b, x, t, false);
+    sq_str_append(&b, SQ_LIT("\n"));
+    sqx_write(b);
+    sq_str_drop(b);
+}
+/// One `write`, so that lines of several threads stay whole.
+static void sqx_eprint(const void *x, const SqType *t) {
+    fflush(stdout);
+    SqStr b = {0};
+    sq_show(&b, x, t, false);
+    sq_str_append(&b, SQ_LIT("\n"));
+    for (int64_t i = 0; i < b.len;) {
+        ssize_t n = write(2, b.ptr + i, (size_t)(b.len - i));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        i += n;
+    }
+    sq_str_drop(b);
+}
+_Noreturn static void sqx_panic(SqStr s, const SqSite *site) { sq_die(site, "panic: ", s); }
+_Noreturn static void sqx_panic_above(SqStr s) { sq_die(sq_site, "panic: ", s); }
+
+// ---- starting and stopping
+
+static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED) {
+    static const char m[] = "trap: stack overflow, most likely a function that calls itself without end\n";
+    if (write(2, m, sizeof m - 1) < 0) {}
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+/// Each thread needs a stack of its own for reporting that its real one is full.
+static void sq_guard_stack(void) {
+    stack_t st = {.ss_sp = malloc(65536), .ss_size = 65536};
+    sigaltstack(&st, 0);
+}
+void sq_start(int argc, char **argv) {
+    sq_argc = argc;
+    sq_argv = argv;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || read(fd, &sq_seed, 8) != 8) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
+    if (fd >= 0) close(fd);
+    signal(SIGPIPE, SIG_IGN);
+    sq_guard_stack();
+    struct sigaction sa = {.sa_sigaction = sq_on_fault, .sa_flags = SA_ONSTACK | SA_SIGINFO};
+    sigaction(SIGSEGV, &sa, 0);
+    sigaction(SIGBUS, &sa, 0);
+}
+#ifdef SQ_LEAKS
+static int64_t sq_live_before;
+static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
+#else
+static void sq_leaks_from_here(void) {}
+#endif
+int sq_finish(int code) {
+#ifdef SQ_LEAKS
+    if (code == 0 && sq_live != sq_live_before) {
+        fflush(stdout);
+        fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
+        code = 99;
+    }
+#endif
+    if (fflush(stdout) != 0 && code == 0) code = 1;
+    return code;
+}
+
+// ---- tests: each in a process of its own, several at a time
+
+static double sq_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+int sq_run_tests(const SqTest *tests, int n) {
+    typedef struct { pid_t pid; int out; double start, end; int status; } Run;
+    Run *r = calloc((size_t)n + 1, sizeof *r);
+    long jobs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (jobs < 1) jobs = 1;
+    int started = 0, running = 0, failed = 0;
+    double begin = sq_seconds();
+    while (started < n || running > 0) {
+        while (started < n && running < jobs) {
+            Run *x = &r[started];
+            char name[] = "/tmp/squid-test-XXXXXX";
+            const char *dir = getenv("TMPDIR");
+            char path[1024];
+            snprintf(path, sizeof path, "%s/squid-test-XXXXXX", dir && *dir ? dir : "/tmp");
+            x->out = mkstemp(path);
+            if (x->out < 0) x->out = mkstemp(name);
+            else unlink(path);
+            fflush(stdout);
+            x->start = sq_seconds();
+            x->pid = fork();
+            if (x->pid == 0) {
+                dup2(x->out, 1);
+                dup2(x->out, 2);
+                sq_leaks_from_here();
+                tests[started].run();
+                _exit(sq_finish(0));
+            }
+            started++;
+            running++;
+        }
+        int status;
+        pid_t p = waitpid(-1, &status, 0);
+        for (int i = 0; i < started; i++)
+            if (r[i].pid == p) {
+                r[i].status = status;
+                r[i].end = sq_seconds();
+                running--;
+            }
+    }
+    for (int i = 0; i < n; i++) {
+        bool ok = WIFEXITED(r[i].status) && WEXITSTATUS(r[i].status) == 0;
+        printf("%s %s (%.0f ms)\n", ok ? "ok  " : "FAIL", tests[i].name, (r[i].end - r[i].start) * 1000);
+        if (ok) continue;
+        failed++;
+        printf("     %s\n", tests[i].at);
+        fflush(stdout);
+        lseek(r[i].out, 0, SEEK_SET);
+        char buf[4096];
+        ssize_t k;
+        bool fresh = true;
+        while ((k = read(r[i].out, buf, sizeof buf)) > 0)
+            for (ssize_t j = 0; j < k; j++) {
+                if (fresh) fputs("     | ", stdout);
+                putchar(buf[j]);
+                fresh = buf[j] == '\n';
+            }
+        if (!fresh) putchar('\n');
+        if (WIFSIGNALED(r[i].status)) printf("     | killed by signal %d\n", WTERMSIG(r[i].status));
+    }
+    printf("%d passed, %d failed (%.2f s)\n", n - failed, failed, sq_seconds() - begin);
+    fflush(stdout);
+    free(r);
+    return failed ? 1 : 0;
+}

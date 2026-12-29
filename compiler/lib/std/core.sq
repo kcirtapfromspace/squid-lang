@@ -1,0 +1,662 @@
+/// What every file can use without an import.
+
+/// A value that may be missing.
+pub enum Option(T) { some(T), none }
+
+/// What can fail. `Result(T)` means `Result(T, Error)`.
+pub enum Result(T, E) { ok(T), err(E) }
+
+/// An error with nothing but a message. `?` turns any other error into it where a function returns
+/// `Result(T)`.
+pub struct Error { message: str }
+
+pub fn Error.show(self: Error) -> str { self.message }
+
+/// `return .err(error("no such flight"))`
+pub fn error(message: str) -> Error { Error { message } }
+
+// ---- output and stopping
+
+/// Writes any value and ends the line.
+pub extern fn print<T: Show>(x: T) !io from "squid"
+
+/// Writes text as it is.
+pub extern fn write(text: str) !io from "squid"
+
+/// Writes any value to standard error and ends the line.
+pub extern fn eprint<T: Show>(x: T) !io from "squid"
+
+/// Stops the program with a message.
+pub extern fn panic(message: str) !panic -> never from "squid:site"
+
+/// The same, blaming the line that called the function this is in.
+extern fn panic_above(message: str) !panic -> never from "squid"
+
+pub fn assert(ok: bool) !panic {
+    if !ok { panic_above("assertion failed") }
+}
+
+/// Fails with both values when they differ.
+pub fn assert_eq<T: Eq + Show>(found: T, wanted: T) !alloc !panic {
+    if found != wanted { panic_above("not equal\n  found:  ${found}\n  wanted: ${wanted}") }
+}
+
+/// Text for any value, as in `"${x}"`.
+pub fn show<T: Show>(x: T) !alloc -> str { "${x}" }
+
+pub fn min<T: Ord>(a: T, b: T) -> T { if b < a { b } else { a } }
+
+pub fn max<T: Ord>(a: T, b: T) -> T { if b > a { b } else { a } }
+
+pub fn clamp<T: Ord>(x: T, low: T, high: T) -> T { if x < low { low } else if x > high { high } else { x } }
+
+// ---- Option
+
+pub fn Option.is_some<T>(self: Option(T)) -> bool {
+    match self {
+        .some(_) => true
+        .none => false
+    }
+}
+
+pub fn Option.is_none<T>(self: Option(T)) -> bool { !self.is_some() }
+
+/// The value, or a panic. `??` and `if let` are kinder.
+pub fn Option.unwrap<T>(self: Option(T)) !panic -> T {
+    match self {
+        .some(x) => x
+        .none => panic_above("`unwrap` on `.none`")
+    }
+}
+
+pub fn Option.expect<T>(self: Option(T), message: str) !panic -> T {
+    match self {
+        .some(x) => x
+        .none => panic_above(message)
+    }
+}
+
+pub fn Option.map<T, U>(self: Option(T), f: fn(T) !any -> U) -> Option(U) {
+    match self {
+        .some(x) => .some(f(x))
+        .none => .none
+    }
+}
+
+pub fn Option.and_then<T, U>(self: Option(T), f: fn(T) !any -> Option(U)) -> Option(U) {
+    match self {
+        .some(x) => f(x)
+        .none => .none
+    }
+}
+
+/// `list.first().ok_or(error("empty"))?`
+pub fn Option.ok_or<T, E>(self: Option(T), e: E) -> Result(T, E) {
+    match self {
+        .some(x) => .ok(x)
+        .none => .err(e)
+    }
+}
+
+// ---- Result
+
+pub fn Result.is_ok<T, E>(self: Result(T, E)) -> bool {
+    match self {
+        .ok(_) => true
+        .err(_) => false
+    }
+}
+
+pub fn Result.is_err<T, E>(self: Result(T, E)) -> bool { !self.is_ok() }
+
+/// The value, or a panic that shows the error.
+pub fn Result.unwrap<T, E: Show>(self: Result(T, E)) !alloc !panic -> T {
+    match self {
+        .ok(x) => x
+        .err(e) => panic_above("`unwrap` on an error: ${e}")
+    }
+}
+
+pub fn Result.expect<T, E: Show>(self: Result(T, E), message: str) !alloc !panic -> T {
+    match self {
+        .ok(x) => x
+        .err(e) => panic_above("${message}: ${e}")
+    }
+}
+
+pub fn Result.map<T, U, E>(self: Result(T, E), f: fn(T) !any -> U) -> Result(U, E) {
+    match self {
+        .ok(x) => .ok(f(x))
+        .err(e) => .err(e)
+    }
+}
+
+pub fn Result.map_err<T, E, F>(self: Result(T, E), f: fn(E) !any -> F) -> Result(T, F) {
+    match self {
+        .ok(x) => .ok(x)
+        .err(e) => .err(f(e))
+    }
+}
+
+/// Says what was being done: `fs.read(path).context("reading the config")?`
+pub fn Result.context<T, E: Show>(self: Result(T, E), doing: str) !alloc -> Result(T, Error) {
+    match self {
+        .ok(x) => .ok(x)
+        .err(e) => .err(error("${doing}: ${e}"))
+    }
+}
+
+/// Drops the error.
+pub fn Result.to_option<T, E>(self: Result(T, E)) -> Option(T) {
+    match self {
+        .ok(x) => .some(x)
+        .err(_) => .none
+    }
+}
+
+/// The error, if there is one.
+pub fn Result.error<T, E>(self: Result(T, E)) -> Option(E) {
+    match self {
+        .ok(_) => .none
+        .err(e) => .some(e)
+    }
+}
+
+// ---- str: UTF-8 text. Positions are bytes. Slices share the text, so they cost nothing.
+
+/// Bytes, not characters.
+pub extern fn str.len(self: str) -> i64 from "squid"
+
+pub fn str.is_empty(self: str) -> bool { self.len() == 0 }
+
+pub extern fn str.byte(self: str, i: i64) -> u8 from "squid:site"
+
+/// `s[a..b]`. Traps when it is out of range or would cut a character in two.
+pub extern fn str.slice(self: str, from: i64, to: i64) -> str from "squid:site"
+
+pub extern fn str.starts_with(self: str, prefix: str) -> bool from "squid"
+
+pub extern fn str.ends_with(self: str, suffix: str) -> bool from "squid"
+
+extern fn str._find(self: str, part: str, from: i64) -> i64 from "squid"
+
+pub fn str.find(self: str, part: str) -> Option(i64) { self.find_from(part, 0) }
+
+/// Looks from byte `from` on.
+pub fn str.find_from(self: str, part: str, from: i64) -> Option(i64) {
+    let i = self._find(part, from)
+    if i < 0 { .none } else { .some(i) }
+}
+
+pub fn str.find_last(self: str, part: str) -> Option(i64) {
+    let i = self.len() - part.len()
+    while i >= 0 {
+        if self._find(part, i) == i { return .some(i) }
+        i -= 1
+    }
+    .none
+}
+
+pub fn str.contains(self: str, part: str) -> bool { self._find(part, 0) >= 0 }
+
+/// Without spaces, tabs and line ends on either side.
+pub extern fn str.trim(self: str) -> str from "squid"
+
+pub extern fn str.trim_start(self: str) -> str from "squid"
+
+pub extern fn str.trim_end(self: str) -> str from "squid"
+
+pub fn str.strip_prefix(self: str, prefix: str) -> Option(str) {
+    if self.starts_with(prefix) { .some(self[prefix.len()..self.len()]) } else { .none }
+}
+
+pub fn str.strip_suffix(self: str, suffix: str) -> Option(str) {
+    if self.ends_with(suffix) { .some(self[0..self.len() - suffix.len()]) } else { .none }
+}
+
+/// Always at least one part. An empty separator gives the characters.
+pub fn str.split(self: str, separator: str) !alloc -> Vec(str) {
+    if separator.is_empty() { return self.chars() }
+    let out: Vec(str) = []
+    let from = 0
+    while let .some(i) = self.find_from(separator, from) {
+        out.push(self[from..i])
+        from = i + separator.len()
+    }
+    out.push(self[from..self.len()])
+    out
+}
+
+/// What is before and after the first `separator`.
+pub struct Halves { before: str, after: str }
+
+pub fn str.split_once(self: str, separator: str) -> Option(Halves) {
+    let i = self.find(separator)?
+    .some(Halves { before: self[0..i], after: self[i + separator.len()..self.len()] })
+}
+
+/// The parts between any run of spaces, tabs and line ends.
+pub fn str.words(self: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let start = -1
+    for i in 0..self.len() {
+        let b = self.byte(i)
+        if b == 32 || (b >= 9 && b <= 13) {
+            if start >= 0 { out.push(self[start..i]) }
+            start = -1
+        } else if start < 0 { start = i }
+    }
+    if start >= 0 { out.push(self[start..self.len()]) }
+    out
+}
+
+/// Without the line ends, `\r` included. A line end at the very end adds no empty line.
+pub fn str.lines(self: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let from = 0
+    while from < self.len() {
+        let end = self.find_from("\n", from) ?? self.len()
+        let line = self[from..end]
+        out.push(line.strip_suffix("\r") ?? line)
+        from = end + 1
+    }
+    out
+}
+
+/// Each character as text of its own.
+pub fn str.chars(self: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let i = 0
+    while i < self.len() {
+        let n = self._char_len(i)
+        out.push(self[i..i + n])
+        i += n
+    }
+    out
+}
+
+extern fn str._char_len(self: str, i: i64) -> i64 from "squid"
+
+/// The number of the character that starts at byte `i`; 65533 when none does.
+pub extern fn str.code_at(self: str, i: i64) -> u32 from "squid:site"
+
+pub extern fn str.bytes(self: str) !alloc -> Vec(u8) from "squid"
+
+pub extern fn str.replace(self: str, part: str, with: str) !alloc -> str from "squid"
+
+pub extern fn str.repeat(self: str, times: i64) !alloc -> str from "squid:site"
+
+/// Only a-z and A-Z change.
+pub extern fn str.upper(self: str) !alloc -> str from "squid"
+
+pub extern fn str.lower(self: str) !alloc -> str from "squid"
+
+/// How many characters it has.
+pub extern fn str.count_chars(self: str) -> i64 from "squid"
+
+pub fn str.pad_start(self: str, width: i64, with: str) !alloc -> str {
+    let lack = width - self.count_chars()
+    if lack > 0 { with.repeat(lack) + self } else { self }
+}
+
+pub fn str.pad_end(self: str, width: i64, with: str) !alloc -> str {
+    let lack = width - self.count_chars()
+    if lack > 0 { self + with.repeat(lack) } else { self }
+}
+
+extern fn str._is_int(self: str) -> bool from "squid"
+extern fn str._int(self: str) -> i64 from "squid"
+extern fn str._is_uint(self: str) -> bool from "squid"
+extern fn str._uint(self: str) -> u64 from "squid"
+extern fn str._is_float(self: str) -> bool from "squid"
+extern fn str._float(self: str) -> f64 from "squid"
+
+/// The whole text must be a number, with no spaces.
+pub fn str.to_i64(self: str) -> Option(i64) { if self._is_int() { .some(self._int()) } else { .none } }
+
+pub fn str.to_u64(self: str) -> Option(u64) { if self._is_uint() { .some(self._uint()) } else { .none } }
+
+pub fn str.to_f64(self: str) -> Option(f64) { if self._is_float() { .some(self._float()) } else { .none } }
+
+/// Hexadecimal digits, without `0x`.
+pub fn str.hex_to_u64(self: str) -> Option(u64) {
+    if self.is_empty() || self.len() > 16 { return .none }
+    let n: u64 = 0
+    for i in 0..self.len() {
+        let b = self.byte(i)
+        let digit = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return .none }
+        n = (n << 4) | digit.to_u64()
+    }
+    .some(n)
+}
+
+extern fn _utf8_ok(bytes: Vec(u8)) -> bool from "squid"
+extern fn _from_bytes(bytes: Vec(u8)) !alloc -> str from "squid"
+
+/// Text from bytes, or `.none` when they are not UTF-8.
+pub fn str.from_utf8(bytes: Vec(u8)) !alloc -> Option(str) {
+    if _utf8_ok(bytes) { .some(_from_bytes(bytes)) } else { .none }
+}
+
+/// The same, with U+FFFD in place of what is not UTF-8.
+pub extern fn str.from_utf8_lossy(bytes: Vec(u8)) !alloc -> str from "squid"
+
+/// The character with this number; U+FFFD if there is none.
+pub extern fn str.from_code(code: u32) !alloc -> str from "squid"
+
+// ---- numbers
+
+pub fn i64.abs(self: i64) -> i64 { if self < 0 { -self } else { self } }
+
+/// Traps when the result does not fit.
+pub fn i64.pow(self: i64, n: i64) -> i64 {
+    let out = 1
+    for i in 0..n { out *= self }
+    out
+}
+
+/// The remainder that is never negative, for `n > 0`.
+pub fn i64.mod(self: i64, n: i64) -> i64 {
+    let r = self % n
+    if r < 0 { r + n } else { r }
+}
+
+/// The quotient rounded down, which goes with `mod`.
+pub fn i64.div_floor(self: i64, n: i64) -> i64 { (self - self.mod(n)) / n }
+
+pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"
+pub extern fn i64.wrapping_mul(self: i64, x: i64) -> i64 from "squid"
+pub extern fn u64.wrapping_add(self: u64, x: u64) -> u64 from "squid"
+pub extern fn u64.wrapping_mul(self: u64, x: u64) -> u64 from "squid"
+pub extern fn u32.wrapping_add(self: u32, x: u32) -> u32 from "squid"
+pub extern fn u64.count_ones(self: u64) -> i64 from "squid"
+
+/// Lower case, no `0x`, no leading zeros.
+pub extern fn u64.to_hex(self: u64) !alloc -> str from "squid"
+
+pub fn u32.to_hex(self: u32) !alloc -> str { self.to_u64().to_hex() }
+pub fn u8.to_hex(self: u8) !alloc -> str { self.to_u64().to_hex().pad_start(2, "0") }
+
+pub extern fn f64.abs(self: f64) -> f64 from "squid"
+pub extern fn f64.floor(self: f64) -> f64 from "squid"
+pub extern fn f64.ceil(self: f64) -> f64 from "squid"
+/// Halves go away from zero.
+pub extern fn f64.round(self: f64) -> f64 from "squid"
+pub extern fn f64.trunc(self: f64) -> f64 from "squid"
+pub extern fn f64.sqrt(self: f64) -> f64 from "squid"
+pub extern fn f64.pow(self: f64, x: f64) -> f64 from "squid"
+pub extern fn f64.exp(self: f64) -> f64 from "squid"
+/// Natural logarithm.
+pub extern fn f64.ln(self: f64) -> f64 from "squid"
+pub extern fn f64.log2(self: f64) -> f64 from "squid"
+pub extern fn f64.log10(self: f64) -> f64 from "squid"
+pub extern fn f64.sin(self: f64) -> f64 from "squid"
+pub extern fn f64.cos(self: f64) -> f64 from "squid"
+pub extern fn f64.tan(self: f64) -> f64 from "squid"
+pub extern fn f64.asin(self: f64) -> f64 from "squid"
+pub extern fn f64.acos(self: f64) -> f64 from "squid"
+pub extern fn f64.atan(self: f64) -> f64 from "squid"
+/// The angle of the point (x, self).
+pub extern fn f64.atan2(self: f64, x: f64) -> f64 from "squid"
+pub fn f64.is_nan(self: f64) -> bool { self != self }
+pub extern fn f64.is_finite(self: f64) -> bool from "squid"
+/// The remainder of the division, with the sign of `self`.
+pub extern fn f64.rem(self: f64, x: f64) -> f64 from "squid"
+/// With exactly this many digits after the point: `2.5.to_fixed(2)` is `2.50`.
+pub extern fn f64.to_fixed(self: f64, digits: i64) !alloc -> str from "squid"
+pub extern fn f64.to_bits(self: f64) -> u64 from "squid"
+pub extern fn f64.from_bits(bits: u64) -> f64 from "squid"
+
+// ---- Vec
+
+pub extern fn Vec.len<T>(self: Vec(T)) -> i64 from "squid"
+
+pub fn Vec.is_empty<T>(self: Vec(T)) -> bool { self.len() == 0 }
+
+/// `n` copies of `x`.
+pub extern fn Vec.filled<T>(n: i64, x: T) !alloc -> Vec(T) from "squid:site"
+
+pub extern fn Vec.push<T>(mut self: Vec(T), x: T) !alloc from "squid:move"
+
+/// Takes away the last element.
+pub fn Vec.pop<T>(mut self: Vec(T)) !alloc -> Option(T) {
+    if self.is_empty() { .none } else { .some(self.remove(self.len() - 1)) }
+}
+
+pub fn Vec.get<T>(self: Vec(T), i: i64) -> Option(T) {
+    if i >= 0 && i < self.len() { .some(self[i]) } else { .none }
+}
+
+pub fn Vec.first<T>(self: Vec(T)) -> Option(T) { self.get(0) }
+
+pub fn Vec.last<T>(self: Vec(T)) -> Option(T) { self.get(self.len() - 1) }
+
+pub extern fn Vec.clear<T>(mut self: Vec(T)) from "squid"
+
+/// Keeps the first `n`.
+pub extern fn Vec.truncate<T>(mut self: Vec(T), n: i64) !alloc from "squid"
+
+/// Makes room for `n` more, so that pushing them does not move the rest.
+pub extern fn Vec.reserve<T>(mut self: Vec(T), n: i64) !alloc from "squid:site"
+
+/// Puts `x` before element `i`.
+pub extern fn Vec.insert<T>(mut self: Vec(T), i: i64, x: T) !alloc from "squid:move:site"
+
+/// Takes out element `i`; what follows moves up.
+pub extern fn Vec.remove<T>(mut self: Vec(T), i: i64) !alloc -> T from "squid:site"
+
+pub extern fn Vec.swap<T>(mut self: Vec(T), i: i64, j: i64) !alloc from "squid:site"
+
+pub extern fn Vec.extend<T>(mut self: Vec(T), more: Vec(T)) !alloc from "squid"
+
+/// `xs[a..b]`, a copy.
+pub extern fn Vec.slice<T>(self: Vec(T), from: i64, to: i64) !alloc -> Vec(T) from "squid:site"
+
+pub extern fn Vec.reverse<T>(mut self: Vec(T)) !alloc from "squid"
+
+/// Element `i` of the result is `self[order[i]]`.
+extern fn Vec._reorder<T>(mut self: Vec(T), order: Vec(i64)) !alloc from "squid"
+
+/// Smallest first. Equal elements keep their order.
+pub fn Vec.sort<T: Ord>(mut self: Vec(T)) !alloc { self.sort_by(|a, b| a < b) }
+
+/// Smallest key first: `flights.sort_by_key(|f| f.started)`.
+pub fn Vec.sort_by_key<T, K: Ord>(mut self: Vec(T), key: fn(T) !any -> K) !alloc {
+    let keys = self.map(key)
+    let order = _order(self.len(), |a, b| keys[a] < keys[b])
+    self._reorder(order)
+}
+
+/// `before(a, b)` says whether `a` must come before `b`. Equal elements keep their order.
+pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc {
+    let all = self
+    let order = _order(self.len(), |a, b| before(all[a], all[b]))
+    all = []
+    self._reorder(order)
+}
+
+/// A merge sort of the numbers below `n`.
+fn _order(n: i64, before: fn(i64, i64) !any -> bool) !alloc -> Vec(i64) {
+    let from: Vec(i64) = []
+    from.reserve(n)
+    for i in 0..n { from.push(i) }
+    let to = from
+    let width = 1
+    while width < n {
+        let start = 0
+        while start < n {
+            let middle = min(start + width, n)
+            let end = min(start + 2 * width, n)
+            let i = start
+            let j = middle
+            for k in start..end {
+                if i < middle && (j >= end || !before(from[j], from[i])) {
+                    to[k] = from[i]
+                    i += 1
+                } else {
+                    to[k] = from[j]
+                    j += 1
+                }
+            }
+            start = end
+        }
+        _exchange(mut from, mut to)
+        width *= 2
+    }
+    from
+}
+
+extern fn _exchange<T>(mut a: Vec(T), mut b: Vec(T)) from "squid"
+
+pub fn Vec.map<T, U>(self: Vec(T), f: fn(T) !any -> U) !alloc -> Vec(U) {
+    let out: Vec(U) = []
+    out.reserve(self.len())
+    for x in self { out.push(f(x)) }
+    out
+}
+
+pub fn Vec.filter<T>(self: Vec(T), keep: fn(T) !any -> bool) !alloc -> Vec(T) {
+    let out: Vec(T) = []
+    for x in self {
+        if keep(x) { out.push(x) }
+    }
+    out
+}
+
+/// `prices.fold(0.0, |sum, p| sum + p)`
+pub fn Vec.fold<T, A>(self: Vec(T), start: A, f: fn(A, T) !any -> A) -> A {
+    let total = start
+    for x in self { total = f(total, x) }
+    total
+}
+
+pub fn Vec.any<T>(self: Vec(T), f: fn(T) !any -> bool) -> bool {
+    for x in self {
+        if f(x) { return true }
+    }
+    false
+}
+
+pub fn Vec.all<T>(self: Vec(T), f: fn(T) !any -> bool) -> bool {
+    for x in self {
+        if !f(x) { return false }
+    }
+    true
+}
+
+/// The first element for which `f` holds.
+pub fn Vec.find<T>(self: Vec(T), f: fn(T) !any -> bool) -> Option(T) {
+    for x in self {
+        if f(x) { return .some(x) }
+    }
+    .none
+}
+
+pub fn Vec.position<T>(self: Vec(T), f: fn(T) !any -> bool) -> Option(i64) {
+    for i, x in self {
+        if f(x) { return .some(i) }
+    }
+    .none
+}
+
+pub fn Vec.index_of<T: Eq>(self: Vec(T), x: T) -> Option(i64) {
+    for i, y in self {
+        if x == y { return .some(i) }
+    }
+    .none
+}
+
+pub fn Vec.contains<T: Eq>(self: Vec(T), x: T) -> bool { self.index_of(x).is_some() }
+
+pub fn Vec.min<T: Ord>(self: Vec(T)) -> Option(T) {
+    let best = self.first()?
+    for x in self {
+        if x < best { best = x }
+    }
+    .some(best)
+}
+
+pub fn Vec.max<T: Ord>(self: Vec(T)) -> Option(T) {
+    let best = self.first()?
+    for x in self {
+        if x > best { best = x }
+    }
+    .some(best)
+}
+
+/// All elements as text, with `separator` between them.
+pub fn Vec.join<T: Show>(self: Vec(T), separator: str) !alloc -> str {
+    let out = ""
+    for i, x in self {
+        if i > 0 { out += separator }
+        out += "${x}"
+    }
+    out
+}
+
+// ---- HashMap: keeps the order in which keys were added, until one is removed
+
+pub extern fn HashMap.new<K: Hash, V>() -> HashMap(K, V) from "squid"
+
+pub extern fn HashMap.len<K: Hash, V>(self: HashMap(K, V)) -> i64 from "squid"
+
+pub fn HashMap.is_empty<K: Hash, V>(self: HashMap(K, V)) -> bool { self.len() == 0 }
+
+/// Adds or replaces. `map[key] = value` does the same.
+pub extern fn HashMap.insert<K: Hash, V>(mut self: HashMap(K, V), key: K, value: V) !alloc from "squid:move"
+
+pub extern fn HashMap.contains<K: Hash, V>(self: HashMap(K, V), key: K) -> bool from "squid"
+
+/// `map.get(key) ?? 0`. `map[key]` traps when the key is missing.
+pub fn HashMap.get<K: Hash, V>(self: HashMap(K, V), key: K) -> Option(V) {
+    if self.contains(key) { .some(self[key]) } else { .none }
+}
+
+/// Takes out a key. The last one added takes its place in the order.
+pub fn HashMap.remove<K: Hash, V>(mut self: HashMap(K, V), key: K) !alloc -> Option(V) {
+    let out: Vec(V) = []
+    self._remove(key, mut out)
+    out.pop()
+}
+
+extern fn HashMap._remove<K: Hash, V>(mut self: HashMap(K, V), key: K, mut out: Vec(V)) !alloc from "squid"
+
+pub extern fn HashMap.clear<K: Hash, V>(mut self: HashMap(K, V)) from "squid"
+
+pub fn HashMap.keys<K: Hash, V>(self: HashMap(K, V)) !alloc -> Vec(K) {
+    let out: Vec(K) = []
+    out.reserve(self.len())
+    for k, _ in self { out.push(k) }
+    out
+}
+
+pub fn HashMap.values<K: Hash, V>(self: HashMap(K, V)) !alloc -> Vec(V) {
+    let out: Vec(V) = []
+    out.reserve(self.len())
+    for _, v in self { out.push(v) }
+    out
+}
+
+// ---- HashSet
+
+pub struct HashSet(T: Hash) { _map: HashMap(T, bool) }
+
+pub fn HashSet.new<T: Hash>() -> HashSet(T) { HashSet { _map: HashMap.new() } }
+
+pub fn HashSet.from<T: Hash>(items: Vec(T)) !alloc -> HashSet(T) {
+    let out: HashSet(T) = HashSet.new()
+    for x in items { out.insert(x) }
+    out
+}
+
+pub fn HashSet.len<T: Hash>(self: HashSet(T)) -> i64 { self._map.len() }
+
+pub fn HashSet.is_empty<T: Hash>(self: HashSet(T)) -> bool { self._map.is_empty() }
+
+pub fn HashSet.insert<T: Hash>(mut self: HashSet(T), x: T) !alloc { self._map.insert(x, true) }
+
+pub fn HashSet.remove<T: Hash>(mut self: HashSet(T), x: T) !alloc { let _ = self._map.remove(x) }
+
+pub fn HashSet.contains<T: Hash>(self: HashSet(T), x: T) -> bool { self._map.contains(x) }
+
+pub fn HashSet.items<T: Hash>(self: HashSet(T)) !alloc -> Vec(T) { self._map.keys() }

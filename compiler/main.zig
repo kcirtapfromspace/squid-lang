@@ -1,0 +1,274 @@
+//! The `squidc` command.
+const std = @import("std");
+const Io = std.Io;
+const diag = @import("diag.zig");
+const sema = @import("sema.zig");
+const codegen = @import("codegen.zig");
+const project = @import("project.zig");
+const Allocator = std.mem.Allocator;
+
+pub const version = "1.0.0-dev";
+
+const usage =
+    \\squidc {s}: the Squid compiler
+    \\
+    \\  squidc new NAME               start a project
+    \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
+    \\  squidc run [PATH] [-- ARGS]   build and run
+    \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
+    \\  squidc build [PATH] [-o OUT]  an optimised program       --emit-c for its C code
+    \\  squidc version
+    \\
+    \\PATH is a .sq file or a folder with a squid.toml. Without one, it is the project you are in.
+    \\
+;
+
+const App = struct {
+    a: Allocator,
+    io: Io,
+    env: *std.process.Environ.Map,
+    diags: diag.Diags,
+    path: ?[]const u8 = null,
+    json: bool = false,
+    emit_c: bool = false,
+    release: bool = false,
+    out: ?[]const u8 = null,
+    filter: ?[]const u8 = null,
+    sanitize: bool = false,
+    rest: []const []const u8 = &.{},
+
+    fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
+        std.debug.print("squidc: " ++ fmt ++ "\n", args);
+        std.process.exit(2);
+    }
+
+    fn cacheDir(app: *App) []const u8 {
+        if (app.env.get("SQUID_CACHE")) |x| return x;
+        const home = app.env.get("HOME") orelse "/tmp";
+        if (@import("builtin").os.tag == .macos) return std.fs.path.join(app.a, &.{ home, "Library/Caches/squid" }) catch unreachable;
+        if (app.env.get("XDG_CACHE_HOME")) |x| return std.fs.path.join(app.a, &.{ x, "squid" }) catch unreachable;
+        return std.fs.path.join(app.a, &.{ home, ".cache/squid" }) catch unreachable;
+    }
+
+    /// Reads everything and checks it. Prints what is wrong and leaves if anything is.
+    fn front(app: *App, tests: bool) !struct { p: *project.Project, s: *sema.Sema } {
+        const p = try app.a.create(project.Project);
+        p.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
+        try app.locate(p, tests);
+        const s = try app.a.create(sema.Sema);
+        s.* = try .init(app.a, &app.diags, p.packages.items, p.modules.items, p.root);
+        // A file that does not parse would only add confusion.
+        if (app.diags.errors == 0) try s.run();
+        try app.report();
+        return .{ .p = p, .s = s };
+    }
+
+    fn locate(app: *App, p: *project.Project, tests: bool) !void {
+        const given = p.join(&.{ p.cwd, app.path orelse "." });
+        const stat = Io.Dir.cwd().statFile(app.io, given, .{}) catch fatal("there is no {s}", .{app.path orelse "."});
+        if (stat.kind != .directory) {
+            const dir = std.fs.path.dirname(given).?;
+            const pkg = try p.openPackage(p.findRoot(dir) orelse dir, null);
+            p.root = (try p.load(given, pkg)).?;
+            return;
+        }
+        const dir = p.findRoot(given) orelse fatal("there is no squid.toml in {s} or above it; name a .sq file, or start a project with `squidc new NAME`", .{app.path orelse "this folder"});
+        const pkg = try p.openPackage(dir, null);
+        const m = p.manifests.items[pkg];
+        for ([_][]const u8{ m.entry, m.lib }) |e| if (try p.load(p.join(&.{ dir, e }), pkg)) |id| {
+            p.root = id;
+            break;
+        };
+        if (p.root == 0 and app.diags.errors == 0) fatal("the project has neither {s} nor {s}", .{ m.entry, m.lib });
+        if (!tests) return;
+        // Files that only tests use.
+        for ([_][]const u8{ "src", "tests" }) |sub| {
+            var d = Io.Dir.cwd().openDir(app.io, p.join(&.{ dir, sub }), .{ .iterate = true }) catch continue;
+            defer d.close(app.io);
+            var w = try d.walk(app.a);
+            while (try w.next(app.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq")) {
+                _ = try p.load(p.join(&.{ dir, sub, e.path }), pkg);
+            };
+        }
+    }
+
+    fn report(app: *App) !void {
+        app.diags.sort();
+        var buf: [4096]u8 = undefined;
+        if (app.json) {
+            var w = Io.File.stdout().writer(app.io, &buf);
+            try app.diags.json(&w.interface);
+            try w.interface.flush();
+        } else {
+            var w = Io.File.stderr().writer(app.io, &buf);
+            try app.diags.text(&w.interface);
+            if (app.diags.errors > 0) try w.interface.print("{d} error{s}\n", .{ app.diags.errors, if (app.diags.errors == 1) "" else "s" });
+            try w.interface.flush();
+        }
+        if (app.diags.errors > 0) std.process.exit(1);
+    }
+
+    /// The whole program as one C file.
+    fn cCode(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) !struct { code: []const u8, libs: []const []const u8 } {
+        const out = codegen.generate(s, options);
+        var c: std.ArrayList(u8) = .empty;
+        var libs: std.ArrayList([]const u8) = .empty;
+        try libs.appendSlice(app.a, out.libs);
+        try c.appendSlice(app.a, project.runtime_h);
+        try c.appendSlice(app.a, noInclude(project.runtime_c));
+        for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
+            // `// link: curl` on the first line.
+            if (std.mem.startsWith(u8, l.c, "// link: ")) {
+                var it = std.mem.tokenizeScalar(u8, l.c[9 .. std.mem.indexOfScalar(u8, l.c, '\n') orelse l.c.len], ' ');
+                while (it.next()) |x| try libs.append(app.a, x);
+            }
+            try c.appendSlice(app.a, noInclude(l.c));
+        };
+        try c.appendSlice(app.a, out.code);
+        return .{ .code = c.items, .libs = libs.items };
+    }
+
+    fn noInclude(c: []const u8) []const u8 {
+        const line = "#include \"squid.h\"\n";
+        const i = std.mem.indexOf(u8, c, line) orelse return c;
+        return c[i + line.len ..];
+    }
+
+    /// Runs the C compiler unless the same code was built before. Gives the program's path.
+    fn compile(app: *App, p: *project.Project, s: *sema.Sema, options: codegen.Options) ![]const u8 {
+        const c = try app.cCode(p, s, options);
+        const cc = app.env.get("SQUID_CC") orelse "cc";
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(app.a, &.{ cc, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-ffp-contract=off", "-w", "-pthread" });
+        if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
+        if (app.env.get("SQUID_CFLAGS")) |x| {
+            var it = std.mem.tokenizeScalar(u8, x, ' ');
+            while (it.next()) |f| try argv.append(app.a, f);
+        }
+        const where = p.modules.items[p.root];
+        const name = p.diags.print("{s}-{x:0>16}{s}", .{ std.fs.path.basename(where.name), std.hash.Wyhash.hash(1, p.join(&.{ p.packages.items[where.package].dir, where.name })), if (options.tests) "-test" else if (app.release) "-release" else "" });
+        const dir = p.join(&.{ app.cacheDir(), "build", name });
+        Io.Dir.cwd().createDirPath(app.io, dir) catch |e| fatal("cannot make {s}: {t}", .{ dir, e });
+        const c_path = p.join(&.{ dir, "main.c" });
+        const bin = p.join(&.{ dir, "program" });
+        const key_path = p.join(&.{ dir, "key" });
+        var h: std.hash.Wyhash = .init(2);
+        for (argv.items) |x| {
+            h.update(x);
+            h.update("\x00");
+        }
+        h.update(c.code);
+        const key = p.diags.print("{x:0>16}", .{h.final()});
+        const old = Io.Dir.cwd().readFileAlloc(app.io, key_path, app.a, .limited(64)) catch "";
+        if (std.mem.eql(u8, old, key) and p.exists(bin)) return bin;
+        Io.Dir.cwd().deleteFile(app.io, key_path) catch {};
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = c_path, .data = c.code });
+        // Built aside, so that a program that is running stays whole.
+        const fresh = p.diags.print("{s}.new", .{bin});
+        try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
+        for (c.libs) |l| try argv.append(app.a, p.diags.print("-l{s}", .{l}));
+        const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set SQUID_CC to another one", .{ cc, e });
+        if (r.term != .exited or r.term.exited != 0) {
+            std.debug.print("{s}\nsquidc: the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}\n", .{ r.stderr, c_path });
+            std.process.exit(3);
+        }
+        try Io.Dir.rename(Io.Dir.cwd(), fresh, Io.Dir.cwd(), bin, app.io);
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = key_path, .data = key });
+        return bin;
+    }
+
+    fn exec(app: *App, bin: []const u8) noreturn {
+        var argv: std.ArrayList([]const u8) = .empty;
+        argv.append(app.a, bin) catch unreachable;
+        argv.appendSlice(app.a, app.rest) catch unreachable;
+        fatal("cannot start the program: {t}", .{std.process.replace(app.io, .{ .argv = argv.items })});
+    }
+
+    fn cmdBuild(app: *App) !void {
+        app.release = true;
+        const f = try app.front(false);
+        if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
+        const m = f.p.manifests.items[1];
+        const name = if (m.name.len > 0) m.name else std.fs.path.basename(f.p.modules.items[f.p.root].name);
+        if (app.emit_c) {
+            const out = app.out orelse f.p.diags.print("{s}.c", .{name});
+            const c = try app.cCode(f.p, f.s, .{});
+            return Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code });
+        }
+        const bin = try app.compile(f.p, f.s, .{});
+        const out = app.out orelse if (m.name.len > 0) blk: {
+            const dir = f.p.join(&.{ f.p.packages.items[1].dir, "build" });
+            try Io.Dir.cwd().createDirPath(app.io, dir);
+            break :blk f.p.join(&.{ dir, name });
+        } else name;
+        try Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{});
+        std.debug.print("{s}\n", .{f.p.short(out)});
+    }
+
+    fn cmdRun(app: *App) !void {
+        const f = try app.front(false);
+        if (f.s.main == null) fatal("there is no `main` in {s}", .{f.p.modules.items[f.p.root].name});
+        app.exec(try app.compile(f.p, f.s, .{}));
+    }
+
+    fn cmdTest(app: *App) !void {
+        const f = try app.front(true);
+        app.exec(try app.compile(f.p, f.s, .{ .tests = true, .filter = app.filter }));
+    }
+
+    fn flags(app: *App, args: []const []const u8) void {
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const x = args[i];
+            const next = struct {
+                fn get(list: []const []const u8, j: *usize) []const u8 {
+                    j.* += 1;
+                    if (j.* >= list.len) fatal("{s} needs a value", .{list[j.* - 1]});
+                    return list[j.*];
+                }
+            };
+            if (std.mem.eql(u8, x, "--")) {
+                app.rest = args[i + 1 ..];
+                return;
+            }
+            if (std.mem.eql(u8, x, "--json")) app.json = true //
+            else if (std.mem.eql(u8, x, "--emit-c")) app.emit_c = true //
+            else if (std.mem.eql(u8, x, "--release")) app.release = true //
+            else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
+            else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
+            else if (std.mem.startsWith(u8, x, "-")) fatal("there is no option {s}; see `squidc help`", .{x}) //
+            else if (app.path == null) app.path = x //
+            else fatal("one path at most; the program's own arguments go after `--`", .{});
+        }
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    var app: App = .{ .a = a, .io = init.io, .env = init.environ_map, .diags = .{ .arena = a } };
+    if (args.len < 2) {
+        std.debug.print(usage, .{version});
+        std.process.exit(2);
+    }
+    const cmd = args[1];
+    app.flags(@ptrCast(args[2..]));
+    const is = struct {
+        fn f(x: []const u8, y: []const u8) bool {
+            return std.mem.eql(u8, x, y);
+        }
+    }.f;
+    if (is(cmd, "check")) {
+        _ = try app.front(true);
+    } else if (is(cmd, "build")) try app.cmdBuild() //
+    else if (is(cmd, "run")) try app.cmdRun() //
+    else if (is(cmd, "test")) try app.cmdTest() //
+    else if (is(cmd, "version") or is(cmd, "--version")) std.debug.print("squidc {s}\n", .{version}) //
+    else if (is(cmd, "help") or is(cmd, "--help")) std.debug.print(usage, .{version}) //
+    else App.fatal("there is no command `{s}`; see `squidc help`", .{cmd});
+}
+
+test {
+    _ = @import("manifest.zig");
+}

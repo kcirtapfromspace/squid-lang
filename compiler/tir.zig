@@ -1,0 +1,132 @@
+//! The checked program: every name resolved, every type known, all sugar gone except what the
+//! C backend can do better by knowing about it.
+const ast = @import("ast.zig");
+const types = @import("types.zig");
+const Type = types.Type;
+const Span = ast.Span;
+
+pub const LocalKind = enum { let_, param, param_mut, bind, captured, result };
+
+pub const Local = struct {
+    name: []const u8,
+    ty: Type,
+    kind: LocalKind,
+    span: Span,
+    used: bool = false,
+};
+
+pub const Arg = struct { node: *const Node, is_mut: bool };
+
+pub const Capture = struct { outer: u32, inner: u32 };
+
+pub const Body = struct {
+    /// For names in the C file and in trap messages.
+    name: []const u8,
+    locals: []const Local,
+    params: []const u32,
+    captures: []const Capture = &.{},
+    ret: Type,
+    requires: []const *const Node = &.{},
+    ensures: []const *const Node = &.{},
+    result_local: ?u32 = null,
+    body: *const Node,
+};
+
+pub const BinOp = enum { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge };
+
+pub const Convert = union(enum) {
+    /// The error goes out as it is.
+    none,
+    /// In this variant of the function's error enum.
+    wrap: u32,
+    /// Shown, as `Error`.
+    show,
+    /// `.none` goes out as `.none`.
+    option,
+};
+
+pub const Part = union(enum) { text: []const u8, node: *const Node };
+
+pub const Cond = struct { pattern: ?*const Pattern, node: *const Node };
+
+pub const Arm = struct { pattern: *const Pattern, guard: ?*const Node, body: *const Node };
+
+pub const FieldInit = struct { index: u32, node: *const Node };
+
+pub const Pair = struct { lhs: *const Node, rhs: *const Node };
+
+pub const Node = struct {
+    ty: Type,
+    span: Span,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        bad,
+        unit,
+        /// Two's complement, in the type's width.
+        int: u64,
+        float: f64,
+        bool_: bool,
+        str: []const u8,
+        local: u32,
+        const_: u32,
+        field: struct { obj: *const Node, index: u32 },
+        /// An element of a `Vec`, or the value of a key that must be in a `HashMap`.
+        index: struct { obj: *const Node, index: *const Node },
+        /// What a `Mutex` guards. Only `std/task` can write this.
+        cell: *const Node,
+        call: struct { inst: u32, args: []const Arg },
+        call_value: struct { callee: *const Node, args: []const Arg },
+        fn_ref: u32,
+        lambda: *const Body,
+        struct_new: []const FieldInit,
+        enum_new: struct { variant: u32, args: []const *const Node },
+        vec_new: []const *const Node,
+        neg: *const Node,
+        not: *const Node,
+        bit_not: *const Node,
+        binary: struct { op: BinOp, lhs: *const Node, rhs: *const Node },
+        and_: Pair,
+        or_: Pair,
+        coalesce: struct { value: *const Node, other: *const Node },
+        /// Between number types. Checked, except `wrap`.
+        convert: struct { node: *const Node, wrap: bool },
+        interp: []const Part,
+        try_: struct { value: *const Node, convert: Convert },
+        block: struct { stmts: []const Stmt, value: ?*const Node },
+        if_: struct { conds: []const Cond, then: *const Node, else_: ?*const Node },
+        match_: struct { subject: *const Node, arms: []const Arm },
+        return_: ?*const Node,
+        break_,
+        continue_,
+    };
+};
+
+pub const Stmt = union(enum) {
+    let_: struct { local: u32, value: *const Node },
+    /// `let` with a pattern. What does not match goes to `else_`, which never comes back.
+    let_pattern: struct { pattern: *const Pattern, value: *const Node, else_: ?*const Node },
+    assign: struct { target: *const Node, op: ?BinOp, value: *const Node, span: Span },
+    expr: *const Node,
+    while_: struct { conds: []const Cond, body: *const Node },
+    for_range: struct { local: u32, from: *const Node, to: *const Node, body: *const Node },
+    /// `first` is the index or key when there are two names.
+    for_each: struct { first: ?u32, second: ?u32, iter: *const Node, body: *const Node },
+    defer_: *const Node,
+};
+
+pub const Pattern = struct {
+    ty: Type,
+    kind: union(enum) {
+        wildcard,
+        bind: u32,
+        int: u64,
+        bool_: bool,
+        str: []const u8,
+        variant: struct { index: u32, args: []const *const Pattern },
+        struct_: []const FieldPattern,
+        or_: []const *const Pattern,
+    },
+};
+
+pub const FieldPattern = struct { index: u32, pattern: *const Pattern };

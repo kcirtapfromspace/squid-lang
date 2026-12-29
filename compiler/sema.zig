@@ -1,0 +1,778 @@
+//! What the program declares: types, functions, traits, constants, and which name means what where.
+//! Bodies are checked in check.zig.
+const std = @import("std");
+const ast = @import("ast.zig");
+const diag = @import("diag.zig");
+const types = @import("types.zig");
+const tir = @import("tir.zig");
+const check = @import("check.zig");
+const Allocator = std.mem.Allocator;
+const Type = types.Type;
+const Effects = types.Effects;
+const Span = ast.Span;
+
+pub const Package = struct {
+    name: []const u8,
+    dir: []const u8,
+    /// May use `trusted` and `extern`. The program's own manifest decides.
+    trusted: bool,
+    /// What its functions may do; null for no limit.
+    allowed: ?Effects = null,
+    is_std: bool = false,
+};
+
+pub const Import = struct { module: u32, span: Span, used: bool = false };
+
+pub const Module = struct {
+    file: u32,
+    package: u32,
+    /// `flights`, `std/fs`.
+    name: []const u8,
+    ast: ast.Module,
+    imports: std.StringArrayHashMapUnmanaged(Import) = .empty,
+    names: std.StringHashMapUnmanaged(Sym) = .empty,
+};
+
+pub const Sym = union(enum) { adt: u32, fn_: u32, const_: u32, trait_: u32 };
+
+pub const TypeParam = struct { name: []const u8, bounds: u64 };
+
+pub const bound_eq: u64 = 1;
+pub const bound_hash: u64 = 2;
+pub const bound_ord: u64 = 4;
+pub const bound_show: u64 = 8;
+/// The bit of trait number 0.
+pub const first_trait = 4;
+
+pub const Field = struct { name: []const u8, ty: Type, default: ?*const ast.Expr, span: Span };
+pub const Variant = struct { name: []const u8, payload: []const Type, span: Span };
+
+pub const Adt = struct {
+    module: u32,
+    name: []const u8,
+    decl: *const ast.Decl,
+    is_enum: bool,
+    type_params: []const TypeParam = &.{},
+    fields: []const Field = &.{},
+    variants: []const Variant = &.{},
+    methods: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn variant(a: *const Adt, name: []const u8) ?u32 {
+        for (a.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);
+        return null;
+    }
+    pub fn field(a: *const Adt, name: []const u8) ?u32 {
+        for (a.fields, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);
+        return null;
+    }
+};
+
+pub const Param = struct { name: []const u8, ty: Type, is_mut: bool, span: Span };
+
+pub const Fn = struct {
+    module: u32,
+    name: []const u8,
+    /// `Flight.label`, for messages.
+    full_name: []const u8,
+    decl: *const ast.Decl,
+    f: *const ast.Fn,
+    type_params: []const TypeParam = &.{},
+    params: []const Param = &.{},
+    effects: Effects = 0,
+    ret: Type = .unit,
+    has_self: bool = false,
+    is_pub: bool,
+    /// The type an `impl` is for, which `Self` means inside.
+    self_type: Type = .hole,
+    is_extern: bool = false,
+
+    pub fn takesAny(f: *const Fn, t: *const types.Types) bool {
+        for (f.params) |p| if (t.kind(p.ty) == .fn_ and t.kind(p.ty).fn_.effects & types.any_effect != 0) return true;
+        return false;
+    }
+};
+
+pub const Const = struct {
+    module: u32,
+    name: []const u8,
+    decl: *const ast.Decl,
+    ty: Type = .hole,
+    state: enum { new, busy, done } = .new,
+    body: ?*const tir.Body = null,
+};
+
+pub const Trait = struct { module: u32, name: []const u8, decl: *const ast.Decl, methods: []const Fn = &.{} };
+
+pub const Impl = struct { trait: u32, target: Type, methods: []const u32, span: Span };
+
+/// A function with its type parameters filled in.
+pub const Inst = struct { fn_: u32, args: []const Type, body: ?*const tir.Body = null };
+
+pub const TestCase = struct { module: u32, title: []const u8, decl: *const ast.Decl, body: ?*const tir.Body = null };
+
+/// For editors: what the name at `span` refers to.
+pub const Use = struct { span: Span, def: ?Span, what: union(enum) { fn_: u32, adt: u32, trait_: u32, const_: u32, module: u32, value: struct { name: []const u8, ty: Type } } };
+
+pub const Sema = struct {
+    arena: Allocator,
+    diags: *diag.Diags,
+    types: types.Types,
+    packages: []const Package,
+    modules: []Module,
+    adts: std.ArrayList(Adt) = .empty,
+    fns: std.ArrayList(Fn) = .empty,
+    consts: std.ArrayList(Const) = .empty,
+    traits: std.ArrayList(Trait) = .empty,
+    impls: std.ArrayList(Impl) = .empty,
+    insts: std.ArrayList(Inst) = .empty,
+    inst_index: std.StringHashMapUnmanaged(u32) = .empty,
+    tests: std.ArrayList(TestCase) = .empty,
+    /// Methods of built-in types, by `Vec.len`.
+    core_methods: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Key types written down, looked at once every type is known.
+    keys: std.ArrayList(struct { ty: Type, span: Span }) = .empty,
+    uses: ?std.ArrayList(Use) = null,
+    main: ?u32 = null,
+    /// The module with `main`.
+    root: u32,
+    option: u32 = 0,
+    result: u32 = 0,
+    error_: Type = .err,
+
+    pub fn init(arena: Allocator, diags: *diag.Diags, packages: []const Package, modules: []Module, root: u32) !Sema {
+        return .{ .arena = arena, .diags = diags, .types = try .init(arena), .packages = packages, .modules = modules, .root = root };
+    }
+
+    pub fn use(s: *Sema, u: Use) void {
+        if (s.uses) |*list| list.append(s.arena, u) catch @panic("out of memory");
+    }
+
+    pub fn package(s: *const Sema, module: u32) Package {
+        return s.packages[s.modules[module].package];
+    }
+
+    pub fn isStd(s: *const Sema, module: u32) bool {
+        return s.package(module).is_std;
+    }
+
+    // ---- collecting
+
+    pub fn run(s: *Sema) !void {
+        for (0..s.modules.len) |m| try s.collect(@intCast(m));
+        const core = &s.modules[0];
+        s.option = core.names.get("Option").?.adt;
+        s.result = core.names.get("Result").?.adt;
+        s.error_ = s.types.get(.{ .adt = .{ .id = core.names.get("Error").?.adt, .args = &.{} } });
+        for (0..s.adts.items.len) |i| try s.resolveAdt(@intCast(i));
+        for (0..s.traits.items.len) |i| try s.resolveTrait(@intCast(i));
+        for (0..s.modules.len) |m| try s.resolveFns(@intCast(m));
+        try check.all(s);
+        for (s.keys.items) |k| if (!s.satisfies(k.ty, bound_hash)) s.diags.err("TYP_BAD_KEY", k.span, "{s} cannot be a key: {s}", .{ s.show(k.ty), s.whyNot(k.ty, bound_hash) });
+        for (s.modules) |m| for (m.imports.values()) |im| if (!im.used and !s.packages[m.package].is_std) {
+            s.diags.add(.{ .severity = .@"error", .code = "IMP_UNUSED_IMPORT", .span = im.span, .message = "this import is not used", .fix = .{ .span = s.wholeLine(im.span), .text = "" } });
+        };
+    }
+
+    fn wholeLine(s: *Sema, span: Span) Span {
+        const src = s.diags.files.items[span.file].source;
+        return .{ .file = span.file, .start = span.start, .end = if (span.end < src.len and src[span.end] == '\n') span.end + 1 else span.end };
+    }
+
+    fn declare(s: *Sema, m: u32, name: ast.Name, sym: Sym) !void {
+        const found = try s.modules[m].names.getOrPut(s.arena, name.text);
+        if (found.found_existing) {
+            return s.diags.add(.{ .severity = .@"error", .code = "NAM_DUPLICATE", .span = name.span, .message = s.diags.print("`{s}` is already declared in this file", .{name.text}), .notes = s.notes(&.{.{ .span = s.symSpan(found.value_ptr.*), .text = "the first one is here" }}) });
+        }
+        if (types.primitives.has(name.text) or (m != 0 and (std.mem.eql(u8, name.text, "Vec") or std.mem.eql(u8, name.text, "HashMap") or (s.modules[0].names.get(name.text) != null and std.ascii.isUpper(name.text[0]))))) {
+            s.diags.err("NAM_RESERVED", name.span, "`{s}` is built in; pick another name", .{name.text});
+        }
+        found.value_ptr.* = sym;
+    }
+
+    pub fn notes(s: *Sema, list: []const diag.Note) []const diag.Note {
+        return s.arena.dupe(diag.Note, list) catch @panic("out of memory");
+    }
+
+    pub fn symSpan(s: *Sema, sym: Sym) Span {
+        return switch (sym) {
+            .adt => |i| s.adts.items[i].decl.name.span,
+            .fn_ => |i| s.fns.items[i].decl.name.span,
+            .const_ => |i| s.consts.items[i].decl.name.span,
+            .trait_ => |i| s.traits.items[i].decl.name.span,
+        };
+    }
+
+    fn collect(s: *Sema, m: u32) !void {
+        for (s.modules[m].ast.decls) |*d| switch (d.kind) {
+            .struct_, .enum_ => {
+                try s.declare(m, d.name, .{ .adt = @intCast(s.adts.items.len) });
+                try s.adts.append(s.arena, .{ .module = m, .name = d.name.text, .decl = d, .is_enum = d.kind == .enum_ });
+            },
+            .const_ => {
+                try s.declare(m, d.name, .{ .const_ = @intCast(s.consts.items.len) });
+                try s.consts.append(s.arena, .{ .module = m, .name = d.name.text, .decl = d });
+            },
+            .trait_ => {
+                try s.declare(m, d.name, .{ .trait_ = @intCast(s.traits.items.len) });
+                try s.traits.append(s.arena, .{ .module = m, .name = d.name.text, .decl = d });
+                if (s.traits.items.len > 64 - first_trait) s.diags.err("NAM_TOO_MANY_TRAITS", d.name.span, "a program can have {d} traits at most", .{64 - first_trait});
+            },
+            .fn_ => |*f| {
+                const id: u32 = @intCast(s.fns.items.len);
+                const full = if (f.owner) |o| s.diags.print("{s}.{s}", .{ o.text, d.name.text }) else d.name.text;
+                try s.fns.append(s.arena, .{ .module = m, .name = d.name.text, .full_name = full, .decl = d, .f = f, .is_pub = d.is_pub, .is_extern = f.extern_lib != null });
+                if (f.owner == null) try s.declare(m, d.name, .{ .fn_ = id });
+            },
+            .test_ => |t| try s.tests.append(s.arena, .{ .module = m, .title = t.title, .decl = d }),
+            .impl_ => {},
+        };
+    }
+
+    fn typeParams(s: *Sema, m: u32, list: []const ast.TypeParam) ![]const TypeParam {
+        const out = try s.arena.alloc(TypeParam, list.len);
+        for (list, out) |p, *o| {
+            var bounds: u64 = 0;
+            for (p.bounds) |b| bounds |= s.bound(m, b);
+            o.* = .{ .name = p.name.text, .bounds = bounds };
+        }
+        if (list.len > 8) s.diags.err("TYP_TOO_MANY_PARAMS", list[8].name.span, "eight type parameters at most", .{});
+        return out[0..@min(8, out.len)];
+    }
+
+    fn bound(s: *Sema, m: u32, b: ast.Name) u64 {
+        const table = .{ .{ "Eq", bound_eq }, .{ "Hash", bound_hash | bound_eq }, .{ "Ord", bound_ord | bound_eq }, .{ "Show", bound_show } };
+        inline for (table) |t| if (std.mem.eql(u8, b.text, t[0])) return t[1];
+        if (s.modules[m].names.get(b.text)) |sym| if (sym == .trait_) return @as(u64, 1) << @intCast(first_trait + sym.trait_);
+        s.diags.err("NAM_UNKNOWN_TRAIT", b.span, "there is no trait `{s}` here; the built-in ones are Eq, Hash, Ord and Show", .{b.text});
+        return 0;
+    }
+
+    /// The type parameters as types, for checking generic code by itself.
+    pub fn ownArgs(s: *Sema, params: []const TypeParam) []const Type {
+        const out = s.arena.alloc(Type, params.len) catch @panic("out of memory");
+        for (params, out, 0..) |p, *o, i| o.* = s.types.get(.{ .param = .{ .name = p.name, .index = @intCast(i), .bounds = p.bounds } });
+        return out;
+    }
+
+    fn resolveAdt(s: *Sema, id: u32) !void {
+        const a = s.adts.items[id];
+        const tp = try s.typeParams(a.module, switch (a.decl.kind) {
+            .struct_ => |x| x.type_params,
+            .enum_ => |x| x.type_params,
+            else => unreachable,
+        });
+        s.adts.items[id].type_params = tp;
+        const scope: Scope = .{ .module = a.module, .params = tp, .args = s.ownArgs(tp) };
+        switch (a.decl.kind) {
+            .struct_ => |x| {
+                const out = try s.arena.alloc(Field, x.fields.len);
+                for (x.fields, out, 0..) |f, *o, i| {
+                    for (x.fields[0..i]) |g| if (std.mem.eql(u8, g.name.text, f.name.text)) s.diags.err("NAM_DUPLICATE", f.name.span, "the field `{s}` is already there", .{f.name.text});
+                    o.* = .{ .name = f.name.text, .ty = s.resolve(scope, f.ty), .default = f.default, .span = f.name.span };
+                }
+                s.adts.items[id].fields = out;
+            },
+            .enum_ => |x| {
+                const out = try s.arena.alloc(Variant, x.variants.len);
+                for (x.variants, out, 0..) |v, *o, i| {
+                    for (x.variants[0..i]) |g| if (std.mem.eql(u8, g.name.text, v.name.text)) s.diags.err("NAM_DUPLICATE", v.name.span, "the variant `{s}` is already there", .{v.name.text});
+                    const payload = try s.arena.alloc(Type, v.payload.len);
+                    for (v.payload, payload) |t, *q| q.* = s.resolve(scope, t);
+                    o.* = .{ .name = v.name.text, .payload = payload, .span = v.name.span };
+                }
+                s.adts.items[id].variants = out;
+            },
+            else => unreachable,
+        }
+    }
+
+    pub const Scope = struct {
+        module: u32,
+        params: []const TypeParam = &.{},
+        args: []const Type = &.{},
+        self_type: Type = .hole,
+        /// `!any` is allowed: this is a parameter's own type.
+        allow_any: bool = false,
+    };
+
+    pub fn resolve(s: *Sema, scope: Scope, t: *const ast.TypeExpr) Type {
+        var inner = scope;
+        inner.allow_any = false;
+        switch (t.kind) {
+            .fn_ => |f| {
+                const params = s.arena.alloc(types.FnParam, f.params.len) catch @panic("out of memory");
+                for (f.params, params) |p, *o| o.* = .{ .ty = s.resolve(inner, p.ty), .is_mut = p.is_mut };
+                if (params.len > 16) s.diags.err("TYP_TOO_MANY_PARAMS", t.span, "sixteen parameters at most", .{});
+                const effects = s.effectSet(f.effects, scope.allow_any);
+                return s.types.get(.{ .fn_ = .{ .params = params, .effects = effects, .ret = if (f.ret) |r| s.resolve(inner, r) else .unit } });
+            },
+            .named => |n| {
+                if (n.module == null) {
+                    for (scope.params, scope.args) |p, a| if (std.mem.eql(u8, p.name, n.name.text)) return s.noArgs(t, a);
+                    if (std.mem.eql(u8, n.name.text, "Self") and scope.self_type != .hole) return s.noArgs(t, scope.self_type);
+                    if (types.primitives.get(n.name.text)) |p| {
+                        if (p == .handle and !s.isStd(scope.module)) {
+                            s.diags.err("TYP_UNKNOWN", n.name.span, "`handle` is for the standard library", .{});
+                            return .err;
+                        }
+                        return s.noArgs(t, p);
+                    }
+                    if (std.mem.eql(u8, n.name.text, "Vec")) {
+                        if (!s.arity(t, n.args.len, 1, 1)) return .err;
+                        return s.types.get(.{ .vec = s.resolve(inner, n.args[0]) });
+                    }
+                    if (std.mem.eql(u8, n.name.text, "HashMap")) {
+                        if (!s.arity(t, n.args.len, 2, 2)) return .err;
+                        const key = s.resolve(inner, n.args[0]);
+                        const value = s.resolve(inner, n.args[1]);
+                        s.keys.append(s.arena, .{ .ty = key, .span = n.args[0].span }) catch @panic("out of memory");
+                        return s.types.get(.{ .map = .{ .key = key, .value = value } });
+                    }
+                }
+                const sym = s.findType(scope.module, n.module, n.name) orelse return .err;
+                const id = switch (sym) {
+                    .adt => |i| i,
+                    .trait_ => {
+                        s.diags.err("TYP_TRAIT_AS_TYPE", t.span, "`{s}` is a trait, not a type; write `<T: {s}>` and use `T`", .{ n.name.text, n.name.text });
+                        return .err;
+                    },
+                    else => {
+                        s.diags.err("TYP_UNKNOWN", t.span, "`{s}` is not a type", .{n.name.text});
+                        return .err;
+                    },
+                };
+                const a = &s.adts.items[id];
+                const want = switch (a.decl.kind) {
+                    .struct_ => |x| x.type_params.len,
+                    .enum_ => |x| x.type_params.len,
+                    else => unreachable,
+                };
+                // `Result(T)` is `Result(T, Error)`.
+                const short = a.module == 0 and std.mem.eql(u8, a.name, "Result") and n.args.len == 1;
+                if (!short and !s.arity(t, n.args.len, want, want)) return .err;
+                var args: [8]Type = undefined;
+                for (n.args, 0..) |x, i| args[i] = s.resolve(inner, x);
+                if (short) args[1] = s.types.get(.{ .adt = .{ .id = s.modules[0].names.get("Error").?.adt, .args = &.{} } });
+                return s.types.get(.{ .adt = .{ .id = id, .args = args[0..want] } });
+            },
+        }
+    }
+
+    fn noArgs(s: *Sema, t: *const ast.TypeExpr, ty: Type) Type {
+        return if (s.arity(t, t.kind.named.args.len, 0, 0)) ty else .err;
+    }
+
+    fn arity(s: *Sema, t: *const ast.TypeExpr, got: usize, min: usize, max: usize) bool {
+        if (got >= min and got <= max) return true;
+        s.diags.err("TYP_ARITY", t.span, "`{s}` takes {d} type argument{s}, not {d}", .{ t.kind.named.name.text, max, if (max == 1) "" else "s", got });
+        return false;
+    }
+
+    fn findType(s: *Sema, m: u32, mod: ?ast.Name, name: ast.Name) ?Sym {
+        if (mod) |q| {
+            const im = s.modules[m].imports.getPtr(q.text) orelse {
+                s.diags.err("NAM_UNKNOWN", q.span, "no import is called `{s}`", .{q.text});
+                return null;
+            };
+            im.used = true;
+            s.use(.{ .span = q.span, .def = null, .what = .{ .module = im.module } });
+            const sym = s.modules[im.module].names.get(name.text) orelse {
+                s.diags.err("NAM_UNKNOWN", name.span, "`{s}` has no type `{s}`", .{ q.text, name.text });
+                return null;
+            };
+            if (!s.isPub(sym)) s.diags.err("NAM_PRIVATE", name.span, "`{s}` is private to `{s}`; put `pub` before it there", .{ name.text, s.modules[im.module].name });
+            s.use(.{ .span = name.span, .def = s.symSpan(sym), .what = asUse(sym) });
+            return sym;
+        }
+        const sym = s.modules[m].names.get(name.text) orelse s.modules[0].names.get(name.text) orelse {
+            const hint: []const u8 = inline for (.{
+                .{ "String", "`str`" },   .{ "string", "`str`" }, .{ "int", "`i64`" },       .{ "float", "`f64`" },          .{ "usize", "`i64`" }, .{ "f32", "`f64`" },
+                .{ "List", "`Vec(T)`" },  .{ "Map", "`HashMap(K, V)`" }, .{ "Array", "`Vec(T)`" }, .{ "Bytes", "`Vec(u8)`" }, .{ "bytes", "`Vec(u8)`" }, .{ "void", "`unit`" }, .{ "char", "`str` or `u32`" },
+                .{ "Set", "`HashSet(T)`" }, .{ "boolean", "`bool`" },
+            }) |h| {
+                if (std.mem.eql(u8, h[0], name.text)) break "; write " ++ h[1];
+            } else "";
+            s.diags.err("TYP_UNKNOWN", name.span, "there is no type `{s}`{s}", .{ name.text, hint });
+            return null;
+        };
+        s.use(.{ .span = name.span, .def = s.symSpan(sym), .what = asUse(sym) });
+        return sym;
+    }
+
+    pub fn asUse(sym: Sym) @FieldType(Use, "what") {
+        return switch (sym) {
+            .adt => |i| .{ .adt = i },
+            .fn_ => |i| .{ .fn_ = i },
+            .const_ => |i| .{ .const_ = i },
+            .trait_ => |i| .{ .trait_ = i },
+        };
+    }
+
+    pub fn isPub(s: *const Sema, sym: Sym) bool {
+        return switch (sym) {
+            .adt => |i| s.adts.items[i].decl.is_pub,
+            .fn_ => |i| s.fns.items[i].is_pub,
+            .const_ => |i| s.consts.items[i].decl.is_pub,
+            .trait_ => |i| s.traits.items[i].decl.is_pub,
+        };
+    }
+
+    pub fn effectSet(s: *Sema, list: []const ast.Effect, allow_any: bool) Effects {
+        var out: Effects = 0;
+        for (list) |e| {
+            const bit = types.effect(e.text) orelse {
+                s.diags.err("EFF_UNKNOWN", e.span, "there is no effect `{s}`; there are alloc, db, ffi, fs, io, net, panic, proc, rand, thread and time", .{e.text});
+                continue;
+            };
+            if (bit == types.any_effect and !allow_any) {
+                s.diags.err("EFF_ANY_PLACE", e.span, "`!any` is only for a parameter that is a function: `f: fn(T) !any -> U`", .{});
+                continue;
+            }
+            if (out & bit != 0) s.diags.err("EFF_DUPLICATE", e.span, "`!{s}` is already there", .{e.text});
+            out |= bit;
+        }
+        return out;
+    }
+
+    // ---- functions
+
+    fn signature(s: *Sema, fun: *Fn, scope_in: Scope, self_default: Type) !void {
+        var scope = scope_in;
+        const f = fun.f;
+        const params = try s.arena.alloc(Param, f.params.len);
+        for (f.params, params, 0..) |p, *o, i| {
+            scope.allow_any = true;
+            const ty = if (p.ty) |t| s.resolve(scope, t) else self_default;
+            if (p.ty == null and self_default == .hole) s.diags.err("PRS_PARAM_TYPE", p.name.span, "`self` needs a type here", .{});
+            for (f.params[0..i]) |q| if (std.mem.eql(u8, q.name.text, p.name.text)) s.diags.err("NAM_DUPLICATE", p.name.span, "the parameter `{s}` is already there", .{p.name.text});
+            o.* = .{ .name = p.name.text, .ty = if (ty == .hole) .err else ty, .is_mut = p.is_mut, .span = p.name.span };
+        }
+        if (params.len > 16) s.diags.err("TYP_TOO_MANY_PARAMS", f.sig_span, "sixteen parameters at most", .{});
+        scope.allow_any = false;
+        fun.params = params;
+        fun.effects = s.effectSet(f.effects, false);
+        fun.ret = if (f.ret) |r| s.resolve(scope, r) else .unit;
+        fun.has_self = f.params.len > 0 and std.mem.eql(u8, f.params[0].name.text, "self");
+    }
+
+    fn resolveTrait(s: *Sema, id: u32) !void {
+        const t = s.traits.items[id];
+        const list = t.decl.kind.trait_.methods;
+        const out = try s.arena.alloc(Fn, list.len);
+        const self_type = s.types.get(.{ .param = .{ .name = "Self", .index = 0, .bounds = @as(u64, 1) << @intCast(@min(63, first_trait + id)) } });
+        for (list, out) |*d, *o| {
+            o.* = .{ .module = t.module, .name = d.name.text, .full_name = s.diags.print("{s}.{s}", .{ t.name, d.name.text }), .decl = d, .f = &d.kind.fn_, .is_pub = true };
+            try s.signature(o, .{ .module = t.module, .self_type = self_type }, self_type);
+            if (!o.has_self) s.diags.err("TRT_SELF", d.name.span, "a trait's method takes `self` first", .{});
+            if (d.kind.fn_.type_params.len > 0) s.diags.err("TRT_GENERIC", d.name.span, "a trait's method cannot have type parameters", .{});
+        }
+        s.traits.items[id].methods = out;
+    }
+
+    fn resolveFns(s: *Sema, m: u32) !void {
+        const pkg = s.package(m);
+        for (0..s.fns.items.len) |i| {
+            var fun = s.fns.items[i];
+            if (fun.module != m or fun.self_type != .hole) continue;
+            const f = fun.f;
+            fun.type_params = try s.typeParams(m, f.type_params);
+            const args = s.ownArgs(fun.type_params);
+            var self_default: Type = .hole;
+            if (f.owner) |o| self_default = try s.attach(m, o, fun, args, @intCast(i));
+            try s.signature(&fun, .{ .module = m, .params = fun.type_params, .args = args, .self_type = self_default }, self_default);
+            if ((f.trusted or fun.is_extern) and !pkg.trusted) s.diags.err("PKG_NOT_TRUSTED", fun.decl.name.span, "the package `{s}` uses `{s}`, which the program's squid.toml does not allow; add `trusted = true` to the dependency if you trust it", .{ pkg.name, if (f.trusted) "trusted" else "extern" });
+            if (fun.is_extern and !pkg.is_std) {
+                if (fun.effects & types.effect("ffi").? == 0) s.diags.err("EFF_EXTERN_NEEDS_FFI", fun.decl.name.span, "an `extern fn` needs `!ffi`", .{});
+                for (fun.params) |p| if (!s.crossesC(p.ty) or p.is_mut) s.diags.err("FFI_TYPE", p.span, "{s} cannot be passed to C; numbers, `bool`, `ptr` and `str` can", .{s.show(p.ty)});
+                if (fun.ret != .unit and (fun.ret == .str or !s.crossesC(fun.ret))) s.diags.err("FFI_TYPE", f.sig_span, "C cannot return {s} here; numbers, `bool` and `ptr` work", .{s.show(fun.ret)});
+            }
+            if (pkg.allowed) |ok| if (fun.effects & ~ok != 0) s.diags.err("PKG_EFFECT", fun.decl.name.span, "the package `{s}` may not use {s}; the program's squid.toml limits it", .{ pkg.name, s.showEffects(fun.effects & ~ok) });
+            s.fns.items[i] = fun;
+            if (fun.f.owner == null and std.mem.eql(u8, fun.name, "main") and m == s.root) s.main = @intCast(i);
+        }
+        for (s.modules[m].ast.decls) |*d| if (d.kind == .impl_) try s.resolveImpl(m, &d.kind.impl_, d);
+    }
+
+    fn crossesC(_: *const Sema, t: Type) bool {
+        return t.isNumber() or t == .bool_ or t == .ptr or t == .str or t == .err;
+    }
+
+    /// Files `fn Owner.name` under its type. Returns what `self` is.
+    fn attach(s: *Sema, m: u32, owner: ast.Name, fun: Fn, args: []const Type, id: u32) !Type {
+        const nm = fun.decl.name;
+        if (types.primitives.get(owner.text) != null or std.mem.eql(u8, owner.text, "Vec") or std.mem.eql(u8, owner.text, "HashMap")) {
+            if (!s.isStd(m)) {
+                s.diags.err("NAM_FOREIGN_METHOD", owner.span, "`{s}` is built in, so only the standard library adds methods to it; write a plain function", .{owner.text});
+                return .err;
+            }
+            try s.core_methods.put(s.arena, fun.full_name, id);
+            if (types.primitives.get(owner.text)) |p| return p;
+            if (std.mem.eql(u8, owner.text, "Vec")) return if (args.len > 0) s.types.get(.{ .vec = args[0] }) else .hole;
+            return if (args.len > 1) s.types.get(.{ .map = .{ .key = args[0], .value = args[1] } }) else .hole;
+        }
+        const sym = s.modules[m].names.get(owner.text) orelse {
+            s.diags.err("TYP_UNKNOWN", owner.span, "there is no type `{s}` in this file; a method is declared next to its type", .{owner.text});
+            return .err;
+        };
+        if (sym != .adt) {
+            s.diags.err("TYP_UNKNOWN", owner.span, "`{s}` is not a struct or enum", .{owner.text});
+            return .err;
+        }
+        const a = &s.adts.items[sym.adt];
+        if (a.variant(nm.text) != null or a.field(nm.text) != null) s.diags.err("NAM_DUPLICATE", nm.span, "`{s}` already has a {s} called `{s}`", .{ owner.text, if (a.is_enum) "variant" else "field", nm.text });
+        const slot = try a.methods.getOrPut(s.arena, nm.text);
+        if (slot.found_existing) s.diags.err("NAM_DUPLICATE", nm.span, "`{s}` already has a method `{s}`", .{ owner.text, nm.text });
+        slot.value_ptr.* = id;
+        if (a.type_params.len > args.len) return .hole;
+        return s.types.get(.{ .adt = .{ .id = sym.adt, .args = args[0..a.type_params.len] } });
+    }
+
+    fn resolveImpl(s: *Sema, m: u32, im: *const ast.Impl, d: *const ast.Decl) !void {
+        const sym = s.findType(m, im.trait_module, im.trait) orelse return;
+        if (sym != .trait_) return s.diags.err("TRT_NOT_A_TRAIT", im.trait.span, "`{s}` is not a trait", .{im.trait.text});
+        const target = s.resolve(.{ .module = m }, im.target);
+        if (target == .err) return;
+        const trait = s.traits.items[sym.trait_];
+        for (s.impls.items) |old| if (old.trait == sym.trait_ and old.target == target) return s.diags.err("TRT_DUPLICATE", d.name.span, "`{s}` is already implemented for {s}", .{ trait.name, s.show(target) });
+        const ids = try s.arena.alloc(u32, trait.methods.len);
+        @memset(ids, 0);
+        for (im.methods) |*md| {
+            const at = for (trait.methods, 0..) |t, i| {
+                if (std.mem.eql(u8, t.name, md.name.text)) break i;
+            } else {
+                s.diags.err("TRT_EXTRA_METHOD", md.name.span, "the trait `{s}` has no method `{s}`", .{ trait.name, md.name.text });
+                continue;
+            };
+            var fun: Fn = .{ .module = m, .name = md.name.text, .full_name = s.diags.print("{s}.{s}", .{ s.showPlain(target), md.name.text }), .decl = md, .f = &md.kind.fn_, .is_pub = true, .self_type = target };
+            try s.signature(&fun, .{ .module = m, .self_type = target }, target);
+            const want = trait.methods[at];
+            const self_arg = [_]Type{target};
+            var same = want.params.len == fun.params.len and s.types.subst(want.ret, &self_arg) == fun.ret;
+            if (same) for (want.params, fun.params) |a, b| {
+                if (s.types.subst(a.ty, &self_arg) != b.ty or a.is_mut != b.is_mut) same = false;
+            };
+            if (!same and !s.anyErr(fun)) s.diags.add(.{ .severity = .@"error", .code = "TRT_SIGNATURE", .span = md.name.span, .message = s.diags.print("`{s}` does not match the trait", .{md.name.text}), .notes = s.notes(&.{.{ .span = want.decl.name.span, .text = "the trait's method is here" }}) });
+            if (fun.effects & ~want.effects != 0) s.diags.err("TRT_EFFECTS", md.name.span, "the trait does not allow {s} here, and code that uses the trait relies on that", .{s.showEffects(fun.effects & ~want.effects)});
+            ids[at] = @intCast(s.fns.items.len);
+            try s.fns.append(s.arena, fun);
+        }
+        for (trait.methods, ids) |t, i| if (i == 0) s.diags.err("TRT_MISSING_METHOD", d.name.span, "`{s}` for {s} lacks the method `{s}`", .{ trait.name, s.show(target), t.name });
+        try s.impls.append(s.arena, .{ .trait = sym.trait_, .target = target, .methods = ids, .span = d.name.span });
+    }
+
+    fn anyErr(s: *Sema, f: Fn) bool {
+        for (f.params) |p| if (s.types.mentions(p.ty, .err)) return true;
+        return s.types.mentions(f.ret, .err);
+    }
+
+    // ---- questions about types
+
+    pub fn adtOf(s: *const Sema, ty: Type) ?struct { id: u32, args: []const Type } {
+        return switch (s.types.kind(ty)) {
+            .adt => |a| .{ .id = a.id, .args = a.args },
+            else => null,
+        };
+    }
+
+    pub fn optionOf(s: *Sema, ty: Type) Type {
+        return s.types.get(.{ .adt = .{ .id = s.option, .args = &.{ty} } });
+    }
+
+    pub fn resultOf(s: *Sema, ok: Type, e: Type) Type {
+        return s.types.get(.{ .adt = .{ .id = s.result, .args = &.{ ok, e } } });
+    }
+
+    /// Whether every bound holds. Structural: a struct is as comparable as its fields are.
+    pub fn satisfies(s: *Sema, ty: Type, bounds: u64) bool {
+        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        var b = bounds;
+        while (b != 0) : (b &= b - 1) {
+            const bit = b & (~b + 1);
+            if (bit >= 1 << first_trait) {
+                if (!s.implements(ty, @intCast(@ctz(bit) - first_trait))) return false;
+            } else {
+                seen.clearRetainingCapacity();
+                if (!s.structural(ty, bit, &seen)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn structural(s: *Sema, ty: Type, bit: u64, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
+        switch (s.types.kind(ty)) {
+            .simple => return switch (ty) {
+                .err, .never, .hole => true,
+                .handle, .ptr => bit == bound_show,
+                .f64 => bit != bound_hash,
+                .bool_, .unit => bit != bound_ord,
+                else => true,
+            },
+            .param => |p| return p.bounds & bit != 0,
+            .fn_ => return false,
+            .vec => |e| return bit != bound_ord and s.structural(e, bit, seen),
+            .map => |m| return bit != bound_ord and bit != bound_hash and s.structural(m.key, bit, seen) and s.structural(m.value, bit, seen),
+            .adt => |a| {
+                if (bit == bound_ord) return false;
+                if ((seen.getOrPut(s.arena, ty) catch @panic("out of memory")).found_existing) return true;
+                const d = &s.adts.items[a.id];
+                if (bit == bound_show and d.methods.get("show") != null) return true;
+                for (d.fields) |f| if (!s.structural(s.types.subst(f.ty, a.args), bit, seen)) return false;
+                for (d.variants) |v| for (v.payload) |p| if (!s.structural(s.types.subst(p, a.args), bit, seen)) return false;
+                return true;
+            },
+        }
+    }
+
+    pub fn whyNot(s: *Sema, ty: Type, bounds: u64) []const u8 {
+        if (bounds & bound_ord != 0 and !s.satisfies(ty, bound_ord)) return "only numbers and `str` have an order; compare a field, or use `sort_by_key`";
+        if (bounds & bound_hash != 0 and !s.satisfies(ty, bound_hash)) return "it holds an `f64`, a map, a function or a shared object, whose hash could change";
+        if (bounds & bound_eq != 0 and !s.satisfies(ty, bound_eq)) return "it holds a function or a shared object, which cannot be compared";
+        if (bounds & bound_show != 0 and !s.satisfies(ty, bound_show)) return "it holds a function, which cannot be shown";
+        var b = bounds >> first_trait;
+        while (b != 0) : (b &= b - 1) {
+            const i: u32 = @ctz(b);
+            if (!s.implements(ty, i)) return s.diags.print("there is no `impl {s} for {s}`", .{ s.traits.items[i].name, s.showPlain(ty) });
+        }
+        return "";
+    }
+
+    fn implements(s: *Sema, ty: Type, trait: u32) bool {
+        if (ty == .err) return true;
+        if (s.types.kind(ty) == .param) return s.types.kind(ty).param.bounds & (@as(u64, 1) << @intCast(first_trait + trait)) != 0;
+        for (s.impls.items) |im| if (im.trait == trait and im.target == ty) return true;
+        return false;
+    }
+
+    // ---- instances
+
+    pub fn inst(s: *Sema, fn_: u32, args: []const Type) u32 {
+        const key = s.diags.print("{d}:{any}", .{ fn_, args });
+        const found = s.inst_index.getOrPut(s.arena, key) catch @panic("out of memory");
+        if (!found.found_existing) {
+            found.value_ptr.* = @intCast(s.insts.items.len);
+            s.insts.append(s.arena, .{ .fn_ = fn_, .args = s.arena.dupe(Type, args) catch @panic("out of memory") }) catch @panic("out of memory");
+        }
+        return found.value_ptr.*;
+    }
+
+    // ---- text
+
+    pub fn show(s: *Sema, ty: Type) []const u8 {
+        return s.diags.print("`{s}`", .{s.showPlain(ty)});
+    }
+
+    pub fn showPlain(s: *Sema, ty: Type) []const u8 {
+        var out: std.Io.Writer.Allocating = .init(s.arena);
+        s.writeType(&out.writer, ty) catch @panic("out of memory");
+        return out.written();
+    }
+
+    fn writeType(s: *Sema, w: *std.Io.Writer, ty: Type) std.Io.Writer.Error!void {
+        switch (s.types.kind(ty)) {
+            .simple => try w.writeAll(switch (ty) {
+                .bool_ => "bool",
+                .hole => "_",
+                .err => "?",
+                else => @tagName(ty),
+            }),
+            .param => |p| try w.writeAll(p.name),
+            .vec => |e| {
+                try w.writeAll("Vec(");
+                try s.writeType(w, e);
+                try w.writeByte(')');
+            },
+            .map => |m| {
+                try w.writeAll("HashMap(");
+                try s.writeType(w, m.key);
+                try w.writeAll(", ");
+                try s.writeType(w, m.value);
+                try w.writeByte(')');
+            },
+            .adt => |a| {
+                try w.writeAll(s.adts.items[a.id].name);
+                if (a.args.len > 0) {
+                    try w.writeByte('(');
+                    for (a.args, 0..) |x, i| {
+                        if (i > 0) try w.writeAll(", ");
+                        try s.writeType(w, x);
+                    }
+                    try w.writeByte(')');
+                }
+            },
+            .fn_ => |f| {
+                try w.writeAll("fn(");
+                for (f.params, 0..) |p, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    if (p.is_mut) try w.writeAll("mut ");
+                    try s.writeType(w, p.ty);
+                }
+                try w.writeByte(')');
+                if (f.effects != 0) {
+                    try w.writeByte(' ');
+                    try w.writeAll(s.showEffects(f.effects));
+                }
+                if (f.ret != .unit) {
+                    try w.writeAll(" -> ");
+                    try s.writeType(w, f.ret);
+                }
+            },
+        }
+    }
+
+    pub fn showEffects(s: *Sema, e: Effects) []const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (types.effect_names, 0..) |n, i| if (e & (@as(Effects, 1) << @intCast(i)) != 0) {
+            if (out.items.len > 0) out.append(s.arena, ' ') catch @panic("out of memory");
+            out.append(s.arena, '!') catch @panic("out of memory");
+            out.appendSlice(s.arena, n) catch @panic("out of memory");
+        };
+        if (e & types.any_effect != 0) out.appendSlice(s.arena, if (out.items.len > 0) " !any" else "!any") catch @panic("out of memory");
+        return out.items;
+    }
+
+    /// `fn load(path: str, mut stats: Stats) !fs -> Result(Vec(Flight), Error)`
+    pub fn showSignature(s: *Sema, f: *const Fn) []const u8 {
+        var out: std.Io.Writer.Allocating = .init(s.arena);
+        s.writeSignature(&out.writer, f) catch @panic("out of memory");
+        return out.written();
+    }
+
+    fn writeSignature(s: *Sema, w: *std.Io.Writer, f: *const Fn) !void {
+        try w.print("fn {s}", .{f.full_name});
+        if (f.type_params.len > 0) {
+            try w.writeByte('<');
+            for (f.type_params, 0..) |p, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.writeAll(p.name);
+                var first = true;
+                for ([_][]const u8{ "Hash", "Ord", "Eq", "Show" }, [_]u64{ bound_hash, bound_ord, bound_eq, bound_show }) |n, b| if (p.bounds & b != 0) {
+                    if (b == bound_eq and p.bounds & (bound_hash | bound_ord) != 0) continue;
+                    try w.writeAll(if (first) ": " else " + ");
+                    try w.writeAll(n);
+                    first = false;
+                };
+                for (s.traits.items, 0..) |t, j| if (p.bounds & (@as(u64, 1) << @intCast(@min(63, first_trait + j))) != 0) {
+                    try w.writeAll(if (first) ": " else " + ");
+                    try w.writeAll(t.name);
+                    first = false;
+                };
+            }
+            try w.writeByte('>');
+        }
+        try w.writeByte('(');
+        for (f.params, 0..) |p, i| {
+            if (i > 0) try w.writeAll(", ");
+            if (p.is_mut) try w.writeAll("mut ");
+            if (i == 0 and f.has_self) try w.writeAll("self") else {
+                try w.print("{s}: ", .{p.name});
+                try s.writeType(w, p.ty);
+            }
+        }
+        try w.writeByte(')');
+        if (f.effects != 0) try w.print(" {s}", .{s.showEffects(f.effects)});
+        if (f.ret != .unit) {
+            try w.writeAll(" -> ");
+            try s.writeType(w, f.ret);
+        }
+    }
+};

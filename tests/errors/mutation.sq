@@ -1,0 +1,28 @@
+struct P { x: i64 }
+
+fn read_only(p: P) { p.x = 1 } //~ MUT_PARAM
+
+fn add(mut xs: Vec(i64)) !alloc { xs.push(1) }
+
+const table = [1, 2]
+
+fn both(mut a: i64, mut b: i64) { a = b }
+
+fn main() !io !alloc {
+    let xs = [1]
+    add(xs) //~ MUT_ARGUMENT
+    add(mut xs)
+    add(mut table) //~ MUT_CONST
+    for x in xs { x += 1 } //~ MUT_BINDING
+    let n = 0
+    let ys = xs.map(|x| {
+        n += x //~ MUT_CAPTURED
+        x
+    })
+    let o: Option(i64) = .some(1)
+    if let .some(v) = o { v = 2 } //~ MUT_BINDING
+    both(mut n, mut n) //~ MUT_TWICE
+    let s = "abc"
+    s[0] = "x" //~ MUT_STR
+    print("${xs} ${s} ${ys}")
+}

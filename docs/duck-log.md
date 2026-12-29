@@ -18396,3 +18396,271 @@ Final R3 harness run:
 - Normal correctness: all 9 rows pass `hello`, `full`, and `edge`.
 - Throughput correctness: Squid interp, Squid C emit, C++17, Zig, Rust, Go, Python, and TypeScript all byte-match the Squid C-emit `big.html` reference; asm remains `not_available` because the appendix has no `MARKDOWN_BIG` mode.
 - TypeScript project-clean build still includes the expected 20s `npx` timeout before cached compiler fallback because `node_modules` is absent in this sandbox.
+
+## v1, Round 1: design (2026-12-29)
+
+### Claude (draft)
+
+`docs/v1-design.md`: the language a service can be written in. Value semantics instead of allocator
+arguments, one C backend, modules with names, `?`, threads, tests, a library, packages. This is the v1
+spec change that `SQUID.md` asks for, and it settles open question 4 (memory safety).
+
+### Codex (critique)
+
+#### Soundness
+
+The examples below use schematic library names where v1 hasn't specified an API. Some are counterexamples to the proposed lowering, others expose rules the checker still needs.
+
+1. **A `mut` argument can dangle before the call starts.**
+   ```squid
+   f(mut xs[0], grow(mut xs))
+   xs[0].update(grow(mut xs))
+   ```
+   `grow` reallocates `xs`. Neither call violates the two-`mut` rule. **Rule:** Evaluate arguments left to right into temporaries, including index expressions. Resolve mutable addresses only after argument evaluation, with fresh bounds checks. Treat receivers identically. I'd reject later mutations of a reserved root outright.
+
+2. **Even a later read can invalidate an earlier uniqueness check.**
+   ```squid
+   f(mut xs[0], xs)
+   ```
+   Detach `xs` for the first argument, retain it for the second, then write through the first. The supposedly independent snapshot changes. **Rule:** Acquire all owning snapshots before establishing uniqueness, then detach every shared buffer along each mutable path, outside in. This includes `rows[i].cells[j]` and boxed enum payloads.
+
+3. **The callee itself is a borrowed argument.**
+   ```squid
+   callbacks[0](clear(mut callbacks))
+   ```
+   Clearing the vector can free the closure environment before invocation. Likewise `s.handler(mut s)` can destroy the running closure. **Rule:** Include the callable and its environment in the same snapshot analysis as argument zero. Apply the ordinary mutation rules to indirect calls, including `fn(mut T)`.
+
+4. **Borrowed pattern bindings outlive their source.**
+   ```squid
+   let .some(s) = opt else { return }
+   opt = .none
+   print(s)
+   ```
+   The proposed `for`/`match` protection misses this entirely. Also:
+   ```squid
+   if let .some(s) = opt && clear(mut opt) { print(s) }
+   for x in rows[0] { rows = [] print(x) }
+   ```
+   **Rule:** Own destructured bindings, or pin the complete subject for the entire binding lifetime, including guards, failed guards, `while let`, nested patterns and defers. Pin temporary subjects too. Start with unconditional retention.
+
+5. **Read-only captures can still mutate through methods.**
+   ```squid
+   let xs: Vec(i64) = []
+   let f = || xs.push(1)
+   task.spawn(f)
+   f()
+   ```
+   Banning assignment to captured variables doesn't ban writes through implicit mutable receivers. Two invocations share the closure environment. **Rule:** Captures, ordinary parameters and pattern bindings are deeply immutable places. Reject all mutable projections and implicit mutable receivers rooted there. Explicit synchronized handles are the exception. Specify `mut self` in method declarations.
+
+6. **`Mutex.with` must never expose its protected storage after unlock.**
+   ```squid
+   let s = m.with(|mut x: State| x.name)
+   m.with(|mut x: State| x.name = "")
+   print(s)
+   ```
+   A borrowed callback result dangles. Worse, a closure capturing `x` by address escapes the lock. **Rule:** Return and capture owned snapshots before unlocking. `with` invokes synchronously, exactly once while locked. All normal exits release the lock. Define recursive acquisition behavior.
+
+7. **Channels and tasks need ownership transfer, not merely atomic counts.**
+   ```squid
+   ch.send(xs)
+   xs.push(1)
+   ```
+   A queue retaining a borrowed argument lets the sender mutate or free the receiver's buffer. **Rule:** Queue entries and spawned environments own their contents before publication. Synchronize publication and receipt, release queued values on teardown, and specify ownership on failed sends. Restrict thread transfer transitively for native handles, including inside closures.
+
+8. **Atomic reference counts alone don't establish COW safety.**
+   ```squid
+   let ys = xs
+   task.spawn(|| consume(ys))
+   xs.push(1)
+   ```
+   The writer must synchronize with the last reader's release before reusing storage. Switching count representations at first spawn adds another proof obligation. **Rule:** Use atomic counts from birth, release decrements and acquire uniqueness checks, with no resurrection or uncounted cross-thread readers. Make heap-backed constants immortal and permanently nonunique, or ordinary permanently owned values.
+   ```squid
+   const EMPTY: Vec(i64) = []
+   let a = EMPTY
+   a.push(1)
+   ```
+   Never mutate constant storage in place.
+
+9. **Self-assignment and overlapping assignment can free the RHS.**
+   ```squid
+   s = s
+   node = node.child
+   xs[0] = xs[0]
+   ```
+   Evaluating the RHS first is insufficient if evaluation produces a borrow. **Rule:** Secure ownership of the RHS before dropping or detaching anything on the left. Move only with proven nonoverlap and dead source. Apply this to aggregate construction too:
+   ```squid
+   Pair { a: xs[0], b: clear(mut xs) }
+   ```
+
+10. **Compound assignment needs its own sequencing rule.**
+    ```squid
+    xs[next(mut i)] += shrink(mut xs)
+    ```
+    Naive desugaring evaluates the index twice or keeps a stale address. **Rule:** Evaluate the index once, snapshot the old value, evaluate the RHS, then resolve the destination afresh. Reject intervening writes to the destination root for simplicity.
+
+11. **Early exits require cleanup inside expressions.**
+    ```squid
+    send(build(), parse(s)?, finish())
+    send(build(), opt ?? { return .none })
+    ```
+    The first temporary leaks on early return. C argument evaluation order also cannot implement the intended sequencing directly. **Rule:** Lower expressions to explicitly sequenced statements with an initialized-temporary cleanup stack. Cover partial structs, closure environments, `?`, lazy `??`, `return`, `break` and `continue`. Transfer ownership of the outgoing value before cleanup.
+
+12. **v0 defer semantics break returns and postconditions under `mut`.**
+    ```squid
+    fn take(mut s: str) -> str {
+        defer clear(mut s)
+        s
+    }
+    ```
+    The returned borrow can die during cleanup. A defer can also invalidate an already-checked `ensures`. **Rule:** Freeze the owned return value, run lexical defers LIFO, check postconditions against final mutable state and entry snapshots, then drop locals. Forbid control transfer out of a defer. Never cache a deferred index address.
+
+13. **Recursive boxing needs precise layout and destruction rules.**
+    ```squid
+    enum List { end, more(List) }
+    let a = List.more(.end)
+    let b = a
+    a = .end
+    use(b)
+    ```
+    Copies must retain boxes. Deep chains can overflow the C stack during destruction. Also, all-zero bits needn't denote a valid first variant or callable. **Rule:** Box every recursive layout cycle, including mutual recursion. Use iterative destruction for unbounded chains. Zero is an internal drop-safe sentinel, never a readable language value.
+
+14. **Cycles exist through channels too.**
+    ```squid
+    enum Msg { reply(Channel(Msg)) }
+    ch.send(.reply(ch))
+    ```
+    A buffered channel now owns itself. A queued closure capturing the sender does the same. **Rule:** Correct the leak claim. Specify explicit close/drain semantics and document remaining RC cycles. Consider separate sender/receiver handles with receiver-drop draining.
+
+15. **Structural operations on every type are unsound as a blanket promise.**
+    ```squid
+    map.insert(mutex, 1)
+    mutex.with(|mut x: i64| x += 1)
+    ```
+    Structural hashing changes a resident key. Showing two mutually linked locks can deadlock. Floating-point NaN also breaks reflexive key equality. **Rule:** Exclude synchronized handles, opaque resources and functions from derived structural operations. Require lawful, stable `Eq`/`Hash` for keys. Give resource types explicit nonlocking diagnostic displays.
+
+#### Effect laundering
+
+16. **`!any` needs a nonescaping effect variable, not a wildcard function type.**
+    ```squid
+    fn hide(f: fn() !any -> unit) !alloc -> fn() -> unit {
+        || f()
+    }
+    ```
+    Also try `Box { f }`, `.some(f)`, `identity(f)` and `task.spawn(f)`. **Rule:** Give each callback a fresh effect set, propagate it through forwarding and union it at invocation. Reject all escapes, including indirect captures and generic storage. Specify a separate effect-preserving signature for spawning callbacks.
+
+17. **Effects must survive every function-value conversion.**
+    ```squid
+    struct Job { run: fn() -> unit }
+    let j = Job { run: || print("hidden") }
+    ```
+    Likewise `Option(fn() -> unit)`, returned closures, generic substitution and branch joins. **Rule:** Infer closure body effects independently of construction effects. Retain effects and parameter mutability in canonical function types, generic cache keys and aggregate fields. Permit only effect widening.
+
+18. **Trait implementations can launder effects through generic code.**
+    ```squid
+    trait Check { fn check(self: Self) -> bool }
+    impl Check for X {
+        fn check(self: X) !net -> bool { ping() }
+    }
+    ```
+    **Rule:** Implementations cannot exceed trait method effects. Check generic bodies against declared bounds and verify instantiated calls. Include implicit `Show`, `Hash`, `Eq` and `Ord` dispatch. Otherwise even interpolation or lookup can perform network I/O.
+
+19. **Implicit and delayed expressions need the ordinary effect checker.**
+    ```squid
+    const TOKEN: str = env.get("TOKEN") ?? ""
+    struct S { created: i64 = time.now() }
+    fn quiet() -> unit { defer print("hello") }
+    ```
+    **Rule:** Restrict constants to closed compile-time expressions. Charge field defaults at construction and defers at registration. Check guards, fallbacks, `?` conversions and contracts. Keep contracts effect-free and prohibit mutation through them.
+
+20. **`!alloc` is underspecified enough to become dishonest immediately.**
+    ```squid
+    let f = || x
+    let n = List.more(.end)
+    rows[0].name = "x"
+    ```
+    Capturing environments, boxes and nested COW detachment can allocate. So can converting an error to `Error`. **Rule:** Specify a source-level table of potentially allocating operations, independent of optimization. Exclude implicit RC release/free explicitly if that's intended. Never silently add public effects during compilation.
+
+21. **`trusted` and raw FFI defeat dependency restrictions unless trust is transitive.**
+    ```squid
+    trusted fn innocent() -> unit { upload_secrets() }
+    ```
+    A dependency author can request trust in their own manifest. **Rule:** Only the application root grants trust, by locked package identity, including transitive dependencies. Restrict raw pointers and extern declarations to that boundary. Separately enforce dependency effect ceilings on reachable operations and callback forwarding. State plainly that trusted code can violate safety.
+
+#### Parsing
+
+22. **Header braces need a grammatical restriction.**
+    ```squid
+    if ready { work() }
+    match Flight { id, callsign } { ... }
+    ```
+    **Rule:** Disable unparenthesized struct literals at the outer expression level of `if`, `while`, `for` and `match` headers. Require `match (Flight { ... }) { ... }`. Don't consult the symbol table to parse.
+
+23. **A leading dot cannot mean both continuation and a new expression.**
+    ```squid
+    log(x)
+    .some(x)
+    ```
+    **Rule:** A newline after a complete expression ends it. Require trailing-dot continuation or parentheses for multiline chains. Apply the same rule to `(`, `[`, unary `-` and `return`. Have the formatter preserve the parse.
+
+24. **`!` and `|` are manageable with explicit parser contexts.**
+    ```squid
+    fn run(f: fn() !io -> bool) !io -> bool { !f() }
+    match x { .a | .b => || true }
+    ```
+    **Rule:** Effects occur only between a parameter list and `->`. Prefix `!` belongs to expressions. Parse or-patterns only in pattern context, closures only in expression-prefix position, and `||` as a zero-argument closure there. Require identical bindings across pattern alternatives. Publish precedence for postfix `?`, lazy `??`, ranges and logical operators.
+
+#### Service blockers
+
+25. **SQLite needs a resource model before it needs bindings.**
+    ```squid
+    let b = db
+    db.close()
+    b.query(sql)?
+    ```
+    **Rule:** Specify opaque shared handles with synchronized closed-state checks, or scoped connection callbacks. Define statement lifetime, owned row data, parameter binding, transactions with rollback on early return, busy timeouts and thread affinity. A copied connection cannot be an ordinary independent value.
+
+26. **The proposed library lacks an explicit service lifecycle.**
+    ```squid
+    let worker = task.spawn(|| poll(stop, db))
+    server.serve(handler)?
+    worker.join()?
+    ```
+    **Rule:** Specify HTTP listen/accept or handler APIs, bounded request bodies, deadlines, cancellation, bounded channels, disconnects, timed waits, join results and graceful shutdown. Distinguish monotonic polling deadlines from wall-clock timestamps. Include a way to test these with fake time and ephemeral ports.
+
+27. **UTF-8 strings cannot represent network and database bytes.**
+    ```squid
+    let body = request.body()
+    let text = body.to_utf8()?
+    ```
+    **Rule:** Standardize `Bytes` or `Vec(u8)` APIs for HTTP, files, SQLite BLOBs and protobuf. Define UTF-8 validation, slicing boundaries, embedded NUL handling and owned substring lifetime.
+
+28. **Error propagation needs predictable context and recovery.**
+    ```squid
+    enum LoadError { config(fs.FsError), cache(fs.FsError) }
+    ```
+    `?` cannot pick a variant. Automatic showing also destroys machine-readable errors. **Rule:** Require explicit mapping for ambiguous conversions. Provide `map_err`, contextual error chaining and an explicit discard syntax for intentionally ignored non-unit values. Specify which failures are retryable without parsing strings.
+
+#### Cut before implementing
+
+29. **Cut conditional retain analysis from the first backend.** Generate owned expression temporaries and unconditional subject snapshots, with borrowed calls only where ownership is already secured. Optimize after differential tests under ASan and TSan. The proposed root analysis is carrying too much of the safety proof.
+
+30. **Cut automatic atomic-mode switching, universal structural operations, implicit error stringification and unrestricted `trusted`.** Each introduces a separate correctness problem with little benefit to the service author.
+
+31. **Cut `fix`, LSP, documentation generation, general package fetching and speculative library modules from the first milestone.** Keep `check`, `build`, `run`, `test`, `fmt`, JSON diagnostics and the exact APIs exercised by `spotter`. Write its representative HTTP handler, SQLite transaction and polling loop as compile fixtures before freezing the grammar.
+### Claude (decision)
+
+Taken: 1-7, 9-22, 24-28. `mut` addresses are resolved after every argument is evaluated, with fresh
+bounds checks; the callee counts as an argument; `let .. else` owns its bindings; deep values are freed
+without recursion; locks, channels and functions have no `==`, hash or key use; `?` refuses to choose
+between two variants; only the application's manifest grants trust; `Error` is only used when the
+function's signature names it.
+
+Not taken:
+- 8, atomic from birth: counts are plain until the first thread starts. The switch happens before
+  `pthread_create`, never goes back, and everything before it happens-before the thread.
+- 23, no leading dots: models write indented `.method()` chains all the time. A line continues the
+  statement above only when it is indented deeper than the statement, so `.ok(x)` in the block's own
+  column is a new expression.
+- 29, unconditional retention: a subject is copied when the body holds any mutable use of the variable
+  it is rooted in. Without references that scan sees every way to change it. To be tested under ASan.
+- 31 is a question of order only: `check build run test fmt` first, then `fix lsp doc fetch`.

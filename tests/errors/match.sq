@@ -1,0 +1,49 @@
+enum E { a(i64), b, c(Option(str)) }
+
+fn one(e: E) -> i64 {
+    match e { //~ PAT_NOT_EXHAUSTIVE
+        .a(n) => n
+        .c(.some(_)) => 2
+    }
+}
+
+fn two(e: E) -> i64 {
+    match e {
+        .a(n) => n
+        _ => 0
+        .b => 1 //~ PAT_UNREACHABLE
+    }
+}
+
+fn three(n: i64) -> i64 {
+    match n { //~ PAT_NOT_EXHAUSTIVE
+        0 => 1
+        1 | 2 => 3
+    }
+}
+
+fn four(e: E) -> i64 {
+    match e {
+        .a(n) if n > 3 => n
+        .a(_) => 1
+        .b | .c(_) => 0
+    }
+}
+
+fn five(e: E) -> i64 {
+    let .a(n) = e //~ PAT_NOT_EXHAUSTIVE
+    n
+}
+
+fn six(b: bool) -> str {
+    match b {
+        true => "t"
+        false => "f"
+    }
+}
+
+fn no_value(b: bool) -> i64 {
+    if b { return 1 } //~ TYP_NO_VALUE
+}
+
+fn main() !io !alloc { print("${one(.b)} ${two(.b)} ${three(1)} ${four(.b)} ${five(.b)} ${six(true)} ${no_value(true)}") }

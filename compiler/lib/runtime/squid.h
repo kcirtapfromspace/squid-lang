@@ -1,0 +1,378 @@
+// The Squid runtime: values, traps, and what generated code needs inline.
+// It is compiled together with the program, so the C compiler sees through all of it.
+#ifndef SQUID_H
+#define SQUID_H
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <float.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <math.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+// With SQ_LEAKS, the program counts its heap blocks and says at the end how many were never freed.
+#ifdef SQ_LEAKS
+static _Atomic int64_t sq_live;
+static void *sq_count(void *p) {
+    if (p) sq_live++;
+    return p;
+}
+static void *sq_count_realloc(void *old, size_t n) {
+    void *p = realloc(old, n);
+    if (p && !old) sq_live++;
+    return p;
+}
+static void sq_count_free(void *p) {
+    if (p) sq_live--;
+    free(p);
+}
+#define malloc(n) sq_count(malloc(n))
+#define calloc(n, m) sq_count(calloc(n, m))
+#define realloc(p, n) sq_count_realloc(p, n)
+#define free(p) sq_count_free(p)
+#endif
+
+#define SQ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define SQ_LIKELY(x) __builtin_expect(!!(x), 1)
+#define SQ_COLD __attribute__((cold, noinline))
+#define SQ_UNUSED __attribute__((unused))
+
+// ---- heap objects
+
+/// Starts every shared heap block. Counts are plain until the first thread starts, then atomic.
+typedef struct {
+    int64_t rc;
+} SqHdr;
+
+extern bool sq_threads;
+
+static inline void sq_retain(SqHdr *h) {
+    if (!h) return;
+    if (SQ_UNLIKELY(sq_threads)) __atomic_fetch_add(&h->rc, 1, __ATOMIC_RELAXED);
+    else h->rc++;
+}
+
+/// True when the caller held the last count and must free the block.
+static inline bool sq_release(SqHdr *h) {
+    if (!h) return false;
+    if (SQ_UNLIKELY(sq_threads)) {
+        if (__atomic_load_n(&h->rc, __ATOMIC_ACQUIRE) == 1) return true;
+        return __atomic_fetch_sub(&h->rc, 1, __ATOMIC_ACQ_REL) == 1;
+    }
+    return --h->rc == 0;
+}
+
+static inline bool sq_unique(const SqHdr *h) {
+    if (SQ_UNLIKELY(sq_threads)) return __atomic_load_n(&h->rc, __ATOMIC_ACQUIRE) == 1;
+    return h->rc == 1;
+}
+
+void *sq_alloc(size_t n);
+void *sq_realloc(void *p, size_t n);
+
+// ---- types, described for the generic parts of the runtime
+
+typedef struct SqType SqType;
+typedef struct SqStr SqStr;
+
+enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
+
+typedef struct {
+    const char *name;
+    uint32_t offset;
+    bool boxed;
+    const SqType *type;
+} SqField;
+
+typedef struct {
+    const char *name;
+    int32_t n;
+    const SqField *fields;
+} SqVariant;
+
+struct SqType {
+    int32_t kind;
+    uint32_t size;
+    const char *name;
+    /// Null when there is nothing to do.
+    void (*retain)(const void *);
+    void (*drop)(void *);
+    bool (*eq)(const void *, const void *);
+    uint64_t (*hash)(const void *, uint64_t);
+    /// The program's own `show`.
+    SqStr (*show)(const void *);
+    int32_t n;
+    const SqField *fields;
+    const SqVariant *variants;
+    const SqType *elem;
+    const SqType *value;
+    /// Fills in the fields whose bit is not set. False if one has no default; its number goes to `lack`.
+    bool (*defaults)(void *, uint64_t given, int32_t *lack);
+};
+
+static inline void sq_retain_as(const SqType *t, const void *p) {
+    if (t->retain) t->retain(p);
+}
+static inline void sq_drop_as(const SqType *t, void *p) {
+    if (t->drop) t->drop(p);
+}
+
+/// Calls `free_block(block, t)`, now or a little later, so that a chain of any length can be freed
+/// without recursing down it.
+void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t);
+
+// ---- traps
+
+/// A place in the source: "file.sq:12:5", and the function it is in.
+typedef struct {
+    const char *at;
+    const char *fn;
+} SqSite;
+
+extern _Thread_local const SqSite *sq_site;
+
+_Noreturn SQ_COLD void sq_trap(const SqSite *site, const char *what);
+_Noreturn SQ_COLD void sq_trap_index(const SqSite *site, int64_t i, int64_t len);
+_Noreturn SQ_COLD void sq_trap_key(const SqSite *site, const void *key, const SqType *t);
+_Noreturn SQ_COLD void sq_trap_convert(const SqSite *site, const char *to);
+
+// ---- str
+
+/// UTF-8 text. `buf` is null for literals; slices share it.
+struct SqStr {
+    SqHdr *buf;
+    const char *ptr;
+    int64_t len;
+};
+
+typedef struct {
+    SqHdr h;
+    int64_t cap;
+    char data[];
+} SqStrBuf;
+
+#define SQ_LIT(s) ((SqStr){0, s, sizeof(s) - 1})
+
+static inline void sq_str_retain(SqStr s) { sq_retain(s.buf); }
+static inline void sq_str_drop(SqStr s) {
+    if (s.buf && sq_release(s.buf)) free(s.buf);
+}
+static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0); }
+int sq_str_cmp(SqStr a, SqStr b);
+uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
+SqStr sq_str_new(const char *p, int64_t n);
+SqStr sq_str_z(const char *p);
+SqStr sq_str_concat(SqStr a, SqStr b);
+/// `*s += t`, in place when nobody shares the buffer.
+void sq_str_append(SqStr *s, SqStr t);
+/// Room for `n` more bytes at the end of `*s`, which becomes the only owner of its buffer.
+char *sq_str_grow(SqStr *s, int64_t n);
+/// Ends with a zero byte. The caller frees it. Null if there is a zero byte inside.
+char *sq_cstr(SqStr s);
+
+// ---- building strings
+
+void sq_show_i64(SqStr *b, int64_t n);
+void sq_show_u64(SqStr *b, uint64_t n);
+void sq_show_f64(SqStr *b, double x);
+void sq_show(SqStr *b, const void *p, const SqType *t, bool inner);
+
+// ---- Vec
+
+typedef struct {
+    SqHdr h;
+    int64_t len;
+    int64_t cap;
+    int64_t pad;
+    char data[] __attribute__((aligned(16)));
+} SqVec;
+
+void sq_vec_free(void *v, const SqType *t);
+SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t);
+
+static inline int64_t sq_vec_len(const SqVec *v) { return v ? v->len : 0; }
+static inline void sq_vec_drop(SqVec *v, const SqType *t) {
+    if (v && sq_release(&v->h)) sq_free_deep(v, sq_vec_free, t);
+}
+static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
+    if (cap == 0) return 0;
+    if (SQ_UNLIKELY(cap > (INT64_C(1) << 44))) sq_trap(sq_site, "out of memory");
+    SqVec *v = sq_alloc(sizeof(SqVec) + (size_t)cap * t->size);
+    v->h.rc = 1;
+    v->len = 0;
+    v->cap = cap;
+    return v;
+}
+/// Makes `*v` the only holder of its elements, with room for `extra` more.
+static inline void sq_vec_own(SqVec **v, int64_t extra, const SqType *t) {
+    SqVec *x = *v;
+    if (!x) {
+        if (extra) *v = sq_vec_with(extra < 4 ? 4 : extra, t);
+        return;
+    }
+    if (SQ_UNLIKELY(!sq_unique(&x->h))) {
+        int64_t cap = x->len + extra;
+        *v = sq_vec_copy(x, extra && cap < x->len * 2 ? x->len * 2 : cap, t);
+        sq_vec_drop(x, t);
+    } else if (SQ_UNLIKELY(x->len + extra > x->cap)) {
+        int64_t cap = x->cap * 2 < x->len + extra ? x->len + extra : x->cap * 2;
+        x = sq_realloc(x, sizeof(SqVec) + (size_t)cap * t->size);
+        x->cap = cap;
+        *v = x;
+    }
+}
+/// Takes over the element.
+static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) {
+    sq_vec_own(v, 1, t);
+    memcpy((*v)->data + (*v)->len * t->size, elem, t->size);
+    (*v)->len++;
+}
+static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
+    return (void *)(v->data + i * size);
+}
+static inline void *sq_vec_mut(SqVec **v, int64_t i, const SqType *t, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(*v))) sq_trap_index(site, i, sq_vec_len(*v));
+    sq_vec_own(v, 0, t);
+    return (*v)->data + i * t->size;
+}
+
+// ---- HashMap: entries in the order they were added, and an index into them
+
+typedef struct {
+    SqHdr h;
+    int64_t len;
+    int64_t cap;
+    /// Room for `mask + 1` entry numbers, -1 when free.
+    int32_t *index;
+    int64_t mask;
+    uint32_t value_at;
+    uint32_t stride;
+    char data[] __attribute__((aligned(16)));
+} SqMap;
+
+void sq_map_free(SqMap *m, const SqType *k, const SqType *v);
+/// The entry's number, or -1.
+int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k);
+/// Takes over key and value.
+void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
+bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
+void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
+
+static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }
+static inline void *sq_map_key(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride); }
+static inline void *sq_map_value(const SqMap *m, int64_t i) { return (void *)(m->data + i * m->stride + m->value_at); }
+static inline void sq_map_drop(SqMap *m, const SqType *k, const SqType *v) {
+    if (m && sq_release(&m->h)) sq_map_free(m, k, v);
+}
+static inline void *sq_map_at(const SqMap *m, const void *key, const SqType *k, const SqSite *site) {
+    int64_t i = sq_map_find(m, key, k);
+    if (SQ_UNLIKELY(i < 0)) sq_trap_key(site, key, k);
+    return sq_map_value(m, i);
+}
+static inline void *sq_map_mut(SqMap **m, const void *key, const SqType *k, const SqType *v, const SqSite *site) {
+    int64_t i = sq_map_find(*m, key, k);
+    if (SQ_UNLIKELY(i < 0)) sq_trap_key(site, key, k);
+    sq_map_own(m, k, v);
+    return sq_map_value(*m, i);
+}
+
+// ---- functions as values
+
+/// What a closure holds. `drop` frees the whole block.
+typedef struct {
+    SqHdr h;
+    void (*drop)(void *, const SqType *);
+} SqEnv;
+
+typedef struct {
+    void (*fn)(void);
+    SqEnv *env;
+} SqFn;
+
+static inline void sq_fn_drop(SqFn f) {
+    if (f.env && sq_release(&f.env->h)) sq_free_deep(f.env, f.env->drop, 0);
+}
+
+// ---- C objects shared by count: locks, sockets, databases
+
+typedef struct SqHandle {
+    SqHdr h;
+    /// Frees what is inside, then the block itself.
+    void (*drop)(struct SqHandle *);
+} SqHandle;
+
+static inline void sq_handle_drop(SqHandle *p) {
+    if (p && sq_release(&p->h)) p->drop(p);
+}
+void *sq_handle_new(size_t size, void (*drop)(SqHandle *));
+
+/// The start of a `Mutex`; the value it guards follows.
+typedef struct {
+    SqHandle h;
+    pthread_mutex_t lock;
+    pthread_t holder;
+    bool held;
+    const SqType *type;
+    char value[] __attribute__((aligned(16)));
+} SqMutex;
+
+// ---- arithmetic: checked, with the trap out of the way
+
+#define SQ_ARITH(T, name)                                                                                                     \
+    static inline T sq_add_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
+    static inline T sq_sub_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_sub_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
+    static inline T sq_mul_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_mul_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
+    static inline T sq_shl_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)((uint64_t)a << b); } \
+    static inline T sq_shr_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)(a >> b); }
+#define SQ_DIV_S(T, name, min)                                                                                                \
+    static inline T sq_div_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); if (SQ_UNLIKELY(b == -1 && a == min)) sq_trap(s, "integer overflow"); return (T)(a / b); } \
+    static inline T sq_rem_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); if (b == -1) return 0; return (T)(a % b); } \
+    static inline T sq_neg_##name(T a, const SqSite *s) { if (SQ_UNLIKELY(a == min)) sq_trap(s, "integer overflow"); return (T)-a; }
+#define SQ_DIV_U(T, name)                                                                                                     \
+    static inline T sq_div_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); return (T)(a / b); } \
+    static inline T sq_rem_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); return (T)(a % b); }
+SQ_ARITH(int8_t, i8) SQ_ARITH(int16_t, i16) SQ_ARITH(int32_t, i32) SQ_ARITH(int64_t, i64)
+SQ_ARITH(uint8_t, u8) SQ_ARITH(uint16_t, u16) SQ_ARITH(uint32_t, u32) SQ_ARITH(uint64_t, u64)
+SQ_DIV_S(int8_t, i8, INT8_MIN) SQ_DIV_S(int16_t, i16, INT16_MIN) SQ_DIV_S(int32_t, i32, INT32_MIN) SQ_DIV_S(int64_t, i64, INT64_MIN)
+SQ_DIV_U(uint8_t, u8) SQ_DIV_U(uint16_t, u16) SQ_DIV_U(uint32_t, u32) SQ_DIV_U(uint64_t, u64)
+
+/// Any integer to any other. `__builtin_add_overflow` checks the target's range whatever the types.
+#define SQ_CONVERT(T, name)                                                                                                   \
+    static inline T sq_to_##name##_s(int64_t x, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(x, 0, &r))) sq_trap_convert(s, #name); return r; } \
+    static inline T sq_to_##name##_u(uint64_t x, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(x, 0u, &r))) sq_trap_convert(s, #name); return r; }
+SQ_CONVERT(int8_t, i8) SQ_CONVERT(int16_t, i16) SQ_CONVERT(int32_t, i32) SQ_CONVERT(int64_t, i64)
+SQ_CONVERT(uint8_t, u8) SQ_CONVERT(uint16_t, u16) SQ_CONVERT(uint32_t, u32) SQ_CONVERT(uint64_t, u64)
+/// Towards zero. NaN and numbers out of range trap.
+#define SQ_FROM_F64(T, name, lo, hi)                                                                                          \
+    static inline T sq_to_##name##_f(double x, const SqSite *s) { if (SQ_UNLIKELY(!(x > lo && x < hi))) sq_trap_convert(s, #name); return (T)x; }
+SQ_FROM_F64(int8_t, i8, -129.0, 128.0) SQ_FROM_F64(int16_t, i16, -32769.0, 32768.0) SQ_FROM_F64(int32_t, i32, -2147483649.0, 2147483648.0)
+SQ_FROM_F64(int64_t, i64, -9223372036854777856.0, 9223372036854775808.0)
+SQ_FROM_F64(uint8_t, u8, -1.0, 256.0) SQ_FROM_F64(uint16_t, u16, -1.0, 65536.0) SQ_FROM_F64(uint32_t, u32, -1.0, 4294967296.0) SQ_FROM_F64(uint64_t, u64, -1.0, 18446744073709551616.0)
+
+// ---- the program
+
+extern int sq_argc;
+extern char **sq_argv;
+void sq_start(int argc, char **argv);
+int sq_finish(int code);
+typedef struct {
+    const char *name;
+    const char *at;
+    void (*run)(void);
+} SqTest;
+int sq_run_tests(const SqTest *tests, int n);
+
+#endif

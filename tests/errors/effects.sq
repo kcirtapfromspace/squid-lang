@@ -1,0 +1,31 @@
+fn quiet() { print("x") } //~ EFF_MISSING
+
+fn joins(a: str, b: str) -> str { a + b } //~ EFF_MISSING
+
+fn honest(a: str) !alloc -> str { a + "!" }
+
+fn passes_on(a: str) -> str { honest(a) } //~ EFF_MISSING
+
+fn calls(f: fn(i64) !any -> i64) -> i64 { f(1) }
+
+fn indirect() !alloc -> i64 { //~ EFF_MISSING
+    calls(|x| {
+        print(x)
+        x
+    })
+}
+
+fn stored(f: fn(i64) -> i64) -> i64 { f(1) }
+
+fn loud(x: i64) !io !alloc -> i64 {
+    print(x)
+    x
+}
+
+fn uses_stored() -> i64 { stored(loud) } //~ TYP_MISMATCH
+
+fn wrong() !network {} //~ EFF_UNKNOWN
+
+fn unwraps(o: Option(i64)) -> i64 { o.unwrap() } //~ EFF_MISSING
+
+fn main() !io !alloc { print("ok") }

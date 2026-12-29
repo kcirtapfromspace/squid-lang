@@ -1,0 +1,32 @@
+struct P { x: i64, name: str = "p" }
+enum E { a(i64), b }
+
+fn give() -> i64 { "text" } //~ TYP_MISMATCH
+
+fn result() -> Result(i64) { .ok(1) }
+
+fn option() -> Option(i64) { .none }
+
+fn main() !io !alloc {
+    let a = 1 + 2.0 //~ TYP_MIXED_NUMBERS
+    let b: u8 = 300 //~ TYP_LITERAL_RANGE
+    let c = P { y: 1 } //~ NAM_UNKNOWN_FIELD //~ TYP_MISSING_FIELDS
+    let d = P {} //~ TYP_MISSING_FIELDS
+    let e = missing //~ NAM_UNKNOWN
+    result() //~ TYP_UNUSED_RESULT
+    option() //~ TYP_UNUSED_VALUE
+    let f = result() + 1 //~ TYP_OPERATOR
+    if 1 { print("x") } //~ TYP_CONDITION
+    let g = [] //~ TYP_CANNOT_INFER
+    let h = [1, "a"] //~ TYP_MISMATCH
+    let i: Option(str) = .some(1) //~ TYP_MISMATCH
+    let j = 1 //~ TYP_UNUSED_BINDING
+    let j = 2 //~ TYP_SHADOWED_BINDING
+    print("${a} ${b} ${c} ${d} ${e} ${f} ${g} ${h} ${i} ${j}")
+    let unused = 1 //~ TYP_UNUSED_BINDING
+    print(give(1)) //~ TYP_ARITY
+    print("abc".length()) //~ NAM_UNKNOWN_METHOD
+    print(E.c) //~ NAM_UNKNOWN_VARIANT
+    let m: HashMap(f64, i64) = HashMap.new() //~ TYP_BAD_KEY //~ TYP_BOUND
+    print(m)
+}

@@ -1,0 +1,243 @@
+//! Types, each stored once, so that equal types have equal numbers.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Effects = u16;
+
+pub const effect_names = [_][]const u8{ "alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time" };
+/// `!any`: whatever the callback does. Only a parameter's type can have it.
+pub const any_effect: Effects = 1 << 15;
+
+pub fn effect(name: []const u8) ?Effects {
+    if (std.mem.eql(u8, name, "any")) return any_effect;
+    for (effect_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @as(Effects, 1) << @intCast(i);
+    return null;
+}
+
+pub const Type = enum(u32) {
+    err,
+    never,
+    unit,
+    bool_,
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    u64,
+    f64,
+    str,
+    ptr,
+    /// A counted C object: a socket, a lock, a database.
+    handle,
+    /// Not known yet. Only in what an expression is expected to be.
+    hole,
+    _,
+
+    pub fn isInt(t: Type) bool {
+        return @intFromEnum(t) >= @intFromEnum(Type.i8) and @intFromEnum(t) <= @intFromEnum(Type.u64);
+    }
+    pub fn isNumber(t: Type) bool {
+        return t.isInt() or t == .f64;
+    }
+    pub fn isSigned(t: Type) bool {
+        return @intFromEnum(t) >= @intFromEnum(Type.i8) and @intFromEnum(t) <= @intFromEnum(Type.i64);
+    }
+    pub fn bits(t: Type) u7 {
+        return switch (t) {
+            .i8, .u8 => 8,
+            .i16, .u16 => 16,
+            .i32, .u32 => 32,
+            else => 64,
+        };
+    }
+};
+
+pub const primitives = std.StaticStringMap(Type).initComptime(.{
+    .{ "never", .never }, .{ "unit", .unit }, .{ "bool", .bool_ }, .{ "i8", .i8 },   .{ "i16", .i16 },
+    .{ "i32", .i32 },     .{ "i64", .i64 },   .{ "u8", .u8 },      .{ "u16", .u16 }, .{ "u32", .u32 },
+    .{ "u64", .u64 },     .{ "f64", .f64 },   .{ "str", .str },    .{ "ptr", .ptr }, .{ "handle", .handle },
+});
+
+pub const FnParam = struct { ty: Type, is_mut: bool };
+
+pub const Kind = union(enum) {
+    simple,
+    /// A type parameter, while generic code is checked by itself.
+    param: struct { name: []const u8, index: u32, bounds: u64 },
+    vec: Type,
+    map: struct { key: Type, value: Type },
+    adt: struct { id: u32, args: []const Type },
+    fn_: struct { params: []const FnParam, effects: Effects, ret: Type },
+};
+
+pub const Types = struct {
+    arena: Allocator,
+    kinds: std.ArrayList(Kind) = .empty,
+    index: std.HashMapUnmanaged(Type, void, Ctx, 80) = .empty,
+
+    const Ctx = struct {
+        kinds: []const Kind,
+        pub fn hash(c: Ctx, t: Type) u64 {
+            return hashKind(c.kinds[@intFromEnum(t)]);
+        }
+        pub fn eql(c: Ctx, a: Type, b: Type) bool {
+            return eqlKind(c.kinds[@intFromEnum(a)], c.kinds[@intFromEnum(b)]);
+        }
+    };
+
+    const Lookup = struct {
+        kinds: []const Kind,
+        pub fn hash(_: Lookup, k: Kind) u64 {
+            return hashKind(k);
+        }
+        pub fn eql(c: Lookup, k: Kind, t: Type) bool {
+            return eqlKind(k, c.kinds[@intFromEnum(t)]);
+        }
+    };
+
+    fn hashKind(k: Kind) u64 {
+        var h = std.hash.Wyhash.init(@intFromEnum(k));
+        switch (k) {
+            .simple => {},
+            .param => |p| {
+                h.update(p.name);
+                h.update(std.mem.asBytes(&p.index));
+                h.update(std.mem.asBytes(&p.bounds));
+            },
+            .vec => |t| h.update(std.mem.asBytes(&t)),
+            .map => |m| {
+                h.update(std.mem.asBytes(&m.key));
+                h.update(std.mem.asBytes(&m.value));
+            },
+            .adt => |a| {
+                h.update(std.mem.asBytes(&a.id));
+                h.update(std.mem.sliceAsBytes(a.args));
+            },
+            .fn_ => |f| {
+                for (f.params) |p| {
+                    h.update(std.mem.asBytes(&p.ty));
+                    h.update(&.{@intFromBool(p.is_mut)});
+                }
+                h.update(std.mem.asBytes(&f.effects));
+                h.update(std.mem.asBytes(&f.ret));
+            },
+        }
+        return h.final();
+    }
+
+    fn eqlKind(a: Kind, b: Kind) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .simple => false,
+            .param => |p| p.index == b.param.index and p.bounds == b.param.bounds and std.mem.eql(u8, p.name, b.param.name),
+            .vec => |t| t == b.vec,
+            .map => |m| m.key == b.map.key and m.value == b.map.value,
+            .adt => |x| x.id == b.adt.id and std.mem.eql(Type, x.args, b.adt.args),
+            .fn_ => |f| blk: {
+                const g = b.fn_;
+                if (f.effects != g.effects or f.ret != g.ret or f.params.len != g.params.len) break :blk false;
+                for (f.params, g.params) |p, q| if (p.ty != q.ty or p.is_mut != q.is_mut) break :blk false;
+                break :blk true;
+            },
+        };
+    }
+
+    pub fn init(arena: Allocator) !Types {
+        var t: Types = .{ .arena = arena };
+        try t.kinds.appendNTimes(arena, .simple, @intFromEnum(Type.hole) + 1);
+        return t;
+    }
+
+    pub fn kind(t: *const Types, ty: Type) Kind {
+        return t.kinds.items[@intFromEnum(ty)];
+    }
+
+    pub fn get(t: *Types, k: Kind) Type {
+        return t.intern(k) catch @panic("out of memory");
+    }
+
+    fn intern(t: *Types, k: Kind) !Type {
+        const found = try t.index.getOrPutContextAdapted(t.arena, k, Lookup{ .kinds = t.kinds.items }, Ctx{ .kinds = t.kinds.items });
+        if (found.found_existing) return found.key_ptr.*;
+        const own: Kind = switch (k) {
+            .adt => |a| .{ .adt = .{ .id = a.id, .args = try t.arena.dupe(Type, a.args) } },
+            .fn_ => |f| .{ .fn_ = .{ .params = try t.arena.dupe(FnParam, f.params), .effects = f.effects, .ret = f.ret } },
+            else => k,
+        };
+        const ty: Type = @enumFromInt(t.kinds.items.len);
+        try t.kinds.append(t.arena, own);
+        found.key_ptr.* = ty;
+        return ty;
+    }
+
+    /// Puts `args` in place of the type parameters.
+    pub fn subst(t: *Types, ty: Type, args: []const Type) Type {
+        switch (t.kind(ty)) {
+            .simple => return ty,
+            .param => |p| return if (p.index < args.len) args[p.index] else ty,
+            .vec => |e| return t.get(.{ .vec = t.subst(e, args) }),
+            .map => |m| return t.get(.{ .map = .{ .key = t.subst(m.key, args), .value = t.subst(m.value, args) } }),
+            .adt => |a| {
+                if (a.args.len == 0) return ty;
+                var buf: [8]Type = undefined;
+                for (a.args, 0..) |x, i| buf[i] = t.subst(x, args);
+                return t.get(.{ .adt = .{ .id = a.id, .args = buf[0..a.args.len] } });
+            },
+            .fn_ => |f| {
+                var buf: [16]FnParam = undefined;
+                for (f.params, 0..) |p, i| buf[i] = .{ .ty = t.subst(p.ty, args), .is_mut = p.is_mut };
+                return t.get(.{ .fn_ = .{ .params = buf[0..f.params.len], .effects = f.effects, .ret = t.subst(f.ret, args) } });
+            },
+        }
+    }
+
+    /// Whether `what` holds for the type or anything it is made of by name.
+    pub fn mentions(t: *const Types, ty: Type, what: enum { hole, param, err }) bool {
+        switch (t.kind(ty)) {
+            .simple => return (what == .hole and ty == .hole) or (what == .err and ty == .err),
+            .param => return what == .param,
+            .vec => |e| return t.mentions(e, what),
+            .map => |m| return t.mentions(m.key, what) or t.mentions(m.value, what),
+            .adt => |a| {
+                for (a.args) |x| if (t.mentions(x, what)) return true;
+                return false;
+            },
+            .fn_ => |f| {
+                for (f.params) |p| if (t.mentions(p.ty, what)) return true;
+                return t.mentions(f.ret, what);
+            },
+        }
+    }
+
+    /// Fills `slots` so that `pattern` becomes `actual` where it can. Mismatches are left for later.
+    pub fn infer(t: *Types, pattern: Type, actual: Type, slots: []Type) void {
+        if (actual == .hole or actual == .err) return;
+        switch (t.kind(pattern)) {
+            .simple => {},
+            .param => |p| if (p.index < slots.len and actual != .never and (slots[p.index] == .hole or (t.mentions(slots[p.index], .hole) and !t.mentions(actual, .hole)))) {
+                slots[p.index] = actual;
+            },
+            .vec => |e| if (t.kind(actual) == .vec) t.infer(e, t.kind(actual).vec, slots),
+            .map => |m| if (t.kind(actual) == .map) {
+                t.infer(m.key, t.kind(actual).map.key, slots);
+                t.infer(m.value, t.kind(actual).map.value, slots);
+            },
+            .adt => |a| if (t.kind(actual) == .adt and t.kind(actual).adt.id == a.id) {
+                for (a.args, t.kind(actual).adt.args) |x, y| t.infer(x, y, slots);
+            },
+            .fn_ => |f| if (t.kind(actual) == .fn_ and t.kind(actual).fn_.params.len == f.params.len) {
+                const g = t.kind(actual).fn_;
+                for (f.params, g.params) |p, q| t.infer(p.ty, q.ty, slots);
+                t.infer(f.ret, g.ret, slots);
+            },
+        }
+    }
+
+    /// Type arguments still missing become holes.
+    pub fn substHoles(t: *Types, ty: Type, slots: []const Type) Type {
+        return t.subst(ty, slots);
+    }
+};
