@@ -694,7 +694,7 @@ const Gen = struct {
             if (ret == .i64) {
                 g.put(&main, "    int64_t r = {s}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n", .{name});
             } else if (s.adtOf(ret)) |a| {
-                g.put(&main, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); return sq_finish(1); }}\n", .{ g.cType(ret), name, err_text.get(g, a.args[1]) });
+                g.put(&main, "    {s} r = {s}();\n    if (r.tag != 0) {{ {s} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); {s} return sq_finish(1); }}\n", .{ g.cType(ret), name, err_text.get(g, a.args[1]), g.dropText(ret, "r") });
                 if (a.args[0] == .i64) g.put(&main, "    return sq_finish(r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int)r.u.v0.p0 : 255);\n", .{}) else g.put(&main, "    return sq_finish(0);\n", .{});
             } else g.put(&main, "    {s}();\n    return sq_finish(0);\n", .{name});
             g.put(&main, "}}\n", .{});

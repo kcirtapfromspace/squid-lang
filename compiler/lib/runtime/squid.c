@@ -1042,7 +1042,7 @@ static void sq_leaks_from_here(void) {}
 #endif
 int sq_finish(int code) {
 #ifdef SQ_LEAKS
-    if (code == 0 && sq_live != sq_live_before) {
+    if (sq_live != sq_live_before) {
         fflush(stdout);
         fprintf(stderr, "leak: %" PRId64 " blocks\n", sq_live - sq_live_before);
         code = 99;

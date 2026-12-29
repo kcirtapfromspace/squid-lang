@@ -119,11 +119,11 @@ const App = struct {
         app.diags.sort();
         var buf: [4096]u8 = undefined;
         if (app.json) {
-            var w = Io.File.stdout().writer(app.io, &buf);
+            var w = Io.File.stdout().writerStreaming(app.io, &buf);
             try app.diags.json(&w.interface);
             try w.interface.flush();
         } else {
-            var w = Io.File.stderr().writer(app.io, &buf);
+            var w = Io.File.stderr().writerStreaming(app.io, &buf);
             try app.diags.text(&w.interface);
             if (app.diags.errors > 0) try w.interface.print("{d} error{s}\n", .{ app.diags.errors, if (app.diags.errors == 1) "" else "s" });
             try w.interface.flush();
@@ -420,7 +420,7 @@ const App = struct {
 
     fn cmdDoc(app: *App) !void {
         var buf: [4096]u8 = undefined;
-        var w = Io.File.stdout().writer(app.io, &buf);
+        var w = Io.File.stdout().writerStreaming(app.io, &buf);
         if (app.paths.items.len == 0) {
             for (project.libs) |l| {
                 const end = std.mem.indexOfScalar(u8, l.source, '\n') orelse l.source.len;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Every whole program in the documentation has to compile, and its tests to pass."""
-import re, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / f"doc{count}.sq"
             f.write_text(m[1])
             for command in ("check", "test", "fmt"):
-                r = subprocess.run([ROOT / "zig-out/bin/squidc", command, *(["--check"] if command == "fmt" else []), f], capture_output=True, text=True)
+                r = subprocess.run([os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc")), command, *(["--check"] if command == "fmt" else []), f], capture_output=True, text=True)
                 if r.returncode:
                     bad += 1
                     print(f"{doc.name}:{at}: squidc {command}\n{r.stdout}{r.stderr}")

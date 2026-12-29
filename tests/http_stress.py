@@ -169,7 +169,7 @@ def main():
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
     with tempfile.TemporaryDirectory() as tmp:
         binary = os.path.join(tmp, "server")
-        subprocess.run([ROOT / "zig-out/bin/squidc", "build", "tests/programs/http_server.sq",
+        subprocess.run([os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc")), "build", "tests/programs/http_server.sq",
                         "-o", binary], cwd=ROOT, check=True)
         for sig in (signal.SIGTERM, signal.SIGINT):
             with subprocess.Popen([binary], stderr=subprocess.PIPE) as server:

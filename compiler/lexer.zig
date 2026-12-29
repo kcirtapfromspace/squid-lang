@@ -93,7 +93,7 @@ pub const Lexer = struct {
             const tag = l.next() orelse {
                 l.i += 1;
                 while (l.i < l.end and l.source[l.i] & 0xC0 == 0x80) l.i += 1;
-                l.diags.err("LEX_BAD_CHARACTER", .{ .file = l.file, .start = start, .end = l.i }, "`{s}` is not part of the language", .{l.source[start..l.i]});
+                l.diags.err("LEX_BAD_CHARACTER", .{ .file = l.file, .start = start, .end = l.i }, "`{s}` is not part of the language{s}", .{ l.source[start..l.i], if (l.source[start] == '\'') "; strings take double quotes, and `'a'` is the number of one ASCII character" else "" });
                 continue;
             };
             try l.tokens.append(l.arena, .{ .tag = tag, .start = start, .end = l.i, .first = first, .col = start - line_start });
@@ -126,6 +126,10 @@ pub const Lexer = struct {
                 }
                 return l.string();
             },
+            '\'' => if (byteAt(l.source[l.i..l.end])) |b| {
+                l.i += b.len;
+                return .int;
+            },
             else => {},
         }
         const table = [_]struct { []const u8, Tag }{
@@ -144,6 +148,23 @@ pub const Lexer = struct {
             return t[1];
         };
         return null;
+    }
+
+    pub const Byte = struct { value: u8, len: u32 };
+
+    /// `'a'` or `'\n'` at the start of `s`: another way to write a number.
+    pub fn byteAt(s: []const u8) ?Byte {
+        if (s.len < 3 or s[0] != '\'' or s[1] == '\n' or s[1] == '\'' or s[1] >= 0x80) return null;
+        if (s[1] != '\\') return if (s[2] == '\'') .{ .value = s[1], .len = 3 } else null;
+        if (s.len < 4 or s[3] != '\'') return null;
+        return .{ .len = 4, .value = switch (s[2]) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            '0' => 0,
+            '\\', '\'' => s[2],
+            else => return null,
+        } };
     }
 
     fn isWord(c: u8) bool {
@@ -232,6 +253,7 @@ pub const Lexer = struct {
                 },
                 '"' => _ = l.string(),
                 '\n' => return false,
+                '\'' => l.i += if (byteAt(l.source[l.i..l.end])) |b| b.len else 1,
                 else => l.i += 1,
             };
             return depth == 0;

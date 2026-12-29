@@ -1093,7 +1093,7 @@ const Ctx = struct {
     /// Whether the type of a literal like this comes from around it.
     fn needsContext(e: *const ast.Expr) bool {
         return switch (e.kind) {
-            .int, .float, .dot, .lambda => true,
+            .int, .byte, .float, .dot, .lambda => true,
             .neg => |x| needsContext(x),
             .vec_lit => |xs| xs.len == 0 or needsContext(xs[0]),
             .binary => |b| switch (b.op) {
@@ -1121,6 +1121,7 @@ const Ctx = struct {
         const s = c.s;
         switch (e.kind) {
             .int => |v| return c.intLiteral(v, false, want, e.span),
+            .byte => |v| return c.intLiteral(v, false, if (want.isInt() or want == .f64) want else .u8, e.span),
             .float => |v| return c.node(.f64, e.span, .{ .float = v }),
             .bool_ => |v| return c.node(.bool_, e.span, .{ .bool_ = v }),
             .str => |v| return c.node(.str, e.span, .{ .str = v }),

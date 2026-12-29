@@ -91,6 +91,14 @@ with tempfile.TemporaryDirectory() as tmp:
     squidc("fetch", cwd=app)
     check("a moved tag changes nothing", squidc("run", cwd=app) == "one\n")
 
+    # What is in a log already stays there.
+    log = tmp / "log.txt"
+    with open(log, "w") as f:
+        f.write("before\n"), f.flush()
+        subprocess.run([SQUIDC, "check", "failing.sq", "nothing.sq"], cwd=tmp, stdout=f, stderr=f, env=ENV)
+        f.seek(0, 2), f.write("after\n")
+    check("output goes after what is there", log.read_text().startswith("before\n") and log.read_text().endswith("after\n"), log.read_text())
+
     check("guide", "Squid in one page" in squidc("guide", cwd=tmp))
 
 print("\n".join(bad) if bad else "the command line works")

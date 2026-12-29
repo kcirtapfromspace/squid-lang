@@ -201,7 +201,7 @@ if __name__ == "__main__":
         (root / "src").mkdir()
         uri = (root / "src/main.sq").as_uri()
         doc = dict(uri=uri)
-        proc = subprocess.Popen(["zig-out/bin/squidc", "lsp"], stdin=subprocess.PIPE,
+        proc = subprocess.Popen([os.environ.get("SQUIDC", "zig-out/bin/squidc"), "lsp"], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE,
                                 env=dict(os.environ, SQUID_CACHE=str(root / "cache")))
         try:

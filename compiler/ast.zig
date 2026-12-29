@@ -152,6 +152,8 @@ pub const Expr = struct {
 
     pub const Kind = union(enum) {
         int: u64,
+        /// `'a'`: a number like any other, but a `u8` when nothing asks for another type.
+        byte: u8,
         float: f64,
         bool_: bool,
         str: []const u8,

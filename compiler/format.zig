@@ -179,6 +179,9 @@ fn stringEnd(src: Text, start: usize, stack: *std.ArrayList(u32), a: Allocator, 
                     nested = true;
                 },
                 '\n' => braces = 0,
+                '\'' => if (lex.Lexer.byteAt(src[i..])) |b| {
+                    i += b.len - 1;
+                },
                 else => {},
             }
         } else if (src[i] == '\\') {
@@ -217,6 +220,8 @@ fn tokenize(l: *lex.Lexer) !bool {
             const c = src[i];
             if (c == '"') {
                 i = try stringEnd(src, i, &stack, l.arena, &masked) orelse return false;
+            } else if (c == '\'' and lex.Lexer.byteAt(src[i..]) != null) {
+                i += lex.Lexer.byteAt(src[i..]).?.len;
             } else if (std.mem.startsWith(u8, src[i..], "//")) {
                 i = std.mem.indexOfScalarPos(u8, src, i, '\n') orelse src.len;
             } else {

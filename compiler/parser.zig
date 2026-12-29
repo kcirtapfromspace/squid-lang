@@ -887,6 +887,7 @@ const Parser = struct {
 
     fn intValue(p: *Parser, t: Token) Error!u64 {
         const s = p.text(t);
+        if (lexer.Lexer.byteAt(s)) |b| return b.value;
         return std.fmt.parseInt(u64, s, 0) catch |e| switch (e) {
             error.Overflow => p.fail("PRS_NUMBER_TOO_BIG", p.span(t), "`{s}` does not fit in 64 bits", .{s}),
             error.InvalidCharacter => p.fail("LEX_BAD_NUMBER", p.span(t), "`{s}` is not a number", .{s}),
@@ -898,6 +899,7 @@ const Parser = struct {
         switch (t.tag) {
             .int => {
                 _ = p.next();
+                if (lexer.Lexer.byteAt(p.text(t))) |b| return p.expr_(t.start, .{ .byte = b.value });
                 return p.expr_(t.start, .{ .int = try p.intValue(t) });
             },
             .float => {
