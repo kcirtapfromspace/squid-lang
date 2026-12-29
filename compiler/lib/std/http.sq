@@ -250,3 +250,9 @@ test "curl follows redirects, keeps binary data and enforces limits" {
         empty(204)
     })?
 }
+
+test "kinds of replies" {
+    assert_eq(html(200, "<p>").headers, [Header { name: "Content-Type", value: "text/html; charset=utf-8" }])
+    assert_eq(json_text(201, "{}").headers, [Header { name: "Content-Type", value: "application/json" }])
+    assert_eq([json_text(201, "{}").status, empty(204).status, redirect(303, "/x").status], [201, 204, 303])
+}

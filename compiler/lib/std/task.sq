@@ -221,3 +221,5 @@ test "the same lock twice" {
     m.set([])
     assert_eq(same.get(), [])
 }
+
+test "cores" { assert(cores() >= 1) }

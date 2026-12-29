@@ -1,0 +1,205 @@
+// Every function of the prelude, at its edges.
+struct Pair(A, B) { a: A, b: B }
+fn Pair.swap<B, A>(self: Pair(A, B)) -> Pair(B, A) { Pair { a: self.b, b: self.a } }
+fn Pair.with<C, A, B>(self: Pair(A, B), c: C) -> Pair(A, C) { Pair { a: self.a, b: c } }
+
+fn options() !panic !alloc {
+    let some: Option(i64) = .some(3)
+    let none: Option(i64) = .none
+    assert(some.is_some() && !none.is_some() && none.is_none() && !some.is_none())
+    assert_eq(some.unwrap() + some.expect("there"), 6)
+    assert_eq(some.map(|x| "${x}!"), .some("3!"))
+    assert_eq(none.map(|x| x + 1), .none)
+    assert_eq(some.and_then(|x| if x > 5 { .some(x) } else { .none }), .none)
+    assert_eq(some.and_then(|x| .some(x.to_f64())), .some(3.0))
+    assert_eq(none.ok_or("no"), .err("no"))
+    assert_eq(some.ok_or("no"), .ok(3))
+    assert_eq(none ?? 7, 7)
+
+    let good: Result(i64, str) = .ok(1)
+    let bad: Result(i64, str) = .err("e")
+    assert(good.is_ok() && !good.is_err() && bad.is_err() && !bad.is_ok())
+    assert_eq(good.unwrap() + good.expect("fine"), 2)
+    assert_eq(good.map(|x| [x, x]), .ok([1, 1]))
+    assert_eq(bad.map(|x| [x, x]), .err("e"))
+    assert_eq(bad.map_err(|e| e.len()), .err(1))
+    assert_eq(good.map_err(|e| e.len()), .ok(1))
+    assert_eq(bad.context("adding"), .err(error("adding: e")))
+    assert_eq(good.to_option(), .some(1))
+    assert_eq(bad.to_option(), .none)
+    assert_eq(bad.error(), .some("e"))
+    assert_eq(good.error(), .none)
+    assert_eq(error("why").show(), "why")
+
+    let p = Pair { a: 1, b: "x" }
+    assert_eq(p.swap(), Pair { a: "x", b: 1 })
+    assert_eq(p.with(true), Pair { a: 1, b: true })
+    assert_eq(p.with<f64>(2.0).b, 2.0)
+}
+
+fn text() !panic !alloc {
+    let s = "héllo wörld"
+    assert_eq(s.len(), 13)
+    assert_eq(s.count_chars(), 11)
+    assert(!s.is_empty() && "".is_empty())
+    assert_eq(s.byte(0), 'h')
+    assert_eq(s[0..3], "hé")
+    assert_eq(s.slice(13, 13), "")
+    assert(s.starts_with("hé") && !s.starts_with("e") && s.starts_with("") && s.ends_with("rld") && !s.ends_with("w"))
+    assert_eq([s.find("l"), s.find("lo"), s.find("x"), s.find("")], [.some(3), .some(4), .none, .some(0)])
+    assert_eq([s.find_from("l", 5), s.find_from("l", 13), s.find_from("l", 99)], [.some(11), .none, .none])
+    assert_eq([s.find_last("l"), s.find_last("x"), "aaa".find_last("aa")], [.some(11), .none, .some(1)])
+    assert(s.contains("wö") && !s.contains("wo"))
+    let t = " \t a b \r\n"
+    assert_eq([t.trim(), t.trim_start(), t.trim_end(), "  ".trim()], ["a b", "a b \r\n", " \t a b", ""])
+    assert_eq("a.b.c".strip_prefix("a."), .some("b.c"))
+    assert_eq("a.b.c".strip_prefix("b"), .none)
+    assert_eq("a.b.c".strip_suffix(".c"), .some("a.b"))
+    assert_eq("a.b.c".strip_suffix("a"), .none)
+    assert_eq("a,,b,".split(","), ["a", "", "b", ""])
+    assert_eq(["".split(","), "é!".split("")], [[""], ["é", "!"]])
+    assert_eq("k=v=w".split_once("="), .some(Halves { before: "k", after: "v=w" }))
+    assert_eq("k".split_once("="), .none)
+    assert_eq(t.words(), ["a", "b"])
+    assert_eq("".words(), [])
+    assert_eq("a\r\n\nb\n".lines(), ["a", "", "b"])
+    assert_eq(["".lines(), "\n".lines()], [[], [""]])
+    assert_eq("aé🦑".chars(), ["a", "é", "🦑"])
+    assert_eq(["aé🦑".code_at(0), "aé🦑".code_at(1), "aé🦑".code_at(2), "aé🦑".code_at(3)], [97, 233, 65533, 0x1F991])
+    assert_eq("aé".bytes(), [97, 195, 169])
+    assert_eq(["aaa".replace("aa", "b"), "abc".replace("", "-"), "abc".replace("b", "")], ["ba", "abc", "ac"])
+    assert_eq(["ab".repeat(3), "ab".repeat(0)], ["ababab", ""])
+    assert_eq(["aé Z".upper(), "Aé Z".lower()], ["Aé Z", "aé z"])
+    assert_eq(["7".pad_start(3, "0"), "1234".pad_start(3, "0"), "é".pad_end(3, "."), "7".pad_start(4, "ab")], ["007", "1234", "é..", "aba7"])
+    assert_eq(["12".to_i64(), "-9223372036854775808".to_i64(), "+5".to_i64(), "9223372036854775808".to_i64()], [.some(12), .some(-9223372036854775808), .none, .none])
+    assert_eq([" 1".to_i64(), "".to_i64(), "-".to_i64(), "1.0".to_i64(), "0x1".to_i64()], [.none, .none, .none, .none, .none])
+    assert_eq(["18446744073709551615".to_u64(), "-1".to_u64(), "18446744073709551616".to_u64()], [.some(18446744073709551615), .none, .none])
+    assert_eq(["1.5".to_f64(), "-2e3".to_f64(), "7".to_f64(), "".to_f64(), "1.5x".to_f64(), " 1".to_f64()], [.some(1.5), .some(-2000.0), .some(7.0), .none, .none, .none])
+    assert_eq(["ff".hex_to_u64(), "FFffFFffFFffFFff".hex_to_u64(), "10000000000000000".hex_to_u64(), "g".hex_to_u64(), "".hex_to_u64()], [.some(255), .some(18446744073709551615), .none, .none, .none])
+    assert_eq(str.from_utf8([104, 195, 169]), .some("hé"))
+    assert_eq(str.from_utf8([104, 195]), .none)
+    assert_eq(str.from_utf8_lossy([104, 195, 105]), "h�i")
+    assert_eq([str.from_code(0x1F991), str.from_code(0xD800), str.from_code(0x110000)], ["🦑", "�", "�"])
+    assert("a" < "b" && "a" < "aa" && "Z" < "a" && "é" > "z")
+}
+
+fn numbers() !panic !alloc {
+    assert_eq([min(2, 1), max(2, 1), clamp(5, 0, 3), clamp(-5, 0, 3), clamp(2, 0, 3)], [1, 2, 3, 0, 2])
+    assert_eq([(-3).abs(), 3.abs(), 2.pow(10), (-2).pow(3), 7.pow(0), 0.pow(0)], [3, 3, 1024, -8, 1, 1])
+    assert_eq([(-7).mod(3), 7.mod(3), (-6).mod(3), (-7).div_floor(3), 7.div_floor(3), (-6).div_floor(3)], [2, 1, 0, -3, 2, -2])
+    assert_eq([-7 / 2, -7 % 2], [-3, -1])
+    assert_eq(9223372036854775807.wrapping_add(1), -9223372036854775808)
+    assert_eq(9223372036854775807.wrapping_mul(2), -2)
+    let u: u64 = 18446744073709551615
+    assert_eq([u.wrapping_add(2), u.wrapping_mul(2)], [1, 18446744073709551614])
+    let w: u32 = 4294967295
+    assert_eq(w.wrapping_add(2), 1)
+    let b: u8 = 10
+    assert_eq([u.count_ones(), 0.to_u64().count_ones()], [64, 0])
+    assert_eq([u.to_hex(), 0.to_u64().to_hex(), w.to_hex(), b.to_hex()], ["ffffffffffffffff", "0", "ffffffff", "0a"])
+    assert_eq([300.wrap_u8().to_i64(), (-1).wrap_u8().to_i64(), 200.wrap_i8().to_i64()], [44, 255, -56])
+
+    assert_eq([(-1.5).abs(), (-1.5).floor(), (-1.5).ceil(), 2.5.round(), (-2.5).round(), (-1.7).trunc()], [1.5, -2.0, -1.0, 3.0, -3.0, -1.0])
+    assert_eq([9.0.sqrt(), 2.0.pow(3.0), 0.0.exp(), 1.0.ln(), 8.0.log2(), 1000.0.log10(), 7.5.rem(2.0), (-7.5).rem(2.0)], [3.0, 8.0, 1.0, 0.0, 3.0, 3.0, 1.5, -1.5])
+    assert_eq([0.0.sin(), 0.0.cos(), 0.0.tan(), 0.0.asin(), 1.0.acos(), 0.0.atan(), 0.0.atan2(1.0)], [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert_eq([1.0.asin().to_fixed(4), (-1.0).acos().to_fixed(4), 1.0.atan2(-1.0).to_fixed(4)], ["1.5708", "3.1416", "2.3562"])
+    let nan = 0.0 / 0.0
+    let huge = 1.0 / 0.0
+    assert(nan.is_nan() && !huge.is_nan() && !nan.is_finite() && !huge.is_finite() && 1.0.is_finite() && nan != nan)
+    assert_eq([2.5.to_fixed(2), 2.5.to_fixed(0), 3.5.to_fixed(0), (-0.04).to_fixed(1), 0.125.to_fixed(2), 1e20.to_fixed(1), 1.005.to_fixed(2)], ["2.50", "2", "4", "-0.0", "0.12", "100000000000000000000.0", "1.00"])
+    assert_eq([nan.to_fixed(1), huge.to_fixed(1), 999999.9999.to_fixed(3), 0.1.to_fixed(20)], ["nan", "inf", "1000000.000", "0.10000000000000000555"])
+    assert_eq([show(0.1 + 0.2), show(1.0), show(1e300), show(-huge), show(1e-7)], ["0.30000000000000004", "1.0", "1e+300", "-inf", "1e-07"])
+    assert_eq(1.5.to_bits(), 0x3FF8000000000000)
+    assert_eq(f64.from_bits(0x3FF8000000000000), 1.5)
+    assert_eq([1.9.to_i64(), (-1.9).to_i64()], [1, -1])
+}
+
+fn lists() !panic !alloc {
+    let xs = [3, 1, 2]
+    let copy = xs
+    assert_eq([xs.first(), xs.last(), xs.get(1), xs.get(3), xs.get(-1)], [.some(3), .some(2), .some(1), .none, .none])
+    assert(!xs.is_empty() && xs[0..0].is_empty())
+    assert_eq(xs.pop(), .some(2))
+    xs.push(9)
+    xs.insert(0, 7)
+    xs.insert(4, 8)
+    assert_eq(xs, [7, 3, 1, 9, 8])
+    assert_eq(xs.remove(1), 3)
+    xs.swap(0, 3)
+    xs.extend([5, 5])
+    xs.extend(xs)
+    assert_eq(xs, [8, 1, 9, 7, 5, 5, 8, 1, 9, 7, 5, 5])
+    xs.truncate(6)
+    xs.truncate(99)
+    xs.reserve(100)
+    assert_eq([xs.len(), xs.slice(1, 3).len()], [6, 2])
+    xs.reverse()
+    assert_eq(xs, [5, 5, 7, 9, 1, 8])
+    xs.sort()
+    assert_eq(xs, [1, 5, 5, 7, 8, 9])
+    assert_eq(copy, [3, 1, 2])
+    xs.clear()
+    assert_eq(xs.pop(), .none)
+    assert_eq(Vec.filled(3, "x"), ["x", "x", "x"])
+
+    let words = ["pear", "fig", "apple", "date", "kiwi"]
+    words.sort_by_key(|w| w.len())
+    assert_eq(words, ["fig", "pear", "date", "kiwi", "apple"])
+    words.sort_by(|a, b| a.len() > b.len())
+    assert_eq(words, ["apple", "pear", "date", "kiwi", "fig"])
+    words.sort()
+    assert_eq(words, ["apple", "date", "fig", "kiwi", "pear"])
+    assert_eq(words.map(|w| w.len()).filter(|n| n > 3), [5, 4, 4, 4])
+    assert_eq(words.fold("", |all, w| all + w[0..1]), "adfkp")
+    assert(words.any(|w| w == "fig") && !words.any(|w| w == "") && words.all(|w| w.len() > 2) && !words.all(|w| w.len() > 3))
+    assert_eq([words.find(|w| w.len() == 4), words.find(|w| w == "x")], [.some("date"), .none])
+    assert_eq([words.position(|w| w.len() == 4), words.position(|w| w == "x"), words.index_of("fig"), words.index_of("x")], [.some(1), .none, .some(2), .none])
+    assert(words.contains("pear") && !words.contains("pea"))
+    assert_eq([words.min(), words.max(), words[0..0].max()], [.some("apple"), .some("pear"), .none])
+    assert_eq([words[0..2].join(", "), words[0..0].join(","), [1.5, 2.0].join("/")], ["apple, date", "", "1.5/2.0"])
+    let floats = [2.0, 0.0 / 0.0, 1.0]
+    floats.sort()
+    assert_eq(floats[0..2], [1.0, 2.0])
+}
+
+fn maps() !panic !alloc {
+    let m: HashMap(str, i64) = HashMap.new()
+    assert(m.is_empty())
+    m["a"] = 1
+    m.insert("b", 2)
+    m.insert("a", 3)
+    m["b"] += 5
+    let copy = m
+    assert_eq([m.get("a"), m.get("b"), m.get("c")], [.some(3), .some(7), .none])
+    assert(m.contains("a") && !m.contains("c") && !m.is_empty())
+    assert_eq(m.keys(), ["a", "b"])
+    assert_eq(m.values(), [3, 7])
+    m["c"] = 4
+    assert_eq([m.remove("a"), m.remove("a")], [.some(3), .none])
+    assert_eq(m.keys(), ["c", "b"])
+    assert_eq(m.len(), 2)
+    m.clear()
+    assert_eq([m.len(), copy.len()], [0, 2])
+    // Equal whatever the order they were filled in.
+    let other: HashMap(str, i64) = HashMap.new()
+    other["b"] = 7
+    other["a"] = 3
+    assert(other == copy)
+
+    let set = HashSet.from([3, 1, 3])
+    set.insert(1)
+    set.insert(2)
+    set.remove(3)
+    set.remove(9)
+    assert_eq([set.len(), set.items().fold(0, |a, b| a + b)], [2, 3])
+    assert(set.contains(1) && !set.contains(3) && !set.is_empty() && HashSet.from(["x"][0..0]).is_empty())
+}
+
+fn main() !io !panic !alloc {
+    options()
+    text()
+    numbers()
+    lists()
+    maps()
+    print("fine")
+}

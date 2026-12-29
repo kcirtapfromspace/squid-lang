@@ -402,3 +402,20 @@ test "packed types and float rounding" {
     let bad = Reader.new(bytes.from_hex("0a0180")?)
     assert(bad.next()?.unwrap().packed_uint().is_err())
 }
+
+test "one field of each kind" {
+    let w = Writer.new()
+    w.bool(1, true)?
+    w.fixed32(2, 4294967295)?
+    w.fixed64(3, 18446744073709551615)?
+    w.double(4, -0.5)?
+    assert_eq(bytes.hex(w.data), "0801" + "15ffffffff" + "19ffffffffffffffff" + "21000000000000e0bf")
+    let r = Reader.new(w.data)
+    let first = r.next()?.unwrap()
+    assert_eq(first.number, 1)
+    assert(first.bool()? && first.double().is_err())
+    assert_eq(r.next()?.unwrap().fixed32()?, 4294967295)
+    assert_eq(r.next()?.unwrap().fixed64()?, 18446744073709551615)
+    assert_eq(r.next()?.unwrap().double()?, -0.5)
+    assert(r.next()?.is_none())
+}

@@ -766,8 +766,11 @@ typedef struct { SqStr k; int64_t i; } SqKeyS;
 #define SQ_LESS(a, b) ((a) < (b))
 #define SQ_LESS_K(a, b) ((a).k < (b).k)
 #define SQ_LESS_S(a, b) (sq_str_cmp((a).k, (b).k) < 0)
-SQ_SORT(i64, int64_t, SQ_LESS) SQ_SORT(f64, double, SQ_LESS)
-SQ_SORT(ki, SqKeyI, SQ_LESS_K) SQ_SORT(ku, SqKeyU, SQ_LESS_K) SQ_SORT(kf, SqKeyF, SQ_LESS_K) SQ_SORT(ks, SqKeyS, SQ_LESS_S)
+// NaN goes last. Compared as numbers it would leave everything around it unsorted.
+#define SQ_LESS_F(x, y) ((x) < (y) || ((y) != (y) && (x) == (x)))
+#define SQ_LESS_KF(x, y) SQ_LESS_F((x).k, (y).k)
+SQ_SORT(i64, int64_t, SQ_LESS) SQ_SORT(f64, double, SQ_LESS_F)
+SQ_SORT(ki, SqKeyI, SQ_LESS_K) SQ_SORT(ku, SqKeyU, SQ_LESS_K) SQ_SORT(kf, SqKeyF, SQ_LESS_KF) SQ_SORT(ks, SqKeyS, SQ_LESS_S)
 
 static int64_t sq_int_at(const SqVec *v, int64_t i, const SqType *t) {
     const char *p = v->data + i * t->size;

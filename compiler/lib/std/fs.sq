@@ -307,3 +307,17 @@ test "removal rejects symlink ancestors and unlinks a final link" {
     assert(is_file(d + "/tree/x"))
     remove_all(d)?
 }
+
+test "appending and raw bytes" {
+    let dir = temp_dir()?
+    defer { let _ = remove_all(dir) }
+    let path = "${dir}/log"
+    append_text(path, "a")?
+    append_text(path, "b")?
+    let f = append(path)?
+    f.write([0, 255])?
+    f.write_text("é")?
+    assert_eq(read(path)?, [97, 98, 0, 255, 195, 169])
+    write(path, [])?
+    assert_eq(read(path)?, [])
+}

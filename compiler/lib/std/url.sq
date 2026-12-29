@@ -182,3 +182,11 @@ test "components and repeated names" {
     assert(parse("http://[1::2::3]").is_err())
     assert(parse("http://[::ffff:192.0.2.1]").is_ok())
 }
+
+test "queries" {
+    let q = parse_query("a=1&b=x+y%21&&c&a=%zz&=v")
+    assert_eq(q.map(|p| "${p.name}:${p.value}"), ["a:1", "b:x y!", "c:", "a:%zz", ":v"])
+    assert_eq(build_query([Param { name: "a b", value: "é&=" }, Param { name: "c", value: "" }]), "a%20b=%C3%A9%26%3D&c=")
+    assert_eq(parse_query(""), [])
+    assert_eq(build_query([]), "")
+}

@@ -213,3 +213,20 @@ test "all byte values and final quanta" {
     assert_eq(read_u64_be(data, 248), .some(0xf8f9fafbfcfdfeff))
     assert_eq(read_u32_le(data, 252), .some(0xfffefdfc))
 }
+
+test "every width in both orders, and joining" {
+    let d: Vec(u8) = []
+    put_u16_le(mut d, 0x0102)
+    put_u16_be(mut d, 0x0102)
+    put_u32_le(mut d, 0x01020304)
+    put_u32_be(mut d, 0x01020304)
+    put_u64_le(mut d, 0x0102030405060708)
+    put_u64_be(mut d, 0xFFFFFFFFFFFFFFFE)
+    assert_eq(hex(d), "02010102" + "0403020101020304" + "0807060504030201" + "fffffffffffffffe")
+    assert_eq([read_u16_le(d, 0), read_u16_be(d, 2), read_u16_be(d, 27), read_u16_le(d, -1)], [.some(0x0102), .some(0x0102), .none, .none])
+    assert_eq([read_u32_le(d, 4), read_u32_be(d, 8), read_u32_be(d, 25)], [.some(0x01020304), .some(0x01020304), .none])
+    assert_eq([read_u64_le(d, 12), read_u64_be(d, 20), read_u64_be(d, 21)], [.some(0x0102030405060708), .some(0xFFFFFFFFFFFFFFFE), .none])
+    assert_eq(concat([1], [2, 3]), [1, 2, 3])
+    assert_eq(concat([], []), [])
+    assert(starts_with(d, [2, 1]) && starts_with(d, []) && !starts_with(d, [1]) && !starts_with([1], [1, 2]))
+}

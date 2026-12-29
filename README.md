@@ -1,44 +1,95 @@
 # Squid
 
-Squid is an LLM-readable systems language. Every effect is visible at the call site, every parameter and return type is explicit, and contracts live beside signatures. The compiler is optimized for partial-context understanding by humans and language models.
+A small compiled language for services and tools. Two ideas carry it:
 
-## Why
+1. **A signature tells you what a function can do.** `fn load(path: str) !fs !alloc -> Result(Config)`
+   reads files and allocates, and nothing else: no network, no clock, no printing. The compiler rejects a
+   function that does more than it says.
+2. **Everything is a value.** There are no references, no lifetimes, no garbage collector and no `free`.
+   Use after free, double free and data races cannot be written.
 
-LLMs fail when important behavior is hidden far from the code they are editing. Squid pushes effects, allocation, fallibility, imports, contracts, and diagnostics into stable visible surfaces, then uses the Claude <-> Codex rubber-duck workflow to critique each design and implementation pass before it lands.
+It was designed and built by Claude and Codex, each reviewing the other; `docs/duck-log.md` is the record.
 
-## Status
+```squid
+import "std/env"
+import "std/http"
+import "std/json"
 
-v0 - usable language. v0.1 - self-hosted compiler in development.
+struct Repo { full_name: str, stargazers_count: i64 = 0 }
+
+fn stars(name: str) !net !alloc -> Result(Repo) {
+    let reply = http.get("https://api.github.com/repos/${name}")?.ok_status()?
+    .ok(json.decode(reply.text())?)
+}
+
+fn main() !io !net !proc !alloc -> Result(unit) {
+    for name in env.args() {
+        let repo = stars(name).context("asking about ${name}")?
+        print("${repo.full_name}: ${repo.stargazers_count}")
+    }
+    .ok
+}
+```
 
 ## Install
 
-```sh
-git clone <repo-url> squid
-cd squid
-zig build
-zig build test
-```
-
-Prerequisites: Zig 0.16+. Optional: LLVM plus `llvm-config` for the LLVM backend (`zig build -Dllvm=true`), and `clang` for linking C-emit output.
-
-## Hello World
+From source, on macOS or Linux. You need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
 ```sh
-zig-out/bin/squidc run examples/hello.sq
+git clone https://github.com/kcirtapfromspace/squid-lang && cd squid-lang
+zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
-## Examples
+`squidc` itself needs only a C compiler (`cc`, or `$SQUID_CC`). Programs that use `std/http`, `std/sqlite`
+or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
+`libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`.
 
-See `examples/markdown/` for a multi-file Markdown-to-HTML converter that exercises imports, `Vec`, pattern matching, string processing, `read_file`, and `write_file`.
+## Start
 
-## LLM-Friendliness
+```sh
+squidc new hello && cd hello
+squidc run
+squidc guide              # the language in one page; also docs/guide.md
+squidc doc std/http       # what a module offers
+```
 
-Methodology and current numbers live in `docs/llm-friendliness.md`.
+| | |
+|---|---|
+| `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary |
+| `fmt` `fix` | one style; `fix` applies what the compiler is sure about, such as missing effects |
+| `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
+| `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
 
-## Workflow
+`examples/` has a web service with a database, a Markdown converter and a load generator.
 
-Project workflow and phase status live in `RESUME.md`.
+## How it holds up
 
-## License
+Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-O` and overflow checks:
 
-License: TBD; planned MIT for v0.1.
+| seconds | Squid | Rust | C++ | Go | Zig |
+|---|---|---|---|---|---|
+| Markdown to HTML, 9 MB | 0.078 | 0.066 | 0.076 | 0.075 | 0.032 |
+| Count two million words | 0.103 | 0.103 | | | |
+| Trees, a sieve, a sort | 0.238 | 0.137 | | | |
+| Planets (floating point) | 0.207 | 0.138 | | | |
+
+`spotter`, a real service of about 1,800 lines that was written in Rust and then in Blood, answers byte
+for byte the same in Squid on 231 pages and four replays of recorded traffic. Its binary is 0.4 MB.
+
+`python3 tests/all.py` runs the language's tests and all of the library under the address and
+undefined-behaviour sanitizers, compares random programs with a model of the language, builds the programs
+in the documents, and puts the server under load. It passes on macOS and Linux.
+
+## What is not there
+
+It is young: nobody but its makers has used it. There is no package registry and few packages, no async,
+no debugger support beyond C's, no Windows, no WebAssembly, and no graphics. The HTTP server speaks
+HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. Contracts are checked when the
+program runs, not proved.
+
+## Documents
+
+[The guide](docs/guide.md) · [the design and its reasons](SQUID.md) ·
+[inside the compiler](docs/internals.md) · [changes](CHANGELOG.md) · [the design log](docs/duck-log.md)
+
+License: to be decided.

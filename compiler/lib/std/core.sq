@@ -294,14 +294,19 @@ pub extern fn str.lower(self: str) !alloc -> str from "squid"
 /// How many characters it has.
 pub extern fn str.count_chars(self: str) -> i64 from "squid"
 
-pub fn str.pad_start(self: str, width: i64, with: str) !alloc -> str {
-    let lack = width - self.count_chars()
-    if lack > 0 { with.repeat(lack) + self } else { self }
-}
+/// At least `width` characters long, filled up with `with` in front.
+pub fn str.pad_start(self: str, width: i64, with: str) !alloc -> str { self._padding(width, with) + self }
 
-pub fn str.pad_end(self: str, width: i64, with: str) !alloc -> str {
-    let lack = width - self.count_chars()
-    if lack > 0 { self + with.repeat(lack) } else { self }
+pub fn str.pad_end(self: str, width: i64, with: str) !alloc -> str { self + self._padding(width, with) }
+
+fn str._padding(self: str, width: i64, with: str) !alloc -> str {
+    let missing = width - self.count_chars()
+    if missing <= 0 || with.is_empty() { return "" }
+    if with.len() == 1 { return with.repeat(missing) }
+    let parts = with.chars()
+    let out = ""
+    for i in 0..missing { out += parts[i % parts.len()] }
+    out
 }
 
 extern fn str._is_int(self: str) -> bool from "squid"
@@ -311,7 +316,7 @@ extern fn str._uint(self: str) -> u64 from "squid"
 extern fn str._is_float(self: str) -> bool from "squid"
 extern fn str._float(self: str) -> f64 from "squid"
 
-/// The whole text must be a number, with no spaces.
+/// The whole text must be digits, with `-` in front at most: no spaces, no `+`.
 pub fn str.to_i64(self: str) -> Option(i64) { if self._is_int() { .some(self._int()) } else { .none } }
 
 pub fn str.to_u64(self: str) -> Option(u64) { if self._is_uint() { .some(self._uint()) } else { .none } }
@@ -457,7 +462,7 @@ pub extern fn Vec.reverse<T>(mut self: Vec(T)) !alloc from "squid"
 /// Element `i` of the result is `self[order[i]]`.
 extern fn Vec._reorder<T>(mut self: Vec(T), order: Vec(i64)) !alloc from "squid"
 
-/// Smallest first. Equal elements keep their order.
+/// Smallest first, NaN last. Equal elements keep their order.
 pub extern fn Vec.sort<T: Ord>(mut self: Vec(T)) !alloc from "squid"
 
 /// Smallest key first: `flights.sort_by_key(|f| f.started)`.

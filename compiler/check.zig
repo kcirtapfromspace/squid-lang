@@ -1753,7 +1753,7 @@ const Ctx = struct {
         return .hole;
     }
 
-    const Method = union(enum) { fn_: struct { id: u32, args: []const Type }, trait: *const sema.Fn, convert: struct { to: Type, wrap: bool } };
+    const Method = union(enum) { fn_: u32, trait: *const sema.Fn, convert: struct { to: Type, wrap: bool } };
 
     fn method(c: *Ctx, ty: Type, name: []const u8) ?Method {
         const s = c.s;
@@ -1764,9 +1764,9 @@ const Ctx = struct {
             };
         }
         switch (s.types.kind(ty)) {
-            .adt => |a| if (s.adts.items[a.id].methods.get(name)) |id| return .{ .fn_ = .{ .id = id, .args = a.args } },
-            .vec => |e| if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = .{ .id = id, .args = s.arena.dupe(Type, &.{e}) catch @panic("out of memory") } },
-            .map => |m| if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = .{ .id = id, .args = s.arena.dupe(Type, &.{ m.key, m.value }) catch @panic("out of memory") } },
+            .adt => |a| if (s.adts.items[a.id].methods.get(name)) |id| return .{ .fn_ = id },
+            .vec =>  if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = id },
+            .map =>  if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = id },
             .param => |p| {
                 var b = p.bounds >> sema.first_trait;
                 while (b != 0) : (b &= b - 1) for (s.traits.items[@ctz(b)].methods) |*m| {
@@ -1776,12 +1776,12 @@ const Ctx = struct {
             },
             .simple => {
                 const prim = if (ty == .bool_) "bool" else @tagName(ty);
-                if (s.core_methods.get(s.diags.print("{s}.{s}", .{ prim, name }))) |id| return .{ .fn_ = .{ .id = id, .args = &.{} } };
+                if (s.core_methods.get(s.diags.print("{s}.{s}", .{ prim, name }))) |id| return .{ .fn_ = id };
             },
             .fn_ => {},
         }
         for (s.impls.items) |im| if (im.target == ty) for (s.traits.items[im.trait].methods, im.methods) |m, id| {
-            if (id != 0 and std.mem.eql(u8, m.name, name)) return .{ .fn_ = .{ .id = id, .args = &.{} } };
+            if (id != 0 and std.mem.eql(u8, m.name, name)) return .{ .fn_ = id };
         };
         return null;
     }
@@ -1818,9 +1818,9 @@ const Ctx = struct {
                 c.addEffects(t.effects, name.span, s.diags.print("`{s}`", .{t.full_name}));
                 return c.node(s.types.subst(t.ret, &.{obj.ty}), span, .bad);
             },
-            .fn_ => |f| {
-                const info = &s.fns.items[f.id];
-                s.use(.{ .span = name.span, .def = info.decl.name.span, .what = .{ .fn_ = f.id } });
+            .fn_ => |id| {
+                const info = &s.fns.items[id];
+                s.use(.{ .span = name.span, .def = info.decl.name.span, .what = .{ .fn_ = id } });
                 if (!info.has_self) return c.fail("TYP_NOT_A_METHOD", name.span, "`{s}` has no `self`; call it on the type: `{s}(...)`", .{ info.full_name, info.full_name });
                 if (!info.is_pub and info.module != c.module) c.private(name, info.module);
                 var receiver = obj;
@@ -1835,7 +1835,7 @@ const Ctx = struct {
                         return receiver;
                     }
                 }
-                return c.callFn(f.id, .{ .node = receiver, .args = f.args }, args, want, name.span, span);
+                return c.callFn(id, receiver, args, want, name.span, span);
             },
         }
     }
@@ -1911,9 +1911,7 @@ const Ctx = struct {
         };
     }
 
-    const Receiver = struct { node: *const Node, args: []const Type };
-
-    fn callFn(c: *Ctx, id: u32, receiver: ?Receiver, args: []const ast.Arg, want: Type, name_span: Span, span: Span) *const Node {
+    fn callFn(c: *Ctx, id: u32, receiver: ?*const Node, args: []const ast.Arg, want: Type, name_span: Span, span: Span) *const Node {
         const s = c.s;
         const info = s.fns.items[id];
         const skip: usize = if (receiver != null) 1 else 0;
@@ -1926,19 +1924,21 @@ const Ctx = struct {
         }
         var slots: [8]Type = @splat(.hole);
         const n = info.type_params.len;
-        if (receiver) |r| {
-            @memcpy(slots[0..@min(n, r.args.len)], r.args[0..@min(n, r.args.len)]);
-            s.types.infer(info.params[0].ty, r.node.ty, slots[0..n]);
-        }
+        if (receiver) |r| s.types.infer(info.params[0].ty, r.ty, slots[0..n]);
         for (c.given.items) |*g| if (std.meta.eql(g.span, span)) {
-            // A method's own types come after those of its receiver.
-            const first = if (receiver) |r| @min(n, r.args.len) else 0;
+            // Only the types that the receiver does not tell.
+            var open: usize = 0;
+            for (slots[0..n]) |t| open += @intFromBool(t == .hole);
             g.used = true;
-            if (g.types.len != n - first) return c.fail("TYP_ARITY", span, "`{s}` takes {d} type{s} here, not {d}", .{ info.full_name, n - first, if (n - first == 1) "" else "s", g.types.len });
-            for (g.types, slots[first..n]) |t, *slot| slot.* = c.resolve(t);
+            if (g.types.len != open) return c.fail("TYP_ARITY", span, "`{s}` takes {d} type{s} here, not {d}", .{ info.full_name, open, if (open == 1) "" else "s", g.types.len });
+            var next: usize = 0;
+            for (slots[0..n]) |*slot| if (slot.* == .hole) {
+                slot.* = c.resolve(g.types[next]);
+                next += 1;
+            };
         };
         const out = c.list(tir.Arg, info.params.len);
-        if (receiver) |r| out[0] = .{ .node = r.node, .is_mut = info.params[0].is_mut };
+        if (receiver) |r| out[0] = .{ .node = r, .is_mut = info.params[0].is_mut };
         // First what has a type of its own, then the caller's wishes, then literals, then closures.
         for (0..3) |round| {
             if (round == 1 and want != .hole and want != .err) s.types.infer(info.ret, want, slots[0..n]);

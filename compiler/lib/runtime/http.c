@@ -159,6 +159,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     HTTP_SET(FOLLOWLOCATION, (long)follow);
     HTTP_SET(MAXREDIRS, 20L);
     HTTP_SET(ACCEPT_ENCODING, "gzip");
+    HTTP_SET(USERAGENT, "libcurl/" LIBCURL_VERSION); // Some servers refuse a request without one.
     HTTP_SET(HTTPHEADER, list);
     HTTP_SET(WRITEFUNCTION, http_body);
     HTTP_SET(WRITEDATA, &d);
