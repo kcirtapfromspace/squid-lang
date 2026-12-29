@@ -15,10 +15,10 @@ tests, and answer the same bytes on 231 pages and 4 replays of recorded traffic 
 | Building from nothing | 1.8 s | 9.6 s |
 | Binary | 0.4 MB | 7 MB |
 | Replaying recorded traffic | 0.03 s | 0.05 s |
-| Memory while serving | 15 MB | 17 MB |
-| Health page, requests a second, 16 connections | 148,000 | 205,000 |
-| List page, the same | 94,000 | 99,000 |
-| Page read from the database, the same | 37,800 | 54,400 |
+| Memory while serving | 17 MB | 17 MB |
+| Health page, requests a second, 16 connections | 156,000 | 200,000 |
+| List page, the same | 97,000 | 98,000 |
+| Page read from the database, the same | 38,700 | 53,800 |
 | Health page, one connection | 21,300 | 20,900 |
 
 Squid's binary uses the system's libcurl and SQLite; Blood's carries its own.

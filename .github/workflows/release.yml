@@ -1,0 +1,24 @@
+# A tag such as v1.0.0 makes a draft release with binaries. A person looks at it and publishes it.
+name: release
+on:
+  push:
+    tags: ["v[1-9]*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - run: tools/release.sh dist
+        env:
+          TAG: ${{ github.ref_name }}
+      - run: gh release create "$TAG" --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}

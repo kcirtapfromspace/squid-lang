@@ -38,6 +38,9 @@ with tempfile.TemporaryDirectory() as tmp:
     squidc("new", "app", cwd=tmp, want=2)
     squidc("build", "-o", "out", cwd=app)
     check("built", subprocess.run([app / "out"], capture_output=True, text=True).stdout == "hello, world\n")
+    for asked in ("version", "help"):
+        p = subprocess.run([SQUIDC, asked], capture_output=True, text=True)
+        check(f"{asked} goes to standard output", p.stdout.startswith("squidc ") and not p.stderr)
     squidc("nonsense", cwd=app, want=2)
     squidc("run", "missing.sq", cwd=app, want=2)
 

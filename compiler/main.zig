@@ -518,8 +518,8 @@ fn run(init: std.process.Init) !void {
     else if (is(cmd, "build")) try app.cmdBuild() //
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
-    else if (is(cmd, "version") or is(cmd, "--version")) std.debug.print("squidc {s}\n", .{version}) //
-    else if (is(cmd, "help") or is(cmd, "--help")) std.debug.print(usage, .{version}) //
+    else if (is(cmd, "version") or is(cmd, "--version")) return Io.File.stdout().writeStreamingAll(init.io, "squidc " ++ version ++ "\n") //
+    else if (is(cmd, "help") or is(cmd, "--help")) return Io.File.stdout().writeStreamingAll(init.io, app.diags.print(usage, .{version})) //
     else App.fatal("there is no command `{s}`; see `squidc help`", .{cmd});
 }
 

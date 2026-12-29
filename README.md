@@ -8,7 +8,7 @@ A small compiled language for services and tools. Two ideas carry it:
 2. **Everything is a value.** There are no references, no lifetimes, no garbage collector and no `free`.
    Use after free, double free and data races cannot be written.
 
-It was designed and built by Claude and Codex, each reviewing the other; `docs/duck-log.md` is the record.
+Claude and Codex designed and built it. `docs/duck-log.md` is the record, disagreements and mistakes included.
 
 ```squid
 import "std/env"
@@ -33,7 +33,13 @@ fn main() !io !net !proc !alloc -> Result(unit) {
 
 ## Install
 
-From source, on macOS or Linux. You need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
+On macOS or Linux, once there is a release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+```
+
+From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
 ```sh
 git clone https://github.com/kcirtapfromspace/squid-lang && cd squid-lang

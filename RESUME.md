@@ -36,7 +36,9 @@ python3 bench/run.py                                    # after any change meant
 
 ## Next
 
-- Before a release: choose a licence, push, tag, and publish binaries.
+- Before a release: choose a licence, push, set `version` in `compiler/main.zig`, push a tag of the same name
+  (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
+  `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
 - WebSockets and PostgreSQL are the library's largest gaps.
 - `Mutex` holds its lock too long for services with many connections; `bench` has no case for it yet.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.
