@@ -18778,3 +18778,88 @@ at once. One run of one model proves little, but it found what we had not:
 - `fs.write_atomic` made new files private. Now they get the usual permissions.
 
 While fixing this, one of us wrote `data[1..]` by habit. It did not exist. It does now, and so does `data[..n]`.
+
+## v1, Round 5: WebAssembly, a profiler, PostgreSQL, WebSockets, and the server under load
+
+The comparison with Blood had named what Squid lacked. This round adds five of those things. The work was split:
+Gemini 4 Neon wrote `std/postgres`, `std/ws` and the WebAssembly targets, each in its own clone, from a brief
+with the interface decided. Claude wrote the profiler, the lock and the server's scheduling, read every line that
+came back, and merged it.
+
+### Decisions
+
+- **WebAssembly goes through the same C.** `--target wasm` is WASI preview 1; `--target web` gives a module, a
+  JavaScript file that checks every argument, and types for TypeScript. A `std` module that needs threads,
+  sockets or a library of the system is an error at its `import`, not a surprise when the program runs. A trap ends
+  the instance: its memory may be half changed.
+- **The profiler is part of the program**, not a tool beside it. It takes samples by the time that each thread
+  works, follows frame pointers, and counts what a sampler cannot see: copies of shared buffers, by line, and
+  waiting for locks.
+- **PostgreSQL uses libpq**, and WebSockets no library. Handles can now be compared, so a set of sockets is possible.
+- **The lock.** Each holder used to wake the next one, which took longer than the lock was held. At most two threads
+  now spin for some microseconds and the others sleep.
+- **The server.** One thread accepts, and each worker waits for all of its own connections. How many workers take
+  part was first computed: one more as soon as one was busy. Measuring showed that on a Mac one worker did more small
+  requests than two, as those wake and wait for each other. So the server now tries it, and keeps what is better.
+
+### Reviews
+
+Codex was asked twice and declined both times, so this round has no review of its. Gemini audited what Claude had
+written and the merged whole; two Claude reviewers, who had not written it, took the server with WebSockets
+and the WebAssembly part. Nobody was told what the others had found.
+
+| Who | About | Found |
+| --- | --- | --- |
+| Gemini | `std/postgres` | 16 |
+| Claude | server and WebSockets | 12 |
+| Claude | WebAssembly and the profiler | 21 |
+| Claude, while measuring | slow clients | 2 |
+| Gemini, on the finished code | server and WebSockets | 15 |
+| Gemini, on the finished code | WebAssembly, profiler, PostgreSQL | 21 |
+
+Every one was reproduced or read in the code before it was changed, and the reporters' own programs were run
+again afterwards. What they had in common:
+
+- **Slow is not dead, again.** The system takes a megabyte at once and then nothing for a long time, so a client
+  that goes on receiving looked like one that had stopped, over HTTP, over WebSockets, and once more with TLS,
+  where curl holds back a part. Now the server asks how much the other side has not received yet.
+- **Endings.** A Close could be lost behind a full buffer, or have a Pong after it. Requests that had come before a
+  stop, but that nobody had read yet, got a reset; now they are answered, with `Connection: close`.
+- **Time limits that outlived their purpose.** The one for connecting still held for the first `send`; `DISCARD ALL`
+  took away the one for statements.
+- **Guesses about other people's data.** Every type that PostgreSQL does not come with was taken for an array. Now
+  the database is asked, once for each type.
+- **A profile that was nearly right.** Threads that ended early lost more than half of what they had asked for. Now
+  one random place in each stretch of 256 kB stands for all of it, which is right on average for any thread.
+- **Choosing the number of threads.** The first rule could stay on one thread for 15 seconds after the load had grown.
+  Now it tries all of them as soon as the load changes much.
+
+A mistake in measuring: the "old" build for Linux already had the new code in it, and so
+hid that pipelined requests had become 40% slower. Since then both sides are built from commits.
+
+### Left as they are, knowingly
+
+- On loopback, a Mac tells only every few hundred kilobytes what the other side has received. A time limit for sending
+  below a second can therefore cut off a slow reader.
+- A new time limit does not shorten or lengthen a wait that has begun; it counts from the next bytes on.
+- WebSockets have no compression, and the server speaks HTTP/1.1 only.
+- Code called with `fork` is not in the profile.
+- `Mutex`: more than two threads can spin for a moment. It costs little and changes nothing.
+
+### Numbers
+
+In thousands of requests a second, medians of five rounds on the Mac of docs/comparison.md; the service is the same one, written in
+Blood and in Squid. The last audit's fixes did not change them.
+
+| | connections | Blood | Squid before | Squid now |
+| --- | ---: | ---: | ---: | ---: |
+| `/healthz` | 16 | 209 | 134 | 240 |
+| `/healthz` | 64 | 221 | 147 | 219 |
+| `/flights/` | 16 | 100 | 102 | 117 |
+| `/flights/` | 64 | 111 | 111 | 129 |
+| `/flights/2010/` | 16 | 55 | 40 | 53 |
+| `/flights/2010/` | 64 | 59 | 41 | 55 |
+
+The last page spends most of its time in SQLite. With Homebrew's SQLite instead of Apple's, Squid does 61 and 62.
+
+All 13 suites pass on the Mac. On Linux, the same with clang, and with gcc those that build programs of their own.
