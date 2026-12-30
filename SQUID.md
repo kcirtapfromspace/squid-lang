@@ -72,8 +72,8 @@ channels). `proc` also covers arguments and environment variables.
   and are **not** effects. The spec says so plainly.
 - `f: fn(T) !any -> U`, only as a parameter: the callback may have any effects, and they count at the
   call site. Such a parameter can be called or passed on to another `!any` parameter, not stored.
-- `trusted fn` declares its effects without having them checked, to wrap C. Outside `std` a package
-  must ask for it in its manifest.
+- `trusted fn` declares its effects without having them checked, to wrap C. A dependency
+  that has one is refused until the program's manifest says `trusted = true` for it.
 - A manifest limits what a dependency may do: `csv = { path = "../csv", effects = ["alloc"] }`.
 
 ## Syntax

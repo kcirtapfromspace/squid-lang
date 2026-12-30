@@ -1,0 +1,4 @@
+3
+tests/run/trap_order3.sq:9:15: trap: index 3 is out of range; the length is 3
+  in main
+exit 134

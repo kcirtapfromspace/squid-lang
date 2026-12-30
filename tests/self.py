@@ -339,6 +339,7 @@ pool = cf.ThreadPoolExecutor
 limit = int(sys.argv.pop(1))
 cf.ThreadPoolExecutor = lambda max_workers=None, **kw: pool(min(limit, max_workers or limit), **kw)
 sys.argv.pop(0)
+sys.path.insert(0, "tests")
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     for name in options.suite or SUITES:

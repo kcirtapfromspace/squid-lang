@@ -190,7 +190,9 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 ```
 
 In `ensures`, `old(x)` is the value of parameter `x` before `requires` ran.
-Write `proved` on its own line after the contracts to mark a function for proof. It has no runtime effect.
+`squidc prove` shows which contracts and which other checks can never fail ([proofs](proofs.md)). `proved` on a
+line of its own after the contracts makes that a promise: `squidc prove` fails while anything in the function is open.
+It changes nothing while the program runs.
 
 Between a loop head and its body, write one or more lines like `invariant 0 <= i && i <= xs.len()`.
 Each is checked before every test, including the first and last and after `continue`, but not on `break`.
@@ -235,7 +237,7 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `import "./flights"` reads `flights.sq` next to this file; its public names are `flights.load`,
 `flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
-certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
+certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that calls C needs `trusted = true` there.
 
 ## The library
 
