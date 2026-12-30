@@ -19287,3 +19287,13 @@ found two faults, both ours, both of this round, neither published:
 
 The random programs did not write either form. They do now, and find the second in 13 of 150 programs with the compiler from before the repair.
 `tests/run/early_exit.sq` keeps the cases.
+
+The same reviewer went over the repairs and the fold: about 2,350 random functions with folds and early exits, 31 programs by hand, no fault.
+
+**Measured at the end** (ten rounds, a quiet machine): 0.83 times the time of safe Rust over the sixteen programs with one thread, 0.93 without the two
+that flatter us, where the morning had 1.09 and 1.25. The twelve others: 1.21 before, 1.19 blind, 0.93 after we had seen them, 1.05 without `matmul`.
+Blood is still faster in 9 of 14. Compression on Silesia: every file right, unpacking 2 to 2.7 times the reference's time.
+
+**What is left next to Rust, tested and not guessed.** We first blamed the call to the comparison for `dijkstra`. With the comparison compiled into the
+heap by hand it gained 9 % at best, and the plain way of doing that lost, because `||` then turns into jumps that nobody can predict. What remains
+is that Rust's heap and map are `unsafe` inside and ours are not, and that our map keeps an order.

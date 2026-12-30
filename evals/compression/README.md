@@ -1,8 +1,8 @@
 # Five formats on the Silesia corpus
 
-Twelve files, 212 MB: text, programs, databases, pictures, XML. Next to the reference program of each format, on one thread. Milliseconds are
-medians of four rounds in turns; the speeds are over all files together. That is fewer than
-the ten rounds of our rules, because XZ is slow; between the fastest and the slowest of the four lie 3 % in the median and 8 % in nine of ten rows. 30 December 2026, Apple M5 Max, macOS.
+Twelve files, 212 MB: text, programs, databases, pictures, XML. Next to the reference program of each format, on one thread. Times are
+medians of four rounds in turns, and the speeds are over all files together. Four is fewer than the ten rounds of our rules, because XZ is slow;
+between the fastest and the slowest of the four lie 3 % in the median and at most 8 % in nine of ten rows. 30 December 2026, Apple M5 Max, macOS.
 [All samples](../results/compression.json).
 
     python3 evals/run.py --quick --rounds 4 compression
