@@ -64,6 +64,8 @@ pub enum Op {
     filled
     joined
     text(str)
+    /// text, index: no character is cut in two there.
+    edge
 
     // Structs and enums
     make
@@ -269,13 +271,51 @@ pub fn Terms.equal(mut self, a: i64, b: i64) !alloc -> i64 {
     if let .app(f, xs, _) = self.list[a] && let .app(g, ys, _) = self.list[b] {
         match f {
             .text(_) => if let .text(_) = g { return self.no() }
-            .make => if g == .make { return self.all_equal(xs, ys) }
             .list => if g == .list { return if xs.len() == ys.len() { self.all_equal(xs, ys) } else { self.no() } }
             .variant(v) => if let .variant(w) = g { return if v == w { self.all_equal(xs, ys) } else { self.no() } }
             _ => {}
         }
     }
+    if let .some(f) = self.spelled(a, b) { return f }
+    if let .some(f) = self.spelled(b, a) { return f }
     self.app(.same, [min(a, b), max(a, b)], .truth)
+}
+
+/// `a == b` where `b` is spelled out: the parts of `a` are the parts of `b`.
+fn Terms.spelled(mut self, a: i64, b: i64) !alloc -> Option(i64) {
+    let .app(op, xs, _) = self.list[b] else { return .none }
+    let out = self.yes()
+    match op {
+        .make => for i, x in xs {
+            let part = self.field(a, i, self.sort(x))
+            let e = self.equal(part, x)
+            out = self.both(out, e)
+        }
+        .variant(v) => {
+            let tag = self.tag(a)
+            let n = self.number(v)
+            out = self.equal(tag, n)
+            for i, x in xs {
+                let part = self.payload(a, v, i, self.sort(x))
+                let e = self.equal(part, x)
+                out = self.both(out, e)
+            }
+        }
+        .list => {
+            if xs.len() > 8 { return .none }
+            let length = self.length(a)
+            let n = self.number(xs.len())
+            out = self.equal(length, n)
+            for i, x in xs {
+                let at = self.number(i)
+                let part = self.item(a, at, self.sort(x))
+                let e = self.equal(part, x)
+                out = self.both(out, e)
+            }
+        }
+        _ => return .none
+    }
+    .some(out)
 }
 
 fn Terms.all_equal(mut self, xs: Vec(i64), ys: Vec(i64)) !alloc -> i64 {
@@ -371,6 +411,7 @@ pub fn Terms.item(mut self, xs: i64, i: i64, sort: Sort) !alloc -> i64 {
     if let .app(op, args, _) = self.list[xs] {
         match op {
             .list => if let .number(n) = self.list[i] && n >= 0 && n < args.len() { return args[n] }
+            .text(s) => if let .number(n) = self.list[i] && n >= 0 && n < s.len() { return self.number(s.byte(n).to_i64()) }
             .pushed => if self.length(args[0]) == i { return args[1] }
             .put => if args[1] == i { return args[2] }
             _ => {}
@@ -517,9 +558,41 @@ pub fn Terms.about(mut self, t: i64) !alloc -> Vec(i64) {
             let there = self.natural(args[0])
             out.push(self.implies(there, self.both(self.natural(t), self.at_most(t, args[0]))))
         }
+        // Equal lists are equally long, also when one of them is made by an operation that says how long it is.
+        .same => if self.is_list(args[0]) || self.is_list(args[1]) {
+            let a = self.length(args[0])
+            let b = self.length(args[1])
+            let e = self.equal(a, b)
+            out.push(self.implies(t, e))
+        }
+        // Text is always valid UTF-8: a byte below 128 is a character, and bytes from 128 to 191 only go on with one.
+        .edge => {
+            let s = args[0]
+            let i = args[1]
+            let n = self.length(s)
+            out.push(self.implies(self.zero(i), t))
+            out.push(self.implies(self.equal(i, n), t))
+            let here = self.item(s, i, .number)
+            let ascii = self.below(here, self.number(128))
+            let starts = self.at_most(self.number(192), here)
+            let either = self.either(ascii, starts)
+            out.push(self.inside(s, i, self.implies(either, t)))
+            let last = self.sub(i, one)
+            let before = self.item(s, last, .number)
+            let ended = self.below(before, self.number(128))
+            out.push(self.inside(s, last, self.implies(ended, t)))
+        }
         _ => {}
     }
     out
+}
+
+fn Terms.is_list(self, t: i64) -> bool {
+    let .app(op, _, _) = self.list[t] else { return false }
+    match op {
+        .pushed | .put | .slice | .list | .filled | .joined | .text(_) => true
+        _ => false
+    }
 }
 
 /// If `i` is an index of the list, `f`.
