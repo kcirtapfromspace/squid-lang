@@ -2371,6 +2371,7 @@ const Fun = struct {
                     },
                     .option => unreachable,
                 }
+                if (g.boxed(f.ret, to)) code = g.fmt("to_B{d}({s})", .{ @intFromEnum(to), code });
                 f.ret_(g.fmt("({s}){{ .tag = 1, .u.v1.p0 = {s} }}", .{ ret, code }));
             },
         }
@@ -2378,6 +2379,8 @@ const Fun = struct {
         f.line("}}", .{});
         const inner = f.payloadAt(x.ty, 0, 0, v.code);
         if (n.ty == .unit) return .{ .code = "0", .ty = .unit, .cheap = true };
+        // Others may hold the block it lies in.
+        if (v.owned and g.boxed(x.ty, n.ty)) return f.keep(plain(n.ty, inner));
         if (v.owned) {
             // The value moves out of the result, which is then empty.
             f.disown(v.code);

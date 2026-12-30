@@ -3058,6 +3058,7 @@ fn Fun.try_(mut self, mut g: Gen, n: tir.Node, x: tir.Node, convert: tir.Convert
                 }
                 .option => panic("unreachable")
             }
+            if g.s.boxed(self.ret, to) { code = "to_B${to}(${code})" }
             self.ret_(mut g, .some("(${ret}){ .tag = 1, .u.v1.p0 = ${code} }"))
         }
     }
@@ -3065,6 +3066,8 @@ fn Fun.try_(mut self, mut g: Gen, n: tir.Node, x: tir.Node, convert: tir.Convert
     self.line(g, "}")
     let inner = self.payload_at(mut g, x.ty, 0, 0, v.code)
     if n.ty == types.UNIT { return Val { code: "0", ty: types.UNIT, cheap: true } }
+    // Others may hold the block it lies in.
+    if v.owned && g.s.boxed(x.ty, n.ty) { return self.keep(mut g, plain(n.ty, inner)) }
     if v.owned {
         // The value moves out of the result, which is then empty.
         self.disown(v.code)
