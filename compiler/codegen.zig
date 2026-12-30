@@ -1144,6 +1144,15 @@ fn samePath(a: *const Node, b: *const Node) bool {
     return b.kind == .field and a.kind.field.index == b.kind.field.index and samePath(a.kind.field.obj, b.kind.field.obj);
 }
 
+/// The elements of `[a, b, c]`.
+fn smallList(n: *const Node) ?[]const *const Node {
+    if (n.kind != .vec_new) return null;
+    const xs = n.kind.vec_new;
+    if (xs.len == 0 or xs.len > 16) return null;
+    for (xs) |x| if (x.ty == .never) return null;
+    return xs;
+}
+
 fn sameKey(a: *const Node, b: *const Node) bool {
     return switch (a.kind) {
         .int => |x| b.kind == .int and b.kind.int == x,
@@ -1156,6 +1165,8 @@ fn sameKey(a: *const Node, b: *const Node) bool {
 const Uses = struct {
     g: *Gen,
     list: std.ArrayList(Use) = .empty,
+    /// The same for lists that are elements: `rows[at][i]`.
+    rows: std.ArrayList(RowUse) = .empty,
     /// Variables that begin inside.
     inside: std.ArrayList(u32) = .empty,
 
@@ -1163,6 +1174,7 @@ const Uses = struct {
     const How = enum { read, write, len, value, change };
     /// Without a path it is the whole variable.
     const Use = struct { id: u32, path: ?*const Node, how: How };
+    const RowUse = struct { row: *const Node, how: How };
 
     fn add(u: *Uses, n: *const Node, how: How) void {
         u.list.append(u.g.a, .{ .id = root(n).?, .path = n, .how = how }) catch oom();
@@ -1172,14 +1184,49 @@ const Uses = struct {
         return n.kind == .index and isPath(n.kind.index.obj) and u.g.s.types.kind(n.kind.index.obj.ty) == .vec;
     }
 
+    /// Whether it is a list in a list that has a path.
+    fn isRow(u: *Uses, n: *const Node) bool {
+        return u.byIndex(n) and u.g.s.types.kind(n.ty) == .vec;
+    }
+
+    fn addRow(u: *Uses, n: *const Node, how: How) void {
+        if (u.isRow(n)) u.rows.append(u.g.a, .{ .row = n, .how = how }) catch oom();
+    }
+
+    /// `rows[at]` where only its length or an element of it is wanted.
+    fn throughRow(u: *Uses, n: *const Node) void {
+        const x = n.kind.index;
+        u.add(x.obj, .read);
+        u.addRow(n, .read);
+        walk(x.index, u);
+    }
+
+    /// Whether the loop leaves the variable alone that is the index of `row`.
+    fn still(u: *Uses, row: *const Node) bool {
+        const at = row.kind.index.index;
+        if (at.kind == .int) return true;
+        if (!isPath(at)) return false;
+        const id = root(at).?;
+        if (std.mem.indexOfScalar(u32, u.inside.items, id) != null) return false;
+        for (u.list.items) |y| if (y.how == .change and covers(y, id, at)) return false;
+        return true;
+    }
+
     pub fn visit(u: *Uses, n: *const Node) bool {
         switch (n.kind) {
             .local, .field => if (isPath(n)) {
                 u.add(n, .value);
                 return false;
             },
-            .index => |x| if (u.byIndex(n)) {
+            .index => |x| if (u.isRow(x.obj)) {
+                const r = root(x.obj).?;
+                if (Mutates.check_(x.index, r) or Mutates.check_(x.obj.kind.index.index, r)) return true;
+                u.throughRow(x.obj);
+                walk(x.index, u);
+                return false;
+            } else if (u.byIndex(n)) {
                 u.add(x.obj, .read);
+                u.addRow(n, .value);
                 // The list as it was before the index was worked out: that is a copy.
                 if (Mutates.check_(x.index, root(x.obj).?)) u.add(x.obj, .value);
                 walk(x.index, u);
@@ -1188,6 +1235,10 @@ const Uses = struct {
             .call => |c| {
                 if (u.g.isLen(c.inst) and isPath(c.args[0].node)) {
                     u.add(c.args[0].node, .len);
+                    return false;
+                }
+                if (u.g.isLen(c.inst) and u.isRow(c.args[0].node)) {
+                    u.throughRow(c.args[0].node);
                     return false;
                 }
                 u.places(c.args);
@@ -1210,7 +1261,14 @@ const Uses = struct {
         var n = target;
         while (true) {
             if (isPath(n)) return u.add(n, .change);
-            if (u.byIndex(n)) return u.add(n.kind.index.obj, .write);
+            if (u.byIndex(n)) {
+                u.addRow(n, .change);
+                return u.add(n.kind.index.obj, .write);
+            }
+            if (n.kind == .index and u.isRow(n.kind.index.obj)) {
+                u.addRow(n.kind.index.obj, .write);
+                return u.add(n.kind.index.obj.kind.index.obj, .write);
+            }
             n = switch (n.kind) {
                 .field => |x| x.obj,
                 .index => |x| x.obj,
@@ -1238,7 +1296,10 @@ const Uses = struct {
 
 /// A list whose length a loop does not change: C variables with its length, the address of its elements, and whether
 /// the loop has made them its own; empty if it only reads. `depth` is how many frames there were before the body.
-const Seen = struct { path: *const Node, len: []const u8, data: []const u8, mine: []const u8, depth: usize };
+const Seen = struct { path: *const Node, len: []const u8, data: []const u8, mine: []const u8, depth: usize, row: ?Row = null };
+
+/// For a list that is an element, `rows[at]`: C variables with `at` and with what is known about `rows`.
+const Row = struct { at: []const u8, len: []const u8, data: []const u8 };
 
 const Entry = struct { map: *const Node, key: *const Node, number: []const u8 };
 
@@ -1440,8 +1501,11 @@ const Fun = struct {
     // ---- lists in loops
 
     fn seenAs(f: *Fun, n: *const Node) ?Seen {
-        if (!isPath(n)) return null;
-        for (f.seen.items) |x| if (samePath(x.path, n)) return x;
+        if (isPath(n)) {
+            for (f.seen.items) |x| if (x.row == null and samePath(x.path, n)) return x;
+        } else if (n.kind == .index and isPath(n.kind.index.obj)) {
+            for (f.seen.items) |x| if (x.row != null and samePath(x.path.kind.index.obj, n.kind.index.obj) and sameKey(x.path.kind.index.index, n.kind.index.index)) return x;
+        }
         return null;
     }
 
@@ -1472,6 +1536,38 @@ const Fun = struct {
                 f.line("bool {s} = false;", .{mine});
             }
             f.seen.append(f.g.a, .{ .path = path, .len = len, .data = data, .mine = mine, .depth = f.frames.items.len }) catch oom();
+        }
+        for (u.rows.items) |x| {
+            if (x.how != .read and x.how != .write or f.seenAs(x.row) != null or !u.still(x.row)) continue;
+            const of = f.seenAs(x.row.kind.index.obj) orelse continue;
+            var written = false;
+            var shared = false;
+            var changed = false;
+            for (u.rows.items) |y| if (samePath(y.row.kind.index.obj, x.row.kind.index.obj)) switch (y.how) {
+                .write => {
+                    written = true;
+                    // It could be this row under another name.
+                    if (!u.still(y.row)) changed = true;
+                },
+                .value => shared = true,
+                .change => changed = true,
+                else => {},
+            };
+            if (changed or written and shared) continue;
+            const at = f.temp();
+            const row = f.temp();
+            const len = f.temp();
+            const data = f.temp();
+            f.line("int64_t {s} = {s};", .{ at, f.expr(x.row.kind.index.index).code });
+            f.line("SqVec *{s} = sq_row({s}, {s}, {s});", .{ row, of.data, of.len, at });
+            f.line("int64_t {s} = sq_vec_len({s});", .{ len, row });
+            f.line("void *{s} = sq_vec_data({s});", .{ data, row });
+            var mine: []const u8 = "";
+            if (written) {
+                mine = f.temp();
+                f.line("bool {s} = false;", .{mine});
+            }
+            f.seen.append(f.g.a, .{ .path = x.row, .len = len, .data = data, .mine = mine, .depth = f.frames.items.len, .row = .{ .at = at, .len = of.len, .data = of.data } }) catch oom();
         }
         return before;
     }
@@ -1553,6 +1649,19 @@ const Fun = struct {
             .cell => |h| return f.g.fmt("(({s} *)((SqMutex *){s}.f0)->value)", .{ f.g.cType(ty), h }),
             .field => |x| return f.g.fmt("(&{s}->f{d})", .{ f.address(x.obj, .unit), x.index }),
             .elem => |x| {
+                if (x.seen) |l| if (l.row) |r| {
+                    f.line("if (SQ_UNLIKELY(!{s})) {{", .{l.mine});
+                    const v = f.address(x.obj, .unit);
+                    f.line("    sq_vec_own({s}, 0, {s});", .{ v, f.g.desc(x.elem) });
+                    f.line("    {s} = sq_vec_data(*{s});", .{ l.data, v });
+                    f.line("    {s} = true;", .{l.mine});
+                    // Another row that is known may be this one.
+                    for (f.seen.items) |y| if (y.row) |o| if (!std.mem.eql(u8, y.data, l.data) and std.mem.eql(u8, o.data, r.data)) f.line("    {s} = sq_vec_data(sq_row({s}, {s}, {s}));", .{ y.data, o.data, o.len, o.at });
+                    f.line("}}", .{});
+                    const t = f.temp();
+                    f.line("{s} *{s} = sq_seen_at({s}, {s}, {s}, sizeof({s}), {s});", .{ f.g.cType(x.elem), t, l.data, l.len, x.index.code, f.g.cType(x.elem), f.site(x.span) });
+                    return t;
+                };
                 const v = f.address(x.obj, .unit);
                 const t = f.temp();
                 if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
@@ -1781,6 +1890,27 @@ const Fun = struct {
                     f.line("SqStr {s};", .{piece});
                     if (r.second) |x| f.text[x] = piece;
                     more = g.fmt("{s}&{s}, &{s})", .{ call_prefix, at, piece });
+                } else if (smallList(r.iter)) |xs| {
+                    // The list has no name, so nobody can keep or change it: its elements lie on the stack.
+                    const c = g.cType(g.s.types.kind(r.iter.ty).vec);
+                    var all: []const u8 = "";
+                    for (xs) |x| {
+                        const t = f.temp();
+                        f.line("{s} {s};", .{ c, t });
+                        f.line("{{", .{});
+                        f.pushFrame();
+                        f.line("{s} = {s};", .{ t, f.take(f.expr(x)) });
+                        f.popFrame(true);
+                        f.line("}}", .{});
+                        f.own(t, x.ty);
+                        all = g.fmt("{s}{s}, ", .{ all, t });
+                    }
+                    if (r.second) |x| {
+                        const data = f.temp();
+                        f.line("{s} {s}[] = {{{s}}};", .{ c, data, all });
+                        f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
+                    }
+                    more = g.fmt("{s} < {d}", .{ i, xs.len });
                 } else {
                     var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
                     if (!it.cheap) it = f.alias(it);
@@ -1984,6 +2114,13 @@ const Fun = struct {
             },
             .cell => |x| return plain(n.ty, g.fmt("(*({s} *)((SqMutex *){s}.f0)->value)", .{ g.cType(n.ty), f.expr(x).code })),
             .index => |x| {
+                if (f.seenAs(x.obj)) |l| if (l.row) |r| {
+                    const outer = f.site(x.obj.span);
+                    if (!Quiet.check_(x.index) or Stops.check_(x.index)) f.line("(void)sq_row_len({s}, {s}, {s}, {s});", .{ l.len, r.at, r.len, outer });
+                    const i = f.expr(x.index);
+                    const c = g.cType(n.ty);
+                    return plain(n.ty, g.fmt("(*({s} *)sq_row_at({s}, {s}, {s}, sizeof({s}), {s}, {s}, {s}, {s}))", .{ c, l.data, l.len, i.code, c, f.site(n.span), r.at, r.len, outer }));
+                };
                 const o = f.steady(x.obj, f.expr(x.obj), &.{x.index});
                 const i = f.expr(x.index);
                 switch (s.types.kind(x.obj.ty)) {
@@ -2474,7 +2611,10 @@ const Fun = struct {
         const g = f.g;
         const in = g.s.insts.items[id];
         const info = g.s.fns.items[in.fn_];
-        if (g.isLen(id)) if (f.seenAs(args[0].node)) |l| return .{ .code = l.len, .ty = n.ty, .cheap = true };
+        if (g.isLen(id)) if (f.seenAs(args[0].node)) |l| {
+            if (l.row) |r| return f.owned(n.ty, g.fmt("sq_row_len({s}, {s}, {s}, {s})", .{ l.len, r.at, r.len, f.site(args[0].node.span) }));
+            return .{ .code = l.len, .ty = n.ty, .cheap = true };
+        };
         if (f.entry) |e| if (g.isGet(id) and samePath(e.map, args[0].node) and sameKey(e.key, args[1].node)) {
             const t = f.temp();
             const map = f.expr(args[0].node);

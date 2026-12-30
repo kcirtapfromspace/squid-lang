@@ -508,6 +508,21 @@ static inline void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len,
     return (char *)*data + i * t->size;
 }
 
+// `rows[at][i]` in a loop that changes neither `rows` nor `at`: `data` and `len` are those of `rows[at]`, or null and 0
+// if there is none. The loop may not get to it, so that is no mistake before it does.
+static inline SqVec *sq_row(void *rows, int64_t n, int64_t at) { return (uint64_t)at < (uint64_t)n ? ((SqVec **)rows)[at] : 0; }
+static inline void *sq_row_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site, int64_t at, int64_t n, const SqSite *outer) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)len)) {
+        if ((uint64_t)at >= (uint64_t)n) sq_trap_index(outer, at, n);
+        sq_trap_index(site, i, len);
+    }
+    return (char *)data + i * size;
+}
+static inline int64_t sq_row_len(int64_t len, int64_t at, int64_t n, const SqSite *outer) {
+    if (SQ_UNLIKELY((uint64_t)at >= (uint64_t)n)) sq_trap_index(outer, at, n);
+    return len;
+}
+
 // ---- HashMap: entries in the order they were added, and an index into them
 
 typedef struct {
