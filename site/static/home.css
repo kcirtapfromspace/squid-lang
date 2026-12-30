@@ -117,7 +117,7 @@ footer p{margin:0;color:var(--quiet)}
 /* recorded runs */
 .fx>input:nth-of-type(1):checked~.logs .p1,.fx>input:nth-of-type(2):checked~.logs .p2,.fx>input:nth-of-type(3):checked~.logs .p3{display:block}
 .fx>label{margin-bottom:22px}
-.signatures .cell.on:before{--rest:color-mix(in srgb,var(--fx) 62%,var(--pearl));--on:var(--fx);animation:var(--run,none) var(--long,9s) infinite}
+.signatures .cell.on:before{--rest:color-mix(in srgb,var(--fx) 62%,var(--pearl));--on:var(--fx);transform:scale(.3);background:var(--rest);animation:var(--run,none) var(--long,9s) infinite}
 .logs{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:20px clamp(30px,6vw,100px);align-items:start;margin-top:30px}
 .log{min-height:11.6em;font-size:clamp(13px,1.1vw,16px)}
 .log i{font-style:normal;font-weight:700;margin-left:1.2em;color:#0c756c}
@@ -131,7 +131,6 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
 .pair pre{font-size:clamp(11.5px,.9vw,14px)}
 .pair .e{color:var(--ink)}
 .bar.other{stroke:var(--ink)}
-.bar.grows{max-width:calc(100% - 120px)}
 .bar.grows path{animation:open .12s both;animation-timeline:auto;animation-range:normal}
 .p3 em{animation:shown .2s var(--at) both}
 @keyframes shown{from{opacity:0}}
@@ -140,6 +139,15 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
 .flame span{position:absolute;height:29px;border-radius:15px;text-indent:12px;overflow:hidden;white-space:nowrap;font:15px/28px var(--mono);border:1.5px solid var(--ink);background:var(--hue);color:var(--ink);transition:filter .2s}
 .flame span:hover{filter:brightness(1.18)}
 .flame .h0{--hue:#eaa31c}.flame .h1{--hue:#f2c364}.flame .h2{--hue:#f0885a}.flame .low{--hue:#74c9c0}
+
+.generations{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(20px,4vw,64px)}
+.print{display:block;width:100%;max-width:400px;height:auto;fill:none;stroke-linecap:round}
+.print .h0{stroke:var(--red)}.print .h1{stroke:var(--ink)}.print .h2{stroke:var(--pearl)}
+.print .off{stroke-width:3.5}
+.print .on{stroke-width:14.6;animation:bit 7s calc(var(--r)*90ms) infinite both}
+@keyframes bit{0%{stroke-width:3.5}5%,88%{stroke-width:14.6}93%,to{stroke-width:3.5}}
+.generations figcaption{max-width:19em;line-height:1.35;font-weight:640}
+.generations figcaption span{display:block;margin-top:5px;font-weight:430;font-size:15px}
 
 /* what comes into view opens, like the cells of a skin */
 @supports (animation-timeline:view()){
@@ -164,8 +172,9 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .deep pre{white-space:pre-wrap;overflow-wrap:anywhere}
   .try{height:960px}.live{height:calc((100vw - 2*var(--pad))*.452 + 130px)}
   .plans .plan:nth-child(3){display:none}
-  .logs,.paintings,.pair{grid-template-columns:minmax(0,1fr)}
-  .paintings img{max-width:480px}
+  .legend{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px}.legend li{flex-wrap:wrap;gap:0 10px;align-content:start}.legend b{min-width:0}.legend span{flex:1 0 100%;padding-left:44px}
+  .logs,.paintings,.pair,.generations{grid-template-columns:minmax(0,1fr)}
+  .paintings img{max-width:480px}.print{max-width:280px}
   .log{white-space:pre-wrap;overflow-wrap:anywhere}
 }
 @media (prefers-reduced-motion:reduce){.sea{visibility:hidden}.hero{background:url(/still.svg) 100% 50%/cover no-repeat}}
@@ -175,3 +184,4 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
 @keyframes l2{0%,12.9%{background:none}13%,35%{background:var(--pearl)}36%,to{background:none}}
 @keyframes l3{0%,35.9%{background:none}36%,56%{background:var(--pearl)}57%,to{background:none}}
 @keyframes l4{0%,56.9%{background:none}57%,86%{background:var(--pearl)}87%,to{background:none}}
+@media (prefers-reduced-motion:reduce){.signatures .cell.on:before{transform:none;background:var(--fx)}}

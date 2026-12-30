@@ -182,6 +182,19 @@
 <div class="wide scroll"><div class="flame">{{part:flame}}</div></div>
 </section>
 
+<section class="band yellow" id="self">
+<div class="wide two">
+<div>
+<h2><span>Squid</span> <span>compiles</span> <span>itself</span></h2>
+</div>
+<div>
+<p>The first Squid compiler is written in Zig. The second is {{part:compiler_lines}} lines of Squid, and its own <code>main</code> says all it can do: <code>!alloc !fs !io !panic !proc</code>.</p>
+<p>We let both compile the second one, and then let what came out do it again. A cell is one bit of the fingerprint of what each has written. They have to be the same, and they are.</p>
+</div>
+</div>
+<div class="wide generations">{{part:generations}}</div>
+</section>
+
 <section class="band pearl" id="who">
 <div class="wide two">
 <div>

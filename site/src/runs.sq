@@ -52,7 +52,7 @@ pub fn paintings(recorded: str) !alloc -> Vec(Painting) {
 // ---- a pattern that hangs others
 
 /// A bar that grows for as long as the program took: one cell for a fiftieth of a second.
-fn growing(seconds: f64, class: str) !alloc -> str {
+fn growing(seconds: f64, most: f64, class: str) !alloc -> str {
     let each = 0.02
     let count = (seconds / each).round().to_i64()
     let columns = ""
@@ -62,7 +62,7 @@ fn growing(seconds: f64, class: str) !alloc -> str {
         columns += "<path style=\"animation-delay:${((x * 3).to_f64() * each).to_fixed(2)}s\" d=\"${shape}\"/>"
     }
     let long = (count + 2) / 3 * 12 + 8
-    "<svg class=\"bar grows ${class}\" style=\"--share:1\" viewBox=\"0 0 ${long} 36\" width=\"${long}\" height=\"36\" aria-hidden=\"true\">${columns}</svg>"
+    "<svg class=\"bar grows ${class}\" style=\"--share:${(seconds / most).to_fixed(3)}\" viewBox=\"0 0 ${long} 36\" width=\"${long}\" height=\"36\" aria-hidden=\"true\">${columns}</svg>"
 }
 
 /// How long the text of `letters` letters took, in seconds.
@@ -73,11 +73,12 @@ fn took(recorded: str, letters: str) !alloc -> f64 {
 
 pub fn race(root: str) !alloc !fs -> Result(str) {
     let out = ""
+    let most = took(fs.read_text(root + "/record/hang.py.txt")?, "28")
     for who in ["Squid,hang,squid", "Node,hang.mjs,other", "Python,hang.py,other"] {
         let [name, file, class] = who.split(",") else { continue }
         let seconds = took(fs.read_text("${root}/record/${file}.txt")?, "28")
         let shown = if seconds < 0.001 { "${(seconds * 1e6).to_fixed(1)} µs" } else { "${seconds.to_fixed(1)} s" }
-        out += "<p class=\"row\"><b>${name}</b><span class=\"track\">${if seconds < 0.001 { "" } else { growing(seconds, class) }}<em style=\"--at:${seconds.to_fixed(2)}s\">${shown}</em></span></p>\n"
+        out += "<p class=\"row\"><b>${name}</b><span class=\"track\">${if seconds < 0.001 { "" } else { growing(seconds, most, class) }}<em style=\"--at:${seconds.to_fixed(2)}s\">${shown}</em></span></p>\n"
     }
     .ok(out)
 }
@@ -149,6 +150,46 @@ pub fn watcher(recorded: str) !alloc -> Watcher {
     Watcher { logs, motion }
 }
 
+// ---- the compiler compiles itself
+
+/// A hash as a patch of skin: a cell for each of its 256 bits, open for a one, from the middle outwards.
+fn fingerprint(hash: str) !alloc -> str {
+    let shapes: HashMap(str, str) = HashMap.new()
+    for i in 0..256 {
+        let digit = hash[i / 4..i / 4 + 1].hex_to_u64() ?? 0
+        let one = digit >> (3 - i % 4).to_u32() & 1 == 1
+        let a = i.to_f64() * 2.399963229728653
+        let far = 9.4 * (i.to_f64() + 0.6).sqrt()
+        let key = "${i / 16} ${if one { "on" } else { "off" }} h${i / 8 % 3}"
+        shapes[key] = (shapes.get(key) ?? "") + "M${(160.0 + far * a.cos()).to_fixed(1)} ${(160.0 + far * a.sin()).to_fixed(1)}h0"
+    }
+    let cells = ""
+    for key, shape in shapes {
+        let [ring, open, hue] = key.words() else { continue }
+        cells += "<path class=\"${open} ${hue}\" style=\"--r:${ring}\" d=\"${shape}\"/>"
+    }
+    "<svg class=\"print\" viewBox=\"0 0 320 320\" aria-hidden=\"true\">${cells}</svg>"
+}
+
+const BUILT: Vec(str) = ["The compiler in Zig", "The compiler in Squid, built by the one in Zig", "The compiler in Squid, built by itself"]
+
+fn generations(recorded: str) !alloc -> str {
+    let out = ""
+    for i, line in recorded.lines() {
+        let [hash, size, _] = line.words() else { continue }
+        out += "<figure>${fingerprint(hash)}<figcaption>${BUILT[i]} <span>wrote ${size[..1]},${size[1..4]},${size[4..]} bytes of C, SHA-256 ${hash[..8]}…</span></figcaption></figure>\n"
+    }
+    out
+}
+
+/// Lines of the compiler in Squid. The library inside it is generated.
+fn compiler_lines(root: str) !alloc !fs -> Result(str) {
+    let n = 0
+    let dir = root + "/../self/src/"
+    for name in fs.list(dir)? { if name.ends_with(".sq") && name != "library.sq" { n += fs.read_text(dir + name)?.lines().len() } }
+    .ok("${n / 1000},${"${n % 1000}".pad_start(3, "0")}")
+}
+
 // ---- where the time goes
 
 /// Names of the runtime and the system.
@@ -214,6 +255,8 @@ pub fn parts(root: str) !alloc !fs -> Result(HashMap(str, str)) {
     out["logs"] = w.logs
     out["motion"] = w.motion
     out["race"] = race(root)?
+    out["generations"] = generations(fs.read_text(root + "/record/self.txt")?)
+    out["compiler_lines"] = compiler_lines(root)?
     let folded = fs.read_text(root + "/record/profile.txt")?
     out["flame"] = flame(folded)
     out["flame_seconds"] = (seconds(folded) / BUILDS.to_f64()).to_fixed(2)

@@ -2,8 +2,10 @@
 //! build of the site shows the same runs. For a quiet computer.
 import "std/env"
 import "std/fs"
+import "std/hash"
 import "std/path"
 import "std/proc"
+import "std/time"
 import "./runs"
 
 /// The functions whose calls are written down, with what is worth showing of their arguments.
@@ -67,17 +69,37 @@ fn watcher(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
     .ok(out)
 }
 
+/// The compiler in Squid, written out in C by the Zig compiler, by itself, and by the one that it built then.
+fn itself(root: str, exe: str, work: str) !alloc !fs !proc !time -> Result(str) {
+    let source = root + "/../self"
+    let _ = output(proc.Command { program: exe, args: ["run", source + "/pack.sq"], cwd: .some(root + "/..") })?
+    let out = ""
+    let compiler = exe
+    for i in 0..3 {
+        let file = "${work}/self${i}"
+        let start = time.monotonic()
+        let _ = output(proc.Command { program: compiler, args: ["build", source, "--emit-c", "-o", file + ".c"] })?
+        let took = time.monotonic() - start
+        let code = fs.read(file + ".c")?
+        out += "${hash.sha256_hex(code)} ${code.len()} ${(took * 1000.0).to_fixed(0)}\n"
+        let _ = output(proc.Command { program: compiler, args: ["build", source, "-o", file] })?
+        compiler = file
+    }
+    .ok(out)
+}
+
 /// All runs, or the one that is named. One after the other, as most of them measure time.
-pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io -> Result(unit) {
+pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io !time -> Result(unit) {
     let here = env.cwd() ?? "."
     let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
     let work = path.join(here, root + "/build/record")
     fs.make_dir(work)?
-    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile"] {
+    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile", "self"] {
         if (only ?? name) != name { continue }
         let file = "${root}/record/${name}"
         let text = match name {
             "watcher" => watcher(root, exe, work)?
+            "self" => itself(path.join(here, root), exe, work)?
             "profile" => {
                 let all = ""
                 for _ in 0..runs.BUILDS {
