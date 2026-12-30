@@ -1266,6 +1266,11 @@ class PgServer:
         if not wait_port(self.port):
             self.stop()
             raise RuntimeError(f"postgres failed to start on {self.port}:\n{self.log.read_text(errors='replace')}")
+        # It takes connections before it is ready for them.
+        for _ in range(400):
+            if subprocess.run(["pg_isready", "-q", "-h", "127.0.0.1", "-p", str(self.port)]).returncode == 0: break
+            time.sleep(0.05)
+        else: raise RuntimeError(f"postgres on {self.port} does not get ready:\n{self.log.read_text(errors='replace')}")
 
     def stop(self):
         if self.proc is not None:

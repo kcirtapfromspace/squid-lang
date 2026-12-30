@@ -139,7 +139,7 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
         ["closing"] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
             socket.set_timeout(4.0)?
             let sender = task.spawn(|| socket.send("x".repeat(32000000)))
-            time.sleep(0.2)
+            let _ = socket.receive()? // The message has begun.
             let closer = task.spawn(|| socket.close(1000, "done"))
             time.sleep(0.1)
             let end = socket.receive()
@@ -1035,13 +1035,23 @@ def test_long_handler_at_the_stop(server_bin: str):
                     assert not waits.recv(100)
 
 
+def closing(port):
+    """The server sends 32,000,000 bytes and closes when the first ones have come."""
+    s = ws_handshake(port, "/closing")[0]
+    s.settimeout(10)
+    first = s.recv(1000)
+    s.sendall(build_frame(1, b"go", mask_key=b"abcd"))
+    return s, first
+
+
 def test_close_behind_a_long_message(server_bin: str):
     """The time for the answer to a Close begins when it has gone out, not while a message is still on its way."""
     with run_server(server_bin) as (p, port):
         for pause in 0, 1.2:
-            with ws_handshake(port, "/closing")[0] as s:
-                time.sleep(pause) # Longer than an answer may take, but not than the message may.
-                got = bytearray()
+            s, got = closing(port)
+            with s:
+                time.sleep(pause)  # Longer than an answer may take, but not than the message may.
+                got = bytearray(got)
                 while len(got) < 32000014:
                     more = s.recv(65536)
                     assert more, len(got)
@@ -1054,11 +1064,31 @@ def test_close_behind_a_long_message(server_bin: str):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/ended", timeout=5) as r:
                 assert r.read() == b".ok(.none) .ok .ok"
         # Somebody who does not answer it is not waited for.
-        with ws_handshake(port, "/closing")[0] as s:
-            n = 0
-            while n < 32000014: n += len(s.recv(65536))
+        s, got = closing(port)
+        with s:
+            n = len(got)
+            while n < 32000014:
+                more = s.recv(65536)
+                assert more, n
+                n += len(more)
             start = time.monotonic()
             assert not s.recv(1) and 0.2 < time.monotonic() - start < 1.5, time.monotonic() - start
+        # Nor is somebody who only sends Pings and takes his time for the answers.
+        s, got = closing(port)
+        with s, contextlib.suppress(ConnectionError):
+            got, seen, tail = len(got), None, b""
+            pings = build_frame(9, b"y" * 125, mask_key=b"abcd") * 100
+            while True:
+                if seen:
+                    assert time.monotonic() - seen < 2.5
+                    time.sleep(0.003)
+                    s.sendall(pings)
+                more = s.recv(8192 if seen else 65536)
+                if not more: break
+                got += len(more)
+                if not seen and b"\x88\x06\x03\xe8done" in tail + more: seen = time.monotonic()
+                elif not seen and got > 30000000: s.sendall(pings)
+                tail = more[-8:]
 
 
 def test_one_reply_for_two(server_bin: str):

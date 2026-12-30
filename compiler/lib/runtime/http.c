@@ -334,6 +334,8 @@ static void http_interrupt(int signo) {
 }
 static bool http_stopping(HttpServer *s) { return s->stop || s->epoch != http_epoch || sq_stop_flag; }
 static int64_t http_now(void) { return (int64_t)(sq_seconds() * 1000); }
+/// The time for that is over. Nothing begins any more.
+static bool http_too_late(HttpServer *s) { return http_stopping(s) && http_now() >= s->drain_until; }
 
 typedef struct {
     enum { HTTP_START, HTTP_FIELDS, HTTP_FIXED, HTTP_SIZE, HTTP_CHUNK, HTTP_CRLF, HTTP_TRAILERS } state;
@@ -712,7 +714,7 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
     if (c->in.len && p != base) memmove(base, p, c->in.len);
     if (done) {
         // The answer would not go out any more, and the client may ask somebody else. So nothing must happen here.
-        if (http_stopping(s) && http_now() >= s->drain_until) {
+        if (http_too_late(s)) {
             c->closing = true;
             return 0;
         }
@@ -726,7 +728,7 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
         double took = sq_seconds() - sq_waited - start;
         if (took > 2e-3) w->slow = w->slow + took;
         w->requests++;
-        if (http_stopping(s) && http_now() >= s->drain_until) {
+        if (http_too_late(s)) {
             sq_handle_drop(h);
             c->closing = true;
             return 0;
@@ -855,6 +857,8 @@ static void *http_takeover_thread(void *arg) {
     HttpTakeover *t = arg;
     HttpTakeovers *ts = t->server->takeovers;
     void *stack = sq_guard_stack();
+    // It may have got its turn only now.
+    if (t->cut && http_too_late(t->server)) t->cut(t->ctx);
     t->run(t->ctx, t->fd, t->extra.ptr, t->extra.len, ts->stop_pipe[0]);
     sq_str_drop(t->extra);
     t->extra = SQ_LIT("");
@@ -876,8 +880,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     HttpTakeovers *ts = s->takeovers;
     HttpTakeover *t = (HttpTakeover *)c->takeover;
     if (!ts || !t) return;
-    // As with requests: when the time is over, nothing begins any more.
-    if (http_stopping(s) && http_now() >= s->drain_until) return;
+    if (http_too_late(s)) return;
     pthread_mutex_lock(&ts->lock);
     t->server = s;
     http_unwatch(w->queue, c);

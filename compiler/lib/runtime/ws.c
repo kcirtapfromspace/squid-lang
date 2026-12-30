@@ -52,8 +52,9 @@ typedef struct {
     int64_t write_until;
     /// When it was decided to close, and when the Close had gone out. A message can be on its way in between.
     _Atomic int64_t close_at, close_out;
-    /// As `taken` and `behind`, from the moment when it went out. Valid once `close_out` is set.
-    int64_t close_taken;
+    /// As `taken` and `behind`, from the moment when it went out, and where it ends in all that was sent. Valid
+    /// once `close_out` is set.
+    int64_t close_taken, close_end;
     bool close_behind;
     /// Nothing more can be written. What has come can still be read.
     atomic_bool broken;
@@ -364,7 +365,8 @@ static int ws_pay(WsConn *c, bool wait, SqStr *err) {
             // Pings of the other side are answered until its Close has come, even after ours.
             if (c->close_sent) c->owed_len[WS_PING] = 0;
             if (c->close_received) c->owed_len[WS_PONG] = 0;
-            int k = 0;
+            // The Close goes first, or somebody who sends Pings without a pause could put it off for ever.
+            int k = c->owed_len[WS_CLOSE] ? WS_CLOSE : 0;
             while (k < 3 && !c->owed_len[k]) k++;
             if (k == 3) c->owes = false;
             else {
@@ -385,6 +387,7 @@ static int ws_pay(WsConn *c, bool wait, SqStr *err) {
         c->tail_at += (int)n;
         if (c->tail_kind == WS_CLOSE && c->tail_at == c->tail_end) {
             c->close_taken = ws_taken(c);
+            c->close_end = c->sent; // Only whoever has write_lock changes it.
             c->close_out = ws_now();
         }
     }
@@ -546,11 +549,12 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             }
             next = c->look + (c->ping_timeout_ms ? c->ping_timeout_ms : 30000);
             if (now >= next) {
+                // Pongs that went out after the Close do not count.
                 int64_t taken = ws_taken(c);
                 if (c->behind && taken > c->taken) {
                     c->look = now;
                     c->taken = taken;
-                    c->behind = !out || net_unsent(c->fd);
+                    c->behind = !out || taken < c->close_end;
                     continue;
                 }
                 ws_conn_shutdown(c);
