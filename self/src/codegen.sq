@@ -1594,7 +1594,7 @@ fn Uses.look(mut self, g: Gen, n: tir.Node) !alloc !panic {
                 self.add(args[0].node, .len)
                 return
             }
-            if g.is_len(inst) && let .some(r) = row_of(g, args[0].node) {
+            if g.is_len(inst) && let .some(r) = row_of(g, args[0].node) && !mutates(r.index, root(args[0].node).unwrap()) {
                 self.through_row(g, args[0].node, r)
                 return
             }
@@ -1820,6 +1820,10 @@ fn Fun.pop_frame(mut self, mut g: Gen, reached: bool) !alloc !panic {
 
 /// Code that leaves every frame from the innermost down to `depth`.
 fn Fun.unwind(mut self, mut g: Gen, depth: i64) !alloc !panic {
+    // On the way out in the middle of `m[k] = …`: what is left to do may change `m`.
+    let entry = self.entry
+    self.entry = .none
+    defer { self.entry = entry }
     let i = self.frames.len()
     while i > depth {
         i -= 1
@@ -1990,8 +1994,10 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
         if let .some(r) = self.body.result_local { self.text[r] = name }
         let saved = self.frames
         let seen = self.seen
+        let entry = self.entry
         self.frames = []
         self.seen = []
+        self.entry = .none
         self.push_frame()
         for e in self.body.post { self.contract(mut g, e, "an `ensures` contract is broken") }
         for k in self.body.snapshots {
@@ -2003,6 +2009,7 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
         }
         self.frames = saved
         self.seen = seen
+        self.entry = entry
     }
     if code.is_some() { self.line(g, "return ${name};") } else { self.line(g, "return;") }
 }

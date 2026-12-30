@@ -1250,7 +1250,7 @@ const Uses = struct {
                     u.add(c.args[0].node, .len);
                     return false;
                 }
-                if (u.g.isLen(c.inst) and u.isRow(c.args[0].node)) {
+                if (u.g.isLen(c.inst) and u.isRow(c.args[0].node) and !Mutates.check_(c.args[0].node.kind.index.index, root(c.args[0].node).?)) {
                     u.throughRow(c.args[0].node);
                     return false;
                 }
@@ -1387,6 +1387,10 @@ const Fun = struct {
 
     /// Code that leaves every frame from the innermost down to `depth`.
     fn unwind(f: *Fun, depth: usize) void {
+        // On the way out in the middle of `m[k] = …`: what is left to do may change `m`.
+        const entry = f.entry;
+        f.entry = null;
+        defer f.entry = entry;
         var i = f.frames.items.len;
         while (i > depth) {
             i -= 1;
@@ -1606,8 +1610,10 @@ const Fun = struct {
             if (f.body.result_local) |r| f.text[r] = name;
             const saved = f.frames;
             const seen = f.seen;
+            const entry = f.entry;
             f.frames = .empty;
             f.seen = .empty;
+            f.entry = null;
             f.pushFrame();
             for (f.body.ensures) |e| f.contract(e, "an `ensures` contract is broken");
             for (f.body.snapshots) |k| {
@@ -1616,6 +1622,7 @@ const Fun = struct {
             }
             f.frames = saved;
             f.seen = seen;
+            f.entry = entry;
         }
         if (code != null) f.line("return {s};", .{name}) else f.line("return;", .{});
     }

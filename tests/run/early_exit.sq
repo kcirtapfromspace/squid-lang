@@ -1,0 +1,61 @@
+// What a loop or an assignment keeps at hand must not outlive a change to it: out of the middle of `m[k] = …`, past a
+// `defer` or an `ensures`, and in an index that changes the list that it is for.
+struct Grid { rows: Vec(Vec(i64)) }
+
+fn left(mut m: HashMap(i64, i64), stop: bool) !alloc !io -> i64 {
+    defer { print(m.get(1)) }
+    defer { m[1] = 5 }
+    m[1] = (m.get(1) ?? 0) + { if stop { return 0 }
+        1 }
+    1
+}
+
+fn asked(mut m: HashMap(str, i64), text: str) !alloc !io -> Option(i64) {
+    defer { print(m.get("a")) }
+    defer { let _ = m.remove("a") }
+    m["a"] = (m.get("a") ?? 0) + text.to_i64()?
+    m.get("a")
+}
+
+fn promised(mut m: HashMap(i64, i64), k: i64, stop: bool) !alloc
+    ensures (m.get(k) ?? 0) == 5
+{
+    defer { m[k] = 5 }
+    m[k] = (m.get(k) ?? 0) + { if stop { return }
+        1 }
+}
+
+fn Grid.look(mut self) !io !alloc {
+    for _ in 0..2 {
+        print(self.rows[{ self.rows[0].push(9)
+            0 }].len())
+    }
+}
+
+fn main() !alloc !io {
+    let m: HashMap(str, str) = HashMap.new()
+    m["a"] = "x" + "y"
+    for i in 0..1 {
+        defer { print(m.get("a")) }
+        defer { m = HashMap.new() }
+        m["a"] = (m.get("a") ?? "") + { if i == 0 { break }
+            "z" }
+    }
+    let n: HashMap(i64, i64) = HashMap.new()
+    print("${left(mut n, true)} ${left(mut n, false)} ${n}")
+    let t: HashMap(str, i64) = HashMap.new()
+    t["a"] = 1
+    t["b"] = 2
+    print("${asked(mut t, "x")} ${asked(mut t, "4")} ${t}")
+    let p: HashMap(i64, i64) = HashMap.new()
+    promised(mut p, 3, true)
+    promised(mut p, 3, false)
+    print(p)
+    let g = [[1, 2, 3]]
+    for _ in 0..2 {
+        print(g[{ g[0] = []
+            0 }].len())
+    }
+    let grid = Grid { rows: [[1]] }
+    grid.look()
+}

@@ -19276,4 +19276,14 @@ total that is used again). At first two of them were not. Rows are now kept and 
 one printed; then all four show up within 150 programs.
 
 Codex's service refused to review these changes to the compiler: its filter took the words about memory for a matter of security. A second Claude
-without this conversation reviews them instead.
+without this conversation reviewed them instead: 57 programs by hand and about 17,000 random functions, next to the published compiler. It
+found two faults, both ours, both of this round, neither published:
+
+- `rows[{ … }].len()` in a loop gave the length of the new row if the block changes `rows`. The two branches for an index asked for that; the
+  one for `len` did not.
+- `m[k] = … m.get(k) …` keeps the entry's number at hand, and it was still in force on the way out through `break`, `return` or `?`. A `defer` or an
+  `ensures` that changes `m` first and then asks for `k` got the old entry: a wrong value, or a crash if the map was gone. The lists that a loop
+  knows were already put away there; the entry was not.
+
+The random programs did not write either form. They do now, and find the second in 13 of 150 programs with the compiler from before the repair.
+`tests/run/early_exit.sq` keeps the cases.

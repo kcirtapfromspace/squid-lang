@@ -229,7 +229,7 @@ class Gen:
                 return n, lambda e: dup(e[n])
             return self.lit(t)
         ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both", "fold"]
-        ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], N: ["nest", "nest", "any", "peel", "peel"], ON: ["twice", "twice", "inner"], MV: ["put"]}.get(t, [])
+        ways += {I: ["sum", "len", "push", "absorb", "behind"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], N: ["nest", "nest", "any", "peel", "peel"], ON: ["twice", "twice", "inner"], MV: ["put"]}.get(t, [])
         if t.startswith("Vec("):
             ways += ["vec", "vec", "vslice", "map"]
         if t.startswith("Option("):
@@ -489,6 +489,25 @@ class Gen:
         a, fa = self.typed(self.r.choice([VI, VS, VVI, S]), d)
         return f"({a}).len()", lambda e: len(fa(e))
 
+    def x_behind(self, t, d):
+        """The length of a row that its own index changes: it is the row from before."""
+        v = self.pick(VVI, True)
+        if v:
+            how = self.r.choice(["= []", "= [4, 5]", ".push(3)"])
+
+            def f(e):
+                g = e[v[0]]
+                if not g:
+                    raise Trap
+                n = len(g[0])
+                if how == ".push(3)":
+                    g[0].append(3)
+                else:
+                    g[0] = [] if how == "= []" else [4, 5]
+                return n
+
+            return f"{v[0]}[{{\n{v[0]}[0]{'' if how[0] == '.' else ' '}{how}\n0 }}].len()", f
+
     def x_push(self, t, d):
         u = self.r.choice([VI, VS, VVI])
         q = self.place(u, d)
@@ -704,7 +723,7 @@ class Gen:
 
     def stmt(self, d):
         for _ in range(8):
-            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "walk", "walk", "map", "iflet", "if", "grow", "print", "literal", "rows", "rows", "drop", "closure", "insert", "defer"]))(d - 1)
+            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "walk", "walk", "map", "iflet", "if", "grow", "print", "early", "literal", "rows", "rows", "drop", "closure", "insert", "defer"]))(d - 1)
             if s:
                 return s
         return "", lambda e: None
@@ -1007,6 +1026,33 @@ class Gen:
                 e[v[0]][k] = y
 
             return f'{v[0]}["{k}"] = {a}', f
+
+    def s_early(self, d):
+        """Out of the middle of `m[k] = … m.get(k) …`, past something that changes `m`."""
+        v = self.pick(MV, True)
+        if v:
+            m, k = v[0], self.r.choice(["a", "b"])
+            c, fc = self.cond(0)
+            a, fa = self.expr(VI, d)
+            way = self.r.choice(["break", "continue"])
+
+            def remove(e):
+                keys = list(e[m])
+                if k in keys:  # The last one takes its place.
+                    keys[keys.index(k)] = keys[-1]
+                    e[m] = {x: e[m][x] for x in keys[:-1]}
+
+            change, do = self.r.choice([(f"{m} = HashMap.new()", lambda e: e.__setitem__(m, {})), (f'{m}["{k}"] = [5]', lambda e: e[m].__setitem__(k, [5])), (f'let _ = {m}.remove("{k}")', remove)])
+
+            def f(e):
+                old = dup(e[m].get(k, [7]))
+                if not fc(e):
+                    fa(e)
+                    e[m][k] = old
+                do(e)
+                e["out"].append(show(e[m].get(k, [8]), VI, False))
+
+            return f'for _ in 0..1 {{\ndefer {{ print({m}.get("{k}") ?? [8]) }}\ndefer {{ {change} }}\n{m}["{k}"] = first({m}.get("{k}") ?? [7], {{\nif {c} {{ {way} }}\n{a} }})\n}}', f
 
     def s_iflet(self, d):
         u = self.r.choice([OS, OV, ON])
