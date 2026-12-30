@@ -197,6 +197,34 @@ pub fn Sema.run(mut self) !alloc !panic {
             self.diags.add(diag.Diag { code: "IMP_UNUSED_IMPORT", span: im.span, message: "this import is not used", fix: .some(diag.Fix { span: self.whole_line(im.span), text: "" }) })
         }
     }
+    if self.target == .web && self.diags.errors == 0 { self.check_exports() }
+}
+
+fn Sema.web_base(self, ty: i64) -> bool {
+    if let .vec(t) = self.types.kind(ty) { return t == types.U8 }
+    ty == types.UNIT || ty == types.BOOL || types.is_number(ty) || ty == types.STR
+}
+
+fn Sema.export_issue(self, f: Fn) !alloc -> Option(str) {
+    if !f.type_params.is_empty() { return .some("it is generic") }
+    if f.is_extern { return .some("it is C code; wrap it in a `pub fn`") }
+    if f.name == "then" { return .some("promises have a function with that name") }
+    for p in f.params {
+        if p.is_mut { return .some("parameter `${p.name}` is `mut`") }
+        if !self.web_base(p.ty) || p.ty == types.UNIT { return .some("parameter `${p.name}` has type ${self.show_type(p.ty)}") }
+    }
+    if self.web_base(f.ret) { return .none }
+    if let .some(a) = self.adt_of(f.ret) && (a.id == self.option || a.id == self.result) && self.web_base(a.args[0]) { return .none }
+    .some("it returns ${self.show_type(f.ret)}")
+}
+
+fn Sema.check_exports(mut self) !alloc {
+    for i, f in self.fns {
+        if f.module != self.root || f.f.owner.is_some() || !f.is_pub || self.main == .some(i) { continue }
+        if let .some(why) = self.export_issue(f) {
+            self.diags.add(diag.Diag { warning: true, code: "TGT_EXPORT", span: f.decl.name.span, message: "`${f.name}` cannot be exported to JavaScript because ${why}" })
+        }
+    }
 }
 
 fn Sema.core_adt(self, name: str) !alloc !panic -> i64 {

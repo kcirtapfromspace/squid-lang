@@ -72,6 +72,8 @@ fn test_case(mut s: sema.Sema, i: i64) !alloc !panic {
     s = c.s
 }
 
+struct Pending { id: i64, want: i64, first: Option(tree.Span) }
+
 fn constant(mut s: sema.Sema, id: i64, from: Option(tree.Span)) !alloc !panic {
     let k = s.consts[id]
     if k.state == .done { return }
@@ -80,14 +82,47 @@ fn constant(mut s: sema.Sema, id: i64, from: Option(tree.Span)) !alloc !panic {
         s.consts[id].ty = ERR
         return
     }
-    s.consts[id].state = .busy
-    let .constant(d) = k.decl.kind else { return }
-    let want = HOLE
-    if let .some(t) = d.ty {
-        want = s.resolve(sema.Scope { module: k.module }, t)
-        s.consts[id].ty = want
+    // A chain like A = B + 1, B = C + 1 can be much deeper than a single
+    // expression. Follow the first name before opening a checker for each body.
+    let pending: Vec(Pending) = []
+    let at = id
+    while true {
+        let item = s.consts[at]
+        let .constant(d) = item.decl.kind else { return }
+        s.consts[at].state = .busy
+        let want = HOLE
+        if let .some(t) = d.ty {
+            want = s.resolve(sema.Scope { module: item.module }, t)
+            s.consts[at].ty = want
+        }
+        let e = first_operand(d.value)
+        if let .ident(name) = e.kind && let .some(.constant(next)) = s.modules[item.module].names.get(name) && s.consts[next].state == .fresh {
+            s.use_sym(e.span, .constant(next))
+            pending.push(Pending { id: at, want, first: .some(e.span) })
+            at = next
+        } else {
+            pending.push(Pending { id: at, want, first: .none })
+            break
+        }
     }
-    let c = Ctx { s: sema.take(mut s), module: k.module, f: Frame { ret: HOLE, is_const: true } }
+    while let .some(p) = pending.pop() { constant_body(mut s, p.id, p.want, p.first) }
+}
+
+// Follow only operands that the checker visits before doing any other work.
+fn first_operand(e: tree.Expr) -> tree.Expr {
+    match e.kind {
+        .binary(op, _, l, r) => first_operand(if right_first(op, l, r) { r } else { l })
+        .neg(x) => first_operand(x)
+        .not(x) => first_operand(x)
+        .bit_not(x) => first_operand(x)
+        _ => e
+    }
+}
+
+fn constant_body(mut s: sema.Sema, id: i64, want: i64, first: Option(tree.Span)) !alloc !panic {
+    let k = s.consts[id]
+    let .constant(d) = k.decl.kind else { return }
+    let c = Ctx { s: sema.take(mut s), module: k.module, f: Frame { ret: HOLE, is_const: true }, first }
     c.push()
     let node = c.expect(d.value, want)
     c.pop()
@@ -229,6 +264,8 @@ struct Ctx {
     outer: Vec(Frame) = []
     /// Those before this one cannot be seen: a default knows only its own file.
     wall: i64 = 0
+    /// The first use in a constant may already have been recorded on the way in.
+    first: Option(tree.Span) = .none
     given: Vec(Given) = []
     /// How much work the check of one `match` was so far.
     match_steps: i64 = 0
@@ -1047,9 +1084,9 @@ fn Ctx.field_of(mut self, obj: tir.Node, name: tree.Name, span: tree.Span) !allo
 fn closest(names: Vec(str), name: str) !alloc -> str { if let .some(x) = names.find(|x| near(x, name)) { "; did you mean `${x}`?" } else { "" } }
 
 fn near(x: str, y: str) !alloc -> bool {
+    if x.len() > 64 || y.len() > 64 { return false }
     let a = x.lower().bytes()
     let b = y.lower().bytes()
-    if a.len() > 64 || b.len() > 64 { return false }
     let row = [0]
     for j in 0..b.len() { row.push(j + 1) }
     for i, p in a {
@@ -1130,7 +1167,7 @@ fn Ctx.find(self, name: str) -> Option(sema.Sym) {
 fn Ctx.private(mut self, name: tree.Name, module: i64) !alloc { self.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.s.modules[module].name}`; put `pub` before it there") }
 
 fn Ctx.symbol(mut self, sym: sema.Sym, span: tree.Span) !alloc !panic -> tir.Node {
-    self.s.use_sym(span, sym)
+    if self.first != .some(span) { self.s.use_sym(span, sym) }
     match sym {
         .constant(i) => {
             constant(mut self.s, i, .some(span))
@@ -1440,6 +1477,13 @@ fn Ctx.need(mut self, ty: i64, bounds: i64, span: tree.Span, what: str) !alloc {
     self.err("TYP_BOUND", span, "${self.s.show_type(ty)} cannot ${what}: ${self.s.why_not(ty, bounds)}")
 }
 
+fn right_first(op: tree.BinOp, l: tree.Expr, r: tree.Expr) -> bool {
+    match op {
+        .both | .either | .coalesce | .shl | .shr => false
+        _ => needs_context(l) && !needs_context(r)
+    }
+}
+
 fn Ctx.binary(mut self, op: tree.BinOp, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     if op == .both || op == .either {
         let a = self.expr(l, BOOL)
@@ -1454,7 +1498,7 @@ fn Ctx.binary(mut self, op: tree.BinOp, at: tree.Span, l: tree.Expr, r: tree.Exp
     let a = bad(span)
     let b = a
     // How far to shift says nothing about what is shifted.
-    if needs_context(l) && !needs_context(r) && !shifts {
+    if right_first(op, l, r) {
         b = self.expr(r, hint)
         a = self.expr(l, b.ty)
     } else {

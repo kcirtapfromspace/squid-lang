@@ -1,6 +1,7 @@
 //! The squidc command.
 import "std/env"
 import "std/fs"
+import "std/io"
 import "std/path"
 import "std/proc"
 import "./codegen"
@@ -14,6 +15,7 @@ import "./parser"
 import "./project"
 import "./report" as diagnostics
 import "./sema"
+import "./types"
 import "./wyhash"
 
 const VERSION = "1.0.0-dev"
@@ -43,6 +45,7 @@ struct App {
     check: bool = false
     json: bool = false
     emit_c: bool = false
+    target: types.Target = .native
     release: bool = false
     out: Option(str) = .none
     filter: Option(str) = .none
@@ -58,6 +61,10 @@ fn fatal(message: str) !alloc !io !proc -> never {
     proc.exit(2)
 }
 
+fn stdout(text: str, failure: str) !alloc !io !proc {
+    if !io.write_bytes(text.bytes()) || !io.flush() { fatal(failure) }
+}
+
 fn reason(e: fs.FsError) -> str {
     match e.kind {
         .not_found => "FileNotFound"
@@ -67,6 +74,7 @@ fn reason(e: fs.FsError) -> str {
         .is_directory => "IsDir"
         .not_directory => "NotDir"
         .not_text => "InvalidUtf8"
+        .other("File name too long") => "NameTooLong"
         .other(x) => x
     }
 }
@@ -100,7 +108,7 @@ fn App.front(self, tests: bool) !alloc !fs !io !panic !proc -> Program {
 fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io -> Program {
     let p = project.init(cache_dir())
     self.locate(mut p, tests)
-    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
+    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root, target: self.target }
     // Give the checker sole ownership of the tables it changes.
     p.diags = diag.Diags {}
     p.modules = []
@@ -145,7 +153,7 @@ fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !
 
 fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     d.sort()
-    if self.json { write(diagnostics.json(d)) }
+    if self.json { stdout(diagnostics.json(d), "WriteFailed") }
     else {
         let text = diagnostics.text(d)
         if text != "" { eprint(text.strip_suffix("\n") ?? text) }
@@ -180,6 +188,7 @@ fn no_include(c: str) -> str {
 }
 
 fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !panic !proc -> str {
+    if self.target == .wasm { fatal("this compiler does not support --target wasm yet") }
     let c = c_code(mut f.s, options)
     let cc = env.get("SQUID_CC") ?? "cc"
     let flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
@@ -208,6 +217,7 @@ fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !p
         }
         flags.push("-l" + lib)
     }
+    if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
     let r = match proc.run(flags) {
         .ok(result) => result
         .err(e) => fatal("cannot run the C compiler `${cc}`: ${process_error(e)}; set SQUID_CC to another one")
@@ -269,12 +279,13 @@ fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
     self.release = true
     let f = self.front(false)
     let root = f.s.modules[f.s.root].name
+    if self.target == .web { fatal("this compiler does not support --target web yet") }
     if f.s.main.is_none() { fatal("there is no `main` in ${root}") }
     let m = f.p.manifests[1]
     let base = if m.name != "" { m.name } else { path.name(root) }
     if self.emit_c {
         let out = self.out ?? base + ".c"
-        let c = c_code(mut f.s, codegen.Options {})
+        let c = c_code(mut f.s, codegen.Options { target: self.target })
         if let .err(e) = fs.write_text(out, c.code) { cannot_write(out, e) }
         return
     }
@@ -520,6 +531,7 @@ fn next_value(args: Vec(str), mut i: i64) !alloc !io !proc -> str {
 fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
     let what = self.paths.first() ?? "std"
     if what == "std" {
+        let index = ""
         for name in project.LIBS {
             let intro = ""
             for line in library.std(name + ".sq").unwrap().split("\n") {
@@ -527,9 +539,9 @@ fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
                 intro += " " + body
             }
             if let .some(i) = intro.find(". ") { intro = intro[..i + 1] }
-            print("std/${name.pad_end(8, " ")} ${intro.trim_start()}")
+            index += "std/${name.pad_end(8, " ")} ${intro.trim_start()}\n"
         }
-        print("std/core     What every file can use without an import.")
+        stdout(index + "std/core     What every file can use without an import.\n", "WriteFailed")
         return
     }
     let p = project.init(cache_dir())
@@ -541,7 +553,7 @@ fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
     if s.diags.errors == 0 { s.run() }
     self.report(mut s.diags)
     let item = self.paths.get(1)
-    write(doc.write(s, p.root, item) ?? fatal("${what} has no public `${item ?? "items"}`"))
+    stdout(doc.write(s, p.root, item) ?? fatal("${what} has no public `${item ?? "items"}`"), "WriteFailed")
 }
 
 fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
@@ -566,9 +578,12 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
             "--folded" => { let _ = next_value(args, mut i) }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
             "--target" => {
-                let v = next_value(args, mut i)
-                if v == "wasm" || v == "web" { fatal("this compiler does not support --target ${v} yet") }
-                if v != "native" { fatal("unknown target `${v}`; use native, wasm or web") }
+                self.target = match next_value(args, mut i) {
+                    "native" => .native
+                    "wasm" => .wasm
+                    "web" => .web
+                    v => fatal("unknown target `${v}`; use native, wasm or web")
+                }
             }
             _ => {
                 if x.starts_with("-") { fatal("there is no option ${x}; see `squidc help`") }
@@ -587,11 +602,20 @@ fn main() !alloc !fs !io !panic !proc {
     let app = App {}
     app.flags(args[1..])
     if cmd == "fmt" { return app.cmd_fmt() }
-    if cmd == "guide" { return write(library.GUIDE) }
+    if cmd == "guide" { return stdout(library.GUIDE, "BrokenPipe") }
     if cmd == "doc" { return app.cmd_doc() }
     if cmd == "lsp" { return lsp.run(cache_dir()) }
-    if cmd == "profile" { fatal("this compiler does not support `${cmd}` yet") }
     if app.paths.len() > 1 { fatal("one path at most; the program's own arguments go after `--`") }
+    if cmd == "profile" {
+        if app.target != .native { fatal("`squidc profile` works for native programs only") }
+        let f = app.front(false)
+        if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
+        fatal("this compiler does not support `profile` yet")
+    }
+    if app.target == .web {
+        if cmd == "run" { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
+        if cmd == "test" { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
+    }
     match cmd {
         "check" => { let _ = app.front(true) }
         "new" => app.cmd_new()
@@ -601,8 +625,8 @@ fn main() !alloc !fs !io !panic !proc {
         "build" => app.cmd_build()
         "run" => app.cmd_run()
         "test" => app.cmd_test()
-        "version" | "--version" => print("squidc ${VERSION}")
-        "help" | "--help" => write(USAGE)
+        "version" | "--version" => stdout("squidc ${VERSION}\n", "BrokenPipe")
+        "help" | "--help" => stdout(USAGE, "BrokenPipe")
         _ => fatal("there is no command `${cmd}`; see `squidc help`")
     }
 }
