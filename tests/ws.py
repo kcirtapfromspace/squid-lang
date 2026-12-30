@@ -151,6 +151,18 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             ended.set("${socket.receive()}")
             .ok
         })
+        // Again and again, with little patience each time.
+        ["bye", "again"] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
+            socket.close(1000, "done")?
+            socket.set_timeout(0.02)?
+            let end = socket.receive()
+            while let .err(e) = end {
+                if !e.timed_out { break }
+                end = socket.receive()
+            }
+            ended.set("${end}")
+            .ok
+        })
         ["bye"] | ["bye", _] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
             socket.close(1000, "done")?
             if req.path == "/bye/late" { time.sleep(0.6) }
@@ -1149,9 +1161,22 @@ def test_only_messages_are_progress(server_bin: str):
         for n in 2729, 2730, 8000:  # With 2730, the first read ends in the middle of the mask.
             end = ask("/bye/late", [f(10) * n + f(1, b"hello")])
             assert end == b'.ok(.some(.text("hello")))', (n, end[:60])
-        # Parts with nothing in them, slowly and in halves, or without a gap.
-        for path, end in ("/bye", b".ok(.none)"), ("/impatient", b".err(read timed out in the middle of a message)"):
-            for first, more, pause in (f(1, b"", False), f(0, b"", False), 0.06), (f(1, b"", False), f(0, b"", False) * 20000, 0):
+        # What comes after that does not, even if it comes while the rest is being read.
+        s, *_, got = ws_handshake(port, "/bye/late")
+        with s, contextlib.suppress(OSError):
+            if len(got) < 8: got += recv_exact(s, 8 - len(got))
+            s.sendall(f(9, b"y") * 3000)
+            assert s.recv(1) == b"\x8a"
+            s.sendall(f(1, b"late"))
+            while s.recv(65536): pass
+        assert ended(port, 1) == b".ok(.none)"
+        # Parts with nothing in them, slowly and in halves, or without a gap, and Pings.
+        empty = f(1, b"", False), f(0, b"", False), 0.06
+        middle = b".err(read timed out in the middle of a message)"
+        for path, end, floods in (("/bye", b".ok(.none)", [empty, (empty[0], empty[1] * 20000, 0)]),
+                                  ("/impatient", middle, [empty, (empty[0], empty[1] * 20000, 0)]),
+                                  ("/bye/again", b".ok(.none)", [(b"", f(9, b"y") * 20000, 0)])):
+            for first, more, pause in floods:
                 with ws_handshake(port, path)[0] as s:
                     def flood():
                         with contextlib.suppress(OSError):

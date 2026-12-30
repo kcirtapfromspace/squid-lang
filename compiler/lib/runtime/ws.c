@@ -67,7 +67,8 @@ typedef struct {
     /// The time of that look, once a Close is due, and whether it was after the Close.
     int64_t look;
     bool look_out;
-    /// How much of what had come before this call of `receive` is still to be read; -1 if it has not looked yet.
+    /// The time for the answer to a Close was over, and so many bytes that had come by then are still to be read.
+    bool over;
     int64_t waiting;
     // Small frames that have to go out, and that `receive` must not wait for: another thread may be in the
     // middle of a message, for a client that will only read once it has been heard. Whoever has
@@ -185,7 +186,6 @@ static void sqx_ws__read_begin(SqHandle *h) {
     WsConn *c = (void *)h;
     c->read_until = ws_until(c);
     c->in_message = false;
-    c->waiting = -1;
 }
 /// What is left in the middle of a frame must not be taken for the start of one.
 static void sqx_ws__drop_rest(SqHandle *h) { ((WsConn *)h)->at = ((WsConn *)h)->end; }
@@ -193,6 +193,7 @@ static void sqx_ws__drop_rest(SqHandle *h) { ((WsConn *)h)->at = ((WsConn *)h)->
 /// with nothing in it, as anybody can send those without end.
 static void ws_moved(WsConn *c) {
     c->moved = ws_now();
+    c->over = false;
     if (c->read_until) c->read_until = ws_until(c);
 }
 /// What comes next is part of a message, or it has ended.
@@ -550,12 +551,13 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 
         // First what is there: it may have waited while this thread did something else.
         ws_buf_reserve(c, 16384);
-        if (c->waiting < 0) {
-            int there = 0;
-            ioctl(c->fd, FIONREAD, &there);
-            c->waiting = there + 16384; // TLS can have a part of it already.
+        int64_t room = c->cap - c->end;
+        if (c->over && room > c->waiting) room = c->waiting;
+        if (!room) {
+            ws_conn_shutdown(c);
+            return 1;
         }
-        int64_t n = ws_receive_some(c, c->buf + c->end, (size_t)(c->cap - c->end), err);
+        int64_t n = ws_receive_some(c, c->buf + c->end, (size_t)room, err);
         int64_t now = ws_now();
         if (n > 0) {
             c->end += n;
@@ -563,13 +565,14 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             c->last_recv_ms = now;
             c->ping_sent_ms = 0;
             if (c->in_message) ws_moved(c);
-            // What had come before this call counts, however late the call is.
-            bool before = c->waiting > 0;
-            if (before) c->waiting = c->waiting > n ? c->waiting - n : 0;
             int64_t next;
-            if (!before && c->close_sent && ws_close_over(c, now, full, &next)) {
-                ws_conn_shutdown(c);
-                return 1;
+            if (c->over) c->waiting -= n;
+            else if (c->close_sent && ws_close_over(c, now, full, &next)) {
+                // This thread may have done something else for long. So what has come by now counts, but nothing after.
+                int there = 0;
+                ioctl(c->fd, FIONREAD, &there);
+                c->over = true;
+                c->waiting = there + (c->kind == WS_TLS ? 32768 : 0); // curl can have some of it already.
             }
             return 0;
         }
@@ -589,7 +592,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             if (c->read_until < until) until = c->read_until;
         }
         if (c->close_sent) {
-            if (ws_close_over(c, now, full, &next)) {
+            if (c->over || ws_close_over(c, now, full, &next)) {
                 ws_conn_shutdown(c);
                 return 1;
             }
