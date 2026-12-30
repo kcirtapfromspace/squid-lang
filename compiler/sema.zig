@@ -347,7 +347,10 @@ pub const Sema = struct {
         seen.clearRetainingCapacity();
         s.inside(own, &seen, false);
         while (k < seen.count()) : (k += 1) {
-            if (s.types.depth(seen.keys()[k]) > max_depth or k > 20000) return s.diags.err("TYP_ENDLESS", a.decl.name.span, "`{s}` needs ever bigger versions of itself, such as {s}", .{ a.name, s.show(seen.keys()[@min(2, k)]) });
+            if (s.types.too_big or s.types.depth(seen.keys()[k]) > max_depth or k > 20000) {
+                s.types.too_big = false;
+                return s.diags.err("TYP_ENDLESS", a.decl.name.span, "`{s}` needs ever bigger versions of itself, such as {s}", .{ a.name, s.show(seen.keys()[@min(2, k)]) });
+            }
             s.inside(seen.keys()[k], &seen, false);
         }
     }
@@ -784,7 +787,8 @@ pub const Sema = struct {
     // ---- text
 
     pub fn show(s: *Sema, ty: Type) []const u8 {
-        return s.diags.print("`{s}`", .{s.showPlain(ty)});
+        const text = s.showPlain(ty);
+        return if (text.len > 300) s.diags.print("`{s}...`", .{text[0..200]}) else s.diags.print("`{s}`", .{text});
     }
 
     pub fn showPlain(s: *Sema, ty: Type) []const u8 {

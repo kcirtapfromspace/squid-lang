@@ -1,0 +1,22 @@
+// A type that doubles with each call, or with each line, ends in a message and not in endless work.
+struct Pair<A, B> { a: A, b: B }
+
+fn grow<T>(x: T, n: i64) -> i64 {
+    if n == 0 { return 0 }
+    grow(Pair { a: x, b: x }, n - 1) //~ TYP_TOO_BIG
+}
+
+fn main() !io {
+    print(grow(1, 2))
+    let a = Pair { a: 1, b: 2 }
+    let b = Pair { a, b: a }
+    let c = Pair { a: b, b }
+    let d = Pair { a: c, b: c }
+    let e = Pair { a: d, b: d }
+    let f = Pair { a: e, b: e }
+    let g = Pair { a: f, b: f }
+    let h = Pair { a: g, b: g }
+    let i = Pair { a: h, b: h }
+    let j = Pair { a: i, b: i } //~ TYP_TOO_BIG
+    let _ = Pair { a: j, b: j }
+}

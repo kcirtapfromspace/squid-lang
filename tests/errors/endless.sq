@@ -7,3 +7,7 @@ enum N(T) { end, more(T, N(Vec(T))) } //~ TYP_ENDLESS
 struct G(T) { a: Option(G(Vec(T))), b: T } //~ TYP_ENDLESS
 struct Fine { a: Option(Fine), b: Vec(Fine), c: HashMap(str, Fine) }
 struct Swap(A, B) { a: A, b: B, next: Option(Swap(B, A)) }
+
+// Twice as big each time.
+struct Pair<A, B> { a: A, b: B }
+struct Tree<T> { value: T, next: Vec(Tree(Pair(T, T))) = [] } //~ TYP_ENDLESS

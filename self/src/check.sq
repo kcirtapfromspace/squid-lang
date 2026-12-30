@@ -42,6 +42,8 @@ pub fn all(mut s: sema.Sema) !alloc !panic {
         }
         done += 1
     }
+    // Written out in a signature, or in a function that nobody called.
+    if s.types.too_big && s.diags.errors == 0 { s.diags.err("TYP_TOO_BIG", tree.Span { file: s.modules[s.root].file, start: 0, end: 0 }, "a type here has more than 2,000 parts") }
     if s.diags.errors == 0 { constants.cycles(mut s) }
 }
 
@@ -1327,6 +1329,13 @@ fn Ctx.int_literal(mut self, value: u64, negative: bool, want: i64, span: tree.S
 }
 
 fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
+    let n = self.expr_kind(e, want)
+    if !self.s.types.too_big { return n }
+    self.s.types.too_big = false
+    self.fail("TYP_TOO_BIG", e.span, "this needs a type with more than 2,000 parts")
+}
+
+fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
     if self.f.in_contract {
         match e.kind {
             .give(_) | .attempt(_) | .stop | .next => return self.fail("CTR_CONTROL", e.span, "a contract or invariant cannot use `return`, `?`, `break` or `continue`")

@@ -1,0 +1,11 @@
+// A type that is not known because of a mistake elsewhere makes no other message.
+struct Pair<A, B> { a: A, b: B }
+fn id<T>(x: T) -> T { x }
+
+fn main() !alloc {
+    let j = nope //~ NAM_UNKNOWN
+    let k = Pair { a: j, b: j }
+    let m = id(j)
+    let _ = [k]
+    let _ = [m]
+}

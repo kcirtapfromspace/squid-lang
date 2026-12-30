@@ -83,9 +83,16 @@ pub const Kind = union(enum) {
     fn_: struct { params: []const FnParam, effects: Effects, ret: Type },
 };
 
+/// A type can double with each call of a generic function. What goes through all parts of one would then take for ever.
+pub const max_parts = 2000;
+
 pub const Types = struct {
     arena: Allocator,
     kinds: std.ArrayList(Kind) = .empty,
+    /// How many types stand inside each other, and how many there are in all, for each of `kinds`.
+    sizes: std.ArrayList(struct { depth: u32, parts: u32 }) = .empty,
+    /// Someone asked for a type with too many parts and got `err`. Whoever sees this reports it.
+    too_big: bool = false,
     index: std.HashMapUnmanaged(Type, void, Ctx, 80) = .empty,
 
     const Ctx = struct {
@@ -158,6 +165,7 @@ pub const Types = struct {
     pub fn init(arena: Allocator) !Types {
         var t: Types = .{ .arena = arena };
         try t.kinds.appendNTimes(arena, .simple, @intFromEnum(Type.hole) + 1);
+        try t.sizes.appendNTimes(arena, .{ .depth = 1, .parts = 1 }, @intFromEnum(Type.hole) + 1);
         return t;
     }
 
@@ -177,8 +185,26 @@ pub const Types = struct {
             .fn_ => |f| .{ .fn_ = .{ .params = try t.arena.dupe(FnParam, f.params), .effects = f.effects, .ret = f.ret } },
             else => k,
         };
+        var depth_: u32 = 0;
+        var parts: u32 = 1;
+        switch (own) {
+            .simple, .param => {},
+            .vec => |e| t.add(e, &depth_, &parts),
+            .map => |m| for ([_]Type{ m.key, m.value }) |x| t.add(x, &depth_, &parts),
+            .adt => |a| for (a.args) |x| t.add(x, &depth_, &parts),
+            .fn_ => |f| {
+                t.add(f.ret, &depth_, &parts);
+                for (f.params) |p| t.add(p.ty, &depth_, &parts);
+            },
+        }
+        if (parts > max_parts) {
+            t.too_big = true;
+            t.index.removeByPtr(found.key_ptr);
+            return .err;
+        }
         const ty: Type = @enumFromInt(t.kinds.items.len);
         try t.kinds.append(t.arena, own);
+        try t.sizes.append(t.arena, .{ .depth = depth_ + 1, .parts = parts });
         found.key_ptr.* = ty;
         return ty;
     }
@@ -206,20 +232,13 @@ pub const Types = struct {
 
     /// How many types stand inside each other: 3 for `Vec(Option(i64))`.
     pub fn depth(t: *const Types, ty: Type) u32 {
-        var most: u32 = 0;
-        switch (t.kind(ty)) {
-            .simple, .param => {},
-            .vec => |e| most = t.depth(e),
-            .map => |m| most = @max(t.depth(m.key), t.depth(m.value)),
-            .adt => |a| for (a.args) |x| {
-                most = @max(most, t.depth(x));
-            },
-            .fn_ => |f| {
-                most = t.depth(f.ret);
-                for (f.params) |p| most = @max(most, t.depth(p.ty));
-            },
-        }
-        return most + 1;
+        return t.sizes.items[@intFromEnum(ty)].depth;
+    }
+
+    fn add(t: *const Types, part: Type, depth_: *u32, parts: *u32) void {
+        const s = t.sizes.items[@intFromEnum(part)];
+        depth_.* = @max(depth_.*, s.depth);
+        parts.* += s.parts;
     }
 
     /// Whether `what` holds for the type or anything it is made of by name.
@@ -242,10 +261,11 @@ pub const Types = struct {
 
     /// Fills `slots` so that `pattern` becomes `actual` where it can. Mismatches are left for later.
     pub fn infer(t: *Types, pattern: Type, actual: Type, slots: []Type) void {
-        if (actual == .hole or actual == .err) return;
+        if (actual == .hole) return;
         switch (t.kind(pattern)) {
             .simple => {},
-            .param => |p| if (p.index < slots.len and actual != .never and (slots[p.index] == .hole or (t.mentions(slots[p.index], .hole) and !t.mentions(actual, .hole)))) {
+            // An error has been reported where `actual` comes from. It is better than nothing, so that no other follows.
+            .param => |p| if (p.index < slots.len and actual != .never and (slots[p.index] == .hole or slots[p.index] == .err or (actual != .err and t.mentions(slots[p.index], .hole) and !t.mentions(actual, .hole)))) {
                 slots[p.index] = actual;
             },
             .vec => |e| if (t.kind(actual) == .vec) t.infer(e, t.kind(actual).vec, slots),
