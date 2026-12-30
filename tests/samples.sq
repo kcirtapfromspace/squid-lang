@@ -1,0 +1,22 @@
+struct Box(T) { value: T, label: str = "label" }
+enum Left { right(Right), end }
+enum Right { left(Left), end }
+enum Tree(T) { branch(Tree(T), Tree(T)), leaf(T) }
+
+test "numbers" (a: i8, b: i16, c: i32, d: i64, e: u8, f: u16, g: u32, h: u64, i: f64, j: bool) {
+    assert_eq([a.to_i64(), b.to_i64(), c.to_i64(), d].len(), 4)
+    assert_eq([e.to_u64(), f.to_u64(), g.to_u64(), h].len(), 4)
+    assert(i == i && (j || !j))
+}
+
+test "data" (xs: Vec(Box(Option(str))), m: HashMap(str, Result(Tree(i64))), t: Tree(Box(bool)), s: str, pair: Left) {
+    assert_eq(xs, xs)
+    assert_eq(m, m)
+    assert_eq(t, t)
+    assert_eq(pair, pair)
+    assert_eq(str.from_utf8(s.bytes()).unwrap(), s)
+}
+
+test "index" (xs: Vec(i64), i: i64)
+    requires 0 <= i && i < xs.len()
+{ assert(xs.contains(xs[i])) }

@@ -56,7 +56,7 @@ pub struct Enum { type_params: Vec(TypeParam), variants: Vec(Variant) }
 pub struct Const { ty: Option(TypeExpr), value: Expr }
 pub struct Trait { methods: Vec(Decl) }
 pub struct Impl { of: Name, of_module: Option(Name), target: TypeExpr, methods: Vec(Decl) }
-pub struct Test { title: str, body: Block }
+pub struct Test { title: str, params: Vec(Param), contracts: Vec(Contract), body: Block }
 
 pub struct TypeExpr { span: Span, kind: TypeKind }
 

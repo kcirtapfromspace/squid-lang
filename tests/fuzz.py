@@ -781,6 +781,8 @@ class Gen:
         tail = "".join(f"print({v})\n" for v, _, _ in first)
         text = PRELUDE + "fn cut(s: str) -> str { s[0..min(12, s.len())] }\n\nfn main() !io !alloc {\n" + "\n".join(head) + "\n" + s + tail + "}\n"
 
+        ty = self.r.choice(DATA)
+        text += f'test "copy" (x: {ty}, y: {ty}) {{\n    let copy = x\n    assert_eq(swap_in(mut copy, y), x)\n    assert_eq(copy, y)\n}}\n'
         e = {"out": []}
         self.env = e
         return text, set_up, fs, first

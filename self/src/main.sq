@@ -27,7 +27,7 @@ const USAGE = """
       squidc new NAME               start a project
       squidc check [PATH]           look for mistakes          --json for one JSON object a line
       squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
-      squidc test [PATH]            run the tests              --filter TEXT for some of them
+      squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
@@ -57,6 +57,7 @@ struct App {
     dep_path: Option(str) = .none
     dep_git: Option(str) = .none
     dep_rev: Option(str) = .none
+    sampling: Vec(str) = []
     rest: Vec(str) = []
 }
 
@@ -349,6 +350,16 @@ fn App.cmd_profile(mut self) !alloc !fs !io !panic !proc {
 fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
     let f = self.front(true)
+    if self.emit_c {
+        let out = self.out ?? "tests.c"
+        if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
+        let c = c_code(mut f.s, codegen.Options { tests: true, filter: self.filter, target: self.target })
+        if let .err(e) = fs.write_text(out, c.code) { cannot_write(out, e) }
+        return
+    }
+    if self.json { self.sampling.push("--json") }
+    self.sampling.extend(self.rest)
+    self.rest = self.sampling
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
 }
 
@@ -610,6 +621,10 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
             "--git" => { self.dep_git = .some(next_value(args, mut i)) }
             "--rev" => { self.dep_rev = .some(next_value(args, mut i)) }
             "--folded" => { self.folded = .some(next_value(args, mut i)) }
+            "--seed" | "--samples" => {
+                self.sampling.push(x)
+                self.sampling.push(next_value(args, mut i))
+            }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
             "--target" => { self.target = wasm.parse_target(next_value(args, mut i)) }
             _ => {

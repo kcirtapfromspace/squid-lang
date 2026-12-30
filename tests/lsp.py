@@ -124,6 +124,10 @@ fn main() !io {
     assert {f["kind"] for f in fixes} == {"quickfix", "source.fixAll.squid"}
     assert fixes[0]["edit"]["changes"][uri][0]["newText"] == "_"
     assert not change(text)
+    assert not change('test "sample" (n: i64) requires n > 0 { assert(n > 0) }\n')
+    assert "i64" in query("hover", 0, 47)["contents"]["value"]
+    assert query("definition", 0, 47)["range"]["start"] == pos(0, 15)
+    assert not change(text)
     assert change(text + "fn unfinished(")
     assert "i64" in query("hover", 4, 16)["contents"]["value"]
     for broken in ['extern fn f() from "', 'import "', 'test "\n{}']:

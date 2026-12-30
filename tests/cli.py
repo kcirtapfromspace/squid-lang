@@ -234,6 +234,18 @@ fn main() !io !alloc {
         except subprocess.TimeoutExpired:
             pass
 
+    import json
+    check("sample data", "3 passed" in squidc("test", HERE / "samples.sq", cwd=tmp))
+    args = ("test", HERE / "shrink.sq", "--seed", "5d1f", "--json")
+    results = squidc(*args, cwd=tmp, want=1)
+    check("same seed", results == squidc(*args, cwd=tmp, want=1))
+    rows = [json.loads(line) for line in results.splitlines()]
+    want = ["[0, 0]", "[0, 0] 1", "1 9223372036854775807", '"é"', "1 0", "0", "true", "0", "{}", ".none"]
+    got = [" ".join(line.split(" = ", 1)[1] for line in row["smallest"].splitlines()) for row in rows[:-1]]
+    check("shrinking", got == want, results)
+    check("discard", "only 0 of 1000 inputs met `requires`" in rows[-1]["message"])
+    check("count", "only 0 of 30" in squidc("test", HERE / "shrink.sq", "--filter", "discard", "--samples", "3", cwd=tmp, want=1))
+
     check("guide", "Squid in one page" in squidc("guide", cwd=tmp))
 
 print("\n".join(bad) if bad else "the command line works")

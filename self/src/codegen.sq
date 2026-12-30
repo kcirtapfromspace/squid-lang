@@ -53,6 +53,7 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
 }
 
 struct Gen {
+    draws: HashSet(i64) = HashSet.new()
     s: sema.Sema
     types_out: str = ""
     decls: str = ""
@@ -883,6 +884,29 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
             let f = Fun { body: b, ret: b.ret, is_test: true }
             f.set_body(b)
             f.push_frame()
+            for id in b.params {
+                let l = b.locals[id]
+                let ct = self.c_type(l.ty)
+                let desc = self.desc(l.ty)
+                if !self.draws.contains(l.ty) {
+                    self.draws.insert(l.ty)
+                    self.bodies += "static void draw_${l.ty}(${ct} *out) { sq_draw(out, ${desc}, 0); }\n"
+                }
+                f.line(self, "${ct} ${f.text[id]} = {0};")
+                f.line(self, "draw_${l.ty}(&${f.text[id]});")
+                f.own(mut self, f.text[id], l.ty)
+                f.line(self, "sq_input(${c_string(l.name)}, &${f.text[id]}, ${desc});")
+            }
+            if !b.params.is_empty() { f.line(self, "sq_record();") }
+            for r in b.pre {
+                f.push_frame()
+                let v = f.expr(mut self, r)
+                f.line(self, "if (!${v.code}) {")
+                f.line(self, "sq_rejected = true;")
+                f.ret_(mut self, .some("((${ret}){ .tag = 0 })"))
+                f.line(self, "}")
+                f.pop_frame(mut self, true)
+            }
             let _ = f.expr(mut self, b.body)
             if b.body.ty != types.NEVER { f.ret_(mut self, .some("((${ret}){ .tag = 0 })")) }
             f.pop_frame(mut self, false)
@@ -892,7 +916,9 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
             self.bodies += "static void run_${i}(void) {\n    ${ret} r = test_${i}();\n    if (r.tag != 0) { ${et} sq_test_fail(m); sq_str_drop(m); ${dt} }\n}\n"
             let p = self.s.diags.pos(t.decl.span.file, t.decl.span.start)
             let loc = c_string("${self.s.diags.files[t.decl.span.file].path}:${p.line}")
-            table += "    {${c_string(t.title)}, ${loc}, run_${i}},\n"
+            let src = self.s.diags.files[t.decl.span.file].source[t.decl.span.start..t.decl.span.end]
+            let seed = if b.params.is_empty() { "0" } else { c_string(src) }
+            table += "    {${c_string(t.title)}, ${loc}, run_${i}, ${seed}},\n"
         }
         main += "static const SqTest tests[] = {\n${table}    {0, 0, 0},\n};\n\nint main(int argc, char **argv) {\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}\n"
     } else if o.target == .web {

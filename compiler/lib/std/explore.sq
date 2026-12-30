@@ -1,0 +1,184 @@
+/// A named move and the state after it.
+pub struct Step(S) { name: str, to: S }
+
+/// Counts distinct states and the longest shortest path. Each witness starts
+/// after the initial state. An empty path means the initial state itself.
+pub struct Report(S) {
+    states: i64
+    longest: i64
+    finished: bool
+    broken: Option(Vec(Step(S)))
+    stuck: Option(Vec(Step(S)))
+    stranded: Option(Vec(Step(S)))
+    _start: S
+}
+
+struct Visit(S) { step: Step(S), parent: i64, depth: i64, head: i64 = -1, good: bool = false }
+struct Edge { from_id: i64, next: i64 }
+
+fn path<S>(queue: Vec(Visit(S)), index: i64) !alloc -> Option(Vec(Step(S))) {
+    let out: Vec(Step(S)) = []
+    let i = index
+    while i > 0 {
+        out.push(queue[i].step)
+        i = queue[i].parent
+    }
+    out.reverse()
+    .some(out)
+}
+
+/// Explore up to limit distinct states in breadth first order.
+/// The start counts toward the limit. A false finished means a move led
+/// to a new state beyond the limit. The search still checks every state kept.
+///
+/// An airlock can check the outer door too early. With
+/// explore(Doors {}, doors, |s| !(s.inner && s.outer), 8), the shortest
+/// failure is check outer, open outer, open inner.
+///
+/// For explore(Bank {}, transfers, |s| s.balance + s.paid == 2, 32),
+/// each thread reads the balance before writing the debit and paying one.
+/// Two reads followed by two transfers lose one debit. See the tests for
+/// both step functions. Print report.text() to see the interleaving.
+/// Use explore_to to check for deadlocks and unreachable goals too.
+pub fn explore<S: Hash>(start: S, steps: fn(S) !alloc -> Vec(Step(S)), rule: fn(S) -> bool, limit: i64) !alloc -> Report(S) {
+    search(start, steps, rule, limit, .none)
+}
+
+/// A stuck state has no moves and fails end. A stranded state has no path
+/// to any end, even via cycles. Only a complete search reports stranded.
+pub fn explore_to<S: Hash>(start: S, steps: fn(S) !alloc -> Vec(Step(S)), rule: fn(S) -> bool, limit: i64, end: fn(S) -> bool) !alloc -> Report(S) {
+    search(start, steps, rule, limit, .some(end))
+}
+
+fn search<S: Hash>(start: S, steps: fn(S) !alloc -> Vec(Step(S)), rule: fn(S) -> bool, limit: i64, goal: Option(fn(S) -> bool)) !alloc -> Report(S) {
+    let r: Report(S) = Report { states: 0, longest: 0, finished: limit > 0, broken: .none, stuck: .none, stranded: .none, _start: start }
+    if limit <= 0 { return r }
+    let seen: HashMap(S, i64) = HashMap.new()
+    seen[start] = 0
+    let q = [Visit { step: Step { name: "", to: start }, parent: -1, depth: 0 }]
+    let edges: Vec(Edge) = []
+    let work: Vec(i64) = []
+    let i = 0
+    while i < q.len() {
+        let s = q[i].step.to
+        r.longest = q[i].depth
+        if r.broken == .none && !rule(s) { r.broken = path(q, i) }
+        let moves = steps(s)
+        if let .some(end) = goal {
+            if end(s) {
+                q[i].good = true
+                work.push(i)
+            } else if moves.is_empty() && r.stuck == .none { r.stuck = path(q, i) }
+        }
+        for move in moves {
+            let j = seen.get(move.to) ?? q.len()
+            if j == q.len() {
+                if j >= limit {
+                    r.finished = false
+                    continue
+                }
+                seen[move.to] = j
+                q.push(Visit { step: move, parent: i, depth: r.longest + 1 })
+            }
+            if let .some(_) = goal {
+                edges.push(Edge { from_id: i, next: q[j].head })
+                q[j].head = edges.len() - 1
+            }
+        }
+        i += 1
+    }
+    r.states = i
+    if let .some(_) = goal && r.finished {
+        while let .some(j) = work.pop() {
+            let k = q[j].head
+            while k >= 0 {
+                let p = edges[k].from_id
+                if !q[p].good {
+                    q[p].good = true
+                    work.push(p)
+                }
+                k = edges[k].next
+            }
+        }
+        for j, v in q {
+            if !v.good {
+                r.stranded = path(q, j)
+                break
+            }
+        }
+    }
+    r
+}
+
+/// Print the states before and after each move along the shortest witnesses.
+pub fn Report.text<S: Show>(self: Report(S)) !alloc -> str {
+    let out = "${self.states} states, longest ${self.longest}, finished ${self.finished}"
+    let labels = ["broken", "stuck", "stranded"]
+    for i, witness in [self.broken, self.stuck, self.stranded] {
+        if let .some(trace) = witness {
+            out += "\n${labels[i]}\n0. start  ${self._start}"
+            for j, move in trace { out += "\n${j + 1}. ${move.name}  ${move.to}" }
+        }
+    }
+    out
+}
+
+test "a cycle without an exit and a deadlock" {
+    let r = explore_to(0, |s| match s {
+        0 => [Step { name: "loop", to: 1 }, Step { name: "stop", to: 2 }, Step { name: "end", to: 3 }]
+        1 => [Step { name: "spin", to: 1 }]
+        _ => []
+    }, |_| true, 4, |s| s == 3)
+    assert_eq(r.stuck.unwrap()[0].to, 2)
+    assert_eq(r.stranded.unwrap()[0].to, 1)
+}
+
+struct Doors { inner: bool = false, outer: bool = false, checked: bool = false }
+
+fn doors(s: Doors) !alloc -> Vec(Step(Doors)) {
+    let out: Vec(Step(Doors)) = []
+    if !s.outer {
+        out.push(Step { name: "check outer", to: Doors { inner: s.inner, checked: true } })
+    }
+    if !s.inner {
+        out.push(Step { name: "open outer", to: Doors { outer: true, checked: s.checked } })
+    }
+    if s.checked {
+        out.push(Step { name: "open inner", to: Doors { inner: true, outer: s.outer } })
+    }
+    out
+}
+
+test "airlock checks the outer door too early" {
+    let r = explore(Doors {}, doors, |s| !(s.inner && s.outer), 8)
+    assert_eq(r.broken.unwrap().map(|x| x.name), ["check outer", "open outer", "open inner"])
+    assert(r.text().contains("3. open inner"))
+    let partial = explore_to(Doors {}, doors, |_| true, 2, |s| s.inner)
+    assert(!partial.finished)
+    assert_eq(partial.stranded, .none)
+}
+
+struct Bank { balance: i64 = 2, paid: i64 = 0, threads: Vec(i64) = [-1, -1] }
+
+fn transfers(s: Bank) !alloc -> Vec(Step(Bank)) {
+    let out: Vec(Step(Bank)) = []
+    for i, saved in s.threads {
+        let next = s
+        if saved == -1 {
+            next.threads[i] = s.balance
+            out.push(Step { name: "read ${i}", to: next })
+        } else if saved >= 0 {
+            next.balance = saved - 1
+            next.paid += 1
+            next.threads[i] = -2
+            out.push(Step { name: "transfer ${i}", to: next })
+        }
+    }
+    out
+}
+
+test "two threads lose a debit" {
+    let r = explore(Bank {}, transfers, |s| s.balance + s.paid == 2, 32)
+    assert_eq(r.broken.unwrap().map(|x| x.name), ["read 0", "read 1", "transfer 0", "transfer 1"])
+    assert(r.finished)
+}

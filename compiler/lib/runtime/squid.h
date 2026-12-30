@@ -442,6 +442,7 @@ typedef struct {
     const char *name;
     const char *at;
     void (*run)(void);
+    const char *source;
 } SqTest;
 /// The `?` that ended the test.
 extern const SqSite *sq_failed_at;

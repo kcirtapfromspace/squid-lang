@@ -1,0 +1,9 @@
+// squidc build bench/explore.sq -o tmp/explore && time tmp/explore
+import "std/explore"
+
+fn main() !alloc !io {
+    let report = explore.explore(0, |n| {
+        if n == 999999 { [] } else { [explore.Step { name: "increment", to: n + 1 }] }
+    }, |n| n >= 0, 1000000)
+    print(report.text())
+}

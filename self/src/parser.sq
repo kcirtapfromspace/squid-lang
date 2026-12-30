@@ -170,8 +170,23 @@ fn Parser.decl(mut self) !alloc -> Result(tree.Decl, Syntax) {
     if self.word("test") {
         let at = self.next()
         let title = self.expect(.string, "the test's name in quotes")?
+        let params: Vec(tree.Param) = []
+        if self.eat(.l_paren) {
+            params = self.parameters(.r_paren, true)?
+            for p in params { if p.ty.is_none() { return .err(self.fail("PRS_PARAM_TYPE", p.name.span, "the parameter `self` needs a type")) } }
+            let _ = self.expect(.r_paren, "`)`")?
+        }
+    let contracts: Vec(tree.Contract) = []
+    while !params.is_empty() && self.is(.kw_requires) {
+        let c = self.next()
+        let save = self.header
+        self.header = true
+        defer { self.header = save }
+        let expr = self.expression()?
+        contracts.push(tree.Contract { ensures_: c.tag == .kw_ensures, expr, span: self.from(c.start) })
+    }
         let body = self.block()?
-        return .ok(tree.Decl { span: self.from(first.start), name: tree.Name { text: "test", span: self.span(at) }, is_pub: false, doc, kind: .testing(tree.Test { title: self.inside(title), body }) })
+        return .ok(tree.Decl { span: self.from(first.start), name: tree.Name { text: "test", span: self.span(at) }, is_pub: false, doc, kind: .testing(tree.Test { title: self.inside(title), params, contracts, body }) })
     }
     match t.tag {
         .kw_fn | .kw_trusted | .kw_extern => self.function(first.start, is_pub, doc, true)

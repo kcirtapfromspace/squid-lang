@@ -67,8 +67,28 @@ fn test_case(mut s: sema.Sema, i: i64) !alloc !panic {
     let .testing(d) = t.decl.kind else { return }
     let ret = s.result_of(UNIT, s.error)
     let c = Ctx { s: sema.take(mut s), module: t.module, f: Frame { ret, is_test: true } }
+    c.push()
+    let params: Vec(i64) = []
+    for p in d.params {
+        let ty = c.resolve(p.ty.unwrap())
+        if p.is_mut || !c.s.sampleable(ty) { c.err("TYP_SAMPLE", p.name.span, "test inputs must be immutable values without functions, pointers or handles") }
+        params.push(c.declare(p.name.text, ty, .param, p.name.span))
+    }
+    let pre: Vec(tir.Node) = []
+    for k in d.contracts {
+        c.push()
+        c.f.in_contract = true
+        pre.push(c.expect(k.expr, BOOL))
+        c.f.in_contract = false
+        c.pop()
+        if c.f.effects != 0 { c.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses ${sema.show_effects(c.f.effects)}") }
+        c.f.effects = 0
+    }
     let body = c.block(d.body, UNIT)
-    c.s.tests[i].body = .some(c.f.finish("test \"${t.title}\"", [], body))
+    c.pop()
+    let checked = c.f.finish("test \"${t.title}\"", params, body)
+    checked.pre = pre
+    c.s.tests[i].body = .some(checked)
     s = c.s
 }
 

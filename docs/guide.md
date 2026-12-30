@@ -41,6 +41,21 @@ compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. 
 runs a program and says which functions and lines take the time and the memory, where a value was copied
 because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
 
+## Tests with inputs
+
+```squid
+test "an index points at an element" (xs: Vec(i64), i: i64)
+    requires 0 <= i && i < xs.len()
+{ assert(xs.contains(xs[i])) }
+```
+
+`squidc test` tries 100 inputs per parameterized test. It skips inputs that fail
+`requires` and reports when ten attempts per requested input are too few.
+A failure shows a smaller example and a command to repeat it. Use `--samples N`
+to change the count, `--seed HEX` to override the seed derived from the test's
+source, and `--json` for one object per test. Inputs can nest and recurse but
+cannot contain functions, pointers or handles such as a mutex.
+
 ## Statements
 
 One statement a line. No semicolons. A line goes on on the next one only if that is indented further
@@ -234,6 +249,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `explore` | shortest paths to broken rules, deadlocks and states with no route to a goal |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
