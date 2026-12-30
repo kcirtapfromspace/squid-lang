@@ -1,0 +1,42 @@
+/// What each region sold, from a CSV file with the columns region and amount: sales.sq examples/sales.csv
+import "std/csv"
+import "std/decimal"
+import "std/env"
+import "std/fs"
+
+struct Sum { region: str, amount: decimal.Decimal }
+
+/// Amounts are decimal numbers, so that no cent is lost. A bad one says in which line it is.
+fn sums(text: str) !alloc -> Result(Vec(Sum)) {
+    let total: HashMap(str, decimal.Decimal) = HashMap.new()
+    let zero = decimal.parse("0.00")?
+    for i, row in csv.rows(text)? {
+        let region = row.get("region").ok_or(error("there is no column `region`"))?
+        let amount = row.get("amount").ok_or(error("there is no column `amount`"))?
+        let value = decimal.parse(amount.trim()).context("record ${i + 1}, `${amount}`")?
+        total[region] = (total.get(region) ?? zero).add(value)?
+    }
+    let out = total.keys().map(|r| Sum { region: r, amount: total[r] })
+    out.sort_by(|a, b| a.amount.compare(b.amount) > 0)
+    .ok(out)
+}
+
+fn table(sums: Vec(Sum)) !alloc -> str {
+    let wide = sums.map(|s| s.region.count_chars()).max() ?? 0
+    sums.map(|s| s.region.pad_end(wide, " ") + s.amount.show().pad_start(12, " ")).join("\n")
+}
+
+fn main() !io !alloc !fs !proc -> Result(unit) {
+    let file = env.args().first().ok_or(error("sales.sq FILE"))?
+    .ok(print(table(sums(fs.read_text(file)?)?)))
+}
+
+test "cents add up, the largest first" {
+    let got = sums("region,item,amount\na,x,0.10\nb,\"y, z\",0.25\na,x,0.20\n")?
+    assert_eq(table(got), "a        0.30\nb        0.25")
+}
+
+test "a bad amount says where it is" {
+    let e = sums("region,amount\na,1.00\nb,1.O0\n").error()
+    assert(e.map(|e| e.show()).expect("an error").starts_with("record 2, `1.O0`"))
+}
