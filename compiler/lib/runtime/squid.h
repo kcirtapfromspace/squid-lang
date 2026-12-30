@@ -377,8 +377,9 @@ static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) { s
 _Noreturn void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len);
 /// `v.extend(more[from..to])` in one step. `more` may be `*v` itself.
 static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
-    int64_t len = sq_vec_len(more), n = to - from;
+    int64_t len = sq_vec_len(more);
     if (SQ_UNLIKELY(from < 0 || to > len || from > to)) sq_trap_slice(site, from, to, len);
+    int64_t n = to - from;
     if (n == 0) return;
     bool same = more == *v;
     sq_vec_own(v, n, t);

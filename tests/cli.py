@@ -29,6 +29,12 @@ def package(root, name, lib, toml=""):
 with tempfile.TemporaryDirectory() as tmp:
     tmp = pathlib.Path(tmp).resolve()
     ENV = dict(os.environ, SQUID_CACHE=str(tmp / "cache"), GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+    folder = tmp / "lib/std"
+    folder.mkdir(parents=True)
+    for file, name in (("main.sq", "_lz"), ("main.sq", "std/_lz"), ("xz.sq", "std/_lz")):
+        (folder / file).write_text(f'import "{name}"\nfn main() !io {{ print(_lz.log2(8)) }}\n')
+        error = squidc("check", file, cwd=folder, want=1)
+        check("internal module stays private", "IMP_NOT_FOUND" in error and "squidc fix" not in error, error)
     squidc("new", "app", cwd=tmp)
     app = tmp / "app"
     main = app / "src/main.sq"

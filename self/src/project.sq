@@ -159,16 +159,21 @@ pub fn Project.standard(mut self, name: str) !alloc !fs !panic -> Option(i64) {
 fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic -> Option(i64) {
     let package = self.modules[from].package
     if let .some(lib) = im.path.strip_prefix("std/") {
-        // `_name` is for the library alone.
-        let hidden = lib.starts_with("_") && package != 0 && !self.packages[package].is_std
-        if hidden || !LIBS.contains(lib) {
+        // Only embedded modules can import embedded helpers. When testing the
+        // library from disk, its modules use the helper beside them.
+        let internal = lib.starts_with("_") && package != 0
+        let known = LIBS.contains(lib)
+        if known && self.packages.len() > 1 && self.packages[1].is_std {
+            let importer = self.modules[from].name
+            if !internal || (package == 1 && importer.starts_with("std/") && LIBS.contains(importer[4..])) {
+                let file = join(self.packages[1].dir, lib + ".sq")
+                if let .some(id) = self.load(file, 1) { return .some(id) }
+            }
+        }
+        if internal || !known {
             let all = LIBS.filter(|x| !x.starts_with("_"))
             self.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `${lib}`; it has ${all.join(", ")}")
             return .none
-        }
-        if self.packages.len() > 1 && self.packages[1].is_std {
-            let file = join(self.packages[1].dir, lib + ".sq")
-            if let .some(id) = self.load(file, 1) { return .some(id) }
         }
         return self.standard(lib)
     }
@@ -186,7 +191,7 @@ fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic
     let name = im.path[..cut]
     let .some(dep) = self.manifests[package].dep(name) else {
         let local = fs.exists(join(here, im.path + ".sq"))
-        if local || LIBS.contains(im.path) {
+        if local || (!im.path.starts_with("_") && LIBS.contains(im.path)) {
             let text = if local { "\"./${im.path}\"" } else { "\"std/${im.path}\"" }
             let message = if local { "a file next to this one is" } else { "the standard library's is" }
             self.diags.add(diag.Diag { code: "IMP_NOT_FOUND", span: im.path_span, message: "${message} `${text}`", fix: .some(diag.Fix { span: im.path_span, text }) })
