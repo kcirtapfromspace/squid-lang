@@ -30,12 +30,21 @@ pub fn module(name: str, doc: str) !alloc -> markdown.Page {
                 }
                 sig = line
             } else { sig += "\n" + line }
+        } else if line == "" && prose.starts_with("    ") {
+            // An empty line in an example does not end it.
+            prose += "\n"
         } else if line == "" || line.starts_with("## ") {
             let section = markdown.render(prose + line)
             page.html += section.html
             page.headings.extend(section.headings)
             prose = ""
-        } else { prose += line + "\n" }
+        } else {
+            if prose.starts_with("    ") && !line.starts_with("    ") {
+                page.html += markdown.render(prose).html
+                prose = ""
+            }
+            prose += line + "\n"
+        }
     }
     page.html += markdown.render(prose).html
     page

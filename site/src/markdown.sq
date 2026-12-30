@@ -146,6 +146,14 @@ pub fn render(text: str) !alloc -> Page {
                 "output" | "prove" => if code == "" { "" } else { "<pre class=\"out\"><code>${said(code)}</code></pre>" }
                 _ => "<pre><code>${html.escape(code)}</code></pre>"
             }
+        } else if line.starts_with("    ") {
+            // An example in the comment of a module.
+            let code = line[4..] + "\n"
+            while i < lines.len() && (lines[i].trim() == "" || lines[i].starts_with("    ")) {
+                code += (lines[i].strip_prefix("    ") ?? "") + "\n"
+                i += 1
+            }
+            page.html += "<pre><code>${highlight.html(code.trim_end() + "\n")}</code></pre>"
         } else if line.starts_with("#") {
             let level = 1
             while level < 6 && level < line.len() && line.byte(level) == '#' { level += 1 }
@@ -203,4 +211,10 @@ test "tables and escaped code" {
     assert(p.html.contains("text-align: right"))
     assert(p.html.contains("&lt;x&gt;"))
     assert(p.html.contains("&lt;&amp;"))
+}
+
+test "indented code" {
+    let p = render("Text.\n\n    let a = 1\n\n    if a > 0 {\n        b()\n    }\n\nMore.")
+    assert_eq(p.html.split("<pre>").len(), 2)
+    assert(p.html.starts_with("<p>Text.</p>") && p.html.contains("        <") == false && p.html.contains("\n    ") && p.html.contains("<p>More.</p>"))
 }
