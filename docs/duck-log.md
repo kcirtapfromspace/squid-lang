@@ -18863,3 +18863,15 @@ Blood and in Squid. The last audit's fixes did not change them.
 The last page spends most of its time in SQLite. With Homebrew's SQLite instead of Apple's, Squid does 61 and 62.
 
 All 13 suites pass on the Mac. On Linux, the same with clang, and with gcc those that build programs of their own.
+
+### Corrections to this round
+
+- "Nobody was told what the others had found" holds for the first audits only. The two on the finished code were pointed
+  to the earlier fixes on purpose, to look for what was wrong in them.
+- Gemini's first audit, of `std/postgres`, was of code that Gemini had written too, in a separate session. Claude read it
+  as well, but nobody but Gemini and Claude has seen any part of this round.
+- With gcc on Linux, these ran on the final code: run, std, cli, docs, flow, fuzz, profile, http_stress and ws.
+  PostgreSQL, WebAssembly, regex and lsp ran there with clang only.
+- That the last fixes cost no speed comes from seven pairs in changing order: 181 and 181 at `/healthz` with 64 connections,
+  188 before and 183 after with 16. Single runs went from 125 to 241, so a loss of a few percent would not show.
+- Both fuzzers ran 1,500 new programs each on the final compiler, without a difference.
