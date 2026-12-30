@@ -481,20 +481,22 @@ pub fn Vec.sort_by_key<T, K: Ord>(mut self: Vec(T), key: fn(T) !any -> K) !alloc
 extern fn _order_by<K: Ord>(keys: Vec(K)) !alloc -> Vec(i64) from "squid"
 
 /// `before(a, b)` says whether `a` must come before `b`. Equal elements keep their order.
-pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc {
-    let all = self
-    let order = _order(self.len(), |a, b| before(all[a], all[b]))
-    all = []
-    self._reorder(order)
-}
+pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc { self._reorder(_order(self, before)) }
 
-/// A merge sort of the numbers below `n`.
-fn _order(n: i64, before: fn(i64, i64) !any -> bool) !alloc -> Vec(i64) {
+/// The numbers of the elements in order: runs of eight by insertion, then merges, passing over those in order.
+fn _order<T>(all: Vec(T), before: fn(T, T) !any -> bool) !alloc -> Vec(i64) {
+    let n = all.len()
     let from: Vec(i64) = []
     from.reserve(n)
-    for i in 0..n { from.push(i) }
+    for i in 0..n {
+        let j = i
+        while j % 8 > 0 && before(all[i], all[from[j - 1]]) { j -= 1 }
+        from.push(i)
+        for k in 0..i - j { from[i - k] = from[i - k - 1] }
+        from[j] = i
+    }
     let to = from
-    let width = 1
+    let width = 8
     while width < n {
         let start = 0
         while start < n {
@@ -502,8 +504,11 @@ fn _order(n: i64, before: fn(i64, i64) !any -> bool) !alloc -> Vec(i64) {
             let end = min(start + 2 * width, n)
             let i = start
             let j = middle
+            let done = middle >= end || !before(all[from[middle]], all[from[middle - 1]])
             for k in start..end {
-                if i < middle && (j >= end || !before(from[j], from[i])) {
+                if done {
+                    to[k] = from[k]
+                } else if i < middle && (j >= end || !before(all[from[j]], all[from[i]])) {
                     to[k] = from[i]
                     i += 1
                 } else {

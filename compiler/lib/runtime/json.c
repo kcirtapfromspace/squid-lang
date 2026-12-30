@@ -11,6 +11,8 @@ typedef struct {
     SqStr input, message, path;
     int64_t pos, count, cap;
     JsonToken *tokens;
+    /// The type found to be `json.Value`, so that its names are compared once.
+    const SqType *dynamic;
 } Json;
 
 static bool json_fail(Json *j, const char *message) {
@@ -329,7 +331,9 @@ static bool json_map(Json *j, int64_t i, SqMap **out, const SqType *t) {
 
 static bool json_enum(Json *j, int64_t i, void *p, const SqType *t, int c) {
     JsonToken *a = j->tokens;
-    if (json_option(t)) {
+    bool dynamic = t == j->dynamic || json_dynamic(t);
+    if (dynamic) j->dynamic = t;
+    if (!dynamic && json_option(t)) {
         if (c == 'n') {
             *(int32_t *)p = 1;
             return true;
@@ -337,7 +341,7 @@ static bool json_enum(Json *j, int64_t i, void *p, const SqType *t, int c) {
         const SqField *f = t->variants->fields;
         return json_read(j, i, json_slot(p, f), f->type);
     }
-    if (json_dynamic(t)) {
+    if (dynamic) {
         int64_t num;
         int tag = c == 'n'                      ? 0
                   : c == 't' || c == 'f'        ? 1
@@ -472,6 +476,7 @@ typedef struct {
     SqStr out;
     bool pretty;
     const char *error;
+    const SqType *dynamic;
 } JsonWriter;
 
 static void json_char(JsonWriter *w, char c) {
@@ -523,7 +528,9 @@ static void json_write(JsonWriter *w, const void *p, const SqType *t, int depth)
     if (w->error) return;
     if (t->kind == SQ_ENUM) {
         const SqVariant *v = t->variants + *(const int32_t *)p;
-        if (json_dynamic(t) || json_option(t)) {
+        bool dynamic = t == w->dynamic || json_dynamic(t);
+        if (dynamic) w->dynamic = t;
+        if (dynamic || json_option(t)) {
             if (!v->n) return sq_str_append(&w->out, SQ_LIT("null"));
             return json_write(w, sq_field(p, v->fields), v->fields->type, depth);
         }

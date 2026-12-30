@@ -194,6 +194,16 @@ const Gen = struct {
         return info.is_extern and std.mem.eql(u8, info.full_name, "Vec.len");
     }
 
+    /// What gives the next piece of a text, when a loop goes through `text.words()` and the like. It then needs no list.
+    fn pieces(g: *Gen, iter: *const Node) ?[]const u8 {
+        if (iter.kind != .call) return null;
+        const info = g.s.fns.items[g.s.insts.items[iter.kind.call.inst].fn_];
+        if (info.module != 0) return null;
+        const names = [_][2][]const u8{ .{ "str.words", "sq_next_word" }, .{ "str.lines", "sq_next_line" }, .{ "str.split", "sq_next_part" }, .{ "str.chars", "sq_next_char" } };
+        for (names) |x| if (std.mem.eql(u8, info.full_name, x[0])) return x[1];
+        return null;
+    }
+
     fn once(g: *Gen, name: []const u8) bool {
         return !(g.helpers.getOrPut(g.a, name) catch oom()).found_existing;
     }
@@ -1671,31 +1681,51 @@ const Fun = struct {
             .for_each => |r| {
                 f.line("{{", .{});
                 f.pushFrame();
-                var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
-                if (!it.cheap) it = f.alias(it);
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) == .vec) f.cName(r.first.?) else f.temp();
-                // The body does not change what it goes through.
-                const len = f.temp();
-                f.line("int64_t {s} = {s}({s});", .{ len, if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len", it.code });
-                switch (g.s.types.kind(r.iter.ty)) {
-                    .vec => |e| if (r.second) |x| {
-                        const data = f.temp();
-                        f.line("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
-                        f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
-                    },
-                    .map => |m| {
-                        if (r.first) |x| f.text[x] = g.fmt("(*({s} *)sq_map_key({s}, {s}))", .{ g.cType(m.key), it.code, i });
-                        if (r.second) |x| f.text[x] = g.fmt("(*({s} *)sq_map_value({s}, {s}))", .{ g.cType(m.value), it.code, i });
-                    },
-                    else => unreachable,
+                var more: []const u8 = undefined;
+                if (g.pieces(r.iter)) |next| {
+                    const args = r.iter.kind.call.args;
+                    var from: []const u8 = "";
+                    for (args, 0..) |x, j| {
+                        const later: []const *const Node = if (j + 1 < args.len) &.{ args[j + 1].node, r.body } else &.{r.body};
+                        var v = f.steady(x.node, f.expr(x.node), later);
+                        if (!v.cheap) v = f.alias(v);
+                        from = g.fmt("{s}{s}, ", .{ from, v.code });
+                    }
+                    // A piece is borrowed from the text, as an element is from its list.
+                    const at = f.temp();
+                    const piece = f.temp();
+                    f.line("int64_t {s} = 0;", .{at});
+                    f.line("SqStr {s};", .{piece});
+                    if (r.second) |x| f.text[x] = piece;
+                    more = g.fmt("{s}({s}&{s}, &{s})", .{ next, from, at, piece });
+                } else {
+                    var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
+                    if (!it.cheap) it = f.alias(it);
+                    // The body does not change what it goes through.
+                    const len = f.temp();
+                    f.line("int64_t {s} = {s}({s});", .{ len, if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len", it.code });
+                    switch (g.s.types.kind(r.iter.ty)) {
+                        .vec => |e| if (r.second) |x| {
+                            const data = f.temp();
+                            f.line("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                            f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
+                        },
+                        .map => |m| {
+                            if (r.first) |x| f.text[x] = g.fmt("(*({s} *)sq_map_key({s}, {s}))", .{ g.cType(m.key), it.code, i });
+                            if (r.second) |x| f.text[x] = g.fmt("(*({s} *)sq_map_value({s}, {s}))", .{ g.cType(m.value), it.code, i });
+                        },
+                        else => unreachable,
+                    }
+                    more = g.fmt("{s} < {s}", .{ i, len });
                 }
                 const seen = f.look(&.{ r.first, r.second }, &.{}, r.invariants, r.body);
                 if (r.invariants.len == 0) {
-                    f.line("for (int64_t {s} = 0; {s} < {s}; {s}++) {{", .{ i, i, len, i });
+                    f.line("for (int64_t {s} = 0; {s}; {s}++) {{", .{ i, more, i });
                 } else {
                     f.line("for (int64_t {s} = 0;; {s}++) {{", .{ i, i });
                     for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
-                    f.line("if ({s} >= {s}) break;", .{ i, len });
+                    f.line("if (!({s})) break;", .{more});
                 }
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();

@@ -1164,6 +1164,20 @@ fn web_store_val(mut out: str, base: web.Base, expr: str) !alloc {
     }
 }
 
+/// What gives the next piece of a text, when a loop goes through `text.words()` and the like. It then needs no list.
+fn Gen.pieces(self, iter: tir.Node) -> str {
+    let .call(id, _) = iter.kind else { return "" }
+    let info = self.s.fns[self.s.insts[id].func]
+    if info.module != 0 { return "" }
+    match info.full_name {
+        "str.words" => "sq_next_word"
+        "str.lines" => "sq_next_line"
+        "str.split" => "sq_next_part"
+        "str.chars" => "sq_next_char"
+        _ => ""
+    }
+}
+
 /// `Vec.len`.
 fn Gen.is_len(self, inst: i64) -> bool {
     let info = self.s.fns[self.s.insts[inst].func]
@@ -2173,43 +2187,63 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
         .each(first, second, iter, inv, body) => {
             self.line(g, "{")
             self.push_frame()
-            let iter_ev = self.expr(mut g, iter)
-            let it = self.steady(mut g, iter, iter_ev, [body])
-            if !it.cheap { it = self.alias(mut g, it) }
             let iter_kind = g.s.types.kind(iter.ty)
             let is_vec = match iter_kind { .vec(_) => true, _ => false }
             let i = if let .some(f_id) = first && is_vec { self.c_name(f_id) } else { self.temp() }
-            // The body does not change what it goes through.
-            let len = self.temp()
-            self.line(g, "int64_t ${len} = ${if is_vec { "sq_vec_len" } else { "sq_map_len" }}(${it.code});")
-            match iter_kind {
-                .vec(e) => {
-                    if let .some(x) = second {
-                        let ec = g.c_type(e)
-                        let data = self.temp()
-                        self.line(g, "${ec} *${data} = sq_vec_data(${it.code});")
-                        self.text[x] = "${data}[${i}]"
-                    }
+            let more = ""
+            let next = g.pieces(iter)
+            if !next.is_empty() && let .call(_, args) = iter.kind {
+                let from = ""
+                for j, x in args {
+                    let ev = self.expr(mut g, x.node)
+                    let v = self.steady(mut g, x.node, ev, if j + 1 < args.len() { [args[j + 1].node, body] } else { [body] })
+                    if !v.cheap { v = self.alias(mut g, v) }
+                    from += "${v.code}, "
                 }
-                .map(k, v) => {
-                    if let .some(x) = first {
-                        let kc = g.c_type(k)
-                        self.text[x] = "(*(${kc} *)sq_map_key(${it.code}, ${i}))"
+                // A piece is borrowed from the text, as an element is from its list.
+                let at = self.temp()
+                let piece = self.temp()
+                self.line(g, "int64_t ${at} = 0;")
+                self.line(g, "SqStr ${piece};")
+                if let .some(x) = second { self.text[x] = piece }
+                more = "${next}(${from}&${at}, &${piece})"
+            } else {
+                let iter_ev = self.expr(mut g, iter)
+                let it = self.steady(mut g, iter, iter_ev, [body])
+                if !it.cheap { it = self.alias(mut g, it) }
+                // The body does not change what it goes through.
+                let len = self.temp()
+                self.line(g, "int64_t ${len} = ${if is_vec { "sq_vec_len" } else { "sq_map_len" }}(${it.code});")
+                match iter_kind {
+                    .vec(e) => {
+                        if let .some(x) = second {
+                            let ec = g.c_type(e)
+                            let data = self.temp()
+                            self.line(g, "${ec} *${data} = sq_vec_data(${it.code});")
+                            self.text[x] = "${data}[${i}]"
+                        }
                     }
-                    if let .some(x) = second {
-                        let vc = g.c_type(v)
-                        self.text[x] = "(*(${vc} *)sq_map_value(${it.code}, ${i}))"
+                    .map(k, v) => {
+                        if let .some(x) = first {
+                            let kc = g.c_type(k)
+                            self.text[x] = "(*(${kc} *)sq_map_key(${it.code}, ${i}))"
+                        }
+                        if let .some(x) = second {
+                            let vc = g.c_type(v)
+                            self.text[x] = "(*(${vc} *)sq_map_value(${it.code}, ${i}))"
+                        }
                     }
+                    _ => panic("unexpected for-each target")
                 }
-                _ => panic("unexpected for-each target")
+                more = "${i} < ${len}"
             }
             let seen = self.look(mut g, [first, second], [], inv, body)
             if inv.is_empty() {
-                self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}; ${i}++) {")
+                self.line(g, "for (int64_t ${i} = 0; ${more}; ${i}++) {")
             } else {
                 self.line(g, "for (int64_t ${i} = 0;; ${i}++) {")
                 for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
-                self.line(g, "if (${i} >= ${len}) break;")
+                self.line(g, "if (!(${more})) break;")
             }
             self.loops.push(self.frames.len())
             self.push_frame()

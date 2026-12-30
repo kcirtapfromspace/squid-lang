@@ -151,6 +151,8 @@ typedef struct {
     SqFree *free[SQ_SMALL / 16];
     /// How many more may wait.
     uint32_t room[SQ_SMALL / 16];
+    /// How many went back to `malloc` since it last had to be asked, and how much the room may still grow for that.
+    uint32_t spilled[SQ_SMALL / 16], spare[SQ_SMALL / 16];
     /// How deep `sq_free_deep` is, and what waits for it to come back up.
     int depth;
     SqLater *later;
@@ -166,18 +168,20 @@ static inline SqPool *sq_pool(void) {
 }
 
 /// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`.
-#if defined(SQ_LEAKS) || defined(SQ_TSAN) || defined(SQ_PROFILE)
+#if defined(SQ_LEAKS) || defined(SQ_TSAN)
 // The tools want to see every block. That sizes agree is checked here.
 #define sq_block(n) sq_alloc(n)
 #define sq_block_grow(p, n) sq_realloc(p, n)
 void sq_block_free(void *p, size_t n);
 #else
+void *sq_block_new(SqPool *p, size_t k);
 static inline void *sq_block(size_t n) {
     if (SQ_UNLIKELY(n > SQ_SMALL)) return sq_alloc(n);
     SqPool *p = sq_pool();
     size_t k = (n - 1) / 16;
     SqFree *b = p->free[k];
-    if (SQ_UNLIKELY(!b)) return sq_alloc((k + 1) * 16);
+    if (SQ_UNLIKELY(!b)) return sq_block_new(p, k);
+    sq_profile_note(SQ_ALLOC, (int64_t)n, 1 << 18);
     p->free[k] = b->next;
     p->room[k]++;
     return b;
@@ -193,6 +197,7 @@ static inline void sq_block_free(void *block, size_t n) {
             p->free[k] = b;
             return;
         }
+        p->spilled[k]++;
     }
     free(block);
 }
@@ -295,7 +300,9 @@ static inline void sq_str_retain(SqStr s) { sq_retain(s.buf); }
 static inline void sq_str_drop(SqStr s) {
     if (s.buf && sq_release(s.buf)) sq_block_free(s.buf, sizeof(SqStrBuf) + (size_t)((SqStrBuf *)s.buf)->cap);
 }
-static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0); }
+/// Whether `n` bytes are the same. Most texts are short, and a call to `memcmp` costs more than they do.
+bool sq_bytes_eq(const char *a, const char *b, size_t n);
+static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || sq_bytes_eq(a.ptr, b.ptr, (size_t)a.len)); }
 int sq_str_cmp(SqStr a, SqStr b);
 uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
 SqStr sq_str_new(const char *p, int64_t n);
@@ -344,35 +351,26 @@ static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
     v->cap = cap;
     return v;
 }
+/// What `sq_vec_own` does when there is something to do.
+void sq_vec_make(SqVec **v, int64_t extra, const SqType *t);
 /// Makes `*v` the only holder of its elements, with room for `extra` more.
 static inline void sq_vec_own(SqVec **v, int64_t extra, const SqType *t) {
     SqVec *x = *v;
-    if (!x) {
-        if (extra) *v = sq_vec_with(extra < 4 ? 4 : extra, t);
-        return;
-    }
-    if (SQ_UNLIKELY(!sq_unique(&x->h))) {
-        int64_t cap = x->len + extra;
-        *v = sq_vec_copy(x, extra && cap < x->len * 2 ? x->len * 2 : cap, t);
-        sq_vec_drop(x, t);
-    } else if (SQ_UNLIKELY(x->len + extra > x->cap)) {
-        uint32_t sz = t->size ? t->size : 1;
-        uint64_t max = (SIZE_MAX - sizeof(SqVec)) / sz;
-        int64_t need = x->len + extra;
-        if (SQ_UNLIKELY(need < 0 || (uint64_t)need > max)) sq_trap(sq_site, "out of memory");
-        int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
-        if ((uint64_t)cap > max) cap = (int64_t)max;
-        x = sq_block_grow(x, sizeof(SqVec) + (size_t)cap * t->size);
-        x->cap = cap;
-        *v = x;
-    }
+    if (x ? SQ_UNLIKELY(!sq_unique(&x->h) || extra > x->cap - x->len) : extra != 0) sq_vec_make(v, extra, t);
 }
-/// Takes over the element.
-static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) {
-    sq_vec_own(v, 1, t);
-    memcpy((*v)->data + (*v)->len * t->size, elem, t->size);
-    (*v)->len++;
+/// Takes over the element, of `size` bytes: a number that the C compiler knows, so that it stores instead of calling `memcpy`.
+static inline __attribute__((always_inline)) void sq_vec_put(SqVec **v, const void *elem, const SqType *t, size_t size) {
+    SqVec *x = *v;
+    if (SQ_UNLIKELY(!x || !sq_unique(&x->h) || x->len == x->cap)) {
+        sq_vec_make(v, 1, t);
+        x = *v;
+    }
+    memcpy(x->data + x->len * (int64_t)size, elem, size);
+    x->len++;
 }
+static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) { sq_vec_put(v, elem, t, t->size); }
+/// In a program the element is a variable of its type.
+#define sqx_Vec_push(v, elem, t) sq_vec_put(v, elem, t, sizeof *(elem))
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
     return (void *)(v->data + i * size);
@@ -407,8 +405,8 @@ typedef struct {
     SqHdr h;
     int64_t len;
     int64_t cap;
-    /// Room for `mask + 1` entry numbers, -1 when free.
-    int32_t *index;
+    /// `mask + 1` slots: the entry's number plus one, and above it 32 bits of its key's hash. 0 is a free one.
+    uint64_t *index;
     int64_t mask;
     uint32_t value_at;
     uint32_t stride;
@@ -417,8 +415,16 @@ typedef struct {
 } SqMap;
 
 void sq_map_free(void *m, const SqType *k);
-/// The entry's number, or -1.
-int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k);
+/// The entry's number, or -1. `pure`, so that asking twice in a row looks once.
+__attribute__((pure)) int64_t sq_map_find_str(const SqMap *m, const SqStr *key);
+__attribute__((pure)) int64_t sq_map_find_64(const SqMap *m, const uint64_t *key);
+__attribute__((pure)) int64_t sq_map_find_any(const SqMap *m, const void *key, const SqType *k);
+static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+    if (!m || m->len == 0) return -1;
+    if (k->kind == SQ_STR) return sq_map_find_str(m, key);
+    if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_find_64(m, key);
+    return sq_map_find_any(m, key, k);
+}
 /// Takes over key and value.
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
 bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
@@ -501,6 +507,14 @@ typedef struct {
     const SqType *type;
     char value[] __attribute__((aligned(16)));
 } SqMutex;
+
+// ---- loops over `text.words()` and the like: one piece after the other
+
+/// `at` is where to go on, 0 at first. The pieces are borrowed: they hold no count of their own.
+bool sq_next_word(SqStr s, int64_t *at, SqStr *out);
+bool sq_next_line(SqStr s, int64_t *at, SqStr *out);
+bool sq_next_char(SqStr s, int64_t *at, SqStr *out);
+bool sq_next_part(SqStr s, SqStr separator, int64_t *at, SqStr *out);
 
 // ---- arithmetic: checked, with the trap out of the way
 // `<<` on a signed number is a product, and has to fit; on an unsigned one it moves bits, some of them out.
