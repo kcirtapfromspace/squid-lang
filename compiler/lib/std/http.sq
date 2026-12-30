@@ -159,6 +159,37 @@ pub fn upgrade(headers: Vec(Header), takeover: handle) -> Reply {
     Reply { status: 101, headers, _takeover: .some(takeover) }
 }
 
+/// A reply that goes out while it is made. Copies share the connection.
+pub struct Stream { _h: handle }
+
+extern fn _stream(f: fn(handle) !any) !alloc -> handle from "squid"
+extern fn _stream_write(h: handle, bytes: Vec(u8)) !net -> i64 from "squid"
+extern fn _stream_wait(h: handle, seconds: f64) !net -> bool from "squid"
+
+/// Sends the bytes now, together even when other threads write too. Empty writes send nothing.
+/// An error means the stream is over. A write without progress for Server.idle seconds fails.
+pub fn Stream.write(self: Stream, bytes: Vec(u8)) !alloc !net -> Result(unit, net.NetError) {
+    let code = _stream_write(self._h, bytes)
+    if code != 0 { return .err(net.NetError { doing: "write", kind: code, message: _message(code) }) }
+    .ok
+}
+
+/// Sends UTF-8 now.
+pub fn Stream.write_text(self: Stream, text: str) !alloc !net -> Result(unit, net.NetError) {
+    self.write(text.bytes())
+}
+
+/// Waits up to seconds. Returns false as soon as the client leaves or the server stops.
+pub fn Stream.wait(self: Stream, seconds: f64) !net -> bool { _stream_wait(self._h, seconds) }
+
+/// A reply for one connection. The server calls write on its own thread unless the request is HEAD
+/// or the status has no body. Each write is one HTTP/1.1 chunk. HTTP/1.0 gets the bytes directly.
+/// The connection closes when write returns.
+pub fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc -> Reply {
+    let t = _stream(|h| write(Stream { _h: h }))
+    Reply { status, headers, _takeover: .some(t) }
+}
+
 /// Server settings. idle is in seconds and also limits the time to read a head.
 pub struct Server {
     host: str = "0.0.0.0"
@@ -174,7 +205,7 @@ pub struct Service { _h: handle, _port: i64 }
 extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
-extern fn _reply_upgrade<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
+extern fn _reply_takeover<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
 extern fn _run<H>(h: handle, fields: Vec(H), f: fn(str, str, Vec(H), Vec(u8)) !any -> handle) !net !alloc -> i64 from "squid"
 extern fn _message(code: i64) !alloc -> str from "squid"
 
@@ -202,7 +233,7 @@ pub fn Service.run(self: Service, handler: fn(Incoming) !any -> Reply) !net !all
     let code = _run(self._h, fields, |method, target, headers, body| {
         let r = handler(_incoming(method, target, headers, body))
         match r._takeover {
-            .some(t) => _reply_upgrade(r.status, r.headers, t)
+            .some(t) => _reply_takeover(r.status, r.headers, t)
             .none => _reply(r.status, r.headers, r.body)
         }
     })

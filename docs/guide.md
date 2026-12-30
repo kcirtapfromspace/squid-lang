@@ -220,7 +220,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 |---|---|
 | `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
 | `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
-| `http` `net` `url` | HTTP(S) client and server, TCP |
+| `http` `net` `url` | HTTP(S) client and server, TCP. Use `http.stream` to send a reply a piece at a time. Each `write` or `write_text` goes out at once. The connection closes when the writer returns. |
 | `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |

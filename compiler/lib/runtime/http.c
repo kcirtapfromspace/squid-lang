@@ -270,10 +270,12 @@ static void http_reply_drop(SqHandle *h) {
     sq_handle_drop(r->takeover);
     free(h);
 }
+static bool http_is_stream(SqHandle *);
 static SqHandle *http_make_reply(int64_t status, SqVec *fields, SqVec *body, SqHandle *takeover, const SqType *t) {
     HttpReply *r = sq_handle_new(sizeof *r, http_reply_drop);
     r->status = 500;
-    if (takeover ? status != 101 : (status < 200 || status > 599)) return &r->h;
+    bool upgrade = takeover && !http_is_stream(takeover);
+    if (upgrade ? status != 101 : (status < 200 || status > 599)) return &r->h;
     for (int64_t i = 0; i < sq_vec_len(fields); i++) {
         char *f = fields->data + i * t->size;
         if (http_eq(*(SqStr *)(f + t->fields[0].offset), "Connection") &&
@@ -298,7 +300,7 @@ static SqHandle *http_make_reply(int64_t status, SqVec *fields, SqVec *body, SqH
 static SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t) {
     return http_make_reply(status, fields, body, NULL, t);
 }
-static SqHandle *sqx_http__reply_upgrade(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t) {
+static SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t) {
     return http_make_reply(status, fields, NULL, takeover, t);
 }
 static void http_server_drop(SqHandle *h) {
@@ -419,20 +421,28 @@ static const char *http_reason(int status) {
     }
 }
 /// True for the first caller. A handler can give the same reply twice, but only one connection can have it.
-static bool http_takeover_claim(SqHandle *);
+static bool http_takeover_claim(SqHandle *, bool);
 static void http_response(HttpConn *c, int status, HttpReply *r) {
     HttpRequest *q = &c->req;
-    bool upgrade = r && r->takeover && status == 101 && !q->old;
-    if (upgrade && !http_takeover_claim(r->takeover)) {
-        upgrade = false;
-        status = 500;
-        r = NULL;
-    } else if (r && r->takeover && !upgrade) {
+    bool stream = r && r->takeover && http_is_stream(r->takeover);
+    bool upgrade = r && r->takeover && !stream;
+    bool has_body = status != 204 && status != 304;
+    if (upgrade && q->old) {
         status = 426;
         r = NULL;
+        upgrade = false;
+    } else if (upgrade || (stream && has_body && !q->head)) {
+        if (http_takeover_claim(r->takeover, q->old)) {
+            c->takeover = r->takeover;
+            sq_retain(&c->takeover->h);
+        } else {
+            status = 500;
+            r = NULL;
+            upgrade = stream = false;
+        }
     }
     c->linger = !r;
-    c->closing = !upgrade && (!r || r->close || q->close || (q->old && !q->keep));
+    c->closing = !upgrade && (stream || !r || r->close || q->close || (q->old && !q->keep));
     time_t now = time(NULL);
     static _Thread_local time_t last;
     static _Thread_local char date[64];
@@ -449,12 +459,10 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
     SqVec *body = r ? r->body : NULL;
     if (upgrade) {
         sq_str_append(&c->out, SQ_LIT("Connection: Upgrade\r\n"));
-        sq_handle_drop(c->takeover);
-        c->takeover = r->takeover;
-        sq_retain(&c->takeover->h);
-        body = NULL;
     } else {
-        if (status != 204 && status != 304) {
+        if (stream) {
+            if (has_body && !q->old) sq_str_append(&c->out, SQ_LIT("Transfer-Encoding: chunked\r\n"));
+        } else if (has_body) {
             sq_str_append(&c->out, SQ_LIT("Content-Length: "));
             sq_show_i64(&c->out, sq_vec_len(body));
             sq_str_append(&c->out, SQ_LIT("\r\n"));
@@ -813,7 +821,6 @@ static SqHandle *http_takeover_new(void *ctx,
     t->drop = drop;
     return &t->h;
 }
-static bool http_takeover_claim(SqHandle *h) { return !atomic_exchange(&((HttpTakeover *)h)->started, true); }
 struct HttpTakeovers {
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
@@ -1005,6 +1012,162 @@ static void http_takeovers_free(HttpServer *s) {
     pthread_mutex_destroy(&ts->lock);
     free(ts);
     s->takeovers = NULL;
+}
+
+// ---- streamed replies
+
+// A copy may outlive the callback. The writer owns the socket until it wakes all
+// waiters with shutdown and takes the wait lock exclusively to retire both fds.
+typedef struct {
+    SqHandle h;
+    pthread_mutex_t write;
+    pthread_rwlock_t wait;
+    atomic_bool ended;
+    HttpTakeover *owner;
+    SqFn writer;
+    int stop_fd;
+    bool old;
+} HttpStream;
+
+static void http_stream_drop(SqHandle *h) {
+    HttpStream *s = (void *)h;
+    pthread_mutex_destroy(&s->write);
+    pthread_rwlock_destroy(&s->wait);
+    free(s);
+}
+
+// No next request on this connection. Read past pipelined bytes to see EOF.
+static bool http_stream_alive(HttpStream *s) {
+    if (s->ended || http_stopping(s->owner->server)) return false;
+    char discard[4096];
+    ssize_t n = recv(s->owner->fd, discard, sizeof discard, 0);
+    return n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR));
+}
+
+static bool sqx_http__stream_wait(SqHandle *h, double seconds) {
+    HttpStream *s = (void *)h;
+    int64_t until = http_now() + (int64_t)ceil(fmin(fmax(seconds, 0), 1e9) * 1000);
+    pthread_rwlock_rdlock(&s->wait);
+    bool alive = false;
+    while (http_stream_alive(s)) {
+        int64_t left = until - http_now();
+        if (left <= 0) {
+            alive = true;
+            break;
+        }
+        struct pollfd p[] = {{s->owner->fd, POLLIN, 0}, {s->stop_fd, POLLIN, 0}};
+        if (poll(p, 2, left > INT_MAX ? INT_MAX : (int)left) < 0 && errno != EINTR) break;
+        if (p[1].revents) break;
+    }
+    pthread_rwlock_unlock(&s->wait);
+    return alive;
+}
+
+static int http_stream_send(HttpStream *s, const char *data, size_t len) {
+    if (!http_stream_alive(s)) return EPIPE;
+    char size[32];
+    int n = snprintf(size, sizeof size, "%zx\r\n", len);
+    struct iovec v[] = {{size, (size_t)n}, {(char *)data, len}, {"\r\n", 2}};
+    int end = s->old ? 2 : 3;
+    int fd = s->owner->fd, idle = s->owner->server->idle;
+    int pending = 0;
+    int64_t until = http_now() + idle;
+    for (int i = s->old ? 1 : 0; i < end;) {
+        if (http_stopping(s->owner->server)) return EPIPE;
+        ssize_t sent = writev(fd, v + i, end - i);
+        if (sent > 0) {
+            until = http_now() + idle;
+            pending = 0;
+            while (i < end && (size_t)sent >= v[i].iov_len) sent -= v[i++].iov_len;
+            if (i < end) {
+                v[i].iov_base = (char *)v[i].iov_base + sent;
+                v[i].iov_len -= sent;
+            }
+            continue;
+        }
+        if (!sent) return EPIPE;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN) return errno;
+        int64_t left = until - http_now();
+        if (!pending) pending = net_unsent(fd);
+        if (left <= 0) {
+            // As for ordinary replies, count progress within the kernel send buffer.
+            int now = net_unsent(fd);
+            if (now >= pending) return ETIMEDOUT;
+            pending = now;
+            until = http_now() + idle;
+            continue;
+        }
+        struct pollfd p[] = {{fd, POLLIN | POLLOUT, 0}, {s->stop_fd, POLLIN, 0}};
+        if (poll(p, 2, (int)left) < 0 && errno != EINTR) return errno;
+        if (p[1].revents || (p[0].revents && !http_stream_alive(s))) return EPIPE;
+    }
+    return 0;
+}
+
+static int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes) {
+    HttpStream *s = (void *)h;
+    pthread_mutex_lock(&s->write);
+    int e;
+    if (sq_vec_len(bytes)) e = http_stream_send(s, bytes->data, bytes->len);
+    else e = http_stream_alive(s) ? 0 : EPIPE;
+    if (e && !s->ended) {
+        s->ended = true;
+        shutdown(s->owner->fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&s->write);
+    return e;
+}
+
+static void http_stream_cut(void *ctx) {
+    HttpStream *s = ctx;
+    pthread_rwlock_rdlock(&s->wait);
+    if (!s->ended) shutdown(s->owner->fd, SHUT_RDWR);
+    pthread_rwlock_unlock(&s->wait);
+}
+
+static void http_stream_run(void *ctx, int fd, const char *extra, int64_t extra_len, int stop_fd) {
+    HttpStream *s = ctx;
+    s->stop_fd = stop_fd;
+    sq_str_drop(s->owner->extra);
+    s->owner->extra = SQ_LIT("");
+    if (!http_stopping(s->owner->server))
+        ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
+    pthread_mutex_lock(&s->write);
+    if (!s->old && !s->ended) http_stream_send(s, "", 0);
+    // Send the FIN before closing with unread pipelined input.
+    shutdown(fd, SHUT_WR);
+    s->ended = true;
+    shutdown(fd, SHUT_RD);
+    pthread_rwlock_wrlock(&s->wait);
+    close(fd);
+    pthread_rwlock_unlock(&s->wait);
+    pthread_mutex_unlock(&s->write);
+}
+
+static void http_stream_release(void *ctx) {
+    HttpStream *s = ctx;
+    sq_fn_drop(s->writer);
+    sq_handle_drop(&s->h);
+}
+
+static SqHandle *sqx_http__stream(SqFn fn) {
+    HttpStream *s = sq_handle_new(sizeof *s, http_stream_drop);
+    pthread_mutex_init(&s->write, NULL);
+    pthread_rwlock_init(&s->wait, NULL);
+    s->writer = fn;
+    sq_retain((SqHdr *)fn.env);
+    SqHandle *h = http_takeover_new(s, http_stream_run, NULL, http_stream_cut, http_stream_release);
+    s->owner = (HttpTakeover *)h;
+    return h;
+}
+
+static bool http_is_stream(SqHandle *h) { return ((HttpTakeover *)h)->run == http_stream_run; }
+static bool http_takeover_claim(SqHandle *h, bool old) {
+    HttpTakeover *t = (void *)h;
+    if (atomic_exchange(&t->started, true)) return false;
+    if (http_is_stream(h)) ((HttpStream *)t->ctx)->old = old;
+    return true;
 }
 
 // ---- one connection

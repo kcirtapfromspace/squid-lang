@@ -123,6 +123,136 @@ test "permissions stay" {
 """
 
 
+STREAMS = """
+import "std/http"
+import "std/task"
+
+fn main() !io !net !alloc !panic !thread -> Result(unit) {
+    let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2, idle: 1.0 })?
+    let saved: task.Mutex(Option(http.Stream)) = task.Mutex.new(.none)
+    let waiter: task.Mutex(Option(task.Task(bool))) = task.Mutex.new(.none)
+    eprint(s.port())
+    s.run(|req| {
+        let path = req.path
+        let status = path[1..].to_i64() ?? 200
+        let fields = [http.Header { name: req.param("name") ?? "X-Test", value: "yes" }]
+        http.stream(status, fields, |out| {
+            if req.method == "HEAD" || status != 200 { panic("unexpected body") }
+            if path == "/slow" {
+                let data = "x".repeat(262144).bytes()
+                while out.write(data).is_ok() {}
+                eprint("blocked")
+                return
+            }
+            if path == "/share" {
+                saved.set(.some(out))
+                waiter.set(.some(task.spawn(|| out.wait(60.0))))
+                let writers = ["a", "b"].map(|x| task.spawn(|| {
+                    for _ in 0..10 { out.write_text(x.repeat(100000)).unwrap() }
+                }))
+                for w in writers { w.join() }
+                return
+            }
+            out.write_text("hello").unwrap()
+            if path == "/wait" {
+                assert(!out.wait(60.0))
+                assert(out.write_text("gone").is_err())
+                eprint("gone")
+                return
+            }
+            out.write([]).unwrap()
+            assert(out.wait(0.4))
+            out.write([0, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap()
+        })
+    })?
+    assert(!waiter.get().unwrap().join())
+    let old = saved.get().unwrap()
+    assert(!old.wait(1.0))
+    assert(old.write_text("late").is_err())
+    .ok
+}
+"""
+
+
+def chunk(f):
+    line = f.readline(32)
+    assert line.endswith(b"\r\n") and line[:-2] and all(
+        b in b"0123456789abcdefABCDEF" for b in line[:-2]), line
+    size = int(line[:-2], 16)
+    assert size <= 100000
+    data = f.read(size)
+    assert len(data) == size and f.read(2) == b"\r\n"
+    return data
+
+
+def streams(tmp):
+    source, binary = Path(tmp, "streams.sq"), Path(tmp, "streams")
+    source.write_text(STREAMS)
+    subprocess.run([SQUIDC, "build", "--sanitize", source, "-o", binary], check=True)
+
+    def start(c, f, path=b"", status=200, method=b"GET", version=b"1.1"):
+        c.sendall(method + b" /" + path + b" HTTP/" + version + b"\r\nHost: local\r\n\r\n")
+        assert f.readline().startswith(b"HTTP/" + version + b" " + str(status).encode() + b" ")
+        fields = []
+        while (line := f.readline()) != b"\r\n":
+            assert line
+            fields.append(line)
+        assert b"X-Test: yes\r\n" in fields and b"Connection: close\r\n" in fields
+        assert not any(line.lower().startswith(b"content-length:") for line in fields)
+        te = [line for line in fields if line.lower().startswith(b"transfer-encoding:")]
+        assert te == ([CHUNK] if version == b"1.1" and status == 200 else [])
+
+    with subprocess.Popen([binary], stderr=subprocess.PIPE, bufsize=0) as p:
+        try:
+            port = int(p.stderr.readline())
+            for version in (b"1.1", b"1.0"):
+                with connect(port) as c, c.makefile("rb", buffering=0) as f:
+                    start(c, f, version=version)
+                    assert (chunk(f) if version == b"1.1" else f.read(5)) == b"hello"
+                    c.sendall(GET)
+                    assert not select.select([c], [], [], 0.1)[0]
+                    tail = bytes([0, 255, *range(1, 10)])
+                    if version == b"1.1":
+                        assert chunk(f) == tail and chunk(f) == b""
+                        tail = b""
+                    assert f.read() == tail
+            for method, status in [(b"HEAD", 200), (b"GET", 204), (b"GET", 304)]:
+                with connect(port) as c, c.makefile("rb") as f:
+                    start(c, f, str(status).encode(), status, method)
+                    assert not f.read()
+            for name in [b"Date", b"transfer-encoding", b"Connection", b"Content-Length"]:
+                with connect(port) as c, c.makefile("rb") as f:
+                    c.sendall(GET.replace(b"/ ", b"/?name=" + name + b" "))
+                    assert reply(f, 500) == b""
+            with connect(port) as c, c.makefile("rb") as f:
+                start(c, f, b"share")
+                assert sorted(chunk(f) for _ in range(20)) == [b"a" * 100000] * 10 + [b"b" * 100000] * 10
+                assert chunk(f) == b"" and not f.read()
+            with connect(port) as c, c.makefile("rb") as f:
+                start(c, f, b"wait")
+                assert chunk(f) == b"hello"
+                c.sendall(GET)
+            assert select.select([p.stderr], [], [], 2)[0] and p.stderr.readline() == b"gone\n"
+            with connect(port) as c:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                before = time.monotonic()
+                c.sendall(GET.replace(b"/ ", b"/slow "))
+                assert select.select([p.stderr], [], [], 5)[0] and p.stderr.readline() == b"blocked\n"
+                assert time.monotonic() - before >= 0.9
+            with contextlib.ExitStack() as stack:
+                for _ in range(500):
+                    c = stack.enter_context(connect(port))
+                    f = stack.enter_context(c.makefile("rb"))
+                    start(c, f, b"wait")
+                    assert chunk(f) == b"hello"
+                p.terminate()
+                _, log = p.communicate(timeout=5)
+                assert p.returncode == 0 and log == b"gone\n" * 500, log[:500]
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
 def connect(port):
     return socket.create_connection(("127.0.0.1", port), timeout=6)
 
@@ -489,6 +619,7 @@ def main():
     if soft < 1024:
         resource.setrlimit(resource.RLIMIT_NOFILE, (1024, hard))
     with tempfile.TemporaryDirectory() as tmp:
+        streams(tmp)
         programs(tmp)
         slow(tmp)
         binary = os.path.join(tmp, "server")

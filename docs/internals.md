@@ -118,9 +118,16 @@ Every 50 ms a worker looks for others that have been busy for 20 ms, in a handle
 other connections. When the server stops, it still answers what has come, says `Connection: close`, and gives
 downloads and WebSockets ten seconds. Then it cuts them off, even while a handler runs on, and begins no new one.
 
-`http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
-thread owns it. `std/ws` is built on that. A thread costs little while it waits: a thousand open sockets take
-about 32 MB.
+`http.upgrade` (used by `std/ws`) and `http.stream` both take over a connection. Once the head is out, the
+worker forgets the descriptor and a new thread owns it. The accepting thread joins these threads as they
+finish. A thread costs little while it waits: a thousand open WebSockets take about 32 MB.
+
+A stream sends one HTTP/1.1 chunk per nonempty write, or just the bytes for HTTP/1.0. It says
+`Connection: close` and closes when the writer returns. HEAD, 204 and 304 need no writer. A lock keeps a
+whole chunk together. When the socket fills, the writer waits for progress for up to `Server.idle` seconds.
+Both the writer and `Stream.wait` watch the socket and the same stop pipe as WebSockets. They discard
+pipelined input to see when the client leaves. Stopping wakes both at once. As with WebSockets, the
+handler must return before its thread can join.
 
 A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
 send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again:
