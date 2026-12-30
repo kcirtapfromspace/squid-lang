@@ -150,6 +150,33 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
 .generations figcaption{max-width:19em;line-height:1.35;font-weight:640}
 .generations figcaption span{display:block;margin-top:5px;font-weight:430;font-size:15px}
 
+/* mistakes, and what becomes of them */
+.tiles{list-style:none;margin-block:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(34px,4vw,64px) clamp(24px,4vw,64px)}
+.tiles img{display:block;width:100%;max-width:400px;height:auto;margin-bottom:18px}
+.tiles h3{font-size:clamp(21px,1.9vw,28px);font-weight:760;font-stretch:114%;line-height:1.15;margin-bottom:8px}
+.tiles p{font-size:16.5px;line-height:1.45;margin-bottom:10px}
+.tiles pre{font-size:13.5px;white-space:pre-wrap;color:var(--ink);background:#f6f8f6;border-radius:9px;padding:7px 12px 8px;width:fit-content}
+.band.red a,.band.ink a{text-decoration-color:currentColor}
+.foot{margin-top:clamp(36px,4vw,60px)}.foot p{max-width:46em;margin:0}
+.top-first{align-items:start}
+.band.ink{--k:#e59bd3;--s:#7fd8cc;--n:#ffb56b;--c:#a79bbb;--t:#9fbcff;--v:#ff8fae}
+.band.ink .i{color:var(--pearl)}.band.ink .e-alloc.e{color:#aab6be}.band.ink .e-io.e{color:var(--yellow)}
+.band.ink .tabs>input:checked+label{background:var(--pearl);color:var(--ink);border-color:var(--pearl)}
+.checks{fill:none;stroke-linecap:round;display:block;width:100%;max-width:440px;height:auto;margin:4px 0 6px}
+.checks path{stroke:#74c9c0;stroke-width:36;animation:check .5s calc(var(--i)*.16s + .2s) both cubic-bezier(.3,1.5,.5,1)}
+.checks .bad,.states .bad{stroke:#ff5d8a}.checks .rest{stroke:#6d5b86;stroke-width:5;animation:none}
+.checks .bad{stroke-width:11;animation:knock 1.6s infinite alternate ease-in-out}
+.small-cells path{stroke-width:18}.small-cells .bad{stroke-width:20}
+@keyframes check{from{stroke-width:4}}@keyframes knock{from{stroke-width:9}to{stroke-width:24}}
+.said{white-space:pre-wrap;font-size:13.5px;line-height:1.5;color:var(--yellow);margin:12px 0 18px}
+.states{display:block;width:100%;max-width:620px;height:auto;fill:none;stroke-linecap:round;margin:6px 0 10px}
+.states .moves{stroke:#6d5b86;stroke-width:3}
+.states .good{stroke:#6d5b86;stroke-width:26}.states .seen{--w:34;stroke:#74c9c0}.states .bad{--w:46}.states .seen,.states .bad{stroke-width:var(--w)}
+.states .trail{fill:none;stroke:#74c9c0;stroke-width:9;stroke-dasharray:1;animation:trail 9s calc(var(--i)*1s) infinite both}
+.states .seen,.states .bad{animation:reach 9s calc(var(--i)*1s) infinite both}
+@keyframes trail{0%{stroke-dashoffset:1;opacity:1}10%,72%{stroke-dashoffset:0;opacity:1}78%,to{stroke-dashoffset:0;opacity:0}}
+@keyframes reach{0%,79%,to{stroke-width:14}5%,73%{stroke-width:var(--w)}}
+
 /* what comes into view opens, like the cells of a skin */
 @supports (animation-timeline:view()){
   h2 span{animation:arrive linear both;animation-timeline:view();animation-range:entry 20% cover 34%}
@@ -174,7 +201,7 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .try{height:960px}.live{height:calc((100vw - 2*var(--pad))*.452 + 130px)}
   .plans .plan:nth-child(3){display:none}
   .legend{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 14px}.legend li{flex-wrap:wrap;gap:0 10px;align-content:start}.legend b{min-width:0}.legend span{flex:1 0 100%;padding-left:44px}
-  .logs,.paintings,.pair,.generations{grid-template-columns:minmax(0,1fr)}
+  .logs,.paintings,.pair,.generations,.tiles{grid-template-columns:minmax(0,1fr)}
   .paintings img{max-width:480px}.print{max-width:280px}
   .log{white-space:pre-wrap;overflow-wrap:anywhere}
 }

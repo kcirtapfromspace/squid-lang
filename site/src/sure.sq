@@ -1,0 +1,266 @@
+//! What Squid does about mistakes, as pictures: memory that holds, and three ways to be sure. The texts under them
+//! come from recorded runs.
+import "std/fs"
+import "std/html"
+
+const HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" fill=\"none\" stroke-linecap=\"round\""
+const RED = "#c3174f"
+const PEARL = "#f6f8f6"
+const INK = "#24123a"
+const YELLOW = "#ffcf5c"
+
+/// A point in time as CSS writes it.
+fn at(t: f64) !alloc -> str { "${(t * 100.0).to_fixed(1)}%" }
+
+/// Cells at `points`, each `size` wide.
+fn cells(points: Vec(Vec(f64)), size: f64, more: str) !alloc -> str {
+    let shape = points.map(|p| "M${p[0].to_fixed(1)} ${p[1].to_fixed(1)}h0").join("")
+    "<path d=\"${shape}\" stroke-width=\"${size.to_fixed(1)}\" ${more}/>"
+}
+
+// ---- memory
+
+struct Tile { name: str, title: str, text: str, says: str = "", seconds: f64, style: str, body: str }
+
+/// A reader goes from cell to cell and is held where they end.
+fn past_the_end(says: str) !alloc -> Tile {
+    let row: Vec(Vec(f64)) = []
+    let steps = ""
+    for i in 0..6 {
+        let x = 44.0 * i.to_f64()
+        row.push([30.0 + x, 75.0])
+        steps += "${at(0.04 + 0.09 * i.to_f64())},${at(0.09 + 0.09 * i.to_f64())}{transform:translateX(${x}px)}"
+    }
+    let style = """
+        .look{stroke:${YELLOW};stroke-width:7;animation:look 7s infinite}
+        @keyframes look{0%{transform:none;opacity:0}3%{opacity:1}${steps}58%{transform:translateX(244px);stroke:${YELLOW}}61%{transform:translateX(226px);stroke:${INK}}64%,92%{transform:translateX(232px);stroke:${INK};opacity:1}97%,to{transform:translateX(232px);stroke:${INK};opacity:0}}
+        .wall{stroke:${INK};stroke-width:7;stroke-dasharray:1;animation:wall 7s infinite}@keyframes wall{0%,56%{stroke-dashoffset:1;opacity:0}57%{opacity:1}61%,92%{stroke-dashoffset:0;opacity:1}97%,to{stroke-dashoffset:0;opacity:0}}
+        """
+    let body = cells(row, 32.0, "stroke=\"${PEARL}\"") + cells([[322.0, 75.0]], 8.0, "stroke=\"${INK}\"") + "<path class=\"wall\" pathLength=\"1\" d=\"M291 34q14 41 0 82\"/><circle class=\"look\" cx=\"30\" cy=\"75\" r=\"21\"/>"
+    Tile { name: "end", title: "Past the end", text: "Every index is checked, and so is every piece of a text or a list.", says, seconds: 7.0, style, body }
+}
+
+fn flower(x: f64, y: f64, far: f64) !alloc -> Vec(Vec(f64)) {
+    let out = [[x, y]]
+    for i in 0..6 {
+        let a = (i.to_f64() + 0.5) * 1.0471975512
+        out.push([x + far * a.cos(), y + far * a.sin()])
+    }
+    out
+}
+
+/// Two names hold a value. It stays while one of them does.
+fn after_it_is_gone() !alloc -> Tile {
+    let style = """
+        .hold{stroke:${YELLOW};stroke-width:9;stroke-dasharray:1;animation:8s infinite}.name{stroke:${INK};animation:8s infinite}
+        .h1{animation-name:h1}.n1{animation-name:n1}.h2{animation-name:h2}.n2{animation-name:n2}
+        @keyframes h1{0%,22%{stroke-dashoffset:0;opacity:1}30%{stroke-dashoffset:.96;opacity:1}31%,90%{stroke-dashoffset:.96;opacity:0}91%{stroke-dashoffset:.96;opacity:1}97%,to{stroke-dashoffset:0;opacity:1}}
+        @keyframes n1{0%,30%{stroke-width:30}34%,88%{stroke-width:7}92%,to{stroke-width:30}}
+        @keyframes h2{0%,50%{stroke-dashoffset:0;opacity:1}58%{stroke-dashoffset:.96;opacity:1}59%,90%{stroke-dashoffset:.96;opacity:0}91%{stroke-dashoffset:.96;opacity:1}97%,to{stroke-dashoffset:0;opacity:1}}
+        @keyframes n2{0%,58%{stroke-width:30}62%,88%{stroke-width:7}92%,to{stroke-width:30}}
+        .value{stroke:${PEARL};animation:value 8s infinite}@keyframes value{0%,59%{stroke-width:36}66%,86%{stroke-width:0}92%,to{stroke-width:36}}
+        """
+    let body = "<path class=\"hold h1\" pathLength=\"1\" d=\"M40 40C110 20 140 70 226 66\"/><path class=\"hold h2\" pathLength=\"1\" d=\"M40 112C100 140 150 80 226 86\"/>"
+        + "<path class=\"name n1\" d=\"M40 40h0\"/><path class=\"name n2\" d=\"M40 112h0\"/>" + cells(flower(272.0, 75.0, 40.0), 36.0, "class=\"value\"")
+    Tile { name: "gone", title: "After it is gone", text: "A value stays for as long as somebody holds it, and goes when nobody does. There is no <code>free</code> to call too early or twice.", seconds: 8.0, style, body }
+}
+
+/// First there is something, then there is not, and each has its way.
+fn nothing_there() !alloc -> Tile {
+    let style = """
+        .way{stroke:${PEARL};stroke-width:5;stroke-dasharray:.1 13}
+        .go{stroke:${YELLOW};stroke-width:24;animation:go 8s infinite}
+        @keyframes go{0%{transform:none;opacity:0}3%{opacity:1}14%,20%{transform:translate(118px,0)}34%,44%{transform:translate(262px,-42px);opacity:1}48%{transform:translate(262px,-42px);opacity:0}49%{transform:none;opacity:0}52%{transform:none;opacity:1}63%,69%{transform:translate(118px,0)}83%,93%{transform:translate(262px,42px);opacity:1}97%,to{transform:translate(262px,42px);opacity:0}}
+        .ask{stroke:${INK};stroke-width:7;animation:ask 4s infinite}@keyframes ask{0%,24%{r:20px}30%,38%{r:27px}48%,to{r:20px}}
+        """
+    let body = "<path class=\"way\" d=\"M30 75H130M166 66Q200 33 262 33M166 84Q200 117 262 117\"/>" + cells([[292.0, 33.0]], 42.0, "stroke=\"${PEARL}\"") + cells([[292.0, 117.0]], 9.0, "stroke=\"${INK}\"")
+        + "<circle class=\"ask\" cx=\"148\" cy=\"75\" r=\"20\"/><path class=\"go\" d=\"M30 75h0\"/>"
+    Tile { name: "nothing", title: "Nothing there", text: "What may be missing is an <code>Option</code>, and you say what happens in both cases. There is no null, and no variable without a value.", seconds: 8.0, style, body }
+}
+
+/// Two threads get a copy each and change it. The first stays as it was.
+fn two_at_once() !alloc -> Tile {
+    let style = """
+        .a,.b{stroke:${PEARL};animation:8s infinite}.a{animation-name:a}.b{animation-name:b}
+        @keyframes a{0%,8%{transform:none;stroke:${PEARL}}24%,34%{transform:translateX(-120px);stroke:${PEARL}}44%,90%{transform:translateX(-120px);stroke:${YELLOW};opacity:1}97%{transform:translateX(-120px);stroke:${YELLOW};opacity:0}98%,to{transform:none;opacity:0}}
+        @keyframes b{0%,8%{transform:none;stroke:${PEARL}}24%,46%{transform:translateX(120px);stroke:${PEARL}}56%,90%{transform:translateX(120px);stroke:${INK};opacity:1}97%{transform:translateX(120px);stroke:${INK};opacity:0}98%,to{transform:none;opacity:0}}
+        """
+    let one = flower(180.0, 75.0, 32.0)
+    let body = cells(one, 28.0, "class=\"a\"") + cells(one, 28.0, "class=\"b\"") + cells(one, 28.0, "stroke=\"${PEARL}\"")
+    Tile { name: "race", title: "Two threads at once", text: "Threads get copies. What they share is behind a lock or goes through a channel, so no two write to one place.", seconds: 8.0, style, body }
+}
+
+/// Eight bits count until all are set.
+fn too_big(says: str) !alloc -> Tile {
+    let body = ""
+    let frames = ""
+    let values = [252, 253, 254, 255]
+    for i in 0..8 {
+        let steps = ""
+        for k, v in values {
+            let on = v >> (7 - i).to_u32() & 1 == 1
+            let width = if on { 34 } else { 8 }
+            steps += "${at(0.02 + k.to_f64() * 0.14)},${at(0.13 + k.to_f64() * 0.14)}{stroke-width:${width};stroke:${PEARL}}"
+        }
+        frames += "@keyframes b${i}{0%{stroke-width:${if i < 6 { 34 } else { 8 }};stroke:${PEARL}}${steps}62%{stroke-width:42;stroke:${YELLOW}}66%,95%{stroke-width:34;stroke:${INK}}to{stroke-width:${if i < 6 { 34 } else { 8 }};stroke:${PEARL}}}"
+        body += "<path d=\"M${26 + 44 * i} 75h0\" style=\"animation:b${i} 6s infinite\" stroke=\"${PEARL}\" stroke-width=\"34\"/>"
+    }
+    Tile { name: "big", title: "Too big a number", text: "A sum that does not fit never turns into a small number that passes for a length.", says, seconds: 6.0, style: frames, body }
+}
+
+/// Calls within calls, until the last one.
+fn too_deep(says: str) !alloc -> Tile {
+    let body = ""
+    let frames = ""
+    for i in 0..7 {
+        let t = 0.03 + 0.075 * i.to_f64()
+        frames += "@keyframes d${i}{0%,${at(t)}{stroke-width:0}${at(t + 0.05)},92%{stroke-width:5}97%,to{stroke-width:0}}"
+        body += "<circle cx=\"180\" cy=\"75\" r=\"${70 - 9 * i}\" stroke=\"${PEARL}\" style=\"animation:d${i} 6s infinite\"/>"
+    }
+    frames += "@keyframes stop{0%,58%{stroke-width:0}63%{stroke-width:27}67%,92%{stroke-width:20}97%,to{stroke-width:0}}"
+    body += "<path d=\"M180 75h0\" stroke=\"${INK}\" stroke-width=\"20\" style=\"animation:stop 6s infinite\"/>"
+    Tile { name: "deep", title: "Too deep", text: "A function that calls itself for ever ends with a message, in every thread.", says, seconds: 6.0, style: frames, body }
+}
+
+fn tiles(recorded: str) !alloc -> Vec(Tile) {
+    let [end, big, deep] = recorded.lines() else { return [] }
+    [past_the_end(end), after_it_is_gone(), nothing_there(), two_at_once(), too_big(big), too_deep(deep)]
+}
+
+fn Tile.svg(self) !alloc -> str {
+    "${HEAD} viewBox=\"0 0 360 150\"><style>${self.style}@media (prefers-reduced-motion:reduce){*{animation:none!important}}</style>${self.body}</svg>"
+}
+
+fn Tile.html(self) !alloc -> str {
+    let says = if self.says == "" { "" } else { "<pre>${html.escape(self.says.split_once("trap: ").map(|h| h.after) ?? self.says)}</pre>" }
+    "<li><img src=\"/safe-${self.name}.svg\" alt=\"\" width=\"360\" height=\"150\"><h3>${self.title}</h3><p>${self.text}</p>${says}</li>\n"
+}
+
+// ---- three ways to be sure
+
+/// What stands after `= name` in a recording.
+fn said(recorded: str, name: str) !alloc -> str {
+    let text = ("\n" + recorded).split("\n= ${name}\n").last() ?? ""
+    text.split("\n= ")[0].trim()
+}
+
+/// One cell for every check, open if it is proved.
+fn proof(count: i64, open: i64) !alloc -> str {
+    let body = ""
+    for i in 0..count {
+        let good = i < count - open
+        body += "<path class=\"${if good { "good" } else { "bad" }}\" style=\"--i:${i}\" d=\"M${22 + 44 * i} 22h0\"/>"
+    }
+    "<svg class=\"checks\" viewBox=\"0 0 440 44\" aria-hidden=\"true\">${body}</svg>"
+}
+
+/// One cell for every input that a test may try. It stops at the first that fails.
+fn inputs(failed: i64, all: i64) !alloc -> str {
+    let body = ""
+    for i in 0..all {
+        let class = if i + 1 < failed { "good" } else if i + 1 == failed { "bad" } else { "rest" }
+        body += "<path class=\"${class}\" style=\"--i:${i * 3}\" d=\"M${11 + 22 * (i % 20)} ${11 + 22 * (i / 20)}h0\"/>"
+    }
+    "<svg class=\"checks small-cells\" viewBox=\"0 0 440 110\" aria-hidden=\"true\">${body}</svg>"
+}
+
+struct Place { depth: i64 = 0, x: f64 = 0.0, y: f64 = 0.0, sold: i64 = 0 }
+
+/// Every state that two people can bring a plane into, one step to the right for every move, and the way to the
+/// state that must not be.
+fn states(map: str, way: Vec(str)) !alloc -> str {
+    let places = [Place {}]
+    let moves = map.lines().map(|l| l.words()).filter(|w| w.len() == 5)
+    for w in moves {
+        let [from, to, sold, ..] = w else { continue }
+        if to.to_i64() != .some(places.len()) { continue }
+        places.push(Place { depth: places[from.to_i64() ?? 0].depth + 1, sold: sold.to_i64() ?? 0 })
+    }
+    let most = places.map(|p| p.depth).max() ?? 0
+    for depth in 0..most + 1 {
+        let here: Vec(i64) = []
+        for i, p in places { if p.depth == depth { here.push(i) } }
+        for k, i in here {
+            places[i].x = 30.0 + 125.0 * depth.to_f64()
+            places[i].y = 130.0 + 68.0 * (k.to_f64() - (here.len() - 1).to_f64() / 2.0)
+        }
+    }
+    let lines = ""
+    let trail = ""
+    let now = 0
+    let steps = [0]
+    for w in moves {
+        let [from, to, ..] = w else { continue }
+        let a = places[from.to_i64() ?? 0]
+        let b = places[to.to_i64() ?? 0]
+        lines += "M${a.x} ${a.y}C${a.x + 60.0} ${a.y} ${b.x - 60.0} ${b.y} ${b.x} ${b.y}"
+    }
+    for k, name in way {
+        for w in moves {
+            if w[0] != "${now}" || w[3..].join(" ") != name { continue }
+            let a = places[now]
+            now = w[1].to_i64() ?? 0
+            let b = places[now]
+            trail += "<path class=\"trail\" pathLength=\"1\" style=\"--i:${k}\" d=\"M${a.x} ${a.y}C${a.x + 60.0} ${a.y} ${b.x - 60.0} ${b.y} ${b.x} ${b.y}\"/>"
+            steps.push(now)
+            break
+        }
+    }
+    let dots = ""
+    for i, p in places {
+        let class = if p.sold > 1 { "bad" } else if steps.contains(i) { "seen" } else { "good" }
+        dots += "<path class=\"${class}\" style=\"--i:${steps.index_of(i) ?? 0}\" d=\"M${p.x} ${p.y}h0\"/>"
+    }
+    "<svg class=\"states\" viewBox=\"0 0 560 260\" aria-hidden=\"true\"><path class=\"moves\" d=\"${lines}\"/>${trail}${dots}</svg>"
+}
+
+/// The number before `word`.
+fn before(text: str, word: str) !alloc -> i64 {
+    let words = text.words()
+    let i = words.position(|w| w.starts_with(word)) ?? 0
+    if i > 0 { words[i - 1].to_i64() ?? 0 } else { 0 }
+}
+
+pub fn parts(root: str) !alloc !fs -> Result(HashMap(str, str)) {
+    let out: HashMap(str, str) = HashMap.new()
+    out["safe"] = tiles(fs.read_text(root + "/record/faults.txt")?).map(|t| t.html()).join("")
+    let search = fs.read_text(root + "/record/search.txt")?
+    let right = said(search, "right")
+    let wrong = said(search, "wrong")
+    let checks = before(right, "checks")
+    out["proof_right"] = proof(checks, 0)
+    out["proof_wrong"] = proof(before(wrong, "checks"), 1)
+    out["proof_checks"] = "${checks}"
+    out["proof_said"] = html.escape(wrong.split("\n\n")[0].lines()[1..].map(|l| l.words().join(" ")).join("\n"))
+    let packed = fs.read_text(root + "/record/packed.txt")?
+    let failed = (packed.split_once("(input ").map(|h| h.after) ?? "").split(" ")[0].to_i64() ?? 0
+    out["inputs"] = inputs(failed, 100)
+    out["inputs_said"] = html.escape(packed.lines().filter(|l| !l.contains("| ") || !l.contains("in test")).map(|l| l.strip_prefix("     ") ?? l).join("\n"))
+    let seat = fs.read_text(root + "/record/seat.txt")?
+    let steps = said(seat, "said").lines()
+    out["states"] = states(said(seat, "map"), steps[1..].map(|l| (l.split_once(". ").map(|h| h.after) ?? "").split(":")[0]))
+    out["states_said"] = html.escape(steps.join("\n"))
+    let runtime = 0
+    for name in fs.list(root + "/../compiler/lib/runtime")? {
+        if name.ends_with(".c") || name.ends_with(".h") { runtime += fs.read_text("${root}/../compiler/lib/runtime/${name}")?.lines().len() }
+    }
+    out["runtime_lines"] = "${runtime / 1000},${"${runtime % 1000 / 100 * 100}".pad_start(3, "0")}"
+    .ok(out)
+}
+
+pub fn write(root: str, out: str) !alloc !fs -> Result(unit) {
+    for t in tiles(fs.read_text(root + "/record/faults.txt")?) { fs.write_text("${out}/safe-${t.name}.svg", t.svg())? }
+    .ok
+}
+
+test "what a recording says" {
+    assert_eq(said("= a\nx\ny\n= b\nz\n", "a"), "x\ny")
+    assert_eq(said("= a\nx\ny\n= b\nz\n", "b"), "z")
+    assert_eq(before("1 of 10 checks open", "checks"), 10)
+}
+
+test "the states of the last seat" {
+    let svg = states("0 1 0 Ann looks\n1 2 2 Ann books\n", ["Ann looks", "Ann books"])
+    assert_eq(svg.split("class=\"trail\"").len(), 3)
+    assert_eq(svg.split("class=\"bad\"").len(), 2)
+}

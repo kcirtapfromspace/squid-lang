@@ -15,6 +15,12 @@ import "./record"
 import "./server"
 
 const ORIGIN = "https://squid-lang.org"
+/// Documents that are a page of their own, and what they say.
+const PAGES: Vec(Vec(str)) = [
+    ["neighbours", "Squid among other languages: Rust, Zig, Koka, Gleam, Roc, Blood, Rattle, SPARK."],
+    ["safety", "What a Squid program cannot do to its memory, what that rests on, and how it is tested."],
+    ["proofs", "Contracts that hold for every input: what squidc prove shows, how, and where it ends."],
+]
 const INTRO = """
     Squid is a small compiled language for services and tools, with value semantics and checked effects.
     Install with:
@@ -100,7 +106,10 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
-    site.page("/neighbours/", markdown.render(fs.read_text(root + "/../docs/neighbours.md")?), "Squid among other languages: Rust, Zig, Koka, Gleam, Roc, Blood, Rattle, SPARK.")?
+    for p in PAGES {
+        let [name, about] = p else { continue }
+        site.page("/${name}/", markdown.render(fs.read_text("${root}/../docs/${name}.md")?), about)?
+    }
     site.library()?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?

@@ -86,6 +86,21 @@
 </div>
 </section>
 
+<section class="band red" id="safe">
+<div class="wide two">
+<div>
+<h2><span>Memory</span> <span>that holds</span></h2>
+</div>
+<div>
+<p>Squid is memory safe. The faults that let strangers into programs written in C cannot be written down here, or they stop the program and say where.</p>
+</div>
+</div>
+<ul class="wide tiles">{{part:safe}}</ul>
+<div class="wide foot">
+<p>It rests on a runtime of {{part:runtime_lines}} lines of C and on the compiler, so those are attacked: thousands of random programs, address and thread sanitizers, allocations that fail on purpose. Your own calls to C are outside the promise, and a package that makes any is refused until you say that you trust it. <a href="/safety/">What is promised, and what is not</a></p>
+</div>
+</section>
+
 <section class="band teal" id="threads">
 <div class="wide two">
 <div>
@@ -98,6 +113,51 @@
 <div class="wide paintings">{{part:paintings}}</div>
 <div class="wide pair"><pre>{{code:record/threads.sq#work}}</pre>
 <pre>{{code:record/threads.sq#run}}</pre></div>
+</section>
+
+<section class="band ink" id="sure">
+<div class="wide two">
+<div>
+<h2><span>Three ways</span> <span>to be sure</span></h2>
+</div>
+<div>
+<p>A test shows that something works once. Squid has three tools that go further, and all of them work on plain Squid code. What they answer here comes from real runs.</p>
+</div>
+</div>
+<div class="wide tabs">
+<input type="radio" name="sure" id="u1" checked><label for="u1">For every input</label>
+<input type="radio" name="sure" id="u2"><label for="u2">For a hundred</label>
+<input type="radio" name="sure" id="u3"><label for="u3">In every order</label>
+<div class="panel p1"><div class="split code-first top-first">
+<pre>{{code:record/search.sq#search}}</pre>
+<div>
+<p>A contract says what comes out. <code>squidc prove</code> shows that it holds for every list there is, and that no index is ever out of range.</p>
+{{part:proof_right}}
+<p class="small">{{part:proof_checks}} of {{part:proof_checks}} checks proved.</p>
+<p>Write <code>high = xs.len() + 1</code>, and one of them stays open:</p>
+{{part:proof_wrong}}
+<pre class="said">{{part:proof_said}}</pre>
+<p class="small">A search that may be wrong looks for the proof, and a small part that must be right checks it. <a href="/proofs/">How it works, and where it ends</a></p>
+</div>
+</div></div>
+<div class="panel p2"><div class="split code-first top-first">
+<pre>{{code:record/packed.sq#packed}}</pre>
+<div>
+<p>A test with parameters runs with a hundred inputs that the compiler makes up. When one fails, it looks for the smallest that still does.</p>
+{{part:inputs}}
+<pre class="said">{{part:inputs_said}}</pre>
+<p class="small">"2" is packed into "12", and that reads like a number with nothing after it.</p>
+</div>
+</div></div>
+<div class="panel p3"><div class="split code-first top-first">
+<pre>{{code:record/seat.sq#seat}}</pre>
+<div>
+<p>Some mistakes need two people at the wrong moment. <code>std/explore</code> goes through every order in which things can happen, and shows the shortest way to what must not be.</p>
+{{part:states}}
+<pre class="said">{{part:states_said}}</pre>
+</div>
+</div></div>
+</div>
 </section>
 
 <section class="band ground" id="speed">

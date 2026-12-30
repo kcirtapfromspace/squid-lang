@@ -1,0 +1,31 @@
+import "std/explore"
+
+// part: seat
+/// Two people want the last seat. Each looks, then books.
+struct Plane { free: i64 = 1, sold: i64 = 0, saw: Vec(i64) = [-1, -1] }
+
+fn moves(p: Plane) !alloc -> Vec(explore.Step(Plane)) {
+    let out: Vec(explore.Step(Plane)) = []
+    for i, name in ["Ann", "Bo"] {
+        let next = p
+        if p.saw[i] == -1 {
+            next.saw[i] = p.free
+            out.push(explore.Step { name: "${name} looks", to: next })
+        } else if p.saw[i] > 0 {
+            next.free = p.saw[i] - 1
+            next.sold += 1
+            next.saw[i] = -2
+            out.push(explore.Step { name: "${name} books", to: next })
+        }
+    }
+    out
+}
+
+fn main() !alloc !io {
+    let r = explore.explore(Plane {}, moves, |p| p.sold <= 1, 1000)
+    print("${r.states} states")
+    for i, step in r.broken ?? [] {
+        print("${i + 1}. ${step.name}: ${step.to.sold} sold")
+    }
+}
+// end

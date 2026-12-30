@@ -1,0 +1,31 @@
+// part: packed
+/// "aaab" becomes "3a1b".
+fn pack(text: str) !alloc -> str {
+    let out = ""
+    let run = 0
+    let chars = text.chars()
+    for i, c in chars {
+        run += 1
+        if chars.get(i + 1) == .some(c) { continue }
+        out += "${run}${c}"
+        run = 0
+    }
+    out
+}
+
+fn unpack(text: str) !alloc -> str {
+    let out = ""
+    let run = ""
+    for c in text.chars() {
+        if c.to_i64().is_some() { run += c } else {
+            out += c.repeat(run.to_i64() ?? 1)
+            run = ""
+        }
+    }
+    out
+}
+
+test "what is packed comes back" (text: str) {
+    assert_eq(unpack(pack(text)), text)
+}
+// end

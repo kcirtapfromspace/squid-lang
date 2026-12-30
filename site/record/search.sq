@@ -1,0 +1,21 @@
+// part: search
+/// Where `x` is in `xs`, which are in order.
+fn search(xs: Vec(i64), x: i64) -> Option(i64)
+    ensures match result {
+        .some(i) => 0 <= i && i < xs.len() && xs[i] == x
+        .none => true
+    }
+    proved
+{
+    let low = 0
+    let high = xs.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if xs[middle] == x { return .some(middle) }
+        if xs[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    .none
+}
+// end
+
+fn main() !io !alloc { print(search([1, 3, 5, 8], 5)) }

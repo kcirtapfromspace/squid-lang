@@ -5,6 +5,7 @@ import "./highlight"
 import "./home"
 import "./pictures"
 import "./runs"
+import "./sure"
 
 pub const EFFECTS: Vec(str) = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
 
@@ -80,6 +81,7 @@ fn glyphs() !alloc -> str {
 
 pub fn parts(root: str) !alloc !fs !panic -> Result(HashMap(str, str)) {
     let out = runs.parts(root)?
+    for name, text in sure.parts(root)? { out[name] = text }
     out["headline"] = swelling(["A language", "that shows", "what it does"])
     out["signatures"] = signatures(fs.read_text(root + "/code/effects.sq")?)
     out["legend"] = legend()

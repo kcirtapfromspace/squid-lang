@@ -1,0 +1,20 @@
+import "std/env"
+
+fn deep(n: i64) -> i64 { deep(n + 1) + 1 }
+
+fn main() !io !alloc !panic !proc {
+    match env.args() {
+        ["end"] => {
+            let xs = [1, 2, 3, 4, 5, 6]
+            for i in 0..xs.len() + 1 { let _ = xs[i] }
+        }
+        ["big"] => {
+            let n: u8 = 252
+            while true {
+                n += 1
+                assert(n > 0)
+            }
+        }
+        _ => print(deep(0))
+    }
+}

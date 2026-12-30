@@ -48,7 +48,7 @@ const STAGE = """
 
 fn output(command: proc.Command) !alloc !proc -> Result(proc.Output) {
     let r = command.run()?
-    if r.code > 1 { return .err(error("${command.program} ${command.args.join(" ")}: ${str.from_utf8_lossy(r.err)}${r.text()}")) }
+    if r.code > 1 || r.code == 1 && command.args.get(0) == .some("build") { return .err(error("${command.program} ${command.args.join(" ")}: ${str.from_utf8_lossy(r.err)}${r.text()}")) }
     .ok(r)
 }
 
@@ -88,18 +88,71 @@ fn itself(root: str, exe: str, work: str) !alloc !fs !proc !time -> Result(str) 
     .ok(out)
 }
 
+/// Prints every state of the last seat with the ones that follow, for the picture.
+const MAP = """
+
+    fn main() !alloc !io {
+        let seen = [Plane {}]
+        let i = 0
+        while i < seen.len() {
+            for step in moves(seen[i]) {
+                let to = seen.index_of(step.to) ?? seen.len()
+                if to == seen.len() { seen.push(step.to) }
+                print("\${i} \${to} \${step.to.sold} \${step.name}")
+            }
+            i += 1
+        }
+    }
+    """
+
+fn seat(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+    let file = root + "/record/seat.sq"
+    fs.write_text(work + "/seat.sq", fs.read_text(file)?.split("fn main()")[0] + MAP)?
+    let said = output(proc.Command { program: exe, args: ["run", file] })?.text()
+    .ok("= said\n${said}= map\n${output(proc.Command { program: exe, args: ["run", work + "/seat.sq"] })?.text()}")
+}
+
+/// What `squidc prove` says to the search, and to one that looks a place too far.
+fn proof(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+    let _ = output(proc.Command { program: exe, args: ["run", "self/pack.sq"], cwd: .some(root + "/..") })?
+    let prover = work + "/squidc"
+    let _ = output(proc.Command { program: exe, args: ["build", root + "/../self", "--release", "-o", prover] })?
+    let code = fs.read_text(root + "/record/search.sq")?
+    let out = ""
+    for name in ["right", "wrong"] {
+        fs.write_text(work + "/search.sq", if name == "right" { code } else { code.replace("high = xs.len()", "high = xs.len() + 1") })?
+        out += "= ${name}\n" + output(proc.Command { program: prover, args: ["prove", "search.sq", "--all"], cwd: .some(work) })?.text()
+    }
+    .ok(out)
+}
+
+/// The first line that each fault prints as it stops the program.
+fn faults(root: str, exe: str, work: str) !alloc !proc -> Result(str) {
+    let _ = output(proc.Command { program: exe, args: ["build", "faults.sq", "-o", work + "/faults"], cwd: .some(root + "/record") })?
+    let out = ""
+    for name in ["end", "big", "deep"] {
+        let r = proc.Command { program: work + "/faults", args: [name] }.run()?
+        out += str.from_utf8_lossy(r.err).lines()[0] + "\n"
+    }
+    .ok(out)
+}
+
 /// All runs, or the one that is named. One after the other, as most of them measure time.
 pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io !time -> Result(unit) {
     let here = env.cwd() ?? "."
     let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
     let work = path.join(here, root + "/build/record")
     fs.make_dir(work)?
-    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile", "self"] {
+    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile", "self", "search", "packed", "seat", "faults"] {
         if (only ?? name) != name { continue }
         let file = "${root}/record/${name}"
         let text = match name {
             "watcher" => watcher(root, exe, work)?
             "self" => itself(path.join(here, root), exe, work)?
+            "search" => proof(path.join(here, root), exe, work)?
+            "seat" => seat(root, exe, work)?
+            "faults" => faults(path.join(here, root), exe, work)?
+            "packed" => output(proc.Command { program: exe, args: ["test", "packed.sq"], cwd: .some(root + "/record") })?.text()
             "profile" => {
                 let all = ""
                 for _ in 0..runs.BUILDS {

@@ -1,0 +1,10 @@
+FAIL what is packed comes back (input 4 of 100)
+     packed.sq:28
+     | packed.sq:29:5: panic: not equal
+     |   found:  
+     |   wanted: 2
+     |   in test "what is packed comes back"
+     smallest input
+       text = "2"
+     again: squidc test packed.sq --seed 8d433c5c73d70725 --samples 100
+0 passed, 1 failed

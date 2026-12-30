@@ -1,0 +1,12 @@
+= right
+search.sq
+  search                           proved, 9 checks
+
+2 functions, 2 without anything open; 9 of 9 checks proved
+= wrong
+search.sq
+  search                           1 of 10 checks open, but it says `proved`
+      search.sq:14:12: the index may be out of range: `xs[middle]`
+          known here: high <= xs.len() + 1, 0 <= high, low <= high, low < high
+
+2 functions, 1 without anything open; 9 of 10 checks proved

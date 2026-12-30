@@ -4,6 +4,7 @@ import "./paint"
 import "./pen"
 import "./pictures"
 import "./runs"
+import "./sure"
 import "./truetype"
 
 /// One font with all weights and widths: a thin one, and how its points move towards the others. The suckers open
@@ -46,6 +47,7 @@ pub fn write(root: str, out: str) !fs !alloc !panic -> Result(unit) {
     fs.write_text(out + "/division.svg", pictures.division())?
     fs.write_text(out + "/shoal.svg", pictures.shoal())?
     for p in runs.paintings(fs.read_text(root + "/record/threads.txt")?) { fs.write_text("${out}/threads-${p.workers}.svg", p.svg)? }
+    sure.write(root, out)?
     for ground in GROUNDS {
         let [name, colour] = ground.words() else { continue }
         fs.write_text("${out}/edge-${name}.svg", pictures.border("#" + colour))?

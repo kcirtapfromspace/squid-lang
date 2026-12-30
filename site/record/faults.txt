@@ -1,0 +1,3 @@
+faults.sq:9:48: trap: index 6 is out of range; the length is 6
+faults.sq:14:17: trap: integer overflow
+trap: stack overflow, most likely a function that calls itself without end
