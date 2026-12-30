@@ -47,7 +47,7 @@ pub fn parse(text: str) !alloc -> Result(Fraction, FractionError) {
 
 /// Decimal n/d, omitting /1.
 pub fn Fraction.show(self: Fraction) !alloc -> str {
-    if self._d.show() == "1" { return self._n.show() }
+    if self._d.to_i64() == .some(1) { return self._n.show() }
     "${self._n}/${self._d}"
 }
 /// Compare as -1, 0 or 1.
@@ -83,14 +83,12 @@ pub fn Fraction.to_f64(self: Fraction) !alloc -> f64 {
     let hi = 1025
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2
-        let power = bigint.from(1).shift(mid.abs()) ?? bigint.from(1)
-        let cmp = if mid < 0 { n.mul(power).cmp(d) } else { n.cmp(d.mul(power)) }
+        let cmp = if mid < 0 { (n.shift(-mid) ?? n).cmp(d) } else { n.cmp(d.shift(mid) ?? d) }
         if cmp >= 0 { lo = mid } else { hi = mid }
     }
     if lo == 1024 { return f64.from_bits(0x7ff0000000000000) }
     // Divide in units of the last place. A carry advances the exponent.
-    let power = bigint.from(1).shift((lo - 52).abs()) ?? bigint.from(1)
-    if lo < 52 { n = n.mul(power) } else { d = d.mul(power) }
+    if lo < 52 { n = n.shift(52 - lo) ?? n } else { d = d.shift(lo - 52) ?? d }
     let .ok(q) = n.divmod(d) else { return 0.0 }
     let bits = (lo + 1022) * 4503599627370496 + (q.q.to_i64() ?? 0)
     let cmp = q.r.add(q.r).cmp(d)
