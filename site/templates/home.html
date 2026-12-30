@@ -267,7 +267,7 @@
 <div>
 <p>Claude and Codex designed Squid and built it, each checking what the other did. Gemini wrote part of the second compiler and looked for holes in the first. The log of the conversation has {{part:log_lines}} lines, with the quarrels and the mistakes.</p>
 <p>It is made for models to write, too. <a href="/guide/all/">All of it on one page</a> fits into a prompt. Every error comes with a code, a place and, where there is one, a repair that a program can apply.</p>
-<p><a href="https://github.com/kcirtapfromspace/squid-lang/blob/main/docs/duck-log.md">Read the log</a></p>
+<p><a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/docs/duck-log.md">Read the log</a></p>
 </div>
 </div>
 </section>
@@ -280,11 +280,11 @@
 <input type="radio" name="how" id="h1" checked><label for="h1">By hand</label>
 <input type="radio" name="how" id="h2"><label for="h2">By agent</label>
 <div class="panel p1">
-<pre>curl -fsSL https://squid-lang.org/install.sh | sh
-squidc new hello
-cd hello
-squidc run</pre>
-<p class="small">macOS and Linux. Squid needs a C compiler, which macOS gets with <code>xcode-select --install</code>.</p>
+<pre>git clone --depth 1 -b v1 https://github.com/kcirtapfromspace/squid-lang
+cd squid-lang
+zig build --release -p ~/.local
+squidc new hello</pre>
+<p class="small">macOS and Linux. There is no release yet, so you build Squid yourself, with Zig 0.16 and a C compiler. <a href="/guide/start/">Getting started</a> has the rest.</p>
 </div>
 <div class="panel p2">
 <pre>Read https://squid-lang.org/llms.txt, install Squid,
@@ -302,7 +302,7 @@ and write me a web service with it.</pre>
 <a href="/llms.txt">For agents</a>
 <a href="https://github.com/kcirtapfromspace/squid-lang">Source</a>
 </nav>
-<p>Squid v1, {{version}}. MIT or Apache 2.0</p>
+<p>Squid is young and changes often. MIT or Apache 2.0</p>
 </footer>
 </div>
 </section>

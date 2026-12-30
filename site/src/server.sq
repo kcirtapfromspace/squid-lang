@@ -9,6 +9,8 @@ import "./check"
 import "./hot"
 import "./live"
 
+pub const ORIGIN = "https://squid-lang.org"
+
 pub fn safe(name: str) !alloc -> bool {
     if name.starts_with("/") || name.contains("\\") || name.bytes().contains(0) { return false }
     for part in name.split("/") {
@@ -122,9 +124,17 @@ fn local(req: http.Incoming) !alloc -> bool {
     true
 }
 
-struct Site { board: Option(hot.Board), root: str, cache: task.Mutex(Cache), room: live.Room, desk: check.Desk }
+struct Site { board: Option(hot.Board), root: str, cache: task.Mutex(Cache), room: live.Room, desk: check.Desk, proxy: bool }
+
+/// Where a visitor should have gone: to the name without www, and encrypted. Only a proxy in front knows.
+fn moved(req: http.Incoming) !alloc -> Option(str) {
+    let www = (req.header("Host") ?? "").lower().starts_with("www.")
+    if !www && req.header("X-Forwarded-Proto") != .some("http") { return .none }
+    .some(ORIGIN + req.raw_path)
+}
 
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
+    if site.proxy && let .some(to) = moved(req) { return http.redirect(308, to) }
     if req.method == "POST" {
         if !local(req) { return http.empty(403) }
         if req.path == "/live/touch" && req.body.len() > 1024 { return http.empty(413) }
@@ -152,10 +162,12 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !proc !fs !io !thr
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     if exe.contains("/") && !path.is_absolute(exe) { exe = path.join(env.cwd().ok_or(error("cwd"))?, exe) }
     // Listen first: whoever comes while the examples are checked waits a moment instead of being refused.
-    let service = http.listen(http.Server { host: "127.0.0.1", port })?
+    let host = env.get("HOST") ?? "127.0.0.1"
+    let service = http.listen(http.Server { host, port })?
     let desk = check.new(exe, root + "/code/try")?
-    let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(env.get("TRUST_PROXY") == .some("1")), desk }
-    print("http://127.0.0.1:${service.port()}/")
+    let proxy = env.get("TRUST_PROXY") == .some("1")
+    let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
+    print("http://${host}:${service.port()}/")
     .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
 }
 
@@ -164,6 +176,17 @@ test "paths and encodings" {
     for bad in ["../x", "/tmp/x", "a/../../x", "a\\b", "./x"] { assert(!safe(bad)) }
     assert(accepts("br, gzip"))
     assert(!accepts("gzip;q=0"))
+}
+
+test "one address for every page" {
+    let request = |host: str, scheme: str| http.Incoming {
+        method: "GET", raw_path: "/guide/a%20b", path: "/guide/a b", query: [], body: []
+        headers: [http.Header { name: "host", value: host }, http.Header { name: "x-forwarded-proto", value: scheme }]
+    }
+    assert(moved(request("squid-lang.org", "https")).is_none())
+    for r in [request("squid-lang.org", "http"), request("WWW.squid-lang.org", "https")] {
+        assert_eq(moved(r), .some("https://squid-lang.org/guide/a%20b"))
+    }
 }
 
 test "links cannot escape the document root" {

@@ -6,11 +6,11 @@ editor support.
 
 ## Building squidc
 
-Building `squidc` from source requires Zig 0.16 and a C compiler. Clone the repository and install the binary into a
-directory on your `PATH`:
+Building `squidc` from source requires Zig 0.16 and a C compiler. Clone the branch `v1`, since `main` holds the
+first Squid, another language, and install the binary into a directory on your `PATH`:
 
 ```sh
-git clone https://github.com/kcirtapfromspace/squid-lang
+git clone -b v1 https://github.com/kcirtapfromspace/squid-lang
 cd squid-lang
 zig build --release -p ~/.local
 ```

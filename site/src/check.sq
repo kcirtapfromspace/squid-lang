@@ -91,9 +91,9 @@ fn permitted(code: str) !alloc -> bool {
     true
 }
 
-/// The compiler with at most 2 GB of address space. A Mac knows no such limit and goes on without.
+/// The compiler with at most 400 MB of address space; a check takes less than 60. A Mac knows no such limit and goes on without.
 fn limited(exe: str, dir: str, args: Vec(str), seconds: f64) !alloc -> proc.Command {
-    let all = ["-c", "ulimit -v 2000000 2>/dev/null; exec \"$0\" \"$@\"", exe]
+    let all = ["-c", "ulimit -v 400000 2>/dev/null; exec \"$0\" \"$@\"", exe]
     all.extend(args)
     proc.Command { program: "/bin/sh", cwd: .some(dir), args: all, timeout: .some(seconds) }
 }

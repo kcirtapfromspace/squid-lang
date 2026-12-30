@@ -1,0 +1,13 @@
+.git
+.claude
+.tools
+.zig-cache
+zig-out
+tmp
+**/__pycache__
+evals/cache
+evals/results
+site/build
+site/out
+self/src/library.sq
+self/build

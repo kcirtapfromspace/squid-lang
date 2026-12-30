@@ -1,0 +1,14 @@
+import "std/fs"
+import "std/proc"
+fn main() !io !fs !proc !alloc -> Result(unit) {
+    let d = fs.temp_dir()?
+    let f = d + "/a"
+    fs.write_text(f, "x")?
+    for m in ["644", "600", "640"] {
+        let _ = proc.run(["chmod", m, f])?
+        fs.make_executable(f)?
+        print("${m} ${proc.run(["ls", "-l", f])?.text()[0..10]}")
+    }
+    fs.remove_all(d)?
+    .ok
+}
