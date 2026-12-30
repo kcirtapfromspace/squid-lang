@@ -490,6 +490,8 @@ static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType 
     return sq_map_find_any(m, key, k);
 }
 /// Takes over key and value.
+int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint);
+uint64_t sq_decimal_product(uint64_t m, int scale);
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
 void sq_map_replace(void *at, void *value, const SqType *v);
 bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
