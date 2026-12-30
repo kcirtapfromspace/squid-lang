@@ -192,7 +192,7 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 { xs[0..n] }
 ```
 
-In `ensures`, `old(x)` is the value of parameter `x` before `requires` ran.
+In `ensures`, `old(x)` is the value of parameter `x` before `requires` ran. `old(x).len()` and `old(x).a.b` keep only that length or field, not all of `x`.
 `squidc prove` shows which contracts and which other checks can never fail ([proofs](proofs.md)). `proved` on a
 line of its own after the contracts makes that a promise: `squidc prove` fails while anything in the function is open.
 It changes nothing while the program runs.

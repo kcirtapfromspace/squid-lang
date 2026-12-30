@@ -1,12 +1,11 @@
 /// Read, transform and draw RGBA pictures.
-/// ```squid
-/// import "std/image"
-/// fn main() !alloc -> Result(unit) {
-///     let canvas = image.new(64, 64)?
-///     let _ = canvas.write(.png)?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/image"
+///     fn main() !alloc -> Result(unit) {
+///         let canvas = image.new(64, 64)?
+///         let _ = canvas.write(.png)?
+///         .ok
+///     }
 ///
 /// Each side is at most 65535 pixels, area at most 64 million pixels.
 /// Reads PNG, JPEG, uncompressed 24-bit BMP and binary P6 PPM with maxval 255.

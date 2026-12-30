@@ -20,40 +20,52 @@ pub fn Heap.peek<T>(self: Heap(T)) -> Option(T) { self._xs.first() }
 
 /// Insert in logarithmic time.
 pub fn Heap.push<T>(mut self: Heap(T), x: T) !alloc {
-    let i = self._xs.len()
+    let end = self._xs.len()
+    let i = end
     self._xs.push(x)
-    let less = self._before
     while i > 0
         invariant i < self._xs.len()
     {
         let p = (i - 1) / 2
-        if !less(x, self._xs[p]) { break }
-        self._xs.swap(p, i)
+        if !(self._before)(x, self._xs[p]) { break }
+        self._xs[i] = self._xs[p]
         i = p
     }
+    if i < end { self._xs[i] = x }
 }
 
 /// Remove the next element in logarithmic time. Empty gives none.
 /// Drain with `while let .some(x) = h.pop() { print(x) }`.
 pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
-    let result = self.peek()
-    let .some(x) = self._xs.pop() else { return .none }
-    if !self.is_empty() { self.down(0, x) }
-    result
+    let n = self.len()
+    if n <= 1 { return self._xs.pop() }
+    let result = self._xs[0]
+    let x = self._xs.remove(n - 1)
+    self.down(0, x)
+    .some(result)
 }
 
+/// Puts `x` at `start` or below. The gap goes down to a leaf along the smaller children, and `x` moves up from there: an
+/// element that was last belongs near the bottom, and this way costs one comparison a level and not two. It passes
+/// its equals on the way up, so everything ends where it would on the way down.
 fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
     let n = self.len()
     let i = start
-    let less = self._before
     while i < n / 2
         invariant 0 <= i && i < n
     {
         let j = i * 2 + 1
-        if j + 1 < n && less(self._xs[j + 1], self._xs[j]) { j += 1 }
-        if !less(self._xs[j], x) { break }
+        if j + 1 < n && (self._before)(self._xs[j + 1], self._xs[j]) { j += 1 }
         self._xs[i] = self._xs[j]
         i = j
+    }
+    while i > start
+        invariant 0 <= i && i < n
+    {
+        let p = (i - 1) / 2
+        if (self._before)(self._xs[p], x) { break }
+        self._xs[i] = self._xs[p]
+        i = p
     }
     self._xs[i] = x
 }
@@ -111,4 +123,14 @@ test "drain" (xs: Vec(i64)) {
     }
     assert(h.is_empty())
     assert_eq(h.pop(), .none)
+}
+
+test "equal priorities and a shared heap" {
+    let h = by<str>(|a, b| a.len() < b.len())
+    for word in ["aaa", "bb", "cc", "d", "ee", "f", "gg"] { h.push(word) }
+    let copy = h
+    let out: Vec(str) = []
+    while let .some(x) = h.pop() { out.push(x) }
+    assert_eq(copy.peek(), .some("d"))
+    assert_eq(out, ["d", "f", "cc", "ee", "bb", "gg", "aaa"])
 }

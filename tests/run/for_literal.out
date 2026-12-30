@@ -1,0 +1,16 @@
+5 100
+6 100
+P { name: "pq", xs: [1] }
+P { name: "r", xs: [2, 3] }
+P { name: "pq", xs: [1] }
+.some("ab1") .some("AB") .some("late") .none .none
+[20, 1] []
+twice
+twice
+0
+1
+[10, 20, 30]
+1
+2
+3
+253

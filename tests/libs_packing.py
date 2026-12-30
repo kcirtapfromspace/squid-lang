@@ -484,13 +484,50 @@ fn main() !alloc !io !panic -> Result(unit) {
     prose = (Path("docs/guide.md").read_bytes() * 8) + rng.randbytes(4096) + Path("docs/internals.md").read_bytes() * 4
     samples.append(prose)
 
+    # Block boundaries, including raw fallback and an overlapping long run.
+    for n in (131071, 131072, 131073, 262145):
+        samples.extend([rng.randbytes(n), b"Q" * n, (prose * 2)[:n]])
+    # Sparse weights ending in a long run of zeros before the implied symbol.
+    samples.append(bytes(rng.choices(b"ab cd efghijklmn" + bytes([255]), k=65536)))
+    chunk = rng.randbytes(131072)
+    samples.append(chunk * 2)
+
     # 1) Squid compress -> zstd -d check
     c_out = run_lines(binary, [f"c {s.hex()}" for s in samples])
     for raw, h in zip(samples, c_out, strict=True):
         got = subprocess.check_output(
             [zstd_bin, "-d", "-c"], input=bytes.fromhex(h), stderr=subprocess.DEVNULL, timeout=10
         )
+        assert len(h) // 2 <= len(raw) + 13 + 3 * max(1, (len(raw) + 131071) // 131072) + int(len(raw) > 8388608)
         assert got == raw
+
+    own = run_lines(binary, [f"d {h}" for h in c_out])
+    assert own == [raw.hex() for raw in samples]
+    assert len(c_out[-1]) // 2 < len(chunk) + 100
+
+    # Use the optional corpus without hex-encoding tens of megabytes.
+    corpus = Path(os.environ.get("SQUID_CORPUS", "evals/cache"))
+    if (corpus / "mozilla").is_file():
+        roundtrip = build(folder, "zstd_file", """
+import "std/env"
+import "std/fs"
+import "std/zstd"
+fn main() !alloc !fs !panic !proc -> Result(unit) {
+    let args = env.args()
+    let data = fs.read(args[0])?
+    let packed = zstd.compress(data)
+    assert(zstd.decompress(packed)? == data)
+    fs.write(args[1], packed)?
+    .ok
+}
+""")
+        for name in ("mozilla", "dickens", "mr"):
+            src = corpus / name
+            if src.is_file():
+                dst = Path(folder) / (name + ".zst")
+                subprocess.run([roundtrip, src, dst], check=True, timeout=60)
+                subprocess.run([zstd_bin, "-t", dst], check=True)
+                assert subprocess.check_output([zstd_bin, "-dc", dst]) == src.read_bytes()
 
     # 2) zstd CLI across many levels & flags -> Squid decompress
     flag_sets = [
@@ -565,7 +602,58 @@ fn main() !alloc !panic -> Result(unit) {
     )
 
 
+def check_encoder(folder, codec):
+    import lzma
+
+    binary = build(folder, codec + "_roundtrip", f"""
+import "std/{codec}"
+import "std/env"
+import "std/fs"
+fn main() !alloc !fs !panic !proc -> Result(unit) {{
+    let args = env.args()
+    let raw = fs.read(args[0])?
+    let packed = {codec}.compress(raw)
+    assert_eq({codec}.decompress(packed)?, raw)
+    fs.write(args[1], packed)?
+    .ok
+}}
+""")
+    src = Path(folder) / "raw"
+    dst = Path(folder) / "packed"
+    rng = random.Random(7932)
+    text = Path("docs/guide.md").read_bytes()
+    cases = [b"", b"x", b"x" * 1000, text, bytes(range(256)) * 1500]
+    for border in (65536, 1048576):
+        for n in (border - 1, border, border + 1):
+            cases.append((text * (1 + n // len(text)))[:n])
+            cases.append(rng.randbytes(n))
+    # Force a stored block between two compressed ones.
+    cases.append(b"a" * 1048576 + rng.randbytes(1048576) + text * 12)
+    for root in (Path("evals/cache"), Path("../self/evals/cache")):
+        mozilla = root / "mozilla"
+        if mozilla.is_file():
+            with mozilla.open("rb") as f:
+                cases.append(f.read(1200000))
+            break
+    for raw in cases:
+        src.write_bytes(raw)
+        subprocess.run([binary, src, dst], check=True, timeout=30)
+        packed = dst.read_bytes()
+        assert len(packed) <= len(raw) + 100 + len(raw) // 16000
+        if raw == cases[2]:
+            assert len(packed) < 100
+        if raw == cases[-1]:
+            subprocess.run([binary, src, dst], check=True, timeout=30)
+            assert packed == dst.read_bytes()
+        assert subprocess.check_output([codec, "-dc"], input=packed) == raw
+        if codec == "xz":
+            subprocess.run(["xz", "-t"], input=packed, check=True)
+            assert lzma.decompress(packed) == raw
+    print(f"{codec}: {len(cases)} encoder round trips")
+
+
 def test_brotli(folder):
+    check_encoder(folder, "brotli")
     br_bin = shutil.which("brotli")
     assert br_bin, "brotli CLI not found in PATH"
     binary = build(
@@ -640,7 +728,7 @@ fn main() !alloc !io !panic -> Result(unit) {
     for idx, (got, want) in enumerate(zip(got_cli, cli_exp, strict=True)):
         assert got == want, f"brotli CLI mismatch at case {idx} (got_len={len(got)//2 if got != '-' else -1}, want_len={len(want)//2})"
 
-    # 2) Squid uncompressed framing -> brotli -d
+    # 2) Squid compression -> brotli -d
     c_out = run_lines(binary, [f"c {s.hex()}" for s in samples[:20]])
     for raw, h in zip(samples[:20], c_out, strict=True):
         got = subprocess.check_output([br_bin, "-d"], input=bytes.fromhex(h), timeout=10)
@@ -687,6 +775,7 @@ fn main() !alloc !fs !panic -> Result(unit) {{
 
 
 def test_xz(folder):
+    check_encoder(folder, "xz")
     import lzma
 
     xz_bin = shutil.which("xz")
@@ -774,7 +863,7 @@ fn main() !alloc !io !panic -> Result(unit) {
     # Concatenated streams + 4-byte stream padding
     p1 = subprocess.check_output([xz_bin, "-c", "-1", "--check=crc32"], input=b"part one " * 100)
     p2 = subprocess.check_output([xz_bin, "-c", "-3", "--check=sha256"], input=b"part two " * 100)
-    cli_in.append(f"d {(p1 + b'\x00\x00\x00\x00' + p2 + b'\x00\x00\x00\x00').hex()}")
+    cli_in.append("d " + (p1 + bytes(4) + p2 + bytes(4)).hex())
     cli_exp.append((b"part one " * 100 + b"part two " * 100).hex())
 
     got_cli = run_lines(binary, cli_in)

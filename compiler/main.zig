@@ -247,7 +247,7 @@ const App = struct {
             if (app.sanitize) try argv.append(app.a, "-DSQ_LEAKS");
         } else {
             cc_name = app.env.get("SQUID_CC") orelse app.env.get("CC") orelse "cc";
-            try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
+            try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O3" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
             if (!app.release) try argv.appendSlice(app.a, &.{ "-DSQ_DEV", "-fno-optimize-sibling-calls" });
             if (@import("builtin").os.tag == .linux) {
                 if (std.process.run(app.a, app.io, .{ .argv = &.{ cc_name, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null" } })) |probe| {
@@ -867,8 +867,8 @@ const App = struct {
         var w = Io.File.stdout().writerStreaming(app.io, &buf);
         if (app.paths.items.len == 0 or std.mem.eql(u8, app.paths.items[0], "std")) {
             for (project.libs) |l| {
-                // Of no use to anyone but the compiler in Squid.
-                if (std.mem.eql(u8, l.name, "native")) continue;
+                // Of no use to anyone but the compiler in Squid, or the library itself.
+                if (std.mem.eql(u8, l.name, "native") or l.name[0] == '_') continue;
                 // The first sentence.
                 var lines = std.mem.splitScalar(u8, l.source, '\n');
                 var intro: []const u8 = "";

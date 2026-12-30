@@ -2294,6 +2294,13 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
         self.err("TGT_NO_THREADS", name_span, "threads do not work in WebAssembly; `task.spawn` cannot be used here")
     }
     for i, p in params { self.passed(out[i].node, p.ty, info.full_name) }
+    // Count without materializing matches. Both calls have already been checked.
+    if info.full_name == "Vec.len" && out.len() == 1 && let .call(inner, inputs) = out[0].node.kind && inner < self.s.insts.len() && inputs.len() == 2 {
+        let f = self.s.fns[self.s.insts[inner].func]
+        if f.full_name == "Regex.find_all" && self.s.modules[f.module].name == "std/regex" && let .some(.func(count)) = self.method(inputs[0].node.ty, "_count") {
+            return node(info.ret, span, .call(self.instance(count, []), inputs))
+        }
+    }
     let inst = self.instance(id, slots)
     node(self.s.types.subst(info.ret, slots), span, .call(inst, out))
 }

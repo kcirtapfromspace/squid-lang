@@ -1,0 +1,19 @@
+import "std/env"
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+
+    let prime = Vec.filled(n, true)
+    let count = 0
+    for i in 2..n {
+        if prime[i] {
+            count += 1
+            let j = i * i
+            while j < n {
+                prime[j] = false
+                j += i
+            }
+        }
+    }
+    print(count)
+}

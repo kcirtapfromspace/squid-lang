@@ -1,13 +1,12 @@
 /// Sound as samples: tones, mixing, resampling, envelopes, filters and the Fourier transform.
 /// Sample processing for std/wav clips. One-pole RC filters, linear ADSR
 /// and the radix-two Cooley–Tukey transform. No playback or device access.
-/// ```squid
-/// import "std/audio"
-/// fn main() !alloc -> Result(unit) {
-///     let _ = audio.source(.sine, 1024, audio.Options {})?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/audio"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = audio.source(.sine, 1024, audio.Options {})?
+///         .ok
+///     }
 
 //! Discrete-time signal processing.
 import "std/math"

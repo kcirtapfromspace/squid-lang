@@ -39,17 +39,9 @@ const P3: u32 = 3266489917
 const P4: u32 = 668265263
 const P5: u32 = 374761393
 
-fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32() }
-
 fn rotl32(x: u32, r: i64) -> u32
     requires 1 <= r && r <= 31
 { (x << r) | (x >> (32 - r)) }
-
-fn u32_le(data: Vec(u8), p: i64) -> u32
-    requires p >= 0 && p + 4 <= data.len()
-{
-    data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
-}
 
 fn put32_le(mut out: Vec(u8), v: u32) !alloc
     ensures out.len() == old(out).len() + 4
@@ -74,14 +66,14 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
         while i + 16 <= end
             invariant start <= i && i <= end
         {
-            let a = u32_le(data, i)
-            let b = u32_le(data, i + 4)
-            let c = u32_le(data, i + 8)
-            let d = u32_le(data, i + 12)
-            v1 = mul32(rotl32(v1.wrapping_add(mul32(a, P2)), 13), P1)
-            v2 = mul32(rotl32(v2.wrapping_add(mul32(b, P2)), 13), P1)
-            v3 = mul32(rotl32(v3.wrapping_add(mul32(c, P2)), 13), P1)
-            v4 = mul32(rotl32(v4.wrapping_add(mul32(d, P2)), 13), P1)
+            let a = bytes.u32_le(data, i)
+            let b = bytes.u32_le(data, i + 4)
+            let c = bytes.u32_le(data, i + 8)
+            let d = bytes.u32_le(data, i + 12)
+            v1 = rotl32(v1.wrapping_add(a.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v2 = rotl32(v2.wrapping_add(b.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v3 = rotl32(v3.wrapping_add(c.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v4 = rotl32(v4.wrapping_add(d.wrapping_mul(P2)), 13).wrapping_mul(P1)
             i += 16
         }
         h = rotl32(v1, 1).wrapping_add(rotl32(v2, 7)).wrapping_add(rotl32(v3, 12)).wrapping_add(rotl32(v4, 18))
@@ -92,17 +84,17 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
     while i + 4 <= end
         invariant start <= i && i <= end
     {
-        h = mul32(rotl32(h.wrapping_add(mul32(u32_le(data, i), P3)), 17), P4)
+        h = rotl32(h.wrapping_add(bytes.u32_le(data, i).wrapping_mul(P3)), 17).wrapping_mul(P4)
         i += 4
     }
     while i < end
         invariant start <= i && i <= end
     {
-        h = mul32(rotl32(h.wrapping_add(mul32(data[i].to_u32(), P5)), 11), P1)
+        h = rotl32(h.wrapping_add(data[i].to_u32().wrapping_mul(P5)), 11).wrapping_mul(P1)
         i += 1
     }
-    h = mul32(h ^ (h >> 15), P2)
-    h = mul32(h ^ (h >> 13), P3)
+    h = (h ^ (h >> 15)).wrapping_mul(P2)
+    h = (h ^ (h >> 13)).wrapping_mul(P3)
     h ^ (h >> 16)
 }
 
@@ -147,14 +139,14 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
     while ip <= mf_limit
         invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
     {
-        let h = (mul32(u32_le(src, ip), P1) >> shift).to_i64() % size
+        let h = (bytes.u32_le(src, ip).wrapping_mul(P1) >> shift).to_i64() % size
         let prev = table[h]
         table[h] = ip
-        if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && u32_le(src, prev) == u32_le(src, ip) {
-            let ml = 4
-            while ip + ml < match_limit && prev + ml < end && src[prev + ml] == src[ip + ml]
-                invariant 4 <= ml && ip + ml <= match_limit && prev + ml <= end
-            {
+        if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && bytes.u32_le(src, prev) == bytes.u32_le(src, ip) {
+            let ml = 4 + bytes.same(src, prev + 4, src, ip + 4, match_limit - ip - 4)
+            while ip > anchor && prev > start && src[ip - 1] == src[prev - 1] {
+                ip -= 1
+                prev -= 1
                 ml += 1
             }
             let lit_len = ip - anchor
@@ -172,7 +164,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
             anchor = ip
             if ip <= mf_limit && ip >= start + 2 {
                 let p2 = ip - 2
-                let h2 = (mul32(u32_le(src, p2), P1) >> shift).to_i64() % size
+                let h2 = (bytes.u32_le(src, p2).wrapping_mul(P1) >> shift).to_i64() % size
                 table[h2] = p2
             }
         } else {
@@ -230,6 +222,19 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
         let token = src[pos].to_i64()
         pos += 1
         let lit_len = token >> 4
+        // With room for both lengths, only the distance needs checking.
+        if lit_len < 15 && (token & 15) < 15 && end - pos >= 16 && limit - out.len() >= 32 {
+            let at = pos + lit_len
+            let off = src[at].to_i64() | (src[at + 1].to_i64() << 8)
+            let from = out.len() + lit_len - off
+            let count = (token & 15) + 4
+            if off >= count && from >= dict_base {
+                out.extend(src[pos..at])
+                out.extend(out[from..from + count])
+                pos = at + 2
+                continue
+            }
+        }
         let avail = limit - out.len()
         if lit_len == 15 {
             lit_len = read_ext_len(src, mut pos, end, 15, avail)?
@@ -237,7 +242,7 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
             return .err(bad("output exceeds limit"))
         }
         if lit_len > end - pos { return .err(bad("truncated literals")) }
-        copy_bytes(mut out, src, pos, lit_len)
+        if lit_len != 0 { out.extend(src[pos..pos + lit_len]) }
         pos += lit_len
         if pos == end { break }
         if end - pos < 2 { return .err(bad("truncated match offset")) }
@@ -251,7 +256,10 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
         } else if match_len > avail2 {
             return .err(bad("output exceeds limit"))
         }
-        bytes.copy_back(mut out, offset, match_len)
+        if offset >= match_len {
+            let at = out.len() - offset
+            out.extend(out[at..at + match_len])
+        } else { bytes.copy_back(mut out, offset, match_len) }
     }
     .ok
 }
@@ -344,17 +352,18 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     if max_size > 4611686018427387903 { max_size = 4611686018427387903 }
     if data.is_empty() { return .err(bad("empty input")) }
     let out: Vec(u8) = []
+    out.reserve(min(max_size, min(data.len(), 8388608) * 2))
     let pos = 0
     let n = data.len()
     while pos < n
         invariant 0 <= pos && pos <= n && out.len() <= max_size
     {
         if n - pos < 4 { return .err(bad("truncated frame magic")) }
-        let magic = u32_le(data, pos)
+        let magic = bytes.u32_le(data, pos)
         pos += 4
         if (magic & 0xFFFFFFF0) == 0x184D2A50 {
             if n - pos < 4 { return .err(bad("truncated skippable frame")) }
-            let skip = u32_le(data, pos).to_i64()
+            let skip = bytes.u32_le(data, pos).to_i64()
             pos += 4
             if skip > n - pos { return .err(bad("truncated skippable payload")) }
             pos += skip
@@ -397,7 +406,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             invariant 0 <= pos && pos <= n && out.len() >= frame_start && out.len() <= max_size
         {
             if n - pos < 4 { return .err(bad("truncated block size")) }
-            let bhdr = u32_le(data, pos)
+            let bhdr = bytes.u32_le(data, pos)
             pos += 4
             if bhdr == 0 { break }
             let raw = (bhdr & 0x80000000) != 0
@@ -407,7 +416,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             pos += bsz
             if b_check {
                 if n - pos < 4 { return .err(bad("truncated block checksum")) }
-                if xxh32_slice(data, bstart, bsz, 0) != u32_le(data, pos) {
+                if xxh32_slice(data, bstart, bsz, 0) != bytes.u32_le(data, pos) {
                     return .err(bad("bad block checksum"))
                 }
                 pos += 4
@@ -426,7 +435,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
         if has_size && frame_len != expected_size { return .err(bad("content size mismatch")) }
         if c_check {
             if n - pos < 4 { return .err(bad("truncated content checksum")) }
-            if xxh32_slice(out, frame_start, frame_len, 0) != u32_le(data, pos) {
+            if xxh32_slice(out, frame_start, frame_len, 0) != bytes.u32_le(data, pos) {
                 return .err(bad("bad content checksum"))
             }
             pos += 4
@@ -442,7 +451,7 @@ test "xxHash32 specification vectors" {
     let p: u32 = 2654435761
     for _ in 0..101 {
         buf.push((p >> 24).wrap_u8())
-        p = mul32(p, p)
+        p = p.wrapping_mul(p)
     }
     assert_eq(xxh32_slice(buf, 0, 1, 0), 0xB85CBEE5)
     assert_eq(xxh32_slice(buf, 0, 14, 0), 0xE5AA0AB4)

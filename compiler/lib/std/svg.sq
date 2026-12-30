@@ -1,11 +1,10 @@
 /// Draw SVG geometry and paint it into an RGBA image.
-/// ```squid
-/// import "std/svg"
-/// fn main() !alloc -> Result(unit) {
-///     let _ = svg.paint("<svg><circle cx='4' cy='4' r='3'/></svg>", 8, 8)?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/svg"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = svg.paint("<svg><circle cx='4' cy='4' r='3'/></svg>", 8, 8)?
+///         .ok
+///     }
 ///
 /// Supports inline presentation styles and local references. No external
 /// resources, text rendering, stylesheets or clipping paths.

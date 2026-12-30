@@ -239,32 +239,10 @@ pub fn str.split_once(self: str, separator: str) -> Option(Halves) {
 }
 
 /// The parts between any run of spaces, tabs and line ends.
-pub fn str.words(self: str) !alloc -> Vec(str) {
-    let out: Vec(str) = []
-    let start = -1
-    for i in 0..self.len() {
-        let b = self.byte(i)
-        if b == 32 || (b >= 9 && b <= 13) {
-            if start >= 0 { out.push(self[start..i]) }
-            start = -1
-        } else if start < 0 { start = i }
-    }
-    if start >= 0 { out.push(self[start..self.len()]) }
-    out
-}
+pub extern fn str.words(self: str) !alloc -> Vec(str) from "squid"
 
 /// Without the line ends, `\r` included. A line end at the very end adds no empty line.
-pub fn str.lines(self: str) !alloc -> Vec(str) {
-    let out: Vec(str) = []
-    let from = 0
-    while from < self.len() {
-        let end = self.find_from("\n", from) ?? self.len()
-        let line = self[from..end]
-        out.push(line.strip_suffix("\r") ?? line)
-        from = end + 1
-    }
-    out
-}
+pub extern fn str.lines(self: str) !alloc -> Vec(str) from "squid"
 
 /// Each character as text of its own.
 pub fn str.chars(self: str) !alloc -> Vec(str) {
@@ -312,15 +290,17 @@ fn str._padding(self: str, width: i64, with: str) !alloc -> str {
     out
 }
 
-extern fn str._is_int(self: str) -> bool from "squid"
-extern fn str._int(self: str) -> i64 from "squid"
+extern fn str._parse_int(self: str, mut value: i64) -> bool from "squid"
 extern fn str._is_uint(self: str) -> bool from "squid"
 extern fn str._uint(self: str) -> u64 from "squid"
 extern fn str._is_float(self: str) -> bool from "squid"
 extern fn str._float(self: str) -> f64 from "squid"
 
 /// The whole text must be digits, with `-` in front at most: no spaces, no `+`.
-pub fn str.to_i64(self: str) -> Option(i64) { if self._is_int() { .some(self._int()) } else { .none } }
+pub fn str.to_i64(self: str) -> Option(i64) {
+    let value = 0
+    if self._parse_int(mut value) { .some(value) } else { .none }
+}
 
 pub fn str.to_u64(self: str) -> Option(u64) { if self._is_uint() { .some(self._uint()) } else { .none } }
 
@@ -378,11 +358,19 @@ pub fn i64.div_floor(self: i64, n: i64) -> i64 {
 }
 
 pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"
+pub extern fn i64.wrapping_sub(self: i64, x: i64) -> i64 from "squid"
 pub extern fn i64.wrapping_mul(self: i64, x: i64) -> i64 from "squid"
 pub extern fn u64.wrapping_add(self: u64, x: u64) -> u64 from "squid"
+pub extern fn u64.wrapping_sub(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u64.wrapping_mul(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u32.wrapping_add(self: u32, x: u32) -> u32 from "squid"
+pub extern fn u32.wrapping_sub(self: u32, x: u32) -> u32 from "squid"
+pub extern fn u32.wrapping_mul(self: u32, x: u32) -> u32 from "squid"
 pub extern fn u64.count_ones(self: u64) -> i64 from "squid"
+/// How many bits above the highest one are zero: 64 for 0.
+pub extern fn u64.leading_zeros(self: u64) -> i64 from "squid"
+/// How many bits below the lowest one are zero: 64 for 0.
+pub extern fn u64.trailing_zeros(self: u64) -> i64 from "squid"
 
 /// Lower case, no `0x`, no leading zeros.
 pub extern fn u64.to_hex(self: u64) !alloc -> str from "squid"
@@ -509,17 +497,28 @@ fn _sort_plain<T>(mut all: Vec(T), before: fn(T, T) !any -> bool) !alloc {
             let end = min(start + 2 * width, n)
             let i = start
             let j = middle
-            let done = middle >= end || !before(all[middle], all[middle - 1])
-            for k in start..end {
-                if done {
-                    to[k] = all[k]
-                } else if i < middle && (j >= end || !before(all[j], all[i])) {
-                    to[k] = all[i]
-                    i += 1
-                } else {
-                    to[k] = all[j]
-                    j += 1
+            let k = start
+            if middle < end && before(all[middle], all[middle - 1]) {
+                while i < middle && j < end {
+                    let left = all[i]
+                    let right = all[j]
+                    if before(right, left) {
+                        to[k] = right
+                        j += 1
+                    } else {
+                        to[k] = left
+                        i += 1
+                    }
+                    k += 1
                 }
+            }
+            for p in i..middle {
+                to[k] = all[p]
+                k += 1
+            }
+            for p in j..end {
+                to[k] = all[p]
+                k += 1
             }
             start = end
         }
@@ -679,17 +678,19 @@ pub extern fn HashMap.contains<K: Hash, V>(self: HashMap(K, V), key: K) -> bool 
 
 /// `map.get(key) ?? 0`. `map[key]` traps when the key is missing.
 pub fn HashMap.get<K: Hash, V>(self: HashMap(K, V), key: K) -> Option(V) {
-    if self.contains(key) { .some(self[key]) } else { .none }
+    let slot = self._slot(key)
+    if slot < 0 { .none } else { .some(self._value(slot)) }
 }
 
 /// Takes out a key. The last one added takes its place in the order.
 pub fn HashMap.remove<K: Hash, V>(mut self: HashMap(K, V), key: K) !alloc -> Option(V) {
-    let out: Vec(V) = []
-    self._remove(key, mut out)
-    out.pop()
+    let slot = self._slot(key)
+    if slot < 0 { .none } else { .some(self._take(slot)) }
 }
 
-extern fn HashMap._remove<K: Hash, V>(mut self: HashMap(K, V), key: K, mut out: Vec(V)) !alloc from "squid"
+extern fn HashMap._slot<K: Hash, V>(self: HashMap(K, V), key: K) -> i64 from "squid"
+extern fn HashMap._value<K: Hash, V>(self: HashMap(K, V), slot: i64) -> V from "squid"
+extern fn HashMap._take<K: Hash, V>(mut self: HashMap(K, V), slot: i64) !alloc -> V from "squid"
 
 pub extern fn HashMap.clear<K: Hash, V>(mut self: HashMap(K, V)) from "squid"
 

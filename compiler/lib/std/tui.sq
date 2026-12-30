@@ -1,14 +1,14 @@
 /// Draw full-screen terminal programs and handle keyboard and mouse events.
-/// ```squid
-/// import "std/tui"
-/// fn main() !alloc !io !time -> Result(unit) {
-///     tui.run("Press any key", |msg, mut s| {
-///         let area = s.area()
-///         s.text(area, msg)
-///     }, |mut _, _| false)?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/tui"
+///     fn main() !alloc !io !time -> Result(unit) {
+///         tui.run("Press any key", |msg, mut s| {
+///             let area = s.area()
+///             s.text(area, msg)
+///         }, |mut _, _| false)?
+///         .ok
+///     }
+///
 /// Requires a native terminal for stdin and stdout.
 import "std/io"
 import "std/term"

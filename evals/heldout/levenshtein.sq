@@ -1,0 +1,46 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+fn word(mut seed: u64) !alloc -> str {
+    let len = 8 + next(mut seed, 25)
+    let s = ""
+    for _ in 0..len {
+        let i = next(mut seed, 26)
+        s += "abcdefghijklmnopqrstuvwxyz"[i..i + 1]
+    }
+    s
+}
+
+fn distance(a: str, b: str) !alloc -> i64 {
+    let prev: Vec(i64) = []
+    for j in 0..b.len() + 1 { prev.push(j) }
+    let row = Vec.filled(b.len() + 1, 0)
+    for i in 0..a.len() {
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let sub = prev[j] + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            row[j + 1] = min(sub, min(row[j] + 1, prev[j + 1] + 1))
+        }
+        let tmp = prev
+        prev = row
+        row = tmp
+    }
+    prev[b.len()]
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let total = 0
+    for _ in 0..n {
+        let a = word(mut seed)
+        let b = word(mut seed)
+        total += distance(a, b)
+    }
+    print(total)
+}

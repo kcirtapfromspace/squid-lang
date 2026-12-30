@@ -1,11 +1,10 @@
 /// Read and write 8-bit JPEG pictures.
-/// ```squid
-/// import "std/jpeg"
-/// fn main() !alloc -> Result(unit) {
-///     let _ = jpeg.write(jpeg.Frame { width: 1, height: 1, rgb: [255,0,0] })?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/jpeg"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = jpeg.write(jpeg.Frame { width: 1, height: 1, rgb: [255,0,0] })?
+///         .ok
+///     }
 ///
 /// Reads baseline and progressive Huffman coding with 8-bit quantizers,
 /// sampling factors 1 or 2, up to 64 MiB, 1024 markers and 64 scans.

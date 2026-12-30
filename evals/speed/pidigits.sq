@@ -1,0 +1,33 @@
+import "std/bigint"
+import "std/env"
+
+fn main() !alloc !io !panic !proc {
+    let n = env.args()[0].to_i64().unwrap()
+    let ten = bigint.from(10)
+    let acc = bigint.from(0)
+    let den = bigint.from(1)
+    let num = bigint.from(1)
+    let line = ""
+    let i = 0
+    let k = 0
+    while i < n {
+        k += 1
+        let odd = bigint.from(2 * k + 1)
+        acc = acc.add(num.add(num)).mul(odd)
+        den = den.mul(odd)
+        num = num.mul(bigint.from(k))
+        if num.cmp(acc) > 0 { continue }
+        // The digit is certain when 3 and 4 times `num` give the same.
+        let three = num.add(num).add(num).add(acc)
+        let digit = three.divmod(den).unwrap().q
+        if digit.cmp(three.add(num).divmod(den).unwrap().q) != 0 { continue }
+        line += digit.show()
+        i += 1
+        if i % 10 == 0 || i == n {
+            print("${line.pad_end(10, " ")}\t:${i}")
+            line = ""
+        }
+        acc = acc.sub(den.mul(digit)).mul(ten)
+        num = num.mul(ten)
+    }
+}

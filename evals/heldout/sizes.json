@@ -1,0 +1,14 @@
+{
+  "dijkstra": 1500,
+  "lru": 4000000,
+  "levenshtein": 150000,
+  "groupby": 1000000,
+  "matmul": 500,
+  "sieve": 32000000,
+  "life": 400,
+  "calc": 250000,
+  "huffman": 6500000,
+  "particles": 50000,
+  "wordfreq-structs": 1000000,
+  "queens": 12
+}

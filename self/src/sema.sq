@@ -752,6 +752,13 @@ pub fn Sema.boxed(mut self, choice: i64, payload: i64) !alloc -> bool {
     self.holds(payload, choice, mut seen)
 }
 
+/// The variant of a boxed value for which no block is made: the first without a payload.
+pub fn Sema.hollow(self, payload: i64) -> Option(i64) {
+    let adt = self.adt_of(payload)?
+    for i, v in self.adts[adt.id].variants { if v.payload.is_empty() { return .some(i) } }
+    .none
+}
+
 /// Whether a `t` holds a `target` without a heap block in between.
 fn Sema.holds(mut self, t: i64, target: i64, mut seen: HashSet(i64)) !alloc -> bool {
     if t == target { return true }

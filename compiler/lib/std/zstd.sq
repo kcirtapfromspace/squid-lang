@@ -1,9 +1,10 @@
-/// Zstandard, read completely and written simply.
+/// Zstandard compression and decompression.
 ///
 /// Zstandard compression (RFC 8878). Reads raw, RLE and compressed blocks, 1/4-stream
 /// Huffman literals (direct/FSE weights, treeless), predefined/RLE/FSE/repeat tables,
 /// repeat offsets, skippable/concatenated frames and xxHash64 checksums (no dictionaries).
-/// Writes RLE, predefined-FSE LZ77 matches (raw literals) and raw blocks with checksums.
+/// Writes checksummed frames with up to 8 MiB of match history, repeat offsets,
+/// four-stream Huffman or raw literals and per-block FSE tables.
 ///
 ///     import "std/http"
 ///     import "std/zstd"
@@ -33,7 +34,7 @@ fn take_le(b: Vec(u8), mut p: i64, e: i64, n: i64) -> Result(i64, ZstdError) req
     p += n
     .ok(v)
 }
-fn u64l(b: Vec(u8), p: i64) -> u64 { bytes.read_u64_le(b, p) ?? 0 }
+
 fn put3(mut out: Vec(u8), v: i64) !alloc { out.extend([(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8()]) }
 fn xr(a: u64, v: u64, q1: u64, q2: u64) -> u64 { rol(a.wrapping_add(v.wrapping_mul(q2)), 31).wrapping_mul(q1) }
 fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0 && s + len <= d.len() {
@@ -44,7 +45,7 @@ fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0
     if len >= 32 {
         let v: Vec(u64) = [q[0].wrapping_add(q[1]), q[1], 0, (~q[0]).wrapping_add(1)]
         while i + 32 <= e invariant s <= i && i <= e {
-            for j in 0..4 { v[j] = xr(v[j], u64l(d, i + j * 8), q[0], q[1]) }
+            for j in 0..4 { v[j] = xr(v[j], bytes.u64_le(d, i + j * 8), q[0], q[1]) }
             i += 32
         }
         h = rol(v[0], 1).wrapping_add(rol(v[1], 7)).wrapping_add(rol(v[2], 12)).wrapping_add(rol(v[3], 18))
@@ -52,7 +53,7 @@ fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0
     }
     h = h.wrapping_add(len.to_u64())
     while i + 8 <= e invariant s <= i && i <= e {
-        h = rol(h ^ xr(0, u64l(d, i), q[0], q[1]), 27).wrapping_mul(q[0]).wrapping_add(q[3])
+        h = rol(h ^ xr(0, bytes.u64_le(d, i), q[0], q[1]), 27).wrapping_mul(q[0]).wrapping_add(q[3])
         i += 8
     }
     if i + 4 <= e {
@@ -69,14 +70,14 @@ fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0
 }
 
 fn hbit(x: i64) -> i64 requires x >= 1 ensures result >= 0 && result <= 62 {
-    let b = 0
-    while (x >> b) > 1 && b < 62 invariant 0 <= b && b <= 62 { b += 1 }
-    b
+    63 - x.to_u64().leading_zeros()
 }
 fn xbits(c: i64, ml: bool) -> i64 { if ml { if c < 32 { 0 } else if c < 36 { 1 } else if c < 38 { 2 } else if c < 40 { 3 } else if c < 42 { 4 } else if c == 42 { 5 } else { c - 36 } } else if c < 16 { 0 } else if c < 20 { 1 } else if c < 22 { 2 } else if c < 24 { 3 } else if c == 24 { 4 } else { c - 19 } }
 fn xbase(c: i64, ml: bool) -> i64 {
     let cut = if ml { 32 } else { 16 }
     if c < cut { return if ml { c + 3 } else { c } }
+    if ml && c >= 43 { return 3 + (1 << (c - 36)) }
+    if !ml && c >= 25 { return 1 << (c - 19) }
     let b = if ml { 35 } else { 16 }
     for i in cut..c { b += 1 << xbits(i, ml) }
     b
@@ -173,12 +174,23 @@ fn rb_init(d: Vec(u8), s: i64, e: i64) -> Result(RBits, ZstdError) requires s >=
     .ok(RBits { d, s, p: e - 1, acc: (d[e - 1].to_i64() & ((1 << hi) - 1)).to_u64(), av: hi })
 }
 
-fn RBits.read(mut self: RBits, n: i64) -> Result(i64, ZstdError) requires n >= 0 && n <= 32 {
-    while self.av <= 56 && self.p > self.s {
+// Leave one spare bit so that a zero-width field never shifts by 64.
+fn RBits.fill(mut self: RBits) {
+    if self.p - self.s >= 8 {
+        let k = (63 - self.av) >> 3
+        self.p -= k
+        self.acc = (self.acc << (8 * k)) | (bytes.u64_le(self.d, self.p) & ((1.to_u64() << (8 * k)) - 1))
+        self.av += k * 8
+    }
+    while self.av < 56 && self.p > self.s {
         self.p -= 1
         self.acc = (self.acc << 8) | self.d[self.p].to_u64()
         self.av += 8
     }
+}
+
+fn RBits.read(mut self: RBits, n: i64) -> Result(i64, ZstdError) requires n >= 0 && n <= 32 {
+    if self.av < n { self.fill() }
     if n == 0 { return .ok(0) }
     if n > self.av { return .err(bad("bitstream underflow")) }
     self.av -= n
@@ -231,7 +243,7 @@ fn read_huff(src: Vec(u8), s: i64, e: i64, mut used: i64) !alloc -> Result(Huff,
 fn dec_huff(h: Huff, src: Vec(u8), s: i64, e: i64, count: i64, mut out: Vec(u8)) !alloc -> Result(unit, ZstdError) requires s >= 0 && e >= s && e <= src.len() && count >= 0 {
     let rb = rb_init(src, s, e)?
     for _ in 0..count {
-        let _ = rb.read(0)?
+        if rb.av < h.mb { rb.fill() }
         let ix = ((if rb.av >= h.mb { rb.acc >> (rb.av - h.mb) } else { rb.acc << (h.mb - rb.av) }) & ((1.to_u64() << h.mb) - 1)).to_i64()
         let nb = h.bits[ix].to_i64()
         if nb == 0 || nb > rb.av { return .err(bad("corrupt Huffman")) }
@@ -241,6 +253,19 @@ fn dec_huff(h: Huff, src: Vec(u8), s: i64, e: i64, count: i64, mut out: Vec(u8))
     if rb.av + (rb.p - rb.s) * 8 != 0 { return .err(bad("trailing Huffman bits")) }
     .ok
 }
+
+// Low to high: extra width, transition width, next state base, value base.
+fn entries(f: Fse, kind: i64) !alloc -> Vec(i64) {
+    let t: Vec(i64) = []
+    t.reserve(f.sym.len())
+    for i, c in f.sym {
+        let width = if kind == 1 { c } else { xbits(c, kind == 2) }
+        let base = if kind == 1 { 1 << c } else { xbase(c, kind == 2) }
+        t.push((base << 18) | (f.base[i] << 9) | (f.nb[i] << 5) | width)
+    }
+    t
+}
+
 struct FState { huff: Option(Huff) = .none, fse: Vec(Option(Fse)) = [.none, .none, .none], rep: Vec(i64) = [1, 4, 8] }
 fn decode_block(src: Vec(u8), s: i64, e: i64, fs: i64, win: i64, cap: i64, mut st: FState, mut out: Vec(u8)) !alloc -> Result(unit, ZstdError) requires s >= 0 && e >= s && e <= src.len() && fs >= 0 && fs <= out.len() ensures out.len() >= old(out).len() {
     let p = s
@@ -308,14 +333,56 @@ fn decode_block(src: Vec(u8), s: i64, e: i64, fs: i64, win: i64, cap: i64, mut s
         tbls.push(st.fse[k].ok_or(bad("repeat without table"))?)
     }
     let rb = rb_init(src, p, e)?
-    let st3 = [rb.read(tbls[0].al)?, rb.read(tbls[1].al)?, rb.read(tbls[2].al)?]
+    let ll = entries(tbls[0], 0)
+    let of = entries(tbls[1], 1)
+    let ml = entries(tbls[2], 2)
+    let l = rb.read(tbls[0].al)?
+    let o = rb.read(tbls[1].al)?
+    let m = rb.read(tbls[2].al)?
     let li = 0
     let prod = 0
     for i in 0..nseq {
-        let ov = (1 << tbls[1].sym[st3[1]]) + rb.read(tbls[1].sym[st3[1]])?
-        let mv = xbase(tbls[2].sym[st3[2]], true) + rb.read(xbits(tbls[2].sym[st3[2]], true))?
-        let lv = xbase(tbls[0].sym[st3[0]], false) + rb.read(xbits(tbls[0].sym[st3[0]], false))?
-        if i + 1 < nseq { for j in [0, 2, 1] { st3[j] = tbls[j].base[st3[j]] + rb.read(tbls[j].nb[st3[j]])? } }
+        let a = ll[l]
+        let b = of[o]
+        let c = ml[m]
+        // A typical sequence fits in one word. The last sequence
+        // has no transitions, and wide or short reads use the checked tail.
+        let ob = b & 31
+        let mb = c & 31
+        let lb = a & 31
+        let ln = (a >> 5) & 15
+        let mn = (c >> 5) & 15
+        let on = (b >> 5) & 15
+        let total = ob + mb + lb + ln + mn + on
+        let ov = b >> 18
+        let mv = c >> 18
+        let lv = a >> 18
+        if rb.av < total && rb.p - p >= 8 { rb.fill() }
+        if i + 1 < nseq && rb.av >= total {
+            let v = rb.acc
+            let at = rb.av - ob
+            ov += ((v >> at) & ((1.to_u64() << ob) - 1)).to_i64()
+            at -= mb
+            mv += ((v >> at) & ((1.to_u64() << mb) - 1)).to_i64()
+            at -= lb
+            lv += ((v >> at) & ((1.to_u64() << lb) - 1)).to_i64()
+            at -= ln
+            l = ((a >> 9) & 511) + ((v >> at) & ((1.to_u64() << ln) - 1)).to_i64()
+            at -= mn
+            m = ((c >> 9) & 511) + ((v >> at) & ((1.to_u64() << mn) - 1)).to_i64()
+            at -= on
+            o = ((b >> 9) & 511) + ((v >> at) & ((1.to_u64() << on) - 1)).to_i64()
+            rb.av = at
+        } else {
+            ov += rb.read(ob)?
+            mv += rb.read(mb)?
+            lv += rb.read(lb)?
+            if i + 1 < nseq {
+                l = ((a >> 9) & 511) + rb.read(ln)?
+                m = ((c >> 9) & 511) + rb.read(mn)?
+                o = ((b >> 9) & 511) + rb.read(on)?
+            }
+        }
         let ix = if ov > 3 { 4 } else { ov + (if lv == 0 { 1 } else { 0 }) }
         let off = if ov > 3 { ov - 3 } else if ix <= 3 { st.rep[ix - 1] } else { st.rep[0] - 1 }
         if ix >= 3 { st.rep[2] = st.rep[1] }
@@ -324,11 +391,14 @@ fn decode_block(src: Vec(u8), s: i64, e: i64, fs: i64, win: i64, cap: i64, mut s
             st.rep[0] = off
         }
         if lv > lits.len() - li || lv > cap - prod { return .err(bad("literals overflow")) }
-        out.extend(lits[li..li + lv])
+        if lv > 0 { out.extend(lits[li..li + lv]) }
         li += lv
         prod += lv
         if off < 1 || off > min(win, out.len() - fs) || mv > cap - prod { return .err(bad("bad match")) }
-        bytes.copy_back(mut out, off, mv)
+        if mv <= off {
+            let from = out.len() - off
+            out.extend(out[from..from + mv])
+        } else { bytes.copy_back(mut out, off, mv) }
         prod += mv
     }
     if rb.av + (rb.p - rb.s) * 8 != 0 || lits.len() - li > cap - prod { return .err(bad("bad tail")) }
@@ -342,6 +412,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     if options.max_size < 0 || options.max_window < 0 || data.is_empty() { return .err(bad("invalid input")) }
     let max_sz = min(options.max_size, 4611686018427387903)
     let out: Vec(u8) = []
+    out.reserve(min(max_sz, min(data.len(), 4194304) * 3))
     let p = 0
     let n = data.len()
     while p < n {
@@ -363,9 +434,9 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             (1 << (10 + (wd >> 3))) + ((1 << (10 + (wd >> 3))) >> 3) * (wd & 7)
         }
         let fcs = if !sg && ff == 0 { 0 } else if ff == 3 {
-            if n - p < 8 || u64l(data, p) > 9223372036854775807 { return .err(bad("bad fcs")) }
+            if n - p < 8 || bytes.u64_le(data, p) > 9223372036854775807 { return .err(bad("bad fcs")) }
             p += 8
-            u64l(data, p - 8).to_i64()
+            bytes.u64_le(data, p - 8).to_i64()
         } else { take_le(data, mut p, n, if ff == 0 { 1 } else if ff == 1 { 2 } else { 4 })? + (if ff == 1 { 256 } else { 0 }) }
         if sg { win = fcs }
         let fs = out.len()
@@ -398,86 +469,411 @@ fn bput(mut out: Vec(u8), mut acc: u64, mut u: i64, val: i64, n: i64) !alloc {
     }
 }
 
-fn ffind(f: Fse, sym: i64, st: i64) -> i64 {
-    for u in 0..f.sym.len() { if f.sym[u] == sym && (st < 0 || (st >= f.base[u] && st < f.base[u] + (1 << f.nb[u]))) { return u } }
-    0
-}
-
 fn ecode(v: i64, ml: bool) -> i64 {
-    let c = if ml { if v < 35 { return v - 3 } else { 32 } } else if v < 16 { return v } else { 16 }
-    while c < (if ml { 52 } else { 35 }) && xbase(c + 1, ml) <= v { c += 1 }
-    c
+    if ml {
+        if v < 35 { return v - 3 }
+        if v >= 131 { return hbit(v - 3) + 36 }
+    } else {
+        if v < 16 { return v }
+        if v >= 64 { return hbit(v) + 19 }
+    }
+    let c = if ml { 32 } else { 16 }
+    let base = if ml { 35 } else { 16 }
+    while true {
+        base += 1 << xbits(c, ml)
+        if base > v { return c }
+        c += 1
+    }
 }
 
-fn enc_blk(src: Vec(u8), s: i64, len: i64, ts: Vec(Fse)) !alloc -> Vec(u8) requires s >= 0 && len >= 4 && s + len <= src.len() {
-    let e = s + len
-    let tbl = Vec.filled(4096, -1)
-    let lits: Vec(u8) = []
-    let seqs: Vec(i64) = []
-    let anc = s
-    let ip = s
-    while ip + 4 <= e {
-        let h = ((rdl(src, ip, 4).wrap_u32().to_u64().wrapping_mul(2654435761)) >> 20).to_i64() & 4095
-        let pr = tbl[h]
-        tbl[h] = ip
-        if pr >= s && pr < ip && rdl(src, pr, 4) == rdl(src, ip, 4) {
-            let ml = 4
-            while ip + ml < e && ml < 131072 && src[pr + ml] == src[ip + ml] { ml += 1 }
-            lits.extend(src[anc..ip])
-            seqs.extend([ip - anc, ip - pr + 3, ml])
-            ip += ml
-            anc = ip
-        } else { ip += 1 }
+// Normalize the histogram to a power of two, charging at least one slot
+// for each symbol. Correct rounding on the largest remaining bucket.
+fn normalize(hist: Vec(i64), total: i64, size: i64) !alloc -> Vec(i64) {
+    let freq = Vec.filled(hist.len(), 0)
+    let left = size
+    for i, v in hist { if v > 0 {
+        freq[i] = max(1, (v * size + total / 2) / total)
+        left -= freq[i]
+    } }
+    while left != 0 {
+        let k = 0
+        for i in 1..freq.len() { if freq[i] > freq[k] { k = i } }
+        let delta = max(left, 1 - freq[k])
+        freq[k] += delta
+        left -= delta
     }
-    if seqs.is_empty() { return [] }
-    lits.extend(src[anc..e])
-    let blk: Vec(u8) = []
-    put3(mut blk, (lits.len() << 4) | 12)
-    blk.extend(lits)
-    let nseq = seqs.len() / 3
-    if nseq < 128 { blk.push(nseq.to_u8()) } else if nseq < 32512 { blk.extend([((nseq >> 8) + 128).to_u8(), (nseq & 255).to_u8()]) } else { blk.extend([255, ((nseq - 32512) & 255).to_u8(), ((nseq - 32512) >> 8).to_u8()]) }
-    blk.push(0)
+    freq
+}
+
+fn finish_bits(mut dst: Vec(u8), acc: u64, used: i64) !alloc {
+    dst.push((acc | (1.to_u64() << used)).to_u8())
+}
+
+// RFC 8878, 4.1.1. Count zero runs separately and use the shorter
+// representation below the cutoff for the current remaining total.
+fn write_counts(mut dst: Vec(u8), freq: Vec(i64), al: i64) !alloc {
+    let acc = (al - 5).to_u64()
+    let used = 4
+    let rem = (1 << al) + 1
+    let i = 0
+    while rem > 1 {
+        let b = hbit(rem)
+        let th = 1 << b
+        let cut = 2 * th - 1 - rem
+        let v = freq[i] + 1
+        bput(mut dst, mut acc, mut used, if v >= th { v + cut } else { v }, if v < cut { b } else { b + 1 })
+        rem -= freq[i]
+        i += 1
+        if v == 1 {
+            let zeros = 0
+            while freq[i] == 0 {
+                i += 1
+                zeros += 1
+            }
+            while zeros >= 3 {
+                bput(mut dst, mut acc, mut used, 3, 2)
+                zeros -= 3
+            }
+            bput(mut dst, mut acc, mut used, zeros, 2)
+        }
+    }
+    if used > 0 { dst.push(acc.to_u8()) }
+}
+
+// Inverse of build_fse. With state in [size, 2*size), discard just
+// enough low bits to land in [frequency, 2*frequency).
+struct Encoder { al: i64, start: Vec(i64), width: Vec(i64), next: Vec(i64) }
+fn inverse(f: Fse, n: i64) !alloc -> Encoder {
+    let size = 1 << f.al
+    let counts = Vec.filled(n, 0)
+    for c in f.sym { counts[c] += 1 }
+    let start = Vec.filled(n, 0)
+    let width = Vec.filled(n, 0)
+    let pos = 0
+    for i, count in counts { if count > 0 {
+        start[i] = pos - count
+        let b = f.al - hbit(count)
+        width[i] = (b << 16) - (count << b)
+        counts[i] = pos
+        pos += count
+    } }
+    let next = Vec.filled(size, 0)
+    for i, c in f.sym {
+        next[counts[c]] = i + size
+        counts[c] += 1
+    }
+    Encoder { al: f.al, start, width, next }
+}
+
+fn Encoder.step(self: Encoder, c: i64, state: i64, mut acc: u64, mut used: i64) -> i64 {
+    let b = (self.width[c] + state) >> 16
+    acc = acc | ((state & ((1 << b) - 1)).to_u64() << used)
+    used += b
+    self.next[self.start[c] + (state >> b)]
+}
+
+fn Encoder.first(self: Encoder, c: i64) -> i64 {
+    let state = 1 << self.al
+    self.next[self.start[c] + (state >> ((self.width[c] + state) >> 16))]
+}
+
+fn weight_header(w: Vec(i64), last: i64) !alloc -> Vec(u8) {
+    let dst: Vec(u8) = []
+    if last <= 128 {
+        dst.push((127 + last).to_u8())
+        for i in 0..((last + 1) / 2) { dst.push((16 * w[2 * i] + (if 2 * i + 1 < last { w[2 * i + 1] } else { 0 })).to_u8()) }
+        return dst
+    }
+    let hist = Vec.filled(12, 0)
+    for i in 0..last { hist[w[i]] += 1 }
+    if hist[w[0]] == last { return [] }
+    let freq = normalize(hist, last, 32)
+    dst.push(0)
+    write_counts(mut dst, freq, 5)
+    let enc = inverse(build_fse(freq, 5).to_option() ?? Fse {}, 12)
+    // Both terminal states must require at least one bit so that
+    // decoding stops even when a single weight dominates the table.
+    let a = enc.next[enc.start[w[last - 1]] + freq[w[last - 1]]]
+    let b = enc.next[enc.start[w[last - 2]] + freq[w[last - 2]]]
     let acc: u64 = 0
     let used = 0
-    let st = [-1, -1, -1]
-    let i = nseq - 1
+    let i = last - 3
     while i >= 0 {
-        let cs = [ecode(seqs[i * 3], false), hbit(seqs[i * 3 + 1]), ecode(seqs[i * 3 + 2], true)]
-        let us = [ffind(ts[0], cs[0], st[0]), ffind(ts[1], cs[1], st[1]), ffind(ts[2], cs[2], st[2])]
-        if i + 1 < nseq { for j in [1, 2, 0] { bput(mut blk, mut acc, mut used, st[j] - ts[j].base[us[j]], ts[j].nb[us[j]]) } }
-        st = us
-        bput(mut blk, mut acc, mut used, seqs[i * 3] - xbase(cs[0], false), xbits(cs[0], false))
-        bput(mut blk, mut acc, mut used, seqs[i * 3 + 2] - xbase(cs[2], true), xbits(cs[2], true))
-        bput(mut blk, mut acc, mut used, seqs[i * 3 + 1] - (1 << cs[1]), cs[1])
+        let next = enc.step(w[i], a, mut acc, mut used)
+        bput(mut dst, mut acc, mut used, 0, 0)
+        a = b
+        b = next
         i -= 1
     }
-    for j in [2, 1] { bput(mut blk, mut acc, mut used, st[j], ts[j].al) }
-    bput(mut blk, mut acc, mut used, st[0] | (1 << ts[0].al), ts[0].al + 1)
-    if used > 0 { blk.push((acc & 255).to_u8()) }
+    bput(mut dst, mut acc, mut used, a - 32, 5)
+    bput(mut dst, mut acc, mut used, b - 32, 5)
+    finish_bits(mut dst, acc, used)
+    if dst.len() > 128 { return [] }
+    dst[0] = (dst.len() - 1).to_u8()
+    dst
+}
+
+// Merge two sorted queues (leaves and internal nodes). When the
+// deepest code is too long, raise the minimum frequency and retry.
+fn huff_literals(lits: Vec(u8)) !alloc -> Vec(u8) {
+    let hist = Vec.filled(256, 0)
+    for c in lits { hist[c.to_i64()] += 1 }
+    let leaves: Vec(i64) = []
+    let last = 0
+    for c, v in hist { if v > 0 {
+        last = c
+        leaves.push(v * 256 + c)
+    } }
+    if leaves.len() < 2 { return [] }
+    leaves.sort()
+    let floor = 1
+    let depth = Vec.filled(512, 0)
+    let parent = Vec.filled(512, 0)
+    let nodes = Vec.filled(512, 0)
+    let mb = 0
+    while true {
+        let a = 0
+        let b = 256
+        let root = 254 + leaves.len()
+        for j in 256..(root + 1) {
+            nodes[j] = 0
+            for _ in 0..2 {
+                if a < leaves.len() && (b == j || max(floor, leaves[a] >> 8) <= nodes[b]) {
+                    parent[leaves[a] & 255] = j
+                    nodes[j] += max(floor, leaves[a] >> 8)
+                    a += 1
+                } else {
+                    parent[b] = j
+                    nodes[j] += nodes[b]
+                    b += 1
+                }
+            }
+        }
+        let i = root - 1
+        while i >= 256 {
+            depth[i] = depth[parent[i]] + 1
+            i -= 1
+        }
+        mb = depth[256] + 1
+        if mb <= 11 { break }
+        floor *= 2
+    }
+    let w = Vec.filled(256, 0)
+    let code = Vec.filled(256, 0)
+    let bits = 0
+    for v in leaves {
+        let c = v & 255
+        depth[c] = depth[parent[c]] + 1
+        w[c] = mb + 1 - depth[c]
+        bits += hist[c] * depth[c]
+    }
+    if bits + 128 >= lits.len() * 8 { return [] }
+    let header = weight_header(w, last)
+    if header.is_empty() { return [] }
+    let rank = 0
+    for weight in 1..(mb + 1) { for c, value in w { if value == weight {
+        code[c] = rank >> (weight - 1)
+        rank += 1 << (weight - 1)
+    } } }
+    let dst: Vec(u8) = [0, 0, 0, 0, 0]
+    dst.extend(header)
+    let jump = dst.len()
+    dst.extend([0, 0, 0, 0, 0, 0])
+    let q = (lits.len() + 3) / 4
+    for stream in 0..4 {
+        let start = dst.len()
+        let i = min(lits.len(), (stream + 1) * q)
+        let acc: u64 = 0
+        let used = 0
+        while i > stream * q {
+            i -= 1
+            let c = lits[i].to_i64()
+            bput(mut dst, mut acc, mut used, code[c], depth[c])
+        }
+        finish_bits(mut dst, acc, used)
+        if stream < 3 {
+            let n = dst.len() - start
+            dst[jump + stream * 2] = (n & 255).to_u8()
+            dst[jump + stream * 2 + 1] = (n >> 8).to_u8()
+        }
+    }
+    if dst.len() >= lits.len() { return [] }
+    let h = 14 + (lits.len() << 4) + ((dst.len() - 5) << 22)
+    for j in 0..5 { dst[j] = ((h >> (8 * j)) & 255).to_u8() }
+    dst
+}
+
+fn sequence_table(hist: Vec(i64), n: i64, fallback: Encoder, shift: i64, mut dst: Vec(u8), mut mode: i64) !alloc -> Encoder {
+    for c, count in hist { if count == n {
+        dst[mode] = dst[mode] | (1 << shift).to_u8()
+        dst.push(c.to_u8())
+        let start = Vec.filled(hist.len(), -1)
+        let width = Vec.filled(hist.len(), -1)
+        return Encoder { al: 0, start, width, next: [1] }
+    } }
+    if n < 64 { return fallback }
+    let al = if shift == 4 || n < 1024 { 7 } else { 8 }
+    let freq = normalize(hist, n, 1 << al)
+    dst[mode] = dst[mode] | (2 << shift).to_u8()
+    write_counts(mut dst, freq, al)
+    inverse(build_fse(freq, al).to_option() ?? Fse {}, hist.len())
+}
+
+fn short_hash(v: u32) -> i64 { (v.to_u64().wrapping_mul(2654435761).wrap_u32() >> 16).to_i64() }
+fn long_hash(v: u64) -> i64 { ((v << 8).wrapping_mul(11400714785074694791) >> 47).to_i64() }
+
+struct Seq { ll: u32, ml: u32, ov: u32, l: u8, m: u8, o: u8 }
+struct Reps { a: i64 = 1, b: i64 = 4, c: i64 = 8 }
+fn enc_blk(src: Vec(u8), s: i64, len: i64, ts: Vec(Encoder), mut short: Vec(i64), mut long: Vec(i64), mut rep: Reps) !alloc -> Vec(u8) {
+    let e = s + len
+    let lits: Vec(u8) = []
+    let seqs: Vec(Seq) = []
+    seqs.reserve(len / 6)
+    lits.reserve(len)
+    let lh = Vec.filled(36, 0)
+    let oh = Vec.filled(29, 0)
+    let mh = Vec.filled(53, 0)
+    let sm = short.len() - 1
+    let lm = long.len() - 1
+    let anc = s
+    let ip = s
+    // Probe a four-byte prefix and a seven-byte prefix. Before taking
+    // a short match, check for a longer one at the next byte.
+    while ip + 9 <= e {
+        let v = bytes.u64_le(src, ip)
+        let h = short_hash(v.wrap_u32()) & sm
+        let g = long_hash(v) & lm
+        let pr = short[h]
+        let far = long[g]
+        short[h] = ip
+        long[g] = ip
+        let low = max(0, ip - 8388608)
+        let ml = 4
+        if ip > anc && rep.a <= ip && bytes.u32_le(src, ip - rep.a) == v.wrap_u32() {
+            pr = ip - rep.a
+        } else if far >= low && (bytes.u64_le(src, far) << 8) == (v << 8) {
+            pr = far
+            ml = 7
+        } else if pr >= low && bytes.u32_le(src, pr) == v.wrap_u32() {
+            let ahead = v >> 8
+            let lazy = long[long_hash(ahead) & lm]
+            if lazy > low && (bytes.u64_le(src, lazy) << 8) == (ahead << 8) {
+                ip += 1
+                pr = lazy
+                ml = 7
+            }
+        } else {
+            ip += 1 + ((ip - anc) >> 8)
+            continue
+        }
+        ml += bytes.same(src, pr + ml, src, ip + ml, e - ip - ml)
+        while ip > anc && pr > 0 && src[ip - 1] == src[pr - 1] {
+            ip -= 1
+            pr -= 1
+            ml += 1
+        }
+        let ll = ip - anc
+        if ll > 0 { lits.extend(src[anc..ip]) }
+        let dist = ip - pr
+        let ov = dist + 3
+        if ll > 0 && dist == rep.a { ov = 1 } else {
+            if dist == rep.b { ov = if ll == 0 { 1 } else { 2 } } else {
+                if dist == rep.c { ov = if ll == 0 { 2 } else { 3 } }
+                rep.c = rep.b
+            }
+            rep.b = rep.a
+            rep.a = dist
+        }
+        let l = ecode(ll, false)
+        let m = ecode(ml, true)
+        let o = hbit(ov)
+        lh[l] += 1
+        mh[m] += 1
+        oh[o] += 1
+        seqs.push(Seq { ll: ll.to_u32(), ml: ml.to_u32(), ov: ov.to_u32(), l: l.to_u8(), m: m.to_u8(), o: o.to_u8() })
+        ip += ml
+        anc = ip
+        if ip + 8 <= e {
+            let end_word = bytes.u64_le(src, ip - 2)
+            short[short_hash(end_word.wrap_u32()) & sm] = ip - 2
+            long[long_hash(end_word) & lm] = ip - 2
+        }
+    }
+    lits.extend(src[anc..e])
+    let blk: Vec(u8) = if lits.len() >= 128 { huff_literals(lits) } else { [] }
+    if blk.is_empty() {
+        put3(mut blk, (lits.len() << 4) | 12)
+        blk.extend(lits)
+    }
+    let nseq = seqs.len()
+    if nseq < 128 { blk.push(nseq.to_u8()) } else if nseq < 32512 { blk.extend([((nseq >> 8) + 128).to_u8(), (nseq & 255).to_u8()]) } else { blk.extend([255, ((nseq - 32512) & 255).to_u8(), ((nseq - 32512) >> 8).to_u8()]) }
+    if nseq == 0 { return blk }
+    let mode = blk.len()
+    blk.push(0)
+    let lt = sequence_table(lh, nseq, ts[0], 6, mut blk, mut mode)
+    let ot = sequence_table(oh, nseq, ts[1], 4, mut blk, mut mode)
+    let mt = sequence_table(mh, nseq, ts[2], 2, mut blk, mut mode)
+    let acc: u64 = 0
+    let used = 0
+    let i = nseq - 1
+    let l = lt.first(seqs[i].l.to_i64())
+    let m = mt.first(seqs[i].m.to_i64())
+    let o = ot.first(seqs[i].o.to_i64())
+    while i >= 0 {
+        let q = seqs[i]
+        if i + 1 < nseq {
+            o = ot.step(q.o.to_i64(), o, mut acc, mut used)
+            m = mt.step(q.m.to_i64(), m, mut acc, mut used)
+            l = lt.step(q.l.to_i64(), l, mut acc, mut used)
+        }
+        if q.l.to_i64() >= 16 { bput(mut blk, mut acc, mut used, q.ll.to_i64() - xbase(q.l.to_i64(), false), xbits(q.l.to_i64(), false)) }
+        if q.m.to_i64() >= 32 { bput(mut blk, mut acc, mut used, q.ml.to_i64() - xbase(q.m.to_i64(), true), xbits(q.m.to_i64(), true)) }
+        bput(mut blk, mut acc, mut used, q.ov.to_i64() - (1 << q.o.to_i64()), q.o.to_i64())
+        i -= 1
+    }
+    bput(mut blk, mut acc, mut used, m - (1 << mt.al), mt.al)
+    bput(mut blk, mut acc, mut used, o - (1 << ot.al), ot.al)
+    bput(mut blk, mut acc, mut used, l - (1 << lt.al), lt.al)
+    finish_bits(mut blk, acc, used)
     blk
 }
 
 /// Compresses bytes into a Zstandard frame with a content checksum.
-/// Uses RLE blocks, predefined-FSE LZ77 compressed blocks (raw literals), and raw blocks.
+/// Matches can cross 128 KiB block boundaries. Uses a raw block if compression
+/// would expand the data and a run-length block for repeated bytes.
 pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
     let n = data.len()
-    let out: Vec(u8) = [0x28, 0xB5, 0x2F, 0xFD, if n <= 4294967295 { 0xA4 } else { 0xE4 }]
+    let out: Vec(u8) = [0x28, 0xB5, 0x2F, 0xFD, if n <= 8388608 { 0xA4 } else if n <= 4294967295 { 0x84 } else { 0xC4 }]
+    // Window descriptor 13 << 3 means 2^(10 + 13) bytes.
+    if n > 8388608 { out.push(104) }
     if n <= 4294967295 { bytes.put_u32_le(mut out, n.to_u32()) } else { bytes.put_u64_le(mut out, n.to_u64()) }
-    if n == 0 { out.extend([1, 0, 0]) } else {
-        let ts = [def_fse(0).to_option() ?? Fse {}, def_fse(1).to_option() ?? Fse {}, def_fse(2).to_option() ?? Fse {}]
+    if n < 4 {
+        put3(mut out, 1 | (n << 3))
+        out.extend(data)
+    } else {
+        let ts = [inverse(def_fse(0).to_option() ?? Fse {}, 36), inverse(def_fse(1).to_option() ?? Fse {}, 29), inverse(def_fse(2).to_option() ?? Fse {}, 53)]
+        let slots = 256
+        while slots < min(n, 65536) { slots *= 2 }
+        let short = Vec.filled(slots, -1)
+        let long = Vec.filled(slots * 2, -1)
+        let rep = Reps {}
         let p = 0
         while p < n {
             let ch = min(131072, n - p)
             let last = if p + ch == n { 1 } else { 0 }
             let k = 1
             while k < ch && data[p + k] == data[p] { k += 1 }
-            let comp = if k < ch && ch >= 16 { enc_blk(data, p, ch, ts) } else { [] }
+            // Only a compressed block commits repeat offsets. Positions
+            // in a raw block remain available to both hash tables.
+            let trial = rep
+            let comp = if k < ch && ch >= 16 { enc_blk(data, p, ch, ts, mut short, mut long, mut trial) } else { [] }
             if k == ch && ch >= 4 {
                 put3(mut out, last | 2 | (ch << 3))
                 out.push(data[p])
             } else if !comp.is_empty() && comp.len() < ch {
                 put3(mut out, last | 4 | (comp.len() << 3))
                 out.extend(comp)
+                rep = trial
             } else {
                 put3(mut out, last | (ch << 3))
                 out.extend(data[p..p + ch])

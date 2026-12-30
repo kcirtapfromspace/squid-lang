@@ -171,6 +171,7 @@ def programs(ref, folder, match):
         label = f"std/{name}"
         if match and match not in label:
             continue
+        if name.startswith("_"): continue  # Only the library may import it.
         if name not in PROBES:
             raise Failure(f"add a probe for {label}")
         file = folder / module.name

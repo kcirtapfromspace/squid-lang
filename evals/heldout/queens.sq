@@ -1,0 +1,29 @@
+import "std/env"
+
+fn count(n: i64, mut cols: Vec(i64)) !alloc -> i64 {
+    let row = cols.len()
+    if row == n { return 1 }
+    let total = 0
+    for x in 0..n {
+        let safe = true
+        for y, c in cols {
+            if c == x || (x - c).abs() == row - y {
+                safe = false
+                break
+            }
+        }
+        if safe {
+            cols.push(x)
+            total += count(n, mut cols)
+            let _ = cols.pop()
+        }
+    }
+    total
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+
+    let cols: Vec(i64) = []
+    print(count(n, mut cols))
+}

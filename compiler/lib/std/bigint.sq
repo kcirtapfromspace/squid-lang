@@ -1,10 +1,10 @@
 /// Whole numbers of any size.
-/// Signed integers with little-endian base 10^9 limbs (Knuth TAOCP 4.3.1, Karatsuba).
+/// Signed integers with little-endian base 2^32 limbs (Knuth TAOCP 4.3.1, Karatsuba).
 /// With `import "std/bigint"`, `let n = bigint.parse("-123")?` reads a decimal.
 /// Division and right shift truncate toward zero. Variable time. No separators, whitespace or prefixes.
 
 //! Arbitrary precision integers.
-const B = 1000000000
+const B: u64 = 4294967296
 const CUT = 64
 
 /// Invalid text, divisor, modulus or expansion.
@@ -14,13 +14,13 @@ pub struct IntError { message: str }
 pub fn IntError.show(self: IntError) -> str { self.message }
 
 /// Canonical integer. Empty limbs mean zero.
-pub struct Int { _d: Vec(i64) = [], _neg: bool = false }
+pub struct Int { _d: Vec(u32) = [], _neg: bool = false }
 
-fn trim(mut d: Vec(i64)) !alloc {
+fn trim(mut d: Vec(u32)) !alloc {
     while d.last() == .some(0) { let _ = d.pop() }
 }
 
-fn signed(d: Vec(i64), neg: bool) -> Int { Int { _d: d, _neg: neg && d.len() > 0 } }
+fn signed(d: Vec(u32), neg: bool) -> Int { Int { _d: d, _neg: neg && d.len() > 0 } }
 
 /// Zero, positive or negative as 0, 1 or -1.
 pub fn Int.sign(self: Int) -> i64 {
@@ -45,36 +45,54 @@ pub fn Int.cmp(self: Int, b: Int) -> i64 {
     0
 }
 
-fn plus(mut d: Vec(i64), x: Vec(i64), offset: i64, factor: i64) !alloc {
-    let carry = 0
-    let j = 0
-    while j < x.len() || carry != 0 {
-        let i = j + offset
-        if i == d.len() { d.push(0) }
-        let v = d[i] + (x.get(j) ?? 0) * factor + carry
-        if v < 0 {
-            d[i] = v + B
-            carry = -1
-        } else {
-            d[i] = v % B
-            carry = v / B
+fn accumulate(mut d: Vec(u32), x: Vec(u32), off: i64) !alloc
+    requires off >= 0 && off <= d.len() && x.len() <= d.len() - off {
+        let carry: u64 = 0
+        for i, a in x {
+            let j = off.wrapping_add(i)
+            let z = d[j].to_u64().wrapping_add(a.to_u64()).wrapping_add(carry)
+            d[j] = z.wrap_u32()
+            carry = z >> 32
         }
-        j += 1
+        let j = off + x.len()
+        while carry != 0 && j < d.len() {
+            let z = d[j].to_u64().wrapping_add(carry)
+            d[j] = z.wrap_u32()
+            carry = z >> 32
+            j += 1
+        }
+        if carry != 0 { d.push(1) }
     }
-}
 
 /// Sum.
 pub fn Int.add(self: Int, b: Int) !alloc -> Int {
-    if self.abs().cmp(b.abs()) < 0 { return b.add(self) }
+    if self._d.len() < b._d.len() { return b.add(self) }
+    if b._d.len() == 0 { return self }
     let d = self._d
-    plus(mut d, b._d, 0, if self._neg == b._neg { 1 } else { -1 })
-    trim(mut d)
+    if self._neg == b._neg {
+        accumulate(mut d, b._d, 0)
+    } else {
+        if self.abs().cmp(b.abs()) < 0 { return b.add(self) }
+        let borrow: u64 = 0
+        for i, a in b._d {
+            let z = (~d[i]).to_u64().wrapping_add(a.to_u64()).wrapping_add(borrow)
+            d[i] = ~z.wrap_u32()
+            borrow = z >> 32
+        }
+        let j = b._d.len()
+        while borrow != 0 {
+            d[j] = d[j].wrapping_add(0xffffffff)
+            if d[j] != 0xffffffff { break }
+            j += 1
+        }
+        trim(mut d)
+    }
     signed(d, self._neg)
 }
 /// Difference.
 pub fn Int.sub(self: Int, b: Int) !alloc -> Int { self.add(b.neg()) }
 
-fn part(d: Vec(i64), lo: i64, hi: i64) !alloc -> Int requires 0 <= lo && lo <= hi && hi <= d.len() {
+fn part(d: Vec(u32), lo: i64, hi: i64) !alloc -> Int requires 0 <= lo && lo <= hi && hi <= d.len() {
     let a = d[lo..hi]
     trim(mut a)
     signed(a, false)
@@ -86,10 +104,29 @@ pub fn Int.mul(self: Int, b: Int) !alloc -> Int {
     let m = b._d.len()
     if n < m { return b.mul(self) }
     if m == 0 { return Int {} }
-    let d: Vec(i64) = []
+    if m == 1 {
+        let k = b._d[0].to_u64()
+        let d = self._d
+        if k != 1 { scale(mut d, k, 0) }
+        return signed(d, self._neg != b._neg)
+    }
+    let d = Vec.filled(n + m, 0.to_u32())
     let h = n / 2
     if m < CUT || h >= m {
-        for j, x in b._d { plus(mut d, self._d, j, x) }
+        if n >= 8 && n == m && self._d == b._d {
+            square(mut d, self._d)
+        } else {
+            for j, x in b._d {
+                let carry: u64 = 0
+                for i, y in self._d {
+                    let k = i.wrapping_add(j)
+                    let z = x.to_u64().wrapping_mul(y.to_u64()).wrapping_add(d[k].to_u64()).wrapping_add(carry)
+                    d[k] = z.wrap_u32()
+                    carry = z >> 32
+                }
+                d[n + j] = carry.wrap_u32()
+            }
+        }
     } else {
         let a0 = part(self._d, 0, h)
         let a1 = part(self._d, h, n)
@@ -98,37 +135,94 @@ pub fn Int.mul(self: Int, b: Int) !alloc -> Int {
         let lo = a0.mul(b0)
         let hi = a1.mul(b1)
         let middle = a0.add(a1).mul(b0.add(b1)).sub(lo).sub(hi)
-        plus(mut d, lo._d, 0, 1)
-        while d.len() < h { d.push(0) }
-        plus(mut d, middle._d, h, 1)
-        while d.len() < 2 * h { d.push(0) }
-        plus(mut d, hi._d, 2 * h, 1)
+        accumulate(mut d, lo._d, 0)
+        accumulate(mut d, middle._d, h)
+        accumulate(mut d, hi._d, 2 * h)
     }
     trim(mut d)
     signed(d, self._neg != b._neg)
 }
 
-fn scale(mut d: Vec(i64), factor: i64, extra: i64) !alloc {
-    let c = extra
-    for i in 0..d.len() {
-        let v = d[i] * factor + c
-        d[i] = v % B
-        c = v / B
+// Form the strictly upper triangle once. Double it and add the
+// diagonal in one pass, with a two-bit carry between columns.
+fn square(mut d: Vec(u32), words: Vec(u32)) !alloc requires d.len() == 2 * words.len() {
+    let n = words.len()
+    for i, x in words {
+        let c: u64 = 0
+        for j in i + 1..n {
+            let z = x.to_u64().wrapping_mul(words[j].to_u64()).wrapping_add(d[i + j].to_u64()).wrapping_add(c)
+            d[i + j] = z.wrap_u32()
+            c = z >> 32
+        }
+        d[i + n] = c.wrap_u32()
     }
-    if c > 0 { d.push(c) }
+    let carry: u64 = 0
+    for i, x in words {
+        let sq = x.to_u64().wrapping_mul(x.to_u64())
+        let lo = (d[2 * i].to_u64() << 1).wrapping_add(sq & 0xffffffff).wrapping_add(carry)
+        d[2 * i] = lo.wrap_u32()
+        let hi = (d[2 * i + 1].to_u64() << 1).wrapping_add(sq >> 32).wrapping_add(lo >> 32)
+        d[2 * i + 1] = hi.wrap_u32()
+        carry = hi >> 32
+    }
 }
 
-fn small(mut d: Vec(i64), divisor: i64) !alloc -> i64 requires divisor > 0 && divisor <= 1000000000 {
-    let c = 0
+fn scale(mut d: Vec(u32), factor: u64, extra: u64) !alloc {
+    let c = extra
+    for i in 0..d.len() {
+        let v = d[i].to_u64().wrapping_mul(factor).wrapping_add(c)
+        d[i] = v.wrap_u32()
+        c = v >> 32
+    }
+    if c > 0 { d.push(c.wrap_u32()) }
+}
+
+fn small(mut d: Vec(u32), divisor: u64) !alloc -> u32 requires divisor > 0 {
+    let c: u64 = 0
     let i = d.len()
-    while i > 0 invariant 0 <= c && c < divisor {
+    while i > 0 {
         i -= 1
-        let v = c * B + d[i]
-        d[i] = v / divisor
+        let v = (c << 32) | d[i].to_u64()
+        d[i] = (v / divisor).wrap_u32()
         c = v % divisor
     }
     trim(mut d)
-    c
+    c.wrap_u32()
+}
+
+// Subtract digit * v. Complementing u turns subtraction into
+// addition with carry. Even (B-1)^2 + 2*(B-1) fits in u64.
+fn subtract(mut u: Vec(u32), v: Vec(u32), j: i64, digit: u64, high: u32) !alloc -> u32
+    requires j >= 0 && j <= u.len() && v.len() <= u.len() - j {
+        let borrow: u64 = 0
+        for i, x in v {
+            let k = i.wrapping_add(j)
+            let z = x.to_u64().wrapping_mul(digit).wrapping_add((~u[k]).to_u64()).wrapping_add(borrow)
+            u[k] = ~z.wrap_u32()
+            borrow = z >> 32
+        }
+        if borrow <= high.to_u64() { return digit.wrap_u32() }
+        // D6: estimate was one too large. Discard the carry out.
+        let carry: u64 = 0
+        for i, x in v {
+            let k = i.wrapping_add(j)
+            let z = x.to_u64().wrapping_add(u[k].to_u64()).wrapping_add(carry)
+            u[k] = z.wrap_u32()
+            carry = z >> 32
+        }
+        (digit - 1).wrap_u32()
+    }
+
+fn right(mut d: Vec(u32), bits: i64) !alloc requires bits > 0 && bits < 32 {
+    let c: u32 = 0
+    let i = d.len()
+    while i > 0 {
+        i -= 1
+        let x = d[i]
+        d[i] = (x >> bits) | c
+        c = x << (32 - bits)
+    }
+    trim(mut d)
 }
 
 /// Quotient and remainder, with |r| < |divisor| and r having the dividend's sign or zero.
@@ -138,48 +232,58 @@ pub struct Division { q: Int, r: Int }
 pub fn Int.divmod(self: Int, b: Int) !alloc -> Result(Division, IntError) {
     let n = b._d.len()
     if n == 0 { return .err(IntError { message: "division by zero" }) }
-    if self._d.len() < n { return .ok(Division { q: Int {}, r: self }) }
+    if self.abs().cmp(b.abs()) < 0 { return .ok(Division { q: Int {}, r: self }) }
+    let neg = self._neg != b._neg
     let u = self._d
     let v = b._d
-    let q: Vec(i64) = []
-    // Normalize so a two-limb estimate overshoots by at most two.
-    let f = B / (v[n - 1] + 1)
+    if n == 1 {
+        if v[0] == 1 { return .ok(Division { q: signed(u, neg), r: Int {} }) }
+        let r = small(mut u, v[0].to_u64()).to_i64()
+        return .ok(Division { q: signed(u, neg), r: from(if self._neg { -r } else { r }) })
+    }
+    let lead = v[n - 1].to_u64()
+    // Short quotient: if qhat <= lead, replacing lead by lead+1
+    // drops the estimate by at most one. Skip normalization.
+    if u.len() <= n + 1 {
+        let high = u.get(n) ?? 0
+        let digit = ((high.to_u64() << 32) | u[n - 1].to_u64()) / lead
+        if digit <= lead {
+            let q = subtract(mut u, v, 0, digit, high)
+            if u.len() > n { let _ = u.pop() }
+            trim(mut u)
+            return .ok(Division { q: signed([q], neg), r: signed(u, self._neg) })
+        }
+    }
+    // Algorithm D. Normalize to put the top bit of v at bit 31.
+    let bits = 0
+    while (lead << bits) < 0x80000000 { bits += 1 }
     let j = u.len() - n + 1
-    scale(mut u, f, 0)
-    scale(mut v, f, 0)
     u.push(0)
+    if bits > 0 {
+        scale(mut u, 1.to_u64() << bits, 0)
+        scale(mut v, 1.to_u64() << bits, 0)
+    }
+    let a = v[n - 1].to_u64()
+    let b2 = v[n - 2].to_u64()
+    let q = Vec.filled(j, 0.to_u32())
     while j > 0 {
         j -= 1
         let top = j + n
-        let digit = (u[top] * B + u[top - 1]) / v[n - 1]
+        let pair = (u[top].to_u64() << 32) | u[top - 1].to_u64()
+        let digit = pair / a
         if digit >= B { digit = B - 1 }
-        let borrow = 0
-        for i, x in v {
-            let z = x * digit + borrow
-            let diff = u[i + j] - z % B
-            borrow = z / B
-            if diff < 0 {
-                borrow += 1
-                u[i + j] = diff + B
-            } else { u[i + j] = diff }
-        }
-        u[top] -= borrow
-        while u[top] < 0 {
+        let rem = pair - digit * a
+        while rem < B && digit * b2 > ((rem << 32) | u[top - 2].to_u64()) {
             digit -= 1
-            let carry = 0
-            for i, x in v {
-                let z = u[i + j] + x + carry
-                u[i + j] = z % B
-                carry = z / B
-            }
-            u[top] += carry
+            rem += a
         }
-        q.push(digit)
+        if digit != 0 { q[j] = subtract(mut u, v, j, digit, u[top]) }
+        let _ = u.pop()
     }
-    q.reverse()
     trim(mut q)
-    let _ = small(mut u, f)
-    .ok(Division { q: signed(q, self._neg != b._neg), r: signed(u, self._neg) })
+    trim(mut u)
+    if bits > 0 { right(mut u, bits) }
+    .ok(Division { q: signed(q, neg), r: signed(u, self._neg) })
 }
 
 /// Greatest common divisor, nonnegative. gcd(0,0) is zero.
@@ -194,10 +298,10 @@ pub fn Int.gcd(self: Int, b: Int) !alloc -> Int {
     x
 }
 
-/// Linear time. Decimal with optional leading + or -.
+/// At most quadratic time. Decimal with optional leading + or -.
 pub fn parse(text: str) !alloc -> Result(Int, IntError) { read(text, false) }
 
-/// Quadratic time, at most 32768 digits. Hexadecimal with optional leading + or -, no 0x.
+/// Linear time, at most 32768 digits. Hexadecimal with optional leading + or -, no 0x.
 pub fn from_hex(text: str) !alloc -> Result(Int, IntError) { read(text, true) }
 
 fn read(text: str, hex: bool) !alloc -> Result(Int, IntError) {
@@ -206,59 +310,116 @@ fn read(text: str, hex: bool) !alloc -> Result(Int, IntError) {
     if hex && text.len() - start > 32768 { return .err(IntError { message: "too many hexadecimal digits" }) }
     let bad = IntError { message: "expected digits" }
     if start >= text.len() { return .err(bad) }
-    let d: Vec(i64) = []
+    let d: Vec(u32) = []
+    let split = !hex && text.len() - start > 4608
     let value = 0
-    let width = if hex { 7 } else { 9 }
-    for i in start..text.len() invariant 0 <= value && value < 1000000000 {
+    let width = if hex { 8 } else { 9 }
+    for i in start..text.len() invariant 0 <= value && value < 4294967296 {
         let c = text.byte(i).to_i64()
         if c >= 48 && c <= 57 { value = value * (if hex { 16 } else { 10 }) + c - 48 }
         else if hex && (c | 32) >= 97 && (c | 32) <= 102 { value = value * 16 + (c | 32) - 87 }
         else { return .err(bad) }
         if (text.len() - i - 1) % width == 0 {
-            if hex { scale(mut d, 268435456, value) } else { d.push(value) }
+            if hex || split { d.push(value.to_u32()) } else { scale(mut d, 1000000000, value.to_u64()) }
             value = 0
         }
     }
-    if !hex { d.reverse() }
+    if split {
+        // Combine equal-width blocks from the right, squaring the
+        // common power of ten only once per level.
+        let powers = [power(from(10), 1152)]
+        let width = 128
+        while width * 2 < d.len() {
+            let p = powers[powers.len() - 1]
+            powers.push(p.mul(p))
+            width *= 2
+        }
+        let x = combine(d, 0, d.len(), powers, powers.len())
+        return .ok(signed(x._d, neg))
+    }
+    if hex { d.reverse() }
     trim(mut d)
     .ok(signed(d, neg))
 }
 
-/// Linear time. Decimal without leading zeros.
+fn combine(d: Vec(u32), lo: i64, hi: i64, powers: Vec(Int), level: i64) !alloc -> Int {
+    if level == 0 {
+        let out: Vec(u32) = []
+        for i in lo..hi { scale(mut out, 1000000000, d[i].to_u64()) }
+        return signed(out, false)
+    }
+    let mid = hi - (128 << (level - 1))
+    if mid <= lo { return combine(d, lo, hi, powers, level - 1) }
+    let high = combine(d, lo, mid, powers, level - 1)
+    let low = combine(d, mid, hi, powers, level - 1)
+    high.mul(powers[level - 1]).add(low)
+}
+
+/// At most quadratic time. Decimal without leading zeros.
 pub fn Int.show(self: Int) !alloc -> str {
-    let out = if self._neg { "-" } else { "" }
+    if self._d.len() == 0 { return "0" }
+    let powers: Vec(Int) = []
+    if self._d.len() > 32 {
+        let p = power(from(10), 288)
+        while p._d.len() <= self._d.len() {
+            powers.push(p)
+            if p._d.len() * 2 > self._d.len() + 1 { break }
+            p = p.mul(p)
+        }
+    }
+    let text = decimal(self.abs(), powers, powers.len())
+    if self._neg { "-" + text } else { text }
+}
+
+fn decimal(x: Int, powers: Vec(Int), level: i64) !alloc -> str {
+    if level > 0 {
+        let p = powers[level - 1]
+        if x.cmp(p) < 0 { return decimal(x, powers, level - 1) }
+        if let .ok(d) = x.divmod(p) {
+            let hi = decimal(d.q, powers, level - 1)
+            let lo = decimal(d.r, powers, level - 1)
+            return hi + lo.pad_start(288 << (level - 1), "0")
+        }
+    }
+    let d = x._d
+    let out = ""
+    while d.len() > 1 {
+        let r = small(mut d, 1000000000)
+        out = "${r}".pad_start(9, "0") + out
+    }
+    "${d.first() ?? 0}" + out
+}
+
+/// Lowercase hexadecimal without prefix. Linear time, at most 32768 digits.
+pub fn Int.hex(self: Int) !alloc -> Result(str, IntError) {
     let i = self._d.len()
-    if i == 0 { return "0" }
+    if i > 4096 { return .err(IntError { message: "too many hexadecimal digits" }) }
+    if i == 0 { return .ok("0") }
+    let out = if self._neg { "-" } else { "" }
     while i > 0 {
         i -= 1
-        let x = self._d[i]
-        out += "${x}".pad_start(if i == self._d.len() - 1 { 1 } else { 9 }, "0")
+        out += self._d[i].to_u64().to_hex().pad_start(if i == self._d.len() - 1 { 1 } else { 8 }, "0")
     }
-    out
+    .ok(out)
 }
 
-/// Lowercase hexadecimal without prefix. Quadratic time, at most 32768 digits.
-pub fn Int.hex(self: Int) !alloc -> Result(str, IntError) {
-    let too_big = IntError { message: "too many hexadecimal digits" }
-    // 32768 hex digits fit in ceil(32768 * log10(16) / 9) limbs.
-    if self._d.len() > 4385 { return .err(too_big) }
-    let d = self._d
-    if d.len() == 0 { return .ok("0") }
-    let parts: Vec(str) = []
-    while d.len() > 0 {
-        let x = small(mut d, 268435456)
-        parts.push(x.to_u64().to_hex().pad_start(if d.len() == 0 { 1 } else { 7 }, "0"))
-    }
-    parts.reverse()
-    let digits = parts.join("")
-    if digits.len() > 32768 { return .err(too_big) }
-    .ok((if self._neg { "-" } else { "" }) + digits)
+// Preserve the original limit in groups of nine decimal digits.
+// Bound log2(10) from both sides before constructing the exact cutoff.
+fn too_large(x: Int, digits: i64) !alloc -> bool {
+    let n = x._d.len()
+    if n * 32 <= digits * 3321928 / 1000000 { return false }
+    if (n - 1) * 32 > digits * 3321929 / 1000000 { return true }
+    x.abs().cmp(power(from(10), digits)) >= 0
 }
 
-/// Nonnegative exponent. Require 9 times limb count times exponent <= 1,000,000 and exponent <= 1,000,000. 0^0 is 1.
+/// Nonnegative exponent. Require 9 times ceil(decimal digits / 9) (zero counts as no digits) times exponent <= 1,000,000 and exponent <= 1,000,000. 0^0 is 1.
 pub fn Int.pow(self: Int, e: i64) !alloc -> Result(Int, IntError) {
-    if e < 0 || e > 1000000 || (e > 0 && self._d.len() > 1000000 / e / 9) { return .err(IntError { message: "power too large or negative" }) }
-    let x = self
+    if e < 0 || e > 1000000 || (e > 0 && too_large(self, 1000000 / e / 9 * 9)) { return .err(IntError { message: "power too large or negative" }) }
+    .ok(power(self, e))
+}
+
+fn power(base: Int, e: i64) !alloc -> Int {
+    let x = base
     let n = e
     let y = Int { _d: [1] }
     while n > 0 {
@@ -266,7 +427,7 @@ pub fn Int.pow(self: Int, e: i64) !alloc -> Result(Int, IntError) {
         n /= 2
         if n > 0 { x = x.mul(x) }
     }
-    .ok(y)
+    y
 }
 
 /// Nonnegative arbitrary exponent and positive modulus. Returns a nonnegative residue.
@@ -274,11 +435,15 @@ pub fn Int.pow_mod(self: Int, e: Int, m: Int) !alloc -> Result(Int, IntError) {
     if e._neg || m.sign() <= 0 { return .err(IntError { message: "expected nonnegative exponent and positive modulus" }) }
     let x = self.divmod(m)?.r
     if x._neg { x = x.add(m) }
-    let n = e._d
     let y = Int { _d: [1] }.divmod(m)?.r
-    while n.len() > 0 {
-        if small(mut n, 2) == 1 { y = y.mul(x).divmod(m)?.r }
-        if n.len() > 0 { x = x.mul(x).divmod(m)?.r }
+    for i, word in e._d {
+        let w = word
+        for _ in 0..32 {
+            if w & 1 != 0 { y = y.mul(x).divmod(m)?.r }
+            w = w >> 1
+            if w == 0 && i == e._d.len() - 1 { return .ok(y) }
+            x = x.mul(x).divmod(m)?.r
+        }
     }
     .ok(y)
 }
@@ -286,40 +451,70 @@ pub fn Int.pow_mod(self: Int, e: Int, m: Int) !alloc -> Result(Int, IntError) {
 /// Multiply by 2^bits. Negative counts divide toward zero. At most one million bits either way.
 pub fn Int.shift(self: Int, bits: i64) !alloc -> Result(Int, IntError) {
     if bits < -1000000 || bits > 1000000 { return .err(IntError { message: "shift too large" }) }
-    let k = bits.abs()
+    if bits == 0 || self._d.len() == 0 { return .ok(self) }
+    let words = bits.abs() / 32
+    let k = bits.abs() % 32
     let d = self._d
-    while k > 0 && d.len() > 0 {
-        let step = if k > 29 { 29 } else { k }
-        if bits > 0 { scale(mut d, 1 << step, 0) } else { let _ = small(mut d, 1 << step) }
-        k -= step
+    if bits < 0 {
+        if words >= d.len() { return .ok(Int {}) }
+        if words > 0 { d = d[words..] }
+        if k > 0 { right(mut d, k) }
+    } else {
+        if k > 0 { scale(mut d, 1.to_u64() << k, 0) }
+        if words > 0 {
+            let out = Vec.filled(words, 0.to_u32())
+            out.extend(d)
+            d = out
+        }
     }
     .ok(signed(d, self._neg))
 }
 
 /// An exact signed integer, including the most negative i64.
 pub fn from(n: i64) !alloc -> Int {
-    let d: Vec(i64) = []
-    let x = n
-    while x != 0 {
-        d.push((x % B).abs())
-        x /= B
-    }
+    if n == 0 { return Int {} }
+    let x = if n < 0 { (~n.wrap_u64()).wrapping_add(1) } else { n.to_u64() }
+    let d = [x.wrap_u32()]
+    if x >= B { d.push((x >> 32).wrap_u32()) }
     signed(d, n < 0)
+}
+
+fn low64(d: Vec(u32)) -> u64 {
+    ((d.get(1) ?? 0).to_u64() << 32) | (d.first() ?? 0).to_u64()
 }
 
 /// None outside the signed 64-bit range.
 pub fn Int.to_i64(self: Int) !alloc -> Option(i64) {
-    if self._d.len() > 3 { return .none }
-    self.show().to_i64()
+    if self._d.len() > 2 { return .none }
+    let x = low64(self._d)
+    if x == 0x8000000000000000 {
+        if self == from(-9223372036854775808) { return .some(-9223372036854775808) }
+        return .none
+    }
+    if x > 0x7fffffffffffffff { return .none }
+    .some(if self._neg { -x.to_i64() } else { x.to_i64() })
 }
 
 /// Round to nearest, ties to even. Overflow gives signed infinity.
 pub fn Int.to_f64(self: Int) !alloc -> f64 {
-    if self._d.len() <= 35 {
-        if let .some(x) = self.show().to_f64() { return x }
+    if self._neg { return -self.abs().to_f64() }
+    let n = self._d.len()
+    if let .some(i) = self.to_i64() { return i.to_f64() }
+    if n == 2 { return low64(self._d).to_f64() }
+    if n > 32 { return f64.from_bits(0x7ff0000000000000) }
+    // Normalize the leading 64 bits and fold discarded bits into a
+    // sticky bit. The u64 conversion then rounds exactly once.
+    let x = (self._d[n - 1].to_u64() << 32) | self._d[n - 2].to_u64()
+    let tail = self._d[n - 3]
+    let drop = (n - 2) * 32
+    while x < 0x8000000000000000 {
+        x = (x << 1) | (tail >> 31).to_u64()
+        tail = tail << 1
+        drop -= 1
     }
-    let inf = f64.from_bits(0x7ff0000000000000)
-    if self._neg { -inf } else { inf }
+    for i in 0..n - 3 { tail = tail | self._d[i] }
+    if tail != 0 { x = x | 1 }
+    x.to_f64() * f64.from_bits((1023 + drop).to_u64() << 52)
 }
 /// True for multiples of two, including zero.
 pub fn Int.is_even(self: Int) -> bool { (self._d.first() ?? 0) % 2 == 0 }
@@ -327,13 +522,13 @@ pub fn Int.is_even(self: Int) -> bool { (self._d.first() ?? 0) % 2 == 0 }
 /// Floor of the square root by Newton iteration.
 pub fn Int.sqrt(self: Int) !alloc -> Int requires self.sign() >= 0 {
     if self.sign() == 0 { return self }
-    let d = Vec.filled((self._d.len() + 1) / 2, 0)
+    let d = Vec.filled((self._d.len() + 1) / 2, 0.to_u32())
     d.push(1)
     let x = signed(d, false)
     while true {
         let .ok(step) = self.divmod(x) else { break }
         let next = x.add(step.q)
-        let _ = small(mut next._d, 2)
+        right(mut next._d, 1)
         if next.cmp(x) >= 0 { break }
         x = next
     }
@@ -367,4 +562,57 @@ test "signs" {
 test "read arbitrary text" (s: str) {
     if let .ok(n) = parse(s) { assert_eq(from_hex(n.hex()?)?, n) }
     if let .ok(n) = from_hex(s) { assert_eq(parse(n.show())?, n) }
+}
+
+test "carry and borrow through all ones" {
+    let ones = from_hex("f".repeat(1024))?
+    let one = from(1)
+    let next = one.shift(4096)?
+    assert_eq(ones.add(one), next)
+    assert_eq(next.sub(one), ones)
+    assert_eq(ones.sub(next), one.neg())
+    assert_eq(ones.add(ones.neg()), Int {})
+    assert_eq(ones.mul(ones), next.shift(4096)?.sub(next.add(next)).add(one))
+    let word = from_hex("ffffffff")?
+    assert_eq(ones.mul(word).divmod(word)?, Division { q: ones, r: Int {} })
+    assert_eq(ones.hex()?, "f".repeat(1024))
+}
+
+test "algorithm D add back after three by two estimate" {
+    // With B = 2^32, v = B^3/2 + 1. After the high quotient
+    // digit 1, v-1 agrees with v in both high words. D3 estimates
+    // 1 again, but subtracting the low word borrows through the top.
+    let v = from_hex("800000000000000000000001")?
+    let r = v.sub(from(1))
+    let u = v.shift(32)?.add(r)
+    assert_eq(u.divmod(v)?, Division { q: from(1).shift(32)?, r })
+}
+
+test "binary and decimal borders" {
+    let one = from(1)
+    for k in [32, 64, 96, 128, 256, 1024, 2048, 4096] {
+        for bits in k - 1..k + 2 {
+            let p = one.shift(bits)?
+            for x in [p.sub(one), p, p.add(one)] {
+                assert_eq(parse(x.show())?, x)
+                assert_eq(from_hex(x.hex()?)?, x)
+                assert_eq(x.neg().shift(bits)?.shift(-bits)?, x.neg())
+                assert_eq(x.mul(x).divmod(x)?.q, x)
+            }
+        }
+    }
+    for k in [9, 18, 288, 576, 1152, 100000] {
+        let s = "1" + "0".repeat(k)
+        assert_eq(parse(s)?.show(), s)
+        assert_eq(parse(s)?.sub(one).show(), "9".repeat(k))
+    }
+    let max = "f".repeat(32768)
+    assert_eq(from_hex(max)?.hex()?, max)
+    if let .ok(_) = from_hex(max)?.add(one).hex() { assert(false) }
+    assert_eq(parse("-000")?, Int {})
+    assert_eq(from_hex("-000")?, Int {})
+    assert_eq(from(0).pow(1000000)?, Int {})
+    assert_eq(from(1).pow(111111)?, one)
+    if let .ok(_) = from(1).pow(111112) { assert(false) }
+    if let .ok(_) = from(1000000000).pow(55556) { assert(false) }
 }

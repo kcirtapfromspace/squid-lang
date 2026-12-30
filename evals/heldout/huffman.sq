@@ -1,0 +1,71 @@
+import "std/env"
+import "std/heap"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+struct Item { freq: i64, id: i64 }
+struct Node { left: i64, right: i64 }
+fn codes(nodes: Vec(Node), id: i64, mut path: Vec(bool), mut table: Vec(Vec(bool))) !alloc {
+    if id < 26 {
+        table[id] = if path.is_empty() { [false] } else { path }
+        return
+    }
+    let node = nodes[id - 26]
+    path.push(false)
+    codes(nodes, node.left, mut path, mut table)
+    path[path.len() - 1] = true
+    codes(nodes, node.right, mut path, mut table)
+    let _ = path.pop()
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let text: Vec(u8) = []
+    for _ in 0..n {
+        let x = next(mut seed, 26)
+        text.push(('a' + x * x / 26).to_u8())
+    }
+    let freq = Vec.filled(26, 0)
+    for ch in text { freq[ch.to_i64() - 'a'] += 1 }
+    let q = heap.by<Item>(|a, b| a.freq < b.freq || (a.freq == b.freq && a.id < b.id))
+    for id, f in freq {
+        if f > 0 { q.push(Item { freq: f, id }) }
+    }
+    let nodes: Vec(Node) = []
+    while q.len() > 1 {
+        let a = q.pop().unwrap()
+        let b = q.pop().unwrap()
+        q.push(Item { freq: a.freq + b.freq, id: 26 + nodes.len() })
+        nodes.push(Node { left: a.id, right: b.id })
+    }
+    let .some(root) = q.pop() else {
+        print("0 0")
+        return
+    }
+    let path: Vec(bool) = []
+    let table: Vec(Vec(bool)) = Vec.filled(26, [])
+    codes(nodes, root.id, mut path, mut table)
+    let bits: Vec(bool) = []
+    for ch in text { bits.extend(table[ch.to_i64() - 'a']) }
+    let decoded: Vec(u8) = []
+    let id = root.id
+    for bit in bits {
+        if id >= 26 {
+            let node = nodes[id - 26]
+            id = if bit { node.right } else { node.left }
+        }
+        if id < 26 {
+            decoded.push(('a' + id).to_u8())
+            id = root.id
+        }
+    }
+    assert(id == root.id && decoded == text)
+    let sum = 0
+    for i, code in table { sum += (i + 1) * code.len() }
+    print("${bits.len()} ${sum}")
+}

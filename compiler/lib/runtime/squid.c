@@ -318,8 +318,8 @@ SqStr sq_str_new(const char *p, int64_t n) {
     SqStrBuf *b = sq_block(sizeof(SqStrBuf) + (size_t)n);
     b->h.rc = 1;
     b->cap = n;
-    if (p) memcpy(b->data, p, (size_t)n);
-    return (SqStr){&b->h, b->data, n};
+    if (p) memcpy(sq_str_data(b), p, (size_t)n);
+    return (SqStr){&b->h, sq_str_data(b), n};
 }
 /// An empty text that can grow by `n` bytes in place.
 SqStr sq_str_room(int64_t n) {
@@ -339,16 +339,16 @@ char *sq_str_grow(SqStr *s, int64_t n) {
     int64_t want = s->len + n;
     uint64_t max = SIZE_MAX - sizeof(SqStrBuf) - 1;
     if (SQ_UNLIKELY((uint64_t)want > max)) sq_trap(sq_site, "out of memory");
-    if (b && sq_unique(&b->h) && (s->ptr - b->data) + want <= b->cap) return (char *)s->ptr + s->len;
+    if (b && sq_unique(&b->h) && (s->ptr - sq_str_data(b)) + want <= b->cap) return (char *)s->ptr + s->len;
     int64_t cap = want < 32 ? 32 : want;
     if (cap < s->len * 2) cap = s->len * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
-    if (b && sq_unique(&b->h) && s->ptr == b->data) {
+    if (b && sq_unique(&b->h) && s->ptr == sq_str_data(b)) {
         b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
         s->buf = &b->h;
-        s->ptr = b->data;
-        return b->data + s->len;
+        s->ptr = sq_str_data(b);
+        return sq_str_data(b) + s->len;
     }
     // A part of a text that nobody else holds is copied too, but no one could avoid that.
     if (b && !sq_unique(&b->h)) sq_profile_note(SQ_COPY, s->len, 1 << 16);
@@ -420,6 +420,13 @@ static int sq_utf8_len(const uint8_t *p, int64_t left) {
 }
 static bool sq_utf8_ok(const uint8_t *p, int64_t n) {
     for (int64_t i = 0; i < n;) {
+        while (n - i >= 8) {
+            uint64_t word;
+            memcpy(&word, p + i, sizeof word);
+            if (word & UINT64_C(0x8080808080808080)) break;
+            i += 8;
+        }
+        if (i == n) break;
         int k = sq_utf8_len(p + i, n - i);
         if (!k) return false;
         i += k;
@@ -446,7 +453,8 @@ static inline uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site) {
     return (uint8_t)s.ptr[i];
 }
 static inline bool sq_boundary(SqStr s, int64_t i) { return i == 0 || i == s.len || ((uint8_t)s.ptr[i] & 0xC0) != 0x80; }
-static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+/// A slice for as long as `s` is there: it is not counted.
+static inline SqStr sqx_str_part(SqStr s, int64_t from, int64_t to, const SqSite *site) {
     if (SQ_UNLIKELY(from < 0 || to > s.len || from > to)) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, s.len);
@@ -454,8 +462,12 @@ static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSit
     }
     if (SQ_UNLIKELY(!sq_boundary(s, from) || !sq_boundary(s, to))) sq_trap(site, "the slice cuts a character in two");
     if (from == to) return (SqStr){0, "", 0};
-    sq_retain(s.buf);
     return (SqStr){s.buf, s.ptr + from, to - from};
+}
+static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+    SqStr r = sqx_str_part(s, from, to, site);
+    sq_retain(r.buf);
+    return r;
 }
 static inline SqStr sq_sub(SqStr s, int64_t from, int64_t to) { return sqx_str_slice(s, from, to, 0); }
 static inline bool sqx_str_starts_with(SqStr s, SqStr p) { return s.len >= p.len && (p.len == 0 || memcmp(s.ptr, p.ptr, (size_t)p.len) == 0); }
@@ -504,8 +516,13 @@ bool sq_next_word(SqStr s, int64_t *at, SqStr *out) {
     while (i < s.len && sq_is_space(s.ptr[i])) i++;
     if (i == s.len) return false;
     int64_t from = i;
-    while (i < s.len && !sq_is_space(s.ptr[i])) i++;
-    *at = i;
+    while (i < s.len) {
+        unsigned char c = s.ptr[i];
+        if (c <= 32 && sq_is_space(c)) break;
+        i++;
+    }
+    // Skip the delimiter already tested, if there was one.
+    *at = i + (i < s.len);
     return sq_piece(s, from, i, out);
 }
 bool sq_next_line(SqStr s, int64_t *at, SqStr *out) {
@@ -584,6 +601,16 @@ static SqStr sqx_str_lower(SqStr s) {
 static bool sq_parse_u(SqStr s, uint64_t *out) {
     if (s.len == 0) return false;
     uint64_t n = 0;
+    // Even nineteen nines fit in u64.
+    if (s.len <= 19) {
+        for (int64_t i = 0; i < s.len; i++) {
+            unsigned d = (unsigned char)s.ptr[i] - '0';
+            if (d > 9) return false;
+            n = n * 10 + d;
+        }
+        *out = n;
+        return true;
+    }
     for (int64_t i = 0; i < s.len; i++) {
         unsigned d = (unsigned char)s.ptr[i] - '0';
         if (d > 9 || __builtin_mul_overflow(n, 10, &n) || __builtin_add_overflow(n, d, &n)) return false;
@@ -635,8 +662,7 @@ static bool sq_parse_f(SqStr s, double *out) {
     *out = x;
     return true;
 }
-static bool sqx_str__is_int(SqStr s) { int64_t n; return sq_parse_i(s, &n); }
-static int64_t sqx_str__int(SqStr s) { int64_t n = 0; sq_parse_i(s, &n); return n; }
+static bool sqx_str__parse_int(SqStr s, int64_t *out) { return sq_parse_i(s, out); }
 static bool sqx_str__is_uint(SqStr s) { uint64_t n; return sq_parse_u(s, &n); }
 static uint64_t sqx_str__uint(SqStr s) { uint64_t n = 0; sq_parse_u(s, &n); return n; }
 static bool sqx_str__is_float(SqStr s) { double n; return sq_parse_f(s, &n); }
@@ -654,11 +680,17 @@ static SqStr sqx_str_from_code(uint32_t c) {
 // ---- numbers
 
 static inline int64_t sqx_i64_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t sqx_i64_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline int64_t sqx_i64_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
 static inline uint64_t sqx_u64_wrapping_add(uint64_t a, uint64_t b) { return a + b; }
+static inline uint64_t sqx_u64_wrapping_sub(uint64_t a, uint64_t b) { return a - b; }
 static inline uint64_t sqx_u64_wrapping_mul(uint64_t a, uint64_t b) { return a * b; }
 static inline uint32_t sqx_u32_wrapping_add(uint32_t a, uint32_t b) { return a + b; }
+static inline uint32_t sqx_u32_wrapping_sub(uint32_t a, uint32_t b) { return a - b; }
+static inline uint32_t sqx_u32_wrapping_mul(uint32_t a, uint32_t b) { return a * b; }
 static inline int64_t sqx_u64_count_ones(uint64_t a) { return __builtin_popcountll(a); }
+static inline int64_t sqx_u64_leading_zeros(uint64_t a) { return a ? __builtin_clzll(a) : 64; }
+static inline int64_t sqx_u64_trailing_zeros(uint64_t a) { return a ? __builtin_ctzll(a) : 64; }
 static SqStr sqx_u64_to_hex(uint64_t n) {
     char b[20];
     return sq_str_new(b, snprintf(b, sizeof b, "%" PRIx64, n));
@@ -698,16 +730,41 @@ static SqStr sqx_f64_to_fixed(double x, int64_t digits) {
 
 // ---- showing
 
+static SqStr sq_decimal(char *start, uint64_t n, bool neg) {
+    // floor(log10(2) * bits) is at most one away from the digit count.
+    static const uint64_t powers[] = {
+        1ULL, 10ULL, 100ULL, 1000ULL,
+        10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+        100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
+        1000000000000ULL, 10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+        10000000000000000ULL, 100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
+    };
+    int d = ((64 - __builtin_clzll(n | 1)) * 1233) >> 12;
+    char *end = start + neg + d + (n >= powers[d] || !n);
+    static const char pairs[] =
+        "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+        "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    char *p = end;
+    while (n >= 100) {
+        p -= 2;
+        memcpy(p, pairs + 2 * (n % 100), 2);
+        n /= 100;
+    }
+    if (n < 10) *--p = (char)('0' + n);
+    else {
+        p -= 2;
+        memcpy(p, pairs + 2 * n, 2);
+    }
+    if (neg) *--p = '-';
+    return (SqStr){0, p, end - p};
+}
 void sq_show_u64(SqStr *b, uint64_t n) {
     char s[20];
-    int i = 20;
-    do s[--i] = (char)('0' + n % 10);
-    while (n /= 10);
-    sq_str_append(b, (SqStr){0, s + i, 20 - i});
+    sq_str_append(b, sq_decimal(s, n, false));
 }
 void sq_show_i64(SqStr *b, int64_t n) {
-    if (n < 0) sq_str_append(b, SQ_LIT("-"));
-    sq_show_u64(b, n < 0 ? 0 - (uint64_t)n : (uint64_t)n);
+    char s[20];
+    sq_str_append(b, sq_decimal(s, n < 0 ? 0 - (uint64_t)n : (uint64_t)n, n < 0));
 }
 // The shortest digits that read back as the same number, and among those the nearest. After Raffaello Giulietti, "The
 // Schubfach way to render doubles": three products with a power of ten, exact enough to decide everything.
@@ -782,6 +839,11 @@ static inline uint64_t sq_ten_times(SqWide g, uint64_t c) {
     uint64_t middle = y.low + x.high;
     return (y.high + (middle < y.low)) | (middle > 1);
 }
+// High half of the product with the normalized reciprocal of 10^scale.
+uint64_t sq_decimal_product(uint64_t m, int scale) {
+    sq_ten_once();
+    return sq_product(m, sq_ten[-scale - SQ_TEN_LOW].high).high;
+}
 /// The digits of a finite number above 0, and the power of ten to multiply them with.
 static uint64_t sq_shortest(double value, int *power) {
     uint64_t bits;
@@ -812,10 +874,10 @@ static uint64_t sq_shortest(double value, int *power) {
     return s + (at > 4 * s + 2 || (at == 4 * s + 2 && (s & 1)));
 }
 /// The shortest text that reads back as the same number. Up to 15 digits are written out, more only if they are needed.
-void sq_show_f64(SqStr *b, double x) {
-    if (isnan(x)) return sq_str_append(b, SQ_LIT("nan"));
-    if (isinf(x)) return sq_str_append(b, x < 0 ? SQ_LIT("-inf") : SQ_LIT("inf"));
-    char s[40], digits[20];
+static SqStr sq_float_text(char *s, double x) {
+    if (isnan(x)) return SQ_LIT("nan");
+    if (isinf(x)) return x < 0 ? SQ_LIT("-inf") : SQ_LIT("inf");
+    char digits[20];
     int n = 0, power = 0, i = 20;
     if (signbit(x)) s[n++] = '-';
     uint64_t m = x == 0 ? 0 : sq_shortest(fabs(x), &power);
@@ -847,7 +909,11 @@ void sq_show_f64(SqStr *b, double x) {
             n += count - before;
         } else s[n++] = '0';
     }
-    sq_str_append(b, (SqStr){0, s, n});
+    return (SqStr){0, s, n};
+}
+void sq_show_f64(SqStr *b, double x) {
+    char s[40];
+    sq_str_append(b, sq_float_text(s, x));
 }
 static void sq_show_quoted(SqStr *b, SqStr s) {
     sq_str_append(b, SQ_LIT("\""));
@@ -865,7 +931,9 @@ static void sq_show_quoted(SqStr *b, SqStr s) {
 static inline const void *sq_field(const void *p, const SqField *f) {
     const char *at = (const char *)p + f->offset;
     // A box starts with a header, then the value at its alignment, which is 8 at most here.
-    return f->boxed ? *(const char *const *)at + sizeof(SqHdr) : at;
+    if (!f->boxed) return at;
+    const char *box = *(const char *const *)at;
+    return box ? box + sizeof(SqHdr) : f->hollow;
 }
 void sq_show(SqStr *b, const void *p, const SqType *t, bool inner) {
     if (t->show) {
@@ -972,7 +1040,9 @@ static const SqType sq_t_fn SQ_UNUSED = {.kind = SQ_FN, .size = sizeof(SqFn), .n
 
 void sq_vec_free(void *p, const SqType *t) {
     SqVec *v = p;
-    if (t->drop)
+    if (t->kind == SQ_STR) {
+        for (int64_t i = 0; i < v->len; i++) sq_str_drop(((SqStr *)v->data)[i]);
+    } else if (t->drop)
         for (int64_t i = 0; i < v->len; i++) t->drop(v->data + i * t->size);
     sq_block_free(v, sizeof(SqVec) + (size_t)v->cap * t->size);
 }
@@ -993,7 +1063,7 @@ __attribute__((noinline)) void sq_vec_make(SqVec **v, int64_t extra, const SqTyp
     int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
     x = sq_block_grow(x, sizeof(SqVec) + (size_t)cap * t->size);
-    x->cap = cap;
+    sq_vec_capacity(x, cap);
     *v = x;
 }
 SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
@@ -1030,10 +1100,38 @@ static SqVec *sq_bytes_new(const void *p, int64_t n) {
     }
     return v;
 }
+// Use the same borrowed pieces as a direct loop. No boundary rechecks:
+// ASCII space, CR and LF cannot occur within a multibyte sequence.
+static SqVec *sq_collect_text(SqStr s, bool lines) {
+    int64_t at = 0, refs = 0;
+    SqStr part;
+    if (!(lines ? sq_next_line(s, &at, &part) : sq_next_word(s, &at, &part))) return NULL;
+    SqVec *v = sq_vec_with(4, &sq_t_str);
+    do {
+        if (v->len == v->cap) sq_vec_make(&v, 1, &sq_t_str);
+        ((SqStr *)v->data)[v->len++] = part;
+        refs += part.buf != NULL;
+    } while (lines ? sq_next_line(s, &at, &part) : sq_next_word(s, &at, &part));
+    // The caller holds the source throughout. Only nonempty pieces share it.
+    if (refs) {
+        if (SQ_UNLIKELY(sq_threads)) __atomic_fetch_add(&s.buf->rc, refs, __ATOMIC_RELAXED);
+        else s.buf->rc += refs;
+    }
+    return v;
+}
+static SqVec *sqx_str_words(SqStr s) { return sq_collect_text(s, false); }
+static SqVec *sqx_str_lines(SqStr s) { return sq_collect_text(s, true); }
+
 static SqVec *sqx_str_bytes(SqStr s) { return sq_bytes_new(s.ptr, s.len); }
 static bool sqx__utf8_ok(SqVec *v) { return !v || sq_utf8_ok((const uint8_t *)v->data, v->len); }
-static SqStr sqx__from_bytes(SqVec *v) { return v ? sq_str_new(v->data, v->len) : (SqStr){0, "", 0}; }
-static SqStr sqx_str_from_utf8_lossy(SqVec *v) { return v ? sq_str_lossy(v->data, v->len) : (SqStr){0, "", 0}; }
+static SqStr sqx__from_bytes(SqVec *v) {
+    if (!sq_vec_len(v)) return (SqStr){0, "", 0};
+    sq_retain(&v->h);
+    return (SqStr){&v->str.h, v->data, v->len};
+}
+static SqStr sqx_str_from_utf8_lossy(SqVec *v) {
+    return sqx__utf8_ok(v) ? sqx__from_bytes(v) : sq_str_lossy(v->data, v->len);
+}
 
 static inline int64_t sqx_Vec_len(SqVec *v, const SqType *t SQ_UNUSED) { return sq_vec_len(v); }
 static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site) {
@@ -1136,7 +1234,7 @@ static void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t) {
     sq_block_free(*v, sizeof(SqVec) + (size_t)(*v)->cap * t->size);
     *v = r;
 }
-static bool sqx__plain(SqVec *all SQ_UNUSED, const SqType *t) { return !t->retain && t->size <= 32; }
+static bool sqx__plain(SqVec *all SQ_UNUSED, const SqType *t) { return !t->retain && t->size <= 64; }
 static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
     SqVec *x = *a;
     *a = *b;
@@ -1241,7 +1339,7 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
 
 // ---- HashMap
 
-static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
+static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v, const SqMap *old) {
     if (cap > INT32_MAX / 2) sq_trap(sq_site, "a `HashMap` holds a billion entries at most");
     uint32_t va = (k->size + 7) & ~7u, stride = (va + v->size + 7) & ~7u;
     if (SQ_UNLIKELY(cap < 0 || (uint64_t)cap > (SIZE_MAX - sizeof(SqMap)) / stride)) sq_trap(sq_site, "out of memory");
@@ -1256,7 +1354,8 @@ static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     while (slots * 3 < cap * 4) slots *= 2;
     m->mask = slots - 1;
     m->index = sq_alloc_n(slots, 8);
-    memset(m->index, 0, (size_t)slots * 8);
+    if (old && old->mask == m->mask) memcpy(m->index, old->index, (size_t)slots * 8);
+    else memset(m->index, 0, (size_t)slots * 8);
     return m;
 }
 void sq_map_free(void *p, const SqType *k) {
@@ -1269,7 +1368,7 @@ void sq_map_free(void *p, const SqType *k) {
     free(m->index);
     free(m);
 }
-static inline uint32_t sq_map_hash(const void *key, const SqType *k) {
+static inline __attribute__((always_inline)) uint32_t sq_map_hash(const void *key, const SqType *k) {
     if (k->kind == SQ_STR) return (uint32_t)sq_hash_text(((const SqStr *)key)->ptr, (size_t)((const SqStr *)key)->len, sq_seed);
     if (k->kind == SQ_I64 || k->kind == SQ_U64) return (uint32_t)sq_hash_u64(*(const uint64_t *)key, sq_seed);
     return (uint32_t)k->hash(key, sq_seed);
@@ -1289,20 +1388,18 @@ static inline __attribute__((always_inline)) int64_t sq_map_slot(const SqMap *m,
         if (x >> 32 == h && sq_map_same(sq_map_key(m, (int64_t)(uint32_t)x - 1), key, k)) break;
     return s;
 }
-static inline int64_t sq_map_entry(const SqMap *m, int64_t s) { return (int64_t)(uint32_t)m->index[s] - 1; }
-int64_t sq_map_find_str(const SqMap *m, const SqStr *key) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, &sq_t_str), &sq_t_str)); }
-int64_t sq_map_find_64(const SqMap *m, const uint64_t *key) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, &sq_t_u64), &sq_t_u64)); }
-int64_t sq_map_find_any(const SqMap *m, const void *key, const SqType *k) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, k), k)); }
-static inline int64_t sq_map_place(const SqMap *m, const void *key, uint32_t h, const SqType *k) {
+int64_t sq_map_slot_str(const SqMap *m, const SqStr *key) { return sq_map_slot(m, key, sq_map_hash(key, &sq_t_str), &sq_t_str); }
+int64_t sq_map_slot_64(const SqMap *m, const uint64_t *key) { return sq_map_slot(m, key, sq_map_hash(key, &sq_t_u64), &sq_t_u64); }
+int64_t sq_map_slot_any(const SqMap *m, const void *key, const SqType *k) { return sq_map_slot(m, key, sq_map_hash(key, k), k); }
+static inline __attribute__((always_inline)) int64_t sq_map_place(const SqMap *m, const void *key, uint32_t h, const SqType *k) {
     if (k->kind == SQ_STR) return sq_map_slot(m, key, h, &sq_t_str);
     if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_slot(m, key, h, &sq_t_u64);
     return sq_map_slot(m, key, h, k);
 }
 static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *v) {
-    SqMap *m = *mp, *r = sq_map_with(cap, k, v);
+    SqMap *m = *mp, *r = sq_map_with(cap, k, v, m);
     r->len = m->len;
-    if (r->mask == m->mask) memcpy(r->index, m->index, (size_t)(m->mask + 1) * 8);
-    else
+    if (r->mask != m->mask)
         for (int64_t i = 0; i <= m->mask; i++) {
             uint64_t x = m->index[i];
             if (!x) continue;
@@ -1316,13 +1413,38 @@ static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *
         free(m);
     } else {
         sq_profile_note(SQ_COPY, m->len * m->stride, 1 << 16);
-        for (int64_t i = 0; i < r->len; i++) {
-            sq_retain_as(k, sq_map_key(r, i));
-            sq_retain_as(v, sq_map_value(r, i));
+        if (k->kind == SQ_STR && !v->retain) {
+            for (int64_t i = 0; i < r->len; i++) sq_str_retain(*(SqStr *)sq_map_key(r, i));
+        } else if (k->retain || v->retain) {
+            for (int64_t i = 0; i < r->len; i++) {
+                sq_retain_as(k, sq_map_key(r, i));
+                sq_retain_as(v, sq_map_value(r, i));
+            }
         }
         sq_map_drop(m, k, v);
     }
     *mp = r;
+}
+// Building a fresh, uniquely owned map. Keep the first key and reserve
+// a zeroed value for later decoding. Bound the hint for repeated keys.
+int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint) {
+    if (!*mp) *mp = sq_map_with(hint < 1024 ? hint : 1024, k, v, NULL);
+    SqMap *m = *mp;
+    uint32_t h = sq_map_hash(key, k);
+    int64_t s = sq_map_place(m, key, h, k), i = sq_map_entry(m, s);
+    if (i >= 0) return i;
+    if (m->len == m->cap) {
+        sq_map_room(mp, m->cap * 2, k, v);
+        m = *mp;
+        s = h & m->mask;
+        while (m->index[s]) s = (s + 1) & m->mask;
+    }
+    i = m->len++;
+    sq_retain_as(k, key);
+    memcpy(sq_map_key(m, i), key, k->size);
+    memset(sq_map_value(m, i), 0, v->size);
+    m->index[s] = (uint64_t)h << 32 | (uint64_t)m->len;
+    return i;
 }
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v) {
     if (*m && !sq_unique(&(*m)->h)) sq_map_room(m, (*m)->cap, k, v);
@@ -1333,8 +1455,16 @@ static inline void sq_move(void *to, const void *from, uint32_t n) {
     else if (n == sizeof(SqStr)) memcpy(to, from, sizeof(SqStr));
     else memcpy(to, from, n);
 }
+/// The old value goes last: dropping it may run into this map again.
+void sq_map_replace(void *at, void *value, const SqType *v) {
+    char old[256], *o = v->size <= sizeof old ? old : sq_alloc(v->size);
+    memcpy(o, at, v->size);
+    memcpy(at, value, v->size);
+    sq_drop_as(v, o);
+    if (o != old) free(o);
+}
 void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const SqType *v) {
-    if (!*mp) *mp = sq_map_with(8, k, v);
+    if (!*mp) *mp = sq_map_with(8, k, v, NULL);
     else if (!sq_unique(&(*mp)->h)) sq_map_room(mp, (*mp)->len == (*mp)->cap ? (*mp)->cap * 2 : (*mp)->cap, k, v);
     SqMap *m = *mp;
     uint32_t h = sq_map_hash(key, k);
@@ -1345,14 +1475,8 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
             sq_move(at, value, v->size);
             return sq_drop_as(k, key);
         }
-        // The old value goes last: dropping it may run into this map again.
-        char old[256], *o = v->size <= sizeof old ? old : sq_alloc(v->size);
-        memcpy(o, at, v->size);
-        memcpy(at, value, v->size);
         sq_drop_as(k, key);
-        sq_drop_as(v, o);
-        if (o != old) free(o);
-        return;
+        return sq_map_replace(at, value, v);
     }
     if (m->len == m->cap) {
         sq_map_room(mp, m->cap * 2, k, v);
@@ -1364,13 +1488,20 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
     sq_move(sq_map_value(m, m->len), value, v->size);
     m->index[s] = (uint64_t)h << 32 | (uint64_t)++m->len;
 }
-bool sq_map_remove(SqMap **mp, const void *key, void *out, const SqType *k, const SqType *v) {
-    if (sq_map_find(*mp, key, k) < 0) return false;
+// Only core uses slots, immediately after lookup. A same-capacity copy preserves the index.
+static inline int64_t sqx_HashMap__slot(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) {
+    int64_t s = sq_map_lookup(m, key, k);
+    return s >= 0 && m->index[s] ? s : -1;
+}
+static void sqx_HashMap__value(void *out, SqMap *m, int64_t s, const SqType *k SQ_UNUSED, const SqType *v) {
+    sq_move(out, sq_map_value(m, sq_map_entry(m, s)), v->size);
+    sq_retain_as(v, out);
+}
+static void sqx_HashMap__take(void *out, SqMap **mp, int64_t s, const SqType *k, const SqType *v) {
     sq_map_own(mp, k, v);
     SqMap *m = *mp;
-    int64_t s = sq_map_place(m, key, sq_map_hash(key, k), k);
     int64_t i = sq_map_entry(m, s), last = m->len - 1;
-    memcpy(out, sq_map_value(m, i), v->size);
+    sq_move(out, sq_map_value(m, i), v->size);
     // The last entry moves into the gap, so its slot has to name the new place.
     if (i != last) {
         int64_t q = sq_map_hash(sq_map_key(m, last), k) & m->mask;
@@ -1387,14 +1518,29 @@ bool sq_map_remove(SqMap **mp, const void *key, void *out, const SqType *k, cons
         }
     }
     m->index[hole] = 0;
-    char dead[256];
-    char *d = k->size <= sizeof dead ? dead : sq_alloc(k->size);
-    memcpy(d, sq_map_key(m, i), k->size);
+    // Finish the move before dropping the key, which can reach this map again.
+    // A large key stays in the vacated entry. Pin the map until the drop returns.
+    _Alignas(16) char dead[256];
+    if (k->drop && k->size > sizeof dead) {
+        char *a = sq_map_key(m, i), *b = sq_map_key(m, last);
+        if (i != last) {
+            for (uint32_t j = 0; j < k->size; j++) {
+                char x = a[j];
+                a[j] = b[j];
+                b[j] = x;
+            }
+            sq_move(sq_map_value(m, i), sq_map_value(m, last), v->size);
+        }
+        m->len--;
+        sq_retain(&m->h);
+        sq_drop_as(k, b);
+        sq_map_drop(m, k, v);
+        return;
+    }
+    if (k->drop) sq_move(dead, sq_map_key(m, i), k->size);
     if (i != last) memcpy(sq_map_key(m, i), sq_map_key(m, last), m->stride);
     m->len--;
-    sq_drop_as(k, d);
-    if (d != dead) free(d);
-    return true;
+    sq_drop_as(k, dead);
 }
 static bool sq_map_eq(const SqMap *a, const SqMap *b, const SqType *k, const SqType *v) {
     if (sq_map_len(a) != sq_map_len(b)) return false;
@@ -1408,10 +1554,6 @@ static inline SqMap *sqx_HashMap_new(const SqType *k SQ_UNUSED, const SqType *v 
 static inline int64_t sqx_HashMap_len(SqMap *m, const SqType *k SQ_UNUSED, const SqType *v SQ_UNUSED) { return sq_map_len(m); }
 static inline void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v) { sq_map_insert(m, key, value, k, v); }
 static inline bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) { return sq_map_find(m, key, k) >= 0; }
-static void sqx_HashMap__remove(SqMap **m, const void *key, SqVec **out, const SqType *k, const SqType *v) {
-    sq_vec_own(out, 1, v);
-    if (sq_map_remove(m, key, (*out)->data + (*out)->len * v->size, k, v)) (*out)->len++;
-}
 static void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v) {
     SqMap *old = *m;
     *m = 0;
@@ -1425,6 +1567,44 @@ static void sqx_write(SqStr s) {
     if (sq_sampling) return;
 #endif
     if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+// One stdout lock for the whole line, including long pieces. Keep stdio's
+// normal line buffering and error flag. No user code runs under the lock.
+static SQ_LINE_INLINE void sqx_line_str(SqLine *b, SqStr s) {
+    if (!s.len) return;
+    if ((uint64_t)s.len > sizeof b->data - b->len) {
+        if (!b->locked) {
+            flockfile(stdout);
+            b->locked = true;
+        }
+        sqx_write((SqStr){0, b->data, b->len});
+        b->len = 0;
+        return sqx_write(s);
+    }
+    memcpy(b->data + b->len, s.ptr, s.len);
+    b->len += s.len;
+}
+static SQ_LINE_INLINE void sq_line_number(SqLine *b, uint64_t n, bool neg) {
+    if (sizeof b->data - b->len >= 20) {
+        b->len += sq_decimal(b->data + b->len, n, neg).len;
+    } else {
+        char s[20];
+        sqx_line_str(b, sq_decimal(s, n, neg));
+    }
+}
+static SQ_LINE_INLINE void sqx_line_i64(SqLine *b, int64_t n) {
+    sq_line_number(b, n < 0 ? 0 - (uint64_t)n : (uint64_t)n, n < 0);
+}
+static SQ_LINE_INLINE void sqx_line_u64(SqLine *b, uint64_t n) { sq_line_number(b, n, false); }
+static SQ_LINE_INLINE void sqx_line_f64(SqLine *b, double x) {
+    char s[40];
+    sqx_line_str(b, sq_float_text(s, x));
+}
+static SQ_LINE_INLINE void sqx_line_bool(SqLine *b, bool x) { sqx_line_str(b, x ? SQ_LIT("true") : SQ_LIT("false")); }
+static SQ_LINE_INLINE void sqx_line_end(SqLine *b) {
+    sqx_line_str(b, SQ_LIT("\n"));
+    sqx_write((SqStr){0, b->data, b->len});
+    if (b->locked) funlockfile(stdout);
 }
 static void sqx_print(const void *x, const SqType *t) {
 #ifdef __wasi__

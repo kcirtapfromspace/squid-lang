@@ -140,6 +140,9 @@ def main(folder):
     if hasattr(sys, "set_int_max_str_digits"):
         sys.set_int_max_str_digits(0)
     integers = [0, -(2**63), 2**63-1, 2**63, -(2**63)-1, 2**1024-2**970-1, 2**1024-2**970]
+    borders = [2**k + delta for word in (32, 64, 96, 128, 256, 512, 1024, 2048, 4096)
+               for k in range(word - 1, word + 2) for delta in (-1, 0, 1)]
+    integers += borders + [-a for a in borders]
     integers += [rng.getrandbits(k) for k in range(10, 1200, 7)]
     check(folder, "bigint", """
         let a = bigint.parse(line)?
@@ -149,14 +152,20 @@ def main(folder):
          for a in integers])
     cases = [(s + " 1", "bad") for s in ("+", "-", "1.0", "x", "2_1", "９")]
     cases.extend((rng.randbytes(20).hex() + "! 1", "bad") for _ in range(50))
+    v = 2**95 + 1
+    pairs = [((v << 32) + v - 1, v)]  # Algorithm D add-back
+    for a in borders:
+        pairs.extend([(a, 2**32 - 1), (-a, a + 1), (a*a - 1, -a), (a, 2**33 + 1)])
     for digits in [rng.randint(1, 150) for _ in range(300)] + [600, 1200, 4000, 10000]:
         a = rng.randrange(10 ** (digits - 1), 10**digits) * rng.choice([-1, 1])
         b = rng.randrange(1, 10 ** rng.randint(1, digits)) * rng.choice([-1, 1])
         if digits >= 600 and digits != 4000:
             b = -rng.randrange(10 ** (digits - 1), 10**digits)
+        pairs.append((a, b))
+    for a, b in pairs:
         q = abs(a) // abs(b) * (-1 if a * b < 0 else 1)
         values = [a + b, a - b, a * b, q, a - q * b, format(a, "x"), a << 17]
-        if digits <= 150:
+        if len(str(a)) <= 151:
             values.extend([math.gcd(a, b), pow(a, 37, abs(b)), a**3])
         cases.append((f"{a} {b:x}", " ".join(map(str, values))))
     check(

@@ -28,6 +28,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 // What `squidc profile` counts besides time: bytes asked for, bytes copied because a value had two
 // holders, and nanoseconds spent waiting for a `Mutex`.
@@ -217,6 +218,8 @@ typedef struct {
     uint32_t offset;
     bool boxed;
     const SqType *type;
+    /// What a box that is null stands for: the first variant without a payload. Null when a box never is.
+    const void *hollow;
 } SqField;
 
 typedef struct {
@@ -283,6 +286,15 @@ _Noreturn SQ_COLD void sq_trap_convert(const SqSite *site, const char *to);
 
 // ---- str
 
+// In a single translation unit the compiler can often prove that a
+// whole line fits, eliminating all checks for flushing between pieces.
+#if defined(SQ_PART) || defined(SQ_DEV) || defined(SQ_LEAKS) || defined(SQ_PROFILE)
+#define SQ_LINE_INLINE
+#else
+#define SQ_LINE_INLINE __attribute__((always_inline))
+#endif
+typedef struct { size_t len; bool locked; char data[128]; } SqLine;
+
 /// UTF-8 text. `buf` is null for literals; slices share it.
 struct SqStr {
     SqHdr *buf;
@@ -293,8 +305,27 @@ struct SqStr {
 typedef struct {
     SqHdr h;
     int64_t cap;
-    char data[];
 } SqStrBuf;
+
+static inline char *sq_str_data(SqStrBuf *b) { return (char *)(b + 1); }
+
+// A byte vector is also a string block. Its text starts after len and
+// cap, like a slice with a two-word prefix. Keep the usual small header
+// for strings allocated on their own.
+typedef struct {
+    union {
+        SqStrBuf str;
+        struct { SqHdr h; int64_t str_cap; };
+    };
+    int64_t len;
+    int64_t cap;
+    char data[] __attribute__((aligned(16)));
+} SqVec;
+
+static inline void sq_vec_capacity(SqVec *v, int64_t cap) {
+    v->cap = cap;
+    v->str_cap = cap + (sizeof(SqVec) - sizeof(SqStrBuf));
+}
 
 #define SQ_LIT(s) ((SqStr){0, s, sizeof(s) - 1})
 
@@ -329,18 +360,16 @@ void sq_show(SqStr *b, const void *p, const SqType *t, bool inner);
 
 // ---- Vec
 
-typedef struct {
-    SqHdr h;
-    int64_t len;
-    int64_t cap;
-    int64_t pad;
-    char data[] __attribute__((aligned(16)));
-} SqVec;
-
 void sq_vec_free(void *v, const SqType *t);
 SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t);
 
-static inline int64_t sq_vec_len(const SqVec *v) { return v ? v->len : 0; }
+// Give the optimizer a checked bound for arithmetic on loop indices.
+// Even growth beyond sq_vec_with's initial 2^44 limit fits on our targets.
+static inline int64_t sq_vec_len(const SqVec *v) {
+    int64_t n = v ? v->len : 0;
+    if (SQ_UNLIKELY((uint64_t)n > (UINT64_C(1) << 58))) sq_trap(sq_site, "out of memory");
+    return n;
+}
 static inline void sq_vec_drop(SqVec *v, const SqType *t) {
     if (v && sq_release(&v->h)) sq_free_deep(v, sq_vec_free, t);
 }
@@ -351,7 +380,7 @@ static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
     SqVec *v = sq_block(sizeof(SqVec) + (size_t)cap * t->size);
     v->h.rc = 1;
     v->len = 0;
-    v->cap = cap;
+    sq_vec_capacity(v, cap);
     return v;
 }
 /// What `sq_vec_own` does when there is something to do.
@@ -361,6 +390,24 @@ static inline void sq_vec_own(SqVec **v, int64_t extra, const SqType *t) {
     SqVec *x = *v;
     if (x ? SQ_UNLIKELY(!sq_unique(&x->h) || extra > x->cap - x->len) : extra != 0) sq_vec_make(v, extra, t);
 }
+// Read a regular file into the result itself. The size is only a hint:
+// leave EOF, short files, further data and error reporting to the caller.
+static inline int sq_read_bulk(int fd, int64_t limit, SqVec **out, const SqType *byte) {
+    struct stat st;
+    if (limit < 8192 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return 0;
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    if (pos < 0 || pos >= st.st_size) return 0;
+    int64_t n = st.st_size - pos;
+    if (n > limit) n = limit;
+    if (n > (1 << 28)) n = 1 << 28; // bound speculative space for sparse files
+    sq_vec_own(out, n, byte);
+    ssize_t got;
+    do got = read(fd, (*out)->data + (*out)->len, n); while (got < 0 && errno == EINTR);
+    if (got < 0) return errno;
+    (*out)->len += got;
+    return 0;
+}
+
 /// Takes over the element, of `size` bytes: a number that the C compiler knows, so that it stores instead of calling `memcpy`.
 static inline __attribute__((always_inline)) void sq_vec_put(SqVec **v, const void *elem, const SqType *t, size_t size) {
     SqVec *x = *v;
@@ -377,8 +424,9 @@ static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) { s
 _Noreturn void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len);
 /// `v.extend(more[from..to])` in one step. `more` may be `*v` itself.
 static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
-    int64_t len = sq_vec_len(more), n = to - from;
+    int64_t len = sq_vec_len(more);
     if (SQ_UNLIKELY(from < 0 || to > len || from > to)) sq_trap_slice(site, from, to, len);
+    int64_t n = to - from;
     if (n == 0) return;
     bool same = more == *v;
     sq_vec_own(v, n, t);
@@ -397,6 +445,40 @@ static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from
     if (t->retain)
         for (int64_t i = 0; i < n; i++) t->retain(dst + i * t->size);
     x->len += n;
+}
+// Four or eight bytes at once, the lowest first, as every system that we compile for has them in memory.
+static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
+    int64_t len = sq_vec_len(v);
+    if (SQ_UNLIKELY(at < 0 || at > len - 4)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 4), len);
+    uint32_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site) {
+    int64_t len = sq_vec_len(v);
+    if (SQ_UNLIKELY(at < 0 || at > len - 8)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 8), len);
+    uint64_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+// How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. Eight at a time: the lowest bit that differs is in the first byte that does.
+static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site) {
+    int64_t la = sq_vec_len(a), lb = sq_vec_len(b);
+    if (SQ_UNLIKELY(i < 0 || i > la)) sq_trap_slice(site, i, la, la);
+    if (SQ_UNLIKELY(j < 0 || j > lb)) sq_trap_slice(site, j, lb, lb);
+    if (max > la - i) max = la - i;
+    if (max > lb - j) max = lb - j;
+    if (max <= 0) return 0;
+    const char *x = a->data + i, *y = b->data + j;
+    int64_t n = 0;
+    for (; max - n >= 8; n += 8) {
+        uint64_t p, q;
+        memcpy(&p, x + n, sizeof p);
+        memcpy(&q, y + n, sizeof q);
+        if (p != q) return n + (__builtin_ctzll(p ^ q) >> 3);
+    }
+    while (n < max && x[n] == y[n]) n++;
+    return n;
 }
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
@@ -426,6 +508,21 @@ static inline void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len,
     return (char *)*data + i * t->size;
 }
 
+// `rows[at][i]` in a loop that changes neither `rows` nor `at`: `data` and `len` are those of `rows[at]`, or null and 0
+// if there is none. The loop may not get to it, so that is no mistake before it does.
+static inline SqVec *sq_row(void *rows, int64_t n, int64_t at) { return (uint64_t)at < (uint64_t)n ? ((SqVec **)rows)[at] : 0; }
+static inline void *sq_row_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site, int64_t at, int64_t n, const SqSite *outer) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)len)) {
+        if ((uint64_t)at >= (uint64_t)n) sq_trap_index(outer, at, n);
+        sq_trap_index(site, i, len);
+    }
+    return (char *)data + i * size;
+}
+static inline int64_t sq_row_len(int64_t len, int64_t at, int64_t n, const SqSite *outer) {
+    if (SQ_UNLIKELY((uint64_t)at >= (uint64_t)n)) sq_trap_index(outer, at, n);
+    return len;
+}
+
 // ---- HashMap: entries in the order they were added, and an index into them
 
 typedef struct {
@@ -442,19 +539,26 @@ typedef struct {
 } SqMap;
 
 void sq_map_free(void *m, const SqType *k);
-/// The entry's number, or -1. `pure`, so that asking twice in a row looks once.
-__attribute__((pure)) int64_t sq_map_find_str(const SqMap *m, const SqStr *key);
-__attribute__((pure)) int64_t sq_map_find_64(const SqMap *m, const uint64_t *key);
-__attribute__((pure)) int64_t sq_map_find_any(const SqMap *m, const void *key, const SqType *k);
-static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+// A slot, or -1 for an empty map. The slot itself may be empty on a miss.
+__attribute__((pure)) int64_t sq_map_slot_str(const SqMap *m, const SqStr *key);
+__attribute__((pure)) int64_t sq_map_slot_64(const SqMap *m, const uint64_t *key);
+__attribute__((pure)) int64_t sq_map_slot_any(const SqMap *m, const void *key, const SqType *k);
+static inline int64_t sq_map_lookup(const SqMap *m, const void *key, const SqType *k) {
     if (!m || m->len == 0) return -1;
-    if (k->kind == SQ_STR) return sq_map_find_str(m, key);
-    if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_find_64(m, key);
-    return sq_map_find_any(m, key, k);
+    if (k->kind == SQ_STR) return sq_map_slot_str(m, key);
+    if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_slot_64(m, key);
+    return sq_map_slot_any(m, key, k);
 }
-/// Takes over key and value.
+static inline int64_t sq_map_entry(const SqMap *m, int64_t s) { return (int64_t)(uint32_t)m->index[s] - 1; }
+static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+    int64_t s = sq_map_lookup(m, key, k);
+    return s < 0 ? -1 : sq_map_entry(m, s);
+}
+
+int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint);
+uint64_t sq_decimal_product(uint64_t m, int scale);
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
-bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
+void sq_map_replace(void *at, void *value, const SqType *v);
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 
 static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }
@@ -473,6 +577,13 @@ static inline void *sq_map_mut(SqMap **m, const void *key, const SqType *k, cons
     if (SQ_UNLIKELY(i < 0)) sq_trap_key(site, key, k);
     sq_map_own(m, k, v);
     return sq_map_value(*m, i);
+}
+
+/// `m[k] = value` for the entry `i`, which a search has just found. Takes over the value.
+static inline void sq_map_set(SqMap **m, int64_t i, void *value, const SqType *k, const SqType *v) {
+    if (SQ_UNLIKELY(!sq_unique(&(*m)->h))) sq_map_own(m, k, v);
+    if (v->drop) sq_map_replace(sq_map_value(*m, i), value, v);
+    else memcpy(sq_map_value(*m, i), value, v->size);
 }
 
 // ---- functions as values
@@ -546,10 +657,17 @@ bool sq_next_part(SqStr s, SqStr separator, int64_t *at, SqStr *out);
 // ---- arithmetic: checked, with the trap out of the way
 // `<<` on a signed number is a product, and has to fit; on an unsigned one it moves bits, some of them out.
 
+// A checked product of nonnegative operands is nonnegative. LLVM loses
+// this fact at the overflow intrinsic, affecting division and later sums.
+#ifdef __clang__
+#define SQ_PRODUCT_SIGN(a, b, r) __builtin_assume((a) < 0 || (b) < 0 || (r) >= 0)
+#else
+#define SQ_PRODUCT_SIGN(a, b, r) ((void)0)
+#endif
 #define SQ_ARITH(T, name)                                                                                                     \
     static inline T sq_add_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
     static inline T sq_sub_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_sub_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
-    static inline T sq_mul_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_mul_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
+    static inline T sq_mul_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_mul_overflow(a, b, &r))) sq_trap(s, "integer overflow"); SQ_PRODUCT_SIGN(a, b, r); return r; } \
     static inline T sq_shr_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)(a >> b); }
 #define SQ_DIV_S(T, name, min)                                                                                                \
     static inline T sq_div_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); if (SQ_UNLIKELY(b == -1 && a == min)) sq_trap(s, "integer overflow"); return (T)(a / b); } \

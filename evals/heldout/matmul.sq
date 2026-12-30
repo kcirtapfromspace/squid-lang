@@ -1,0 +1,35 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+fn matrix(n: i64, mut seed: u64) !alloc -> Vec(Vec(f64)) {
+    let rows: Vec(Vec(f64)) = []
+    for _ in 0..n {
+        let row: Vec(f64) = []
+        for _ in 0..n { row.push(next(mut seed, 256).to_f64() / 256.0) }
+        rows.push(row)
+    }
+    rows
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let a = matrix(n, mut seed)
+    let b = matrix(n, mut seed)
+    let c = Vec.filled(n, Vec.filled(n, 0.0))
+    for i in 0..n {
+        for k in 0..n {
+            for j in 0..n { c[i][j] += a[i][k] * b[k][j] }
+        }
+    }
+    let sum = 0.0
+    for row in c {
+        for j, v in row { sum += v * (j + 1).to_f64() }
+    }
+    print(sum.to_i64())
+}

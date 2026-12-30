@@ -135,15 +135,15 @@ fn main() !io !alloc {
 ## Building a binary
 
 `squidc run` and `squidc test` compile with `-O1` for fast turnaround. `squidc build` compiles an optimised binary with
-`-O2` and writes it to `build/NAME` inside a project, or next to the source file for a standalone `.sq` file:
+`-O3` and writes it to `build/NAME` inside a project, or next to the source file for a standalone `.sq` file:
 
 ```sh
 squidc build --release
 squidc build src/main.sq -o logcheck
 ```
 
-`squidc build` enables `-O2` by default, and accepts `--release` as well. Passing `--release` to `squidc run` or
-`squidc test` also switches them to `-O2`.
+`squidc build` enables `-O3` by default, and accepts `--release` as well. Passing `--release` to `squidc run` or
+`squidc test` also switches them to `-O3`.
 
 ## Reading arguments and a file
 

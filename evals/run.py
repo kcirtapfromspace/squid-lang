@@ -37,7 +37,10 @@ JSON = ["twitter", "citm_catalog", "canada"]
 CODECS = {
     "gzip": (["gzip", "-6c"], ["gzip", "-dc"]),
     "zstd": (["zstd", "-3qc", "--single-thread"], ["zstd", "-dqc"]),
-    "lz4": (["lz4", "-1qc"], ["lz4", "-dqc"]),
+    "lz4": (
+        ["lz4", "-1qc", "--single-thread"],
+        ["lz4", "-dqc", "--single-thread"],
+    ),
     "brotli": (["brotli", "-q", "5", "-c"], ["brotli", "-dc"]),
     "xz": (["xz", "-3c", "-T1"], ["xz", "-dc", "-T1"]),
 }
@@ -50,6 +53,7 @@ DEPS = {
     "sha256": 'sha2 = "=0.10.9"',
     "json": 'serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }',
     "regex-redux": 'regex = "=1.13.2"',
+    "pidigits": 'num-bigint = "=0.5.1"',
 }
 
 
@@ -224,8 +228,11 @@ def measure(jobs, work, opts):
         for row, cmd, source in jobs[:: 1 if turn % 2 == 0 else -1]:
             if "error" in row:
                 continue
-            if not opts.force and busy(os.getloadavg()[0]):
-                raise SystemExit("machine became busy, refusing to measure")
+            since = time.monotonic()
+            while not opts.force and busy(os.getloadavg()[0]):
+                if time.monotonic() - since > 900:
+                    raise SystemExit("busy for 15 minutes, refusing to measure")
+                time.sleep(5)
             try:
                 ns, rss = execute(cmd, source, work / "output")
                 row.setdefault("ns", []).append(ns)
@@ -467,6 +474,14 @@ def report(result):
         )
 
 
+def plain(text):
+    """A result without the folders of the machine that made it."""
+    text = text.replace(str(ROOT.parent), ".").replace(str(Path.home()), "~")
+    text = re.sub(r"\./tmp/tmp\w+/", "tmp/", text)
+    tools = "|".join((*TOOLS.values(), "brotli", "gzip", "lz4", "xz", "zstd"))
+    return re.sub(rf'"[/~.][^"]*/({tools})"', r'"\1"', text)
+
+
 def main():
     if sys.argv[1:2] == ["report"]:
         if len(sys.argv) != 3:
@@ -499,7 +514,8 @@ def main():
         base = lang.split("-")[0]
         if lang not in (*TOOLS, "zig-fast", "rust-checked"):
             p.error(lang)
-        tool = shutil.which(os.getenv(base.upper(), TOOLS[base]))
+        variable = "CC" if base == "c" else base.upper()
+        tool = shutil.which(os.getenv(variable, TOOLS[base]))
         if not tool or (base == "rust" and not shutil.which("rustc")):
             missing.append(lang)
             print("missing", lang, file=sys.stderr)
@@ -577,9 +593,7 @@ def main():
                     try:
                         cmd = build(part, name, lang, tool, work, row, opts.check)
                     except (ValueError, OSError) as exc:
-                        row["error"] = (
-                            "waiting for std/bigint" if name == "pidigits" else str(exc)
-                        )
+                        row["error"] = str(exc)
                         cmd = None
                     programs.append((row, cmd))
                 (speed if part == "speed" else compression)(
@@ -589,14 +603,13 @@ def main():
         p.error("no matching cases")
     path = ROOT / "results" / f"{now:%Y%m%dT%H%M%S%f}.json"
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(result, indent=2) + "\n")
+    path.write_text(plain(json.dumps(result, indent=2)) + "\n")
     print(path, file=sys.stderr)
     report(result)
     failures = [
         r
         for r in rows
-        if "error" in r
-        and r["error"] not in ("no implementation", "waiting for std/bigint")
+        if "error" in r and r["error"] != "no implementation"
     ]
     if failures:
         raise SystemExit(1)

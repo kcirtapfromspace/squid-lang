@@ -19174,3 +19174,97 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
   `SQUIDC` set.
 - Compression, measured for the first time: `zstd.compress` packed worse than LZ4, `brotli.compress` only stored, and LZ4 unpacked 14 times slower than
   the reference. `xs.extend(ys[a..b])` is now one copy without a vector in between, also when `ys` is `xs`. The rest went to Codex.
+
+## v1, Round 16: reviewing the speed work (2026-12-30)
+
+- With `xs.extend(xs[-2..9223372036854775807])`, the sanitizer caught the subtraction before the slice check. The shared runtime now checks both ends first.
+- A file in a folder called `lib/std` could import the embedded `std/_lz`. Both compilers now keep embedded helpers for embedded modules. When testing library sources, a registered module can still load its neighbour on disk. Neither compiler suggests changing `import "_lz"` to a forbidden import.
+- A comparison that reads the list and gives no ordering agreed for small elements and counted records. Brotli, XZ and Zstandard round-tripped random and repeating inputs of 1, 2 and 4 MiB. Packing times showed no quadratic growth in those runs.
+
+## v1, Round 17: packers, numbers without end, and two errors in how we measured (2026-12-30)
+
+- Codex wrote real encoders for Brotli, XZ and Zstandard. On `dickens` they pack within 6 % of `brotli -q 5`, `xz -3` and `zstd -3`. It also made
+  all decoders faster, Zstandard most: 158 to 432 MB/s.
+- What stood in the way everywhere was a word put together from bytes, in eight modules. `bytes.u32_le`, `bytes.u64_le` and `bytes.same` ("how many
+  bytes from here and from there are equal") now do it at once. They check their bounds once, and `prove` knows what they promise. The core got
+  `leading_zeros`, `trailing_zeros` and `wrapping_sub`, which every encoder and `std/bigint` had written by hand.
+- `pidigits` had waited in the trials for `std/bigint`. When it came, Squid needed 4 times as long as Rust: the module kept decimal limbs. Codex rewrote it
+  with limbs of 32 bits: 14.3 s became 1.8 s, half of what `num-bigint` takes. Dividing where the quotient is one limb made the difference.
+  Claude checked by hand that its estimate is wrong by one at most.
+- Two errors in our own measurements, both against others or against us without anyone noticing. The `lz4` tool packed on several threads
+  while everyone else had one, so we looked 13 times slower and are 1.2 to 2 times. And two compilers from before Round 12's `TYP_TOO_BIG`
+  had been spinning for eight hours on a program that doubles its type, on the machine that measured. The final numbers were taken after both were gone.
+- Claude read `std/crypto` with one question: does a branch or an index depend on a secret? None in the source. X25519 now refuses points that give an
+  all-zero secret, and the module says that it does not wipe secrets from memory.
+- Every example in the library's comments is now compiled by `tests/docs.py`; thirteen modules had another form that was skipped.
+- `evals/agents/` has a design for the question that no public benchmark answers: the same tasks for a coding model in many languages, with hidden tests.
+  Nothing has been run.
+
+## v1, Round 18: as fast as Rust (2026-12-30)
+
+The user: "work on getting comparable speed". Claude took the trees and the maps in the two compilers, Codex regular expressions, text and JSON.
+
+**Trees and maps.**
+
+- A child of an enum's own type lies in a block of its own. If its value is the first variant without a payload, that is now a null pointer:
+  `Tree.empty` as a child allocates nothing. Readers get the address of one constant. Half of the blocks in `binary-trees` were such children.
+- `m[k] = … m.get(k) …` looks once, if `m` and `k` are variables or fields and nothing in the new value can change them. The entry's number stays
+  right, since only an insertion or a removal moves entries, and both need `mut`.
+- `text[a..b]` in passing is borrowed from the text, like an element from its list. What guards elements guards it: if something that runs
+  before its last use can change the variable, it is counted after all.
+- **A hole of our own, found on the way.** `?` on a `Result` or `Option` that lies inside its own value (`enum E { more(Option(E)) }`) took the value
+  out of its block without looking whether others held that block: use after free, in safe code. With an error of such a type the C did
+  not compile. The random programs had no such type; now they do, and find it in the published version within 40 programs.
+
+**Regular expressions.**
+
+- A bounded walk of the compiled pattern collects up to sixteen ASCII prefixes of up to eight bytes. On arm64, up to eight
+  prefixes fit in the bits of a byte. A table lookup for sixteen positions at once rules most of them out. For larger sets
+  and on machines without that lookup, a table of three-byte blocks tells how far to move. Every survivor is checked.
+- A search can try the first candidate alone for up to 64 bytes. If that fails the usual DFA takes over for the rest of
+  the text. Only a match whose start is still unknown needs the reverse automaton.
+- Both compilers lower a direct `find_all(s).len()` to counting spans. Literal replacements append the gaps as they go.
+  Setting up the filter for short calls to `matches` cost more than walking the text, so below 32 bytes it stays off.
+  If a short text lacks every possible first byte, `matches` can answer before taking the lock.
+
+**Reading, walking and printing text.**
+
+- A byte vector can share its block with a string. The vector's former padding holds the capacity seen by the string,
+  including the two words before the bytes. Giving every string a vector-sized header cost the web test another page
+  after warm-up. Ordinary strings keep their small header.
+- Both compilers already walked direct calls to `lines`, `words`, `split` and `chars`. A local used only by a loop
+  in the same block now works too. The text and separator are evaluated and retained at the declaration.
+- For a printed interpolation of primitive values, even the last checked expression has to run before the first byte
+  goes out. Short lines take one call to stdio. Longer ones hold the stdout lock across writes.
+- The record comparison was already inlined. Moving the two tails outside the merge loop kept the order of calls
+  to the comparison, including for a comparison with effects. Changing the run length could change those calls.
+- A word-at-a-time search for the first newline in short lines did no better than `memchr`. It stayed out.
+
+**JSON.**
+
+- Texts are scanned eight bytes at a time, and one without escapes is borrowed until it is kept. Digits are added up while they are scanned.
+  A decimal with at most 19 digits is one product with a power of ten; if the product comes within two units of a rounding limit, the exact
+  parser decides. 960,000 decimals, most of them next to such a limit, agree with Python's.
+- The scanner counts what a list or an object holds, so each gets one block of the right size.
+
+**A held-out set.** The sixteen programs of the speed trial are the ones we had worked on, so a good mean over them says little. Twelve
+new pairs (`evals/heldout/`) were written without a look at the compiler and committed before anything was timed. The first run, blind, stays
+in `evals/results/heldout-blind.json`: Squid took 1.21 times as long as Rust with the published compiler and 1.19 times with that day's. The
+other set said 0.94 at that moment. So a part of what we had gained was gained for those sixteen. What the twelve showed:
+
+- `c[i][j]` looked up row `i` at every step. A loop that changes neither `c` as a whole nor `i` now keeps the row's length and address, as it does
+  for lists with a name. Whether row `i` exists is asked when an element is wanted, since the loop may not get there; the message and its
+  place stay the same. The first write makes the row the loop's own and refreshes every other row it knows, which may be the same one. `matmul`:
+  160 ms before, 51 after.
+- `for x in [a, b, c]` allocated a list. Nobody can keep a list without a name, so its elements lie on the stack, up to sixteen of them.
+- `-O3` instead of `-O2` for release builds: a tenth more build time, 0 to 16 KB more for small programs, `matmul` 30 ms.
+- Codex, in the library: `get` and `remove` search once and `remove` needs no list for what it hands back (`lru` 123 ms before, 90 after);
+  the heap moves a gap and does not swap; records up to 64 bytes are sorted in place.
+- The heap's gap now goes down to a leaf and the element comes up from there. One comparison a level and not two, and the same layout as
+  before because the element passes its equals. A tenth fewer instructions in `dijkstra`, hardly fewer cycles: what is left there is the call to
+  the comparison, which C cannot see through because the heap holds it.
+- **Not solved:** `fold` that collects into a map copies the map at each step, because `fold` still holds the total (`wordfreq-structs`, twice Rust's
+  time). It would need parameters that are given away. The guide says so and shows the loop.
+
+Codex's service refused to review these changes to the compiler: its filter took the words about memory for a matter of security. A second Claude
+without this conversation reviews them instead.

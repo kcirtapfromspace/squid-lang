@@ -6,6 +6,7 @@
 /// `(?m)` lets `^ $` match at every line, `(?s)` lets `.` match a line end; `(?is)` is both.
 /// `\d \w \s \b` are about ASCII. `$` is the very end. In a Squid string a `\` is written `\\`.
 
+import "std/_search" as search
 import "std/task"
 
 /// A compiled pattern. Copies share what they learned about it, also between threads.
@@ -564,8 +565,156 @@ struct Auto {
     failed: bool = false
 }
 
-/// Both directions, kept from one search to the next.
-struct Pair { ahead: Auto, back: Auto }
+// A bounded walk through the instructions. Stop all branches at their
+// shortest common depth. A cut, assertion or loop always needs verification.
+struct Plan {
+    words: Vec(str) = []
+    width: i64 = 8
+    exact: bool = true
+    disabled: bool = false
+    budget: i64 = 128
+    sets: Vec(u8) = []
+    shift: Vec(u8) = []
+    first: Vec(u8) = []
+}
+
+fn Plan.collect(mut self: Plan, code: Vec(Inst), at: i64, word: str) !alloc {
+    if self.width == 0 { return }
+    if self.budget == 0 || self.words.len() >= 16 {
+        self.width = 0
+        return
+    }
+    self.budget -= 1
+    match code[at] {
+        .done => {}
+        .save(_) => {
+            self.collect(code, at + 1, word)
+            return
+        }
+        .jump(to) if to > at => {
+            self.collect(code, to, word)
+            return
+        }
+        .split(a, b) if a > at && b > at => {
+            self.collect(code, a, word)
+            self.collect(code, b, word)
+            return
+        }
+        .char(c) if c < 128 && word.len() < self.width => {
+            self.collect(code, at + 1, word + str.from_code(c))
+            return
+        }
+        .set(s) if word.len() < self.width && !s.negated && s.ranges.is_empty() && s.low.count_ones() + s.high.count_ones() <= 8 => {
+            for c in 0..128 {
+                if s.has(c.to_u32()) { self.collect(code, at + 1, word + str.from_code(c.to_u32())) }
+            }
+            return
+        }
+        _ => { self.exact = false }
+    }
+    self.width = min(self.width, word.len())
+    self.words.push(word)
+}
+
+// Three low nibbles. Collisions can only shorten a shift.
+fn block(s: str, end: i64) -> i64 {
+    (s.byte(end - 3).to_i64() & 15) << 8 | (s.byte(end - 2).to_i64() & 15) << 4 | (s.byte(end - 1).to_i64() & 15)
+}
+
+fn Regex._plan(self: Regex) !alloc -> Plan {
+    let p = Plan {}
+    p.collect(self._code, 0, "")
+    if p.width == 0 || p.words.is_empty() { return Plan { width: 0 } }
+    for w in p.words {
+        if w.len() != p.width { p.exact = false }
+        if !p.first.contains(w.byte(0)) { p.first.push(w.byte(0)) }
+    }
+    // One bit per prefix. Without parallel lookups, or with too many
+    // words, use the distance to the rightmost occurrence of each block.
+    if p.width >= 2 && p.words.len() <= 8 && search.parallel() {
+        let n = if p.width >= 6 { 6 } else { min(p.width, 4) }
+        p.sets = Vec.filled(n * 16, 0.to_u8())
+        for i, w in p.words {
+            for j in 0..n {
+                let x = w.byte(j).to_i64()
+                let k = j * 16 + ((x ^ x >> 3) & 15)
+                p.sets[k] = p.sets[k] | 1 << i
+            }
+        }
+    } else if p.width >= 5 && p.words.len() > 1 {
+        p.shift = Vec.filled(4096, (p.width - 2).to_u8())
+        for w in p.words {
+            for i in 3..p.width + 1 {
+                let k = block(w, i)
+                p.shift[k] = min(p.shift[k], (p.width - i).to_u8())
+            }
+        }
+    } else if p.first.len() > 3 { return Plan { width: 0 } }
+    p
+}
+
+// A filter which rejects too little can cost more than the DFA. Resume
+// at the original boundary, never in the middle of a UTF-8 character.
+fn Plan.seek(mut self: Plan, s: str, from: i64) -> i64 {
+    if self.disabled || self.width == 0 { return from }
+    let misses = 0
+    let pos = from
+    let last = s.len() - self.width
+    while pos <= last {
+        if !self.sets.is_empty() {
+            pos = search.filter(s, pos, self.sets)
+            if pos > last { return -1 }
+        } else if !self.shift.is_empty() {
+            let d = self.shift[block(s, pos + self.width)].to_i64()
+            if d > 0 {
+                pos += d
+                continue
+            }
+        } else {
+            pos = search.scan(s, pos, self.first)
+            if pos > last { return -1 }
+            if self.width == 1 { return pos }
+        }
+        for w in self.words {
+            let i = 0
+            while i < self.width && s.byte(pos + i) == w.byte(i) { i += 1 }
+            if i == self.width { return pos }
+        }
+        misses += 1
+        if misses >= 8 && (pos - from) / 32 < misses {
+            self.disabled = true
+            return from
+        }
+        pos += 1
+    }
+    -1
+}
+
+// Work backwards over the program. A back edge points to a still
+// unknown length. Assertions and group marks take no bytes.
+fn fixed(code: Vec(Inst)) !alloc -> i64 {
+    let sizes = Vec.filled(code.len(), -1)
+    let i = code.len() - 1
+    sizes[i] = 0
+    while i > 0 {
+        i -= 1
+        let tail = sizes[i + 1]
+        sizes[i] = match code[i] {
+            .jump(to) => sizes[to]
+            .split(a, b) => if sizes[a] == sizes[b] { sizes[a] } else { -1 }
+            .char(c) if tail >= 0 => tail + width(c)
+            .set(x) if tail >= 0 && !x.negated => {
+                let n = if x.ranges.is_empty() || x.low != 0 || x.high != 0 { 1 } else { width(x.ranges[0].low) }
+                if x.ranges.all(|r| width(r.low) == n && width(r.high) == n) { tail + n } else { -1 }
+            }
+            .any | .not_line_end | .set(_) => -1
+            _ => tail
+        }
+    }
+    sizes[0]
+}
+
+struct Pair { ahead: Auto, back: Vec(Auto) = [], plan: Plan, size: i64 }
 
 struct Span { start: i64, end: i64 }
 
@@ -643,7 +792,7 @@ fn Auto.clear(mut self: Auto) !alloc {
     self.table.clear()
     self.states.clear()
     self.rows.clear()
-    self.begins = Vec.filled(4, -1)
+    self.begins = Vec.filled(8, -1)
     self.held = 0
     self.steps = 0
     // Row 0 is the state in which nothing can match any more.
@@ -660,16 +809,17 @@ fn Auto.row(mut self: Auto, state: State) !alloc -> i64 {
     at
 }
 
-fn Auto.begin(mut self: Auto, before: i64) !alloc -> i64 {
-    if self.begins[before] < 0 { self.begins[before] = self.row(State { ways: if self.back { [0] } else { [] }, before, open: !self.back }) }
-    self.begins[before]
+fn Auto.begin(mut self: Auto, before: i64, pinned: bool) !alloc -> i64 {
+    let key = if pinned { before + 4 } else { before }
+    if self.begins[key] < 0 { self.begins[key] = self.row(State { ways: if pinned { [0] } else { [] }, before, open: !pinned }) }
+    self.begins[key]
 }
 
 // As far as the tables lead without anything to look at. Most of the time goes by in here.
-fn glide(table: Vec(i32), classes: Vec(u8), s: str, from: i64, mut row: i64) -> i64 {
+fn glide(table: Vec(i32), classes: Vec(u8), s: str, from: i64, limit: i64, mut row: i64) -> i64 {
     let at = row
     let pos = from
-    while pos < s.len() {
+    while pos < limit {
         let class = classes[s.byte(pos).to_i64()]
         if class == 255 { break }
         let to = table[at + class.to_i64()]
@@ -776,15 +926,19 @@ fn Auto.learn(mut self: Auto, row: i64, class: i64, gone: i64) !alloc -> i64 {
 }
 
 // Where the first match from `from` on ends, or that there is one when `any`. -1 for none.
-fn Auto.ahead(mut self: Auto, s: str, from: i64, prefix: str, any: bool) !alloc -> i64 {
+fn Auto.ahead(mut self: Auto, s: str, from: i64, prefix: str, any: bool, pinned: bool) !alloc -> i64 {
     let looks = self.kinds[self.edges.len()] == EDGE
     let last = -1
     let pos = from
-    let row = self.begin(if !looks { OTHER } else if from == 0 { EDGE } else { kind_of(s.byte(from - 1).to_u32()) })
+    let row = self.begin(if !looks { OTHER } else if from == 0 { EDGE } else { kind_of(s.byte(from - 1).to_u32()) }, pinned)
     defer { self.steps += pos - from }
-    if self.skips { pos = s.find_from(prefix, from) ?? return -1 }
+    if self.skips && !pinned { pos = s.find_from(prefix, from) ?? return -1 }
+    // Bound speculative work even when the first candidate can consume
+    // the entire remaining input before failing.
+    let limit = if pinned && s.len() - from > 64 { from + 64 } else { s.len() }
     while true {
-        pos = glide(self.table, self.classes, s, pos, mut row)
+        pos = glide(self.table, self.classes, s, pos, limit, mut row)
+        if pinned && pos >= limit && limit < s.len() { return -1 }
         let over = pos >= s.len()
         let class = self.edges.len()
         let next = pos + 1
@@ -825,7 +979,7 @@ fn Auto.behind(mut self: Auto, s: str, end: i64, low: i64) !alloc -> i64 {
     let last = -1
     let pos = end
     defer { self.steps += end - pos }
-    let row = self.begin(if !looks { OTHER } else if end == s.len() { EDGE } else { kind_of(s.code_at(end)) })
+    let row = self.begin(if !looks { OTHER } else if end == s.len() { EDGE } else { kind_of(s.code_at(end)) }, true)
     while true {
         let class = self.edges.len()
         let next = pos - 1
@@ -862,13 +1016,10 @@ trusted fn Regex._take(self: Regex, n: i64) !alloc -> Vec(Pair) {
         k.free.pop() ?? []
     })
     if one.is_empty() { build = self._kept.with(|mut k| k.cold) >= 400 }
-    if build {
-        let code: Vec(Inst) = []
-        if let .ok(_) = emit(mut code, turned(self._tree)) {
-            code.push(.done)
-            if let .some(ahead) = Auto.new(self._code, false) && let .some(back) = Auto.new(code, true) { one.push(Pair { ahead, back }) }
-        }
+    if build && let .some(ahead) = Auto.new(self._code, false) {
+        one.push(Pair { ahead, plan: self._plan(), size: fixed(self._code) })
     }
+    if !one.is_empty() && one[0].plan.disabled { one[0].plan.disabled = false }
     one
 }
 
@@ -876,13 +1027,46 @@ trusted fn Regex._keep(self: Regex, one: Vec(Pair)) !alloc {
     if !one.is_empty() { self._kept.with(|mut k| { if k.free.len() < 16 { k.free.push(one) } }) }
 }
 
+fn Pair.next(mut self: Pair, re: Regex, s: str, from: i64) !alloc -> Option(Span) {
+    let pos = self.plan.seek(s, from)
+    if pos < 0 { return .none }
+    if self.plan.width > 0 && !self.plan.disabled {
+        if self.plan.exact { return .some(Span { start: pos, end: pos + self.plan.width }) }
+        if self.size < 0 {
+            // Try just this start. On failure switch to the ordinary
+            // unanchored DFA for the rest of this text. Never retry
+            // an unbounded search at each successive candidate.
+            let hit = self.ahead.ahead(s, pos, re._prefix, false, true)
+            if hit >= 0 { return .some(Span { start: pos, end: hit }) }
+            if self.ahead.failed { return .none }
+            self.plan.disabled = true
+        }
+    }
+    let end = self.ahead.ahead(s, pos, re._prefix, false, false)
+    if end < 0 { return .none }
+    if self.size >= 0 { return .some(Span { start: end - self.size, end }) }
+    if self.back.is_empty() {
+        let code: Vec(Inst) = []
+        if let .ok(_) = emit(mut code, turned(re._tree)) {
+            code.push(.done)
+            if let .some(back) = Auto.new(code, true) { self.back.push(back) }
+        }
+    }
+    if !self.back.is_empty() {
+        let start = self.back[0].behind(s, end, pos)
+        if start >= 0 { return .some(Span { start, end }) }
+    }
+    self.ahead.failed = true
+    .none
+}
+
 // The first match from `from` on. An automaton that failed is dropped.
 fn Regex._next(self: Regex, mut one: Vec(Pair), s: str, from: i64) !alloc -> Option(Span) {
-    if from < 0 || from > s.len() || !self._needs.is_empty() && s.find_from(self._needs, from).is_none() { return .none }
+    if from < 0 || from > s.len() { return .none }
+    if !self._needs.is_empty() && self._needs != self._prefix && s.find_from(self._needs, from).is_none() { return .none }
     if !one.is_empty() {
-        let end = one[0].ahead.ahead(s, from, self._prefix, false)
-        let start = if end < 0 { end } else { one[0].back.behind(s, end, from) }
-        if !one[0].ahead.failed && !one[0].back.failed { return if start < 0 { .none } else { .some(Span { start, end }) } }
+        let at = one[0].next(self, s, from)
+        if !one[0].ahead.failed { return at }
         one.clear()
     }
     let m = self._search(s, from, false)
@@ -910,9 +1094,24 @@ fn advance(s: str, start: i64, end: i64) -> i64 {
 /// Whether it matches anywhere in the text. For the whole text, write `^...$`.
 pub fn Regex.matches(self: Regex, s: str) !alloc -> bool {
     if !self._needs.is_empty() && !s.contains(self._needs) { return false }
+    // For short texts a miss can cost less than borrowing the DFA.
+    if s.len() < 32 && self._needs.is_empty() && let .some(first) = self._first && first.ranges.is_empty() {
+        let i = 0
+        while i < s.len() && !first.has(s.byte(i).to_u32()) { i += 1 }
+        if i == s.len() { return false }
+    }
     let one = self._take(s.len())
     if !one.is_empty() {
-        let at = one[0].ahead.ahead(s, 0, self._prefix, true)
+        // A short text costs less to walk than to set up the filter.
+        let pos = 0
+        if s.len() >= 32 && one[0].plan.width > 0 {
+            pos = one[0].plan.seek(s, 0)
+            if pos < 0 || one[0].plan.exact && !one[0].plan.disabled {
+                self._keep(one)
+                return pos >= 0
+            }
+        }
+        let at = one[0].ahead.ahead(s, pos, self._prefix, true, false)
         if !one[0].ahead.failed {
             self._keep(one)
             return at >= 0
@@ -940,6 +1139,19 @@ pub fn Regex.find_from(self: Regex, s: str, from: i64) !alloc -> Option(Match) {
 
 /// Every match, from left to right, without overlaps.
 pub fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(Match) { self._all(s).map(|at| self._match(s, at)) }
+
+// Used by the compilers for find_all(s).len().
+fn Regex._count(self: Regex, s: str) !alloc -> i64 {
+    let count = 0
+    let one = self._take(s.len())
+    let from = 0
+    while let .some(at) = self._next(mut one, s, from) {
+        count += 1
+        from = advance(s, at.start, at.end)
+    }
+    self._keep(one)
+    count
+}
 
 fn Regex._all(self: Regex, s: str) !alloc -> Vec(Span) {
     let out: Vec(Span) = []
@@ -970,12 +1182,19 @@ pub fn Regex.replace(self: Regex, s: str, with: str) !alloc -> str {
     if !with.contains("$") {
         let out = ""
         let from = 0
-        for at in self._all(s) {
+        let one = self._take(s.len())
+        let pos = 0
+        while let .some(at) = self._next(mut one, s, pos) {
+            if pos == 0 { search.reserve(mut out, s.len()) }
             out += s[from..at.start]
             out += with
             from = at.end
+            pos = advance(s, at.start, at.end)
         }
-        return out + s[from..s.len()]
+        self._keep(one)
+        if pos == 0 { return s }
+        out += s[from..]
+        return out
     }
     let parts = with.split("$")
     self.replace_with(s, |m| {
@@ -1114,4 +1333,23 @@ test "byte scans leave complete characters between matches" {
         let p = "[ab]" + "a".repeat(n)
         assert_eq(compile(p)?.replace(pad + "b" + "a".repeat(n), "!"), pad + "!")
     }
+}
+
+test "prefixes, fixed widths and fallback" {
+    let pad = "🦑".repeat(110)
+    for p in ["ab|bc", "a[bc]a|b[ab]b", "a[abc][abc]aaa", "(?i)ab", "(a|aa)b", "a\\b", "a.*z|b", "[α-ω]"] {
+        let re = compile(p)?
+        let s = pad + "aaabaaababα".repeat(50)
+        let all = re.find_all(s)
+        assert_eq(re.find_all(s).len(), all.len())
+        assert_eq(re.matches(s), !all.is_empty())
+        assert_eq(re.replace(s, "!"), re.split(s).join("!"))
+    }
+    let re = compile("a[abc][abc]aaa")?
+    assert_eq(re.replace("abcaaa" + pad + "abaaaa", "."), "." + pad + ".")
+    assert(!re.matches("abcaa"))
+    assert_eq(compile("a.*z|b")?.find(pad + "a" + pad + "z").unwrap().text, "a" + pad + "z")
+    assert_eq(compile("a.*z|b")?.find("a".repeat(20000) + "b").unwrap().start, 20000)
+    assert_eq(compile("(é|ab)\\b")?.find(pad + "ab").unwrap().start, pad.len())
+    assert_eq(compile("ab|a")?.replace(pad + "aba", "x"), pad + "xx")
 }

@@ -34,3 +34,30 @@ off. A Mac that reads a lot can be given another one: `SQUID_CFLAGS="-I…/inclu
 The same service also exists in Rust and in Blood. All three pass the same black-box tests, and Squid's and
 Blood's answer the same bytes on 231 pages and 4 replays of recorded traffic (2,487 rows). An earlier version
 of this page, in the history of the repository, sets the numbers side by side.
+
+## Compression
+
+On the Silesia corpus, a release build of Squid reads the file before starting the timer. The figures
+below are medians of seven calls on one thread, in millions of uncompressed bytes per second.
+They include frame handling and checksum verification where the input carries a checksum.
+
+| Decoding dickens (10,192,446 bytes) | MB/s |
+|---|---:|
+| LZ4 | 811 |
+| Zstandard | 432 |
+| Snappy framed | 431 |
+| Brotli | 218 |
+| XZ | 55 |
+
+`zstd.compress` searches up to 8 MiB back across blocks. It tries four-byte and seven-byte prefixes,
+then checks the next position before committing to a short match. Each 128 KiB block can use its own
+Huffman and FSE tables. A block that would grow is stored as raw bytes with a three-byte header.
+
+| Encoding | MB/s | Squid bytes | `zstd -3` bytes |
+|---|---:|---:|---:|
+| dickens | 107 | 3,888,832 | 3,664,984 |
+| mozilla | 140 | 18,977,925 | 18,281,292 |
+| mr | 129 | 3,642,549 | 3,548,071 |
+
+With these files in `evals/cache`, `python3 tests/libs_packing.py zstd` checks the frames with
+both Squid and the reference decoder. Set `SQUID_CORPUS` to use another directory.

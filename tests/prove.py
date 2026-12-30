@@ -4,7 +4,8 @@ import json, os, pathlib, subprocess, tempfile
 from prover import prover
 
 SQUIDC = prover()
-PRELUDE = """import "std/env"
+PRELUDE = """import "std/bytes"
+import "std/env"
 import "std/io"
 trusted fn read_one() -> i64 { io.read(1)[0].to_i64() }
 fn wrapper() -> i64 ensures result >= 0 {
@@ -44,6 +45,9 @@ KEY = "key"
 OVER = "overflow"
 CUT = "character"
 BAD = [
+    ("slice", "[1, 2, 3, 4], 0", "eight bytes with four asked for", "fn eight(a: Vec(u8), i: i64) -> u64 requires i >= 0 && i + 4 <= a.len() { bytes.u64_le(a, i) }"),
+    ("slice", "[1], 0", "compares from past the end", "fn past(a: Vec(u8), i: i64) -> i64 requires i >= 0 && i < a.len() { bytes.same(a, i, a, i + 2, 9) }"),
+    (POST, "[1, 1]", "may compare fewer than asked", "fn fewer(a: Vec(u8)) -> i64 ensures result == 9 { bytes.same(a, 0, a, 0, 9) }"),
     (POST, "", "trusted callback", "fn different() -> bool ensures result { wrapper() == wrapper() }"),
     (POST, "", "cycle hides trusted call", "fn cycle() -> bool ensures result { let _ = around(false); via() == via() }"),
     (POST, "true", "right side changes state", "fn and_side(b: bool) -> i64 ensures result == 0 { let x = 0; let _ = b && { x = 1; true }; x }"),
@@ -144,6 +148,8 @@ BAD = [
 ]
 
 GOOD = [
+    "fn common(a: Vec(u8), b: Vec(u8)) -> i64 ensures result >= 0 && result <= a.len() && result <= b.len() { bytes.same(a, 0, b, 0, 100) }",
+    "fn word(a: Vec(u8), i: i64) -> u32 requires i >= 0 && i + 4 <= a.len() { bytes.u32_le(a, i) }",
     'fn at() -> u32 { "é".code_at(1) }',
     "fn indirect_ok() { let f = need; f(1) }",
     "fn plus(x: i64) -> i64 requires x < 99 ensures result > x { x + 1 }",

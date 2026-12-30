@@ -1,0 +1,33 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let grid: Vec(i64) = []
+    for _ in 0..n * n { grid.push(next(mut seed, 2)) }
+    let out = Vec.filled(n * n, 0)
+    for _ in 0..100 {
+        for y in 0..n {
+            for x in 0..n {
+                let i = y * n + x
+                let neighbors = -grid[i]
+                for dy in -1..2 {
+                    for dx in -1..2 {
+                        neighbors += grid[((y + dy + n) % n) * n + (x + dx + n) % n]
+                    }
+                }
+                out[i] = if neighbors == 3 || (neighbors == 2 && grid[i] == 1) { 1 } else { 0 }
+            }
+        }
+        let tmp = grid
+        grid = out
+        out = tmp
+    }
+    print(grid.fold(0, |a, b| a + b))
+}

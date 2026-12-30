@@ -16,12 +16,14 @@ TARGET = os.environ.get("SQUID_TARGET", "")
 
 I, S = "i64", "str"
 VI, VS, VVI, R, OS, OV, MV, T, F = "Vec(i64)", "Vec(str)", "Vec(Vec(i64))", "Rec", "Option(str)", "Option(Vec(str))", "HashMap(str, Vec(i64))", "Tree", "fn(str) !alloc -> str"
-DATA = [I, S, VI, VS, VVI, R, OS, OV, MV, T]
+N, ON = "Nest", "Option(Nest)"
+DATA = [I, S, VI, VS, VVI, R, OS, OV, MV, T, N, ON]
 FIELDS = {"n": I, "s": S, "v": VS, "g": VVI, "o": OV}
 
 PRELUDE = """
 struct Rec { n: i64, s: str, v: Vec(str), g: Vec(Vec(i64)), o: Option(Vec(str)) }
 enum Tree { leaf, node(Tree, str, Tree) }
+enum Nest { empty, maybe(Option(Nest)), told(str, Result(Nest, Nest)) }
 
 fn same<T>(x: T) -> T { x }
 fn first<T>(a: T, b: T) -> T { let _ = b
@@ -58,6 +60,35 @@ fn Tree.grow(mut self: Tree, s: str) !alloc {
         .leaf => .node(.leaf, s, .leaf)
         .node(l, t, r) if t.len() % 2 == 0 => .node(r, s, .node(l, t, .leaf))
         .node(l, t, r) => .node(l, t + s, r)
+    }
+}
+fn Nest.inner(self: Nest) !alloc -> Option(Nest) {
+    match self {
+        .empty => .none
+        .maybe(x) => x
+        .told(_, .ok(x)) => .some(x)
+        .told(s, .err(x)) => .some(.told(s + "!", .ok(x)))
+    }
+}
+fn Nest.twice(self: Nest) !alloc -> Option(Nest) {
+    let a = self.inner()?
+    let b = self.inner()?.inner() ?? self
+    .some(.told("t", if a == b { .ok(self.inner()?) } else { .err(b) }))
+}
+fn Nest.outcome(self: Nest) !alloc -> Result(Nest, Nest) {
+    match self {
+        .told(_, r) => r
+        _ => .err(self)
+    }
+}
+fn Nest.turned(self: Nest) !alloc -> Result(Nest, Nest) {
+    let x = self.outcome()?
+    .ok(.maybe(.some(x)))
+}
+fn Nest.any(self: Nest) !alloc -> Nest {
+    match self.turned() {
+        .ok(x) => x
+        .err(x) => .told("e", .err(x))
     }
 }
 """
@@ -104,6 +135,10 @@ def show(v, t, inner=True):
         return "Rec { " + ", ".join(f"{k}: {show(v[k], ft)}" for k, ft in FIELDS.items()) + " }"
     if t == MV:
         return "{" + ", ".join(show(k, S) + ": " + show(x, VI) for k, x in v.items()) + "}"
+    if t == N:
+        if v is None:
+            return ".empty"
+        return f".maybe({show(v[1], ON)})" if v[0] == "maybe" else f".told({show(v[1], S)}, .{v[2][0]}({show(v[2][1], N)}))"
     if t == T:
         return ".leaf" if v is None else f".node({show(v[0], T)}, {show(v[1], S)}, {show(v[2], T)})"
     raise ValueError(t)
@@ -118,6 +153,29 @@ def grow(t, s):
         return (None, s, None)
     l, x, r = t
     return (r, s, (l, x, None)) if len(x) % 2 == 0 else (l, x + s, r)
+
+
+def inner(n):
+    if n is None:
+        return None
+    if n[0] == "maybe":
+        return n[1]
+    return (n[2][1],) if n[2][0] == "ok" else (("told", n[1] + "!", ("ok", n[2][1])),)
+
+
+def twice(n):
+    a = inner(n)
+    if a is None:
+        return None
+    b = inner(a[0])
+    b = n if b is None else b[0]
+    return (("told", "t", ("ok", a[0]) if a[0] == b else ("err", b)),)
+
+
+def any_(n):
+    if n is not None and n[0] == "told" and n[2][0] == "ok":
+        return ("maybe", (n[2][1],))
+    return ("told", "e", ("err", n[2][1] if n is not None and n[0] == "told" else n))
 
 
 class Gen:
@@ -158,6 +216,8 @@ class Gen:
             return "HashMap.new()", lambda e: {}
         if t == T:
             return ".leaf", lambda e: None
+        if t == N:
+            return ".empty", lambda e: None
 
     def expr(self, t, d):
         """Text and evaluator. The evaluator returns a value nobody else holds."""
@@ -169,7 +229,7 @@ class Gen:
                 return n, lambda e: dup(e[n])
             return self.lit(t)
         ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both"]
-        ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], MV: ["put"]}.get(t, [])
+        ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], N: ["nest", "nest", "any", "peel", "peel"], ON: ["twice", "twice", "inner"], MV: ["put"]}.get(t, [])
         if t.startswith("Vec("):
             ways += ["vec", "vec", "vslice", "map"]
         if t.startswith("Option("):
@@ -361,7 +421,7 @@ class Gen:
     def x_match(self, t, d):
         if self.r.random() < 0.3:
             return self.x_tree(t, d)
-        u = self.r.choice([OS, OV])
+        u = self.r.choice([OS, OV, ON])
         a, fa = self.typed(u, d)
 
         def make():
@@ -568,6 +628,34 @@ class Gen:
     def x_node(self, t, d):
         (a, fa), (b, fb), (c, fc) = self.expr(T, d), self.expr(S, d), self.expr(T, 0)
         return f".node({a}, {b}, {c})", lambda e: (fa(e), fb(e), fc(e))
+
+    def x_nest(self, t, d):
+        if self.r.random() < 0.4:
+            a, fa = self.expr(ON, d)
+            return f".maybe({a})", lambda e: ("maybe", fa(e))
+        (a, fa), (b, fb), w = self.expr(S, d), self.expr(N, d), self.r.choice(["ok", "err"])
+        return f".told({a}, .{w}({b}))", lambda e: ("told", fa(e), (w, fb(e)))
+
+    def x_any(self, t, d):
+        a, fa = self.typed(N, d)
+        return f"{a}.any()", lambda e: any_(fa(e))
+
+    def x_inner(self, t, d):
+        a, fa = self.typed(N, d)
+        return f"{a}.inner()", lambda e: inner(fa(e))
+
+    def x_twice(self, t, d):
+        a, fa = self.typed(N, d)
+        return f"{a}.twice()", lambda e: twice(fa(e))
+
+    def x_peel(self, t, d):
+        (a, fa), (b, fb) = self.typed(N, d), self.expr(N, d)
+
+        def f(e):
+            x = twice(fa(e))
+            return fb(e) if x is None else x[0]
+
+        return f"({a}.twice() ?? {b})", f
 
     def x_put(self, t, d):
         return None
@@ -792,7 +880,7 @@ class Gen:
             return f'{v[0]}["{k}"] = {a}', f
 
     def s_iflet(self, d):
-        u = self.r.choice([OS, OV])
+        u = self.r.choice([OS, OV, ON])
         a, fa = self.typed(u, d)
 
         def make():

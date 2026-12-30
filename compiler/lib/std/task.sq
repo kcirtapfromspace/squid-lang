@@ -1,9 +1,13 @@
 /// Threads, and the things they may share: `Mutex`, `Channel` and `Event`. Everything else is copied
 /// into a thread when it starts.
 ///
-///     let counter = task.Mutex.new(0)
-///     let jobs = [1, 2, 3].map(|n| task.spawn(|| counter.with(|mut c| c += n)))
-///     for job in jobs { job.join() }
+///     import "std/task"
+///     fn main() !alloc !io !thread {
+///         let counter = task.Mutex.new(0)
+///         let jobs = [1, 2, 3].map(|n| task.spawn(|| counter.with(|mut c| c += n)))
+///         for job in jobs { job.join() }
+///         print(counter.get())
+///     }
 
 /// A thread that is running, or has run.
 pub struct Task(T) { _h: handle, _result: Mutex(Option(T)) }
