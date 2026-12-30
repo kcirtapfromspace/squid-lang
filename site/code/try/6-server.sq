@@ -1,0 +1,24 @@
+// title: SQLite server
+import "std/http"
+import "std/sqlite"
+
+struct Counter { visits: i64 }
+
+fn visit(db: sqlite.Db) !alloc !db -> Result(i64) {
+    let sql = "update counter set visits = visits + 1 returning visits"
+    let row = db.query_one<Counter>(sql, [])?
+    .ok(row.ok_or(error("missing counter"))?.visits)
+}
+
+fn main() !alloc !net !db -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("create table counter(visits integer); insert into counter values (0)")?
+    http.serve(http.Server {}, |req| {
+        if req.path != "/" { return http.empty(404) }
+        match visit(db) {
+            .ok(n) => http.text(200, "Visit ${n}")
+            .err(_) => http.text(500, "Could not count visit")
+        }
+    })?
+    .ok
+}

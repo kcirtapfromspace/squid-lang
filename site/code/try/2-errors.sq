@@ -1,0 +1,6 @@
+// title: Ignored error
+import "std/fs"
+
+fn main() !alloc !fs {
+    fs.write_text("log.txt", "hello")
+}

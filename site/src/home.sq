@@ -31,6 +31,7 @@ fn expand(root: str, key: str, version: str) !alloc !fs -> Result(str) {
     if let .some(name) = key.strip_prefix("file:") {
         return .ok(html.escape(fs.read_text(file(root, name)?)?))
     }
+    if let .some(name) = key.strip_prefix("include:") { return .ok(fs.read_text(file(root + "/out", name)?)?) }
     if let .some(name) = key.strip_prefix("size:") {
         let bytes = fs.read(file(root + "/out", name)?)?
         let kb = (gzip.compress(bytes).len() + 500) / 1000
@@ -38,7 +39,8 @@ fn expand(root: str, key: str, version: str) !alloc !fs -> Result(str) {
     }
     if let .some(name) = key.strip_prefix("code:") {
         if let .some(pair) = name.split_once("#") {
-            let source = fs.read_text(file(root, "web/${pair.before}.sq")?)?
+            if !pair.before.ends_with(".sq") { return .err(error("expected a .sq file")) }
+            let source = fs.read_text(file(root, pair.before)?)?
             return .ok(highlight.html(part(source, pair.after)?))
         }
         let source = fs.read_text(file(root, "code/${name}.sq")?)?
@@ -66,10 +68,11 @@ pub fn render(root: str, template: str, version: str) !alloc !fs -> Result(str) 
 test "template values, part indentation and line diagnostics" {
     let root = if fs.exists("site/tests") { "site/tests/site" } else { "tests/site" }
     assert_eq(render(root, "{{version}} {{file:static/sub/file.txt}}", "v1")?, "v1 &lt;&amp;&gt;\n")
-    assert_eq(render(root, "{{code:demo#body}}", "")?, highlight.html("x * 2"))
+    assert_eq(render(root, "{{code:src/demo.sq#body}}", "")?, highlight.html("x * 2"))
     assert_eq(render(root, "{{code:example}}", "")?, highlight.html("const X = 1"))
+    assert_eq(render(root, "{{include:sub/file.txt}}", "")?, "<&>\n")
     assert_eq(part("// part: a\n  a\n    b\n  // end", "a")?, "a\n  b")
-    for key in ["file:missing", "code:demo#missing", "unknown"] {
+    for key in ["file:missing", "code:src/demo.sq#missing", "unknown"] {
         let .err(e) = render(root, "a\n{{" + key + "}}", "") else { assert(false)
             continue }
         assert("${e}".contains("home.html:2: " + key))

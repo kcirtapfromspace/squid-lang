@@ -5,6 +5,8 @@ import "std/hash"
 import "std/http"
 import "std/path"
 import "std/task"
+import "./check"
+import "./live"
 
 pub fn safe(name: str) !alloc -> bool {
     if name.starts_with("/") || name.contains("\\") || name.bytes().contains(0) { return false }
@@ -29,11 +31,10 @@ fn mime(file: str) -> str {
     match path.extension(file) ?? "" {
         "html" => "text/html; charset=utf-8"
         "css" => "text/css; charset=utf-8"
-        "js" | "mjs" => "text/javascript; charset=utf-8"
         "txt" | "ts" | "sq" => "text/plain; charset=utf-8"
-        "wasm" => "application/wasm"
         "json" | "map" => "application/json"
         "xml" => "application/xml"
+        "ttf" => "font/ttf"
         "woff2" => "font/woff2"
         "woff" => "font/woff"
         "svg" => "image/svg+xml"
@@ -103,12 +104,53 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache)) !alloc !fs !th
     r
 }
 
-pub fn serve(root: str) !alloc !net !proc !fs !io !thread -> Result(unit) {
+const HEAD = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><link rel=stylesheet href=/style.css><link rel=stylesheet href=/live.css>"
+const SKIN = HEAD + "<title>One skin for everybody</title>"
+const TRY = HEAD + "<title>Check Squid</title>"
+
+fn local(req: http.Incoming) !alloc -> bool {
+    let host = (req.header("Host") ?? "").lower()
+    for h in req.headers {
+        let value = h.value.lower()
+        if h.name.lower() == "sec-fetch-site" && value != "same-origin" && value != "none" { return false }
+        if h.name.lower() == "origin" && (host == "" || value != "https://" + host && value != "http://" + host) { return false }
+    }
+    true
+}
+
+struct Site { root: str, cache: task.Mutex(Cache), room: live.Room, desk: check.Desk }
+
+fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
+    if req.method == "POST" {
+        if !local(req) { return http.empty(403) }
+        if req.path == "/live/touch" && req.body.len() > 1024 { return http.empty(413) }
+        if req.path == "/live/touch" { return live.post(site.room, req) }
+        if req.path == "/try/" { return check.post(site.desk, TRY, req) }
+    }
+    if req.path == "/live/touch" { return http.empty(405).with_header("Allow", "POST") }
+    if req.method != "GET" && req.method != "HEAD" {
+        return http.empty(405).with_header("Allow", if req.path == "/try/" { "GET, HEAD, POST" } else { "GET, HEAD" })
+    }
+    if req.path == "/live/" || req.path == "/live/on" { return live.page(site.room, SKIN, req.path == "/live/on" && req.method == "GET") }
+    if let .some(name) = req.path.strip_prefix("/try/") { return check.get(site.desk, TRY, name) }
+    reply(site.root, req, site.cache)
+}
+
+fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
+    r.with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
+        .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
+        .with_header("Cache-Control", if dynamic { "no-store" } else { "no-cache" })
+}
+
+pub fn serve(root: str) !alloc !net !proc !fs !io !thread !time !rand -> Result(unit) {
     let port = (env.get("PORT") ?? "4173").to_i64().ok_or(error("invalid PORT"))?
+    let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
+    if exe.contains("/") && !path.is_absolute(exe) { exe = path.join(env.cwd().ok_or(error("cwd"))?, exe) }
+    let desk = check.new(exe, root + "/code/try")?
+    let site = Site { root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(env.get("TRUST_PROXY") == .some("1")), desk }
     let service = http.listen(http.Server { host: "127.0.0.1", port })?
-    let cache = task.Mutex.new(Cache {})
     print("http://127.0.0.1:${service.port()}/")
-    .ok(service.run(|req| reply(root, req, cache).with_header("Cache-Control", "no-cache"))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
 }
 
 test "paths and encodings" {
@@ -116,7 +158,6 @@ test "paths and encodings" {
     for bad in ["../x", "/tmp/x", "a/../../x", "a\\b", "./x"] { assert(!safe(bad)) }
     assert(accepts("br, gzip"))
     assert(!accepts("gzip;q=0"))
-    assert_eq(mime("a.wasm"), "application/wasm")
 }
 
 test "links cannot escape the document root" {

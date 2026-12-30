@@ -49,7 +49,8 @@ fn quoted(s: str, mut i: i64, quote: str) !alloc -> str {
             out += span("s", s[start..i])
             i += 2
             out += "<span class=\"i\">\${"
-            out += scan(s, mut i, true)
+            let inner = Listing {}
+            out += scan(s, mut i, true, mut inner)
             out += "</span>"
             start = i
         } else { i += 1 }
@@ -58,7 +59,53 @@ fn quoted(s: str, mut i: i64, quote: str) !alloc -> str {
     out
 }
 
-fn scan(s: str, mut i: i64, nested: bool) !alloc -> str {
+pub struct Signature { text: str, effects: Vec(str) }
+struct Listing {
+    collect: bool = false
+    rows: Vec(Signature) = []
+    begin: i64 = -1
+    parens: i64 = 0
+    effects: Vec(str) = []
+    returning: bool = false
+    bang: bool = false
+    external: bool = false
+}
+
+fn Listing.finish(mut self, source: str, end: i64) !alloc {
+    if self.begin < 0 { return }
+    self.rows.push(Signature { text: source[self.begin..end].trim_end(), effects: self.effects })
+    self.begin = -1
+    self.effects = []
+    self.returning = false
+    self.external = false
+    self.bang = false
+}
+
+fn Listing.token(mut self, source: str, start: i64, end: i64, cls: str) !alloc {
+    let word = source[start..end]
+    if word.trim() == "" || cls == "c" || cls == "d" { return }
+    if word == "(" { self.parens += 1 }
+    if word == ")" { self.parens -= 1 }
+    if self.parens != 0 { return }
+    if word == "fn" && !source[end..].trim_start().starts_with("(") {
+        self.finish(source, start)
+        self.begin = start
+        return
+    }
+    if word == "extern" { self.external = true }
+    if self.begin < 0 { return }
+    if word == "{" || word == "}" || word == "requires" || word == "ensures" || self.external && word == "from" {
+        self.finish(source, start)
+    } else if word == "-" && at(source, end) == '>' {
+        self.returning = true
+    } else if !self.returning {
+        if self.bang { self.effects.push(word) }
+        if cls.starts_with("e ") { self.effects.push(word[1..]) }
+        self.bang = word == "!"
+    }
+}
+
+fn scan(s: str, mut i: i64, nested: bool, mut listing: Listing) !alloc -> str {
     let out = ""
     let prev = ""
     let depth = 0
@@ -120,6 +167,7 @@ fn scan(s: str, mut i: i64, nested: bool) !alloc -> str {
                 defining = false
             }
         }
+        if listing.collect { listing.token(s, start, i, cls) }
         out += span(cls, s[start..i])
     }
     out
@@ -127,7 +175,15 @@ fn scan(s: str, mut i: i64, nested: bool) !alloc -> str {
 
 pub fn html(code: str) !alloc -> str {
     let i = 0
-    scan(code, mut i, false)
+    let listing = Listing {}
+    scan(code, mut i, false, mut listing)
+}
+
+pub fn signatures(code: str) !alloc -> Vec(Signature) {
+    let listing = Listing { collect: true }
+    let i = 0
+    let _ = scan(code, mut i, false, mut listing)
+    listing.rows
 }
 
 test "definitions, effects and interpolation" {
@@ -151,4 +207,17 @@ test "highlighting preserves all standard library and example sources" {
             assert_eq(markup.unescape(plain), code)
         }
     }
+}
+
+test "signature effects exclude comments, strings and callback arguments" {
+    let rows = signatures("fn run(f: fn() !io) !alloc { // !fs\n print(\"fn fake() !net {\") }")
+    assert_eq(rows.len(), 1)
+    assert_eq(rows[0].effects, ["alloc"])
+}
+
+test "only effects between the parameter list and return type belong to the function" {
+    let rows = signatures("trait A { fn one() ! io\nfn two() !net -> fn() !fs }")
+    assert_eq(rows.len(), 2)
+    assert_eq(rows[0].effects, ["io"])
+    assert_eq(rows[1].effects, ["net"])
 }

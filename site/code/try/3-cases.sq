@@ -1,0 +1,9 @@
+// title: Missing case
+enum Light { red, yellow, green }
+
+fn stop(light: Light) -> bool {
+    match light {
+        .red => true
+        .green => false
+    }
+}

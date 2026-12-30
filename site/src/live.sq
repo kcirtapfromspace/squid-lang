@@ -1,0 +1,195 @@
+import "std/hash"
+import "std/http"
+import "std/rand"
+import "std/task"
+import "std/time"
+import "std/url"
+
+const WIDTH = 26
+const CELLS = 312
+const LIMIT = 2000
+const FULL = "All 2,000 connections are in use."
+
+struct Pulse { at: f64 = -100.0, direct: bool = false, number: i64 = 0 }
+struct Skin {
+    cells: Vec(Pulse) = []
+    pages: i64 = 0
+    touches: i64 = 0
+    changed: task.Event
+}
+
+struct Budget {
+    until: f64 = 0.0
+    total: i64 = 0
+    salt: Vec(u8) = []
+    counts: HashMap(str, i64) = HashMap.new()
+}
+
+pub struct Room { skin: task.Mutex(Skin), budget: task.Mutex(Budget), proxy: bool, grid: str }
+
+pub fn new(proxy: bool) !alloc -> Room {
+    let skin = Skin { changed: task.Event.new() }
+    let grid = "<iframe hidden name=\"sink\" title=\"Touch response\"></iframe><form class=patch method=post action=/live/touch target=\"sink\">"
+    for i in 0..CELLS {
+        skin.cells.push(Pulse {})
+        if i % WIDTH == 0 { grid += "<div>" }
+        grid += "<button name=\"c\" value=\"${i}\" id=c${i} aria-label=\"Cell ${i}\"></button>"
+        if i % WIDTH == WIDTH - 1 { grid += "</div>" }
+    }
+    Room { skin: task.Mutex.new(skin), budget: task.Mutex.new(Budget {}), proxy, grid: grid + "</form>" }
+}
+
+fn allow(mut b: Budget, address: str, now: f64) !alloc !rand -> bool {
+    if now >= b.until { b = Budget { until: now + 1.0, salt: rand.bytes(32) } }
+    if b.total >= 200 { return false }
+    if address != "" {
+        let key = hash.sha256_hex(hash.hmac_sha256(b.salt, address.bytes()))
+        let n = b.counts.get(key) ?? 0
+        if n >= 10 { return false }
+        b.counts[key] = n + 1
+    }
+    b.total += 1
+    true
+}
+
+fn notify(mut s: Skin) !alloc !thread {
+    s.changed.set()
+    s.changed = task.Event.new()
+}
+
+fn touch(mut s: Skin, c: i64, now: f64) !alloc !thread {
+    s.touches += 1
+    let row = c / WIDTH
+    let col = c % WIDTH
+    for y in (row - 1)..(row + 2) {
+        if y < 0 || y >= 12 { continue }
+        for x in (col - 1)..(col + 2) {
+            if x < 0 || x >= WIDTH { continue }
+            if y != row && x != col && x != col + 2 * (row % 2) - 1 { continue }
+            let i = y * WIDTH + x
+            if i != c && s.cells[i].direct && now - s.cells[i].at < 6.0 { continue }
+            s.cells[i] = Pulse { at: now, direct: i == c, number: s.touches }
+        }
+    }
+    notify(mut s)
+}
+
+pub fn post(room: Room, req: http.Incoming) !alloc !thread !time !rand -> http.Reply {
+    let address = ""
+    if room.proxy {
+        for h in req.headers {
+            if h.name.lower() == "x-forwarded-for" { address = (h.value.split(",").last() ?? "").trim() }
+        }
+    }
+    if !room.budget.with(|mut b| allow(mut b, address, time.monotonic())) { return http.empty(429) }
+    for p in url.parse_query(str.from_utf8_lossy(req.body)) {
+        if p.name == "c" {
+            let c = p.value.to_i64() ?? -1
+            if c >= 0 && c < CELLS {
+                room.skin.with(|mut s| touch(mut s, c, time.monotonic()))
+                return http.empty(204)
+            }
+        }
+    }
+    http.empty(400)
+}
+
+fn status(s: Skin) !alloc -> str {
+    let n = s.pages
+    let pages = if n == 1 { "1 page is" } else { "${n} pages are" }
+    let cells = if s.touches == 1 { "1 cell" } else { "${s.touches} cells" }
+    let dots = "<i></i>".repeat(if n > WIDTH { WIDTH } else { n })
+    if n > WIDTH { dots += "+ ${n - WIDTH}" }
+    "<p class=\"now\"><span aria-hidden=true>${dots}</span>${pages} connected. ${cells} touched since the server started.</p>"
+}
+
+// Alternate per viewer, even if several touches arrived between writes.
+fn updates(s: Skin, since: i64, mut odd: Vec(bool), now: f64) !alloc -> str {
+    let css = ""
+    if since != s.touches {
+        for i, p in s.cells {
+            if p.number <= since { continue }
+            let delay = p.at - now + if p.direct { 0.0 } else { 0.14 }
+            if delay <= -20.0 { continue }
+            odd[i] = !odd[i]
+            let name = if odd[i] { "openA" } else { "openB" }
+            let scale = if p.direct { "1" } else { ".62" }
+            css += "#c${i}::before{--peak:${scale};animation:${name} 20s linear ${delay.to_fixed(3)}s}"
+        }
+    }
+    if css == "" { "" } else { "<style>${css}</style>" }
+}
+
+fn snapshot(room: Room, s: Skin, mut odd: Vec(bool), controls: str) !alloc !time -> str {
+    for i in 0..CELLS { odd.push(false) }
+    "<body class=live>" + controls + room.grid + updates(s, 0, mut odd, time.monotonic()) + status(s)
+}
+
+fn connect(mut s: Skin) !alloc !thread -> bool {
+    if s.pages >= LIMIT { return false }
+    s.pages += 1
+    notify(mut s)
+    true
+}
+
+fn disconnect(mut s: Skin) !alloc !thread {
+    s.pages -= 1
+    notify(mut s)
+}
+
+fn watch(room: Room, head: str, stream: http.Stream) !alloc !thread !net !time {
+    let odd: Vec(bool) = []
+    if !room.skin.with(|mut s| connect(mut s)) {
+        let _ = stream.write_text(head + snapshot(room, room.skin.get(), mut odd, FULL) + "</body></html>")
+        return
+    }
+    defer room.skin.with(|mut s| disconnect(mut s))
+    let until = time.monotonic() + 600.0
+    let previous = room.skin.get()
+    if stream.write_text(head + snapshot(room, previous, mut odd, "")).is_err() { return }
+    while stream.wait(0.0) {
+        if time.monotonic() >= until {
+            let _ = stream.write_text("<meta http-equiv=\"refresh\" content=\"0\"></body></html>")
+            return
+        }
+        if !previous.changed.wait(0.25) { continue }
+        let current = room.skin.get()
+        let chunk = updates(current, previous.touches, mut odd, time.monotonic()) + status(current)
+        if stream.write_text(chunk).is_err() { return }
+        previous = current
+    }
+}
+
+pub fn page(room: Room, head: str, on: bool) !alloc !thread !net !time -> http.Reply {
+    // Avoid allocating another streaming thread at capacity. The writer
+    // checks again under lock because other handoffs can finish first.
+    let s = room.skin.get()
+    if on && s.pages < LIMIT {
+        return http.stream(200, [], |stream| watch(room, head, stream)).with_header("Content-Type", "text/html; charset=utf-8").with_header("X-Accel-Buffering", "no")
+    }
+    let odd: Vec(bool) = []
+    let controls = if on { FULL } else { "<a class=connect href=/live/on>Connect</a>" }
+    http.html(200, head + snapshot(room, s, mut odd, controls) + "</body></html>")
+}
+
+test "staggered neighbours, edges and capacity" {
+    let s = new(false).skin.get()
+    touch(mut s, 0, 1.0)
+    assert_eq(s.cells.filter(|p| p.number == 1).len(), 3)
+    touch(mut s, 27, 2.0)
+    assert_eq(s.cells.filter(|p| p.number == 2).len(), 7)
+    s.pages = LIMIT - 1
+    assert(connect(mut s))
+    assert(!connect(mut s))
+    assert(status(s).contains("+ 1974"))
+}
+
+test "late arrivals see only the remaining animation" {
+    let room = new(false)
+    let s = room.skin.get()
+    touch(mut s, 17, 10.0)
+    let odd: Vec(bool) = []
+    assert(snapshot(room, s, mut odd, "").contains("value=\"17\""))
+    assert(updates(s, 0, mut odd, 15.0).contains("linear -5.000s"))
+    assert_eq(updates(s, 0, mut odd, 31.0), "")
+}

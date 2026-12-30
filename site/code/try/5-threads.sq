@@ -1,0 +1,8 @@
+// title: Captured variable
+import "std/task"
+
+fn main() !alloc !thread {
+    let count = 0
+    let worker = task.spawn(|| { count += 1 })
+    worker.join()
+}

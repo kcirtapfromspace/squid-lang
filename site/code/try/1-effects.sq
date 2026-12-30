@@ -1,0 +1,9 @@
+// title: Missing !net
+import "std/fs"
+import "std/http"
+
+fn send(path: str, url: str) !alloc !fs -> Result(unit) {
+    let body = fs.read(path)?
+    let _ = http.send(http.Request { url, method: "POST", body })?
+    .ok
+}

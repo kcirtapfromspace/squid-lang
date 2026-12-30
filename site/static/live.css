@@ -1,0 +1,79 @@
+.live, .checker {
+  margin: 0;
+  padding: .5rem;
+  background: var(--ground, #fffaf2);
+  color: var(--ink, #271938);
+  font: 14px/1.4 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+.live { display: flex; flex-direction: column; align-items: stretch }
+.now { display: none; order: -1; margin: 0 0 .6rem; font-size: .9em }
+.now:last-of-type { display: block }
+.now span { display: flex; align-items: center; gap: .5%; height: 1.4rem; white-space: nowrap }
+.now i { width: 2.6%; max-width: 1em; aspect-ratio: 1; background: var(--plum, #602756); border-radius: 50% }
+.patch { margin: 0; background: var(--skin, #f5dfc6); padding: 1%; border-radius: .6rem }
+.patch div { display: grid; grid-template-columns: repeat(26, 1fr); width: 98% }
+.patch div:nth-child(even) { margin-left: 1.88% }
+.patch button {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  aspect-ratio: 1;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.patch button::before {
+  content: "";
+  width: 98%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--red, #ba214a);
+  transform: scale(.26);
+}
+.patch button:nth-child(3n)::before { background: var(--plum, #602756) }
+.patch button:nth-child(5n)::before { background: var(--yellow, #d68c0c) }
+.patch button:is(:hover,:focus-visible) { outline: 1px solid currentColor }
+@keyframes openA { from { transform: scale(var(--peak)) } to { transform: scale(.26) } }
+@keyframes openB { from { transform: scale(var(--peak)) } to { transform: scale(.26) } }
+.connect, .checker button {
+  align-self: flex-start;
+  color: var(--ground, white);
+  background: var(--ink, #271938);
+  border: none;
+  padding: .35em 1em;
+  border-radius: 2em;
+  font: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+.connect { order: 1; margin-top: .6rem }
+.checker nav { display: flex; flex-wrap: wrap; gap: .25em 1em; margin-bottom: .6em }
+.checker a { color: inherit; text-decoration: none }
+.checker a[aria-current], .checker a:hover { text-decoration: underline; text-underline-offset: .2em }
+.checker textarea, .checker pre, .checker code { font: 13px/1.45 var(--mono, monospace); color: inherit }
+.checker textarea {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  height: 14em;
+  padding: .6em;
+  margin-bottom: .6em;
+  resize: vertical;
+  border: 1px solid var(--line, #aaa);
+  border-radius: .4em;
+  background: transparent;
+}
+.checker pre, .signature code { white-space: pre-wrap; overflow-wrap: anywhere }
+.checker b, .signature .k { color: var(--red, #ba214a) }
+.checker mark { background: var(--yellow, #ffd774); color: var(--ink, #271938) }
+.signature { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .4em; padding: .45em 0; border-top: 1px solid var(--line, #aaa) }
+.signature > span { display: flex; align-items: center; gap: .3em }
+.signature .cell { display: inline-block; width: .8em; height: .8em; border: 1px solid var(--line, #aaa); border-radius: 50% }
+.signature .on { background: currentColor; border-color: currentColor }

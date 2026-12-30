@@ -1,0 +1,184 @@
+import "std/fs"
+import "std/html"
+import "std/http"
+import "std/json"
+import "std/path"
+import "std/proc"
+import "std/task"
+import "std/time"
+import "std/url"
+import "./highlight"
+
+struct Example { name: str, title: str, code: str, result: str }
+pub struct Desk {
+    exe: str
+    examples: Vec(Example) = []
+    slots: task.Channel(bool)
+    waiting: task.Mutex(i64)
+}
+
+const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
+
+fn table(code: str) !alloc -> str {
+    let out = "<p>Check passed.</p>"
+    for row in highlight.signatures(code) {
+        out += "<div class=signature><code>${highlight.html(row.text)}</code><span>"
+        for effect in EFFECTS {
+            let on = if row.effects.contains(effect) || row.effects.contains("any") { " on" } else { "" }
+            out += "<i class=\"cell e-${effect}${on}\" title=\"!${effect}\"></i>"
+        }
+        out += "</span></div>"
+    }
+    out
+}
+
+struct Span { line: i64, start: i64, end: i64 }
+struct Note { text: str }
+struct Fix { text: str }
+struct Diagnostic { message: str, code: str, span: Span, notes: Vec(Note) = [], fix: Option(Fix) = .none }
+
+fn marked(code: str, span: Span) !alloc -> str {
+    let bytes = code.bytes()
+    if span.start < 0 || span.end < span.start || span.end > bytes.len() { return "" }
+    let a = span.start
+    let b = span.start
+    while a > 0 && bytes[a - 1] != 10 { a -= 1 }
+    while b < bytes.len() && bytes[b] != 10 { b += 1 }
+    let end = if span.end < b { span.end } else { b }
+    let before = str.from_utf8_lossy(bytes[a..span.start])
+    let focus = str.from_utf8_lossy(bytes[span.start..end])
+    let after = str.from_utf8_lossy(bytes[end..b])
+    if focus == "" { focus = " " }
+    "${span.line} | ${html.escape(before)}<mark>${html.escape(focus)}</mark>${html.escape(after)}"
+}
+
+fn errors(code: str, output: str) !alloc -> Result(str) {
+    let out = ""
+    for line in output.lines() {
+        if line.trim() == "" { continue }
+        let d: Diagnostic = json.decode(line)?
+        out += "<pre><b>${html.escape(d.code)}</b> ${html.escape(d.message)}\n${marked(code, d.span)}"
+        for n in d.notes { out += "\nNote: " + html.escape(n.text) }
+        out += if d.fix.is_some() { "\nFix can repair this.</pre>" } else { "\nNo automatic fix.</pre>" }
+    }
+    if out == "" { return .err(error("no diagnostics")) }
+    .ok(out)
+}
+
+fn identifier(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
+}
+
+// The parser takes the raw bytes between quotes. Check every occurrence,
+// even in malformed input where the lexer may skip invalid characters.
+fn permitted(code: str) !alloc -> bool {
+    let i = 0
+    while let .some(at) = code.find_from("import", i) {
+        i = at + 6
+        if i < code.len() && identifier(code.byte(i)) { continue }
+        let rest = code[i..].trim_start()
+        while rest.starts_with("//") {
+            let .some(line) = rest.split_once("\n") else { return false }
+            rest = line.after.trim_start()
+        }
+        let .some(path) = rest.strip_prefix("\"std/") else { return false }
+        let .some(parts) = path.split_once("\"") else { return false }
+        if parts.before == "" { return false }
+        for b in parts.before.bytes() {
+            if !identifier(b) { return false }
+        }
+    }
+    true
+}
+
+fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(str) {
+    let refused = "<p>Only imports of the form \"std/name\" are allowed here.</p>"
+    if !permitted(code) { return .ok(refused) }
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let file = dir + "/main.sq"
+    // Stop project discovery here even when TMPDIR is inside another project.
+    fs.write_text(dir + "/squid.toml", "[package]\nname = \"example\"\n")?
+    fs.write_text(file, code)?
+    let deadline = time.monotonic() + 5.0
+    if fix {
+        let _ = proc.Command { program: exe, cwd: .some(dir), args: ["fix", "main.sq"], timeout: .some(5.0) }.run()?
+        code = fs.read_text(file)?
+        if !permitted(code) { return .ok(refused) }
+    }
+    let left = deadline - time.monotonic()
+    if left <= 0.0 { return .err(error("timeout")) }
+    let result = proc.Command { program: exe, cwd: .some(dir), args: ["check", "--json", "main.sq"], timeout: .some(left) }.run()?
+    if result.code == 0 { return .ok(table(code)) }
+    errors(code, result.text())
+}
+
+pub fn new(exe: str, dir: str) !alloc !fs !proc !time !thread -> Result(Desk) {
+    let desk = Desk { exe, slots: task.Channel.new(4), waiting: task.Mutex.new(0) }
+    for i in 0..4 { let _ = desk.slots.send(true) }
+    let files = fs.list(dir)?
+    files.sort()
+    for file in files {
+        if !file.ends_with(".sq") { continue }
+        let source = fs.read_text(dir + "/" + file)?
+        let pair = source.split_once("\n").ok_or(error(file))?
+        let title = pair.before.strip_prefix("// title: ").ok_or(error(file))?
+        let code = pair.after
+        let result = compile(exe, mut code, false).context(file)?
+        desk.examples.push(Example { name: path.stem(file), title, code, result })
+    }
+    if desk.examples.is_empty() { return .err(error("no examples")) }
+    .ok(desk)
+}
+
+fn page(desk: Desk, head: str, name: str, code: str, result: str, status: i64) !alloc -> http.Reply {
+    let out = head + "<body class=checker><nav>"
+    for ex in desk.examples {
+        let current = if ex.name == name { " aria-current=page" } else { "" }
+        out += "<a href=\"/try/${url.encode(ex.name)}\"${current}>${html.escape(ex.title)}</a>"
+    }
+    out += "</nav><form method=post action=/try/><input type=hidden name=example value=\"${html.escape(name)}\"><textarea name=\"code\" aria-label=\"Squid source\" spellcheck=false>\n${html.escape(code)}</textarea>"
+    out += "<button name=action value=\"check\">Check</button> <button name=action value=\"fix\">Fix</button></form>"
+    http.html(status, out + result + "</body></html>")
+}
+
+pub fn get(desk: Desk, head: str, name: str) !alloc -> http.Reply {
+    for ex in desk.examples {
+        if name == "" || ex.name == name { return page(desk, head, ex.name, ex.code, ex.result, 200) }
+    }
+    http.empty(404)
+}
+
+fn reserve(mut n: i64) -> bool {
+    if n >= 4 { return false }
+    n += 1
+    true
+}
+
+pub fn post(desk: Desk, head: str, req: http.Incoming) !alloc !fs !proc !time !thread -> http.Reply {
+    if req.body.len() > 61000 { return http.text(413, "Please send at most 20 kB of code.") }
+    let code = ""
+    let name = ""
+    let fix = false
+    for p in url.parse_query(str.from_utf8_lossy(req.body)) {
+        if p.name == "code" { code = p.value.replace("\r\n", "\n") }
+        if p.name == "example" { name = p.value }
+        if p.name == "action" { fix = p.value == "fix" }
+    }
+    if code.len() > 20000 { return http.text(413, "Please send at most 20 kB of code.") }
+    let busy = http.text(503, "The compiler is busy. Please try again shortly.")
+    if !desk.waiting.with(|mut n| reserve(mut n)) { return busy }
+    let slot = desk.slots.receive_within(0.5)
+    desk.waiting.with(|mut n| { n -= 1 })
+    if slot.is_none() { return busy }
+    defer { let _ = desk.slots.send(true) }
+    match compile(desk.exe, mut code, fix) {
+        .ok(result) => page(desk, head, name, code, result, 200)
+        .err(_) => page(desk, head, name, code, "<p>The compiler could not finish this check.</p>", 503)
+    }
+}
+
+test "imports fail closed even across comments or invalid tokens" {
+    assert(permitted("import // note\n \"std/fs\""))
+    for s in ["import \"../secret\"", "import // x\n\"./local\"", "import ~ \"./other\""] { assert(!permitted(s)) }
+}

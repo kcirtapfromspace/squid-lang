@@ -3,7 +3,6 @@ import "std/fs"
 import "std/html"
 import "std/path"
 import "std/proc"
-import "std/task"
 import "./home"
 import "./library"
 import "./markdown"
@@ -71,7 +70,7 @@ fn Site.library(mut self: Site) !alloc !fs !proc !io -> Result(unit) {
     .ok
 }
 
-fn Site.assets(self: Site) !alloc !fs !proc !thread !io -> Result(unit) {
+fn Site.assets(self: Site) !alloc !fs -> Result(unit) {
     let src = self.root + "/static"
     let out = self.root + "/out"
     for file in fs.walk(src)? {
@@ -79,16 +78,10 @@ fn Site.assets(self: Site) !alloc !fs !proc !thread !io -> Result(unit) {
         if let .some(dir) = path.parent(dest) { fs.make_dir(dir)? }
         fs.copy(src + "/" + file, dest)?
     }
-    let web = self.root + "/web"
-    let files = fs.list(web)?.filter(|x| x.ends_with(".sq"))
-    let results = task.map(files, |x| compiler([self.exe, "build", "--target", "web", "-o", out + "/" + path.stem(x) + ".wasm", web + "/" + x]))
-    for r in results { let _ = r? }
-    let what = if files.len() == 1 { "web module" } else { "web modules" }
-    print("${files.len()} ${what}")
     .ok
 }
 
-fn build(root: str) !alloc !io !fs !proc !thread -> Result(unit) {
+fn build(root: str) !alloc !io !fs !proc -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
     let template = fs.read_text(root + "/templates/home.html")?
@@ -111,11 +104,11 @@ fn build(root: str) !alloc !io !fs !proc !thread -> Result(unit) {
     .ok
 }
 
-fn main() !alloc !io !fs !proc !thread !net -> Result(unit) {
+fn main() !alloc !io !fs !proc !thread !net !time !rand -> Result(unit) {
     let root = if fs.exists("site/templates/doc.html") { "site" } else { "." }
     match env.args() {
         ["build"] => build(root)
-        ["serve"] => server.serve(root + "/out")
+        ["serve"] => server.serve(root)
         _ => .err(error("usage: squidc run site -- build|serve"))
     }
 }
