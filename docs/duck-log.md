@@ -19122,7 +19122,7 @@ was not, with one page against fifteen chapters.
   a system error.
 - The website checks programs that strangers send, so Claude looked for what 20 kB of code can do to the compiler. A generic type
   that doubles with each call (`let b = Pair { a: a, b: a }`, thirty times) kept both compilers busy for ever. A type may now have
-  2,000 parts, and more is the error `TYP_TOO_BIG`. Twenty other hostile programs need at most 47 MB and 0.1 s. The website also
+  2,000 parts, and more is the error `TYP_TOO_BIG`. Nineteen other hostile programs need at most 47 MB and 0.1 s. The website also
   gives the compiler 5 seconds and, on Linux, 2 GB.
 - One mistake made two messages: a name that does not exist, and then "cannot infer" wherever it was used. Now one.
 - Claude installed the release as a stranger would, on macOS and Debian. That showed that `trace.c` could not be built for a Mac by
