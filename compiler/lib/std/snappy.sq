@@ -26,8 +26,6 @@ pub struct Options { max_size: i64 = 134217728 }
 
 fn bad(message: str) -> SnappyError { SnappyError { message } }
 
-fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32() }
-
 fn put32_le(mut out: Vec(u8), v: u32) !alloc
     ensures out.len() == old(out).len() + 4
 {
@@ -170,7 +168,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
     while ip <= limit
         invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
     {
-        let h = (mul32(bytes.u32_le(src, ip), 0x1e35a7bd) >> shift).to_i64() % size
+        let h = (bytes.u32_le(src, ip).wrapping_mul(0x1e35a7bd) >> shift).to_i64() % size
         let prev = table[h]
         table[h] = ip
         if prev >= start && prev < ip && prev + 4 <= end && bytes.u32_le(src, prev) == bytes.u32_le(src, ip) {
@@ -186,7 +184,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
             anchor = ip
             if ip <= limit && ip >= start + 1 {
                 let p1 = ip - 1
-                let h1 = (mul32(bytes.u32_le(src, p1), 0x1e35a7bd) >> shift).to_i64() % size
+                let h1 = (bytes.u32_le(src, p1).wrapping_mul(0x1e35a7bd) >> shift).to_i64() % size
                 table[h1] = p1
             }
         } else {

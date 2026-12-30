@@ -39,8 +39,6 @@ const P3: u32 = 3266489917
 const P4: u32 = 668265263
 const P5: u32 = 374761393
 
-fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32() }
-
 fn rotl32(x: u32, r: i64) -> u32
     requires 1 <= r && r <= 31
 { (x << r) | (x >> (32 - r)) }
@@ -72,10 +70,10 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
             let b = bytes.u32_le(data, i + 4)
             let c = bytes.u32_le(data, i + 8)
             let d = bytes.u32_le(data, i + 12)
-            v1 = mul32(rotl32(v1.wrapping_add(mul32(a, P2)), 13), P1)
-            v2 = mul32(rotl32(v2.wrapping_add(mul32(b, P2)), 13), P1)
-            v3 = mul32(rotl32(v3.wrapping_add(mul32(c, P2)), 13), P1)
-            v4 = mul32(rotl32(v4.wrapping_add(mul32(d, P2)), 13), P1)
+            v1 = rotl32(v1.wrapping_add(a.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v2 = rotl32(v2.wrapping_add(b.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v3 = rotl32(v3.wrapping_add(c.wrapping_mul(P2)), 13).wrapping_mul(P1)
+            v4 = rotl32(v4.wrapping_add(d.wrapping_mul(P2)), 13).wrapping_mul(P1)
             i += 16
         }
         h = rotl32(v1, 1).wrapping_add(rotl32(v2, 7)).wrapping_add(rotl32(v3, 12)).wrapping_add(rotl32(v4, 18))
@@ -86,17 +84,17 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
     while i + 4 <= end
         invariant start <= i && i <= end
     {
-        h = mul32(rotl32(h.wrapping_add(mul32(bytes.u32_le(data, i), P3)), 17), P4)
+        h = rotl32(h.wrapping_add(bytes.u32_le(data, i).wrapping_mul(P3)), 17).wrapping_mul(P4)
         i += 4
     }
     while i < end
         invariant start <= i && i <= end
     {
-        h = mul32(rotl32(h.wrapping_add(mul32(data[i].to_u32(), P5)), 11), P1)
+        h = rotl32(h.wrapping_add(data[i].to_u32().wrapping_mul(P5)), 11).wrapping_mul(P1)
         i += 1
     }
-    h = mul32(h ^ (h >> 15), P2)
-    h = mul32(h ^ (h >> 13), P3)
+    h = (h ^ (h >> 15)).wrapping_mul(P2)
+    h = (h ^ (h >> 13)).wrapping_mul(P3)
     h ^ (h >> 16)
 }
 
@@ -141,7 +139,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
     while ip <= mf_limit
         invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
     {
-        let h = (mul32(bytes.u32_le(src, ip), P1) >> shift).to_i64() % size
+        let h = (bytes.u32_le(src, ip).wrapping_mul(P1) >> shift).to_i64() % size
         let prev = table[h]
         table[h] = ip
         if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && bytes.u32_le(src, prev) == bytes.u32_le(src, ip) {
@@ -166,7 +164,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
             anchor = ip
             if ip <= mf_limit && ip >= start + 2 {
                 let p2 = ip - 2
-                let h2 = (mul32(bytes.u32_le(src, p2), P1) >> shift).to_i64() % size
+                let h2 = (bytes.u32_le(src, p2).wrapping_mul(P1) >> shift).to_i64() % size
                 table[h2] = p2
             }
         } else {
@@ -453,7 +451,7 @@ test "xxHash32 specification vectors" {
     let p: u32 = 2654435761
     for _ in 0..101 {
         buf.push((p >> 24).wrap_u8())
-        p = mul32(p, p)
+        p = p.wrapping_mul(p)
     }
     assert_eq(xxh32_slice(buf, 0, 1, 0), 0xB85CBEE5)
     assert_eq(xxh32_slice(buf, 0, 14, 0), 0xE5AA0AB4)

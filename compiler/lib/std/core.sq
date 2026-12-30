@@ -378,10 +378,14 @@ pub fn i64.div_floor(self: i64, n: i64) -> i64 {
 }
 
 pub extern fn i64.wrapping_add(self: i64, x: i64) -> i64 from "squid"
+pub extern fn i64.wrapping_sub(self: i64, x: i64) -> i64 from "squid"
 pub extern fn i64.wrapping_mul(self: i64, x: i64) -> i64 from "squid"
 pub extern fn u64.wrapping_add(self: u64, x: u64) -> u64 from "squid"
+pub extern fn u64.wrapping_sub(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u64.wrapping_mul(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u32.wrapping_add(self: u32, x: u32) -> u32 from "squid"
+pub extern fn u32.wrapping_sub(self: u32, x: u32) -> u32 from "squid"
+pub extern fn u32.wrapping_mul(self: u32, x: u32) -> u32 from "squid"
 pub extern fn u64.count_ones(self: u64) -> i64 from "squid"
 /// How many bits above the highest one are zero: 64 for 0.
 pub extern fn u64.leading_zeros(self: u64) -> i64 from "squid"

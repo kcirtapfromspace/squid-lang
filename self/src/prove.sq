@@ -2019,7 +2019,7 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             let j = self.t.natural(vals[3])
             let first = self.t.both(i, self.t.at_most(vals[1], a))
             let second = self.t.both(j, self.t.at_most(vals[3], b))
-            self.check(self.t.both(first, second), n.span, "the bytes may be out of range", false)
+            self.check(self.t.both(first, second), n.span, "the slice may be out of range", false)
             let r = self.fresh("…", n.ty)
             self.fact(self.t.natural(r))
             self.fact(self.t.at_most(self.t.add(vals[1], r), a))
@@ -2031,7 +2031,7 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
         "u32_le" | "u64_le" => {
             let last = self.t.sub(self.t.length(vals[0]), self.t.number(if info.name == "u32_le" { 4 } else { 8 }))
             let a = self.t.natural(vals[1])
-            self.check(self.t.both(a, self.t.at_most(vals[1], last)), n.span, "the bytes may be out of range", false)
+            self.check(self.t.both(a, self.t.at_most(vals[1], last)), n.span, "the slice may be out of range", false)
             return self.nothing(n.ty)
         }
         "str.slice" | "Vec.slice" => {
