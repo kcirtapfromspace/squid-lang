@@ -1,0 +1,28 @@
+import "std/http"
+import "std/json"
+import "std/sqlite"
+
+struct Note { id: i64, text: str }
+
+fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
+    match req.segments() {
+        ["notes"] if req.method == "POST" => {
+            let text = str.from_utf8_lossy(req.body)
+            let _ = db.exec("insert into notes(text) values (?)", [.text(text)])?
+            .ok(http.empty(201))
+        }
+        ["notes"] => {
+            let notes = db.query<Note>("select id, text from notes", [])?
+            .ok(http.json_text(200, json.encode(notes)))
+        }
+        _ => .ok(http.empty(404))
+    }
+}
+
+fn main() !net !db !alloc -> Result(unit) {
+    let db = sqlite.open("notes.db")?
+    db.script("create table if not exists notes(id integer primary key, text)")?
+    let server = http.Server { port: 8080 }
+    http.serve(server, |req| answer(db, req) ?? http.empty(500))?
+    .ok
+}

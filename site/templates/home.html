@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Squid, a language that shows what it does</title>
+<meta name="description" content="Squid is a small compiled language for services and tools. A signature tells what a function can do, and everything is a value.">
+<link rel="canonical" href="https://squid-lang.org/">
+<link rel="icon" href="/eye.svg" type="image/svg+xml">
+<link rel="preload" href="/loligo.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/home.css">
+</head>
+<body>
+
+<section class="hero">
+<object class="sea" type="image/svg+xml" data="/squid.svg" aria-label="A squid whose skin changes colour. Click the water and it leaves in a cloud of ink."></object>
+<header class="top">
+<a class="brand" href="/"><img src="/eye.svg" alt="" width="30" height="30">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<div class="claim">
+<h1>{{part:headline}}</h1>
+<p>A squid wears its mood on its skin. A Squid function wears its effects in its signature: <code class="e e-fs">!fs</code> if it reads files, <code class="e e-net">!net</code> if it opens connections. The compiler checks every one.</p>
+<p class="go"><a class="button" href="#install">Install Squid</a> <a class="plain" href="/guide/">Read the guide, one page</a></p>
+</div>
+<p class="hint">Click the water.</p>
+</section>
+
+<section class="band pearl" id="effects">
+<div class="wide two">
+<div>
+<h2>Nothing happens in secret</h2>
+</div>
+<div>
+<p>A function that reads a file says <code class="e e-fs">!fs</code>, and so does every function that calls it. What the signature leaves out does not happen: no clock, no network, no hidden state.</p>
+<p>You rarely type them. <code>squidc fix</code> writes the effects, and you read them in a review.</p>
+</div>
+</div>
+<div class="wide fx">
+<ul class="legend">
+{{part:legend}}</ul>
+<ul class="signatures">
+{{part:signatures}}</ul>
+</div>
+</section>
+
+<section class="band ink" id="try">
+<div class="wide two">
+<div>
+<h2>Try to hide something</h2>
+</div>
+<div>
+<p>This is the compiler. Change the program and press Check. Your text goes to a server written in Squid, which runs <code>squidc check</code> and answers with a page.</p>
+</div>
+</div>
+<div class="wide"><iframe class="try" src="/try/" title="Check a Squid program" loading="lazy"></iframe></div>
+</section>
+
+<section class="band yellow" id="values">
+<div class="wide split">
+<div>
+<h2>A copy is a copy</h2>
+<p>Everything is a value. Give a list to another function, another thread, another name: whatever they do with it, yours stays as it was.</p>
+<p>Copying costs nothing until somebody writes. Then the list divides, once. There are no references, no lifetimes, no garbage collector and no <code>free</code>.</p>
+<pre class="story">{{code:values#story}}</pre>
+</div>
+<div class="division"><img src="/division.svg" alt="A round colony of coloured cells. When one name writes to it, it divides into two." width="860" height="420"></div>
+</div>
+</section>
+
+<section class="band ground" id="speed">
+<div class="wide two">
+<div>
+<h2>Small, and quick about it</h2>
+</div>
+<div>
+<p>Squid compiles to C, and the C compiler does the rest. We wrote the same service of 1,800 lines in Squid and in <a href="https://blood-lang.org">Blood</a>, the language closest to it, and measured both.</p>
+</div>
+</div>
+<div class="wide tabs">
+<input type="radio" name="speed" id="s1" checked><label for="s1">Requests a second</label>
+<input type="radio" name="speed" id="s2"><label for="s2">Building</label>
+<div class="panel p1">
+{{part:requests}}
+<p class="small">One cell is 1,000 requests. 16 connections, on a MacBook that also ran the clients; medians of five rounds.</p>
+</div>
+<div class="panel p2">
+{{part:building}}
+<p class="small">One cell is a twentieth of a second, or of a megabyte. Squid's program uses the system's libcurl and SQLite; Blood's carries its own.</p>
+</div>
+<p class="small"><a href="/compare/">The whole comparison</a>, with what Blood has and Squid does not.</p>
+</div>
+</section>
+
+<section class="band pearl" id="service">
+<div class="wide split code-first">
+<pre class="service">{{code:service}}</pre>
+<div>
+<h2>A service in one file</h2>
+<p>HTTP, WebSockets, SQLite, PostgreSQL, JSON and threads are in the standard library. This service stores notes, answers in JSON and runs on 16 threads.</p>
+<ul class="modules">
+<li><a href="/library/http/">http</a><li><a href="/library/ws/">ws</a><li><a href="/library/net/">net</a><li><a href="/library/url/">url</a><li><a href="/library/sqlite/">sqlite</a><li><a href="/library/postgres/">postgres</a><li><a href="/library/json/">json</a><li><a href="/library/toml/">toml</a><li><a href="/library/csv/">csv</a><li><a href="/library/proto/">proto</a><li><a href="/library/fs/">fs</a><li><a href="/library/path/">path</a><li><a href="/library/io/">io</a><li><a href="/library/env/">env</a><li><a href="/library/proc/">proc</a><li><a href="/library/time/">time</a><li><a href="/library/math/">math</a><li><a href="/library/rand/">rand</a><li><a href="/library/task/">task</a><li><a href="/library/regex/">regex</a><li><a href="/library/bytes/">bytes</a><li><a href="/library/hash/">hash</a><li><a href="/library/gzip/">gzip</a><li><a href="/library/html/">html</a><li><a href="/library/cli/">cli</a><li><a href="/library/log/">log</a>
+</ul>
+<dl class="tools">
+<dt>squidc fix</dt><dd>repairs what the compiler can name</dd>
+<dt>squidc profile</dt><dd>shows where time and memory go, line by line</dd>
+<dt>squidc lsp</dt><dd>serves your editor</dd>
+<dt>squidc build --target web</dt><dd>makes a WebAssembly module with types</dd>
+</dl>
+</div>
+</div>
+</section>
+
+<section class="band red" id="live">
+<div class="wide two">
+<div>
+<h2>One skin for everybody</h2>
+</div>
+<div>
+<p>Connect, then touch a cell. It opens for everyone who has this page open, and closes slowly. The Squid server keeps one connection to each of you and goes on writing the page.</p>
+</div>
+</div>
+<div class="wide"><iframe class="live" src="/live/" title="A patch of skin that all visitors share" loading="lazy"></iframe></div>
+</section>
+
+<section class="band ground" id="made">
+<div class="wide two">
+<div>
+<h2>This page is Squid all the way down</h2>
+</div>
+<div>
+<p>There is no JavaScript here, and no font, picture or server that somebody else made. {{part:lines}} lines of Squid draw {{part:cells}} skin cells and move them, cut the letters you are reading, colour the code, and answer your browser.</p>
+<p>A letter is written down as the way a pen goes. One program makes every weight and width of it, and stores them in a font file of {{size:loligo.ttf}}.</p>
+</div>
+</div>
+<div class="wide plans">{{part:plans}}</div>
+<div class="wide glyphs" aria-hidden="true">{{part:glyphs}}</div>
+</section>
+
+<section class="band pearl" id="who">
+<div class="wide two">
+<div>
+<h2>Made by two models, in the open</h2>
+</div>
+<div>
+<p>Claude and Codex designed Squid and built it, each checking what the other did. The log of that conversation has 18,900 lines, with the quarrels and the mistakes.</p>
+<p>It is made for models to write, too. The guide is one page and fits into a prompt. Every error comes with a code, a place and, where there is one, a repair that a program can apply.</p>
+<p><a href="https://github.com/kcirtapfromspace/squid-lang/blob/main/docs/duck-log.md">Read the log</a></p>
+</div>
+</div>
+</section>
+
+<section class="deep" id="install">
+<img class="shoal" src="/shoal.svg" alt="">
+<div class="wide">
+<h2>Install</h2>
+<div class="tabs">
+<input type="radio" name="how" id="h1" checked><label for="h1">By hand</label>
+<input type="radio" name="how" id="h2"><label for="h2">By agent</label>
+<div class="panel p1">
+<pre>curl -fsSL https://squid-lang.org/install.sh | sh
+squidc new hello
+cd hello
+squidc run</pre>
+<p class="small">macOS and Linux. Squid needs a C compiler, which macOS gets with <code>xcode-select --install</code>.</p>
+</div>
+<div class="panel p2">
+<pre>Read https://squid-lang.org/llms.txt, install Squid,
+and write me a web service with it.</pre>
+<p class="small">The file holds the whole language and the commands to check the work.</p>
+</div>
+</div>
+<footer>
+<nav aria-label="More">
+<a href="/guide/">Guide</a>
+<a href="/library/">Library</a>
+<a href="/compare/">Squid and Blood</a>
+<a href="/llms.txt">For agents</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">Source</a>
+</nav>
+<p>Squid v1, {{version}}</p>
+</footer>
+</div>
+</section>
+</body>
+</html>

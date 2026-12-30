@@ -1,0 +1,107 @@
+//! The pieces of the front page that are computed: letters that swell, signatures with their skin, measured bars.
+import "std/fs"
+import "std/html"
+import "./highlight"
+import "./pictures"
+
+pub const EFFECTS: Vec(str) = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
+
+/// A heading in which every letter is a cell of its own. Screen readers get the whole.
+fn swelling(lines: Vec(str)) !alloc -> str {
+    let out = ""
+    let i = 0
+    for line in lines {
+        out += "<span class=\"line\">"
+        for word in line.split(" ") {
+            out += "<span class=\"word\">"
+            for c in word.chars() {
+                out += "<i style=\"--i:${i}\">${html.escape(c)}</i>"
+                i += 1
+            }
+            out += "</span> "
+        }
+        out += "</span>"
+    }
+    "<span class=\"sr\">${html.escape(lines.join(" "))}</span><span aria-hidden=\"true\">${out}</span>"
+}
+
+/// The effects between the parameters and the result.
+fn effects(signature: str) !alloc -> Vec(str) {
+    signature.split(" ").filter(|w| w.starts_with("!")).map(|w| w[1..])
+}
+
+fn signatures(code: str) !alloc -> str {
+    let out = ""
+    for line in code.lines() {
+        if !line.starts_with("fn ") || line.starts_with("fn main") { continue }
+        let signature = line.strip_suffix(" {") ?? line.split(" { ")[0]
+        let has = effects(signature)
+        let cells = EFFECTS[..8].map(|e| "<i class=\"cell e-${e}${if has.contains(e) { " on" } else { "" }}\"></i>").join("")
+        out += "<li class=\"${has.map(|e| "has-${e}").join(" ")}\"><code>${highlight.html(signature)}</code><span class=\"skin\" aria-hidden=\"true\">${cells}</span></li>\n"
+    }
+    out
+}
+
+const MEANING: Vec(str) = [
+    "memory for text, lists and maps", "the terminal", "files", "the network", "databases", "the clock", "chance", "other programs",
+    "threads and locks", "stops on purpose", "calls C",
+]
+
+fn legend() !alloc -> str {
+    let out = ""
+    for i, e in EFFECTS { out += "<li class=\"pick-${e}\"><i class=\"cell e-${e} on\"></i><b>!${e}</b><span>${MEANING[i]}</span></li>\n" }
+    out
+}
+
+struct Measured { what: str, squid: f64, blood: f64 }
+
+fn thousands(n: f64) !alloc -> str {
+    let s = n.to_fixed(0)
+    if s.len() > 3 { "${s[..s.len() - 3]},${s[s.len() - 3..]}" } else { s }
+}
+
+fn requests() !alloc -> str {
+    let out = ""
+    for m in [
+        Measured { what: "A health page", squid: 240000.0, blood: 209000.0 },
+        Measured { what: "A list page of 75 kB", squid: 117000.0, blood: 100000.0 },
+        Measured { what: "A page read from the database", squid: 53000.0, blood: 55000.0 },
+    ] {
+        out += "<h3>${m.what}</h3>${row("Squid", m.squid, 1000.0, 240000.0, thousands(m.squid), "squid")}${row("Blood", m.blood, 1000.0, 240000.0, thousands(m.blood), "blood")}"
+    }
+    out
+}
+
+fn row(name: str, value: f64, each: f64, most: f64, shown: str, class: str) !alloc -> str {
+    "<p class=\"row\"><b>${name}</b><span class=\"track\">${pictures.bar(value, each, most, class)}<em>${shown}</em></span></p>\n"
+}
+
+fn building() !alloc -> str {
+    "<h3>Building the whole service from nothing</h3>${row("Squid", 1.9, 0.05, 9.6, "1.9 s", "squid")}${row("Blood", 9.6, 0.05, 9.6, "9.6 s", "blood")}<h3>The program it makes</h3>${row("Squid", 0.4, 0.05, 9.6, "0.4 MB", "squid")}${row("Blood", 7.0, 0.05, 9.6, "7 MB", "blood")}"
+}
+
+fn glyphs() !alloc -> str {
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?&@#$%".chars().map(|c| "<i>${html.escape(c)}</i>").join("")
+}
+
+pub fn parts(root: str) !alloc !fs !panic -> Result(HashMap(str, str)) {
+    let out: HashMap(str, str) = HashMap.new()
+    out["headline"] = swelling(["A language", "that shows", "what it does"])
+    out["signatures"] = signatures(fs.read_text(root + "/code/effects.sq")?)
+    out["legend"] = legend()
+    out["requests"] = requests()
+    out["building"] = building()
+    out["plans"] = ["g", "a", "R"].map(pictures.plan).join("")
+    out["glyphs"] = glyphs()
+    out["cells"] = thousands((pictures.still().split("h0").len() - 1).to_f64())
+    let lines = 0
+    for name in fs.list(root + "/src")? {
+        if name.ends_with(".sq") && name != "try.sq" && name != "specimen.sq" { lines += fs.read_text(root + "/src/" + name)?.lines().len() }
+    }
+    out["lines"] = thousands(lines.to_f64())
+    .ok(out)
+}
+
+test "what a signature says" {
+    assert_eq(effects("fn load(path: str) !fs !alloc -> Result(str)"), ["fs", "alloc"])
+}

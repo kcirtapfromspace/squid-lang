@@ -1,0 +1,12 @@
+struct Cell { open: bool = false }
+
+fn colony(n: i64) !alloc -> Vec(Cell) { Vec.filled(n, Cell {}) }
+
+fn main() !alloc !panic {
+    // part: story
+    let a = colony(620)
+    let b = a // two names, one colony: nothing is copied
+    b[7].open = true // b divides off, and changes its own
+    assert(b[7].open && !a[7].open)
+    // end
+}

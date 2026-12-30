@@ -1,0 +1,271 @@
+//! All pictures of the site. Each is an SVG file or a piece of one, and none needs a script.
+import "std/math"
+import "./space"
+import "./squid"
+import "./picture"
+import "./pen"
+
+const HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\""
+const AWAY: f64 = 6.0
+
+// ---- the front page
+
+const WATER: squid.Water = squid.Water { home: space.V { x: 2.0, y: 0.72 }, angle: 2.4 }
+
+const SKIN: str = """
+    path{fill:none;stroke-linecap:round}
+    .s{fill:#f6f8f6;stroke:#9fb0b8;stroke-width:2.5}
+    .r{stroke:#c3174f}.y{stroke:#eaa31c}.p,.ink,.e0,.e3{stroke:#24123a}.e1{stroke:#f7f8f3}.e2{stroke:#1fa59a}
+    .e0{stroke-width:158}.e1{stroke-width:137}.e2{stroke-width:120}.e3{stroke-width:79}.e1.look{stroke-width:22}
+"""
+
+/// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks.
+pub fn hero() !alloc -> str {
+    let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 3.0, 3.4, 3.8, 4.2, 4.6, 5.0, 5.4, 5.7, AWAY]
+    let calm = squid.swim(WATER, 16)
+    let eye = picture.eye_at(calm[0])
+    let zones = ""
+    let rules = ""
+    // The pointer is over one of these fields; the eye turns that way and the body leans a little.
+    for j in 0..6 {
+        for i in 0..10 {
+            let x = i * 320
+            let y = j * 334
+            zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>"
+            let to = space.V { x: (x + 160).to_f64() - eye.x, y: (y + 167).to_f64() - eye.y }
+            let far = to.unit().times(22.0 * space.smooth(0.0, 500.0, to.length()))
+            let lean = space.clamp(to.y * -0.003, -2.6, 2.6)
+            rules += "#z${j}${i}:hover~.lean{transform:rotate(${lean.to_fixed(1)}deg)}#z${j}${i}:hover~.lean .look{transform:translate(${far.x.to_fixed(0)}px,${far.y.to_fixed(0)}px)}"
+        }
+    }
+    """
+    ${HEAD} viewBox="0 0 3200 2000" preserveAspectRatio="xMaxYMid slice"><title>A squid made of colour cells</title><style>${SKIN}
+    rect{fill:transparent}.lean,.ink{pointer-events:none}.lean{transform-origin:${eye.x.to_fixed(0)}px ${eye.y.to_fixed(0)}px}.lean,.look{transition:transform .7s cubic-bezier(.2,.8,.3,1)}
+    .r,.y,.p{animation:var(--w) 8s linear infinite}.body{animation:body 8s linear infinite}
+    .away .body{animation:gone ${AWAY}s linear}.away .r,.away .y,.away .p{animation:fright ${AWAY}s linear}
+    @keyframes fright{0%{stroke-width:20}3%,60%{stroke-width:4}to{stroke-width:12}}
+    ${rules}</style>
+    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}</g></svg>
+    """
+}
+
+/// For people who asked their system for less motion.
+pub fn still() !alloc -> str {
+    "${HEAD} viewBox=\"0 0 3200 2000\" preserveAspectRatio=\"xMaxYMid slice\"><style>${SKIN}</style>${picture.still(squid.swim(WATER, 16)[3])}</svg>"
+}
+
+/// The eye alone: the sign of the site.
+pub fn eye() !alloc -> str {
+    "${HEAD} viewBox=\"0 0 64 64\"><circle cx=\"32\" cy=\"32\" r=\"31\" fill=\"#24123a\"/><circle cx=\"32\" cy=\"32\" r=\"27\" fill=\"#f7f8f3\"/><circle cx=\"32\" cy=\"32\" r=\"24\" fill=\"#1fa59a\"/><circle cx=\"32\" cy=\"32\" r=\"15.5\" fill=\"#24123a\"/><circle cx=\"26\" cy=\"26\" r=\"4.6\" fill=\"#f7f8f3\"/></svg>"
+}
+
+// ---- from one ground to the next
+
+/// Dots that grow until they have become the next ground. The strip repeats to the side.
+pub fn border(colour: str) !alloc -> str {
+    let pitch = 16.0
+    let rows = 14
+    let dots = ""
+    for j in 0..rows {
+        let grown = ((j + 1).to_f64() / rows.to_f64()).pow(1.25)
+        let r = pitch * 0.79 * grown
+        let odd = if j % 2 == 0 { 0.0 } else { pitch * 0.5 }
+        let shape = ""
+        for i in 0..21 { shape += "M${(i.to_f64() * pitch + odd).to_fixed(0)} ${(j.to_f64() * pitch * 0.866 + 8.0).to_fixed(1)}h0" }
+        dots += "<path d=\"${shape}\" stroke-width=\"${(2.0 * r).to_fixed(1)}\"/>"
+    }
+    "${HEAD} width=\"320\" height=\"190\" fill=\"none\" stroke=\"${colour}\" stroke-linecap=\"round\">${dots}</svg>"
+}
+
+// ---- everything is a value
+
+/// Two names for one colony of cells. When one of them is written to, the colony divides.
+pub fn division() !alloc -> str {
+    let n = 620
+    let size = 176.0
+    let loop = 14.0
+    let times = [0.0, 0.37, 0.384, 0.398, 0.412, 0.426, 0.44, 0.454, 0.468, 0.482, 0.5, 0.52, 0.56, 0.86, 0.88, 0.9, 0.92, 0.94, 0.96, 0.98, 1.0]
+    let keys = times.map(|t| t.to_fixed(3)).join(";")
+    let paths = ""
+    for side in [-1.0, 1.0] {
+        for group in 0..12 {
+            let colour = group % 3
+            let shapes: Vec(str) = []
+            for t in times {
+                let shape = ""
+                for k in 0..n {
+                    let pick = space.scatter(k + 40)
+                    let own = if pick < 0.5 { 0 } else if pick < 0.76 { 1 } else { 2 }
+                    if own != colour || k / 3 % 4 != group / 3 { continue }
+                    let a = k.to_f64() * 2.399963229728653
+                    let far = size * ((k.to_f64() + 0.5) / n.to_f64()).sqrt()
+                    let x = far * a.cos()
+                    let y = far * a.sin()
+                    // The far end goes first, and the middle is drawn thin before it gives way.
+                    let late = 0.5 - 0.5 * x * side / size
+                    let gone = space.smooth(0.37 + 0.07 * late, 0.47 + 0.09 * late, t) * (1.0 - space.smooth(0.86, 0.98, t))
+                    let waist = (-((x - side * 18.0) / 74.0).pow(2.0)).exp() * space.smooth(0.37, 0.43, t) * (1.0 - space.smooth(0.46, 0.55, t))
+                    shape += "M${(500.0 + x + side * 214.0 * gone).to_fixed(1)} ${(210.0 + y * (1.0 - 0.72 * waist)).to_fixed(1)}h0"
+                }
+                shapes.push(shape)
+            }
+            let name = match colour { 0 => "r", 1 => "y", _ => "p" }
+            paths += "<path class=\"${name} ${if side > 0.0 { "b" } else { "a" }}\" style=\"--d:${(group / 3).to_f64() * -0.9}s\" d=\"${shapes[0]}\"><animate attributeName=\"d\" dur=\"${loop}s\" repeatCount=\"indefinite\" keyTimes=\"${keys}\" values=\"${shapes.join(";")}\"/></path>\n"
+        }
+    }
+    """
+    ${HEAD} viewBox="84 18 832 384" role="img"><title>One colony of cells under two names divides when one of them is written to</title><style>
+    path,circle{fill:none;stroke-linecap:round}.r{stroke:#c3174f}.y{stroke:#f6f8f6}.p{stroke:#24123a}
+    path{animation:breathe 3.5s var(--d) ease-in-out infinite alternate}@keyframes breathe{from{stroke-width:6}to{stroke-width:11.5}}
+    .b{animation:breathe 3.5s var(--d) ease-in-out infinite alternate,late ${loop}s infinite}
+    @keyframes late{0%,36%{visibility:hidden}36.5%,97%{visibility:visible}97.5%,to{visibility:hidden}}
+    .new{fill:#1fa59a;stroke:#24123a;stroke-width:5;animation:new ${loop}s infinite}@keyframes new{0%,37%{r:0;stroke-width:0;transform:translateX(0)}42%{r:24px;stroke-width:5;transform:translateX(0)}56%,84%{r:19px;stroke-width:5;transform:translateX(214px)}90%,to{r:0;stroke-width:0;transform:translateX(214px)}}
+    </style>${paths}<circle class="new" cx="560" cy="150" r="0"/></svg>
+    """
+}
+
+// ---- measurements
+
+/// A bar of cells: one for every `each` of `value`, three rows high. All bars that belong together shrink alike
+/// when there is no room for the longest, `most`. The last cell is as wide open as what is left over.
+pub fn bar(value: f64, each: f64, most: f64, class: str) !alloc -> str {
+    let count = value / each
+    let share = value / most
+    let whole = count.floor().to_i64()
+    let shapes = ["", "", "", ""]
+    for i in 0..whole {
+        let x = (i / 3).to_f64() * 12.0 + 7.0 + if i % 3 == 1 { 6.0 } else { 0.0 }
+        shapes[(space.scatter(i + 5) * 4.0).to_i64()] += "M${x.to_fixed(0)} ${7 + (i % 3) * 11}h0"
+    }
+    let rest = count - whole.to_f64()
+    let i = whole
+    let last = if rest < 0.05 { "" } else { "<path d=\"M${((i / 3).to_f64() * 12.0 + 7.0 + if i % 3 == 1 { 6.0 } else { 0.0 }).to_fixed(0)} ${7 + (i % 3) * 11}h0\" stroke-width=\"${(11.0 * rest).to_fixed(1)}\"/>" }
+    let long = (whole / 3 + 1) * 12 + 14
+    let body = ""
+    for k, s in shapes { if s != "" { body += "<path class=\"w${k}\" d=\"${s}\"/>" } }
+    "<svg class=\"bar ${class}\" style=\"--share:${share.to_fixed(3)}\" viewBox=\"0 0 ${long} 36\" width=\"${long}\" height=\"36\" aria-hidden=\"true\">${body}${last}</svg>"
+}
+
+// ---- the typeface
+
+/// A letter with the way of the pen in it.
+pub fn plan(letter: str) !alloc !panic -> str {
+    let cut = pen.Cut { weight: 150.0, contrast: 0.22, joint: 0.42, wide: 1.1, soft: 0.4 }
+    let g = pen.draw(cut).find(|g| g.letter == letter).expect("the letter")
+    let outline = g.outlines.map(|o| path(o, 0.0, 0.0)).join("")
+    let points = ""
+    for o in g.outlines { for p in o { if p.on { points += "M${p.x.to_fixed(0)} ${(-p.y).to_fixed(0)}h0" } } }
+    let ways = pen.ways(letter, cut).map(|w| "<path class=\"way\" pathLength=\"1\" d=\"${w}\"/>").join("")
+    let guides = [0.0, pen.X_HEIGHT, pen.ASCENDER, pen.DESCENDER].map(|y| "M-60 ${(-y).to_fixed(0)}H${(g.advance + 60.0).to_fixed(0)}").join("")
+    "<svg class=\"plan\" viewBox=\"-60 -800 ${(g.advance + 120.0).to_fixed(0)} 1050\" aria-hidden=\"true\"><path class=\"guide\" d=\"${guides}\"/><path class=\"body\" d=\"${outline}\"/>${ways}<path class=\"points\" d=\"${points}\"/></svg>"
+}
+
+/// The outline of a letter as SVG.
+fn path(o: Vec(pen.Point), x: f64, y: f64) !alloc -> str {
+    let show = |p: pen.Point| "${(p.x + x).to_fixed(1)} ${(y - p.y).to_fixed(1)}"
+    let out = "M${show(o[0])}"
+    let i = 1
+    while i <= o.len() {
+        let p = o[i % o.len()]
+        if p.on {
+            out += "L${show(p)}"
+            i += 1
+        } else {
+            out += "Q${show(p)} ${show(o[(i + 1) % o.len()])}"
+            i += 2
+        }
+    }
+    out + "z"
+}
+
+// ---- the deep
+
+struct Swimmer { at: space.V, speed: space.V, size: f64 }
+
+/// A shoal of firefly squid. Everyone keeps to the others, goes their way, and does not bump into them.
+pub fn shoal() !alloc -> str {
+    let count = 96
+    let ticks = 1200
+    let steps = 30
+    let all: Vec(Swimmer) = []
+    for i in 0..count {
+        let a = space.scatter(i) * math.TAU
+        all.push(Swimmer {
+            at: space.V { x: 800.0 + 420.0 * a.cos() * space.scatter(i + 99), y: 430.0 + 170.0 * a.sin() * space.scatter(i + 99) }
+            speed: space.V { x: -60.0, y: 20.0 * a.sin() }
+            size: 0.6 + 1.0 * space.scatter(i * 3 + 1).pow(2.0)
+        })
+    }
+    let trail: Vec(Vec(Swimmer)) = []
+    let warm = 900
+    for tick in 0..warm + ticks {
+        if tick >= warm && (tick - warm) % (ticks / steps) == 0 { trail.push(all) }
+        let t = tick.to_f64() / ticks.to_f64() * math.TAU
+        // Three groups go the same way at different times, so that the shoal parts and closes again.
+        let goals = [0.0, 0.9, 2.1].map(|late| space.V { x: 800.0 + 640.0 * (t - late).cos(), y: 430.0 + 260.0 * (2.0 * (t - late)).sin() })
+        let before = all
+        for i, s in before {
+            let middle = space.V { x: 0.0, y: 0.0 }
+            let way = space.V { x: 0.0, y: 0.0 }
+            let apart = space.V { x: 0.0, y: 0.0 }
+            let near = 0.0
+            for j, o in before {
+                if i == j { continue }
+                let d = s.at.minus(o.at)
+                let far = d.length()
+                if far < 95.0 {
+                    middle = middle.plus(o.at)
+                    way = way.plus(o.speed)
+                    near += 1.0
+                }
+                if far < 88.0 { apart = apart.plus(d.times((88.0 - far) / (far + 1.0))) }
+            }
+            let pull = goals[i % 3].minus(s.at).times(0.22)
+            if near > 0.0 { pull = pull.plus(middle.times(1.0 / near).minus(s.at).times(0.3)).plus(way.times(1.0 / near).minus(s.speed).times(0.7)) }
+            let v = s.speed.plus(pull.plus(apart.times(5.0)).times(0.02))
+            let fast = space.clamp(v.length(), 50.0, 190.0)
+            all[i].speed = v.unit().times(fast)
+            all[i].at = s.at.plus(all[i].speed.times(0.02))
+        }
+    }
+    // The last seconds lead back to where the first began.
+    for k in steps * 3 / 4..steps {
+        let back = space.smooth((steps * 3 / 4).to_f64(), steps.to_f64(), k.to_f64())
+        for i in 0..count { trail[k][i].at = trail[k][i].at.toward(trail[0][i].at.plus(trail[0][i].speed.times((k - steps).to_f64() * 0.8)), back) }
+    }
+    let rules = ""
+    let bodies = ""
+    let seconds = ticks.to_f64() * 0.02
+    for i in 0..count {
+        rules += "@keyframes s${i}{"
+        let turned = 0.0
+        for k in 0..steps + 1 {
+            let a = trail[k % steps][i].at
+            let b = trail[(k + 1) % steps][i].at
+            let angle = b.minus(a).y.atan2(b.minus(a).x)
+            turned = if k == 0 { angle } else { turned + space.wrap(angle - turned) }
+            rules += "${(100.0 * k.to_f64() / steps.to_f64()).to_fixed(1)}%{transform:translate(${a.x.to_fixed(0)}px,${a.y.to_fixed(0)}px)rotate(${(turned * 180.0 / math.PI).to_fixed(0)}deg)scale(${trail[0][i].size.to_fixed(2)})}"
+        }
+        rules += "}"
+        bodies += "<use href=\"#q\" style=\"animation-name:s${i};--l:-${(space.scatter(i + 7) * 5.0).to_fixed(1)}s\"/>"
+    }
+    """
+    ${HEAD} viewBox="0 0 1600 860" preserveAspectRatio="xMidYMid slice"><style>
+    use{animation:${seconds}s linear infinite}path{fill:none;stroke-linecap:round}.f{fill:#27307a}.g{stroke:#8ffcf2;stroke-width:3.4;animation:glow 2.6s var(--l) ease-in-out infinite alternate}.h{stroke:#74f0e6;stroke-opacity:.2;stroke-width:15}.k{stroke:#9fb0ff;stroke-width:2.6}
+    @keyframes glow{from{stroke-width:2}to{stroke-width:6}}${rules}</style>
+    <defs><g id="q">${firefly()}</g></defs>${bodies}</svg>
+    """
+}
+
+/// A small squid that swims to the right, tail first, with its lights on.
+fn firefly() !alloc -> str {
+    let body = "M34 0C26 -9 8 -11 -8 -8C-14 -9 -20 -6 -22 -5C-34 -7 -46 -3 -54 1C-46 0 -36 1 -30 1C-40 4 -46 8 -50 11C-40 9 -28 7 -22 5C-20 6 -14 9 -8 8C8 11 26 9 34 0Z"
+    let fins = "M33 0C27 -8 20 -17 12 -16C14 -10 13 -6 10 -4L10 4C13 6 14 10 12 16C20 17 27 8 33 0Z"
+    let lights = ""
+    for k in 0..26 {
+        let u = (k.to_f64() + 0.5) / 26.0
+        let y = ((k.to_f64() * 0.618).rem(1.0) - 0.5) * 14.0 * (math.PI * (0.15 + 0.8 * u)).sin()
+        lights += "M${(28.0 - 46.0 * u).to_fixed(1)} ${y.to_fixed(1)}h0"
+    }
+    "<path class=\"f\" d=\"${fins}\"/><path class=\"f\" d=\"${body}\"/><path class=\"k\" d=\"${lights}\"/><path class=\"h\" d=\"M-53 1h0M-49 11h0M-16 -6h0M-16 6h0\"/><path class=\"g\" d=\"M-53 1h0M-49 11h0M-16 -6h0M-16 6h0\"/>"
+}

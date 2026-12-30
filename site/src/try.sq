@@ -1,18 +1,45 @@
+//! Writes the front page to out/, to look at it while it is made.
 import "std/fs"
-import "std/time"
-import "./space"
-import "./squid"
-import "./picture"
-fn main() !fs !io !alloc !time -> Result(unit) {
-    let start = time.monotonic()
-    let water = squid.Water { home: space.V { x: 1.93, y: 0.68 }, angle: 2.62 }
-    let calm = squid.swim(water, 16)
-    let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 3.0, 3.4, 3.8, 4.2, 4.6, 5.0, 5.4, 5.7, 6.0]
-    let flight = squid.flee(water, times, 6.0)
-    let style = "<style>path{fill:none;stroke-linecap:round}.s{fill:#f4f6f5;stroke:#c3cdcf;stroke-width:2}.r{stroke:#c3174f}.y{stroke:#eaa31c}.p,.ink,.e0,.e3{stroke:#24123a}.e1{stroke:#f7f8f3}.e2{stroke:#1fa59a}.e0{stroke-width:158}.e1{stroke-width:137}.e2{stroke-width:120}.e3{stroke-width:79}.e1.look{stroke-width:22}.r,.y,.p{animation:var(--w) 8s linear infinite}@keyframes fright{0%{stroke-width:20}3%,60%{stroke-width:4}to{stroke-width:12}}.body{animation:body 8s linear infinite}.away .body{animation:gone 6s linear}.away .r,.away .y,.away .p{animation:fright 6s linear}</style>"
-    let head = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 3200 2000\">${style}<rect width=\"3200\" height=\"2000\" fill=\"#dfe6e7\"/>"
-    fs.write_text("out/still.svg", "${head}${picture.still(calm[0])}</svg>")?
-    fs.write_text("out/squid.svg", "${head}<g id=\"sea\"><rect width=\"3200\" height=\"2000\" fill=\"#dfe6e7\"/>${picture.moving(calm, flight, times, 6.0)}</g></svg>")?
-    print("${(time.monotonic() - start).to_fixed(2)} s")
+import "std/gzip"
+import "./front"
+import "./highlight"
+import "./pen"
+import "./pictures"
+import "./truetype"
+
+pub fn sans() !alloc !panic -> Vec(u8) {
+    let thin = pen.Cut { weight: 60.0, contrast: 0.1, joint: 0.6, wide: 0.8, air: 0.9 }
+    let fat = |wide: f64, air: f64| pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide, air, soft: 0.5 }
+    let long = thin
+    long.wide = 1.4
+    long.air = 1.0
+    truetype.variable(
+        truetype.Face { family: "Loligo", style: "Regular", weight: 300, cut: thin },
+        [truetype.Axis { tag: "wght", name: "Weight", from: 300, to: 900 }, truetype.Axis { tag: "wdth", name: "Width", from: 80, to: 140 }],
+        [truetype.Master { at: [1, 0], cut: fat(0.9, 0.8) }, truetype.Master { at: [0, 1], cut: long }, truetype.Master { at: [1, 1], cut: fat(1.4, 0.88) }]
+    )
+}
+
+fn main() !fs !alloc !panic -> Result(unit) {
+    fs.make_dir("out")?
+    for file in fs.list("static")? { fs.copy("static/" + file, "out/" + file)? }
+    fs.write("out/loligo.ttf", sans())?
+    fs.write("out/loligo-mono.ttf", truetype.font(truetype.Face { family: "Loligo Mono", style: "Regular", weight: 400, cut: pen.Cut { weight: 80.0, mono: true } }))?
+    fs.write_text("out/squid.svg", pictures.hero())?
+    fs.write_text("out/still.svg", pictures.still())?
+    fs.write_text("out/eye.svg", pictures.eye())?
+    fs.write_text("out/division.svg", pictures.division())?
+    fs.write_text("out/shoal.svg", pictures.shoal())?
+    for e in ["ink 24123a", "yellow eaa31c", "red c3174f", "deep 0c0a1f", "pearl f6f8f6", "ground dfe6e7"] {
+        let [name, colour] = e.words() else { continue }
+        fs.write_text("out/edge-${name}.svg", pictures.border("#" + colour))?
+    }
+    let page = fs.read_text("templates/home.html")?
+    for name, text in front.parts(".")? { page = page.replace("{{part:${name}}}", text) }
+    let story = fs.read_text("code/values.sq")?.split("// part: story\n")[1].split("    // end")[0].lines().map(|l| l.strip_prefix("    ") ?? l).join("\n")
+    page = page.replace("{{code:values#story}}", highlight.html(story).split("\n").map(|l| "<b>${l}</b>").join("\n"))
+    page = page.replace("{{code:service}}", highlight.html(fs.read_text("code/service.sq")?.trim_end()))
+    page = page.replace("{{size:loligo.ttf}}", "${(gzip.compress(sans()).len() + 500) / 1000} kB").replace("{{version}}", "1.0")
+    fs.write_text("out/index.html", page)?
     .ok
 }

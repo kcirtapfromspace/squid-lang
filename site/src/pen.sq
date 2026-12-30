@@ -326,6 +326,26 @@ pub fn draw(cut: Cut) !alloc -> Vec(Glyph) {
     out
 }
 
+/// The ways of the pen for a letter, as SVG.
+pub fn ways(letter: str, cut: Cut) !alloc -> Vec(str) {
+    let line = lines(letters.LETTERS).find(|x| x.text.starts_with("${letter} ")) ?? return []
+    let show = |v: space.V| "${v.x.to_fixed(1)} ${(-v.y).to_fixed(1)}"
+    let out: Vec(str) = []
+    for way in line.text.split(" | ") {
+        let at = way.find("M") ?? continue
+        let s = read(planned(line, cut).plan, way[at..])
+        let d = ""
+        for i, piece in s.pieces {
+            d += match piece {
+                .line(a, b) => (if i == 0 { "M${show(a)}" } else { "" }) + "L${show(b)}"
+                .curve(a, b, c, e) => (if i == 0 { "M${show(a)}" } else { "" }) + "C${show(b)} ${show(c)} ${show(e)}"
+            }
+        }
+        out.push(d)
+    }
+    out
+}
+
 struct Line { text: str, capital: bool }
 
 fn lines(text: str) !alloc -> Vec(Line) {
@@ -337,13 +357,13 @@ fn lines(text: str) !alloc -> Vec(Line) {
     out
 }
 
-fn glyph(line: Line, cut: Cut) !alloc -> Glyph {
-    let letter = line.text[0..line.text.find(" ") ?? 1]
-    let rest = line.text[letter.len() + 1..]
-    let sides = rest[0..2]
-    let after = rest[3..]
-    let space_at = after.find(" ") ?? after.len()
-    let units = number(after[0..space_at])
+struct Planned { letter: str, plan: Plan, advance: f64, ways: str }
+
+fn planned(line: Line, cut: Cut) !alloc -> Planned {
+    let words = line.text.words()
+    let [letter, sides, long, ..] = words else { return Planned { letter: "", plan: Plan { left: 0.0, wide: 0.0, hair: 0.0, capital: false }, advance: 0.0, ways: "" } }
+    let from = letter.len() + sides.len() + long.len() + 3
+    let units = number(long)
     let more = (cut.weight - 82.0) * 0.32 * min(1.0, units / 240.0)
     let left = air(sides.byte(0), cut)
     let right = air(sides.byte(1), cut)
@@ -352,18 +372,23 @@ fn glyph(line: Line, cut: Cut) !alloc -> Glyph {
     if cut.mono {
         wide = min(units * 0.98 + more, 600.0 - cut.weight - 84.0)
         advance = 600.0
-        left = (600.0 - wide - cut.weight) * 0.5 + if units > 200.0 { (air(sides.byte(0), cut) - air(sides.byte(1), cut)) * 0.35 } else { 0.0 }
+        left = (600.0 - wide - cut.weight) * 0.5 + if units > 200.0 { (left - right) * 0.35 } else { 0.0 }
     }
     let plan = Plan { left: left + cut.weight * 0.5, wide, hair: cut.weight * 0.5 * (1.0 - cut.contrast), capital: line.capital }
-    let g = Glyph { letter, advance }
-    for way in after[space_at + 1..].split(" | ") {
+    Planned { letter, plan, advance, ways: line.text[from..] }
+}
+
+fn glyph(line: Line, cut: Cut) !alloc -> Glyph {
+    let p = planned(line, cut)
+    let g = Glyph { letter: p.letter, advance: p.advance }
+    for way in p.ways.split(" | ") {
         if let .some(place) = way.strip_prefix(".") {
             let words = place.words()
-            let k = knot(plan, words[0], words[1])
+            let k = knot(p.plan, words[0], words[1])
             let r = cut.weight * 0.6
             if k.cut.is_some() { k.at.y = r - 4.0 } else if words[1] == "a86" { k.at.y = X_HEIGHT + 46.0 + r }
             g.outlines.push(dot(k.at, r))
-        } else { g.outlines.extend(ink(read(plan, way), cut)) }
+        } else { g.outlines.extend(ink(read(p.plan, way), cut)) }
     }
     g
 }

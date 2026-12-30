@@ -1,0 +1,46 @@
+import "std/fs"
+import "std/http"
+import "std/sqlite"
+import "std/time"
+
+struct Flight { callsign: str, altitude: i64 }
+
+fn parse(line: str) !alloc -> Result(Flight) {
+    let [callsign, altitude] = line.split(",") else { return .err(error("expected two columns: ${line}")) }
+    .ok(Flight { callsign, altitude: altitude.to_i64() ?? 0 })
+}
+
+fn load(path: str) !fs !alloc -> Result(Vec(Flight)) {
+    let flights: Vec(Flight) = []
+    for line in fs.read_text(path)?.lines() { flights.push(parse(line)?) }
+    .ok(flights)
+}
+
+fn keep(db: sqlite.Db, flight: Flight) !db !alloc -> Result(unit) {
+    let _ = db.exec("insert into flights values (?, ?)", [.text(flight.callsign), .int(flight.altitude)])?
+    .ok
+}
+
+fn tell(flight: Flight) !net !alloc -> Result(unit) {
+    let _ = http.get("https://example.com/seen/${flight.callsign}")?.ok_status()?
+    .ok
+}
+
+fn watch(db: sqlite.Db, path: str) !fs !net !db !time !alloc -> Result(unit) {
+    while fs.exists(path) {
+        for flight in load(path)? {
+            keep(db, flight)?
+            tell(flight)?
+        }
+        time.sleep(60.0)
+    }
+    .ok
+}
+fn higher(a: Flight, b: Flight) -> bool { a.altitude > b.altitude }
+
+fn main() !fs !net !db !time !io !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("create table flights(callsign text, altitude integer)")?
+    print("${higher(Flight { callsign: "a", altitude: 1 }, Flight { callsign: "b", altitude: 2 })}")
+    watch(db, "flights.csv")
+}

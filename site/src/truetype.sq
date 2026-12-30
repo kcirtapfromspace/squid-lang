@@ -217,10 +217,13 @@ pub fn variable(face: Face, axes: Vec(Axis), masters: Vec(Master)) !alloc !panic
 
     let head: Vec(u8) = []
     for x in [0x10000, 0x10000, 0, 0x5F0F3CF5] { four(mut head, x) }
-    head.extend(all16([3, 1000, 0, 0, 0, 0, 0, 0, 0, 0, box.x0, box.y0, box.x1, box.y1, if face.weight >= 600 { 1 } else { 0 }, 8, 2, 1, 0]))
+    // Made and changed on 29 December 2026, in seconds since 1904.
+    head.extend(all16([3, 1000, 0, 0, 59224, 43136, 0, 0, 59224, 43136, box.x0, box.y0, box.x1, box.y1, if face.weight >= 600 { 1 } else { 0 }, 8, 2, 1, 0]))
     let hhea = all16([1, 0, top, foot, 0, widest, 0, 0, box.x1, 1, 0, 0, 0, 0, 0, 0, 0, n])
     let maxp = all16([1, 0, n, points, outlines, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
-    let os2 = all16([4, 520, face.weight, face.width, 0, 650, 600, 0, 75, 650, 600, 0, 350, 50, 265, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0])
+    let os2 = all16([4, 520, face.weight, face.width, 0, 650, 600, 0, 75, 650, 600, 0, 350, 50, 265, 0])
+    // Ten bytes that describe the looks, then the ranges of Unicode: Latin.
+    os2.extend(all16([0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]))
     os2.extend("SQID".bytes())
     os2.extend(all16([if face.weight >= 600 { 32 } else { 64 }, codes[0], codes[codes.len() - 1], top, foot, 0, top, -foot, 0, 1, 0, 0, pen.X_HEIGHT.to_i64(), pen.CAPITAL.to_i64(), 0, 32, 2]))
     let post = all16([3, 0, 0, 0, -100, 60, 0, if face.cut.mono { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -237,11 +240,13 @@ pub fn variable(face: Face, axes: Vec(Axis), masters: Vec(Master)) !alloc !panic
         Table { name: "name", data: names(face.family, face.style, axes) },
         Table { name: "post", data: post }
     ]
-    if !face.cut.mono { tables.insert(6, Table { name: "kern", data: kerning(codes, face.cut.wide) }) }
+    if !face.cut.mono { tables.push(Table { name: "kern", data: kerning(codes, face.cut.wide) }) }
     if !axes.is_empty() {
-        tables.insert(3, Table { name: "gvar", data: changes(glyphs, masters) })
-        tables.insert(3, Table { name: "fvar", data: directions(axes) })
+        tables.push(Table { name: "gvar", data: changes(glyphs, masters) })
+        tables.push(Table { name: "fvar", data: directions(axes) })
+        tables.push(Table { name: "STAT", data: styles(axes) })
     }
+    tables.sort_by_key(|t| t.name)
     file(tables)
 }
 
@@ -253,6 +258,16 @@ fn directions(axes: Vec(Axis)) !alloc -> Vec(u8) {
         out.extend(a.tag.bytes())
         for x in [a.from, a.from, a.to] { four(mut out, x * 65536) }
         out.extend(all16([0, 256 + i]))
+    }
+    out
+}
+
+/// Without this table, Safari takes the font for one of Apple's older kind, whose weights go from 0 to 3.
+fn styles(axes: Vec(Axis)) !alloc -> Vec(u8) {
+    let out = all16([1, 1, 8, axes.len(), 0, 20, 0, 0, 0, 2])
+    for i, a in axes {
+        out.extend(a.tag.bytes())
+        out.extend(all16([256 + i, i]))
     }
     out
 }

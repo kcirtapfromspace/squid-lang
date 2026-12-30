@@ -241,11 +241,18 @@ pub fn parts(moments: Vec(squid.Squid)) !alloc -> Vec(Track) {
     out
 }
 
-/// The eye is five dots.
-fn eye(s: squid.Squid) !alloc -> Vec(Track) {
+fn eye_place(s: squid.Squid) -> space.V {
     let b = s.frame()
     let side = if b.side.z > 0.0 { 1.0 } else { -1.0 }
-    let at = s.at.plus(b.along.times(0.575)).plus(b.side.times(side * 0.93).plus(b.up.times(0.36)).unit().times(0.1))
+    s.at.plus(b.along.times(0.575)).plus(b.side.times(side * 0.93).plus(b.up.times(0.36)).unit().times(0.1))
+}
+
+/// Where the eye is in the picture.
+pub fn eye_at(s: squid.Squid) -> space.V { eye_place(s).times(SCALE * 2.0) }
+
+/// The eye is five dots.
+fn eye(s: squid.Squid) !alloc -> Vec(Track) {
+    let at = eye_place(s)
     let glint = at.plus(space.V { x: -0.012, y: -0.014 })
     let dot = |class: str, p: space.V| Track { class, shapes: [dots([Spot { x: units(p.x), y: units(p.y), r: 0.0 }])], stiff: true }
     [dot("e0", at), dot("e1", at), dot("e2", at), dot("e3 look", at), dot("e1 look", glint)]
@@ -291,11 +298,9 @@ fn ink(from: squid.Squid, times: Vec(f64), away: f64) !alloc -> str {
                 next += 1
             }
             if t > born {
-                for i, p in places {
-                    let v = speeds[i].times((-1.9 * 0.02).exp())
-                    speeds[i] = v.plus(current(p, t).times(0.5 * 0.02))
-                    places[i] = p.plus(speeds[i].times(0.02))
-                }
+                // The push of the squid wears off, and the water carries the drops along.
+                let push = (-2.4 * (t - born)).exp()
+                for i, p in places { places[i] = p.plus(speeds[i].times(push).plus(current(p, t).times(0.16)).times(0.02)) }
             }
             t += 0.02
         }
@@ -322,7 +327,7 @@ pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64),
     rules += "}"
     let inside = false
     for i, t in parts(calm) {
-        if t.stiff != inside { paths += if inside { "</g></g>\n" } else { "<g class=\"lean\"><g class=\"body\">\n" } }
+        if t.stiff != inside { paths += if inside { "</g>\n" } else { "<g class=\"body\">\n" } }
         inside = t.stiff
         paths += "<path class=\"${t.class}\" d=\"${t.shapes[0]}\""
         if !t.widths.is_empty() {
@@ -331,7 +336,7 @@ pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64),
         }
         paths += if t.stiff { "/>\n" } else { ">${always("d", away, t.shapes)}${once("d", away, keys, flights[i].shapes)}</path>\n" }
     }
-    "<style>${rules}</style><g><set attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\"/>\n${paths}</g>${ink(calm[0], times, away)}"
+    "<style>${rules}</style><g class=\"lean\"><g><set attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\"/>\n${paths}</g></g>${ink(calm[0], times, away)}"
 }
 
 /// The steps of a loop in CSS.
