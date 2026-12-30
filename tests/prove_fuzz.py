@@ -11,12 +11,18 @@ import collections, concurrent.futures as cf, json, os, pathlib, random, re, sub
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
-I, U, B, S, V, O, P, W = "i64", "u8", "bool", "str", "Vec(i64)", "Option(i64)", "Pair", "Vec(Vec(i64))"
+I, U, B, S, V, O, P, W, M, E = "i64", "u8", "bool", "str", "Vec(i64)", "Option(i64)", "Pair", "Vec(Vec(i64))", "HashMap(i64, i64)", "Shape"
 FUNCTIONS, INPUTS = 12, 60
 
 PRELUDE = """extern fn fork() !ffi -> i32 from "c"
 extern fn waitpid(pid: i32, status: i64, options: i32) !ffi -> i32 from "c"
 extern fn ualarm(micros: u32, again: u32) !ffi -> u32 from "c"
+
+enum Shape {
+    dot
+    line(i64)
+    box(i64, Vec(i64))
+}
 
 struct Pair { a: i64, b: i64, xs: Vec(i64), s: str }
 
@@ -49,6 +55,12 @@ fn a_grid(k: i64) !alloc -> Vec(Vec(i64)) {
     for i in 0..(k / 5) % 4 { out.push(a_vec(dice(k, i + 9))) }
     out
 }
+fn a_map(k: i64) !alloc -> HashMap(i64, i64) {
+    let out: HashMap(i64, i64) = HashMap.new()
+    for i in 0..(k / 3) % 4 { out[an_i64(dice(k, i))] = an_i64(dice(k, i + 7)) }
+    out
+}
+fn a_shape(k: i64) !alloc -> Shape { if k % 3 == 0 { .dot } else if k % 3 == 1 { .line(an_i64(k / 3)) } else { .box(an_i64(k / 3), a_vec(dice(k, 2))) } }
 
 fn half(n: i64) -> i64 { n / 2 }
 fn last(xs: Vec(i64)) -> i64 { xs.len() - 1 }
@@ -61,7 +73,7 @@ fn either(c: bool, x: i64, y: i64) -> i64 {
     y
 }
 """
-MAKE = {I: "an_i64", U: "a_u8", B: "a_bool", S: "a_str", V: "a_vec", O: "a_option", P: "a_pair", W: "a_grid"}
+MAKE = {I: "an_i64", U: "a_u8", B: "a_bool", S: "a_str", V: "a_vec", O: "a_option", P: "a_pair", W: "a_grid", M: "a_map", E: "a_shape"}
 
 
 class Gen:
@@ -119,6 +131,8 @@ class Gen:
             if have: some += [f"{have} {self.one('+', '-', '/', '%', '&', '|', '^')} {self.one('1', '2', have, '100')}"]
             return self.one(*some)
         if ty == P: return f"Pair {{ a: {self.int(scope, d - 1)}, b: {self.int(scope, 0)}, xs: {self.expr(V, scope, d - 1)}, s: {self.expr(S, scope, d - 1)} }}"
+        if ty == M: return "HashMap.new()"
+        if ty == E: return self.one(".dot", f".line({self.int(scope, d - 1)})", f".box({self.int(scope, 0)}, {self.expr(V, scope, d - 1)})").replace(".", "Shape.", 1)
         if ty == W: return f"[{self.expr(V, scope, d - 1)}, {self.expr(V, scope, 0)}]"
 
     def lit(self): return self.one("0", "0", "1", "1", "2", "3", "-1", "7", "TEN", "TABLE.len()", "100", "4611686018427387904", "9223372036854775807")
@@ -139,6 +153,9 @@ class Gen:
             if xs: some += [f"{xs}[{a}]"] * 3 + [f"({xs}.get({a}) ?? {b})", f"{xs}.count(|x| x > 0)"]
             if g: some += [f"{g}[{a}].len()", f"{g}[{a}][{b}]"]
             if s: some += [f"{s}.byte({a}).to_i64()"]
+            m, e = self.of(scope, M), self.of(scope, E)
+            if m: some += [f"{m}[{a}]"] * 3 + [f"{m}.len()", f"({m}.get({a}) ?? {b})"]
+            if e: some += [f"(match {e} {{ .dot => {a}, .line(q) => {self.one('q', 'q + 1', b)}, .box(q, qs) => {self.one('q', 'qs.len() - 1', 'qs[q]', 'qs[0]')} }})"] * 2
             some += [f"TABLE[{a}]", f"({self.expr(O, scope, d - 1)} ?? {b})", f"(if {self.cond(scope, d - 1)} {{ {a} }} else {{ {b} }})",
                      f"(match {a} {{ 0 => {b}, 1 | 2 => {self.int(scope, 0)}, _ => {a} }})"]
         return r.choice(some)
@@ -159,6 +176,8 @@ class Gen:
         if xs: some += [f"!{xs}.is_empty()", f"{xs}.len() {near()} {self.one('0', '1', '2')}"]
         if s: some += [s + self.one('.starts_with("a")', '.starts_with("é")', '.starts_with("")', '.ends_with("a")', '.ends_with("é")', ' == "a"', ' != ""')] * 2
         if o: some += [f"{o}.is_some()", f"{o} == .none"]
+        m = self.of(scope, M)
+        if m and i: some += [f"{m}.contains({i})"] * 3
         if u: some += [f"{u} {near()} {self.one('0', '97', '200')}"]
         if d > 0:
             some += [f"({self.cond(scope, d - 1, total)}) {self.one('&&', '||')} ({self.cond(scope, d - 1, total)})", f"!({self.cond(scope, d - 1, total)})"]
@@ -177,13 +196,13 @@ class Gen:
     def statement(self, d, scope, loop, ret):
         r = self.r
         deep = d < 4
-        kinds = ["let"] * 4 + ["set"] * 4 + ["list"] * 4 + ["assert"] * 3 + ["use"] * 3
-        if deep: kinds += ["if"] * 5 + ["while"] * 3 + ["for"] * 3 + ["each"] * 2 + ["iflet"] * 3 + ["match"] * 2 + ["defer", "closure"]
+        kinds = ["let"] * 4 + ["set"] * 4 + ["list"] * 4 + ["map"] * 2 + ["assert"] * 3 + ["use"] * 3
+        if deep: kinds += ["if"] * 5 + ["while"] * 3 + ["for"] * 3 + ["each"] * 2 + ["iflet"] * 3 + ["found"] * 3 + ["shape"] * 2 + ["match"] * 2 + ["defer", "closure"]
         if loop: kinds += ["leave"]
         if d > 1: kinds += ["return"]
         k = r.choice(kinds)
         if k == "let":
-            ty = self.one(I, I, I, V, S, O, B, U, P, W)
+            ty = self.one(I, I, I, V, S, O, B, U, P, W, M, E)
             v = self.name()
             self.put(d, f"let {v}: {ty} = {self.expr(ty, scope)}")
             scope.append((v, ty, True))
@@ -201,6 +220,14 @@ class Gen:
             a, b = self.int(scope, 1), self.int(scope, 1)
             self.put(d, self.one(f"{xs}.push({a})", f"{xs}.push({a})", f"{xs}[{a}] = {b}", f"{xs}[{a}] = {b}", f"{xs}[{a}] += 1", f"let _ = {xs}.pop()", f"let _ = {xs}.remove({a})", f"{xs}.insert({a}, {b})",
                                  f"{xs}.truncate({a})", f"{xs}.clear()", f"{xs}.reverse()", f"{xs}.sort()", f"{xs}.swap({a}, {b})", f"{xs}.extend({self.expr(V, scope, 1)})", f"grow(mut {xs}, {a})", f"let _ = shrink(mut {xs})"))
+        elif k == "map":
+            m, g, p = self.of(scope, M, True), self.of(scope, W, True), self.of(scope, P, True)
+            a, b = self.int(scope, 1), self.int(scope, 0)
+            some = []
+            if m: some += [f"{m}[{a}] = {b}", f"{m}[{a}] = {b}", f"{m}[{a}] += 1", f"let _ = {m}.remove({a})", f"{m} = HashMap.new()"]
+            if g: some += [f"grow(mut {g}[{a}], {b})", f"let _ = shrink(mut {g}[{a}])", f"{g}[{a}].insert({b}, 1)"]
+            if p: some += [f"bump(mut {p})", f"grow(mut {p}.xs, {b})", f"{p}.xs[{a}] = {b}", f"{p} = Pair {{ a: {b}, b: {p}.a, xs: {p}.xs, s: {p}.s }}"]
+            if some: self.put(d, self.one(*some))
         elif k == "assert": self.put(d, f"assert({self.cond(scope)})")
         elif k == "use":
             v = self.name()
@@ -248,6 +275,33 @@ class Gen:
             self.put(d, f"for {i + ', ' if two else ''}{x} in {xs} {{")
             self.body(d + 1, scope + [(x, I, False)] + ([(i, I, False)] if two else []), r.randint(1, 3), True, ret)
             self.put(d, "}")
+        elif k == "found":
+            s = self.of(scope, S)
+            if not s: return
+            x, v = self.name("x"), self.name()
+            part = self.one('"a"', '"a"', '"b"', '"é"', '"ab"', '""', "TEXT")
+            if part == "TEXT": part = self.of(scope, S)
+            self.put(d, f"if let .some({x}) = {s}.{self.one('find', 'find', 'find_last')}({part}) {{")
+            inner = scope + [(x, I, False)]
+            self.put(d + 1, f"let {v} = {self.one(f'{s}[{x}..]', f'{s}[..{x}]', f'{s}[{x} + 1..]', f'{s}[{x} + {part}.len()..]', f'{s}[..{x} + 1]', f'{s}.byte({x})', f'{s}.byte({x} + 1)', f'{s}.byte({x} + {part}.len())', f'{s}[{x}..{x} + 1]')}")
+            self.body(d + 1, inner, r.randint(0, 2), loop, ret)
+            self.put(d, "}")
+        elif k == "shape":
+            e = self.of(scope, E)
+            if not e: return
+            x, y = self.name("x"), self.name("y")
+            self.put(d, f"match {e} {{")
+            self.put(d + 1, f".line({self.one(x, '0', '1 | 2')}) => {{")
+            line = self.lines[-1]
+            self.body(d + 2, scope + ([(x, I, False)] if x in line else []), r.randint(1, 2), loop, ret)
+            self.put(d + 1, "}")
+            self.put(d + 1, f".box({x}, {y}){self.one('', '', f' if {x} < {y}.len()', f' if {x} >= 0')} => {{")
+            self.body(d + 2, scope + [(x, I, False), (y, V, False)] * 2, r.randint(1, 3), loop, ret)
+            self.put(d + 1, "}")
+            self.put(d + 1, "_ => {")
+            self.body(d + 2, scope, 1, loop, ret)
+            self.put(d + 1, "}")
+            self.put(d, "}")
         elif k == "iflet":
             x = self.name("x")
             self.put(d, f"if let .some({x}) = {self.expr(O, scope)}{self.one('', '', f' && {x} >= 0')} {{")
@@ -279,7 +333,7 @@ class Gen:
     def function(self, k, helpers):
         r = self.r
         name = f"work{k}"
-        params = [(self.name("p"), self.one(I, I, V, V, S, B, U, O, P, W)) for _ in range(r.randint(2, 4))]
+        params = [(self.name("p"), self.one(I, I, V, V, S, S, B, U, O, P, W, M, E)) for _ in range(r.randint(2, 4))]
         ret = self.one(I, I, V, S, O)
         scope = [(n, t, False) for n, t in params]
         pre = [self.cond(scope, 1, True) for _ in range(self.one(0, 0, 1, 1, 2))]
