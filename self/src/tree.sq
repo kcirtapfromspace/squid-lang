@@ -1,0 +1,162 @@
+//! The syntax tree. It never changes after parsing.
+
+/// Bytes `start` up to `end` of file number `file`.
+pub struct Span { file: i64 = 0, start: i64 = 0, end: i64 = 0 }
+
+pub fn Span.to(self, b: Span) -> Span { Span { file: self.file, start: self.start, end: b.end } }
+
+pub struct Name { text: str, span: Span }
+
+pub struct Module { imports: Vec(Import) = [], decls: Vec(Decl) = [] }
+
+pub struct Import { path: str, path_span: Span, name: Name, span: Span }
+
+pub struct Decl { span: Span, name: Name, is_pub: bool, doc: str, kind: DeclKind }
+
+pub enum DeclKind {
+    func(Fn)
+    record(Struct)
+    choice(Enum)
+    constant(Const)
+    traits(Trait)
+    implement(Impl)
+    testing(Test)
+}
+
+pub struct TypeParam { name: Name, bounds: Vec(Bound) = [] }
+pub struct Bound { module: Option(Name), name: Name }
+
+/// `ty` is missing only in lambdas and for `self`.
+pub struct Param { name: Name, is_mut: bool, ty: Option(TypeExpr) }
+
+pub struct Contract { ensures_: bool, expr: Expr, span: Span }
+
+pub struct Fn {
+    /// `fn Flight.label(...)`: the type it belongs to.
+    owner: Option(Name) = .none
+    type_params: Vec(TypeParam) = []
+    params: Vec(Param) = []
+    effects: Vec(Name) = []
+    ret: Option(TypeExpr) = .none
+    contracts: Vec(Contract) = []
+    /// Missing in trait declarations and `extern fn`.
+    body: Option(Block) = .none
+    is_trusted: bool = false
+    extern_lib: Option(Name) = .none
+    sig_span: Span
+    /// Where another effect would be written.
+    effects_end: i64
+}
+
+pub struct Field { name: Name, ty: TypeExpr, default: Option(Expr), doc: str }
+pub struct Struct { type_params: Vec(TypeParam), fields: Vec(Field) }
+pub struct Variant { name: Name, payload: Vec(TypeExpr), doc: str }
+pub struct Enum { type_params: Vec(TypeParam), variants: Vec(Variant) }
+pub struct Const { ty: Option(TypeExpr), value: Expr }
+pub struct Trait { methods: Vec(Decl) }
+pub struct Impl { of: Name, of_module: Option(Name), target: TypeExpr, methods: Vec(Decl) }
+pub struct Test { title: str, body: Block }
+
+pub struct TypeExpr { span: Span, kind: TypeKind }
+
+pub enum TypeKind {
+    named(NamedType)
+    func(FnType)
+}
+pub struct NamedType { module: Option(Name), name: Name, args: Vec(TypeExpr) = [] }
+pub struct FnType { params: Vec(FnTypeParam), effects: Vec(Name), ret: Option(TypeExpr) }
+pub struct FnTypeParam { is_mut: bool, ty: TypeExpr }
+
+/// `value` is the last expression, when it is the block's value.
+pub struct Block { stmts: Vec(Stmt), value: Option(Expr), span: Span }
+
+pub struct Stmt { span: Span, kind: StmtKind }
+
+pub enum StmtKind {
+    /// pattern, type, value, else
+    bind(Pattern, Option(TypeExpr), Expr, Option(Block))
+    /// target, operator of `+=`, value
+    assign(Expr, Option(BinOp), Expr)
+    expr(Expr)
+    loop(Vec(Cond), Block)
+    /// first name, second name, what to go through, body
+    each(Name, Option(Name), Expr, Block)
+    later(Expr)
+}
+
+/// `if`, `while`: conditions joined by `&&`, each a test or a `let` pattern.
+pub struct Cond { pattern: Option(Pattern), expr: Expr }
+pub struct Arg { is_mut: bool, expr: Expr }
+pub struct FieldInit { name: Name, value: Expr }
+
+pub enum Part { text(str), expr(Expr) }
+
+pub struct Arm { pattern: Pattern, guard: Option(Expr), body: Expr, span: Span }
+pub struct Lambda { params: Vec(Param), ret: Option(TypeExpr), body: Expr }
+
+pub enum BinOp { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, both, either, coalesce }
+
+pub fn BinOp.text(self) -> str {
+    match self {
+        .add => "+", .sub => "-", .mul => "*", .div => "/", .rem => "%", .bit_and => "&", .bit_or => "|"
+        .bit_xor => "^", .shl => "<<", .shr => ">>", .eq => "==", .ne => "!=", .lt => "<", .le => "<="
+        .gt => ">", .ge => ">=", .both => "&&", .either => "||", .coalesce => "??"
+    }
+}
+
+pub struct Expr { span: Span, kind: ExprKind }
+
+pub enum ExprKind {
+    int(u64)
+    /// `'a'`: a number like any other, but a `u8` when nothing asks for another type.
+    byte(u8)
+    float(f64)
+    boolean(bool)
+    text(str)
+    interp(Vec(Part))
+    ident(str)
+    field(Expr, Name)
+    index(Expr, Expr)
+    /// Only in `for` headers and inside an index.
+    range(Expr, Expr)
+    /// callee, arguments, types written at the call
+    call(Expr, Vec(Arg), Vec(TypeExpr))
+    /// `.some(x)`: the enum comes from the context.
+    dot(Name, Option(Vec(Arg)))
+    record(Expr, Vec(FieldInit))
+    list(Vec(Expr))
+    lambda(Lambda)
+    neg(Expr)
+    not(Expr)
+    bit_not(Expr)
+    /// operator, where it stands, left, right
+    binary(BinOp, Span, Expr, Expr)
+    attempt(Expr)
+    block(Block)
+    /// conditions, then, else
+    choose(Vec(Cond), Block, Option(Expr))
+    matches(Expr, Vec(Arm))
+    give(Option(Expr))
+    stop
+    next
+}
+
+pub struct Pattern { span: Span, kind: PatternKind }
+
+pub enum PatternKind {
+    wildcard
+    bind(str)
+    /// value, whether a `-` stands before it
+    int(u64, bool)
+    boolean(bool)
+    text(str)
+    /// `.some(p)`, or `Option.some(p)` with the enum's name kept for checking.
+    variant(Option(Name), Name, Vec(Pattern))
+    /// name, fields, whether `..` stands at the end
+    record(Name, Vec(FieldPattern), bool)
+    any_of(Vec(Pattern))
+    /// `[a, b]`, or with `..` for any number between front and back.
+    list(Vec(Pattern), Vec(Pattern), bool)
+}
+
+pub struct FieldPattern { name: Name, pattern: Pattern }

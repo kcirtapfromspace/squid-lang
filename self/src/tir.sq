@@ -1,0 +1,191 @@
+//! The checked program: every name resolved, every type known, all sugar gone except what the
+//! C backend can do better by knowing about it. Types are numbers from types.sq.
+import "./tree"
+
+pub enum LocalKind { bound_let, param, param_mut, bind, captured, result }
+
+pub struct Local { name: str, ty: i64, kind: LocalKind, span: tree.Span, used: bool = false, written: bool = false }
+
+pub struct Arg { node: Node, is_mut: bool }
+pub struct Capture { outer: i64, inner: i64 }
+
+pub struct Body {
+    /// For names in the C file and in trap messages.
+    name: str
+    locals: Vec(Local)
+    params: Vec(i64)
+    captures: Vec(Capture) = []
+    ret: i64
+    pre: Vec(Node) = []
+    post: Vec(Node) = []
+    result_local: Option(i64) = .none
+    body: Node
+}
+
+pub enum BinOp { add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge }
+
+pub enum Convert {
+    /// The error goes out as it is.
+    same
+    /// In this variant of the function's error enum.
+    wrap(i64)
+    /// Shown, as `Error`.
+    show
+    /// `.none` goes out as `.none`.
+    option
+}
+
+pub enum Part { text(str), node(Node) }
+pub struct Cond { pattern: Option(Pattern), node: Node }
+pub struct Arm { pattern: Pattern, guard: Option(Node), body: Node }
+pub struct FieldInit { index: i64, node: Node }
+
+pub struct Node { ty: i64, span: tree.Span, kind: Kind }
+
+pub enum Kind {
+    bad
+    nothing
+    /// Two's complement, in the type's width.
+    int(u64)
+    float(f64)
+    boolean(bool)
+    text(str)
+    local(i64)
+    constant(i64)
+    field(Node, i64)
+    /// An element of a `Vec`, or the value of a key that must be in a `HashMap`.
+    index(Node, Node)
+    /// What a `Mutex` guards. Only `std/task` can write this.
+    cell(Node)
+    /// instance, arguments
+    call(i64, Vec(Arg))
+    call_value(Node, Vec(Arg))
+    fn_ref(i64)
+    lambda(Body)
+    struct_new(Vec(FieldInit))
+    /// variant, payload
+    enum_new(i64, Vec(Node))
+    vec_new(Vec(Node))
+    neg(Node)
+    not(Node)
+    bit_not(Node)
+    binary(BinOp, Node, Node)
+    both(Node, Node)
+    either(Node, Node)
+    coalesce(Node, Node)
+    /// Between number types. Checked, unless it wraps.
+    convert(Node, bool)
+    interp(Vec(Part))
+    attempt(Node, Convert)
+    block(Vec(Stmt), Option(Node))
+    choose(Vec(Cond), Node, Option(Node))
+    matches(Node, Vec(Arm))
+    give(Option(Node))
+    stop
+    next
+}
+
+pub enum Stmt {
+    /// local, value
+    bind(i64, Node)
+    /// `let` with a pattern. What does not match goes to the last part, which never comes back.
+    bind_pattern(Pattern, Node, Option(Node))
+    /// target, operator of `+=`, value, span
+    assign(Node, Option(BinOp), Node, tree.Span)
+    expr(Node)
+    loop(Vec(Cond), Node)
+    /// local, from, to, body
+    each_number(i64, Node, Node, Node)
+    /// first, second, what to go through, body. `first` is the index or key when there are two names.
+    each(Option(i64), Option(i64), Node, Node)
+    later(Node)
+}
+
+pub struct Pattern { ty: i64, kind: PatternKind }
+
+pub enum PatternKind {
+    wildcard
+    bind(i64)
+    int(u64)
+    boolean(bool)
+    text(str)
+    variant(i64, Vec(Pattern))
+    record(Vec(FieldPattern))
+    any_of(Vec(Pattern))
+    list(Vec(Pattern), Vec(Pattern), bool)
+}
+
+pub struct FieldPattern { index: i64, pattern: Pattern }
+
+/// The expressions right inside this one, in the order in which they run. A closure's body counts as one.
+pub fn Node.parts(self) !alloc -> Vec(Node) {
+    match self.kind {
+        .field(x, _) => [x]
+        .cell(x) => [x]
+        .neg(x) => [x]
+        .not(x) => [x]
+        .bit_not(x) => [x]
+        .convert(x, _) => [x]
+        .attempt(x, _) => [x]
+        .index(a, b) => [a, b]
+        .binary(_, a, b) => [a, b]
+        .both(a, b) => [a, b]
+        .either(a, b) => [a, b]
+        .coalesce(a, b) => [a, b]
+        .call(_, args) => args.map(|a| a.node)
+        .call_value(f, args) => {
+            let out = [f]
+            for a in args { out.push(a.node) }
+            out
+        }
+        .lambda(b) => [b.body]
+        .struct_new(fields) => fields.map(|f| f.node)
+        .enum_new(_, xs) => xs
+        .vec_new(xs) => xs
+        .interp(parts) => {
+            let out: Vec(Node) = []
+            for p in parts { if let .node(n) = p { out.push(n) } }
+            out
+        }
+        .block(stmts, value) => {
+            let out: Vec(Node) = []
+            for s in stmts { out.extend(s.parts()) }
+            if let .some(v) = value { out.push(v) }
+            out
+        }
+        .choose(conds, then, other) => {
+            let out = conds.map(|c| c.node)
+            out.push(then)
+            if let .some(e) = other { out.push(e) }
+            out
+        }
+        .matches(subject, arms) => {
+            let out = [subject]
+            for a in arms {
+                if let .some(g) = a.guard { out.push(g) }
+                out.push(a.body)
+            }
+            out
+        }
+        .give(.some(x)) => [x]
+        _ => []
+    }
+}
+
+pub fn Stmt.parts(self) !alloc -> Vec(Node) {
+    match self {
+        .bind(_, v) => [v]
+        .expr(v) => [v]
+        .later(v) => [v]
+        .bind_pattern(_, v, .some(e)) => [v, e]
+        .bind_pattern(_, v, .none) => [v]
+        .assign(target, _, v, _) => [target, v]
+        .loop(conds, body) => {
+            let out = conds.map(|c| c.node)
+            out.push(body)
+            out
+        }
+        .each_number(_, a, b, body) => [a, b, body]
+        .each(_, _, xs, body) => [xs, body]
+    }
+}

@@ -1,0 +1,191 @@
+//! Types, each stored once, so that equal types have equal numbers.
+
+pub enum Target { native, wasm, web }
+pub fn Target.is_wasm(self) -> bool { self != .native }
+
+// Effects are bits: number i of NAMES is 1 << i.
+pub const EFFECTS = ["alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time"]
+pub const ALLOC: i64 = 1
+/// `!any`: whatever the callback does. Only a parameter's type can have it.
+pub const ANY: i64 = 32768
+
+pub fn effect(name: str) -> Option(i64) {
+    if name == "any" { return .some(ANY) }
+    for i, n in EFFECTS { if n == name { return .some(1 << i) } }
+    .none
+}
+
+pub const ERR = 0
+pub const NEVER = 1
+pub const UNIT = 2
+pub const BOOL = 3
+pub const I8 = 4
+pub const I16 = 5
+pub const I32 = 6
+pub const I64 = 7
+pub const U8 = 8
+pub const U16 = 9
+pub const U32 = 10
+pub const U64 = 11
+pub const F64 = 12
+pub const STR = 13
+pub const PTR = 14
+/// A counted C object: a socket, a lock, a database.
+pub const HANDLE = 15
+/// Not known yet. Only in what an expression is expected to be.
+pub const HOLE = 16
+
+/// By number. The first is only shown in messages about other mistakes, the last where a type is missing.
+pub const NAMES = ["?", "never", "unit", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f64", "str", "ptr", "handle", "_"]
+
+pub fn primitive(name: str) -> Option(i64) {
+    for i in NEVER..HOLE { if NAMES[i] == name { return .some(i) } }
+    .none
+}
+
+pub fn is_int(t: i64) -> bool { t >= I8 && t <= U64 }
+pub fn is_number(t: i64) -> bool { t >= I8 && t <= F64 }
+pub fn is_signed(t: i64) -> bool { t >= I8 && t <= I64 }
+pub fn bits(t: i64) -> i64 {
+    if t == I8 || t == U8 { 8 } else if t == I16 || t == U16 { 16 } else if t == I32 || t == U32 { 32 } else { 64 }
+}
+
+pub struct FnParam { ty: i64, is_mut: bool }
+pub struct FnKind { params: Vec(FnParam), effects: i64, ret: i64 }
+
+pub enum Kind {
+    simple
+    /// A type parameter, while generic code is checked by itself: name, number, bounds.
+    param(str, i64, i64)
+    vec(i64)
+    map(i64, i64)
+    /// number of the struct or enum, type arguments
+    adt(i64, Vec(i64))
+    func(FnKind)
+}
+
+pub enum What { hole, param, err }
+
+pub struct Types {
+    kinds: Vec(Kind) = Vec.filled(HOLE + 1, Kind.simple)
+    index: HashMap(Kind, i64) = HashMap.new()
+}
+
+pub fn Types.kind(self, ty: i64) -> Kind { self.kinds[ty] }
+
+pub fn Types.get(mut self, k: Kind) !alloc -> i64 {
+    if let .some(t) = self.index.get(k) { return t }
+    let t = self.kinds.len()
+    self.kinds.push(k)
+    self.index[k] = t
+    t
+}
+
+/// Puts `args` in place of the type parameters.
+pub fn Types.subst(mut self, ty: i64, args: Vec(i64)) !alloc -> i64 {
+    if ty <= HOLE { return ty }
+    match self.kinds[ty] {
+        .simple => ty
+        .param(_, i, _) => if i < args.len() { args[i] } else { ty }
+        .vec(e) => {
+            let e2 = self.subst(e, args)
+            if e2 == e { ty } else { self.get(.vec(e2)) }
+        }
+        .map(k, v) => {
+            let k2 = self.subst(k, args)
+            let v2 = self.subst(v, args)
+            if k2 == k && v2 == v { ty } else { self.get(.map(k2, v2)) }
+        }
+        .adt(id, own) => {
+            if own.is_empty() { return ty }
+            let out: Vec(i64) = []
+            for x in own { out.push(self.subst(x, args)) }
+            if out == own { ty } else { self.get(.adt(id, out)) }
+        }
+        .func(f) => {
+            let params: Vec(FnParam) = []
+            for p in f.params { params.push(FnParam { ty: self.subst(p.ty, args), is_mut: p.is_mut }) }
+            let ret = self.subst(f.ret, args)
+            self.get(.func(FnKind { params, effects: f.effects, ret }))
+        }
+    }
+}
+
+/// How many types stand inside each other: 3 for `Vec(Option(i64))`.
+pub fn Types.depth(self, ty: i64) -> i64 {
+    1 + match self.kinds[ty] {
+        .simple => 0
+        .param(_, _, _) => 0
+        .vec(e) => self.depth(e)
+        .map(k, v) => max(self.depth(k), self.depth(v))
+        .adt(_, args) => {
+            let most = 0
+            for x in args { most = max(most, self.depth(x)) }
+            most
+        }
+        .func(f) => {
+            let most = self.depth(f.ret)
+            for p in f.params { most = max(most, self.depth(p.ty)) }
+            most
+        }
+    }
+}
+
+/// Whether `what` holds for the type or anything it is made of by name.
+pub fn Types.mentions(self, ty: i64, what: What) -> bool {
+    match self.kinds[ty] {
+        .simple => what == .hole && ty == HOLE || what == .err && ty == ERR
+        .param(_, _, _) => what == .param
+        .vec(e) => self.mentions(e, what)
+        .map(k, v) => self.mentions(k, what) || self.mentions(v, what)
+        .adt(_, args) => {
+            for x in args { if self.mentions(x, what) { return true } }
+            false
+        }
+        .func(f) => {
+            for p in f.params { if self.mentions(p.ty, what) { return true } }
+            self.mentions(f.ret, what)
+        }
+    }
+}
+
+/// Fills `slots` so that `pattern` becomes `actual` where it can. Mismatches are left for later.
+pub fn Types.infer(self, pattern: i64, actual: i64, mut slots: Vec(i64)) !alloc {
+    if actual == HOLE || actual == ERR { return }
+    match self.kinds[pattern] {
+        .simple => {}
+        .param(_, i, _) => {
+            if i < slots.len() && actual != NEVER && (slots[i] == HOLE || self.mentions(slots[i], .hole) && !self.mentions(actual, .hole)) {
+                slots[i] = actual
+            }
+        }
+        .vec(e) => if let .vec(x) = self.kinds[actual] { self.infer(e, x, mut slots) }
+        .map(k, v) => if let .map(x, y) = self.kinds[actual] {
+            self.infer(k, x, mut slots)
+            self.infer(v, y, mut slots)
+        }
+        .adt(id, args) => if let .adt(other, xs) = self.kinds[actual] && other == id {
+            for i, a in args { self.infer(a, xs[i], mut slots) }
+        }
+        .func(f) => if let .func(g) = self.kinds[actual] && g.params.len() == f.params.len() {
+            for i, p in f.params { self.infer(p.ty, g.params[i].ty, mut slots) }
+            self.infer(f.ret, g.ret, mut slots)
+        }
+    }
+}
+
+test "equal types have equal numbers" {
+    let t = Types {}
+    let a = t.get(.adt(3, [I64, STR]))
+    assert_eq(t.get(.adt(3, [I64, STR])), a)
+    let p = t.get(.param("T", 0, 0))
+    let v = t.get(.vec(p))
+    assert_eq(t.subst(v, [a]), t.get(.vec(a)))
+    let slots = [HOLE]
+    let w = t.get(.vec(STR))
+    t.infer(v, w, mut slots)
+    assert_eq(slots, [STR])
+    assert_eq(t.subst(v, [p]), v)
+    let deep = t.get(.vec(a))
+    assert_eq(t.depth(deep), 3)
+}

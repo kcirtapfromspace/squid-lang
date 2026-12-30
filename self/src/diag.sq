@@ -1,0 +1,71 @@
+//! Diagnostics: one list for the whole compile. How they are printed is in report.sq.
+import "./tree"
+
+/// Text to put in place of `span`, which makes the diagnostic go away.
+pub struct Fix { span: tree.Span, text: str }
+pub struct Note { span: Option(tree.Span) = .none, text: str }
+
+pub struct Diag {
+    warning: bool = false
+    code: str
+    span: tree.Span
+    message: str
+    notes: Vec(Note) = []
+    fix: Option(Fix) = .none
+}
+
+pub struct File {
+    /// As shown to people.
+    path: str
+    source: str
+    line_starts: Vec(i64)
+}
+
+pub struct Pos { line: i64, col: i64 }
+
+pub fn line_starts(source: str) !alloc -> Vec(i64) {
+    let starts = [0]
+    let i = 0
+    while let .some(at) = source.find_from("\n", i) {
+        starts.push(at + 1)
+        i = at + 1
+    }
+    starts
+}
+
+struct Place { span: tree.Span, code: str }
+
+pub struct Diags {
+    list: Vec(Diag) = []
+    files: Vec(File) = []
+    errors: i64 = 0
+    seen: HashSet(Place) = HashSet.new()
+}
+
+pub fn Diags.pos(self, file: i64, offset: i64) -> Pos {
+    let lo = 0
+    let hi = self.files[file].line_starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if self.files[file].line_starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    Pos { line: lo + 1, col: offset - self.files[file].line_starts[lo] + 1 }
+}
+
+/// The same place is reported once: generic functions are checked once for each use.
+/// Nobody reads the five-hundredth mistake.
+pub fn Diags.add(mut self, d: Diag) !alloc {
+    if self.list.len() < 500 {
+        let place = Place { span: d.span, code: d.code }
+        if self.seen.contains(place) { return }
+        self.seen.insert(place)
+        self.list.push(d)
+    }
+    if !d.warning { self.errors += 1 }
+}
+
+pub fn Diags.err(mut self, code: str, span: tree.Span, message: str) !alloc { self.add(Diag { code, span, message }) }
+
+pub fn Diags.sort(mut self) !alloc {
+    self.list.sort_by(|a, b| if a.span.file != b.span.file { a.span.file < b.span.file } else { a.span.start < b.span.start })
+}

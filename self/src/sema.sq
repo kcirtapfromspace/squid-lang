@@ -1,0 +1,268 @@
+//! What the program declares: types, functions, traits, constants, and which name means what where.
+//! Bodies are checked in check.sq.
+import "./diag"
+import "./tir"
+import "./tree"
+import "./types"
+
+pub struct Package {
+    name: str
+    dir: str
+    /// May use `trusted` and `extern`. The program's own manifest decides.
+    is_trusted: bool
+    /// What its functions may do; none for no limit.
+    allowed: Option(i64) = .none
+    is_std: bool = false
+}
+
+pub struct Import { module: i64, span: tree.Span, used: bool = false }
+
+pub struct Module {
+    file: i64
+    package: i64
+    /// `flights`, `std/fs`.
+    name: str
+    ast: tree.Module
+    imports: HashMap(str, Import) = HashMap.new()
+    names: HashMap(str, Sym) = HashMap.new()
+}
+
+pub enum Sym { adt(i64), func(i64), constant(i64), traits(i64) }
+
+pub struct TypeParam { name: str, bounds: i64 }
+
+pub const EQ = 1
+pub const HASH = 2
+pub const ORD = 4
+pub const SHOW = 8
+/// How deep one type may be inside another. More comes only from code that never stops.
+pub const MAX_DEPTH = 60
+/// The bit of trait number 0.
+pub const FIRST_TRAIT = 4
+
+pub struct Field { name: str, ty: i64, default: Option(tree.Expr), span: tree.Span }
+pub struct Variant { name: str, payload: Vec(i64), span: tree.Span }
+
+pub struct Adt {
+    module: i64
+    name: str
+    decl: tree.Decl
+    is_enum: bool
+    type_params: Vec(TypeParam) = []
+    fields: Vec(Field) = []
+    variants: Vec(Variant) = []
+    methods: HashMap(str, i64) = HashMap.new()
+}
+
+pub fn Adt.variant(self, name: str) -> Option(i64) {
+    for i, v in self.variants { if v.name == name { return .some(i) } }
+    .none
+}
+pub fn Adt.field(self, name: str) -> Option(i64) {
+    for i, f in self.fields { if f.name == name { return .some(i) } }
+    .none
+}
+
+pub struct Param { name: str, ty: i64, is_mut: bool, span: tree.Span }
+
+pub struct Fn {
+    module: i64
+    name: str
+    /// `Flight.label`, for messages.
+    full_name: str
+    decl: tree.Decl
+    f: tree.Fn
+    type_params: Vec(TypeParam) = []
+    params: Vec(Param) = []
+    effects: i64 = 0
+    ret: i64 = types.UNIT
+    has_self: bool = false
+    is_pub: bool
+    /// The type an `impl` is for, which `Self` means inside.
+    self_type: i64 = types.HOLE
+    is_extern: bool = false
+}
+
+pub fn Fn.takes_any(self, t: types.Types) -> bool {
+    for p in self.params { if let .func(f) = t.kind(p.ty) && f.effects & types.ANY != 0 { return true } }
+    false
+}
+
+pub enum State { fresh, busy, done }
+
+pub struct Const {
+    module: i64
+    name: str
+    decl: tree.Decl
+    ty: i64 = types.HOLE
+    state: State = .fresh
+    body: Option(tir.Body) = .none
+    /// See constants.sq.
+    needs: Option(Vec(i64)) = .none
+}
+
+pub struct Trait { module: i64, name: str, decl: tree.Decl, methods: Vec(Fn) = [] }
+pub struct Impl { of: i64, target: i64, methods: Vec(i64), span: tree.Span }
+
+/// A function with its type parameters filled in.
+pub struct Inst { func: i64, args: Vec(i64), body: Option(tir.Body) = .none }
+
+pub struct TestCase { module: i64, title: str, decl: tree.Decl, body: Option(tir.Body) = .none }
+
+struct InstKey { func: i64, args: Vec(i64) }
+struct Key { ty: i64, span: tree.Span }
+pub struct Owner { id: i64, args: Vec(i64) }
+
+pub struct Sema {
+    diags: diag.Diags
+    types: types.Types = types.Types {}
+    packages: Vec(Package)
+    modules: Vec(Module)
+    adts: Vec(Adt) = []
+    fns: Vec(Fn) = []
+    consts: Vec(Const) = []
+    traits: Vec(Trait) = []
+    impls: Vec(Impl) = []
+    insts: Vec(Inst) = []
+    inst_index: HashMap(InstKey, i64) = HashMap.new()
+    tests: Vec(TestCase) = []
+    /// Methods of built-in types, by `Vec.len`.
+    core_methods: HashMap(str, i64) = HashMap.new()
+    /// Defaults being checked right now, to catch one that needs itself.
+    open_defaults: Vec(tree.Span) = []
+    /// Key types written down, looked at once every type is known.
+    keys: Vec(Key) = []
+    main: Option(i64) = .none
+    /// The module with `main`.
+    root: i64
+    option: i64 = 0
+    result: i64 = 0
+    error: i64 = types.ERR
+    target: types.Target = .native
+}
+
+pub fn Sema.adt_of(self, ty: i64) -> Option(Owner) {
+    if let .adt(id, args) = self.types.kind(ty) { .some(Owner { id, args }) } else { .none }
+}
+
+/// A payload that would make its own enum endless lives in a block of its own.
+pub fn Sema.boxed(mut self, choice: i64, payload: i64) !alloc -> bool {
+    if self.adt_of(payload).is_none() { return false }
+    let seen: HashSet(i64) = HashSet.new()
+    self.holds(payload, choice, mut seen)
+}
+
+/// Whether a `t` holds a `target` without a heap block in between.
+fn Sema.holds(mut self, t: i64, target: i64, mut seen: HashSet(i64)) !alloc -> bool {
+    if t == target { return true }
+    let .some(a) = self.adt_of(t) else { return false }
+    if seen.contains(t) { return false }
+    seen.insert(t)
+    let d = self.adts[a.id]
+    for f in d.fields {
+        let ty = self.types.subst(f.ty, a.args)
+        if self.holds(ty, target, mut seen) { return true }
+    }
+    for v in d.variants {
+        for p in v.payload {
+            let ty = self.types.subst(p, a.args)
+            if self.holds(ty, target, mut seen) { return true }
+        }
+    }
+    false
+}
+
+/// The number of this function with these type arguments; new ones are checked later.
+pub fn Sema.inst(mut self, func: i64, args: Vec(i64)) !alloc -> i64 {
+    let key = InstKey { func, args }
+    if let .some(id) = self.inst_index.get(key) { return id }
+    let id = self.insts.len()
+    self.inst_index[key] = id
+    self.insts.push(Inst { func, args })
+    id
+}
+
+/// Whether every bound holds. Structural: a struct is as comparable as its fields are.
+pub fn Sema.satisfies(mut self, ty: i64, bounds: i64) !alloc -> bool {
+    let seen: HashSet(i64) = HashSet.new()
+    for bit in [EQ, HASH, ORD, SHOW] {
+        if bounds & bit == 0 { continue }
+        seen = HashSet.new()
+        if !self.structural(ty, bit, mut seen) { return false }
+    }
+    for i in 0..self.traits.len() {
+        if bounds & (1 << min(62, FIRST_TRAIT + i)) != 0 && !self.implements(ty, i) { return false }
+    }
+    true
+}
+
+fn Sema.structural(mut self, ty: i64, bit: i64, mut seen: HashSet(i64)) !alloc -> bool {
+    match self.types.kind(ty) {
+        .simple => {
+            if ty == types.ERR || ty == types.NEVER || ty == types.HOLE { true }
+            else if ty == types.PTR { bit == SHOW }
+            else if ty == types.F64 { bit != HASH }
+            else if ty == types.HANDLE || ty == types.BOOL || ty == types.UNIT { bit != ORD }
+            else { true }
+        }
+        .param(_, _, bounds) => bounds & bit != 0
+        .func(_) => false
+        .vec(e) => bit != ORD && self.structural(e, bit, mut seen)
+        .map(k, v) => bit != ORD && bit != HASH && self.structural(k, bit, mut seen) && self.structural(v, bit, mut seen)
+        .adt(id, args) => {
+            if bit == ORD { return false }
+            if seen.contains(ty) { return true }
+            seen.insert(ty)
+            let d = self.adts[id]
+            if bit == SHOW && d.methods.contains("show") { return true }
+            for f in d.fields {
+                let x = self.types.subst(f.ty, args)
+                if !self.structural(x, bit, mut seen) { return false }
+            }
+            for v in d.variants {
+                for p in v.payload {
+                    let x = self.types.subst(p, args)
+                    if !self.structural(x, bit, mut seen) { return false }
+                }
+            }
+            true
+        }
+    }
+}
+
+fn Sema.implements(self, ty: i64, number: i64) -> bool {
+    if ty == types.ERR { return true }
+    if let .param(_, _, bounds) = self.types.kind(ty) { return bounds & (1 << min(62, FIRST_TRAIT + number)) != 0 }
+    for im in self.impls { if im.of == number && im.target == ty { return true } }
+    false
+}
+
+// ---- text
+
+pub fn Sema.show_type(self, ty: i64) !alloc -> str { "`${self.show_plain(ty)}`" }
+
+pub fn Sema.show_plain(self, ty: i64) !alloc -> str {
+    match self.types.kind(ty) {
+        .simple => types.NAMES[ty]
+        .param(name, _, _) => name
+        .vec(e) => "Vec(${self.show_plain(e)})"
+        .map(k, v) => "HashMap(${self.show_plain(k)}, ${self.show_plain(v)})"
+        .adt(id, args) => {
+            let name = self.adts[id].name
+            if args.is_empty() { name } else { "${name}(${args.map(|x| self.show_plain(x)).join(", ")})" }
+        }
+        .func(f) => {
+            let out = "fn(${f.params.map(|p| (if p.is_mut { "mut " } else { "" }) + self.show_plain(p.ty)).join(", ")})"
+            if f.effects != 0 { out += " " + show_effects(f.effects) }
+            if f.ret != types.UNIT { out += " -> " + self.show_plain(f.ret) }
+            out
+        }
+    }
+}
+
+pub fn show_effects(e: i64) !alloc -> str {
+    let out: Vec(str) = []
+    for i, n in types.EFFECTS { if e & (1 << i) != 0 { out.push("!" + n) } }
+    if e & types.ANY != 0 { out.push("!any") }
+    out.join(" ")
+}

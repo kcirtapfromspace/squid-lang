@@ -1,0 +1,10 @@
+//! Checks bodies and turns them into the typed tree. (Being written: these are the entrances for other files.)
+import "./sema"
+import "./tir"
+import "./tree"
+
+/// Checks an instance unless that is done. The backend asks for some late, such as `show`.
+pub fn ensure(mut s: sema.Sema, id: i64) !alloc !panic { panic("not yet: ${s.insts.len()} ${id}") }
+
+/// The default `e` of a field of type `ty`, in struct number `adt` with these type arguments.
+pub fn default_value(mut s: sema.Sema, adt: i64, args: Vec(i64), e: tree.Expr, ty: i64) !alloc !panic -> tir.Body { panic("not yet: ${s.insts.len()} ${adt} ${args} ${e.span} ${ty}") }

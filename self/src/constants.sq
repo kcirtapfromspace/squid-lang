@@ -1,0 +1,5 @@
+//! Which constant needs which, also through functions and through the `show` of what they print. (Being written.)
+import "./sema"
+
+/// The constants that must be ready before `id`: those it reads, and those read by what it calls.
+pub fn needs(mut s: sema.Sema, id: i64) !alloc !panic -> Vec(i64) { panic("not yet: ${s.consts.len()} ${id}") }
