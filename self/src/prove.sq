@@ -469,6 +469,7 @@ fn Walk.join(mut self, states: Vec(State), from: Vec(i64)) !alloc -> State {
 
 /// All ways through `if` and `match` that give the value of `n`, each on its own as long as possible.
 fn Walk.ways(mut self, n: tir.Node) !alloc !panic -> Vec(Way) {
+    if !self.now.live { return [] }
     match n.kind {
         .choose(conds, then, .some(other)) => {
             let failed = self.conditions(conds)
@@ -535,6 +536,8 @@ fn Walk.literal(mut self, v: u64, ty: i64) !alloc -> i64 {
 }
 
 pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
+    // Nothing gets here, so nothing can go wrong here.
+    if !self.now.live { return self.nothing(n.ty) }
     match n.kind {
         .bad => self.nothing(n.ty)
         .nothing => self.nothing(types.UNIT)
