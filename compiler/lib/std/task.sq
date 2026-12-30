@@ -187,6 +187,7 @@ test "channel" {
     assert_eq(got.len(), 300)
     assert(!ch.send("late"))
     assert_eq(ch.receive_within(0.01), .none)
+    assert_eq(ch.receive_within((-1.0).sqrt()), .none)
 }
 
 test "what is left in a channel is freed" {

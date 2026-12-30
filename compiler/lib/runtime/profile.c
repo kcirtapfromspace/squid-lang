@@ -55,9 +55,9 @@ static _Thread_local struct {
     bool timed;
 #endif
     uint64_t rand;
+    /// How much is left until the next sample, and from that one to the end of its stretch.
     struct {
-        int64_t weight, until;
-        uint32_t count;
+        int64_t left, rest;
     } sum[4];
 } sq_p_me;
 
@@ -169,22 +169,35 @@ static void sq_p_on_tick(int sig SQ_UNUSED, siginfo_t *info SQ_UNUSED, void *ctx
     errno = e;
 }
 #endif
-/// Something of a certain size happened here. Only some are written down, each for all since the last.
+static int64_t sq_p_random(int64_t below) {
+    sq_p_me.rand = sq_p_me.rand * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (int64_t)((sq_p_me.rand >> 20) % (uint64_t)below);
+}
+/// Something of a certain size happened here. Large ones are all written down. Of the others, one place in each
+/// stretch of `every` stands for all of it. As that is a random one, threads that end early count as they should.
 __attribute__((noinline)) void sq_profile_note(int kind, int64_t weight, int64_t every) {
     if (!sq_p_me.top) return;
-    int64_t *until = &sq_p_me.sum[kind].until;
-    if (*until == 0) *until = 1 + (int64_t)(sq_p_me.rand % (uint64_t)every);
-    sq_p_me.sum[kind].weight += weight;
-    sq_p_me.sum[kind].count++;
-    if (sq_p_me.sum[kind].weight < *until) return;
+    int64_t count = 1;
+    if (weight < every) {
+        int64_t *left = &sq_p_me.sum[kind].left, *rest = &sq_p_me.sum[kind].rest;
+        if (!*left) {
+            *left = 1 + sq_p_random(every);
+            *rest = every - *left;
+        }
+        *left -= weight;
+        if (*left > 0) return;
+        int64_t times = 0;
+        for (; *left <= 0; times++) {
+            int64_t next = 1 + sq_p_random(every);
+            *left += *rest + next;
+            *rest = every - next;
+        }
+        count = (times * every + weight / 2) / weight;
+        weight = times * every;
+    }
     uint64_t at[SQ_P_FRAMES] = {(uint64_t)__builtin_return_address(0), 0};
     uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
-    sq_p_put(kind, sq_p_me.id, sq_p_me.sum[kind].weight, sq_p_me.sum[kind].count, at, sq_p_walk(at, 2, fp, fp - 1, sq_p_me.top));
-    sq_p_me.sum[kind].weight = 0;
-    sq_p_me.sum[kind].count = 0;
-    // At even distances, a program that repeats itself would show the same place each time.
-    sq_p_me.rand = sq_p_me.rand * 6364136223846793005ULL + 1442695040888963407ULL;
-    *until = every / 2 + (int64_t)((sq_p_me.rand >> 20) % (uint64_t)every);
+    sq_p_put(kind, sq_p_me.id, weight, (uint32_t)count, at, sq_p_walk(at, 2, fp, fp - 1, sq_p_me.top));
 }
 
 void sq_profile_thread(void) {
@@ -221,6 +234,7 @@ void sq_profile_thread(void) {
     sq_p_me.top = top;
 }
 void sq_profile_thread_end(void) {
+    if (!sq_p_file) return;
 #ifdef __APPLE__
     pthread_mutex_lock(&sq_p_lock);
     for (int i = 0; i < sq_p_threads; i++)
@@ -261,7 +275,9 @@ static double sq_p_seconds(clockid_t clock) {
     clock_gettime(clock, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
-/// Brings the times up to date, and the names of what has been seen.
+/// Processor time before the program began.
+static double sq_p_before;
+/// Brings the times up to date, and the names of what has been seen. After the last time, nothing more is done.
 static void sq_p_pass(bool all) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static int64_t read = sizeof(SqPFile);
@@ -274,7 +290,7 @@ static void sq_p_pass(bool all) {
     }
     // The sampler's own work is not the program's.
     if (!all) own = sq_p_seconds(CLOCK_THREAD_CPUTIME_ID);
-    sq_p_file->cpu = sq_p_seconds(CLOCK_PROCESS_CPUTIME_ID) - own;
+    sq_p_file->cpu = sq_p_seconds(CLOCK_PROCESS_CPUTIME_ID) - own - sq_p_before;
     sq_p_file->end = sq_seconds();
     tick++;
     while (read < sq_p_file->used) {
@@ -285,11 +301,17 @@ static void sq_p_pass(bool all) {
             for (int i = 0; i < r->n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
         read += r->size;
     }
-    pthread_mutex_unlock(&lock);
+    if (!all) pthread_mutex_unlock(&lock);
+}
+/// Another process that this one has started with `fork` writes nothing.
+static void sq_p_forked(void) {
+    sq_p_file = 0;
+    sq_p_me.top = 0;
 }
 /// Before the program ends. If it ends in another way, the last hundredth of a second is missing.
 void sq_profile_end(void) {
-    if (sq_p_file) sq_p_pass(true);
+    static atomic_bool over;
+    if (sq_p_file && !atomic_exchange(&over, true)) sq_p_pass(true);
 }
 static void *sq_p_main(void *p SQ_UNUSED) {
 #ifdef __APPLE__
@@ -319,6 +341,8 @@ static void sq_profile_start(void) {
     if (f == MAP_FAILED) return;
     f->used = sizeof *f;
     f->start = f->end = sq_seconds();
+    sq_p_before = sq_p_seconds(CLOCK_PROCESS_CPUTIME_ID);
+    pthread_atfork(0, 0, sq_p_forked);
 #ifdef __APPLE__
     f->slide = (uint64_t)_dyld_get_image_vmaddr_slide(0);
     unsigned long size = 0;

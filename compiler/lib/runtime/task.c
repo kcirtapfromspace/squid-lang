@@ -99,7 +99,9 @@ static bool sqx_task__wait(SqHandle *h, double seconds) {
 // ---- time limits
 
 /// The moment `seconds` from now, by the clock that nobody sets. More than a year counts as forever.
-static double sq_task_until(double seconds) { return sq_seconds() + (seconds < 3e7 ? seconds : 3e7); }
+static double sq_task_until(double seconds) {
+    return sq_seconds() + (seconds > 3e7 ? 3e7 : seconds > 0 ? seconds : 0); // What is no number is no time.
+}
 static void sq_task_cond(pthread_cond_t *c) {
 #ifdef __APPLE__
     pthread_cond_init(c, 0);
@@ -239,7 +241,7 @@ static bool sqx_task__send(SqHandle *h, const void *x, const SqType *t) {
 static bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t) {
     SqChannel *c = (SqChannel *)h;
     sq_vec_own(out, 1, t);
-    double until = sq_task_until(seconds < 0 ? 0 : seconds);
+    double until = sq_task_until(seconds);
     pthread_mutex_lock(&c->lock);
     while (c->n == 0 && !c->closed)
         if (seconds < 0) pthread_cond_wait(&c->sent, &c->lock);
@@ -293,7 +295,7 @@ static void sqx_task__set(SqHandle *h) {
 }
 static bool sqx_task__wait(SqHandle *h, double seconds) {
     SqEvent *e = (SqEvent *)h;
-    double until = sq_task_until(seconds > 0 ? seconds : 0);
+    double until = sq_task_until(seconds);
     pthread_mutex_lock(&e->lock);
     while (!e->set && seconds > 0)
         if (!sq_task_wait(&e->happened, &e->lock, until)) break;

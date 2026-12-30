@@ -343,7 +343,10 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
     case 1:
         FS_TRY(r, remove(p));
 #ifdef __wasi__
-        if (r && errno == EPERM) FS_TRY(r, rmdir(p)); // What a Mac says about a folder, passed on as it is.
+        if (r && errno == EPERM) { // What a Mac says about a folder, passed on as it is.
+            FS_TRY(r, rmdir(p));
+            if (r && errno == ENOTDIR) errno = EPERM; // It was none.
+        }
 #endif
         break;
     case 2: FS_TRY(r, rename(p, q)); break;

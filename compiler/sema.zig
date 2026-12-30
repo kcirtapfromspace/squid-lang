@@ -208,6 +208,11 @@ pub const Sema = struct {
                     s.diags.err("TGT_UNSUPPORTED", im.span, "{s} does not work in WebAssembly", .{name});
                 }
             }
+            for (m.ast.decls) |*d| if (d.kind == .fn_) if (d.kind.fn_.extern_lib) |lib| {
+                if (!std.mem.eql(u8, lib.text, "c") and !std.mem.eql(u8, lib.text, "m")) {
+                    s.diags.err("TGT_UNSUPPORTED", lib.span, "the library {s} is not there in WebAssembly", .{lib.text});
+                }
+            };
         }
     }
 

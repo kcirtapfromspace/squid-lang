@@ -384,7 +384,7 @@ const Gen = struct {
         const a = g.s.adtOf(t).?;
         const d = g.s.adts.items[a.id];
         g.put(&g.protos, "static bool defaults_T{d}(void *, const uint64_t *, int32_t *);\n", .{id});
-        var f: Fun = .{ .g = g, .body = undefined, .ret = .bool_ };
+        var f: Fun = .{ .g = g, .body = undefined, .ret = .bool_, .at = d.decl.name.span };
         f.pushFrame();
         f.line("{s} *x = p;", .{g.cType(t)});
         f.line("(void)x; (void)given; (void)lack;", .{});
@@ -405,7 +405,7 @@ const Gen = struct {
             f.line("}}", .{});
         }
         f.line("return true;", .{});
-        g.put(&g.bodies, "static bool defaults_T{d}(void *p, const uint64_t *given, int32_t *lack) {{\n{s}}}\n", .{ id, f.w.items });
+        g.put(&g.bodies, "static bool defaults_T{d}(void *p, const uint64_t *given, int32_t *lack) {{\n{s}}}\n{s}", .{ id, f.w.items, g.noLine() });
     }
 
     fn eqText(g: *Gen, t: Type, a: []const u8, b: []const u8) []const u8 {
@@ -599,7 +599,12 @@ const Gen = struct {
         if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v, 0));
         f.popFrame(false);
         if (g.lines) g.put(&g.bodies, "{s}", .{g.lineMark(b.body.span)});
-        g.put(&g.bodies, "{s} {{\n{s}}}\n{s}\n", .{ header, f.w.items, if (g.lines) "#line 1 \"-\"\n" else "" });
+        g.put(&g.bodies, "{s} {{\n{s}}}\n{s}\n", .{ header, f.w.items, g.noLine() });
+    }
+
+    /// What follows is in no file of the program.
+    fn noLine(g: *Gen) []const u8 {
+        return if (g.lines) "#line 1 \"-\"\n" else "";
     }
 
     fn lineMark(g: *Gen, at: ast.Span) []const u8 {
@@ -709,13 +714,13 @@ const Gen = struct {
             while (i < g.const_order.items.len) : (i += 1) {
                 const id = g.const_order.items[i];
                 const b = s.consts.items[id].body.?;
-                var f: Fun = .{ .g = g, .body = b, .ret = b.ret };
+                var f: Fun = .{ .g = g, .body = b, .ret = b.ret, .at = b.body.span };
                 f.setBody(b);
                 f.pushFrame();
                 f.line("c{d} = {s};", .{ id, f.take(f.expr(b.body)) });
                 f.popFrame(true);
                 g.put(&g.protos, "static void init_c{d}(void);\n", .{id});
-                g.put(&g.bodies, "static void init_c{d}(void) {{\n{s}}}\n", .{ id, f.w.items });
+                g.put(&g.bodies, "static void init_c{d}(void) {{\n{s}}}\n{s}", .{ id, f.w.items, g.noLine() });
                 g.put(&init, "    init_c{d}();\n", .{id});
             }
             g.drain();
@@ -2088,7 +2093,10 @@ const Fun = struct {
         const list = f.arguments(args);
         const name = g.function(id);
         // `unwrap` and `assert` report the line that called them.
-        if (info.effects & types.effect("panic").? != 0 and info.module == 0) f.line("sq_site = {s};", .{f.site(n.span)});
+        // Without threads, so do channels that would wait for ever.
+        const alone = g.s.target != .native and std.mem.eql(u8, g.s.modules[info.module].name, "std/task") and
+            !std.mem.startsWith(u8, g.s.diags.files.items[n.span.file].path, "std/");
+        if (alone or info.effects & types.effect("panic").? != 0 and info.module == 0) f.line("sq_site = {s};", .{f.site(n.span)});
         return f.result(n, g.fmt("{s}({s})", .{ name, std.mem.join(g.a, ", ", list) catch oom() }));
     }
 

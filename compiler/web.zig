@@ -217,9 +217,9 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\  let bytes;
         \\  if (src instanceof Uint8Array || src instanceof ArrayBuffer) {{
         \\    bytes = src;
-        \\  }} else if (typeof process !== "undefined" && process.versions?.node && (src instanceof URL ? src.protocol === "file:" : !/^https?:/.test(String(src)))) {{
+        \\  }} else if (typeof process !== "undefined" && process.versions?.node && !/^https?:/.test(String(src))) {{
         \\    const {{ readFile }} = await import("node:fs/promises");
-        \\    bytes = await readFile(src);
+        \\    bytes = await readFile(/^file:/.test(String(src)) ? new URL(src) : src);
         \\  }} else {{
         \\    const res = await fetch(src);
         \\    if (!res.ok) throw new Error(`failed to load ${{src}}: ${{res.status}}`);
@@ -376,13 +376,17 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         \\  }}
         \\  // An error of the caller's own `print` waits until the call is over.
         \\  function leave() {{
-        \\    busy = false;
-        \\    for (const fd of [1, 2]) if (bufs[fd]) emit(fd, "\n");
-        \\    if (thrown) {{
-        \\      const {{ error }} = thrown;
-        \\      thrown = null;
-        \\      throw error;
+        \\    // Half a character that was written last does not begin the next text.
+        \\    for (const [fd, dec] of [[1, dec1], [2, dec2]]) {{
+        \\      const rest = dec.decode();
+        \\      if (rest) emit(fd, rest);
+        \\      if (bufs[fd]) emit(fd, "\n");
         \\    }}
+        \\    busy = false;
+        \\    const own = thrown;
+        \\    thrown = null;
+        \\    // After a trap, that is what the caller has to know.
+        \\    if (own && dead === null) throw own.error;
         \\  }}
         \\  function fail(e) {{
         \\    const n = ex.sq_web_trap_len();
@@ -494,6 +498,7 @@ pub fn writeJs(w: *std.Io.Writer, s: *Sema, wasm_name: []const u8) !void {
         try w.writeAll(
             \\    main(args = []) {
             \\      const list = ["app", ...args].map((x) => enc.encode(text(x)));
+            \\      if (list.some((x) => x.includes(0))) throw new TypeError("an argument cannot contain the character 0");
             \\      enter();
             \\      try {
             \\        ex.sq_web_arg_init(list.length);

@@ -366,7 +366,8 @@ const App = struct {
             };
             if (app.findInPath("wasmtime") != null) {
                 argv.appendSlice(app.a, &.{ "wasmtime", "run", "-W", "max-wasm-stack=7000000", "-S", "inherit-env", "--dir=." }) catch unreachable;
-                const tmp = app.env.get("TMPDIR") orelse "/tmp";
+                const own = app.env.get("TMPDIR") orelse "";
+                const tmp = if (own.len > 0) own else "/tmp";
                 if (Io.Dir.cwd().access(app.io, tmp, .{})) |_| {
                     argv.append(app.a, if (std.mem.eql(u8, tmp, "/tmp")) "--dir=/tmp" else app.diags.print("--dir={s}::/tmp", .{tmp})) catch unreachable;
                 } else |_| {}
@@ -397,9 +398,7 @@ const App = struct {
     /// Leaves out what wasmtime says after a trap of the program, which has said why and where itself.
     fn runWasmtime(app: *App, argv: []const []const u8) noreturn {
         var child = std.process.spawn(app.io, .{ .argv = argv, .stdin = .inherit, .stdout = .inherit, .stderr = .pipe }) catch |e| fatal("cannot start wasmtime: {t}", .{e});
-        Stop.child = child.id.?;
-        const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stop.on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
-        for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |s| std.posix.sigaction(s, &act, null);
+        Stop.with(child.id.?);
         const marker = "Error: failed to run main module ";
         // Everything goes out as it comes, up to where wasmtime may have begun to speak.
         var held: std.ArrayList(u8) = .empty;
@@ -490,19 +489,21 @@ const App = struct {
         const file = f.p.diags.print("{s}.{d}", .{ bin, std.posix.system.getpid() });
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = "" });
         const addresses = f.p.diags.print("{s}.at", .{file});
-        defer for ([_][]const u8{ file, addresses }) |x| Io.Dir.cwd().deleteFile(app.io, x) catch {};
         var env = try app.env.clone(app.a);
         try env.put("SQUID_PROFILE_FILE", file);
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.append(app.a, bin);
         try argv.appendSlice(app.a, app.rest);
-        var child = std.process.spawn(app.io, .{ .argv = argv.items, .environ_map = &env }) catch |e| fatal("cannot start the program: {t}", .{e});
+        var child = std.process.spawn(app.io, .{ .argv = argv.items, .environ_map = &env }) catch |e| {
+            app.remove(file);
+            fatal("cannot start the program: {t}", .{e});
+        };
         // Ctrl-C ends the program, and then comes the report.
-        Stop.child = child.id.?;
-        const act: std.posix.Sigaction = .{ .handler = .{ .handler = Stop.on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
-        for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |s| std.posix.sigaction(s, &act, null);
+        Stop.with(child.id.?);
         const term = try child.wait(app.io);
+        Stop.with(null);
         const d = Io.Dir.cwd().openFile(app.io, file, .{}) catch |e| fatal("cannot read the profile: {t}", .{e});
+        app.remove(file); // It is large, and open. Whatever happens from here on, it is gone.
         defer d.close(app.io);
         var head: [16]u8 align(8) = undefined;
         const n = d.readPositionalAll(app.io, &head, 0) catch 0;
@@ -510,7 +511,9 @@ const App = struct {
         const data = try app.a.alignedAlloc(u8, .@"8", used);
         _ = d.readPositionalAll(app.io, data, 0) catch 0;
         var p: profile.Profile = .{ .a = app.a, .io = app.io, .names = &app.names, .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")) };
-        p.read(data, bin, addresses) catch |e| switch (e) {
+        const read = p.read(data, bin, addresses);
+        app.remove(addresses);
+        read catch |e| switch (e) {
             error.NotProfiled => fatal("the program left no profile", .{}),
             error.NoSymbolizer => fatal("the profile needs {s}", .{if (@import("builtin").os.tag == .macos) "`atos`, which comes with Apple's command line tools: xcode-select --install" else "`addr2line`, which is in the package binutils"}),
             else => |x| return x,
@@ -535,15 +538,39 @@ const App = struct {
             .signal => |s| @truncate(128 + @intFromEnum(s)),
             else => 1,
         };
-        for ([_][]const u8{ file, addresses }) |x| Io.Dir.cwd().deleteFile(app.io, x) catch {};
         std.process.exit(code);
+    }
+
+    fn remove(app: *App, path: []const u8) void {
+        Io.Dir.cwd().deleteFile(app.io, path) catch {};
     }
 
     const Stop = struct {
         var child: std.posix.pid_t = 0;
+        var typed = false;
         /// The terminal sends Ctrl-C to the program too; other signals come only here.
         fn on(sig: std.posix.SIG) callconv(.c) void {
-            if (sig != .INT) std.posix.kill(child, sig) catch {};
+            if (sig != .INT or !typed) std.posix.kill(child, sig) catch {};
+        }
+        /// Whether Ctrl-C in the terminal `fd` comes to this program and to those that it starts.
+        fn inFront(fd: c_int) bool {
+            const linux = std.os.linux;
+            if (@import("builtin").os.tag != .linux) return c.tcgetpgrp(fd) == c.getpgrp();
+            var group: linux.pid_t = 0;
+            return linux.errno(linux.tcgetpgrp(fd, &group)) == .SUCCESS and group == linux.getpgid(0);
+        }
+        const c = struct {
+            extern "c" fn tcgetpgrp(c_int) c_int;
+            extern "c" fn getpgrp() c_int;
+        };
+        /// Passes signals on to a program, or to none any more.
+        fn with(id: ?std.posix.pid_t) void {
+            if (id) |x| child = x;
+            typed = for (0..3) |fd| {
+                if (inFront(@intCast(fd))) break true;
+            } else false;
+            const act: std.posix.Sigaction = .{ .handler = .{ .handler = if (id == null) std.posix.SIG.DFL else on }, .mask = std.posix.sigemptyset(), .flags = std.posix.SA.RESTART };
+            for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |s| std.posix.sigaction(s, &act, null);
         }
     };
 

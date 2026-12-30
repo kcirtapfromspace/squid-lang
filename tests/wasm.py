@@ -194,6 +194,27 @@ fn main() !io !alloc !thread {
     if code != 134 or out != "140005\n" or "out of memory" not in err:
         bad.append(f"wasm sizes: exit {code}, out={out!r}, err={err!r}")
 
+    # A trap in a channel names the line of the program
+    f = tmp / "channel.sq"
+    f.write_text('''import "std/env"
+import "std/task"
+
+fn main() !io !proc !alloc !thread !panic {
+    assert(true)
+    let c: task.Channel(i64) = task.Channel.new(1)
+    if env.args().is_empty() {
+        let _ = c.send(1)
+        let _ = c.send(2)
+    }
+    print(c.receive_within((-1.0).sqrt()))
+    print(c.receive())
+}
+''')
+    for args, line in ([], "9:17"), (["wait"], "12:11"):
+        code, out, err = run([SQUIDC, "run", "--target", "wasm", str(f), "--", *args], timeout=20)
+        if code != 134 or f"channel.sq:{line}: trap: cannot " not in err or out != (".none\n" if args else ""):
+            bad.append(f"wasm channel: exit {code}, out={out!r}, err={err!r}")
+
     # Tests go on after one that traps
     f = tmp / "after.sq"
     f.write_text('test "a" { assert_eq(1, 2) }\ntest "b" { let xs: Vec(i64) = []\n    assert_eq(xs[3], 1) }\ntest "c" { assert(true) }\n')
@@ -219,12 +240,25 @@ fn main() !io !fs !alloc -> Result(unit) {
     if (code, out) != (0, ".err(.is_directory)\n.err(.not_empty)\n.ok\n"):
         bad.append(f"wasm folders: exit {code}, out={out!r}, err={err!r}")
 
+    # What a Mac refuses is refused, whatever it is
+    if sys.platform == "darwin":
+        f = tmp / "locked.sq"
+        f.write_text('import "std/fs"\n\nfn main() !io !fs !alloc { print(fs.remove("locked").map_err(|e| e.kind)) }\n')
+        (tmp / "locked").write_text("x")
+        subprocess.run(["chflags", "uchg", str(tmp / "locked")], check=True)
+        try:
+            code, out, err = run([SQUIDC, "run", "--target", "wasm", str(f)], cwd=tmp)
+            if (code, out) != (0, ".err(.denied)\n"):
+                bad.append(f"wasm locked file: exit {code}, out={out!r}, err={err!r}")
+        finally:
+            subprocess.run(["chflags", "nouchg", str(tmp / "locked")], check=True)
+
     return bad
 
 
 def test_errors_and_warnings(tmp):
     bad = []
-    for mod in ["http", "net", "sqlite", "gzip", "proc"]:
+    for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws"]:
         f = tmp / f"bad_{mod}.sq"
         f.write_text(f'import "std/{mod}"\n\nfn main() {{}}\n')
         for tgt in ["wasm", "web"]:
@@ -233,6 +267,16 @@ def test_errors_and_warnings(tmp):
             codes = [(d["span"]["line"], d["code"], d["message"]) for d in diags]
             if code != 1 or not any(c == "TGT_UNSUPPORTED" and f"std/{mod}" in m and ln == 1 for ln, c, m in codes):
                 bad.append(f"bad_{mod} ({tgt}): exit {code}, diags={codes}, err={err}")
+
+    # A library of the system
+    f = tmp / "bad_lib.sq"
+    f.write_text('extern fn cos(x: f64) !ffi -> f64 from "m"\nextern fn foo(x: i64) !ffi -> i64 from "foo"\n\nfn main() {}\n')
+    for tgt, want in [("wasm", ["TGT_UNSUPPORTED"]), ("web", ["TGT_UNSUPPORTED"]), ("native", [])]:
+        args = [] if tgt == "native" else ["--target", tgt]
+        code, out, err = run([SQUIDC, "check", *args, "--json", str(f)])
+        got = [d["code"] for l in out.splitlines() for d in [json.loads(l)] if d["severity"] == "error" and d["span"]["line"] == 2]
+        if got != want:
+            bad.append(f"bad_lib ({tgt}): exit {code}, {got}, {out}{err}")
 
     # task.spawn refused
     f = tmp / "bad_spawn.sq"
@@ -283,6 +327,7 @@ def test_web_from_node(tmp):
     lib = tmp / "web_lib.sq"
     lib.write_text(
         '''import "std/fs"
+import "std/io"
 import "std/rand"
 import "std/task"
 import "std/time"
@@ -299,6 +344,13 @@ pub fn greet(name: str) !io !alloc -> str {
 pub fn ints(a: i64, b: u64, c: i32, d: u32, e: i8, f: u8) -> i64 {
     a + b.wrap_i64() + c.to_i64() + d.to_i64() + e.to_i64() + f.to_i64()
 }
+
+pub fn say_and_trap() !io !panic {
+    print("before")
+    panic("the reason")
+}
+/// The first half of a letter.
+pub fn half() !io !alloc { let _ = io.write_bytes([195]) }
 
 pub fn echo_u32(x: u32) -> u32 { x }
 pub fn echo_u64(x: u64) -> u64 { x }
@@ -437,7 +489,16 @@ assert.equal(d.echo_u32(3), 3);
 const e1 = await loadApp({ print: () => { throw new RangeError("mine"); } });
 assert.throws(() => e1.greet("x"), (e) => e instanceof RangeError && e.message === "mine");
 assert.equal(e1.echo_u32(3), 3);
+assert.throws(() => e1.say_and_trap(), /panic: the reason/);
+assert.throws(() => e1.echo_u32(3), /module has trapped: .*the reason/s);
 assert.throws(() => a.greet("\\ud800"), /half a character/);
+
+// Half a letter does not go on into the next call
+const outH = [];
+const h = await loadApp({ print: s => outH.push(s), wasm: new URL("./app.wasm", import.meta.url).href });
+h.half();
+h.greet("x");
+assert.equal(outH.join(""), "\\ufffdhello x\\nerr x\\n");
 const before = Date.now();
 a.nap(0.3);
 assert.ok(Date.now() - before >= 299);
@@ -512,6 +573,8 @@ const cli = await loadCli({ print: s => cliOut.push(s) });
 assert.equal(cli.ping(), "pong");
 assert.equal(cli.main(["one", "two"]), 3);
 assert.equal(cliOut.join(""), 'args=["one", "two"]\\n');
+assert.throws(() => cli.main(["a\\0b"]), /cannot contain the character 0/);
+assert.equal(cli.main(), 3);
 
 // examples/web markdown renderer
 const md = await loadMd();

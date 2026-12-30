@@ -104,13 +104,19 @@ writes the addresses into a file that `profile.zig` reads afterwards, so a progr
 
 ## Locks and the server
 
-`Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: at most two threads spin for 40 µs, the others sleep, and
-once in a millisecond the one that has waited longest gets the lock. The server has one thread that accepts
-and gives each connection to a worker, which waits for all of its own with one kqueue or epoll. `http_plan`
-decides how many workers have connections: all of them, unless there are more than ten thousand small
-requests a second. Then few busy threads often do more than many that wake each other, so it tries for 0.3 s
-what fewer do, or more, and keeps that if it is better. Each attempt that fails makes the next one rarer.
-A worker that has been in a handler for 20 ms loses its other connections to one that is free.
+`Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: about two threads spin for 40 µs, the others sleep, and
+once in a millisecond the one that has waited longest gets the lock.
+
+The server has one thread that accepts and gives each connection to a worker, which waits for all of its own
+with one kqueue or epoll. `http_plan` decides how many workers have connections: all of them, unless there are
+more than ten thousand small requests a second. Then few busy threads often do more than many that wake each
+other, so it tries for 0.4 s at a time how it goes with fewer, or with more. Fewer stay if they do as much, more
+if they do 3% more. When the load changes much, it tries at once what all of them do. Each attempt that fails
+makes the next one of its kind rarer, up to one in ten seconds.
+
+Every 50 ms a worker looks for others that have been busy for 20 ms, in a handler by now, and takes over their
+other connections. When the server stops, it still answers what has come, says `Connection: close`, and gives
+downloads and WebSockets ten seconds.
 
 `http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
 thread owns it. `std/ws` is built on that. A thread costs little while it waits: a thousand open sockets take

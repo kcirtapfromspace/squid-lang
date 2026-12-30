@@ -70,6 +70,9 @@ pub const Profile = struct {
         try p.symbolize(own.keys(), bin, tmp);
         it = .{ .data = data[0..end] };
         while (it.next()) |r| if (r.head.kind != .name) try p.add(r);
+        // One that is killed in its first hundredth of a second had no time to say how long it ran.
+        if (p.head.cpu <= 0) p.head.cpu = seconds(p.totals[0]);
+        if (p.head.end <= p.head.start) p.head.end = p.head.start + p.head.cpu;
         // Some systems take fewer samples than asked, so each stands for more.
         if (p.totals[0] > 0 and p.head.cpu > 0) p.scale = p.head.cpu / seconds(p.totals[0]);
     }
@@ -153,7 +156,7 @@ pub const Profile = struct {
                 continue;
             }
             const at = lines.next() orelse break;
-            if (i < own.len) try here.append(p.a, try p.frame(l, std.mem.sliceTo(at, ' ')));
+            if (i < own.len) try here.append(p.a, try p.frame(l, at[0 .. std.mem.indexOf(u8, at, " (discriminator") orelse at.len]));
         }
     }
 

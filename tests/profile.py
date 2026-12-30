@@ -8,8 +8,15 @@ SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 
 WORK = """
 import "std/env"
+import "std/proc"
 import "std/task"
 import "std/time"
+
+extern fn fork() !ffi -> i32 from "c"
+extern fn getpid() !ffi -> i32 from "c"
+extern fn kill(id: i32, sig: i32) !ffi -> i32 from "c"
+
+fn forty(i: i64) !alloc -> i64 { "${i}".repeat(40000 / "${i}".len()).len() }
 
 fn heavy(n: i64) -> i64 {
     let x = 1
@@ -31,7 +38,7 @@ fn names(n: i64) !alloc -> i64 {
     all.len() + copy.len()
 }
 
-fn main() !io !proc !alloc !thread !time !panic -> i64 {
+fn main() !io !proc !alloc !thread !time !panic !ffi -> i64 {
     match env.args() {
         ["trap"] => {
             print(heavy(100000000))
@@ -43,6 +50,25 @@ fn main() !io !proc !alloc !thread !time !panic -> i64 {
             for _ in 0..4 { ts.push(task.spawn(|| m.with(|mut x| { x += 1
                 time.sleep(0.1) }))) }
             for t in ts { t.join() }
+        }
+        ["threads"] => for i in 0..200 { let _ = task.spawn(|| forty(i)).join() }
+        // Whoever forks has two processes that write.
+        ["fork"] => {
+            print(heavy(100000000))
+            if fork() == 0 {
+                print(names(300000))
+                return 0
+            }
+            time.sleep(0.2)
+            let _ = kill(getpid(), 15)
+        }
+        ["soon"] => {
+            print(heavy(1000000))
+            let _ = kill(getpid(), 9)
+        }
+        ["exit"] => {
+            print(heavy(10000000))
+            proc.exit(5)
         }
         // The C compiler must not take it for a loop that ends.
         ["forever"] => while true { if heavy(1000000) == -1 { print(1) } }
@@ -57,13 +83,17 @@ fn main() !io !proc !alloc !thread !time !panic -> i64 {
 
 
 def profile(source, *args, before=(), code=7):
-    r = subprocess.run([SQUIDC, "profile", *before, source, "--", *args], capture_output=True, text=True, timeout=120)
+    r = subprocess.run([SQUIDC, "profile", *before, source, "--", *args], capture_output=True, text=True, timeout=120, env=ENV)
     assert r.returncode == code, r
     return r
 
 
+ENV = dict(os.environ)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        ENV["SQUID_CACHE"] = os.path.join(tmp, "cache")
         source, folded = Path(tmp, "work.sq"), Path(tmp, "folded")
         source.write_text(WORK)
         lines = WORK.split("\n")
@@ -99,12 +129,31 @@ def main():
         # However it ends.
         r = profile(source, "trap", code=134)
         assert "panic: on purpose" in r.stderr and "heavy" in r.stderr, r.stderr
-        with subprocess.Popen([SQUIDC, "profile", source, "--", "forever"], stderr=subprocess.PIPE, text=True) as p:
-            time.sleep(2)
-            p.send_signal(signal.SIGTERM)
-            text = p.stderr.read()
-            assert p.wait(timeout=20) == 128 + signal.SIGTERM and "heavy" in text, text
-        left = [x for x in Path(os.environ.get("SQUID_CACHE", tmp)).rglob("program.[0-9]*")]
+        for sig in signal.SIGTERM, signal.SIGINT:
+            # As from a script, where no terminal tells the program as well.
+            with subprocess.Popen([SQUIDC, "profile", source, "--", "forever"], stderr=subprocess.PIPE, text=True, env=ENV, start_new_session=True) as p:
+                time.sleep(1.5)
+                p.send_signal(sig)
+                text = p.stderr.read()
+                assert p.wait(timeout=20) == 128 + sig and "heavy" in text, text
+        def report(what, code):
+            text = profile(source, what, before=["--json"], code=code).stdout
+            return json.loads(text[text.index("{"):])
+
+        p = report("soon", 137)
+        assert not p["functions"] or p["seconds"] >= p["cpu_seconds"] * 0.99 > 0, p
+        p = report("exit", 5)
+        assert 0 < p["cpu_seconds"] <= p["seconds"] * 1.01, p
+        # The other process does not write into the profile of this one.
+        p = report("fork", 143)
+        f = {x["name"]: x for x in p["functions"]}
+        assert "names" not in f and f["heavy"]["total"] > 0.9 * p["cpu_seconds"] > 0.05, p
+        # Threads that end soon count as well: 200 of them ask for 40 kB each.
+        p = json.loads(profile(source, "threads", before=["--json"]).stdout)
+        assert 5e6 < sum(x["bytes"] for x in p["allocations"] if x["line"] == line("fn forty")) < 11e6, p["allocations"]
+
+        assert "there is no folder" in profile(source, "exit", before=["--folded", os.path.join(tmp, "no", "folder")], code=2).stderr
+        left = [x for x in Path(ENV["SQUID_CACHE"]).rglob("program.[0-9]*")]
         assert not left, left
     print("the profiler finds what it should")
 
