@@ -12,8 +12,13 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
 - New effects `db` and `thread`; `!any` for callbacks.
 - WebAssembly: `--target wasm` for WASI, `--target web` for browsers and Node, with types for TypeScript.
 - `squidc profile`: time by function and line, memory, copies and waiting for locks; `--folded` for flame graph viewers.
-- A library of 48 modules: files, processes, HTTP(S) client and server, WebSockets, TCP with TLS, mail, SQLite, PostgreSQL, Redis,
-  JSON, YAML, XML, TOML, CSV, CBOR, MessagePack, protobuf, zip, tar, time zones, cron, regular expressions, hashes and more.
+- A library of 100 modules: files, processes, HTTP(S) client and server, WebSockets, TCP with TLS, mail, SQLite, PostgreSQL, Redis, two dozen
+  data formats, compression, cryptography, pictures, PDF, terminal programs, MCP, big numbers, time zones, regular expressions and more.
+- `evals/`: speed, safety, compression and hostile input, against Rust, Zig, Python, Blood and C. It found and removed a way to choose
+  map keys that collide.
+- `<<` on a signed number stops the program when a bit does not fit. On an unsigned number it drops the bit, as before.
+- Faster: maps, JSON, sorting, reading and writing of numbers, loops over the words and lines of a text, regular expressions, which now build
+  their automaton while they search. The compiler builds large programs in parts, three times as fast, and only what changed.
 - `squidc prove`: which contracts and which of the language's own checks can never fail, without running anything. `proved` on a
   function keeps it so. `invariant` for loops, `old(x)` for what a value was before. A small kernel checks every proof.
 - Tests with inputs: `test "name" (xs: Vec(i64)) { ... }` runs with a hundred of them and makes a failing one small.

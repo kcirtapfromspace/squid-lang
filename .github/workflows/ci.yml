@@ -30,12 +30,12 @@ jobs:
         with:
           version: 0.16.0
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm python3-markdown-it
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm lz4 zstd brotli xz-utils file python3-markdown-it && python3 -m pip install --break-system-packages cryptography
       - if: runner.os == 'macOS'
         run: |
-          brew install libpq postgresql@17
+          brew install libpq postgresql@17 lz4 zstd brotli xz
           echo "$(brew --prefix postgresql@17)/bin" >> "$GITHUB_PATH"
-          python3 -m pip install --break-system-packages markdown-it-py
+          python3 -m pip install --break-system-packages markdown-it-py cryptography
       - run: zig build
       - if: matrix.part == 'all'
         run: zig build test && python3 tests/all.py

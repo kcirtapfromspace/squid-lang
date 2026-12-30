@@ -72,12 +72,23 @@ squidc doc std/http       # what a module offers
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
 
-48 modules come with it. `std/http` serves and asks, `std/ws` does WebSockets, `std/sqlite` and `std/postgres` give
-rows as structs, `std/redis` and `std/mail` speak TLS, and there are readers and writers for JSON, YAML, XML, TOML, CSV,
-CBOR, MessagePack, protobuf, zip and tar. `squidc doc` lists them.
+100 modules come with it; `squidc doc` lists them.
+
+- **Web and services**: HTTP client and server, WebSockets, server-sent events, JSON-RPC, MCP for language models, mail, JWT, one-time
+  passwords, OpenTelemetry, metrics, retries, rate limits, schedules.
+- **Data**: SQLite, PostgreSQL, Redis, a key-value store in one file, a safe way to put SQL together; JSON and its schemas, YAML, XML, TOML,
+  CSV, CBOR, MessagePack, protobuf, Parquet, GGUF.
+- **Compression and cryptography**: gzip, LZ4, Snappy, Zstandard, Brotli, XZ, zip, tar; ChaCha20-Poly1305, X25519, Ed25519, Argon2id, BLAKE3.
+- **Pictures, sound, documents**: PNG, JPEG, SVG, TrueType, PDF, diagrams, WAV, a Fourier transform.
+- **Numbers and text**: big integers, fractions, decimals, matrices, statistics, graphs, sketches, regular expressions, Unicode.
+- **Terminal and system**: programs on the whole screen, a Git reader, ELF and Mach-O, files, processes, time zones, cron.
+
 `examples/` has a web service with a database, a Markdown converter and a load generator.
 
 ## How it holds up
+
+[`evals/`](evals/README.md) tries to show that Squid is not what it says, next to Rust, Zig, Python, Blood and C: speed, 33 mistakes,
+hostile input. Losses stay in: three of the mistakes go unnoticed in Squid too.
 
 Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-O` and overflow checks:
 

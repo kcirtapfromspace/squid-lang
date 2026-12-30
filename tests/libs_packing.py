@@ -1,5 +1,6 @@
 """Independent checks for packing standard library modules. Run after zig build."""
 from pathlib import Path
+import importlib.util
 import os
 import random
 import shutil
@@ -2315,6 +2316,7 @@ fn main() !alloc !fs !panic -> Result(unit) {{
     )
 
 
+NEEDS = {"lz4": ["lz4"], "zstd": ["zstd"], "brotli": ["brotli"], "xz": ["xz"], "crypto": ["py:cryptography"], "binfmt": ["otool", "nm", "file", "ar"], "git": ["git"]}
 TESTS = {
     "lz4": test_lz4,
     "snappy": test_snappy,
@@ -2342,4 +2344,7 @@ if __name__ == "__main__":
     selected = sys.argv[1:] or list(TESTS.keys())
     with tempfile.TemporaryDirectory(dir="tmp") as folder:
         for name in selected:
-            TESTS[name](folder)
+            # The programs to compare with are not everywhere. CI has all but otool.
+            lacks = [x for x in NEEDS.get(name, []) if not (importlib.util.find_spec(x[3:]) if x.startswith("py:") else shutil.which(x))]
+            if lacks: print(f"{name}: left out, there is no {', '.join(lacks)} here")
+            else: TESTS[name](folder)
