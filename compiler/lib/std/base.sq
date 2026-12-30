@@ -1,0 +1,257 @@
+/// RFC 4648 Base32, Crockford numerals, Bitcoin Base58, Git Base85 (RFC 1924 alphabet),
+/// DWARF LEB128 and Protocol Buffers ZigZag.
+/// With `import "std/base"`, `let text = base.base32("foo".bytes())` gives MZXW6===.
+/// No checksums, Ascii85 or whitespace. Varints must be minimal and occupy the entire input.
+
+//! Binary-to-text encodings.
+const A32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const A58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+const A85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+
+/// Malformed encoding or size limit.
+pub struct BaseError { message: str }
+
+/// Diagnostic.
+pub fn BaseError.show(self: BaseError) -> str { self.message }
+fn bad() -> BaseError { BaseError { message: "invalid digit, length, padding or overflow" } }
+
+fn digit(alphabet: str, b: u8) -> Result(i64, BaseError) {
+    for i in 0..alphabet.len() { if alphabet.byte(i) == b { return .ok(i) } }
+    .err(bad())
+}
+
+/// Uppercase with required padding.
+pub fn base32(data: Vec(u8)) !alloc -> str {
+    let bits: u32 = 0
+    let left = 0
+    let out: Vec(u8) = []
+    for x in data invariant 0 <= left && left < 5 {
+        bits = (bits << 8) | x.to_u32()
+        left += 8
+        while left >= 5 invariant 0 <= left && left <= 12 {
+            left -= 5
+            out.push(A32.byte(((bits >> left) & 31).to_i64()))
+        }
+    }
+    if left > 0 { out.push(A32.byte(((bits << (5 - left)) & 31).to_i64())) }
+    while out.len() % 8 != 0 { out.push('=') }
+    str.from_utf8_lossy(out)
+}
+
+/// Strict uppercase RFC 4648, including zero pad bits.
+pub fn from_base32(text: str) !alloc -> Result(Vec(u8), BaseError) {
+    if text.len() % 8 != 0 { return .err(bad()) }
+    let out: Vec(u8) = []
+    let bits: u32 = 0
+    let left = 0
+    for i in 0..text.len() invariant 0 <= left && left < 8 {
+        if text.byte(i) == '=' { break }
+        bits = (bits << 5) | digit(A32, text.byte(i))?.to_u32()
+        left += 5
+        if left >= 8 {
+            left -= 8
+            out.push((bits >> left).wrap_u8())
+        }
+    }
+    if base32(out) != text { return .err(bad()) }
+    .ok(out)
+}
+
+/// Unsigned integer in Crockford's alphabet, without check digit.
+pub fn crockford(x: u64) !alloc -> str {
+    let n = x
+    let out: Vec(u8) = []
+    while true {
+        out.push(CROCK.byte((n & 31).to_i64()))
+        n = n >> 5
+        if n == 0 { break }
+    }
+    out.reverse()
+    str.from_utf8_lossy(out)
+}
+
+/// Ignore hyphens, fold case, O to zero and I/L to one.
+pub fn from_crockford(text: str) -> Result(u64, BaseError) {
+    let n: u64 = 0
+    let any = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' { continue }
+        if b >= 'a' && b <= 'z' { b -= 32 }
+        if b == 'O' { b = '0' }
+        if b == 'I' || b == 'L' { b = '1' }
+        if (n >> 59) != 0 { return .err(bad()) }
+        n = (n << 5) | digit(CROCK, b)?.to_u64()
+        any = true
+    }
+    if !any { return .err(bad()) }
+    .ok(n)
+}
+
+fn convert(xs: Vec(u8), source: i64, target: i64) !alloc -> Vec(u8) requires 2 <= source && source <= 256 && 2 <= target && target <= 256 {
+    let out: Vec(u8) = []
+    let zeros = 0
+    for x in xs {
+        if x == 0 && out.len() == 0 {
+            zeros += 1
+            continue
+        }
+        let c = x.to_i64()
+        for i in 0..out.len() {
+            c += out[i].to_i64() * source
+            out[i] = (c % target).to_u8()
+            c /= target
+        }
+        while c > 0 {
+            out.push((c % target).to_u8())
+            c /= target
+        }
+    }
+    for _ in 0..zeros { out.push(0) }
+    out.reverse()
+    out
+}
+
+/// Bitcoin alphabet, preserving leading zeros. Quadratic, limited to 4096 bytes.
+pub fn base58(data: Vec(u8)) !alloc -> Result(str, BaseError) {
+    if data.len() > 4096 { return .err(BaseError { message: "Base58 exceeds 4096 bytes" }) }
+    .ok(str.from_utf8_lossy(convert(data, 256, 58).map(|d| A58.byte(d.to_i64()))))
+}
+
+/// Decode up to 4096 bytes, without checksum.
+pub fn from_base58(text: str) !alloc -> Result(Vec(u8), BaseError) {
+    if text.len() > 5600 { return .err(BaseError { message: "Base58 text too long" }) }
+    let ds: Vec(u8) = []
+    for i in 0..text.len() { ds.push(digit(A58, text.byte(i))?.to_u8()) }
+    let out = convert(ds, 58, 256)
+    if out.len() > 4096 { return .err(BaseError { message: "Base58 exceeds 4096 bytes" }) }
+    .ok(out)
+}
+
+/// Four big-endian bytes per five digits. Short final group, no padding.
+pub fn base85(data: Vec(u8)) !alloc -> str {
+    let out: Vec(u8) = []
+    let i = 0
+    while i < data.len() {
+        let n = if data.len() - i < 4 { data.len() - i } else { 4 }
+        let x = 0
+        for j in 0..4 { x = x * 256 + (data.get(i + j) ?? 0).to_i64() }
+        let power = 52200625
+        for _ in 0..n + 1 {
+            out.push(A85.byte((x / power) % 85))
+            power /= 85
+        }
+        i += n
+    }
+    str.from_utf8_lossy(out)
+}
+
+/// Reject overflow and noncanonical short groups.
+pub fn from_base85(text: str) !alloc -> Result(Vec(u8), BaseError) {
+    if text.len() % 5 == 1 { return .err(bad()) }
+    let out: Vec(u8) = []
+    let i = 0
+    while i < text.len() {
+        let n = if text.len() - i < 5 { text.len() - i } else { 5 }
+        let x = 0
+        for j in 0..5 {
+            let d = if j < n { digit(A85, text.byte(i + j))? } else { 84 }
+            x = x * 85 + d
+        }
+        if x > 4294967295 { return .err(bad()) }
+        for j in 0..n - 1 { out.push((x >> (24 - 8 * j)).wrap_u8()) }
+        i += n
+    }
+    if base85(out) != text { return .err(bad()) }
+    .ok(out)
+}
+
+/// Unsigned LEB128.
+pub fn leb(x: u64) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    let n = x
+    while n >= 128 {
+        out.push(n.wrap_u8() | 128)
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+    out
+}
+
+fn decode(data: Vec(u8), signed: bool) -> Result(u64, BaseError) {
+    if data.len() == 0 || data.len() > 10 { return .err(bad()) }
+    let n: u64 = 0
+    for i, b in data {
+        let last = i == data.len() - 1
+        if last != (b < 128) { return .err(bad()) }
+        if i == 9 && b != 0 && b != (if signed { 127 } else { 1 }) { return .err(bad()) }
+        n = n | ((b & 127).to_u64() << (7 * i))
+        if last && signed && b >= 64 && i < 9 {
+            let zero: u64 = 0
+            n = n | ((~zero) << (7 * (i + 1)))
+        }
+    }
+    .ok(n)
+}
+
+/// Exactly one unsigned LEB128 integer.
+pub fn from_leb(data: Vec(u8)) !alloc -> Result(u64, BaseError) {
+    let x = decode(data, false)?
+    if leb(x) != data { return .err(bad()) }
+    .ok(x)
+}
+
+/// Signed LEB128.
+pub fn sleb(x: i64) !alloc -> Vec(u8) {
+    let n = x
+    let out: Vec(u8) = []
+    while n < -64 || n > 63 {
+        out.push(n.wrap_u8() | 128)
+        n = n.div_floor(128)
+    }
+    out.push(n.wrap_u8() & 127)
+    out
+}
+
+/// Exactly one signed LEB128 integer.
+pub fn from_sleb(data: Vec(u8)) !alloc -> Result(i64, BaseError) {
+    let x = decode(data, true)?.wrap_i64()
+    if sleb(x) != data { return .err(bad()) }
+    .ok(x)
+}
+
+/// ZigZag signed to unsigned, for use with leb.
+pub fn zigzag(x: i64) -> u64 {
+    let v = x.wrap_u64() << 1
+    if x < 0 { ~v } else { v }
+}
+
+/// Inverse ZigZag.
+pub fn unzigzag(x: u64) -> i64 {
+    let v = x >> 1
+    if (x & 1) == 1 { (~v).wrap_i64() } else { v.to_i64() }
+}
+
+test "vectors" {
+    assert_eq(base32("foobar".bytes()), "MZXW6YTBOI======")
+    assert_eq(base58("Hello World".bytes())?, "JxF12TrwUP45BMd")
+    assert_eq(from_crockford("o-iL")?, 33)
+    assert_eq(leb(624485), [229, 142, 38])
+    assert_eq(sleb(-624485), [155, 241, 89])
+    if let .ok(_) = from_leb([128, 0]) { assert(false) }
+}
+
+test "round trips" (xs: Vec(u8), x: i64, s: str) {
+    assert_eq(from_base32(base32(xs))?, xs)
+    assert_eq(from_base85(base85(xs))?, xs)
+    if xs.len() <= 4096 { assert_eq(from_base58(base58(xs)?)?, xs) }
+    assert_eq(unzigzag(from_leb(leb(zigzag(x)))?), x)
+    assert_eq(from_sleb(sleb(x))?, x)
+    assert_eq(from_crockford(crockford(x.wrap_u64()))?, x.wrap_u64())
+    let _ = from_base32(s)
+    let _ = from_base85(s)
+    let _ = from_base58(s)
+    let _ = from_sleb(xs)
+    let _ = from_leb(xs)
+}

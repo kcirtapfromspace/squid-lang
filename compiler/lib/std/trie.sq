@@ -1,0 +1,191 @@
+/// UTF-8 prefix trees and longest-prefix routing (RFC 4632 and RFC 4291).
+/// With `import "std/trie"`, `let names = trie.new<i64>()` indexes integer values.
+/// Text is case sensitive without normalization. No IPv6 zones, brackets or embedded dotted quads.
+
+//! Prefix trees.
+struct Node(T) { children: HashMap(u8, i64) = HashMap.new(), entry: Option(Entry(T)) = .none }
+
+/// A matched key and its value.
+pub struct Entry(T) { key: str, value: T }
+
+/// Prefix map. Nodes use flat storage even for deep keys.
+pub struct Trie(T) { _nodes: Vec(Node(T)), _len: i64 = 0 }
+
+/// Empty prefix map.
+pub fn new<T>() !alloc -> Trie(T) { Trie { _nodes: [Node {}] } }
+
+/// Insert or replace. The empty key matches everything.
+pub fn Trie.insert<T>(mut self: Trie(T), key: str, value: T) !alloc {
+    let u = 0
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if let .some(v) = self._nodes[u].children.get(c) { u = v } else {
+            let j = self._nodes.len()
+            self._nodes[u].children.insert(c, j)
+            self._nodes.push(Node {})
+            u = j
+        }
+    }
+    if let .none = self._nodes[u].entry { self._len += 1 }
+    self._nodes[u].entry = .some(Entry { key, value })
+}
+
+/// Longest stored prefix of text.
+pub fn Trie.longest<T>(self: Trie(T), text: str) -> Option(Entry(T)) {
+    let u = 0
+    let best = self._nodes[0].entry
+    for i in 0..text.len() {
+        let .some(v) = self._nodes[u].children.get(text.byte(i)) else { break }
+        u = v
+        if let .some(e) = self._nodes[u].entry { best = .some(e) }
+    }
+    best
+}
+
+/// All entries starting with prefix, in ascending byte order.
+pub fn Trie.with_prefix<T>(self: Trie(T), prefix: str) !alloc -> Vec(Entry(T)) {
+    let .some(u) = self.find_node(prefix) else { return [] }
+    let stack = [u]
+    let out: Vec(Entry(T)) = []
+    while let .some(i) = stack.pop() {
+        if let .some(e) = self._nodes[i].entry { out.push(e) }
+        let keys = self._nodes[i].children.keys()
+        keys.sort()
+        while let .some(c) = keys.pop() { stack.push(self._nodes[i].children[c]) }
+    }
+    out
+}
+
+/// Invalid address or prefix length.
+pub struct RouteError { message: str }
+
+/// Diagnostic.
+pub fn RouteError.show(self: RouteError) -> str { self.message }
+
+fn decimal(s: str) -> Option(i64) {
+    if s.len() == 0 || s.len() > 3 || (s.len() > 1 && s.starts_with("0")) { return .none }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .none } }
+    s.to_i64()
+}
+
+fn binary(x: u64, n: i64) !alloc -> str requires n == 8 || n == 16 {
+    let out = ""
+    for i in 0..n { out += if ((x >> (n - 1 - i)) & 1) == 0 { "0" } else { "1" } }
+    out
+}
+
+fn groups(s: str) !alloc -> Option(str) {
+    let out = ""
+    if s != "" {
+        for g in s.split(":") {
+            if g.len() > 4 { return .none }
+            out += binary(g.hex_to_u64()?, 16)
+        }
+    }
+    .some(out)
+}
+
+fn address(s: str) !alloc -> Option(str) {
+    if s.len() > 39 { return .none }
+    if s.contains(":") {
+        let halves = s.split("::")
+        if halves.len() == 1 {
+            let bits = groups(s)?
+            if bits.len() != 128 { return .none }
+            return .some("6" + bits)
+        }
+        let [a, b] = halves else { return .none }
+        let l = groups(a)?
+        let r = groups(b)?
+        let missing = 128 - l.len() - r.len()
+        if missing <= 0 || missing > 128 { return .none }
+        return .some("6" + l + "0".repeat(missing) + r)
+    }
+    let fields = s.split(".")
+    if fields.len() != 4 { return .none }
+    let out = "4"
+    for f in fields {
+        let x = decimal(f)?
+        if x < 0 || x > 255 { return .none }
+        out += binary(x.to_u64(), 8)
+    }
+    .some(out)
+}
+
+/// CIDR table, one independent root per address family.
+pub struct Routes(T) { _tree: Trie(T) }
+
+/// Empty routing table.
+pub fn routes<T>() !alloc -> Routes(T) { Routes { _tree: new<T>() } }
+
+/// Insert or replace a network such as 2001:db8::/32. Host bits are ignored.
+pub fn Routes.insert<T>(mut self: Routes(T), network: str, value: T) !alloc -> Result(unit, RouteError) {
+    let bad = RouteError { message: "invalid CIDR network" }
+    if network.len() > 43 { return .err(bad) }
+    let [ip, length] = network.split("/") else { return .err(bad) }
+    let .some(key) = address(ip) else { return .err(bad) }
+    let .some(n) = decimal(length) else { return .err(bad) }
+    if n < 0 || n >= key.len() { return .err(bad) }
+    self._tree.insert(key[..n + 1], value)
+    .ok
+}
+
+/// Best route for a plain IPv4 or IPv6 address, none when unrouted.
+pub fn Routes.lookup<T>(self: Routes(T), ip: str) !alloc -> Result(Option(T), RouteError) {
+    let .some(key) = address(ip) else { return .err(RouteError { message: "invalid IP address" }) }
+    if let .some(e) = self._tree.longest(key) { return .ok(.some(e.value)) }
+    .ok(.none)
+}
+
+fn Trie.find_node<T>(self: Trie(T), key: str) -> Option(i64) {
+    let u = 0
+    for i in 0..key.len() { u = self._nodes[u].children.get(key.byte(i))? }
+    .some(u)
+}
+/// Number of stored keys.
+pub fn Trie.len<T>(self: Trie(T)) -> i64 { self._len }
+/// Look up an exact key.
+pub fn Trie.get<T>(self: Trie(T), key: str) -> Option(T) {
+    let u = self.find_node(key)?
+    .some(self._nodes[u].entry?.value)
+}
+
+/// Remove an exact key, keeping prefix nodes for reuse.
+pub fn Trie.remove<T>(mut self: Trie(T), key: str) !alloc -> Option(T) {
+    let u = self.find_node(key)?
+    let e = self._nodes[u].entry?
+    self._nodes[u].entry = .none
+    self._len -= 1
+    .some(e.value)
+}
+
+test "exact keys" {
+    let t = new<i64>()
+    t.insert("é", 1)
+    t.insert("a", 2)
+    t.insert("", 3)
+    assert_eq(t.with_prefix("").map(|e| e.key), ["", "a", "é"])
+    assert_eq(t.remove("a"), .some(2))
+    assert_eq(t.get("a"), .none)
+    assert_eq(t.len(), 2)
+}
+
+test "two defaults" {
+    let r = routes<i64>()
+    r.insert("::/0", 6)?
+    r.insert("0.0.0.0/0", 4)?
+    r.insert("2001:db8::/32", 1)?
+    assert_eq(r.lookup("2001:0DB8:0:0:0:0:0:1")?, .some(1))
+    assert_eq(r.lookup("::1")?, .some(6))
+    assert_eq(r.lookup("127.0.0.1")?, .some(4))
+}
+
+test "unicode" (s: str) {
+    let t = new<i64>()
+    t.insert(s, 1)
+    assert_eq(t.with_prefix(s).len(), 1)
+    assert_eq(t.longest(s + "!"), .some(Entry { key: s, value: 1 }))
+    let r = routes<i64>()
+    let _ = r.insert(s, 1)
+    let _ = r.lookup(s)
+}

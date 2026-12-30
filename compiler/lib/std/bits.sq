@@ -1,0 +1,113 @@
+/// Sparse bit sets using Boolean algebra on 64-bit words.
+/// With `import "std/bits"`, `let flags = bits.new()` gives an empty set.
+/// Members are u32. Only nonempty words take space.
+
+//! Sparse bit sets.
+import "std/ordered"
+
+/// A set of unsigned 32-bit integers.
+pub struct Set { _words: ordered.Map(i64, u64) }
+
+/// An empty set.
+pub fn new() -> Set { Set { _words: ordered.map<i64, u64>() } }
+
+fn mask(x: u32) -> u64 ensures result != 0 {
+    let one: u64 = 1
+    one << (x.to_i64() % 64)
+}
+
+fn Set.word(self: Set, i: i64) -> u64 { self._words.get(i) ?? 0 }
+
+/// Include x.
+pub fn Set.insert(mut self: Set, x: u32) !alloc {
+    let i = x.to_i64() / 64
+    let w = self.word(i)
+    self._words.insert(i, w | mask(x))
+}
+
+/// Whether x belongs.
+pub fn Set.contains(self: Set, x: u32) -> bool { (self.word(x.to_i64() / 64) & mask(x)) != 0 }
+
+/// Exclude x.
+pub fn Set.remove(mut self: Set, x: u32) !alloc {
+    let i = x.to_i64() / 64
+    let w = self.word(i) & ~mask(x)
+    if w == 0 { let _ = self._words.remove(i) } else { self._words.insert(i, w) }
+}
+
+fn combine(a: Set, b: Set, both: bool, f: fn(u64, u64) -> u64) !alloc -> Set {
+    let out = if both { b } else { new() }
+    for i in a._words.keys() {
+        let w = f(a.word(i), b.word(i))
+        if w != 0 { out._words.insert(i, w) } else if both { let _ = out._words.remove(i) }
+    }
+    out
+}
+
+/// Members of both.
+pub fn Set.intersection(self: Set, b: Set) !alloc -> Set { combine(self, b, false, |x, y| x & y) }
+
+/// Members of either.
+pub fn Set.union(self: Set, b: Set) !alloc -> Set { combine(self, b, true, |x, y| x | y) }
+
+/// Members of exactly one.
+pub fn Set.xor(self: Set, b: Set) !alloc -> Set { combine(self, b, true, |x, y| x ^ y) }
+
+/// Members absent from b.
+pub fn Set.minus(self: Set, b: Set) !alloc -> Set { combine(self, b, false, |x, y| x & ~y) }
+
+/// Number of members.
+pub fn Set.len(self: Set) !alloc -> i64 {
+    let n = 0
+    for i in self._words.keys() { n += self.word(i).count_ones() }
+    n
+}
+
+fn low(w: u64) -> i64 requires w != 0 { ((w - 1) & ~w).count_ones() }
+
+/// Least member strictly greater than x.
+pub fn Set.after(self: Set, x: u32) -> Option(u32) {
+    let i = x.to_i64() / 64
+    let m = mask(x)
+    let w = self.word(i) & ~(m | (m - 1))
+    if w != 0 { return .some((i * 64 + low(w)).to_u32()) }
+    let j = self._words.after(i)?
+    .some((j * 64 + low(self.word(j))).to_u32())
+}
+
+/// Members in ascending order.
+pub fn Set.items(self: Set) !alloc -> Vec(u32) {
+    let out: Vec(u32) = []
+    for i in self._words.keys() {
+        let w = self.word(i)
+        while w != 0 {
+            out.push((i * 64 + low(w)).to_u32())
+            w = w & (w - 1)
+        }
+    }
+    out
+}
+
+test "word boundaries" {
+    let a = new()
+    a.insert(63)
+    a.insert(64)
+    a.insert(4294967295)
+    assert_eq(a.after(63), .some(64))
+    assert_eq(a.after(64), .some(4294967295))
+    assert_eq(a.after(4294967295), .none)
+    a.remove(64)
+    assert_eq(a.len(), 2)
+}
+
+test "partition" (xs: Vec(u32)) {
+    let a = new()
+    let b = new()
+    for i, x in xs {
+        a.insert(x)
+        if i % 2 == 0 { b.insert(x) }
+    }
+    assert_eq(a.xor(b).items(), a.minus(b).items())
+    assert_eq(a.intersection(b).items(), b.items())
+    assert_eq(a.union(b).items(), a.items())
+}

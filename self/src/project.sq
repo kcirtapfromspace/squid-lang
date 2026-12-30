@@ -14,6 +14,18 @@ pub const LIBS = [
     "fs", "env", "proc", "io", "time", "math", "rand", "path", "bytes", "hash", "log", "gzip", "json",
     "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal", "diff", "png", "term", "metrics", "lru",
     "zip", "tar", "cbor", "msgpack", "yaml", "xml", "mail", "cron", "glob",
+    "base",
+    "bigint",
+    "bits",
+    "fuzzy",
+    "graph",
+    "heap",
+    "linear",
+    "ordered",
+    "rational",
+    "sketch",
+    "stats",
+    "trie",
     "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
 ]
 

@@ -1,0 +1,144 @@
+/// Unicode scalar matching: Wagner–Fischer, Lowrance–Wagner and Jaro–Winkler.
+/// With `import "std/fuzzy"`, `let edits = fuzzy.levenshtein("cat","cut")` gives 1.
+/// Case sensitive. No normalization or grapheme segmentation. Edit distances take quadratic time.
+
+//! Approximate text matching.
+
+/// Saved row limit reached.
+pub struct DistanceError { message: str }
+
+/// Diagnostic.
+pub fn DistanceError.show(self: DistanceError) -> str { self.message }
+
+fn min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn initial(n: i64) !alloc -> Vec(i64) {
+    let row: Vec(i64) = []
+    for i in 0..n + 1 { row.push(i) }
+    row
+}
+
+/// Unit insertion, deletion and substitution costs. One rolling row.
+pub fn levenshtein(a: str, b: str) !alloc -> i64 {
+    if a.len() < b.len() { return levenshtein(b, a) }
+    let y = b.chars()
+    let row = initial(y.len())
+    for i, c in a.chars() {
+        let diag = i
+        row[0] = i + 1
+        for j, d in y {
+            let above = row[j + 1]
+            row[j + 1] = if c == d { diag } else { 1 + min(diag, min(row[j], above)) }
+            diag = above
+        }
+    }
+    row[y.len()]
+}
+
+struct Saved { index: i64, row: Vec(i64) }
+
+/// Unrestricted unit-cost adjacent swaps as well as edits. Saves one row per distinct
+/// scalar in the longer byte string. Rejects over 256 saved rows or 8 million saved cells.
+pub fn damerau(a: str, b: str) !alloc -> Result(i64, DistanceError) {
+    if a.len() < b.len() { return damerau(b, a) }
+    let y = b.chars()
+    if y.len() == 0 { return .ok(a.count_chars()) }
+    let last: HashMap(str, Saved) = HashMap.new()
+    let prev = initial(y.len())
+    for i, c in a.chars() {
+        let left = -1
+        let row = [i + 1]
+        for j, d in y {
+            let cost = if c == d { 0 } else { 1 }
+            let v = min(prev[j] + cost, 1 + min(row[j], prev[j + 1]))
+            if left >= 0 {
+                if let .some(s) = last.get(d) {
+                    v = min(v, s.row[left] + (i - s.index) + (j - left) - 1)
+                }
+            }
+            if c == d { left = j }
+            row.push(v)
+        }
+        if !last.contains(c) && (last.len() >= 256 || y.len() + 1 > 8000000 / (last.len() + 1)) {
+            return .err(DistanceError { message: "Damerau row limit exceeded" })
+        }
+        last.insert(c, Saved { index: i, row: prev })
+        prev = row
+    }
+    .ok(prev[y.len()])
+}
+
+/// Similarity in [0,1]. Prefix bonus of 0.1 for up to four scalars when Jaro exceeds 0.7.
+pub fn jaro_winkler(a: str, b: str) !alloc -> f64 {
+    if a == b { return 1.0 }
+    let x = a.chars()
+    let y = b.chars()
+    let radius = if x.len() > y.len() { x.len() / 2 } else { y.len() / 2 }
+    let span = if radius > 0 { radius - 1 } else { 0 }
+    let used = Vec.filled(y.len(), false)
+    let matched: Vec(str) = []
+    for i, c in x {
+        let start = if i > span { i - span } else { 0 }
+        for j in start..min(y.len(), i + span + 1) {
+            if !used[j] && c == y[j] {
+                used[j] = true
+                matched.push(c)
+                break
+            }
+        }
+    }
+    if matched.len() == 0 { return 0.0 }
+    let k = 0
+    let diff = 0.0
+    for j, taken in used {
+        if taken {
+            if matched[k] != y[j] { diff += 1.0 }
+            k += 1
+        }
+    }
+    let m = k.to_f64()
+    let score = (m / x.len().to_f64() + m / y.len().to_f64() + 1.0 - diff / (2.0 * m)) / 3.0
+    if score <= 0.7 { return score }
+    let prefix = 0
+    while prefix < 4 && prefix < x.len() && prefix < y.len() && x[prefix] == y[prefix] { prefix += 1 }
+    score + 0.1 * prefix.to_f64() * (1.0 - score)
+}
+
+/// Higher scores rank first. Positions are zero-based byte offsets in the candidate.
+pub struct Match { score: i64, positions: Vec(i64) }
+
+/// Greedy subsequence match, rewarding consecutive letters and word starts. None on a miss.
+pub fn pick(query: str, candidate: str) !alloc -> Option(Match) {
+    let q = query.chars()
+    let positions: Vec(i64) = []
+    let score = 0
+    let boundary = true
+    let adjacent = false
+    let offset = 0
+    for c in candidate.chars() {
+        if positions.len() == q.len() { break }
+        if c == q[positions.len()] {
+            positions.push(offset)
+            score += if boundary { 10 } else if adjacent { 6 } else { 1 }
+            adjacent = true
+        } else {
+            adjacent = false
+            score -= 1
+        }
+        boundary = " /_-.".contains(c)
+        offset += c.len()
+    }
+    if positions.len() != q.len() { return .none }
+    .some(Match { score, positions })
+}
+
+test "reference pairs" {
+    assert_eq(levenshtein("kitten", "sitting"), 3)
+    assert_eq(damerau("CA", "ABC")?, 2)
+    assert((jaro_winkler("MARTHA", "MARHTA") - 0.96111111).abs() < 1e-7)
+}
+
+test "distance bounds" (a: str, b: str) {
+    if let .ok(d) = damerau(a, b) { assert(d >= 0 && d <= levenshtein(a, b)) }
+    let j = jaro_winkler(a, b)
+    assert(j >= 0.0 && j <= 1.0)
+}

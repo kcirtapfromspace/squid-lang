@@ -1,0 +1,113 @@
+/// Binary priority queues (Williams, Algorithm 232). Equal priorities are not stable.
+/// With `import "std/heap"`, `let best = heap.smallest([7, 1, 5], 2)` gives [1, 5].
+
+//! Binary priority queues (Williams, Algorithm 232).
+/// A heap with its own strict order. Use by or new.
+pub struct Heap(T) { _xs: Vec(T) = [], _before: fn(T, T) -> bool }
+
+/// The element that comes before all others is served first.
+pub fn by<T>(before: fn(T, T) -> bool) -> Heap(T) { Heap { _before: before } }
+
+/// Smallest first. Use heap.new<i64>() for integers.
+pub fn new<T: Ord>() -> Heap(T) { by(|a: T, b: T| a < b) }
+
+/// Number waiting.
+pub fn Heap.len<T>(self: Heap(T)) -> i64 { self._xs.len() }
+
+/// Next element without removal.
+pub fn Heap.peek<T>(self: Heap(T)) -> Option(T) { self._xs.first() }
+
+/// Insert in logarithmic time.
+pub fn Heap.push<T>(mut self: Heap(T), x: T) !alloc {
+    let i = self._xs.len()
+    self._xs.push(x)
+    let less = self._before
+    while i > 0
+        invariant i < self._xs.len()
+    {
+        let p = (i - 1) / 2
+        if !less(x, self._xs[p]) { break }
+        self._xs.swap(p, i)
+        i = p
+    }
+}
+
+/// Remove the next element in logarithmic time. Empty gives none.
+/// Drain with `while let .some(x) = h.pop() { print(x) }`.
+pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
+    let result = self.peek()
+    let .some(x) = self._xs.pop() else { return .none }
+    if !self.is_empty() { self.down(0, x) }
+    result
+}
+
+fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
+    let n = self.len()
+    let i = start
+    let less = self._before
+    while i < n / 2
+        invariant 0 <= i && i < n
+    {
+        let j = i * 2 + 1
+        if j + 1 < n && less(self._xs[j + 1], self._xs[j]) { j += 1 }
+        if !less(self._xs[j], x) { break }
+        self._xs[i] = self._xs[j]
+        i = j
+    }
+    self._xs[i] = x
+}
+
+/// First n in the given order, using O(n) space. Nonpositive n gives an empty list.
+pub fn smallest_by<T>(xs: Vec(T), n: i64, before: fn(T, T) -> bool) !alloc -> Vec(T) {
+    if n <= 0 { return [] }
+    let h = by(|a: T, b: T| before(b, a))
+    for x in xs {
+        if h.len() == n {
+            let .some(top) = h.peek() else { break }
+            if !before(x, top) { continue }
+            let _ = h.pop()
+        }
+        h.push(x)
+    }
+    let out: Vec(T) = []
+    while let .some(x) = h.pop() { out.push(x) }
+    out.reverse()
+    out
+}
+
+/// Up to n smallest, in ascending order. Nonpositive n gives an empty list.
+pub fn smallest<T: Ord>(xs: Vec(T), n: i64) !alloc -> Vec(T) {
+    smallest_by(xs, n, |a, b| a < b)
+}
+
+/// True when the heap has no elements.
+pub fn Heap.is_empty<T>(self: Heap(T)) -> bool { self._xs.is_empty() }
+
+/// Build a min-heap in linear time, starting at the last parent.
+pub fn Heap.from<T: Ord>(items: Vec(T)) !alloc -> Heap(T) {
+    let h = new<T>()
+    h._xs = items
+    let i = h.len() / 2
+    while i > 0 {
+        i -= 1
+        h.down(i, h._xs[i])
+    }
+    h
+}
+
+test "reverse and duplicates" {
+    assert_eq(smallest_by([2, 3, 1, 3], 2, |a, b| a > b), [3, 3])
+    assert_eq(smallest([1], -1), [])
+}
+
+test "drain" (xs: Vec(i64)) {
+    let h = Heap.from(xs)
+    let sorted = xs
+    sorted.sort()
+    for x in sorted {
+        assert_eq(h.peek(), .some(x))
+        assert_eq(h.pop(), .some(x))
+    }
+    assert(h.is_empty())
+    assert_eq(h.pop(), .none)
+}

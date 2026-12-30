@@ -1,0 +1,328 @@
+/// Euclidean vectors, Hamilton quaternions and dense real matrices (LAPACK GETRF, POTRF and QR conventions).
+/// With `import "std/linear"`, `let rotation = linear.identity(3)?` gives a 3x3 identity.
+/// Matrices have 1..4096 rows and columns. Use column vectors. No sparse or rank-deficient solves.
+/// Floating point operations follow IEEE arithmetic. Scale ill-conditioned systems before solving.
+
+//! Dense linear algebra.
+import "std/math"
+
+/// Bad shape, rank or numeric range.
+pub struct LinearError { message: str }
+
+/// Diagnostic.
+pub fn LinearError.show(self: LinearError) -> str { self.message }
+
+/// Plane vector.
+pub struct V2 { x: f64, y: f64 }
+
+/// Sum.
+pub fn V2.add(self: V2, b: V2) -> V2 { V2 { x: self.x + b.x, y: self.y + b.y } }
+
+/// Componentwise difference.
+pub fn V2.sub(self: V2, b: V2) -> V2 { self.add(b.scale(-1.0)) }
+
+/// Unit direction, absent for zero or nonfinite vectors.
+pub fn V2.normalize(self: V2) -> Option(V2) {
+    if !self.x.is_finite() || !self.y.is_finite() { return .none }
+    let m = max(self.x.abs(), self.y.abs())
+    if m == 0.0 { return .none }
+    let v = V2 { x: self.x / m, y: self.y / m }
+    .some(v.scale(1.0 / v.norm()))
+}
+
+/// Scalar multiple.
+pub fn V2.scale(self: V2, k: f64) -> V2 { V2 { x: self.x * k, y: self.y * k } }
+
+/// Dot product.
+pub fn V2.dot(self: V2, b: V2) -> f64 { self.x * b.x + self.y * b.y }
+
+/// Length.
+pub fn V2.norm(self: V2) -> f64 { math.hypot(self.x, self.y) }
+
+/// Space vector.
+pub struct V3 { x: f64, y: f64, z: f64 }
+
+/// Sum.
+pub fn V3.add(self: V3, b: V3) -> V3 { V3 { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z } }
+
+/// Componentwise difference.
+pub fn V3.sub(self: V3, b: V3) -> V3 { self.add(b.scale(-1.0)) }
+
+/// Unit direction, absent for zero or nonfinite vectors.
+pub fn V3.normalize(self: V3) -> Option(V3) {
+    if !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() { return .none }
+    let m = max(max(self.x.abs(), self.y.abs()), self.z.abs())
+    if m == 0.0 { return .none }
+    let v = V3 { x: self.x / m, y: self.y / m, z: self.z / m }
+    .some(v.scale(1.0 / v.norm()))
+}
+
+/// Scalar multiple.
+pub fn V3.scale(self: V3, k: f64) -> V3 { V3 { x: self.x * k, y: self.y * k, z: self.z * k } }
+
+/// Dot product.
+pub fn V3.dot(self: V3, b: V3) -> f64 { self.x * b.x + self.y * b.y + self.z * b.z }
+
+/// Right-handed cross product.
+pub fn V3.cross(self: V3, b: V3) -> V3 { V3 { x: self.y * b.z - self.z * b.y, y: self.z * b.x - self.x * b.z, z: self.x * b.y - self.y * b.x } }
+
+/// Length.
+pub fn V3.norm(self: V3) -> f64 { math.hypot(math.hypot(self.x, self.y), self.z) }
+
+/// Quaternion with scalar w and imaginary part v.
+pub struct Quat { w: f64, v: V3 }
+
+/// Right-handed rotation in radians. Requires a finite angle and finite nonzero axis.
+pub fn Quat.about(axis: V3, angle: f64) -> Result(Quat, LinearError) {
+    if let .some(v) = axis.normalize() && angle.is_finite() {
+        return .ok(Quat { w: (angle / 2.0).cos(), v: v.scale((angle / 2.0).sin()) })
+    }
+    .err(LinearError { message: "invalid rotation" })
+}
+
+/// Hamilton product.
+pub fn Quat.mul(self: Quat, b: Quat) -> Quat {
+    Quat { w: self.w * b.w - self.v.dot(b.v), v: self.v.scale(b.w).add(b.v.scale(self.w)).add(self.v.cross(b.v)) }
+}
+
+/// Rotate by q (normalized first).
+pub fn Quat.rotate(self: Quat, x: V3) -> Result(V3, LinearError) {
+    let n = math.hypot(self.w, self.v.norm())
+    if n == 0.0 || !(1.0 / n).is_finite() || !n.is_finite() { return .err(LinearError { message: "invalid quaternion" }) }
+    let v = self.v.scale(1.0 / n)
+    let t = v.cross(x).scale(2.0)
+    .ok(x.add(t.scale(self.w / n)).add(v.cross(t)))
+}
+
+/// Rectangular row-major matrix. Use matrix or identity.
+pub struct Matrix { _a: Vec(Vec(f64)) }
+
+/// Read the rows.
+pub fn Matrix.rows(self: Matrix) -> Vec(Vec(f64)) { self._a }
+
+/// Check shape and finite entries.
+pub fn matrix(rows: Vec(Vec(f64))) -> Result(Matrix, LinearError) {
+    let bad = LinearError { message: "expected rectangular matrix of size 1..4096" }
+    if rows.len() == 0 || rows.len() > 4096 { return .err(bad) }
+    let m = rows[0].len()
+    if m == 0 || m > 4096 { return .err(bad) }
+    for r in rows {
+        if r.len() != m { return .err(bad) }
+        for x in r { if !x.is_finite() { return .err(LinearError { message: "nonfinite entry" }) } }
+    }
+    .ok(Matrix { _a: rows })
+}
+
+fn zeros(n: i64, m: i64) !alloc -> Vec(Vec(f64)) requires 1 <= n && n <= 4096 && 1 <= m && m <= 4096 {
+    Vec.filled(n, Vec.filled(m, 0.0))
+}
+
+/// Identity of order n, including 3 and 4.
+pub fn identity(n: i64) !alloc -> Result(Matrix, LinearError) {
+    if n < 1 || n > 4096 { return .err(LinearError { message: "expected size 1..4096" }) }
+    let a = zeros(n, n)
+    for i in 0..n { a[i][i] = 1.0 }
+    .ok(Matrix { _a: a })
+}
+
+/// Entry at zero-based row i and column j, if in bounds.
+pub fn Matrix.get(self: Matrix, i: i64, j: i64) -> Option(f64) { self._a.get(i)?.get(j) }
+
+fn Matrix.combine(self: Matrix, b: Matrix, k: f64) !alloc -> Result(Matrix, LinearError) {
+    if self._a.len() != b._a.len() || self._a[0].len() != b._a[0].len() { return .err(LinearError { message: "different matrix sizes" }) }
+    let a = self._a
+    for i, row in b._a { for j, x in row { a[i][j] += k * x } }
+    matrix(a)
+}
+
+/// Sum of equal shapes. Reject nonfinite results.
+pub fn Matrix.add(self: Matrix, b: Matrix) !alloc -> Result(Matrix, LinearError) { self.combine(b, 1.0) }
+
+/// Difference of equal shapes. Reject nonfinite results.
+pub fn Matrix.sub(self: Matrix, b: Matrix) !alloc -> Result(Matrix, LinearError) { self.combine(b, -1.0) }
+
+/// Multiply every entry by k. Reject nonfinite results.
+pub fn Matrix.scale(self: Matrix, k: f64) !alloc -> Result(Matrix, LinearError) {
+    matrix(self._a.map(|row| row.map(|x| x * k)))
+}
+
+/// Swap axes.
+pub fn Matrix.transpose(self: Matrix) !alloc -> Matrix {
+    let a = zeros(self._a[0].len(), self._a.len())
+    for i, r in self._a { for j, x in r { a[j][i] = x } }
+    Matrix { _a: a }
+}
+
+/// Matrix product with contiguous inner loops.
+pub fn Matrix.mul(self: Matrix, b: Matrix) !alloc -> Result(Matrix, LinearError) {
+    if self._a[0].len() != b._a.len() { return .err(LinearError { message: "incompatible product" }) }
+    let rows: Vec(Vec(f64)) = []
+    for r in self._a {
+        let y = Vec.filled(b._a[0].len(), 0.0)
+        for k, x in r {
+            for j, v in b._a[k] { y[j] += x * v }
+        }
+        rows.push(y)
+    }
+    matrix(rows)
+}
+
+/// Apply a 3x3 linear or 4x4 homogeneous transform to a point.
+pub fn Matrix.transform(self: Matrix, p: V3) !alloc -> Result(V3, LinearError) {
+    let n = self._a.len()
+    if (n != 3 && n != 4) || self._a[0].len() != n { return .err(LinearError { message: "expected 3x3 or 4x4" }) }
+    let v: Vec(Vec(f64)) = [[p.x], [p.y], [p.z]]
+    if n == 4 { v.push([1.0]) }
+    let y = self.mul(Matrix { _a: v })?._a
+    let w = if n == 4 { y[3][0] } else { 1.0 }
+    if w == 0.0 { return .err(LinearError { message: "point at infinity" }) }
+    .ok(V3 { x: y[0][0] / w, y: y[1][0] / w, z: y[2][0] / w })
+}
+
+fn square(a: Vec(Vec(f64))) -> Result(unit, LinearError) {
+    if a.len() != a[0].len() { return .err(LinearError { message: "expected square matrix" }) }
+    .ok
+}
+
+// Eliminate the right hand sides in lockstep with the lower factor.
+fn lu(mut a: Vec(Vec(f64)), mut b: Vec(Vec(f64))) !alloc -> i64 {
+    let sign = 1
+    let n = a.len()
+    for k in 0..n {
+        let p = k
+        for i in k + 1..n { if a[i][k].abs() > a[p][k].abs() { p = i } }
+        if a[p][k] == 0.0 { return 0 }
+        if p != k {
+            a.swap(p, k)
+            if b.len() > 0 { b.swap(p, k) }
+            sign = -sign
+        }
+        for i in k + 1..n {
+            let f = a[i][k] / a[k][k]
+            a[i][k] = f
+            for j in k + 1..n { a[i][j] -= f * a[k][j] }
+            if b.len() > 0 { for j in 0..b[i].len() { b[i][j] -= f * b[k][j] } }
+        }
+    }
+    sign
+}
+
+/// Determinant by partial pivoting.
+pub fn Matrix.det(self: Matrix) !alloc -> Result(f64, LinearError) {
+    square(self._a)?
+    let a = self._a
+    let b: Vec(Vec(f64)) = []
+    let d = lu(mut a, mut b).to_f64()
+    for i in 0..a.len() { d *= a[i][i] }
+    if !d.is_finite() { return .err(LinearError { message: "determinant overflow" }) }
+    .ok(d)
+}
+
+fn back(a: Vec(Vec(f64)), mut b: Vec(Vec(f64))) !alloc -> Result(Matrix, LinearError) {
+    let n = a[0].len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if a[i][i] == 0.0 { return .err(LinearError { message: "singular matrix" }) }
+        for j in 0..b[i].len() {
+            let x = b[i][j]
+            for k in i + 1..n { x -= a[i][k] * b[k][j] }
+            b[i][j] = x / a[i][i]
+        }
+    }
+    b.truncate(n)
+    matrix(b)
+}
+
+/// Solve AX=B by LU with partial pivoting. Reject exact zero pivots.
+pub fn Matrix.solve(self: Matrix, rhs: Matrix) !alloc -> Result(Matrix, LinearError) {
+    square(self._a)?
+    let a = self._a
+    let b = rhs._a
+    if a.len() != b.len() { return .err(LinearError { message: "wrong RHS height" }) }
+    if lu(mut a, mut b) == 0 { return .err(LinearError { message: "singular matrix" }) }
+    back(a, mut b)
+}
+
+/// Solve against the identity.
+pub fn Matrix.inverse(self: Matrix) !alloc -> Result(Matrix, LinearError) { self.solve(identity(self._a.len())?) }
+
+/// Lower triangular L for A=LLᵀ. Requires exact symmetry and positive definiteness.
+pub fn Matrix.cholesky(self: Matrix) !alloc -> Result(Matrix, LinearError) {
+    square(self._a)?
+    let a = self._a
+    let l = zeros(a.len(), a.len())
+    for i in 0..a.len() {
+        for j in 0..i + 1 {
+            let v = a[i][j]
+            if v != a[j][i] { return .err(LinearError { message: "not symmetric" }) }
+            for k in 0..j { v -= l[i][k] * l[j][k] }
+            if i == j {
+                if v <= 0.0 { return .err(LinearError { message: "not positive definite" }) }
+                l[i][j] = v.sqrt()
+            } else { l[i][j] = v / l[j][j] }
+        }
+    }
+    matrix(l)
+}
+
+fn rotate(mut a: Vec(Vec(f64)), k: i64, i: i64, c: f64, s: f64) !alloc {
+    for j in 0..a[k].len() {
+        let u = a[k][j]
+        let v = a[i][j]
+        a[k][j] = u * c + v * s
+        a[i][j] = v * c - u * s
+    }
+}
+
+/// Minimize ||AX-B|| by Givens QR. Requires full column rank and at least as many rows as columns.
+pub fn Matrix.least_squares(self: Matrix, rhs: Matrix) !alloc -> Result(Matrix, LinearError) {
+    let a = self._a
+    let b = rhs._a
+    let n = a[0].len()
+    if a.len() < n || b.len() != a.len() { return .err(LinearError { message: "wrong least squares dimensions" }) }
+    for k in 0..n {
+        let scale = 0.0
+        for i in 0..a.len() { scale = math.hypot(scale, a[i][k]) }
+        for i in k + 1..a.len() {
+            if a[i][k] == 0.0 { continue }
+            let h = math.hypot(a[k][k], a[i][k])
+            let c = a[k][k] / h
+            let s = a[i][k] / h
+            rotate(mut a, k, i, c, s)
+            rotate(mut b, k, i, c, s)
+        }
+        if a[k][k].abs() <= scale * 1e-14 { return .err(LinearError { message: "rank deficient" }) }
+    }
+    back(a, mut b)
+}
+
+test "directions and entries" {
+    let a = V2 { x: 3.0, y: 4.0 }
+    assert_eq(a.sub(a).normalize(), .none)
+    assert_eq(V3 { x: f64.from_bits(0x7ff8000000000000), y: 0.0, z: 1.0 }.normalize(), .none)
+    assert_eq(V2 { x: f64.from_bits(1), y: 0.0 }.normalize(), .some(V2 { x: 1.0, y: 0.0 }))
+    assert(((a.normalize() ?? a).x - 0.6).abs() < 1e-12)
+    let z = V3 { x: 0.0, y: 0.0, z: 3.0 }
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert(Quat.about(z, math.PI)?.rotate(x)?.sub(x.scale(-1.0)).norm() < 1e-12)
+    let m = identity(2)?
+    assert_eq(m.add(m)?, m.scale(2.0)?)
+    assert_eq(m.sub(m)?.get(1, 1), .some(0.0))
+    assert_eq(m.get(0, 2), .none)
+    if let .ok(_) = m.add(identity(1)?) { assert(false) }
+}
+
+test "pivot and transforms" {
+    let a = matrix([[0.0, 1.0], [1.0, 0.0]])?
+    assert_eq(a.inverse()?, a)
+    assert_eq(a.det()?, -1.0)
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert_eq(identity(4)?.transform(x)?, x)
+    let q = Quat { w: 0.0, v: V3 { x: 0.0, y: 1.0, z: 0.0 } }
+    assert_eq(q.rotate(x)?, x.scale(-1.0))
+}
+
+test "shape" (a: Vec(Vec(f64))) {
+    if let .ok(m) = matrix(a) { assert_eq(m.transpose().transpose(), m) }
+}

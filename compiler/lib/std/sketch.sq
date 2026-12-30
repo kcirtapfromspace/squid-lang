@@ -1,0 +1,372 @@
+/// Independent mergeable summaries. Use sketch.key(text) for text observations.
+/// Error estimates assume independent uniform hashes. Someone choosing the inputs
+/// can defeat them. Use unpredictable seeds to hinder precomputed inputs.
+/// Seeds are saved in snapshots and cannot undo collisions in key.
+
+//! Streaming summaries.
+import "std/bytes"
+import "std/rand"
+
+const LIMIT = 9007199254740991
+const K = 2048
+struct Pick { priority: u64, value: i64 }
+
+/// Invalid data or more than 2^53-1 observations.
+pub struct SketchError { message: str }
+
+/// Diagnostic.
+pub fn SketchError.show(self: SketchError) -> str { self.message }
+
+/// Stable FNV-1a over UTF-8 bytes. Collisions count as the same item.
+pub fn key(text: str) -> i64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    h.wrap_i64()
+}
+
+fn bad() -> SketchError { SketchError { message: "invalid sketch snapshot" } }
+fn mismatch() -> SketchError { SketchError { message: "incompatible sketches" } }
+
+// Version 2: kind, seed and one parameter, followed by the payload.
+fn header(kind: u8, seed: u64, param: i64) !alloc -> Vec(u8) {
+    let out: Vec(u8) = [83, 81, 2, kind]
+    bytes.put_u64_le(mut out, seed)
+    bytes.put_u64_le(mut out, param.to_u64())
+    out
+}
+
+fn parameter(data: Vec(u8), kind: u8) !alloc -> Result(i64, SketchError) {
+    if data.len() < 20 || !bytes.starts_with(data, [83, 81, 2, kind]) { return .err(bad()) }
+    .ok((bytes.read_u64_le(data, 12) ?? 0).wrap_i64())
+}
+
+/// Membership filter. No false negatives. The estimated false positive rate
+/// (1-exp(-k*d/m))^k rises with distinct items d for k probes and m bits.
+pub struct Bloom { _seed: u64, _k: i64, _bits: Vec(u64) }
+const WORDS = 2097152
+
+/// Size for 1..100000000 items and error in [1e-9,1), at most 16 MiB. Seed zero.
+pub fn Bloom.new(items: i64, rate: f64) !alloc -> Result(Bloom, SketchError) { Bloom.seeded(items, rate, 0) }
+
+/// Like new with a chosen hash seed.
+pub fn Bloom.seeded(items: i64, rate: f64, seed: u64) !alloc -> Result(Bloom, SketchError) {
+    if items < 1 || items > 100000000 || !rate.is_finite() || rate < 1e-9 || rate >= 1.0 { return .err(SketchError { message: "invalid Bloom size or error rate" }) }
+    let k = (-rate.ln() / 2.0.ln()).ceil().to_i64()
+    let words = (items.to_f64() * k.to_f64() / (64.0 * 2.0.ln())).ceil().to_i64()
+    if words > WORDS { return .err(SketchError { message: "Bloom filter exceeds 16 MiB" }) }
+    .ok(Bloom { _seed: seed, _k: k, _bits: Vec.filled(words, 0) })
+}
+
+fn mask(h: u64) -> u64 {
+    let bit: u64 = 1
+    bit << (h & 63).to_i64()
+}
+
+/// Record an item.
+pub fn Bloom.add(mut self: Bloom, x: i64) !alloc {
+    let rng = rand.Rng.new(x.wrap_u64() ^ self._seed)
+    for _ in 0..self._k {
+        let h = rng.next()
+        let j = ((h >> 6) % self._bits.len().to_u64()).to_i64()
+        self._bits[j] = self._bits[j] | mask(h)
+    }
+}
+
+/// False rules out membership.
+pub fn Bloom.contains(self: Bloom, x: i64) -> bool {
+    let rng = rand.Rng.new(x.wrap_u64() ^ self._seed)
+    for _ in 0..self._k {
+        let h = rng.next()
+        let j = ((h >> 6) % self._bits.len().to_u64()).to_i64()
+        if (self._bits[j] & mask(h)) == 0 { return false }
+    }
+    true
+}
+
+/// Union with a filter of equal size, probe count and seed.
+pub fn Bloom.join(mut self: Bloom, b: Bloom) !alloc -> Result(unit, SketchError) {
+    if self._seed != b._seed || self._k != b._k || self._bits.len() != b._bits.len() { return .err(mismatch()) }
+    for i, x in b._bits { self._bits[i] = self._bits[i] | x }
+    .ok
+}
+
+/// Save the filter and its shape.
+pub fn Bloom.save(self: Bloom) !alloc -> Vec(u8) {
+    let out = header(1, self._seed, self._k)
+    bytes.put_u64_le(mut out, self._bits.len().to_u64())
+    for x in self._bits { bytes.put_u64_le(mut out, x) }
+    out
+}
+
+/// Restore a saved filter.
+pub fn Bloom.load(data: Vec(u8)) !alloc -> Result(Bloom, SketchError) {
+    let k = parameter(data, 1)?
+    let n = (bytes.read_u64_le(data, 20) ?? 0).wrap_i64()
+    if k < 1 || k > 30 || n < 1 || n > WORDS || data.len() != 28 + 8 * n { return .err(bad()) }
+    let bits: Vec(u64) = []
+    for i in 0..n { bits.push(bytes.read_u64_le(data, 28 + 8 * i) ?? 0) }
+    .ok(Bloom { _seed: bytes.read_u64_le(data, 4) ?? 0, _k: k, _bits: bits })
+}
+
+/// HyperLogLog with 1024 registers. Relative standard error about 3.25%.
+pub struct Distinct { _seed: u64, _rank: Vec(u8) = Vec.filled(1024, 0) }
+/// Start an empty counter with this hash seed.
+pub fn Distinct.new(seed: u64) !alloc -> Distinct { Distinct { _seed: seed } }
+/// Record an item.
+pub fn Distinct.add(mut self: Distinct, x: i64) !alloc {
+    let rng = rand.Rng.new(x.wrap_u64() ^ self._seed)
+    let hash = rng.next()
+    let bucket = (hash & 1023).to_i64()
+    let tail = hash >> 10
+    let r: u8 = 1
+    while (tail & 1) == 0 && r < 55 {
+        r += 1
+        tail = tail >> 1
+    }
+    if r > self._rank[bucket] { self._rank[bucket] = r }
+}
+
+/// HyperLogLog with linear counting for small sets. Asymptotic relative standard error 3.25%.
+pub fn Distinct.estimate(self: Distinct) -> f64 {
+    let sum = 0.0
+    let empty = 0
+    for r in self._rank {
+        sum += 0.5.pow(r.to_f64())
+        if r == 0 { empty += 1 }
+    }
+    let estimate = 0.7213 / (1.0 + 1.079 / 1024.0) * 1048576.0 / sum
+    if estimate <= 2560.0 && empty > 0 { return 1024.0 * (1024.0 / empty.to_f64()).ln() }
+    estimate
+}
+
+/// Count the union. Seeds must match.
+pub fn Distinct.join(mut self: Distinct, b: Distinct) !alloc -> Result(unit, SketchError) {
+    if self._seed != b._seed { return .err(mismatch()) }
+    for i, x in b._rank { if x > self._rank[i] { self._rank[i] = x } }
+    .ok
+}
+
+/// Save the registers and seed.
+pub fn Distinct.save(self: Distinct) !alloc -> Vec(u8) {
+    let out = header(2, self._seed, 1024)
+    out.extend(self._rank)
+    out
+}
+
+/// Restore a saved counter.
+pub fn Distinct.load(data: Vec(u8)) !alloc -> Result(Distinct, SketchError) {
+    if parameter(data, 2)? != 1024 || data.len() != 1044 { return .err(bad()) }
+    let ranks = data[20..]
+    for r in ranks { if r > 55 { return .err(bad()) } }
+    .ok(Distinct { _seed: bytes.read_u64_le(data, 4) ?? 0, _rank: ranks })
+}
+
+/// Count-Min. Excess at most e*n/2048 with probability at least 1-exp(-5) per query.
+pub struct Counts { _seed: u64, _n: i64 = 0, _counts: Vec(i64) = Vec.filled(10240, 0) }
+/// Start empty with this hash seed.
+pub fn Counts.new(seed: u64) !alloc -> Counts { Counts { _seed: seed } }
+/// Count an observation, up to 2^53-1 in total.
+pub fn Counts.add(mut self: Counts, x: i64) !alloc -> Result(unit, SketchError) {
+    if self._n >= LIMIT { return .err(SketchError { message: "stream full" }) }
+    let rng = rand.Rng.new(x.wrap_u64() ^ self._seed)
+    for i in 0..5 { self._counts[i * 2048 + ((rng.next() >> 17) & 2047).to_i64()] += 1 }
+    self._n += 1
+    .ok
+}
+
+/// Count-Min upper estimate. Excess at most e*n/2048 with probability at least 1-exp(-5).
+pub fn Counts.frequency(self: Counts, x: i64) -> i64 {
+    let rng = rand.Rng.new(x.wrap_u64() ^ self._seed)
+    let best = self._n
+    for i in 0..5 {
+        let j = ((rng.next() >> 17) & 2047).to_i64()
+        let c = self._counts[i * 2048 + j]
+        if c < best { best = c }
+    }
+    best
+}
+
+/// Add counts from a stream with the same seed.
+pub fn Counts.join(mut self: Counts, b: Counts) !alloc -> Result(unit, SketchError) {
+    if self._seed != b._seed { return .err(mismatch()) }
+    if b._n > LIMIT - self._n { return .err(SketchError { message: "stream full" }) }
+    for i, x in b._counts { self._counts[i] += x }
+    self._n += b._n
+    .ok
+}
+
+/// Save the counters and seed.
+pub fn Counts.save(self: Counts) !alloc -> Vec(u8) {
+    let out = header(3, self._seed, self._n)
+    for x in self._counts { bytes.put_u64_le(mut out, x.to_u64()) }
+    out
+}
+
+/// Restore saved counts.
+pub fn Counts.load(data: Vec(u8)) !alloc -> Result(Counts, SketchError) {
+    let n = parameter(data, 3)?
+    if n < 0 || n > LIMIT || data.len() != 81940 { return .err(bad()) }
+    let s = Counts.new(bytes.read_u64_le(data, 4) ?? 0)
+    s._n = n
+    let sum = 0
+    for i in 0..10240 {
+        let x = (bytes.read_u64_le(data, 20 + 8 * i) ?? 0).wrap_i64()
+        if x < 0 || x > n - sum { return .err(bad()) }
+        sum += x
+        if i % 2048 == 2047 {
+            if sum != n { return .err(bad()) }
+            sum = 0
+        }
+        s._counts[i] = x
+    }
+    .ok(s)
+}
+
+/// Bottom-k reservoir. Proportion standard error at most 1/(2√k) for k samples.
+pub struct Sample { _seed: u64, _n: i64 = 0, _heap: Vec(Pick) = [] }
+/// Reserve disjoint seed ranges, one counter per observation.
+pub fn Sample.new(seed: u64) -> Sample { Sample { _seed: seed } }
+fn offer(mut h: Vec(Pick), p: Pick) !alloc {
+    if h.len() < K {
+        let i = h.len()
+        h.push(p)
+        while i > 0 {
+            let j = (i - 1) / 2
+            if h[j].priority >= p.priority { break }
+            h.swap(i, j)
+            i = j
+        }
+    } else if p.priority < h[0].priority {
+        let i = 0
+        while i < K / 2 {
+            let j = i * 2 + 1
+            if j + 1 < K && h[j + 1].priority > h[j].priority { j += 1 }
+            if h[j].priority <= p.priority { break }
+            h[i] = h[j]
+            i = j
+        }
+        h[i] = p
+    }
+}
+
+/// Sample one observation, up to 2^53-1 in total.
+pub fn Sample.add(mut self: Sample, x: i64) !alloc -> Result(unit, SketchError) {
+    if self._n >= LIMIT { return .err(SketchError { message: "stream full" }) }
+    self._seed = self._seed.wrapping_add(1)
+    let draw = rand.Rng.new(self._seed)
+    offer(mut self._heap, Pick { priority: draw.next(), value: x })
+    self._n += 1
+    .ok
+}
+
+/// Uniform reservoir of up to 2048 observations without replacement. Proportion standard error <=1/(2√k).
+pub fn Sample.items(self: Sample) !alloc -> Vec(i64) { self._heap.map(|p| p.value) }
+
+/// Empirical inverse CDF. Rank error about 3.1 percentage points at 95% confidence for a full sample.
+/// Empty stream or invalid probability gives none.
+pub fn Sample.quantile(self: Sample, p: f64) !alloc -> Option(i64) {
+    if !p.is_finite() || p < 0.0 || p > 1.0 || self._heap.len() == 0 { return .none }
+    let a = self.items()
+    a.sort()
+    let j = (p * a.len().to_f64()).ceil().to_i64()
+    a.get(if j == 0 { 0 } else { j - 1 })
+}
+
+/// Combine disjoint streams. Use independent seeds with nonoverlapping counter ranges.
+pub fn Sample.join(mut self: Sample, b: Sample) !alloc -> Result(unit, SketchError) {
+    if b._n > LIMIT - self._n { return .err(SketchError { message: "stream full" }) }
+    for p in b._heap { offer(mut self._heap, p) }
+    self._n += b._n
+    .ok
+}
+
+/// Save the reservoir and sampling counter.
+pub fn Sample.save(self: Sample) !alloc -> Vec(u8) {
+    let out = header(4, self._seed, self._n)
+    for p in self._heap {
+        bytes.put_u64_le(mut out, p.priority)
+        bytes.put_u64_le(mut out, p.value.wrap_u64())
+    }
+    out
+}
+
+/// Restore a saved reservoir.
+pub fn Sample.load(data: Vec(u8)) !alloc -> Result(Sample, SketchError) {
+    let n = parameter(data, 4)?
+    if n < 0 || n > LIMIT { return .err(bad()) }
+    let k = min(n, K)
+    if data.len() != 20 + 16 * k { return .err(bad()) }
+    let s = Sample.new(bytes.read_u64_le(data, 4) ?? 0)
+    s._n = n
+    let pos = 20
+    for _ in 0..k {
+        let priority = bytes.read_u64_le(data, pos) ?? 0
+        let value = (bytes.read_u64_le(data, pos + 8) ?? 0).wrap_i64()
+        offer(mut s._heap, Pick { priority, value })
+        pos += 16
+    }
+    .ok(s)
+}
+
+test "merge independent summaries" {
+    let a = Bloom.new(10000, 0.005)?
+    let b = a
+    let c = Counts.new(0)
+    let d = c
+    let e = Distinct.new(0)
+    let f = e
+    let g = Sample.new(42)
+    let h = Sample.new(1000000)
+    for i in 0..10000 {
+        if i % 2 == 0 {
+            a.add(i)
+            c.add(i)?
+            e.add(i)
+            g.add(i)?
+        } else {
+            b.add(i)
+            d.add(i)?
+            f.add(i)
+            h.add(i)?
+        }
+    }
+    a.join(Bloom.load(b.save())?)?
+    c.join(Counts.load(d.save())?)?
+    e.join(Distinct.load(f.save())?)?
+    g.join(Sample.load(h.save())?)?
+    let fp = 0
+    let over = 0
+    for i in 0..10000 {
+        assert(a.contains(i))
+        if a.contains(i + 10000) { fp += 1 }
+        let f = c.frequency(i)
+        assert(f >= 1)
+        if f > 14 { over += 1 }
+    }
+    assert(fp < 100 && over < 68)
+    assert((e.estimate() - 10000.0).abs() < 1000.0)
+    let below = g.items().filter(|x| x < 5000).len()
+    assert((below - 1024).abs() < 90)
+    assert(((g.quantile(0.5) ?? 0) - 5000).abs() < 310)
+}
+
+test "reject mismatches" {
+    let a = Bloom.new(100, 0.01)?
+    a.add(key("hello"))
+    assert(a.contains(key("hello")))
+    if let .ok(_) = a.join(Bloom.new(200, 0.01)?) { assert(false) }
+    if let .ok(_) = a.join(Bloom.seeded(100, 0.01, 1)?) { assert(false) }
+    if let .ok(_) = Bloom.new(100000000, 0.001) { assert(false) }
+    if let .ok(_) = Bloom.load(a.save()[1..]) { assert(false) }
+    let c = Counts.new(0)
+    if let .ok(_) = c.join(Counts.new(1)) { assert(false) }
+    let d = Distinct.new(0)
+    if let .ok(_) = d.join(Distinct.new(1)) { assert(false) }
+}
+
+test "invalid snapshots" (data: Vec(u8)) {
+    let _ = Bloom.load(data)
+    let _ = Distinct.load(data)
+    let _ = Counts.load(data)
+    let _ = Sample.load(data)
+}
