@@ -1,11 +1,14 @@
-/// PNG pictures, read and written.
-/// PNG, 8-bit gray, RGB and RGBA.
+/// Read and write PNG pictures as packed 8-bit pixels.
 ///
 ///     import "std/png"
 ///     fn main() !alloc -> Result(unit) {
 ///         let _ = png.write(png.Image { width: 1, height: 1, pixels: [0] })?
 ///         .ok
 ///     }
+///
+/// Reads the default image, ignoring colour profiles, gamma and animation.
+/// Keeps the high byte of 16-bit samples. Up to 64 MiB input and 32 MiB
+/// of output pixels including one filter byte per row.
 
 //! PNG chunks contain a zlib stream.
 
@@ -13,7 +16,7 @@ import "std/bytes"
 import "std/gzip"
 import "std/hash"
 
-/// Packed rows, top first. Set channels to 1, 3 or 4. No interlacing or palettes.
+/// Packed rows, top first. Set channels to 1, 3 or 4. Gray, RGB or RGBA respectively.
 pub struct Image { width: i64, height: i64, channels: i64 = 1, pixels: Vec(u8) }
 /// Unsupported format, invalid dimensions or corrupt stream.
 pub struct PngError { message: str }
@@ -43,30 +46,104 @@ fn adler(raw: Vec(u8)) -> u32 {
     b << 16 | a
 }
 fn magic() !alloc -> Vec(u8) { [137, 80, 78, 71, 13, 10, 26, 10] }
-/// Encode up to 32 MiB including row filter bytes. Each dimension at most one million.
+struct Palette { colors: Vec(u8) = [], alpha: Vec(u8) = [], indices: Vec(u8) = [] }
+fn palette(im: Image) !alloc -> Palette {
+    let p = Palette {}
+    let keys: HashMap(i64, i64) = HashMap.new()
+    let c = im.channels
+    if c == 1 { return p }
+    for i in 0..im.width * im.height {
+        let j = i * c
+        let key = 0
+        for k in 0..c { key = key * 256 + im.pixels[j + k].to_i64() }
+        let index = keys.get(key) ?? -1
+        if index < 0 {
+            index = keys.len()
+            if index == 256 { return Palette {} }
+            keys[key] = index
+            for k in 0..3 { p.colors.push(im.pixels[j + k]) }
+            if c == 4 { p.alpha.push(im.pixels[j + 3]) }
+        }
+        p.indices.push(index.to_u8())
+    }
+    p
+}
+
+fn filtered(src: Vec(u8), stride: i64, step: i64) !alloc -> Vec(u8) {
+    let raw: Vec(u8) = []
+    let row: Vec(u8) = Vec.filled(stride, 0)
+    for y in 0..src.len() / stride {
+        let best = 129 * stride
+        let start = raw.len()
+        for f in 0..5 {
+            let score = 0
+            for x in 0..stride {
+                let i = y * stride + x
+                let a = if x >= step { src[i - step].to_i64() } else { 0 }
+                let b = if y > 0 { src[i - stride].to_i64() } else { 0 }
+                let d = if y > 0 && x >= step { src[i - stride - step].to_i64() } else { 0 }
+                let pred = match f { 0 => 0, 1 => a, 2 => b, 3 => (a + b) / 2, _ => paeth(a, b, d) }
+                let v = (src[i].to_i64() + 256 - pred) % 256
+                row[x] = v.to_u8()
+                score += min(v, 256 - v)
+                if score >= best { break }
+            }
+            if score < best {
+                best = score
+                if f == 0 { raw.push(0)
+                    raw.extend(row)
+                } else {
+                    raw[start] = f.to_u8()
+                    for x in 0..stride { raw[start + 1 + x] = row[x] }
+                }
+                if best == 0 { break }
+            }
+        }
+    }
+    raw
+}
+
+/// Encode RGB and RGBA as indexed colour when at most 256 colours occur.
 pub fn write(image: Image) !alloc -> Result(Vec(u8), PngError) {
     let n = size(image.width, image.height, image.channels)?
     if n - image.height != image.pixels.len() { return .err(bad()) }
     let head: Vec(u8) = []
     bytes.put_u32_be(mut head, image.width.to_u32())
     bytes.put_u32_be(mut head, image.height.to_u32())
-    let kind: u8 = match image.channels { 1 => 0, 3 => 2, _ => 6 }
-    head.extend([8, kind, 0, 0, 0])
+    let p = palette(image)
+    let kind: u8 = if !p.colors.is_empty() { 3 } else { match image.channels { 1 => 0, 3 => 2, _ => 6 } }
+    let depth = if kind != 3 { 8 } else if p.colors.len() <= 6 { 1 } else if p.colors.len() <= 12 { 2 } else if p.colors.len() <= 48 { 4 } else { 8 }
+    head.extend([depth.to_u8(), kind, 0, 0, 0])
     let raw: Vec(u8) = []
-    let stride = image.width * image.channels
-    for y in 0..image.height {
-        raw.push(0)
-        raw.extend(image.pixels[y * stride..(y + 1) * stride])
+    if kind == 3 {
+        let stride = (image.width * depth + 7) / 8
+        let packed: Vec(u8) = Vec.filled(stride * image.height, 0)
+        for i, v in p.indices {
+            let bit = (i % image.width) * depth
+            let j = i / image.width * stride + bit / 8
+            packed[j] = packed[j] | (v.to_i64() << (8 - depth - bit % 8)).to_u8()
+        }
+        raw = filtered(packed, stride, 1)
+    } else { raw = filtered(image.pixels, image.width * image.channels, image.channels) }
+    let data = deflate(raw)
+    let out = magic()
+    chunk(mut out, "IHDR", head)
+    if kind == 3 {
+        chunk(mut out, "PLTE", p.colors)
+        if !p.alpha.is_empty() { chunk(mut out, "tRNS", p.alpha) }
     }
+    chunk(mut out, "IDAT", data)
+    chunk(mut out, "IEND", [])
+    .ok(out)
+}
+
+/// Compress bytes in the zlib format used by PNG and PDF.
+pub fn deflate(raw: Vec(u8)) !alloc -> Vec(u8) {
     let z = gzip.compress(raw)
     let data: Vec(u8) = [120, 156]
     data.extend(z[10..z.len() - 8])
     bytes.put_u32_be(mut data, adler(raw))
-    let out = magic()
-    chunk(mut out, "IHDR", head)
-    chunk(mut out, "IDAT", data)
-    chunk(mut out, "IEND", [])
-    .ok(out)
+    data
 }
 
 // RFC 1951. gzip.decompress requires a CRC trailer, whereas PNG carries Adler-32.
@@ -148,7 +225,8 @@ fn Bits.tables(mut self: Bits, kind: i64) !alloc -> Result(Vec(Tree), PngError) 
     .ok([tree(lengths[..a])?, tree(lengths[a..])?])
 }
 
-fn inflate(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), PngError) {
+/// Decode a zlib stream within a byte budget.
+pub fn inflate(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), PngError) {
     if data.len() < 8 || (data[0] & 15) != 8 || data[0] > 120 || (data[1] & 32) != 0 || (data[0].to_i64() * 256 + data[1].to_i64()) % 31 != 0 { return .err(bad()) }
     let bits = Bits { data }
     let out: Vec(u8) = []
@@ -191,7 +269,7 @@ fn inflate(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), PngError) {
             }
         }
     }
-    if (bits.pos + 7) / 8 != data.len() - 4 || out.len() != limit || bytes.read_u32_be(data, data.len() - 4) != .some(adler(out)) { return .err(bad()) }
+    if (bits.pos + 7) / 8 != data.len() - 4 || bytes.read_u32_be(data, data.len() - 4) != .some(adler(out)) { return .err(bad()) }
     .ok(out)
 }
 
@@ -203,7 +281,10 @@ fn paeth(a: i64, b: i64, c: i64) -> i64 {
     if x <= y && x <= z { a } else if y <= z { b } else { c }
 }
 
-fn pixels(raw: Vec(u8), stride: i64, c: i64) !alloc -> Result(Vec(u8), PngError) {
+/// Undo filters on complete scanlines with a leading filter byte per row.
+/// Stride is the byte width without that byte. Use one byte per pixel for packed samples.
+pub fn unfilter(raw: Vec(u8), stride: i64, c: i64) !alloc -> Result(Vec(u8), PngError) {
+    if stride < 1 || stride > 33554432 || c < 1 || c > stride || raw.len() % (stride + 1) != 0 { return .err(bad()) }
     let out: Vec(u8) = []
     let pos = 0
     while pos < raw.len() {
@@ -229,15 +310,82 @@ fn pixels(raw: Vec(u8), stride: i64, c: i64) !alloc -> Result(Vec(u8), PngError)
     .ok(out)
 }
 
-/// Decode all five filters. Same limits as write, plus 64 MiB input and
-/// 65536 DEFLATE blocks. Ignores ancillary metadata. No tRNS or animation.
+struct Header { w: i64, h: i64, depth: i64, kind: i64, samples: i64, interlace: bool, pal: Vec(u8) = [], alpha: Vec(u8) = [] }
+
+fn sample(row: Vec(u8), bit: i64, depth: i64) -> i64 {
+    let v = row[bit / 8].to_i64()
+    if depth == 16 { return v * 256 + row[bit / 8 + 1].to_i64() }
+    (v >> (8 - depth - bit % 8)) & ((1 << depth) - 1)
+}
+
+fn decode(h: Header, z: Vec(u8)) !alloc -> Result(Image, PngError) {
+    let key = !h.alpha.is_empty()
+    let c = if h.kind == 4 || h.kind == 6 || key { 4 } else if h.kind == 0 { 1 } else { 3 }
+    let _ = size(h.w, h.h, c)?
+    if h.kind == 3 && h.pal.is_empty() { return .err(bad()) }
+    let xs = [0, 4, 0, 2, 0, 1, 0, 0]
+    let ys = [0, 0, 4, 0, 2, 0, 1, 0]
+    let dx = [8, 8, 4, 4, 2, 2, 1, 1]
+    let dy = [8, 8, 8, 4, 4, 2, 2, 1]
+    let bits = h.depth * h.samples
+    let start = if h.interlace { 0 } else { 7 }
+    let stop = if h.interlace { 7 } else { 8 }
+    let total = 0
+    for i in start..stop {
+        let w = (h.w - xs[i] + dx[i] - 1) / dx[i]
+        let rows = (h.h - ys[i] + dy[i] - 1) / dy[i]
+        if w > 0 { total += ((w * bits + 7) / 8 + 1) * rows }
+    }
+    let raw = inflate(z, total)?
+    if raw.len() != total { return .err(bad()) }
+    if !h.interlace && h.depth == 8 && h.samples == c && h.kind != 3 {
+        return .ok(Image { width: h.w, height: h.h, channels: c, pixels: unfilter(raw, h.w * c, c)? })
+    }
+    let out: Vec(u8) = Vec.filled(h.w * h.h * c, 0)
+    let pos = 0
+    for i in start..stop {
+        let w = (h.w - xs[i] + dx[i] - 1) / dx[i]
+        let rows = (h.h - ys[i] + dy[i] - 1) / dy[i]
+        if w <= 0 || rows <= 0 { continue }
+        let stride = (w * bits + 7) / 8
+        let end = pos + (stride + 1) * rows
+        let src = unfilter(raw[pos..end], stride, (bits + 7) / 8)?
+        pos = end
+        for y in 0..rows {
+            for x in 0..w {
+                let at = ((ys[i] + y * dy[i]) * h.w + xs[i] + x * dx[i]) * c
+                let bit = y * stride * 8 + x * bits
+                if h.kind == 3 {
+                    let idx = sample(src, bit, h.depth)
+                    if idx * 3 >= h.pal.len() { return .err(bad()) }
+                    for k in 0..3 { out[at + k] = h.pal[idx * 3 + k] }
+                    if c == 4 { out[at + 3] = if idx < h.alpha.len() { h.alpha[idx] } else { 255 } }
+                    continue
+                }
+                let transparent = key
+                for k in 0..h.samples {
+                    let v = sample(src, bit + k * h.depth, h.depth)
+                    if key && v != sample(h.alpha, k * 16, 16) { transparent = false }
+                    let j = if h.kind == 4 && k == 1 { 3 } else { k }
+                    out[at + j] = (if h.depth == 16 { v / 256 } else { v * 255 / ((1 << h.depth) - 1) }).to_u8()
+                }
+                if h.kind == 4 || (h.kind == 0 && key) {
+                    out[at + 1] = out[at]
+                    out[at + 2] = out[at]
+                }
+                if key { out[at + 3] = if transparent { 0 } else { 255 } }
+            }
+        }
+    }
+    .ok(Image { width: h.w, height: h.h, channels: c, pixels: out })
+}
+
+/// Decode all PNG sample layouts and Adam7. Transparency expands to RGBA.
 pub fn read(data: Vec(u8)) !alloc -> Result(Image, PngError) {
     if data.len() < 45 || data.len() > 67108864 || data[..8] != magic() { return .err(bad()) }
     let pos = 8
-    let w = 0
-    let h = 0
-    let c = 0
-    let limit = 0
+    let h = Header { w: 0, h: 0, depth: 0, kind: 0, samples: 0, interlace: false }
+    let started = false
     let z: Vec(u8) = []
     let ended = false
     while pos + 12 <= data.len() {
@@ -250,21 +398,33 @@ pub fn read(data: Vec(u8)) !alloc -> Result(Image, PngError) {
         if name != "IDAT" && !z.is_empty() { ended = true }
         match name {
             "IHDR" => {
-                if pos != 8 || n != 13 || body[8] != 8 || body[10] != 0 || body[11] != 0 || body[12] != 0 { return .err(bad()) }
-                w = (bytes.read_u32_be(body, 0) ?? 0).to_i64()
-                h = (bytes.read_u32_be(body, 4) ?? 0).to_i64()
-                c = match body[9] { 0 => 1, 2 => 3, 6 => 4, _ => return .err(bad()) }
-                limit = size(w, h, c)?
+                if pos != 8 || n != 13 || body[10] != 0 || body[11] != 0 || body[12] > 1 { return .err(bad()) }
+                h.w = (bytes.read_u32_be(body, 0) ?? 0).to_i64()
+                h.h = (bytes.read_u32_be(body, 4) ?? 0).to_i64()
+                h.depth = body[8].to_i64()
+                h.kind = body[9].to_i64()
+                h.interlace = body[12] == 1
+                h.samples = match h.kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return .err(bad()) }
+                let d = h.depth
+                if d != 8 && !(d == 16 && h.kind != 3) && !(h.samples == 1 && (d == 1 || d == 2 || d == 4)) { return .err(bad()) }
+            }
+            "PLTE" => {
+                if started || !h.pal.is_empty() || n == 0 || n % 3 != 0 || n > 768 || h.kind == 0 || h.kind == 4 || (h.kind == 3 && n > 3 * (1 << h.depth)) { return .err(bad()) }
+                h.pal = body
+            }
+            "tRNS" => {
+                if started || !h.alpha.is_empty() || h.kind >= 4 || (h.kind == 3 && n > h.pal.len() / 3) || (h.kind != 3 && n != 2 * h.samples) { return .err(bad()) }
+                h.alpha = body
             }
             "IDAT" => { if ended { return .err(bad()) }
+                started = true
                 z.extend(body)
             }
             "IEND" => {
                 if n != 0 || end + 4 != data.len() { return .err(bad()) }
-                let raw = inflate(z, limit)?
-                return .ok(Image { width: w, height: h, channels: c, pixels: pixels(raw, w * c, c)? })
+                return decode(h, z)
             }
-            _ => { if (data[pos + 4] & 32) == 0 || name == "tRNS" || name == "acTL" { return .err(bad()) } }
+            _ => { if (data[pos + 4] & 32) == 0 { return .err(bad()) } }
         }
         pos = end + 4
     }
@@ -276,4 +436,12 @@ test "round trip" {
     let encoded = write(im)?
     assert_eq(read(encoded)?, im)
     for i in 0..encoded.len() { assert(read(encoded[..i]).is_err()) }
+}
+
+test "odd width palette rows preserve alpha and padding" {
+    let im = Image { width: 3, height: 2, channels: 4, pixels: [1, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 0] }
+    let data = write(im)?
+    assert_eq(data[24], 1)
+    assert_eq(data[25], 3)
+    assert_eq(read(data)?, im)
 }

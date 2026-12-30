@@ -144,6 +144,74 @@ fn main() {
     )
 
 
+def png_test(folder, fuzz=500):
+    import hashlib
+    import io
+    import shutil
+    import tarfile
+    import urllib.request
+    from libs import lines
+
+    archive = Path("tmp/pngsuite-0.17.16.tgz")
+    if not archive.exists():
+        try:
+            url = "https://codeload.github.com/image-rs/image-png/tar.gz/refs/tags/v0.17.16"
+            with urllib.request.urlopen(url, timeout=6) as response:
+                archive.write_bytes(response.read())
+        except OSError:
+            print("PngSuite skipped (offline)")
+            return
+    digest = "3ee432b21f90a4940c5138e612ff6748e4a9d010d0eac87a667f346a7d54fbc9"
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == digest
+    with tarfile.open(archive) as tar:
+        cases = {Path(m.name).name: tar.extractfile(m).read() for m in tar
+                 if m.isfile() and "/tests/pngsuite/" in m.name and m.name.endswith(".png")}
+    assert len(cases) == 175
+    binary = build(folder, "suite", """
+import "std/png"
+import "std/bytes"
+import "std/io"
+fn main() -> Result(unit) {
+    while let .some(line) = io.read_line() {
+        if let .ok(im) = png.read(bytes.from_hex(line)?) {
+            let encoded = png.write(im)?
+            assert_eq(png.read(encoded)?,im)
+            print(bytes.hex(encoded))
+        } else { print("-") }
+    }
+    .ok
+}
+""")
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+
+    def rgba(data):
+        if Image and data[24] != 16 and not (data[25] == 0 and b"tRNS" in data):
+            return Image.open(io.BytesIO(data)).convert("RGBA").tobytes()
+        return subprocess.check_output(["magick", "png:-", "-depth", "16",
+                                        "-endian", "MSB", "rgba:-"], input=data)[::2]
+
+    compared = 0
+    results = lines(binary, [v.hex() for v in cases.values()])
+    for (name, original), value in zip(cases.items(), results, strict=True):
+        assert (value == "-") == name.startswith("x"), name
+        if value != "-" and shutil.which("magick"):
+            assert rgba(original) == rgba(bytes.fromhex(value)), name
+            compared += 1
+    rng = random.Random(432)
+    seeds = list(cases.values())
+    for start in range(0, fuzz, 500):
+        batch = []
+        for i in range(start, min(start+500, fuzz)):
+            data = bytearray(rng.choice(seeds))
+            data[rng.randrange(len(data))] ^= rng.randrange(1, 256)
+            batch.append((data if i % 2 else rng.randbytes(i % 512)).hex())
+        assert len(lines(binary, batch)) == len(batch)
+    print("PngSuite 175 checked,", compared, "pixel comparisons,", fuzz, "fuzz inputs")
+
+
 def jpeg_test(folder):
     import shutil
 
@@ -159,7 +227,17 @@ import "std/bytes"
 fn main() -> Result(unit) {
     while let .some(line) = io.read_line() {
         let data = bytes.from_hex(line[1..])?
-        if line.starts_with("w") {
+        if line.starts_with("q") {
+            let opts = jpeg.WriteOptions {quality:data[0].to_i64(),subsample:data[1]==2}
+            print(bytes.hex(jpeg.write_with(jpeg.Frame {width:256,height:192,rgb:data[2..]},opts)?))
+        } else if line.starts_with("l") {
+            assert(jpeg.read_with(data,jpeg.ReadOptions {max_pixels:4000000}).is_err())
+            let im = jpeg.read(data)?
+            print(im.rgb.len())
+        } else if line.starts_with("s") {
+            let im = jpeg.read_with(data,jpeg.ReadOptions {smooth:true,orient:true})?
+            print(bytes.hex(im.rgb))
+        } else if line.starts_with("w") {
             print(bytes.hex(jpeg.write(jpeg.Frame {width:31,height:29,rgb:data})?))
         } else if line.starts_with("b") {
             let f = jpeg.Frame { width: 1024, height: 768, rgb: Vec.filled(2359296,128) }
@@ -211,6 +289,55 @@ fn main() -> Result(unit) {
     results = probe(damaged)
     assert len(results) == 1000 and set(results[::2]) == {"bad"}
     print("JPEG 1000 damaged streams, 1024x768 round trip", probe(["b"])[0], "s")
+
+
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return
+    import io
+    import math
+
+    im = Image.new("RGB", (256, 192))
+    im.putdata([((x+y) % 256, y, x ^ y) for y in range(192) for x in range(256)])
+    raw = im.tobytes()
+
+    def encode(source, **options):
+        out = io.BytesIO()
+        source.save(out, "JPEG", **options)
+        return out.getvalue()
+
+    def psnr(data):
+        got = Image.open(io.BytesIO(data)).convert("RGB").tobytes()
+        mse = sum((a-b)**2 for a, b in zip(raw, got, strict=True)) / len(raw)
+        return 10 * math.log10(255**2 / mse)
+
+    for quality in (50, 75, 90):
+        for sub in (0, 2):
+            ref = encode(im, quality=quality, subsampling=sub, optimize=True)
+            ours = bytes.fromhex(probe([f"q{quality:02x}{sub:02x}" + raw.hex()])[0])
+            assert psnr(ours) > psnr(ref)-2 and len(ours) < 1.5*len(ref)
+            print("JPEG", quality, sub, "Squid/Pillow bytes", len(ours), len(ref),
+                  "PSNR", round(psnr(ours), 2), round(psnr(ref), 2))
+    large = encode(im.resize((4000, 3000)), quality=75)
+    assert probe(["l"+large.hex()]) == ["36000000"]
+    if shutil.which("magick"):
+        ycck = run("magick ppm:- -colorspace CMYK -quality 90 jpeg:-",
+                   b"P6\n256 192\n255\n" + raw)
+        got = bytes.fromhex(probe(["s"+ycck.hex()])[0])
+        ref = Image.open(io.BytesIO(ycck)).convert("RGB").tobytes()
+        assert sum(abs(a-b) for a, b in zip(ref, got, strict=True))/len(got) < 1
+    for mode in ("RGB", "CMYK", "L"):
+        for o in range(1, 9):
+            exif = Image.Exif()
+            exif[274] = o
+            data = encode(im.convert(mode), exif=exif, restart_marker_blocks=7,
+                          progressive=o % 2 == 0)
+            ref = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+            got = bytes.fromhex(probe(["s"+data.hex()])[0])
+            diff = sum(abs(a-b) for a, b in zip(ref.tobytes(), got, strict=True))
+            assert diff / len(got) < 1, (mode, o, diff / len(got))
+
 
 
 def image_test(folder):
@@ -329,6 +456,35 @@ fn main() {
             data = subprocess.check_output(["magick", "png:-", "-depth", "8", "rgba:-"], input=png)
             assert data.hex() == cases[doc]
         print("rsvg 10 equal")
+        drawings = [
+            "<polygon points='1,1 14,1 8,15' fill='red'/>",
+            "<polyline points='1,1 8,13 15,1' stroke='blue' fill='none'/>",
+            "<g fill='blue'><rect x='2' width='12' height='10'/></g>",
+            "<rect style='fill:red;stroke:blue;stroke-width:2' x='2' y='2' width='10' height='10'/>",
+            "<g opacity='.5'><rect width='10' height='10'/><rect x='4' width='10' height='10'/></g>",
+            "<path d='M1 1H15V15H1Z M4 4H12V12H4Z' fill-rule='evenodd'/>",
+            "<defs><circle id='a' r='4'/></defs><use xlink:href='#a' x='8' y='8'/>",
+            "<path d='M2 8A6 6 0 0114 8Z'/>",
+            "<g transform='translate(2 2)'><rect width='8' height='8' fill-opacity='.3'/></g>",
+            "<path d='M1 8H15' stroke='black' stroke-width='2' stroke-dasharray='3 2'/>",
+            *[f"<path d='M4 8H12' stroke='black' stroke-width='4' stroke-linecap='{c}'/>"
+              for c in ("butt", "round", "square")],
+            *[f"<path d='M4 14V4H14' stroke='black' fill='none' stroke-width='4' stroke-linejoin='{c}'/>"
+              for c in ("miter", "bevel", "round")],
+        ]
+        docs = [f"<svg width='16' height='16' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>{body}</svg>"
+                for body in drawings]
+        docs.extend(f"<svg width='16' height='16' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 4' preserveAspectRatio='{a}'><rect x='1' width='6' height='4'/></svg>"
+                    for a in ("none", "xMidYMid meet", "xMaxYMax meet", "xMinYMin slice"))
+        from libs import lines
+        errors = []
+        for doc, got in zip(docs, lines(binary, docs), strict=True):
+            png = subprocess.check_output(["rsvg-convert"], input=doc.encode())
+            ref = subprocess.check_output(["magick", "png:-", "-depth", "8", "rgba:-"], input=png)
+            errors.append(sum(abs(a-b) for a, b in zip(ref, bytes.fromhex(got), strict=True))/len(ref))
+        assert max(errors) < 20, errors
+        print("rsvg 20 mean absolute RGBA error", sum(errors)/len(errors), "peak mean", max(errors))
+
     start = time.monotonic()
     assert subprocess.check_output([binary], input=b"bench\n").strip() == b"4194304"
     print("SVG 1024 square", round(time.monotonic() - start, 4), "s")
@@ -357,13 +513,25 @@ fn main() !alloc !fs !io !panic !time -> Result(unit) {
  let data = truetype.font(truetype.Face {family:"Squid",style:"Regular",weight:400,cut:pen.Cut {}})
  for i in 0..100 { assert(font.read(data[..i]).is_err()) }
  let f = font.read(data)?
+ assert_eq(f.name(1),.some("Squid"))
+ assert(font.read_at(data,1).is_err())
  assert(f.measure("Squid",12.0)? > 0.0)
  let im = image.new(200,80)?
  f.draw(mut im,"Squid",40.0,svg.Point {x:5.0,y:50.0},color.parse("white")?)?
  assert(im.pixels.contains(255))
  while let .some(path) = io.read_line() {
+ if path.ends_with(".ttc") {
+ let collection = fs.read(path)?
+ let first = font.read_at(collection,0)?
+ let second = font.read_at(collection,1)?
+ assert(first.name(4)!=second.name(4))
+ assert(font.read_at(collection,1000000).is_err())
+ continue
+ }
  let face = font.read(fs.read(path)?)?
  let size = face.units.to_f64()
+ assert((face.name(1) ?? "") != "")
+ print(face.measure("AVATAR To WA",size)?.to_i64())
  let start = time.monotonic()
  let width = face.measure("ABC".repeat(100000),size)?
  print(time.monotonic()-start)
@@ -380,6 +548,9 @@ fn main() !alloc !fs !io !panic !time -> Result(unit) {
 }
 """,
     )
+    collection = Path("/System/Library/Fonts/Avenir.ttc")
+    if collection.exists():
+        subprocess.run([binary], input=f"{collection}\n", text=True, check=True)
     font = Path("/System/Library/Fonts/Supplemental/Arial.ttf")
     if not font.exists() or not shutil.which("hb-shape"):
         subprocess.run([binary], input=b"", check=True)
@@ -391,8 +562,11 @@ fn main() !alloc !fs !io !panic !time -> Result(unit) {
             ["hb-shape", font, text, "--no-glyph-names", "--features=-kern,-liga", "-O", "json"]
         )
     )
-    assert rows[1:] == [f"{item['g']} {item['ax']}" for item in ref]
-    print("HarfBuzz", len(ref), "equal, measure 300000 glyphs", rows[0], "s")
+    kerned = json.loads(subprocess.check_output(
+        ["hb-shape", font, "AVATAR To WA", "--features=-liga", "-O", "json"]))
+    assert int(rows[0]) == sum(item["ax"] for item in kerned), rows[0]
+    assert rows[2:] == [f"{item['g']} {item['ax']}" for item in ref]
+    print("HarfBuzz", len(ref), "equal, measure 300000 glyphs", rows[1], "s")
 
 
 def pdf_test(folder):
@@ -419,7 +593,11 @@ fn main() -> Result(unit) {
         pages.push(pdf.Page {items:[.text(pdf.Text {at:p,value:s,face})]})
     }
     let file = pdf.write(pdf.Document {pages,ttf:data})?
-    assert_eq(pdf.read(file)?.pages,pages.len())
+    let summary = pdf.read(file)?
+    assert_eq(summary.pages,pages.len())
+    for i,page in pages {
+        if let .text(t) = page.items[0] { assert_eq(summary.text.split("\\n")[i],t.value) }
+    }
     print(bytes.hex(file))
     let many = pdf.Document {pages:Vec.filled(1000,pages[0])}
     let start = time.monotonic()
@@ -437,8 +615,11 @@ fn main() -> Result(unit) {
     font = Path("/System/Library/Fonts/Supplemental/Arial.ttf")
     rng = random.Random(23)
     texts = [rng.randbytes(8).hex() for _ in range(16)]
+    if font.exists():
+        texts[0] = "café–€"
+        texts[1] = "Ελλάδα-Привет"
     inputs = [str(font) if font.exists() else "", *texts, ""]
-    for text in texts:
+    for text in texts[2:]:
         stream = f"BT /F1 12 Tf ({text}) Tj ET"
         parts = ["%PDF-1.4\n"]
         objects = [
@@ -458,7 +639,20 @@ fn main() -> Result(unit) {
         inputs.append("".join(parts).encode().hex())
     inputs += [(b"%PDF-1.4\n" + rng.randbytes(200) + b"\n%%EOF").hex() for _ in range(100)]
     out = subprocess.check_output([binary], text=True, input="\n".join(inputs) + "\n").splitlines()
-    assert out[2:] == texts + ["bad"] * 100
+    assert out[2:] == texts[2:] + ["bad"] * 100
+    try:
+        import io
+        import pikepdf
+    except ImportError:
+        pass
+    else:
+        buf = io.BytesIO()
+        with pikepdf.open(io.BytesIO(bytes.fromhex(out[0]))) as pdf:
+            assert not pdf.check_pdf_syntax()
+            pdf.save(buf, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+        check_input = ["", "probe", "", buf.getvalue().hex()]
+        result = subprocess.check_output([binary], text=True, input="\n".join(check_input)+"\n")
+        assert result.splitlines()[2:] == texts, result[-300:]
     if shutil.which("gs"):
         decoded = subprocess.check_output(
             [
@@ -475,7 +669,16 @@ fn main() -> Result(unit) {
         )
         assert decoded.decode().split() == texts, decoded[:100]
         print("Ghostscript 16 pages equal")
-    print("PDF 116 equal, 1000 pages write/read", out[1], "s")
+        external = subprocess.check_output(
+            ["gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite",
+             "-sOutputFile=-", "-"],
+            input=(b"%!PS\n/Helvetica findfont 20 scalefont setfont\n"
+                   b"100 600 moveto (Hello world) show showpage\n"),
+        )
+        result = subprocess.check_output([binary], text=True, input="\nprobe\n\n"+external.hex()+"\n")
+        assert result.splitlines()[2:] == ["Hello world"], result[-100:]
+        print("Ghostscript PDF read back")
+    print("PDF 114 equal, 1000 pages write/read", out[1], "s")
 
 
 def syntax_test(folder):
@@ -856,6 +1059,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="tmp") as folder:
         unicode_test(folder)
         color_test(folder)
+        png_test(folder)
         jpeg_test(folder)
         image_test(folder)
         svg_test(folder)

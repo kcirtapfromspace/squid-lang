@@ -539,7 +539,7 @@ import "std/png"
 fn main() -> Result(unit) {
     while let .some(line)=io.read_line() {
         match png.read(bytes.from_hex(line)?) {
-            .ok(im)=>print(bytes.hex(png.write(im)?))
+            .ok(im)=>print(bytes.hex(png.read(png.write(im)?)?.pixels))
             .err(_)=>print("-")
         }
     }
@@ -576,7 +576,7 @@ fn main() -> Result(unit) {
             row = rng.randbytes(w * c) if i % 2 else bytes([y]) * (w * c)
             f = y % 5
             raw.append(f)
-            plain.extend(b"\0" + row)
+            plain.extend(row)
             for j, v in enumerate(row):
                 a, b, d = (
                     row[j - c] if j >= c else 0,
@@ -590,7 +590,7 @@ fn main() -> Result(unit) {
         expected.append(bytes(plain))
     for value, raw in zip(lines(binary, samples), expected, strict=True):
         encoded = bytes.fromhex(value)
-        assert zlib.decompress(encoded[41:-16]) == raw
+        assert encoded == raw
     broken = [image(1, 1, 1, b"\x78\x9c" + rng.randbytes(i)) for i in range(500)]
     assert lines(binary, broken) == ["-"] * 500
     large = image(1024, 1024, 1, zlib.compress(bytes(1025 * 1024)))

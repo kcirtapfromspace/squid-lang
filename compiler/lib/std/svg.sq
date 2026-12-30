@@ -1,8 +1,4 @@
-/// SVG drawings: written, read as paths, and painted as pixels.
-/// SVG 2 geometry and a small pixel-coordinate renderer. Supports paths
-/// (M L H V Q T C S A Z, either case), rectangles, circles, ellipses and lines.
-/// Use presentation attributes, solid strokes and object-box gradient fills.
-/// No CSS, viewBox scaling, text rendering, external resources or clipping paths.
+/// Draw SVG geometry and paint it into an RGBA image.
 /// ```squid
 /// import "std/svg"
 /// fn main() !alloc -> Result(unit) {
@@ -10,6 +6,9 @@
 ///     .ok
 /// }
 /// ```
+///
+/// Supports inline presentation styles and local references. No external
+/// resources, text rendering, stylesheets or clipping paths.
 
 //! SVG 2 paths and transforms.
 import "std/color"
@@ -165,12 +164,22 @@ pub fn transform(text: str) !alloc -> Result(Matrix, SvgError) {
 }
 
 // SVG 2 endpoint-to-center conversion in the unit circle's coordinates.
+fn Cursor.flag(mut self: Cursor) -> Result(f64, SvgError) {
+    self.skip()
+    if self.peek() == ',' { self.i += 1
+        self.skip() }
+    let v = self.peek()
+    if v != 48 && v != 49 { return .err(bad()) }
+    self.i += 1
+    .ok(if v == 49 { 1.0 } else { 0.0 })
+}
+
 fn Cursor.arc(mut self: Cursor, p: Point, o: Point, mut out: Vec(Command)) !alloc -> Result(Point, SvgError) {
     let a = self.num()?.abs()
     let b = self.num()?.abs()
     let angle = math.radians(self.num()?)
-    let large = self.num()?
-    let sweep = self.num()?
+    let large = self.flag()?
+    let sweep = self.flag()?
     let q = self.point(o)?
     if large != 0.0 && large != 1.0 || sweep != 0.0 && sweep != 1.0 || out.len() > 65504 { return .err(bad()) }
     if p != q && a > 0.0 && b > 0.0 {
@@ -314,6 +323,19 @@ fn val(t: xml.Tag, k: str, d: f64) -> Result(f64, SvgError) {
 
 fn geometry(t: xml.Tag) !alloc -> Result(Vec(Command), SvgError) {
     match t.name {
+        "polygon" | "polyline" => {
+            let c = Cursor { s: attr(t, "points", "") }
+            let points: Vec(Command) = []
+            c.skip()
+            while c.i < c.s.len() {
+                let p = pt(c.num()?, c.num()?)
+                if points.is_empty() { points.push(.move(p)) } else { points.push(.line(p)) }
+                c.skip()
+                if points.len() > 65535 { return .err(bad()) }
+            }
+            if t.name == "polygon" && !points.is_empty() { points.push(.close) }
+            .ok(points)
+        }
         "path" => parse(attr(t, "d", ""))
         "line" => .ok([.move(pt(val(t, "x1", 0.0)?, val(t, "y1", 0.0)?)), .line(pt(val(t, "x2", 0.0)?, val(t, "y2", 0.0)?))])
         "rect" => {
@@ -365,7 +387,7 @@ fn gradient(t: xml.Tag, nodes: Vec(xml.Node)) !alloc -> Result(Brush, SvgError) 
 }
 
 struct Hit { x: f64, dir: i64 }
-struct Draw { im: image.Image, defs: HashMap(str, Brush), budget: i64 = 50000000 }
+struct Draw { refs: HashMap(str, xml.Node), layers: i64 = 0, im: image.Image, defs: HashMap(str, Brush), budget: i64 = 50000000 }
 fn Draw.spend(mut self: Draw, n: i64) -> Result(unit, SvgError) {
     if n > self.budget { return .err(bad()) }
     self.budget -= n
@@ -376,7 +398,123 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
     let lines = flatten(geometry(t)?, m)?
     let fill = attr(t, "fill", "black")
     let stroke = attr(t, "stroke", "none")
+    let alpha = min(1.0, max(0.0, val(t, "fill-opacity", 1.0)?))
     let even = attr(t, "fill-rule", "nonzero") == "evenodd"
+    self.fill(lines, fill, alpha, even)?
+    if stroke == "none" { return .ok }
+    let scale = (m.a * m.d - m.b * m.c).abs().sqrt()
+    let radius = val(t, "stroke-width", 1.0)? * scale / 2.0
+    if !(radius >= 0.0 && radius <= 1.0e7) { return .err(bad()) }
+    if radius == 0.0 { return .ok }
+    let pattern: Vec(f64) = []
+    let c = Cursor { s: attr(t, "stroke-dasharray", "none") }
+    let total = 0.0
+    if c.s != "none" {
+        c.skip()
+        while c.i < c.s.len() {
+            let v = c.num()? * scale
+            if !(v >= 0.0 && v <= 1.0e9) || pattern.len() > 1024 { return .err(bad()) }
+            total += v
+            pattern.push(v)
+            c.skip()
+        }
+        if pattern.len() % 2 == 1 {
+            let copy = pattern
+            pattern.extend(copy)
+            total *= 2.0
+        }
+    }
+    let cap = attr(t, "stroke-linecap", "butt")
+    let join = attr(t, "stroke-linejoin", "miter")
+    let limit = val(t, "stroke-miterlimit", 4.0)?
+    let offset = val(t, "stroke-dashoffset", 0.0)? * scale
+    let paths: Vec(Vec(Point)) = []
+    for line in lines {
+        if total == 0.0 { paths.push(line)
+            continue }
+        if total < 0.000001 || !(offset.abs() <= 1.0e15) { return .err(bad()) }
+        let index = 0
+        let remaining = pattern[0] - (offset - (offset / total).floor() * total)
+        let part: Vec(Point) = []
+        for i in 1..line.len() {
+            let a = line[i - 1]
+            let b = line[i]
+            let length = math.hypot(a.x - b.x, a.y - b.y)
+            let at = 0.0
+            while at < length {
+                self.spend(64)?
+                if remaining <= 0.0 {
+                    if !part.is_empty() { paths.push(part)
+                        part = [] }
+                    index = (index + 1) % pattern.len()
+                    remaining += pattern[index]
+                    continue
+                }
+                let step = min(remaining, length - at)
+                if index % 2 == 0 {
+                    if part.is_empty() { part.push(lerp(a, b, at / length)) }
+                    part.push(lerp(a, b, (at + step) / length))
+                }
+                at += step
+                remaining -= step
+            }
+        }
+        if !part.is_empty() { paths.push(part) }
+    }
+    let shapes: Vec(Vec(Point)) = []
+    for path_points in paths {
+        let n = path_points.len()
+        if n < 2 { continue }
+        let closed = path_points[0] == path_points[n - 1]
+        for i in 1..n {
+            let a = path_points[i - 1]
+            let b = path_points[i]
+            let len = math.hypot(b.x - a.x, b.y - a.y)
+            if len < 1.0e-10 { continue }
+            self.spend(512)?
+            let x = (b.x - a.x) / len * radius
+            let y = (b.y - a.y) / len * radius
+            let p = if !closed && i == 1 && cap == "square" { pt(a.x - x, a.y - y) } else { a }
+            let q = if !closed && i == n - 1 && cap == "square" { pt(b.x + x, b.y + y) } else { b }
+            shapes.push([pt(p.x + y, p.y - x), pt(q.x + y, q.y - x), pt(q.x - y, q.y + x), pt(p.x - y, p.y + x)])
+            if !closed && i == 1 && cap == "round" { shapes.push(disc(a, radius)) }
+            if !closed && i == n - 1 {
+                if cap == "round" { shapes.push(disc(b, radius)) }
+                continue
+            }
+            if join == "round" { shapes.push(disc(b, radius))
+                continue }
+            let next = path_points[if i == n - 1 { 1 } else { i + 1 }]
+            let distance = math.hypot(next.x - b.x, next.y - b.y)
+            if distance < 1.0e-10 { continue }
+            let u = (next.x - b.x) / distance * radius
+            let v = (next.y - b.y) / distance * radius
+            let cross = x * v - y * u
+            let sign = if cross > 0.0 { 1.0 } else { -1.0 }
+            let left = pt(b.x + sign * y, b.y - sign * x)
+            let right = pt(b.x + sign * v, b.y - sign * u)
+            let poly = [b, if cross > 0.0 { left } else { right }]
+            let dot = (x * u + y * v) / (radius * radius)
+            if join == "miter" && dot > -1.0 && 2.0 <= (1.0 + dot) * limit * limit {
+                poly.push(pt(b.x + sign * (y + v) / (1.0 + dot), b.y - sign * (x + u) / (1.0 + dot)))
+            }
+            poly.push(if cross > 0.0 { right } else { left })
+            shapes.push(poly)
+        }
+    }
+    self.fill(shapes, stroke, min(1.0, max(0.0, val(t, "stroke-opacity", 1.0)?)), false)
+}
+
+fn disc(p: Point, r: f64) !alloc -> Vec(Point) {
+    let points: Vec(Point) = []
+    for i in 0..24 {
+        let theta = math.TAU * i.to_f64() / 24.0
+        points.push(pt(p.x + r * theta.cos(), p.y + r * theta.sin()))
+    }
+    points
+}
+
+fn Draw.fill(mut self: Draw, lines: Vec(Vec(Point)), fill: str, alpha: f64, even: bool) !alloc -> Result(unit, SvgError) {
     let l = 1.0e9
     let r = -1.0e9
     let top = l
@@ -426,6 +564,7 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
                         let v = brush.v
                         let pos = if brush.radial { math.hypot(dx, dy) / u } else if u * u + v * v == 0.0 { 1.0 } else { (dx * u + dy * v) / (u * u + v * v) }
                         let c = color.gradient(brush.stops, pos, .srgb).map_err(|_e| bad())?
+                        c.a *= alpha
                         self.im.draw(.rect(ip(pt(x, y - 0.5)), ip(pt(x + 1.0, y + 0.5))), c).map_err(|_e| bad())?
                     }
                 }
@@ -434,49 +573,114 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
             }
         }
     }
-    if stroke != "none" {
-        let ink = css(stroke)?
-        let w = val(t, "stroke-width", 1.0)?
-        if w < 0.0 { return .err(bad()) }
-        for line in lines {
-            for i in 1..line.len() {
-                let a = line[i - 1]
-                let b = line[i]
-                self.spend(((a.x - b.x).abs() + w + 2.0).ceil().to_i64() * ((a.y - b.y).abs() + w + 2.0).ceil().to_i64())?
-                self.im.draw(.line(ip(a), ip(b), w), ink).map_err(|_e| bad())?
-            }
-        }
-    }
     .ok
 }
 
-fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix) !alloc -> Result(unit, SvgError) {
+fn styled(t: xml.Tag, parent: xml.Tag) !alloc -> xml.Tag {
+    let props: HashMap(str, str) = HashMap.new()
+    let keys = ["fill", "stroke", "stroke-width", "fill-rule", "stroke-linecap", "stroke-linejoin", "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "stroke-miterlimit"]
+    for a in parent.attributes { if keys.contains(a.name) { props[a.name] = a.value } }
+    for a in t.attributes { if a.value != "inherit" { props[a.name] = a.value } }
+    for entry in attr(t, "style", "").split(";") {
+        if let .some(p) = entry.split_once(":") {
+            let key = p.before.trim()
+            if keys.contains(key) || key == "opacity" { props[key] = p.after.trim() }
+        }
+    }
+    let out = xml.Tag { name: t.name }
+    for k, v in props { out.attributes.push(xml.Attribute { name: k, value: v }) }
+    out
+}
+
+fn Draw.collect(mut self: Draw, nodes: Vec(xml.Node), depth: i64) !alloc -> Result(unit, SvgError) {
+    if depth > 64 { return .err(bad()) }
     for node in nodes {
         if let .element(t, kids) = node {
+            let id = attr(t, "id", "")
+            if id != "" {
+                self.refs["#" + id] = node
+                if t.name == "linearGradient" || t.name == "radialGradient" { self.defs["url(#${id})"] = gradient(t, kids)? }
+            }
+            self.collect(kids, depth + 1)?
+        }
+    }
+    .ok
+}
+
+fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix, style: xml.Tag, depth: i64) !alloc -> Result(unit, SvgError) {
+    if depth > 64 { return .err(bad()) }
+    for node in nodes {
+        if let .element(tag, kids) = node {
+            if ["defs", "linearGradient", "radialGradient", "title", "desc"].contains(tag.name) { continue }
+            self.spend(50 + tag.attributes.len() + attr(tag, "style", "").len() + attr(tag, "d", "").len() + attr(tag, "points", "").len())?
+            let t = styled(tag, style)
             let m = mul(parent, transform(attr(t, "transform", ""))?)
+            let opacity = max(0.0, min(1.0, val(t, "opacity", 1.0)?))
+            if opacity == 0.0 { continue }
+            let under = image.Image { width: 0, height: 0, pixels: [] }
+            if opacity < 1.0 {
+                let area = self.im.width * self.im.height
+                self.spend(area)?
+                if self.layers + area > 16000000 { return .err(bad()) }
+                self.layers += area
+                under = self.im
+                self.im = image.new(under.width, under.height).map_err(|_e| bad())?
+            }
             match t.name {
-                "defs" | "g" => { self.visit(kids, m)? }
-                "linearGradient" | "radialGradient" => {
-                    let id = attr(t, "id", "")
-                    self.defs["url(#${id})"] = gradient(t, kids)?
+                "g" => { self.visit(kids, m, t, depth + 1)? }
+                "use" => {
+                    let href = attr(t, "href", attr(t, "xlink:href", ""))
+                    let ref = self.refs.get(href).ok_or(bad())?
+                    let shift = Matrix { e: val(t, "x", 0.0)?, f: val(t, "y", 0.0)? }
+                    self.visit([ref], mul(m, shift), t, depth + 1)?
                 }
-                "title" | "desc" => {}
                 _ => { self.render(t, m)? }
+            }
+            if opacity < 1.0 {
+                let area = under.width * under.height
+                for i in 0..area {
+                    let a = self.im.pixels[i * 4 + 3].to_f64() * opacity
+                    self.im.pixels[i * 4 + 3] = a.round().to_u8()
+                }
+                under.blend(self.im, 0, 0).map_err(|_e| bad())?
+                self.im = under
+                self.layers -= area
             }
         }
     }
     .ok
 }
 
-/// Paint into a transparent canvas. Fills sample pixel centers, strokes have
-/// round joins and caps in device units. Define gradients before use (32 stops).
-/// Group transforms only. Input up to 1 MiB with a 50 million work limit.
+fn viewport(t: xml.Tag, w: i64, h: i64) -> Result(Matrix, SvgError) {
+    let cursor = Cursor { s: attr(t, "viewBox", "") }
+    if cursor.s == "" { return .ok(Matrix {}) }
+    let x = cursor.num()?
+    let y = cursor.num()?
+    let width = cursor.num()?
+    let height = cursor.num()?
+    cursor.skip()
+    if width <= 0.0 || height <= 0.0 || cursor.i != cursor.s.len() { return .err(bad()) }
+    let a = w.to_f64() / width
+    let d = h.to_f64() / height
+    if !(a <= 1.0e9 && d <= 1.0e9) { return .err(bad()) }
+    let align = attr(t, "preserveAspectRatio", "xMidYMid meet").trim()
+    if align == "none" { return .ok(Matrix { a, d, e: -x * a, f: -y * d }) }
+    let scale = if align.ends_with("slice") { max(a, d) } else { min(a, d) }
+    let dx = if align.contains("xMin") { 0.0 } else if align.contains("xMax") { 1.0 } else { 0.5 }
+    let dy = if align.contains("YMin") { 0.0 } else if align.contains("YMax") { 1.0 } else { 0.5 }
+    .ok(Matrix { a: scale, d: scale, e: dx * (w.to_f64() - width * scale) - x * scale, f: dy * (h.to_f64() - height * scale) - y * scale })
+}
+
+/// Paint the root viewport into a transparent canvas. Fill samples pixel centers.
+/// Local references and groups nest up to 64 levels. Up to 1 MiB and 50 million work units.
 pub fn paint(text: str, width: i64, height: i64) !alloc -> Result(image.Image, SvgError) {
     if text.len() > 1048576 { return .err(bad()) }
     let .element(t, kids) = xml.parse(text).map_err(|e| SvgError { message: e.message })? else { return .err(bad()) }
     if t.name != "svg" { return .err(bad()) }
-    let d = Draw { im: image.new(width, height).map_err(|_e| bad())?, defs: HashMap.new() }
-    d.visit(kids, transform(attr(t, "transform", ""))?)?
+    let d = Draw { im: image.new(width, height).map_err(|_e| bad())?, defs: HashMap.new(), refs: HashMap.new() }
+    d.collect(kids, 0)?
+    let root = xml.Tag { name: "g", attributes: t.attributes }
+    d.visit([.element(root, kids)], viewport(t, width, height)?, xml.Tag { name: "" }, 0)?
     .ok(d.im)
 }
 
@@ -498,4 +702,12 @@ test "malformed geometry" (s: str) {
     let _ = parse(s)
     let _ = transform(s)
     let _ = paint(s, 4, 4)
+}
+
+test "viewport, inheritance and packed arc flags" {
+    assert_eq(parse("M0 0A5 5 0 0110 0")?, parse("M0 0A5 5 0 0 1 10 0")?)
+    let im = paint("<svg viewBox='0 0 2 2'><defs><polygon id='p' points='0,0 2,0 2,2 0,2'/></defs><g style='fill:red; opacity:0.5'><use href='#p'/></g></svg>", 8, 4)?
+    assert_eq(im.pixels[0..4], [0, 0, 0, 0])
+    assert_eq(im.pixels[8..12], [255, 0, 0, 128])
+    assert(paint("<svg><use id='x' href='#x'/></svg>", 8, 8).is_err())
 }
