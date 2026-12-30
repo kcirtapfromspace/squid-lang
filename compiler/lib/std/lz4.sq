@@ -48,7 +48,10 @@ fn rotl32(x: u32, r: i64) -> u32
 fn u32_le(data: Vec(u8), p: i64) -> u32
     requires p >= 0 && p + 4 <= data.len()
 {
-    data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+    // Bound the index arithmetic and load the highest byte first so
+    // the backend can share a bounds check across the four byte reads.
+    let i = p & 0x3FFFFFFFFFFFFFFF
+    (data[i + 3].to_u32() << 24) | (data[i + 2].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i].to_u32()
 }
 
 fn put32_le(mut out: Vec(u8), v: u32) !alloc
@@ -230,6 +233,19 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
         let token = src[pos].to_i64()
         pos += 1
         let lit_len = token >> 4
+        // With room for both lengths, only the distance needs checking.
+        if lit_len < 15 && (token & 15) < 15 && end - pos >= 16 && limit - out.len() >= 32 {
+            let at = pos + lit_len
+            let off = src[at].to_i64() | (src[at + 1].to_i64() << 8)
+            let from = out.len() + lit_len - off
+            let count = (token & 15) + 4
+            if off >= count && from >= dict_base {
+                out.extend(src[pos..at])
+                out.extend(out[from..from + count])
+                pos = at + 2
+                continue
+            }
+        }
         let avail = limit - out.len()
         if lit_len == 15 {
             lit_len = read_ext_len(src, mut pos, end, 15, avail)?
@@ -237,7 +253,7 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
             return .err(bad("output exceeds limit"))
         }
         if lit_len > end - pos { return .err(bad("truncated literals")) }
-        copy_bytes(mut out, src, pos, lit_len)
+        if lit_len != 0 { out.extend(src[pos..pos + lit_len]) }
         pos += lit_len
         if pos == end { break }
         if end - pos < 2 { return .err(bad("truncated match offset")) }
@@ -251,7 +267,10 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
         } else if match_len > avail2 {
             return .err(bad("output exceeds limit"))
         }
-        bytes.copy_back(mut out, offset, match_len)
+        if offset >= match_len {
+            let at = out.len() - offset
+            out.extend(out[at..at + match_len])
+        } else { bytes.copy_back(mut out, offset, match_len) }
     }
     .ok
 }
@@ -344,6 +363,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     if max_size > 4611686018427387903 { max_size = 4611686018427387903 }
     if data.is_empty() { return .err(bad("empty input")) }
     let out: Vec(u8) = []
+    out.reserve(min(max_size, min(data.len(), 8388608) * 2))
     let pos = 0
     let n = data.len()
     while pos < n

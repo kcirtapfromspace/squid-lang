@@ -484,13 +484,50 @@ fn main() !alloc !io !panic -> Result(unit) {
     prose = (Path("docs/guide.md").read_bytes() * 8) + rng.randbytes(4096) + Path("docs/internals.md").read_bytes() * 4
     samples.append(prose)
 
+    # Block boundaries, including raw fallback and an overlapping long run.
+    for n in (131071, 131072, 131073, 262145):
+        samples.extend([rng.randbytes(n), b"Q" * n, (prose * 2)[:n]])
+    # Sparse weights ending in a long run of zeros before the implied symbol.
+    samples.append(bytes(rng.choices(b"ab cd efghijklmn" + bytes([255]), k=65536)))
+    chunk = rng.randbytes(131072)
+    samples.append(chunk * 2)
+
     # 1) Squid compress -> zstd -d check
     c_out = run_lines(binary, [f"c {s.hex()}" for s in samples])
     for raw, h in zip(samples, c_out, strict=True):
         got = subprocess.check_output(
             [zstd_bin, "-d", "-c"], input=bytes.fromhex(h), stderr=subprocess.DEVNULL, timeout=10
         )
+        assert len(h) // 2 <= len(raw) + 13 + 3 * max(1, (len(raw) + 131071) // 131072) + int(len(raw) > 8388608)
         assert got == raw
+
+    own = run_lines(binary, [f"d {h}" for h in c_out])
+    assert own == [raw.hex() for raw in samples]
+    assert len(c_out[-1]) // 2 < len(chunk) + 100
+
+    # Use the optional corpus without hex-encoding tens of megabytes.
+    corpus = Path(os.environ.get("SQUID_CORPUS", "evals/cache"))
+    if (corpus / "mozilla").is_file():
+        roundtrip = build(folder, "zstd_file", """
+import "std/env"
+import "std/fs"
+import "std/zstd"
+fn main() !alloc !fs !panic !proc -> Result(unit) {
+    let args = env.args()
+    let data = fs.read(args[0])?
+    let packed = zstd.compress(data)
+    assert(zstd.decompress(packed)? == data)
+    fs.write(args[1], packed)?
+    .ok
+}
+""")
+        for name in ("mozilla", "dickens", "mr"):
+            src = corpus / name
+            if src.is_file():
+                dst = Path(folder) / (name + ".zst")
+                subprocess.run([roundtrip, src, dst], check=True, timeout=60)
+                subprocess.run([zstd_bin, "-t", dst], check=True)
+                assert subprocess.check_output([zstd_bin, "-dc", dst]) == src.read_bytes()
 
     # 2) zstd CLI across many levels & flags -> Squid decompress
     flag_sets = [

@@ -39,7 +39,7 @@ fn Br.fill(mut self: Br) {
 
 fn Br.read(mut self: Br, n: i64) -> Result(i64, BrotliError) requires n >= 0 && n <= 24 {
     if n == 0 { return .ok(0) }
-    self.fill()
+    if self.av < n { self.fill() }
     if n > self.av { return .err(bad("truncated stream")) }
     let v = (self.acc & ((1.to_u64() << n) - 1)).to_i64()
     self.acc = self.acc >> n
@@ -73,7 +73,7 @@ fn hbit(x: i64) -> i64 requires x >= 1 {
     while (x >> b) > 1 && b < 30 { b += 1 }
     b
 }
-struct Huff { single: i64 = -1, counts: Vec(i64) = [], syms: Vec(i64) = [] }
+struct Huff { fast: Vec(i64) = [], single: i64 = -1, counts: Vec(i64) = [], syms: Vec(i64) = [] }
 fn build_huff(lens: Vec(i64), max_b: i64) !alloc -> Result(Huff, BrotliError) {
     let counts = Vec.filled(max_b + 1, 0)
     let total = 0
@@ -101,12 +101,36 @@ fn build_huff(lens: Vec(i64), max_b: i64) !alloc -> Result(Huff, BrotliError) {
         syms[off[l]] = s
         off[l] += 1
     } }
-    .ok(Huff { counts, syms })
+    // Replicate short codes across all suffixes. Long codes fall through.
+    let fast = Vec.filled(512, 0)
+    let code = 0
+    let index = 0
+    for b in 1..(min(9, max_b) + 1) {
+        code *= 2
+        for _ in 0..counts[b] {
+            let rev = 0
+            for j in 0..b { rev = rev * 2 + ((code >> j) & 1) }
+            while rev < 512 {
+                fast[rev] = syms[index] * 16 + b
+                rev += 1 << b
+            }
+            index += 1
+            code += 1
+        }
+    }
+    .ok(Huff { counts, syms, fast })
 }
 
 fn Br.sym(mut self: Br, h: Huff) -> Result(i64, BrotliError) {
     if h.single >= 0 { return .ok(h.single) }
-    self.fill()
+    if self.av < 15 { self.fill() }
+    let entry = h.fast[(self.acc & 511).to_i64()]
+    let width = entry & 15
+    if width > 0 && width <= self.av {
+        self.acc = self.acc >> width
+        self.av -= width
+        return .ok(entry >> 4)
+    }
     let code = 0
     let base = 0
     for b in 1..h.counts.len() {
