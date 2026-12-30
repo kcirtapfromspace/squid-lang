@@ -144,7 +144,7 @@
   "zip: through a link": {
    "squid": [
     "refused",
-    "refused: cannot make dir /private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-g5lbg2ek/into/d: not a directory"
+    "refused: cannot make dir $TMPDIR/trial-l67ro579/into/d: not a directory"
    ],
    "rust": [
     "refused",
@@ -156,7 +156,7 @@
    ],
    "python": [
     "refused",
-    "refused: NotADirectoryError [Errno 20] Not a directory: '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-un_ejgnj/into/d/evil.txt'"
+    "refused: NotADirectoryError [Errno 20] Not a directory: '$TMPDIR/trial-39xt_8iu/into/d/evil.txt'"
    ],
    "blood": [
     "-",
@@ -178,7 +178,7 @@
    ],
    "python": [
     "refused",
-    "refused: OutsideDestinationError '../outside/evil.txt' would be extracted to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-uwzklnxj/outside/ev"
+    "refused: OutsideDestinationError '../outside/evil.txt' would be extracted to '$TMPDIR/trial-uea9a73q/outside/ev"
    ],
    "blood": [
     "-",
@@ -214,7 +214,7 @@
    ],
    "rust": [
     "refused",
-    "refused: trying to unpack outside of destination path: /private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-eul3_t_u/into"
+    "refused: trying to unpack outside of destination path: $TMPDIR/trial-q82_vway/into"
    ],
    "zig": [
     "escapes",
@@ -222,7 +222,7 @@
    ],
    "python": [
     "refused",
-    "refused: LinkOutsideDestinationError 'd' would link to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-_l_4yzbo/outside', which is outside the d"
+    "refused: LinkOutsideDestinationError 'd' would link to '$TMPDIR/trial-ijjx_p3h/outside', which is outside the d"
    ],
    "blood": [
     "-",
@@ -236,7 +236,7 @@
    ],
    "rust": [
     "refused",
-    "refused: failed to unpack `/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-g770sj1w/into/h`"
+    "refused: failed to unpack `$TMPDIR/trial-jb7gyct5/into/h`"
    ],
    "zig": [
     "refused",
@@ -244,7 +244,7 @@
    ],
    "python": [
     "refused",
-    "refused: LinkOutsideDestinationError 'h' would link to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-lsyb3n8_/outside/old.txt', which is outsi"
+    "refused: LinkOutsideDestinationError 'h' would link to '$TMPDIR/trial-69kbgf_y/outside/old.txt', which is outsi"
    ],
    "blood": [
     "-",
@@ -254,11 +254,11 @@
   "regex: `^(a+)+$`": {
    "squid": [
     "taken",
-    "false 1.6749996575526893e-05"
+    "false 1.7708007362671196e-05"
    ],
    "rust": [
     "taken",
-    "false 0.000069458"
+    "false 0.000087125"
    ],
    "zig": [
     "-",
@@ -280,7 +280,7 @@
    ],
    "rust": [
     "safe",
-    "1.1 times as long as other keys"
+    "1.0 times as long as other keys"
    ],
    "zig": [
     "safe",
@@ -302,15 +302,15 @@
    ],
    "rust": [
     "safe",
-    "1.3 times as long as other keys"
+    "1.0 times as long as other keys"
    ],
    "zig": [
     "slow",
-    "395.8 times as long as other keys"
+    "419.6 times as long as other keys"
    ],
    "python": [
     "safe",
-    "1.2 times as long as other keys"
+    "1.0 times as long as other keys"
    ],
    "blood": [
     "-",
@@ -595,5 +595,14 @@
    "n_number_minus_infinity.json": "taken"
   },
   "blood": {}
- }
+ },
+ "Wycheproof": [
+  "chacha20_poly1305_test.json: 325 vectors, 0 may go either way, 0 wrong",
+  "xchacha20_poly1305_test.json: 315 vectors, 0 may go either way, 0 wrong",
+  "x25519_test.json: 518 vectors, 254 may go either way, 0 wrong",
+  "ed25519_test.json: 210 vectors, 29 may go either way, 0 wrong",
+  "hkdf_sha256_test.json: 86 vectors, 0 may go either way, 0 wrong",
+  "pbkdf2_hmacsha256_test.json: 60 vectors, 0 may go either way, 0 wrong",
+  "hmac_sha256_test.json: 174 vectors, 0 may go either way, 0 wrong"
+ ]
 }
