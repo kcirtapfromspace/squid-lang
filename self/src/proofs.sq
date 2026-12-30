@@ -29,6 +29,12 @@ pub fn all(mut s: sema.Sema, filter: str) !alloc !panic -> Vec(Line) {
         index[key] = lines.len()
         lines.push(Line { report: r, file: r.span.file, at: s.diags.pos(r.span.file, r.span.start) })
     }
+    for id in 0..s.consts.len() {
+        let k = s.consts[id]
+        if s.modules[k.module].package != own || !k.name.contains(filter) { continue }
+        let .some(r) = prove.initializer(mut s, id) else { continue }
+        if !r.checks.is_empty() { lines.push(Line { report: r, file: r.span.file, at: s.diags.pos(r.span.file, r.span.start) }) }
+    }
     lines.sort_by_key(|l| l.report.span.start)
     lines.sort_by_key(|l| l.file)
     lines
