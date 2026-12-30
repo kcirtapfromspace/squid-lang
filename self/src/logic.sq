@@ -553,6 +553,11 @@ pub fn Terms.about(mut self, t: i64) !alloc -> Vec(i64) {
             out.push(self.implies(usual, self.natural(t)))
             out.push(self.implies(usual, self.at_most(t, a)))
             out.push(self.implies(above, self.below(t, d)))
+            // A multiple of `d` leaves nothing.
+            if let .some(xs) = self.args(a, .times) && (xs[0] == d || xs[1] == d) {
+                let some = self.not(self.zero(d))
+                out.push(self.implies(some, self.zero(t)))
+            }
             let least = self.sub(none, d)
             out.push(self.implies(above, self.below(least, t)))
         }
@@ -799,6 +804,7 @@ fn Terms.inner(self, t: i64) !alloc -> str { if let .sum(_, _) = self.list[t] { 
 
 fn Terms.term(self, atom: i64, by: i64, first: bool) !alloc -> str {
     let sign = if by < 0 { if first { "-" } else { " - " } } else if first { "" } else { " + " }
+    if (by == 2 || by == -2) && self.args(atom, .half) != .none { return sign + "2^63" }
     let size = if by == LEAST { "2^63" } else { "${by.abs()}" }
     sign + if by == 1 || by == -1 { self.text(atom) } else { "${size} * ${self.text(atom)}" }
 }

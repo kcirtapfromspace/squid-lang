@@ -99,7 +99,8 @@ pub fn text(d: diag.Diags, lines: Vec(Line), full: bool) !alloc -> str {
             if c.proved { continue }
             let p = d.pos(c.span.file, c.span.start)
             let f = d.files[c.span.file]
-            let code = f.source[c.span.start..c.span.end].replace("\n", " ")
+            let there = c.part ?? c.span
+            let code = d.files[there.file].source[there.start..there.end].replace("\n", " ")
             out += "      ${f.path}:${p.line}:${p.col}: ${c.what}: `${if code.len() > 60 { code.chars()[0..min(56, code.chars().len())].join("") + " ..." } else { code }}`\n"
             if !c.known.is_empty() { out += "          known here: ${c.known.join(", ")}\n" }
         }

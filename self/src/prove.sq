@@ -12,7 +12,8 @@ import "./logic"
 import "./solve"
 
 /// One place where the program could stop, or a contract.
-pub struct Check { span: tree.Span, what: str, contract: bool, proved: bool, known: Vec(str) = [] }
+/// Of a contract with several parts, `part` is the first that was not shown.
+pub struct Check { span: tree.Span, what: str, contract: bool, proved: bool, part: Option(tree.Span) = .none, known: Vec(str) = [] }
 
 /// What came out for one function.
 /// `asked` if it says `proved`, `promises` if it has contracts.
@@ -71,6 +72,9 @@ const DEEP = 4
 const MOST_FACTS = 60
 const MOST_ATOMS = 40
 
+/// The first part of a contract that was not shown, and what was known then.
+struct Gap { span: tree.Span, known: Vec(str) }
+
 struct Walk {
     s: sema.Sema
     t: logic.Terms = logic.Terms {}
@@ -85,6 +89,7 @@ struct Walk {
     ints: HashMap(i64, i64) = HashMap.new()
     functions: HashMap(i64, i64) = HashMap.new()
     wild: bool = true
+    missing: Option(Gap) = .none
     closures: HashMap(i64, Closure) = HashMap.new()
     /// The functions that are being looked into.
     open: Vec(i64) = []
@@ -352,7 +357,8 @@ fn Walk.known(self, goal: i64) !alloc -> Vec(str) {
         if !names.any(|n| there.contains(n)) { continue }
         let text = self.t.text(f)
         if self.is_mixed(there) { continue }
-        if text.len() <= 60 && !text.contains("…") && !out.contains(text) { out.push(text) }
+        // That a number fits into its type is no news.
+        if text.len() <= 60 && !text.contains("…") && !text.contains("2^6") && !out.contains(text) { out.push(text) }
     }
     if out.len() > 4 { out[out.len() - 4..] } else { out }
 }
@@ -1354,9 +1360,11 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
 fn Walk.contract(mut self, n: tir.Node, span: tree.Span, what: str) !alloc !panic {
     if !self.now.live { return }
     if self.quiet > 0 { return self.suppose(n) }
+    self.missing = .none
     let proved = self.each_way(n, true)
-    let known: Vec(str) = if proved { [] } else { self.lately() }
-    self.checks.push(Check { span: self.at ?? span, what, contract: true, proved, known })
+    let gap = self.missing
+    let known: Vec(str) = if let .some(m) = gap { m.known } else { [] }
+    self.checks.push(Check { span: self.at ?? span, what, contract: true, proved, part: gap.map(|m| m.span), known })
 }
 
 /// Something that the program has checked, or will have, is true.
@@ -1413,6 +1421,7 @@ fn Walk.each_way(mut self, n: tir.Node, ask: bool) !alloc !panic -> bool {
     }
     let c = self.expr(n)
     let ok = !ask || self.holds(c)
+    if !ok && self.missing.is_none() { self.missing = .some(Gap { span: n.span, known: self.known(c) }) }
     self.fact(c)
     ok
 }
@@ -1776,7 +1785,7 @@ fn Walk.lately(self) !alloc -> Vec(str) {
     let out: Vec(str) = []
     for i in 0..min(3, self.now.facts.len()) {
         let text = self.t.text(self.now.facts[self.now.facts.len() - 1 - i])
-        if text.len() <= 60 && !text.contains("…") { out.push(text) }
+        if text.len() <= 60 && !text.contains("…") && !text.contains("2^6") { out.push(text) }
     }
     out.reverse()
     out
