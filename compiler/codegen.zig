@@ -52,6 +52,7 @@ pub fn generate(s: *Sema, options: Options) Output {
 const Gen = struct {
     s: *Sema,
     a: std.mem.Allocator,
+    draws: std.AutoHashMapUnmanaged(Type, void) = .empty,
     types_out: Buf = .empty,
     decls: Buf = .empty,
     protos: Buf = .empty,
@@ -704,13 +705,35 @@ const Gen = struct {
                 var f: Fun = .{ .g = g, .body = b, .ret = b.ret, .is_test = true };
                 f.setBody(b);
                 f.pushFrame();
+                for (b.params) |id| {
+                    const l = b.locals[id];
+                    const ct = g.cType(l.ty);
+                    const desc_ = g.desc(l.ty);
+                    if (!(g.draws.getOrPut(g.a, l.ty) catch oom()).found_existing)
+                        g.put(&g.bodies, "static void draw_{d}({s} *out) {{ sq_draw(out, {s}, 0); }}\n", .{ @intFromEnum(l.ty), ct, desc_ });
+                    f.line("{s} {s} = {{0}};", .{ ct, f.text[id] });
+                    f.line("draw_{d}(&{s});", .{ @intFromEnum(l.ty), f.text[id] });
+                    f.own(f.text[id], l.ty);
+                    f.line("sq_input({s}, &{s}, {s});", .{ g.cString(l.name), f.text[id], desc_ });
+                }
+                if (b.params.len != 0) f.line("sq_record();", .{});
+                for (b.requires) |r| {
+                    f.pushFrame();
+                    const v = f.expr(r);
+                    f.line("if (!{s}) {{", .{v.code});
+                    f.line("sq_rejected = true;", .{});
+                    f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
+                    f.line("}}", .{});
+                    f.popFrame(true);
+                }
                 _ = f.expr(b.body);
                 if (b.body.ty != .never) f.ret_(g.fmt("(({s}){{ .tag = 0 }})", .{ret}));
                 f.popFrame(false);
                 g.put(&g.bodies, "static {s} test_{d}(void) {{\n{s}}}\n", .{ ret, i, f.w.items });
                 g.put(&g.bodies, "static void run_{d}(void) {{\n    {s} r = test_{d}();\n    if (r.tag != 0) {{ {s} sq_test_fail(m); sq_str_drop(m); {s} }}\n}}\n", .{ i, ret, i, g.errorText(b.ret), g.dropText(b.ret, "r") });
                 const p = s.diags.pos(t.decl.span.file, t.decl.span.start);
-                g.put(&table, "    {{{s}, {s}, run_{d}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i });
+                const src = s.diags.files.items[t.decl.span.file].source[t.decl.span.start..t.decl.span.end];
+                g.put(&table, "    {{{s}, {s}, run_{d}, {s}}},\n", .{ g.cString(t.title), g.cString(g.fmt("{s}:{d}", .{ s.diags.files.items[t.decl.span.file].path, p.line })), i, if (b.params.len == 0) "0" else g.cString(src) });
             }
             g.put(&main, "static const SqTest tests[] = {{\n{s}    {{0, 0, 0}},\n}};\n\nint main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}}\n", .{table.items});
         } else if (o.target == .web) {

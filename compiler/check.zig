@@ -27,8 +27,29 @@ pub fn all(s: *Sema) !void {
         const t = s.tests.items[i];
         const ret = s.resultOf(.unit, s.error_);
         var c: Ctx = .{ .s = s, .module = t.module, .ret = ret, .is_test = true };
-        const body = c.fnBody(t.decl.kind.test_.body, ret, true);
-        s.tests.items[i].body = c.finish(s.diags.print("test \"{s}\"", .{t.title}), &.{}, body);
+        const d = t.decl.kind.test_;
+        c.push();
+        const params = c.list(u32, d.params.len);
+        for (d.params, params) |p, *id| {
+            const ty = c.resolve(p.ty.?);
+            if (p.is_mut or !s.sampleable(ty)) s.diags.err("TYP_SAMPLE", p.name.span, "test inputs must be immutable values without functions, pointers or handles", .{});
+            id.* = c.declare(p.name.text, ty, .param, p.name.span);
+        }
+        const pre = c.list(*const Node, d.contracts.len);
+        for (d.contracts, pre) |k, *n| {
+            c.push();
+            c.in_contract = true;
+            n.* = c.expect(k.expr, .bool_);
+            c.in_contract = false;
+            c.pop();
+            if (c.effects != 0) s.diags.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses {s}", .{s.showEffects(c.effects)});
+            c.effects = 0;
+        }
+        const body = c.fnBody(d.body, ret, true);
+        c.pop();
+        const checked = c.finish(s.diags.print("test \"{s}\"", .{t.title}), params, body);
+        checked.requires = pre;
+        s.tests.items[i].body = checked;
     }
     if (s.main) |m| mainSignature(s, m);
     var done: usize = 0;
@@ -292,7 +313,7 @@ const Ctx = struct {
         return if (c.parent) |p| p.hasLocal(name) else false;
     }
 
-    fn finish(c: *Ctx, name: []const u8, params: []const u32, body: *const Node) *const tir.Body {
+    fn finish(c: *Ctx, name: []const u8, params: []const u32, body: *const Node) *tir.Body {
         const b = c.s.arena.create(tir.Body) catch @panic("out of memory");
         b.* = .{ .name = name, .locals = c.locals.items, .params = params, .captures = c.captures.items, .ret = c.ret, .body = body };
         return b;
@@ -1213,8 +1234,8 @@ const Ctx = struct {
             if (s.diags.errors > 100) break :blk ""; // The search is long, and nobody reads on.
             inline for (.{
                 .{ "null", "; there is no null, use `Option` and `.none`" }, .{ "nil", "; there is no nil, use `Option` and `.none`" }, .{ "None", "; write `.none`" },
-                .{ "Some", "; write `.some(...)`" },                         .{ "Ok", "; write `.ok(...)`" },                         .{ "Err", "; write `.err(...)`" },
-                .{ "println", "; write `print(...)`, which ends the line" }, .{ "eprintln", "; write `eprint(...)`" },                 .{ "len", "; it is a method: `x.len()`" },
+                .{ "Some", "; write `.some(...)`" },                         .{ "Ok", "; write `.ok(...)`" },                           .{ "Err", "; write `.err(...)`" },
+                .{ "println", "; write `print(...)`, which ends the line" }, .{ "eprintln", "; write `eprint(...)`" },                  .{ "len", "; it is a method: `x.len()`" },
                 .{ "String", "; text is `str`" },                            .{ "this", "; the receiver is `self`" },
             }) |h| if (std.mem.eql(u8, h[0], name)) break :blk h[1];
             for (c.scopes.items) |sc| for (sc.names.items) |e| if (near(e.name, name)) break :blk s.diags.print("; did you mean `{s}`?", .{e.name});
@@ -1948,8 +1969,8 @@ const Ctx = struct {
         }
         switch (s.types.kind(ty)) {
             .adt => |a| if (s.adts.items[a.id].methods.get(name)) |id| return .{ .fn_ = id },
-            .vec =>  if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = id },
-            .map =>  if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = id },
+            .vec => if (s.core_methods.get(s.diags.print("Vec.{s}", .{name}))) |id| return .{ .fn_ = id },
+            .map => if (s.core_methods.get(s.diags.print("HashMap.{s}", .{name}))) |id| return .{ .fn_ = id },
             .param => |p| {
                 var b = p.bounds >> sema.first_trait;
                 while (b != 0) : (b &= b - 1) for (s.traits.items[@ctz(b)].methods) |*m| {
@@ -2033,11 +2054,11 @@ const Ctx = struct {
                 for (s.adts.items[a.id].methods.keys()) |k| if (near(k, name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k});
             }
             inline for (.{
-                .{ "to_string", "; write `\"${x}\"`" },        .{ "to_str", "; write `\"${x}\"`" },         .{ "unwrap_or", "; write `x ?? default`" }, .{ "clone", "; values are copied by themselves" },
-                .{ "length", "; it is `len()`" },              .{ "size", "; it is `len()`" },              .{ "append", "; it is `push(x)`, or `extend(xs)`" }, .{ "iter", "; loop over the value itself, or call `map`, `filter`... on it" },
-                .{ "is_some", "; write `if let .some(x) = ...`" }, .{ "to_owned", "; values are copied by themselves" }, .{ "as_str", "; it is a `str` already" }, .{ "collect", "; `map` and `filter` give a `Vec` already" },
-                .{ "push_str", "; write `s += text`" },        .{ "push", "; write `s += text`" },          .{ "contains_key", "; it is `contains(key)`" }, .{ "has", "; it is `contains(x)`" }, .{ "len_utf8", "; it is `len()`" },
-                .{ "min", "; write `min(a, b)`" },             .{ "max", "; write `max(a, b)`" },           .{ "clamp", "; write `clamp(x, low, high)`" },
+                .{ "to_string", "; write `\"${x}\"`" },            .{ "to_str", "; write `\"${x}\"`" },                  .{ "unwrap_or", "; write `x ?? default`" },          .{ "clone", "; values are copied by themselves" },
+                .{ "length", "; it is `len()`" },                  .{ "size", "; it is `len()`" },                       .{ "append", "; it is `push(x)`, or `extend(xs)`" }, .{ "iter", "; loop over the value itself, or call `map`, `filter`... on it" },
+                .{ "is_some", "; write `if let .some(x) = ...`" }, .{ "to_owned", "; values are copied by themselves" }, .{ "as_str", "; it is a `str` already" },            .{ "collect", "; `map` and `filter` give a `Vec` already" },
+                .{ "push_str", "; write `s += text`" },            .{ "push", "; write `s += text`" },                   .{ "contains_key", "; it is `contains(key)`" },      .{ "has", "; it is `contains(x)`" },
+                .{ "len_utf8", "; it is `len()`" },                .{ "min", "; write `min(a, b)`" },                    .{ "max", "; write `max(a, b)`" },                   .{ "clamp", "; write `clamp(x, low, high)`" },
             }) |h| if (std.mem.eql(u8, h[0], name.text)) break :blk h[1];
             const prefix: []const u8 = switch (s.types.kind(ty)) {
                 .vec => "Vec.",

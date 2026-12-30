@@ -221,3 +221,9 @@ test "only effects between the parameter list and return type belong to the func
     assert_eq(rows[0].effects, ["io"])
     assert_eq(rows[1].effects, ["net"])
 }
+
+test "sample guards are keywords and tests stay out of the API" {
+    let code = "test \"index\" (i: i64) requires i >= 0 { assert(i >= 0) }"
+    assert(html(code).contains("<span class=\"k\">requires</span>"))
+    assert(signatures(code).is_empty())
+}

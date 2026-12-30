@@ -22,7 +22,8 @@ const usage =
     \\  squidc new NAME               start a project
     \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
     \\  squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
-    \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
+    \\  squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
+    \\  squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
@@ -58,6 +59,7 @@ const App = struct {
     dep_path: ?[]const u8 = null,
     dep_git: ?[]const u8 = null,
     dep_rev: ?[]const u8 = null,
+    sampling: std.ArrayList([]const u8) = .empty,
     rest: []const []const u8 = &.{},
 
     fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
@@ -620,6 +622,16 @@ const App = struct {
     fn cmdTest(app: *App) !void {
         if (app.target == .web) fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly", .{});
         const f = try app.front(true);
+        if (app.emit_c) {
+            const out = app.out orelse "tests.c";
+            app.checkOutput(out);
+            const c = try app.cCode(f.p, f.s, .{ .tests = true, .filter = app.filter, .target = app.target });
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
+            return;
+        }
+        if (app.json) try app.sampling.append(app.a, "--json");
+        try app.sampling.appendSlice(app.a, app.rest);
+        app.rest = app.sampling.items;
         app.exec(try app.compile(f.p, f.s, .{ .tests = true, .filter = app.filter }));
     }
 
@@ -862,6 +874,10 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--folded")) app.folded = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--seed") or std.mem.eql(u8, x, "--samples")) {
+                app.sampling.append(app.a, x) catch unreachable;
+                app.sampling.append(app.a, next.get(args, &i)) catch unreachable;
+            } //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--target")) {
                 const v = next.get(args, &i);
@@ -917,6 +933,7 @@ fn run(init: std.process.Init) !void {
     else if (is(cmd, "build")) try app.cmdBuild() //
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
+    else if (is(cmd, "prove")) App.fatal("this is the compiler that builds the first one; `prove` is in the compiler written in Squid: squidc build self --release -o squidc", .{})
     else if (is(cmd, "profile")) try app.cmdProfile() //
     else if (is(cmd, "version") or is(cmd, "--version")) return Io.File.stdout().writeStreamingAll(init.io, "squidc " ++ version ++ "\n") //
     else if (is(cmd, "help") or is(cmd, "--help")) return Io.File.stdout().writeStreamingAll(init.io, app.diags.print(usage, .{version})) //

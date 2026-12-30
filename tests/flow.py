@@ -410,6 +410,8 @@ class Gen:
                 args = [self.leaf(p, []) for p in params]
                 lines.append((f'print("{name} ${{{name}({", ".join(a for a, _ in args)})}}")', name, call, [f({}) for _, f in args]))
         text += "fn main() !io !alloc {\n" + "\n".join(l[0] for l in lines) + "\n}\n"
+        ty = self.r.choice([I, B, S, O, R, V])
+        text += f'test "short circuit" (xs: Vec({ty}), i: i64) requires i >= 0 {{ assert(i >= xs.len() || xs[i] == xs[i]) }}\n'
         code = 0
         try:
             for _, name, call, args in lines: self.out.append(f"{name} {show(call(args))}")

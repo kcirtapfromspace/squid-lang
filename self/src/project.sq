@@ -13,7 +13,7 @@ import "./tree"
 pub const LIBS = [
     "fs", "env", "proc", "io", "time", "math", "rand", "path", "bytes", "hash", "log", "gzip", "json",
     "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal", "diff", "png", "term", "metrics", "lru",
-    "toml", "proto", "url", "regex", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+    "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
 ]
 
 pub struct Project {

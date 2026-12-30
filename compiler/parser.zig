@@ -211,8 +211,23 @@ const Parser = struct {
         if (p.word("test")) {
             const at = p.next();
             const title = try p.expect(.string, "the test's name in quotes");
+            var params: []const ast.Param = &.{};
+            if (p.eat(.l_paren)) {
+                params = try p.parameters(.r_paren, true);
+                for (params) |param| if (param.ty == null) return p.fail("PRS_PARAM_TYPE", param.name.span, "the parameter `self` needs a type", .{});
+                _ = try p.expect(.r_paren, "`)`");
+            }
+            var contracts: std.ArrayList(ast.Contract) = .empty;
+            while (params.len != 0 and p.is(.kw_requires)) {
+                const c = p.next();
+                const save = p.header;
+                p.header = true;
+                defer p.header = save;
+                const e = try p.expression();
+                try contracts.append(p.arena, .{ .ensures = c.tag == .kw_ensures, .expr = e, .span = p.from(c.start) });
+            }
             const body = try p.block();
-            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.inside(title), .body = body } } };
+            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.inside(title), .params = params, .contracts = contracts.items, .body = body } } };
         }
         switch (t.tag) {
             .kw_fn, .kw_trusted, .kw_extern => return p.function(first.start, is_pub, doc, true),
@@ -365,7 +380,8 @@ const Parser = struct {
         var out: std.ArrayList(ast.TypeParam) = .empty;
         const close: Tag = if (p.eat(.lt)) .gt else if (p.is(.l_paren) and p.peek(1).tag == .ident and std.ascii.isUpper(p.text(p.peek(1))[0]) and
             (p.peek(2).tag == .comma or p.peek(2).tag == .r_paren or (p.peek(2).tag == .colon and p.peek(0).tag == .l_paren and p.tokens[p.i - 2].tag != .kw_fn and p.tokens[p.i - 2].tag != .dot)) and
-            (p.tokens[p.i - 2].tag == .kw_struct or p.tokens[p.i - 2].tag == .kw_enum)) blk: {
+            (p.tokens[p.i - 2].tag == .kw_struct or p.tokens[p.i - 2].tag == .kw_enum))
+        blk: {
             _ = p.next();
             break :blk .r_paren;
         } else return &.{};

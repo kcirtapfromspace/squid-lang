@@ -92,7 +92,7 @@ pub const Trait = struct { methods: []const Decl };
 
 pub const Impl = struct { trait: Name, trait_module: ?Name, target: *const TypeExpr, methods: []const Decl };
 
-pub const Test = struct { title: []const u8, body: *const Block };
+pub const Test = struct { title: []const u8, params: []const Param, contracts: []const Contract, body: *const Block };
 
 pub const TypeExpr = struct {
     span: Span,
@@ -137,13 +137,47 @@ pub const Arm = struct { pattern: *const Pattern, guard: ?*const Expr, body: *co
 pub const Lambda = struct { params: []const Param, ret: ?*const TypeExpr, body: *const Expr };
 
 pub const BinOp = enum {
-    add, sub, mul, div, rem, bit_and, bit_or, bit_xor, shl, shr, eq, ne, lt, le, gt, ge, and_, or_, coalesce,
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    bit_and,
+    bit_or,
+    bit_xor,
+    shl,
+    shr,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    and_,
+    or_,
+    coalesce,
 
     pub fn text(op: BinOp) []const u8 {
         return switch (op) {
-            .add => "+", .sub => "-", .mul => "*", .div => "/", .rem => "%", .bit_and => "&", .bit_or => "|",
-            .bit_xor => "^", .shl => "<<", .shr => ">>", .eq => "==", .ne => "!=", .lt => "<", .le => "<=",
-            .gt => ">", .ge => ">=", .and_ => "&&", .or_ => "||", .coalesce => "??",
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .rem => "%",
+            .bit_and => "&",
+            .bit_or => "|",
+            .bit_xor => "^",
+            .shl => "<<",
+            .shr => ">>",
+            .eq => "==",
+            .ne => "!=",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
+            .and_ => "&&",
+            .or_ => "||",
+            .coalesce => "??",
         };
     }
 };

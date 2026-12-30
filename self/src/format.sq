@@ -63,7 +63,7 @@ fn space(p: lexer.Tag, pr: Role, t: lexer.Tag, r: Role) -> bool {
     match (t) {
         .comma | .colon | .semicolon | .r_paren | .r_bracket | .question => false
         .dot | .dot_dot | .l_bracket => !value(p)
-        .l_paren => !value(p) && p != .kw_fn && pr != .close_angle
+        .l_paren => p == .string || !value(p) && p != .kw_fn && pr != .close_angle
         _ => true
     }
 }

@@ -68,7 +68,7 @@ fn space(p: Tag, pr: Role, t: Tag, r: Role) bool {
     return switch (t) {
         .comma, .colon, .semicolon, .r_paren, .r_bracket, .question => false,
         .dot, .dot_dot, .l_bracket => !value(p),
-        .l_paren => !value(p) and p != .kw_fn and pr != .close_angle,
+        .l_paren => p == .string or !value(p) and p != .kw_fn and pr != .close_angle,
         else => true,
     };
 }
