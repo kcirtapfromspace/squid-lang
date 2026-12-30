@@ -811,10 +811,14 @@ def one(seed, folder):
     path = pathlib.Path(folder) / f"fuzz{seed}.sq"
     path.write_text(text)
     env = dict(os.environ, SQUID_CACHE=str(pathlib.Path(folder) / "cache"))
-    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), str(path)]
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
-    got = p.stdout.splitlines()
-    ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
+    # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h): every second program runs both ways.
+    for how in [["--sanitize"], []][: 1 + seed % 2]:
+        cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), str(path)]
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+        got = p.stdout.splitlines()
+        ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
+        if not ok:
+            break
     if ok:
         path.unlink()
         for f in (pathlib.Path(folder) / "cache/build").glob(f"fuzz{seed}-*"):

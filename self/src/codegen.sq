@@ -204,7 +204,7 @@ fn Gen.write_box(mut self, p: i64) !alloc !panic {
     let c = self.c_type(p)
     self.decls += "struct B${p} { SqHdr h; ${c} v; };\nstatic void free_B${p}(void *, const SqType *);\n"
     let dt = self.drop_text(p, "b->v")
-    self.bodies += "static void free_B${p}(void *p, const SqType *t SQ_UNUSED) { struct B${p} *b = p; ${dt} free(b); }\n"
+    self.bodies += "static void free_B${p}(void *p, const SqType *t SQ_UNUSED) { struct B${p} *b = p; ${dt} sq_block_free(b, sizeof *b); }\n"
 }
 
 /// Whether copies are counted.
@@ -2264,7 +2264,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 let code = self.take(mut g, vals[i])
                 if g.s.boxed(n.ty, p) {
                     let b = self.temp()
-                    self.line(g, "struct B${p} *${b} = sq_alloc(sizeof *${b});")
+                    self.line(g, "struct B${p} *${b} = sq_block(sizeof *${b});")
                     self.line(g, "${b}->h.rc = 1;")
                     self.line(g, "${b}->v = ${code};")
                     code = b
@@ -2706,7 +2706,7 @@ fn Fun.try_(mut self, mut g: Gen, n: tir.Node, x: tir.Node, convert: tir.Convert
                     let inner = t
                     if g.s.boxed(to, from) {
                         inner = self.temp()
-                        self.line(g, "struct B${from} *${inner} = sq_alloc(sizeof *${inner});")
+                        self.line(g, "struct B${from} *${inner} = sq_block(sizeof *${inner});")
                         self.line(g, "${inner}->h.rc = 1; ${inner}->v = ${t};")
                     }
                     let res = self.temp()
@@ -2940,10 +2940,10 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     }
     g.decls += "struct L${id} { SqEnv e;${fs} };\n"
     g.protos += "static void drop_L${id}(void *, const SqType *);\n"
-    g.bodies += "static void drop_L${id}(void *p, const SqType *t SQ_UNUSED) { struct L${id} *env = p;${drops} free(env); }\n"
+    g.bodies += "static void drop_L${id}(void *p, const SqType *t SQ_UNUSED) { struct L${id} *env = p;${drops} sq_block_free(env, sizeof *env); }\n"
     g.body(named, header, "    struct L${id} *env = (struct L${id} *)e;\n    (void)env;\n", false)
     let env = self.temp()
-    self.line(g, "struct L${id} *${env} = sq_alloc(sizeof *${env});")
+    self.line(g, "struct L${id} *${env} = sq_block(sizeof *${env});")
     self.line(g, "${env}->e.h.rc = 1; ${env}->e.drop = drop_L${id};")
     for k in b.captures {
         let at = "${env}->c${k.inner}"

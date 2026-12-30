@@ -203,7 +203,7 @@ const Gen = struct {
         const id = @intFromEnum(p);
         const c = g.cType(p);
         g.put(&g.decls, "struct B{d} {{ SqHdr h; {s} v; }};\nstatic void free_B{d}(void *, const SqType *);\n", .{ id, c, id });
-        g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} free(b); }}\n", .{ id, id, g.dropText(p, "b->v") });
+        g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} sq_block_free(b, sizeof *b); }}\n", .{ id, id, g.dropText(p, "b->v") });
     }
 
     /// Whether copies are counted.
@@ -1765,7 +1765,7 @@ const Fun = struct {
                     var code = f.take(v);
                     if (g.boxed(n.ty, p)) {
                         const b = f.temp();
-                        f.line("struct B{d} *{s} = sq_alloc(sizeof *{s});", .{ @intFromEnum(p), b, b });
+                        f.line("struct B{d} *{s} = sq_block(sizeof *{s});", .{ @intFromEnum(p), b, b });
                         f.line("{s}->h.rc = 1;", .{b});
                         f.line("{s}->v = {s};", .{ b, code });
                         code = b;
@@ -2116,7 +2116,7 @@ const Fun = struct {
                         var inner = t;
                         if (g.boxed(to, from)) {
                             inner = f.temp();
-                            f.line("struct B{d} *{s} = sq_alloc(sizeof *{s});", .{ @intFromEnum(from), inner, inner });
+                            f.line("struct B{d} *{s} = sq_block(sizeof *{s});", .{ @intFromEnum(from), inner, inner });
                             f.line("{s}->h.rc = 1; {s}->v = {s};", .{ inner, inner, t });
                         }
                         code = f.temp();
@@ -2323,10 +2323,10 @@ const Fun = struct {
         }
         g.put(&g.decls, "struct L{d} {{ SqEnv e;{s} }};\n", .{ id, fs.items });
         g.put(&g.protos, "static void drop_L{d}(void *, const SqType *);\n", .{id});
-        g.put(&g.bodies, "static void drop_L{d}(void *p, const SqType *t SQ_UNUSED) {{ struct L{d} *env = p;{s} free(env); }}\n", .{ id, id, drops.items });
+        g.put(&g.bodies, "static void drop_L{d}(void *p, const SqType *t SQ_UNUSED) {{ struct L{d} *env = p;{s} sq_block_free(env, sizeof *env); }}\n", .{ id, id, drops.items });
         g.body(named, header, g.fmt("    struct L{d} *env = (struct L{d} *)e;\n    (void)env;\n", .{ id, id }), false);
         const env = f.temp();
-        f.line("struct L{d} *{s} = sq_alloc(sizeof *{s});", .{ id, env, env });
+        f.line("struct L{d} *{s} = sq_block(sizeof *{s});", .{ id, env, env });
         f.line("{s}->e.h.rc = 1; {s}->e.drop = drop_L{d};", .{ env, env, id });
         for (b.captures) |k| {
             const at = g.fmt("{s}->c{d}", .{ env, k.inner });

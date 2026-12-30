@@ -123,9 +123,67 @@ void *sq_realloc_n(void *p, int64_t n, size_t size);
 /// Room for `n` things. In WebAssembly a `size_t` has 32 bits, so the product may not fit.
 void *sq_alloc_n(int64_t n, size_t size);
 
+typedef struct SqType SqType;
+
+/// What a thread keeps for itself. Small blocks come and go by the million: a freed one waits here for the next of its size.
+/// Each comes from `malloc` alone, so it may be freed by any thread, and one too many goes back.
+typedef struct SqFree { struct SqFree *next; } SqFree;
+typedef struct SqLater SqLater;
+enum { SQ_SMALL = 128 };
+typedef struct {
+    SqFree *free[SQ_SMALL / 16];
+    /// How many more may wait.
+    uint32_t room[SQ_SMALL / 16];
+    /// How deep `sq_free_deep` is, and what waits for it to come back up.
+    int depth;
+    SqLater *later;
+    size_t later_n, later_cap;
+} SqPool;
+extern SqPool sq_main_pool;
+extern _Thread_local SqPool *sq_thread_pool;
+SqPool *sq_pool_new(void);
+static inline SqPool *sq_pool(void) {
+    if (SQ_LIKELY(!sq_threads)) return &sq_main_pool;
+    SqPool *p = sq_thread_pool;
+    return SQ_LIKELY(p != 0) ? p : sq_pool_new();
+}
+
+/// A block whose size the one who frees it knows: `sq_block_free` gets the same `n`. A block that grows goes through `sq_block_grow`.
+#if defined(SQ_LEAKS) || defined(SQ_TSAN) || defined(SQ_PROFILE)
+// The tools want to see every block. That sizes agree is checked here.
+#define sq_block(n) sq_alloc(n)
+#define sq_block_grow(p, n) sq_realloc(p, n)
+void sq_block_free(void *p, size_t n);
+#else
+static inline void *sq_block(size_t n) {
+    if (SQ_UNLIKELY(n > SQ_SMALL)) return sq_alloc(n);
+    SqPool *p = sq_pool();
+    size_t k = (n - 1) / 16;
+    SqFree *b = p->free[k];
+    if (SQ_UNLIKELY(!b)) return sq_alloc((k + 1) * 16);
+    p->free[k] = b->next;
+    p->room[k]++;
+    return b;
+}
+static inline void sq_block_free(void *block, size_t n) {
+    if (SQ_LIKELY(n <= SQ_SMALL)) {
+        SqPool *p = sq_pool();
+        size_t k = (n - 1) / 16;
+        if (SQ_LIKELY(p->room[k])) {
+            p->room[k]--;
+            SqFree *b = block;
+            b->next = p->free[k];
+            p->free[k] = b;
+            return;
+        }
+    }
+    free(block);
+}
+static inline void *sq_block_grow(void *p, size_t n) { return sq_realloc(p, n <= SQ_SMALL ? (n + 15) / 16 * 16 : n); }
+#endif
+
 // ---- types, described for the generic parts of the runtime
 
-typedef struct SqType SqType;
 typedef struct SqStr SqStr;
 
 enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
@@ -170,9 +228,19 @@ static inline void sq_drop_as(const SqType *t, void *p) {
     if (t->drop) t->drop(p);
 }
 
-/// Calls `free_block(block, t)`, now or a little later, so that a chain of any length can be freed
-/// without recursing down it.
-void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t);
+/// The size of a value of this type in a block of its own, with its count.
+static inline size_t sq_box_size(const SqType *t) { return (sizeof(SqHdr) + t->size + 7) / 8 * 8; }
+
+/// Frees a block and all it holds: 100 deep by recursion, the rest from a list, so that a long chain cannot run out of stack.
+void sq_free_later(SqPool *p, void *block, void (*free_block)(void *, const SqType *), const SqType *t);
+void sq_free_rest(SqPool *p);
+static inline void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t) {
+    SqPool *p = sq_pool();
+    if (SQ_UNLIKELY(p->depth >= 100)) return sq_free_later(p, block, free_block, t);
+    p->depth++;
+    free_block(block, t);
+    if (--p->depth == 0 && SQ_UNLIKELY(p->later_n != 0)) sq_free_rest(p);
+}
 
 // ---- traps
 
@@ -208,7 +276,7 @@ typedef struct {
 
 static inline void sq_str_retain(SqStr s) { sq_retain(s.buf); }
 static inline void sq_str_drop(SqStr s) {
-    if (s.buf && sq_release(s.buf)) free(s.buf);
+    if (s.buf && sq_release(s.buf)) sq_block_free(s.buf, sizeof(SqStrBuf) + (size_t)((SqStrBuf *)s.buf)->cap);
 }
 static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0); }
 int sq_str_cmp(SqStr a, SqStr b);
@@ -253,7 +321,7 @@ static inline SqVec *sq_vec_with(int64_t cap, const SqType *t) {
     if (cap == 0) return 0;
     uint32_t sz = t->size ? t->size : 1;
     if (SQ_UNLIKELY(cap < 0 || (uint64_t)cap > (SIZE_MAX - sizeof(SqVec)) / sz || cap > (INT64_C(1) << 44))) sq_trap(sq_site, "out of memory");
-    SqVec *v = sq_alloc(sizeof(SqVec) + (size_t)cap * t->size);
+    SqVec *v = sq_block(sizeof(SqVec) + (size_t)cap * t->size);
     v->h.rc = 1;
     v->len = 0;
     v->cap = cap;
@@ -277,7 +345,7 @@ static inline void sq_vec_own(SqVec **v, int64_t extra, const SqType *t) {
         if (SQ_UNLIKELY(need < 0 || (uint64_t)need > max)) sq_trap(sq_site, "out of memory");
         int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
         if ((uint64_t)cap > max) cap = (int64_t)max;
-        x = sq_realloc(x, sizeof(SqVec) + (size_t)cap * t->size);
+        x = sq_block_grow(x, sizeof(SqVec) + (size_t)cap * t->size);
         x->cap = cap;
         *v = x;
     }

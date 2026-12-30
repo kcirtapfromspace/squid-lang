@@ -19,11 +19,13 @@ def run(cmd, timeout=120):
 
 def runs(path):
     want = path.with_suffix(".out").read_text()
-    code, out, err = run([SQUIDC, "run", "--sanitize", str(path.relative_to(HERE.parent))])
-    got = out + err + (f"exit {code}\n" if code else "")
-    if got == want or (code == 134 and matches(got, want)):
-        return None
-    return "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
+    # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h), so both ways count.
+    for how in ["--sanitize"], []:
+        code, out, err = run([SQUIDC, "run", *how, str(path.relative_to(HERE.parent))])
+        got = out + err + (f"exit {code}\n" if code else "")
+        if got != want and not (code == 134 and matches(got, want)):
+            return "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", f"got {' '.join(how)}"))
+    return None
 
 
 def refused(path):

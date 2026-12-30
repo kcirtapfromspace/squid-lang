@@ -495,10 +495,13 @@ def one(seed, tmp):
     f = pathlib.Path(tmp) / f"flow{seed}.sq"
     f.write_text(text)
     env = dict(os.environ, SQUID_CACHE=os.environ.get("SQUID_CACHE", str(pathlib.Path(tmp) / "cache")), SQUID_CFLAGS="-O0")
-    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), str(f)]
-    try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env, errors="replace")
-    except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
-    if p.returncode == code and p.stdout == want: return seed, "trap" if code else "ok", ""
+    # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h): every second program runs both ways.
+    for how in [["--sanitize"], []][: 1 + seed % 2]:
+        cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), str(f)]
+        try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env, errors="replace")
+        except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
+        if p.returncode != code or p.stdout != want: break
+    else: return seed, "trap" if code else "ok", ""
     got, wanted = p.stdout.splitlines(), want.splitlines()
     at = next((i for i, (a, b) in enumerate(zip(got, wanted)) if a != b), min(len(got), len(wanted)))
     return seed, "FAIL", f"exit {p.returncode}, wanted {code}; line {at + 1}: {got[at:at + 1]} instead of {wanted[at:at + 1]}\n{p.stderr[:1500]}"

@@ -237,7 +237,7 @@ static bool json_integer(SqStr s, void *p, const SqType *t) {
 static void *json_slot(void *p, const SqField *f) {
     char *at = (char *)p + f->offset;
     if (!f->boxed) return at;
-    SqHdr *box = sq_alloc(sizeof(SqHdr) + f->type->size);
+    SqHdr *box = sq_block(sq_box_size(f->type));
     box->rc = 1;
     memcpy(at, &box, sizeof box);
     return memset(box + 1, 0, f->type->size);

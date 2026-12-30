@@ -137,40 +137,74 @@ void *sq_realloc_n(void *p, int64_t n, size_t size) {
     return sq_realloc(p, (size_t)n * size);
 }
 
-typedef struct {
+// 4 MB of each size for the first thread, a sixteenth of that for the others, of which there can be many.
+#define SQ_ROOM(kb) {(kb) * 64, (kb) * 32, (kb) * 21, (kb) * 16, (kb) * 12, (kb) * 10, (kb) * 9, (kb) * 8}
+SqPool sq_main_pool = {.room = SQ_ROOM(4096)};
+_Thread_local SqPool *sq_thread_pool;
+#ifdef __wasi__
+SqPool *sq_pool_new(void) { return &sq_main_pool; }
+#else
+static pthread_key_t sq_pool_key;
+static void sq_pool_end(void *q) {
+    SqPool *p = q;
+    // What is freed after this gets a new pool, and that comes here once more.
+    sq_thread_pool = 0;
+    for (int k = 0; k < SQ_SMALL / 16; k++)
+        for (SqFree *b = p->free[k], *next; b; b = next) {
+            next = b->next;
+            free(b);
+        }
+    free(p->later);
+    free(p);
+}
+static void sq_pool_once(void) {
+    if (pthread_key_create(&sq_pool_key, sq_pool_end)) sq_trap(0, "out of memory");
+}
+SqPool *sq_pool_new(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, sq_pool_once);
+    SqPool *p = calloc(1, sizeof *p);
+    if (!p) sq_trap(0, "out of memory");
+    *p = (SqPool){.room = SQ_ROOM(256)};
+    sq_thread_pool = p;
+    if (pthread_setspecific(sq_pool_key, p)) sq_trap(0, "out of memory");
+    return p;
+}
+#endif
+#if defined(SQ_LEAKS) || defined(SQ_TSAN) || defined(SQ_PROFILE)
+#ifdef SQ_LEAKS
+size_t __sanitizer_get_allocated_size(const volatile void *);
+#endif
+void sq_block_free(void *p, size_t n SQ_UNUSED) {
+#ifdef SQ_LEAKS
+    if (__sanitizer_get_allocated_size(p) != n) sq_trap(0, "a block is freed with another size than it was made with; this is a fault in Squid");
+#endif
+    free(p);
+}
+#endif
+
+struct SqLater {
     void *block;
     void (*free_block)(void *, const SqType *);
     const SqType *t;
-} SqLater;
-static _Thread_local struct {
-    int depth;
-    SqLater *list;
-    size_t n, cap;
-} sq_later;
-
-void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t) {
-    if (sq_later.depth >= 100) {
-        if (sq_later.n == sq_later.cap) {
-            sq_later.cap = sq_later.cap ? sq_later.cap * 2 : 64;
-            sq_later.list = sq_realloc(sq_later.list, sq_later.cap * sizeof(SqLater));
-        }
-        sq_later.list[sq_later.n++] = (SqLater){block, free_block, t};
-        return;
+};
+void sq_free_later(SqPool *p, void *block, void (*free_block)(void *, const SqType *), const SqType *t) {
+    if (p->later_n == p->later_cap) {
+        p->later_cap = p->later_cap ? p->later_cap * 2 : 64;
+        p->later = sq_realloc(p->later, p->later_cap * sizeof(SqLater));
     }
-    sq_later.depth++;
-    free_block(block, t);
-    sq_later.depth--;
-    while (sq_later.depth == 0 && sq_later.n > 0) {
-        SqLater x = sq_later.list[--sq_later.n];
-        sq_later.depth++;
+    p->later[p->later_n++] = (SqLater){block, free_block, t};
+}
+void sq_free_rest(SqPool *p) {
+    while (p->later_n) {
+        SqLater x = p->later[--p->later_n];
+        p->depth++;
         x.free_block(x.block, x.t);
-        sq_later.depth--;
-        if (sq_later.n == 0) {
-            free(sq_later.list);
-            sq_later.list = 0;
-            sq_later.cap = 0;
-        }
+        p->depth--;
     }
+    free(p->later);
+    p->later = 0;
+    p->later_cap = 0;
 }
 
 void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
@@ -242,7 +276,7 @@ uint64_t sq_hash_bytes(const void *data, size_t n, uint64_t h) {
 SqStr sq_str_new(const char *p, int64_t n) {
     if (n == 0) return (SqStr){0, "", 0};
     if (SQ_UNLIKELY(n < 0 || (uint64_t)n > SIZE_MAX - sizeof(SqStrBuf) - 1)) sq_trap(sq_site, "out of memory");
-    SqStrBuf *b = sq_alloc(sizeof(SqStrBuf) + (size_t)n);
+    SqStrBuf *b = sq_block(sizeof(SqStrBuf) + (size_t)n);
     b->h.rc = 1;
     b->cap = n;
     if (p) memcpy(b->data, p, (size_t)n);
@@ -271,7 +305,7 @@ char *sq_str_grow(SqStr *s, int64_t n) {
     if (cap < s->len * 2) cap = s->len * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
     if (b && sq_unique(&b->h) && s->ptr == b->data) {
-        b = sq_realloc(b, sizeof(SqStrBuf) + (size_t)cap);
+        b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
         s->buf = &b->h;
         s->ptr = b->data;
@@ -741,7 +775,7 @@ void sq_vec_free(void *p, const SqType *t) {
     SqVec *v = p;
     if (t->drop)
         for (int64_t i = 0; i < v->len; i++) t->drop(v->data + i * t->size);
-    free(v);
+    sq_block_free(v, sizeof(SqVec) + (size_t)v->cap * t->size);
 }
 SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
     sq_profile_note(SQ_COPY, v->len * t->size, 1 << 16);
@@ -881,7 +915,7 @@ static void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t) {
     SqVec *r = sq_vec_with(n, t);
     for (int64_t i = 0; i < n; i++) memcpy(r->data + i * t->size, (*v)->data + ((int64_t *)order->data)[i] * t->size, t->size);
     r->len = n;
-    free(*v);
+    sq_block_free(*v, sizeof(SqVec) + (size_t)(*v)->cap * t->size);
     *v = r;
 }
 static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
@@ -1463,6 +1497,7 @@ static void sq_unguard_stack(void *p) {
 void sq_start(int argc, char **argv) {
     sq_argc = argc;
     sq_argv = argv;
+    sq_thread_pool = &sq_main_pool;
     if (!sq_random(&sq_seed, sizeof sq_seed)) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
     signal(SIGPIPE, SIG_IGN);
     sq_profile_start();
@@ -1669,7 +1704,7 @@ static void sq_draw_part(void *p, const SqType *t, int depth, const SqType **pat
             const SqField *f = &fields[i];
             void *at = (char *)p + f->offset;
             if (f->boxed) {
-                SqHdr *box = sq_alloc(sizeof *box + f->type->size);
+                SqHdr *box = sq_block(sq_box_size(f->type));
                 box->rc = 1;
                 memcpy(at, &box, sizeof box);
                 at = box + 1;
