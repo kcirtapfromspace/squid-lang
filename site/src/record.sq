@@ -7,6 +7,7 @@ import "std/path"
 import "std/proc"
 import "std/time"
 import "./runs"
+import "./samples"
 
 /// The functions whose calls are written down, with what is worth showing of their arguments.
 const WATCHED = ["parse line", "load path", "keep flight.callsign", "tell flight.callsign", "watch path"]
@@ -114,9 +115,7 @@ fn seat(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
 
 /// What `squidc prove` says to the search, and to one that looks a place too far.
 fn proof(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
-    let _ = output(proc.Command { program: exe, args: ["run", "self/pack.sq"], cwd: .some(root + "/..") })?
-    let prover = work + "/squidc"
-    let _ = output(proc.Command { program: exe, args: ["build", root + "/../self", "--release", "-o", prover] })?
+    let prover = compiler(root, exe, work)?
     let code = fs.read_text(root + "/record/search.sq")?
     let out = ""
     for name in ["right", "wrong"] {
@@ -124,6 +123,29 @@ fn proof(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
         out += "= ${name}\n" + output(proc.Command { program: prover, args: ["prove", "search.sq", "--all"], cwd: .some(work) })?.text()
     }
     .ok(out)
+}
+
+/// What the programs in examples/ say. The picture that one of them draws is kept, too.
+fn examples(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+    let prover = compiler(root, exe, work)?
+    let out = ""
+    for s in samples.all() {
+        if !s.said { continue }
+        let words = s.command().replace("mandelbrot.png", work + "/mandelbrot.png").words()
+        let program = if words[1] == "prove" { prover } else { exe }
+        let text = output(proc.Command { program, args: words[1..], cwd: .some(root + "/..") })?.text()
+        out += "= ${s.file}\n" + text.replace(work + "/", "")
+    }
+    fs.copy(work + "/mandelbrot.png", root + "/record/mandelbrot.png")?
+    .ok(out)
+}
+
+/// The compiler that has `prove`.
+fn compiler(root: str, exe: str, work: str) !alloc !proc -> Result(str) {
+    let _ = output(proc.Command { program: exe, args: ["run", "self/pack.sq"], cwd: .some(root + "/..") })?
+    let prover = work + "/squidc"
+    let _ = output(proc.Command { program: exe, args: ["build", root + "/../self", "--release", "-o", prover] })?
+    .ok(prover)
 }
 
 /// The first line that each fault prints as it stops the program.
@@ -143,7 +165,7 @@ pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io !time -> Result(
     let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
     let work = path.join(here, root + "/build/record")
     fs.make_dir(work)?
-    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile", "self", "search", "packed", "seat", "faults"] {
+    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile", "self", "search", "packed", "seat", "faults", "samples"] {
         if (only ?? name) != name { continue }
         let file = "${root}/record/${name}"
         let text = match name {
@@ -151,6 +173,7 @@ pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io !time -> Result(
             "self" => itself(path.join(here, root), exe, work)?
             "search" => proof(path.join(here, root), exe, work)?
             "seat" => seat(root, exe, work)?
+            "samples" => examples(path.join(here, root), exe, work)?
             "faults" => faults(path.join(here, root), exe, work)?
             "packed" => output(proc.Command { program: exe, args: ["test", "packed.sq"], cwd: .some(root + "/record") })?.text()
             "profile" => {

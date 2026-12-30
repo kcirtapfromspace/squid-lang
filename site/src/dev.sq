@@ -10,13 +10,13 @@ const AGAIN = 75
 
 fn stamps(root: str) !alloc !fs -> HashMap(str, f64) {
     let out: HashMap(str, f64) = HashMap.new()
-    for dir in ["static", "templates", "code", "src"] {
+    for dir in ["static", "templates", "code", "record", "src"] {
         for file in fs.walk(root + "/" + dir) ?? [] {
             let path = "${root}/${dir}/${file}"
             if let .ok(at) = fs.modified(path) { out[path] = at }
         }
     }
-    for dir in ["/../docs/", "/../docs/book/"] {
+    for dir in ["/../docs/", "/../docs/book/", "/../examples/"] {
         for file in fs.list(root + dir) ?? [] {
             if let .ok(at) = fs.modified(root + dir + file) { out[root + dir + file] = at }
         }

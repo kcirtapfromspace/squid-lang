@@ -21,6 +21,7 @@ pre{margin:0;line-height:1.62;overflow-x:auto;tab-size:4}
 .brand{display:flex;align-items:center;gap:10px;font-weight:820;font-stretch:122%;font-size:23px;text-decoration:none}
 .top nav{display:flex;gap:clamp(14px,2.2vw,30px);font-weight:560}
 .top nav a{text-decoration-color:transparent}
+@media (max-width:520px){.top nav a:last-child{display:none}}
 .top nav a:hover,.top nav a[aria-current]{text-decoration-color:var(--red)}
 /* code */
 .k{color:var(--k,#7a1f6b)}.s{color:var(--s,#0c756c)}.n{color:var(--n,#a33c00)}.c,.d{color:var(--c,#726a80)}.t{color:var(--t,#254fb0)}.f{font-weight:700}.i{color:var(--ink)}.v{color:var(--v,#a3123f)}

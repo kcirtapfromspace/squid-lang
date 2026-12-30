@@ -139,7 +139,7 @@ fn Tile.html(self) !alloc -> str {
 // ---- three ways to be sure
 
 /// What stands after `= name` in a recording.
-fn said(recorded: str, name: str) !alloc -> str {
+pub fn said(recorded: str, name: str) !alloc -> str {
     let text = ("\n" + recorded).split("\n= ${name}\n").last() ?? ""
     text.split("\n= ")[0].trim()
 }

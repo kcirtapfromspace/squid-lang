@@ -44,6 +44,10 @@
 .pager a:hover{text-decoration-color:var(--red)}
 .pager a span{display:block;font-size:15px;font-weight:430;font-stretch:100%;color:var(--soft);margin-bottom:3px}
 .pager .next{text-align:right}
+.sample{margin-bottom:3.4em}
+.sample img{display:block;width:100%;height:auto;border-radius:14px;margin-top:12px}
+.can{display:flex;flex-wrap:wrap;gap:8px 20px;font:15px/1 var(--mono);color:var(--soft)}
+.can span{display:inline-flex;gap:8px;align-items:center}
 .item{border-top:2px solid var(--line);padding:18px 0 8px;scroll-margin-top:10px}
 .item .sig{background:none;padding:0;margin:0 0 .6em;font-size:16px;white-space:pre-wrap;overflow-wrap:anywhere}
 .item:target .sig,.item:hover .sig .f{color:var(--red)}
@@ -54,7 +58,9 @@
 .shelf .skin{display:flex;gap:3px;min-width:8.6em}
 .shelf .cell{width:18px;height:18px}
 .shelf .cell:before{transform:scale(.94)}
-.foot{border-top:2px solid var(--line);margin:0 var(--pad);padding:24px 0 40px;display:flex;gap:26px}
+.foot{border-top:2px solid var(--line);margin:0 var(--pad);padding:24px 0 40px;display:flex;flex-wrap:wrap;gap:10px 26px}
+.foot a{white-space:nowrap}
+.toc:empty,.tocs:has(+.toc:empty){display:none!important}
 @media (max-width:900px){
   .sheet{grid-template-columns:minmax(0,1fr);padding-top:16px}
   .tocs{display:block;justify-self:start;margin-bottom:26px;padding:6px 0;font-weight:640}

@@ -13,6 +13,7 @@ import "./hot"
 import "./library"
 import "./markdown"
 import "./record"
+import "./samples"
 import "./server"
 
 const ORIGIN = "https://squid-lang.org"
@@ -60,7 +61,7 @@ fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !a
 /// A page with its own list of links at the side.
 fn Site.framed(mut self: Site, url: str, page: markdown.Page, description: str, toc: str) !alloc !fs -> Result(unit) {
     let frame = self.frame
-    for section in ["/guide/", "/neighbours/", "/library/"] {
+    for section in ["/guide/", "/neighbours/", "/library/", "/examples/"] {
         if url.starts_with(section) {
             frame = frame.replace("href=\"${section}\"", "href=\"${section}\" aria-current=\"page\"")
         }
@@ -137,6 +138,9 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
         site.page("/${name}/", markdown.render(fs.read_text("${root}/../docs/${name}.md")?), about)?
     }
     site.library(modules)?
+    site.page("/examples/", samples.page(root)?, "Whole programs in Squid, with what they can do and what they print.")?
+    fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
+    site.page("/changes/", markdown.render(fs.read_text(root + "/../CHANGELOG.md")?), "What changed in Squid, version by version.")?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
     site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${ORIGIN}/sitemap.xml\n")?

@@ -1,0 +1,60 @@
+//! The programs in examples/, with what they can do and what they said when they were recorded.
+import "std/fs"
+import "std/html"
+import "./highlight"
+import "./markdown"
+import "./sure"
+
+pub struct Sample { file: str, title: str, args: str = "", said: bool = false }
+
+pub fn all() !alloc -> Vec(Sample) {
+    [
+        Sample { file: "words", title: "Count words", args: " -- -n 5 SQUID.md", said: true },
+        Sample { file: "sales", title: "Add up a CSV file", args: " -- examples/sales.csv", said: true },
+        Sample { file: "picture", title: "Draw on all cores", args: " -- mandelbrot.png", said: true },
+        Sample { file: "links", title: "Find broken links", args: " -- https://example.org/" },
+        Sample { file: "search", title: "A search that is proved", said: true },
+        Sample { file: "notes", title: "Notes over HTTP, kept in SQLite" },
+        Sample { file: "chat", title: "A chat room" },
+        Sample { file: "load", title: "Put a server under load", args: " -- http://127.0.0.1:8080/ 32 3" },
+    ]
+}
+
+pub fn Sample.command(self: Sample) !alloc -> str {
+    if self.file == "search" { "squidc prove examples/search.sq" } else { "squidc run examples/${self.file}.sq${self.args}" }
+}
+
+/// The effects of `main`, which are those of the whole program.
+fn effects(code: str) !alloc -> Vec(str) {
+    let main = code.split("\nfn main()").get(1) ?? ""
+    main.lines()[0].split("->")[0].split("{")[0].words().filter(|w| w != "!alloc").map(|w| w.strip_prefix("!") ?? w)
+}
+
+pub fn page(root: str) !alloc !fs -> Result(markdown.Page) {
+    let recorded = fs.read_text(root + "/record/samples.txt")?
+    let page = markdown.Page { title: "Examples" }
+    page.html = "<h1>Examples</h1><p>Whole programs, each in one file. The cells say what a program can do besides asking for memory, taken from the first line of its <code>main</code>. The compiler made sure that there is nothing else.</p>\n"
+    for s in all() {
+        let text = fs.read_text("${root}/../examples/${s.file}.sq")?
+        let comment = text.lines().filter(|l| l.starts_with("/// "))
+        let intro = comment.first() ?? ""
+        // `/// What it does: how to call it`
+        let about = intro[4..].split(": ")[0]
+        let code = text.lines()[1..].join("\n").trim()
+        page.headings.push(markdown.Heading { level: 2, id: s.file, text: s.title })
+        let can = effects(text).map(|e| "<span><i class=\"cell on e-${e}\"></i>!${e}</span>").join("")
+        page.html += "<section class=\"sample\"><h2 id=\"${s.file}\">${s.title}</h2><p>${html.escape(about.strip_suffix(".") ?? about)}.</p>\n"
+        page.html += "<p class=\"can\">${if can == "" { "<span>nothing but compute</span>" } else { can }}</p>\n<pre><code>${highlight.html(code)}</code></pre>"
+        let said = if s.said { "\n" + sure.said(recorded, s.file) } else { "" }
+        page.html += "<pre class=\"out\"><code>$ ${html.escape(s.command() + said)}</code></pre>\n"
+        if s.file == "picture" { page.html += "<img src=\"/mandelbrot.png\" width=\"1280\" height=\"800\" alt=\"The edge of the Mandelbrot set, drawn by this program\" loading=\"lazy\">" }
+        page.html += "</section>\n"
+    }
+    page.html += "<p>Larger ones: <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/main/examples/markdown\">Markdown to HTML</a>, <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/main/examples/web\">the same in the browser</a>, <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/main/site\">this website</a>, and <a href=\"https://github.com/kcirtapfromspace/squid-lang/tree/main/self\">the compiler</a>.</p>"
+    .ok(page)
+}
+
+test "what a program can do" {
+    assert_eq(effects("import \"x\"\nfn a() !fs {}\n\nfn main() !io !alloc !net -> Result(unit) {\n}"), ["io", "net"])
+    assert_eq(effects("fn a() {}\nfn main() { print(1) }"), [])
+}
