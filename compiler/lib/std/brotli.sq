@@ -1,11 +1,10 @@
-/// Brotli, read completely. Writing stores the bytes without compressing them.
+/// Brotli compression and decompression (RFC 7932).
 ///
-/// Brotli decompression and uncompressed framing (RFC 7932).
 /// Reading is complete: supports window sizes 10..24, uncompressed, metadata and
 /// compressed meta-blocks, simple/complex prefix codes, block switching, all four
 /// literal context modes (LSB6, MSB6, UTF8, Signed), context maps with RLE and MTF,
 /// distance ring buffer, and the full static dictionary with all 121 transforms.
-/// Writing emits uncompressed meta-blocks (small, no LZ77/Huffman encoder).
+/// Writing uses LZ77 and Huffman codes, storing a meta-block if compression would expand it.
 ///
 ///     import "std/brotli"
 ///     import "std/http"
@@ -14,6 +13,7 @@
 ///         .ok(r.body)
 ///     }
 
+import "std/_lz"
 import "std/bytes"
 import "std/zstd"
 
@@ -476,20 +476,233 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     .ok(out)
 }
 
-/// Wraps bytes in a valid uncompressed Brotli stream (RFC 7932 uncompressed meta-blocks).
-pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
-    if data.is_empty() { return [0x06] }
-    let out: Vec(u8) = []
-    let p = 0
-    while p < data.len() {
-        let ch = min(65536, data.len() - p)
-        let m = ch - 1
-        let h = if p == 0 { (m << 4) | (1 << 20) } else { (m << 3) | (1 << 19) }
-        out.extend([(h & 255).to_u8(), ((h >> 8) & 255).to_u8(), ((h >> 16) & 255).to_u8()])
-        out.extend(data[p..p + ch])
-        p += ch
+// RFC 7932. The low bits of acc go to the wire first. Each call
+// leaves fewer than eight bits buffered.
+struct Sink { acc: i64 = 11, used: i64 = 4 } // WBITS = 22
+fn Sink.put(mut self: Sink, mut out: Vec(u8), v: i64, n: i64) !alloc {
+    self.acc = self.acc | (v << self.used)
+    self.used += n
+    while self.used >= 8 {
+        out.push(self.acc.wrap_u8())
+        self.acc = self.acc >> 8
+        self.used -= 8
     }
-    out.push(0x03)
+}
+
+fn Sink.align(mut self: Sink, mut out: Vec(u8)) !alloc {
+    if self.used > 0 { self.put(mut out, 0, 8 - self.used) }
+}
+
+fn reverse_bits(value: i64, n: i64) -> i64 {
+    let v = 0
+    for i in 0..n { v = v * 2 + ((value >> i) & 1) }
+    v
+}
+
+// Merge two sorted queues (leaves, then internal nodes). Raising
+// the weight floor eventually gives a balanced tree even for a
+// histogram with a very long tail.
+fn depths(freq: Vec(i64), count: i64) !alloc -> Vec(i64) {
+    let floor = 1
+    let parent = Vec.filled(2 * count, 0)
+    let depth = Vec.filled(2 * count, 0)
+    let lens = Vec.filled(freq.len(), 0)
+    while true {
+        let nodes: Vec(i64) = []
+        for s, f in freq { if f > 0 { nodes.push(max(f, floor) * 1024 + s) } }
+        nodes.sort()
+        let leaf = 0
+        let branch = count
+        for i in count..(2 * count - 1) {
+            let weight = 0
+            for _ in 0..2 {
+                let j = if leaf < count && (branch == i || nodes[leaf] < nodes[branch]) {
+                    leaf += 1
+                    leaf - 1
+                } else {
+                    branch += 1
+                    branch - 1
+                }
+                parent[j] = i
+                weight += nodes[j] & ~1023
+            }
+            nodes.push(weight)
+        }
+        let i = 2 * count - 2
+        let longest = 0
+        while i > 0 {
+            i -= 1
+            depth[i] = 1 + depth[parent[i]]
+            if i < count {
+                lens[nodes[i] & 1023] = depth[i]
+                longest = max(longest, depth[i])
+            }
+        }
+        if longest <= 15 { break }
+        floor *= 2
+    }
+    lens
+}
+
+// Store a canonical code and its bit count together (low four bits).
+fn Sink.prefix(mut self: Sink, mut out: Vec(u8), freq: Vec(i64), width: i64) !alloc -> Vec(i64) {
+    let count = 0
+    let last = 0
+    for s, f in freq { if f > 0 {
+        count += 1
+        last = s
+    } }
+    let codes = Vec.filled(freq.len(), 0)
+    if count <= 1 {
+        self.put(mut out, 1, 4)
+        self.put(mut out, last, width)
+        return codes
+    }
+    let lens = depths(freq, count)
+    let counts = Vec.filled(16, 0)
+    for n in lens { if n > 0 { counts[n] += 1 } }
+    if count <= 4 {
+        self.put(mut out, 1 + 4 * (count - 1), 4)
+        for n in 1..4 {
+            for s, l in lens { if l == n { self.put(mut out, s, width) } }
+        }
+        if count == 4 { self.put(mut out, counts[1], 1) }
+    } else {
+        // Code lengths 0..15 all use four bits. Skip repeat
+        // symbols 17 and 16 in the code-length alphabet order.
+        self.put(mut out, 0, 2)
+        for j in 0..18 { self.put(mut out, if j == 6 || j == 8 { 0 } else { 1 }, 2) }
+        for j in 0..(last + 1) { self.put(mut out, reverse_bits(lens[j], 4), 4) }
+    }
+    let next = Vec.filled(16, 0)
+    for n in 1..16 { next[n] = 2 * (next[n - 1] + counts[n - 1]) }
+    for s, n in lens { if n > 0 {
+        codes[s] = reverse_bits(next[n], n) * 16 + n
+        next[n] += 1
+    } }
+    codes
+}
+
+fn Sink.symbol(mut self: Sink, mut out: Vec(u8), code: i64) !alloc {
+    self.put(mut out, code >> 4, code & 15)
+}
+
+fn distance_code(d: i64, reps: Vec(i64)) -> i64 {
+    for j in 0..4 { if reps[j] == d { return j } }
+    for j in 0..2 {
+        let delta = d - reps[j]
+        if delta >= -3 && delta <= 3 {
+            return 4 + 6 * j + (if delta < 0 { -2 * delta - 2 } else { 2 * delta - 1 })
+        }
+    }
+    let bits = _lz.log2(d + 3) - 1
+    12 + 2 * bits + ((d + 3) >> bits)
+}
+
+struct Command { pos: i64, insert: i64, copy: i64, cmd: i64, ic: i64, cc: i64, ds: i64, dist: i64 }
+
+fn length_code(base: Vec(i64), value: i64) -> i64 {
+    let c = 0
+    while c < 23 && value >= base[c + 1] { c += 1 }
+    c
+}
+
+fn Sink.block(mut self: Sink, mut out: Vec(u8), data: Vec(u8), start: i64, end: i64, mut table: Vec(i64), mut reps: Vec(i64)) !alloc {
+    let ib = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24]
+    let cb = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24]
+    let inserts = make_bases(ib, 0)
+    let copies = make_bases(cb, 2)
+    // Command groups indexed by insert and copy code octets (RFC 7932 section 5).
+    let groups = [2, 3, 6, 4, 5, 8, 7, 9, 10]
+    let lit = Vec.filled(256, 0)
+    let cmd_freq = Vec.filled(704, 0)
+    let distances = Vec.filled(64, 0)
+    let commands: Vec(Command) = []
+    let i = start
+    let pos = start
+    while pos < end {
+        let hit = _lz.Hit {}
+        if i < end {
+            hit = _lz.find(mut table, data, i, end, reps, false)
+            if hit.n == 0 {
+                lit[data[i].to_i64()] += 1
+                i += 1
+                continue
+            }
+        }
+        // The last command may end after its insert, before any copy.
+        let insert = i - pos
+        let copy = max(2, hit.n)
+        let ic = length_code(inserts, insert)
+        let cc = length_code(copies, copy)
+        let ds = if hit.n == 0 { -1 } else { distance_code(hit.dist, reps) }
+        let group = groups[3 * (ic >> 3) + (cc >> 3)]
+        if ds == 0 && ic < 8 && cc < 16 {
+            group = cc >> 3
+            ds = -1
+        }
+        if ds >= 0 { distances[ds] += 1 }
+        if ds > 0 {
+            reps[3] = reps[2]
+            reps[2] = reps[1]
+            reps[1] = reps[0]
+            reps[0] = hit.dist
+        }
+        let cmd = group * 64 + (ic & 7) * 8 + (cc & 7)
+        cmd_freq[cmd] += 1
+        commands.push(Command { pos, insert, copy, cmd, ic, cc, ds, dist: hit.dist })
+        i += hit.n
+        pos = i
+    }
+    self.put(mut out, 0, 14) // compressed, one type and tree per alphabet
+    let literals = self.prefix(mut out, lit, 8)
+    let codes = self.prefix(mut out, cmd_freq, 10)
+    let dist_codes = self.prefix(mut out, distances, 6)
+    for c in commands {
+        self.symbol(mut out, codes[c.cmd])
+        self.put(mut out, c.insert - inserts[c.ic], ib[c.ic])
+        self.put(mut out, c.copy - copies[c.cc], cb[c.cc])
+        for p in c.pos..(c.pos + c.insert) { self.symbol(mut out, literals[data[p].to_i64()]) }
+        if c.ds >= 0 {
+            self.symbol(mut out, dist_codes[c.ds])
+            if c.ds >= 16 {
+                let n = (c.ds >> 1) - 7
+                self.put(mut out, (c.dist + 3) & ((1 << n) - 1), n)
+            }
+        }
+    }
+}
+
+/// Compresses with a 22-bit window and independent prefix codes per MiB.
+pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
+    let table = _lz.table(data.len())
+    let reps = [4, 11, 15, 16]
+    let sink = Sink {}
+    let out: Vec(u8) = []
+    let start = 0
+    while start < data.len() {
+        let size = min(1048576, data.len() - start)
+        let wide = size > 65536
+        sink.put(mut out, if wide { 2 } else { 0 }, 3)
+        sink.put(mut out, size - 1, if wide { 20 } else { 16 })
+        // A stored block contributes history, but does not update the distance ring.
+        let candidate = sink
+        let ring = reps
+        let packed: Vec(u8) = []
+        candidate.block(mut packed, data, start, start + size, mut table, mut ring)
+        if packed.len() < size {
+            out.extend(packed)
+            sink = candidate
+            reps = ring
+        } else {
+            sink.put(mut out, 1, 1)
+            sink.align(mut out)
+            out.extend(data[start..start + size])
+        }
+        start += size
+    }
+    sink.put(mut out, 3, 2)
+    sink.align(mut out)
     out
 }
 

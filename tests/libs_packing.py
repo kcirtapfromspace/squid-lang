@@ -565,7 +565,58 @@ fn main() !alloc !panic -> Result(unit) {
     )
 
 
+def check_encoder(folder, codec):
+    import lzma
+
+    binary = build(folder, codec + "_roundtrip", f"""
+import "std/{codec}"
+import "std/env"
+import "std/fs"
+fn main() !alloc !fs !panic !proc -> Result(unit) {{
+    let args = env.args()
+    let raw = fs.read(args[0])?
+    let packed = {codec}.compress(raw)
+    assert_eq({codec}.decompress(packed)?, raw)
+    fs.write(args[1], packed)?
+    .ok
+}}
+""")
+    src = Path(folder) / "raw"
+    dst = Path(folder) / "packed"
+    rng = random.Random(7932)
+    text = Path("docs/guide.md").read_bytes()
+    cases = [b"", b"x", b"x" * 1000, text, bytes(range(256)) * 1500]
+    for border in (65536, 1048576):
+        for n in (border - 1, border, border + 1):
+            cases.append((text * (1 + n // len(text)))[:n])
+            cases.append(rng.randbytes(n))
+    # Force a stored block between two compressed ones.
+    cases.append(b"a" * 1048576 + rng.randbytes(1048576) + text * 12)
+    for root in (Path("evals/cache"), Path("../self/evals/cache")):
+        mozilla = root / "mozilla"
+        if mozilla.is_file():
+            with mozilla.open("rb") as f:
+                cases.append(f.read(1200000))
+            break
+    for raw in cases:
+        src.write_bytes(raw)
+        subprocess.run([binary, src, dst], check=True, timeout=30)
+        packed = dst.read_bytes()
+        assert len(packed) <= len(raw) + 100 + len(raw) // 16000
+        if raw == cases[2]:
+            assert len(packed) < 100
+        if raw == cases[-1]:
+            subprocess.run([binary, src, dst], check=True, timeout=30)
+            assert packed == dst.read_bytes()
+        assert subprocess.check_output([codec, "-dc"], input=packed) == raw
+        if codec == "xz":
+            subprocess.run(["xz", "-t"], input=packed, check=True)
+            assert lzma.decompress(packed) == raw
+    print(f"{codec}: {len(cases)} encoder round trips")
+
+
 def test_brotli(folder):
+    check_encoder(folder, "brotli")
     br_bin = shutil.which("brotli")
     assert br_bin, "brotli CLI not found in PATH"
     binary = build(
@@ -640,7 +691,7 @@ fn main() !alloc !io !panic -> Result(unit) {
     for idx, (got, want) in enumerate(zip(got_cli, cli_exp, strict=True)):
         assert got == want, f"brotli CLI mismatch at case {idx} (got_len={len(got)//2 if got != '-' else -1}, want_len={len(want)//2})"
 
-    # 2) Squid uncompressed framing -> brotli -d
+    # 2) Squid compression -> brotli -d
     c_out = run_lines(binary, [f"c {s.hex()}" for s in samples[:20]])
     for raw, h in zip(samples[:20], c_out, strict=True):
         got = subprocess.check_output([br_bin, "-d"], input=bytes.fromhex(h), timeout=10)
@@ -687,6 +738,7 @@ fn main() !alloc !fs !panic -> Result(unit) {{
 
 
 def test_xz(folder):
+    check_encoder(folder, "xz")
     import lzma
 
     xz_bin = shutil.which("xz")
