@@ -63,6 +63,8 @@ const EFFORT = 400
 /// Functions up to this size are looked into, not only their contracts.
 const SMALL = 90
 const DEEP = 4
+const MOST_FACTS = 60
+const MOST_ATOMS = 40
 
 struct Walk {
     s: sema.Sema
@@ -81,6 +83,10 @@ struct Walk {
     open: Vec(i64) = []
     honest: HashMap(i64, bool) = HashMap.new()
     constants: HashMap(i64, Way) = HashMap.new()
+    speaks: HashMap(i64, Vec(i64)) = HashMap.new()
+    /// Which guesses held in a loop when it was looked at before.
+    settled: HashMap(str, Vec(i64)) = HashMap.new()
+    loops: HashMap(i64, bool) = HashMap.new()
     /// Above 0, a `panic` is not for this function to answer for.
     hush: i64 = 0
     /// A call has added to what is known.
@@ -215,20 +221,75 @@ fn Walk.inside(self, t: i64, mut seen: HashSet(i64)) !alloc {
     }
 }
 
+/// What a term speaks of: names, fields, lengths, elements. Facts belong together if they share one.
+fn Walk.atoms(mut self, t: i64) !alloc -> Vec(i64) {
+    if let .some(xs) = self.speaks.get(t) { return xs }
+    let out: Vec(i64) = []
+    let inner: Vec(i64) = []
+    match self.t.list[t] {
+        .number(_) => {}
+        .unknown(_, _) => out.push(t)
+        .sum(_, parts) => for p in parts { inner.push(p.atom) }
+        .app(op, xs, _) => {
+            match op {
+                .both | .either | .not | .natural | .zero | .same | .half | .yes | .no => {}
+                _ => out.push(t)
+            }
+            // A field of `self` is one thing; it does not go with all the others.
+            if !self.is_part(t) { inner = xs }
+        }
+    }
+    for x in inner { for a in self.atoms(x) { if out.len() < MOST_ATOMS && !out.contains(a) { out.push(a) } } }
+    self.speaks[t] = out
+    out
+}
+
+fn Walk.is_part(self, t: i64) -> bool {
+    let .app(.field(_), xs, _) = self.t.list[t] else { return false }
+    if let .unknown(_, _) = self.t.list[xs[0]] { true } else { self.is_part(xs[0]) }
+}
+
+/// The facts that may have to do with the goal, the closest and latest first.
+fn Walk.relevant(mut self, goal: i64) !alloc -> Vec(i64) {
+    let all = self.now.facts
+    if goal == self.t.no() { return if all.len() > MOST_FACTS { all[all.len() - MOST_FACTS..] } else { all } }
+    let about: HashSet(i64) = HashSet.new()
+    for a in self.atoms(goal) { about.insert(a) }
+    let taken = Vec.filled(all.len(), false)
+    let out: Vec(i64) = []
+    for _ in 0..6 {
+        let more: Vec(i64) = []
+        for k in 0..all.len() {
+            let i = all.len() - 1 - k
+            if taken[i] || out.len() >= MOST_FACTS { continue }
+            let xs = self.atoms(all[i])
+            if xs.any(|a| about.contains(a)) {
+                taken[i] = true
+                out.push(all[i])
+                more.extend(xs)
+            }
+        }
+        if more.is_empty() { break }
+        for a in more { about.insert(a) }
+    }
+    out
+}
+
 /// Whether the facts lead to the goal.
 fn Walk.holds(mut self, goal: i64) !alloc -> bool {
     if !self.now.live || goal == self.t.yes() { return true }
     if let .some(xs) = self.t.args(goal, .both) { return self.holds(xs[0]) && self.holds(xs[1]) }
     if self.now.facts.contains(goal) { return true }
-    let seen: HashSet(i64) = HashSet.new()
-    self.inside(goal, mut seen)
-    let half = self.t.wide(1, 0)
-    let far = seen.contains(half)
-    for f in self.now.facts { self.inside(f, mut seen) }
-    let facts = self.now.facts
-    for t in seen.items() {
+    let facts = self.relevant(goal)
+    let there: HashSet(i64) = HashSet.new()
+    self.inside(goal, mut there)
+    // The ends of 64 bits matter only where the goal speaks of them.
+    let far = there.contains(self.t.wide(1, 0))
+    let atoms: HashSet(i64) = HashSet.new()
+    for a in self.atoms(goal) { atoms.insert(a) }
+    for f in facts { for a in self.atoms(f) { atoms.insert(a) } }
+    for t in atoms.items() {
         let .some(ty) = self.ints.get(t) else { continue }
-        // The ends of 64 bits matter only where the goal speaks of them.
         if types.bits(ty) == 64 && !far {
             if !types.is_signed(ty) { facts.push(self.t.natural(t)) }
             continue
@@ -1036,36 +1097,44 @@ fn Walk.rounds(mut self, kind: Kind, start: i64, inv: Vec(tir.Node), body: tir.N
     changed(body, mut spots)
     compared(body, mut seen)
     spots = apart(spots.filter(|s| (entry.vars.get(s.local) ?? -1) >= 0))
-    let guesses: Vec(Guess) = []
-    for g in self.guesses(spots, seen) {
+    // Around another loop, or in a function that is called more than once, this comes again and again.
+    // What did not hold then is not tried again.
+    let key = "${body.span.file}:${body.span.start}:${self.at}:${self.open}"
+    let before = self.settled.get(key)
+    let all = self.guesses(spots, seen)
+    let numbers: Vec(i64) = []
+    for k, g in all {
+        if let .some(old) = before && !old.contains(k) { continue }
         let f = self.guess(g, start, start)
-        if self.holds(f) { guesses.push(g) }
+        if self.holds(f) { numbers.push(k) }
     }
+    let guesses = numbers.map(|k| all[k])
     // Which of them survive a round? With fewer of them, others may fail too.
     self.quiet += 1
     self.hush += 1
-    let settled = guesses.is_empty()
+    let settled = numbers.is_empty()
     for _ in 0..10 {
         if settled { break }
         let turn = self.turn(kind, entry, spots, guesses, start, inv, body)
-        let left = guesses
+        let left = numbers
         let one = self.t.number(1)
         let next = self.t.add(turn.at, one)
         for s in turn.nexts {
             self.now = s
-            let kept: Vec(Guess) = []
-            for g in left {
-                let f = self.guess(g, next, start)
-                if self.holds(f) { kept.push(g) }
+            let kept: Vec(i64) = []
+            for k in left {
+                let f = self.guess(all[k], next, start)
+                if self.holds(f) { kept.push(k) }
             }
             left = kept
         }
-        settled = left.len() == guesses.len()
-        guesses = left
+        settled = left.len() == numbers.len()
+        numbers = left
+        guesses = numbers.map(|k| all[k])
     }
     self.quiet -= 1
     self.hush -= 1
-    if !settled { guesses = [] }
+    if !settled { guesses = [] } else { self.settled[key] = numbers }
 
     self.now = entry
     self.invariants(kind, start, inv, "this `invariant` may not hold at the start")
@@ -1440,6 +1509,27 @@ fn Walk.is_honest(mut self, id: i64) !alloc -> bool {
     ok
 }
 
+/// Loops take time, so only those in a function that is called right here are looked into.
+fn Walk.loops_in(mut self, id: i64, body: tir.Body) !alloc -> bool {
+    if let .some(x) = self.loops.get(id) { return x }
+    let x = has_loop(body.body)
+    self.loops[id] = x
+    x
+}
+
+fn has_loop(n: tir.Node) !alloc -> bool {
+    if let .block(stmts, _) = n.kind {
+        for s in stmts {
+            match s {
+                .loop(_, _, _) | .each_number(_, _, _, _, _) | .each(_, _, _, _, _) => return true
+                _ => {}
+            }
+        }
+    }
+    for p in n.parts() { if has_loop(p) { return true } }
+    false
+}
+
 fn calls(n: tir.Node, mut out: Vec(i64)) !alloc {
     if let .call(id, _) = n.kind { out.push(id) }
     for p in n.parts() { calls(p, mut out) }
@@ -1514,7 +1604,7 @@ fn Walk.call(mut self, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -
         let _ = self.back(saved)
     }
     let v = -1
-    let look = !info.f.is_trusted && !self.open.contains(id) && self.open.len() < DEEP && size(body.body, SMALL + 1) <= SMALL
+    let look = !info.f.is_trusted && !self.open.contains(id) && self.open.len() < DEEP && size(body.body, SMALL + 1) <= SMALL && (self.open.len() <= 1 || !self.loops_in(id, body))
     if look {
         let hush = if info.effects & PANIC != 0 { 0 } else { 1 }
         let way = self.look_into(id, body, vars, 1, hush)
