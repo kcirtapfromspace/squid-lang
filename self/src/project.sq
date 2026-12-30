@@ -15,6 +15,20 @@ pub const LIBS = [
     "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal", "diff", "png", "term", "metrics", "lru",
     "zip", "tar", "cbor", "msgpack", "yaml", "xml", "mail", "cron", "glob",
     "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+    "config",
+    "jsonrpc",
+    "kv",
+    "mcp",
+    "mime",
+    "otel",
+    "pool",
+    "ratelimit",
+    "retry",
+    "schedule",
+    "schema",
+    "sql",
+    "sse",
+    "totp",
 ]
 
 pub struct Project {

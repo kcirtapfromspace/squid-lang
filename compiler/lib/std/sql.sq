@@ -1,0 +1,152 @@
+/// SQL identifiers (ISO 9075) and transactions over SQLite and PostgreSQL.
+///
+///     import "std/sql"
+///     import "std/sqlite"
+///     fn main() !db !net !alloc !io -> Result(unit) {
+///         let db = sql.Db.sqlite(sqlite.memory()?)
+///         print(db.query<i64>("select 1", [])?)
+///         .ok
+///     }
+
+//! SQL identifiers (ISO 9075) and transactions over SQLite and PostgreSQL.
+
+import "std/fs"
+import "std/hash"
+import "std/path"
+import "std/postgres"
+import "std/sqlite"
+
+/// Wrap an open database. Use $1, $2 in shared statements (also accepted by SQLite).
+pub enum Db { sqlite(sqlite.Db), postgres(postgres.Db) }
+/// Common parameter types. Use parameters for all data values.
+pub enum Param { null, int(i64), float(f64), text(str), blob(Vec(u8)) }
+/// Driver or migration error.
+pub struct SqlError { message: str }
+/// Driver message without the statement.
+pub fn SqlError.show(self: SqlError) -> str { self.message }
+fn bad(message: str) -> SqlError { SqlError { message } }
+fn lite(v: Param) -> sqlite.Param {
+    match v { .null => .null, .int(n) => .int(n), .float(n) => .float(n), .text(s) => .text(s), .blob(b) => .blob(b) }
+}
+
+fn pg(v: Param) -> postgres.Param {
+    match v { .null => .null, .int(n) => .int(n), .float(n) => .float(n), .text(s) => .text(s), .blob(b) => .bytes(b) }
+}
+
+/// Query rows into scalar values or structs.
+pub fn Db.query<T>(self: Db, statement: str, params: Vec(Param)) !alloc !db !net -> Result(Vec(T), SqlError) {
+    match self {
+        .sqlite(db) => db.query<T>(statement, params.map(lite)).map_err(|e| bad(e.message))
+        .postgres(db) => db.query<T>(statement, params.map(pg)).map_err(|e| bad(e.message))
+    }
+}
+
+/// Run a statement and return the affected row count.
+pub fn Db.exec(self: Db, statement: str, params: Vec(Param)) !alloc !db !net -> Result(i64, SqlError) {
+    match self {
+        .sqlite(db) => db.exec(statement, params.map(lite)).map_err(|e| bad(e.message))
+        .postgres(db) => db.exec(statement, params.map(pg)).map_err(|e| bad(e.message))
+    }
+}
+
+/// Run on the current thread. Commit on success, roll back on error.
+/// Use the supplied database for all statements.
+pub fn Db.transaction<T>(self: Db, f: fn(Db) !any -> Result(T, SqlError)) !alloc !db !net -> Result(T, SqlError) {
+    match self {
+        .sqlite(db) => db.transaction<T>(|| f(self).map_err(|e| sqlite.DbError { message: e.message, code: 0, sql: "" })).map_err(|e| bad(e.message))
+        .postgres(db) => db.transaction<T>(|| f(self).map_err(|e| postgres.DbError { message: e.message, code: "", sql: "" })).map_err(|e| bad(e.message))
+    }
+}
+
+/// Double-quote one identifier, including any dots. Quote qualified components
+/// separately. Reject empty, NUL and names over PostgreSQL's default 63 bytes.
+pub fn quote(name: str) !alloc -> Result(str, SqlError) {
+    if name.len() == 0 || name.len() > 63 || name.bytes().contains(0) { return .err(bad("invalid SQL identifier")) }
+    .ok("\"" + name.replace("\"", "\"\"") + "\"")
+}
+
+/// List of 1..32766 placeholders starting at first (one-based). SQLite
+/// uses numbered ?1 placeholders, PostgreSQL $1. Add parentheses yourself.
+pub fn Db.marks(self: Db, first: i64, count: i64) !alloc -> Result(str, SqlError) {
+    if first < 1 || first > 32766 || count < 1 || count > 32767 - first { return .err(bad("invalid parameter range")) }
+    let prefix = match self { .sqlite(_) => "?", .postgres(_) => "$" }
+    let s = ""
+    for i in first..first + count {
+        if i != first { s += "," }
+        s += prefix + "${i}"
+    }
+    .ok(s)
+}
+/// Immutable trusted script. Do not include transaction control, commands
+/// that cannot run in a transaction or writes to squid_migrations.
+pub struct Migration { number: i64, script: str }
+/// Read NUMBER.sql files. Other extensions are ignored.
+pub fn files(folder: str) !alloc !fs -> Result(Vec(Migration), SqlError) {
+    let out: Vec(Migration) = []
+    for name in fs.list(folder).map_err(|_| bad("cannot list migrations"))? {
+        if !name.ends_with(".sql") { continue }
+        let raw = name[..name.len() - 4]
+        if !raw.bytes().all(|b| b >= '0' && b <= '9') { return .err(bad("expected NUMBER.sql")) }
+        let number = raw.to_i64().ok_or(bad("expected NUMBER.sql"))?
+        let script = fs.read_text(path.join(folder, name)).map_err(|_| bad("cannot read migration ${number}"))?
+        out.push(Migration { number, script })
+    }
+    .ok(out)
+}
+struct Applied { version: i64, digest: str }
+fn apply(db: Db, xs: Vec(Migration)) !alloc !db !net -> Result(i64, SqlError) {
+    if let .postgres(_) = db {
+        let _ = db.query<i64>("select 1::bigint from pg_advisory_xact_lock(736712934)", [])?
+    }
+    let _ = db.exec("create table if not exists squid_migrations(version bigint primary key, digest text not null)", [])?
+    if let .sqlite(_) = db {
+        // Acquire the writer lock before reading the history, including when empty.
+        let _ = db.exec("update squid_migrations set digest=digest where 0", [])?
+    }
+    let old_rows = db.query<Applied>("select version,digest from squid_migrations order by version", [])?
+    if old_rows.len() > xs.len() { return .err(bad("missing migration history")) }
+    for i, x in xs {
+        let digest = hash.sha256_hex(x.script)
+        if let .some(row) = old_rows.get(i) {
+            if row.version != x.number || row.digest != digest { return .err(bad("migration history changed at ${x.number}")) }
+            continue
+        }
+        match db {
+            .sqlite(d) => d.script(x.script).map_err(|e| bad(e.message))?
+            .postgres(d) => d.script(x.script).map_err(|e| bad(e.message))?
+        }
+        let _ = db.exec("insert into squid_migrations(version,digest) values ($1,$2)", [.int(x.number), .text(digest)])?
+    }
+    .ok(xs.len() - old_rows.len())
+}
+
+/// Supply the entire history. Applies new positive versions in numeric order
+/// in one transaction. Returns count. SQLite contention may return busy.
+/// Call outside another transaction. Uses PostgreSQL READ COMMITTED.
+pub fn Db.migrate(self: Db, migrations: Vec(Migration)) !alloc !db !net -> Result(i64, SqlError) {
+    let xs = migrations
+    xs.sort_by_key(|m| m.number)
+    let last = 0
+    for x in xs {
+        if x.number <= last || x.script.trim() == "" || x.script.bytes().contains(0) { return .err(bad("invalid or duplicate migration")) }
+        last = x.number
+    }
+    self.transaction(|db| apply(db, xs))
+}
+
+test "history, ordering, rollback" {
+    let db = Db.sqlite(sqlite.memory()?)
+    let xs = [Migration { number: 2, script: "insert into t values(4)" }, Migration { number: 1, script: "create table t(n integer)" }]
+    assert_eq(db.migrate(xs)?, 2)
+    assert_eq(db.migrate(xs)?, 0)
+    xs.push(Migration { number: 3, script: "insert into t values(5); invalid" })
+    if let .ok(_) = db.migrate(xs) { assert(false) }
+    assert_eq(db.query<i64>("select n from t", [])?, [4])
+    assert_eq(db.marks(1, 2)?, "?1,?2")
+    assert_eq(quote("a\"b")?, "\"a\"\"b\"")
+}
+
+test "identifiers" (name: str, first: i64, count: i64) {
+    let _ = quote(name)
+    let _ = Db.sqlite(sqlite.memory()?).marks(first, count)
+}

@@ -1,0 +1,212 @@
+/// Embedded key-value log. Squid KV1 format, little-endian lengths and IEEE CRC-32.
+///
+///     import "std/kv"
+///     fn main() !fs !thread !alloc -> Result(unit) {
+///         let db = kv.open("data")?
+///         defer { let _ = db.close() }
+///         db.batch([kv.Change { key: "x", value: .some([1]) }])?
+///         .ok
+///     }
+
+//! Embedded key-value log. Squid KV1 format, little-endian lengths and IEEE CRC-32.
+
+import "std/bytes"
+import "std/fs"
+import "std/hash"
+import "std/path"
+import "std/task"
+
+const LIMIT = 67108864
+/// Storage, corruption or size error.
+pub struct StoreError { message: str }
+/// No keys or values.
+pub fn StoreError.show(self: StoreError) -> str { self.message }
+fn bad(message: str) -> StoreError { StoreError { message } }
+fn io_error(e: fs.FsError) !alloc -> StoreError { bad(e.show()) }
+/// A UTF-8 key up to 4096 bytes. Omit value to delete.
+pub struct Change { key: str, value: Option(Vec(u8)) = .none }
+struct State {
+    file: str
+    lock: str
+    closed: bool = false
+    failed: bool = false
+    size: i64 = 0
+    index: HashMap(str, Vec(u8)) = HashMap.new()
+}
+/// Thread-safe shared handle. Explicitly close before dropping the last copy.
+pub struct Store { _state: task.Mutex(State) }
+// Frame: KV1 LF, payload length, CRC of first eight bytes, payload CRC,
+// then repeated key length, value length (FFFFFFFF means removal), key and value.
+fn frame(changes: Vec(Change)) !alloc -> Result(Vec(u8), StoreError) {
+    let payload: Vec(u8) = []
+    for change in changes {
+        let v = change.value ?? []
+        if change.key.len() > 4096 || v.len() > LIMIT - 16 - payload.len() - 8 - change.key.len() { return .err(bad("batch too large")) }
+        bytes.put_u32_le(mut payload, change.key.len().to_u32())
+        bytes.put_u32_le(mut payload, if change.value == .none { 0xffffffff } else { v.len().to_u32() })
+        payload.extend(change.key.bytes())
+        payload.extend(v)
+    }
+    let out = "KV1\n".bytes()
+    bytes.put_u32_le(mut out, payload.len().to_u32())
+    let crc = hash.crc32(out)
+    bytes.put_u32_le(mut out, crc)
+    bytes.put_u32_le(mut out, hash.crc32(payload))
+    out.extend(payload)
+    .ok(out)
+}
+
+fn update(mut index: HashMap(str, Vec(u8)), key: str, v: Option(Vec(u8))) !alloc {
+    if let .some(data) = v { index[key] = data } else { let _ = index.remove(key) }
+}
+
+fn decode(mut index: HashMap(str, Vec(u8)), data: Vec(u8)) !alloc -> Result(unit, StoreError)
+    requires data.len() <= 67108864
+{
+    let p = 0
+    let err = bad("corrupt batch")
+    while p < data.len()
+        invariant p >= 0 && p <= data.len()
+    {
+        if data.len() - p < 8 { return .err(err) }
+        let k = bytes.read_u32_le(data, p).ok_or(err)?.to_i64()
+        let n = bytes.read_u32_le(data, p + 4).ok_or(err)?
+        p += 8
+        if k > 4096 || k > data.len() - p { return .err(err) }
+        let key = str.from_utf8(data[p..p + k]).ok_or(err)?
+        p += k
+        if n == 0xffffffff { let _ = index.remove(key)
+            continue }
+        let len = n.to_i64()
+        if len > data.len() - p { return .err(err) }
+        index[key] = data[p..p + len]
+        p += len
+    }
+    .ok
+}
+
+fn replay(mut s: State, data: Vec(u8)) !alloc -> Result(unit, StoreError) {
+    if data.len() > LIMIT { return .err(bad("log exceeds 64 MiB")) }
+    let p = 0
+    let err = bad("corrupt frame")
+    while data.len() - p >= 16
+        invariant 0 <= p && p <= data.len()
+    {
+        if data[p..p + 4] != "KV1\n".bytes() || bytes.read_u32_le(data, p + 8) != .some(hash.crc32(data[p..p + 8])) { return .err(err) }
+        let n = bytes.read_u32_le(data, p + 4).ok_or(err)?.to_i64()
+        if n > LIMIT - 16 { return .err(err) }
+        if n > data.len() - p - 16 { break }
+        let end = p + 16 + n
+        let payload = data[p + 16..end]
+        if bytes.read_u32_le(data, p + 12) != .some(hash.crc32(payload)) { return .err(err) }
+        decode(mut s.index, payload)?
+        p = end
+    }
+    s.size = p
+    .ok
+}
+
+fn restore(file: str, lock: str) !alloc !fs -> Result(Store, StoreError) {
+    let s = State { file, lock }
+    match fs.size(file) {
+        .ok(n) => {
+            if n > LIMIT { return .err(bad("log exceeds 64 MiB")) }
+            let data = fs.read(file).map_err(io_error)?
+            replay(mut s, data)?
+            if s.size < data.len() { fs.write_atomic(file, data[..s.size]).map_err(io_error)? }
+        }
+        .err(e) => if e.kind != .not_found { return .err(io_error(e)) }
+    }
+    .ok(Store { _state: task.Mutex.new(s) })
+}
+
+/// Open a trusted private folder (use a stable absolute path). The LOCK
+/// symlink excludes other opens. After a crash remove it only once the owner
+/// is dead. Incomplete last frames are truncated. Bad CRC fails closed.
+/// The entire log must fit in 64 MiB. No directory fsync or power-loss guarantee.
+pub fn open(folder: str) !alloc !fs -> Result(Store, StoreError) {
+    if folder == "" { return .err(bad("empty folder")) }
+    fs.make_dir(folder).map_err(io_error)?
+    let lock = path.join(folder, "LOCK")
+    fs.symlink("held", lock).map_err(io_error)?
+    let result = restore(path.join(folder, "data.kv"), lock)
+    if let .err(_) = result { let _ = fs.remove(lock) }
+    result
+}
+
+fn ready(s: State) -> Result(unit, StoreError) {
+    if s.closed || s.failed { return .err(bad("closed or uncertain write, reopen store")) }
+    .ok
+}
+
+/// Retrieve raw bytes, None if absent.
+pub fn Store.get(self: Store, key: str) !alloc !thread -> Result(Option(Vec(u8)), StoreError) {
+    self._state.with(|mut s| -> Result(Option(Vec(u8)), StoreError) {
+        ready(s)?
+        .ok(s.index.get(key))
+    })
+}
+
+/// Append and sync one atomic batch. Last change wins. After an I/O error
+/// close and reopen to determine whether the final frame committed.
+pub fn Store.batch(self: Store, changes: Vec(Change)) !alloc !fs !thread -> Result(unit, StoreError) {
+    let data = frame(changes)?
+    self._state.with(|mut s| -> Result(unit, StoreError) {
+        ready(s)?
+        if data.len() > LIMIT - s.size { return .err(bad("compact first or reduce batch")) }
+        let f = fs.append(s.file).map_err(io_error)?
+        s.failed = true
+        f.write(data).map_err(io_error)?
+        f.sync().map_err(io_error)?
+        s.failed = false
+        s.size += data.len()
+        for c in changes { update(mut s.index, c.key, c.value) }
+        .ok
+    })
+}
+
+/// Atomically replace the log with a single snapshot.
+pub fn Store.compact(self: Store) !alloc !fs !thread -> Result(unit, StoreError) {
+    self._state.with(|mut s| -> Result(unit, StoreError) {
+        ready(s)?
+        let changes: Vec(Change) = []
+        for k, v in s.index { changes.push(Change { key: k, value: .some(v) }) }
+        let data = frame(changes)?
+        fs.write_atomic(s.file, data).map_err(io_error)?
+        s.size = data.len()
+        .ok
+    })
+}
+
+/// Release the lock and close all copies.
+pub fn Store.close(self: Store) !alloc !fs !thread -> Result(unit, StoreError) {
+    self._state.with(|mut s| -> Result(unit, StoreError) {
+        if !s.closed {
+            fs.remove(s.lock).map_err(io_error)?
+            s.closed = true
+            s.index = HashMap.new()
+        }
+        .ok
+    })
+}
+
+test "every prefix is a whole batch" {
+    let data = frame([Change { key: "a", value: .some([1]) }])?
+    let first = data.len()
+    data.extend(frame([Change { key: "a" }, Change { key: "b", value: .some([0, 255]) }])?)
+    for i in 0..data.len() + 1 {
+        let s = State { file: "", lock: "" }
+        replay(mut s, data[..i])?
+        assert_eq(s.index.contains("a"), i >= first && i < data.len())
+        assert_eq(s.index.contains("b"), i == data.len())
+    }
+    data[16] = 7
+    let s = State { file: "", lock: "" }
+    if let .ok(_) = replay(mut s, data) { assert(false) }
+}
+
+test "damaged log" (data: Vec(u8)) {
+    let s = State { file: "", lock: "" }
+    let _ = replay(mut s, data)
+    let _ = decode(mut s.index, data)
+}

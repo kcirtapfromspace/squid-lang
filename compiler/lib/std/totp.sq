@@ -1,0 +1,214 @@
+/// HOTP and TOTP per RFC 4226 and RFC 6238, RFC 4648 Base32 and otpauth key URIs.
+///
+///     import "std/totp"
+///     import "std/rand"
+///     fn main() !alloc !rand -> Result(unit) {
+///         let key = totp.Key { secret: rand.bytes(20), account: "alice" }
+///         let _ = key.uri()?
+///         .ok
+///     }
+
+//! HOTP and TOTP per RFC 4226 and RFC 6238, RFC 4648 Base32 and otpauth key URIs.
+
+import "std/bytes"
+import "std/hash"
+import "std/url"
+
+/// Invalid key, options or address. Never echoes a secret.
+pub struct OtpError { message: str }
+/// Description only.
+pub fn OtpError.show(self: OtpError) -> str { self.message }
+fn bad(message: str) -> OtpError { OtpError { message } }
+/// SHA-512 is unsupported.
+pub enum Algorithm { sha1, sha256 }
+/// Raw key (16..128 bytes), six to eight digits, T0=0, period 1..86400 seconds.
+/// Set counter for HOTP addresses. Account and issuer are for provisioning only.
+pub struct Key {
+    secret: Vec(u8)
+    algorithm: Algorithm = .sha1
+    digits: i64 = 6
+    period: i64 = 30
+    counter: Option(u64) = .none
+    account: str = ""
+    issuer: str = ""
+}
+/// Redact on display. Protect serialized keys and addresses as credentials.
+pub fn Key.show(_self: Key) -> str { "[redacted OTP key]" }
+fn check(k: Key) -> Result(unit, OtpError) {
+    if k.secret.len() < 16 || k.secret.len() > 128 || k.digits < 6 || k.digits > 8 || k.period < 1 || k.period > 86400 { return .err(bad("invalid OTP key size, period or digits")) }
+    .ok
+}
+
+fn sha1(key: Vec(u8), msg: Vec(u8)) !alloc -> Vec(u8) {
+    let k = if key.len() > 64 { hash.sha1(key) } else { key }
+    let inner: Vec(u8) = []
+    let outer: Vec(u8) = []
+    for i in 0..64 {
+        let b = k.get(i) ?? 0
+        inner.push(b ^ 54)
+        outer.push(b ^ 92)
+    }
+    inner.extend(msg)
+    outer.extend(hash.sha1(inner))
+    hash.sha1(outer)
+}
+
+/// Code for an explicit unsigned moving factor.
+pub fn Key.hotp(self: Key, counter: u64) !alloc -> Result(str, OtpError) {
+    check(self)?
+    let msg: Vec(u8) = []
+    bytes.put_u64_be(mut msg, counter)
+    let mac = match self.algorithm { .sha1 => sha1(self.secret, msg), .sha256 => hash.hmac_sha256(self.secret, msg) }
+    let last = mac.last().ok_or(bad("empty digest"))?
+    let offset = (last & 15).to_i64()
+    let word = bytes.read_u32_be(mac, offset).ok_or(bad("short digest"))?
+    let modulus: u32 = match self.digits { 6 => 1000000, 7 => 10000000, _ => 100000000 }
+    let code = (word & 0x7fffffff) % modulus
+    .ok("${code}".pad_start(self.digits, "0"))
+}
+
+/// Code for a Unix timestamp in seconds.
+pub fn Key.at(self: Key, seconds: i64) !alloc -> Result(str, OtpError) {
+    check(self)?
+    if seconds < 0 { return .err(bad("time before epoch")) }
+    self.hotp((seconds / self.period).to_u64())
+}
+
+/// Constant-time comparison for equal public lengths. Enforce replay
+/// protection and rate limits at the caller.
+pub fn Key.verify_hotp(self: Key, counter: u64, code: str) !alloc -> Result(bool, OtpError) {
+    let expected = self.hotp(counter)?
+    if code.len() != self.digits { return .ok(false) }
+    .ok(hash.constant_time_eq(expected.bytes(), code.bytes()))
+}
+
+/// Compare the current step and up to ten on each side. Checks every
+/// candidate, regardless of match. No stored replay state.
+pub fn Key.verify(self: Key, seconds: i64, code: str, window: i64) !alloc -> Result(bool, OtpError) {
+    check(self)?
+    if seconds < 0 || window < 0 || window > 10 { return .err(bad("invalid time or window")) }
+    let step = (seconds / self.period).to_u64()
+    let radius = window.to_u64()
+    let start = if step < radius { 0 } else { step - radius }
+    let matched = false
+    let i = start
+    while i <= step + radius {
+        let ok = self.verify_hotp(i, code)?
+        matched = ok || matched
+        i += 1
+    }
+    .ok(matched)
+}
+const BASE = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+fn base32(data: Vec(u8)) !alloc -> str {
+    let out = ""
+    let bits: u32 = 0
+    let left = 0
+    for b in data
+        invariant left >= 0 && left <= 4
+    {
+        bits = (bits << 8) | b.to_u32()
+        left += 8
+        while left >= 5
+            invariant 0 <= left && left <= 12
+        {
+            left -= 5
+            let n = ((bits >> left) & 31).to_i64()
+            out += BASE[n..n + 1]
+        }
+    }
+    if left > 0 {
+        let n = ((bits << (5 - left)) & 31).to_i64()
+        out += BASE[n..n + 1]
+    }
+    out
+}
+
+fn raw(s: str) !alloc -> Option(Vec(u8)) {
+    if s.len() > 205 { return .none }
+    let out: Vec(u8) = []
+    let bits: u32 = 0
+    let left = 0
+    for b in s.upper().bytes()
+        invariant left >= 0 && left < 8
+    {
+        let digit = if b >= 'A' && b <= 'Z' { b - 65 } else if b >= '2' && b <= '7' { b - 24 } else { return .none }
+        bits = (bits << 5) | digit.to_u32()
+        left += 5
+        if left >= 8 {
+            left -= 8
+            out.push((bits >> left).wrap_u8())
+        }
+    }
+    if base32(out) != s.upper() { return .none }
+    .some(out)
+}
+fn label(s: str) !alloc -> bool { s.len() <= 256 && !s.contains(":") && s.bytes().all(|b| b >= 32 && b != 127) }
+/// Provisioning URI with unpadded Base32. Requires a nonempty account.
+/// Neither issuer nor account may contain a colon or control character.
+pub fn Key.uri(self: Key) !alloc -> Result(str, OtpError) {
+    check(self)?
+    if self.account == "" || !label(self.account) || !label(self.issuer) { return .err(bad("invalid label")) }
+    let kind = if self.counter == .none { "totp" } else { "hotp" }
+    let prefix = if self.issuer == "" { "" } else { url.encode(self.issuer) + ":" }
+    let alg = match self.algorithm { .sha1 => "SHA1", .sha256 => "SHA256" }
+    let s = "otpauth://${kind}/${prefix}${url.encode(self.account)}?secret=${base32(self.secret)}"
+    if self.issuer != "" { s += "&issuer=" + url.encode(self.issuer) }
+    s += "&algorithm=${alg}&digits=${self.digits}"
+    if let .some(n) = self.counter { s += "&counter=${n}" } else { s += "&period=${self.period}" }
+    .ok(s)
+}
+
+/// Parse an otpauth address up to 4096 bytes. Reject unknown and duplicate
+/// parameters, conflicting issuers, padding and unsupported algorithms.
+pub fn parse(s: str) !alloc -> Result(Key, OtpError) {
+    let err = bad("invalid otpauth address")
+    if s.len() > 4096 || s.contains("#") { return .err(err) }
+    let .ok(u) = url.parse(s) else { return .err(err) }
+    if u.scheme != "otpauth" || u.port != .none || (u.host != "totp" && u.host != "hotp") { return .err(err) }
+    let .ok(name) = url.decode(u.path.strip_prefix("/") ?? "") else { return .err(err) }
+    let k = Key { secret: [], account: name }
+    if let .some(p) = name.split_once(":") {
+        k.issuer = p.before
+        k.account = p.after
+    }
+    let seen: HashSet(str) = HashSet.new()
+    for q in u.query {
+        if seen.contains(q.name) { return .err(err) }
+        seen.insert(q.name)
+        match q.name {
+            "issuer" => {
+                if k.issuer != "" && k.issuer != q.value { return .err(err) }
+                k.issuer = q.value
+            }
+            "secret" => k.secret = raw(q.value).ok_or(err)?
+            "algorithm" => k.algorithm = match q.value.upper() { "SHA1" => .sha1, "SHA256" => .sha256, _ => return .err(bad("unsupported OTP algorithm")) }
+            "period" if u.host == "totp" => k.period = q.value.to_i64().ok_or(err)?
+            "digits" => k.digits = q.value.to_i64().ok_or(err)?
+            "counter" if u.host == "hotp" => k.counter = .some(q.value.to_u64().ok_or(err)?)
+            _ => return .err(err)
+        }
+    }
+    if k.account == "" || !label(k.account) || !label(k.issuer) || (u.host == "hotp" && k.counter == .none) { return .err(err) }
+    check(k)?
+    .ok(k)
+}
+
+test "RFC 4226 appendix D and RFC 6238 appendix B" {
+    let k = Key { secret: "12345678901234567890".bytes(), account: "a+b", issuer: "A & B" }
+    for i, code in ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"] {
+        assert(k.verify_hotp(i.to_u64(), code)?)
+    }
+    k.digits = 8
+    assert_eq(k.at(59)?, "94287082")
+    k.algorithm = .sha256
+    k.secret = "12345678901234567890123456789012".bytes()
+    assert_eq(k.at(59)?, "46119246")
+    assert_eq(parse(k.uri()?)?, k)
+    assert(k.verify(60, "46119246", 1)?)
+}
+
+test "untrusted text" (s: str) {
+    let _ = raw(s)
+    let _ = parse(s)
+}

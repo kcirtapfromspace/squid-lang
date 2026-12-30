@@ -64,6 +64,20 @@ pub const libs = [_]Lib{
     std_("task", true),
     std_("html", false),
     std_("cli", false),
+    std_("config", false),
+    std_("jsonrpc", false),
+    std_("kv", false),
+    std_("mcp", false),
+    std_("mime", false),
+    std_("otel", false),
+    std_("pool", false),
+    std_("ratelimit", false),
+    std_("retry", false),
+    std_("schedule", false),
+    std_("schema", false),
+    std_("sql", false),
+    std_("sse", false),
+    std_("totp", false),
 };
 pub const runtime_h = @embedFile("lib/runtime/squid.h");
 pub const runtime_c = @embedFile("lib/runtime/squid.c");

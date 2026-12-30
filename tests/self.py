@@ -99,6 +99,20 @@ PROBES = {
     "cron": 'parse("@daily")',
     "glob": 'compile("*")',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
+    "config": 'load([], config.Options {})',
+    "jsonrpc": 'missing()',
+    "kv": 'Change { key: "x" }',
+    "mcp": 'Server {}',
+    "mime": 'by_name("page.html")',
+    "otel": 'parse("")',
+    "pool": 'new<i64>(pool.Options {})',
+    "ratelimit": 'new(ratelimit.Options {})',
+    "retry": 'transient(503)',
+    "schedule": 'every(1000)',
+    "schema": 'Issue { path: "", reason: "" }',
+    "sql": 'quote("name")',
+    "sse": 'encode(sse.Event {data:"hi"})',
+    "totp": 'parse("")',
 }
 
 

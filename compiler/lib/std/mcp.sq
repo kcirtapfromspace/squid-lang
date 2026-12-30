@@ -1,0 +1,290 @@
+/// Model Context Protocol 2026-07-28, stateless text services over stdio and Streamable HTTP.
+///
+///     import "std/mcp"
+///     fn main() !alloc !io -> Result(unit) {
+///         mcp.serve(mcp.Server {}, |_| .ok("hello"))?
+///         .ok
+///     }
+
+//! Model Context Protocol 2026-07-28, stateless text services over stdio and Streamable HTTP.
+
+import "std/bytes"
+import "std/http"
+import "std/io"
+import "std/json"
+import "std/jsonrpc"
+import "std/proc"
+import "std/schema"
+import "std/sse"
+import "std/task"
+
+/// Only the modern per-request protocol, without legacy initialize or sessions.
+pub const VERSION = "2026-07-28"
+const PREFIX = "io.modelcontextprotocol/"
+/// Transport or remote error.
+pub struct McpError { message: str, code: i64 = 0 }
+/// Message with a JSON-RPC error code when available.
+pub fn McpError.show(self: McpError) !alloc -> str { "MCP ${self.code}: ${self.message}" }
+fn bad(message: str) -> McpError { McpError { message } }
+fn remote(e: jsonrpc.Fault) -> McpError { McpError { code: e.code, message: e.message } }
+fn object() -> HashMap(str, json.Value) { HashMap.new() }
+fn field(key: str, v: json.Value) !alloc -> json.Value {
+    let m = object()
+    m[key] = v
+    .object(m)
+}
+
+fn info(name: str, version: str) !alloc -> json.Value {
+    let m = object()
+    m["name"] = .str(name)
+    m["version"] = .str(version)
+    .object(m)
+}
+/// Trusted descriptor objects for tools (name and inputSchema), resources
+/// (name, uri, optional mimeType) and prompts (name, optional arguments).
+/// Lists fit one page. No templates, subscriptions, MRTR, x-mcp-header or auth.
+/// Place authentication outside the handler and bind local services to loopback.
+pub struct Server { name: str = "squid", version: str = "1", tools: Vec(json.Value) = [], resources: Vec(json.Value) = [], prompts: Vec(json.Value) = [] }
+fn version(c: jsonrpc.Call) !alloc -> Option(str) {
+    c.params.get("_meta")?.get(PREFIX + "protocolVersion")?.as_str()
+}
+
+fn target(c: jsonrpc.Call) -> Option(str) {
+    match c.method {
+        "resources/read" => c.params.get("uri")?.as_str()
+        "tools/call" | "prompts/get" => c.params.get("name")?.as_str()
+        _ => .none
+    }
+}
+
+fn block(t: str) !alloc -> json.Value {
+    let b = object()
+    b["type"] = .str("text")
+    b["text"] = .str(t)
+    .object(b)
+}
+
+fn tool(text: str, failed: bool) !alloc -> json.Value {
+    let m = object()
+    m["resultType"] = .str("complete")
+    m["content"] = .list([block(text)])
+    m["isError"] = .bool(failed)
+    .object(m)
+}
+
+fn lookup(xs: Vec(json.Value), key: str, name: str) !alloc -> Option(json.Value) {
+    xs.find(|x| x.get(key) == .some(.str(name)))
+}
+
+/// Handle one parsed call. The callback supplies text for a registered
+/// tools/call, prompts/get or resources/read. Tool errors become isError.
+pub fn dispatch(s: Server, c: jsonrpc.Call, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> Result(json.Value, jsonrpc.Fault) {
+    let supported = json.Value.list([.str(VERSION)])
+    if version(c) != .some(VERSION) {
+        let d = object()
+        d["supported"] = supported
+        d["requested"] = .str(version(c) ?? "")
+        return .err(jsonrpc.Fault { code: -32022, message: "Unsupported protocol version", data: .some(.object(d)) })
+    }
+    let meta = c.params.get("_meta") ?? .null
+    let client = meta.get(PREFIX + "clientInfo") ?? .null
+    if let .some(.str(_)) = client.get("name") && let .some(.str(_)) = client.get("version") && let .some(.object(_)) = meta.get(PREFIX + "clientCapabilities") {} else { return .err(jsonrpc.invalid()) }
+    let m = object()
+    m["resultType"] = .str("complete")
+    match c.method {
+        "server/discover" => {
+            let caps = object()
+            for k in ["tools", "resources", "prompts"] { caps[k] = .object(object()) }
+            m["supportedVersions"] = supported
+            m["capabilities"] = .object(caps)
+            m["_meta"] = field(PREFIX + "serverInfo", info(s.name, s.version))
+        }
+        "tools/list" => m["tools"] = .list(s.tools)
+        "resources/list" => m["resources"] = .list(s.resources)
+        "resources/templates/list" => m["resourceTemplates"] = .list([])
+        "prompts/list" => m["prompts"] = .list(s.prompts)
+        "ping" => {}
+        "tools/call" => {
+            let name = target(c).ok_or(jsonrpc.invalid())?
+            let desc = lookup(s.tools, "name", name).ok_or(jsonrpc.invalid())?
+            let shape = desc.get("inputSchema").ok_or(jsonrpc.invalid())?
+            let args = c.params.get("arguments") ?? .object(object())
+            let .object(_) = args else { return .err(jsonrpc.invalid()) }
+            let .ok(issues) = schema.validate(shape, args) else { return .err(jsonrpc.Fault { code: -32603, message: "Unsupported input schema" }) }
+            if let .some(issue) = issues.first() { return .ok(tool(issue.path + " " + issue.reason, true)) }
+            return .ok(match run(c) { .ok(text) => tool(text, false), .err(_) => tool("Tool failed", true) })
+        }
+        "resources/read" => {
+            let uri = target(c).ok_or(jsonrpc.invalid())?
+            let desc = lookup(s.resources, "uri", uri).ok_or(jsonrpc.Fault { code: -32002, message: "Resource not found" })?
+            let item = object()
+            item["uri"] = .str(uri)
+            item["mimeType"] = desc.get("mimeType") ?? .str("text/plain")
+            item["text"] = .str(run(c).map_err(|_| jsonrpc.invalid())?)
+            m["contents"] = .list([.object(item)])
+        }
+        "prompts/get" => {
+            let name = target(c).ok_or(jsonrpc.invalid())?
+            let desc = lookup(s.prompts, "name", name).ok_or(jsonrpc.invalid())?
+            let args = c.params.get("arguments") ?? .object(object())
+            let .object(values) = args else { return .err(jsonrpc.invalid()) }
+            for key in values.keys() { if let .str(_) = values[key] {} else { return .err(jsonrpc.invalid()) } }
+            if let .some(.list(fields)) = desc.get("arguments") {
+                for f in fields {
+                    if f.get("required") == .some(.bool(true)) && let .some(.str(key)) = f.get("name") && !values.contains(key) { return .err(jsonrpc.invalid()) }
+                }
+            }
+            let msg = object()
+            msg["role"] = .str("user")
+            msg["content"] = block(run(c).map_err(|_| jsonrpc.invalid())?)
+            m["messages"] = .list([.object(msg)])
+        }
+        _ => return .err(jsonrpc.missing())
+    }
+    .ok(.object(m))
+}
+
+fn parse(line: str) !alloc -> Result(jsonrpc.Call, jsonrpc.Fault) {
+    if line.len() > 8388608 { return .err(jsonrpc.invalid()) }
+    let v = json.parse(line).map_err(|_| jsonrpc.Fault { code: -32700, message: "Parse error" })?
+    let c = jsonrpc.parse(v)?
+    if c.id == .some(.null) { return .err(jsonrpc.invalid()) }
+    .ok(c)
+}
+
+/// Serve one message per line until EOF. Reserve stdout for the protocol.
+/// std/io reads whole lines, so constrain the peer's line size.
+pub fn serve(s: Server, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc !io -> Result(unit, McpError) {
+    while let .some(line) = io.read_line() {
+        let v = match parse(line) {
+            .err(e) => jsonrpc.response(.null, .err(e))
+            .ok(c) => {
+                let .some(id) = c.id else { continue }
+                jsonrpc.response(id, dispatch(s, c, run))
+            }
+        }
+        if !io.write_bytes((json.encode(v) + "\n").bytes()) || !io.flush() { return .err(bad("stdout failed")) }
+    }
+    .ok
+}
+
+fn header(name: str) !alloc -> str {
+    if name.trim() != name || name.starts_with("=?base64?") && name.ends_with("?=") || !name.bytes().all(|b| b >= 32 && b <= 126) {
+        return "=?base64?" + bytes.base64(name.bytes()) + "?="
+    }
+    name
+}
+
+fn matches(name: str, h: str) !alloc -> bool {
+    if h.starts_with("=?base64?") && h.ends_with("?=") && h.len() >= 11 {
+        if let .ok(raw) = bytes.from_base64(h[9..h.len() - 2]) { return raw == name.bytes() }
+        return false
+    }
+    h == name
+}
+
+fn reject(id: json.Value, f: jsonrpc.Fault) !alloc -> http.Reply {
+    let status = if f.code == -32601 { 404 } else { 400 }
+    http.json_text(status, json.encode(jsonrpc.response(id, .err(f))))
+}
+
+/// Streamable HTTP endpoint returning JSON. Rejects all browser Origins.
+/// No batches or legacy GET stream. Notifications are accepted and discarded.
+pub fn reply(s: Server, req: http.Incoming, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> http.Reply {
+    if req.header("origin") != .none { return http.empty(403) }
+    if req.method != "POST" { return http.empty(405).with_header("Allow", "POST") }
+    if req.body.len() > 8388608 { return http.empty(413) }
+    let .some(text) = str.from_utf8(req.body) else { return http.empty(400) }
+    let parsed = parse(text)
+    if let .err(f) = parsed { return reject(.null, f) }
+    let .ok(c) = parsed else { return http.empty(400) }
+    let id = c.id ?? .null
+    let mismatch = jsonrpc.Fault { code: -32020, message: "Header mismatch" }
+    for key in ["mcp-method", "mcp-name", "mcp-protocol-version"] {
+        if req.headers.filter(|h| h.name.lower() == key).len() > 1 { return reject(id, mismatch) }
+    }
+    if req.header("mcp-method") != .some(c.method) || version(c) == .none || req.header("mcp-protocol-version") != version(c) { return reject(id, mismatch) }
+    if let .some(name) = target(c) {
+        let .some(h) = req.header("mcp-name") else { return reject(id, mismatch) }
+        if !matches(name, h) { return reject(id, mismatch) }
+    }
+    if c.id == .none { return http.empty(202) }
+    match dispatch(s, c, run) {
+        .err(e) => reject(id, e)
+        .ok(v) => http.json_text(200, json.encode(jsonrpc.response(id, .ok(v))))
+    }
+}
+
+/// Build a modern request. Params must be an object or null. Supply a unique id.
+pub fn request(method: str, params: json.Value, id: i64) !alloc -> Result(jsonrpc.Call, McpError) {
+    let m = match params { .object(o) => o, .null => object(), _ => return .err(bad("expected object")) }
+    let meta = object()
+    meta[PREFIX + "protocolVersion"] = .str(VERSION)
+    meta[PREFIX + "clientInfo"] = info("squid", "1")
+    meta[PREFIX + "clientCapabilities"] = .object(object())
+    m["_meta"] = .object(meta)
+    .ok(jsonrpc.Call { method, params: .object(m), id: .some(.int(id)) })
+}
+
+fn decode(text: str, id: json.Value) !alloc -> Result(json.Value, McpError) {
+    let v = json.parse(text).map_err(|_| bad("invalid response"))?
+    jsonrpc.result(v, id).map_err(remote)
+}
+
+/// One trusted subprocess per request with a 30 second timeout. The command
+/// must exit on EOF. std/proc buffers all output. Ignores progress before reply.
+pub fn stdio(program: str, args: Vec(str), c: jsonrpc.Call) !alloc !proc -> Result(json.Value, McpError) {
+    let id = c.id.ok_or(bad("missing id"))?
+    let cmd = proc.Command { program, args, input: json.encode(c.value().map_err(remote)?) + "\n", timeout: .some(30.0) }
+    let out = cmd.run().map_err(|_| bad("process failed"))?
+    if out.code != 0 || out.out.len() > 8388608 { return .err(bad("process failed or output limit")) }
+    for line in out.text().lines() {
+        if let .ok(v) = json.parse(line) && v.get("id") == .some(id) { return jsonrpc.result(v, id).map_err(remote) }
+    }
+    .err(bad("missing response"))
+}
+
+/// POST a request. Buffers a finite JSON or SSE response up to 8 MiB.
+/// No redirects, extension headers or intermediate notifications.
+pub fn post(endpoint: str, c: jsonrpc.Call) !alloc !net !thread -> Result(json.Value, McpError) {
+    let id = c.id.ok_or(bad("missing id"))?
+    if !c.method.bytes().all(|b| b >= 33 && b <= 126) { return .err(bad("invalid method")) }
+    let headers = [
+        http.Header { name: "Content-Type", value: "application/json" },
+        http.Header { name: "Accept", value: "application/json, text/event-stream" },
+        http.Header { name: "MCP-Protocol-Version", value: VERSION },
+        http.Header { name: "Mcp-Method", value: c.method },
+    ]
+    if let .some(name) = target(c) { headers.push(http.Header { name: "Mcp-Name", value: header(name) }) }
+    let body = json.encode(c.value().map_err(remote)?).bytes()
+    let res = http.send(http.Request { url: endpoint, method: "POST", headers, body, follow: false, max_bytes: 8388608 }).map_err(|_| bad("HTTP failed"))?
+    let kind = (res.header("content-type") ?? "").lower().split(";")[0].trim()
+    if kind == "application/json" { return decode(res.text(), id) }
+    if kind != "text/event-stream" { return .err(bad("unexpected content type")) }
+    let answer = task.Mutex.new("")
+    let r = sse.Reader {}
+    let _ = r.feed(res.body, |e| {
+        if let .ok(v) = json.parse(e.data) && v.get("id") == .some(id) {
+            answer.set(e.data)
+            return false
+        }
+        true
+    }).map_err(|_| bad("bad event stream"))?
+    decode(answer.get(), id)
+}
+
+test "schema before callback" {
+    let desc = json.parse("{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"x\"]}}")?
+    let s = Server { tools: [desc] }
+    let c = request("tools/call", field("name", .str("echo")), 1)?
+    let v = dispatch(s, c, |_| .ok("unexpected"))?
+    assert_eq(v.get("isError"), .some(.bool(true)))
+    let d = dispatch(s, request("server/discover", .null, 2)?, |_| .ok(""))?
+    assert_eq(d.get("supportedVersions"), .some(.list([.str(VERSION)])))
+}
+
+test "headers" (s: str) {
+    assert(matches(s, header(s)))
+    let _ = matches("x", s)
+    let _ = parse(s)
+}

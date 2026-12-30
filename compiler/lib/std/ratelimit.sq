@@ -1,0 +1,129 @@
+/// Per-key quotas and draft-ietf-httpapi-ratelimit-headers-11.
+///
+///     import "std/ratelimit"
+///     fn main() !alloc !thread !time !io -> Result(unit) {
+///         let limit = ratelimit.new(ratelimit.Options {})?
+///         print(limit.take("alice")?.allowed)
+///         .ok
+///     }
+
+//! Per-key quotas and draft-ietf-httpapi-ratelimit-headers-11.
+
+import "std/task"
+import "std/time"
+
+/// Sliding counts exact arrivals. Bucket refills continuously at limit per window.
+pub enum Mode { sliding, bucket }
+/// Positive limits up to one million, windows up to one day. Sliding allows
+/// at most one million timestamps across all keys. Keys have at most 256 bytes.
+pub struct Options { mode: Mode = .bucket, limit: i64 = 60, seconds: i64 = 60, keys: i64 = 1024 }
+/// Invalid policy, time, key, or exhausted key space.
+pub struct LimitError { message: str }
+/// Explanation without the key.
+pub fn LimitError.show(self: LimitError) -> str { self.message }
+fn bad(message: str) -> LimitError { LimitError { message } }
+struct Entry { last: i64, credit: i64, times: Vec(i64) = [], head: i64 = 0, count: i64 = 0 }
+struct State { now: i64 = 0, entries: HashMap(str, Entry) = HashMap.new(), slots: Vec(str) = [], hand: i64 = 0 }
+/// Copies share the same quotas.
+pub struct Limiter { _o: Options, _state: task.Mutex(State) }
+/// Create an empty limiter. At capacity each new key probes one slot for
+/// expiration, returning an error if still active. Fail closed on this error.
+pub fn new(o: Options) !alloc -> Result(Limiter, LimitError) {
+    if o.limit < 1 || o.limit > 1000000 || o.seconds < 1 || o.seconds > 86400 || o.keys < 1 || o.keys > 1000000 || (o.mode == .sliding && o.keys * o.limit > 1000000) {
+        return .err(bad("invalid quota or storage limit"))
+    }
+    .ok(Limiter { _o: o, _state: task.Mutex.new(State {}) })
+}
+/// Send 429 when denied. Wait is seconds until another request can pass.
+pub struct Decision { allowed: bool, remaining: i64, wait: i64, _o: Options }
+/// HTTP fields for this response including Retry-After on denial.
+pub fn Decision.headers(self: Decision) !alloc -> HashMap(str, str) {
+    let h: HashMap(str, str) = HashMap.new()
+    h["RateLimit-Policy"] = "\"requests\";q=${self._o.limit};w=${self._o.seconds}"
+    h["RateLimit"] = "\"requests\";r=${self.remaining};t=${self.wait}"
+    if !self.allowed { h["Retry-After"] = "${self.wait}" }
+    h
+}
+
+/// Charge a single request using the monotonic clock.
+pub fn Limiter.take(self: Limiter, key: str) !time !alloc !thread -> Result(Decision, LimitError) {
+    self.at(key, (time.monotonic() * 1000.0).to_i64())
+}
+
+/// Charge at nonnegative milliseconds. Older times clamp to the last seen.
+pub fn Limiter.at(self: Limiter, key: str, ms: i64) !alloc !thread -> Result(Decision, LimitError) {
+    if key.len() > 256 || ms < 0 { return .err(bad("invalid key or time")) }
+    self._state.with(|mut s| apply(mut s, self._o, key, ms))
+}
+
+fn apply(mut s: State, o: Options, key: str, ms: i64) !alloc -> Result(Decision, LimitError)
+    requires o.keys >= 1 && o.keys <= 1000000 && o.seconds >= 1 && o.seconds <= 86400 && o.limit >= 1 && o.limit <= 1000000 && s.hand >= 0 && s.hand < o.keys
+{
+    if ms > s.now { s.now = ms }
+    let window = o.seconds * 1000
+    if !s.entries.contains(key) {
+        if s.slots.len() == o.keys {
+            let i = s.hand
+            s.hand = (i + 1) % o.keys
+            let old_key = s.slots[i]
+            if s.now - s.entries[old_key].last < window { return .err(bad("no free quota slot")) }
+            let _ = s.entries.remove(old_key)
+            s.slots[i] = key
+        } else { s.slots.push(key) }
+        s.entries[key] = Entry { last: s.now, credit: window * o.limit }
+    }
+    let now = s.now
+    .ok(charge(mut s.entries[key], o, window, now))
+}
+
+fn decision(o: Options, allowed: bool, left: i64, delay: i64) -> Decision
+    requires delay >= 0 && delay <= 86400000
+{
+    Decision { allowed, remaining: left, wait: (delay + 999) / 1000, _o: o }
+}
+
+fn charge(mut e: Entry, o: Options, w: i64, now: i64) !alloc -> Decision
+    requires w >= 1000 && w <= 86400000 && o.limit >= 1 && o.limit <= 1000000 && now >= e.last && e.last >= 0 && e.count >= 0 && e.count <= o.limit && e.head >= 0 && e.head < o.limit
+{
+    if o.mode == .bucket {
+        let elapsed = now - e.last
+        let max_credit = w * o.limit
+        if elapsed >= w { e.credit = max_credit } else {
+            e.credit += elapsed * o.limit
+            if e.credit > max_credit { e.credit = max_credit }
+        }
+        e.last = now
+        let ok = e.credit >= w
+        if ok { e.credit -= w }
+        let delay = if e.credit >= w { 0 } else { (w - e.credit + o.limit - 1) / o.limit }
+        return decision(o, ok, e.credit / w, delay)
+    }
+    while e.count > 0 && now - e.times[e.head] >= w {
+        e.head = (e.head + 1) % o.limit
+        e.count -= 1
+    }
+    let ok = e.count < o.limit
+    if ok {
+        let pos = (e.head + e.count) % o.limit
+        if pos == e.times.len() { e.times.push(now) } else { e.times[pos] = now }
+        e.count += 1
+        e.last = now
+    }
+    let delay = if e.count < o.limit { 0 } else { w - (now - e.times[e.head]) }
+    decision(o, ok, o.limit - e.count, delay)
+}
+
+test "edge, denial, expiry" {
+    for mode in [Mode.bucket, Mode.sliding] {
+        let l = new(Options { limit: 1, keys: 1, seconds: 1, mode })?
+        assert(l.at("a", 0)?.allowed)
+        assert_eq(l.at("a", 999)?.headers()["Retry-After"], "1")
+        assert(l.at("b", 1999)?.allowed)
+    }
+}
+
+test "timestamps" (ms: i64, key: str) {
+    let l = new(Options {})?
+    let _ = l.at(key, ms)
+    let _ = l.at(key, 9223372036854775807)
+}
