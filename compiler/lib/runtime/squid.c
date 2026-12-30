@@ -797,7 +797,8 @@ static uint64_t sq_shortest(double value, int *power) {
     uint64_t low = sq_ten_times(g, (4 * c - 2 + closer) << h) + !even, at = sq_ten_times(g, 4 * c << h), high = sq_ten_times(g, (4 * c + 2) << h) - !even;
     uint64_t s = at / 4;
     *power = k;
-    if (s >= 10) {
+    // The second subnormal rounds from 9 to 10 units of 1e-324.
+    if (s >= 9) {
         uint64_t t = s / 10;
         bool under = low <= 40 * t, over = 40 * t + 40 <= high;
         if (under != over) {

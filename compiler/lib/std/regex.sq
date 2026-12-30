@@ -926,6 +926,7 @@ pub fn Regex.find(self: Regex, s: str) !alloc -> Option(Match) { self.find_from(
 
 /// The first match that begins at byte `from` or later.
 pub fn Regex.find_from(self: Regex, s: str, from: i64) !alloc -> Option(Match) {
+    if from < 0 || from > s.len() { return .none }
     // With `^` in front the simulation has only one place to try, and it finds the groups as well.
     if self._anchored && self._names.len() > 1 {
         let marks = self._search(s, from, true)
