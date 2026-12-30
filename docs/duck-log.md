@@ -19050,3 +19050,73 @@ of both alternatives. The original facts include the negated goal.
 The other operations supply no statements. Lists use a common default outside their bounds.
 The element rules presuppose successful constructors and writes. Bytes of text use byte indexes.
 No rule depends on the machine being able to allocate a list near the length limit.
+
+## v1, Round 9: proofs, and how to believe them (2026-12-30)
+
+The user: "There should also be some sort of proof system", and later "refine our correctness ability".
+
+### The design
+
+No second language. `requires`, `ensures` and the new `invariant` are ordinary Squid and are checked while the program runs;
+`squidc prove` says which of them, and which of the language's own checks, can never fail. `old(x)` is the value at the start.
+`proved` on a function turns an open check into a failed build step. Nothing is ever taken out of the program because it was proved:
+a mistake in the prover can mislead a reader, but it cannot break memory.
+
+The walk (Claude) turns a function into facts and questions. The search (Codex) looks for a proof and may be as clever as it likes.
+The kernel (Claude, 830 lines) goes through that proof step by step and knows nine kinds of steps and a table of statements; Round 8 is
+Codex's argument for each of them. `prove` is only in the compiler written in Squid.
+
+### Does "proved" mean it?
+
+`tests/prove_fuzz.py` writes programs, asks `prove`, and runs them with inputs near the borders. A trap where `prove` said that there
+is none is a wrong answer. In 7,500 programs with 696,000 checks called proved it found three, and all were the compiler's fault: C may
+work out two sides of a `+` in any order, so of two traps the wrong one came first. Both compilers now go from left to right.
+
+Would it have found one of ours? 19 mistakes were planted in the walk, one at a time. 18 were caught within 100 programs. The
+nineteenth (a `mut` argument in a function that calls itself comes back unchanged) needs a shape that the generator does not write;
+`tests/prove.py` now has it. I first wrote that it was covered already, looked, and it was not.
+
+### Tests with inputs, and models
+
+`test "name" (xs: Vec(i64)) requires ... { }` runs with a hundred inputs and makes a failing one smaller (Codex).
+`std/explore` goes through every state of a model and gives the shortest way to a broken one.
+
+## v1, Round 10: more in the library (2026-12-30)
+
+The user: "Sounds like we need to expand the libraries". 27 modules became 48, all 21 by Codex: `redis`, `markdown`, `jwt`, `uuid`, `semver`,
+`decimal`, `diff`, `png`, `term`, `metrics`, `lru`, `explore`, `yaml`, `xml`, `mail`, `cron`, `glob`, `zip`, `tar`, `cbor`, `msgpack`. Claude read each.
+`net.connect_tls` puts Redis and mail on encrypted connections through the libcurl that `http` uses already; certificates are always
+checked, and TLS 1.2 is the least. A program that does not use it does not link it.
+
+`tests/libs.py` compares each with something that others wrote (Python's own modules, Ruby for YAML) and feeds each with noise.
+A YAML block that kept too few spaces was found by the review, not by these tests: both had been given only tidy input.
+
+Writing an example (a link checker) showed that `url` could not resolve a link. `Url.join` does, with the cases of RFC 3986.
+
+## v1, Round 11: is it safe? (2026-12-30)
+
+The user: "We need to be memory safe like blood, rust, zig". `docs/safety.md` says what is promised, what it rests on, and what is not.
+
+- Attacks by hand (Claude): nothing got through. Listed in `docs/safety.md`.
+- The runtime, read line by line for this alone. Codex's audit was stopped by its safety filter, and we left it at that. Gemini read
+  one half, Claude the other: five faults, all in paths that hardly ever run.
+- `--sanitize=thread` (Codex) found a race in the profiler.
+- On Linux: the test runner shared a file position with its children and reported a garbled input; `squidc` stopped on a file
+  name that is too long. Both only there. 18 of 18 suites passed with clang and with gcc after that.
+- A review of everything since Round 6 (Codex, plain instructions): constants that a contract needs were started too late, in both
+  compilers; `f64.wrap_u8()` was thought never to stop; YAML lost spaces. Repaired, each with a test.
+
+## v1, Round 12: a guide in chapters, callers, and what people get (2026-12-30)
+
+The user: "Are the things we document and showcase comparable to the things blood-lang shows?" The front page was; the documentation
+was not, with one page against fifteen chapters.
+
+- `docs/book/`: 15 chapters. Gemini wrote nine, Codex four, Claude two and edited all. `tests/docs.py` runs every program in them and
+  compares what it prints; blocks marked `prove` are compared with what `squidc prove` says.
+- The chapter on contracts showed that `fmt` put `proved` at the margin after a contract with braces. Repaired in both compilers.
+- It also showed that a broken `requires` did not say who called, and the caller is the one at fault. A trap now lists the callers
+  (Codex: `runtime/trace.c`). As it came, small functions were missing from the list, since C had put them into others. In `run` and
+  `test` every function of the program is now kept apart; `build` stays as fast as it was. A closure is called "closure in X".
+- `tools/release.sh` packs the compiler written in Squid, for four systems, from one C file on one machine. The Linux binary was tried
+  on Debian, which has another C library than the one it was built with. That showed that a compiler must not compare the text of
+  a system error.
