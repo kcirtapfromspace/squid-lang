@@ -47,24 +47,42 @@ static bool sqx_io_is_ready(void) {
     return ready;
 }
 
-static bool sqx_io_write_bytes(SqVec *v) {
+static bool sq_io_write(FILE *stream, SqVec *v) {
     if (!sq_vec_len(v)) return true;
-    flockfile(stdout);
+    flockfile(stream);
     size_t n = 0;
     while (n < (size_t)v->len) {
         errno = 0;
-        n += fwrite(v->data + n, 1, v->len - n, stdout);
-        if (!ferror(stdout) || errno != EINTR) break;
-        clearerr(stdout);
+        n += fwrite(v->data + n, 1, v->len - n, stream);
+        if (!ferror(stream) || errno != EINTR) break;
+        clearerr(stream);
     }
-    bool ok = n == (size_t)v->len && !ferror(stdout);
-    funlockfile(stdout);
+    bool ok = n == (size_t)v->len && !ferror(stream);
+    funlockfile(stream);
     return ok;
 }
+
+static bool sqx_io_write_bytes(SqVec *v) { return sq_io_write(stdout, v); }
+static bool sqx_io_write_error(SqVec *v) { return sq_io_write(stderr, v); }
 
 static bool sqx_io_flush(void) {
     while (fflush(stdout)) if (errno != EINTR) return false;
     return true;
+}
+
+// A closed reader is expected here. Keep EPIPE out of stdout's sticky
+// error flag, which would otherwise change the program's exit code.
+static bool sqx_io_write_pipe(SqVec *v) {
+    flockfile(stdout);
+    bool ok = sqx_io_flush();
+    for (int64_t i = 0; ok && i < sq_vec_len(v);) {
+        ssize_t n = write(STDOUT_FILENO, v->data + i, v->len - i);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = n < 0 && errno == EPIPE; break; }
+        i += n;
+    }
+    funlockfile(stdout);
+    return ok;
 }
 
 static bool sqx_io_is_terminal(void) { return isatty(STDOUT_FILENO); }

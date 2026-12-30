@@ -100,7 +100,7 @@ const App = struct {
         if (stat.kind != .directory) {
             const dir = std.fs.path.dirname(given).?;
             const pkg = try p.openPackage(p.findRoot(dir) orelse dir, null);
-            p.root = (try p.load(given, pkg)).?;
+            p.root = try p.load(given, pkg) orelse fatal("cannot read {s}", .{given});
             return;
         }
         const dir = p.findRoot(given) orelse fatal("there is no squid.toml in {s} or above it; name a .sq file, or start a project with `squidc new NAME`", .{app.path orelse "this folder"});
@@ -123,13 +123,19 @@ const App = struct {
         }
     }
 
+    fn writeJson(app: *App, w: *Io.Writer) !void {
+        try app.diags.json(w);
+        try w.flush();
+    }
+
     fn report(app: *App) !void {
         app.diags.sort();
         var buf: [4096]u8 = undefined;
         if (app.json) {
             var w = Io.File.stdout().writerStreaming(app.io, &buf);
-            try app.diags.json(&w.interface);
-            try w.interface.flush();
+            app.writeJson(&w.interface) catch |e| {
+                if (w.err == null or w.err.? != error.BrokenPipe) return e;
+            };
         } else {
             var w = Io.File.stderr().writerStreaming(app.io, &buf);
             try app.diags.text(&w.interface);
@@ -256,10 +262,13 @@ const App = struct {
         const old = Io.Dir.cwd().readFileAlloc(app.io, key_path, app.a, .limited(64)) catch "";
         if (std.mem.eql(u8, old, key) and p.exists(bin)) return bin;
         Io.Dir.cwd().deleteFile(app.io, key_path) catch {};
-        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = c_path, .data = c.code });
+        const pid = std.posix.system.getpid();
+        const temp_c = p.diags.print("{s}.{d}", .{ c_path, pid });
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = temp_c, .data = c.code });
+        try Io.Dir.rename(Io.Dir.cwd(), temp_c, Io.Dir.cwd(), c_path, app.io);
         // Built aside, so that a program that is running stays whole.
         // The Mac keeps line numbers in a folder with the program's name, so there the name must be right.
-        const fresh = if (options.lines) bin else if (app.target.isWasm()) p.join(&.{ dir, "program.new.wasm" }) else p.diags.print("{s}.new", .{bin});
+        const fresh = if (options.lines) bin else if (app.target.isWasm()) p.diags.print("{s}/program.{d}.wasm", .{ dir, pid }) else p.diags.print("{s}.{d}", .{ bin, pid });
         if (options.lines) Io.Dir.cwd().deleteFile(app.io, bin) catch {};
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
         for (c.libs) |l| {
@@ -446,16 +455,18 @@ const App = struct {
         const name = if (app.target.isWasm()) f.p.diags.print("{s}.wasm", .{base}) else base;
         if (app.emit_c) {
             const out = app.out orelse f.p.diags.print("{s}.c", .{base});
+            app.checkOutput(out);
             const c = try app.cCode(f.p, f.s, .{ .target = app.target });
             Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
             return;
         }
-        const bin = try app.compile(f.p, f.s, .{});
         const out = app.out orelse if (m.name.len > 0) blk: {
             const dir = f.p.join(&.{ f.p.packages.items[1].dir, "build" });
             try Io.Dir.cwd().createDirPath(app.io, dir);
             break :blk f.p.join(&.{ dir, name });
         } else name;
+        app.checkOutput(out);
+        const bin = try app.compile(f.p, f.s, .{});
         Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{}) catch |e| app.cannotWrite(out, e);
         if (app.target == .web) {
             const stem = if (std.mem.endsWith(u8, out, ".wasm")) out[0 .. out.len - 5] else out;
@@ -469,6 +480,11 @@ const App = struct {
             Io.Dir.cwd().writeFile(app.io, .{ .sub_path = dts_path, .data = dts.written() }) catch |e| app.cannotWrite(dts_path, e);
         }
         std.debug.print("{s}\n", .{f.p.short(out)});
+    }
+
+    fn checkOutput(app: *App, out: []const u8) void {
+        const stat = Io.Dir.cwd().statFile(app.io, out, .{}) catch return;
+        if (stat.kind == .directory) fatal("cannot write {s}: it is a folder", .{out});
     }
 
     fn cannotWrite(app: *App, out: []const u8, e: anyerror) noreturn {

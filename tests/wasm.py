@@ -219,7 +219,8 @@ fn main() !io !proc !alloc !thread !panic {
     f = tmp / "after.sq"
     f.write_text('test "a" { assert_eq(1, 2) }\ntest "b" { let xs: Vec(i64) = []\n    assert_eq(xs[3], 1) }\ntest "c" { assert(true) }\n')
     code, out, err = run([SQUIDC, "test", "--target", "wasm", str(f)])
-    if code != 1 or "FAIL a" not in out or "| " + str(f) + ":3:15: trap: index 3" not in out or "ok   c" not in out or "1 passed, 2 failed" not in out:
+    shown = f.relative_to(ROOT) if ROOT in f.parents else f
+    if code != 1 or "FAIL a" not in out or "| " + str(shown) + ":3:15: trap: index 3" not in out or "ok   c" not in out or "1 passed, 2 failed" not in out:
         bad.append(f"wasm tests after a trap: exit {code}, out={out!r}, err={err!r}")
 
     # A folder

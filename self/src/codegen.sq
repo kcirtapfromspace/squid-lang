@@ -134,10 +134,6 @@ fn Gen.is_enum(self, t: i64) !panic -> bool {
     self.s.adts[self.s.adt_of(t).unwrap().id].is_enum
 }
 
-fn Gen.boxed(mut self, choice: i64, p: i64) !alloc -> bool {
-    self.s.boxed(choice, p)
-}
-
 fn Gen.make(mut self, t: i64) !alloc !panic {
     if self.made.contains(t) { return }
     self.made.insert(t)
@@ -154,7 +150,7 @@ fn Gen.make(mut self, t: i64) !alloc !panic {
             any = true
             inner += "        struct { "
             for i, p in ps {
-                if self.boxed(t, p) {
+                if self.s.boxed(t, p) {
                     self.box(p)
                     inner += "struct B${p} *p${i}; "
                 } else {
@@ -233,7 +229,7 @@ fn Gen.managed(mut self, t: i64) !alloc !panic -> bool {
                 for v in 0..n_variants {
                     let ps = self.payload(t, v)
                     for p in ps {
-                        if self.boxed(t, p) || self.managed(p) {
+                        if self.s.boxed(t, p) || self.managed(p) {
                             m = true
                             break
                         }
@@ -302,7 +298,7 @@ fn Gen.counting(mut self, t: i64) !alloc !panic {
             let ps = self.payload(t, v)
             for i, p in ps {
                 let at = "x->u.v${v}.p${i}"
-                if self.boxed(t, p) {
+                if self.s.boxed(t, p) {
                     rs += " sq_retain((SqHdr *)${at});"
                     ds += " if (${at} && sq_release((SqHdr *)${at})) sq_free_deep(${at}, free_B${p}, 0);"
                 } else if self.managed(p) {
@@ -422,7 +418,7 @@ fn Gen.desc(mut self, t: i64) !alloc !panic -> str {
                     if !ps.is_empty() {
                         let fs = ""
                         for j, p in ps {
-                            let is_boxed = self.boxed(t, p)
+                            let is_boxed = self.s.boxed(t, p)
                             let pd = self.desc(p)
                             fs += "{0, offsetof(${c}, u.v${i}.p${j}), ${is_boxed}, ${pd}}, "
                         }
@@ -527,7 +523,7 @@ fn Gen.eq_fn(mut self, t: i64) !alloc !panic {
             if ps.is_empty() { continue }
             b += "    case ${v}: return true"
             for i, p in ps {
-                let arrow = if self.boxed(t, p) { "->v" } else { "" }
+                let arrow = if self.s.boxed(t, p) { "->v" } else { "" }
                 let eq = self.eq_text(p, "a->u.v${v}.p${i}${arrow}", "b->u.v${v}.p${i}${arrow}")
                 b += " && ${eq}"
             }
@@ -578,7 +574,7 @@ fn Gen.hash_fn(mut self, t: i64) !alloc !panic {
             if ps.is_empty() { continue }
             b += "    case ${v}:"
             for i, p in ps {
-                let arrow = if self.boxed(t, p) { "->v" } else { "" }
+                let arrow = if self.s.boxed(t, p) { "->v" } else { "" }
                 let ht = self.hash_text(p, "a->u.v${v}.p${i}${arrow}")
                 b += " h = ${ht};"
             }
@@ -854,7 +850,7 @@ fn Gen.drain(mut self) !alloc !panic {
 /// `m` becomes the text of the error in `r`, a `Result`.
 fn Gen.error_text(mut self, result: i64) !alloc !panic -> str {
     let t = self.s.adt_of(result).unwrap().args[1]
-    let arrow = if self.boxed(result, t) { "->v" } else { "" }
+    let arrow = if self.s.boxed(result, t) { "->v" } else { "" }
     let td = self.desc(t)
     "SqStr m = {0}; sq_show(&m, &r.u.v1.p0${arrow}, ${td}, false);"
 }
@@ -1048,7 +1044,7 @@ fn Gen.web_program(mut self, mut out: str) !alloc !panic {
                 out += "    return 0;\n"
             }
             .result => {
-                let arrow = if self.boxed(fn_ret_ty, ex.ret.err_ty) { "->v" } else { "" }
+                let arrow = if self.s.boxed(fn_ret_ty, ex.ret.err_ty) { "->v" } else { "" }
                 let ed = self.desc(ex.ret.err_ty)
                 let dt = self.drop_text(fn_ret_ty, "r")
                 out += "    if (r.tag != 0) { SqStr m = {0}; sq_show(&m, &r.u.v1.p0${arrow}, ${ed}, false); ${dt} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }\n"
@@ -2012,7 +2008,7 @@ fn Fun.matches(mut self, mut g: Gen, p: tir.Pattern, at: str) !alloc !panic -> s
 fn Fun.payload_at(self, mut g: Gen, choice: i64, variant: i64, i: i64, at: str) !alloc !panic -> str {
     let p = g.payload(choice, variant)[i]
     let _ = g.c_type(choice)
-    let arrow = if g.boxed(choice, p) { "->v" } else { "" }
+    let arrow = if g.s.boxed(choice, p) { "->v" } else { "" }
     "${at}.u.v${variant}.p${i}${arrow}"
 }
 
@@ -2177,7 +2173,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
             let ps = g.payload(n.ty, variant)
             for i, p in ps {
                 let code = self.take(mut g, vals[i])
-                if g.boxed(n.ty, p) {
+                if g.s.boxed(n.ty, p) {
                     let b = self.temp()
                     self.line(g, "struct B${p} *${b} = sq_alloc(sizeof *${b});")
                     self.line(g, "${b}->h.rc = 1;")
@@ -2560,10 +2556,11 @@ fn Fun.binary(mut self, mut g: Gen, n: tir.Node, op: tir.BinOp, l: tir.Node, r: 
             let y = if g.s.adt_of(ty).is_some() { if b.owned || b.cheap { b } else { self.pointed(mut g, r, b) } } else { b }
             return plain(types.BOOL, "(!${g.eq_text(ty, x.code, y.code)})")
         }
-        .lt => return if ty == types.STR { plain(types.BOOL, "(sq_str_cmp(${a.code}, ${b.code}) < 0)") } else { plain(types.BOOL, "(${a.code} < ${b.code})") }
-        .le => return if ty == types.STR { plain(types.BOOL, "(sq_str_cmp(${a.code}, ${b.code}) <= 0)") } else { plain(types.BOOL, "(${a.code} <= ${b.code})") }
-        .gt => return if ty == types.STR { plain(types.BOOL, "(sq_str_cmp(${a.code}, ${b.code}) > 0)") } else { plain(types.BOOL, "(${a.code} > ${b.code})") }
-        .ge => return if ty == types.STR { plain(types.BOOL, "(sq_str_cmp(${a.code}, ${b.code}) >= 0)") } else { plain(types.BOOL, "(${a.code} >= ${b.code})") }
+        .lt | .le | .gt | .ge => {
+            let sign = op_text(op)
+            if ty == types.STR { return plain(types.BOOL, "(sq_str_cmp(${a.code}, ${b.code}) ${sign} 0)") }
+            return plain(types.BOOL, "(${a.code} ${sign} ${b.code})")
+        }
         .bit_and => return plain(n.ty, "((${g.c_type(n.ty)})(${a.code} & ${b.code}))")
         .bit_or => return plain(n.ty, "((${g.c_type(n.ty)})(${a.code} | ${b.code}))")
         .bit_xor => return plain(n.ty, "((${g.c_type(n.ty)})(${a.code} ^ ${b.code}))")
@@ -2618,7 +2615,7 @@ fn Fun.try_(mut self, mut g: Gen, n: tir.Node, x: tir.Node, convert: tir.Convert
                     self.line(g, rt)
                     let c = g.c_type(to)
                     let inner = t
-                    if g.boxed(to, from) {
+                    if g.s.boxed(to, from) {
                         inner = self.temp()
                         self.line(g, "struct B${from} *${inner} = sq_alloc(sizeof *${inner});")
                         self.line(g, "${inner}->h.rc = 1; ${inner}->v = ${t};")

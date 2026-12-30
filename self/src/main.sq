@@ -157,8 +157,9 @@ fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !
 
 fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     d.sort()
-    if self.json { stdout(diagnostics.json(d), "WriteFailed") }
-    else {
+    if self.json {
+        if !io.write_pipe(diagnostics.json(d).bytes()) { fatal("WriteFailed") }
+    } else {
         let text = diagnostics.text(d)
         if text != "" { eprint(text.strip_suffix("\n") ?? text) }
         if d.errors > 0 { eprint("${d.errors} error${if d.errors == 1 { "" } else { "s" }}") }
@@ -192,7 +193,7 @@ fn no_include(c: str) -> str {
     if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
 }
 
-fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !ffi !fs !io !panic !proc -> str {
+fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !io !panic !proc -> str {
     let opts = options
     opts.target = self.target
     let c = c_code(mut f.s, opts)
@@ -222,7 +223,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !ffi !
     let key = wyhash.hash(2, flags.join(nul) + nul + c.code)
     if (fs.read_text(key_path) ?? "") == key && fs.exists(bin) { return bin }
     let _ = fs.remove(key_path)
-    ensure(fs.write_text(source, c.code))
+    ensure(fs.write_atomic(source, c.code.bytes()))
     // Build aside, so a program already running stays whole.
     let fresh = wasm.fresh_name(dir, bin, self.target, options.lines)
     if options.lines { let _ = fs.remove(bin) }
@@ -287,14 +288,14 @@ fn missing_lib_hint(libs: Vec(str), stderr: str) !alloc -> Option(str) {
 }
 
 /// Runs what was built in place of the compiler, so that the terminal, signals and the exit code are its own.
-fn App.exec(self, bin: str) !alloc !ffi !fs !io !proc !thread -> never {
+fn App.exec(self, bin: str) !alloc !fs !io !proc !thread -> never {
     if self.target == .wasm { wasm.exec(bin, self.rest, cache_dir()) }
     let args = [bin]
     args.extend(self.rest)
     fatal("cannot start the program: ${process_error(proc.replace(args))}")
 }
 
-fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
     self.release = true
     let f = self.front(false)
     let root = f.s.modules[f.s.root].name
@@ -304,17 +305,19 @@ fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
     let name = wasm.output_name(base, self.target)
     if self.emit_c {
         let out = self.out ?? base + ".c"
+        if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
         let c = c_code(mut f.s, codegen.Options { target: self.target })
         if let .err(e) = fs.write_text(out, c.code) { cannot_write(out, e) }
         return
     }
-    let bin = self.compile(mut f, codegen.Options {})
     let out = self.out ?? name
     if self.out.is_none() && m.name != "" {
         let dir = project.join(f.p.packages[1].dir, "build")
         ensure(fs.make_dir(dir))
         out = project.join(dir, name)
     }
+    if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
+    let bin = self.compile(mut f, codegen.Options {})
     if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
     if !self.target.is_wasm() { ensure(fs.make_executable(out)) }
     if self.target == .web { wasm.write_web_files(f.s, out) }
@@ -327,14 +330,14 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-fn App.cmd_run(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+fn App.cmd_run(mut self) !alloc !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     self.exec(self.compile(mut f, codegen.Options {}))
 }
 
-fn App.cmd_profile(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+fn App.cmd_profile(mut self) !alloc !fs !io !panic !proc {
     if self.target != .native { fatal("`squidc profile` works for native programs only") }
     self.release = true
     let f = self.front(false)
@@ -343,7 +346,7 @@ fn App.cmd_profile(mut self) !alloc !ffi !fs !io !panic !proc !thread {
     profile.run(bin, self.rest, self.names, self.folded, self.json, f.p.cwd, f.s.diags.files)
 }
 
-fn App.cmd_test(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
     let f = self.front(true)
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
@@ -381,7 +384,7 @@ fn App.cmd_fmt(self) !alloc !fs !io !proc {
             .ok(text) => text
             .err(e) => fatal(reason(e))
         }
-        if src.len() > 16 << 20 { fatal("StreamTooLong") }
+        if src.len() >= 16 << 20 { fatal("StreamTooLong") }
         let file = d.files.len()
         d.files.push(diag.File { path: file_path, source: src, line_starts: diag.line_starts(src) })
         let before = d.errors
@@ -617,7 +620,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     }
 }
 
-fn main() !alloc !ffi !fs !io !panic !proc !thread {
+fn main() !alloc !fs !io !panic !proc !thread {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)

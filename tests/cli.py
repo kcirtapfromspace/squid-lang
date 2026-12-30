@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, subprocess, sys, tempfile, time
+import os, pathlib, select, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -38,6 +38,58 @@ with tempfile.TemporaryDirectory() as tmp:
     squidc("new", "app", cwd=tmp, want=2)
     squidc("build", "-o", "out", cwd=app)
     check("built", subprocess.run([app / "out"], capture_output=True, text=True).stdout == "hello, world\n")
+    check("folder output", squidc("build", "app", "-o", ".", cwd=tmp, want=2) == "squidc: cannot write .: it is a folder\n")
+    for size in (16 << 20, (16 << 20) + 1):
+        with (tmp / "large.sq").open("wb") as large:
+            large.truncate(size)
+        check("source limit", "LEX_TOO_LONG" in squidc("check", "--json", "large.sq", cwd=tmp, want=1))
+
+    (tmp / "many.sq").write_text("fn main() {\n" + "missing()\n" * 4000 + "}\n")
+    with subprocess.Popen([SQUIDC, "check", "--json", "many.sq"], cwd=tmp, env=ENV,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        check("one diagnostic", p.stdout.readline().startswith(b"{"))
+        p.stdout.close()
+        check("early close keeps diagnostic status", p.wait(timeout=10) == 1 and not p.stderr.read())
+
+    # With only warnings the status must stay zero, even on the very first write.
+    (tmp / "warning.sq").write_text("pub fn generic<T>(x: T) -> T { x }\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        p = subprocess.run([SQUIDC, "check", "--target", "web", "--json", "warning.sq"],
+                           cwd=tmp, env=ENV, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+        check("early close with warnings", p.returncode == 0 and not p.stderr, p.stderr)
+
+    # Both compilers must finish publishing the same cold cache entry.
+    (tmp / "cold.sq").write_text("fn main() -> i64 { 9 }\n")
+    builds = [subprocess.Popen([SQUIDC, "build", "cold.sq", "-o", out], cwd=tmp, env=ENV,
+                               stderr=subprocess.PIPE) for out in ("first", "second")]
+    for out, build in zip(("first", "second"), builds):
+        check("concurrent build", build.wait(timeout=60) == 0, build.stderr.read())
+        if build.returncode == 0:
+            check("concurrent output", subprocess.run([tmp / out]).returncode == 9)
+
+    # The filter must write before stdin is available, then flush once at EOF.
+    (tmp / "attached.sq").write_text('''import "std/proc"
+fn main() !alloc !io !proc -> Result(i64) {
+    let c = proc.Command { program: "sh", args: ["-c", "printf ready >&2; read line; echo $line; kill -HUP $PPID; read again"] }
+    .ok(c.attach_with(|piece| if piece.is_empty() { "!".bytes() } else { piece })?.code)
+}
+''')
+    squidc("build", "attached.sq", "-o", "attached", cwd=tmp)
+    with subprocess.Popen([tmp / "attached"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as p:
+        try:
+            check("live stderr", select.select([p.stderr], [], [], 5)[0] and p.stderr.read(5) == b"ready")
+            p.stdin.write(b"hello\n")
+            p.stdin.flush()
+            p.wait(timeout=5)
+            out, err = p.communicate()
+        finally:
+            if p.poll() is None:
+                p.kill()
+        check("attached stdin, stdout, EOF and SIGHUP", (out, err, p.returncode) == (b"hello\n", b"!", 129), (out, err, p.returncode))
+
     (tmp / "where.sq").write_text('fn bad() -> Result(unit) { .err(error("boom")) }\n\ntest "where" {\n    bad()?\n}\n')
     check("the place of a failing ?", "where.sq:4:5: error: boom" in squidc("test", "where.sq", cwd=tmp, want=1))
     check("a folder that is missing", "there is no folder none" in squidc("build", "app", "-o", "none/x", cwd=tmp, want=2))
