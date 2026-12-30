@@ -8,7 +8,7 @@ import tempfile
 import time
 
 rng = random.Random(712)
-compiler = os.environ.get("SQUIDC", "squidc")
+compiler = os.environ.get("SQUIDC", str(Path(__file__).resolve().parent.parent / "zig-out/bin/squidc"))
 Path("tmp").mkdir(exist_ok=True)
 
 

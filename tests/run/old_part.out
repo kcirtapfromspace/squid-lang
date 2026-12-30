@@ -1,0 +1,6 @@
+200000 200001 2000000 2000 2000, slow: false
+[0, 1, 2, 3, 4]
+tests/run/old_part.sq:37:13: trap: an `ensures` contract is broken
+  in shrink
+  from main
+exit 134

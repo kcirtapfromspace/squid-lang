@@ -408,7 +408,7 @@ fn read_ar(d: Vec(u8), opt: Options) !alloc -> Result(Vec(ArchiveMember), Binfmt
             name = cstr(d, p, p + nlen, opt.max_name)
             data_off = p + nlen
             data_sz = msz - nlen
-        } else if raw_name.starts_with("/") && raw_name.len() > 1 {
+        } else if raw_name.starts_with("/") && raw_name.len() > 1 && raw_name != "/SYM64/" {
             let noff = raw_name[1..raw_name.len()].to_i64().ok_or(bad("invalid GNU extended ar name offset"))?
             if noff >= 0 && noff < gnu_names.len() {
                 let end = noff
@@ -416,7 +416,7 @@ fn read_ar(d: Vec(u8), opt: Options) !alloc -> Result(Vec(ArchiveMember), Binfmt
                 if end > noff && gnu_names[end - 1] == 47 { end -= 1 }
                 name = str.from_utf8(gnu_names[noff..end]) ?? ""
             }
-        } else if raw_name.len() > 1 && raw_name.ends_with("/") {
+        } else if raw_name.len() > 1 && raw_name.ends_with("/") && raw_name != "/SYM64/" {
             name = raw_name[0..raw_name.len() - 1]
         }
         members.push(ArchiveMember { name, size: data_sz, offset: data_off, mtime, mode })
@@ -490,4 +490,10 @@ test "ELF64, Mach-O 64 and ar archive parsing" {
     assert_eq(ms[0].name, "longname.txt")
     assert_eq(ms[0].size, 5)
     assert(parse([]).is_err() && parse([1, 2, 3, 4]).is_err())
+}
+
+test "GNU ar 64-bit symbol table" {
+    let ar = "!<arch>\n/SYM64/         0           0     0     0       8         `\n".bytes()
+    ar.extend(Vec.filled(8, 0.to_u8()))
+    assert_eq(parse_archive(ar)?[0].name, "/SYM64/")
 }

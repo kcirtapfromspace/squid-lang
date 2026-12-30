@@ -642,7 +642,8 @@ const Gen = struct {
         for (b.snapshots) |k| {
             const ty = b.locals[k.inner].ty;
             const name = f.text[k.inner];
-            f.line("{s} {s} SQ_UNUSED = {s};", .{ g.cType(ty), name, f.text[k.outer] });
+            const from = if (k.value) |n| f.expr(n).code else f.text[k.outer];
+            f.line("{s} {s} SQ_UNUSED = {s};", .{ g.cType(ty), name, from });
             if (g.managed(ty)) f.line("{s}", .{g.retainText(ty, name)});
         }
         for (b.requires) |r| f.contract(r, "a `requires` contract is broken");

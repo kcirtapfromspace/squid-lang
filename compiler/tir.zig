@@ -19,6 +19,9 @@ pub const Arg = struct { node: *const Node, is_mut: bool };
 
 pub const Capture = struct { outer: u32, inner: u32 };
 
+/// What an `ensures` needs from before: all of a parameter, or the part that `value` reads. `path` names the part.
+pub const Snapshot = struct { outer: u32, inner: u32, value: ?*const Node = null, path: []const u8 = "" };
+
 pub const Body = struct {
     /// For names in the C file and in trap messages.
     name: []const u8,
@@ -27,7 +30,7 @@ pub const Body = struct {
     captures: []const Capture = &.{},
     ret: Type,
     proved: bool = false,
-    snapshots: []const Capture = &.{},
+    snapshots: []const Snapshot = &.{},
     requires: []const *const Node = &.{},
     ensures: []const *const Node = &.{},
     result_local: ?u32 = null,

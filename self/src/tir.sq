@@ -9,6 +9,9 @@ pub struct Local { name: str, ty: i64, kind: LocalKind, span: tree.Span, used: b
 pub struct Arg { node: Node, is_mut: bool }
 pub struct Capture { outer: i64, inner: i64 }
 
+/// What an `ensures` needs from before: all of a parameter, or the part that `value` reads. `path` names the part.
+pub struct Snapshot { outer: i64, inner: i64, value: Option(Node) = .none, path: str = "" }
+
 pub struct Body {
     /// For names in the C file and in trap messages.
     name: str
@@ -17,7 +20,7 @@ pub struct Body {
     captures: Vec(Capture) = []
     ret: i64
     proved: bool = false
-    snapshots: Vec(Capture) = []
+    snapshots: Vec(Snapshot) = []
     pre: Vec(Node) = []
     post: Vec(Node) = []
     result_local: Option(i64) = .none

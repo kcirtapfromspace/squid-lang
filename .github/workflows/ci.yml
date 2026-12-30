@@ -30,7 +30,7 @@ jobs:
         with:
           version: 0.16.0
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm lz4 zstd brotli xz-utils file python3-markdown-it && python3 -m pip install --break-system-packages cryptography
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm lz4 zstd brotli xz-utils file python3-markdown-it && python3 -m pip install --break-system-packages --ignore-installed cryptography
       - if: runner.os == 'macOS'
         run: |
           brew install libpq postgresql@17 lz4 zstd brotli xz

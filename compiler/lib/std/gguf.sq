@@ -378,8 +378,12 @@ pub fn write_header(file: File) !alloc -> Result(Vec(u8), GgufError) {
     let out: Vec(u8) = [0x47, 0x47, 0x55, 0x46]
     bytes.put_u32_le(mut out, file.version)
     bytes.put_u64_le(mut out, file.tensors.len().to_u64())
-    bytes.put_u64_le(mut out, file.metadata.len().to_u64())
-    for kv in file.metadata {
+    let metadata = file.metadata
+    if alignment != 32 && extract_align(metadata, 32)? == 32 {
+        metadata.push(Kv { key: "general.alignment", value: .u32(alignment.to_u32()) })
+    }
+    bytes.put_u64_le(mut out, metadata.len().to_u64())
+    for kv in metadata {
         put_str(mut out, kv.key)
         bytes.put_u32_le(mut out, kv.value.type_id())
         write_val(mut out, kv.value, 0)?
@@ -451,4 +455,12 @@ test "GGUF v3 read/write round-trip and all 13 metadata types" {
     assert_eq(raw[p.data_offset + 64], 2)
     assert_eq(type_name(30), "BF16")
     assert(read([]).is_err() && read([0x47, 0x47, 0x55, 0x46, 1, 0, 0, 0]).is_err())
+}
+
+test "nondefault alignment travels with the file" {
+    let t = Tensor { name: "x", dims: [1], ggml_type: 0, offset: 0 }
+    let data = write(File { alignment: 256, tensors: [t] }, [[1, 2, 3, 4]])?
+    let parsed = read(data)?
+    assert_eq(parsed.alignment, 256)
+    assert_eq(data[parsed.data_offset], 1)
 }

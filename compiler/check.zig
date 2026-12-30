@@ -190,7 +190,7 @@ const Ctx = struct {
     in_contract: bool = false,
     in_ensures: bool = false,
     read_only: usize = 0,
-    snapshots: std.ArrayList(tir.Capture) = .empty,
+    snapshots: std.ArrayList(tir.Snapshot) = .empty,
     in_defer: bool = false,
     parent: ?*Ctx = null,
     locals: std.ArrayList(tir.Local) = .empty,
@@ -288,16 +288,65 @@ const Ctx = struct {
 
     fn snapshot(c: *Ctx, name: []const u8) ?u32 {
         if (c.parent) |p| return c.capture(p, p.snapshot(name) orelse return null);
+        return c.remember(c.oldParam(name) orelse return null, null, "");
+    }
+
+    fn oldParam(c: *Ctx, name: []const u8) ?u32 {
         if (!c.in_ensures or std.mem.eql(u8, name, "_")) return null;
-        for (c.locals.items, 0..) |l, i| {
-            if ((l.kind != .param and l.kind != .param_mut) or !std.mem.eql(u8, name, l.name)) continue;
-            for (c.snapshots.items) |k| if (k.outer == i) return k.inner;
-            const id: u32 = @intCast(c.locals.items.len);
-            c.locals.append(c.s.arena, .{ .name = name, .ty = l.ty, .kind = .result, .span = l.span }) catch @panic("out of memory");
-            c.snapshots.append(c.s.arena, .{ .outer = @intCast(i), .inner = id }) catch @panic("out of memory");
-            return id;
-        }
+        for (c.locals.items, 0..) |l, i| if ((l.kind == .param or l.kind == .param_mut) and std.mem.eql(u8, name, l.name)) return @intCast(i);
         return null;
+    }
+
+    fn remember(c: *Ctx, outer: u32, value: ?*const Node, path_: []const u8) u32 {
+        for (c.snapshots.items) |k| if (k.outer == outer and std.mem.eql(u8, k.path, path_)) return k.inner;
+        const l = c.locals.items[outer];
+        const id: u32 = @intCast(c.locals.items.len);
+        c.locals.append(c.s.arena, .{ .name = l.name, .ty = if (value) |v| v.ty else l.ty, .kind = .result, .span = l.span }) catch @panic("out of memory");
+        c.snapshots.append(c.s.arena, .{ .outer = outer, .inner = id, .value = value, .path = path_ }) catch @panic("out of memory");
+        return id;
+    }
+
+    /// `old(x).a` and `old(x).a.len()` keep that part alone. If all of `x` were held, the first change to it would copy it.
+    fn oldPart(c: *Ctx, e: *const ast.Expr) ?*const Node {
+        var steps: std.ArrayList(ast.Name) = .empty;
+        var at = e;
+        var counted: ?ast.Name = null;
+        if (at.kind == .call and at.kind.call.callee.kind == .field and at.kind.call.args.len == 0 and at.kind.call.types.len == 0) {
+            const f = at.kind.call.callee.kind.field;
+            if (!std.mem.eql(u8, f.name.text, "len")) return null;
+            counted = f.name;
+            at = f.obj;
+        }
+        while (at.kind == .field) : (at = at.kind.field.obj) steps.append(c.s.arena, at.kind.field.name) catch @panic("out of memory");
+        if (at.kind != .call or (counted == null and steps.items.len == 0)) return null;
+        const k = at.kind.call;
+        if (k.callee.kind != .ident or !std.mem.eql(u8, k.callee.kind.ident, "old")) return null;
+        if (k.types.len != 0 or k.args.len != 1 or k.args[0].is_mut or k.args[0].expr.kind != .ident) return null;
+        std.mem.reverse(ast.Name, steps.items);
+        const id = c.snapshotPart(k.args[0].expr.kind.ident, steps.items, counted, e.span) orelse return null;
+        return c.node(c.locals.items[id].ty, e.span, .{ .local = id });
+    }
+
+    fn snapshotPart(c: *Ctx, name: []const u8, steps: []const ast.Name, counted: ?ast.Name, span: Span) ?u32 {
+        if (c.parent) |p| return c.capture(p, p.snapshotPart(name, steps, counted, span) orelse return null);
+        const s = c.s;
+        const outer = c.oldParam(name) orelse return null;
+        var ty = c.locals.items[outer].ty;
+        var path_: []const u8 = "";
+        for (steps) |step| {
+            const a = s.adtOf(ty) orelse return null;
+            const d = &s.adts.items[a.id];
+            ty = s.types.subst(d.fields[d.field(step.text) orelse return null].ty, a.args);
+            path_ = s.diags.print("{s}.{s}", .{ path_, step.text });
+        }
+        if (counted != null and ty != .str and s.types.kind(ty) != .vec and s.types.kind(ty) != .map) return null;
+        var n = c.node(c.locals.items[outer].ty, span, .{ .local = outer });
+        for (steps) |step| n = c.fieldOf(n, step, span);
+        if (counted) |m| {
+            path_ = s.diags.print("{s}.len()", .{path_});
+            n = c.methodCall(n, null, m, &.{}, .hole, span);
+        }
+        return c.remember(outer, n, path_);
     }
 
     fn capture(c: *Ctx, p: *Ctx, outer: u32) u32 {
@@ -1330,6 +1379,7 @@ const Ctx = struct {
             },
             .field => |f| {
                 if (c.path(f.obj)) |p| return c.member(p, f.name, null, want, e.span);
+                if (c.oldPart(e)) |n| return n;
                 return c.fieldOf(c.expr(f.obj, .hole), f.name, e.span);
             },
             .index => |x| {
@@ -1352,6 +1402,7 @@ const Ctx = struct {
             },
             .range => return c.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`", .{}),
             .call => |k| {
+                if (c.oldPart(e)) |n| return n;
                 if (k.callee.kind == .ident and std.mem.eql(u8, k.callee.kind.ident, "old")) {
                     if (k.types.len == 0 and k.args.len == 1 and !k.args[0].is_mut and k.args[0].expr.kind == .ident) {
                         if (c.snapshot(k.args[0].expr.kind.ident)) |id| return c.node(c.locals.items[id].ty, e.span, .{ .local = id });

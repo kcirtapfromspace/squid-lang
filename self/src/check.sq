@@ -239,7 +239,7 @@ struct Frame {
     in_contract: bool = false
     in_ensures: bool = false
     read_only: i64 = 0
-    snapshots: Vec(tir.Capture) = []
+    snapshots: Vec(tir.Snapshot) = []
     ret: i64
     func: Option(i64) = .none
     is_test: bool = false
@@ -375,28 +375,81 @@ fn Ctx.lookup(mut self, name: str) !alloc -> Option(i64) {
     .none
 }
 
-fn Frame.snapshot(mut self, name: str) !alloc -> Option(i64) {
+fn Frame.old_param(self, name: str) -> Option(i64) {
     if !self.in_ensures || name == "_" { return .none }
-    for i in 0..self.locals.len() {
-        let l = self.locals[i]
-        if (l.kind != .param && l.kind != .param_mut) || l.name != name { continue }
-        for k in self.snapshots { if k.outer == i { return .some(k.inner) } }
-        let id = self.locals.len()
-        self.locals.push(tir.Local { name, ty: l.ty, kind: .result, span: l.span })
-        self.snapshots.push(tir.Capture { outer: i, inner: id })
-        return .some(id)
-    }
+    for i, l in self.locals { if (l.kind == .param || l.kind == .param_mut) && l.name == name { return .some(i) } }
     .none
 }
 
+fn Frame.remember(mut self, outer: i64, value: Option(tir.Node), path: str) !alloc -> i64 {
+    for k in self.snapshots { if k.outer == outer && k.path == path { return k.inner } }
+    let l = self.locals[outer]
+    let id = self.locals.len()
+    self.locals.push(tir.Local { name: l.name, ty: if let .some(v) = value { v.ty } else { l.ty }, kind: .result, span: l.span })
+    self.snapshots.push(tir.Snapshot { outer, inner: id, value, path })
+    id
+}
+
+/// `old(x).a` and `old(x).a.len()` keep that part alone. If all of `x` were held, the first change to it would copy it.
+fn Ctx.old_part(mut self, e: tree.Expr) !alloc !panic -> Option(tir.Node) {
+    let at = e
+    let counted: Option(tree.Name) = .none
+    if let .call(callee, args, tys) = e.kind && args.is_empty() && tys.is_empty() && let .field(o, name) = callee.kind {
+        if name.text != "len" { return .none }
+        counted = .some(name)
+        at = o
+    }
+    let steps: Vec(tree.Name) = []
+    while let .field(o, name) = at.kind {
+        steps.push(name)
+        at = o
+    }
+    if counted.is_none() && steps.is_empty() { return .none }
+    let .call(callee, args, tys) = at.kind else { return .none }
+    if callee.kind != .ident("old") || !tys.is_empty() || args.len() != 1 || args[0].is_mut { return .none }
+    let .ident(param) = args[0].expr.kind else { return .none }
+    steps.reverse()
+    let id = self.snapshot_part(param, steps, counted, e.span)?
+    .some(node(self.f.locals[id].ty, e.span, .local(id)))
+}
+
+fn Ctx.snapshot_part(mut self, param: str, steps: Vec(tree.Name), counted: Option(tree.Name), span: tree.Span) !alloc !panic -> Option(i64) {
+    let root = if self.outer.is_empty() { self.f } else { self.outer[0] }
+    let outer = root.old_param(param)?
+    let ty = root.locals[outer].ty
+    let n = node(ty, span, .local(outer))
+    let path = ""
+    for step in steps {
+        let a = self.s.adt_of(ty)?
+        ty = self.s.types.subst(self.s.adts[a.id].fields[self.s.adts[a.id].field(step.text)?].ty, a.args)
+        path = "${path}.${step.text}"
+    }
+    let countable = ty == STR || (match self.s.types.kind(ty) { .vec(_) | .map(_, _) => true, _ => false })
+    if counted.is_some() && !countable { return .none }
+    for step in steps { n = self.field_of(n, step, span) }
+    if let .some(name) = counted {
+        path = path + ".len()"
+        n = self.method_call(n, .none, name, [], HOLE, span)
+    }
+    if self.outer.is_empty() { return .some(self.f.remember(outer, .some(n), path)) }
+    let id = self.outer[0].remember(outer, .some(n), path)
+    .some(self.bring_in(id))
+}
+
 fn Ctx.snapshot(mut self, name: str) !alloc -> Option(i64) {
-    if self.outer.is_empty() { return self.f.snapshot(name) }
-    let .some(id) = self.outer[0].snapshot(name) else { return .none }
+    if self.outer.is_empty() { return .some(self.f.remember(self.f.old_param(name)?, .none, "")) }
+    let id = self.outer[0].remember(self.outer[0].old_param(name)?, .none, "")
+    .some(self.bring_in(id))
+}
+
+/// Local `id` of the outermost function, in this closure.
+fn Ctx.bring_in(mut self, first: i64) !alloc -> i64 {
+    let id = first
     for i in 1..self.outer.len() + 1 {
         let from = self.outer[i - 1].locals[id]
         id = if i < self.outer.len() { self.outer[i].capture(from, id) } else { self.f.capture(from, id) }
     }
-    .some(id)
+    id
 }
 
 fn Ctx.has_local(self, name: str) -> bool {
@@ -1380,6 +1433,7 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         }
         .field(o, name) => {
             if let .some(p) = self.path(o) { return self.member(p, name, .none, want, e.span) }
+            if let .some(n) = self.old_part(e) { return n }
             let obj = self.expr(o, HOLE)
             self.field_of(obj, name, e.span)
         }
@@ -1393,6 +1447,7 @@ fn Ctx.expr_kind(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         }
         .range(_, _, _) => self.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`")
         .call(callee, args, tys) => {
+            if let .some(n) = self.old_part(e) { return n }
             if callee.kind == .ident("old") {
                 if tys.is_empty() && args.len() == 1 && !args[0].is_mut && let .ident(name) = args[0].expr.kind && let .some(id) = self.snapshot(name) {
                     return node(self.f.locals[id].ty, e.span, .local(id))

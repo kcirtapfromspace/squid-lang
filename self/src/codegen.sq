@@ -763,7 +763,8 @@ fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool
         let ty = b.locals[k.inner].ty
         let name = f.text[k.inner]
         let c = self.c_type(ty)
-        f.line(self, "${c} ${name} SQ_UNUSED = ${f.text[k.outer]};")
+        let from = if let .some(n) = k.value { f.expr(mut self, n).code } else { f.text[k.outer] }
+        f.line(self, "${c} ${name} SQ_UNUSED = ${from};")
         if self.managed(ty) {
             let keep = self.retain_text(ty, name)
             f.line(self, keep)

@@ -107,7 +107,7 @@ def exercise(exe, action):
 
 Path("tmp").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir="tmp") as root:
-    compiler = os.environ.get("SQUIDC", "squidc")
+    compiler = os.environ.get("SQUIDC", str(Path(__file__).resolve().parent.parent / "zig-out/bin/squidc"))
     exe = Path(root) / "terminal"
     path = exe.with_suffix(".sq")
     path.write_text(source)

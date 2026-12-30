@@ -1834,7 +1834,14 @@ fn Walk.call(mut self, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -
     let body = self.s.insts[id].body ?? return self.nothing(n.ty)
     let vars: Vec(i64) = Vec.filled(body.locals.len(), -1)
     for i, p in body.params { vars[p] = vals[i] }
-    for k in body.snapshots { vars[k.inner] = vars[k.outer] }
+    for k in body.snapshots {
+        if let .some(part) = k.value {
+            let saved = self.enter(body, vars)
+            let v = self.expr(part)
+            let _ = self.back(saved)
+            vars[k.inner] = v
+        } else { vars[k.inner] = vars[k.outer] }
+    }
     let at = self.at
     let via = self.via
     let known = self.now.facts.len()
@@ -2225,7 +2232,10 @@ pub fn function(mut s: sema.Sema, id: i64, wild: bool) !alloc !panic -> Option(R
         let v = w.fresh(l.name, l.ty)
         w.set(p, v)
     }
-    for k in body.snapshots { w.set(k.inner, w.now.vars[k.outer]) }
+    for k in body.snapshots {
+        let v = if let .some(part) = k.value { w.expr(part) } else { w.now.vars[k.outer] }
+        w.set(k.inner, v)
+    }
     for e in body.pre {
         // The runtime calls main without a Squid caller to check its preconditions.
         if w.s.main == .some(inst.func) { w.contract(e, e.span, "the `requires` of `main` may not hold") }

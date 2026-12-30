@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-SQUIDC = os.environ.get("SQUIDC", "squidc")
+SQUIDC = os.environ.get("SQUIDC", str(Path(__file__).resolve().parent.parent / "zig-out/bin/squidc"))
 
 
 def build(folder, name, source):

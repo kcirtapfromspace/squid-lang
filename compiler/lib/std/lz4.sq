@@ -128,7 +128,6 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
     requires start >= 0 && len >= 0 && start + len <= src.len()
 {
     let out: Vec(u8) = []
-    if len == 0 { return out }
     out.reserve(len + len / 255 + 16)
     let end = start + len
     if len < 13 {
@@ -265,6 +264,7 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
 
 /// Decompresses a single raw LZ4 block with an output limit in bytes.
 pub fn decompress_block(data: Vec(u8), max_size: i64) !alloc -> Result(Vec(u8), Lz4Error) {
+    if data.is_empty() { return .err(bad("missing block token")) }
     if max_size < 0 { return .err(bad("negative max_size")) }
     let out: Vec(u8) = []
     decode_block(data, 0, data.len(), 0, max_size, mut out)?
@@ -487,4 +487,9 @@ test "skippable, concatenated and malformed frames" {
     bad_cc[bad_cc.len() - 1] = bad_cc[bad_cc.len() - 1] ^ 1
     assert(decompress(bad_cc).is_err())
     assert(compress_with([], Options { block_size: 123 }).is_err())
+}
+
+test "empty raw block still has a token" {
+    assert_eq(compress_block([]), [0])
+    assert(decompress_block([], 0).is_err())
 }

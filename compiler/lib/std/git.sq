@@ -373,13 +373,12 @@ fn Repo.packed_refs(self: Repo) !alloc !fs -> HashMap(str, str) {
     m
 }
 
-fn Repo.resolve_depth(self: Repo, name: str, depth: i64) !alloc !fs -> Result(str, GitError) {
+fn Repo.resolve_depth(self: Repo, name: str, depth: i64, packed: HashMap(str, str)) !alloc !fs -> Result(str, GitError) {
     if depth > 8 { return .err(bad("symbolic ref loop")) }
     let clean = name.trim()
     if is_hex40(clean) { return .ok(clean) }
     let cands = if clean == "HEAD" || clean.starts_with("refs/") { [clean] } else { [clean, "refs/${clean}", "refs/tags/${clean}", "refs/heads/${clean}", "refs/remotes/${clean}"] }
     if clean.contains("..") { return .err(bad("invalid ref: ${name}")) }
-    let packed = self.packed_refs()
     for cand in cands {
         let own = "${self.git_dir}/${cand}"
         let fp = if fs.is_file(own) { own } else { "${self._common}/${cand}" }
@@ -387,22 +386,24 @@ fn Repo.resolve_depth(self: Repo, name: str, depth: i64) !alloc !fs -> Result(st
             if let .some(oid) = packed.get(cand) { return .ok(oid) }
             continue
         }
+        // A short branch name can also name a file such as .git/config.
+        if cand == clean && !clean.starts_with("refs/") && clean != "HEAD" && clean != clean.upper() { continue }
         let txt = fs.read_text(fp).map_err(|_| bad("cannot read ref"))?.trim()
-        if let .some(target) = txt.strip_prefix("ref:") { return self.resolve_depth(target.trim(), depth + 1) }
+        if let .some(target) = txt.strip_prefix("ref:") { return self.resolve_depth(target.trim(), depth + 1, packed) }
         return if is_hex40(txt) { .ok(txt) } else { .err(bad("malformed ref ${cand}")) }
     }
     .err(bad("ref not found: ${name}"))
 }
 /// Resolves `HEAD` to its 40-character hexadecimal commit OID.
-pub fn Repo.head(self: Repo) !alloc !fs -> Result(str, GitError) { self.resolve_depth("HEAD", 0) }
+pub fn Repo.head(self: Repo) !alloc !fs -> Result(str, GitError) { self.resolve("HEAD") }
 /// Resolves a ref name (`HEAD`, branch, tag, `refs/...`) or 40-char hex OID.
-pub fn Repo.resolve(self: Repo, name: str) !alloc !fs -> Result(str, GitError) { self.resolve_depth(name, 0) }
+pub fn Repo.resolve(self: Repo, name: str) !alloc !fs -> Result(str, GitError) { if is_hex40(name) { .ok(name) } else { self.resolve_depth(name, 0, self.packed_refs()) } }
 /// Lists all refs from `packed-refs` and `.git/refs/` (loose refs override packed refs).
 pub fn Repo.refs(self: Repo) !alloc !fs -> Result(Vec(Ref), GitError) {
     let seen = self.packed_refs()
     if fs.is_dir("${self._common}/refs") {
         for rel in fs.walk("${self._common}/refs").map_err(|_| bad("cannot walk refs"))? {
-            if let .ok(oid) = self.resolve_depth("refs/${rel}", 0) { seen.insert("refs/${rel}", oid) }
+            if let .ok(oid) = self.resolve_depth("refs/${rel}", 0, seen) { seen.insert("refs/${rel}", oid) }
         }
     }
     let names = seen.keys()
