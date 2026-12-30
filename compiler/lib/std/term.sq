@@ -1,10 +1,13 @@
-/// Colors, tables and progress for the terminal.
-/// Terminal formatting for standard output.
+/// Read keys and draw colored text, tables and progress on a terminal.
 ///
 ///     import "std/term"
-///     fn main() !io !alloc !proc { print(term.color("ok", .green)) }
-
-//! Colour and progress target stdout.
+///     fn main() !io !alloc !time -> Result(unit) {
+///         let keys = term.raw(|| term.read(500))?
+///         print(keys?)
+///         .ok
+///     }
+///
+/// Raw input requires a native terminal. SIGINT, SIGTERM and SIGHUP end the process.
 
 import "std/env"
 import "std/io"
@@ -85,3 +88,38 @@ test "columns and progress" {
     assert_eq(table([["界", "a"], ["b", "c"]])?, "界  a\nb   c\n")
     assert(progress(-1, 1).is_err())
 }
+
+extern fn _begin() !io -> bool from "squid"
+extern fn _end() !io -> bool from "squid"
+extern fn _size(mut w: i64, mut h: i64) !io -> bool from "squid"
+extern fn _read(ms: i64, mut out: Vec(u8)) !alloc !io !time -> bool from "squid"
+/// Consume the pending SIGWINCH or resume notification during raw mode.
+pub extern fn resized() !io -> bool from "squid"
+/// Dimensions in character cells.
+pub struct Size { width: i64, height: i64 }
+/// Query standard input. Unknown or zero dimensions are errors.
+pub fn size() !io -> Result(Size, TermError) {
+    let w = 0
+    let h = 0
+    if !_size(mut w, mut h) { return .err(TermError { message: "terminal size unavailable" }) }
+    .ok(Size { width: w, height: h })
+}
+
+/// Run with unbuffered input and no echo. Only one callback may own stdin.
+/// Ctrl-C arrives as byte 3. Do not change signal handlers inside the callback.
+pub fn raw<T>(body: fn() !any -> T) !io -> Result(T, TermError) {
+    if !_begin() { return .err(TermError { message: "terminal busy or unavailable" }) }
+    let value = body()
+    if !_end() { return .err(TermError { message: "cannot restore terminal" }) }
+    .ok(value)
+}
+
+/// Read bytes inside raw. Empty on timeout (0..2147483647 ms) or resize.
+pub fn read(ms: i64) !alloc !io !time -> Result(Vec(u8), TermError) {
+    let out: Vec(u8) = []
+    if !_read(ms, mut out) { return .err(TermError { message: "terminal read failed" }) }
+    .ok(out)
+}
+
+/// Enter the alternate screen with mouse and paste reports until raw returns.
+pub extern fn full_screen() !io -> bool from "squid"

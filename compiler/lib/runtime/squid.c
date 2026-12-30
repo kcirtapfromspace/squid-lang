@@ -16,6 +16,7 @@
 #define SQ_SYMBOL(name) SQ_STRINGIZE2(__USER_LABEL_PREFIX__) #name
 
 bool sq_threads = false;
+_Atomic(void (*)(void)) sq_terminal_cleanup = NULL;
 /// Threads that have not ended.
 _Atomic int sq_tasks = 0;
 _Atomic bool sq_stop_flag = false;
@@ -40,6 +41,7 @@ static int sq_tests_go_on(void);
 #endif
 
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
+    sq_restore_terminal();
 #ifndef __wasi__
     // Another thread may be stuck in a `print` that nobody reads. It cannot hold up the end for long.
     for (int i = 0; i < 100; i++) {

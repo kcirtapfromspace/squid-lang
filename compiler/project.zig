@@ -90,7 +90,7 @@ pub const libs = [_]Lib{
     std_("syntax", false),
     std_("tar", false),
     std_("task", true),
-    std_("term", false),
+    std_("term", true),
     std_("time", true),
     std_("toml", false),
     std_("totp", false),

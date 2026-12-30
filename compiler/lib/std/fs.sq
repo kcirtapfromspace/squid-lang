@@ -1,4 +1,15 @@
-/// Files and folders.
+/// Read and write files and manage folders.
+///
+///     import "std/fs"
+///     fn main() !alloc !fs -> Result(unit) {
+///         let guard = fs.try_lock("work.lock")?
+///         fs.write_text("work", "ready")?
+///         let _ = guard
+///         .ok
+///     }
+///
+/// Locks require native flock support. Network mounts may emulate locks,
+/// keep them local to one host or lose them on disconnect. Use local storage.
 
 /// The common causes of a filesystem failure.
 pub enum FsErrorKind { not_found, denied, exists, not_empty, is_directory, not_directory, not_text, other(str) }
@@ -347,3 +358,24 @@ test "appending and raw bytes" {
     write(path, [])?
     assert_eq(read(path)?, [])
 }
+
+/// Exclusive advisory file lock. Keep a copy alive while using the resource.
+/// The last copy releases it. Never unlink or replace the lock file.
+pub struct Lock { _h: handle }
+extern fn _lock(path: str, mut code: i32) !alloc !fs -> handle from "squid"
+/// Try once, returning an error if another holder owns the file.
+pub fn try_lock(path: str) !alloc !fs -> Result(Lock, FsError) {
+    let code: i32 = 0
+    let h = _lock(path, mut code)
+    _check(code, path, "lock")?
+    .ok(Lock { _h: h })
+}
+
+/// Wait up to ms milliseconds (0..2147483647) for an exclusive lock.
+pub fn lock(path: str, ms: i64) !alloc !fs !time -> Result(Lock, FsError) {
+    let code: i32 = 0
+    let h = _wait_lock(path, ms, mut code)
+    _check(code, path, "lock")?
+    .ok(Lock { _h: h })
+}
+extern fn _wait_lock(path: str, ms: i64, mut code: i32) !alloc !fs !time -> handle from "squid"
