@@ -481,7 +481,52 @@ pub fn Vec.sort_by_key<T, K: Ord>(mut self: Vec(T), key: fn(T) !any -> K) !alloc
 extern fn _order_by<K: Ord>(keys: Vec(K)) !alloc -> Vec(i64) from "squid"
 
 /// `before(a, b)` says whether `a` must come before `b`. Equal elements keep their order.
-pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc { self._reorder(_order(self, before)) }
+pub fn Vec.sort_by<T>(mut self: Vec(T), before: fn(T, T) !any -> bool) !alloc {
+    if _plain(self) { _sort_plain(mut self, before) } else { self._reorder(_order(self, before)) }
+}
+
+/// Whether the elements are small and hold nothing that is counted, so that moving one costs little.
+extern fn _plain<T>(all: Vec(T)) -> bool from "squid"
+
+/// Like `_order`, but the elements themselves move: comparing then reads what lies side by side.
+fn _sort_plain<T>(mut all: Vec(T), before: fn(T, T) !any -> bool) !alloc {
+    let n = all.len()
+    for i in 1..n {
+        let x = all[i]
+        let j = i
+        while j % 8 > 0 && before(x, all[j - 1]) {
+            all[j] = all[j - 1]
+            j -= 1
+        }
+        if j < i { all[j] = x }
+    }
+    let to: Vec(T) = if n > 8 { all } else { [] }
+    let width = 8
+    while width < n {
+        let start = 0
+        while start < n {
+            let middle = min(start + width, n)
+            let end = min(start + 2 * width, n)
+            let i = start
+            let j = middle
+            let done = middle >= end || !before(all[middle], all[middle - 1])
+            for k in start..end {
+                if done {
+                    to[k] = all[k]
+                } else if i < middle && (j >= end || !before(all[j], all[i])) {
+                    to[k] = all[i]
+                    i += 1
+                } else {
+                    to[k] = all[j]
+                    j += 1
+                }
+            }
+            start = end
+        }
+        _exchange(mut all, mut to)
+        width *= 2
+    }
+}
 
 /// The numbers of the elements in order: runs of eight by insertion, then merges, passing over those in order.
 fn _order<T>(all: Vec(T), before: fn(T, T) !any -> bool) !alloc -> Vec(i64) {

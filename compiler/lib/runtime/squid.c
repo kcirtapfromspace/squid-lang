@@ -1136,6 +1136,7 @@ static void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t) {
     sq_block_free(*v, sizeof(SqVec) + (size_t)(*v)->cap * t->size);
     *v = r;
 }
+static bool sqx__plain(SqVec *all SQ_UNUSED, const SqType *t) { return !t->retain && t->size <= 32; }
 static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
     SqVec *x = *a;
     *a = *b;
