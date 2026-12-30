@@ -945,7 +945,10 @@ def libsa_run(binary, values, broken, fuzz, large):
 
 def libsa_yaml(folder):
     import json
+    import shutil
 
+    if not shutil.which("ruby"):
+        return print("SKIP Ruby's YAML unavailable")
     rng = random.Random(711)
     binary = build(folder, "yaml_check", """
 import "std/io"

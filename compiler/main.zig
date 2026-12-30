@@ -100,7 +100,7 @@ const App = struct {
 
     fn locate(app: *App, p: *project.Project, tests: bool) !void {
         const given = p.join(&.{ p.cwd, app.path orelse "." });
-        const stat = Io.Dir.cwd().statFile(app.io, given, .{}) catch fatal("there is no {s}", .{app.path orelse "."});
+        const stat = app.statFile(given) catch fatal("there is no {s}", .{app.path orelse "."});
         if (stat.kind != .directory) {
             const dir = std.fs.path.dirname(given).?;
             const pkg = try p.openPackage(p.findRoot(dir) orelse dir, null);
@@ -183,7 +183,7 @@ const App = struct {
         while (it.next()) |dir| {
             if (dir.len == 0) continue;
             const full = std.fs.path.join(app.a, &.{ dir, name }) catch @panic("out of memory");
-            const stat = Io.Dir.cwd().statFile(app.io, full, .{}) catch continue;
+            const stat = app.statFile(full) catch continue;
             if (stat.kind == .file) {
                 Io.Dir.cwd().access(app.io, full, .{ .execute = true }) catch continue;
                 return full;
@@ -492,8 +492,15 @@ const App = struct {
         std.debug.print("{s}\n", .{f.p.short(out)});
     }
 
+    /// On Linux, Zig 0.16 takes a name that is too long for a mistake of the program and stops.
+    fn statFile(app: *App, path: []const u8) !Io.File.Stat {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (part.len > 255) return error.NameTooLong;
+        return Io.Dir.cwd().statFile(app.io, path, .{});
+    }
+
     fn checkOutput(app: *App, out: []const u8) void {
-        const stat = Io.Dir.cwd().statFile(app.io, out, .{}) catch return;
+        const stat = app.statFile(out) catch |e| return if (e == error.NameTooLong) app.cannotWrite(out, e);
         if (stat.kind == .directory) fatal("cannot write {s}: it is a folder", .{out});
     }
 
@@ -648,7 +655,7 @@ const App = struct {
         var out: std.ArrayList([]const u8) = .empty;
         const given: []const []const u8 = if (app.paths.items.len == 0) &.{"."} else app.paths.items;
         for (given) |g| {
-            const stat = Io.Dir.cwd().statFile(app.io, g, .{}) catch fatal("there is no {s}", .{g});
+            const stat = app.statFile(g) catch fatal("there is no {s}", .{g});
             if (stat.kind != .directory) {
                 try out.append(app.a, g);
                 continue;
