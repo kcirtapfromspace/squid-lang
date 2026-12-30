@@ -71,11 +71,17 @@ def build(compiler, stage):
 # Each probe calls the module from a program with a main. Core is implicit.
 PROBES = {
     "explore": 'explore(0, |s| [explore.Step { name: "stay", to: s }], |_| true, 1)',
+    "audio": 'fft([],false)',
     "bytes": "hex([])", "cli": 'Parser { usage: "" }', "core": 'error("")',
+    "color": 'parse("")',
     "csv": 'parse("")', "env": "args()", "fs": 'open("")', "gzip": "compress([])",
+    "font": 'read([])',
     "hash": "sha256([])", "html": 'escape("")', "http": 'get("")', "io": "read_line()",
+    "image": 'read([])',
+    "jpeg": 'read([])',
     "json": 'parse("")', "log": 'info("")', "math": "hypot(1.0, 2.0)",
     "net": 'connect("", 0, 0.0)', "path": 'name("")', "postgres": 'open("")',
+    "noise": 'ease(.linear,0.0)',
     "proc": 'run(["true"])', "proto": "Writer.new()", "rand": "bytes(1)",
     "regex": 'compile("")', "sqlite": "memory()", "task": "cores()", "time": "now()",
     "redis": 'connect(redis.Options {})',
@@ -84,8 +90,12 @@ PROBES = {
     "uuid": 'v4()',
     "semver": 'parse("1.0.0")',
     "decimal": 'parse("0")',
+    "diagram": 'render("")',
     "diff": 'lines("", "")',
+    "pdf": 'read([])',
     "png": 'read([])',
+    "svg": 'parse("")',
+    "syntax": 'tokens("", .squid)',
     "term": 'width("")',
     "metrics": 'counter("hits_total")',
     "lru": 'new<str>(lru.Options {})',
@@ -110,7 +120,7 @@ PROBES = {
     "sketch": 'Bloom.new(100, 0.01)',
     "stats": 'mean([1.0])',
     "trie": 'new<i64>()',
-    "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
+
     "config": 'load([], config.Options {})',
     "jsonrpc": 'missing()',
     "kv": 'Change { key: "x" }',
@@ -125,6 +135,12 @@ PROBES = {
     "sql": 'quote("name")',
     "sse": 'encode(sse.Event {data:"hi"})',
     "totp": 'parse("")',
+    "toml": 'parse("")',
+    "tui": 'screen(1,1)',
+    "unicode": 'width("")',
+    "url": 'encode("")',
+    "wav": 'read([])',
+    "ws": 'connect("")',
 }
 
 

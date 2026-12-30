@@ -1,0 +1,187 @@
+/// Seeded lattice noise after Perlin (1985, 2002), simplex noise (2001)
+/// and Worley (1996), with easing and damped harmonic motion. Uses a
+/// coordinate hash instead of a periodic permutation table.
+/// ```squid
+/// import "std/noise"
+/// fn main() !io !alloc -> Result(unit) {
+///     print(noise.sample2(.simplex, 0.3, 0.2, noise.Options { seed: 42 })?)
+///     .ok
+/// }
+/// ```
+
+//! Procedural scalar fields and transitions.
+import "std/math"
+
+/// Gradient noise, simplex gradient noise, or distance to the nearest feature.
+pub enum Kind { perlin, simplex, worley }
+/// Octave count from 1 to 24. Frequency multiplier 1..4, amplitude multiplier 0..1.
+pub struct Options { seed: u64 = 0, octaves: i64 = 1, lacunarity: f64 = 2.0, gain: f64 = 0.5 }
+/// Invalid numeric parameters.
+pub struct NoiseError { message: str }
+/// Reason for failure.
+pub fn NoiseError.show(self: NoiseError) -> str { self.message }
+
+// Independent integer lattice coordinates, mixed with the SplitMix64 finalizer.
+fn hash(seed: u64, x: i64, y: i64, z: i64) -> u64 {
+    let h = seed.wrapping_add(x.wrap_u64().wrapping_mul(0x9e3779b97f4a7c15))
+    h = h.wrapping_add(y.wrap_u64().wrapping_mul(0xd1b54a32d192ed03))
+    h = h.wrapping_add(z.wrap_u64().wrapping_mul(0x94d049bb133111eb))
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d049bb133111eb)
+    h ^ (h >> 31)
+}
+fn dot(h: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
+    let n = if three { h % 12 } else { h % 8 }
+    let u = if n < 8 { x } else { y }
+    let v = if n < 4 { y } else if three { z } else { 0.0 }
+    if !three && n >= 6 { return if n == 6 { y } else { -y } }
+    (if n % 2 == 0 { u } else { -u }) + (if n % 4 < 2 { v } else { -v })
+}
+fn fade(x: f64) -> f64 { x * x * x * (x * (6.0 * x - 15.0) + 10.0) }
+fn weight(x: f64, i: i64) -> f64 { if i == 0 { 1.0 - fade(x) } else { fade(x) } }
+fn perlin(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
+    let a = x.floor().to_i64()
+    let b = y.floor().to_i64()
+    let c = z.floor().to_i64()
+    let u = x - a.to_f64()
+    let v = y - b.to_f64()
+    let w = z - c.to_f64()
+    let sum = 0.0
+    let count = if three { 2 } else { 1 }
+    for k in 0..count {
+        for j in 0..2 {
+            for i in 0..2 {
+                let h = hash(seed, a + i, b + j, c + k)
+                let g = dot(h, u - i.to_f64(), v - j.to_f64(), w - k.to_f64(), three)
+                sum += g * weight(u, i) * weight(v, j) * weight(w, k)
+            }
+        }
+    }
+    sum
+}
+fn simplex(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
+    let skew = (x + y + z) * (if three { 1.0 / 3.0 } else { 0.36602540378443865 })
+    let step = if three { 1.0 / 6.0 } else { 0.21132486540518713 }
+    let a = (x + skew).floor().to_i64()
+    let b = (y + skew).floor().to_i64()
+    let c = if three { (z + skew).floor().to_i64() } else { 0 }
+    let shift = (a + b + c).to_f64() * step
+    let u = x - a.to_f64() + shift
+    let v = y - b.to_f64() + shift
+    let w = if three { z - c.to_f64() + shift } else { -1.0 }
+    let rx = (if u < v { 1 } else { 0 }) + (if u < w { 1 } else { 0 })
+    let ry = (if v <= u { 1 } else { 0 }) + (if v < w { 1 } else { 0 })
+    let rz = 3 - rx - ry
+    let n = if three { 4 } else { 3 }
+    let sum = 0.0
+    for corner in 0..n {
+        let i = if corner > rx { 1 } else { 0 }
+        let j = if corner > ry { 1 } else { 0 }
+        let k = if three && corner > rz { 1 } else { 0 }
+        let offset = corner.to_f64() * step
+        let dx = u - i.to_f64() + offset
+        let dy = v - j.to_f64() + offset
+        let dz = if three { w - k.to_f64() + offset } else { 0.0 }
+        let t = 0.5 - dx * dx - dy * dy - dz * dz
+        if t > 0.0 {
+            let h = hash(seed, a + i, b + j, c + k)
+            sum += t * t * t * t * dot(h, dx, dy, dz, three)
+        }
+    }
+    70.0 * sum
+}
+
+fn unit_float(h: u64) -> f64 { ((h & 1048575).to_f64() + 0.5) / 1048576.0 }
+fn worley(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
+    let a = x.floor().to_i64()
+    let b = y.floor().to_i64()
+    let c = z.floor().to_i64()
+    let best = 3.0
+    let span = if three { 2 } else { 0 }
+    for k in c - span..c + span + 1 {
+        for j in b - 2..b + 3 {
+            for i in a - 2..a + 3 {
+                let h = hash(seed, i, j, k)
+                let dx = x - i.to_f64() - unit_float(h)
+                let dy = y - j.to_f64() - unit_float(h >> 20)
+                let dz = if three { z - k.to_f64() - unit_float(h >> 40) } else { 0.0 }
+                best = min(best, dx * dx + dy * dy + dz * dz)
+            }
+        }
+    }
+    best.sqrt()
+}
+fn field(kind: Kind, x: f64, y: f64, z: f64, three: bool, o: Options) -> Result(f64, NoiseError) {
+    if o.octaves < 1 || o.octaves > 24 || !(o.lacunarity >= 1.0 && o.lacunarity <= 4.0 && o.gain >= 0.0 && o.gain <= 1.0) {
+        return .err(NoiseError { message:"invalid octave parameters"})
+    }
+    let total = 0.0
+    let sum = 0.0
+    let scale = 1.0
+    let amp = 1.0
+    for i in 0..o.octaves {
+        let u = x * scale
+        let v = y * scale
+        let w = z * scale
+        if !(u.abs() <= 1.0e12 && v.abs() <= 1.0e12 && w.abs() <= 1.0e12) { return .err(NoiseError { message:"octave coordinate outside +/-1e12"}) }
+        let seed = o.seed.wrapping_add(i.to_u64())
+        let value = match kind {
+            .perlin => perlin(seed, u, v, w, three)
+            .simplex => simplex(seed, u, v, w, three)
+            .worley => worley(seed, u, v, w, three)
+        }
+        sum += value * amp
+        total += amp
+        amp *= o.gain
+        scale *= o.lacunarity
+    }
+    .ok(sum / total)
+}
+
+/// Weighted octave mean. Coordinates at each octave must be within +/-1e12.
+/// Gradient fields are signed. Worley uses one point per cell and Euclidean distance.
+pub fn sample2(kind: Kind, x: f64, y: f64, o: Options) -> Result(f64, NoiseError) { field(kind, x, y, 0.0, false, o) }
+/// Three-dimensional variant with the same limits and units.
+pub fn sample3(kind: Kind, x: f64, y: f64, z: f64, o: Options) -> Result(f64, NoiseError) { field(kind, x, y, z, true, o) }
+
+/// Polynomial and sinusoidal transitions.
+pub enum Curve { linear, in_quad, out_quad, in_out_cubic, smooth, smoother, sine }
+/// Apply an easing curve with input clamped to 0..1.
+pub fn ease(curve: Curve, t: f64) -> f64 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let u = 1.0 - t
+    match curve {
+        .linear => t
+        .in_quad => t * t
+        .out_quad => 1.0 - u * u
+        .in_out_cubic => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * u * u * u }
+        .smooth => t * t * (3.0 - 2.0 * t)
+        .smoother => fade(t)
+        .sine => (1.0 - (math.PI * t).cos()) / 2.0
+    }
+}
+
+/// Unit step response from rest. Time 0..1e6 seconds, frequency in (0,1e6]
+/// Hz and damping ratio 0..1000. One is critical damping.
+pub fn spring(seconds: f64, hz: f64, damping: f64) -> Result(f64, NoiseError) {
+    if !(seconds >= 0.0 && seconds <= 1.0e6 && hz > 0.0 && hz <= 1.0e6 && damping >= 0.0 && damping <= 1000.0) { return .err(NoiseError { message:"invalid spring parameters"}) }
+    let t = seconds * math.TAU * hz
+    if damping == 1.0 { return .ok(1.0 - (1.0 + t) * (-t).exp()) }
+    let r = (1.0 - damping * damping).abs().sqrt()
+    if damping < 1.0 { return .ok(1.0 - (-damping * t).exp() * ((r * t).cos() + damping / r * (r * t).sin())) }
+    let fast = damping + r
+    .ok(1.0 - (fast * (-t / fast).exp() - (-t * fast).exp() / fast) / (2.0 * r))
+}
+
+test "centers and steps" {
+    assert_eq(sample3(.perlin, -3.0, 4.0, 2.0, Options {})?, 0.0)
+    assert_eq(sample2(.simplex, 0.0, 0.0, Options {})?, 0.0)
+    assert_eq(ease(.smoother, 0.5), 0.5)
+    assert_eq(spring(0.0, 2.0, 1.0)?, 0.0)
+}
+test "bounded fields" (x: f64, y: f64) {
+    for kind in [Kind.perlin, .simplex, .worley] {
+        if let .ok(v) = sample2(kind, x, y, Options { octaves: 3 }) { assert(v.abs() <= 2.0) }
+    }
+}

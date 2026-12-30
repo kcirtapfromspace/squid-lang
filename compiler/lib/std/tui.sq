@@ -1,0 +1,372 @@
+/// ECMA-48 and xterm screen updates, input reports and widgets.
+/// Supply input packets and window dimensions from the host. Squid has no
+/// tcgetattr/tcsetattr, TIOCGWINSZ or trap cleanup hook. No raw mode changes.
+/// ```squid
+/// import "std/tui"
+/// fn main() !alloc !io -> Result(unit) {
+///     let s = tui.screen(20, 1)?
+///     s.text(s.area(), "Ready")
+///     print(s.diff(false))
+///     .ok
+/// }
+/// ```
+
+//! Cursor-relative inline output and alternate screens.
+import "std/io"
+import "std/term"
+import "std/unicode"
+
+/// Invalid dimensions, event or I/O error.
+pub struct TuiError { message: str }
+/// Explanation.
+pub fn TuiError.show(self: TuiError) -> str { self.message }
+fn bad() -> TuiError { TuiError { message:"invalid terminal dimensions or report"} }
+fn esc() !alloc -> str { str.from_code(27)+"[" }
+
+/// Zero-based terminal rectangle.
+pub struct Rect { x: i64 = 0, y: i64 = 0, width: i64, height: i64 }
+/// Split into equal rows or columns, giving the final part any extra cells.
+pub fn Rect.split(self: Rect, n: i64, columns: bool) !alloc -> Result(Vec(Rect), TuiError) {
+    if n < 1 || n > 4096 || self.x < 0 || self.y < 0 || self.x > 65535 || self.y > 65535 || self.width < 0 || self.height < 0 || self.width > 65535 || self.height > 65535 { return .err(bad()) }
+    let size = if columns { self.width } else { self.height }
+    let step = size / n
+    let out: Vec(Rect) = []
+    for i in 0..n {
+        let r = self
+        let length = if i == n - 1 { size - step * i } else { step }
+        if columns {
+            r.x += i * step
+            r.width = length
+        } else {
+            r.y += i * step
+            r.height = length
+        }
+        out.push(r)
+    }
+    .ok(out)
+}
+
+/// Double buffer, one grapheme per cell. Wide glyphs reserve a second cell.
+pub struct Screen { _w: i64, _h: i64, _cells: Vec(str), _last: Vec(str) }
+/// At most 4096 columns or rows and a million cells. Recreate after resize.
+pub fn screen(w: i64, h: i64) !alloc -> Result(Screen, TuiError) {
+    if w < 1 || h < 1 || w > 4096 || h > 4096 || w * h > 1000000 { return .err(bad()) }
+    .ok(Screen { _w: w, _h: h, _cells: Vec.filled(w * h," "), _last: Vec.filled(w * h,"") })
+}
+/// Entire screen.
+pub fn Screen.area(self: Screen) -> Rect { Rect { width: self._w, height: self._h } }
+/// Reset the next frame to blanks.
+pub fn Screen.clear(mut self: Screen) !alloc {
+    for i in 0..self._cells.len() { self._cells[i] = " " }
+}
+fn clean(s: str) !alloc -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c = ch.code_at(0)
+        if c >= 32 && (c < 127 || c > 159) { out += ch }
+    }
+    out
+}
+fn Screen.erase(mut self: Screen, i: i64) !alloc
+    requires 0 <= i && i < self._cells.len()
+{
+    if self._cells[i] == "" && i > 0 { self._cells[i - 1] = " " }
+    if i + 1 < self._cells.len() && self._cells[i + 1] == "" { self._cells[i + 1] = " " }
+    self._cells[i] = " "
+}
+/// Draw a clipped single line. Control characters are discarded.
+pub fn Screen.text(mut self: Screen, r: Rect, s: str) !alloc {
+    if r.x < 0 || r.y < 0 || r.x >= self._w || r.y >= self._h || r.width <= 0 || r.height <= 0 { return }
+    let x = r.x
+    let end = x + min(self._w - x, r.width)
+    for ch in unicode.graphemes(clean(s)) {
+        let n = unicode.width(ch)
+        if n == 0 { continue }
+        if x + n > end { break }
+        let i = r.y * self._w + x
+        self.erase(i)
+        if n == 2 {
+            self.erase(i + 1)
+            self._cells[i + 1] = ""
+        }
+        self._cells[i] = ch
+        x += n
+    }
+}
+/// Scrollable list. Pass -1 for no selection.
+pub fn Screen.list(mut self: Screen, r: Rect, items: Vec(str), first: i64, selected: i64) !alloc {
+    if r.y < 0 || r.y >= self._h || first < 0 || first >= items.len() || r.height <= 0 { return }
+    let count = min(min(self._h - r.y, r.height), items.len() - first)
+    for i in 0..count {
+        let row = r
+        row.y += i
+        let prefix = if selected < 0 { "" } else if first + i == selected { "> " } else { "  " }
+        self.text(row, prefix + items[first + i])
+    }
+}
+/// Table using std/term column padding, scrolled by row.
+pub fn Screen.table(mut self: Screen, r: Rect, rows: Vec(Vec(str)), first: i64) !alloc -> Result(unit, TuiError) {
+    let data = term.table(rows).map_err(|e| TuiError { message: e.message })?
+    self.list(r, data.lines(), first, -1)
+    .ok
+}
+/// Horizontal progress meter, clamped to 0..1.
+pub fn Screen.progress(mut self: Screen, r: Rect, fraction: f64) !alloc {
+    let w = min(self._w, max(0, r.width))
+    let length = if fraction > 0.0 { min(1.0, fraction) } else { 0.0 }
+    let n = (length * w.to_f64()).round().to_i64()
+    self.text(r,"#".repeat(n)+"-".repeat(w - n))
+}
+
+/// ANSI updates since the last call. Inline mode returns to the top left
+/// of the reserved block, full-screen uses absolute cursor addresses.
+pub fn Screen.diff(mut self: Screen, full: bool) !alloc -> str {
+    let e = esc()
+    let out = ""
+    for y in 0..self._h {
+        let next = -1
+        for x in 0..self._w {
+            let i = y * self._w + x
+            let ch = self._cells[i]
+            if ch == self._last[i] { continue }
+            self._last[i] = ch
+            if ch == "" { continue }
+            if next != x {
+                if full { out += e+"${y+1};${x+1}H" }
+                else {
+                    if next < 0 && y > 0 { out += e+"${y}B" }
+                    out += e+"${x+1}G"
+                }
+            }
+            out += ch
+            next = x + unicode.width(ch)
+        }
+        if !full && next >= 0 {
+            out += "\r"
+            if y > 0 { out += e+"${y}A" }
+        }
+    }
+    out
+}
+fn send(s: str) !alloc !io -> Result(unit, TuiError) {
+    if !io.write_bytes(s.bytes()) || !io.flush() { return .err(TuiError { message:"terminal write failed"}) }
+    .ok
+}
+/// Write and flush a diff. Redraw from scratch after a write error.
+pub fn Screen.present(mut self: Screen, full: bool) !alloc !io -> Result(unit, TuiError) { send(self.diff(full)) }
+
+/// Run a terminal callback. Check proc.stopping() inside it after proc.catch_stop().
+/// Cleanup runs on return or error. Fatal traps and unhandled signals bypass defer.
+/// Inline mode reserves rows. Full-screen enables mouse and bracketed paste.
+pub fn run(w: i64, h: i64, full: bool, body: fn(Screen) !any -> Result(unit, TuiError)) !alloc !io -> Result(unit, TuiError) {
+    let s = screen(w, h)?
+    if !io.is_terminal() { return .err(TuiError { message:"stdout is not a terminal"}) }
+    let e = esc()
+    let enter = if full { e+"?1049h"+e+"?1000h"+e+"?1006h"+e+"?2004h" }
+        else if h > 1 { "\r\n".repeat(h - 1) + e+"${h-1}A" } else { "\r" }
+    let leave = if full { e+"?2004l"+e+"?1006l"+e+"?1000l"+e+"?1049l" }
+        else { if h > 1 { e+"${h-1}B\r\n" } else { "\r\n" } }
+    defer { let _ = send(e+"?25h"+leave) }
+    send(enter + e+"?25l")?
+    body(s)
+}
+
+/// Named key, printable text, paste, SGR mouse (zero-based x,y,button,down)
+/// or xterm window size (columns,rows).
+pub enum Event { key(str), text(str), paste(str), mouse(i64, i64, i64, bool), resize(i64, i64) }
+
+/// Decode one complete UTF-8 packet. Resize uses CSI 8;rows;cols t.
+/// Mouse button retains xterm modifier bits. Paste up to one MiB.
+pub fn event(packet: str) !alloc -> Result(Event, TuiError) {
+    if packet.is_empty() || packet.len() > 1048588 { return .err(bad()) }
+    let e = esc()
+    if let .some(body) = packet.strip_prefix(e+"200~") {
+        return .ok(.paste(body.strip_suffix(e+"201~").ok_or(bad())?))
+    }
+    let .some(s) = packet.strip_prefix(e) else {
+        return .ok(match packet {
+            "\r" | "\n" => Event.key("enter")
+            "\t" => Event.key("tab")
+            _ if packet == str.from_code(27) => Event.key("escape")
+            _ if packet == str.from_code(127) || packet == str.from_code(8) => Event.key("backspace")
+            _ if packet.len() == 1 && packet.byte(0) < 27 => Event.key("ctrl-"+str.from_code(packet.code_at(0) + 96))
+            _ => Event.text(packet)
+        })
+    }
+    match s {
+        "A" => .ok(.key("up"))
+        "B" => .ok(.key("down"))
+        "C" => .ok(.key("right"))
+        "D" => .ok(.key("left"))
+        "H" => .ok(.key("home"))
+        "F" => .ok(.key("end"))
+        "3~" => .ok(.key("delete"))
+        _ => {
+            if s.len() > 64 || !(s.ends_with("M") || s.ends_with("m") || s.ends_with("t")) { return .err(bad()) }
+            let body = s[..s.len() - 1]
+            let [a, b, c] = body.split(";") else { return .err(bad()) }
+            let y = b.to_i64().ok_or(bad())?
+            let z = c.to_i64().ok_or(bad())?
+            if y <= 0 || z <= 0 || y > 65535 || z > 65535 { return .err(bad()) }
+            if s.ends_with("t") && a == "8" { return .ok(.resize(z, y)) }
+            let code = a.strip_prefix("<").ok_or(bad())?.to_i64().ok_or(bad())?
+            if code < 0 || code > 255 || s.ends_with("t") { return .err(bad()) }
+            .ok(.mouse(y - 1, z - 1, code, s.ends_with("M")))
+        }
+    }
+}
+
+/// Feed terminal reads in order. Keeps partial UTF-8, CSI and bracketed
+/// paste sequences between calls. Use a fresh decoder after an error.
+pub struct Decoder { _pending: Vec(u8)=[], _paste: bool = false, _need: i64 = 0 }
+
+fn Decoder.emit(mut self: Decoder, mut out: Vec(Event)) !alloc -> Result(unit, TuiError) {
+    let packet = str.from_utf8_lossy(self._pending)
+    self._pending = []
+    self._need = 0
+    self._paste = false
+    out.push(event(packet)?)
+    .ok
+}
+
+/// Accept up to 64 KiB per chunk. A paste may span chunks up to 1 MiB.
+/// Invalid UTF-8 is replaced. Unknown CSI reports give an error.
+pub fn Decoder.feed(mut self: Decoder, chunk: Vec(u8)) !alloc -> Result(Vec(Event), TuiError) {
+    if chunk.len() > 65536 { return .err(bad()) }
+    let out: Vec(Event) = []
+    for b in chunk {
+        if self._paste {
+            if self._pending.len() >= 1048588 { return .err(bad()) }
+            self._pending.push(b)
+            let n = self._pending.len()
+            if b == '~' && n >= 6 && self._pending[n - 6..] == [27, 91, 50, 48, 49, 126] { self.emit(mut out)? }
+            continue
+        }
+        if self._need != 0 {
+            if b >= 128 && b < 192 {
+                self._pending.push(b)
+                self._need -= 1
+                if self._need == 0 { self.emit(mut out)? }
+                continue
+            }
+            self.emit(mut out)?
+        }
+        if self._pending.len() == 1 && b != '[' { self.emit(mut out)? }
+        if self._pending.len() >= 2 {
+            if self._pending.len() >= 66 || b < 32 || b > 126 { return .err(bad()) }
+            self._pending.push(b)
+            if b >= 64 {
+                if self._pending == [27, 91, 50, 48, 48, 126] { self._paste = true }
+                else { self.emit(mut out)? }
+            }
+        } else if self._pending.len() == 1 {
+            self._pending.push(b)
+        } else {
+            self._pending.push(b)
+            if b == 27 { continue }
+            if b >= 194 && b <= 244 {
+                self._need = if b < 224 { 1 } else if b < 240 { 2 } else { 3 }
+            } else { self.emit(mut out)? }
+        }
+    }
+    .ok(out)
+}
+
+/// Resolve a lone Escape after an input timeout. Leaves other packets pending.
+pub fn Decoder.timeout(mut self: Decoder) !alloc -> Option(Event) {
+    if self._pending == [27] {
+        self._pending = []
+        return .some(.key("escape"))
+    }
+    .none
+}
+
+test "packet boundaries are independent of reads" {
+    let d = Decoder {}
+    let events: Vec(Event) = []
+    for b in ("é"+esc()+"D"+esc()+"200~a"+esc()+"B"+esc()+"201~").bytes() {
+        events.extend(d.feed([b])?)
+    }
+    assert_eq(events, [Event.text("é"), .key("left"), .paste("a"+esc()+"B")])
+    let _ = d.feed([27])?
+    assert_eq(d.timeout(), .some(Event.key("escape")))
+}
+
+/// Single-line editor. Cursor positions count graphemes.
+pub struct Input { value: str="", cursor: i64 = 0 }
+/// Apply navigation, insertion or deletion. Ignores unrelated events.
+pub fn Input.edit(mut self: Input, e: Event) !alloc -> Result(unit, TuiError) {
+    if self.value.len() > 65536 { return .err(bad()) }
+    let parts = unicode.graphemes(self.value)
+    let i = max(0, min(self.cursor, parts.len()))
+    let add = ""
+    match e {
+        .text(s) => { add = s }
+        .paste(s) => { add = s }
+        .key(key) => {
+            match key {
+                "left" => { i = max(0, i - 1) }
+                "right" => { i = min(parts.len(), i + 1) }
+                "home" => { i = 0 }
+                "end" => { i = parts.len() }
+                "backspace" if i > 0 => {
+                    i -= 1
+                    let _ = parts.remove(i)
+                }
+                "delete" if i < parts.len() => { let _ = parts.remove(i) }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    if add.len() > 65536 - self.value.len() { return .err(bad()) }
+    let prefix = parts[..i].join("") + clean(add)
+    self.cursor = unicode.graphemes(prefix).len()
+    self.value = prefix + parts[i..].join("")
+    .ok
+}
+
+struct Emulator { cells: Vec(u8), width: i64 }
+fn Emulator.apply(mut self: Emulator, s: str) !alloc !panic {
+    let i = 0
+    let at = 0
+    while i < s.len() {
+        if s.byte(i) == 27 {
+            let end = s.find_from("H", i).unwrap()
+            let p = s[i + 2..end].split(";")
+            at = (p[0].to_i64().unwrap() - 1) * self.width + p[1].to_i64().unwrap() - 1
+            i = end + 1
+        } else {
+            self.cells[at] = s.byte(i)
+            at += 1
+            i += 1
+        }
+    }
+}
+
+test "incremental screen" {
+    let s = screen(4, 2)?
+    let em = Emulator { cells: Vec.filled(8, 0), width: 4 }
+    s.list(s.area(), ["abcd","efgh"], 0, -1)
+    em.apply(s.diff(true))
+    assert_eq(s.diff(true),"")
+    s.text(Rect { x: 2, y: 1, width: 2, height: 1 },"j")
+    let delta = s.diff(true)
+    assert_eq(delta, esc()+"2;3Hj")
+    em.apply(delta)
+    assert_eq(em.cells,"abcdefjh".bytes())
+}
+test "events and editing" {
+    assert_eq(event(esc()+"<0;10;4M")?, Event.mouse(9, 3, 0, true))
+    assert_eq(event(esc()+"8;24;80t")?, Event.resize(80, 24))
+    let input = Input {}
+    input.edit(event(esc()+"200~áb"+esc()+"201~")?)?
+    input.edit(.key("left"))?
+    input.edit(.key("backspace"))?
+    assert_eq(input.value,"b")
+}
+test "reports" (s: str, b: Vec(u8)) {
+    let _ = event(esc() + s)
+    let d = Decoder {}
+    let _ = d.feed(b)
+}

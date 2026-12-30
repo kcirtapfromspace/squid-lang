@@ -1,0 +1,497 @@
+/// SVG 2 geometry and a small pixel-coordinate renderer. Supports paths
+/// (M L H V Q T C S A Z, either case), rectangles, circles, ellipses and lines.
+/// Use presentation attributes, solid strokes and object-box gradient fills.
+/// No CSS, viewBox scaling, text rendering, external resources or clipping paths.
+/// ```squid
+/// import "std/svg"
+/// fn main() !alloc -> Result(unit) {
+///     let _ = svg.paint("<svg><circle cx='4' cy='4' r='3'/></svg>", 8, 8)?
+///     .ok
+/// }
+/// ```
+
+//! SVG 2 paths and transforms.
+import "std/color"
+import "std/html"
+import "std/image"
+import "std/math"
+import "std/xml"
+
+/// Invalid or unsupported SVG.
+pub struct SvgError { message: str }
+/// Description of the problem.
+pub fn SvgError.show(self: SvgError) -> str { self.message }
+fn bad() -> SvgError { SvgError { message:"invalid, excessive or unsupported SVG geometry" } }
+
+/// A position in user coordinates.
+pub struct Point { x: f64, y: f64 }
+fn pt(x: f64, y: f64) -> Point { Point { x, y } }
+fn Point.show(self: Point) !alloc -> str { "${self.x} ${self.y}" }
+
+/// Absolute drawing instructions.
+pub enum Command { move(Point), line(Point), quad(Point, Point), cubic(Point, Point, Point), close }
+/// Shapes for serialization. Rectangles start at their top left corner.
+pub enum Shape { rect(Point, f64, f64), circle(Point, f64), line(Point, Point), path(Vec(Command)), text(Point, str) }
+/// CSS colors or none. Stroke width is in user units.
+pub struct Item { shape: Shape, fill: str = "black", stroke: str = "none", width: f64 = 1.0 }
+
+/// SVG path data suitable for a d attribute.
+pub fn path(commands: Vec(Command)) !alloc -> str {
+    let out = ""
+    for c in commands {
+        out += match c {
+            .move(p) => "M${p}"
+            .line(p) => "L${p}"
+            .quad(p, q) => "Q${p} ${q}"
+            .cubic(p, q, r) => "C${p} ${q} ${r}"
+            .close => "Z"
+        }
+    }
+    out
+}
+
+/// Serialize typed elements. Restricts paints to CSS colors or none, escapes text.
+pub fn write(w: i64, h: i64, items: Vec(Item)) !alloc -> Result(str, SvgError) {
+    if w <= 0 || h <= 0 { return .err(bad()) }
+    let out = "<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'>"
+    for item in items {
+        for paint in [item.fill, item.stroke] {
+            if paint != "none" && color.parse(paint).is_err() { return .err(bad()) }
+        }
+        let a = "fill='${html.escape(item.fill)}' stroke='${html.escape(item.stroke)}' stroke-width='${item.width}'"
+        out += match item.shape {
+            .rect(p, x, y) => "<rect x='${p.x}' y='${p.y}' width='${x}' height='${y}' ${a}/>"
+            .circle(p, r) => "<circle cx='${p.x}' cy='${p.y}' r='${r}' ${a}/>"
+            .line(p, q) => "<line x1='${p.x}' y1='${p.y}' x2='${q.x}' y2='${q.y}' ${a}/>"
+            .path(cmd) => "<path d='${path(cmd)}' ${a}/>"
+            .text(p, s) => "<text x='${p.x}' y='${p.y}' ${a}>${html.escape(s)}</text>"
+        }
+    }
+    out += "</svg>"
+    let _ = xml.parse(out).map_err(|e| SvgError { message: e.message })?
+    .ok(out)
+}
+
+/// SVG affine matrix(a b c d e f), identity by default.
+pub struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+/// Apply a transform to a point.
+pub fn Matrix.apply(self: Matrix, p: Point) -> Point { pt(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f) }
+fn mul(m: Matrix, n: Matrix) -> Matrix {
+    let p = m.apply(pt(n.e, n.f))
+    Matrix { a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b, c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d, e: p.x, f: p.y }
+}
+
+struct Cursor { s: str, i: i64 = 0 }
+fn Cursor.peek(self: Cursor) -> u8 { if self.i < self.s.len() { self.s.byte(self.i) } else { 0 } }
+fn Cursor.skip(mut self: Cursor) {
+    while self.i < self.s.len() && (self.peek() == 32 || self.peek() >= 9 && self.peek() <= 13) { self.i += 1 }
+}
+fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+fn Cursor.num(mut self: Cursor) -> Result(f64, SvgError) {
+    self.skip()
+    if self.peek() == ',' {
+        self.i += 1
+        self.skip()
+    }
+    let start = self.i
+    if self.peek() == '-' || self.peek() == '+' { self.i += 1 }
+    while digit(self.peek()) { self.i += 1 }
+    if self.peek() == '.' {
+        self.i += 1
+        while digit(self.peek()) { self.i += 1 }
+    }
+    if self.peek() == 'e' || self.peek() == 'E' {
+        self.i += 1
+        if self.peek() == '-' || self.peek() == '+' { self.i += 1 }
+        while digit(self.peek()) { self.i += 1 }
+    }
+    if start == self.i || self.i - start > 64 { return .err(bad()) }
+    let x = self.s[start..self.i].to_f64().ok_or(bad())?
+    if !(x.abs() <= 1.0e7) { return .err(bad()) }
+    .ok(x)
+}
+fn Cursor.point(mut self: Cursor, o: Point) -> Result(Point, SvgError) {
+    let x = self.num()?
+    .ok(pt(o.x + x, o.y + self.num()?))
+}
+
+/// Parse an SVG transform list, including centered rotation, skewX and skewY.
+pub fn transform(text: str) !alloc -> Result(Matrix, SvgError) {
+    let r = Cursor { s: text }
+    let m = Matrix {}
+    r.skip()
+    while r.i < text.len() {
+        let start = r.i
+        while r.peek() >= 65 && r.peek() <= 122 { r.i += 1 }
+        let name = text[start..r.i]
+        r.skip()
+        if r.peek() != '(' { return .err(bad()) }
+        r.i += 1
+        let v: Vec(f64) = []
+        while r.peek() != ')' {
+            if v.len() == 6 { return .err(bad()) }
+            v.push(r.num()?)
+            r.skip()
+        }
+        r.i += 1
+        r.skip()
+        if r.peek() == ',' {
+            r.i += 1
+            r.skip()
+        }
+        if v.is_empty() { return .err(bad()) }
+        let x = v[0]
+        let y = v.get(1) ?? 0.0
+        let a = math.radians(x)
+        let n = match name {
+            "translate" if v.len() <= 2 => Matrix { e: x, f: y }
+            "scale" if v.len() <= 2 => Matrix { a: x, d: v.get(1) ?? x }
+            "matrix" if v.len() == 6 => Matrix { a: x, b: y, c: v[2], d: v[3], e: v[4], f: v[5] }
+            "skewX" if v.len() == 1 => Matrix { c: a.tan() }
+            "skewY" if v.len() == 1 => Matrix { b: a.tan() }
+            "rotate" if v.len() == 1 || v.len() == 3 => {
+                let t = v.get(2) ?? 0.0
+                let rot = Matrix { a: a.cos(), b: a.sin(), c: -a.sin(), d: a.cos() }
+                mul(Matrix { e: y, f: t }, mul(rot, Matrix { e: -y, f: -t }))
+            }
+            _ => return .err(bad())
+        }
+        m = mul(m, n)
+        for z in [m.a, m.b, m.c, m.d, m.e, m.f] { if !(z.abs() <= 1.0e9) { return .err(bad()) } }
+    }
+    .ok(m)
+}
+
+// SVG 2 endpoint-to-center conversion in the unit circle's coordinates.
+fn Cursor.arc(mut self: Cursor, p: Point, o: Point, mut out: Vec(Command)) !alloc -> Result(Point, SvgError) {
+    let a = self.num()?.abs()
+    let b = self.num()?.abs()
+    let angle = math.radians(self.num()?)
+    let large = self.num()?
+    let sweep = self.num()?
+    let q = self.point(o)?
+    if large != 0.0 && large != 1.0 || sweep != 0.0 && sweep != 1.0 || out.len() > 65504 { return .err(bad()) }
+    if p != q && a > 0.0 && b > 0.0 {
+        let c = angle.cos()
+        let s = angle.sin()
+        let x = (c * (p.x - q.x) + s * (p.y - q.y)) / (2.0 * a)
+        let y = (c * (p.y - q.y) - s * (p.x - q.x)) / (2.0 * b)
+        let d = math.hypot(x, y)
+        if !(d > 0.0 && d < 1.0e20) { return .err(bad()) }
+        let scale = max(1.0, d)
+        let h = max(0.0, 1.0 - d * d).sqrt() * (if large == sweep { -1.0 } else { 1.0 })
+        let u = h * (y / d)
+        let v = -h * (x / d)
+        let start = (y - v).atan2(x - u)
+        let delta = (-y - v).atan2(-x - u) - start
+        if sweep == 1.0 && delta < 0.0 { delta += math.TAU }
+        if sweep == 0.0 && delta > 0.0 { delta -= math.TAU }
+        for i in 1..32 {
+            let t = start + delta * i.to_f64() / 32.0
+            let dx = a * (u + scale * t.cos())
+            let dy = b * (v + scale * t.sin())
+            out.push(.line(pt((p.x + q.x) / 2.0 + c * dx - s * dy, (p.y + q.y) / 2.0 + s * dx + c * dy)))
+        }
+    }
+    out.push(.line(q))
+    .ok(q)
+}
+
+/// Arcs require separated flags and use 32 chords.
+/// Read path data as absolute commands. Maximum 65536 commands.
+pub fn parse(text: str) !alloc -> Result(Vec(Command), SvgError) {
+    let r = Cursor { s: text }
+    let out: Vec(Command) = []
+    let p = pt(0.0, 0.0)
+    let start = p
+    let control = p
+    let kind = ""
+    let prev = ""
+    r.skip()
+    while r.i < text.len() {
+        if out.len() >= 65536 { return .err(bad()) }
+        if r.peek() >= 65 && r.peek() <= 122 {
+            kind = text[r.i..r.i + 1]
+            r.i += 1
+        }
+        let k = kind.upper()
+        if out.is_empty() && k != "M" { return .err(bad()) }
+        let o = if k == kind { pt(0.0, 0.0) } else { p }
+        let reflect = pt(2.0 * p.x - control.x, 2.0 * p.y - control.y)
+        match k {
+            "M" => {
+                p = r.point(o)?
+                start = p
+                out.push(.move(p))
+                kind = if k == kind { "L" } else { "l" }
+            }
+            "Z" => {
+                p = start
+                out.push(.close)
+                kind = ""
+            }
+            "L" | "H" | "V" => {
+                if k == "H" { p.x = o.x + r.num()? }
+                else if k == "V" { p.y = o.y + r.num()? }
+                else { p = r.point(o)? }
+                out.push(.line(p))
+            }
+            "A" => { p = r.arc(p, o, mut out)? }
+            "Q" | "T" => {
+                control = if k == "Q" { r.point(o)? } else if prev == "Q" || prev == "T" { reflect } else { p }
+                p = r.point(o)?
+                out.push(.quad(control, p))
+            }
+            "C" | "S" => {
+                let first = if k == "C" { r.point(o)? } else if prev == "C" || prev == "S" { reflect } else { p }
+                control = r.point(o)?
+                p = r.point(o)?
+                out.push(.cubic(first, control, p))
+            }
+            _ => return .err(bad())
+        }
+        prev = k
+        r.skip()
+    }
+    .ok(out)
+}
+
+fn lerp(p: Point, q: Point, t: f64) -> Point { pt(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t) }
+
+/// Return one polyline per subpath. Closed contours repeat their first point.
+/// Quadratic and cubic curves use 32 equal parameter intervals.
+pub fn flatten(commands: Vec(Command), m: Matrix) !alloc -> Result(Vec(Vec(Point)), SvgError) {
+    let lines: Vec(Vec(Point)) = []
+    let p = pt(0.0, 0.0)
+    let count = 0
+    for cmd in commands {
+        let i = lines.len() - 1
+        if i < 0 {
+            let .move(_) = cmd else { return .err(bad()) }
+        }
+        match cmd {
+            .move(q) => { lines.push([m.apply(q)]) }
+            .line(q) => { lines[i].push(m.apply(q)) }
+            .close => { lines[i].push(lines[i][0]) }
+            .quad(a, b) => {
+                for j in 1..33 {
+                    let t = j.to_f64() / 32.0
+                    lines[i].push(lerp(lerp(p, m.apply(a), t), lerp(m.apply(a), m.apply(b), t), t))
+                }
+            }
+            .cubic(a, b, c) => {
+                for j in 1..33 {
+                    let t = j.to_f64() / 32.0
+                    let u = lerp(p, m.apply(a), t)
+                    let v = lerp(m.apply(a), m.apply(b), t)
+                    let w = lerp(m.apply(b), m.apply(c), t)
+                    lines[i].push(lerp(lerp(u, v, t), lerp(v, w, t), t))
+                }
+            }
+        }
+        let last = lines.last().ok_or(bad())?
+        p = last.last().ok_or(bad())?
+        count += if last.len() == 1 { 1 } else { 32 }
+        if count > 2097152 || !(p.x.abs() <= 1.0e8 && p.y.abs() <= 1.0e8) { return .err(bad()) }
+    }
+    .ok(lines)
+}
+
+fn attr(t: xml.Tag, k: str, d: str) -> str {
+    for a in t.attributes { if a.name == k { return a.value } }
+    d
+}
+fn val(t: xml.Tag, k: str, d: f64) -> Result(f64, SvgError) {
+    let s = attr(t, k,"")
+    if s == "" { return .ok(d) }
+    let x = (s.strip_suffix("%") ?? s).to_f64().ok_or(bad())?
+    if !(x.abs() <= 1.0e7) { return .err(bad()) }
+    .ok(if s.ends_with("%") { x / 100.0 } else { x })
+}
+fn geometry(t: xml.Tag) !alloc -> Result(Vec(Command), SvgError) {
+    match t.name {
+        "path" => parse(attr(t,"d",""))
+        "line" => .ok([.move(pt(val(t,"x1", 0.0)?, val(t,"y1", 0.0)?)), .line(pt(val(t,"x2", 0.0)?, val(t,"y2", 0.0)?))])
+        "rect" => {
+            let x = val(t,"x", 0.0)?
+            let y = val(t,"y", 0.0)?
+            let u = x + val(t,"width", 0.0)?
+            let v = y + val(t,"height", 0.0)?
+            if u < x || v < y { return .err(bad()) }
+            .ok([.move(pt(x, y)), .line(pt(u, y)), .line(pt(u, v)), .line(pt(x, v)), .close])
+        }
+        "circle" | "ellipse" => {
+            let x = val(t,"cx", 0.0)?
+            let y = val(t,"cy", 0.0)?
+            let r = val(t,"r", 0.0)?
+            let a = val(t,"rx", r)?
+            let b = val(t,"ry", r)?
+            if a < 0.0 || b < 0.0 { return .err(bad()) }
+            let out: Vec(Command) = []
+            for i in 0..96 {
+                let theta = math.TAU * i.to_f64() / 96.0
+                let p = pt(x + a * theta.cos(), y + b * theta.sin())
+                if i == 0 { out.push(.move(p)) } else { out.push(.line(p)) }
+            }
+            out.push(.close)
+            .ok(out)
+        }
+        _ => .err(bad())
+    }
+}
+struct Brush { stops: Vec(color.Stop), radial: bool = false, x: f64 = 0.0, y: f64 = 0.0, u: f64 = 1.0, v: f64 = 0.0 }
+fn css(s: str) !alloc -> Result(color.Color, SvgError) { color.parse(s).map_err(|e| SvgError { message: e.message }) }
+fn gradient(t: xml.Tag, nodes: Vec(xml.Node)) !alloc -> Result(Brush, SvgError) {
+    let stops: Vec(color.Stop) = []
+    for node in nodes {
+        if let .element(tag, _) = node {
+            if tag.name != "stop" || stops.len() >= 32 { return .err(bad()) }
+            stops.push(color.Stop { at: val(tag,"offset", 0.0)?, color: css(attr(tag,"stop-color","black"))?})
+        }
+    }
+    let _ = color.gradient(stops, 0.0, .srgb).map_err(|_e| bad())?
+    if t.name == "radialGradient" {
+        let radius = val(t,"r", 0.5)?
+        if radius <= 0.0 { return .err(bad()) }
+        return .ok(Brush { stops, radial: true, x: val(t,"cx", 0.5)?, y: val(t,"cy", 0.5)?, u: radius })
+    }
+    let x = val(t,"x1", 0.0)?
+    let y = val(t,"y1", 0.0)?
+    .ok(Brush { stops, x, y, u: val(t,"x2", 1.0)?-x, v: val(t,"y2", 0.0)?-y })
+}
+
+struct Hit { x: f64, dir: i64 }
+struct Draw { im: image.Image, defs: HashMap(str, Brush), budget: i64 = 50000000 }
+fn Draw.spend(mut self: Draw, n: i64) -> Result(unit, SvgError) {
+    if n > self.budget { return .err(bad()) }
+    self.budget -= n
+    .ok
+}
+fn ip(p: Point) -> image.Point { image.Point { x: p.x, y: p.y } }
+fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, SvgError) {
+    let lines = flatten(geometry(t)?, m)?
+    let fill = attr(t,"fill","black")
+    let stroke = attr(t,"stroke","none")
+    let even = attr(t,"fill-rule","nonzero") == "evenodd"
+    let l = 1.0e9
+    let r = -1.0e9
+    let top = l
+    let bottom = r
+    let n = 0
+    for line in lines {
+        for p in line {
+            if !(p.x.abs() <= 1.0e8 && p.y.abs() <= 1.0e8) { return .err(bad()) }
+            l = min(l, p.x)
+            r = max(r, p.x)
+            top = min(top, p.y)
+            bottom = max(bottom, p.y)
+            n += 1
+        }
+    }
+    if fill != "none" && r > l && bottom > top {
+        let brush = if fill.starts_with("url(") { self.defs.get(fill).ok_or(bad())? }
+            else { Brush { stops: [color.Stop { at: 0.0, color: css(fill)?}] } }
+        let first = max(0, top.floor().to_i64())
+        let end = min(self.im.height, bottom.ceil().to_i64())
+        self.spend(max(0, end - first) * n)?
+        for row in first..end {
+            let y = row.to_f64() + 0.5
+            let hits: Vec(Hit) = []
+            for line in lines {
+                let p = line.last().ok_or(bad())?
+                for q in line {
+                    if (p.y > y) != (q.y > y) {
+                        let x = p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y))
+                        hits.push(Hit { x, dir: if p.y > y { -1 } else { 1 }})
+                    }
+                    p = q
+                }
+            }
+            hits.sort_by_key(|h| h.x)
+            let winding = 0
+            let start = 0
+            for hit in hits {
+                let stop = max(0, min(self.im.width, (hit.x - 0.5).ceil().to_i64()))
+                if winding != 0 && (!even || winding % 2 != 0) {
+                    self.spend(max(0, stop - start))?
+                    for col in start..stop {
+                        let x = col.to_f64()
+                        let dx = (x + 0.5 - l) / (r - l) - brush.x
+                        let dy = (y - top) / (bottom - top) - brush.y
+                        let u = brush.u
+                        let v = brush.v
+                        let pos = if brush.radial { math.hypot(dx, dy) / u } else if u * u + v * v == 0.0 { 1.0 } else { (dx * u + dy * v) / (u * u + v * v) }
+                        let c = color.gradient(brush.stops, pos, .srgb).map_err(|_e| bad())?
+                        self.im.draw(.rect(ip(pt(x, y - 0.5)), ip(pt(x + 1.0, y + 0.5))), c).map_err(|_e| bad())?
+                    }
+                }
+                winding += hit.dir
+                start = stop
+            }
+        }
+    }
+    if stroke != "none" {
+        let ink = css(stroke)?
+        let w = val(t,"stroke-width", 1.0)?
+        if w < 0.0 { return .err(bad()) }
+        for line in lines {
+            for i in 1..line.len() {
+                let a = line[i - 1]
+                let b = line[i]
+                self.spend(((a.x - b.x).abs() + w + 2.0).ceil().to_i64() * ((a.y - b.y).abs() + w + 2.0).ceil().to_i64())?
+                self.im.draw(.line(ip(a), ip(b), w), ink).map_err(|_e| bad())?
+            }
+        }
+    }
+    .ok
+}
+
+fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix) !alloc -> Result(unit, SvgError) {
+    for node in nodes {
+        if let .element(t, kids) = node {
+            let m = mul(parent, transform(attr(t,"transform",""))?)
+            match t.name {
+                "defs" | "g" => { self.visit(kids, m)? }
+                "linearGradient" | "radialGradient" => {
+                    let id = attr(t,"id","")
+                    self.defs["url(#${id})"] = gradient(t, kids)?
+                }
+                "title" | "desc" => {}
+                _ => { self.render(t, m)? }
+            }
+        }
+    }
+    .ok
+}
+
+/// Paint into a transparent canvas. Fills sample pixel centers, strokes have
+/// round joins and caps in device units. Define gradients before use (32 stops).
+/// Group transforms only. Input up to 1 MiB with a 50 million work limit.
+pub fn paint(text: str, width: i64, height: i64) !alloc -> Result(image.Image, SvgError) {
+    if text.len() > 1048576 { return .err(bad()) }
+    let .element(t, kids) = xml.parse(text).map_err(|e| SvgError { message: e.message })? else { return .err(bad()) }
+    if t.name != "svg" { return .err(bad()) }
+    let d = Draw { im: image.new(width, height).map_err(|_e| bad())?, defs: HashMap.new() }
+    d.visit(kids, transform(attr(t,"transform",""))?)?
+    .ok(d.im)
+}
+
+test "geometry and escaping" {
+    assert_eq(parse(path(parse("M1 2Q4 5 6 7Z")?))?, parse("M1 2Q4 5 6 7Z")?)
+    let lines = flatten(parse("m1 2 3-1z")?, transform("translate(1 2) scale(2)")?)?
+    assert_eq(lines, [[pt(3.0, 6.0), pt(9.0, 4.0), pt(3.0, 6.0)]])
+    assert(write(8, 8, [Item { shape: .text(pt(1.0, 2.0),"<&") }])?.contains("&lt;&amp;"))
+    let grad = "<svg><defs><radialGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient></defs><circle cx='2.5' cy='2.5' r='2' fill='url(#g)'/></svg>"
+    assert_eq(paint(grad, 5, 5)?.pixels[48], 255)
+    let arc = flatten(parse("M0 0a5 5 0 0 1 10 0")?, Matrix {})?
+    assert((arc[0][16].y + 5.0).abs() < 0.00001)
+    let d = "M0 0H8V8H0Z M2 2H6V6H2Z"
+    assert_eq(paint("<svg><path d='${d}'/></svg>", 8, 8)?.pixels[147], 255)
+    assert_eq(paint("<svg><path fill-rule='evenodd' d='${d}'/></svg>", 8, 8)?.pixels[147], 0)
+}
+
+test "malformed geometry" (s: str) {
+    let _ = parse(s)
+    let _ = transform(s)
+    let _ = paint(s, 4, 4)
+}
