@@ -1,0 +1,109 @@
+/// Internal LZ77 search for Brotli and LZMA2.
+
+pub struct Hit { n: i64 = 0, dist: i64 = 0, score: i64 = 0 }
+
+// Each bucket holds three positions keyed on six bytes and one keyed on
+// four bytes. Positions are biased by one so zero means empty.
+pub fn table(size: i64) !alloc -> Vec(i64) {
+    Vec.filled((if size < 65536 { 4096 } else { 65536 }) * 4, 0)
+}
+
+fn word_at(data: Vec(u8), i: i64) -> i64 {
+    if i + 4 > data.len() { return 0 }
+    data[i].to_i64() | (data[i + 1].to_i64() << 8) | (data[i + 2].to_i64() << 16) | (data[i + 3].to_i64() << 24)
+}
+
+fn bucket(data: Vec(u8), i: i64, size: i64) -> i64 {
+    (word_at(data, i).to_u64().wrapping_mul(2654435761).wrap_u32() >> (if size == 4096 * 4 { 20 } else { 16 })).to_i64()
+}
+
+fn longer(d: Vec(u8), i: i64, size: i64, h: i64) -> i64 {
+    if i + 5 >= d.len() { return h * 4 }
+    (h ^ (((d[i + 4].to_i64() + (d[i + 5].to_i64() << 8)) * 23371) & (if size == 4096 * 4 { 4095 } else { 65535 }))) * 4
+}
+
+fn record(mut t: Vec(i64), data: Vec(u8), start: i64, end: i64) !alloc {
+    for i in start..end {
+        let short = bucket(data, i, t.len())
+        t[short * 4 + 3] = i + 1
+        let h = longer(data, i, t.len(), short)
+        t[h + 2] = t[h + 1]
+        t[h + 1] = t[h]
+        t[h] = i + 1
+    }
+}
+
+pub fn log2(x: i64) -> i64 {
+    let v = x
+    let n = 0
+    if v >= 65536 { v = v >> 16
+        n += 16 }
+    if v >= 256 { v = v >> 8
+        n += 8 }
+    if v >= 16 { v = v >> 4
+        n += 4 }
+    if v >= 4 { v = v >> 2
+        n += 2 }
+    if v >= 2 { n += 1 }
+    n
+}
+
+// Approximate savings in bits, allowing a shorter repeat to win.
+fn best(t: Vec(i64), d: Vec(u8), i: i64, end: i64, window: i64, reps: Vec(i64), xz: bool) -> Hit {
+    let limit = min(end - i, if xz { 273 } else { 1048576 })
+    let hit = Hit {}
+    for r in 0..(if xz { 4 } else { 1 }) {
+        let dist = reps[r]
+        if dist > i || limit < 2 { continue }
+        let n = 0
+        while n < limit && d[i + n] == d[i - dist + n] { n += 1 }
+        if n >= 2 && n > hit.n {
+            hit = Hit { n, dist, score: n * 6 - (if r == 0 { 4 } else { 8 }) }
+            if n == limit { return hit }
+        }
+    }
+    if limit < 4 { return hit }
+    let word = word_at(d, i)
+    let short = bucket(d, i, t.len())
+    let h = longer(d, i, t.len(), short)
+    let recent = t[short * 4 + 3] - 1
+    for k in 0..4 {
+        let p = if k == 0 { recent } else { t[h + k - 1] - 1 }
+        if p < 0 || i - p > window {
+            if k == 0 { continue }
+            break
+        }
+        if k > 0 && p == recent { continue }
+        if word_at(d, p) != word { continue }
+        let n = 4
+        while n < limit && d[p + n] == d[i + n] { n += 1 }
+        if n > hit.n {
+            let score = n * 6 - log2(i - p) - 5
+            if score > hit.score {
+                hit = Hit { n, dist: i - p, score }
+                if n == limit || n >= 64 { break }
+            }
+        }
+    }
+    hit
+}
+
+pub fn find(mut t: Vec(i64), d: Vec(u8), i: i64, end: i64, reps: Vec(i64), xz: bool) !alloc -> Hit {
+    let window = if xz { 8388608 } else { 4194288 }
+    let hit = best(t, d, i, end, window, reps, xz)
+    record(mut t, d, i, i + 1)
+    // Price a literal and the next match before committing to a short copy.
+    if hit.n >= 2 && hit.n < 9 && best(t, d, i + 1, end, window, reps, xz).score > hit.score + 4 { return Hit {} }
+    if hit.n > 1 { record(mut t, d, max(i + 1, i + hit.n - 128), i + hit.n) }
+    hit
+}
+
+test "overlap and match limits" {
+    let d = "a".repeat(1000).bytes()
+    for xz in [true, false] {
+        let t = table(d.len())
+        let reps = [1, 1, 1, 1]
+        assert_eq(find(mut t, d, 0, d.len(), reps, xz).n, 0)
+        assert_eq(find(mut t, d, 1, d.len(), reps, xz).n, if xz { 273 } else { 999 })
+    }
+}

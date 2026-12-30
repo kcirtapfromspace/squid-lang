@@ -1,10 +1,10 @@
-/// XZ files, read and checked.
+/// XZ compression and decompression with LZMA2.
 ///
 /// XZ decompression (The .xz File Format v1.1.0 with LZMA2).
 /// Supports concatenated streams, stream padding, LZMA2 and Delta filters, and
 /// None, CRC32, CRC64-ECMA and SHA-256 block integrity checks with full Index and
-/// Footer verification. Writing and executable BCJ filters (x86/ARM/etc.) are not
-/// supported and return an error.
+/// Footer verification. Executable BCJ filters are unsupported.
+/// Writing uses a single LZMA2 block with CRC64 and an 8 MiB dictionary.
 ///
 ///     import "std/bytes"
 ///     import "std/xz"
@@ -14,6 +14,7 @@
 ///         .ok
 ///     }
 
+import "std/_lz"
 import "std/bytes"
 import "std/hash"
 
@@ -463,6 +464,224 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
         if zpad % 4 != 0 { return .err(bad("unaligned stream padding")) }
     }
     .ok(out)
+}
+
+// LZMA range encoder. Hold the leading byte and trailing FFs until
+// it is known whether low will carry into them.
+struct Encoder { low: i64 = 0, width: i64 = 4294967295, cache: i64 = 0, pending: i64 = 1 }
+
+fn Encoder.shift(mut self: Encoder, mut out: Vec(u8)) !alloc {
+    let carry = self.low >> 32
+    let low = self.low & 0xffffffff
+    if low < 0xff000000 || carry != 0 {
+        out.push((self.cache + carry).wrap_u8())
+        for _ in 1..self.pending { out.push((255 + carry).wrap_u8()) }
+        self.pending = 0
+        self.cache = low >> 24
+    }
+    self.pending += 1
+    self.low = (low & 0xffffff) << 8
+}
+
+fn Encoder.normalize(mut self: Encoder, mut out: Vec(u8)) !alloc {
+    if self.width < 16777216 {
+        self.width = self.width << 8
+        self.shift(mut out)
+    }
+}
+
+fn Encoder.bit(mut self: Encoder, mut out: Vec(u8), mut probs: Vec(i64), index: i64, bit: i64) !alloc {
+    let p = probs[index]
+    let split = (self.width >> 11) * p
+    if bit == 0 {
+        self.width = split
+        probs[index] = p + ((2048 - p) >> 5)
+    } else {
+        self.low += split
+        self.width -= split
+        probs[index] = p - (p >> 5)
+    }
+    self.normalize(mut out)
+}
+
+fn Encoder.tree(mut self: Encoder, mut out: Vec(u8), mut probs: Vec(i64), base: i64, n: i64, value: i64, reverse: bool) !alloc {
+    let node = 1
+    for j in 0..n {
+        let b = (value >> (if reverse { j } else { n - j - 1 })) & 1
+        self.bit(mut out, mut probs, base + node, b)
+        node = node * 2 + b
+    }
+}
+
+fn Encoder.length(mut self: Encoder, mut out: Vec(u8), mut probs: Vec(i64), base: i64, ps: i64, v: i64) !alloc {
+    self.bit(mut out, mut probs, base, if v < 8 { 0 } else { 1 })
+    if v >= 8 { self.bit(mut out, mut probs, base + 1, if v < 16 { 0 } else { 1 }) }
+    if v < 16 {
+        self.tree(mut out, mut probs, base + 2 + ps * 8 + (v >> 3) * 128, 3, v, false)
+    } else {
+        self.tree(mut out, mut probs, base + 258, 8, v - 16, false)
+    }
+}
+
+fn Encoder.distance(mut self: Encoder, mut out: Vec(u8), mut probs: Vec(i64), n: i64, v: i64) !alloc {
+    let bits = _lz.log2(v) - 1
+    let slot = if v < 4 { v } else { 2 * bits + (v >> bits) }
+    self.tree(mut out, mut probs, 432 + min(n - 2, 3) * 64, 6, slot, false)
+    if slot >= 14 {
+        for j in 4..bits {
+            self.width = self.width >> 1
+            if ((v >> (bits + 3 - j)) & 1) != 0 { self.low += self.width }
+            self.normalize(mut out)
+        }
+        self.tree(mut out, mut probs, 803, 4, v, true)
+    } else if slot >= 4 {
+        let base = (2 + (slot & 1)) << bits
+        self.tree(mut out, mut probs, 688 + base - slot - 1, bits, v, true)
+    }
+}
+
+// Model offsets follow the flat layout above. Only the arithmetic
+// interval starts over at every compressed chunk boundary.
+fn encode_chunk(d: Vec(u8), start: i64, end: i64, mut t: Vec(i64), mut p: Vec(i64), mut reps: Vec(i64), mut state: i64) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    let rc = Encoder {}
+    let i = start
+    while i < end {
+        let hit = _lz.find(mut t, d, i, end, reps, true)
+        let ps = i & 3
+        let index = state * 16 + ps
+        let short = hit.n == 0 && i >= reps[0] && d[i] == d[i - reps[0]]
+        if hit.n == 0 && !short {
+            rc.bit(mut out, mut p, index, 0)
+            let prev = if i == 0 { 0 } else { d[i - 1].to_i64() }
+            let base = 1847 + (prev >> 5) * 768
+            let byte = d[i].to_i64()
+            let matched = state >= 7
+            let other = if matched { d[i - reps[0]].to_i64() } else { 0 }
+            let node = 1
+            for k in 0..8 {
+                let bit = (byte >> (7 - k)) & 1
+                let prediction = (other >> (7 - k)) & 1
+                let off = if matched { (prediction + 1) * 256 } else { 0 }
+                rc.bit(mut out, mut p, base + off + node, bit)
+                matched = matched && prediction == bit
+                node = 2 * node + bit
+            }
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            i += 1
+            continue
+        }
+        rc.bit(mut out, mut p, index, 1)
+        let r = 0
+        while !short && r < 4 && reps[r] != hit.dist { r += 1 }
+        if r == 4 {
+            rc.bit(mut out, mut p, 192 + state, 0)
+            rc.length(mut out, mut p, 819, ps, hit.n - 2)
+            rc.distance(mut out, mut p, hit.n, hit.dist - 1)
+            state = if state < 7 { 7 } else { 10 }
+        } else {
+            rc.bit(mut out, mut p, 192 + state, 1)
+            rc.bit(mut out, mut p, 204 + state, if r == 0 { 0 } else { 1 })
+            if r == 0 {
+                rc.bit(mut out, mut p, 240 + index, if short { 0 } else { 1 })
+            } else {
+                rc.bit(mut out, mut p, 216 + state, if r == 1 { 0 } else { 1 })
+                if r >= 2 { rc.bit(mut out, mut p, 228 + state, r - 2) }
+            }
+            if !short { rc.length(mut out, mut p, 1333, ps, hit.n - 2) }
+            state = if state >= 7 { 11 } else if short { 9 } else { 8 }
+        }
+        if r > 0 {
+            let j = min(3, r)
+            while j > 0 {
+                reps[j] = reps[j - 1]
+                j -= 1
+            }
+            reps[0] = hit.dist
+        }
+        i += max(1, hit.n)
+    }
+    for _ in 0..5 { rc.shift(mut out) }
+    out
+}
+
+fn put_vli(mut out: Vec(u8), value: i64) !alloc {
+    let v = value
+    while v >= 128 {
+        out.push((128 | v).wrap_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+fn pad4(mut out: Vec(u8)) !alloc {
+    while (out.len() & 3) != 0 { out.push(0) }
+}
+
+/// Writes an XZ stream with one LZMA2 block, an 8 MiB dictionary and CRC64.
+pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
+    let out: Vec(u8) = [0xfd, 55, 122, 88, 90, 0, 0, 4]
+    bytes.put_u32_le(mut out, hash.crc32([0, 4]))
+    let header: Vec(u8) = [2, 0, 0x21, 1, 22, 0, 0, 0]
+    out.extend(header)
+    bytes.put_u32_le(mut out, hash.crc32(header))
+    let t = _lz.table(data.len())
+    let state = 0
+    let reps = [1, 1, 1, 1]
+    let probs: Vec(i64) = []
+    // A stored chunk keeps the dictionary but invalidates the coding state.
+    // Resend the properties too, since the stream may start with raw chunks.
+    let reset = true
+    let i = 0
+    while i < data.len() {
+        if reset {
+            probs = Vec.filled(1847 + 768 * 8, 1024)
+            reps = [1, 1, 1, 1]
+            state = 0
+        }
+        let end = min(i + 65536, data.len())
+        let chunk = encode_chunk(data, i, end, mut t, mut probs, mut reps, mut state)
+        let n = end - i - 1
+        if chunk.len() + 3 >= end - i {
+            out.push(if i == 0 { 1 } else { 2 })
+            out.extend([(n >> 8).to_u8(), n.wrap_u8()])
+            out.extend(data[i..end])
+            reset = true
+        } else {
+            let m = chunk.len() - 1
+            out.push(if i == 0 { 0xe0 } else if reset { 0xc0 } else { 0x80 })
+            out.extend([(n >> 8).to_u8(), n.wrap_u8(), (m >> 8).to_u8(), m.wrap_u8()])
+            if reset { out.push(93) } // lc=3, lp=0, pb=2
+            out.extend(chunk)
+            reset = false
+        }
+        i = end
+    }
+    out.push(0)
+    let unpadded = out.len() - 12 + 8
+    pad4(mut out)
+    bytes.put_u64_le(mut out, crc64_slice(crc64_table(), data, 0, data.len()))
+    let index: Vec(u8) = [0, 1]
+    put_vli(mut index, unpadded)
+    put_vli(mut index, data.len())
+    pad4(mut index)
+    out.extend(index)
+    bytes.put_u32_le(mut out, hash.crc32(index))
+    let footer: Vec(u8) = []
+    bytes.put_u32_le(mut footer, (index.len() / 4).to_u32())
+    footer.extend([0, 4])
+    bytes.put_u32_le(mut out, hash.crc32(footer))
+    out.extend(footer)
+    out.extend([89, 90])
+    out
+}
+
+test "LZMA2 writing" {
+    assert_eq(decompress(compress([]))?, [])
+    let data = "the quick brown fox".repeat(5000).bytes()
+    let packed = compress(data)
+    assert(packed.len() < 1000)
+    assert_eq(decompress(packed)?, data)
 }
 
 test "CRC64-ECMA and XZ format vectors" {

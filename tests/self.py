@@ -70,6 +70,7 @@ def build(compiler, stage):
 
 # Each probe calls the module from a program with a main. Core is implicit.
 PROBES = {
+    "_lz": "log2(8)",
     "native": 'compile("", "", [], [])',
     "explore": 'explore(0, |s| [explore.Step { name: "stay", to: s }], |_| true, 1)',
     "audio": 'fft([],false)',
