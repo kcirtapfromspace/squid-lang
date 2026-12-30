@@ -1,0 +1,354 @@
+/// TrueType outlines per OpenType 1.9 (sfnt, cmap, hmtx, kern, loca, glyf).
+/// Unicode cmap formats 4 and 12, horizontal version 0 kern pairs, default
+/// variable-font instance. No shaping, GPOS, hinting, CFF, TTC or point-attached
+/// composites. Tables are checked on use. Files up to 32 MiB.
+/// ```squid
+/// import "std/font"
+/// import "std/fs"
+/// fn main() !fs !io !alloc -> Result(unit) {
+///     let face = font.read(fs.read("face.ttf")?)?
+///     print(face.measure("Hello", 16.0)?)
+///     .ok
+/// }
+/// ```
+
+//! OpenType with quadratic outlines.
+import "std/bytes"
+import "std/color"
+import "std/image"
+import "std/svg"
+
+/// Malformed or unsupported font, or drawing limit.
+pub struct FontError { message: str }
+/// Human-readable cause.
+pub fn FontError.show(self: FontError) -> str { self.message }
+fn bad() -> FontError { FontError { message:"invalid or unsupported TrueType font" } }
+
+/// A face with horizontal metrics in font units.
+pub struct Face {
+    units: i64, ascent: i64, descent: i64
+    _count: i64, _metrics: i64, _cmap: Vec(u8), _hmtx: Vec(u8)
+    _offsets: Vec(i64), _glyf: Vec(u8), _pairs: HashMap(i64, i64)
+}
+fn u(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u16_be(b, i)?.to_i64()) }
+fn signed(x: i64) -> i64 { if x >= 32768 { x - 65536 } else { x } }
+fn long(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u32_be(b, i)?.to_i64()) }
+fn part(b: Vec(u8), at: i64, n: i64) !alloc -> Option(Vec(u8)) {
+    if at < 0 || n < 0 || at > b.len() - n { return .none }
+    .some(b[at..at + n])
+}
+
+fn cmap(b: Vec(u8)) !alloc -> Option(Vec(u8)) {
+    let count = u(b, 2)?
+    let best = 0
+    let pos = 0
+    for i in 0..count {
+        let p = 4 + i * 8
+        let platform = u(b, p)?
+        let enc = u(b, p + 2)?
+        if platform != 0 && !(platform == 3 && (enc == 1 || enc == 10)) { continue }
+        let at = long(b, p + 4)?
+        let fmt = u(b, at)?
+        if (fmt == 4 || fmt == 12) && fmt > best {
+            best = fmt
+            pos = at
+        }
+    }
+    if best == 12 {
+        let sub = part(b, pos, long(b, pos + 4)?)?
+        if 16 + long(sub, 12)?*12 > sub.len() { return .none }
+        return .some(sub)
+    }
+    if best != 4 { return .none }
+    let sub = part(b, pos, u(b, pos + 2)?)?
+    let twice = u(sub, 6)?
+    if twice < 2 || twice % 2 != 0 || 16 + twice * 4 > sub.len() { return .none }
+    .some(sub)
+}
+
+fn lookup(b: Vec(u8), c: i64) -> Option(i64) {
+    let wide = u(b, 0)? == 12
+    let count = if wide { long(b, 12)? } else { u(b, 6)?/2 }
+    let lo = 0
+    let hi = count
+    while lo < hi
+        invariant 0 <= lo && lo <= hi && hi <= count
+    {
+        let mid = lo + (hi - lo) / 2
+        let end = if wide { long(b, 20 + mid * 12)? } else { u(b, 14 + mid * 2)? }
+        if c <= end { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == count { return .some(0) }
+    if wide {
+        let p = 16 + lo * 12
+        let first = long(b, p)?
+        if c < first { return .some(0) }
+        return .some(long(b, p + 8)?+c - first)
+    }
+    let i = 16 + 2 * lo + 2 * count
+    let start = u(b, i)?
+    if c < start { return .some(0) }
+    let delta = u(b, i + 2 * count)?
+    let at = i + 4 * count
+    let offset = u(b, at)?
+    let g = if offset == 0 { c } else { u(b, at + offset + 2 * (c - start))? }
+    if offset != 0 && g == 0 { return .some(0) }
+    .some((g + delta) % 65536)
+}
+
+fn kerning(b: Vec(u8)) !alloc -> Option(HashMap(i64, i64)) {
+    let pairs: HashMap(i64, i64) = HashMap.new()
+    if b.is_empty() || u(b, 0)? != 0 { return .some(pairs) }
+    let pos = 4
+    for _i in 0..u(b, 2)? {
+        let size = u(b, pos + 2)?
+        if size < 6 || pos + size > b.len() { return .none }
+        if u(b, pos + 4)? == 1 {
+            let n = u(b, pos + 6)?
+            if 14 + 6 * n > size || pairs.len() + n > 262144 { return .none }
+            for j in 0..n {
+                let i = pos + 14 + j * 6
+                let key = long(b, i)?
+                pairs[key] = (pairs.get(key) ?? 0) + signed(u(b, i + 4)?)
+            }
+        }
+        pos += size
+    }
+    .some(pairs)
+}
+
+fn load(data: Vec(u8)) !alloc -> Option(Face) {
+    if data.len() > 33554432 { return .none }
+    let version = long(data, 0)?
+    if version != 65536 && version != 0x74727565 { return .none }
+    let n = u(data, 4)?
+    if n > 256 { return .none }
+    let tables: HashMap(str, Vec(u8)) = HashMap.new()
+    let total = 0
+    for i in 0..n {
+        let p = 12 + i * 16
+        let tag = str.from_utf8(part(data, p, 4)?)?
+        let length = long(data, p + 12)?
+        total += length
+        if total > data.len() || tables.contains(tag) { return .none }
+        tables[tag] = part(data, long(data, p + 8)?, length)?
+    }
+    let head = tables.get("head")?
+    let hhea = tables.get("hhea")?
+    let hmtx = tables.get("hmtx")?
+    let count = u(tables.get("maxp")?, 4)?
+    let metrics = u(hhea, 34)?
+    let units = u(head, 18)?
+    let fmt = u(head, 50)?
+    if units < 16 || units > 16384 || fmt > 1 || metrics < 1 || metrics > count || (metrics + count) * 2 > hmtx.len() { return .none }
+    let loc = tables.get("loca")?
+    let glyf = tables.get("glyf")?
+    let offsets: Vec(i64) = []
+    let prev = 0
+    for j in 0..count + 1 {
+        let x = if fmt == 0 { u(loc, j * 2)?*2 } else { long(loc, j * 4)? }
+        if x < prev || x > glyf.len() { return .none }
+        offsets.push(x)
+        prev = x
+    }
+    .some(Face {
+        units, ascent: signed(u(hhea, 4)?), descent: signed(u(hhea, 6)?),
+        _count: count, _metrics: metrics, _cmap: cmap(tables.get("cmap")?)?, _hmtx: hmtx,
+        _offsets: offsets, _glyf: glyf, _pairs: kerning(tables.get("kern") ?? [])?
+    })
+}
+
+/// Read a single sfnt face, up to 256 tables and 262144 kerning pairs.
+pub fn read(data: Vec(u8)) !alloc -> Result(Face, FontError) { load(data).ok_or(bad()) }
+
+/// Glyph index for a Unicode scalar, or zero for missing characters.
+pub fn Face.glyph(self: Face, code: u32) -> Result(i64, FontError) {
+    let g = lookup(self._cmap, code.to_i64()).ok_or(bad())?
+    if g >= self._count { return .err(bad()) }
+    .ok(g)
+}
+
+/// Horizontal advance of a glyph in font units.
+pub fn Face.advance(self: Face, g: i64) -> Result(i64, FontError) {
+    if g < 0 || g >= self._count { return .err(bad()) }
+    u(self._hmtx, 4 * min(g, self._metrics - 1)).ok_or(bad())
+}
+
+/// Horizontal adjustment between glyphs, zero if absent.
+pub fn Face.kern(self: Face, a: i64, b: i64) -> i64 {
+    if a < 0 || a >= self._count || b < 0 || b >= self._count { return 0 }
+    self._pairs.get(a * 65536 + b) ?? 0
+}
+
+/// Advance for one unshaped line, including kerning. Size is pixels per em.
+pub fn Face.measure(self: Face, text: str, size: f64) -> Result(f64, FontError) {
+    if !(size >= 0.0 && size <= 65535.0) || self.units <= 0 || text.len() > 4194304 { return .err(bad()) }
+    let width = 0.0
+    let prev = -1
+    for i in 0..text.len() {
+        if text.is_boundary(i) {
+            let g = self.glyph(text.code_at(i))?
+            width += (self.advance(g)?+self.kern(prev, g)).to_f64()
+            prev = g
+        }
+    }
+    .ok(width * size / self.units.to_f64())
+}
+
+struct Input { b: Vec(u8), i: i64, end: i64 }
+fn Input.take(mut self: Input, wide: bool) -> Option(i64) {
+    if self.i >= self.end { return .none }
+    let x = self.b.get(self.i)?.to_i64()
+    self.i += 1
+    if !wide { return .some(x) }
+    if self.i >= self.end { return .none }
+    self.i += 1
+    .some(x * 256 + self.b.get(self.i - 1)?.to_i64())
+}
+fn Input.offset(mut self: Input, wide: bool) -> Option(f64) {
+    let n = self.take(wide)?
+    .some((if wide { signed(n) } else if n >= 128 { n - 256 } else { n }).to_f64())
+}
+fn Input.axis(mut self: Input, flags: Vec(i64), mask: i64) !alloc -> Option(Vec(f64)) {
+    let out: Vec(f64) = []
+    let x = 0
+    for f in flags {
+        let positive = (f & (mask * 8)) != 0
+        if (f & mask) != 0 {
+            let d = self.take(false)?
+            x += if positive { d } else { -d }
+        } else if !positive { x += signed(self.take(true)?) }
+        out.push(x.to_f64())
+    }
+    .some(out)
+}
+struct Outline { commands: Vec(svg.Command)=[], left: i64 = 65536 }
+fn middle(p: svg.Point, q: svg.Point) -> svg.Point { svg.Point { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 } }
+
+fn Outline.simple(mut self: Outline, mut r: Input, n: i64, m: svg.Matrix) !alloc -> Option(bool) {
+    let ends: Vec(i64) = []
+    let count = 0
+    for _i in 0..n {
+        let next = r.take(true)?+1
+        if next <= count || next > self.left { return .none }
+        ends.push(next)
+        count = next
+    }
+    self.left -= count
+    let skip = r.take(true)?
+    r.i += skip
+    let flags: Vec(i64) = []
+    while flags.len() < count {
+        let f = r.take(false)?
+        let repeat = if (f & 8) != 0 { r.take(false)? } else { 0 }
+        if flags.len() + repeat >= count { return .none }
+        for _j in 0..repeat + 1 { flags.push(f) }
+    }
+    let xs = r.axis(flags, 2)?
+    let ys = r.axis(flags, 4)?
+    let start = 0
+    for end in ends {
+        let last = m.apply(svg.Point { x: xs[end - 1], y: ys[end - 1] })
+        let first = m.apply(svg.Point { x: xs[start], y: ys[start] })
+        let on = flags[start] % 2 == 1
+        let initial = if on { first } else if flags[end - 1] % 2 == 1 { last } else { middle(last, first) }
+        self.commands.push(.move(initial))
+        let pending = false
+        let control = initial
+        let i = if on { start + 1 } else { start }
+        while i < end {
+            let p = m.apply(svg.Point { x: xs[i], y: ys[i] })
+            if flags[i] % 2 == 1 {
+                if pending { self.commands.push(.quad(control, p)) } else { self.commands.push(.line(p)) }
+                pending = false
+            } else {
+                if pending { self.commands.push(.quad(control, middle(control, p))) }
+                control = p
+                pending = true
+            }
+            i += 1
+        }
+        if pending { self.commands.push(.quad(control, initial)) }
+        self.commands.push(.close)
+        start = end
+    }
+    .some(true)
+}
+
+fn Outline.add(mut self: Outline, f: Face, g: i64, m: svg.Matrix, depth: i64) !alloc -> Option(bool) {
+    if depth > 16 || self.left <= 0 || g >= f._count { return .none }
+    self.left -= 1
+    let start = f._offsets.get(g)?
+    let end = f._offsets.get(g + 1)?
+    if start == end { return .some(true) }
+    if end - start < 10 { return .none }
+    let n = signed(u(f._glyf, start)?)
+    let r = Input { b: f._glyf, i: start + 10, end }
+    if n == 0 { return .some(true) }
+    if n > 0 { return self.simple(mut r, n, m) }
+    if n != -1 { return .none }
+    while true {
+        let flags = r.take(true)?
+        let id = r.take(true)?
+        if (flags & 2) == 0 || (flags & 2048) != 0 { return .none }
+        let wide = flags % 2 == 1
+        let dx = r.offset(wide)?
+        let dy = r.offset(wide)?
+        let p = m.apply(svg.Point { x: dx, y: dy })
+        let a = 1.0
+        let b = 0.0
+        let c = 0.0
+        let d = 1.0
+        if (flags & 136) != 0 || (flags & 64) != 0 {
+            a = r.offset(true)?/16384.0
+            if (flags & 128) != 0 {
+                b = r.offset(true)?/16384.0
+                c = r.offset(true)?/16384.0
+            }
+            d = if (flags & 8) != 0 { a } else { r.offset(true)?/16384.0 }
+        }
+        let t = svg.Matrix { a: m.a * a + m.c * b, b: m.b * a + m.d * b, c: m.a * c + m.c * d, d: m.b * c + m.d * d, e: p.x, f: p.y }
+        let _ = self.add(f, id, t, depth + 1)?
+        if (flags & 32) == 0 { break }
+    }
+    .some(true)
+}
+
+/// Absolute SVG commands in screen coordinates, beginning at the given baseline.
+/// At most 65536 points and components, 16 nested composites. No scaled offsets.
+pub fn Face.outline(self: Face, text: str, size: f64, origin: svg.Point) !alloc -> Result(Vec(svg.Command), FontError) {
+    if !(size >= 0.0 && size <= 65535.0) || self.units <= 0 || text.len() > 262144 { return .err(bad()) }
+    let out = Outline {}
+    let scale = size / self.units.to_f64()
+    let x = origin.x
+    let prev = -1
+    for i in 0..text.len() {
+        if !text.is_boundary(i) { continue }
+        let g = self.glyph(text.code_at(i))?
+        x += scale * self.kern(prev, g).to_f64()
+        let m = svg.Matrix { a: scale, d: -scale, e: x, f: origin.y }
+        let _ = out.add(self, g, m, 0).ok_or(bad())?
+        x += scale * self.advance(g)?.to_f64()
+        prev = g
+    }
+    .ok(out.commands)
+}
+
+/// Paint a line at the baseline using the SVG renderer and its size limits.
+pub fn Face.draw(self: Face, mut canvas: image.Image, text: str, size: f64, origin: svg.Point, ink: color.Color) !alloc -> Result(unit, FontError) {
+    let commands = self.outline(text, size, origin)?
+    let s = svg.write(canvas.width, canvas.height, [svg.Item { shape: .path(commands), fill: ink.css() }]).map_err(|e| FontError { message: e.message })?
+    let layer = svg.paint(s, canvas.width, canvas.height).map_err(|e| FontError { message: e.message })?
+    canvas.blend(layer, 0, 0).map_err(|e| FontError { message: e.message })
+}
+
+test "malformed tables" (data: Vec(u8)) {
+    let _ = read(data)
+    let _ = lookup(data, 65)
+}
+
+test "format 12 group" {
+    let b: Vec(u8) = [0, 12, 0, 0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 3, 0, 0, 0, 7]
+    assert_eq(lookup(b, 65537), .some(8))
+    assert_eq(lookup(b, 65540), .some(0))
+}

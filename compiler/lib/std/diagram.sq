@@ -1,0 +1,295 @@
+/// A subset of Mermaid flowchart and sequenceDiagram syntax, rendered as SVG 2.
+/// Use flowchart or graph TD, TB, BT, LR or RL. Nodes A, A[label], A(round)
+/// and A{decision}. Chain -->, ---, -.-> or ==> with optional |label|.
+/// Sequence participants can use "participant A as Alice". Messages use ->>,
+/// -->>, -> or --> and a colon. One statement per line. %% starts a comment line.
+/// No directives, subgraphs, styles, HTML labels, links, notes, activation,
+/// loops, branching blocks or other diagram kinds. Edges may cross or overlap.
+/// ```squid
+/// import "std/diagram"
+/// fn main() !io !alloc -> Result(unit) {
+///     print(diagram.render("flowchart LR\nA[Start] --> B{Done?}")?)
+///     .ok
+/// }
+/// ```
+
+//! Mermaid subset with layered placement and sequence lifelines.
+import "std/html"
+import "std/unicode"
+
+/// One-based input line and reason for rejection.
+pub struct DiagramError { line: i64, message: str }
+/// Includes the source line.
+pub fn DiagramError.show(self: DiagramError) !alloc -> str { "diagram line ${self.line}: ${self.message}" }
+
+struct Node { label: str, shape: str="", level: i64 = 0, slot: i64 = 0, x: i64 = 0, y: i64 = 0, degree: i64 = 0, edges: Vec(i64)=[] }
+struct Edge { a: i64, b: i64, arrow: str, label: str }
+struct Chart {
+    line: i64 = 1, dir: str="", nodes: Vec(Node)=[], edges: Vec(Edge)=[]
+    ids: HashMap(str, i64), width: i64 = 112, gap: i64 = 76
+}
+fn Chart.bad(self: Chart) -> DiagramError {
+    DiagramError { line: self.line, message:"invalid or unsupported diagram statement"}
+}
+
+fn Chart.node(mut self: Chart, id: str, label: str, shape: str) !alloc -> Result(i64, DiagramError) {
+    if id.is_empty() || id.len() > 128 || label.len() > 512 { return .err(self.bad()) }
+    for c in id.bytes() {
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return .err(self.bad()) }
+    }
+    let title = if label == "" { id } else { label }
+    let w = unicode.width(title) * 9 + 36
+    self.width = max(self.width, if shape == "{" { w * 2 } else { w })
+    if let .some(i) = self.ids.get(id) {
+        if label != "" {
+            self.nodes[i].label = title
+            self.nodes[i].shape = shape
+        }
+        return .ok(i)
+    }
+    let i = self.nodes.len()
+    if i >= 256 { return .err(self.bad()) }
+    self.nodes.push(Node { label: title, shape })
+    self.ids[id] = i
+    .ok(i)
+}
+fn Chart.edge(mut self: Chart, a: i64, b: i64, arrow: str, label: str) !alloc -> Result(unit, DiagramError) {
+    if self.edges.len() >= 1024 || label.len() > 512 { return .err(self.bad()) }
+    self.gap = max(self.gap, unicode.width(label) * 9 + 32)
+    self.edges.push(Edge { a, b, arrow, label })
+    if a != b {
+        self.nodes[a].edges.push(b)
+        self.nodes[b].degree += 1
+    }
+    .ok
+}
+
+fn Chart.sequence(mut self: Chart, s: str) !alloc -> Result(unit, DiagramError) {
+    for prefix in ["participant ","actor "] {
+        if let .some(rest) = s.strip_prefix(prefix) {
+            if let .some(parts) = rest.split_once(" as ") {
+                let _ = self.node(parts.before.trim(), parts.after.trim(),"")?
+            } else { let _ = self.node(rest.trim(),"","")? }
+            return .ok
+        }
+    }
+    let parts = s.split_once(":").ok_or(self.bad())?
+    for arrow in ["-->>","->>","-->","->"] {
+        if let .some(pair) = parts.before.split_once(arrow) {
+            let a = self.node(pair.before.trim(),"","")?
+            let b = self.node(pair.after.trim(),"","")?
+            return self.edge(a, b, arrow, parts.after.trim())
+        }
+    }
+    .err(self.bad())
+}
+
+fn Chart.flow(mut self: Chart, s: str) !alloc -> Result(unit, DiagramError) {
+    let pos = 0
+    let prev = -1
+    let arrow = ""
+    let caption = ""
+    while pos < s.len() {
+        let start = pos
+        while pos < s.len() {
+            let c = s.byte(pos)
+            if c == 32 || c == 9 || c == '[' || c == '(' || c == '{' || c == '-' || c == '=' { break }
+            pos += 1
+        }
+        let id = s[start..pos]
+        let label = ""
+        let shape = ""
+        if pos < s.len() && (s.byte(pos) == '[' || s.byte(pos) == '(' || s.byte(pos) == '{') {
+            shape = s[pos..pos + 1]
+            let close = match shape { "[" => "]", "(" => ")", _ => "}" }
+            let end = s.find_from(close, pos + 1).ok_or(self.bad())?
+            label = s[pos + 1..end].trim()
+            if label.len() >= 2 && label.starts_with("\"") && label.ends_with("\"") { label = label[1..label.len() - 1] }
+            pos = end + 1
+        }
+        let i = self.node(id, label, shape)?
+        if prev >= 0 { self.edge(prev, i, arrow, caption)? }
+        prev = i
+        while pos < s.len() && (s.byte(pos) == 32 || s.byte(pos) == 9) { pos += 1 }
+        if pos == s.len() { return .ok }
+        arrow = ""
+        for token in ["-.->","-->","---","==>"] {
+            if s[pos..].starts_with(token) {
+                arrow = token
+                pos += token.len()
+                break
+            }
+        }
+        if arrow == "" { return .err(self.bad()) }
+        while pos < s.len() && (s.byte(pos) == 32 || s.byte(pos) == 9) { pos += 1 }
+        caption = ""
+        if pos < s.len() && s.byte(pos) == '|' {
+            let end = s.find_from("|", pos + 1).ok_or(self.bad())?
+            caption = s[pos + 1..end]
+            pos = end + 1
+            while pos < s.len() && (s.byte(pos) == 32 || s.byte(pos) == 9) { pos += 1 }
+        }
+    }
+    .err(self.bad())
+}
+
+fn label(x: i64, y: i64, s: str) !alloc -> str {
+    "<text x='${x}' y='${y+5}' text-anchor='middle' fill='#182841' stroke='none'>${html.escape(s)}</text>"
+}
+fn box(n: Node, w: i64) !alloc -> str {
+    let x = n.x - w / 2
+    let y = n.y - 24
+    let body = if n.shape == "{" {
+        "<path d='M${x} ${n.y}L${n.x} ${y-8}L${x+w} ${n.y}L${n.x} ${y+56}Z'/>"
+    } else {
+        let radius = if n.shape == "(" { 24 } else { 5 }
+        "<rect x='${x}' y='${y}' width='${w}' height='48' rx='${radius}'/>"
+    }
+    body + label(n.x, n.y, n.label)
+}
+fn start(w: i64, h: i64) !alloc -> str {
+    "<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}' font-family='sans-serif' font-size='14' fill='#edf4ff' stroke='#375985' stroke-width='1.5'><defs><marker id='tip' viewBox='0 0 10 10' refX='10' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 0L10 5L0 10Z' stroke='none' fill='#375985'/></marker></defs>"
+}
+fn connector(path: str, arrow: str) !alloc -> str {
+    let attrs = if arrow == "---" { "" } else { " marker-end='url(#tip)'" }
+    if arrow == "-.->" || arrow == "-->>" { attrs += " stroke-dasharray='5 4'" }
+    if arrow == "==>" { attrs += " stroke-width='3'" }
+    "<path fill='none' d='${path}'${attrs}/>"
+}
+fn Chart.timeline(self: Chart) !alloc -> str {
+    let step = self.width + self.gap
+    let end = 92 + 68 * self.edges.len()
+    let out = start(step * self.nodes.len() + self.gap + 64, end + 20)
+    for i, n in self.nodes {
+        let node = n
+        node.x = 32 + i * step + self.width / 2
+        node.y = 44
+        out += box(node, self.width)
+        out += "<path stroke-dasharray='4 4' d='M${node.x} 68V${end}'/>"
+    }
+    for i, e in self.edges {
+        let x = 32 + e.a * step + self.width / 2
+        let y = 108 + 68 * i
+        let dest = 32 + e.b * step + self.width / 2
+        if x == dest {
+            out += connector("M${x} ${y}h38v24h-38", e.arrow)
+            out += label(x + self.gap / 2, y - 14, e.label)
+        } else {
+            out += connector("M${x} ${y}H${dest}", e.arrow)
+            out += label((x + dest) / 2, y - 14, e.label)
+        }
+    }
+    out+"</svg>"
+}
+
+// Longest path ranks, breaking a cycle at the first remaining node.
+fn Chart.layout(mut self: Chart) !alloc -> str {
+    let n = self.nodes.len()
+    let pending: Vec(i64) = []
+    let counts = Vec.filled(n, 0)
+    let levels = 0
+    let widest = 0
+    for i in 0..n { if self.nodes[i].degree == 0 { pending.push(i) } }
+    let next = 0
+    for _i in 0..n {
+        if pending.is_empty() {
+            while next < n && self.nodes[next].degree < 0 { next += 1 }
+            if next == n { break }
+            pending.push(next)
+        }
+        let id = pending.pop() ?? 0
+        self.nodes[id].degree = -1
+        let rank = self.nodes[id].level
+        self.nodes[id].slot = counts[rank]
+        counts[rank] += 1
+        levels = max(levels, rank + 1)
+        widest = max(widest, counts[rank])
+        for j in 0..self.nodes[id].edges.len() {
+            let child = self.nodes[id].edges[j]
+            if self.nodes[child].degree <= 0 { continue }
+            self.nodes[child].degree -= 1
+            self.nodes[child].level = max(self.nodes[child].level, rank + 1)
+            if self.nodes[child].degree == 0 { pending.push(child) }
+        }
+    }
+    let horizontal = self.dir == "LR" || self.dir == "RL"
+    let reverse = self.dir == "BT" || self.dir == "RL"
+    let dx = self.width + self.gap
+    let dy = 136
+    let w = (if horizontal { levels } else { widest }) * dx + 96
+    let h = (if horizontal { widest } else { levels }) * dy + 48
+    for i in 0..n {
+        let rank = self.nodes[i].level
+        let main = if reverse { levels - 1 - rank } else { rank }
+        let cross = 2 * self.nodes[i].slot + widest - counts[rank]
+        self.nodes[i].x = 24 + dx / 2 + (if horizontal { main * dx } else { cross * dx / 2 })
+        self.nodes[i].y = 24 + dy / 2 + (if horizontal { cross * dy / 2 } else { main * dy })
+    }
+    let out = start(w, h)
+    for e in self.edges {
+        let a = self.nodes[e.a]
+        let b = self.nodes[e.b]
+        let x = (a.x + b.x) / 2
+        let y = (a.y + b.y) / 2
+        let path = ""
+        if e.a == e.b {
+            let right = a.x + self.width / 2
+            path = "M${right} ${a.y}h28v-48H${a.x}V${a.y-32}"
+            y -= 60
+        } else if horizontal {
+            let sign = if a.x < b.x { 1 } else { -1 }
+            path = "M${a.x+sign*self.width/2} ${a.y}H${x}V${b.y}H${b.x-sign*self.width/2}"
+            y -= 12
+        } else {
+            let sign = if a.y < b.y { 1 } else { -1 }
+            let from_y = a.y + sign * (if a.shape == "{" { 32 } else { 24 })
+            let to_y = b.y - sign * (if b.shape == "{" { 32 } else { 24 })
+            path = "M${a.x} ${from_y}V${y}H${b.x}V${to_y}"
+            x += 10 + unicode.width(e.label) * 4
+            y -= 12
+        }
+        out += connector(path, e.arrow)
+        if e.label != "" { out += label(x, y, e.label) }
+    }
+    for node in self.nodes { out += box(node, self.width) }
+    out+"</svg>"
+}
+
+/// Render at most 64 KiB, 256 nodes and 1024 edges. ASCII identifiers up to
+/// 128 bytes with letters, digits or underscores. Plain labels up to 512 bytes.
+pub fn render(text: str) !alloc -> Result(str, DiagramError) {
+    let chart = Chart { ids: HashMap.new() }
+    if text.len() > 65536 { return .err(chart.bad()) }
+    for i, line in text.lines() {
+        chart.line = i + 1
+        let s = line.trim()
+        if s == "" || s.starts_with("%%") { continue }
+        for ch in s.chars() {
+            let code = ch.code_at(0)
+            if code < 32 && code != 9 || code == 65534 || code == 65535 { return .err(chart.bad()) }
+        }
+        if chart.dir == "" {
+            match s.words() {
+                ["sequenceDiagram"] => { chart.dir = "seq" }
+                [kind, d] if (kind == "graph" || kind == "flowchart") && ["TD","TB","BT","LR","RL"].contains(d) => { chart.dir = d }
+                _ => return .err(chart.bad())
+            }
+        } else if chart.dir == "seq" { chart.sequence(s)? }
+        else { chart.flow(s.strip_suffix(";") ?? s)? }
+    }
+    if chart.nodes.is_empty() { return .err(chart.bad()) }
+    .ok(if chart.dir == "seq" { chart.timeline() } else { chart.layout() })
+}
+
+test "cycles and labels" {
+    let s = render("flowchart TD\nA[<one>] -->|yes| B{two} --> A")?
+    assert(s.contains("&lt;one&gt;"))
+    assert(s.contains(">yes<"))
+    let seq = render("sequenceDiagram\nparticipant A as Me\nA->>B: Hi\nB-->>A: OK")?
+    assert(seq.contains(">Me<"))
+    assert(render("graph LR\nA -->").is_err())
+}
+test "bad syntax" (s: str) {
+    let _ = render("graph TD\n"+s)
+    let _ = render("sequenceDiagram\n"+s)
+}

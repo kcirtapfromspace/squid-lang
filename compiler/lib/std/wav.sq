@@ -1,0 +1,170 @@
+/// RIFF WAVE (Microsoft Multimedia Programming Interface and Data
+/// Specifications 1.0), PCM and IEEE float. Little endian, interleaved.
+/// No RF64, compressed formats, multiple data chunks or WAVE_FORMAT_EXTENSIBLE.
+/// ```squid
+/// import "std/wav"
+/// fn main() !alloc -> Result(unit) {
+///     let _ = wav.write(wav.Clip { samples: [0.0, 0.5] }, .pcm16)?
+///     .ok
+/// }
+/// ```
+
+//! RIFF WAVE and IEEE 754 binary32 and binary64.
+import "std/bytes"
+
+/// Samples in frame order, nominally -1..1. Each frame has channels values.
+pub struct Clip { rate: i64 = 44100, channels: i64 = 1, samples: Vec(f64) }
+/// PCM8 is unsigned. Other PCM formats are signed.
+pub enum Format { pcm8, pcm16, pcm24, pcm32, float32, float64 }
+/// Malformed file, unsupported encoding or sample out of range.
+pub struct WavError { message: str }
+/// Reason for failure.
+pub fn WavError.show(self: WavError) -> str { self.message }
+fn bad() -> WavError { WavError { message:"invalid or unsupported WAVE file"} }
+fn valid(rate: i64, channels: i64) -> bool { rate >= 1 && rate <= 768000 && channels >= 1 && channels <= 32 }
+fn le16(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u16_le(b, i)?.to_i64()) }
+fn le32(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u32_le(b, i)?.to_i64()) }
+
+fn widen(x: u32) -> Option(f64) {
+    let exp = (x >> 23) & 255
+    if exp == 255 { return .none }
+    let sign = (x.to_u64() >> 31) << 63
+    let frac = x & 8388607
+    if exp == 0 {
+        let value = frac.to_f64() * 1.401298464324817e-45
+        return .some(if sign == 0 { value } else { -value })
+    }
+    .some(f64.from_bits(sign | ((exp.to_u64() + 896) << 52) | (frac.to_u64() << 29)))
+}
+
+// Round a binary64 significand to nearest, ties to even.
+fn narrow(x: f64) -> Option(u32) {
+    let bits = x.to_bits()
+    let sign = ((bits >> 63) << 31).to_u32()
+    let exp = ((bits >> 52) & 2047).to_i64() - 896
+    if exp >= 255 { return .none }
+    if exp < -23 { return .some(sign) }
+    let shift = (29 + max(0, 1 - exp)).to_u8()
+    let mant = (bits & 0xfffffffffffff) | 0x10000000000000
+    let half: u64 = 1 << (shift - 1)
+    let m = (mant + half - 1 + ((mant >> shift) & 1)) >> shift
+    let rounded = (max(0, exp - 1).to_u32() << 23) + m.to_u32()
+    if rounded >= 0x7f800000 { return .none }
+    .some(sign | rounded)
+}
+
+fn scale(n: i64) -> i64 { match n { 1 => 128, 2 => 32768, 3 => 8388608, _ => 2147483648 } }
+fn decode(b: Vec(u8)) !alloc -> Option(Clip) {
+    if b.len() > 68157440 || le32(b, 0)? != 0x46464952 || le32(b, 4)? != b.len() - 8 || le32(b, 8)? != 0x45564157 { return .none }
+    let i = 12
+    let rate = 0
+    let channels = 0
+    let n = 0
+    let float = false
+    let start = -1
+    let size = 0
+    while i < b.len() {
+        let id = le32(b, i)?
+        let len = le32(b, i + 4)?
+        i += 8
+        if len > b.len() - i { return .none }
+        if id == 0x20746d66 {
+            if len < 16 || rate != 0 { return .none }
+            let tag = le16(b, i)?
+            channels = le16(b, i + 2)?
+            rate = le32(b, i + 4)?
+            if !valid(rate, channels) || tag != 1 && tag != 3 { return .none }
+            float = tag == 3
+            let bits = le16(b, i + 14)?
+            n = bits / 8
+            if bits % 8 != 0 || (if float { n != 4 && n != 8 } else { n < 1 || n > 4 }) { return .none }
+            if le16(b, i + 12)? != channels * n || le32(b, i + 8)? != rate * channels * n { return .none }
+        } else if id == 0x61746164 {
+            if start >= 0 || rate == 0 { return .none }
+            start = i
+            size = len
+        }
+        i += len
+        if i < b.len() { i += len % 2 }
+    }
+    if start < 0 || n < 1 || channels < 1 || size % (channels * n) != 0 || size / n > 8388608 { return .none }
+    let samples: Vec(f64) = []
+    let unit_size = scale(n)
+    for j in 0..size / n {
+        let pos = start + j * n
+        if float {
+            let x = if n == 4 { widen(bytes.read_u32_le(b, pos)?)? } else { f64.from_bits(bytes.read_u64_le(b, pos)?) }
+            if !x.is_finite() { return .none }
+            samples.push(x)
+        } else {
+            let x = 0
+            for k in 0..n { x = x * 256 + b[pos + n - 1 - k].to_i64() }
+            if n == 1 { x -= 128 } else if x >= unit_size { x -= 2 * unit_size }
+            samples.push(x.to_f64() / unit_size.to_f64())
+        }
+    }
+    .some(Clip { rate, channels, samples })
+}
+
+/// Read up to 65 MiB, 8388608 finite samples, 1..32 channels and 1..768000 Hz.
+pub fn read(data: Vec(u8)) !alloc -> Result(Clip, WavError) { decode(data).ok_or(bad()) }
+
+/// Write with the same limits as read. PCM clips and rounds to nearest,
+/// halfway away from zero. Nonfinite values and float overflow are errors.
+pub fn write(clip: Clip, format: Format) !alloc -> Result(Vec(u8), WavError) {
+    let count = clip.samples.len()
+    let channels = clip.channels
+    if !valid(clip.rate, channels) || count > 8388608 || count % channels != 0 { return .err(bad()) }
+    let float = format == .float32 || format == .float64
+    let n: i64 = match format { .pcm8 => 1, .pcm16 => 2, .pcm24 => 3, .pcm32 | .float32 => 4, .float64 => 8 }
+    let size = n * count
+    let extra = if float { 14 } else { 0 }
+    let out = "RIFF".bytes()
+    bytes.put_u32_le(mut out, (36 + extra + size + size % 2).to_u32())
+    out.extend("WAVEfmt ".bytes())
+    bytes.put_u32_le(mut out, if float { 18 } else { 16 })
+    bytes.put_u16_le(mut out, if float { 3 } else { 1 })
+    bytes.put_u16_le(mut out, channels.to_u16())
+    bytes.put_u32_le(mut out, clip.rate.to_u32())
+    bytes.put_u32_le(mut out, (clip.rate * channels * n).to_u32())
+    bytes.put_u16_le(mut out, (channels * n).to_u16())
+    bytes.put_u16_le(mut out, (8 * n).to_u16())
+    if float {
+        bytes.put_u16_le(mut out, 0)
+        out.extend("fact".bytes())
+        bytes.put_u32_le(mut out, 4)
+        bytes.put_u32_le(mut out, (count / channels).to_u32())
+    }
+    out.extend("data".bytes())
+    bytes.put_u32_le(mut out, size.to_u32())
+    let limit = scale(n)
+    for x in clip.samples {
+        if !x.is_finite() { return .err(bad()) }
+        if format == .float32 {
+            let bits = narrow(x).ok_or(bad())?
+            bytes.put_u32_le(mut out, bits)
+        } else if format == .float64 { bytes.put_u64_le(mut out, x.to_bits()) }
+        else {
+            let v = (min(1.0, max(-1.0, x)) * limit.to_f64()).round().to_i64()
+            v = min(limit - 1, v)
+            if n == 1 { v += 128 }
+            let bits = v.wrap_u32()
+            for k in 0..n { out.push((bits >> (8 * k).to_u8()).wrap_u8()) }
+        }
+    }
+    if size % 2 == 1 { out.push(0) }
+    .ok(out)
+}
+
+test "PCM endpoints and padding" {
+    let c = Clip { samples: [-1.0, 0.0, 1.0] }
+    let b = write(c, .pcm8)?
+    assert_eq(b[44..], [0, 128, 255, 0])
+    assert_eq(read(b)?.samples, [-1.0, 0.0, 0.9921875])
+    for i in 0..b.len() { assert(read(b[..i]).is_err()) }
+    assert_eq(read(write(c, .float32)?)?, c)
+}
+test "float bits" (x: u32) {
+    if let .some(v) = widen(x) { assert_eq(narrow(v), .some(x)) }
+}
+test "corrupt input" (b: Vec(u8)) { let _ = read(b) }

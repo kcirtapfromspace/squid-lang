@@ -1,0 +1,199 @@
+/// Sample processing for std/wav clips. One-pole RC filters, linear ADSR
+/// and the radix-two Cooley–Tukey transform. No playback or device access.
+/// ```squid
+/// import "std/audio"
+/// fn main() !alloc -> Result(unit) {
+///     let _ = audio.source(.sine, 1024, audio.Options {})?
+///     .ok
+/// }
+/// ```
+
+//! Discrete-time signal processing.
+import "std/math"
+import "std/rand"
+import "std/wav"
+
+/// Invalid signal, parameters or size.
+pub struct AudioError { message: str }
+/// Cause of failure.
+pub fn AudioError.show(self: AudioError) -> str { self.message }
+fn bad() -> AudioError { AudioError { message:"invalid audio parameters or sample limit exceeded" } }
+fn valid(c: wav.Clip) -> bool
+    ensures !result || (c.rate >= 1 && c.rate <= 768000 && c.channels >= 1 && c.channels <= 32 && c.samples.len() <= 8388608)
+{
+    if c.rate < 1 || c.rate > 768000 || c.channels < 1 || c.channels > 32 || c.samples.len() > 8388608 || c.samples.len() % c.channels != 0 { return false }
+    for x in c.samples { if !x.is_finite() { return false } }
+    true
+}
+fn finish(clip: wav.Clip) -> Result(wav.Clip, AudioError) {
+    if valid(clip) { .ok(clip) } else { .err(bad()) }
+}
+
+/// Oscillator waveform or seeded white noise.
+pub enum Wave { sine, saw, square, noise }
+/// Sample rate and frequency in Hz. Phase starts at zero.
+pub struct Options { rate: i64 = 44100, hz: f64 = 440.0, seed: u64 = 0 }
+/// Generate mono samples in -1..1. Saw and square are not band limited.
+/// Rates 1..768000 Hz and at most 8388608 finite samples throughout.
+pub fn source(wave: Wave, frames: i64, o: Options) !alloc -> Result(wav.Clip, AudioError) {
+    if frames < 0 || frames > 8388608 || o.rate < 1 || o.rate > 768000 { return .err(bad()) }
+    let step = o.hz / o.rate.to_f64()
+    if wave != .noise && !(step >= 0.0 && step <= 0.5) { return .err(bad()) }
+    let rng = rand.Rng.new(o.seed)
+    let samples: Vec(f64) = []
+    let phase = 0.0
+    for _i in 0..frames {
+        samples.push(match wave {
+            .sine => (math.TAU * phase).sin()
+            .saw => 2.0 * phase - 1.0
+            .square => if phase < 0.5 { 1.0 } else { -1.0 }
+            .noise => (rng.next() >> 11).to_f64() / 4503599627370496.0 - 1.0
+        })
+        phase += step
+        if phase >= 1.0 { phase -= 1.0 }
+    }
+    .ok(wav.Clip { rate: o.rate, samples })
+}
+
+/// Sum aligned clips with matching channels and rate. Shorter clips are
+/// zero-padded. Gain applies to b. Output is not clipped.
+pub fn mix(a: wav.Clip, b: wav.Clip, gain: f64) !alloc -> Result(wav.Clip, AudioError) {
+    if !valid(a) || !valid(b) || a.channels != b.channels || a.rate != b.rate || !gain.is_finite() { return .err(bad()) }
+    let out: Vec(f64) = []
+    for i in 0..max(a.samples.len(), b.samples.len()) {
+        out.push((a.samples.get(i) ?? 0.0) + gain * (b.samples.get(i) ?? 0.0))
+    }
+    finish(wav.Clip { rate: a.rate, channels: a.channels, samples: out })
+}
+
+/// Linear interpolation, holding the last sample. Low-pass before reducing
+/// the rate if the source has energy above the new Nyquist frequency.
+pub fn resample(c: wav.Clip, rate: i64) !alloc -> Result(wav.Clip, AudioError) {
+    if !valid(c) || rate < 1 || rate > 768000 { return .err(bad()) }
+    let n = c.channels
+    let frames = c.samples.len() / n
+    let target = (frames * rate + c.rate / 2) / c.rate
+    if target * n > 8388608 { return .err(bad()) }
+    let samples: Vec(f64) = []
+    for i in 0..target {
+        let j = i * c.rate / rate
+        let t = (i * c.rate % rate).to_f64() / rate.to_f64()
+        let k = min(j + 1, frames - 1)
+        for ch in 0..n { samples.push((1.0 - t) * c.samples[j * n + ch] + t * c.samples[k * n + ch]) }
+    }
+    finish(wav.Clip { rate, channels: n, samples })
+}
+
+/// Durations in frames, sustain level from 0 to 1. Release ends at the last frame.
+pub struct Envelope { attack: i64 = 0, decay: i64 = 0, sustain: f64 = 1.0, release: i64 = 0 }
+/// Apply linear attack, decay, sustain and release. Durations must fit the clip.
+pub fn envelope(c: wav.Clip, e: Envelope) !alloc -> Result(wav.Clip, AudioError) {
+    if !valid(c) { return .err(bad()) }
+    let n = c.samples.len() / c.channels
+    if e.attack < 0 || e.attack > n || e.decay < 0 || e.decay > n - e.attack || e.release < 0 || e.release > n - e.attack - e.decay || !(e.sustain >= 0.0 && e.sustain <= 1.0) { return .err(bad()) }
+    let samples: Vec(f64) = []
+    for i in 0..n {
+        let gain = if i < e.attack { (i + 1).to_f64() / e.attack.to_f64() }
+            else if i < e.attack + e.decay { 1.0 - (1.0 - e.sustain) * (i + 1 - e.attack).to_f64() / e.decay.to_f64() }
+            else if i >= n - e.release { e.sustain * (n - i - 1).to_f64() / e.release.to_f64() }
+            else { e.sustain }
+        for j in 0..c.channels { samples.push(gain * c.samples[i * c.channels + j]) }
+    }
+    .ok(wav.Clip { rate: c.rate, channels: c.channels, samples })
+}
+
+/// Filter response.
+pub enum Filter { low_pass, high_pass }
+/// Exponential smoothing or its complementary residual. Initial state is zero.
+/// Cutoff in Hz, positive and below half the sample rate.
+pub fn filter(c: wav.Clip, kind: Filter, hz: f64) !alloc -> Result(wav.Clip, AudioError) {
+    if !valid(c) || !(hz > 0.0 && hz < c.rate.to_f64() / 2.0) { return .err(bad()) }
+    let state = Vec.filled(c.channels, 0.0)
+    let a = (-math.TAU * hz / c.rate.to_f64()).exp()
+    let samples: Vec(f64) = []
+    for i, x in c.samples {
+        let ch = i % c.channels
+        let y = a * state[ch] + (1.0 - a) * x
+        state[ch] = y
+        samples.push(if kind == .low_pass { y } else { x - y })
+    }
+    finish(wav.Clip { rate: c.rate, channels: c.channels, samples })
+}
+
+/// Cartesian sample or frequency bin.
+pub struct Complex { re: f64, im: f64 = 0.0 }
+/// Forward transform with negative exponent, or normalized inverse.
+/// Length must be a power of two from 1 through 1048576.
+pub fn fft(input: Vec(Complex), inverse: bool) !alloc -> Result(Vec(Complex), AudioError) {
+    let n = input.len()
+    if n == 0 || n > 1048576 || (n & (n - 1)) != 0 { return .err(bad()) }
+    let data = input
+    let j = 0
+    for i in 0..n {
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+        let bit = n / 2
+        while bit > 0 && j >= bit {
+            j -= bit
+            bit /= 2
+        }
+        j += bit
+    }
+    let half = 1
+    while half < n
+        invariant half >= 1 && half <= n
+    {
+        let angle = (if inverse { math.PI } else { -math.PI }) / half.to_f64()
+        let wr = angle.cos()
+        let wi = angle.sin()
+        let base = 0
+        while base < n {
+            let x = 1.0
+            let y = 0.0
+            for k in base..base + half {
+                let a = data[k]
+                let b = data[k + half]
+                let r = b.re * x - b.im * y
+                let t = b.re * y + b.im * x
+                data[k] = Complex { re: a.re + r, im: a.im + t }
+                data[k + half] = Complex { re: a.re - r, im: a.im - t }
+                let next = x * wr - y * wi
+                y = x * wi + y * wr
+                x = next
+            }
+            base += 2 * half
+        }
+        half *= 2
+    }
+    for i in 0..n {
+        if !data[i].re.is_finite() || !data[i].im.is_finite() { return .err(bad()) }
+        if inverse {
+            data[i].re /= n.to_f64()
+            data[i].im /= n.to_f64()
+        }
+    }
+    .ok(data)
+}
+
+test "signal operations" {
+    let c = source(.square, 4, Options { rate: 4, hz: 1.0 })?
+    assert_eq(c.samples, [1.0, 1.0, -1.0, -1.0])
+    assert_eq(resample(c, 8)?.samples[3], 0.0)
+    assert_eq(envelope(c, Envelope { attack: 2, release: 2 })?.samples, [0.5, 1.0, -0.5, 0.0])
+    let low = filter(c, .low_pass, 1.0)?
+    let high = filter(c, .high_pass, 1.0)?
+    let both = mix(low, high, 1.0)?
+    for i, x in c.samples { assert((both.samples[i] - x).abs() < 1.0e-12) }
+}
+test "transform" {
+    let xs = [Complex { re: 1.0 }, Complex { re: 0.0 }]
+    assert_eq(fft(fft(xs, false)?, true)?, xs)
+    assert(fft([], false).is_err())
+}
+test "invalid inputs" (xs: Vec(f64), rate: i64) {
+    let _ = resample(wav.Clip { samples: xs }, rate)
+    let _ = fft(xs.map(|x| Complex { re: x }), false)
+}

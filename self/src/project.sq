@@ -11,10 +11,31 @@ import "./tree"
 
 // In the order used in diagnostics. Core is implicit.
 pub const LIBS = [
-    "fs", "env", "proc", "io", "time", "math", "rand", "path", "bytes", "hash", "log", "gzip", "json",
-    "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal", "diff", "png", "term", "metrics", "lru",
+    "font",
+    "fs", "env", "proc", "io", "time", "math", "rand",
+    "noise",
+    "path",
+    "audio",
+    "bytes", "hash", "log", "gzip",
+    "image",
+    "jpeg",
+    "json",
+    "color",
+    "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal",
+    "diagram",
+    "diff",
+    "pdf",
+    "png",
+    "svg",
+    "syntax",
+    "term", "metrics", "lru",
     "zip", "tar", "cbor", "msgpack", "yaml", "xml", "mail", "cron", "glob",
-    "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+    "toml", "proto",
+    "tui",
+    "unicode",
+    "url", "regex", "explore", "net", "http",
+    "wav",
+    "ws", "sqlite", "postgres", "task", "html", "cli",
 ]
 
 pub struct Project {

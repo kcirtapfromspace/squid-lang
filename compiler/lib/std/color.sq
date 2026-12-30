@@ -1,0 +1,280 @@
+/// sRGB colors, CSS Color 4 and WCAG 2.2 contrast.
+/// Handles named colors, transparent, hex, rgb(a), hsl(a), oklab and oklch.
+/// No expressions, missing components, relative colors or wide gamut profiles.
+/// ```squid
+/// import "std/color"
+/// fn main() !io !alloc -> Result(unit) {
+///     print(color.parse("hsl(120 100% 50%)")?.css())
+///     .ok
+/// }
+/// ```
+
+//! CSS Color 4 conversions and interpolation.
+import "std/bytes"
+import "std/math"
+
+/// Straight sRGB with channels and opacity from zero to one.
+pub struct Color { r: f64, g: f64, b: f64, a: f64 = 1.0 }
+
+/// Three coordinates in the specified space. Hue is in degrees, alpha is straight.
+pub struct Coordinates { x: f64, y: f64, z: f64, a: f64 = 1.0 }
+
+/// RGB triples, H S L, L a b or L C h. Saturation and lightness use 0..1.
+pub enum Space { srgb, linear, hsl, oklab, oklch }
+
+/// Invalid CSS or gradient.
+pub struct ColorError { message: str }
+
+/// Description of the problem.
+pub fn ColorError.show(self: ColorError) -> str { self.message }
+
+fn clip(x: f64) -> f64 {
+    if !(x > 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn angle(h: f64) -> f64 { (h.rem(360.0) + 360.0).rem(360.0) }
+
+fn decode(x: f64) -> f64 {
+    if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+}
+
+fn encode(x: f64) -> f64 {
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+}
+
+fn rgb(r: f64, g: f64, b: f64, a: f64) -> Color {
+    Color { r: clip(r), g: clip(g), b: clip(b), a: clip(a) }
+}
+
+fn cube(x: f64) -> f64 { x * x * x }
+
+fn channel(h: f64, s: f64, l: f64, n: f64) -> f64 {
+    let k = (n + h / 30.0).rem(12.0)
+    l - s * min(l, 1.0 - l) * max(-1.0, min(1.0, min(k - 3.0, 9.0 - k)))
+}
+
+/// Convert to sRGB, clipping out-of-gamut channels.
+pub fn from(space: Space, v: Coordinates) -> Color {
+    match space {
+        .srgb => rgb(v.x, v.y, v.z, v.a)
+        .linear => rgb(encode(v.x), encode(v.y), encode(v.z), v.a)
+        .hsl => {
+            let h = angle(v.x)
+            let s = clip(v.y)
+            let l = clip(v.z)
+            rgb(channel(h, s, l, 0.0), channel(h, s, l, 8.0), channel(h, s, l, 4.0), v.a)
+        }
+        .oklch => {
+            let h = math.radians(angle(v.z))
+            let c = max(v.y, 0.0)
+            from(.oklab, Coordinates { x: v.x, y: c * h.cos(), z: c * h.sin(), a: v.a })
+        }
+        .oklab => {
+            let l = cube(v.x + 0.3963377774 * v.y + 0.2158037573 * v.z)
+            let m = cube(v.x - 0.1055613458 * v.y - 0.0638541728 * v.z)
+            let s = cube(v.x - 0.0894841775 * v.y - 1.2914855480 * v.z)
+            from(.linear, Coordinates {
+                x: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+                y: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+                z: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s, a: v.a
+            })
+        }
+    }
+}
+
+/// Convert this color to the requested space.
+pub fn Color.to(self: Color, space: Space) -> Coordinates {
+    let r = clip(self.r)
+    let g = clip(self.g)
+    let b = clip(self.b)
+    let a = clip(self.a)
+    if space == .srgb { return Coordinates { x: r, y: g, z: b, a } }
+    if space == .hsl {
+        let high = max(max(r, g), b)
+        let low = min(min(r, g), b)
+        let d = high - low
+        let z = (high + low) / 2.0
+        if d == 0.0 { return Coordinates { x: 0.0, y: 0.0, z, a } }
+        let h = if high == r { (g - b) / d } else if high == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+        return Coordinates { x: angle(60.0 * h), y: d / min(high + low, 2.0 - high - low), z, a }
+    }
+    let x = decode(r)
+    let y = decode(g)
+    let z = decode(b)
+    if space == .linear { return Coordinates { x, y, z, a } }
+    let l = (0.4122214708 * x + 0.5363325363 * y + 0.0514459929 * z).pow(1.0 / 3.0)
+    let m = (0.2119034982 * x + 0.6806995451 * y + 0.1073969566 * z).pow(1.0 / 3.0)
+    let s = (0.0883024619 * x + 0.2817188376 * y + 0.6299787005 * z).pow(1.0 / 3.0)
+    let light = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s
+    let u = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s
+    let v = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s
+    if space == .oklab { return Coordinates { x: light, y: u, z: v, a } }
+    Coordinates { x: light, y: math.hypot(u, v), z: angle(math.degrees(v.atan2(u))), a }
+}
+
+fn luminance(c: Color) -> f64 {
+    let v = c.to(.linear)
+    0.2126 * v.x + 0.7152 * v.y + 0.0722 * v.z
+}
+
+/// WCAG contrast ratio from 1 to 21. Composite translucent colors first. Alpha is ignored.
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (max(x, y) + 0.05) / (min(x, y) + 0.05)
+}
+
+fn hue(a: f64, b: f64, t: f64, ca: f64, cb: f64) -> f64 {
+    if ca < 0.0000001 { return b }
+    if cb < 0.0000001 { return a }
+    let d = b - a
+    a + t * (if d > 180.0 { d - 360.0 } else if d < -180.0 { d + 360.0 } else { d })
+}
+
+/// Premultiplied interpolation from a to b. Clamps t to 0..1 and takes the shorter hue arc.
+pub fn mix(a: Color, b: Color, t: f64, space: Space) -> Color {
+    let p = a.to(space)
+    let q = b.to(space)
+    let k = clip(t)
+    let alpha = p.a * (1.0 - k) + q.a * k
+    let w = if alpha == 0.0 { k } else { q.a * k / alpha }
+    let x = if space == .hsl { hue(p.x, q.x, k, p.y, q.y) } else { p.x + (q.x - p.x) * w }
+    let z = if space == .oklch { hue(p.z, q.z, k, p.y, q.y) } else { p.z + (q.z - p.z) * w }
+    from(space, Coordinates { x, y: p.y + (q.y - p.y) * w, z, a: alpha })
+}
+
+/// A point on a gradient from 0 to 1.
+pub struct Stop { at: f64, color: Color }
+
+/// Sample ordered stops. Equal positions give a hard edge. End colors extend outward.
+pub fn gradient(stops: Vec(Stop), t: f64, space: Space) -> Result(Color, ColorError) {
+    if stops.len() == 0 || !t.is_finite() { return .err(ColorError { message: "expected stops and a finite position" }) }
+    let index = 0
+    let last = 0.0
+    for i, stop in stops
+        invariant 0 <= index && index < stops.len()
+    {
+        if !(stop.at >= last && stop.at <= 1.0) { return .err(ColorError { message: "expected ordered stops in 0..1" }) }
+        if stop.at <= t { index = i }
+        last = stop.at
+    }
+    let a = stops[index]
+    if t <= a.at || index == stops.len() - 1 { return .ok(a.color) }
+    let b = stops[index + 1]
+    .ok(mix(a.color, b.color, (t - a.at) / (b.at - a.at), space))
+}
+
+fn octet(x: f64) -> u8 { (clip(x) * 255.0).round().to_u8() }
+
+/// Lowercase CSS hex, with an alpha byte when rounded opacity is below 255.
+pub fn Color.css(self: Color) !alloc -> str {
+    let data = [octet(self.r), octet(self.g), octet(self.b)]
+    let a = octet(self.a)
+    if a != 255 { data.push(a) }
+    "#" + bytes.hex(data)
+}
+
+fn hex(s: str) !alloc -> Option(Color) {
+    let digits = s
+    if s.len() == 3 || s.len() == 4 {
+        digits = ""
+        for ch in s.chars() { digits += ch + ch }
+    }
+    if digits.len() == 6 { digits += "ff" }
+    if digits.len() != 8 { return .none }
+    let .ok(v) = bytes.from_hex(digits) else { return .none }
+    if v.len() != 4 { return .none }
+    .some(rgb(v[0].to_f64() / 255.0, v[1].to_f64() / 255.0, v[2].to_f64() / 255.0, v[3].to_f64() / 255.0))
+}
+
+fn scalar(s: str) !alloc -> Option(f64) {
+    if s.ends_with(".") || s.contains(".e") { return .none }
+    for b in s.bytes() {
+        if (b < '0' || b > '9') && b != '.' && b != '+' && b != '-' && b != 'e' { return .none }
+    }
+    let n = s.to_f64()?
+    if n.abs() > 1.0e30 || !n.is_finite() { return .none }
+    .some(n)
+}
+
+fn value(s: str, scale: f64) !alloc -> Option(f64) {
+    if let .some(v) = s.strip_suffix("%") { return .some(scalar(v)? / 100.0 * scale) }
+    scalar(s)
+}
+
+fn degrees(s: str) !alloc -> Option(f64) {
+    if let .some(v) = s.strip_suffix("grad") { return .some(scalar(v)? * 0.9) }
+    if let .some(v) = s.strip_suffix("rad") { return .some(math.degrees(scalar(v)?)) }
+    if let .some(v) = s.strip_suffix("turn") { return .some(scalar(v)? * 360.0) }
+    scalar(s.strip_suffix("deg") ?? s)
+}
+
+fn read(s: str) !alloc -> Option(Color) {
+    if s == "transparent" { return .some(rgb(0.0, 0.0, 0.0, 0.0)) }
+    if let .some(digits) = s.strip_prefix("#") { return hex(digits) }
+    let .some(parts) = s.split_once("(") else {
+        for b in s.bytes() { if b < 'a' || b > 'z' { return .none } }
+        let key = " " + s + ":"
+        let i = _NAMES.find(key)? + key.len()
+        return hex(_NAMES[i..i + 6])
+    }
+    let body = parts.after.strip_suffix(")")?
+    let legacy = body.contains(",")
+    let fields: Vec(str) = []
+    let alpha = 1.0
+    if legacy {
+        fields = body.split(",").map(|v| v.trim())
+        if fields.len() == 4 { alpha = value(fields.pop()?, 1.0)? }
+    } else if let .some(halves) = body.split_once("/") {
+        fields = halves.before.words()
+        alpha = value(halves.after.trim(), 1.0)?
+    } else { fields = body.words() }
+    let [x, y, z] = fields else { return .none }
+    let a = clip(alpha)
+    match parts.before {
+        "rgb" | "rgba" => {
+            let percent = x.ends_with("%")
+            if legacy && (y.ends_with("%") != percent || z.ends_with("%") != percent) { return .none }
+            .some(rgb(value(x, 255.0)?/255.0, value(y, 255.0)?/255.0, value(z, 255.0)?/255.0, a))
+        }
+        "hsl" | "hsla" => {
+            if !y.ends_with("%") || !z.ends_with("%") { return .none }
+            .some(from(.hsl, Coordinates { x: degrees(x)?, y: value(y, 1.0)?, z: value(z, 1.0)?, a }))
+        }
+        "oklab" | "oklch" if !legacy => {
+            let polar = parts.before == "oklch"
+            let v = Coordinates { x: clip(value(x, 1.0)?), y: value(y, 0.4)?, z: if polar { degrees(z)? } else { value(z, 0.4)? }, a }
+            .some(from(if polar { Space.oklch } else { Space.oklab }, v))
+        }
+        _ => .none
+    }
+}
+
+/// Read one color, up to 1024 bytes and component magnitudes up to 1e30.
+/// HSL requires percentages for saturation and lightness. Angles accept deg, rad, grad and turn.
+pub fn parse(text: str) !alloc -> Result(Color, ColorError) {
+    if text.len() > 1024 { return .err(ColorError { message: "CSS color exceeds 1024 bytes" }) }
+    read(text.trim().lower()).ok_or(ColorError { message: "invalid or unsupported CSS color" })
+}
+
+test "CSS Color 4 and WCAG" {
+    assert_eq(parse("rebeccapurple")?.css(), "#663399")
+    assert_eq(parse("hsl(.5turn 100% 50% / 50%)")?.css(), "#00ffff80")
+    assert_eq(parse("rgb(255, 0, 0)")?.css(), "#ff0000")
+    assert_eq(parse("oklab(62.7955% .22486 .12585)")?.css(), "#ff0000")
+    let black = parse("#000")?
+    let white = parse("#fff")?
+    assert_eq(contrast(black, white), 21.0)
+    assert_eq(mix(black, white, 0.5, .linear).css(),"#bcbcbc")
+    assert_eq(gradient([Stop { at: 0.0, color: black }, Stop { at: 1.0, color: white }], 0.5, .srgb)?.css(),"#808080")
+    for s in ["#ggg","rgb(1, 2 3)", "rgb(1 2 3 /)", "hsl(50,0,0)", "red:blue"] {
+        assert(parse(s).is_err())
+    }
+}
+
+test "CSS round trip" (s: str) {
+    if let .ok(c) = parse(s) { assert_eq(parse(c.css())?.css(), c.css()) }
+}
+
+// Generated by tools/color_names.py
+const _NAMES = " aliceblue:f0f8ff antiquewhite:faebd7 aqua:00ffff aquamarine:7fffd4 azure:f0ffff beige:f5f5dc bisque:ffe4c4 black:000000 blanchedalmond:ffebcd blue:0000ff blueviolet:8a2be2 brown:a52a2a burlywood:deb887 cadetblue:5f9ea0 chartreuse:7fff00 chocolate:d2691e coral:ff7f50 cornflowerblue:6495ed cornsilk:fff8dc crimson:dc143c cyan:00ffff darkblue:00008b darkcyan:008b8b darkgoldenrod:b8860b darkgray:a9a9a9 darkgreen:006400 darkgrey:a9a9a9 darkkhaki:bdb76b darkmagenta:8b008b darkolivegreen:556b2f darkorange:ff8c00 darkorchid:9932cc darkred:8b0000 darksalmon:e9967a darkseagreen:8fbc8f darkslateblue:483d8b darkslategray:2f4f4f darkslategrey:2f4f4f darkturquoise:00ced1 darkviolet:9400d3 deeppink:ff1493 deepskyblue:00bfff dimgray:696969 dimgrey:696969 dodgerblue:1e90ff firebrick:b22222 floralwhite:fffaf0 forestgreen:228b22 fuchsia:ff00ff gainsboro:dcdcdc ghostwhite:f8f8ff gold:ffd700 goldenrod:daa520 gray:808080 green:008000 greenyellow:adff2f grey:808080 honeydew:f0fff0 hotpink:ff69b4 indianred:cd5c5c indigo:4b0082 ivory:fffff0 khaki:f0e68c lavender:e6e6fa lavenderblush:fff0f5 lawngreen:7cfc00 lemonchiffon:fffacd lightblue:add8e6 lightcoral:f08080 lightcyan:e0ffff lightgoldenrodyellow:fafad2 lightgray:d3d3d3 lightgreen:90ee90 lightgrey:d3d3d3 lightpink:ffb6c1 lightsalmon:ffa07a lightseagreen:20b2aa lightskyblue:87cefa lightslategray:778899 lightslategrey:778899 lightsteelblue:b0c4de lightyellow:ffffe0 lime:00ff00 limegreen:32cd32 linen:faf0e6 magenta:ff00ff maroon:800000 mediumaquamarine:66cdaa mediumblue:0000cd mediumorchid:ba55d3 mediumpurple:9370db mediumseagreen:3cb371 mediumslateblue:7b68ee mediumspringgreen:00fa9a mediumturquoise:48d1cc mediumvioletred:c71585 midnightblue:191970 mintcream:f5fffa mistyrose:ffe4e1 moccasin:ffe4b5 navajowhite:ffdead navy:000080 oldlace:fdf5e6 olive:808000 olivedrab:6b8e23 orange:ffa500 orangered:ff4500 orchid:da70d6 palegoldenrod:eee8aa palegreen:98fb98 paleturquoise:afeeee palevioletred:db7093 papayawhip:ffefd5 peachpuff:ffdab9 peru:cd853f pink:ffc0cb plum:dda0dd powderblue:b0e0e6 purple:800080 rebeccapurple:663399 red:ff0000 rosybrown:bc8f8f royalblue:4169e1 saddlebrown:8b4513 salmon:fa8072 sandybrown:f4a460 seagreen:2e8b57 seashell:fff5ee sienna:a0522d silver:c0c0c0 skyblue:87ceeb slateblue:6a5acd slategray:708090 slategrey:708090 snow:fffafa springgreen:00ff7f steelblue:4682b4 tan:d2b48c teal:008080 thistle:d8bfd8 tomato:ff6347 turquoise:40e0d0 violet:ee82ee wheat:f5deb3 white:ffffff whitesmoke:f5f5f5 yellow:ffff00 yellowgreen:9acd32"

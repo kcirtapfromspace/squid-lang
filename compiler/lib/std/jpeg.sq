@@ -1,0 +1,481 @@
+/// 8-bit JPEG (ITU-T T.81, Annexes A, B, C, F and G).
+/// Reads Huffman baseline and progressive grayscale or YCbCr, with nearest chroma
+/// expansion. No restart intervals, arithmetic coding, CMYK, EXIF rotation or profiles.
+/// Up to 32 MiB input, 4 million pixels, 1024 markers, 64 scans and sampling factors 1 or 2.
+/// Only 8-bit quantizers. Restart markers and table redefinition for quantization are unsupported.
+/// ```squid
+/// import "std/jpeg"
+/// fn main() !alloc -> Result(unit) {
+///     let _ = jpeg.write(jpeg.Frame { width: 1, height: 1, rgb: [255,0,0] })?
+///     .ok
+/// }
+/// ```
+
+//! JPEG interchange streams.
+import "std/bytes"
+import "std/math"
+
+/// Packed RGB rows from top left.
+pub struct Frame { width: i64, height: i64, rgb: Vec(u8) }
+/// Invalid frame, damaged stream or unsupported coding.
+pub struct JpegError { message: str }
+/// Reason for failure.
+pub fn JpegError.show(self: JpegError) -> str { self.message }
+
+fn valid(w: i64, h: i64) -> bool { w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= 4000000 }
+
+fn zigzag() !alloc -> Vec(i64) {
+    let z: Vec(i64) = []
+    for d in 0..15 {
+        for i in max(0, d - 7)..min(8, d + 1) {
+            let y = if d % 2 == 0 { d - i } else { i }
+            z.push(y * 8 + d - y)
+        }
+    }
+    z
+}
+
+fn basis(inverse: bool) !alloc -> Vec(f64) {
+    let a = Vec.filled(64, 0.0)
+    for k in 0..8 {
+        for i in 0..8 {
+            let at = if inverse { i * 8 + k } else { k * 8 + i }
+            a[at] = if k == 0 { 0.125.sqrt() } else { 0.5 * (math.PI * ((2 * i + 1) * k).to_f64() / 16.0).cos() }
+        }
+    }
+    a
+}
+
+fn transform(mut v: Vec(f64), matrix: Vec(f64), mut work: Vec(f64)) !alloc
+    requires v.len() == 64 && matrix.len() == 64 && work.len() == 64
+{
+    for pass in 0..2 {
+        for i in 0..8 {
+            for j in 0..8 {
+                let sum = 0.0
+                for k in 0..8 { sum += v[i * 8 + k] * matrix[j * 8 + k] }
+                work[j * 8 + i] = sum
+            }
+        }
+        let old = v
+        v = work
+        work = old
+    }
+}
+
+struct Stream { data: Vec(u8), pos: i64 = 2, bits: i64 = 0, left: i64 = 0, skip: i64 = 0 }
+fn Stream.byte(mut self: Stream) -> Option(i64) {
+    let x = self.data.get(self.pos)?
+    self.pos += 1
+    .some(x.to_i64())
+}
+fn Stream.word(mut self: Stream) -> Option(i64) {
+    let a = self.byte()?
+    .some(a * 256 + self.byte()?)
+}
+fn Stream.take(mut self: Stream, n: i64) -> Option(i64)
+    requires n >= 0 && n <= 15
+{
+    let x = 0
+    for _i in 0..n {
+        if self.left == 0 {
+            let b = self.byte()?
+            if b == 255 && self.byte()? != 0 { return .none }
+            self.left = 8
+            self.bits = b
+        }
+        self.left -= 1
+        x = x * 2 + self.bits / 128
+        self.bits = self.bits % 128 * 2
+    }
+    .some(x)
+}
+
+struct Table { counts: Vec(i64) = [], values: Vec(i64) = [] }
+fn Stream.symbol(mut self: Stream, t: Table) -> Option(i64) {
+    let index = 0
+    let code = 0
+    for n in t.counts {
+        code = code * 2 + self.take(1)?
+        if code < n { return t.values.get(index + code) }
+        code -= n
+        index += n
+    }
+    .none
+}
+
+fn power(n: i64) -> i64
+    requires 0 <= n && n <= 16
+    ensures result > 0
+{ 1 << n.to_u8() }
+fn Stream.signed(mut self: Stream, n: i64) -> Option(i64)
+    requires n >= 0 && n <= 11
+{
+    let v = self.take(n)?
+    .some(if v * 2 < power(n) { v + 1 - power(n) } else { v })
+}
+
+struct Plane {
+    id: i64, h: i64, v: i64, q: i64, cols: i64 = 0, dc: i64 = 0
+    levels: Vec(i64), coeff: Vec(i64) = [], pixels: Vec(u8) = []
+}
+struct Scan { lo: i64, hi: i64, ah: i64, al: i64, dc: Table, ac: Table }
+
+fn block(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool) {
+    if base < 0 || base > p.coeff.len() - 64 { return .none }
+    let bit = power(s.al)
+    // A refinement scan adds one bit to each existing coefficient.
+    // The zero run counts only positions which are still zero.
+    if s.lo == 0 {
+        if s.ah == 0 {
+            let n = r.symbol(s.dc)?
+            if n > 11 { return .none }
+            p.dc += r.signed(n)?
+            if p.dc.abs() > 32768 { return .none }
+            p.coeff[base] = p.dc * bit
+        } else if r.take(1)? == 1 { p.coeff[base] = p.coeff[base] | bit }
+    }
+    let k = max(1, s.lo)
+    while k <= s.hi
+        invariant 1 <= k && k <= 64
+    {
+        let run = 64
+        let value = 0
+        if r.skip == 0 {
+            let sym = r.symbol(s.ac)?
+            run = sym / 16
+            let n = sym % 16
+            if s.lo == 0 && n == 0 && run != 0 && run != 15 { return .none }
+            if n > 10 || s.ah != 0 && n > 1 { return .none }
+            if n != 0 { value = r.signed(n)?*bit }
+            else if run != 15 {
+                r.skip = power(run) + r.take(run)?
+                run = 64
+            }
+        }
+        let placed = false
+        while k <= s.hi
+            invariant 1 <= k && k <= 64
+        {
+            let at = base + k
+            let x = p.coeff[at]
+            k += 1
+            if x != 0 {
+                if r.take(1)? == 1 { p.coeff[at] += if x < 0 { -bit } else { bit } }
+            } else if run == 0 {
+                placed = true
+                p.coeff[at] = value
+                break
+            } else { run -= 1 }
+        }
+        if r.skip == 0 && !placed { return .none }
+    }
+    if r.skip > 0 { r.skip -= 1 }
+    .some(true)
+}
+
+struct Decoder {
+    w: i64 = 0, h: i64 = 0, mx: i64 = 1, my: i64 = 1, progressive: bool = false
+    planes: Vec(Plane) = [], quant: Vec(Vec(i64)), tables: Vec(Table)
+}
+
+fn div8(n: i64, scale: i64) -> i64
+    requires 0 < n && n <= 131070 && 1 <= scale && scale <= 2
+    ensures 1 <= result && result <= 16384
+{ (n + 8 * scale - 1) / (8 * scale) }
+
+fn Decoder.header(mut self: Decoder, mut r: Stream, progressive: bool) !alloc -> Option(bool) {
+    if self.w != 0 || r.byte()? != 8 { return .none }
+    self.progressive = progressive
+    self.h = r.word()?
+    self.w = r.word()?
+    let n = r.byte()?
+    if !valid(self.w, self.h) || n != 1 && n != 3 { return .none }
+    for i in 0..n {
+        let id = r.byte()?
+        let hv = r.byte()?
+        let q = r.byte()?
+        if n == 3 && id != i + 1 || q > 3 || ![17, 18, 33, 34].contains(hv) { return .none }
+        self.mx = max(self.mx, hv / 16)
+        self.my = max(self.my, hv % 16)
+        self.planes.push(Plane { id, h: hv / 16, v: hv % 16, q, levels: Vec.filled(64, -1) })
+    }
+    for i in 0..n {
+        let cols = div8(self.w, self.mx) * self.planes[i].h
+        let rows = div8(self.h, self.my) * self.planes[i].v
+        self.planes[i].cols = cols
+        self.planes[i].coeff = Vec.filled(cols * rows * 64, 0)
+    }
+    .some(true)
+}
+
+fn Decoder.scan(mut self: Decoder, mut r: Stream, end: i64) !alloc -> Option(bool) {
+    let n = r.byte()?
+    if n == 0 || n > self.planes.len() { return .none }
+    let ids: Vec(i64) = []
+    let selectors: Vec(i64) = []
+    for _i in 0..n {
+        let id = r.byte()?
+        let j = self.planes.map(|p| p.id).index_of(id)?
+        let t = r.byte()?
+        if ids.contains(j) || t / 16 > 3 || t % 16 > 3 { return .none }
+        ids.push(j)
+        selectors.push(t)
+    }
+    let lo = r.byte()?
+    let hi = r.byte()?
+    let approx = r.byte()?
+    let ah = approx / 16
+    let al = approx % 16
+    if end != r.pos || lo > hi || hi > 63 || al > 13 || ah != 0 && ah != al + 1 { return .none }
+    if self.progressive {
+        if lo == 0 && hi != 0 || lo > 0 && n != 1 { return .none }
+    } else if lo != 0 || hi != 63 || approx != 0 { return .none }
+    let cols = div8(self.w, self.mx)
+    let rows = div8(self.h, self.my)
+    let scans: Vec(Scan) = []
+    for i, j in ids {
+        if n == 1 {
+            cols = div8(self.w * self.planes[j].h, self.mx)
+            rows = div8(self.h * self.planes[j].v, self.my)
+        }
+        self.planes[j].dc = 0
+        for k in lo..hi + 1 {
+            if self.planes[j].levels[k] != (if ah == 0 { -1 } else { ah }) { return .none }
+            self.planes[j].levels[k] = al
+        }
+        if self.quant[self.planes[j].q].len() != 64 { return .none }
+        let t = selectors[i]
+        scans.push(Scan { lo, hi, ah, al, dc: self.tables[t / 16], ac: self.tables[4 + t % 16] })
+    }
+    r.left = 0
+    for y in 0..rows {
+        for x in 0..cols {
+            for i, j in ids {
+                let h = if n == 1 { 1 } else { self.planes[j].h }
+                let v = if n == 1 { 1 } else { self.planes[j].v }
+                for dy in 0..v {
+                    for dx in 0..h {
+                        let base = ((y * v + dy) * self.planes[j].cols + x * h + dx) * 64
+                        let _ = block(mut r, mut self.planes[j], scans[i], base)?
+                    }
+                }
+            }
+        }
+    }
+    if r.skip != 0 || r.bits != 256 - power(8 - r.left) { return .none }
+    .some(true)
+}
+
+fn sample(v: f64) -> u8 { min(255.0, max(0.0, v.round())).to_u8() }
+fn Decoder.render(mut self: Decoder) !alloc -> Option(Frame) {
+    let matrix = basis(true)
+    let z = zigzag()
+    let v = Vec.filled(64, 0.0)
+    let work = Vec.filled(64, 0.0)
+    for i in 0..self.planes.len() {
+        let q = self.quant[self.planes[i].q]
+        if q.len() != 64 || self.planes[i].levels[0] < 0 { return .none }
+        for j in 0..self.planes[i].coeff.len() / 64 {
+            for k in 0..64 { v[z[k]] = (self.planes[i].coeff[64 * j + k] * q[k]).to_f64() }
+            transform(mut v, matrix, mut work)
+            for h in 0..64 { self.planes[i].pixels.push(sample(v[h] + 128.0)) }
+        }
+        self.planes[i].coeff = []
+    }
+    let rgb: Vec(u8) = []
+    let c = Vec.filled(3, 0.0)
+    for y in 0..self.h {
+        for x in 0..self.w {
+            for i, p in self.planes {
+                let u = x * p.h / self.mx
+                let t = y * p.v / self.my
+                let index = (t / 8 * p.cols + u / 8) * 64 + t % 8 * 8 + u % 8
+                c[i] = p.pixels.get(index)?.to_f64() - 128.0
+            }
+            rgb.push(sample(c[0] + 128.0 + 1.402 * c[2]))
+            rgb.push(sample(c[0] + 128.0 - 0.344136 * c[1] - 0.714136 * c[2]))
+            rgb.push(sample(c[0] + 128.0 + 1.772 * c[1]))
+        }
+    }
+    .some(Frame { width: self.w, height: self.h, rgb })
+}
+
+fn decode(data: Vec(u8)) !alloc -> Option(Frame) {
+    if data.len() > 33554432 || bytes.read_u16_be(data, 0)? != 65496 { return .none }
+    let r = Stream { data }
+    let empty: Vec(i64) = []
+    let d = Decoder { tables: Vec.filled(8, Table {}), quant: Vec.filled(4, empty) }
+    let scans = 0
+    for _i in 0..1024 {
+        if r.byte()? != 255 { return .none }
+        let marker = r.byte()?
+        while marker == 255 { marker = r.byte()? }
+        if marker == 217 && scans > 0 { return d.render() }
+        let size = r.word()?
+        let end = r.pos + size - 2
+        if size < 2 || end > data.len() { return .none }
+        match marker {
+            192 | 194 => { let _ = d.header(mut r, marker == 194)? }
+            218 => {
+                scans += 1
+                if scans > 64 { return .none }
+                let _ = d.scan(mut r, end)?
+                continue
+            }
+            219 => {
+                while r.pos < end {
+                    let q = r.byte()?
+                    if q > 3 || !d.quant[q].is_empty() { return .none }
+                    for _j in 0..64 {
+                        let x = r.byte()?
+                        if x == 0 { return .none }
+                        d.quant[q].push(x)
+                    }
+                }
+            }
+            196 => {
+                while r.pos < end {
+                    let id = r.byte()?
+                    if id / 16 > 1 || id % 16 > 3 { return .none }
+                    let t = Table {}
+                    let count = 0
+                    let free = 1
+                    for _j in 0..16 {
+                        let n = r.byte()?
+                        free = free * 2 - n
+                        if free <= 0 { return .none }
+                        t.counts.push(n)
+                        count += n
+                    }
+                    if count > 256 { return .none }
+                    for _j in 0..count { t.values.push(r.byte()?) }
+                    d.tables[id / 16 * 4 + id % 16] = t
+                }
+            }
+            _ if marker >= 224 && marker <= 239 || marker == 254 => { r.pos = end }
+            _ => { return .none }
+        }
+        if r.pos != end { return .none }
+    }
+    .none
+}
+
+/// Decode a JPEG interchange stream. Requires EOI and component IDs 1,2,3 for color.
+pub fn read(data: Vec(u8)) !alloc -> Result(Frame, JpegError) {
+    decode(data).ok_or(JpegError { message: "invalid or unsupported JPEG" })
+}
+
+struct Writer { out: Vec(u8) = [255, 216], bits: i64 = 0, used: i64 = 0 }
+fn Writer.segment(mut self: Writer, marker: u8, payload: Vec(u8)) !alloc {
+    self.out.extend([255, marker])
+    bytes.put_u16_be(mut self.out, (payload.len() + 2).to_u16())
+    self.out.extend(payload)
+}
+
+fn Writer.put(mut self: Writer, x: i64, n: i64) !alloc {
+    self.bits = self.bits * power(n) + x
+    self.used += n
+    while self.used >= 8 {
+        self.used -= 8
+        let m = power(self.used)
+        let b = (self.bits / m).to_u8()
+        self.out.push(b)
+        if b == 255 { self.out.push(0) }
+        self.bits = self.bits % m
+    }
+}
+
+// Fixed length canonical codes. DC categories 0..11 use four bits.
+// AC codes 0 and 1 are EOB and ZRL, then ten sizes per run.
+fn Writer.amplitude(mut self: Writer, x: i64, run: i64) !alloc {
+    let n = 0
+    while x.abs() >= power(n) { n += 1 }
+    if run < 0 { self.put(n, 4) } else { self.put(1 + run * 10 + n, 8) }
+    self.put(if x < 0 { x + power(n) - 1 } else { x }, n)
+}
+
+/// Baseline 4:4:4 with uniform quantization step 8. Favors simplicity over compression.
+pub fn write(frame: Frame) !alloc -> Result(Vec(u8), JpegError) {
+    let w = frame.width
+    let h = frame.height
+    if !valid(w, h) || frame.rgb.len() != w * h * 3 { return .err(JpegError { message: "invalid RGB frame" }) }
+    let dst = Writer {}
+    let q: Vec(u8) = [0]
+    q.extend(Vec.filled(64, 8))
+    dst.segment(219, q)
+    let header: Vec(u8) = [8]
+    bytes.put_u16_be(mut header, h.to_u16())
+    bytes.put_u16_be(mut header, w.to_u16())
+    header.extend([3, 1, 17, 0, 2, 17, 0, 3, 17, 0])
+    dst.segment(192, header)
+    let codes: Vec(u8) = Vec.filled(17, 0)
+    codes[4] = 12
+    for i in 0..12 { codes.push(i.to_u8()) }
+    dst.segment(196, codes)
+    codes = Vec.filled(17, 0)
+    codes[0] = 16
+    codes[8] = 162
+    codes.extend([0, 240])
+    for i in 0..16 {
+        for j in 1..11 { codes.push((16 * i + j).to_u8()) }
+    }
+    dst.segment(196, codes)
+    dst.segment(218, [3, 1, 0, 2, 0, 3, 0, 0, 63, 0])
+    let matrix = basis(false)
+    let z = zigzag()
+    let dc = Vec.filled(3, 0)
+    let v = Vec.filled(64, 0.0)
+    let work = Vec.filled(64, 0.0)
+    for y in 0..div8(h, 1) {
+        for x in 0..div8(w, 1) {
+            for c in 0..3 {
+                for k in 0..64 {
+                    let at = (min(h - 1, y * 8 + k / 8) * w + min(w - 1, x * 8 + k % 8)) * 3
+                    let r = frame.rgb[at].to_f64()
+                    let g = frame.rgb[at + 1].to_f64()
+                    let b = frame.rgb[at + 2].to_f64()
+                    v[k] = match c {
+                        0 => 0.299 * r + 0.587 * g + 0.114 * b - 128.0
+                        1 => -0.168736 * r - 0.331264 * g + 0.5 * b
+                        _ => 0.5 * r - 0.418688 * g - 0.081312 * b
+                    }
+                }
+                transform(mut v, matrix, mut work)
+                let current = (v[0] / 8.0).round().to_i64()
+                dst.amplitude(current - dc[c], -1)
+                dc[c] = current
+                let run = 0
+                for k in 1..64 {
+                    let value = (v[z[k]] / 8.0).round().to_i64()
+                    if value == 0 {
+                        run += 1
+                        continue
+                    }
+                    while run >= 16 {
+                        dst.put(1, 8)
+                        run -= 16
+                    }
+                    dst.amplitude(value, run)
+                    run = 0
+                }
+                if run > 0 { dst.put(0, 8) }
+            }
+        }
+    }
+    let pad = (8 - dst.used) % 8
+    dst.put(power(pad) - 1, pad)
+    dst.out.extend([255, 217])
+    .ok(dst.out)
+}
+
+test "constant block and truncations" {
+    let frame = Frame { width: 9, height: 7, rgb: Vec.filled(189, 128) }
+    let data = write(frame)?
+    assert_eq(read(data)?, frame)
+    for i in 0..data.len() { assert(read(data[..i]).is_err()) }
+}
+
+test "malformed scans" (data: Vec(u8)) {
+    let _ = read(data)
+}

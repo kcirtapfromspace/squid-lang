@@ -1,0 +1,394 @@
+/// RGBA8 rasters, linear-light filtering and source-over painting.
+/// Reads and writes PNG (std/png subset), JPEG (std/jpeg subset), Windows
+/// uncompressed 24-bit BMP and binary P6 PPM with maxval 255.
+/// Each side is at most 65535, area at most four million pixels.
+/// ```squid
+/// import "std/image"
+/// fn main() !alloc -> Result(unit) {
+///     let canvas = image.new(64, 64)?
+///     let _ = canvas.write(.png)?
+///     .ok
+/// }
+/// ```
+
+//! PNG, ITU-T T.81, BITMAPINFOHEADER, Netpbm PPM and W3C Compositing Level 1.
+import "std/bytes"
+import "std/color"
+import "std/jpeg"
+import "std/math"
+import "std/png"
+
+/// Top down, four bytes per pixel with straight alpha and sRGB channels.
+pub struct Image { width: i64, height: i64, pixels: Vec(u8) }
+/// Encodings. Only PNG keeps alpha.
+pub enum Format { png, jpeg, bmp, ppm }
+/// Separable filters. Lanczos uses three lobes.
+pub enum Filter { box, bilinear, lanczos }
+/// Invalid geometry, size, pixels or file.
+pub struct ImageError { message: str }
+/// Cause of failure.
+pub fn ImageError.show(self: ImageError) -> str { self.message }
+
+fn bad() -> ImageError { ImageError { message: "invalid or unsupported image" } }
+fn valid(w: i64, h: i64) -> bool
+    ensures !result || (w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 4000000)
+{ w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 4000000 }
+fn Image.ok(self: Image) -> bool { valid(self.width, self.height) && self.pixels.len() == self.width * self.height * 4 }
+
+/// Make a transparent black canvas.
+pub fn new(width: i64, height: i64) !alloc -> Result(Image, ImageError) {
+    if !valid(width, height) { return .err(ImageError { message: "invalid image dimensions" }) }
+    .ok(Image { width, height, pixels: Vec.filled(width * height * 4, 0) })
+}
+
+fn packed(w: i64, h: i64, channels: i64, data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+    if !valid(w, h) || channels < 1 || channels > 4 || data.len() != w * h * channels { return .err(bad()) }
+    if channels == 4 { return .ok(Image { width: w, height: h, pixels: data }) }
+    let im = new(w, h)?
+    for i in 0..w * h {
+        for c in 0..3 { im.pixels[4 * i + c] = data[i * channels + (if channels == 3 { c } else { 0 })] }
+        im.pixels[4 * i + 3] = 255
+    }
+    .ok(im)
+}
+
+fn bmp(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+    if data.len() < 54 || bytes.read_u32_le(data, 14) != .some(40) || bytes.read_u32_le(data, 26) != .some(1572865) || bytes.read_u32_le(data, 30) != .some(0) { return .err(bad()) }
+    let w = (bytes.read_u32_le(data, 18) ?? 0).to_i64()
+    let raw = (bytes.read_u32_le(data, 22) ?? 0).to_i64()
+    let h = min(raw, 4294967296 - raw)
+    let start = (bytes.read_u32_le(data, 10) ?? 0).to_i64()
+    let stride = (w * 3 + 3) / 4 * 4
+    if !valid(w, h) || start < 54 || start + stride * h > data.len() { return .err(bad()) }
+    let im = new(w, h)?
+    for y in 0..h {
+        let row = start + (if h == raw { h - y - 1 } else { y }) * stride
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            for c in 0..3 { im.pixels[i + c] = data[row + x * 3 + 2 - c] }
+            im.pixels[i + 3] = 255
+        }
+    }
+    .ok(im)
+}
+
+fn space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+fn ppm(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+    let pos = 2
+    let dims: Vec(i64) = []
+    for _i in 0..3 {
+        if pos >= data.len() || !space(data[pos]) { return .err(bad()) }
+        while pos < data.len() {
+            if data[pos] == '#' {
+                while pos < data.len() && data[pos] != 10 { pos += 1 }
+            } else if space(data[pos]) { pos += 1 } else { break }
+        }
+        let value = 0
+        while pos < data.len() && data[pos] >= 48 && data[pos] <= 57 {
+            value = value * 10 + data[pos].to_i64() - 48
+            if value > 65535 { return .err(bad()) }
+            pos += 1
+        }
+        dims.push(value)
+    }
+    let [w, h, m] = dims else { return .err(bad()) }
+    if m != 255 || pos >= data.len() || !space(data[pos]) || data.len() - pos - 1 != w * h * 3 { return .err(bad()) }
+    packed(w, h, 3, data[pos + 1..])
+}
+
+/// Detect a file by signature. Input is limited to 64 MiB.
+pub fn read(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+    if data.len() > 67108864 { return .err(bad()) }
+    if bytes.starts_with(data, [66, 77]) { return bmp(data) }
+    if bytes.starts_with(data, [80, 54]) { return ppm(data) }
+    if bytes.starts_with(data, [255, 216]) {
+        let f = jpeg.read(data).map_err(|e| ImageError { message: e.message })?
+        return packed(f.width, f.height, 3, f.rgb)
+    }
+    let p = png.read(data).map_err(|e| ImageError { message: e.message })?
+    packed(p.width, p.height, p.channels, p.pixels)
+}
+
+/// Encode the raster. BMP, JPEG and PPM discard alpha without compositing.
+pub fn Image.write(self: Image, format: Format) !alloc -> Result(Vec(u8), ImageError) {
+    if !self.ok() { return .err(bad()) }
+    let w = self.width
+    let h = self.height
+    if format == .png {
+        return png.write(png.Image { width: w, height: h, channels: 4, pixels: self.pixels }).map_err(|e| ImageError { message: e.message })
+    }
+    let out: Vec(u8) = []
+    if format == .bmp {
+        let stride = (3 * w + 3) / 4 * 4
+        out.extend([66, 77])
+        let fields: Vec(i64) = [54 + stride * h, 0, 54, 40, w, h, 1572865, 0, stride * h, 0, 0, 0, 0]
+        for f in fields { bytes.put_u32_le(mut out, f.to_u32()) }
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((h - 1 - y) * w + x) * 4
+                for c in 0..3 { out.push(self.pixels[at + 2 - c]) }
+            }
+            for _i in 3 * w..stride { out.push(0) }
+        }
+        return .ok(out)
+    }
+    if format == .ppm { out = "P6\n${w} ${h}\n255\n".bytes() }
+    for i in 0..w * h {
+        for c in 0..3 { out.push(self.pixels[4 * i + c]) }
+    }
+    if format == .jpeg {
+        return jpeg.write(jpeg.Frame { width: w, height: h, rgb: out }).map_err(|e| ImageError { message: e.message })
+    }
+    .ok(out)
+}
+
+/// Extract a rectangle entirely inside this image.
+pub fn Image.crop(self: Image, x: i64, y: i64, w: i64, h: i64) !alloc -> Result(Image, ImageError) {
+    if !self.ok() || !valid(w, h) || x < 0 || x > self.width - w || y < 0 || y > self.height - h { return .err(bad()) }
+    let p: Vec(u8) = []
+    for row in y..y + h {
+        let i = (row * self.width + x) * 4
+        p.extend(self.pixels[i..i + 4 * w])
+    }
+    .ok(Image { width: w, height: h, pixels: p })
+}
+
+/// Rotate clockwise in quarter turns, then optionally mirror left to right.
+/// Two turns and a mirror flip top to bottom.
+pub fn Image.rotate(self: Image, turns: i64, mirror: bool) !alloc -> Result(Image, ImageError) {
+    if !self.ok() { return .err(bad()) }
+    let n = (turns % 4 + 4) % 4
+    let w = self.width
+    let h = self.height
+    let dst = if n % 2 == 0 { new(w, h)? } else { new(h, w)? }
+    for y in 0..h {
+        for x in 0..w {
+            let u = match n { 0 => x, 1 => h - 1 - y, 2 => w - 1 - x, _ => y }
+            let v = match n { 0 => y, 1 => x, 2 => h - 1 - y, _ => w - 1 - x }
+            let j = (v * dst.width + (if mirror { dst.width - 1 - u } else { u })) * 4
+            for c in 0..4 { dst.pixels[j + c] = self.pixels[(y * w + x) * 4 + c] }
+        }
+    }
+    .ok(dst)
+}
+
+fn byte(x: f64) -> u8 {
+    if !(x > 0.0) { return 0 }
+    (min(1.0, x) * 255.0).round().to_u8()
+}
+
+fn pixel(p: Vec(u8), i: i64) -> color.Color
+    requires i >= 0 && i <= p.len() - 4
+{
+    color.Color { r: p[i].to_f64() / 255.0, g: p[i + 1].to_f64() / 255.0, b: p[i + 2].to_f64() / 255.0, a: p[i + 3].to_f64() / 255.0 }
+}
+
+fn put(mut p: Vec(u8), i: i64, c: color.Color) !alloc
+    requires i >= 0 && i <= p.len() - 4
+{
+    p[i] = byte(c.r)
+    p[i + 1] = byte(c.g)
+    p[i + 2] = byte(c.b)
+    p[i + 3] = byte(c.a)
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    (math.PI * x).sin() / (math.PI * x)
+}
+
+fn weight(f: Filter, d: f64, scale: f64) -> f64 {
+    if f == .box { return max(0.0, min(min(1.0, scale), (scale + 1.0) * 0.5 - d)) }
+    let x = d / max(1.0, scale)
+    if f == .bilinear { return max(0.0, 1.0 - x) }
+    if x >= 3.0 { return 0.0 }
+    sinc(x) * sinc(x / 3.0)
+}
+
+// Filter a row or column of premultiplied linear channels.
+fn axis(src: Vec(color.Coordinates), start: i64, step: i64, n: i64, m: i64, j: i64, f: Filter) -> color.Coordinates
+    requires 1 <= n && n <= 65535 && 1 <= m && m <= 65535
+    requires 0 <= j && j < m && 0 <= start && 1 <= step && step <= 65535
+    requires start + (n - 1) * step < src.len()
+{
+    let scale = n.to_f64() / m.to_f64()
+    let mid = (j.to_f64() + 0.5) * scale - 0.5
+    let radius = max(1.0, scale) * (if f == .lanczos { 3.0 } else { 1.0 })
+    let lo = max(0, (mid - radius).ceil().to_i64())
+    let hi = min(n, (mid + radius).floor().to_i64() + 1)
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let a = 0.0
+    let total = 0.0
+    for k in lo..hi {
+        let w = weight(f, (k.to_f64() - mid).abs(), scale)
+        let c = src[start + k * step]
+        x += w * c.x
+        y += w * c.y
+        z += w * c.z
+        a += w * c.a
+        total += w
+    }
+    color.Coordinates { x: x / total, y: y / total, z: z / total, a: a / total }
+}
+
+/// Resize in linear light with premultiplied alpha. The smaller intermediate goes first.
+pub fn Image.resize(self: Image, w: i64, h: i64, filter: Filter) !alloc -> Result(Image, ImageError) {
+    if !self.ok() || !valid(w, h) { return .err(bad()) }
+    let src: Vec(color.Coordinates) = []
+    for i in 0..self.width * self.height {
+        let c = pixel(self.pixels, i * 4).to(.linear)
+        src.push(color.Coordinates { x: c.x * c.a, y: c.y * c.a, z: c.z * c.a, a: c.a })
+    }
+    let flip = w * self.height > h * self.width
+    let n = if flip { self.height } else { self.width }
+    let rows = if flip { self.width } else { self.height }
+    let m = if flip { h } else { w }
+    let count = if flip { w } else { h }
+    let tmp: Vec(color.Coordinates) = []
+    for i in 0..rows {
+        let start = if flip { i } else { i * n }
+        let step = if flip { rows } else { 1 }
+        for j in 0..m { tmp.push(axis(src, start, step, n, m, j, filter)) }
+    }
+    src = []
+    let dst = new(w, h)?
+    for i in 0..count {
+        for j in 0..m {
+            let c = axis(tmp, j, m, rows, count, i, filter)
+            if c.a > 0.0 {
+                let at = if flip { j * w + i } else { i * w + j }
+                put(mut dst.pixels, 4 * at, color.from(.linear, color.Coordinates { x: c.x / c.a, y: c.y / c.a, z: c.z / c.a, a: c.a }))
+            }
+        }
+    }
+    .ok(dst)
+}
+
+fn over(mut p: Vec(u8), at: i64, ink: color.Color, coverage: f64) !alloc
+    requires at >= 0 && at <= p.len() - 4
+{
+    let a = min(1.0, max(0.0, ink.a)) * coverage
+    if !(a > 0.0) { return }
+    let bg = pixel(p, at)
+    let b = bg.a * (1.0 - a)
+    let sum = a + b
+    put(mut p, at, color.Color { r: (a * ink.r + b * bg.r) / sum, g: (a * ink.g + b * bg.g) / sum, b: (a * ink.b + b * bg.b) / sum, a: sum })
+}
+
+/// Composite a second raster in sRGB at integer coordinates, clipping at the canvas.
+pub fn Image.blend(mut self: Image, src: Image, x: i64, y: i64) !alloc -> Result(unit, ImageError) {
+    if !self.ok() || !src.ok() { return .err(bad()) }
+    if x <= -src.width || y <= -src.height || x >= self.width || y >= self.height { return .ok }
+    for j in max(0, -y)..min(src.height, self.height - y) {
+        for i in max(0, -x)..min(src.width, self.width - x) {
+            let ink = pixel(src.pixels, 4 * (j * src.width + i))
+            over(mut self.pixels, 4 * ((y + j) * self.width + x + i), ink, 1.0)
+        }
+    }
+    .ok
+}
+
+/// Pixel coordinates with origin at the top left corner.
+pub struct Point { x: f64, y: f64 }
+/// Round-ended line between points with thickness, solid rectangle between
+/// opposite corners, or solid disk with center and radius.
+pub enum Shape { line(Point, Point, f64), rect(Point, Point), circle(Point, f64) }
+
+fn point_ok(p: Point) -> bool { p.x.abs() <= 1.0e9 && p.y.abs() <= 1.0e9 }
+
+fn limit(x: f64, n: i64) -> i64 { max(0.0, min(x, n.to_f64())).to_i64() }
+
+/// Draw an antialiased shape in sRGB. Coordinates, radius and line width
+/// must be finite and at most one billion in magnitude.
+pub fn Image.draw(mut self: Image, shape: Shape, ink: color.Color) !alloc -> Result(unit, ImageError) {
+    if !self.ok() { return .err(bad()) }
+    let a = Point { x: 0.0, y: 0.0 }
+    let b = a
+    let radius = 0.0
+    let box = false
+    match shape {
+        .line(p, q, w) => {
+            a = p
+            b = q
+            radius = w / 2.0
+            if w > 1.0e9 { return .err(bad()) }
+        }
+        .rect(p, q) => {
+            a = p
+            b = q
+            box = true
+        }
+        .circle(p, r) => {
+            a = p
+            b = p
+            radius = r
+        }
+    }
+    if !point_ok(a) || !point_ok(b) || !(radius >= 0.0 && radius <= 1.0e9) { return .err(bad()) }
+    if !box && radius == 0.0 { return .ok }
+    let left = min(a.x, b.x)
+    let top = min(a.y, b.y)
+    let right = max(a.x, b.x)
+    let bottom = max(a.y, b.y)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length2 = dx * dx + dy * dy
+    let x0 = limit(left - radius, self.width)
+    let x1 = limit((right + radius).ceil(), self.width)
+    for y in limit(top - radius, self.height)..limit((bottom + radius).ceil(), self.height) {
+        let v = y.to_f64()
+        for x in x0..x1 {
+            let u = x.to_f64()
+            let coverage = if box {
+                (min(right, u + 1.0) - max(left, u)) * (min(bottom, v + 1.0) - max(top, v))
+            } else {
+                let rx = u + 0.5 - a.x
+                let ry = v + 0.5 - a.y
+                let t = if length2 == 0.0 { 0.0 } else { min(1.0, max(0.0, (rx * dx + ry * dy) / length2)) }
+                let dist = math.hypot(rx - t * dx, ry - t * dy)
+                min(min(1.0, 2.0 * radius), radius + 0.5 - dist)
+            }
+            if coverage > 0.0 { over(mut self.pixels, (y * self.width + x) * 4, ink, coverage) }
+        }
+    }
+    .ok
+}
+
+test "formats and transformations" {
+    let im = Image { width: 2, height: 1, pixels: [0, 0, 0, 255, 255, 255, 255, 255] }
+    for fmt in [Format.png, .ppm, .bmp] {
+        let data = im.write(fmt)?
+        assert_eq(read(data)?, im)
+        for i in 0..data.len() { assert(read(data[..i]).is_err()) }
+    }
+    assert_eq(read(im.write(.jpeg)?)?.width, 2)
+    assert_eq(im.rotate(1, false)?.rotate(-1, false)?, im)
+    assert_eq(im.rotate(0, true)?.crop(0, 0, 1, 1)?.pixels, [255, 255, 255, 255])
+    for f in [Filter.box, .bilinear, .lanczos] {
+        assert_eq(im.resize(1, 1, f)?.pixels, [188, 188, 188, 255])
+    }
+}
+
+test "coverage and clipping" {
+    let canvas = new(2, 2)?
+    let white = color.parse("white")?
+    let p = Point { x: 0.5, y: 0.5 }
+    let q = Point { x: 1.5, y: 1.5 }
+    canvas.draw(.rect(p, q), white)?
+    assert_eq(canvas.pixels[3], 64)
+    canvas.draw(.circle(p, 0.5), white)?
+    canvas.draw(.line(p, q, 1.0), white)?
+    assert_eq(canvas.pixels[15], 255)
+    let dest = new(1, 1)?
+    dest.blend(canvas, -1, -1)?
+    assert_eq(dest.pixels, [255, 255, 255, 255])
+}
+
+test "bad files and sizes" (data: Vec(u8), x: i64) {
+    let _ = read(data)
+    let im = new(1, 1)?
+    let _ = im.crop(x, x, 1, 1)
+    let _ = im.blend(new(1, 1)?, x, x)
+}

@@ -1,0 +1,247 @@
+/// Lexical highlighting following the Squid guide, C17, Rust Reference,
+/// Python 3, ECMAScript and TypeScript, Go, POSIX shell, RFC 8259, TOML 1.0,
+/// HTML Living Standard and CSS Syntax 3. This is a tolerant scanner.
+/// No preprocessing, regex disambiguation, heredocs, interpolation, embedded
+/// languages, Rust raw delimiters or semantic name resolution.
+/// ```squid
+/// import "std/syntax"
+/// fn main() !alloc !io { print(syntax.html("let x = 1", .squid)) }
+/// ```
+
+//! Linear scanning, including broken strings and comments.
+import "std/html" as markup
+
+/// Select one lexical grammar for the entire input.
+pub enum Language { squid, c, rust, python, javascript, typescript, go, shell, json, toml, html, css }
+/// Token classes, also the class names in HTML.
+pub enum Kind { plain, keyword, name, number, string, comment, operator, tag, attribute, literal }
+/// Half-open UTF-8 byte interval. Tokens partition the source without gaps.
+pub struct Token { start: i64, end: i64, kind: Kind }
+
+fn keywords(lang: Language) -> str {
+    match lang {
+        .squid => " fn let mut match if else while for in return continue break import as pub struct enum trait impl const extern from test requires ensures invariant proved defer unit bool str i64 i32 u64 u32 u8 f64 "
+        .c => " auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while _Bool _Atomic _Generic "
+        .rust => " as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while yield "
+        .python => " and as assert async await break case class continue def del elif else except finally for from global if import in is lambda match nonlocal not or pass raise return try while with yield "
+        .javascript | .typescript => " as async await break case catch class const continue debugger default delete do else export extends finally for from function get if import in instanceof let new of return set static super switch this throw try typeof var void while with yield "
+        .go => " break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var "
+        .shell => " if then else elif fi case esac for select while until do done in function time export local readonly return exit "
+        _ => ""
+    }
+}
+
+fn alpha(b: u8) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 || b >= 128 }
+fn digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn white(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
+fn at(s: str, i: i64) -> u8 { if i >= 0 && i < s.len() { s.byte(i) } else { 0 } }
+
+fn quoted(s: str, i: i64, q: u8, lang: Language) -> i64
+    requires i >= 0 && i < s.len()
+{
+    let triple = (lang == .python || lang == .toml || lang == .squid) && at(s, i + 1) == q && at(s, i + 2) == q
+    let j = i + (if triple { 3 } else { 1 })
+    while j < s.len() {
+        let b = s.byte(j)
+        j += 1
+        if b == q {
+            if !triple { break }
+            if at(s, j) == q && at(s, j + 1) == q { return j + 2 }
+        }
+        if b == 10 && !triple && q != 96 && lang != .shell && lang != .html { break }
+        if b == 92 && j < s.len() && lang != .html && !(lang == .go && q == 96 || q == 39 && (lang == .shell || lang == .toml)) { j += 1 }
+    }
+    j
+}
+
+fn block(s: str, start: i64, nest: bool) -> i64 {
+    let depth = 1
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == 42 && at(s, i) == 47 {
+            depth -= 1
+            i += 1
+            if depth == 0 { return i }
+        } else if nest && b == 47 && at(s, i) == 42 {
+            depth += 1
+            i += 1
+        }
+    }
+    i
+}
+
+fn number(s: str, start: i64) -> i64 {
+    let i = start
+    let hex = at(s, i) == 48 && (at(s, i + 1) == 120 || at(s, i + 1) == 88)
+    if hex { i += 2 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if digit(b) || b == 95 || hex && (b >= 65 && b <= 70 || b >= 97 && b <= 102) {
+            i += 1
+        } else if b == 46 && digit(at(s, i + 1)) {
+            i += 1
+        } else if !hex && (b == 69 || b == 101) {
+            i += 1
+            if at(s, i) == 43 || at(s, i) == 45 { i += 1 }
+        } else { break }
+    }
+    i
+}
+
+struct Lexer { s: str, lang: Language, pos: i64 = 0, tag: bool = false, first: bool = false }
+
+fn Lexer.word(self: Lexer, start: i64, end: i64) !alloc -> Kind
+    requires start >= 0 && start <= end && end <= self.s.len()
+{
+    let lang = self.lang
+    if lang == .html { return if self.first { Kind.tag } else { Kind.attribute } }
+    if lang == .css { return if at(self.s, end) == 58 { Kind.attribute } else { Kind.name } }
+    if lang == .toml && at(self.s, end) == 61 { return .attribute }
+    if end - start > 32 { return .name }
+    let w = self.s[start..end]
+    if w == "true" || w == "false" || w == "null" || lang == .python && (w == "True" || w == "False" || w == "None") || w == "nil" && lang == .go { return .literal }
+    let key = " "+w+" "
+    if keywords(lang).contains(key) { return .keyword }
+    if lang == .typescript && " abstract any boolean declare enum implements interface keyof namespace never number private protected public readonly string type unknown satisfies ".contains(key) { return .keyword }
+    .name
+}
+
+fn Lexer.next(mut self: Lexer) !alloc -> Token
+    requires self.pos >= 0 && self.pos < self.s.len()
+{
+    let s = self.s
+    let lang = self.lang
+    let i = self.pos
+    let b = s.byte(i)
+    let c = at(s, i + 1)
+    let j = i + 1
+    let kind = Kind.operator
+    let slash = lang == .squid || lang == .c || lang == .rust || lang == .javascript || lang == .typescript || lang == .go
+    let hash = lang == .python || lang == .toml || lang == .shell
+    if lang == .html && !self.tag && b != 60 {
+        kind = .plain
+        while j < s.len() && s.byte(j) != 60 { j += 1 }
+    } else if lang == .html && b == 60 {
+        if c == 33 && at(s, i + 2) == 45 && at(s, i + 3) == 45 {
+            kind = .comment
+            let .some(end) = s.find_from("-->", i + 4) else {
+                self.pos = s.len()
+                return Token { start: i, end: s.len(), kind }
+            }
+            j = end + 3
+        } else {
+            self.tag = true
+            self.first = true
+        }
+    } else if lang == .html && b == 62 {
+        self.tag = false
+    } else if white(b) {
+        kind = .plain
+        while j < s.len() && white(s.byte(j)) { j += 1 }
+    } else if b == 35 && (hash || lang == .c) || slash && b == 47 && c == 47 {
+        kind = if lang == .c && b == 35 { Kind.keyword } else { Kind.comment }
+        while j < s.len() && s.byte(j) != 10 { j += 1 }
+    } else if (slash && lang != .squid || lang == .css) && b == 47 && c == 42 {
+        kind = .comment
+        j = block(s, i + 2, lang == .rust)
+    } else if b == 34 || b == 39 && lang != .json || b == 96 && (lang == .javascript || lang == .typescript || lang == .go || lang == .shell) {
+        kind = .string
+        j = quoted(s, i, b, lang)
+        if lang == .json {
+            let k = j
+            while k < s.len() && white(s.byte(k)) { k += 1 }
+            if at(s, k) == 58 { kind = .attribute }
+        }
+    } else if digit(b) || b == 46 && digit(c) || lang == .json && b == 45 && digit(c) {
+        kind = .number
+        j = number(s, if b == 45 { i + 1 } else { i })
+    } else if alpha(b) || b == 36 && (lang == .javascript || lang == .typescript || lang == .shell) {
+        let dash = lang == .css || lang == .html || lang == .toml
+        while j < s.len() {
+            let x = s.byte(j)
+            if !(alpha(x) || digit(x) || dash && x == 45) { break }
+            j += 1
+        }
+        kind = self.word(i, j)
+        self.first = false
+    }
+    self.pos = j
+    Token { start: i, end: j, kind }
+}
+
+/// Scan even incomplete input. Identifiers treat all non-ASCII characters as letters.
+pub fn tokens(s: str, lang: Language) !alloc -> Vec(Token) {
+    let lex = Lexer { s, lang }
+    let out: Vec(Token) = []
+    while lex.pos < s.len() { out.push(lex.next()) }
+    out
+}
+
+/// HTML fragment with escaped text and one span per non-plain token.
+pub fn html(s: str, lang: Language) !alloc -> str {
+    let lex = Lexer { s, lang }
+    let out = ""
+    while lex.pos < s.len() {
+        let t = lex.next()
+        let text = markup.escape(s[t.start..t.end])
+        if t.kind == .plain { out += text }
+        else {
+            let name = "${t.kind}".strip_prefix(".") ?? "plain"
+            out += "<span class=\"${name}\">${text}</span>"
+        }
+    }
+    out
+}
+
+/// ANSI SGR fragment. Replaces control characters other than tab and line feed.
+pub fn terminal(s: str, lang: Language) !alloc -> str {
+    let lex = Lexer { s, lang }
+    let out = ""
+    let esc = str.from_code(27)+"["
+    while lex.pos < s.len() {
+        let t = lex.next()
+        let code = match t.kind {
+            .keyword | .tag => 35
+            .literal | .number => 33
+            .string => 32
+            .comment => 90
+            .attribute => 36
+            _ => 0
+        }
+        if code != 0 { out += esc+"${code}m" }
+        let start = t.start
+        for i in t.start..t.end {
+            if !s.is_boundary(i) { continue }
+            let c = s.code_at(i)
+            if c < 32 && c != 9 && c != 10 || c >= 127 && c <= 159 {
+                out += s[start..i]+"�"
+                start = i + (if c < 128 { 1 } else { 2 })
+            }
+        }
+        out += s[start..t.end]
+        if code != 0 { out += esc+"0m" }
+    }
+    out
+}
+
+test "tolerant and escaped" {
+    assert_eq(tokens("/* /* */ */", .rust).len(), 1)
+    assert_eq(tokens("def", .python)[0].kind, .keyword)
+    assert_eq(tokens("interface", .typescript)[0].kind, .keyword)
+    assert_eq(tokens("<!--", .html)[0].kind, .comment)
+    assert(html("<x>", .html).contains("&lt;"))
+    assert(!terminal(str.from_code(27)+"[2J", .python).contains(str.from_code(27)+"[2J"))
+}
+test "partition" (s: str) {
+    for lang in [Language.squid, .c, .rust, .python, .javascript, .typescript, .go, .shell, .json, .toml, .html, .css] {
+        let i = 0
+        for t in tokens(s, lang) {
+            assert_eq(t.start, i)
+            assert(t.end > i && s.is_boundary(t.end))
+            i = t.end
+        }
+        assert_eq(i, s.len())
+    }
+}
