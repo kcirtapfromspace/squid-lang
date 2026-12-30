@@ -101,8 +101,9 @@ A wrong "proved" is the worst thing it can do, so there is a program that tries 
   and each time the prover was right and the compiler was not: where two parts of an expression could both stop
   the program, the second could run first. That is repaired in both compilers, and 6,000 programs since then
   found nothing.
-- Would it notice? We planted 18 mistakes in the prover, one at a time, such as "an index may be the length" or
-  "`break` changes nothing". XX are caught within 100 programs.
+- Would it notice? We planted 19 mistakes in the prover, one at a time, such as "an index may be the length" or
+  "`break` changes nothing". 18 are caught within 100 programs. The one that is not, about `mut` arguments of
+  functions that call themselves, had no test at all before we looked; now `tests/prove.py` catches it.
 - `tests/prove.py`: 47 functions where everything must be proved, and 95 checks that must stay open, each with an
   input that makes it fail.
 - Codex went through the walk and each rule of the kernel as a reviewer who trusts nothing, and found two ways

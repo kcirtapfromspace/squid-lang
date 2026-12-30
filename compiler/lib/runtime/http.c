@@ -56,14 +56,6 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
     return true;
 }
 
-static pthread_once_t http_once = PTHREAD_ONCE_INIT;
-static CURLcode http_init_code;
-static void http_init(void) { http_init_code = curl_global_init(CURL_GLOBAL_DEFAULT); }
-/// Also for std/ws: older versions of curl must not start twice at once.
-static CURLcode http_curl_start(void) {
-    pthread_once(&http_once, http_init);
-    return http_init_code;
-}
 static pthread_mutex_t http_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static CURL *http_pool[8];
 static int http_count;
@@ -125,7 +117,7 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
     struct curl_slist *list = NULL;
     long status = 0;
     int ms = net_ms(timeout);
-    CURLcode rc = http_curl_start();
+    CURLcode rc = tls_start();
     CURL *c = NULL;
     if (rc) goto done;
     if (!u || !m || !http_token(m, method.len) || ms <= 0 || limit < 0 || !http_value(u, url.len) ||

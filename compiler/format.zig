@@ -160,6 +160,7 @@ const Frame = struct {
     signature: bool = false,
     function: bool = false,
     loop: bool = false,
+    inner: u32 = 0,
 };
 
 // Lexer.string recurses on strings inside interpolation. Skip them with an
@@ -370,7 +371,11 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
             frame.signature = true;
             frame.function = true;
         }
-        if (tag == .kw_for or tag == .kw_while) frame.loop = true;
+        if (tag == .kw_for or tag == .kw_while) {
+            frame.loop = true;
+            frame.inner = 0;
+        }
+        if (frame.loop and (tag == .kw_match or tag == .kw_if or (tag == .kw_else and ts[i + 1].tag == .l_brace))) frame.inner += 1;
         if (tag == .kw_requires or tag == .kw_ensures or tag == .arrow) frame.signature = false;
         if (stack.items.len == 0) {
             if (tag == .kw_extern or tag == .kw_const) last_multi = false;
@@ -388,8 +393,8 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
         if (after_open) {
             if (tag == .l_brace) {
                 frame.signature = false;
-                frame.function = false;
-                frame.loop = false;
+                // The braces of a `match` in a contract do not end the head of a loop.
+                if (frame.inner > 0) frame.inner -= 1 else frame.loop = false;
             }
             try stack.append(tmp, frame);
             // One step however many brackets the line opens.

@@ -43,10 +43,13 @@ pub fn module(name: str, doc: str) !alloc -> markdown.Page {
 
 fn group(name: str) -> str {
     match name {
-        "http" | "net" | "url" | "ws" | "redis" => "Servers and clients"
-        "csv" | "json" | "jwt" | "uuid" | "png" | "metrics" | "lru" | "toml" | "proto" | "sqlite" | "postgres" | "bytes" | "gzip" | "hash" => "Data"
-        "fs" | "path" | "io" | "env" | "proc" | "cli" | "term" | "log" | "time" => "Files and system"
-        "task" => "Threads"
+        "http" | "url" | "ws" | "net" | "mail" | "html" | "markdown" | "jwt" => "Web and network"
+        "sqlite" | "postgres" | "redis" => "Databases"
+        "csv" | "json" | "yaml" | "xml" | "toml" | "proto" | "cbor" | "msgpack" | "bytes" => "Data formats"
+        "gzip" | "zip" | "tar" | "png" => "Compression, archives, pictures"
+        "glob" | "fs" | "path" | "io" | "env" | "proc" | "cli" | "term" | "log" => "Files and system"
+        "time" | "cron" | "rand" | "uuid" => "Time and chance"
+        "task" | "metrics" | "lru" | "explore" => "Threads and services"
         _ => "Text and numbers"
     }
 }
@@ -66,7 +69,7 @@ pub fn about(name: str, doc: str) !alloc -> Module {
 
 pub fn index(modules: Vec(Module)) !alloc -> markdown.Page {
     let page = markdown.Page { title: "Library", html: "<h1>Library</h1><p>All of it comes with the compiler. The cells show which effects a module's functions have.</p>\n" }
-    for title in ["Servers and clients", "Data", "Files and system", "Text and numbers", "Threads"] {
+    for title in ["Text and numbers", "Data formats", "Files and system", "Web and network", "Databases", "Threads and services", "Time and chance", "Compression, archives, pictures"] {
         let id = title.lower().replace(" ", "-")
         page.headings.push(markdown.Heading { id, text: title, level: 2 })
         page.html += "<h2 id=\"${id}\">${title}</h2>\n<ul class=\"shelf\">\n"

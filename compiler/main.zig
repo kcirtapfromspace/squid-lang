@@ -100,7 +100,7 @@ const App = struct {
 
     fn locate(app: *App, p: *project.Project, tests: bool) !void {
         const given = p.join(&.{ p.cwd, app.path orelse "." });
-        const stat = Io.Dir.cwd().statFile(app.io, given, .{}) catch fatal("there is no {s}", .{app.path orelse "."});
+        const stat = app.statFile(given) catch fatal("there is no {s}", .{app.path orelse "."});
         if (stat.kind != .directory) {
             const dir = std.fs.path.dirname(given).?;
             const pkg = try p.openPackage(p.findRoot(dir) orelse dir, null);
@@ -159,6 +159,7 @@ const App = struct {
         try c.appendSlice(app.a, project.runtime_h);
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        const runtime_end = c.items.len;
         for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
             // `// link: curl` on the first line.
             if (std.mem.startsWith(u8, l.c, "// link: ")) {
@@ -167,6 +168,12 @@ const App = struct {
             }
             try c.appendSlice(app.a, noInclude(l.c));
         };
+        for (libs.items) |lib| {
+            if (std.mem.eql(u8, lib, "curl")) {
+                try c.insertSlice(app.a, runtime_end, noInclude(@embedFile("lib/runtime/tls.c")));
+                break;
+            }
+        }
         try c.appendSlice(app.a, out.code);
         return .{ .code = c.items, .libs = libs.items };
     }
@@ -183,7 +190,7 @@ const App = struct {
         while (it.next()) |dir| {
             if (dir.len == 0) continue;
             const full = std.fs.path.join(app.a, &.{ dir, name }) catch @panic("out of memory");
-            const stat = Io.Dir.cwd().statFile(app.io, full, .{}) catch continue;
+            const stat = app.statFile(full) catch continue;
             if (stat.kind == .file) {
                 Io.Dir.cwd().access(app.io, full, .{ .execute = true }) catch continue;
                 return full;
@@ -492,8 +499,15 @@ const App = struct {
         std.debug.print("{s}\n", .{f.p.short(out)});
     }
 
+    /// On Linux, Zig 0.16 takes a name that is too long for a mistake of the program and stops.
+    fn statFile(app: *App, path: []const u8) !Io.File.Stat {
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (part.len > 255) return error.NameTooLong;
+        return Io.Dir.cwd().statFile(app.io, path, .{});
+    }
+
     fn checkOutput(app: *App, out: []const u8) void {
-        const stat = Io.Dir.cwd().statFile(app.io, out, .{}) catch return;
+        const stat = app.statFile(out) catch |e| return if (e == error.NameTooLong) app.cannotWrite(out, e);
         if (stat.kind == .directory) fatal("cannot write {s}: it is a folder", .{out});
     }
 
@@ -648,7 +662,7 @@ const App = struct {
         var out: std.ArrayList([]const u8) = .empty;
         const given: []const []const u8 = if (app.paths.items.len == 0) &.{"."} else app.paths.items;
         for (given) |g| {
-            const stat = Io.Dir.cwd().statFile(app.io, g, .{}) catch fatal("there is no {s}", .{g});
+            const stat = app.statFile(g) catch fatal("there is no {s}", .{g});
             if (stat.kind != .directory) {
                 try out.append(app.a, g);
                 continue;

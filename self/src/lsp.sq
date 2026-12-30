@@ -241,37 +241,7 @@ struct Server {
     stopped: bool = false
 }
 
-// std/json spells control characters as \u00xx. Zig uses the short
-// escapes where available. Skip escaped backslashes in literal text.
-fn short_escapes(msg: str) !alloc -> str {
-    let start = 0
-    let i = 0
-    let out = ""
-    while let .some(at) = msg.find_from("\\", i) {
-        i = at + 2
-        if at + 6 > msg.len() || msg.byte(at + 1) != 'u' { continue }
-        let escape = match msg[at + 2..at + 6] {
-            "0008" => "\\b"
-            "0009" => "\\t"
-            "000a" => "\\n"
-            "000c" => "\\f"
-            "000d" => "\\r"
-            _ => continue
-        }
-        out += msg[start..at]
-        out += escape
-        start = at + 6
-        i = start
-    }
-    if start == 0 { msg } else { out + msg[start..] }
-}
-
-test "LSP uses short JSON escapes without changing quoted backslashes" {
-    assert_eq(short_escapes(json.encode("\\u000a\t\n\r")), "\"\\\\u000a\\t\\n\\r\"")
-}
-
-fn send(encoded: str) !alloc !io !proc {
-    let msg = short_escapes(encoded)
+fn send(msg: str) !alloc !io !proc {
     let header = "Content-Length: ${msg.len()}\r\n\r\n"
     if !io.write_bytes(header.bytes()) || !io.write_bytes(msg.bytes()) || !io.flush() {
         eprint("squidc: BrokenPipe")

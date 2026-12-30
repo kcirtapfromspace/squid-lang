@@ -1,0 +1,4 @@
+fn a() !io { print(1.0e) } //~ LEX_BAD_NUMBER
+fn b() !io { print(1.0e2e3) } //~ LEX_BAD_NUMBER
+fn c() !io { print(1.0e_309) } //~ LEX_BAD_NUMBER
+fn main() !io { print(1.0e309) } //~ PRS_NUMBER_TOO_BIG

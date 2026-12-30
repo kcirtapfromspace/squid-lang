@@ -40,6 +40,7 @@ fn middle(a: str, n: i64, b: str) !alloc -> i64 { a.len() + n + b.len() }
 fn attempt(x: str, n: Option(i64)) !alloc -> Option(i64) {
     .some(middle(x + "a", n?, x + "b"))
 }
+fn snapshot<T>(x: T) !alloc -> fn() -> T { || x }
 fn ownership(n: i64) !io !alloc {
     let x = text(n)
     let xs = [x]
@@ -59,6 +60,16 @@ fn ownership(n: i64) !io !alloc {
         }
         .none => say("-")
     }
+    let nested = [Option.some([x + "!"])]
+    let saved = snapshot(nested)
+    match nested {
+        [.some([s])] => {
+            defer say(s)
+            nested = []
+        }
+        _ => say("-")
+    }
+    print(saved() == [Option.some([x + "!"])])
     print(deferred(x))
     let fs: Vec(fn() -> i64) = []
     for i in 0..n { fs.push(|| fs.len()) }
@@ -463,7 +474,7 @@ class Gen:
                 lines.append((f'print("{name} ${{{name}({", ".join(a for a, _ in args)})}}")', name, call, [f({}) for _, f in args]))
         n = self.r.randint(1, 12)
         x = str(n)
-        self.out.extend(["4", x + "!", x + x + "!", x + "!", x + "!", str(n - 1),
+        self.out.extend(["4", x + "!", x + x + "!", x + "!", x + "!", "true", x + "!", str(n - 1),
                          ".none" if n % 2 == 0 else f".some({2 * (len(x) + 1) + n})"])
         self.out.extend(f"{x}{i}!" for i in range(n))
         text += "fn main() !io !alloc {\nownership(" + x + ")\n" + "\n".join(l[0] for l in lines) + "\n}\n"

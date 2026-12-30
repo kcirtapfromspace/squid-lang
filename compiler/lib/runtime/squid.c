@@ -1707,12 +1707,20 @@ typedef struct {
 static SqSearch sq_search;
 
 #ifndef __wasi__
-static FILE *sq_capture;
+// What a test that failed says, in a file that parent and child share, with one position for both. No FILE: glibc
+// may keep the old position when it goes back to a place that is still in its buffer.
+static int sq_capture = -1;
+static bool sq_capture_io(bool out, void *p, size_t n) {
+    for (size_t done = 0; done < n;) {
+        ssize_t k = out ? write(sq_capture, (char *)p + done, n - done) : read(sq_capture, (char *)p + done, n - done);
+        if (k == 0 || (k < 0 && errno != EINTR)) return false;
+        if (k > 0) done += (size_t)k;
+    }
+    return true;
+}
 static void sq_record(void) {
     int header[] = {sq_used, (int)sq_inputs.len};
-    fwrite(header, sizeof header, 1, sq_capture);
-    if (sq_inputs.len) fwrite(sq_inputs.ptr, 1, sq_inputs.len, sq_capture);
-    fflush(sq_capture);
+    if (sq_capture_io(true, header, sizeof header) && sq_inputs.len) sq_capture_io(true, (void *)sq_inputs.ptr, (size_t)sq_inputs.len);
     sq_str_drop(sq_inputs);
     sq_inputs = (SqStr){0};
 }
@@ -1878,13 +1886,12 @@ static int sq_continue(int result, SqStr message) {
         message = sq_test_err;
         sq_test_err = (SqStr){0};
 #else
-        rewind(sq_capture);
-        if (ftruncate(fileno(sq_capture), 0)) return 2;
+        if (lseek(sq_capture, 0, SEEK_SET) || ftruncate(sq_capture, 0)) return 2;
         fflush(stdout);
         pid_t pid = fork();
         if (pid < 0) return 2;
         if (!pid) {
-            dup2(fileno(sq_capture), 2);
+            dup2(sq_capture, 2);
             if (s->shrinking || t->source) {
                 int fd = open("/dev/null", O_WRONLY);
                 dup2(fd, 1);
@@ -1909,19 +1916,18 @@ static int sq_continue(int result, SqStr message) {
         }
         result = status == 0 ? 0 : status == (77 << 8) ? 2 : 1;
         if (result == 1) {
-            fseek(sq_capture, 0, SEEK_END);
-            long size = ftell(sq_capture);
-            rewind(sq_capture);
+            int64_t size = lseek(sq_capture, 0, SEEK_END);
+            if (size < 0 || lseek(sq_capture, 0, SEEK_SET)) return 2;
             int h[2];
-            if (t->source && fread(h, sizeof h, 1, sq_capture) && h[0] >= 0 && h[0] <= SQ_WORDS && h[1] >= 0 && h[1] <= size-(long)sizeof h) {
+            if (t->source && size >= (int64_t)sizeof h && sq_capture_io(false, h, sizeof h) && h[0] >= 0 && h[0] <= SQ_WORDS && h[1] >= 0 && h[1] <= size-(int64_t)sizeof h) {
                 sq_used = h[0];
                 sq_inputs = sq_str_new(NULL, h[1]);
-                if (h[1] && !fread((void *)sq_inputs.ptr, h[1], 1, sq_capture)) return 2;
-            } else rewind(sq_capture);
-            size -= ftell(sq_capture);
+                if (h[1] && !sq_capture_io(false, (void *)sq_inputs.ptr, (size_t)h[1])) return 2;
+                size -= (int64_t)sizeof h + h[1];
+            } else if (lseek(sq_capture, 0, SEEK_SET)) return 2;
             if (size > 0) {
                 message = sq_str_new(NULL, size);
-                if (!fread((void *)message.ptr, size, 1, sq_capture)) return 2;
+                if (!sq_capture_io(false, (void *)message.ptr, (size_t)size)) return 2;
             } else message = sq_str_new("test process failed", 19);
         }
 #endif
@@ -1954,12 +1960,13 @@ static int sq_samples(const SqTest *tests, int n) {
     }
     sq_sampling = true;
 #ifndef __wasi__
-    sq_capture = tmpfile();
-    if (!sq_capture) { perror("test output"); return 2; }
+    FILE *capture = tmpfile();
+    if (!capture) { perror("test output"); return 2; }
+    sq_capture = fileno(capture);
 #endif
     int result = sq_continue(-1, (SqStr){0});
 #ifndef __wasi__
-    fclose(sq_capture);
+    fclose(capture);
 #endif
     return result;
 }

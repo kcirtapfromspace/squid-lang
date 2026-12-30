@@ -758,6 +758,442 @@ fn main() -> Result(unit) {
     print(f"LRU 30000 operations {(time.monotonic()-start)*1000:.1f} ms")
 
 
+def libsc_archive(folder, name):
+    import io
+    import zipfile
+    from unittest.mock import patch
+    import tarfile
+
+    rng = random.Random(910)
+    binary = build(folder, name, '''
+import "std/NAME" as archive
+import "std/bytes"
+import "std/io"
+fn main() -> Result(unit) {
+    while let .some(line) = io.read_line() {
+        match archive.read(bytes.from_hex(line)?) {
+            .ok(files) => print(bytes.hex(archive.write(files)?))
+            .err(_) => print("-")
+        }
+    }
+    .ok
+}
+'''.replace("NAME", name))
+    archives, expected = [], []
+    for i in range(40):
+        buf = io.BytesIO()
+        files = {f"d/{j}é": rng.randbytes(rng.randrange(200)) * rng.randrange(1, 5)
+                 for j in range(rng.randrange(1, 6))}
+        if name == "zip":
+            # Lower the threshold to exercise the ZIP64 directory and extra fields.
+            limit = 20 if i % 4 == 3 else zipfile.ZIP64_LIMIT
+            with patch.object(zipfile, "ZIP64_LIMIT", limit), zipfile.ZipFile(
+                buf, "w", compression=i % 2 * 8
+            ) as z:
+                z.comment = b"end"
+                for key, data in files.items():
+                    with z.open(key, "w", force_zip64=i % 3 == 0 or i % 4 == 3) as f:
+                        f.write(data)
+        else:
+            if i % 3 == 1:
+                files["a" * 150] = b"long"
+            with tarfile.open(fileobj=buf, mode="w:gz" if i % 2 else "w") as t:
+                for key, data in files.items():
+                    info = tarfile.TarInfo(key)
+                    info.size = len(data)
+                    info.mtime = 123.5
+                    t.addfile(info, io.BytesIO(data))
+        archives.append(buf.getvalue())
+        expected.append(files)
+    broken = [b[:10] for b in archives]
+    noise = [rng.randbytes(i) for i in range(300)]
+    for i in range(500):
+        b = bytearray(rng.choice(archives))
+        b[rng.randrange(len(b))] ^= rng.randrange(1, 256)
+        noise.append(b)
+    results = lines(binary, [b.hex() for b in archives + broken + noise])
+    assert results[40:80] == ["-"] * 40 and len(results) == 880
+    for i, files in enumerate(expected):
+        buf = io.BytesIO(bytes.fromhex(results[i]))
+        if name == "zip":
+            with zipfile.ZipFile(buf) as z:
+                assert {k: z.read(k) for k in z.namelist()} == files
+        else:
+            with tarfile.open(fileobj=buf) as t:
+                assert {m.name: t.extractfile(m).read() for m in t if m.mtime == 123.5} == files
+        if i == 0:
+            path = Path(folder) / ("sample." + name)
+            path.write_bytes(buf.getvalue())
+            command = ["unzip", "-tqq", path] if name == "zip" else ["tar", "-tf", path]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    print(name, "40 round trips, 40 truncated, 800 random or mutated")
+
+
+def libsc_codec(folder, name):
+    import struct
+    import json
+
+    binary = build(folder, name, '''
+import "std/NAME" as codec
+import "std/io"
+import "std/json"
+import "std/bytes"
+fn main() -> Result(unit) {
+    while let .some(s)=io.read_line() {
+        if let .some(text)=s.strip_prefix("+") {
+            print(bytes.hex(codec.encode_value(codec.from_json(json.parse(text)?)?)?))
+            continue
+        }
+        match codec.decode_value(bytes.from_hex(s)?) {
+            .ok(v)=>match codec.to_json(v) {
+                .ok(j)=>print(json.encode(j))
+                .err(_)=>print("="+bytes.hex(codec.encode_value(v)?))
+            }
+            .err(_)=>print("-")
+        }
+    }
+    .ok
+}
+'''.replace("NAME", name))
+    rng = random.Random(511)
+    cbor = name == "cbor"
+
+    def integer(n):
+        if cbor:
+            x = n if n >= 0 else -1-n
+            base = 0 if n >= 0 else 32
+            if x < 24:
+                return bytes([base+x])
+            width = next(w for w in (1, 2, 4, 8) if x < 1 << (8*w))
+            return bytes([base+23+width.bit_length()])+x.to_bytes(width, "big")
+        if -32 <= n <= 127:
+            return bytes([n & 255])
+        width = next(w for w in (1, 2, 4, 8) if -(1 << (8*w-1)) <= n < 1 << (8*w))
+        code = (0xcf if n < 0 else 0xcb)+width.bit_length()
+        return bytes([code])+n.to_bytes(width, "big", signed=n < 0)
+
+    def wire(x):
+        if isinstance(x, int):
+            return integer(x)
+        if isinstance(x, str):
+            data = x.encode()
+            return bytes([(96 if cbor else 160)+len(data)])+data
+        if isinstance(x, float):
+            if cbor:
+                for code, fmt in [(249, ">e"), (250, ">f")]:
+                    try:
+                        b = struct.pack(fmt, x)
+                    except OverflowError:
+                        continue
+                    if struct.unpack(fmt, b)[0] == x:
+                        return bytes([code])+b
+            return bytes([251 if cbor else 203])+struct.pack(">d", x)
+        if isinstance(x, list):
+            return bytes([(128 if cbor else 144)+len(x)])+b"".join(map(wire, x))
+        keys = sorted(x, key=wire)
+        return bytes([(160 if cbor else 128)+len(x)])+b"".join(wire(k)+wire(x[k]) for k in keys)
+
+    values = []
+    for i in range(300):
+        n = 1 << rng.randrange(1, 63)
+        values.append({"xyz": [rng.randrange(-n, n), "é"*rng.randrange(10)],
+                       "a": rng.choice([1.5, 65536.5, rng.random()])})
+    data = [wire(x).hex() for x in values]
+    assert lines(binary, ["+"+json.dumps(x, ensure_ascii=False) for x in values]) == data
+    assert [json.loads(s) for s in lines(binary, data)] == values
+    # Round-trip types that cannot pass through the JSON bridge.
+    special = []
+    for i in range(100):
+        payload = rng.randbytes(3+i%12)
+        if cbor:
+            special.append(b"\xd8\x64"+bytes([64+len(payload)])+payload)
+        else:
+            seconds = rng.choice([rng.randrange(2**32), -1-i, 2**33+i])
+            ns = rng.randrange(1, 10**9)
+            if seconds < 0:
+                special.append(b"\xc7\x0c\xff"+struct.pack(">Iq", ns, seconds))
+            else:
+                special.append(b"\xd7\xff"+struct.pack(">Q", ns << 34 | seconds))
+            if len(payload) not in (4, 8):
+                special.append(bytes([199, len(payload), i])+payload)
+    hex_values = [x.hex() for x in special]
+    assert lines(binary, hex_values) == ["="+s for s in hex_values]
+    broken = [s[:-2] for s in data]
+    noise = [rng.randbytes(i % 200).hex() for i in range(2000)]
+    result = lines(binary, broken+noise)
+    assert len(result) == 2300 and result[:300] == ["-"]*300
+    print(name, "300 each direction,", len(special), "binary round trips, 300 truncated, 2000 random")
+
+
+def libsa_inputs(rng, alphabet):
+    return ["".join(rng.choices(alphabet, k=rng.randrange(100))) for _ in range(2000)]
+
+
+def libsa_run(binary, values, broken, fuzz, large):
+    import json
+
+    data = values + broken + fuzz
+    got = lines(binary, [json.dumps(x) for x in data])
+    assert len(got) == len(data)
+    assert got[len(values):len(values)+len(broken)] == ["!"] * len(broken)
+    start = time.monotonic()
+    assert lines(binary, [json.dumps(large)])[0] != "!"
+    print(f"{binary.name} {len(values)} valid, {len(broken)} broken, {len(fuzz)} fuzz, "
+          f"{len(large[-1] if isinstance(large, list) else large)} chars {(time.monotonic()-start)*1000:.1f} ms")
+    return got[:len(values)]
+
+
+def libsa_yaml(folder):
+    import json
+    import shutil
+
+    if not shutil.which("ruby"):
+        return print("SKIP Ruby's YAML unavailable")
+    rng = random.Random(711)
+    binary = build(folder, "yaml_check", """
+import "std/io"
+import "std/json"
+import "std/yaml"
+fn main() -> Result(unit) {
+    while let .some(s) = io.read_line() {
+        match yaml.parse(json.decode<str>(s)?) {
+            .ok(v) => print(yaml.write(v)?)
+            .err(_) => print("!")
+        }
+    }
+    .ok
+}
+""")
+    values = [{"name": "foo # " + str(i), "items": [rng.randrange(-100, 100), None,
+               rng.choice([True, False]), {"price": rng.random()}]} for i in range(200)]
+    def psych(expr, data):
+        script = "puts JSON.generate(JSON.parse(STDIN.read).map { |x| " + expr + " })"
+        return json.loads(subprocess.check_output(
+            ["ruby", "-rjson", "-ryaml", "-e", script], input=json.dumps(data).encode()))
+    docs = psych("YAML.dump(x)", values)
+    got = libsa_run(binary, docs + list(map(json.dumps, values)),
+                    ["[", "{a: b", "*bad", "!custom x", "a: b\na: c", "'bad"],
+                    libsa_inputs(rng, "[]{}#-* &!:,>\n'\\\"éab01"), "- [1, 2, true]\n" * 20000)
+    assert psych("YAML.safe_load(x)", got) == values * 2
+
+
+def libsa_xml(folder):
+    import xml.etree.ElementTree as et
+
+    rng = random.Random(712)
+    binary = build(folder, "xml_check", """
+import "std/io"
+import "std/json"
+import "std/xml"
+fn main() -> Result(unit) {
+    while let .some(s) = io.read_line() {
+        match xml.parse(json.decode<str>(s)?) {
+            .ok(v) => print(xml.write(v)?)
+            .err(_) => print("!")
+        }
+    }
+    .ok
+}
+""")
+    values = []
+    for _ in range(300):
+        root = et.Element("{urn:a}doc")
+        for i in range(rng.randrange(10)):
+            child = et.SubElement(root, "child", {"{urn:b}id": str(i)})
+            child.text = "".join(rng.choices("abc&<>'é🌍", k=20))
+            child.tail = str(rng.randrange(1000))
+        values.append(et.tostring(root, encoding="unicode"))
+    got = libsa_run(binary, values, ["<a>", "<a/>x", "<x>&#0;</x>", "<!DOCTYPE a><a/>",
+                    "<x a='</'/>", "<a></b>", "<x><!-----></x>"],
+                    libsa_inputs(rng, "<>&!?/[]-: abc=01'é🌍"), "<a>" + "<x n='2'/>"*30000 + "</a>")
+    for x, y in zip(values, got):
+        assert et.tostring(et.fromstring(x)) == et.tostring(et.fromstring(y))
+
+
+def libsa_mail(folder):
+    import email
+    import email.policy
+    import json
+
+    binary = build(folder, "mail_check", """
+import "std/env"
+import "std/io"
+import "std/json"
+import "std/mail"
+import "std/bytes"
+fn main() -> Result(unit) {
+    while let .some(line)=io.read_line() {
+        let s=json.decode<str>(line)?
+        let m=mail.Message {
+            from:"a@example.org",to:["b@example.org"],subject:if s.len()>4097 {"large"}else{s},text:".dot"+s,
+            html:.some("<p>"+s+"</p>"),
+            attachments:[mail.Attachment {name:"café.txt",data:s.bytes()}]
+        }
+        if let .some(port)=env.args().first() {
+            mail.send(mail.Options {host:"127.0.0.1",port:port.to_i64() ?? 0},m)?
+        }else{
+            match mail.compose(m) {
+                .ok(data)=>print(bytes.base64(data.bytes()))
+                .err(_)=>print("!")
+            }
+        }
+    }
+    .ok
+}
+""")
+    import base64
+
+    def check(data, s):
+        msg = email.message_from_bytes(data, policy=email.policy.default)
+        assert str(msg["Subject"]) == s
+        assert msg.get_body(("plain",)).get_content() == ".dot" + s
+        assert msg.get_body(("html",)).get_content() == "<p>" + s + "</p>"
+        attachment, = msg.iter_attachments()
+        assert attachment.get_filename() == "café.txt"
+        assert attachment.get_payload(decode=True) == s.encode()
+
+    rng = random.Random(713)
+    values = libsa_inputs(rng, "abc=. é🌍<>")[:150]
+    got = libsa_run(binary, values, ["x\nBcc: y", "a\rb", "\0", "x"*4097],
+                    libsa_inputs(rng, "a\r\n.\x00xé"), "a"*250000)
+    for line, s in zip(got, values):
+        check(base64.b64decode(line), s)
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+        with subprocess.Popen([binary, str(listener.getsockname()[1])], stdin=subprocess.PIPE) as proc:
+            proc.stdin.write(b'"test"\n')
+            proc.stdin.close()
+            conn, _ = listener.accept()
+            conn.settimeout(5)
+            with conn, conn.makefile("rwb", buffering=0) as f:
+                f.write(b"220 ready\r\n")
+                for command, response in [
+                    (b"EHLO localhost", b"250-hello\r\n250 OK"),
+                    (b"MAIL FROM:<a@example.org>", b"250 OK"),
+                    (b"RCPT TO:<b@example.org>", b"250 OK"),
+                    (b"DATA", b"354 send"),
+                ]:
+                    assert f.readline() == command + b"\r\n"
+                    f.write(response + b"\r\n")
+                data = bytearray()
+                while (line := f.readline()) != b".\r\n":
+                    assert line
+                    data.extend(line[1:] if line.startswith(b"..") else line)
+                f.write(b"250 queued\r\n")
+                assert f.readline() == b"QUIT\r\n"
+                f.write(b"221 bye\r\n")
+                check(data, "test")
+            assert proc.wait(timeout=5) == 0
+
+
+def libsa_cron(folder):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    binary = build(folder, "cron_check", """
+import "std/time"
+import "std/cron"
+import "std/io"
+fn main() -> Result(unit) {
+    let zone=time.Zone.load("America/Denver")?
+    while let .some(s)=io.read_line() {
+        let [a,b]=s.split("|") else {print("!")
+        continue}
+        match cron.parse(b) {
+            .ok(c)=>print(c.next(a.to_i64() ?? 0,zone) ?? -1)
+            .err(_)=>print("!")
+        }
+    }
+    .ok
+}
+""")
+    rng = random.Random(714)
+    zone = ZoneInfo("America/Denver")
+    data, expected = [], []
+    for i in range(400):
+        start = rng.choice([1710057600, 1730617200, 1700000000]) + rng.randrange(-86400, 86400)
+        minute, hour, step = rng.randrange(60), rng.randrange(24), rng.randrange(1, 21)
+        days = sorted(rng.sample(range(7), 4))
+        spec = f"{minute}/" + str(step) + f" {hour} * * " + ",".join(map(str, days))
+        data.append(f"{start}|{spec}")
+        t = start - start % 60 + 60
+        while True:
+            d = datetime.fromtimestamp(t, zone)
+            if d.minute in range(minute, 60, step) and d.hour == hour and d.isoweekday() % 7 in days:
+                break
+            t += 60
+        expected.append(str(t))
+    broken = ["0|" + x for x in ["@bad", "* *", "60 * * * *", "* * * * 9", "*/0 * * * *"]]
+    fuzz = ["0|" + x for x in libsa_inputs(rng, "0123456789*/,-   aé")]
+    assert lines(binary, data + broken + fuzz)[:len(data)+len(broken)] == expected + ["!"]*len(broken)
+    start = time.monotonic()
+    assert lines(binary, data*50) == expected*50
+    print(f"cron 400 valid, 5 broken, 2000 fuzz, 20000 searches {(time.monotonic()-start)*1000:.1f} ms")
+
+
+def libsa_glob(folder):
+    import fnmatch
+    import functools
+    import json
+
+    binary = build(folder, "glob_check", """
+import "std/io"
+import "std/env"
+import "std/json"
+import "std/glob"
+fn main() -> Result(unit) {
+    if let .some(root)=env.args().first() {
+        print(json.encode(glob.walk(root,"**/*.{sq,zig}")?))
+        return .ok
+    }
+    while let .some(s)=io.read_line() {
+        let [pat,path]=json.decode<Vec(str)>(s)? else {return .err(error("bad test"))}
+        match glob.compile(pat) {
+            .ok(p)=>print(p.matches(path))
+            .err(_)=>print("!")
+        }
+    }
+    .ok
+}
+""")
+
+    def reference(pattern, path):
+        parts = path.split("/")
+        tokens = pattern.split("/")
+
+        @functools.cache
+        def match(i, j):
+            if i == len(tokens):
+                return j == len(parts)
+            if tokens[i] == "**":
+                return match(i+1, j) or (j < len(parts) and match(i, j+1))
+            if j == len(parts):
+                return False
+            options = tokens[i].strip("{}").split(",")
+            return any(fnmatch.fnmatchcase(parts[j], x) for x in options) and match(i+1, j+1)
+        return match(0, 0)
+
+    rng = random.Random(715)
+    tokens = ["**", "*", "a*", "b?", "[a-z]", "[!a]", "{a,b}", "?", "a", "b"]
+    values = []
+    for _ in range(3000):
+        pat = "/".join(rng.choices(tokens, k=rng.randrange(1, 7)))
+        if pat.endswith("/**"):
+            pat += "/*"
+        path = "/".join(rng.choices(["a", "b", "ab", ".c", "é"], k=rng.randrange(1, 6)))
+        values.append([pat, path])
+    broken = [[s, "a"] for s in ["[", "[b-a]", "{a", "{a}", "}", "x"*4097]]
+    fuzz = [[s, "a/b"] for s in libsa_inputs(rng, "*?[]{},/-!abcé")]
+    got = libsa_run(binary, values, broken, fuzz, ["**/a", "x/"*150000+"a"])
+    for (pat, path), actual in zip(values, got):
+        assert actual == str(reference(pat, path)).lower(), (pat, path, actual)
+    with tempfile.TemporaryDirectory(dir=folder) as root:
+        (Path(root)/"src").mkdir()
+        for name in ["src/a.sq", "b.zig", "x", "src/a.txt"]:
+            (Path(root)/name).touch()
+        assert json.loads(subprocess.check_output([binary, root])) == ["b.zig", "src/a.sq"]
+
+
 if __name__ == "__main__":
     Path("tmp").mkdir(exist_ok=True)
     os.environ["PATH"] = (
@@ -775,3 +1211,12 @@ if __name__ == "__main__":
         term(folder)
         metrics(folder)
         lru(folder)
+        libsc_archive(folder, "zip")
+        libsc_archive(folder, "tar")
+        libsc_codec(folder, "cbor")
+        libsc_codec(folder, "msgpack")
+        libsa_yaml(folder)
+        libsa_xml(folder)
+        libsa_mail(folder)
+        libsa_cron(folder)
+        libsa_glob(folder)

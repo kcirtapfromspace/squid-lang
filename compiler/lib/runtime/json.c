@@ -488,8 +488,11 @@ static void json_quote(JsonWriter *w, SqStr s) {
         sq_str_append(&w->out, (SqStr){0, s.ptr + start, i - start});
         start = i + 1;
         json_char(w, '\\');
+        static const char brief[32] = {['\b'] = 'b', ['\t'] = 't', ['\n'] = 'n', ['\f'] = 'f', ['\r'] = 'r'};
         if (c >= 32)
             json_char(w, c);
+        else if (brief[c])
+            json_char(w, brief[c]);
         else {
             const char *hex = "0123456789abcdef";
             sq_str_append(&w->out, SQ_LIT("u00"));

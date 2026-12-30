@@ -245,29 +245,29 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that call
 
 | | |
 |---|---|
-| `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
-| `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
-| `http` `net` `url` | HTTP(S) client and server, TCP. Use `http.stream` to send a reply a piece at a time. Each `write` or `write_text` goes out at once. The connection closes when the writer returns. |
-| `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
-| `sqlite` | a database in a file, rows into structs |
-| `redis` | Redis over TCP, RESP2 and RESP3 |
-| `markdown` | Markdown to HTML |
-| `jwt` | HS256 JSON Web Tokens |
-| `uuid` | UUID v4 and v7 |
-| `semver` | Semantic versions and ranges |
-| `decimal` | Fixed-scale decimal arithmetic |
-| `diff` | Myers edits and unified patches |
-| `png` | 8-bit PNG images |
-| `term` | Terminal colours, column widths and tables |
-| `metrics` | Thread-safe Prometheus metrics |
-| `lru` | Weighted least-recently-used cache |
-| `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
-| `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
-| `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
-| `explore` | shortest paths to broken rules, deadlocks and states with no route to a goal |
-| `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
-| `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
+| `fs` `path` `glob` `io` `env` `proc` | files, paths and patterns for them, the terminal, arguments and variables, running programs, stop signals |
+| `cli` `term` `log` | switches and help, colours and tables, a log |
+| `time` `cron` `rand` `uuid` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; schedules in five fields; chance; UUID v4 and v7 |
+| `http` `url` `ws` `net` | HTTP(S) client and server, WebSockets both ways (`ws.accept` in an `http` handler, `ws.connect`), TCP and TLS. `http.stream` sends a reply a piece at a time |
+| `html` `markdown` `mail` | escaping, Markdown to HTML, MIME messages and SMTP |
+| `sqlite` `postgres` `redis` | a database in a file or a server, rows into structs, a pool, `LISTEN`/`NOTIFY`; Redis with RESP2 and RESP3 |
+| `json` `toml` `yaml` `csv` `xml` | reading and writing text formats; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
+| `cbor` `msgpack` `proto` `bytes` | binary formats, Protocol Buffers, numbers and Base64 in bytes |
+| `gzip` `zip` `tar` `png` | compression, archives with limits against bombs and `../`, pictures |
+| `task` `metrics` `lru` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads; Prometheus metrics; a cache with a limit |
+| `regex` `diff` `semver` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`, in time that grows with the text only; edits and patches; versions and ranges |
+| `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others, signed tokens |
+| `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
+
+With `import "std/net"`, `net.connect_tls("example.org", 443, 5.0, net.Tls {})?` gives the same
+`Conn` as `net.connect`. The five seconds include the handshake. Use `set_timeout` for reads and writes.
+One thread can read while another writes. The client checks the certificate chain and the server name.
+Set `ca_file` to a PEM file for a private authority. When connecting by IP, set `server_name` to the DNS
+name on the certificate. Plain TCP alone needs no libcurl.
+
+Set `tls: .some(net.Tls {})` in `redis.Options` or `mail.Options` for TLS from the first byte.
+For SMTP also set `port: 465`. Without TLS, `mail.send` refuses credentials. It does not support STARTTLS.
 
 For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every
 `pub fn` that takes and gives numbers (`i64` and `u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or a

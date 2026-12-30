@@ -19,6 +19,15 @@ struct Tiny { x: u8 }
 const END = 2
 fn P.reset(mut self: P) { self.x = 0 }
 fn change(mut x: i64) { x = 2 }
+fn climb(mut x: i64, n: i64) {
+    x = 2
+    if n > 0 { climb(mut x, n - 1) }
+}
+fn drain(mut xs: Vec(i64)) !alloc {
+    if xs.is_empty() { return }
+    let _ = xs.pop()
+    drain(mut xs)
+}
 fn set_one(mut x: i64) -> i64 {
     x = 1
     x
@@ -87,6 +96,8 @@ BAD = [
     (POST, "", "closure captured old value", "fn capture() !alloc -> i64 ensures result == 1 { let x = 0; let f = || x; x = 1; f() }"),
     (INDEX, "", "closure body", "fn lambda_index() !alloc { let v = [1]; let f = |i: i64| v[i]; let _ = f(1) }"),
     (POST, "", "mut argument replaced", "fn changed() -> i64 ensures result == 1 { let x = 1; change(mut x); x }"),
+    (POST, "", "mut argument of a function that calls itself", "fn climbed() -> i64 ensures result == 1 { let x = 1; climb(mut x, 1); x }"),
+    (INDEX, "", "list emptied by a function that calls itself", "fn drained() !alloc -> i64 { let xs = [1, 2]; drain(mut xs); xs[0] }"),
     (POST, "", "method mutates receiver", "fn method() -> i64 ensures result == 1 { let p = P { x: 1 }; p.reset(); p.x }"),
     (POST, "", "field update", "fn update() -> i64 ensures result == 1 { let p = P { x: 1 }; p.x = 2; p.x }"),
     (POST, "", "nested write", "fn nested() !alloc -> i64 ensures result == 1 { let b = Box { ps: [P { x: 1 }] }; b.ps[0].x = 2; b.ps[0].x }"),
@@ -106,6 +117,7 @@ BAD = [
     (OVER, "65535", "narrow product", "fn product(x: u16) -> u16 { x * 2 }"),
     (OVER, "18446744073709551615", "unsigned maximum", "fn wide(x: u64) -> u64 { x + 1 }"),
     ("fit", "256", "checked conversion", "fn narrow(x: i64) -> u8 { x.to_u8() }"),
+    ("fit", "256.0", "checked float wrap", "fn float_wrap(x: f64) -> u8 ensures result <= 255 { x.wrap_u8() }"),
     (POST, "256", "wrapped byte", "fn wrap(x: i64) -> u8 ensures result != 0 { x.wrap_u8() }"),
     (POST, "9223372036854775807", "wrapping addition", "fn wrapped(x: i64) -> i64 ensures result > 0 { x.wrapping_add(1) }"),
     ("shift", "8", "width shift", "fn left(x: u8) -> u8 { x << x }"),
