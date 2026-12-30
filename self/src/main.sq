@@ -5,8 +5,10 @@ import "std/path"
 import "std/proc"
 import "./codegen"
 import "./diag"
+import "./doc"
 import "./format"
 import "./library"
+import "./lsp"
 import "./manifest"
 import "./parser"
 import "./project"
@@ -580,6 +582,33 @@ fn next_value(args: Vec(str), mut i: i64) !alloc !io !proc -> str {
     args[i - 1]
 }
 
+fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
+    let what = self.paths.first() ?? "std"
+    if what == "std" {
+        for name in project.LIBS {
+            let intro = ""
+            for line in library.std(name + ".sq").unwrap().split("\n") {
+                let .some(body) = line.strip_prefix("/// ") else { break }
+                intro += " " + body
+            }
+            if let .some(i) = intro.find(". ") { intro = intro[..i + 1] }
+            print("std/${name.pad_end(8, " ")} ${intro.trim_start()}")
+        }
+        print("std/core     What every file can use without an import.")
+        return
+    }
+    let p = project.init(cache_dir())
+    if let .some(name) = what.strip_prefix("std/") {
+        p.root = p.standard(name) ?? fatal("the standard library has no ${what}")
+    } else { self.locate(mut p, false) }
+    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
+    p.modules = []
+    if s.diags.errors == 0 { s.run() }
+    self.report(mut s.diags)
+    let item = self.paths.get(1)
+    write(doc.write(s, p.root, item) ?? fatal("${what} has no public `${item ?? "items"}`"))
+}
+
 fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     let i = 0
     while i < args.len() {
@@ -614,7 +643,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     }
 }
 
-fn main() !alloc !fs !io !panic !proc {
+fn main() !alloc !fs !io !panic !proc !ffi {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)
@@ -624,7 +653,9 @@ fn main() !alloc !fs !io !panic !proc {
     app.flags(args[1..])
     if cmd == "fmt" { return app.cmd_fmt() }
     if cmd == "guide" { return write(library.GUIDE) }
-    if cmd == "lsp" || cmd == "profile" || cmd == "doc" { fatal("this compiler does not support `${cmd}` yet") }
+    if cmd == "doc" { return app.cmd_doc() }
+    if cmd == "lsp" { return lsp.run(cache_dir()) }
+    if cmd == "profile" { fatal("this compiler does not support `${cmd}` yet") }
     if app.paths.len() > 1 { fatal("one path at most; the program's own arguments go after `--`") }
     match cmd {
         "check" => { let _ = app.front(true) }

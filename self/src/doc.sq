@@ -1,0 +1,157 @@
+//! Markdown from checked signatures and the comments above them.
+import "./sema"
+import "./types"
+
+fn matches(filter: Option(str), item: str) -> bool {
+    item != "" && !item.starts_with("_") && (filter.is_none() || filter == .some(item))
+}
+
+// A blank line detaches these comments from the first declaration.
+fn introduction(source: str) !alloc -> str {
+    let rest = source
+    let out = ""
+    while rest.starts_with("///") && !rest.starts_with("////") {
+        let end = rest.find("\n") ?? rest.len()
+        let body = rest[3..end]
+        while body.ends_with("\r") { body = body[..body.len() - 1] }
+        out += (body.strip_prefix(" ") ?? body) + "\n"
+        rest = rest[min(end + 1, rest.len())..]
+    }
+    while rest.starts_with(" ") || rest.starts_with("\t") || rest.starts_with("\r") { rest = rest[1..] }
+    if rest == "" || out == "" { return out }
+    if rest.starts_with("\n") || rest.starts_with("import") { out + "\n" } else { "" }
+}
+
+struct Markdown { out: str = "", code: bool = false, found: bool = false }
+
+fn Markdown.close(mut self) !alloc {
+    if self.code { self.out += "```\n" }
+    self.code = false
+}
+
+// Adjacent undocumented signatures share their fence.
+fn Markdown.begin(mut self, doc: str) !alloc {
+    if doc != "" {
+        self.close()
+        self.out += doc + "\n"
+    }
+    if !self.code { self.out += "```squid\n" }
+    self.code = true
+    self.found = true
+}
+
+fn Markdown.function(mut self, s: sema.Sema, f: sema.Fn) !alloc {
+    self.begin(f.decl.doc)
+    self.out += s.show_signature(f) + "\n"
+}
+
+fn member_doc(mut out: str, doc: str) !alloc {
+    if doc == "" { return }
+    for line in doc.split("\n") { out += "    /// ${line}\n" }
+}
+
+fn definition(mut out: str, s: sema.Sema, a: sema.Adt, source: str) !alloc {
+    out += (if a.is_enum { "enum " } else { "struct " }) + a.name
+    let params = match a.decl.kind { .choice(e) => e.type_params, .record(r) => r.type_params, _ => return }
+    if !params.is_empty() {
+        out += "("
+        for i, p in params {
+            if i != 0 { out += ", " }
+            out += p.name.text
+            for j, b in p.bounds {
+                out += if j == 0 { ": " } else { " + " }
+                if let .some(m) = b.module { out += m.text + "." }
+                out += b.name.text
+            }
+        }
+        out += ")"
+    }
+    out += " {\n"
+    for i, field in a.fields {
+        if !matches(.none, field.name) { continue }
+        if let .record(r) = a.decl.kind { member_doc(mut out, r.fields[i].doc) }
+        out += "    ${field.name}: ${s.show_plain(field.ty)}"
+        if let .some(d) = field.default { out += " = " + source[d.span.start..d.span.end] }
+        out += "\n"
+    }
+    for i, v in a.variants {
+        if !matches(.none, v.name) { continue }
+        if let .choice(e) = a.decl.kind { member_doc(mut out, e.variants[i].doc) }
+        out += "    " + v.name
+        if !v.payload.is_empty() { out += "(" + v.payload.map(|t| s.show_plain(t)).join(", ") + ")" }
+        out += "\n"
+    }
+    out += "}\n"
+}
+
+struct Group { adt: Option(sema.Adt) = .none, methods: Vec(sema.Fn) = [] }
+
+pub fn write(s: sema.Sema, module: i64, name: Option(str)) !alloc -> Option(str) {
+    let source = s.diags.files[s.modules[module].file].source
+    let md = Markdown {}
+    if name.is_none() { md.out = introduction(source) }
+    let groups: HashMap(str, Group) = HashMap.new()
+    for a in s.adts {
+        if a.module == module && a.decl.is_pub && matches(.none, a.name) { groups[a.name] = Group { adt: .some(a) } }
+    }
+    for f in s.fns {
+        if f.module != module || !f.is_pub || f.self_type != types.HOLE || !matches(.none, f.name) { continue }
+        let .some(o) = f.f.owner else { continue }
+        if !groups.contains(o.text) {
+            if !s.core_methods.contains(f.full_name) { continue }
+            groups[o.text] = Group {}
+        }
+        groups[o.text].methods.push(f)
+    }
+    for owner, g in groups {
+        let whole = matches(name, owner)
+        if whole {
+            if let .some(a) = g.adt {
+                md.begin(a.decl.doc)
+                definition(mut md.out, s, a, source)
+            } else {
+                md.close()
+                md.out += "## ${owner}\n"
+            }
+        }
+        for f in g.methods { if whole || matches(name, f.full_name) { md.function(s, f) } }
+    }
+    if module == 0 && name.is_none() {
+        md.close()
+        md.out += "## Functions\n"
+    }
+    for f in s.fns {
+        if f.module == module && f.is_pub && f.f.owner.is_none() && f.self_type == types.HOLE && matches(name, f.name) { md.function(s, f) }
+    }
+    for c in s.consts {
+        if c.module == module && c.decl.is_pub && matches(name, c.name) && let .constant(k) = c.decl.kind {
+            md.begin(c.decl.doc)
+            let v = k.value.span
+            md.out += "const ${c.name}: ${s.show_plain(c.ty)} = ${source[v.start..v.end]}\n"
+        }
+    }
+    for t in s.traits {
+        if t.module != module || !t.decl.is_pub || !matches(.none, t.name) { continue }
+        let whole = matches(name, t.name)
+        if whole {
+            md.begin(t.decl.doc)
+            md.out += "trait ${t.name} {\n"
+        }
+        for f in t.methods {
+            if !matches(.none, f.name) { continue }
+            if whole {
+                member_doc(mut md.out, f.decl.doc)
+                let sig = s.show_signature(f)
+                md.out += "    fn " + sig[4 + t.name.len()..] + "\n"
+            } else if matches(name, f.full_name) { md.function(s, f) }
+        }
+        if whole { md.out += "}\n" }
+    }
+    md.close()
+    if md.found || name.is_none() { .some(md.out) } else { .none }
+}
+
+test "only detached comments introduce a module" {
+    assert_eq(introduction("/// text\r\n///\r\n\nfn f() {}"), "text\n\n\n")
+    assert_eq(introduction("/// text\nfn f() {}"), "")
+}

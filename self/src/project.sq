@@ -22,6 +22,7 @@ pub struct Project {
     manifests: Vec(manifest.Manifest) = []
     modules: Vec(sema.Module) = []
     by_path: HashMap(str, i64) = HashMap.new()
+    overlay: HashMap(str, str) = HashMap.new()
     cwd: str
     lock: HashMap(str, str) = HashMap.new()
     root: i64 = 0
@@ -35,7 +36,8 @@ pub fn init(cache: str) !alloc !panic !proc !fs -> Project {
     p
 }
 
-fn read(file: str) !alloc !fs -> Option(Vec(u8)) {
+fn Project.read(self, file: str) !alloc !fs -> Option(Vec(u8)) {
+    if let .some(text) = self.overlay.get(file) { return .some(text.bytes()) }
     let .ok(f) = fs.open(file) else { return .none }
     let .ok(bytes) = f.read((16 << 20) + 1) else { return .none }
     .some(bytes)
@@ -61,7 +63,7 @@ pub fn Project.open_package(mut self, dir: str, name: Option(str)) !alloc !fs ->
     for i, k in self.packages { if i > 0 && k.dir == dir { return i } }
     let m = manifest.Manifest {}
     let file_path = join(dir, "squid.toml")
-    if let .some(bytes) = read(file_path) && bytes.len() <= 16 << 20 {
+    if let .some(bytes) = self.read(file_path) && bytes.len() <= 16 << 20 {
         let src = str.from_utf8_lossy(bytes)
         let shown = self.short(file_path)
         let file = self.add_file(shown, src)
@@ -75,7 +77,7 @@ pub fn Project.open_package(mut self, dir: str, name: Option(str)) !alloc !fs ->
         }
     }
     let id = self.packages.len()
-    if id == 1 { self.read_lock(fs.read_text(join(dir, "squid.lock")) ?? "") }
+    if id == 1 { self.read_lock(str.from_utf8_lossy(self.read(join(dir, "squid.lock")) ?? [])) }
     let given = name ?? m.name
     // Only the program's own manifest gives rights.
     let grant = if id == 1 { manifest.Dep { name: given, is_trusted: true } }
@@ -129,7 +131,7 @@ fn Project.add(mut self, name: str, file_path: str, source: str, package: i64, v
 
 pub fn Project.load(mut self, file: str, package: i64) !alloc !fs !panic -> Option(i64) {
     if let .some(id) = self.by_path.get(file) { return .some(id) }
-    let bytes = read(file)?
+    let bytes = self.read(file)?
     let source = str.from_utf8(bytes)
     let dir = self.packages[package].dir
     let name = if file.starts_with(dir) && file.len() > dir.len() { file[dir.len() + 1..] } else { path.name(file) }
@@ -137,6 +139,12 @@ pub fn Project.load(mut self, file: str, package: i64) !alloc !fs !panic -> Opti
     name = name.strip_prefix("src/") ?? name
     if self.packages[package].is_std { name = "std/" + name }
     .some(self.add(name, file, source ?? str.from_utf8_lossy(bytes), package, source.is_some()))
+}
+
+pub fn Project.standard(mut self, name: str) !alloc !fs !panic -> Option(i64) {
+    let file = "std/${name}.sq"
+    if let .some(id) = self.by_path.get(file) { return .some(id) }
+    .some(self.add("std/" + name, file, library.std(name + ".sq")?, 0, true))
 }
 
 fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic -> Option(i64) {
@@ -150,9 +158,7 @@ fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic
             let file = join(self.packages[1].dir, lib + ".sq")
             if let .some(id) = self.load(file, 1) { return .some(id) }
         }
-        let file = im.path + ".sq"
-        if let .some(id) = self.by_path.get(file) { return .some(id) }
-        return .some(self.add(im.path, file, library.std(lib + ".sq")?, 0, true))
+        return self.standard(lib)
     }
     if package == 0 { return .none }
     let here = path.parent(self.absolute(from)) ?? "/"
