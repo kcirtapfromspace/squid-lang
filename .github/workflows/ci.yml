@@ -21,6 +21,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       SQUID_CC: clang
+      SQUID_SLOW: 4
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

@@ -1,5 +1,7 @@
 # Trials
 
+Being built: the rules are here, the programs and results are not complete yet.
+
 Squid says that it is fast, safe and small. This folder tries to show that it is not, next to Rust, Zig, Python, Blood and,
 where it helps, C. Every number can be made again: `python3 evals/run.py`.
 

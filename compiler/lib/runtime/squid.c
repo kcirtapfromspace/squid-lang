@@ -63,7 +63,7 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
 #else
     fflush(stdout);
     // One write, so that threads do not mix their last words.
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     if (site) {
         sq_str_append(&b, sq_str_z(site->at));
         sq_str_append(&b, SQ_LIT(": "));
@@ -103,7 +103,7 @@ void sq_trap_index(const SqSite *site, int64_t i, int64_t len) {
     sq_trap(site, s);
 }
 void sq_trap_key(const SqSite *site, const void *key, const SqType *t) {
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     sq_str_append(&b, SQ_LIT("the key is not in the map: "));
     sq_show(&b, key, t, true);
     sq_die(site, "trap: ", b);
@@ -391,7 +391,7 @@ static bool sq_utf8_ok(const uint8_t *p, int64_t n) {
 static SqStr sq_str_lossy(const void *data, int64_t n) {
     const uint8_t *p = data;
     if (sq_utf8_ok(p, n)) return sq_str_new(data, n);
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     for (int64_t i = 0; i < n;) {
         int k = sq_utf8_len(p + i, n - i);
         if (k) sq_str_append(&b, (SqStr){0, (const char *)p + i, k});
@@ -475,7 +475,7 @@ static SqStr sqx_str_replace(SqStr s, SqStr p, SqStr with) {
         sq_str_retain(s);
         return s;
     }
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     int64_t from = 0, i;
     while ((i = sqx_str__find(s, p, from)) >= 0) {
         sq_str_append(&b, (SqStr){0, s.ptr + from, i - from});
@@ -1186,7 +1186,7 @@ static void sqx_print(const void *x, const SqType *t) {
         putc_unlocked('\n', stdout);
         return funlockfile(stdout);
     }
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     sq_show(&b, x, t, false);
     sq_str_append(&b, SQ_LIT("\n"));
     sqx_write(b);
@@ -1195,7 +1195,7 @@ static void sqx_print(const void *x, const SqType *t) {
 /// One `write`, so that lines of several threads stay whole.
 static void sqx_eprint(const void *x, const SqType *t) {
     fflush(stdout);
-    SqStr b = {0};
+    SqStr b = {0, "", 0};
     sq_show(&b, x, t, false);
     sq_str_append(&b, SQ_LIT("\n"));
     for (int64_t i = 0; i < b.len;) {
@@ -1651,6 +1651,7 @@ static void sq_draw_part(void *p, const SqType *t, int depth, const SqType **pat
         return;
     }
     case SQ_STR: {
+        *(SqStr *)p = (SqStr){0, "", 0};
         int n = sq_size(depth);
         for (int i = 0; i < n; i++) {
             uint64_t x = sq_choice();

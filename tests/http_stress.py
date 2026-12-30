@@ -16,6 +16,9 @@ import tempfile
 import threading
 import time
 
+# A small or busy machine: waits and limits grow together, so that the tests still show the same.
+STRETCH = float(os.environ.get("SQUID_SLOW", "1"))
+
 THREAD = "--sanitize=thread" in sys.argv
 EXTRA = ["--sanitize=thread"] if THREAD else []
 SAN = EXTRA or ["--sanitize"]
@@ -262,7 +265,7 @@ def streams(tmp):
                 start(c, left, b"leave")
                 assert chunk(left) == b"hello"
                 p.terminate()
-                _, log = p.communicate(timeout=5)
+                _, log = p.communicate(timeout=5 * STRETCH)
                 assert chunk(left) == b"" and not left.read()  # whole
                 assert not f.read()  # cut: its writer was refused
                 assert p.returncode == 0 and log == b"gone\n" * 500, log[:500]
@@ -272,7 +275,7 @@ def streams(tmp):
 
 
 def connect(port):
-    return socket.create_connection(("127.0.0.1", port), timeout=6)
+    return socket.create_connection(("127.0.0.1", port), timeout=6 * STRETCH)
 
 
 def reply(f, status, head=False):
@@ -452,7 +455,7 @@ def slow(tmp):
                 yield p, int(p.stderr.readline())
                 p.terminate()
                 # The program waits for the signal as well.
-                assert p.stdout.read() == b"true\n" and p.wait(timeout=5) == 0
+                assert p.stdout.read() == b"true\n" and p.wait(timeout=5 * STRETCH) == 0
             finally:
                 p.kill()
 
@@ -573,7 +576,7 @@ def slow(tmp):
             head, body = c.makefile("rb").read().split(b"\r\n\r\n", 1)
             assert body == b"hello", (head, body)
         assert not idle.recv(100)
-        assert p.wait(timeout=5) == 0
+        assert p.wait(timeout=5 * STRETCH) == 0
     # The reply arrives whole although something of the client is left unread.
     with server(1) as (_, port), connect(port) as c:
         c.sendall(GET.replace(b"/", b"/big", 1)[:-2] + b"Connection: close\r\n\r\n" + b"x" * 100000)
@@ -601,7 +604,7 @@ def programs(tmp):
     # Whoever starts a program can have told the system to forget its children.
     forget = lambda: signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     assert subprocess.run([binary, "run"], stdout=subprocess.PIPE, preexec_fn=forget).stdout == b"hi\n"
-    assert subprocess.run([binary, "find"], stdout=subprocess.PIPE, timeout=5).stdout == b"true\n"
+    assert subprocess.run([binary, "find"], stdout=subprocess.PIPE, timeout=5 * STRETCH).stdout == b"true\n"
     with subprocess.Popen([binary, "sleep"]) as p:
         time.sleep(0.2)
         assert p.poll() is None
@@ -613,12 +616,12 @@ def programs(tmp):
             # panic got through the blocked writer before draining the pipe.
             assert select.select([p.stderr], [], [], 5)[0]
             assert b"out of here" in p.stderr.readline()
-            p.communicate(timeout=5)
+            p.communicate(timeout=5 * STRETCH)
             assert p.returncode == 134
         else:
-            assert p.wait(timeout=5) == 134 and b"out of here" in p.stderr.read()
+            assert p.wait(timeout=5 * STRETCH) == 134 and b"out of here" in p.stderr.read()
     # A stop that comes before the server runs is not forgotten.
-    assert subprocess.run([binary, "early"], stdout=subprocess.PIPE, timeout=5).stdout == b"stopped\n"
+    assert subprocess.run([binary, "early"], stdout=subprocess.PIPE, timeout=5 * STRETCH).stdout == b"stopped\n"
     # A client that is gone before `accept` does not hide the next one.
     with subprocess.Popen([binary, "accept"], stderr=subprocess.PIPE, stdout=subprocess.PIPE) as p:
         port = int(p.stderr.readline())
@@ -664,7 +667,7 @@ def main():
                         assert reply(f, 200) == b"hello"
                         server.send_signal(sig)
                         assert not f.read(1)
-                        assert server.wait(timeout=1) == 0
+                        assert server.wait(timeout=1 * STRETCH) == 0
                 finally:
                     if server.poll() is None:
                         server.kill()

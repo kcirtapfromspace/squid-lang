@@ -21,6 +21,9 @@ import threading
 import time
 import urllib.request
 
+# A small or busy machine: waits and limits grow together, so that the tests still show the same.
+STRETCH = float(os.environ.get("SQUID_SLOW", "1"))
+
 try:
     import ssl
 except ImportError:
@@ -880,7 +883,7 @@ def test_life_and_limits(server_bin: str):
             time.sleep(0.05)
         raise AssertionError("the handler has not ended")
 
-    with run_server(server_bin, {"WS_PING_EVERY": "0.2", "WS_PING_TIMEOUT": "0.4"}) as (_, port):
+    with run_server(server_bin, {"WS_PING_EVERY": f"{0.2 * STRETCH}", "WS_PING_TIMEOUT": f"{0.4 * STRETCH}"}) as (_, port):
         # A client is alive when its messages wait for a handler that is busy,
         s = ws_handshake(port, "/work")[0]
         with s:

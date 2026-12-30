@@ -13,6 +13,9 @@ import threading
 import time
 from pathlib import Path
 
+# A small or busy machine: waits and limits grow together, so that the tests still show the same.
+STRETCH = float(os.environ.get("SQUID_SLOW", "1"))
+
 ROOT = Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 
@@ -578,7 +581,7 @@ fn test_pool_parallel_and_timeout(url: str) !db !net !thread !time !panic !alloc
     for i in 1..33 {
         let n = i
         tasks.push(task.spawn(|| {
-            let _ = db.query_one<str>("select pg_sleep(0.08)::text", []).unwrap()
+            let _ = db.query_one<str>("select pg_sleep(@SLEEP@)::text", []).unwrap()
             let _ = db.exec("insert into pool_sum values ($1)", [.int(n)]).unwrap()
             n
         }))
@@ -589,7 +592,7 @@ fn test_pool_parallel_and_timeout(url: str) !db !net !thread !time !panic !alloc
     assert_eq(local_sum, 528)
     let db_sum = db.query_one<i64>("select sum(val) from pool_sum", [])?.unwrap()
     assert_eq(db_sum, 528)
-    assert(elapsed < 1.8)
+    assert(elapsed < @LIMIT@)
 
     // Pool exhaustion timeout: 1 connection busy for 0.5 s, waiter with 0.15 s timeout fails cleanly.
     let small = postgres.open_with(postgres.Options { url, connections: 1, wait: 0.15 })?
@@ -1529,7 +1532,7 @@ def main():
             pg.start()
             url = f"postgres://pgtest@127.0.0.1:{port}/postgres"
             main_sq = tmp / "main_suite.sq"
-            main_sq.write_text(MAIN_SUITE)
+            main_sq.write_text(MAIN_SUITE.replace("@SLEEP@", f"{0.08 * STRETCH}").replace("@LIMIT@", f"{1.8 * STRETCH}"))
             out = run_squid(main_sq, [url], env, sanitize=True)
             assert "main suite ok" in out, out
 

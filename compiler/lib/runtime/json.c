@@ -25,7 +25,7 @@ static bool json_type_error(Json *j, const SqType *t) {
 }
 
 static void json_key_error(Json *j, SqStr key) {
-    SqStr path = {0};
+    SqStr path = {0, "", 0};
     sq_str_append(&path, key);
     if (j->path.len && j->path.ptr[0] != '[') sq_str_append(&path, SQ_LIT("."));
     sq_str_append(&path, j->path);
@@ -34,7 +34,7 @@ static void json_key_error(Json *j, SqStr key) {
 }
 
 static bool json_index_error(Json *j, int64_t index) {
-    SqStr path = {0};
+    SqStr path = {0, "", 0};
     sq_str_append(&path, SQ_LIT("["));
     sq_show_i64(&path, index);
     sq_str_append(&path, SQ_LIT("]"));
