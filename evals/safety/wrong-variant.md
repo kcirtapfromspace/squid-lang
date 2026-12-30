@@ -52,3 +52,17 @@ int main(void) {
     printf("%ld\n", v.number);
 }
 ```
+
+```blood
+namespace main
+pub enum Value { Number(i64), Text(str) }
+pub fn main() {
+    provide { std.sys.Host } {
+        let v = Value.Text("abc") //- bad
+        //+ let v = Value.Number(7)
+        let .Number(n) = v //- bad
+        //+ let .Number(n) = v else { return }
+        std.sys.Stdio.eprintln("$n")
+    }
+}
+```

@@ -50,3 +50,17 @@ int main(int argc, char **argv) {
     printf("%zu\n", have - took);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let have: u64 = 3
+        let took = std.os.args().len() + 4 //- bad
+        //+ let took = std.os.args().len() + 1
+        std.sys.Stdio.eprintln("${have - took}")
+    }
+}
+```
+
+Rust: with `-C overflow-checks=yes` it stops.

@@ -51,3 +51,18 @@ int main(int argc, char **argv) {
     printf("%d\n", wide * high);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let wide = (std.os.args().len() + 50000).to_i32() //- bad
+        let high: i32 = 80000 //- bad
+        //+ let wide = (std.os.args().len() + 2000).to_i32()
+        //+ let high: i32 = 2000
+        std.sys.Stdio.eprintln("${wide * high}")
+    }
+}
+```
+
+Rust: with `-C overflow-checks=yes` it stops.

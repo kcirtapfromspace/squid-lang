@@ -66,3 +66,22 @@ const char *show(enum state s) {
 }
 int main(void) { puts(show(PAUSED)); }
 ```
+
+```blood
+namespace main
+pub enum State { On, Off, Paused }
+pub fn show(s: State) -> str {
+    match s {
+        .On => "on",
+        .Off => "off",
+        //+ .Paused => "paused",
+    }
+}
+pub fn main() {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln(show(.Paused))
+    }
+}
+```
+
+C: Clang warns about the missing enum case.

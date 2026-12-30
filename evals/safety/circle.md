@@ -42,3 +42,28 @@ print("done")
 ```
 
 C: cannot be written. Memory is given back by hand.
+
+```blood
+namespace main
+pub struct Node { room: Vec<u8>, next: Option<std.sync.Shared<std.sync.Mutex<Node>>> }
+pub fn release(move n: std.sync.Shared<std.sync.Mutex<Node>>) {
+    std.sync.Shared.release_mutex_with(move n, |move node| {
+        let Node { room, next } = move node
+        if move next is .Some(child) { release(move child) }
+    })
+}
+pub fn main() {
+    provide { std.sys.Host } {
+        for _ in 0..2000 {
+            let n = std.sync.Shared.new_mutex(Node { room: Vec.filled<u8>(1000000, 1), next: .None })
+            std.sync.Shared.with_mutex(n, |mut x| {
+                let old = std.mem.replace(mut x.next, .Some(n.share())) //- bad
+                //+ let old = std.mem.replace(mut x.next, .None)
+                if move old is .Some(child) { release(move child) }
+            })
+            release(move n)
+        }
+        std.sys.Stdio.eprintln("done")
+    }
+}
+```

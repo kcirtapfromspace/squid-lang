@@ -44,3 +44,18 @@ int main(void) {
     puts(p[0] == 1 ? "done" : "two values in one place");
 }
 ```
+
+```blood
+namespace main
+pub fn consume(move xs: Vec<i64>) {}
+pub fn main() {
+    provide { std.sys.Host } {
+        let xs: Vec<i64> = [40, 50]
+        consume(move xs)
+        consume(move xs) //- bad
+        std.sys.Stdio.eprintln("done")
+    }
+}
+```
+
+Zig: with `std.heap.DebugAllocator` it crashes in `free` in both ReleaseSafe and Debug.

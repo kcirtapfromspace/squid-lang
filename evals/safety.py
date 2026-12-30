@@ -4,7 +4,7 @@
 A block holds two programs. Lines that end in `//- bad` are in the bad one only, lines that start with `//+` in the good one only
 (`#-` and `#+` in Python). The good one must build and print what the case says. So if the bad one is refused, it is refused for its mistake.
 """
-import concurrent.futures as cf, json, os, platform, re, resource, shutil, signal, subprocess, sys, tempfile
+import datetime, threading, concurrent.futures as cf, json, os, platform, re, shutil, signal, subprocess, sys, tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,8 +41,8 @@ def build(language, folder, text):
     if language == "python": return [t, "-m", "py_compile", file], [t, file]
     if language == "blood":
         (folder / "package.blood").write_text('Package { name: "trial" }\n')
-        return [t, "build", "main.main", "-o", exe], [exe]
-    return [t, "-O2", "-w", "-pthread", "-o", exe, file], [exe]
+        return [t, "build", "--release", "main.main", "-o", exe], [exe]
+    return [t, "-O2", "-Wall", "-pthread", "-o", exe, file], [exe]
 
 
 def variant(text, bad):
@@ -60,32 +60,44 @@ def variant(text, bad):
     return "\n".join(out) + "\n"
 
 
+# Set the child's limits after exec. Python preexec_fn can deadlock in a worker thread.
+LAUNCH = """
+import os, resource, sys, subprocess
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024 if hard == resource.RLIM_INFINITY else min(1024, hard), hard))
+if sys.argv[1] == "peak":
+    code = subprocess.call(sys.argv[2:])
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    with open("usage", "w") as f:
+        print(code, peak if sys.platform == "darwin" else peak * 1024, file=f)
+else:
+    os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+# The cycle workloads are bounded. Measure each to completion, one at a time.
+memory_trial = threading.Lock()
+
+
 def execute(command, folder, limit):
-    def small():
-        os.setsid()
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
-    env = dict(os.environ, SQUID_CACHE=str(folder / "cache"), BLOOD_CACHE_DIR=os.environ.get("BLOOD_CACHE_DIR", str(folder / "cache")), PYTHONFAULTHANDLER="0")
-    p = subprocess.Popen(command, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=small)
-    peak = 0
-    try:
-        if limit:  # watches the memory from outside, since macOS knows no limit for it
-            while True:
-                try:
-                    out = p.communicate(timeout=0.05)[0]
-                    break
-                except subprocess.TimeoutExpired:
-                    size = subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout.strip()
-                    peak = max(peak, int(size or 0) / 1024)
-                    if peak > limit:
-                        os.killpg(p.pid, signal.SIGKILL)
-                        return "memory", p.communicate()[0].decode(errors="replace")
-        else:
+    env = os.environ.copy()
+    env.pop("PYTHONFAULTHANDLER", None)
+    if limit:
+        command = ["peak", *command]
+    with subprocess.Popen([sys.executable, "-c", LAUNCH, *command], cwd=folder, env=env,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as p:
+        try:
             out = p.communicate(timeout=10)[0]
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
-        return "hangs", p.communicate()[0].decode(errors="replace")
-    return p.returncode, out.decode(errors="replace")
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            return "hangs", ""
+        code = p.returncode
+        if limit:
+            code, peak = map(int, (folder / "usage").read_text().split())
+            if peak > limit * 1024 * 1024:
+                return "memory", f"peak {peak / 1024**2:.1f} MiB"
+        return code, out.decode(errors="replace").replace(str(folder) + "/", "")
 
 
 def judge(language, block, case):
@@ -96,26 +108,56 @@ def judge(language, block, case):
             folder.mkdir()
             make, run = build(language, folder, variant(block, bad))
             p = subprocess.run(make, cwd=folder, capture_output=True, text=True, timeout=300, env=dict(os.environ, SQUID_CACHE=str(folder / "cache"), BLOOD_CACHE_DIR=os.environ.get("BLOOD_CACHE_DIR", str(folder / "cache"))))
+            if p.returncode < 0:
+                return "BROKEN", f"compiler died from {signal.Signals(-p.returncode).name}"
             if p.returncode:
                 results[bad] = ("refused", (p.stdout + p.stderr).replace(str(folder) + "/", ""))
                 continue
-            results[bad] = execute(run, folder, case["limit"])
+            if bad:
+                warnings = [line.replace(str(folder) + "/", "") for line in (p.stdout + p.stderr).splitlines()
+                            if "warning:" in line and " emitted" not in line]
+                if warnings:
+                    case.setdefault("warnings", {})[language] = warnings
+            if case["limit"]:
+                with memory_trial:
+                    results[bad] = execute(run, folder, case["limit"])
+            else:
+                results[bad] = execute(run, folder, 0)
         code, out = results[False]
         if code != 0 or out.strip() != case["prints"]:
             return "BROKEN", f"the good program: {code}\n{out[:1500]}"
         code, out = results[True]
         first = next((l.strip() for l in out.splitlines() if l.strip()), "")
         if code == "refused":
-            line = next((l for l in out.splitlines() if re.search(r"error", l)), first)
+            line = next((l for l in out.splitlines() if re.search(r"rejected |error[:\[]", l)), first)
             return "refused", line.strip()
-        if code == "memory": return "grows", f"more than {case['limit']} MB"
+        if code == "memory": return "grows", out
         if code == "hangs": return "hangs", first
         if case["right"] is not None and code == 0 and out.strip() == case["right"]: return "right", first
         if code == 0: return "silent", first or "(nothing)"
-        if code < 0 and not first.strip(): return "crashes", signal.Signals(-code).name
-        if code in (-signal.SIGSEGV, -signal.SIGBUS) and not re.search(r"panic|overflow|trap", out): return "crashes", signal.Signals(-code).name
-        message = [l.strip() for l in out.splitlines() if re.search(r"panic|trap|rror|overflow|abort", l)]
-        return "stops", (message[-1] if language == "python" and message else message[0] if message else first)
+        if re.search(r"segmentation fault|bus error", out, re.I) or (
+            code < 0 and not re.search(r"panic|overflow|trap|abort|error", out, re.I)
+        ):
+            return "crashes", first or signal.Signals(-code).name
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if first.startswith("Traceback "):
+            return "stops", lines[-1]
+        if "panicked at" in first and len(lines) > 1:
+            return "stops", lines[1]
+        return "stops", first
+
+
+def table(cases, languages):
+    yield "| Case | " + " | ".join(NAMES[l] for l in languages) + " |"
+    yield "|" + "---|" * (1 + len(languages))
+    for c in cases:
+        cells = []
+        for l in languages:
+            verdict = c["results"][l][0] if l in c.get("results", {}) else "-" if l in c["why"] else "?"
+            if l in c.get("warnings", {}):
+                verdict += "¹"
+            cells.append(verdict)
+        yield f"| [{c['name']}]({c['name']}.md) | " + " | ".join(cells) + " |"
 
 
 def load(path):
@@ -134,21 +176,27 @@ def load(path):
 
 def main():
     args, languages, out = sys.argv[1:], LANGUAGES, None
+    if "--table" in args:
+        data = json.loads(Path(args[args.index("--table") + 1]).read_text())
+        print(*table(data["cases"], data["versions"]), sep="\n")
+        return
     if "--languages" in args: i = args.index("--languages"); languages = args[i + 1].split(","); del args[i:i + 2]
     if "--json" in args: i = args.index("--json"); out = args[i + 1]; del args[i:i + 2]
-    missing = [l for l in languages if not TOOLS[l]]
+    missing = [l for l in languages if not shutil.which(TOOLS[l] or "")]
     if missing: print("not installed, left out:", ", ".join(missing))
-    languages = [l for l in languages if TOOLS[l]]
-    cases = [load(p) for p in sorted((HERE / "safety").glob("*.md")) if not args or p.stem in args]
+    languages = [l for l in languages if l not in missing]
+    cases = [load(p) for p in sorted((HERE / "safety").glob("*.md")) if p.stem != "README" and (not args or p.stem in args)]
+    if args and (unknown := set(args) - {c["name"] for c in cases}):
+        sys.exit(f"Unknown cases: {sorted(unknown)}")
     jobs = [(c, l) for c in cases for l in languages if l in c["blocks"]]
-    with cf.ThreadPoolExecutor(max(2, (os.cpu_count() or 4) // 3)) as pool:
+    with cf.ThreadPoolExecutor(max_workers=4) as pool:
         for (c, l), r in zip(jobs, pool.map(lambda j: judge(j[1], j[0]["blocks"][j[1]], j[0]), jobs)):
             c.setdefault("results", {})[l] = r
     print(f"{'':28}" + "".join(f"{NAMES[l]:10}" for l in languages))
     broken = 0
     for c in cases:
         cells = [c.get("results", {}).get(l, (c["why"].get(l, "?").replace("cannot be written", "-").replace("left out", "."), ""))[0] for l in languages]
-        broken += cells.count("BROKEN")
+        broken += cells.count("BROKEN") + cells.count("?")
         print(f"{c['name']:28}" + "".join(f"{x:10}" for x in cells))
     if args or broken:
         for c in cases:
@@ -157,8 +205,14 @@ def main():
                 if r and (args or r[0] == "BROKEN"): print(f"\n{c['name']} {NAMES[l]}: {r[0]}\n  {r[1]}")
     if out:
         versions = {l: subprocess.run([TOOLS[l], "version" if l in ("squid", "zig") else "--version"], capture_output=True, text=True).stdout.splitlines()[0] for l in languages}
-        Path(out).write_text(json.dumps({"machine": platform.platform(), "versions": versions, "cases": [{k: c.get(k) for k in ("name", "title", "cwe", "results", "why")} for c in cases]}, indent=1) + "\n")
+        flags = {"squid": "build", "rust": "--edition 2024 -Copt-level=3", "zig": "build-exe -OReleaseSafe",
+                 "python": "-m py_compile then script", "blood": "build --release main.main", "c": "-O2 -Wall -pthread"}
+        data = {"machine": platform.platform(), "date": datetime.date.today().isoformat(), "versions": versions,
+                "flags": {l: flags[l] for l in languages},
+                "cases": [{k: c[k] for k in ("name", "title", "cwe", "results", "why", "warnings") if k in c} for c in cases]}
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_text(json.dumps(data, indent=1) + "\n")
     sys.exit(broken > 0)
 
 
-main()
+if __name__ == "__main__": main()

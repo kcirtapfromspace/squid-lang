@@ -47,3 +47,14 @@ int main(int argc, char **argv) {
     printf("%d\n", b);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let n = std.os.args().len() + 300 //- bad
+        //+ let n = std.os.args().len() + 200
+        std.sys.Stdio.eprintln("${n.to_u8()}")
+    }
+}
+```

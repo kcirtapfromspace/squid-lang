@@ -42,3 +42,17 @@ int main(int argc, char **argv) {
     printf("%d\n", 1 << n);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let n = std.os.args().len() + 40 //- bad
+        //+ let n = std.os.args().len() + 8
+        let one: i32 = 1
+        std.sys.Stdio.eprintln("${one << n.to_i32()}")
+    }
+}
+```
+
+Rust: with `-C overflow-checks=yes` it stops.

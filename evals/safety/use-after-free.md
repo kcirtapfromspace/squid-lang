@@ -44,3 +44,18 @@ int main(void) {
     printf("%ld\n", *first);
 }
 ```
+
+```blood
+namespace main
+pub fn consume(move xs: Vec<str>) {}
+pub fn main() {
+    provide { std.sys.Host } {
+        let xs: Vec<str> = ["40", "50"]
+        let first = xs[0]
+        consume(move xs) //- bad
+        std.sys.Stdio.eprintln(first)
+    }
+}
+```
+
+Zig: with `std.heap.DebugAllocator` it still printed 99 in ReleaseSafe and Debug.

@@ -33,18 +33,17 @@ fn main() {
 
 ```zig
 const std = @import("std");
-fn count(xs: *std.ArrayList(i64), out: *usize) void {
-    var n: usize = 0;
-    for (0..50_000_000) |i| n +%= i;
-    std.mem.doNotOptimizeAway(n);
+fn count(io: std.Io, xs: *std.ArrayList(i64), out: *usize) !void {
+    try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     out.* = xs.items.len;
 }
-pub fn main() !void {
-    const a = std.heap.page_allocator;
+pub fn main(init: std.process.Init) !void {
+    const a = std.heap.smp_allocator;
     var xs: std.ArrayList(i64) = .empty;
+    defer xs.deinit(a);
     try xs.appendSlice(a, &.{ 1, 2, 3 });
     var n: usize = 0;
-    const t = try std.Thread.spawn(.{}, count, .{ &xs, &n });
+    const t = try std.Thread.spawn(.{}, count, .{ init.io, &xs, &n });
     xs.clearRetainingCapacity(); //- bad
     t.join();
     std.debug.print("{d}\n", .{n});
@@ -65,4 +64,37 @@ t.join()
 print(out[0])
 ```
 
-C: cannot be written. The same as in Zig: a pointer in two threads.
+```c
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+struct list { int items[3]; size_t len; };
+void *count(void *arg) {
+    struct list *xs = arg;
+    usleep(50000);
+    printf("%zu\n", xs->len);
+    return NULL;
+}
+int main(void) {
+    struct list xs = {{1, 2, 3}, 3};
+    pthread_t t;
+    pthread_create(&t, NULL, count, &xs);
+    xs.len = 0; //- bad
+    pthread_join(t, NULL);
+}
+```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let xs: Vec<i64> = [1, 2, 3]
+        scope {
+            let t = fork { xs.len() }
+            xs.clear() //- bad
+            let n = t.join_ok()
+            std.sys.Stdio.eprintln("$n")
+        }
+    }
+}
+```
