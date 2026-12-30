@@ -130,7 +130,7 @@ fn import_path(ts: Vec(lexer.Token), i: i64, src: str) -> Option(str) {
     .some(key)
 }
 
-struct Frame { margin: i64 = 0, indent: i64 = 0, signature: bool = false, function: bool = false, loop: bool = false }
+struct Frame { margin: i64 = 0, indent: i64 = 0, signature: bool = false, function: bool = false, loop: bool = false, inner: i64 = 0 }
 
 // Mask strings with nested quotes so formatting needs no recursion limit.
 struct Mask { out: str = "", from: i64 = 0 }
@@ -287,7 +287,11 @@ pub fn format(source: str) !alloc -> Result(str) {
             frame.signature = true
             frame.function = true
         }
-        if tag == .kw_for || tag == .kw_while { frame.loop = true }
+        if tag == .kw_for || tag == .kw_while {
+            frame.loop = true
+            frame.inner = 0
+        }
+        if frame.loop && (tag == .kw_match || tag == .kw_if || tag == .kw_else && ts[i + 1].tag == .l_brace) { frame.inner += 1 }
         if tag == .kw_requires || tag == .kw_ensures || tag == .arrow { frame.signature = false }
         if stack.is_empty() {
             if tag == .kw_extern || tag == .kw_const { last_multi = false }
@@ -303,8 +307,8 @@ pub fn format(source: str) !alloc -> Result(str) {
         if after_open {
             if tag == .l_brace {
                 frame.signature = false
-                frame.function = false
-                frame.loop = false
+                // The braces of a `match` in a contract do not end the head of a loop.
+                if frame.inner > 0 { frame.inner -= 1 } else { frame.loop = false }
             }
             stack.push(frame)
             // One step however many brackets the line opens.

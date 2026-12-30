@@ -130,6 +130,11 @@ fn main() !alloc !io !proc -> Result(i64) {
     for cmd in ("run", "test"):
         check(cmd + " web", "builds a module" in squidc(cmd, "--target", "web", cwd=tmp, want=2))
     check("profile path", "there is no absent.sq" in squidc("profile", "absent.sq", cwd=tmp, want=2))
+    layout = tmp / "layout.sq"
+    text = (ROOT / "tests/run/layout_contracts.sq").read_text()
+    layout.write_text("\n".join(line.strip() for line in text.split("\n")))
+    squidc("fmt", "layout.sq", cwd=tmp)
+    check("contracts with braces", layout.read_text() == text)
     check("long output name", "NameTooLong" in squidc("build", "target.sq", "--emit-c", "-o", "x" * 256, cwd=tmp, want=2))
     old_cc = ENV.get("SQUID_CC")
     ENV["SQUID_CC"] = ""

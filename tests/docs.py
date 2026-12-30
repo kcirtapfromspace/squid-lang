@@ -3,7 +3,8 @@
 
 What stands in a block marked `output` right after a program is what it must print, and in one marked `prove` what
 `squidc prove` must say about it. `// trap` in the first line of the program says that it stops, `// error` that it
-does not compile. `docs.py --write` puts what they really say into those blocks: look at the difference.
+does not compile. `docs.py --write` puts what they really say into those blocks, and formats the programs:
+look at the difference.
 """
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -38,10 +39,11 @@ def program(tmp, i, doc, at, m):
         if blocks[1].rstrip() != m[3].rstrip():
             bad += blocks[1]
     for command in [] if wrong else [["check"], ["test"], ["fmt", "--check"]]:
+        if "--write" in sys.argv and command[0] == "fmt": squidc("fmt", "main.sq", cwd=folder)
         code, said = squidc(*command, "main.sq", cwd=folder)
         if code or command == ["check"] and said:
             bad += f"squidc {' '.join(command)}\n{said}"
-    return bad and f"{doc.name}:{at}: {bad}", blocks
+    return bad and f"{doc.name}:{at}: {bad}", [(folder / "main.sq").read_text(), *blocks]
 
 
 def example(path):
@@ -60,7 +62,7 @@ if "--write" in sys.argv:
     for doc, text in docs:
         for (d, _, m), (_, blocks) in reversed(list(zip(jobs, done))):
             if d == doc:
-                for group, said in ((3, blocks[1]), (2, blocks[0])):
+                for group, said in reversed(list(enumerate(blocks, 1))):
                     if said is not None:
                         text = text[: m.start(group)] + said.rstrip() + "\n" * bool(said.strip()) + text[m.end(group):]
         doc.write_text(text)
