@@ -1,5 +1,5 @@
 /// Welford moments, Hyndman–Fan type 7 quantiles and Lloyd clustering.
-/// With `import "std/stats"`, `let median = stats.quantile([1.0,3.0],0.5)?` yields 2.
+/// With `import "std/stats"`, `let median = stats.median([1.0,3.0])?` yields 2.
 /// Finite samples only. No distribution functions or significance tests.
 
 //! Descriptive statistics.
@@ -166,6 +166,35 @@ pub fn kmeans(rows: Vec(Vec(f64)), k: i64, options: Options) !alloc -> Result(Ve
         }
     }
     .ok(centers)
+}
+
+/// Middle observation or the average of the middle two.
+pub fn median(xs: Vec(f64)) !alloc -> Result(f64, StatsError) { quantile(xs, 0.5) }
+
+/// Sample standard deviation. Requires at least two observations.
+pub fn stddev(xs: Vec(f64)) -> Result(f64, StatsError) { .ok(variance(xs)?.sqrt()) }
+
+/// Smallest and largest observation.
+pub struct Extrema { min: f64, max: f64 }
+
+/// Both extremes of a nonempty finite sample in one pass.
+pub fn min_max(xs: Vec(f64)) -> Result(Extrema, StatsError) {
+    let .some(first) = xs.first() else { return .err(StatsError { message: "empty sample" }) }
+    let bounds = Extrema { min: first, max: first }
+    for x in xs {
+        if !x.is_finite() { return .err(invalid()) }
+        bounds.min = min(bounds.min, x)
+        bounds.max = max(bounds.max, x)
+    }
+    .ok(bounds)
+}
+
+test "sample summaries" {
+    let xs = [3.0, 1.0, 2.0]
+    assert_eq(min_max(xs)?, Extrema { min: 1.0, max: 3.0 })
+    assert_eq(median(xs)?, 2.0)
+    assert_eq(stddev(xs)?, 1.0)
+    if let .ok(_) = min_max([]) { assert(false) }
 }
 
 test "bins and clusters" {

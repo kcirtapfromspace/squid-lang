@@ -18,6 +18,18 @@ pub struct V2 { x: f64, y: f64 }
 /// Sum.
 pub fn V2.add(self: V2, b: V2) -> V2 { V2 { x: self.x + b.x, y: self.y + b.y } }
 
+/// Componentwise difference.
+pub fn V2.sub(self: V2, b: V2) -> V2 { self.add(b.scale(-1.0)) }
+
+/// Unit direction, absent for zero or nonfinite vectors.
+pub fn V2.normalize(self: V2) -> Option(V2) {
+    if !self.x.is_finite() || !self.y.is_finite() { return .none }
+    let m = max(self.x.abs(), self.y.abs())
+    if m == 0.0 { return .none }
+    let v = V2 { x: self.x / m, y: self.y / m }
+    .some(v.scale(1.0 / v.norm()))
+}
+
 /// Scalar multiple.
 pub fn V2.scale(self: V2, k: f64) -> V2 { V2 { x: self.x * k, y: self.y * k } }
 
@@ -33,6 +45,18 @@ pub struct V3 { x: f64, y: f64, z: f64 }
 /// Sum.
 pub fn V3.add(self: V3, b: V3) -> V3 { V3 { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z } }
 
+/// Componentwise difference.
+pub fn V3.sub(self: V3, b: V3) -> V3 { self.add(b.scale(-1.0)) }
+
+/// Unit direction, absent for zero or nonfinite vectors.
+pub fn V3.normalize(self: V3) -> Option(V3) {
+    if !self.x.is_finite() || !self.y.is_finite() || !self.z.is_finite() { return .none }
+    let m = max(max(self.x.abs(), self.y.abs()), self.z.abs())
+    if m == 0.0 { return .none }
+    let v = V3 { x: self.x / m, y: self.y / m, z: self.z / m }
+    .some(v.scale(1.0 / v.norm()))
+}
+
 /// Scalar multiple.
 pub fn V3.scale(self: V3, k: f64) -> V3 { V3 { x: self.x * k, y: self.y * k, z: self.z * k } }
 
@@ -47,6 +71,14 @@ pub fn V3.norm(self: V3) -> f64 { math.hypot(math.hypot(self.x, self.y), self.z)
 
 /// Quaternion with scalar w and imaginary part v.
 pub struct Quat { w: f64, v: V3 }
+
+/// Right-handed rotation in radians. Requires a finite angle and finite nonzero axis.
+pub fn Quat.about(axis: V3, angle: f64) -> Result(Quat, LinearError) {
+    if let .some(v) = axis.normalize() && angle.is_finite() {
+        return .ok(Quat { w: (angle / 2.0).cos(), v: v.scale((angle / 2.0).sin()) })
+    }
+    .err(LinearError { message: "invalid rotation" })
+}
 
 /// Hamilton product.
 pub fn Quat.mul(self: Quat, b: Quat) -> Quat {
@@ -91,6 +123,27 @@ pub fn identity(n: i64) !alloc -> Result(Matrix, LinearError) {
     let a = zeros(n, n)
     for i in 0..n { a[i][i] = 1.0 }
     .ok(Matrix { _a: a })
+}
+
+/// Entry at zero-based row i and column j, if in bounds.
+pub fn Matrix.get(self: Matrix, i: i64, j: i64) -> Option(f64) { self._a.get(i)?.get(j) }
+
+fn Matrix.combine(self: Matrix, b: Matrix, k: f64) !alloc -> Result(Matrix, LinearError) {
+    if self._a.len() != b._a.len() || self._a[0].len() != b._a[0].len() { return .err(LinearError { message: "different matrix sizes" }) }
+    let a = self._a
+    for i, row in b._a { for j, x in row { a[i][j] += k * x } }
+    matrix(a)
+}
+
+/// Sum of equal shapes. Reject nonfinite results.
+pub fn Matrix.add(self: Matrix, b: Matrix) !alloc -> Result(Matrix, LinearError) { self.combine(b, 1.0) }
+
+/// Difference of equal shapes. Reject nonfinite results.
+pub fn Matrix.sub(self: Matrix, b: Matrix) !alloc -> Result(Matrix, LinearError) { self.combine(b, -1.0) }
+
+/// Multiply every entry by k. Reject nonfinite results.
+pub fn Matrix.scale(self: Matrix, k: f64) !alloc -> Result(Matrix, LinearError) {
+    matrix(self._a.map(|row| row.map(|x| x * k)))
 }
 
 /// Swap axes.
@@ -242,6 +295,22 @@ pub fn Matrix.least_squares(self: Matrix, rhs: Matrix) !alloc -> Result(Matrix, 
         if a[k][k].abs() <= scale * 1e-14 { return .err(LinearError { message: "rank deficient" }) }
     }
     back(a, mut b)
+}
+
+test "directions and entries" {
+    let a = V2 { x: 3.0, y: 4.0 }
+    assert_eq(a.sub(a).normalize(), .none)
+    assert_eq(V3 { x: f64.from_bits(0x7ff8000000000000), y: 0.0, z: 1.0 }.normalize(), .none)
+    assert_eq(V2 { x: f64.from_bits(1), y: 0.0 }.normalize(), .some(V2 { x: 1.0, y: 0.0 }))
+    assert(((a.normalize() ?? a).x - 0.6).abs() < 1e-12)
+    let z = V3 { x: 0.0, y: 0.0, z: 3.0 }
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    assert(Quat.about(z, math.PI)?.rotate(x)?.sub(x.scale(-1.0)).norm() < 1e-12)
+    let m = identity(2)?
+    assert_eq(m.add(m)?, m.scale(2.0)?)
+    assert_eq(m.sub(m)?.get(1, 1), .some(0.0))
+    assert_eq(m.get(0, 2), .none)
+    if let .ok(_) = m.add(identity(1)?) { assert(false) }
 }
 
 test "pivot and transforms" {

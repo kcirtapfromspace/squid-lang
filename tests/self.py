@@ -107,7 +107,7 @@ PROBES = {
     "linear": 'identity(3)',
     "ordered": 'set<i64>()',
     "rational": 'parse("1/2")',
-    "sketch": 'new(0)',
+    "sketch": 'Bloom.new(100, 0.01)',
     "stats": 'mean([1.0])',
     "trie": 'new<i64>()',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',

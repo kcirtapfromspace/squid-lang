@@ -170,12 +170,29 @@ fn Graph.search(self: Graph, start: i64, goal: i64, h: Vec(i64)) !alloc -> Resul
 /// Single-source shortest paths with nonnegative weights.
 pub fn Graph.dijkstra(self: Graph, start: i64) !alloc -> Result(Paths, GraphError) { self.search(start, -1, []) }
 
-/// A* distance with nonnegative edges. Supply one lower bound per vertex in 0..10^15, zero at goal.
-pub fn Graph.astar(self: Graph, start: i64, goal: i64, h: Vec(i64)) !alloc -> Result(Option(i64), GraphError) {
+/// Vertices from the start through v, or none for an invalid or unreachable vertex.
+pub fn Paths.to(self: Paths, v: i64) !alloc -> Option(Vec(i64)) {
+    let .some(.some(_)) = self.distance.get(v) else { return .none }
+    let path = [v]
+    let u = v
+    while let .some(p) = self.parent.get(u)? {
+        if path.len() >= self.parent.len() { return .none }
+        path.push(p)
+        u = p
+    }
+    path.reverse()
+    .some(path)
+}
+/// Shortest distance and vertices, including both endpoints.
+pub struct Route { distance: i64, path: Vec(i64) }
+/// A* route with nonnegative edges. Supply one lower bound per vertex in 0..10^15, zero at goal.
+pub fn Graph.astar(self: Graph, start: i64, goal: i64, h: Vec(i64)) !alloc -> Result(Option(Route), GraphError) {
     self.check(goal)?
     if h.len() != self._a.len() || h[goal] != 0 { return .err(bad("invalid heuristic")) }
     for x in h { if x < 0 || x > 1000000000000000 { return .err(bad("invalid estimate")) } }
-    .ok(self.search(start, goal, h)?.distance[goal])
+    let paths_found = self.search(start, goal, h)?
+    let .some(distance) = paths_found.distance[goal] else { return .ok(.none) }
+    .ok(.some(Route { distance, path: paths_found.to(goal) ?? [] }))
 }
 
 /// Allows negative weights. Reject reachable negative cycles.
@@ -269,6 +286,13 @@ pub fn Graph.max_flow(self: Graph, s: i64, t: i64) !alloc -> Result(i64, GraphEr
     .ok(total)
 }
 
+test "paths" {
+    let paths_found = new(2, true)?.dijkstra(0)?
+    assert_eq(paths_found.to(0), .some([0]))
+    assert_eq(paths_found.to(1), .none)
+    assert_eq(paths_found.to(-1), .none)
+}
+
 test "cycle and flow" {
     let g = new(3, true)?
     g.add(0, 1, 3)?
@@ -278,7 +302,7 @@ test "cycle and flow" {
     if let .err(e) = g.topological() { assert_eq(e.cycle, [0, 1, 2, 0]) } else { assert(false) }
     assert_eq(g.components().len(), 1)
     assert_eq(g.max_flow(0, 2)?, 2)
-    assert_eq(g.astar(0, 2, [4, 1, 0])?, .some(5))
+    assert_eq(g.astar(0, 2, [4, 1, 0])?, .some(Route { distance: 5, path: [0, 1, 2] }))
     g.add(2, 0, -6)?
     if let .ok(_) = g.bellman_ford(0) { assert(false) }
 }

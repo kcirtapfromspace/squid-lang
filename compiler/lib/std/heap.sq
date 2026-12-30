@@ -33,12 +33,17 @@ pub fn Heap.push<T>(mut self: Heap(T), x: T) !alloc {
 }
 
 /// Remove the next element in logarithmic time. Empty gives none.
+/// Drain with `while let .some(x) = h.pop() { print(x) }`.
 pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
     let result = self.peek()
     let .some(x) = self._xs.pop() else { return .none }
-    let n = self._xs.len()
-    if n == 0 { return result }
-    let i = 0
+    if !self.is_empty() { self.down(0, x) }
+    result
+}
+
+fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
+    let n = self.len()
+    let i = start
     let less = self._before
     while i < n / 2
         invariant 0 <= i && i < n
@@ -50,7 +55,6 @@ pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
         i = j
     }
     self._xs[i] = x
-    result
 }
 
 /// First n in the given order, using O(n) space. Nonpositive n gives an empty list.
@@ -76,19 +80,34 @@ pub fn smallest<T: Ord>(xs: Vec(T), n: i64) !alloc -> Vec(T) {
     smallest_by(xs, n, |a, b| a < b)
 }
 
+/// True when the heap has no elements.
+pub fn Heap.is_empty<T>(self: Heap(T)) -> bool { self._xs.is_empty() }
+
+/// Build a min-heap in linear time, starting at the last parent.
+pub fn Heap.from<T: Ord>(items: Vec(T)) !alloc -> Heap(T) {
+    let h = new<T>()
+    h._xs = items
+    let i = h.len() / 2
+    while i > 0 {
+        i -= 1
+        h.down(i, h._xs[i])
+    }
+    h
+}
+
 test "reverse and duplicates" {
     assert_eq(smallest_by([2, 3, 1, 3], 2, |a, b| a > b), [3, 3])
     assert_eq(smallest([1], -1), [])
 }
 
 test "drain" (xs: Vec(i64)) {
-    let h = new<i64>()
-    for x in xs { h.push(x) }
+    let h = Heap.from(xs)
     let sorted = xs
     sorted.sort()
     for x in sorted {
         assert_eq(h.peek(), .some(x))
         assert_eq(h.pop(), .some(x))
     }
+    assert(h.is_empty())
     assert_eq(h.pop(), .none)
 }

@@ -79,7 +79,7 @@ fn part(d: Vec(i64), lo: i64, hi: i64) !alloc -> Int requires 0 <= lo && lo <= h
     signed(a, false)
 }
 
-/// Product. Balanced large operands use Karatsuba.
+/// Product in O(n*m) worst case. Balanced large operands use Karatsuba (about n^1.585).
 pub fn Int.mul(self: Int, b: Int) !alloc -> Int {
     let n = self._d.len()
     let m = b._d.len()
@@ -133,7 +133,7 @@ fn small(mut d: Vec(i64), divisor: i64) !alloc -> i64 requires divisor > 0 && di
 /// Quotient and remainder, with |r| < |divisor| and r having the dividend's sign or zero.
 pub struct Division { q: Int, r: Int }
 
-/// Divide once for both answers. Zero divisor is an error.
+/// Divide once for both answers in at most quadratic time. Zero divisor is an error.
 pub fn Int.divmod(self: Int, b: Int) !alloc -> Result(Division, IntError) {
     let n = b._d.len()
     if n == 0 { return .err(IntError { message: "division by zero" }) }
@@ -193,15 +193,16 @@ pub fn Int.gcd(self: Int, b: Int) !alloc -> Int {
     x
 }
 
-/// Decimal with optional leading + or -.
+/// Linear time. Decimal with optional leading + or -.
 pub fn parse(text: str) !alloc -> Result(Int, IntError) { read(text, false) }
 
-/// Hexadecimal with optional leading + or -, no 0x.
+/// Quadratic time, at most 32768 digits. Hexadecimal with optional leading + or -, no 0x.
 pub fn from_hex(text: str) !alloc -> Result(Int, IntError) { read(text, true) }
 
 fn read(text: str, hex: bool) !alloc -> Result(Int, IntError) {
     let neg = text.starts_with("-")
     let start = if neg || text.starts_with("+") { 1 } else { 0 }
+    if hex && text.len() - start > 32768 { return .err(IntError { message: "too many hexadecimal digits" }) }
     let bad = IntError { message: "expected digits" }
     if start >= text.len() { return .err(bad) }
     let d: Vec(i64) = []
@@ -222,7 +223,7 @@ fn read(text: str, hex: bool) !alloc -> Result(Int, IntError) {
     .ok(signed(d, neg))
 }
 
-/// Decimal without leading zeros.
+/// Linear time. Decimal without leading zeros.
 pub fn Int.show(self: Int) !alloc -> str {
     let out = if self._neg { "-" } else { "" }
     let i = self._d.len()
@@ -235,17 +236,22 @@ pub fn Int.show(self: Int) !alloc -> str {
     out
 }
 
-/// Lowercase hexadecimal without prefix.
-pub fn Int.hex(self: Int) !alloc -> str {
+/// Lowercase hexadecimal without prefix. Quadratic time, at most 32768 digits.
+pub fn Int.hex(self: Int) !alloc -> Result(str, IntError) {
+    let too_big = IntError { message: "too many hexadecimal digits" }
+    // 32768 hex digits fit in ceil(32768 * log10(16) / 9) limbs.
+    if self._d.len() > 4385 { return .err(too_big) }
     let d = self._d
-    if d.len() == 0 { return "0" }
+    if d.len() == 0 { return .ok("0") }
     let parts: Vec(str) = []
     while d.len() > 0 {
         let x = small(mut d, 268435456)
         parts.push(x.to_u64().to_hex().pad_start(if d.len() == 0 { 1 } else { 7 }, "0"))
     }
     parts.reverse()
-    (if self._neg { "-" } else { "" }) + parts.join("")
+    let digits = parts.join("")
+    if digits.len() > 32768 { return .err(too_big) }
+    .ok((if self._neg { "-" } else { "" }) + digits)
 }
 
 /// Nonnegative exponent. Require 9 times limb count times exponent <= 1,000,000 and exponent <= 1,000,000. 0^0 is 1.
@@ -289,6 +295,64 @@ pub fn Int.shift(self: Int, bits: i64) !alloc -> Result(Int, IntError) {
     .ok(signed(d, self._neg))
 }
 
+/// An exact signed integer, including the most negative i64.
+pub fn from(n: i64) !alloc -> Int {
+    let d: Vec(i64) = []
+    let x = n
+    while x != 0 {
+        d.push((x % B).abs())
+        x /= B
+    }
+    signed(d, n < 0)
+}
+
+/// None outside the signed 64-bit range.
+pub fn Int.to_i64(self: Int) !alloc -> Option(i64) {
+    if self._d.len() > 3 { return .none }
+    self.show().to_i64()
+}
+
+/// Round to nearest, ties to even. Overflow gives signed infinity.
+pub fn Int.to_f64(self: Int) !alloc -> f64 {
+    if self._d.len() <= 35 {
+        if let .some(x) = self.show().to_f64() { return x }
+    }
+    let inf = f64.from_bits(0x7ff0000000000000)
+    if self._neg { -inf } else { inf }
+}
+/// True for multiples of two, including zero.
+pub fn Int.is_even(self: Int) -> bool { (self._d.first() ?? 0) % 2 == 0 }
+
+/// Floor of the square root by Newton iteration.
+pub fn Int.sqrt(self: Int) !alloc -> Int requires self.sign() >= 0 {
+    if self.sign() == 0 { return self }
+    let d = Vec.filled((self._d.len() + 1) / 2, 0)
+    d.push(1)
+    let x = signed(d, false)
+    while true {
+        let .ok(step) = self.divmod(x) else { break }
+        let next = x.add(step.q)
+        let _ = small(mut next._d, 2)
+        if next.cmp(x) >= 0 { break }
+        x = next
+    }
+    x
+}
+
+test "machine integers" (n: i64) {
+    let x = from(n)
+    assert_eq(x.to_i64(), .some(n))
+    assert_eq(x.to_f64(), n.to_f64())
+    assert_eq(x.is_even(), n % 2 == 0)
+}
+
+test "conversion limits" {
+    assert_eq(parse("9223372036854775808")?.to_i64(), .none)
+    assert_eq(from(99).sqrt(), from(9))
+    if let .ok(_) = from_hex("f".repeat(32769)) { assert(false) }
+    if let .ok(_) = parse("1" + "0".repeat(40000))?.hex() { assert(false) }
+}
+
 test "signs" {
     let a = parse("-31")?
     let b = from_hex("F")?
@@ -300,6 +364,6 @@ test "signs" {
 }
 
 test "read arbitrary text" (s: str) {
-    if let .ok(n) = parse(s) { assert_eq(from_hex(n.hex())?, n) }
+    if let .ok(n) = parse(s) { assert_eq(from_hex(n.hex()?)?, n) }
     if let .ok(n) = from_hex(s) { assert_eq(parse(n.show())?, n) }
 }

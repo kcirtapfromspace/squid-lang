@@ -7,7 +7,7 @@
 enum Tree(K, V) { empty, node(K, V, i64, Tree(K, V), Tree(K, V)) }
 
 /// An ordered dictionary. Construct with ordered.map<K,V>().
-pub struct Map(K, V) { _root: Tree(K, V) = .empty }
+pub struct Map(K, V) { _root: Tree(K, V) = .empty, _len: i64 = 0 }
 
 /// An empty map.
 pub fn map<K: Ord, V>() -> Map(K, V) { Map {} }
@@ -61,13 +61,17 @@ fn change<K: Ord, V>(t: Tree(K, V), key: K, value: Option(V)) !alloc -> Tree(K, 
 }
 
 /// Insert or replace.
-pub fn Map.put<K: Ord, V>(mut self: Map(K, V), key: K, value: V) !alloc {
+pub fn Map.insert<K: Ord, V>(mut self: Map(K, V), key: K, value: V) !alloc {
+    if !self.contains(key) { self._len += 1 }
     self._root = change(self._root, key, .some(value))
 }
 
 /// Remove if present.
-pub fn Map.remove<K: Ord, V>(mut self: Map(K, V), key: K) !alloc {
+pub fn Map.remove<K: Ord, V>(mut self: Map(K, V), key: K) !alloc -> Option(V) {
+    let v = self.get(key)?
+    self._len -= 1
     self._root = change(self._root, key, .none)
+    .some(v)
 }
 
 /// Look up a key.
@@ -83,8 +87,8 @@ fn bound<K: Ord, V>(root: Tree(K, V), after: Option(K), last: bool) -> Option(K)
     let t = root
     let best: Option(K) = .none
     while let .node(k, _, _, l, r) = t {
-        if let .some(x) = after && k <= x {
-            t = r
+        if let .some(x) = after && (if last { k >= x } else { k <= x }) {
+            t = if last { l } else { r }
             continue
         }
         best = .some(k)
@@ -138,13 +142,13 @@ pub struct Set(K) { _map: Map(K, bool) }
 pub fn set<K: Ord>() -> Set(K) { Set { _map: map<K, bool>() } }
 
 /// Insert a key once.
-pub fn Set.add<K: Ord>(mut self: Set(K), x: K) !alloc { self._map.put(x, true) }
+pub fn Set.insert<K: Ord>(mut self: Set(K), x: K) !alloc { self._map.insert(x, true) }
 
 /// Membership.
-pub fn Set.has<K: Ord>(self: Set(K), x: K) -> bool { self._map.get(x) ?? false }
+pub fn Set.contains<K: Ord>(self: Set(K), x: K) -> bool { self._map.get(x) ?? false }
 
 /// Remove if present.
-pub fn Set.remove<K: Ord>(mut self: Set(K), x: K) !alloc { self._map.remove(x) }
+pub fn Set.remove<K: Ord>(mut self: Set(K), x: K) !alloc { let _ = self._map.remove(x) }
 
 /// Least key.
 pub fn Set.first<K: Ord>(self: Set(K)) -> Option(K) { self._map.first() }
@@ -156,30 +160,77 @@ pub fn Set.last<K: Ord>(self: Set(K)) -> Option(K) { self._map.last() }
 pub fn Set.after<K: Ord>(self: Set(K), x: K) -> Option(K) { self._map.after(x) }
 
 /// All keys in ascending order.
-pub fn Set.keys<K: Ord>(self: Set(K)) !alloc -> Vec(K) { self._map.keys() }
+pub fn Set.items<K: Ord>(self: Set(K)) !alloc -> Vec(K) { self._map.keys() }
 
 /// Keys in ascending order in [lo, hi).
 pub fn Set.range<K: Ord>(self: Set(K), lo: K, hi: K) !alloc -> Vec(K) { self._map.range(lo, hi) }
 
+/// Number of keys.
+pub fn Map.len<K, V>(self: Map(K, V)) -> i64 { self._len }
+/// Whether there are no keys.
+pub fn Map.is_empty<K, V>(self: Map(K, V)) -> bool { self.len() == 0 }
+/// Whether key is present.
+pub fn Map.contains<K: Ord, V>(self: Map(K, V), key: K) -> bool {
+    self.get(key).is_some()
+}
+/// Greatest key strictly below x.
+pub fn Map.before<K: Ord, V>(self: Map(K, V), x: K) -> Option(K) { bound(self._root, .some(x), true) }
+/// Number of distinct keys.
+pub fn Set.len<K>(self: Set(K)) -> i64 { self._map.len() }
+/// Whether there are no keys.
+pub fn Set.is_empty<K>(self: Set(K)) -> bool { self._map.is_empty() }
+/// Greatest key strictly below x.
+pub fn Set.before<K: Ord>(self: Set(K), x: K) -> Option(K) { self._map.before(x) }
+/// A key and its associated value.
+pub struct Entry(K, V) { key: K, value: V }
+fn collect<K, V, T>(t: Tree(K, V), mut out: Vec(T), f: fn(K, V) -> T) !alloc {
+    let .node(k, v, _, l, r) = t else { return }
+    collect(l, mut out, f)
+    out.push(f(k, v))
+    collect(r, mut out, f)
+}
+
+/// Values in ascending key order.
+pub fn Map.values<K, V>(self: Map(K, V)) !alloc -> Vec(V) {
+    let out: Vec(V) = []
+    collect(self._root, mut out, |_, v| v)
+    out
+}
+
+/// Entries in ascending key order.
+pub fn Map.entries<K, V>(self: Map(K, V)) !alloc -> Vec(Entry(K, V)) {
+    let out: Vec(Entry(K, V)) = []
+    collect(self._root, mut out, |key, value| Entry { key, value })
+    out
+}
+
 test "persistent rotations" {
     let m = map<i64, str>()
-    for i in 0..1000 { m.put(i, "a") }
+    for i in 0..1000 { m.insert(i, "a") }
     let old_map = m
-    for i in 0..500 { m.remove(i * 2) }
-    m.put(3, "b")
+    for i in 0..500 { assert_eq(m.remove(i * 2), .some("a")) }
+    m.insert(3, "b")
     assert_eq(old_map.get(3), .some("a"))
     assert_eq(m.get(3), .some("b"))
     assert_eq(m.first(), .some(1))
     assert_eq(m.last(), .some(999))
     assert_eq(m.after(3), .some(5))
     assert_eq(m.range(2, 7), [3, 5])
+    assert_eq(m.len(), 500)
+    assert_eq(m.remove(0), .none)
+    assert(m.contains(1) && !m.is_empty())
+    assert_eq(m.before(5), .some(3))
+    assert_eq(m.entries()[1].key, 3)
+    assert_eq(m.values()[1], "b")
     assert(height(m._root) < 15)
 }
 
 test "distinct" (xs: Vec(i64)) {
     let s = set<i64>()
-    for x in xs { s.add(x) }
-    for x in xs { assert(s.has(x)) }
+    for x in xs { s.insert(x) }
+    for x in xs { assert(s.contains(x)) }
     for x in xs { s.remove(x) }
-    assert_eq(s.keys(), [])
+    assert(s.is_empty())
+    assert_eq(s.before(0), .none)
+    assert_eq(s.items(), [])
 }
