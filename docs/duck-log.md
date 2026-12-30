@@ -19306,5 +19306,6 @@ did not look at what a second visitor sees, at files that a style sheet names, o
 pages in a container with 2 GB and two processors, each saw a touch within 0.09 s, 252 MB at the most. Not taken: a server without the
 generator in it (nobody can call it), and a tunnel that is not restarted while Cloudflare is away (restarting is what Cloudflare advises).
 
-Found on the way: `fs.make_executable` gave the right to the owner alone, so a program built by the compiler in Squid could not be run by another
-user. Four links on the site led to files that only this branch has; the generator now stops at such a link.
+Found on the way: a program built by the compiler in Squid could be run by its owner alone, since `fs.make_executable` promises no more. The first
+repair changed that function; the test `permissions stay` refused it, rightly: a program with special rights would have been opened to everybody. The compiler
+now does it for what it builds. Four links on the site led to files that only this branch has; the generator now stops at such a link.

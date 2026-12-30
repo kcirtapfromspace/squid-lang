@@ -353,7 +353,11 @@ fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
     if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
     let bin = self.compile(mut f, codegen.Options {})
     if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
-    if !self.target.is_wasm() { ensure(fs.make_executable(out)) }
+    if !self.target.is_wasm() {
+        ensure(fs.make_executable(out))
+        // Others too, as far as the umask lets them.
+        let _ = proc.run(["chmod", "--", "+x", out])
+    }
     if self.target == .web { wasm.write_web_files(f.s, out) }
     eprint(f.p.short(out))
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, select, subprocess, sys, tempfile, time
+import os, pathlib, select, stat, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -47,6 +47,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check("from a folder below", squidc("run", cwd=app / "src") == "hello, world\n")
     check("tests", "1 passed" in squidc("test", cwd=app))
     squidc("new", "app", cwd=tmp, want=2)
+    old = os.umask(0o027)
+    squidc("build", "-o", "shared", cwd=app)
+    os.umask(old)
+    check("whoever may read the program may run it", stat.S_IMODE((app / "shared").stat().st_mode) == 0o750)
     squidc("build", "-o", "out", cwd=app)
     check("built", subprocess.run([app / "out"], capture_output=True, text=True).stdout == "hello, world\n")
     check("folder output", squidc("build", "app", "-o", ".", cwd=tmp, want=2) == "squidc: cannot write .: it is a folder\n")

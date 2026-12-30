@@ -354,7 +354,7 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
     case 5: {
         struct stat st;
         FS_TRY(r, stat(p, &st));
-        if (!r) FS_TRY(r, chmod(p, (st.st_mode & 07777) | S_IXUSR | (st.st_mode & 0444) >> 2));
+        if (!r) FS_TRY(r, chmod(p, (st.st_mode & 07777) | S_IXUSR));
         break;
     }
     case 8: FS_TRY(r, chmod(p, 0444)); break;
