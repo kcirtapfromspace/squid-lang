@@ -19199,3 +19199,14 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
 - Every example in the library's comments is now compiled by `tests/docs.py`; thirteen modules had another form that was skipped.
 - `evals/agents/` has a design for the question that no public benchmark answers: the same tasks for a coding model in many languages, with hidden tests.
   Nothing has been run.
+
+## v1, Round 18: skipping text in regular expressions (2026-12-30)
+
+- A bounded walk of the compiled pattern collects up to sixteen ASCII prefixes of up to eight bytes. On arm64, up to eight
+  prefixes fit in the bits of a byte. A table lookup for sixteen positions at once rules most of them out. For larger sets
+  and on machines without that lookup, a table of three-byte blocks tells how far to move. Every survivor is checked.
+- A search can try the first candidate alone for up to 64 bytes. If that fails the usual DFA takes over for the rest of
+  the text. Only a match whose start is still unknown needs the reverse automaton.
+- Both compilers lower a direct `find_all(s).len()` to counting spans. Literal replacements append the gaps as they go.
+  Setting up the filter for short calls to `matches` cost more than walking the text, so below 32 bytes it stays off.
+  If a short text lacks every possible first byte, `matches` can answer before taking the lock.

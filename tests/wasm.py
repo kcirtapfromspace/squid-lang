@@ -48,7 +48,7 @@ def test_run_suite():
 
 def test_std_suite(tmp):
     bad = []
-    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "decimal", "diff", "jwt", "lru", "markdown", "semver", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
+    full = ["_search", "bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "decimal", "diff", "jwt", "lru", "markdown", "semver", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
     filtered = [
         ("glob", ["paths and Unicode", "bounded alternatives", "arbitrary patterns"]),
         ("cron", ["steps, lists", "bad schedules", "arbitrary schedule"]),
@@ -58,7 +58,14 @@ def test_std_suite(tmp):
     ]
 
     # From outside the library, as `std/task` beside it has tests that need threads.
-    (tmp / "regex.sq").write_text(pathlib.Path("compiler/lib/std/regex.sq").read_text())
+    # Import the real module so its internal imports and compiler optimizations apply.
+    source = pathlib.Path("compiler/lib/std/regex.sq").read_text()
+    (tmp / "regex.sq").write_text('''
+import "std/regex"
+import "std/task"
+fn compile(p: str) !alloc -> Result(regex.Regex) { regex.compile(p) }
+fn escape(s: str) !alloc -> str { regex.escape(s) }
+''' + source[source.index('\ntest "'):])
 
     def one_full(m):
         code, out, err = run([SQUIDC, "test", "--target", "wasm", "--sanitize", str(tmp / "regex.sq") if m == "regex" else f"compiler/lib/std/{m}.sq"])

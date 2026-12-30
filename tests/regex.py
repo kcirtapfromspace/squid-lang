@@ -13,10 +13,10 @@ import "std/io"
 import "std/json"
 import "std/regex"
 
-struct Case { pattern: str, text: str }
+struct Case { pattern: str, text: str, warm: bool = false }
 struct Found { start: i64, end: i64, groups: Vec(Option(str)) }
 
-fn main() !io !alloc -> Result(unit) {
+fn main() !io !alloc !panic -> Result(unit) {
     for case in json.decode<Vec(Case)>(io.read_all())? {
         let re = match regex.compile(case.pattern) {
             .ok(re) => re
@@ -25,7 +25,12 @@ fn main() !io !alloc -> Result(unit) {
                 continue
             }
         }
-        print(json.encode(re.find_all(case.text).map(|m| Found { start: m.start, end: m.end, groups: m.groups })))
+        if case.warm { let _ = re.find(".".repeat(400)) }
+        let all = re.find_all(case.text)
+        assert_eq(re.find_all(case.text).len(), all.len())
+        assert_eq(re.matches(case.text), !all.is_empty())
+        assert_eq(re.replace(case.text, "!"), re.split(case.text).join("!"))
+        print(json.encode(all.map(|m| Found { start: m.start, end: m.end, groups: m.groups })))
     }
     .ok
 }
@@ -137,6 +142,24 @@ for _ in range(count):
         text = (text + "abé🦑") * (350 if len(cases) % 500 == 0 else 8)
     cases.append({"pattern": (f"(?{flags})" if flags else "") + p, "text": text})
     wants.append(expected(p, flags, text))
+# Warm the compiled regex even for tiny cases. Test every tail of a SIMD
+# block and compare byte offsets, captures and preference on overlapping starts.
+for p, flags, word in [
+    ("a|b|c", "", "b"), ("ab|ba", "", "ab"), ("aba|bab", "", "aba"),
+    ("(a[bc]aa)|baaa", "", "abaa"), ("a[ab]abaaa|ba[ab]aaaa", "", "ababaaa"),
+    ("a[abc][abc]aaa", "", "abcaaa"), ("aa[ab]aba", "i", "aABaba"),
+    ("aa.*z|aab", "", "aab"), ("a|aba", "", "aba"), ("aba|a", "", "aba"),
+    (r"ab\b|ba$", "", "ba"), (r"^ab|ba$", "m", "ab"), ("a[éü]+", "", "aé"),
+    ("a*|ab", "", "ab"), ("a[^b]*b|b", "", "aab"), ("ab|é", "", "é"),
+]:
+    for n in [*range(21), 400, 513, 1024]:
+        alphabet = r.choice(["aab", "abc", "abéü🦑\n", "aAbBcC", "aaa"])
+        text = "".join(r.choices(alphabet, k=n))
+        if n >= 400:
+            text = word + text + word
+        cases.append({"pattern": (f"(?{flags})" if flags else "") + p, "text": text, "warm": True})
+        wants.append(expected(p, flags, text))
+count = len(cases)
 with tempfile.TemporaryDirectory() as d:
     src = pathlib.Path(d) / "regex.sq"
     src.write_text(PROGRAM)
