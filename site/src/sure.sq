@@ -52,13 +52,13 @@ fn flower(x: f64, y: f64, far: f64) !alloc -> Vec(Vec(f64)) {
 /// Two names hold a value. It stays while one of them does.
 fn after_it_is_gone() !alloc -> Tile {
     let style = """
-        .hold{stroke:${YELLOW};stroke-width:9;stroke-dasharray:1;animation:8s infinite}.name{stroke:${INK};animation:8s infinite}
+        .hold{stroke:${YELLOW};stroke-width:9;stroke-dasharray:1;animation:8s infinite}.name{stroke:${INK};stroke-width:30;animation:8s infinite}
         .h1{animation-name:h1}.n1{animation-name:n1}.h2{animation-name:h2}.n2{animation-name:n2}
-        @keyframes h1{0%,22%{stroke-dashoffset:0;opacity:1}30%{stroke-dashoffset:.96;opacity:1}31%,90%{stroke-dashoffset:.96;opacity:0}91%{stroke-dashoffset:.96;opacity:1}97%,to{stroke-dashoffset:0;opacity:1}}
-        @keyframes n1{0%,30%{stroke-width:30}34%,88%{stroke-width:7}92%,to{stroke-width:30}}
-        @keyframes h2{0%,50%{stroke-dashoffset:0;opacity:1}58%{stroke-dashoffset:.96;opacity:1}59%,90%{stroke-dashoffset:.96;opacity:0}91%{stroke-dashoffset:.96;opacity:1}97%,to{stroke-dashoffset:0;opacity:1}}
-        @keyframes n2{0%,58%{stroke-width:30}62%,88%{stroke-width:7}92%,to{stroke-width:30}}
-        .value{stroke:${PEARL};animation:value 8s infinite}@keyframes value{0%,59%{stroke-width:36}66%,86%{stroke-width:0}92%,to{stroke-width:36}}
+        @keyframes h1{0%,22%{stroke-dashoffset:0;opacity:1}30%{stroke-dashoffset:.96;opacity:1}31%,76%{stroke-dashoffset:.96;opacity:0}77%{stroke-dashoffset:.96;opacity:1}84%,to{stroke-dashoffset:0;opacity:1}}
+        @keyframes n1{0%,30%{stroke-width:30}34%,74%{stroke-width:7}80%,to{stroke-width:30}}
+        @keyframes h2{0%,50%{stroke-dashoffset:0;opacity:1}58%{stroke-dashoffset:.96;opacity:1}59%,76%{stroke-dashoffset:.96;opacity:0}77%{stroke-dashoffset:.96;opacity:1}84%,to{stroke-dashoffset:0;opacity:1}}
+        @keyframes n2{0%,58%{stroke-width:30}62%,74%{stroke-width:7}80%,to{stroke-width:30}}
+        .value{stroke:${PEARL};animation:value 8s infinite}@keyframes value{0%,59%{stroke-width:36}65%,71%{stroke-width:0}80%,to{stroke-width:36}}
         """
     let body = "<path class=\"hold h1\" pathLength=\"1\" d=\"M40 40C110 20 140 70 226 66\"/><path class=\"hold h2\" pathLength=\"1\" d=\"M40 112C100 140 150 80 226 86\"/>"
         + "<path class=\"name n1\" d=\"M40 40h0\"/><path class=\"name n2\" d=\"M40 112h0\"/>" + cells(flower(272.0, 75.0, 40.0), 36.0, "class=\"value\"")
