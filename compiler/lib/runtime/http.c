@@ -240,15 +240,17 @@ typedef struct {
     atomic_int active;
     struct {
         int64_t requests;
-        double worked, slow;
+        double worked, slow, waited;
         /// Of the calls since the last change.
         int calls;
         double rate, cores;
         /// How many threads there were before this attempt, or 0, and how much they did.
         int before;
         double usual;
+        int clients;
+        int way;
         bool changed;
-        int rest[2], pause[2];
+        int rest[3], pause[3];
     } plan;
     HttpTakeovers *takeovers;
 } HttpServer;
@@ -379,10 +381,12 @@ struct HttpWorker {
     /// Connections that the accepting thread has added, and all of them together.
     pthread_mutex_t gate;
     _Atomic(HttpConn *) fresh;
+    /// Nobody would look at them any more.
+    bool ended;
     atomic_int load;
-    /// So far: requests, and seconds of work without waiting for locks, in all and in slow handlers.
+    /// So far: requests, and seconds of work without waiting for locks, in all and in slow handlers, and of waiting.
     _Atomic int64_t requests;
-    _Atomic double worked, slow;
+    _Atomic double worked, slow, waited;
 };
 static void http_clear(HttpRequest *q, const SqType *t) {
     sq_str_drop(q->method);
@@ -717,6 +721,7 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
             return 0;
         }
         HttpReply *r = (void *)h;
+        if (http_stopping(s)) q->close = true;
         http_response(c, r->status, r);
         sq_handle_drop(h);
         http_clear(q, s->field);
@@ -739,7 +744,11 @@ static int http_wait(int queue, HttpEvent *e, int n, int ms) { return epoll_wait
 static HttpConn *http_ready(HttpEvent *e) { return e->data.ptr; }
 #else
 typedef struct kevent HttpEvent;
-static int http_queue(void) { return kqueue(); }
+static int http_queue(void) {
+    int fd = kqueue();
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
 static void http_watch(int queue, HttpConn *c, bool first) {
     struct kevent e[2];
     EV_SET(&e[0], c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, c);
@@ -803,16 +812,16 @@ static int http_takeovers_init(HttpServer *s) {
     HttpTakeovers *ts = sq_alloc(sizeof *ts);
     memset(ts, 0, sizeof *ts);
     ts->stop_pipe[0] = ts->stop_pipe[1] = -1;
-    if (pipe(ts->stop_pipe) < 0) {
-        int e = errno;
-        free(ts);
-        return e;
-    }
-    int e = net_flags(ts->stop_pipe[0]);
+#ifdef __linux__
+    int e = pipe2(ts->stop_pipe, O_CLOEXEC | O_NONBLOCK) < 0 ? errno : 0;
+#else
+    int e = pipe(ts->stop_pipe) < 0 ? errno : 0;
+    if (!e) e = net_flags(ts->stop_pipe[0]);
     if (!e) e = net_flags(ts->stop_pipe[1]);
+#endif
     if (e) {
-        close(ts->stop_pipe[0]);
-        close(ts->stop_pipe[1]);
+        if (ts->stop_pipe[0] >= 0) close(ts->stop_pipe[0]);
+        if (ts->stop_pipe[1] >= 0) close(ts->stop_pipe[1]);
         free(ts);
         return e;
     }
@@ -864,6 +873,8 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     if (ts->active) ts->active->prev = t;
     ts->active = t;
     sq_retain(&t->h.h);
+    // The client has been promised a connection. If the server stops just now, it is told so there.
+    if (ts->stopped && t->stop) t->stop(t->ctx);
     pthread_attr_t attr;
     int e = pthread_attr_init(&attr);
     if (!e) {
@@ -880,8 +891,6 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
         sq_handle_drop(&t->h);
         return;
     }
-    // The client has been promised a connection. If the server stops just now, it is told so there.
-    if (ts->stopped && t->stop) t->stop(t->ctx);
     pthread_mutex_unlock(&ts->lock);
     c->in = SQ_LIT("");
     sq_handle_drop(c->takeover);
@@ -973,10 +982,9 @@ static size_t http_size(const HttpConn *c) { return (size_t)c->out.len + (size_t
 static ssize_t http_send(HttpConn *c) {
     size_t head = (size_t)c->out.len, sent = c->sent;
     if (!c->body) return send(c->fd, c->out.ptr + sent, head - sent, 0);
-    size_t of_body = sent > head ? sent - head : 0;
-    struct iovec v[2] = {{(char *)c->out.ptr + sent, head - sent}, {c->body->data + of_body, c->body->len - of_body}};
-    int first = sent >= head;
-    return sendmsg(c->fd, &(struct msghdr){.msg_iov = v + first, .msg_iovlen = 2 - first}, 0);
+    if (sent >= head) return send(c->fd, c->body->data + (sent - head), (size_t)c->body->len - (sent - head), 0);
+    struct iovec v[2] = {{(char *)c->out.ptr + sent, head - sent}, {c->body->data, (size_t)c->body->len}};
+    return sendmsg(c->fd, &(struct msghdr){.msg_iov = v, .msg_iovlen = 2}, 0);
 }
 static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     HttpServer *s = w->s;
@@ -1018,7 +1026,11 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
         if (c->out.len) {
             ssize_t n = http_send(c);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return n < 0 && errno == EAGAIN;
+            if (n < 0 && errno == EAGAIN) {
+                c->unsent = net_unsent(fd);
+                return true;
+            }
+            if (n <= 0) return false;
             c->sent += n;
             c->deadline = now + s->idle;
             if (c->sent < http_size(c)) {
@@ -1047,7 +1059,7 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
                 c->out = SQ_LIT("");
             }
         }
-        if (!c->in.len || http_stopping(s)) return true;
+        if (!c->in.len) return true;
         int err = http_parse(w, c);
         now = http_now(); // A handler can take long.
         // Only now, as all of it may have come in time, while this thread was in a handler.
@@ -1124,8 +1136,17 @@ static void http_relieve(HttpWorker *w, int64_t now) {
         pthread_mutex_unlock(&o->lock);
     }
 }
+static bool http_is_ready(const HttpConn *c) {
+    struct pollfd p = {c->fd, c->writing ? POLLOUT : POLLIN, 0};
+    return poll(&p, 1, 0) > 0;
+}
 static void http_step(HttpWorker *w, HttpConn *c, bool ready) {
-    if ((http_stopping(w->s) && !c->out.len) || !http_io(w, c, ready)) return http_forget(w, c);
+    if (http_stopping(w->s) && !c->out.len && !c->linger) {
+        // Requests that have come are answered still. Closing with them unread would make a reset of it.
+        if (!http_is_ready(c)) return http_forget(w, c);
+        ready = true;
+    }
+    if (!http_io(w, c, ready)) return http_forget(w, c);
     if (c->writing == (c->out.len > 0)) return;
     c->writing = !c->writing;
     http_watch(w->queue, c, false);
@@ -1142,14 +1163,20 @@ static HttpWorker *http_least(HttpServer *s) {
     }
     return best;
 }
-static void http_give(HttpWorker *to, HttpConn *c) {
+/// False if the thread of `to` has ended, as the server stops.
+static bool http_give(HttpWorker *to, HttpConn *c) {
     to->load++;
     // Nobody can adopt it, and perhaps close it, before it is watched.
     pthread_mutex_lock(&to->gate);
-    c->next = to->fresh;
-    to->fresh = c;
-    http_watch(to->queue, c, true);
+    bool ok = !to->ended;
+    if (ok) {
+        c->next = to->fresh;
+        to->fresh = c;
+        http_watch(to->queue, c, true);
+    } else
+        to->load--;
     pthread_mutex_unlock(&to->gate);
+    return ok;
 }
 /// Gives connections away when others have fewer, and all of them when this thread is not active.
 static void http_share(HttpWorker *w) {
@@ -1161,7 +1188,11 @@ static void http_share(HttpWorker *w) {
         HttpConn *c = w->cs[--w->n];
         w->load--;
         http_unwatch(w->queue, c);
-        http_give(to, c);
+        if (http_give(to, c)) continue;
+        http_add(w, c);
+        w->load++;
+        http_watch(w->queue, c, true);
+        return;
     }
 }
 /// Decides how many threads have connections. Normally all do, so that no request waits for another. But
@@ -1169,18 +1200,25 @@ static void http_share(HttpWorker *w) {
 /// locks; then one can do more than two. How many are best depends on the machine and on the handler, so it
 /// is tried: fewer stay if they do as much, and more if they do more.
 static void http_plan(HttpServer *s, double seconds) {
-    enum { DOWN, UP, FIRST = 10, LAST = 100 }; // Pauses between attempts, in calls of this function.
+    enum { DOWN, UP, ALL, FIRST = 10, OTHER = 40, LAST = 100 }; // Pauses, in calls of this function.
     int64_t requests = 0;
-    double worked = 0, slow = 0;
+    double worked = 0, slow = 0, waited = 0;
+    int clients = 0;
     for (int i = 0; i < s->threads; i++) {
-        requests += s->workers[i].requests;
-        worked += s->workers[i].worked;
-        slow += s->workers[i].slow;
+        HttpWorker *w = s->workers + i;
+        requests += w->requests;
+        worked += w->worked;
+        waited += w->waited;
+        slow += w->slow;
+        clients += w->load;
     }
     double rate = (double)(requests - s->plan.requests) / seconds, cores = (worked - s->plan.worked) / seconds;
-    bool small = rate > 10000 && slow - s->plan.slow < 0.2 * (worked - s->plan.worked);
+    bool small = rate > 10000 && slow - s->plan.slow <= 0.2 * (worked - s->plan.worked);
+    int n = s->active, before = s->plan.before, to = n;
+    bool busy = cores + (waited - s->plan.waited) / seconds > 0.85 * n;
     s->plan.requests = requests;
     s->plan.worked = worked;
+    s->plan.waited = waited;
     s->plan.slow = slow;
     int *rest = s->plan.rest, *pause = s->plan.pause;
     if (!small) {
@@ -1188,27 +1226,30 @@ static void http_plan(HttpServer *s, double seconds) {
         s->plan.calls = s->plan.before = 0;
         s->plan.usual = 0;
         s->plan.changed = false;
+        for (int i = 0; i < 3; i++) {
+            rest[i] = 0;
+            pause[i] = FIRST;
+        }
         return;
     }
-    int n = s->active, before = s->plan.before, to = n;
+    for (int i = 0; i < 3; i++) rest[i] -= rest[i] > 0;
     double usual = s->plan.usual;
-    bool other = usual > 0 && (rate > 1.3 * usual || rate < 0.7 * usual);
-    if (other && !before && s->plan.calls && n < s->threads && cores > 0.85 * n) {
+    bool other = usual > 0 && (rate > 1.3 * usual || rate < 0.7 * usual || clients > 1.5 * s->plan.clients);
+    if (other && !before && s->plan.calls && n < s->threads && busy && !rest[ALL]) {
         // More than these can do: perhaps all are needed at once. In the first call, the load may have changed
         // in the middle of the time that was measured.
         bool sure = s->plan.changed;
         s->plan.changed = !sure;
         if (!sure) return;
-        rest[DOWN] = rest[UP] = 0;
-        pause[DOWN] = pause[UP] = FIRST;
         s->plan.calls = 0;
         s->plan.before = n;
         s->plan.usual = rate;
+        s->plan.clients = clients;
+        s->plan.way = ALL;
         s->active = s->threads;
         return;
     }
     s->plan.changed = false;
-    for (int i = 0; i < 2; i++) rest[i] -= rest[i] > 0;
     // At first the connections still move.
     if (!s->plan.calls++) {
         s->plan.rate = s->plan.cores = 0;
@@ -1221,30 +1262,34 @@ static void http_plan(HttpServer *s, double seconds) {
     cores = s->plan.cores / (s->plan.calls - 1);
     s->plan.calls = 0;
     if (before) {
-        int way = n > before ? UP : DOWN, back = !way;
+        int way = s->plan.way, back = way == DOWN ? UP : DOWN;
         s->plan.before = 0;
-        if (rate < usual * (way == UP ? 1.03 : 0.99)) {
+        if (rate < usual * (way == DOWN ? 0.99 : 1.03)) {
             s->active = before;
             back = way;
-        }
+        } else if (way == ALL)
+            pause[ALL] = pause[DOWN] = FIRST;
         rest[back] = pause[back];
         if (pause[back] < LAST) pause[back] *= 2;
         if (back == way) return;
-    } else if (rate > 1.3 * usual || rate < 0.7 * usual) {
-        rest[DOWN] = rest[UP] = 0;
-        pause[DOWN] = pause[UP] = FIRST;
+    } else if (other) {
+        // Soon, but not at once: a load can go up and down all the time.
+        for (int i = 0; i < 3; i++)
+            if (rest[i] > OTHER) rest[i] = OTHER;
     }
     s->plan.usual = rate;
+    s->plan.clients = clients;
     int enough = 1 + (int)(cores / 0.6);
-    if (n > 1 && !rest[DOWN]) to = enough < n ? enough : n - (n + 3) / 4;
-    else if (n < s->threads && !rest[UP] && cores > 0.85 * n) to = n + (n + 1) / 2;
+    if (n > 1 && !rest[DOWN]) {
+        to = enough < n ? enough : n - (n + 3) / 4;
+        s->plan.way = DOWN;
+    } else if (n < s->threads && !rest[UP] && busy) {
+        to = n + (n + 1) / 2;
+        s->plan.way = UP;
+    }
     if (to == n) return;
     s->plan.before = n;
     s->active = to < s->threads ? to : s->threads;
-}
-static bool http_is_ready(const HttpConn *c) {
-    struct pollfd p = {c->fd, c->writing ? POLLOUT : POLLIN, 0};
-    return poll(&p, 1, 0) > 0;
 }
 static void http_close_all(HttpWorker *w) {
     http_adopt(w, w);
@@ -1262,7 +1307,13 @@ static void *http_worker(void *arg) {
     for (int64_t look_at = 0;;) {
         bool stop = http_stopping(s);
         int64_t now = http_now();
-        if (stop && (now >= s->drain_until || (!w->n && !w->fresh))) break;
+        // As long as that is not set, more clients can come.
+        if (stop && s->drain_until < INT64_MAX && (now >= s->drain_until || (!w->n && !w->fresh))) {
+            pthread_mutex_lock(&w->gate);
+            w->ended = now >= s->drain_until || !w->fresh;
+            pthread_mutex_unlock(&w->gate);
+            if (w->ended) break;
+        }
         int n = http_wait(w->queue, events, 256, stop ? 1 : 50);
         w->woke = http_now();
         double start = sq_seconds() - sq_waited;
@@ -1271,6 +1322,7 @@ static void *http_worker(void *arg) {
         w->taken = false;
         for (int i = 0; i < n && !w->taken; i++) http_step(w, http_ready(&events[i]), true);
         w->worked = w->worked + (sq_seconds() - sq_waited - start); // Not `+=`: gcc needs a library for that.
+        w->waited = sq_waited;
         // What came while a handler ran is in time: only the next round sees it.
         now = w->woke;
         if (now < look_at && !http_stopping(s)) continue;
@@ -1282,7 +1334,6 @@ static void *http_worker(void *arg) {
             if (http_stopping(s)) http_step(w, c, false);
             else if (now >= c->deadline) http_step(w, c, n == 256 && http_is_ready(c));
         }
-        // A thread that has ended would look as if it had the least to do.
         if (!http_stopping(s)) http_share(w);
         http_relieve(w, now);
     }
@@ -1290,6 +1341,22 @@ static void *http_worker(void *arg) {
     pthread_mutex_unlock(&w->lock);
     sq_unguard_stack(stack);
     return NULL;
+}
+/// False if nobody waits, or with `errno` if that failed.
+static bool http_accept(HttpServer *s) {
+    int fd = net_accept(s->fd);
+    if (fd < 0) return false;
+    int one = 1, unsent = 65536;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    // With megabytes waiting in the system, a slow client would seem to have stopped reading.
+    setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
+    HttpConn *c = sq_alloc(sizeof *c);
+    *c = (HttpConn){.fd = fd, .deadline = http_now() + s->idle};
+    if (!http_give(http_least(s), c)) {
+        close(fd);
+        free(c);
+    }
+    return true;
 }
 static void http_accept_all(HttpServer *s) {
     struct pollfd p = {s->fd, POLLIN, 0};
@@ -1301,22 +1368,15 @@ static void http_accept_all(HttpServer *s) {
             http_takeover_reap(s);
             planned = now;
         }
-        if (poll(&p, 1, 10) <= 0) continue;
-        int fd = net_accept(s->fd);
-        if (fd >= 0) {
-            int one = 1, unsent = 65536;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-            // With megabytes waiting in the system, a slow client would seem to have stopped reading.
-            setsockopt(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &unsent, sizeof unsent);
-            HttpConn *c = sq_alloc(sizeof *c);
-            *c = (HttpConn){.fd = fd, .deadline = http_now() + s->idle};
-            http_give(http_least(s), c);
-        } else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
+        if (poll(&p, 1, 10) <= 0 || http_accept(s)) continue;
+        if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
             s->error = errno;
             s->stop = true;
         } else if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED)
             poll(NULL, 0, 50); // Out of descriptors or memory. Others will give theirs back.
     }
+    // For the system, these are connected already.
+    for (int i = 0; i < SOMAXCONN && http_accept(s); i++) {}
 }
 // Install process-wide signal handlers while at least one server is running.
 static pthread_mutex_t http_signals = PTHREAD_MUTEX_INITIALIZER;
@@ -1379,8 +1439,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     shutdown(s->fd, SHUT_RDWR);
     http_takeover_stop(s);
     for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
-    // Clients that were accepted when their thread had ended already.
-    for (int i = 0; i < s->threads; i++) http_close_all(s->workers + i);
+    // If a thread could not be started, its clients are still there.
+    for (int i = n; i < s->threads; i++) http_close_all(s->workers + i);
     http_takeover_drain(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;

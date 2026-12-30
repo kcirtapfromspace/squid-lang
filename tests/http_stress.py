@@ -411,6 +411,19 @@ def slow(tmp):
         with concurrent.futures.ThreadPoolExecutor(4) as executor:
             sizes = list(executor.map(download, clients, (0, 0.002, 0, 0.002)))
         assert min(sizes) > 3000000, sizes
+    # What had come before the stop is answered, also what nobody had looked at yet, and said to be the last.
+    with server(2) as (p, port), contextlib.ExitStack() as stack:
+        clients = [stack.enter_context(connect(port)) for _ in range(20)]
+        idle = stack.enter_context(connect(port))
+        time.sleep(0.1)
+        for c in clients[1:]:
+            c.sendall(GET)
+        p.terminate()
+        for c in clients[1:]:
+            head, body = c.makefile("rb").read().split(b"\r\n\r\n", 1)
+            assert body == b"hello", (head, body)
+        assert not idle.recv(100)
+        assert p.wait(timeout=5) == 0
     # The reply arrives whole although something of the client is left unread.
     with server(1) as (_, port), connect(port) as c:
         c.sendall(GET.replace(b"/", b"/big", 1)[:-2] + b"Connection: close\r\n\r\n" + b"x" * 100000)

@@ -147,6 +147,13 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             ended.set("${got} ${sender.join()}")
             .ok
         })
+        // Sends as much as it is told to, and may close while the client reads nothing of it.
+        ["order"] => ws.accept_with(req, limits, |socket| {
+            while let .some(.text(t)) = socket.receive()? {
+                if t == "close" { socket.close(1000, "bye")? } else { socket.send("x".repeat(t.to_i64() ?? 0))? }
+            }
+            .ok
+        })
         ["late"] => {
             time.sleep(0.4)
             ws.accept(req, |socket| {
@@ -186,9 +193,10 @@ CLIENT_SQ = """
 import "std/env"
 import "std/http"
 import "std/task"
+import "std/time"
 import "std/ws"
 
-fn main() !io !net !thread !proc !alloc !panic -> Result(unit) {
+fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
     let args = env.args()
     let mode = args[0]
     let url = args[1]
@@ -267,6 +275,43 @@ fn main() !io !net !thread !proc !alloc !panic -> Result(unit) {
         s.close(1000, "")?
         assert_eq(s.receive()?, .none)
         print("concurrent:ok")
+        return .ok
+    }
+
+    // The time for connecting is no time for what follows.
+    if mode == "late_send" {
+        let s = ws.connect_with(url, ws.Connect { timeout: 0.6, ca_file: ca })?
+        time.sleep(0.8)
+        s.send("late")?
+        print("${s.receive()?}")
+        return .ok
+    }
+
+    if mode == "no_limit" {
+        let s = ws.connect(url)?
+        s.set_timeout(0.5)?
+        let other = task.spawn(|| {
+            time.sleep(0.1)
+            s.set_timeout(0.0).unwrap()
+        })
+        print("${s.receive()}")
+        other.join()
+        return .ok
+    }
+
+    if mode == "closed_middle" {
+        let s = ws.connect(url)?
+        s.close(1000, "")?
+        print("${s.receive()} ${s.receive()}")
+        return .ok
+    }
+
+    if mode == "slow_send" {
+        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, ca_file: ca })?
+        s.set_timeout(args[3].to_f64().unwrap())?
+        let start = time.monotonic()
+        let ok = s.send("x".repeat(3000000)).is_ok()
+        print("${ok} ${time.monotonic() - start}")
         return .ok
     }
 
@@ -742,7 +787,7 @@ def test_life_and_limits(server_bin: str):
             time.sleep(0.05)
         raise AssertionError("the handler has not ended")
 
-    with run_server(server_bin, {"WS_PING_EVERY": "0.2", "WS_PING_TIMEOUT": "0.2"}) as (_, port):
+    with run_server(server_bin, {"WS_PING_EVERY": "0.2", "WS_PING_TIMEOUT": "0.4"}) as (_, port):
         # A client is alive when its messages wait for a handler that is busy,
         s = ws_handshake(port, "/work")[0]
         with s:
@@ -841,6 +886,31 @@ def test_life_and_limits(server_bin: str):
                 pongs += frame[2] == 10 and frame[5] == b"hi"
             how = ended(port)
             assert (texts, pongs, how) == (300, 1, "30 sent"), (texts, pongs, how)
+
+    # A Close is the last thing that is sent, and it arrives, whatever waits before it.
+    for size in 300000, 480000, 700000, 1000000:
+        with run_server(server_bin) as (p, port):
+            for how in "close", "stop":
+                s = ws_handshake(port, "/order", timeout=10.0)[0]
+                with s:
+                    s.sendall(build_frame(1, b"%d" % size, mask_key=mk))
+                    time.sleep(0.1)
+                    if how == "close":
+                        s.sendall(build_frame(9, b"first", mask_key=mk) + build_frame(1, b"close", mask_key=mk))
+                        time.sleep(0.05)
+                        s.sendall(build_frame(9, b"second", mask_key=mk))
+                    else:
+                        p.terminate()
+                    time.sleep(0.05)
+                    assert len(read_frame(s)[5]) == size
+                    while (frame := read_frame(s))[2] == 10:
+                        pass
+                    want = b"\x03\xe8bye" if how == "close" else b"\x03\xe9"
+                    assert (frame[2], frame[5]) == (8, want), (size, how, frame)
+                    s.sendall(build_frame(8, want, mask_key=mk))
+                    rest = s.recv(100)
+                    assert not rest, (size, how, rest)
+            assert p.wait(timeout=5) == 0
 
     # The largest limit there is. The sum of two lengths must not go beyond it.
     with run_server(server_bin, {"WS_MAX_MSG": str(2**63 - 1)}) as (p, port):
@@ -1070,6 +1140,56 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
             assert r.stdout.startswith(f"err:{want_code}:"), (label, r.stdout)
         finally:
             close_srv()
+
+
+    # 6. Time limits.
+    def run_client(handler, *args, use_tls=False):
+        port, close_srv = start_raw_server(handler, use_tls)
+        try:
+            url = f"{'wss' if use_tls else 'ws'}://127.0.0.1:{port}/"
+            return subprocess.run([client_bin, args[0], url, str(cert) if use_tls else "", *args[1:]],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        finally:
+            close_srv()
+
+    def echo_once(conn):
+        do_server_handshake(conn)
+        conn.sendall(build_frame(1, read_frame(conn)[5]))
+        time.sleep(0.1)
+
+    def slow_message(conn):
+        frame = build_frame(1, b"slow")
+        do_server_handshake(conn, pipelined_frame=frame[:3])
+        time.sleep(0.25)
+        conn.sendall(frame[3:4]) # The limit is lifted by now.
+        time.sleep(0.5)
+        conn.sendall(frame[4:])
+        time.sleep(0.1)
+
+    def reads(rate):
+        def handler(conn):
+            do_server_handshake(conn)
+            size, start = 0, time.monotonic()
+            while rate and size < 3000000 and (piece := conn.recv(16384)):
+                size += len(piece)
+                time.sleep(max(0, start + size / rate - time.monotonic()))
+            time.sleep(1.0)
+        return handler
+
+    for use_tls in (False, True) if ssl else (False,):
+        assert run_client(echo_once, "late_send", use_tls=use_tls) == '.some(.text("late"))'
+        # A slow reader is not cut off, one that has stopped is, and in time.
+        ok, took = run_client(reads(1500000), "slow_send", "1.2", use_tls=use_tls).split()
+        assert ok == "true", (use_tls, took)
+        ok, took = run_client(reads(0), "slow_send", "0.4", use_tls=use_tls).split()
+        assert ok == "false" and 0.4 <= float(took) < 0.75, (use_tls, ok, took)
+    assert run_client(slow_message, "no_limit") == '.ok(.some(.text("slow")))'
+
+    # What is left of a frame is not read as another one.
+    def ends_in_the_middle(conn):
+        do_server_handshake(conn, pipelined_frame=b"\x82\x40" + build_frame(1, b"evil") * 3)
+
+    assert run_client(ends_in_the_middle, "closed_middle") == ".ok(.none) .ok(.none)"
 
 
 def main():

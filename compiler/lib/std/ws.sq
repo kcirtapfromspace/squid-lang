@@ -64,7 +64,9 @@ extern fn _read_lock(h: handle) !net from "squid"
 extern fn _read_unlock(h: handle) !net from "squid"
 extern fn _write_lock(h: handle) !net from "squid"
 extern fn _write_unlock(h: handle) !net from "squid"
+extern fn _connected(h: handle) !net from "squid"
 extern fn _read_begin(h: handle) !net from "squid"
+extern fn _drop_rest(h: handle) !net from "squid"
 extern fn _in_message(h: handle, yes: bool) !net from "squid"
 extern fn _linger(h: handle, reading: bool) !net from "squid"
 extern fn _pong(h: handle, frame: Vec(u8)) !net from "squid"
@@ -481,6 +483,7 @@ pub fn connect_with(address: str, options: Connect) !net !alloc -> Result(Socket
         sock._subprotocol = .some(p)
     }
 
+    _connected(h)
     .ok(sock)
 }
 
@@ -563,6 +566,14 @@ fn Socket._fail(self: Socket, code: i64, message: str) !net !alloc -> Result(Opt
     .err(WsError { message, code })
 }
 
+/// The other side is gone. That is no error when this side had closed.
+fn Socket._ended(self: Socket) !net -> Result(Option(Message), WsError) {
+    let closing = (_flags(self._h) & 17) != 0
+    _drop_rest(self._h)
+    self._shutdown_stream()
+    if closing { .ok(.none) } else { .err(WsError { message: "unexpected end of stream", code: 1006 }) }
+}
+
 /// Reads exactly `n` bytes.
 /// Returns `.ok(.some(data))`, or `.ok(.none)` on EOF before any byte of this call (when `allow_eof` is true).
 fn Socket._read_exact(self: Socket, n: i64, allow_eof: bool) !net !alloc -> Result(Option(Vec(u8)), WsError) {
@@ -575,6 +586,7 @@ fn Socket._read_exact(self: Socket, n: i64, allow_eof: bool) !net !alloc -> Resu
             .err(e) => {
                 if allow_eof && have_before == 0 { return .err(e) }
                 // The rest of a message that was begun would be taken for the start of one.
+                _drop_rest(self._h)
                 self._shutdown_stream()
                 return .err(WsError { message: "${e.message} in the middle of a message" })
             }
@@ -583,6 +595,7 @@ fn Socket._read_exact(self: Socket, n: i64, allow_eof: bool) !net !alloc -> Resu
             0 => {
                 if allow_eof && have_before == 0 { return .ok(.none) }
                 if (_flags(self._h) & 17) != 0 { return .ok(.none) }
+                _drop_rest(self._h)
                 self._shutdown_stream()
                 return .err(WsError { message: "unexpected end of stream", code: 1006 })
             }
@@ -600,6 +613,7 @@ pub fn Socket.subprotocol(self: Socket) -> Option(str) { self._subprotocol }
 /// Seconds that `receive` waits for a message to come or to go on, and that sending waits for the other side
 /// to take it.
 /// Zero waits for ever, except that a server gives up on a client after `ping_timeout`.
+/// The system reports in steps what the other side has taken, so below a second a slow one can seem to have stopped.
 pub fn Socket.set_timeout(self: Socket, seconds: f64) !net -> Result(unit, WsError) {
     if _set_timeout(self._h, seconds) { .ok } else { .err(WsError { message: "invalid timeout" }) }
 }
@@ -644,13 +658,7 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
 
     while true {
         let .some(head) = self._read_exact(2, frag_op == 0)? else {
-            let f = _flags(self._h)
-            if (f & 17) != 0 {
-                self._shutdown_stream()
-                return .ok(.none)
-            }
-            self._shutdown_stream()
-            return .err(WsError { message: "unexpected end of stream", code: 1006 })
+            return self._ended()
         }
         let b0 = head[0]
         let b1 = head[1]
@@ -671,15 +679,11 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
 
         let plen = len7
         if len7 == 126 {
-            let .some(ext) = self._read_exact(2, false)? else {
-                return .err(WsError { message: "unexpected end of stream", code: 1006 })
-            }
+            let .some(ext) = self._read_exact(2, false)? else { return self._ended() }
             plen = ((ext[0].to_i64() << 8) | ext[1].to_i64())
             if plen < 126 { return self._fail(1002, "non-minimal 16-bit payload length") }
         } else if len7 == 127 {
-            let .some(ext) = self._read_exact(8, false)? else {
-                return .err(WsError { message: "unexpected end of stream", code: 1006 })
-            }
+            let .some(ext) = self._read_exact(8, false)? else { return self._ended() }
             if (ext[0] & 0x80) != 0 { return self._fail(1002, "payload length MSB must be zero") }
             let raw_len = bytes.read_u64_be(ext, 0) ?? 0
             if raw_len < 65536 { return self._fail(1002, "non-minimal 64-bit payload length") }
@@ -696,15 +700,11 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
         if !is_control { _in_message(self._h, true) }
         let mask_key: Vec(u8) = []
         if masked {
-            let .some(mk) = self._read_exact(4, false)? else {
-                return .err(WsError { message: "unexpected end of stream", code: 1006 })
-            }
+            let .some(mk) = self._read_exact(4, false)? else { return self._ended() }
             mask_key = mk
         }
 
-        let .some(payload) = self._read_exact(plen, false)? else {
-            return .err(WsError { message: "unexpected end of stream", code: 1006 })
-        }
+        let .some(payload) = self._read_exact(plen, false)? else { return self._ended() }
         if masked && !payload.is_empty() {
             _mask_in_place(mut payload, mask_key)
         }
