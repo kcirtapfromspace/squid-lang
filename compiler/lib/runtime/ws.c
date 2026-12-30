@@ -13,6 +13,7 @@ static SqStr sqx_net__message(int64_t);
 static CURLcode http_curl_start(void);
 static SqHandle *http_takeover_new(void *, void (*)(void *, int, const char *, int64_t, int),
                                    void (*)(void *), void (*)(void *), void (*)(void *));
+static int net_unsent(int);
 
 static int64_t ws_now(void) { return (int64_t)(sq_seconds() * 1000); }
 
@@ -49,6 +50,10 @@ typedef struct {
     /// For the handshake only.
     int64_t write_until;
     _Atomic int64_t close_at;
+    _Atomic int64_t sent;
+    /// How much of it the other side had received at the last look, and whether the ping waits behind something.
+    int64_t taken;
+    bool behind;
     // Small frames that have to go out, and that `receive` must not wait for: another thread may be in the
     // middle of a message, for a client that will only read once it has been heard. Whoever has
     // `write_lock` sends them. The one that has been begun is in `tail` (guarded by write_lock).
@@ -260,6 +265,7 @@ static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
         ssize_t n;
         do n = send(c->fd, p, (size_t)len, 0);
         while (n < 0 && errno == EINTR);
+        if (n > 0) c->sent += n;
         if (n > 0) return n;
         if (n < 0 && errno == EAGAIN) return 0;
         ws_set_err(err, n ? strerror(errno) : "connection closed");
@@ -269,14 +275,19 @@ static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
     pthread_mutex_lock(&c->io_lock);
     CURLcode rc = c->closed ? CURLE_SEND_ERROR : curl_easy_send(c->curl, p, (size_t)len, &n);
     pthread_mutex_unlock(&c->io_lock);
+    c->sent += (int64_t)n;
     if (rc == CURLE_OK && n) return (int64_t)n;
     if (rc == CURLE_AGAIN) return 0;
     ws_set_err(err, rc ? curl_easy_strerror(rc) : "connection closed");
     return -1;
 }
+/// The system takes a megabyte at once and then, on a slow line, nothing for a long time. Only this tells
+/// whether the other side is still there.
+static int64_t ws_taken(WsConn *c) { return c->sent - net_unsent(c->fd); }
 static int ws_poll_ms(int64_t ms) { return ms > INT_MAX ? INT_MAX : ms < 0 ? 0 : (int)ms; }
 /// Called under write_lock.
 static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err) {
+    int64_t taken = ws_taken(c);
     for (int64_t i = 0; i < len;) {
         int64_t n = ws_send_some(c, data + i, len - i, err);
         if (n < 0) return false;
@@ -289,6 +300,8 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         do r = poll(&p, 1, wait || c->write_until ? ws_poll_ms(wait) : -1);
         while (r < 0 && errno == EINTR);
         if (r > 0) continue;
+        int64_t before = taken;
+        if (!r && !c->write_until && (taken = ws_taken(c)) > before) continue;
         ws_set_err(err, r ? strerror(errno) : "write timed out");
         return false;
     }
@@ -443,12 +456,22 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
         } else if (c->ping_every_ms && c->ping_sent_ms) {
             next = c->ping_sent_ms + c->ping_timeout_ms;
             if (now >= next) {
+                // Whoever is still loading a long message is alive, and answers a ping only after it.
+                int64_t taken = ws_taken(c);
+                if (c->behind && taken > c->taken) {
+                    c->taken = taken;
+                    c->behind = c->owes || net_unsent(c->fd);
+                    c->ping_sent_ms = now;
+                    continue;
+                }
                 ws_conn_shutdown(c);
                 return 5;
             }
         } else if (c->ping_every_ms) {
             next = c->last_recv_ms + c->ping_every_ms;
             if (now >= next) {
+                c->behind = net_unsent(c->fd) > 0;
+                c->taken = ws_taken(c);
                 ws_owe(c, WS_PING, "\x89\0", 2);
                 c->ping_sent_ms = now;
                 continue;

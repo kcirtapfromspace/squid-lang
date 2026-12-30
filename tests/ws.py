@@ -92,7 +92,11 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             ended.set("${result}")
             .ok
         })
-        ["ended"] => http.text(200, ended.get())
+        ["ended"] => {
+            let text = ended.get()
+            ended.set("")
+            http.text(200, text)
+        }
         // The handler works longer than a client may be silent.
         ["work"] => ws.accept_with(req, limits, |socket| {
             while let .some(_) = socket.receive()? {
@@ -134,6 +138,13 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             let n = 0
             while n < 30 && socket.receive()?.is_some() { n += 1 }
             ended.set("${n} ${sender.join()}")
+            .ok
+        })
+        // What it sends takes the client longer than a client may be silent.
+        ["slow"] => ws.accept_with(req, limits, |socket| {
+            let sender = task.spawn(|| socket.send("x".repeat(4000000)).is_ok())
+            let got = socket.receive()?
+            ended.set("${got} ${sender.join()}")
             .ok
         })
         ["late"] => {
@@ -753,11 +764,28 @@ def test_life_and_limits(server_bin: str):
             while (frame := read_frame(s))[2] == 9:
                 pass
             assert frame[2] == 2 and frame[5] == b"x" * 50000
+        # or while it still loads one.
+        with socket.socket() as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 100000)
+            s.settimeout(5)
+            s.connect(("127.0.0.1", port))
+            s.sendall(b"GET /slow HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      b"Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+            size = 0
+            while size < 4000000:
+                piece = s.recv(60000)
+                assert piece, size
+                size += len(piece)
+                time.sleep(0.02)
+            s.sendall(build_frame(1, b"thanks", mask_key=mk))
+            how = ended(port)
+            assert how == '.some(.text("thanks")) true', how
         # A client that never answers a Close does not keep the handler.
         s = ws_handshake(port, "/closer")[0]
         with s:
             expect_close_code(s, 1000)
-            assert ended(port) == ".ok(.none)"
+            how = ended(port)
+            assert how == ".ok(.none)", how
 
     # The time of `receive` goes on while pings are answered.
     with run_server(server_bin, {"WS_PING_EVERY": "0.1", "WS_PING_TIMEOUT": "3000000"}) as (_, port):
@@ -767,7 +795,8 @@ def test_life_and_limits(server_bin: str):
             while (frame := read_frame(s))[2] == 9:
                 s.sendall(build_frame(10, frame[5], mask_key=mk))
                 pings += 1
-            assert pings >= 2 and "timed out" in ended(port) and ended(port).endswith(" true"), (pings, ended(port))
+            how = ended(port)
+            assert pings >= 2 and "timed out" in how and how.endswith(" true"), (pings, how)
 
     with run_server(server_bin) as (_, port):
         # What follows a violation of the protocol is not read, whatever it looks like.
@@ -776,7 +805,8 @@ def test_life_and_limits(server_bin: str):
             s.sendall(b"\x81\x0a" + build_frame(1, b"evil", mask_key=mk))
             expect_close_code(s, 1002)
             s.shutdown(socket.SHUT_WR)
-            assert ended(port).startswith("true .err("), ended(port)
+            how = ended(port)
+            assert how.startswith("true .err("), how
         # The last message arrives, and the Close, although the client still sends.
         s = ws_handshake(port, "/last")[0]
         with s:
@@ -809,7 +839,8 @@ def test_life_and_limits(server_bin: str):
             while (frame := read_frame(s))[2] != 8:
                 texts += frame[2] == 1
                 pongs += frame[2] == 10 and frame[5] == b"hi"
-            assert (texts, pongs, ended(port)) == (300, 1, "30 sent"), (texts, pongs, ended(port))
+            how = ended(port)
+            assert (texts, pongs, how) == (300, 1, "30 sent"), (texts, pongs, how)
 
     # The largest limit there is. The sum of two lengths must not go beyond it.
     with run_server(server_bin, {"WS_MAX_MSG": str(2**63 - 1)}) as (p, port):

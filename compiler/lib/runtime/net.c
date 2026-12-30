@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 
 typedef struct {
@@ -84,6 +85,17 @@ static SqHandle *net_wrap(int fd, int64_t *code, SqStr *peer) {
         }
     }
     return &s->h;
+}
+/// Bytes that were sent and that the other side has not received yet.
+static int net_unsent(int fd) {
+    int n = 0;
+#ifdef __APPLE__
+    socklen_t size = sizeof n;
+    getsockopt(fd, SOL_SOCKET, SO_NWRITE, &n, &size);
+#else
+    ioctl(fd, TIOCOUTQ, &n);
+#endif
+    return n;
 }
 static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
     if ((uint64_t)*port > 65535 || ms == -2) return EINVAL;

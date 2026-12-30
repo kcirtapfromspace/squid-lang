@@ -318,6 +318,18 @@ def slow(tmp):
                 assert piece, size
                 size += len(piece)
                 time.sleep(0.03)
+        # At this speed, more than a second passes before the system has room for more.
+        with socket.socket() as c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            c.settimeout(6)
+            c.connect(("127.0.0.1", port))
+            c.sendall(GET.replace(b"/", b"/big", 1))
+            size = 0
+            while size < 1800000:
+                piece = c.recv(20000)
+                assert piece, size
+                size += len(piece)
+                time.sleep(0.06)
         # What comes while the only thread is busy is in time.
         with connect(port) as a, connect(port) as b, connect(port) as c:
             c.sendall(GET[:9])

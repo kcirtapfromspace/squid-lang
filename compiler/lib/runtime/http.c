@@ -17,6 +17,7 @@ static int net_accept(int);
 static int net_flags(int);
 static int net_ms(double);
 static SqStr sqx_net__message(int64_t);
+static int net_unsent(int);
 static SqStr sqx_http__message(int64_t e) { return sqx_net__message(e); }
 
 static bool http_token(const char *p, size_t n) {
@@ -349,6 +350,8 @@ struct HttpConn {
     SqStr in, out;
     size_t scan, sent;
     int64_t deadline;
+    /// Of the reply, what the client had not received when the system had no more room.
+    int unsent;
     /// Waits until it can write, not for something to read.
     bool writing;
     SqHandle *takeover;
@@ -970,6 +973,13 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
         return now < c->deadline && (n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR)));
     }
     if (now >= c->deadline && !ready) {
+        int unsent = c->out.len ? net_unsent(fd) : 0;
+        if (unsent < c->unsent) {
+            // Slow, but it goes on. The system takes a megabyte at once and then has no room for a long time.
+            c->unsent = unsent;
+            c->deadline = now + s->idle;
+            return true;
+        }
         if (c->out.len || (!c->in.len && c->req.state == HTTP_START)) return false;
         http_response(c, 408, NULL);
         c->deadline = now + 1000;
@@ -996,7 +1006,11 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             if (n <= 0) return n < 0 && errno == EAGAIN;
             c->sent += n;
             c->deadline = now + s->idle;
-            if (c->sent < (size_t)c->out.len) return true;
+            if (c->sent < (size_t)c->out.len) {
+                c->unsent = net_unsent(fd);
+                return true;
+            }
+            c->unsent = 0;
             if (c->takeover) {
                 http_takeover_handoff(w, c);
                 return false;
