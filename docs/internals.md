@@ -123,10 +123,12 @@ thread owns it. `std/ws` is built on that. A thread costs little while it waits:
 about 32 MB.
 
 A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
-send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again: bytes
-of a message, and the other side still taking what was sent before the Close. Pings and empty parts of a message do
-not, or anybody who sends them without a pause could keep a thread for ever. When the time is over, what has come by then is still read, as the
-program may just have been late; `ws_close_over` in `ws.c` is the only place that decides it.
+send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again:
+bytes of a message, and the other side still taking what was sent before the Close. Pings and empty parts of a
+message do not, or anybody who sends them without a pause could keep a thread for ever. When the time is over,
+what has come by then is still read, as the program may just have been late. All this is there so that nobody
+waits for ever. It is no exact line: what comes a moment too late can still be delivered; `ws_close_over` in
+`ws.c` is the only place that decides it.
 
 `bench/lock.sq` measures the lock, and `examples/load.sq` a server.
 

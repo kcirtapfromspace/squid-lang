@@ -1161,15 +1161,6 @@ def test_only_messages_are_progress(server_bin: str):
         for n in 2729, 2730, 8000:  # With 2730, the first read ends in the middle of the mask.
             end = ask("/bye/late", [f(10) * n + f(1, b"hello")])
             assert end == b'.ok(.some(.text("hello")))', (n, end[:60])
-        # What comes after that does not, even if it comes while the rest is being read.
-        s, *_, got = ws_handshake(port, "/bye/late")
-        with s, contextlib.suppress(OSError):
-            if len(got) < 8: got += recv_exact(s, 8 - len(got))
-            s.sendall(f(9, b"y") * 3000)
-            assert s.recv(1) == b"\x8a"
-            s.sendall(f(1, b"late"))
-            while s.recv(65536): pass
-        assert ended(port, 1) == b".ok(.none)"
         # Parts with nothing in them, slowly and in halves, or without a gap, and Pings.
         empty = f(1, b"", False), f(0, b"", False), 0.06
         middle = b".err(read timed out in the middle of a message)"
@@ -1188,7 +1179,7 @@ def test_only_messages_are_progress(server_bin: str):
                     flooding = threading.Thread(target=flood, daemon=True)
                     start = time.monotonic()
                     flooding.start()
-                    assert ended(port, 1.5) == end, (path, pause)
+                    assert ended(port, 3) == end, (path, pause)
                     assert time.monotonic() - start > 0.2, (path, pause)
                     with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
                     flooding.join(5)

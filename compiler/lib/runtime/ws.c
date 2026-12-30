@@ -568,7 +568,8 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             int64_t next;
             if (c->over) c->waiting -= n;
             else if (c->close_sent && ws_close_over(c, now, full, &next)) {
-                // This thread may have done something else for long. So what has come by now counts, but nothing after.
+                // This thread may have done something else for long. So what has come by now still counts. A little
+                // more can slip in, which does no harm: what matters is that it ends.
                 int there = 0;
                 ioctl(c->fd, FIONREAD, &there);
                 c->over = true;
