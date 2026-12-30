@@ -29,7 +29,7 @@ const USAGE = """
       squidc check [PATH]           look for mistakes          --json for one JSON object a line
       squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
       squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
-      squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
+      squidc prove [PATH]           what can never go wrong    --all, --filter TEXT, --json
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
         run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
@@ -54,6 +54,7 @@ struct App {
     release: bool = false
     out: Option(str) = .none
     filter: Option(str) = .none
+    all: bool = false
     folded: Option(str) = .none
     names: HashMap(str, codegen.Name) = HashMap.new()
     thread_sanitize: bool = false
@@ -374,10 +375,10 @@ fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
 }
 
 /// Shows what is proved. What is not stays a check in the program, so it is no error unless the function says `proved`.
-fn App.cmd_prove(self) !alloc !fs !io !panic !proc {
+fn App.cmd_prove(self) !alloc !fs !io !panic !proc !thread {
     let f = self.front(false)
-    let lines = proofs.all(mut f.s, self.filter ?? "")
-    stdout(if self.json { proofs.json(f.s.diags, lines) } else { proofs.text(f.s.diags, lines) }, "BrokenPipe")
+    let lines = proofs.all(f.s, self.filter ?? "")
+    stdout(if self.json { proofs.json(f.s.diags, lines) } else { proofs.text(f.s.diags, lines, self.all || self.filter != .none) }, "BrokenPipe")
     if lines.any(|l| l.report.asked && l.open() > 0) { proc.exit(1) }
 }
 
@@ -644,6 +645,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
                 self.sampling.push(x)
                 self.sampling.push(next_value(args, mut i))
             }
+            "--all" => { self.all = true }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
             "--target" => { self.target = wasm.parse_target(next_value(args, mut i)) }
             _ => {

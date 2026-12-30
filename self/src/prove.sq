@@ -15,7 +15,8 @@ import "./solve"
 pub struct Check { span: tree.Span, what: str, contract: bool, proved: bool, known: Vec(str) = [] }
 
 /// What came out for one function.
-pub struct Report { name: str, span: tree.Span, asked: bool, checks: Vec(Check) }
+/// `asked` if it says `proved`, `promises` if it has contracts.
+pub struct Report { name: str, span: tree.Span, asked: bool, promises: bool, checks: Vec(Check) }
 
 /// What is known at one place.
 struct State { vars: Vec(i64) = [], facts: Vec(i64) = [], live: bool = true }
@@ -83,6 +84,7 @@ struct Walk {
     /// The integer type of terms that were read from somewhere.
     ints: HashMap(i64, i64) = HashMap.new()
     functions: HashMap(i64, i64) = HashMap.new()
+    wild: bool = true
     closures: HashMap(i64, Closure) = HashMap.new()
     /// The functions that are being looked into.
     open: Vec(i64) = []
@@ -1928,7 +1930,7 @@ fn Walk.call_value(mut self, n: tir.Node, f: tir.Node, args: Vec(tir.Arg)) !allo
         return if way.value < 0 { self.nothing(n.ty) } else { way.value }
     }
     // A function type says nothing about the preconditions of its target.
-    if !self.closures.contains(callee) {
+    if self.wild && !self.closures.contains(callee) {
         self.check(self.unknown_truth(), n.span, "the `requires` of this function may not hold", true)
     }
     if let .func(k) = self.s.types.kind(f.ty) && k.effects & PANIC != 0 && self.hush == 0 {
@@ -2156,21 +2158,41 @@ fn Walk.foreign(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), places
 // ---- one function
 
 /// Initializers run before main, independently of the path to a use.
-pub fn initializer(mut s: sema.Sema, id: i64) !alloc !panic -> Option(Report) {
+pub fn initializer(mut s: sema.Sema, id: i64, wild: bool) !alloc !panic -> Option(Report) {
     let k = s.consts[id]
     let body = k.body?
-    let w = Walk { s: sema.take(mut s), f: Frame { body } }
+    let w = Walk { s: sema.take(mut s), f: Frame { body }, wild }
     let _ = w.expr(body.body)
     s = w.s
-    .some(Report { name: k.name, span: k.decl.name.span, asked: false, checks: once(w.checks) })
+    .some(Report { name: k.name, span: k.decl.name.span, asked: false, promises: false, checks: once(w.checks) })
 }
 
 /// Goes through an instance of a function and says what is proved and what is left to check.
-pub fn function(mut s: sema.Sema, id: i64) !alloc !panic -> Option(Report) {
+/// Whether a function that asks for something is used as a value anywhere, so that a call through a value may
+/// reach it.
+pub fn is_wild(s: sema.Sema) !alloc -> bool {
+    for i in s.insts {
+        let .some(b) = i.body else { continue }
+        if passes_on(s, b.body) || b.pre.any(|x| passes_on(s, x)) || b.post.any(|x| passes_on(s, x)) { return true }
+    }
+    for k in s.consts { if let .some(b) = k.body && passes_on(s, b.body) { return true } }
+    false
+}
+
+fn passes_on(s: sema.Sema, n: tir.Node) !alloc -> bool {
+    if let .fn_ref(id) = n.kind {
+        // Without a body here nobody knows.
+        let .some(b) = s.insts[id].body else { return !s.fns[s.insts[id].func].is_extern }
+        return !b.pre.is_empty()
+    }
+    n.parts().any(|x| passes_on(s, x))
+}
+
+pub fn function(mut s: sema.Sema, id: i64, wild: bool) !alloc !panic -> Option(Report) {
     let inst = s.insts[id]
     let body = inst.body?
     let info = s.fns[inst.func]
-    let w = Walk { s: sema.take(mut s), f: Frame { body }, open: [id], hard: body.proved || !body.pre.is_empty() || !body.post.is_empty() }
+    let w = Walk { s: sema.take(mut s), f: Frame { body }, open: [id], wild, hard: body.proved || !body.pre.is_empty() || !body.post.is_empty() }
     for p in body.params {
         let l = body.locals[p]
         let v = w.fresh(l.name, l.ty)
@@ -2184,7 +2206,7 @@ pub fn function(mut s: sema.Sema, id: i64) !alloc !panic -> Option(Report) {
     }
     let v = w.expr(body.body)
     if w.now.live { w.leave(v) }
-    let out = Report { name: info.full_name, span: info.decl.name.span, asked: body.proved, checks: once(w.checks) }
+    let out = Report { name: info.full_name, span: info.decl.name.span, asked: body.proved, promises: !body.pre.is_empty() || !body.post.is_empty(), checks: once(w.checks) }
     s = w.s
     .some(out)
 }

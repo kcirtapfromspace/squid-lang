@@ -23,7 +23,7 @@ const usage =
     \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
     \\  squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
     \\  squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
-    \\  squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
+    \\  squidc prove [PATH]           what can never go wrong    --all, --filter TEXT, --json
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
     \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
