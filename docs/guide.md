@@ -243,8 +243,10 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 
 | | |
 |---|---|
-| `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
+| `glob` `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
+| `cron` | five-field schedules in a time zone |
 | `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
+| `mail` | MIME messages and SMTP delivery |
 | `http` `net` `url` | HTTP(S) client and server, TCP. Use `http.stream` to send a reply a piece at a time. Each `write` or `write_text` goes out at once. The connection closes when the writer returns. |
 | `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
@@ -260,7 +262,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `metrics` | Thread-safe Prometheus metrics |
 | `lru` | Weighted least-recently-used cache |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
-| `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
+| `json` `yaml` `xml` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
 | `explore` | shortest paths to broken rules, deadlocks and states with no route to a goal |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |

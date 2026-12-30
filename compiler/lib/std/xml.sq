@@ -1,0 +1,362 @@
+/// UTF-8 XML 1.0 with namespaces, CDATA and optional comments inside the root.
+/// No DTD, external entities or custom entities. Processing instructions are
+/// skipped. One root, 128 levels, namespace URIs up to 4096 bytes. Use reader for event-by-event access.
+///
+///     import "std/xml"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = xml.write(xml.parse("<doc>hello</doc>")?)?
+///         .ok
+///     }
+
+//! The tree builder consumes the same events as a streaming client.
+
+/// Byte offset from zero after newline normalization and the reason parsing or writing failed.
+pub struct XmlError { at: i64, message: str }
+/// Includes the byte offset.
+pub fn XmlError.show(self: XmlError) !alloc -> str { "XML at byte ${self.at}: ${self.message}" }
+/// Retain comments. The tree holds only the document element and its descendants.
+pub struct Options { comments: bool = false }
+/// Qualified spelling, value and resolved namespace URI. Includes xmlns declarations.
+pub struct Attribute { name: str, value: str, uri: str = "" }
+/// Qualified element name and resolved namespace URI. Keep xmlns attributes when writing.
+pub struct Tag { name: str, uri: str = "", attributes: Vec(Attribute) = [] }
+/// Children in document order, including whitespace.
+pub enum Node { element(Tag, Vec(Node)), text(str), cdata(str), comment(str) }
+/// Empty elements produce both a start and an end event.
+pub enum Event { start(Tag), end(str), text(str), cdata(str), comment(str) }
+
+const XML = "http://www.w3.org/XML/1998/namespace"
+const NS = "http://www.w3.org/2000/xmlns/"
+struct Frame { name: str, bindings: HashMap(str, str) = HashMap.new() }
+/// Cursor over a string. Retains the input and open elements, never the whole tree.
+pub struct Reader {
+    _s: str
+    _i: i64 = 0
+    _comments: bool
+    _stack: Vec(Frame) = []
+    _empty: bool = false
+    _seen: bool = false
+}
+
+/// Pull events with next until none. Stop on the first error.
+pub fn reader(text: str, options: Options) !alloc -> Reader {
+    let input = text.strip_prefix(str.from_code(65279)) ?? text
+    Reader { _s: input.replace("\r\n", "\n").replace("\r", "\n"), _comments: options.comments }
+}
+fn Reader.bad(self: Reader, message: str) -> XmlError { XmlError { at: self._i, message } }
+fn Reader.peek(self: Reader) -> i64 {
+    if self._i >= 0 && self._i < self._s.len() { self._s.byte(self._i).to_i64() } else { -1 }
+}
+
+fn Reader.take(mut self: Reader, s: str) -> bool {
+    if !self._s[self._i..].starts_with(s) { return false }
+    self._i += s.len()
+    true
+}
+
+fn Reader.space(mut self: Reader) -> bool {
+    let a = self._i
+    while self.peek() == 32 || self.peek() == 10 || self.peek() == 9 { self._i += 1 }
+    a != self._i
+}
+
+fn legal(c: i64) -> bool {
+    c == 9 || c == 10 || c == 13 || c >= 32 && c <= 55295 || c >= 57344 && c <= 65533 || c >= 65536 && c <= 1114111
+}
+
+fn clean(s: str) !alloc -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 && !legal(b.to_i64()) { return false }
+    }
+    !s.contains(str.from_code(65534)) && !s.contains(str.from_code(65535))
+}
+
+fn reference(s: str) !alloc -> Option(str) {
+    match s {
+        "amp" => return .some("&")
+        "lt" => return .some("<")
+        "gt" => return .some(">")
+        "quot" => return .some("\"")
+        "apos" => return .some("'")
+        _ => {}
+    }
+    if !s.starts_with("#") { return .none }
+    let hex = s.starts_with("#x")
+    let base = if hex { 16 } else { 10 }
+    let n = 0
+    let start = if hex { 2 } else { 1 }
+    for i in start..s.len()
+        invariant 0 <= n && n <= 1114111
+    {
+        let b = s.byte(i).to_i64()
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { 99 }
+        if d >= base { return .none }
+        n = n * base + d
+        if n > 1114111 { return .none }
+    }
+    if !legal(n) { return .none }
+    .some(str.from_code(n.to_u32()))
+}
+
+fn Reader.decode(self: Reader, s: str) !alloc -> Result(str, XmlError) {
+    if !clean(s) { return .err(self.bad("invalid XML character")) }
+    let a = 0
+    let out = ""
+    while let .some(i) = s.find_from("&", a) {
+        let .some(j) = s.find_from(";", i + 1) else { return .err(self.bad("missing semicolon")) }
+        let .some(v) = reference(s[i + 1..j]) else { return .err(self.bad("unknown entity or invalid character reference")) }
+        out += s[a..i]
+        out += v
+        a = j + 1
+    }
+    out += s[a..]
+    .ok(out)
+}
+
+fn Reader.until(mut self: Reader, end: str) !alloc -> Result(str, XmlError) {
+    let .some(j) = self._s.find_from(end, self._i) else { return .err(self.bad("expected ${end}")) }
+    let v = self._s[self._i..j]
+    self._i = j + end.len()
+    if !clean(v) { return .err(self.bad("invalid XML character")) }
+    .ok(v)
+}
+
+fn initial(c: i64) -> bool {
+    c == 95 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+        || c >= 192 && c <= 214 || c >= 216 && c <= 246 || c >= 248 && c <= 767
+        || c >= 880 && c <= 893 || c >= 895 && c <= 8191 || c >= 8204 && c <= 8205
+        || c >= 8304 && c <= 8591 || c >= 11264 && c <= 12271 || c >= 12289 && c <= 55295
+        || c >= 63744 && c <= 64975 || c >= 65008 && c <= 65533 || c >= 65536 && c <= 983039
+}
+
+fn Reader.name(mut self: Reader) -> Result(str, XmlError) {
+    let a = self._i
+    let first = true
+    let colon = false
+    while self.peek() >= 0 {
+        let c = self._s.code_at(self._i).to_i64()
+        if c == 58 && !first && !colon {
+            colon = true
+            first = true
+        } else if initial(c) || !first && (c == 45 || c == 46 || c >= 48 && c <= 57 || c == 183 || c >= 768 && c <= 879 || c >= 8255 && c <= 8256) { first = false } else { break }
+        self._i += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    if first { return .err(self.bad("expected qualified name")) }
+    .ok(self._s[a..self._i])
+}
+
+fn Reader.resolve(self: Reader, frame: Frame, prefix: str) !alloc -> Result(str, XmlError) {
+    if prefix == "xml" { return .ok(XML) }
+    if let .some(v) = frame.bindings.get(prefix) { return .ok(v) }
+    let i = self._stack.len()
+    while i > 0
+        invariant 0 <= i && i <= self._stack.len()
+    {
+        i -= 1
+        if let .some(v) = self._stack[i].bindings.get(prefix) { return .ok(v) }
+    }
+    if prefix == "" { return .ok("") }
+    .err(self.bad("unbound prefix ${prefix}"))
+}
+
+fn Reader.open(mut self: Reader) !alloc -> Result(Event, XmlError) {
+    if self._stack.len() >= 128 { return .err(self.bad("nesting exceeds 128")) }
+    if self._seen && self._stack.is_empty() { return .err(self.bad("multiple roots")) }
+    self._seen = true
+    let name = self.name()?
+    let frame = Frame { name }
+    let attrs: Vec(Attribute) = []
+    while true {
+        let spaced = self.space()
+        if self.take(">") { break }
+        if self.take("/>") {
+            self._empty = true
+            break
+        }
+        if !spaced { return .err(self.bad("expected space or >")) }
+        let k = self.name()?
+        let _ = self.space()
+        if !self.take("=") { return .err(self.bad("expected =")) }
+        let _ = self.space()
+        let q = if self.take("'") { "'" } else if self.take("\"") { "\"" } else { return .err(self.bad("expected quoted attribute")) }
+        let raw = self.until(q)?
+        if raw.contains("<") { return .err(self.bad("unescaped <")) }
+        let v = self.decode(raw.replace("\n", " ").replace("\t", " "))?
+        if k == "xmlns" || k.starts_with("xmlns:") {
+            let p = k.strip_prefix("xmlns:") ?? ""
+            if p == "xmlns" || (p == "xml") != (v == XML) || v == NS || p != "" && v == "" { return .err(self.bad("invalid namespace binding")) }
+            if v.len() > 4096 { return .err(self.bad("namespace URI exceeds 4096 bytes")) }
+            frame.bindings[p] = v
+        }
+        attrs.push(Attribute { name: k, value: v })
+    }
+    let seen: HashSet(str) = HashSet.new()
+    for i in 0..attrs.len() {
+        let k = attrs[i].name
+        let parts = k.split(":")
+        let uri = if k == "xmlns" || k.starts_with("xmlns:") { NS } else if parts.len() == 2 { self.resolve(frame, parts[0])? } else { "" }
+        let local = parts.last() ?? ""
+        let key = "${uri.len()}:${uri}${local}"
+        if seen.contains(key) { return .err(self.bad("duplicate attribute")) }
+        let _ = seen.insert(key)
+        attrs[i].uri = uri
+    }
+    let parts = name.split(":")
+    let uri = self.resolve(frame, if parts.len() == 2 { parts[0] } else { "" })?
+    self._stack.push(frame)
+    .ok(.start(Tag { name, uri, attributes: attrs }))
+}
+
+/// Next token, or none after a complete document. Rejects declarations including DOCTYPE.
+pub fn Reader.next(mut self: Reader) !alloc -> Result(Option(Event), XmlError) {
+    while true {
+        if self._empty {
+            self._empty = false
+            let .some(f) = self._stack.pop() else { return .err(self.bad("missing start")) }
+            return .ok(.some(.end(f.name)))
+        }
+        if self._stack.is_empty() { let _ = self.space() }
+        if self.peek() < 0 {
+            if !self._seen || !self._stack.is_empty() { return .err(self.bad("incomplete document")) }
+            return .ok(.none)
+        }
+        if !self.take("<") {
+            if self._stack.is_empty() { return .err(self.bad("text outside root")) }
+            let a = self._i
+            self._i = self._s.find_from("<", a) ?? self._s.len()
+            let raw = self._s[a..self._i]
+            if raw.contains("]]>") { return .err(self.bad("unexpected ]]>")) }
+            return .ok(.some(.text(self.decode(raw)?)))
+        }
+        if self.take("!--") {
+            let v = self.until("-->")?
+            if v.contains("--") || v.ends_with("-") { return .err(self.bad("invalid comment")) }
+            if self._comments { return .ok(.some(.comment(v))) }
+            continue
+        }
+        if self.take("?") {
+            let target = self.name()?
+            if target.lower() == "xml" && (target != "xml" || self._i != 5) { return .err(self.bad("misplaced declaration")) }
+            if target == "xml" {
+                let order = 0
+                while self.space() && self.peek() != 63 {
+                    let field = self.name()?
+                    let _ = self.space()
+                    if !self.take("=") { return .err(self.bad("expected =")) }
+                    let _ = self.space()
+                    let quote = if self.take("'") { "'" } else if self.take("\"") { "\"" } else { return .err(self.bad("expected quote")) }
+                    let value = self.until(quote)?
+                    if field == "version" && order == 0 && value == "1.0" { order = 1 }
+                    else if field == "encoding" && order == 1 && value.lower() == "utf-8" { order = 2 }
+                    else if field == "standalone" && order >= 1 && order <= 2 && (value == "yes" || value == "no") { order = 3 }
+                    else { return .err(self.bad("expected UTF-8 XML 1.0 declaration")) }
+                }
+                if order == 0 || !self.take("?>") { return .err(self.bad("invalid declaration")) }
+                continue
+            }
+            if !self.space() && self.peek() != 63 { return .err(self.bad("expected space")) }
+            let _ = self.until("?>")?
+            continue
+        }
+        if !self._stack.is_empty() && self.take("![CDATA[") { return .ok(.some(.cdata(self.until("]]>")?))) }
+        if self.peek() == 33 { return .err(self.bad("DTD or unsupported declaration")) }
+        if self.take("/") {
+            let name = self.name()?
+            let _ = self.space()
+            let .some(f) = self._stack.pop() else { return .err(self.bad("unexpected end tag")) }
+            if !self.take(">") || name != f.name { return .err(self.bad("expected </${f.name}>")) }
+            return .ok(.some(.end(name)))
+        }
+        return .ok(.some(self.open()?))
+    }
+}
+
+fn Reader.tree(mut self: Reader, tag: Tag) !alloc -> Result(Node, XmlError) {
+    let nodes: Vec(Node) = []
+    while let .some(e) = self.next()? {
+        match e {
+            .start(t) => nodes.push(self.tree(t)?)
+            .text(s) => nodes.push(.text(s))
+            .comment(s) => nodes.push(.comment(s))
+            .cdata(s) => nodes.push(.cdata(s))
+            .end(_) => return .ok(.element(tag, nodes))
+        }
+    }
+    .err(self.bad("missing end tag"))
+}
+/// Read a document, dropping comments.
+pub fn parse(text: str) !alloc -> Result(Node, XmlError) { parse_with(text, Options {}) }
+/// Read a document with comment policy.
+pub fn parse_with(text: str, options: Options) !alloc -> Result(Node, XmlError) {
+    let r = reader(text, options)
+    let root: Node = .text("")
+    while let .some(e) = r.next()? {
+        if let .start(t) = e { root = r.tree(t)? }
+    }
+    .ok(root)
+}
+fn escape(s: str) !alloc -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\r", "&#13;") }
+fn emit(n: Node, mut out: str, d: i64) !alloc -> Result(unit, XmlError) {
+    let bad = XmlError { at: out.len(), message: "invalid name, content or nesting" }
+    if d > 128 || out.len() > 33554432 { return .err(bad) }
+    match n {
+        .element(t, xs) => {
+            let p = reader(t.name, Options {})
+            if p.name()? != t.name { return .err(bad) }
+            out += "<" + t.name
+            for a in t.attributes {
+                let q = reader(a.name, Options {})
+                if q.name()? != a.name { return .err(bad) }
+                out += " " + a.name + "=\"" + escape(a.value).replace("\"", "&quot;").replace("\n", "&#10;").replace("\t", "&#9;") + "\""
+            }
+            out += ">"
+            for x in xs { emit(x, mut out, d + 1)? }
+            out += "</" + t.name + ">"
+        }
+        .text(s) => out += escape(s)
+        .comment(s) => {
+            if s.contains("--") || s.ends_with("-") { return .err(bad) }
+            out += "<!--" + s + "-->"
+        }
+        .cdata(s) => {
+            if s.contains("]]>") { return .err(bad) }
+            out += "<![CDATA[" + s + "]]>"
+        }
+    }
+    .ok
+}
+
+/// Serialize by qualified names and xmlns declarations. URI fields are informational.
+/// Checks well-formedness and limits output to 32 MiB.
+pub fn write(root: Node) !alloc -> Result(str, XmlError) {
+    let out = ""
+    emit(root, mut out, 0)?
+    if out.len() > 33554432 { return .err(XmlError { at: 0, message: "output exceeds 32 MiB" }) }
+    let r = reader(out, Options {})
+    while let .some(_) = r.next()? {}
+    .ok(out)
+}
+
+test "namespace scope and content" {
+    let opts = Options { comments: true }
+    let x = parse_with("<a xmlns='u' xmlns:p='v'><p:b p:x='&#65;'/><!--ok--><![CDATA[&]]>&lt;</a>", opts)?
+    assert_eq(parse_with(write(x)?, opts)?, x)
+    let .element(t, kids) = x else { panic("root") }
+    assert_eq(t.uri, "u")
+    let .element(b, _) = kids[0] else { panic("child") }
+    assert_eq(b.attributes[0].uri, "v")
+    assert_eq(kids.len(), 4)
+}
+
+test "no declarations or malformed input" {
+    for s in ["<!DOCTYPE a><a/>", "<x>&bad;</x>", "<a/><b/>", "<x a='1' a='2'/>", "<x:y/>", "<a>&#xD800;</a>", "<a></b>"] { assert(parse(s).is_err()) }
+}
+
+test "declarations and namespace errors" {
+    let x = parse("<?xml version='1.0' encoding='UTF-8'?><é>&#x1F30D;&amp;</é>")?
+    assert_eq(write(x)?, "<é>🌍&amp;</é>")
+    assert(parse("<x xmlns:p='u' xmlns:q='u' p:a='1' q:a='2'/>").is_err())
+    assert(parse("<?xml version='1.1'?><x/>").is_err())
+}
+test "random XML" (s: str) { let _ = parse(s) }

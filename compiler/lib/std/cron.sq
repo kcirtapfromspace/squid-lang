@@ -1,0 +1,166 @@
+/// Five-field cron schedules in a std/time zone. Times are Unix seconds.
+/// Missing local minutes are skipped and repeated minutes fire twice.
+///
+///     import "std/cron"
+///     import "std/time"
+///     fn main() !alloc -> Result(unit) {
+///         let schedule = cron.parse("*/15 9-17 * * mon-fri")?
+///         let _ = schedule.next(0, time.Zone.utc())?
+///         .ok
+///     }
+
+//! Search in instant order so a rollback never hides a second match.
+
+import "std/time"
+
+/// A malformed schedule or a search outside the supported range.
+pub struct CronError { message: str }
+/// Includes the offending field when available.
+pub fn CronError.show(self: CronError) !alloc -> str { "cron: " + self.message }
+
+/// Parsed schedule. Use parse to construct one.
+pub struct Schedule {
+    _minutes: Vec(bool)
+    _hours: Vec(bool)
+    _days: Vec(bool)
+    _months: Vec(bool)
+    _weekdays: Vec(bool)
+    _either: bool
+}
+
+fn number(s: str) -> Option(i64) {
+    if s == "" { return .none }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return .none }
+    }
+    s.to_i64()
+}
+
+fn endpoint(s: str, lo: i64, hi: i64, names: Vec(str)) -> Option(i64) {
+    let n = if let .some(i) = names.index_of(s) {
+        if i < 0 || i > 12 || lo < 0 || lo > 1 { return .none }
+        lo + i
+    } else { number(s)? }
+    if n < lo || n > hi { return .none }
+    .some(n)
+}
+
+fn field(s: str, lo: i64, hi: i64, names: Vec(str)) !alloc -> Result(Vec(bool), CronError)
+    requires 0 <= lo && lo <= hi && hi <= 59
+{
+    let result = Vec.filled(hi + 1, false)
+    let bad = CronError { message: "invalid field '${s}' (expected ${lo}..${hi})" }
+    for item in s.split(",") {
+        let parts = item.split("/")
+        if parts.len() < 1 || parts.len() > 2 { return .err(bad) }
+        let step = if parts.len() == 2 { number(parts[1]).ok_or(bad)? } else { 1 }
+        if step < 1 || step > hi + 1 { return .err(bad) }
+        let a = lo
+        let b = hi
+        if parts[0] != "*" {
+            match parts[0].split("-") {
+                [v] => {
+                    a = endpoint(v, lo, hi, names).ok_or(bad)?
+                    if parts.len() == 1 { b = a }
+                }
+                [x, y] => {
+                    a = endpoint(x, lo, hi, names).ok_or(bad)?
+                    b = endpoint(y, lo, hi, names).ok_or(bad)?
+                }
+                _ => return .err(bad)
+            }
+        }
+        if a < lo || a > b || b > hi { return .err(bad) }
+        for i in a..b + 1 {
+            if (i - a) % step == 0 { result[i] = true }
+        }
+    }
+    .ok(result)
+}
+
+/// Minute (0-59), hour (0-23), day (1-31), month (1-12), weekday (Sun=0 or 7).
+/// Use *, comma lists, ascending ranges, /steps and three-letter English names.
+/// Day and weekday combine by OR unless either begins with *, then by AND.
+/// Also @hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually.
+/// No seconds, wrapping ranges, @reboot, L, W, # or ?.
+pub fn parse(expression: str) !alloc -> Result(Schedule, CronError) {
+    if expression.len() > 4096 { return .err(CronError { message: "schedule exceeds 4096 bytes" }) }
+    let s = match expression.trim().lower() {
+        "@yearly" | "@annually" => "0 0 1 1 *"
+        "@monthly" => "0 0 1 * *"
+        "@weekly" => "0 0 * * 0"
+        "@daily" | "@midnight" => "0 0 * * *"
+        "@hourly" => "0 * * * *"
+        other => other
+    }
+    let [m, h, d, month, w] = s.words() else { return .err(CronError { message: "expected five fields" }) }
+    let months = "jan feb mar apr may jun jul aug sep oct nov dec".words()
+    let weekdays = "sun mon tue wed thu fri sat".words()
+    .ok(Schedule {
+        _minutes: field(m, 0, 59, [])?,
+        _hours: field(h, 0, 23, [])?,
+        _days: field(d, 1, 31, [])?,
+        _months: field(month, 1, 12, months)?,
+        _weekdays: field(w, 0, 7, weekdays)?,
+        _either: !d.starts_with("*") && !w.starts_with("*")
+    })
+}
+
+fn Schedule.hour(self: Schedule, t: time.DateTime) -> bool {
+    if !(self._months.get(t.date.month) ?? false) || !(self._hours.get(t.hour) ?? false) { return false }
+    let day = (self._days.get(t.date.day) ?? false)
+    let w = t.date.weekday()
+    let weekday = (self._weekdays.get(w) ?? false) || w == 7 && (self._weekdays.get(0) ?? false)
+    if self._either { day || weekday } else { day && weekday }
+}
+
+fn advance(hour: bool, minute: i64, seconds: i64) -> i64
+    requires 0 <= minute && minute < 60 && 0 <= seconds && seconds < 60
+    ensures 1 <= result && result <= 3600
+{
+    if hour { 60 - seconds } else { 3600 - 60 * minute - seconds }
+}
+
+/// First matching minute strictly after the given second. Searches up to eight
+/// years in years 0001–9999. Uses the zone's transitions, including half-hour shifts.
+pub fn Schedule.next(self: Schedule, after: i64, zone: time.Zone) -> Result(i64, CronError) {
+    if after < -62135596800 || after >= 253402300799 { return .err(CronError { message: "time outside years 1 through 9999" }) }
+    let end = after + 8 * 366 * 86400
+    let instant = after + 1
+    while instant <= end && instant <= 253402300799
+        invariant -62135596800 <= instant && instant <= 253402304400
+    {
+        let t = zone.at(instant)
+        let seconds = t.second
+        let minute = t.minute
+        if seconds < 0 || seconds > 59 || minute < 0 || minute > 59 { return .err(CronError { message: "invalid local time" }) }
+        let hour = self.hour(t)
+        if seconds == 0 && hour && (self._minutes.get(minute) ?? false) { return .ok(instant) }
+        let delta = advance(hour, minute, seconds)
+        // A transition before the next candidate can change the local minute.
+        if zone.offset(instant + delta) != t.offset { delta = 1 }
+        instant += delta
+    }
+    .err(CronError { message: "no match within search range" })
+}
+
+test "steps, lists, names and Sunday" {
+    let z = time.Zone.utc()
+    assert_eq(parse("5,10-40/5 0 * JAN thu")?.next(300, z)?, 600)
+    assert_eq(parse("0 0 1 * 7")?.next(0, z)?, 259200)
+    assert_eq(parse("@daily")?.next(-1, z)?, 0)
+    assert(parse("0 0 31 feb *")?.next(0, z).is_err())
+}
+
+test "Denver spring gap and autumn fold" {
+    let zone = time.Zone.load("America/Denver")?
+    let spring = time.DateTime.parse("2024-03-10T08:00:00Z").unwrap().to_unix()
+    assert_eq(parse("30 2 * * *")?.next(spring, zone)?, spring + 88200)
+    let fold = time.DateTime.parse("2024-11-03T07:30:00Z").unwrap().to_unix()
+    assert_eq(parse("30 1 * * *")?.next(fold, zone)?, fold + 3600)
+}
+
+test "bad schedules" {
+    for s in ["", "@reboot", "* * * *", "0 24 * * *", "*/0 * * * *", "1-0 * * * *", "* * * * 8"] { assert(parse(s).is_err()) }
+}
+test "arbitrary schedule" (s: str) { let _ = parse(s) }

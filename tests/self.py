@@ -89,6 +89,11 @@ PROBES = {
     "term": 'width("")',
     "metrics": 'counter("hits_total")',
     "lru": 'new<str>(lru.Options {})',
+    "yaml": 'parse("")',
+    "xml": 'parse("")',
+    "mail": 'compose(mail.Message { from: "", to: [] })',
+    "cron": 'parse("@daily")',
+    "glob": 'compile("*")',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 

@@ -46,8 +46,9 @@ def test_run_suite():
 
 def test_std_suite(tmp):
     bad = []
-    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "regex", "decimal", "diff", "jwt", "lru", "markdown", "semver", "term", "toml", "url"]
+    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "regex", "decimal", "diff", "jwt", "lru", "markdown", "semver", "term", "yaml", "xml", "glob", "toml", "url"]
     filtered = [
+        ("cron", ["steps, lists", "bad schedules", "arbitrary schedule"]),
         ("log", ["UTC timestamp"]),
         ("time", ["calendar", "floor limit", "formats without padding", "clocks and dates", "now in UTC"]),
         ("fs", ["files, mixed reads and errors", "copying a directory", "appending and raw bytes"]),

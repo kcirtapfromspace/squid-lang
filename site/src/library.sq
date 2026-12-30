@@ -43,9 +43,9 @@ pub fn module(name: str, doc: str) !alloc -> markdown.Page {
 
 fn group(name: str) -> str {
     match name {
-        "http" | "net" | "url" | "ws" | "redis" => "Servers and clients"
-        "csv" | "json" | "jwt" | "uuid" | "png" | "metrics" | "lru" | "toml" | "proto" | "sqlite" | "postgres" | "bytes" | "gzip" | "hash" => "Data"
-        "fs" | "path" | "io" | "env" | "proc" | "cli" | "term" | "log" | "time" => "Files and system"
+        "mail" | "http" | "net" | "url" | "ws" | "redis" => "Servers and clients"
+        "csv" | "json" | "jwt" | "uuid" | "png" | "metrics" | "lru" | "yaml" | "xml" | "toml" | "proto" | "sqlite" | "postgres" | "bytes" | "gzip" | "hash" => "Data"
+        "glob" | "fs" | "path" | "io" | "env" | "proc" | "cli" | "term" | "log" | "cron" | "time" => "Files and system"
         "task" => "Threads"
         _ => "Text and numbers"
     }

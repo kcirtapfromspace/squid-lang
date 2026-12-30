@@ -1,0 +1,404 @@
+/// Configuration YAML 1.2 as JSON trees. Keys are strings. Supports block and flow
+/// collections, single-line scalars (JSON escapes or doubled apostrophes), | and >
+/// with optional chomping, and the short core tags. No merge processing, complex
+/// keys, tags or anchors on keys, custom directives, explicit indentation
+/// indicators or non-finite numbers. Integers must fit i64.
+///
+///     import "std/yaml"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = yaml.write(yaml.parse("ports: [80, 443]")?)?
+///         .ok
+///     }
+
+//! Anchors carry their expanded size and depth.
+
+import "std/json"
+
+/// One-based line and byte column.
+pub struct YamlError { line: i64, column: i64, message: str }
+/// Includes both coordinates.
+pub fn YamlError.show(self: YamlError) !alloc -> str { "YAML ${self.line}:${self.column}: ${self.message}" }
+
+struct Anchor { value: json.Value, size: i64, height: i64 }
+struct Reader {
+    s: str
+    i: i64 = 0
+    line: i64 = 1
+    start: i64 = 0
+    anchors: HashMap(str, Anchor) = HashMap.new()
+    cost: i64 = 0
+    peak: i64 = 0
+}
+fn Reader.bad(self: Reader, message: str) -> YamlError { YamlError { line: self.line, column: self.i - self.start + 1, message } }
+fn at(s: str, i: i64) -> i64
+    requires i >= 0
+{ if i < s.len() { s.byte(i).to_i64() } else { -1 } }
+fn Reader.ch(self: Reader) -> i64 { at(self.s, self.i) }
+fn Reader.take(mut self: Reader, c: i64) -> bool {
+    if self.ch() != c || c < 0 { return false }
+    self.i += 1
+    true
+}
+
+fn Reader.spaces(mut self: Reader) {
+    while self.take(32) || self.take(9) {}
+}
+
+fn Reader.eol(mut self: Reader) {
+    self.i = self.s.find_from("\n", self.i) ?? self.s.len()
+}
+
+fn Reader.newline(mut self: Reader) -> bool {
+    if !self.take(10) { return false }
+    self.line += 1
+    self.start = self.i
+    true
+}
+
+fn Reader.skip(mut self: Reader) {
+    while true {
+        self.spaces()
+        if self.ch() == 35 { self.eol() }
+        if !self.newline() { break }
+    }
+}
+
+fn Reader.mark(self: Reader, c: i64) -> bool {
+    self.i == self.start && self.ch() == c && at(self.s, self.i + 1) == c && at(self.s, self.i + 2) == c && at(self.s, self.i + 3) <= 32
+}
+fn Reader.end(self: Reader) -> bool { self.ch() < 0 || self.mark(45) || self.mark(46) }
+fn Reader.dash(self: Reader) -> bool { self.ch() == 45 && at(self.s, self.i + 1) <= 32 }
+fn delim(c: i64) -> bool { c == 44 || c == 91 || c == 93 || c == 123 || c == 125 }
+fn Reader.word(mut self: Reader) -> str {
+    let a = self.i
+    while self.ch() > 32 && !delim(self.ch()) { self.i += 1 }
+    self.s[a..self.i]
+}
+
+fn Reader.scalar(mut self: Reader, flow: bool) !alloc -> Result(str, YamlError) {
+    let a = self.i
+    let q = self.ch()
+    if q == 33 { return .err(self.bad("unsupported tag on key")) }
+    if q == 37 { return .err(self.bad("unsupported directive")) }
+    if q == 38 || q == 42 { return .err(self.bad("unsupported anchor or alias on key")) }
+    if q == 39 || q == 34 {
+        self.i += 1
+        while self.ch() >= 0 && self.ch() != 10 {
+            if self.take(q) {
+                if q == 39 {
+                    if self.take(39) { continue }
+                    return .ok(self.s[a + 1..self.i - 1].replace("''", "'"))
+                }
+                let .ok(v) = json.decode<str>(self.s[a..self.i]) else { return .err(self.bad("bad double quoted scalar")) }
+                return .ok(v)
+            }
+            if q == 34 && self.take(92) && self.ch() <= 0 { break }
+            if self.ch() == 10 { break }
+            self.i += 1
+        }
+        return .err(self.bad("unterminated quote"))
+    }
+    if q == 63 && at(self.s, a + 1) <= 32 || q == 91 || q == 123 { return .err(self.bad("complex keys unsupported")) }
+    while self.ch() >= 0 && self.ch() != 10 {
+        let c = self.ch()
+        if flow && delim(c) || c == 35 && (self.i == a || at(self.s, self.i - 1) <= 32) { break }
+        let next = at(self.s, self.i + 1)
+        if c == 58 && (next <= 32 || flow && delim(next)) { break }
+        self.i += 1
+    }
+    let v = self.s[a..self.i].trim_end()
+    if v == "" { return .err(self.bad("expected scalar")) }
+    .ok(v)
+}
+
+fn digits(s: str) -> bool {
+    if s == "" { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+fn Reader.resolve(self: Reader, v: str, tag: str) !alloc -> Result(json.Value, YamlError) {
+    if tag == "!!str" { return .ok(.str(v)) }
+    if tag == "" || tag == "!!null" {
+        if ["", "~", "null", "Null", "NULL"].contains(v) { return .ok(.null) }
+    }
+    if tag == "" || tag == "!!bool" {
+        if ["true", "True", "TRUE"].contains(v) { return .ok(.bool(true)) }
+        if ["false", "False", "FALSE"].contains(v) { return .ok(.bool(false)) }
+    }
+    if tag == "" || tag == "!!int" {
+        let unsigned = v.strip_prefix("+") ?? v.strip_prefix("-") ?? v
+        if digits(unsigned) {
+            let .some(n) = (v.strip_prefix("+") ?? v).to_i64() else { return .err(self.bad("integer outside i64")) }
+            return .ok(.int(n))
+        }
+        if v.starts_with("0x") || v.starts_with("0o") {
+            let base = if v.starts_with("0x") { 16 } else { 8 }
+            let n = 0
+            for i in 2..v.len() {
+                let b = v.byte(i).to_i64()
+                let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else if b >= 97 && b <= 102 { b - 87 } else { 99 }
+                if d >= base || n > (9223372036854775807 - d) / base { return .err(self.bad("bad integer")) }
+                n = n * base + d
+            }
+            if v.len() > 2 { return .ok(.int(n)) }
+        }
+    }
+    if tag == "" || tag == "!!float" {
+        if let .some(n) = v.to_f64() {
+            if !n.is_finite() { return .err(self.bad("non-finite float")) }
+            return .ok(.float(n))
+        }
+    }
+    if tag != "" || [".inf", "-.inf", "+.inf", ".nan"].contains(v.lower()) { return .err(self.bad("unsupported tag or value ${tag}")) }
+    .ok(.str(v))
+}
+
+fn Reader.literal(mut self: Reader, parent: i64) !alloc -> Result(json.Value, YamlError) {
+    let fold = self.take(62)
+    if !fold { self.i += 1 }
+    let strip = self.take(45)
+    let keep = !strip && self.take(43)
+    self.spaces()
+    if self.ch() == 35 { self.eol() }
+    if self.ch() >= 0 && self.ch() != 10 { return .err(self.bad("expected block scalar line break")) }
+    let indent = -1
+    let out = ""
+    let breaks = 0
+    let previous = false
+    while self.newline() {
+        let a = self.i
+        while self.take(32) {}
+        let col = self.i - a
+        if self.ch() == 10 {
+            breaks += 1
+            continue
+        }
+        if self.end() || col <= parent || indent >= 0 && col < indent { break }
+        if indent < 0 { indent = col }
+        if fold && previous && col == indent && breaks > 0 {
+            out += if breaks == 1 { " " } else { "\n".repeat(breaks - 1) }
+        } else { out += "\n".repeat(breaks) }
+        previous = col == indent
+        self.eol()
+        out += self.s[a + indent..self.i]
+        breaks = if self.ch() == 10 { 1 } else { 0 }
+    }
+    if keep { out += "\n".repeat(breaks) } else if !strip && breaks > 0 && out != "" { out += "\n" }
+    .ok(.str(out))
+}
+
+fn Reader.flow(mut self: Reader, d: i64) !alloc -> Result(json.Value, YamlError) {
+    let map = self.take(123)
+    if !map { self.i += 1 }
+    let close = if map { 125 } else { 93 }
+    let obj: HashMap(str, json.Value) = HashMap.new()
+    let xs: Vec(json.Value) = []
+    self.skip()
+    while !self.take(close) {
+        if map {
+            let k = self.scalar(true)?
+            self.spaces()
+            if !self.take(58) || obj.contains(k) { return .err(self.bad("missing colon or duplicate key")) }
+            self.skip()
+            let v: json.Value = if self.ch() == 44 || self.ch() == 125 { .null } else { self.node(d + 1, -1, true, false)? }
+            obj[k] = v
+        } else { xs.push(self.node(d + 1, -1, true, false)?) }
+        self.skip()
+        if self.take(close) { break }
+        if !self.take(44) { return .err(self.bad("expected comma or closing bracket")) }
+        self.skip()
+    }
+    if map { return .ok(.object(obj)) }
+    .ok(.list(xs))
+}
+
+fn Reader.block(mut self: Reader, d: i64, col: i64, seq: bool, first: str) !alloc -> Result(json.Value, YamlError) {
+    let obj: HashMap(str, json.Value) = HashMap.new()
+    let xs: Vec(json.Value) = []
+    let key = first
+    while true {
+        if seq { self.i += 1 } else {
+            if !self.take(58) || obj.contains(key) { return .err(self.bad("missing colon or duplicate key")) }
+        }
+        let line = self.line
+        self.skip()
+        let next = self.i - self.start
+        let empty = self.end() || self.line != line && (next < col || next == col && (seq || !self.dash()))
+        if !empty && !seq && line == self.line && self.dash() { return .err(self.bad("indent sequence on next line")) }
+        let inline_map = !seq && line == self.line
+        let v: json.Value = if empty { .null } else { self.node(d + 1, col, false, inline_map)? }
+        if seq { xs.push(v) } else { obj[key] = v }
+        self.skip()
+        if self.end() || self.i - self.start != col || self.dash() != seq { break }
+        if !seq {
+            key = self.scalar(false)?
+            self.spaces()
+        }
+    }
+    if seq { return .ok(.list(xs)) }
+    .ok(.object(obj))
+}
+
+fn Reader.value(mut self: Reader, d: i64, parent: i64, flow: bool, inline_map: bool, tag: str) !alloc -> Result(json.Value, YamlError) {
+    let col = self.i - self.start
+    if self.take(42) {
+        let name = self.word()
+        let .some(a) = self.anchors.get(name) else { return .err(self.bad("unknown alias")) }
+        if a.height + d > 64 { return .err(self.bad("alias too deep")) }
+        if a.height + d > self.peak { self.peak = a.height + d }
+        self.cost += a.size
+        return .ok(a.value)
+    }
+    if self.ch() == 91 || self.ch() == 123 {
+        let collection = self.flow(d)?
+        self.spaces()
+        if self.ch() == 58 { return .err(self.bad("complex keys unsupported")) }
+        return .ok(collection)
+    }
+    if !flow && self.dash() { return self.block(d, col, true, "") }
+    if !flow && (self.ch() == 124 || self.ch() == 62) { return self.literal(parent) }
+    let quoted = self.ch() == 34 || self.ch() == 39
+    let v = self.scalar(flow)?
+    self.spaces()
+    if !flow && self.ch() == 58 {
+        if inline_map { return .err(self.bad("unexpected mapping")) }
+        return self.block(d, col, false, v)
+    }
+    if quoted && tag == "" { return .ok(.str(v)) }
+    self.resolve(v, tag)
+}
+
+fn Reader.node(mut self: Reader, d: i64, parent: i64, flow: bool, inline_map: bool) !alloc -> Result(json.Value, YamlError) {
+    if d > 64 { return .err(self.bad("nesting exceeds 64")) }
+    let line = self.line
+    let name = ""
+    let tag = ""
+    if self.take(38) {
+        name = self.word()
+        if name == "" { return .err(self.bad("empty anchor")) }
+        self.skip()
+    }
+    if self.ch() == 33 {
+        tag = self.word()
+        if !["!!str", "!!int", "!!bool", "!!float", "!!null", "!!seq", "!!map"].contains(tag) { return .err(self.bad("unsupported tag ${tag}")) }
+        self.skip()
+    }
+    if self.line != line && self.i - self.start <= parent { return .err(self.bad("expected indented node")) }
+    let old_peak = self.peak
+    self.peak = d
+    let cost = self.cost
+    let start = self.i
+    let v = self.value(d, parent, flow, inline_map && self.line == line, tag)?
+    if tag != "" {
+        let valid = match v { .object(_) => tag == "!!map", .list(_) => tag == "!!seq", .str(_) => tag == "!!str", _ => tag != "!!map" && tag != "!!seq" }
+        if !valid { return .err(self.bad("wrong tag for node")) }
+    }
+    if self.cost > 8388608 { return .err(self.bad("alias expansion exceeds 8 MiB")) }
+    if name != "" { self.anchors[name] = Anchor { value: v, size: self.i - start + self.cost - cost, height: self.peak - d } }
+    if old_peak > self.peak { self.peak = old_peak }
+    .ok(v)
+}
+
+/// Reads a stream. At most 64 nested levels and 8 MiB of expanded alias source.
+pub fn documents(text: str) !alloc -> Result(Vec(json.Value), YamlError) {
+    let r = Reader { s: text.replace("\r\n", "\n").replace("\r", "\n") }
+    let docs: Vec(json.Value) = []
+    for i in 0..r.s.len() {
+        let c = r.s.byte(i)
+        if c < 32 && c != 9 && c != 10 {
+            r.i = i
+            return .err(r.bad("control character"))
+        }
+        if c == 10 {
+            r.line += 1
+            r.start = i + 1
+        }
+    }
+    r.start = 0
+    r.line = 1
+    r.skip()
+    while r.ch() >= 0 {
+        r.anchors = HashMap.new()
+        if r.ch() == 37 {
+            let a = r.i
+            r.eol()
+            if r.s[a..r.i].trim() != "%YAML 1.2" { return .err(r.bad("unsupported directive")) }
+            r.skip()
+            if !r.mark(45) { return .err(r.bad("expected ---")) }
+        }
+        if r.mark(45) {
+            r.i += 3
+            r.skip()
+        }
+        if r.end() { docs.push(.null) } else { docs.push(r.node(0, -1, false, false)?) }
+        r.skip()
+        if r.mark(46) {
+            r.i += 3
+            r.skip()
+        } else if !r.end() { return .err(r.bad("unexpected content or complex key")) }
+    }
+    .ok(docs)
+}
+
+/// Reads one document. Empty input gives null.
+pub fn parse(text: str) !alloc -> Result(json.Value, YamlError) {
+    let docs = documents(text)?
+    if docs.len() > 1 { return .err(YamlError { line: 1, column: 1, message: "expected one document" }) }
+    .ok(docs.first() ?? .null)
+}
+
+fn valid(v: json.Value, depth: i64, mut left: i64) -> bool {
+    if depth > 64 || left <= 0 { return false }
+    left -= 1
+    match v {
+        .float(n) => return n.is_finite()
+        .str(s) => left -= s.len()
+        .list(xs) => { for x in xs { if !valid(x, depth + 1, mut left) { return false } } }
+        .object(m) => { for k, x in m {
+            left -= k.len()
+            if !valid(x, depth + 1, mut left) { return false }
+        } }
+        _ => {}
+    }
+    left >= 0
+}
+
+/// Emits flow YAML. Up to 64 levels and 16 MiB counting string bytes and nodes.
+pub fn write(value: json.Value) !alloc -> Result(str, YamlError) {
+    let left = 16777216
+    if !valid(value, 0, mut left) { return .err(YamlError { line: 1, column: 1, message: "oversized tree or non-finite number" }) }
+    .ok(json.encode(value))
+}
+
+test "stream, anchors and scalars" {
+    let ds = documents("%YAML 1.2\n---\na: &x [0o10, 0x10, true, ~]\nb: *x # copy\n---\n- >-\n  a\n  b\n- |\n  c\n")?
+    assert_eq(ds[0].get("a"), ds[0].get("b"))
+    assert_eq(ds[1], json.parse("[\"a b\",\"c\\n\"]")?)
+    assert_eq(parse("!!str 3")?, json.Value.str("3"))
+}
+
+test "reject unsupported syntax" {
+    for s in ["!thing foo", "? a\n: b", "%TAG a", "&x [*x]", "a: 1\na: 2", "[1,", "[".repeat(80)] {
+        assert(parse(s).is_err())
+    }
+}
+
+test "core schema and nested blocks" {
+    let s = "jobs:\n  - name: 'it''s ok'\n    args: [+12, -2, .5, 1e2, false, yes]\n"
+    assert_eq(parse(s)?, json.parse("{\"jobs\":[{\"name\":\"it's ok\",\"args\":[12,-2,0.5,100.0,false,\"yes\"]}]}")?)
+    assert(parse("9223372036854775808").is_err())
+    assert(parse("{!tag x: 1}").is_err())
+}
+
+test "bounded alias expansion" {
+    let s = "a: &a abcdefghij\n"
+    for i in 0..8 {
+        let previous = if i == 0 { "a" } else { "${i - 1}" }
+        s += "k${i}: &${i} [" + ("*" + previous + ", ").repeat(10) + "]\n"
+    }
+    assert(parse(s).is_err())
+}
+test "arbitrary YAML" (s: str) { let _ = documents(s) }

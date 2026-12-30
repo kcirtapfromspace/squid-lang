@@ -1,0 +1,203 @@
+/// Case-sensitive path globs. Slash separates components. Leading dots are
+/// ordinary characters. No shell expansion, escaping, extglobs or normalization.
+///
+///     import "std/glob"
+///     fn main() !alloc -> Result(unit) {
+///         let sources = glob.compile("**/*.{sq,zig}")?
+///         let _ = sources.matches("src/main.sq")
+///         .ok
+///     }
+
+//! Branches rejoin without expanding brace products. Each instruction runs
+//! at most once per input character, including empty transitions.
+
+import "std/fs"
+
+/// Syntax, size or filesystem error.
+pub struct GlobError { message: str }
+/// Explanation including the failed filesystem operation when walking.
+pub fn GlobError.show(self: GlobError) !alloc -> str { "glob: " + self.message }
+fn bad(message: str) -> GlobError { GlobError { message } }
+
+struct Span { lo: str, hi: str }
+enum Op { literal(str), one, star, tree, folders, set(bool, Vec(Span)), fork(i64), jump(i64), done }
+/// Reusable compiled pattern.
+pub struct Pattern { _ops: Vec(Op) }
+struct Parser { chars: Vec(str), i: i64 = 0, ops: Vec(Op) = [] }
+
+fn Parser.peek(self: Parser) -> str { self.chars.get(self.i) ?? "" }
+fn Parser.take(mut self: Parser, s: str) -> bool {
+    if self.i >= self.chars.len() || self.peek() != s { return false }
+    self.i += 1
+    true
+}
+
+fn Parser.set(mut self: Parser) !alloc -> Result(Op, GlobError) {
+    let negative = self.take("!") || self.take("^")
+    let spans: Vec(Span) = []
+    while !self.take("]") {
+        let lo = self.peek()
+        if lo == "" { return .err(bad("unclosed character class")) }
+        self.i += 1
+        let hi = lo
+        if self.peek() == "-" && self.chars.get(self.i + 1) != .some("]") {
+            self.i += 1
+            hi = self.peek()
+            if hi < lo { return .err(bad("invalid character range")) }
+            self.i += 1
+        }
+        spans.push(Span { lo, hi })
+    }
+    if spans.is_empty() { return .err(bad("empty character class")) }
+    .ok(.set(negative, spans))
+}
+
+fn Parser.braces(mut self: Parser, depth: i64) !alloc -> Result(unit, GlobError) {
+    if depth > 32 { return .err(bad("braces nested more than 32 levels")) }
+    let exits: Vec(i64) = []
+    while true {
+        let start = self.ops.len()
+        self.ops.push(.fork(0))
+        self.sequence(depth)?
+        if self.take("}") {
+            if exits.is_empty() { return .err(bad("expected alternatives separated by comma")) }
+            self.ops[start] = .jump(start + 1)
+            break
+        }
+        if !self.take(",") { return .err(bad("missing }")) }
+        exits.push(self.ops.len())
+        self.ops.push(.jump(0))
+        self.ops[start] = .fork(self.ops.len())
+    }
+    let end = self.ops.len()
+    for i in exits { self.ops[i] = .jump(end) }
+    .ok
+}
+
+fn Parser.sequence(mut self: Parser, depth: i64) !alloc -> Result(unit, GlobError)
+    requires 0 <= depth && depth <= 32
+{
+    while self.i < self.chars.len()
+        invariant 0 <= self.i && self.i <= 4096
+    {
+        let c = self.peek()
+        if depth > 0 && (c == "," || c == "}") { break }
+        self.i += 1
+        match c {
+            "{" => self.braces(depth + 1)?
+            "}" => return .err(bad("unexpected }"))
+            "[" => {
+                let op = self.set()?
+                self.ops.push(op)
+            }
+            "?" => self.ops.push(.one)
+            "*" => {
+                if !self.take("*") { self.ops.push(.star) }
+                else if self.take("/") { self.ops.push(.folders) }
+                else { self.ops.push(.tree) }
+            }
+            _ => self.ops.push(.literal(c))
+        }
+    }
+    .ok
+}
+
+/// Compile up to 4096 UTF-8 bytes. * and ? match zero or more and exactly one
+/// non-slash character respectively. ** crosses slashes, **/ matches zero or
+/// more directories. Classes [a-z] and [!ab] exclude slash. Comma alternatives
+/// such as {src,test} nest up to 32 levels.
+pub fn compile(pattern: str) !alloc -> Result(Pattern, GlobError) {
+    if pattern.len() > 4096 { return .err(bad("pattern exceeds 4096 bytes")) }
+    let p = Parser { chars: pattern.chars() }
+    p.sequence(0)?
+    p.ops.push(.done)
+    .ok(Pattern { _ops: p.ops })
+}
+
+fn included(spans: Vec(Span), c: str) -> bool {
+    for s in spans { if s.lo <= c && c <= s.hi { return true } }
+    false
+}
+
+/// Match the entire path, in linear time for a fixed pattern. Temporary
+/// storage depends on pattern length only.
+pub fn Pattern.matches(self: Pattern, path: str) !alloc -> bool {
+    let seen = Vec.filled(self._ops.len(), -1)
+    let active: Vec(i64) = [0]
+    let next: Vec(i64) = []
+    let pos = 0
+    let boundary = true
+    while !active.is_empty()
+        invariant 0 <= pos && pos <= path.len()
+    {
+        let end = pos
+        if pos < path.len() {
+            end += 1
+            while end < path.len() && path.byte(end) >= 128 && path.byte(end) < 192 { end += 1 }
+        }
+        let c = path[pos..end]
+        while let .some(i) = active.pop() {
+            if i < 0 || i >= seen.len() || i >= self._ops.len() || seen[i] == pos { continue }
+            seen[i] = pos
+            match self._ops[i] {
+                .done => { if c == "" { return true } }
+                .fork(j) => {
+                    active.push(j)
+                    active.push(i + 1)
+                }
+                .jump(j) => active.push(j)
+                .star => {
+                    active.push(i + 1)
+                    if c != "/" { next.push(i) }
+                }
+                .tree => {
+                    active.push(i + 1)
+                    next.push(i)
+                }
+                .folders => {
+                    if boundary { active.push(i + 1) }
+                    next.push(i)
+                }
+                .literal(s) => { if c == s { next.push(i + 1) } }
+                .one => { if c != "/" { next.push(i + 1) } }
+                .set(neg, spans) => { if c != "/" && included(spans, c) != neg { next.push(i + 1) } }
+            }
+        }
+        if c == "" { break }
+        boundary = c == "/"
+        pos = end
+        let empty = active
+        active = next
+        next = empty
+    }
+    false
+}
+
+/// Sorted matching file and symlink paths relative to root. Uses fs.walk,
+/// which lists the whole tree without descending through symbolic links.
+pub fn walk(root: str, pattern: str) !alloc !fs -> Result(Vec(str), GlobError) {
+    let p = compile(pattern)?
+    let paths = fs.walk(root).map_err(|e| bad(e.show()))?
+    .ok(paths.filter(|s| p.matches(s)))
+}
+
+test "paths and Unicode classes" {
+    let p = compile("{src,lib}/**/[a-z]?*.{sq,{c,h}}")?
+    assert(p.matches("src/aé.sq"))
+    assert(p.matches("lib/foo/bar/ab.h"))
+    assert(!p.matches("src/.b.sq"))
+    assert(!compile("**/a")?.matches("ba"))
+    assert(compile("**/a")?.matches("a"))
+    assert(!compile("[!a]")?.matches("/"))
+    assert(compile("?.*")?.matches("🌏.txt"))
+}
+
+test "bounded alternatives and stars" {
+    let p = compile("{a,a}".repeat(100) + "*a".repeat(50) + "b")?
+    assert(!p.matches("a".repeat(2000)))
+    for s in ["[", "[]", "[z-a]", "{x}", "{a,b", "{".repeat(40)] { assert(compile(s).is_err()) }
+}
+
+test "arbitrary patterns" (s: str, path: str) {
+    if let .ok(p) = compile(s) { let _ = p.matches(path) }
+}
