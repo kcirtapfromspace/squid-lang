@@ -8,9 +8,9 @@ Squid v1 is on branch `v1`, which has never been pushed. It is a new compiler (`
 backend) for a new language under v0's rule. v0 is tag `v0` and branch `main`; its phase notes are in the
 `RESUME.md` of that tag.
 
-v1 was built to be as usable as Blood. The yardstick was `spotter`, a real service: its port passes the same
-black-box tests as Blood's version and answers the same bytes. `docs/comparison.md` has the numbers and what
-is still missing.
+v1 stands on its own. Its yardstick is `spotter`, a real service that also exists in Rust and in Blood: all pass the
+same black-box tests. `docs/measurements.md` has the numbers, `docs/neighbours.md` says where Squid stands among other
+languages and what it does not do.
 
 ## Read order
 
@@ -43,6 +43,6 @@ python3 bench/run.py                                    # after any change meant
 - Before a release: choose a licence, push, set `version` in `compiler/main.zig`, push a tag of the same name
   (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
-- Still missing next to Blood: HTTP/2, Redis, structured concurrency with cancellation, vector instructions.
+- Still missing: HTTP/2, Redis, structured concurrency with cancellation, vector instructions.
 - WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

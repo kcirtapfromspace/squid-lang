@@ -48,7 +48,7 @@ fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !a
         toc += "<a class=\"l${h.level}\" href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n"
     }
     let frame = self.frame
-    for section in ["/guide/", "/compare/", "/library/"] {
+    for section in ["/guide/", "/neighbours/", "/library/"] {
         if url.starts_with(section) {
             frame = frame.replace("href=\"${section}\"", "href=\"${section}\" aria-current=\"page\"")
         }
@@ -100,7 +100,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
-    site.page("/compare/", markdown.render(fs.read_text(root + "/../docs/comparison.md")?), "Squid and Blood compared.")?
+    site.page("/neighbours/", markdown.render(fs.read_text(root + "/../docs/neighbours.md")?), "Squid among other languages: Rust, Zig, Koka, Gleam, Roc, Blood, Rattle, SPARK.")?
     site.library()?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?

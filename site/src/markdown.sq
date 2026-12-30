@@ -10,7 +10,7 @@ fn href(url: str) !alloc -> str {
     if u.contains(":") { return "#" }
     let file = u.split("#")[0]
     if file == "guide.md" || file == "comparison.md" {
-        let path = if file == "guide.md" { "/guide/" } else { "/compare/" }
+        let path = if file == "guide.md" { "/guide/" } else { "/neighbours/" }
         return path + u[file.len()..]
     }
     "https://github.com/kcirtapfromspace/squid-lang/blob/main/" + (u.strip_prefix("../") ?? ("docs/" + u))
