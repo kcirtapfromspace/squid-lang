@@ -41,6 +41,9 @@ compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. 
 runs a program and says which functions and lines take the time and the memory, where a value was copied
 because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
 
+For native programs, add `--sanitize` to `run`, `test` or `build` to check addresses, undefined
+behaviour and leaks. Use `--sanitize=thread` separately to catch data races.
+
 ## Statements
 
 One statement a line. No semicolons. A line goes on on the next one only if that is indented further

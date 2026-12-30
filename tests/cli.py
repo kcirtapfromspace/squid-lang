@@ -33,6 +33,11 @@ with tempfile.TemporaryDirectory() as tmp:
     app = tmp / "app"
     main = app / "src/main.sq"
     check("new app runs", squidc("run", cwd=app) == "hello, world\n")
+    for cmd in ("run", "test", "build"):
+        error = squidc(cmd, "--sanitize=thread", "--target", "wasm", cwd=app, want=2)
+        check("thread sanitizer needs native", "--sanitize=thread requires a native target" in error, error)
+    squidc("build", "--sanitize=thread", "-o", "threaded", cwd=app)
+    check("thread build", subprocess.check_output([app / "threaded"]) == b"hello, world\n")
     check("from a folder below", squidc("run", cwd=app / "src") == "hello, world\n")
     check("tests", "1 passed" in squidc("test", cwd=app))
     squidc("new", "app", cwd=tmp, want=2)

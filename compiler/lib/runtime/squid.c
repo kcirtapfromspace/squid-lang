@@ -1291,6 +1291,10 @@ void sq_unlock(SqLock *l) {
 
 // ---- how a program ends
 
+#ifdef SQ_TSAN
+// Threaded programs finish with _exit, bypassing the sanitizer's exit hook.
+const char *__tsan_default_options(void) { return "halt_on_error=1"; }
+#endif
 #ifdef SQ_LEAKS
 static int64_t sq_live_before;
 /// This counts blocks itself, and constants are never freed.

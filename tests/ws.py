@@ -26,6 +26,10 @@ try:
 except ImportError:
     ssl = None  # Some builds of Python have none. Then `wss://` is not tested.
 
+THREAD = "--sanitize=thread" in sys.argv
+EXTRA = ["--sanitize=thread"] if THREAD else []
+SAN = EXTRA or ["--sanitize"]
+
 ROOT = Path(__file__).resolve().parents[1]
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -528,7 +532,7 @@ def build_sq(src: str, name: str, tmp: Path, sanitize: bool = True) -> str:
     sq = tmp / f"{name}.sq"
     out = tmp / name
     sq.write_text(src)
-    cmd = [SQUIDC, "build", *(["--sanitize"] if sanitize else []), str(sq), "-o", str(out)]
+    cmd = [SQUIDC, "build", *(SAN if sanitize else EXTRA), str(sq), "-o", str(out)]
     subprocess.run(cmd, cwd=ROOT, check=True)
     return str(out)
 
@@ -793,8 +797,11 @@ def test_1000_open_sockets(server_bin_release: str):
                 sockets = list(pool.map(open_one, range(1000)))
 
             # Measure RSS of the server holding 1,000 open WebSocket threads
-            rss_kb = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(p.pid)]).strip())
-            print(f"  1,000 open WebSockets RSS: {rss_kb / 1024:.1f} MiB", flush=True)
+            try:
+                rss_kb = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(p.pid)]).strip())
+                print(f"  1,000 open WebSockets RSS: {rss_kb / 1024:.1f} MiB", flush=True)
+            except PermissionError:
+                print("  server RSS unavailable (ps denied)", flush=True)
 
             # While 1,000 sockets are open, HTTP requests are still answered promptly!
             t0 = time.monotonic()
@@ -1455,6 +1462,10 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
 
     def reads(rate):
         def handler(conn):
+            # A large auto-tuned loopback window can buffer the entire message
+            # even when the application never reads it.
+            if not rate:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
             do_server_handshake(conn)
             size, start = 0, time.monotonic()
             while rate and size < 3000000 and (piece := conn.recv(16384)):

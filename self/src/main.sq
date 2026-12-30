@@ -31,6 +31,7 @@ const USAGE = """
       squidc test [PATH]            run the tests              --filter TEXT for some of them
       squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+        run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
       squidc fix [PATH]             apply the fixes that `check` suggests
@@ -55,6 +56,7 @@ struct App {
     filter: Option(str) = .none
     folded: Option(str) = .none
     names: HashMap(str, codegen.Name) = HashMap.new()
+    thread_sanitize: bool = false
     sanitize: bool = false
     dep_path: Option(str) = .none
     dep_git: Option(str) = .none
@@ -209,6 +211,12 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
     } else {
         cc = env.get("SQUID_CC") ?? "cc"
         flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
+        if !macos() {
+            if let .ok(probe) = proc.run([cc, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null"]) && probe.code == 0 {
+                flags.push("-fstack-clash-protection")
+            }
+        }
+        if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
         if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"]) }
     }
@@ -614,6 +622,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
             "--emit-c" => { self.emit_c = true }
             "--release" => { self.release = true }
             "--check" => { self.check = true }
+            "--sanitize=thread" => { self.thread_sanitize = true }
             "--sanitize" => { self.sanitize = true }
             "-o" => { self.out = .some(next_value(args, mut i)) }
             "--path" => { self.dep_path = .some(next_value(args, mut i)) }
@@ -638,6 +647,8 @@ fn main() !alloc !fs !io !panic !proc !thread !time {
     }
     let app = App {}
     app.flags(args[1..])
+    if app.thread_sanitize && app.target.is_wasm() { fatal("--sanitize=thread requires a native target (no threads in WebAssembly)") }
+    if app.thread_sanitize && app.sanitize { fatal("choose either --sanitize or --sanitize=thread") }
     if cmd == "fmt" { return app.cmd_fmt() }
     if cmd == "guide" { return stdout(library.GUIDE, "BrokenPipe") }
     if cmd == "doc" { return app.cmd_doc() }
