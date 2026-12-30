@@ -200,11 +200,19 @@ static bool pg_conn_dead(PGconn *c, const PGresult *res) {
     return res && pg_state_broken(PQresultErrorField(res, 'C'));
 }
 
+/// Whether the last statements took back settings, or all prepared statements. Their text would not tell:
+/// it can hold several, and the words in names and strings.
+static _Thread_local bool pg_saw_reset, pg_saw_forget;
+
 /// Drains ready results without blocking. Returns a COPY result immediately, else NULL.
 static PGresult *pg_drain(PGconn *conn, PGresult **last, PGresult **err) {
     while (!PQisBusy(conn)) {
         PGresult *r = PQgetResult(conn);
         if (!r) return NULL;
+        const char *tag = PQcmdStatus(r);
+        bool all = !strcmp(tag, "DISCARD ALL");
+        if (all || !strcmp(tag, "RESET")) pg_saw_reset = true;
+        if (all || !strcmp(tag, "DEALLOCATE ALL")) pg_saw_forget = true;
         int st = PQresultStatus(r);
         if (st == PG_RES_COPY_IN || st == PG_RES_COPY_OUT || st == PG_RES_COPY_BOTH) {
             PQclear(*err);
@@ -302,6 +310,12 @@ typedef struct PgConn {
     char **dealloc;
     int ndealloc, cap_dealloc;
     uint64_t next_stmt;
+    // Types that the database does not come with, and what separates their elements, or 0 if they are no arrays.
+    struct {
+        PgOid oid;
+        char by;
+    } types[64];
+    int ntypes;
     struct PgConn *next_idle;
 } PgConn;
 
@@ -340,6 +354,8 @@ static void pg_stmt_free(PgStmt *s) {
 static void pg_cache_clear(PgConn *slot) {
     for (int i = 0; i < slot->ncache; i++) pg_stmt_free(&slot->cache[i]);
     slot->ncache = 0;
+    for (int i = 0; i < slot->ndealloc; i++) free(slot->dealloc[i]);
+    slot->ndealloc = 0;
 }
 
 static void pg_defer_dealloc(PgConn *slot, const char *name) {
@@ -518,6 +534,11 @@ fail:
     return NULL;
 }
 
+static int pg_ms(double timeout) {
+    double ms = ceil(timeout * 1000.0);
+    return ms >= INT_MAX ? INT_MAX : ms < 1.0 ? 1 : (int)ms;
+}
+
 static PgConn *pg_connect(const char *url, double until, bool prepared, double timeout, SqStr *code, SqStr *msg) {
     PGconn *c = pg_dial(url, until, code, msg);
     if (!c) return NULL;
@@ -526,10 +547,8 @@ static PgConn *pg_connect(const char *url, double until, bool prepared, double t
         if (ver > 0 && ver < 120000 && !pg_exec_simple(c, "SET extra_float_digits = 3", until, code, msg, NULL, NULL))
             goto fail;
         if (timeout > 0) {
-            double ms_d = ceil(timeout * 1000.0);
-            int64_t ms = ms_d >= 2147483647.0 ? 2147483647 : (ms_d < 1.0 ? 1 : (int64_t)ms_d);
             char q[64];
-            snprintf(q, sizeof q, "SET statement_timeout = %" PRId64, ms);
+            snprintf(q, sizeof q, "SET statement_timeout = %d", pg_ms(timeout));
             if (!pg_exec_simple(c, q, until, code, msg, NULL, NULL)) goto fail;
         }
     }
@@ -540,6 +559,21 @@ static PgConn *pg_connect(const char *url, double until, bool prepared, double t
 fail:
     PQfinish(c);
     return NULL;
+}
+/// Sets again what a RESET has taken back, but nothing that the program has set. False if the connection is lost.
+static bool pg_set_again(PgPool *p, PgConn *slot) {
+    if (!p->prepared || PQtransactionStatus(slot->conn) == PG_TRANS_INERROR) return true;
+    char q[256];
+    int n = snprintf(q, sizeof q,
+                     "SELECT set_config(name, CASE name WHEN 'extra_float_digits' THEN '3' ELSE '%d' END, false) "
+                     "FROM pg_catalog.pg_settings WHERE source <> 'session' AND name IN (''",
+                     p->timeout > 0 ? pg_ms(p->timeout) : 0);
+    if (p->timeout > 0) n += snprintf(q + n, sizeof q - n, ",'statement_timeout'");
+    if (PQserverVersion(slot->conn) < 120000) n += snprintf(q + n, sizeof q - n, ",'extra_float_digits'");
+    snprintf(q + n, sizeof q - n, ")");
+    bool dead = false;
+    pg_exec_simple(slot->conn, q, pg_ctrl_deadline(p), NULL, NULL, &dead, NULL);
+    return !dead;
 }
 
 /// Checks whether a pooled idle connection is still open before sending a query on it.
@@ -829,7 +863,47 @@ static bool pg_oid_is_float(PgOid oid) {
     return oid == PG_OID_FLOAT4 || oid == PG_OID_FLOAT8 || pg_oid_is_int(oid);
 }
 
-static PgOid pg_array_elem_oid(PgOid oid) {
+static bool pg_is_vec(const SqType *t) {
+    if (pg_is_option(t)) t = t->variants[0].fields->type;
+    return t->kind == SQ_VEC && t->elem->kind != SQ_U8;
+}
+/// Asks about the types in `res` that are not built in, if arrays are wanted. False if that failed.
+static bool pg_learn(PgPool *p, PgConn *slot, const PGresult *res, const SqType *t, SqStr *code, SqStr *msg) {
+    bool wanted = pg_is_vec(t);
+    for (int i = 0; t->kind == SQ_STRUCT && i < t->n; i++) wanted |= pg_is_vec(t->fields[i].type);
+    for (int i = 0; wanted && i < PQnfields(res); i++) {
+        PgOid oid = PQftype(res, i);
+        int k = 0;
+        while (k < slot->ntypes && slot->types[k].oid != oid) k++;
+        if (oid < 16384 || k < slot->ntypes) continue;
+        char q[160];
+        snprintf(q, sizeof q,
+                 "SELECT typdelim FROM pg_catalog.pg_type WHERE oid = %u AND typoutput = 'pg_catalog.array_out'::regproc",
+                 oid);
+        bool late = false;
+        PGresult *r = pg_run_simple(slot->conn, q, pg_ctrl_deadline(p), &late);
+        if (!r || PQresultStatus(r) != PG_RES_TUPLES_OK) {
+            if (late || !r) pg_set_err(code, msg, "", late ? "database command timed out" : PQerrorMessage(slot->conn));
+            else pg_res_err(slot->conn, r, false, code, msg);
+            if (late || pg_conn_dead(slot->conn, r)) pg_close_conn(slot);
+            PQclear(r);
+            return false;
+        }
+        if (slot->ntypes == 64) slot->ntypes = 0;
+        slot->types[slot->ntypes].oid = oid;
+        slot->types[slot->ntypes++].by = PQntuples(r) ? *PQgetvalue(r, 0, 0) : 0;
+        PQclear(r);
+    }
+    return true;
+}
+
+static PgOid pg_array_elem_oid(const PgConn *slot, PgOid oid, char *by) {
+    *by = ',';
+    for (int i = 0; i < slot->ntypes; i++) {
+        if (slot->types[i].oid != oid) continue;
+        *by = slot->types[i].by;
+        return *by ? PG_OID_TEXT : 0;
+    }
     switch (oid) {
     case 1000: return PG_OID_BOOL;
     case 1001: return PG_OID_BYTEA;
@@ -842,7 +916,6 @@ static PgOid pg_array_elem_oid(PgOid oid) {
     case 1231: return PG_OID_NUMERIC;
     default: break;
     }
-    if (oid >= 16384) return PG_OID_TEXT;
     // Built-in comma-delimited array types (pg_type where typcategory='A' and oid<10000 and typdelim=',' and array_out).
     static const PgOid text_arrs[] = {
         143,  199,  210,  270,  271,  272,  273,  629,  651,  719,  775,  791,  1002, 1003, 1006, 1008, 1009, 1010,
@@ -930,8 +1003,9 @@ static bool pg_parse_scalar(PgOid oid, const char *val, int len, const SqType *t
     return false;
 }
 
-static bool pg_parse_array(PgOid col_oid, const char *s, int len, const SqType *vec_t, SqVec **out) {
-    PgOid elem_oid = pg_array_elem_oid(col_oid);
+static bool pg_parse_array(const PgConn *slot_of, PgOid col_oid, const char *s, int len, const SqType *vec_t, SqVec **out) {
+    char by;
+    PgOid elem_oid = pg_array_elem_oid(slot_of, col_oid, &by);
     if (!elem_oid) return false;
     const SqType *et = vec_t->elem;
     bool opt = pg_is_option(et);
@@ -982,7 +1056,7 @@ static bool pg_parse_array(PgOid col_oid, const char *s, int len, const SqType *
             buf[blen] = 0;
         } else {
             int start = pos;
-            while (pos < len && s[pos] != ',' && s[pos] != '}') {
+            while (pos < len && s[pos] != by && s[pos] != '}') {
                 if (s[pos] == '{' || s[pos] == '"') goto fail;
                 pos++;
             }
@@ -1011,7 +1085,7 @@ static bool pg_parse_array(PgOid col_oid, const char *s, int len, const SqType *
             if (!pg_parse_scalar(elem_oid, buf, blen, inner, dst)) goto fail;
         }
         v->len++;
-        if (pos < len && s[pos] == ',') {
+        if (pos < len && s[pos] == by) {
             pos++;
             continue;
         }
@@ -1028,7 +1102,7 @@ fail:
 }
 
 /// Returns 0 on success, 1 on null into non-Option, 2 on type/range error.
-static int pg_cell(const PGresult *res, int row, int col, const SqType *t, void *p) {
+static int pg_cell(const PgConn *slot, const PGresult *res, int row, int col, const SqType *t, void *p) {
     bool is_null = PQgetisnull(res, row, col) != 0;
     if (pg_is_option(t)) {
         const SqField *f = t->variants[0].fields;
@@ -1046,12 +1120,12 @@ static int pg_cell(const PGresult *res, int row, int col, const SqType *t, void 
     int len = PQgetlength(res, row, col);
     if (t->kind == SQ_VEC) {
         if (t->elem->kind == SQ_U8 && oid == PG_OID_BYTEA) return pg_parse_scalar(oid, val, len, t, p) ? 0 : 2;
-        return pg_parse_array(oid, val, len, t, (SqVec **)p) ? 0 : 2;
+        return pg_parse_array(slot, oid, val, len, t, (SqVec **)p) ? 0 : 2;
     }
     return pg_parse_scalar(oid, val, len, t, p) ? 0 : 2;
 }
 
-static bool pg_rows(const PGresult *res, const SqType *t, SqVec **rows, bool one, SqStr *code, SqStr *msg) {
+static bool pg_rows(const PgConn *slot, const PGresult *res, const SqType *t, SqVec **rows, bool one, SqStr *code, SqStr *msg) {
     bool record = t->kind == SQ_STRUCT;
     int ncols = PQnfields(res);
     int nrows = PQntuples(res);
@@ -1069,7 +1143,7 @@ static bool pg_rows(const PGresult *res, const SqType *t, SqVec **rows, bool one
             sq_vec_own(rows, 1, t);
             char *p = (*rows)->data + (*rows)->len * t->size;
             memset(p, 0, t->size);
-            int err = pg_cell(res, r, 0, t, p);
+            int err = pg_cell(slot, res, r, 0, t, p);
             if (err) {
                 const char *cname = PQfname(res, 0);
                 pg_col_err(code, msg, err == 1 ? "null value for column: " : "wrong type or range for column: ", cname);
@@ -1126,7 +1200,7 @@ static bool pg_rows(const PGresult *res, const SqType *t, SqVec **rows, bool one
         for (int i = 0; i < t->n; i++) {
             const SqField *f = t->fields + i;
             if (cols[i] < 0) continue;
-            int err = pg_cell(res, r, cols[i], f->type, p + f->offset);
+            int err = pg_cell(slot, res, r, cols[i], f->type, p + f->offset);
             if (err) {
                 for (int j = 0; j < t->n; j++)
                     if (cols[j] < 0 || j < i) sq_drop_as(t->fields[j].type, p + t->fields[j].offset);
@@ -1150,6 +1224,8 @@ static bool pg_ident_char(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
+static bool pg_name_char(char c) { return (unsigned char)c >= 128 || pg_ident_char((unsigned char)c); }
+
 static bool pg_mentions_stmt(const char *primary, const char *name) {
     if (!primary || !name || !*name) return false;
     size_t n = strlen(name);
@@ -1158,13 +1234,51 @@ static bool pg_mentions_stmt(const char *primary, const char *name) {
     return false;
 }
 
+/// Where the comment, string or quoted name that begins at `p` ends, or `p` if none does.
+static const char *pg_skip(const char *p, bool in_name) {
+    if (p[0] == '-' && p[1] == '-') return p + strcspn(p, "\r\n");
+    if (p[0] == '/' && p[1] == '*') {
+        int depth = 1;
+        for (p += 2; *p && depth; p++) {
+            if (p[0] == '*' && p[1] == '/') depth--, p++;
+            else if (p[0] == '/' && p[1] == '*') depth++, p++;
+        }
+        return p;
+    }
+    // A doubled quote ends one and begins the next, which comes to the same.
+    if (*p == '"' || *p == '\'') {
+        const char *end = strchr(p + 1, *p);
+        return end ? end + 1 : p + strlen(p);
+    }
+    if ((*p == 'e' || *p == 'E') && p[1] == '\'' && !in_name) {
+        for (p += 2; *p && *p != '\''; p++)
+            if (*p == '\\' && p[1]) p++;
+        return *p ? p + 1 : p;
+    }
+    if (*p == '$' && !in_name && !(p[1] >= '0' && p[1] <= '9')) {
+        size_t n = 1;
+        while (pg_name_char(p[n])) n++;
+        if (p[n++] != '$') return p;
+        for (const char *q = p + n; (q = strchr(q, '$')); q++)
+            if (!strncmp(q, p, n)) return q + n;
+        return p + strlen(p);
+    }
+    return p;
+}
+
 static bool pg_check_params(const char *sql, int n, SqStr *code, SqStr *msg) {
     if (n == 0) return true;
     bool stack[64] = {0};
     bool *seen = n <= 64 ? stack : calloc((size_t)n, sizeof(bool));
     if (!seen) sq_trap(0, "out of memory");
     for (const char *p = sql; *p; p++) {
-        if (*p == '$' && p[1] >= '1' && p[1] <= '9') {
+        bool in_name = p > sql && pg_name_char(p[-1]);
+        const char *after = pg_skip(p, in_name);
+        if (after != p) {
+            p = after - 1;
+            continue;
+        }
+        if (*p == '$' && !in_name && p[1] >= '1' && p[1] <= '9') {
             int num = 0;
             const char *d = p + 1;
             while (*d >= '0' && *d <= '9') {
@@ -1230,9 +1344,9 @@ again:;
     double until = pool->timeout > 0 ? sq_seconds() + pool->timeout + (pool->prepared ? 5.0 : 0.0) : INFINITY;
     PGresult *res = NULL;
     bool timed_out = false, was_cached = false;
+    pg_saw_reset = pg_saw_forget = false;
     if (mode == 1) {
         res = pg_run_simple(slot->conn, q, until, &timed_out);
-        if (strcasestr(q, "discard") || strcasestr(q, "deallocate")) pg_cache_clear(slot);
     } else if (!pool->prepared) {
         if (PQsendQueryParams(slot->conn, q, pp.n, pp.types, pp.vals, pp.lens, pp.fmts, 0))
             res = pg_wait_result(slot->conn, until, &timed_out);
@@ -1306,12 +1420,15 @@ again:;
         else pg_set_err(code, msg, "", "query returned no columns");
     } else if (st == PG_RES_TUPLES_OK) {
         if (mode == 0) { *changed = pg_is_dml_tag(PQcmdStatus(res)) ? pg_cmd_tuples(res) : 0; ok = true; }
-        else ok = pg_rows(res, row_t, rows, mode == 3, code, msg);
+        else if (pg_learn(pool, slot, res, row_t, code, msg)) ok = pg_rows(slot, res, row_t, rows, mode == 3, code, msg);
+        else healthy = slot->conn != NULL;
     } else {
         pg_res_err(slot->conn, res, pp.has_int, code, msg);
         healthy = !pg_conn_dead(slot->conn, res);
     }
     PQclear(res);
+    if (pg_saw_forget) pg_cache_clear(slot);
+    if (pg_saw_reset && healthy) healthy = pg_set_again(pool, slot);
 
 finish:
     if (in_tx) { if (!healthy) pg_close_conn(slot); }

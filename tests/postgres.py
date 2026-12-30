@@ -745,6 +745,96 @@ fn test_prepared_statements(url: str) !db !net !panic !alloc -> Result(unit, pos
     .ok
 }
 
+struct Pair { a: Option(Vec(str)), b: Vec(str) }
+
+fn test_own_types_and_resets(url: str) !db !net !panic !alloc -> Result(unit, postgres.DbError) {
+    let db = postgres.open_with(postgres.Options { url, connections: 1, timeout: 0.3 })?
+    db.script("""
+        create type curly as enum ('{a,b}', 'c');
+        create domain corner as box;
+        create domain several as text[];
+    """)?
+    // What only looks like an array is none, and boxes have their own separator.
+    assert(db.query_one<Vec(str)>("select '{a,b}'::curly", []).is_err())
+    assert_eq(db.query_one<str>("select '{a,b}'::curly", [])?, .some("{a,b}"))
+    for _ in 0..2 {
+        let pair = db.query_one<Pair>("""
+            select array['{a,b}', 'c']::curly[] as a, array['(1,2),(3,4)', '(5,6),(7,8)']::corner[] as b
+        """, [])?.unwrap()
+        assert_eq(pair.a, .some(["{a,b}", "c"]))
+        assert_eq(pair.b, ["(3,4),(1,2)", "(7,8),(5,6)"])
+    }
+    assert_eq(db.query_one<Vec(str)>("select '{x,y}'::several", [])?, .some(["x", "y"]))
+    db.transaction(|| -> Result(unit, postgres.DbError) {
+        db.script("create type later as enum ('z')")?
+        assert_eq(db.query_one<Vec(str)>("select '{z}'::later[]", [])?, .some(["z"]))
+        .ok
+    })?
+
+    // The time limit outlives a reset, but the program can set its own.
+    let limit = || db.query_one<str>("show statement_timeout", [])
+    for reset in ["DISCARD ALL", "reset all", "select 1; RESET ALL; select 2", "reset statement_timeout"] {
+        db.script(reset)?
+        assert_eq(limit()?, .some("300ms"))
+        let _ = db.exec("reset all", [])?
+        assert_eq(limit()?, .some("300ms"))
+    }
+    db.script("set statement_timeout = '7s'; reset work_mem")?
+    assert_eq(limit()?, .some("7s"))
+    db.script("discard all")?
+    let failed = db.transaction(|| -> Result(unit, postgres.DbError) {
+        db.script("reset all")?
+        assert_eq(limit()?, .some("300ms"))
+        .err(postgres.DbError { sql: "", code: "", message: "back" })
+    })
+    assert(failed.is_err())
+    assert_eq(limit()?, .some("300ms"))
+    assert_eq(db.query_one<str>("select pg_sleep(1)::text", []).error().unwrap().code, "57014")
+
+    // Forgotten statements are prepared again, also in a transaction. Those of the program are its own.
+    let q = "select $1::bigint + 1"
+    for forget in ["DEALLOCATE ALL", "discard all", "deallocate /* all */ all"] {
+        assert_eq(db.query_one<i64>(q, [.int(10)])?, .some(11))
+        let _ = db.exec(forget, [])?
+        db.transaction(|| -> Result(unit, postgres.DbError) {
+            assert_eq(db.query_one<i64>(q, [.int(10)])?, .some(11))
+            .ok
+        })?
+    }
+    db.script("prepare mine as select 1; deallocate mine")?
+    assert_eq(db.query_one<str>("select 'deallocate all, discard all'", [])?, .some("deallocate all, discard all"))
+    let _ = db.query_one<i64>(q, [.int(1)])?
+    assert_eq(db.query_one<i64>("select count(*) from pg_prepared_statements where statement = $1", [.text(q)])?, .some(1))
+
+    // `$2` in a comment, a string or a name is no place for a value.
+    for sql in [
+        "select $1::text -- $2",
+        "select $1::text /* $2 /* */ $2 */",
+        "select $1::text || '$2'",
+        "select $1::text || 'it''s $2'",
+        "select $1::text || E'it\\'s $2'",
+        "select $1::text || $$ $2 $$",
+        "select $1::text || $b$ $2 $$ $2 $b$",
+        "select $1::text as \"$2\"",
+        "select a$2 || $1::text from (select 'x' as a$2) t",
+    ] {
+        let r = db.query<str>(sql, [.text("ok"), .int(999)])
+        assert_eq(r.error().unwrap().message, "there are 2 values but no $2")
+        assert(db.query<str>(sql, [.text("ok")]).is_ok())
+    }
+    for sql in [
+        "select '--' || $1::text || $2::text",
+        "select '/*' || $1::text || $2::text",
+        "select E'\\\\' || $1::text || $2::text",
+        "select $1::text||$2::text",
+        "select $$'$$ || $1::text || $2::text",
+        "select -- '\n $1::text || $2::text",
+        "select 'x\\' || $1::text || $2::text",
+        "select $1::text || $2::text as é$3",
+    ] { assert(db.query<str>(sql, [.text("a"), .text("b")]).is_ok()) }
+    .ok
+}
+
 fn test_killed_connections(url: str) !db !net !thread !time !panic !alloc -> Result(unit, postgres.DbError) {
     let victim = postgres.open_with(postgres.Options { url, connections: 1 })?
     let admin = postgres.open_with(postgres.Options { url, connections: 1 })?
@@ -911,6 +1001,7 @@ fn main() !io !db !net !thread !time !proc !panic !alloc -> Result(unit) {
     test_transactions(url)?
     test_pool_parallel_and_timeout(url)?
     test_prepared_statements(url)?
+    test_own_types_and_resets(url)?
     test_killed_connections(url)?
     test_listen_notify(url)?
     test_passwords_and_encoding(url)?
