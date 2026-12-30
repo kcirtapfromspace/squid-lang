@@ -1012,6 +1012,37 @@ const Quiet = struct {
     }
 };
 
+/// Whether evaluating it may stop the program. C leaves open which of two arguments comes first.
+const Stops = struct {
+    found: bool = false,
+
+    fn check_(n: *const Node) bool {
+        var q: Stops = .{};
+        walk(n, &q);
+        return q.found;
+    }
+
+    fn any(ns: []const *const Node) bool {
+        for (ns) |n| if (check_(n)) return true;
+        return false;
+    }
+
+    pub fn visit(q: *Stops, n: *const Node) bool {
+        q.found = q.found or switch (n.kind) {
+            .index => true,
+            .neg => n.ty.isInt(),
+            .binary => |b| n.ty.isInt() and switch (b.op) {
+                .add, .sub, .mul, .div, .rem, .shl, .shr => true,
+                else => false,
+            },
+            .convert => |c| c.node.ty != n.ty and n.ty != .f64 and (!c.wrap or c.node.ty == .f64),
+            .bad, .unit, .int, .float, .bool_, .str, .local, .const_, .fn_ref, .field, .not, .bit_not, .and_, .or_, .cell => false,
+            else => true,
+        };
+        return !q.found;
+    }
+};
+
 const Count = struct {
     id: u32,
     n: u32 = 0,
@@ -1204,7 +1235,7 @@ const Fun = struct {
         const loud = for (later) |x| {
             if (!Quiet.check_(x)) break true;
         } else false;
-        if (!loud) return v;
+        if (!loud and !(Stops.any(later) and Stops.check_(n))) return v;
         if (!f.g.managed(v.ty)) {
             return switch (n.kind) {
                 .int, .float, .bool_, .str, .unit => v,

@@ -417,7 +417,10 @@ fn Walk.has_length(self, ty: i64) -> bool {
 fn Walk.meet(mut self, all: Vec(Way), from: Vec(i64), ty: i64) !alloc -> Way {
     let ways = all.filter(|w| w.state.live)
     let n = ways.len()
-    if n == 0 { return Way { state: State { vars: from, facts: [self.t.no()], live: false }, value: -1 } }
+    if n == 0 {
+        let value = self.nothing(ty)
+        return Way { state: State { vars: from, facts: [self.t.no()], live: false }, value }
+    }
     let first = ways[0]
     if n == 1 { return first }
     let same = 0

@@ -1280,6 +1280,18 @@ fn quiet(n: tir.Node) -> bool {
     }
 }
 
+/// Whether evaluating it may stop the program. C leaves open which of two arguments comes first.
+fn stops(n: tir.Node) !alloc -> bool {
+    let here = match n.kind {
+        .index(_, _) => true
+        .neg(_) => types.is_int(n.ty)
+        .binary(.add | .sub | .mul | .div | .rem | .shl | .shr, _, _) => types.is_int(n.ty)
+        .convert(x, wraps) => x.ty != n.ty && n.ty != types.F64 && (!wraps || x.ty == types.F64)
+        _ => !quiet(n)
+    }
+    here || n.parts().any(|x| stops(x))
+}
+
 fn count_uses(n: tir.Node, id: i64) -> i64 {
     match n.kind {
         .local(i) => if i == id { 1 } else { 0 }
@@ -1590,7 +1602,7 @@ fn Fun.steady(mut self, mut g: Gen, n: tir.Node, v: Val, later: Vec(tir.Node)) !
             break
         }
     }
-    if !loud { return v }
+    if !loud && !(later.any(|x| stops(x)) && stops(n)) { return v }
     if !g.managed(v.ty) {
         return match n.kind {
             .int(_) => v
