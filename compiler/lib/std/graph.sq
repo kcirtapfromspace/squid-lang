@@ -1,0 +1,292 @@
+/// Weighted adjacency lists and CLRS graph algorithms, plus Hart–Nilsson–Raphael A*.
+/// With `import "std/graph"`, `let g = graph.new(5,true)?` makes five vertices numbered 0..4.
+/// Up to a million vertices and arcs, including parallel arcs. Integer weights in ±10^9.
+
+//! Weighted graphs.
+import "std/heap"
+
+struct Arc { to: i64, w: i64 }
+
+/// Invalid input or cycle. The cycle, when present, repeats the start vertex.
+pub struct GraphError { message: str, cycle: Vec(i64) = [] }
+
+/// Diagnostic with witness.
+pub fn GraphError.show(self: GraphError) !alloc -> str {
+    if self.cycle.len() == 0 { return self.message }
+    "${self.message}: ${self.cycle}"
+}
+fn bad(message: str) -> GraphError { GraphError { message } }
+
+/// Graph with a fixed vertex set.
+pub struct Graph { _a: Vec(Vec(Arc)), _directed: bool, _count: i64 = 0, _negative: bool = false }
+
+/// Create a graph. Undirected edges use two arcs.
+pub fn new(n: i64, directed: bool) !alloc -> Result(Graph, GraphError) {
+    if n < 0 || n > 1000000 { return .err(bad("invalid vertex count")) }
+    .ok(Graph { _a: Vec.filled(n, []), _directed: directed })
+}
+
+fn Graph.check(self: Graph, x: i64) -> Result(unit, GraphError) {
+    if x < 0 || x >= self._a.len() { return .err(bad("invalid vertex")) }
+    .ok
+}
+
+/// Add an edge with weight w.
+pub fn Graph.add(mut self: Graph, u: i64, v: i64, w: i64) !alloc -> Result(unit, GraphError) {
+    self.check(u)?
+    self.check(v)?
+    if w < -1000000000 || w > 1000000000 || self._count >= 1000000 { return .err(bad("weight or arc count exceeds limit")) }
+    self._a[u].push(Arc { to: v, w })
+    self._count += 1
+    if !self._directed {
+        self._a[v].push(Arc { to: u, w })
+        self._count += 1
+    }
+    if w < 0 { self._negative = true }
+    .ok
+}
+
+/// Breadth-first order from start.
+pub fn Graph.bfs(self: Graph, start: i64) !alloc -> Result(Vec(i64), GraphError) {
+    self.check(start)?
+    let seen = Vec.filled(self._a.len(), false)
+    seen[start] = true
+    let q = [start]
+    let i = 0
+    while i < q.len() {
+        for e in self._a[q[i]] {
+            if !seen[e.to] {
+                seen[e.to] = true
+                q.push(e.to)
+            }
+        }
+        i += 1
+    }
+    .ok(q)
+}
+
+struct Search { state: Vec(i64), pre: Vec(i64) = [], post: Vec(i64) = [], cycle: Vec(i64) = [] }
+fn Search.visit(mut self: Search, a: Vec(Vec(Arc)), start: i64) !alloc {
+    if self.state[start] != 0 { return }
+    let path = [start]
+    let next = [0]
+    self.state[start] = 1
+    self.pre.push(start)
+    while let .some(u) = path.last() {
+        let i = path.len() - 1
+        let j = next[i]
+        if j == a[u].len() {
+            self.post.push(u)
+            self.state[u] = 2
+            let _ = path.pop()
+            let _ = next.pop()
+            continue
+        }
+        next[i] += 1
+        let v = a[u][j].to
+        if self.state[v] == 0 {
+            self.state[v] = 1
+            self.pre.push(v)
+            path.push(v)
+            next.push(0)
+        } else if self.state[v] == 1 && self.cycle.len() == 0 {
+            let copy = false
+            for x in path {
+                if x == v { copy = true }
+                if copy { self.cycle.push(x) }
+            }
+            self.cycle.push(v)
+        }
+    }
+}
+
+/// Iterative depth-first preorder from start.
+pub fn Graph.dfs(self: Graph, start: i64) !alloc -> Result(Vec(i64), GraphError) {
+    self.check(start)?
+    let s = Search { state: Vec.filled(self._a.len(), 0) }
+    s.visit(self._a, start)
+    .ok(s.pre)
+}
+
+fn Graph.finish(self: Graph) !alloc -> Search {
+    let s = Search { state: Vec.filled(self._a.len(), 0) }
+    for i in 0..self._a.len() { s.visit(self._a, i) }
+    s.post.reverse()
+    s
+}
+
+/// Directed acyclic graphs only. On a cycle the error names the vertices.
+pub fn Graph.topological(self: Graph) !alloc -> Result(Vec(i64), GraphError) {
+    if !self._directed { return .err(bad("requires directed graph")) }
+    let s = self.finish()
+    if s.cycle.len() > 0 { return .err(GraphError { message: "cycle", cycle: s.cycle }) }
+    .ok(s.post)
+}
+
+/// Strong components by Kosaraju, or connected components for undirected graphs.
+pub fn Graph.components(self: Graph) !alloc -> Vec(Vec(i64)) {
+    let rev: Vec(Vec(Arc)) = Vec.filled(self._a.len(), [])
+    for u, row in self._a { for e in row { rev[e.to].push(Arc { to: u, w: e.w }) } }
+    let s = Search { state: Vec.filled(self._a.len(), 0) }
+    let out: Vec(Vec(i64)) = []
+    for x in self.finish().post {
+        if s.state[x] == 0 {
+            s.pre = []
+            s.visit(rev, x)
+            out.push(s.pre)
+        }
+    }
+    out
+}
+
+/// Distance and predecessor by vertex. None for unreachable distances and missing predecessors.
+pub struct Paths { distance: Vec(Option(i64)), parent: Vec(Option(i64)) }
+
+fn paths(n: i64, start: i64) !alloc -> Paths {
+    let p = Paths { distance: Vec.filled(n, .none), parent: Vec.filled(n, .none) }
+    p.distance[start] = .some(0)
+    p
+}
+struct Job { u: i64, d: i64, f: i64 }
+fn Graph.search(self: Graph, start: i64, goal: i64, h: Vec(i64)) !alloc -> Result(Paths, GraphError) {
+    self.check(start)?
+    if self._negative { return .err(bad("negative edge")) }
+    let p = paths(self._a.len(), start)
+    let q = heap.by(|a: Job, b: Job| a.f < b.f)
+    q.push(Job { u: start, d: 0, f: 0 })
+    while let .some(j) = q.pop() {
+        if p.distance[j.u] != .some(j.d) { continue }
+        if j.u == goal { break }
+        for e in self._a[j.u] {
+            let d = j.d + e.w
+            if let .some(old_d) = p.distance[e.to] && old_d <= d { continue }
+            p.distance[e.to] = .some(d)
+            p.parent[e.to] = .some(j.u)
+            q.push(Job { u: e.to, d, f: d + (h.get(e.to) ?? 0) })
+        }
+    }
+    .ok(p)
+}
+/// Single-source shortest paths with nonnegative weights.
+pub fn Graph.dijkstra(self: Graph, start: i64) !alloc -> Result(Paths, GraphError) { self.search(start, -1, []) }
+
+/// A* distance with nonnegative edges. Supply one lower bound per vertex in 0..10^15, zero at goal.
+pub fn Graph.astar(self: Graph, start: i64, goal: i64, h: Vec(i64)) !alloc -> Result(Option(i64), GraphError) {
+    self.check(goal)?
+    if h.len() != self._a.len() || h[goal] != 0 { return .err(bad("invalid heuristic")) }
+    for x in h { if x < 0 || x > 1000000000000000 { return .err(bad("invalid estimate")) } }
+    .ok(self.search(start, goal, h)?.distance[goal])
+}
+
+/// Allows negative weights. Reject reachable negative cycles.
+pub fn Graph.bellman_ford(self: Graph, start: i64) !alloc -> Result(Paths, GraphError) {
+    self.check(start)?
+    let n = self._a.len()
+    let p = paths(n, start)
+    for _ in 0..n {
+        let changed = false
+        for u, row in self._a {
+            let .some(d) = p.distance[u] else { continue }
+            for e in row {
+                let x = d + e.w
+                // A simple path has fewer than a million edges.
+                if x < -1000000000000000 { return .err(bad("reachable negative cycle")) }
+                if let .some(y) = p.distance[e.to] && y <= x { continue }
+                changed = true
+                p.distance[e.to] = .some(x)
+                p.parent[e.to] = .some(u)
+            }
+        }
+        if !changed { return .ok(p) }
+    }
+    .err(bad("reachable negative cycle"))
+}
+
+/// Selected undirected edge.
+pub struct Edge { u: i64, v: i64, weight: i64 }
+
+/// Prim tree of an undirected connected graph.
+pub fn Graph.mst(self: Graph) !alloc -> Result(Vec(Edge), GraphError) {
+    if self._directed { return .err(bad("requires undirected graph")) }
+    let seen = Vec.filled(self._a.len(), false)
+    let q = heap.by(|a: Edge, b: Edge| a.weight < b.weight)
+    let out: Vec(Edge) = []
+    if seen.len() == 0 { return .ok(out) }
+    q.push(Edge { u: 0, v: 0, weight: 0 })
+    while let .some(x) = q.pop() {
+        if seen[x.v] { continue }
+        seen[x.v] = true
+        if x.v != 0 { out.push(x) }
+        for e in self._a[x.v] {
+            if !seen[e.to] { q.push(Edge { u: x.v, v: e.to, weight: e.w }) }
+        }
+    }
+    if out.len() != seen.len() - 1 { return .err(bad("disconnected graph")) }
+    .ok(out)
+}
+
+/// Edmonds–Karp maximum flow value. Nonnegative capacities, distinct endpoints, up to 2048 vertices.
+pub fn Graph.max_flow(self: Graph, s: i64, t: i64) !alloc -> Result(i64, GraphError) {
+    self.check(s)?
+    self.check(t)?
+    let n = self._a.len()
+    if n > 2048 || s == t || self._negative { return .err(bad("invalid flow network")) }
+    let cap = Vec.filled(n, Vec.filled(n, 0))
+    for u, row in self._a { for e in row { cap[u][e.to] += e.w } }
+    let total = 0
+    while true {
+        let prev = Vec.filled(n, -1)
+        prev[s] = s
+        let q = [s]
+        let i = 0
+        while i < q.len() && prev[t] < 0 {
+            let u = q[i]
+            for v, c in cap[u] {
+                if c > 0 && prev[v] < 0 {
+                    prev[v] = u
+                    q.push(v)
+                }
+            }
+            i += 1
+        }
+        if prev[t] < 0 { break }
+        let v = t
+        let amount = 1000000000000000
+        while v != s {
+            let u = prev[v]
+            if cap[u][v] < amount { amount = cap[u][v] }
+            v = u
+        }
+        total += amount
+        v = t
+        while v != s {
+            let u = prev[v]
+            cap[u][v] -= amount
+            cap[v][u] += amount
+            v = u
+        }
+    }
+    .ok(total)
+}
+
+test "cycle and flow" {
+    let g = new(3, true)?
+    g.add(0, 1, 3)?
+    g.add(1, 2, 2)?
+    assert_eq(g.topological()?, [0, 1, 2])
+    g.add(2, 0, 1)?
+    if let .err(e) = g.topological() { assert_eq(e.cycle, [0, 1, 2, 0]) } else { assert(false) }
+    assert_eq(g.components().len(), 1)
+    assert_eq(g.max_flow(0, 2)?, 2)
+    assert_eq(g.astar(0, 2, [4, 1, 0])?, .some(5))
+    g.add(2, 0, -6)?
+    if let .ok(_) = g.bellman_ford(0) { assert(false) }
+}
+
+test "vertices" (i: i64) {
+    let g = new(2, false)?
+    if let .ok(_) = g.add(0, i, 1) {
+        assert_eq(g.bfs(0)?, g.dfs(0)?)
+        if i == 1 { assert_eq(g.mst()?.len(), 1) }
+    }
+}

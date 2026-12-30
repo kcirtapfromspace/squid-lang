@@ -1,0 +1,179 @@
+/// Welford moments, Hyndman–Fan type 7 quantiles and Lloyd clustering.
+/// With `import "std/stats"`, `let median = stats.quantile([1.0,3.0],0.5)?` yields 2.
+/// Finite samples only. No distribution functions or significance tests.
+
+//! Descriptive statistics.
+import "std/rand"
+
+/// Invalid sample, dimensions or numeric range.
+pub struct StatsError { message: str }
+
+/// Diagnostic.
+pub fn StatsError.show(self: StatsError) -> str { self.message }
+
+fn invalid() -> StatsError { StatsError { message: "nonfinite input or arithmetic overflow" } }
+
+/// Running paired observations. Pass y=0 for univariate data.
+pub struct Running { _n: i64 = 0, _x: f64 = 0.0, _y: f64 = 0.0, _xx: f64 = 0.0, _xy: f64 = 0.0, _yy: f64 = 0.0 }
+
+/// Add one pair, leaving state unchanged on error.
+pub fn Running.push(mut self: Running, x: f64, y: f64) -> Result(unit, StatsError) {
+    if self._n >= 9007199254740992 { return .err(StatsError { message: "too many samples" }) }
+    let r = self
+    r._n += 1
+    let dx = x - r._x
+    let dy = y - r._y
+    r._x += dx / r._n.to_f64()
+    r._y += dy / r._n.to_f64()
+    r._xx += dx * (x - r._x)
+    r._xy += dx * (y - r._y)
+    r._yy += dy * (y - r._y)
+    if !r._xx.is_finite() || !r._yy.is_finite() || !r._xy.is_finite() { return .err(invalid()) }
+    self = r
+    .ok
+}
+
+/// Mean of x.
+pub fn Running.mean(self: Running) -> Result(f64, StatsError) {
+    if self._n == 0 { return .err(StatsError { message: "empty sample" }) }
+    .ok(self._x)
+}
+
+/// Sample variance of x, denominator n-1.
+pub fn Running.variance(self: Running) -> Result(f64, StatsError) {
+    if self._n < 2 { return .err(StatsError { message: "need two observations" }) }
+    .ok(self._xx / (self._n - 1).to_f64())
+}
+
+/// Pearson correlation.
+pub fn Running.correlation(self: Running) -> Result(f64, StatsError) {
+    if self._xx <= 0.0 || self._yy <= 0.0 { return .err(StatsError { message: "constant or missing observations" }) }
+    .ok(self._xy / self._xx.sqrt() / self._yy.sqrt())
+}
+/// Least squares y = slope*x + intercept.
+pub struct Line { slope: f64, intercept: f64 }
+
+/// Regress y on x.
+pub fn Running.regression(self: Running) -> Result(Line, StatsError) {
+    if self._xx <= 0.0 { return .err(StatsError { message: "need distinct x values" }) }
+    let slope = self._xy / self._xx
+    let intercept = self._y - slope * self._x
+    if !intercept.is_finite() { return .err(invalid()) }
+    .ok(Line { slope, intercept })
+}
+
+/// Summarize paired samples. Call correlation or regression on the result.
+pub fn paired(xs: Vec(f64), ys: Vec(f64)) -> Result(Running, StatsError) {
+    if xs.len() != ys.len() { return .err(StatsError { message: "unequal lengths" }) }
+    let r = Running {}
+    for i, x in xs { r.push(x, ys[i])? }
+    .ok(r)
+}
+
+fn sample(xs: Vec(f64)) -> Result(Running, StatsError) {
+    let r = Running {}
+    for x in xs { r.push(x, 0.0)? }
+    .ok(r)
+}
+/// Arithmetic mean.
+pub fn mean(xs: Vec(f64)) -> Result(f64, StatsError) { sample(xs)?.mean() }
+
+/// Unbiased sample variance.
+pub fn variance(xs: Vec(f64)) -> Result(f64, StatsError) { sample(xs)?.variance() }
+
+/// Linear interpolation at (n-1)p, for 0 <= p <= 1.
+pub fn quantile(xs: Vec(f64), p: f64) !alloc -> Result(f64, StatsError) {
+    if xs.len() == 0 || !p.is_finite() || p < 0.0 || p > 1.0 { return .err(StatsError { message: "expected sample and probability" }) }
+    for x in xs { if !x.is_finite() { return .err(invalid()) } }
+    let a = xs
+    a.sort()
+    let pos = (a.len() - 1).to_f64() * p
+    let i = pos.floor().to_i64()
+    if i >= a.len() - 1 { return .ok(a[a.len() - 1]) }
+    let t = pos - i.to_f64()
+    .ok(a[i] * (1.0 - t) + a[i + 1] * t)
+}
+
+/// Counts split at strictly increasing edges. Equality goes to the right. Includes both tails.
+pub fn histogram(xs: Vec(f64), edges: Vec(f64)) !alloc -> Result(Vec(i64), StatsError) {
+    for i, e in edges {
+        if !e.is_finite() || (i > 0 && edges[i - 1] >= e) { return .err(StatsError { message: "expected increasing finite edges" }) }
+    }
+    let counts = Vec.filled(edges.len() + 1, 0)
+    for x in xs {
+        if !x.is_finite() { return .err(invalid()) }
+        let lo = 0
+        let hi = edges.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if x < edges[mid] { hi = mid } else { lo = mid + 1 }
+        }
+        counts[lo] += 1
+    }
+    .ok(counts)
+}
+
+/// Seed for sampling initial centers without replacement and maximum Lloyd rounds.
+pub struct Options { seed: u64 = 0, rounds: i64 = 100 }
+
+/// Return k Euclidean centroids, stopping on unchanged assignments or after 1..1000 rounds.
+/// Empty clusters retain their center. Rows must have equal positive width.
+pub fn kmeans(rows: Vec(Vec(f64)), k: i64, options: Options) !alloc -> Result(Vec(Vec(f64)), StatsError) {
+    if k < 1 || k > rows.len() || options.rounds < 1 || options.rounds > 1000 { return .err(StatsError { message: "invalid cluster or iteration count" }) }
+    let m = rows[0].len()
+    for row in rows {
+        if m == 0 || row.len() != m { return .err(StatsError { message: "invalid point dimensions" }) }
+    }
+    let rng = rand.Rng.new(options.seed)
+    let centers = rows
+    for i in 0..k { centers.swap(i, rng.int(i, rows.len())) }
+    centers.truncate(k)
+    let labels = Vec.filled(rows.len(), -1)
+    for _ in 0..options.rounds {
+        let sums = Vec.filled(k, Vec.filled(m, 0.0))
+        let counts = Vec.filled(k, 0)
+        let changed = false
+        for i, row in rows {
+            let best = 0
+            let distance = 0.0
+            for j, c in centers {
+                let d = 0.0
+                for h, x in row {
+                    let t = x - c[h]
+                    d += t * t
+                }
+                if !d.is_finite() { return .err(invalid()) }
+                if j == 0 || d < distance {
+                    best = j
+                    distance = d
+                }
+            }
+            if labels[i] != best {
+                labels[i] = best
+                changed = true
+            }
+            counts[best] += 1
+            for h, x in row { sums[best][h] += x }
+        }
+        if !changed { break }
+        for j, n in counts {
+            if n == 0 { continue }
+            for h in 0..m {
+                let x = sums[j][h] / n.to_f64()
+                if !x.is_finite() { return .err(invalid()) }
+                centers[j][h] = x
+            }
+        }
+    }
+    .ok(centers)
+}
+
+test "bins and clusters" {
+    assert_eq(histogram([-1.0, 0.0, 1.0], [0.0, 1.0])?, [1, 1, 1])
+    let c = kmeans([[0.0], [2.0], [8.0], [10.0]], 2, Options { seed: 7 })?
+    assert(c.contains([1.0]) && c.contains([9.0]))
+}
+
+test "percentiles" (xs: Vec(f64), p: f64) {
+    if let .ok(v) = quantile(xs, p) { assert(!v.is_nan()) }
+}

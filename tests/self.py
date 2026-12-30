@@ -98,6 +98,18 @@ PROBES = {
     "mail": 'compose(mail.Message { from: "", to: [] })',
     "cron": 'parse("@daily")',
     "glob": 'compile("*")',
+    "base": 'base32([])',
+    "bigint": 'parse("0")',
+    "bits": 'new()',
+    "fuzzy": 'levenshtein("", "")',
+    "graph": 'new(1, true)',
+    "heap": 'smallest([1], 1)',
+    "linear": 'identity(3)',
+    "ordered": 'set<i64>()',
+    "rational": 'parse("1/2")',
+    "sketch": 'new(0)',
+    "stats": 'mean([1.0])',
+    "trie": 'new<i64>()',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 

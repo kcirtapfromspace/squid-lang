@@ -1,0 +1,220 @@
+/// Mergeable integer streams: Bloom, Flajolet HyperLogLog, Cormode–Muthukrishnan Count-Min,
+/// bottom-k priority sampling and empirical quantiles (DKW bound).
+/// With `import "std/sketch"`, `let s = sketch.new(42)` starts a stream.
+/// Error estimates assume independent uniform hashes and non-adversarial inputs.
+/// All five summaries travel together. Fixed sizes, no deletions or weighted updates.
+
+//! Streaming summaries.
+import "std/bytes"
+import "std/rand"
+
+const LIMIT = 9007199254740991
+const K = 2048
+struct Pick { priority: u64, value: i64 }
+
+/// Invalid data or more than 2^53-1 observations.
+pub struct SketchError { message: str }
+
+/// Diagnostic.
+pub fn SketchError.show(self: SketchError) -> str { self.message }
+
+/// Fixed-size summary. Reserve disjoint seed ranges, one counter per observation.
+pub struct Stream {
+    _seed: u64
+    _n: i64 = 0
+    _bits: Vec(u64) = Vec.filled(2048, 0)
+    _rank: Vec(u8) = Vec.filled(1024, 0)
+    _counts: Vec(i64) = Vec.filled(10240, 0)
+    _heap: Vec(Pick) = []
+}
+
+/// Empty stream with a repeatable sampling seed.
+pub fn new(seed: u64) !alloc -> Stream { Stream { _seed: seed } }
+
+fn offer(mut h: Vec(Pick), p: Pick) !alloc {
+    if h.len() < K {
+        let i = h.len()
+        h.push(p)
+        while i > 0 {
+            let j = (i - 1) / 2
+            if h[j].priority >= p.priority { break }
+            h.swap(i, j)
+            i = j
+        }
+    } else if p.priority < h[0].priority {
+        let i = 0
+        while i < K / 2 {
+            let j = i * 2 + 1
+            if j + 1 < K && h[j + 1].priority > h[j].priority { j += 1 }
+            if h[j].priority <= p.priority { break }
+            h[i] = h[j]
+            i = j
+        }
+        h[i] = p
+    }
+}
+
+fn mask(h: u64) -> u64 {
+    let bit: u64 = 1
+    bit << ((h >> 11) & 63).to_i64()
+}
+
+/// Observe one signed integer.
+pub fn Stream.add(mut self: Stream, x: i64) !alloc -> Result(unit, SketchError) {
+    if self._n >= LIMIT { return .err(SketchError { message: "stream full" }) }
+    let rng = rand.Rng.new(x.wrap_u64())
+    for i in 0..5 {
+        let h = rng.next()
+        let j = (h & 2047).to_i64()
+        self._bits[j] = self._bits[j] | mask(h)
+        self._counts[i * 2048 + ((h >> 17) & 2047).to_i64()] += 1
+    }
+    let hash = rng.next()
+    let bucket = (hash & 1023).to_i64()
+    let tail = hash >> 10
+    let r: u8 = 1
+    while (tail & 1) == 0 && r < 55 {
+        r += 1
+        tail = tail >> 1
+    }
+    if r > self._rank[bucket] { self._rank[bucket] = r }
+    self._seed = self._seed.wrapping_add(1)
+    let draw = rand.Rng.new(self._seed)
+    offer(mut self._heap, Pick { priority: draw.next(), value: x })
+    self._n += 1
+    .ok
+}
+
+/// Bloom membership. No false negatives. False positive rate about (1-exp(-5d/131072))^5 for d distinct.
+pub fn Stream.has(self: Stream, x: i64) -> bool {
+    let rng = rand.Rng.new(x.wrap_u64())
+    for _ in 0..5 {
+        let h = rng.next()
+        if (self._bits[(h & 2047).to_i64()] & mask(h)) == 0 { return false }
+    }
+    true
+}
+
+/// Count-Min upper estimate. Excess at most e*n/2048 with probability at least 1-exp(-5).
+pub fn Stream.frequency(self: Stream, x: i64) -> i64 {
+    let rng = rand.Rng.new(x.wrap_u64())
+    let best = self._n
+    for i in 0..5 {
+        let j = ((rng.next() >> 17) & 2047).to_i64()
+        let c = self._counts[i * 2048 + j]
+        if c < best { best = c }
+    }
+    best
+}
+
+/// HyperLogLog with linear counting for small sets. Asymptotic relative standard error 3.25%.
+pub fn Stream.distinct(self: Stream) -> f64 {
+    let sum = 0.0
+    let empty = 0
+    for r in self._rank {
+        sum += 0.5.pow(r.to_f64())
+        if r == 0 { empty += 1 }
+    }
+    let estimate = 0.7213 / (1.0 + 1.079 / 1024.0) * 1048576.0 / sum
+    if estimate <= 2560.0 && empty > 0 { return 1024.0 * (1024.0 / empty.to_f64()).ln() }
+    estimate
+}
+
+/// Uniform reservoir of up to 2048 observations without replacement. Proportion standard error <=1/(2√k).
+pub fn Stream.sample(self: Stream) !alloc -> Vec(i64) { self._heap.map(|p| p.value) }
+
+/// Empirical inverse CDF. Rank error about 3.1 percentage points at 95% confidence for a full sample.
+/// Empty stream or invalid probability gives none.
+pub fn Stream.quantile(self: Stream, p: f64) !alloc -> Option(i64) {
+    if !p.is_finite() || p < 0.0 || p > 1.0 || self._heap.len() == 0 { return .none }
+    let a = self.sample()
+    a.sort()
+    let j = (p * a.len().to_f64()).ceil().to_i64()
+    a.get(if j == 0 { 0 } else { j - 1 })
+}
+
+/// Combine disjoint streams. Use independent seeds with nonoverlapping counter ranges.
+pub fn Stream.join(mut self: Stream, b: Stream) !alloc -> Result(unit, SketchError) {
+    if b._n > LIMIT - self._n { return .err(SketchError { message: "stream full" }) }
+    for i, x in b._bits { self._bits[i] = self._bits[i] | x }
+    for i, x in b._rank { if x > self._rank[i] { self._rank[i] = x } }
+    for i, x in b._counts { self._counts[i] += x }
+    for p in b._heap { offer(mut self._heap, p) }
+    self._n += b._n
+    .ok
+}
+
+/// Version 1 little-endian snapshot, including the sampling counter.
+pub fn Stream.save(self: Stream) !alloc -> Vec(u8) {
+    let out: Vec(u8) = [83, 81, 1]
+    bytes.put_u64_le(mut out, self._seed)
+    bytes.put_u64_le(mut out, self._n.to_u64())
+    out.extend(self._rank)
+    for x in self._bits { bytes.put_u64_le(mut out, x) }
+    for x in self._counts { bytes.put_u64_le(mut out, x.to_u64()) }
+    for p in self._heap {
+        bytes.put_u64_le(mut out, p.priority)
+        bytes.put_u64_le(mut out, p.value.wrap_u64())
+    }
+    out
+}
+
+/// Restore save output. Checks shape and numeric limits, not authenticity.
+pub fn load(data: Vec(u8)) !alloc -> Result(Stream, SketchError) {
+    let bad = SketchError { message: "invalid sketch snapshot" }
+    let base = 19 + 1024 + 8 * (2048 + 10240)
+    if data.len() < base || !bytes.starts_with(data, [83, 81, 1]) { return .err(bad) }
+    let n = (bytes.read_u64_le(data, 11) ?? 0).wrap_i64()
+    if n < 0 || n > LIMIT { return .err(bad) }
+    let k = if n < K { n } else { K }
+    if data.len() != base + 16 * k { return .err(bad) }
+    let s = new(bytes.read_u64_le(data, 3) ?? 0)
+    s._n = n
+    s._rank = data[19..1043]
+    for r in s._rank { if r > 55 { return .err(bad) } }
+    let pos = 1043
+    for i in 0..2048 {
+        s._bits[i] = bytes.read_u64_le(data, pos) ?? 0
+        pos += 8
+    }
+    for i in 0..10240 {
+        let x = (bytes.read_u64_le(data, pos) ?? 0).wrap_i64()
+        if x < 0 || x > n { return .err(bad) }
+        s._counts[i] = x
+        pos += 8
+    }
+    for _ in 0..k {
+        let priority = bytes.read_u64_le(data, pos) ?? 0
+        let value = (bytes.read_u64_le(data, pos + 8) ?? 0).wrap_i64()
+        offer(mut s._heap, Pick { priority, value })
+        pos += 16
+    }
+    .ok(s)
+}
+
+test "observed errors after merge" {
+    let a = new(42)
+    let b = new(1000000)
+    for i in 0..10000 {
+        if i % 2 == 0 { a.add(i)? } else { b.add(i)? }
+    }
+    a.join(load(b.save())?)?
+    let fp = 0
+    let over = 0
+    for i in 0..10000 {
+        assert(a.has(i))
+        if a.has(i + 10000) { fp += 1 }
+        let f = a.frequency(i)
+        assert(f >= 1)
+        if f > 14 { over += 1 }
+    }
+    assert(fp < 100 && over < 68)
+    assert((a.distinct() - 10000.0).abs() < 1000.0)
+    let below = a.sample().filter(|x| x < 5000).len()
+    assert((below - 1024).abs() < 90)
+    assert(((a.quantile(0.5) ?? 0) - 5000).abs() < 310)
+}
+
+test "invalid snapshot" (data: Vec(u8)) {
+    if let .ok(s) = load(data) { assert_eq(load(s.save())?.save(), s.save()) }
+}

@@ -1,0 +1,185 @@
+/// Ordered maps and sets using AVL trees (Adelson-Velsky and Landis).
+/// With `import "std/ordered"`, `let ids = ordered.set<i64>()` creates an empty set.
+/// Point operations take logarithmic time and share unchanged branches.
+/// Keys must have a total order (no NaNs).
+
+//! Persistent AVL trees.
+enum Tree(K, V) { empty, node(K, V, i64, Tree(K, V), Tree(K, V)) }
+
+/// An ordered dictionary. Construct with ordered.map<K,V>().
+pub struct Map(K, V) { _root: Tree(K, V) = .empty }
+
+/// An empty map.
+pub fn map<K: Ord, V>() -> Map(K, V) { Map {} }
+
+fn height<K, V>(t: Tree(K, V)) -> i64 ensures 0 <= result && result <= 100 {
+    match t { .empty => 0, .node(_, _, h, _, _) => h }
+}
+
+fn node<K, V>(k: K, v: V, l: Tree(K, V), r: Tree(K, V)) !alloc -> Tree(K, V) {
+    let a = height(l)
+    let b = height(r)
+    .node(k, v, 1 + if a > b { a } else { b }, l, r)
+}
+
+// One child may have grown or shrunk by one level.
+fn balance<K, V>(k: K, v: V, l: Tree(K, V), r: Tree(K, V)) !alloc -> Tree(K, V) {
+    let d = height(l) - height(r)
+    if d > 1 {
+        if let .node(x, y, _, a, b) = l {
+            if height(a) < height(b) {
+                if let .node(p, q, _, c, e) = b { return node(p, q, node(x, y, a, c), node(k, v, e, r)) }
+            }
+            return node(x, y, a, node(k, v, b, r))
+        }
+    } else if d < -1 {
+        if let .node(x, y, _, a, b) = r {
+            if height(a) > height(b) {
+                if let .node(p, q, _, c, e) = a { return node(p, q, node(k, v, l, c), node(x, y, e, b)) }
+            }
+            return node(x, y, node(k, v, l, a), b)
+        }
+    }
+    node(k, v, l, r)
+}
+
+fn change<K: Ord, V>(t: Tree(K, V), key: K, value: Option(V)) !alloc -> Tree(K, V) {
+    let .node(k, v, _, l, r) = t else {
+        if let .some(x) = value { return node(key, x, t, t) }
+        return t
+    }
+    if key < k { return balance(k, v, change(l, key, value), r) }
+    if key > k { return balance(k, v, l, change(r, key, value)) }
+    if let .some(x) = value { return node(k, x, l, r) }
+    if height(l) == 0 { return r }
+    let next = r
+    while let .node(a, b, _, left, _) = next {
+        if height(left) == 0 { return balance(a, b, l, change(r, a, .none)) }
+        next = left
+    }
+    l
+}
+
+/// Insert or replace.
+pub fn Map.put<K: Ord, V>(mut self: Map(K, V), key: K, value: V) !alloc {
+    self._root = change(self._root, key, .some(value))
+}
+
+/// Remove if present.
+pub fn Map.remove<K: Ord, V>(mut self: Map(K, V), key: K) !alloc {
+    self._root = change(self._root, key, .none)
+}
+
+/// Look up a key.
+pub fn Map.get<K: Ord, V>(self: Map(K, V), key: K) -> Option(V) {
+    let t = self._root
+    while let .node(k, v, _, l, r) = t {
+        if key < k { t = l } else if key > k { t = r } else { return .some(v) }
+    }
+    .none
+}
+
+fn bound<K: Ord, V>(root: Tree(K, V), after: Option(K), last: bool) -> Option(K) {
+    let t = root
+    let best: Option(K) = .none
+    while let .node(k, _, _, l, r) = t {
+        if let .some(x) = after && k <= x {
+            t = r
+            continue
+        }
+        best = .some(k)
+        t = if last { r } else { l }
+    }
+    best
+}
+
+/// Least key, if any.
+pub fn Map.first<K: Ord, V>(self: Map(K, V)) -> Option(K) { bound(self._root, .none, false) }
+
+/// Greatest key, if any.
+pub fn Map.last<K: Ord, V>(self: Map(K, V)) -> Option(K) { bound(self._root, .none, true) }
+
+/// Least key strictly greater than x, even when x is absent.
+pub fn Map.after<K: Ord, V>(self: Map(K, V), x: K) -> Option(K) { bound(self._root, .some(x), false) }
+
+fn walk<K: Ord, V>(t: Tree(K, V), lo: Option(K), hi: Option(K), mut out: Vec(K)) !alloc {
+    let .node(k, _, _, l, r) = t else { return }
+    if let .some(a) = lo && k < a {
+        walk(r, lo, hi, mut out)
+        return
+    }
+    if let .some(b) = hi && k >= b {
+        walk(l, lo, hi, mut out)
+        return
+    }
+    walk(l, lo, hi, mut out)
+    out.push(k)
+    walk(r, lo, hi, mut out)
+}
+
+/// Keys in ascending order, in linear time.
+pub fn Map.keys<K: Ord, V>(self: Map(K, V)) !alloc -> Vec(K) {
+    let out: Vec(K) = []
+    walk(self._root, .none, .none, mut out)
+    out
+}
+
+/// Keys from lo inclusive to hi exclusive.
+pub fn Map.range<K: Ord, V>(self: Map(K, V), lo: K, hi: K) !alloc -> Vec(K) {
+    let out: Vec(K) = []
+    walk(self._root, .some(lo), .some(hi), mut out)
+    out
+}
+
+/// An ordered collection of distinct keys.
+pub struct Set(K) { _map: Map(K, bool) }
+
+/// An empty set.
+pub fn set<K: Ord>() -> Set(K) { Set { _map: map<K, bool>() } }
+
+/// Insert a key once.
+pub fn Set.add<K: Ord>(mut self: Set(K), x: K) !alloc { self._map.put(x, true) }
+
+/// Membership.
+pub fn Set.has<K: Ord>(self: Set(K), x: K) -> bool { self._map.get(x) ?? false }
+
+/// Remove if present.
+pub fn Set.remove<K: Ord>(mut self: Set(K), x: K) !alloc { self._map.remove(x) }
+
+/// Least key.
+pub fn Set.first<K: Ord>(self: Set(K)) -> Option(K) { self._map.first() }
+
+/// Greatest key.
+pub fn Set.last<K: Ord>(self: Set(K)) -> Option(K) { self._map.last() }
+
+/// Least key strictly greater than x.
+pub fn Set.after<K: Ord>(self: Set(K), x: K) -> Option(K) { self._map.after(x) }
+
+/// All keys in ascending order.
+pub fn Set.keys<K: Ord>(self: Set(K)) !alloc -> Vec(K) { self._map.keys() }
+
+/// Keys in ascending order in [lo, hi).
+pub fn Set.range<K: Ord>(self: Set(K), lo: K, hi: K) !alloc -> Vec(K) { self._map.range(lo, hi) }
+
+test "persistent rotations" {
+    let m = map<i64, str>()
+    for i in 0..1000 { m.put(i, "a") }
+    let old_map = m
+    for i in 0..500 { m.remove(i * 2) }
+    m.put(3, "b")
+    assert_eq(old_map.get(3), .some("a"))
+    assert_eq(m.get(3), .some("b"))
+    assert_eq(m.first(), .some(1))
+    assert_eq(m.last(), .some(999))
+    assert_eq(m.after(3), .some(5))
+    assert_eq(m.range(2, 7), [3, 5])
+    assert(height(m._root) < 15)
+}
+
+test "distinct" (xs: Vec(i64)) {
+    let s = set<i64>()
+    for x in xs { s.add(x) }
+    for x in xs { assert(s.has(x)) }
+    for x in xs { s.remove(x) }
+    assert_eq(s.keys(), [])
+}

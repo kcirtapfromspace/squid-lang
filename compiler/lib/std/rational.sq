@@ -1,0 +1,79 @@
+/// Exact fractions in lowest terms by Euclid's algorithm.
+/// With `import "std/rational"`, `let half = rational.parse("2/4")?` gives 1/2.
+/// Accepts signed decimal integers and ratios only.
+
+//! Rational arithmetic.
+import "std/bigint"
+
+/// Bad syntax or a zero denominator.
+pub struct FractionError { message: str }
+
+/// Diagnostic.
+pub fn FractionError.show(self: FractionError) -> str { self.message }
+
+/// A reduced fraction with positive denominator.
+pub struct Fraction { _n: bigint.Int, _d: bigint.Int }
+
+/// Numerator including sign.
+pub fn Fraction.num(self: Fraction) -> bigint.Int { self._n }
+
+/// Positive denominator.
+pub fn Fraction.den(self: Fraction) -> bigint.Int { self._d }
+
+fn reduce(a: bigint.Int, b: bigint.Int) !alloc -> Fraction requires b.sign() != 0 {
+    let g = a.gcd(b)
+    if b.sign() < 0 { g = g.neg() }
+    let .ok(n) = a.divmod(g) else { return Fraction { _n: a, _d: b } }
+    let .ok(d) = b.divmod(g) else { return Fraction { _n: a, _d: b } }
+    Fraction { _n: n.q, _d: d.q }
+}
+
+/// Construct and reduce a ratio.
+pub fn new(a: bigint.Int, b: bigint.Int) !alloc -> Result(Fraction, FractionError) {
+    if b.sign() == 0 { return .err(FractionError { message: "zero denominator" }) }
+    .ok(reduce(a, b))
+}
+
+/// Parse n or n/d without spaces.
+pub fn parse(text: str) !alloc -> Result(Fraction, FractionError) {
+    let p = text.split("/")
+    let bad = FractionError { message: "expected n or n/d" }
+    if p.len() < 1 || p.len() > 2 { return .err(bad) }
+    let .ok(a) = bigint.parse(p[0]) else { return .err(bad) }
+    let .ok(b) = bigint.parse(p.get(1) ?? "1") else { return .err(bad) }
+    new(a, b)
+}
+
+/// Decimal n/d, omitting /1.
+pub fn Fraction.show(self: Fraction) !alloc -> str {
+    if self._d.show() == "1" { return self._n.show() }
+    "${self._n}/${self._d}"
+}
+/// Compare as -1, 0 or 1.
+pub fn Fraction.cmp(self: Fraction, b: Fraction) !alloc -> i64 { self._n.mul(b._d).cmp(b._n.mul(self._d)) }
+
+/// Additive inverse.
+pub fn Fraction.neg(self: Fraction) -> Fraction { Fraction { _n: self._n.neg(), _d: self._d } }
+
+/// Sum.
+pub fn Fraction.add(self: Fraction, b: Fraction) !alloc -> Fraction {
+    reduce(self._n.mul(b._d).add(b._n.mul(self._d)), self._d.mul(b._d))
+}
+/// Difference.
+pub fn Fraction.sub(self: Fraction, b: Fraction) !alloc -> Fraction { self.add(b.neg()) }
+
+/// Product.
+pub fn Fraction.mul(self: Fraction, b: Fraction) !alloc -> Fraction { reduce(self._n.mul(b._n), self._d.mul(b._d)) }
+
+/// Quotient. Rejects division by zero.
+pub fn Fraction.div(self: Fraction, b: Fraction) !alloc -> Result(Fraction, FractionError) { new(self._n.mul(b._d), self._d.mul(b._n)) }
+
+test "normalize" {
+    assert_eq(parse("-4/-6")?.show(), "2/3")
+    assert_eq(parse("0/-4")?.show(), "0")
+    if let .ok(_) = parse("1/0") { assert(false) }
+}
+
+test "round trip" (text: str) {
+    if let .ok(x) = parse(text) { assert_eq(parse(x.show())?, x) }
+}

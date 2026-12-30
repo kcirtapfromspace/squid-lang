@@ -1,0 +1,305 @@
+/// Signed integers with little-endian base 10^9 limbs (Knuth TAOCP 4.3.1, Karatsuba).
+/// With `import "std/bigint"`, `let n = bigint.parse("-123")?` reads a decimal.
+/// Division and right shift truncate toward zero. Variable time. No separators, whitespace or prefixes.
+
+//! Arbitrary precision integers.
+const B = 1000000000
+const CUT = 64
+
+/// Invalid text, divisor, modulus or expansion.
+pub struct IntError { message: str }
+
+/// Diagnostic.
+pub fn IntError.show(self: IntError) -> str { self.message }
+
+/// Canonical integer. Empty limbs mean zero.
+pub struct Int { _d: Vec(i64) = [], _neg: bool = false }
+
+fn trim(mut d: Vec(i64)) !alloc {
+    while d.last() == .some(0) { let _ = d.pop() }
+}
+
+fn signed(d: Vec(i64), neg: bool) -> Int { Int { _d: d, _neg: neg && d.len() > 0 } }
+
+/// Zero, positive or negative as 0, 1 or -1.
+pub fn Int.sign(self: Int) -> i64 {
+    if self._neg { -1 } else if self._d.len() == 0 { 0 } else { 1 }
+}
+/// Absolute value.
+pub fn Int.abs(self: Int) -> Int { signed(self._d, false) }
+
+/// Additive inverse.
+pub fn Int.neg(self: Int) -> Int { signed(self._d, !self._neg) }
+
+/// Compare as -1, 0 or 1.
+pub fn Int.cmp(self: Int, b: Int) -> i64 {
+    let s = self.sign()
+    if s != b.sign() { return if s < b.sign() { -1 } else { 1 } }
+    let i = self._d.len()
+    if i != b._d.len() { return if i < b._d.len() { -s } else { s } }
+    while i > 0 {
+        i -= 1
+        if self._d[i] != b._d[i] { return if self._d[i] < b._d[i] { -s } else { s } }
+    }
+    0
+}
+
+fn plus(mut d: Vec(i64), x: Vec(i64), offset: i64, factor: i64) !alloc {
+    let carry = 0
+    let j = 0
+    while j < x.len() || carry != 0 {
+        let i = j + offset
+        if i == d.len() { d.push(0) }
+        let v = d[i] + (x.get(j) ?? 0) * factor + carry
+        if v < 0 {
+            d[i] = v + B
+            carry = -1
+        } else {
+            d[i] = v % B
+            carry = v / B
+        }
+        j += 1
+    }
+}
+
+/// Sum.
+pub fn Int.add(self: Int, b: Int) !alloc -> Int {
+    if self.abs().cmp(b.abs()) < 0 { return b.add(self) }
+    let d = self._d
+    plus(mut d, b._d, 0, if self._neg == b._neg { 1 } else { -1 })
+    trim(mut d)
+    signed(d, self._neg)
+}
+/// Difference.
+pub fn Int.sub(self: Int, b: Int) !alloc -> Int { self.add(b.neg()) }
+
+fn part(d: Vec(i64), lo: i64, hi: i64) !alloc -> Int requires 0 <= lo && lo <= hi && hi <= d.len() {
+    let a = d[lo..hi]
+    trim(mut a)
+    signed(a, false)
+}
+
+/// Product. Balanced large operands use Karatsuba.
+pub fn Int.mul(self: Int, b: Int) !alloc -> Int {
+    let n = self._d.len()
+    let m = b._d.len()
+    if n < m { return b.mul(self) }
+    if m == 0 { return Int {} }
+    let d: Vec(i64) = []
+    let h = n / 2
+    if m < CUT || h >= m {
+        for j, x in b._d { plus(mut d, self._d, j, x) }
+    } else {
+        let a0 = part(self._d, 0, h)
+        let a1 = part(self._d, h, n)
+        let b0 = part(b._d, 0, h)
+        let b1 = part(b._d, h, m)
+        let lo = a0.mul(b0)
+        let hi = a1.mul(b1)
+        let middle = a0.add(a1).mul(b0.add(b1)).sub(lo).sub(hi)
+        plus(mut d, lo._d, 0, 1)
+        while d.len() < h { d.push(0) }
+        plus(mut d, middle._d, h, 1)
+        while d.len() < 2 * h { d.push(0) }
+        plus(mut d, hi._d, 2 * h, 1)
+    }
+    trim(mut d)
+    signed(d, self._neg != b._neg)
+}
+
+fn scale(mut d: Vec(i64), factor: i64, extra: i64) !alloc {
+    let c = extra
+    for i in 0..d.len() {
+        let v = d[i] * factor + c
+        d[i] = v % B
+        c = v / B
+    }
+    if c > 0 { d.push(c) }
+}
+
+fn small(mut d: Vec(i64), divisor: i64) !alloc -> i64 requires divisor > 0 && divisor <= 1000000000 {
+    let c = 0
+    let i = d.len()
+    while i > 0 invariant 0 <= c && c < divisor {
+        i -= 1
+        let v = c * B + d[i]
+        d[i] = v / divisor
+        c = v % divisor
+    }
+    trim(mut d)
+    c
+}
+
+/// Quotient and remainder, with |r| < |divisor| and r having the dividend's sign or zero.
+pub struct Division { q: Int, r: Int }
+
+/// Divide once for both answers. Zero divisor is an error.
+pub fn Int.divmod(self: Int, b: Int) !alloc -> Result(Division, IntError) {
+    let n = b._d.len()
+    if n == 0 { return .err(IntError { message: "division by zero" }) }
+    if self._d.len() < n { return .ok(Division { q: Int {}, r: self }) }
+    let u = self._d
+    let v = b._d
+    let q: Vec(i64) = []
+    // Normalize so a two-limb estimate overshoots by at most two.
+    let f = B / (v[n - 1] + 1)
+    let j = u.len() - n + 1
+    scale(mut u, f, 0)
+    scale(mut v, f, 0)
+    u.push(0)
+    while j > 0 {
+        j -= 1
+        let top = j + n
+        let digit = (u[top] * B + u[top - 1]) / v[n - 1]
+        if digit >= B { digit = B - 1 }
+        let borrow = 0
+        for i, x in v {
+            let z = x * digit + borrow
+            let diff = u[i + j] - z % B
+            borrow = z / B
+            if diff < 0 {
+                borrow += 1
+                u[i + j] = diff + B
+            } else { u[i + j] = diff }
+        }
+        u[top] -= borrow
+        while u[top] < 0 {
+            digit -= 1
+            let carry = 0
+            for i, x in v {
+                let z = u[i + j] + x + carry
+                u[i + j] = z % B
+                carry = z / B
+            }
+            u[top] += carry
+        }
+        q.push(digit)
+    }
+    q.reverse()
+    trim(mut q)
+    let _ = small(mut u, f)
+    .ok(Division { q: signed(q, self._neg != b._neg), r: signed(u, self._neg) })
+}
+
+/// Greatest common divisor, nonnegative. gcd(0,0) is zero.
+pub fn Int.gcd(self: Int, b: Int) !alloc -> Int {
+    let x = self.abs()
+    let y = b.abs()
+    while y.sign() != 0 {
+        let .ok(d) = x.divmod(y) else { break }
+        x = y
+        y = d.r
+    }
+    x
+}
+
+/// Decimal with optional leading + or -.
+pub fn parse(text: str) !alloc -> Result(Int, IntError) { read(text, false) }
+
+/// Hexadecimal with optional leading + or -, no 0x.
+pub fn from_hex(text: str) !alloc -> Result(Int, IntError) { read(text, true) }
+
+fn read(text: str, hex: bool) !alloc -> Result(Int, IntError) {
+    let neg = text.starts_with("-")
+    let start = if neg || text.starts_with("+") { 1 } else { 0 }
+    let bad = IntError { message: "expected digits" }
+    if start >= text.len() { return .err(bad) }
+    let d: Vec(i64) = []
+    let value = 0
+    let width = if hex { 7 } else { 9 }
+    for i in start..text.len() invariant 0 <= value && value < 1000000000 {
+        let c = text.byte(i).to_i64()
+        if c >= 48 && c <= 57 { value = value * (if hex { 16 } else { 10 }) + c - 48 }
+        else if hex && (c | 32) >= 97 && (c | 32) <= 102 { value = value * 16 + (c | 32) - 87 }
+        else { return .err(bad) }
+        if (text.len() - i - 1) % width == 0 {
+            if hex { scale(mut d, 268435456, value) } else { d.push(value) }
+            value = 0
+        }
+    }
+    if !hex { d.reverse() }
+    trim(mut d)
+    .ok(signed(d, neg))
+}
+
+/// Decimal without leading zeros.
+pub fn Int.show(self: Int) !alloc -> str {
+    let out = if self._neg { "-" } else { "" }
+    let i = self._d.len()
+    if i == 0 { return "0" }
+    while i > 0 {
+        i -= 1
+        let x = self._d[i]
+        out += "${x}".pad_start(if i == self._d.len() - 1 { 1 } else { 9 }, "0")
+    }
+    out
+}
+
+/// Lowercase hexadecimal without prefix.
+pub fn Int.hex(self: Int) !alloc -> str {
+    let d = self._d
+    if d.len() == 0 { return "0" }
+    let parts: Vec(str) = []
+    while d.len() > 0 {
+        let x = small(mut d, 268435456)
+        parts.push(x.to_u64().to_hex().pad_start(if d.len() == 0 { 1 } else { 7 }, "0"))
+    }
+    parts.reverse()
+    (if self._neg { "-" } else { "" }) + parts.join("")
+}
+
+/// Nonnegative exponent. Require 9 times limb count times exponent <= 1,000,000 and exponent <= 1,000,000. 0^0 is 1.
+pub fn Int.pow(self: Int, e: i64) !alloc -> Result(Int, IntError) {
+    if e < 0 || e > 1000000 || (e > 0 && self._d.len() > 1000000 / e / 9) { return .err(IntError { message: "power too large or negative" }) }
+    let x = self
+    let n = e
+    let y = Int { _d: [1] }
+    while n > 0 {
+        if n % 2 == 1 { y = y.mul(x) }
+        n /= 2
+        if n > 0 { x = x.mul(x) }
+    }
+    .ok(y)
+}
+
+/// Nonnegative arbitrary exponent and positive modulus. Returns a nonnegative residue.
+pub fn Int.pow_mod(self: Int, e: Int, m: Int) !alloc -> Result(Int, IntError) {
+    if e._neg || m.sign() <= 0 { return .err(IntError { message: "expected nonnegative exponent and positive modulus" }) }
+    let x = self.divmod(m)?.r
+    if x._neg { x = x.add(m) }
+    let n = e._d
+    let y = Int { _d: [1] }.divmod(m)?.r
+    while n.len() > 0 {
+        if small(mut n, 2) == 1 { y = y.mul(x).divmod(m)?.r }
+        if n.len() > 0 { x = x.mul(x).divmod(m)?.r }
+    }
+    .ok(y)
+}
+
+/// Multiply by 2^bits. Negative counts divide toward zero. At most one million bits either way.
+pub fn Int.shift(self: Int, bits: i64) !alloc -> Result(Int, IntError) {
+    if bits < -1000000 || bits > 1000000 { return .err(IntError { message: "shift too large" }) }
+    let k = bits.abs()
+    let d = self._d
+    while k > 0 && d.len() > 0 {
+        let step = if k > 29 { 29 } else { k }
+        if bits > 0 { scale(mut d, 1 << step, 0) } else { let _ = small(mut d, 1 << step) }
+        k -= step
+    }
+    .ok(signed(d, self._neg))
+}
+
+test "signs" {
+    let a = parse("-31")?
+    let b = from_hex("F")?
+    assert_eq(a.divmod(b)?.r.show(), "-1")
+    assert_eq(a.shift(-1)?.show(), "-15")
+    assert_eq(a.pow_mod(b, b)?.show(), "14")
+    assert_eq(b.pow(2)?.show(), "225")
+    assert_eq(a.gcd(b).show(), "1")
+}
+
+test "read arbitrary text" (s: str) {
+    if let .ok(n) = parse(s) { assert_eq(from_hex(n.hex())?, n) }
+    if let .ok(n) = from_hex(s) { assert_eq(parse(n.show())?, n) }
+}
