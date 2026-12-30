@@ -2,6 +2,7 @@
 """std/regex against Python's re: random patterns on random texts must give the same matches and groups.
 
     tests/regex.py [COUNT] [SEED]
+    tests/regex.py 200000 1 --old tmp/old.sq
 """
 import json, os, pathlib, random, re, subprocess, sys, tempfile
 
@@ -70,6 +71,58 @@ def expected(p, flags, text):
     return out
 
 
+def compare_old(path, count, seed):
+    """Compare every match (including absent groups) and the span-only operations."""
+    program = PROGRAM[:PROGRAM.index("fn main")].replace('import "std/regex"', 'import "std/regex"\nimport "./old"') + '''
+fn main() !io !alloc -> Result(unit) {
+    for i, case in json.decode<Vec(Case)>(io.read_all())? {
+        let a = old.compile(case.pattern)?
+        let b = regex.compile(case.pattern)?
+        let s = case.text
+        let before = a.find_all(s).map(|m| Found { start: m.start, end: m.end, groups: m.groups })
+        let after = b.find_all(s).map(|m| Found { start: m.start, end: m.end, groups: m.groups })
+        if before != after || a.matches(s) != b.matches(s) || a.replace(s, "!") != b.replace(s, "!") || a.split(s) != b.split(s) {
+            print("${i}")
+        }
+    }
+    .ok
+}
+'''
+    r = random.Random(seed)
+    atoms = ["a", "b", "[ab]", "[a-c]", r"\d", r"\w", "c"]
+    with tempfile.TemporaryDirectory() as d:
+        folder = pathlib.Path(d)
+        (folder / "old.sq").write_bytes(pathlib.Path(path).read_bytes())
+        src, binary = folder / "compare.sq", folder / "compare"
+        src.write_text(program)
+        subprocess.run([SQUIDC, "fix", src], check=True)
+        subprocess.run([SQUIDC, "build", "--release", src, "-o", binary], check=True)
+        for base in range(0, count, 1000):
+            cases = []
+            for i in range(base, min(count, base + 1000)):
+                flags = "".join(f for f in "ims" if r.random() < 0.2)
+                if i % 4 == 0:
+                    p = "|".join("".join(r.choices(atoms, k=r.randint(1, 10))) for _ in range(r.randint(1, 4)))
+                elif i % 4 == 1:
+                    p = r.choice([r"a[^b]*b|b", r"a[^a]+a", r"a.*\n|\n", r"[ab]+", r"\w+@\w+", r"[ab]+a", r"a[^b]+b", r"a[^a]+a|a"])
+                else:
+                    p, _ = pattern(r, 2)
+                    if i % 7 == 0:
+                        p = "(?<name>" + p + ")*?" + r.choice(["", "|", r"\u0061", r"\x{62}", r"\u{1F991}", r"\0", r"\t\r\f\v"])
+                size = 4100 if i % 500 == 0 else r.randint(64, 110) if i % 4 < 2 else r.randint(0, 24)
+                text = "".join(r.choices("aaabbbcABé🦑ü1 -.@\n\0", k=size))
+                cases.append(dict(pattern=(f"(?{flags})" if flags else "") + p, text=text))
+            output = subprocess.check_output([binary], input=json.dumps(cases), text=True)
+            if output:
+                sys.exit(f"mismatch at batch {base}: {cases[int(output.splitlines()[0])]}")
+    print(f"{count} pairs equal to {path}")
+
+
+if "--old" in sys.argv:
+    compare_old(sys.argv[sys.argv.index("--old") + 1], int(sys.argv[1]), int(sys.argv[2]))
+    sys.exit(0)
+
+
 count, seed = int((sys.argv[1:] or [4000])[0]), int((sys.argv[2:] or [1])[0])
 r = random.Random(seed)
 cases, wants = [], []
@@ -78,6 +131,10 @@ for _ in range(count):
     p, _ = pattern(r, 3)
     # Before 3.14 Python's \B did not match in an empty text.
     text = "".join(r.choice("aaabbbcABé🦑ü1 -.\n") for _ in range(r.randint(1 if "\\B" in p else 0, 14)))
+    # Exercise the multi-byte scan as well as the short-text VM.
+    if len(cases) % 20 == 0:
+        p = r.choice(["ab|a|bc", "a|ab|bc", "[a-c]+", "a[^b]*b|b", "a[^a]+a", "b[ac]a|c[ab]b"])
+        text = (text + "abé🦑") * (350 if len(cases) % 500 == 0 else 8)
     cases.append({"pattern": (f"(?{flags})" if flags else "") + p, "text": text})
     wants.append(expected(p, flags, text))
 with tempfile.TemporaryDirectory() as d:
