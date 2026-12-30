@@ -373,7 +373,7 @@ const App = struct {
                 } else |_| {}
                 argv.append(app.a, bin) catch unreachable;
                 argv.appendSlice(app.a, app.rest) catch unreachable;
-                app.runWasmtime(argv.items);
+                app.runWasmtime(argv.items, bin);
             }
             if (app.findInPath("node") != null) {
                 const cache = app.cacheDir();
@@ -396,20 +396,22 @@ const App = struct {
     }
 
     /// Leaves out what wasmtime says after a trap of the program, which has said why and where itself.
-    fn runWasmtime(app: *App, argv: []const []const u8) noreturn {
+    fn runWasmtime(app: *App, argv: []const []const u8, bin: []const u8) noreturn {
         var child = std.process.spawn(app.io, .{ .argv = argv, .stdin = .inherit, .stdout = .inherit, .stderr = .pipe }) catch |e| fatal("cannot start wasmtime: {t}", .{e});
         Stop.with(child.id.?);
-        const marker = "Error: failed to run main module ";
-        // Everything goes out as it comes, up to where wasmtime may have begun to speak.
+        const marker = app.diags.print("Error: failed to run main module `{s}`", .{bin});
+        // Everything goes out as it comes, up to where wasmtime may have begun to speak. It says little, and
+        // nothing after that. So if much more comes, that was the program.
         var held: std.ArrayList(u8) = .empty;
         var tmp: [4096]u8 = undefined;
         var r = child.stderr.?.readerStreaming(app.io, &tmp);
         while (r.interface.peekGreedy(1)) |new| {
             held.appendSlice(app.a, new) catch unreachable;
             r.interface.tossBuffered();
-            const keep = std.mem.indexOf(u8, held.items, marker) orelse for (0..held.items.len) |i| {
+            var keep = std.mem.lastIndexOf(u8, held.items, marker) orelse for (held.items.len -| marker.len..held.items.len) |i| {
                 if (std.mem.startsWith(u8, marker, held.items[i..])) break i;
             } else held.items.len;
+            if (held.items.len - keep > 1 << 16) keep = held.items.len;
             Io.File.stderr().writeStreamingAll(app.io, held.items[0..keep]) catch {};
             held.replaceRangeAssumeCapacity(0, keep, "");
         } else |_| {}
@@ -510,7 +512,7 @@ const App = struct {
         const used: usize = if (n == 16) @intCast(@max(0, @min(1 << 28, std.mem.bytesToValue(i64, head[8..16])))) else 0;
         const data = try app.a.alignedAlloc(u8, .@"8", used);
         _ = d.readPositionalAll(app.io, data, 0) catch 0;
-        var p: profile.Profile = .{ .a = app.a, .io = app.io, .names = &app.names, .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")) };
+        var p: profile.Profile = .{ .a = app.a, .io = app.io, .names = &app.names, .header = @intCast(std.mem.count(u8, project.runtime_h, "\n")), .want_folded = app.folded != null };
         const read = p.read(data, bin, addresses);
         app.remove(addresses);
         read catch |e| switch (e) {

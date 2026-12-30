@@ -199,11 +199,10 @@ static int64_t sqx_ws__flags(SqHandle *h) {
     return f;
 }
 
-static bool sqx_ws__mark_close_sent(SqHandle *h) {
+/// The time limit of this call of `receive` is over.
+static bool sqx_ws__late(SqHandle *h) {
     WsConn *c = (void *)h;
-    int64_t none = 0;
-    atomic_compare_exchange_strong(&c->close_at, &none, ws_now()); // First, as others look at it only after that.
-    return !atomic_exchange(&c->close_sent, true);
+    return c->read_until && ws_now() >= c->read_until;
 }
 static void sqx_ws__mark_close_received(SqHandle *h) { ((WsConn *)h)->close_received = true; }
 static void sqx_ws__mark_failed(SqHandle *h) { ((WsConn *)h)->failed = true; }
@@ -231,7 +230,7 @@ static int64_t sqx_ws__buf_find_head(SqHandle *h, int64_t limit) {
     if (!have) return -1;
     const char *p = c->buf + c->at;
     for (int64_t i = 0; i + 4 <= have; i++) {
-        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i + 4;
+        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i + 4 > limit ? -2 : i + 4;
     }
     return have > limit ? -2 : -1;
 }
@@ -329,6 +328,8 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         int ms = c->timeout_ms;
         int64_t most = ms > 0 ? ms : c->ping_timeout_ms;
         int64_t until = c->write_until ? c->write_until : most ? moved + most : 0;
+        // Once a Close is due, nobody waits for ever for one who takes nothing: it may be all that is left to do.
+        if (!until && c->close_sent) until = (moved > c->close_at ? moved : c->close_at) + 10000;
         if (until && now >= until) {
             ws_set_err(err, "write timed out");
             return false;
@@ -337,9 +338,10 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         if (idle++ && c->kind == WS_TLS) poll(NULL, 0, 1);
         struct pollfd p = {c->fd, POLLOUT, 0};
         // It looks up now and then, to know when the other side took something last.
-        int64_t wait = until - now;
-        if (!c->write_until && wait > most / 8 + 1) wait = most / 8 + 1;
-        if (poll(&p, 1, until ? ws_poll_ms(wait) : -1) < 0 && errno != EINTR) {
+        int64_t wait = until ? until - now : 1000;
+        if (!c->write_until && most && wait > most / 8 + 1) wait = most / 8 + 1;
+        if (wait > 1000) wait = 1000; // Another thread may have closed.
+        if (poll(&p, 1, ws_poll_ms(wait)) < 0 && errno != EINTR) {
             ws_set_err(err, strerror(errno));
             return false;
         }
@@ -348,12 +350,13 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
 }
 
 /// Sends what is owed. Called under write_lock. Gives 1 when all is out, 0 if nothing can go now, or -1.
-static int ws_pay(WsConn *c, bool wait) {
+static int ws_pay(WsConn *c, bool wait, SqStr *err) {
     for (;;) {
         if (c->tail_at == c->tail_end) {
             pthread_mutex_lock(&c->owed_lock);
-            // After a Close, nothing else.
-            if (c->close_sent) c->owed_len[WS_PING] = c->owed_len[WS_PONG] = 0;
+            // Pings of the other side are answered until its Close has come, even after ours.
+            if (c->close_sent) c->owed_len[WS_PING] = 0;
+            if (c->close_received) c->owed_len[WS_PONG] = 0;
             int k = 0;
             while (k < 3 && !c->owed_len[k]) k++;
             if (k == 3) c->owes = false;
@@ -367,8 +370,8 @@ static int ws_pay(WsConn *c, bool wait) {
             if (k == 3) return 1;
         }
         int64_t n = c->tail_end - c->tail_at;
-        if (wait && !ws_write_bytes(c, c->tail + c->tail_at, n, NULL)) return -1;
-        if (!wait) n = ws_send_some(c, c->tail + c->tail_at, n, NULL);
+        if (wait && !ws_write_bytes(c, c->tail + c->tail_at, n, err)) return -1;
+        if (!wait) n = ws_send_some(c, c->tail + c->tail_at, n, err);
         if (n <= 0) return (int)n;
         c->tail_at += (int)n;
     }
@@ -378,7 +381,7 @@ static bool ws_try_pay(WsConn *c) {
     // Whoever has the lock looks again after giving it back. So nothing is left when this one cannot get it.
     int r = 1;
     while (c->owes && r > 0 && !pthread_mutex_trylock(&c->write_lock)) {
-        r = ws_pay(c, false);
+        r = ws_pay(c, false, NULL);
         if (r < 0) {
             c->broken = true;
             pthread_mutex_lock(&c->owed_lock);
@@ -391,18 +394,35 @@ static bool ws_try_pay(WsConn *c) {
     }
     return r == 0;
 }
-static void ws_owe(WsConn *c, int kind, const void *frame, int64_t n) {
-    if (n > (int64_t)sizeof c->owed[0]) return;
+/// False if that would be out of place by now. There is one Close, and no Ping after it.
+static bool ws_owe(WsConn *c, int kind, const void *frame, int64_t n) {
+    if (n > (int64_t)sizeof c->owed[0]) return false;
     pthread_mutex_lock(&c->owed_lock);
-    if (kind == WS_CLOSE || !c->close_sent) {
+    bool ok = kind == WS_PONG ? !c->close_received : !c->close_sent;
+    if (ok) {
         memcpy(c->owed[kind], frame, (size_t)n);
         c->owed_len[kind] = (int)n;
         c->owes = true;
+        if (kind == WS_CLOSE) {
+            c->close_at = ws_now(); // First, as others look at it only after that.
+            c->close_sent = true;
+        }
     }
     pthread_mutex_unlock(&c->owed_lock);
+    return ok;
 }
-static void ws_owe_1001(WsConn *c) {
-    if (sqx_ws__mark_close_sent(&c->h)) ws_owe(c, WS_CLOSE, "\x88\x02\x03\xe9", 4);
+static void ws_owe_1001(WsConn *c) { ws_owe(c, WS_CLOSE, "\x88\x02\x03\xe9", 4); }
+/// Sends the Close, after the message that another thread may be in the middle of. No new one can begin.
+static bool sqx_ws__send_close(SqHandle *h, SqVec *frame, SqStr *err) {
+    WsConn *c = (void *)h;
+    bool first = ws_owe(c, WS_CLOSE, frame->data, frame->len);
+    // If it was not the first, that one may still wait behind a message.
+    pthread_mutex_lock(&c->write_lock);
+    bool ok = ws_pay(c, true, err) > 0;
+    pthread_mutex_unlock(&c->write_lock);
+    if (ok) ws_try_pay(c);
+    else ws_conn_shutdown(c);
+    return ok || !first;
 }
 /// Only the latest one is needed, says the RFC.
 static void sqx_ws__pong(SqHandle *h, SqVec *frame) {
@@ -414,7 +434,7 @@ static void sqx_ws__write_unlock(SqHandle *h) {
     WsConn *c = (void *)h;
     bool ok = true;
     do {
-        if (c->owes) ok = ws_pay(c, true) > 0;
+        if (c->owes) ok = ws_pay(c, true, NULL) > 0;
         pthread_mutex_unlock(&c->write_lock);
         if (!ok) return ws_conn_shutdown(c);
     } while (c->owes && !pthread_mutex_trylock(&c->write_lock));
@@ -544,7 +564,7 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     WsConn *c = (void *)h;
     // The Close may still be owed, or wait behind the message of another thread.
     pthread_mutex_lock(&c->write_lock);
-    bool sent = !c->closed && !c->cut && ws_pay(c, true) > 0;
+    bool sent = !c->closed && !c->cut && ws_pay(c, true, NULL) > 0;
     if (sent) {
         pthread_mutex_lock(&c->io_lock);
         shutdown(c->fd, SHUT_WR);

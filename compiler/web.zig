@@ -119,6 +119,7 @@ pub fn classify(s: *Sema, fn_id: u32) Class {
     if (f.type_params.len > 0) {
         return .{ .skip = s.diags.print("`{s}` cannot be exported to JavaScript because it is generic", .{f.name}) };
     }
+    if (f.is_extern) return .{ .skip = s.diags.print("`{s}` cannot be exported to JavaScript because it is C code; wrap it in a `pub fn`", .{f.name}) };
     // `await load()` gives back an object with these functions, and JavaScript takes one with `then` for a promise.
     if (std.mem.eql(u8, f.name, "then")) return .{ .skip = "`then` cannot be exported to JavaScript because promises have a function with that name" };
     var params = s.arena.alloc(Param, f.params.len) catch @panic("out of memory");

@@ -153,7 +153,8 @@ pub fn json_text(status: i64, s: str) !alloc -> Reply {
 /// An empty reply with Location.
 pub fn redirect(status: i64, to: str) !alloc -> Reply { empty(status).with_header("Location", to) }
 
-/// A 101 Switching Protocols reply that hands the connection to a protocol handler.
+/// A 101 Switching Protocols reply that hands the connection to a protocol handler. It serves for one
+/// connection: whoever gets the same reply again gets a 500.
 pub fn upgrade(headers: Vec(Header), takeover: handle) -> Reply {
     Reply { status: 101, headers, _takeover: .some(takeover) }
 }

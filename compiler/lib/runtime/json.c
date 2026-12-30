@@ -137,8 +137,9 @@ static bool json_number(Json *j) {
 
 static int64_t json_token(Json *j) {
     if (j->cap == j->count) {
-        j->cap = j->cap ? j->cap * 2 : 16 + j->input.len / 16;
-        j->tokens = sq_realloc(j->tokens, j->cap * sizeof(JsonToken));
+        // The first guess is only that. A long text can be a single token.
+        j->cap = j->cap ? j->cap * 2 : 16 + (j->input.len < 1 << 24 ? j->input.len : 1 << 24) / 16;
+        j->tokens = sq_realloc_n(j->tokens, j->cap, sizeof(JsonToken));
     }
     int64_t i = j->count++;
     j->tokens[i] = (JsonToken){.at = j->pos, .next = i + 1};

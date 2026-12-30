@@ -116,7 +116,7 @@ makes the next one of its kind rarer, up to one in ten seconds.
 
 Every 50 ms a worker looks for others that have been busy for 20 ms, in a handler by now, and takes over their
 other connections. When the server stops, it still answers what has come, says `Connection: close`, and gives
-downloads and WebSockets ten seconds.
+downloads and WebSockets ten seconds. Then it cuts them off, even while a handler runs on, and begins no new one.
 
 `http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
 thread owns it. `std/ws` is built on that. A thread costs little while it waits: a thousand open sockets take

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import resource
 import select
+import shutil
 import signal
 import socket
 import struct
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 
 try:
     import ssl
@@ -39,12 +41,35 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
     let ping_every = (env.get("WS_PING_EVERY") ?? "30.0").to_f64() ?? 30.0
     let ping_timeout = (env.get("WS_PING_TIMEOUT") ?? "30.0").to_f64() ?? 30.0
     let max_msg = (env.get("WS_MAX_MSG") ?? "1048576").to_i64() ?? 1048576
-    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 4 })?
+    let threads = (env.get("WS_THREADS") ?? "4").to_i64() ?? 4
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads })?
+    let nothing: Option(http.Reply) = .none
+    let kept = task.Mutex.new(nothing)
     eprint(server.port())
     let ended = task.Mutex.new("")
     let limits = ws.Accept { max_message: max_msg, ping_every, ping_timeout }
     server.run(|req| match req.segments() {
         ["http"] => http.text(200, "ok")
+        ["busy"] => {
+            time.sleep(12.0)
+            http.text(200, "late")
+        }
+        ["note"] => {
+            print("noted")
+            http.text(200, "noted")
+        }
+        // Gives everybody the reply that was made for the first.
+        ["same"] => {
+            let old = kept.get()
+            if let .some(r) = old { return r }
+            let r = ws.accept(req, |socket| {
+                print("handler")
+                let _ = socket.receive()?
+                .ok
+            })
+            kept.set(.some(r))
+            r
+        }
         ["stop"] => {
             server.stop()
             http.text(200, "stopping")
@@ -303,6 +328,30 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
         let s = ws.connect(url)?
         s.close(1000, "")?
         print("${s.receive()} ${s.receive()}")
+        return .ok
+    }
+
+    // Short waits until something else comes than a time that is over.
+    if mode == "impatient" {
+        let s = ws.connect(url)?
+        s.set_timeout(0.2)?
+        let start = time.monotonic()
+        let r = s.receive()
+        let took = time.monotonic() - start
+        while let .err(e) = r {
+            if !e.timed_out { break }
+            r = s.receive()
+        }
+        print("${took < 0.5} ${r}")
+        return .ok
+    }
+
+    if mode == "blocked" {
+        let s = ws.connect(url)?
+        let sender = task.spawn(|| s.send("x".repeat(16000000)).is_ok())
+        let start = time.monotonic()
+        let r = s.receive()
+        print("${r} ${sender.join()} ${time.monotonic() - start}")
         return .ok
     }
 
@@ -908,8 +957,11 @@ def test_life_and_limits(server_bin: str):
                     want = b"\x03\xe8bye" if how == "close" else b"\x03\xe9"
                     assert (frame[2], frame[5]) == (8, want), (size, how, frame)
                     s.sendall(build_frame(8, want, mask_key=mk))
-                    rest = s.recv(100)
-                    assert not rest, (size, how, rest)
+                    # A Ping that came before this Close may still be answered, but no message follows.
+                    rest = b""
+                    while piece := s.recv(100):
+                        rest += piece
+                    assert rest in (b"", b"\x8a\x06second"), (size, how, rest)
             assert p.wait(timeout=5) == 0
 
     # The largest limit there is. The sum of two lengths must not go beyond it.
@@ -930,6 +982,68 @@ def test_life_and_limits(server_bin: str):
                 rest += s.recv(4 - len(rest)) or b"end!"
             assert rest == b"\x88\x02\x03\xe9", rest
         assert p.wait(timeout=5) == 0
+
+
+def test_long_handler_at_the_stop(server_bin: str):
+    """After ten seconds WebSockets are cut although a handler still runs, and no further handler begins."""
+    def ask(port, path):
+        c = socket.create_connection(("127.0.0.1", port), timeout=15)
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: local\r\n\r\n".encode())
+        return c
+
+    with run_server(server_bin, {"WS_THREADS": "1"}) as (p, port):
+        s = ws_handshake(port, "/echo")[0]
+        with s, ask(port, "/busy"):
+            time.sleep(0.2)
+            with ask(port, "/note") as waits:
+                time.sleep(0.1)
+                start = time.monotonic()
+                p.terminate()
+                expect_close_code(s, 1001)
+                s.settimeout(15)
+                assert not s.recv(1)
+                took = time.monotonic() - start
+                assert 9.5 < took < 11, took
+                assert p.wait(timeout=5) == 0
+                assert not p.stdout.read()
+                with contextlib.suppress(ConnectionResetError):
+                    assert not waits.recv(100)
+
+
+def test_one_reply_for_two(server_bin: str):
+    with run_server(server_bin) as (p, port):
+        with ws_handshake(port, "/same")[0] as first:
+            second, status, _, _, _ = ws_handshake(port, "/same")
+            second.close()
+            assert " 500 " in status, status
+            first.sendall(build_frame(8, b"\x03\xe8", mask_key=b"abcd"))
+            expect_close_code(first, 1000)
+        p.terminate()
+        assert p.wait(timeout=5) == 0 and p.stdout.read() == b"handler\n"
+
+
+def test_chat_page(tmp: Path):
+    """What the browser gets is JavaScript."""
+    chat = build_sq((ROOT / "examples/chat.sq").read_text(), "chat", tmp, sanitize=False)
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    p = subprocess.Popen([chat], env=dict(os.environ, PORT=str(port)), stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            with contextlib.suppress(ConnectionRefusedError):
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            time.sleep(0.05)
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+            page = r.read().decode()
+    finally:
+        p.terminate()
+        p.wait(timeout=5)
+    script = page.split("<script>")[1].split("</script>")[0]
+    assert all(line.count('"') % 2 == 0 for line in script.splitlines()), script
+    if node := shutil.which("node"):
+        (tmp / "page.js").write_text(script)
+        subprocess.run([node, "--check", str(tmp / "page.js")], check=True)
 
 
 def test_client_against_raw_python_server(client_bin: str, tmp: Path):
@@ -1191,6 +1305,72 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
 
     assert run_client(ends_in_the_middle, "closed_middle") == ".ok(.none) .ok(.none)"
 
+    # Pongs without a pause do not make a wait longer.
+    def pongs(conn):
+        do_server_handshake(conn)
+        start = time.monotonic()
+        while time.monotonic() - start < 1.0:
+            conn.sendall(b"\x8a\x00" * 20000)
+        conn.sendall(build_frame(1, b"text"))
+        time.sleep(1.0)
+
+    assert run_client(pongs, "impatient") == 'true .ok(.some(.text("text")))'
+
+    # What is wrong with the head of a frame is wrong before the rest comes.
+    for head in (b"\x80\x20", b"\x01\x01a\x81\x20", b"\x88\x01"):
+        def waits(conn, head=head):
+            do_server_handshake(conn, pipelined_frame=head)
+            assert struct.unpack("!H", read_frame(conn)[5]) == (1002,)
+            conn.recv(1)
+
+        start = time.monotonic()
+        assert run_client(waits, "recv_one").startswith("err:1002:"), head
+        assert time.monotonic() - start < 3, head
+
+    # A Ping is answered until the other side's Close has come, says the RFC.
+    after_close = []
+
+    def pings_after_close(conn):
+        do_server_handshake(conn)
+        after_close.append(read_frame(conn)[2])
+        conn.sendall(build_frame(9, b"there?"))
+        after_close.append(read_frame(conn)[2::3])
+        conn.sendall(build_frame(8, b"\x03\xe8"))
+
+    assert run_client(pings_after_close, "closed_middle") == ".ok(.none) .ok(.none)"
+    assert after_close == [8, (10, b"there?")], after_close
+
+    # The limit for the head of the answer holds when the end is there too, and what follows does not count.
+    def heads(size, version="1.1"):
+        def handler(conn):
+            key = [line.split(b": ")[1] for line in read_http_head(conn)[0].split(b"\r\n") if b"-Key:" in line][0]
+            head = (f"HTTP/{version} 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {ws_accept_value(key.decode())}\r\nX: ").encode()
+            conn.sendall(head + b"x" * (size - len(head) - 4) + b"\r\n\r\n" + build_frame(1, b"y" * 1000))
+            time.sleep(0.1)
+        return handler
+
+    assert run_client(heads(65536), "recv_one") == "text:" + "y" * 1000
+    assert "too large" in run_client(heads(65537), "connect_fail")
+    for version in ("1.0", "1.x", "1.0extra", "1.10", "2"):
+        assert "invalid HTTP status line" in run_client(heads(300, version), "connect_fail"), version
+
+
+def test_close_behind_a_blocked_message(client_bin: str):
+    """The other side closes and reads nothing any more, while a thread sends to it without a time limit."""
+    with socket.create_server(("127.0.0.1", 0)) as srv:
+        p = subprocess.Popen([client_bin, "blocked", f"ws://127.0.0.1:{srv.getsockname()[1]}/"], stdout=subprocess.PIPE)
+        conn = srv.accept()[0]
+        with conn:
+            head = read_http_head(conn)[0].decode()
+            key = head.split("Sec-WebSocket-Key: ")[1].split("\r\n")[0]
+            conn.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          f"Sec-WebSocket-Accept: {ws_accept_value(key)}\r\n\r\n").encode())
+            time.sleep(0.5)
+            conn.sendall(build_frame(8, b"\x03\xe8"))
+            r, sent, took = p.communicate(timeout=20)[0].split()
+            assert (r, sent) == (b".ok(.none)", b"false") and 10 < float(took) < 13, (r, sent, took)
+
 
 def main():
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1212,11 +1392,19 @@ def main():
             p.terminate()
             assert p.wait(timeout=5) == 0
 
-        test_keepalive_ping(server_san)
-        test_life_and_limits(server_san)
-        test_client_against_raw_python_server(client_san, tmp)
-        test_1000_open_sockets(server_rel)
-        test_stop_and_10s_cut(server_san)
+        test_chat_page(tmp)
+        test_one_reply_for_two(server_san)
+        # These mostly wait.
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            waiting = [pool.submit(test_stop_and_10s_cut, server_san),
+                       pool.submit(test_long_handler_at_the_stop, server_san),
+                       pool.submit(test_close_behind_a_blocked_message, client_san)]
+            test_keepalive_ping(server_san)
+            test_life_and_limits(server_san)
+            test_client_against_raw_python_server(client_san, tmp)
+            test_1000_open_sockets(server_rel)
+            for w in waiting:
+                w.result()
     print("all WebSocket checks passed")
 
 

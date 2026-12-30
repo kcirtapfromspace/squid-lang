@@ -73,7 +73,8 @@ extern fn _pong(h: handle, frame: Vec(u8)) !net from "squid"
 extern fn _shutdown(h: handle) !net from "squid"
 extern fn _set_timeout(h: handle, seconds: f64) !net -> bool from "squid"
 extern fn _flags(h: handle) !net -> i64 from "squid"
-extern fn _mark_close_sent(h: handle) !net -> bool from "squid"
+extern fn _send_close(h: handle, frame: Vec(u8), mut err: str) !net !alloc -> bool from "squid"
+extern fn _late(h: handle) !net -> bool from "squid"
 extern fn _mark_close_received(h: handle) !net from "squid"
 extern fn _mark_failed(h: handle) !net from "squid"
 extern fn _buf_available(h: handle) !net -> i64 from "squid"
@@ -224,6 +225,7 @@ fn _build_frame(opcode: u8, payload: Vec(u8), mask: Option(Vec(u8))) !alloc -> V
 /// Checks a WebSocket upgrade request and returns a 101 reply with default settings, or 400/426 on failure.
 /// `handler` gets a thread of its own. When it returns, the socket is closed, with code 1000, or 1011 after an
 /// error, which nobody else hears of. Pings and a Close of the client are answered while something is in `receive`.
+/// The reply is for this request only.
 pub fn accept(req: http.Incoming, handler: fn(Socket) !any -> Result(unit)) !net !alloc -> http.Reply {
     accept_with(req, Accept {}, handler)
 }
@@ -432,7 +434,7 @@ pub fn connect_with(address: str, options: Connect) !net !alloc -> Result(Socket
     }
     let status_line = lines[0]
     let status_parts = status_line.split(" ")
-    if status_parts.len() < 2 || !status_parts[0].starts_with("HTTP/1.") || status_parts[0] == "HTTP/1.0" {
+    if status_parts.len() < 2 || !_speaks_1_1(status_parts[0]) {
         sock._shutdown_stream()
         return .err(WsError { message: "invalid HTTP status line: ${status_line}" })
     }
@@ -487,6 +489,12 @@ pub fn connect_with(address: str, options: Connect) !net !alloc -> Result(Socket
     .ok(sock)
 }
 
+/// HTTP/1.1, or a later 1.x.
+fn _speaks_1_1(version: str) !alloc -> bool {
+    let b = version.bytes()
+    b.len() == 8 && version.starts_with("HTTP/1.") && b[7] >= '1' && b[7] <= '9'
+}
+
 // ---- Socket transport helpers
 
 fn Socket._shutdown_stream(self: Socket) !net { _shutdown(self._h) }
@@ -511,20 +519,10 @@ fn Socket._fill_once(self: Socket) !net !alloc -> Result(i64, WsError) {
     }
 }
 
-fn Socket._send_unmasked_close(self: Socket, code: i64) !net !alloc {
-    _write_lock(self._h)
-    defer _write_unlock(self._h)
-    if _mark_close_sent(self._h) {
-        let payload: Vec(u8) = [((code >> 8) & 255).to_u8(), (code & 255).to_u8()]
-        let frame = _build_frame(8, payload, .none)
-        let _ = self._write_raw_unlocked(frame)
-    }
-}
-
 fn Socket._finish_server(self: Socket, code: i64) !net !alloc {
     let f = _flags(self._h)
     if (f & 1) == 0 && (f & 4) == 0 && (f & 16) == 0 {
-        self._send_unmasked_close(code)
+        let _ = self._send_close_frame(code, "")
     }
     _linger(self._h, false)
 }
@@ -552,11 +550,8 @@ fn Socket._send_close_frame(self: Socket, code: i64, reason: str) !net !alloc ->
         if m.len() != 4 { return .err(WsError { message: "random bytes unavailable" }) }
         .some(m)
     } else { .none }
-    let frame = _build_frame(8, payload, mask)
-    _write_lock(self._h)
-    defer _write_unlock(self._h)
-    if !_mark_close_sent(self._h) { return .ok }
-    self._write_raw_unlocked(frame)
+    let err = ""
+    if _send_close(self._h, _build_frame(8, payload, mask), mut err) { .ok } else { .err(WsError { message: err }) }
 }
 
 fn Socket._fail(self: Socket, code: i64, message: str) !net !alloc -> Result(Option(Message), WsError) {
@@ -676,6 +671,12 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
         if op > 10 || (op >= 3 && op <= 7) { return self._fail(1002, "unknown opcode") }
         if is_control && !fin { return self._fail(1002, "fragmented control frame") }
         if is_control && len7 > 125 { return self._fail(1002, "control frame payload exceeds 125 bytes") }
+        if op == 8 && len7 == 1 { return self._fail(1002, "invalid 1-byte close payload") }
+        // Before the payload, which may never come.
+        if op == 0 && frag_op == 0 { return self._fail(1002, "unexpected continuation frame") }
+        if !is_control && op != 0 && frag_op != 0 {
+            return self._fail(1002, "data frame started before fragmented message ended")
+        }
 
         let plen = len7
         if len7 == 126 {
@@ -711,7 +712,6 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
         _in_message(self._h, false)
 
         if op == 8 {
-            if payload.len() == 1 { return self._fail(1002, "invalid 1-byte close payload") }
             let reply_code = 1000
             if payload.len() >= 2 {
                 let code = (payload[0].to_i64() << 8) | payload[1].to_i64()
@@ -726,18 +726,23 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
             self._shutdown_stream()
             return .ok(.none)
         }
-        if op == 9 {
-            let mask = _random(4)
-            if mask.len() == 4 { _pong(self._h, _build_frame(10, payload, if self._is_client { .some(mask) } else { .none })) }
-            continue
-        }
-        if op == 10 {
+        if is_control {
+            if op == 9 {
+                let mask = _random(4)
+                if mask.len() == 4 { _pong(self._h, _build_frame(10, payload, if self._is_client { .some(mask) } else { .none })) }
+            }
+            // Somebody who sends these without a pause must not hold up the caller.
+            if _late(self._h) {
+                if frag_op == 0 { return .err(WsError { message: "read timed out", timed_out: true }) }
+                _drop_rest(self._h)
+                self._shutdown_stream()
+                return .err(WsError { message: "read timed out in the middle of a message" })
+            }
             continue
         }
 
         // Data frame: continuation (0), text (1), or binary (2).
         if frag_op == 0 {
-            if op == 0 { return self._fail(1002, "unexpected continuation frame") }
             if fin {
                 if op == 1 {
                     let .some(t) = str.from_utf8(payload) else {
@@ -753,7 +758,6 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
             }
             frag_buf = payload
         } else {
-            if op != 0 { return self._fail(1002, "data frame started before fragmented message ended") }
             if frag_op == 1 && !utf8.feed(payload) {
                 return self._fail(1007, "invalid UTF-8 in text fragment")
             }

@@ -3,7 +3,7 @@
 
 Skipped with a message when no WebAssembly C compiler or runtime is available.
 """
-import concurrent.futures as cf, difflib, json, os, pathlib, shutil, subprocess, sys, tempfile
+import concurrent.futures as cf, difflib, json, os, pathlib, shutil, subprocess, sys, tempfile, threading
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -256,6 +256,44 @@ fn main() !io !fs !alloc -> Result(unit) {
     return bad
 
 
+def test_wasmtime_messages(tmp):
+    """Its last words are left out after a trap. What a program says goes through at once, even if it sounds like that."""
+    bad = []
+    fake = tmp / "fake"
+    fake.mkdir()
+    says = "Error: failed to run main module"
+    (fake / "wasmtime").write_text(f'''#!{sys.executable}
+import os, sys, time
+bin = next(a for a in sys.argv if a.endswith(".wasm") or "/program" in a)
+def say(x): os.write(2, x.encode())
+say("{says} of the pump\\ncall stack exhausted\\n")
+sys.stdin.readline()
+say("{says} `" + bin + "`" + "x" * 70000 + "\\n")
+sys.stdin.readline()
+say("{says} `" + bin + "`\\n\\nCaused by:\\n    2: wasm trap: wasm `unreachable` instruction executed\\n")
+sys.exit(134)
+''')
+    (fake / "wasmtime").chmod(0o755)
+    hello = tmp / "says.sq"
+    hello.write_text("fn main() {}\n")
+    env = dict(ENV, PATH=f"{fake}:{ENV['PATH']}", SQUID_WASM="")
+    with subprocess.Popen([SQUIDC, "run", "--target", "wasm", str(hello)], env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        # Each part has to be here before the next one is asked for.
+        killer = threading.Timer(60, p.kill)
+        killer.start()
+        first = p.stderr.readline() + p.stderr.readline()
+        p.stdin.write(b"\n")
+        p.stdin.flush()
+        second = p.stderr.readline()
+        p.stdin.write(b"\n")
+        p.stdin.flush()
+        rest = p.stderr.read()
+        killer.cancel()
+        if (first, len(second) > 70000, rest, p.wait()) != (f"{says} of the pump\ncall stack exhausted\n".encode(), True, b"", 134):
+            bad.append(f"wasmtime messages: {first}, {second[:200]}, {rest}, {p.returncode}")
+    return bad
+
+
 def test_errors_and_warnings(tmp):
     bad = []
     for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws"]:
@@ -297,13 +335,18 @@ pub fn bad_generic<T>(x: T) -> T { x }
 pub fn bad_mut(mut a: i64) { a += 1 }
 pub fn bad_param(b: Box) -> i64 { b.x }
 pub fn bad_ret(x: i64) -> Box { Box { x } }
+pub extern fn cos(x: f64) !ffi -> f64 from "m"
 '''
     )
     code, out, err = run([SQUIDC, "check", "--target", "web", "--json", str(warn_f)])
     diags = [json.loads(l) for l in out.splitlines() if l.strip()]
     warn_lines = sorted(d["span"]["line"] for d in diags if d["severity"] == "warning" and d["code"] == "TGT_EXPORT")
-    if code != 0 or warn_lines != [4, 5, 6, 7]:
+    if code != 0 or warn_lines != [4, 5, 6, 7, 8]:
         bad.append(f"warn_web: exit {code}, warn_lines={warn_lines}, diags={diags}")
+    code, out, err = run([SQUIDC, "build", "--target", "web", "-o", str(tmp / "warn_web.wasm"), str(warn_f)])
+    if code != 0:
+        bad.append(f"warn_web build: exit {code}, {err}")
+    bad += test_wasmtime_messages(tmp)
 
     # Missing compiler message
     no_cc_env = dict(ENV, PATH="/usr/bin:/bin", SQUID_WASM_CC="", WASI_SDK_PATH="")

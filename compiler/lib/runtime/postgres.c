@@ -311,11 +311,11 @@ typedef struct PgConn {
     int ndealloc, cap_dealloc;
     uint64_t next_stmt;
     // Types that the database does not come with, and what separates their elements, or 0 if they are no arrays.
-    struct {
+    struct PgType {
         PgOid oid;
         char by;
-    } types[64];
-    int ntypes;
+    } *types;
+    int ntypes, cap_types;
     struct PgConn *next_idle;
 } PgConn;
 
@@ -443,6 +443,7 @@ static void pg_conn_free(PgConn *slot) {
     for (int i = 0; i < slot->ncache; i++) pg_stmt_free(&slot->cache[i]);
     for (int i = 0; i < slot->ndealloc; i++) free(slot->dealloc[i]);
     free(slot->dealloc);
+    free(slot->types);
     if (slot->conn) PQfinish(slot->conn);
     free(slot);
 }
@@ -614,6 +615,8 @@ static void pg_pool_drop(SqHandle *h) {
 
 static void pg_return(PgPool *p, PgConn *slot, bool healthy) {
     if (healthy) {
+        // After a LISTEN of the program's own they would pile up. `Db.listen` is there to get them.
+        for (PGnotify *n; slot->conn && (n = PQnotifies(slot->conn));) PQfreemem(n);
         pg_flush_dealloc(p, slot);
         healthy = slot->conn && PQstatus(slot->conn) == PG_CONN_OK &&
                   PQtransactionStatus(slot->conn) == PG_TRANS_IDLE;
@@ -867,15 +870,22 @@ static bool pg_is_vec(const SqType *t) {
     if (pg_is_option(t)) t = t->variants[0].fields->type;
     return t->kind == SQ_VEC && t->elem->kind != SQ_U8;
 }
+static const struct PgType *pg_type(const PgConn *slot, PgOid oid) {
+    for (int i = 0; i < slot->ntypes; i++)
+        if (slot->types[i].oid == oid) return slot->types + i;
+    return NULL;
+}
 /// Asks about the types in `res` that are not built in, if arrays are wanted. False if that failed.
 static bool pg_learn(PgPool *p, PgConn *slot, const PGresult *res, const SqType *t, SqStr *code, SqStr *msg) {
     bool wanted = pg_is_vec(t);
     for (int i = 0; t->kind == SQ_STRUCT && i < t->n; i++) wanted |= pg_is_vec(t->fields[i].type);
-    for (int i = 0; wanted && i < PQnfields(res); i++) {
+    int n = wanted ? PQnfields(res) : 0, more = 0;
+    for (int i = 0; i < n; i++) more += PQftype(res, i) >= 16384 && !pg_type(slot, PQftype(res, i));
+    // It forgets before it learns, not in between: all that this result has must be known together.
+    if (more && slot->ntypes + more > 64) slot->ntypes = 0;
+    for (int i = 0; i < n; i++) {
         PgOid oid = PQftype(res, i);
-        int k = 0;
-        while (k < slot->ntypes && slot->types[k].oid != oid) k++;
-        if (oid < 16384 || k < slot->ntypes) continue;
+        if (oid < 16384 || pg_type(slot, oid)) continue;
         char q[160];
         snprintf(q, sizeof q,
                  "SELECT typdelim FROM pg_catalog.pg_type WHERE oid = %u AND typoutput = 'pg_catalog.array_out'::regproc",
@@ -889,7 +899,10 @@ static bool pg_learn(PgPool *p, PgConn *slot, const PGresult *res, const SqType 
             PQclear(r);
             return false;
         }
-        if (slot->ntypes == 64) slot->ntypes = 0;
+        if (slot->ntypes == slot->cap_types) {
+            slot->cap_types = slot->cap_types ? slot->cap_types * 2 : 8;
+            slot->types = sq_realloc(slot->types, (size_t)slot->cap_types * sizeof *slot->types);
+        }
         slot->types[slot->ntypes].oid = oid;
         slot->types[slot->ntypes++].by = PQntuples(r) ? *PQgetvalue(r, 0, 0) : 0;
         PQclear(r);
@@ -899,9 +912,9 @@ static bool pg_learn(PgPool *p, PgConn *slot, const PGresult *res, const SqType 
 
 static PgOid pg_array_elem_oid(const PgConn *slot, PgOid oid, char *by) {
     *by = ',';
-    for (int i = 0; i < slot->ntypes; i++) {
-        if (slot->types[i].oid != oid) continue;
-        *by = slot->types[i].by;
+    const struct PgType *own = pg_type(slot, oid);
+    if (own) {
+        *by = own->by;
         return *by ? PG_OID_TEXT : 0;
     }
     switch (oid) {
@@ -1224,16 +1237,28 @@ static bool pg_ident_char(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
 }
 
+static bool pg_quotes(char c) { return (unsigned char)c >= 128 || c == '"' || c == '\'' || c == '`' || c == ' '; }
+
 static bool pg_name_char(char c) { return (unsigned char)c >= 128 || pg_ident_char((unsigned char)c); }
 
+/// The message has `name` between quotes, which look different in each language.
 static bool pg_mentions_stmt(const char *primary, const char *name) {
     if (!primary || !name || !*name) return false;
     size_t n = strlen(name);
     for (const char *p = primary; (p = strstr(p, name)) != NULL; p += n)
-        if ((p == primary || !pg_ident_char((unsigned char)p[-1])) && !pg_ident_char((unsigned char)p[n])) return true;
+        if (p > primary && pg_quotes(p[-1]) && pg_quotes(p[n])) return true;
     return false;
 }
 
+/// A string goes on with the next quote if only a line break is between them. Gives that quote, or NULL.
+static const char *pg_goes_on(const char *p) {
+    bool line = false;
+    for (;; p++) {
+        if (p[0] == '-' && p[1] == '-') p += strcspn(p, "\r\n");
+        if (*p == '\n' || *p == '\r') line = true;
+        else if (*p != ' ' && *p != '\t' && *p != '\f' && *p != '\v') return line && *p == '\'' ? p : NULL;
+    }
+}
 /// Where the comment, string or quoted name that begins at `p` ends, or `p` if none does.
 static const char *pg_skip(const char *p, bool in_name) {
     if (p[0] == '-' && p[1] == '-') return p + strcspn(p, "\r\n");
@@ -1251,9 +1276,16 @@ static const char *pg_skip(const char *p, bool in_name) {
         return end ? end + 1 : p + strlen(p);
     }
     if ((*p == 'e' || *p == 'E') && p[1] == '\'' && !in_name) {
-        for (p += 2; *p && *p != '\''; p++)
+        for (p += 2; *p; p++) {
             if (*p == '\\' && p[1]) p++;
-        return *p ? p + 1 : p;
+            else if (*p == '\'' && p[1] == '\'') p++;
+            else if (*p == '\'') {
+                const char *more = pg_goes_on(p + 1);
+                if (!more) return p + 1;
+                p = more;
+            }
+        }
+        return p;
     }
     if (*p == '$' && !in_name && !(p[1] >= '0' && p[1] <= '9')) {
         size_t n = 1;
@@ -1384,8 +1416,12 @@ again:;
             const char *state = PQresultErrorField(res, 'C');
             const char *routine = PQresultErrorField(res, 'R');
             const char *primary = PQresultErrorField(res, 'M');
-            bool reval = state && !strcmp(state, "0A000") && routine && !strcmp(routine, "RevalidateCachedQuery");
-            bool missing = state && !strcmp(state, "26000") && pg_mentions_stmt(primary, st->name);
+            // Only if this statement did not begin. An error inside a function that it calls has a context, and what
+            // was done before that must not be done twice.
+            bool outer = !PQresultErrorField(res, 'W');
+            bool reval = outer && state && !strcmp(state, "0A000") && routine && !strcmp(routine, "RevalidateCachedQuery");
+            bool missing = outer && state && !strcmp(state, "26000") && pg_mentions_stmt(primary, st->name) &&
+                           (!routine || !strcmp(routine, "FetchPreparedStatement"));
             if (reval || missing) {
                 pg_cache_remove(pool, slot, 0, reval);
                 if (!in_tx && !retried_prep && slot->conn && PQstatus(slot->conn) == PG_CONN_OK) {

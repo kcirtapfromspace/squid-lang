@@ -124,6 +124,10 @@ void *sq_realloc(void *p, size_t n) {
     if (SQ_UNLIKELY(!p)) sq_trap(0, "out of memory");
     return p;
 }
+void *sq_realloc_n(void *p, int64_t n, size_t size) {
+    if (SQ_UNLIKELY(n < 0 || (uint64_t)n > PTRDIFF_MAX / (size ? size : 1))) sq_trap(0, "out of memory");
+    return sq_realloc(p, (size_t)n * size);
+}
 
 typedef struct {
     void *block;
@@ -162,6 +166,7 @@ void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const
 }
 
 void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
+    sq_profile_note(SQ_ALLOC, (int64_t)size, 1 << 18);
     SqHandle *h = calloc(1, size);
     if (!h) sq_trap(0, "out of memory");
     h->h.rc = 1;
@@ -264,7 +269,8 @@ char *sq_str_grow(SqStr *s, int64_t n) {
         s->ptr = b->data;
         return b->data + s->len;
     }
-    if (b) sq_profile_note(SQ_COPY, s->len, 1 << 16);
+    // A part of a text that nobody else holds is copied too, but no one could avoid that.
+    if (b && !sq_unique(&b->h)) sq_profile_note(SQ_COPY, s->len, 1 << 16);
     SqStr r = sq_str_new(0, cap);
     if (s->len) memcpy((char *)r.ptr, s->ptr, (size_t)s->len);
     r.len = s->len;

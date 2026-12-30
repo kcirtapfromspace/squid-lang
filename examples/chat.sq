@@ -57,7 +57,7 @@ const PAGE = """
       const input = document.getElementById("m");
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(proto + "//" + location.host + "/chat");
-      const add = (line) => { log.textContent += line + "\n"; log.scrollTop = log.scrollHeight; };
+      const add = (line) => { log.textContent += line + "\\n"; log.scrollTop = log.scrollHeight; };
       ws.onmessage = (e) => add(e.data);
       ws.onclose = () => add("* disconnected");
       document.getElementById("f").onsubmit = (e) => {

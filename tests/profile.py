@@ -9,6 +9,7 @@ SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
 WORK = """
 import "std/env"
 import "std/proc"
+import "std/rand"
 import "std/task"
 import "std/time"
 
@@ -38,7 +39,10 @@ fn names(n: i64) !alloc -> i64 {
     all.len() + copy.len()
 }
 
-fn main() !io !proc !alloc !thread !time !panic !ffi -> i64 {
+// Nobody else has what this gives back, though it is only a part of what was made.
+fn part() !alloc -> str { "a".repeat(3000000).slice(1, 3000000) }
+
+fn main() !io !proc !alloc !thread !time !panic !ffi !rand -> i64 {
     match env.args() {
         ["trap"] => {
             print(heavy(100000000))
@@ -50,6 +54,14 @@ fn main() !io !proc !alloc !thread !time !panic !ffi -> i64 {
             for _ in 0..4 { ts.push(task.spawn(|| m.with(|mut x| { x += 1
                 time.sleep(0.1) }))) }
             for t in ts { t.join() }
+        }
+        ["bytes"] => {
+            let all = rand.bytes(10000000)
+            let text = part()
+            text += "!"
+            let both = text
+            both += "?"
+            print(all.len() + text.len() + both.len())
         }
         ["threads"] => for i in 0..200 { let _ = task.spawn(|| forty(i)).join() }
         // Whoever forks has two processes that write.
@@ -92,6 +104,8 @@ ENV = dict(os.environ)
 
 
 def main():
+    # A shell lets what it starts with `&` ignore Ctrl-C, and so would the programs here.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     with tempfile.TemporaryDirectory() as tmp:
         ENV["SQUID_CACHE"] = os.path.join(tmp, "cache")
         source, folded = Path(tmp, "work.sq"), Path(tmp, "folded")
@@ -108,6 +122,9 @@ def main():
             assert text in r.stderr, r.stderr
         stacks = dict(l.rsplit(" ", 1) for l in folded.read_text().splitlines())
         assert any(k.startswith("main;heavy") for k in stacks), stacks
+        # The stacks have all of the time, also where the system takes fewer samples than it was asked for.
+        cpu = float(r.stderr.split(" s of processor time")[0].split()[-1])
+        assert abs(sum(map(int, stacks.values())) / 1e6 - cpu) < 0.006 + 0.001 * cpu, (cpu, stacks)
 
         # For tools.
         p = json.loads(profile(source, before=["--json"]).stdout.split("\n", 2)[2])
@@ -125,6 +142,18 @@ def main():
         p = json.loads(profile(source, "wait", before=["--json"]).stdout)
         assert p["cpu_seconds"] < 0.2 and p["threads"] == 5, p
         assert 0.4 < p["waits"][0]["seconds"] < 1 and p["waits"][0]["line"] == line("m.with"), p
+
+        # Memory that a function of the library asks for itself, and copies that somebody could avoid.
+        p = json.loads(profile(source, "bytes", before=["--json"]).stdout.split("\n", 1)[1])
+        assert p["allocations"][0]["line"] == line("rand.bytes(") and p["allocations"][0]["bytes"] >= 1e7, p["allocations"]
+        assert [(x["line"], x["count"]) for x in p["copies"]] == [(line('both += "?"'), 1)], p["copies"]
+
+        # A program that always lies at the same address.
+        if sys.platform == "linux":
+            r = subprocess.run([SQUIDC, "profile", "--json", source, "--", "exit"], capture_output=True, text=True,
+                               env=dict(ENV, SQUID_CFLAGS="-no-pie"))
+            p = json.loads(r.stdout.split("\n", 1)[1])
+            assert r.returncode == 5 and p["functions"][0]["name"] == "heavy", r
 
         # However it ends.
         r = profile(source, "trap", code=134)

@@ -747,6 +747,46 @@ fn test_prepared_statements(url: str) !db !net !panic !alloc -> Result(unit, pos
 
 struct Pair { a: Option(Vec(str)), b: Vec(str) }
 
+fn test_retries_and_many_types(url: str) !db !net !panic !alloc -> Result(unit, postgres.DbError) {
+    let db = postgres.open_with(postgres.Options { url, connections: 1 })?
+    // It fails like a statement that the server has forgotten, but it has done something before that.
+    db.script("""
+        create sequence calls;
+        create function works() returns bigint language plpgsql as $$
+        declare n bigint := nextval('calls');
+        begin
+            raise exception 'prepared statement "%" does not exist',
+                (select name from pg_prepared_statements where statement = 'select works()') using errcode = '26000';
+        end $$;
+    """)?
+    for i in 1..4 {
+        assert_eq(db.query<i64>("select works()", []).error().unwrap().code, "26000")
+        assert_eq(db.query_one<i64>("select last_value from calls", [])?, .some(i))
+    }
+    let mine = "select count(*) from pg_prepared_statements where statement = 'select works()'"
+    assert_eq(db.query_one<i64>(mine, [])?, .some(1))
+    // A string with everything that can stand in one, and the place for a value behind it.
+    assert_eq(db.query_one<str>("select E'it''s a \\'test' || $1::text", [.text("x")])?, .some("it's a 'testx"))
+    assert_eq(db.query_one<str>("select E'a'\n '\\'b' || $1::text", [.text("x")])?, .some("a'bx"))
+
+    // More types than it keeps in mind, one after the other and all at once.
+    let all: Vec(str) = []
+    for i in 0..70 {
+        db.script("create type t${i} as enum ('v${i}')")?
+        all.push("'{v${i}}'::t${i}[] as ${if i == 0 { "a" } else if i == 69 { "b" } else { "x${i}" }}")
+    }
+    for i in 0..64 { assert_eq(db.query_one<Vec(str)>("select '{v${i}}'::t${i}[]", [])?, .some(["v${i}"])) }
+    for i in 64..70 {
+        let row = db.query_one<Pair>("select '{v0}'::t0[] as a, '{v${i}}'::t${i}[] as b", [])?.unwrap()
+        assert_eq(row.a, .some(["v0"]))
+        assert_eq(row.b, ["v${i}"])
+    }
+    let row = db.query_one<Pair>("select " + all.join(", "), [])?.unwrap()
+    assert_eq(row.a, .some(["v0"]))
+    assert_eq(row.b, ["v69"])
+    .ok
+}
+
 fn test_own_types_and_resets(url: str) !db !net !panic !alloc -> Result(unit, postgres.DbError) {
     let db = postgres.open_with(postgres.Options { url, connections: 1, timeout: 0.3 })?
     db.script("""
@@ -813,6 +853,9 @@ fn test_own_types_and_resets(url: str) !db !net !panic !alloc -> Result(unit, po
         "select $1::text || '$2'",
         "select $1::text || 'it''s $2'",
         "select $1::text || E'it\\'s $2'",
+        "select $1::text || E'it''s a \\'$2'",
+        "select $1::text || E'a'\n  '\\'$2'",
+        "select $1::text || E'a' -- it's\n  '\\'$2'",
         "select $1::text || $$ $2 $$",
         "select $1::text || $b$ $2 $$ $2 $b$",
         "select $1::text as \"$2\"",
@@ -1002,6 +1045,7 @@ fn main() !io !db !net !thread !time !proc !panic !alloc -> Result(unit) {
     test_pool_parallel_and_timeout(url)?
     test_prepared_statements(url)?
     test_own_types_and_resets(url)?
+    test_retries_and_many_types(url)?
     test_killed_connections(url)?
     test_listen_notify(url)?
     test_passwords_and_encoding(url)?

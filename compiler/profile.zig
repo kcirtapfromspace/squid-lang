@@ -44,6 +44,10 @@ pub const Profile = struct {
     /// Time where nothing of the program was running, such as in a server that reads requests.
     outside: i64 = 0,
     folded: std.StringArrayHashMapUnmanaged(i64) = .empty,
+    want_folded: bool = false,
+    // For the sample at hand. There can be millions, of only a few kinds.
+    stack: std.ArrayList(Frame) = .empty,
+    key: std.ArrayList(u8) = .empty,
 
     pub const Error = error{ NotProfiled, NoSymbolizer } || std.mem.Allocator.Error;
 
@@ -185,7 +189,9 @@ pub const Profile = struct {
         if (kind > 3) return;
         p.totals[kind] += r.head.weight;
         p.counts[kind] += r.head.count;
-        var stack: std.ArrayList(Frame) = .empty;
+        const stack = &p.stack;
+        stack.clearRetainingCapacity();
+        const key = &p.key;
         for (r.at, 0..) |at, i| {
             if (at == 0) continue;
             const here = p.at_(at, i);
@@ -198,7 +204,6 @@ pub const Profile = struct {
             }
             try stack.appendSlice(p.a, here);
         }
-        defer stack.deinit(p.a);
         const s = stack.items;
         // The first function of the program, and the first that is not from the standard library.
         const inner = for (s, 0..) |f, i| {
@@ -218,27 +223,38 @@ pub const Profile = struct {
                 e.value_ptr.seen = p.stamp;
             };
             if (under.len > 0) (try p.below.getOrPutValue(p.a, under, 0)).value_ptr.* += r.head.weight;
-            var key: std.ArrayList(u8) = .empty;
+            key.clearRetainingCapacity();
             // What the system calls before the program begins is the same everywhere.
-            var i = s.len;
+            var i = if (p.want_folded) s.len else 0;
             while (i > 0 and s[i - 1].fn_ == null) i -= 1;
-            if (i == 0) i = s.len;
+            if (i == 0 and p.want_folded) i = s.len;
             while (i > 0) {
                 i -= 1;
                 if (key.items.len > 0) try key.append(p.a, ';');
                 try key.appendSlice(p.a, s[i].text);
             }
-            if (key.items.len > 0) (try p.folded.getOrPutValue(p.a, key.items, 0)).value_ptr.* += r.head.weight;
+            if (key.items.len > 0) (try p.entry(&p.folded, 0)).* += r.head.weight;
         }
         if (mine < s.len) {
             const path = s[mine].fn_.?.path;
-            const key = try std.fmt.allocPrint(p.a, "{s}:{d}", .{ path, s[mine].line });
-            const e = try p.lines[kind].getOrPutValue(p.a, key, .{ .path = path, .line = s[mine].line });
-            e.value_ptr.weight += r.head.weight;
-            e.value_ptr.count += r.head.count;
+            key.clearRetainingCapacity();
+            try key.print(p.a, "{s}:{d}", .{ path, s[mine].line });
+            const e = try p.entry(&p.lines[kind], .{ .path = path, .line = s[mine].line });
+            e.weight += r.head.weight;
+            e.count += r.head.count;
             const through = if (mine > inner) s[mine - 1].text else under;
-            if (through.len > 0) (try e.value_ptr.below.getOrPutValue(p.a, through, 0)).value_ptr.* += r.head.weight;
+            if (through.len > 0) (try e.below.getOrPutValue(p.a, through, 0)).value_ptr.* += r.head.weight;
         }
+    }
+
+    /// What `m` has for the text in `key`, which is copied only if it is new.
+    fn entry(p: *Profile, m: anytype, new: @TypeOf(m.values()[0])) !*@TypeOf(m.values()[0]) {
+        const e = try m.getOrPut(p.a, p.key.items);
+        if (!e.found_existing) {
+            e.key_ptr.* = try p.a.dupe(u8, p.key.items);
+            e.value_ptr.* = new;
+        }
+        return e.value_ptr;
     }
 
     fn same(a: Frame, b: Frame) bool {
@@ -352,7 +368,7 @@ pub const Profile = struct {
 
     /// One stack in each line, from the outside in, and its microseconds: what flame graph viewers read.
     pub fn writeFolded(p: *Profile, w: *Io.Writer) !void {
-        for (p.folded.keys(), p.folded.values()) |k, v| try w.print("{s} {d}\n", .{ k, @divTrunc(v, 1000) });
+        for (p.folded.keys(), p.folded.values()) |k, v| try w.print("{s} {d:.0}\n", .{ k, @as(f64, @floatFromInt(v)) * p.scale / 1000 });
     }
 
     pub fn json(p: *Profile, w: *Io.Writer, ctx: anytype) !void {

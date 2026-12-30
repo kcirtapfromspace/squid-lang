@@ -416,10 +416,16 @@ static const char *http_reason(int status) {
     default: return "";
     }
 }
+/// True for the first caller. A handler can give the same reply twice, but only one connection can have it.
+static bool http_takeover_claim(SqHandle *);
 static void http_response(HttpConn *c, int status, HttpReply *r) {
     HttpRequest *q = &c->req;
     bool upgrade = r && r->takeover && status == 101 && !q->old;
-    if (r && r->takeover && !upgrade) {
+    if (upgrade && !http_takeover_claim(r->takeover)) {
+        upgrade = false;
+        status = 500;
+        r = NULL;
+    } else if (r && r->takeover && !upgrade) {
         status = 426;
         r = NULL;
     }
@@ -705,6 +711,11 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
     c->in.len = end - p;
     if (c->in.len && p != base) memmove(base, p, c->in.len);
     if (done) {
+        // The answer would not go out any more, and the client may ask somebody else. So nothing must happen here.
+        if (http_stopping(s) && http_now() >= s->drain_until) {
+            c->closing = true;
+            return 0;
+        }
         typedef SqHandle *(*Handler)(SqEnv *, SqStr, SqStr, SqVec *, SqVec *);
         w->serving = c;
         double start = sq_seconds() - sq_waited;
@@ -800,13 +811,15 @@ static SqHandle *http_takeover_new(void *ctx,
     t->drop = drop;
     return &t->h;
 }
+static bool http_takeover_claim(SqHandle *h) { return !atomic_exchange(&((HttpTakeover *)h)->started, true); }
 struct HttpTakeovers {
     pthread_mutex_t lock;
     pthread_cond_t done_cond;
     HttpTakeover *active;
     HttpTakeover *done;
     int stop_pipe[2];
-    bool stopped;
+    bool stopped, cut;
+    int workers; // That run and can still add to `active`.
 };
 static int http_takeovers_init(HttpServer *s) {
     HttpTakeovers *ts = sq_alloc(sizeof *ts);
@@ -862,7 +875,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     HttpServer *s = w->s;
     HttpTakeovers *ts = s->takeovers;
     HttpTakeover *t = (HttpTakeover *)c->takeover;
-    if (!ts || !t || atomic_exchange(&t->started, true)) return;
+    if (!ts || !t) return;
     pthread_mutex_lock(&ts->lock);
     t->server = s;
     http_unwatch(w->queue, c);
@@ -875,6 +888,7 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     sq_retain(&t->h.h);
     // The client has been promised a connection. If the server stops just now, it is told so there.
     if (ts->stopped && t->stop) t->stop(t->ctx);
+    if (ts->cut && t->cut) t->cut(t->ctx);
     pthread_attr_t attr;
     int e = pthread_attr_init(&attr);
     if (!e) {
@@ -924,14 +938,22 @@ static void http_takeover_stop(HttpServer *s) {
     }
     pthread_mutex_unlock(&ts->lock);
 }
+static void http_takeover_workers(HttpServer *s, int more) {
+    HttpTakeovers *ts = s->takeovers;
+    pthread_mutex_lock(&ts->lock);
+    ts->workers += more;
+    pthread_cond_signal(&ts->done_cond);
+    pthread_mutex_unlock(&ts->lock);
+}
+/// Waits for all workers and all connections that were taken over. Those have until `drain_until`, also when a
+/// worker is in a handler for longer.
 static void http_takeover_drain(HttpServer *s) {
     HttpTakeovers *ts = s->takeovers;
     if (!ts) return;
-    bool cut_done = false;
     for (;;) {
         http_takeover_reap(s);
         pthread_mutex_lock(&ts->lock);
-        if (!ts->active && !ts->done) {
+        if (!ts->active && !ts->done && !ts->workers) {
             pthread_mutex_unlock(&ts->lock);
             break;
         }
@@ -940,12 +962,12 @@ static void http_takeover_drain(HttpServer *s) {
             continue;
         }
         int64_t now = http_now();
-        if (!cut_done && now >= s->drain_until) {
+        if (!ts->cut && now >= s->drain_until) {
             for (HttpTakeover *t = ts->active; t; t = t->next)
                 if (t->cut) t->cut(t->ctx);
-            cut_done = true;
+            ts->cut = true;
         }
-        if (cut_done) {
+        if (ts->cut) {
             pthread_cond_wait(&ts->done_cond, &ts->lock);
         } else {
             int64_t wait_ms = s->drain_until - now;
@@ -968,6 +990,10 @@ static void http_takeover_drain(HttpServer *s) {
         }
         pthread_mutex_unlock(&ts->lock);
     }
+}
+static void http_takeovers_free(HttpServer *s) {
+    HttpTakeovers *ts = s->takeovers;
+    if (!ts) return;
     if (ts->stop_pipe[0] >= 0) close(ts->stop_pipe[0]);
     if (ts->stop_pipe[1] >= 0) close(ts->stop_pipe[1]);
     pthread_cond_destroy(&ts->done_cond);
@@ -1339,6 +1365,7 @@ static void *http_worker(void *arg) {
     }
     http_close_all(w);
     pthread_mutex_unlock(&w->lock);
+    http_takeover_workers(s, -1);
     sq_unguard_stack(stack);
     return NULL;
 }
@@ -1408,7 +1435,7 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     if (!signal_error) http_running++;
     pthread_mutex_unlock(&http_signals);
     if (signal_error) {
-        http_takeover_drain(s);
+        http_takeovers_free(s);
         return signal_error;
     }
     if (!sq_threads) sq_threads = true;
@@ -1427,8 +1454,10 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     if (!e) {
         e = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
         while (!e && n < s->threads && !http_stopping(s)) {
+            http_takeover_workers(s, 1);
             e = pthread_create(&ids[n], &attr, http_worker, s->workers + n);
-            if (!e) n++;
+            if (e) http_takeover_workers(s, -1);
+            else n++;
         }
         pthread_attr_destroy(&attr);
     }
@@ -1438,10 +1467,11 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     s->drain_until = http_now() + 10000;
     shutdown(s->fd, SHUT_RDWR);
     http_takeover_stop(s);
-    for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
     // If a thread could not be started, its clients are still there.
     for (int i = n; i < s->threads; i++) http_close_all(s->workers + i);
     http_takeover_drain(s);
+    for (int i = 0; i < n; i++) pthread_join(ids[i], NULL);
+    http_takeovers_free(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;
         if (w->queue >= 0) close(w->queue);

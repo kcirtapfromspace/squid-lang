@@ -9,6 +9,7 @@
 #include <mach/mach.h>
 #include <pthread/qos.h>
 #else
+#include <link.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
 #ifndef sigev_notify_thread_id
@@ -331,6 +332,13 @@ static void *sq_p_main(void *p SQ_UNUSED) {
     }
     return 0;
 }
+#ifndef __APPLE__
+/// How far the program is from where its file says. The first one is the program itself.
+static int sq_p_slide(struct dl_phdr_info *info, size_t size SQ_UNUSED, void *to) {
+    *(uint64_t *)to = (uint64_t)info->dlpi_addr;
+    return 1;
+}
+#endif
 static void sq_profile_start(void) {
     const char *path = getenv("SQUID_PROFILE_FILE");
     int fd = path ? open(path, O_RDWR | O_CLOEXEC) : -1;
@@ -352,7 +360,7 @@ static void sq_profile_start(void) {
     extern const char __executable_start[], etext[];
     sq_p_low = (uint64_t)(uintptr_t)__executable_start;
     sq_p_high = (uint64_t)(uintptr_t)etext;
-    f->slide = sq_p_low;
+    dl_iterate_phdr(sq_p_slide, &f->slide);
 #endif
     memcpy(f->magic, "squidp1", 8);
     sq_p_file = f;

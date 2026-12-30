@@ -119,6 +119,7 @@ static inline bool sq_unique(const SqHdr *h) {
 
 void *sq_alloc(size_t n);
 void *sq_realloc(void *p, size_t n);
+void *sq_realloc_n(void *p, int64_t n, size_t size);
 /// Room for `n` things. In WebAssembly a `size_t` has 32 bits, so the product may not fit.
 void *sq_alloc_n(int64_t n, size_t size);
 
