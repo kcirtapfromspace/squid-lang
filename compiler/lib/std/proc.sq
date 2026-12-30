@@ -23,6 +23,7 @@ pub struct ProcError { program: str, message: str, timed_out: bool = false }
 pub fn ProcError.show(self: ProcError) !alloc -> str { "cannot run ${self.program}: ${self.message}" }
 
 extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid"
+extern fn _replace(argv: Vec(str)) !proc -> i32 from "squid"
 extern fn _reason(code: i32) !alloc -> str from "squid"
 extern fn _timeout(code: i32) -> bool from "squid"
 
@@ -54,6 +55,10 @@ pub fn run(argv: Vec(str)) !proc !alloc -> Result(Output, ProcError) {
     let command = Command { program: argv[0], args: argv[1..argv.len()] }
     command.run()
 }
+
+/// Goes on as another program, which keeps the terminal and the process ID and whose exit code counts.
+/// Comes back only to say why that did not work.
+pub fn replace(argv: Vec(str)) !proc !alloc -> ProcError { ProcError { program: argv.first() ?? "", message: _reason(_replace(argv)) } }
 
 /// Flushes output and terminates with the low eight bits of code.
 pub extern fn exit(code: i64) !proc -> never from "squid"
@@ -89,6 +94,12 @@ test "errors, signals and timeout" {
     assert_eq(run(["sh", "-c", "kill -TERM $$"])?.code, 143)
     let c = Command { program: "sh", args: ["-c", "sleep 10 & wait"], timeout: .some(0.05) }
     assert(c.run().error().unwrap().timed_out)
+}
+
+test "another program in place of this one" {
+    assert_eq(replace(["/no/such/command"]).message, "No such file or directory")
+    assert_eq(replace([]).program, "")
+    assert_eq(replace(["echo", str.from_code(0)]).program, "echo")
 }
 
 test "child environment and working directory" {

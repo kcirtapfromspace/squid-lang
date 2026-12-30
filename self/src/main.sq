@@ -50,16 +50,9 @@ struct App {
     rest: Vec(str) = []
 }
 
-extern fn exit(status: i32) !ffi from "c"
-
-fn stop(status: i32) !ffi !panic -> never {
-    exit(status)
-    panic("exit returned")
-}
-
-fn fatal(message: str) !alloc !io !ffi !panic -> never {
+fn fatal(message: str) !alloc !io !proc -> never {
     eprint("squidc: " + message)
-    stop(2)
+    proc.exit(2)
 }
 
 fn reason(e: fs.FsError) -> str {
@@ -75,11 +68,11 @@ fn reason(e: fs.FsError) -> str {
     }
 }
 
-fn ensure(result: Result(unit, fs.FsError)) !alloc !io !ffi !panic {
+fn ensure(result: Result(unit, fs.FsError)) !alloc !io !proc {
     if let .err(e) = result { fatal(reason(e)) }
 }
 
-fn make_dir(dir: str) !alloc !fs !io !ffi !panic {
+fn make_dir(dir: str) !alloc !fs !io !proc {
     if let .err(e) = fs.make_dir(dir) { fatal("cannot make ${dir}: ${reason(e)}") }
 }
 
@@ -95,13 +88,13 @@ fn cache_dir() !alloc !proc !fs -> str {
 
 struct Program { p: project.Project, s: sema.Sema }
 
-fn App.front(self, tests: bool) !alloc !fs !io !panic !proc !ffi -> Program {
+fn App.front(self, tests: bool) !alloc !fs !io !panic !proc -> Program {
     let f = self.analyse(tests)
     self.report(mut f.s.diags)
     f
 }
 
-fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io !ffi -> Program {
+fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io -> Program {
     let p = project.init(cache_dir())
     self.locate(mut p, tests)
     let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
@@ -112,7 +105,7 @@ fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io !ffi -> Program {
     Program { p, s }
 }
 
-fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !ffi {
+fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !proc {
     let arg = self.paths.first()
     let given = project.join(p.cwd, arg ?? ".")
     if !fs.exists(given) { fatal("there is no ${arg ?? "."}") }
@@ -147,7 +140,7 @@ fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !
     }
 }
 
-fn App.report(self, mut d: diag.Diags) !alloc !io !ffi !panic {
+fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     d.sort()
     if self.json { write(diagnostics.json(d)) }
     else {
@@ -155,7 +148,7 @@ fn App.report(self, mut d: diag.Diags) !alloc !io !ffi !panic {
         if text != "" { eprint(text.strip_suffix("\n") ?? text) }
         if d.errors > 0 { eprint("${d.errors} error${if d.errors == 1 { "" } else { "s" }}") }
     }
-    if d.errors > 0 { stop(1) }
+    if d.errors > 0 { proc.exit(1) }
 }
 
 struct C { code: str, libs: Vec(str) }
@@ -249,7 +242,7 @@ test "cache keys agree with Zig" {
     assert_eq(wyhash(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "ff42329b90e50d58")
 }
 
-fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !ffi !fs !io !panic !proc -> str {
+fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !panic !proc -> str {
     let c = c_code(mut f.s, options)
     let cc = env.get("SQUID_CC") ?? "cc"
     let flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
@@ -286,7 +279,7 @@ fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !ffi !fs !
         let stderr = str.from_utf8_lossy(r.err)
         let hint = missing_lib_hint(c.libs, stderr) ?? "the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in ${source}"
         eprint("${stderr}\nsquidc: ${hint}")
-        stop(3)
+        proc.exit(3)
     }
     ensure(fs.rename(fresh, bin))
     ensure(fs.write_text(key_path, key))
@@ -328,35 +321,14 @@ fn missing_lib_hint(libs: Vec(str), stderr: str) !alloc -> Option(str) {
     .none
 }
 
-// Replace the compiler, preserving terminal, signals and exit status. Squid
-// passes a str to C as (bytes, length), the arguments strndup expects.
-extern fn strndup(text: str) !ffi -> u64 from "c"
-extern fn calloc(count: i64, size: i64) !ffi -> u64 from "c"
-extern fn memset(dest: u64, value: i32, size: i64) !ffi -> u64 from "c"
-extern fn execv(file: u64, argv: u64) !ffi -> i32 from "c"
-
-fn App.exec(self, bin: str) !alloc !ffi !io !panic !fs -> never {
+/// Runs what was built in place of the compiler, so that the terminal, signals and the exit code are its own.
+fn App.exec(self, bin: str) !alloc !io !proc -> never {
     let args = [bin]
     args.extend(self.rest)
-    // Native 64-bit little-endian pointers, followed by a null pointer.
-    let argv = calloc(args.len() + 1, 8)
-    if argv == 0 { fatal("OutOfMemory") }
-    let file: u64 = 0
-    for i, arg in args {
-        let address = strndup(arg)
-        if address == 0 { fatal("OutOfMemory") }
-        if i == 0 { file = address }
-        for j in 0..8 {
-            let byte = (address >> (8 * j).to_u64()).wrap_u8()
-            let _ = memset(argv + (8 * i + j).to_u64(), byte.to_i32(), 1)
-        }
-    }
-    let _ = execv(file, argv)
-    if !fs.exists(bin) { fatal("cannot start the program: FileNotFound") }
-    fatal("cannot start the program: AccessDenied")
+    fatal("cannot start the program: ${process_error(proc.replace(args))}")
 }
 
-fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
     self.release = true
     let f = self.front(false)
     let root = f.s.modules[f.s.root].name
@@ -381,24 +353,24 @@ fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
     eprint(f.p.short(out))
 }
 
-fn cannot_write(out: str, e: fs.FsError) !alloc !ffi !fs !io !panic -> never {
+fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     let dir = path.parent(out) ?? "."
     if !fs.exists(dir) { fatal("cannot write ${out}: there is no folder ${dir}") }
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-fn App.cmd_run(self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_run(self) !alloc !fs !io !panic !proc {
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     self.exec(self.compile(mut f, codegen.Options {}))
 }
 
-fn App.cmd_test(self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_test(self) !alloc !fs !io !panic !proc {
     let f = self.front(true)
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
 }
 
-fn App.sources(self) !alloc !ffi !fs !io !panic -> Vec(str) {
+fn App.sources(self) !alloc !fs !io !proc -> Vec(str) {
     let out: Vec(str) = []
     let given = if self.paths.is_empty() { ["."] } else { self.paths }
     for g in given {
@@ -422,7 +394,7 @@ fn App.sources(self) !alloc !ffi !fs !io !panic -> Vec(str) {
     out
 }
 
-fn App.cmd_fmt(self) !alloc !ffi !fs !io !panic {
+fn App.cmd_fmt(self) !alloc !fs !io !proc {
     let bad = false
     let d = diag.Diags {}
     for file_path in self.sources() {
@@ -444,10 +416,10 @@ fn App.cmd_fmt(self) !alloc !ffi !fs !io !panic {
         } else { ensure(fs.write_text(file_path, new)) }
     }
     self.report(mut d)
-    if bad { stop(1) }
+    if bad { proc.exit(1) }
 }
 
-fn App.cmd_fix(self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_fix(self) !alloc !fs !io !panic !proc {
     let n = 0
     let d = diag.Diags {}
     for _ in 0..20 {
@@ -481,7 +453,7 @@ fn App.cmd_fix(self) !alloc !ffi !fs !io !panic !proc {
     self.report(mut d)
 }
 
-fn App.cmd_new(self) !alloc !ffi !fs !io !panic {
+fn App.cmd_new(self) !alloc !fs !io !proc {
     let .some(dir) = self.paths.first() else { fatal("name the project: `squidc new NAME`") }
     let name = path.name(dir)
     if fs.exists(dir) { fatal("${dir} is already there") }
@@ -503,7 +475,7 @@ fn App.cmd_new(self) !alloc !ffi !fs !io !panic {
     eprint("${name} is ready: `cd ${dir} && squidc run`")
 }
 
-fn git(argv: Vec(str)) !alloc !ffi !io !panic !proc -> str {
+fn git(argv: Vec(str)) !alloc !io !proc -> str {
     let r = match proc.run(argv) {
         .ok(result) => result
         .err(e) => fatal("cannot run git: ${process_error(e)}")
@@ -517,7 +489,7 @@ fn git(argv: Vec(str)) !alloc !ffi !io !panic !proc -> str {
     r.text().trim()
 }
 
-fn App.cmd_fetch(self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_fetch(self) !alloc !fs !io !panic !proc {
     let p = project.init(cache_dir())
     let .some(dir) = project.find_root(project.join(p.cwd, self.paths.first() ?? ".")) else { fatal("there is no squid.toml here") }
     let _ = p.open_package(dir, .none)
@@ -565,7 +537,7 @@ fn App.cmd_fetch(self) !alloc !ffi !fs !io !panic !proc {
     ensure(fs.write_text(project.join(dir, "squid.lock"), lines))
 }
 
-fn App.cmd_add(mut self) !alloc !ffi !fs !io !panic !proc {
+fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
     let .some(name) = self.paths.first() else { fatal("name the package: `squidc add NAME --path DIR`") }
     let p = project.init(cache_dir())
     let .some(dir) = project.find_root(p.cwd) else { fatal("there is no squid.toml here") }
@@ -602,13 +574,13 @@ fn App.cmd_add(mut self) !alloc !ffi !fs !io !panic !proc {
     if self.dep_git.is_some() { self.cmd_fetch() }
 }
 
-fn next_value(args: Vec(str), mut i: i64) !alloc !ffi !io !panic -> str {
+fn next_value(args: Vec(str), mut i: i64) !alloc !io !proc -> str {
     if i >= args.len() { fatal("${args[i - 1]} needs a value") }
     i += 1
     args[i - 1]
 }
 
-fn App.flags(mut self, args: Vec(str)) !alloc !ffi !io !panic {
+fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     let i = 0
     while i < args.len() {
         let x = args[i]
@@ -642,11 +614,11 @@ fn App.flags(mut self, args: Vec(str)) !alloc !ffi !io !panic {
     }
 }
 
-fn main() !alloc !ffi !fs !io !panic !proc {
+fn main() !alloc !fs !io !panic !proc {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)
-        stop(2)
+        proc.exit(2)
     }
     let app = App {}
     app.flags(args[1..])

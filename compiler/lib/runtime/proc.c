@@ -17,6 +17,23 @@ static _Noreturn void sqx_proc_exit(int64_t code) {
     if (sq_threads) _exit(c); // As in `sq_finish`.
     exit(c);
 }
+static int32_t sqx_proc__replace(SqVec *argv) {
+    int64_t n = sq_vec_len(argv);
+    if (!n) return EINVAL;
+    char **args = calloc(n + 1, sizeof(char *));
+    int e = args ? 0 : ENOMEM;
+    for (int64_t i = 0; !e && i < n; i++) if (!(args[i] = sq_cstr(((SqStr *)argv->data)[i]))) e = EINVAL;
+    if (!e) {
+        fflush(stdout);
+        signal(SIGPIPE, SIG_DFL); // The runtime ignores it, and that would be inherited.
+        execvp(args[0], args);
+        e = errno;
+        signal(SIGPIPE, SIG_IGN);
+    }
+    if (args) for (int64_t i = 0; i < n; i++) free(args[i]);
+    free(args);
+    return e;
+}
 static bool sqx_proc__timeout(int32_t e) { return e == ETIMEDOUT; }
 
 static SqStr sqx_proc__reason(int32_t e) {
