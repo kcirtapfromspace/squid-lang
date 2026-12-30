@@ -45,15 +45,6 @@ fn rotl32(x: u32, r: i64) -> u32
     requires 1 <= r && r <= 31
 { (x << r) | (x >> (32 - r)) }
 
-fn u32_le(data: Vec(u8), p: i64) -> u32
-    requires p >= 0 && p + 4 <= data.len()
-{
-    // Bound the index arithmetic and load the highest byte first so
-    // the backend can share a bounds check across the four byte reads.
-    let i = p & 0x3FFFFFFFFFFFFFFF
-    (data[i + 3].to_u32() << 24) | (data[i + 2].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i].to_u32()
-}
-
 fn put32_le(mut out: Vec(u8), v: u32) !alloc
     ensures out.len() == old(out).len() + 4
 {
@@ -77,10 +68,10 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
         while i + 16 <= end
             invariant start <= i && i <= end
         {
-            let a = u32_le(data, i)
-            let b = u32_le(data, i + 4)
-            let c = u32_le(data, i + 8)
-            let d = u32_le(data, i + 12)
+            let a = bytes.u32_le(data, i)
+            let b = bytes.u32_le(data, i + 4)
+            let c = bytes.u32_le(data, i + 8)
+            let d = bytes.u32_le(data, i + 12)
             v1 = mul32(rotl32(v1.wrapping_add(mul32(a, P2)), 13), P1)
             v2 = mul32(rotl32(v2.wrapping_add(mul32(b, P2)), 13), P1)
             v3 = mul32(rotl32(v3.wrapping_add(mul32(c, P2)), 13), P1)
@@ -95,7 +86,7 @@ fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
     while i + 4 <= end
         invariant start <= i && i <= end
     {
-        h = mul32(rotl32(h.wrapping_add(mul32(u32_le(data, i), P3)), 17), P4)
+        h = mul32(rotl32(h.wrapping_add(mul32(bytes.u32_le(data, i), P3)), 17), P4)
         i += 4
     }
     while i < end
@@ -150,10 +141,10 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
     while ip <= mf_limit
         invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
     {
-        let h = (mul32(u32_le(src, ip), P1) >> shift).to_i64() % size
+        let h = (mul32(bytes.u32_le(src, ip), P1) >> shift).to_i64() % size
         let prev = table[h]
         table[h] = ip
-        if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && u32_le(src, prev) == u32_le(src, ip) {
+        if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && bytes.u32_le(src, prev) == bytes.u32_le(src, ip) {
             let ml = 4
             while ip + ml < match_limit && prev + ml < end && src[prev + ml] == src[ip + ml]
                 invariant 4 <= ml && ip + ml <= match_limit && prev + ml <= end
@@ -175,7 +166,7 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
             anchor = ip
             if ip <= mf_limit && ip >= start + 2 {
                 let p2 = ip - 2
-                let h2 = (mul32(u32_le(src, p2), P1) >> shift).to_i64() % size
+                let h2 = (mul32(bytes.u32_le(src, p2), P1) >> shift).to_i64() % size
                 table[h2] = p2
             }
         } else {
@@ -370,11 +361,11 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
         invariant 0 <= pos && pos <= n && out.len() <= max_size
     {
         if n - pos < 4 { return .err(bad("truncated frame magic")) }
-        let magic = u32_le(data, pos)
+        let magic = bytes.u32_le(data, pos)
         pos += 4
         if (magic & 0xFFFFFFF0) == 0x184D2A50 {
             if n - pos < 4 { return .err(bad("truncated skippable frame")) }
-            let skip = u32_le(data, pos).to_i64()
+            let skip = bytes.u32_le(data, pos).to_i64()
             pos += 4
             if skip > n - pos { return .err(bad("truncated skippable payload")) }
             pos += skip
@@ -417,7 +408,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             invariant 0 <= pos && pos <= n && out.len() >= frame_start && out.len() <= max_size
         {
             if n - pos < 4 { return .err(bad("truncated block size")) }
-            let bhdr = u32_le(data, pos)
+            let bhdr = bytes.u32_le(data, pos)
             pos += 4
             if bhdr == 0 { break }
             let raw = (bhdr & 0x80000000) != 0
@@ -427,7 +418,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             pos += bsz
             if b_check {
                 if n - pos < 4 { return .err(bad("truncated block checksum")) }
-                if xxh32_slice(data, bstart, bsz, 0) != u32_le(data, pos) {
+                if xxh32_slice(data, bstart, bsz, 0) != bytes.u32_le(data, pos) {
                     return .err(bad("bad block checksum"))
                 }
                 pos += 4
@@ -446,7 +437,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
         if has_size && frame_len != expected_size { return .err(bad("content size mismatch")) }
         if c_check {
             if n - pos < 4 { return .err(bad("truncated content checksum")) }
-            if xxh32_slice(out, frame_start, frame_len, 0) != u32_le(data, pos) {
+            if xxh32_slice(out, frame_start, frame_len, 0) != bytes.u32_le(data, pos) {
                 return .err(bad("bad content checksum"))
             }
             pos += 4

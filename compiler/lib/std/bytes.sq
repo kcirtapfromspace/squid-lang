@@ -166,6 +166,12 @@ pub fn read_u32_le(data: Vec(u8), at: i64) -> Option(u32) {
     .some(x.to_u32())
 }
 
+/// The 32 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
+pub extern fn u32_le(data: Vec(u8), at: i64) -> u32 from "squid:site"
+
+/// The 64 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
+pub extern fn u64_le(data: Vec(u8), at: i64) -> u64 from "squid:site"
+
 /// Appends 32 bits little-endian.
 pub fn put_u32_le(mut data: Vec(u8), x: u32) !alloc {
     put(mut data, x.to_u64(), 4, true)
@@ -267,4 +273,12 @@ test "copies of what was there" {
             assert_eq(ours, plain)
         }
     }
+}
+
+test "words" {
+    let data = from_hex("0001020304050607f8ff")?
+    assert_eq(u32_le(data, 0), 0x03020100)
+    assert_eq(u32_le(data, 6), 0xfff80706)
+    assert_eq(u64_le(data, 2), 0xfff8070605040302)
+    for at in 0..7 { assert_eq(.some(u32_le(data, at)), read_u32_le(data, at)) }
 }

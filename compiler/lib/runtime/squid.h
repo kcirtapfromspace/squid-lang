@@ -398,6 +398,21 @@ static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from
         for (int64_t i = 0; i < n; i++) t->retain(dst + i * t->size);
     x->len += n;
 }
+// Four or eight bytes at once, the lowest first, as every system that we compile for has them in memory.
+static inline uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site) {
+    int64_t len = sq_vec_len(v);
+    if (SQ_UNLIKELY(at < 0 || at > len - 4)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 4), len);
+    uint32_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
+static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site) {
+    int64_t len = sq_vec_len(v);
+    if (SQ_UNLIKELY(at < 0 || at > len - 8)) sq_trap_slice(site, at, (int64_t)((uint64_t)at + 8), len);
+    uint64_t x;
+    memcpy(&x, v->data + at, sizeof x);
+    return x;
+}
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
     return (void *)(v->data + i * size);

@@ -57,11 +57,11 @@ fn rol64(x: u64, r: i64) -> u64 requires r >= 1 && r <= 63 { (x << r) | (x >> (6
 fn ror32(x: u32, r: i64) -> u32 requires r >= 1 && r <= 31 { (x >> r) | (x << (32 - r)) }
 
 fn u32l(d: Vec(u8), p: i64) -> u32 requires p >= 0 && p + 4 <= d.len() {
-    d[p].to_u32() | (d[p + 1].to_u32() << 8) | (d[p + 2].to_u32() << 16) | (d[p + 3].to_u32() << 24)
+    bytes.u32_le(d, p)
 }
 
 fn u64l(d: Vec(u8), p: i64) -> u64 requires p >= 0 && p + 8 <= d.len() {
-    u32l(d, p).to_u64() | (u32l(d, p + 4).to_u64() << 32)
+    bytes.u64_le(d, p)
 }
 
 fn load_block64(d: Vec(u8), off: i64, end: i64, mut m: Vec(u64)) !alloc requires off >= 0 && end >= off && end <= d.len() && m.len() == 16 {

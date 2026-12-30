@@ -2012,6 +2012,12 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             self.check(self.within(vals[1], vals[0]), n.span, "the index may be out of range", false)
             return self.item(vals[0], vals[1], n.ty)
         }
+        "u32_le" | "u64_le" => {
+            let last = self.t.sub(self.t.length(vals[0]), self.t.number(if info.name == "u32_le" { 4 } else { 8 }))
+            let a = self.t.natural(vals[1])
+            self.check(self.t.both(a, self.t.at_most(vals[1], last)), n.span, "the bytes may be out of range", false)
+            return self.nothing(n.ty)
+        }
         "str.slice" | "Vec.slice" => {
             let s = vals[0]
             let from = vals[1]

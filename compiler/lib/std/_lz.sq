@@ -1,5 +1,7 @@
 /// Internal LZ77 search for Brotli and LZMA2.
 
+import "std/bytes"
+
 pub struct Hit { n: i64 = 0, dist: i64 = 0, score: i64 = 0 }
 
 // Each bucket holds three positions keyed on six bytes and one keyed on
@@ -10,7 +12,7 @@ pub fn table(size: i64) !alloc -> Vec(i64) {
 
 fn word_at(data: Vec(u8), i: i64) -> i64 {
     if i + 4 > data.len() { return 0 }
-    data[i].to_i64() | (data[i + 1].to_i64() << 8) | (data[i + 2].to_i64() << 16) | (data[i + 3].to_i64() << 24)
+    bytes.u32_le(data, i).to_i64()
 }
 
 fn bucket(data: Vec(u8), i: i64, size: i64) -> i64 {

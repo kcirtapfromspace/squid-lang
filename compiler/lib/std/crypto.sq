@@ -37,7 +37,7 @@ pub fn nonce(len: i64) !rand !alloc -> Result(Vec(u8), CryptoError) {
 }
 fn rol32(x: u32, r: i64) -> u32 requires r >= 1 && r <= 31 { (x << r) | (x >> (32 - r)) }
 fn ror64(x: u64, r: i64) -> u64 requires r >= 1 && r <= 63 { (x >> r) | (x << (64 - r)) }
-fn u32l(d: Vec(u8), p: i64) -> u32 requires p >= 0 && p + 4 <= d.len() { d[p].to_u32() | (d[p + 1].to_u32() << 8) | (d[p + 2].to_u32() << 16) | (d[p + 3].to_u32() << 24) }
+fn u32l(d: Vec(u8), p: i64) -> u32 requires p >= 0 && p + 4 <= d.len() { bytes.u32_le(d, p) }
 fn u64b(d: Vec(u8), p: i64) -> u64 requires p >= 0 && p + 8 <= d.len() { (d[p].to_u64() << 56) | (d[p + 1].to_u64() << 48) | (d[p + 2].to_u64() << 40) | (d[p + 3].to_u64() << 32) | (d[p + 4].to_u64() << 24) | (d[p + 5].to_u64() << 16) | (d[p + 6].to_u64() << 8) | d[p + 7].to_u64() }
 fn put32l(mut out: Vec(u8), v: u32) !alloc { for s in 0..4 { out.push(((v >> (s * 8)) & 255).to_u8()) } }
 fn clamp32(src: Vec(u8)) !alloc -> Vec(u8) requires src.len() >= 32 {
