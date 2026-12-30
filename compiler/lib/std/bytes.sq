@@ -172,6 +172,9 @@ pub extern fn u32_le(data: Vec(u8), at: i64) -> u32 from "squid:site"
 /// The 64 bits at `at`, little-endian. Like `data[at]` it stops the program when they are not all there.
 pub extern fn u64_le(data: Vec(u8), at: i64) -> u64 from "squid:site"
 
+/// How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. `a` and `b` may be the same vector.
+pub extern fn same(a: Vec(u8), i: i64, b: Vec(u8), j: i64, max: i64) -> i64 from "squid:site"
+
 /// Appends 32 bits little-endian.
 pub fn put_u32_le(mut data: Vec(u8), x: u32) !alloc {
     put(mut data, x.to_u64(), 4, true)
@@ -272,6 +275,17 @@ test "copies of what was there" {
             }
             assert_eq(ours, plain)
         }
+    }
+}
+
+test "same" (a: Vec(u8), n: i64) {
+    let b = a
+    let cut = (n % (a.len() + 1)).abs()
+    if cut < a.len() { b[cut] = b[cut] ^ 1 }
+    for i in 0..a.len() + 1 {
+        assert_eq(same(a, i, b, i, 1000000), if i > cut { a.len() - i } else { cut - i })
+        assert_eq(same(a, i, a, i, 3), min(3, a.len() - i))
+        assert_eq(same(a, 0, a, i, -1), 0)
     }
 }
 

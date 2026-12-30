@@ -70,15 +70,7 @@ fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0
 }
 
 fn hbit(x: i64) -> i64 requires x >= 1 ensures result >= 0 && result <= 62 {
-    let b = 0
-    if (x >> b) >= 4294967296 { b += 32 }
-    if (x >> b) >= 65536 { b += 16 }
-    if (x >> b) >= 256 { b += 8 }
-    if (x >> b) >= 16 { b += 4 }
-    if (x >> b) >= 4 { b += 2 }
-    if (x >> b) >= 2 { b += 1 }
-
-    b
+    63 - x.to_u64().leading_zeros()
 }
 fn xbits(c: i64, ml: bool) -> i64 { if ml { if c < 32 { 0 } else if c < 36 { 1 } else if c < 38 { 2 } else if c < 40 { 3 } else if c < 42 { 4 } else if c == 42 { 5 } else { c - 36 } } else if c < 16 { 0 } else if c < 20 { 1 } else if c < 22 { 2 } else if c < 24 { 3 } else if c == 24 { 4 } else { c - 19 } }
 fn xbase(c: i64, ml: bool) -> i64 {
@@ -774,8 +766,7 @@ fn enc_blk(src: Vec(u8), s: i64, len: i64, ts: Vec(Encoder), mut short: Vec(i64)
             ip += 1 + ((ip - anc) >> 8)
             continue
         }
-        if ml >= 7 { while ip + ml + 8 <= e && bytes.u64_le(src, pr + ml) == bytes.u64_le(src, ip + ml) { ml += 8 } }
-        while ip + ml < e && src[pr + ml] == src[ip + ml] { ml += 1 }
+        ml += bytes.same(src, pr + ml, src, ip + ml, e - ip - ml)
         while ip > anc && pr > 0 && src[ip - 1] == src[pr - 1] {
             ip -= 1
             pr -= 1

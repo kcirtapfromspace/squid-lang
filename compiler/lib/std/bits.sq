@@ -64,7 +64,7 @@ pub fn Set.len(self: Set) !alloc -> i64 {
     n
 }
 
-fn low(w: u64) -> i64 requires w != 0 { ((w - 1) & ~w).count_ones() }
+fn low(w: u64) -> i64 requires w != 0 { w.trailing_zeros() }
 
 /// Least member strictly greater than x.
 pub fn Set.after(self: Set, x: u32) -> Option(u32) {

@@ -145,10 +145,10 @@ fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
         let prev = table[h]
         table[h] = ip
         if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && bytes.u32_le(src, prev) == bytes.u32_le(src, ip) {
-            let ml = 4
-            while ip + ml < match_limit && prev + ml < end && src[prev + ml] == src[ip + ml]
-                invariant 4 <= ml && ip + ml <= match_limit && prev + ml <= end
-            {
+            let ml = 4 + bytes.same(src, prev + 4, src, ip + 4, match_limit - ip - 4)
+            while ip > anchor && prev > start && src[ip - 1] == src[prev - 1] {
+                ip -= 1
+                prev -= 1
                 ml += 1
             }
             let lit_len = ip - anchor

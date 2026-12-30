@@ -659,6 +659,8 @@ static inline uint64_t sqx_u64_wrapping_add(uint64_t a, uint64_t b) { return a +
 static inline uint64_t sqx_u64_wrapping_mul(uint64_t a, uint64_t b) { return a * b; }
 static inline uint32_t sqx_u32_wrapping_add(uint32_t a, uint32_t b) { return a + b; }
 static inline int64_t sqx_u64_count_ones(uint64_t a) { return __builtin_popcountll(a); }
+static inline int64_t sqx_u64_leading_zeros(uint64_t a) { return a ? __builtin_clzll(a) : 64; }
+static inline int64_t sqx_u64_trailing_zeros(uint64_t a) { return a ? __builtin_ctzll(a) : 64; }
 static SqStr sqx_u64_to_hex(uint64_t n) {
     char b[20];
     return sq_str_new(b, snprintf(b, sizeof b, "%" PRIx64, n));

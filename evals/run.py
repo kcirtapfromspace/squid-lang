@@ -37,7 +37,10 @@ JSON = ["twitter", "citm_catalog", "canada"]
 CODECS = {
     "gzip": (["gzip", "-6c"], ["gzip", "-dc"]),
     "zstd": (["zstd", "-3qc", "--single-thread"], ["zstd", "-dqc"]),
-    "lz4": (["lz4", "-1qc"], ["lz4", "-dqc"]),
+    "lz4": (
+        ["lz4", "-1qc", "--single-thread"],
+        ["lz4", "-dqc", "--single-thread"],
+    ),
     "brotli": (["brotli", "-q", "5", "-c"], ["brotli", "-dc"]),
     "xz": (["xz", "-3c", "-T1"], ["xz", "-dc", "-T1"]),
 }

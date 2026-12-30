@@ -863,7 +863,7 @@ fn main() !alloc !io !panic -> Result(unit) {
     # Concatenated streams + 4-byte stream padding
     p1 = subprocess.check_output([xz_bin, "-c", "-1", "--check=crc32"], input=b"part one " * 100)
     p2 = subprocess.check_output([xz_bin, "-c", "-3", "--check=sha256"], input=b"part two " * 100)
-    cli_in.append(f"d {(p1 + b'\x00\x00\x00\x00' + p2 + b'\x00\x00\x00\x00').hex()}")
+    cli_in.append("d " + (p1 + bytes(4) + p2 + bytes(4)).hex())
     cli_exp.append((b"part one " * 100 + b"part two " * 100).hex())
 
     got_cli = run_lines(binary, cli_in)

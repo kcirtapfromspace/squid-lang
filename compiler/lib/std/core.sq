@@ -383,6 +383,10 @@ pub extern fn u64.wrapping_add(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u64.wrapping_mul(self: u64, x: u64) -> u64 from "squid"
 pub extern fn u32.wrapping_add(self: u32, x: u32) -> u32 from "squid"
 pub extern fn u64.count_ones(self: u64) -> i64 from "squid"
+/// How many bits above the highest one are zero: 64 for 0.
+pub extern fn u64.leading_zeros(self: u64) -> i64 from "squid"
+/// How many bits below the lowest one are zero: 64 for 0.
+pub extern fn u64.trailing_zeros(self: u64) -> i64 from "squid"
 
 /// Lower case, no `0x`, no leading zeros.
 pub extern fn u64.to_hex(self: u64) !alloc -> str from "squid"

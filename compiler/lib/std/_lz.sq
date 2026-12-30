@@ -36,18 +36,7 @@ fn record(mut t: Vec(i64), data: Vec(u8), start: i64, end: i64) !alloc {
 }
 
 pub fn log2(x: i64) -> i64 {
-    let v = x
-    let n = 0
-    if v >= 65536 { v = v >> 16
-        n += 16 }
-    if v >= 256 { v = v >> 8
-        n += 8 }
-    if v >= 16 { v = v >> 4
-        n += 4 }
-    if v >= 4 { v = v >> 2
-        n += 2 }
-    if v >= 2 { n += 1 }
-    n
+    if x < 1 { 0 } else { 63 - x.to_u64().leading_zeros() }
 }
 
 // Approximate savings in bits, allowing a shorter repeat to win.
@@ -57,8 +46,7 @@ fn best(t: Vec(i64), d: Vec(u8), i: i64, end: i64, window: i64, reps: Vec(i64), 
     for r in 0..(if xz { 4 } else { 1 }) {
         let dist = reps[r]
         if dist > i || limit < 2 { continue }
-        let n = 0
-        while n < limit && d[i + n] == d[i - dist + n] { n += 1 }
+        let n = bytes.same(d, i, d, i - dist, limit)
         if n >= 2 && n > hit.n {
             hit = Hit { n, dist, score: n * 6 - (if r == 0 { 4 } else { 8 }) }
             if n == limit { return hit }
@@ -77,8 +65,7 @@ fn best(t: Vec(i64), d: Vec(u8), i: i64, end: i64, window: i64, reps: Vec(i64), 
         }
         if k > 0 && p == recent { continue }
         if word_at(d, p) != word { continue }
-        let n = 4
-        while n < limit && d[p + n] == d[i + n] { n += 1 }
+        let n = bytes.same(d, p, d, i, limit)
         if n > hit.n {
             let score = n * 6 - log2(i - p) - 5
             if score > hit.score {

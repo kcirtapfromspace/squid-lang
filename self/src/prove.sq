@@ -2012,6 +2012,22 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             self.check(self.within(vals[1], vals[0]), n.span, "the index may be out of range", false)
             return self.item(vals[0], vals[1], n.ty)
         }
+        "same" => {
+            let a = self.t.length(vals[0])
+            let b = self.t.length(vals[2])
+            let i = self.t.natural(vals[1])
+            let j = self.t.natural(vals[3])
+            let first = self.t.both(i, self.t.at_most(vals[1], a))
+            let second = self.t.both(j, self.t.at_most(vals[3], b))
+            self.check(self.t.both(first, second), n.span, "the bytes may be out of range", false)
+            let r = self.fresh("…", n.ty)
+            self.fact(self.t.natural(r))
+            self.fact(self.t.at_most(self.t.add(vals[1], r), a))
+            self.fact(self.t.at_most(self.t.add(vals[3], r), b))
+            let none = self.t.equal(r, zero)
+            self.fact(self.t.either(none, self.t.at_most(r, vals[4])))
+            return r
+        }
         "u32_le" | "u64_le" => {
             let last = self.t.sub(self.t.length(vals[0]), self.t.number(if info.name == "u32_le" { 4 } else { 8 }))
             let a = self.t.natural(vals[1])

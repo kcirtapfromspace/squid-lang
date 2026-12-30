@@ -414,6 +414,25 @@ static inline uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite
     memcpy(&x, v->data + at, sizeof x);
     return x;
 }
+// How many bytes from `a[i]` and `b[j]` on are equal, `max` at most. Eight at a time: the lowest bit that differs is in the first byte that does.
+static inline int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site) {
+    int64_t la = sq_vec_len(a), lb = sq_vec_len(b);
+    if (SQ_UNLIKELY(i < 0 || i > la)) sq_trap_slice(site, i, la, la);
+    if (SQ_UNLIKELY(j < 0 || j > lb)) sq_trap_slice(site, j, lb, lb);
+    if (max > la - i) max = la - i;
+    if (max > lb - j) max = lb - j;
+    if (max <= 0) return 0;
+    const char *x = a->data + i, *y = b->data + j;
+    int64_t n = 0;
+    for (; max - n >= 8; n += 8) {
+        uint64_t p, q;
+        memcpy(&p, x + n, sizeof p);
+        memcpy(&q, y + n, sizeof q);
+        if (p != q) return n + (__builtin_ctzll(p ^ q) >> 3);
+    }
+    while (n < max && x[n] == y[n]) n++;
+    return n;
+}
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
     return (void *)(v->data + i * size);
