@@ -19,7 +19,8 @@ This puts `squidc` in `~/.local/bin`. Run `squidc version` to check that the she
 
 Once built, `squidc` does not need Zig for native programs. It calls `cc`, or the compiler named in `SQUID_CC`. Standard
 library modules that wrap C libraries link them only when a program imports them: `std/http` needs `libcurl`,
-`std/sqlite` needs `libsqlite3`, `std/gzip` needs `zlib`, and `std/postgres` needs `libpq`.
+`std/sqlite` needs `libsqlite3`, `std/gzip` needs `zlib`, and `std/postgres` needs `libpq`. Encrypted connections in
+`std/net` use `libcurl` as well.
 
 ## Hello
 

@@ -1,47 +1,69 @@
 #!/usr/bin/env python3
 """Every whole program in the documentation and every example has to compile, and its tests to pass.
 
-What stands in a block marked `output` right after a program is what it must print. `trap` in the first line of
-the program (`// trap`) says that it stops, `// error` that it does not compile.
+What stands in a block marked `output` right after a program is what it must print, and in one marked `prove` what
+`squidc prove` must say about it. `// trap` in the first line of the program says that it stops, `// error` that it
+does not compile. `docs.py --write` puts what they really say into those blocks: look at the difference.
 """
 import os, re, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from prover import prover
 
 ROOT = Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
-bad = count = 0
-with tempfile.TemporaryDirectory() as tmp:
-    for doc in [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "docs/book").glob("*.md"))]:
-        if doc.name == "duck-log.md": continue
-        text = doc.read_text()
-        for m in re.finditer(r"^```squid\n(.*?)^```\n(?:\n```output\n(.*?)^```)?", text, re.M | re.S):
-            if not re.search(r"^fn main\(", m[1], re.M):
-                continue
-            count += 1
-            at = text[: m.start()].count("\n") + 1
-            f = Path(tmp) / f"doc{count}.sq"
-            f.write_text(m[1])
-            wrong, stops = m[1].startswith("// error"), m[1].startswith("// trap") or "\nerror: " in "\n" + (m[2] or "")
-            if m[2] is not None:
-                r = subprocess.run([SQUIDC, "check" if wrong else "run", f.name], capture_output=True, text=True, cwd=tmp)
-                got = re.sub(rf"doc{count}\.sq", "main.sq", r.stdout + r.stderr)
-                if got.rstrip() != m[2].rstrip() or (r.returncode != 0) != (wrong or stops):
-                    bad += 1
-                    print(f"{doc.name}:{at}: prints\n{got}")
-                    continue
-            if wrong: continue
-            for command in ("check", "test", "fmt"):
-                r = subprocess.run([SQUIDC, command, *(["--check"] if command == "fmt" else []), f], capture_output=True, text=True)
-                if r.returncode or command == "check" and r.stdout + r.stderr:
-                    bad += 1
-                    print(f"{doc.name}:{at}: squidc {command}\n{r.stdout}{r.stderr}")
-                    break
-for example in [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown", ROOT / "examples/web"]:
-    count += 1
+PROGRAM = re.compile(r"^```squid\n(.*?)^```\n(?:\n```output\n(.*?)^```\n)?(?:\n```prove\n(.*?)^```\n)?", re.M | re.S)
+docs = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "docs/book").glob("*.md"))]
+docs = [(d, d.read_text()) for d in docs if d.name != "duck-log.md"]
+
+
+def squidc(*args, exe=SQUIDC, cwd=None):
+    r = subprocess.run([exe, *map(str, args)], capture_output=True, text=True, cwd=cwd)
+    return r.returncode, r.stdout + r.stderr
+
+
+def program(tmp, i, doc, at, m):
+    """What is wrong, and the blocks as they should be."""
+    folder = Path(tmp) / str(i)
+    folder.mkdir()
+    (folder / "main.sq").write_text(m[1])
+    wrong, bad, blocks = m[1].startswith("// error"), "", [None, None]
+    if m[2] is not None:
+        code, blocks[0] = squidc("check" if wrong else "run", "main.sq", cwd=folder)
+        fails = wrong or m[1].startswith("// trap") or re.search(r"^error: ", blocks[0], re.M)
+        if blocks[0].rstrip() != m[2].rstrip() or (code != 0) != bool(fails):
+            bad += f"prints (exit {code})\n{blocks[0]}"
+    if m[3] is not None:
+        blocks[1] = "$ squidc prove main.sq\n" + squidc("prove", "main.sq", exe=PROVER, cwd=folder)[1]
+        if blocks[1].rstrip() != m[3].rstrip():
+            bad += blocks[1]
+    for command in [] if wrong else [["check"], ["test"], ["fmt", "--check"]]:
+        code, said = squidc(*command, "main.sq", cwd=folder)
+        if code or command == ["check"] and said:
+            bad += f"squidc {' '.join(command)}\n{said}"
+    return bad and f"{doc.name}:{at}: {bad}", blocks
+
+
+def example(path):
     for command in ("check", "test"):
-        r = subprocess.run([SQUIDC, command, example], capture_output=True, text=True)
-        if r.returncode or command == "check" and r.stdout + r.stderr:
-            bad += 1
-            print(f"{example}: squidc {command}\n{r.stdout}{r.stderr}")
-print(f"{count} programs, {bad} bad")
-sys.exit(bad > 0 or not count)
+        code, said = squidc(command, path)
+        if code or command == "check" and said:
+            return f"{path}: squidc {command}\n{said}"
+
+
+jobs = [(doc, text.count("\n", 0, m.start()) + 1, m) for doc, text in docs for m in PROGRAM.finditer(text) if re.search(r"^fn main\(", m[1], re.M)]
+PROVER = prover() if any(m[3] is not None for _, _, m in jobs) else None
+with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
+    done = list(pool.map(lambda x: program(tmp, x[0], *x[1]), enumerate(jobs)))
+    examples = list(pool.map(example, [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown", ROOT / "examples/web"]))
+if "--write" in sys.argv:
+    for doc, text in docs:
+        for (d, _, m), (_, blocks) in reversed(list(zip(jobs, done))):
+            if d == doc:
+                for group, said in ((3, blocks[1]), (2, blocks[0])):
+                    if said is not None:
+                        text = text[: m.start(group)] + said.rstrip() + "\n" * bool(said.strip()) + text[m.end(group):]
+        doc.write_text(text)
+bad = [b for b, _ in done if b] + [e for e in examples if e]
+print("\n".join(bad + [f"{len(done) + len(examples)} programs, {len(bad)} bad"]))
+sys.exit(bool(bad) or not done)

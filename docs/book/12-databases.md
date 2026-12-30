@@ -196,7 +196,7 @@ and `NOTIFY`.
 
 ## Redis
 
-`std/redis` speaks RESP2 and RESP3 directly over `std/net`, so it needs `!net` and no external C library. Unlike the SQL
+`std/redis` speaks RESP2 and RESP3 directly over `std/net`, so it needs `!net` and, without TLS, no C library. Unlike the SQL
 handles, `redis.Client` keeps a buffered reader inside the struct and takes `mut self` on its methods; keep each client
 on one thread and do not copy it.
 
@@ -217,7 +217,7 @@ Commands return a `redis.Reply` enum covering `.null`, `.simple`, `.bulk`, `.int
 `client.command` runs any command by name, `client.pipeline` sends a batch before reading replies, and
 `client.transaction` wraps a batch in `MULTI` and `EXEC`. For pub/sub, open a dedicated client, call `subscribe`, and
 read messages with `receive`. Server errors set `RedisError.server` to `true` and leave the connection usable; after a
-transport or protocol error, reconnect. `std/redis` does not speak TLS, so put a local proxy in front when crossing a
-network.
+transport or protocol error, reconnect. Across a network set `tls: .some(net.Tls {})` in the options: the connection is
+encrypted from the first byte, and the certificate and name of the server are checked.
 
 Next: [in the browser](13-browser.md).
