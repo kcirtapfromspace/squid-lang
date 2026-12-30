@@ -12,11 +12,18 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
 - New effects `db` and `thread`; `!any` for callbacks.
 - WebAssembly: `--target wasm` for WASI, `--target web` for browsers and Node, with types for TypeScript.
 - `squidc profile`: time by function and line, memory, copies and waiting for locks; `--folded` for flame graph viewers.
-- A library of 26 modules: files, processes, HTTP(S) client and server, WebSockets, SQLite, PostgreSQL, JSON, CSV, TOML, protobuf,
-  time zones, regular expressions, hashes, compression and more.
+- A library of 48 modules: files, processes, HTTP(S) client and server, WebSockets, TCP with TLS, mail, SQLite, PostgreSQL, Redis,
+  JSON, YAML, XML, TOML, CSV, CBOR, MessagePack, protobuf, zip, tar, time zones, cron, regular expressions, hashes and more.
+- `squidc prove`: which contracts and which of the language's own checks can never fail, without running anything. `proved` on a
+  function keeps it so. `invariant` for loops, `old(x)` for what a value was before. A small kernel checks every proof.
+- Tests with inputs: `test "name" (xs: Vec(i64)) { ... }` runs with a hundred of them and makes a failing one small.
+  `std/explore` goes through every order of steps.
+- `--sanitize=thread` finds data races in C code that a program calls. `docs/safety.md` says what memory safety rests on.
+- A guide in 15 chapters, `docs/book/`. Its programs are run with every change, and what they print is compared.
 - `http.stream` writes a reply a piece at a time on its own thread. `Stream.wait` wakes when the client leaves or the server stops.
 - One C backend instead of an interpreter, LLVM and C. The compiler is rewritten (26,000 lines to 10,000).
 - A second compiler, written in Squid (`self/`). It gives the same messages and the same C as the first, and compiles itself.
+  It is the one in the releases; `prove` is only there.
 - `new`, `run`, `test`, `fix`, `doc`, `guide`, `add`, `fetch`; a complete language server.
 
 ## v0 (2026-05-06)

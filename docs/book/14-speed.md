@@ -1,0 +1,185 @@
+# Speed
+
+Measure the program with the work you want it to do. When it takes too long, `squidc profile` tells you where
+the time went and which lines made copies.
+
+## A release build
+
+A recorder keeps the last ten minutes of readings, fifty a second. Here a loop supplies the thirty thousand
+numbers so that there is no waiting for the instrument.
+
+```squid
+fn add(readings: Vec(i64), n: i64) !alloc -> Vec(i64) {
+    let out = readings
+    out.push(n)
+    out
+}
+
+fn main() !io !alloc {
+    let readings: Vec(i64) = []
+    for i in 0..30000 { readings = add(readings, i % 100) }
+    print(readings.len())
+}
+```
+
+```output
+30000
+```
+
+Save it as `readings.sq`. Both `build` and `profile` already turn on release optimizations, so `--release`
+on `build` is optional. Run the file it made to leave compilation out of the measurement.
+
+```sh
+squidc build --release readings.sq -o readings
+time ./readings
+squidc profile readings.sq
+```
+
+## Reading the profile
+
+Here is one run. The first line is the program's own answer.
+
+```text
+30000
+
+0.06 s of processor time in 0.06 s, 1 thread, 42 samples
+
+   self   total  function
+  93.6%   93.6%  add                              readings.sq:1
+   6.4%  100.0%  main                             readings.sq:7
+
+time by line, with what the standard library did for it
+  93.6%  readings.sq:3            out.push(n)   [copying a Vec 100%]
+   6.4%  readings.sq:9            for i in 0..30000 { readings = add(readings, i % 100) }   [malloc and free 100%]
+
+below the program's functions
+  93.6%  copying a Vec
+   6.4%  malloc and free
+
+memory asked for: 6867 MB in 29573 blocks
+ 100.0%  readings.sq:3            out.push(n)
+
+copied because a value was changed while something else held it: 3433 MB in 29738 copies
+ 100.0%  readings.sq:3            out.push(n)   [copying a Vec 100%]
+```
+
+`total` counts the time in a function and everything it called. That gives `main` the whole run. Look down
+`self` to find who did the work. Nearly all of it went to `add`. The next table takes it down to a line and
+counts the work of the library with the line that asked for it.
+
+The profiler looks in on the program from time to time. With only 42 samples the percentages will vary quite
+a bit. The interesting number here is further down. A list of thirty thousand eight-byte numbers takes
+240,000 bytes for the numbers. Over three thousand megabytes went into copying them.
+
+The memory figures too are estimates. They add up work over the run. A program can ask for a great deal of
+memory this way and never hold much at once.
+
+## Who else holds the list
+
+`let out = readings` costs very little. It gives the same block of memory another holder. The trouble comes
+one line later. `push` has to leave the argument alone, so it copies all the numbers into a new block before
+putting one more at the end.
+
+The caller throws away the old list as soon as it gets the new one. By then the copy has been made. For
+twice as many readings there are twice as many calls, each copying twice as much on average.
+
+Give `add` the caller's variable to change.
+
+```squid
+fn add(mut readings: Vec(i64), n: i64) !alloc { readings.push(n) }
+
+fn main() !io !alloc {
+    let readings: Vec(i64) = []
+    for i in 0..30000 { add(mut readings, i % 100) }
+    print(readings.len())
+}
+```
+
+```output
+30000
+```
+
+On the same machine the second run finished before the profiler got a single sample of processor time.
+There is still work to do when the list runs out of room. But most calls can put the number straight into
+a spare place at the end.
+
+## Making room
+
+When you know the count, `reserve(n)` makes room for `n` more elements. It leaves the length alone. Here the
+first reading is already in when the next batch arrives.
+
+```squid
+fn main() !alloc !io {
+    let readings = [18]
+    readings.reserve(3)
+    print(readings.len())
+    for n in 19..22 { readings.push(n) }
+    print(readings)
+}
+```
+
+```output
+1
+[18, 19, 20, 21]
+```
+
+If you want to write by index from the start, `Vec.filled(4, 0)` gives you four places you can write to.
+Reserving four on an empty list would still leave index zero out of range.
+
+## What a read costs
+
+Passing a list to a function that reads it costs no copy of its elements. The function borrows the value for
+the call. A slice of text shares the bytes too. A slice of a list copies the part you asked for.
+
+```squid
+fn station(line: str) -> str {
+    let .some(i) = line.find(",") else { return line }
+    line[..i]
+}
+
+fn main() !io {
+    print(station("North Pier,18"))
+    print(station("Hill"))
+}
+```
+
+```output
+North Pier
+Hill
+```
+
+Keeping the name this way can keep the whole line alive. Squid counts who holds the bytes and gives them
+back when the last holder goes. Taking and dropping a share costs a change to that count. Once threads
+start, those changes are atomic.
+
+The checks on indexes, slices and arithmetic still apply in a release build. A check that the C compiler can
+see always passes can cost nothing. Writing `proved` on a function does not turn checks off.
+
+## Timing part of a program
+
+`time.monotonic()` gives seconds from an unspecified start. Subtract two readings. Put the preparation before
+the first and the printing after the second.
+
+```squid
+import "std/time"
+
+fn main() !alloc !io !panic !time {
+    let readings: Vec(i64) = []
+    let start = time.monotonic()
+    readings.reserve(30000)
+    for i in 0..30000 { readings.push(i % 100) }
+    let seconds = time.monotonic() - start
+    assert(seconds >= 0.0)
+    print(readings.len())
+}
+```
+
+```output
+30000
+```
+
+Replace the assertion with `print(seconds)` and remove `!panic` to see the time. Keep the length as well so you
+know how much work got done. For a short job, time a batch and divide by the number of jobs. Run several
+batches before deciding that a change helped.
+
+See [packages](15-packages.md).

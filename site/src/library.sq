@@ -54,7 +54,7 @@ fn group(name: str) -> str {
     }
 }
 
-pub struct Module { name: str, summary: str, effects: Vec(str) }
+pub struct Module { name: str, summary: str, effects: Vec(str), doc: str = "" }
 
 /// The first sentence of a module's text, and the effects of its functions.
 pub fn about(name: str, doc: str) !alloc -> Module {
@@ -64,12 +64,25 @@ pub fn about(name: str, doc: str) !alloc -> Module {
     for effect in ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread"] {
         if doc.lines().any(|line| line.starts_with("fn ") && line.contains(" !" + effect)) { effects.push(effect) }
     }
-    Module { name, summary, effects }
+    Module { name, summary, effects, doc }
+}
+
+fn groups() !alloc -> Vec(str) {
+    ["Web and network", "Databases", "Data formats", "Files and system", "Text and numbers", "Time and chance", "Threads and services", "Compression, archives, pictures"]
+}
+
+/// All names in one list, those that belong together next to each other.
+pub fn names(modules: Vec(Module)) !alloc -> str {
+    let out = ""
+    for title in groups() {
+        for m in modules { if group(m.name) == title && m.name != "core" { out += "<li><a href=\"/library/${m.name}/\">${m.name}</a>" } }
+    }
+    out
 }
 
 pub fn index(modules: Vec(Module)) !alloc -> markdown.Page {
     let page = markdown.Page { title: "Library", html: "<h1>Library</h1><p>All of it comes with the compiler. The cells show which effects a module's functions have.</p>\n" }
-    for title in ["Text and numbers", "Data formats", "Files and system", "Web and network", "Databases", "Threads and services", "Time and chance", "Compression, archives, pictures"] {
+    for title in groups() {
         let id = title.lower().replace(" ", "-")
         page.headings.push(markdown.Heading { id, text: title, level: 2 })
         page.html += "<h2 id=\"${id}\">${title}</h2>\n<ul class=\"shelf\">\n"

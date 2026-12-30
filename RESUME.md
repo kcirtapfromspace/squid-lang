@@ -12,10 +12,15 @@ v1 stands on its own. Its yardstick is `spotter`, a real service that also exist
 same black-box tests. `docs/measurements.md` has the numbers, `docs/neighbours.md` says where Squid stands among other
 languages and what it does not do.
 
+There are two compilers. `compiler/` is in Zig: it needs nothing but Zig and is the referee. `self/` is in Squid: it compiles
+itself, has `prove`, and is what `tools/release.sh` packs. A change of the language is made in both, and
+`python3 tests/self.py compare` says whether they still agree to the byte.
+
 ## Read order
 
 1. `SQUID.md`: the design, and why
-2. `docs/guide.md`: the language as its users see it. `squidc guide` prints it, so it must stay true
+2. `docs/guide.md`: the language as its users see it. `squidc guide` prints it, so it must stay true. `docs/book/` is the
+   same at length
 3. `docs/internals.md`: how the compiler works, how to add to the library, the tests
 4. The last rounds of `docs/duck-log.md`
 
@@ -23,8 +28,11 @@ languages and what it does not do.
 
 ```sh
 zig build && zig build test && python3 tests/all.py     # 90 seconds; nothing is done before this passes
+python3 tests/self.py all                               # after any change to a compiler: both give the same
 python3 tests/fuzz.py 3000 1                            # after any change to codegen.zig or squid.c
 python3 tests/flow.py 3000 1                            # the same, about control flow
+python3 tests/prove_fuzz.py 3000 1                      # after any change to the prover: "proved" must be true
+python3 tests/docs.py --write                           # puts what programs print into the guide; read the difference
 python3 bench/run.py                                    # after any change meant to make it faster
 ```
 
@@ -40,9 +48,9 @@ python3 bench/run.py                                    # after any change meant
 
 ## Next
 
-- Before a release: choose a licence, push, set `version` in `compiler/main.zig`, push a tag of the same name
+- Before a release: choose a licence, push, set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
   (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
-- Still missing: HTTP/2, Redis, structured concurrency with cancellation, vector instructions.
+- Still missing: HTTP/2, structured concurrency with cancellation, vector instructions.
 - WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

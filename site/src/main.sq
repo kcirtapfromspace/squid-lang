@@ -83,16 +83,20 @@ fn Site.guide(mut self: Site) !alloc !fs -> Result(unit) {
     .ok
 }
 
-fn Site.library(mut self: Site) !alloc !fs !proc !io -> Result(unit) {
-    let modules: Vec(library.Module) = []
-    for line in compiler([self.exe, "doc"])?.lines() {
+fn modules(exe: str) !alloc !proc -> Result(Vec(library.Module)) {
+    let out: Vec(library.Module) = []
+    for line in compiler([exe, "doc"])?.lines() {
         let .some(rest) = line.strip_prefix("std/") else { continue }
         let name = rest.words()[0]
-        let doc = compiler([self.exe, "doc", "std/" + name])?
-        let about = library.about(name, doc)
-        modules.push(about)
-        let title = if name == "core" { "Built-ins (core)" } else { "std/" + name }
-        self.page("/library/${name}/", library.module(title, doc), about.summary)?
+        out.push(library.about(name, compiler([exe, "doc", "std/" + name])?))
+    }
+    .ok(out)
+}
+
+fn Site.library(mut self: Site, modules: Vec(library.Module)) !alloc !fs !io -> Result(unit) {
+    for m in modules {
+        let title = if m.name == "core" { "Built-ins (core)" } else { "std/" + m.name }
+        self.page("/library/${m.name}/", library.module(title, m.doc), m.summary)?
     }
     self.page("/library/", library.index(modules), "Squid standard library by module.")?
     print("${modules.len()} library modules")
@@ -120,7 +124,11 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     fs.make_dir(out)?
     site.assets()?
     art.write(root, out)?
-    site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
+    let modules = modules(exe)?
+    let parts = front.parts(root)?
+    parts["modules"] = library.names(modules)
+    parts["module-count"] = "${modules.len()}"
+    site.write("index.html", home.render(root, template, version, parts)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.guide()?
     site.page("/guide/all/", markdown.render(guide), "All of Squid on one page.")?
@@ -128,7 +136,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
         let [name, about] = p else { continue }
         site.page("/${name}/", markdown.render(fs.read_text("${root}/../docs/${name}.md")?), about)?
     }
-    site.library()?
+    site.library(modules)?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
     site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${ORIGIN}/sitemap.xml\n")?

@@ -12,7 +12,7 @@ how do you know what a program does without reading all of it? A [catalogue](htt
   your back.
 - **Nothing goes wrong in silence.** Errors are values that must be looked at. A number that does not fit, or an
   index out of range, stops the program and says where.
-- **Little to learn.** The guide is one page.
+- **Little to learn.** The language fits on one page.
 
 ## Neighbours
 
@@ -33,10 +33,12 @@ Claude, which made a good part of Squid, comes from the company that made Rattle
 
 ## What Squid does not do
 
-- **Libraries.** 26 modules come with it: HTTP, WebSockets, SQLite, PostgreSQL, JSON and what a service needs
-  around them. Nothing for Redis, HTTP/2, windows or graphics. There is no package registry; a dependency is a
-  repository and a revision.
+- **Libraries.** 48 modules come with it: HTTP, WebSockets, SQLite, PostgreSQL, Redis, mail, a dozen data formats and
+  what a service needs around them. Nothing for HTTP/2, windows or graphics. There is no package registry; a
+  dependency is a repository and a revision.
 - **Windows.** Squid makes programs for macOS and Linux, and WebAssembly.
+- **Proofs of everything.** `squidc prove` shows that an index is in range or that a contract holds, one function at a
+  time. It has no "for all" and no "there is", and it says nothing about the machine code. Rattle and SPARK go further.
 - **Control over memory.** Counting references costs time, and you cannot choose where a value lives. For the last
   bit of speed take Rust, Zig or C.
 - **Cancelling.** There are threads, locks and channels, but no tree of tasks that ends together.

@@ -1,0 +1,196 @@
+# Packages
+
+A file can use the public names of another file with `import`. When two programs want the same files, put
+them in a package and give it a name.
+
+## A second file
+
+A ride costs forty cents a stop, up to two dollars fifty. The ticket machine needs to know the fare.
+It can leave the price of a single stop to the people who set the rates.
+
+```squid
+fn uncapped(stops: i64) -> i64 { stops * 40 }
+
+pub fn fare(stops: i64) -> i64 { min(250, uncapped(stops)) }
+
+fn main() !io {
+    print(fare(3))
+    print(fare(9))
+}
+```
+
+```output
+120
+250
+```
+
+`pub` lets another file call `fare`. Leave it off `uncapped` and only code in this file can call it.
+The same goes for types. The fields of a public struct are public too, except for names that start with `_`.
+
+Start a project and put the first two functions above in `tickets/src/rates.sq`. Replace the `main.sq` that
+`squidc new` wrote with a call to the new file.
+
+```sh
+squidc new tickets
+cd tickets
+cat > src/rates.sq <<'SQ'
+fn uncapped(stops: i64) -> i64 { stops * 40 }
+
+pub fn fare(stops: i64) -> i64 { min(250, uncapped(stops)) }
+SQ
+cat > src/main.sq <<'SQ'
+import "./rates" as city
+
+fn main() !io {
+    print(city.fare(3))
+    print(city.fare(9))
+}
+SQ
+squidc run
+```
+
+The two fares come out as before. The dot in `"./rates"` means the folder of the file doing the importing.
+Leave off the `.sq`. Without `as city` the call would read `rates.fare(3)`. Either way you can see at the
+call which file to open.
+
+## A package next door
+
+Now the journey planner wants to quote the same fares. Move the two functions to a folder beside `tickets`.
+The file a package offers to other packages is `src/lib.sq` by default.
+
+```sh
+mkdir -p ../rates/src
+mv src/rates.sq ../rates/src/lib.sq
+```
+
+Write `../rates/squid.toml`. This file gives the package its name.
+
+```toml
+[package]
+name = "rates"
+```
+
+In `src/main.sq` change `import "./rates" as city` to `import "rates" as city`. Tell the ticket machine where
+to find `rates`, still working in `tickets`.
+
+```sh
+squidc add rates --path ../rates
+squidc run
+```
+
+`add` writes a line under `[dependencies]` in the ticket machine's own `squid.toml`. The path is relative to
+that file. A change to the fare in the next folder takes effect on the next run. To give the package room to
+make a list of fares but keep it away from files and the network, edit the line to read as follows.
+
+```toml
+[dependencies]
+rates = { path = "../rates", effects = ["alloc"] }
+```
+
+## A particular version
+
+For a package kept in Git, replace the path with the address of the repository and a `rev`. Use a tag or a
+commit. Here the address stands for the repository where the city keeps its fares.
+
+```toml
+[dependencies]
+rates = { git = "https://example.org/city/rates.git", rev = "v2", effects = ["alloc"] }
+```
+
+```sh
+squidc fetch
+```
+
+Keep `squid.lock` with the program. It records the commit the tag named when the package was fetched.
+Even if somebody moves the tag, another person with the lock file can fetch the same code. The import in
+`main.sq` stays the same whichever way you get the package.
+
+## What others see
+
+Write `///` above a public name to say what it means. Give the file an introduction with the same three
+slashes at the very top and a blank line after it.
+
+```squid
+/// Fares in cents.
+
+/// The fare for one journey of any length.
+pub fn fare(stops: i64) -> i64 { min(250, stops * 40) }
+
+fn main() !io { print(fare(9)) }
+```
+
+```output
+250
+```
+
+Save this one as `fare.sq` and ask for the whole file or for a single name.
+
+```sh
+squidc doc ./fare.sq
+squidc doc ./fare.sq fare
+```
+
+The first command gives both comments and the signature of `fare`. The second leaves out the introduction.
+Neither shows the body or the private `main`. `//!` is an ordinary comment in Squid. It stays in the file
+and does not appear in the documentation.
+
+## Calling C
+
+`extern fn` gives the signature of a function whose body is elsewhere. Here `abs` comes from the C library.
+Its argument and answer are both C `int`, here `i32`.
+
+```squid
+extern fn abs(n: i32) !ffi -> i32 from "c"
+
+fn main() !ffi !io {
+    let change: i32 = -7
+    print(abs(change))
+}
+```
+
+```output
+7
+```
+
+You have to get the types right yourself. You also have to know which arguments C accepts. The most negative
+`i32` has no positive counterpart that fits in an `i32`. One way to stay clear of it is to take a smaller
+number and widen it before the call.
+
+```squid
+extern fn abs(n: i32) !ffi -> i32 from "c"
+
+pub trusted fn distance(change: i16) -> i32 { abs(change.to_i32()) }
+
+fn main() !io { print(distance(-7)) }
+```
+
+```output
+7
+```
+
+On a `trusted fn` the compiler takes your word for the effects. Here the caller sees a function with no
+effects, though the body calls C. A dependency that contains either kind of declaration needs permission
+in the program's `squid.toml`, even if the program never calls that function.
+
+```toml
+[dependencies]
+rates = { path = "../rates", trusted = true, effects = ["alloc", "ffi"] }
+```
+
+The two settings do different jobs. The list allows the declared `!ffi` on `abs`. `trusted = true` says you
+trust the declarations themselves. No list of effects can check what the C code actually does.
+
+## Looking at the C
+
+Save the first program that calls `abs` as `distance.sq`.
+
+```sh
+squidc build distance.sq --emit-c -o distance.c
+```
+
+Look near the end of `distance.c`, past the runtime. There is a C declaration for `abs` under a name of
+its own, a function for the Squid `main` with an `int32_t` for the change, and a call to the runtime to
+print the answer. The C `main` starts the runtime, sets up constants, calls your function and hands the
+exit code back through the runtime.
+
+See [memory safety](../safety.md).
