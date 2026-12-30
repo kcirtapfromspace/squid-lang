@@ -2240,6 +2240,18 @@ const Ctx = struct {
             if (!allow_spawn) s.diags.err("TGT_NO_THREADS", name_span, "threads do not work in WebAssembly; `task.spawn` cannot be used here", .{});
         }
         for (out, info.params) |o, p| c.passed(o.node, p.ty, info.full_name);
+        // Count without materializing matches. Both calls have already been checked.
+        if (std.mem.eql(u8, info.full_name, "Vec.len") and out.len == 1 and out[0].node.kind == .call) {
+            const inner = out[0].node.kind.call;
+            if (inner.inst < s.insts.items.len and inner.args.len == 2) {
+                const f = s.fns.items[s.insts.items[inner.inst].fn_];
+                if (std.mem.eql(u8, f.full_name, "Regex.find_all") and std.mem.eql(u8, s.modules[f.module].name, "std/regex")) {
+                    if (c.method(inner.args[0].node.ty, "_count")) |m| {
+                        if (m == .fn_) return c.node(info.ret, span, .{ .call = .{ .inst = c.instance(m.fn_, &.{}), .args = inner.args } });
+                    }
+                }
+            }
+        }
         const inst = c.instance(id, slots[0..n]);
         return c.node(s.types.subst(info.ret, slots[0..n]), span, .{ .call = .{ .inst = inst, .args = out } });
     }

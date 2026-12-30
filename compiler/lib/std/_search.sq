@@ -1,0 +1,31 @@
+/// Byte searches used by text matchers. Positions may be inside a UTF-8 character.
+
+/// First of one to three bytes at or after `from`, or the length of the text.
+pub extern fn scan(s: str, from: i64, first: Vec(u8)) -> i64 from "squid:site"
+
+/// Whether the machine can look up sixteen buckets in parallel.
+pub extern fn parallel() -> bool from "squid"
+
+/// First position where the masks for 2, 3, 4 or 6 consecutive bytes have a bit
+/// in common, or the text length. Byte x at offset j uses bucket
+/// 16*j + ((x ^ (x >> 3)) & 15). Supply sixteen masks per offset.
+pub extern fn filter(s: str, from: i64, sets: Vec(u8)) -> i64 from "squid:site"
+
+/// Make room for n more bytes without changing the text.
+pub extern fn reserve(mut out: str, n: i64) !alloc from "squid"
+
+test "byte candidates and short tails" {
+    let sets = Vec.filled(32, 0.to_u8())
+    for i in 0..2 {
+        let b = "ab".byte(i).to_i64()
+        sets[16 * i + ((b ^ b >> 3) & 15)] = 1
+    }
+    for n in 0..40 {
+        let s = "x".repeat(n) + "ab"
+        assert_eq(filter(s, 0, sets), n)
+        assert_eq(filter(s, n + 1, sets), s.len())
+        assert_eq(scan(s, 0, ['a', 'b', 'c']), n)
+        assert_eq(scan(s, n + 1, ['b']), n + 1)
+        assert_eq(scan(s, 0, ['c', 'd']), s.len())
+    }
+}
