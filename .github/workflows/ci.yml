@@ -22,6 +22,8 @@ jobs:
     env:
       SQUID_CC: clang
       SQUID_SLOW: 4
+      # These measure time. On this Mac half a second takes a whole one, so they run on Linux, and on our own Macs.
+      SQUID_SKIP: ${{ startsWith(matrix.os, 'macos') && 'http_stress ws postgres profile' || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2

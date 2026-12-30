@@ -1159,6 +1159,12 @@ fn web_store_val(mut out: str, base: web.Base, expr: str) !alloc {
     }
 }
 
+/// `Vec.len`.
+fn Gen.is_len(self, inst: i64) -> bool {
+    let info = self.s.fns[self.s.insts[inst].func]
+    info.is_extern && info.full_name == "Vec.len"
+}
+
 // ---- looking through the tree
 
 fn root(n: tir.Node) -> Option(i64) {
@@ -1404,6 +1410,181 @@ fn count_uses_stmt(s: tir.Stmt, id: i64) -> i64 {
     }
 }
 
+/// A variable, or fields of one.
+fn is_path(n: tir.Node) -> bool {
+    match n.kind {
+        .local(_) => true
+        .field(obj, _) => is_path(obj)
+        _ => false
+    }
+}
+
+fn same_path(a: tir.Node, b: tir.Node) -> bool {
+    match a.kind {
+        .local(i) => if let .local(j) = b.kind { i == j } else { false }
+        .field(x, i) => if let .field(y, j) = b.kind { i == j && same_path(x, y) } else { false }
+        _ => false
+    }
+}
+
+/// `read` and `write` go through an index into a `Vec`; `value` may share it, `change` gives it another length.
+enum How { read, write, len, value, change }
+
+/// Without a path it is the whole variable.
+struct Use { id: i64, path: Option(tir.Node), how: How }
+
+/// What a loop does with variables and their fields.
+struct Uses {
+    list: Vec(Use) = []
+    /// Variables that begin inside.
+    inside: Vec(i64) = []
+}
+
+fn Uses.add(mut self, n: tir.Node, how: How) !alloc {
+    if let .some(id) = root(n) { self.list.push(Use { id, path: .some(n), how }) }
+}
+
+/// The list, if `n` is an element of one that has a path.
+fn by_index(g: Gen, n: tir.Node) !alloc -> Option(tir.Node) {
+    let .index(obj, _) = n.kind else { return .none }
+    let .vec(_) = g.s.types.kind(obj.ty) else { return .none }
+    if is_path(obj) { .some(obj) } else { .none }
+}
+
+fn Uses.look(mut self, g: Gen, n: tir.Node) !alloc {
+    if is_path(n) {
+        self.add(n, .value)
+        return
+    }
+    match n.kind {
+        .index(_, index) => {
+            if let .some(list) = by_index(g, n) {
+                self.add(list, .read)
+                // The list as it was before the index was worked out: that is a copy.
+                if let .some(id) = root(list) && mutates(index, id) { self.add(list, .value) }
+                self.look(g, index)
+                return
+            }
+        }
+        .call(inst, args) => {
+            if g.is_len(inst) && is_path(args[0].node) {
+                self.add(args[0].node, .len)
+                return
+            }
+            for a in args { if a.is_mut { self.assigned(g, a.node) } }
+        }
+        .call_value(_, args) => { for a in args { if a.is_mut { self.assigned(g, a.node) } } }
+        .lambda(b) => {
+            for k in b.captures { self.list.push(Use { id: k.outer, path: .none, how: .value }) }
+            return
+        }
+        .block(stmts, value) => {
+            for s in stmts { self.look_stmt(g, s) }
+            if let .some(v) = value { self.look(g, v) }
+            return
+        }
+        .choose(conds, then, other) => {
+            self.look_conds(g, conds)
+            self.look(g, then)
+            if let .some(e) = other { self.look(g, e) }
+            return
+        }
+        .matches(subject, arms) => {
+            self.look(g, subject)
+            for a in arms {
+                binds(a.pattern, mut self.inside)
+                if let .some(guard) = a.guard { self.look(g, guard) }
+                self.look(g, a.body)
+            }
+            return
+        }
+        _ => {}
+    }
+    for x in n.parts() { self.look(g, x) }
+}
+
+fn Uses.look_conds(mut self, g: Gen, conds: Vec(tir.Cond)) !alloc {
+    for c in conds {
+        if let .some(p) = c.pattern { binds(p, mut self.inside) }
+        self.look(g, c.node)
+    }
+}
+
+fn Uses.look_stmt(mut self, g: Gen, s: tir.Stmt) !alloc {
+    match s {
+        .bind(id, v) => {
+            self.inside.push(id)
+            self.look(g, v)
+        }
+        .bind_pattern(p, v, other) => {
+            binds(p, mut self.inside)
+            self.look(g, v)
+            if let .some(e) = other { self.look(g, e) }
+        }
+        .assign(target, _, v, _) => {
+            self.assigned(g, target)
+            self.look(g, target)
+            self.look(g, v)
+        }
+        .expr(v) => self.look(g, v)
+        .later(v) => self.look(g, v)
+        .loop(conds, inv, body) => {
+            self.look_conds(g, conds)
+            for v in inv { self.look(g, v) }
+            self.look(g, body)
+        }
+        .each_number(id, a, b, inv, body) => {
+            self.inside.push(id)
+            self.look(g, a)
+            self.look(g, b)
+            for v in inv { self.look(g, v) }
+            self.look(g, body)
+        }
+        .each(first, second, xs, inv, body) => {
+            if let .some(id) = first { self.inside.push(id) }
+            if let .some(id) = second { self.inside.push(id) }
+            self.look(g, xs)
+            for v in inv { self.look(g, v) }
+            self.look(g, body)
+        }
+    }
+}
+
+fn Uses.assigned(mut self, g: Gen, target: tir.Node) !alloc {
+    let n = target
+    while true {
+        if is_path(n) {
+            self.add(n, .change)
+            return
+        }
+        if let .some(list) = by_index(g, n) {
+            self.add(list, .write)
+            return
+        }
+        match n.kind {
+            .field(x, _) => { n = x }
+            .index(x, _) => { n = x }
+            _ => return
+        }
+    }
+}
+
+/// Whether it is all of `path` or something that `path` is a part of.
+fn Use.covers(self, id: i64, path: tir.Node) -> bool {
+    if self.id != id { return false }
+    let .some(whole) = self.path else { return true }
+    let n = path
+    while !same_path(whole, n) {
+        let .field(x, _) = n.kind else { return false }
+        n = x
+    }
+    true
+}
+
+/// A list whose length a loop does not change: C variables with its length, the address of its elements, and whether
+/// the loop has made them its own; empty if it only reads. `depth` is how many frames there were before the body.
+struct Seen { path: tir.Node, len: str, data: str, mine: str, depth: i64 }
+
 // ---- one function
 
 struct Val {
@@ -1424,7 +1605,7 @@ enum Cleanup {
 enum Place {
     local(i64)
     field(Place, i64)
-    elem(Place, Val, i64, tree.Span)
+    elem(Place, Val, i64, tree.Span, Option(Seen))
     entry(Place, Val, i64, i64, tree.Span)
     cell(str)
 }
@@ -1436,6 +1617,7 @@ struct Fun {
     frames: Vec(Vec(Cleanup)) = []
     /// How many frames were there when the loop's body began.
     loops: Vec(i64) = []
+    seen: Vec(Seen) = []
     /// How each variable is read in C.
     text: Vec(str) = []
     n: i64 = 0
@@ -1510,11 +1692,15 @@ fn Fun.unwind(mut self, mut g: Gen, depth: i64) !alloc !panic {
                     self.line(g, dt)
                 }
                 .later(n) => {
+                    // From before a loop: it may do what the loop does not.
+                    let seen = self.seen
+                    self.seen = seen.filter(|x| x.depth <= i)
                     self.line(g, "{ // defer")
                     self.push_frame()
                     let _ = self.expr(mut g, n)
                     self.pop_frame(mut g, true)
                     self.line(g, "}")
+                    self.seen = seen
                 }
             }
         }
@@ -1634,21 +1820,11 @@ fn Fun.steady(mut self, mut g: Gen, n: tir.Node, v: Val, later: Vec(tir.Node)) !
     let .some(r) = root(n) else { return self.keep(mut g, v) }
     for x in later { if mutates(x, r) { return self.keep(mut g, v) } }
     // An index out of range has to stop the program now, not after what comes later.
-    if is_plain(n) { return v }
+    if is_path(n) { return v }
     let t = self.temp()
     let c = g.c_type(v.ty)
     self.line(g, "${c} ${t} = ${v.code};")
     Val { code: t, ty: v.ty, cheap: true }
-}
-
-/// A variable, or fields of one.
-fn is_plain(n: tir.Node) -> bool {
-    let x = n
-    while let .field(obj, _) = x.kind { x = obj }
-    match x.kind {
-        .local(_) => true
-        _ => false
-    }
 }
 
 fn Fun.contract(mut self, mut g: Gen, n: tir.Node, what: str) !alloc !panic {
@@ -1673,7 +1849,9 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
     if !self.body.post.is_empty() {
         if let .some(r) = self.body.result_local { self.text[r] = name }
         let saved = self.frames
+        let seen = self.seen
         self.frames = []
+        self.seen = []
         self.push_frame()
         for e in self.body.post { self.contract(mut g, e, "an `ensures` contract is broken") }
         for k in self.body.snapshots {
@@ -1684,8 +1862,58 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
             }
         }
         self.frames = saved
+        self.seen = seen
     }
     if code.is_some() { self.line(g, "return ${name};") } else { self.line(g, "return;") }
+}
+
+// ---- lists in loops
+
+fn Fun.seen_as(self, n: tir.Node) -> Option(Seen) {
+    if !is_path(n) { return .none }
+    for x in self.seen { if same_path(x.path, n) { return .some(x) } }
+    .none
+}
+
+/// Before a loop: takes the length and the address out of lists that the loop only reads or writes by index.
+/// Gives how many there were before, for the end of the loop.
+fn Fun.look(mut self, mut g: Gen, names: Vec(Option(i64)), conds: Vec(tir.Cond), inv: Vec(tir.Node), body: tir.Node) !alloc !panic -> i64 {
+    let before = self.seen.len()
+    let u = Uses {}
+    for x in names { if let .some(id) = x { u.inside.push(id) } }
+    u.look_conds(g, conds)
+    for v in inv { u.look(g, v) }
+    u.look(g, body)
+    for x in u.list {
+        if x.how != .read && x.how != .write { continue }
+        let .some(path) = x.path else { continue }
+        if self.seen_as(path).is_some() || u.inside.contains(x.id) { continue }
+        let written = false
+        let shared = false
+        let changed = false
+        for y in u.list {
+            if !y.covers(x.id, path) { continue }
+            match y.how {
+                .write => { written = true }
+                .value => { shared = true }
+                .change => { changed = true }
+                _ => {}
+            }
+        }
+        if changed || written && shared { continue }
+        let list = self.expr(mut g, path).code
+        let len = self.temp()
+        let data = self.temp()
+        self.line(g, "int64_t ${len} = sq_vec_len(${list});")
+        self.line(g, "void *${data} = sq_vec_data(${list});")
+        let mine = ""
+        if written {
+            mine = self.temp()
+            self.line(g, "bool ${mine} = false;")
+        }
+        self.seen.push(Seen { path, len, data, mine, depth: self.frames.len() })
+    }
+    before
 }
 
 // ---- places
@@ -1701,7 +1929,7 @@ fn Fun.prepare(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Place {
                 .vec(e) => {
                     let is_int = match index.kind { .int(_) => true, _ => false }
                     let idx = if is_int { iv } else { self.owned(mut g, types.I64, iv.code) }
-                    .elem(p, idx, e, n.span)
+                    .elem(p, idx, e, n.span, self.seen_as(obj))
                 }
                 .map(k, v) => {
                     // The key may sit in the map that is about to be written.
@@ -1729,13 +1957,17 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
             let addr = self.address(mut g, obj, types.UNIT)
             "(&${addr}->f${index})"
         }
-        .elem(obj, index, elem, span) => {
+        .elem(obj, index, elem, span, seen) => {
             let v = self.address(mut g, obj, types.UNIT)
             let t = self.temp()
             let c = g.c_type(elem)
             let d = g.desc(elem)
             let st = self.site(mut g, span)
-            self.line(g, "${c} *${t} = sq_vec_mut(${v}, ${index.code}, ${d}, ${st});")
+            if let .some(l) = seen {
+                self.line(g, "${c} *${t} = sq_seen_mut(${v}, &${l.data}, &${l.mine}, ${l.len}, ${index.code}, ${d}, ${st});")
+            } else {
+                self.line(g, "${c} *${t} = sq_vec_mut(${v}, ${index.code}, ${d}, ${st});")
+            }
             t
         }
         .entry(obj, key, k, v, span) => {
@@ -1893,6 +2125,9 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.line(g, "}")
         }
         .loop(conds, inv, body) => {
+            self.line(g, "{")
+            self.push_frame()
+            let seen = self.look(mut g, [], conds, inv, body)
             self.line(g, "for (;;) {")
             self.loops.push(self.frames.len())
             let go = self.temp()
@@ -1904,6 +2139,9 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.pop_frame(mut g, true)
             let _ = self.loops.pop()
             self.line(g, "}")
+            self.seen.truncate(seen)
+            self.pop_frame(mut g, true)
+            self.line(g, "}")
         }
         .each_number(local_id, from_node, to_node, inv, body) => {
             self.line(g, "{")
@@ -1913,6 +2151,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             let to_ev = self.expr(mut g, to_node)
             let to = self.owned(mut g, from_node.ty, to_ev.code)
             let i = self.c_name(local_id)
+            let seen = self.look(mut g, [.some(local_id)], [], inv, body)
             let c = g.c_type(from_node.ty)
             self.line(g, "for (${c} ${i} = ${from.code}; ${i} < ${to.code}; ${i}++) {")
             self.loops.push(self.frames.len())
@@ -1922,6 +2161,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.pop_frame(mut g, body.ty != types.NEVER)
             let _ = self.loops.pop()
             self.line(g, "}")
+            self.seen.truncate(seen)
             self.pop_frame(mut g, true)
             self.line(g, "}")
         }
@@ -1934,19 +2174,16 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             let iter_kind = g.s.types.kind(iter.ty)
             let is_vec = match iter_kind { .vec(_) => true, _ => false }
             let i = if let .some(f_id) = first && is_vec { self.c_name(f_id) } else { self.temp() }
-            let len = if is_vec { "sq_vec_len" } else { "sq_map_len" }
-            if inv.is_empty() {
-                self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}(${it.code}); ${i}++) {")
-            } else {
-                self.line(g, "for (int64_t ${i} = 0;; ${i}++) {")
-                for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
-                self.line(g, "if (${i} >= ${len}(${it.code})) break;")
-            }
+            // The body does not change what it goes through.
+            let len = self.temp()
+            self.line(g, "int64_t ${len} = ${if is_vec { "sq_vec_len" } else { "sq_map_len" }}(${it.code});")
             match iter_kind {
                 .vec(e) => {
                     if let .some(x) = second {
                         let ec = g.c_type(e)
-                        self.text[x] = "((${ec} *)${it.code}->data)[${i}]"
+                        let data = self.temp()
+                        self.line(g, "${ec} *${data} = sq_vec_data(${it.code});")
+                        self.text[x] = "${data}[${i}]"
                     }
                 }
                 .map(k, v) => {
@@ -1961,12 +2198,21 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
                 }
                 _ => panic("unexpected for-each target")
             }
+            let seen = self.look(mut g, [first, second], [], inv, body)
+            if inv.is_empty() {
+                self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}; ${i}++) {")
+            } else {
+                self.line(g, "for (int64_t ${i} = 0;; ${i}++) {")
+                for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
+                self.line(g, "if (${i} >= ${len}) break;")
+            }
             self.loops.push(self.frames.len())
             self.push_frame()
             let _ = self.expr(mut g, body)
             self.pop_frame(mut g, body.ty != types.NEVER)
             let _ = self.loops.pop()
             self.line(g, "}")
+            self.seen.truncate(seen)
             self.pop_frame(mut g, true)
             self.line(g, "}")
         }
@@ -2188,7 +2434,11 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 .vec(e) => {
                     let c = g.c_type(e)
                     let st = self.site(mut g, n.span)
-                    plain(n.ty, "(*(${c} *)sq_vec_at(${o.code}, ${i.code}, sizeof(${c}), ${st}))")
+                    if let .some(l) = self.seen_as(obj) {
+                        plain(n.ty, "(*(${c} *)sq_seen_at(${l.data}, ${l.len}, ${i.code}, sizeof(${c}), ${st}))")
+                    } else {
+                        plain(n.ty, "(*(${c} *)sq_vec_at(${o.code}, ${i.code}, sizeof(${c}), ${st}))")
+                    }
                 }
                 .map(mk, mv) => {
                     let is_local = match index.kind { .local(_) => true, _ => false }
@@ -2789,6 +3039,7 @@ fn Fun.arguments(mut self, mut g: Gen, args: Vec(tir.Arg)) !alloc !panic -> Vec(
 fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -> Val {
     let inst = g.s.insts[id]
     let info = g.s.fns[inst.func]
+    if g.is_len(id) && let .some(l) = self.seen_as(args[0].node) { return Val { code: l.len, ty: n.ty, cheap: true } }
     if info.is_extern { return self.extern_call(mut g, n, inst, info, args) }
     let list = self.arguments(mut g, args)
     let name = g.function(id)

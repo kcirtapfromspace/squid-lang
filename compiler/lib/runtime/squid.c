@@ -172,11 +172,11 @@ SqPool *sq_pool_new(void) {
 }
 #endif
 #if defined(SQ_LEAKS) || defined(SQ_TSAN) || defined(SQ_PROFILE)
-#ifdef SQ_LEAKS
+#if defined(SQ_LEAKS) && !defined(__wasm__)
 size_t __sanitizer_get_allocated_size(const volatile void *);
 #endif
 void sq_block_free(void *p, size_t n SQ_UNUSED) {
-#ifdef SQ_LEAKS
+#if defined(SQ_LEAKS) && !defined(__wasm__)
     if (__sanitizer_get_allocated_size(p) != n) sq_trap(0, "a block is freed with another size than it was made with; this is a fault in Squid");
 #endif
     free(p);

@@ -366,6 +366,24 @@ static inline void *sq_vec_mut(SqVec **v, int64_t i, const SqType *t, const SqSi
     return (*v)->data + i * t->size;
 }
 
+// Loops keep the elements' address and number in variables of their own. In memory, any write could have changed them.
+
+static inline void *sq_vec_data(const SqVec *v) { return v ? (void *)v->data : 0; }
+static inline void *sq_seen_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)len)) sq_trap_index(site, i, len);
+    return (char *)data + i * size;
+}
+/// `mine`: this loop has written before, so nobody else holds the elements.
+static inline void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len, int64_t i, const SqType *t, const SqSite *site) {
+    if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)len)) sq_trap_index(site, i, len);
+    if (SQ_UNLIKELY(!*mine)) {
+        sq_vec_own(v, 0, t);
+        *data = (*v)->data;
+        *mine = true;
+    }
+    return (char *)*data + i * t->size;
+}
+
 // ---- HashMap: entries in the order they were added, and an index into them
 
 typedef struct {

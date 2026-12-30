@@ -136,7 +136,7 @@ pub const Pattern = struct {
 pub const FieldPattern = struct { index: u32, pattern: *const Pattern };
 
 /// Calls `ctx.visit` for every expression below and including `n`, closures' bodies too. Goes no
-/// deeper where it returns false.
+/// deeper where it returns false. `ctx.assigned` and `ctx.declares`, if there, get targets and new names.
 pub fn walk(n: *const Node, ctx: anytype) void {
     if (!ctx.visit(n)) return;
     switch (n.kind) {
@@ -176,13 +176,14 @@ pub fn walk(n: *const Node, ctx: anytype) void {
             if (b.value) |v| walk(v, ctx);
         },
         .if_ => |f| {
-            for (f.conds) |c| walk(c.node, ctx);
+            walkConds(f.conds, ctx);
             walk(f.then, ctx);
             if (f.else_) |e| walk(e, ctx);
         },
         .match_ => |m| {
             walk(m.subject, ctx);
             for (m.arms) |a| {
+                declares(a.pattern, ctx);
                 if (a.guard) |g| walk(g, ctx);
                 walk(a.body, ctx);
             }
@@ -191,10 +192,33 @@ pub fn walk(n: *const Node, ctx: anytype) void {
     }
 }
 
+pub fn walkConds(conds: []const Cond, ctx: anytype) void {
+    for (conds) |c| {
+        if (c.pattern) |p| declares(p, ctx);
+        walk(c.node, ctx);
+    }
+}
+
+fn declares(p: *const Pattern, ctx: anytype) void {
+    if (!@hasDecl(@TypeOf(ctx.*), "declares")) return;
+    switch (p.kind) {
+        .bind => |id| ctx.declares(id),
+        .list => |l| for ([_][]const *const Pattern{ l.front, l.back }) |part| for (part) |x| declares(x, ctx),
+        .variant => |v| for (v.args) |a| declares(a, ctx),
+        .struct_ => |fs| for (fs) |x| declares(x.pattern, ctx),
+        else => {},
+    }
+}
+
 fn walkStmt(s: Stmt, ctx: anytype) void {
+    const names = @hasDecl(@TypeOf(ctx.*), "declares");
     switch (s) {
-        .let_ => |l| walk(l.value, ctx),
+        .let_ => |l| {
+            if (names) ctx.declares(l.local);
+            walk(l.value, ctx);
+        },
         .let_pattern => |l| {
+            declares(l.pattern, ctx);
             walk(l.value, ctx);
             if (l.else_) |e| walk(e, ctx);
         },
@@ -205,17 +229,19 @@ fn walkStmt(s: Stmt, ctx: anytype) void {
         },
         .expr, .defer_ => |e| walk(e, ctx),
         .while_ => |w| {
-            for (w.conds) |c| walk(c.node, ctx);
+            walkConds(w.conds, ctx);
             for (w.invariants) |v| walk(v, ctx);
             walk(w.body, ctx);
         },
         .for_range => |f| {
+            if (names) ctx.declares(f.local);
             walk(f.from, ctx);
             walk(f.to, ctx);
             for (f.invariants) |v| walk(v, ctx);
             walk(f.body, ctx);
         },
         .for_each => |f| {
+            if (names) for ([_]?u32{ f.first, f.second }) |x| if (x) |id| ctx.declares(id);
             walk(f.iter, ctx);
             for (f.invariants) |v| walk(v, ctx);
             walk(f.body, ctx);

@@ -352,6 +352,9 @@ sys.path.insert(0, "tests")
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     for name in options.suite or SUITES:
+        if name in os.environ.get("SQUID_SKIP", "").split():
+            print(f"stage 2: LEFT OUT tests/{name}.py", flush=True)
+            continue
         print(f"stage 2: tests/{name}.py", flush=True)
         result = subprocess.run([sys.executable, "-c", runner, str(options.jobs), f"tests/{name}.py"],
                                 env=dict(os.environ, SQUIDC=str(compiler)))

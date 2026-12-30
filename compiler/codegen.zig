@@ -183,6 +183,12 @@ const Gen = struct {
         g.types_out.appendSlice(g.a, out.items) catch oom();
     }
 
+    /// `Vec.len`.
+    fn isLen(g: *Gen, inst: u32) bool {
+        const info = g.s.fns.items[g.s.insts.items[inst].fn_];
+        return info.is_extern and std.mem.eql(u8, info.full_name, "Vec.len");
+    }
+
     fn once(g: *Gen, name: []const u8) bool {
         return !(g.helpers.getOrPut(g.a, name) catch oom()).found_existing;
     }
@@ -1077,6 +1083,106 @@ const Count = struct {
     }
 };
 
+/// A variable, or fields of one.
+fn isPath(n: *const Node) bool {
+    var x = n;
+    while (x.kind == .field) x = x.kind.field.obj;
+    return x.kind == .local;
+}
+
+fn samePath(a: *const Node, b: *const Node) bool {
+    if (a.kind == .local) return b.kind == .local and a.kind.local == b.kind.local;
+    return b.kind == .field and a.kind.field.index == b.kind.field.index and samePath(a.kind.field.obj, b.kind.field.obj);
+}
+
+/// What a loop does with variables and their fields.
+const Uses = struct {
+    g: *Gen,
+    list: std.ArrayList(Use) = .empty,
+    /// Variables that begin inside.
+    inside: std.ArrayList(u32) = .empty,
+
+    /// `read` and `write` go through an index into a `Vec`; `value` may share it, `change` gives it another length.
+    const How = enum { read, write, len, value, change };
+    /// Without a path it is the whole variable.
+    const Use = struct { id: u32, path: ?*const Node, how: How };
+
+    fn add(u: *Uses, n: *const Node, how: How) void {
+        u.list.append(u.g.a, .{ .id = root(n).?, .path = n, .how = how }) catch oom();
+    }
+
+    fn byIndex(u: *Uses, n: *const Node) bool {
+        return n.kind == .index and isPath(n.kind.index.obj) and u.g.s.types.kind(n.kind.index.obj.ty) == .vec;
+    }
+
+    pub fn visit(u: *Uses, n: *const Node) bool {
+        switch (n.kind) {
+            .local, .field => if (isPath(n)) {
+                u.add(n, .value);
+                return false;
+            },
+            .index => |x| if (u.byIndex(n)) {
+                u.add(x.obj, .read);
+                // The list as it was before the index was worked out: that is a copy.
+                if (Mutates.check_(x.index, root(x.obj).?)) u.add(x.obj, .value);
+                walk(x.index, u);
+                return false;
+            },
+            .call => |c| {
+                if (u.g.isLen(c.inst) and isPath(c.args[0].node)) {
+                    u.add(c.args[0].node, .len);
+                    return false;
+                }
+                u.places(c.args);
+            },
+            .call_value => |c| u.places(c.args),
+            .lambda => |b| {
+                for (b.captures) |k| u.list.append(u.g.a, .{ .id = k.outer, .path = null, .how = .value }) catch oom();
+                return false;
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn places(u: *Uses, args: []const tir.Arg) void {
+        for (args) |a| if (a.is_mut) u.assigned(a.node);
+    }
+
+    pub fn assigned(u: *Uses, target: *const Node) void {
+        var n = target;
+        while (true) {
+            if (isPath(n)) return u.add(n, .change);
+            if (u.byIndex(n)) return u.add(n.kind.index.obj, .write);
+            n = switch (n.kind) {
+                .field => |x| x.obj,
+                .index => |x| x.obj,
+                else => return,
+            };
+        }
+    }
+
+    pub fn declares(u: *Uses, id: u32) void {
+        u.inside.append(u.g.a, id) catch oom();
+    }
+
+    /// Whether `x` is all of `path` or something it is a part of.
+    fn covers(x: Use, id: u32, path: *const Node) bool {
+        if (x.id != id) return false;
+        const whole = x.path orelse return true;
+        var n = path;
+        while (!samePath(whole, n)) {
+            if (n.kind != .field) return false;
+            n = n.kind.field.obj;
+        }
+        return true;
+    }
+};
+
+/// A list whose length a loop does not change: C variables with its length, the address of its elements, and whether
+/// the loop has made them its own; empty if it only reads. `depth` is how many frames there were before the body.
+const Seen = struct { path: *const Node, len: []const u8, data: []const u8, mine: []const u8, depth: usize };
+
 // ---- one function
 
 const Val = struct {
@@ -1098,6 +1204,7 @@ const Fun = struct {
     frames: std.ArrayList(std.ArrayList(Cleanup)) = .empty,
     /// How many frames were there when the loop's body began.
     loops: std.ArrayList(usize) = .empty,
+    seen: std.ArrayList(Seen) = .empty,
     /// How each variable is read in C.
     text: [][]const u8 = &.{},
     n: u32 = 0,
@@ -1154,11 +1261,16 @@ const Fun = struct {
                 switch (f.frames.items[i].items[j]) {
                     .drop => |d| f.line("{s}", .{f.g.dropText(d.ty, d.name)}),
                     .defer_ => |n| {
+                        // From before a loop: it may do what the loop does not.
+                        const seen = f.seen;
+                        f.seen = .empty;
+                        for (seen.items) |x| if (x.depth <= i) f.seen.append(f.g.a, x) catch oom();
                         f.line("{{ // defer", .{});
                         f.pushFrame();
                         _ = f.expr(n);
                         f.popFrame(true);
                         f.line("}}", .{});
+                        f.seen = seen;
                     },
                 }
             }
@@ -1258,17 +1370,49 @@ const Fun = struct {
         const r = root(n) orelse return f.keep(v);
         for (later) |x| if (Mutates.check_(x, r)) return f.keep(v);
         // An index out of range has to stop the program now, not after what comes later.
-        if (f.isPlain(n)) return v;
+        if (isPath(n)) return v;
         const t = f.temp();
         f.line("{s} {s} = {s};", .{ f.g.cType(v.ty), t, v.code });
         return .{ .code = t, .ty = v.ty, .cheap = true };
     }
 
-    /// A variable, or fields of one.
-    fn isPlain(_: *Fun, n: *const Node) bool {
-        var x = n;
-        while (x.kind == .field) x = x.kind.field.obj;
-        return x.kind == .local;
+    // ---- lists in loops
+
+    fn seenAs(f: *Fun, n: *const Node) ?Seen {
+        if (!isPath(n)) return null;
+        for (f.seen.items) |x| if (samePath(x.path, n)) return x;
+        return null;
+    }
+
+    /// Before a loop: takes the length and the address out of lists that the loop only reads or writes by index.
+    /// Gives how many there were before, for the end of the loop.
+    fn look(f: *Fun, names: []const ?u32, conds: []const tir.Cond, invariants: []const *const Node, body: *const Node) usize {
+        const before = f.seen.items.len;
+        var u: Uses = .{ .g = f.g };
+        for (names) |x| if (x) |id| u.declares(id);
+        tir.walkConds(conds, &u);
+        for (invariants) |x| walk(x, &u);
+        walk(body, &u);
+        for (u.list.items) |x| {
+            if (x.how != .read and x.how != .write) continue;
+            const path = x.path.?;
+            if (f.seenAs(path) != null or std.mem.indexOfScalar(u32, u.inside.items, x.id) != null) continue;
+            var how: std.EnumSet(Uses.How) = .initEmpty();
+            for (u.list.items) |y| if (Uses.covers(y, x.id, path)) how.insert(y.how);
+            if (how.contains(.change) or how.contains(.write) and how.contains(.value)) continue;
+            const list = f.expr(path).code;
+            const len = f.temp();
+            const data = f.temp();
+            f.line("int64_t {s} = sq_vec_len({s});", .{ len, list });
+            f.line("void *{s} = sq_vec_data({s});", .{ data, list });
+            var mine: []const u8 = "";
+            if (how.contains(.write)) {
+                mine = f.temp();
+                f.line("bool {s} = false;", .{mine});
+            }
+            f.seen.append(f.g.a, .{ .path = path, .len = len, .data = data, .mine = mine, .depth = f.frames.items.len }) catch oom();
+        }
+        return before;
     }
 
     fn contract(f: *Fun, n: *const Node, what: []const u8) void {
@@ -1291,7 +1435,9 @@ const Fun = struct {
         if (f.body.ensures.len > 0) {
             if (f.body.result_local) |r| f.text[r] = name;
             const saved = f.frames;
+            const seen = f.seen;
             f.frames = .empty;
+            f.seen = .empty;
             f.pushFrame();
             for (f.body.ensures) |e| f.contract(e, "an `ensures` contract is broken");
             for (f.body.snapshots) |k| {
@@ -1299,6 +1445,7 @@ const Fun = struct {
                 if (f.g.managed(ty)) f.line("{s}", .{f.g.dropText(ty, f.text[k.inner])});
             }
             f.frames = saved;
+            f.seen = seen;
         }
         if (code != null) f.line("return {s};", .{name}) else f.line("return;", .{});
     }
@@ -1309,7 +1456,7 @@ const Fun = struct {
     const Place = union(enum) {
         local: u32,
         field: struct { obj: *const Place, index: u32 },
-        elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span },
+        elem: struct { obj: *const Place, index: Val, elem: Type, span: ast.Span, seen: ?Seen },
         entry: struct { obj: *const Place, key: Val, k: Type, v: Type, span: ast.Span },
         cell: []const u8,
     };
@@ -1323,7 +1470,7 @@ const Fun = struct {
                 const obj = f.prepare(x.obj, later);
                 const i = f.expr(x.index);
                 switch (f.g.s.types.kind(x.obj.ty)) {
-                    .vec => |e| break :blk .{ .elem = .{ .obj = obj, .index = if (x.index.kind == .int) i else f.owned(.i64, i.code), .elem = e, .span = n.span } },
+                    .vec => |e| break :blk .{ .elem = .{ .obj = obj, .index = if (x.index.kind == .int) i else f.owned(.i64, i.code), .elem = e, .span = n.span, .seen = f.seenAs(x.obj) } },
                     .map => |m| {
                         // The key may sit in the map that is about to be written.
                         const own_key = if (x.index.kind == .str) f.owned(m.key, i.code) else f.keep(i);
@@ -1347,7 +1494,7 @@ const Fun = struct {
             .elem => |x| {
                 const v = f.address(x.obj, .unit);
                 const t = f.temp();
-                f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
+                if (x.seen) |l| f.line("{s} *{s} = sq_seen_mut({s}, &{s}, &{s}, {s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, l.data, l.mine, l.len, x.index.code, f.g.desc(x.elem), f.site(x.span) }) else f.line("{s} *{s} = sq_vec_mut({s}, {s}, {s}, {s});", .{ f.g.cType(x.elem), t, v, x.index.code, f.g.desc(x.elem), f.site(x.span) });
                 return t;
             },
             .entry => |x| {
@@ -1476,6 +1623,9 @@ const Fun = struct {
                 f.line("}}", .{});
             },
             .while_ => |w| {
+                f.line("{{", .{});
+                f.pushFrame();
+                const seen = f.look(&.{}, w.conds, w.invariants, w.body);
                 f.line("for (;;) {{", .{});
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 const go = f.temp();
@@ -1487,6 +1637,9 @@ const Fun = struct {
                 f.popFrame(true);
                 _ = f.loops.pop();
                 f.line("}}", .{});
+                f.seen.shrinkRetainingCapacity(seen);
+                f.popFrame(true);
+                f.line("}}", .{});
             },
             .for_range => |r| {
                 f.line("{{", .{});
@@ -1494,6 +1647,7 @@ const Fun = struct {
                 const from = f.steady(r.from, f.expr(r.from), &.{r.to});
                 const to = f.owned(r.from.ty, f.expr(r.to).code);
                 const i = f.cName(r.local);
+                const seen = f.look(&.{r.local}, &.{}, r.invariants, r.body);
                 f.line("for ({s} {s} = {s}; {s} < {s}; {s}++) {{", .{ g.cType(r.from.ty), i, from.code, i, to.code, i });
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();
@@ -1502,6 +1656,7 @@ const Fun = struct {
                 f.popFrame(r.body.ty != .never);
                 _ = f.loops.pop();
                 f.line("}}", .{});
+                f.seen.shrinkRetainingCapacity(seen);
                 f.popFrame(true);
                 f.line("}}", .{});
             },
@@ -1511,17 +1666,14 @@ const Fun = struct {
                 var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
                 if (!it.cheap) it = f.alias(it);
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) == .vec) f.cName(r.first.?) else f.temp();
-                const len = if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len";
-                if (r.invariants.len == 0) {
-                    f.line("for (int64_t {s} = 0; {s} < {s}({s}); {s}++) {{", .{ i, i, len, it.code, i });
-                } else {
-                    f.line("for (int64_t {s} = 0;; {s}++) {{", .{ i, i });
-                    for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
-                    f.line("if ({s} >= {s}({s})) break;", .{ i, len, it.code });
-                }
+                // The body does not change what it goes through.
+                const len = f.temp();
+                f.line("int64_t {s} = {s}({s});", .{ len, if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len", it.code });
                 switch (g.s.types.kind(r.iter.ty)) {
-                    .vec => |e| {
-                        if (r.second) |x| f.text[x] = g.fmt("(({s} *){s}->data)[{s}]", .{ g.cType(e), it.code, i });
+                    .vec => |e| if (r.second) |x| {
+                        const data = f.temp();
+                        f.line("{s} *{s} = sq_vec_data({s});", .{ g.cType(e), data, it.code });
+                        f.text[x] = g.fmt("{s}[{s}]", .{ data, i });
                     },
                     .map => |m| {
                         if (r.first) |x| f.text[x] = g.fmt("(*({s} *)sq_map_key({s}, {s}))", .{ g.cType(m.key), it.code, i });
@@ -1529,12 +1681,21 @@ const Fun = struct {
                     },
                     else => unreachable,
                 }
+                const seen = f.look(&.{ r.first, r.second }, &.{}, r.invariants, r.body);
+                if (r.invariants.len == 0) {
+                    f.line("for (int64_t {s} = 0; {s} < {s}; {s}++) {{", .{ i, i, len, i });
+                } else {
+                    f.line("for (int64_t {s} = 0;; {s}++) {{", .{ i, i });
+                    for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
+                    f.line("if ({s} >= {s}) break;", .{ i, len });
+                }
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();
                 _ = f.expr(r.body);
                 f.popFrame(r.body.ty != .never);
                 _ = f.loops.pop();
                 f.line("}}", .{});
+                f.seen.shrinkRetainingCapacity(seen);
                 f.popFrame(true);
                 f.line("}}", .{});
             },
@@ -1708,6 +1869,7 @@ const Fun = struct {
                 switch (s.types.kind(x.obj.ty)) {
                     .vec => |e| {
                         const c = g.cType(e);
+                        if (f.seenAs(x.obj)) |l| return plain(n.ty, g.fmt("(*({s} *)sq_seen_at({s}, {s}, {s}, sizeof({s}), {s}))", .{ c, l.data, l.len, i.code, c, f.site(n.span) }));
                         return plain(n.ty, g.fmt("(*({s} *)sq_vec_at({s}, {s}, sizeof({s}), {s}))", .{ c, o.code, i.code, c, f.site(n.span) }));
                     },
                     .map => |m| {
@@ -2192,6 +2354,7 @@ const Fun = struct {
         const g = f.g;
         const in = g.s.insts.items[id];
         const info = g.s.fns.items[in.fn_];
+        if (g.isLen(id)) if (f.seenAs(args[0].node)) |l| return .{ .code = l.len, .ty = n.ty, .cheap = true };
         if (info.is_extern) return f.externCall(n, in, info, args);
         const list = f.arguments(args);
         const name = g.function(id);

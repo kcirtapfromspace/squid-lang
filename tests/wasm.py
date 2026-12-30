@@ -26,8 +26,8 @@ def run(cmd, *, cwd=ROOT, env=None, stdin=None, timeout=180):
 
 def test_run_suite():
     bad = []
-    # closures2.sq spawns threads.
-    files = [p for p in sorted((HERE / "run").glob("*.sq")) if p.stem != "closures2"]
+    # There are no threads.
+    files = [p for p in sorted((HERE / "run").glob("*.sq")) if "task.spawn(" not in p.read_text()]
 
     def one(path):
         # Native callers do not appear on WebAssembly.

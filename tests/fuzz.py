@@ -584,7 +584,7 @@ class Gen:
 
     def stmt(self, d):
         for _ in range(8):
-            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "map", "iflet", "if", "grow", "print", "drop", "closure", "insert", "defer"]))(d - 1)
+            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "walk", "walk", "map", "iflet", "if", "grow", "print", "drop", "closure", "insert", "defer"]))(d - 1)
             if s:
                 return s
         return "", lambda e: None
@@ -668,6 +668,96 @@ class Gen:
                 fs(e)
 
         return f"for _ in 0..{n} {{\n{s}}}", f
+
+    def s_walk(self, d):
+        """A loop that mostly reads and writes one list by index. There the compiler keeps its address and length."""
+        r = self.r
+        ways = [(v[0], v[1], (v[0],)) for v in self.vars if v[2] and v[1] in (VI, VS, VVI)]
+        ways += [(f"{v[0]}.{k}", FIELDS[k], (v[0], k)) for v in self.vars if v[2] and v[1] == R for k in "vg"]
+        if not ways:
+            return
+        p, t, path = r.choice(ways)
+        n = r.randrange(1, 5)
+        i = self.fresh("i")
+
+        def it(e):
+            x = e
+            for k in path:
+                x = x[k]
+            return x
+
+        def turn(e, k, by):
+            xs = it(e)
+            y = dup(xs[(k + by) % len(xs)])
+            xs[k] = y + 1 if t == VI else (y + "x")[:12] if t == VS else y
+
+        by = r.randrange(3)
+        other = f"{p}[({i} + {by}) % {p}.len()]"
+        change = f"{p}[{i}] = " + (other + " + 1" if t == VI else f'cut({other} + "x")' if t == VS else other)
+
+        def inner(e, k):
+            for z in range(len(it(e)[k])):
+                it(e)[k][z] += k
+
+        def make():
+            self.vars.append((i, I, False))
+            steps = []
+            for _ in range(r.randrange(1, 4)):
+                w = r.randrange(8)
+                if w < 4:
+                    steps.append((change, lambda e: turn(e, e[i], by)))
+                elif w == 4:
+                    steps.append((f"print({p}[{i}])", lambda e: e["out"].append(show(it(e)[e[i]], t[4:-1], False))))
+                elif w == 5 and t == VVI:
+                    z = self.fresh("z")
+                    steps.append((f"for {z} in 0..{p}[{i}].len() {{ {p}[{i}][{z}] += {i} }}", lambda e: inner(e, e[i])))
+                elif w == 6:
+                    steps.append((f"{{\ndefer {{ {change} }}\nif {i} == 1 {{ continue }}\nprint({p}.len())\n}}", "defer"))
+                else:
+                    steps.append(self.stmt(d))
+            return steps
+
+        steps = self.scoped(make)
+        copy = self.fresh() if r.random() < 0.5 else ""
+        push = r.random() < 0.3
+        more = {VI: "7", VS: '"q"', VVI: "[7]"}[t]
+
+        def f(e):
+            if copy:
+                e[copy] = dup(it(e))
+            k = 0
+            while k < n and k < len(it(e)):
+                e[i] = k
+                for _, g in steps:
+                    if g == "defer":
+                        if k != 1:
+                            e["out"].append(str(len(it(e))))
+                        turn(e, k, by)
+                        if k == 1:
+                            break
+                    else:
+                        g(e)
+                    if k >= len(it(e)):
+                        break
+                k += 1
+            if push:
+                it(e).append({VI: 7, VS: "q", VVI: [7]}[t])
+            if copy:
+                e["out"].append(show(e[copy], t, False))
+
+        guard = f"if {i} >= {p}.len() {{ break }}\n"
+        body = "".join(guard + x + "\n" for x, _ in steps)
+        if r.random() < 0.5:
+            head = f"for {i} in 0..{n} {{\n{body}}}"
+        else:
+            j = self.fresh("j")
+            head = f"let {j} = 0\nwhile {j} < {n} && {j} < {p}.len() {{\nlet {i} = {j}\n{j} += 1\n{body}}}"
+        before = (f"let {copy} = {p}\n" if copy else "") + (f"defer {p}.push({more})\n" if push else "")
+        after = f"\nprint({copy})" if copy else ""
+        if push:
+            # The copy is printed before the push; the order does not show.
+            return "{\n" + before + head + after + "\n}", f
+        return "if true {\n" + before + head + after + "\n}", f
 
     def s_map(self, d):
         v = self.pick(MV)

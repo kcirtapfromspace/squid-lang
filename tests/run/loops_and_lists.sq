@@ -1,0 +1,166 @@
+// Loops keep a list's address and length. Here is what could make them wrong.
+struct Grid { rows: Vec(Vec(i64)), name: str, hits: i64 = 0 }
+
+fn Grid.bump(mut self: Grid, i: i64) !alloc { self.rows[i][0] += 100 }
+
+fn shared_before() !io !alloc {
+    let a = [1, 2, 3]
+    let b = a
+    for i in 0..3 { a[i] += b[i] * 10 }
+    print("${a} ${b}")
+}
+
+fn shared_in_the_loop() !io !alloc {
+    let a = [1, 2, 3]
+    let kept: Vec(Vec(i64)) = []
+    for i in 0..3 {
+        kept.push(a)
+        a[i] = 0
+    }
+    print("${a} ${kept}")
+}
+
+fn shared_by_a_closure() !io !alloc {
+    let a = [1, 2, 3]
+    let fs: Vec(fn() -> i64) = []
+    for i in 0..3 {
+        fs.push(|| a[0] + a[2])
+        a[i] = 7
+    }
+    print("${a} ${fs.map(|f| f())}")
+}
+
+fn walks_and_writes() !io !alloc {
+    let a = [1, 2, 3]
+    for i, x in a {
+        a[2 - i] = x * 10
+    }
+    print(a)
+}
+
+fn index_that_writes() !io !alloc {
+    let a = [5, 6, 7]
+    let total = 0
+    for i in 0..3 {
+        total += a[{
+            a[i] = 1
+            i
+        }]
+    }
+    print("${a} ${total}")
+}
+
+fn grows_outside_not_inside() !io !alloc {
+    let a: Vec(i64) = []
+    for n in 0..4 {
+        a.push(n)
+        for i in 0..a.len() { a[i] += 1 }
+        let i = 0
+        while i < a.len() && a[i] > 0 { i += 1 }
+        a.push(i)
+    }
+    print(a)
+}
+
+fn takes_part(mut x: i64, mut y: i64) {
+    x += 1
+    y = x
+}
+
+fn parts_as_mut() !io !alloc {
+    let a = [1, 2, 3]
+    let b = a
+    for i in 0..3 { takes_part(mut a[i], mut b[2 - i]) }
+    print("${a} ${b}")
+}
+
+fn later_pushes(n: i64) !io !alloc -> i64 {
+    let a = [1, 2, 3]
+    defer {
+        a.push(4)
+        a[0] = 9
+        for i in 0..a.len() { a[i] += 1 }
+        print(a)
+    }
+    for i in 0..3 {
+        defer { a[i] = a[i] * 2 }
+        if a[i] == n { return a[i] }
+        a[i] += 10
+    }
+    0
+}
+
+fn fields() !io !alloc {
+    let g = Grid { rows: [[1, 2], [3, 4]], name: "g" }
+    let old = g
+    for i in 0..2 {
+        for j in 0..2 { g.rows[i][j] *= 2 }
+        g.hits += 1
+    }
+    for i in 0..2 {
+        g.bump(i)
+        g.rows[i][1] = 0
+    }
+    print("${g.rows} ${old.rows} ${g.hits} ${g.name}")
+}
+
+fn shadows() !io !alloc {
+    let a = [1, 2, 3]
+    for i in 0..2 {
+        let a = [i, i]
+        a[0] = 5
+        for j in 0..2 { a[j] += a[0] }
+        print(a)
+    }
+    print(a)
+}
+
+fn texts() !io !alloc {
+    let a = ["x", "y", "z"]
+    let b = a
+    for i in 0..3 { a[i] = "${a[i]}${b[(i + 1) % 3]}" }
+    for i in 0..3 { a[i] += a[(i + 1) % 3] }
+    print("${a} ${b}")
+}
+
+fn empty() !io !alloc {
+    let a: Vec(i64) = []
+    let n = 0
+    for i in 0..a.len() { a[i] = 1 }
+    while n < a.len() { n += a[n] }
+    for x in a { n += x }
+    print("${a} ${n}")
+}
+
+fn kept_as_it_was(mut a: Vec(i64)) !alloc
+    ensures a.len() == old(a).len() && a[0] == old(a)[0] + 1
+{
+    for i in 0..a.len() { a[i] += 1 }
+}
+
+fn past_the_end(a: Vec(i64)) -> i64 {
+    let total = 0
+    for i in 0..4 { total += a[i] }
+    total
+}
+
+fn main() !io !alloc {
+    shared_before()
+    shared_in_the_loop()
+    shared_by_a_closure()
+    walks_and_writes()
+    index_that_writes()
+    grows_outside_not_inside()
+    parts_as_mut()
+    print(later_pushes(2))
+    print(later_pushes(50))
+    fields()
+    shadows()
+    texts()
+    empty()
+    let a = [1, 2]
+    let b = a
+    kept_as_it_was(mut a)
+    print("${a} ${b}")
+    print(past_the_end([1, 2, 3]))
+}
