@@ -84,7 +84,8 @@ fn reason(e: fs.FsError) -> str {
         .is_directory => "IsDir"
         .not_directory => "NotDir"
         .not_text => "InvalidUtf8"
-        .other("File name too long") => "NameTooLong"
+        // The second is how musl says it.
+        .other("File name too long") | .other("Filename too long") => "NameTooLong"
         .other(x) => x
     }
 }

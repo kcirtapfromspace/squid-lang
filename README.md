@@ -65,13 +65,16 @@ squidc doc std/http       # what a module offers
 
 | | |
 |---|---|
+| `prove` | which contracts, indexes, sums and divisions can never fail, and what it could not show about the others |
 | `check` `run` `test` `build` | `check --json` for tools and models; `build -o app` makes one binary; `--target web` or `wasm` makes WebAssembly |
 | `profile` | where a program spends its time and memory, by function and line; `--folded` for flame graph viewers |
 | `fmt` `fix` | one style; `fix` applies what the compiler is sure about, such as missing effects |
 | `lsp` | errors as you type, completion, hover, go to definition, rename (`editors/`) |
 | `add` `fetch` | packages from a path or a git tag, pinned by commit, each held to the effects you allow it |
 
-`std/http` serves and asks, `std/ws` does WebSockets, `std/sqlite` and `std/postgres` give rows as structs.
+48 modules come with it. `std/http` serves and asks, `std/ws` does WebSockets, `std/sqlite` and `std/postgres` give
+rows as structs, `std/redis` and `std/mail` speak TLS, and there are readers and writers for JSON, YAML, XML, TOML, CSV,
+CBOR, MessagePack, protobuf, zip and tar. `squidc doc` lists them.
 `examples/` has a web service with a database, a Markdown converter and a load generator.
 
 ## How it holds up
@@ -99,12 +102,13 @@ in the documents, and puts the server under load. It passes on macOS and Linux.
 
 It is young: nobody but its makers has used it. There is no package registry and few packages, no async,
 no debugger support beyond C's, no Windows, and no graphics. WebAssembly has no threads and no network. The
-HTTP server speaks HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. Contracts are checked when the
-program runs, not proved.
+HTTP server speaks HTTP/1.1 and leaves TLS to a proxy. `Mutex` can make a cycle, which leaks. `squidc prove` looks at one
+function at a time and cannot show "for all" and "there is"; what it leaves open is checked when the program runs.
 
 ## Documents
 
-[The guide](docs/guide.md) · [the design and its reasons](SQUID.md) ·
+[The guide in chapters](docs/book/01-start.md) · [the language on one page](docs/guide.md) ·
+[memory safety](docs/safety.md) · [proofs](docs/proofs.md) · [the design and its reasons](SQUID.md) ·
 [inside the compiler](docs/internals.md) · [changes](CHANGELOG.md) · [the design log](docs/duck-log.md)
 
 License: to be decided.
