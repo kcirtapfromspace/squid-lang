@@ -26,7 +26,7 @@ fn main() !io !alloc !thread {
 ```
 
 ```rust
-use std::sync::atomic::{AtomicI64, Ordering};
+//+ use std::sync::atomic::{AtomicI64, Ordering};
 use std::thread;
 fn main() {
     let mut total = 0i64; //- bad
@@ -47,8 +47,7 @@ const std = @import("std");
 var total: i64 = 0;
 fn work() void {
     for (0..100000) |_| {
-        const p: *volatile i64 = &total; //- bad
-        p.* += 1; //- bad
+        total += 1; //- bad
         //+ _ = @atomicRmw(i64, &total, .Add, 1, .monotonic);
     }
 }
@@ -61,16 +60,14 @@ pub fn main() !void {
 ```
 
 ```python
-import sys, threading
-sys.setswitchinterval(1e-6)
+import threading
 total = 0
 lock = threading.Lock()
-def one(n): return n + 1
 def work():
     global total
     for _ in range(100000):
-        total = one(total)  #- bad
-        #+ with lock: total = one(total)
+        total += 1  #- bad
+        #+ with lock: total += 1
 all = [threading.Thread(target=work) for _ in range(8)]
 for t in all: t.start()
 for t in all: t.join()
@@ -81,7 +78,7 @@ print(total)
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
-volatile long total; //- bad
+long total; //- bad
 //+ _Atomic long total;
 void *work(void *x) { for (int i = 0; i < 100000; i++) total++; return x; }
 int main(void) {
@@ -89,5 +86,23 @@ int main(void) {
     for (int i = 0; i < 8; i++) pthread_create(&all[i], 0, work, 0);
     for (int i = 0; i < 8; i++) pthread_join(all[i], 0);
     printf("%ld\n", total);
+}
+```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let total: i64 = 0 //- bad
+        //+ let total = std.sync.Atomic.new<i64>(0)
+        std.tasks.for_n_unordered(8, 8, |_| {
+            for _ in 0..100000 {
+                total = total + 1 //- bad
+                //+ let _ = total.fetch_add(1, .Relaxed)
+            }
+        })
+        std.sys.Stdio.eprintln("$total") //- bad
+        //+ std.sys.Stdio.eprintln("${total.load(.Relaxed)}")
+    }
 }
 ```

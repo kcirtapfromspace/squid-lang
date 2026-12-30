@@ -45,3 +45,14 @@ int main(int argc, char **argv) {
     printf("%d\n", 10 / n);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let n = std.os.args().len() //- bad
+        //+ let n = std.os.args().len() + 2
+        std.sys.Stdio.eprintln("${10 / n}")
+    }
+}
+```

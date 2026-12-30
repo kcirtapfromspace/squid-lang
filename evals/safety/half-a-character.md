@@ -39,3 +39,14 @@ int main(void) {
     //+ printf("%.2s\n", s + 1);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let s = "né"
+        std.sys.Stdio.eprintln(s[1..2]) //- bad
+        //+ std.sys.Stdio.eprintln(s[1..3])
+    }
+}
+```

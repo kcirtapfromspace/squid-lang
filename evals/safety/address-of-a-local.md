@@ -23,10 +23,8 @@ fn largest() *const i64 { //- bad
     return &x; //- bad
 } //- bad
 //+ fn largest() *const i64 { const s = struct { var x: i64 = 42; }; return &s.x; }
-fn other() i64 { var y: i64 = 7; _ = &y; return y; }
 pub fn main() void {
     const p = largest();
-    _ = other();
     std.debug.print("{d}\n", .{p.*});
 }
 ```
@@ -43,3 +41,19 @@ long *largest(void) { //- bad
 //+ long *largest(void) { long *x = malloc(sizeof *x); *x = 42; return x; }
 int main(void) { printf("%ld\n", *largest()); }
 ```
+
+```blood
+namespace main
+pub fn largest() -> view str { //- bad
+    let x = std.text.show(42i64) //- bad
+    x //- bad
+} //- bad
+//+ pub fn largest() -> str { std.text.show(42i64) }
+pub fn main() {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln(largest())
+    }
+}
+```
+
+C: Clang warns about returning a local address.

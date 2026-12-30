@@ -31,7 +31,18 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Zig: cannot be written. We left it out, as the one before.
+```zig
+const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    var n: usize = 0;
+    for (0..20000) |_| {
+        const f = try std.Io.Dir.openFileAbsolute(init.io, "/etc/hosts", .{});
+        //+ defer f.close(init.io);
+        if (f.handle >= 0) n += 1;
+    }
+    std.debug.print("{d}\n", .{n});
+}
+```
 
 ```python
 n = 0
@@ -54,5 +65,20 @@ int main(void) {
         //+ close(f);
     }
     printf("%d\n", n);
+}
+```
+
+```blood
+namespace main
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let n: i64 = 0
+        for _ in 0..20000 {
+            let f = std.sys.Fs.open("/etc/hosts", .Read)?
+            n = n + 1
+            //+ std.sys.Fs.close(move f)?
+        }
+        std.sys.Stdio.eprintln("$n")
+    }
 }
 ```

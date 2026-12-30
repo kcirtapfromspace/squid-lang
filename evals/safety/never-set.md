@@ -40,3 +40,16 @@ int main(void) {
     printf("%ld\n", total);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let total: i64 //- bad
+        //+ let total: i64 = 0
+        std.sys.Stdio.eprintln("$total")
+    }
+}
+```
+
+C: Clang warns about the uninitialized variable.

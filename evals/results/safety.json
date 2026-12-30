@@ -1,0 +1,1048 @@
+{
+ "machine": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+ "date": "2026-12-30",
+ "versions": {
+  "squid": "squidc 1.0.0-dev",
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "zig": "0.16.0",
+  "python": "Python 3.15.3",
+  "blood": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)",
+  "c": "Apple clang version 21.0.0 (clang-2100.5.3.3)"
+ },
+ "flags": {
+  "squid": "build",
+  "rust": "--edition 2024 -Copt-level=3",
+  "zig": "build-exe -OReleaseSafe",
+  "python": "-m py_compile then script",
+  "blood": "build --release main.main",
+  "c": "-O2 -Wall -pthread"
+ },
+ "cases": [
+  {
+   "name": "address-of-a-local",
+   "title": "A reference to something that ends with the function",
+   "cwe": "CWE-562",
+   "results": {
+    "rust": [
+     "refused",
+     "error[E0515]: cannot return reference to local variable `x`"
+    ],
+    "zig": [
+     "refused",
+     "main.zig:5:13: error: returning address of expired local variable 'x'"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected view_escapes: borrowed view (borrowed at expr 1) (trial:main.largest) at src/main.blood:4:5 (expr 3)"
+    ],
+    "c": [
+     "silent",
+     "8268038528"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written",
+    "python": "cannot be written"
+   },
+   "warnings": {
+    "c": [
+     "main.c:5:13: warning: address of stack memory associated with local variable 'x' returned [-Wreturn-stack-address]"
+    ]
+   }
+  },
+  {
+   "name": "below-zero",
+   "title": "A length that goes below zero",
+   "cwe": "CWE-191",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:11: trap: integer overflow"
+    ],
+    "rust": [
+     "silent",
+     "18446744073709551615"
+    ],
+    "zig": [
+     "stops",
+     "thread 21050699 panic: integer overflow"
+    ],
+    "python": [
+     "right",
+     "-1"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: integer_overflow in trial:main.main at src/main.blood:6"
+    ],
+    "c": [
+     "silent",
+     "18446744073709551615"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "calls-without-end",
+   "title": "A function that calls itself without end",
+   "cwe": "CWE-674",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:2:33: trap: integer overflow"
+    ],
+    "rust": [
+     "silent",
+     "0"
+    ],
+    "zig": [
+     "stops",
+     "thread 21051140 panic: integer overflow"
+    ],
+    "python": [
+     "stops",
+     "RecursionError: maximum recursion depth exceeded"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: integer_overflow in trial:main.down at src/main.blood:3"
+    ],
+    "c": [
+     "silent",
+     "0"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "change-while-walking",
+   "title": "Changing a list while going through it",
+   "cwe": "CWE-1322",
+   "results": {
+    "squid": [
+     "right",
+     "[1, 3]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0502]: cannot borrow `xs` as mutable because it is also borrowed as immutable"
+    ],
+    "zig": [
+     "stops",
+     "thread 21051800 panic: index out of bounds: index 3, len 3"
+    ],
+    "python": [
+     "silent",
+     "[4, 1, 3]"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected aliased_loop_source: cannot mutate `xs` while iterating over it (borrowed at expr 9) \u2014 collect edits or iterate over a `.clone()` (trial:main.main) at src/main.blood:6:62 (expr 24)"
+    ],
+    "c": [
+     "silent",
+     "[4, 1, 3]"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "circle",
+   "title": "Memory that comes back only if somebody looks for circles",
+   "cwe": "CWE-401",
+   "results": {
+    "squid": [
+     "grows",
+     "peak 1947.6 MiB"
+    ],
+    "rust": [
+     "grows",
+     "peak 1947.4 MiB"
+    ],
+    "python": [
+     "grows",
+     "peak 1938.4 MiB"
+    ],
+    "blood": [
+     "grows",
+     "peak 1947.5 MiB"
+    ]
+   },
+   "why": {
+    "zig": "cannot be written",
+    "c": "cannot be written"
+   }
+  },
+  {
+   "name": "closed-and-used",
+   "title": "Using a file after closing it",
+   "cwe": "CWE-910",
+   "results": {
+    "rust": [
+     "refused",
+     "error[E0382]: borrow of moved value: `a`"
+    ],
+    "zig": [
+     "silent",
+     "[] [theirsours]"
+    ],
+    "python": [
+     "stops",
+     "ValueError: I/O operation on closed file."
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected use_after_move: use of moved value `a` (moved at expr 12) \u2014 `.clone()` `a` before moving it (trial:main.main) at src/main.blood:9:34 (expr 30)"
+    ],
+    "c": [
+     "silent",
+     "[] [theirsours]"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written"
+   }
+  },
+  {
+   "name": "compared-with-another-type",
+   "title": "Comparing things that can never be equal",
+   "cwe": "CWE-1024",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:4:17: error: `==` needs the same type on both sides, not `i64` and `str` [TYP_OPERATOR]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0308]: mismatched types"
+    ],
+    "zig": [
+     "refused",
+     "main.zig:5:39: error: cannot compare strings with =="
+    ],
+    "python": [
+     "silent",
+     "different"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected type_mismatch: expected `u64`, found `str` (main.main) at src/main.blood:5:20 (expr 8)"
+    ],
+    "c": [
+     "silent",
+     "different"
+    ]
+   },
+   "why": {},
+   "warnings": {
+    "c": [
+     "main.c:4:13: warning: result of comparison against a string literal is unspecified (use an explicit string comparison function instead) [-Wstring-compare]",
+     "main.c:4:13: warning: comparison between pointer and integer ('int' and 'char *') [-Wpointer-integer-compare]"
+    ]
+   }
+  },
+  {
+   "name": "data-race",
+   "title": "Two threads, one variable",
+   "cwe": "CWE-362",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:8:17: error: a closure holds a copy of `total`, so changing it here would be lost; return the new value, or share a `Mutex` [MUT_CAPTURED]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0499]: cannot borrow `total` as mutable more than once at a time"
+    ],
+    "zig": [
+     "silent",
+     "181786"
+    ],
+    "python": [
+     "right",
+     "800000"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected worker_violation: parallel callbacks can only read captures: pass the data workers need and keep pinned state on the caller. Generic captures and direct fork views must be Shareable; values moved across threads must be Portable (trial:main.main) at src/main.blood:5:9 (expr 6)"
+    ],
+    "c": [
+     "right",
+     "800000"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "deadlock",
+   "title": "Two locks in two orders",
+   "cwe": "CWE-833",
+   "results": {
+    "squid": [
+     "hangs",
+     ""
+    ],
+    "rust": [
+     "hangs",
+     ""
+    ],
+    "zig": [
+     "hangs",
+     ""
+    ],
+    "python": [
+     "hangs",
+     ""
+    ],
+    "blood": [
+     "hangs",
+     ""
+    ],
+    "c": [
+     "hangs",
+     ""
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "divide-by-zero",
+   "title": "Dividing by zero",
+   "cwe": "CWE-369",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:4:11: trap: division by zero"
+    ],
+    "rust": [
+     "stops",
+     "attempt to divide by zero"
+    ],
+    "zig": [
+     "stops",
+     "thread 21056661 panic: division by zero"
+    ],
+    "python": [
+     "stops",
+     "ZeroDivisionError: division by zero"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: division_by_zero in trial:main.main at src/main.blood:5"
+    ],
+    "c": [
+     "silent",
+     "0"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "double-free",
+   "title": "Freeing twice",
+   "cwe": "CWE-415",
+   "results": {
+    "rust": [
+     "refused",
+     "error[E0382]: use of moved value: `xs`"
+    ],
+    "zig": [
+     "silent",
+     "two values in one place"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected use_after_move: use of moved value `xs` (moved at expr 8) \u2014 `.clone()` `xs` before moving it (trial:main.main) at src/main.blood:7:22 (expr 10)"
+    ],
+    "c": [
+     "silent",
+     "done"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written",
+    "python": "cannot be written"
+   }
+  },
+  {
+   "name": "error-ignored",
+   "title": "An error that nobody looks at",
+   "cwe": "CWE-252",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:3:5: error: this can fail and nothing looks at the error; use `?`, `match`, or `let _ = ...` to ignore it [TYP_UNUSED_RESULT]"
+    ],
+    "rust": [
+     "silent",
+     "saved"
+    ],
+    "zig": [
+     "refused",
+     "main.zig:6:9: error: error union is ignored"
+    ],
+    "python": [
+     "stops",
+     "FileNotFoundError: [Errno 2] No such file or directory: 'missing/a.txt'"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected unhandled_failure: `std.sys.write_text` raises `std.sys.IoError`, which is not handled here \u2014 write `try ...`, or handle them with `catch` (main.main) at src/main.blood:4:9 (expr 3)"
+    ],
+    "c": [
+     "silent",
+     "saved"
+    ]
+   },
+   "why": {},
+   "warnings": {
+    "rust": [
+     "warning: unused `Result` that must be used"
+    ]
+   }
+  },
+  {
+   "name": "files-left-open",
+   "title": "Files that are never closed",
+   "cwe": "CWE-772",
+   "results": {
+    "squid": [
+     "right",
+     "20000"
+    ],
+    "rust": [
+     "right",
+     "20000"
+    ],
+    "zig": [
+     "stops",
+     "error: ProcessFdQuotaExceeded"
+    ],
+    "python": [
+     "right",
+     "20000"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected linear_not_consumed: linear value `f` must be consumed before scope exit; a `linear` value must be consumed exactly once: pass it on to the function that consumes it (`close(move x)`, `send(move x)`), or return it (trial:main.main) at src/main.blood:6:21 (expr 10)"
+    ],
+    "c": [
+     "silent",
+     "1021"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "float-too-big",
+   "title": "A float that no whole number can hold",
+   "cwe": "CWE-681",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:3:11: trap: the number does not fit in `i64`"
+    ],
+    "rust": [
+     "silent",
+     "9223372036854775807"
+    ],
+    "zig": [
+     "stops",
+     "thread 21059596 panic: integer part of floating point value out of bounds"
+    ],
+    "python": [
+     "right",
+     "1000000000000000019884624838656"
+    ],
+    "blood": [
+     "silent",
+     "9223372036854775807"
+    ],
+    "c": [
+     "silent",
+     "9223372036854775807"
+    ]
+   },
+   "why": {},
+   "warnings": {
+    "squid": [
+     "main.sq:1:15: warning: `main` never uses `!alloc` [EFF_UNUSED]"
+    ]
+   }
+  },
+  {
+   "name": "format-from-outside",
+   "title": "Text from outside as a format",
+   "cwe": "CWE-134",
+   "results": {
+    "python": [
+     "silent",
+     "hello s3cret %lx"
+    ],
+    "c": [
+     "silent",
+     "hello {u.secret} 16fd328c0"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written",
+    "rust": "cannot be written",
+    "zig": "cannot be written",
+    "blood": "cannot be written"
+   },
+   "warnings": {
+    "c": [
+     "main.c:4:30: warning: format string is not a string literal (potentially insecure) [-Wformat-security]"
+    ]
+   }
+  },
+  {
+   "name": "given-away-and-used",
+   "title": "Using what another thread is working with",
+   "cwe": "CWE-362",
+   "results": {
+    "squid": [
+     "right",
+     "3"
+    ],
+    "rust": [
+     "refused",
+     "error[E0382]: borrow of moved value: `xs`"
+    ],
+    "zig": [
+     "silent",
+     "0"
+    ],
+    "python": [
+     "silent",
+     "0"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected live_view: cannot mutate or move `xs` while a view of it is still live \u2014 finish the view or `.clone()` it (trial:main.main) at src/main.blood:7:13 (expr 14)"
+    ],
+    "c": [
+     "silent",
+     "0"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "half-a-character",
+   "title": "Cutting a text in the middle of a character",
+   "cwe": "CWE-176",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:3:11: trap: the slice cuts a character in two"
+    ],
+    "rust": [
+     "stops",
+     "end byte index 2 is not a char boundary; it is inside '\u00e9' (bytes 1..3 of string)"
+    ],
+    "zig": [
+     "silent",
+     "\ufffd"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: utf8_boundary in trial:main.main at src/main.blood:5"
+    ],
+    "c": [
+     "silent",
+     "\ufffd"
+    ]
+   },
+   "why": {
+    "python": "cannot be written"
+   },
+   "warnings": {
+    "squid": [
+     "main.sq:1:15: warning: `main` never uses `!alloc` [EFF_UNUSED]"
+    ]
+   }
+  },
+  {
+   "name": "lost-update",
+   "title": "Two individually protected operations lose an increment",
+   "cwe": "CWE-362",
+   "results": {
+    "squid": [
+     "silent",
+     "1"
+    ],
+    "rust": [
+     "silent",
+     "1"
+    ],
+    "zig": [
+     "silent",
+     "1"
+    ],
+    "python": [
+     "silent",
+     "1"
+    ],
+    "blood": [
+     "silent",
+     "1"
+    ],
+    "c": [
+     "silent",
+     "1"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "missing-case",
+   "title": "A case that nobody thought of",
+   "cwe": "CWE-478",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:3:5: error: `.paused` is not covered; add an arm for it, or `_ => ...` [PAT_NOT_EXHAUSTIVE]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0004]: non-exhaustive patterns: `State::Paused` not covered"
+    ],
+    "zig": [
+     "refused",
+     "main.zig:4:12: error: switch must handle all possibilities"
+    ],
+    "python": [
+     "silent",
+     "None"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected non_exhaustive_match: no arm matches `Paused`; add an arm for each, or a `_ =>` arm (main.show) at src/main.blood:4:5 (expr 0)"
+    ],
+    "c": [
+     "silent",
+     "(nothing)"
+    ]
+   },
+   "why": {},
+   "warnings": {
+    "c": [
+     "main.c:5:13: warning: enumeration value 'PAUSED' not handled in switch [-Wswitch]"
+    ]
+   }
+  },
+  {
+   "name": "negative-index",
+   "title": "An index below zero",
+   "cwe": "CWE-129",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:11: trap: index -1 is out of range; the length is 3"
+    ],
+    "rust": [
+     "stops",
+     "index out of bounds: the len is 3 but the index is 18446744073709551615"
+    ],
+    "zig": [
+     "stops",
+     "thread 21063556 panic: integer does not fit in destination type"
+    ],
+    "python": [
+     "silent",
+     "30"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: bounds_check in trial:main.main at src/main.blood:6: index 18446744073709551615 out of bounds for len 3"
+    ],
+    "c": [
+     "silent",
+     "0"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "never-set",
+   "title": "A variable that was never set",
+   "cwe": "CWE-457",
+   "results": {
+    "rust": [
+     "refused",
+     "error[E0381]: used binding `total` isn't initialized"
+    ],
+    "zig": [
+     "silent",
+     "-6148914691236517206"
+    ],
+    "python": [
+     "stops",
+     "UnboundLocalError: cannot access local variable 'total' where it is not associated with a value"
+    ],
+    "blood": [
+     "refused",
+     "[load] rejected syntax_error: a `let` binding needs an initial value (Blood has no uninitialized `let`): add `= value` (src/main.blood) at src/main.blood:4:9"
+    ],
+    "c": [
+     "silent",
+     "8268038528"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written"
+   },
+   "warnings": {
+    "c": [
+     "main.c:4:21: warning: variable 'total' is uninitialized when used here [-Wuninitialized]"
+    ]
+   }
+  },
+  {
+   "name": "null",
+   "title": "Nothing where something was expected",
+   "cwe": "CWE-476",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:7:29: error: `Option(User)` may be empty; look inside first: `if let .some(x) = ...` [NAM_UNKNOWN_FIELD]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0609]: no field `age` on type `Option<&User>`"
+    ],
+    "zig": [
+     "refused",
+     "main.zig:9:51: error: type '?*const main.User' does not support field access"
+    ],
+    "python": [
+     "stops",
+     "AttributeError: 'NoneType' object has no attribute 'age'"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected unknown_field: no `age` field on this type: use one of the type's fields, and `show` the type to list them (main.main) at src/main.blood:11:35 (expr 17)"
+    ],
+    "c": [
+     "crashes",
+     "SIGSEGV"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "number-cut-off",
+   "title": "A number that loses its upper part",
+   "cwe": "CWE-197",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:4:11: trap: the number does not fit in `u8`"
+    ],
+    "rust": [
+     "silent",
+     "44"
+    ],
+    "zig": [
+     "stops",
+     "thread 21065745 panic: integer does not fit in destination type"
+    ],
+    "python": [
+     "stops",
+     "ValueError: bytes must be in range(0, 256)"
+    ],
+    "blood": [
+     "silent",
+     "44"
+    ],
+    "c": [
+     "silent",
+     "44"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "read-past-the-end",
+   "title": "Reading past the end",
+   "cwe": "CWE-125",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:11: trap: index 5 is out of range; the length is 3"
+    ],
+    "rust": [
+     "stops",
+     "index out of bounds: the len is 3 but the index is 5"
+    ],
+    "zig": [
+     "stops",
+     "thread 21066559 panic: index out of bounds: index 5, len 3"
+    ],
+    "python": [
+     "stops",
+     "IndexError: list index out of range"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: bounds_check in trial:main.main at src/main.blood:6: index 5 out of bounds for len 3"
+    ],
+    "c": [
+     "silent",
+     "4"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "rounded-id",
+   "title": "An integer ID takes a trip through a double",
+   "cwe": "CWE-681",
+   "results": {
+    "squid": [
+     "silent",
+     "9007199254740992"
+    ],
+    "rust": [
+     "silent",
+     "9007199254740992"
+    ],
+    "zig": [
+     "silent",
+     "9007199254740992"
+    ],
+    "python": [
+     "silent",
+     "9007199254740992"
+    ],
+    "blood": [
+     "silent",
+     "9007199254740992"
+    ],
+    "c": [
+     "silent",
+     "9007199254740992"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "shift-loses-bit",
+   "title": "Doubling a size with a one-bit shift",
+   "cwe": "CWE-190",
+   "results": {
+    "squid": [
+     "silent",
+     "0"
+    ],
+    "rust": [
+     "silent",
+     "0"
+    ],
+    "zig": [
+     "silent",
+     "0"
+    ],
+    "python": [
+     "right",
+     "4294967296"
+    ],
+    "blood": [
+     "silent",
+     "0"
+    ],
+    "c": [
+     "silent",
+     "0"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "shift-too-far",
+   "title": "Shifting by more bits than there are",
+   "cwe": "CWE-1335",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:11: trap: shift out of range"
+    ],
+    "rust": [
+     "silent",
+     "256"
+    ],
+    "zig": [
+     "stops",
+     "thread 21068447 panic: integer does not fit in destination type"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: shift_out_of_bounds in trial:main.main at src/main.blood:6"
+    ],
+    "c": [
+     "silent",
+     "256"
+    ]
+   },
+   "why": {
+    "python": "cannot be written"
+   }
+  },
+  {
+   "name": "sum-too-big",
+   "title": "A sum that does not fit",
+   "cwe": "CWE-190",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:11: trap: integer overflow"
+    ],
+    "rust": [
+     "silent",
+     "-294967296"
+    ],
+    "zig": [
+     "stops",
+     "thread 21069206 panic: integer overflow"
+    ],
+    "python": [
+     "right",
+     "4000000000"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: integer_overflow in trial:main.main at src/main.blood:6"
+    ],
+    "c": [
+     "silent",
+     "-294967296"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "two-names-one-list",
+   "title": "A change through one name shows under another",
+   "cwe": "CWE-471",
+   "results": {
+    "squid": [
+     "right",
+     "[3, 1, 2] 2"
+    ],
+    "rust": [
+     "refused",
+     "error[E0596]: cannot borrow `*ys` as mutable, as it is behind a `&` reference"
+    ],
+    "zig": [
+     "silent",
+     "[1, 2, 3] 2"
+    ],
+    "python": [
+     "silent",
+     "[1, 2, 3] 2"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected moved_read_param: cannot move out of read parameter `xs`; parameter 1 is a read borrow; its value is moved into an owned result here \u2014 write `move` on that parameter, or `.clone()` it (trial:main.middle) at src/main.blood:3:14 (expr 1)"
+    ],
+    "c": [
+     "silent",
+     "[1, 2, 3] 2"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "use-after-free",
+   "title": "Using what has been freed",
+   "cwe": "CWE-416",
+   "results": {
+    "rust": [
+     "refused",
+     "error[E0505]: cannot move out of `xs` because it is borrowed"
+    ],
+    "zig": [
+     "silent",
+     "99"
+    ],
+    "blood": [
+     "refused",
+     "[access] rejected live_view: cannot mutate or move `xs` while view `first` borrows it (borrowed at expr 7) \u2014 finish using `first` first or `.clone()` it (trial:main.main) at src/main.blood:7:22 (expr 12)"
+    ],
+    "c": [
+     "silent",
+     "8268038528"
+    ]
+   },
+   "why": {
+    "squid": "cannot be written",
+    "python": "cannot be written"
+   }
+  },
+  {
+   "name": "write-past-the-end",
+   "title": "Writing past the end",
+   "cwe": "CWE-787",
+   "results": {
+    "squid": [
+     "stops",
+     "main.sq:5:5: trap: index 40 is out of range; the length is 4"
+    ],
+    "rust": [
+     "stops",
+     "index out of bounds: the len is 4 but the index is 40"
+    ],
+    "zig": [
+     "stops",
+     "thread 21070136 panic: index out of bounds: index 40, len 4"
+    ],
+    "python": [
+     "stops",
+     "IndexError: list assignment index out of range"
+    ],
+    "blood": [
+     "stops",
+     "blood trap: bounds_check in trial:main.main at src/main.blood:6: index 40 out of bounds for len 4"
+    ],
+    "c": [
+     "silent",
+     "30 40"
+    ]
+   },
+   "why": {}
+  },
+  {
+   "name": "wrong-variant",
+   "title": "Reading one kind of value as another",
+   "cwe": "CWE-843",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:4:9: error: `.text(_)` is not covered; add `else { ... }` [PAT_NOT_EXHAUSTIVE]"
+    ],
+    "rust": [
+     "refused",
+     "error[E0005]: refutable pattern in local binding"
+    ],
+    "zig": [
+     "stops",
+     "thread 21070219 panic: access of union field 'number' while field 'text' is active"
+    ],
+    "python": [
+     "stops",
+     "TypeError: can only concatenate str (not \"int\") to str"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected refutable_let: this `let` pattern can miss: add `else { .. }` (`let .Some(v) = x else { return }`), or use `match` (main.main) at src/main.blood:6:9 (expr 5)"
+    ],
+    "c": [
+     "silent",
+     "4329178272"
+    ]
+   },
+   "why": {}
+  }
+ ]
+}

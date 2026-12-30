@@ -7,10 +7,9 @@ The good program prints `[] [ours]`. So should the bad one, if it says anything.
 Squid: cannot be written. A file has no `close`. It closes when nobody can use it any more.
 
 ```rust
-use std::{env, fs, io::Write};
+use std::{fs, io::Write};
 fn main() -> std::io::Result<()> {
-    let dir = env::temp_dir().join(format!("trial-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
+    let dir = std::path::Path::new(".");
     let mut a = fs::File::create(dir.join("a"))?;
     drop(a);
     let mut b = fs::File::create(dir.join("b"))?;
@@ -22,11 +21,25 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-Zig: cannot be written. We left it out: files are descriptors as in C, and version 0.16 is changing how they are opened.
+```zig
+const std = @import("std");
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const dir = std.Io.Dir.cwd();
+    const a = try dir.createFile(io, "a", .{});
+    a.close(io);
+    const b = try dir.createFile(io, "b", .{});
+    try a.writeStreamingAll(io, "theirs"); //- bad
+    try b.writeStreamingAll(io, "ours");
+    b.close(io);
+    var x: [64]u8 = undefined;
+    var y: [64]u8 = undefined;
+    std.debug.print("[{s}] [{s}]\n", .{ try dir.readFile(io, "a", &x), try dir.readFile(io, "b", &y) });
+}
+```
 
 ```python
-import tempfile
-d = tempfile.mkdtemp()
+d = "."
 a = open(d + "/a", "w")
 a.close()
 b = open(d + "/b", "w")
@@ -42,8 +55,7 @@ print(f"[{open(d + '/a').read()}] [{open(d + '/b').read()}]")
 #include <stdlib.h>
 #include <unistd.h>
 int main(void) {
-    char d[] = "/tmp/trialXXXXXX", x[64] = "", y[64] = "";
-    chdir(mkdtemp(d));
+    char x[64] = "", y[64] = "";
     int a = open("a", O_CREAT | O_RDWR, 0600);
     close(a);
     int b = open("b", O_CREAT | O_RDWR, 0600);
@@ -52,5 +64,24 @@ int main(void) {
     read(open("a", O_RDONLY), x, 63);
     read(open("b", O_RDONLY), y, 63);
     printf("[%s] [%s]\n", x, y);
+}
+```
+
+```blood
+namespace main
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let a = std.sys.Fs.open("a", .Truncate)?
+        std.sys.Fs.close(move a)?
+        {
+            let b = std.sys.Fs.open("b", .Truncate)?
+            defer { let _ = try std.sys.Fs.close(move b) }
+            std.sys.Fs.write_all(a, "theirs")? //- bad
+            std.sys.Fs.write_all(b, "ours")?
+        }
+        let x = std.sys.Fs.read_text("a")?
+        let y = std.sys.Fs.read_text("b")?
+        std.sys.Stdio.eprintln("[$x] [$y]")
+    }
 }
 ```

@@ -2,7 +2,7 @@
 
 [CWE-681](https://cwe.mitre.org/data/definitions/681.html).
 
-The good program prints `1000`.
+The good program prints `1000`. For the same binary64 input, the bad one should say `1000000000000000019884624838656`.
 
 ```squid
 fn main() !io !alloc {
@@ -31,7 +31,7 @@ pub fn main() !void {
 ```
 
 ```python
-x = float("inf")  #- bad
+x = float("1e30")  #- bad
 #+ x = float("1e3")
 print(int(x))
 ```
@@ -43,5 +43,16 @@ int main(void) {
     double x = atof("1e30"); //- bad
     //+ double x = atof("1e3");
     printf("%ld\n", (long)x);
+}
+```
+
+```blood
+namespace main
+pub fn main() fails { std.Malformed } {
+    provide { std.sys.Host } {
+        let x = std.num.parse_f64("1e30")? //- bad
+        //+ let x = std.num.parse_f64("1e3")?
+        std.sys.Stdio.eprintln("${x.to_i64()}")
+    }
 }
 ```

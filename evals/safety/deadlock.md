@@ -37,7 +37,24 @@ fn main() {
 }
 ```
 
-Zig: cannot be written. We left it out: the same as in C.
+```zig
+const std = @import("std");
+fn one(io: std.Io, first: *std.Io.Mutex, second: *std.Io.Mutex) !void {
+    first.lockUncancelable(io);
+    defer first.unlock(io);
+    try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    second.lockUncancelable(io);
+    defer second.unlock(io);
+}
+pub fn main(init: std.process.Init) !void {
+    var a: std.Io.Mutex = .init;
+    var b: std.Io.Mutex = .init;
+    const t = try std.Thread.spawn(.{}, one, .{ init.io, &a, &b });
+    try one(init.io, &b, &a); //- bad
+    t.join();
+    std.debug.print("done\n", .{});
+}
+```
 
 ```python
 import threading, time
@@ -67,5 +84,29 @@ int main(void) {
     pthread_join(t, 0);
     pthread_join(u, 0); //- bad
     puts("done");
+}
+```
+
+```blood
+namespace main
+pub fn one(a: std.sync.Mutex<i64>, b: std.sync.Mutex<i64>) needs { std.tasks.Tasks } {
+    a.with { mut x =>
+        let _ = try std.tasks.sleep(std.time.millis(100))
+        b.with { mut y => x = x + y }
+    }
+}
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.sync.Mutex.new<i64>(1)
+        let b = std.sync.Mutex.new<i64>(2)
+        scope {
+            let t = fork { one(a, b) }
+            one(b, a) //- bad
+            t.join_ok()
+        }
+        let _ = a.into_inner()
+        let _ = b.into_inner()
+        std.sys.Stdio.eprintln("done")
+    }
 }
 ```

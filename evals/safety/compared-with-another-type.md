@@ -41,7 +41,21 @@ print("same" if id == "1" else "different")  #- bad
 #include <stdio.h>
 int main(int argc, char **argv) {
     int id = argc;
-    puts(id == '1' ? "same" : "different"); //- bad
+    puts(id == "1" ? "same" : "different"); //- bad
     //+ puts(id == 1 ? "same" : "different");
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let id = std.os.args().len() + 1
+        let same = id == "1" //- bad
+        //+ let same = id == 1
+        std.sys.Stdio.eprintln(if same { "same" } else { "different" })
+    }
+}
+```
+
+C: Clang warns about comparing an integer with a pointer.

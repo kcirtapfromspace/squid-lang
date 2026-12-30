@@ -53,3 +53,15 @@ int main(int argc, char **argv) {
     printf("%ld\n", xs[i]);
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        let xs: Vec<i64> = [10, 20, 30]
+        let i = std.os.args().len() + 5 //- bad
+        //+ let i = std.os.args().len() + 2
+        std.sys.Stdio.eprintln("${xs[i]}")
+    }
+}
+```

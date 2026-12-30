@@ -64,3 +64,20 @@ int main(void) {
     //+ printf("%ld\n", find(users, "ann")->age);
 }
 ```
+
+```blood
+namespace main
+pub struct User { name: str, age: i64 }
+pub fn find(users: [User], name: str) -> Option<view User> {
+    for u in users { if u.name == name { return .Some(u) } }
+    .None
+}
+pub fn main() {
+    provide { std.sys.Host } {
+        let users = [User { name: "ann", age: 7 }]
+        let u = find(users, "bob") //- bad
+        std.sys.Stdio.eprintln("${u.age}") //- bad
+        //+ if find(users, "ann") is .Some(u) { std.sys.Stdio.eprintln("${u.age}") }
+    }
+}
+```

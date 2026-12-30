@@ -7,9 +7,9 @@ The good program prints `not saved`. So should the bad one, if it says anything.
 ```squid
 import "std/fs"
 fn main() !io !fs !alloc {
-    fs.write_text("/no/such/folder/a.txt", "x") //- bad
+    fs.write_text("missing/a.txt", "x") //- bad
     print("saved") //- bad
-    //+ match fs.write_text("/no/such/folder/a.txt", "x") {
+    //+ match fs.write_text("missing/a.txt", "x") {
     //+     .ok(_) => print("saved")
     //+     .err(_) => print("not saved")
     //+ }
@@ -19,9 +19,9 @@ fn main() !io !fs !alloc {
 ```rust
 use std::fs;
 fn main() {
-    fs::write("/no/such/folder/a.txt", "x"); //- bad
+    fs::write("missing/a.txt", "x"); //- bad
     println!("saved"); //- bad
-    //+ match fs::write("/no/such/folder/a.txt", "x") {
+    //+ match fs::write("missing/a.txt", "x") {
     //+     Ok(_) => println!("saved"),
     //+     Err(_) => println!("not saved"),
     //+ }
@@ -30,20 +30,22 @@ fn main() {
 
 ```zig
 const std = @import("std");
-fn save() error{NoFolder}!void { return error.NoFolder; }
-pub fn main() void {
-    save(); //- bad
+fn save(io: std.Io) !void {
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "missing/a.txt", .data = "x" });
+}
+pub fn main(init: std.process.Init) void {
+    save(init.io); //- bad
     std.debug.print("saved\n", .{}); //- bad
-    //+ if (save()) |_| std.debug.print("saved\n", .{}) else |_| std.debug.print("not saved\n", .{});
+    //+ if (save(init.io)) |_| std.debug.print("saved\n", .{}) else |_| std.debug.print("not saved\n", .{});
 }
 ```
 
 ```python
 def main():
-    open("/no/such/folder/a.txt", "w").write("x")  #- bad
+    open("missing/a.txt", "w").write("x")  #- bad
     print("saved")  #- bad
     #+ try:
-    #+     open("/no/such/folder/a.txt", "w").write("x")
+    #+     open("missing/a.txt", "w").write("x")
     #+     print("saved")
     #+ except OSError: print("not saved")
 main()
@@ -54,9 +56,23 @@ main()
 #include <unistd.h>
 #include <fcntl.h>
 int main(void) {
-    int f = open("/no/such/folder/a.txt", O_WRONLY | O_CREAT, 0600);
+    int f = open("missing/a.txt", O_WRONLY | O_CREAT, 0600);
     write(f, "x", 1); //- bad
     puts("saved"); //- bad
     //+ puts(write(f, "x", 1) == 1 ? "saved" : "not saved");
 }
 ```
+
+```blood
+namespace main
+pub fn main() {
+    provide { std.sys.Host } {
+        std.sys.write_text("missing/a.txt", "x") //- bad
+        std.sys.Stdio.eprintln("saved") //- bad
+        //+ let result = try std.sys.write_text("missing/a.txt", "x")
+        //+ std.sys.Stdio.eprintln(if result.is_ok() { "saved" } else { "not saved" })
+    }
+}
+```
+
+Rust: rustc warns that the unused `Result` must be used.
