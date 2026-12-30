@@ -1,0 +1,57 @@
+//! `squidc run site -- record`: runs the examples for real and keeps what happened in record/, so that every
+//! build of the site shows the same runs. For a quiet computer.
+import "std/env"
+import "std/fs"
+import "std/proc"
+
+fn run(args: Vec(str)) !alloc !proc -> Result(str) {
+    let r = proc.run(args)?
+    if r.code != 0 { return .err(error("${args.join(" ")}: ${str.from_utf8_lossy(r.err)}${r.text()}")) }
+    .ok(r.text())
+}
+
+/// The functions whose calls are written down, with what is worth showing of their arguments.
+const WATCHED = ["parse line", "load path", "keep flight", "tell flight", "watch path"]
+
+/// The program, with every watched function inside another that says when it starts and how it ends.
+fn traced(code: str) !alloc -> str {
+    let out = ""
+    for line in code.split("fn main()")[0].lines() {
+        let watched = WATCHED.find(|w| line.starts_with("fn " + w.words()[0] + "("))
+        let .some(w) = watched else {
+            out += line + "\n"
+            continue
+        }
+        let [name, shown] = w.words() else { continue }
+        let head = line.split(" {")[0]
+        let names = head.split("(")[1].split(")")[0].split(", ").map(|p| p.split(":")[0]).join(", ")
+        out += "${head} {\n    eprint(\"> ${name} \${${shown}}\")\n    let r = ${name}_(${names})\n"
+        out += "    eprint(\"< ${name} \${if let .err(e) = r { \"error \${e}\" } else { \"ok\" }}\")\n    r\n}\n"
+        out += line.replace("fn ${name}(", "fn ${name}_(") + "\n"
+    }
+    out.replace("60.0", "0.1").replace("https://example.com", "http://127.0.0.1:\${env.get(\"TO\") ?? \"\"}").replace("import \"std/time\"", "import \"std/time\"\nimport \"std/env\"\nimport \"std/task\"") + STAGE
+}
+
+/// What the program meets: a file, a database, and a server that hears of the flights, or none.
+const STAGE = """
+
+    fn main() !fs !net !db !time !io !alloc !thread -> Result(unit) {
+        let service = http.listen(http.Server { host: "127.0.0.1", port: 0 })?
+        let [exe, what, port] = env.all_args() else { return .err(error("usage")) }
+        print(service.port())
+        let _ = task.spawn(|| service.run(|req| {
+            fs.remove("flights.csv").unwrap_or(unit)
+            http.text(200, "seen")
+        }))
+        let db = sqlite.memory()?
+        db.script("create table flights(callsign text, altitude integer)")?
+        watch(db, "flights.csv")
+    }
+    """
+
+pub fn write(root: str) !alloc !fs !proc -> Result(unit) {
+    let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
+    let dir = root + "/record/"
+    print(traced(fs.read_text(root + "/code/effects.sq")?))
+    .ok
+}

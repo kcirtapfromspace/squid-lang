@@ -2,6 +2,7 @@
 .wide{max-width:1440px;margin-inline:auto;padding-inline:var(--pad)}
 h1{font-size:clamp(43px,7.1vw,124px);line-height:.93;font-weight:840;font-stretch:128%;letter-spacing:-.022em}
 h2{font-size:clamp(35px,5.1vw,84px);line-height:.96;font-weight:820;font-stretch:122%;letter-spacing:-.018em}
+h2 span{display:block;white-space:nowrap;width:max-content}
 p{max-width:36em;margin:0 0 1em;text-wrap:pretty}
 .small{font-size:15px;color:var(--quiet,var(--soft))}
 
@@ -95,13 +96,12 @@ iframe{display:block;width:100%;border:0;background:none}
 .plan .points{fill:none;stroke:var(--ink);stroke-width:15;stroke-linecap:round}
 @keyframes draw{0%{stroke-dashoffset:1}35%,90%{stroke-dashoffset:0;opacity:1}98%,to{stroke-dashoffset:0;opacity:0}}
 .glyphs{margin-top:36px;font-size:clamp(30px,4.15vw,62px);line-height:1.22;font-weight:360;font-stretch:104%;word-break:break-all}
-.glyphs i{min-width:.42em;text-align:center}
 .glyphs i:hover{font-weight:900;font-stretch:140%;color:var(--red);transition-duration:.1s}
 .glyphs i:hover+i,.glyphs i:has(+i:hover){font-weight:700;font-stretch:122%;transition-duration:.1s}
 .glyphs i:hover+i+i,.glyphs i:has(+i+i:hover){font-weight:520;font-stretch:112%;transition-duration:.1s}
 
 .deep{position:relative;background:#0c0a1f;color:#e9f4f3;--quiet:#93a5b5}
-.shoal{position:absolute;inset:0 0 auto;width:100%;height:calc(100% - 120px);object-fit:cover}
+.shoal{position:absolute;inset:0 0 100px auto;width:52%;height:calc(100% - 100px);object-fit:cover;mask:linear-gradient(90deg,#0000,#000 14%) intersect,linear-gradient(0deg,#0000,#000 14%)}
 .deep .wide{position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:max(100svh,820px);padding-bottom:36px;padding-top:120px}
 .deep h2{margin-bottom:.45em}
 .deep .tabs>label{margin-bottom:22px}
@@ -113,6 +113,16 @@ footer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:14px 40px;m
 footer nav{display:flex;flex-wrap:wrap;gap:10px 26px}
 footer p{margin:0;color:var(--quiet)}
 
+/* what comes into view opens, like the cells of a skin */
+@supports (animation-timeline:view()){
+  h2 span{animation:arrive linear both;animation-timeline:view();animation-range:entry 20% cover 34%}
+  .signatures .cell.on:before{animation:grow linear both;animation-timeline:view();animation-range:entry 60% cover 26%}
+  .bar path{animation:open linear both;animation-timeline:view();animation-range:entry 0% cover 24%}
+  .bar .w1{animation-range:entry 20% cover 27%}.bar .w2{animation-range:entry 40% cover 30%}.bar .w3{animation-range:entry 60% cover 33%}
+}
+@keyframes arrive{from{font-weight:300;font-stretch:92%}}
+@keyframes grow{from{transform:scale(.2)}}
+
 @media (max-width:900px){
   .two,.split,.code-first{grid-template-columns:minmax(0,1fr)}
   .code-first>pre{order:2}
@@ -122,6 +132,9 @@ footer p{margin:0;color:var(--quiet)}
   .sea{inset:auto auto 0 -84vw;width:205vw;height:47%}
   .hint{top:auto;bottom:14px}
   .row{flex-wrap:wrap;gap:0 12px}.row b{flex:0 0 100%}.row .track{flex:0 0 100%}.row em{font-size:19px}
+  .shoal{inset:0;width:100%;height:37%}
+  .deep .wide{min-height:max(100svh,900px)}
+  .tabs>label{padding:9px 15px 8px;margin-right:2px}
   .deep pre{white-space:pre-wrap;overflow-wrap:anywhere}
   .try{height:960px}.live{height:calc((100vw - 2*var(--pad))*.452 + 130px)}
   .plans .plan:nth-child(3){display:none}

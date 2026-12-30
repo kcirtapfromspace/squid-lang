@@ -1,0 +1,18 @@
+//! How long `^(a+)+$` takes on a row of a's with something else at the end.
+import "std/regex"
+import "std/time"
+
+fn main() !io !alloc !time !panic -> Result(unit) {
+    let pattern = regex.compile("^(a+)+$")?
+    for n in 14..31 {
+        let text = "a".repeat(n) + "!"
+        let best = 1.0
+        for _ in 0..20 {
+            let start = time.monotonic()
+            assert(!pattern.matches(text))
+            best = min(best, time.monotonic() - start)
+        }
+        print("${n} ${(best * 1e9).to_fixed(0)}")
+    }
+    .ok
+}

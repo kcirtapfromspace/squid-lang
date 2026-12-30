@@ -55,23 +55,23 @@ def skin():
     still = request("/live/")
     assert "Connect" in still and still.count('<button name="c"') == 312
     one = request("/live/on")
-    until(one, "1 page is connected")
+    until(one, "One of you is connected")
     two = request("/live/on")
     for stream in (one, two):
-        until(stream, "2 pages are connected")
+        until(stream, "2 of you are connected")
     start = time.monotonic()
     touch("a")
     for stream in (one, two):
-        update = until(stream, "1 cell touched")
+        update = until(stream, "One touch")
         assert "#c27::before" in update and "openA" in update and update.count("::before") == 7
     assert time.monotonic() - start < .25
     time.sleep(.04)
     three = request("/live/on")
-    assert "linear -" in until(three, "3 pages are connected")
+    assert "linear -" in until(three, "3 of you are connected")
     two.close()
-    until(three, "2 pages are connected")
+    until(three, "2 of you are connected")
     touch("a")
-    assert "openB" in until(one, "2 cells touched")
+    assert "openB" in until(one, "2 touches")
     return one, three
 
 

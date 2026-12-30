@@ -158,7 +158,8 @@ fn watch(room: Room, head: str, stream: http.Stream) !alloc !thread !net !time {
         if time.monotonic() >= until {
             return
         }
-        if !previous.changed.wait(0.25) { continue }
+        // When the server stops, the others leave too. That is no news to write.
+        if !previous.changed.wait(0.25) || !stream.wait(0.0) { continue }
         let current = room.skin.get()
         let chunk = updates(current, previous.touches, mut odd, time.monotonic()) + status(current)
         if stream.write_text(chunk).is_err() { return }

@@ -202,7 +202,7 @@ pub fn shoal() !alloc -> str {
         if tick >= warm && (tick - warm) % (ticks / steps) == 0 { trail.push(all) }
         let t = tick.to_f64() / ticks.to_f64() * math.TAU
         // Three groups go the same way at different times, so that the shoal parts and closes again.
-        let goals = [0.0, 0.9, 2.1].map(|late| space.V { x: 800.0 + 640.0 * (t - late).cos(), y: 430.0 + 260.0 * (2.0 * (t - late)).sin() })
+        let goals = [0.0, 0.9, 2.1].map(|late| space.V { x: 520.0 + 330.0 * (t - late).cos(), y: 430.0 + 250.0 * (2.0 * (t - late)).sin() })
         let before = all
         for i, s in before {
             let middle = space.V { x: 0.0, y: 0.0 }
@@ -250,7 +250,7 @@ pub fn shoal() !alloc -> str {
         bodies += "<use href=\"#q\" style=\"animation-name:s${i};--l:-${(space.scatter(i + 7) * 5.0).to_fixed(1)}s\"/>"
     }
     """
-    ${HEAD} viewBox="0 0 1600 860" preserveAspectRatio="xMidYMid slice"><style>
+    ${HEAD} viewBox="0 0 1000 860" preserveAspectRatio="xMidYMid slice"><style>
     use{animation:${seconds}s linear infinite}path{fill:none;stroke-linecap:round}.f{fill:#27307a}.g{stroke:#8ffcf2;stroke-width:3.4;animation:glow 2.6s var(--l) ease-in-out infinite alternate}.h{stroke:#74f0e6;stroke-opacity:.2;stroke-width:15}.k{stroke:#9fb0ff;stroke-width:2.6}
     @keyframes glow{from{stroke-width:2}to{stroke-width:6}}${rules}</style>
     <defs><g id="q">${firefly()}</g></defs>${bodies}</svg>

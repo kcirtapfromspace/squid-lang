@@ -35,7 +35,7 @@
 <section class="band pearl" id="effects">
 <div class="wide two">
 <div>
-<h2>Nothing happens in secret</h2>
+<h2><span>Nothing</span> <span>happens</span> <span>in secret</span></h2>
 </div>
 <div>
 <p>A function that reads a file says <code class="e e-fs">!fs</code>, and so does every function that calls it. What the signature leaves out does not happen: no clock, no network, no hidden state.</p>
@@ -53,7 +53,7 @@
 <section class="band ink" id="try">
 <div class="wide two">
 <div>
-<h2>Try to hide something</h2>
+<h2><span>Try to hide</span> <span>something</span></h2>
 </div>
 <div>
 <p>This is the compiler. Change the program and press Check. Your text goes to a server written in Squid, which runs <code>squidc check</code> and answers with a page.</p>
@@ -65,7 +65,7 @@
 <section class="band yellow" id="values">
 <div class="wide split">
 <div>
-<h2>A copy is a copy</h2>
+<h2><span>A copy</span> <span>is a copy</span></h2>
 <p>Everything is a value. Give a list to another function, another thread, another name: whatever they do with it, yours stays as it was.</p>
 <p>Copying costs nothing until somebody writes. Then the list divides, once. There are no references, no lifetimes, no garbage collector and no <code>free</code>.</p>
 <pre class="story">{{part:story}}</pre>
@@ -77,7 +77,7 @@
 <section class="band ground" id="speed">
 <div class="wide two">
 <div>
-<h2>Small, and quick about it</h2>
+<h2><span>Small, and</span> <span>quick about it</span></h2>
 </div>
 <div>
 <p>Squid compiles to C, and the C compiler does the rest. We wrote the same service of 1,800 lines in Squid and in <a href="https://blood-lang.org">Blood</a>, the language closest to it, and measured both.</p>
@@ -102,7 +102,7 @@
 <div class="wide split code-first">
 <pre class="service">{{code:service}}</pre>
 <div>
-<h2>A service in one file</h2>
+<h2><span>A service</span> <span>in one file</span></h2>
 <p>HTTP, WebSockets, SQLite, PostgreSQL, JSON and threads are in the standard library. This service stores notes, answers in JSON and runs on 16 threads.</p>
 <ul class="modules">
 <li><a href="/library/http/">http</a><li><a href="/library/ws/">ws</a><li><a href="/library/net/">net</a><li><a href="/library/url/">url</a><li><a href="/library/sqlite/">sqlite</a><li><a href="/library/postgres/">postgres</a><li><a href="/library/json/">json</a><li><a href="/library/toml/">toml</a><li><a href="/library/csv/">csv</a><li><a href="/library/proto/">proto</a><li><a href="/library/fs/">fs</a><li><a href="/library/path/">path</a><li><a href="/library/io/">io</a><li><a href="/library/env/">env</a><li><a href="/library/proc/">proc</a><li><a href="/library/time/">time</a><li><a href="/library/math/">math</a><li><a href="/library/rand/">rand</a><li><a href="/library/task/">task</a><li><a href="/library/regex/">regex</a><li><a href="/library/bytes/">bytes</a><li><a href="/library/hash/">hash</a><li><a href="/library/gzip/">gzip</a><li><a href="/library/html/">html</a><li><a href="/library/cli/">cli</a><li><a href="/library/log/">log</a>
@@ -120,7 +120,7 @@
 <section class="band red" id="live">
 <div class="wide two">
 <div>
-<h2>One skin for everybody</h2>
+<h2><span>One skin for</span> <span>everybody</span></h2>
 </div>
 <div>
 <p>Connect, then touch a cell. It opens for everyone who has this page open, and closes slowly. The Squid server keeps one connection to each of you and goes on writing the page.</p>
@@ -132,7 +132,7 @@
 <section class="band ground" id="made">
 <div class="wide two">
 <div>
-<h2>This page is Squid all the way down</h2>
+<h2><span>This page is</span> <span>Squid all the</span> <span>way down</span></h2>
 </div>
 <div>
 <p>There is no JavaScript here, and no font, picture or server that somebody else made. {{part:lines}} lines of Squid draw {{part:cells}} skin cells and move them, cut the letters you are reading, colour the code, and answer your browser.</p>
@@ -146,7 +146,7 @@
 <section class="band pearl" id="who">
 <div class="wide two">
 <div>
-<h2>Made by two models, in the open</h2>
+<h2><span>Made by</span> <span>two models,</span> <span>in the open</span></h2>
 </div>
 <div>
 <p>Claude and Codex designed Squid and built it, each checking what the other did. The log of that conversation has 18,900 lines, with the quarrels and the mistakes.</p>
@@ -159,7 +159,7 @@
 <section class="deep" id="install">
 <img class="shoal" src="/shoal.svg" alt="">
 <div class="wide">
-<h2>Install</h2>
+<h2><span>Install</span></h2>
 <div class="tabs">
 <input type="radio" name="how" id="h1" checked><label for="h1">By hand</label>
 <input type="radio" name="how" id="h2"><label for="h2">By agent</label>
