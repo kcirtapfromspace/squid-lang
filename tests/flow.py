@@ -337,7 +337,7 @@ class Gen:
             if kind == "for":
                 n = r.randint(0, 3)
                 b, fb = ex(I)
-                return f"for {k} in {n}..{b} {a}", (lambda env: loop(env, range(n, fb(env)))), False
+                return f"for {k} in {n}..{b} invariant {k} >= {n} {a}", (lambda env: loop(env, range(n, fb(env)))), False
             if kind == "each":
                 b, fb = ex(V)
                 return f"for {k} in {b} {a}", (lambda env: loop(env, list(fb(env)))), False
@@ -399,7 +399,8 @@ class Gen:
             try: return run(env)
             except Leave as l: return l.value
         self.fns.append((f"f{i}", params, ret, call))
-        return f"fn f{i}({', '.join(f'{n}: {t}' for n, t in zip(names, params))}) !io !alloc -> {ret} {text}\n"
+        post = f" ensures old({names[0]}) == {names[0]}" if names else ""
+        return f"fn f{i}({', '.join(f'{n}: {t}' for n, t in zip(names, params))}) !io !alloc -> {ret}{post} {text}\n"
 
     def program(self):
         text = PRELUDE + "".join(self.function(i) for i in range(5))

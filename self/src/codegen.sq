@@ -750,6 +750,17 @@ fn Gen.body(mut self, b: tir.Body, header: str, prologue: str) !alloc !panic {
     }
     for k in b.captures { f.text[k.inner] = "env->c${k.inner}" }
     f.push_frame()
+    // Snapshots outlive the normal unwind, including deferred actions.
+    for k in b.snapshots {
+        let ty = b.locals[k.inner].ty
+        let name = f.text[k.inner]
+        let c = self.c_type(ty)
+        f.line(self, "${c} ${name} SQ_UNUSED = ${f.text[k.outer]};")
+        if self.managed(ty) {
+            let keep = self.retain_text(ty, name)
+            f.line(self, keep)
+        }
+    }
     for r in b.pre { f.contract(mut self, r, "a `requires` contract is broken") }
     let v = f.expr(mut self, b.body)
     if b.body.ty != types.NEVER {
@@ -1195,6 +1206,11 @@ fn mutates(n: tir.Node, id: i64) -> bool {
     }
 }
 
+fn invariants_mutate(inv: Vec(tir.Node), id: i64) -> bool {
+    for v in inv { if mutates(v, id) { return true } }
+    false
+}
+
 fn mutates_stmt(s: tir.Stmt, id: i64) -> bool {
     match s {
         .bind(_, v) => mutates(v, id)
@@ -1202,12 +1218,13 @@ fn mutates_stmt(s: tir.Stmt, id: i64) -> bool {
         .assign(target, _, v, _) => root(target) == .some(id) || mutates(target, id) || mutates(v, id)
         .expr(v) => mutates(v, id)
         .later(v) => mutates(v, id)
-        .loop(conds, body) => {
+        .loop(conds, inv, body) => {
+            if invariants_mutate(inv, id) { return true }
             for c in conds { if mutates(c.node, id) { return true } }
             mutates(body, id)
         }
-        .each_number(_, a, b, body) => mutates(a, id) || mutates(b, id) || mutates(body, id)
-        .each(_, _, xs, body) => mutates(xs, id) || mutates(body, id)
+        .each_number(_, a, b, inv, body) => invariants_mutate(inv, id) || mutates(a, id) || mutates(b, id) || mutates(body, id)
+        .each(_, _, xs, inv, body) => invariants_mutate(inv, id) || mutates(xs, id) || mutates(body, id)
     }
 }
 
@@ -1313,6 +1330,12 @@ fn count_uses(n: tir.Node, id: i64) -> i64 {
     }
 }
 
+fn count_invariants(inv: Vec(tir.Node), id: i64) -> i64 {
+    let total = 0
+    for v in inv { total += count_uses(v, id) }
+    total
+}
+
 fn count_uses_stmt(s: tir.Stmt, id: i64) -> i64 {
     match s {
         .bind(_, v) => count_uses(v, id)
@@ -1320,13 +1343,13 @@ fn count_uses_stmt(s: tir.Stmt, id: i64) -> i64 {
         .assign(target, _, v, _) => count_uses(target, id) + count_uses(v, id)
         .expr(v) => count_uses(v, id)
         .later(v) => count_uses(v, id)
-        .loop(conds, body) => {
+        .loop(conds, inv, body) => {
             let total = 0
             for c in conds { total += count_uses(c.node, id) }
-            total + count_uses(body, id)
+            total + count_invariants(inv, id) + count_uses(body, id)
         }
-        .each_number(_, a, b, body) => count_uses(a, id) + count_uses(b, id) + count_uses(body, id)
-        .each(_, _, xs, body) => count_uses(xs, id) + count_uses(body, id)
+        .each_number(_, a, b, inv, body) => count_invariants(inv, id) + count_uses(a, id) + count_uses(b, id) + count_uses(body, id)
+        .each(_, _, xs, inv, body) => count_invariants(inv, id) + count_uses(xs, id) + count_uses(body, id)
     }
 }
 
@@ -1602,6 +1625,13 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
         self.frames = []
         self.push_frame()
         for e in self.body.post { self.contract(mut g, e, "an `ensures` contract is broken") }
+        for k in self.body.snapshots {
+            let ty = self.body.locals[k.inner].ty
+            if g.managed(ty) {
+                let drop = g.drop_text(ty, self.text[k.inner])
+                self.line(g, drop)
+            }
+        }
         self.frames = saved
     }
     if code.is_some() { self.line(g, "return ${name};") } else { self.line(g, "return;") }
@@ -1679,9 +1709,9 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
         .assign(_, _, _, span) => span
         .expr(e) => e.span
         .later(e) => e.span
-        .loop(conds, body) => if !conds.is_empty() { conds[0].node.span } else { body.span }
-        .each_number(_, from, _, _) => from.span
-        .each(_, _, iter, _) => iter.span
+        .loop(conds, _, body) => if !conds.is_empty() { conds[0].node.span } else { body.span }
+        .each_number(_, from, _, _, _) => from.span
+        .each(_, _, iter, _, _) => iter.span
     }
     match s {
         .bind(local_id, value) => {
@@ -1811,19 +1841,20 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.pop_frame(mut g, n.ty != types.NEVER)
             self.line(g, "}")
         }
-        .loop(conds, body) => {
+        .loop(conds, inv, body) => {
             self.line(g, "for (;;) {")
             self.loops.push(self.frames.len())
             let go = self.temp()
             self.push_frame()
             self.line(g, "bool ${go} = false;")
+            for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
             self.conditions(mut g, conds, 0, go, body, .none)
             self.line(g, "if (!${go}) break;")
             self.pop_frame(mut g, true)
             let _ = self.loops.pop()
             self.line(g, "}")
         }
-        .each_number(local_id, from_node, to_node, body) => {
+        .each_number(local_id, from_node, to_node, inv, body) => {
             self.line(g, "{")
             self.push_frame()
             let from_ev = self.expr(mut g, from_node)
@@ -1835,6 +1866,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.line(g, "for (${c} ${i} = ${from.code}; ${i} < ${to.code}; ${i}++) {")
             self.loops.push(self.frames.len())
             self.push_frame()
+            for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
             let _ = self.expr(mut g, body)
             self.pop_frame(mut g, body.ty != types.NEVER)
             let _ = self.loops.pop()
@@ -1842,7 +1874,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             self.pop_frame(mut g, true)
             self.line(g, "}")
         }
-        .each(first, second, iter, body) => {
+        .each(first, second, iter, inv, body) => {
             self.line(g, "{")
             self.push_frame()
             let iter_ev = self.expr(mut g, iter)
@@ -1851,16 +1883,22 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             let iter_kind = g.s.types.kind(iter.ty)
             let is_vec = match iter_kind { .vec(_) => true, _ => false }
             let i = if let .some(f_id) = first && is_vec { self.c_name(f_id) } else { self.temp() }
+            let len = if is_vec { "sq_vec_len" } else { "sq_map_len" }
+            if inv.is_empty() {
+                self.line(g, "for (int64_t ${i} = 0; ${i} < ${len}(${it.code}); ${i}++) {")
+            } else {
+                self.line(g, "for (int64_t ${i} = 0;; ${i}++) {")
+                for v in inv { self.contract(mut g, v, "an `invariant` is broken") }
+                self.line(g, "if (${i} >= ${len}(${it.code})) break;")
+            }
             match iter_kind {
                 .vec(e) => {
-                    self.line(g, "for (int64_t ${i} = 0; ${i} < sq_vec_len(${it.code}); ${i}++) {")
                     if let .some(x) = second {
                         let ec = g.c_type(e)
                         self.text[x] = "((${ec} *)${it.code}->data)[${i}]"
                     }
                 }
                 .map(k, v) => {
-                    self.line(g, "for (int64_t ${i} = 0; ${i} < sq_map_len(${it.code}); ${i}++) {")
                     if let .some(x) = first {
                         let kc = g.c_type(k)
                         self.text[x] = "(*(${kc} *)sq_map_key(${it.code}, ${i}))"
@@ -2747,6 +2785,10 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     let moves = lib.contains(":move")
     let site_ = lib.contains(":site")
     let vals = self.extern_args(mut g, args, info, moves)
+    if n.open_end {
+        let len = if n.ty == types.STR { "sqx_str_len" } else { "sq_vec_len" }
+        vals[2] = "${len}(${vals[0]})"
+    }
     let generic_ret = match g.s.types.kind(info.ret) { .param(_, _, _) => true, _ => false }
     for code in vals { out += "${if !out.is_empty() { ", " } else { "" }}${code}" }
     for t in inst.args {

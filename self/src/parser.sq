@@ -297,9 +297,11 @@ fn Parser.function(mut self, start: i64, is_pub: bool, doc: str, wants_body: boo
         let expr = self.expression()?
         contracts.push(tree.Contract { ensures_: c.tag == .kw_ensures, expr, span: self.from(c.start) })
     }
+    let proved = wants_body && !is_extern && self.word("proved")
+    if proved { let _ = self.next() }
     let body: Option(tree.Block) = if wants_body && !is_extern { .some(self.block()?) } else { .none }
     let f = tree.Fn {
-        owner, type_params, params, effects, ret, contracts, body,
+        owner, type_params, params, effects, ret, contracts, proved, body,
         is_trusted, extern_lib, sig_span, effects_end,
     }
     .ok(tree.Decl { span: self.from(start), name: nm, is_pub, doc, kind: .func(f) })
@@ -477,7 +479,7 @@ fn Parser.statement(mut self) !alloc -> Result(tree.Stmt, Syntax) {
         .kw_while => {
             let _ = self.next()
             let conds = self.conditions()?
-            return .ok(tree.Stmt { span: self.from(t.start), kind: .loop(conds, self.block()?) })
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .loop(conds, self.invariants()?, self.block()?) })
         }
         .kw_for => {
             let _ = self.next()
@@ -490,7 +492,7 @@ fn Parser.statement(mut self) !alloc -> Result(tree.Stmt, Syntax) {
                 defer { self.header = save }
                 self.range_or()?
             }
-            return .ok(tree.Stmt { span: self.from(t.start), kind: .each(first, second, iter, self.block()?) })
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .each(first, second, iter, self.invariants()?, self.block()?) })
         }
         .kw_defer => {
             let _ = self.next()
@@ -519,6 +521,18 @@ fn Parser.statement_expr(mut self) !alloc -> Result(tree.Expr, Syntax) {
     let s = self.statement()?
     if let .expr(e) = s.kind { return .ok(e) }
     .ok(tree.Expr { span: s.span, kind: .block(tree.Block { stmts: [s], value: .none, span: s.span }) })
+}
+
+fn Parser.invariants(mut self) !alloc -> Result(Vec(tree.Expr), Syntax) {
+    let out: Vec(tree.Expr) = []
+    let save = self.header
+    self.header = true
+    defer { self.header = save }
+    while self.word("invariant") {
+        let _ = self.next()
+        out.push(self.expression()?)
+    }
+    .ok(out)
 }
 
 fn Parser.conditions(mut self) !alloc -> Result(Vec(tree.Cond), Syntax) {
@@ -673,17 +687,18 @@ fn Parser.range_or(mut self) !alloc -> Result(tree.Expr, Syntax) {
     let a = self.expression()?
     if !self.eat(.dot_dot) { return .ok(a) }
     let b = self.expression()?
-    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b) })
+    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b, false) })
 }
 
-/// An omitted upper bound is the largest index.
+/// Keep an omitted upper bound distinct from every integer.
 fn Parser.subscript(mut self) !alloc -> Result(tree.Expr, Syntax) {
     let at = self.here()
     let a = if self.is(.dot_dot) { tree.Expr { span: at, kind: .int(0) } } else { self.expression()? }
     let dots = self.here()
     if !self.eat(.dot_dot) { return .ok(a) }
-    let b = if self.is(.r_bracket) { tree.Expr { span: dots, kind: .int(9223372036854775807) } } else { self.expression()? }
-    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b) })
+    let open_end = self.is(.r_bracket)
+    let b = if open_end { tree.Expr { span: dots, kind: .int(0) } } else { self.expression()? }
+    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b, open_end) })
 }
 
 struct Level { op: tree.BinOp, prec: i64 }

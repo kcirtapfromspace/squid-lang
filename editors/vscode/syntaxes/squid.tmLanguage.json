@@ -6,7 +6,7 @@
     { "name": "comment.line.double-slash.squid", "match": "//.*$" },
     { "name": "string.quoted.triple.squid", "begin": "\"\"\"", "end": "\"\"\"", "patterns": [{ "include": "#pieces" }] },
     { "name": "string.quoted.double.squid", "begin": "\"", "end": "\"|$", "patterns": [{ "include": "#pieces" }] },
-    { "name": "keyword.control.squid", "match": "\\b(import|as|for|in|let|return|defer|if|else|match|while|break|continue|requires|ensures|test|from)\\b" },
+    { "name": "keyword.control.squid", "match": "\\b(import|as|for|in|let|return|defer|if|else|match|while|break|continue|requires|ensures|invariant|proved|old|test|from)\\b" },
     { "name": "storage.modifier.squid", "match": "\\b(pub|extern|trusted|mut)\\b" },
     { "name": "storage.type.squid", "match": "\\b(fn|struct|enum|trait|impl|const)\\b" },
     { "name": "constant.language.squid", "match": "\\b(true|false)\\b" },

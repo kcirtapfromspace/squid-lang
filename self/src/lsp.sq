@@ -498,6 +498,7 @@ fn Server.complete(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs 
         items.names(x, 0)
         for k, _ in m.imports { items.add(k, 9) }
         for k in KEYWORDS { items.add(k, 14) }
+        for k in ["invariant", "proved", "old"] { items.add(k, 14) }
         items.add("test", 14)
         for k in PRIMITIVES { items.add(k, 7) }
         items.add("Vec", 7)

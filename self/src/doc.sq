@@ -43,6 +43,7 @@ fn Markdown.begin(mut self, doc: str) !alloc {
 fn Markdown.function(mut self, s: sema.Sema, f: sema.Fn) !alloc {
     self.begin(f.decl.doc)
     self.out += s.show_signature(f) + "\n"
+    if f.f.proved { self.out += "    proved\n" }
 }
 
 fn member_doc(mut out: str, doc: str) !alloc {

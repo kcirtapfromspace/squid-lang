@@ -537,6 +537,7 @@ const Server = struct {
             try items.names(x, 0);
             for (m.imports.keys()) |k| try items.add(k, 9);
             for (keywords) |k| try items.add(k, 14);
+            for ([_]Str{ "invariant", "proved", "old" }) |k| try items.add(k, 14);
             try items.add("test", 14);
             for (@import("types.zig").primitives.keys()) |k| try items.add(k, 7);
             try items.add("Vec", 7);

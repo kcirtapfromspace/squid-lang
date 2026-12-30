@@ -16,6 +16,8 @@ pub struct Body {
     params: Vec(i64)
     captures: Vec(Capture) = []
     ret: i64
+    proved: bool = false
+    snapshots: Vec(Capture) = []
     pre: Vec(Node) = []
     post: Vec(Node) = []
     result_local: Option(i64) = .none
@@ -40,7 +42,7 @@ pub struct Cond { pattern: Option(Pattern), node: Node }
 pub struct Arm { pattern: Pattern, guard: Option(Node), body: Node }
 pub struct FieldInit { index: i64, node: Node }
 
-pub struct Node { ty: i64, span: tree.Span, kind: Kind }
+pub struct Node { open_end: bool = false, ty: i64, span: tree.Span, kind: Kind }
 
 pub enum Kind {
     bad
@@ -93,11 +95,11 @@ pub enum Stmt {
     /// target, operator of `+=`, value, span
     assign(Node, Option(BinOp), Node, tree.Span)
     expr(Node)
-    loop(Vec(Cond), Node)
-    /// local, from, to, body
-    each_number(i64, Node, Node, Node)
-    /// first, second, what to go through, body. `first` is the index or key when there are two names.
-    each(Option(i64), Option(i64), Node, Node)
+    loop(Vec(Cond), Vec(Node), Node)
+    /// local, from, to, invariants, body
+    each_number(i64, Node, Node, Vec(Node), Node)
+    /// first, second, what to go through, invariants, body. `first` is the index or key when there are two names.
+    each(Option(i64), Option(i64), Node, Vec(Node), Node)
     later(Node)
 }
 
@@ -180,12 +182,23 @@ pub fn Stmt.parts(self) !alloc -> Vec(Node) {
         .bind_pattern(_, v, .some(e)) => [v, e]
         .bind_pattern(_, v, .none) => [v]
         .assign(target, _, v, _) => [target, v]
-        .loop(conds, body) => {
-            let out = conds.map(|c| c.node)
+        .loop(conds, inv, body) => {
+            let out = inv
+            for c in conds { out.push(c.node) }
             out.push(body)
             out
         }
-        .each_number(_, a, b, body) => [a, b, body]
-        .each(_, _, xs, body) => [xs, body]
+        .each_number(_, a, b, inv, body) => {
+            let out = [a, b]
+            out.extend(inv)
+            out.push(body)
+            out
+        }
+        .each(_, _, xs, inv, body) => {
+            let out = [xs]
+            out.extend(inv)
+            out.push(body)
+            out
+        }
     }
 }

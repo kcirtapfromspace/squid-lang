@@ -17,6 +17,10 @@ byte for byte.
 - Zig as the host language (since 2026-12-29 there is a second compiler, in Squid; see below), braces, one formatter, stable JSON diagnostics, `requires`/`ensures`,
   `Option`/`Result`, no null, no exceptions, generics by monomorphization, `Vec(T)` type syntax.
 
+- `invariant` checks a loop head, or the start of each body for a range.
+- `proved` marks a function after its contracts and has no runtime effect.
+- `old(x)` in `ensures` reads parameter `x` as it was on entry.
+
 ## What changed, and why
 
 | v0 | v1 | Why |
