@@ -4,8 +4,14 @@
 /// and Apache Thrift Compact Protocol): nullable `int64`, `double`, `text` (`BYTE_ARRAY`
 /// UTF-8) and `bool` columns; `PLAIN`, `PLAIN_DICTIONARY` and `RLE_DICTIONARY` encodings
 /// (`DATA_PAGE` v1 and `DATA_PAGE_V2`); `UNCOMPRESSED`, `SNAPPY` and `ZSTD` pages.
-/// Nested/repeated schemas, `INT32`/`INT96`/`FLOAT`/`FIXED_LEN_BYTE_ARRAY`, delta/byte-stream
-/// encodings, `GZIP`/`LZ4`/`BROTLI`, statistics, bloom filters and encryption are unsupported.
+/// Reads required or optional leaves, RLE definition levels and RLE booleans.
+/// Writes optional leaves in v1 pages, one data page per chunk, with optional
+/// dictionaries for non-boolean values. Zero rows are fine, zero columns are not.
+/// No nested or repeated fields, external chunks, encryption, other physical types,
+/// codecs or encodings (including delta, byte-stream split and BIT_PACKED levels).
+/// Logical annotations are ignored: INT64 stays signed and BYTE_ARRAY must be UTF-8.
+/// No statistics, indexes, bloom filters, page CRC verification or metadata round trip.
+/// Reads at most 100000 row groups and 65536 bytes per column name.
 ///
 ///     import "std/parquet"
 ///     fn main() !alloc -> Result(unit) {
@@ -79,6 +85,7 @@ fn Tr.field(mut self: Tr, mut last: i64) -> Result(TField, ParquetError) {
     if h == 0 { return .ok(TField { id: 0, ty: 0 }) }
     let d = (h >> 4) & 15
     last = if d != 0 { last + d } else { self.ivar()? }
+    if last < -32768 || last > 32767 { return .err(bad("invalid Thrift field id")) }
     .ok(TField { id: last, ty: h & 15 })
 }
 struct TList { et: i64, n: i64 }
@@ -241,8 +248,8 @@ fn rle_encode(vals: Vec(i64), bw: i64) !alloc -> Vec(u8) requires bw >= 0 && bw 
 fn decomp_page(codec: i64, comp: Vec(u8), uncomp: i64, max_b: i64) !alloc -> Result(Vec(u8), ParquetError) {
     if uncomp < 0 || uncomp > max_b { return .err(bad("page exceeds size limit")) }
     let raw = if codec == 0 { comp }
-    else if codec == 1 { snappy.decompress_block(comp, max_b).map_err(|e| bad(e.show()))? }
-    else if codec == 6 { zstd.decompress_with(comp, zstd.Options { max_size: max_b, max_window: max_b }).map_err(|e| bad(e.show()))? }
+    else if codec == 1 { snappy.decompress_block(comp, uncomp).map_err(|e| bad(e.show()))? }
+    else if codec == 6 { zstd.decompress_with(comp, zstd.Options { max_size: uncomp, max_window: max_b }).map_err(|e| bad(e.show()))? }
     else { return .err(bad("unsupported codec ${codec}")) }
     if raw.len() != uncomp { return .err(bad("uncompressed page size mismatch")) }
     .ok(raw)
@@ -314,6 +321,7 @@ fn parse_page_hdr(mut r: Tr, max_d: i64) -> Result(PageHdr, ParquetError) {
                 if sf.ty == 0 { break }
                 if sf.id == 1 && sf.ty == 5 { h.nvals = r.ivar()? }
                 else if (f.id != 8 && sf.id == 2 && sf.ty == 5) || (f.id == 8 && sf.id == 4 && sf.ty == 5) { h.enc = r.ivar()? }
+                else if f.id == 5 && sf.id == 3 && sf.ty == 5 { if r.ivar()? != 3 { return .err(bad("unsupported definition encoding")) } }
                 else if f.id == 8 && sf.id == 5 && sf.ty == 5 { h.def_len = r.ivar()? }
                 else if f.id == 8 && sf.id == 6 && sf.ty == 5 { h.rep_len = r.ivar()? }
                 else if f.id == 8 && sf.id == 7 && (sf.ty == 1 || sf.ty == 2) { h.is_comp = sf.ty == 1 }
@@ -347,7 +355,7 @@ fn decode_plain(ptype: i64, raw: Vec(u8), p0: i64, n: i64) !alloc -> Result(Dict
     .ok(db)
 }
 
-fn decode_values(mut col: ColBuf, dict: DictBuf, enc: i64, v2: bool, buf: Vec(u8), p0: i64, defs: Vec(i64)) !alloc -> Result(unit, ParquetError) {
+fn decode_values(mut col: ColBuf, dict: DictBuf, enc: i64, buf: Vec(u8), p0: i64, defs: Vec(i64)) !alloc -> Result(unit, ParquetError) {
     let p = p0
     let nn = 0
     for d in defs {
@@ -360,14 +368,11 @@ fn decode_values(mut col: ColBuf, dict: DictBuf, enc: i64, v2: bool, buf: Vec(u8
             if (nn + 7) / 8 > buf.len() - p { return .err(bad("truncated bool page")) }
             for bi in 0..nn { bs.push((buf[p + (bi >> 3)].to_i64() >> (bi & 7)) & 1) }
         } else if enc == 3 {
-            let end = buf.len()
-            if !v2 {
-                let rl = bytes.read_u32_le(buf, p).ok_or(bad("truncated bool RLE"))?.to_i64()
-                p += 4
-                if rl > buf.len() - p { return .err(bad("truncated bool RLE")) }
-                end = p + rl
-            }
-            bs = rle_decode(buf, p, end, 1, nn)?
+            // Boolean values carry a length in both page versions.
+            let rl = bytes.read_u32_le(buf, p).ok_or(bad("truncated bool RLE"))?.to_i64()
+            p += 4
+            if rl > buf.len() - p { return .err(bad("truncated bool RLE")) }
+            bs = rle_decode(buf, p, p + rl, 1, nn)?
         } else { return .err(bad("unsupported bool encoding ${enc}")) }
         let k = 0
         for d in defs {
@@ -421,24 +426,27 @@ pub fn read_with(data: Vec(u8), opt: ReadOptions) !alloc -> Result(Table, Parque
     let r = Tr { d: data, p: fstart, end: data.len() - 8 }
     let schema: Vec(ColSchema) = []
     let rgs: Vec(Vec(ChunkInfo)) = []
-    let total_rows = 0
+    let total_rows = -1
     let last = 0
     while true {
         let f = r.field(mut last)?
         if f.ty == 0 { break }
         if f.id == 2 && f.ty == 9 {
-            for _ in 0..r.list(opt.max_columns + 1)?.n { schema.push(parse_schema_elem(mut r, opt.max_depth)?) }
+            for _ in 0..r.list(min(opt.max_columns, 9223372036854775806) + 1)?.n { schema.push(parse_schema_elem(mut r, opt.max_depth)?) }
         } else if f.id == 3 && f.ty == 6 { total_rows = r.ivar()? }
         else if f.id == 4 && f.ty == 9 {
             for _ in 0..r.list(100000)?.n {
                 let chunks: Vec(ChunkInfo) = []
                 let rl = 0
+                let rows = -1
                 while true {
                     let rf = r.field(mut rl)?
                     if rf.ty == 0 { break }
                     if rf.id == 1 && rf.ty == 9 { for _ in 0..r.list(opt.max_columns)?.n { chunks.push(parse_chunk(mut r, opt.max_depth)?) } }
+                    else if rf.id == 3 && rf.ty == 6 { rows = r.ivar()? }
                     else { r.skip(rf.ty, true, 1, opt.max_depth)? }
                 }
+                if chunks.is_empty() || rows != chunks[0].num_values { return .err(bad("row group size mismatch")) }
                 rgs.push(chunks)
             }
         } else { r.skip(f.ty, true, 0, opt.max_depth)? }
@@ -454,18 +462,21 @@ pub fn read_with(data: Vec(u8), opt: ReadOptions) !alloc -> Result(Table, Parque
     for rg in rgs {
         if rg.len() != cols.len() { return .err(bad("row group column mismatch")) }
         let rg_rows = if rg.is_empty() { 0 } else { rg[0].num_values }
-        if rg_rows < 0 || rg_rows > opt.max_rows - read_rows { return .err(bad("row count exceeds limit")) }
+        if rg_rows < 0 || rg_rows > total_rows - read_rows { return .err(bad("row count exceeds limit")) }
         for ci, ch in rg {
             if ch.ptype != cols[ci].ptype || ch.num_values != rg_rows { return .err(bad("chunk metadata mismatch")) }
             let pos = if ch.has_dict && ch.dict_off < ch.data_off { ch.dict_off } else { ch.data_off }
             let got = 0
             let dict = DictBuf {}
             let col = cols[ci]
+            // Give the page decoder sole ownership of the accumulated values.
+            cols[ci] = ColBuf { name: col.name, ptype: col.ptype, opt: col.opt }
             while got < ch.num_values {
                 if pos < 4 || pos >= fstart { return .err(bad("page offset out of range")) }
                 let pr = Tr { d: data, p: pos, end: fstart }
                 let ph = parse_page_hdr(mut pr, opt.max_depth)?
                 if ph.comp < 0 || ph.comp > fstart - pr.p || ph.nvals < 0 { return .err(bad("truncated page")) }
+                if ph.uncomp < 0 || ph.uncomp > opt.max_page_bytes { return .err(bad("page exceeds size limit")) }
                 let pslice = data[pr.p..pr.p + ph.comp]
                 pos = pr.p + ph.comp
                 if ph.kind == 2 { dict = decode_plain(col.ptype, decomp_page(ch.codec, pslice, ph.uncomp, opt.max_page_bytes)?, 0, ph.nvals)? }
@@ -479,13 +490,13 @@ pub fn read_with(data: Vec(u8), opt: ReadOptions) !alloc -> Result(Table, Parque
                         if dl > raw.len() - 4 { return .err(bad("truncated def levels")) }
                         rle_decode(raw, 4, bp, 1, ph.nvals)?
                     }
-                    decode_values(mut col, dict, ph.enc, false, raw, bp, defs)?
+                    decode_values(mut col, dict, ph.enc, raw, bp, defs)?
                     got += ph.nvals
                 } else if ph.kind == 3 {
                     if ph.nvals > ch.num_values - got || ph.rep_len != 0 || ph.def_len < 0 || ph.def_len > ph.comp || ph.def_len > ph.uncomp { return .err(bad("invalid v2 page")) }
                     let defs = if !col.opt { Vec.filled(ph.nvals, 1) } else { rle_decode(pslice, 0, ph.def_len, 1, ph.nvals)? }
                     let vraw = decomp_page(if ph.is_comp { ch.codec } else { 0 }, pslice[ph.def_len..pslice.len()], ph.uncomp - ph.def_len, opt.max_page_bytes)?
-                    decode_values(mut col, dict, ph.enc, true, vraw, 0, defs)?
+                    decode_values(mut col, dict, ph.enc, vraw, 0, defs)?
                     got += ph.nvals
                 }
             }
@@ -493,6 +504,7 @@ pub fn read_with(data: Vec(u8), opt: ReadOptions) !alloc -> Result(Table, Parque
         }
         read_rows += rg_rows
     }
+    if read_rows != total_rows { return .err(bad("file row count mismatch")) }
     let out: Vec(Column) = []
     for c in cols {
         let vals: Values = if c.ptype == 0 { .bool(c.bools) } else if c.ptype == 2 { .int64(c.ints) } else if c.ptype == 5 { .double(c.f64s) } else { .text(c.strs) }
@@ -731,4 +743,25 @@ test "parquet round-trip across types, nulls, codecs and dictionary" {
         }
     }
     assert(read("BAD1".bytes()).is_err())
+}
+
+test "footer rows must agree" {
+    let t = Table { columns: [Column { name: "x", values: .int64([.some(1)]) }] }
+    let data = write(t)?
+    let start = data.len() - 8 - (bytes.read_u32_le(data, data.len() - 8) ?? 0).to_i64()
+    let r = Tr { d: data, p: start, end: data.len() - 8 }
+    let last = 0
+    for _ in 0..2 {
+        let f = r.field(mut last)?
+        r.skip(f.ty, true, 0, 32)?
+    }
+    assert_eq(r.field(mut last)?.id, 3)
+    data[r.p] = 4
+    assert(read(data).is_err())
+}
+
+test "boolean RLE values have a byte length after the levels" {
+    let col = ColBuf { name: "flag", ptype: 0, opt: true }
+    decode_values(mut col, DictBuf {}, 3, [2, 0, 0, 0, 3, 5], 0, [1, 0, 1, 1])?
+    assert_eq(col.bools, [.some(true), .none, .some(false), .some(true)])
 }

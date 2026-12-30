@@ -2124,14 +2124,23 @@ fn main() !alloc !fs !io !panic -> Result(unit) {
     twice = Path(folder) / "twice"
     author = [x for k in ("user.name=a", "user.email=a@example.com", "commit.gpgsign=false") for x in ("-c", k)]
     git_out(folder, "init", "-q", "-b", "main", str(twice))
-    for step in (["commit", "-q", "--allow-empty", "-m", "one"], ["tag", "same"], ["commit", "-q", "--allow-empty", "-m", "two"], ["branch", "same"],
+    for step in (["commit", "-q", "--allow-empty", "-m", "one"], ["tag", "same"], ["commit", "-q", "--allow-empty", "-m", "two"], ["branch", "same"], ["branch", "config"],
                  ["worktree", "add", "-q", str(Path(folder) / "second"), "-b", "side"]):
         git_out(twice, *author, *step)
     for _ in range(2):
-        for name in ("HEAD", "main", "same", "side"):
+        for name in ("HEAD", "main", "same", "side", "config"):
             want = subprocess.run([git_bin, "rev-parse", name], cwd=Path(folder) / "second", capture_output=True, text=True, check=True).stdout.strip()
             assert run_lines(binary, [f"resolve {Path(folder) / 'second'} {name}"]) == [want], name
         git_out(twice, "pack-refs", "--all")
+
+    # Loose and symbolic refs alongside packed branches.
+    git_out(twice, "symbolic-ref", "refs/heads/alias", "refs/heads/main")
+    for i in range(32):
+        git_out(twice, "branch", f"extra-{i}")
+    pairs = (line.split() for line in git_out(twice, "show-ref").decode().splitlines())
+    refs = [f"{name}={oid}" for name, oid in sorted((name, oid) for oid, name in pairs)]
+    actual = run_lines(binary, [f"refs {twice}"])[0].split(",")
+    assert actual == refs, (len(actual), len(refs), set(actual) ^ set(refs))
 
     # Compare refs
     want_refs = sorted(
@@ -2315,7 +2324,152 @@ fn main() !alloc !fs !panic -> Result(unit) {{
     )
 
 
+def test_parquet(folder):
+    binary = build(folder, "pq_check", """
+import "std/bytes"
+import "std/io"
+import "std/parquet"
+
+fn sample(n: i64) !alloc -> parquet.Table {
+    let ids: Vec(Option(i64)) = []
+    let nums: Vec(Option(f64)) = []
+    let words: Vec(Option(str)) = []
+    let flags: Vec(Option(bool)) = []
+    for i in 0..n {
+        let j = i % 6
+        if j == 0 {
+            ids.push(.none)
+            nums.push(.none)
+            words.push(.none)
+            flags.push(.none)
+        } else {
+            ids.push(.some(if j == 1 { -9223372036854775807 - 1 } else if j == 2 { 9223372036854775807 } else { i }))
+            nums.push(.some(f64.from_bits([0.to_u64(), 0x7ff8000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x8000000000000000, 0x4004000000000000][j])))
+            words.push(.some(if j == 1 { "" } else { "café🦑" }))
+            flags.push(.some(j % 2 == 1))
+        }
+    }
+    parquet.Table { columns: [
+        parquet.Column { name: "id", values: .int64(ids) },
+        parquet.Column { name: "v", values: .double(nums) },
+        parquet.Column { name: "s", values: .text(words) },
+        parquet.Column { name: "b", values: .bool(flags) },
+    ] }
+}
+
+fn main() !io !alloc !panic -> Result(unit) {
+    while let .some(line) = io.read_line() {
+        if line == "write" {
+            for n in [0, 1, 601] {
+                for codec in [parquet.Codec.uncompressed, parquet.Codec.snappy, parquet.Codec.zstd] {
+                    for dictionary in [false, true] {
+                        print(bytes.hex(parquet.write_with(sample(n), parquet.WriteOptions { codec, dictionary, row_group_size: 17 })?))
+                    }
+                }
+            }
+        } else {
+            let [count, hex] = line.split(" ") else { return .err(error("input")) }
+            let n = count.to_i64() ?? -1
+            match parquet.read_with(bytes.from_hex(hex)?, parquet.ReadOptions { max_rows: 10000, max_columns: 8, max_page_bytes: 1048576 }) {
+                .err(e) => print(e.show())
+                .ok(t) => {
+                    if n >= 0 {
+                        let want = sample(n)
+                        assert_eq(t.columns.len(), 4)
+                        for i, col in t.columns {
+                            assert_eq(col.name, want.columns[i].name)
+                            if i != 1 { assert_eq(col.values, want.columns[i].values) }
+                        }
+                        let .double(xs) = t.columns[1].values else { return .err(error("type")) }
+                        let .double(ys) = want.columns[1].values else { return .err(error("type")) }
+                        assert_eq(xs.len(), n)
+                        for i, x in xs {
+                            assert_eq((x ?? 0.0).to_bits(), (ys[i] ?? 0.0).to_bits())
+                            assert_eq(x == .none, ys[i] == .none)
+                        }
+                    }
+                    print("ok")
+                }
+            }
+        }
+    }
+    .ok
+}
+""", sanitize=True)
+    files = run_lines(binary, ["write"])
+    assert len(files) == 18
+    sizes = [0, 1, 601]
+    assert run_lines(binary, [f"{sizes[i//6]} {s}" for i, s in enumerate(files)]) == ["ok"] * 18
+    # Every proper prefix lacks the complete footer.
+    prefixes = [f"-1 {files[-1][:2*i]}" for i in range(1, 701)]
+    errors = run_lines(binary, prefixes)
+    assert len(errors) == 700 and all(x.startswith("Parquet:") for x in errors)
+    # Keep the footer intact while cutting through headers and page bodies.
+    for s in files[-6:]:
+        data = bytes.fromhex(s)
+        footer = data[-8-struct.unpack_from("<I", data, -8)[0]:]
+        cuts = [f"-1 {(data[:i] + footer).hex()}" for i in range(4, 104)]
+        errors = run_lines(binary, cuts)
+        assert len(errors) == 100 and all(x.startswith("Parquet:") for x in errors)
+    print("parquet: 18 round trips, 700 truncated files, 600 truncated page streams")
+    python = os.environ.get("SQUID_PARQUET_PYTHON")
+    if not python:
+        print("parquet: skipping DuckDB and PyArrow (SQUID_PARQUET_PYTHON unset)")
+        return
+    root = Path(folder)
+    for i, s in enumerate(files):
+        (root / f"sq{i}.parquet").write_bytes(bytes.fromhex(s))
+    subprocess.run([python, "-c", r"""
+import math, duckdb, pyarrow as pa, pyarrow.parquet as pq
+def sample(n):
+    return pa.table({
+        "id": pa.array([ [None, -2**63, 2**63-1, i, i, i][i%6] for i in range(n)], pa.int64()),
+        "v": pa.array([ [None, math.nan, math.inf, -math.inf, -0., 2.5][i%6] for i in range(n)], pa.float64()),
+        "s": pa.array([None if i%6 == 0 else "" if i%6 == 1 else "café🦑" for i in range(n)], pa.string()),
+        "b": pa.array([None if i%6 == 0 else bool(i%2) for i in range(n)], pa.bool_()),
+    })
+def check(got, want):
+    assert got.schema == want.schema and got.num_rows == want.num_rows
+    for name in want.column_names:
+        for a,b in zip(got[name].to_pylist(), want[name].to_pylist()):
+            if name == "v" and b is not None:
+                assert a.hex() == b.hex(), (a,b)
+            else:
+                assert a == b, (a,b)
+for i in range(18):
+    path = f"sq{i}.parquet"
+    want = sample([0,1,601][i//6])
+    check(pq.read_table(path), want)
+    check(duckdb.read_parquet(path).to_arrow_table(), want)
+t = sample(6151)
+for codec in ("uncompressed","snappy","zstd"):
+    for version in (1,2):
+        for dictionary in (True,False):
+            pq.write_table(t, f"in-arrow-{codec}-{version}-{dictionary}", data_page_version=f"{version}.0",
+                           compression="NONE" if codec == "uncompressed" else codec, use_dictionary=dictionary, data_page_size=128,
+                           write_batch_size=64, row_group_size=2048)
+        # DuckDB v2 can select delta encoding without a dictionary.
+        limit = 10000 if version == 2 else 0
+        duckdb.sql(f"COPY t TO 'in-duck-{codec}-{version}' (FORMAT parquet, COMPRESSION {codec}, "
+                   f"ROW_GROUP_SIZE 2048, DATA_PAGE_SIZE_LIMIT 128, DICTIONARY_SIZE_LIMIT {limit}, "
+                   f"PARQUET_VERSION V{version})")
+for n in (0, 1):
+    tiny = sample(n)
+    pq.write_table(tiny, f"tiny-{n}-arrow", data_page_version="2.0")
+    duckdb.sql(f"COPY tiny TO 'tiny-{n}-duck' (FORMAT parquet)")
+"""], cwd=root, check=True, timeout=60)
+    paths = sorted(root.glob("in-*"))
+    results = run_lines(binary, ["6151 " + path.read_bytes().hex() for path in paths])
+    assert results == ["ok"] * 18, list(zip(paths, results))
+    for n in (0, 1):
+        tiny = [f"{n} " + (root / f"tiny-{n}-{engine}").read_bytes().hex() for engine in ("arrow", "duck")]
+        got = run_lines(binary, tiny)
+        assert got == ["ok", "ok"], got
+    print("parquet: DuckDB and PyArrow read 18 files each, Squid read 22")
+
+
 TESTS = {
+    "parquet": test_parquet,
     "lz4": test_lz4,
     "snappy": test_snappy,
     "zstd": test_zstd,
