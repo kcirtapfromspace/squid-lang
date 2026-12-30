@@ -1,0 +1,69 @@
+//! Pages that change while they are open, for work on the site. There is no script in them: the server goes on
+//! writing the page, and when it ends the page, the browser loads it again.
+import "std/html"
+import "std/http"
+import "std/task"
+
+/// What happened last. `css` can be added to an open page, `error` is shown on top of it, and anything else
+/// needs the page anew, `after` some seconds.
+pub struct News { number: i64 = 0, css: str = "", error: str = "", after: i64 = 0, changed: task.Event }
+pub struct Board { news: task.Mutex(News) }
+
+pub fn new() !alloc -> Board { Board { news: task.Mutex.new(News { changed: task.Event.new() }) } }
+
+pub fn tell(board: Board, css: str, error: str, after: i64) !alloc !thread {
+    board.news.with(|mut n| {
+        let old = n.changed
+        n = News { number: n.number + 1, css, error, after, changed: task.Event.new() }
+        old.set()
+    })
+}
+
+const NOTE = "position:fixed;inset:auto 0 0;z-index:9;margin:0;padding:22px 28px;max-height:60vh;overflow:auto;white-space:pre-wrap;background:#24123a;color:#ffd9e4;border-top:8px solid #c3174f;font:15px/1.6 var(--mono)"
+
+fn note(error: str) !alloc -> str { "<pre style=\"${NOTE}\">${html.escape(error)}</pre>" }
+
+pub fn page(board: Board, text: str) !alloc !net !thread -> http.Reply {
+    http.stream(200, [], |out| {
+        let seen = board.news.get()
+        let open = text.replace("</body>", "").replace("</html>", "")
+        if out.write_text(open + if seen.error == "" { "" } else { note(seen.error) }).is_err() { return }
+        while out.wait(0.0) {
+            if !seen.changed.wait(0.25) { continue }
+            let now = board.news.get()
+            let next = now.number == seen.number + 1 && seen.error == ""
+            let more = if now.error != "" { note(now.error) } else if now.css != "" && next { "<link rel=\"stylesheet\" href=\"/${now.css}?${now.number}\">" } else {
+                let _ = out.write_text("<meta http-equiv=\"refresh\" content=\"${now.after}\"></body></html>")
+                return
+            }
+            if out.write_text(more).is_err() { return }
+            seen = now
+        }
+    })
+}
+
+/// Every property that a style sheet sets, with its selector.
+fn settings(css: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let outer: Vec(str) = []
+    for piece in css.replace("}", ";}").replace("{", "{;").replace("}", "};").split(";") {
+        let p = piece.trim()
+        if let .some(selector) = p.strip_suffix("{") { outer.push(selector.trim()) }
+        else if p == "}" { let _ = outer.pop() }
+        else if let .some(pair) = p.split_once(":") { out.push(outer.join(" ") + "|" + pair.before.trim()) }
+    }
+    out
+}
+
+/// A new style sheet on top of the old one looks right only if it still sets all that the old one did.
+pub fn covers(new: str, old: str) !alloc -> bool {
+    let has = settings(new)
+    settings(old).all(|s| has.contains(s))
+}
+
+test "style sheets that can go on top" {
+    let old = "a{color:red;top:0}@media x{b{left:1px}}"
+    assert(covers("a{color:blue;top:0;right:0}@media x{b{left:2px}}", old))
+    assert(!covers("a{color:blue}@media x{b{left:2px}}", old))
+    assert(!covers("a{color:red;top:0}b{left:1px}", old))
+}

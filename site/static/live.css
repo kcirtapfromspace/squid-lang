@@ -1,79 +1,49 @@
-.live, .checker {
-  margin: 0;
-  padding: .5rem;
-  background: var(--ground, #fffaf2);
-  color: var(--ink, #271938);
-  font: 14px/1.4 system-ui, sans-serif;
-  overflow-wrap: anywhere;
-}
-.live { display: flex; flex-direction: column; align-items: stretch }
-.now { display: none; order: -1; margin: 0 0 .6rem; font-size: .9em }
-.now:last-of-type { display: block }
-.now span { display: flex; align-items: center; gap: .5%; height: 1.4rem; white-space: nowrap }
-.now i { width: 2.6%; max-width: 1em; aspect-ratio: 1; background: var(--plum, #602756); border-radius: 50% }
-.patch { margin: 0; background: var(--skin, #f5dfc6); padding: 1%; border-radius: .6rem }
-.patch div { display: grid; grid-template-columns: repeat(26, 1fr); width: 98% }
-.patch div:nth-child(even) { margin-left: 1.88% }
-.patch button {
-  appearance: none;
-  display: grid;
-  place-items: center;
-  width: 100%;
-  min-width: 0;
-  min-height: 0;
-  aspect-ratio: 1;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  padding: 0;
-  cursor: pointer;
-  touch-action: manipulation;
-}
-.patch button::before {
-  content: "";
-  width: 98%;
-  aspect-ratio: 1;
-  border-radius: 50%;
-  background: var(--red, #ba214a);
-  transform: scale(.26);
-}
-.patch button:nth-child(3n)::before { background: var(--plum, #602756) }
-.patch button:nth-child(5n)::before { background: var(--yellow, #d68c0c) }
-.patch button:is(:hover,:focus-visible) { outline: 1px solid currentColor }
-@keyframes openA { from { transform: scale(var(--peak)) } to { transform: scale(.26) } }
-@keyframes openB { from { transform: scale(var(--peak)) } to { transform: scale(.26) } }
-.connect, .checker button {
-  align-self: flex-start;
-  color: var(--ground, white);
-  background: var(--ink, #271938);
-  border: none;
-  padding: .35em 1em;
-  border-radius: 2em;
-  font: inherit;
-  text-decoration: none;
-  cursor: pointer;
-}
-.connect { order: 1; margin-top: .6rem }
-.checker nav { display: flex; flex-wrap: wrap; gap: .25em 1em; margin-bottom: .6em }
-.checker a { color: inherit; text-decoration: none }
-.checker a[aria-current], .checker a:hover { text-decoration: underline; text-underline-offset: .2em }
-.checker textarea, .checker pre, .checker code { font: 13px/1.45 var(--mono, monospace); color: inherit }
-.checker textarea {
-  box-sizing: border-box;
-  display: block;
-  width: 100%;
-  height: 14em;
-  padding: .6em;
-  margin-bottom: .6em;
-  resize: vertical;
-  border: 1px solid var(--line, #aaa);
-  border-radius: .4em;
-  background: transparent;
-}
-.checker pre, .signature code { white-space: pre-wrap; overflow-wrap: anywhere }
-.checker b, .signature .k { color: var(--red, #ba214a) }
-.checker mark { background: var(--yellow, #ffd774); color: var(--ink, #271938) }
-.signature { display: flex; justify-content: space-between; flex-wrap: wrap; gap: .4em; padding: .45em 0; border-top: 1px solid var(--line, #aaa) }
-.signature > span { display: flex; align-items: center; gap: .3em }
-.signature .cell { display: inline-block; width: .8em; height: .8em; border: 1px solid var(--line, #aaa); border-radius: 50% }
-.signature .on { background: currentColor; border-color: currentColor }
+/* The two frames in the front page that a server answers. */
+html:has(.live){background:var(--red)}
+html:has(.checker){background:var(--ink)}
+.live,.checker{color:var(--pearl);overflow-wrap:anywhere}
+.connect,.checker button{display:inline-block;border:0;border-radius:99px;background:var(--pearl);color:var(--ink);font:660 17px/1.2 var(--sans);padding:13px 26px 12px;text-decoration:none;cursor:pointer;transition:box-shadow .3s}
+.connect:hover,.checker button:hover{box-shadow:0 0 0 5px color-mix(in srgb,var(--pearl) 34%,transparent)}
+/* the shared skin */
+.live{display:flex;flex-direction:column;align-items:flex-start;gap:18px}
+.connect,.now{order:-1;margin:0}
+.connect{order:-2}
+.now{display:flex;flex-wrap:wrap;gap:4px 14px;min-height:46px;align-items:center;max-width:none}
+.now:has(~.now){display:none}
+.now span{display:flex;gap:3px}
+.now span:empty{display:none}
+.now i{width:14px;height:14px;border-radius:50%;background:var(--yellow)}
+.patch{width:100%;margin:0;background:var(--skin);padding:1.1% 1%;border-radius:clamp(12px,2.6vw,40px)}
+.patch div{display:grid;grid-template-columns:repeat(26,1fr);width:98.1%;margin-top:-.5%}
+.patch div:first-child{margin-top:0}
+.patch div:nth-child(even){margin-left:1.9%}
+.patch button{appearance:none;display:grid;place-items:center;min-width:0;aspect-ratio:1;border:0;padding:0;border-radius:50%;background:none;cursor:pointer;touch-action:manipulation}
+.patch button:before{content:"";width:100%;aspect-ratio:1;border-radius:50%;background:var(--red);transform:scale(.24);transition:transform .25s}
+.patch button{animation:cloud 9s var(--d) infinite}
+@keyframes cloud{0%,52%,to{scale:1}26%{scale:2.3}}
+.patch button:nth-child(3n):before{background:var(--ink)}
+.patch button:nth-child(5n):before{background:var(--yellow)}
+.patch button:hover:before{transform:scale(.6)}
+@keyframes openA{0%{transform:scale(.24)}2%,30%{transform:scale(var(--peak))}to{transform:scale(.24)}}
+@keyframes openB{0%{transform:scale(.24)}2%,30%{transform:scale(var(--peak))}to{transform:scale(.24)}}
+/* the compiler */
+.checker{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px clamp(20px,3vw,44px);align-items:start}
+.checker nav{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:8px}
+.checker nav a{padding:8px 17px 7px;border-radius:99px;border:2px solid #6b5a86;text-decoration:none;font-weight:560;font-size:16px}
+.checker nav a:hover{border-color:var(--pearl)}
+.checker nav a[aria-current]{background:var(--yellow);border-color:var(--yellow);color:var(--ink)}
+.checker form{margin:0}
+.checker textarea{display:block;width:100%;height:470px;margin:0 0 16px;padding:20px 22px;resize:vertical;border:0;border-radius:18px;background:var(--pearl);color:var(--ink);font:14.5px/1.6 var(--mono);tab-size:4;white-space:pre;overflow:auto}
+.result{max-height:540px;overflow:auto;scrollbar-color:#6b5a86 transparent}
+.result>p{font-weight:640;font-size:20px;color:var(--yellow)}
+.result pre{white-space:pre-wrap;background:#371f52;border-radius:14px;padding:16px 20px;margin-bottom:12px;font-size:14.5px}
+.result mark{background:var(--yellow);color:var(--ink);border-radius:4px;padding:1px 2px}
+.result b{color:#ff9dbd}
+.signature{border-top:2px solid #4c3569;padding:12px 0 10px}
+.signature code{font-size:14.5px;white-space:pre-wrap;--k:#ff9dbd;--t:#a9c4ff;--s:#7fe0d2;--n:#ffc98a;--v:#ff9dbd}
+.signature .i{color:inherit}
+.signature .e{color:#fff}
+.signature>span{display:flex;gap:4px;margin-top:8px}
+.signature .cell{width:20px;height:20px}
+.checker{--alloc:#a9b6bf;--panic:#f6f8f6;--net:#2bc0b1;--db:#a67be0;--time:#6f95ff;--fs:#f0437c;--proc:#9cc43a;--ffi:#93a0aa;--thread:#dd6fc3}
+@media (max-width:760px){.checker{grid-template-columns:minmax(0,1fr)}.checker textarea{height:350px}.result{max-height:none}}

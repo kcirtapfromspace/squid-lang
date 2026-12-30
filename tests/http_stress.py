@@ -160,6 +160,10 @@ fn main() !io !net !alloc !panic !thread -> Result(unit) {
                 eprint("gone")
                 return
             }
+            if path == "/leave" {
+                assert(!out.wait(60.0))
+                return
+            }
             out.write([]).unwrap()
             assert(out.wait(0.4))
             out.write([0, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap()
@@ -245,8 +249,14 @@ def streams(tmp):
                     f = stack.enter_context(c.makefile("rb"))
                     start(c, f, b"wait")
                     assert chunk(f) == b"hello"
+                c = stack.enter_context(connect(port))
+                left = stack.enter_context(c.makefile("rb"))
+                start(c, left, b"leave")
+                assert chunk(left) == b"hello"
                 p.terminate()
                 _, log = p.communicate(timeout=5)
+                assert chunk(left) == b"" and not left.read()  # whole
+                assert not f.read()  # cut: its writer was refused
                 assert p.returncode == 0 and log == b"gone\n" * 500, log[:500]
         finally:
             if p.poll() is None:

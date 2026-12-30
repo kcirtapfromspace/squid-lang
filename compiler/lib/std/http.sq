@@ -184,7 +184,7 @@ pub fn Stream.wait(self: Stream, seconds: f64) !net -> bool { _stream_wait(self.
 
 /// A reply for one connection. The server calls write on its own thread unless the request is HEAD
 /// or the status has no body. Each write is one HTTP/1.1 chunk. HTTP/1.0 gets the bytes directly.
-/// The connection closes when write returns.
+/// The connection closes when write returns. The client sees a whole reply unless a write failed.
 pub fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc -> Reply {
     let t = _stream(|h| write(Stream { _h: h }))
     Reply { status, headers, _takeover: .some(t) }

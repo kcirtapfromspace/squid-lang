@@ -139,7 +139,7 @@ fn page(desk: Desk, head: str, name: str, code: str, result: str, status: i64) !
     }
     out += "</nav><form method=post action=/try/><input type=hidden name=example value=\"${html.escape(name)}\"><textarea name=\"code\" aria-label=\"Squid source\" spellcheck=false>\n${html.escape(code)}</textarea>"
     out += "<button name=action value=\"check\">Check</button> <button name=action value=\"fix\">Fix</button></form>"
-    http.html(status, out + result + "</body></html>")
+    http.html(status, out + "<section class=result>" + result + "</section></body></html>")
 }
 
 pub fn get(desk: Desk, head: str, name: str) !alloc -> http.Reply {

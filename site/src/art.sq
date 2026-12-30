@@ -1,0 +1,38 @@
+//! Everything that visitors see besides text: pictures and fonts, written into a directory.
+import "std/fs"
+import "./pen"
+import "./pictures"
+import "./truetype"
+
+/// One font with all weights and widths: a thin one, and how its points move towards three others.
+fn sans() !alloc !panic -> Vec(u8) {
+    let thin = pen.Cut { weight: 60.0, contrast: 0.1, joint: 0.6, wide: 0.8, air: 0.9 }
+    let fat = |wide: f64, air: f64| pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide, air, soft: 0.5 }
+    let long = thin
+    long.wide = 1.4
+    long.air = 1.0
+    truetype.variable(
+        truetype.Face { family: "Loligo", style: "Regular", weight: 300, cut: thin },
+        [truetype.Axis { tag: "wght", name: "Weight", from: 300, to: 900 }, truetype.Axis { tag: "wdth", name: "Width", from: 80, to: 140 }],
+        [truetype.Master { at: [1, 0], cut: fat(0.9, 0.8) }, truetype.Master { at: [0, 1], cut: long }, truetype.Master { at: [1, 1], cut: fat(1.4, 0.88) }]
+    )
+}
+
+/// The grounds of the front page.
+const GROUNDS = ["ink 24123a", "yellow eaa31c", "red c3174f", "deep 0c0a1f", "pearl f6f8f6", "ground dfe6e7"]
+
+pub fn write(out: str) !fs !alloc !panic -> Result(unit) {
+    let mono = truetype.Face { family: "Loligo Mono", style: "Regular", weight: 400, cut: pen.Cut { weight: 80.0, mono: true } }
+    fs.write(out + "/loligo.ttf", sans())?
+    fs.write(out + "/loligo-mono.ttf", truetype.font(mono))?
+    fs.write_text(out + "/squid.svg", pictures.hero())?
+    fs.write_text(out + "/still.svg", pictures.still())?
+    fs.write_text(out + "/eye.svg", pictures.eye())?
+    fs.write_text(out + "/division.svg", pictures.division())?
+    fs.write_text(out + "/shoal.svg", pictures.shoal())?
+    for ground in GROUNDS {
+        let [name, colour] = ground.words() else { continue }
+        fs.write_text("${out}/edge-${name}.svg", pictures.border("#" + colour))?
+    }
+    .ok
+}

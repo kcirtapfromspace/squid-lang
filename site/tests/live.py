@@ -1,7 +1,7 @@
 """Run after squidc build site -o site/build/site."""
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape
-from http.client import HTTPConnection, IncompleteRead
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import re
@@ -196,12 +196,7 @@ os.execv(exe, [exe, *sys.argv[1:]])
             server.wait()
             raise
     for stream in streams:
-        # std/http currently omits the final zero chunk on SIGTERM.
-        # Require EOF and a successful process exit, never a timeout or reset.
-        try:
-            while stream.read1():
-                pass
-        except IncompleteRead as exc:
-            assert not exc.partial
+        while stream.read1():  # The last chunk comes too, or this raises IncompleteRead.
+            pass
         stream.close()
     print("Live pages, compiler, limits, headers and shutdown passed.")

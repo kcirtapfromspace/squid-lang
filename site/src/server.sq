@@ -6,6 +6,7 @@ import "std/http"
 import "std/path"
 import "std/task"
 import "./check"
+import "./hot"
 import "./live"
 
 pub fn safe(name: str) !alloc -> bool {
@@ -81,7 +82,7 @@ fn accepts(header: str) !alloc -> bool {
     false
 }
 
-fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache)) !alloc !fs !thread -> http.Reply {
+fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(hot.Board)) !alloc !fs !thread !net -> http.Reply {
     let name = req.path.strip_prefix("/") ?? req.path
     let status = 200
     let found = cache.with(|mut c| load(root, name, mut c))
@@ -91,6 +92,9 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache)) !alloc !fs !th
         found = cache.with(|mut c| load(root, name, mut c))
     }
     let .some(asset) = found else { return http.empty(404) }
+    if let .some(b) = board && asset.kind.starts_with("text/html") && req.method == "GET" {
+        return hot.page(b, str.from_utf8_lossy(asset.data)).with_header("Content-Type", asset.kind)
+    }
     let compressed = asset.zipped.len() < asset.data.len() && accepts(req.header("Accept-Encoding") ?? "")
     let tag = if compressed { "\"${asset.tag}-gz\"" } else { "\"${asset.tag}\"" }
     let body = if compressed { asset.zipped } else { asset.data }
@@ -118,7 +122,7 @@ fn local(req: http.Incoming) !alloc -> bool {
     true
 }
 
-struct Site { root: str, cache: task.Mutex(Cache), room: live.Room, desk: check.Desk }
+struct Site { board: Option(hot.Board), root: str, cache: task.Mutex(Cache), room: live.Room, desk: check.Desk }
 
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
     if req.method == "POST" {
@@ -133,7 +137,7 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
     }
     if req.path == "/live/" || req.path == "/live/on" { return live.page(site.room, SKIN, req.path == "/live/on" && req.method == "GET") }
     if let .some(name) = req.path.strip_prefix("/try/") { return check.get(site.desk, TRY, name) }
-    reply(site.root, req, site.cache)
+    reply(site.root, req, site.cache, site.board)
 }
 
 fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
@@ -142,13 +146,15 @@ fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
         .with_header("Cache-Control", if dynamic { "no-store" } else { "no-cache" })
 }
 
-pub fn serve(root: str) !alloc !net !proc !fs !io !thread !time !rand -> Result(unit) {
+/// With a board, open pages follow what is told there.
+pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !proc !fs !io !thread !time !rand -> Result(unit) {
     let port = (env.get("PORT") ?? "4173").to_i64().ok_or(error("invalid PORT"))?
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     if exe.contains("/") && !path.is_absolute(exe) { exe = path.join(env.cwd().ok_or(error("cwd"))?, exe) }
-    let desk = check.new(exe, root + "/code/try")?
-    let site = Site { root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(env.get("TRUST_PROXY") == .some("1")), desk }
+    // Listen first: whoever comes while the examples are checked waits a moment instead of being refused.
     let service = http.listen(http.Server { host: "127.0.0.1", port })?
+    let desk = check.new(exe, root + "/code/try")?
+    let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(env.get("TRUST_PROXY") == .some("1")), desk }
     print("http://127.0.0.1:${service.port()}/")
     .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
 }

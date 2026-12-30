@@ -1134,7 +1134,12 @@ static void http_stream_run(void *ctx, int fd, const char *extra, int64_t extra_
     if (!http_stopping(s->owner->server))
         ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
     pthread_mutex_lock(&s->write);
-    if (!s->old && !s->ended) http_stream_send(s, "", 0);
+    // No write was refused, so the reply is whole, even when the server is stopping.
+    // Then there is no time to wait: the end goes out now or not at all.
+    if (!s->old && !s->ended) {
+        if (http_stopping(s->owner->server)) (void)!write(fd, "0\r\n\r\n", 5);
+        else http_stream_send(s, "", 0);
+    }
     // Send the FIN before closing with unread pipelined input.
     shutdown(fd, SHUT_WR);
     s->ended = true;

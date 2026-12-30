@@ -4,7 +4,8 @@ import "std/html"
 import "./highlight"
 import "./server"
 
-fn part(source: str, name: str) !alloc -> Result(str) {
+/// The lines between `// part: NAME` and `// end`, moved to the left.
+pub fn part(source: str, name: str) !alloc -> Result(str) {
     let active = false
     let lines: Vec(str) = []
     let indent = source.len()
@@ -26,8 +27,9 @@ fn file(root: str, name: str) !alloc !fs -> Result(str) {
     server.below(root, name).ok_or(error("invalid path ${name}"))
 }
 
-fn expand(root: str, key: str, version: str) !alloc !fs -> Result(str) {
+fn expand(root: str, key: str, version: str, parts: HashMap(str, str)) !alloc !fs -> Result(str) {
     if key == "version" { return .ok(html.escape(version)) }
+    if let .some(name) = key.strip_prefix("part:") { return parts.get(name).ok_or(error("unknown part")) }
     if let .some(name) = key.strip_prefix("file:") {
         return .ok(html.escape(fs.read_text(file(root, name)?)?))
     }
@@ -49,7 +51,7 @@ fn expand(root: str, key: str, version: str) !alloc !fs -> Result(str) {
     .err(error("unknown placeholder"))
 }
 
-pub fn render(root: str, template: str, version: str) !alloc !fs -> Result(str) {
+pub fn render(root: str, template: str, version: str, parts: HashMap(str, str)) !alloc !fs -> Result(str) {
     let out = ""
     let i = 0
     while let .some(start) = template.find_from("{{", i) {
@@ -59,7 +61,7 @@ pub fn render(root: str, template: str, version: str) !alloc !fs -> Result(str) 
             return .err(error("home.html:${line}: unclosed ${template[start..]}"))
         }
         let key = template[start + 2..end]
-        out += expand(root, key, version).context("home.html:${line}: ${key}")?
+        out += expand(root, key, version, parts).context("home.html:${line}: ${key}")?
         i = end + 2
     }
     .ok(out + template[i..])
@@ -67,13 +69,16 @@ pub fn render(root: str, template: str, version: str) !alloc !fs -> Result(str) 
 
 test "template values, part indentation and line diagnostics" {
     let root = if fs.exists("site/tests") { "site/tests/site" } else { "tests/site" }
-    assert_eq(render(root, "{{version}} {{file:static/sub/file.txt}}", "v1")?, "v1 &lt;&amp;&gt;\n")
-    assert_eq(render(root, "{{code:src/demo.sq#body}}", "")?, highlight.html("x * 2"))
-    assert_eq(render(root, "{{code:example}}", "")?, highlight.html("const X = 1"))
-    assert_eq(render(root, "{{include:sub/file.txt}}", "")?, "<&>\n")
+    let parts: HashMap(str, str) = HashMap.new()
+    parts["x"] = "<b>"
+    assert_eq(render(root, "{{part:x}}", "", parts)?, "<b>")
+    assert_eq(render(root, "{{version}} {{file:static/sub/file.txt}}", "v1", parts)?, "v1 &lt;&amp;&gt;\n")
+    assert_eq(render(root, "{{code:src/demo.sq#body}}", "", parts)?, highlight.html("x * 2"))
+    assert_eq(render(root, "{{code:example}}", "", parts)?, highlight.html("const X = 1"))
+    assert_eq(render(root, "{{include:sub/file.txt}}", "", parts)?, "<&>\n")
     assert_eq(part("// part: a\n  a\n    b\n  // end", "a")?, "a\n  b")
-    for key in ["file:missing", "code:src/demo.sq#missing", "unknown"] {
-        let .err(e) = render(root, "a\n{{" + key + "}}", "") else { assert(false)
+    for key in ["file:missing", "code:src/demo.sq#missing", "part:y", "unknown"] {
+        let .err(e) = render(root, "a\n{{" + key + "}}", "", parts) else { assert(false)
             continue }
         assert("${e}".contains("home.html:2: " + key))
     }

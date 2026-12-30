@@ -2,6 +2,7 @@
 import "std/fs"
 import "std/html"
 import "./highlight"
+import "./home"
 import "./pictures"
 
 pub const EFFECTS: Vec(str) = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
@@ -89,6 +90,8 @@ pub fn parts(root: str) !alloc !fs !panic -> Result(HashMap(str, str)) {
     out["headline"] = swelling(["A language", "that shows", "what it does"])
     out["signatures"] = signatures(fs.read_text(root + "/code/effects.sq")?)
     out["legend"] = legend()
+    let story = highlight.html(home.part(fs.read_text(root + "/code/values.sq")?, "story")?)
+    out["story"] = story.split("\n").map(|line| "<b>${line}</b>").join("\n")
     out["requests"] = requests()
     out["building"] = building()
     out["plans"] = ["g", "a", "R"].map(pictures.plan).join("")
@@ -96,7 +99,7 @@ pub fn parts(root: str) !alloc !fs !panic -> Result(HashMap(str, str)) {
     out["cells"] = thousands((pictures.still().split("h0").len() - 1).to_f64())
     let lines = 0
     for name in fs.list(root + "/src")? {
-        if name.ends_with(".sq") && name != "try.sq" && name != "specimen.sq" { lines += fs.read_text(root + "/src/" + name)?.lines().len() }
+        if name.ends_with(".sq") { lines += fs.read_text(root + "/src/" + name)?.lines().len() }
     }
     out["lines"] = thousands(lines.to_f64())
     .ok(out)

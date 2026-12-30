@@ -33,7 +33,11 @@ pub fn new(proxy: bool) !alloc -> Room {
     for i in 0..CELLS {
         skin.cells.push(Pulse {})
         if i % WIDTH == 0 { grid += "<div>" }
-        grid += "<button name=\"c\" value=\"${i}\" id=c${i} aria-label=\"Cell ${i}\"></button>"
+        // A slow cloud passes over the skin while nobody touches it.
+        let x = (i % WIDTH).to_f64()
+        let y = (i / WIDTH).to_f64()
+        let late = 9.0 * (0.055 * x + 0.05 * y + 0.13 * (0.5 * y + 0.21 * x).sin())
+        grid += "<button name=\"c\" value=\"${i}\" id=c${i} style=--d:-${late.to_fixed(2)}s aria-label=\"Cell ${i}\"></button>"
         if i % WIDTH == WIDTH - 1 { grid += "</div>" }
     }
     Room { skin: task.Mutex.new(skin), budget: task.Mutex.new(Budget {}), proxy, grid: grid + "</form>" }
@@ -96,11 +100,11 @@ pub fn post(room: Room, req: http.Incoming) !alloc !thread !time !rand -> http.R
 
 fn status(s: Skin) !alloc -> str {
     let n = s.pages
-    let pages = if n == 1 { "1 page is" } else { "${n} pages are" }
-    let cells = if s.touches == 1 { "1 cell" } else { "${s.touches} cells" }
+    let who = if n == 0 { "Nobody is connected right now." } else if n == 1 { "One of you is connected." } else { "${n} of you are connected." }
+    let touches = if s.touches == 0 { "" } else if s.touches == 1 { " One touch so far." } else { " ${s.touches} touches so far." }
     let dots = "<i></i>".repeat(if n > WIDTH { WIDTH } else { n })
     if n > WIDTH { dots += "+ ${n - WIDTH}" }
-    "<p class=\"now\"><span aria-hidden=true>${dots}</span>${pages} connected. ${cells} touched since the server started.</p>"
+    "<p class=\"now\"><span aria-hidden=true>${dots}</span>${who}${touches}</p>"
 }
 
 // Alternate per viewer, even if several touches arrived between writes.
@@ -146,10 +150,12 @@ fn watch(room: Room, head: str, stream: http.Stream) !alloc !thread !net !time {
     defer room.skin.with(|mut s| disconnect(mut s))
     let until = time.monotonic() + 600.0
     let previous = room.skin.get()
-    if stream.write_text(head + snapshot(room, previous, mut odd, "")).is_err() { return }
+    // The browser counts these seconds from the end of the page. So a page that ends, for whatever reason,
+    // connects again by itself.
+    let again = "<meta http-equiv=\"refresh\" content=\"3\">"
+    if stream.write_text(head + again + snapshot(room, previous, mut odd, "")).is_err() { return }
     while stream.wait(0.0) {
         if time.monotonic() >= until {
-            let _ = stream.write_text("<meta http-equiv=\"refresh\" content=\"0\"></body></html>")
             return
         }
         if !previous.changed.wait(0.25) { continue }

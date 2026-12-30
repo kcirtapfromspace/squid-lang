@@ -52,9 +52,9 @@ h1 i:hover+i,h1 i:has(+i:hover){font-weight:540;font-stretch:120%;transition-dur
 .skin .cell{width:28px;height:28px}
 .fx:has(.pick-alloc:hover) li:not(.has-alloc,.legend li),.fx:has(.pick-fs:hover) li:not(.has-fs,.legend li),.fx:has(.pick-net:hover) li:not(.has-net,.legend li),.fx:has(.pick-db:hover) li:not(.has-db,.legend li),.fx:has(.pick-time:hover) li:not(.has-time,.legend li){opacity:.2}
 
-iframe{display:block;width:100%;border:0;border-radius:18px;background:var(--pearl);color-scheme:light}
-.try{height:760px}
-.live{height:560px}
+iframe{display:block;width:100%;border:0;background:none}
+.try{height:640px}
+.live{height:calc((min(100vw,1440px) - 2*var(--pad))*.452 + 84px)}
 
 .division img{width:100%;height:auto;display:block}
 .story{margin-top:1.8em;font-size:clamp(12.5px,1.05vw,16px);--c:var(--ink);--s:var(--ink);--n:var(--ink);--t:var(--ink);--v:var(--ink);--k:var(--ink)}
@@ -123,7 +123,7 @@ footer p{margin:0;color:var(--quiet)}
   .hint{top:auto;bottom:14px}
   .row{flex-wrap:wrap;gap:0 12px}.row b{flex:0 0 100%}.row .track{flex:0 0 100%}.row em{font-size:19px}
   .deep pre{white-space:pre-wrap;overflow-wrap:anywhere}
-  .try{height:900px}.live{height:480px}
+  .try{height:960px}.live{height:calc((100vw - 2*var(--pad))*.452 + 130px)}
   .plans .plan:nth-child(3){display:none}
 }
 @media (prefers-reduced-motion:reduce){.sea{visibility:hidden}.hero{background:url(/still.svg) 100% 50%/cover no-repeat}}

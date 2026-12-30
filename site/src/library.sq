@@ -2,9 +2,11 @@ import "std/html"
 import "./highlight"
 import "./markdown"
 
-fn article(signature: str, description: str) !alloc -> str {
+/// The things that methods belong to also go into the list beside the page.
+fn article(mut page: markdown.Page, signature: str, description: str) !alloc {
     let id = signature.words()[1].split("(")[0].split("<")[0].split(":")[0]
-    "<article class=\"item\" id=\"${html.escape(id)}\"><pre class=\"sig\">${highlight.html(signature)}</pre>${description}</article>\n"
+    page.headings.push(markdown.Heading { id, text: id, level: if id.contains(".") { 3 } else { 2 } })
+    page.html += "<article class=\"item\" id=\"${html.escape(id)}\"><pre class=\"sig\">${highlight.html(signature)}</pre>${description}</article>\n"
 }
 
 pub fn module(name: str, doc: str) !alloc -> markdown.Page {
@@ -16,14 +18,14 @@ pub fn module(name: str, doc: str) !alloc -> markdown.Page {
         if line == "```squid" {
             code = true
         } else if line == "```" {
-            if sig != "" { page.html += article(sig, markdown.render(prose).html) }
+            if sig != "" { article(mut page, sig, markdown.render(prose).html) }
             code = false
             sig = ""
             prose = ""
         } else if code {
             if line.starts_with("fn ") || line.starts_with("struct ") || line.starts_with("enum ") || line.starts_with("const ") || line.starts_with("trait ") {
                 if sig != "" {
-                    page.html += article(sig, markdown.render(prose).html)
+                    article(mut page, sig, markdown.render(prose).html)
                     prose = ""
                 }
                 sig = line
@@ -49,18 +51,39 @@ fn group(name: str) -> str {
     }
 }
 
-pub fn index(summaries: HashMap(str, str)) !alloc -> markdown.Page {
-    let text = "# Library\n"
-    for title in ["Servers and clients", "Data", "Files and system", "Text and numbers", "Threads"] {
-        text += "\n## ${title}\n\n"
-        for name, summary in summaries {
-            if group(name) == title {
-                let label = if name == "core" { "Built-ins (core)" } else { "`std/${name}`" }
-                text += "- [${label}](/library/${name}/) — ${summary}\n"
-            }
-        }
+pub struct Module { name: str, summary: str, effects: Vec(str) }
+
+/// The first sentence of a module's text, and the effects of its functions.
+pub fn about(name: str, doc: str) !alloc -> Module {
+    let first = doc.split("\n\n")[0].lines().join(" ")
+    let summary = if let .some(cut) = first.split_once(". ") { cut.before + "." } else { first }
+    let effects: Vec(str) = []
+    for effect in ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread"] {
+        if doc.lines().any(|line| line.starts_with("fn ") && line.contains(" !" + effect)) { effects.push(effect) }
     }
-    markdown.render(text)
+    Module { name, summary, effects }
+}
+
+pub fn index(modules: Vec(Module)) !alloc -> markdown.Page {
+    let page = markdown.Page { title: "Library", html: "<h1>Library</h1><p>All of it comes with the compiler. The cells show which effects a module's functions have.</p>\n" }
+    for title in ["Servers and clients", "Data", "Files and system", "Text and numbers", "Threads"] {
+        let id = title.lower().replace(" ", "-")
+        page.headings.push(markdown.Heading { id, text: title, level: 2 })
+        page.html += "<h2 id=\"${id}\">${title}</h2>\n<ul class=\"shelf\">\n"
+        for m in modules.filter(|m| group(m.name) == title) {
+            let label = if m.name == "core" { "built in" } else { m.name }
+            let cells = m.effects.map(|e| "<i class=\"cell on e-${e}\" title=\"!${e}\"></i>").join("")
+            page.html += "<li><a href=\"/library/${m.name}/\">${label}</a><span>${markdown.inline(m.summary)}</span><span class=\"skin\">${cells}</span></li>\n"
+        }
+        page.html += "</ul>\n"
+    }
+    page
+}
+
+test "summaries end with their sentence" {
+    let m = about("x", "One long\nsentence. Two.\n\nMore.\n```squid\nfn a() !fs !alloc -> str\n```")
+    assert_eq(m.summary, "One long sentence.")
+    assert_eq(m.effects, ["alloc", "fs"])
 }
 
 test "separate articles in one compiler fence" {

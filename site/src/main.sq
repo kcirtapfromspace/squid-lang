@@ -3,7 +3,12 @@ import "std/fs"
 import "std/html"
 import "std/path"
 import "std/proc"
+import "std/task"
+import "./art"
+import "./dev"
+import "./front"
 import "./home"
+import "./hot"
 import "./library"
 import "./markdown"
 import "./server"
@@ -39,7 +44,7 @@ fn Site.write(self: Site, file: str, text: str) !alloc !fs -> Result(unit) {
 fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !alloc !fs -> Result(unit) {
     let toc = ""
     for h in page.headings {
-        toc += "<a href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n"
+        toc += "<a class=\"l${h.level}\" href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n"
     }
     let frame = self.frame
     for section in ["/guide/", "/compare/", "/library/"] {
@@ -55,18 +60,18 @@ fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !a
 }
 
 fn Site.library(mut self: Site) !alloc !fs !proc !io -> Result(unit) {
-    let summaries: HashMap(str, str) = HashMap.new()
+    let modules: Vec(library.Module) = []
     for line in compiler([self.exe, "doc"])?.lines() {
         let .some(rest) = line.strip_prefix("std/") else { continue }
         let name = rest.words()[0]
         let doc = compiler([self.exe, "doc", "std/" + name])?
-        let summary = doc.lines()[0]
-        summaries[name] = summary
+        let about = library.about(name, doc)
+        modules.push(about)
         let title = if name == "core" { "Built-ins (core)" } else { "std/" + name }
-        self.page("/library/${name}/", library.module(title, doc), summary)?
+        self.page("/library/${name}/", library.module(title, doc), about.summary)?
     }
-    self.page("/library/", library.index(summaries), "Squid standard library by module.")?
-    print("${summaries.len()} library modules")
+    self.page("/library/", library.index(modules), "Squid standard library by module.")?
+    print("${modules.len()} library modules")
     .ok
 }
 
@@ -81,7 +86,7 @@ fn Site.assets(self: Site) !alloc !fs -> Result(unit) {
     .ok
 }
 
-fn build(root: str) !alloc !io !fs !proc -> Result(unit) {
+fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
     let template = fs.read_text(root + "/templates/home.html")?
@@ -90,7 +95,8 @@ fn build(root: str) !alloc !io !fs !proc -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    site.write("index.html", home.render(root, template, version)?)?
+    art.write(out)?
+    site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
     site.page("/compare/", markdown.render(fs.read_text(root + "/../docs/comparison.md")?), "Squid and Blood compared.")?
@@ -104,11 +110,17 @@ fn build(root: str) !alloc !io !fs !proc -> Result(unit) {
     .ok
 }
 
-fn main() !alloc !io !fs !proc !thread !net !time !rand -> Result(unit) {
+fn main() !alloc !io !fs !proc !thread !net !time !rand !panic -> Result(unit) {
     let root = if fs.exists("site/templates/doc.html") { "site" } else { "." }
     match env.args() {
         ["build"] => build(root)
-        ["serve"] => server.serve(root)
-        _ => .err(error("usage: squidc run site -- build|serve"))
+        ["serve"] => server.serve(root, .none)
+        ["dev"] => dev.run(root)
+        ["hot"] => {
+            let board = hot.new()
+            let _ = task.spawn(|| dev.watch(root, board, build))
+            server.serve(root, .some(board))
+        }
+        _ => .err(error("usage: squidc run site -- build|serve|dev"))
     }
 }
