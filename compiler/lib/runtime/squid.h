@@ -217,6 +217,8 @@ typedef struct {
     uint32_t offset;
     bool boxed;
     const SqType *type;
+    /// What a box that is null stands for: the first variant without a payload. Null when a box never is.
+    const void *hollow;
 } SqField;
 
 typedef struct {
@@ -489,6 +491,7 @@ static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType 
 }
 /// Takes over key and value.
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
+void sq_map_replace(void *at, void *value, const SqType *v);
 bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 
@@ -508,6 +511,13 @@ static inline void *sq_map_mut(SqMap **m, const void *key, const SqType *k, cons
     if (SQ_UNLIKELY(i < 0)) sq_trap_key(site, key, k);
     sq_map_own(m, k, v);
     return sq_map_value(*m, i);
+}
+
+/// `m[k] = value` for the entry `i`, which a search has just found. Takes over the value.
+static inline void sq_map_set(SqMap **m, int64_t i, void *value, const SqType *k, const SqType *v) {
+    if (SQ_UNLIKELY(!sq_unique(&(*m)->h))) sq_map_own(m, k, v);
+    if (v->drop) sq_map_replace(sq_map_value(*m, i), value, v);
+    else memcpy(sq_map_value(*m, i), value, v->size);
 }
 
 // ---- functions as values

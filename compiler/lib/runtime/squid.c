@@ -871,7 +871,9 @@ static void sq_show_quoted(SqStr *b, SqStr s) {
 static inline const void *sq_field(const void *p, const SqField *f) {
     const char *at = (const char *)p + f->offset;
     // A box starts with a header, then the value at its alignment, which is 8 at most here.
-    return f->boxed ? *(const char *const *)at + sizeof(SqHdr) : at;
+    if (!f->boxed) return at;
+    const char *box = *(const char *const *)at;
+    return box ? box + sizeof(SqHdr) : f->hollow;
 }
 void sq_show(SqStr *b, const void *p, const SqType *t, bool inner) {
     if (t->show) {
@@ -1339,6 +1341,14 @@ static inline void sq_move(void *to, const void *from, uint32_t n) {
     else if (n == sizeof(SqStr)) memcpy(to, from, sizeof(SqStr));
     else memcpy(to, from, n);
 }
+/// The old value goes last: dropping it may run into this map again.
+void sq_map_replace(void *at, void *value, const SqType *v) {
+    char old[256], *o = v->size <= sizeof old ? old : sq_alloc(v->size);
+    memcpy(o, at, v->size);
+    memcpy(at, value, v->size);
+    sq_drop_as(v, o);
+    if (o != old) free(o);
+}
 void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const SqType *v) {
     if (!*mp) *mp = sq_map_with(8, k, v);
     else if (!sq_unique(&(*mp)->h)) sq_map_room(mp, (*mp)->len == (*mp)->cap ? (*mp)->cap * 2 : (*mp)->cap, k, v);
@@ -1351,14 +1361,8 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
             sq_move(at, value, v->size);
             return sq_drop_as(k, key);
         }
-        // The old value goes last: dropping it may run into this map again.
-        char old[256], *o = v->size <= sizeof old ? old : sq_alloc(v->size);
-        memcpy(o, at, v->size);
-        memcpy(at, value, v->size);
         sq_drop_as(k, key);
-        sq_drop_as(v, o);
-        if (o != old) free(o);
-        return;
+        return sq_map_replace(at, value, v);
     }
     if (m->len == m->cap) {
         sq_map_room(mp, m->cap * 2, k, v);

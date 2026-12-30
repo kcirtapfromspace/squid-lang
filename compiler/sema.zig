@@ -362,6 +362,12 @@ pub const Sema = struct {
         return s.holds(payload, enum_, &seen);
     }
 
+    /// The variant of a boxed value for which no block is made: the first without a payload.
+    pub fn hollow(s: *Sema, payload: Type) ?usize {
+        for (s.adts.items[(s.adtOf(payload) orelse return null).id].variants, 0..) |v, i| if (v.payload.len == 0) return i;
+        return null;
+    }
+
     /// Whether a `t` holds a `target` without a heap block in between.
     fn holds(s: *Sema, t: Type, target: Type, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
         if (t == target) return true;

@@ -194,6 +194,13 @@ const Gen = struct {
         return info.is_extern and std.mem.eql(u8, info.full_name, "Vec.len");
     }
 
+    /// `HashMap.get`, where the value lies in the `Option` itself.
+    fn isGet(g: *Gen, inst: u32) bool {
+        const in = g.s.insts.items[inst];
+        const info = g.s.fns.items[in.fn_];
+        return info.module == 0 and std.mem.eql(u8, info.full_name, "HashMap.get") and !g.s.boxed(g.s.optionOf(in.args[1]), in.args[1]);
+    }
+
     /// What gives the next piece of a text, when a loop goes through `text.words()` and the like. It then needs no list.
     fn pieces(g: *Gen, iter: *const Node) ?[]const u8 {
         if (iter.kind != .call) return null;
@@ -224,7 +231,17 @@ const Gen = struct {
         const id = @intFromEnum(p);
         const c = g.cType(p);
         g.put(&g.decls, "struct B{d} {{ SqHdr h; {s} v; }};\nstatic void free_B{d}(void *, const SqType *);\n", .{ id, c, id });
+        g.put(&g.decls, "static inline struct B{d} *to_B{d}({s} v) {{\n", .{ id, id, c });
+        if (g.s.hollow(p)) |v| g.put(&g.decls, "    if (v.tag == {d}) return 0;\n", .{v});
+        g.put(&g.decls, "    struct B{d} *b = sq_block(sizeof *b);\n    b->h.rc = 1; b->v = v;\n    return b;\n}}\n", .{id});
+        if (g.s.hollow(p)) |v| g.put(&g.decls, "static const {s} N{d} = {{ .tag = {d} }};\nstatic inline {s} *in_B{d}(const struct B{d} *b) {{ return ({s} *)(b ? &b->v : &N{d}); }}\n", .{ c, id, v, c, id, id, c, id });
         g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} sq_block_free(b, sizeof *b); }}\n", .{ id, id, g.dropText(p, "b->v") });
+    }
+
+    /// The payload at `at`, wherever it lies.
+    fn unbox(g: *Gen, enum_: Type, p: Type, at: []const u8) []const u8 {
+        if (!g.boxed(enum_, p)) return at;
+        return if (g.s.hollow(p) == null) g.fmt("{s}->v", .{at}) else g.fmt("(*in_B{d}({s}))", .{ @intFromEnum(p), at });
     }
 
     /// Whether copies are counted.
@@ -396,7 +413,10 @@ const Gen = struct {
                         const ps = g.payload(t, i);
                         if (ps.len > 0) {
                             var fs: Buf = .empty;
-                            for (ps, 0..) |p, j| g.put(&fs, "{{0, offsetof({s}, u.v{d}.p{d}), {}, {s}}}, ", .{ c, i, j, g.boxed(t, p), g.desc(p) });
+                            for (ps, 0..) |p, j| {
+                                const hollow: []const u8 = if (g.boxed(t, p) and g.s.hollow(p) != null) g.fmt("&N{d}", .{@intFromEnum(p)}) else "0";
+                                g.put(&fs, "{{0, offsetof({s}, u.v{d}.p{d}), {}, {s}, {s}}}, ", .{ c, i, j, g.boxed(t, p), g.desc(p), hollow });
+                            }
                             g.put(&g.descs, "static const SqField F{d}_{d}[] = {{{s}}};\n", .{ id, i, fs.items });
                             g.put(&vs, "{{\"{s}\", {d}, F{d}_{d}}}, ", .{ v.name, ps.len, id, i });
                         } else g.put(&vs, "{{\"{s}\", 0, 0}}, ", .{v.name});
@@ -406,7 +426,7 @@ const Gen = struct {
                     if (d.variants.len > 0) g.put(&b, ", .variants = V{d}", .{id});
                 } else {
                     var fs: Buf = .empty;
-                    for (g.fields(t), 0..) |f, i| g.put(&fs, "{{\"{s}\", offsetof({s}, f{d}), false, {s}}}, ", .{ d.fields[i].name, c, i, g.desc(f) });
+                    for (g.fields(t), 0..) |f, i| g.put(&fs, "{{\"{s}\", offsetof({s}, f{d}), false, {s}, 0}}, ", .{ d.fields[i].name, c, i, g.desc(f) });
                     if (d.fields.len > 0) g.put(&g.descs, "static const SqField F{d}[] = {{{s}}};\n", .{ id, fs.items });
                     g.put(&b, ".kind = SQ_STRUCT, .n = {d}", .{d.fields.len});
                     if (d.fields.len > 0) g.put(&b, ", .fields = F{d}", .{id});
@@ -481,8 +501,7 @@ const Gen = struct {
                 if (ps.len == 0) continue;
                 g.put(&b, "    case {d}: return true", .{v});
                 for (ps, 0..) |p, i| {
-                    const arrow: []const u8 = if (g.boxed(t, p)) "->v" else "";
-                    g.put(&b, " && {s}", .{g.eqText(p, g.fmt("a->u.v{d}.p{d}{s}", .{ v, i, arrow }), g.fmt("b->u.v{d}.p{d}{s}", .{ v, i, arrow }))});
+                    g.put(&b, " && {s}", .{g.eqText(p, g.unbox(t, p, g.fmt("a->u.v{d}.p{d}", .{ v, i })), g.unbox(t, p, g.fmt("b->u.v{d}.p{d}", .{ v, i })))});
                 }
                 g.put(&b, ";\n", .{});
             }
@@ -524,7 +543,7 @@ const Gen = struct {
                 const ps = g.payload(t, v);
                 if (ps.len == 0) continue;
                 g.put(&b, "    case {d}:", .{v});
-                for (ps, 0..) |p, i| g.put(&b, " h = {s};", .{g.hashText(p, g.fmt("a->u.v{d}.p{d}{s}", .{ v, i, if (g.boxed(t, p)) "->v" else "" }))});
+                for (ps, 0..) |p, i| g.put(&b, " h = {s};", .{g.hashText(p, g.unbox(t, p, g.fmt("a->u.v{d}.p{d}", .{ v, i })))});
                 g.put(&b, " break;\n", .{});
             }
             g.put(&b, "    }}\n", .{});
@@ -723,7 +742,7 @@ const Gen = struct {
     /// `m` becomes the text of the error in `r`, a `Result`.
     fn errorText(g: *Gen, result: Type) []const u8 {
         const t = g.s.adtOf(result).?.args[1];
-        return g.fmt("SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0{s}, {s}, false);", .{ if (g.boxed(result, t)) "->v" else "", g.desc(t) });
+        return g.fmt("SqStr m = {{0}}; sq_show(&m, &{s}, {s}, false);", .{ g.unbox(result, t, "r.u.v1.p0"), g.desc(t) });
     }
 
     fn program(g: *Gen, o: Options) void {
@@ -918,8 +937,7 @@ const Gen = struct {
                     g.put(out, "    return 0;\n", .{});
                 },
                 .result => {
-                    const arrow: []const u8 = if (g.boxed(fn_ret_ty, ex.ret.err_ty)) "->v" else "";
-                    g.put(out, "    if (r.tag != 0) {{ SqStr m = {{0}}; sq_show(&m, &r.u.v1.p0{s}, {s}, false); {s} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }}\n", .{ arrow, g.desc(ex.ret.err_ty), g.dropText(fn_ret_ty, "r") });
+                    g.put(out, "    if (r.tag != 0) {{ SqStr m = {{0}}; sq_show(&m, &{s}, {s}, false); {s} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }}\n", .{ g.unbox(fn_ret_ty, ex.ret.err_ty, "r.u.v1.p0"), g.desc(ex.ret.err_ty), g.dropText(fn_ret_ty, "r") });
                     g.webStoreVal(out, ex.ret.base, "r.u.v0.p0");
                     g.put(out, "    return 0;\n", .{});
                 },
@@ -1114,6 +1132,14 @@ fn samePath(a: *const Node, b: *const Node) bool {
     return b.kind == .field and a.kind.field.index == b.kind.field.index and samePath(a.kind.field.obj, b.kind.field.obj);
 }
 
+fn sameKey(a: *const Node, b: *const Node) bool {
+    return switch (a.kind) {
+        .int => |x| b.kind == .int and b.kind.int == x,
+        .str => |x| b.kind == .str and std.mem.eql(u8, b.kind.str, x),
+        else => isPath(a) and isPath(b) and samePath(a, b),
+    };
+}
+
 /// What a loop does with variables and their fields.
 const Uses = struct {
     g: *Gen,
@@ -1202,6 +1228,8 @@ const Uses = struct {
 /// the loop has made them its own; empty if it only reads. `depth` is how many frames there were before the body.
 const Seen = struct { path: *const Node, len: []const u8, data: []const u8, mine: []const u8, depth: usize };
 
+const Entry = struct { map: *const Node, key: *const Node, number: []const u8 };
+
 // ---- one function
 
 const Val = struct {
@@ -1224,6 +1252,8 @@ const Fun = struct {
     /// How many frames were there when the loop's body began.
     loops: std.ArrayList(usize) = .empty,
     seen: std.ArrayList(Seen) = .empty,
+    /// The entry of a map that has just been looked up, while nothing can change the map.
+    entry: ?Entry = null,
     /// How each variable is read in C.
     text: [][]const u8 = &.{},
     n: u32 = 0,
@@ -1842,7 +1872,7 @@ const Fun = struct {
     fn payloadAt(f: *Fun, enum_: Type, variant: usize, i: usize, at: []const u8) []const u8 {
         const p = f.g.payload(enum_, variant)[i];
         _ = f.g.cType(enum_);
-        return f.g.fmt("{s}.u.v{d}.p{d}{s}", .{ at, variant, i, if (f.g.boxed(enum_, p)) "->v" else "" });
+        return f.g.unbox(enum_, p, f.g.fmt("{s}.u.v{d}.p{d}", .{ at, variant, i }));
     }
 
     /// Element `i` of a list, or of its last `back` elements.
@@ -1966,9 +1996,7 @@ const Fun = struct {
                     var code = f.take(v);
                     if (g.boxed(n.ty, p)) {
                         const b = f.temp();
-                        f.line("struct B{d} *{s} = sq_block(sizeof *{s});", .{ @intFromEnum(p), b, b });
-                        f.line("{s}->h.rc = 1;", .{b});
-                        f.line("{s}->v = {s};", .{ b, code });
+                        f.line("struct B{d} *{s} = to_B{d}({s});", .{ @intFromEnum(p), b, @intFromEnum(p), code });
                         code = b;
                     }
                     g.put(&out, ", .u.v{d}.p{d} = {s}", .{ e.variant, i, code });
@@ -2317,8 +2345,7 @@ const Fun = struct {
                         var inner = t;
                         if (g.boxed(to, from)) {
                             inner = f.temp();
-                            f.line("struct B{d} *{s} = sq_block(sizeof *{s});", .{ @intFromEnum(from), inner, inner });
-                            f.line("{s}->h.rc = 1; {s}->v = {s};", .{ inner, inner, t });
+                            f.line("struct B{d} *{s} = to_B{d}({s});", .{ @intFromEnum(from), inner, @intFromEnum(from), t });
                         }
                         code = f.temp();
                         f.line("{s} {s} = ({s}){{ .tag = {d}, .u.v{d}.p0 = {s} }};", .{ c, code, c, i, i, inner });
@@ -2394,6 +2421,17 @@ const Fun = struct {
         const in = g.s.insts.items[id];
         const info = g.s.fns.items[in.fn_];
         if (g.isLen(id)) if (f.seenAs(args[0].node)) |l| return .{ .code = l.len, .ty = n.ty, .cheap = true };
+        if (f.entry) |e| if (g.isGet(id) and samePath(e.map, args[0].node) and sameKey(e.key, args[1].node)) {
+            const t = f.temp();
+            const map = f.expr(args[0].node);
+            f.line("{s} {s} = {{ .tag = 1 }};", .{ g.cType(n.ty), t });
+            f.line("if ({s} >= 0) {{", .{e.number});
+            f.line("    {s}.tag = 0; {s}.u.v0.p0 = *({s} *)sq_map_value({s}, {s});", .{ t, t, g.cType(in.args[1]), map.code, e.number });
+            f.line("    {s}", .{g.retainText(n.ty, t)});
+            f.line("}}", .{});
+            f.own(t, n.ty);
+            return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
+        };
         if (info.is_extern) return f.externCall(n, in, info, args);
         const list = f.arguments(args);
         const name = g.function(id);
@@ -2445,6 +2483,26 @@ const Fun = struct {
             const to = if (part.open_end) g.fmt("sq_vec_len({s})", .{v[1]}) else v[3];
             return f.result(n, g.fmt("sq_vec_extend_part({s}, {s}, {s}, {s}, {s}, {s})", .{ v[0], v[1], v[2], to, g.desc(in.args[0]), f.site(part.span) }));
         }
+        if (f.readsEntry(info, args)) {
+            // `m[k] = (m.get(k) ?? 0) + 1` looks for `k` once.
+            const map = f.expr(args[0].node);
+            const key = f.alias(f.expr(args[1].node));
+            const k = g.desc(in.args[0]);
+            const v = g.desc(in.args[1]);
+            const at = f.temp();
+            f.line("const int64_t {s} = sq_map_find({s}, &{s}, {s});", .{ at, map.code, key.code, k });
+            const before = f.entry;
+            f.entry = .{ .map = args[0].node, .key = args[1].node, .number = at };
+            const value = f.take(f.keep(f.expr(args[2].node)));
+            f.entry = before;
+            const to = f.address(f.prepare(args[0].node, &.{}), args[0].node.ty);
+            f.line("if ({s} >= 0) sq_map_set({s}, {s}, &{s}, {s}, {s});", .{ at, to, at, value, k, v });
+            f.line("else {{", .{});
+            const own_key = f.take(plain(key.ty, key.code));
+            f.line("sqx_HashMap_insert({s}, &{s}, &{s}, {s}, {s});", .{ to, own_key, value, k, v });
+            f.line("}}", .{});
+            return .{ .code = "0", .ty = .unit, .cheap = true };
+        }
         const vals = f.externArgs(args, info.params, moves, false);
         const generic_ret = g.s.types.kind(info.ret) == .param;
         for (vals, 0..) |code, i| {
@@ -2467,6 +2525,27 @@ const Fun = struct {
             return .{ .code = t, .ty = n.ty, .owned = g.managed(n.ty), .cheap = true };
         }
         return f.result(n, g.fmt("sqx_{s}{s}({s})", .{ prefix, name, out.items }));
+    }
+
+    /// Whether it is `m[k] = …` with an `m.get(k)` in the new value, and nothing in there changes `m` or `k`.
+    fn readsEntry(f: *Fun, info: sema.Fn, args: []const tir.Arg) bool {
+        if (info.module != 0 or !std.mem.eql(u8, info.full_name, "HashMap.insert")) return false;
+        const value = args[2].node;
+        if (value.ty == .never or !isPath(args[0].node) or !sameKey(args[1].node, args[1].node) or !f.gets(value, args)) return false;
+        for (args[0..2]) |a| if (root(a.node)) |r| if (Mutates.check_(value, r)) return false;
+        return true;
+    }
+
+    fn gets(f: *Fun, n: *const Node, args: []const tir.Arg) bool {
+        return switch (n.kind) {
+            .call => |c| if (f.g.isGet(c.inst)) samePath(args[0].node, c.args[0].node) and sameKey(args[1].node, c.args[1].node) else for (c.args) |a| {
+                if (f.gets(a.node, args)) break true;
+            } else false,
+            .coalesce => |c| f.gets(c.value, args),
+            .binary => |b| f.gets(b.lhs, args) or f.gets(b.rhs, args),
+            .convert => |c| f.gets(c.node, args),
+            else => false,
+        };
     }
 
     /// The slice in `xs.extend(ys[a..b])`, where nothing can stop the program between the slice and `xs`.

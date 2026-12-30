@@ -229,7 +229,7 @@ static bool nb_split(NbBuild *b, NbPlan *plan, const char *code, bool release) {
     // literal sites are immutable and can stay local to each translation unit.
     for (const char *q = types + 1, *e; q < body; q = e) {
         e = nb_next(q);
-        if (NB_IS(q, "static ") && !NB_IS(q, "static const ")) {
+        if (NB_IS(q, "static ") && !NB_IS(q, "static const ") && !NB_IS(q, "static inline ")) {
             const char *paren = memchr(q, '(', e - q);
             if (!paren) {
                 NB_PUT(head, "extern ");

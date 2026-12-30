@@ -206,8 +206,20 @@ fn Gen.write_boxes(mut self) !alloc !panic {
 fn Gen.write_box(mut self, p: i64) !alloc !panic {
     let c = self.c_type(p)
     self.decls += "struct B${p} { SqHdr h; ${c} v; };\nstatic void free_B${p}(void *, const SqType *);\n"
+    let hollow = self.s.hollow(p)
+    self.decls += "static inline struct B${p} *to_B${p}(${c} v) {\n"
+    if let .some(v) = hollow { self.decls += "    if (v.tag == ${v}) return 0;\n" }
+    self.decls += "    struct B${p} *b = sq_block(sizeof *b);\n    b->h.rc = 1; b->v = v;\n    return b;\n}\n"
+    if let .some(v) = hollow {
+        self.decls += "static const ${c} N${p} = { .tag = ${v} };\nstatic inline ${c} *in_B${p}(const struct B${p} *b) { return (${c} *)(b ? &b->v : &N${p}); }\n"
+    }
     let dt = self.drop_text(p, "b->v")
     self.bodies += "static void free_B${p}(void *p, const SqType *t SQ_UNUSED) { struct B${p} *b = p; ${dt} sq_block_free(b, sizeof *b); }\n"
+}
+
+/// The payload at `at`, wherever it lies.
+fn Gen.unbox(mut self, choice: i64, p: i64, at: str) !alloc -> str {
+    if !self.s.boxed(choice, p) { at } else if self.s.hollow(p).is_none() { "${at}->v" } else { "(*in_B${p}(${at}))" }
 }
 
 /// Whether copies are counted.
@@ -426,7 +438,8 @@ fn Gen.desc(mut self, t: i64) !alloc !panic -> str {
                         for j, p in ps {
                             let is_boxed = self.s.boxed(t, p)
                             let pd = self.desc(p)
-                            fs += "{0, offsetof(${c}, u.v${i}.p${j}), ${is_boxed}, ${pd}}, "
+                            let hollow = if is_boxed && self.s.hollow(p).is_some() { "&N${p}" } else { "0" }
+                            fs += "{0, offsetof(${c}, u.v${i}.p${j}), ${is_boxed}, ${pd}, ${hollow}}, "
                         }
                         self.descs += "static const SqField F${t}_${i}[] = {${fs}};\n"
                         vs += "{\"${v.name}\", ${ps.len()}, F${t}_${i}}, "
@@ -442,7 +455,7 @@ fn Gen.desc(mut self, t: i64) !alloc !panic -> str {
                 let fts = self.fields(t)
                 for i, f in fts {
                     let fd = self.desc(f)
-                    fs += "{\"${d.fields[i].name}\", offsetof(${c}, f${i}), false, ${fd}}, "
+                    fs += "{\"${d.fields[i].name}\", offsetof(${c}, f${i}), false, ${fd}, 0}, "
                 }
                 if !d.fields.is_empty() { self.descs += "static const SqField F${t}[] = {${fs}};\n" }
                 b += ".kind = SQ_STRUCT, .n = ${d.fields.len()}"
@@ -529,8 +542,9 @@ fn Gen.eq_fn(mut self, t: i64) !alloc !panic {
             if ps.is_empty() { continue }
             b += "    case ${v}: return true"
             for i, p in ps {
-                let arrow = if self.s.boxed(t, p) { "->v" } else { "" }
-                let eq = self.eq_text(p, "a->u.v${v}.p${i}${arrow}", "b->u.v${v}.p${i}${arrow}")
+                let mine = self.unbox(t, p, "a->u.v${v}.p${i}")
+                let other = self.unbox(t, p, "b->u.v${v}.p${i}")
+                let eq = self.eq_text(p, mine, other)
                 b += " && ${eq}"
             }
             b += ";\n"
@@ -580,8 +594,8 @@ fn Gen.hash_fn(mut self, t: i64) !alloc !panic {
             if ps.is_empty() { continue }
             b += "    case ${v}:"
             for i, p in ps {
-                let arrow = if self.s.boxed(t, p) { "->v" } else { "" }
-                let ht = self.hash_text(p, "a->u.v${v}.p${i}${arrow}")
+                let at = self.unbox(t, p, "a->u.v${v}.p${i}")
+                let ht = self.hash_text(p, at)
                 b += " h = ${ht};"
             }
             b += " break;\n"
@@ -881,9 +895,9 @@ fn Gen.drain(mut self) !alloc !panic {
 /// `m` becomes the text of the error in `r`, a `Result`.
 fn Gen.error_text(mut self, result: i64) !alloc !panic -> str {
     let t = self.s.adt_of(result).unwrap().args[1]
-    let arrow = if self.s.boxed(result, t) { "->v" } else { "" }
+    let at = self.unbox(result, t, "r.u.v1.p0")
     let td = self.desc(t)
-    "SqStr m = {0}; sq_show(&m, &r.u.v1.p0${arrow}, ${td}, false);"
+    "SqStr m = {0}; sq_show(&m, &${at}, ${td}, false);"
 }
 
 fn Gen.program(mut self, o: Options) !alloc !panic {
@@ -1100,10 +1114,10 @@ fn Gen.web_program(mut self, mut out: str) !alloc !panic {
                 out += "    return 0;\n"
             }
             .result => {
-                let arrow = if self.s.boxed(fn_ret_ty, ex.ret.err_ty) { "->v" } else { "" }
+                let at = self.unbox(fn_ret_ty, ex.ret.err_ty, "r.u.v1.p0")
                 let ed = self.desc(ex.ret.err_ty)
                 let dt = self.drop_text(fn_ret_ty, "r")
-                out += "    if (r.tag != 0) { SqStr m = {0}; sq_show(&m, &r.u.v1.p0${arrow}, ${ed}, false); ${dt} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }\n"
+                out += "    if (r.tag != 0) { SqStr m = {0}; sq_show(&m, &${at}, ${ed}, false); ${dt} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }\n"
                 web_store_val(mut out, ex.ret.base, "r.u.v0.p0")
                 out += "    return 0;\n"
             }
@@ -1183,6 +1197,15 @@ fn Gen.pieces(self, iter: tir.Node) -> str {
 fn Gen.is_len(self, inst: i64) -> bool {
     let info = self.s.fns[self.s.insts[inst].func]
     info.is_extern && info.full_name == "Vec.len"
+}
+
+/// `HashMap.get`, where the value lies in the `Option` itself.
+fn Gen.is_get(mut self, inst: i64) !alloc -> bool {
+    let i = self.s.insts[inst]
+    let info = self.s.fns[i.func]
+    if info.module != 0 || info.full_name != "HashMap.get" { return false }
+    let choice = self.s.option_of(i.args[1])
+    !self.s.boxed(choice, i.args[1])
 }
 
 // ---- looking through the tree
@@ -1447,6 +1470,14 @@ fn same_path(a: tir.Node, b: tir.Node) -> bool {
     }
 }
 
+fn same_key(a: tir.Node, b: tir.Node) -> bool {
+    match a.kind {
+        .int(x) => if let .int(y) = b.kind { x == y } else { false }
+        .text(x) => if let .text(y) = b.kind { x == y } else { false }
+        _ => is_path(a) && is_path(b) && same_path(a, b)
+    }
+}
+
 /// `read` and `write` go through an index into a `Vec`; `value` may share it, `change` gives it another length.
 enum How { read, write, len, value, change }
 
@@ -1605,6 +1636,8 @@ fn Use.covers(self, id: i64, path: tir.Node) -> bool {
 /// the loop has made them its own; empty if it only reads. `depth` is how many frames there were before the body.
 struct Seen { path: tir.Node, len: str, data: str, mine: str, depth: i64 }
 
+struct Entry { map: tir.Node, key: tir.Node, number: str }
+
 // ---- one function
 
 struct Val {
@@ -1638,6 +1671,8 @@ struct Fun {
     /// How many frames were there when the loop's body began.
     loops: Vec(i64) = []
     seen: Vec(Seen) = []
+    /// The entry of a map that has just been looked up, while nothing can change the map.
+    entry: Option(Entry) = .none
     /// How each variable is read in C.
     text: Vec(str) = []
     n: i64 = 0
@@ -2383,8 +2418,7 @@ fn Fun.matches(mut self, mut g: Gen, p: tir.Pattern, at: str) !alloc !panic -> s
 fn Fun.payload_at(self, mut g: Gen, choice: i64, variant: i64, i: i64, at: str) !alloc !panic -> str {
     let p = g.payload(choice, variant)[i]
     let _ = g.c_type(choice)
-    let arrow = if g.s.boxed(choice, p) { "->v" } else { "" }
-    "${at}.u.v${variant}.p${i}${arrow}"
+    g.unbox(choice, p, "${at}.u.v${variant}.p${i}")
 }
 
 /// Element `i` of a list, or of its last `back` elements.
@@ -2554,9 +2588,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 let code = self.take(mut g, vals[i])
                 if g.s.boxed(n.ty, p) {
                     let b = self.temp()
-                    self.line(g, "struct B${p} *${b} = sq_block(sizeof *${b});")
-                    self.line(g, "${b}->h.rc = 1;")
-                    self.line(g, "${b}->v = ${code};")
+                    self.line(g, "struct B${p} *${b} = to_B${p}(${code});")
                     code = b
                 }
                 out += ", .u.v${variant}.p${i} = ${code}"
@@ -2996,8 +3028,7 @@ fn Fun.try_(mut self, mut g: Gen, n: tir.Node, x: tir.Node, convert: tir.Convert
                     let inner = t
                     if g.s.boxed(to, from) {
                         inner = self.temp()
-                        self.line(g, "struct B${from} *${inner} = sq_block(sizeof *${inner});")
-                        self.line(g, "${inner}->h.rc = 1; ${inner}->v = ${t};")
+                        self.line(g, "struct B${from} *${inner} = to_B${from}(${t});")
                     }
                     let res = self.temp()
                     self.line(g, "${c} ${res} = (${c}){ .tag = ${i}, .u.v${i}.p0 = ${inner} };")
@@ -3080,6 +3111,20 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
     let inst = g.s.insts[id]
     let info = g.s.fns[inst.func]
     if g.is_len(id) && let .some(l) = self.seen_as(args[0].node) { return Val { code: l.len, ty: n.ty, cheap: true } }
+    if let .some(e) = self.entry && g.is_get(id) && same_path(e.map, args[0].node) && same_key(e.key, args[1].node) {
+        let t = self.temp()
+        let map = self.expr(mut g, args[0].node)
+        let c = g.c_type(n.ty)
+        self.line(g, "${c} ${t} = { .tag = 1 };")
+        self.line(g, "if (${e.number} >= 0) {")
+        let vc = g.c_type(inst.args[1])
+        self.line(g, "    ${t}.tag = 0; ${t}.u.v0.p0 = *(${vc} *)sq_map_value(${map.code}, ${e.number});")
+        let rt = g.retain_text(n.ty, t)
+        self.line(g, "    ${rt}")
+        self.line(g, "}")
+        self.own(mut g, t, n.ty)
+        return Val { code: t, ty: n.ty, owned: g.managed(n.ty), cheap: true }
+    }
     if info.is_extern { return self.extern_call(mut g, n, inst, info, args) }
     let list = self.arguments(mut g, args)
     let name = g.function(id)
@@ -3140,6 +3185,30 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         let st = self.site(mut g, part.span)
         return self.result(mut g, n, "sq_vec_extend_part(${v[0]}, ${v[1]}, ${v[2]}, ${to}, ${d}, ${st})")
     }
+    if reads_entry(mut g, info, args) {
+        // `m[k] = (m.get(k) ?? 0) + 1` looks for `k` once.
+        let map = self.expr(mut g, args[0].node)
+        let given = self.expr(mut g, args[1].node)
+        let key = self.alias(mut g, given)
+        let k = g.desc(inst.args[0])
+        let v = g.desc(inst.args[1])
+        let at = self.temp()
+        self.line(g, "const int64_t ${at} = sq_map_find(${map.code}, &${key.code}, ${k});")
+        let before = self.entry
+        self.entry = .some(Entry { map: args[0].node, key: args[1].node, number: at })
+        let ev = self.expr(mut g, args[2].node)
+        let kept = self.keep(mut g, ev)
+        let value = self.take(mut g, kept)
+        self.entry = before
+        let place = self.prepare(mut g, args[0].node)
+        let to = self.address(mut g, place, args[0].node.ty)
+        self.line(g, "if (${at} >= 0) sq_map_set(${to}, ${at}, &${value}, ${k}, ${v});")
+        self.line(g, "else {")
+        let own_key = self.take(mut g, plain(key.ty, key.code))
+        self.line(g, "sqx_HashMap_insert(${to}, &${own_key}, &${value}, ${k}, ${v});")
+        self.line(g, "}")
+        return Val { code: "0", ty: types.UNIT, cheap: true }
+    }
     let vals = self.extern_args(mut g, args, info.params, moves, false)
     if n.open_end {
         let len = if n.ty == types.STR { "sqx_str_len" } else { "sq_vec_len" }
@@ -3167,6 +3236,31 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         return Val { code: t, ty: n.ty, owned: g.managed(n.ty), cheap: true }
     }
     self.result(mut g, n, "sqx_${prefix}${name}(${out})")
+}
+
+/// Whether it is `m[k] = …` with an `m.get(k)` in the new value, and nothing in there changes `m` or `k`.
+fn reads_entry(mut g: Gen, info: sema.Fn, args: Vec(tir.Arg)) !alloc -> bool {
+    if info.module != 0 || info.full_name != "HashMap.insert" { return false }
+    let value = args[2].node
+    if value.ty == types.NEVER || !is_path(args[0].node) || !same_key(args[1].node, args[1].node) || !gets(mut g, value, args) { return false }
+    for i in 0..2 {
+        if let .some(r) = root(args[i].node) && mutates(value, r) { return false }
+    }
+    true
+}
+
+fn gets(mut g: Gen, n: tir.Node, args: Vec(tir.Arg)) !alloc -> bool {
+    match n.kind {
+        .call(id, given) => {
+            if g.is_get(id) { return same_path(args[0].node, given[0].node) && same_key(args[1].node, given[1].node) }
+            for a in given { if gets(mut g, a.node, args) { return true } }
+            false
+        }
+        .coalesce(v, _) => gets(mut g, v, args)
+        .binary(_, a, b) => gets(mut g, a, args) || gets(mut g, b, args)
+        .convert(x, _) => gets(mut g, x, args)
+        _ => false
+    }
 }
 
 /// The slice in `xs.extend(ys[a..b])`, where nothing can stop the program between the slice and `xs`.

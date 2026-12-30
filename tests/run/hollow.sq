@@ -1,0 +1,63 @@
+// A child without a payload has no block of its own; whatever reads it must not mind.
+import "std/json"
+
+enum Tree { leaf, node(Tree, i64, Tree), stop, wrap(Vec(Tree)), both(Tree) }
+enum List { end, item(str, List) }
+enum Only { one(Vec(Only)), two(Option(Only)) }
+struct Holder { list: List, n: i64 }
+
+fn Tree.sum(self: Tree) -> i64 {
+    match self {
+        .leaf => 0
+        .stop => 100
+        .node(l, x, r) => l.sum() + x + r.sum()
+        .wrap(xs) => xs.fold(0, |a, t| a + t.sum())
+        .both(t) => 2 * t.sum()
+    }
+}
+
+fn Tree.add(self: Tree, x: i64) !alloc -> Tree {
+    match self {
+        .leaf | .stop => .node(self, x, .leaf)
+        .node(l, y, r) => if x < y { .node(l.add(x), y, r) } else { .node(l, y, r.add(x)) }
+        .wrap(_) | .both(_) => self
+    }
+}
+
+fn pick(n: i64) -> Tree { if n == 0 { .leaf } else { .stop } }
+
+fn first(l: List) !alloc -> Option(str) {
+    match l {
+        .item(s, .end) => .some("last ${s}")
+        .item(s, .item(t, _)) => .some("${s} then ${t}")
+        .end => .none
+    }
+}
+
+fn main() !alloc !io -> Result(unit) {
+    let t: Tree = .leaf
+    for x in [5, 2, 8, 1, 9] { t = t.add(x) }
+    print(t)
+    print(t.sum())
+    let u: Tree = .node(pick(0), 1, pick(1))
+    print("${u} ${u.sum()} ${u == .node(.leaf, 1, .stop)} ${u == .node(.stop, 1, .stop)}")
+    print(.both(.leaf) == Tree.both(pick(0)))
+    print([Tree.both(.leaf), .both(.stop), .wrap([.leaf, .stop, .both(.leaf)])])
+    let seen: HashMap(Tree, i64) = HashMap.new()
+    for x in [Tree.both(.leaf), .both(.stop), .both(pick(0)), .leaf] { seen[x] = (seen.get(x) ?? 0) + 1 }
+    print("${seen.len()} ${seen[.both(.leaf)]}")
+    let l: List = .item("a", .item("b", .end))
+    print("${first(l)} ${first(.item("z", .end))} ${first(.end)}")
+    let text = json.encode(Holder { list: l, n: 3 })
+    print(text)
+    let back = json.decode<Holder>(text)?
+    print("${back == Holder { list: l, n: 3 }} ${back.list}")
+    print(json.encode(json.decode<Tree>(json.encode(u))?))
+    print(Only.two(.none))
+    print(Only.two(.some(.one([]))))
+    .ok
+}
+
+test "the same after json" (t: Tree) {
+    assert_eq(json.decode<Tree>(json.encode(t))?, t)
+}

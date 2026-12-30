@@ -1,0 +1,12 @@
+.node(.node(.node(.leaf, 1, .leaf), 2, .leaf), 5, .node(.leaf, 8, .node(.leaf, 9, .leaf)))
+25
+.node(.leaf, 1, .stop) 101 true false
+true
+[.both(.leaf), .both(.stop), .wrap([.leaf, .stop, .both(.leaf)])]
+3 2
+.some("a then b") .some("last z") .none
+{"list":{"item":["a",{"item":["b","end"]}]},"n":3}
+true .item("a", .item("b", .end))
+{"node":["leaf",1,"stop"]}
+.two(.none)
+.two(.some(.one([])))
