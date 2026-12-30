@@ -8,7 +8,7 @@
 .toc a:hover{color:var(--red)}
 .toc .l3{padding-left:16px}
 .doc{max-width:880px;min-width:0}
-.doc h1{font-variation-settings:"CUPS" 1;font-size:clamp(38px,5.4vw,82px);line-height:.98;font-weight:830;font-stretch:124%;letter-spacing:-.018em;margin-bottom:.55em}
+.doc h1{font-variation-settings:"CUPS" 1;font-size:clamp(38px,5.4vw,82px);line-height:.98;font-weight:830;font-stretch:124%;letter-spacing:.004em;margin-bottom:.55em}
 .doc h2{font-size:clamp(25px,2.5vw,36px);line-height:1.08;font-weight:780;font-stretch:116%;margin:2.1em 0 .7em;padding-top:.3em}
 .doc h3{font-size:21px;font-weight:720;font-stretch:108%;margin:1.8em 0 .5em}
 .doc p,.doc ul,.doc ol{max-width:42em;margin:0 0 1.1em}

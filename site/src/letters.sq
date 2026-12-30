@@ -13,7 +13,7 @@
 //!   < after M, or at the end, makes the stroke thin where it leaves or meets another
 
 pub const LETTERS: str = """
-    a or 424 M6 80 C15 93 28 100 46 100 h90 62 L90 30 v108 -1 h121 26 @ | M90 57 L44 57 h0 28 v42 0 h90 24 <
+    a os 424 M6 80 C15 93 28 100 46 100 h90 62 L90 30 v106 -1 h117 26 @ | M90 57 L44 57 h0 28 v42 0 h90 24 <
     b sr 420 M0 a L0 b | M<0 60 v52 100 h100 50 v52 0 h0 40 <
     c ro 392 M97 76 C87 92 72 100 54 100 h0 50 v50 0 h106 36 @
     d rs 420 M100 a L100 b | M<100 60 v48 100 h0 50 v48 0 h100 40 <
@@ -32,7 +32,7 @@ pub const LETTERS: str = """
     q rs 440 M97 x L97 d40 v114 d108 h130 d52 @ | M<97 60 v48 100 h0 50 v48 0 h97 40 <
     r so 236 M0 x L0 b | M<0 46 v66 102 h108 60 @
     s ro 356 M94 80 C84 93 68 100 50 100 C22 100 5 91 5 74 C5 55 28 54 50 50 C74 46 98 44 98 26 C98 8 76 0 48 0 h-6 36 @
-    t oo 254 M34 t L34 36 v76 0 h116 34 @ | M0 100 L96 100
+    t or 254 M34 t L34 36 v76 0 h116 34 @ | M0 100 L96 100
     u ss 392 M0 x L0 42 v48 0 h100 42 < | M100 x L100 b
     v dd 420 M0 x L50 b | M100 x L50 b
     w dd 660 M0 x L25 b | M50 x L25 b | M50 x L75 b | M100 x L75 b
@@ -59,9 +59,9 @@ pub const LETTERS: str = """
     ^ oo 360 M4 c62 L50 c104 | M50 c104 L96 c62
     ~ oo 400 M0 44 C10 66 30 70 50 54 C70 38 90 42 100 64
     . rr 0 .0 b
-    , rr 0 .0 b | M0 6 L-16 d58
+    , rr 0 .0 b | M2 10 C10 -10 0 d34 -34 d50 @
     : rr 0 .0 b | .0 88
-    ; rr 0 .0 b | M0 6 L-16 d58 | .0 88
+    ; rr 0 .0 b | M2 10 C10 -10 0 d34 -34 d50 @ | .0 88
     ' ss 0 M0 c L0 c70
     " ss 170 M0 c L0 c70 | M100 c L100 c70
     ` oo 90 M0 c104 L100 c84
@@ -132,7 +132,7 @@ pub const MONO: str = """
     r oo 360 M16 x L16 b | M<16 48 v66 101 h110 60 @
     t oo 390 M34 t L34 32 v74 0 h110 32 @ | M0 100 L98 100
     w dd 500 M0 x L22 b | M50 82 L22 b | M50 82 L78 b | M100 x L78 b
-    , rr 0 .0 b | M0 6 L-22 d58
+    , rr 0 .0 b | M2 10 C10 -10 0 d34 -38 d52 @
     CAPS
     I oo 360 M0 100 L100 100 | M50 100 L50 0 | M0 0 L100 0
     M ss 440 M0 c L0 b | M100 c L100 b | M0 c L50 42 | M100 c L50 42

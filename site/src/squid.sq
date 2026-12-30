@@ -126,11 +126,12 @@ pub fn swim(water: Water, n: i64) !alloc -> Vec(Squid) {
     moments
 }
 
-/// The squid at the given seconds after it was startled. It pushes itself out of the picture, comes back from
-/// the right, and is where the calm loop begins when `home` seconds are over.
+/// The squid at the given seconds after it was startled. It pushes itself out of the picture, comes back from below
+/// with its tail first, as squids swim, and is where the calm loop begins when `home` seconds are over.
 pub fn flee(water: Water, times: Vec(f64), home: f64) !alloc -> Vec(Squid) {
     let calm = swim(water, 1)[0]
     let s = calm
+    let start = calm.at.plus(calm.frame().along.times(2.3)).plus(space.V { x: 0.35, y: 0.0 })
     let moments: Vec(Squid) = []
     let next = 0
     let i = 0
@@ -151,17 +152,17 @@ pub fn flee(water: Water, times: Vec(f64), home: f64) !alloc -> Vec(Squid) {
             s.speed = s.speed.times((-0.9 * TICK).exp())
             s.angle += 0.22 * TICK
         } else if t < home * 0.42 + TICK {
-            s.at = water.home.plus(space.V { x: 2.6, y: -0.35 })
-            s.angle = water.angle + 0.24
+            s.at = start
+            s.angle = calm.angle + 0.2
             let turned = born(Water { home: s.at, angle: s.angle })
             s.joints = turned.joints
             s.squeeze = 0.3
         }
-        s.fright = space.smooth(0.0, 0.1, t) * (1.0 - space.smooth(home * 0.55, home * 0.8, t))
+        s.fright = space.smooth(0.0, 0.1, t) * (1.0 - space.smooth(home * 0.45, home * 0.75, t))
         if t < home * 0.42 { s.at = s.at.plus(s.speed.times(TICK)) } else {
-            let back = space.smooth(home * 0.42, home, t).pow(0.8)
-            s.at = water.home.plus(space.V { x: 2.6, y: -0.35 }).toward(calm.at, back)
-            s.angle = space.mix(water.angle + 0.24, calm.angle, back)
+            let back = 1.0 - (1.0 - space.clamp((t - home * 0.42) / (home * 0.58), 0.0, 1.0)).pow(2.6)
+            s.at = start.toward(calm.at, back)
+            s.angle = space.mix(calm.angle + 0.2, calm.angle, back)
             s.squeeze = 0.3 * (1.0 - back)
         }
         swing(mut s, TICK)

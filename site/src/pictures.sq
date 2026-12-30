@@ -21,7 +21,7 @@ const SKIN: str = """
 
 /// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks.
 pub fn hero() !alloc -> str {
-    let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 3.0, 3.4, 3.8, 4.2, 4.6, 5.0, 5.4, 5.7, AWAY]
+    let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 2.8, 3.05, 3.3, 3.55, 3.8, 4.05, 4.3, 4.55, 4.8, 5.05, 5.3, 5.55, 5.8, AWAY]
     let calm = squid.swim(WATER, 16)
     let eye = picture.eye_at(calm[0])
     let zones = ""
@@ -41,9 +41,9 @@ pub fn hero() !alloc -> str {
     """
     ${HEAD} viewBox="0 0 3200 2000" preserveAspectRatio="xMaxYMid slice"><title>A squid made of colour cells</title><style>${SKIN}
     rect{fill:transparent}.lean,.ink{pointer-events:none}.lean{transform-origin:${eye.x.to_fixed(0)}px ${eye.y.to_fixed(0)}px}.lean,.look{transition:transform .7s cubic-bezier(.2,.8,.3,1)}
-    .r,.y,.p{animation:var(--w) 8s linear infinite}.body{animation:body 8s linear infinite}
-    .away .body{animation:gone ${AWAY}s linear}.away .r,.away .y,.away .p{animation:fright ${AWAY}s linear}
-    @keyframes fright{0%{stroke-width:20}3%,60%{stroke-width:4}to{stroke-width:12}}
+    .r,.y,.p{animation:var(--w) 8s linear infinite}
+    .away .r,.away .y,.away .p{animation:fright ${AWAY}s linear}
+    @keyframes fright{1%{stroke-width:20}4%,45%{stroke-width:4}}
     ${rules}</style>
     <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}</g></svg>
     """
@@ -101,10 +101,10 @@ pub fn division() !alloc -> str {
                     let far = size * ((k.to_f64() + 0.5) / n.to_f64()).sqrt()
                     let x = far * a.cos()
                     let y = far * a.sin()
-                    // The far end goes first, and the middle is drawn thin before it gives way.
+                    // The far end goes a little ahead, and the middle is drawn thin before it gives way.
                     let late = 0.5 - 0.5 * x * side / size
-                    let gone = space.smooth(0.37 + 0.07 * late, 0.47 + 0.09 * late, t) * (1.0 - space.smooth(0.86, 0.98, t))
-                    let waist = (-((x - side * 18.0) / 74.0).pow(2.0)).exp() * space.smooth(0.37, 0.43, t) * (1.0 - space.smooth(0.46, 0.55, t))
+                    let gone = space.smooth(0.37 + 0.025 * late, 0.52 + 0.03 * late, t) * (1.0 - space.smooth(0.86, 0.98, t))
+                    let waist = (-((x + side * 214.0 * gone) / 84.0).pow(2.0)).exp() * space.smooth(0.38, 0.45, t) * (1.0 - space.smooth(0.46, 0.55, t))
                     shape += "M${(500.0 + x + side * 214.0 * gone).to_fixed(1)} ${(210.0 + y * (1.0 - 0.72 * waist)).to_fixed(1)}h0"
                 }
                 shapes.push(shape)

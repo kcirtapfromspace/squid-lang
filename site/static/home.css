@@ -1,7 +1,7 @@
 /* The front page. */
 .wide{max-width:1440px;margin-inline:auto;padding-inline:var(--pad)}
-h1{font-size:clamp(43px,7.1vw,124px);line-height:.96;font-weight:840;font-variation-settings:"CUPS" 1;font-stretch:128%;letter-spacing:-.022em}
-h2{font-size:clamp(35px,5.1vw,84px);line-height:1;font-weight:820;font-stretch:122%;letter-spacing:-.018em;font-variation-settings:"CUPS" 1}
+h1{font-size:clamp(43px,7.1vw,124px);line-height:.96;font-weight:840;font-variation-settings:"CUPS" 1;font-stretch:128%;letter-spacing:-.004em}
+h2{font-size:clamp(35px,5.1vw,84px);line-height:1;font-weight:820;font-stretch:122%;letter-spacing:.004em;font-variation-settings:"CUPS" 1}
 h2 span{display:block;white-space:nowrap;width:max-content}
 p{max-width:36em;margin:0 0 1em;text-wrap:pretty}
 .small{font-size:15px;color:var(--quiet,var(--soft))}
@@ -13,12 +13,13 @@ p{max-width:36em;margin:0 0 1em;text-wrap:pretty}
 .claim a,.claim i{pointer-events:auto}
 .claim>p{max-width:29em;margin-top:1.5em;font-size:clamp(18px,1.45vw,22px)}
 h1 .line{display:block;white-space:nowrap}
-h1 i,.glyphs i{font-style:normal;display:inline-block;transition:font-weight .5s,font-stretch .5s}
+/* Letters under the pointer open their suckers and change colour. Their widths never change, or the line would jump. */
+h1 i,.glyphs i{font-style:normal;display:inline-block;transition:color .5s,font-variation-settings .5s,font-weight .5s}
 h1 .word{display:inline-block}
 h1 i{animation:swell 1.5s calc(var(--i)*34ms + .15s) both}
-@keyframes swell{0%{font-weight:300;font-stretch:112%}45%{font-weight:900;font-stretch:140%}}
-h1 i:hover{font-weight:300;font-stretch:112%;transition-duration:.12s}
-h1 i:hover+i,h1 i:has(+i:hover){font-weight:540;font-stretch:120%;transition-duration:.12s}
+@keyframes swell{0%{transform:translateY(.09em);font-variation-settings:"CUPS" 0}45%{transform:translateY(-.03em)}}
+h1 i:hover{color:var(--red);transition-duration:.1s}
+h1 i:hover+i,h1 i:has(+i:hover){color:color-mix(in srgb,var(--red) 45%,var(--ink));transition-duration:.1s}
 .go{display:flex;flex-wrap:wrap;align-items:center;gap:14px 26px}
 .button{background:var(--ink);color:var(--pearl);padding:15px 26px 14px;border-radius:99px;font-weight:660;text-decoration:none;transition:background .3s,box-shadow .3s}
 .button:hover{background:var(--red);box-shadow:0 0 0 6px color-mix(in srgb,var(--red) 28%,transparent)}
@@ -96,13 +97,13 @@ iframe{display:block;width:100%;border:0;background:none}
 .plan .way{fill:none;stroke:var(--red);stroke-width:9;stroke-linecap:round;stroke-dasharray:1;animation:draw 7s ease-in-out infinite}
 .plan .points{fill:none;stroke:var(--ink);stroke-width:15;stroke-linecap:round}
 @keyframes draw{0%{stroke-dashoffset:1}35%,90%{stroke-dashoffset:0;opacity:1}98%,to{stroke-dashoffset:0;opacity:0}}
-.glyphs{margin-top:36px;font-size:clamp(30px,4.15vw,62px);line-height:1.22;font-weight:360;font-stretch:104%;word-break:break-all}
-.glyphs i:hover{font-weight:900;font-stretch:140%;color:var(--red);transition-duration:.1s}
-.glyphs i:hover+i,.glyphs i:has(+i:hover){font-weight:700;font-stretch:122%;transition-duration:.1s}
-.glyphs i:hover+i+i,.glyphs i:has(+i+i:hover){font-weight:520;font-stretch:112%;transition-duration:.1s}
+.glyphs{margin-top:36px;font-size:clamp(30px,4.15vw,62px);line-height:1.22;font-weight:360;font-stretch:104%;display:grid;grid-template-columns:repeat(auto-fill,minmax(1.12em,1fr));text-align:center;font-variation-settings:"CUPS" 1}
+.glyphs i:hover{font-weight:900;color:var(--red);transition-duration:.1s}
+.glyphs i:hover+i,.glyphs i:has(+i:hover){font-weight:700;transition-duration:.1s}
+.glyphs i:hover+i+i,.glyphs i:has(+i+i:hover){font-weight:520;transition-duration:.1s}
 
 .deep{position:relative;background:#0c0a1f;color:#e9f4f3;--quiet:#93a5b5}
-.shoal{position:absolute;inset:0 0 100px auto;width:52%;height:calc(100% - 100px);object-fit:cover;mask:linear-gradient(90deg,#0000,#000 14%) intersect,linear-gradient(0deg,#0000,#000 14%)}
+.shoal{position:absolute;inset:0 0 100px auto;width:66%;height:calc(100% - 100px);object-fit:cover;mask:linear-gradient(90deg,#0000 16%,#000 60%) intersect,linear-gradient(0deg,#0000,#000 14%)}
 .deep .wide{position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:max(100svh,820px);padding-bottom:36px;padding-top:120px}
 .deep h2{margin-bottom:.45em}
 .deep .tabs>label{margin-bottom:22px}
@@ -126,7 +127,7 @@ footer p{margin:0;color:var(--quiet)}
 figure{margin:0}
 .paintings img{display:block;width:100%;height:auto}
 figcaption{margin-top:14px;font-weight:560}
-figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-weight:820;font-stretch:122%;letter-spacing:-.018em}
+figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-weight:820;font-stretch:122%;letter-spacing:.004em}
 .pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:30px clamp(24px,3vw,48px);margin-top:clamp(36px,4vw,60px);--c:var(--ink);--s:var(--ink);--n:var(--ink);--t:var(--ink);--v:var(--ink);--k:var(--ink)}
 .pair pre{font-size:clamp(11.5px,.9vw,14px)}
 .pair .e{color:var(--ink)}
@@ -155,7 +156,7 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .bar path{animation:open linear both;animation-timeline:view();animation-range:entry 0% cover 24%}
   .bar .w1{animation-range:entry 20% cover 27%}.bar .w2{animation-range:entry 40% cover 30%}.bar .w3{animation-range:entry 60% cover 33%}
 }
-@keyframes arrive{from{font-weight:300;font-stretch:92%}}
+@keyframes arrive{from{font-variation-settings:"CUPS" 0;transform:translateX(.35em)}}
 
 @media (max-width:900px){
   .two,.split,.code-first{grid-template-columns:minmax(0,1fr)}
@@ -163,7 +164,7 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .signatures li{flex-direction:column;align-items:flex-start}
   .signatures code{white-space:pre-wrap;overflow-wrap:anywhere}
   .hero{min-height:max(100svh,880px)}
-  .sea{inset:auto auto 0 -84vw;width:205vw;height:47%}
+  .sea{inset:auto auto 0 -84vw;width:205vw;height:44%}
   .hint{top:auto;bottom:14px}
   .row{flex-wrap:wrap;gap:0 12px}.row b{flex:0 0 100%}.row .track{flex:0 0 100%}.row em{font-size:19px}
   .shoal{inset:0;width:100%;height:37%}

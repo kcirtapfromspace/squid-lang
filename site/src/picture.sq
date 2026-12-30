@@ -273,18 +273,21 @@ fn current(p: space.V, t: f64) -> space.V {
 fn ink(from: squid.Squid, times: Vec(f64), away: f64) !alloc -> str {
     let b = from.frame()
     let out = ""
-    let keys = times.map(|t| (t / away).to_fixed(3)).join(";")
+    let keys = key_times(times, away)
     for group in 0..36 {
         let track = Track { class: "ink" }
         let born = 0.02 + 0.3 * group.to_f64() / 36.0
         let places: Vec(space.V) = []
         let speeds: Vec(space.V) = []
+        let drift: Vec(space.V) = []
         for i in 0..26 {
             let k = group * 26 + i
             let a = space.scatter(k) * math.TAU
             let far = space.scatter(k + 5000)
             let side = space.V { x: a.cos(), y: a.sin() }
             places.push(from.at.plus(b.along.times(0.5 - 1.1 * born)).plus(side.times(0.09 * far.sqrt())))
+            // Afterwards each drop wanders off on its own, so that the cloud thins out from its edge.
+            drift.push(side.times(0.03 + 0.07 * far))
             speeds.push(b.along.times(0.25 + 1.5 * space.scatter(k + 9000)).plus(side.times(0.75 * far)))
         }
         let next = 0
@@ -300,11 +303,11 @@ fn ink(from: squid.Squid, times: Vec(f64), away: f64) !alloc -> str {
             if t > born {
                 // The push of the squid wears off, and the water carries the drops along.
                 let push = (-2.4 * (t - born)).exp()
-                for i, p in places { places[i] = p.plus(speeds[i].times(push).plus(current(p, t).times(0.16)).times(0.02)) }
+                for i, p in places { places[i] = p.plus(speeds[i].times(push).plus(current(p, t).times(0.055)).plus(drift[i]).times(0.02)) }
             }
             t += 0.02
         }
-        out += "<path class=\"ink\" d=\"${track.shapes[0]}\" stroke-width=\"0\">${once("d", away, keys, track.shapes)}${once("stroke-width", away, keys, track.widths.map(|r| "${width(r)}"))}</path>\n"
+        out += "<path class=\"ink\" d=\"${track.shapes[0]}\" stroke-width=\"0\">${once("animate attributeName=\"d\"", away, keys, track.shapes)}${once("animate attributeName=\"stroke-width\"", away, keys, track.widths.map(|r| "${width(r)}"))}</path>\n"
     }
     out
 }
@@ -316,27 +319,39 @@ pub fn still(s: squid.Squid) !alloc -> str {
 
 fn width(r: f64) -> i64 { (r * SCALE * 4.0).round().to_i64() }
 
-/// The calm loop, and what a click on `#sea` does instead for `away` seconds. Shapes change by SVG's own means, the
-/// width of the cells and the place of the body by CSS: browsers are slow when it is the other way round.
+/// The calm loop, and what a click on `#sea` does instead for `away` seconds. All that has a place moves by SVG's own
+/// clock, or the body would lose its arms. The width of the cells changes by CSS, which is faster for so many.
+/// Clicks while it is gone do nothing.
 pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64), away: f64) !alloc -> str {
     let flights = parts(flight)
-    let keys = times.map(|t| (t / away).to_fixed(3)).join(";")
+    let keys = key_times(times, away)
     let paths = ""
-    let rules = "@keyframes body{" + frames(calm.map(|s| pose(calm[0], s))) + "}@keyframes gone{"
-    for i, s in flight { rules += "${100.0 * times[i] / away}%{${pose(calm[0], s)}}" }
-    rules += "}"
+    let rules = ""
     let inside = false
     for i, t in parts(calm) {
-        if t.stiff != inside { paths += if inside { "</g>\n" } else { "<g class=\"body\">\n" } }
+        if t.stiff != inside {
+            paths += if inside { "</g>\n" } else { "<g>${turns(calm[0], calm, |kind, values| always(kind, values))}${turns(calm[0], flight, |kind, values| once(kind, away, keys, values))}\n" }
+        }
         inside = t.stiff
         paths += "<path class=\"${t.class}\" d=\"${t.shapes[0]}\""
         if !t.widths.is_empty() {
-            paths += " style=\"--w:w${i}\""
+            // Its own width is what it has when it comes back, where the loop begins.
+            paths += " stroke-width=\"${width(t.widths[0])}\" style=\"--w:w${i}\""
             rules += "@keyframes w${i}{${frames(t.widths.map(|r| "stroke-width:${width(r)}"))}}"
         }
-        paths += if t.stiff { "/>\n" } else { ">${always("d", away, t.shapes)}${once("d", away, keys, flights[i].shapes)}</path>\n" }
+        paths += if t.stiff { "/>\n" } else { ">${always("animate attributeName=\"d\"", t.shapes)}${once("animate attributeName=\"d\"", away, keys, flights[i].shapes)}</path>\n" }
     }
-    "<style>${rules}</style><g class=\"lean\"><g><set attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\"/>\n${paths}</g></g>${ink(calm[0], times, away)}"
+    "<style>${rules}</style><g class=\"lean\"><g><set id=\"away\" attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\" restart=\"whenNotActive\"/>\n${paths}</g></g>${ink(calm[0], times, away)}"
+}
+
+/// When each moment comes, as shares of the whole. Two moments less than 0.05 s apart are a jump to another place.
+fn key_times(times: Vec(f64), away: f64) !alloc -> str {
+    let out: Vec(str) = []
+    for i, t in times {
+        let t = if i > 0 && t - times[i - 1] < 0.05 { times[i - 1] } else { t }
+        out.push((t / away).to_fixed(5))
+    }
+    out.join(";")
 }
 
 /// The steps of a loop in CSS.
@@ -346,20 +361,22 @@ fn frames(steps: Vec(str)) !alloc -> str {
     out
 }
 
-/// How the body gets from where it is drawn to where it is now.
-fn pose(drawn: squid.Squid, s: squid.Squid) !alloc -> str {
-    let a = s.angle - drawn.angle
+/// How the body gets from where it is drawn to where it is at each moment. It turns about its own middle, as the arms do.
+fn turns(drawn: squid.Squid, moments: Vec(squid.Squid), animate: fn(str, Vec(str)) !any -> str) !alloc -> str {
     let p = drawn.at
-    let x = s.at.x - p.x * a.cos() + p.y * a.sin()
-    let y = s.at.y - p.x * a.sin() - p.y * a.cos()
-    "transform:translate(${units(x)}px,${units(y)}px)rotate(${(a * 180.0 / math.PI).to_fixed(2)}deg)"
+    let moves = moments.map(|s| "${tenths(s.at.x - p.x)} ${tenths(s.at.y - p.y)}")
+    let angles = moments.map(|s| "${((s.angle - drawn.angle) * 180.0 / math.PI).to_fixed(2)} ${units(p.x)} ${units(p.y)}")
+    let kind = "animateTransform attributeName=\"transform\" type="
+    animate(kind + "\"translate\"", moves) + animate(kind + "\"rotate\" additive=\"sum\"", angles)
 }
+
+fn tenths(x: f64) !alloc -> str { (x * SCALE * 2.0).to_fixed(1) }
 
 /// Round and round, and from the start again after each flight.
-fn always(name: str, away: f64, values: Vec(str)) !alloc -> str {
-    "<animate attributeName=\"${name}\" dur=\"${squid.LOOP}s\" begin=\"0s;sea.click+${away}s\" repeatCount=\"indefinite\" values=\"${values.join(";")};${values[0]}\"/>"
+fn always(kind: str, values: Vec(str)) !alloc -> str {
+    "<${kind} dur=\"${squid.LOOP}s\" begin=\"0s;away.end\" repeatCount=\"indefinite\" values=\"${values.join(";")};${values[0]}\"/>"
 }
 
-fn once(name: str, away: f64, keys: str, values: Vec(str)) !alloc -> str {
-    "<animate attributeName=\"${name}\" dur=\"${away}s\" begin=\"sea.click\" keyTimes=\"${keys}\" values=\"${values.join(";")}\"/>"
+fn once(kind: str, away: f64, keys: str, values: Vec(str)) !alloc -> str {
+    "<${kind} dur=\"${away}s\" begin=\"away.begin\" keyTimes=\"${keys}\" values=\"${values.join(";")}\"/>"
 }
