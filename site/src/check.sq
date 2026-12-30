@@ -91,6 +91,13 @@ fn permitted(code: str) !alloc -> bool {
     true
 }
 
+/// The compiler with at most 2 GB of address space. A Mac knows no such limit and goes on without.
+fn limited(exe: str, dir: str, args: Vec(str), seconds: f64) !alloc -> proc.Command {
+    let all = ["-c", "ulimit -v 2000000 2>/dev/null; exec \"$0\" \"$@\"", exe]
+    all.extend(args)
+    proc.Command { program: "/bin/sh", cwd: .some(dir), args: all, timeout: .some(seconds) }
+}
+
 fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(str) {
     let refused = "<p>Only imports of the form \"std/name\" are allowed here.</p>"
     if !permitted(code) { return .ok(refused) }
@@ -102,13 +109,13 @@ fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(
     fs.write_text(file, code)?
     let deadline = time.monotonic() + 5.0
     if fix {
-        let _ = proc.Command { program: exe, cwd: .some(dir), args: ["fix", "main.sq"], timeout: .some(5.0) }.run()?
+        let _ = limited(exe, dir, ["fix", "main.sq"], 5.0).run()?
         code = fs.read_text(file)?
         if !permitted(code) { return .ok(refused) }
     }
     let left = deadline - time.monotonic()
     if left <= 0.0 { return .err(error("timeout")) }
-    let result = proc.Command { program: exe, cwd: .some(dir), args: ["check", "--json", "main.sq"], timeout: .some(left) }.run()?
+    let result = limited(exe, dir, ["check", "--json", "main.sq"], left).run()?
     if result.code == 0 { return .ok(table(code)) }
     errors(code, result.text())
 }
