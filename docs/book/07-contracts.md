@@ -54,6 +54,7 @@ fn main() !io !alloc { print(middle([21.5, 19.0])) }
 ```output
 main.sq:3:14: trap: a `requires` contract is broken
   in middle
+  from main
 ```
 
 A contract may call functions, as long as they have no effect but `!alloc`. It costs what it computes, also with
@@ -141,7 +142,7 @@ place inside the list, and with that `book` is safe.
 ```squid
 fn find_free(seats: Vec(bool)) -> Option(i64)
     ensures match result { .some(i) => 0 <= i && i < seats.len(), .none => true }
-    proved
+proved
 {
     for i, taken in seats { if !taken { return .some(i) } }
     .none

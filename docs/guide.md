@@ -180,7 +180,11 @@ that holds it, or turns it into `Error`, which is just a message. Simple program
 `.unwrap()` (stops the program; needs `!panic`).
 
 A trap (overflow, index out of range, division by zero, a missing map key, a broken contract) stops the
-program with file and line. It cannot be caught. `requires` and `ensures` are contracts:
+program with file and line. It cannot be caught.
+Native programs also show callers that survive optimization when symbols are available, for example
+`in middle` followed by `from summary` and `from main`.
+
+`requires` and `ensures` are contracts:
 
 ```squid
 fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)

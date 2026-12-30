@@ -157,6 +157,7 @@ const App = struct {
         var libs: std.ArrayList([]const u8) = .empty;
         try libs.appendSlice(app.a, out.libs);
         try c.appendSlice(app.a, project.runtime_h);
+        if (options.target == .native) try c.appendSlice(app.a, noInclude(project.trace_c));
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
         const runtime_end = c.items.len;
@@ -243,7 +244,7 @@ const App = struct {
             if (app.sanitize) try argv.append(app.a, "-DSQ_LEAKS");
         } else {
             cc_name = app.env.get("SQUID_CC") orelse "cc";
-            try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
+            try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
             if (@import("builtin").os.tag == .linux) {
                 if (std.process.run(app.a, app.io, .{ .argv = &.{ cc_name, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null" } })) |probe| {
                     if (probe.term == .exited and probe.term.exited == 0) try argv.append(app.a, "-fstack-clash-protection");
@@ -251,7 +252,7 @@ const App = struct {
             }
             if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
-            if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
+            if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls" });
         }
         if (app.env.get("SQUID_CFLAGS")) |x| {
             var it = std.mem.tokenizeScalar(u8, x, ' ');

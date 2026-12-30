@@ -118,14 +118,17 @@ fn main() !io !alloc { print("${port("example.com:8080")} ${port("example.com")}
 
 An index past the end, a sum that does not fit, a division by zero, a key that is not in the map, a contract that does
 not hold: in all these the program is wrong, not the world around it. It stops with file and line, and nothing in
-the program can catch that.
+the program can catch that. Native programs also list the callers they can find, starting with the
+nearest one, though optimization or stripping symbols can leave some or all of them out.
 
 ```squid
 // trap
-fn main() !io !alloc {
+fn show() !io !alloc {
     let xs = [1, 2, 3]
     for i in 0..4 { print(xs[i]) }
 }
+
+fn main() !io !alloc { show() }
 ```
 
 ```output
@@ -133,7 +136,8 @@ fn main() !io !alloc {
 2
 3
 main.sq:4:27: trap: index 3 is out of range; the length is 3
-  in main
+  in show
+  from main
 ```
 
 Where a missing element is no mistake, ask for it: `xs.get(i)`, `m.get(key)` and `text.to_i64()` give an `Option`.
