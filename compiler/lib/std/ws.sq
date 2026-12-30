@@ -699,13 +699,13 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
             return self._fail(1009, "message exceeds limit of ${self._max_message} bytes")
         }
 
-        if !is_control { _in_message(self._h, true) }
         let mask_key: Vec(u8) = []
         if masked {
             let .some(mk) = self._read_exact(4, false)? else { return self._ended() }
             mask_key = mk
         }
 
+        if !is_control && plen > 0 { _in_message(self._h, true) }
         let .some(payload) = self._read_exact(plen, false)? else { return self._ended() }
         if masked && !payload.is_empty() {
             _mask_in_place(mut payload, mask_key)
@@ -727,20 +727,18 @@ pub fn Socket.receive(self: Socket) !net !alloc -> Result(Option(Message), WsErr
             self._shutdown_stream()
             return .ok(.none)
         }
-        if is_control {
-            if op == 9 {
-                let mask = _random(4)
-                if mask.len() == 4 { _pong(self._h, _build_frame(10, payload, if self._is_client { .some(mask) } else { .none })) }
-            }
-            // Somebody who sends these without a pause must not hold up the caller.
-            if _late(self._h) {
-                if frag_op == 0 { return .err(WsError { message: "read timed out", timed_out: true }) }
-                _drop_rest(self._h)
-                self._shutdown_stream()
-                return .err(WsError { message: "read timed out in the middle of a message" })
-            }
-            continue
+        if op == 9 {
+            let mask = _random(4)
+            if mask.len() == 4 { _pong(self._h, _build_frame(10, payload, if self._is_client { .some(mask) } else { .none })) }
         }
+        // Somebody who sends these, or parts of a message with nothing in them, must not hold up the caller.
+        if (is_control || (plen == 0 && !fin)) && _late(self._h) {
+            if is_control && frag_op == 0 { return .err(WsError { message: "read timed out", timed_out: true }) }
+            _drop_rest(self._h)
+            self._shutdown_stream()
+            return .err(WsError { message: "read timed out in the middle of a message" })
+        }
+        if is_control { continue }
 
         // Data frame: continuation (0), text (1), or binary (2).
         if frag_op == 0 {

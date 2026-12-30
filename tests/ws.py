@@ -146,8 +146,14 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             ended.set("${end} ${sender.join()} ${closer.join()}")
             .ok
         })
-        ["bye"] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
+        ["impatient"] => ws.accept(req, |socket| {
+            socket.set_timeout(0.35)?
+            ended.set("${socket.receive()}")
+            .ok
+        })
+        ["bye"] | ["bye", _] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
             socket.close(1000, "done")?
+            if req.path == "/bye/late" { time.sleep(0.6) }
             ended.set("${socket.receive()}")
             .ok
         })
@@ -1042,9 +1048,9 @@ def test_long_handler_at_the_stop(server_bin: str):
 
 def closing(port):
     """The server sends 32,000,000 bytes and closes when the first ones have come."""
-    s = ws_handshake(port, "/closing")[0]
+    s, *_, first = ws_handshake(port, "/closing")  # The first bytes can come with the reply.
     s.settimeout(10)
-    first = s.recv(1000)
+    first = first or s.recv(1000)
     s.sendall(build_frame(1, b"go", mask_key=b"abcd"))
     return s, first
 
@@ -1090,17 +1096,17 @@ def test_close_behind_a_long_message(server_bin: str):
         assert ended(port, 1) == b".ok(.none) .ok .ok"
         # Nor is somebody who only sends Pings, whether he takes the answers slowly or at once.
         for path, pause in ("/closing", 0.003), ("/bye", 0):
-            s, got = closing(port) if path == "/closing" else (ws_handshake(port, path)[0], b"")
+            s, got = closing(port) if path == "/closing" else ws_handshake(port, path)[::4]
             pings = build_frame(9, b"y" * 125, mask_key=b"abcd") * (100 if pause else 10000)
-            size, closed, tail = len(got), None, b""
+            size, tail = len(got), got[-8:]
             with s:
                 s.settimeout(10)
-                while not closed:
+                while b"\x88\x06\x03\xe8done" not in tail:
                     more = s.recv(65536)
                     assert more, size
                     size += len(more)
-                    if b"\x88\x06\x03\xe8done" in tail + more: closed = time.monotonic()
-                    tail = more[-8:]
+                    tail = tail[-8:] + more
+                closed = time.monotonic()
                 assert path == "/bye" or size >= 32000014, size
                 def flood():
                     with contextlib.suppress(OSError):
@@ -1116,6 +1122,48 @@ def test_close_behind_a_long_message(server_bin: str):
                 assert end == (b".ok(.none) .ok .ok" if pause else b".ok(.none)"), end
                 with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
                 for t in threads: t.join(5)
+
+
+def test_only_messages_are_progress(server_bin: str):
+    """What makes a time limit start again: bytes of a message, however they arrive, and nothing else."""
+    f = lambda op, data=b"", fin=True: build_frame(op, data, fin=fin, mask_key=b"abcd")
+    with run_server(server_bin) as (p, port):
+        def ask(path, parts, pause=0.0):
+            s, *_, got = ws_handshake(port, path)
+            with s, contextlib.suppress(OSError):
+                while path != "/impatient" and len(got) < 8: got += s.recv(8 - len(got))
+                for x in parts:
+                    s.sendall(x)
+                    time.sleep(pause)
+                while s.recv(65536): pass
+            return ended(port, 1)
+        # After a Close as before it, a message that goes on is read to its end. Here it takes longer than the limit.
+        for path in "/bye", "/impatient":
+            assert ask(path, [f(1, b"a", False)] + [f(0, b"b", False)] * 4 + [f(0, b"c")], 0.12) == b'.ok(.some(.text("abbbbc")))', path
+            whole = f(2, b"x" * 40)
+            end = ask(path, [whole[:6]] + [whole[i:i + 8] for i in range(6, len(whole), 8)], 0.12)
+            assert end.startswith(b".ok(.some(.binary([120, "), (path, end)
+        # What had come before the call counts, even if it is more than one read.
+        end = ask("/bye/late", [f(2, b"x" * 64000)])
+        assert end.startswith(b".ok(.some(.binary([120, "), end[:60]
+        # Parts with nothing in them, slowly and in halves, or without a gap.
+        for path, end in ("/bye", b".ok(.none)"), ("/impatient", b".err(read timed out in the middle of a message)"):
+            for first, more, pause in (f(1, b"", False), f(0, b"", False), 0.06), (f(1, b"", False), f(0, b"", False) * 20000, 0):
+                with ws_handshake(port, path)[0] as s:
+                    def flood():
+                        with contextlib.suppress(OSError):
+                            s.sendall(first)
+                            while True:
+                                for x in (more[:2], more[2:]) if pause else (more,):
+                                    s.sendall(x)
+                                    time.sleep(pause)
+                    flooding = threading.Thread(target=flood, daemon=True)
+                    start = time.monotonic()
+                    flooding.start()
+                    assert ended(port, 1.5) == end, (path, pause)
+                    assert time.monotonic() - start > 0.2, (path, pause)
+                    with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
+                    flooding.join(5)
 
 
 def test_one_reply_for_two(server_bin: str):
@@ -1502,6 +1550,7 @@ def main():
 
         test_chat_page(tmp)
         test_one_reply_for_two(server_san)
+        test_only_messages_are_progress(server_rel)
         # These mostly wait.
         with concurrent.futures.ThreadPoolExecutor() as pool:
             waiting = [pool.submit(test_stop_and_10s_cut, server_san),

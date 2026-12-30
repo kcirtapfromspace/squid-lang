@@ -31,9 +31,12 @@ python3 bench/run.py                                    # after any change meant
 - A new rule of the language needs a case in `tests/run` or `tests/errors`, and a line in the guide.
 - A bug gets a test that fails before it is fixed.
 - Every change of design and every review is a round in `docs/duck-log.md`. Append; never edit earlier ones.
-- The one who did not write the code reviews it. Codex's safety filter refused to review v1 (see the log), so
-  other Claude agents did. It refused
-  the second round too; Gemini (Antigravity's `agy`) wrote and reviewed parts of that one.
+- The one who did not write the code reviews it. For Codex, use its own review command with plain instructions:
+  `codex exec --cd DIR --sandbox workspace-write review -o OUT.md - < prompt.txt`, in a worktree with a built
+  `zig-out/bin/squidc`. Its safety filter had refused earlier prompts that spoke of hostile input and memory errors;
+  this one it never refused. Then let it review the fixes too, until it finds nothing (see v1, Round 6).
+- Codex has not seen the compiler's core and the runtime of the first v1 round. Other Claude agents reviewed those,
+  and Gemini (Antigravity's `agy`) wrote and reviewed parts of the second round.
 
 ## Next
 
