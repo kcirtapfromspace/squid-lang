@@ -103,7 +103,7 @@ A wrong "proved" is the worst thing it can do, so there is a program that tries 
   found nothing.
 - Would it notice? We planted 19 mistakes in the prover, one at a time, such as "an index may be the length" or
   "`break` changes nothing". 18 are caught within 100 programs. The one that is not, about `mut` arguments of
-  functions that are held in a variable, is covered by `tests/prove.py`.
+  functions that call themselves, had no test at all before we looked; now `tests/prove.py` catches it.
 - `tests/prove.py`: 47 functions where everything must be proved, and 95 checks that must stay open, each with an
   input that makes it fail.
 - Codex went through the walk and each rule of the kernel as a reviewer who trusts nothing, and found two ways
