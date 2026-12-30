@@ -180,7 +180,9 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     let out = codegen.generate(mut s, options)
     let libs = out.libs
     let names = out.names
-    let code = library.runtime("squid.h").unwrap() + no_include(library.runtime("squid.c").unwrap())
+    let code = library.runtime("squid.h").unwrap()
+    if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
+    code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
     let modules = ""
     for m in s.modules {
@@ -216,7 +218,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
         flags = wcc.argv
     } else {
         cc = env.get("SQUID_CC") ?? "cc"
-        flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
+        flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
         if !macos() {
             if let .ok(probe) = proc.run([cc, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null"]) && probe.code == 0 {
                 flags.push("-fstack-clash-protection")
@@ -224,7 +226,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
         }
         if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
         if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
-        if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"]) }
+        if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
     }
     if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
     let root = f.s.modules[f.s.root]

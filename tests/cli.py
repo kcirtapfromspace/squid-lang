@@ -161,12 +161,26 @@ fn main() !alloc !io !proc -> Result(i64) {
     check("an error from main", squidc("run", "fails.sq", cwd=tmp, want=1) == "error: no luck\n")
     (tmp / "trap.sq").write_text("fn main() !io !alloc {\n    let xs = [1]\n    print(xs[xs.len()])\n}\n")
     check("a trap", "trap.sq:3:11: trap: index 1 is out of range; the length is 1" in squidc("run", "trap.sq", cwd=tmp, want=134))
+    # Keep every call here so an empty trace cannot satisfy all the optimized fixtures.
+    (tmp / "trace.sq").write_text("""fn walk(n: i64) !panic -> i64 {
+    assert(n != 0)
+    walk(n - 1) + n
+}
+struct Tree { depth: i64 }
+fn Tree.visit(self) !panic -> i64 { walk(self.depth) }
+fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
+""")
+    trace = subprocess.run([SQUIDC, "run", "trace.sq"], cwd=tmp, capture_output=True, text=True,
+                           env=dict(ENV, SQUID_CFLAGS="-O0"), timeout=30)
+    check("recursive trace", trace.returncode == 134 and trace.stderr.splitlines()[1:] == [
+        "  in walk", "  from walk (4,211 times)", "  from Tree.visit", "  from main"], trace.stderr)
     (tmp / "failing.sq").write_text('test "one" { assert_eq(1 + 1, 3) }\ntest "two" { assert(true) }\n')
     out = squidc("test", "failing.sq", cwd=tmp, want=1)
     check("a failing test", "FAIL one" in out and "found:  2" in out and "1 passed, 1 failed" in out, out)
     check("a filter", "1 passed, 0 failed" in squidc("test", "failing.sq", "--filter", "two", cwd=tmp))
     (tmp / "deep.sq").write_text("fn f(n: i64) -> i64 { f(n + 1) + 1 }\nfn main() !io { print(f(0)) }\n")
-    squidc("run", "deep.sq", cwd=tmp, want=-11 if sys.platform != "darwin" else -11)
+    deep = squidc("run", "deep.sq", cwd=tmp, want=-11)
+    check("signal stack trace", "trap: stack overflow" in deep and "  from f (" in deep, deep)
 
     # Fixes.
     (tmp / "fix.sq").write_text('fn add(mut xs: Vec(i64)) { xs.push(1) }\n\nfn main() {\n    let xs = [1];\n    let unused = 2\n    add(xs)\n    print("${xs}")\n}\n')

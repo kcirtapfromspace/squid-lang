@@ -130,6 +130,31 @@ millisecond, on Linux each thread has a timer that counts its processor time. It
 writes the addresses into a file that `profile.zig` reads afterwards, so a program may end in any way.
 `sq_profile_note` counts things other than time; without `SQ_PROFILE` it is nothing.
 
+## Native traps
+
+Only on a trap does `runtime/trace.c` walk the frame pointers. The kernel copies each pair of saved
+registers, so the walk can stop at a bad pointer even on the signal stack. The executable's Mach-O or
+ELF symbols give the C names. The compiler writes a table of those names and their Squid spellings,
+without taking function addresses. The Squid entry point stays separate from the C wrapper. Inlining,
+tail calls and unrolling can remove frames, including recursive ones. Counts are of surviving frames.
+Stripping the local symbols leaves the original diagnostic. The profiler's `#line` marks would still
+need debug information and an external tool to turn return addresses into lines.
+
+On an arm64 Mac, median user CPU time in milliseconds over 16 runs per binary, alternating which
+ran first. The baseline was the compiler before traces. `build` already selects release mode, so the
+first pair used `SQUID_CFLAGS=-O1` to match ordinary `run`. Markdown read 5,000 copies of `full.md`.
+
+| Program | -O1 before | after | --release before | after |
+|---|---:|---:|---:|---:|
+| examples/search | 0.55 | 0.56 | 0.53 | 0.56 |
+| examples/markdown | 19.34 | 19.52 | 17.80 | 17.79 |
+| bench/count | 96.17 | 95.56 | 93.87 | 92.69 |
+| bench/nbody | 315.79 | 309.07 | 212.51 | 213.91 |
+| bench/tree | 259.11 | 260.07 | 241.12 | 243.71 |
+
+The executable for `fn main() {}` grew from 74,352 to 74,688 bytes at -O1 and from 74,384 to
+74,736 in release mode.
+
 ## Locks and the server
 
 `Mutex` and `sqlite.Db` use `SqLock` in `squid.c`: about two threads spin for 40 µs, the others sleep, and

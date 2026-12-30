@@ -1,3 +1,4 @@
 tests/run/trap_order2.sq:2:33: trap: integer overflow
   in count
+  from main
 exit 134

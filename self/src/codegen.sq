@@ -46,6 +46,7 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
         + g.descs
         + "\n"
         + g.bodies
+    if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
     let names = g.names
     s = g.s
@@ -78,6 +79,7 @@ struct Gen {
     const_order: Vec(i64) = []
     libs: HashSet(str) = HashSet.new()
     lines: bool = false
+    trace_names: str = ""
     names: HashMap(str, Name) = HashMap.new()
     n_sites: i64 = 0
     n_lambdas: i64 = 0
@@ -738,10 +740,10 @@ fn Gen.thunk(mut self, id: i64) !alloc !panic -> str {
     name
 }
 
-fn Gen.body(mut self, b: tir.Body, header: str, prologue: str) !alloc !panic {
+fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool) !alloc !panic {
     let f = Fun { body: b, ret: b.ret, at: b.body.span }
     f.set_body(b)
-    if self.lines { self.note(b, header) }
+    if self.lines || self.s.target == .native { self.note(b, header, panic_above) }
     f.w += prologue
     for p in b.params {
         let l = b.locals[p]
@@ -788,7 +790,7 @@ fn Gen.line_mark(self, at: tree.Span) !alloc -> str {
 }
 
 /// Notes what the C function that starts with `header` is in the program.
-fn Gen.note(mut self, b: tir.Body, header: str) !alloc !panic {
+fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic {
     let end = header.find("(").unwrap()
     let start = 0
     let i = end
@@ -800,6 +802,8 @@ fn Gen.note(mut self, b: tir.Body, header: str) !alloc !panic {
             break
         }
     }
+    if !panic_above { self.trace_names += "    {" + c_string(header[start..end]) + ", " + c_string(b.name) + "},\n" }
+    if !self.lines { return }
     let at = b.body.span
     let path = self.s.diags.files[at.file].path
     let text = if header.byte(start) == 'l' { "closure in ${b.name}" } else { b.name }
@@ -855,7 +859,11 @@ fn Gen.drain(mut self) !alloc !panic {
         let rc = self.ret_type(b.ret)
         let sym = self.symbol(id)
         let ps = self.param_list(b, "")
-        self.body(b, "static ${noreturn}${rc} ${sym}(${ps})", "")
+        // Keep the Squid entry point visible even when everything else inlines.
+        let entry = if self.s.target == .native && self.s.main == .some(inst.func) { "SQ_ENTRY " } else { "" }
+        // Core's assert, unwrap and expect already blame their caller via sq_site.
+        let panic_above = f.module == 0 && f.effects & types.effect("panic").unwrap() != 0
+        self.body(b, "static ${entry}${noreturn}${rc} ${sym}(${ps})", "", panic_above)
     }
 }
 
@@ -2913,7 +2921,7 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     let named = b
     named.name = self.body.name
     if b.captures.is_empty() {
-        g.body(named, header, "    (void)e;\n")
+        g.body(named, header, "    (void)e;\n", false)
         return plain(n.ty, "((SqFn){(void (*)(void))l${id}, 0})")
     }
     let fs = ""
@@ -2928,7 +2936,7 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     g.decls += "struct L${id} { SqEnv e;${fs} };\n"
     g.protos += "static void drop_L${id}(void *, const SqType *);\n"
     g.bodies += "static void drop_L${id}(void *p, const SqType *t SQ_UNUSED) { struct L${id} *env = p;${drops} free(env); }\n"
-    g.body(named, header, "    struct L${id} *env = (struct L${id} *)e;\n    (void)env;\n")
+    g.body(named, header, "    struct L${id} *env = (struct L${id} *)e;\n    (void)env;\n", false)
     let env = self.temp()
     self.line(g, "struct L${id} *${env} = sq_alloc(sizeof *${env});")
     self.line(g, "${env}->e.h.rc = 1; ${env}->e.drop = drop_L${id};")
