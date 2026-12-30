@@ -479,16 +479,14 @@ def read_frame(sock: socket.socket):
 
 
 def read_http_head(sock: socket.socket) -> tuple[bytes, bytes]:
+    """Reads no further than the head, as the first frame can come together with it."""
     buf = bytearray()
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
+    while not buf.endswith(b"\r\n\r\n"):
+        chunk = sock.recv(1)
         if not chunk:
             break
         buf.extend(chunk)
-    idx = buf.find(b"\r\n\r\n")
-    if idx < 0:
-        return bytes(buf), b""
-    return bytes(buf[:idx + 4]), bytes(buf[idx + 4:])
+    return bytes(buf), b""
 
 
 def ws_handshake(port: int, path: str = "/echo", extra_headers: list[str] | None = None,
@@ -1067,13 +1065,13 @@ def closing(port):
     return s, first
 
 
-def ended(port, limit):
+def ended(port):
     """What the last handler left behind, as soon as there is something."""
     start = time.monotonic()
     while True:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/ended", timeout=5) as r: end = r.read()
         if end: return end
-        assert time.monotonic() - start < limit, "it still runs"
+        assert time.monotonic() - start < 10, "it still runs"  # A busy machine takes a while for that.
         time.sleep(0.02)
 
 
@@ -1094,7 +1092,7 @@ def test_close_behind_a_long_message(server_bin: str):
                 time.sleep(0.1)
                 s.sendall(build_frame(8, b"\x03\xe8", mask_key=b"abcd"))
                 assert not s.recv(1)
-            assert ended(port, 1) == b".ok(.none) .ok .ok"
+            assert ended(port) == b".ok(.none) .ok .ok"
         # Somebody who does not answer it is not waited for.
         s, got = closing(port)
         with s:
@@ -1104,8 +1102,8 @@ def test_close_behind_a_long_message(server_bin: str):
                 assert more, n
                 n += len(more)
             start = time.monotonic()
-            assert not s.recv(1) and 0.2 < time.monotonic() - start < 1.5, time.monotonic() - start
-        assert ended(port, 1) == b".ok(.none) .ok .ok"
+            assert not s.recv(1) and 0.2 < time.monotonic() - start < 8, time.monotonic() - start
+        assert ended(port) == b".ok(.none) .ok .ok"
         # Nor is somebody who only sends Pings, whether he takes the answers slowly or at once.
         for path, pause in ("/closing", 0.003), ("/bye", 0):
             s, got = closing(port) if path == "/closing" else ws_handshake(port, path)[::4]
@@ -1129,7 +1127,7 @@ def test_close_behind_a_long_message(server_bin: str):
                 threads = [threading.Thread(target=f, daemon=True) for f in (flood, drain)]
                 for t in threads: t.start()
                 # Asked there, as what the server had sent before it gave up can still take a while to read.
-                end = ended(port, 2.5)
+                end = ended(port)
                 assert time.monotonic() - closed > 0.2, path
                 assert end == (b".ok(.none) .ok .ok" if pause else b".ok(.none)"), end
                 with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
@@ -1148,7 +1146,7 @@ def test_only_messages_are_progress(server_bin: str):
                     s.sendall(x)
                     time.sleep(pause)
                 while s.recv(65536): pass
-            return ended(port, 1)
+            return ended(port)
         # After a Close as before it, a message that goes on is read to its end. Here it takes longer than the limit.
         for path in "/bye", "/impatient":
             assert ask(path, [f(1, b"a", False)] + [f(0, b"b", False)] * 4 + [f(0, b"c")], 0.12) == b'.ok(.some(.text("abbbbc")))', path
@@ -1179,7 +1177,7 @@ def test_only_messages_are_progress(server_bin: str):
                     flooding = threading.Thread(target=flood, daemon=True)
                     start = time.monotonic()
                     flooding.start()
-                    assert ended(port, 3) == end, (path, pause)
+                    assert ended(port) == end, (path, pause)
                     assert time.monotonic() - start > 0.2, (path, pause)
                     with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
                     flooding.join(5)

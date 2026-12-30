@@ -18875,3 +18875,63 @@ All 13 suites pass on the Mac. On Linux, the same with clang, and with gcc those
 - That the last fixes cost no speed comes from seven pairs in changing order: 181 and 181 at `/healthz` with 64 connections,
   188 before and 183 after with 16. Single runs went from 125 to 241, so a loss of a few percent would not show.
 - Both fuzzers ran 1,500 new programs each on the final compiler, without a difference.
+
+## v1, Round 6: Codex reviews Round 5 (2026-12-29)
+
+The review that Round 5 still owed. Codex read `dfd58a3..c90852f` in four runs, one each for the server, WebSockets,
+PostgreSQL, and WebAssembly with the profiler. Each had its own worktree and could build and run programs.
+
+It did not refuse this time. We used Codex's own command for reviews (`codex exec … review`) with plain
+instructions: read the changes, look for bugs, confirm them with a program. Codex has not seen the compiler's core
+and the runtime of Round 2; that review is still owed.
+
+### What it found: 22
+
+| | |
+| --- | --- |
+| Server, 3 | A handler could still begin after the ten seconds of a stop; one reply given to two requests took over both connections; WebSockets were not cut in time while a handler ran on |
+| WebSockets, 7 | The page of `examples/chat.sq` was no valid JavaScript; whoever closed could wait for ever behind a message that nobody took; a Close could be lost; Pings after our Close were not answered; a wrong order of fragments was noticed only after the payload; limits for the head of a reply that were not checked when its end had come |
+| PostgreSQL, 4 | A statement that failed inside a function could run twice; `''` and continued lines in `E'…'`; more than 64 own types in one result; notifications that nobody reads piled up |
+| WebAssembly and profiler, 8 | for a JSON text above 1 GB the first guess of the memory needed was too much for 32 bits; `pub extern fn` broke the web target; a program that sounds like wasmtime was held back; memory of `std/rand` and of handles was missing in the profile, copies were reported that nobody can avoid; folded stacks were not scaled; programs without `-pie` on Linux had no names |
+
+All were real. Each was reproduced or read in the code first. The new tests fail on the old compiler; where one test
+has several new cases, that was seen for the first of them or with a small program. Three points have no test of
+their own: the JSON text (it takes 1.2 GB; by hand, "out of memory" before, read now), the notifications (6,000 of
+them left 61 MB before, 14 MB now), and the memory of handles in the profile.
+
+Gemini had asked for the opposite in one point, no Pong after a Close. RFC 6455, 5.5.2 and 5.5.3, agrees with Codex:
+only data is forbidden then, and a Ping is answered until the other side's Close has come.
+
+### Then it reviewed the fixes, seven times
+
+| Look | Found | What |
+| --- | ---: | --- |
+| 2nd | 4 | Three were new, made by the fixes. The time for the answer to a Close ran while a message was still on its way, and cut it off |
+| 3rd | 3 | Pongs after the Close extended that time without end |
+| 4th | 3 | Pings without a gap kept `receive` from ever looking at the time |
+| 5th | 4 | So did empty parts of a message; and message bytes that came together with their head did not count |
+| 6th | 3 | More than 16 KB waiting for a program that calls `receive` late |
+| 7th | 2 | An exemption for that began anew with each call |
+| 8th | 2 | A message that comes a moment too late can still be delivered |
+
+The last two are left as they are. The limit is there so that nobody waits for ever, and it does that;
+docs/internals.md had promised more, and does not any more.
+
+### What we take from it
+
+- **Three patches in the same place mean that the rule is missing.** The first four fixes each dealt with one way to
+  outrun the limit. It got better once the rule was written down (docs/internals.md) and decided in one function,
+  `ws_close_over`.
+- **A fix is new code.** Seven of the first ten findings after the first round were in lines that were an hour old.
+- **Tests that pass on the old code prove nothing.** Two of the new ones did at first; the client was too slow to
+  cause the problem. Another read the result of the case before it.
+- **Look at the whole output.** One commit went in with a WebSocket test failing, as only the last line was shown.
+  It was the test, which insisted on that exact line; it might not have been.
+- A test for PostgreSQL connected as soon as the port was open, which is before the server is ready. It failed once
+  in Linux under load, and `psql` fails there in the same way.
+- The first frame of a server can arrive together with its reply to the handshake. A helper of the WebSocket tests
+  threw it away, which showed only on a machine that was very busy.
+
+On the final code all suites pass on the Mac and on Linux, with clang and gcc, except that the server's speed test missed
+its minimum while another program used every processor. On the quiet Mac that test passes. Old and new in turns gave
+103,000 and 187,000 requests a second before, 115,000 and 170,000 after: no difference beyond the scatter.
