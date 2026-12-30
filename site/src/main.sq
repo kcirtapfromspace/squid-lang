@@ -11,6 +11,7 @@ import "./home"
 import "./hot"
 import "./library"
 import "./markdown"
+import "./record"
 import "./server"
 
 const ORIGIN = "https://squid-lang.org"
@@ -95,7 +96,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    art.write(out)?
+    art.write(root, out)?
     site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
     site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
@@ -114,6 +115,8 @@ fn main() !alloc !io !fs !proc !thread !net !time !rand !panic -> Result(unit) {
     let root = if fs.exists("site/templates/doc.html") { "site" } else { "." }
     match env.args() {
         ["build"] => build(root)
+        ["record"] => record.write(root, .none)
+        ["record", name] => record.write(root, .some(name))
         ["serve"] => server.serve(root, .none)
         ["dev"] => dev.run(root)
         ["hot"] => {
@@ -121,6 +124,6 @@ fn main() !alloc !io !fs !proc !thread !net !time !rand !panic -> Result(unit) {
             let _ = task.spawn(|| dev.watch(root, board, build))
             server.serve(root, .some(board))
         }
-        _ => .err(error("usage: squidc run site -- build|serve|dev"))
+        _ => .err(error("usage: squidc run site -- build|serve|dev|record [NAME]"))
     }
 }

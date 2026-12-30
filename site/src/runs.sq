@@ -1,0 +1,236 @@
+//! What the recorded runs in record/ look like. Nothing here is made up: a picture moves at the pace of the program,
+//! or says that it does not.
+import "std/fs"
+import "std/html"
+import "./space"
+
+fn number(text: str) -> f64 { text.to_f64() ?? 0.0 }
+
+fn percent(x: f64) !alloc -> str { "${(x * 100.0).to_fixed(2)}%" }
+
+// ---- many threads, one picture
+
+/// How long the picture stays before it is painted again.
+const LOOP: f64 = 16.0
+
+pub struct Painting { workers: str, took: f64, svg: str }
+
+/// One picture for every number of threads. A cell opens at the moment at which its thread was done with it.
+pub fn paintings(recorded: str) !alloc -> Vec(Painting) {
+    let out: Vec(Painting) = []
+    for workers in ["1", "4", "16"] {
+        let groups: HashMap(str, str) = HashMap.new()
+        let last = 0.0
+        for line in recorded.lines() {
+            let [run, cell, by, micro, value] = line.words() else { continue }
+            if run != workers { continue }
+            let at = number(micro) / 1e6
+            last = max(last, at)
+            // The ones that take long are inside the set.
+            let open = 1.4 + 8.2 * space.smooth(1.5, 7.4, max(number(value), 1.0).ln())
+            let i = cell.to_i64() ?? 0
+            // Cells that opened within a frame of each other, by the same colour and alike in size, share a path.
+            let key = "${(at * 25.0).floor().to_i64()} ${(by.to_i64() ?? 0) % 4} ${(open * 1.5).round().to_i64()}"
+            groups[key] = (groups.get(key) ?? "") + "M${i % 48 * 10 + 5} ${i / 48 * 10 + 5}h0"
+        }
+        let cells = ""
+        for key, shape in groups {
+            let [tick, by, open] = key.words() else { continue }
+            cells += "<path class=\"c${by}\" style=\"animation-delay:${(number(tick) / 25.0).to_fixed(2)}s;--w:${(number(open) / 1.5).to_fixed(1)}\" d=\"${shape}\"/>"
+        }
+        let svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 280"><style>
+            path{fill:none;stroke-linecap:round;stroke-width:var(--w);animation:open ${LOOP}s both infinite}.c0{stroke:#f6f8f6}.c1{stroke:#24123a}.c2{stroke:#ffcf5c}.c3{stroke:#8d0f3a}
+            @keyframes open{0%{stroke-width:0}1%{stroke-width:12}2.5%,95%{stroke-width:var(--w)}98%,to{stroke-width:0}}
+            @media (prefers-reduced-motion:reduce){path{animation:none}}</style>${cells}</svg>
+            """
+        out.push(Painting { workers, took: last, svg })
+    }
+    out
+}
+
+// ---- a pattern that hangs others
+
+/// A bar that grows for as long as the program took: one cell for a fiftieth of a second.
+fn growing(seconds: f64, class: str) !alloc -> str {
+    let each = 0.02
+    let count = (seconds / each).round().to_i64()
+    let columns = ""
+    for x in 0..(count + 2) / 3 {
+        let shape = ""
+        for i in x * 3..min(x * 3 + 3, count) { shape += "M${x * 12 + if i % 3 == 1 { 13 } else { 7 }} ${7 + (i % 3) * 11}h0" }
+        columns += "<path style=\"animation-delay:${((x * 3).to_f64() * each).to_fixed(2)}s\" d=\"${shape}\"/>"
+    }
+    let long = (count + 2) / 3 * 12 + 8
+    "<svg class=\"bar grows ${class}\" style=\"--share:1\" viewBox=\"0 0 ${long} 36\" width=\"${long}\" height=\"36\" aria-hidden=\"true\">${columns}</svg>"
+}
+
+/// How long the text of `letters` letters took, in seconds.
+fn took(recorded: str, letters: str) !alloc -> f64 {
+    let line = recorded.lines().find(|l| l.starts_with(letters + " ")) ?? "0 0"
+    number(line.words()[1]) / 1e9
+}
+
+pub fn race(root: str) !alloc !fs -> Result(str) {
+    let out = ""
+    for who in ["Squid,hang,squid", "Node,hang.mjs,other", "Python,hang.py,other"] {
+        let [name, file, class] = who.split(",") else { continue }
+        let seconds = took(fs.read_text("${root}/record/${file}.txt")?, "28")
+        let shown = if seconds < 0.001 { "${(seconds * 1e6).to_fixed(1)} µs" } else { "${seconds.to_fixed(1)} s" }
+        out += "<p class=\"row\"><b>${name}</b><span class=\"track\">${if seconds < 0.001 { "" } else { growing(seconds, class) }}<em style=\"--at:${seconds.to_fixed(2)}s\">${shown}</em></span></p>\n"
+    }
+    .ok(out)
+}
+
+// ---- a run of the watcher
+
+struct Call { name: str, about: str, depth: i64, from: i64, to: i64 = 0, result: str = "" }
+
+struct Run { name: str, calls: Vec(Call), steps: i64 = 0 }
+
+fn runs(recorded: str) !alloc -> Vec(Run) {
+    let all: Vec(Run) = []
+    let open: Vec(i64) = []
+    for line in recorded.lines() {
+        if let .some(name) = line.strip_prefix("= ") {
+            all.push(Run { name, calls: [] })
+            open = []
+            continue
+        }
+        let n = all.len() - 1
+        let step = all[n].steps
+        if let .some(rest) = line.strip_prefix("> ") {
+            let .some(call) = rest.split_once(" ") else { continue }
+            open.push(all[n].calls.len())
+            all[n].calls.push(Call { name: call.before, about: call.after, depth: open.len() - 1, from: step })
+            all[n].steps += 1
+        } else if let .some(rest) = line.strip_prefix("< ") {
+            let .some(end) = rest.split_once(" ") else { continue }
+            let .some(i) = open.pop() else { continue }
+            all[n].calls[i].to = step
+            all[n].calls[i].result = end.after
+            all[n].steps += 1
+        }
+    }
+    all
+}
+
+pub struct Watcher { logs: str, motion: str }
+
+/// The calls of every run as text that appears line by line, and the rules that open the cells of a function while it runs.
+pub fn watcher(recorded: str) !alloc -> Watcher {
+    let logs = ""
+    let motion = ""
+    for r, run in runs(recorded) {
+        let total = (run.steps + 6).to_f64()
+        let seconds = (total * 0.62).to_fixed(1)
+        let at = |step: i64| percent(step.to_f64() / total)
+        let end = percent(1.0 - 0.6 / total)
+        let on: HashMap(str, str) = HashMap.new()
+        logs += "<pre class=\"log panel p${r + 1}\">"
+        for i, c in run.calls {
+            let id = "r${r}c${i}"
+            let bad = c.result.starts_with("error")
+            logs += "<span style=\"animation:${id} ${seconds}s infinite\">${"  ".repeat(c.depth)}<b>${c.name}</b> ${html.escape(c.about)}<i class=\"${if bad { "bad" } else { "good" }}\" style=\"animation:${id}r ${seconds}s infinite\">${html.escape(c.result)}</i></span>\n"
+            for part in ["${id} ${at(c.from)}", "${id}r ${at(c.to)}"] {
+                let [name, start] = part.words() else { continue }
+                motion += "@keyframes ${name}{0%,${start}{opacity:0;animation-timing-function:step-end}${percent(number(start[..start.len() - 1]) / 100.0 + 0.0001)},${end}{opacity:1}to{opacity:0}}"
+            }
+            let near = percent(c.from.to_f64() / total + 0.012)
+            let gone = percent(c.to.to_f64() / total + 0.012)
+            on[c.name] = (on.get(c.name) ?? "") + "${at(c.from)}{transform:scale(.3);background-color:var(--rest)}${near},${at(c.to)}{transform:scale(1.12);background-color:var(--on)}${gone}{transform:scale(.3);background-color:var(--rest)}"
+        }
+        logs += "</pre>\n"
+        for name, frames in on {
+            motion += "@keyframes r${r}-${name}{0%{transform:scale(.3);background-color:var(--rest)}${frames}to{transform:scale(.3);background-color:var(--rest)}}"
+            motion += "#r${r}:checked~.signatures .f-${name}{--run:r${r}-${name};--long:${seconds}s}"
+        }
+    }
+    Watcher { logs, motion }
+}
+
+// ---- where the time goes
+
+/// Names of the runtime and the system.
+const LOW = ["sq", "system call", "malloc", "posix", "_"]
+
+struct Frame { name: str, weight: f64 = 0.0, parts: Vec(Frame) = [] }
+
+fn Frame.add(mut self: Frame, way: Vec(str), weight: f64) !alloc {
+    self.weight += weight
+    // A function that calls itself is one frame, however deep it goes.
+    let rest = way
+    while !rest.is_empty() && rest[0] == self.name { rest = rest[1..] }
+    if rest.is_empty() { return }
+    let i = self.parts.position(|p| p.name == rest[0]) ?? self.parts.len()
+    if i == self.parts.len() { self.parts.push(Frame { name: rest[0] }) }
+    self.parts[i].add(rest[1..], weight)
+}
+
+fn Frame.sorted(self: Frame) !alloc -> Vec(Frame) {
+    let parts = self.parts
+    parts.sort_by(|a, b| a.weight > b.weight)
+    parts
+}
+
+fn Frame.draw(self: Frame, left: f64, depth: i64, total: f64) !alloc -> str {
+    let wide = self.weight / total
+    if wide < 0.004 || depth > 11 { return "" }
+    let hue = if LOW.any(|w| self.name.starts_with(w)) { "low" } else { "h${self.name.len() % 3}" }
+    let out = "<span class=\"${hue}\" style=\"left:${percent(left)};width:${percent(wide)};top:calc(${depth}*var(--step));--k:${depth}\" title=\"${html.escape(self.name)}, ${percent(wide)}\">${if wide > 0.05 || wide > 0.012 + 0.007 * self.name.len().to_f64() { html.escape(self.name) } else { "" }}</span>\n"
+    let x = left
+    for p in self.sorted() {
+        out += p.draw(x, depth + 1, total)
+        x += p.weight / total
+    }
+    out
+}
+
+/// Every function as wide as its share of the time, below the one that called it.
+pub fn flame(folded: str) !alloc -> str {
+    let root = Frame { name: "" }
+    for line in folded.lines() {
+        // Names have spaces, the number is what comes after the last one.
+        let words = line.split(" ")
+        let .some(weight) = words.pop() else { continue }
+        root.add(words.join(" ").split(";"), number(weight))
+    }
+    root.sorted().map(|p| p.draw(0.0, 0, root.weight)).join("")
+}
+
+/// Builds that are profiled for the picture; one is too short for a good one.
+pub const BUILDS: i64 = 10
+
+/// Seconds that the profile saw.
+pub fn seconds(folded: str) !alloc -> f64 {
+    let sum = 0.0
+    for line in folded.lines() { sum += number(line.split(" ").last() ?? "") }
+    sum / 1e6
+}
+
+pub fn parts(root: str) !alloc !fs -> Result(HashMap(str, str)) {
+    let out: HashMap(str, str) = HashMap.new()
+    let w = watcher(fs.read_text(root + "/record/watcher.txt")?)
+    out["logs"] = w.logs
+    out["motion"] = w.motion
+    out["race"] = race(root)?
+    let folded = fs.read_text(root + "/record/profile.txt")?
+    out["flame"] = flame(folded)
+    out["flame_seconds"] = (seconds(folded) / BUILDS.to_f64()).to_fixed(2)
+    let figures = ""
+    for p in paintings(fs.read_text(root + "/record/threads.txt")?) {
+        figures += "<figure><img src=\"/threads-${p.workers}.svg\" alt=\"The Mandelbrot set in cells, painted by ${p.workers} thread${if p.workers == "1" { "" } else { "s" }}\" width=\"480\" height=\"280\"><figcaption><b>${p.took.to_fixed(1)} s</b> ${if p.workers == "1" { "one thread" } else { "${p.workers} threads" }}</figcaption></figure>\n"
+    }
+    out["paintings"] = figures
+    .ok(out)
+}
+
+test "a recorded run" {
+    let r = runs("= good\n> a 1\n> b 2 3\n< b ok\n< a error: no\nerror: no\n")
+    assert_eq(r[0].calls.map(|c| "${c.depth}${c.name}(${c.about})${c.from}-${c.to} ${c.result}"), ["0a(1)0-3 error: no", "1b(2 3)1-2 ok"])
+}
+
+test "a flame has a frame for every caller" {
+    assert_eq(seconds("main;a 500000\nmain;b;b;b 1500000\n"), 2.0)
+    assert_eq(flame("main;a 1\nmain;b;b;b 3\n").split("title").len(), 4)
+}

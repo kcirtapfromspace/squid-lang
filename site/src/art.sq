@@ -2,6 +2,7 @@
 import "std/fs"
 import "./pen"
 import "./pictures"
+import "./runs"
 import "./truetype"
 
 /// One font with all weights and widths: a thin one, and how its points move towards three others.
@@ -19,9 +20,9 @@ fn sans() !alloc !panic -> Vec(u8) {
 }
 
 /// The grounds of the front page.
-const GROUNDS = ["ink 24123a", "yellow eaa31c", "red c3174f", "deep 0c0a1f", "pearl f6f8f6", "ground dfe6e7"]
+const GROUNDS = ["ink 24123a", "yellow eaa31c", "red c3174f", "deep 0c0a1f", "pearl f6f8f6", "ground dfe6e7", "teal 1fa59a"]
 
-pub fn write(out: str) !fs !alloc !panic -> Result(unit) {
+pub fn write(root: str, out: str) !fs !alloc !panic -> Result(unit) {
     let mono = truetype.Face { family: "Loligo Mono", style: "Regular", weight: 400, cut: pen.Cut { weight: 80.0, mono: true } }
     fs.write(out + "/loligo.ttf", sans())?
     fs.write(out + "/loligo-mono.ttf", truetype.font(mono))?
@@ -30,6 +31,7 @@ pub fn write(out: str) !fs !alloc !panic -> Result(unit) {
     fs.write_text(out + "/eye.svg", pictures.eye())?
     fs.write_text(out + "/division.svg", pictures.division())?
     fs.write_text(out + "/shoal.svg", pictures.shoal())?
+    for p in runs.paintings(fs.read_text(root + "/record/threads.txt")?) { fs.write_text("${out}/threads-${p.workers}.svg", p.svg)? }
     for ground in GROUNDS {
         let [name, colour] = ground.words() else { continue }
         fs.write_text("${out}/edge-${name}.svg", pictures.border("#" + colour))?

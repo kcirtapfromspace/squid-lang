@@ -10,6 +10,7 @@
 <link rel="preload" href="/loligo.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/home.css">
+<style>{{part:motion}}</style>
 </head>
 <body>
 
@@ -42,11 +43,16 @@
 <p>You rarely type them. <code>squidc fix</code> writes the effects, and you read them in a review.</p>
 </div>
 </div>
-<div class="wide fx">
+<div class="wide fx tabs">
 <ul class="legend">
 {{part:legend}}</ul>
+<input type="radio" name="run" id="r0" checked><label for="r0">Two flights</label>
+<input type="radio" name="run" id="r1"><label for="r1">A broken line</label>
+<input type="radio" name="run" id="r2"><label for="r2">Nobody answers</label>
 <ul class="signatures">
 {{part:signatures}}</ul>
+<div class="logs">{{part:logs}}
+<p class="small">A real run of this program, slowed down. A cell opens while its function runs. Errors are values: they go back up the way they came, and what comes after them never starts.</p></div>
 </div>
 </section>
 
@@ -74,6 +80,20 @@
 </div>
 </section>
 
+<section class="band teal" id="threads">
+<div class="wide two">
+<div>
+<h2><span>Many threads,</span> <span>one picture</span></h2>
+</div>
+<div>
+<p>Threads cannot change each other's data, because everything is a value. They send copies through channels. Here every thread takes the next cell until none is left, and the pictures fill at the pace of the real runs.</p>
+</div>
+</div>
+<div class="wide paintings">{{part:paintings}}</div>
+<div class="wide pair"><pre>{{code:record/threads.sq#work}}</pre>
+<pre>{{code:record/threads.sq#run}}</pre></div>
+</section>
+
 <section class="band ground" id="speed">
 <div class="wide two">
 <div>
@@ -86,6 +106,7 @@
 <div class="wide tabs">
 <input type="radio" name="speed" id="s1" checked><label for="s1">Requests a second</label>
 <input type="radio" name="speed" id="s2"><label for="s2">Building</label>
+<input type="radio" name="speed" id="s3"><label for="s3">A nasty pattern</label>
 <div class="panel p1">
 {{part:requests}}
 <p class="small">One cell is 1,000 requests. 16 connections, on a MacBook that also ran the clients; medians of five rounds.</p>
@@ -93,6 +114,11 @@
 <div class="panel p2">
 {{part:building}}
 <p class="small">One cell is a twentieth of a second, or of a megabyte. Squid's program uses the system's libcurl and SQLite; Blood's carries its own.</p>
+</div>
+<div class="panel p3">
+<h3>Does <code>^(a+)+$</code> match 28 a's and an exclamation mark?</h3>
+{{part:race}}
+<p class="small">You are watching it in real time. One cell is a fiftieth of a second. One letter more doubles the time in Node and Python. Squid's <code>std/regex</code> reads every letter once, whatever the pattern.</p>
 </div>
 <p class="small"><a href="/compare/">The whole comparison</a>, with what Blood has and Squid does not.</p>
 </div>
@@ -141,6 +167,19 @@
 </div>
 <div class="wide plans">{{part:plans}}</div>
 <div class="wide glyphs" aria-hidden="true">{{part:glyphs}}</div>
+</section>
+
+<section class="band ink" id="time">
+<div class="wide two">
+<div>
+<h2><span>Where this</span> <span>page's time</span> <span>goes</span></h2>
+</div>
+<div>
+<p>The program that makes this page needs {{part:flame_seconds}} seconds, and <code>squidc profile site -- build</code> tells where they go. A bar is a function, as wide as its share, and it hangs from the one that called it. Teal is the runtime and the system.</p>
+<p>The profiler comes with the compiler, reads names and lines of your Squid code, and counts memory too.</p>
+</div>
+</div>
+<div class="wide scroll"><div class="flame">{{part:flame}}</div></div>
 </section>
 
 <section class="band pearl" id="who">

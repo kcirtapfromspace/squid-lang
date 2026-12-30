@@ -2,16 +2,12 @@
 //! build of the site shows the same runs. For a quiet computer.
 import "std/env"
 import "std/fs"
+import "std/path"
 import "std/proc"
-
-fn run(args: Vec(str)) !alloc !proc -> Result(str) {
-    let r = proc.run(args)?
-    if r.code != 0 { return .err(error("${args.join(" ")}: ${str.from_utf8_lossy(r.err)}${r.text()}")) }
-    .ok(r.text())
-}
+import "./runs"
 
 /// The functions whose calls are written down, with what is worth showing of their arguments.
-const WATCHED = ["parse line", "load path", "keep flight", "tell flight", "watch path"]
+const WATCHED = ["parse line", "load path", "keep flight.callsign", "tell flight.callsign", "watch path"]
 
 /// The program, with every watched function inside another that says when it starts and how it ends.
 fn traced(code: str) !alloc -> str {
@@ -26,21 +22,20 @@ fn traced(code: str) !alloc -> str {
         let head = line.split(" {")[0]
         let names = head.split("(")[1].split(")")[0].split(", ").map(|p| p.split(":")[0]).join(", ")
         out += "${head} {\n    eprint(\"> ${name} \${${shown}}\")\n    let r = ${name}_(${names})\n"
-        out += "    eprint(\"< ${name} \${if let .err(e) = r { \"error \${e}\" } else { \"ok\" }}\")\n    r\n}\n"
+        out += "    eprint(\"< ${name} \${if let .err(e) = r { \"error: \${e}\" } else { \"ok\" }}\")\n    r\n}\n\n"
         out += line.replace("fn ${name}(", "fn ${name}_(") + "\n"
     }
-    out.replace("60.0", "0.1").replace("https://example.com", "http://127.0.0.1:\${env.get(\"TO\") ?? \"\"}").replace("import \"std/time\"", "import \"std/time\"\nimport \"std/env\"\nimport \"std/task\"") + STAGE
+    out = out.replace("60.0", "0.1").replace("https://example.com", "http://127.0.0.1:\${env.get(\"TO\") ?? \"\"}")
+    "import \"std/env\"\nimport \"std/task\"\n" + out + STAGE
 }
 
-/// What the program meets: a file, a database, and a server that hears of the flights, or none.
+/// What the program meets: a file, a database, and a server that hears of the flights. The file goes with the last.
 const STAGE = """
 
-    fn main() !fs !net !db !time !io !alloc !thread -> Result(unit) {
-        let service = http.listen(http.Server { host: "127.0.0.1", port: 0 })?
-        let [exe, what, port] = env.all_args() else { return .err(error("usage")) }
-        print(service.port())
-        let _ = task.spawn(|| service.run(|req| {
-            fs.remove("flights.csv").unwrap_or(unit)
+    fn main() !fs !net !db !time !io !alloc !thread !proc -> Result(unit) {
+        let listener = http.listen(http.Server { host: "127.0.0.1", port: 47613 })?
+        let _ = task.spawn(|| listener.run(|req| {
+            if req.path.ends_with("KLM2") { let _ = fs.remove("flights.csv") }
             http.text(200, "seen")
         }))
         let db = sqlite.memory()?
@@ -49,9 +44,54 @@ const STAGE = """
     }
     """
 
-pub fn write(root: str) !alloc !fs !proc -> Result(unit) {
-    let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
-    let dir = root + "/record/"
-    print(traced(fs.read_text(root + "/code/effects.sq")?))
+fn output(command: proc.Command) !alloc !proc -> Result(proc.Output) {
+    let r = command.run()?
+    if r.code > 1 { return .err(error("${command.program} ${command.args.join(" ")}: ${str.from_utf8_lossy(r.err)}${r.text()}")) }
+    .ok(r)
+}
+
+fn watcher(root: str, exe: str, work: str) !alloc !fs !proc -> Result(str) {
+    let file = work + "/watcher.sq"
+    fs.write_text(file, traced(fs.read_text(root + "/code/effects.sq")?))?
+    let _ = output(proc.Command { program: exe, args: ["fix", file] })?
+    let _ = output(proc.Command { program: exe, args: ["build", file, "-o", work + "/watcher"] })?
+    let good = "BAW1,37000\nKLM2,31000\n"
+    let out = ""
+    for run in ["good", "broken", "alone"] {
+        fs.write_text(work + "/flights.csv", if run == "broken" { "BAW1,37000\nKLM2;31000\n" } else { good })?
+        let command = proc.Command { program: work + "/watcher", cwd: .some(work), timeout: .some(10.0) }
+        command.env["TO"] = if run == "alone" { "9" } else { "47613" }
+        let r = output(command)?
+        out += "= ${run}\n" + str.from_utf8_lossy(r.err)
+    }
+    .ok(out)
+}
+
+/// All runs, or the one that is named. One after the other, as most of them measure time.
+pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io -> Result(unit) {
+    let here = env.cwd() ?? "."
+    let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
+    let work = path.join(here, root + "/build/record")
+    fs.make_dir(work)?
+    for name in ["watcher", "threads", "hang", "hang.py", "hang.mjs", "profile"] {
+        if (only ?? name) != name { continue }
+        let file = "${root}/record/${name}"
+        let text = match name {
+            "watcher" => watcher(root, exe, work)?
+            "profile" => {
+                let all = ""
+                for _ in 0..runs.BUILDS {
+                    let _ = output(proc.Command { program: exe, args: ["profile", root, "--folded", work + "/folded", "--", "build"] })?
+                    all += fs.read_text(work + "/folded")?
+                }
+                all
+            }
+            "hang.py" => output(proc.Command { program: "python3", args: [file] })?.text()
+            "hang.mjs" => output(proc.Command { program: "node", args: [file] })?.text()
+            _ => output(proc.Command { program: exe, args: ["run", file + ".sq"] })?.text()
+        }
+        fs.write_text(file + ".txt", text)?
+        print(name)
+    }
     .ok
 }
