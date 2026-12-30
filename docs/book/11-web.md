@@ -152,7 +152,7 @@ fn main() !io !fs !net !thread !alloc -> Result(unit) {
         _ => http.empty(404)
     }) })
     let ok = http.get("${base}/static/app.css")?
-    let bad = http.get("${base}/static/%2e%2e/secret")?
+    let bad = http.get("${base}/static/..%2fsecret")?
     server.stop()
     job.join()
     print("${ok.status} ${ok.header("content-type") ?? ""} ${ok.text()} / ${bad.status}")
