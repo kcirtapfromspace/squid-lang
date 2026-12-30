@@ -2,13 +2,12 @@
 /// RIFF WAVE (Microsoft Multimedia Programming Interface and Data
 /// Specifications 1.0), PCM and IEEE float. Little endian, interleaved.
 /// No RF64, compressed formats, multiple data chunks or WAVE_FORMAT_EXTENSIBLE.
-/// ```squid
-/// import "std/wav"
-/// fn main() !alloc -> Result(unit) {
-///     let _ = wav.write(wav.Clip { samples: [0.0, 0.5] }, .pcm16)?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/wav"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = wav.write(wav.Clip { samples: [0.0, 0.5] }, .pcm16)?
+///         .ok
+///     }
 
 //! RIFF WAVE and IEEE 754 binary32 and binary64.
 import "std/bytes"

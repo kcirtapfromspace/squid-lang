@@ -1,11 +1,10 @@
 /// Write PDF pages and extract page counts, metadata and text.
-/// ```squid
-/// import "std/pdf"
-/// fn main() !alloc -> Result(unit) {
-///     let _ = pdf.write(pdf.Document { pages: [pdf.Page {}] })?
-///     .ok
-/// }
-/// ```
+///
+///     import "std/pdf"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = pdf.write(pdf.Document { pages: [pdf.Page {}] })?
+///         .ok
+///     }
 ///
 /// Positions are points from the lower left. Text uses WinAnsi or one
 /// embedded TrueType subset. Metadata and links use printable ASCII.

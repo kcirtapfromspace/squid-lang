@@ -56,11 +56,29 @@ def example(path):
             return f"{path}: squidc {command}\n{said}"
 
 
+def comments():
+    """The examples in the comments of the library: indented lines after an empty one. Some are the inside of a function."""
+    for path in sorted((ROOT / "compiler/lib/std").glob("*.sq")):
+        for m in re.finditer(r"^///\n((?:///     .*\n|///\n)*///     .*\n)", path.read_text(), re.M):
+            code = re.sub(r"^///(?:     )?", "", m[1], flags=re.M)
+            if not re.match(r"(import|fn|pub|struct|enum|test|trait)\b", code): code = "fn main() -> Result(unit) {\n" + re.sub("^", "    ", code, flags=re.M) + "}\n"
+            yield path.name, code
+
+
+def comment(tmp, i, name, code):
+    path = Path(tmp) / f"comment{i}.sq"
+    path.write_text(code)
+    if code.startswith("fn main() -> Result(unit) {"): squidc("fix", path)
+    code, said = squidc("check", path)
+    if code or said: return f"{name}: {said}"
+
+
 jobs = [(doc, text.count("\n", 0, m.start()) + 1, m) for doc, text in docs for m in PROGRAM.finditer(text) if re.search(r"^fn main\(", m[1], re.M)]
 PROVER = prover() if any(m[3] is not None for _, _, m in jobs) else None
 with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as pool:
     done = list(pool.map(lambda x: program(tmp, x[0], *x[1]), enumerate(jobs)))
     examples = list(pool.map(example, [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown", ROOT / "examples/web"]))
+    notes = list(pool.map(lambda x: comment(tmp, x[0], *x[1]), enumerate(comments())))
 if "--write" in sys.argv:
     for doc, text in docs:
         for (d, _, m), (_, blocks) in reversed(list(zip(jobs, done))):
@@ -69,6 +87,6 @@ if "--write" in sys.argv:
                     if said is not None:
                         text = text[: m.start(group)] + said.rstrip() + "\n" * bool(said.strip()) + text[m.end(group):]
         doc.write_text(text)
-bad = [b for b, _ in done if b] + [e for e in examples if e]
-print("\n".join(bad + [f"{len(done) + len(examples)} programs, {len(bad)} bad"]))
-sys.exit(bool(bad) or not done)
+bad = [b for b, _ in done if b] + [e for e in examples + notes if e]
+print("\n".join(bad + [f"{len(done) + len(examples) + len(notes)} programs, {len(bad)} bad"]))
+sys.exit(bool(bad) or not done or len(notes) < 50)

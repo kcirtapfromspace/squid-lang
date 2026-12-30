@@ -2,13 +2,12 @@
 /// sRGB colors, CSS Color 4 and WCAG 2.2 contrast.
 /// Handles named colors, transparent, hex, rgb(a), hsl(a), oklab and oklch.
 /// No expressions, missing components, relative colors or wide gamut profiles.
-/// ```squid
-/// import "std/color"
-/// fn main() !io !alloc -> Result(unit) {
-///     print(color.parse("hsl(120 100% 50%)")?.css())
-///     .ok
-/// }
-/// ```
+///
+///     import "std/color"
+///     fn main() !io !alloc -> Result(unit) {
+///         print(color.parse("hsl(120 100% 50%)")?.css())
+///         .ok
+///     }
 
 //! CSS Color 4 conversions and interpolation.
 import "std/bytes"

@@ -2,13 +2,12 @@
 /// Seeded lattice noise after Perlin (1985, 2002), simplex noise (2001)
 /// and Worley (1996), with easing and damped harmonic motion. Uses a
 /// coordinate hash instead of a periodic permutation table.
-/// ```squid
-/// import "std/noise"
-/// fn main() !io !alloc -> Result(unit) {
-///     print(noise.sample2(.simplex, 0.3, 0.2, noise.Options { seed: 42 })?)
-///     .ok
-/// }
-/// ```
+///
+///     import "std/noise"
+///     fn main() !io !alloc -> Result(unit) {
+///         print(noise.sample2(.simplex, 0.3, 0.2, noise.Options { seed: 42 })?)
+///         .ok
+///     }
 
 //! Procedural scalar fields and transitions.
 import "std/math"

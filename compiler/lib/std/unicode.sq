@@ -1,10 +1,9 @@
 /// Characters as people see them: clusters, widths, case and normal forms.
 /// Unicode 16.0.0. Extended graphemes, terminal cells, general categories and canonical normalization.
 /// No locale tailoring, compatibility normalization or terminal escape handling.
-/// ```squid
-/// import "std/unicode"
-/// fn main() !io !alloc { print(unicode.fold("Straße")) }
-/// ```
+///
+///     import "std/unicode"
+///     fn main() !io !alloc { print(unicode.fold("Straße")) }
 
 //! Unicode 16.0.0, UAX #29, #11, #15 and #44.
 // Big-endian six-bit digits, offset by 40. Scalar keys in mapping tables

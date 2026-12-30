@@ -4,10 +4,9 @@
 /// HTML Living Standard and CSS Syntax 3. This is a tolerant scanner.
 /// No preprocessing, regex disambiguation, heredocs, interpolation, embedded
 /// languages, Rust raw delimiters or semantic name resolution.
-/// ```squid
-/// import "std/syntax"
-/// fn main() !alloc !io { print(syntax.html("let x = 1", .squid)) }
-/// ```
+///
+///     import "std/syntax"
+///     fn main() !alloc !io { print(syntax.html("let x = 1", .squid)) }
 
 //! Linear scanning, including broken strings and comments.
 import "std/html" as markup

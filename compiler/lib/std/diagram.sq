@@ -6,13 +6,12 @@
 /// -->>, -> or --> and a colon. One statement per line. %% starts a comment line.
 /// No directives, subgraphs, styles, HTML labels, links, notes, activation,
 /// loops, branching blocks or other diagram kinds. Edges may cross or overlap.
-/// ```squid
-/// import "std/diagram"
-/// fn main() !io !alloc -> Result(unit) {
-///     print(diagram.render("flowchart LR\nA[Start] --> B{Done?}")?)
-///     .ok
-/// }
-/// ```
+///
+///     import "std/diagram"
+///     fn main() !io !alloc -> Result(unit) {
+///         print(diagram.render("flowchart LR\nA[Start] --> B{Done?}")?)
+///         .ok
+///     }
 
 //! Mermaid subset with layered placement and sequence lifelines.
 import "std/html"

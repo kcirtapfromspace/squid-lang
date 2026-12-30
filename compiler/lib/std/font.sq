@@ -1,13 +1,12 @@
 /// Measure and draw text with TrueType fonts.
-/// ```squid
-/// import "std/font"
-/// import "std/fs"
-/// fn main() !fs !io !alloc -> Result(unit) {
-///     let face = font.read(fs.read("face.ttf")?)?
-///     print(face.measure("Hello", 16.0)?)
-///     .ok
-/// }
-/// ```
+///
+///     import "std/font"
+///     import "std/fs"
+///     fn main() !fs !io !alloc -> Result(unit) {
+///         let face = font.read(fs.read("face.ttf")?)?
+///         print(face.measure("Hello", 16.0)?)
+///         .ok
+///     }
 ///
 /// Reads up to 32 MiB, Unicode cmap 4 and 12, and horizontal pair advances.
 /// Uses the default variable instance. No shaping, hinting, CFF or point-attached composites.
