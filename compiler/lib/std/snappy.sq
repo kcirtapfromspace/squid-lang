@@ -31,7 +31,10 @@ fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32()
 fn u32_le(data: Vec(u8), p: i64) -> u32
     requires p >= 0 && p + 4 <= data.len()
 {
-    data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+    // Bound the index arithmetic and load the highest byte first so
+    // the backend can share a bounds check across the four byte reads.
+    let i = p & 0x3FFFFFFFFFFFFFFF
+    (data[i + 3].to_u32() << 24) | (data[i + 2].to_u32() << 16) | (data[i + 1].to_u32() << 8) | data[i].to_u32()
 }
 
 fn put32_le(mut out: Vec(u8), v: u32) !alloc
@@ -51,10 +54,10 @@ fn copy_bytes(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
 }
 
 fn crc32c_table() !alloc -> Vec(u32)
-    ensures result.len() == 256
+    ensures result.len() == 2048
 {
     let tbl: Vec(u32) = []
-    tbl.reserve(256)
+    tbl.reserve(2048)
     for i in 0..256 {
         let c = i.to_u32()
         for _ in 0..8 {
@@ -62,14 +65,26 @@ fn crc32c_table() !alloc -> Vec(u32)
         }
         tbl.push(c)
     }
+    // Successive slices include one more trailing zero byte.
+    for i in 0..1792 {
+        let c = tbl[i]
+        tbl.push(tbl[(c & 255).to_i64()] ^ (c >> 8))
+    }
     tbl
 }
 
 fn crc32c_slice(tbl: Vec(u32), data: Vec(u8), start: i64, len: i64) -> u32
-    requires tbl.len() == 256 && start >= 0 && len >= 0 && start + len <= data.len()
+    requires tbl.len() == 2048 && start >= 0 && len >= 0 && start + len <= data.len()
 {
     let c: u32 = 0xFFFFFFFF
-    for i in 0..len {
+    let pos = 0
+    while pos + 8 <= len {
+        let a = c ^ u32_le(data, start + pos)
+        let b = u32_le(data, start + pos + 4)
+        c = tbl[1792 + (((a >> 0) & 255).to_i64())] ^ tbl[1536 + (((a >> 8) & 255).to_i64())] ^ tbl[1280 + (((a >> 16) & 255).to_i64())] ^ tbl[1024 + (((a >> 24) & 255).to_i64())] ^ tbl[768 + (((b >> 0) & 255).to_i64())] ^ tbl[512 + (((b >> 8) & 255).to_i64())] ^ tbl[256 + (((b >> 16) & 255).to_i64())] ^ tbl[0 + (((b >> 24) & 255).to_i64())]
+        pos += 8
+    }
+    for i in pos..len {
         let idx = ((c ^ data[start + i].to_u32()) & 255).to_i64()
         c = tbl[idx] ^ (c >> 8)
     }
@@ -289,7 +304,10 @@ fn decode_block_into(src: Vec(u8), start: i64, end: i64, max_block: i64, mut out
             }
             if offset < 1 || offset > out.len() - block_start { return .err(bad("invalid copy offset")) }
             if length > target - out.len() { return .err(bad("copy exceeds uncompressed length")) }
-            bytes.copy_back(mut out, offset, length)
+            if length <= offset {
+                let at = out.len() - offset
+                out.extend(out[at..at + length])
+            } else { bytes.copy_back(mut out, offset, length) }
         }
     }
     if out.len() != target { return .err(bad("uncompressed length mismatch")) }
@@ -356,6 +374,7 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
     if data.is_empty() { return .err(bad("empty input")) }
     let tbl = crc32c_table()
     let out: Vec(u8) = []
+    out.reserve(min(options.max_size, min(data.len(), 8388608) * 2))
     let pos = 0
     let n = data.len()
     let seen_id = false

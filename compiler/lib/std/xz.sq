@@ -49,6 +49,23 @@ fn crc64_slice(tbl: Vec(u64), d: Vec(u8), s: i64, len: i64) -> u64 requires tbl.
     for i in 0..len { c = tbl[((c ^ d[s + i].to_u64()) & 255).to_i64()] ^ (c >> 8) }
     c ^ 0xFFFFFFFFFFFFFFFF
 }
+
+// Process eight bytes at once for the block integrity check.
+fn check64(tbl: Vec(u64), d: Vec(u8), s: i64, len: i64) -> u64 requires tbl.len() == 2048 && s >= 0 && len >= 0 && s + len <= d.len() {
+    let c: u64 = 0xFFFFFFFFFFFFFFFF
+    let i = s
+    while i + 8 <= s + len {
+        let w = c ^ u64l(d, i)
+        c = tbl[1792 + ((w >> 0) & 255).to_i64()] ^ tbl[1536 + ((w >> 8) & 255).to_i64()] ^ tbl[1280 + ((w >> 16) & 255).to_i64()] ^ tbl[1024 + ((w >> 24) & 255).to_i64()] ^ tbl[768 + ((w >> 32) & 255).to_i64()] ^ tbl[512 + ((w >> 40) & 255).to_i64()] ^ tbl[256 + ((w >> 48) & 255).to_i64()] ^ tbl[0 + ((w >> 56) & 255).to_i64()]
+        i += 8
+    }
+    while i < s + len {
+        c = tbl[((c ^ d[i].to_u64()) & 255).to_i64()] ^ (c >> 8)
+        i += 1
+    }
+    c ^ 0xFFFFFFFFFFFFFFFF
+}
+
 fn read_vli(d: Vec(u8), mut p: i64, end: i64) -> Result(i64, XzError)
     requires p >= 0 && end >= p && end <= d.len()
     ensures match result { .ok(v) => v >= 0 && p >= old(p) && p <= end, .err(_) => true }
@@ -344,7 +361,7 @@ pub fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), XzError) { decompress
 pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), XzError) {
     if options.max_size < 0 || options.max_dict < 4096 || data.is_empty() { return .err(bad("invalid input or limits")) }
     let max_sz = min(options.max_size, 4611686018427387903)
-    let c64 = crc64_table()
+    let c64: Vec(u64) = []
     let out: Vec(u8) = []
     let p = 0
     let n = data.len()
@@ -424,7 +441,15 @@ pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8)
             if ctype == 1 {
                 if hash.crc32(out[bstart..out.len()]) != u32l(data, p) { return .err(bad("bad CRC32 check")) }
             } else if ctype == 4 {
-                if crc64_slice(c64, out, bstart, uncomp_len) != u64l(data, p) { return .err(bad("bad CRC64 check")) }
+                if c64.is_empty() {
+                    c64 = crc64_table()
+                    c64.reserve(1792)
+                    for i in 0..1792 {
+                        let c = c64[i]
+                        c64.push(c64[(c & 255).to_i64()] ^ (c >> 8))
+                    }
+                }
+                if check64(c64, out, bstart, uncomp_len) != u64l(data, p) { return .err(bad("bad CRC64 check")) }
             } else if ctype == 10 {
                 if hash.sha256(out[bstart..out.len()]) != data[p..p + 32] { return .err(bad("bad SHA-256 check")) }
             }
