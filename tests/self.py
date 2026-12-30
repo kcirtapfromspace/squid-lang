@@ -4,6 +4,7 @@
 python3 tests/self.py                         # pack, compare, bootstrap, run suites
 python3 tests/self.py stage1                  # build tmp/self/stage1 only
 python3 tests/self.py compare --mode json --match tests/errors
+python3 tests/self.py compare --mode doc      # module index, standard items and .sq files
 python3 tests/self.py proof                   # compare stage 2 and 3 C
 python3 tests/self.py suites --suite run      # build stage 2 and use it
 
@@ -22,7 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path("tmp/self")
 SELF = Path("self")
-MODES = {"json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
+MODES = {"doc": ["doc"], "json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
 SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "http_stress", "ws", "postgres")
 
 
@@ -99,11 +100,37 @@ def difference(a, b):
     return f"byte {i}, line {line}: {a[i:i+70]!r} != {b[i:i+70]!r}"
 
 
+def doc_cases(match):
+    cases = [(), ("std",)]
+    for file in sorted(Path("compiler/lib/std").glob("*.sq")):
+        module = "std/" + file.stem
+        cases.append((module,))
+        source = file.read_text()
+        items = set()
+        for name in re.findall(r"^pub (?:(?:extern|trusted) )*(?:fn|struct|enum|trait|const) ([\w.]+)", source, re.M):
+            items.update((name, name.split(".")[0]))
+        for trait, body in re.findall(r"^pub trait (\w+)\s*\{([^}]*)}", source, re.M):
+            items.update(f"{trait}.{name}" for name in re.findall(r"\bfn (\w+)", body))
+        cases.extend((module, name) for name in sorted(items))
+    for root, dirs, files in os.walk("."):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "tmp")
+        cases.extend((os.path.join(root, f),) for f in sorted(files) if f.endswith(".sq"))
+    return [(" ".join(("doc", *args)), args) for args in cases if match in " ".join(("doc", *args))]
+
+
 def compare(ref, stage, options):
     modes = options.mode or list(MODES)
+    ok = True
+    if "doc" in modes:
+        ok = compare_modes(ref, stage, options, ["doc"])
+    other = [mode for mode in modes if mode != "doc"]
+    return (not other or compare_modes(ref, stage, options, other)) and ok
+
+
+def compare_modes(ref, stage, options, modes):
     with tempfile.TemporaryDirectory(dir=WORK) as temp:
         folder = Path(temp)
-        cases = programs(ref, folder, options.match)
+        cases = doc_cases(options.match) if "doc" in modes else programs(ref, folder, options.match)
         if not cases:
             raise Failure("no programs matched")
 
@@ -113,7 +140,7 @@ def compare(ref, stage, options):
             failed = set()
             emitted = False
             for mode in modes:
-                args = [*MODES[mode], file]
+                args = [*MODES[mode], *file] if mode == "doc" else [*MODES[mode], file]
                 if mode == "c":
                     args.extend(["-o", output])
                 results = []
@@ -150,7 +177,8 @@ def compare(ref, stage, options):
             same = sum(c and "c" not in r for r, c in zip(results, emitted))
             print(f"C files: {same}/{sum(emitted)} equal among programs emitting C in the referee")
         passed = results.count(set())
-        print(f"{passed}/{total} programs equal on all selected commands", flush=True)
+        if "doc" not in modes:
+            print(f"{passed}/{total} programs equal on all selected commands", flush=True)
         return passed == total
 
 

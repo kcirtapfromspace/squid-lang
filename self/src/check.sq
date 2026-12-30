@@ -275,6 +275,7 @@ fn Ctx.pop(mut self) !alloc {
 
 fn Ctx.new_local(mut self, name: str, ty: i64, kind: tir.LocalKind, span: tree.Span) !alloc -> i64 {
     self.f.locals.push(tir.Local { name, ty, kind, span })
+    self.s.use(span, .some(span), .value(name, ty))
     self.f.locals.len() - 1
 }
 
@@ -644,8 +645,8 @@ fn Ctx.conditions(mut self, conds: Vec(tree.Cond)) !alloc !panic -> Vec(tir.Cond
         let n = self.expr(k.expr, BOOL)
         if n.ty != BOOL && n.ty != ERR && n.ty != NEVER {
             let hint = if self.args_of(n.ty, self.s.option).is_some() { "; write `if let .some(x) = ...`" }
-                else if self.args_of(n.ty, self.s.result).is_some() { "; write `if let .ok(x) = ...`" }
-                else if types.is_number(n.ty) { "; compare it with something" } else { "" }
+            else if self.args_of(n.ty, self.s.result).is_some() { "; write `if let .ok(x) = ...`" }
+            else if types.is_number(n.ty) { "; compare it with something" } else { "" }
             self.err("TYP_CONDITION", k.expr.span, "a condition is a `bool`, not ${self.s.show_type(n.ty)}${hint}")
         }
         out.push(tir.Cond { pattern: .none, node: n })
@@ -720,11 +721,14 @@ fn Ctx.variant_pattern(mut self, span: tree.Span, of: Option(tree.Name), name: t
     }
     let d = self.s.adts[id]
     if let .some(n) = of && n.text != d.name { self.err("PAT_TYPE", n.span, "`${n.text}` cannot match ${self.s.show_type(ty)}") }
+    if let .some(n) = of { self.s.use_sym(n.span, .adt(id)) }
     let .some(i) = d.variant(name.text) else {
+        self.s.use(name.span, .none, .symbol(.adt(id)))
         self.err("PAT_UNKNOWN_VARIANT", name.span, "${self.s.show_type(ty)} has no variant `${name.text}`${variant_list(d)}")
         let _ = self.patterns(args, ERR, kind)
         return .wildcard
     }
+    self.s.use(name.span, .some(d.variants[i].span), .symbol(.adt(id)))
     let payload = d.variants[i].payload
     if payload.len() != args.len() {
         self.err("PAT_ARITY", span, "`.${name.text}` holds ${sema.count(payload.len(), "value")}, not ${args.len()}")
@@ -744,6 +748,7 @@ fn Ctx.record_pattern(mut self, span: tree.Span, name: tree.Name, fields: Vec(tr
         return .wildcard
     }
     let d = self.s.adts[a.id]
+    self.s.use_sym(name.span, .adt(a.id))
     let out: Vec(tir.FieldPattern) = []
     for x in fields {
         let .some(i) = d.field(x.name.text) else {
@@ -752,6 +757,7 @@ fn Ctx.record_pattern(mut self, span: tree.Span, name: tree.Name, fields: Vec(tr
             continue
         }
         self.check_private(x.name, d)
+        self.s.use(x.name.span, .some(d.fields[i].span), .value(x.name.text, d.fields[i].ty))
         out.push(tir.FieldPattern { index: i, pattern: self.pattern(x.pattern, self.s.types.subst(d.fields[i].ty, a.args), kind) })
     }
     if !rest && fields.len() < d.fields.len() { self.err("PAT_FIELDS", span, "${d.fields.len() - fields.len()} fields are left out; name them or end with `..`") }
@@ -965,6 +971,7 @@ fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
                 return self.expr(e, HOLE)
             }
             let l = self.f.locals[id]
+            self.s.use(e.span, .some(l.span), .value(name, l.ty))
             if l.kind != .bound_let && l.kind != .param_mut { self.f.locals[id].used = true } // One complaint is enough.
             self.f.locals[id].written = true
             if self.in_contract && l.kind != .bound_let { return self.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `${name}`") }
@@ -1013,11 +1020,13 @@ fn Ctx.field_of(mut self, obj: tir.Node, name: tree.Name, span: tree.Span) !allo
     if obj.ty == ERR { return bad(span) }
     let text = name.text
     let .adt(id, args) = self.s.types.kind(obj.ty) else {
+        self.s.use(name.span, .none, .value(name.text, obj.ty))
         if self.method(obj.ty, text).is_some() { return self.fail("TYP_METHOD_NOT_CALLED", name.span, "`${text}` is a method; call it: `.${text}()`") }
         return self.fail("NAM_UNKNOWN_FIELD", name.span, "${self.s.show_type(obj.ty)} has no field `${text}`")
     }
     if text == "guarded" && self.s.is_std(self.module) && self.s.adts[id].name == "Mutex" { return node(args[0], span, .cell(obj)) }
     let .some(i) = self.s.adts[id].field(text) else {
+        self.s.use(name.span, .none, .value(name.text, obj.ty))
         let d = self.s.adts[id]
         if d.methods.contains(text) { return self.fail("TYP_METHOD_NOT_CALLED", name.span, "`${text}` is a method; call it: `.${text}()`") }
         let shown = self.s.show_type(obj.ty)
@@ -1026,6 +1035,11 @@ fn Ctx.field_of(mut self, obj: tir.Node, name: tree.Name, span: tree.Span) !allo
         return self.fail("NAM_UNKNOWN_FIELD", name.span, "${shown} has no field `${text}`${closest(d.fields.map(|f| f.name), text)}")
     }
     if text.starts_with("_") && self.s.adts[id].module != self.module { return self.fail("NAM_PRIVATE", name.span, "`${text}` is private: a name that starts with `_` stays in its file") }
+    if self.s.uses.is_some() {
+        let field = self.s.adts[id].fields[i]
+        let ty = self.s.types.subst(field.ty, args)
+        self.s.use(name.span, .some(field.span), .value(field.name, ty))
+    }
     node(self.s.types.subst(self.s.adts[id].fields[i].ty, args), span, .field(obj, i))
 }
 
@@ -1082,6 +1096,7 @@ fn Ctx.path(mut self, e: tree.Expr) !alloc -> Option(Path) {
             if self.has_local(name) { return .none }
             if let .some(im) = self.s.modules[self.module].imports.get(name) {
                 self.s.modules[self.module].imports[name].used = true
+                self.s.use(e.span, .none, .module(im.module))
                 return .some(.module(im.module))
             }
             for i, p in self.tparams { if p.name == name { return .some(.builtin(name, self.targs[i])) } }
@@ -1090,13 +1105,17 @@ fn Ctx.path(mut self, e: tree.Expr) !alloc -> Option(Path) {
             }
             if let .some(t) = types.primitive(name) { return .some(.builtin(name, t)) }
             if name == "Vec" || name == "HashMap" { return .some(.builtin(name, HOLE)) }
-            if let .some(.adt(id)) = self.find(name) { .some(.adt(id)) } else { .none }
+            if let .some(.adt(id)) = self.find(name) {
+                self.s.use_sym(e.span, .adt(id))
+                .some(.adt(id))
+            } else { .none }
         }
         .field(o, name) => {
             let .some(.module(m)) = self.path(o) else { return .none }
             let .some(sym) = self.s.modules[m].names.get(name.text) else { return .none }
             let .adt(id) = sym else { return .none }
             if !self.s.is_pub(sym) { self.private(name, m) }
+            self.s.use_sym(name.span, sym)
             .some(.adt(id))
         }
         _ => .none
@@ -1111,6 +1130,7 @@ fn Ctx.find(self, name: str) -> Option(sema.Sym) {
 fn Ctx.private(mut self, name: tree.Name, module: i64) !alloc { self.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.s.modules[module].name}`; put `pub` before it there") }
 
 fn Ctx.symbol(mut self, sym: sema.Sym, span: tree.Span) !alloc !panic -> tir.Node {
+    self.s.use_sym(span, sym)
     match sym {
         .constant(i) => {
             constant(mut self.s, i, .some(span))
@@ -1221,6 +1241,7 @@ fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         .ident(name) => {
             if let .some(id) = self.lookup(name) {
                 self.f.locals[id].used = true
+                self.s.use(e.span, .some(self.f.locals[id].span), .value(name, self.f.locals[id].ty))
                 return node(self.f.locals[id].ty, e.span, .local(id))
             }
             if let .some(sym) = self.find(name) { return self.symbol(sym, e.span) }
@@ -1675,6 +1696,7 @@ fn Ctx.record(mut self, p: tree.Expr, inits: Vec(tree.FieldInit), want: i64, spa
         }
         self.check_private(name, d)
         let ty = d.fields[i].ty
+        self.s.use(name.span, .some(d.fields[i].span), .value(name.text, ty))
         let v = self.expect(f.value, self.s.types.subst(ty, slots))
         let n = self.part(v)
         self.s.types.infer(ty, n.ty, mut slots)
@@ -1727,10 +1749,12 @@ fn Ctx.elsewhere(mut self, d: sema.Adt, targs: Vec(i64), e: tree.Expr, want: i64
 fn Ctx.variant(mut self, id: i64, name: tree.Name, args: Option(Vec(tree.Arg)), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     let given = args ?? []
     let .some(i) = self.s.adts[id].variant(name.text) else {
+        self.s.use(name.span, .none, .symbol(.adt(id)))
         self.look_at(given, HOLE)
         let d = self.s.adts[id]
         return self.fail("NAM_UNKNOWN_VARIANT", name.span, "`${d.name}` has no ${if d.is_enum { "variant" } else { "function" }} `${name.text}`${variant_list(d)}")
     }
+    self.s.use(name.span, .some(self.s.adts[id].variants[i].span), .symbol(.adt(id)))
     let payload = self.s.adts[id].variants[i].payload
     let wanted = self.args_of(want, id)
     // `.ok` is a whole value when all it would hold is `unit`.
@@ -1773,12 +1797,16 @@ fn Ctx.member(mut self, p: Path, name: tree.Name, args: Option(Vec(tree.Arg)), w
             }
             if !self.s.is_pub(sym) { self.private(name, m) }
             let .some(list) = args else { return self.symbol(sym, name.span) }
-            if let .func(f) = sym { return self.call_fn(f, .none, list, want, name.span, span) }
+            if let .func(f) = sym {
+                self.s.use_sym(name.span, sym)
+                return self.call_fn(f, .none, list, want, name.span, span)
+            }
             let callee = self.symbol(sym, name.span)
             self.call_value(callee, list, span)
         }
         .adt(id) => {
             let .some(f) = self.s.adts[id].methods.get(name.text) else { return self.variant(id, name, args, want, span) }
+            self.s.use_sym(name.span, .func(f))
             if !self.s.fns[f].is_pub && self.s.adts[id].module != self.module { self.private(name, self.s.adts[id].module) }
             if let .some(list) = args { self.call_fn(f, .none, list, want, name.span, span) } else { self.symbol(.func(f), name.span) }
         }
@@ -1787,6 +1815,7 @@ fn Ctx.member(mut self, p: Path, name: tree.Name, args: Option(Vec(tree.Arg)), w
                 self.look_at(args ?? [], HOLE)
                 return self.fail("NAM_UNKNOWN", name.span, "`${of}` has no `${name.text}`")
             }
+            self.s.use_sym(name.span, .func(f))
             if let .some(list) = args { self.call_fn(f, .none, list, want, name.span, span) } else { self.symbol(.func(f), name.span) }
         }
     }
@@ -1795,7 +1824,10 @@ fn Ctx.member(mut self, p: Path, name: tree.Name, args: Option(Vec(tree.Arg)), w
 fn Ctx.call(mut self, callee: tree.Expr, args: Vec(tree.Arg), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
     if let .ident(name) = callee.kind && !self.has_local(name) {
         match self.find(name) {
-            .some(.func(f)) => return self.call_fn(f, .none, args, want, callee.span, span)
+            .some(.func(f)) => {
+                self.s.use_sym(callee.span, .func(f))
+                return self.call_fn(f, .none, args, want, callee.span, span)
+            }
             .some(.adt(_)) => return self.fail("NAM_TYPE_AS_VALUE", callee.span, "`${name}` is a type; make a value with `${name} { ... }`")
             .some(_) => {}
             .none => {
@@ -1860,6 +1892,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
         return if obj.ty == NEVER { obj } else { bad(span) }
     }
     let .some(m) = self.method(obj.ty, name.text) else {
+        self.s.use(name.span, .none, .value(name.text, obj.ty))
         if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].field(name.text).is_some() {
             let f = self.field_of(obj, name, name.span)
             return self.call_value(f, args, span)
@@ -1874,6 +1907,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
         }
         .of_trait(t) => {
             // Only while generic code is checked by itself: with real types it is a plain function.
+            self.s.use(name.span, .some(t.decl.name.span), .symbol(.traits(0)))
             if args.len() + 1 != t.params.len() { return self.fail("TYP_ARITY", span, "`${name.text}` takes ${sema.count(t.params.len() - 1, "argument")}, not ${args.len()}") }
             if t.params[0].is_mut && let .some(o) = from { let _ = self.place(o) }
             for i, a in args {
@@ -1887,6 +1921,7 @@ fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.
             node(self.s.types.subst(t.ret, [obj.ty]), span, .bad)
         }
         .func(id) => {
+            self.s.use_sym(name.span, .func(id))
             if !self.s.fns[id].has_self {
                 let full = self.s.fns[id].full_name
                 return self.fail("TYP_NOT_A_METHOD", name.span, "`${full}` has no `self`; call it on the type: `${full}(...)`")

@@ -59,6 +59,7 @@ pub fn Adt.variant(self, name: str) -> Option(i64) {
     for i, v in self.variants { if v.name == name { return .some(i) } }
     .none
 }
+
 pub fn Adt.field(self, name: str) -> Option(i64) {
     for i, f in self.fields { if f.name == name { return .some(i) } }
     .none
@@ -114,7 +115,12 @@ struct InstKey { func: i64, args: Vec(i64) }
 struct Key { ty: i64, span: tree.Span }
 pub struct Owner { id: i64, args: Vec(i64) }
 
+/// For editors: what the name at span refers to.
+pub struct Use { span: tree.Span, def: Option(tree.Span), what: What }
+pub enum What { symbol(Sym), module(i64), value(str, i64) }
+
 pub struct Sema {
+    uses: Option(Vec(Use)) = .none
     diags: diag.Diags
     types: types.Types = types.Types {}
     packages: Vec(Package)
@@ -140,6 +146,18 @@ pub struct Sema {
     result: i64 = 0
     error: i64 = types.ERR
     target: types.Target = .native
+}
+
+pub fn Sema.use(mut self, span: tree.Span, def: Option(tree.Span), what: What) !alloc {
+    if self.uses.is_none() { return }
+    let list = self.uses ?? []
+    self.uses = .none
+    list.push(Use { span, def, what })
+    self.uses = .some(list)
+}
+
+pub fn Sema.use_sym(mut self, span: tree.Span, sym: Sym) !alloc {
+    if self.uses.is_some() { self.use(span, .some(self.sym_span(sym)), .symbol(sym)) }
 }
 
 /// Leaves `s` empty and gives what was in it, so that whoever works on it next has the only copy.
@@ -499,15 +517,23 @@ fn Sema.find_type(mut self, m: i64, module: Option(tree.Name), name: tree.Name) 
             return .none
         }
         self.modules[m].imports[q.text].used = true
+        self.use(q.span, .none, .module(im.module))
         let .some(sym) = self.modules[im.module].names.get(name.text) else {
             self.diags.err("NAM_UNKNOWN", name.span, "`${q.text}` has no type `${name.text}`")
             return .none
         }
         if !self.is_pub(sym) { self.diags.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.modules[im.module].name}`; put `pub` before it there") }
+        self.use_sym(name.span, sym)
         return .some(sym)
     }
-    if let .some(sym) = self.modules[m].names.get(name.text) { return .some(sym) }
-    if let .some(sym) = self.modules[0].names.get(name.text) { return .some(sym) }
+    if let .some(sym) = self.modules[m].names.get(name.text) {
+        self.use_sym(name.span, sym)
+        return .some(sym)
+    }
+    if let .some(sym) = self.modules[0].names.get(name.text) {
+        self.use_sym(name.span, sym)
+        return .some(sym)
+    }
     let hint = match name.text {
         "String" | "string" => "; write `str`"
         "int" | "usize" => "; write `i64`"
@@ -640,6 +666,7 @@ fn Sema.attach(mut self, m: i64, owner: tree.Name, fun: Fn, args: Vec(i64), id: 
         self.diags.err("TYP_UNKNOWN", owner.span, "`${owner.text}` is not a struct or enum")
         return types.ERR
     }
+    self.use_sym(owner.span, sym)
     if self.adts[a].variant(name.text).is_some() || self.adts[a].field(name.text).is_some() {
         self.diags.err("NAM_DUPLICATE", name.span, "`${owner.text}` already has a ${if self.adts[a].is_enum { "variant" } else { "field" }} called `${name.text}`")
     }
