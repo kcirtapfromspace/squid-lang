@@ -799,7 +799,7 @@ test "lists" {
     assert_eq(t.item(ys, n, .number), x)
     let y = t.item(ys, i, .number)
     let all = t.about(y)
-    assert_eq(all.map(|f| t.text(f)), ["(i != xs.len() || …[i] == x)", "(i == xs.len() || …[i] == xs[i])"])
+    assert_eq(all.map(|f| t.text(f)), ["(xs.len() != i || …[i] == x)", "(xs.len() == i || xs[i] == …[i])"])
 }
 
 test "nothing is known of what is outside a list" {
