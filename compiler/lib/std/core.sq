@@ -180,6 +180,11 @@ pub extern fn str.ends_with(self: str, suffix: str) -> bool from "squid"
 
 extern fn str._find(self: str, part: str, from: i64) -> i64 from "squid"
 
+/// Whether the text can be cut at byte `i`: not inside a character, and not outside the text.
+pub fn str.is_boundary(self: str, i: i64) -> bool {
+    i == 0 || i == self.len() || i > 0 && i < self.len() && (self.byte(i) < 128 || self.byte(i) >= 192)
+}
+
 pub fn str.find(self: str, part: str) -> Option(i64) { self.find_from(part, 0) }
 
 /// Looks from byte `from` on.

@@ -55,11 +55,15 @@ enum Guess {
     together(Spot, Spot, i64)
     /// `a <= b` for two expressions of the program.
     at_most(tir.Node, tir.Node)
+    /// No character of the text is cut in two at the index.
+    whole(tir.Node, tir.Node)
 }
 
 struct Closure { body: tir.Body, vars: Vec(i64) }
 
-const EFFORT = 400
+const EFFORT = 20000
+/// For functions with contracts: somebody wants to know.
+const HARD = 100000
 /// Functions up to this size are looked into, not only their contracts.
 const SMALL = 90
 const DEEP = 4
@@ -89,6 +93,7 @@ struct Walk {
     loops: HashMap(i64, bool) = HashMap.new()
     /// Above 0, a `panic` is not for this function to answer for.
     hush: i64 = 0
+    hard: bool = false
     /// A call has added to what is known.
     bent: bool = false
     /// The function called here through which a check comes.
@@ -148,6 +153,13 @@ fn Walk.is_struct(self, ty: i64) -> bool {
     !self.s.adts[a.id].is_enum
 }
 
+fn Walk.field_of(mut self, t: i64, i: i64, of: i64) !alloc -> i64 {
+    let ty = self.fields(of)[i]
+    let x = self.field(t, i, ty)
+    if let .some(a) = self.s.adt_of(of) { self.t.labels[x] = self.s.adts[a.id].fields[i].name }
+    x
+}
+
 fn Walk.field(mut self, t: i64, i: i64, ty: i64) !alloc -> i64 {
     let x = self.t.field(t, i, sort_of(ty))
     self.typed(x, ty)
@@ -201,7 +213,7 @@ fn Walk.fact(mut self, f: i64) !alloc {
     }
     if f == self.t.yes() { return }
     if f == self.t.no() { self.now.live = false }
-    self.now.facts.push(f)
+    if !self.now.facts.contains(f) { self.now.facts.push(f) }
 }
 
 fn Walk.dead(mut self) !alloc {
@@ -276,9 +288,14 @@ fn Walk.relevant(mut self, goal: i64) !alloc -> Vec(i64) {
 }
 
 /// Whether the facts lead to the goal.
-fn Walk.holds(mut self, goal: i64) !alloc -> bool {
+fn Walk.holds(mut self, goal: i64) !alloc -> bool { self.leads_to(goal, if self.hard && self.quiet == 0 { HARD } else { EFFORT }) }
+
+/// The same without much effort.
+fn Walk.seems(mut self, goal: i64) !alloc -> bool { self.leads_to(goal, 200) }
+
+fn Walk.leads_to(mut self, goal: i64, effort: i64) !alloc -> bool {
     if !self.now.live || goal == self.t.yes() { return true }
-    if let .some(xs) = self.t.args(goal, .both) { return self.holds(xs[0]) && self.holds(xs[1]) }
+    if let .some(xs) = self.t.args(goal, .both) { return self.leads_to(xs[0], effort) && self.leads_to(xs[1], effort) }
     if self.now.facts.contains(goal) { return true }
     let facts = self.relevant(goal)
     let there: HashSet(i64) = HashSet.new()
@@ -299,7 +316,7 @@ fn Walk.holds(mut self, goal: i64) !alloc -> bool {
     }
     let yes = self.t.yes()
     facts = facts.filter(|f| f != yes)
-    solve.search(mut self.t, facts, goal, EFFORT).is_some()
+    solve.search(mut self.t, facts, goal, effort).is_some()
 }
 
 /// The program goes on only if this holds.
@@ -345,8 +362,11 @@ fn Walk.is_name(self, t: i64) -> bool { if let .unknown(_, _) = self.t.list[t] {
 
 // ---- where ways meet
 
+/// A number, or a length, that is one of two, and what it was where the ways parted.
+struct Met { v: i64, a: i64, b: i64, from: i64 }
+
 /// One value for both ways, and what it is on each.
-fn Walk.merge(mut self, a: i64, b: i64, ty: i64, mut one: Vec(i64), mut other: Vec(i64)) !alloc -> i64 {
+fn Walk.merge(mut self, a: i64, b: i64, from: i64, ty: i64, mut one: Vec(i64), mut other: Vec(i64), mut met: Vec(Met)) !alloc -> i64 {
     if a == b || a < 0 || b < 0 { return if a < 0 { b } else { a } }
     if self.is_struct(ty) {
         let out = a
@@ -354,12 +374,19 @@ fn Walk.merge(mut self, a: i64, b: i64, ty: i64, mut one: Vec(i64), mut other: V
             let x = self.field(a, i, f)
             let y = self.field(b, i, f)
             if x == y { continue }
-            let z = self.merge(x, y, f, mut one, mut other)
+            let o = if from < 0 { -1 } else { self.field(from, i, f) }
+            let z = self.merge(x, y, o, f, mut one, mut other, mut met)
             out = self.t.with(out, i, z)
         }
         return out
     }
     let v = self.fresh("…", ty)
+    if types.is_int(ty) { met.push(Met { v, a, b, from }) }
+    if self.has_length(ty) {
+        let x = self.t.length(a)
+        let y = self.t.length(b)
+        met.push(Met { v: self.t.length(v), a: x, b: y, from: if from < 0 { -1 } else { self.t.length(from) } })
+    }
     one.push(self.t.equal(v, a))
     other.push(self.t.equal(v, b))
     v
@@ -371,8 +398,14 @@ fn Walk.all_of(mut self, facts: Vec(i64)) !alloc -> i64 {
     out
 }
 
-/// What is known where two ways meet. `values` go with the ways.
-fn Walk.meet(mut self, a: State, b: State, x: i64, y: i64, ty: i64) !alloc -> Way {
+fn Walk.has_length(self, ty: i64) -> bool {
+    if ty == types.STR { return true }
+    if let .vec(_) = self.s.types.kind(ty) { true } else { false }
+}
+
+/// What is known where two ways meet that parted when the variables were `from`. `x` and `y` are values that
+/// go with the ways.
+fn Walk.meet(mut self, a: State, b: State, from: Vec(i64), x: i64, y: i64, ty: i64) !alloc -> Way {
     if !b.live { return Way { state: a, value: x } }
     if !a.live { return Way { state: b, value: y } }
     let n = 0
@@ -381,19 +414,33 @@ fn Walk.meet(mut self, a: State, b: State, x: i64, y: i64, ty: i64) !alloc -> Wa
     let other = b.facts[n..]
     let out = State { facts: a.facts[..n] }
     for f in one { if other.contains(f) { out.facts.push(f) } }
+    let met: Vec(Met) = []
     let vars: Vec(i64) = []
     for i in 0..max(a.vars.len(), b.vars.len()) {
         let p = a.vars.get(i) ?? -1
         let q = b.vars.get(i) ?? -1
         let ty = if i < self.f.body.locals.len() { self.f.body.locals[i].ty } else { types.UNIT }
         // A variable that only one way knows is not in sight any more.
-        vars.push(if p == q { p } else if p < 0 || q < 0 { -1 } else { self.merge(p, q, ty, mut one, mut other) })
+        vars.push(if p == q { p } else if p < 0 || q < 0 { -1 } else { self.merge(p, q, from.get(i) ?? -1, ty, mut one, mut other, mut met) })
     }
     out.vars = vars
-    let value = if x == y { x } else { self.merge(x, y, ty, mut one, mut other) }
+    let value = if x == y { x } else { self.merge(x, y, -1, ty, mut one, mut other, mut met) }
     let first = self.all_of(one)
     let second = self.all_of(other)
     let saved = self.now
+    // Whether a number went up or down is asked now, so that nobody has to look at all ways for it later.
+    if met.len() <= 8 {
+        for m in met {
+            // Against what it was, or else one against the other.
+            let p = if m.from >= 0 { m.from } else { m.b }
+            let q = if m.from >= 0 { m.from } else { m.a }
+            if self.is_below(a, p, m.a) && self.is_below(b, p, m.b) { out.facts.push(self.t.at_most(p, m.v)) }
+            if self.is_below(a, m.a, p) && self.is_below(b, m.b, p) { out.facts.push(self.t.at_most(m.v, p)) }
+            if p == q { continue }
+            if self.is_below(a, q, m.a) && self.is_below(b, q, m.b) { out.facts.push(self.t.at_most(q, m.v)) }
+            if self.is_below(a, m.a, q) && self.is_below(b, m.b, q) { out.facts.push(self.t.at_most(m.v, q)) }
+        }
+    }
     self.now = out
     let f = self.t.either(first, second)
     self.fact(f)
@@ -402,9 +449,15 @@ fn Walk.meet(mut self, a: State, b: State, x: i64, y: i64, ty: i64) !alloc -> Wa
     Way { state: out, value }
 }
 
-fn Walk.meet_all(mut self, ways: Vec(State)) !alloc -> State {
+fn Walk.is_below(mut self, s: State, x: i64, y: i64) !alloc -> bool {
+    self.now = s
+    let goal = self.t.at_most(x, y)
+    self.seems(goal)
+}
+
+fn Walk.meet_all(mut self, ways: Vec(State), from: Vec(i64)) !alloc -> State {
     let out = State { live: false }
-    for w in ways { out = self.meet(out, w, -1, -1, types.UNIT).state }
+    for w in ways { out = self.meet(out, w, from, -1, -1, types.UNIT).state }
     if !out.live { out.facts = [self.t.no()] }
     out
 }
@@ -435,7 +488,7 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
         .constant(id) => self.constant(id, n.ty)
         .field(x, i) => {
             let v = self.expr(x)
-            self.field(v, i, n.ty)
+            self.field_of(v, i, x.ty)
         }
         .cell(x) => {
             // Another thread may have changed it.
@@ -508,7 +561,7 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             self.now = before
             self.fact(self.t.not(there))
             let second = self.expr(other)
-            let w = self.meet(one, self.now, value, second, n.ty)
+            let w = self.meet(one, self.now, before.vars, value, second, n.ty)
             self.now = w.state
             w.value
         }
@@ -543,14 +596,15 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             v
         }
         .choose(conds, then, other) => {
+            let from = self.now.vars
             let failed = self.conditions(conds)
             let v = self.expr(then)
             let one = self.now
             self.now = failed
             let w = if let .some(e) = other {
                 let u = self.expr(e)
-                self.meet(one, self.now, v, u, n.ty)
-            } else { self.meet(one, self.now, v, v, types.UNIT) }
+                self.meet(one, self.now, from, v, u, n.ty)
+            } else { self.meet(one, self.now, from, v, v, types.UNIT) }
             self.now = w.state
             w.value
         }
@@ -591,7 +645,7 @@ fn Walk.logic(mut self, a: tir.Node, b: tir.Node, is_and: bool) !alloc !panic ->
     let right = self.now
     self.now = before
     self.fact(self.t.not(go))
-    let w = self.meet(right, self.now, y, x, types.BOOL)
+    let w = self.meet(right, self.now, before.vars, y, x, types.BOOL)
     self.now = w.state
     w.value
 }
@@ -599,12 +653,13 @@ fn Walk.logic(mut self, a: tir.Node, b: tir.Node, is_and: bool) !alloc !panic ->
 /// Goes on where all conditions hold. What it gives is where one of them does not.
 fn Walk.conditions(mut self, conds: Vec(tir.Cond)) !alloc !panic -> State {
     let failed = State { live: false }
+    let from = self.now.vars
     for c in conds {
         let v = self.expr(c.node)
         let yes = if let .some(p) = c.pattern { self.pattern(p, v) } else { v }
         let before = self.now
         self.fact(self.t.not(yes))
-        failed = self.meet(failed, self.now, -1, -1, types.UNIT).state
+        failed = self.meet(failed, self.now, from, -1, -1, types.UNIT).state
         self.now = before
         self.fact(yes)
         if let .some(p) = c.pattern { self.bind(p, v) }
@@ -720,30 +775,34 @@ fn Walk.bind(mut self, p: tir.Pattern, v: i64) !alloc {
     }
 }
 
+/// Goes into an arm. Gives what is known if its guard says no.
+fn Walk.enter_arm(mut self, a: tir.Arm, v: i64, yes: i64) !alloc !panic -> State {
+    self.fact(yes)
+    self.bind(a.pattern, v)
+    let .some(g) = a.guard else { return State { live: false } }
+    let c = self.expr(g)
+    let there = self.now
+    self.fact(self.t.not(c))
+    let rest = self.now
+    self.now = there
+    self.fact(c)
+    rest
+}
+
 fn Walk.matches(mut self, n: tir.Node, x: tir.Node, arms: Vec(tir.Arm)) !alloc !panic -> i64 {
     let v = self.expr(x)
     let out = Way { state: State { live: false }, value: -1 }
     for i, a in arms {
         let yes = self.pattern(a.pattern, v)
         let before = self.now
-        self.fact(yes)
-        self.bind(a.pattern, v)
-        let rest = State { live: false }
-        if let .some(g) = a.guard {
-            let c = self.expr(g)
-            let there = self.now
-            self.fact(self.t.not(c))
-            rest = self.now
-            self.now = there
-            self.fact(c)
-        }
+        let rest = self.enter_arm(a, v, yes)
         let value = self.expr(a.body)
-        out = self.meet(out.state, self.now, out.value, value, n.ty)
+        out = self.meet(out.state, self.now, before.vars, out.value, value, n.ty)
         self.now = before
         // The checker has shown that one of the arms fits.
         if i + 1 == arms.len() && a.guard.is_none() { break }
         self.fact(self.t.not(yes))
-        self.now = self.meet(self.now, rest, -1, -1, types.UNIT).state
+        self.now = self.meet(self.now, rest, before.vars, -1, -1, types.UNIT).state
     }
     self.now = out.state
     if !self.now.live {
@@ -960,10 +1019,7 @@ fn Walk.leave(mut self, v: i64) !alloc !panic {
     if self.now.live {
         if self.f.inside { self.f.ways.push(Way { state: self.now, value: v }) } else {
             if let .some(r) = self.f.body.result_local { self.set(r, v) }
-            for e in self.f.body.post {
-                let c = self.expr(e)
-                self.check(c, e.span, "this `ensures` may not hold", true)
-            }
+            for e in self.f.body.post { self.contract(e, e.span, "this `ensures` may not hold") }
         }
     }
     self.dead()
@@ -1090,18 +1146,22 @@ fn Walk.rounds(mut self, kind: Kind, start: i64, inv: Vec(tir.Node), body: tir.N
     let entry = self.now
     let spots: Vec(Spot) = []
     let seen: Vec(tir.Node) = []
-    if let .while_(conds) = kind { for c in conds {
-        changed(c.node, mut spots)
-        compared(c.node, mut seen)
-    } }
-    changed(body, mut spots)
-    compared(body, mut seen)
+    let cuts: Vec(Vec(tir.Node)) = []
+    let order: Vec(Vec(tir.Node)) = []
+    let code: Vec(tir.Node) = []
+    if let .while_(conds) = kind { code = conds.map(|c| c.node) }
+    code.push(body)
+    for n in code {
+        changed(n, mut spots)
+        compared(n, mut seen)
+        self.places(n, mut cuts, mut order)
+    }
     spots = apart(spots.filter(|s| (entry.vars.get(s.local) ?? -1) >= 0))
     // Around another loop, or in a function that is called more than once, this comes again and again.
     // What did not hold then is not tried again.
     let key = "${body.span.file}:${body.span.start}:${self.at}:${self.open}"
     let before = self.settled.get(key)
-    let all = self.guesses(spots, seen)
+    let all = self.guesses(spots, seen, cuts, order)
     let numbers: Vec(i64) = []
     for k, g in all {
         if let .some(old) = before && !old.contains(k) { continue }
@@ -1146,7 +1206,7 @@ fn Walk.rounds(mut self, kind: Kind, start: i64, inv: Vec(tir.Node), body: tir.N
         self.now = s
         self.invariants(kind, next, inv, "this `invariant` may not hold after a round")
     }
-    self.now = self.meet_all(turn.out)
+    self.now = self.meet_all(turn.out, entry.vars)
 }
 
 /// Shows the invariants for the round that `at` begins.
@@ -1157,10 +1217,7 @@ fn Walk.invariants(mut self, kind: Kind, at: i64, inv: Vec(tir.Node), what: str)
         self.set(i, at)
         self.fact(self.t.below(at, to))
     }
-    for v in inv {
-        let c = self.expr(v)
-        self.check(c, v.span, what, true)
-    }
+    for v in inv { self.contract(v, v.span, what) }
     // For `for i in a..b` they say something only if there is a round.
     if let .count(_, _) = kind { self.now = before }
 }
@@ -1187,10 +1244,7 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
     let out: Vec(State) = []
     match kind {
         .while_(conds) => {
-            for v in inv {
-                let c = self.assume(v)
-                self.fact(c)
-            }
+            for v in inv { self.suppose(v) }
             out.push(self.conditions(conds))
         }
         .count(i, to) => {
@@ -1204,18 +1258,12 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
             self.now = before
             self.fact(self.t.below(at, to))
             self.set(i, at)
-            for v in inv {
-                let c = self.assume(v)
-                self.fact(c)
-            }
+            for v in inv { self.suppose(v) }
         }
         .each(first, second, xs, ty) => {
             let n = self.t.length(xs)
             self.fact(self.t.at_most(at, n))
-            for v in inv {
-                let c = self.assume(v)
-                self.fact(c)
-            }
+            for v in inv { self.suppose(v) }
             let before = self.now
             self.fact(self.t.at_most(n, at))
             out.push(self.now)
@@ -1252,6 +1300,72 @@ fn Walk.turn(mut self, kind: Kind, entry: State, spots: Vec(Spot), guesses: Vec(
     let nexts = l.nexts
     if self.now.live { nexts.push(self.now) }
     Turn { out: out.filter(|s| s.live), nexts, at }
+}
+
+/// A contract that has to hold here. Afterwards it is a fact: the program checks it.
+fn Walk.contract(mut self, n: tir.Node, span: tree.Span, what: str) !alloc !panic {
+    if !self.now.live { return }
+    if self.quiet > 0 { return self.suppose(n) }
+    let proved = self.each_way(n, true)
+    let known: Vec(str) = if proved { [] } else { self.lately() }
+    self.checks.push(Check { span: self.at ?? span, what, contract: true, proved, known })
+}
+
+/// Something that the program has checked, or will have, is true.
+fn Walk.suppose(mut self, n: tir.Node) !alloc !panic {
+    self.quiet += 1
+    self.hush += 1
+    let _ = self.each_way(n, false)
+    self.quiet -= 1
+    self.hush -= 1
+}
+
+/// Goes into the cases of a condition, so that what holds in one of them is said there and not of all at once.
+/// Whether it is shown in all of them, if that is asked. Then it is a fact.
+fn Walk.each_way(mut self, n: tir.Node, ask: bool) !alloc !panic -> bool {
+    if !self.now.live { return true }
+    match n.kind {
+        .both(a, b) => {
+            let x = self.each_way(a, ask)
+            let y = self.each_way(b, ask)
+            return x && y
+        }
+        .block([], .some(x)) => return self.each_way(x, ask)
+        .choose(conds, then, .some(other)) => {
+            let from = self.now.vars
+            let failed = self.conditions(conds)
+            let x = self.each_way(then, ask)
+            let one = self.now
+            self.now = failed
+            let y = self.each_way(other, ask)
+            self.now = self.meet(one, self.now, from, -1, -1, types.UNIT).state
+            return x && y
+        }
+        .matches(x, arms) => {
+            let v = self.expr(x)
+            let ok = true
+            let out = State { live: false }
+            for i, a in arms {
+                let yes = self.pattern(a.pattern, v)
+                let before = self.now
+                let rest = self.enter_arm(a, v, yes)
+                if !self.each_way(a.body, ask) { ok = false }
+                out = self.meet(out, self.now, before.vars, -1, -1, types.UNIT).state
+                self.now = before
+                if i + 1 == arms.len() && a.guard.is_none() { break }
+                self.fact(self.t.not(yes))
+                self.now = self.meet(self.now, rest, before.vars, -1, -1, types.UNIT).state
+            }
+            self.now = out
+            if !self.now.live { self.dead() }
+            return ok
+        }
+        _ => {}
+    }
+    let c = self.expr(n)
+    let ok = !ask || self.holds(c)
+    self.fact(c)
+    ok
 }
 
 /// The value of something that the program has checked or will have.
@@ -1343,12 +1457,40 @@ fn is_simple(n: tir.Node) !alloc -> bool {
     }
 }
 
+/// Texts and the places in them that the code looks at.
+fn Walk.places(self, n: tir.Node, mut out: Vec(Vec(tir.Node)), mut order: Vec(Vec(tir.Node))) !alloc {
+    if let .lambda(_) = n.kind { return }
+    if let .call(id, args) = n.kind && args.len() >= 2 && out.len() < 8 {
+        let name = self.s.fns[self.s.insts[id].func].full_name
+        if (name == "str.byte" || name == "str.slice") && is_simple(args[0].node) {
+            // From where to where: the first is not behind the second.
+            if name == "str.slice" && is_place(args[1].node) && is_place(args[2].node) { order.push([args[1].node, args[2].node]) }
+            for a in args[1..] {
+                let pair = [args[0].node, a.node]
+                if is_place(a.node) && !out.any(|p| self.spells(p) == self.spells(pair)) { out.push(pair) }
+            }
+        }
+    }
+    for p in n.parts() { self.places(p, mut out, mut order) }
+}
+
+/// As it stands in the source.
+fn Walk.spells(self, nodes: Vec(tir.Node)) !alloc -> Vec(str) { nodes.map(|n| self.s.diags.files[n.span.file].source[n.span.start..n.span.end]) }
+
+fn is_place(n: tir.Node) -> bool {
+    match n.kind {
+        .local(_) => true
+        .field(x, _) => is_place(x)
+        _ => false
+    }
+}
+
 fn uses(n: tir.Node, mut out: Vec(i64)) !alloc {
     if let .local(i) = n.kind { out.push(i) }
     for p in n.parts() { uses(p, mut out) }
 }
 
-fn Walk.guesses(mut self, spots: Vec(Spot), seen: Vec(tir.Node)) !alloc -> Vec(Guess) {
+fn Walk.guesses(mut self, spots: Vec(Spot), seen: Vec(tir.Node), cuts: Vec(Vec(tir.Node)), order: Vec(Vec(tir.Node))) !alloc -> Vec(Guess) {
     let all: Vec(Spot) = []
     for s in spots {
         if self.is_struct(s.ty) {
@@ -1381,15 +1523,22 @@ fn Walk.guesses(mut self, spots: Vec(Spot), seen: Vec(tir.Node)) !alloc -> Vec(G
             }
         }
     }
+    for p in order { if self.in_sight(p) { out.push(.at_most(p[0], p[1])) } }
+    for c in cuts { if self.in_sight(c) { out.push(.whole(c[0], c[1])) } }
     for n in seen {
         let .binary(op, a, b) = n.kind else { continue }
-        let there: Vec(i64) = []
-        uses(n, mut there)
-        if there.any(|i| (self.now.vars.get(i) ?? -1) < 0) { continue }
+        if !self.in_sight([n]) { continue }
         if op != .gt && op != .ge || op == .eq || op == .ne { out.push(.at_most(a, b)) }
         if op != .lt && op != .le { out.push(.at_most(b, a)) }
     }
     out
+}
+
+/// Whether all variables in it are there before the loop.
+fn Walk.in_sight(self, nodes: Vec(tir.Node)) !alloc -> bool {
+    let there: Vec(i64) = []
+    for n in nodes { uses(n, mut there) }
+    there.all(|i| (self.now.vars.get(i) ?? -1) >= 0)
 }
 
 fn Walk.value_of(mut self, s: Spot) !alloc -> i64 {
@@ -1445,19 +1594,28 @@ fn Walk.guess(mut self, g: Guess, at: i64, start: i64) !alloc !panic -> i64 {
             self.t.equal(d, old)
         }
         .at_most(a, b) => {
-            // The same words have to say the same thing everywhere. They would not if a call in them had ways
-            // that are open in one place and shut in another.
-            let before = self.now
-            let was = self.bent
-            self.bent = false
-            let x = self.assume(a)
-            let y = self.assume(b)
-            let bent = self.bent || !self.now.live
-            self.bent = was
-            self.now = before
-            if bent { self.unknown_truth() } else { self.t.at_most(x, y) }
+            let p = self.straight(a, b) ?? return self.unknown_truth()
+            self.t.at_most(p[0], p[1])
+        }
+        .whole(a, b) => {
+            let p = self.straight(a, b) ?? return self.unknown_truth()
+            self.edge(p[0], p[1])
         }
     }
+}
+
+/// The values of both, if they say the same thing everywhere. They would not if a call in them had ways that
+/// are open in one place and shut in another.
+fn Walk.straight(mut self, a: tir.Node, b: tir.Node) !alloc !panic -> Option(Vec(i64)) {
+    let before = self.now
+    let was = self.bent
+    self.bent = false
+    let x = self.assume(a)
+    let y = self.assume(b)
+    let bent = self.bent || !self.now.live
+    self.bent = was
+    self.now = before
+    if bent { .none } else { .some([x, y]) }
 }
 
 // ---- calls
@@ -1586,6 +1744,12 @@ fn Walk.call(mut self, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -
     if !self.now.live { return self.nothing(n.ty) }
     let info = self.s.fns[self.s.insts[id].func]
     if info.is_extern { return self.known_call(n, info, args, vals, places) }
+    if info.full_name == "str.is_boundary" && self.s.is_std(info.module) {
+        let a = self.t.natural(vals[1])
+        let b = self.t.at_most(vals[1], self.t.length(vals[0]))
+        let c = self.edge(vals[0], vals[1])
+        return self.t.both(a, self.t.both(b, c))
+    }
     let body = self.s.insts[id].body ?? return self.nothing(n.ty)
     let vars: Vec(i64) = Vec.filled(body.locals.len(), -1)
     for i, p in body.params { vars[p] = vals[i] }
@@ -1597,14 +1761,12 @@ fn Walk.call(mut self, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -
     if at.is_none() { self.via = info.name }
     if !body.pre.is_empty() {
         let saved = self.enter(body, vars)
-        for e in body.pre {
-            let c = self.expr(e)
-            self.check(c, n.span, "the `requires` of `${info.name}` may not hold", true)
-        }
+        for e in body.pre { self.contract(e, n.span, "the `requires` of `${info.name}` may not hold") }
         let _ = self.back(saved)
     }
     let v = -1
-    let look = !info.f.is_trusted && !self.open.contains(id) && self.open.len() < DEEP && size(body.body, SMALL + 1) <= SMALL && (self.open.len() <= 1 || !self.loops_in(id, body))
+    // A function that says what it gives is known by that alone.
+    let look = body.post.is_empty() && !info.f.is_trusted && !self.open.contains(id) && self.open.len() < DEEP && size(body.body, SMALL + 1) <= SMALL && (self.open.len() <= 1 || !self.loops_in(id, body))
     if look {
         let hush = if info.effects & PANIC != 0 { 0 } else { 1 }
         let way = self.look_into(id, body, vars, 1, hush)
@@ -1624,10 +1786,7 @@ fn Walk.call(mut self, n: tir.Node, id: i64, args: Vec(tir.Arg)) !alloc !panic -
     if self.now.live && !body.post.is_empty() {
         if let .some(r) = body.result_local { vars[r] = v }
         let saved = self.enter(body, vars)
-        for e in body.post {
-            let c = self.assume(e)
-            self.fact(c)
-        }
+        for e in body.post { self.suppose(e) }
         let _ = self.back(saved)
     }
     self.at = at
@@ -1650,7 +1809,7 @@ fn Walk.look_into(mut self, id: i64, body: tir.Body, vars: Vec(i64), quiet: i64,
         // Only what goes back to the caller has to be one value.
         let s = w.state
         for i in 0..s.vars.len() { if i >= body.locals.len() || body.locals[i].kind != .param_mut { s.vars[i] = -1 } }
-        out = self.meet(out.state, s, out.value, w.value, body.ret)
+        out = self.meet(out.state, s, vars, out.value, w.value, body.ret)
     }
     self.f = saved.f
     let _ = self.open.pop()
@@ -1798,8 +1957,15 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
             let end = self.t.add(r, part)
             let there = self.t.at_most(end, all)
             if info.name == "_find" { there = self.t.both(there, self.t.at_most(vals[2], r)) }
-            // An empty part is found anywhere, also in the middle of a character.
+            // An empty part is found right where the search starts, also in the middle of a character.
             let some = self.t.at_most(one, part)
+            if info.name == "_find" {
+                let here = self.t.equal(r, vals[2])
+                let a = self.t.natural(vals[2])
+                let b = self.t.natural(r)
+                let when = self.t.both(self.t.equal(part, zero), self.t.both(a, b))
+                self.fact(self.t.implies(when, here))
+            }
             let a = self.edge(vals[0], r)
             let b = self.edge(vals[0], end)
             let edges = self.t.both(a, b)
@@ -1887,6 +2053,11 @@ fn Walk.known_call(mut self, n: tir.Node, info: sema.Fn, args: Vec(tir.Arg), val
 
 fn Walk.edge(mut self, s: i64, i: i64) !alloc -> i64 {
     if i == self.t.number(0) || i == self.t.length(s) { return self.t.yes() }
+    // Text that was cut out of another: its characters are those there. Whoever asks says too that `i` is in it.
+    if let .some(xs) = self.t.args(s, .slice) {
+        let there = self.t.add(xs[1], i)
+        return self.edge(xs[0], there)
+    }
     self.t.app(.edge, [s, i], .truth)
 }
 
@@ -1918,17 +2089,14 @@ pub fn function(mut s: sema.Sema, id: i64) !alloc !panic -> Option(Report) {
     let inst = s.insts[id]
     let body = inst.body?
     let info = s.fns[inst.func]
-    let w = Walk { s: sema.take(mut s), f: Frame { body }, open: [id] }
+    let w = Walk { s: sema.take(mut s), f: Frame { body }, open: [id], hard: body.proved || !body.pre.is_empty() || !body.post.is_empty() }
     for p in body.params {
         let l = body.locals[p]
         let v = w.fresh(l.name, l.ty)
         w.set(p, v)
     }
     for k in body.snapshots { w.set(k.inner, w.now.vars[k.outer]) }
-    for e in body.pre {
-        let c = w.assume(e)
-        w.fact(c)
-    }
+    for e in body.pre { w.suppose(e) }
     let v = w.expr(body.body)
     if w.now.live { w.leave(v) }
     let out = Report { name: info.full_name, span: info.decl.name.span, asked: body.proved, checks: once(w.checks) }

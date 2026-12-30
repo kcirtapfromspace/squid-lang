@@ -88,6 +88,8 @@ pub struct Terms {
     index: HashMap(Term, i64) = HashMap.new()
     /// For messages: what the unknowns are called.
     names: Vec(str) = []
+    /// The names of fields, for messages.
+    labels: HashMap(i64, str) = HashMap.new()
 }
 
 /// A sum on its way.
@@ -783,6 +785,11 @@ pub fn Terms.text(self, t: i64) !alloc -> str {
             .slice => "${self.text(xs[0])}[${self.text(xs[1])}..${self.text(xs[2])}]"
             .list => "[${xs.map(|x| self.text(x)).join(", ")}]"
             .text(s) => "\"${s}\""
+            .edge => "${self.text(xs[0])}.is_boundary(${self.text(xs[1])})"
+            .has => "${self.text(xs[0])}.contains(${self.text(xs[1])})"
+            .field(_) => if let .some(name) = self.labels.get(t) { "${self.text(xs[0])}.${name}" } else { "…" }
+            .tag => "tag(${self.text(xs[0])})…"
+            .payload(v, i) => "${self.text(xs[0])}.${v}.${i}…"
             _ => "…"
         }
     }

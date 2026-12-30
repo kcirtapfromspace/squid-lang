@@ -17,7 +17,14 @@ struct State {
     apps: Vec(i64) = []
     focus: HashSet(i64) = HashSet.new()
     half: i64 = -1
+    /// 2^62, also once its value is among the facts.
+    limit: i64 = -1
+    /// The facts that say what an atom is at least and at most.
+    low: HashMap(i64, Bound) = HashMap.new()
+    high: HashMap(i64, Bound) = HashMap.new()
 }
+
+struct Bound { value: i64, fact: i64 }
 
 struct Answer { proof: logic.Proof, used: i64 }
 
@@ -57,12 +64,15 @@ fn State.discover(mut self, mut t: logic.Terms, input: Vec(i64), mut fuel: i64) 
                 .app(op, args, _) => {
                     todo.extend(args)
                     match op {
-                        .half => if depth <= 1 { self.half = a }
+                        .half => if depth <= 1 {
+                            self.half = a
+                            self.limit = a
+                        }
                         .both | .either | .not | .natural | .zero | .same | .yes | .no => {}
                         _ => self.apps.push(a)
                     }
                     match op {
-                        .length | .item | .times | .quotient | .remainder | .masked | .shifted => rules.push(a)
+                        .length | .item | .times | .quotient | .remainder | .masked | .shifted | .edge | .same => rules.push(a)
                         _ => {}
                     }
                 }
@@ -85,6 +95,62 @@ fn State.discover(mut self, mut t: logic.Terms, input: Vec(i64), mut fuel: i64) 
         }
     }
     true
+}
+
+/// What a statement about one atom alone says: `by * atom + base`, with `by` 1 or -1.
+struct Single { atom: i64, by: i64, base: i64, exact: bool }
+
+fn single(t: logic.Terms, f: i64) -> Option(Single) {
+    let .app(op, args, _) = t.list[f] else { return .none }
+    if op != .natural && op != .zero { return .none }
+    match t.list[args[0]] {
+        .number(_) => .none
+        .sum(base, ps) => {
+            let p = ps[0]
+            if ps.len() != 1 || p.by != 1 && p.by != -1 || base <= -(1 << 62) || base >= 1 << 62 { return .none }
+            .some(Single { atom: p.atom, by: p.by, base, exact: op == .zero })
+        }
+        _ => .some(Single { atom: args[0], by: 1, base: 0, exact: op == .zero })
+    }
+}
+
+/// Notes what fact `i` says about one atom. Gives the two facts that cannot be together.
+fn State.narrow(mut self, t: logic.Terms, i: i64) !alloc -> Option(Vec(i64)) {
+    let s = single(t, self.facts[i])?
+    let least = if s.exact { -s.base * s.by } else { -s.base }
+    if s.exact || s.by == 1 {
+        if let .some(h) = self.high.get(s.atom) && h.value < least { return .some([i, h.fact]) }
+        let old = self.low.get(s.atom)
+        if old == .none || (old ?? Bound { value: 0, fact: 0 }).value < least { self.low[s.atom] = Bound { value: least, fact: i } }
+    }
+    let most = if s.exact { least } else { s.base }
+    if s.exact || s.by == -1 {
+        if let .some(l) = self.low.get(s.atom) && l.value > most { return .some([i, l.fact]) }
+        let old = self.high.get(s.atom)
+        if old == .none || (old ?? Bound { value: 0, fact: 0 }).value > most { self.high[s.atom] = Bound { value: most, fact: i } }
+    }
+    .none
+}
+
+/// Whether what is known about single atoms rules the statement out.
+fn State.is_out(self, t: logic.Terms, f: i64, depth: i64) -> bool {
+    if self.known.contains(f) { return false }
+    if depth < 6 && let .app(.both, xs, _) = t.list[f] { return self.is_out(t, xs[0], depth + 1) || self.is_out(t, xs[1], depth + 1) }
+    if depth < 6 && let .app(.either, xs, _) = t.list[f] { return self.is_out(t, xs[0], depth + 1) && self.is_out(t, xs[1], depth + 1) }
+    if let .app(.not, xs, _) = t.list[f] {
+        let .some(s) = single(t, xs[0]) else { return false }
+        if !s.exact { return false }
+        let v = -s.base * s.by
+        let .some(l) = self.low.get(s.atom) else { return false }
+        let .some(h) = self.high.get(s.atom) else { return false }
+        return l.value == v && h.value == v
+    }
+    let .some(s) = single(t, f) else { return false }
+    let least = if s.exact { -s.base * s.by } else { -s.base }
+    if (s.exact || s.by == 1) && let .some(h) = self.high.get(s.atom) && h.value < least { return true }
+    let most = if s.exact { least } else { s.base }
+    if (s.exact || s.by == -1) && let .some(l) = self.low.get(s.atom) && l.value > most { return true }
+    false
 }
 
 fn State.close(self, i: i64, j: i64) -> Answer {
@@ -110,7 +176,14 @@ fn State.propagate(mut self, mut t: logic.Terms) !alloc -> Option(Answer) {
             match op {
                 .both => for k, x in xs { let _ = self.record(x, .side(i, k == 1), self.uses[i]) }
                 .either => self.choices.push(i)
-                .natural | .zero => self.rows.push(i)
+                .natural | .zero => {
+                    self.rows.push(i)
+                    if let .some(pair) = self.narrow(t, i) && let .some(a) = self.row(t, pair[0]) && let .some(b) = self.row(t, pair[1]) {
+                        let x = a.parts[0]
+                        let y = b.parts[0]
+                        if let .some(j) = self.combine(mut t, a, b, x.by, y.by) && self.facts[j] == no { return .some(self.close(j, j)) }
+                    }
+                }
                 .same => {
                     let a = self.root(xs[0])
                     let b = self.root(xs[1])
@@ -314,6 +387,8 @@ fn State.linear(mut self, mut t: logic.Terms, mut fuel: i64, focused: bool) !all
             let c = counts[a]
             let cost = if c.pivot >= 0 { c.pos + c.neg - 1 } else { c.pos * c.neg }
             if c.pivot >= 0 && self.focus.contains(a) && !self.apps.is_empty() { cost += 1 }
+            // 2^62 goes last: with its value put in early, sums leave 64 bits though the end result fits.
+            if a == self.limit { cost = 256 }
             // Keep goal arguments available for congruence after substitution.
             if cost < best || cost == best && self.focus.contains(atom) && !self.focus.contains(a) {
                 best = cost
@@ -356,6 +431,8 @@ fn State.choice(self, t: logic.Terms) -> Option(i64) {
     for i in self.choices {
         let xs = t.args(self.facts[i], .either)?
         if self.known.contains(xs[0]) || self.known.contains(xs[1]) { continue }
+        // One side is impossible: there is really only one way to go.
+        for x in xs { if self.is_out(t, x, 0) { return .some(x) } }
         for x in xs {
             let cost = if t.args(x, .either) != .none || t.args(x, .both) != .none { 4 } else { 1 }
             if !self.focus.contains(x) { cost += 2 }
@@ -540,6 +617,20 @@ test "loop, midpoint, digits and cuts" {
     examples([], [t.not(t.equal(t.mul(i, two), odd)), t.below(one, most), t.equal(t.wide(1, 0), t.number(1 << 62))], [t.equal(i, n)], t)
     let x = t.add(t.mul(i, two), b)
     examples([t.at_most(x, one), t.natural(b)], [t.at_most(i, z)], [t.below(i, z)], t)
+}
+
+test "the smaller of two" {
+    let t = logic.Terms {}
+    let i = t.unknown("i", .number)
+    let m = t.unknown("m", .number)
+    let one = t.number(1)
+    let first = t.both(t.below(one, i), t.equal(m, one))
+    let second = t.both(t.at_most(i, one), t.equal(m, i))
+    let facts = [t.at_most(one, i), t.at_most(i, t.number(99)), t.either(first, second)]
+    let sum = t.add(i, m)
+    let low = t.wide(-2, 0)
+    let most = t.wide(2, -1)
+    examples(facts, [t.at_most(sum, most), t.at_most(low, sum), t.at_most(sum, t.number(100)), t.at_most(m, one)], [t.at_most(sum, t.number(99)), t.below(m, one)], t)
 }
 
 test "integer operations and three alternatives" {
