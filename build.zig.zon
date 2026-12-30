@@ -7,10 +7,12 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
-        "runtime",
-        "src",
+        "compiler",
+        "self",
         "tests",
         "SQUID.md",
         "README.md",
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
     },
 }

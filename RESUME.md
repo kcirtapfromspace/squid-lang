@@ -4,7 +4,7 @@ Read this first, then act.
 
 ## Where it stands
 
-Squid v1 is on branch `v1`, which has never been pushed. It is a new compiler (`compiler/`, Zig 0.16, one C
+Squid v1 is on branch `v1`, public since 2026-12-30 under MIT or Apache 2.0. It is a new compiler (`compiler/`, Zig 0.16, one C
 backend) for a new language under v0's rule. v0 is tag `v0` and branch `main`; its phase notes are in the
 `RESUME.md` of that tag.
 
@@ -48,7 +48,7 @@ python3 bench/run.py                                    # after any change meant
 
 ## Next
 
-- Before a release: choose a licence, push, set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
+- Before a release: set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
   (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
 - Still missing: HTTP/2, structured concurrency with cancellation, vector instructions.

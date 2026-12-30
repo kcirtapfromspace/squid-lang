@@ -23,8 +23,9 @@ for target in aarch64-macos x86_64-macos aarch64-linux-musl x86_64-linux-musl; d
     mkdir "$out/$name"
     zig cc -target $target -std=gnu17 -O2 -fno-strict-aliasing -fno-finite-loops -ffp-contract=off -w -s -pthread \
         -o "$out/$name/squidc" "$out/squidc.c" -lm
+    cp LICENSE-MIT LICENSE-APACHE "$out/$name"
     # Flat, so that the file can be put anywhere.
-    tar --no-xattrs -czf "$out/$name.tar.gz" -C "$out/$name" squidc
+    tar --no-xattrs -czf "$out/$name.tar.gz" -C "$out/$name" squidc LICENSE-MIT LICENSE-APACHE
     rm -r "$out/$name"
 done
 rm "$out/squidc.c"

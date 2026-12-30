@@ -24,6 +24,7 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
 - One C backend instead of an interpreter, LLVM and C. The compiler is rewritten (26,000 lines to 10,000).
 - A second compiler, written in Squid (`self/`). It gives the same messages and the same C as the first, and compiles itself.
   It is the one in the releases; `prove` is only there.
+- MIT or Apache 2.0, whichever suits you.
 - `new`, `run`, `test`, `fix`, `doc`, `guide`, `add`, `fetch`; a complete language server.
 
 ## v0 (2026-05-06)

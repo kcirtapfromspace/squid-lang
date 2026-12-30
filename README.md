@@ -36,13 +36,13 @@ fn main() !io !net !proc !alloc -> Result(unit) {
 On macOS or Linux, once there is a release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/v1/tools/install.sh | sh
 ```
 
 From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
 ```sh
-git clone https://github.com/kcirtapfromspace/squid-lang && cd squid-lang
+git clone -b v1 https://github.com/kcirtapfromspace/squid-lang && cd squid-lang
 zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
@@ -111,4 +111,7 @@ function at a time and cannot show "for all" and "there is"; what it leaves open
 [memory safety](docs/safety.md) · [proofs](docs/proofs.md) · [the design and its reasons](SQUID.md) ·
 [inside the compiler](docs/internals.md) · [changes](CHANGELOG.md) · [the design log](docs/duck-log.md)
 
-License: to be decided.
+## License
+
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), whichever suits you. Unless you say otherwise, what you contribute is
+under both as well.
