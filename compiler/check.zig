@@ -121,8 +121,10 @@ fn function(s: *Sema, id: u32, args: []const Type, generic: bool) ?*const tir.Bo
             c.scope().names.append(s.arena, .{ .name = "result", .local = result_local.? }) catch @panic("out of memory");
         }
         c.in_contract = true;
+        c.in_ensures = k.ensures;
         const e = c.expect(k.expr, .bool_);
         c.in_contract = false;
+        c.in_ensures = false;
         c.pop();
         if (c.effects != before) s.diags.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses {s}", .{s.showEffects(c.effects & ~before)});
         c.effects = before;
@@ -134,6 +136,8 @@ fn function(s: *Sema, id: u32, args: []const Type, generic: bool) ?*const tir.Bo
     const out = c.finish(info.full_name, params, body);
     const b = s.arena.create(tir.Body) catch @panic("out of memory");
     b.* = out.*;
+    b.proved = f.proved;
+    b.snapshots = c.snapshots.items;
     b.requires = requires.items;
     b.ensures = ensures.items;
     b.result_local = result_local;
@@ -161,6 +165,9 @@ const Ctx = struct {
     is_test: bool = false,
     is_const: bool = false,
     in_contract: bool = false,
+    in_ensures: bool = false,
+    read_only: usize = 0,
+    snapshots: std.ArrayList(tir.Capture) = .empty,
     in_defer: bool = false,
     parent: ?*Ctx = null,
     locals: std.ArrayList(tir.Local) = .empty,
@@ -253,6 +260,24 @@ const Ctx = struct {
         }
         const p = c.parent orelse return null;
         const outer = p.lookup(name) orelse return null;
+        return c.capture(p, outer);
+    }
+
+    fn snapshot(c: *Ctx, name: []const u8) ?u32 {
+        if (c.parent) |p| return c.capture(p, p.snapshot(name) orelse return null);
+        if (!c.in_ensures or std.mem.eql(u8, name, "_")) return null;
+        for (c.locals.items, 0..) |l, i| {
+            if ((l.kind != .param and l.kind != .param_mut) or !std.mem.eql(u8, name, l.name)) continue;
+            for (c.snapshots.items) |k| if (k.outer == i) return k.inner;
+            const id: u32 = @intCast(c.locals.items.len);
+            c.locals.append(c.s.arena, .{ .name = name, .ty = l.ty, .kind = .result, .span = l.span }) catch @panic("out of memory");
+            c.snapshots.append(c.s.arena, .{ .outer = @intCast(i), .inner = id }) catch @panic("out of memory");
+            return id;
+        }
+        return null;
+    }
+
+    fn capture(c: *Ctx, p: *Ctx, outer: u32) u32 {
         for (c.captures.items) |k| if (k.outer == outer) return k.inner;
         p.locals.items[outer].used = true;
         const l = p.locals.items[outer];
@@ -446,6 +471,22 @@ const Ctx = struct {
         return c.node(if (ends) .never else .unit, b.span, .{ .block = .{ .stmts = stmts.items, .value = null } });
     }
 
+    /// Check effects separately even if earlier statements already used them.
+    fn invariants(c: *Ctx, xs: []const *const ast.Expr) []const *const Node {
+        if (xs.len == 0) return &.{};
+        const saved = .{ c.in_contract, c.read_only, c.effects, c.sites };
+        defer c.in_contract, c.read_only, c.effects, c.sites = saved;
+        c.in_contract = true;
+        c.read_only = c.locals.items.len;
+        const out = c.list(*const Node, xs.len);
+        for (xs, out) |x, *v| {
+            c.effects = 0;
+            v.* = c.expect(x, .bool_);
+            if (c.effects != 0) c.s.diags.err("CTR_EFFECT", x.span, "an invariant cannot have effects; this one uses {s}", .{c.s.showEffects(c.effects)});
+        }
+        return out;
+    }
+
     /// Returns whether control never gets past it.
     fn statement(c: *Ctx, st: *const ast.Stmt, out: *std.ArrayList(tir.Stmt)) bool {
         const s = c.s;
@@ -520,10 +561,11 @@ const Ctx = struct {
                 defer c.pop();
                 // A `break` in the condition leaves this loop.
                 c.loops.append(s.arena, .{}) catch @panic("out of memory");
+                const inv = c.invariants(w.invariants);
                 const conds = c.conditions(w.conds);
                 const body = c.block(w.body, .unit);
                 const loop = c.loops.pop().?;
-                out.append(s.arena, .{ .while_ = .{ .conds = conds, .body = body } }) catch @panic("out of memory");
+                out.append(s.arena, .{ .while_ = .{ .conds = conds, .invariants = inv, .body = body } }) catch @panic("out of memory");
                 return w.conds.len == 1 and w.conds[0].pattern == null and w.conds[0].expr.kind == .bool_ and w.conds[0].expr.kind.bool_ and !loop.has_break;
             },
             .for_ => |f| {
@@ -547,12 +589,14 @@ const Ctx = struct {
                     const id = c.declare(f.first.text, from.ty, .bind, f.first.span);
                     c.locals.items[id].used = true; // Counting without looking at the number is fine.
                     c.loops.append(s.arena, .{}) catch @panic("out of memory");
+                    const inv = c.invariants(f.invariants);
                     const body = c.block(f.body, .unit);
                     _ = c.loops.pop();
-                    out.append(s.arena, .{ .for_range = .{ .local = id, .from = from, .to = to, .body = body } }) catch @panic("out of memory");
+                    out.append(s.arena, .{ .for_range = .{ .local = id, .from = from, .to = to, .invariants = inv, .body = body } }) catch @panic("out of memory");
                     return false;
                 }
                 const iter = c.settled(c.expr(f.iter, .hole));
+                const inv = c.invariants(f.invariants);
                 var first: ?u32 = null;
                 var second: ?u32 = null;
                 switch (s.types.kind(iter.ty)) {
@@ -581,7 +625,7 @@ const Ctx = struct {
                 c.loops.append(s.arena, .{}) catch @panic("out of memory");
                 const body = c.block(f.body, .unit);
                 _ = c.loops.pop();
-                out.append(s.arena, .{ .for_each = .{ .first = first, .second = second, .iter = iter, .body = body } }) catch @panic("out of memory");
+                out.append(s.arena, .{ .for_each = .{ .first = first, .second = second, .iter = iter, .invariants = inv, .body = body } }) catch @panic("out of memory");
                 return false;
             },
             .defer_ => |e| {
@@ -986,7 +1030,7 @@ const Ctx = struct {
                 s.use(.{ .span = e.span, .def = l.span, .what = .{ .value = .{ .name = name, .ty = l.ty } } });
                 if (l.kind != .let_ and l.kind != .param_mut) l.used = true; // One complaint is enough.
                 l.written = true;
-                if (c.in_contract and l.kind != .let_) return c.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `{s}`", .{name});
+                if (c.in_contract and (id < c.read_only or l.kind != .let_)) return c.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `{s}`", .{name});
                 switch (l.kind) {
                     .let_, .param_mut => {},
                     .param => return c.failNote("MUT_PARAM", e.span, l.span, "it is declared here", "the parameter `{s}` is read-only; write `mut {s}: ...` in the signature to change the caller's value, or copy it with `let`", .{ name, name }),
@@ -1216,6 +1260,10 @@ const Ctx = struct {
 
     pub fn expr(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
         const s = c.s;
+        if (c.in_contract) switch (e.kind) {
+            .return_, .try_, .break_, .continue_ => return c.fail("CTR_CONTROL", e.span, "a contract or invariant cannot use `return`, `?`, `break` or `continue`", .{}),
+            else => {},
+        };
         switch (e.kind) {
             .int => |v| return c.intLiteral(v, false, want, e.span),
             .byte => |v| return c.intLiteral(v, false, if (want.isInt() or want == .f64) want else .u8, e.span),
@@ -1263,12 +1311,23 @@ const Ctx = struct {
                     const args = c.list(ast.Arg, 2);
                     args[0] = .{ .is_mut = false, .expr = r.from };
                     args[1] = .{ .is_mut = false, .expr = r.to };
-                    return c.methodCall(obj, null, name, args, want, e.span);
+                    const call_node = c.methodCall(obj, null, name, args, want, e.span);
+                    if (!r.open_end) return call_node;
+                    const open = s.arena.create(Node) catch @panic("out of memory");
+                    open.* = call_node.*;
+                    open.open_end = true;
+                    return open;
                 }
                 return c.indexOf(obj, x.index, e.span);
             },
             .range => return c.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`", .{}),
             .call => |k| {
+                if (k.callee.kind == .ident and std.mem.eql(u8, k.callee.kind.ident, "old")) {
+                    if (k.types.len == 0 and k.args.len == 1 and !k.args[0].is_mut and k.args[0].expr.kind == .ident) {
+                        if (c.snapshot(k.args[0].expr.kind.ident)) |id| return c.node(c.locals.items[id].ty, e.span, .{ .local = id });
+                    }
+                    return c.fail("CTR_OLD", e.span, "`old` takes one parameter name in an `ensures` clause", .{});
+                }
                 if (k.types.len == 0) return c.call(k.callee, k.args, want, e.span);
                 // The function to be called picks its types up again by where the call is.
                 c.given.append(s.arena, .{ .span = e.span, .types = k.types }) catch @panic("out of memory");
@@ -1626,7 +1685,7 @@ const Ctx = struct {
         var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
         const loose = ret != .hole and s.types.mentions(ret, .hole);
         const before = .{ s.diags.list.items.len, s.diags.errors };
-        var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .in_contract = c.in_contract };
+        var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c };
         in.push();
         const params = c.list(types.FnParam, l.params.len);
         const ids = c.list(u32, l.params.len);

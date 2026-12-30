@@ -49,6 +49,7 @@ const Markdown = struct {
     fn function(m: *Markdown, s: *sema.Sema, f: *const sema.Fn) !void {
         try m.begin(f.decl.doc);
         try m.w.print("{s}\n", .{s.showSignature(f)});
+        if (f.f.proved) try m.w.writeAll("    proved\n");
     }
 };
 

@@ -612,6 +612,13 @@ const Gen = struct {
         }
         for (b.captures) |k| f.text[k.inner] = g.fmt("env->c{d}", .{k.inner});
         f.pushFrame();
+        // Snapshots outlive the normal unwind, including deferred actions.
+        for (b.snapshots) |k| {
+            const ty = b.locals[k.inner].ty;
+            const name = f.text[k.inner];
+            f.line("{s} {s} SQ_UNUSED = {s};", .{ g.cType(ty), name, f.text[k.outer] });
+            if (g.managed(ty)) f.line("{s}", .{g.retainText(ty, name)});
+        }
         for (b.requires) |r| f.contract(r, "a `requires` contract is broken");
         const v = f.expr(b.body);
         if (b.body.ty != .never) f.ret_(if (b.ret == .unit or b.ret == .never) null else f.takeLeaving(b.body, v, 0));
@@ -1221,6 +1228,10 @@ const Fun = struct {
             f.frames = .empty;
             f.pushFrame();
             for (f.body.ensures) |e| f.contract(e, "an `ensures` contract is broken");
+            for (f.body.snapshots) |k| {
+                const ty = f.body.locals[k.inner].ty;
+                if (f.g.managed(ty)) f.line("{s}", .{f.g.dropText(ty, f.text[k.inner])});
+            }
             f.frames = saved;
         }
         if (code != null) f.line("return {s};", .{name}) else f.line("return;", .{});
@@ -1404,6 +1415,7 @@ const Fun = struct {
                 const go = f.temp();
                 f.pushFrame();
                 f.line("bool {s} = false;", .{go});
+                for (w.invariants) |v| f.contract(v, "an `invariant` is broken");
                 f.conditions(w.conds, 0, go, w.body, null);
                 f.line("if (!{s}) break;", .{go});
                 f.popFrame(true);
@@ -1419,6 +1431,7 @@ const Fun = struct {
                 f.line("for ({s} {s} = {s}; {s} < {s}; {s}++) {{", .{ g.cType(r.from.ty), i, from.code, i, to.code, i });
                 f.loops.append(g.a, f.frames.items.len) catch oom();
                 f.pushFrame();
+                for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
                 _ = f.expr(r.body);
                 f.popFrame(r.body.ty != .never);
                 _ = f.loops.pop();
@@ -1432,13 +1445,19 @@ const Fun = struct {
                 var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
                 if (!it.cheap) it = f.alias(it);
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) == .vec) f.cName(r.first.?) else f.temp();
+                const len = if (g.s.types.kind(r.iter.ty) == .vec) "sq_vec_len" else "sq_map_len";
+                if (r.invariants.len == 0) {
+                    f.line("for (int64_t {s} = 0; {s} < {s}({s}); {s}++) {{", .{ i, i, len, it.code, i });
+                } else {
+                    f.line("for (int64_t {s} = 0;; {s}++) {{", .{ i, i });
+                    for (r.invariants) |v| f.contract(v, "an `invariant` is broken");
+                    f.line("if ({s} >= {s}({s})) break;", .{ i, len, it.code });
+                }
                 switch (g.s.types.kind(r.iter.ty)) {
                     .vec => |e| {
-                        f.line("for (int64_t {s} = 0; {s} < sq_vec_len({s}); {s}++) {{", .{ i, i, it.code, i });
                         if (r.second) |x| f.text[x] = g.fmt("(({s} *){s}->data)[{s}]", .{ g.cType(e), it.code, i });
                     },
                     .map => |m| {
-                        f.line("for (int64_t {s} = 0; {s} < sq_map_len({s}); {s}++) {{", .{ i, i, it.code, i });
                         if (r.first) |x| f.text[x] = g.fmt("(*({s} *)sq_map_key({s}, {s}))", .{ g.cType(m.key), it.code, i });
                         if (r.second) |x| f.text[x] = g.fmt("(*({s} *)sq_map_value({s}, {s}))", .{ g.cType(m.value), it.code, i });
                     },
@@ -2149,7 +2168,10 @@ const Fun = struct {
         const site_ = std.mem.indexOf(u8, lib, ":site") != null;
         const vals = f.externArgs(args, info, moves);
         const generic_ret = g.s.types.kind(info.ret) == .param;
-        for (vals) |code| g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", code });
+        for (vals, 0..) |code, i| {
+            const value = if (n.open_end and i == 2) g.fmt("{s}({s})", .{ if (n.ty == .str) "sqx_str_len" else "sq_vec_len", vals[0] }) else code;
+            g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", value });
+        }
         for (in.args) |t| g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", g.desc(t) });
         if (site_) g.put(&out, "{s}{s}", .{ if (out.items.len > 0) ", " else "", f.site(n.span) });
         const name = g.a.dupe(u8, info.full_name) catch oom();

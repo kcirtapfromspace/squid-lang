@@ -10,6 +10,10 @@ of it `static` where possible.
 `check.zig` checks a generic function once by itself, for its errors, and once for each set of types it is
 used with. The second pass makes the typed tree, so the backend never sees a type parameter.
 
+Loop nodes carry their invariants in source order. Both function trees keep `proved`.
+The checked body pairs each parameter used by `old` with a snapshot local. The backend retains
+these before preconditions and releases them after deferred actions and postconditions.
+
 ## The same in Squid
 
 `self/src/` has one file for each of those, with the same functions in the same order and nearly the same names,

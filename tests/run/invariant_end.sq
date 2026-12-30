@@ -1,0 +1,9 @@
+fn main() {
+    let i = 0
+    while i < 1
+        invariant i == 0
+    {
+        i += 1
+        continue
+    }
+}

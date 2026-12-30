@@ -62,6 +62,7 @@ pub const Fn = struct {
     params: []const Param,
     effects: []const Effect,
     ret: ?*const TypeExpr,
+    proved: bool = false,
     contracts: []const Contract = &.{},
     /// Missing in trait declarations and `extern fn`.
     body: ?*const Block,
@@ -116,8 +117,8 @@ pub const Stmt = struct {
         let_: struct { pattern: *const Pattern, ty: ?*const TypeExpr, value: *const Expr, else_: ?*const Block },
         assign: struct { target: *const Expr, op: ?BinOp, value: *const Expr },
         expr: *const Expr,
-        while_: struct { conds: []const Cond, body: *const Block },
-        for_: struct { first: Name, second: ?Name, iter: *const Expr, body: *const Block },
+        while_: struct { conds: []const Cond, invariants: []const *const Expr, body: *const Block },
+        for_: struct { first: Name, second: ?Name, iter: *const Expr, invariants: []const *const Expr, body: *const Block },
         defer_: *const Expr,
     },
 };
@@ -163,7 +164,7 @@ pub const Expr = struct {
         field: struct { obj: *const Expr, name: Name },
         index: struct { obj: *const Expr, index: *const Expr },
         /// Only in `for` headers and inside an index.
-        range: struct { from: *const Expr, to: *const Expr },
+        range: struct { open_end: bool = false, from: *const Expr, to: *const Expr },
         call: struct { callee: *const Expr, args: []const Arg, types: []const *const TypeExpr = &.{} },
         /// `.some(x)`: the enum comes from the context.
         dot: struct { name: Name, args: ?[]const Arg },

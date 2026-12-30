@@ -12,6 +12,7 @@ enum Kind {
     binary(i64)
 }
 fn read_text() -> str
+    proved
 const LIMIT: i64 = 4
 trait Size {
     fn size(self) -> i64

@@ -1,0 +1,3 @@
+tests/run/slice_max_text.sq:2:11: trap: the slice 1..9223372036854775807 is out of range; the length is 3
+  in main
+exit 134

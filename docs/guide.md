@@ -172,6 +172,14 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 { xs[0..n] }
 ```
 
+In `ensures`, `old(x)` is the value of parameter `x` before `requires` ran.
+Write `proved` on its own line after the contracts to mark a function for proof. It has no runtime effect.
+
+Between a loop head and its body, write one or more lines like `invariant 0 <= i && i <= xs.len()`.
+Each is checked before every test, including the first and last and after `continue`, but not on `break`.
+In `for i in a..b`, an invariant can use `i` and runs only at the start of each round’s body.
+Contracts and invariants have no effects and cannot leave with `return`, `?`, `break` or `continue`.
+
 ## Effects
 
 | | |
