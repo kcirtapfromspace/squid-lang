@@ -32,8 +32,18 @@ Rust, in `bench/`.
 4. **In turns** (A B C, C B A), at least ten rounds, on a machine that does nothing else. Medians, with the spread. A difference smaller than
    the spread is "the same".
 5. **Losses stay in.** No row is removed because of its result. A case that cannot be written in a language says why.
-6. **Safety cases are the plainest program with the mistake in it**, in safe code, in the build that people ship. Four outcomes count:
-   `refused` by the compiler, `cannot be written`, `stops` with a message, `silent`. A crash by luck (a segmentation fault) is `crashes`, not `stops`.
+6. **Safety cases are the plainest program with the mistake in it**, in safe code, in the build that people ship. Next to it stands the
+   same program without the mistake, which has to build and give the right answer: so a program is never refused for a slip of ours. The outcomes:
+
+   | | |
+   |---|---|
+   | `-` | cannot be written in the language, and the case says why |
+   | `refused` | by the compiler |
+   | `right` | the mistake is none here: the right answer comes out |
+   | `stops` | with a message |
+   | `crashes` | by luck: a segmentation fault |
+   | `hangs`, `grows` | goes on for ever, or takes memory until there is none |
+   | `silent` | goes on with a wrong answer and says nothing |
 7. Versions, flags, machine and date are in every result file.
 
 ## Where the cases come from
