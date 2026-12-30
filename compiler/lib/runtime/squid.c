@@ -793,6 +793,11 @@ static inline uint64_t sq_ten_times(SqWide g, uint64_t c) {
     uint64_t middle = y.low + x.high;
     return (y.high + (middle < y.low)) | (middle > 1);
 }
+// High half of the product with the normalized reciprocal of 10^scale.
+uint64_t sq_decimal_product(uint64_t m, int scale) {
+    sq_ten_once();
+    return sq_product(m, sq_ten[-scale - SQ_TEN_LOW].high).high;
+}
 /// The digits of a finite number above 0, and the power of ten to multiply them with.
 static uint64_t sq_shortest(double value, int *power) {
     uint64_t bits;
@@ -1336,6 +1341,26 @@ static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *
         sq_map_drop(m, k, v);
     }
     *mp = r;
+}
+// Building a fresh, uniquely owned map. Keep the first key and reserve
+// a zeroed value for later decoding. Bound the hint for repeated keys.
+int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint) {
+    if (!*mp) *mp = sq_map_with(hint < 1024 ? hint : 1024, k, v);
+    SqMap *m = *mp;
+    uint32_t h = sq_map_hash(key, k);
+    int64_t s = sq_map_place(m, key, h, k), i = sq_map_entry(m, s);
+    if (i >= 0) return i;
+    if (m->len == m->cap) {
+        sq_map_room(mp, m->cap * 2, k, v);
+        m = *mp;
+        s = sq_map_place(m, key, h, k);
+    }
+    i = m->len++;
+    sq_retain_as(k, key);
+    memcpy(sq_map_key(m, i), key, k->size);
+    memset(sq_map_value(m, i), 0, v->size);
+    m->index[s] = (uint64_t)h << 32 | (uint64_t)m->len;
+    return i;
 }
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v) {
     if (*m && !sq_unique(&(*m)->h)) sq_map_room(m, (*m)->cap, k, v);
