@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/ws · Squid</title>
+<meta name="description" content="WebSocket client and server (RFC 6455). Does not offer or accept compression (`permessage-deflate`).">
+<link rel="canonical" href="https://squid-lang.org/library/ws/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/ws</h1><p>WebSocket client and server (RFC 6455). Does not offer or accept compression (<code>permessage-deflate</code>).</p>
+<article class="item" id="Message"><pre class="sig"><span class="k">enum</span> <span class="t">Message</span> {
+    <span class="m">text</span>(<span class="t">str</span>)
+    <span class="m">binary</span>(<span class="t">Vec</span>(<span class="t">u8</span>))
+}</pre><p>A received WebSocket message.</p>
+</article>
+<article class="item" id="WsError"><pre class="sig"><span class="k">struct</span> <span class="t">WsError</span> {
+    message: <span class="t">str</span>
+    code: <span class="t">i64</span> = <span class="n">0</span>
+    timed_out: <span class="t">bool</span> = <span class="k">false</span>
+}</pre><p>A WebSocket error. <code>code</code> is the RFC 6455 close status code when the connection failed at the protocol level, or zero. <code>timed_out</code> when nothing came within <code>set_timeout</code>: the socket is still good then, and <code>receive</code> can be called again.</p>
+</article>
+<article class="item" id="WsError.show"><pre class="sig"><span class="k">fn</span> <span class="t">WsError</span>.<span class="f">show</span>(self) -&gt; <span class="t">str</span></pre><p>The reason the operation failed.</p>
+</article>
+<article class="item" id="Accept"><pre class="sig"><span class="k">struct</span> <span class="t">Accept</span> {
+    <span class="d">/// Subprotocols the server speaks, in preference order. The first one the client also offers is chosen.</span>
+    subprotocols: <span class="t">Vec</span>(<span class="t">str</span>) = []
+    <span class="d">/// Allowed `Origin` header values. Browsers attach cookies to cross-site WebSocket handshakes and do not</span>
+    <span class="d">/// enforce CORS on them, so a server that uses cookies should list allowed origins here to prevent</span>
+    <span class="d">/// cross-site WebSocket hijacking. Empty allows any origin.</span>
+    origins: <span class="t">Vec</span>(<span class="t">str</span>) = []
+    <span class="d">/// Largest message accepted, in bytes. Default 1 MiB.</span>
+    max_message: <span class="t">i64</span> = <span class="n">1048576</span>
+    <span class="d">/// Seconds of silence before the server pings an idle client. Zero disables keepalive pings.</span>
+    ping_every: <span class="t">f64</span> = <span class="n">30.0</span>
+    <span class="d">/// Seconds to wait for the pong after that ping, for the answer to a Close, and for a client that does not take</span>
+    <span class="d">/// what is sent to it. Then the connection is closed.</span>
+    ping_timeout: <span class="t">f64</span> = <span class="n">30.0</span>
+}</pre><p>Settings for accepting a WebSocket upgrade.</p>
+</article>
+<article class="item" id="Connect"><pre class="sig"><span class="k">struct</span> <span class="t">Connect</span> {
+    <span class="d">/// Extra headers sent with the upgrade request.</span>
+    headers: <span class="t">Vec</span>(<span class="t">Header</span>) = []
+    <span class="d">/// Subprotocols offered to the server, in preference order.</span>
+    subprotocols: <span class="t">Vec</span>(<span class="t">str</span>) = []
+    <span class="d">/// Seconds to wait for connecting and the upgrade handshake. Zero waits without limit.</span>
+    timeout: <span class="t">f64</span> = <span class="n">30.0</span>
+    <span class="d">/// Largest message accepted, in bytes. Default 1 MiB.</span>
+    max_message: <span class="t">i64</span> = <span class="n">1048576</span>
+    <span class="d">/// Path to a PEM CA certificate bundle for `wss://`, overriding the system store when non-empty.</span>
+    ca_file: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+}</pre><p>Settings for opening a WebSocket client connection.</p>
+</article>
+<article class="item" id="Socket"><pre class="sig"><span class="k">struct</span> <span class="t">Socket</span> {
+}</pre><p>A WebSocket connection. Copies share the socket and may be used from several threads at once: one thread may receive while others send, and messages of several senders do not mix.</p>
+</article>
+<article class="item" id="Socket.subprotocol"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">subprotocol</span>(self) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>The negotiated subprotocol, if any.</p>
+</article>
+<article class="item" id="Socket.set_timeout"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">set_timeout</span>(self, seconds: <span class="t">f64</span>) <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">WsError</span>)</pre><p>Seconds that <code>receive</code> waits for a message to come or to go on, and that sending waits for the other side to take it. Zero waits for ever, except that a server gives up on a client after <code>ping_timeout</code>, and that nobody waits for ever once one side has closed. The system reports in steps what the other side has taken, so below a second a slow one can seem to have stopped.</p>
+</article>
+<article class="item" id="Socket.send"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">send</span>(self, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">WsError</span>)</pre><p>Sends a UTF-8 text message.</p>
+</article>
+<article class="item" id="Socket.send_bytes"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">send_bytes</span>(self, data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">WsError</span>)</pre><p>Sends a binary message.</p>
+</article>
+<article class="item" id="Socket.ping"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">ping</span>(self, data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">WsError</span>)</pre><p>Sends a Ping control frame. Payload must be at most 125 bytes.</p>
+</article>
+<article class="item" id="Socket.close"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">close</span>(self, code: <span class="t">i64</span>, reason: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">WsError</span>)</pre><p>Sends a Close frame with an RFC 6455 status code and UTF-8 reason (at most 123 bytes). Safe to call twice.</p>
+</article>
+<article class="item" id="Socket.receive"><pre class="sig"><span class="k">fn</span> <span class="t">Socket</span>.<span class="f">receive</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">Message</span>), <span class="t">WsError</span>)</pre><p>Receives the next message, or <code>.none</code> after a proper close. Answers pings and closes automatically, joins fragments, and checks UTF-8, masking, reserved bits, control frame rules and size limits.</p>
+</article>
+<article class="item" id="accept"><pre class="sig"><span class="k">fn</span> <span class="f">accept</span>(req: <span class="t">Incoming</span>, handler: <span class="k">fn</span>(<span class="t">Socket</span>) <span class="e e-any">!any</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Reply</span></pre><p>Checks a WebSocket upgrade request and returns a 101 reply with default settings, or 400/426 on failure. <code>handler</code> gets a thread of its own. When it returns, the socket is closed, with code 1000, or 1011 after an error, which nobody else hears of. Pings and a Close of the client are answered while something is in <code>receive</code>. The reply is for this request only.</p>
+</article>
+<article class="item" id="accept_with"><pre class="sig"><span class="k">fn</span> <span class="f">accept_with</span>(req: <span class="t">Incoming</span>, options: <span class="t">Accept</span>, handler: <span class="k">fn</span>(<span class="t">Socket</span>) <span class="e e-any">!any</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Reply</span></pre><p>Checks a WebSocket upgrade request with explicit settings.</p>
+</article>
+<article class="item" id="connect"><pre class="sig"><span class="k">fn</span> <span class="f">connect</span>(address: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Socket</span>, <span class="t">WsError</span>)</pre><p>Connects to a <code>ws://</code> or <code>wss://</code> URL with default settings.</p>
+</article>
+<article class="item" id="connect_with"><pre class="sig"><span class="k">fn</span> <span class="f">connect_with</span>(address: <span class="t">str</span>, options: <span class="t">Connect</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Socket</span>, <span class="t">WsError</span>)</pre><p>Connects to a <code>ws://</code> or <code>wss://</code> URL with explicit settings.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

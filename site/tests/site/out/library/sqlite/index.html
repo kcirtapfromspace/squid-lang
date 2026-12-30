@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/sqlite · Squid</title>
+<meta name="description" content="SQLite databases, with rows as your own structs.">
+<link rel="canonical" href="https://squid-lang.org/library/sqlite/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/sqlite</h1><p>SQLite databases, with rows as your own structs.</p>
+<article class="item" id="Db"><pre class="sig"><span class="k">struct</span> <span class="t">Db</span> {
+}</pre><p>A shared SQLite connection. Statements run one at a time.</p>
+</article>
+<article class="item" id="Db.exec"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">exec</span>(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">i64</span>, <span class="t">DbError</span>)</pre><p>Runs one statement and returns the number of rows directly changed.</p>
+</article>
+<article class="item" id="Db.script"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">script</span>(self, sql: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">DbError</span>)</pre><p>Runs several statements. Use transaction for atomicity.</p>
+</article>
+<article class="item" id="Db.query"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">query</span>&lt;<span class="t">T</span>&gt;(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">T</span>), <span class="t">DbError</span>)</pre><p>Matches fields by name or reads a scalar column. Invalid text and NUL become U+FFFD. Up to 64 fields. Missing fields use Squid defaults, including .none for Option. Give the result a type, as in <code>let ids: Vec(i64) = db.query(&quot;select id from t&quot;, [])?</code>.</p>
+</article>
+<article class="item" id="Db.query_one"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">query_one</span>&lt;<span class="t">T</span>&gt;(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">T</span>), <span class="t">DbError</span>)</pre><p>The first row, if any.</p>
+</article>
+<article class="item" id="Db.last_id"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">last_id</span>(self) <span class="e e-db">!db</span> -&gt; <span class="t">i64</span></pre><p>Last insert on this connection. Use inside transaction to exclude other writers.</p>
+</article>
+<article class="item" id="Db.transaction"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">transaction</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>() <span class="e e-any">!any</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">DbError</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">DbError</span>)</pre><p>Holds the connection throughout f. Commits on success and rolls back on error. May nest. Keep transaction control SQL out of f.</p>
+</article>
+<article class="item" id="Param"><pre class="sig"><span class="k">enum</span> <span class="t">Param</span> {
+    null
+    <span class="m">int</span>(<span class="t">i64</span>)
+    <span class="m">float</span>(<span class="t">f64</span>)
+    <span class="m">text</span>(<span class="t">str</span>)
+    <span class="m">blob</span>(<span class="t">Vec</span>(<span class="t">u8</span>))
+}</pre><p>Positional values. SQLite stores NaN as NULL. A value that may be missing: <code>title.map(|t| sqlite.Param.text(t)) ?? .null</code>.</p>
+</article>
+<article class="item" id="DbError"><pre class="sig"><span class="k">struct</span> <span class="t">DbError</span> {
+    message: <span class="t">str</span>
+    code: <span class="t">i64</span>
+    sql: <span class="t">str</span>
+}</pre><p>A SQLite result code and the statement that failed.</p>
+</article>
+<article class="item" id="DbError.show"><pre class="sig"><span class="k">fn</span> <span class="t">DbError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the SQL when available.</p>
+</article>
+<article class="item" id="open"><pre class="sig"><span class="k">fn</span> <span class="f">open</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">Db</span>, <span class="t">DbError</span>)</pre><p>Opens or creates a database with foreign keys, WAL, NORMAL sync and a five second busy timeout.</p>
+</article>
+<article class="item" id="memory"><pre class="sig"><span class="k">fn</span> <span class="f">memory</span>() <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> -&gt; <span class="t">Result</span>(<span class="t">Db</span>, <span class="t">DbError</span>)</pre><p>A fresh private database.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/math · Squid</title>
+<meta name="description" content="Constants, and functions of more than one number. The rest are methods: `x.sqrt()`, `x.sin()`.">
+<link rel="canonical" href="https://squid-lang.org/library/math/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/math</h1><p>Constants, and functions of more than one number. The rest are methods: <code>x.sqrt()</code>, <code>x.sin()</code>.</p>
+<article class="item" id="hypot"><pre class="sig"><span class="k">fn</span> <span class="f">hypot</span>(x: <span class="t">f64</span>, y: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre><p>The length of the vector (x, y), without overflow in between.</p>
+</article>
+<article class="item" id="radians"><pre class="sig"><span class="k">fn</span> <span class="f">radians</span>(degrees: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="degrees"><pre class="sig"><span class="k">fn</span> <span class="f">degrees</span>(radians: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="gcd"><pre class="sig"><span class="k">fn</span> <span class="f">gcd</span>(a: <span class="t">i64</span>, b: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>The greatest common divisor, never negative.</p>
+</article>
+<article class="item" id="PI"><pre class="sig"><span class="k">const</span> <span class="t">PI</span>: <span class="t">f64</span> = <span class="n">3.141592653589793</span></pre></article>
+<article class="item" id="TAU"><pre class="sig"><span class="k">const</span> <span class="t">TAU</span>: <span class="t">f64</span> = <span class="n">6.283185307179586</span></pre><p>A whole turn in radians.</p>
+</article>
+<article class="item" id="E"><pre class="sig"><span class="k">const</span> <span class="t">E</span>: <span class="t">f64</span> = <span class="n">2.718281828459045</span></pre></article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

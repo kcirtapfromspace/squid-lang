@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/csv · Squid</title>
+<meta name="description" content="Comma-separated values, as in RFC 4180.">
+<link rel="canonical" href="https://squid-lang.org/library/csv/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/csv</h1><p>Comma-separated values, as in RFC 4180.</p>
+<article class="item" id="CsvError"><pre class="sig"><span class="k">struct</span> <span class="t">CsvError</span> {
+    at: <span class="t">i64</span>
+    line: <span class="t">i64</span>
+    message: <span class="t">str</span>
+}</pre><p>A byte position in the input, and its line, from 1.</p>
+</article>
+<article class="item" id="CsvError.show"><pre class="sig"><span class="k">fn</span> <span class="t">CsvError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the line.</p>
+</article>
+<article class="item" id="Record"><pre class="sig"><span class="k">struct</span> <span class="t">Record</span> {
+    line: <span class="t">i64</span>
+    fields: <span class="t">Vec</span>(<span class="t">str</span>)
+}</pre><p>A record and the line it starts on. Records can be longer than a line.</p>
+</article>
+<article class="item" id="parse"><pre class="sig"><span class="k">fn</span> <span class="f">parse</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">Vec</span>(<span class="t">str</span>)), <span class="t">CsvError</span>)</pre><p>Comma-separated records with LF or CRLF endings.</p>
+</article>
+<article class="item" id="parse_with"><pre class="sig"><span class="k">fn</span> <span class="f">parse_with</span>(text: <span class="t">str</span>, separator: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">Vec</span>(<span class="t">str</span>)), <span class="t">CsvError</span>)</pre><p>Uses a single ASCII separator. Unescaped fields share the input.</p>
+</article>
+<article class="item" id="records"><pre class="sig"><span class="k">fn</span> <span class="f">records</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">Record</span>), <span class="t">CsvError</span>)</pre><p>Comma-separated records with line numbers.</p>
+</article>
+<article class="item" id="rows"><pre class="sig"><span class="k">fn</span> <span class="f">rows</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">str</span>)), <span class="t">CsvError</span>)</pre><p>The first record names the columns. Names must be unique and widths must agree.</p>
+</article>
+<article class="item" id="write"><pre class="sig"><span class="k">fn</span> <span class="f">write</span>(data: <span class="t">Vec</span>(<span class="t">Vec</span>(<span class="t">str</span>))) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Writes comma-separated records ending in CRLF.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

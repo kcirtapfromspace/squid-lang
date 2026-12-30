@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/net · Squid</title>
+<meta name="description" content="TCP sockets. Copies share the socket, including timeouts and close.">
+<link rel="canonical" href="https://squid-lang.org/library/net/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/net</h1><p>TCP sockets. Copies share the socket, including timeouts and close.</p>
+<article class="item" id="NetError"><pre class="sig"><span class="k">struct</span> <span class="t">NetError</span> {
+    doing: <span class="t">str</span>
+    message: <span class="t">str</span>
+    kind: <span class="t">i64</span>
+}</pre><p>A failed operation and its system error number (negative for name lookup).</p>
+</article>
+<article class="item" id="NetError.show"><pre class="sig"><span class="k">fn</span> <span class="t">NetError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the operation.</p>
+</article>
+<article class="item" id="Listener"><pre class="sig"><span class="k">struct</span> <span class="t">Listener</span> {
+}</pre><p>A listening socket. Drop the last copy to close it.</p>
+</article>
+<article class="item" id="Listener.port"><pre class="sig"><span class="k">fn</span> <span class="t">Listener</span>.<span class="f">port</span>(self) -&gt; <span class="t">i64</span></pre><p>The bound port.</p>
+</article>
+<article class="item" id="Listener.accept"><pre class="sig"><span class="k">fn</span> <span class="t">Listener</span>.<span class="f">accept</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Conn</span>, <span class="t">NetError</span>)</pre><p>Waits for the next connection.</p>
+</article>
+<article class="item" id="Conn"><pre class="sig"><span class="k">struct</span> <span class="t">Conn</span> {
+}</pre><p>A connected byte stream.</p>
+</article>
+<article class="item" id="Conn.peer"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">peer</span>(self) -&gt; <span class="t">str</span></pre><p>Numeric address of the other end.</p>
+</article>
+<article class="item" id="Conn.read"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">read</span>(self, max: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u8</span>), <span class="t">NetError</span>)</pre><p>Reads up to max bytes (positive). Empty means end of stream.</p>
+</article>
+<article class="item" id="Conn.read_line"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">read_line</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">str</span>), <span class="t">NetError</span>)</pre><p>Reads through LF, stripping CRLF or LF. Up to 64 KiB, with lossy UTF-8. After an error, what has come of the line can still be read.</p>
+</article>
+<article class="item" id="Conn.write"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">write</span>(self, bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Writes all bytes, with none of another thread&#39;s in between. An error can follow a partial write.</p>
+</article>
+<article class="item" id="Conn.write_text"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">write_text</span>(self, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Writes UTF-8 without a line ending.</p>
+</article>
+<article class="item" id="Conn.set_timeout"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">set_timeout</span>(self, seconds: <span class="t">f64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Seconds to wait for progress on reads and writes. Zero disables the timeout.</p>
+</article>
+<article class="item" id="Conn.close"><pre class="sig"><span class="k">fn</span> <span class="t">Conn</span>.<span class="f">close</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Shuts down both directions for every copy. Safe to call twice.</p>
+</article>
+<article class="item" id="connect"><pre class="sig"><span class="k">fn</span> <span class="f">connect</span>(host: <span class="t">str</span>, port: <span class="t">i64</span>, timeout: <span class="t">f64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Conn</span>, <span class="t">NetError</span>)</pre><p>Connects after name lookup. Timeout in seconds per address, zero waits indefinitely.</p>
+</article>
+<article class="item" id="listen"><pre class="sig"><span class="k">fn</span> <span class="f">listen</span>(host: <span class="t">str</span>, port: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Listener</span>, <span class="t">NetError</span>)</pre><p>Port zero asks the system to choose.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

@@ -1,0 +1,127 @@
+import "std/env"
+import "std/fs"
+import "std/gzip"
+import "std/hash"
+import "std/http"
+import "std/path"
+import "std/task"
+
+pub fn safe(name: str) !alloc -> bool {
+    if name.starts_with("/") || name.contains("\\") || name.bytes().contains(0) { return false }
+    for part in name.split("/") {
+        if part == ".." || part == "." { return false }
+    }
+    true
+}
+
+pub fn below(root: str, name: str) !alloc !fs -> Option(str) {
+    if !safe(name) || fs.read_link(root).is_ok() { return .none }
+    let file = root
+    for part in name.split("/") {
+        if part == "" { continue }
+        file += "/" + part
+        if fs.read_link(file).is_ok() { return .none }
+    }
+    .some(file)
+}
+
+fn mime(file: str) -> str {
+    match path.extension(file) ?? "" {
+        "html" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "txt" | "ts" | "sq" => "text/plain; charset=utf-8"
+        "wasm" => "application/wasm"
+        "json" | "map" => "application/json"
+        "xml" => "application/xml"
+        "woff2" => "font/woff2"
+        "woff" => "font/woff"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "webp" => "image/webp"
+        "ico" => "image/x-icon"
+        "avif" => "image/avif"
+        "gif" => "image/gif"
+        "mp4" => "video/mp4"
+        _ => "application/octet-stream"
+    }
+}
+
+struct Asset { kind: str, modified: f64, data: Vec(u8), zipped: Vec(u8), tag: str }
+struct Cache { files: HashMap(str, Asset) = HashMap.new() }
+
+fn load(root: str, name: str, mut cache: Cache) !alloc !fs -> Option(Asset) {
+    let file = below(root, name)?
+    if fs.is_dir(file) {
+        file += "/index.html"
+        if fs.read_link(file).is_ok() { return .none }
+    }
+    if !fs.is_file(file) { return .none }
+    let modified = fs.modified(file).to_option()?
+    if let .some(hit) = cache.files.get(file) && hit.modified == modified { return .some(hit) }
+    let data = fs.read(file).to_option()?
+    let zipped = gzip.compress(data)
+    let asset = Asset { kind: mime(file), modified, data, zipped, tag: hash.sha256_hex(data) }
+    cache.files[file] = asset
+    .some(asset)
+}
+
+fn accepts(header: str) !alloc -> bool {
+    for part in header.lower().split(",") {
+        let fields = part.split(";")
+        if fields[0].trim() == "gzip" {
+            for field in fields[1..] {
+                if let .some(q) = field.trim().strip_prefix("q=") { return (q.to_f64() ?? 0.0) > 0.0 }
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache)) !alloc !fs !thread -> http.Reply {
+    let name = req.path.strip_prefix("/") ?? req.path
+    let status = 200
+    let found = cache.with(|mut c| load(root, name, mut c))
+    if found.is_none() {
+        status = 404
+        name = "404.html"
+        found = cache.with(|mut c| load(root, name, mut c))
+    }
+    let .some(asset) = found else { return http.empty(404) }
+    let compressed = asset.zipped.len() < asset.data.len() && accepts(req.header("Accept-Encoding") ?? "")
+    let tag = if compressed { "\"${asset.tag}-gz\"" } else { "\"${asset.tag}\"" }
+    let body = if compressed { asset.zipped } else { asset.data }
+    let matches = (req.header("If-None-Match") ?? "").split(",").any(|x| x.trim() == tag || x.trim() == "*" || x.trim() == "W/" + tag)
+    if status == 200 && matches {
+        status = 304
+        body = []
+    }
+    let r = http.Reply { status, body }.with_header("Content-Type", asset.kind).with_header("ETag", tag).with_header("Vary", "Accept-Encoding")
+    if compressed { r = r.with_header("Content-Encoding", "gzip") }
+    r
+}
+
+pub fn serve(root: str) !alloc !net !proc !fs !io !thread -> Result(unit) {
+    let port = (env.get("PORT") ?? "4173").to_i64().ok_or(error("invalid PORT"))?
+    let service = http.listen(http.Server { host: "127.0.0.1", port })?
+    let cache = task.Mutex.new(Cache {})
+    print("http://127.0.0.1:${service.port()}/")
+    .ok(service.run(|req| reply(root, req, cache).with_header("Cache-Control", "no-cache"))?)
+}
+
+test "paths and encodings" {
+    assert(safe("library/fs/"))
+    for bad in ["../x", "/tmp/x", "a/../../x", "a\\b", "./x"] { assert(!safe(bad)) }
+    assert(accepts("br, gzip"))
+    assert(!accepts("gzip;q=0"))
+    assert_eq(mime("a.wasm"), "application/wasm")
+}
+
+test "links cannot escape the document root" {
+    let root = if fs.exists("site/tests") { "site/tests" } else { "tests" }
+    assert(below(root, "site/static/sub/file.txt").is_some())
+    assert(below(root, "docs/guide.md").is_none())
+    assert(below(root, "site/templates/doc.html").is_none())
+}

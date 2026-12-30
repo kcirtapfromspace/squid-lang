@@ -1,0 +1,154 @@
+import "std/fs"
+import "std/html" as markup
+
+fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn at(s: str, i: i64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+fn call(s: str, end: i64) -> bool {
+    if at(s, end) != '<' { return s[end..].trim_start().starts_with("(") }
+    let i = end + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '>' { return at(s, i + 1) == '(' }
+        if !letter(b) && !digit(b) && b != ' ' && b != ',' && b != '.' && b != '(' && b != ')' { return false }
+        i += 1
+    }
+    false
+}
+
+fn kind(word: str, prev: str, next: u8, called: bool) -> str {
+    match word {
+        "extern" | "trusted" | "pub" | "fn" | "let" | "if" | "else" | "while" | "for" | "in" | "return" | "match" | "struct" | "enum" | "trait" | "impl" | "mut" | "const" | "defer" | "break" | "continue" | "import" | "as" | "test" | "true" | "false" | "requires" | "ensures" => "k"
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "bool" | "str" | "f64" | "unit" | "never" => "t"
+        _ => if prev == "fn" && next != '.' { "f" }
+        else if word.byte(0) >= 'A' && word.byte(0) <= 'Z' { "t" }
+        else if prev == ".variant" { "v" }
+        else if called { "m" }
+        else { "" }
+    }
+}
+
+fn span(cls: str, value: str) !alloc -> str {
+    let escaped = markup.escape(value)
+    if cls == "" { escaped } else { "<span class=\"${cls}\">${escaped}</span>" }
+}
+
+fn quoted(s: str, mut i: i64, quote: str) !alloc -> str {
+    let start = i
+    i += quote.len()
+    let out = ""
+    while i < s.len() {
+        if s.byte(i) == '\\' {
+            i += 1
+            if i < s.len() { i += 1 }
+        } else if s.byte(i) == quote.byte(0) && s[i..].starts_with(quote) {
+            i += quote.len()
+            break
+        } else if quote != "'" && s.byte(i) == '$' && at(s, i + 1) == '{' {
+            out += span("s", s[start..i])
+            i += 2
+            out += "<span class=\"i\">\${"
+            out += scan(s, mut i, true)
+            out += "</span>"
+            start = i
+        } else { i += 1 }
+    }
+    if i > start { out += span("s", s[start..i]) }
+    out
+}
+
+fn scan(s: str, mut i: i64, nested: bool) !alloc -> str {
+    let out = ""
+    let prev = ""
+    let depth = 0
+    let defining = false
+    while i < s.len() {
+        let start = i
+        let b = s.byte(i)
+        let next = at(s, i + 1)
+        if b == '"' || b == '\'' {
+            let q = if s[i..].starts_with("\"\"\"") { "\"\"\"" } else { s[i..i + 1] }
+            out += quoted(s, mut i, q)
+            prev = "value"
+            continue
+        }
+        i += 1
+        let cls = ""
+        if b == '/' && next == '/' {
+            i = s.find_from("\n", i) ?? s.len()
+            cls = if at(s, start + 2) == '/' && at(s, start + 3) != '/' { "d" } else { "c" }
+        } else if letter(b) || (b == '!' || b == '@') && letter(next) {
+            while letter(at(s, i)) || digit(at(s, i)) { i += 1 }
+            let word = s[start..i]
+            let after = at(s, i)
+            cls = if b == '!' && ["alloc", "net", "io", "fs", "proc", "db", "time", "rand", "thread", "panic", "ffi", "any"].contains(word[1..]) { "e e-" + word[1..] }
+            else if b == '@' { "a" }
+            else if b == '!' {
+                i = start + 1
+                ""
+            } else { kind(word, if defining { "fn" } else { prev }, after, call(s, i)) }
+            defining = word == "fn" || defining && after == '.'
+            prev = word
+        } else if digit(b) {
+            if b == '0' && (next == 'x' || next == 'b' || next == 'o') {
+                i += 1
+                while digit(at(s, i)) || letter(at(s, i)) { i += 1 }
+            } else {
+                while digit(at(s, i)) || at(s, i) == '_' { i += 1 }
+                if at(s, i) == '.' && digit(at(s, i + 1)) {
+                    i += 1
+                    while digit(at(s, i)) || at(s, i) == '_' { i += 1 }
+                }
+                if at(s, i) == 'e' || at(s, i) == 'E' {
+                    i += 1
+                    if at(s, i) == '+' || at(s, i) == '-' { i += 1 }
+                    while digit(at(s, i)) { i += 1 }
+                }
+            }
+            cls = "n"
+            prev = "value"
+        } else {
+            if b == '}' && nested && depth == 0 { return out + "}" }
+            if b == '{' { depth += 1 }
+            if b == '}' { depth -= 1 }
+            while at(s, i) >= 128 && at(s, i) < 192 { i += 1 }
+            if b == '.' {
+                prev = if start == 0 || " \t\n(,=:[{>".bytes().contains(s.byte(start - 1)) { ".variant" } else { "." }
+            } else if b > 32 {
+                prev = ""
+                defining = false
+            }
+        }
+        out += span(cls, s[start..i])
+    }
+    out
+}
+
+pub fn html(code: str) !alloc -> str {
+    let i = 0
+    scan(code, mut i, false)
+}
+
+test "definitions, effects and interpolation" {
+    let h = html("fn X.run() !net { print(\"\${.ok(1)}\") }")
+    assert(h.contains("class=\"f\">run"))
+    assert(h.contains("e e-net\">!net"))
+    assert(h.contains("class=\"i\""))
+    assert(h.contains("class=\"v\">ok"))
+}
+
+test "highlighting preserves all standard library and example sources" {
+    let base = if fs.exists("compiler/lib/std") { "" } else { "../" }
+    for dir in ["compiler/lib/std", "examples"] {
+        let root = base + dir + "/"
+        for name in fs.walk(root)? {
+            if !name.ends_with(".sq") { continue }
+            let code = fs.read_text(root + name)?
+            let pieces = html(code).split("<")
+            let plain = pieces[0]
+            for piece in pieces[1..] { plain += piece[(piece.find(">") ?? -1) + 1..] }
+            assert_eq(markup.unescape(plain), code)
+        }
+    }
+}

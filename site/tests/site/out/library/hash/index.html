@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/hash · Squid</title>
+<meta name="description" content="SHA-256, SHA-1, HMAC and CRC-32.">
+<link rel="canonical" href="https://squid-lang.org/library/hash/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/hash</h1><p>SHA-256, SHA-1, HMAC and CRC-32.</p>
+<article class="item" id="sha256"><pre class="sig"><span class="k">fn</span> <span class="f">sha256</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>A 32-byte SHA-256 digest.</p>
+</article>
+<article class="item" id="sha1"><pre class="sig"><span class="k">fn</span> <span class="f">sha1</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>For legacy formats only. SHA-1 is unsafe for collision resistance.</p>
+</article>
+<article class="item" id="constant_time_eq"><pre class="sig"><span class="k">fn</span> <span class="f">constant_time_eq</span>(a: <span class="t">Vec</span>(<span class="t">u8</span>), b: <span class="t">Vec</span>(<span class="t">u8</span>)) -&gt; <span class="t">bool</span></pre><p>Compares all bytes when lengths agree. Lengths are public.</p>
+</article>
+<article class="item" id="sha256_hex"><pre class="sig"><span class="k">fn</span> <span class="f">sha256_hex</span>&lt;<span class="t">T</span>: <span class="t">Input</span>&gt;(data: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Lower-case SHA-256 of bytes or UTF-8 text.</p>
+</article>
+<article class="item" id="hmac_sha256"><pre class="sig"><span class="k">fn</span> <span class="f">hmac_sha256</span>(key: <span class="t">Vec</span>(<span class="t">u8</span>), data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>A 32-byte message authentication code.</p>
+</article>
+<article class="item" id="crc32"><pre class="sig"><span class="k">fn</span> <span class="f">crc32</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>)) -&gt; <span class="t">u32</span></pre><p>The CRC-32 used by ZIP and gzip.</p>
+</article>
+<article class="item" id="Input"><pre class="sig"><span class="k">trait</span> <span class="t">Input</span> {
+    <span class="k">fn</span> <span class="f">hash_bytes</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)
+}</pre><p>Text or bytes to hash.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

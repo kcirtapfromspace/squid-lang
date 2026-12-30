@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/gzip · Squid</title>
+<meta name="description" content="Files packed with gzip.">
+<link rel="canonical" href="https://squid-lang.org/library/gzip/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/gzip</h1><p>Files packed with gzip.</p>
+<article class="item" id="compress"><pre class="sig"><span class="k">fn</span> <span class="f">compress</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>The bytes packed.</p>
+</article>
+<article class="item" id="decompress"><pre class="sig"><span class="k">fn</span> <span class="f">decompress</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>), limit: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u8</span>), <span class="t">Error</span>)</pre><p>The bytes unpacked. A small file can unpack to a huge one, so say how many bytes you can use; more than that is an error.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

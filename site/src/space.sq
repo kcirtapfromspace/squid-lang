@@ -1,0 +1,41 @@
+//! Numbers and directions for the pictures.
+import "std/math"
+
+pub fn clamp(x: f64, low: f64, high: f64) -> f64 { if x < low { low } else if x > high { high } else { x } }
+
+pub fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// 0 below `a`, 1 above `b`, smooth between them.
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A number from 0 to 1 that is always the same for the same `n`, without a visible order.
+pub fn scatter(n: i64) -> f64 {
+    let x = (n.to_f64() * 12.9898 + 4.1414).sin() * 43758.5453
+    x - x.floor()
+}
+
+/// The angle between -PI and PI.
+pub fn wrap(a: f64) -> f64 { a - (a / math.TAU).round() * math.TAU }
+
+/// A point or a direction: x to the right, y down, z out of the screen.
+pub struct V { x: f64, y: f64, z: f64 = 0.0 }
+
+pub fn V.plus(self, b: V) -> V { V { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z } }
+pub fn V.minus(self, b: V) -> V { V { x: self.x - b.x, y: self.y - b.y, z: self.z - b.z } }
+pub fn V.times(self, k: f64) -> V { V { x: self.x * k, y: self.y * k, z: self.z * k } }
+pub fn V.dot(self, b: V) -> f64 { self.x * b.x + self.y * b.y + self.z * b.z }
+pub fn V.length(self) -> f64 { self.dot(self).sqrt() }
+pub fn V.unit(self) -> V { self.times(1.0 / (self.length() + 1e-12)) }
+pub fn V.toward(self, b: V, t: f64) -> V { self.plus(b.minus(self).times(t)) }
+pub fn V.cross(self, b: V) -> V {
+    V { x: self.y * b.z - self.z * b.y, y: self.z * b.x - self.x * b.z, z: self.x * b.y - self.y * b.x }
+}
+/// A quarter turn on the screen.
+pub fn V.left(self) -> V { V { x: self.y, y: -self.x } }
+
+test "scatter stays between 0 and 1" {
+    for i in 0..1000 { assert(scatter(i) >= 0.0 && scatter(i) < 1.0) }
+}

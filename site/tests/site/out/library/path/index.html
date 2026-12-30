@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/path · Squid</title>
+<meta name="description" content="Paths as text. Nothing here looks at the disk.">
+<link rel="canonical" href="https://squid-lang.org/library/path/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/path</h1><p>Paths as text. Nothing here looks at the disk.</p>
+<article class="item" id="is_absolute"><pre class="sig"><span class="k">fn</span> <span class="f">is_absolute</span>(path: <span class="t">str</span>) -&gt; <span class="t">bool</span></pre><p>Starts at the filesystem root.</p>
+</article>
+<article class="item" id="join"><pre class="sig"><span class="k">fn</span> <span class="f">join</span>(a: <span class="t">str</span>, b: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>An absolute second path replaces the first.</p>
+</article>
+<article class="item" id="parent"><pre class="sig"><span class="k">fn</span> <span class="f">parent</span>(path: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>Directory before the last component. Root and bare names have no parent.</p>
+</article>
+<article class="item" id="name"><pre class="sig"><span class="k">fn</span> <span class="f">name</span>(path: <span class="t">str</span>) -&gt; <span class="t">str</span></pre><p>Last component, ignoring trailing slashes.</p>
+</article>
+<article class="item" id="extension"><pre class="sig"><span class="k">fn</span> <span class="f">extension</span>(path: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>Final suffix without the dot. A leading dot alone does not count.</p>
+</article>
+<article class="item" id="stem"><pre class="sig"><span class="k">fn</span> <span class="f">stem</span>(path: <span class="t">str</span>) -&gt; <span class="t">str</span></pre><p>Last component without its extension.</p>
+</article>
+<article class="item" id="normalize"><pre class="sig"><span class="k">fn</span> <span class="f">normalize</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Resolves dots and redundant slashes lexically, ignoring symlinks.</p>
+</article>
+<article class="item" id="relative"><pre class="sig"><span class="k">fn</span> <span class="f">relative</span>(from: <span class="t">str</span>, to: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>A lexical path from one directory to another path, if their roots agree.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

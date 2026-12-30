@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Built-ins (core) · Squid</title>
+<meta name="description" content="What every file can use without an import.">
+<link rel="canonical" href="https://squid-lang.org/library/core/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"><a href="#str">str</a>
+<a href="#i64">i64</a>
+<a href="#u64">u64</a>
+<a href="#u32">u32</a>
+<a href="#u8">u8</a>
+<a href="#f64">f64</a>
+<a href="#vec">Vec</a>
+<a href="#hashmap">HashMap</a>
+<a href="#functions">Functions</a>
+</nav>
+<main class="doc"><h1>Built-ins (core)</h1><p>What every file can use without an import.</p>
+<article class="item" id="Option"><pre class="sig"><span class="k">enum</span> <span class="t">Option</span>(<span class="t">T</span>) {
+    <span class="m">some</span>(<span class="t">T</span>)
+    none
+}</pre><p>A value that may be missing.</p>
+</article>
+<article class="item" id="Option.is_some"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">is_some</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Option.is_none"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">is_none</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Option.unwrap"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">unwrap</span>&lt;<span class="t">T</span>&gt;(self) <span class="e e-panic">!panic</span> -&gt; <span class="t">T</span></pre><p>The value, or a panic. <code>??</code> and <code>if let</code> are kinder.</p>
+</article>
+<article class="item" id="Option.expect"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">expect</span>&lt;<span class="t">T</span>&gt;(self, message: <span class="t">str</span>) <span class="e e-panic">!panic</span> -&gt; <span class="t">T</span></pre></article>
+<article class="item" id="Option.map"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">map</span>&lt;<span class="t">T</span>, <span class="t">U</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">U</span>) -&gt; <span class="t">Option</span>(<span class="t">U</span>)</pre></article>
+<article class="item" id="Option.and_then"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">and_then</span>&lt;<span class="t">T</span>, <span class="t">U</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">Option</span>(<span class="t">U</span>)) -&gt; <span class="t">Option</span>(<span class="t">U</span>)</pre></article>
+<article class="item" id="Option.ok_or"><pre class="sig"><span class="k">fn</span> <span class="t">Option</span>.<span class="f">ok_or</span>&lt;<span class="t">T</span>, <span class="t">E</span>&gt;(self, e: <span class="t">E</span>) -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">E</span>)</pre><p><code>list.first().ok_or(error(&quot;empty&quot;))?</code></p>
+</article>
+<article class="item" id="Result"><pre class="sig"><span class="k">enum</span> <span class="t">Result</span>(<span class="t">T</span>, <span class="t">E</span>) {
+    <span class="m">ok</span>(<span class="t">T</span>)
+    <span class="m">err</span>(<span class="t">E</span>)
+}</pre><p>What can fail. <code>Result(T)</code> means <code>Result(T, Error)</code>.</p>
+</article>
+<article class="item" id="Result.is_ok"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">is_ok</span>&lt;<span class="t">T</span>, <span class="t">E</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Result.is_err"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">is_err</span>&lt;<span class="t">T</span>, <span class="t">E</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Result.unwrap"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">unwrap</span>&lt;<span class="t">T</span>, <span class="t">E</span>: <span class="t">Show</span>&gt;(self) <span class="e e-alloc">!alloc</span> <span class="e e-panic">!panic</span> -&gt; <span class="t">T</span></pre><p>The value, or a panic that shows the error.</p>
+</article>
+<article class="item" id="Result.expect"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">expect</span>&lt;<span class="t">T</span>, <span class="t">E</span>: <span class="t">Show</span>&gt;(self, message: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-panic">!panic</span> -&gt; <span class="t">T</span></pre></article>
+<article class="item" id="Result.map"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">map</span>&lt;<span class="t">T</span>, <span class="t">U</span>, <span class="t">E</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">U</span>) -&gt; <span class="t">Result</span>(<span class="t">U</span>, <span class="t">E</span>)</pre></article>
+<article class="item" id="Result.map_err"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">map_err</span>&lt;<span class="t">T</span>, <span class="t">E</span>, <span class="t">F</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">E</span>) <span class="e e-any">!any</span> -&gt; <span class="t">F</span>) -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">F</span>)</pre></article>
+<article class="item" id="Result.context"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">context</span>&lt;<span class="t">T</span>, <span class="t">E</span>: <span class="t">Show</span>&gt;(self, doing: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">Error</span>)</pre><p>Says what was being done: <code>fs.read(path).context(&quot;reading the config&quot;)?</code></p>
+</article>
+<article class="item" id="Result.to_option"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">to_option</span>&lt;<span class="t">T</span>, <span class="t">E</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre><p>Drops the error.</p>
+</article>
+<article class="item" id="Result.error"><pre class="sig"><span class="k">fn</span> <span class="t">Result</span>.<span class="f">error</span>&lt;<span class="t">T</span>, <span class="t">E</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">E</span>)</pre><p>The error, if there is one.</p>
+</article>
+<article class="item" id="Error"><pre class="sig"><span class="k">struct</span> <span class="t">Error</span> {
+    message: <span class="t">str</span>
+}</pre><p>An error with nothing but a message. <code>?</code> turns any other error into it where a function returns <code>Result(T)</code>.</p>
+</article>
+<article class="item" id="Error.show"><pre class="sig"><span class="k">fn</span> <span class="t">Error</span>.<span class="f">show</span>(self) -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="Halves"><pre class="sig"><span class="k">struct</span> <span class="t">Halves</span> {
+    before: <span class="t">str</span>
+    after: <span class="t">str</span>
+}</pre><p>What is before and after the first <code>separator</code>.</p>
+</article>
+<article class="item" id="HashSet"><pre class="sig"><span class="k">struct</span> <span class="t">HashSet</span>(<span class="t">T</span>: <span class="t">Hash</span>) {
+}</pre></article>
+<article class="item" id="HashSet.new"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">new</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;() -&gt; <span class="t">HashSet</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="HashSet.from"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">from</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(items: <span class="t">Vec</span>(<span class="t">T</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">HashSet</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="HashSet.len"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">len</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(self) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="HashSet.is_empty"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">is_empty</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="HashSet.insert"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">insert</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(<span class="k">mut</span> self, x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="HashSet.remove"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">remove</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(<span class="k">mut</span> self, x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="HashSet.contains"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">contains</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(self, x: <span class="t">T</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="HashSet.items"><pre class="sig"><span class="k">fn</span> <span class="t">HashSet</span>.<span class="f">items</span>&lt;<span class="t">T</span>: <span class="t">Hash</span>&gt;(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">T</span>)</pre></article>
+<h2 id="str">str</h2>
+<article class="item" id="str.len"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">len</span>(self) -&gt; <span class="t">i64</span></pre><p>Bytes, not characters.</p>
+</article>
+<article class="item" id="str.is_empty"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">is_empty</span>(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="str.byte"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">byte</span>(self, i: <span class="t">i64</span>) -&gt; <span class="t">u8</span></pre></article>
+<article class="item" id="str.slice"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">slice</span>(self, from: <span class="t">i64</span>, to: <span class="t">i64</span>) -&gt; <span class="t">str</span></pre><p><code>s[a..b]</code>. Traps when it is out of range or would cut a character in two.</p>
+</article>
+<article class="item" id="str.starts_with"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">starts_with</span>(self, prefix: <span class="t">str</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="str.ends_with"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">ends_with</span>(self, suffix: <span class="t">str</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="str.find"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">find</span>(self, part: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre></article>
+<article class="item" id="str.find_from"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">find_from</span>(self, part: <span class="t">str</span>, from: <span class="t">i64</span>) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre><p>Looks from byte <code>from</code> on.</p>
+</article>
+<article class="item" id="str.find_last"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">find_last</span>(self, part: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre></article>
+<article class="item" id="str.contains"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">contains</span>(self, part: <span class="t">str</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="str.trim"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">trim</span>(self) -&gt; <span class="t">str</span></pre><p>Without spaces, tabs and line ends on either side.</p>
+</article>
+<article class="item" id="str.trim_start"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">trim_start</span>(self) -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.trim_end"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">trim_end</span>(self) -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.strip_prefix"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">strip_prefix</span>(self, prefix: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre></article>
+<article class="item" id="str.strip_suffix"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">strip_suffix</span>(self, suffix: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre></article>
+<article class="item" id="str.split"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">split</span>(self, separator: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>Always at least one part. An empty separator gives the characters.</p>
+</article>
+<article class="item" id="str.split_once"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">split_once</span>(self, separator: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">Halves</span>)</pre></article>
+<article class="item" id="str.words"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">words</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>The parts between any run of spaces, tabs and line ends.</p>
+</article>
+<article class="item" id="str.lines"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">lines</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>Without the line ends, <code>\r</code> included. A line end at the very end adds no empty line.</p>
+</article>
+<article class="item" id="str.chars"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">chars</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>Each character as text of its own.</p>
+</article>
+<article class="item" id="str.code_at"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">code_at</span>(self, i: <span class="t">i64</span>) -&gt; <span class="t">u32</span></pre><p>The number of the character that starts at byte <code>i</code>; 65533 when none does.</p>
+</article>
+<article class="item" id="str.bytes"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">bytes</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre></article>
+<article class="item" id="str.replace"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">replace</span>(self, part: <span class="t">str</span>, with: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.repeat"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">repeat</span>(self, times: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.upper"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">upper</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Only a-z and A-Z change.</p>
+</article>
+<article class="item" id="str.lower"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">lower</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.count_chars"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">count_chars</span>(self) -&gt; <span class="t">i64</span></pre><p>How many characters it has.</p>
+</article>
+<article class="item" id="str.pad_start"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">pad_start</span>(self, width: <span class="t">i64</span>, with: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>At least <code>width</code> characters long, filled up with <code>with</code> in front.</p>
+</article>
+<article class="item" id="str.pad_end"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">pad_end</span>(self, width: <span class="t">i64</span>, with: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<article class="item" id="str.to_i64"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">to_i64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre><p>The whole text must be digits, with <code>-</code> in front at most: no spaces, no <code>+</code>.</p>
+</article>
+<article class="item" id="str.to_u64"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">to_u64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">u64</span>)</pre></article>
+<article class="item" id="str.to_f64"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">to_f64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">f64</span>)</pre></article>
+<article class="item" id="str.hex_to_u64"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">hex_to_u64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">u64</span>)</pre><p>Hexadecimal digits, without <code>0x</code>.</p>
+</article>
+<article class="item" id="str.from_utf8"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">from_utf8</span>(bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>Text from bytes, or <code>.none</code> when they are not UTF-8.</p>
+</article>
+<article class="item" id="str.from_utf8_lossy"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">from_utf8_lossy</span>(bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>The same, with U+FFFD in place of what is not UTF-8.</p>
+</article>
+<article class="item" id="str.from_code"><pre class="sig"><span class="k">fn</span> <span class="t">str</span>.<span class="f">from_code</span>(code: <span class="t">u32</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>The character with this number; U+FFFD if there is none.</p>
+</article>
+<h2 id="i64">i64</h2>
+<article class="item" id="i64.abs"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">abs</span>(self) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="i64.pow"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">pow</span>(self, n: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>Traps when the result does not fit, or when <code>n</code> is negative.</p>
+</article>
+<article class="item" id="i64.mod"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">mod</span>(self, n: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>The remainder that is never negative, for <code>n &gt; 0</code>.</p>
+</article>
+<article class="item" id="i64.div_floor"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">div_floor</span>(self, n: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>The quotient rounded down.</p>
+</article>
+<article class="item" id="i64.wrapping_add"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">wrapping_add</span>(self, x: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="i64.wrapping_mul"><pre class="sig"><span class="k">fn</span> <span class="t">i64</span>.<span class="f">wrapping_mul</span>(self, x: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre></article>
+<h2 id="u64">u64</h2>
+<article class="item" id="u64.wrapping_add"><pre class="sig"><span class="k">fn</span> <span class="t">u64</span>.<span class="f">wrapping_add</span>(self, x: <span class="t">u64</span>) -&gt; <span class="t">u64</span></pre></article>
+<article class="item" id="u64.wrapping_mul"><pre class="sig"><span class="k">fn</span> <span class="t">u64</span>.<span class="f">wrapping_mul</span>(self, x: <span class="t">u64</span>) -&gt; <span class="t">u64</span></pre></article>
+<article class="item" id="u64.count_ones"><pre class="sig"><span class="k">fn</span> <span class="t">u64</span>.<span class="f">count_ones</span>(self) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="u64.to_hex"><pre class="sig"><span class="k">fn</span> <span class="t">u64</span>.<span class="f">to_hex</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Lower case, no <code>0x</code>, no leading zeros.</p>
+</article>
+<h2 id="u32">u32</h2>
+<article class="item" id="u32.wrapping_add"><pre class="sig"><span class="k">fn</span> <span class="t">u32</span>.<span class="f">wrapping_add</span>(self, x: <span class="t">u32</span>) -&gt; <span class="t">u32</span></pre></article>
+<article class="item" id="u32.to_hex"><pre class="sig"><span class="k">fn</span> <span class="t">u32</span>.<span class="f">to_hex</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<h2 id="u8">u8</h2>
+<article class="item" id="u8.to_hex"><pre class="sig"><span class="k">fn</span> <span class="t">u8</span>.<span class="f">to_hex</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre></article>
+<h2 id="f64">f64</h2>
+<article class="item" id="f64.abs"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">abs</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.floor"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">floor</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.ceil"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">ceil</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.round"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">round</span>(self) -&gt; <span class="t">f64</span></pre><p>Halves go away from zero.</p>
+</article>
+<article class="item" id="f64.trunc"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">trunc</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.sqrt"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">sqrt</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.pow"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">pow</span>(self, x: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.exp"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">exp</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.ln"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">ln</span>(self) -&gt; <span class="t">f64</span></pre><p>Natural logarithm.</p>
+</article>
+<article class="item" id="f64.log2"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">log2</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.log10"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">log10</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.sin"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">sin</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.cos"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">cos</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.tan"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">tan</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.asin"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">asin</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.acos"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">acos</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.atan"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">atan</span>(self) -&gt; <span class="t">f64</span></pre></article>
+<article class="item" id="f64.atan2"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">atan2</span>(self, x: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre><p>The angle of the point (x, self).</p>
+</article>
+<article class="item" id="f64.is_nan"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">is_nan</span>(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="f64.is_finite"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">is_finite</span>(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="f64.rem"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">rem</span>(self, x: <span class="t">f64</span>) -&gt; <span class="t">f64</span></pre><p>The remainder of the division, with the sign of <code>self</code>.</p>
+</article>
+<article class="item" id="f64.to_fixed"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">to_fixed</span>(self, digits: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>With exactly this many digits after the point: <code>2.5.to_fixed(2)</code> is <code>2.50</code>.</p>
+</article>
+<article class="item" id="f64.to_bits"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">to_bits</span>(self) -&gt; <span class="t">u64</span></pre></article>
+<article class="item" id="f64.from_bits"><pre class="sig"><span class="k">fn</span> <span class="t">f64</span>.<span class="f">from_bits</span>(bits: <span class="t">u64</span>) -&gt; <span class="t">f64</span></pre></article>
+<h2 id="vec">Vec</h2>
+<article class="item" id="Vec.len"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">len</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="Vec.is_empty"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">is_empty</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Vec.filled"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">filled</span>&lt;<span class="t">T</span>&gt;(n: <span class="t">i64</span>, x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">T</span>)</pre><p><code>n</code> copies of <code>x</code>.</p>
+</article>
+<article class="item" id="Vec.push"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">push</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="Vec.pop"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">pop</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre><p>Takes away the last element.</p>
+</article>
+<article class="item" id="Vec.get"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">get</span>&lt;<span class="t">T</span>&gt;(self, i: <span class="t">i64</span>) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.first"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">first</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.last"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">last</span>&lt;<span class="t">T</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.clear"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">clear</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self)</pre></article>
+<article class="item" id="Vec.truncate"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">truncate</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, n: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span></pre><p>Keeps the first <code>n</code>.</p>
+</article>
+<article class="item" id="Vec.reserve"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">reserve</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, n: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span></pre><p>Makes room for <code>n</code> more, so that pushing them does not move the rest.</p>
+</article>
+<article class="item" id="Vec.insert"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">insert</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, i: <span class="t">i64</span>, x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span></pre><p>Puts <code>x</code> before element <code>i</code>.</p>
+</article>
+<article class="item" id="Vec.remove"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">remove</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, i: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">T</span></pre><p>Takes out element <code>i</code>; what follows moves up.</p>
+</article>
+<article class="item" id="Vec.swap"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">swap</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, i: <span class="t">i64</span>, j: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="Vec.extend"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">extend</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, more: <span class="t">Vec</span>(<span class="t">T</span>)) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="Vec.slice"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">slice</span>&lt;<span class="t">T</span>&gt;(self, from: <span class="t">i64</span>, to: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">T</span>)</pre><p><code>xs[a..b]</code>, a copy.</p>
+</article>
+<article class="item" id="Vec.reverse"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">reverse</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self) <span class="e e-alloc">!alloc</span></pre></article>
+<article class="item" id="Vec.sort"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">sort</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(<span class="k">mut</span> self) <span class="e e-alloc">!alloc</span></pre><p>Smallest first, NaN last. Equal elements keep their order.</p>
+</article>
+<article class="item" id="Vec.sort_by_key"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">sort_by_key</span>&lt;<span class="t">T</span>, <span class="t">K</span>: <span class="t">Ord</span>&gt;(<span class="k">mut</span> self, key: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">K</span>) <span class="e e-alloc">!alloc</span></pre><p>Smallest key first: <code>flights.sort_by_key(|f| f.started)</code>.</p>
+</article>
+<article class="item" id="Vec.sort_by"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">sort_by</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> self, before: <span class="k">fn</span>(<span class="t">T</span>, <span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) <span class="e e-alloc">!alloc</span></pre><p><code>before(a, b)</code> says whether <code>a</code> must come before <code>b</code>. Equal elements keep their order.</p>
+</article>
+<article class="item" id="Vec.map"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">map</span>&lt;<span class="t">T</span>, <span class="t">U</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">U</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">U</span>)</pre></article>
+<article class="item" id="Vec.filter"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">filter</span>&lt;<span class="t">T</span>&gt;(self, keep: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.fold"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">fold</span>&lt;<span class="t">T</span>, <span class="t">A</span>&gt;(self, start: <span class="t">A</span>, f: <span class="k">fn</span>(<span class="t">A</span>, <span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">A</span>) -&gt; <span class="t">A</span></pre><p><code>prices.fold(0.0, |sum, p| sum + p)</code></p>
+</article>
+<article class="item" id="Vec.any"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">any</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Vec.all"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">all</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Vec.find"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">find</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre><p>The first element for which <code>f</code> holds.</p>
+</article>
+<article class="item" id="Vec.position"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">position</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>(<span class="t">T</span>) <span class="e e-any">!any</span> -&gt; <span class="t">bool</span>) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre></article>
+<article class="item" id="Vec.index_of"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">index_of</span>&lt;<span class="t">T</span>: <span class="t">Eq</span>&gt;(self, x: <span class="t">T</span>) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre></article>
+<article class="item" id="Vec.contains"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">contains</span>&lt;<span class="t">T</span>: <span class="t">Eq</span>&gt;(self, x: <span class="t">T</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="Vec.min"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">min</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.max"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">max</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(self) -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre></article>
+<article class="item" id="Vec.join"><pre class="sig"><span class="k">fn</span> <span class="t">Vec</span>.<span class="f">join</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(self, separator: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>All elements as text, with <code>separator</code> between them.</p>
+</article>
+<h2 id="hashmap">HashMap</h2>
+<article class="item" id="HashMap.new"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">new</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;() -&gt; <span class="t">HashMap</span>(<span class="t">K</span>, <span class="t">V</span>)</pre></article>
+<article class="item" id="HashMap.len"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">len</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self) -&gt; <span class="t">i64</span></pre></article>
+<article class="item" id="HashMap.is_empty"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">is_empty</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="HashMap.insert"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">insert</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(<span class="k">mut</span> self, key: <span class="t">K</span>, value: <span class="t">V</span>) <span class="e e-alloc">!alloc</span></pre><p>Adds or replaces. <code>map[key] = value</code> does the same.</p>
+</article>
+<article class="item" id="HashMap.contains"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">contains</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self, key: <span class="t">K</span>) -&gt; <span class="t">bool</span></pre></article>
+<article class="item" id="HashMap.get"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">get</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self, key: <span class="t">K</span>) -&gt; <span class="t">Option</span>(<span class="t">V</span>)</pre><p><code>map.get(key) ?? 0</code>. <code>map[key]</code> traps when the key is missing.</p>
+</article>
+<article class="item" id="HashMap.remove"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">remove</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(<span class="k">mut</span> self, key: <span class="t">K</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">V</span>)</pre><p>Takes out a key. The last one added takes its place in the order.</p>
+</article>
+<article class="item" id="HashMap.clear"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">clear</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(<span class="k">mut</span> self)</pre></article>
+<article class="item" id="HashMap.keys"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">keys</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">K</span>)</pre></article>
+<article class="item" id="HashMap.values"><pre class="sig"><span class="k">fn</span> <span class="t">HashMap</span>.<span class="f">values</span>&lt;<span class="t">K</span>: <span class="t">Hash</span>, <span class="t">V</span>&gt;(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">V</span>)</pre></article>
+<h2 id="functions">Functions</h2>
+<article class="item" id="error"><pre class="sig"><span class="k">fn</span> <span class="f">error</span>(message: <span class="t">str</span>) -&gt; <span class="t">Error</span></pre><p><code>return .err(error(&quot;no such flight&quot;))</code></p>
+</article>
+<article class="item" id="print"><pre class="sig"><span class="k">fn</span> <span class="f">print</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(x: <span class="t">T</span>) <span class="e e-io">!io</span></pre><p>Writes any value and ends the line.</p>
+</article>
+<article class="item" id="write"><pre class="sig"><span class="k">fn</span> <span class="f">write</span>(text: <span class="t">str</span>) <span class="e e-io">!io</span></pre><p>Writes text as it is.</p>
+</article>
+<article class="item" id="eprint"><pre class="sig"><span class="k">fn</span> <span class="f">eprint</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(x: <span class="t">T</span>) <span class="e e-io">!io</span></pre><p>Writes any value to standard error and ends the line.</p>
+</article>
+<article class="item" id="panic"><pre class="sig"><span class="k">fn</span> <span class="f">panic</span>(message: <span class="t">str</span>) <span class="e e-panic">!panic</span> -&gt; <span class="t">never</span></pre><p>Stops the program with a message.</p>
+</article>
+<article class="item" id="assert"><pre class="sig"><span class="k">fn</span> <span class="f">assert</span>(ok: <span class="t">bool</span>) <span class="e e-panic">!panic</span></pre></article>
+<article class="item" id="assert_eq"><pre class="sig"><span class="k">fn</span> <span class="f">assert_eq</span>&lt;<span class="t">T</span>: <span class="t">Eq</span> + <span class="t">Show</span>&gt;(found: <span class="t">T</span>, wanted: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> <span class="e e-panic">!panic</span></pre><p>Fails with both values when they differ.</p>
+</article>
+<article class="item" id="show"><pre class="sig"><span class="k">fn</span> <span class="f">show</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Text for any value, as in <code>&quot;${x}&quot;</code>.</p>
+</article>
+<article class="item" id="min"><pre class="sig"><span class="k">fn</span> <span class="f">min</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(a: <span class="t">T</span>, b: <span class="t">T</span>) -&gt; <span class="t">T</span></pre></article>
+<article class="item" id="max"><pre class="sig"><span class="k">fn</span> <span class="f">max</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(a: <span class="t">T</span>, b: <span class="t">T</span>) -&gt; <span class="t">T</span></pre></article>
+<article class="item" id="clamp"><pre class="sig"><span class="k">fn</span> <span class="f">clamp</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(x: <span class="t">T</span>, low: <span class="t">T</span>, high: <span class="t">T</span>) -&gt; <span class="t">T</span></pre></article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

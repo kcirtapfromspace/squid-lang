@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/time · Squid</title>
+<meta name="description" content="Clocks, dates and time zones.">
+<link rel="canonical" href="https://squid-lang.org/library/time/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/time</h1><p>Clocks, dates and time zones.</p>
+<article class="item" id="Date"><pre class="sig"><span class="k">struct</span> <span class="t">Date</span> {
+    year: <span class="t">i64</span>
+    month: <span class="t">i64</span>
+    day: <span class="t">i64</span>
+}</pre><p>A date in the proleptic Gregorian calendar.</p>
+</article>
+<article class="item" id="Date.valid"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">valid</span>(self) -&gt; <span class="t">bool</span></pre><p>Whether this date exists.</p>
+</article>
+<article class="item" id="Date.days"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">days</span>(self) -&gt; <span class="t">i64</span></pre><p>Days since 1970-01-01, wrapping outside i64.</p>
+</article>
+<article class="item" id="Date.from_days"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">from_days</span>(days: <span class="t">i64</span>) -&gt; <span class="t">Date</span></pre><p>Converts days since 1970-01-01 to a date.</p>
+</article>
+<article class="item" id="Date.weekday"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">weekday</span>(self) -&gt; <span class="t">i64</span></pre><p>Monday is 1 and Sunday is 7.</p>
+</article>
+<article class="item" id="Date.add_days"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">add_days</span>(self, n: <span class="t">i64</span>) -&gt; <span class="t">Date</span></pre><p>Moves by calendar days.</p>
+</article>
+<article class="item" id="Date.parse"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">parse</span>(s: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">Date</span>)</pre><p>Parses exactly YYYY-MM-DD.</p>
+</article>
+<article class="item" id="Date.show"><pre class="sig"><span class="k">fn</span> <span class="t">Date</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>ISO calendar date.</p>
+</article>
+<article class="item" id="DateTime"><pre class="sig"><span class="k">struct</span> <span class="t">DateTime</span> {
+    date: <span class="t">Date</span>
+    hour: <span class="t">i64</span> = <span class="n">0</span>
+    minute: <span class="t">i64</span> = <span class="n">0</span>
+    second: <span class="t">i64</span> = <span class="n">0</span>
+    offset: <span class="t">i64</span> = <span class="n">0</span>
+    zone: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+}</pre><p>Local calendar fields, seconds east of UTC and a zone abbreviation.</p>
+</article>
+<article class="item" id="DateTime.to_unix"><pre class="sig"><span class="k">fn</span> <span class="t">DateTime</span>.<span class="f">to_unix</span>(self) -&gt; <span class="t">i64</span></pre><p>Whole Unix seconds, wrapping outside i64.</p>
+</article>
+<article class="item" id="DateTime.parse"><pre class="sig"><span class="k">fn</span> <span class="t">DateTime</span>.<span class="f">parse</span>(s: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">DateTime</span>)</pre><p>Parses RFC 3339 to whole seconds, discarding fractional digits. No leap seconds.</p>
+</article>
+<article class="item" id="DateTime.format"><pre class="sig"><span class="k">fn</span> <span class="t">DateTime</span>.<span class="f">format</span>(self, pattern: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>English strftime subset. Date %Y %m %d %e %j %a %A %b %B, time %H %I %l %M %S %p, zone %z %Z, literal %%. A minus drops the padding: %-d. Unknown escapes pass through.</p>
+</article>
+<article class="item" id="DateTime.show"><pre class="sig"><span class="k">fn</span> <span class="t">DateTime</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>RFC 3339 with a minute-resolution offset.</p>
+</article>
+<article class="item" id="Zone"><pre class="sig"><span class="k">struct</span> <span class="t">Zone</span> {
+}</pre><p>A TZif transition table and its rule for future years.</p>
+</article>
+<article class="item" id="Zone.utc"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">utc</span>() -&gt; <span class="t">Zone</span></pre><p>The fixed UTC zone.</p>
+</article>
+<article class="item" id="Zone.offset"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">offset</span>(self, unix: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>Seconds east of UTC at this instant.</p>
+</article>
+<article class="item" id="Zone.at"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">at</span>(self, unix: <span class="t">i64</span>) -&gt; <span class="t">DateTime</span></pre><p>Local calendar fields at this instant.</p>
+</article>
+<article class="item" id="Zone.midnight"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">midnight</span>(self, date: <span class="t">Date</span>) -&gt; <span class="t">i64</span></pre><p>First instant of this local day, or the next day if skipped entirely.</p>
+</article>
+<article class="item" id="Zone.load"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">load</span>(name: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Zone</span>, <span class="t">Error</span>)</pre><p>Loads a name such as America/Denver from /usr/share/zoneinfo.</p>
+</article>
+<article class="item" id="Zone.local"><pre class="sig"><span class="k">fn</span> <span class="t">Zone</span>.<span class="f">local</span>() <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Zone</span>, <span class="t">Error</span>)</pre><p>Reads /etc/localtime.</p>
+</article>
+<article class="item" id="now"><pre class="sig"><span class="k">fn</span> <span class="f">now</span>() <span class="e e-time">!time</span> -&gt; <span class="t">f64</span></pre><p>Unix seconds, or NaN on clock failure.</p>
+</article>
+<article class="item" id="now_ms"><pre class="sig"><span class="k">fn</span> <span class="f">now_ms</span>() <span class="e e-time">!time</span> -&gt; <span class="t">i64</span></pre><p>Unix milliseconds, or zero on clock failure.</p>
+</article>
+<article class="item" id="monotonic"><pre class="sig"><span class="k">fn</span> <span class="f">monotonic</span>() <span class="e e-time">!time</span> -&gt; <span class="t">f64</span></pre><p>Seconds from an unspecified origin, for measuring elapsed time.</p>
+</article>
+<article class="item" id="sleep"><pre class="sig"><span class="k">fn</span> <span class="f">sleep</span>(seconds: <span class="t">f64</span>) <span class="e e-time">!time</span></pre><p>Pauses for a positive number of seconds.</p>
+</article>
+<article class="item" id="utc_now"><pre class="sig"><span class="k">fn</span> <span class="f">utc_now</span>() <span class="e e-time">!time</span> -&gt; <span class="t">DateTime</span></pre><p>The date and time in UTC. As text, it is ISO 8601: <code>&quot;${time.utc_now()}&quot;</code> gives <code>2026-12-29T18:30:00Z</code>.</p>
+</article>
+<article class="item" id="http_date"><pre class="sig"><span class="k">fn</span> <span class="f">http_date</span>(unix: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>IMF-fixdate for HTTP headers.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

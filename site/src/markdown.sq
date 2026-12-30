@@ -1,0 +1,188 @@
+import "std/html"
+import "./highlight"
+
+pub struct Heading { level: i64, id: str, text: str }
+pub struct Page { title: str = "", html: str = "", headings: Vec(Heading) = [] }
+
+fn href(url: str) !alloc -> str {
+    let u = url.strip_prefix("./") ?? url
+    if u.starts_with("#") || u.starts_with("https://") || u.starts_with("http://") || u.starts_with("/") { return u }
+    if u.contains(":") { return "#" }
+    let file = u.split("#")[0]
+    if file == "guide.md" || file == "comparison.md" {
+        let path = if file == "guide.md" { "/guide/" } else { "/compare/" }
+        return path + u[file.len()..]
+    }
+    "https://github.com/kcirtapfromspace/squid-lang/blob/main/" + (u.strip_prefix("../") ?? ("docs/" + u))
+}
+
+pub fn inline(s: str) !alloc -> str {
+    let out = ""
+    let start = 0
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '[' && let .some(mid) = s.find_from("](", i + 1) && let .some(end) = s.find_from(")", mid + 2) {
+            let link = html.escape(href(s[mid + 2..end]))
+            out += html.escape(s[start..i]) + "<a href=\"${link}\">${inline(s[i+1..mid])}</a>"
+            i = end + 1
+            start = i
+            continue
+        }
+        if b == '`' || b == '*' || b == '_' && (i == 0 || s.byte(i - 1) == ' ') {
+            let mark = if s[i..].starts_with("**") { "**" } else { s[i..i + 1] }
+            let pos = i + mark.len()
+            if let .some(end) = s.find_from(mark, pos) && end > pos && (b == '`' || s.byte(pos) != ' ') {
+                let tag = match mark { "`" => "code", "**" => "strong", _ => "em" }
+                let content = if b == '`' { html.escape(s[pos..end]) } else { inline(s[pos..end]) }
+                out += html.escape(s[start..i]) + "<${tag}>${content}</${tag}>"
+                i = end + mark.len()
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out + html.escape(s[start..])
+}
+
+pub fn slug(text: str) !alloc -> str {
+    let id = ""
+    for c in text.lower().chars() {
+        let b = c.byte(0)
+        if c == " " { id += "-" }
+        else if b >= 128 || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || c == "-" || c == "_" { id += c }
+    }
+    id
+}
+
+fn marker(line: str) -> i64 {
+    if line.starts_with("- ") || line.starts_with("* ") { return 2 }
+    let i = 0
+    while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    if i > 0 && line[i..].starts_with(". ") { i + 2 } else { 0 }
+}
+
+fn list(lines: Vec(str), mut i: i64) !alloc -> str {
+    let indent = lines[i].len() - lines[i].trim_start().len()
+    let tag = if marker(lines[i].trim_start()) == 2 { "ul" } else { "ol" }
+    let out = "<${tag}>"
+    let first = true
+    let pending = ""
+    while i < lines.len() {
+        let line = lines[i].trim_start()
+        let spaces = lines[i].len() - line.len()
+        let n = marker(line)
+        if line == "" || spaces < indent { break }
+        if spaces == indent {
+            if n == 0 || (n == 2) != (tag == "ul") { break }
+            if !first { out += inline(pending) + "</li>" }
+            out += "<li>"
+            pending = line[n..]
+            first = false
+        } else if n != 0 {
+            out += inline(pending)
+            pending = ""
+            out += list(lines, mut i)
+            continue
+        } else { pending += " " + line }
+        i += 1
+    }
+    out + inline(pending) + "</li></${tag}>"
+}
+
+fn cells(line: str) !alloc -> Vec(str) {
+    let rest = line.strip_prefix("|") ?? line
+    (rest.strip_suffix("|") ?? rest).split("|").map(|x| x.trim())
+}
+
+fn row(line: str, aligns: Vec(str), tag: str) !alloc -> str {
+    let out = "<tr>"
+    for j, cell in cells(line) {
+        let a = aligns.get(j) ?? ""
+        let align = if a.starts_with(":") && a.ends_with(":") { "center" }
+        else if a.ends_with(":") { "right" } else if a.starts_with(":") { "left" } else { "" }
+        let attr = if align == "" { "" } else { " style=\"text-align: ${align}\"" }
+        out += "<${tag}${attr}>${inline(cell)}</${tag}>"
+    }
+    out + "</tr>"
+}
+
+pub fn render(text: str) !alloc -> Page {
+    let lines = text.lines()
+    let page = Page {}
+    let ids: HashSet(str) = HashSet.new()
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.trim() == "" { continue }
+        if let .some(lang) = line.strip_prefix("```") {
+            let code = ""
+            while i < lines.len() && lines[i] != "```" {
+                code += lines[i] + "\n"
+                i += 1
+            }
+            i += 1
+            let value = if lang.trim() == "squid" { highlight.html(code) } else { html.escape(code) }
+            page.html += "<pre><code>${value}</code></pre>"
+        } else if line.starts_with("#") {
+            let level = 1
+            while level < 6 && level < line.len() && line.byte(level) == '#' { level += 1 }
+            let name = line[level..].trim()
+            let formatted = inline(name)
+            let pieces = formatted.split("<")
+            let plain = pieces[0]
+            for piece in pieces[1..] { plain += piece[(piece.find(">") ?? -1) + 1..] }
+            let label = html.unescape(plain)
+            let base = slug(label)
+            let id = base
+            let n = 0
+            while ids.contains(id) {
+                n += 1
+                id = "${base}-${n}"
+            }
+            ids.insert(id)
+            if level == 1 { page.title = label }
+            if level == 2 || level == 3 { page.headings.push(Heading { level, id, text: label }) }
+            page.html += "<h${level} id=\"${id}\">${formatted}</h${level}>"
+        } else if marker(line) > 0 {
+            i -= 1
+            page.html += list(lines, mut i)
+        } else if line.contains("|") && i < lines.len() && lines[i].contains("|") && lines[i].contains("---") {
+            let aligns = cells(lines[i])
+            i += 1
+            page.html += "<div class=\"table\"><table><thead>" + row(line, aligns, "th") + "</thead><tbody>"
+            while i < lines.len() && lines[i].contains("|") {
+                page.html += row(lines[i], aligns, "td")
+                i += 1
+            }
+            page.html += "</tbody></table></div>"
+        } else {
+            let p = line
+            while i < lines.len() && lines[i].trim() != "" && marker(lines[i]) == 0 && !lines[i].starts_with("#") && !lines[i].starts_with("```") && !lines[i].starts_with("|") {
+                p += " " + lines[i].trim()
+                i += 1
+            }
+            page.html += "<p>${inline(p)}</p>"
+        }
+        page.html += "\n"
+    }
+    page
+}
+
+test "headings, lists and links" {
+    let p = render("# Title\n## A, `B`\n### A B\n1. **one**\n   - *two*\n2. [guide](guide.md#types)")
+    assert_eq(p.title, "Title")
+    assert_eq(p.headings[1].id, "a-b-1")
+    assert(p.html.contains("<ol><li><strong>one</strong><ul><li><em>two</em></li></ul></li>"))
+    assert(p.html.contains("/guide/#types"))
+    assert(inline("[source](../README.md)").contains("/blob/main/README.md"))
+}
+
+test "tables and escaped code" {
+    let p = render("| A |\n|---:|\n| <x> |\n\n```js\n<&\n```")
+    assert(p.html.contains("text-align: right"))
+    assert(p.html.contains("&lt;x&gt;"))
+    assert(p.html.contains("&lt;&amp;"))
+}

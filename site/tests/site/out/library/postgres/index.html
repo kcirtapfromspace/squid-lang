@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/postgres · Squid</title>
+<meta name="description" content="PostgreSQL databases, with pooled connections and rows as your own structs.">
+<link rel="canonical" href="https://squid-lang.org/library/postgres/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/postgres</h1><p>PostgreSQL databases, with pooled connections and rows as your own structs.</p>
+<article class="item" id="Db"><pre class="sig"><span class="k">struct</span> <span class="t">Db</span> {
+}</pre><p>A thread-safe pool of PostgreSQL connections. Copies share the pool.</p>
+</article>
+<article class="item" id="Db.exec"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">exec</span>(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">i64</span>, <span class="t">DbError</span>)</pre><p>Runs one statement and returns the number of rows affected.</p>
+</article>
+<article class="item" id="Db.script"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">script</span>(self, sql: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">DbError</span>)</pre><p>Runs one or more statements separated by semicolons. Use <code>transaction</code> for atomicity.</p>
+</article>
+<article class="item" id="Db.query"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">query</span>&lt;<span class="t">T</span>&gt;(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">T</span>), <span class="t">DbError</span>)</pre><p>Matches struct fields by column name, or reads a single column as a scalar or 1D <code>Vec</code>. Extra columns are ignored; missing fields use Squid defaults, including <code>.none</code> for <code>Option</code>.</p>
+</article>
+<article class="item" id="Db.query_one"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">query_one</span>&lt;<span class="t">T</span>&gt;(self, sql: <span class="t">str</span>, params: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">T</span>), <span class="t">DbError</span>)</pre><p>The first row, if any.</p>
+</article>
+<article class="item" id="Db.transaction"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">transaction</span>&lt;<span class="t">T</span>&gt;(self, f: <span class="k">fn</span>() <span class="e e-any">!any</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">DbError</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">DbError</span>)</pre><p>Keeps one connection for this thread throughout <code>f</code>. Commits on success and rolls back on error. Nested calls use savepoints. Keep <code>BEGIN</code>/<code>COMMIT</code>/<code>ROLLBACK</code> out of <code>f</code>.</p>
+</article>
+<article class="item" id="Db.notify"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">notify</span>(self, channel: <span class="t">str</span>, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">DbError</span>)</pre><p>Sends a notification on <code>channel</code>. Inside a transaction it is delivered on commit.</p>
+</article>
+<article class="item" id="Db.listen"><pre class="sig"><span class="k">fn</span> <span class="t">Db</span>.<span class="f">listen</span>(self, channel: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Listener</span>, <span class="t">DbError</span>)</pre><p>Opens a dedicated connection and listens for notifications on <code>channel</code>.</p>
+</article>
+<article class="item" id="Listener"><pre class="sig"><span class="k">struct</span> <span class="t">Listener</span> {
+}</pre><p>A dedicated connection waiting for PostgreSQL NOTIFY messages.</p>
+</article>
+<article class="item" id="Listener.next"><pre class="sig"><span class="k">fn</span> <span class="t">Listener</span>.<span class="f">next</span>(self, seconds: <span class="t">f64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">str</span>), <span class="t">DbError</span>)</pre><p>Waits up to <code>seconds</code> for the next notification payload. Returns <code>.none</code> on timeout.</p>
+</article>
+<article class="item" id="Options"><pre class="sig"><span class="k">struct</span> <span class="t">Options</span> {
+    url: <span class="t">str</span>
+    connections: <span class="t">i64</span> = <span class="n">8</span>
+    wait: <span class="t">f64</span> = <span class="n">30.0</span>
+    timeout: <span class="t">f64</span> = <span class="n">0.0</span>
+    prepared: <span class="t">bool</span> = <span class="k">true</span>
+}</pre><p>Pool and connection settings. <code>wait</code> is seconds to wait for a connection, <code>timeout</code> is seconds a statement may take (<code>0.0</code> for no limit). Set <code>prepared</code> to false behind a transaction pooler such as PgBouncer.</p>
+</article>
+<article class="item" id="Param"><pre class="sig"><span class="k">enum</span> <span class="t">Param</span> {
+    null
+    <span class="t">bool</span>(<span class="t">bool</span>)
+    <span class="m">int</span>(<span class="t">i64</span>)
+    <span class="m">float</span>(<span class="t">f64</span>)
+    <span class="m">text</span>(<span class="t">str</span>)
+    <span class="m">bytes</span>(<span class="t">Vec</span>(<span class="t">u8</span>))
+}</pre><p>Positional values ($1, $2, ...). <code>.int</code> goes as <code>bigint</code> and <code>.float</code> as <code>double precision</code>; write <code>$1::int</code> where PostgreSQL wants an <code>integer</code>. A value that may be missing: <code>title.map(|t| postgres.Param.text(t)) ?? .null</code>.</p>
+</article>
+<article class="item" id="DbError"><pre class="sig"><span class="k">struct</span> <span class="t">DbError</span> {
+    message: <span class="t">str</span>
+    code: <span class="t">str</span>
+    sql: <span class="t">str</span>
+}</pre><p>A PostgreSQL error with its five-character SQLSTATE (<code>&quot;&quot;</code> when the error did not come from the server).</p>
+</article>
+<article class="item" id="DbError.show"><pre class="sig"><span class="k">fn</span> <span class="t">DbError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the SQLSTATE and SQL when available.</p>
+</article>
+<article class="item" id="DbError.is_unique"><pre class="sig"><span class="k">fn</span> <span class="t">DbError</span>.<span class="f">is_unique</span>(self) -&gt; <span class="t">bool</span></pre><p>True when a unique constraint failed (SQLSTATE 23505).</p>
+</article>
+<article class="item" id="open"><pre class="sig"><span class="k">fn</span> <span class="f">open</span>(url: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Db</span>, <span class="t">DbError</span>)</pre><p>Opens a pool with the default settings (up to 8 connections, 30 s wait, prepared statements on). For a server on another machine, add <code>?sslmode=verify-full&amp;sslrootcert=system</code> to the URL. libpq also reads <code>PGHOST</code>, <code>PGPASSWORD</code> and the like, and <code>~/.pgpass</code>.</p>
+</article>
+<article class="item" id="open_with"><pre class="sig"><span class="k">fn</span> <span class="f">open_with</span>(options: <span class="t">Options</span>) <span class="e e-alloc">!alloc</span> <span class="e e-db">!db</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Db</span>, <span class="t">DbError</span>)</pre><p>Opens a pool with custom settings. Connections beyond the first are opened as needed.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

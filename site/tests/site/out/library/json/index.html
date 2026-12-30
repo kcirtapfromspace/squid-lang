@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/json · Squid</title>
+<meta name="description" content="JSON, from and to your own types or as a tree.">
+<link rel="canonical" href="https://squid-lang.org/library/json/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/json</h1><p>JSON, from and to your own types or as a tree.</p>
+<article class="item" id="Value"><pre class="sig"><span class="k">enum</span> <span class="t">Value</span> {
+    null
+    <span class="t">bool</span>(<span class="t">bool</span>)
+    <span class="m">int</span>(<span class="t">i64</span>)
+    <span class="m">float</span>(<span class="t">f64</span>)
+    <span class="t">str</span>(<span class="t">str</span>)
+    <span class="m">list</span>(<span class="t">Vec</span>(<span class="t">Value</span>))
+    <span class="m">object</span>(<span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">Value</span>))
+}</pre><p>A JSON tree. Objects keep insertion order.</p>
+</article>
+<article class="item" id="Value.get"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">get</span>(self, key: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">Value</span>)</pre><p>Looks up an object member.</p>
+</article>
+<article class="item" id="Value.at"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">at</span>(self, i: <span class="t">i64</span>) -&gt; <span class="t">Option</span>(<span class="t">Value</span>)</pre><p>Looks up an array element.</p>
+</article>
+<article class="item" id="Value.as_str"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">as_str</span>(self) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>Returns the str if present.</p>
+</article>
+<article class="item" id="Value.as_i64"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">as_i64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">i64</span>)</pre><p>Returns the i64 if present.</p>
+</article>
+<article class="item" id="Value.as_f64"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">as_f64</span>(self) -&gt; <span class="t">Option</span>(<span class="t">f64</span>)</pre><p>Returns the number as f64 if present.</p>
+</article>
+<article class="item" id="Value.as_bool"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">as_bool</span>(self) -&gt; <span class="t">Option</span>(<span class="t">bool</span>)</pre><p>Returns the bool if present.</p>
+</article>
+<article class="item" id="Value.to_text"><pre class="sig"><span class="k">fn</span> <span class="t">Value</span>.<span class="f">to_text</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Compact JSON text.</p>
+</article>
+<article class="item" id="JsonError"><pre class="sig"><span class="k">struct</span> <span class="t">JsonError</span> {
+    message: <span class="t">str</span>
+    at: <span class="t">i64</span>
+    path: <span class="t">str</span>
+}</pre><p>Byte offset and field path of the first error.</p>
+</article>
+<article class="item" id="JsonError.show"><pre class="sig"><span class="k">fn</span> <span class="t">JsonError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the path when inside a container.</p>
+</article>
+<article class="item" id="encode"><pre class="sig"><span class="k">fn</span> <span class="f">encode</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Compact JSON. <code>.none</code> and non-finite numbers become null. Unsupported types give a diagnostic string.</p>
+</article>
+<article class="item" id="encode_pretty"><pre class="sig"><span class="k">fn</span> <span class="f">encode_pretty</span>&lt;<span class="t">T</span>: <span class="t">Show</span>&gt;(x: <span class="t">T</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>JSON indented by two spaces.</p>
+</article>
+<article class="item" id="decode"><pre class="sig"><span class="k">fn</span> <span class="f">decode</span>&lt;<span class="t">T</span>&gt;(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">T</span>, <span class="t">JsonError</span>)</pre><p>Reads one JSON value. The expected result type selects the schema. A field that is missing takes its default, or <code>.none</code> if it is an <code>Option</code>; null is only right for an <code>Option</code>. Fields that the struct lacks are skipped.</p>
+</article>
+<article class="item" id="parse"><pre class="sig"><span class="k">fn</span> <span class="f">parse</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Value</span>, <span class="t">JsonError</span>)</pre><p>Reads JSON without a schema.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

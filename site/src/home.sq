@@ -1,0 +1,77 @@
+import "std/fs"
+import "std/gzip"
+import "std/html"
+import "./highlight"
+import "./server"
+
+fn part(source: str, name: str) !alloc -> Result(str) {
+    let active = false
+    let lines: Vec(str) = []
+    let indent = source.len()
+    for line in source.lines() {
+        if !active {
+            active = line.trim() == "// part: " + name
+        } else if line.trim() == "// end" {
+            return .ok(lines.map(|x| if x.trim() == "" { "" } else { x[indent..] }).join("\n"))
+        } else {
+            let n = line.len() - line.trim_start().len()
+            if line.trim() != "" && n < indent { indent = n }
+            lines.push(line)
+        }
+    }
+    .err(error("missing or unterminated part ${name}"))
+}
+
+fn file(root: str, name: str) !alloc !fs -> Result(str) {
+    server.below(root, name).ok_or(error("invalid path ${name}"))
+}
+
+fn expand(root: str, key: str, version: str) !alloc !fs -> Result(str) {
+    if key == "version" { return .ok(html.escape(version)) }
+    if let .some(name) = key.strip_prefix("file:") {
+        return .ok(html.escape(fs.read_text(file(root, name)?)?))
+    }
+    if let .some(name) = key.strip_prefix("size:") {
+        let bytes = fs.read(file(root + "/out", name)?)?
+        let kb = (gzip.compress(bytes).len() + 500) / 1000
+        return .ok("${kb} kB")
+    }
+    if let .some(name) = key.strip_prefix("code:") {
+        if let .some(pair) = name.split_once("#") {
+            let source = fs.read_text(file(root, "web/${pair.before}.sq")?)?
+            return .ok(highlight.html(part(source, pair.after)?))
+        }
+        let source = fs.read_text(file(root, "code/${name}.sq")?)?
+        return .ok(highlight.html(source.strip_suffix("\r\n") ?? source.strip_suffix("\n") ?? source))
+    }
+    .err(error("unknown placeholder"))
+}
+
+pub fn render(root: str, template: str, version: str) !alloc !fs -> Result(str) {
+    let out = ""
+    let i = 0
+    while let .some(start) = template.find_from("{{", i) {
+        out += template[i..start]
+        let line = template[..start].split("\n").len()
+        let .some(end) = template.find_from("}}", start + 2) else {
+            return .err(error("home.html:${line}: unclosed ${template[start..]}"))
+        }
+        let key = template[start + 2..end]
+        out += expand(root, key, version).context("home.html:${line}: ${key}")?
+        i = end + 2
+    }
+    .ok(out + template[i..])
+}
+
+test "template values, part indentation and line diagnostics" {
+    let root = if fs.exists("site/tests") { "site/tests/site" } else { "tests/site" }
+    assert_eq(render(root, "{{version}} {{file:static/sub/file.txt}}", "v1")?, "v1 &lt;&amp;&gt;\n")
+    assert_eq(render(root, "{{code:demo#body}}", "")?, highlight.html("x * 2"))
+    assert_eq(render(root, "{{code:example}}", "")?, highlight.html("const X = 1"))
+    assert_eq(part("// part: a\n  a\n    b\n  // end", "a")?, "a\n  b")
+    for key in ["file:missing", "code:demo#missing", "unknown"] {
+        let .err(e) = render(root, "a\n{{" + key + "}}", "") else { assert(false)
+            continue }
+        assert("${e}".contains("home.html:2: " + key))
+    }
+}

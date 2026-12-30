@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Squid and Blood · Squid</title>
+<meta name="description" content="Squid and Blood compared.">
+<link rel="canonical" href="https://squid-lang.org/compare/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/">Library</a>
+<a href="/compare/" aria-current="page">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"><a href="#the-same-service-in-both">The same service in both</a>
+<a href="#the-same-mistakes-in-both">The same mistakes in both</a>
+<a href="#what-blood-has-and-squid-does-not">What Blood has and Squid does not</a>
+<a href="#what-squid-has-and-blood-does-not">What Squid has and Blood does not</a>
+</nav>
+<main class="doc"><h1 id="squid-and-blood">Squid and Blood</h1>
+<p>Blood is the closest language to Squid: compiled, effects in signatures, values instead of references, made with models in mind. It comes from another team and is further along. This page says where the two stand, as of Blood 0.0.24 and Squid v1 in December 2026. Every number and verdict was measured, not read.</p>
+<h2 id="the-same-service-in-both">The same service in both</h2>
+<p>A service of about 1,800 lines that logs aircraft: it polls a feed in protobuf over HTTP, keeps a SQLite database, serves web pages, and works with time zones and threads. Both versions pass the same black-box tests, and answer the same bytes on 231 pages and 4 replays of recorded traffic (2,487 rows).</p>
+<div class="table"><table><thead><tr><th></th><th>Squid</th><th>Blood</th></tr></thead><tbody><tr><td>Building from nothing</td><td>1.9 s</td><td>9.6 s</td></tr><tr><td>Binary</td><td>0.4 MB</td><td>7 MB</td></tr><tr><td>Replaying recorded traffic</td><td>0.03 s</td><td>0.05 s</td></tr><tr><td>Memory while serving</td><td>16 MB</td><td>17 MB</td></tr></tbody></table></div>
+<p>Squid&#39;s binary uses the system&#39;s libcurl and SQLite; Blood&#39;s carries its own.</p>
+<p>Requests a second, on a MacBook that also ran the clients (medians of five rounds in turns):</p>
+<div class="table"><table><thead><tr><th></th><th>Connections</th><th>Squid</th><th>Squid, SQLite from Homebrew</th><th>Blood</th></tr></thead><tbody><tr><td>Health page</td><td>1</td><td>70,000</td><td>70,000</td><td>36,000</td></tr><tr><td></td><td>16</td><td>240,000</td><td>243,000</td><td>209,000</td></tr><tr><td></td><td>64</td><td>219,000</td><td>219,000</td><td>221,000</td></tr><tr><td>List page, 75 kB</td><td>1</td><td>34,000</td><td>35,000</td><td>24,000</td></tr><tr><td></td><td>16</td><td>117,000</td><td>118,000</td><td>100,000</td></tr><tr><td></td><td>64</td><td>129,000</td><td>130,000</td><td>111,000</td></tr><tr><td>Page read from the database</td><td>1</td><td>29,000</td><td>31,000</td><td>21,000</td></tr><tr><td></td><td>16</td><td>53,000</td><td>61,000</td><td>55,000</td></tr><tr><td></td><td>64</td><td>55,000</td><td>62,000</td><td>59,000</td></tr></tbody></table></div>
+<p>The SQLite that comes with macOS makes two system calls for each row that is looked up, which nothing turns off. A Mac that reads a lot can be given another one: <code>SQUID_CFLAGS=&quot;-I…/include -L…/lib&quot;</code>.</p>
+<h2 id="the-same-mistakes-in-both">The same mistakes in both</h2>
+<div class="table"><table><thead><tr><th>Mistake</th><th>Squid</th><th>Blood</th></tr></thead><tbody><tr><td>A function does something its signature does not say</td><td>refused</td><td>refused</td></tr><tr><td>An error is ignored</td><td>refused</td><td>refused</td></tr><tr><td>A <code>match</code> misses a case</td><td>refused</td><td>refused</td></tr><tr><td>One variable is changed through two names</td><td>refused</td><td>refused</td></tr><tr><td>A thread changes a local variable</td><td>refused</td><td>refused</td></tr><tr><td>A missing value is used as if it were there</td><td>refused</td><td>refused</td></tr><tr><td>Whole and floating numbers are mixed</td><td>refused</td><td>refused</td></tr><tr><td>A list changes while it is read</td><td>fine: the loop reads the old one</td><td>refused</td></tr><tr><td>A value is used after it was given away</td><td>fine: there is no giving away</td><td>refused</td></tr><tr><td>A sum overflows, an index is out of range</td><td>stops with the place</td><td>stops with the place</td></tr><tr><td><code>300</code> becomes a <code>u8</code></td><td>stops with the place</td><td>gives 44</td></tr><tr><td>A value that must be closed is forgotten</td><td>cannot be said</td><td>refused</td></tr></tbody></table></div>
+<h2 id="what-blood-has-and-squid-does-not">What Blood has and Squid does not</h2>
+<ul><li><strong>Libraries.</strong> About 90 packages by its makers. Squid has 26 modules and no packages: nothing for Redis, HTTP/2 or QUIC, graphics or terminal interfaces.</li><li><strong>Targets.</strong> Shared libraries and, as an experiment, Windows. Squid makes executables for macOS and Linux, and WebAssembly.</li><li><strong>Linear types</strong>, for what must be closed exactly once. In Squid a handle closes when its last copy goes.</li><li><strong>Structured concurrency</strong> with cancellation and a scheduler for tests. Squid has threads, locks, channels and events.</li><li><strong>Services with replaceable handlers</strong>, to give a test a false clock or file system. In Squid you pass a function.</li><li><strong>Tools</strong>: a benchmark harness, an installer that manages versions.</li><li><strong>Speed at the top</strong>: vector instructions and control over allocation.</li><li><strong>Users.</strong></li></ul>
+<h2 id="what-squid-has-and-blood-does-not">What Squid has and Blood does not</h2>
+<ul><li>Less to learn: no moves, views, shared or linear types. The guide is one page.</li><li>C as the output, readable with <code>build --emit-c</code>, for any machine with a C compiler.</li><li>Numbers that never change silently: a conversion that does not fit stops the program.</li></ul>
+<p>Both limit in the manifest what a dependency may do.</p>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

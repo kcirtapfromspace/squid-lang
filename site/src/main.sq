@@ -1,0 +1,121 @@
+import "std/env"
+import "std/fs"
+import "std/html"
+import "std/path"
+import "std/proc"
+import "std/task"
+import "./home"
+import "./library"
+import "./markdown"
+import "./server"
+
+const ORIGIN = "https://squid-lang.org"
+const INTRO = """
+    Squid is a small compiled language for services and tools, with value semantics and checked effects.
+    Install with:
+    curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+
+    Read squidc doc std/NAME for library signatures. After a change run:
+    squidc fix
+    squidc fmt
+    squidc check --json
+    squidc test
+
+    """
+
+fn compiler(args: Vec(str)) !alloc !proc -> Result(str) {
+    let output = proc.run(args)?
+    if output.code != 0 { return .err(error("${args.join(" ")}: ${str.from_utf8_lossy(output.err)}${output.text()}")) }
+    .ok(output.text().trim_end())
+}
+
+struct Site { root: str, frame: str, exe: str, urls: Vec(str) = ["/"] }
+
+fn Site.write(self: Site, file: str, text: str) !alloc !fs -> Result(unit) {
+    let dest = self.root + "/out/" + file
+    if let .some(dir) = path.parent(dest) { fs.make_dir(dir)? }
+    .ok(fs.write_text(dest, text)?)
+}
+
+fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !alloc !fs -> Result(unit) {
+    let toc = ""
+    for h in page.headings {
+        toc += "<a href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n"
+    }
+    let frame = self.frame
+    for section in ["/guide/", "/compare/", "/library/"] {
+        if url.starts_with(section) {
+            frame = frame.replace("href=\"${section}\"", "href=\"${section}\" aria-current=\"page\"")
+        }
+    }
+    let output = frame.replace("{{path}}", url).replace("{{title}}", html.escape(page.title))
+        .replace("{{description}}", html.escape(description)).replace("{{toc}}", toc).replace("{{body}}", page.html)
+    if url == "/404.html" { return self.write("404.html", output) }
+    self.urls.push(url)
+    self.write(url[1..] + "index.html", output)
+}
+
+fn Site.library(mut self: Site) !alloc !fs !proc !io -> Result(unit) {
+    let summaries: HashMap(str, str) = HashMap.new()
+    for line in compiler([self.exe, "doc"])?.lines() {
+        let .some(rest) = line.strip_prefix("std/") else { continue }
+        let name = rest.words()[0]
+        let doc = compiler([self.exe, "doc", "std/" + name])?
+        let summary = doc.lines()[0]
+        summaries[name] = summary
+        let title = if name == "core" { "Built-ins (core)" } else { "std/" + name }
+        self.page("/library/${name}/", library.module(title, doc), summary)?
+    }
+    self.page("/library/", library.index(summaries), "Squid standard library by module.")?
+    print("${summaries.len()} library modules")
+    .ok
+}
+
+fn Site.assets(self: Site) !alloc !fs !proc !thread !io -> Result(unit) {
+    let src = self.root + "/static"
+    let out = self.root + "/out"
+    for file in fs.walk(src)? {
+        let dest = out + "/" + file
+        if let .some(dir) = path.parent(dest) { fs.make_dir(dir)? }
+        fs.copy(src + "/" + file, dest)?
+    }
+    let web = self.root + "/web"
+    let files = fs.list(web)?.filter(|x| x.ends_with(".sq"))
+    let results = task.map(files, |x| compiler([self.exe, "build", "--target", "web", "-o", out + "/" + path.stem(x) + ".wasm", web + "/" + x]))
+    for r in results { let _ = r? }
+    let what = if files.len() == 1 { "web module" } else { "web modules" }
+    print("${files.len()} ${what}")
+    .ok
+}
+
+fn build(root: str) !alloc !io !fs !proc !thread -> Result(unit) {
+    let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
+    let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
+    let template = fs.read_text(root + "/templates/home.html")?
+    let version = compiler([exe, "version"])?
+    let out = root + "/out"
+    if fs.exists(out) { fs.remove_all(out)? }
+    fs.make_dir(out)?
+    site.assets()?
+    site.write("index.html", home.render(root, template, version)?)?
+    let guide = fs.read_text(root + "/../docs/guide.md")?
+    site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
+    site.page("/compare/", markdown.render(fs.read_text(root + "/../docs/comparison.md")?), "Squid and Blood compared.")?
+    site.library()?
+    site.write("llms.txt", INTRO + "\n" + guide)?
+    site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
+    site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${ORIGIN}/sitemap.xml\n")?
+    let urls = site.urls.map(|url| "<url><loc>${ORIGIN}${url}</loc></url>").join("\n")
+    site.write("sitemap.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n${urls}\n</urlset>\n")?
+    print("${site.urls.len()} pages + 404 in ${out}/ (${version})")
+    .ok
+}
+
+fn main() !alloc !io !fs !proc !thread !net -> Result(unit) {
+    let root = if fs.exists("site/templates/doc.html") { "site" } else { "." }
+    match env.args() {
+        ["build"] => build(root)
+        ["serve"] => server.serve(root + "/out")
+        _ => .err(error("usage: squidc run site -- build|serve"))
+    }
+}

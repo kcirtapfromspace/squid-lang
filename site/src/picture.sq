@@ -1,0 +1,360 @@
+//! Draws the squid as SVG: thousands of colour cells that open and close. An SVG picture can move, and answer to
+//! clicks, without a script: each path has the shapes it goes through as a list.
+import "std/math"
+import "./space"
+import "./squid"
+
+/// One cell of the skin: where it is on its part of the body, and what it is like.
+struct Cell { u: f64, round: f64, own: f64, colour: squid.Colour, group: i64 }
+
+enum Part { mantle, head, fin(f64), arm(i64) }
+
+struct Spot { x: i64, y: i64, r: f64 }
+
+const GOLDEN: f64 = 2.399963229728653
+
+/// `n` cells over a part, evenly: each one is a golden angle further round than the last. `width` tells how wide the
+/// part is along its length.
+fn lay(n: i64, seed: i64, along: i64, across: i64, width: fn(f64) -> f64) !alloc -> Vec(Cell) {
+    let total = 0.0
+    for i in 0..400 { total += width((i.to_f64() + 0.5) / 400.0) }
+    let cells: Vec(Cell) = []
+    let sum = 0.0
+    for i in 0..400 {
+        let w = width((i.to_f64() + 0.5) / 400.0)
+        while cells.len() < n {
+            let want = (cells.len().to_f64() + 0.5) / n.to_f64() * total
+            if want >= sum + w { break }
+            let k = cells.len()
+            let u = (i.to_f64() + (want - sum) / w) / 400.0
+            let round = space.wrap(k.to_f64() * GOLDEN)
+            let own = space.scatter(k + seed * 1000)
+            let dice = space.scatter(k * 7 + seed * 531 + 11)
+            let colour: squid.Colour = if dice < 0.52 { .red } else if dice < 0.78 { .yellow } else { .plum }
+            let shade = match colour { .red => 0, .yellow => 1, .plum => 2 }
+            // A path holds the cells of one colour from one patch of skin. The borders of the patches are blurred.
+            let a = band(u + 0.1 * (own - 0.5), along)
+            let b = band(round / math.TAU + 0.5 + 0.08 * (dice - 0.5), across)
+            cells.push(Cell { u, round, own, colour, group: (a * across + b) * 3 + shade })
+        }
+        sum += w
+    }
+    cells
+}
+
+fn band(x: f64, n: i64) -> i64 { space.clamp((x * n.to_f64()).floor(), 0.0, (n - 1).to_f64()).to_i64() }
+
+const LIGHT: space.V = space.V { x: -0.42, y: -0.78, z: 0.46 }
+
+/// Where a cell is on the screen, and how wide it is open, in lengths of the mantle.
+fn place(s: squid.Squid, b: squid.Frame, part: Part, c: Cell, gap: f64) -> Spot {
+    let tip = s.at.minus(b.along.times(0.5))
+    let breath = 1.0 + 0.03 * (s.time / squid.LOOP * math.TAU * 3.0).sin() - 0.3 * s.squeeze
+    let at = tip
+    let normal = b.up
+    let along = c.u
+    let back = 0.3
+    match part {
+        .mantle | .head => {
+            // Cells that have turned to the other side wait at the edge.
+            let front = b.up.z.atan2(b.side.z)
+            let turned = space.clamp(space.wrap(c.round - front), -1.5, 1.5)
+            let round = front + turned
+            let ring = b.side.times(round.cos()).plus(b.up.times(round.sin()))
+            back = round.sin()
+            if part == .mantle {
+                let r = squid.girth(c.u)
+                normal = ring.minus(b.along.times((squid.girth(c.u + 0.01) - r) * 100.0)).unit()
+                at = tip.plus(b.along.times(c.u)).plus(ring.times(r * space.mix(1.0, breath, space.smooth(0.0, 0.6, c.u))))
+            } else {
+                normal = ring
+                at = tip.plus(b.along.times(0.96 + 0.27 * c.u)).plus(ring.times(squid.head(c.u)))
+                along = 1.0 + 0.27 * c.u
+            }
+        }
+        .fin(side) => {
+            let far = (c.round / math.TAU + 0.5)
+            let edge = fin_at(s, b, side, c.u, far)
+            at = edge
+            normal = b.up.plus(b.along.times(-0.6 * far * fin_wave(s, c.u + 0.12))).unit()
+            along = 0.04 + 0.56 * c.u
+        }
+        .arm(arm) => {
+            let across = (c.round * 0.5).sin()
+            let line = joint(s, arm, c.u)
+            let ahead = joint(s, arm, min(c.u + 0.04, 1.0)).minus(joint(s, arm, max(c.u - 0.04, 0.0)))
+            let left = space.V { x: ahead.x, y: ahead.y }.unit().left()
+            at = line.plus(left.times(across * squid.thickness(arm, c.u)))
+            normal = left.times(across).plus(space.V { x: 0.0, y: 0.0, z: (1.0 - across * across).sqrt() })
+            along = 1.25 + c.u
+            back = -across
+        }
+    }
+    let dark = 0.5 - 0.5 * normal.dot(LIGHT)
+    let open = squid.shown(s, along, back, c.own)
+    let most = match c.colour { .red => 0.62, .yellow => 0.5, .plum => 0.68 }
+    let r = 0.12 + most * space.clamp(open * (0.55 + 0.85 * dark) + 0.75 * dark * dark, 0.0, 1.0)
+    Spot { x: units(at.x), y: units(at.y), r: gap * r * (0.55 + 0.45 * space.clamp(normal.z, 0.0, 1.0)) }
+}
+
+/// Numbers in the paths are half pixels of a picture where the mantle is 600 long.
+const SCALE: f64 = 600.0
+fn units(x: f64) -> i64 { (x * SCALE * 2.0).round().to_i64() }
+
+fn fin_wave(s: squid.Squid, u: f64) -> f64 { (u * 6.5 - s.time / squid.LOOP * math.TAU * 4.0).sin() * (1.0 - s.squeeze) }
+
+fn fin_at(s: squid.Squid, b: squid.Frame, side: f64, u: f64, far: f64) -> space.V {
+    let x = 0.04 + 0.56 * u
+    let wide = squid.girth(x) * 0.8 + squid.fin(u) * (1.0 - 0.5 * s.squeeze) * far
+    s.at.minus(b.along.times(0.5 - x + 0.05 * far))
+        .plus(b.side.times(side * wide))
+        .plus(b.up.times(squid.girth(x) * 0.42 + 0.075 * far * far * fin_wave(s, u) + 0.06 * s.squeeze * far))
+}
+
+fn joint(s: squid.Squid, arm: i64, v: f64) -> space.V {
+    let f = v * (squid.JOINTS - 1).to_f64()
+    let j = min(f.to_i64(), squid.JOINTS - 2)
+    s.joints[arm * squid.JOINTS + j].toward(s.joints[arm * squid.JOINTS + j + 1], f - j.to_f64())
+}
+
+// ---- from places to paths
+
+/// The shapes one path goes through, and how wide its line is each time.
+pub struct Track { class: str, shapes: Vec(str) = [], widths: Vec(f64) = [], stiff: bool = false }
+
+/// Dots are lines without a length and with round ends, so one path holds many.
+fn dots(spots: Vec(Spot)) !alloc -> str {
+    let out = ""
+    let x = 0
+    let y = 0
+    for i, s in spots {
+        out += if i == 0 { "M${s.x} ${s.y}h0" } else if s.y < y { "m${s.x - x}${s.y - y}h0" } else { "m${s.x - x} ${s.y - y}h0" }
+        x = s.x
+        y = s.y
+    }
+    out
+}
+
+fn tracks(moments: Vec(squid.Squid), part: Part, cells: Vec(Cell), gap: f64) !alloc -> Vec(Track) {
+    let groups: HashMap(i64, Vec(Cell)) = HashMap.new()
+    for c in cells {
+        let list = groups.remove(c.group) ?? []
+        list.push(c)
+        groups[c.group] = list
+    }
+    let out: Vec(Track) = []
+    let keys = groups.keys()
+    keys.sort()
+    for key in keys {
+        let list = groups[key]
+        list.sort_by_key(|c| c.round)
+        let stiff = part == .mantle || part == .head
+        let track = Track { class: match list[0].colour { .red => "r", .yellow => "y", .plum => "p" }, stiff }
+        for s in moments {
+            let b = s.frame()
+            let spots = list.map(|c| place(s, b, part, c, gap))
+            if !stiff || track.shapes.is_empty() { track.shapes.push(dots(spots)) }
+            track.widths.push(spots.fold(0.0, |sum, x| sum + x.r) / spots.len().to_f64())
+        }
+        out.push(track)
+    }
+    out
+}
+
+/// A closed curve through the middles between the points, with the points as handles.
+fn curve(points: Vec(space.V)) !alloc -> str {
+    let n = points.len()
+    let mid = |i: i64| points[i % n].toward(points[(i + 1) % n], 0.5)
+    let start = mid(0)
+    let out = "M${units(start.x)} ${units(start.y)}"
+    for i in 1..n + 1 {
+        let p = points[i % n]
+        let m = mid(i)
+        out += "Q${units(p.x)} ${units(p.y)} ${units(m.x)} ${units(m.y)}"
+    }
+    out + "z"
+}
+
+fn outline(s: squid.Squid, part: Part) !alloc -> str {
+    let b = s.frame()
+    let tip = s.at.minus(b.along.times(0.5))
+    let one: Vec(space.V) = []
+    let two: Vec(space.V) = []
+    match part {
+        .mantle | .head => {
+            let breath = 1.0 + 0.03 * (s.time / squid.LOOP * math.TAU * 3.0).sin() - 0.3 * s.squeeze
+            let left = space.V { x: b.along.x, y: b.along.y }.unit().left()
+            for i in 0..23 {
+                let u = i.to_f64() / 22.0
+                let mantle = part == .mantle
+                let r = if mantle { squid.girth(u) * space.mix(1.0, breath, space.smooth(0.0, 0.6, u)) } else { squid.head(u) }
+                let at = tip.plus(b.along.times(if mantle { u } else { 0.93 + 0.3 * u }))
+                one.push(at.plus(left.times(r + 0.006)))
+                two.push(at.minus(left.times(r + 0.006)))
+            }
+        }
+        .fin(side) => for i in 0..17 {
+            let u = i.to_f64() / 16.0
+            one.push(fin_at(s, b, side, u, 1.03))
+            two.push(fin_at(s, b, side, u, -0.1))
+        }
+        .arm(arm) => for i in 0..17 {
+            let u = i.to_f64() / 16.0
+            let ahead = joint(s, arm, min(u + 0.04, 1.0)).minus(joint(s, arm, max(u - 0.04, 0.0)))
+            let left = space.V { x: ahead.x, y: ahead.y }.unit().left()
+            one.push(joint(s, arm, u).plus(left.times(squid.thickness(arm, u) + 0.004)))
+            two.push(joint(s, arm, u).minus(left.times(squid.thickness(arm, u) + 0.004)))
+        }
+    }
+    two.reverse()
+    one.extend(two)
+    curve(one)
+}
+
+/// Everything that is drawn, from back to front.
+pub fn parts(moments: Vec(squid.Squid)) !alloc -> Vec(Track) {
+    let first = moments[0]
+    let b = first.frame()
+    let behind: Vec(i64) = []
+    let front: Vec(i64) = []
+    for arm in 0..squid.ARMS {
+        let root = first.joints[arm * squid.JOINTS + 2].minus(first.at)
+        if root.minus(b.along.times(root.dot(b.along))).z < 0.0 { behind.push(arm) } else { front.push(arm) }
+    }
+    let order: Vec(Part) = [.fin(if b.side.z > 0.0 { -1.0 } else { 1.0 })]
+    for arm in behind { order.push(.arm(arm)) }
+    order.extend([.head, .mantle, .fin(if b.side.z > 0.0 { 1.0 } else { -1.0 })])
+    for arm in front { order.push(.arm(arm)) }
+    let out: Vec(Track) = []
+    for part in order {
+        let stiff = part == .mantle || part == .head
+        out.push(Track { class: "s", shapes: (if stiff { [first] } else { moments }).map(|s| outline(s, part)), stiff })
+        let cells = match part {
+            .mantle => lay(2900, 1, 9, 9, squid.girth)
+            .head => lay(560, 2, 3, 7, squid.head)
+            .fin(side) => lay(520, if side > 0.0 { 3 } else { 4 }, 4, 2, squid.fin)
+            .arm(arm) => lay(if arm < 8 { 190 } else { 210 }, 10 + arm, 4, 1, |v| squid.thickness(arm, v) + 0.004)
+        }
+        out.extend(tracks(moments, part, cells, 0.0132))
+        if part == .head { out.extend(eye(first)) }
+    }
+    out
+}
+
+/// The eye is five dots.
+fn eye(s: squid.Squid) !alloc -> Vec(Track) {
+    let b = s.frame()
+    let side = if b.side.z > 0.0 { 1.0 } else { -1.0 }
+    let at = s.at.plus(b.along.times(0.575)).plus(b.side.times(side * 0.93).plus(b.up.times(0.36)).unit().times(0.1))
+    let glint = at.plus(space.V { x: -0.012, y: -0.014 })
+    let dot = |class: str, p: space.V| Track { class, shapes: [dots([Spot { x: units(p.x), y: units(p.y), r: 0.0 }])], stiff: true }
+    [dot("e0", at), dot("e1", at), dot("e2", at), dot("e3 look", at), dot("e1 look", glint)]
+}
+
+/// Eddies: water that neither gathers nor thins out anywhere.
+fn current(p: space.V, t: f64) -> space.V {
+    let a = p.x * 5.0 + p.y * 3.0 + t * 0.6
+    let b = p.x * 4.0 - p.y * 7.0 - t * 0.4
+    let c = p.x * 13.0 + p.y * 9.0
+    space.V {
+        x: 3.0 / 5.8 * a.cos() + 7.0 / 8.1 * b.sin() + 0.7 * 9.0 / 15.8 * c.cos()
+        y: -5.0 / 5.8 * a.cos() + 4.0 / 8.1 * b.sin() - 0.7 * 13.0 / 15.8 * c.cos() - 0.2
+    }
+}
+
+/// The ink that is left when the squid has gone: dots that swell, drift apart and close again.
+fn ink(from: squid.Squid, times: Vec(f64), away: f64) !alloc -> str {
+    let b = from.frame()
+    let out = ""
+    let keys = times.map(|t| (t / away).to_fixed(3)).join(";")
+    for group in 0..36 {
+        let track = Track { class: "ink" }
+        let born = 0.02 + 0.3 * group.to_f64() / 36.0
+        let places: Vec(space.V) = []
+        let speeds: Vec(space.V) = []
+        for i in 0..26 {
+            let k = group * 26 + i
+            let a = space.scatter(k) * math.TAU
+            let far = space.scatter(k + 5000)
+            let side = space.V { x: a.cos(), y: a.sin() }
+            places.push(from.at.plus(b.along.times(0.5 - 1.1 * born)).plus(side.times(0.09 * far.sqrt())))
+            speeds.push(b.along.times(0.25 + 1.5 * space.scatter(k + 9000)).plus(side.times(0.75 * far)))
+        }
+        let next = 0
+        let t = 0.0
+        while next < times.len() {
+            while next < times.len() && t + 1e-9 >= times[next] {
+                track.shapes.push(dots(places.map(|p| Spot { x: units(p.x), y: units(p.y), r: 0.0 })))
+                let age = t - born
+                let size = space.smooth(0.0, 0.25, age) * (1.0 - space.smooth(0.9, away - 0.2 - 0.9 * space.scatter(group), age))
+                track.widths.push(size * space.mix(0.013, 0.034, space.scatter(group + 77)))
+                next += 1
+            }
+            if t > born {
+                for i, p in places {
+                    let v = speeds[i].times((-1.9 * 0.02).exp())
+                    speeds[i] = v.plus(current(p, t).times(0.5 * 0.02))
+                    places[i] = p.plus(speeds[i].times(0.02))
+                }
+            }
+            t += 0.02
+        }
+        out += "<path class=\"ink\" d=\"${track.shapes[0]}\" stroke-width=\"0\">${once("d", away, keys, track.shapes)}${once("stroke-width", away, keys, track.widths.map(|r| "${width(r)}"))}</path>\n"
+    }
+    out
+}
+
+/// One moment, standing still.
+pub fn still(s: squid.Squid) !alloc -> str {
+    parts([s]).map(|t| "<path class=\"${t.class}\" d=\"${t.shapes[0]}\"${if t.widths.is_empty() { "" } else { " stroke-width=\"${width(t.widths[0])}\"" }}/>").join("\n")
+}
+
+fn width(r: f64) -> i64 { (r * SCALE * 4.0).round().to_i64() }
+
+/// The calm loop, and what a click on `#sea` does instead for `away` seconds. Shapes change by SVG's own means, the
+/// width of the cells and the place of the body by CSS: browsers are slow when it is the other way round.
+pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64), away: f64) !alloc -> str {
+    let flights = parts(flight)
+    let keys = times.map(|t| (t / away).to_fixed(3)).join(";")
+    let paths = ""
+    let rules = "@keyframes body{" + frames(calm.map(|s| pose(calm[0], s))) + "}@keyframes gone{"
+    for i, s in flight { rules += "${100.0 * times[i] / away}%{${pose(calm[0], s)}}" }
+    rules += "}"
+    let inside = false
+    for i, t in parts(calm) {
+        if t.stiff != inside { paths += if inside { "</g></g>\n" } else { "<g class=\"lean\"><g class=\"body\">\n" } }
+        inside = t.stiff
+        paths += "<path class=\"${t.class}\" d=\"${t.shapes[0]}\""
+        if !t.widths.is_empty() {
+            paths += " style=\"--w:w${i}\""
+            rules += "@keyframes w${i}{${frames(t.widths.map(|r| "stroke-width:${width(r)}"))}}"
+        }
+        paths += if t.stiff { "/>\n" } else { ">${always("d", away, t.shapes)}${once("d", away, keys, flights[i].shapes)}</path>\n" }
+    }
+    "<style>${rules}</style><g><set attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\"/>\n${paths}</g>${ink(calm[0], times, away)}"
+}
+
+/// The steps of a loop in CSS.
+fn frames(steps: Vec(str)) !alloc -> str {
+    let out = ""
+    for k, x in steps { out += "${if k == 0 { "0%,to" } else { "${(100 * k).to_f64() / steps.len().to_f64()}%" }}{${x}}" }
+    out
+}
+
+/// How the body gets from where it is drawn to where it is now.
+fn pose(drawn: squid.Squid, s: squid.Squid) !alloc -> str {
+    let a = s.angle - drawn.angle
+    let p = drawn.at
+    let x = s.at.x - p.x * a.cos() + p.y * a.sin()
+    let y = s.at.y - p.x * a.sin() - p.y * a.cos()
+    "transform:translate(${units(x)}px,${units(y)}px)rotate(${(a * 180.0 / math.PI).to_fixed(2)}deg)"
+}
+
+/// Round and round, and from the start again after each flight.
+fn always(name: str, away: f64, values: Vec(str)) !alloc -> str {
+    "<animate attributeName=\"${name}\" dur=\"${squid.LOOP}s\" begin=\"0s;sea.click+${away}s\" repeatCount=\"indefinite\" values=\"${values.join(";")};${values[0]}\"/>"
+}
+
+fn once(name: str, away: f64, keys: str, values: Vec(str)) !alloc -> str {
+    "<animate attributeName=\"${name}\" dur=\"${away}s\" begin=\"sea.click\" keyTimes=\"${keys}\" values=\"${values.join(";")}\"/>"
+}

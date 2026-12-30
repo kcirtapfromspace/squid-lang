@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/proto · Squid</title>
+<meta name="description" content="Protocol Buffers, field by field, without generated code.">
+<link rel="canonical" href="https://squid-lang.org/library/proto/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/proto</h1><p>Protocol Buffers, field by field, without generated code.</p>
+<article class="item" id="Reader"><pre class="sig"><span class="k">struct</span> <span class="t">Reader</span> {
+}</pre><p>A cursor over a message. Nested readers share the original bytes.</p>
+</article>
+<article class="item" id="Reader.new"><pre class="sig"><span class="k">fn</span> <span class="t">Reader</span>.<span class="f">new</span>(data: <span class="t">Vec</span>(<span class="t">u8</span>)) -&gt; <span class="t">Reader</span></pre><p>Starts at the first field.</p>
+</article>
+<article class="item" id="Reader.next"><pre class="sig"><span class="k">fn</span> <span class="t">Reader</span>.<span class="f">next</span>(<span class="k">mut</span> self) -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">Field</span>), <span class="t">Error</span>)</pre><p>Returns none at the end. Obsolete groups are unsupported.</p>
+</article>
+<article class="item" id="Field"><pre class="sig"><span class="k">struct</span> <span class="t">Field</span> {
+    number: <span class="t">i64</span>
+}</pre><p>One wire value. Use the accessor matching the schema.</p>
+</article>
+<article class="item" id="Field.message"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">message</span>(self) -&gt; <span class="t">Result</span>(<span class="t">Reader</span>, <span class="t">Error</span>)</pre><p>A reader bounded by the length prefix.</p>
+</article>
+<article class="item" id="Field.bytes"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">bytes</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u8</span>), <span class="t">Error</span>)</pre><p>Copies the length-delimited bytes.</p>
+</article>
+<article class="item" id="Field.text"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">text</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">str</span>, <span class="t">Error</span>)</pre><p>UTF-8 with invalid sequences replaced.</p>
+</article>
+<article class="item" id="Field.uint"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">uint</span>(self) -&gt; <span class="t">Result</span>(<span class="t">u64</span>, <span class="t">Error</span>)</pre><p>Reads a uint field.</p>
+</article>
+<article class="item" id="Field.packed_uint"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_uint</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u64</span>), <span class="t">Error</span>)</pre><p>Reads packed uint values.</p>
+</article>
+<article class="item" id="Field.int"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">int</span>(self) -&gt; <span class="t">Result</span>(<span class="t">i64</span>, <span class="t">Error</span>)</pre><p>Reads a int field.</p>
+</article>
+<article class="item" id="Field.packed_int"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_int</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">i64</span>), <span class="t">Error</span>)</pre><p>Reads packed int values.</p>
+</article>
+<article class="item" id="Field.sint"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">sint</span>(self) -&gt; <span class="t">Result</span>(<span class="t">i64</span>, <span class="t">Error</span>)</pre><p>Reads a sint field.</p>
+</article>
+<article class="item" id="Field.packed_sint"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_sint</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">i64</span>), <span class="t">Error</span>)</pre><p>Reads packed sint values.</p>
+</article>
+<article class="item" id="Field.bool"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="t">bool</span>(self) -&gt; <span class="t">Result</span>(<span class="t">bool</span>, <span class="t">Error</span>)</pre><p>Reads a bool field.</p>
+</article>
+<article class="item" id="Field.packed_bool"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_bool</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">bool</span>), <span class="t">Error</span>)</pre><p>Reads packed bool values.</p>
+</article>
+<article class="item" id="Field.fixed32"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">fixed32</span>(self) -&gt; <span class="t">Result</span>(<span class="t">u32</span>, <span class="t">Error</span>)</pre><p>Reads a fixed32 field.</p>
+</article>
+<article class="item" id="Field.packed_fixed32"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_fixed32</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u32</span>), <span class="t">Error</span>)</pre><p>Reads packed fixed32 values.</p>
+</article>
+<article class="item" id="Field.fixed64"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">fixed64</span>(self) -&gt; <span class="t">Result</span>(<span class="t">u64</span>, <span class="t">Error</span>)</pre><p>Reads a fixed64 field.</p>
+</article>
+<article class="item" id="Field.packed_fixed64"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_fixed64</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u64</span>), <span class="t">Error</span>)</pre><p>Reads packed fixed64 values.</p>
+</article>
+<article class="item" id="Field.float"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">float</span>(self) -&gt; <span class="t">Result</span>(<span class="t">f64</span>, <span class="t">Error</span>)</pre><p>Reads a float field.</p>
+</article>
+<article class="item" id="Field.packed_float"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_float</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">f64</span>), <span class="t">Error</span>)</pre><p>Reads packed float values.</p>
+</article>
+<article class="item" id="Field.double"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">double</span>(self) -&gt; <span class="t">Result</span>(<span class="t">f64</span>, <span class="t">Error</span>)</pre><p>Reads a double field.</p>
+</article>
+<article class="item" id="Field.packed_double"><pre class="sig"><span class="k">fn</span> <span class="t">Field</span>.<span class="f">packed_double</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">f64</span>), <span class="t">Error</span>)</pre><p>Reads packed double values.</p>
+</article>
+<article class="item" id="Writer"><pre class="sig"><span class="k">struct</span> <span class="t">Writer</span> {
+    data: <span class="t">Vec</span>(<span class="t">u8</span>) = []
+}</pre><p>Accumulates a message in data.</p>
+</article>
+<article class="item" id="Writer.new"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">new</span>() -&gt; <span class="t">Writer</span></pre><p>Starts an empty message.</p>
+</article>
+<article class="item" id="Writer.bytes"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">bytes</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, data: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a length-delimited field.</p>
+</article>
+<article class="item" id="Writer.text"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">text</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends UTF-8 text.</p>
+</article>
+<article class="item" id="Writer.message"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">message</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, child: <span class="t">Writer</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a nested message.</p>
+</article>
+<article class="item" id="Writer.uint"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">uint</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">u64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a uint field.</p>
+</article>
+<article class="item" id="Writer.packed_uint"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_uint</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">u64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed uint values.</p>
+</article>
+<article class="item" id="Writer.int"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">int</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a int field.</p>
+</article>
+<article class="item" id="Writer.packed_int"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_int</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">i64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed int values.</p>
+</article>
+<article class="item" id="Writer.sint"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">sint</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a sint field.</p>
+</article>
+<article class="item" id="Writer.packed_sint"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_sint</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">i64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed sint values.</p>
+</article>
+<article class="item" id="Writer.bool"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="t">bool</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">bool</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a bool field.</p>
+</article>
+<article class="item" id="Writer.packed_bool"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_bool</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">bool</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed bool values.</p>
+</article>
+<article class="item" id="Writer.fixed32"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">fixed32</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">u32</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a fixed32 field.</p>
+</article>
+<article class="item" id="Writer.packed_fixed32"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_fixed32</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">u32</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed fixed32 values.</p>
+</article>
+<article class="item" id="Writer.fixed64"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">fixed64</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">u64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a fixed64 field.</p>
+</article>
+<article class="item" id="Writer.packed_fixed64"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_fixed64</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">u64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed fixed64 values.</p>
+</article>
+<article class="item" id="Writer.float"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">float</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">f64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a float field.</p>
+</article>
+<article class="item" id="Writer.packed_float"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_float</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">f64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed float values.</p>
+</article>
+<article class="item" id="Writer.double"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">double</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, x: <span class="t">f64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends a double field.</p>
+</article>
+<article class="item" id="Writer.packed_double"><pre class="sig"><span class="k">fn</span> <span class="t">Writer</span>.<span class="f">packed_double</span>(<span class="k">mut</span> self, number: <span class="t">i64</span>, values: <span class="t">Vec</span>(<span class="t">f64</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">Error</span>)</pre><p>Appends packed double values.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

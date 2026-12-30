@@ -1,0 +1,4 @@
+[package]
+name = "site"
+version = "1.0.0"
+entry = "src/main.sq"

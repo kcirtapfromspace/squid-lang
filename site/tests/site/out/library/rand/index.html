@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/rand · Squid</title>
+<meta name="description" content="Random numbers, for secrets and for repeatable runs.">
+<link rel="canonical" href="https://squid-lang.org/library/rand/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/rand</h1><p>Random numbers, for secrets and for repeatable runs.</p>
+<article class="item" id="Rng"><pre class="sig"><span class="k">struct</span> <span class="t">Rng</span> {
+}</pre><p>A repeatable xoshiro256** stream, unsuitable for secrets.</p>
+</article>
+<article class="item" id="Rng.new"><pre class="sig"><span class="k">fn</span> <span class="t">Rng</span>.<span class="f">new</span>(seed: <span class="t">u64</span>) -&gt; <span class="t">Rng</span></pre><p>Seeds the stream using SplitMix64, including for seed zero.</p>
+</article>
+<article class="item" id="Rng.next"><pre class="sig"><span class="k">fn</span> <span class="t">Rng</span>.<span class="f">next</span>(<span class="k">mut</span> self) -&gt; <span class="t">u64</span></pre><p>The next 64 bits.</p>
+</article>
+<article class="item" id="Rng.int"><pre class="sig"><span class="k">fn</span> <span class="t">Rng</span>.<span class="f">int</span>(<span class="k">mut</span> self, low: <span class="t">i64</span>, high: <span class="t">i64</span>) -&gt; <span class="t">i64</span></pre><p>Uniform on [low, high). Returns low for an empty interval.</p>
+</article>
+<article class="item" id="Rng.float"><pre class="sig"><span class="k">fn</span> <span class="t">Rng</span>.<span class="f">float</span>(<span class="k">mut</span> self) -&gt; <span class="t">f64</span></pre><p>Uniform on [0, 1).</p>
+</article>
+<article class="item" id="bytes"><pre class="sig"><span class="k">fn</span> <span class="f">bytes</span>(n: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-rand">!rand</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>System random bytes. Empty on failure or for a nonpositive length.</p>
+</article>
+<article class="item" id="int"><pre class="sig"><span class="k">fn</span> <span class="f">int</span>(low: <span class="t">i64</span>, high: <span class="t">i64</span>) <span class="e e-rand">!rand</span> -&gt; <span class="t">i64</span></pre><p>Uniform on [low, high). Returns low for an empty interval or system failure.</p>
+</article>
+<article class="item" id="float"><pre class="sig"><span class="k">fn</span> <span class="f">float</span>() <span class="e e-rand">!rand</span> -&gt; <span class="t">f64</span></pre><p>Uniform on [0, 1). Zero on system failure.</p>
+</article>
+<article class="item" id="pick"><pre class="sig"><span class="k">fn</span> <span class="f">pick</span>&lt;<span class="t">T</span>&gt;(xs: <span class="t">Vec</span>(<span class="t">T</span>)) <span class="e e-rand">!rand</span> -&gt; <span class="t">Option</span>(<span class="t">T</span>)</pre><p>A random element, or none for an empty list or system failure.</p>
+</article>
+<article class="item" id="shuffle"><pre class="sig"><span class="k">fn</span> <span class="f">shuffle</span>&lt;<span class="t">T</span>&gt;(<span class="k">mut</span> xs: <span class="t">Vec</span>(<span class="t">T</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-rand">!rand</span></pre><p>Permutes the list in place. Stops early on system failure.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

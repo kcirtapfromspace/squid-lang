@@ -1,0 +1,71 @@
+import "std/html"
+import "./highlight"
+import "./markdown"
+
+fn article(signature: str, description: str) !alloc -> str {
+    let id = signature.words()[1].split("(")[0].split("<")[0].split(":")[0]
+    "<article class=\"item\" id=\"${html.escape(id)}\"><pre class=\"sig\">${highlight.html(signature)}</pre>${description}</article>\n"
+}
+
+pub fn module(name: str, doc: str) !alloc -> markdown.Page {
+    let page = markdown.Page { title: name, html: "<h1>${html.escape(name)}</h1>" }
+    let prose = ""
+    let sig = ""
+    let code = false
+    for line in doc.lines() {
+        if line == "```squid" {
+            code = true
+        } else if line == "```" {
+            if sig != "" { page.html += article(sig, markdown.render(prose).html) }
+            code = false
+            sig = ""
+            prose = ""
+        } else if code {
+            if line.starts_with("fn ") || line.starts_with("struct ") || line.starts_with("enum ") || line.starts_with("const ") || line.starts_with("trait ") {
+                if sig != "" {
+                    page.html += article(sig, markdown.render(prose).html)
+                    prose = ""
+                }
+                sig = line
+            } else { sig += "\n" + line }
+        } else if line == "" || line.starts_with("## ") {
+            let section = markdown.render(prose + line)
+            page.html += section.html
+            page.headings.extend(section.headings)
+            prose = ""
+        } else { prose += line + "\n" }
+    }
+    page.html += markdown.render(prose).html
+    page
+}
+
+fn group(name: str) -> str {
+    match name {
+        "http" | "net" | "url" | "ws" => "Servers and clients"
+        "csv" | "json" | "toml" | "proto" | "sqlite" | "postgres" | "bytes" | "gzip" | "hash" => "Data"
+        "fs" | "path" | "io" | "env" | "proc" | "cli" | "log" | "time" => "Files and system"
+        "task" => "Threads"
+        _ => "Text and numbers"
+    }
+}
+
+pub fn index(summaries: HashMap(str, str)) !alloc -> markdown.Page {
+    let text = "# Library\n"
+    for title in ["Servers and clients", "Data", "Files and system", "Text and numbers", "Threads"] {
+        text += "\n## ${title}\n\n"
+        for name, summary in summaries {
+            if group(name) == title {
+                let label = if name == "core" { "Built-ins (core)" } else { "`std/${name}`" }
+                text += "- [${label}](/library/${name}/) — ${summary}\n"
+            }
+        }
+    }
+    markdown.render(text)
+}
+
+test "separate articles in one compiler fence" {
+    let page = module("std/a", "Intro.\n\nFirst.\n```squid\nfn a()\nfn b<T>()\n```")
+    assert(page.html.contains("id=\"a\""))
+    assert(page.html.contains("id=\"b\""))
+    assert(page.html.contains("<p>First.</p>\n</article>"))
+}

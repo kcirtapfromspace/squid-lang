@@ -1,0 +1,198 @@
+//! The squid: its body, how it moves, and what its skin shows. `swim` lets time pass and keeps every moment;
+//! `picture.sq` draws the moments.
+import "std/math"
+import "./space"
+
+/// Seconds after which the calm swimming begins again. Everything in it repeats a whole number of times.
+pub const LOOP: f64 = 8.0
+pub const ARMS: i64 = 10
+pub const JOINTS: i64 = 13
+
+pub struct Squid {
+    time: f64 = 0.0
+    at: space.V
+    speed: space.V = space.V { x: 0.0, y: 0.0 }
+    /// Where the arms point on the screen, and out of it.
+    angle: f64
+    turn: f64 = 0.18
+    roll: f64 = 0.9
+    /// 1 while the mantle pushes the water out.
+    squeeze: f64 = 0.0
+    /// 1 when the skin has gone pale.
+    fright: f64 = 0.0
+    joints: Vec(space.V) = []
+}
+
+/// The three directions of the body.
+pub struct Frame { along: space.V, up: space.V, side: space.V }
+
+pub fn Squid.frame(self) -> Frame {
+    let along = space.V { x: self.angle.cos() * self.turn.cos(), y: self.angle.sin() * self.turn.cos(), z: self.turn.sin() }
+    let above = space.V { x: -self.angle.sin(), y: self.angle.cos() }
+    let up = above.times(self.roll.cos()).plus(space.V { x: 0.0, y: 0.0, z: self.roll.sin() })
+    let side = along.cross(up).unit()
+    Frame { along, up: side.cross(along), side }
+}
+
+// ---- its measures, in lengths of the mantle
+
+/// The mantle is a torpedo: 0 is the tip, 1 the opening.
+pub fn girth(u: f64) -> f64 {
+    let front = (math.PI * 0.5 * space.clamp(u / 0.7, 0.0, 1.0)).sin()
+    0.165 * front.pow(0.85) * (1.0 - 0.1 * space.smooth(0.7, 1.0, u))
+}
+
+/// The neck, the bulge of the eyes and the crown of the arms.
+pub fn head(u: f64) -> f64 { 0.098 + 0.032 * (math.PI * space.clamp(u * 1.2, 0.0, 1.0)).sin() - 0.022 * space.smooth(0.7, 1.0, u) }
+
+pub fn fin(u: f64) -> f64 { 0.29 * (1.0 - (2.0 * u - 1.0).abs().pow(1.8)) * (0.6 + 0.4 * u) }
+
+pub fn reach(arm: i64) -> f64 { if arm >= 8 { 1.45 } else { 0.66 + 0.24 * space.scatter(arm + 3) } }
+
+pub fn thickness(arm: i64, v: f64) -> f64 {
+    if arm < 8 { return 0.045 * (1.0 - v).pow(0.75) + 0.004 }
+    0.017 * (1.0 - 0.35 * v) + 0.03 * space.smooth(0.76, 0.86, v) * (1.0 - space.smooth(0.88, 1.0, v))
+}
+
+fn around(b: Frame, arm: i64) -> space.V {
+    let a = if arm < 8 { (arm.to_f64() + 0.5) * math.TAU / 8.0 } else { (arm.to_f64() - 8.0) * math.PI + 0.4 }
+    b.up.times(a.sin()).plus(b.side.times(a.cos()))
+}
+
+fn root(s: Squid, b: Frame, arm: i64) -> space.V {
+    s.at.plus(b.along.times(0.7)).plus(around(b, arm).times(if arm < 8 { 0.052 } else { 0.03 }))
+}
+
+// ---- how it moves
+
+pub struct Water { home: space.V, angle: f64 }
+
+/// A wave that fits `n` times into the loop.
+fn wave(t: f64, n: i64, later: f64) -> f64 { (t / LOOP * math.TAU * n.to_f64() - later).sin() }
+
+fn born(water: Water) !alloc -> Squid {
+    let s = Squid { at: water.home, angle: water.angle }
+    let b = s.frame()
+    for arm in 0..ARMS {
+        for j in 0..JOINTS { s.joints.push(root(s, b, arm).plus(b.along.times(reach(arm) * j.to_f64() / JOINTS.to_f64()))) }
+    }
+    s
+}
+
+/// A moment later, at rest where it likes to be.
+fn hover(mut s: Squid, water: Water, dt: f64) !alloc {
+    s.time += dt
+    let t = s.time
+    s.at = water.home.plus(space.V { x: 0.035 * wave(t, 1, 0.0), y: 0.04 * wave(t, 1, 1.1) + 0.012 * wave(t, 2, 0.4) })
+    s.angle = water.angle + 0.05 * wave(t, 1, 0.5)
+    s.squeeze = 0.0
+    swing(mut s, dt)
+}
+
+/// Every joint follows the one before it, the tip last.
+fn swing(mut s: Squid, dt: f64) !alloc {
+    let b = s.frame()
+    for arm in 0..ARMS {
+        let out = around(b, arm)
+        let long = reach(arm) / (JOINTS - 1).to_f64()
+        let last = root(s, b, arm)
+        s.joints[arm * JOINTS] = last
+        for j in 1..JOINTS {
+            let v = j.to_f64() / (JOINTS - 1).to_f64()
+            let own = arm.to_f64() * 1.9
+            let open = if arm < 8 { 0.62 - 0.95 * v + 0.62 * v * wave(s.time, 2, v * 4.4 - own) } else { 0.12 + 0.42 * v * wave(s.time, 1, v * 5.0 - own) }
+            let bend = b.up.times(0.34 * v * wave(s.time, 1, v * 3.0 + own))
+            let rest = b.along.plus(out.times(open * (1.0 - 0.85 * s.squeeze))).plus(bend).plus(space.V { x: 0.0, y: 0.16 * v }).unit()
+            let was = s.joints[arm * JOINTS + j]
+            let next = was.toward(last.plus(rest.times(long)), space.clamp(dt * space.mix(24.0, 3.5, v), 0.0, 1.0))
+            last = last.plus(next.minus(last).unit().times(long))
+            s.joints[arm * JOINTS + j] = last
+        }
+    }
+}
+
+const TICK: f64 = 0.01
+
+/// The calm squid at `n` moments of the loop.
+pub fn swim(water: Water, n: i64) !alloc -> Vec(Squid) {
+    let s = born(water)
+    let moments: Vec(Squid) = []
+    let ticks = (LOOP / TICK).round().to_i64()
+    for i in 0..ticks * 3 {
+        // By the third time round, the arms have forgotten how they began.
+        if i >= ticks * 2 && (i * n) % ticks < n { moments.push(s) }
+        hover(mut s, water, TICK)
+    }
+    moments
+}
+
+/// The squid at the given seconds after it was startled. It pushes itself out of the picture, comes back from
+/// the right, and is where the calm loop begins when `home` seconds are over.
+pub fn flee(water: Water, times: Vec(f64), home: f64) !alloc -> Vec(Squid) {
+    let calm = swim(water, 1)[0]
+    let s = calm
+    let moments: Vec(Squid) = []
+    let next = 0
+    let i = 0
+    while next < times.len() {
+        let t = i.to_f64() * TICK
+        while next < times.len() && t + 1e-9 >= times[next] {
+            moments.push(s)
+            next += 1
+        }
+        let b = s.frame()
+        s.time = t
+        if t < 0.16 {
+            // It draws breath and pushes.
+            s.squeeze = space.smooth(0.0, 0.12, t)
+            s.speed = s.speed.plus(b.along.times(-38.0 * TICK))
+        } else if t < home * 0.42 {
+            s.squeeze *= (-1.3 * TICK).exp()
+            s.speed = s.speed.times((-0.9 * TICK).exp())
+            s.angle += 0.22 * TICK
+        } else if t < home * 0.42 + TICK {
+            s.at = water.home.plus(space.V { x: 2.6, y: -0.35 })
+            s.angle = water.angle + 0.24
+            let turned = born(Water { home: s.at, angle: s.angle })
+            s.joints = turned.joints
+            s.squeeze = 0.3
+        }
+        s.fright = space.smooth(0.0, 0.1, t) * (1.0 - space.smooth(home * 0.55, home * 0.8, t))
+        if t < home * 0.42 { s.at = s.at.plus(s.speed.times(TICK)) } else {
+            let back = space.smooth(home * 0.42, home, t).pow(0.8)
+            s.at = water.home.plus(space.V { x: 2.6, y: -0.35 }).toward(calm.at, back)
+            s.angle = space.mix(water.angle + 0.24, calm.angle, back)
+            s.squeeze = 0.3 * (1.0 - back)
+        }
+        swing(mut s, TICK)
+        let settle = space.smooth(home * 0.7, home, t)
+        for j in 0..s.joints.len() { s.joints[j] = s.joints[j].toward(calm.joints[j], settle * settle * 0.2) }
+        if t >= home - 1.5 * TICK { s.joints = calm.joints }
+        i += 1
+    }
+    moments
+}
+
+// ---- its skin
+
+pub enum Colour { red, yellow, plum }
+
+/// How far a cell is open, from 0 to 1: `s` along the animal, `back` 1 on its back and -1 below, `own` a number of the cell.
+pub fn shown(squid: Squid, s: f64, back: f64, own: f64) -> f64 {
+    let t = squid.time
+    // Dark clouds run from the head to the tail, and once in a loop the bands of alarm come up.
+    let cloud = space.smooth(0.05, 0.95, wave(t, 3, -s * 6.5))
+    let bands = space.smooth(-0.1, 0.35, (s * 23.0).sin())
+    let alarm = space.smooth(0.35, 0.75, wave(t, 1, 0.9 + s * 0.8))
+    let calm = 0.1 + 0.22 * space.smooth(-0.3, 1.0, back) + 0.55 * cloud
+    space.mix(space.mix(calm, 0.08 + 0.85 * bands, alarm) + 0.2 * (own - 0.5), 0.02, squid.fright)
+}
+
+test "the loop closes" {
+    let water = Water { home: space.V { x: 0.0, y: 0.0 }, angle: 2.6 }
+    let two = swim(water, 2)
+    assert_eq(two.len(), 2)
+    let end = two[0]
+    for _ in 0..(LOOP / TICK).round().to_i64() { hover(mut end, water, TICK) }
+    for j in 0..end.joints.len() { assert(end.joints[j].minus(two[0].joints[j]).length() < 0.001) }
+}

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/log · Squid</title>
+<meta name="description" content="Lines with time and level on standard error.">
+<link rel="canonical" href="https://squid-lang.org/library/log/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/log</h1><p>Lines with time and level on standard error.</p>
+<article class="item" id="info"><pre class="sig"><span class="k">fn</span> <span class="f">info</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> <span class="e e-time">!time</span></pre><p>Writes a UTC timestamp and an informational message to stderr.</p>
+</article>
+<article class="item" id="warn"><pre class="sig"><span class="k">fn</span> <span class="f">warn</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> <span class="e e-time">!time</span></pre><p>Writes a timestamped warning to stderr.</p>
+</article>
+<article class="item" id="error"><pre class="sig"><span class="k">fn</span> <span class="f">error</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> <span class="e e-time">!time</span></pre><p>Writes a timestamped error to stderr.</p>
+</article>
+<article class="item" id="debug"><pre class="sig"><span class="k">fn</span> <span class="f">debug</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> <span class="e e-time">!time</span></pre><p>Writes a timestamped diagnostic to stderr when called.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

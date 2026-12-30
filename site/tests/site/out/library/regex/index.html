@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/regex · Squid</title>
+<meta name="description" content="Regular expressions. No pattern can hang the program: the time grows with the length of the text times">
+<link rel="canonical" href="https://squid-lang.org/library/regex/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/regex</h1><p>Regular expressions. No pattern can hang the program: the time grows with the length of the text times that of the pattern, whatever they are.</p>
+<article class="item" id="Regex"><pre class="sig"><span class="k">struct</span> <span class="t">Regex</span> {
+}</pre><p><code>.</code> <code>[a-z]</code> <code>[^a-z]</code> <code>\d \w \s</code> <code>\D \W \S</code> <code>\b \B</code> <code>^ $</code> <code>|</code> <code>( )</code> <code>(?: )</code> <code>(?&lt;name&gt; )</code> <code>* + ?</code> <code>{2}</code> <code>{2,}</code> <code>{2,5}</code>; as few as possible with a <code>?</code> after it, as in <code>.*?</code>. In front of all: <code>(?i)</code> ignores the case of a-z, <code>(?m)</code> lets <code>^ $</code> match at every line, <code>(?s)</code> lets <code>.</code> match a line end; <code>(?is)</code> is both. <code>\d \w \s \b</code> are about ASCII. <code>$</code> is the very end. In a Squid string a <code>\</code> is written <code>\\</code>.</p>
+</article>
+<article class="item" id="Regex.matches"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">matches</span>(self, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">bool</span></pre><p>Whether it matches anywhere in the text. For the whole text, write <code>^...$</code>.</p>
+</article>
+<article class="item" id="Regex.find"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">find</span>(self, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">Match</span>)</pre><p>The first match.</p>
+</article>
+<article class="item" id="Regex.find_from"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">find_from</span>(self, s: <span class="t">str</span>, from: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">Match</span>)</pre><p>The first match that begins at byte <code>from</code> or later.</p>
+</article>
+<article class="item" id="Regex.find_all"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">find_all</span>(self, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">Match</span>)</pre><p>Every match, from left to right, without overlaps.</p>
+</article>
+<article class="item" id="Regex.replace_with"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">replace_with</span>(self, s: <span class="t">str</span>, f: <span class="k">fn</span>(<span class="t">Match</span>) <span class="e e-any">!any</span> -&gt; <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Puts what <code>f</code> makes of each match in its place.</p>
+</article>
+<article class="item" id="Regex.replace"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">replace</span>(self, s: <span class="t">str</span>, with: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p><code>$1</code> to <code>$9</code> in <code>with</code> stand for the groups, <code>$0</code> for the match and <code>$$</code> for a dollar.</p>
+</article>
+<article class="item" id="Regex.split"><pre class="sig"><span class="k">fn</span> <span class="t">Regex</span>.<span class="f">split</span>(self, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>What stands between the matches.</p>
+</article>
+<article class="item" id="Match"><pre class="sig"><span class="k">struct</span> <span class="t">Match</span> {
+    start: <span class="t">i64</span>
+    end: <span class="t">i64</span>
+    text: <span class="t">str</span>
+    groups: <span class="t">Vec</span>(<span class="t">Option</span>(<span class="t">str</span>))
+}</pre><p><code>groups[0]</code> is the whole match. A group that took no part is <code>.none</code>.</p>
+</article>
+<article class="item" id="Match.group"><pre class="sig"><span class="k">fn</span> <span class="t">Match</span>.<span class="f">group</span>(self, name: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>What <code>(?&lt;name&gt;...)</code> matched.</p>
+</article>
+<article class="item" id="compile"><pre class="sig"><span class="k">fn</span> <span class="f">compile</span>(pattern: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Regex</span>, <span class="t">Error</span>)</pre><p>Reads a pattern. Do it once, outside the loop.</p>
+</article>
+<article class="item" id="escape"><pre class="sig"><span class="k">fn</span> <span class="f">escape</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>A pattern that matches exactly this text.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

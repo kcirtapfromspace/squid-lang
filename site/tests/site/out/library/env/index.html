@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/env · Squid</title>
+<meta name="description" content="Arguments, environment variables and folders of this process.">
+<link rel="canonical" href="https://squid-lang.org/library/env/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/env</h1><p>Arguments, environment variables and folders of this process.</p>
+<article class="item" id="args"><pre class="sig"><span class="k">fn</span> <span class="f">args</span>() <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>Arguments after the program name.</p>
+</article>
+<article class="item" id="program"><pre class="sig"><span class="k">fn</span> <span class="f">program</span>() <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">str</span></pre><p>The name used to invoke this program.</p>
+</article>
+<article class="item" id="all"><pre class="sig"><span class="k">fn</span> <span class="f">all</span>() <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">str</span>)</pre><p>A snapshot of the environment.</p>
+</article>
+<article class="item" id="get"><pre class="sig"><span class="k">fn</span> <span class="f">get</span>(name: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>An empty value is distinct from a missing variable.</p>
+</article>
+<article class="item" id="home"><pre class="sig"><span class="k">fn</span> <span class="f">home</span>() <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>HOME, if set.</p>
+</article>
+<article class="item" id="cwd"><pre class="sig"><span class="k">fn</span> <span class="f">cwd</span>() <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>The working directory, if accessible as UTF-8.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

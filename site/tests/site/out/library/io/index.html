@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/io · Squid</title>
+<meta name="description" content="Standard input and output, beyond `print`.">
+<link rel="canonical" href="https://squid-lang.org/library/io/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/io</h1><p>Standard input and output, beyond <code>print</code>.</p>
+<article class="item" id="read_line"><pre class="sig"><span class="k">fn</span> <span class="f">read_line</span>() <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>One line without LF or CRLF, replacing invalid UTF-8. None at EOF or on failure.</p>
+</article>
+<article class="item" id="read_bytes"><pre class="sig"><span class="k">fn</span> <span class="f">read_bytes</span>() <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> -&gt; <span class="t">Vec</span>(<span class="t">u8</span>)</pre><p>Remaining standard input up to EOF or a read error.</p>
+</article>
+<article class="item" id="read_all"><pre class="sig"><span class="k">fn</span> <span class="f">read_all</span>() <span class="e e-alloc">!alloc</span> <span class="e e-io">!io</span> -&gt; <span class="t">str</span></pre><p>Remaining standard input with malformed UTF-8 replaced by U+FFFD.</p>
+</article>
+<article class="item" id="write_bytes"><pre class="sig"><span class="k">fn</span> <span class="f">write_bytes</span>(bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-io">!io</span> -&gt; <span class="t">bool</span></pre><p>Writes to standard output. False on failure.</p>
+</article>
+<article class="item" id="flush"><pre class="sig"><span class="k">fn</span> <span class="f">flush</span>() <span class="e e-io">!io</span> -&gt; <span class="t">bool</span></pre><p>Flushes standard output. False on failure.</p>
+</article>
+<article class="item" id="is_terminal"><pre class="sig"><span class="k">fn</span> <span class="f">is_terminal</span>() <span class="e e-io">!io</span> -&gt; <span class="t">bool</span></pre><p>Whether standard output goes to a terminal.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

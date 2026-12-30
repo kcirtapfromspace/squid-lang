@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/proc · Squid</title>
+<meta name="description" content="Running other programs, and stopping this one well.">
+<link rel="canonical" href="https://squid-lang.org/library/proc/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/proc</h1><p>Running other programs, and stopping this one well.</p>
+<article class="item" id="Command"><pre class="sig"><span class="k">struct</span> <span class="t">Command</span> {
+    program: <span class="t">str</span>
+    args: <span class="t">Vec</span>(<span class="t">str</span>) = []
+    cwd: <span class="t">Option</span>(<span class="t">str</span>) = .<span class="v">none</span>
+    env: <span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">str</span>) = <span class="t">HashMap</span>.<span class="m">new</span>()
+    input: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+    timeout: <span class="t">Option</span>(<span class="t">f64</span>) = .<span class="v">none</span>
+}</pre><p>A program and its arguments. Environment entries override inherited values.</p>
+</article>
+<article class="item" id="Command.run"><pre class="sig"><span class="k">fn</span> <span class="t">Command</span>.<span class="f">run</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Result</span>(<span class="t">Output</span>, <span class="t">ProcError</span>)</pre><p>Runs without a shell. The timeout in seconds applies to the process group.</p>
+</article>
+<article class="item" id="Output"><pre class="sig"><span class="k">struct</span> <span class="t">Output</span> {
+    code: <span class="t">i64</span>
+    out: <span class="t">Vec</span>(<span class="t">u8</span>)
+    err: <span class="t">Vec</span>(<span class="t">u8</span>)
+}</pre><p>Exit status (128 plus signal for a signal), standard output and standard error.</p>
+</article>
+<article class="item" id="Output.text"><pre class="sig"><span class="k">fn</span> <span class="t">Output</span>.<span class="f">text</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Standard output with malformed UTF-8 replaced.</p>
+</article>
+<article class="item" id="ProcError"><pre class="sig"><span class="k">struct</span> <span class="t">ProcError</span> {
+    program: <span class="t">str</span>
+    message: <span class="t">str</span>
+    timed_out: <span class="t">bool</span> = <span class="k">false</span>
+}</pre><p>Nonzero exit codes are normal output. Timeouts and system errors are failures.</p>
+</article>
+<article class="item" id="ProcError.show"><pre class="sig"><span class="k">fn</span> <span class="t">ProcError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>A diagnostic including the program name.</p>
+</article>
+<article class="item" id="run"><pre class="sig"><span class="k">fn</span> <span class="f">run</span>(argv: <span class="t">Vec</span>(<span class="t">str</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-proc">!proc</span> -&gt; <span class="t">Result</span>(<span class="t">Output</span>, <span class="t">ProcError</span>)</pre><p>Runs a program followed by its arguments.</p>
+</article>
+<article class="item" id="exit"><pre class="sig"><span class="k">fn</span> <span class="f">exit</span>(code: <span class="t">i64</span>) <span class="e e-proc">!proc</span> -&gt; <span class="t">never</span></pre><p>Flushes output and terminates with the low eight bits of code.</p>
+</article>
+<article class="item" id="pid"><pre class="sig"><span class="k">fn</span> <span class="f">pid</span>() <span class="e e-proc">!proc</span> -&gt; <span class="t">i64</span></pre><p>The current process ID.</p>
+</article>
+<article class="item" id="catch_stop"><pre class="sig"><span class="k">fn</span> <span class="f">catch_stop</span>() <span class="e e-proc">!proc</span> -&gt; <span class="t">bool</span></pre><p>Turns SIGINT and SIGTERM into a persistent stop request. False on setup failure.</p>
+</article>
+<article class="item" id="stopping"><pre class="sig"><span class="k">fn</span> <span class="f">stopping</span>() <span class="e e-proc">!proc</span> -&gt; <span class="t">bool</span></pre><p>Whether either signal has arrived since catch_stop.</p>
+</article>
+<article class="item" id="stop_requested"><pre class="sig"><span class="k">fn</span> <span class="f">stop_requested</span>() <span class="e e-proc">!proc</span> -&gt; <span class="t">bool</span></pre><p>Same as stopping.</p>
+</article>
+<article class="item" id="wait_stop"><pre class="sig"><span class="k">fn</span> <span class="f">wait_stop</span>(seconds: <span class="t">f64</span>) <span class="e e-proc">!proc</span> -&gt; <span class="t">bool</span></pre><p>Waits up to seconds for a stop request. All waiters see the same request.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

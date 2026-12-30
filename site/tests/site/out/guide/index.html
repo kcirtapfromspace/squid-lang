@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Squid in one page · Squid</title>
+<meta name="description" content="Learn Squid in one page.">
+<link rel="canonical" href="https://squid-lang.org/guide/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/" aria-current="page">Guide</a>
+<a href="/library/">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"><a href="#statements">Statements</a>
+<a href="#types">Types</a>
+<a href="#functions-methods-mut">Functions, methods, mut</a>
+<a href="#errors">Errors</a>
+<a href="#effects">Effects</a>
+<a href="#text-lists-maps">Text, lists, maps</a>
+<a href="#files-and-packages">Files and packages</a>
+<a href="#the-library">The library</a>
+</nav>
+<main class="doc"><h1 id="squid-in-one-page">Squid in one page</h1>
+<p>Squid is a small compiled language for services and tools. Two ideas carry it:</p>
+<ol><li><strong>A signature tells you what a function can do.</strong> Effects such as <code>!io</code> or <code>!net</code> stand between the parameters and the return type. The compiler rejects a function that does more than it says.</li><li><strong>Everything is a value.</strong> Assigning a list copies it, as far as you can tell. There are no references, no lifetimes, no garbage collector and no <code>free</code>. Memory errors and data races cannot be written.</li></ol>
+<pre><code><span class="k">import</span> <span class="s">&quot;std/fs&quot;</span>
+
+<span class="k">struct</span> <span class="t">Flight</span> {
+    callsign: <span class="t">str</span>
+    altitude: <span class="t">Option</span>(<span class="t">i64</span>)
+    trail: <span class="t">Vec</span>(<span class="t">i64</span>) = []
+}
+
+<span class="k">fn</span> <span class="f">parse</span>(line: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Flight</span>) {
+    <span class="k">let</span> parts = line.<span class="m">split</span>(<span class="s">&quot;,&quot;</span>)
+    <span class="k">if</span> parts.<span class="m">len</span>() != <span class="n">2</span> { <span class="k">return</span> .<span class="v">err</span>(<span class="m">error</span>(<span class="s">&quot;expected two columns: </span><span class="i">${line}</span><span class="s">&quot;</span>)) }
+    .<span class="v">ok</span>(<span class="t">Flight</span> { callsign: parts[<span class="n">0</span>].<span class="m">trim</span>(), altitude: parts[<span class="n">1</span>].<span class="m">to_i64</span>() })
+}
+
+<span class="k">fn</span> <span class="f">main</span>() <span class="e e-fs">!fs</span> <span class="e e-io">!io</span> <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>) {
+    <span class="k">for</span> i, line <span class="k">in</span> fs.<span class="m">read_text</span>(<span class="s">&quot;flights.csv&quot;</span>)?.<span class="m">lines</span>() {
+        <span class="k">let</span> f = <span class="m">parse</span>(line).<span class="m">context</span>(<span class="s">&quot;line </span><span class="i">${i + <span class="n">1</span>}</span><span class="s">&quot;</span>)?
+        <span class="m">print</span>(<span class="s">&quot;</span><span class="i">${f.callsign}</span><span class="s"> at </span><span class="i">${f.altitude ?? <span class="n">0</span>}</span><span class="s"> ft&quot;</span>)
+    }
+    .<span class="v">ok</span>
+}
+
+<span class="k">test</span> <span class="s">&quot;parse&quot;</span> {
+    <span class="m">assert_eq</span>(<span class="m">parse</span>(<span class="s">&quot;UAL1, 3000&quot;</span>.<span class="m">replace</span>(<span class="s">&quot; &quot;</span>, <span class="s">&quot;&quot;</span>))?.altitude, .<span class="v">some</span>(<span class="n">3000</span>))
+}
+</code></pre>
+<p><code>squidc run file.sq</code>, <code>squidc test</code>, <code>squidc check --json</code>, <code>squidc fix</code> (applies the fixes the compiler suggests, such as missing effects), <code>squidc fmt</code>, <code>squidc doc std/fs</code>. <code>squidc profile file.sq</code> runs a program and says which functions and lines take the time and the memory, where a value was copied because something else held it, and which <code>Mutex</code> threads wait for; stop a server with Ctrl-C to read it.</p>
+<h2 id="statements">Statements</h2>
+<p>One statement a line. No semicolons. A line goes on on the next one only if that is indented further and starts with <code>.</code> or an operator, or inside brackets. Comments are <code>//</code>; <code>///</code> documents what follows.</p>
+<pre><code><span class="k">let</span> x = <span class="n">1</span>                      <span class="c">// every `let` can be changed later; there is no other kind</span>
+<span class="k">let</span> xs: <span class="t">Vec</span>(<span class="t">i64</span>) = []          <span class="c">// the type is needed only when nothing else tells it</span>
+x += <span class="n">1</span>
+<span class="k">let</span> _ = map.<span class="m">remove</span>(<span class="s">&quot;k&quot;</span>)        <span class="c">// a value must be used, or dropped like this</span>
+<span class="k">if</span> x &gt; <span class="n">3</span> { ... } <span class="k">else</span> <span class="k">if</span> x == <span class="n">0</span> { ... } <span class="k">else</span> { ... }
+<span class="k">while</span> x &gt; <span class="n">0</span> { x -= <span class="n">1</span> }
+<span class="k">for</span> item <span class="k">in</span> list { }
+<span class="k">for</span> i, item <span class="k">in</span> list { }
+<span class="k">for</span> key, value <span class="k">in</span> map { }
+<span class="k">for</span> i <span class="k">in</span> <span class="n">0</span>..n { }              <span class="c">// n is not included</span>
+<span class="k">if</span> <span class="k">let</span> .<span class="v">some</span>(v) = maybe &amp;&amp; v &gt; <span class="n">3</span> { }
+<span class="k">while</span> <span class="k">let</span> .<span class="v">some</span>(job) = queue.<span class="m">pop</span>() { }
+<span class="k">let</span> .<span class="v">some</span>(v) = maybe <span class="k">else</span> { <span class="k">return</span> }
+<span class="k">defer</span> <span class="m">print</span>(<span class="s">&quot;runs when this block ends, however it ends&quot;</span>)
+</code></pre>
+<p><code>if</code>, <code>match</code> and <code>{ ... }</code> have a value: that of their last line. So does a function body. <code>return</code>, <code>break</code> and <code>continue</code> work as usual. There are no global variables, only <code>const NAME = ...</code>.</p>
+<p>A name that is never read is an error; start it with <code>_</code> if that is on purpose. So is a second <code>let</code> of the same name in the same block.</p>
+<h2 id="types">Types</h2>
+<p><code>i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit</code>, <code>Vec(T)</code>, <code>HashMap(K, V)</code>, <code>HashSet(T)</code>, <code>Option(T)</code>, <code>Result(T, E)</code>, <code>fn(A, B) !io -&gt; R</code>. <code>Result(T)</code> means <code>Result(T, Error)</code>.</p>
+<ul><li>Lengths and indexes are <code>i64</code>. Number types never mix by themselves: <code>x.to_f64()</code>, <code>x.to_i64()</code>, <code>n.to_u8()</code> stops the program if it does not fit; <code>n.wrap_u8()</code> cuts bits off. A literal takes the type that is needed. <code>7 / 2</code> is <code>3</code>. <code>+ - *</code> that overflow stop the program.</li><li><code>str</code> is UTF-8 and cannot be changed in place. Lengths and positions count bytes. <code>s[a..b]</code> is a piece of it, and either end can be left out. <code>+</code> joins; <code>s += x</code> is fast in a loop. <code>&quot;${any_value} \n \&quot; \${&quot;</code>. There is no char type: <code>s.chars()</code> gives one-character strings, <code>s.byte(i)</code> a <code>u8</code>, and <code>&#39;a&#39;</code> is the number 97 (<code>&#39;\n&#39;</code>, <code>&#39;\&#39;&#39;</code>), so <code>s.byte(i) == &#39;/&#39;</code>. <code>&quot;...&quot;</code> stays on one line; <code>&quot;&quot;&quot;</code> starts text over several, and the indent of the closing <code>&quot;&quot;&quot;</code> is taken off every line.</li><li>A missing value is <code>.none</code>. Nothing is ever null.</li></ul>
+<pre><code><span class="k">struct</span> <span class="t">Point</span> { x: <span class="t">f64</span>, y: <span class="t">f64</span> = <span class="n">0.0</span> }        <span class="c">// commas or line ends between fields</span>
+<span class="k">let</span> p = <span class="t">Point</span> { x: <span class="n">1.0</span> }                     <span class="c">// `Point { x, y }` when variables have those names</span>
+
+<span class="k">enum</span> <span class="t">Shape</span> { <span class="m">circle</span>(<span class="t">f64</span>), <span class="m">rect</span>(<span class="t">f64</span>, <span class="t">f64</span>), empty }
+<span class="k">let</span> s = <span class="t">Shape</span>.<span class="m">circle</span>(<span class="n">2.0</span>)
+<span class="k">let</span> t: <span class="t">Shape</span> = .<span class="v">empty</span>                        <span class="c">// the enum&#39;s name can go where the type is known</span>
+
+<span class="k">match</span> s {
+    .<span class="v">circle</span>(r) <span class="k">if</span> r &gt; <span class="n">10.0</span> =&gt; <span class="s">&quot;big&quot;</span>
+    .<span class="v">circle</span>(_) | .<span class="v">empty</span> =&gt; <span class="s">&quot;small&quot;</span>
+    .<span class="v">rect</span>(w, h) =&gt; {
+        <span class="k">let</span> area = w * h
+        <span class="s">&quot;</span><span class="i">${area}</span><span class="s">&quot;</span>
+    }
+}                                            <span class="c">// every case must be covered; `_ =&gt;` for the rest</span>
+<span class="k">match</span> s { .<span class="v">empty</span> =&gt; <span class="n">0</span>, _ =&gt; <span class="n">1</span> }              <span class="c">// on one line, with commas</span>
+
+<span class="k">match</span> path.<span class="m">split</span>(<span class="s">&quot;/&quot;</span>) {                      <span class="c">// lists come apart too</span>
+    [<span class="s">&quot;&quot;</span>, <span class="s">&quot;flights&quot;</span>, id] =&gt; <span class="m">show</span>(id)
+    [<span class="s">&quot;&quot;</span>, <span class="s">&quot;static&quot;</span>, ..] =&gt; <span class="m">file</span>(path)         <span class="c">// `..` is any number of elements: `[first, .., last]`</span>
+    _ =&gt; <span class="m">missing</span>()
+}
+<span class="k">let</span> [host, port] = address.<span class="m">split</span>(<span class="s">&quot;:&quot;</span>) <span class="k">else</span> { <span class="k">return</span> .<span class="v">err</span>(<span class="m">error</span>(<span class="s">&quot;expected host:port&quot;</span>)) }
+
+<span class="k">struct</span> <span class="t">Pair</span>(<span class="t">A</span>, <span class="t">B</span>) { a: <span class="t">A</span>, b: <span class="t">B</span> }             <span class="c">// generic types; an enum may contain itself</span>
+</code></pre>
+<p>Fields and functions are visible in other files when marked <code>pub</code>; all fields of a <code>pub struct</code> are, except those that start with <code>_</code>.</p>
+<p><code>==</code> works on everything that holds no function: two lists are equal when their elements are, two sockets, locks or databases when they are the same one. <code>&lt;</code> works on numbers and <code>str</code>. Any value can be printed and put in a string. A key of a map can be any value without <code>f64</code>, maps or functions in it.</p>
+<h2 id="functions-methods-mut">Functions, methods, <code>mut</code></h2>
+<pre><code><span class="k">fn</span> <span class="f">add</span>(a: <span class="t">i64</span>, b: <span class="t">i64</span> ) -&gt; <span class="t">i64</span> { a + b }
+
+<span class="k">fn</span> <span class="t">Point</span>.<span class="f">length</span>(self: <span class="t">Point</span>) -&gt; <span class="t">f64</span> { (self.x * self.x + self.y * self.y).<span class="m">sqrt</span>() }
+<span class="k">fn</span> <span class="t">Point</span>.<span class="f">origin</span>() -&gt; <span class="t">Point</span> { <span class="t">Point</span> { x: <span class="n">0.0</span> } }        <span class="c">// called as Point.origin()</span>
+
+<span class="k">fn</span> <span class="f">grow</span>(<span class="k">mut</span> xs: <span class="t">Vec</span>(<span class="t">i64</span>)) <span class="e e-alloc">!alloc</span> { xs.<span class="m">push</span>(<span class="n">1</span>) }        <span class="c">// changes the caller&#39;s variable</span>
+<span class="m">grow</span>(<span class="k">mut</span> list)                                         <span class="c">// and the call says so</span>
+<span class="k">fn</span> <span class="t">Point</span>.<span class="f">move</span>(<span class="k">mut</span> self: <span class="t">Point</span>, by: <span class="t">f64</span>) { self.x += by }
+p.<span class="m">move</span>(<span class="n">2.0</span>)                                            <span class="c">// for a method&#39;s receiver it goes without saying</span>
+</code></pre>
+<p>Parameters without <code>mut</code> are read-only, and so are the names in a <code>for</code>, <code>match</code> or <code>if let</code>: copy one with <code>let</code> to change it, or write to its owner (<code>xs[i].n = 1</code>).</p>
+<p>Types follow from the arguments, and from the type that is wanted where the call stands. What happens on later lines does not count. When neither tells, write them: <code>json.decode&lt;Config&gt;(text)</code>, <code>let seen: HashSet(i64) = HashSet.new()</code>.</p>
+<p>Closures are <code>|x| x + 1</code>, or <code>|x: i64| -&gt; i64 { ... }</code>. They hold <strong>copies</strong> of what they use, so they cannot change a variable outside; return the new value, or use a <code>Mutex</code>. <code>?</code> and <code>return</code> in a closure leave the closure.</p>
+<pre><code><span class="k">fn</span> <span class="f">largest</span>&lt;<span class="t">T</span>: <span class="t">Ord</span>&gt;(xs: <span class="t">Vec</span>(<span class="t">T</span>)) -&gt; <span class="t">Option</span>(<span class="t">T</span>) { ... }    <span class="c">// bounds: Eq Hash Ord Show, and your traits</span>
+<span class="k">trait</span> <span class="t">Area</span> { <span class="k">fn</span> <span class="f">area</span>(self) -&gt; <span class="t">f64</span> }
+<span class="k">impl</span> <span class="t">Area</span> <span class="k">for</span> <span class="t">Shape</span> { <span class="k">fn</span> <span class="f">area</span>(self) -&gt; <span class="t">f64</span> { ... } }
+<span class="k">fn</span> <span class="f">total</span>&lt;<span class="t">T</span>: <span class="t">Area</span>&gt;(xs: <span class="t">Vec</span>(<span class="t">T</span>)) -&gt; <span class="t">f64</span> { ... }
+<span class="k">fn</span> <span class="t">Point</span>.<span class="f">show</span>(self: <span class="t">Point</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span> { <span class="s">&quot;(</span><span class="i">${self.x}</span><span class="s">, </span><span class="i">${self.y}</span><span class="s">)&quot;</span> }   <span class="c">// how it is printed; there is a default</span>
+</code></pre>
+<h2 id="errors">Errors</h2>
+<p><code>return .err(e)</code> and <code>.ok(x)</code>; <code>.ok</code> alone when there is no value. <code>f()?</code> gives the value or returns the error from this function. If the error types differ, <code>?</code> wraps it in the one variant of your error enum that holds it, or turns it into <code>Error</code>, which is just a message. Simple programs use <code>Result(T)</code> and <code>error(&quot;what went wrong&quot;)</code>, and add detail with <code>.context(&quot;reading ${path}&quot;)?</code>.</p>
+<p><code>option?</code> returns <code>.none</code>. <code>a ?? b</code> gives <code>b</code> when <code>a</code> is <code>.none</code> or an error. <code>.ok_or(e)</code>, <code>.map_err(f)</code>, <code>.unwrap()</code> (stops the program; needs <code>!panic</code>).</p>
+<p>A trap (overflow, index out of range, division by zero, a missing map key, a broken contract) stops the program with file and line. It cannot be caught. <code>requires</code> and <code>ensures</code> are contracts:</p>
+<pre><code><span class="k">fn</span> <span class="f">take</span>(xs: <span class="t">Vec</span>(<span class="t">i64</span>), n: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">i64</span>)
+    <span class="k">requires</span> n &gt;= <span class="n">0</span> &amp;&amp; n &lt;= xs.<span class="m">len</span>()
+    <span class="k">ensures</span> result.<span class="m">len</span>() == n
+{ xs[<span class="n">0</span>..n] }
+</code></pre>
+<h2 id="effects">Effects</h2>
+<div class="table"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td><code>!alloc</code></td><td>makes or grows text, lists, maps, closures, and values that contain their own type; also <code>xs[i] = x</code> (it may have to copy)</td></tr><tr><td><code>!io</code></td><td>the terminal: <code>print</code>, reading standard input</td></tr><tr><td><code>!fs</code> <code>!net</code> <code>!db</code></td><td>files, network, database</td></tr><tr><td><code>!time</code> <code>!rand</code></td><td>the clock, random numbers</td></tr><tr><td><code>!proc</code></td><td>other programs, arguments, environment variables</td></tr><tr><td><code>!thread</code></td><td>threads, locks, channels</td></tr><tr><td><code>!panic</code></td><td>calls <code>panic</code>, <code>unwrap</code>, <code>expect</code> or <code>assert</code></td></tr><tr><td><code>!ffi</code></td><td>calls C</td></tr></tbody></table></div>
+<p>Declare exactly what the body does, itself or through what it calls; <code>squidc fix</code> does it for you. A parameter written <code>f: fn(T) !any -&gt; U</code> accepts any function; what it does counts where it is given. Tests may do anything.</p>
+<h2 id="text-lists-maps">Text, lists, maps</h2>
+<pre><code>s.<span class="m">len</span>() s.<span class="m">is_empty</span>() s.<span class="m">trim</span>() s.<span class="m">split</span>(<span class="s">&quot;,&quot;</span>) s.<span class="m">split_once</span>(<span class="s">&quot;=&quot;</span>) s.<span class="m">lines</span>() s.<span class="m">words</span>() s.<span class="m">chars</span>()
+s.<span class="m">contains</span>(x) s.<span class="m">starts_with</span>(x) s.<span class="m">ends_with</span>(x) s.<span class="m">strip_prefix</span>(x) s.<span class="m">find</span>(x) s.<span class="m">replace</span>(a, b)
+s.<span class="m">upper</span>() s.<span class="m">lower</span>() s.<span class="m">repeat</span>(<span class="n">3</span>) s.<span class="m">pad_start</span>(<span class="n">5</span>, <span class="s">&quot;0&quot;</span>) s.<span class="m">to_i64</span>() s.<span class="m">to_f64</span>() s.<span class="m">bytes</span>() x.<span class="m">to_fixed</span>(<span class="n">2</span>)
+xs.<span class="m">len</span>() xs.<span class="m">push</span>(x) xs.<span class="m">pop</span>() xs[i] xs[a..b] xs.<span class="m">get</span>(i) xs.<span class="m">first</span>() xs.<span class="m">last</span>() xs.<span class="m">insert</span>(i, x) xs.<span class="m">remove</span>(i)
+xs.<span class="m">extend</span>(ys) xs.<span class="m">contains</span>(x) xs.<span class="m">index_of</span>(x) xs.<span class="m">map</span>(f) xs.<span class="m">filter</span>(f) xs.<span class="m">fold</span>(start, f) xs.<span class="m">any</span>(f) xs.<span class="m">all</span>(f)
+xs.<span class="m">find</span>(f) xs.<span class="m">sort</span>() xs.<span class="m">sort_by_key</span>(|x| x.n) xs.<span class="m">sort_by</span>(|a, b| a.n &gt; b.n) xs.<span class="m">reverse</span>() xs.<span class="m">join</span>(<span class="s">&quot;, &quot;</span>)
+<span class="t">Vec</span>.<span class="m">filled</span>(n, <span class="n">0</span>)
+<span class="k">let</span> m: <span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">i64</span>) = <span class="t">HashMap</span>.<span class="m">new</span>()
+m[k] = v    m.<span class="m">get</span>(k) ?? <span class="n">0</span>    m[k] += <span class="n">1</span> (k must be there)    m.<span class="m">contains</span>(k)    m.<span class="m">remove</span>(k)    m.<span class="m">keys</span>()
+</code></pre>
+<p><code>map</code>, <code>filter</code> and <code>join</code> give new values; <code>sort</code>, <code>push</code> and the like change the variable.</p>
+<h2 id="files-and-packages">Files and packages</h2>
+<p><code>import &quot;./flights&quot;</code> reads <code>flights.sq</code> next to this file; its public names are <code>flights.load</code>, <code>flights.Flight</code>. <code>import &quot;std/json&quot;</code>, <code>import &quot;./a/util&quot; as util</code>. <code>squidc new app</code> makes a project: <code>squid.toml</code>, <code>src/main.sq</code>. <code>[dependencies]</code> in it take a <code>path</code> or a <code>git</code> address, and may be held to certain effects: <code>csv = { path = &quot;../csv&quot;, effects = [&quot;alloc&quot;] }</code>.</p>
+<h2 id="the-library">The library</h2>
+<p><code>squidc doc std/NAME</code> lists everything in a module.</p>
+<div class="table"><table><thead><tr><th></th><th></th></tr></thead><tbody><tr><td><code>fs</code> <code>path</code> <code>io</code> <code>env</code> <code>proc</code></td><td>files, paths, the terminal, arguments and variables, running programs, stop signals</td></tr><tr><td><code>time</code> <code>math</code> <code>rand</code></td><td>clock, dates and zones with <code>format(&quot;%Y-%m-%d %H:%M&quot;)</code>, <code>sleep</code>; numbers; chance</td></tr><tr><td><code>http</code> <code>net</code> <code>url</code></td><td>HTTP(S) client and server, TCP</td></tr><tr><td><code>ws</code></td><td>WebSocket client and server (<code>ws.accept</code> in an <code>http</code> handler, <code>ws.connect</code>)</td></tr><tr><td><code>sqlite</code></td><td>a database in a file, rows into structs</td></tr><tr><td><code>postgres</code></td><td>PostgreSQL connection pool, rows into structs, <code>LISTEN</code>/<code>NOTIFY</code></td></tr><tr><td><code>json</code> <code>toml</code> <code>csv</code> <code>proto</code></td><td>reading and writing data; <code>json.encode(x)</code> takes any value, <code>json.decode&lt;T&gt;(text)</code> makes one</td></tr><tr><td><code>task</code></td><td><code>spawn</code>, <code>join</code>, <code>Mutex</code>, <code>Channel</code>, <code>Event</code>, <code>map</code> over many threads</td></tr><tr><td><code>regex</code></td><td><code>regex.compile(&quot;(\\d+)-(\\d+)&quot;)?</code>, then <code>find</code>, <code>find_all</code>, <code>replace</code>, <code>split</code>; time grows with the text only</td></tr><tr><td><code>bytes</code> <code>hash</code> <code>gzip</code> <code>html</code> <code>cli</code> <code>log</code></td><td>binary data, SHA-256 and others, compression, escaping, switches, a log</td></tr><tr><td><code>--target wasm</code>, <code>--target web</code></td><td>WASI command, or ES module (<code>app.wasm</code>, <code>app.js</code>, <code>app.d.ts</code>) exporting the main file&#39;s <code>pub fn</code>s</td></tr></tbody></table></div>
+<p>For the browser (or Node), <code>squidc build --target web -o site/app.wasm</code> needs no <code>main</code> and exports every <code>pub fn</code> that takes and gives numbers (<code>i64</code> and <code>u64</code> as <code>BigInt</code>), <code>bool</code>, <code>str</code>, <code>Vec(u8)</code> (<code>Uint8Array</code>), or a <code>Result</code> or <code>Option</code> of those. An <code>.err</code> is thrown, <code>.none</code> is <code>null</code>. After a trap the module is dead; load it again.</p>
+<pre><code>import load from &quot;./app.js&quot;
+const app = await load({ print: text =&gt; console.log(text) })
+app.greet(&quot;Ann&quot;)
+</code></pre>
+<p>WebAssembly has no <code>http</code>, <code>ws</code>, <code>net</code>, <code>sqlite</code>, <code>postgres</code>, <code>gzip</code>, <code>proc</code> and <code>task.spawn</code>: the compiler says so. With <code>--target wasm</code>, files are those of the folder where the program starts, whose name is <code>/</code>, and <code>/tmp</code>. With <code>--target web</code> there are none, waiting blocks the page, and calls go only as deep as the browser allows. The last digit of <code>exp</code>, <code>tan</code> and the like may differ from one system to another, here as elsewhere.</p>
+<p>A service with most of it:</p>
+<pre><code><span class="k">import</span> <span class="s">&quot;std/env&quot;</span>
+<span class="k">import</span> <span class="s">&quot;std/http&quot;</span>
+<span class="k">import</span> <span class="s">&quot;std/json&quot;</span>
+<span class="k">import</span> <span class="s">&quot;std/sqlite&quot;</span>
+
+<span class="k">struct</span> <span class="t">Note</span> { id: <span class="t">i64</span>, text: <span class="t">str</span> }
+<span class="k">struct</span> <span class="t">NewNote</span> { text: <span class="t">str</span> }
+
+<span class="k">fn</span> <span class="f">answer</span>(db: sqlite.<span class="t">Db</span>, req: http.<span class="t">Incoming</span>) <span class="e e-db">!db</span> <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(http.<span class="t">Reply</span>) {
+    <span class="k">match</span> req.<span class="m">segments</span>() {
+        [<span class="s">&quot;notes&quot;</span>] <span class="k">if</span> req.method == <span class="s">&quot;POST&quot;</span> =&gt; {
+            <span class="k">let</span> new = json.<span class="m">decode</span>&lt;<span class="t">NewNote</span>&gt;(<span class="t">str</span>.<span class="m">from_utf8_lossy</span>(req.body))?
+            <span class="k">let</span> _ = db.<span class="m">exec</span>(<span class="s">&quot;insert into notes(text) values (?)&quot;</span>, [.<span class="v">text</span>(new.text)])?
+            .<span class="v">ok</span>(http.<span class="m">empty</span>(<span class="n">201</span>))
+        }
+        [<span class="s">&quot;notes&quot;</span>] =&gt; .<span class="v">ok</span>(http.<span class="m">json_text</span>(<span class="n">200</span>, json.<span class="m">encode</span>(db.<span class="m">query</span>&lt;<span class="t">Note</span>&gt;(<span class="s">&quot;select id, text from notes&quot;</span>, [])?)))
+        [<span class="s">&quot;notes&quot;</span>, id] =&gt; <span class="k">match</span> db.<span class="m">query_one</span>&lt;<span class="t">Note</span>&gt;(<span class="s">&quot;select id, text from notes where id = ?&quot;</span>, [.<span class="v">int</span>(id.<span class="m">to_i64</span>() ?? <span class="n">0</span>)])? {
+            .<span class="v">some</span>(note) =&gt; .<span class="v">ok</span>(http.<span class="m">json_text</span>(<span class="n">200</span>, json.<span class="m">encode</span>(note)))
+            .<span class="v">none</span> =&gt; .<span class="v">ok</span>(http.<span class="m">empty</span>(<span class="n">404</span>))
+        }
+        _ =&gt; .<span class="v">ok</span>(http.<span class="m">empty</span>(<span class="n">404</span>))
+    }
+}
+
+<span class="k">fn</span> <span class="f">main</span>() <span class="e e-io">!io</span> <span class="e e-net">!net</span> <span class="e e-db">!db</span> <span class="e e-proc">!proc</span> <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>) {
+    <span class="k">let</span> db = sqlite.<span class="m">open</span>(env.<span class="m">get</span>(<span class="s">&quot;DATABASE&quot;</span>) ?? <span class="s">&quot;notes.db&quot;</span>)?
+    db.<span class="m">script</span>(<span class="s">&quot;create table if not exists notes(id integer primary key, text text not null)&quot;</span>)?
+    <span class="k">let</span> server = http.<span class="m">listen</span>(http.<span class="t">Server</span> { port: <span class="n">8080</span> })?
+    <span class="m">print</span>(<span class="s">&quot;http://127.0.0.1:</span><span class="i">${server.<span class="m">port</span>()}</span><span class="s">/notes&quot;</span>)
+    <span class="c">// Runs until SIGTERM, on several threads. A closure copies `db`, and copies share the connection.</span>
+    .<span class="v">ok</span>(server.<span class="m">run</span>(|req| <span class="k">match</span> <span class="m">answer</span>(db, req) {
+        .<span class="v">ok</span>(reply) =&gt; reply
+        .<span class="v">err</span>(e) =&gt; http.<span class="m">text</span>(<span class="n">400</span>, <span class="s">&quot;</span><span class="i">${e}</span><span class="s">\n&quot;</span>)
+    })?)
+}
+
+<span class="k">test</span> <span class="s">&quot;notes&quot;</span> {
+    <span class="k">let</span> db = sqlite.<span class="m">memory</span>()?
+    db.<span class="m">script</span>(<span class="s">&quot;create table notes(id integer primary key, text text not null)&quot;</span>)?
+    <span class="k">let</span> _ = db.<span class="m">exec</span>(<span class="s">&quot;insert into notes(text) values (?)&quot;</span>, [.<span class="v">text</span>(<span class="s">&quot;hello&quot;</span>)])?
+    <span class="m">assert_eq</span>(db.<span class="m">query</span>&lt;<span class="t">Note</span>&gt;(<span class="s">&quot;select * from notes&quot;</span>, [])?, [<span class="t">Note</span> { id: <span class="n">1</span>, text: <span class="s">&quot;hello&quot;</span> }])
+}
+</code></pre>
+<p>With PostgreSQL (<code>std/postgres</code>), the shape is the same; connections are pooled across threads, placeholders are <code>$1, $2, ...</code>, and calls carry <code>!db !net</code>:</p>
+<pre><code><span class="k">import</span> <span class="s">&quot;std/postgres&quot;</span>
+
+<span class="k">let</span> db = postgres.<span class="m">open_with</span>(postgres.<span class="t">Options</span> { url: <span class="s">&quot;postgres://app@localhost/shop&quot;</span>, connections: <span class="n">8</span> })?
+<span class="k">let</span> _ = db.<span class="m">exec</span>(<span class="s">&quot;insert into notes(text) values ($1)&quot;</span>, [.<span class="v">text</span>(<span class="s">&quot;hello&quot;</span>)])?
+<span class="k">let</span> notes = db.<span class="m">query</span>&lt;<span class="t">Note</span>&gt;(<span class="s">&quot;select id, text from notes where id &gt; $1&quot;</span>, [.<span class="v">int</span>(<span class="n">0</span>)])?
+</code></pre>
+<p>A WebSocket in an <code>http</code> handler, and its client. Each socket has a thread of its own, so the code just waits:</p>
+<pre><code>[<span class="s">&quot;echo&quot;</span>] =&gt; ws.<span class="m">accept</span>(req, |socket| {
+    <span class="k">while</span> <span class="k">let</span> .<span class="v">some</span>(m) = socket.<span class="m">receive</span>()? {
+        <span class="k">if</span> <span class="k">let</span> .<span class="v">text</span>(t) = m { socket.<span class="m">send</span>(t)? }
+    }
+    .<span class="v">ok</span>
+})
+
+<span class="k">let</span> socket = ws.<span class="m">connect</span>(<span class="s">&quot;wss://example.com/echo&quot;</span>)?
+socket.<span class="m">send</span>(<span class="s">&quot;hello&quot;</span>)?
+<span class="k">let</span> reply = socket.<span class="m">receive</span>()?
+</code></pre>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

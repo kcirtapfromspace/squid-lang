@@ -1,0 +1,330 @@
+Squid is a small compiled language for services and tools, with value semantics and checked effects.
+Install with:
+curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+
+Read squidc doc std/NAME for library signatures. After a change run:
+squidc fix
+squidc fmt
+squidc check --json
+squidc test
+
+
+# Squid in one page
+
+Squid is a small compiled language for services and tools. Two ideas carry it:
+
+1. **A signature tells you what a function can do.** Effects such as `!io` or `!net` stand between the
+   parameters and the return type. The compiler rejects a function that does more than it says.
+2. **Everything is a value.** Assigning a list copies it, as far as you can tell. There are no
+   references, no lifetimes, no garbage collector and no `free`. Memory errors and data races cannot
+   be written.
+
+```squid
+import "std/fs"
+
+struct Flight {
+    callsign: str
+    altitude: Option(i64)
+    trail: Vec(i64) = []
+}
+
+fn parse(line: str) !alloc -> Result(Flight) {
+    let parts = line.split(",")
+    if parts.len() != 2 { return .err(error("expected two columns: ${line}")) }
+    .ok(Flight { callsign: parts[0].trim(), altitude: parts[1].to_i64() })
+}
+
+fn main() !fs !io !alloc -> Result(unit) {
+    for i, line in fs.read_text("flights.csv")?.lines() {
+        let f = parse(line).context("line ${i + 1}")?
+        print("${f.callsign} at ${f.altitude ?? 0} ft")
+    }
+    .ok
+}
+
+test "parse" {
+    assert_eq(parse("UAL1, 3000".replace(" ", ""))?.altitude, .some(3000))
+}
+```
+
+`squidc run file.sq`, `squidc test`, `squidc check --json`, `squidc fix` (applies the fixes the
+compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. `squidc profile file.sq`
+runs a program and says which functions and lines take the time and the memory, where a value was copied
+because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
+
+## Statements
+
+One statement a line. No semicolons. A line goes on on the next one only if that is indented further
+and starts with `.` or an operator, or inside brackets. Comments are `//`; `///` documents what follows.
+
+```squid
+let x = 1                      // every `let` can be changed later; there is no other kind
+let xs: Vec(i64) = []          // the type is needed only when nothing else tells it
+x += 1
+let _ = map.remove("k")        // a value must be used, or dropped like this
+if x > 3 { ... } else if x == 0 { ... } else { ... }
+while x > 0 { x -= 1 }
+for item in list { }
+for i, item in list { }
+for key, value in map { }
+for i in 0..n { }              // n is not included
+if let .some(v) = maybe && v > 3 { }
+while let .some(job) = queue.pop() { }
+let .some(v) = maybe else { return }
+defer print("runs when this block ends, however it ends")
+```
+
+`if`, `match` and `{ ... }` have a value: that of their last line. So does a function body. `return`,
+`break` and `continue` work as usual. There are no global variables, only `const NAME = ...`.
+
+A name that is never read is an error; start it with `_` if that is on purpose. So is a second `let` of
+the same name in the same block.
+
+## Types
+
+`i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit`, `Vec(T)`, `HashMap(K, V)`, `HashSet(T)`,
+`Option(T)`, `Result(T, E)`, `fn(A, B) !io -> R`. `Result(T)` means `Result(T, Error)`.
+
+- Lengths and indexes are `i64`. Number types never mix by themselves: `x.to_f64()`, `x.to_i64()`,
+  `n.to_u8()` stops the program if it does not fit; `n.wrap_u8()` cuts bits off. A literal takes the
+  type that is needed. `7 / 2` is `3`. `+ - *` that overflow stop the program.
+- `str` is UTF-8 and cannot be changed in place. Lengths and positions count bytes. `s[a..b]` is a
+  piece of it, and either end can be left out. `+` joins; `s += x` is fast in a loop.
+  `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,
+  `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`), so `s.byte(i) == '/'`. `"..."` stays on
+  one line; `"""` starts text over several, and the indent of the closing `"""` is taken off every line.
+- A missing value is `.none`. Nothing is ever null.
+
+```squid
+struct Point { x: f64, y: f64 = 0.0 }        // commas or line ends between fields
+let p = Point { x: 1.0 }                     // `Point { x, y }` when variables have those names
+
+enum Shape { circle(f64), rect(f64, f64), empty }
+let s = Shape.circle(2.0)
+let t: Shape = .empty                        // the enum's name can go where the type is known
+
+match s {
+    .circle(r) if r > 10.0 => "big"
+    .circle(_) | .empty => "small"
+    .rect(w, h) => {
+        let area = w * h
+        "${area}"
+    }
+}                                            // every case must be covered; `_ =>` for the rest
+match s { .empty => 0, _ => 1 }              // on one line, with commas
+
+match path.split("/") {                      // lists come apart too
+    ["", "flights", id] => show(id)
+    ["", "static", ..] => file(path)         // `..` is any number of elements: `[first, .., last]`
+    _ => missing()
+}
+let [host, port] = address.split(":") else { return .err(error("expected host:port")) }
+
+struct Pair(A, B) { a: A, b: B }             // generic types; an enum may contain itself
+```
+
+Fields and functions are visible in other files when marked `pub`; all fields of a `pub struct` are,
+except those that start with `_`.
+
+`==` works on everything that holds no function: two lists are equal when their elements are, two sockets,
+locks or databases when they are the same one. `<` works on numbers and `str`. Any value can be printed
+and put in a string. A key of a map can be any value without `f64`, maps or functions in it.
+
+## Functions, methods, `mut`
+
+```squid
+fn add(a: i64, b: i64 ) -> i64 { a + b }
+
+fn Point.length(self: Point) -> f64 { (self.x * self.x + self.y * self.y).sqrt() }
+fn Point.origin() -> Point { Point { x: 0.0 } }        // called as Point.origin()
+
+fn grow(mut xs: Vec(i64)) !alloc { xs.push(1) }        // changes the caller's variable
+grow(mut list)                                         // and the call says so
+fn Point.move(mut self: Point, by: f64) { self.x += by }
+p.move(2.0)                                            // for a method's receiver it goes without saying
+```
+
+Parameters without `mut` are read-only, and so are the names in a `for`, `match` or `if let`: copy one
+with `let` to change it, or write to its owner (`xs[i].n = 1`).
+
+Types follow from the arguments, and from the type that is wanted where the call stands. What happens on
+later lines does not count. When neither tells, write them: `json.decode<Config>(text)`,
+`let seen: HashSet(i64) = HashSet.new()`.
+
+Closures are `|x| x + 1`, or `|x: i64| -> i64 { ... }`. They hold **copies** of what they use, so they
+cannot change a variable outside; return the new value, or use a `Mutex`. `?` and `return` in a closure
+leave the closure.
+
+```squid
+fn largest<T: Ord>(xs: Vec(T)) -> Option(T) { ... }    // bounds: Eq Hash Ord Show, and your traits
+trait Area { fn area(self) -> f64 }
+impl Area for Shape { fn area(self) -> f64 { ... } }
+fn total<T: Area>(xs: Vec(T)) -> f64 { ... }
+fn Point.show(self: Point) !alloc -> str { "(${self.x}, ${self.y})" }   // how it is printed; there is a default
+```
+
+## Errors
+
+`return .err(e)` and `.ok(x)`; `.ok` alone when there is no value. `f()?` gives the value or returns the
+error from this function. If the error types differ, `?` wraps it in the one variant of your error enum
+that holds it, or turns it into `Error`, which is just a message. Simple programs use `Result(T)` and
+`error("what went wrong")`, and add detail with `.context("reading ${path}")?`.
+
+`option?` returns `.none`. `a ?? b` gives `b` when `a` is `.none` or an error. `.ok_or(e)`, `.map_err(f)`,
+`.unwrap()` (stops the program; needs `!panic`).
+
+A trap (overflow, index out of range, division by zero, a missing map key, a broken contract) stops the
+program with file and line. It cannot be caught. `requires` and `ensures` are contracts:
+
+```squid
+fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
+    requires n >= 0 && n <= xs.len()
+    ensures result.len() == n
+{ xs[0..n] }
+```
+
+## Effects
+
+| | |
+|---|---|
+| `!alloc` | makes or grows text, lists, maps, closures, and values that contain their own type; also `xs[i] = x` (it may have to copy) |
+| `!io` | the terminal: `print`, reading standard input |
+| `!fs` `!net` `!db` | files, network, database |
+| `!time` `!rand` | the clock, random numbers |
+| `!proc` | other programs, arguments, environment variables |
+| `!thread` | threads, locks, channels |
+| `!panic` | calls `panic`, `unwrap`, `expect` or `assert` |
+| `!ffi` | calls C |
+
+Declare exactly what the body does, itself or through what it calls; `squidc fix` does it for you. A
+parameter written `f: fn(T) !any -> U` accepts any function; what it does counts where it is given.
+Tests may do anything.
+
+## Text, lists, maps
+
+```squid
+s.len() s.is_empty() s.trim() s.split(",") s.split_once("=") s.lines() s.words() s.chars()
+s.contains(x) s.starts_with(x) s.ends_with(x) s.strip_prefix(x) s.find(x) s.replace(a, b)
+s.upper() s.lower() s.repeat(3) s.pad_start(5, "0") s.to_i64() s.to_f64() s.bytes() x.to_fixed(2)
+xs.len() xs.push(x) xs.pop() xs[i] xs[a..b] xs.get(i) xs.first() xs.last() xs.insert(i, x) xs.remove(i)
+xs.extend(ys) xs.contains(x) xs.index_of(x) xs.map(f) xs.filter(f) xs.fold(start, f) xs.any(f) xs.all(f)
+xs.find(f) xs.sort() xs.sort_by_key(|x| x.n) xs.sort_by(|a, b| a.n > b.n) xs.reverse() xs.join(", ")
+Vec.filled(n, 0)
+let m: HashMap(str, i64) = HashMap.new()
+m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.remove(k)    m.keys()
+```
+
+`map`, `filter` and `join` give new values; `sort`, `push` and the like change the variable.
+
+## Files and packages
+
+`import "./flights"` reads `flights.sq` next to this file; its public names are `flights.load`,
+`flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
+`squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
+certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
+
+## The library
+
+`squidc doc std/NAME` lists everything in a module.
+
+| | |
+|---|---|
+| `fs` `path` `io` `env` `proc` | files, paths, the terminal, arguments and variables, running programs, stop signals |
+| `time` `math` `rand` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; numbers; chance |
+| `http` `net` `url` | HTTP(S) client and server, TCP |
+| `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
+| `sqlite` | a database in a file, rows into structs |
+| `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
+| `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
+| `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
+| `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
+| `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
+
+For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every
+`pub fn` that takes and gives numbers (`i64` and `u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or a
+`Result` or `Option` of those. An `.err` is thrown, `.none` is `null`. After a trap the module is dead; load it again.
+
+```js
+import load from "./app.js"
+const app = await load({ print: text => console.log(text) })
+app.greet("Ann")
+```
+
+WebAssembly has no `http`, `ws`, `net`, `sqlite`, `postgres`, `gzip`, `proc` and `task.spawn`: the compiler says so. With
+`--target wasm`, files are those of the folder where the program starts, whose name is `/`, and `/tmp`. With
+`--target web` there are none, waiting blocks the page, and calls go only as deep as the browser allows. The
+last digit of `exp`, `tan` and the like may differ from one system to another, here as elsewhere.
+
+A service with most of it:
+
+```squid
+import "std/env"
+import "std/http"
+import "std/json"
+import "std/sqlite"
+
+struct Note { id: i64, text: str }
+struct NewNote { text: str }
+
+fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
+    match req.segments() {
+        ["notes"] if req.method == "POST" => {
+            let new = json.decode<NewNote>(str.from_utf8_lossy(req.body))?
+            let _ = db.exec("insert into notes(text) values (?)", [.text(new.text)])?
+            .ok(http.empty(201))
+        }
+        ["notes"] => .ok(http.json_text(200, json.encode(db.query<Note>("select id, text from notes", [])?)))
+        ["notes", id] => match db.query_one<Note>("select id, text from notes where id = ?", [.int(id.to_i64() ?? 0)])? {
+            .some(note) => .ok(http.json_text(200, json.encode(note)))
+            .none => .ok(http.empty(404))
+        }
+        _ => .ok(http.empty(404))
+    }
+}
+
+fn main() !io !net !db !proc !alloc -> Result(unit) {
+    let db = sqlite.open(env.get("DATABASE") ?? "notes.db")?
+    db.script("create table if not exists notes(id integer primary key, text text not null)")?
+    let server = http.listen(http.Server { port: 8080 })?
+    print("http://127.0.0.1:${server.port()}/notes")
+    // Runs until SIGTERM, on several threads. A closure copies `db`, and copies share the connection.
+    .ok(server.run(|req| match answer(db, req) {
+        .ok(reply) => reply
+        .err(e) => http.text(400, "${e}\n")
+    })?)
+}
+
+test "notes" {
+    let db = sqlite.memory()?
+    db.script("create table notes(id integer primary key, text text not null)")?
+    let _ = db.exec("insert into notes(text) values (?)", [.text("hello")])?
+    assert_eq(db.query<Note>("select * from notes", [])?, [Note { id: 1, text: "hello" }])
+}
+```
+
+With PostgreSQL (`std/postgres`), the shape is the same; connections are pooled across threads, placeholders
+are `$1, $2, ...`, and calls carry `!db !net`:
+
+```squid
+import "std/postgres"
+
+let db = postgres.open_with(postgres.Options { url: "postgres://app@localhost/shop", connections: 8 })?
+let _ = db.exec("insert into notes(text) values ($1)", [.text("hello")])?
+let notes = db.query<Note>("select id, text from notes where id > $1", [.int(0)])?
+```
+
+A WebSocket in an `http` handler, and its client. Each socket has a thread of its own, so the code just waits:
+
+```squid
+["echo"] => ws.accept(req, |socket| {
+    while let .some(m) = socket.receive()? {
+        if let .text(t) = m { socket.send(t)? }
+    }
+    .ok
+})
+
+let socket = ws.connect("wss://example.com/echo")?
+socket.send("hello")?
+let reply = socket.receive()?
+```

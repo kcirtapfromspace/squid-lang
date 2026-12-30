@@ -1,0 +1,18 @@
+import "std/fs"
+import "std/time"
+import "./space"
+import "./squid"
+import "./picture"
+fn main() !fs !io !alloc !time -> Result(unit) {
+    let start = time.monotonic()
+    let water = squid.Water { home: space.V { x: 1.93, y: 0.68 }, angle: 2.62 }
+    let calm = squid.swim(water, 16)
+    let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 3.0, 3.4, 3.8, 4.2, 4.6, 5.0, 5.4, 5.7, 6.0]
+    let flight = squid.flee(water, times, 6.0)
+    let style = "<style>path{fill:none;stroke-linecap:round}.s{fill:#f4f6f5;stroke:#c3cdcf;stroke-width:2}.r{stroke:#c3174f}.y{stroke:#eaa31c}.p,.ink,.e0,.e3{stroke:#24123a}.e1{stroke:#f7f8f3}.e2{stroke:#1fa59a}.e0{stroke-width:158}.e1{stroke-width:137}.e2{stroke-width:120}.e3{stroke-width:79}.e1.look{stroke-width:22}.r,.y,.p{animation:var(--w) 8s linear infinite}@keyframes fright{0%{stroke-width:20}3%,60%{stroke-width:4}to{stroke-width:12}}.body{animation:body 8s linear infinite}.away .body{animation:gone 6s linear}.away .r,.away .y,.away .p{animation:fright 6s linear}</style>"
+    let head = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 3200 2000\">${style}<rect width=\"3200\" height=\"2000\" fill=\"#dfe6e7\"/>"
+    fs.write_text("out/still.svg", "${head}${picture.still(calm[0])}</svg>")?
+    fs.write_text("out/squid.svg", "${head}<g id=\"sea\"><rect width=\"3200\" height=\"2000\" fill=\"#dfe6e7\"/>${picture.moving(calm, flight, times, 6.0)}</g></svg>")?
+    print("${(time.monotonic() - start).to_fixed(2)} s")
+    .ok
+}

@@ -1,0 +1,398 @@
+//! Writes a TrueType font, table by table.
+import "std/bytes"
+import "./pen"
+
+struct Table { name: str, data: Vec(u8) }
+
+fn two(mut out: Vec(u8), x: i64) !alloc { bytes.put_u16_be(mut out, x.wrap_u16()) }
+fn four(mut out: Vec(u8), x: i64) !alloc { bytes.put_u32_be(mut out, x.wrap_u32()) }
+fn all16(xs: Vec(i64)) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    for x in xs { two(mut out, x) }
+    out
+}
+
+fn round(x: f64) -> i64 { x.round().to_i64() }
+
+struct Box { x0: i64 = 32767, y0: i64 = 32767, x1: i64 = -32767, y1: i64 = -32767 }
+
+fn bounds(g: pen.Glyph) -> Box {
+    let b = Box {}
+    for o in g.outlines {
+        for p in o {
+            b.x0 = min(b.x0, round(p.x))
+            b.y0 = min(b.y0, round(p.y))
+            b.x1 = max(b.x1, round(p.x))
+            b.y1 = max(b.y1, round(p.y))
+        }
+    }
+    if g.outlines.is_empty() { Box { x0: 0, y0: 0, x1: 0, y1: 0 } } else { b }
+}
+
+/// One letter: where each outline ends, then all points as steps from the last one.
+fn shape(g: pen.Glyph) !alloc -> Vec(u8) {
+    if g.outlines.is_empty() { return [] }
+    let b = bounds(g)
+    let out = all16([g.outlines.len(), b.x0, b.y0, b.x1, b.y1])
+    let end = -1
+    for o in g.outlines {
+        end += o.len()
+        two(mut out, end)
+    }
+    two(mut out, 0)
+    let xs: Vec(u8) = []
+    let ys: Vec(u8) = []
+    let x = 0
+    let y = 0
+    let first = 64 // the outlines overlap
+    for o in g.outlines {
+        for p in o {
+            let dx = round(p.x) - x
+            let dy = round(p.y) - y
+            x += dx
+            y += dy
+            let flag = first + if p.on { 1 } else { 0 }
+            first = 0
+            flag += step(mut xs, dx, 2, 16) + step(mut ys, dy, 4, 32)
+            out.push(flag.to_u8())
+        }
+    }
+    out.extend(xs)
+    out.extend(ys)
+    while out.len() % 4 != 0 { out.push(0) }
+    out
+}
+
+/// Steps below 256 take one byte, none takes no byte, and the flag says so.
+fn step(mut out: Vec(u8), d: i64, short: i64, same: i64) !alloc -> i64 {
+    if d == 0 { return same }
+    if d.abs() < 256 {
+        out.push(d.abs().to_u8())
+        return if d > 0 { short + same } else { short }
+    }
+    two(mut out, d)
+    0
+}
+
+/// Which letter has which shape, as runs of neighbours.
+fn letters_map(codes: Vec(i64)) !alloc -> Vec(u8) {
+    let starts: Vec(i64) = []
+    let ends: Vec(i64) = []
+    let deltas: Vec(i64) = []
+    for i, c in codes {
+        let glyph = i + 1
+        if ends.len() > 0 && ends[ends.len() - 1] == c - 1 && deltas[deltas.len() - 1] == glyph - c { ends[ends.len() - 1] = c } else {
+            starts.push(c)
+            ends.push(c)
+            deltas.push(glyph - c)
+        }
+    }
+    starts.push(65535)
+    ends.push(65535)
+    deltas.push(1)
+    let n = starts.len()
+    let power = 1
+    let log = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    let out = all16([0, 1, 3, 1, 0, 12, 4, 16 + 8 * n, 0, n * 2, power * 2, log, (n - power) * 2])
+    out.extend(all16(ends))
+    two(mut out, 0)
+    out.extend(all16(starts))
+    out.extend(all16(deltas))
+    out.extend(all16(Vec.filled(n, 0)))
+    out
+}
+
+fn names(family: str, style: str, axes: Vec(Axis)) !alloc -> Vec(u8) {
+    let list = [family, style, "${family} ${style} 1", "${family} ${style}", "Version 1.000", "${family}-${style}".replace(" ", "")]
+    list.extend(axes.map(|a| a.name))
+    let out = all16([0, list.len(), 6 + 12 * list.len()])
+    let text: Vec(u8) = []
+    for i, name in list {
+        out.extend(all16([3, 1, 0x409, if i < 6 { i + 1 } else { 250 + i }, name.len() * 2, text.len()]))
+        for b in name.bytes() {
+            text.push(0)
+            text.push(b)
+        }
+    }
+    out.extend(text)
+    out
+}
+
+struct Pair { a: i64, b: i64, by: i64 }
+
+/// Pairs that would stand too far apart.
+fn kerning(codes: Vec(i64), k: f64) !alloc -> Vec(u8) {
+    let index: HashMap(i64, i64) = HashMap.new()
+    for i, c in codes { index[c] = i + 1 }
+    let pairs: Vec(Pair) = []
+    for rule in [
+        "AL TVWY -58",
+        "TVWY A -58",
+        "TVY acdegoqs -52",
+        "TVWY ., -80",
+        "PF .,A -70",
+        "W aceo -24",
+        "rf ., -46",
+        "vwy ., -44",
+        "r acdegoq -12",
+        "k aceo -14",
+        "LA vwy -30",
+        "T mnpruvwxyz -44",
+        "K OCGvwy -26",
+        "R TVWY -16",
+        "ODQ AVWY -18",
+        "A OCGQ -16",
+        "o vwxy -8",
+        "vwy o -8"
+    ] {
+        let [left, right, by] = rule.words() else { continue }
+        for a in left.bytes() {
+            for b in right.bytes() { pairs.push(Pair { a: index[a.to_i64()], b: index[b.to_i64()], by: round((by.to_f64() ?? 0.0) * k) }) }
+        }
+    }
+    pairs.sort_by_key(|p| p.a * 65536 + p.b)
+    let n = pairs.len()
+    let power = 1
+    let log = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    let out = all16([0, 1, 0, 14 + 6 * n, 1, n, power * 6, log, (n - power) * 6])
+    for p in pairs { out.extend(all16([p.a, p.b, p.by])) }
+    out
+}
+
+pub struct Face { family: str, style: str, weight: i64, width: i64 = 5, cut: pen.Cut }
+
+/// A direction in which a font can change, from its first cut (0) to its last (1).
+pub struct Axis { tag: str, name: str, from: i64, to: i64 }
+
+/// The font at another end: `at` says how far each axis has gone there.
+pub struct Master { at: Vec(i64), cut: pen.Cut }
+
+fn drawn(cut: pen.Cut) !alloc -> Vec(pen.Glyph) {
+    let all = pen.draw(cut)
+    let space = if cut.mono { 600.0 } else { 235.0 * cut.air.sqrt() * (0.5 + 0.5 * cut.wide) }
+    all.push(pen.Glyph { letter: " ", advance: space })
+    all.push(pen.Glyph { letter: "\u{a0}", advance: space })
+    all.sort_by_key(|g| code(g.letter))
+    let glyphs = [pen.Glyph { letter: "", advance: 500.0 }]
+    glyphs.extend(all)
+    glyphs
+}
+
+pub fn font(face: Face) !alloc !panic -> Vec(u8) { variable(face, [], []) }
+
+/// A font with everything between its cuts.
+pub fn variable(face: Face, axes: Vec(Axis), masters: Vec(Master)) !alloc !panic -> Vec(u8) {
+    let glyphs = drawn(face.cut)
+    let codes = glyphs[1..].map(|g| code(g.letter))
+
+    let glyf: Vec(u8) = []
+    let loca: Vec(u8) = []
+    let hmtx: Vec(u8) = []
+    let box = Box {}
+    let points = 0
+    let outlines = 0
+    let widest = 0
+    for g in glyphs {
+        four(mut loca, glyf.len())
+        glyf.extend(shape(g))
+        let b = bounds(g)
+        box = Box { x0: min(box.x0, b.x0), y0: min(box.y0, b.y0), x1: max(box.x1, b.x1), y1: max(box.y1, b.y1) }
+        hmtx.extend(all16([round(g.advance), b.x0]))
+        points = max(points, g.outlines.fold(0, |n, o| n + o.len()))
+        outlines = max(outlines, g.outlines.len())
+        widest = max(widest, round(g.advance))
+    }
+    four(mut loca, glyf.len())
+    let n = glyphs.len()
+    let top = 930
+    let foot = -250
+
+    let head: Vec(u8) = []
+    for x in [0x10000, 0x10000, 0, 0x5F0F3CF5] { four(mut head, x) }
+    head.extend(all16([3, 1000, 0, 0, 0, 0, 0, 0, 0, 0, box.x0, box.y0, box.x1, box.y1, if face.weight >= 600 { 1 } else { 0 }, 8, 2, 1, 0]))
+    let hhea = all16([1, 0, top, foot, 0, widest, 0, 0, box.x1, 1, 0, 0, 0, 0, 0, 0, 0, n])
+    let maxp = all16([1, 0, n, points, outlines, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0])
+    let os2 = all16([4, 520, face.weight, face.width, 0, 650, 600, 0, 75, 650, 600, 0, 350, 50, 265, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0])
+    os2.extend("SQID".bytes())
+    os2.extend(all16([if face.weight >= 600 { 32 } else { 64 }, codes[0], codes[codes.len() - 1], top, foot, 0, top, -foot, 0, 1, 0, 0, pen.X_HEIGHT.to_i64(), pen.CAPITAL.to_i64(), 0, 32, 2]))
+    let post = all16([3, 0, 0, 0, -100, 60, 0, if face.cut.mono { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0, 0])
+
+    let tables = [
+        Table { name: "OS/2", data: os2 },
+        Table { name: "cmap", data: letters_map(codes) },
+        Table { name: "glyf", data: glyf },
+        Table { name: "head", data: head },
+        Table { name: "hhea", data: hhea },
+        Table { name: "hmtx", data: hmtx },
+        Table { name: "loca", data: loca },
+        Table { name: "maxp", data: maxp },
+        Table { name: "name", data: names(face.family, face.style, axes) },
+        Table { name: "post", data: post }
+    ]
+    if !face.cut.mono { tables.insert(6, Table { name: "kern", data: kerning(codes, face.cut.wide) }) }
+    if !axes.is_empty() {
+        tables.insert(3, Table { name: "gvar", data: changes(glyphs, masters) })
+        tables.insert(3, Table { name: "fvar", data: directions(axes) })
+    }
+    file(tables)
+}
+
+// ---- how letters change
+
+fn directions(axes: Vec(Axis)) !alloc -> Vec(u8) {
+    let out = all16([1, 0, 16, 2, axes.len(), 20, 0, 4 + 4 * axes.len()])
+    for i, a in axes {
+        out.extend(a.tag.bytes())
+        for x in [a.from, a.from, a.to] { four(mut out, x * 65536) }
+        out.extend(all16([0, 256 + i]))
+    }
+    out
+}
+
+/// For every letter and every other end of the font, how far each point moves on the way there.
+fn changes(glyphs: Vec(pen.Glyph), masters: Vec(Master)) !alloc !panic -> Vec(u8) {
+    let ends = masters.map(|m| drawn(m.cut))
+    let data: Vec(u8) = []
+    let starts = [0]
+    for g, glyph in glyphs {
+        let base = places(glyph)
+        let moves: Vec(Vec(i64)) = []
+        let heads: Vec(u8) = []
+        let body: Vec(u8) = []
+        for m, master in masters {
+            // What the simpler masters do already is taken away.
+            let there = places(ends[m][g])
+            assert_eq(there.len(), base.len())
+            let d = there
+            for i, x in base { d[i] -= x }
+            for k in 0..m {
+                if within(masters[k].at, master.at) { for i, x in moves[k] { d[i] -= x } }
+            }
+            moves.push(d)
+            let half = d.len() / 2
+            let piece = [0.to_u8()]
+            piece.extend(packed(d[0..half]))
+            piece.extend(packed(d[half..]))
+            heads.extend(all16([piece.len(), 0xA000]))
+            heads.extend(all16(master.at.map(|x| x * 16384)))
+            body.extend(piece)
+        }
+        data.extend(all16([masters.len(), 4 + heads.len()]))
+        data.extend(heads)
+        data.extend(body)
+        while data.len() % 4 != 0 { data.push(0) }
+        starts.push(data.len())
+    }
+    let axes = masters[0].at.len()
+    let out = all16([1, 0, axes, 0])
+    four(mut out, 20 + 4 * starts.len())
+    out.extend(all16([glyphs.len(), 1]))
+    four(mut out, 20 + 4 * starts.len())
+    for x in starts { four(mut out, x) }
+    out.extend(data)
+    out
+}
+
+fn within(a: Vec(i64), b: Vec(i64)) -> bool {
+    for i, x in a { if x > b[i] { return false } }
+    true
+}
+
+/// All x, then all y. The last four points stand for the width and the height of the letter.
+fn places(g: pen.Glyph) !alloc -> Vec(i64) {
+    let xs: Vec(i64) = []
+    let ys: Vec(i64) = []
+    for o in g.outlines {
+        for p in o {
+            xs.push(round(p.x))
+            ys.push(round(p.y))
+        }
+    }
+    xs.extend([0, round(g.advance), 0, 0])
+    ys.extend([0, 0, 0, 0])
+    xs.extend(ys)
+    xs
+}
+
+/// Runs of up to 64 numbers that take no, one or two bytes.
+fn packed(xs: Vec(i64)) !alloc -> Vec(u8) {
+    let kind = |x: i64| if x == 0 { 0x80 } else if x >= -128 && x < 128 { 0 } else { 0x40 }
+    let out: Vec(u8) = []
+    let i = 0
+    while i < xs.len() {
+        let k = kind(xs[i])
+        let n = 1
+        while n < 64 && i + n < xs.len() && kind(xs[i + n]) == k { n += 1 }
+        out.push((k + n - 1).to_u8())
+        for x in xs[i..i + n] {
+            if k == 0 { out.push(x.wrap_u8()) }
+            if k == 0x40 { two(mut out, x) }
+        }
+        i += n
+    }
+    out
+}
+
+fn sum(data: Vec(u8)) -> i64 {
+    let total = 0
+    let word = 0
+    for i, b in data {
+        word = word * 256 + b.to_i64()
+        if i % 4 == 3 {
+            total = (total + word) % 0x100000000
+            word = 0
+        }
+    }
+    total
+}
+
+fn file(tables: Vec(Table)) !alloc -> Vec(u8) {
+    let n = tables.len()
+    let power = 1
+    let log = 0
+    while power * 2 <= n {
+        power *= 2
+        log += 1
+    }
+    let out = all16([1, 0, n, power * 16, log, (n - power) * 16])
+    let body: Vec(u8) = []
+    let head = 0
+    for t in tables {
+        let data = t.data
+        while data.len() % 4 != 0 { data.push(0) }
+        if t.name == "head" { head = 12 + 16 * n + body.len() }
+        out.extend(t.name.bytes())
+        four(mut out, sum(data))
+        four(mut out, 12 + 16 * n + body.len())
+        four(mut out, t.data.len())
+        body.extend(data)
+    }
+    out.extend(body)
+    let whole = (0xB1B0AFBA - sum(out) + 0x100000000) % 0x100000000
+    for i in 0..4 { out[head + 8 + i] = (whole / [0x1000000, 0x10000, 0x100, 1][i] % 256).to_u8() }
+    out
+}
+
+/// The number of a letter in Unicode.
+fn code(letter: str) !alloc -> i64 {
+    let b = letter.bytes()
+    let n = |i: i64| b[i].to_i64()
+    match b.len() {
+        1 => n(0)
+        2 => (n(0) - 192) * 64 + n(1) - 128
+        3 => (n(0) - 224) * 4096 + (n(1) - 128) * 64 + n(2) - 128
+        _ => 0
+    }
+}
+
+test "codes" {
+    assert_eq(["a", "·", "→"].map(code), [97, 183, 8594])
+}

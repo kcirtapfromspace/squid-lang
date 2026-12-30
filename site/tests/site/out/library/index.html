@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Library · Squid</title>
+<meta name="description" content="Squid standard library by module.">
+<link rel="canonical" href="https://squid-lang.org/library/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"><a href="#servers-and-clients">Servers and clients</a>
+<a href="#data">Data</a>
+<a href="#files-and-system">Files and system</a>
+<a href="#text-and-numbers">Text and numbers</a>
+<a href="#threads">Threads</a>
+</nav>
+<main class="doc"><h1 id="library">Library</h1>
+<h2 id="servers-and-clients">Servers and clients</h2>
+<ul><li><a href="/library/url/"><code>std/url</code></a> — Taking URLs and query strings apart, and putting them together.</li><li><a href="/library/net/"><code>std/net</code></a> — TCP sockets. Copies share the socket, including timeouts and close.</li><li><a href="/library/http/"><code>std/http</code></a> — HTTP and HTTPS clients and a blocking HTTP/1 server.</li><li><a href="/library/ws/"><code>std/ws</code></a> — WebSocket client and server (RFC 6455). Does not offer or accept compression (<code>permessage-deflate</code>).</li></ul>
+<h2 id="data">Data</h2>
+<ul><li><a href="/library/bytes/"><code>std/bytes</code></a> — Hex, base64, and numbers as bytes.</li><li><a href="/library/hash/"><code>std/hash</code></a> — SHA-256, SHA-1, HMAC and CRC-32.</li><li><a href="/library/gzip/"><code>std/gzip</code></a> — Files packed with gzip.</li><li><a href="/library/json/"><code>std/json</code></a> — JSON, from and to your own types or as a tree.</li><li><a href="/library/csv/"><code>std/csv</code></a> — Comma-separated values, as in RFC 4180.</li><li><a href="/library/toml/"><code>std/toml</code></a> — Reads TOML as a JSON tree.</li><li><a href="/library/proto/"><code>std/proto</code></a> — Protocol Buffers, field by field, without generated code.</li><li><a href="/library/sqlite/"><code>std/sqlite</code></a> — SQLite databases, with rows as your own structs.</li><li><a href="/library/postgres/"><code>std/postgres</code></a> — PostgreSQL databases, with pooled connections and rows as your own structs.</li></ul>
+<h2 id="files-and-system">Files and system</h2>
+<ul><li><a href="/library/fs/"><code>std/fs</code></a> — Files and folders.</li><li><a href="/library/env/"><code>std/env</code></a> — Arguments, environment variables and folders of this process.</li><li><a href="/library/proc/"><code>std/proc</code></a> — Running other programs, and stopping this one well.</li><li><a href="/library/io/"><code>std/io</code></a> — Standard input and output, beyond <code>print</code>.</li><li><a href="/library/time/"><code>std/time</code></a> — Clocks, dates and time zones.</li><li><a href="/library/path/"><code>std/path</code></a> — Paths as text. Nothing here looks at the disk.</li><li><a href="/library/log/"><code>std/log</code></a> — Lines with time and level on standard error.</li><li><a href="/library/cli/"><code>std/cli</code></a> — Command lines: options, help text, and what was given.</li></ul>
+<h2 id="text-and-numbers">Text and numbers</h2>
+<ul><li><a href="/library/math/"><code>std/math</code></a> — Constants, and functions of more than one number. The rest are methods: <code>x.sqrt()</code>, <code>x.sin()</code>.</li><li><a href="/library/rand/"><code>std/rand</code></a> — Random numbers, for secrets and for repeatable runs.</li><li><a href="/library/regex/"><code>std/regex</code></a> — Regular expressions. No pattern can hang the program: the time grows with the length of the text times</li><li><a href="/library/html/"><code>std/html</code></a> — Escaping text for HTML, and back.</li><li><a href="/library/core/">Built-ins (core)</a> — What every file can use without an import.</li></ul>
+<h2 id="threads">Threads</h2>
+<ul><li><a href="/library/task/"><code>std/task</code></a> — Threads, and the things they may share: <code>Mutex</code>, <code>Channel</code> and <code>Event</code>. Everything else is copied</li></ul>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

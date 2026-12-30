@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/fs · Squid</title>
+<meta name="description" content="Files and folders.">
+<link rel="canonical" href="https://squid-lang.org/library/fs/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/fs</h1><p>Files and folders.</p>
+<article class="item" id="FsErrorKind"><pre class="sig"><span class="k">enum</span> <span class="t">FsErrorKind</span> {
+    not_found
+    denied
+    exists
+    not_empty
+    is_directory
+    not_directory
+    not_text
+    <span class="m">other</span>(<span class="t">str</span>)
+}</pre><p>The common causes of a filesystem failure.</p>
+</article>
+<article class="item" id="FsError"><pre class="sig"><span class="k">struct</span> <span class="t">FsError</span> {
+    path: <span class="t">str</span>
+    kind: <span class="t">FsErrorKind</span>
+    doing: <span class="t">str</span>
+}</pre><p>The path, cause and attempted operation.</p>
+</article>
+<article class="item" id="FsError.show"><pre class="sig"><span class="k">fn</span> <span class="t">FsError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>A message suitable for a command line.</p>
+</article>
+<article class="item" id="File"><pre class="sig"><span class="k">struct</span> <span class="t">File</span> {
+}</pre><p>Copies share a position. The last copy closes the file.</p>
+</article>
+<article class="item" id="File.read"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">read</span>(self, max: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u8</span>), <span class="t">FsError</span>)</pre><p>Up to max bytes, empty at EOF.</p>
+</article>
+<article class="item" id="File.read_line"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">read_line</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Option</span>(<span class="t">str</span>), <span class="t">FsError</span>)</pre><p>One UTF-8 line without LF or CRLF, or none at EOF.</p>
+</article>
+<article class="item" id="File.write"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">write</span>(self, bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Writes all bytes.</p>
+</article>
+<article class="item" id="File.write_text"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">write_text</span>(self, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Writes UTF-8 without adding a newline.</p>
+</article>
+<article class="item" id="File.seek"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">seek</span>(self, to: <span class="t">i64</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Moves to an absolute byte position.</p>
+</article>
+<article class="item" id="File.sync"><pre class="sig"><span class="k">fn</span> <span class="t">File</span>.<span class="f">sync</span>(self) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Waits for pending writes to reach storage.</p>
+</article>
+<article class="item" id="open"><pre class="sig"><span class="k">fn</span> <span class="f">open</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">File</span>, <span class="t">FsError</span>)</pre><p>Opens for reading.</p>
+</article>
+<article class="item" id="create"><pre class="sig"><span class="k">fn</span> <span class="f">create</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">File</span>, <span class="t">FsError</span>)</pre><p>Opens for writing, discarding old contents.</p>
+</article>
+<article class="item" id="append"><pre class="sig"><span class="k">fn</span> <span class="f">append</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">File</span>, <span class="t">FsError</span>)</pre><p>Opens for writing at the end, creating if needed.</p>
+</article>
+<article class="item" id="read"><pre class="sig"><span class="k">fn</span> <span class="f">read</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">u8</span>), <span class="t">FsError</span>)</pre><p>Reads the whole file.</p>
+</article>
+<article class="item" id="read_text"><pre class="sig"><span class="k">fn</span> <span class="f">read_text</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">str</span>, <span class="t">FsError</span>)</pre><p>Reads the whole file, checking UTF-8.</p>
+</article>
+<article class="item" id="write"><pre class="sig"><span class="k">fn</span> <span class="f">write</span>(path: <span class="t">str</span>, bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Replaces the contents or creates the file.</p>
+</article>
+<article class="item" id="write_text"><pre class="sig"><span class="k">fn</span> <span class="f">write_text</span>(path: <span class="t">str</span>, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Replaces the contents with UTF-8.</p>
+</article>
+<article class="item" id="append_text"><pre class="sig"><span class="k">fn</span> <span class="f">append_text</span>(path: <span class="t">str</span>, text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Adds UTF-8 at the end, creating if needed.</p>
+</article>
+<article class="item" id="write_atomic"><pre class="sig"><span class="k">fn</span> <span class="f">write_atomic</span>(path: <span class="t">str</span>, bytes: <span class="t">Vec</span>(<span class="t">u8</span>)) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>All or nothing: writes and syncs <code>.sq-PID-N</code> beside path, then renames it into place. Permissions that path has already stay. A program that is killed while it writes can leave the file beside it.</p>
+</article>
+<article class="item" id="exists"><pre class="sig"><span class="k">fn</span> <span class="f">exists</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">bool</span></pre><p>Follows symlinks. False on failure.</p>
+</article>
+<article class="item" id="is_file"><pre class="sig"><span class="k">fn</span> <span class="f">is_file</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">bool</span></pre><p>A regular file, following symlinks.</p>
+</article>
+<article class="item" id="is_dir"><pre class="sig"><span class="k">fn</span> <span class="f">is_dir</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">bool</span></pre><p>A directory, following symlinks.</p>
+</article>
+<article class="item" id="size"><pre class="sig"><span class="k">fn</span> <span class="f">size</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">i64</span>, <span class="t">FsError</span>)</pre><p>Size in bytes.</p>
+</article>
+<article class="item" id="modified"><pre class="sig"><span class="k">fn</span> <span class="f">modified</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">f64</span>, <span class="t">FsError</span>)</pre><p>Last modification in Unix seconds.</p>
+</article>
+<article class="item" id="list"><pre class="sig"><span class="k">fn</span> <span class="f">list</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">str</span>), <span class="t">FsError</span>)</pre><p>Sorted names in the directory.</p>
+</article>
+<article class="item" id="walk"><pre class="sig"><span class="k">fn</span> <span class="f">walk</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">Vec</span>(<span class="t">str</span>), <span class="t">FsError</span>)</pre><p>Sorted relative paths of files and links, without descending into links.</p>
+</article>
+<article class="item" id="remove_all"><pre class="sig"><span class="k">fn</span> <span class="f">remove_all</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Removes a file, a link or a tree. Links inside are removed, not followed.</p>
+</article>
+<article class="item" id="make_dir"><pre class="sig"><span class="k">fn</span> <span class="f">make_dir</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Creates missing directories, including parents.</p>
+</article>
+<article class="item" id="remove"><pre class="sig"><span class="k">fn</span> <span class="f">remove</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Removes a file, link or empty directory.</p>
+</article>
+<article class="item" id="rename"><pre class="sig"><span class="k">fn</span> <span class="f">rename</span>(path: <span class="t">str</span>, dest: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Moves path to dest.</p>
+</article>
+<article class="item" id="copy"><pre class="sig"><span class="k">fn</span> <span class="f">copy</span>(path: <span class="t">str</span>, dest: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Copies file contents to dest.</p>
+</article>
+<article class="item" id="symlink"><pre class="sig"><span class="k">fn</span> <span class="f">symlink</span>(path: <span class="t">str</span>, dest: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Creates a link at dest pointing to path.</p>
+</article>
+<article class="item" id="make_executable"><pre class="sig"><span class="k">fn</span> <span class="f">make_executable</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">FsError</span>)</pre><p>Adds owner execute permission.</p>
+</article>
+<article class="item" id="read_link"><pre class="sig"><span class="k">fn</span> <span class="f">read_link</span>(path: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">str</span>, <span class="t">FsError</span>)</pre><p>The target as stored in the symlink.</p>
+</article>
+<article class="item" id="temp_dir"><pre class="sig"><span class="k">fn</span> <span class="f">temp_dir</span>() <span class="e e-alloc">!alloc</span> <span class="e e-fs">!fs</span> -&gt; <span class="t">Result</span>(<span class="t">str</span>, <span class="t">FsError</span>)</pre><p>Creates a private temporary directory.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

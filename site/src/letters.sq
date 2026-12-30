@@ -1,0 +1,143 @@
+//! Loligo, the typeface of squid-lang.org. A letter is not an outline here but the way a pen goes, so that one
+//! description gives every weight and width. `pen.sq` turns ways into outlines, `truetype.sq` outlines into a font.
+//!
+//! A line is `letter sides width way`. The sides say how much air the letter needs left and right: s beside a
+//! straight stem, r beside a curve, d beside a diagonal, o beside an open side. The width is from the first stem
+//! to the last. In the way, x goes from 0 to 100 between them, and y from 0 at the foot to 100 at the height of an x,
+//! or of a capital for letters after `CAPS`. b x c a d t mean that a stroke is cut off there: at the base, the x-height,
+//! the capital height, ascender, descender, and the top of a t; `d50` is half way down to the descender.
+//!   M starts a stroke     L goes straight     C is a curve with two handles
+//!   v is a quarter turn that starts upright, h one that starts level     Z closes     . is a dot
+//!  and  cut off at the lower and the upper edge of a level stroke at 52.
+//!   < after M, or at the end, makes the stroke thin where it leaves or meets another
+
+pub const LETTERS: str = """
+    a or 392 M6 80 C15 93 30 100 50 100 h100 62 L100 b | M100 57 L44 57 h0 28 v42 0 h100 24 <
+    b sr 420 M0 a L0 b | M<0 60 v52 100 h100 50 v52 0 h0 40 <
+    c ro 392 M97 76 C87 92 72 100 54 100 h0 50 v54 0 C72 0 87 8 97 24
+    d rs 420 M100 a L100 b | M<100 60 v48 100 h0 50 v48 0 h100 40 <
+    e ro 412 M2 52 L92 52 | M100 52- v52 100 h0 50 v54 0 C74 0 88 7 97 20
+    f od 218 M106 a100 h36 a72 L36 b | M0 100 L98 100
+    g rs 420 M100 x L100 d38 v50 d100 C32 d100 17 d94 7 d78 | M<100 60 v48 100 h0 50 v48 0 h100 40 <
+    h ss 392 M0 a L0 b | M<0 58 v52 100 h100 60 L100 b
+    i ss 0 M0 x L0 b | .0 a86
+    j os 130 M100 x L100 d50 v30 d100 L-8 d100 | .100 a86
+    k sd 370 M0 a L0 b | M100 x L2 34 | M32 58 L106 b
+    l ss 0 M0 a L0 b
+    m ss 640 M0 x L0 b | M<0 60 v27 100 h50 64 L50 b | M<50 60 v77 100 h100 64 L100 b
+    n ss 392 M0 x L0 b | M<0 58 v52 100 h100 60 L100 b
+    o rr 424 M50 0 h100 50 v50 100 h0 50 v50 0 Z
+    p sr 420 M0 x L0 d | M<0 60 v52 100 h100 50 v52 0 h0 40 <
+    q rs 420 M100 x L100 d | M<100 60 v48 100 h0 50 v48 0 h100 40 <
+    r so 206 M0 x L0 b | M<0 52 v88 99 L104 99
+    s ro 348 M94 80 C84 93 68 100 50 100 C22 100 5 91 5 74 C5 55 28 54 50 50 C74 46 98 44 98 26 C98 8 76 0 50 0 C30 0 14 7 3 21
+    t oo 226 M36 t L36 26 v86 0 L104 0 | M0 100 L104 100
+    u ss 392 M0 x L0 42 v48 0 h100 42 < | M100 x L100 b
+    v dd 420 M0 x L50 b | M100 x L50 b
+    w dd 660 M0 x L25 b | M50 x L25 b | M50 x L75 b | M100 x L75 b
+    x dd 400 M2 x L98 b | M98 x L2 b
+    y dd 420 M0 x L47 3 | M100 x L22 d
+    z oo 340 M2 100 L98 100 | M97 x L3 b | M2 0 L100 0
+    ! ss 0 M0 c L0 34 | .0 b
+    ( os 130 M100 c106 C40 c86 0 c68 0 40 C0 d10 40 d60 100 d92
+    ) so 130 M0 c106 C60 c86 100 c68 100 40 C100 d10 60 d60 0 d92
+    [ so 130 M0 c106 L0 d92 | M0 c106 L100 c106 | M0 d92 L100 d92
+    ] os 130 M100 c106 L100 d92 | M0 c106 L100 c106 | M0 d92 L100 d92
+    { oo 190 M100 c106 L88 c106 h46 c84 L46 74 v-4 48 v46 20 L46 d62 v88 d92 L100 d92
+    } oo 190 M0 c106 L12 c106 h54 c84 L54 74 v104 48 v54 20 L54 d62 v12 d92 L0 d92
+    < oo 400 M96 104 L4 54 | M4 54 L96 4
+    > oo 400 M4 104 L96 54 | M96 54 L4 4
+    / dd 330 M100 c106 L0 d60
+    \\ dd 330 M0 c106 L100 d60
+    | ss 0 M0 a106 L0 d
+    - oo 250 M0 54 L100 54
+    _ oo 480 M0 d40 L100 d40
+    = oo 400 M0 74 L100 74 | M0 34 L100 34
+    + oo 400 M0 54 L100 54 | M50 104 L50 4
+    * oo 300 M50 c104 L50 c56 | M12 c92 L88 c68 | M88 c92 L12 c68
+    ^ oo 360 M4 c62 L50 c104 | M50 c104 L96 c62
+    ~ oo 400 M0 44 C10 66 30 70 50 54 C70 38 90 42 100 64
+    . rr 0 .0 b
+    , rr 0 .0 b | M0 6 L-16 d58
+    : rr 0 .0 b | .0 88
+    ; rr 0 .0 b | M0 6 L-16 d58 | .0 88
+    ' ss 0 M0 c L0 c70
+    " ss 170 M0 c L0 c70 | M100 c L100 c70
+    ` oo 90 M0 c104 L100 c84
+    CAPS
+    A dd 540 M0 b L50 c | M100 b L50 c | M19 30 L81 30
+    B sr 440 M0 c L0 b | M0 100 L46 100 h90 76 v46 53 L0 53 | M46 53 h100 26 v46 0 L0 0
+    C ro 520 M98 78 C88 93 73 100 54 100 h0 50 v54 0 C73 0 88 7 98 22
+    D sr 510 M0 c L0 b | M0 100 L34 100 h100 50 v34 0 L0 0
+    E so 380 M0 c L0 b | M0 100 L102 100 | M0 52 L94 52 | M0 0 L104 0
+    F so 370 M0 c L0 b | M0 100 L104 100 | M0 50 L94 50
+    G ro 540 M96 79 C87 93 72 100 54 100 h0 50 v53 0 h100 34 L100 46+ | M58 46 L92 46
+    H ss 490 M0 c L0 b | M100 c L100 b | M0 52 L100 52
+    I ss 0 M0 c L0 b
+    J os 330 M100 c L100 32 v48 0 C26 0 10 8 0 24
+    K sd 450 M0 c L0 b | M98 c L2 33 | M33 57 L104 b
+    L so 360 M0 c L0 b | M0 0 L106 0
+    M ss 610 M0 c L0 b | M100 c L100 b | M0 c L50 12 | M100 c L50 12
+    N ss 500 M0 c L0 b | M100 c L100 b | M0 c L100 b
+    O rr 580 M50 0 h100 50 v50 100 h0 50 v50 0 Z
+    P sr 430 M0 c L0 b | M0 100 L48 100 h100 72 v48 43 L0 43
+    Q rr 580 M50 0 h100 50 v50 100 h0 50 v50 0 Z | M58 26 L98 -8
+    R sd 440 M0 c L0 b | M0 100 L48 100 h98 73 v48 46 L0 46 | M50 46 L103 b
+    S ro 440 M94 80 C84 93 69 100 50 100 C22 100 4 91 4 75 C4 56 28 54 50 51 C74 47 99 44 99 26 C99 9 76 0 49 0 C29 0 12 7 1 22
+    T oo 490 M0 100 L100 100 | M50 100 L50 b
+    U ss 480 M0 c L0 38 v50 0 h100 38 L100 c
+    V dd 540 M0 c L50 b | M100 c L50 b
+    W dd 830 M0 c L25 b | M50 c L25 b | M50 c L75 b | M100 c L75 b
+    X dd 500 M3 c L97 b | M97 c L3 b
+    Y dd 500 M0 c L50 42 | M100 c L50 42 | M50 46 L50 b
+    Z oo 440 M2 100 L98 100 | M98 c L2 b | M0 0 L102 0
+    0 rr 420 M50 0 h100 50 v50 100 h0 50 v50 0 Z
+    1 oo 300 M66 c L66 b | M66 98 L4 74
+    2 ro 400 M4 76 C10 91 27 100 50 100 h97 73 C97 54 70 40 0 b | M8 0 L104 0
+    3 rr 410 M5 84 C16 94 30 100 48 100 h93 76 v46 53 L30 53 | M46 53 h100 26 v48 0 C28 0 10 7 0 22
+    4 oo 430 M72 c L72 b | M72 c L0 24- | M8 24 L108 24
+    5 rr 410 M94 100 L24 100 | M16 c L10 47- | M12 51 C21 60 34 65 50 65 h100 33 v48 0 C28 0 10 7 0 21
+    6 rr 420 M50 0 h100 32 v50 64 h0 32 v50 0 Z | M92 84 C82 95 68 100 56 100 h0 36
+    7 oo 400 M0 100 L100 100 | M100 c L34 b
+    8 rr 420 M50 53 h94 77 v50 100 h6 77 v50 53 Z | M50 0 h100 26 v50 53 h0 26 v50 0 Z
+    9 rr 420 M50 36 h100 68 v50 100 h0 68 v50 36 Z | M8 16 C18 5 32 0 44 0 h100 64
+    ? ro 360 M4 80 C12 93 26 100 48 100 h100 74 C100 54 48 56 48 32 | .48 b
+    & rd 500 M104 b L20 74 C10 88 18 100 40 100 C64 100 72 82 56 68 C40 55 0 48 0 24 v36 0 C68 0 88 22 94 46
+    % rr 660 M18 52 h36 76 v18 100 h0 76 v18 52 Z | M82 0 h100 24 v82 48 h64 24 v82 0 Z | M76 c L24 b
+    # oo 480 M34 c L18 b | M82 c L66 b | M4 68 L102 68 | M-2 32 L96 32
+    $ ro 420 M94 80 C84 93 69 100 50 100 C22 100 4 91 4 75 C4 56 28 54 50 51 C74 47 99 44 99 26 C99 9 76 0 49 0 C29 0 12 7 1 22 | M50 114 L50 -14
+    @ rr 720 M72 62 v50 76 h27 48 v48 22 h72 48 | M72 74 L72 38 v86 20 h100 52 v50 100 h0 44 v52 -16 C64 -16 74 -13 82 -8
+    – oo 440 M0 38 L100 38
+    — oo 760 M0 38 L100 38
+    … rr 440 .0 b | .50 b | .100 b
+    · rr 0 .0 40
+    × oo 340 M4 72 L96 4 | M96 72 L4 4
+    → oo 560 M0 40 L98 40 | M66 74 L100 40 | M100 40 L66 6
+    ← oo 560 M2 40 L100 40 | M34 74 L0 40 | M0 40 L34 6
+    ↓ oo 420 M50 96 L50 4 | M10 36 L50 0 | M50 0 L90 36
+    “ rr 170 .0 80 | M0 80 L14 102 | .100 80 | M100 80 L114 102
+    ” rr 170 .0 92 | M0 92 L-14 70 | .100 92 | M100 92 L86 70
+    ‘ rr 0 .0 80 | M0 80 L12 102
+    ’ rr 0 .0 92 | M0 92 L-12 70
+"""
+
+/// What is different when all letters are 600 wide.
+pub const MONO: str = """
+    f oo 380 M104 a100 h44 a72 L44 b | M0 100 L98 100
+    i oo 400 M8 100 L50 100 | M50 x L50 b | M0 0 L100 0 | .50 a86
+    j oo 300 M14 100 L90 100 | M90 x L90 d50 v30 d100 L0 d100 | .90 a86
+    l oo 400 M8 a100 L48 a100 | M48 a L48 28 v88 0 L104 0
+    m ss 460 M0 x L0 b | M<0 66 v29 100 h50 70 L50 b | M<50 66 v79 100 h100 70 L100 b
+    r oo 360 M16 x L16 b | M<16 52 v74 100 C88 100 96 96 102 88
+    t oo 390 M34 t L34 26 v80 0 L102 0 | M0 100 L100 100
+    w dd 500 M0 x L22 b | M50 82 L22 b | M50 82 L78 b | M100 x L78 b
+    , rr 0 .0 b | M0 6 L-22 d58
+    CAPS
+    I oo 360 M0 100 L100 100 | M50 100 L50 0 | M0 0 L100 0
+    M ss 440 M0 c L0 b | M100 c L100 b | M0 c L50 42 | M100 c L50 42
+    W dd 500 M0 c L22 b | M50 78 L22 b | M50 78 L78 b | M100 c L78 b
+    0 rr 410 M50 0 h100 50 v50 100 h0 50 v50 0 Z | .50 50
+    1 oo 400 M52 c L52 0 | M52 98 L6 76 | M0 0 L104 0
+    @ rr 470 M74 62 v52 74 h26 48 v50 22 h74 48 | M74 74 L74 38 v88 20 h100 52 v50 100 h0 44 v52 -16 C64 -16 74 -13 82 -8
+    % rr 480 M20 56 h40 78 v20 100 h0 78 v20 56 Z | M80 0 h100 22 v80 44 h60 22 v80 0 Z | M80 c L20 b
+"""

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/toml · Squid</title>
+<meta name="description" content="Reads TOML as a JSON tree.">
+<link rel="canonical" href="https://squid-lang.org/library/toml/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/toml</h1><p>Reads TOML as a JSON tree.</p>
+<article class="item" id="TomlError"><pre class="sig"><span class="k">struct</span> <span class="t">TomlError</span> {
+    line: <span class="t">i64</span>
+    message: <span class="t">str</span>
+}</pre><p>A syntax or redefinition error, with a one-based line number.</p>
+</article>
+<article class="item" id="TomlError.show"><pre class="sig"><span class="k">fn</span> <span class="t">TomlError</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Includes the line number.</p>
+</article>
+<article class="item" id="parse"><pre class="sig"><span class="k">fn</span> <span class="f">parse</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Value</span>, <span class="t">TomlError</span>)</pre><p>Reads TOML as a JSON tree. Dates and times retain their spelling.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/http · Squid</title>
+<meta name="description" content="HTTP and HTTPS clients and a blocking HTTP/1 server.">
+<link rel="canonical" href="https://squid-lang.org/library/http/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/http</h1><p>HTTP and HTTPS clients and a blocking HTTP/1 server.</p>
+<article class="item" id="Header"><pre class="sig"><span class="k">struct</span> <span class="t">Header</span> {
+    name: <span class="t">str</span>
+    value: <span class="t">str</span>
+}</pre><p>A header or query pair. Repeated names keep their order.</p>
+</article>
+<article class="item" id="Request"><pre class="sig"><span class="k">struct</span> <span class="t">Request</span> {
+    url: <span class="t">str</span>
+    method: <span class="t">str</span> = <span class="s">&quot;GET&quot;</span>
+    headers: <span class="t">Vec</span>(<span class="t">Header</span>) = []
+    body: <span class="t">Vec</span>(<span class="t">u8</span>) = []
+    <span class="d">/// Seconds for all of it: connecting, redirects and the whole body.</span>
+    timeout: <span class="t">f64</span> = <span class="n">30.0</span>
+    follow: <span class="t">bool</span> = <span class="k">true</span>
+    max_bytes: <span class="t">i64</span> = <span class="n">67108864</span>
+}</pre><p>A client request. Timeout in seconds, max_bytes after decompression.</p>
+</article>
+<article class="item" id="HttpError"><pre class="sig"><span class="k">struct</span> <span class="t">HttpError</span> {
+    message: <span class="t">str</span>
+    status: <span class="t">i64</span> = <span class="n">0</span>
+}</pre><p>Transport errors have status zero.</p>
+</article>
+<article class="item" id="HttpError.show"><pre class="sig"><span class="k">fn</span> <span class="t">HttpError</span>.<span class="f">show</span>(self) -&gt; <span class="t">str</span></pre><p>The reason the request failed.</p>
+</article>
+<article class="item" id="Response"><pre class="sig"><span class="k">struct</span> <span class="t">Response</span> {
+    status: <span class="t">i64</span>
+    headers: <span class="t">Vec</span>(<span class="t">Header</span>)
+    body: <span class="t">Vec</span>(<span class="t">u8</span>)
+}</pre><p>The final response after redirects.</p>
+</article>
+<article class="item" id="Response.text"><pre class="sig"><span class="k">fn</span> <span class="t">Response</span>.<span class="f">text</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Decodes the body as lossy UTF-8.</p>
+</article>
+<article class="item" id="Response.header"><pre class="sig"><span class="k">fn</span> <span class="t">Response</span>.<span class="f">header</span>(self, name: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>First value, ignoring case.</p>
+</article>
+<article class="item" id="Response.ok_status"><pre class="sig"><span class="k">fn</span> <span class="t">Response</span>.<span class="f">ok_status</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Response</span>, <span class="t">HttpError</span>)</pre><p>Treats 4xx and 5xx as errors.</p>
+</article>
+<article class="item" id="Incoming"><pre class="sig"><span class="k">struct</span> <span class="t">Incoming</span> {
+    method: <span class="t">str</span>
+    raw_path: <span class="t">str</span>
+    path: <span class="t">str</span>
+    query: <span class="t">Vec</span>(<span class="t">Header</span>)
+    headers: <span class="t">Vec</span>(<span class="t">Header</span>)
+    body: <span class="t">Vec</span>(<span class="t">u8</span>)
+}</pre><p>A parsed request. raw_path excludes the query and keeps percent escapes.</p>
+</article>
+<article class="item" id="Incoming.header"><pre class="sig"><span class="k">fn</span> <span class="t">Incoming</span>.<span class="f">header</span>(self, name: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>First value, ignoring case.</p>
+</article>
+<article class="item" id="Incoming.param"><pre class="sig"><span class="k">fn</span> <span class="t">Incoming</span>.<span class="f">param</span>(self, name: <span class="t">str</span>) -&gt; <span class="t">Option</span>(<span class="t">str</span>)</pre><p>First query value, case sensitive.</p>
+</article>
+<article class="item" id="Incoming.segments"><pre class="sig"><span class="k">fn</span> <span class="t">Incoming</span>.<span class="f">segments</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">str</span>)</pre><p>Nonempty path components. An escaped slash stays in its component.</p>
+</article>
+<article class="item" id="Reply"><pre class="sig"><span class="k">struct</span> <span class="t">Reply</span> {
+    status: <span class="t">i64</span>
+    headers: <span class="t">Vec</span>(<span class="t">Header</span>) = []
+    body: <span class="t">Vec</span>(<span class="t">u8</span>) = []
+}</pre><p>A byte response. The server supplies framing and Date.</p>
+</article>
+<article class="item" id="Reply.with_header"><pre class="sig"><span class="k">fn</span> <span class="t">Reply</span>.<span class="f">with_header</span>(self, name: <span class="t">str</span>, value: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Reply</span></pre><p>Adds a header. Invalid names or values cause a 500 response.</p>
+</article>
+<article class="item" id="Server"><pre class="sig"><span class="k">struct</span> <span class="t">Server</span> {
+    host: <span class="t">str</span> = <span class="s">&quot;0.0.0.0&quot;</span>
+    port: <span class="t">i64</span> = <span class="n">8080</span>
+    threads: <span class="t">i64</span> = <span class="n">16</span>
+    max_body: <span class="t">i64</span> = <span class="n">1048576</span>
+    idle: <span class="t">f64</span> = <span class="n">60.0</span>
+}</pre><p>Server settings. idle is in seconds and also limits the time to read a head.</p>
+</article>
+<article class="item" id="Service"><pre class="sig"><span class="k">struct</span> <span class="t">Service</span> {
+}</pre><p>A bound server. Copies share the stop signal.</p>
+</article>
+<article class="item" id="Service.port"><pre class="sig"><span class="k">fn</span> <span class="t">Service</span>.<span class="f">port</span>(self) -&gt; <span class="t">i64</span></pre><p>The bound port.</p>
+</article>
+<article class="item" id="Service.stop"><pre class="sig"><span class="k">fn</span> <span class="t">Service</span>.<span class="f">stop</span>(self) <span class="e e-net">!net</span></pre><p>Requests shutdown. Safe inside a handler.</p>
+</article>
+<article class="item" id="Service.run"><pre class="sig"><span class="k">fn</span> <span class="t">Service</span>.<span class="f">run</span>(self, handler: <span class="k">fn</span>(<span class="t">Incoming</span>) <span class="e e-any">!any</span> -&gt; <span class="t">Reply</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Runs once, calling handler concurrently until stop, SIGINT or SIGTERM. Responses have ten seconds to drain. Handlers must return before their threads can join. Before this, a signal ends the program as usual. After <code>proc.catch_stop</code> it is remembered, and this returns at once.</p>
+</article>
+<article class="item" id="send"><pre class="sig"><span class="k">fn</span> <span class="f">send</span>(req: <span class="t">Request</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Response</span>, <span class="t">HttpError</span>)</pre><p>Sends one request. Only HTTP and HTTPS are allowed, including redirects. A redirect to another host gets your headers too, all but <code>Authorization</code> and <code>Cookie</code>. When one of them is a secret, set <code>follow: false</code>.</p>
+</article>
+<article class="item" id="get"><pre class="sig"><span class="k">fn</span> <span class="f">get</span>(url: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Response</span>, <span class="t">HttpError</span>)</pre><p>GET with the default limits.</p>
+</article>
+<article class="item" id="empty"><pre class="sig"><span class="k">fn</span> <span class="f">empty</span>(status: <span class="t">i64</span>) -&gt; <span class="t">Reply</span></pre><p>No body.</p>
+</article>
+<article class="item" id="text"><pre class="sig"><span class="k">fn</span> <span class="f">text</span>(status: <span class="t">i64</span>, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Reply</span></pre><p>Plain UTF-8.</p>
+</article>
+<article class="item" id="html"><pre class="sig"><span class="k">fn</span> <span class="f">html</span>(status: <span class="t">i64</span>, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Reply</span></pre><p>UTF-8 HTML.</p>
+</article>
+<article class="item" id="json_text"><pre class="sig"><span class="k">fn</span> <span class="f">json_text</span>(status: <span class="t">i64</span>, s: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Reply</span></pre><p>Already encoded JSON.</p>
+</article>
+<article class="item" id="redirect"><pre class="sig"><span class="k">fn</span> <span class="f">redirect</span>(status: <span class="t">i64</span>, to: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Reply</span></pre><p>An empty reply with Location.</p>
+</article>
+<article class="item" id="upgrade"><pre class="sig"><span class="k">fn</span> <span class="f">upgrade</span>(headers: <span class="t">Vec</span>(<span class="t">Header</span>), takeover: handle) -&gt; <span class="t">Reply</span></pre><p>A 101 Switching Protocols reply that hands the connection to a protocol handler. It serves for one connection: whoever gets the same reply again gets a 500.</p>
+</article>
+<article class="item" id="listen"><pre class="sig"><span class="k">fn</span> <span class="f">listen</span>(options: <span class="t">Server</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">Service</span>, <span class="t">NetError</span>)</pre><p>Binds now. Port zero chooses an available port.</p>
+</article>
+<article class="item" id="serve"><pre class="sig"><span class="k">fn</span> <span class="f">serve</span>(options: <span class="t">Server</span>, handler: <span class="k">fn</span>(<span class="t">Incoming</span>) <span class="e e-any">!any</span> -&gt; <span class="t">Reply</span>) <span class="e e-alloc">!alloc</span> <span class="e e-net">!net</span> -&gt; <span class="t">Result</span>(<span class="t">unit</span>, <span class="t">NetError</span>)</pre><p>Binds and runs until interrupted.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

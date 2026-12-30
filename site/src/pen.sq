@@ -1,0 +1,381 @@
+//! Turns the way of a pen into the outline of a letter.
+import "./letters"
+import "./space"
+
+/// One cut of the typeface.
+pub struct Cut {
+    /// How thick an upright stroke is. The letters are 1000 high from the lowest to the highest point.
+    weight: f64 = 82.0
+    /// How much thinner level strokes are.
+    contrast: f64 = 0.14
+    /// How wide the letters are.
+    wide: f64 = 1.0
+    /// How much air there is between them.
+    air: f64 = 1.0
+    /// How round the ends of the strokes are, up to 1.
+    soft: f64 = 0.3
+    /// How far a stroke thins where it leaves a stem.
+    joint: f64 = 0.55
+    /// All letters are 600 wide.
+    mono: bool = false
+}
+
+pub const X_HEIGHT: f64 = 525.0
+pub const CAPITAL: f64 = 705.0
+pub const ASCENDER: f64 = 750.0
+pub const DESCENDER: f64 = -205.0
+const OVERSHOOT: f64 = 10.0
+/// Between a circle (0.55) and a square (1).
+const BEND: f64 = 0.6
+
+pub struct Point { x: f64, y: f64, on: bool }
+pub struct Glyph { letter: str, advance: f64, outlines: Vec(Vec(Point)) = [] }
+
+// ---- reading
+
+struct Knot { at: space.V, cut: Option(f64) = .none, level: bool = false }
+
+enum Piece { line(space.V, space.V), curve(space.V, space.V, space.V, space.V) }
+
+struct Stroke { pieces: Vec(Piece) = [], first: Option(f64) = .none, last: Option(f64) = .none, thin_in: bool = false, thin_out: bool = false, closed: bool = false }
+
+struct Plan { left: f64, wide: f64, hair: f64, capital: bool }
+
+fn number(s: str) -> f64 { s.to_f64() ?? 0.0 }
+
+fn height(p: Plan, s: str) !alloc -> Knot {
+    let y = |top: f64, share: f64| p.hair + (top - 2.0 * p.hair) * share / 100.0
+    let place = |y: f64, share: f64| Knot { at: space.V { x: 0.0, y }, level: share == 0.0 || share == 100.0 }
+    let edge = |y: f64| Knot { at: space.V { x: 0.0, y }, cut: .some(y) }
+    match s {
+        "b" => edge(0.0)
+        "x" => edge(X_HEIGHT)
+        "c" => edge(CAPITAL)
+        "a" => edge(ASCENDER)
+        "d" => edge(DESCENDER)
+        "t" => edge(X_HEIGHT + 145.0)
+        _ => {
+            let share = number(s[1..])
+            match s.byte(0) {
+                'a' => place(y(ASCENDER, share), share)
+                'c' => place(y(CAPITAL, share), share)
+                'd' => place(p.hair + DESCENDER * share / 100.0, share)
+                _ => place(y(if p.capital { CAPITAL } else { X_HEIGHT }, number(s)), number(s))
+            }
+        }
+    }
+}
+
+fn knot(p: Plan, x: str, y: str) !alloc -> Knot {
+    let k = if y.ends_with("-") || y.ends_with("+") {
+        let k = height(p, y[0..y.len() - 1])
+        k.at.y += if y.ends_with("-") { -p.hair } else { p.hair }
+        k.cut = .some(k.at.y)
+        k
+    } else { height(p, y) }
+    k.at.x = p.left + p.wide * number(x) / 100.0
+    k
+}
+
+/// Curves reach a little beyond flat strokes, or they would look smaller.
+fn over(k: Knot) -> space.V {
+    if !k.level { return k.at }
+    space.V { x: k.at.x, y: k.at.y + if k.at.y > 150.0 { OVERSHOOT } else { -OVERSHOOT } }
+}
+
+fn read(p: Plan, way: str) !alloc -> Stroke {
+    let words = way.words()
+    let s = Stroke {}
+    let i = 0
+    let at = Knot { at: space.V { x: 0.0, y: 0.0 } }
+    let straight = false // whether the last piece was a line
+    while i < words.len() {
+        let word = words[i]
+        let next = |k: i64| words[i + k]
+        if word == "Z" { s.closed = true }
+        if word == "<" { s.thin_out = true }
+        if word == "Z" || word == "<" {
+            i += 1
+            continue
+        }
+        let x = word[1..]
+        match word.byte(0) {
+            'M' => {
+                if let .some(rest) = x.strip_prefix("<") {
+                    s.thin_in = true
+                    x = rest
+                }
+                at = knot(p, x, next(1))
+                s.first = at.cut
+                straight = i + 2 < words.len() && next(2).starts_with("L")
+                i += 2
+            }
+            'L' => {
+                let to = knot(p, x, next(1))
+                s.pieces.push(.line(at.at, to.at))
+                s.last = to.cut
+                at = to
+                straight = true
+                i += 2
+            }
+            'C' => {
+                let one = knot(p, x, next(1)).at
+                let two = knot(p, next(2), next(3)).at
+                let to = knot(p, next(4), next(5))
+                let from = if straight { at.at } else { over(at) }
+                s.pieces.push(.curve(from, one.plus(from.minus(at.at)), two.plus(over(to).minus(to.at)), over(to)))
+                s.last = to.cut
+                at = to
+                straight = false
+                i += 6
+            }
+            _ => {
+                let to = knot(p, x, next(1))
+                let from = if straight { at.at } else { over(at) }
+                let end = if i + 2 < words.len() && next(2).starts_with("L") { to.at } else { over(to) }
+                let dx = end.x - from.x
+                let dy = end.y - from.y
+                if word.starts_with("v") {
+                    s.pieces.push(.curve(from, space.V { x: from.x, y: from.y + dy * BEND }, space.V { x: end.x - dx * BEND, y: end.y }, end))
+                } else {
+                    s.pieces.push(.curve(from, space.V { x: from.x + dx * BEND, y: from.y }, space.V { x: end.x, y: end.y - dy * BEND }, end))
+                }
+                s.last = to.cut
+                at = to
+                straight = false
+                i += 2
+            }
+        }
+    }
+    s
+}
+
+// ---- drawing
+
+fn Piece.at(self, t: f64) -> space.V {
+    match self {
+        .line(a, b) => a.toward(b, t)
+        .curve(a, b, c, d) => {
+            let u = 1.0 - t
+            a.times(u * u * u).plus(b.times(3.0 * u * u * t)).plus(c.times(3.0 * u * t * t)).plus(d.times(t * t * t))
+        }
+    }
+}
+
+fn Piece.speed(self, t: f64) -> space.V {
+    match self {
+        .line(a, b) => b.minus(a)
+        .curve(a, b, c, d) => {
+            let u = 1.0 - t
+            b.minus(a).times(3.0 * u * u).plus(c.minus(b).times(6.0 * u * t)).plus(d.minus(c).times(3.0 * t * t))
+        }
+    }
+}
+
+/// How sharply it turns: more than 0 to the left.
+fn Piece.bend(self, t: f64) -> f64 {
+    match self {
+        .line(_, _) => 0.0
+        .curve(a, b, c, d) => {
+            let v = self.speed(t)
+            let w = c.minus(b.times(2.0)).plus(a).times(6.0 * (1.0 - t)).plus(d.minus(c.times(2.0)).plus(b).times(6.0 * t))
+            (v.x * w.y - v.y * w.x) / (v.length().pow(3.0) + 1e-6)
+        }
+    }
+}
+
+/// The edge of a stroke beside a place on its way. `side` is 1 on the left and -1 on the right.
+fn rim(s: Stroke, cut: Cut, i: i64, t: f64, side: f64) -> space.V {
+    let piece = s.pieces[i]
+    let v = piece.speed(space.clamp(t, 0.001, 0.999)).unit()
+    let half = cut.weight * 0.5 * (1.0 - cut.contrast * v.x * v.x)
+    if s.thin_in && i == 0 { half *= space.mix(cut.joint, 1.0, space.smooth(0.0, 0.9, t)) }
+    if s.thin_out && i == s.pieces.len() - 1 { half *= space.mix(cut.joint, 1.0, space.smooth(0.0, 0.9, 1.0 - t)) }
+    let bend = piece.bend(t) * side
+    if bend > 0.0 { half = min(half, 0.85 / bend) }
+    piece.at(t).plus(space.V { x: -v.y, y: v.x }.times(half * side))
+}
+
+fn rim_speed(s: Stroke, cut: Cut, i: i64, t: f64, side: f64) -> space.V {
+    let a = space.clamp(t - 0.004, 0.0, 1.0)
+    rim(s, cut, i, a + 0.004, side).minus(rim(s, cut, i, a, side))
+}
+
+/// One side of a stroke as straight lines and simple curves.
+fn edge(s: Stroke, cut: Cut, side: f64) !alloc -> Vec(Point) {
+    let out: Vec(Point) = []
+    for i, piece in s.pieces {
+        let steps = match piece { .line(_, _) => 1, .curve(_, _, _, _) => 6 }
+        for k in 0..steps {
+            let t = k.to_f64() / steps.to_f64()
+            let a = rim(s, cut, i, t, side)
+            out.push(Point { x: a.x, y: a.y, on: true })
+            if steps == 1 { continue }
+            let next = (k + 1).to_f64() / steps.to_f64()
+            let b = rim(s, cut, i, next, side)
+            let c = meet(a, rim_speed(s, cut, i, t, side), b, rim_speed(s, cut, i, next, side))
+            out.push(Point { x: c.x, y: c.y, on: false })
+        }
+    }
+    let end = rim(s, cut, s.pieces.len() - 1, 1.0, side)
+    out.push(Point { x: end.x, y: end.y, on: true })
+    out
+}
+
+/// Where the lines through `a` and `b` meet, or half way if they hardly do.
+fn meet(a: space.V, v: space.V, b: space.V, w: space.V) -> space.V {
+    let d = v.x * w.y - v.y * w.x
+    let half = a.toward(b, 0.5)
+    if d.abs() < 1e-3 * v.length() * w.length() { return half }
+    let t = ((b.x - a.x) * w.y - (b.y - a.y) * w.x) / d
+    let c = a.plus(v.times(t))
+    if c.minus(half).length() > b.minus(a).length() { half } else { c }
+}
+
+/// Moves the end of an edge along the stroke to the height where the letter is cut off.
+fn trim(p: Point, v: space.V, y: Option(f64)) -> Point {
+    let .some(y) = y else { return p }
+    if v.y.abs() < 1e-6 { return p }
+    Point { x: p.x + v.x * (y - p.y) / v.y, y, on: true }
+}
+
+/// Rounds the corners at the ends of a stroke. Every cut of the typeface gets the same number of points, so
+/// that one can turn into the other.
+fn soften(points: Vec(Point), corners: Vec(i64), r: f64) !alloc -> Vec(Point) {
+    let n = points.len()
+    let out: Vec(Point) = []
+    for i, p in points {
+        if !corners.contains(i) {
+            out.push(p)
+            continue
+        }
+        let a = points[(i + n - 1) % n]
+        let b = points[(i + 1) % n]
+        let one = space.V { x: a.x - p.x, y: a.y - p.y }
+        let two = space.V { x: b.x - p.x, y: b.y - p.y }
+        let p1 = one.unit().times(min(r, one.length() * 0.48))
+        let p2 = two.unit().times(min(r, two.length() * 0.48))
+        out.push(Point { x: p.x + p1.x, y: p.y + p1.y, on: true })
+        out.push(Point { x: p.x, y: p.y, on: false })
+        out.push(Point { x: p.x + p2.x, y: p.y + p2.y, on: true })
+    }
+    out
+}
+
+fn area(points: Vec(Point)) -> f64 {
+    let sum = 0.0
+    for i, p in points {
+        let q = points[(i + 1) % points.len()]
+        sum += p.x * q.y - q.x * p.y
+    }
+    sum * 0.5
+}
+
+/// Fonts fill what lies to the right of an outline.
+fn turned(points: Vec(Point), clockwise: bool) !alloc -> Vec(Point) {
+    let p = points
+    if (area(p) < 0.0) != clockwise { p.reverse() }
+    p
+}
+
+fn ink(s: Stroke, cut: Cut) !alloc -> Vec(Vec(Point)) {
+    let left = edge(s, cut, 1.0)
+    let right = edge(s, cut, -1.0)
+    if s.closed {
+        let _ = left.pop()
+        let _ = right.pop()
+        let out = if area(left).abs() > area(right).abs() { [left, right] } else { [right, left] }
+        return [turned(out[0], true), turned(out[1], false)]
+    }
+    let from = s.pieces[0].speed(0.001)
+    let to = s.pieces[s.pieces.len() - 1].speed(0.999)
+    left[0] = trim(left[0], from, s.first)
+    right[0] = trim(right[0], from, s.first)
+    let n = left.len() - 1
+    left[n] = trim(left[n], to, s.last)
+    right[n] = trim(right[n], to, s.last)
+    right.reverse()
+    left.extend(right)
+    [turned(soften(left, [0, n, n + 1, 2 * n + 1], cut.weight * 0.5 * cut.soft), true)]
+}
+
+fn dot(at: space.V, r: f64) !alloc -> Vec(Point) {
+    let out: Vec(Point) = []
+    for i in 0..16 {
+        let a = i.to_f64() * 0.39269908169872414
+        let far = if i % 2 == 0 { r } else { r / 0.9238795325112867 }
+        out.push(Point { x: at.x + far * a.cos(), y: at.y + far * a.sin(), on: i % 2 == 0 })
+    }
+    turned(out, true)
+}
+
+fn air(side: u8, cut: Cut) -> f64 {
+    let more = cut.weight - 82.0
+    cut.air * match side { 's' => 74.0 - 0.2 * more, 'r' => 44.0 - 0.14 * more, 'd' => 12.0 - 0.02 * more, _ => 34.0 - 0.1 * more }
+}
+
+/// Reads and draws all letters.
+pub fn draw(cut: Cut) !alloc -> Vec(Glyph) {
+    let out: Vec(Glyph) = []
+    let own = if cut.mono { lines(letters.MONO) } else { [] }
+    for line in lines(letters.LETTERS) {
+        let letter = line.text[0..line.text.find(" ") ?? 1]
+        let special = own.find(|x| x.text.starts_with("${letter} "))
+        out.push(glyph(special ?? line, cut))
+    }
+    out
+}
+
+struct Line { text: str, capital: bool }
+
+fn lines(text: str) !alloc -> Vec(Line) {
+    let out: Vec(Line) = []
+    let capital = false
+    for line in text.lines() {
+        if line.trim() == "CAPS" { capital = true } else if line.trim() != "" { out.push(Line { text: line.trim(), capital }) }
+    }
+    out
+}
+
+fn glyph(line: Line, cut: Cut) !alloc -> Glyph {
+    let letter = line.text[0..line.text.find(" ") ?? 1]
+    let rest = line.text[letter.len() + 1..]
+    let sides = rest[0..2]
+    let after = rest[3..]
+    let space_at = after.find(" ") ?? after.len()
+    let units = number(after[0..space_at])
+    let more = (cut.weight - 82.0) * 0.32 * min(1.0, units / 240.0)
+    let left = air(sides.byte(0), cut)
+    let right = air(sides.byte(1), cut)
+    let wide = units * cut.wide + more
+    let advance = left + right + wide + cut.weight
+    if cut.mono {
+        wide = min(units * 0.98 + more, 600.0 - cut.weight - 84.0)
+        advance = 600.0
+        left = (600.0 - wide - cut.weight) * 0.5 + if units > 200.0 { (air(sides.byte(0), cut) - air(sides.byte(1), cut)) * 0.35 } else { 0.0 }
+    }
+    let plan = Plan { left: left + cut.weight * 0.5, wide, hair: cut.weight * 0.5 * (1.0 - cut.contrast), capital: line.capital }
+    let g = Glyph { letter, advance }
+    for way in after[space_at + 1..].split(" | ") {
+        if let .some(place) = way.strip_prefix(".") {
+            let words = place.words()
+            let k = knot(plan, words[0], words[1])
+            let r = cut.weight * 0.6
+            if k.cut.is_some() { k.at.y = r - 4.0 } else if words[1] == "a86" { k.at.y = X_HEIGHT + 46.0 + r }
+            g.outlines.push(dot(k.at, r))
+        } else { g.outlines.extend(ink(read(plan, way), cut)) }
+    }
+    g
+}
+
+test "every letter has an outline" {
+    for cut in [Cut {}, Cut { weight: 190.0, wide: 1.4 }, Cut { mono: true }] {
+        let all = draw(cut)
+        assert(all.len() > 100)
+        for g in all {
+            assert(g.outlines.len() > 0)
+            assert(g.advance > 100.0)
+            for o in g.outlines { assert(o.len() >= 4) }
+        }
+    }
+}

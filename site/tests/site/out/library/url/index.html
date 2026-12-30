@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/url · Squid</title>
+<meta name="description" content="Taking URLs and query strings apart, and putting them together.">
+<link rel="canonical" href="https://squid-lang.org/library/url/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/url</h1><p>Taking URLs and query strings apart, and putting them together.</p>
+<article class="item" id="Param"><pre class="sig"><span class="k">struct</span> <span class="t">Param</span> {
+    name: <span class="t">str</span>
+    value: <span class="t">str</span>
+}</pre><p>One query entry. Repeated names keep their order.</p>
+</article>
+<article class="item" id="Url"><pre class="sig"><span class="k">struct</span> <span class="t">Url</span> {
+    scheme: <span class="t">str</span>
+    host: <span class="t">str</span>
+    port: <span class="t">Option</span>(<span class="t">i64</span>) = .<span class="v">none</span>
+    path: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+    query: <span class="t">Vec</span>(<span class="t">Param</span>) = []
+    fragment: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+}</pre><p>A hierarchical URL. Host includes IPv6 brackets. Path and fragment retain escapes.</p>
+</article>
+<article class="item" id="Url.show"><pre class="sig"><span class="k">fn</span> <span class="t">Url</span>.<span class="f">show</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Formats the URL with a normalized query.</p>
+</article>
+<article class="item" id="encode"><pre class="sig"><span class="k">fn</span> <span class="f">encode</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Percent-encodes a UTF-8 component. Space becomes %20.</p>
+</article>
+<article class="item" id="decode"><pre class="sig"><span class="k">fn</span> <span class="f">decode</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">str</span>, <span class="t">Error</span>)</pre><p>Decodes percent escapes as UTF-8. A literal plus stays a plus.</p>
+</article>
+<article class="item" id="parse_query"><pre class="sig"><span class="k">fn</span> <span class="f">parse_query</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Vec</span>(<span class="t">Param</span>)</pre><p>Splits on &amp; and the first =. Plus means space. Invalid components stay escaped.</p>
+</article>
+<article class="item" id="build_query"><pre class="sig"><span class="k">fn</span> <span class="f">build_query</span>(query: <span class="t">Vec</span>(<span class="t">Param</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Joins encoded pairs without a leading question mark.</p>
+</article>
+<article class="item" id="parse"><pre class="sig"><span class="k">fn</span> <span class="f">parse</span>(text: <span class="t">str</span>) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Url</span>, <span class="t">Error</span>)</pre><p>Parses scheme://host[:port] URLs without user information.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

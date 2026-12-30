@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>std/cli · Squid</title>
+<meta name="description" content="Command lines: options, help text, and what was given.">
+<link rel="canonical" href="https://squid-lang.org/library/cli/">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/docs.css">
+</head>
+<body>
+<header class="top">
+<a href="/">Squid</a>
+<nav aria-label="Main">
+<a href="/guide/">Guide</a>
+<a href="/library/" aria-current="page">Library</a>
+<a href="/compare/">Compare</a>
+<a href="https://github.com/kcirtapfromspace/squid-lang">GitHub</a>
+</nav>
+</header>
+<nav class="toc" aria-label="On this page"></nav>
+<main class="doc"><h1>std/cli</h1><p>Command lines: options, help text, and what was given.</p>
+<article class="item" id="Arg"><pre class="sig"><span class="k">struct</span> <span class="t">Arg</span> {
+    name: <span class="t">str</span>
+    short: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+    value: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+    help: <span class="t">str</span> = <span class="s">&quot;&quot;</span>
+}</pre><p>A flag unless value names the argument it takes. Give names without dashes.</p>
+</article>
+<article class="item" id="Parser"><pre class="sig"><span class="k">struct</span> <span class="t">Parser</span> {
+    usage: <span class="t">str</span>
+    options: <span class="t">Vec</span>(<span class="t">Arg</span>) = []
+}</pre><p>Usage line and accepted switches. --help and -h are built in.</p>
+</article>
+<article class="item" id="Parser.help"><pre class="sig"><span class="k">fn</span> <span class="t">Parser</span>.<span class="f">help</span>(self) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">str</span></pre><p>Usage followed by the available switches.</p>
+</article>
+<article class="item" id="Parser.parse"><pre class="sig"><span class="k">fn</span> <span class="t">Parser</span>.<span class="f">parse</span>(self, argv: <span class="t">Vec</span>(<span class="t">str</span>)) <span class="e e-alloc">!alloc</span> -&gt; <span class="t">Result</span>(<span class="t">Args</span>, <span class="t">Error</span>)</pre><p>Parses arguments after the program name. Stop at --help, or use -- to end option parsing.</p>
+</article>
+<article class="item" id="Args"><pre class="sig"><span class="k">struct</span> <span class="t">Args</span> {
+    options: <span class="t">HashMap</span>(<span class="t">str</span>, <span class="t">str</span>) = <span class="t">HashMap</span>.<span class="m">new</span>()
+    positionals: <span class="t">Vec</span>(<span class="t">str</span>) = []
+    help: <span class="t">bool</span> = <span class="k">false</span>
+}</pre><p>Keys are long names. Flags have the value &quot;true&quot;.</p>
+</article>
+</main>
+<footer class="foot"><a href="/">Squid</a> · <a href="/llms.txt">For coding agents</a></footer>
+</body>
+</html>

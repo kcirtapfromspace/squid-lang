@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://squid-lang.org/</loc></url>
+<url><loc>https://squid-lang.org/guide/</loc></url>
+<url><loc>https://squid-lang.org/compare/</loc></url>
+<url><loc>https://squid-lang.org/library/fs/</loc></url>
+<url><loc>https://squid-lang.org/library/env/</loc></url>
+<url><loc>https://squid-lang.org/library/proc/</loc></url>
+<url><loc>https://squid-lang.org/library/io/</loc></url>
+<url><loc>https://squid-lang.org/library/time/</loc></url>
+<url><loc>https://squid-lang.org/library/math/</loc></url>
+<url><loc>https://squid-lang.org/library/rand/</loc></url>
+<url><loc>https://squid-lang.org/library/path/</loc></url>
+<url><loc>https://squid-lang.org/library/bytes/</loc></url>
+<url><loc>https://squid-lang.org/library/hash/</loc></url>
+<url><loc>https://squid-lang.org/library/log/</loc></url>
+<url><loc>https://squid-lang.org/library/gzip/</loc></url>
+<url><loc>https://squid-lang.org/library/json/</loc></url>
+<url><loc>https://squid-lang.org/library/csv/</loc></url>
+<url><loc>https://squid-lang.org/library/toml/</loc></url>
+<url><loc>https://squid-lang.org/library/proto/</loc></url>
+<url><loc>https://squid-lang.org/library/url/</loc></url>
+<url><loc>https://squid-lang.org/library/regex/</loc></url>
+<url><loc>https://squid-lang.org/library/net/</loc></url>
+<url><loc>https://squid-lang.org/library/http/</loc></url>
+<url><loc>https://squid-lang.org/library/ws/</loc></url>
+<url><loc>https://squid-lang.org/library/sqlite/</loc></url>
+<url><loc>https://squid-lang.org/library/postgres/</loc></url>
+<url><loc>https://squid-lang.org/library/task/</loc></url>
+<url><loc>https://squid-lang.org/library/html/</loc></url>
+<url><loc>https://squid-lang.org/library/cli/</loc></url>
+<url><loc>https://squid-lang.org/library/core/</loc></url>
+<url><loc>https://squid-lang.org/library/</loc></url>
+</urlset>
