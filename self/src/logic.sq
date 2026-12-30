@@ -1,0 +1,819 @@
+//! What proofs are made of: terms, facts, and the kernel that goes through a proof step by step.
+//!
+//! A term is stored once and has a number, like a type. Integers are those of mathematics, without an end.
+//! Sums have one form only, and so have statements: `a <= b` and `!(b < a)` are the same term. Whoever looks
+//! for a proof (solve.sq) is not trusted; `Terms.refutes` is, together with the functions here that build terms,
+//! and with prove.sq, which says what has to be shown.
+
+const MOST: i64 = 9223372036854775807
+const LEAST: i64 = -9223372036854775807 - 1
+
+pub enum Sort { number, truth, other }
+
+pub struct Part { atom: i64, by: i64 }
+
+pub enum Term {
+    number(i64)
+    /// base + the sum of by * atom, at least one, by atom. No atom is a sum or a number itself.
+    sum(i64, Vec(Part))
+    /// Nothing is known of it but what the facts say.
+    unknown(i64, Sort)
+    app(Op, Vec(i64), Sort)
+}
+
+pub enum Op {
+    /// 2^62. Limits of 64 bits are written with it, so that no number here needs more than 64 bits.
+    half
+
+    // Statements
+    yes
+    no
+    /// The number is not negative.
+    natural
+    /// The number is 0.
+    zero
+    /// For what is neither number nor truth. The term with the lower number comes first.
+    same
+    not
+    both
+    either
+
+    // Numbers
+    times
+    quotient
+    remainder
+    /// The bits that both have.
+    masked
+    /// To the right.
+    shifted
+    /// A sum or product whose factors would not fit into 64 bits.
+    large
+
+    // Lists and text
+    length
+    item
+    /// One element more.
+    pushed
+    /// list, index, element
+    put
+    /// list, from, to
+    slice
+    /// All elements.
+    list
+    /// length, element
+    filled
+    joined
+    text(str)
+
+    // Structs and enums
+    make
+    field(i64)
+    /// struct, new value of the field
+    with(i64)
+    variant(i64)
+    tag
+    /// variant, which of its values
+    payload(i64, i64)
+
+    /// What a function without effects gives for these arguments.
+    call(i64)
+}
+
+pub struct Terms {
+    list: Vec(Term) = []
+    index: HashMap(Term, i64) = HashMap.new()
+    /// For messages: what the unknowns are called.
+    names: Vec(str) = []
+}
+
+/// A sum on its way.
+struct Sum { base: i64 = 0, parts: Vec(Part) = [] }
+
+// ---- integers that do not trap
+
+fn add(a: i64, b: i64) -> Option(i64) {
+    if b >= 0 && a > MOST - b || b < 0 && a < LEAST - b { return .none }
+    .some(a + b)
+}
+
+fn times(a: i64, b: i64) -> Option(i64) {
+    if a == 0 || b == 0 { return .some(0) }
+    if a == LEAST || b == LEAST || a.abs() > MOST / b.abs() { return .none }
+    .some(a * b)
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    let a = a.abs()
+    let b = b.abs()
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+/// Rounded down, also below 0.
+fn floor(a: i64, d: i64) -> i64 {
+    let q = a / d
+    if a % d < 0 { q - 1 } else { q }
+}
+
+// ---- terms
+
+pub fn Terms.get(mut self, t: Term) !alloc -> i64 {
+    if let .some(i) = self.index.get(t) { return i }
+    let i = self.list.len()
+    self.list.push(t)
+    self.index[t] = i
+    i
+}
+
+pub fn Terms.sort(self, t: i64) -> Sort {
+    match self.list[t] {
+        .number(_) => .number
+        .sum(_, _) => .number
+        .unknown(_, s) => s
+        .app(_, _, s) => s
+    }
+}
+
+pub fn Terms.number(mut self, n: i64) !alloc -> i64 { self.get(.number(n)) }
+
+pub fn Terms.unknown(mut self, name: str, sort: Sort) !alloc -> i64 {
+    self.names.push(name)
+    self.get(.unknown(self.names.len() - 1, sort))
+}
+
+pub fn Terms.app(mut self, op: Op, args: Vec(i64), sort: Sort) !alloc -> i64 { self.get(.app(op, args, sort)) }
+
+fn Terms.as_sum(self, t: i64) !alloc -> Sum {
+    match self.list[t] {
+        .number(n) => Sum { base: n }
+        .sum(base, parts) => Sum { base, parts }
+        _ => Sum { parts: [Part { atom: t, by: 1 }] }
+    }
+}
+
+fn Terms.of_sum(mut self, s: Sum) !alloc -> i64 {
+    if s.parts.is_empty() { return self.number(s.base) }
+    if s.base == 0 && s.parts.len() == 1 && s.parts[0].by == 1 { return s.parts[0].atom }
+    self.get(.sum(s.base, s.parts))
+}
+
+/// a + by * b, or nothing if a number gets too large.
+fn Sum.plus(self, b: Sum, by: i64) !alloc -> Option(Sum) {
+    let out = Sum { base: add(self.base, times(b.base, by)?)? }
+    let i = 0
+    let j = 0
+    while i < self.parts.len() || j < b.parts.len() {
+        let x = self.parts.get(i)
+        let y = b.parts.get(j)
+        let first = x.map(|p| p.atom) ?? MOST
+        let second = y.map(|p| p.atom) ?? MOST
+        let sum = 0
+        if first <= second {
+            sum = self.parts[i].by
+            i += 1
+        }
+        if second <= first {
+            sum = add(sum, times(b.parts[j].by, by)?)?
+            j += 1
+        }
+        if sum != 0 { out.parts.push(Part { atom: min(first, second), by: sum }) }
+    }
+    .some(out)
+}
+
+pub fn Terms.plus(mut self, a: i64, b: i64, by: i64) !alloc -> i64 {
+    if let .some(s) = self.as_sum(a).plus(self.as_sum(b), by) { return self.of_sum(s) }
+    let factor = self.number(by)
+    self.app(.large, [a, b, factor], .number)
+}
+
+pub fn Terms.add(mut self, a: i64, b: i64) !alloc -> i64 { self.plus(a, b, 1) }
+pub fn Terms.sub(mut self, a: i64, b: i64) !alloc -> i64 { self.plus(a, b, -1) }
+
+pub fn Terms.mul(mut self, a: i64, b: i64) !alloc -> i64 {
+    let none = self.number(0)
+    if let .number(n) = self.list[b] { return self.plus(none, a, n) }
+    if let .number(n) = self.list[a] { return self.plus(none, b, n) }
+    self.app(.times, [min(a, b), max(a, b)], .number)
+}
+
+/// 2^62 * n + rest
+pub fn Terms.wide(mut self, n: i64, rest: i64) !alloc -> i64 {
+    let h = self.app(.half, [], .number)
+    let base = self.number(rest)
+    self.plus(base, h, n)
+}
+
+// ---- statements
+
+pub fn Terms.yes(mut self) !alloc -> i64 { self.app(.yes, [], .truth) }
+pub fn Terms.no(mut self) !alloc -> i64 { self.app(.no, [], .truth) }
+
+fn common(s: Sum) -> i64 { s.parts.fold(0, |g, p| gcd(g, p.by)) }
+
+/// `t >= 0`. Among integers, 2x + 1 >= 0 says the same as x >= 0.
+pub fn Terms.natural(mut self, t: i64) !alloc -> i64 {
+    let s = self.as_sum(t)
+    if s.parts.is_empty() { return if s.base >= 0 { self.yes() } else { self.no() } }
+    let g = common(s)
+    // The lowest number of all has no opposite.
+    if g > 1 { s = Sum { base: floor(s.base, g), parts: s.parts.map(|p| Part { atom: p.atom, by: p.by / g }) } }
+    let t = self.of_sum(s)
+    self.app(.natural, [t], .truth)
+}
+
+/// `t == 0`
+fn Terms.zero(mut self, t: i64) !alloc -> i64 {
+    let s = self.as_sum(t)
+    if s.parts.is_empty() { return if s.base == 0 { self.yes() } else { self.no() } }
+    let g = common(s)
+    if g <= 0 || s.base == LEAST { return self.app(.zero, [t], .truth) }
+    if s.base % g != 0 { return self.no() }
+    if s.parts[0].by < 0 { g = -g }
+    let t = self.of_sum(Sum { base: s.base / g, parts: s.parts.map(|p| Part { atom: p.atom, by: p.by / g }) })
+    self.app(.zero, [t], .truth)
+}
+
+pub fn Terms.at_most(mut self, a: i64, b: i64) !alloc -> i64 {
+    let d = self.sub(b, a)
+    self.natural(d)
+}
+
+pub fn Terms.below(mut self, a: i64, b: i64) !alloc -> i64 {
+    let one = self.number(1)
+    let d = self.sub(b, a)
+    d = self.sub(d, one)
+    self.natural(d)
+}
+
+pub fn Terms.equal(mut self, a: i64, b: i64) !alloc -> i64 {
+    if a == b { return self.yes() }
+    match self.sort(a) {
+        .number => {
+            let d = self.sub(a, b)
+            return self.zero(d)
+        }
+        .truth => {
+            let not_a = self.not(a)
+            let not_b = self.not(b)
+            let one = self.both(a, b)
+            let other = self.both(not_a, not_b)
+            return self.either(one, other)
+        }
+        .other => {}
+    }
+    if let .app(f, xs, _) = self.list[a] && let .app(g, ys, _) = self.list[b] {
+        match f {
+            .text(_) => if let .text(_) = g { return self.no() }
+            .make => if g == .make { return self.all_equal(xs, ys) }
+            .list => if g == .list { return if xs.len() == ys.len() { self.all_equal(xs, ys) } else { self.no() } }
+            .variant(v) => if let .variant(w) = g { return if v == w { self.all_equal(xs, ys) } else { self.no() } }
+            _ => {}
+        }
+    }
+    self.app(.same, [min(a, b), max(a, b)], .truth)
+}
+
+fn Terms.all_equal(mut self, xs: Vec(i64), ys: Vec(i64)) !alloc -> i64 {
+    let out = self.yes()
+    for i, x in xs {
+        let e = self.equal(x, ys[i])
+        out = self.both(out, e)
+    }
+    out
+}
+
+pub fn Terms.not(mut self, f: i64) !alloc -> i64 {
+    if let .app(op, xs, _) = self.list[f] {
+        match op {
+            .yes => return self.no()
+            .no => return self.yes()
+            .not => return xs[0]
+            .natural => {
+                // Not t >= 0: 0 - t - 1 >= 0
+                let one = self.number(-1)
+                if let .some(s) = self.as_sum(one).plus(self.as_sum(xs[0]), -1) {
+                    let t = self.of_sum(s)
+                    return self.natural(t)
+                }
+            }
+            .both => {
+                let a = self.not(xs[0])
+                let b = self.not(xs[1])
+                return self.either(a, b)
+            }
+            .either => {
+                let a = self.not(xs[0])
+                let b = self.not(xs[1])
+                return self.both(a, b)
+            }
+            _ => {}
+        }
+    }
+    self.app(.not, [f], .truth)
+}
+
+pub fn Terms.both(mut self, a: i64, b: i64) !alloc -> i64 {
+    let yes = self.yes()
+    let no = self.no()
+    if a == no || b == no { return no }
+    if a == yes || a == b { return b }
+    if b == yes { return a }
+    self.app(.both, [a, b], .truth)
+}
+
+pub fn Terms.either(mut self, a: i64, b: i64) !alloc -> i64 {
+    let yes = self.yes()
+    let no = self.no()
+    if a == yes || b == yes { return yes }
+    if a == no || a == b { return b }
+    if b == no { return a }
+    self.app(.either, [a, b], .truth)
+}
+
+pub fn Terms.implies(mut self, a: i64, b: i64) !alloc -> i64 {
+    let n = self.not(a)
+    self.either(n, b)
+}
+
+// ---- lists, structs and enums
+
+pub fn Terms.length(mut self, xs: i64) !alloc -> i64 {
+    if let .app(op, args, _) = self.list[xs] {
+        match op {
+            .pushed => {
+                let n = self.length(args[0])
+                let one = self.number(1)
+                return self.add(n, one)
+            }
+            .put => return self.length(args[0])
+            // Whoever makes a slice has shown 0 <= from <= to <= length before.
+            .slice => return self.sub(args[2], args[1])
+            .list => return self.number(args.len())
+            .filled => return args[0]
+            .joined => {
+                let a = self.length(args[0])
+                let b = self.length(args[1])
+                return self.add(a, b)
+            }
+            .text(s) => return self.number(s.len())
+            _ => {}
+        }
+    }
+    self.app(.length, [xs], .number)
+}
+
+pub fn Terms.item(mut self, xs: i64, i: i64, sort: Sort) !alloc -> i64 {
+    if let .app(op, args, _) = self.list[xs] {
+        match op {
+            .list => if let .number(n) = self.list[i] && n >= 0 && n < args.len() { return args[n] }
+            .pushed => if self.length(args[0]) == i { return args[1] }
+            .put => if args[1] == i { return args[2] }
+            _ => {}
+        }
+    }
+    self.app(.item, [xs, i], sort)
+}
+
+pub fn Terms.field(mut self, s: i64, i: i64, sort: Sort) !alloc -> i64 {
+    if let .app(op, args, _) = self.list[s] {
+        match op {
+            .make => return args[i]
+            .with(j) => return if i == j { args[1] } else { self.field(args[0], i, sort) }
+            _ => {}
+        }
+    }
+    self.app(.field(i), [s], sort)
+}
+
+pub fn Terms.with(mut self, s: i64, i: i64, x: i64) !alloc -> i64 {
+    if let .app(.make, args, _) = self.list[s] {
+        let now = args
+        now[i] = x
+        return self.app(.make, now, .other)
+    }
+    self.app(.with(i), [s, x], .other)
+}
+
+pub fn Terms.tag(mut self, e: i64) !alloc -> i64 {
+    if let .app(.variant(v), _, _) = self.list[e] { return self.number(v) }
+    self.app(.tag, [e], .number)
+}
+
+pub fn Terms.payload(mut self, e: i64, v: i64, i: i64, sort: Sort) !alloc -> i64 {
+    if let .app(.variant(w), args, _) = self.list[e] && v == w { return args[i] }
+    self.app(.payload(v, i), [e], sort)
+}
+
+// ---- what always holds
+
+// What stands behind these statements: a list is a length and a value for every whole number, and that value is the
+// same for all lists of one type where the number is not an index. So lists that are equal while running are equal
+// here, and no statement may say more about a place outside a list than that.
+
+/// Statements that are true of this term whatever the facts are. The only place where the kernel knows
+/// anything of division, bits or lists.
+pub fn Terms.about(mut self, t: i64) !alloc -> Vec(i64) {
+    let .app(op, args, sort) = self.list[t] else { return [] }
+    let out: Vec(i64) = []
+    let none = self.number(0)
+    let one = self.number(1)
+    match op {
+        .half => {
+            let n = self.number(1 << 62)
+            out.push(self.equal(t, n))
+        }
+        .length => {
+            out.push(self.natural(t))
+            let most = self.wide(2, -1)
+            out.push(self.at_most(t, most))
+        }
+        .item => {
+            let i = args[1]
+            let .app(made, xs, _) = self.list[args[0]] else { return out }
+            match made {
+                .pushed => {
+                    let last = self.length(xs[0])
+                    let before = self.item(xs[0], i, sort)
+                    out = self.cases(self.equal(i, last), t, xs[1], before)
+                }
+                .put => {
+                    let before = self.item(xs[0], i, sort)
+                    out = self.cases(self.equal(i, xs[1]), t, xs[2], before)
+                }
+                // Two slices can be equal though what lies behind their ends is not, so only for what is inside.
+                .slice => {
+                    let at = self.add(xs[1], i)
+                    let there = self.item(xs[0], at, sort)
+                    let same = self.equal(t, there)
+                    out.push(self.inside(args[0], i, same))
+                }
+                .filled => {
+                    let same = self.equal(t, xs[1])
+                    out.push(self.inside(args[0], i, same))
+                }
+                .joined => {
+                    let n = self.length(xs[0])
+                    let rest = self.sub(i, n)
+                    let a = self.item(xs[0], i, sort)
+                    let b = self.item(xs[1], rest, sort)
+                    out = self.cases(self.below(i, n), t, a, b)
+                }
+                .list => {
+                    for k, x in xs {
+                        let at = self.number(k)
+                        let here = self.equal(i, at)
+                        let e = self.equal(t, x)
+                        out.push(self.implies(here, e))
+                    }
+                }
+                _ => {}
+            }
+        }
+        .times => {
+            let [a, b] = args else { return out }
+            let a0 = self.natural(a)
+            let b0 = self.natural(b)
+            let a1 = self.at_most(one, a)
+            let b1 = self.at_most(one, b)
+            let positive = self.natural(t)
+            if a == b { out.push(positive) }
+            for rule in [[a0, b0, positive], [a1, b0, self.at_most(b, t)], [b1, a0, self.at_most(a, t)]] {
+                let both = self.both(rule[0], rule[1])
+                out.push(self.implies(both, rule[2]))
+            }
+        }
+        .quotient => {
+            let [a, d] = args else { return out }
+            // Rounded towards 0, for divisors above 0.
+            let usual = self.both(self.natural(a), self.at_most(one, d))
+            let r = self.app(.remainder, args, .number)
+            let product = self.mul(d, t)
+            let whole = self.add(product, r)
+            let divides = self.equal(d, none)
+            out.push(self.either(divides, self.equal(a, whole)))
+            out.push(self.implies(usual, self.natural(t)))
+            out.push(self.implies(usual, self.at_most(t, a)))
+        }
+        .remainder => {
+            let [a, d] = args else { return out }
+            let above = self.at_most(one, d)
+            let usual = self.both(self.natural(a), above)
+            out.push(self.implies(usual, self.natural(t)))
+            out.push(self.implies(usual, self.at_most(t, a)))
+            out.push(self.implies(above, self.below(t, d)))
+            let least = self.sub(none, d)
+            out.push(self.implies(above, self.below(least, t)))
+        }
+        .masked => for x in args {
+            let there = self.natural(x)
+            out.push(self.implies(there, self.both(self.natural(t), self.at_most(t, x))))
+        }
+        .shifted => {
+            let there = self.natural(args[0])
+            out.push(self.implies(there, self.both(self.natural(t), self.at_most(t, args[0]))))
+        }
+        _ => {}
+    }
+    out
+}
+
+/// If `i` is an index of the list, `f`.
+fn Terms.inside(mut self, xs: i64, i: i64, f: i64) !alloc -> i64 {
+    let start = self.natural(i)
+    let n = self.length(xs)
+    let end = self.below(i, n)
+    let both = self.both(start, end)
+    self.implies(both, f)
+}
+
+/// `t` is `a` if the condition holds, and `b` if not.
+fn Terms.cases(mut self, condition: i64, t: i64, a: i64, b: i64) !alloc -> Vec(i64) {
+    let first = self.equal(t, a)
+    let second = self.equal(t, b)
+    [self.implies(condition, first), self.either(condition, second)]
+}
+
+// ---- proofs
+
+pub struct Weighted { fact: i64, by: i64 }
+
+/// What one step adds to the facts. Numbers of facts count from the first one that was given.
+pub enum Step {
+    /// One of the statements that always hold for a term.
+    about(i64, i64)
+    /// One side of an `a and b`.
+    side(i64, bool)
+    /// `a or b`, and the fact that one of them is false: the other.
+    rest(i64, i64)
+    /// Facts `t >= 0` times factors above 0, and facts `t == 0` times any, added up.
+    total(Vec(Weighted))
+    /// `t >= 0` and `-t >= 0`: t == 0.
+    meet(i64, i64)
+    /// `t` is not 0: it is above or below.
+    apart(i64)
+    /// Two uses of one operation are equal, because each pair of arguments is. For each pair the fact that says so, or
+    /// -1 where both are the same term.
+    alike(i64, i64, Vec(i64))
+    /// The first is equal to the last, through equalities that meet.
+    chain(i64, i64, Vec(i64))
+}
+
+pub enum End {
+    /// Two facts say the opposite, or both numbers are of one that is false by itself.
+    clash(i64, i64)
+    /// This statement, then a proof that starts with it, and one that starts with its opposite.
+    split(i64, Proof, Proof)
+}
+
+/// Shows that facts contradict each other.
+pub struct Proof { steps: Vec(Step) = [], end: End }
+
+/// Whether the proof is right: all steps are allowed, and its end is a contradiction.
+pub fn Terms.refutes(mut self, facts: Vec(i64), proof: Proof) !alloc -> bool {
+    let facts = facts
+    for s in proof.steps {
+        let .some(f) = self.step(facts, s) else { return false }
+        facts.push(f)
+    }
+    match proof.end {
+        .clash(i, j) => {
+            let a = facts.get(i) ?? return false
+            let b = facts.get(j) ?? return false
+            a == self.no() || self.not(a) == b
+        }
+        .split(f, with, without) => {
+            if f < 0 || f >= self.list.len() || self.sort(f) != .truth { return false }
+            let one = facts
+            one.push(f)
+            if !self.refutes(one, with) { return false }
+            facts.push(self.not(f))
+            self.refutes(facts, without)
+        }
+    }
+}
+
+pub fn Terms.step(mut self, facts: Vec(i64), step: Step) !alloc -> Option(i64) {
+    match step {
+        .about(t, n) => {
+            if t < 0 || t >= self.list.len() { return .none }
+            self.about(t).get(n)
+        }
+        .side(i, second) => {
+            let xs = self.args(facts.get(i)?, .both)?
+            .some(if second { xs[1] } else { xs[0] })
+        }
+        .rest(i, j) => {
+            let xs = self.args(facts.get(i)?, .either)?
+            let known = facts.get(j)?
+            if self.not(xs[0]) == known { return .some(xs[1]) }
+            if self.not(xs[1]) == known { .some(xs[0]) } else { .none }
+        }
+        .total(parts) => {
+            let sum = Sum {}
+            let exact = true
+            for p in parts {
+                let f = facts.get(p.fact)?
+                if let .some(xs) = self.args(f, .natural) {
+                    if p.by <= 0 { return .none }
+                    exact = false
+                    sum = sum.plus(self.as_sum(xs[0]), p.by)?
+                } else { sum = sum.plus(self.as_sum(self.args(f, .zero)?[0]), p.by)? }
+            }
+            let t = self.of_sum(sum)
+            .some(if exact { self.zero(t) } else { self.natural(t) })
+        }
+        .meet(i, j) => {
+            let a = self.args(facts.get(i)?, .natural)?[0]
+            let b = self.args(facts.get(j)?, .natural)?[0]
+            let sum = self.as_sum(a).plus(self.as_sum(b), 1)?
+            if sum.base == 0 && sum.parts.is_empty() { .some(self.zero(a)) } else { .none }
+        }
+        .apart(i) => {
+            let inner = self.args(facts.get(i)?, .not)?[0]
+            let s = self.as_sum(self.args(inner, .zero)?[0])
+            let one = Sum { base: -1 }
+            let above = self.of_sum(one.plus(s, 1)?)
+            let below = self.of_sum(one.plus(s, -1)?)
+            let first = self.natural(above)
+            let second = self.natural(below)
+            .some(self.either(first, second))
+        }
+        .alike(a, b, why) => {
+            let .app(f, xs, s) = self.list.get(a)? else { return .none }
+            let .app(g, ys, r) = self.list.get(b)? else { return .none }
+            if f != g || s != r || xs.len() != ys.len() || why.len() != xs.len() { return .none }
+            for i, x in xs {
+                if x == ys[i] { continue }
+                let fact = facts.get(why[i])?
+                if self.sort(x) != self.sort(ys[i]) || self.equal(x, ys[i]) != fact { return .none }
+            }
+            .some(self.equal(a, b))
+        }
+        .chain(from, to, through) => {
+            if from < 0 || to < 0 || from >= self.list.len() || to >= self.list.len() { return .none }
+            let at = from
+            for i in through {
+                let xs = self.args(facts.get(i)?, .same)?
+                at = if xs[0] == at { xs[1] } else if xs[1] == at { xs[0] } else { return .none }
+            }
+            if at == to { .some(self.equal(from, to)) } else { .none }
+        }
+    }
+}
+
+/// The arguments of a term that uses this operation.
+pub fn Terms.args(self, t: i64, op: Op) -> Option(Vec(i64)) {
+    if let .app(f, xs, _) = self.list[t] && f == op { .some(xs) } else { .none }
+}
+
+// ---- for people
+
+pub fn Terms.text(self, t: i64) !alloc -> str {
+    match self.list[t] {
+        .number(n) => "${n}"
+        .unknown(i, _) => self.names[i]
+        .sum(base, parts) => {
+            let out = ""
+            for p in parts { out += self.term(p.atom, p.by, out == "") }
+            if base == 0 { out } else if base > 0 { "${out} + ${base}" } else { "${out} - ${(base + 1).abs().to_u64() + 1}" }
+        }
+        .app(op, xs, _) => match op {
+            .half => "2^62"
+            .yes => "true"
+            .no => "false"
+            .natural => self.compare(xs[0], "<=")
+            .zero => self.compare(xs[0], "==")
+            .same => "${self.text(xs[0])} == ${self.text(xs[1])}"
+            .not => if let .some(ys) = self.args(xs[0], .zero) {
+                self.compare(ys[0], "!=")
+            } else if let .some(ys) = self.args(xs[0], .same) {
+                "${self.text(ys[0])} != ${self.text(ys[1])}"
+            } else { "!${self.text(xs[0])}" }
+            .both => "${self.text(xs[0])} && ${self.text(xs[1])}"
+            .either => "(${self.text(xs[0])} || ${self.text(xs[1])})"
+            .times => "${self.text(xs[0])} * ${self.text(xs[1])}"
+            .quotient => "${self.inner(xs[0])} / ${self.inner(xs[1])}"
+            .remainder => "${self.inner(xs[0])} % ${self.inner(xs[1])}"
+            .masked => "(${self.text(xs[0])} & ${self.text(xs[1])})"
+            .shifted => "(${self.text(xs[0])} >> ${self.text(xs[1])})"
+            .length => "${self.text(xs[0])}.len()"
+            .item => "${self.text(xs[0])}[${self.text(xs[1])}]"
+            .slice => "${self.text(xs[0])}[${self.text(xs[1])}..${self.text(xs[2])}]"
+            .list => "[${xs.map(|x| self.text(x)).join(", ")}]"
+            .text(s) => "\"${s}\""
+            _ => "…"
+        }
+    }
+}
+
+fn Terms.inner(self, t: i64) !alloc -> str { if let .sum(_, _) = self.list[t] { "(${self.text(t)})" } else { self.text(t) } }
+
+fn Terms.term(self, atom: i64, by: i64, first: bool) !alloc -> str {
+    let sign = if by < 0 { if first { "-" } else { " - " } } else if first { "" } else { " + " }
+    let size = if by == LEAST { "2^63" } else { "${by.abs()}" }
+    sign + if by == 1 || by == -1 { self.text(atom) } else { "${size} * ${self.text(atom)}" }
+}
+
+/// Terms with a minus go to the left: `i < n` rather than `n - i - 1 >= 0`.
+fn Terms.compare(self, t: i64, op: str) !alloc -> str {
+    let s = self.as_sum(t)
+    let left = ""
+    let right = ""
+    for p in s.parts {
+        if p.by < 0 && p.by != LEAST { left += self.term(p.atom, -p.by, left == "") } else { right += self.term(p.atom, p.by, right == "") }
+    }
+    if op == "<=" && s.base == -1 && left != "" && right != "" { return "${left} < ${right}" }
+    let base = s.base
+    if base > 0 {
+        if right == "" { right = "${base}" } else if left == "" { left = "-${base}" } else { right += " + ${base}" }
+    } else if base < 0 {
+        let size = "${(base + 1).abs().to_u64() + 1}"
+        if left == "" { left = size } else { left += " + " + size }
+    }
+    "${if left == "" { "0" } else { left }} ${op} ${if right == "" { "0" } else { right }}"
+}
+
+// ---- tests
+
+test "one form for each statement" {
+    let t = Terms {}
+    let a = t.unknown("a", .number)
+    let b = t.unknown("b", .number)
+    let two = t.number(2)
+    let c = t.below(a, b)
+    assert_eq(t.text(c), "a < b")
+    let d = t.at_most(b, a)
+    assert_eq(t.not(c), d)
+    assert_eq(t.text(d), "b <= a")
+    let x = t.mul(a, two)
+    let y = t.add(a, a)
+    assert_eq(x, y)
+    let z = t.sub(x, a)
+    assert_eq(z, a)
+    let one = t.number(1)
+    let odd = t.add(x, one)
+    let half = t.natural(odd)
+    assert_eq(t.text(half), "0 <= a")
+    assert_eq(t.equal(odd, two), t.no())
+    assert_eq(t.equal(a, b), t.equal(b, a))
+    let far = t.number(LEAST)
+    let e = t.natural(t.sub(far, x))
+    let back = t.not(e)
+    assert_eq(t.not(back), e)
+}
+
+test "a proof is checked" {
+    let t = Terms {}
+    let xs = t.unknown("xs", .other)
+    let i = t.unknown("i", .number)
+    let n = t.length(xs)
+    let one = t.number(1)
+    let next = t.add(i, one)
+    // i < xs.len(), so i + 1 <= 2^63 - 1
+    let facts = [t.below(i, n)]
+    let most = t.wide(2, -1)
+    let goal = t.at_most(next, most)
+    facts.push(t.not(goal))
+    let add_up = |k: i64| Step.total([Weighted { fact: 0, by: 1 }, Weighted { fact: 1, by: k }, Weighted { fact: 2, by: 1 }])
+    assert(t.refutes(facts, Proof { steps: [.about(n, 1), add_up(1)], end: .clash(3, 3) }))
+    assert(!t.refutes(facts, Proof { steps: [.about(n, 0), add_up(1)], end: .clash(3, 3) }))
+    assert(!t.refutes(facts, Proof { steps: [.about(n, 1), add_up(-1)], end: .clash(3, 3) }))
+    assert(!t.refutes(facts, Proof { steps: [.about(n, 7)], end: .clash(0, 1) }))
+    assert(!t.refutes(facts, Proof { end: .clash(0, 1) }))
+}
+
+test "lists" {
+    let t = Terms {}
+    let xs = t.unknown("xs", .other)
+    let x = t.unknown("x", .number)
+    let i = t.unknown("i", .number)
+    let ys = t.app(.pushed, [xs, x], .other)
+    let n = t.length(xs)
+    let longer = t.length(ys)
+    assert_eq(t.text(longer), "xs.len() + 1")
+    assert_eq(t.item(ys, n, .number), x)
+    let y = t.item(ys, i, .number)
+    let all = t.about(y)
+    assert_eq(all.map(|f| t.text(f)), ["(i != xs.len() || …[i] == x)", "(i == xs.len() || …[i] == xs[i])"])
+}
+
+test "nothing is known of what is outside a list" {
+    let t = Terms {}
+    let zero = t.number(0)
+    let one = t.number(1)
+    let two = t.number(2)
+    let three = t.number(3)
+    let a = t.app(.slice, [t.app(.list, [one, two], .other), zero, one], .other)
+    let b = t.app(.slice, [t.app(.list, [one, three], .other), zero, one], .other)
+    // Both are [1] while running. If the item behind the end were known, 2 == 3 would follow.
+    for xs in [a, b, t.app(.filled, [zero, two], .other), t.app(.filled, [zero, three], .other)] {
+        let behind = t.item(xs, t.length(xs), .number)
+        let yes = t.yes()
+        assert_eq(t.about(behind).filter(|f| f != yes), [])
+    }
+}
