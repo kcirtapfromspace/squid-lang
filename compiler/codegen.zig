@@ -1527,7 +1527,42 @@ const Fun = struct {
 
     // ---- statements
 
-    fn statement(f: *Fun, s: tir.Stmt) void {
+    // A named list used only by a loop in this block can stream too.
+    // Evaluate and own both arguments here, even if the loop is much later.
+    fn statements(f: *Fun, block: *const Node) void {
+        const g = f.g;
+        const stmts = block.kind.block.stmts;
+        var streams: std.AutoHashMapUnmanaged(usize, []const u8) = .empty;
+        outer: for (stmts, 0..) |s, i| {
+            if (s == .let_) if (g.pieces(s.let_.value)) |next| {
+                const l = s.let_;
+                for (stmts[i + 1 ..], i + 1..) |later, j| {
+                    if (later != .for_each or later.for_each.iter.kind != .local or later.for_each.iter.kind.local != l.local) continue;
+                    var uses: Count = .{ .id = l.local };
+                    walk(block, &uses);
+                    if (uses.n != 1) break;
+                    f.at = l.value.span;
+                    var prefix = g.fmt("{s}(", .{next});
+                    for (l.value.kind.call.args) |arg| {
+                        const t = f.temp();
+                        f.line("SqStr {s}; {{", .{t});
+                        f.pushFrame();
+                        const v = f.expr(arg.node);
+                        f.line("{s} = {s};", .{ t, f.take(v) });
+                        f.popFrame(true);
+                        f.line("}}", .{});
+                        f.own(t, .str);
+                        prefix = g.fmt("{s}{s}, ", .{ prefix, t });
+                    }
+                    streams.put(g.a, j, prefix) catch oom();
+                    continue :outer;
+                }
+            };
+            f.statement(s, streams.get(i));
+        }
+    }
+
+    fn statement(f: *Fun, s: tir.Stmt, stream: ?[]const u8) void {
         const g = f.g;
         f.at = switch (s) {
             .let_ => |l| l.value.span,
@@ -1684,6 +1719,7 @@ const Fun = struct {
                 f.pushFrame();
                 const i = if (r.first != null and g.s.types.kind(r.iter.ty) == .vec) f.cName(r.first.?) else f.temp();
                 var more: []const u8 = undefined;
+                var prefix = stream;
                 if (g.pieces(r.iter)) |next| {
                     const args = r.iter.kind.call.args;
                     var from: []const u8 = "";
@@ -1693,13 +1729,16 @@ const Fun = struct {
                         if (!v.cheap) v = f.alias(v);
                         from = g.fmt("{s}{s}, ", .{ from, v.code });
                     }
+                    prefix = g.fmt("{s}({s}", .{ next, from });
+                }
+                if (prefix) |call_prefix| {
                     // A piece is borrowed from the text, as an element is from its list.
                     const at = f.temp();
                     const piece = f.temp();
                     f.line("int64_t {s} = 0;", .{at});
                     f.line("SqStr {s};", .{piece});
                     if (r.second) |x| f.text[x] = piece;
-                    more = g.fmt("{s}({s}&{s}, &{s})", .{ next, from, at, piece });
+                    more = g.fmt("{s}&{s}, &{s})", .{ call_prefix, at, piece });
                 } else {
                     var it = f.steady(r.iter, f.expr(r.iter), &.{r.body});
                     if (!it.cheap) it = f.alias(it);
@@ -2071,7 +2110,7 @@ const Fun = struct {
             .block => |b| {
                 if (b.value == null) {
                     f.pushFrame();
-                    for (b.stmts) |st| f.statement(st);
+                    f.statements(n);
                     f.popFrame(n.ty != .never);
                     return .{ .code = "0", .ty = .unit, .cheap = true };
                 }
@@ -2079,7 +2118,7 @@ const Fun = struct {
                 f.line("{s} {s};", .{ g.cType(n.ty), t });
                 f.line("{{", .{});
                 f.pushFrame();
-                for (b.stmts) |st| f.statement(st);
+                f.statements(n);
                 const v = f.expr(b.value.?);
                 f.line("{s} = {s};", .{ t, f.takeLeaving(b.value.?, v, f.frames.items.len - 1) });
                 f.popFrame(true);
@@ -2394,6 +2433,27 @@ const Fun = struct {
         const in = g.s.insts.items[id];
         const info = g.s.fns.items[in.fn_];
         if (g.isLen(id)) if (f.seenAs(args[0].node)) |l| return .{ .code = l.len, .ty = n.ty, .cheap = true };
+        if (info.module == 0 and std.mem.eql(u8, info.full_name, "print") and args[0].node.kind == .interp) direct: {
+            const parts = args[0].node.kind.interp;
+            for (parts) |p| if (p == .node) {
+                const ty = p.node.ty;
+                if (!ty.isInt() and ty != .str and ty != .bool_ and ty != .f64) break :direct;
+            };
+            // Force even deferred checked expressions before taking stdout's lock.
+            const vals = f.partValues(parts);
+            var lines: Buf = .empty;
+            const b = f.temp();
+            for (parts, vals) |p, v| switch (p) {
+                .text => |x| g.put(&lines, "sqx_line_str(&{s}, {s}); ", .{ b, g.strLit(x) }),
+                .node => |x| {
+                    const kind = if (x.ty == .str) "str" else if (x.ty == .bool_) "bool" else if (x.ty == .f64) "f64" else if (x.ty.isSigned()) "i64" else "u64";
+                    g.put(&lines, "sqx_line_{s}(&{s}, {s}); ", .{ kind, b, f.alias(v).code });
+                },
+            };
+            f.line("SqLine {s}; {s}.len = 0; {s}.locked = false;", .{ b, b, b });
+            f.line("{s}sqx_line_end(&{s});", .{ lines.items, b });
+            return .{ .code = "0", .ty = .unit, .cheap = true };
+        }
         if (info.is_extern) return f.externCall(n, in, info, args);
         const list = f.arguments(args);
         const name = g.function(id);

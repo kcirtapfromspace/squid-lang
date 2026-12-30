@@ -19199,3 +19199,16 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
 - Every example in the library's comments is now compiled by `tests/docs.py`; thirteen modules had another form that was skipped.
 - `evals/agents/` has a design for the question that no public benchmark answers: the same tasks for a coding model in many languages, with hidden tests.
   Nothing has been run.
+
+## v1, Round 18 — reading, walking and printing text (2026-12-30)
+
+- A byte vector can share its block with a string. The vector's former padding holds the capacity seen by the string,
+  including the two words before the bytes. Giving every string a vector-sized header cost the web test another page
+  after warm-up. Ordinary strings keep their small header.
+- Both compilers already walked direct calls to `lines`, `words`, `split` and `chars`. A local used only by a loop
+  in the same block now works too. The text and separator are evaluated and retained at the declaration.
+- For a printed interpolation of primitive values, even the last checked expression has to run before the first byte
+  goes out. Short lines take one call to stdio. Longer ones hold the stdout lock across writes.
+- The record comparison was already inlined. Moving the two tails outside the merge loop kept the order of calls
+  to the comparison, including for a comparison with effects. Changing the run length could change those calls.
+- A word-at-a-time search for the first newline in short lines did no better than `memchr`. It stayed out.

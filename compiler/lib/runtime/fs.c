@@ -59,7 +59,11 @@ static int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out) 
     SqFile *f = (SqFile *)h;
     pthread_mutex_lock(&f->lock);
     int e = 0;
-    while (limit) {
+    if (!line && f->start == f->end) {
+        e = sq_read_bulk(f->fd, limit, out, &sq_t_u8);
+        limit -= sq_vec_len(*out);
+    }
+    while (!e && limit) {
         if (f->start == f->end) {
             ssize_t n;
             size_t want = sizeof f->buf;

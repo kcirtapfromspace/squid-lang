@@ -18,7 +18,11 @@ static bool sq_in_more(void) {
 // Until a line's end, or `max` bytes. False when there was nothing any more.
 static bool sqx_io__read(bool line, int64_t max, SqVec **out) {
     flockfile(stdin);
-    bool any = false;
+    if (!line && sq_in.at == sq_in.end && sq_read_bulk(0, max, out, &sq_t_u8)) {
+        funlockfile(stdin);
+        return false;
+    }
+    bool any = sq_vec_len(*out) > 0;
     while (sq_vec_len(*out) < max && sq_in_more()) {
         any = true;
         uint8_t *from = sq_in.data + sq_in.at;

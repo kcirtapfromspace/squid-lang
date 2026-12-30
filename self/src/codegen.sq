@@ -2005,7 +2005,44 @@ fn Fun.address(mut self, mut g: Gen, p: Place, ty: i64) !alloc !panic -> str {
 
 // ---- statements
 
-fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
+// Snapshot the arguments of a list used only by one loop in this block.
+fn Fun.statements(mut self, mut g: Gen, block: tir.Node, stmts: Vec(tir.Stmt)) !alloc !panic {
+    let streams: HashMap(i64, str) = HashMap.new()
+    for i, s in stmts {
+        let saved = false
+        if let .bind(id, value) = s && let .call(_, args) = value.kind {
+            let next = g.pieces(value)
+            if !next.is_empty() {
+                for j in (i + 1)..stmts.len() {
+                    let .each(_, _, iter, _, _) = stmts[j] else { continue }
+                    let .local(k) = iter.kind else { continue }
+                    if k != id { continue }
+                    if count_uses(block, id) != 1 { break }
+                    self.at = value.span
+                    let prefix = next + "("
+                    for arg in args {
+                        let t = self.temp()
+                        self.line(g, "SqStr ${t}; {")
+                        self.push_frame()
+                        let v = self.expr(mut g, arg.node)
+                        let taken = self.take(mut g, v)
+                        self.line(g, "${t} = ${taken};")
+                        self.pop_frame(mut g, true)
+                        self.line(g, "}")
+                        self.own(mut g, t, types.STR)
+                        prefix += "${t}, "
+                    }
+                    streams[j] = prefix
+                    saved = true
+                    break
+                }
+            }
+        }
+        if !saved { self.statement(mut g, s, streams.get(i) ?? "") }
+    }
+}
+
+fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
     self.at = match s {
         .bind(_, v) => v.span
         .bind_pattern(_, v, _) => v.span
@@ -2192,6 +2229,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
             let is_vec = match iter_kind { .vec(_) => true, _ => false }
             let i = if let .some(f_id) = first && is_vec { self.c_name(f_id) } else { self.temp() }
             let more = ""
+            let prefix = stream
             let next = g.pieces(iter)
             if !next.is_empty() && let .call(_, args) = iter.kind {
                 let from = ""
@@ -2201,13 +2239,16 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
                     if !v.cheap { v = self.alias(mut g, v) }
                     from += "${v.code}, "
                 }
+                prefix = "${next}(${from}"
+            }
+            if !prefix.is_empty() {
                 // A piece is borrowed from the text, as an element is from its list.
                 let at = self.temp()
                 let piece = self.temp()
                 self.line(g, "int64_t ${at} = 0;")
                 self.line(g, "SqStr ${piece};")
                 if let .some(x) = second { self.text[x] = piece }
-                more = "${next}(${from}&${at}, &${piece})"
+                more = "${prefix}&${at}, &${piece})"
             } else {
                 let iter_ev = self.expr(mut g, iter)
                 let it = self.steady(mut g, iter, iter_ev, [body])
@@ -2660,7 +2701,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 self.line(g, "${c} ${t};")
                 self.line(g, "{")
                 self.push_frame()
-                for st in stmts { self.statement(mut g, st) }
+                self.statements(mut g, n, stmts)
                 let v = self.expr(mut g, val)
                 let taken = self.take_leaving(mut g, val, v, self.frames.len() - 1)
                 self.line(g, "${t} = ${taken};")
@@ -2670,7 +2711,7 @@ fn Fun.expr(mut self, mut g: Gen, n: tir.Node) !alloc !panic -> Val {
                 Val { code: t, ty: n.ty, owned: g.managed(n.ty), cheap: true }
             } else {
                 self.push_frame()
-                for st in stmts { self.statement(mut g, st) }
+                self.statements(mut g, n, stmts)
                 self.pop_frame(mut g, n.ty != types.NEVER)
                 Val { code: "0", ty: types.UNIT, cheap: true }
             }
@@ -3080,6 +3121,34 @@ fn Fun.call(mut self, mut g: Gen, n: tir.Node, id: i64, args: Vec(tir.Arg)) !all
     let inst = g.s.insts[id]
     let info = g.s.fns[inst.func]
     if g.is_len(id) && let .some(l) = self.seen_as(args[0].node) { return Val { code: l.len, ty: n.ty, cheap: true } }
+    if info.module == 0 && info.full_name == "print" && let .interp(parts) = args[0].node.kind {
+        let direct = true
+        for p in parts {
+            if let .node(x) = p {
+                let ty = x.ty
+                if !types.is_int(ty) && ty != types.STR && ty != types.BOOL && ty != types.F64 { direct = false }
+            }
+        }
+        if direct {
+            // Force even deferred checked expressions before taking stdout's lock.
+            let vals = self.part_values(mut g, parts)
+            let lines = ""
+            let b = self.temp()
+            for i, p in parts {
+                match p {
+                    .text(x) => lines += "sqx_line_str(&${b}, ${str_lit(x)}); "
+                    .node(x) => {
+                        let kind = if x.ty == types.STR { "str" } else if x.ty == types.BOOL { "bool" } else if x.ty == types.F64 { "f64" } else if types.is_signed(x.ty) { "i64" } else { "u64" }
+                        let v = self.alias(mut g, vals[i])
+                        lines += "sqx_line_${kind}(&${b}, ${v.code}); "
+                    }
+                }
+            }
+            self.line(g, "SqLine ${b}; ${b}.len = 0; ${b}.locked = false;")
+            self.line(g, "${lines}sqx_line_end(&${b});")
+            return Val { code: "0", ty: types.UNIT, cheap: true }
+        }
+    }
     if info.is_extern { return self.extern_call(mut g, n, inst, info, args) }
     let list = self.arguments(mut g, args)
     let name = g.function(id)
