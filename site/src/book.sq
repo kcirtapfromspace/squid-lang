@@ -1,0 +1,66 @@
+//! The guide in chapters: docs/book/NN-name.md, in the order of their numbers.
+import "std/fs"
+import "std/html"
+import "./markdown"
+
+pub struct Chapter { name: str, page: markdown.Page, about: str, programs: i64 }
+
+/// The text without the link to the next chapter at its end. The site has its own.
+fn body(text: str) !alloc -> str {
+    let end = text.trim_end()
+    let last = end.lines().last() ?? ""
+    if last.starts_with("Next: [") || last.starts_with("See [") { end[..end.len() - last.len()] } else { end }
+}
+
+pub fn read(root: str) !alloc !fs -> Result(Vec(Chapter)) {
+    let out: Vec(Chapter) = []
+    let folder = root + "/../docs/book/"
+    for file in fs.list(folder)? {
+        let .some(h) = (file.strip_suffix(".md") ?? "").split_once("-") else { continue }
+        let text = body(fs.read_text(folder + file)?)
+        let first = text.split("\n\n").get(1) ?? ""
+        let programs = text.split("\n```squid\n")[1..].count(|p| ("\n" + p).contains("\nfn main("))
+        out.push(Chapter { name: h.after, page: markdown.render(text), about: first.lines().join(" "), programs })
+    }
+    .ok(out)
+}
+
+/// All chapters, and what is in this one.
+pub fn aside(chapters: Vec(Chapter), here: i64) !alloc -> str {
+    let out = "<a class=\"up\" href=\"/guide/\">Guide</a>\n"
+    for i, c in chapters {
+        out += "<a${if i == here { " aria-current=\"page\"" } else { "" }} href=\"/guide/${c.name}/\">${html.escape(c.page.title)}</a>\n"
+        if i != here { continue }
+        for h in c.page.headings { if h.level == 2 { out += "<a class=\"l3\" href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n" } }
+    }
+    out
+}
+
+pub fn pager(chapters: Vec(Chapter), here: i64) !alloc -> str {
+    let link = |i: i64, class: str, word: str| match chapters.get(i) {
+        .some(c) if i >= 0 => "<a class=\"${class}\" rel=\"${class}\" href=\"/guide/${c.name}/\"><span>${word}</span>${html.escape(c.page.title)}</a>"
+        _ => "<span></span>"
+    }
+    "<nav class=\"pager\" aria-label=\"Chapters\">${link(here - 1, "prev", "Before")}${link(here + 1, "next", "Next")}</nav>"
+}
+
+pub fn index(chapters: Vec(Chapter)) !alloc -> markdown.Page {
+    let programs = chapters.fold(0, |n, c| n + c.programs)
+    let page = markdown.Page { title: "Guide" }
+    page.html = "<h1>Guide</h1><p>${chapters.len()} chapters with ${programs} programs. A cell is a program: with every change of the compiler each of them is run, and what it prints is compared with what it says here.</p>\n<ol class=\"chapters\">\n"
+    for i, c in chapters {
+        let cells = "<i class=\"cell on\"></i>".repeat(c.programs)
+        page.html += "<li><a href=\"/guide/${c.name}/\"><b>${i + 1}</b><strong>${html.escape(c.page.title)}</strong><span>${markdown.plain(c.about)}</span></a><span class=\"skin\" aria-hidden=\"true\">${cells}</span></li>\n"
+    }
+    page.html += "</ol>\n<h2 id=\"more\">More</h2>\n<ul class=\"more\">"
+    page.html += "<li><a href=\"/guide/all/\">Everything on one page</a>, for a quick look and for language models. <code>squidc guide</code> prints it.</li>"
+    page.html += "<li><a href=\"/library/\">The library</a>, module by module.</li>"
+    page.html += "<li><a href=\"/safety/\">Memory safety</a>: what is promised, and what is not.</li>"
+    page.html += "<li><a href=\"/proofs/\">Proofs</a>: how <code>squidc prove</code> works, and what it rests on.</li></ul>\n"
+    page
+}
+
+test "the end of a chapter" {
+    assert_eq(body("# A\n\nText.\n\nNext: [b](02-b.md).\n"), "# A\n\nText.\n\n")
+    assert_eq(body("# A\n\nText.\n"), "# A\n\nText.")
+}

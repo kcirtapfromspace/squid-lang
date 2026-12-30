@@ -9,10 +9,11 @@ fn href(url: str) !alloc -> str {
     if u.starts_with("#") || u.starts_with("https://") || u.starts_with("http://") || u.starts_with("/") { return u }
     if u.contains(":") { return "#" }
     let file = u.split("#")[0]
-    if file == "guide.md" || file == "comparison.md" {
-        let path = if file == "guide.md" { "/guide/" } else { "/neighbours/" }
-        return path + u[file.len()..]
-    }
+    let name = (file.strip_prefix("../") ?? file).strip_suffix(".md") ?? ""
+    if name == "guide" { return "/guide/all/" + u[file.len()..] }
+    if ["neighbours", "safety", "proofs"].contains(name) { return "/${name}/" + u[file.len()..] }
+    // docs/book/03-types.md
+    if let .some(h) = name.split_once("-") && h.before.len() == 2 && h.before.to_i64().is_some() { return "/guide/${h.after}/" + u[file.len()..] }
     "https://github.com/kcirtapfromspace/squid-lang/blob/main/" + (u.strip_prefix("../") ?? ("docs/" + u))
 }
 
@@ -44,6 +45,22 @@ pub fn inline(s: str) !alloc -> str {
         i += 1
     }
     out + html.escape(s[start..])
+}
+
+/// Only the words of a line, for places where links and code are not wanted.
+pub fn plain(s: str) !alloc -> str {
+    let pieces = inline(s).split("<")
+    let out = pieces[0]
+    for piece in pieces[1..] { out += piece[(piece.find(">") ?? -1) + 1..] }
+    out
+}
+
+/// What a program or the compiler said. Where something went wrong, the line stands out.
+fn said(text: str) !alloc -> str {
+    text.lines().map(|line| {
+        let l = html.escape(line)
+        if line.contains(": trap: ") || line.contains(": error: ") || line.starts_with("error: ") || line.contains(" checks open") { "<b>${l}</b>" } else { l }
+    }).join("\n")
 }
 
 pub fn slug(text: str) !alloc -> str {
@@ -124,17 +141,17 @@ pub fn render(text: str) !alloc -> Page {
                 i += 1
             }
             i += 1
-            let value = if lang.trim() == "squid" { highlight.html(code) } else { html.escape(code) }
-            page.html += "<pre><code>${value}</code></pre>"
+            page.html += match lang.trim() {
+                "squid" => "<pre><code>${highlight.html(code)}</code></pre>"
+                "output" | "prove" => if code == "" { "" } else { "<pre class=\"out\"><code>${said(code)}</code></pre>" }
+                _ => "<pre><code>${html.escape(code)}</code></pre>"
+            }
         } else if line.starts_with("#") {
             let level = 1
             while level < 6 && level < line.len() && line.byte(level) == '#' { level += 1 }
             let name = line[level..].trim()
             let formatted = inline(name)
-            let pieces = formatted.split("<")
-            let plain = pieces[0]
-            for piece in pieces[1..] { plain += piece[(piece.find(">") ?? -1) + 1..] }
-            let label = html.unescape(plain)
+            let label = html.unescape(plain(name))
             let base = slug(label)
             let id = base
             let n = 0
@@ -176,7 +193,8 @@ test "headings, lists and links" {
     assert_eq(p.title, "Title")
     assert_eq(p.headings[1].id, "a-b-1")
     assert(p.html.contains("<ol><li><strong>one</strong><ul><li><em>two</em></li></ul></li>"))
-    assert(p.html.contains("/guide/#types"))
+    assert(p.html.contains("/guide/all/#types"))
+    assert_eq(["../proofs.md", "07-contracts.md#loops", "safety.md"].map(href), ["/proofs/", "/guide/contracts/#loops", "/safety/"])
     assert(inline("[source](../README.md)").contains("/blob/main/README.md"))
 }
 

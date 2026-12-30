@@ -5,6 +5,7 @@ import "std/path"
 import "std/proc"
 import "std/task"
 import "./art"
+import "./book"
 import "./dev"
 import "./front"
 import "./home"
@@ -53,6 +54,11 @@ fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !a
     for h in page.headings {
         toc += "<a class=\"l${h.level}\" href=\"#${html.escape(h.id)}\">${html.escape(h.text)}</a>\n"
     }
+    self.framed(url, page, description, toc)
+}
+
+/// A page with its own list of links at the side.
+fn Site.framed(mut self: Site, url: str, page: markdown.Page, description: str, toc: str) !alloc !fs -> Result(unit) {
     let frame = self.frame
     for section in ["/guide/", "/neighbours/", "/library/"] {
         if url.starts_with(section) {
@@ -64,6 +70,17 @@ fn Site.page(mut self: Site, url: str, page: markdown.Page, description: str) !a
     if url == "/404.html" { return self.write("404.html", output) }
     self.urls.push(url)
     self.write(url[1..] + "index.html", output)
+}
+
+fn Site.guide(mut self: Site) !alloc !fs -> Result(unit) {
+    let chapters = book.read(self.root)?
+    self.framed("/guide/", book.index(chapters), "Learn Squid: ${chapters.len()} chapters with programs that are run with every change.", book.aside(chapters, -1))?
+    for i, c in chapters {
+        let page = c.page
+        page.html += book.pager(chapters, i)
+        self.framed("/guide/${c.name}/", page, html.unescape(markdown.plain(c.about)), book.aside(chapters, i))?
+    }
+    .ok
 }
 
 fn Site.library(mut self: Site) !alloc !fs !proc !io -> Result(unit) {
@@ -105,7 +122,8 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     art.write(root, out)?
     site.write("index.html", home.render(root, template, version, front.parts(root)?)?)?
     let guide = fs.read_text(root + "/../docs/guide.md")?
-    site.page("/guide/", markdown.render(guide), "Learn Squid in one page.")?
+    site.guide()?
+    site.page("/guide/all/", markdown.render(guide), "All of Squid on one page.")?
     for p in PAGES {
         let [name, about] = p else { continue }
         site.page("/${name}/", markdown.render(fs.read_text("${root}/../docs/${name}.md")?), about)?
