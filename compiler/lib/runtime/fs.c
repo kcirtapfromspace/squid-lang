@@ -18,13 +18,8 @@ static int64_t sqx_fs__kind(int32_t e) {
 }
 
 static SqStr sqx_fs__reason(int32_t e) {
-    char buf[256] = "unknown error";
-#if defined(__GLIBC__) && defined(_GNU_SOURCE)
-    const char *p = strerror_r(e, buf, sizeof buf);
-#else
-    strerror_r(e, buf, sizeof buf);
-    const char *p = buf;
-#endif
+    char buf[256];
+    const char *p = sq_errno_text(e, buf, sizeof buf);
     return sq_str_lossy(p, strlen(p));
 }
 

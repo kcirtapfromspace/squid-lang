@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Run with SQUIDC pointing at the compiler built from self/."""
+"""`squidc prove`: what it must prove, and what it must not."""
 import json, os, pathlib, subprocess, tempfile
+from prover import prover
 
-SQUIDC = os.environ.get("SQUIDC", "squidc")
+SQUIDC = prover()
 PRELUDE = """import "std/env"
 import "std/io"
 trusted fn read_one() -> i64 { io.read(1)[0].to_i64() }

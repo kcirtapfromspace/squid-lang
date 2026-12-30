@@ -143,6 +143,11 @@ static void ws_set_err(SqStr *err, const char *msg) {
     *err = sq_str_lossy(msg, strlen(msg));
 }
 
+static void ws_set_errno(SqStr *err, int e) {
+    char buf[256];
+    ws_set_err(err, sq_errno_text(e, buf, sizeof buf));
+}
+
 // ---- locking and state
 
 static SqHandle *sqx_ws__connect_tcp(SqStr host, int64_t port, double timeout, SqStr *err) {
@@ -305,7 +310,8 @@ static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
         pthread_mutex_unlock(&c->io_lock);
         if (n > 0) return n;
         if (n < 0 && e == EAGAIN) return 0;
-        ws_set_err(err, n ? strerror(e) : "connection closed");
+        if (n) ws_set_errno(err, e);
+        else ws_set_err(err, "connection closed");
         return -1;
     }
     // One record at a time. Of more, curl would send a part and say that it had sent nothing.
@@ -365,7 +371,7 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         if (!c->write_until && most && wait > most / 8 + 1) wait = most / 8 + 1;
         if (wait > 1000) wait = 1000; // Another thread may have closed.
         if (poll(&p, 1, ws_poll_ms(wait)) < 0 && errno != EINTR) {
-            ws_set_err(err, strerror(errno));
+            ws_set_errno(err, errno);
             return false;
         }
     }
@@ -496,7 +502,7 @@ static int64_t ws_receive_some(WsConn *c, char *p, size_t room, SqStr *err) {
         if (n >= 0) return n;
         if (errno == EAGAIN) return -1;
         if (c->cut || c->closed) return 0;
-        ws_set_err(err, strerror(errno));
+        ws_set_errno(err, errno);
         return -2;
     }
     size_t n = 0;
@@ -632,7 +638,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
         do r = poll(fds, c->stop_fd >= 0 && !c->stop_notified ? 2 : 1, ws_poll_ms(until - now));
         while (r < 0 && errno == EINTR);
         if (r < 0) {
-            ws_set_err(err, strerror(errno));
+            ws_set_errno(err, errno);
             return -1;
         }
     }
@@ -785,6 +791,10 @@ static void ws_takeover_run(void *ctx, int fd, const char *extra, int64_t extra_
         typedef int64_t (*Handler)(SqEnv *, SqHandle *);
         ((Handler)t->fn.fn)(t->fn.env, &conn->h);
     }
+    ws_conn_shutdown(conn);
+    pthread_mutex_lock(&conn->read_lock);
+    conn->stop_fd = -1;
+    pthread_mutex_unlock(&conn->read_lock);
     pthread_mutex_lock(&t->lock);
     t->conn = NULL;
     pthread_mutex_unlock(&t->lock);

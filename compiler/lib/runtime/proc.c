@@ -37,13 +37,8 @@ static int32_t sqx_proc__replace(SqVec *argv) {
 static bool sqx_proc__timeout(int32_t e) { return e == ETIMEDOUT; }
 
 static SqStr sqx_proc__reason(int32_t e) {
-    char buf[256] = "unknown error";
-#if defined(__GLIBC__) && defined(_GNU_SOURCE)
-    const char *s = strerror_r(e, buf, sizeof buf);
-#else
-    strerror_r(e, buf, sizeof buf);
-    const char *s = buf;
-#endif
+    char buf[256];
+    const char *s = sq_errno_text(e, buf, sizeof buf);
     return sq_str_lossy(s, strlen(s));
 }
 

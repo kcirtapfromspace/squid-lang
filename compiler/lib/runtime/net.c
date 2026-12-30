@@ -29,7 +29,8 @@ static void net_drop(SqHandle *h) {
     free(s);
 }
 static SqStr sqx_net__message(int64_t e) {
-    const char *p = e < 0 ? gai_strerror((int)(e + 10000)) : strerror((int)e);
+    char buf[256];
+    const char *p = e < 0 ? gai_strerror((int)(e + 10000)) : sq_errno_text((int)e, buf, sizeof buf);
     return sq_str_lossy(p, strlen(p));
 }
 static int net_ms(double s) { return s >= 0 && s <= INT_MAX / 1000.0 ? (s == 0 ? -1 : (int)ceil(s * 1000)) : -2; }

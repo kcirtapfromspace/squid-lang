@@ -315,6 +315,17 @@ char *sq_cstr(SqStr s) {
     return p;
 }
 
+/// What the system calls this error. `strerror` keeps its text where all threads write.
+static inline const char *sq_errno_text(int e, char *buf, size_t n) {
+    snprintf(buf, n, "unknown error");
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    return strerror_r(e, buf, n);
+#else
+    strerror_r(e, buf, n);
+    return buf;
+#endif
+}
+
 /// Bytes in the character at `p`, or 0 when it is not valid UTF-8.
 static int sq_utf8_len(const uint8_t *p, int64_t left) {
     uint8_t c = p[0];

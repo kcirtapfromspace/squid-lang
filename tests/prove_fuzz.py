@@ -5,12 +5,13 @@ Makes random functions full of indexes, slices, sums, loops and contracts, asks 
 runs each with many inputs. A check that was called proved must never fail, and every failure must be a check
 that `prove` has listed.
 
-    tests/prove_fuzz.py [PROGRAMS] [FIRST_SEED]        SQUIDC is the compiler that has `prove`
+    tests/prove_fuzz.py [PROGRAMS] [FIRST_SEED]
 """
 import collections, concurrent.futures as cf, json, os, pathlib, random, re, subprocess, sys, tempfile
+from prover import prover
 
 HERE = pathlib.Path(__file__).resolve().parent
-SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+SQUIDC = prover()
 I, U, B, S, V, O, P, W, M, E = "i64", "u8", "bool", "str", "Vec(i64)", "Option(i64)", "Pair", "Vec(Vec(i64))", "HashMap(i64, i64)", "Shape"
 FUNCTIONS, INPUTS = 12, 60
 
@@ -142,6 +143,8 @@ class Gen:
         i, xs, s, g = self.of(scope, I), self.of(scope, V), self.of(scope, S), self.of(scope, W)
         if i and r.random() < 0.45: return i
         some = [self.lit()]
+        ys = self.of(scope, V, True)
+        if ys and d > 0: some += [f"shrink(mut {ys})"]
         if xs: some += [f"{xs}.len()", f"{xs}.len() - 1", f"{xs}.len() / 2", f"last({xs})"]
         if s: some += [f"{s}.len()", f"{s}.len() - 1"]
         if g: some += [f"{g}.len()"]
@@ -197,7 +200,7 @@ class Gen:
         r = self.r
         deep = d < 4
         kinds = ["let"] * 4 + ["set"] * 4 + ["list"] * 4 + ["map"] * 2 + ["assert"] * 3 + ["use"] * 3
-        if deep: kinds += ["if"] * 5 + ["while"] * 3 + ["for"] * 3 + ["each"] * 2 + ["iflet"] * 3 + ["found"] * 3 + ["shape"] * 2 + ["match"] * 2 + ["defer", "closure"]
+        if deep: kinds += ["if"] * 5 + ["while"] * 3 + ["for"] * 3 + ["each"] * 2 + ["iflet"] * 3 + ["found"] * 3 + ["keep"] * 5 + ["shape"] * 2 + ["match"] * 2 + ["defer", "closure"]
         if loop: kinds += ["leave"]
         if d > 1: kinds += ["return"]
         k = r.choice(kinds)
@@ -275,6 +278,33 @@ class Gen:
             self.put(d, f"for {i + ', ' if two else ''}{x} in {xs} {{")
             self.body(d + 1, scope + [(x, I, False)] + ([(i, I, False)] if two else []), r.randint(1, 3), True, ret)
             self.put(d, "}")
+        elif k == "keep":
+            # Something is made sure of, something changes, then it is relied on.
+            where = self.of(scope, V, r.random() < 0.7) or self.of(scope, V)
+            i = self.of(scope, I, True)
+            if not where: return
+            g, p = self.of(scope, W, True), self.of(scope, P, True)
+            if g and r.random() < 0.3: where = f"{g}[0]"
+            at = self.one(*[i] * 4 if i else ["0"], f"{where}[0]", *([f"{p}.a"] * 2 if p else []), *([f"{g}[0][0]"] if g else []), "0")
+            free = at[0] == "_"
+            deep_ok = f"!{where}.is_empty() && " if "[0]" in at and "[0]" not in where else ""
+            if g and (where.startswith(g) or at.startswith(g)): deep_ok = f"!{g}.is_empty() && !{g}[0].is_empty() && " + deep_ok
+            self.put(d, f"if {deep_ok}0 <= {at} && {at} < {where}.len() {{")
+            loops = r.random() < 0.35
+            e = d + 1
+            if loops:
+                self.put(e, self.one(f"for _ in 0..{self.one('2', '3', where + '.len()')} {{", f"while {self.cond(scope, 1)} {{", f"for _x in {where} {{"))
+                e += 1
+            for _ in range(r.randint(1, 2)):
+                self.change(e, scope, at if free else None, where, loops)
+                if r.random() < 0.4: self.put(e, f"let _ = {where}[{at}]")
+            if loops:
+                self.put(e, f"let _ = {where}[{at}]")
+                self.change(e, scope, at if free else None, where, loops)
+                e -= 1
+                self.put(e, "}")
+            self.put(e, f"let _ = {where}[{at}]")
+            self.put(d, "}")
         elif k == "found":
             s = self.of(scope, S)
             if not s: return
@@ -329,6 +359,32 @@ class Gen:
             scope.append((v, I, True))
         elif k == "leave": self.put(d, f"if {self.cond(scope, 1)} {{ {self.one('break', 'continue')} }}")
         elif k == "return": self.put(d, f"if {self.cond(scope, 1)} {{ return {self.expr(ret, scope, 1)} }}")
+
+    def change(self, d, scope, at, where, loop):
+        r = self.r
+        mut = [n for n, t, m in scope if m]
+        writable = where.split(".")[0].split("[")[0] in mut
+        some = [f"let _ = {self.int(scope, 1)}"]
+        if at and at.split(".")[0].split("[")[0] in mut:
+            some += [f"{at} = {self.lit()}", f"{at} += 1", f"{at} -= 1", f"{at} = {self.int(scope, 1)}", f"{at} = {at} / 2", f"{at} = clamp({at}, {where}.len())"]
+        if writable:
+            some += [f"{where}.push({self.lit()})", f"let _ = {where}.pop()", f"let _ = {where}.remove(0)", f"{where}.truncate({self.lit()})", f"{where} = []", f"{where}[0] = {self.int(scope, 0)}",
+                     f"{where}.reverse()", f"{where}.sort()", f"let _ = shrink(mut {where})", f"grow(mut {where}, {self.lit()})", f"{where}.insert(0, {self.lit()})", f"{where}.extend({where})"]
+        p = self.of(scope, P, True)
+        if p: some += [f"bump(mut {p})", f"{p} = Pair {{ a: {self.lit()}, b: 0, xs: {p}.xs, s: {p}.s }}"]
+        x = self.one(*some)
+        how = r.random()
+        c = self.cond(scope, 1)
+        if how < 0.4: self.put(d, x)
+        elif how < 0.55: self.put(d, f"if {c} {{ {x} }}")
+        elif how < 0.65 and not x.startswith("let"): self.put(d, f"if {c} {{ defer {{ {x} }} }}")
+        elif how < 0.75: self.put(d, f"for _ in 0..{self.one('1', '2', where + '.len()')} {{ {x} }}")
+        elif loop:
+            self.put(d, f"if {c} {{")
+            self.put(d + 1, x)
+            self.put(d + 1, self.one("break", "continue", "continue"))
+            self.put(d, "}")
+        else: self.put(d, f"let _ = if {c} {{ {x}; 1 }} else {{ 2 }}".replace("; 1", "\n" + "    " * d + "    1"))
 
     def function(self, k, helpers):
         r = self.r

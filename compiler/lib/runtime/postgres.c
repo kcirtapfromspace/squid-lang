@@ -511,6 +511,7 @@ static PGconn *pg_dial(const char *url, double until, SqStr *code, SqStr *msg) {
     PGconn *c = PQconnectStartParams(kws, vals, 1);
     if (!c) { pg_set_err(code, msg, "", "out of memory"); return NULL; }
     const char *err = NULL;
+    char errbuf[256];
     if (PQstatus(c) == PG_CONN_BAD) goto fail;
     int status = PG_POLL_WRITING;
     while (status != PG_POLL_OK && status != PG_POLL_FAILED) {
@@ -518,7 +519,7 @@ static PGconn *pg_dial(const char *url, double until, SqStr *code, SqStr *msg) {
         if (fd >= 0) {
             int pr = pg_poll_fd(fd, (short)(status == PG_POLL_READING ? POLLIN : POLLOUT), until, NULL);
             if (pr <= 0) {
-                err = pr == 0 ? "timed out connecting to PostgreSQL" : strerror(errno);
+                err = pr == 0 ? "timed out connecting to PostgreSQL" : sq_errno_text(errno, errbuf, sizeof errbuf);
                 goto fail;
             }
         }
@@ -904,7 +905,8 @@ static bool pg_learn(PgPool *p, PgConn *slot, const PGresult *res, const SqType 
             slot->types = sq_realloc(slot->types, (size_t)slot->cap_types * sizeof *slot->types);
         }
         slot->types[slot->ntypes].oid = oid;
-        slot->types[slot->ntypes++].by = PQntuples(r) ? *PQgetvalue(r, 0, 0) : 0;
+        const char *v = PQntuples(r) > 0 && PQnfields(r) > 0 ? PQgetvalue(r, 0, 0) : NULL;
+        slot->types[slot->ntypes++].by = v ? *v : 0;
         PQclear(r);
     }
     return true;
@@ -1695,7 +1697,8 @@ static int64_t sqx_postgres__next(SqHandle *h, double seconds, SqStr *payload, S
         l->polling = false;
         if (r == 0) break;
         if (r < 0 || !ok) {
-            pg_set_err(code, msg, "", r < 0 ? strerror(err) : PQerrorMessage(l->conn));
+            char errbuf[256];
+            pg_set_err(code, msg, "", r < 0 ? sq_errno_text(err, errbuf, sizeof errbuf) : PQerrorMessage(l->conn));
             ret = -1;
             break;
         }
