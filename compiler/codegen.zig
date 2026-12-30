@@ -194,6 +194,18 @@ const Gen = struct {
         return info.is_extern and std.mem.eql(u8, info.full_name, "Vec.len");
     }
 
+    /// The text in `text[a..b]`.
+    fn sliced(g: *Gen, n: *const Node) ?*const Node {
+        if (n.kind != .call) return null;
+        const info = g.s.fns.items[g.s.insts.items[n.kind.call.inst].fn_];
+        return if (info.module == 0 and std.mem.eql(u8, info.full_name, "str.slice")) n.kind.call.args[0].node else null;
+    }
+
+    /// The variable whose value is read there, or a part of it.
+    fn holder(g: *Gen, n: *const Node) ?u32 {
+        return if (g.sliced(n)) |x| g.holder(x) else root(n);
+    }
+
     /// `HashMap.get`, where the value lies in the `Option` itself.
     fn isGet(g: *Gen, inst: u32) bool {
         const in = g.s.insts.items[inst];
@@ -1416,7 +1428,7 @@ const Fun = struct {
             };
         }
         if (n.kind == .str or n.kind == .const_) return v;
-        const r = root(n) orelse return f.keep(v);
+        const r = f.g.holder(n) orelse return f.keep(v);
         for (later) |x| if (Mutates.check_(x, r)) return f.keep(v);
         // An index out of range has to stop the program now, not after what comes later.
         if (isPath(n)) return v;
@@ -1642,7 +1654,7 @@ const Fun = struct {
                 if (a.op) |op| {
                     if (ty == .str) {
                         // `s += s[1..3]`: the text added may live in the buffer that grows.
-                        if (!v.owned and a.value.kind != .str and root(a.value) != null and root(a.value) == root(a.target)) v = f.keep(v);
+                        if (!v.owned and a.value.kind != .str and g.holder(a.value) != null and g.holder(a.value) == root(a.target)) v = f.keep(v);
                         f.line("sq_str_append({s}, {s});", .{ f.address(place, ty), v.code });
                     } else {
                         const x = f.owned(ty, v.code);
@@ -2402,7 +2414,7 @@ const Fun = struct {
             }
             var v = f.steady(a.node, f.expr(a.node), later);
             // Read from a variable that the call itself changes.
-            if (!v.owned and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
+            if (!v.owned and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {
                 if (x.is_mut and root(x.node) == r) {
                     v = f.keep(v);
                     break;
@@ -2504,6 +2516,13 @@ const Fun = struct {
             return .{ .code = "0", .ty = .unit, .cheap = true };
         }
         const vals = f.externArgs(args, info.params, moves, false);
+        if (g.sliced(n)) |text| if (g.holder(text)) |r| if (!Mutates.check_(args[1].node, r) and !Mutates.check_(args[2].node, r)) {
+            // Borrowed from the text, as an element is from its list.
+            const to = if (n.open_end) g.fmt("sqx_str_len({s})", .{vals[0]}) else vals[2];
+            const t = f.temp();
+            f.line("SqStr {s} = sqx_str_part({s}, {s}, {s}, {s});", .{ t, vals[0], vals[1], to, f.site(n.span) });
+            return .{ .code = t, .ty = .str, .cheap = true };
+        };
         const generic_ret = g.s.types.kind(info.ret) == .param;
         for (vals, 0..) |code, i| {
             const value = if (n.open_end and i == 2) g.fmt("{s}({s})", .{ if (n.ty == .str) "sqx_str_len" else "sq_vec_len", vals[0] }) else code;
@@ -2575,7 +2594,7 @@ const Fun = struct {
             }
             var v = f.steady(a.node, f.expr(a.node), later);
             const generic = g.s.types.kind(params[i].ty) == .param;
-            if (generic and moves) v = f.keep(v) else if (!v.owned and !copes and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
+            if (generic and moves) v = f.keep(v) else if (!v.owned and !copes and a.node.kind != .str) if (g.holder(a.node)) |r| for (args) |x| {
                 if (x.is_mut and root(x.node) == r) {
                     v = f.keep(v);
                     break;

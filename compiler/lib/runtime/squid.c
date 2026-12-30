@@ -446,7 +446,8 @@ static inline uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site) {
     return (uint8_t)s.ptr[i];
 }
 static inline bool sq_boundary(SqStr s, int64_t i) { return i == 0 || i == s.len || ((uint8_t)s.ptr[i] & 0xC0) != 0x80; }
-static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+/// A slice for as long as `s` is there: it is not counted.
+static inline SqStr sqx_str_part(SqStr s, int64_t from, int64_t to, const SqSite *site) {
     if (SQ_UNLIKELY(from < 0 || to > s.len || from > to)) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, s.len);
@@ -454,8 +455,12 @@ static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSit
     }
     if (SQ_UNLIKELY(!sq_boundary(s, from) || !sq_boundary(s, to))) sq_trap(site, "the slice cuts a character in two");
     if (from == to) return (SqStr){0, "", 0};
-    sq_retain(s.buf);
     return (SqStr){s.buf, s.ptr + from, to - from};
+}
+static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
+    SqStr r = sqx_str_part(s, from, to, site);
+    sq_retain(r.buf);
+    return r;
 }
 static inline SqStr sq_sub(SqStr s, int64_t from, int64_t to) { return sqx_str_slice(s, from, to, 0); }
 static inline bool sqx_str_starts_with(SqStr s, SqStr p) { return s.len >= p.len && (p.len == 0 || memcmp(s.ptr, p.ptr, (size_t)p.len) == 0); }

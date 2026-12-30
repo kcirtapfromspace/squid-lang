@@ -1199,6 +1199,18 @@ fn Gen.is_len(self, inst: i64) -> bool {
     info.is_extern && info.full_name == "Vec.len"
 }
 
+/// The text in `text[a..b]`.
+fn Gen.sliced(self, n: tir.Node) !alloc -> Option(tir.Node) {
+    let .call(id, args) = n.kind else { return .none }
+    let info = self.s.fns[self.s.insts[id].func]
+    if info.module == 0 && info.full_name == "str.slice" { .some(args[0].node) } else { .none }
+}
+
+/// The variable whose value is read there, or a part of it.
+fn Gen.holder(self, n: tir.Node) !alloc -> Option(i64) {
+    if let .some(x) = self.sliced(n) { self.holder(x) } else { root(n) }
+}
+
 /// `HashMap.get`, where the value lies in the `Option` itself.
 fn Gen.is_get(mut self, inst: i64) !alloc -> bool {
     let i = self.s.insts[inst]
@@ -1872,7 +1884,7 @@ fn Fun.steady(mut self, mut g: Gen, n: tir.Node, v: Val, later: Vec(tir.Node)) !
         .constant(_) => return v
         _ => {}
     }
-    let .some(r) = root(n) else { return self.keep(mut g, v) }
+    let .some(r) = g.holder(n) else { return self.keep(mut g, v) }
     for x in later { if mutates(x, r) { return self.keep(mut g, v) } }
     // An index out of range has to stop the program now, not after what comes later.
     if is_path(n) { return v }
@@ -2136,7 +2148,7 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt) !alloc !panic {
                 if ty == types.STR {
                     // `s += s[1..3]`: the text added may live in the buffer that grows.
                     let is_str_lit = match value.kind { .text(_) => true, _ => false }
-                    if !v.owned && !is_str_lit && root(value).is_some() && root(value) == root(target) {
+                    if !v.owned && !is_str_lit && g.holder(value).is_some() && g.holder(value) == root(target) {
                         v = self.keep(mut g, v)
                     }
                     let addr = self.address(mut g, place, ty)
@@ -3090,7 +3102,7 @@ fn Fun.arguments(mut self, mut g: Gen, args: Vec(tir.Arg)) !alloc !panic -> Vec(
         // Read from a variable that the call itself changes.
         let is_str = match a.node.kind { .text(_) => true, _ => false }
         if !v.owned && !is_str {
-            if let .some(r) = root(a.node) {
+            if let .some(r) = g.holder(a.node) {
                 for x in args {
                     if x.is_mut && root(x.node) == .some(r) {
                         v = self.keep(mut g, v)
@@ -3210,6 +3222,14 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         return Val { code: "0", ty: types.UNIT, cheap: true }
     }
     let vals = self.extern_args(mut g, args, info.params, moves, false)
+    if let .some(text) = g.sliced(n) && let .some(r) = g.holder(text) && !mutates(args[1].node, r) && !mutates(args[2].node, r) {
+        // Borrowed from the text, as an element is from its list.
+        let to = if n.open_end { "sqx_str_len(${vals[0]})" } else { vals[2] }
+        let t = self.temp()
+        let st = self.site(mut g, n.span)
+        self.line(g, "SqStr ${t} = sqx_str_part(${vals[0]}, ${vals[1]}, ${to}, ${st});")
+        return Val { code: t, ty: types.STR, cheap: true }
+    }
     if n.open_end {
         let len = if n.ty == types.STR { "sqx_str_len" } else { "sq_vec_len" }
         vals[2] = "${len}(${vals[0]})"
@@ -3293,7 +3313,7 @@ fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), params: Vec(sema.Pa
         if generic && moves {
             v = self.keep(mut g, v)
         } else if !v.owned && !copes && !is_str {
-            if let .some(r) = root(a.node) {
+            if let .some(r) = g.holder(a.node) {
                 for x in args {
                     if x.is_mut && root(x.node) == .some(r) {
                         v = self.keep(mut g, v)
