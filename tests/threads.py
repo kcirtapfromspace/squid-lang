@@ -98,7 +98,7 @@ def main():
                 depths, trace = p.stderr.split("trap: stack overflow", 1)
                 print("stack depths:", depths.splitlines())
                 for line in trace.splitlines()[1:]:
-                    assert line.startswith(("  from dive", "  from main", "  from spawn")), p.stderr
+                    assert line.startswith(("  from dive", "  from closure in main", "  from closure in spawn")), p.stderr
             else:
                 assert p.returncode == 0 and not p.stderr, (name, p.stderr)
     print(f"3 threaded programs and stack overflow passed in {time.monotonic() - start:.2f}s")
