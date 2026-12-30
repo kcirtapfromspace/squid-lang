@@ -306,6 +306,7 @@ static inline void sq_str_drop(SqStr s) {
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
 static inline bool sq_str_eq(SqStr a, SqStr b) { return a.len == b.len && (a.ptr == b.ptr || sq_bytes_eq(a.ptr, b.ptr, (size_t)a.len)); }
 int sq_str_cmp(SqStr a, SqStr b);
+extern uint64_t sq_salt;
 uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
 SqStr sq_str_new(const char *p, int64_t n);
 SqStr sq_str_room(int64_t n);

@@ -1,0 +1,18 @@
+[package]
+name = "victim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Rust's standard library has none of this, so these are the crates that most people use.
+[dependencies]
+flate2 = "=1.1.11"
+regex = "=1.13.2"
+serde_json = "=1.0.157"
+tar = "=0.4.46"
+zip = { version = "=9.10.1", default-features = false, features = ["deflate"] }
+
+[profile.release]
+panic = "unwind"
+
+[workspace]

@@ -229,9 +229,11 @@ void *sq_handle_new(size_t size, void (*drop)(SqHandle *)) {
 }
 void sq_handle_free(void *p, const SqType *t SQ_UNUSED) { ((SqHandle *)p)->drop(p); }
 
-// ---- hashing: wyhash's mixing, seeded anew for each run so that nobody can pick colliding keys
+// ---- hashing: wyhash's mixing, seeded anew for each run
 
+// Two secrets. A key that can equal the other factor of a product makes it 0, whatever the seed is, so no factor is a known constant.
 static uint64_t sq_seed;
+uint64_t sq_salt;
 /// Bytes that nobody can guess.
 bool sq_random(void *dst, size_t n) {
 #if defined(__APPLE__) || defined(__wasi__)
@@ -247,6 +249,11 @@ bool sq_random(void *dst, size_t n) {
     }
 #endif
     return true;
+}
+static void sq_choose_seed(void) {
+    if (sq_random(&sq_seed, sizeof sq_seed) && sq_random(&sq_salt, sizeof sq_salt)) return;
+    sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
+    sq_salt = sq_seed * 0xe7037ed1a0b428dbULL ^ (uint64_t)(uintptr_t)&sq_seed;
 }
 static inline uint64_t sq_mix(uint64_t a, uint64_t b) {
 #ifdef __SIZEOF_INT128__
@@ -266,7 +273,7 @@ static inline uint64_t sq_read64(const uint8_t *p) {
     memcpy(&v, p, 8);
     return v;
 }
-static inline uint64_t sq_hash_u64(uint64_t x, uint64_t h) { return sq_mix(x ^ 0xa0761d6478bd642fULL, h ^ 0xe7037ed1a0b428dbULL); }
+static inline uint64_t sq_hash_u64(uint64_t x, uint64_t h) { return sq_mix(x ^ sq_salt, h ^ 0xe7037ed1a0b428dbULL); }
 static inline uint64_t sq_read32(const void *p) {
     uint32_t v;
     memcpy(&v, p, 4);
@@ -276,7 +283,7 @@ static inline uint64_t sq_hash_text(const void *data, size_t n, uint64_t h) {
     const uint8_t *p = data;
     size_t left = n;
     while (left > 16) {
-        h = sq_mix(sq_read64(p) ^ 0xa0761d6478bd642fULL, sq_read64(p + 8) ^ h);
+        h = sq_mix(sq_read64(p) ^ sq_salt, sq_read64(p + 8) ^ h);
         p += 16;
         left -= 16;
     }
@@ -288,7 +295,7 @@ static inline uint64_t sq_hash_text(const void *data, size_t n, uint64_t h) {
         a = sq_read32(p);
         b = sq_read32(p + left - 4);
     } else if (left) a = (uint64_t)p[0] << 16 | (uint64_t)p[left / 2] << 8 | p[left - 1];
-    return sq_mix(0xe7037ed1a0b428dbULL ^ n, sq_mix(a ^ 0x8ebc6af09c88c6e3ULL, b ^ h));
+    return sq_mix(0xe7037ed1a0b428dbULL ^ n, sq_mix(a ^ sq_salt, b ^ h));
 }
 uint64_t sq_hash_bytes(const void *data, size_t n, uint64_t h) { return sq_hash_text(data, n, h); }
 static inline bool sq_text_eq(const char *a, const char *b, size_t n) {
@@ -1641,7 +1648,7 @@ char *sq_mkdtemp(char *tmpl) {
 void sq_start(int argc, char **argv) {
     sq_argc = argc;
     sq_argv = argv;
-    sq_random(&sq_seed, sizeof sq_seed);
+    sq_choose_seed();
 }
 static bool sq_test_failed;
 static SqStr sq_test_err;
@@ -1739,7 +1746,7 @@ void sq_start(int argc, char **argv) {
     sq_argc = argc;
     sq_argv = argv;
     sq_thread_pool = &sq_main_pool;
-    if (!sq_random(&sq_seed, sizeof sq_seed)) sq_seed = (uint64_t)time(0) * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
+    sq_choose_seed();
     // stdio's own buffer is 4 KB for a file, a pipe and /dev/null.
     if (!isatty(1)) setvbuf(stdout, 0, _IOFBF, 1 << 16);
     signal(SIGPIPE, SIG_IGN);

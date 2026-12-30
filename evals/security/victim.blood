@@ -1,0 +1,21 @@
+// Blood's standard library. It has JSON and gzip, but no archives, regular expressions or server.
+namespace main
+
+fn trial(what: str, file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.compress.gzip.Error } {
+    if what == "json" {
+        let value = std.json.decode<std.json.Value>(std.sys.Fs.read_text(file)?)?
+        return "taken ${std.json.encode(value).len()}"
+    }
+    let b = std.sys.Fs.read(file)?
+    "${std.compress.gzip.decompress(b[..], std.compress.gzip.DEFAULT_MAX_OUT)?.len()} bytes"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let what = std.sys.Env.arg(0) ?? ""
+        let file = std.sys.Env.arg(1) ?? ""
+        let said: Option<str> = try { trial(what, file)? }
+        std.sys.Stdio.eprintln(said ?? "refused")
+        if said.is_some() { 0 } else { 3 }
+    }
+}

@@ -48,7 +48,7 @@ def test_run_suite():
 
 def test_std_suite(tmp):
     bad = []
-    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "regex", "decimal", "diff", "jwt", "lru", "markdown", "semver", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
+    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "decimal", "diff", "jwt", "lru", "markdown", "semver", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
     filtered = [
         ("glob", ["paths and Unicode", "bounded alternatives", "arbitrary patterns"]),
         ("cron", ["steps, lists", "bad schedules", "arbitrary schedule"]),
@@ -57,8 +57,11 @@ def test_std_suite(tmp):
         ("fs", ["files, mixed reads and errors", "copying a directory", "appending and raw bytes"]),
     ]
 
+    # From outside the library, as `std/task` beside it has tests that need threads.
+    (tmp / "regex.sq").write_text(pathlib.Path("compiler/lib/std/regex.sq").read_text())
+
     def one_full(m):
-        code, out, err = run([SQUIDC, "test", "--target", "wasm", "--sanitize", f"compiler/lib/std/{m}.sq"])
+        code, out, err = run([SQUIDC, "test", "--target", "wasm", "--sanitize", str(tmp / "regex.sq") if m == "regex" else f"compiler/lib/std/{m}.sq"])
         return f"std/{m}", code, out + err
 
     def one_filtered(item):
@@ -70,7 +73,7 @@ def test_std_suite(tmp):
         return f"std/{m}", 0, ""
 
     with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
-        for label, code, text in list(ex.map(one_full, full)) + list(ex.map(one_filtered, filtered)):
+        for label, code, text in list(ex.map(one_full, full + ["regex"])) + list(ex.map(one_filtered, filtered)):
             if code != 0:
                 bad.append(f"{label} failed (exit {code}):\n{text[-1200:]}")
 

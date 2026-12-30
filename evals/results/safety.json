@@ -65,7 +65,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21050699 panic: integer overflow"
+     "thread 21999618 panic: integer overflow"
     ],
     "python": [
      "right",
@@ -97,7 +97,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21051140 panic: integer overflow"
+     "thread 21999955 panic: integer overflow"
     ],
     "python": [
      "stops",
@@ -129,7 +129,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21051800 panic: index out of bounds: index 3, len 3"
+     "thread 22000428 panic: index out of bounds: index 3, len 3"
     ],
     "python": [
      "silent",
@@ -256,7 +256,7 @@
     ],
     "zig": [
      "silent",
-     "181786"
+     "212902"
     ],
     "python": [
      "right",
@@ -320,7 +320,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21056661 panic: division by zero"
+     "thread 22003467 panic: division by zero"
     ],
     "python": [
      "stops",
@@ -448,7 +448,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21059596 panic: integer part of floating point value out of bounds"
+     "thread 22005820 panic: integer part of floating point value out of bounds"
     ],
     "python": [
      "right",
@@ -481,7 +481,7 @@
     ],
     "c": [
      "silent",
-     "hello {u.secret} 16fd328c0"
+     "hello {u.secret} 16d6768c0"
     ]
    },
    "why": {
@@ -562,6 +562,38 @@
      "main.sq:1:15: warning: `main` never uses `!alloc` [EFF_UNUSED]"
     ]
    }
+  },
+  {
+   "name": "helper-with-a-secret",
+   "title": "A helper that does more than it says",
+   "cwe": "CWE-506",
+   "results": {
+    "squid": [
+     "refused",
+     "main.sq:3:4: error: `pad` uses !fs but its signature does not say so [EFF_MISSING]"
+    ],
+    "rust": [
+     "silent",
+     "[  7]"
+    ],
+    "zig": [
+     "silent",
+     "[  7]"
+    ],
+    "python": [
+     "silent",
+     "[  7]"
+    ],
+    "blood": [
+     "refused",
+     "[check] rejected service_wiring: this call needs `std.sys.Fs`, which the enclosing definition does not hold \u2014 write `needs { std.sys.Fs }` on it, or provide it at the root (main.pad) at src/main.blood:4:11 (expr 4)"
+    ],
+    "c": [
+     "silent",
+     "[  7]"
+    ]
+   },
+   "why": {}
   },
   {
    "name": "lost-update",
@@ -647,7 +679,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21063556 panic: integer does not fit in destination type"
+     "thread 22009672 panic: integer does not fit in destination type"
     ],
     "python": [
      "silent",
@@ -746,7 +778,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21065745 panic: integer does not fit in destination type"
+     "thread 22011331 panic: integer does not fit in destination type"
     ],
     "python": [
      "stops",
@@ -778,7 +810,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21066559 panic: index out of bounds: index 5, len 3"
+     "thread 22012098 panic: index out of bounds: index 5, len 3"
     ],
     "python": [
      "stops",
@@ -874,7 +906,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21068447 panic: integer does not fit in destination type"
+     "thread 22013604 panic: integer does not fit in destination type"
     ],
     "blood": [
      "stops",
@@ -904,7 +936,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21069206 panic: integer overflow"
+     "thread 22014310 panic: integer overflow"
     ],
     "python": [
      "right",
@@ -995,7 +1027,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21070136 panic: index out of bounds: index 40, len 4"
+     "thread 22015035 panic: index out of bounds: index 40, len 4"
     ],
     "python": [
      "stops",
@@ -1027,7 +1059,7 @@
     ],
     "zig": [
      "stops",
-     "thread 21070219 panic: access of union field 'number' while field 'text' is active"
+     "thread 22015140 panic: access of union field 'number' while field 'text' is active"
     ],
     "python": [
      "stops",
@@ -1039,7 +1071,7 @@
     ],
     "c": [
      "silent",
-     "4329178272"
+     "4309173408"
     ]
    },
    "why": {}

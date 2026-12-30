@@ -1,0 +1,60 @@
+// Everything here is Squid's own library with the limits that it comes with.
+import "std/env"
+import "std/fs"
+import "std/gzip"
+import "std/http"
+import "std/json"
+import "std/regex"
+import "std/tar"
+import "std/time"
+import "std/zip"
+
+fn trial(args: Vec(str)) !alloc !fs !net !time -> Result(str) {
+    let file = args[1]
+    match args[0] {
+        "json" => {
+            let _ = json.parse(fs.read_text(file)?)?
+            .ok("taken")
+        }
+        "gunzip" => .ok("${gzip.decompress(fs.read(file)?, 268435456)?.len()} bytes")
+        "unzip" => {
+            zip.unpack(zip.read(fs.read(file)?)?, args[2])?
+            .ok("unpacked")
+        }
+        "untar" => {
+            tar.unpack(tar.read(fs.read(file)?)?, args[2])?
+            .ok("unpacked")
+        }
+        "regex" => {
+            let text = fs.read_text(file)?
+            let start = time.monotonic()
+            let found = regex.compile("^(a+)+$")?.find(text).is_some()
+            .ok("${found} ${time.monotonic() - start}")
+        }
+        "keys" => {
+            let b = fs.read(file)?
+            let start = time.monotonic()
+            let seen: HashMap(Vec(u8), bool) = HashMap.new()
+            for i in 0..b.len() / 16 { seen[b[16 * i..16 * i + 16]] = true }
+            .ok("${seen.len()} ${time.monotonic() - start}")
+        }
+        "serve" => {
+            http.serve(http.Server { host: "127.0.0.1", port: file.to_i64() ?? 0, threads: 2 }, |r| http.text(200, "path=${r.path} body=${r.body.len()}\n"))?
+            .ok("")
+        }
+        _ => .ok("unknown trial")
+    }
+}
+
+fn main() !alloc !fs !io !net !proc !time -> i64 {
+    match trial(env.args()) {
+        .ok(line) => {
+            print(line)
+            0
+        }
+        .err(e) => {
+            print("refused: ${e}")
+            3
+        }
+    }
+}

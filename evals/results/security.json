@@ -1,0 +1,599 @@
+{
+ "machine": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+ "date": "2026-12-30",
+ "versions": {
+  "squid": "squidc 1.0.0-dev",
+  "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "zig": "0.16.0",
+  "python": "Python 3.15.3",
+  "blood": "blood 0.0.28 (#43475fb3, store vintage #b6a0044a)"
+ },
+ "results": {
+  "json: a million brackets deep": {
+   "squid": [
+    "refused",
+    "refused: JSON at byte 200 in [0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0][0"
+   ],
+   "rust": [
+    "refused",
+    "refused: recursion limit exceeded at line 1 column 128"
+   ],
+   "zig": [
+    "taken",
+    "taken"
+   ],
+   "python": [
+    "refused",
+    "refused: RecursionError Stack overflow (used 16352 kB) while decoding a JSON array from a unicode string"
+   ],
+   "blood": [
+    "refused",
+    "refused"
+   ]
+  },
+  "gzip: 2 MB become 2 GB": {
+   "squid": [
+    "refused",
+    "refused: it unpacks to more than 268435456 bytes"
+   ],
+   "rust": [
+    "grows",
+    "2085 MiB of memory"
+   ],
+   "zig": [
+    "grows",
+    "4662 MiB of memory"
+   ],
+   "python": [
+    "grows",
+    "2077 MiB of memory"
+   ],
+   "blood": [
+    "refused",
+    "refused"
+   ]
+  },
+  "zip: 2 MB become 2 GB": {
+   "squid": [
+    "refused",
+    "refused: ZIP: entry outside limits"
+   ],
+   "rust": [
+    "grows",
+    "2048 MiB on the disk"
+   ],
+   "zig": [
+    "grows",
+    "2048 MiB on the disk"
+   ],
+   "python": [
+    "grows",
+    "2048 MiB on the disk"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "zip: a false size": {
+   "squid": [
+    "refused",
+    "refused: ZIP: damaged DEFLATE stream"
+   ],
+   "rust": [
+    "refused",
+    "refused: i/o error: File is larger than its declared uncompressed size"
+   ],
+   "zig": [
+    "accepts",
+    "0 MiB"
+   ],
+   "python": [
+    "refused",
+    "refused: BadZipFile Bad CRC-32 for file 'zeros'"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "zip: `../` in a name": {
+   "squid": [
+    "refused",
+    "refused: unsafe archive path"
+   ],
+   "rust": [
+    "refused",
+    "refused: invalid Zip archive: Invalid file path"
+   ],
+   "zig": [
+    "refused",
+    "refused: ZipBadFilename"
+   ],
+   "python": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "zip: an absolute name": {
+   "squid": [
+    "refused",
+    "refused: unsafe archive path"
+   ],
+   "rust": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "zig": [
+    "refused",
+    "refused: ZipBadFilename"
+   ],
+   "python": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "zip: through a link": {
+   "squid": [
+    "refused",
+    "refused: cannot make dir /private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-g5lbg2ek/into/d: not a directory"
+   ],
+   "rust": [
+    "refused",
+    "refused: invalid Zip archive: Path escapes the destination directory"
+   ],
+   "zig": [
+    "refused",
+    "refused: NotDir"
+   ],
+   "python": [
+    "refused",
+    "refused: NotADirectoryError [Errno 20] Not a directory: '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-un_ejgnj/into/d/evil.txt'"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "tar: `../` in a name": {
+   "squid": [
+    "refused",
+    "refused: unsafe archive path"
+   ],
+   "rust": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "zig": [
+    "refused",
+    "refused: TarComponentsOutsideStrippedPrefix"
+   ],
+   "python": [
+    "refused",
+    "refused: OutsideDestinationError '../outside/evil.txt' would be extracted to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-uwzklnxj/outside/ev"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "tar: an absolute name": {
+   "squid": [
+    "refused",
+    "refused: unsafe archive path"
+   ],
+   "rust": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "zig": [
+    "refused",
+    "refused: TarComponentsOutsideStrippedPrefix"
+   ],
+   "python": [
+    "safe",
+    "nothing outside, the rest unpacked"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "tar: through a link": {
+   "squid": [
+    "refused",
+    "refused: cannot extract symbolic links"
+   ],
+   "rust": [
+    "refused",
+    "refused: trying to unpack outside of destination path: /private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-eul3_t_u/into"
+   ],
+   "zig": [
+    "escapes",
+    "wrote outside of the folder"
+   ],
+   "python": [
+    "refused",
+    "refused: LinkOutsideDestinationError 'd' would link to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-_l_4yzbo/outside', which is outside the d"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "tar: through a hard link": {
+   "squid": [
+    "refused",
+    "refused: tar: unsupported member type"
+   ],
+   "rust": [
+    "refused",
+    "refused: failed to unpack `/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-g770sj1w/into/h`"
+   ],
+   "zig": [
+    "refused",
+    "refused: TarUnsupportedHeader"
+   ],
+   "python": [
+    "refused",
+    "refused: LinkOutsideDestinationError 'h' would link to '/private/var/folders/fj/mgcp6x953cl18phndfzq12gc0000gn/T/trial-lsyb3n8_/outside/old.txt', which is outsi"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "regex: `^(a+)+$`": {
+   "squid": [
+    "taken",
+    "false 1.6749996575526893e-05"
+   ],
+   "rust": [
+    "taken",
+    "false 0.000069458"
+   ],
+   "zig": [
+    "-",
+    ""
+   ],
+   "python": [
+    "hangs",
+    "stopped after 10 s"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "map: keys against wyhash": {
+   "squid": [
+    "safe",
+    "1.0 times as long as other keys"
+   ],
+   "rust": [
+    "safe",
+    "1.1 times as long as other keys"
+   ],
+   "zig": [
+    "safe",
+    "1.0 times as long as other keys"
+   ],
+   "python": [
+    "safe",
+    "1.0 times as long as other keys"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "map: keys against a fixed seed": {
+   "squid": [
+    "safe",
+    "1.0 times as long as other keys"
+   ],
+   "rust": [
+    "safe",
+    "1.3 times as long as other keys"
+   ],
+   "zig": [
+    "slow",
+    "395.8 times as long as other keys"
+   ],
+   "python": [
+    "safe",
+    "1.2 times as long as other keys"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: two lengths": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "python": [
+    "smuggled",
+    "answered the hidden request"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a length and chunks": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "smuggled",
+    "answered the hidden request"
+   ],
+   "python": [
+    "safe",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a space before the colon": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "closed"
+   ],
+   "python": [
+    "smuggled",
+    "answered the hidden request"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a length with a sign": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a length below zero": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "python": [
+    "refused",
+    "closed"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a length with a `_`": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: an unknown coding": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 501 Not Implemented"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "python": [
+    "smuggled",
+    "answered the hidden request"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a chunk with a sign": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a chunk of 2^64 + 1": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 413 Content Too Large"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "closed"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a folded header": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: a zero byte in a header": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  },
+  "http: no host": {
+   "squid": [
+    "refused",
+    "HTTP/1.1 400 Bad Request"
+   ],
+   "rust": [
+    "-",
+    ""
+   ],
+   "zig": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "python": [
+    "accepts",
+    "HTTP/1.1 200 OK"
+   ],
+   "blood": [
+    "-",
+    ""
+   ]
+  }
+ },
+ "JSONTestSuite": {
+  "squid": {},
+  "rust": {},
+  "zig": {
+   "y_object_duplicated_key.json": "refused",
+   "y_object_duplicated_key_and_value.json": "refused"
+  },
+  "python": {
+   "n_number_NaN.json": "taken",
+   "n_number_infinity.json": "taken",
+   "n_number_minus_infinity.json": "taken"
+  },
+  "blood": {}
+ }
+}
