@@ -25,6 +25,7 @@ const usage =
     \\  squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
     \\  squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+    \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
@@ -54,6 +55,7 @@ const App = struct {
     filter: ?[]const u8 = null,
     folded: ?[]const u8 = null,
     names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
+    thread_sanitize: bool = false,
     sanitize: bool = false,
     target: types.Target = .native,
     dep_path: ?[]const u8 = null,
@@ -235,6 +237,12 @@ const App = struct {
         } else {
             cc_name = app.env.get("SQUID_CC") orelse "cc";
             try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
+            if (@import("builtin").os.tag == .linux) {
+                if (std.process.run(app.a, app.io, .{ .argv = &.{ cc_name, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null" } })) |probe| {
+                    if (probe.term == .exited and probe.term.exited == 0) try argv.append(app.a, "-fstack-clash-protection");
+                } else |_| {}
+            }
+            if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
         }
@@ -868,6 +876,7 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--emit-c")) app.emit_c = true //
             else if (std.mem.eql(u8, x, "--release")) app.release = true //
             else if (std.mem.eql(u8, x, "--check")) app.check = true //
+            else if (std.mem.eql(u8, x, "--sanitize=thread")) app.thread_sanitize = true //
             else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
             else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--path")) app.dep_path = next.get(args, &i) //
@@ -913,6 +922,8 @@ fn run(init: std.process.Init) !void {
     }
     const cmd = args[1];
     app.flags(@ptrCast(args[2..]));
+    if (app.thread_sanitize and app.target.isWasm()) App.fatal("--sanitize=thread requires a native target (no threads in WebAssembly)", .{});
+    if (app.thread_sanitize and app.sanitize) App.fatal("choose either --sanitize or --sanitize=thread", .{});
     const is = struct {
         fn f(x: []const u8, y: []const u8) bool {
             return std.mem.eql(u8, x, y);

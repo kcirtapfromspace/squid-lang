@@ -55,6 +55,8 @@ A failure shows a smaller example and a command to repeat it. Use `--samples N`
 to change the count, `--seed HEX` to override the seed derived from the test's
 source, and `--json` for one object per test. Inputs can nest and recurse but
 cannot contain functions, pointers or handles such as a mutex.
+For native programs, add `--sanitize` to `run`, `test` or `build` to check addresses, undefined
+behaviour and leaks. Use `--sanitize=thread` separately to catch data races.
 
 ## Statements
 

@@ -362,33 +362,34 @@ fn Walk.is_name(self, t: i64) -> bool { if let .unknown(_, _) = self.t.list[t] {
 
 // ---- where ways meet
 
-/// A number, or a length, that is one of two, and what it was where the ways parted.
-struct Met { v: i64, a: i64, b: i64, from: i64 }
+/// A number, or a length, that is one of several, and what it was where the ways parted.
+struct Met { v: i64, vals: Vec(i64), from: i64 }
 
-/// One value for both ways, and what it is on each.
-fn Walk.merge(mut self, a: i64, b: i64, from: i64, ty: i64, mut one: Vec(i64), mut other: Vec(i64), mut met: Vec(Met)) !alloc -> i64 {
-    if a == b || a < 0 || b < 0 { return if a < 0 { b } else { a } }
+/// One value for all ways. `sides` gets what it is on each.
+fn Walk.merge(mut self, vals: Vec(i64), from: i64, ty: i64, mut sides: Vec(Vec(i64)), mut met: Vec(Met)) !alloc -> i64 {
+    let a = vals[0]
+    if vals.all(|x| x == a) { return a }
     if self.is_struct(ty) {
         let out = a
         for i, f in self.fields(ty) {
-            let x = self.field(a, i, f)
-            let y = self.field(b, i, f)
-            if x == y { continue }
+            let parts: Vec(i64) = []
+            for v in vals { parts.push(self.field(v, i, f)) }
+            let first = parts[0]
+            if parts.all(|x| x == first) { continue }
             let o = if from < 0 { -1 } else { self.field(from, i, f) }
-            let z = self.merge(x, y, o, f, mut one, mut other, mut met)
+            let z = self.merge(parts, o, f, mut sides, mut met)
             out = self.t.with(out, i, z)
         }
         return out
     }
     let v = self.fresh("…", ty)
-    if types.is_int(ty) { met.push(Met { v, a, b, from }) }
+    if types.is_int(ty) { met.push(Met { v, vals, from }) }
     if self.has_length(ty) {
-        let x = self.t.length(a)
-        let y = self.t.length(b)
-        met.push(Met { v: self.t.length(v), a: x, b: y, from: if from < 0 { -1 } else { self.t.length(from) } })
+        let ns: Vec(i64) = []
+        for x in vals { ns.push(self.t.length(x)) }
+        met.push(Met { v: self.t.length(v), vals: ns, from: if from < 0 { -1 } else { self.t.length(from) } })
     }
-    one.push(self.t.equal(v, a))
-    other.push(self.t.equal(v, b))
+    for i, x in vals { sides[i].push(self.t.equal(v, x)) }
     v
 }
 
@@ -403,46 +404,51 @@ fn Walk.has_length(self, ty: i64) -> bool {
     if let .vec(_) = self.s.types.kind(ty) { true } else { false }
 }
 
-/// What is known where two ways meet that parted when the variables were `from`. `x` and `y` are values that
-/// go with the ways.
-fn Walk.meet(mut self, a: State, b: State, from: Vec(i64), x: i64, y: i64, ty: i64) !alloc -> Way {
-    if !b.live { return Way { state: a, value: x } }
-    if !a.live { return Way { state: b, value: y } }
-    let n = 0
-    while n < a.facts.len() && n < b.facts.len() && a.facts[n] == b.facts[n] { n += 1 }
-    let one = a.facts[n..]
-    let other = b.facts[n..]
-    let out = State { facts: a.facts[..n] }
-    for f in one { if other.contains(f) { out.facts.push(f) } }
+/// What is known where ways meet that parted when the variables were `from`. The values of type `ty` become
+/// one, unless they are -1.
+fn Walk.meet(mut self, all: Vec(Way), from: Vec(i64), ty: i64) !alloc -> Way {
+    let ways = all.filter(|w| w.state.live)
+    let n = ways.len()
+    if n == 0 { return Way { state: State { vars: from, facts: [self.t.no()], live: false }, value: -1 } }
+    let first = ways[0]
+    if n == 1 { return first }
+    let same = 0
+    while same < first.state.facts.len() && ways.all(|w| w.state.facts.get(same) == .some(first.state.facts[same])) { same += 1 }
+    let out = State { facts: first.state.facts[..same] }
+    let sides: Vec(Vec(i64)) = []
+    for w in ways { sides.push(w.state.facts[same..]) }
+    for f in sides[0] { if sides.all(|s| s.contains(f)) { out.facts.push(f) } }
     let met: Vec(Met) = []
-    let vars: Vec(i64) = []
-    for i in 0..max(a.vars.len(), b.vars.len()) {
-        let p = a.vars.get(i) ?? -1
-        let q = b.vars.get(i) ?? -1
+    for i in 0..first.state.vars.len() {
+        let vals = ways.map(|w| w.state.vars.get(i) ?? -1)
         let ty = if i < self.f.body.locals.len() { self.f.body.locals[i].ty } else { types.UNIT }
-        // A variable that only one way knows is not in sight any more.
-        vars.push(if p == q { p } else if p < 0 || q < 0 { -1 } else { self.merge(p, q, from.get(i) ?? -1, ty, mut one, mut other, mut met) })
+        // A variable that not all ways know is not in sight any more.
+        out.vars.push(if vals.any(|v| v < 0) { -1 } else { self.merge(vals, from.get(i) ?? -1, ty, mut sides, mut met) })
     }
-    out.vars = vars
-    let value = if x == y { x } else { self.merge(x, y, -1, ty, mut one, mut other, mut met) }
-    let first = self.all_of(one)
-    let second = self.all_of(other)
+    let values = ways.map(|w| w.value)
+    let value = if values.any(|v| v < 0) { -1 } else { self.merge(values, -1, ty, mut sides, mut met) }
     let saved = self.now
     // Whether a number went up or down is asked now, so that nobody has to look at all ways for it later.
     if met.len() <= 8 {
         for m in met {
             // Against what it was, or else one against the other.
-            let p = if m.from >= 0 { m.from } else { m.b }
-            let q = if m.from >= 0 { m.from } else { m.a }
-            if self.is_below(a, p, m.a) && self.is_below(b, p, m.b) { out.facts.push(self.t.at_most(p, m.v)) }
-            if self.is_below(a, m.a, p) && self.is_below(b, m.b, p) { out.facts.push(self.t.at_most(m.v, p)) }
-            if p == q { continue }
-            if self.is_below(a, q, m.a) && self.is_below(b, q, m.b) { out.facts.push(self.t.at_most(q, m.v)) }
-            if self.is_below(a, m.a, q) && self.is_below(b, m.b, q) { out.facts.push(self.t.at_most(m.v, q)) }
+            let ends = if m.from >= 0 { [m.from] } else if m.vals[0] == m.vals[n - 1] { [m.vals[0]] } else { [m.vals[0], m.vals[n - 1]] }
+            for p in ends {
+                let up = true
+                for i, w in ways { if up && !self.is_below(w.state, p, m.vals[i]) { up = false } }
+                if up { out.facts.push(self.t.at_most(p, m.v)) }
+                let down = true
+                for i, w in ways { if down && !self.is_below(w.state, m.vals[i], p) { down = false } }
+                if down { out.facts.push(self.t.at_most(m.v, p)) }
+            }
         }
     }
     self.now = out
-    let f = self.t.either(first, second)
+    let f = self.t.no()
+    for i in 0..n {
+        let side = self.all_of(sides[n - 1 - i])
+        f = self.t.either(side, f)
+    }
     self.fact(f)
     out = self.now
     self.now = saved
@@ -450,16 +456,71 @@ fn Walk.meet(mut self, a: State, b: State, from: Vec(i64), x: i64, y: i64, ty: i
 }
 
 fn Walk.is_below(mut self, s: State, x: i64, y: i64) !alloc -> bool {
+    if x == y { return true }
     self.now = s
     let goal = self.t.at_most(x, y)
     self.seems(goal)
 }
 
-fn Walk.meet_all(mut self, ways: Vec(State), from: Vec(i64)) !alloc -> State {
-    let out = State { live: false }
-    for w in ways { out = self.meet(out, w, from, -1, -1, types.UNIT).state }
-    if !out.live { out.facts = [self.t.no()] }
-    out
+/// Where states meet that have no values.
+fn Walk.join(mut self, states: Vec(State), from: Vec(i64)) !alloc -> State {
+    self.meet(states.map(|s| Way { state: s, value: -1 }), from, types.UNIT).state
+}
+
+/// All ways through `if` and `match` that give the value of `n`, each on its own as long as possible.
+fn Walk.ways(mut self, n: tir.Node) !alloc !panic -> Vec(Way) {
+    match n.kind {
+        .choose(conds, then, .some(other)) => {
+            let failed = self.conditions(conds)
+            let out = self.ways(then)
+            self.now = failed
+            let more = self.ways(other)
+            out.extend(more)
+            return out
+        }
+        .matches(x, arms) => {
+            let v = self.expr(x)
+            let out: Vec(Way) = []
+            for i, a in arms {
+                let yes = self.pattern(a.pattern, v)
+                let before = self.now
+                let rest = self.enter_arm(a, v, yes)
+                let more = self.ways(a.body)
+                out.extend(more)
+                self.now = before
+                // The checker has shown that one of the arms fits.
+                if i + 1 == arms.len() && a.guard.is_none() { break }
+                self.fact(self.t.not(yes))
+                self.now = self.join([self.now, rest], before.vars)
+            }
+            return out
+        }
+        .block(stmts, .some(x)) => {
+            self.f.later.push([])
+            for s in stmts { self.statement(s) }
+            let out: Vec(Way) = []
+            for w in self.ways(x) {
+                self.now = w.state
+                if self.now.live { self.defers(self.f.later.len() - 1) }
+                out.push(Way { state: self.now, value: w.value })
+            }
+            let _ = self.f.later.pop()
+            return out
+        }
+        _ => {}
+    }
+    let v = self.expr(n)
+    [Way { state: self.now, value: v }]
+}
+
+/// The value of an `if` or a `match`.
+fn Walk.branch(mut self, n: tir.Node) !alloc !panic -> i64 {
+    let from = self.now.vars
+    let all = self.ways(n)
+    let w = self.meet(all, from, n.ty)
+    self.now = w.state
+    if !self.now.live { self.dead() }
+    if w.value < 0 { self.nothing(n.ty) } else { w.value }
 }
 
 // ---- expressions
@@ -561,7 +622,7 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             self.now = before
             self.fact(self.t.not(there))
             let second = self.expr(other)
-            let w = self.meet(one, self.now, before.vars, value, second, n.ty)
+            let w = self.meet([Way { state: one, value }, Way { state: self.now, value: second }], before.vars, n.ty)
             self.now = w.state
             w.value
         }
@@ -595,20 +656,14 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             let _ = self.f.later.pop()
             v
         }
-        .choose(conds, then, other) => {
+        .choose(conds, then, .none) => {
             let from = self.now.vars
             let failed = self.conditions(conds)
             let v = self.expr(then)
-            let one = self.now
-            self.now = failed
-            let w = if let .some(e) = other {
-                let u = self.expr(e)
-                self.meet(one, self.now, from, v, u, n.ty)
-            } else { self.meet(one, self.now, from, v, v, types.UNIT) }
-            self.now = w.state
-            w.value
+            self.now = self.join([self.now, failed], from)
+            v
         }
-        .matches(x, arms) => self.matches(n, x, arms)
+        .choose(_, _, _) | .matches(_, _) => self.branch(n)
         .give(x) => {
             let v = if let .some(e) = x { self.expr(e) } else { self.nothing(types.UNIT) }
             self.leave(v)
@@ -645,27 +700,26 @@ fn Walk.logic(mut self, a: tir.Node, b: tir.Node, is_and: bool) !alloc !panic ->
     let right = self.now
     self.now = before
     self.fact(self.t.not(go))
-    let w = self.meet(right, self.now, before.vars, y, x, types.BOOL)
+    let w = self.meet([Way { state: right, value: y }, Way { state: self.now, value: x }], before.vars, types.BOOL)
     self.now = w.state
     w.value
 }
 
 /// Goes on where all conditions hold. What it gives is where one of them does not.
 fn Walk.conditions(mut self, conds: Vec(tir.Cond)) !alloc !panic -> State {
-    let failed = State { live: false }
+    let failed: Vec(State) = []
     let from = self.now.vars
     for c in conds {
         let v = self.expr(c.node)
         let yes = if let .some(p) = c.pattern { self.pattern(p, v) } else { v }
         let before = self.now
         self.fact(self.t.not(yes))
-        failed = self.meet(failed, self.now, from, -1, -1, types.UNIT).state
+        failed.push(self.now)
         self.now = before
         self.fact(yes)
         if let .some(p) = c.pattern { self.bind(p, v) }
     }
-    if !failed.live { failed.facts = [self.t.no()] }
-    failed
+    self.join(failed, from)
 }
 
 fn Walk.pattern(mut self, p: tir.Pattern, v: i64) !alloc -> i64 {
@@ -787,29 +841,6 @@ fn Walk.enter_arm(mut self, a: tir.Arm, v: i64, yes: i64) !alloc !panic -> State
     self.now = there
     self.fact(c)
     rest
-}
-
-fn Walk.matches(mut self, n: tir.Node, x: tir.Node, arms: Vec(tir.Arm)) !alloc !panic -> i64 {
-    let v = self.expr(x)
-    let out = Way { state: State { live: false }, value: -1 }
-    for i, a in arms {
-        let yes = self.pattern(a.pattern, v)
-        let before = self.now
-        let rest = self.enter_arm(a, v, yes)
-        let value = self.expr(a.body)
-        out = self.meet(out.state, self.now, before.vars, out.value, value, n.ty)
-        self.now = before
-        // The checker has shown that one of the arms fits.
-        if i + 1 == arms.len() && a.guard.is_none() { break }
-        self.fact(self.t.not(yes))
-        self.now = self.meet(self.now, rest, before.vars, -1, -1, types.UNIT).state
-    }
-    self.now = out.state
-    if !self.now.live {
-        self.dead()
-        return self.nothing(n.ty)
-    }
-    if out.value < 0 { self.nothing(n.ty) } else { out.value }
 }
 
 // ---- numbers
@@ -1206,7 +1237,7 @@ fn Walk.rounds(mut self, kind: Kind, start: i64, inv: Vec(tir.Node), body: tir.N
         self.now = s
         self.invariants(kind, next, inv, "this `invariant` may not hold after a round")
     }
-    self.now = self.meet_all(turn.out, entry.vars)
+    self.now = self.join(turn.out, entry.vars)
 }
 
 /// Shows the invariants for the round that `at` begins.
@@ -1338,25 +1369,26 @@ fn Walk.each_way(mut self, n: tir.Node, ask: bool) !alloc !panic -> bool {
             let one = self.now
             self.now = failed
             let y = self.each_way(other, ask)
-            self.now = self.meet(one, self.now, from, -1, -1, types.UNIT).state
+            self.now = self.join([one, self.now], from)
             return x && y
         }
         .matches(x, arms) => {
             let v = self.expr(x)
             let ok = true
-            let out = State { live: false }
+            let out: Vec(State) = []
+            let from = self.now.vars
             for i, a in arms {
                 let yes = self.pattern(a.pattern, v)
                 let before = self.now
                 let rest = self.enter_arm(a, v, yes)
                 if !self.each_way(a.body, ask) { ok = false }
-                out = self.meet(out, self.now, before.vars, -1, -1, types.UNIT).state
+                out.push(self.now)
                 self.now = before
                 if i + 1 == arms.len() && a.guard.is_none() { break }
                 self.fact(self.t.not(yes))
-                self.now = self.meet(self.now, rest, before.vars, -1, -1, types.UNIT).state
+                self.now = self.join([self.now, rest], before.vars)
             }
-            self.now = out
+            self.now = self.join(out, from)
             if !self.now.live { self.dead() }
             return ok
         }
@@ -1802,15 +1834,18 @@ fn Walk.look_into(mut self, id: i64, body: tir.Body, vars: Vec(i64), quiet: i64,
     self.hush += hush
     self.open.push(id)
     let saved = self.enter(body, vars)
-    let v = self.expr(body.body)
-    if self.now.live { self.leave(v) }
-    let out = Way { state: State { live: false }, value: -1 }
+    for w in self.ways(body.body) {
+        self.now = w.state
+        if self.now.live { self.leave(w.value) }
+    }
+    let ways: Vec(Way) = []
     for w in self.f.ways {
         // Only what goes back to the caller has to be one value.
         let s = w.state
         for i in 0..s.vars.len() { if i >= body.locals.len() || body.locals[i].kind != .param_mut { s.vars[i] = -1 } }
-        out = self.meet(out.state, s, vars, out.value, w.value, body.ret)
+        ways.push(Way { state: s, value: w.value })
     }
+    let out = self.meet(ways, vars, body.ret)
     self.f = saved.f
     let _ = self.open.pop()
     self.quiet -= quiet
@@ -1818,7 +1853,6 @@ fn Walk.look_into(mut self, id: i64, body: tir.Body, vars: Vec(i64), quiet: i64,
     if out.state.live { self.now = State { vars: saved.vars, facts: out.state.facts } } else {
         self.now.vars = saved.vars
         self.dead()
-        out.state.vars = vars
     }
     out
 }

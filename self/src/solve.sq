@@ -11,6 +11,9 @@ struct State {
     uses: Vec(i64) = []
     cursor: i64 = 0
     choices: Vec(i64) = []
+    /// Facts from here on up to `told` are what is always true of the terms.
+    given: i64 = 0
+    told: i64 = 0
     rows: Vec(i64) = []
     edges: Vec(i64) = []
     parent: HashMap(i64, i64) = HashMap.new()
@@ -436,6 +439,8 @@ fn State.choice(self, t: logic.Terms) -> Option(i64) {
         for x in xs {
             let cost = if t.args(x, .either) != .none || t.args(x, .both) != .none { 4 } else { 1 }
             if !self.focus.contains(x) { cost += 2 }
+            // First what is known of this place in the program, then what is true of all numbers and lists.
+            if i >= self.given { cost += if i < self.told { 8 } else { 4 } }
             if cost < best {
                 best = cost
                 pick = .some(x)
@@ -550,7 +555,7 @@ fn State.solve(mut self, mut t: logic.Terms, mut fuel: i64, depth: i64) !alloc -
 }
 
 fn attempt(mut t: logic.Terms, input: Vec(i64), effort: i64) !alloc -> Option(logic.Proof) {
-    let state = State { facts: input }
+    let state = State { facts: input, given: input.len() }
     for i, f in input {
         state.known[f] = i
         state.uses.push(0)
@@ -559,6 +564,7 @@ fn attempt(mut t: logic.Terms, input: Vec(i64), effort: i64) !alloc -> Option(lo
     if let .some(a) = state.propagate(mut t) { return .some(a.proof) }
     let fuel = effort
     if !state.discover(mut t, input, mut fuel) { return .none }
+    state.told = state.facts.len()
     .some(state.solve(mut t, mut fuel, 0)?.proof)
 }
 
@@ -860,4 +866,37 @@ test "10000 small models and hostile certificates" {
     }
     print("proved ${proved} of ${proved+open} without a counterexample")
     assert(proved > 0)
+}
+
+test "through an option" {
+    let t = logic.Terms {}
+    let found = t.unknown("found", .other)
+    let m = t.unknown("m", .other)
+    let c = t.unknown("c", .other)
+    let i = t.unknown("i", .number)
+    let v = t.unknown("v", .number)
+    let z = t.number(0)
+    let one = t.number(1)
+    let parts: Vec(i64) = []
+    for x in [found, m, c] {
+        let p = t.app(.payload(0, 0), [x], .other)
+        parts.push(t.app(.field(1), [p], .number))
+    }
+    let fe = parts[0]
+    let me = parts[1]
+    let ce = parts[2]
+    let ft = t.tag(found)
+    let mt = t.tag(m)
+    let ct = t.tag(c)
+    let yes = t.equal(ft, z)
+    let a = t.either(t.both(yes, t.equal(v, fe)), t.both(t.not(yes), t.equal(v, t.add(i, one))))
+    let cz = t.equal(ct, z)
+    let b1 = t.either(t.both(cz, t.below(i, ce)), t.both(t.not(cz), t.equal(ct, one)))
+    let b2 = t.either(t.both(cz, t.both(t.equal(mt, z), t.equal(me, ce))), t.both(t.not(cz), t.equal(mt, one)))
+    let b = t.both(b1, t.both(b2, t.equal(m, found)))
+    examples([t.natural(i), a, b], [t.natural(v)], [], t)
+    let w = t.unknown("w", .number)
+    let ten = t.equal(w, t.number(10))
+    let none = t.equal(ft, one)
+    examples([t.natural(i), a, t.either(t.both(ten, b), t.both(t.not(ten), none))], [t.natural(v)], [], t)
 }
