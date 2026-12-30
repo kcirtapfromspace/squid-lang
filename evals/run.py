@@ -50,6 +50,7 @@ DEPS = {
     "sha256": 'sha2 = "=0.10.9"',
     "json": 'serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }',
     "regex-redux": 'regex = "=1.13.2"',
+    "pidigits": 'num-bigint = "=0.5.1"',
 }
 
 
@@ -577,9 +578,7 @@ def main():
                     try:
                         cmd = build(part, name, lang, tool, work, row, opts.check)
                     except (ValueError, OSError) as exc:
-                        row["error"] = (
-                            "waiting for std/bigint" if name == "pidigits" else str(exc)
-                        )
+                        row["error"] = str(exc)
                         cmd = None
                     programs.append((row, cmd))
                 (speed if part == "speed" else compression)(
@@ -595,8 +594,7 @@ def main():
     failures = [
         r
         for r in rows
-        if "error" in r
-        and r["error"] not in ("no implementation", "waiting for std/bigint")
+        if "error" in r and r["error"] != "no implementation"
     ]
     if failures:
         raise SystemExit(1)
