@@ -1,0 +1,33 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+struct Key { name: str, city: str }
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let csv = ""
+    for _ in 0..n {
+        let name = next(mut seed, 6)
+        let city = next(mut seed, 3)
+        let amount = next(mut seed, 10000)
+        csv += "user${name},city${city},${amount}\n"
+    }
+    let sums: HashMap(Key, i64) = HashMap.new()
+    for line in csv.lines() {
+        let fields = line.split(",")
+        let key = Key { name: fields[0], city: fields[1] }
+        sums[key] = (sums.get(key) ?? 0) + fields[2].to_i64().unwrap()
+    }
+    let keys = sums.keys()
+    keys.sort_by(|a, b| {
+        if sums[a] != sums[b] { return sums[a] > sums[b] }
+        if a.name != b.name { return a.name < b.name }
+        a.city < b.city
+    })
+    for k in keys { print("${k.name},${k.city},${sums[k]}") }
+}

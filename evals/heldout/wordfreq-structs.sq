@@ -1,0 +1,31 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+struct Record { word: str, source: str }
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let records: Vec(Record) = []
+    for _ in 0..n {
+        let word = next(mut seed, 24)
+        let source = next(mut seed, 5)
+        records.push(Record { word: "Word${word}", source: "feed${source}" })
+    }
+    let empty: HashMap(str, i64) = HashMap.new()
+    let counts = records.filter(|r| r.source != "feed0")
+        .map(|r| r.word.lower())
+        .fold(empty, |acc, w| {
+            let m = acc
+            m[w] = (m.get(w) ?? 0) + 1
+            m
+        })
+    let keys = counts.keys()
+    keys.sort()
+    let report = keys.map(|w| "${w}=${counts[w]}").join(", ")
+    print(report)
+}

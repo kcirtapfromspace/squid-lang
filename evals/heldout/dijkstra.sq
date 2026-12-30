@@ -1,0 +1,35 @@
+import "std/env"
+import "std/heap"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+struct Visit { cost: i64, cell: i64 }
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let weights: Vec(i64) = []
+    for _ in 0..n * n { weights.push(1 + next(mut seed, 99)) }
+    let dist = Vec.filled(n * n, 9223372036854775807)
+    let queue = heap.by<Visit>(|a, b| a.cost < b.cost || (a.cost == b.cost && a.cell < b.cell))
+    if n > 0 {
+        dist[0] = 0
+        queue.push(Visit { cost: 0, cell: 0 })
+    }
+    while let .some(v) = queue.pop() {
+        let i = v.cell
+        if v.cost != dist[i] { continue }
+        for j in [i - n, i + n, i - 1, i + 1] {
+            if j < 0 || j >= n * n || (j / n != i / n && j % n != i % n) { continue }
+            let cost = v.cost + weights[j]
+            if cost < dist[j] {
+                dist[j] = cost
+                queue.push(Visit { cost, cell: j })
+            }
+        }
+    }
+    print(dist.fold(0, |a, b| a + b))
+}

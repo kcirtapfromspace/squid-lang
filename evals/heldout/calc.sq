@@ -1,0 +1,95 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+enum Token { num(i64), op(u8) }
+enum Expr { num(i64), binary(u8, Expr, Expr) }
+fn tokenize(s: str) !alloc -> Vec(Token) {
+    let tokens: Vec(Token) = []
+    let i = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            let value = 0
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                value = value * 10 + s.byte(i).to_i64() - '0'
+                i += 1
+            }
+            tokens.push(.num(value))
+        } else {
+            tokens.push(.op(c))
+            i += 1
+        }
+    }
+    tokens
+}
+struct Parser { tokens: Vec(Token), pos: i64 = 0 }
+fn Parser.atom(mut self: Parser) !alloc !panic -> Expr {
+    let t = self.tokens[self.pos]
+    self.pos += 1
+    match t {
+        .num(x) => .num(x)
+        .op(c) => {
+            assert(c == '(')
+            let e = self.expr()
+            assert(self.tokens[self.pos] == .op(')'))
+            self.pos += 1
+            e
+        }
+    }
+}
+
+fn Parser.term(mut self: Parser) !alloc !panic -> Expr {
+    let e = self.atom()
+    while self.pos < self.tokens.len() && self.tokens[self.pos] == .op('*') {
+        self.pos += 1
+        e = .binary('*', e, self.atom())
+    }
+    e
+}
+
+fn Parser.expr(mut self: Parser) !alloc !panic -> Expr {
+    let e = self.term()
+    while self.pos < self.tokens.len() {
+        let .op(c) = self.tokens[self.pos] else { break }
+        if c != '+' && c != '-' { break }
+        self.pos += 1
+        e = .binary(c, e, self.term())
+    }
+    e
+}
+
+fn eval(e: Expr) -> i64 {
+    match e {
+        .num(n) => n
+        .binary(c, l, r) => {
+            let a = eval(l)
+            let b = eval(r)
+            if c == '+' { a + b } else if c == '-' { a - b } else { a * b }
+        }
+    }
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let total = 0
+    for _ in 0..n {
+        let a = next(mut seed, 100)
+        let b = next(mut seed, 100)
+        let c = next(mut seed, 100)
+        let d = next(mut seed, 100)
+        let e = next(mut seed, 100)
+        let op = if next(mut seed, 2) == 0 { "+" } else { "-" }
+        let s = "${a}*(${b}${op}${c})+${d}*${e}-${b}"
+        let p = Parser { tokens: tokenize(s) }
+        let tree = p.expr()
+        assert(p.pos == p.tokens.len())
+        total += eval(tree)
+    }
+    print(total)
+}

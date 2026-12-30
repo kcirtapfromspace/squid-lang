@@ -1,0 +1,28 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+struct Particle { x: f64, y: f64, vx: f64, vy: f64, id: i64 }
+fn sample(mut seed: u64) -> f64 { (next(mut seed, 2048) - 1024).to_f64() / 1024.0 }
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let points: Vec(Particle) = []
+    for id in 0..n {
+        points.push(Particle { x: sample(mut seed), y: sample(mut seed), vx: sample(mut seed), vy: sample(mut seed), id })
+    }
+    let sum = 0
+    for _ in 0..50 {
+        for i in 0..n {
+            points[i].x += points[i].vx / 16.0
+            points[i].y += points[i].vy / 16.0
+        }
+        points.sort_by(|a, b| a.x < b.x || (a.x == b.x && a.id < b.id))
+        for i, p in points { sum += (i + 1) * (p.id + 1) + (p.y * 16384.0).to_i64() }
+    }
+    print(sum)
+}

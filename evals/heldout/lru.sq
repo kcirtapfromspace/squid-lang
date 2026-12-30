@@ -1,0 +1,52 @@
+import "std/env"
+
+fn next(mut seed: u64, limit: i64) -> i64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1)
+    (seed >> 32).to_i64() % limit
+}
+
+// Slot zero links the most and least recently used ends.
+struct Entry { key: i64, prev: i64 = 0, next: i64 = 0 }
+struct Cache {
+    slots: Vec(Entry)
+    index: HashMap(i64, i64)
+    capacity: i64
+}
+
+fn Cache.touch(mut self: Cache, key: i64) !alloc -> bool {
+    let found = self.index.get(key)
+    let i = found ?? 0
+    if i == 0 {
+        if self.index.len() == self.capacity {
+            i = self.slots[0].prev
+            let _ = self.index.remove(self.slots[i].key)
+        } else {
+            i = self.slots.len()
+            self.slots.push(Entry { key })
+        }
+        self.index[key] = i
+    }
+    let a = self.slots[i].prev
+    let b = self.slots[i].next
+    if found != .none || a != 0 || b != 0 {
+        self.slots[a].next = b
+        self.slots[b].prev = a
+    }
+    let first = self.slots[0].next
+    self.slots[i] = Entry { key, next: first }
+    self.slots[first].prev = i
+    self.slots[0].next = i
+    found != .none
+}
+
+fn main() !proc !alloc !panic !io {
+    let n = env.args()[0].to_i64().unwrap()
+    let seed: u64 = 42
+
+    let cache = Cache { slots: [Entry { key: 0 }], index: HashMap.new(), capacity: 4096 }
+    let hits = 0
+    for _ in 0..n {
+        if cache.touch(next(mut seed, 8192)) { hits += 1 }
+    }
+    print(hits)
+}
