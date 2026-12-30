@@ -1,0 +1,506 @@
+/// Zstandard, read completely and written simply.
+///
+/// Zstandard compression (RFC 8878). Reads raw, RLE and compressed blocks, 1/4-stream
+/// Huffman literals (direct/FSE weights, treeless), predefined/RLE/FSE/repeat tables,
+/// repeat offsets, skippable/concatenated frames and xxHash64 checksums (no dictionaries).
+/// Writes RLE, predefined-FSE LZ77 matches (raw literals) and raw blocks with checksums.
+///
+///     import "std/http"
+///     import "std/zstd"
+///     fn decode_http(r: http.Response) !alloc -> Result(Vec(u8)) {
+///         if r.header("content-encoding") == .some("zstd") { return .ok(zstd.decompress(r.body)?) }
+///         .ok(r.body)
+///     }
+
+import "std/bytes"
+
+/// Invalid, truncated, corrupt or unsupported Zstandard data.
+pub struct ZstdError { message: str }
+/// Includes the format name.
+pub fn ZstdError.show(self: ZstdError) !alloc -> str { "Zstd: ${self.message}" }
+/// Limits for decompressing Zstandard frames (default 128 MiB output and window).
+pub struct Options { max_size: i64 = 134217728, max_window: i64 = 134217728 }
+fn bad(m: str) -> ZstdError { ZstdError { message: m } }
+fn rol(x: u64, r: i64) -> u64 requires 1 <= r && r <= 63 { (x << r) | (x >> (64 - r)) }
+fn rdl(b: Vec(u8), p: i64, n: i64) -> i64 requires p >= 0 && n >= 1 && n <= 4 && p + n <= b.len() ensures result >= 0 && result <= 4294967295 {
+    let v = 0
+    for i in 0..n { v = v + b[p + i].to_i64() * (1 << (i * 8)) }
+    v
+}
+fn take_le(b: Vec(u8), mut p: i64, e: i64, n: i64) -> Result(i64, ZstdError) requires p >= 0 && e >= p && e <= b.len() && n >= 1 && n <= 4 ensures match result { .ok(v) => v >= 0 && v <= 4294967295 && p >= old(p) && p <= e, .err(_) => true } {
+    if e - p < n { return .err(bad("truncated input")) }
+    let v = rdl(b, p, n)
+    p += n
+    .ok(v)
+}
+fn u64l(b: Vec(u8), p: i64) -> u64 { bytes.read_u64_le(b, p) ?? 0 }
+fn put3(mut out: Vec(u8), v: i64) !alloc { out.extend([(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8()]) }
+fn xr(a: u64, v: u64, q1: u64, q2: u64) -> u64 { rol(a.wrapping_add(v.wrapping_mul(q2)), 31).wrapping_mul(q1) }
+fn xxh64(d: Vec(u8), s: i64, len: i64) !alloc -> u64 requires s >= 0 && len >= 0 && s + len <= d.len() {
+    let q: Vec(u64) = [11400714785074694791, 14029467366897019727, 1609587929392839161, 9650029242287828579, 2870177450012600261]
+    let e = s + len
+    let i = s
+    let h = q[4]
+    if len >= 32 {
+        let v: Vec(u64) = [q[0].wrapping_add(q[1]), q[1], 0, (~q[0]).wrapping_add(1)]
+        while i + 32 <= e invariant s <= i && i <= e {
+            for j in 0..4 { v[j] = xr(v[j], u64l(d, i + j * 8), q[0], q[1]) }
+            i += 32
+        }
+        h = rol(v[0], 1).wrapping_add(rol(v[1], 7)).wrapping_add(rol(v[2], 12)).wrapping_add(rol(v[3], 18))
+        for j in 0..4 { h = (h ^ xr(0, v[j], q[0], q[1])).wrapping_mul(q[0]).wrapping_add(q[3]) }
+    }
+    h = h.wrapping_add(len.to_u64())
+    while i + 8 <= e invariant s <= i && i <= e {
+        h = rol(h ^ xr(0, u64l(d, i), q[0], q[1]), 27).wrapping_mul(q[0]).wrapping_add(q[3])
+        i += 8
+    }
+    if i + 4 <= e {
+        h = rol(h ^ rdl(d, i, 4).wrap_u32().to_u64().wrapping_mul(q[0]), 23).wrapping_mul(q[1]).wrapping_add(q[2])
+        i += 4
+    }
+    while i < e invariant s <= i && i <= e {
+        h = rol(h ^ d[i].to_u64().wrapping_mul(q[4]), 11).wrapping_mul(q[0])
+        i += 1
+    }
+    h = (h ^ (h >> 33)).wrapping_mul(q[1])
+    let b = (h ^ (h >> 29)).wrapping_mul(q[2])
+    b ^ (b >> 32)
+}
+
+fn hbit(x: i64) -> i64 requires x >= 1 ensures result >= 0 && result <= 62 {
+    let b = 0
+    while (x >> b) > 1 && b < 62 invariant 0 <= b && b <= 62 { b += 1 }
+    b
+}
+fn xbits(c: i64, ml: bool) -> i64 { if ml { if c < 32 { 0 } else if c < 36 { 1 } else if c < 38 { 2 } else if c < 40 { 3 } else if c < 42 { 4 } else if c == 42 { 5 } else { c - 36 } } else if c < 16 { 0 } else if c < 20 { 1 } else if c < 22 { 2 } else if c < 24 { 3 } else if c == 24 { 4 } else { c - 19 } }
+fn xbase(c: i64, ml: bool) -> i64 {
+    let cut = if ml { 32 } else { 16 }
+    if c < cut { return if ml { c + 3 } else { c } }
+    let b = if ml { 35 } else { 16 }
+    for i in cut..c { b += 1 << xbits(i, ml) }
+    b
+}
+struct Fse { al: i64 = 0, sym: Vec(i64) = [], nb: Vec(i64) = [], base: Vec(i64) = [] }
+fn build_fse(probs: Vec(i64), al: i64) !alloc -> Result(Fse, ZstdError) requires al >= 0 && al <= 9 {
+    let sz = 1 << al
+    let sym = Vec.filled(sz, 0)
+    let next = Vec.filled(probs.len(), 0)
+    let hi = sz - 1
+    for s, p in probs { if p == -1 {
+        if hi < 0 { return .err(bad("FSE overflow")) }
+        sym[hi] = s
+        hi -= 1
+        next[s] = 1
+    } }
+    let pos = 0
+    for s, p in probs { if p > 0 {
+        next[s] = p
+        for _ in 0..p {
+            sym[pos] = s
+            pos = (pos + (sz >> 1) + (sz >> 3) + 3) & (sz - 1)
+            while pos > hi { pos = (pos + (sz >> 1) + (sz >> 3) + 3) & (sz - 1) }
+        }
+    } }
+    if pos != 0 { return .err(bad("corrupt FSE")) }
+    let nb: Vec(i64) = []
+    let base: Vec(i64) = []
+    for i in 0..sz {
+        let ns = next[sym[i]]
+        if ns < 1 || ns >= 2 * sz { return .err(bad("corrupt FSE")) }
+        next[sym[i]] = ns + 1
+        nb.push(al - hbit(ns))
+        base.push((ns << (al - hbit(ns))) - sz)
+    }
+    .ok(Fse { al, sym, nb, base })
+}
+
+fn def_fse(k: i64) !alloc -> Result(Fse, ZstdError) {
+    if k == 0 { return build_fse([4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1], 6) }
+    if k == 1 { return build_fse([1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1], 5) }
+    build_fse([1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1], 6)
+}
+
+fn fwd(src: Vec(u8), p: i64, e: i64, bit: i64, n: i64) -> i64 requires p >= 0 && e <= src.len() && bit >= 0 && n >= 0 && n <= 24 ensures result >= 0 && result <= 16777215 {
+    let v = 0
+    for k in 0..n { if p + (bit + k) / 8 < e { v = v + (((src[p + (bit + k) / 8].to_i64() >> ((bit + k) % 8)) & 1) << k) } }
+    v
+}
+
+fn read_fse(src: Vec(u8), s: i64, e: i64, ms: i64, mal: i64, mut used: i64) !alloc -> Result(Fse, ZstdError) requires s >= 0 && e >= s && e <= src.len() && ms >= 0 && ms <= 52 && mal >= 5 && mal <= 9 {
+    if s >= e || fwd(src, s, e, 0, 4) + 5 > mal { return .err(bad("bad FSE header")) }
+    let al = fwd(src, s, e, 0, 4) + 5
+    let bit = 4
+    let th = 1 << al
+    let rem = th + 1
+    let nb = al + 1
+    let probs = Vec.filled(ms + 1, 0)
+    let sym = 0
+    let pz = false
+    while rem > 1 && sym <= ms {
+        if s + bit / 8 >= e { return .err(bad("truncated FSE")) }
+        while pz {
+            if sym > ms || s + bit / 8 >= e { return .err(bad("bad FSE zeros")) }
+            let r = fwd(src, s, e, bit, 2)
+            bit += 2
+            sym += r
+            pz = r == 3
+        }
+        if sym > ms { return .err(bad("FSE symbol")) }
+        let mv = 2 * th - 1 - rem
+        let low = fwd(src, s, e, bit, nb - 1)
+        let f = if low < mv { low } else { fwd(src, s, e, bit, nb) }
+        bit += if low < mv { nb - 1 } else { nb }
+        let p = (if low < mv { low } else if f >= th { f - mv } else { f }) - 1
+        if (if p == -1 { 1 } else { p }) > rem - 1 { return .err(bad("FSE overflow")) }
+        rem -= if p == -1 { 1 } else { p }
+        probs[sym] = p
+        sym += 1
+        pz = p == 0
+        while rem < th && nb > 1 {
+            nb -= 1
+            th = th >> 1
+        }
+    }
+    used = (bit + 7) / 8
+    if rem != 1 || s + used > e { return .err(bad("incomplete FSE")) }
+    build_fse(probs[0..sym], al)
+}
+struct RBits { d: Vec(u8), s: i64, p: i64, acc: u64 = 0, av: i64 = 0 }
+fn rb_init(d: Vec(u8), s: i64, e: i64) -> Result(RBits, ZstdError) requires s >= 0 && e >= s && e <= d.len() {
+    if s >= e || d[e - 1] == 0 { return .err(bad("bad bitstream")) }
+    let hi = hbit(d[e - 1].to_i64())
+    .ok(RBits { d, s, p: e - 1, acc: (d[e - 1].to_i64() & ((1 << hi) - 1)).to_u64(), av: hi })
+}
+
+fn RBits.read(mut self: RBits, n: i64) -> Result(i64, ZstdError) requires n >= 0 && n <= 32 {
+    while self.av <= 56 && self.p > self.s {
+        self.p -= 1
+        self.acc = (self.acc << 8) | self.d[self.p].to_u64()
+        self.av += 8
+    }
+    if n == 0 { return .ok(0) }
+    if n > self.av { return .err(bad("bitstream underflow")) }
+    self.av -= n
+    .ok(((self.acc >> self.av) & ((1.to_u64() << n) - 1)).to_i64())
+}
+struct Huff { mb: i64 = 0, sym: Vec(u8) = [], bits: Vec(u8) = [] }
+fn read_huff(src: Vec(u8), s: i64, e: i64, mut used: i64) !alloc -> Result(Huff, ZstdError) requires s >= 0 && e >= s && e <= src.len() {
+    if s >= e { return .err(bad("truncated Huffman")) }
+    let hdr = src[s].to_i64()
+    let ws: Vec(i64) = []
+    used = if hdr >= 128 { 1 + (hdr - 126) / 2 } else { 1 + hdr }
+    if s + used > e { return .err(bad("truncated Huffman")) }
+    if hdr >= 128 {
+        for i in 0..(hdr - 127) { ws.push((src[s + 1 + i / 2].to_i64() >> (if i % 2 == 0 { 4 } else { 0 })) & 15) }
+    } else {
+        let fu = 0
+        let f = read_fse(src, s + 1, s + used, 12, 6, mut fu)?
+        let rb = rb_init(src, s + 1 + fu, s + used)?
+        let st = [rb.read(f.al)?, rb.read(f.al)?]
+        let t = 0
+        while ws.len() < 255 {
+            ws.push(f.sym[st[t]])
+            if rb.av + (rb.p - rb.s) * 8 < f.nb[st[t]] {
+                ws.push(f.sym[st[1 - t]])
+                break
+            }
+            st[t] = f.base[st[t]] + rb.read(f.nb[st[t]])?
+            t = 1 - t
+        }
+        if ws.len() > 255 || (ws.len() == 255 && rb.av + (rb.p - rb.s) * 8 >= f.nb[st[t]]) { return .err(bad("too many weights")) }
+    }
+    let tot = 0
+    for w in ws {
+        if w < 0 || w > 11 { return .err(bad("bad weight")) } else if w > 0 { tot += 1 << (w - 1) }
+    }
+    if tot == 0 || ws.len() > 255 || hbit(tot) + 1 > 11 { return .err(bad("bad Huffman")) }
+    let mb = hbit(tot) + 1
+    let left = (1 << mb) - tot
+    if left <= 0 || (left & (left - 1)) != 0 { return .err(bad("bad Huffman")) }
+    ws.push(hbit(left) + 1)
+    let sym: Vec(u8) = []
+    let bits: Vec(u8) = []
+    for w in 1..(mb + 1) { for c, ww in ws { if ww == w { for _ in 0..(1 << (w - 1)) {
+        sym.push(c.to_u8())
+        bits.push((mb + 1 - w).to_u8())
+    } } } }
+    .ok(Huff { mb, sym, bits })
+}
+
+fn dec_huff(h: Huff, src: Vec(u8), s: i64, e: i64, count: i64, mut out: Vec(u8)) !alloc -> Result(unit, ZstdError) requires s >= 0 && e >= s && e <= src.len() && count >= 0 {
+    let rb = rb_init(src, s, e)?
+    for _ in 0..count {
+        let _ = rb.read(0)?
+        let ix = ((if rb.av >= h.mb { rb.acc >> (rb.av - h.mb) } else { rb.acc << (h.mb - rb.av) }) & ((1.to_u64() << h.mb) - 1)).to_i64()
+        let nb = h.bits[ix].to_i64()
+        if nb == 0 || nb > rb.av { return .err(bad("corrupt Huffman")) }
+        rb.av -= nb
+        out.push(h.sym[ix])
+    }
+    if rb.av + (rb.p - rb.s) * 8 != 0 { return .err(bad("trailing Huffman bits")) }
+    .ok
+}
+struct FState { huff: Option(Huff) = .none, fse: Vec(Option(Fse)) = [.none, .none, .none], rep: Vec(i64) = [1, 4, 8] }
+fn decode_block(src: Vec(u8), s: i64, e: i64, fs: i64, win: i64, cap: i64, mut st: FState, mut out: Vec(u8)) !alloc -> Result(unit, ZstdError) requires s >= 0 && e >= s && e <= src.len() && fs >= 0 && fs <= out.len() ensures out.len() >= old(out).len() {
+    let p = s
+    if p >= e { return .err(bad("empty block")) }
+    let lt = src[p].to_i64() & 3
+    let sf = (src[p].to_i64() >> 2) & 3
+    let lits: Vec(u8) = []
+    if lt <= 1 {
+        let hl = if sf == 1 { 2 } else if sf == 3 { 3 } else { 1 }
+        let raw = take_le(src, mut p, e, hl)?
+        let rl = if hl == 1 { raw >> 3 } else { raw >> 4 }
+        if rl > cap || (lt == 0 && rl > e - p) || (lt == 1 && p >= e) { return .err(bad("bad literals")) }
+        lits = if lt == 0 { src[p..p + rl] } else { Vec.filled(rl, src[p]) }
+        p += if lt == 0 { rl } else { 1 }
+    } else {
+        let hl = if sf <= 1 { 3 } else if sf == 2 { 4 } else { 5 }
+        let bts = if sf <= 1 { 10 } else if sf == 2 { 14 } else { 18 }
+        let h = (if hl < 5 { take_le(src, mut p, e, hl)?.to_u64() } else {
+            let lo = take_le(src, mut p, e, 4)?.wrap_u32().to_u64()
+            lo | (take_le(src, mut p, e, 1)?.to_u64() << 32)
+        }) >> 4
+        let rl = (h & ((1.to_u64() << bts) - 1)).to_i64()
+        let cl = ((h >> bts) & ((1.to_u64() << bts) - 1)).to_i64()
+        if rl > cap || cl > e - p { return .err(bad("bad compressed literals")) }
+        let le = p + cl
+        if lt == 2 {
+            let u = 0
+            st.huff = .some(read_huff(src, p, le, mut u)?)
+            p += u
+        }
+        let huff = st.huff.ok_or(bad("treeless without table"))?
+        if sf == 0 { dec_huff(huff, src, p, le, rl, mut lits)? } else {
+            let szs = [take_le(src, mut p, le, 2)?, take_le(src, mut p, le, 2)?, take_le(src, mut p, le, 2)?]
+            let q = (rl + 3) / 4
+            if szs[0] + szs[1] + szs[2] > le - p || rl < 3 * q { return .err(bad("bad 4-stream")) }
+            for j in 0..4 {
+                dec_huff(huff, src, p, if j < 3 { p + szs[j] } else { le }, if j < 3 { q } else { rl - 3 * q }, mut lits)?
+                p = if j < 3 { p + szs[j] } else { le }
+            }
+        }
+        p = le
+    }
+    let n0 = take_le(src, mut p, e, 1)?
+    if n0 == 0 {
+        if p != e || lits.len() > cap { return .err(bad("bad block")) }
+        out.extend(lits)
+        return .ok
+    }
+    let nseq = if n0 < 128 { n0 } else if n0 < 255 { (n0 - 128) * 256 + take_le(src, mut p, e, 1)? } else { take_le(src, mut p, e, 2)? + 32512 }
+    let md = take_le(src, mut p, e, 1)?
+    if (md & 3) != 0 { return .err(bad("bad modes")) }
+    let tbls: Vec(Fse) = []
+    for k in 0..3 {
+        let m = (md >> (6 - k * 2)) & 3
+        let ms = if k == 0 { 35 } else if k == 1 { 31 } else { 52 }
+        if m == 0 { st.fse[k] = .some(def_fse(k)?) } else if m == 1 {
+            let sv = take_le(src, mut p, e, 1)?
+            if sv > ms { return .err(bad("bad RLE symbol")) }
+            st.fse[k] = .some(Fse { al: 0, sym: [sv], nb: [0], base: [0] })
+        } else if m == 2 {
+            let u = 0
+            st.fse[k] = .some(read_fse(src, p, e, ms, if k == 1 { 8 } else { 9 }, mut u)?)
+            p += u
+        }
+        tbls.push(st.fse[k].ok_or(bad("repeat without table"))?)
+    }
+    let rb = rb_init(src, p, e)?
+    let st3 = [rb.read(tbls[0].al)?, rb.read(tbls[1].al)?, rb.read(tbls[2].al)?]
+    let li = 0
+    let prod = 0
+    for i in 0..nseq {
+        let ov = (1 << tbls[1].sym[st3[1]]) + rb.read(tbls[1].sym[st3[1]])?
+        let mv = xbase(tbls[2].sym[st3[2]], true) + rb.read(xbits(tbls[2].sym[st3[2]], true))?
+        let lv = xbase(tbls[0].sym[st3[0]], false) + rb.read(xbits(tbls[0].sym[st3[0]], false))?
+        if i + 1 < nseq { for j in [0, 2, 1] { st3[j] = tbls[j].base[st3[j]] + rb.read(tbls[j].nb[st3[j]])? } }
+        let ix = if ov > 3 { 4 } else { ov + (if lv == 0 { 1 } else { 0 }) }
+        let off = if ov > 3 { ov - 3 } else if ix <= 3 { st.rep[ix - 1] } else { st.rep[0] - 1 }
+        if ix >= 3 { st.rep[2] = st.rep[1] }
+        if ix >= 2 {
+            st.rep[1] = st.rep[0]
+            st.rep[0] = off
+        }
+        if lv > lits.len() - li || lv > cap - prod { return .err(bad("literals overflow")) }
+        out.extend(lits[li..li + lv])
+        li += lv
+        prod += lv
+        if off < 1 || off > min(win, out.len() - fs) || mv > cap - prod { return .err(bad("bad match")) }
+        for _ in 0..mv {
+            let b = out[out.len() - off]
+            out.push(b)
+        }
+        prod += mv
+    }
+    if rb.av + (rb.p - rb.s) * 8 != 0 || lits.len() - li > cap - prod { return .err(bad("bad tail")) }
+    out.extend(lits[li..lits.len()])
+    .ok
+}
+/// Decompresses one or more Zstandard frames with default limits (128 MiB).
+pub fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), ZstdError) { decompress_with(data, Options {}) }
+/// Decompresses one or more Zstandard frames with custom output and window limits.
+pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), ZstdError) {
+    if options.max_size < 0 || options.max_window < 0 || data.is_empty() { return .err(bad("invalid input")) }
+    let max_sz = min(options.max_size, 4611686018427387903)
+    let out: Vec(u8) = []
+    let p = 0
+    let n = data.len()
+    while p < n {
+        let magic = take_le(data, mut p, n, 4)?.wrap_u32()
+        if (magic & 0xFFFFFFF0) == 0x184D2A50 {
+            let sk = take_le(data, mut p, n, 4)?.wrap_u32().to_i64()
+            if sk > n - p { return .err(bad("truncated skippable")) }
+            p += sk
+            continue
+        }
+        if magic != 0xFD2FB528 { return .err(bad("bad magic")) }
+        let fhd = take_le(data, mut p, n, 1)?
+        if (fhd & 11) != 0 { return .err(bad("unsupported header flags or dictionary")) }
+        let ff = (fhd >> 6) & 3
+        let sg = (fhd & 32) != 0
+        let win = if sg { 0 } else {
+            let wd = take_le(data, mut p, n, 1)?
+            if 10 + (wd >> 3) > 31 { return .err(bad("bad window")) }
+            (1 << (10 + (wd >> 3))) + ((1 << (10 + (wd >> 3))) >> 3) * (wd & 7)
+        }
+        let fcs = if !sg && ff == 0 { 0 } else if ff == 3 {
+            if n - p < 8 || u64l(data, p) > 9223372036854775807 { return .err(bad("bad fcs")) }
+            p += 8
+            u64l(data, p - 8).to_i64()
+        } else { take_le(data, mut p, n, if ff == 0 { 1 } else if ff == 1 { 2 } else { 4 })? + (if ff == 1 { 256 } else { 0 }) }
+        if sg { win = fcs }
+        let fs = out.len()
+        if win > options.max_window || ((sg || ff > 0) && fcs > max_sz - fs) { return .err(bad("exceeds limit")) }
+        let bmax = min(131072, win)
+        let st = FState {}
+        while true {
+            let bh = take_le(data, mut p, n, 3)?
+            let bt = (bh >> 1) & 3
+            let bs = bh >> 3
+            let cap = min(bmax, max_sz - out.len())
+            if bt == 3 || (bt < 2 && bs > cap) || (bt == 0 && bs > n - p) || (bt == 1 && p >= n) || (bt == 2 && (bs > bmax || bs > n - p)) { return .err(bad("bad block")) }
+            if bt == 0 { out.extend(data[p..p + bs]) } else if bt == 1 { out.extend(Vec.filled(bs, data[p])) } else { decode_block(data, p, p + bs, fs, win, cap, mut st, mut out)? }
+            p += if bt == 1 { 1 } else { bs }
+            if (bh & 1) == 1 { break }
+        }
+        if (sg || ff > 0) && out.len() - fs != fcs { return .err(bad("fcs mismatch")) }
+        if (fhd & 4) != 0 && xxh64(out, fs, out.len() - fs).wrap_u32() != take_le(data, mut p, n, 4)?.wrap_u32() { return .err(bad("bad checksum")) }
+    }
+    .ok(out)
+}
+
+fn bput(mut out: Vec(u8), mut acc: u64, mut u: i64, val: i64, n: i64) !alloc {
+    acc = acc | (val.to_u64() << u)
+    u += n
+    while u >= 8 {
+        out.push((acc & 255).to_u8())
+        acc = acc >> 8
+        u -= 8
+    }
+}
+
+fn ffind(f: Fse, sym: i64, st: i64) -> i64 {
+    for u in 0..f.sym.len() { if f.sym[u] == sym && (st < 0 || (st >= f.base[u] && st < f.base[u] + (1 << f.nb[u]))) { return u } }
+    0
+}
+
+fn ecode(v: i64, ml: bool) -> i64 {
+    let c = if ml { if v < 35 { return v - 3 } else { 32 } } else if v < 16 { return v } else { 16 }
+    while c < (if ml { 52 } else { 35 }) && xbase(c + 1, ml) <= v { c += 1 }
+    c
+}
+
+fn enc_blk(src: Vec(u8), s: i64, len: i64, ts: Vec(Fse)) !alloc -> Vec(u8) requires s >= 0 && len >= 4 && s + len <= src.len() {
+    let e = s + len
+    let tbl = Vec.filled(4096, -1)
+    let lits: Vec(u8) = []
+    let seqs: Vec(i64) = []
+    let anc = s
+    let ip = s
+    while ip + 4 <= e {
+        let h = ((rdl(src, ip, 4).wrap_u32().to_u64().wrapping_mul(2654435761)) >> 20).to_i64() & 4095
+        let pr = tbl[h]
+        tbl[h] = ip
+        if pr >= s && pr < ip && rdl(src, pr, 4) == rdl(src, ip, 4) {
+            let ml = 4
+            while ip + ml < e && ml < 131072 && src[pr + ml] == src[ip + ml] { ml += 1 }
+            lits.extend(src[anc..ip])
+            seqs.extend([ip - anc, ip - pr + 3, ml])
+            ip += ml
+            anc = ip
+        } else { ip += 1 }
+    }
+    if seqs.is_empty() { return [] }
+    lits.extend(src[anc..e])
+    let blk: Vec(u8) = []
+    put3(mut blk, (lits.len() << 4) | 12)
+    blk.extend(lits)
+    let nseq = seqs.len() / 3
+    if nseq < 128 { blk.push(nseq.to_u8()) } else if nseq < 32512 { blk.extend([((nseq >> 8) + 128).to_u8(), (nseq & 255).to_u8()]) } else { blk.extend([255, ((nseq - 32512) & 255).to_u8(), ((nseq - 32512) >> 8).to_u8()]) }
+    blk.push(0)
+    let acc: u64 = 0
+    let used = 0
+    let st = [-1, -1, -1]
+    let i = nseq - 1
+    while i >= 0 {
+        let cs = [ecode(seqs[i * 3], false), hbit(seqs[i * 3 + 1]), ecode(seqs[i * 3 + 2], true)]
+        let us = [ffind(ts[0], cs[0], st[0]), ffind(ts[1], cs[1], st[1]), ffind(ts[2], cs[2], st[2])]
+        if i + 1 < nseq { for j in [1, 2, 0] { bput(mut blk, mut acc, mut used, st[j] - ts[j].base[us[j]], ts[j].nb[us[j]]) } }
+        st = us
+        bput(mut blk, mut acc, mut used, seqs[i * 3] - xbase(cs[0], false), xbits(cs[0], false))
+        bput(mut blk, mut acc, mut used, seqs[i * 3 + 2] - xbase(cs[2], true), xbits(cs[2], true))
+        bput(mut blk, mut acc, mut used, seqs[i * 3 + 1] - (1 << cs[1]), cs[1])
+        i -= 1
+    }
+    for j in [2, 1] { bput(mut blk, mut acc, mut used, st[j], ts[j].al) }
+    bput(mut blk, mut acc, mut used, st[0] | (1 << ts[0].al), ts[0].al + 1)
+    if used > 0 { blk.push((acc & 255).to_u8()) }
+    blk
+}
+
+/// Compresses bytes into a Zstandard frame with a content checksum.
+/// Uses RLE blocks, predefined-FSE LZ77 compressed blocks (raw literals), and raw blocks.
+pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
+    let n = data.len()
+    let out: Vec(u8) = [0x28, 0xB5, 0x2F, 0xFD, if n <= 4294967295 { 0xA4 } else { 0xE4 }]
+    if n <= 4294967295 { bytes.put_u32_le(mut out, n.to_u32()) } else { bytes.put_u64_le(mut out, n.to_u64()) }
+    if n == 0 { out.extend([1, 0, 0]) } else {
+        let ts = [def_fse(0).to_option() ?? Fse {}, def_fse(1).to_option() ?? Fse {}, def_fse(2).to_option() ?? Fse {}]
+        let p = 0
+        while p < n {
+            let ch = min(131072, n - p)
+            let last = if p + ch == n { 1 } else { 0 }
+            let k = 1
+            while k < ch && data[p + k] == data[p] { k += 1 }
+            let comp = if k < ch && ch >= 16 { enc_blk(data, p, ch, ts) } else { [] }
+            if k == ch && ch >= 4 {
+                put3(mut out, last | 2 | (ch << 3))
+                out.push(data[p])
+            } else if !comp.is_empty() && comp.len() < ch {
+                put3(mut out, last | 4 | (comp.len() << 3))
+                out.extend(comp)
+            } else {
+                put3(mut out, last | (ch << 3))
+                out.extend(data[p..p + ch])
+            }
+            p += ch
+        }
+    }
+    bytes.put_u32_le(mut out, xxh64(data, 0, n).wrap_u32())
+    out
+}
+
+test "RFC 8878 frame, RLE, compressed blocks and errors" {
+    assert_eq(xxh64([], 0, 0), 0xEF46DB3751D8E999)
+    let rle = Vec.filled(5000, 65.to_u8())
+    let text = "zstd RFC 8878 test string with repeats 0123456789\n".repeat(400).bytes()
+    let ct = compress(text)
+    assert(decompress(compress([]))? == [] && compress(rle).len() < 32 && decompress(compress(rle))? == rle)
+    assert(ct.len() < text.len() / 5 && decompress(ct)? == text)
+    assert_eq(decompress(bytes.concat([0x50, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 1, 2], ct))?, text)
+    assert(decompress([]).is_err() && decompress_with(ct, Options { max_size: 100 }).is_err() && decompress_with(ct, Options { max_window: 100 }).is_err())
+    ct[ct.len() - 1] = ct[ct.len() - 1] ^ 1
+    assert(decompress(ct).is_err())
+}

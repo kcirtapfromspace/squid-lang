@@ -1,0 +1,522 @@
+/// Encryption, signatures, key exchange and passwords. Nobody from outside has audited it.
+///
+/// ChaCha20-Poly1305 and XChaCha20-Poly1305 (RFC 8439),
+/// X25519 (RFC 7748), Ed25519 (RFC 8032), HKDF-SHA256 (RFC 5869),
+/// PBKDF2-HMAC-SHA256 (RFC 8018) and Argon2id (RFC 9106).
+/// No branch or index depends on secrets (Argon2id follows RFC 9106 indexing);
+/// digests compare in constant time; wrong key/nonce lengths error. AES is
+/// omitted (table timing leaks); Ed25519ctx/ph, Argon2d/i, X448 and Ed448 are
+/// not supported.
+///
+///     import "std/crypto"
+///     fn main() !alloc !rand -> Result(unit) {
+///         let k = crypto.nonce(32)?
+///         let n = crypto.nonce(12)?
+///         let ct = crypto.chacha20_poly1305_encrypt(k, n, "hdr".bytes(), "hi".bytes())?
+///         let _ = crypto.chacha20_poly1305_decrypt(k, n, "hdr".bytes(), ct)?
+///         .ok
+///     }
+
+import "std/blake"
+import "std/bytes"
+import "std/hash"
+import "std/rand"
+/// Invalid key/nonce length, parameter limit or authentication failure.
+pub struct CryptoError { message: str }
+/// Includes the module name.
+pub fn CryptoError.show(self: CryptoError) !alloc -> str { "Crypto: ${self.message}" }
+fn bad(m: str) -> CryptoError { CryptoError { message: m } }
+/// Constant-time byte comparison when lengths match (lengths are public).
+pub fn constant_time_eq(a: Vec(u8), b: Vec(u8)) -> bool { hash.constant_time_eq(a, b) }
+/// Generates `len` cryptographically random bytes (`1..=1024`) for nonces or keys.
+pub fn nonce(len: i64) !rand !alloc -> Result(Vec(u8), CryptoError) {
+    if len < 1 || len > 1024 { return .err(bad("nonce length must be 1..1024")) }
+    let out = rand.bytes(len)
+    if out.len() != len { return .err(bad("system RNG unavailable")) }
+    .ok(out)
+}
+fn rol32(x: u32, r: i64) -> u32 requires r >= 1 && r <= 31 { (x << r) | (x >> (32 - r)) }
+fn ror64(x: u64, r: i64) -> u64 requires r >= 1 && r <= 63 { (x >> r) | (x << (64 - r)) }
+fn u32l(d: Vec(u8), p: i64) -> u32 requires p >= 0 && p + 4 <= d.len() { d[p].to_u32() | (d[p + 1].to_u32() << 8) | (d[p + 2].to_u32() << 16) | (d[p + 3].to_u32() << 24) }
+fn u64b(d: Vec(u8), p: i64) -> u64 requires p >= 0 && p + 8 <= d.len() { (d[p].to_u64() << 56) | (d[p + 1].to_u64() << 48) | (d[p + 2].to_u64() << 40) | (d[p + 3].to_u64() << 32) | (d[p + 4].to_u64() << 24) | (d[p + 5].to_u64() << 16) | (d[p + 6].to_u64() << 8) | d[p + 7].to_u64() }
+fn put32l(mut out: Vec(u8), v: u32) !alloc { for s in 0..4 { out.push(((v >> (s * 8)) & 255).to_u8()) } }
+fn clamp32(src: Vec(u8)) !alloc -> Vec(u8) requires src.len() >= 32 {
+    let a = src[0..32]
+    a[0] = a[0] & 248
+    a[31] = (a[31] & 63) | 64
+    a
+}
+
+fn chacha_blk(key: Vec(u8), tail: Vec(u32), add: bool) !alloc -> Vec(u32) requires key.len() == 32 && tail.len() == 4 {
+    let st: Vec(u32) = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    for i in 0..8 { st.push(u32l(key, i * 4)) }
+    st.extend(tail)
+    let w = st
+    for r in 0..80 {
+        let ix = [r & 3, (((r & 3) + ((r >> 2) & 1)) & 3) + 4, (((r & 3) + 2 * ((r >> 2) & 1)) & 3) + 8, (((r & 3) + 3 * ((r >> 2) & 1)) & 3) + 12]
+        for h in 0..2 {
+            w[ix[0]] = w[ix[0]].wrapping_add(w[ix[1]])
+            w[ix[3]] = rol32(w[ix[3]] ^ w[ix[0]], 16 - 8 * h)
+            w[ix[2]] = w[ix[2]].wrapping_add(w[ix[3]])
+            w[ix[1]] = rol32(w[ix[1]] ^ w[ix[2]], 12 - 5 * h)
+        }
+    }
+    if add { for i in 0..16 { w[i] = w[i].wrapping_add(st[i]) } }
+    w
+}
+
+fn chacha_xor(key: Vec(u8), iv: Vec(u8), data: Vec(u8)) !alloc -> Vec(u8) requires key.len() == 32 && iv.len() == 12 {
+    let out: Vec(u8) = []
+    let tail: Vec(u32) = [1, u32l(iv, 0), u32l(iv, 4), u32l(iv, 8)]
+    for blk in 0..(data.len() + 63) / 64 {
+        let w = chacha_blk(key, tail, true)
+        tail[0] = tail[0].wrapping_add(1)
+        for i in 0..min(64, data.len() - blk * 64) { out.push(data[blk * 64 + i] ^ ((w[i >> 2] >> ((i & 3) * 8)) & 255).to_u8()) }
+    }
+    out
+}
+
+fn pcar(mut h: Vec(u64), init: u64) !alloc -> u64 requires h.len() == 5 {
+    let c = init
+    for i in 0..5 {
+        h[i] += c
+        c = h[i] >> 26
+        h[i] = h[i] & 0x3FFFFFF
+    }
+    if init == 0 {
+        h[0] += c * 5
+        h[1] += h[0] >> 26
+        h[0] = h[0] & 0x3FFFFFF
+    }
+    c
+}
+
+fn poly1305(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ct: Vec(u8)) !alloc -> Vec(u8) requires key.len() == 32 && iv.len() == 12 {
+    let w = chacha_blk(key, [0, u32l(iv, 0), u32l(iv, 4), u32l(iv, 8)], true)
+    let r: Vec(u64) = [w[0].to_u64() & 0x3FFFFFF, ((w[0].to_u64() >> 26) | (w[1].to_u64() << 6)) & 0x3FFFF03, ((w[1].to_u64() >> 20) | (w[2].to_u64() << 12)) & 0x3FFC0FF, ((w[2].to_u64() >> 14) | (w[3].to_u64() << 18)) & 0x3F03FFF, (w[3].to_u64() >> 8) & 0xFFFFF]
+    let h = Vec.filled(5, 0.to_u64())
+    let msg = aad
+    while (msg.len() & 15) != 0 { msg.push(0) }
+    msg.extend(ct)
+    while (msg.len() & 15) != 0 { msg.push(0) }
+    for k in 0..16 { msg.push((((if k < 8 { aad.len().to_u64() } else { ct.len().to_u64() }) >> ((k & 7) * 8)) & 255).to_u8()) }
+    for blk in 0..msg.len() / 16 {
+        for i in 0..5 { h[i] = h[i].wrapping_add(((u32l(msg, blk * 16 + i * 3).to_u64() >> (i * 2)) & 0x3FFFFFF) | (if i == 4 { 1.to_u64() << 24 } else { 0 })) }
+        let d = Vec.filled(5, 0.to_u64())
+        for k in 0..25 { d[k / 5] += h[k % 5] * (if (k % 5) <= (k / 5) { r[k / 5 - k % 5] } else { r[5 + k / 5 - k % 5] * 5 }) }
+        let _ = pcar(mut d, 0)
+        h = d
+    }
+    let _ = pcar(mut h, 0)
+    let g = h
+    let mask = (~pcar(mut g, 5)).wrapping_add(1)
+    for i in 0..5 { h[i] = (h[i] & (~mask)) | (g[i] & mask) }
+    let tag: Vec(u8) = []
+    let carry: u64 = 0
+    let los: Vec(u64) = [h[0] | (h[1] << 26), (h[1] >> 6) | (h[2] << 20), (h[2] >> 12) | (h[3] << 14), (h[3] >> 18) | (h[4] << 8)]
+    for i in 0..4 {
+        let f = (los[i] & 0xFFFFFFFF) + w[4 + i].to_u64() + carry
+        put32l(mut tag, f.wrap_u32())
+        carry = f >> 32
+    }
+    tag
+}
+
+fn aead(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), data: Vec(u8), enc: bool, ext: bool) !alloc -> Result(Vec(u8), CryptoError) {
+    if key.len() != 32 || iv.len() != (if ext { 24 } else { 12 }) { return .err(bad("invalid AEAD key or nonce length")) }
+    let k = key
+    let n = iv
+    if ext {
+        let w = chacha_blk(key, [u32l(iv, 0), u32l(iv, 4), u32l(iv, 8), u32l(iv, 12)], false)
+        k = []
+        for i in [0, 1, 2, 3, 12, 13, 14, 15] { put32l(mut k, w[i]) }
+        n = bytes.concat([0, 0, 0, 0], iv[16..24])
+    }
+    if !enc && data.len() < 16 { return .err(bad("ciphertext shorter than 16-byte tag")) }
+    let body = if enc { chacha_xor(k, n, data) } else { data[0..data.len() - 16] }
+    let tag = poly1305(k, n, aad, body)
+    if enc { return .ok(bytes.concat(body, tag)) }
+    if !hash.constant_time_eq(data[data.len() - 16..data.len()], tag) { return .err(bad("authentication failed")) }
+    .ok(chacha_xor(k, n, body))
+}
+/// Encrypts `plaintext` with ChaCha20-Poly1305 (RFC 8439): 32-byte key, 12-byte nonce. Returns `ciphertext || tag16`.
+pub fn chacha20_poly1305_encrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), plaintext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { aead(key, iv, aad, plaintext, true, false) }
+/// Decrypts `ciphertext || tag16` with ChaCha20-Poly1305 (RFC 8439): 32-byte key, 12-byte nonce.
+pub fn chacha20_poly1305_decrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ciphertext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { aead(key, iv, aad, ciphertext, false, false) }
+/// Encrypts `plaintext` with XChaCha20-Poly1305: 32-byte key, 24-byte nonce. Returns `ciphertext || tag16`.
+pub fn xchacha20_poly1305_encrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), plaintext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { aead(key, iv, aad, plaintext, true, true) }
+/// Decrypts `ciphertext || tag16` with XChaCha20-Poly1305: 32-byte key, 24-byte nonce.
+pub fn xchacha20_poly1305_decrypt(key: Vec(u8), iv: Vec(u8), aad: Vec(u8), ciphertext: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { aead(key, iv, aad, ciphertext, false, true) }
+fn fe_c(v: i64) !alloc -> Vec(i64) { [v, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+fn fe_bytes(b: Vec(u8)) !alloc -> Vec(i64) requires b.len() == 32 {
+    let f = Vec.filled(16, 0)
+    for i in 0..16 { f[i] = (b[2 * i].to_i64() + b[2 * i + 1].to_i64() * 256) & (if i == 15 { 0x7FFF } else { 0xFFFF }) }
+    f
+}
+
+fn fe_op(a: Vec(i64), b: Vec(i64), s: i64) !alloc -> Vec(i64) requires a.len() == 16 && b.len() == 16 {
+    let o = a
+    for i in 0..16 { o[i] += s * b[i] }
+    o
+}
+
+fn fe_car(mut o: Vec(i64), times: i64) !alloc requires o.len() == 16 {
+    for ti in 0..times * 16 {
+        let i = ti & 15
+        o[i] += 65536
+        let c = o[i] >> 16
+        o[(i + 1) & 15] += (c - 1) * (if i == 15 { 38 } else { 1 })
+        o[i] -= c << 16
+    }
+}
+
+fn fe_mul(a: Vec(i64), b: Vec(i64)) !alloc -> Vec(i64) requires a.len() == 16 && b.len() == 16 {
+    let t = Vec.filled(31, 0)
+    for k in 0..256 { t[(k >> 4) + (k & 15)] += a[k >> 4] * b[k & 15] }
+    let o = Vec.filled(16, 0)
+    for i in 0..16 { o[i] = if i < 15 { t[i] + 38 * t[i + 16] } else { t[15] } }
+    fe_car(mut o, 2)
+    o
+}
+fn fe_sq(a: Vec(i64)) !alloc -> Vec(i64) requires a.len() == 16 { fe_mul(a, a) }
+fn fe_cswap(mut a: Vec(i64), mut b: Vec(i64), bit: i64) !alloc requires a.len() == 16 && b.len() == 16 {
+    for i in 0..16 {
+        let t = (0 - bit) & (a[i] ^ b[i])
+        a[i] = a[i] ^ t
+        b[i] = b[i] ^ t
+    }
+}
+
+fn fe_pack(n: Vec(i64)) !alloc -> Vec(u8) requires n.len() == 16 {
+    let t = n
+    fe_car(mut t, 3)
+    let m = Vec.filled(16, 0)
+    let br = 0
+    for step in 0..32 {
+        let i = step & 15
+        if i == 0 { br = 0 }
+        let s = t[i] - (if i == 0 { 0xFFED } else if i == 15 { 0x7FFF } else { 0xFFFF }) - br
+        br = (s >> 16) & 1
+        m[i] = s & 0xFFFF
+        if i == 15 { fe_cswap(mut t, mut m, 1 - br) }
+    }
+    let out: Vec(u8) = []
+    for k in 0..32 { out.push(((t[k >> 1] >> ((k & 1) * 8)) & 255).to_u8()) }
+    out
+}
+
+fn fe_pow(z: Vec(i64), inv: bool) !alloc -> Vec(i64) requires z.len() == 16 {
+    let t = z
+    for step in 0..(if inv { 254 } else { 251 }) {
+        let b = (if inv { 253 } else { 250 }) - step
+        t = fe_sq(t)
+        if (inv && b != 4 && b != 2) || (!inv && b != 1) { t = fe_mul(t, z) }
+    }
+    t
+}
+
+/// Computes an X25519 shared secret (RFC 7748) from 32-byte `secret` and 32-byte `peer_public`.
+pub fn x25519(secret: Vec(u8), peer_public: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) {
+    if secret.len() != 32 || peer_public.len() != 32 { return .err(bad("X25519 keys must be 32 bytes")) }
+    let k = clamp32(secret)
+    let x1 = fe_bytes(peer_public)
+    let p2 = [fe_c(1), fe_c(0)]
+    let p3 = [x1, fe_c(1)]
+    let swap = 0
+    for step in 0..255 {
+        let kt = ((k[(254 - step) >> 3] >> ((254 - step) & 7)) & 1).to_i64()
+        for j in 0..2 { fe_cswap(mut p2[j], mut p3[j], swap ^ kt) }
+        swap = kt
+        let a = fe_op(p2[0], p2[1], 1)
+        let b = fe_op(p2[0], p2[1], -1)
+        let aa = fe_sq(a)
+        let bb = fe_sq(b)
+        let e = fe_op(aa, bb, -1)
+        let da = fe_mul(fe_op(p3[0], p3[1], -1), a)
+        let cb = fe_mul(fe_op(p3[0], p3[1], 1), b)
+        p2 = [fe_mul(aa, bb), fe_mul(e, fe_op(aa, fe_mul([0xDB41, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], e), 1))]
+        p3 = [fe_sq(fe_op(da, cb, 1)), fe_mul(x1, fe_sq(fe_op(da, cb, -1)))]
+    }
+    for j in 0..2 { fe_cswap(mut p2[j], mut p3[j], swap) }
+    .ok(fe_pack(fe_mul(p2[0], fe_pow(p2[1], true))))
+}
+/// Derives the 32-byte X25519 public key from a 32-byte `secret`.
+pub fn x25519_public(secret: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { x25519(secret, bytes.concat([9], Vec.filled(31, 0.to_u8()))) }
+const SHA512_C: str = "6a09e667f3bcc908bb67ae8584caa73b3c6ef372fe94f82ba54ff53a5f1d36f1510e527fade682d19b05688c2b3e6c1f1f83d9abfb41bd6b5be0cd19137e2179428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817"
+fn sha512(data: Vec(u8)) !alloc -> Vec(u8) {
+    let cb = bytes.from_hex(SHA512_C) ?? Vec.filled(704, 0.to_u8())
+    let h: Vec(u64) = []
+    for i in 0..8 { h.push(u64b(cb, i * 8)) }
+    let msg = bytes.concat(data, [0x80])
+    while (msg.len() & 127) != 112 { msg.push(0) }
+    for k in 0..16 { msg.push((((if k < 8 { data.len().to_u64() >> 61 } else { data.len().to_u64() << 3 }) >> ((7 - (k & 7)) * 8)) & 255).to_u8()) }
+    let w = Vec.filled(80, 0.to_u64())
+    for blk in 0..msg.len() / 128 {
+        for i in 0..16 { w[i] = u64b(msg, blk * 128 + i * 8) }
+        for i in 16..80 { w[i] = w[i - 16].wrapping_add(ror64(w[i - 15], 1) ^ ror64(w[i - 15], 8) ^ (w[i - 15] >> 7)).wrapping_add(w[i - 7]).wrapping_add(ror64(w[i - 2], 19) ^ ror64(w[i - 2], 61) ^ (w[i - 2] >> 6)) }
+        let v = h
+        for i in 0..80 {
+            let t1 = v[7].wrapping_add(ror64(v[4], 14) ^ ror64(v[4], 18) ^ ror64(v[4], 41)).wrapping_add((v[4] & v[5]) ^ ((~v[4]) & v[6])).wrapping_add(u64b(cb, 64 + i * 8)).wrapping_add(w[i])
+            let t2 = (ror64(v[0], 28) ^ ror64(v[0], 34) ^ ror64(v[0], 39)).wrapping_add((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]))
+            for k in 0..7 { v[7 - k] = v[6 - k] }
+            v[4] = v[4].wrapping_add(t1)
+            v[0] = t1.wrapping_add(t2)
+        }
+        for i in 0..8 { h[i] = h[i].wrapping_add(v[i]) }
+    }
+    let out: Vec(u8) = []
+    for k in 0..64 { out.push(((h[k >> 3] >> ((7 - (k & 7)) * 8)) & 255).to_u8()) }
+    out
+}
+fn hex_fe(s: str) !alloc -> Vec(i64) { fe_bytes(bytes.from_hex(s) ?? Vec.filled(32, 0.to_u8())) }
+fn pt_add(p: Vec(Vec(i64)), q: Vec(Vec(i64)), d2: Vec(i64)) !alloc -> Vec(Vec(i64)) requires p.len() == 4 && q.len() == 4 && d2.len() == 16 {
+    let a = fe_mul(fe_op(p[1], p[0], -1), fe_op(q[1], q[0], -1))
+    let b = fe_mul(fe_op(p[1], p[0], 1), fe_op(q[1], q[0], 1))
+    let c = fe_mul(fe_mul(p[3], q[3]), d2)
+    let d = fe_mul(p[2], q[2])
+    let dz = fe_op(d, d, 1)
+    let e = fe_op(b, a, -1)
+    let f = fe_op(dz, c, -1)
+    let g = fe_op(dz, c, 1)
+    let h = fe_op(b, a, 1)
+    [fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h)]
+}
+
+fn pt_mul(p: Vec(Vec(i64)), s: Vec(u8)) !alloc -> Vec(Vec(i64)) requires s.len() == 32 {
+    let d2 = hex_fe("59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624")
+    let r0 = [fe_c(0), fe_c(1), fe_c(1), fe_c(0)]
+    let r1 = if p.len() == 4 { p } else { [hex_fe("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921"), hex_fe("5866666666666666666666666666666666666666666666666666666666666666"), fe_c(1), fe_mul(hex_fe("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921"), hex_fe("5866666666666666666666666666666666666666666666666666666666666666"))] }
+    for step in 0..256 {
+        let bit = ((s[(255 - step) >> 3] >> ((255 - step) & 7)) & 1).to_i64()
+        for k in 0..4 { fe_cswap(mut r0[k], mut r1[k], bit) }
+        r1 = pt_add(r0, r1, d2)
+        r0 = pt_add(r0, r0, d2)
+        for k in 0..4 { fe_cswap(mut r0[k], mut r1[k], bit) }
+    }
+    r0
+}
+
+fn pt_pack(p: Vec(Vec(i64))) !alloc -> Vec(u8) requires p.len() == 4 {
+    let zi = fe_pow(p[2], true)
+    let yb = fe_pack(fe_mul(p[1], zi))
+    yb[31] = yb[31] | ((fe_pack(fe_mul(p[0], zi))[0] & 1) << 7)
+    yb
+}
+
+fn pt_unpack(b: Vec(u8)) !alloc -> Option(Vec(Vec(i64))) requires b.len() == 32 {
+    let sign = (b[31] >> 7) & 1
+    let y = fe_bytes(b)
+    if !hash.constant_time_eq(fe_pack(y), bytes.concat(b[0..31], [b[31] & 127])) { return .none }
+    let y2 = fe_sq(y)
+    let u = fe_op(y2, fe_c(1), -1)
+    let v = fe_op(fe_mul(hex_fe("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352"), y2), fe_c(1), 1)
+    let v3 = fe_mul(fe_sq(v), v)
+    let x = fe_mul(fe_mul(u, v3), fe_pow(fe_mul(u, fe_mul(fe_sq(v3), v)), false))
+    if !hash.constant_time_eq(fe_pack(fe_mul(v, fe_sq(x))), fe_pack(u)) {
+        x = fe_mul(x, hex_fe("b0a00e4a271beec478e42fad0618432fa7d7fb3d99004d2b0bdfc14f8024832b"))
+        if !hash.constant_time_eq(fe_pack(fe_mul(v, fe_sq(x))), fe_pack(u)) { return .none }
+    }
+    let xb = fe_pack(x)
+    if hash.constant_time_eq(xb, Vec.filled(32, 0.to_u8())) && sign == 1 { return .none }
+    if (xb[0] & 1) != sign { x = fe_op(fe_c(0), x, -1) }
+    .some([x, y, fe_c(1), fe_mul(x, y)])
+}
+fn ed_l() !alloc -> Vec(u8) { bytes.from_hex("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010") ?? Vec.filled(32, 0.to_u8()) }
+fn sc_mod(r: Vec(u8), k: Vec(u8), a: Vec(u8)) !alloc -> Vec(u8) {
+    let x = Vec.filled(64, 0)
+    for i in 0..min(64, r.len()) { x[i] = r[i].to_i64() }
+    if k.len() == 32 && a.len() == 32 { for m in 0..1024 { x[(m >> 5) + (m & 31)] += k[m >> 5].to_i64() * a[m & 31].to_i64() } }
+    let l = ed_l()
+    for step in 0..32 {
+        let i = 63 - step
+        let c = 0
+        for j in i - 32..i - 12 {
+            x[j] += c - 16 * x[i] * l[j - (i - 32)].to_i64()
+            c = (x[j] + 128) >> 8
+            x[j] -= c << 8
+        }
+        x[i - 12] += c
+    }
+    let q = x[31] >> 4
+    let c = 0
+    for j in 0..32 {
+        x[j] += c - q * l[j].to_i64()
+        c = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    let out: Vec(u8) = []
+    for j in 0..32 {
+        x[j] -= c * l[j].to_i64()
+        if j < 31 { x[j + 1] += x[j] >> 8 }
+        out.push((x[j] & 255).to_u8())
+    }
+    out
+}
+
+/// Derives the 32-byte Ed25519 public key (RFC 8032) from a 32-byte `seed`.
+pub fn ed25519_public(seed: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) {
+    if seed.len() != 32 { return .err(bad("Ed25519 seed must be 32 bytes")) }
+    .ok(pt_pack(pt_mul([], clamp32(sha512(seed)))))
+}
+
+/// Signs `message` with Ed25519 (RFC 8032) using a 32-byte `seed`. Returns a 64-byte signature.
+pub fn ed25519_sign(seed: Vec(u8), message: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) {
+    if seed.len() != 32 { return .err(bad("Ed25519 seed must be 32 bytes")) }
+    let h = sha512(seed)
+    let a = clamp32(h)
+    let pk = pt_pack(pt_mul([], a))
+    let r = sc_mod(sha512(bytes.concat(h[32..64], message)), [], [])
+    let rb = pt_pack(pt_mul([], r))
+    let k = sc_mod(sha512(bytes.concat(bytes.concat(rb, pk), message)), [], [])
+    .ok(bytes.concat(rb, sc_mod(r, k, a)))
+}
+
+/// Verifies a 64-byte Ed25519 `signature` (RFC 8032) against a 32-byte `public_key` and `message`.
+pub fn ed25519_verify(public_key: Vec(u8), message: Vec(u8), signature: Vec(u8)) !alloc -> Result(bool, CryptoError) {
+    if public_key.len() != 32 || signature.len() != 64 { return .err(bad("Ed25519 requires 32-byte key and 64-byte signature")) }
+    let s = signature[32..64]
+    let l = ed_l()
+    let br = 0
+    for i in 0..32 { br = ((s[i].to_i64() - l[i].to_i64() - br) >> 8) & 1 }
+    if br == 0 { return .ok(false) }
+    let .some(ap) = pt_unpack(public_key) else { return .ok(false) }
+    let .some(rp) = pt_unpack(signature[0..32]) else { return .ok(false) }
+    .ok(hash.constant_time_eq(pt_pack(pt_mul([], s)), pt_pack(pt_add(rp, pt_mul(ap, sc_mod(sha512(bytes.concat(bytes.concat(signature[0..32], public_key), message)), [], [])), hex_fe("59f1b226949bd6eb56b183829a14e00030d1f3eef2808e19e7fcdf56dcd90624")))))
+}
+
+/// Derives `out_len` bytes (`0..=8160`) with HKDF-SHA256 (RFC 5869).
+pub fn hkdf_sha256(salt: Vec(u8), ikm: Vec(u8), info: Vec(u8), out_len: i64) !alloc -> Result(Vec(u8), CryptoError) {
+    if out_len < 0 || out_len > 255 * 32 { return .err(bad("HKDF output length must be 0..8160")) }
+    let prk = hash.hmac_sha256(if salt.is_empty() { Vec.filled(32, 0.to_u8()) } else { salt }, ikm)
+    let okm: Vec(u8) = []
+    let t: Vec(u8) = []
+    for i in 1..(out_len + 31) / 32 + 1 {
+        t = hash.hmac_sha256(prk, bytes.concat(bytes.concat(t, info), [i.to_u8()]))
+        okm.extend(t)
+    }
+    .ok(okm[0..out_len])
+}
+
+/// Derives `out_len` bytes (`1..=1048576`) with PBKDF2-HMAC-SHA256 (RFC 8018).
+pub fn pbkdf2_sha256(password: Vec(u8), salt: Vec(u8), iterations: i64, out_len: i64) !alloc -> Result(Vec(u8), CryptoError) {
+    if iterations < 1 || out_len < 1 || out_len > 1048576 { return .err(bad("invalid PBKDF2 parameters")) }
+    let out: Vec(u8) = []
+    for bi in 1..(out_len + 31) / 32 + 1 {
+        let u = hash.hmac_sha256(password, bytes.concat(salt, [((bi >> 24) & 255).to_u8(), ((bi >> 16) & 255).to_u8(), ((bi >> 8) & 255).to_u8(), (bi & 255).to_u8()]))
+        let acc = u
+        for _ in 1..iterations {
+            u = hash.hmac_sha256(password, u)
+            for j in 0..32 { acc[j] = acc[j] ^ u[j] }
+        }
+        out.extend(acc)
+    }
+    .ok(out[0..out_len])
+}
+/// Parameters for Argon2id (RFC 9106). Defaults: `t=3`, `m=64 MiB`, `p=1`, 32-byte output.
+pub struct Argon2Options { time_cost: i64 = 3, memory_kib: i64 = 65536, parallelism: i64 = 1, out_len: i64 = 32, secret: Vec(u8) = [], ad: Vec(u8) = [] }
+fn fbm(x: u64, y: u64) -> u64 { x.wrapping_add(y).wrapping_add((x & 0xFFFFFFFF).wrapping_mul(y & 0xFFFFFFFF).wrapping_mul(2)) }
+fn a2_comp(x: Vec(u64), xo: i64, y: Vec(u64), yo: i64) !alloc -> Vec(u64) requires xo >= 0 && xo + 128 <= x.len() && yo >= 0 && yo + 128 <= y.len() {
+    let r = Vec.filled(128, 0.to_u64())
+    for i in 0..128 { r[i] = x[xo + i] ^ y[yo + i] }
+    let z = r
+    for step in 0..128 {
+        let b = if step < 64 { (step >> 3) * 16 } else { ((step >> 3) - 8) * 2 }
+        let s = if step < 64 { 2 } else { 16 }
+        let ix = [b + ((step & 3) >> 1) * s + (step & 1), b + (((((step & 3) + ((step >> 2) & 1)) & 3) + 4) >> 1) * s + (((step & 3) + ((step >> 2) & 1)) & 1), b + (((((step & 3) + 2 * ((step >> 2) & 1)) & 3) + 8) >> 1) * s + (((step & 3) + 2 * ((step >> 2) & 1)) & 1), b + (((((step & 3) + 3 * ((step >> 2) & 1)) & 3) + 12) >> 1) * s + (((step & 3) + 3 * ((step >> 2) & 1)) & 1)]
+        for h in 0..2 {
+            z[ix[0]] = fbm(z[ix[0]], z[ix[1]])
+            z[ix[3]] = ror64(z[ix[3]] ^ z[ix[0]], 32 - 16 * h)
+            z[ix[2]] = fbm(z[ix[2]], z[ix[3]])
+            z[ix[1]] = ror64(z[ix[1]] ^ z[ix[2]], 24 + 39 * h)
+        }
+    }
+    for i in 0..128 { z[i] = z[i] ^ r[i] }
+    z
+}
+
+fn a2_hp(t: i64, data: Vec(u8)) !alloc -> Vec(u8) {
+    let m = bytes.concat([(t & 255).to_u8(), ((t >> 8) & 255).to_u8(), ((t >> 16) & 255).to_u8(), ((t >> 24) & 255).to_u8()], data)
+    if t <= 64 { return blake.blake2b_with(m, [], t) ?? [] }
+    let v = blake.blake2b(m)
+    let out = v[0..32]
+    for _ in 1..(t + 31) / 32 - 2 {
+        v = blake.blake2b(v)
+        out.extend(v[0..32])
+    }
+    bytes.concat(out, blake.blake2b_with(v, [], t - 32 * ((t + 31) / 32 - 2)) ?? [])
+}
+
+/// Derives a key with Argon2id (RFC 9106). Memory is capped at 256 MiB (`262144` KiB).
+pub fn argon2id(password: Vec(u8), salt: Vec(u8), o: Argon2Options) !alloc -> Result(Vec(u8), CryptoError) {
+    if o.time_cost < 1 || o.parallelism < 1 || o.parallelism > 64 || o.memory_kib < 8 * o.parallelism || o.memory_kib > 262144 || o.out_len < 4 || o.out_len > 1024 { return .err(bad("invalid Argon2id parameters")) }
+    let h0_in: Vec(u8) = []
+    for v in [o.parallelism, o.out_len, o.memory_kib, o.time_cost, 0x13, 2] { put32l(mut h0_in, v.to_u32()) }
+    for part in [password, salt, o.secret, o.ad] {
+        put32l(mut h0_in, part.len().to_u32())
+        h0_in.extend(part)
+    }
+    let h0 = blake.blake2b(h0_in)
+    let mp = 4 * o.parallelism * (o.memory_kib / (4 * o.parallelism))
+    let q = mp / o.parallelism
+    let sl = q / 4
+    let mem = Vec.filled(mp * 128, 0.to_u64())
+    for lb in 0..2 * o.parallelism {
+        let raw = a2_hp(1024, bytes.concat(h0, [(lb & 1).to_u8(), 0, 0, 0, (lb >> 1).to_u8(), 0, 0, 0]))
+        for i in 0..128 { mem[((lb >> 1) * q + (lb & 1)) * 128 + i] = u32l(raw, i * 8).to_u64() | (u32l(raw, i * 8 + 4).to_u64() << 32) }
+    }
+    let zero = Vec.filled(128, 0.to_u64())
+    let ib = zero
+    for seg in 0..o.time_cost * 4 * o.parallelism {
+        let ps = seg / (4 * o.parallelism)
+        let s = (seg / o.parallelism) & 3
+        let lane = seg % o.parallelism
+        let icnt: u64 = 0
+        for idx in (if ps == 0 && s == 0 { 2 } else { 0 })..sl {
+            let jp = s * sl + idx
+            let pp = if jp > 0 { jp - 1 } else { q - 1 }
+            let w: u64 = if ps == 0 && s < 2 {
+                if (idx & 127) == 0 || icnt == 0 {
+                    icnt += 1
+                    let inp: Vec(u64) = [ps.to_u64(), lane.to_u64(), s.to_u64(), mp.to_u64(), o.time_cost.to_u64(), 2, icnt]
+                    inp.extend(Vec.filled(121, 0.to_u64()))
+                    ib = a2_comp(zero, 0, a2_comp(zero, 0, inp, 0), 0)
+                }
+                ib[idx & 127]
+            } else { mem[(lane * q + pp) * 128] }
+            let rl = if ps == 0 && s == 0 { lane } else { ((w >> 32) % o.parallelism.to_u64()).to_i64() }
+            let ra = if ps == 0 { if s == 0 { idx - 1 } else if rl == lane { s * sl + idx - 1 } else { s * sl - (if idx == 0 { 1 } else { 0 }) } } else if rl == lane { q - sl + idx - 1 } else { q - sl - (if idx == 0 { 1 } else { 0 }) }
+            let ri = ((if ps == 0 || s == 3 { 0 } else { (s + 1) * sl }) + ra - 1 - ((ra.to_u64() * (((w & 0xFFFFFFFF) * (w & 0xFFFFFFFF)) >> 32)) >> 32).to_i64()) % q
+            let z = a2_comp(mem, (lane * q + pp) * 128, mem, (rl * q + ri) * 128)
+            for i in 0..128 { mem[(lane * q + jp) * 128 + i] = if ps > 0 { mem[(lane * q + jp) * 128 + i] ^ z[i] } else { z[i] } }
+        }
+    }
+    let fb: Vec(u8) = []
+    for i in 0..128 {
+        let v: u64 = 0
+        for lane in 0..o.parallelism { v = v ^ mem[(lane * q + q - 1) * 128 + i] }
+        for s in 0..8 { fb.push(((v >> (s * 8)) & 255).to_u8()) }
+    }
+    .ok(a2_hp(o.out_len, fb))
+}
+
+test "RFC 8439, 7748, 8032, 5869, 6070 and 9106 vectors" {
+    let ck = bytes.from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let caad = bytes.from_hex("50515253c0c1c2c3c4c5c6c7")?
+    let cpt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".bytes()
+    let cct = chacha20_poly1305_encrypt(ck, bytes.from_hex("070000004041424344454647")?, caad, cpt)?
+    assert_eq(bytes.hex(cct), "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691")
+    assert_eq(chacha20_poly1305_decrypt(ck, bytes.from_hex("070000004041424344454647")?, caad, cct)?, cpt)
+    let xct = xchacha20_poly1305_encrypt(ck, bytes.from_hex("404142434445464748494a4b4c4d4e4f5051525354555657")?, caad, cpt)?
+    assert_eq(bytes.hex(xct[xct.len() - 16..xct.len()]), "c0875924c1c7987947deafd8780acf49")
+    assert_eq(xchacha20_poly1305_decrypt(ck, bytes.from_hex("404142434445464748494a4b4c4d4e4f5051525354555657")?, caad, xct)?, cpt)
+    assert_eq(bytes.hex(x25519(bytes.from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?, x25519_public(bytes.from_hex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?)?)?), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let es1 = bytes.from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
+    let ep1 = ed25519_public(es1)?
+    let sg1 = ed25519_sign(es1, [])?
+    assert_eq(bytes.hex(ep1) + bytes.hex(sg1), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511ae5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    assert(ed25519_verify(ep1, [], sg1)? && !ed25519_verify(ep1, [0], sg1)?)
+    assert_eq(bytes.hex(hkdf_sha256(bytes.from_hex("000102030405060708090a0b0c")?, bytes.from_hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?, bytes.from_hex("f0f1f2f3f4f5f6f7f8f9")?, 42)?), "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+    assert_eq(bytes.hex(pbkdf2_sha256("password".bytes(), "salt".bytes(), 2, 32)?), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+    assert_eq(bytes.hex(argon2id(Vec.filled(32, 1), Vec.filled(16, 2), Argon2Options { time_cost: 3, memory_kib: 32, parallelism: 4, out_len: 32, secret: Vec.filled(8, 3), ad: Vec.filled(12, 4) })?), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+    assert(nonce(12)?.len() == 12 && nonce(0).is_err() && chacha20_poly1305_encrypt([1], [1], [], []).is_err() && x25519([1], ep1).is_err())
+}

@@ -6,7 +6,7 @@ import os, sys, time
 from suites import suites
 
 start = time.time()
-names = ["run", "std", "cli", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "fuzz", "flow", "threads",
+names = ["run", "std", "cli", "docs", "lsp", "regex", "libs", "libs_numbers", "libs_services", "term", "libs_media", "libs_packing", "fuzz", "flow", "threads",
          "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "profile", "wasm", "postgres"]
 good = suites(names, random_args=sys.argv[1:] or ["200", "1"])
 left = len(names) - len(good)

@@ -1,0 +1,525 @@
+/// A Git repository, read from the disk without `git`.
+///
+/// Reads a Git repository directly from disk without invoking `git`
+/// (Git packfile v2, `.idx` v2, DIRC v2/v3, loose refs/objects and RFC 1950/1951 zlib):
+/// refs (`HEAD`, loose refs, `packed-refs`), loose and packed objects (`OFS_DELTA`
+/// and `REF_DELTA`), commits, trees, blobs, history walking and `.git/index` status.
+/// Follows `.git` files of worktrees and submodules. Alternates, SHA-256 repositories, `.idx` v1, DIRC v4, `.gitignore` and writing are unsupported.
+///
+///     import "std/git"
+///     fn main() !alloc !fs -> Result(unit) {
+///         let repo = git.open(".")?
+///         let c = repo.commit(repo.head()?)?
+///         let _ = c.tree
+///         .ok
+///     }
+
+import "std/bytes"
+import "std/fs"
+import "std/hash"
+
+/// Invalid, missing, corrupt or unsupported Git repository data.
+pub struct GitError { message: str }
+/// Includes the module name.
+pub fn GitError.show(self: GitError) !alloc -> str { "Git: ${self.message}" }
+fn bad(m: str) -> GitError { GitError { message: m } }
+fn be32(d: Vec(u8), p: i64) -> Result(u32, GitError) { bytes.read_u32_be(d, p).ok_or(bad("truncated data")) }
+
+/// Limits for reading Git objects and delta chains (default 64 MiB object, depth 64).
+pub struct Options { max_object: i64 = 67108864, max_delta_depth: i64 = 64 }
+/// Type of a Git object.
+pub enum ObjectKind { commit, tree, blob, tag }
+/// A raw Git object payload with its type.
+pub struct Object { kind: ObjectKind, data: Vec(u8) }
+/// A parsed Git commit object.
+pub struct Commit { oid: str, tree: str, parents: Vec(str), author: str, committer: str, message: str }
+/// One entry inside a Git tree object.
+pub struct TreeEntry { mode: str, name: str, oid: str }
+/// A resolved Git reference (`name` -> 40-char hex `oid`).
+pub struct Ref { name: str, oid: str }
+/// One tracked entry from `.git/index` (DIRC v2/v3).
+pub struct IndexEntry { path: str, oid: str, mode: u32, size: u32 }
+/// Difference between `.git/index` and the working tree (`"modified"` or `"deleted"`).
+pub struct StatusEntry { path: str, status: str }
+
+struct PackIdx { file: fs.File, idx: Vec(u8) }
+/// An open Git repository handle.
+pub struct Repo { git_dir: str, work_dir: str, options: Options = Options {}, _packs: Vec(PackIdx) = [], _common: str = "" }
+
+fn is_hex40(s: str) !alloc -> bool { if let .ok(b) = bytes.from_hex(s) { b.len() == 20 && bytes.hex(b) == s } else { false } }
+fn obj_sha1(kind: str, data: Vec(u8)) !alloc -> str { bytes.hex(hash.sha1(bytes.concat("${kind} ${data.len()}\0".bytes(), data))) }
+fn find_byte(d: Vec(u8), start: i64, end: i64, target: u8) -> i64 requires start >= 0 && end >= start && end <= d.len() {
+    let i = start
+    while i < end && d[i] != target { i += 1 }
+    i
+}
+
+// ---- Pure-Squid zlib (RFC 1950 + RFC 1951) inflate
+struct ZBits { d: Vec(u8), p: i64, buf: i64, cnt: i64 }
+fn ZBits.take(mut self: ZBits, n: i64) -> Result(i64, GitError) requires n >= 0 && n <= 24 {
+    if self.p < 0 || self.cnt < 0 || self.cnt > 7 { return .err(bad("corrupt zlib state")) }
+    while self.cnt < n {
+        if self.p >= self.d.len() { return .err(bad("truncated zlib stream")) }
+        self.buf = self.buf | (self.d[self.p].to_i64() << self.cnt)
+        self.p += 1
+        self.cnt += 8
+    }
+    let v = self.buf & ((1 << n) - 1)
+    self.buf = self.buf >> n
+    self.cnt -= n
+    .ok(v)
+}
+struct HTree { counts: Vec(i64), syms: Vec(i64) }
+fn htree(lens: Vec(i64)) !alloc -> Result(HTree, GitError) {
+    let counts = Vec.filled(15, 0)
+    let syms: Vec(i64) = []
+    let free = 1
+    for bits in 1..16 {
+        let prev = syms.len()
+        for i, l in lens { if l == bits { syms.push(i) } }
+        counts[bits - 1] = syms.len() - prev
+        free = free * 2 - counts[bits - 1]
+        if free < 0 { return .err(bad("corrupt deflate tree")) }
+    }
+    if free > 0 && syms.len() > 1 { return .err(bad("incomplete deflate tree")) }
+    .ok(HTree { counts, syms })
+}
+
+fn ZBits.sym(mut self: ZBits, t: HTree) -> Result(i64, GitError) {
+    let code = 0
+    let base = 0
+    for n in t.counts {
+        code = code * 2 + self.take(1)?
+        if code < n {
+            if base + code < 0 || base + code >= t.syms.len() { return .err(bad("invalid deflate code")) }
+            return .ok(t.syms[base + code])
+        }
+        code -= n
+        base += n
+    }
+    .err(bad("invalid deflate code"))
+}
+
+fn adler32(raw: Vec(u8)) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in raw {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+fn z_tables(mut b: ZBits, kind: i64) !alloc -> Result(Vec(HTree), GitError) {
+    if kind == 1 {
+        let l: Vec(i64) = []
+        for i in 0..288 { l.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+        return .ok([htree(l)?, htree(Vec.filled(32, 5))?])
+    }
+    let hl = b.take(5)? + 257
+    let hd = b.take(5)? + 1
+    let hc = b.take(4)? + 4
+    if hl > 286 || hd > 30 { return .err(bad("invalid dynamic deflate header")) }
+    let ord = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let cl = Vec.filled(19, 0)
+    for i in 0..hc { cl[ord[i]] = b.take(3)? }
+    let ct = htree(cl)?
+    let all: Vec(i64) = []
+    while all.len() < hl + hd {
+        let s = b.sym(ct)?
+        if s < 16 { all.push(s) } else {
+            let rep = if s == 16 { b.take(2)? + 3 } else if s == 17 { b.take(3)? + 3 } else { b.take(7)? + 11 }
+            if (s == 16 && all.is_empty()) || rep > hl + hd - all.len() { return .err(bad("bad deflate code lengths")) }
+            let val = if s == 16 { all[all.len() - 1] } else { 0 }
+            for _ in 0..rep { all.push(val) }
+        }
+    }
+    .ok([htree(all[0..hl])?, htree(all[hl..hl + hd])?])
+}
+
+fn zlib_inflate(d: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), GitError) {
+    if limit < 0 || limit > 1073741824 || d.len() < 6 || (d[0].to_i64() & 15) != 8 || (d[0].to_i64() >> 4) > 7 || (d[0].to_i64() * 256 + d[1].to_i64()) % 31 != 0 || (d[1].to_i64() & 32) != 0 { return .err(bad("invalid zlib header")) }
+    let lb = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let db = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let b = ZBits { d, p: 2, buf: 0, cnt: 0 }
+    let out: Vec(u8) = []
+    while true {
+        let fin = b.take(1)?
+        let kind = b.take(2)?
+        if kind == 0 {
+            if b.cnt > 0 && b.cnt <= 24 { let _ = b.take(b.cnt)? }
+            let ln = bytes.read_u16_le(d, b.p).ok_or(bad("truncated stored block"))?.to_i64()
+            let nl = bytes.read_u16_le(d, b.p + 2).ok_or(bad("truncated stored block"))?.to_i64()
+            if (ln ^ nl) != 65535 || b.p < 0 || b.p > d.len() - 4 || ln > d.len() - b.p - 4 || ln > limit - out.len() { return .err(bad("corrupt stored block")) }
+            out.extend(d[b.p + 4..b.p + 4 + ln])
+            b.p += 4 + ln
+        } else if kind == 1 || kind == 2 {
+            let ts = z_tables(mut b, kind)?
+            while true {
+                let s = b.sym(ts[0])?
+                if s >= 0 && s < 256 {
+                    if out.len() >= limit { return .err(bad("object exceeds size limit")) }
+                    out.push(s.to_u8())
+                } else if s == 256 { break } else {
+                    if s < 257 || s > 285 { return .err(bad("invalid deflate length")) }
+                    let li = s - 257
+                    let ml = lb[li] + b.take(if li < 8 || li == 28 { 0 } else { (li - 4) / 4 })?
+                    let di = b.sym(ts[1])?
+                    if di < 0 || di >= 30 { return .err(bad("invalid deflate distance")) }
+                    let dist = db[di] + b.take(if di < 4 { 0 } else { (di - 2) / 2 })?
+                    if dist <= 0 || dist > out.len() || ml > limit - out.len() { return .err(bad("invalid deflate match")) }
+                    for _ in 0..ml {
+                        let ch = out[out.len() - dist]
+                        out.push(ch)
+                    }
+                }
+            }
+        } else { return .err(bad("reserved deflate block type")) }
+        if fin == 1 { break }
+    }
+    if be32(d, b.p)? != adler32(out) { return .err(bad("bad zlib Adler-32")) }
+    .ok(out)
+}
+
+// ---- Packfiles (.idx v2 + .pack + OFS_DELTA / REF_DELTA)
+fn idx_lookup(idx: Vec(u8), oid_bin: Vec(u8)) !alloc -> Result(Option(i64), GitError) requires oid_bin.len() == 20 {
+    if idx.len() < 1072 || !bytes.starts_with(idx, [0xFF, 0x74, 0x4F, 0x63]) || be32(idx, 4)? != 2 { return .err(bad("unsupported or invalid pack index")) }
+    let total = be32(idx, 1028)?.to_i64()
+    if 1032 + total * 28 > idx.len() { return .err(bad("truncated pack index")) }
+    let b0 = oid_bin[0].to_i64()
+    let lo = if b0 == 0 { 0 } else { be32(idx, 8 + (b0 - 1) * 4)?.to_i64() }
+    let hi = be32(idx, 8 + b0 * 4)?.to_i64()
+    if lo < 0 || hi < lo || hi > total { return .err(bad("corrupt pack fanout")) }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let off = 1032 + mid * 20
+        let cmp = 0
+        for i in 0..20 {
+            if idx[off + i] != oid_bin[i] {
+                cmp = if idx[off + i] < oid_bin[i] { -1 } else { 1 }
+                break
+            }
+        }
+        if cmp == 0 {
+            let o4 = be32(idx, 1032 + total * 24 + mid * 4)?
+            if (o4 & 0x80000000) == 0 { return .ok(.some(o4.to_i64())) }
+            let o8 = bytes.read_u64_be(idx, 1032 + total * 28 + (o4 & 0x7FFFFFFF).to_i64() * 8).ok_or(bad("truncated 64-bit offset"))?
+            if o8 > 4611686018427387903 { return .err(bad("pack offset overflow")) }
+            return .ok(.some(o8.to_i64()))
+        } else if cmp < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .ok(.none)
+}
+
+fn delta_vli(d: Vec(u8), mut p: i64) -> Result(i64, GitError) {
+    let v = 0
+    for i in 0..9 {
+        if p < 0 || p >= d.len() { return .err(bad("truncated delta size")) }
+        let b = d[p].to_i64()
+        p += 1
+        v = v | ((b & 127) << (i * 7))
+        if (b & 128) == 0 { return .ok(v) }
+    }
+    .err(bad("delta size overflow"))
+}
+
+fn d_field(d: Vec(u8), mut p: i64, mask: i64, n: i64) -> Result(i64, GitError) requires n >= 0 && n <= 4 {
+    let v = 0
+    for i in 0..n {
+        if (mask & (1 << i)) != 0 {
+            if p < 0 || p >= d.len() { return .err(bad("truncated delta copy")) }
+            v = v | (d[p].to_i64() << (i * 8))
+            p += 1
+        }
+    }
+    .ok(v)
+}
+
+fn apply_delta(base: Vec(u8), delta: Vec(u8), max_obj: i64) !alloc -> Result(Vec(u8), GitError) {
+    let p = 0
+    if delta_vli(delta, mut p)? != base.len() { return .err(bad("delta source size mismatch")) }
+    let dst_sz = delta_vli(delta, mut p)?
+    if dst_sz < 0 || dst_sz > max_obj { return .err(bad("delta size exceeds limit")) }
+    let out: Vec(u8) = []
+    while p < delta.len() {
+        let cmd = delta[p].to_i64()
+        p += 1
+        if (cmd & 0x80) != 0 {
+            let off = d_field(delta, mut p, cmd, 4)?
+            let sz = d_field(delta, mut p, cmd >> 4, 3)?
+            if sz == 0 { sz = 0x10000 }
+            if off < 0 || sz < 0 || off > base.len() || sz > base.len() - off || sz > dst_sz - out.len() { return .err(bad("delta copy out of bounds")) }
+            out.extend(base[off..off + sz])
+        } else if cmd > 0 {
+            if cmd > delta.len() - p || cmd > dst_sz - out.len() { return .err(bad("delta insert out of bounds")) }
+            out.extend(delta[p..p + cmd])
+            p += cmd
+        } else { return .err(bad("reserved delta opcode")) }
+    }
+    if out.len() != dst_sz { return .err(bad("delta output mismatch")) }
+    .ok(out)
+}
+
+fn Repo.pack_entry(self: Repo, pk: PackIdx, offset: i64, depth: i64) !alloc !fs -> Result(Object, GitError) {
+    if depth < 0 || depth > self.options.max_delta_depth || depth > 10000 || offset < 12 || offset > 4611686018427387903 { return .err(bad("invalid delta depth or offset")) }
+    pk.file.seek(offset).map_err(|_| bad("pack seek failed"))?
+    let hdr = pk.file.read(64).map_err(|_| bad("pack read failed"))?
+    if hdr.is_empty() { return .err(bad("truncated pack header")) }
+    let b = hdr[0].to_i64()
+    let otype = (b >> 4) & 7
+    let sz = b & 15
+    let hp = 1
+    while (b & 128) != 0 {
+        if hp >= hdr.len() || hp > 8 { return .err(bad("corrupt pack header")) }
+        b = hdr[hp].to_i64()
+        sz = sz | ((b & 127) << (4 + (hp - 1) * 7))
+        hp += 1
+    }
+    if sz < 0 || sz > self.options.max_object || sz > 1073741824 { return .err(bad("packed object exceeds size limit")) }
+    let neg = -1
+    let ref_oid = ""
+    if otype == 6 {
+        let ob = 128
+        while (ob & 128) != 0 {
+            if hp >= hdr.len() || neg > 4503599627370496 { return .err(bad("corrupt OFS_DELTA")) }
+            ob = hdr[hp].to_i64()
+            hp += 1
+            neg = ((neg + 1) << 7) | (ob & 127)
+        }
+    } else if otype == 7 {
+        if hdr.len() - hp < 20 { return .err(bad("truncated REF_DELTA")) }
+        ref_oid = bytes.hex(hdr[hp..hp + 20])
+        hp += 20
+    }
+    pk.file.seek(offset + hp).map_err(|_| bad("pack seek failed"))?
+    let raw = zlib_inflate(pk.file.read(sz + sz / 4 + 4096).map_err(|_| bad("pack read failed"))?, self.options.max_object)?
+    if raw.len() != sz { return .err(bad("packed object size mismatch")) }
+    if otype == 6 || otype == 7 {
+        if otype == 6 && (neg <= 0 || neg > offset - 12) { return .err(bad("OFS_DELTA out of bounds")) }
+        let base = if otype == 6 { self.pack_entry(pk, offset - neg, depth + 1)? } else { self.object_at(ref_oid, depth + 1)? }
+        return .ok(Object { kind: base.kind, data: apply_delta(base.data, raw, self.options.max_object)? })
+    }
+    let kind: ObjectKind = match otype { 1 => .commit, 2 => .tree, 3 => .blob, 4 => .tag, _ => return .err(bad("unknown pack type")) }
+    .ok(Object { kind, data: raw })
+}
+
+fn Repo.object_at(self: Repo, oid: str, depth: i64) !alloc !fs -> Result(Object, GitError) {
+    let oid_bin = bytes.from_hex(oid).map_err(|_| bad("invalid object ID: ${oid}"))?
+    if oid_bin.len() != 20 || bytes.hex(oid_bin) != oid { return .err(bad("invalid object ID: ${oid}")) }
+    let loose = "${self._common}/objects/${bytes.hex(oid_bin[0..1])}/${bytes.hex(oid_bin[1..20])}"
+    if fs.is_file(loose) {
+        let lim = min(max(self.options.max_object, 0), 1073741824)
+        let raw = zlib_inflate(fs.read(loose).map_err(|_| bad("cannot read loose object"))?, lim + 64)?
+        if bytes.hex(hash.sha1(raw)) != oid { return .err(bad("loose object SHA-1 mismatch")) }
+        let nul = find_byte(raw, 0, raw.len(), 0)
+        if nul >= raw.len() { return .err(bad("corrupt loose header")) }
+        let [ks, sz_s] = str.from_utf8(raw[0..nul]).ok_or(bad("invalid loose header"))?.split(" ") else { return .err(bad("malformed loose header")) }
+        let kind: ObjectKind = match ks { "commit" => .commit, "tree" => .tree, "blob" => .blob, "tag" => .tag, _ => return .err(bad("unknown object type")) }
+        if sz_s.to_i64() != .some(raw.len() - nul - 1) { return .err(bad("loose size mismatch")) }
+        return .ok(Object { kind, data: raw[nul + 1..raw.len()] })
+    }
+    for pk in self._packs {
+        if let .some(off) = idx_lookup(pk.idx, oid_bin)? {
+            let obj = self.pack_entry(pk, off, depth)?
+            if obj_sha1(match obj.kind { .commit => "commit", .tree => "tree", .blob => "blob", .tag => "tag" }, obj.data) != oid { return .err(bad("packed object SHA-1 mismatch")) }
+            return .ok(obj)
+        }
+    }
+    .err(bad("object not found: ${oid}"))
+}
+
+// ---- Repository opening, refs, objects, log and index
+/// Opens a Git repository at `dir` (working tree, `.git` directory or bare repo) with default limits.
+pub fn open(dir: str) !alloc !fs -> Result(Repo, GitError) { open_with(dir, Options {}) }
+/// Opens a Git repository at `dir` with custom size and delta-depth limits.
+pub fn open_with(dir: str, options: Options) !alloc !fs -> Result(Repo, GitError) {
+    if options.max_object < 0 || options.max_object > 1073741824 || options.max_delta_depth < 0 { return .err(bad("invalid options")) }
+    let base = dir.strip_suffix("/") ?? dir
+    let dot = "${base}/.git"
+    let git_dir = if fs.is_dir(dot) { dot } else if fs.is_file(dot) {
+        let gd = fs.read_text(dot).map_err(|_| bad("cannot read .git"))?.trim().strip_prefix("gitdir:").ok_or(bad("invalid .git"))?.trim()
+        if gd.starts_with("/") { gd } else { "${base}/${gd}" }
+    } else if fs.is_file("${base}/HEAD") && fs.is_dir("${base}/objects") { base }
+    else { return .err(bad("not a Git repository: ${dir}")) }
+    // A second working tree has its own HEAD and index. The rest is in the first one's folder.
+    let common = if let .ok(there) = fs.read_text("${git_dir}/commondir") {
+        if there.starts_with("/") { there.trim() } else { "${git_dir}/${there.trim()}" }
+    } else { git_dir }
+    let packs: Vec(PackIdx) = []
+    let pdir = "${common}/objects/pack"
+    if fs.is_dir(pdir) {
+        for name in fs.list(pdir).map_err(|_| bad("cannot list packs"))? {
+            let .some(stem) = name.strip_suffix(".idx") else { continue }
+            if !fs.is_file("${pdir}/${stem}.pack") { continue }
+            let f = fs.open("${pdir}/${stem}.pack").map_err(|_| bad("cannot open pack"))?
+            let ph = f.read(12).map_err(|_| bad("cannot read pack"))?
+            if !bytes.starts_with(ph, "PACK".bytes()) || ((bytes.read_u32_be(ph, 4) ?? 0) != 2 && (bytes.read_u32_be(ph, 4) ?? 0) != 3) { return .err(bad("invalid packfile")) }
+            packs.push(PackIdx { file: f, idx: fs.read("${pdir}/${name}").map_err(|_| bad("cannot read idx"))? })
+        }
+    }
+    .ok(Repo { git_dir, work_dir: if git_dir == base { "" } else { base }, options, _packs: packs, _common: common })
+}
+
+fn Repo.packed_refs(self: Repo) !alloc !fs -> HashMap(str, str) {
+    let m: HashMap(str, str) = HashMap.new()
+    if let .ok(txt) = fs.read_text("${self._common}/packed-refs") {
+        for line in txt.lines() {
+            let t = line.trim()
+            if !t.is_empty() && !t.starts_with("#") && !t.starts_with("^") {
+                if let .some(cut) = t.split_once(" ") { if is_hex40(cut.before) { m.insert(cut.after, cut.before) } }
+            }
+        }
+    }
+    m
+}
+
+fn Repo.resolve_depth(self: Repo, name: str, depth: i64) !alloc !fs -> Result(str, GitError) {
+    if depth > 8 { return .err(bad("symbolic ref loop")) }
+    let clean = name.trim()
+    if is_hex40(clean) { return .ok(clean) }
+    let cands = if clean == "HEAD" || clean.starts_with("refs/") { [clean] } else { [clean, "refs/${clean}", "refs/tags/${clean}", "refs/heads/${clean}", "refs/remotes/${clean}"] }
+    if clean.contains("..") { return .err(bad("invalid ref: ${name}")) }
+    let packed = self.packed_refs()
+    for cand in cands {
+        let own = "${self.git_dir}/${cand}"
+        let fp = if fs.is_file(own) { own } else { "${self._common}/${cand}" }
+        if !fs.is_file(fp) {
+            if let .some(oid) = packed.get(cand) { return .ok(oid) }
+            continue
+        }
+        let txt = fs.read_text(fp).map_err(|_| bad("cannot read ref"))?.trim()
+        if let .some(target) = txt.strip_prefix("ref:") { return self.resolve_depth(target.trim(), depth + 1) }
+        return if is_hex40(txt) { .ok(txt) } else { .err(bad("malformed ref ${cand}")) }
+    }
+    .err(bad("ref not found: ${name}"))
+}
+/// Resolves `HEAD` to its 40-character hexadecimal commit OID.
+pub fn Repo.head(self: Repo) !alloc !fs -> Result(str, GitError) { self.resolve_depth("HEAD", 0) }
+/// Resolves a ref name (`HEAD`, branch, tag, `refs/...`) or 40-char hex OID.
+pub fn Repo.resolve(self: Repo, name: str) !alloc !fs -> Result(str, GitError) { self.resolve_depth(name, 0) }
+/// Lists all refs from `packed-refs` and `.git/refs/` (loose refs override packed refs).
+pub fn Repo.refs(self: Repo) !alloc !fs -> Result(Vec(Ref), GitError) {
+    let seen = self.packed_refs()
+    if fs.is_dir("${self._common}/refs") {
+        for rel in fs.walk("${self._common}/refs").map_err(|_| bad("cannot walk refs"))? {
+            if let .ok(oid) = self.resolve_depth("refs/${rel}", 0) { seen.insert("refs/${rel}", oid) }
+        }
+    }
+    let names = seen.keys()
+    names.sort()
+    let out: Vec(Ref) = []
+    for k in names { out.push(Ref { name: k, oid: seen.get(k) ?? "" }) }
+    .ok(out)
+}
+/// Reads any loose or packed Git object (resolving `OFS_DELTA` and `REF_DELTA`).
+pub fn Repo.object(self: Repo, oid: str) !alloc !fs -> Result(Object, GitError) { self.object_at(oid, 0) }
+/// Reads a blob object's raw bytes.
+pub fn Repo.blob(self: Repo, oid: str) !alloc !fs -> Result(Vec(u8), GitError) {
+    let obj = self.object(oid)?
+    match obj.kind { .blob => .ok(obj.data), _ => .err(bad("not a blob: ${oid}")) }
+}
+
+/// Reads and parses a commit object.
+pub fn Repo.commit(self: Repo, oid: str) !alloc !fs -> Result(Commit, GitError) {
+    let obj = self.object(oid)?
+    match obj.kind { .commit => {}, _ => return .err(bad("not a commit: ${oid}")) }
+    let txt = str.from_utf8(obj.data).ok_or(bad("non-UTF-8 commit"))?
+    let cut = txt.split_once("\n\n")
+    let tree = ""
+    let parents: Vec(str) = []
+    let author = ""
+    let committer = ""
+    for line in (if let .some(c) = cut { c.before } else { txt }).lines() {
+        if let .some(v) = line.strip_prefix("tree ") { tree = v }
+        else if let .some(v) = line.strip_prefix("parent ") { parents.push(v) }
+        else if let .some(v) = line.strip_prefix("author ") { author = v }
+        else if let .some(v) = line.strip_prefix("committer ") { committer = v }
+    }
+    .ok(Commit { oid, tree, parents, author, committer, message: if let .some(c) = cut { c.after } else { "" } })
+}
+
+/// Reads and parses a tree object's entries (`mode`, `name`, 40-char hex `oid`).
+pub fn Repo.tree(self: Repo, oid: str) !alloc !fs -> Result(Vec(TreeEntry), GitError) {
+    let obj = self.object(oid)?
+    match obj.kind { .tree => {}, _ => return .err(bad("not a tree: ${oid}")) }
+    let d = obj.data
+    let out: Vec(TreeEntry) = []
+    let p = 0
+    while p < d.len() {
+        let sp = find_byte(d, p, d.len(), 32)
+        if sp >= d.len() { return .err(bad("corrupt tree")) }
+        let nul = find_byte(d, sp + 1, d.len(), 0)
+        if nul + 21 > d.len() { return .err(bad("corrupt tree")) }
+        out.push(TreeEntry { mode: str.from_utf8(d[p..sp]).ok_or(bad("bad tree mode"))?, name: str.from_utf8(d[sp + 1..nul]).ok_or(bad("bad tree name"))?, oid: bytes.hex(d[nul + 1..nul + 21]) })
+        p = nul + 21
+    }
+    .ok(out)
+}
+
+/// Walks commit history in breadth-first parent order from `start_oid` (up to `limit`, or all if `<= 0`).
+pub fn Repo.log(self: Repo, start_oid: str, limit: i64) !alloc !fs -> Result(Vec(Commit), GitError) {
+    let out: Vec(Commit) = []
+    let seen: HashMap(str, bool) = HashMap.new()
+    let queue: Vec(str) = [self.resolve(start_oid)?]
+    let qi = 0
+    while qi < queue.len() && (limit <= 0 || out.len() < limit) {
+        let oid = queue[qi]
+        qi += 1
+        if seen.contains(oid) { continue }
+        seen.insert(oid, true)
+        let c = self.commit(oid)?
+        for par in c.parents { if !seen.contains(par) { queue.push(par) } }
+        out.push(c)
+    }
+    .ok(out)
+}
+
+/// Reads tracked entries from `.git/index` (DIRC v2 and v3, verifying trailing SHA-1).
+pub fn Repo.index(self: Repo) !alloc !fs -> Result(Vec(IndexEntry), GitError) {
+    let d = fs.read("${self.git_dir}/index").map_err(|_| bad("cannot read .git/index"))?
+    if d.len() < 32 || !bytes.starts_with(d, "DIRC".bytes()) || !hash.constant_time_eq(hash.sha1(d[0..d.len() - 20]), d[d.len() - 20..d.len()]) { return .err(bad("invalid .git/index")) }
+    let ver = be32(d, 4)?
+    if ver != 2 && ver != 3 { return .err(bad("unsupported index version")) }
+    let out: Vec(IndexEntry) = []
+    let p = 12
+    let end = d.len() - 20
+    for _ in 0..be32(d, 8)?.to_i64() {
+        if end - p < 62 { return .err(bad("truncated index entry")) }
+        let estart = p
+        let flags = bytes.read_u16_be(d, p + 60).ok_or(bad("truncated index"))?
+        let ps = p + if ver == 3 && (flags & 0x4000) != 0 { 64 } else { 62 }
+        if ps >= end { return .err(bad("truncated index entry")) }
+        let nul = find_byte(d, ps, end, 0)
+        if nul >= end { return .err(bad("unterminated index path")) }
+        out.push(IndexEntry { path: str.from_utf8(d[ps..nul]).ok_or(bad("bad index path"))?, oid: bytes.hex(d[p + 40..p + 60]), mode: be32(d, p + 24)?, size: be32(d, p + 36)? })
+        p = estart + (((nul - estart) / 8) + 1) * 8
+        if p > end { return .err(bad("truncated index padding")) }
+    }
+    .ok(out)
+}
+
+/// Compares tracked `.git/index` entries against the working tree, returning modified or deleted paths.
+pub fn Repo.index_status(self: Repo) !alloc !fs -> Result(Vec(StatusEntry), GitError) {
+    if self.work_dir.is_empty() { return .err(bad("bare repository")) }
+    let out: Vec(StatusEntry) = []
+    for e in self.index()? {
+        if (e.mode & 0xF000) == 0xE000 { continue }
+        let full = "${self.work_dir}/${e.path}"
+        let cur: Option(Vec(u8)) = if (e.mode & 0xF000) == 0xA000 {
+            if let .ok(t) = fs.read_link(full) { .some(t.bytes()) } else { .none }
+        } else if let .ok(raw) = fs.read(full) { .some(raw) } else { .none }
+        match cur {
+            .none => out.push(StatusEntry { path: e.path, status: "deleted" })
+            .some(raw) => if obj_sha1("blob", raw) != e.oid { out.push(StatusEntry { path: e.path, status: "modified" }) }
+        }
+    }
+    .ok(out)
+}
+
+test "zlib, delta and repository errors" {
+    assert_eq(zlib_inflate(bytes.from_hex("789ccb48cdc9c90700062c0215")?, 1024)?, "hello".bytes())
+    assert(zlib_inflate([0, 0], 1024).is_err())
+    assert_eq(apply_delta("hello world".bytes(), [11, 10, 0x90, 6, 4, 103, 105, 116, 33], 1024)?, "hello git!".bytes())
+    assert(apply_delta("short".bytes(), [11, 10, 0x90, 6, 4, 103, 105, 116, 33], 1024).is_err())
+    assert(open("/nonexistent/git/repo").is_err())
+}

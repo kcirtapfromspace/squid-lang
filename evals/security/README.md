@@ -46,11 +46,15 @@ program has to take harmless input: one that refuses everything would look safe.
 | http: no host | refused | - | accepts | accepts | - |
 | JSONTestSuite: wrong of 318 | 0 | 0 | 2 | 3 | 0 |
 
+Squid's own cryptography (`std/crypto` and `std/hash`) gives the right answer to all 1,688 of [Wycheproof](https://github.com/C2SP/wycheproof)'s
+vectors for ChaCha20-Poly1305, XChaCha20-Poly1305, X25519, Ed25519, HKDF, PBKDF2 and HMAC: it takes the valid ones and refuses the others. That
+says that the answers are right, not that nobody can measure a secret from outside.
+
 Measured on 2026-12-30; versions and machine are in [the results](../results/security.json).
 
 ## How to read it
 
-- **We chose the attacks**, and we knew them while we wrote the library. JSONTestSuite is the only row that comes from somebody else.
+- **We chose the attacks**, and we knew them while we wrote the library. JSONTestSuite is the only row that comes from somebody else, as do Wycheproof's vectors.
 - **Writing this found a hole in Squid.** The hash of a map was seeded for each run, yet keys whose first 8 bytes equalled a constant in our
   source had the same hash for every seed: 40,000 of them took 4.4 s instead of 0.003 s. Text was not affected, since those bytes are not
   UTF-8, but `Vec(u8)` and structs were. `tests/run/chosen_keys.sq` holds the attack now. Without that repair, `slow` would stand in the first column.

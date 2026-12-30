@@ -1,0 +1,72 @@
+// Wycheproof's vectors for std/crypto and std/hash: https://github.com/C2SP/wycheproof
+import "std/bytes"
+import "std/crypto"
+import "std/env"
+import "std/fs"
+import "std/hash"
+import "std/json"
+import "std/path"
+
+fn hex(v: json.Value, name: str) !alloc -> Vec(u8) {
+    bytes.from_hex(text(v, name)) ?? []
+}
+
+fn text(v: json.Value, name: str) -> str { v.get(name).and_then(|x| x.as_str()) ?? "" }
+
+fn list(v: json.Value, name: str) -> Vec(json.Value) {
+    if let .some(.list(items)) = v.get(name) { return items }
+    []
+}
+
+fn int(v: json.Value, name: str) -> i64 { v.get(name).and_then(|x| x.as_i64()) ?? 0 }
+
+/// Does our answer equal the one in the vector? An error of ours is a no.
+fn agrees(file: str, group: json.Value, t: json.Value) !alloc -> bool {
+    if file.starts_with("chacha20_poly1305") || file.starts_with("xchacha20_poly1305") {
+        let wide = file.starts_with("x")
+        let key = hex(t, "key")
+        let iv = hex(t, "iv")
+        let aad = hex(t, "aad")
+        let sealed = bytes.concat(hex(t, "ct"), hex(t, "tag"))
+        let opened = if wide { crypto.xchacha20_poly1305_decrypt(key, iv, aad, sealed) } else { crypto.chacha20_poly1305_decrypt(key, iv, aad, sealed) }
+        let ours = if wide { crypto.xchacha20_poly1305_encrypt(key, iv, aad, hex(t, "msg")) } else { crypto.chacha20_poly1305_encrypt(key, iv, aad, hex(t, "msg")) }
+        return opened == .ok(hex(t, "msg")) && ours == .ok(sealed)
+    }
+    if file.starts_with("x25519") { return crypto.x25519(hex(t, "private"), hex(t, "public")) == .ok(hex(t, "shared")) }
+    if file.starts_with("ed25519") {
+        return crypto.ed25519_verify(hex(group.get("publicKey") ?? .null, "pk"), hex(t, "msg"), hex(t, "sig")) == .ok(true)
+    }
+    if file.starts_with("hkdf") { return crypto.hkdf_sha256(hex(t, "salt"), hex(t, "ikm"), hex(t, "info"), int(t, "size")) == .ok(hex(t, "okm")) }
+    if file.starts_with("pbkdf2") {
+        return crypto.pbkdf2_sha256(hex(t, "password"), hex(t, "salt"), int(t, "iterationCount"), int(t, "dkLen")) == .ok(hex(t, "dk"))
+    }
+    if file.starts_with("hmac") {
+        let tag = hex(t, "tag")
+        return hash.hmac_sha256(hex(t, "key"), hex(t, "msg"))[..int(group, "tagSize") / 8] == tag
+    }
+    false
+}
+
+fn main() !alloc !fs !io !panic !proc -> Result(unit) {
+    for file in env.args() {
+        let name = path.name(file)
+        let data = json.parse(fs.read_text(file)?)?
+        let n = 0
+        let wrong: Vec(str) = []
+        let either = 0
+        for group in list(data, "testGroups") {
+            for t in list(group, "tests") {
+                n += 1
+                let result = text(t, "result")
+                if result == "acceptable" {
+                    either += 1
+                    let _ = agrees(name, group, t)
+                } else if agrees(name, group, t) != (result == "valid") { wrong.push("${int(t, "tcId")} ${result} ${text(t, "comment")}") }
+            }
+        }
+        assert_eq(n, int(data, "numberOfTests"))
+        print("${name}: ${n} vectors, ${either} may go either way, ${wrong.len()} wrong")
+        for w in wrong { print("  ${w}") }
+    }
+    .ok
+}

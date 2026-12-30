@@ -12,6 +12,8 @@ from safety import LANGUAGES, NAMES, ROOT, TOOLS
 HERE = ROOT / "evals" / "security"
 CACHE = ROOT / "evals" / "cache"
 SUITE = ("https://github.com/nst/JSONTestSuite", "1ef36fa01286573e846ac449e8683f8833c5b26a")
+VECTORS = ("https://github.com/C2SP/wycheproof", "cb2308fa39a7451e03405ef4796d62dc9924d82d")
+VECTOR_FILES = ["chacha20_poly1305", "xchacha20_poly1305", "x25519", "ed25519", "hkdf_sha256", "pbkdf2_hmacsha256", "hmac_sha256"]
 MIB = 1 << 20
 SECONDS = 10
 
@@ -235,13 +237,28 @@ def web(command):
 
 # ---- JSON
 
-def suite():
-    folder = CACHE / "JSONTestSuite"
-    if not (folder / "test_parsing").exists():
+def fetched(name, source, *paths):
+    """The files of one revision. Its name is the hash of the content."""
+    folder = CACHE / name
+    if not all((folder / p).exists() for p in paths):
+        git = ["git", "-C", str(folder)]
         subprocess.run(["git", "init", "-q", str(folder)], check=True)
-        subprocess.run(["git", "-C", str(folder), "fetch", "-q", "--depth", "1", *SUITE], check=True)
-        subprocess.run(["git", "-C", str(folder), "checkout", "-q", SUITE[1]], check=True)  # The name is the hash of the content.
-    return sorted((folder / "test_parsing").glob("*.json"))
+        for key, value in [("url", source[0]), ("promisor", "true"), ("partialclonefilter", "blob:none")]:
+            subprocess.run([*git, "config", f"remote.origin.{key}", value], check=True)
+        subprocess.run([*git, "fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", source[1]], check=True)
+        subprocess.run([*git, "checkout", "-q", source[1], "--", *paths], check=True)
+    return folder
+
+
+def suite(): return sorted((fetched("JSONTestSuite", SUITE, "test_parsing") / "test_parsing").glob("*.json"))
+
+
+def wycheproof(folder):
+    """Vectors that have broken other libraries, for Squid's own cryptography."""
+    paths = [f"testvectors_v1/{n}_test.json" for n in VECTOR_FILES]
+    files = fetched("wycheproof", VECTORS, *paths)
+    subprocess.run([TOOLS["squid"], "build", "--release", str(HERE / "wycheproof.sq"), "-o", str(folder / "vectors")], check=True, stdout=subprocess.DEVNULL)
+    return subprocess.run([str(folder / "vectors"), *(str(files / p) for p in paths)], check=True, capture_output=True, text=True).stdout.splitlines()
 
 
 def standard(command):
@@ -313,12 +330,14 @@ def main():
             if not args or "http" in args:
                 got = dict(web(commands[l])) if "serve" in CAN[l] else {}
                 for name in REQUESTS: results.setdefault("http: " + name, {})[l] = got.get(name, ("-", ""))
+        vectors = wycheproof(folders["squid"]) if "squid" in languages and (not args or "vectors" in args) else []
         wrong = {l: standard(commands[l]) for l in languages} if not args or "suite" in args else {}
     good = {"refused", "safe", "taken", "-"}
     for name, row in results.items():
         print(f"{name:34}" + "".join(f"{row[l][0]:10}" for l in languages))
     if wrong:
         print(f"{'JSONTestSuite: wrong of 318':34}" + "".join(f"{len(wrong[l]):<10}" for l in languages))
+    print(*vectors, sep="\n")
     print()
     for name, row in results.items():
         for l in languages:
@@ -328,7 +347,7 @@ def main():
     if out:
         versions = {l: subprocess.run([TOOLS[l], "version" if l in ("squid", "zig") else "--version"], capture_output=True, text=True).stdout.splitlines()[0] for l in languages}
         Path(out).write_text(json.dumps({"machine": platform.platform(), "date": datetime.date.today().isoformat(), "versions": versions,
-                                         "results": results, "JSONTestSuite": wrong}, indent=1) + "\n")
+                                         "results": results, "JSONTestSuite": wrong, "Wycheproof": vectors}, indent=1) + "\n")
 
 
 if __name__ == "__main__": main()

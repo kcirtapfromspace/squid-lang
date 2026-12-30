@@ -1,0 +1,365 @@
+/// Merkle trees over SHA-256, with proofs that a record is in a log and that a log only grew.
+///
+/// RFC 9162 Merkle hash trees with inclusion and consistency proofs over SHA-256.
+/// Implements Certificate Transparency v2.0 (RFC 9162 §2.1) domain-separated leaf
+/// (`0x00 || data`) and interior node (`0x01 || left || right`) hashing, incremental
+/// O(1)-amortized appends, O(log n) inclusion and consistency proof generation, and
+/// constant-time digest verification. Custom hash functions other than SHA-256 and
+/// sparse/key-value Merkle tries are not supported.
+///
+///     import "std/merkle"
+///     fn main() !alloc -> Result(unit) {
+///         let t = merkle.Tree.from_leaves(["a".bytes(), "b".bytes(), "c".bytes()])
+///         let r3 = t.root()
+///         let inc = t.inclusion_proof(1)?
+///         let _ = merkle.verify_inclusion(inc, "b".bytes(), r3)?
+///         t.push("d".bytes())
+///         let con = t.consistency_proof(3, 4)?
+///         let _ = merkle.verify_consistency(con, r3, t.root())?
+///         .ok
+///     }
+
+import "std/bytes"
+import "std/hash"
+
+/// Invalid tree index, size, digest length or proof structure.
+pub struct MerkleError { message: str }
+
+/// Includes the module name.
+pub fn MerkleError.show(self: MerkleError) !alloc -> str { "Merkle: ${self.message}" }
+
+/// An RFC 9162 §2.1.3 inclusion (audit) proof for one leaf in a tree of `tree_size`.
+pub struct InclusionProof { leaf_index: i64, tree_size: i64, hashes: Vec(Vec(u8)) }
+
+/// An RFC 9162 §2.1.4 consistency proof showing tree `first` is a prefix of tree `second`.
+pub struct ConsistencyProof { first: i64, second: i64, hashes: Vec(Vec(u8)) }
+
+/// An append-only RFC 9162 SHA-256 Merkle tree storing complete power-of-two subtrees per level.
+pub struct Tree { _count: i64 = 0, _levels: Vec(Vec(u8)) = [] }
+
+fn bad(m: str) -> MerkleError { MerkleError { message: m } }
+
+fn empty_root() !alloc -> Vec(u8) { hash.sha256([]) }
+
+/// RFC 9162 §2.1.1 leaf digest: `SHA-256(0x00 || data)`.
+pub fn leaf_hash(data: Vec(u8)) !alloc -> Vec(u8) {
+    let buf: Vec(u8) = [0]
+    buf.extend(data)
+    hash.sha256(buf)
+}
+
+fn hash_pair(left: Vec(u8), right: Vec(u8)) !alloc -> Vec(u8) requires left.len() == 32 && right.len() == 32 {
+    let buf: Vec(u8) = [1]
+    buf.extend(left)
+    buf.extend(right)
+    hash.sha256(buf)
+}
+
+/// RFC 9162 §2.1.1 interior node digest: `SHA-256(0x01 || left || right)`.
+pub fn node_hash(left: Vec(u8), right: Vec(u8)) !alloc -> Result(Vec(u8), MerkleError) {
+    if left.len() != 32 || right.len() != 32 { return .err(bad("node hash inputs must be 32 bytes")) }
+    .ok(hash_pair(left, right))
+}
+
+fn largest_pow2_lt(n: i64) -> i64 requires n >= 2 ensures result >= 1 && result < n {
+    let k = 1
+    while k < n - k invariant k >= 1 && k < n { k = k << 1 }
+    k
+}
+
+fn ctz(n: i64) -> i64 requires n >= 1 ensures result >= 0 && result < 63 {
+    let x = n
+    let c = 0
+    while (x & 1) == 0 && c < 62 invariant c >= 0 && c <= 62 {
+        x = x >> 1
+        c += 1
+    }
+    c
+}
+
+fn reverse_hashes(mut hs: Vec(Vec(u8))) !alloc {
+    let i = 0
+    let j = hs.len() - 1
+    while i < j invariant i >= 0 && j < hs.len() {
+        hs.swap(i, j)
+        i += 1
+        j -= 1
+    }
+}
+
+/// Creates an empty Merkle tree.
+pub fn Tree.new() -> Tree { Tree {} }
+
+/// Builds a Merkle tree from an ordered list of leaf payloads.
+pub fn Tree.from_leaves(leaves: Vec(Vec(u8))) !alloc -> Tree {
+    let t = Tree {}
+    for leaf in leaves { t.push(leaf) }
+    t
+}
+
+/// Number of leaves currently in the tree.
+pub fn Tree.len(self: Tree) -> i64 { self._count }
+
+/// Whether the tree contains no leaves.
+pub fn Tree.is_empty(self: Tree) -> bool { self._count == 0 }
+
+fn Tree.push_digest(mut self: Tree, h: Vec(u8)) !alloc requires h.len() == 32 {
+    let cur = h
+    let lvl = 0
+    while true invariant lvl >= 0 && lvl <= self._levels.len() && cur.len() == 32 {
+        if lvl == self._levels.len() { self._levels.push([]) }
+        self._levels[lvl].extend(cur)
+        let n = self._levels[lvl].len()
+        if ((n / 32) & 1) == 1 || n < 64 { break }
+        cur = hash_pair(self._levels[lvl][n - 64..n - 32], self._levels[lvl][n - 32..n])
+        lvl += 1
+    }
+    self._count += 1
+}
+
+/// Appends one leaf payload (hashed with the `0x00` RFC 9162 leaf prefix).
+pub fn Tree.push(mut self: Tree, leaf: Vec(u8)) !alloc {
+    let h = leaf_hash(leaf)
+    if h.len() == 32 { self.push_digest(h) }
+}
+
+/// Appends a precomputed 32-byte leaf digest directly.
+pub fn Tree.push_hash(mut self: Tree, digest: Vec(u8)) !alloc -> Result(unit, MerkleError) {
+    if digest.len() != 32 { return .err(bad("leaf digest must be 32 bytes")) }
+    self.push_digest(digest)
+    .ok
+}
+
+fn Tree.subroot(self: Tree, lo: i64, hi: i64) !alloc -> Result(Vec(u8), MerkleError)
+    requires lo >= 0 && hi > lo
+{
+    let rem = hi - lo
+    let end = hi
+    let acc: Vec(u8) = []
+    while rem > 0 invariant rem >= 0 && end >= lo && end <= hi {
+        let h = ctz(rem)
+        let step = 1 << h
+        if step > rem || step > end || h >= self._levels.len() { return .err(bad("corrupt tree state")) }
+        end -= step
+        let idx = end >> h
+        let off = idx * 32
+        if off < 0 || off + 32 > self._levels[h].len() { return .err(bad("corrupt tree state")) }
+        let node = self._levels[h][off..off + 32]
+        acc = if acc.is_empty() { node } else { hash_pair(node, acc) }
+        rem -= step
+    }
+    .ok(acc)
+}
+
+/// Current 32-byte Merkle tree head (MTH). For an empty tree, returns `SHA-256("")`.
+pub fn Tree.root(self: Tree) !alloc -> Vec(u8) {
+    if self._count <= 0 { return empty_root() }
+    match self.subroot(0, self._count) {
+        .ok(r) => r
+        .err(_) => empty_root()
+    }
+}
+
+/// 32-byte Merkle tree head for the prefix containing the first `size` leaves (`0 <= size <= self.len()`).
+pub fn Tree.root_at(self: Tree, size: i64) !alloc -> Result(Vec(u8), MerkleError) {
+    if size < 0 || size > self._count { return .err(bad("tree size out of range")) }
+    if size == 0 { return .ok(empty_root()) }
+    self.subroot(0, size)
+}
+
+/// Generates an RFC 9162 §2.1.3 inclusion proof for leaf `index` in the current tree.
+pub fn Tree.inclusion_proof(self: Tree, index: i64) !alloc -> Result(InclusionProof, MerkleError) {
+    self.inclusion_proof_at(index, self._count)
+}
+
+/// Generates an RFC 9162 §2.1.3 inclusion proof for leaf `index` within the prefix of `tree_size` leaves.
+pub fn Tree.inclusion_proof_at(self: Tree, index: i64, tree_size: i64) !alloc -> Result(InclusionProof, MerkleError) {
+    if tree_size <= 0 || tree_size > self._count || index < 0 || index >= tree_size {
+        return .err(bad("leaf index or tree size out of range"))
+    }
+    let hashes: Vec(Vec(u8)) = []
+    let lo = 0
+    let hi = tree_size
+    while hi - lo > 1 invariant lo >= 0 && hi <= tree_size && index >= lo && index < hi {
+        let k = largest_pow2_lt(hi - lo)
+        if index < lo + k {
+            hashes.push(self.subroot(lo + k, hi)?)
+            hi = lo + k
+        } else {
+            hashes.push(self.subroot(lo, lo + k)?)
+            lo = lo + k
+        }
+    }
+    reverse_hashes(mut hashes)
+    .ok(InclusionProof { leaf_index: index, tree_size, hashes })
+}
+
+/// Generates an RFC 9162 §2.1.4 consistency proof between prefix size `first` and `second`.
+pub fn Tree.consistency_proof(self: Tree, first: i64, second: i64) !alloc -> Result(ConsistencyProof, MerkleError) {
+    if first < 0 || second < first || second > self._count {
+        return .err(bad("consistency tree sizes out of range"))
+    }
+    let hashes: Vec(Vec(u8)) = []
+    if first == 0 || first == second { return .ok(ConsistencyProof { first, second, hashes }) }
+    let lo = 0
+    let hi = second
+    let m = first
+    let start = true
+    while m < hi - lo invariant lo >= 0 && hi <= second && m >= 1 && m <= hi - lo {
+        let k = largest_pow2_lt(hi - lo)
+        if m <= k {
+            hashes.push(self.subroot(lo + k, hi)?)
+            hi = lo + k
+        } else {
+            hashes.push(self.subroot(lo, lo + k)?)
+            lo = lo + k
+            m -= k
+            start = false
+        }
+    }
+    if !start { hashes.push(self.subroot(lo, hi)?) }
+    reverse_hashes(mut hashes)
+    .ok(ConsistencyProof { first, second, hashes })
+}
+
+/// Computes the 32-byte RFC 9162 Merkle root directly from a list of leaf payloads.
+pub fn root_of(leaves: Vec(Vec(u8))) !alloc -> Vec(u8) { Tree.from_leaves(leaves).root() }
+
+/// Verifies an inclusion proof against a raw leaf payload and expected 32-byte root.
+pub fn verify_inclusion(proof: InclusionProof, leaf: Vec(u8), root: Vec(u8)) !alloc -> Result(bool, MerkleError) {
+    verify_inclusion_hash(proof, leaf_hash(leaf), root)
+}
+
+/// Verifies an inclusion proof against a precomputed 32-byte leaf digest and expected 32-byte root (RFC 9162 §2.1.3.2).
+pub fn verify_inclusion_hash(proof: InclusionProof, leaf_digest: Vec(u8), root: Vec(u8)) !alloc -> Result(bool, MerkleError) {
+    if leaf_digest.len() != 32 || root.len() != 32 { return .err(bad("digest and root must be 32 bytes")) }
+    if proof.tree_size <= 0 || proof.leaf_index < 0 || proof.leaf_index >= proof.tree_size {
+        return .err(bad("invalid leaf index or tree size"))
+    }
+    if proof.hashes.len() > 63 { return .err(bad("inclusion proof exceeds maximum depth")) }
+    for h in proof.hashes {
+        if h.len() != 32 { return .err(bad("proof hash must be 32 bytes")) }
+    }
+    let fn_idx = proof.leaf_index
+    let sn = proof.tree_size - 1
+    let r = leaf_digest
+    for p in proof.hashes {
+        if sn == 0 { return .ok(false) }
+        if (fn_idx & 1) == 1 || fn_idx == sn {
+            r = hash_pair(p, r)
+            while (fn_idx & 1) == 0 && fn_idx != 0 {
+                fn_idx = fn_idx >> 1
+                sn = sn >> 1
+            }
+        } else {
+            r = hash_pair(r, p)
+        }
+        fn_idx = fn_idx >> 1
+        sn = sn >> 1
+    }
+    .ok(sn == 0 && hash.constant_time_eq(r, root))
+}
+
+/// Verifies an RFC 9162 §2.1.4.2 consistency proof between two 32-byte roots.
+pub fn verify_consistency(proof: ConsistencyProof, first_root: Vec(u8), second_root: Vec(u8)) !alloc -> Result(bool, MerkleError) {
+    if first_root.len() != 32 || second_root.len() != 32 { return .err(bad("roots must be 32 bytes")) }
+    if proof.first < 0 || proof.second < proof.first { return .err(bad("invalid consistency tree sizes")) }
+    if proof.hashes.len() > 64 { return .err(bad("consistency proof exceeds maximum depth")) }
+    for h in proof.hashes {
+        if h.len() != 32 { return .err(bad("proof hash must be 32 bytes")) }
+    }
+    if proof.first == 0 {
+        return .ok(proof.hashes.is_empty() && hash.constant_time_eq(first_root, empty_root()))
+    }
+    if proof.first == proof.second {
+        return .ok(proof.hashes.is_empty() && hash.constant_time_eq(first_root, second_root))
+    }
+    if proof.hashes.is_empty() { return .ok(false) }
+    let is_pow2 = (proof.first & (proof.first - 1)) == 0
+    let node = proof.first - 1
+    let last = proof.second - 1
+    while (node & 1) == 1 {
+        node = node >> 1
+        last = last >> 1
+    }
+    let fr = if is_pow2 { first_root } else { proof.hashes[0] }
+    let sr = fr
+    let start = if is_pow2 { 0 } else { 1 }
+    for i in start..proof.hashes.len() {
+        if last == 0 { return .ok(false) }
+        let c = proof.hashes[i]
+        if (node & 1) == 1 || node == last {
+            fr = hash_pair(c, fr)
+            sr = hash_pair(c, sr)
+            while (node & 1) == 0 && node != 0 {
+                node = node >> 1
+                last = last >> 1
+            }
+        } else {
+            sr = hash_pair(sr, c)
+        }
+        node = node >> 1
+        last = last >> 1
+    }
+    .ok(last == 0 && hash.constant_time_eq(fr, first_root) && hash.constant_time_eq(sr, second_root))
+}
+
+test "RFC 9162 roots, inclusion and consistency proofs" {
+    // Empty tree = SHA-256("")
+    assert_eq(bytes.hex(Tree.new().root()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    // Single empty leaf = SHA-256(0x00)
+    assert_eq(bytes.hex(root_of([[]])), "6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d")
+    // RFC 9162 §2.1.5 7-leaf example (d0..d6)
+    let leaves: Vec(Vec(u8)) = []
+    let t = Tree.new()
+    let roots: Vec(Vec(u8)) = [t.root()]
+    for i in 0..7 {
+        let leaf: Vec(u8) = [i.to_u8()]
+        leaves.push(leaf)
+        t.push(leaf)
+        roots.push(t.root())
+    }
+    assert_eq(t.len(), 7)
+    // Verify manual recursive root for 7 leaves: H(H(H(0,1), H(2,3)), H(H(4,5), 6))
+    let h01 = node_hash(leaf_hash([0]), leaf_hash([1]))?
+    let h23 = node_hash(leaf_hash([2]), leaf_hash([3]))?
+    let h45 = node_hash(leaf_hash([4]), leaf_hash([5]))?
+    let h456 = node_hash(h45, leaf_hash([6]))?
+    let h0123 = node_hash(h01, h23)?
+    assert_eq(t.root(), node_hash(h0123, h456)?)
+    // RFC 9162 §2.1.5 exact proof lengths for 7-leaf tree
+    let p3 = t.consistency_proof(3, 7)?
+    assert_eq(p3.hashes.len(), 4)
+    let p4 = t.consistency_proof(4, 7)?
+    assert_eq(p4.hashes.len(), 1)
+    assert_eq(p4.hashes[0], h456)
+    let p6 = t.consistency_proof(6, 7)?
+    assert_eq(p6.hashes.len(), 3)
+    // All inclusion and consistency proofs across sizes 0..7
+    for sz in 1..8 {
+        assert_eq(t.root_at(sz)?, roots[sz])
+        for idx in 0..sz {
+            let inc = t.inclusion_proof_at(idx, sz)?
+            assert(verify_inclusion(inc, leaves[idx], roots[sz])?)
+            let wrong = inc
+            wrong.leaf_index = (idx + 1) % sz
+            if sz > 1 { assert(!verify_inclusion(wrong, leaves[idx], roots[sz])?) }
+        }
+    }
+    for m in 0..8 {
+        for n in m..8 {
+            let con = t.consistency_proof(m, n)?
+            assert(verify_consistency(con, roots[m], roots[n])?)
+            if m > 0 && m < n {
+                let bad_r = roots[n]
+                bad_r[0] = bad_r[0] ^ 1
+                assert(!verify_consistency(con, roots[m], bad_r)?)
+            }
+        }
+    }
+    // Structural error checks
+    assert(node_hash([0], [1]).is_err())
+    assert(t.inclusion_proof(7).is_err())
+    assert(t.consistency_proof(5, 4).is_err())
+    assert(verify_inclusion_hash(InclusionProof { leaf_index: 0, tree_size: 1, hashes: [] }, [], roots[1]).is_err())
+}

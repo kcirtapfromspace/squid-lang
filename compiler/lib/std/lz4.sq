@@ -1,0 +1,490 @@
+/// LZ4, compression made for speed, in blocks and frames.
+///
+/// LZ4 block and frame compression (LZ4 Block Format and LZ4 Frame Format v1.6.x).
+/// Supports independent and dependent blocks, block and content xxHash32 checksums,
+/// content sizes, skippable frames, and concatenated frames. Does not support preset
+/// dictionaries (DictID) or streaming incremental state.
+///
+///     import "std/lz4"
+///     fn main() !alloc -> Result(unit) {
+///         let packed = lz4.compress("hello hello hello".bytes())
+///         let _ = lz4.decompress(packed)?
+///         .ok
+///     }
+
+import "std/bytes"
+
+/// Invalid, truncated, corrupt or unsupported LZ4 data.
+pub struct Lz4Error { message: str }
+
+/// Includes the format name.
+pub fn Lz4Error.show(self: Lz4Error) !alloc -> str { "LZ4: ${self.message}" }
+
+/// Options for reading and writing LZ4 frames.
+/// `max_size` limits decoded output (default 128 MiB).
+/// `block_size` must be 65536, 262144, 1048576 or 4194304 when compressing.
+pub struct Options {
+    max_size: i64 = 134217728
+    block_size: i64 = 4194304
+    content_checksum: bool = true
+    block_checksum: bool = false
+    content_size: bool = false
+}
+
+fn bad(message: str) -> Lz4Error { Lz4Error { message } }
+
+const P1: u32 = 2654435761
+const P2: u32 = 2246822519
+const P3: u32 = 3266489917
+const P4: u32 = 668265263
+const P5: u32 = 374761393
+
+fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32() }
+
+fn rotl32(x: u32, r: i64) -> u32
+    requires 1 <= r && r <= 31
+{ (x << r) | (x >> (32 - r)) }
+
+fn u32_le(data: Vec(u8), p: i64) -> u32
+    requires p >= 0 && p + 4 <= data.len()
+{
+    data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+}
+
+fn put32_le(mut out: Vec(u8), v: u32) !alloc
+    ensures out.len() == old(out).len() + 4
+{
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn xxh32_slice(data: Vec(u8), start: i64, len: i64, seed: u32) -> u32
+    requires start >= 0 && len >= 0 && start + len <= data.len()
+{
+    let end = start + len
+    let i = start
+    let h: u32 = 0
+    if len >= 16 {
+        let v1 = seed.wrapping_add(P1).wrapping_add(P2)
+        let v2 = seed.wrapping_add(P2)
+        let v3 = seed
+        let v4 = seed.wrapping_add((~P1).wrapping_add(1))
+        while i + 16 <= end
+            invariant start <= i && i <= end
+        {
+            let a = u32_le(data, i)
+            let b = u32_le(data, i + 4)
+            let c = u32_le(data, i + 8)
+            let d = u32_le(data, i + 12)
+            v1 = mul32(rotl32(v1.wrapping_add(mul32(a, P2)), 13), P1)
+            v2 = mul32(rotl32(v2.wrapping_add(mul32(b, P2)), 13), P1)
+            v3 = mul32(rotl32(v3.wrapping_add(mul32(c, P2)), 13), P1)
+            v4 = mul32(rotl32(v4.wrapping_add(mul32(d, P2)), 13), P1)
+            i += 16
+        }
+        h = rotl32(v1, 1).wrapping_add(rotl32(v2, 7)).wrapping_add(rotl32(v3, 12)).wrapping_add(rotl32(v4, 18))
+    } else {
+        h = seed.wrapping_add(P5)
+    }
+    h = h.wrapping_add(len.wrap_u32())
+    while i + 4 <= end
+        invariant start <= i && i <= end
+    {
+        h = mul32(rotl32(h.wrapping_add(mul32(u32_le(data, i), P3)), 17), P4)
+        i += 4
+    }
+    while i < end
+        invariant start <= i && i <= end
+    {
+        h = mul32(rotl32(h.wrapping_add(mul32(data[i].to_u32(), P5)), 11), P1)
+        i += 1
+    }
+    h = mul32(h ^ (h >> 15), P2)
+    h = mul32(h ^ (h >> 13), P3)
+    h ^ (h >> 16)
+}
+
+fn push_len(mut out: Vec(u8), rem: i64) !alloc
+    requires rem >= 0
+{
+    let n = rem
+    while n >= 255 {
+        out.push(255)
+        n -= 255
+    }
+    out.push(n.to_u8())
+}
+
+fn copy_bytes(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
+    requires start >= 0 && len >= 0 && start + len <= src.len()
+    ensures out.len() == old(out).len() + len
+{
+    for i in 0..len { out.push(src[start + i]) }
+}
+
+fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
+    requires start >= 0 && len >= 0 && start + len <= src.len()
+{
+    let out: Vec(u8) = []
+    if len == 0 { return out }
+    out.reserve(len + len / 255 + 16)
+    let end = start + len
+    if len < 13 {
+        let tok = min(len, 15)
+        out.push((tok * 16).to_u8())
+        if len >= 15 { push_len(mut out, len - 15) }
+        copy_bytes(mut out, src, start, len)
+        return out
+    }
+    let size = if len < 4096 { 1024 } else { 16384 }
+    let shift = if len < 4096 { 22 } else { 18 }
+    let table = Vec.filled(size, -1)
+    let mf_limit = end - 12
+    let match_limit = end - 5
+    let anchor = start
+    let ip = start
+    while ip <= mf_limit
+        invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
+    {
+        let h = (mul32(u32_le(src, ip), P1) >> shift).to_i64() % size
+        let prev = table[h]
+        table[h] = ip
+        if prev >= start && prev < ip && ip - prev <= 65535 && prev + 4 <= end && u32_le(src, prev) == u32_le(src, ip) {
+            let ml = 4
+            while ip + ml < match_limit && prev + ml < end && src[prev + ml] == src[ip + ml]
+                invariant 4 <= ml && ip + ml <= match_limit && prev + ml <= end
+            {
+                ml += 1
+            }
+            let lit_len = ip - anchor
+            let ml_code = ml - 4
+            let tok_hi = min(lit_len, 15)
+            let tok_lo = min(ml_code, 15)
+            out.push((tok_hi * 16 + tok_lo).to_u8())
+            if lit_len >= 15 { push_len(mut out, lit_len - 15) }
+            copy_bytes(mut out, src, anchor, lit_len)
+            let off = ip - prev
+            out.push((off & 255).to_u8())
+            out.push(((off >> 8) & 255).to_u8())
+            if ml_code >= 15 { push_len(mut out, ml_code - 15) }
+            ip += ml
+            anchor = ip
+            if ip <= mf_limit && ip >= start + 2 {
+                let p2 = ip - 2
+                let h2 = (mul32(u32_le(src, p2), P1) >> shift).to_i64() % size
+                table[h2] = p2
+            }
+        } else {
+            let step = 1 + ((ip - anchor) >> 6)
+            if step > mf_limit + 1 - ip { ip = mf_limit + 1 } else { ip += step }
+        }
+    }
+    let last_lits = end - anchor
+    out.push((min(last_lits, 15) * 16).to_u8())
+    if last_lits >= 15 { push_len(mut out, last_lits - 15) }
+    copy_bytes(mut out, src, anchor, last_lits)
+    out
+}
+
+/// Compresses a single raw LZ4 block.
+pub fn compress_block(data: Vec(u8)) !alloc -> Vec(u8) {
+    compress_slice(data, 0, data.len())
+}
+
+fn read_ext_len(src: Vec(u8), mut pos: i64, end: i64, base: i64, cap: i64) -> Result(i64, Lz4Error)
+    requires pos >= 0 && end >= pos && end <= src.len() && base >= 0 && cap >= 0
+    ensures match result {
+        .ok(n) => n >= base && n <= cap && pos >= old(pos) && pos <= end
+        .err(_) => true
+    }
+{
+    let init_pos = pos
+    let total = base
+    if total > cap { return .err(bad("output exceeds limit")) }
+    while true
+        invariant pos >= init_pos && pos <= end && total >= base && total <= cap
+    {
+        if pos >= end { return .err(bad("truncated length")) }
+        let b = src[pos].to_i64()
+        pos += 1
+        if b > cap - total { return .err(bad("output exceeds limit")) }
+        total += b
+        if b != 255 { break }
+    }
+    .ok(total)
+}
+
+fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, mut out: Vec(u8)) !alloc -> Result(unit, Lz4Error)
+    requires start >= 0 && end >= start && end <= src.len() && dict_base >= 0 && dict_base <= out.len() && limit >= out.len()
+    ensures match result {
+        .ok(_) => out.len() >= old(out).len() && out.len() <= limit
+        .err(_) => true
+    }
+{
+    let init_out = out.len()
+    let pos = start
+    while pos < end
+        invariant start <= pos && pos <= end && 0 <= dict_base && dict_base <= out.len() && out.len() >= init_out && out.len() <= limit
+    {
+        let token = src[pos].to_i64()
+        pos += 1
+        let lit_len = token >> 4
+        let avail = limit - out.len()
+        if lit_len == 15 {
+            lit_len = read_ext_len(src, mut pos, end, 15, avail)?
+        } else if lit_len > avail {
+            return .err(bad("output exceeds limit"))
+        }
+        if lit_len > end - pos { return .err(bad("truncated literals")) }
+        copy_bytes(mut out, src, pos, lit_len)
+        pos += lit_len
+        if pos == end { break }
+        if end - pos < 2 { return .err(bad("truncated match offset")) }
+        let offset = src[pos].to_i64() + src[pos + 1].to_i64() * 256
+        pos += 2
+        if offset < 1 || offset > out.len() - dict_base { return .err(bad("invalid match offset")) }
+        let match_len = (token & 15) + 4
+        let avail2 = limit - out.len()
+        if (token & 15) == 15 {
+            match_len = read_ext_len(src, mut pos, end, 19, avail2)?
+        } else if match_len > avail2 {
+            return .err(bad("output exceeds limit"))
+        }
+        let copy_from = out.len() - offset
+        for k in 0..match_len
+            invariant copy_from >= 0 && copy_from + k < out.len() && out.len() >= init_out && out.len() <= limit
+        {
+            let b = out[copy_from + k]
+            out.push(b)
+        }
+    }
+    .ok
+}
+
+/// Decompresses a single raw LZ4 block with an output limit in bytes.
+pub fn decompress_block(data: Vec(u8), max_size: i64) !alloc -> Result(Vec(u8), Lz4Error) {
+    if max_size < 0 { return .err(bad("negative max_size")) }
+    let out: Vec(u8) = []
+    decode_block(data, 0, data.len(), 0, max_size, mut out)?
+    .ok(out)
+}
+
+fn block_size_code(size: i64) -> Option(u8) {
+    match size {
+        65536 => .some(4)
+        262144 => .some(5)
+        1048576 => .some(6)
+        4194304 => .some(7)
+        _ => .none
+    }
+}
+
+fn block_max_from_code(code: i64) -> Option(i64) {
+    match code {
+        4 => .some(65536)
+        5 => .some(262144)
+        6 => .some(1048576)
+        7 => .some(4194304)
+        _ => .none
+    }
+}
+
+/// Compresses bytes into a standard LZ4 frame with default options (4 MiB blocks, content checksum).
+pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
+    compress_with(data, Options {}).to_option() ?? []
+}
+
+/// Compresses bytes into a standard LZ4 frame with custom options.
+pub fn compress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), Lz4Error) {
+    let bd_code = block_size_code(options.block_size).ok_or(bad("invalid block_size"))?
+    let out: Vec(u8) = []
+    put32_le(mut out, 0x184D2204)
+    let flg: u8 = 0x60 // version 01, B.Indep = 1
+    if options.block_checksum { flg = flg | 0x10 }
+    if options.content_size { flg = flg | 0x08 }
+    if options.content_checksum { flg = flg | 0x04 }
+    let bd: u8 = bd_code << 4
+    let desc_start = out.len()
+    out.push(flg)
+    out.push(bd)
+    if options.content_size {
+        let len64 = data.len().to_u64()
+        put32_le(mut out, len64.wrap_u32())
+        put32_le(mut out, (len64 >> 32).wrap_u32())
+    }
+    let hc = ((xxh32_slice(out, desc_start, out.len() - desc_start, 0) >> 8) & 255).to_u8()
+    out.push(hc)
+    let pos = 0
+    while pos < data.len()
+        invariant 0 <= pos && pos <= data.len()
+    {
+        let chunk = min(options.block_size, data.len() - pos)
+        let packed = compress_slice(data, pos, chunk)
+        if packed.len() < chunk {
+            put32_le(mut out, packed.len().to_u32())
+            out.extend(packed)
+            if options.block_checksum { put32_le(mut out, xxh32_slice(packed, 0, packed.len(), 0)) }
+        } else {
+            put32_le(mut out, chunk.to_u32() | 0x80000000)
+            copy_bytes(mut out, data, pos, chunk)
+            if options.block_checksum { put32_le(mut out, xxh32_slice(data, pos, chunk, 0)) }
+        }
+        pos += chunk
+    }
+    put32_le(mut out, 0)
+    if options.content_checksum { put32_le(mut out, xxh32_slice(data, 0, data.len(), 0)) }
+    .ok(out)
+}
+
+/// Decompresses one or more LZ4 frames with default limits (128 MiB).
+pub fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), Lz4Error) {
+    decompress_with(data, Options {})
+}
+
+/// Decompresses one or more LZ4 frames (including skippable frames) with custom options.
+pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), Lz4Error) {
+    let max_size = options.max_size
+    if max_size < 0 { return .err(bad("negative max_size")) }
+    if max_size > 4611686018427387903 { max_size = 4611686018427387903 }
+    if data.is_empty() { return .err(bad("empty input")) }
+    let out: Vec(u8) = []
+    let pos = 0
+    let n = data.len()
+    while pos < n
+        invariant 0 <= pos && pos <= n && out.len() <= max_size
+    {
+        if n - pos < 4 { return .err(bad("truncated frame magic")) }
+        let magic = u32_le(data, pos)
+        pos += 4
+        if (magic & 0xFFFFFFF0) == 0x184D2A50 {
+            if n - pos < 4 { return .err(bad("truncated skippable frame")) }
+            let skip = u32_le(data, pos).to_i64()
+            pos += 4
+            if skip > n - pos { return .err(bad("truncated skippable payload")) }
+            pos += skip
+            continue
+        }
+        if magic != 0x184D2204 { return .err(bad("bad frame magic")) }
+        let desc_start = pos
+        if n - pos < 3 { return .err(bad("truncated frame header")) }
+        let flg = data[pos].to_i64()
+        let bd = data[pos + 1].to_i64()
+        pos += 2
+        if (flg >> 6) != 1 { return .err(bad("unsupported frame version")) }
+        if (flg & 2) != 0 || (bd & 0x8F) != 0 { return .err(bad("non-zero reserved header bits")) }
+        let b_indep = (flg & 0x20) != 0
+        let b_check = (flg & 0x10) != 0
+        let has_size = (flg & 0x08) != 0
+        let c_check = (flg & 0x04) != 0
+        let has_dict = (flg & 0x01) != 0
+        let block_max = block_max_from_code((bd >> 4) & 7).ok_or(bad("invalid block max size"))?
+        let expected_size = -1
+        if has_size {
+            if n - pos < 8 { return .err(bad("truncated content size")) }
+            let sz = bytes.read_u64_le(data, pos).ok_or(bad("truncated content size"))?
+            if sz > 9223372036854775807 { return .err(bad("content size exceeds limit")) }
+            expected_size = sz.to_i64()
+            if expected_size > max_size { return .err(bad("content size exceeds limit")) }
+            pos += 8
+        }
+        if has_dict { return .err(bad("preset dictionaries are not supported")) }
+        if pos >= n { return .err(bad("truncated header checksum")) }
+        let hc_want = data[pos]
+        let hc_got = ((xxh32_slice(data, desc_start, pos - desc_start, 0) >> 8) & 255).to_u8()
+        if hc_got != hc_want { return .err(bad("bad header checksum")) }
+        pos += 1
+        let frame_start = out.len()
+        if has_size && expected_size > max_size - frame_start {
+            return .err(bad("content size exceeds limit"))
+        }
+        while true
+            invariant 0 <= pos && pos <= n && out.len() >= frame_start && out.len() <= max_size
+        {
+            if n - pos < 4 { return .err(bad("truncated block size")) }
+            let bhdr = u32_le(data, pos)
+            pos += 4
+            if bhdr == 0 { break }
+            let raw = (bhdr & 0x80000000) != 0
+            let bsz = (bhdr & 0x7FFFFFFF).to_i64()
+            if bsz > block_max || bsz > n - pos { return .err(bad("invalid block size")) }
+            let bstart = pos
+            pos += bsz
+            if b_check {
+                if n - pos < 4 { return .err(bad("truncated block checksum")) }
+                if xxh32_slice(data, bstart, bsz, 0) != u32_le(data, pos) {
+                    return .err(bad("bad block checksum"))
+                }
+                pos += 4
+            }
+            let out_block_start = out.len()
+            if raw {
+                if bsz > max_size - out.len() { return .err(bad("output exceeds limit")) }
+                copy_bytes(mut out, data, bstart, bsz)
+            } else {
+                let lim = out_block_start + min(block_max, max_size - out_block_start)
+                let base = if b_indep { out_block_start } else { frame_start }
+                decode_block(data, bstart, bstart + bsz, base, lim, mut out)?
+            }
+        }
+        let frame_len = out.len() - frame_start
+        if has_size && frame_len != expected_size { return .err(bad("content size mismatch")) }
+        if c_check {
+            if n - pos < 4 { return .err(bad("truncated content checksum")) }
+            if xxh32_slice(out, frame_start, frame_len, 0) != u32_le(data, pos) {
+                return .err(bad("bad content checksum"))
+            }
+            pos += 4
+        }
+    }
+    .ok(out)
+}
+
+test "xxHash32 specification vectors" {
+    assert_eq(xxh32_slice([], 0, 0, 0), 0x02CC5D05)
+    assert_eq(xxh32_slice([], 0, 0, 2654435761), 0x36B78AE7)
+    let buf: Vec(u8) = []
+    let p: u32 = 2654435761
+    for _ in 0..101 {
+        buf.push((p >> 24).wrap_u8())
+        p = mul32(p, p)
+    }
+    assert_eq(xxh32_slice(buf, 0, 1, 0), 0xB85CBEE5)
+    assert_eq(xxh32_slice(buf, 0, 14, 0), 0xE5AA0AB4)
+    assert_eq(xxh32_slice(buf, 0, 101, 0), 0x1F1AA412)
+}
+
+test "block and frame round trips" {
+    let rep = "abcd1234".repeat(400).bytes()
+    let b = compress_block(rep)
+    assert(b.len() < 100)
+    assert_eq(decompress_block(b, 4000)?, rep)
+    assert_eq(decompress_block(compress_block([]), 0)?, [])
+    let frame = compress(rep)
+    assert(frame.len() < 100)
+    assert_eq(decompress(frame)?, rep)
+    assert_eq(decompress(compress([]))?, [])
+    let opts = Options { block_size: 65536, content_checksum: true, block_checksum: true, content_size: true }
+    let big = "the quick brown fox jumps over the lazy dog\n".repeat(3000).bytes()
+    let packed = compress_with(big, opts)?
+    assert_eq(decompress(packed)?, big)
+}
+
+test "skippable, concatenated and malformed frames" {
+    let f1 = compress("one".bytes())
+    let f2 = compress("two".bytes())
+    let skip: Vec(u8) = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 9, 8, 7]
+    let all = bytes.concat(bytes.concat(f1, skip), f2)
+    assert_eq(decompress(all)?, "onetwo".bytes())
+    assert(decompress([]).is_err())
+    assert(decompress([0, 0, 0, 0]).is_err())
+    assert(decompress_with(compress("aaaaaa".repeat(20).bytes()), Options { max_size: 10 }).is_err())
+    let bad_hc = f1
+    bad_hc[6] = bad_hc[6] ^ 1
+    assert(decompress(bad_hc).is_err())
+    let bad_cc = f1
+    bad_cc[bad_cc.len() - 1] = bad_cc[bad_cc.len() - 1] ^ 1
+    assert(decompress(bad_cc).is_err())
+    assert(compress_with([], Options { block_size: 123 }).is_err())
+}

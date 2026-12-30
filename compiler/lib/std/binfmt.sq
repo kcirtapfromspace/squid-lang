@@ -1,0 +1,493 @@
+/// What is inside programs and libraries: ELF, Mach-O and `ar`.
+///
+/// Reads ELF (32/64-bit, LE/BE), Mach-O (32/64-bit, LE/BE, plus Universal/Fat)
+/// and Unix `ar` (BSD `#1/` and GNU `//`) binary files: headers, segments,
+/// sections, symbols and needed shared libraries.
+/// PE/COFF, relocations, DWARF debug info, symbol-table writing and Mach-O
+/// chained fixups/export tries beyond `LC_SYMTAB` are not supported.
+///
+///     import "std/binfmt"
+///     fn main() !alloc -> Result(unit) {
+///         let ar = "!<arch>\nhello.txt/      0           0     0     100644  5         `\nhi!\n\n\n".bytes()
+///         let members = binfmt.parse_archive(ar)?
+///         let _ = members.len()
+///         .ok
+///     }
+
+import "std/bytes"
+
+/// Invalid, truncated, corrupt or unsupported binary format data.
+pub struct BinfmtError { message: str }
+/// Includes the module name.
+pub fn BinfmtError.show(self: BinfmtError) !alloc -> str { "Binfmt: ${self.message}" }
+fn bad(m: str) -> BinfmtError { BinfmtError { message: m } }
+
+/// Limits for reading untrusted binaries (default 500k symbols/entries, 4 KiB names).
+pub struct Options { max_entries: i64 = 500000, max_name: i64 = 4096 }
+/// Detected top-level container format.
+pub enum Format { elf, macho, universal, ar }
+/// Common binary header metadata.
+pub struct Header { format: Format, bits: i64, little_endian: bool, kind: str, arch: str, entry: u64 }
+/// A loadable or metadata segment (ELF program header or Mach-O `LC_SEGMENT*`).
+pub struct Segment { name: str, vm_addr: u64, vm_size: u64, file_offset: u64, file_size: u64, flags: u32 }
+/// A section entry (ELF section header or Mach-O segment section).
+pub struct Section { name: str, segment: str, addr: u64, size: u64, file_offset: u64, flags: u32 }
+/// A symbol table entry (`SHT_SYMTAB`/`SHT_DYNSYM` or Mach-O `LC_SYMTAB`).
+pub struct Symbol { name: str, addr: u64, size: u64, section: i64, kind: str, external: bool, defined: bool }
+/// One member entry inside a Unix `ar` archive.
+pub struct ArchiveMember { name: str, size: i64, offset: i64, mtime: i64, mode: i64 }
+/// Parsed ELF or single-architecture Mach-O binary.
+pub struct Binary { header: Header, segments: Vec(Segment) = [], sections: Vec(Section) = [], symbols: Vec(Symbol) = [], libraries: Vec(str) = [] }
+/// One architecture slice inside a Universal/Fat Mach-O binary.
+pub struct FatSlice { arch: str, cpu_type: u32, cpu_subtype: u32, offset: i64, size: i64, binary: Binary }
+/// Result of auto-detecting and parsing an ELF, Mach-O, Universal or `ar` file.
+pub enum Parsed { binary(Binary), universal(Vec(FatSlice)), archive(Vec(ArchiveMember)) }
+
+fn r16(d: Vec(u8), p: i64, le: bool) -> Result(u16, BinfmtError) {
+    (if le { bytes.read_u16_le(d, p) } else { bytes.read_u16_be(d, p) }).ok_or(bad("truncated u16"))
+}
+
+fn r32(d: Vec(u8), p: i64, le: bool) -> Result(u32, BinfmtError) {
+    (if le { bytes.read_u32_le(d, p) } else { bytes.read_u32_be(d, p) }).ok_or(bad("truncated u32"))
+}
+
+fn r64(d: Vec(u8), p: i64, le: bool) -> Result(u64, BinfmtError) {
+    (if le { bytes.read_u64_le(d, p) } else { bytes.read_u64_be(d, p) }).ok_or(bad("truncated u64"))
+}
+
+fn rw(d: Vec(u8), p: i64, b64: bool, le: bool) -> Result(u64, BinfmtError) {
+    if b64 { r64(d, p, le) } else { .ok(r32(d, p, le)?.to_u64()) }
+}
+
+fn cstr(d: Vec(u8), start: i64, limit: i64, max_len: i64) !alloc -> str {
+    if start < 0 || start >= limit || limit > d.len() { return "" }
+    let cap = min(limit, start + max(0, max_len))
+    let end = start
+    while end < cap && d[end] != 0 invariant end >= start && end <= cap { end += 1 }
+    str.from_utf8(d[start..end]) ?? ""
+}
+
+fn cstr_fixed(d: Vec(u8), start: i64, len: i64) !alloc -> str {
+    if start < 0 || len <= 0 || start + len > d.len() { return "" }
+    cstr(d, start, start + len, len)
+}
+
+fn check_span(off_u: u64, sz_u: u64, total: i64) -> Option(i64) {
+    if off_u > total.to_u64() || sz_u > total.to_u64() - off_u { return .none }
+    .some(off_u.to_i64())
+}
+
+// ---- ELF (System V ABI, 32/64-bit, LE/BE)
+
+fn elf_arch(m: u16) -> str {
+    match m { 3 => "x86", 8 => "mips", 20 => "ppc", 21 => "ppc64", 40 => "arm", 62 => "x86_64", 183 => "arm64", 243 => "riscv", _ => "unknown" }
+}
+
+fn elf_kind(t: u16) -> str {
+    match t { 1 => "relocatable", 2 => "executable", 3 => "shared", 4 => "core", _ => "unknown" }
+}
+
+fn elf_seg_name(t: u32) -> str {
+    match t {
+        0 => "NULL"
+        1 => "LOAD"
+        2 => "DYNAMIC"
+        3 => "INTERP"
+        4 => "NOTE"
+        5 => "SHLIB"
+        6 => "PHDR"
+        7 => "TLS"
+        0x6474E550 => "GNU_EH_FRAME"
+        0x6474E551 => "GNU_STACK"
+        0x6474E552 => "GNU_RELRO"
+        _ => "OTHER"
+    }
+}
+
+fn elf_sym_kind(st: i64, defined: bool) -> str {
+    if !defined { return "undefined" }
+    match st { 1 => "object", 2 => "func", 3 => "section", 4 => "file", 5 => "common", 6 => "tls", _ => "defined" }
+}
+
+fn read_elf(d: Vec(u8), opt: Options) !alloc -> Result(Binary, BinfmtError) {
+    if d.len() < 52 || d[0] != 0x7F || d[1] != 0x45 || d[2] != 0x4C || d[3] != 0x46 { return .err(bad("invalid ELF magic")) }
+    let cls = d[4]
+    let enc = d[5]
+    if (cls != 1 && cls != 2) || (enc != 1 && enc != 2) { return .err(bad("unsupported ELF class or endianness")) }
+    let b64 = cls == 2
+    let le = enc == 1
+    if b64 && d.len() < 64 { return .err(bad("truncated ELF64 header")) }
+    let etype = r16(d, 16, le)?
+    let mach = r16(d, 18, le)?
+    let entry = rw(d, 24, b64, le)?
+    let phoff = rw(d, if b64 { 32 } else { 28 }, b64, le)?
+    let shoff = rw(d, if b64 { 40 } else { 32 }, b64, le)?
+    let phentsz = r16(d, if b64 { 54 } else { 42 }, le)?.to_i64()
+    let phnum = r16(d, if b64 { 56 } else { 44 }, le)?.to_i64()
+    let shentsz = r16(d, if b64 { 58 } else { 46 }, le)?.to_i64()
+    let shnum = r16(d, if b64 { 60 } else { 48 }, le)?.to_i64()
+    let shstrndx = r16(d, if b64 { 62 } else { 50 }, le)?.to_i64()
+    if phnum > opt.max_entries || shnum > opt.max_entries { return .err(bad("ELF header table count exceeds limit")) }
+    let segments: Vec(Segment) = []
+    if phnum > 0 {
+        let min_ph = if b64 { 56 } else { 32 }
+        if phentsz < min_ph { return .err(bad("invalid ELF program header size")) }
+        let pb = check_span(phoff, (phnum * phentsz).to_u64(), d.len()).ok_or(bad("ELF program headers out of bounds"))?
+        for i in 0..phnum {
+            let p = pb + i * phentsz
+            let pt = r32(d, p, le)?
+            if b64 {
+                segments.push(Segment { name: elf_seg_name(pt), flags: r32(d, p + 4, le)?, file_offset: r64(d, p + 8, le)?, vm_addr: r64(d, p + 16, le)?, file_size: r64(d, p + 32, le)?, vm_size: r64(d, p + 40, le)? })
+            } else {
+                segments.push(Segment { name: elf_seg_name(pt), file_offset: r32(d, p + 4, le)?.to_u64(), vm_addr: r32(d, p + 8, le)?.to_u64(), file_size: r32(d, p + 16, le)?.to_u64(), vm_size: r32(d, p + 20, le)?.to_u64(), flags: r32(d, p + 24, le)? })
+            }
+        }
+    }
+    let sections: Vec(Section) = []
+    let symbols: Vec(Symbol) = []
+    let libraries: Vec(str) = []
+    if shnum > 0 {
+        let min_sh = if b64 { 64 } else { 40 }
+        if shentsz < min_sh { return .err(bad("invalid ELF section header size")) }
+        let sb = check_span(shoff, (shnum * shentsz).to_u64(), d.len()).ok_or(bad("ELF section headers out of bounds"))?
+        let shstr_off = 0
+        let shstr_end = 0
+        if shstrndx >= 0 && shstrndx < shnum {
+            let sp = sb + shstrndx * shentsz
+            let so = rw(d, sp + (if b64 { 24 } else { 16 }), b64, le)?
+            let ss = rw(d, sp + (if b64 { 32 } else { 20 }), b64, le)?
+            if let .some(o) = check_span(so, ss, d.len()) {
+                shstr_off = o
+                shstr_end = o + ss.to_i64()
+            }
+        }
+        let sh_types: Vec(u32) = []
+        let sh_links: Vec(i64) = []
+        let sh_offs: Vec(u64) = []
+        let sh_szs: Vec(u64) = []
+        let sh_ents: Vec(u64) = []
+        for i in 0..shnum {
+            let p = sb + i * shentsz
+            let noff = r32(d, p, le)?.to_i64()
+            let st = r32(d, p + 4, le)?
+            let sf = rw(d, p + 8, b64, le)?.wrap_u32()
+            let sa = rw(d, p + (if b64 { 16 } else { 12 }), b64, le)?
+            let so = rw(d, p + (if b64 { 24 } else { 16 }), b64, le)?
+            let ss = rw(d, p + (if b64 { 32 } else { 20 }), b64, le)?
+            let sl = r32(d, p + (if b64 { 40 } else { 24 }), le)?.to_i64()
+            let se = rw(d, p + (if b64 { 56 } else { 36 }), b64, le)?
+            let name = if shstr_end > shstr_off && noff >= 0 && noff < shstr_end - shstr_off { cstr(d, shstr_off + noff, shstr_end, opt.max_name) } else { "" }
+            sections.push(Section { name, segment: "", addr: sa, size: ss, file_offset: so, flags: sf })
+            sh_types.push(st)
+            sh_links.push(sl)
+            sh_offs.push(so)
+            sh_szs.push(ss)
+            sh_ents.push(se)
+        }
+        for i in 0..shnum {
+            let st = sh_types[i]
+            let lnk = sh_links[i]
+            if (st == 2 || st == 11) && lnk >= 0 && lnk < shnum {
+                let .some(s_off) = check_span(sh_offs[i], sh_szs[i], d.len()) else { continue }
+                let .some(str_off) = check_span(sh_offs[lnk], sh_szs[lnk], d.len()) else { continue }
+                let str_end = str_off + sh_szs[lnk].to_i64()
+                let esz = if sh_ents[i] > 0 { sh_ents[i].to_i64() } else if b64 { 24 } else { 16 }
+                if esz < (if b64 { 24 } else { 16 }) { continue }
+                let cnt = sh_szs[i].to_i64() / esz
+                if symbols.len() + cnt > opt.max_entries { return .err(bad("ELF symbol count exceeds limit")) }
+                for j in 0..cnt {
+                    let sp = s_off + j * esz
+                    let noff = r32(d, sp, le)?.to_i64()
+                    let info = d[sp + (if b64 { 4 } else { 12 })].to_i64()
+                    let shndx = r16(d, sp + (if b64 { 6 } else { 14 }), le)?.to_i64()
+                    let val = rw(d, sp + (if b64 { 8 } else { 4 }), b64, le)?
+                    let sz = rw(d, sp + (if b64 { 16 } else { 8 }), b64, le)?
+                    let name = if noff >= 0 && noff < str_end - str_off { cstr(d, str_off + noff, str_end, opt.max_name) } else { "" }
+                    if name.is_empty() && j == 0 { continue }
+                    let defined = shndx != 0
+                    let bind = info >> 4
+                    symbols.push(Symbol { name, addr: val, size: sz, section: shndx, kind: elf_sym_kind(info & 15, defined), external: bind == 1 || bind == 2, defined })
+                }
+            } else if st == 6 && lnk >= 0 && lnk < shnum {
+                let .some(d_off) = check_span(sh_offs[i], sh_szs[i], d.len()) else { continue }
+                let .some(str_off) = check_span(sh_offs[lnk], sh_szs[lnk], d.len()) else { continue }
+                let str_end = str_off + sh_szs[lnk].to_i64()
+                let esz = if b64 { 16 } else { 8 }
+                let cnt = min(sh_szs[i].to_i64() / esz, opt.max_entries)
+                for j in 0..cnt {
+                    let dp = d_off + j * esz
+                    let tag = rw(d, dp, b64, le)?
+                    if tag == 0 { break }
+                    if tag == 1 {
+                        let val = rw(d, dp + (if b64 { 8 } else { 4 }), b64, le)?
+                        if val < (str_end - str_off).to_u64() { libraries.push(cstr(d, str_off + val.to_i64(), str_end, opt.max_name)) }
+                    }
+                }
+            }
+        }
+    }
+    .ok(Binary { header: Header { format: .elf, bits: if b64 { 64 } else { 32 }, little_endian: le, kind: elf_kind(etype), arch: elf_arch(mach), entry }, segments, sections, symbols, libraries })
+}
+
+// ---- Mach-O (32/64-bit, LE/BE) and Universal/Fat
+
+fn macho_arch(cpu: u32) -> str {
+    match cpu {
+        7 => "x86"
+        0x01000007 => "x86_64"
+        12 => "arm"
+        0x0100000C => "arm64"
+        0x0200000C => "arm64_32"
+        18 => "ppc"
+        0x01000012 => "ppc64"
+        _ => "unknown"
+    }
+}
+
+fn macho_kind(ft: u32) -> str {
+    match ft { 1 => "relocatable", 2 => "executable", 4 => "core", 6 => "shared", 7 => "dylinker", 8 => "bundle", 10 => "dsym", _ => "unknown" }
+}
+
+fn is_dylib_cmd(cmd: u32) -> bool {
+    cmd == 0x0C || cmd == 0x80000018 || cmd == 0x8000001F || cmd == 0x20 || cmd == 0x80000023
+}
+
+fn read_macho(d: Vec(u8), opt: Options) !alloc -> Result(Binary, BinfmtError) {
+    if d.len() < 28 { return .err(bad("truncated Mach-O header")) }
+    let magic = bytes.read_u32_be(d, 0).ok_or(bad("truncated Mach-O magic"))?
+    let b64 = magic == 0xFEEDFACF || magic == 0xCFFAEDFE
+    let le = magic == 0xCEFAEDFE || magic == 0xCFFAEDFE
+    if magic != 0xFEEDFACE && magic != 0xCEFAEDFE && magic != 0xFEEDFACF && magic != 0xCFFAEDFE {
+        return .err(bad("invalid Mach-O magic"))
+    }
+    let hsz = if b64 { 32 } else { 28 }
+    if d.len() < hsz { return .err(bad("truncated Mach-O header")) }
+    let cpu = r32(d, 4, le)?
+    let ftype = r32(d, 12, le)?
+    let ncmds = r32(d, 16, le)?.to_i64()
+    let szcmds = r32(d, 20, le)?.to_i64()
+    if ncmds > opt.max_entries || szcmds < 0 || szcmds > d.len() - hsz { return .err(bad("invalid Mach-O load commands")) }
+    let segments: Vec(Segment) = []
+    let sections: Vec(Section) = []
+    let symbols: Vec(Symbol) = []
+    let libraries: Vec(str) = []
+    let entry: u64 = 0
+    let p = hsz
+    let cend = hsz + szcmds
+    for _ in 0..ncmds {
+        if cend - p < 8 { return .err(bad("truncated Mach-O load command")) }
+        let cmd = r32(d, p, le)?
+        let csz = r32(d, p + 4, le)?.to_i64()
+        if csz < 8 || csz > cend - p { return .err(bad("invalid Mach-O load command size")) }
+        if cmd == 0x1 || cmd == 0x19 {
+            let s64 = cmd == 0x19
+            let sh = if s64 { 72 } else { 56 }
+            if csz < sh { return .err(bad("truncated Mach-O segment command")) }
+            let sname = cstr_fixed(d, p + 8, 16)
+            let vma = rw(d, p + 24, s64, le)?
+            let vms = rw(d, p + (if s64 { 32 } else { 28 }), s64, le)?
+            let foff = rw(d, p + (if s64 { 40 } else { 32 }), s64, le)?
+            let fsz = rw(d, p + (if s64 { 48 } else { 36 }), s64, le)?
+            let fl = r32(d, p + (if s64 { 68 } else { 52 }), le)?
+            let nsects = r32(d, p + (if s64 { 64 } else { 48 }), le)?.to_i64()
+            segments.push(Segment { name: sname, vm_addr: vma, vm_size: vms, file_offset: foff, file_size: fsz, flags: fl })
+            let sec_sz = if s64 { 80 } else { 68 }
+            if nsects < 0 || nsects > opt.max_entries || nsects * sec_sz > csz - sh { return .err(bad("invalid Mach-O section count")) }
+            for si in 0..nsects {
+                let sp = p + sh + si * sec_sz
+                let sn = cstr_fixed(d, sp, 16)
+                let gn = cstr_fixed(d, sp + 16, 16)
+                let sa = rw(d, sp + 32, s64, le)?
+                let ss = rw(d, sp + (if s64 { 40 } else { 36 }), s64, le)?
+                let so = r32(d, sp + (if s64 { 48 } else { 40 }), le)?.to_u64()
+                let sfl = r32(d, sp + (if s64 { 64 } else { 56 }), le)?
+                sections.push(Section { name: sn, segment: gn, addr: sa, size: ss, file_offset: so, flags: sfl })
+            }
+        } else if cmd == 0x2 && csz >= 24 {
+            let symoff = r32(d, p + 8, le)?.to_u64()
+            let nsyms = r32(d, p + 12, le)?.to_i64()
+            let stroff = r32(d, p + 16, le)?.to_u64()
+            let strsz = r32(d, p + 20, le)?.to_u64()
+            if nsyms > opt.max_entries { return .err(bad("Mach-O symbol count exceeds limit")) }
+            let nsz = if b64 { 16 } else { 12 }
+            if let .some(sb) = check_span(symoff, (nsyms * nsz).to_u64(), d.len()) {
+                if let .some(stb) = check_span(stroff, strsz, d.len()) {
+                    let ste = stb + strsz.to_i64()
+                    for si in 0..nsyms {
+                        let np = sb + si * nsz
+                        let nt = d[np + 4].to_i64()
+                        if (nt & 0xE0) != 0 { continue }
+                        let strx = r32(d, np, le)?.to_i64()
+                        let sect = d[np + 5].to_i64()
+                        let val = rw(d, np + 8, b64, le)?
+                        let name = if strx >= 0 && strx < ste - stb { cstr(d, stb + strx, ste, opt.max_name) } else { "" }
+                        let ty = nt & 0x0E
+                        let defined = ty == 0x0E || ty == 0x02
+                        let kind = match ty { 0 => "undefined", 2 => "absolute", 0x0E => "defined", 0x0C => "indirect", _ => "unknown" }
+                        symbols.push(Symbol { name, addr: val, size: 0, section: sect, kind, external: (nt & 1) != 0, defined })
+                    }
+                }
+            }
+        } else if is_dylib_cmd(cmd) && csz >= 24 {
+            let noff = r32(d, p + 8, le)?.to_i64()
+            if noff >= 12 && noff < csz { libraries.push(cstr(d, p + noff, p + csz, opt.max_name)) }
+        } else if cmd == 0x80000028 && csz >= 24 {
+            entry = r64(d, p + 8, le)?
+        }
+        p += csz
+    }
+    .ok(Binary { header: Header { format: .macho, bits: if b64 { 64 } else { 32 }, little_endian: le, kind: macho_kind(ftype), arch: macho_arch(cpu), entry }, segments, sections, symbols, libraries })
+}
+
+fn read_universal(d: Vec(u8), opt: Options) !alloc -> Result(Vec(FatSlice), BinfmtError) {
+    if d.len() < 8 { return .err(bad("truncated universal header")) }
+    let magic = bytes.read_u32_be(d, 0).ok_or(bad("truncated magic"))?
+    let f64 = magic == 0xCAFEBABF
+    if magic != 0xCAFEBABE && !f64 { return .err(bad("invalid universal magic")) }
+    let n = bytes.read_u32_be(d, 4).ok_or(bad("truncated slice count"))?.to_i64()
+    if n < 1 || n > 32 { return .err(bad("invalid universal slice count")) }
+    let esz = if f64 { 32 } else { 20 }
+    if 8 + n * esz > d.len() { return .err(bad("truncated universal slice table")) }
+    let out: Vec(FatSlice) = []
+    for i in 0..n {
+        let p = 8 + i * esz
+        let cpu = bytes.read_u32_be(d, p).ok_or(bad("truncated slice"))?
+        let sub = bytes.read_u32_be(d, p + 4).ok_or(bad("truncated slice"))?
+        let off_u = if f64 { r64(d, p + 8, false)? } else { r32(d, p + 8, false)?.to_u64() }
+        let sz_u = if f64 { r64(d, p + 16, false)? } else { r32(d, p + 12, false)?.to_u64() }
+        let off = check_span(off_u, sz_u, d.len()).ok_or(bad("universal slice out of bounds"))?
+        let sz = sz_u.to_i64()
+        let bin = read_macho(d[off..off + sz], opt)?
+        out.push(FatSlice { arch: macho_arch(cpu), cpu_type: cpu, cpu_subtype: sub, offset: off, size: sz, binary: bin })
+    }
+    .ok(out)
+}
+
+// ---- Unix ar archive (BSD #1/<len> and GNU // extended names)
+
+fn parse_int_ascii(d: Vec(u8), s: i64, n: i64, base: i64) -> Option(i64) requires s >= 0 && n >= 0 && s + n <= d.len() {
+    let val = 0
+    let seen = false
+    for i in s..s + n {
+        let b = d[i].to_i64()
+        if b == 32 { if seen { break } else { continue } }
+        let dig = b - 48
+        if dig < 0 || dig >= base { return .none }
+        if val > 900000000000000000 { return .none }
+        val = val * base + dig
+        seen = true
+    }
+    if seen { .some(val) } else { .some(0) }
+}
+
+fn read_ar(d: Vec(u8), opt: Options) !alloc -> Result(Vec(ArchiveMember), BinfmtError) {
+    if d.len() < 8 || !bytes.starts_with(d, "!<arch>\n".bytes()) { return .err(bad("invalid ar magic")) }
+    let members: Vec(ArchiveMember) = []
+    let gnu_names: Vec(u8) = []
+    let p = 8
+    while p < d.len() invariant p >= 8 && p <= d.len() {
+        if members.len() >= opt.max_entries { return .err(bad("archive member count exceeds limit")) }
+        if d.len() - p < 60 { return .err(bad("truncated ar member header")) }
+        if d[p + 58] != 0x60 || d[p + 59] != 0x0A { return .err(bad("invalid ar header trailer")) }
+        let raw_name = (str.from_utf8(d[p..p + 16]) ?? "").trim()
+        let mtime = parse_int_ascii(d, p + 16, 12, 10) ?? 0
+        let mode = parse_int_ascii(d, p + 40, 8, 8) ?? 0
+        let msz = parse_int_ascii(d, p + 48, 10, 10).ok_or(bad("invalid ar member size"))?
+        p += 60
+        if msz < 0 || msz > d.len() - p { return .err(bad("truncated ar member payload")) }
+        let data_off = p
+        let data_sz = msz
+        let name = raw_name
+        if raw_name == "//" {
+            gnu_names = d[p..p + msz]
+            p += msz + (msz & 1)
+            continue
+        } else if let .some(rest) = raw_name.strip_prefix("#1/") {
+            let nlen = rest.to_i64().ok_or(bad("invalid BSD extended ar name length"))?
+            if nlen < 0 || nlen > msz || nlen > opt.max_name { return .err(bad("BSD extended ar name out of bounds")) }
+            name = cstr(d, p, p + nlen, opt.max_name)
+            data_off = p + nlen
+            data_sz = msz - nlen
+        } else if raw_name.starts_with("/") && raw_name.len() > 1 {
+            let noff = raw_name[1..raw_name.len()].to_i64().ok_or(bad("invalid GNU extended ar name offset"))?
+            if noff >= 0 && noff < gnu_names.len() {
+                let end = noff
+                while end < gnu_names.len() && end - noff < opt.max_name && gnu_names[end] != 10 && gnu_names[end] != 0 { end += 1 }
+                if end > noff && gnu_names[end - 1] == 47 { end -= 1 }
+                name = str.from_utf8(gnu_names[noff..end]) ?? ""
+            }
+        } else if raw_name.len() > 1 && raw_name.ends_with("/") {
+            name = raw_name[0..raw_name.len() - 1]
+        }
+        members.push(ArchiveMember { name, size: data_sz, offset: data_off, mtime, mode })
+        let step = msz + (msz & 1)
+        if step > d.len() - p { p = d.len() } else { p += step }
+    }
+    .ok(members)
+}
+
+/// Auto-detects and parses an ELF, Mach-O, Universal/Fat Mach-O or `ar` file with default limits.
+pub fn parse(data: Vec(u8)) !alloc -> Result(Parsed, BinfmtError) { parse_with(data, Options {}) }
+
+/// Auto-detects and parses an ELF, Mach-O, Universal/Fat Mach-O or `ar` file with custom limits.
+pub fn parse_with(data: Vec(u8), options: Options) !alloc -> Result(Parsed, BinfmtError) {
+    if options.max_entries < 0 || options.max_name < 0 { return .err(bad("invalid options")) }
+    if data.len() >= 8 && bytes.starts_with(data, "!<arch>\n".bytes()) { return .ok(.archive(read_ar(data, options)?)) }
+    if data.len() < 4 { return .err(bad("input too short")) }
+    let m = bytes.read_u32_be(data, 0).ok_or(bad("truncated magic"))?
+    if m == 0x7F454C46 { return .ok(.binary(read_elf(data, options)?)) }
+    if m == 0xFEEDFACE || m == 0xCEFAEDFE || m == 0xFEEDFACF || m == 0xCFFAEDFE { return .ok(.binary(read_macho(data, options)?)) }
+    if m == 0xCAFEBABE || m == 0xCAFEBABF { return .ok(.universal(read_universal(data, options)?)) }
+    .err(bad("unrecognized binary format"))
+}
+
+/// Parses an ELF (32-bit or 64-bit, LE or BE) binary directly.
+pub fn parse_elf(data: Vec(u8)) !alloc -> Result(Binary, BinfmtError) { read_elf(data, Options {}) }
+/// Parses a single-architecture Mach-O (32-bit or 64-bit, LE or BE) binary directly.
+pub fn parse_macho(data: Vec(u8)) !alloc -> Result(Binary, BinfmtError) { read_macho(data, Options {}) }
+/// Parses a Unix `ar` archive (BSD or GNU) directly.
+pub fn parse_archive(data: Vec(u8)) !alloc -> Result(Vec(ArchiveMember), BinfmtError) { read_ar(data, Options {}) }
+
+test "ELF64, Mach-O 64 and ar archive parsing" {
+    // Minimal ELF64 LE x86_64 executable header
+    let elf = Vec.filled(64, 0.to_u8())
+    elf[0] = 0x7F
+    elf[1] = 0x45
+    elf[2] = 0x4C
+    elf[3] = 0x46
+    elf[4] = 2
+    elf[5] = 1
+    elf[6] = 1
+    elf[16] = 2
+    elf[18] = 62
+    let eb = parse_elf(elf)?
+    assert_eq(eb.header.bits, 64)
+    assert_eq(eb.header.arch, "x86_64")
+    assert_eq(eb.header.kind, "executable")
+    // Minimal Mach-O 64 LE arm64 executable with one LC_LOAD_DYLIB
+    let mo = Vec.filled(68, 0.to_u8())
+    mo[0] = 0xCF
+    mo[1] = 0xFA
+    mo[2] = 0xED
+    mo[3] = 0xFE
+    mo[4] = 12
+    mo[7] = 1
+    mo[12] = 2
+    mo[16] = 1
+    mo[20] = 36
+    mo[32] = 0x0C
+    mo[36] = 36
+    mo[40] = 24
+    let short_lib = "liba.dylib".bytes()
+    for i in 0..short_lib.len() { mo[56 + i] = short_lib[i] }
+    let mb = parse_macho(mo)?
+    assert_eq(mb.header.arch, "arm64")
+    assert_eq(mb.libraries, ["liba.dylib"])
+    // Unix ar archive with BSD #1/ long name and odd-size padding
+    let ar = "!<arch>\n#1/12           100         0     0     100644  17        `\nlongname.txthello\n".bytes()
+    let ms = parse_archive(ar)?
+    assert_eq(ms.len(), 1)
+    assert_eq(ms[0].name, "longname.txt")
+    assert_eq(ms[0].size, 5)
+    assert(parse([]).is_err() && parse([1, 2, 3, 4]).is_err())
+}

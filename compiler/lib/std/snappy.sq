@@ -1,0 +1,444 @@
+/// Snappy, fast compression, in blocks and framed streams.
+///
+/// Snappy block and framing compression (Snappy format description and framing format v1.1).
+/// Supports raw blocks, framed streams with masked CRC-32C checksums, padding,
+/// skippable chunks, and concatenated streams. Rejects reserved unskippable chunk types
+/// (0x02..0x7f) and does not provide incremental streaming state.
+///
+///     import "std/snappy"
+///     fn main() !alloc -> Result(unit) {
+///         let packed = snappy.compress("hello hello hello".bytes())
+///         let _ = snappy.decompress(packed)?
+///         .ok
+///     }
+
+/// Invalid, truncated, corrupt or unsupported Snappy data.
+pub struct SnappyError { message: str }
+
+/// Includes the format name.
+pub fn SnappyError.show(self: SnappyError) !alloc -> str { "Snappy: ${self.message}" }
+
+/// Options for decompressing Snappy frames.
+/// `max_size` limits decoded output in bytes (default 128 MiB).
+pub struct Options { max_size: i64 = 134217728 }
+
+fn bad(message: str) -> SnappyError { SnappyError { message } }
+
+fn mul32(a: u32, b: u32) -> u32 { a.to_u64().wrapping_mul(b.to_u64()).wrap_u32() }
+
+fn u32_le(data: Vec(u8), p: i64) -> u32
+    requires p >= 0 && p + 4 <= data.len()
+{
+    data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16) | (data[p + 3].to_u32() << 24)
+}
+
+fn put32_le(mut out: Vec(u8), v: u32) !alloc
+    ensures out.len() == old(out).len() + 4
+{
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn copy_bytes(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
+    requires start >= 0 && len >= 0 && start + len <= src.len()
+    ensures out.len() == old(out).len() + len
+{
+    for i in 0..len { out.push(src[start + i]) }
+}
+
+fn crc32c_table() !alloc -> Vec(u32)
+    ensures result.len() == 256
+{
+    let tbl: Vec(u32) = []
+    tbl.reserve(256)
+    for i in 0..256 {
+        let c = i.to_u32()
+        for _ in 0..8 {
+            c = if (c & 1) == 1 { (c >> 1) ^ 0x82F63B78 } else { c >> 1 }
+        }
+        tbl.push(c)
+    }
+    tbl
+}
+
+fn crc32c_slice(tbl: Vec(u32), data: Vec(u8), start: i64, len: i64) -> u32
+    requires tbl.len() == 256 && start >= 0 && len >= 0 && start + len <= data.len()
+{
+    let c: u32 = 0xFFFFFFFF
+    for i in 0..len {
+        let idx = ((c ^ data[start + i].to_u32()) & 255).to_i64()
+        c = tbl[idx] ^ (c >> 8)
+    }
+    c ^ 0xFFFFFFFF
+}
+
+fn mask_crc(crc: u32) -> u32 {
+    ((crc >> 15) | (crc << 17)).wrapping_add(0xa282ead8)
+}
+
+fn put_varint(mut out: Vec(u8), val: i64) !alloc
+    requires val >= 0
+{
+    let v = val.to_u64()
+    while v >= 128 {
+        out.push(((v & 127) + 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+fn emit_literal(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
+    requires start >= 0 && len >= 1 && start + len <= src.len()
+{
+    let n = len - 1
+    if n < 60 {
+        out.push((n * 4).to_u8())
+    } else if n < 256 {
+        out.push(240)
+        out.push(n.to_u8())
+    } else if n < 65536 {
+        out.push(244)
+        out.push((n & 255).to_u8())
+        out.push(((n >> 8) & 255).to_u8())
+    } else if n < 16777216 {
+        out.push(248)
+        out.push((n & 255).to_u8())
+        out.push(((n >> 8) & 255).to_u8())
+        out.push(((n >> 16) & 255).to_u8())
+    } else {
+        out.push(252)
+        put32_le(mut out, n.wrap_u32())
+    }
+    copy_bytes(mut out, src, start, len)
+}
+
+fn emit_copy(mut out: Vec(u8), offset: i64, length: i64) !alloc
+    requires offset >= 1 && length >= 4
+{
+    let rem = length
+    while rem > 0
+        invariant rem >= 0
+    {
+        if offset < 2048 && rem >= 4 && rem <= 11 {
+            let tag = (offset / 256) * 32 + (rem - 4) * 4 + 1
+            out.push(tag.to_u8())
+            out.push((offset & 255).to_u8())
+            rem = 0
+        } else {
+            let chunk = if rem > 64 && rem < 68 { 60 } else { min(rem, 64) }
+            if offset < 65536 {
+                out.push(((chunk - 1) * 4 + 2).to_u8())
+                out.push((offset & 255).to_u8())
+                out.push(((offset >> 8) & 255).to_u8())
+            } else {
+                out.push(((chunk - 1) * 4 + 3).to_u8())
+                put32_le(mut out, offset.wrap_u32())
+            }
+            rem -= chunk
+        }
+    }
+}
+
+fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
+    requires start >= 0 && len >= 0 && start + len <= src.len()
+{
+    let out: Vec(u8) = []
+    out.reserve(len + len / 6 + 32)
+    put_varint(mut out, len)
+    if len == 0 { return out }
+    if len < 4 {
+        emit_literal(mut out, src, start, len)
+        return out
+    }
+    let size = if len < 4096 { 1024 } else { 16384 }
+    let shift = if len < 4096 { 22 } else { 18 }
+    let table = Vec.filled(size, -1)
+    let end = start + len
+    let limit = end - 4
+    let anchor = start
+    let ip = start
+    while ip <= limit
+        invariant start <= anchor && anchor <= ip && ip <= end && table.len() == size
+    {
+        let h = (mul32(u32_le(src, ip), 0x1e35a7bd) >> shift).to_i64() % size
+        let prev = table[h]
+        table[h] = ip
+        if prev >= start && prev < ip && prev + 4 <= end && u32_le(src, prev) == u32_le(src, ip) {
+            let ml = 4
+            while ip + ml < end && prev + ml < end && src[prev + ml] == src[ip + ml]
+                invariant 4 <= ml && ip + ml <= end && prev + ml <= end
+            {
+                ml += 1
+            }
+            if ip > anchor { emit_literal(mut out, src, anchor, ip - anchor) }
+            emit_copy(mut out, ip - prev, ml)
+            ip += ml
+            anchor = ip
+            if ip <= limit && ip >= start + 1 {
+                let p1 = ip - 1
+                let h1 = (mul32(u32_le(src, p1), 0x1e35a7bd) >> shift).to_i64() % size
+                table[h1] = p1
+            }
+        } else {
+            let step = 1 + ((ip - anchor) >> 5)
+            if step > limit + 1 - ip { ip = limit + 1 } else { ip += step }
+        }
+    }
+    if anchor < end { emit_literal(mut out, src, anchor, end - anchor) }
+    out
+}
+
+/// Compresses a single raw Snappy block.
+pub fn compress_block(data: Vec(u8)) !alloc -> Vec(u8) {
+    compress_slice(data, 0, data.len())
+}
+
+fn read_varint(src: Vec(u8), mut pos: i64, end: i64, cap: i64) -> Result(i64, SnappyError)
+    requires pos >= 0 && end >= pos && end <= src.len() && cap >= 0
+    ensures match result {
+        .ok(n) => n >= 0 && n <= cap && pos >= old(pos) && pos <= end
+        .err(_) => true
+    }
+{
+    let init = pos
+    let val: u64 = 0
+    let shift = 0
+    while true
+        invariant pos >= init && pos <= end && 0 <= shift && shift <= 63
+    {
+        if pos >= end { return .err(bad("truncated varint")) }
+        let b = src[pos].to_u64()
+        pos += 1
+        if shift == 63 && b > 1 { return .err(bad("varint overflow")) }
+        let part = (b & 127) << shift
+        val = val | part
+        if (b & 128) == 0 {
+            if val > 9223372036854775807 { return .err(bad("varint exceeds limit")) }
+            let n = val.to_i64()
+            if n > cap { return .err(bad("output exceeds limit")) }
+            return .ok(n)
+        }
+        shift += 7
+        if shift > 63 { return .err(bad("varint too long")) }
+    }
+}
+
+fn decode_block_into(src: Vec(u8), start: i64, end: i64, max_block: i64, mut out: Vec(u8)) !alloc -> Result(unit, SnappyError)
+    requires start >= 0 && end >= start && end <= src.len() && max_block >= 0 && out.len() <= 4611686018427387903 && max_block <= 4611686018427387903 - out.len()
+    ensures match result {
+        .ok(_) => out.len() >= old(out).len() && out.len() <= old(out).len() + max_block
+        .err(_) => true
+    }
+{
+    let pos = start
+    let expected = read_varint(src, mut pos, end, max_block)?
+    let block_start = out.len()
+    let target = block_start + expected
+    while pos < end
+        invariant start <= pos && pos <= end && 0 <= block_start && block_start <= out.len() && out.len() <= target
+    {
+        let tag = src[pos].to_i64()
+        pos += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let n = tag >> 2
+            let lit_len = 0
+            if n < 60 {
+                lit_len = n + 1
+            } else {
+                let extra = n - 59
+                if end - pos < extra { return .err(bad("truncated literal length")) }
+                let raw_len: u64 = 0
+                let sh = 0
+                for j in 0..extra
+                    invariant sh == j * 8 && j <= 4
+                {
+                    raw_len = raw_len | (src[pos + j].to_u64() << sh)
+                    sh += 8
+                }
+                pos += extra
+                if raw_len >= 4294967295 { return .err(bad("literal length overflow")) }
+                lit_len = raw_len.to_i64() + 1
+            }
+            if lit_len > end - pos { return .err(bad("truncated literal")) }
+            if lit_len > target - out.len() { return .err(bad("literal exceeds uncompressed length")) }
+            copy_bytes(mut out, src, pos, lit_len)
+            pos += lit_len
+        } else {
+            let length = 0
+            let offset = 0
+            if kind == 1 {
+                length = ((tag >> 2) & 7) + 4
+                if end - pos < 1 { return .err(bad("truncated copy-1")) }
+                offset = (tag >> 5) * 256 + src[pos].to_i64()
+                pos += 1
+            } else if kind == 2 {
+                length = (tag >> 2) + 1
+                if end - pos < 2 { return .err(bad("truncated copy-2")) }
+                offset = src[pos].to_i64() + src[pos + 1].to_i64() * 256
+                pos += 2
+            } else {
+                length = (tag >> 2) + 1
+                if end - pos < 4 { return .err(bad("truncated copy-4")) }
+                offset = u32_le(src, pos).to_i64()
+                pos += 4
+            }
+            if offset < 1 || offset > out.len() - block_start { return .err(bad("invalid copy offset")) }
+            if length > target - out.len() { return .err(bad("copy exceeds uncompressed length")) }
+            let copy_from = out.len() - offset
+            for k in 0..length
+                invariant copy_from >= 0 && copy_from + k < out.len() && out.len() >= block_start && out.len() <= target
+            {
+                let b = out[copy_from + k]
+                out.push(b)
+            }
+        }
+    }
+    if out.len() != target { return .err(bad("uncompressed length mismatch")) }
+    .ok
+}
+
+/// Decompresses a single raw Snappy block with an output limit in bytes.
+pub fn decompress_block(data: Vec(u8), max_size: i64) !alloc -> Result(Vec(u8), SnappyError) {
+    if max_size < 0 { return .err(bad("negative max_size")) }
+    let lim = min(max_size, 4611686018427387903)
+    let out: Vec(u8) = []
+    decode_block_into(data, 0, data.len(), lim, mut out)?
+    .ok(out)
+}
+
+fn is_stream_id(data: Vec(u8), p: i64) -> bool
+    requires p >= 0 && p + 6 <= data.len()
+{
+    data[p] == 0x73 && data[p + 1] == 0x4e && data[p + 2] == 0x61 && data[p + 3] == 0x50 && data[p + 4] == 0x70 && data[p + 5] == 0x59
+}
+
+/// Compresses bytes into the Snappy framing format with masked CRC-32C checksums.
+pub fn compress(data: Vec(u8)) !alloc -> Vec(u8) {
+    let tbl = crc32c_table()
+    let out: Vec(u8) = [0xff, 6, 0, 0, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59]
+    let pos = 0
+    while pos < data.len()
+        invariant 0 <= pos && pos <= data.len()
+    {
+        let chunk = min(65536, data.len() - pos)
+        let masked = mask_crc(crc32c_slice(tbl, data, pos, chunk))
+        let packed = compress_slice(data, pos, chunk)
+        if packed.len() < chunk - chunk / 8 {
+            let clen = packed.len() + 4
+            out.push(0x00)
+            out.push((clen & 255).to_u8())
+            out.push(((clen >> 8) & 255).to_u8())
+            out.push(((clen >> 16) & 255).to_u8())
+            put32_le(mut out, masked)
+            out.extend(packed)
+        } else {
+            let clen = chunk + 4
+            out.push(0x01)
+            out.push((clen & 255).to_u8())
+            out.push(((clen >> 8) & 255).to_u8())
+            out.push(((clen >> 16) & 255).to_u8())
+            put32_le(mut out, masked)
+            copy_bytes(mut out, data, pos, chunk)
+        }
+        pos += chunk
+    }
+    out
+}
+
+/// Decompresses a Snappy framed stream with default limits (128 MiB).
+pub fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), SnappyError) {
+    decompress_with(data, Options {})
+}
+
+/// Decompresses a Snappy framed stream with custom options.
+pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), SnappyError) {
+    if options.max_size < 0 { return .err(bad("negative max_size")) }
+    let max_size = min(options.max_size, 4611686018427387903)
+    if data.is_empty() { return .err(bad("empty input")) }
+    let tbl = crc32c_table()
+    let out: Vec(u8) = []
+    let pos = 0
+    let n = data.len()
+    let seen_id = false
+    while pos < n
+        invariant 0 <= pos && pos <= n && out.len() <= max_size
+    {
+        if n - pos < 4 { return .err(bad("truncated chunk header")) }
+        let kind = data[pos].to_i64()
+        let clen = data[pos + 1].to_i64() + data[pos + 2].to_i64() * 256 + data[pos + 3].to_i64() * 65536
+        pos += 4
+        if clen > n - pos { return .err(bad("truncated chunk body")) }
+        let cstart = pos
+        pos += clen
+        if !seen_id && kind != 0xff { return .err(bad("missing stream identifier")) }
+        if kind == 0xff {
+            if clen != 6 || !is_stream_id(data, cstart) { return .err(bad("invalid stream identifier")) }
+            seen_id = true
+        } else if kind == 0x00 {
+            if clen < 4 { return .err(bad("short compressed chunk")) }
+            let want = u32_le(data, cstart)
+            let before = out.len()
+            let cap = min(65536, max_size - before)
+            decode_block_into(data, cstart + 4, cstart + clen, cap, mut out)?
+            if mask_crc(crc32c_slice(tbl, out, before, out.len() - before)) != want {
+                return .err(bad("bad chunk checksum"))
+            }
+        } else if kind == 0x01 {
+            if clen < 4 || clen - 4 > 65536 { return .err(bad("invalid uncompressed chunk size")) }
+            let want = u32_le(data, cstart)
+            let raw_len = clen - 4
+            if raw_len > max_size - out.len() { return .err(bad("output exceeds limit")) }
+            if mask_crc(crc32c_slice(tbl, data, cstart + 4, raw_len)) != want {
+                return .err(bad("bad chunk checksum"))
+            }
+            copy_bytes(mut out, data, cstart + 4, raw_len)
+        } else if kind == 0xfe || (kind >= 0x80 && kind <= 0xfd) {
+            continue
+        } else {
+            return .err(bad("unsupported chunk type"))
+        }
+    }
+    .ok(out)
+}
+
+test "CRC-32C and framing vectors" {
+    let tbl = crc32c_table()
+    assert_eq(crc32c_slice(tbl, "123456789".bytes(), 0, 9), 0xe3069283)
+    let empty_frame = compress([])
+    assert_eq(empty_frame, [0xff, 6, 0, 0, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59])
+    assert_eq(decompress(empty_frame)?, [])
+    // Spec raw block: literal "hello" -> len 5, tag (4<<2)=16, "hello"
+    assert_eq(decompress_block([5, 16, 104, 101, 108, 108, 111], 16)?, "hello".bytes())
+    // Overlapping copy-1 RLE: "a" + copy(len=8, off=1) -> "aaaaaaaaa"
+    assert_eq(decompress_block([9, 0, 97, 17, 1], 16)?, "aaaaaaaaa".bytes())
+}
+
+test "block, framing, padding and error cases" {
+    let rep = "snappy test string 0123456789 ".repeat(4000).bytes()
+    let blk = compress_block(rep)
+    assert(blk.len() < 6000)
+    assert_eq(decompress_block(blk, rep.len())?, rep)
+    let framed = compress(rep)
+    assert(framed.len() < 6500)
+    assert_eq(decompress(framed)?, rep)
+    // Padding + skippable + concatenated streams
+    let pad: Vec(u8) = [0xfe, 2, 0, 0, 0, 0, 0x80, 1, 0, 0, 42]
+    let f1 = compress("abc".bytes())
+    let f2 = compress("def".bytes())
+    f1.extend(pad)
+    f1.extend(f2)
+    assert_eq(decompress(f1)?, "abcdef".bytes())
+    assert(decompress([]).is_err())
+    assert(decompress([0x01, 4, 0, 0, 0, 0, 0, 0]).is_err())
+    assert(decompress_with(framed, Options { max_size: 100 }).is_err())
+    let bad_crc = framed
+    bad_crc[15] = bad_crc[15] ^ 1
+    assert(decompress(bad_crc).is_err())
+    // Reserved unskippable chunk 0x02
+    let unskip = compress([])
+    unskip.extend([0x02, 0, 0, 0])
+    assert(decompress(unskip).is_err())
+}

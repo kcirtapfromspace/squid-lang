@@ -1,0 +1,495 @@
+/// XZ files, read and checked.
+///
+/// XZ decompression (The .xz File Format v1.1.0 with LZMA2).
+/// Supports concatenated streams, stream padding, LZMA2 and Delta filters, and
+/// None, CRC32, CRC64-ECMA and SHA-256 block integrity checks with full Index and
+/// Footer verification. Writing and executable BCJ filters (x86/ARM/etc.) are not
+/// supported and return an error.
+///
+///     import "std/bytes"
+///     import "std/xz"
+///     fn main() !alloc -> Result(unit) {
+///         let empty = bytes.from_hex("fd377a585a000004e6d6b446000000001cdf44211fb6f37d010000000004595a")?
+///         let _ = xz.decompress(empty)?
+///         .ok
+///     }
+
+import "std/bytes"
+import "std/hash"
+
+/// Invalid, truncated, corrupt or unsupported XZ data.
+pub struct XzError { message: str }
+/// Includes the format name.
+pub fn XzError.show(self: XzError) !alloc -> str { "XZ: ${self.message}" }
+/// Limits for decompressing XZ streams (default 128 MiB output and dictionary).
+pub struct Options { max_size: i64 = 134217728, max_dict: i64 = 134217728 }
+fn bad(m: str) -> XzError { XzError { message: m } }
+
+fn u32l(d: Vec(u8), p: i64) -> u32 requires p >= 0 && p + 4 <= d.len() {
+    d[p].to_u32() | (d[p + 1].to_u32() << 8) | (d[p + 2].to_u32() << 16) | (d[p + 3].to_u32() << 24)
+}
+
+fn u64l(d: Vec(u8), p: i64) -> u64 requires p >= 0 && p + 8 <= d.len() {
+    u32l(d, p).to_u64() | (u32l(d, p + 4).to_u64() << 32)
+}
+
+fn crc64_table() !alloc -> Vec(u64) ensures result.len() == 256 {
+    let tbl: Vec(u64) = []
+    tbl.reserve(256)
+    for i in 0..256 {
+        let c = i.to_u64()
+        for _ in 0..8 { c = if (c & 1) == 1 { (c >> 1) ^ 0xC96C5795D7870F42 } else { c >> 1 } }
+        tbl.push(c)
+    }
+    tbl
+}
+
+fn crc64_slice(tbl: Vec(u64), d: Vec(u8), s: i64, len: i64) -> u64 requires tbl.len() == 256 && s >= 0 && len >= 0 && s + len <= d.len() {
+    let c: u64 = 0xFFFFFFFFFFFFFFFF
+    for i in 0..len { c = tbl[((c ^ d[s + i].to_u64()) & 255).to_i64()] ^ (c >> 8) }
+    c ^ 0xFFFFFFFFFFFFFFFF
+}
+fn read_vli(d: Vec(u8), mut p: i64, end: i64) -> Result(i64, XzError)
+    requires p >= 0 && end >= p && end <= d.len()
+    ensures match result { .ok(v) => v >= 0 && p >= old(p) && p <= end, .err(_) => true }
+{
+    let init = p
+    let v: u64 = 0
+    let sh = 0
+    for _ in 0..9 {
+        if p >= end { return .err(bad("truncated VLI")) }
+        let b = d[p].to_u64()
+        p += 1
+        v = v | ((b & 127) << sh)
+        if (b & 128) == 0 {
+            if b == 0 && p > init + 1 { return .err(bad("non-canonical VLI")) }
+            return .ok(v.to_i64())
+        }
+        sh += 7
+    }
+    .err(bad("VLI exceeds 9 bytes"))
+}
+
+// ---- Range coder and LZMA2 decoder
+
+struct Rc { d: Vec(u8), p: i64, end: i64, range: u32 = 0xFFFFFFFF, code: u32 = 0 }
+fn rc_init(d: Vec(u8), s: i64, e: i64) -> Result(Rc, XzError) requires s >= 0 && e >= s && e <= d.len() {
+    if e - s < 5 || d[s] != 0 { return .err(bad("invalid LZMA range coder header")) }
+    let code = (d[s + 1].to_u32() << 24) | (d[s + 2].to_u32() << 16) | (d[s + 3].to_u32() << 8) | d[s + 4].to_u32()
+    .ok(Rc { d, p: s + 5, end: e, range: 0xFFFFFFFF, code })
+}
+
+fn Rc.norm(mut self: Rc) -> Result(unit, XzError) {
+    if self.range < 0x01000000 {
+        if self.p >= self.end { return .err(bad("truncated LZMA stream")) }
+        self.range = self.range << 8
+        self.code = (self.code << 8) | self.d[self.p].to_u32()
+        self.p += 1
+    }
+    .ok
+}
+fn Rc.bit(mut self: Rc, mut probs: Vec(i64), idx: i64) !alloc -> Result(i64, XzError)
+    requires idx >= 0 && idx < probs.len()
+    ensures match result { .ok(v) => v >= 0 && v <= 1, .err(_) => true }
+{
+    self.norm()?
+    let p = probs[idx]
+    let bound = (self.range >> 11).to_u64().wrapping_mul(p.to_u64()).wrap_u32()
+    if self.code < bound {
+        self.range = bound
+        probs[idx] = p + ((2048 - p) >> 5)
+        return .ok(0)
+    }
+    self.range = self.range - bound
+    self.code = self.code - bound
+    probs[idx] = p - (p >> 5)
+    .ok(1)
+}
+fn Rc.direct(mut self: Rc, n: i64) -> Result(i64, XzError)
+    requires n >= 0 && n <= 30
+    ensures match result { .ok(v) => v >= 0 && v < (1 << n), .err(_) => true }
+{
+    let v = 0
+    for i in 0..n invariant v >= 0 && v < (1 << i) {
+        self.norm()?
+        self.range = self.range >> 1
+        let t = if self.code >= self.range {
+            self.code = self.code - self.range
+            1
+        } else { 0 }
+        v = (v << 1) | t
+    }
+    .ok(v)
+}
+fn Rc.bt(mut self: Rc, mut probs: Vec(i64), base: i64, bits: i64) !alloc -> Result(i64, XzError)
+    requires base >= 0 && bits >= 1 && bits <= 8 && base + (1 << bits) <= probs.len()
+    ensures match result { .ok(v) => v >= 0 && v < (1 << bits), .err(_) => true }
+{
+    let m = 1
+    for i in 0..bits invariant m >= (1 << i) && m < (2 << i) { m = (m << 1) | self.bit(mut probs, base + m)? }
+    .ok(m - (1 << bits))
+}
+fn Rc.bt_rev(mut self: Rc, mut probs: Vec(i64), base: i64, bits: i64) !alloc -> Result(i64, XzError)
+    requires base >= 0 && bits >= 1 && bits <= 5 && base + (1 << bits) <= probs.len()
+    ensures match result { .ok(v) => v >= 0 && v < (1 << bits), .err(_) => true }
+{
+    let m = 1
+    let sym = 0
+    for i in 0..bits invariant m >= (1 << i) && m < (2 << i) && sym >= 0 && sym < (1 << i) {
+        let b = self.bit(mut probs, base + m)?
+        m = (m << 1) | b
+        sym = sym | (b << i)
+    }
+    .ok(sym)
+}
+fn Rc.len(mut self: Rc, mut probs: Vec(i64), base: i64, ps: i64) !alloc -> Result(i64, XzError)
+    requires base >= 0 && ps >= 0 && ps < 16 && base + 514 <= probs.len()
+    ensures match result { .ok(v) => v >= 0 && v <= 271, .err(_) => true }
+{
+    if self.bit(mut probs, base)? == 0 { return self.bt(mut probs, base + 2 + ps * 8, 3) }
+    if self.bit(mut probs, base + 1)? == 0 { return .ok(8 + self.bt(mut probs, base + 130 + ps * 8, 3)?) }
+    .ok(16 + self.bt(mut probs, base + 258, 8)?)
+}
+
+// Flat probability layout inside a single Vec(i64) so Rc.bit updates in place without copying:
+// 0..192:    is_match (12 * 16)
+// 192..204:  is_rep (12)
+// 204..216:  is_rep_g0 (12)
+// 216..228:  is_rep_g1 (12)
+// 228..240:  is_rep_g2 (12)
+// 240..432:  is_rep0_long (12 * 16)
+// 432..688:  pos_slot (4 * 64)
+// 688..803:  spec_pos (115)
+// 803..819:  align (16)
+// 819..1333: match_len (514)
+// 1333..1847: rep_len (514)
+// 1847..:    literal probs (768 << (lc + lp))
+const LIT_OFF = 1847
+
+fn decode_lzma2(d: Vec(u8), mut p: i64, end: i64, dict_sz: i64, max_out: i64, mut out: Vec(u8)) !alloc -> Result(unit, XzError)
+    requires p >= 0 && end >= p && end <= d.len() && dict_sz >= 4096 && max_out >= out.len()
+    ensures match result { .ok(_) => p >= old(p) && p <= end && out.len() >= old(out).len() && out.len() <= max_out, .err(_) => true }
+{
+    let init_p = p
+    let init_out = out.len()
+    let dict_start = out.len()
+    let has_props = false
+    let need_dict = true
+    let need_state = true
+    let lc = 0
+    let lp = 0
+    let pb = 0
+    let probs: Vec(i64) = []
+    let state = 0
+    let rep0 = 0
+    let rep1 = 0
+    let rep2 = 0
+    let rep3 = 0
+    while true invariant p >= init_p && p <= end && out.len() >= init_out && out.len() <= max_out && dict_start >= init_out && dict_start <= out.len() && state >= 0 && state < 12 {
+        if p >= end { return .err(bad("truncated LZMA2 chunk")) }
+        let ctrl = d[p].to_i64()
+        p += 1
+        if ctrl == 0 { return .ok }
+        if ctrl == 1 || ctrl == 2 {
+            if end - p < 2 { return .err(bad("truncated uncompressed chunk")) }
+            let usz = d[p].to_i64() * 256 + d[p + 1].to_i64() + 1
+            p += 2
+            if usz > end - p || usz > max_out - out.len() { return .err(bad("invalid uncompressed chunk")) }
+            if ctrl == 1 {
+                dict_start = out.len()
+                need_dict = false
+                need_state = true
+            } else if need_dict { return .err(bad("missing initial dictionary reset")) }
+            out.extend(d[p..p + usz])
+            p += usz
+            continue
+        }
+        if ctrl < 0x80 { return .err(bad("invalid LZMA2 control byte")) }
+        let reset = (ctrl >> 5) & 3
+        if end - p < 4 { return .err(bad("truncated LZMA chunk header")) }
+        let usz = ((ctrl & 31) << 16) + d[p].to_i64() * 256 + d[p + 1].to_i64() + 1
+        let csz = d[p + 2].to_i64() * 256 + d[p + 3].to_i64() + 1
+        p += 4
+        if reset >= 2 {
+            if p >= end { return .err(bad("truncated LZMA properties")) }
+            let prop = d[p].to_i64()
+            p += 1
+            if prop >= 225 { return .err(bad("invalid LZMA properties")) }
+            lc = prop % 9
+            let r = prop / 9
+            lp = r % 5
+            pb = r / 5
+            if lc + lp > 4 { return .err(bad("LZMA2 lc+lp exceeds 4")) }
+            has_props = true
+        } else if !has_props { return .err(bad("LZMA chunk missing properties")) }
+        if reset == 3 {
+            dict_start = out.len()
+            need_dict = false
+        } else if need_dict { return .err(bad("missing initial dictionary reset")) }
+        if reset >= 1 {
+            probs = Vec.filled(LIT_OFF + (768 << (lc + lp)), 1024)
+            state = 0
+            rep0 = 0
+            rep1 = 0
+            rep2 = 0
+            rep3 = 0
+            need_state = false
+        } else if need_state { return .err(bad("LZMA chunk missing state reset")) }
+        if csz > end - p || usz > max_out - out.len() { return .err(bad("LZMA chunk exceeds bounds")) }
+        let rc = rc_init(d, p, p + csz)?
+        let chunk_target = out.len() + usz
+        let pb_mask = (1 << pb) - 1
+        let lp_mask = (1 << lp) - 1
+        while out.len() < chunk_target {
+            let pos = out.len() - dict_start
+            let ps = pos & pb_mask
+            if rc.bit(mut probs, state * 16 + ps)? == 0 {
+                let prev = if pos > 0 { out[out.len() - 1].to_i64() } else { 0 }
+                let lbase = LIT_OFF + (((pos & lp_mask) << lc) + (prev >> (8 - lc))) * 768
+                let sym = 1
+                if state >= 7 {
+                    let avail = min(dict_sz, pos)
+                    if rep0 >= avail { return .err(bad("invalid literal match distance")) }
+                    let mb = out[out.len() - rep0 - 1].to_i64()
+                    let matched = true
+                    while sym < 256 {
+                        if matched {
+                            let mbit = (mb >> 7) & 1
+                            mb = (mb << 1) & 255
+                            let b = rc.bit(mut probs, lbase + ((1 + mbit) << 8) + sym)?
+                            sym = (sym << 1) | b
+                            if b != mbit { matched = false }
+                        } else {
+                            sym = (sym << 1) | rc.bit(mut probs, lbase + sym)?
+                        }
+                    }
+                } else {
+                    while sym < 256 { sym = (sym << 1) | rc.bit(mut probs, lbase + sym)? }
+                }
+                out.push((sym - 256).to_u8())
+                state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            } else {
+                let mlen = 0
+                if rc.bit(mut probs, 192 + state)? == 0 {
+                    rep3 = rep2
+                    rep2 = rep1
+                    rep1 = rep0
+                    mlen = rc.len(mut probs, 819, ps)? + 2
+                    state = if state < 7 { 7 } else { 10 }
+                    let slot = rc.bt(mut probs, 432 + min(mlen - 2, 3) * 64, 6)?
+                    if slot < 4 { rep0 = slot } else {
+                        let db = (slot >> 1) - 1
+                        let bd = (2 | (slot & 1)) << db
+                        if slot < 14 {
+                            rep0 = bd + rc.bt_rev(mut probs, 688 + bd - slot - 1, db)?
+                        } else {
+                            rep0 = bd + (rc.direct(db - 4)? << 4) + rc.bt_rev(mut probs, 803, 4)?
+                        }
+                    }
+                } else {
+                    if pos == 0 { return .err(bad("rep match at start of dictionary")) }
+                    if rc.bit(mut probs, 204 + state)? == 0 {
+                        if rc.bit(mut probs, 240 + state * 16 + ps)? == 0 {
+                            mlen = 1
+                            state = if state < 7 { 9 } else { 11 }
+                        } else {
+                            mlen = rc.len(mut probs, 1333, ps)? + 2
+                            state = if state < 7 { 8 } else { 11 }
+                        }
+                    } else {
+                        let dist = if rc.bit(mut probs, 216 + state)? == 0 { rep1 } else if rc.bit(mut probs, 228 + state)? == 0 {
+                            let t = rep2
+                            rep2 = rep1
+                            t
+                        } else {
+                            let t = rep3
+                            rep3 = rep2
+                            rep2 = rep1
+                            t
+                        }
+                        rep1 = rep0
+                        rep0 = dist
+                        mlen = rc.len(mut probs, 1333, ps)? + 2
+                        state = if state < 7 { 8 } else { 11 }
+                    }
+                }
+                let avail = min(dict_sz, out.len() - dict_start)
+                if rep0 < 0 || rep0 >= avail || mlen > chunk_target - out.len() { return .err(bad("invalid LZMA match")) }
+                let dist = rep0 + 1
+                for _ in 0..mlen {
+                    let b = out[out.len() - dist]
+                    out.push(b)
+                }
+            }
+        }
+        rc.norm()?
+        if rc.code != 0 || rc.p != p + csz { return .err(bad("corrupt LZMA chunk end")) }
+        p += csz
+    }
+}
+
+fn check_len(ctype: i64) -> Option(i64) {
+    match ctype { 0 => .some(0), 1 => .some(4), 4 => .some(8), 10 => .some(32), _ => .none }
+}
+
+fn apply_delta(mut out: Vec(u8), start: i64, dist: i64) !alloc requires start >= 0 && start <= out.len() && dist >= 1 && dist <= 256 {
+    let i = start + dist
+    while i < out.len() invariant i >= start + dist {
+        out[i] = (out[i].to_u32() + out[i - dist].to_u32()).wrap_u8()
+        i += 1
+    }
+}
+
+/// Decompresses one or more concatenated XZ streams with default limits (128 MiB).
+pub fn decompress(data: Vec(u8)) !alloc -> Result(Vec(u8), XzError) { decompress_with(data, Options {}) }
+
+/// Decompresses one or more concatenated XZ streams with custom output and dictionary limits.
+pub fn decompress_with(data: Vec(u8), options: Options) !alloc -> Result(Vec(u8), XzError) {
+    if options.max_size < 0 || options.max_dict < 4096 || data.is_empty() { return .err(bad("invalid input or limits")) }
+    let max_sz = min(options.max_size, 4611686018427387903)
+    let c64 = crc64_table()
+    let out: Vec(u8) = []
+    let p = 0
+    let n = data.len()
+    while p < n {
+        if n - p < 12 || data[p] != 0xFD || data[p + 1] != 0x37 || data[p + 2] != 0x7A || data[p + 3] != 0x58 || data[p + 4] != 0x5A || data[p + 5] != 0x00 {
+            return .err(bad("invalid XZ stream magic"))
+        }
+        if data[p + 6] != 0 || (data[p + 7] & 0xF0) != 0 { return .err(bad("invalid stream flags")) }
+        let ctype = data[p + 7].to_i64()
+        let clen = check_len(ctype).ok_or(bad("unsupported check type"))?
+        if hash.crc32(data[p + 6..p + 8]) != u32l(data, p + 8) { return .err(bad("bad stream header CRC32")) }
+        let f0 = data[p + 6]
+        let f1 = data[p + 7]
+        p += 12
+        let rec_unpad: Vec(i64) = []
+        let rec_uncomp: Vec(i64) = []
+        while true {
+            if p >= n { return .err(bad("truncated stream")) }
+            let hbyte = data[p].to_i64()
+            if hbyte == 0 { break }
+            let hsz = (hbyte + 1) * 4
+            if hsz > n - p { return .err(bad("truncated block header")) }
+            if hash.crc32(data[p..p + hsz - 4]) != u32l(data, p + hsz - 4) { return .err(bad("bad block header CRC32")) }
+            let hp = p + 1
+            let hend = p + hsz - 4
+            let bflags = data[hp].to_i64()
+            hp += 1
+            if (bflags & 0x3C) != 0 { return .err(bad("reserved block flags set")) }
+            let nfilt = (bflags & 3) + 1
+            let has_cs = (bflags & 0x40) != 0
+            let has_us = (bflags & 0x80) != 0
+            let exp_cs = if has_cs { read_vli(data, mut hp, hend)? } else { -1 }
+            let exp_us = if has_us { read_vli(data, mut hp, hend)? } else { -1 }
+            let deltas: Vec(i64) = []
+            let dict_sz = 0
+            for fi in 0..nfilt {
+                let fid = read_vli(data, mut hp, hend)?
+                let psz = read_vli(data, mut hp, hend)?
+                if psz > hend - hp { return .err(bad("truncated filter properties")) }
+                if fid == 0x21 {
+                    if fi != nfilt - 1 || psz != 1 || data[hp] > 40 { return .err(bad("invalid LZMA2 filter")) }
+                    let dp = data[hp].to_i64()
+                    dict_sz = if dp == 40 { 4294967295 } else { (2 | (dp & 1)) << (dp / 2 + 11) }
+                    if dict_sz > options.max_dict { return .err(bad("dictionary exceeds limit")) }
+                } else if fid == 0x03 {
+                    if fi == nfilt - 1 || psz != 1 { return .err(bad("invalid Delta filter")) }
+                    deltas.push(data[hp].to_i64() + 1)
+                } else { return .err(bad("unsupported filter (BCJ filters not supported)")) }
+                hp += psz
+            }
+            if dict_sz == 0 { return .err(bad("missing LZMA2 filter")) }
+            while hp < hend {
+                if data[hp] != 0 { return .err(bad("non-zero block header padding")) }
+                hp += 1
+            }
+            p += hsz
+            let bstart = out.len()
+            if has_us && exp_us > max_sz - bstart { return .err(bad("uncompressed size exceeds limit")) }
+            let cstart = p
+            let cap = if has_us { bstart + exp_us } else { max_sz }
+            decode_lzma2(data, mut p, n, dict_sz, cap, mut out)?
+            let comp_len = p - cstart
+            let uncomp_len = out.len() - bstart
+            if (has_cs && comp_len != exp_cs) || (has_us && uncomp_len != exp_us) { return .err(bad("block size mismatch")) }
+            let di = deltas.len() - 1
+            while di >= 0 {
+                apply_delta(mut out, bstart, deltas[di])
+                di -= 1
+            }
+            let pad = (4 - (comp_len % 4)) % 4
+            if pad > n - p { return .err(bad("truncated block padding")) }
+            for _ in 0..pad {
+                if data[p] != 0 { return .err(bad("non-zero block padding")) }
+                p += 1
+            }
+            if clen > n - p { return .err(bad("truncated block check")) }
+            if ctype == 1 {
+                if hash.crc32(out[bstart..out.len()]) != u32l(data, p) { return .err(bad("bad CRC32 check")) }
+            } else if ctype == 4 {
+                if crc64_slice(c64, out, bstart, uncomp_len) != u64l(data, p) { return .err(bad("bad CRC64 check")) }
+            } else if ctype == 10 {
+                if hash.sha256(out[bstart..out.len()]) != data[p..p + 32] { return .err(bad("bad SHA-256 check")) }
+            }
+            p += clen
+            rec_unpad.push(hsz + comp_len + clen)
+            rec_uncomp.push(uncomp_len)
+        }
+        let istart = p
+        p += 1
+        let nrec = read_vli(data, mut p, n)?
+        if nrec != rec_unpad.len() { return .err(bad("index record count mismatch")) }
+        for i in 0..nrec {
+            if read_vli(data, mut p, n)? != rec_unpad[i] || read_vli(data, mut p, n)? != rec_uncomp[i] {
+                return .err(bad("index record mismatch"))
+            }
+        }
+        let ipad = (4 - ((p - istart) % 4)) % 4
+        if ipad + 4 > n - p { return .err(bad("truncated index")) }
+        for _ in 0..ipad {
+            if data[p] != 0 { return .err(bad("non-zero index padding")) }
+            p += 1
+        }
+        if hash.crc32(data[istart..p]) != u32l(data, p) { return .err(bad("bad index CRC32")) }
+        p += 4
+        let idx_sz = p - istart
+        if n - p < 12 || data[p + 10] != 0x59 || data[p + 11] != 0x5A { return .err(bad("invalid stream footer")) }
+        if hash.crc32(data[p + 4..p + 10]) != u32l(data, p) { return .err(bad("bad footer CRC32")) }
+        let bsz = (u32l(data, p + 4).to_i64() + 1) * 4
+        if bsz != idx_sz || data[p + 8] != f0 || data[p + 9] != f1 { return .err(bad("footer mismatch")) }
+        p += 12
+        let zpad = 0
+        while p < n && data[p] == 0 {
+            p += 1
+            zpad += 1
+        }
+        if zpad % 4 != 0 { return .err(bad("unaligned stream padding")) }
+    }
+    .ok(out)
+}
+
+test "CRC64-ECMA and XZ format vectors" {
+    let c64 = crc64_table()
+    assert_eq(crc64_slice(c64, "123456789".bytes(), 0, 9), 0x995DC9BBDF1939FA)
+    let empty = bytes.from_hex("fd377a585a000004e6d6b446000000001cdf44211fb6f37d010000000004595a")?
+    assert_eq(decompress(empty)?, [])
+    assert_eq(decompress(bytes.concat(empty, [0, 0, 0, 0]))?, [])
+    assert_eq(decompress(bytes.concat(empty, empty))?, [])
+    let h = bytes.from_hex("fd377a585a000004e6d6b44604c00d092101160000000000000000005f4f33e401000868656c6c6f20787a0a00000000c1493afa6352145a0001290964921c1d1fb6f37d010000000004595a")?
+    assert_eq(decompress(h)?, "hello xz\n".bytes())
+    let f_c64 = bytes.from_hex("fd377a585a000004e6d6b44604c03ab0012101160000000000000000be96ab8ee000af00325d002a1a08a2032566f14b78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3f5f8f756ec000000000073cec14bf5965a2c000156b0010000004650f9b1b1c467fb020000000004595a")?
+    let f_c32 = bytes.from_hex("fd377a585a0000016922de3604c03ab0012101160000000000000000be96ab8ee000af00325d002a1a08a2032566f14b78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3f5f8f756ec000000000049768136000152b0010000005012682a3e300d8b020000000001595a")?
+    let f_sha = bytes.from_hex("fd377a585a00000ae1fb0ca104c03ab0012101160000000000000000be96ab8ee000af00325d002a1a08a2032566f14b78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3f5f8f756ec0000000000f5ea20f5edd6871d72d699c143c524bf9cec13d06e9fa5763614ee3ba708c63e00016eb00100000086d5d059b6e9df1c02000000000a595a")?
+    let f_none = bytes.from_hex("fd377a585a000000ff12d94104c03ab0012101160000000000000000be96ab8ee000af00325d002a1a08a2032566f14b78c5a205ff2ee6d9d2201aad34f8e21de84136fadc0669bb3ce410342709ebb366e3f5f8f756ec000000000000014eb001000000b0d07c5ea8000afc020000000000595a")?
+    let s = "The quick brown fox jumps over the lazy dog."
+    let want = (s + s + s + s).bytes()
+    assert_eq(decompress(f_c64)?, want)
+    assert_eq(decompress(f_c32)?, want)
+    assert_eq(decompress(f_sha)?, want)
+    assert_eq(decompress(f_none)?, want)
+    assert(decompress([]).is_err() && decompress(empty[0..empty.len() - 1]).is_err())
+    let bad_c = f_c64
+    bad_c[96] = bad_c[96] ^ 1
+    assert(decompress(bad_c).is_err())
+    assert(decompress_with(f_c64, Options { max_size: 100 }).is_err())
+}
