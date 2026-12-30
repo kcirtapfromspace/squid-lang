@@ -658,7 +658,8 @@ pub fn Walk.expr(mut self, n: tir.Node) !alloc !panic -> i64 {
             if n.ty == types.F64 { return self.nothing(n.ty) }
             if x.ty == types.F64 {
                 let r = self.nothing(n.ty)
-                if !wraps { self.check(self.unknown_truth(), n.span, "the number may not fit into `${types.NAMES[n.ty]}`", false) }
+                // Only integer sources wrap. Both conversions from f64 check the range.
+                self.check(self.unknown_truth(), n.span, "the number may not fit into `${types.NAMES[n.ty]}`", false)
                 return r
             }
             let goal = self.fits(v, n.ty)

@@ -117,6 +117,7 @@ BAD = [
     (OVER, "65535", "narrow product", "fn product(x: u16) -> u16 { x * 2 }"),
     (OVER, "18446744073709551615", "unsigned maximum", "fn wide(x: u64) -> u64 { x + 1 }"),
     ("fit", "256", "checked conversion", "fn narrow(x: i64) -> u8 { x.to_u8() }"),
+    ("fit", "256.0", "checked float wrap", "fn float_wrap(x: f64) -> u8 ensures result <= 255 { x.wrap_u8() }"),
     (POST, "256", "wrapped byte", "fn wrap(x: i64) -> u8 ensures result != 0 { x.wrap_u8() }"),
     (POST, "9223372036854775807", "wrapping addition", "fn wrapped(x: i64) -> i64 ensures result > 0 { x.wrapping_add(1) }"),
     ("shift", "8", "width shift", "fn left(x: u8) -> u8 { x << x }"),

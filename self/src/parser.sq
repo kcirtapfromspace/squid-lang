@@ -970,9 +970,9 @@ fn Parser.primary(mut self) !alloc -> Result(tree.Expr, Syntax) {
             if s.ends_with("_") || s.contains("__") || s.contains("_.") || s.contains("_e") || s.contains("_E") { return .err(self.fail("LEX_BAD_NUMBER", self.span(t), "`${self.text(t)}` is not a number")) }
             let digits = s.replace("_", "")
             let .some(v) = float_value(digits) else {
-                if digits.bytes().any(|c| c > '9' && c != 'e' && c != 'E') {
-                    return .err(self.fail("LEX_BAD_NUMBER", self.span(t), "`${s}` is not a number"))
-                }
+                // A malformed exponent is already reported as a suffix by the lexer.
+                let at = self.span(t)
+                if self.diags.list.any(|d| d.span == at && d.code == "LEX_BAD_NUMBER") { return .err(.failed) }
                 return .err(self.fail("PRS_NUMBER_TOO_BIG", self.span(t), "`${s}` is too big for `f64`"))
             }
             .ok(self.expr_(t.start, .float(v)))
