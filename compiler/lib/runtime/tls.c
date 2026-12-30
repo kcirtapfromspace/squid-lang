@@ -68,6 +68,7 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca_file, struct curl_slist
     TLS_SET(HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     TLS_SET(SSL_VERIFYPEER, 1L);
     TLS_SET(SSL_VERIFYHOST, 2L);
+    TLS_SET(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     TLS_SET(NOSIGNAL, 1L);
     if (ms > 0) {
         TLS_SET(CONNECTTIMEOUT_MS, (long)ms);

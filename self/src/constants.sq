@@ -59,7 +59,12 @@ fn Walk.function(mut self, mut s: sema.Sema, id: i64) !alloc !panic {
     check.ensure(mut s, id)
     let in_ = s.insts[id]
     for i, p in s.fns[in_.func].type_params { if p.bounds & sema.SHOW != 0 { self.show_of(mut s, in_.args[i]) } }
-    if let .some(b) = in_.body { self.visit(mut s, b.body) }
+    if let .some(b) = in_.body {
+        // A contract runs with the call, so what it reads must be there too.
+        for c in b.pre { self.visit(mut s, c) }
+        for c in b.post { self.visit(mut s, c) }
+        self.visit(mut s, b.body)
+    }
 }
 
 /// What it takes to print a `ty`.

@@ -172,11 +172,13 @@ fn Reader.literal(mut self: Reader, parent: i64) !alloc -> Result(json.Value, Ya
         let a = self.i
         while self.take(32) {}
         let col = self.i - a
-        if self.ch() == 10 {
+        // Spaces beyond the indentation are text, also when nothing follows them.
+        let spaces = indent >= 0 && col > indent && self.ch() <= 10
+        if self.ch() == 10 && !spaces {
             breaks += 1
             continue
         }
-        if self.end() || col <= parent || indent >= 0 && col < indent { break }
+        if self.end() && !spaces || col <= parent || indent >= 0 && col < indent { break }
         if indent < 0 { indent = col }
         if fold && previous && col == indent && breaks > 0 {
             out += if breaks == 1 { " " } else { "\n".repeat(breaks - 1) }
@@ -391,6 +393,12 @@ test "core schema and nested blocks" {
     assert_eq(parse(s)?, json.parse("{\"jobs\":[{\"name\":\"it's ok\",\"args\":[12,-2,0.5,100.0,false,\"yes\"]}]}")?)
     assert(parse("9223372036854775808").is_err())
     assert(parse("{!tag x: 1}").is_err())
+}
+
+test "spaces beyond the indentation are text" {
+    assert_eq(json.encode(parse("p: |\n  hi\n    \n  bye\n")?), "{\"p\":\"hi\\n  \\nbye\\n\"}")
+    assert_eq(json.encode(parse("p: |\n  hi\n \n  bye\n")?), "{\"p\":\"hi\\n\\nbye\\n\"}")
+    assert_eq(json.encode(parse("p: |-\n  hi\n    ")?), "{\"p\":\"hi\\n  \"}")
 }
 
 test "bounded alias expansion" {

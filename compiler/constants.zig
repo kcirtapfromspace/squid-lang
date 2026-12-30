@@ -55,7 +55,12 @@ const Walk = struct {
         check.ensure(w.s, id);
         const in = w.s.insts.items[id];
         for (w.s.fns.items[in.fn_].type_params, in.args) |p, t| if (p.bounds & sema.bound_show != 0) w.show(t);
-        if (in.body) |b| tir.walk(b.body, w);
+        if (in.body) |b| {
+            // A contract runs with the call, so what it reads must be there too.
+            for (b.requires) |c| tir.walk(c, w);
+            for (b.ensures) |c| tir.walk(c, w);
+            tir.walk(b.body, w);
+        }
     }
 
     fn show(w: *Walk, t: Type) void {
