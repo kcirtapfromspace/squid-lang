@@ -28,6 +28,7 @@ const INTRO = """
     git clone --depth 1 -b v1 https://github.com/kcirtapfromspace/squid-lang
     cd squid-lang
     zig build --release -p ~/.local
+    export PATH="$HOME/.local/bin:$PATH"
 
     Read squidc doc std/NAME for library signatures. After a change run:
     squidc fix
@@ -123,11 +124,12 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
         if !file.ends_with(".html") { continue }
         for part in fs.read_text(out + "/" + file)?.split("href=\"")[1..] {
             let link = html.unescape(part.split("\"")[0].split("#")[0])
-            let target = if link.starts_with(source + "/blob/v1/") || link.starts_with(source + "/tree/v1/") {
-                root + "/../" + link[source.len() + 9..]
+            // The default branch holds the first Squid, so a link has to name this one.
+            let target = if link == source + "/tree/v1" || link.starts_with(source + "/blob/v1/") || link.starts_with(source + "/tree/v1/") {
+                root + "/../" + link[source.len() + 8..]
             } else if link.starts_with("/") && !link.starts_with("/live/") && !link.starts_with("/try/") {
                 out + link
-            } else if link.starts_with(source + "/") {
+            } else if link.starts_with(source) {
                 ""
             } else {
                 continue

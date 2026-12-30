@@ -15,7 +15,12 @@ cd squid-lang
 zig build --release -p ~/.local
 ```
 
-This puts `squidc` in `~/.local/bin`. Run `squidc version` to check that the shell finds it.
+This puts `squidc` in `~/.local/bin`. Run `squidc version` to check that the shell finds it. If it does not, add the
+directory to your `PATH`, in the file your shell starts with:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
 
 Once built, `squidc` does not need Zig for native programs. It calls `cc`, or the compiler named in `SQUID_CC`. Standard
 library modules that wrap C libraries link them only when a program imports them: `std/http` needs `libcurl`,

@@ -19297,3 +19297,14 @@ Blood is still faster in 9 of 14. Compression on Silesia: every file right, unpa
 **What is left next to Rust, tested and not guessed.** We first blamed the call to the comparison for `dijkstra`. With the comparison compiled into the
 heap by hand it gained 9 % at best, and the plain way of doing that lost, because `||` then turns into jumps that nobody can predict. What remains
 is that Rust's heap and map are `unsafe` inside and ours are not, and that our map keeps an order.
+
+## v1, Round 19: the site in public
+
+The site goes out from a home cluster, behind a tunnel. Codex read the change and the manifests (ten findings). Taken: the installation texts never put
+`~/.local/bin` in the `PATH`; "Source" led to the default branch, which is the first Squid; the redirect lost the query; the test of the image
+did not look at what a second visitor sees, at files that a style sheet names, or at every page for scripts. "The capacity is unproven": measured now, 2,000 open
+pages in a container with 2 GB and two processors, each saw a touch within 0.09 s, 252 MB at the most. Not taken: a server without the
+generator in it (nobody can call it), and a tunnel that is not restarted while Cloudflare is away (restarting is what Cloudflare advises).
+
+Found on the way: `fs.make_executable` gave the right to the owner alone, so a program built by the compiler in Squid could not be run by another
+user. Four links on the site led to files that only this branch has; the generator now stops at such a link.

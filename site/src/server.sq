@@ -5,6 +5,7 @@ import "std/hash"
 import "std/http"
 import "std/path"
 import "std/task"
+import "std/url"
 import "./check"
 import "./hot"
 import "./live"
@@ -130,7 +131,8 @@ struct Site { board: Option(hot.Board), root: str, cache: task.Mutex(Cache), roo
 fn moved(req: http.Incoming) !alloc -> Option(str) {
     let www = (req.header("Host") ?? "").lower().starts_with("www.")
     if !www && req.header("X-Forwarded-Proto") != .some("http") { return .none }
-    .some(ORIGIN + req.raw_path)
+    let query = req.query.map(|q| url.encode(q.name) + "=" + url.encode(q.value)).join("&")
+    .some(ORIGIN + req.raw_path + if query == "" { "" } else { "?" + query })
 }
 
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
@@ -180,12 +182,12 @@ test "paths and encodings" {
 
 test "one address for every page" {
     let request = |host: str, scheme: str| http.Incoming {
-        method: "GET", raw_path: "/guide/a%20b", path: "/guide/a b", query: [], body: []
+        method: "GET", raw_path: "/guide/a%20b", path: "/guide/a b", query: [http.Header { name: "q", value: "a&b" }], body: []
         headers: [http.Header { name: "host", value: host }, http.Header { name: "x-forwarded-proto", value: scheme }]
     }
     assert(moved(request("squid-lang.org", "https")).is_none())
     for r in [request("squid-lang.org", "http"), request("WWW.squid-lang.org", "https")] {
-        assert_eq(moved(r), .some("https://squid-lang.org/guide/a%20b"))
+        assert_eq(moved(r), .some("https://squid-lang.org/guide/a%20b?q=a%26b"))
     }
 }
 

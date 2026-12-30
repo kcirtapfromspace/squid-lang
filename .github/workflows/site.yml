@@ -4,7 +4,7 @@ name: site
 on:
   push:
     branches: [v1]
-    paths: [site/**, docs/**, examples/**, compiler/**, self/**, CHANGELOG.md, .github/workflows/site.yml]
+    paths: [site/**, docs/**, examples/**, compiler/**, self/**, build.zig*, CHANGELOG.md, .github/workflows/site.yml]
   workflow_dispatch:
 
 permissions:

@@ -27,15 +27,20 @@ n=0
 for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
-    for a in $(grep -oE '(src|href)="?/[^" >#]*\.(css|ttf|woff2|svg|png|txt)' /tmp/page | sed 's/^[a-z]*="*//' | sort -u); do
+    grep -qi '<script' /tmp/page && bad "$p has a script"
+    for a in $(grep -oE '(src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt)' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
-        [ "$(get -o /dev/null -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
+        [ "$(get -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
+        case $a in *.css)
+            for u in $(grep -oE 'url\(["'"'"']?/[^"'"'"')]*' /tmp/file | sed 's|^[^/]*||' | sort -u); do
+                [ "$(get -o /dev/null -w '%{http_code}' "$site$u")" = 200 ] || bad "$a wants $u"
+            done ;;
+        esac
         echo "$a" >> /tmp/seen
     done
     n=$((n + 1))
 done
 [ $n -gt 120 ] || bad "only $n pages"
-get $site/ | grep -qi '<script' && bad "a script"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
 
 try() { get --data-urlencode "code=$1" --data-urlencode action=check $site/try/; }
@@ -48,12 +53,16 @@ for i in 1 2 3 4; do try "fn main() !io { print(\"$i\") }" > /tmp/try$i & done
 wait
 for i in 1 2 3 4; do grep -q 'Check passed' /tmp/try$i || bad "four at once"; done
 
-get -m 3 $site/live/on > /tmp/live 2>/dev/null || true
+# One visitor watches, another touches, and the first one sees it.
+get -N -m 4 $site/live/on > /tmp/live 2>/dev/null &
+sleep 1
 grep -q 'One of you is connected' /tmp/live || bad "the shared skin"
 [ "$(get -o /dev/null -w '%{http_code}' -d c=5 $site/live/touch)" = 204 ] || bad "a touch"
+sleep 1
+grep -q 'One touch so far' /tmp/live || bad "a touch that others see"
 
 to() { curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' "$@"; }
-[ "$(to -H 'Host: www.squid-lang.org' -H 'X-Forwarded-Proto: https' $site/guide/)" = "308 https://squid-lang.org/guide/" ] || bad www
+[ "$(to -H 'Host: www.squid-lang.org' -H 'X-Forwarded-Proto: https' "$site/guide/?a=1")" = "308 https://squid-lang.org/guide/?a=1" ] || bad www
 [ "$(to -H 'Host: squid-lang.org' -H 'X-Forwarded-Proto: http' $site/guide/)" = "308 https://squid-lang.org/guide/" ] || bad http
 echo "$n pages, $(wc -l < /tmp/seen) files, the check, the skin and the redirects are right"
 TESTS

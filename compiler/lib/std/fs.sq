@@ -236,7 +236,7 @@ pub fn symlink(path: str, dest: str) !fs !alloc -> Result(unit, FsError) {
     _check(_path(path, dest, 4, mut out), path, "symlink")
 }
 
-/// Whoever may read the file may run it too, and the owner in any case, as after `chmod +x`.
+/// Whoever may read the file may run it too, and the owner in any case.
 pub fn make_executable(path: str) !fs !alloc -> Result(unit, FsError) {
     let out = ""
     _check(_path(path, "", 5, mut out), path, "make executable")
