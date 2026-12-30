@@ -1,0 +1,1000 @@
+//! `squidc profile`: runs a program built with lib/runtime/profile.c, reads what that wrote, asks the
+//! system's symbolizer which lines the addresses belong to, and prints one screen about it.
+import "std/bytes"
+import "std/fs"
+import "std/io"
+import "std/json" as js
+import "std/path"
+import "std/proc"
+import "std/task"
+import "./codegen"
+import "./diag"
+import "./library"
+
+const CPU = 0
+const ALLOC = 1
+const COPY = 2
+const WAIT = 3
+const NAME = 4
+
+const HEAD_SIZE = 64
+const RECORD_SIZE = 24
+
+pub struct Head {
+    used: i64 = 0
+    slide: u64 = 0
+    start: f64 = 0.0
+    end: f64 = 0.0
+    cpu: f64 = 0.0
+    lost: i64 = 0
+    threads: i64 = 0
+}
+
+struct Record {
+    size: i64
+    kind: i64
+    n: i64
+    thread: i64
+    count: i64
+    weight: i64
+}
+
+/// A function that runs at an address. The C compiler puts functions into each other, so an address has several, the innermost first.
+struct Frame {
+    /// Its place in the program, or none for the runtime and other libraries.
+    fn_: Option(codegen.Name) = .none
+    text: str
+    line: i64 = 0
+}
+
+struct Amount { self_: i64 = 0, total: i64 = 0, seen: i64 = 0 }
+
+/// A line of the program that something was counted for.
+struct Place {
+    path: str
+    line: i64
+    weight: i64 = 0
+    count: i64 = 0
+    below: HashMap(str, i64) = HashMap.new()
+}
+
+pub enum ProfileError { not_profiled, no_symbolizer }
+
+pub struct Profile {
+    names: HashMap(str, codegen.Name)
+    /// The C file begins with this many lines of small functions that belong to the code that uses them.
+    header: i64
+    head: Head = Head {}
+    frames: HashMap(u64, Vec(Frame)) = HashMap.new()
+    /// Seconds of processor time for a second of samples.
+    scale: f64 = 1.0
+    fns: HashMap(codegen.Name, Amount) = HashMap.new()
+    /// By kind.
+    lines: Vec(HashMap(str, Place)) = [HashMap.new(), HashMap.new(), HashMap.new(), HashMap.new()]
+    totals: Vec(i64) = [0, 0, 0, 0]
+    counts: Vec(i64) = [0, 0, 0, 0]
+    /// Time in the runtime and in other libraries, by function.
+    below: HashMap(str, i64) = HashMap.new()
+    /// The sample that `Amount.seen` was last touched by.
+    stamp: i64 = 0
+    /// Time where nothing of the program was running, such as in a server that reads requests.
+    outside: i64 = 0
+    folded: HashMap(str, i64) = HashMap.new()
+    want_folded: bool = false
+}
+
+fn wrapping_sub(a: u64, b: u64) -> u64 { a.wrapping_add((~b).wrapping_add(1)) }
+
+fn read_head(data: Vec(u8)) !alloc -> Option(Head) {
+    if data.len() < HEAD_SIZE { return .none }
+    if !bytes.starts_with(data, [115, 113, 117, 105, 100, 112, 49]) { return .none }
+    let used = bytes.read_u64_le(data, 8)?.wrap_i64()
+    let slide = bytes.read_u64_le(data, 16)?
+    let start = f64.from_bits(bytes.read_u64_le(data, 24)?)
+    let end = f64.from_bits(bytes.read_u64_le(data, 32)?)
+    let cpu = f64.from_bits(bytes.read_u64_le(data, 40)?)
+    let lost = bytes.read_u64_le(data, 48)?.wrap_i64()
+    let threads = bytes.read_u64_le(data, 56)?.wrap_i64()
+    .some(Head { used, slide, start, end, cpu, lost, threads })
+}
+
+struct Item { head: Record, at: Vec(u64), rest_start: i64, rest_end: i64 }
+
+struct Records { i: i64 = HEAD_SIZE, end: i64 }
+
+fn Records.next(mut self, data: Vec(u8)) !alloc -> Option(Item) {
+    while self.i + RECORD_SIZE <= self.end {
+        let pos = self.i
+        let size = bytes.read_u32_le(data, pos)?.to_i64()
+        let kind = bytes.read_u16_le(data, pos + 4)?.to_i64()
+        let n = bytes.read_u16_le(data, pos + 6)?.to_i64()
+        let thread = bytes.read_u32_le(data, pos + 8)?.to_i64()
+        let count = bytes.read_u32_le(data, pos + 12)?.to_i64()
+        let weight = bytes.read_u64_le(data, pos + 16)?.wrap_i64()
+        if size < RECORD_SIZE || pos + size > self.end { return .none }
+        let words = (size - RECORD_SIZE) / 8
+        self.i = pos + size
+        if n > 0 && n <= words {
+            let at: Vec(u64) = []
+            at.reserve(n)
+            for k in 0..n {
+                at.push(bytes.read_u64_le(data, pos + RECORD_SIZE + k * 8) ?? 0)
+            }
+            let h = Record { size, kind, n, thread, count, weight }
+            return .some(Item { head: h, at, rest_start: pos + RECORD_SIZE + n * 8, rest_end: pos + size })
+        }
+    }
+    .none
+}
+
+pub fn Profile.read(mut self, data: Vec(u8), bin: str, tmp: str) !alloc !fs !proc !panic -> Result(unit, ProfileError) {
+    let .some(head) = read_head(data) else { return .err(.not_profiled) }
+    self.head = head
+    let end = min(data.len(), max(0, self.head.used))
+    let own: HashSet(u64) = HashSet.new()
+    self.frames[1] = [Frame { text: "..." }] // Where the middle of a deep stack is left out.
+    let it = Records { end }
+    while let .some(r) = it.next(data) {
+        if r.head.kind == NAME {
+            let nul = r.rest_start
+            while nul < r.rest_end && data[nul] != 0 { nul += 1 }
+            let text = str.from_utf8_lossy(data[r.rest_start..nul])
+            let file = text
+            let sym = ""
+            if let .some(h) = text.split_once("\n") {
+                file = h.before
+                sym = h.after
+            }
+            self.frames[r.at[0]] = [Frame { text: library_name(file, sym) }]
+        }
+    }
+    it = Records { end }
+    while let .some(r) = it.next(data) {
+        if r.head.kind != NAME {
+            for i, at in r.at {
+                let x = call(at, i)
+                if at != 0 && !self.frames.contains(at) {
+                    own.insert(wrapping_sub(x, self.head.slide))
+                }
+            }
+        }
+    }
+    self.symbolize(own.items(), bin, tmp)?
+    it = Records { end }
+    while let .some(r) = it.next(data) {
+        if r.head.kind != NAME { self.add(r) }
+    }
+    // One that is killed in its first hundredth of a second had no time to say how long it ran.
+    if self.head.cpu <= 0.0 { self.head.cpu = seconds(self.totals[0]) }
+    if self.head.end <= self.head.start { self.head.end = self.head.start + self.head.cpu }
+    // Some systems take fewer samples than asked, so each stands for more.
+    if self.totals[0] > 0 && self.head.cpu > 0.0 { self.scale = self.head.cpu / seconds(self.totals[0]) }
+    .ok
+}
+
+/// A return address is behind the call, which may be on the line before.
+fn call(at: u64, i: i64) -> u64 {
+    if i == 0 { at } else { wrapping_sub(at, 1) }
+}
+
+fn trim_leading(s: str, ch: u8) -> str {
+    let i = 0
+    while i < s.len() && s.byte(i) == ch { i += 1 }
+    s[i..s.len()]
+}
+
+fn trim_trailing(s: str, ch: u8) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == ch { n -= 1 }
+    s[0..n]
+}
+
+/// The parts of the system's own library are told apart; of the others the name is enough, since
+/// the system knows only the functions that they offer.
+fn library_name(file: str, symbol: str) !alloc -> str {
+    let short = file[0..file.find(".") ?? file.len()]
+    let system = short.starts_with("libsystem_") || short == "libc" || short.starts_with("ld-")
+    if !system { return short }
+    for x in ["libsystem_malloc", "malloc", "calloc", "realloc", "cfree", "free"] {
+        if short == x || symbol == x { return "malloc and free" }
+    }
+    if symbol.contains("memmove") || symbol.contains("memcpy") { return "copying memory" }
+    if short == "libsystem_kernel" { return "system call ${trim_leading(symbol, '_')}" }
+    if !symbol.is_empty() { trim_leading(symbol, '_') } else { "libc" }
+}
+
+pub fn macos() !alloc !fs -> bool { fs.exists("/System/Library/CoreServices") }
+
+fn Profile.symbolize(mut self, own: Vec(u64), bin: str, tmp: str) !alloc !fs !proc -> Result(unit, ProfileError) {
+    if own.is_empty() { return .ok }
+    let mac = macos()
+    let list = ""
+    for x in own { list += "0x${x.to_hex()}\n" }
+    if fs.write_text(tmp, list).is_err() { return .err(.no_symbolizer) }
+    let tries: Vec(Vec(str)) = if mac {
+        [["atos", "-i", "-fullPath", "-o", bin, "-f", tmp]]
+    } else {
+        // The one of LLVM first: the other mixes up inlined functions in what clang writes.
+        [
+            ["sh", "-c", "exec llvm-addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp],
+            ["sh", "-c", "exec addr2line -a -f -i -e \"$0\" < \"$1\"", bin, tmp],
+        ]
+    }
+    let text: Option(str) = .none
+    for argv in tries {
+        if let .ok(r) = proc.run(argv) && r.code == 0 {
+            text = .some(r.text())
+            break
+        }
+    }
+    let .some(out) = text else { return .err(.no_symbolizer) }
+    let here: Vec(Frame) = []
+    let i = 0
+    let ls = out.split("\n")
+    if mac {
+        // "name (in program) (/path/file:12)", a line for each function, and an empty one after each address.
+        for l in ls {
+            if !l.is_empty() {
+                let cut = l.find(" (in ") ?? l.len()
+                let name = l[0..cut]
+                here.push(self.frame(name, trim_trailing(l[cut..l.len()], ')')))
+            } else if !here.is_empty() {
+                if i < own.len() { self.frames[own[i]] = here }
+                here = []
+                i += 1
+            }
+        }
+    } else {
+        let k = 0
+        while k < ls.len() {
+            let l = ls[k]
+            k += 1
+            // The address, then "name" and "/path/file:12" for each function.
+            if l.starts_with("0x") || l.is_empty() {
+                if !here.is_empty() {
+                    if i < own.len() { self.frames[own[i]] = here }
+                    here = []
+                    i += 1
+                }
+                continue
+            }
+            if k >= ls.len() { break }
+            let at = ls[k]
+            k += 1
+            if i < own.len() {
+                let cut = at.find(" (discriminator") ?? at.len()
+                here.push(self.frame(l, at[0..cut]))
+            }
+        }
+    }
+    .ok
+}
+
+/// `at` ends in "/path/file:12".
+fn Profile.frame(self, c_name: str, at: str) -> Frame {
+    let colon = at.find_last(":") ?? at.len()
+    let line = if colon < at.len() {
+        let n = at[colon + 1..at.len()].to_u64() ?? 0
+        if n <= 4294967295 { n.to_i64() } else { 0 }
+    } else { 0 }
+    // The compiler may have split a function: `f12_main.part.0`.
+    let name = c_name[0..c_name.find(".") ?? c_name.len()]
+    let known = self.names.get(name)
+    // A line of the C code says nothing, and some instructions have none. Then the function's own is better.
+    if let .some(k) = known {
+        if line == 0 || !at[0..colon].ends_with(path.name(k.path)) {
+            line = k.line
+        }
+    }
+    Frame { fn_: known, text: if let .some(k) = known { k.name } else { name }, line }
+}
+
+fn Profile.at_(self, at: u64, i: i64) -> Vec(Frame) {
+    self.frames.get(at) ?? self.frames.get(wrapping_sub(call(at, i), self.head.slide)) ?? []
+}
+
+fn Profile.add(mut self, r: Item) !alloc !panic {
+    let kind = r.head.kind
+    if kind < 0 || kind > 3 { return }
+    self.totals[kind] += r.head.weight
+    self.counts[kind] += r.head.count
+    let s: Vec(Frame) = []
+    for i, at in r.at {
+        if at == 0 { continue }
+        let here = self.at_(at, i)
+        if i == 1 {
+            // Only a guess: right if it is neither in the same function nor what comes next anyway.
+            let first = self.at_(r.at[0], 0)
+            if here.is_empty() || (r.at.len() > 2 && r.at[2] == at) { continue }
+            if !first.is_empty() && same(first[first.len() - 1], here[here.len() - 1]) { continue }
+            if !first.is_empty() && first[0].fn_.is_some() && here[here.len() - 1].fn_.is_none() { continue }
+        }
+        s.extend(here)
+    }
+    // The first function of the program, and the first that is not from the standard library.
+    let inner = s.len()
+    for i, f in s {
+        if f.fn_.is_some() {
+            inner = i
+            break
+        }
+    }
+    let mine = inner
+    for i, f in s {
+        if let .some(k) = f.fn_ && !k.is_std {
+            mine = i
+            break
+        }
+    }
+    let under = self.below_name(s[0..inner])
+    if kind == CPU {
+        if inner == s.len() { self.outside += r.head.weight }
+        self.stamp += 1
+        for i, f in s {
+            if let .some(k) = f.fn_ {
+                if !self.fns.contains(k) { self.fns[k] = Amount {} }
+                if i == inner { self.fns[k].self_ += r.head.weight }
+                if self.fns[k].seen != self.stamp { self.fns[k].total += r.head.weight }
+                self.fns[k].seen = self.stamp
+            }
+        }
+        if !under.is_empty() {
+            if self.below.contains(under) { self.below[under] += r.head.weight }
+            else { self.below[under] = r.head.weight }
+        }
+        if self.want_folded {
+            // What the system calls before the program begins is the same everywhere.
+            let i = s.len()
+            while i > 0 && s[i - 1].fn_.is_none() { i -= 1 }
+            if i == 0 { i = s.len() }
+            let key = ""
+            while i > 0 {
+                i -= 1
+                if !key.is_empty() { key += ";" }
+                key += s[i].text
+            }
+            if !key.is_empty() {
+                if self.folded.contains(key) { self.folded[key] += r.head.weight }
+                else { self.folded[key] = r.head.weight }
+            }
+        }
+    }
+    if mine < s.len() {
+        let fpath = s[mine].fn_.unwrap().path
+        let fline = s[mine].line
+        let key = "${fpath}:${fline}"
+        if !self.lines[kind].contains(key) {
+            self.lines[kind][key] = Place { path: fpath, line: fline }
+        }
+        self.lines[kind][key].weight += r.head.weight
+        self.lines[kind][key].count += r.head.count
+        let through = if mine > inner { s[mine - 1].text } else { under }
+        if !through.is_empty() {
+            if self.lines[kind][key].below.contains(through) {
+                self.lines[kind][key].below[through] += r.head.weight
+            } else {
+                self.lines[kind][key].below[through] = r.head.weight
+            }
+        }
+    }
+}
+
+fn same(a: Frame, b: Frame) -> bool { a.fn_ == b.fn_ && a.text == b.text }
+
+/// What the runtime was doing, in words where a name of C says little.
+fn Profile.below_name(self, s: Vec(Frame)) -> str {
+    let first = ""
+    for f in s {
+        if f.text.starts_with("sq_alloc") || f.text.starts_with("sq_realloc") || f.text.starts_with("sq_profile_note")
+            || f.text.starts_with("sq_free_deep") || f.text.starts_with("sq_vec_free") || f.text.starts_with("sq_map_free")
+            || f.text.starts_with("sq_str_drop") { return "malloc and free" }
+        if f.text.starts_with("sq_vec_copy") { return "copying a Vec" }
+        if f.text.starts_with("sq_map_room") { return "growing a HashMap" }
+        if f.text.starts_with("sq_map_") { return "HashMap" }
+        if f.text.starts_with("sq_hash_") { return "hashing" }
+        if f.text.starts_with("sq_show") { return "turning values to text" }
+        if f.text.starts_with("sq_str_") { return "building text" }
+        if first.is_empty() && !(f.line > 0 && f.line <= self.header && f.text.starts_with("sq_")) { first = f.text }
+    }
+    first
+}
+
+// ---- the report
+
+fn sorted_fns(vals: Vec(Amount)) !alloc -> Vec(i64) {
+    let order: Vec(i64) = []
+    order.reserve(vals.len())
+    for i in 0..vals.len() { order.push(i) }
+    order.sort_by(|x, y| vals[x].self_ > vals[y].self_)
+    order
+}
+
+fn sorted_places(vals: Vec(Place)) !alloc -> Vec(i64) {
+    let order: Vec(i64) = []
+    order.reserve(vals.len())
+    for i in 0..vals.len() { order.push(i) }
+    order.sort_by(|x, y| vals[x].weight > vals[y].weight)
+    order
+}
+
+struct Top { name: str, value: i64 }
+
+fn top(m: HashMap(str, i64)) -> Top {
+    let best = Top { name: "", value: 0 }
+    for k, v in m {
+        if v > best.value { best = Top { name: k, value: v } }
+    }
+    best
+}
+
+fn part(x: i64, of: i64) -> f64 {
+    if of <= 0 { 0.0 } else { 100.0 * x.to_f64() / of.to_f64() }
+}
+
+fn seconds(ns: i64) -> f64 { ns.to_f64() / 1e9 }
+
+fn pad_left(s: str, width: i64) !alloc -> str {
+    if s.len() >= width { s } else { " ".repeat(width - s.len()) + s }
+}
+
+fn pad_right(s: str, width: i64) !alloc -> str {
+    if s.len() >= width { s } else { s + " ".repeat(width - s.len()) }
+}
+
+pub struct ProfileText {
+    cwd: str
+    files: Vec(diag.File)
+}
+
+pub fn ProfileText.short(self, file: str) !alloc -> str {
+    if file.starts_with("std/") { return file }
+    if self.cwd.len() > 1 { return file.strip_prefix(self.cwd + "/") ?? file }
+    file
+}
+
+/// The text of a line, cut to fit.
+pub fn ProfileText.source(self, file: str, line: i64) -> str {
+    if line <= 0 { return "" }
+    for f in self.files {
+        if f.path != file { continue }
+        if line > f.line_starts.len() { return "" }
+        let start = f.line_starts[line - 1]
+        let end = f.source.find_from("\n", start) ?? f.source.len()
+        let a = start
+        let b = end
+        while a < b && (f.source.byte(a) == ' ' || f.source.byte(a) == '\t' || f.source.byte(a) == '\r') { a += 1 }
+        while b > a && (f.source.byte(b - 1) == ' ' || f.source.byte(b - 1) == '\t' || f.source.byte(b - 1) == '\r') { b -= 1 }
+        let text = f.source[a..b]
+        let n = min(text.len(), 60)
+        while n < text.len() && n > 0 && text.byte(n) & 0xc0 == 0x80 { n -= 1 }
+        return text[0..n]
+    }
+    ""
+}
+
+pub fn Profile.report(mut self, ctx: ProfileText) !alloc -> str {
+    let out = ""
+    let cpu = self.totals[0]
+    out += "\n${self.head.cpu.to_fixed(2)} s of processor time in ${(self.head.end - self.head.start).to_fixed(2)} s, ${self.head.threads} thread${if self.head.threads == 1 { "" } else { "s" }}, ${self.counts[0]} samples\n"
+    if self.head.lost > 0 {
+        out += "The profile is full: ${self.head.lost} later samples are missing.\n"
+    }
+    if cpu > 0 {
+        out += "\n   self   total  function\n"
+        let fn_keys = self.fns.keys()
+        let fn_vals = self.fns.values()
+        let order = sorted_fns(fn_vals)
+        for idx in 0..min(order.len(), 12) {
+            let i = order[idx]
+            let f = fn_keys[i]
+            let x = fn_vals[i]
+            if part(x.self_, cpu) < 0.5 { break }
+            let s_pct = pad_left(part(x.self_, cpu).to_fixed(1), 5)
+            let t_pct = pad_left(part(x.total, cpu).to_fixed(1), 5)
+            out += " ${s_pct}%  ${t_pct}%  ${pad_right(f.name, 32)} ${ctx.short(f.path)}:${f.line}\n"
+        }
+        if part(self.outside, cpu) >= 0.5 {
+            out += " ${pad_left(part(self.outside, cpu).to_fixed(1), 5)}%          outside the program's functions\n"
+        }
+        out += self.section(ctx, CPU, "time by line, with what the standard library did for it", 10)
+        if !self.below.is_empty() {
+            out += "\nbelow the program's functions\n"
+            for _ in 0..8 {
+                let x = top(self.below)
+                if part(x.value, cpu) < 1.0 { break }
+                out += " ${pad_left(part(x.value, cpu).to_fixed(1), 5)}%  ${x.name}\n"
+                self.below[x.name] = 0
+            }
+        }
+    }
+    if self.totals[1] > 1 << 20 {
+        out += "\nmemory asked for: ${(self.totals[1].to_f64() / 1048576.0).to_fixed(0)} MB in ${self.counts[1]} blocks\n"
+        out += self.section(ctx, ALLOC, "", 5)
+    }
+    if self.totals[2] > 1 << 20 {
+        out += "\ncopied because a value was changed while something else held it: ${(self.totals[2].to_f64() / 1048576.0).to_fixed(0)} MB in ${self.counts[2]} copies\n"
+        out += self.section(ctx, COPY, "", 5)
+    }
+    if seconds(self.totals[3]) > 0.01 * (self.head.end - self.head.start) {
+        out += "\nwaiting for a `Mutex`: ${seconds(self.totals[3]).to_fixed(2)} s over all threads, ${self.counts[3]} times\n"
+        out += self.section(ctx, WAIT, "", 5)
+    }
+    out
+}
+
+fn Profile.section(self, ctx: ProfileText, kind: i64, title: str, most: i64) !alloc -> str {
+    let out = ""
+    let vals = self.lines[kind].values()
+    let order = sorted_places(vals)
+    if !order.is_empty() && !title.is_empty() { out += "\n${title}\n" }
+    for idx in 0..min(order.len(), most) {
+        let x = vals[order[idx]]
+        let share = part(x.weight, self.totals[kind])
+        if share < 1.0 { break }
+        let where = "${ctx.short(x.path)}:${x.line}"
+        let b = top(x.below)
+        out += " ${pad_left(share.to_fixed(1), 5)}%  ${pad_right(where, 24)} ${ctx.source(x.path, x.line)}"
+        if b.value * 4 > x.weight && kind != WAIT && (kind == CPU || b.name != "malloc and free") {
+            out += "   [${b.name} ${part(b.value, x.weight).to_fixed(0)}%]"
+        }
+        out += "\n"
+    }
+    out
+}
+
+/// One stack in each line, from the outside in, and its microseconds: what flame graph viewers read.
+pub fn Profile.write_folded(self) !alloc -> str {
+    let out = ""
+    for k, v in self.folded {
+        out += "${k} ${(v.to_f64() * self.scale / 1000.0).to_fixed(0)}\n"
+    }
+    out
+}
+
+fn json_num(x: f64) !alloc -> str {
+    if !x.is_finite() { return "null" }
+    let s = "${x}"
+    s.strip_suffix(".0") ?? s
+}
+
+pub fn Profile.json(self, ctx: ProfileText) !alloc -> str {
+    let out = "{\n"
+    out += " \"seconds\": ${json_num(self.head.end - self.head.start)},\n"
+    out += " \"cpu_seconds\": ${json_num(self.head.cpu)},\n"
+    out += " \"threads\": ${self.head.threads},\n"
+    out += " \"functions\": ["
+    let fn_keys = self.fns.keys()
+    let fn_vals = self.fns.values()
+    let fn_order = sorted_fns(fn_vals)
+    for idx, i in fn_order {
+        let f = fn_keys[i]
+        let x = fn_vals[i]
+        if idx > 0 { out += "," }
+        out += "\n  {\n"
+        out += "   \"name\": ${js.encode(f.name)},\n"
+        out += "   \"file\": ${js.encode(ctx.short(f.path))},\n"
+        out += "   \"line\": ${f.line},\n"
+        out += "   \"self\": ${json_num(seconds(x.self_) * self.scale)},\n"
+        out += "   \"total\": ${json_num(seconds(x.total) * self.scale)}\n"
+        out += "  }"
+    }
+    if !fn_order.is_empty() { out += "\n " }
+    out += "],\n"
+    let titles = ["lines", "allocations", "copies", "waits"]
+    for k, title in titles {
+        if k > 0 { out += ",\n" }
+        out += " ${js.encode(title)}: ["
+        let vals = self.lines[k].values()
+        let order = sorted_places(vals)
+        for idx, i in order {
+            let x = vals[i]
+            let file = ctx.short(x.path)
+            if idx > 0 { out += "," }
+            out += "\n  {\n"
+            out += "   \"file\": ${js.encode(file)},\n"
+            out += "   \"line\": ${x.line},\n"
+            if k == 0 || k == 3 {
+                let s = seconds(x.weight) * if k == 0 { self.scale } else { 1.0 }
+                out += "   \"seconds\": ${json_num(s)}\n"
+            } else {
+                out += "   \"bytes\": ${x.weight},\n"
+                out += "   \"count\": ${x.count}\n"
+            }
+            out += "  }"
+        }
+        if !order.is_empty() { out += "\n " }
+        out += "]"
+    }
+    out + "\n}\n"
+}
+
+// ---- running a child with inherited stdio and signal forwarding
+
+extern fn access(p: u64, mode: i32) !ffi -> i32 from "c"
+extern fn calloc(n: u64, size: u64) !ffi -> u64 from "c"
+extern fn close(fd: i32) !ffi -> i32 from "c"
+extern fn dup2(old_fd: i32, new_fd: i32) !ffi -> i32 from "c"
+extern fn execvp(file: u64, argv: u64) !ffi -> i32 from "c"
+extern fn fclose(fp: u64) !ffi -> i32 from "c"
+extern fn fflush(fp: u64) !ffi -> i32 from "c"
+extern fn fgetc(fp: u64) !ffi -> i32 from "c"
+extern fn fmemopen(buf: u64, size: u64, mode: u64) !ffi -> u64 from "c"
+extern fn fork() !ffi -> i32 from "c"
+extern fn fputc(c: i32, fp: u64) !ffi -> i32 from "c"
+extern fn free(p: u64) !ffi -> unit from "c"
+extern fn getpgrp() !ffi -> i32 from "c"
+extern fn getpid() !ffi -> i32 from "c"
+extern fn kill(pid: i32, sig: i32) !ffi -> i32 from "c"
+extern fn memset(dst: u64, c: i32, n: u64) !ffi -> u64 from "c"
+extern fn pipe(fds: u64) !ffi -> i32 from "c"
+extern fn pthread_sigmask(how: i32, set: u64, old: u64) !ffi -> i32 from "c"
+extern fn read(fd: i32, buf: u64, n: u64) !ffi -> i64 from "c"
+extern fn setenv(name: u64, value: u64, overwrite: i32) !ffi -> i32 from "c"
+extern fn sigaddset(set: u64, sig: i32) !ffi -> i32 from "c"
+extern fn sigemptyset(set: u64) !ffi -> i32 from "c"
+extern fn signal(sig: i32, handler: u64) !ffi -> u64 from "c"
+extern fn sigwait(set: u64, sig: u64) !ffi -> i32 from "c"
+extern fn strndup(s: str) !ffi -> u64 from "c"
+extern fn tcgetpgrp(fd: i32) !ffi -> i32 from "c"
+extern fn waitpid(pid: i32, status: u64, options: i32) !ffi -> i32 from "c"
+extern fn write(fd: i32, buf: u64, n: u64) !ffi -> i64 from "c"
+extern fn _exit(code: i32) !ffi from "c"
+
+fn poke_u64(addr: u64, val: u64) !ffi {
+    for i in 0..8 {
+        let b = ((val >> (8 * i).to_u64()) & 255).to_i32()
+        let _ = memset(addr + i.to_u64(), b, 1)
+    }
+}
+
+fn peek_bytes(addr: u64, n: i64) !alloc !ffi -> Vec(u8) {
+    if n <= 0 { return [] }
+    let mode = strndup("rb")
+    let fp = fmemopen(addr, n.to_u64(), mode)
+    free(mode)
+    let out: Vec(u8) = []
+    out.reserve(n)
+    for _ in 0..n { out.push(fgetc(fp).wrap_u8()) }
+    let _ = fclose(fp)
+    out
+}
+
+fn peek_i32(addr: u64) !alloc !ffi -> i32 {
+    let bs = peek_bytes(addr, 4)
+    (bytes.read_u32_le(bs, 0) ?? 0).wrap_i32()
+}
+
+pub fn is_executable(file: str) !alloc !ffi -> bool {
+    if file.contains(str.from_code(0)) { return false }
+    let p = strndup(file)
+    let ok = access(p, 1) == 0
+    free(p)
+    ok
+}
+
+pub fn read_fd(fd: i32, max_bytes: i64) !alloc !ffi -> Vec(u8) {
+    let buf = calloc(1, max_bytes.to_u64())
+    let n = read(fd, buf, max_bytes.to_u64())
+    let out = if n > 0 { peek_bytes(buf, n) } else { [] }
+    free(buf)
+    out
+}
+
+pub fn write_fd(fd: i32, data: Vec(u8)) !ffi {
+    if data.is_empty() { return }
+    let buf = calloc(1, 4097)
+    let mode = strndup("wb")
+    let off = 0
+    while off < data.len() {
+        let chunk = min(4096, data.len() - off)
+        // Leave one trailing byte for fmemopen's close-time NUL.
+        let fp = fmemopen(buf, (chunk + 1).to_u64(), mode)
+        for i in 0..chunk { let _ = fputc(data[off + i].to_i32(), fp) }
+        let _ = fclose(fp)
+        let sent = 0
+        while sent < chunk {
+            let n = write(fd, buf + sent.to_u64(), (chunk - sent).to_u64())
+            if n <= 0 {
+                free(mode)
+                free(buf)
+                return
+            }
+            sent += n
+        }
+        off += chunk
+    }
+    free(mode)
+    free(buf)
+}
+
+pub fn close_fd(fd: i32) !ffi { let _ = close(fd) }
+
+pub struct Child {
+    pid: i32
+    stderr_fd: i32
+    mask: u64
+    old_mask: u64
+    sigusr1: i32
+    sig_setmask: i32
+    alive: task.Mutex(bool)
+    watcher: task.Task(unit)
+}
+
+pub struct WaitResult { code: i64, signal: i32 }
+
+/// Starts a child with inherited stdin/stdout, optional piped stderr, and signal forwarding.
+pub fn spawn_child(argv: Vec(str), env_key: str, env_val: str, pipe_stderr: bool) !alloc !ffi !fs !thread -> Option(Child) {
+    if argv.is_empty() { return .none }
+    let is_mac = macos()
+    let sig_block: i32 = if is_mac { 1 } else { 0 }
+    let sig_setmask: i32 = if is_mac { 3 } else { 2 }
+    let sigusr1: i32 = if is_mac { 30 } else { 10 }
+    let mask = calloc(1, 128)
+    let old_mask = calloc(1, 128)
+    let _ = sigemptyset(mask)
+    let _ = sigaddset(mask, 1) // SIGHUP
+    let _ = sigaddset(mask, 2) // SIGINT
+    let _ = sigaddset(mask, 15) // SIGTERM
+    let _ = sigaddset(mask, sigusr1)
+    // Whether Ctrl-C in a terminal comes to this program and to those that it starts.
+    let pg = getpgrp()
+    let typed = tcgetpgrp(0) == pg || tcgetpgrp(1) == pg || tcgetpgrp(2) == pg
+    let c_argv = calloc((argv.len() + 1).to_u64(), 8)
+    let c_strs: Vec(u64) = []
+    for i, a in argv {
+        let p = strndup(a)
+        c_strs.push(p)
+        poke_u64(c_argv + (i * 8).to_u64(), p)
+    }
+    let env_k: u64 = if !env_key.is_empty() { strndup(env_key) } else { 0 }
+    let env_v: u64 = if !env_key.is_empty() { strndup(env_val) } else { 0 }
+    let rfd: i32 = -1
+    let wfd: i32 = -1
+    if pipe_stderr {
+        let fds = calloc(1, 8)
+        let pr = pipe(fds)
+        rfd = peek_i32(fds)
+        wfd = peek_i32(fds + 4)
+        free(fds)
+        if pr != 0 {
+            for p in c_strs { free(p) }
+            free(c_argv)
+            if env_k != 0 { free(env_k) }
+            if env_v != 0 { free(env_v) }
+            free(mask)
+            free(old_mask)
+            return .none
+        }
+    }
+    let _ = fflush(0)
+    let _ = pthread_sigmask(sig_block, mask, old_mask)
+    let pid = fork()
+    if pid < 0 {
+        let _ = pthread_sigmask(sig_setmask, old_mask, mask)
+        for p in c_strs { free(p) }
+        free(c_argv)
+        if env_k != 0 { free(env_k) }
+        if env_v != 0 { free(env_v) }
+        if pipe_stderr {
+            let _ = close(rfd)
+            let _ = close(wfd)
+        }
+        free(mask)
+        free(old_mask)
+        return .none
+    }
+    if pid == 0 {
+        if pipe_stderr {
+            let _ = dup2(wfd, 2)
+            let _ = close(rfd)
+            let _ = close(wfd)
+        }
+        let _ = signal(13, 0) // SIGPIPE = SIG_DFL
+        let _ = pthread_sigmask(sig_setmask, old_mask, mask)
+        if env_k != 0 { let _ = setenv(env_k, env_v, 1) }
+        let _ = execvp(c_strs[0], c_argv)
+        _exit(127)
+        return .none
+    }
+    for p in c_strs { free(p) }
+    free(c_argv)
+    if env_k != 0 { free(env_k) }
+    if env_v != 0 { free(env_v) }
+    if pipe_stderr { let _ = close(wfd) }
+    let alive = task.Mutex.new(true)
+    let watcher = task.spawn(|| {
+        let sig_buf = calloc(1, 8)
+        while true {
+            if sigwait(mask, sig_buf) != 0 { break }
+            let sig = peek_i32(sig_buf)
+            if sig == sigusr1 { break }
+            if sig != 2 || !typed {
+                if alive.get() { let _ = kill(pid, sig) }
+            }
+        }
+        free(sig_buf)
+    })
+    .some(Child { pid, stderr_fd: rfd, mask, old_mask, sigusr1, sig_setmask, alive, watcher })
+}
+
+pub fn Child.wait(self) !alloc !ffi !thread -> WaitResult {
+    let status_buf = calloc(1, 8)
+    let r: i32 = -1
+    while r < 0 { r = waitpid(self.pid, status_buf, 0) }
+    let st = peek_i32(status_buf)
+    free(status_buf)
+    self.alive.set(false)
+    let _ = kill(getpid(), self.sigusr1)
+    self.watcher.join()
+    let discard = calloc(1, 128)
+    let _ = pthread_sigmask(self.sig_setmask, self.old_mask, discard)
+    free(discard)
+    free(self.mask)
+    free(self.old_mask)
+    let low = st & 0x7f
+    if low == 0 {
+        WaitResult { code: ((st >> 8) & 0xff).to_i64(), signal: 0 }
+    } else {
+        WaitResult { code: (128 + low).to_i64(), signal: low }
+    }
+}
+
+fn fatal(message: str) !alloc !io !proc -> never {
+    eprint("squidc: " + message)
+    proc.exit(2)
+}
+
+fn reason(e: fs.FsError) -> str {
+    match e.kind {
+        .not_found => "FileNotFound"
+        .denied => "AccessDenied"
+        .exists => "PathAlreadyExists"
+        .not_empty => "DirNotEmpty"
+        .is_directory => "IsDir"
+        .not_directory => "NotDir"
+        .not_text => "InvalidUtf8"
+        .other(x) => x
+    }
+}
+
+fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
+    let dir = path.parent(out) ?? "."
+    if !fs.exists(dir) { fatal("cannot write ${out}: there is no folder ${dir}") }
+    fatal("cannot write ${out}: ${reason(e)}")
+}
+
+/// Runs a compiled profiled binary, symbolizes its output, and prints the report.
+pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: Option(str), as_json: bool, cwd: str, files: Vec(diag.File)) !alloc !ffi !fs !io !panic !proc !thread -> never {
+    let file = "${bin}.${proc.pid()}"
+    if let .err(e) = fs.write_text(file, "") { fatal(reason(e)) }
+    let addresses = "${file}.at"
+    let argv = [bin]
+    argv.extend(rest)
+    if !is_executable(bin) {
+        let _ = fs.remove(file)
+        fatal("cannot start the program: AccessDenied")
+    }
+    // Ctrl-C ends the program, and then comes the report.
+    let .some(child) = spawn_child(argv, "SQUID_PROFILE_FILE", file, false) else {
+        let _ = fs.remove(file)
+        fatal("cannot start the program: fork failed")
+    }
+    let term = child.wait()
+    let f = match fs.open(file) {
+        .ok(opened) => opened
+        .err(e) => {
+            let _ = fs.remove(file)
+            fatal("cannot read the profile: ${reason(e)}")
+        }
+    }
+    let _ = fs.remove(file) // It is large, and open. Whatever happens from here on, it is gone.
+    let head = f.read(16) ?? []
+    let used = if head.len() == 16 {
+        let raw = (bytes.read_u64_le(head, 8) ?? 0).wrap_i64()
+        clamp(raw, 0, 1 << 28)
+    } else { 0 }
+    let data: Vec(u8) = if used <= 16 {
+        head[0..min(used, head.len())]
+    } else {
+        let more = f.read(used - 16) ?? []
+        let all = head
+        all.extend(more)
+        all
+    }
+    let rt_h = library.runtime("squid.h").unwrap()
+    let header = rt_h.split("\n").len() - 1
+    let p = Profile { names, header, want_folded: folded.is_some() }
+    let res = p.read(data, bin, addresses)
+    let _ = fs.remove(addresses)
+    if let .err(e) = res {
+        match e {
+            .not_profiled => fatal("the program left no profile")
+            .no_symbolizer => {
+                let tool = if macos() { "`atos`, which comes with Apple's command line tools: xcode-select --install" } else { "`addr2line`, which is in the package binutils" }
+                fatal("the profile needs ${tool}")
+            }
+        }
+    }
+    let ctx = ProfileText { cwd, files }
+    if let .some(x) = folded {
+        if let .err(e) = fs.write_text(x, p.write_folded()) { cannot_write(x, e) }
+    }
+    // What the program prints stays apart from the report, unless a tool wants the report.
+    if as_json {
+        let _ = io.write_bytes(p.json(ctx).bytes())
+        let _ = io.flush()
+    } else {
+        write_fd(2, p.report(ctx).bytes())
+    }
+    let sigbus: i32 = if macos() { 10 } else { 7 }
+    if term.signal == 11 || term.signal == sigbus {
+        eprint("\nThis may happen only here: while it is profiled, a program needs more room for deep calls.")
+    }
+    proc.exit(term.code)
+}
+
+test "wrapping_sub and library names" {
+    assert_eq(wrapping_sub(10, 3), 7)
+    assert_eq(wrapping_sub(0, 0), 0)
+    assert_eq(wrapping_sub(0, 1), 0xffffffffffffffff)
+    assert_eq(library_name("libsystem_malloc.dylib", "_malloc"), "malloc and free")
+    assert_eq(library_name("libsystem_kernel.dylib", "__psynch_cvwait"), "system call psynch_cvwait")
+    assert_eq(library_name("libsystem_platform.dylib", "_platform_memmove"), "copying memory")
+    assert_eq(library_name("libsqlite3.dylib", "sqlite3_step"), "libsqlite3")
+}
+
+test "peek and poke roundtrip" {
+    let mem = calloc(1, 16)
+    poke_u64(mem, 0x0102030405060708)
+    assert_eq(peek_bytes(mem, 8), [8, 7, 6, 5, 4, 3, 2, 1])
+    assert_eq(peek_i32(mem), 0x05060708)
+    free(mem)
+}
+
+test "profile report and json from synthetic records" {
+    let data: Vec(u8) = [115, 113, 117, 105, 100, 112, 49, 0] // "squidp1\0"
+    let rec_start = 64
+    // One NAME record for address 0x2000 ("libsystem_malloc.dylib\n_malloc") + one CPU sample (0x2000, 0x1000)
+    let name_text = "libsystem_malloc.dylib\n_malloc"
+    let name_words = 1 + (name_text.len() + 8) / 8
+    let name_size = RECORD_SIZE + name_words * 8
+    let cpu_size = RECORD_SIZE + 16
+    let total_used = rec_start + name_size + cpu_size
+    bytes.put_u64_le(mut data, total_used.to_u64()) // used
+    bytes.put_u64_le(mut data, 0) // slide
+    bytes.put_u64_le(mut data, (1.0).to_bits()) // start
+    bytes.put_u64_le(mut data, (2.0).to_bits()) // end
+    bytes.put_u64_le(mut data, (0.5).to_bits()) // cpu
+    bytes.put_u64_le(mut data, 0) // lost
+    bytes.put_u64_le(mut data, 1) // threads
+    // NAME record
+    bytes.put_u32_le(mut data, name_size.to_u32())
+    bytes.put_u16_le(mut data, NAME.to_u16())
+    bytes.put_u16_le(mut data, 1)
+    bytes.put_u32_le(mut data, 0)
+    bytes.put_u32_le(mut data, 0)
+    bytes.put_u64_le(mut data, 0)
+    bytes.put_u64_le(mut data, 0x2000)
+    data.extend(name_text.bytes())
+    while data.len() < rec_start + name_size { data.push(0) }
+    // CPU record: [0x2000, 0x2000] (only library addresses so no symbolizer needed)
+    bytes.put_u32_le(mut data, cpu_size.to_u32())
+    bytes.put_u16_le(mut data, CPU.to_u16())
+    bytes.put_u16_le(mut data, 2)
+    bytes.put_u32_le(mut data, 1)
+    bytes.put_u32_le(mut data, 1)
+    bytes.put_u64_le(mut data, 1000000)
+    bytes.put_u64_le(mut data, 0x2000)
+    bytes.put_u64_le(mut data, 0)
+
+    let p = Profile { names: HashMap.new(), header: 100, want_folded: true }
+    p.read(data, "", "")?
+    let ctx = ProfileText { cwd: "/work", files: [] }
+    let rep = p.report(ctx)
+    assert(rep.contains("0.50 s of processor time in 1.00 s, 1 thread, 1 samples"))
+    assert(rep.contains("outside the program's functions"))
+    assert(rep.contains("malloc and free"))
+    assert_eq(p.write_folded(), "malloc and free 500000\n")
+    let j = p.json(ctx)
+    assert(j.contains("\"cpu_seconds\": 0.5"))
+}

@@ -27,7 +27,15 @@ import types
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path("tmp/self")
 SELF = Path("self")
-MODES = {"doc": ["doc"], "lsp": ["lsp"], "json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
+MODES = {
+    "doc": ["doc"],
+    "lsp": ["lsp"],
+    "json": ["check", "--json"],
+    "text": ["check"],
+    "c": ["build", "--emit-c"],
+    "wasm": ["build", "--emit-c", "--target", "wasm"],
+    "web": ["build", "--emit-c", "--target", "web"],
+}
 SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "http_stress", "ws", "postgres")
 
 
@@ -248,10 +256,11 @@ def compare_modes(ref, stage, options, modes):
             number, (name, file) = item
             output = folder / f"{number}.c"
             failed = set()
-            emitted = False
+            emitted = set()
             for mode in modes:
+                is_c = mode in ("c", "wasm", "web")
                 args = [*MODES[mode], *file] if mode == "doc" else [*MODES[mode], file]
-                if mode == "c":
+                if is_c:
                     args.extend(["-o", output])
                 results = []
                 try:
@@ -259,9 +268,9 @@ def compare_modes(ref, stage, options, modes):
                         output.unlink(missing_ok=True)
                         p = run(compiler, *args)
                         data = output.read_bytes() if output.exists() else None
-                        if mode == "c" and compiler == ref:
-                            emitted = data is not None
-                        if p.returncode not in (0, 1, 2) or (mode == "c" and not p.returncode and data is None):
+                        if is_c and compiler == ref and data is not None:
+                            emitted.add(mode)
+                        if p.returncode not in (0, 1, 2) or (is_c and not p.returncode and data is None):
                             raise Failure(f"{compiler} exit {p.returncode}, {p.stderr[:140]!r}, C present={data is not None}")
                         results.append((p.stdout, p.stderr, p.returncode, data))
                     for field, a, b in zip(("stdout", "stderr", "status", "C"), *results):
@@ -283,9 +292,12 @@ def compare_modes(ref, stage, options, modes):
         total = len(cases)
         for mode in modes:
             print(f"{mode}: {sum(mode not in r for r in results)}/{total} equal")
-        if "c" in modes:
-            same = sum(c and "c" not in r for r, c in zip(results, emitted))
-            print(f"C files: {same}/{sum(emitted)} equal among programs emitting C in the referee")
+        for mode in ("c", "wasm", "web"):
+            if mode in modes:
+                n = sum(mode in e for e in emitted)
+                same = sum(mode in e and mode not in r for r, e in zip(results, emitted))
+                label = "C files" if mode == "c" else f"{mode} C files"
+                print(f"{label}: {same}/{n} equal among programs emitting C in the referee")
         passed = results.count(set())
         if "doc" not in modes:
             print(f"{passed}/{total} programs equal on all selected commands", flush=True)

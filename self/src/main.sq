@@ -12,10 +12,12 @@ import "./library"
 import "./lsp"
 import "./manifest"
 import "./parser"
+import "./profile"
 import "./project"
 import "./report" as diagnostics
 import "./sema"
 import "./types"
+import "./wasm"
 import "./wyhash"
 
 const VERSION = "1.0.0-dev"
@@ -49,6 +51,8 @@ struct App {
     release: bool = false
     out: Option(str) = .none
     filter: Option(str) = .none
+    folded: Option(str) = .none
+    names: HashMap(str, codegen.Name) = HashMap.new()
     sanitize: bool = false
     dep_path: Option(str) = .none
     dep_git: Option(str) = .none
@@ -162,11 +166,12 @@ fn App.report(self, mut d: diag.Diags) !alloc !io !proc {
     if d.errors > 0 { proc.exit(1) }
 }
 
-struct C { code: str, libs: Vec(str) }
+struct C { code: str, libs: Vec(str), names: HashMap(str, codegen.Name) }
 
 fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     let out = codegen.generate(mut s, options)
     let libs = out.libs
+    let names = out.names
     let code = library.runtime("squid.h").unwrap() + no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
     for m in s.modules {
@@ -179,7 +184,7 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
         code += no_include(c)
     }
     code += out.code
-    C { code, libs }
+    C { code, libs, names }
 }
 
 fn no_include(c: str) -> str {
@@ -187,20 +192,31 @@ fn no_include(c: str) -> str {
     if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
 }
 
-fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !panic !proc -> str {
-    if self.target == .wasm { fatal("this compiler does not support --target wasm yet") }
-    let c = c_code(mut f.s, options)
-    let cc = env.get("SQUID_CC") ?? "cc"
-    let flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
-    if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
+fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !ffi !fs !io !panic !proc -> str {
+    let opts = options
+    opts.target = self.target
+    let c = c_code(mut f.s, opts)
+    self.names = c.names
+    let cc = ""
+    let flags: Vec(str) = []
+    if self.target.is_wasm() {
+        let wcc = wasm.compiler_flags(self.target, self.release, self.sanitize)
+        cc = wcc.name
+        flags = wcc.argv
+    } else {
+        cc = env.get("SQUID_CC") ?? "cc"
+        flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
+        if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
+        if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls"]) }
+    }
     if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
     let root = f.s.modules[f.s.root]
     let id = wyhash.hash(1, project.join(f.s.packages[root.package].dir, root.name))
-    let tag = if options.tests { "-test" } else if self.release { "-release" } else { "" }
+    let tag = wasm.target_tag(self.target) + if options.tests { "-test" } else if options.lines { "-profile" } else if self.release { "-release" } else { "" }
     let dir = project.join(f.p.cache, "build/${path.name(root.name)}-${id}${tag}")
     make_dir(dir)
     let source = path.join(dir, "main.c")
-    let bin = path.join(dir, "program")
+    let bin = path.join(dir, wasm.bin_name(self.target))
     let key_path = path.join(dir, "key")
     let nul = str.from_utf8_lossy([0])
     let key = wyhash.hash(2, flags.join(nul) + nul + c.code)
@@ -208,7 +224,8 @@ fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !p
     let _ = fs.remove(key_path)
     ensure(fs.write_text(source, c.code))
     // Build aside, so a program already running stays whole.
-    let fresh = bin + ".new"
+    let fresh = wasm.fresh_name(dir, bin, self.target, options.lines)
+    if options.lines { let _ = fs.remove(bin) }
     flags.extend(["-o", fresh, source, "-lm"])
     for lib in c.libs {
         if lib == "pq" && let .some(base) = pq_lib_dir() {
@@ -218,9 +235,10 @@ fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !p
         flags.push("-l" + lib)
     }
     if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
+    if options.lines && !macos() { flags.extend(["-ldl", "-lrt"]) }
     let r = match proc.run(flags) {
         .ok(result) => result
-        .err(e) => fatal("cannot run the C compiler `${cc}`: ${process_error(e)}; set SQUID_CC to another one")
+        .err(e) => fatal("cannot run the C compiler `${cc}`: ${process_error(e)}; set ${if self.target.is_wasm() { "SQUID_WASM_CC" } else { "SQUID_CC" }} to another one")
     }
     if r.code != 0 {
         let stderr = str.from_utf8_lossy(r.err)
@@ -228,7 +246,7 @@ fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !fs !io !p
         eprint("${stderr}\nsquidc: ${hint}")
         proc.exit(3)
     }
-    ensure(fs.rename(fresh, bin))
+    if !options.lines { ensure(fs.rename(fresh, bin)) }
     ensure(fs.write_text(key_path, key))
     bin
 }
@@ -269,20 +287,21 @@ fn missing_lib_hint(libs: Vec(str), stderr: str) !alloc -> Option(str) {
 }
 
 /// Runs what was built in place of the compiler, so that the terminal, signals and the exit code are its own.
-fn App.exec(self, bin: str) !alloc !io !proc -> never {
+fn App.exec(self, bin: str) !alloc !ffi !fs !io !proc !thread -> never {
+    if self.target == .wasm { wasm.exec(bin, self.rest, cache_dir()) }
     let args = [bin]
     args.extend(self.rest)
     fatal("cannot start the program: ${process_error(proc.replace(args))}")
 }
 
-fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
+fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
     self.release = true
     let f = self.front(false)
     let root = f.s.modules[f.s.root].name
-    if self.target == .web { fatal("this compiler does not support --target web yet") }
-    if f.s.main.is_none() { fatal("there is no `main` in ${root}") }
+    if self.target != .web && f.s.main.is_none() { fatal("there is no `main` in ${root}") }
     let m = f.p.manifests[1]
     let base = if m.name != "" { m.name } else { path.name(root) }
+    let name = wasm.output_name(base, self.target)
     if self.emit_c {
         let out = self.out ?? base + ".c"
         let c = c_code(mut f.s, codegen.Options { target: self.target })
@@ -290,14 +309,15 @@ fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
         return
     }
     let bin = self.compile(mut f, codegen.Options {})
-    let out = self.out ?? base
+    let out = self.out ?? name
     if self.out.is_none() && m.name != "" {
         let dir = project.join(f.p.packages[1].dir, "build")
         ensure(fs.make_dir(dir))
-        out = project.join(dir, base)
+        out = project.join(dir, name)
     }
     if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
-    ensure(fs.make_executable(out))
+    if !self.target.is_wasm() { ensure(fs.make_executable(out)) }
+    if self.target == .web { wasm.write_web_files(f.s, out) }
     eprint(f.p.short(out))
 }
 
@@ -307,13 +327,24 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-fn App.cmd_run(self) !alloc !fs !io !panic !proc {
+fn App.cmd_run(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+    if self.target == .web { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     self.exec(self.compile(mut f, codegen.Options {}))
 }
 
-fn App.cmd_test(self) !alloc !fs !io !panic !proc {
+fn App.cmd_profile(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+    if self.target != .native { fatal("`squidc profile` works for native programs only") }
+    self.release = true
+    let f = self.front(false)
+    if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
+    let bin = self.compile(mut f, codegen.Options { lines: true })
+    profile.run(bin, self.rest, self.names, self.folded, self.json, f.p.cwd, f.s.diags.files)
+}
+
+fn App.cmd_test(mut self) !alloc !ffi !fs !io !panic !proc !thread {
+    if self.target == .web { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
     let f = self.front(true)
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
 }
@@ -575,16 +606,9 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
             "--path" => { self.dep_path = .some(next_value(args, mut i)) }
             "--git" => { self.dep_git = .some(next_value(args, mut i)) }
             "--rev" => { self.dep_rev = .some(next_value(args, mut i)) }
-            "--folded" => { let _ = next_value(args, mut i) }
+            "--folded" => { self.folded = .some(next_value(args, mut i)) }
             "--filter" => { self.filter = .some(next_value(args, mut i)) }
-            "--target" => {
-                self.target = match next_value(args, mut i) {
-                    "native" => .native
-                    "wasm" => .wasm
-                    "web" => .web
-                    v => fatal("unknown target `${v}`; use native, wasm or web")
-                }
-            }
+            "--target" => { self.target = wasm.parse_target(next_value(args, mut i)) }
             _ => {
                 if x.starts_with("-") { fatal("there is no option ${x}; see `squidc help`") }
                 self.paths.push(x)
@@ -593,7 +617,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     }
 }
 
-fn main() !alloc !fs !io !panic !proc {
+fn main() !alloc !ffi !fs !io !panic !proc !thread {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)
@@ -606,16 +630,6 @@ fn main() !alloc !fs !io !panic !proc {
     if cmd == "doc" { return app.cmd_doc() }
     if cmd == "lsp" { return lsp.run(cache_dir()) }
     if app.paths.len() > 1 { fatal("one path at most; the program's own arguments go after `--`") }
-    if cmd == "profile" {
-        if app.target != .native { fatal("`squidc profile` works for native programs only") }
-        let f = app.front(false)
-        if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
-        fatal("this compiler does not support `profile` yet")
-    }
-    if app.target == .web {
-        if cmd == "run" { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
-        if cmd == "test" { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
-    }
     match cmd {
         "check" => { let _ = app.front(true) }
         "new" => app.cmd_new()
@@ -625,6 +639,7 @@ fn main() !alloc !fs !io !panic !proc {
         "build" => app.cmd_build()
         "run" => app.cmd_run()
         "test" => app.cmd_test()
+        "profile" => app.cmd_profile()
         "version" | "--version" => stdout("squidc ${VERSION}\n", "BrokenPipe")
         "help" | "--help" => stdout(USAGE, "BrokenPipe")
         _ => fatal("there is no command `${cmd}`; see `squidc help`")

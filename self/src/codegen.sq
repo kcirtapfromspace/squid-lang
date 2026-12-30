@@ -11,6 +11,7 @@ import "./sema"
 import "./tir"
 import "./tree"
 import "./types"
+import "./web"
 
 pub struct Options {
     tests: bool = false
@@ -888,7 +889,7 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
         }
         main += "static const SqTest tests[] = {\n${table}    {0, 0, 0},\n};\n\nint main(int argc, char **argv) {\n    sq_start(argc, argv);\n    init_constants();\n    return sq_run_tests(tests, (int)(sizeof tests / sizeof *tests) - 1);\n}\n"
     } else if o.target == .web {
-        panic("web target is not supported in the self-hosted compiler yet")
+        self.web_program(mut main)
     } else {
         let main_fn = self.s.main.unwrap()
         let id = self.s.inst(main_fn, [])
@@ -941,6 +942,175 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
     }
     self.protos += "static void init_constants(void);\n"
     self.bodies += "static void init_constants(void) {\n${init}}\n\n${main}"
+}
+
+fn Gen.web_program(mut self, mut out: str) !alloc !panic {
+    out += """
+        static struct {
+            int32_t tag;
+            uint32_t ptr;
+            uint32_t len;
+            int64_t i;
+            double f;
+            SqStr own_str;
+            SqVec *own_vec;
+        } sq_web_ret;
+
+        __attribute__((export_name("sq_web_init"))) void sq_web_init(void) {
+            setvbuf(stdout, 0, _IOLBF, 1024); // It is no terminal, but its lines are wanted as they come.
+            sq_start(0, 0);
+            init_constants();
+        }
+        __attribute__((export_name("sq_web_alloc"))) uint32_t sq_web_alloc(uint32_t n) {
+            return (uint32_t)(uintptr_t)sq_alloc(n ? n : 1);
+        }
+        __attribute__((export_name("sq_web_free"))) void sq_web_free(uint32_t p) {
+            free((void *)(uintptr_t)p);
+        }
+        __attribute__((export_name("sq_web_clear"))) void sq_web_clear(void) {
+            sq_str_drop(sq_web_ret.own_str);
+            sq_vec_drop(sq_web_ret.own_vec, &sq_t_u8);
+            memset(&sq_web_ret, 0, sizeof sq_web_ret);
+        }
+        __attribute__((export_name("sq_web_tag"))) int32_t sq_web_tag(void) { return sq_web_ret.tag; }
+        __attribute__((export_name("sq_web_ptr"))) uint32_t sq_web_ptr(void) { return sq_web_ret.ptr; }
+        __attribute__((export_name("sq_web_len"))) uint32_t sq_web_len(void) { return sq_web_ret.len; }
+        __attribute__((export_name("sq_web_i64"))) int64_t sq_web_i64(void) { return sq_web_ret.i; }
+        __attribute__((export_name("sq_web_f64"))) double sq_web_f64(void) { return sq_web_ret.f; }
+        static SqStr sq_web_take_str(uint32_t p, uint32_t n) {
+            if (!n) return SQ_LIT("");
+            SqStr s = sq_str_new((const char *)(uintptr_t)p, n);
+            free((void *)(uintptr_t)p);
+            return s;
+        }
+        static SqVec *sq_web_take_bytes(uint32_t p, uint32_t n) {
+            if (!n) return 0;
+            SqVec *v = sq_bytes_new((const void *)(uintptr_t)p, n);
+            free((void *)(uintptr_t)p);
+            return v;
+        }
+        """
+
+    for ex in web.collect(self.s) {
+        let inst_id = self.s.inst(ex.fn_id, [])
+        let target = self.function(inst_id)
+        let fn_ret_ty = self.s.fns[ex.fn_id].ret
+        let c_ret = if ex.ret.direct() { ex.ret.base.wasm_c_type() } else if ex.ret.wrap == .plain { "void" } else { "int32_t" }
+        let ps = ""
+        for i, p in ex.params {
+            if i > 0 { ps += ", " }
+            if p.base.is_buf() { ps += "uint32_t p${i}, uint32_t n${i}" }
+            else { ps += "${p.base.wasm_c_type()} a${i}" }
+        }
+        out += "__attribute__((export_name(\"sqw_${ex.name}\"))) ${c_ret} sqw_${ex.name}(${if ps.is_empty() { "void" } else { ps }}) {\n"
+        if !ex.ret.direct() { out += "    sq_web_clear();\n" }
+        let call_args = ""
+        for i, p in ex.params {
+            if i > 0 { call_args += ", " }
+            match p.base {
+                .str => {
+                    out += "    SqStr s${i} = sq_web_take_str(p${i}, n${i});\n"
+                    call_args += "s${i}"
+                }
+                .bytes => {
+                    out += "    SqVec *v${i} = sq_web_take_bytes(p${i}, n${i});\n"
+                    call_args += "v${i}"
+                }
+                .bool_ => { call_args += "(bool)a${i}" }
+                .i64 | .f64 => { call_args += "a${i}" }
+                _ => { call_args += "(${p.base.c_type()})a${i}" }
+            }
+        }
+        if fn_ret_ty == types.UNIT || fn_ret_ty == types.NEVER {
+            out += "    ${target}(${call_args});\n"
+        } else {
+            let rc = self.c_type(fn_ret_ty)
+            out += "    ${rc} r = ${target}(${call_args});\n"
+        }
+        for i, p in ex.params {
+            if p.base == .str { out += "    sq_str_drop(s${i});\n" }
+            if p.base == .bytes { out += "    sq_vec_drop(v${i}, &sq_t_u8);\n" }
+        }
+        out += "    fflush(stdout);\n"
+        match ex.ret.wrap {
+            .plain => match ex.ret.base {
+                .unit => {}
+                .bool_ => { out += "    return r ? 1 : 0;\n" }
+                .i8 | .i16 | .i32 | .u8 | .u16 | .u32 => { out += "    return (int32_t)r;\n" }
+                .i64 | .f64 => { out += "    return r;\n" }
+                .u64 => { out += "    return (int64_t)r;\n" }
+                .str => { out += "    sq_web_ret.own_str = r; sq_web_ret.ptr = (uint32_t)(uintptr_t)r.ptr; sq_web_ret.len = (uint32_t)r.len;\n" }
+                .bytes => { out += "    sq_web_ret.own_vec = r; sq_web_ret.ptr = r ? (uint32_t)(uintptr_t)r->data : 0; sq_web_ret.len = (uint32_t)sq_vec_len(r);\n" }
+            }
+            .option => {
+                out += "    if (r.tag != 0) { sq_web_ret.tag = 2; return 2; }\n"
+                web_store_val(mut out, ex.ret.base, "r.u.v0.p0")
+                out += "    return 0;\n"
+            }
+            .result => {
+                let arrow = if self.boxed(fn_ret_ty, ex.ret.err_ty) { "->v" } else { "" }
+                let ed = self.desc(ex.ret.err_ty)
+                let dt = self.drop_text(fn_ret_ty, "r")
+                out += "    if (r.tag != 0) { SqStr m = {0}; sq_show(&m, &r.u.v1.p0${arrow}, ${ed}, false); ${dt} sq_web_ret.tag = 1; sq_web_ret.own_str = m; sq_web_ret.ptr = (uint32_t)(uintptr_t)m.ptr; sq_web_ret.len = (uint32_t)m.len; return 1; }\n"
+                web_store_val(mut out, ex.ret.base, "r.u.v0.p0")
+                out += "    return 0;\n"
+            }
+        }
+        out += "}\n"
+    }
+
+    if let .some(m) = self.s.main {
+        let id = self.s.inst(m, [])
+        let name = self.function(id)
+        let ret = self.s.fns[m].ret
+        out += """
+            static void sq_web_argv_free(void) {
+                for (int i = 0; i < sq_argc; i++) free(sq_argv[i]);
+                free(sq_argv);
+                sq_argv = 0;
+                sq_argc = 0;
+            }
+            __attribute__((export_name("sq_web_arg_init"))) void sq_web_arg_init(int32_t n) {
+                sq_web_argv_free();
+                sq_argc = n;
+                sq_argv = sq_alloc((size_t)(n + 1) * sizeof(char *));
+                memset(sq_argv, 0, (size_t)(n + 1) * sizeof(char *));
+            }
+            __attribute__((export_name("sq_web_arg_set"))) void sq_web_arg_set(int32_t i, uint32_t p, uint32_t n) {
+                char *s = sq_alloc((size_t)n + 1);
+                if (n) { memcpy(s, (const void *)(uintptr_t)p, n); free((void *)(uintptr_t)p); }
+                s[n] = 0;
+                sq_argv[i] = s;
+            }
+            __attribute__((export_name("sqw_main"))) int32_t sqw_main(void) {
+                int32_t code = 0;
+            """
+        if ret == types.I64 {
+            out += "    int64_t r = ${name}();\n    code = r >= 0 && r <= 255 ? (int32_t)r : 255;\n"
+        } else if let .some(a) = self.s.adt_of(ret) {
+            let rc = self.c_type(ret)
+            let et = self.error_text(ret)
+            let dt = self.drop_text(ret, "r")
+            out += "    ${rc} r = ${name}();\n    if (r.tag != 0) { ${et} fflush(stdout); fprintf(stderr, \"error: %.*s\\n\", (int)m.len, m.ptr); sq_str_drop(m); ${dt} code = 1; }\n"
+            if a.args[0] == types.I64 {
+                out += "    else code = r.u.v0.p0 >= 0 && r.u.v0.p0 <= 255 ? (int32_t)r.u.v0.p0 : 255;\n"
+            }
+        } else {
+            out += "    ${name}();\n"
+        }
+        out += "    fflush(stdout);\n    sq_web_argv_free();\n    return code;\n}\n"
+    }
+}
+
+fn web_store_val(mut out: str, base: web.Base, expr: str) !alloc {
+    match base {
+        .unit => {}
+        .bool_ => { out += "    sq_web_ret.i = ${expr} ? 1 : 0;\n" }
+        .i8 | .i16 | .i32 | .i64 | .u8 | .u16 | .u32 | .u64 => { out += "    sq_web_ret.i = (int64_t)${expr};\n" }
+        .f64 => { out += "    sq_web_ret.f = ${expr};\n" }
+        .str => { out += "    sq_web_ret.own_str = ${expr}; sq_web_ret.ptr = (uint32_t)(uintptr_t)${expr}.ptr; sq_web_ret.len = (uint32_t)${expr}.len;\n" }
+        .bytes => { out += "    sq_web_ret.own_vec = ${expr}; sq_web_ret.ptr = ${expr} ? (uint32_t)(uintptr_t)${expr}->data : 0; sq_web_ret.len = (uint32_t)sq_vec_len(${expr});\n" }
+    }
 }
 
 // ---- looking through the tree
