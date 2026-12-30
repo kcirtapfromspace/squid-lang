@@ -163,7 +163,6 @@ const Ctx = struct {
     in_contract: bool = false,
     in_defer: bool = false,
     parent: ?*Ctx = null,
-    is_lambda: bool = false,
     locals: std.ArrayList(tir.Local) = .empty,
     scopes: std.ArrayList(Scope) = .empty,
     loops: std.ArrayList(Loop) = .empty,
@@ -1175,8 +1174,7 @@ const Ctx = struct {
                 .{ "String", "; text is `str`" },                            .{ "this", "; the receiver is `self`" },
             }) |h| if (std.mem.eql(u8, h[0], name)) break :blk h[1];
             for (c.scopes.items) |sc| for (sc.names.items) |e| if (near(e.name, name)) break :blk s.diags.print("; did you mean `{s}`?", .{e.name});
-            var it = s.modules[c.module].names.keyIterator();
-            while (it.next()) |k| if (near(k.*, name)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*});
+            for (s.modules[c.module].names.keys()) |k| if (near(k, name)) break :blk s.diags.print("; did you mean `{s}`?", .{k});
             inline for (.{ "fs", "env", "io", "time", "proc", "math", "rand", "path", "json", "csv", "http", "net", "sqlite", "postgres", "task", "bytes", "log" }) |m| if (std.mem.eql(u8, m, name)) {
                 break :blk "; add `import \"std/" ++ m ++ "\"`";
             };
@@ -1628,7 +1626,7 @@ const Ctx = struct {
         var ret: Type = if (l.ret) |t| c.resolve(t) else if (wf) |f| f.ret else .hole;
         const loose = ret != .hole and s.types.mentions(ret, .hole);
         const before = .{ s.diags.list.items.len, s.diags.errors };
-        var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .is_lambda = true, .in_contract = c.in_contract };
+        var in: Ctx = .{ .s = s, .module = c.module, .ret = ret, .tparams = c.tparams, .targs = c.targs, .self_type = c.self_type, .generic = c.generic, .parent = c, .in_contract = c.in_contract };
         in.push();
         const params = c.list(types.FnParam, l.params.len);
         const ids = c.list(u32, l.params.len);
@@ -1806,9 +1804,8 @@ const Ctx = struct {
                     if (args) |list_| for (list_) |a| {
                         _ = c.expr(a.expr, .hole);
                     };
-                    var it = s.modules[m].names.keyIterator();
-                    const hint: []const u8 = while (it.next()) |k| {
-                        if (near(k.*, name.text)) break s.diags.print("; did you mean `{s}`?", .{k.*});
+                    const hint: []const u8 = for (s.modules[m].names.keys()) |k| {
+                        if (near(k, name.text)) break s.diags.print("; did you mean `{s}`?", .{k});
                     } else "";
                     return c.fail("NAM_UNKNOWN", name.span, "`{s}` has no `{s}`{s}", .{ s.modules[m].name, name.text, hint });
                 };
@@ -1974,8 +1971,7 @@ const Ctx = struct {
             if (s.adtOf(ty)) |a| {
                 if (a.id == s.option) if (c.method(a.args[0], name.text) != null) break :blk "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`";
                 if (a.id == s.result) if (c.method(a.args[0], name.text) != null) break :blk "; it may be an error, use `?` first";
-                var it = s.adts.items[a.id].methods.keyIterator();
-                while (it.next()) |k| if (near(k.*, name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*});
+                for (s.adts.items[a.id].methods.keys()) |k| if (near(k, name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k});
             }
             inline for (.{
                 .{ "to_string", "; write `\"${x}\"`" },        .{ "to_str", "; write `\"${x}\"`" },         .{ "unwrap_or", "; write `x ?? default`" }, .{ "clone", "; values are copied by themselves" },
@@ -1990,8 +1986,7 @@ const Ctx = struct {
                 .simple => s.diags.print("{s}.", .{if (ty == .bool_) "bool" else @tagName(ty)}),
                 else => break :blk "",
             };
-            var it = s.core_methods.keyIterator();
-            while (it.next()) |k| if (std.mem.startsWith(u8, k.*, prefix) and near(k.*[prefix.len..], name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k.*[prefix.len..]});
+            for (s.core_methods.keys()) |k| if (std.mem.startsWith(u8, k, prefix) and near(k[prefix.len..], name.text)) break :blk s.diags.print("; did you mean `{s}`?", .{k[prefix.len..]});
             break :blk "";
         };
         return c.fail("NAM_UNKNOWN_METHOD", name.span, "{s} has no method `{s}`{s}", .{ s.show(ty), name.text, hint });

@@ -1,5 +1,6 @@
 //! What the program declares: types, functions, traits, constants, and which name means what where.
 //! Bodies are checked in check.sq.
+import "./check"
 import "./diag"
 import "./tir"
 import "./tree"
@@ -141,6 +142,575 @@ pub struct Sema {
     target: types.Target = .native
 }
 
+/// Leaves `s` empty and gives what was in it, so that whoever works on it next has the only copy.
+pub fn take(mut s: Sema) -> Sema {
+    let out = s
+    s = Sema { diags: diag.Diags {}, types: types.Types { kinds: [] }, packages: [], modules: [], root: 0 }
+    out
+}
+
+pub fn Sema.package(self, module: i64) -> Package { self.packages[self.modules[module].package] }
+pub fn Sema.is_std(self, module: i64) -> bool { self.packages[self.modules[module].package].is_std }
+
+// ---- collecting
+
+/// Checks the whole program. The mistakes are in `diags`.
+pub fn Sema.run(mut self) !alloc !panic {
+    for m in 0..self.modules.len() { self.collect(m) }
+    self.option = self.core_adt("Option")
+    self.result = self.core_adt("Result")
+    self.error = self.types.get(.adt(self.core_adt("Error"), []))
+    for i in 0..self.adts.len() { self.resolve_adt(i) }
+    // Nothing below could cope with a type that has no end.
+    let before = self.diags.errors
+    for i in 0..self.adts.len() { self.has_end(i) }
+    if self.diags.errors > before { return }
+    for i in 0..self.traits.len() { self.resolve_trait(i) }
+    for m in 0..self.modules.len() { self.resolve_fns(m) }
+    check.all(mut self)
+    if self.target.is_wasm() { self.check_target() }
+    for k in self.keys {
+        if !self.satisfies(k.ty, HASH) { self.diags.err("TYP_BAD_KEY", k.span, "${self.show_type(k.ty)} cannot be a key: ${self.why_not(k.ty, HASH)}") }
+    }
+    for m in self.modules {
+        if self.packages[m.package].is_std { continue }
+        for _, im in m.imports {
+            if im.used { continue }
+            self.diags.add(diag.Diag { code: "IMP_UNUSED_IMPORT", span: im.span, message: "this import is not used", fix: .some(diag.Fix { span: self.whole_line(im.span), text: "" }) })
+        }
+    }
+}
+
+fn Sema.core_adt(self, name: str) !alloc !panic -> i64 {
+    if let .some(.adt(id)) = self.modules[0].names.get(name) { id } else { panic("std/core has no ${name}") }
+}
+
+const NOT_IN_WASM = ["std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws"]
+
+fn Sema.check_target(mut self) !alloc {
+    let root = self.modules[self.root]
+    if NOT_IN_WASM.contains(root.name) { self.diags.err("TGT_UNSUPPORTED", tree.Span { file: root.file }, "${root.name} does not work in WebAssembly") }
+    for i, m in self.modules {
+        if self.is_std(i) { continue }
+        for key, im in m.imports {
+            let name = self.modules[im.module].name
+            if !NOT_IN_WASM.contains(name) { continue }
+            self.modules[i].imports[key].used = true
+            self.diags.err("TGT_UNSUPPORTED", im.span, "${name} does not work in WebAssembly")
+        }
+        for d in m.ast.decls {
+            if let .func(f) = d.kind && let .some(lib) = f.extern_lib && lib.text != "c" && lib.text != "m" {
+                self.diags.err("TGT_UNSUPPORTED", lib.span, "the library ${lib.text} is not there in WebAssembly")
+            }
+        }
+    }
+}
+
+fn Sema.whole_line(self, span: tree.Span) -> tree.Span {
+    let src = self.diags.files[span.file].source
+    let more = if span.end < src.len() && src.byte(span.end) == '\n' { 1 } else { 0 }
+    tree.Span { file: span.file, start: span.start, end: span.end + more }
+}
+
+fn Sema.declare(mut self, m: i64, name: tree.Name, sym: Sym) !alloc {
+    if let .some(old) = self.modules[m].names.get(name.text) {
+        let first = self.sym_span(old)
+        self.diags.add(diag.Diag { code: "NAM_DUPLICATE", span: name.span, message: "`${name.text}` is already declared in this file", notes: [diag.Note { span: .some(first), text: "the first one is here" }] })
+        return
+    }
+    let built_in = types.primitive(name.text).is_some() || m != 0 && (name.text == "Vec" || name.text == "HashMap" || is_upper(name.text) && self.modules[0].names.contains(name.text))
+    if built_in { self.diags.err("NAM_RESERVED", name.span, "`${name.text}` is built in; pick another name") }
+    self.modules[m].names[name.text] = sym
+}
+
+pub fn is_upper(name: str) -> bool { name.byte(0) >= 'A' && name.byte(0) <= 'Z' }
+
+pub fn Sema.sym_span(self, sym: Sym) -> tree.Span {
+    match sym {
+        .adt(i) => self.adts[i].decl.name.span
+        .func(i) => self.fns[i].decl.name.span
+        .constant(i) => self.consts[i].decl.name.span
+        .traits(i) => self.traits[i].decl.name.span
+    }
+}
+
+pub fn Sema.is_pub(self, sym: Sym) -> bool {
+    match sym {
+        .adt(i) => self.adts[i].decl.is_pub
+        .func(i) => self.fns[i].is_pub
+        .constant(i) => self.consts[i].decl.is_pub
+        .traits(i) => self.traits[i].decl.is_pub
+    }
+}
+
+fn Sema.collect(mut self, m: i64) !alloc {
+    for d in self.modules[m].ast.decls {
+        let name = d.name.text
+        match d.kind {
+            .record(_) => {
+                self.declare(m, d.name, .adt(self.adts.len()))
+                self.adts.push(Adt { module: m, name, decl: d, is_enum: false })
+            }
+            .choice(_) => {
+                self.declare(m, d.name, .adt(self.adts.len()))
+                self.adts.push(Adt { module: m, name, decl: d, is_enum: true })
+            }
+            .constant(_) => {
+                self.declare(m, d.name, .constant(self.consts.len()))
+                self.consts.push(Const { module: m, name, decl: d })
+            }
+            .traits(_) => {
+                self.declare(m, d.name, .traits(self.traits.len()))
+                self.traits.push(Trait { module: m, name, decl: d })
+                let most = 64 - FIRST_TRAIT
+                if self.traits.len() > most { self.diags.err("NAM_TOO_MANY_TRAITS", d.name.span, "a program can have ${most} traits at most") }
+            }
+            .func(f) => {
+                let id = self.fns.len()
+                let full_name = if let .some(o) = f.owner { "${o.text}.${name}" } else { name }
+                self.fns.push(Fn { module: m, name, full_name, decl: d, f, is_pub: d.is_pub, is_extern: f.extern_lib.is_some() })
+                if f.owner.is_none() { self.declare(m, d.name, .func(id)) }
+            }
+            .testing(t) => self.tests.push(TestCase { module: m, title: t.title, decl: d })
+            .implement(_) => {}
+        }
+    }
+}
+
+fn Sema.type_params(mut self, m: i64, list: Vec(tree.TypeParam)) !alloc -> Vec(TypeParam) {
+    let out: Vec(TypeParam) = []
+    for p in list {
+        let bounds = 0
+        for b in p.bounds { bounds = bounds | self.bound(m, b) }
+        out.push(TypeParam { name: p.name.text, bounds })
+    }
+    if list.len() > 8 { self.diags.err("TYP_TOO_MANY_PARAMS", list[8].name.span, "eight type parameters at most") }
+    out[0..min(8, out.len())]
+}
+
+/// The bit of trait number `i` in a set of bounds.
+pub fn trait_bit(i: i64) -> i64 { 1 << min(63, FIRST_TRAIT + i) }
+
+fn Sema.bound(mut self, m: i64, full: tree.Bound) !alloc -> i64 {
+    let name = full.name
+    if full.module.is_some() {
+        let .some(sym) = self.find_type(m, full.module, name) else { return 0 }
+        if let .traits(i) = sym { return trait_bit(i) }
+        self.diags.err("TRT_NOT_A_TRAIT", name.span, "`${name.text}` is not a trait")
+        return 0
+    }
+    match name.text {
+        "Eq" => return EQ
+        "Hash" => return HASH | EQ
+        "Ord" => return ORD | EQ
+        "Show" => return SHOW
+        _ => {}
+    }
+    if let .some(.traits(i)) = self.modules[m].names.get(name.text) { return trait_bit(i) }
+    self.diags.err("NAM_UNKNOWN_TRAIT", name.span, "there is no trait `${name.text}` here; the built-in ones are Eq, Hash, Ord and Show")
+    0
+}
+
+/// The type parameters as types, for checking generic code by itself.
+pub fn Sema.own_args(mut self, params: Vec(TypeParam)) !alloc -> Vec(i64) {
+    let out: Vec(i64) = []
+    for i, p in params { out.push(self.types.get(.param(p.name, i, p.bounds))) }
+    out
+}
+
+fn type_params_of(d: tree.Decl) -> Vec(tree.TypeParam) {
+    match d.kind {
+        .record(x) => x.type_params
+        .choice(x) => x.type_params
+        .func(x) => x.type_params
+        _ => []
+    }
+}
+
+fn Sema.resolve_adt(mut self, id: i64) !alloc !panic {
+    let module = self.adts[id].module
+    let d = self.adts[id].decl
+    let params = self.type_params(module, type_params_of(d))
+    self.adts[id].type_params = params
+    let scope = Scope { module, params, args: self.own_args(params) }
+    if let .record(x) = d.kind {
+        let out: Vec(Field) = []
+        for i, f in x.fields {
+            for g in x.fields[0..i] { if g.name.text == f.name.text { self.diags.err("NAM_DUPLICATE", f.name.span, "the field `${f.name.text}` is already there") } }
+            out.push(Field { name: f.name.text, ty: self.resolve(scope, f.ty), default: f.default, span: f.name.span })
+        }
+        self.adts[id].fields = out
+    }
+    if let .choice(x) = d.kind {
+        let out: Vec(Variant) = []
+        for i, v in x.variants {
+            for g in x.variants[0..i] { if g.name.text == v.name.text { self.diags.err("NAM_DUPLICATE", v.name.span, "the variant `${v.name.text}` is already there") } }
+            let payload: Vec(i64) = []
+            for t in v.payload { payload.push(self.resolve(scope, t)) }
+            out.push(Variant { name: v.name.text, payload, span: v.name.span })
+        }
+        self.adts[id].variants = out
+    }
+}
+
+/// A set of types that remembers the order in which they came.
+struct Seen { set: HashSet(i64) = HashSet.new(), order: Vec(i64) = [] }
+
+fn Seen.add(mut self, ty: i64) !alloc -> bool {
+    if self.set.contains(ty) { return false }
+    self.set.insert(ty)
+    self.order.push(ty)
+    true
+}
+
+/// Reports a struct that holds itself, and a type that needs ever bigger versions of itself.
+fn Sema.has_end(mut self, id: i64) !alloc {
+    let a = self.adts[id]
+    let args = self.own_args(a.type_params)
+    let own = self.types.get(.adt(id, args))
+    let flat = Seen {}
+    self.inside(own, mut flat, true)
+    if !a.is_enum && flat.set.contains(own) {
+        self.diags.err("TYP_ENDLESS", a.decl.name.span, "`${a.name}` holds itself, so it would never end; use `Option(${a.name})` or `Vec(${a.name})` for the part that repeats")
+        return
+    }
+    let seen = Seen {}
+    self.inside(own, mut seen, false)
+    let k = 0
+    while k < seen.order.len() {
+        if self.types.depth(seen.order[k]) > MAX_DEPTH || k > 20000 {
+            self.diags.err("TYP_ENDLESS", a.decl.name.span, "`${a.name}` needs ever bigger versions of itself, such as ${self.show_type(seen.order[min(2, k)])}")
+            return
+        }
+        self.inside(seen.order[k], mut seen, false)
+        k += 1
+    }
+}
+
+/// Adds the types that a `ty` is made of. With `flat` only those that lie in it: an enum keeps a part
+/// that contains it in a block of its own.
+fn Sema.inside(mut self, ty: i64, mut seen: Seen, flat: bool) !alloc {
+    match self.types.kind(ty) {
+        .vec(e) => if !flat { self.add_inside(e, mut seen, flat) }
+        .map(k, v) => if !flat {
+            self.add_inside(k, mut seen, flat)
+            self.add_inside(v, mut seen, flat)
+        }
+        .adt(id, args) => {
+            for f in self.adts[id].fields { self.add_inside(self.types.subst(f.ty, args), mut seen, flat) }
+            if flat { return }
+            for v in self.adts[id].variants { for p in v.payload { self.add_inside(self.types.subst(p, args), mut seen, flat) } }
+        }
+        _ => {}
+    }
+}
+
+fn Sema.add_inside(mut self, ty: i64, mut seen: Seen, flat: bool) !alloc {
+    if seen.add(ty) && flat && self.types.depth(ty) <= MAX_DEPTH { self.inside(ty, mut seen, flat) }
+}
+
+/// What the names in a type mean.
+pub struct Scope {
+    module: i64
+    params: Vec(TypeParam) = []
+    args: Vec(i64) = []
+    self_type: i64 = types.HOLE
+}
+
+pub fn Sema.resolve(mut self, scope: Scope, t: tree.TypeExpr) !alloc !panic -> i64 { self.resolve_type(scope, t, false) }
+
+/// With `allow_any`, `!any` may stand here: this is a parameter's own type.
+fn Sema.resolve_type(mut self, scope: Scope, t: tree.TypeExpr, allow_any: bool) !alloc !panic -> i64 {
+    match t.kind {
+        .func(f) => {
+            let params: Vec(types.FnParam) = []
+            for p in f.params { params.push(types.FnParam { ty: self.resolve(scope, p.ty), is_mut: p.is_mut }) }
+            if params.len() > 16 { self.diags.err("TYP_TOO_MANY_PARAMS", t.span, "sixteen parameters at most") }
+            let effects = self.effect_set(f.effects, allow_any)
+            let ret = if let .some(r) = f.ret { self.resolve(scope, r) } else { types.UNIT }
+            self.types.get(.func(types.FnKind { params, effects, ret }))
+        }
+        .named(n) => self.resolve_named(scope, t.span, n)
+    }
+}
+
+fn Sema.resolve_named(mut self, scope: Scope, span: tree.Span, n: tree.NamedType) !alloc !panic -> i64 {
+    let name = n.name.text
+    if n.module.is_none() {
+        for i, p in scope.params { if p.name == name { return self.no_args(span, n, scope.args[i]) } }
+        if name == "Self" && scope.self_type != types.HOLE { return self.no_args(span, n, scope.self_type) }
+        if let .some(p) = types.primitive(name) {
+            if p == types.HANDLE && !self.is_std(scope.module) {
+                self.diags.err("TYP_UNKNOWN", n.name.span, "`handle` is for the standard library")
+                return types.ERR
+            }
+            return self.no_args(span, n, p)
+        }
+        if name == "Vec" {
+            if !self.arity(span, n, 1) { return types.ERR }
+            let e = self.resolve(scope, n.args[0])
+            return self.types.get(.vec(e))
+        }
+        if name == "HashMap" {
+            if !self.arity(span, n, 2) { return types.ERR }
+            let key = self.resolve(scope, n.args[0])
+            let value = self.resolve(scope, n.args[1])
+            self.keys.push(Key { ty: key, span: n.args[0].span })
+            return self.types.get(.map(key, value))
+        }
+    }
+    let .some(sym) = self.find_type(scope.module, n.module, n.name) else { return types.ERR }
+    match sym {
+        .adt(id) => {
+            // `Result(T)` is `Result(T, Error)`.
+            let short = self.adts[id].module == 0 && self.adts[id].name == "Result" && n.args.len() == 1
+            if !short && !self.arity(span, n, type_params_of(self.adts[id].decl).len()) { return types.ERR }
+            let args: Vec(i64) = []
+            for x in n.args { args.push(self.resolve(scope, x)) }
+            if short { args.push(self.types.get(.adt(self.core_adt("Error"), []))) }
+            self.types.get(.adt(id, args))
+        }
+        .traits(_) => {
+            self.diags.err("TYP_TRAIT_AS_TYPE", span, "`${name}` is a trait, not a type; write `<T: ${name}>` and use `T`")
+            types.ERR
+        }
+        _ => {
+            self.diags.err("TYP_UNKNOWN", span, "`${name}` is not a type")
+            types.ERR
+        }
+    }
+}
+
+fn Sema.no_args(mut self, span: tree.Span, n: tree.NamedType, ty: i64) !alloc -> i64 { if self.arity(span, n, 0) { ty } else { types.ERR } }
+
+fn Sema.arity(mut self, span: tree.Span, n: tree.NamedType, want: i64) !alloc -> bool {
+    if n.args.len() == want { return true }
+    self.diags.err("TYP_ARITY", span, "`${n.name.text}` takes ${count(want, "type argument")}, not ${n.args.len()}")
+    false
+}
+
+/// `1 argument`, `2 arguments`.
+pub fn count(n: i64, what: str) !alloc -> str { if n == 1 { "1 ${what}" } else { "${n} ${what}s" } }
+
+fn Sema.find_type(mut self, m: i64, module: Option(tree.Name), name: tree.Name) !alloc -> Option(Sym) {
+    if let .some(q) = module {
+        let .some(im) = self.modules[m].imports.get(q.text) else {
+            self.diags.err("NAM_UNKNOWN", q.span, "no import is called `${q.text}`")
+            return .none
+        }
+        self.modules[m].imports[q.text].used = true
+        let .some(sym) = self.modules[im.module].names.get(name.text) else {
+            self.diags.err("NAM_UNKNOWN", name.span, "`${q.text}` has no type `${name.text}`")
+            return .none
+        }
+        if !self.is_pub(sym) { self.diags.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.modules[im.module].name}`; put `pub` before it there") }
+        return .some(sym)
+    }
+    if let .some(sym) = self.modules[m].names.get(name.text) { return .some(sym) }
+    if let .some(sym) = self.modules[0].names.get(name.text) { return .some(sym) }
+    let hint = match name.text {
+        "String" | "string" => "; write `str`"
+        "int" | "usize" => "; write `i64`"
+        "float" | "f32" => "; write `f64`"
+        "List" | "Array" => "; write `Vec(T)`"
+        "Map" => "; write `HashMap(K, V)`"
+        "Bytes" | "bytes" => "; write `Vec(u8)`"
+        "void" => "; write `unit`"
+        "char" => "; write `str` or `u32`"
+        "Set" => "; write `HashSet(T)`"
+        "boolean" => "; write `bool`"
+        _ => ""
+    }
+    self.diags.err("TYP_UNKNOWN", name.span, "there is no type `${name.text}`${hint}")
+    .none
+}
+
+pub fn Sema.effect_set(mut self, list: Vec(tree.Name), allow_any: bool) !alloc -> i64 {
+    let out = 0
+    for e in list {
+        let .some(bit) = types.effect(e.text) else {
+            self.diags.err("EFF_UNKNOWN", e.span, "there is no effect `${e.text}`; there are alloc, db, ffi, fs, io, net, panic, proc, rand, thread and time")
+            continue
+        }
+        if bit == types.ANY && !allow_any {
+            self.diags.err("EFF_ANY_PLACE", e.span, "`!any` is only for a parameter that is a function: `f: fn(T) !any -> U`")
+            continue
+        }
+        if out & bit != 0 { self.diags.err("EFF_DUPLICATE", e.span, "`!${e.text}` is already there") }
+        out = out | bit
+    }
+    out
+}
+
+// ---- functions
+
+fn Sema.signature(mut self, mut fun: Fn, scope: Scope, self_default: i64) !alloc !panic {
+    let f = fun.f
+    let params: Vec(Param) = []
+    for i, p in f.params {
+        let ty = if let .some(t) = p.ty { self.resolve_type(scope, t, true) } else { self_default }
+        if p.ty.is_none() && self_default == types.HOLE { self.diags.err("PRS_PARAM_TYPE", p.name.span, "`self` needs a type here") }
+        for q in f.params[0..i] { if q.name.text == p.name.text { self.diags.err("NAM_DUPLICATE", p.name.span, "the parameter `${p.name.text}` is already there") } }
+        params.push(Param { name: p.name.text, ty: if ty == types.HOLE { types.ERR } else { ty }, is_mut: p.is_mut, span: p.name.span })
+    }
+    if params.len() > 16 { self.diags.err("TYP_TOO_MANY_PARAMS", f.sig_span, "sixteen parameters at most") }
+    fun.params = params
+    fun.effects = self.effect_set(f.effects, false)
+    fun.ret = if let .some(r) = f.ret { self.resolve(scope, r) } else { types.UNIT }
+    fun.has_self = f.params.len() > 0 && f.params[0].name.text == "self"
+}
+
+fn Sema.resolve_trait(mut self, id: i64) !alloc !panic {
+    let t = self.traits[id]
+    let .traits(decl) = t.decl.kind else { return }
+    let self_type = self.types.get(.param("Self", 0, trait_bit(id)))
+    let out: Vec(Fn) = []
+    for d in decl.methods {
+        let .func(f) = d.kind else { continue }
+        let fun = Fn { module: t.module, name: d.name.text, full_name: "${t.name}.${d.name.text}", decl: d, f, is_pub: true }
+        self.signature(mut fun, Scope { module: t.module, self_type }, self_type)
+        if !fun.has_self { self.diags.err("TRT_SELF", d.name.span, "a trait's method takes `self` first") }
+        if !f.type_params.is_empty() { self.diags.err("TRT_GENERIC", d.name.span, "a trait's method cannot have type parameters") }
+        out.push(fun)
+    }
+    self.traits[id].methods = out
+}
+
+fn Sema.resolve_fns(mut self, m: i64) !alloc !panic {
+    for i in 0..self.fns.len() {
+        if self.fns[i].module == m && self.fns[i].self_type == types.HOLE { self.resolve_fn(m, i) }
+    }
+    for d in self.modules[m].ast.decls {
+        if let .implement(im) = d.kind { self.resolve_impl(m, im, d.name.span) }
+    }
+}
+
+fn Sema.resolve_fn(mut self, m: i64, i: i64) !alloc !panic {
+    let pkg = self.package(m)
+    let fun = self.fns[i]
+    let f = fun.f
+    let at = fun.decl.name.span
+    fun.type_params = self.type_params(m, f.type_params)
+    let args = self.own_args(fun.type_params)
+    let self_default = if let .some(o) = f.owner { self.attach(m, o, fun, args, i) } else { types.HOLE }
+    self.signature(mut fun, Scope { module: m, params: fun.type_params, args, self_type: self_default }, self_default)
+    if fun.name == "show" && let .adt(_, _) = self.types.kind(self_default) {
+        // Values are shown in places that do not say so: in `"\${x}"`, by `print`, in a failed `assert_eq`.
+        let right = fun.params.len() == 1 && !fun.params[0].is_mut && fun.ret == types.STR && fun.effects & ~types.ALLOC == 0
+        if !right && !self.any_err(fun) && let .some(o) = f.owner {
+            self.diags.err("TYP_SHOW", at, "`show` says how a value is printed, so it is always `fn ${o.text}.show(self: ${self.show_plain(self_default)}) !alloc -> str`; pick another name for anything else")
+        }
+    }
+    if (f.is_trusted || fun.is_extern) && !pkg.is_trusted {
+        self.diags.err("PKG_NOT_TRUSTED", at, "the package `${pkg.name}` uses `${if f.is_trusted { "trusted" } else { "extern" }}`, which the program's squid.toml does not allow; add `trusted = true` to the dependency if you trust it")
+    }
+    if fun.is_extern && !pkg.is_std {
+        if fun.effects & types.FFI == 0 { self.diags.err("EFF_EXTERN_NEEDS_FFI", at, "an `extern fn` needs `!ffi`") }
+        for p in fun.params { if !crosses_c(p.ty) || p.is_mut { self.diags.err("FFI_TYPE", p.span, "${self.show_type(p.ty)} cannot be passed to C; numbers, `bool`, `ptr` and `str` can") } }
+        if fun.ret != types.UNIT && (fun.ret == types.STR || !crosses_c(fun.ret)) { self.diags.err("FFI_TYPE", f.sig_span, "C cannot return ${self.show_type(fun.ret)} here; numbers, `bool` and `ptr` work") }
+    }
+    if let .some(ok) = pkg.allowed && fun.effects & ~ok != 0 {
+        self.diags.err("PKG_EFFECT", at, "the package `${pkg.name}` may not use ${show_effects(fun.effects & ~ok)}; the program's squid.toml limits it")
+    }
+    self.fns[i] = fun
+    if f.owner.is_none() && fun.name == "main" && m == self.root { self.main = .some(i) }
+}
+
+fn crosses_c(t: i64) -> bool { types.is_number(t) || t == types.BOOL || t == types.PTR || t == types.STR || t == types.ERR }
+
+/// Files `fn Owner.name` under its type. Returns what `self` is.
+fn Sema.attach(mut self, m: i64, owner: tree.Name, fun: Fn, args: Vec(i64), id: i64) !alloc -> i64 {
+    let name = fun.decl.name
+    let primitive = types.primitive(owner.text)
+    if primitive.is_some() || owner.text == "Vec" || owner.text == "HashMap" {
+        if !self.is_std(m) {
+            self.diags.err("NAM_FOREIGN_METHOD", owner.span, "`${owner.text}` is built in, so only the standard library adds methods to it; write a plain function")
+            return types.ERR
+        }
+        self.core_methods[fun.full_name] = id
+        if let .some(p) = primitive { return p }
+        if owner.text == "Vec" { return if args.len() > 0 { self.types.get(.vec(args[0])) } else { types.HOLE } }
+        return if args.len() > 1 { self.types.get(.map(args[0], args[1])) } else { types.HOLE }
+    }
+    let .some(sym) = self.modules[m].names.get(owner.text) else {
+        self.diags.err("TYP_UNKNOWN", owner.span, "there is no type `${owner.text}` in this file; a method is declared next to its type")
+        return types.ERR
+    }
+    let .adt(a) = sym else {
+        self.diags.err("TYP_UNKNOWN", owner.span, "`${owner.text}` is not a struct or enum")
+        return types.ERR
+    }
+    if self.adts[a].variant(name.text).is_some() || self.adts[a].field(name.text).is_some() {
+        self.diags.err("NAM_DUPLICATE", name.span, "`${owner.text}` already has a ${if self.adts[a].is_enum { "variant" } else { "field" }} called `${name.text}`")
+    }
+    if self.adts[a].methods.contains(name.text) { self.diags.err("NAM_DUPLICATE", name.span, "`${owner.text}` already has a method `${name.text}`") }
+    self.adts[a].methods[name.text] = id
+    let n = self.adts[a].type_params.len()
+    if n > args.len() { return types.HOLE }
+    self.types.get(.adt(a, args[0..n]))
+}
+
+fn Sema.resolve_impl(mut self, m: i64, im: tree.Impl, at: tree.Span) !alloc !panic {
+    let of = im.of
+    if im.of_module.is_none() && !self.modules[m].names.contains(of.text) {
+        if of.text == "Show" {
+            self.diags.err("TRT_BUILT_IN", of.span, "to say how a value is printed, write a method: `fn T.show(self: T) !alloc -> str { ... }`")
+            return
+        }
+        if of.text == "Eq" || of.text == "Hash" || of.text == "Ord" {
+            self.diags.err("TRT_BUILT_IN", of.span, "`${of.text}` comes by itself for every type that can have it; drop this `impl`")
+            return
+        }
+    }
+    let .some(sym) = self.find_type(m, im.of_module, of) else { return }
+    let .traits(number) = sym else {
+        self.diags.err("TRT_NOT_A_TRAIT", of.span, "`${of.text}` is not a trait")
+        return
+    }
+    let target = self.resolve(Scope { module: m }, im.target)
+    if target == types.ERR { return }
+    let t = self.traits[number]
+    for old in self.impls {
+        if old.of == number && old.target == target {
+            self.diags.err("TRT_DUPLICATE", at, "`${t.name}` is already implemented for ${self.show_type(target)}")
+            return
+        }
+    }
+    let ids = Vec.filled(t.methods.len(), 0)
+    for d in im.methods {
+        let .func(f) = d.kind else { continue }
+        let name = d.name
+        let .some(k) = t.methods.position(|x| x.name == name.text) else {
+            self.diags.err("TRT_EXTRA_METHOD", name.span, "the trait `${t.name}` has no method `${name.text}`")
+            continue
+        }
+        let fun = Fn { module: m, name: name.text, full_name: "${self.show_plain(target)}.${name.text}", decl: d, f, is_pub: true, self_type: target }
+        self.signature(mut fun, Scope { module: m, self_type: target }, target)
+        let want = t.methods[k]
+        let same = want.params.len() == fun.params.len() && self.types.subst(want.ret, [target]) == fun.ret
+        if same {
+            for i, a in want.params {
+                if self.types.subst(a.ty, [target]) != fun.params[i].ty || a.is_mut != fun.params[i].is_mut { same = false }
+            }
+        }
+        if !same && !self.any_err(fun) {
+            self.diags.add(diag.Diag { code: "TRT_SIGNATURE", span: name.span, message: "`${name.text}` does not match the trait", notes: [diag.Note { span: .some(want.decl.name.span), text: "the trait's method is here" }] })
+        }
+        if fun.effects & ~want.effects != 0 { self.diags.err("TRT_EFFECTS", name.span, "the trait does not allow ${show_effects(fun.effects & ~want.effects)} here, and code that uses the trait relies on that") }
+        ids[k] = self.fns.len()
+        self.fns.push(fun)
+    }
+    for k, x in t.methods { if ids[k] == 0 { self.diags.err("TRT_MISSING_METHOD", at, "`${t.name}` for ${self.show_type(target)} lacks the method `${x.name}`") } }
+    self.impls.push(Impl { of: number, target, methods: ids, span: at })
+}
+
+fn Sema.any_err(self, f: Fn) !alloc -> bool { f.params.any(|p| self.types.mentions(p.ty, .err)) || self.types.mentions(f.ret, .err) }
+
+// ---- questions about types
+
+pub fn Sema.option_of(mut self, ty: i64) !alloc -> i64 { self.types.get(.adt(self.option, [ty])) }
+pub fn Sema.result_of(mut self, ok: i64, e: i64) !alloc -> i64 { self.types.get(.adt(self.result, [ok, e])) }
+
 pub fn Sema.adt_of(self, ty: i64) -> Option(Owner) {
     if let .adt(id, args) = self.types.kind(ty) { .some(Owner { id, args }) } else { .none }
 }
@@ -191,7 +761,7 @@ pub fn Sema.satisfies(mut self, ty: i64, bounds: i64) !alloc -> bool {
         if !self.structural(ty, bit, mut seen) { return false }
     }
     for i in 0..self.traits.len() {
-        if bounds & (1 << min(62, FIRST_TRAIT + i)) != 0 && !self.implements(ty, i) { return false }
+        if bounds & trait_bit(i) != 0 && !self.implements(ty, i) { return false }
     }
     true
 }
@@ -230,9 +800,20 @@ fn Sema.structural(mut self, ty: i64, bit: i64, mut seen: HashSet(i64)) !alloc -
     }
 }
 
+pub fn Sema.why_not(mut self, ty: i64, bounds: i64) !alloc -> str {
+    if bounds & ORD != 0 && !self.satisfies(ty, ORD) { return "only numbers and `str` have an order; compare a field, or use `sort_by_key`" }
+    if bounds & HASH != 0 && !self.satisfies(ty, HASH) { return "it holds an `f64`, a map, a function or a shared object, whose hash could change" }
+    if bounds & EQ != 0 && !self.satisfies(ty, EQ) { return "it holds a function or a shared object, which cannot be compared" }
+    if bounds & SHOW != 0 && !self.satisfies(ty, SHOW) { return "it holds a function, which cannot be shown" }
+    for i, t in self.traits {
+        if bounds & trait_bit(i) != 0 && !self.implements(ty, i) { return "there is no `impl ${t.name} for ${self.show_plain(ty)}`" }
+    }
+    ""
+}
+
 fn Sema.implements(self, ty: i64, number: i64) -> bool {
     if ty == types.ERR { return true }
-    if let .param(_, _, bounds) = self.types.kind(ty) { return bounds & (1 << min(62, FIRST_TRAIT + number)) != 0 }
+    if let .param(_, _, bounds) = self.types.kind(ty) { return bounds & trait_bit(number) != 0 }
     for im in self.impls { if im.of == number && im.target == ty { return true } }
     false
 }
@@ -265,4 +846,29 @@ pub fn show_effects(e: i64) !alloc -> str {
     for i, n in types.EFFECTS { if e & (1 << i) != 0 { out.push("!" + n) } }
     if e & types.ANY != 0 { out.push("!any") }
     out.join(" ")
+}
+
+/// `fn load(path: str, mut stats: Stats) !fs -> Result(Vec(Flight), Error)`
+pub fn Sema.show_signature(self, f: Fn) !alloc -> str {
+    let out = "fn ${f.full_name}"
+    if !f.type_params.is_empty() { out += "<${f.type_params.map(|p| self.show_param(p)).join(", ")}>" }
+    let params: Vec(str) = []
+    for i, p in f.params {
+        let text = if i == 0 && f.has_self { "self" } else { "${p.name}: ${self.show_plain(p.ty)}" }
+        params.push(if p.is_mut { "mut " + text } else { text })
+    }
+    out += "(${params.join(", ")})"
+    if f.effects != 0 { out += " " + show_effects(f.effects) }
+    if f.ret != types.UNIT { out += " -> " + self.show_plain(f.ret) }
+    out
+}
+
+fn Sema.show_param(self, p: TypeParam) !alloc -> str {
+    let names: Vec(str) = []
+    if p.bounds & HASH != 0 { names.push("Hash") }
+    if p.bounds & ORD != 0 { names.push("Ord") }
+    if p.bounds & EQ != 0 && p.bounds & (HASH | ORD) == 0 { names.push("Eq") }
+    if p.bounds & SHOW != 0 { names.push("Show") }
+    for i, t in self.traits { if p.bounds & trait_bit(i) != 0 { names.push(t.name) } }
+    if names.is_empty() { p.name } else { "${p.name}: ${names.join(" + ")}" }
 }

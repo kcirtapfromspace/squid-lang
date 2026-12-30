@@ -1,5 +1,86 @@
-//! Which constant needs which, also through functions and through the `show` of what they print. (Being written.)
+//! Which constant needs which, also through functions and through the `show` of what they print.
+import "./check"
 import "./sema"
+import "./tir"
 
 /// The constants that must be ready before `id`: those it reads, and those read by what it calls.
-pub fn needs(mut s: sema.Sema, id: i64) !alloc !panic -> Vec(i64) { panic("not yet: ${s.consts.len()} ${id}") }
+pub fn needs(mut s: sema.Sema, id: i64) !alloc !panic -> Vec(i64) {
+    if let .some(n) = s.consts[id].needs { return n }
+    let w = Walk {}
+    if let .some(b) = s.consts[id].body { w.visit(mut s, b.body) }
+    let found = w.found.items()
+    s.consts[id].needs = .some(found)
+    found
+}
+
+/// Reports constants that need themselves. Every body is checked by now, without a mistake.
+pub fn cycles(mut s: sema.Sema) !alloc !panic {
+    for id in 0..s.consts.len() {
+        if needs_itself(mut s, id) { s.diags.err("CST_CYCLE", s.consts[id].decl.name.span, "the constant `${s.consts[id].name}` needs itself, through what it calls") }
+    }
+}
+
+fn needs_itself(mut s: sema.Sema, id: i64) !alloc !panic -> bool {
+    let seen = HashSet.from([id])
+    let order = [id]
+    let k = 0
+    while k < order.len() {
+        for n in needs(mut s, order[k]) {
+            if n == id { return true }
+            if seen.contains(n) { continue }
+            seen.insert(n)
+            order.push(n)
+        }
+        k += 1
+    }
+    false
+}
+
+struct Walk {
+    found: HashSet(i64) = HashSet.new()
+    fns: HashSet(i64) = HashSet.new()
+    shown: HashSet(i64) = HashSet.new()
+}
+
+fn Walk.visit(mut self, mut s: sema.Sema, n: tir.Node) !alloc !panic {
+    match n.kind {
+        .constant(id) => self.found.insert(id)
+        .call(inst, _) => self.function(mut s, inst)
+        .fn_ref(inst) => self.function(mut s, inst)
+        .interp(parts) => for p in parts { if let .node(x) = p { self.show_of(mut s, x.ty) } }
+        _ => {}
+    }
+    for x in n.parts() { self.visit(mut s, x) }
+}
+
+fn Walk.function(mut self, mut s: sema.Sema, id: i64) !alloc !panic {
+    if self.fns.contains(id) { return }
+    self.fns.insert(id)
+    check.ensure(mut s, id)
+    let in_ = s.insts[id]
+    for i, p in s.fns[in_.func].type_params { if p.bounds & sema.SHOW != 0 { self.show_of(mut s, in_.args[i]) } }
+    if let .some(b) = in_.body { self.visit(mut s, b.body) }
+}
+
+/// What it takes to print a `ty`.
+fn Walk.show_of(mut self, mut s: sema.Sema, ty: i64) !alloc !panic {
+    if self.shown.contains(ty) { return }
+    self.shown.insert(ty)
+    match s.types.kind(ty) {
+        .vec(e) => self.show_of(mut s, e)
+        .map(k, v) => {
+            self.show_of(mut s, k)
+            self.show_of(mut s, v)
+        }
+        .adt(id, args) => {
+            let d = s.adts[id]
+            if let .some(m) = d.methods.get("show") {
+                self.function(mut s, s.inst(m, args))
+                return
+            }
+            for f in d.fields { self.show_of(mut s, s.types.subst(f.ty, args)) }
+            for v in d.variants { for p in v.payload { self.show_of(mut s, s.types.subst(p, args)) } }
+        }
+        _ => {}
+    }
+}

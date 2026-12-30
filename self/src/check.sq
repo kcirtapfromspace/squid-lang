@@ -1,10 +1,2097 @@
-//! Checks bodies and turns them into the typed tree. (Being written: these are the entrances for other files.)
+//! Checks bodies and turns them into the typed tree.
+import "./constants"
+import "./diag"
 import "./sema"
 import "./tir"
 import "./tree"
+import "./types"
+
+const ERR = types.ERR
+const NEVER = types.NEVER
+const UNIT = types.UNIT
+const BOOL = types.BOOL
+const I64 = types.I64
+const F64 = types.F64
+const STR = types.STR
+const HOLE = types.HOLE
+
+pub fn all(mut s: sema.Sema) !alloc !panic {
+    for i in 0..s.consts.len() { constant(mut s, i, .none) }
+    // Generic code is checked by itself first, so that mistakes show even when nobody uses it.
+    for i in 0..s.fns.len() {
+        if s.fns[i].is_extern { continue }
+        let params = s.fns[i].type_params
+        if params.is_empty() {
+            let _ = s.inst(i, [])
+        } else {
+            let _ = function(mut s, i, s.own_args(params), true)
+        }
+    }
+    for i in 0..s.adts.len() { defaults(mut s, i) }
+    for i in 0..s.tests.len() { test_case(mut s, i) }
+    if let .some(m) = s.main { main_signature(mut s, m) }
+    let done = 0
+    while done < s.insts.len() {
+        let func = s.insts[done].func
+        if !s.fns[func].is_extern {
+            if done > 20000 || s.insts[done].args.any(|t| s.types.depth(t) > sema.MAX_DEPTH) {
+                s.diags.err("TYP_ENDLESS_GENERIC", s.fns[func].decl.name.span, "`${s.fns[func].full_name}` needs ever new versions of itself")
+                break
+            }
+            ensure(mut s, done)
+        }
+        done += 1
+    }
+    if s.diags.errors == 0 { constants.cycles(mut s) }
+}
 
 /// Checks an instance unless that is done. The backend asks for some late, such as `show`.
-pub fn ensure(mut s: sema.Sema, id: i64) !alloc !panic { panic("not yet: ${s.insts.len()} ${id}") }
+pub fn ensure(mut s: sema.Sema, id: i64) !alloc !panic {
+    let in_ = s.insts[id]
+    if in_.body.is_some() || s.fns[in_.func].is_extern { return }
+    let body = function(mut s, in_.func, in_.args, false)
+    s.insts[id].body = body
+}
 
-/// The default `e` of a field of type `ty`, in struct number `adt` with these type arguments.
-pub fn default_value(mut s: sema.Sema, adt: i64, args: Vec(i64), e: tree.Expr, ty: i64) !alloc !panic -> tir.Body { panic("not yet: ${s.insts.len()} ${adt} ${args} ${e.span} ${ty}") }
+fn main_signature(mut s: sema.Sema, m: i64) !alloc {
+    let f = s.fns[m]
+    let ok = f.ret == UNIT || f.ret == I64 || f.ret == ERR || f.ret == NEVER
+    if let .some(r) = s.adt_of(f.ret) && r.id == s.result { ok = (r.args[0] == UNIT || r.args[0] == I64) && s.satisfies(r.args[1], sema.SHOW) }
+    if !f.params.is_empty() || !f.type_params.is_empty() || !ok {
+        s.diags.err("TYP_MAIN", f.decl.name.span, "`main` takes nothing and returns nothing, `i64` (the exit code), or `Result(unit)`; arguments come from `env.args()`")
+    }
+}
+
+fn test_case(mut s: sema.Sema, i: i64) !alloc !panic {
+    let t = s.tests[i]
+    let .testing(d) = t.decl.kind else { return }
+    let ret = s.result_of(UNIT, s.error)
+    let c = Ctx { s: sema.take(mut s), module: t.module, f: Frame { ret, is_test: true } }
+    let body = c.block(d.body, UNIT)
+    c.s.tests[i].body = .some(c.f.finish("test \"${t.title}\"", [], body))
+    s = c.s
+}
+
+fn constant(mut s: sema.Sema, id: i64, from: Option(tree.Span)) !alloc !panic {
+    let k = s.consts[id]
+    if k.state == .done { return }
+    if k.state == .busy {
+        s.diags.err("CST_CYCLE", from ?? k.decl.name.span, "the constant `${k.name}` depends on itself")
+        s.consts[id].ty = ERR
+        return
+    }
+    s.consts[id].state = .busy
+    let .constant(d) = k.decl.kind else { return }
+    let want = HOLE
+    if let .some(t) = d.ty {
+        want = s.resolve(sema.Scope { module: k.module }, t)
+        s.consts[id].ty = want
+    }
+    let c = Ctx { s: sema.take(mut s), module: k.module, f: Frame { ret: HOLE, is_const: true } }
+    c.push()
+    let node = c.expect(d.value, want)
+    c.pop()
+    c.only_alloc("a constant")
+    c.s.consts[id].ty = if want != HOLE && want != ERR { want } else { node.ty }
+    c.s.consts[id].body = .some(c.f.finish(k.name, [], node))
+    c.s.consts[id].state = .done
+    s = c.s
+}
+
+fn defaults(mut s: sema.Sema, id: i64) !alloc !panic {
+    let a = s.adts[id]
+    let args = s.own_args(a.type_params)
+    for f in a.fields {
+        let .some(e) = f.default else { continue }
+        let c = Ctx { s: sema.take(mut s), module: a.module, tparams: a.type_params, targs: args, f: Frame { ret: HOLE, is_const: true } }
+        c.push()
+        let _ = c.expect(e, f.ty)
+        c.only_alloc("a default")
+        s = c.s
+    }
+}
+
+/// A field's default for one use of its struct, for decoders.
+pub fn default_value(mut s: sema.Sema, adt: i64, args: Vec(i64), e: tree.Expr, ty: i64) !alloc !panic -> tir.Body {
+    let a = s.adts[adt]
+    let c = Ctx { s: sema.take(mut s), module: a.module, tparams: a.type_params, targs: args, f: Frame { ret: HOLE, is_const: true } }
+    c.push()
+    let n = c.expect(e, ty)
+    c.pop()
+    let out = c.f.finish(a.name, [], n)
+    s = c.s
+    out
+}
+
+fn function(mut s: sema.Sema, id: i64, args: Vec(i64), generic: bool) !alloc !panic -> Option(tir.Body) {
+    let info = s.fns[id]
+    let f = info.f
+    let .some(block) = f.body else { return .none }
+    let ret = s.types.subst(info.ret, args)
+    let self_type = info.self_type
+    if self_type == HOLE && f.owner.is_some() && info.has_self { self_type = s.types.subst(info.params[0].ty, args) }
+    let c = Ctx { s: sema.take(mut s), module: info.module, tparams: info.type_params, targs: args, generic, self_type, f: Frame { ret, func: .some(id) } }
+    c.push()
+    let params: Vec(i64) = []
+    for p in info.params { params.push(c.declare(p.name, c.s.types.subst(p.ty, args), if p.is_mut { .param_mut } else { .param }, p.span)) }
+
+    let pre: Vec(tir.Node) = []
+    let post: Vec(tir.Node) = []
+    let result: Option(i64) = .none
+    for k in f.contracts {
+        let before = c.f.effects
+        c.push()
+        if k.ensures_ && ret != UNIT {
+            let local = result ?? c.new_local("result", ret, .result, k.span)
+            result = .some(local)
+            c.name(Entry { name: "result", local })
+        }
+        c.in_contract = true
+        let e = c.expect(k.expr, BOOL)
+        c.in_contract = false
+        c.pop()
+        if c.f.effects != before { c.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses ${sema.show_effects(c.f.effects & ~before)}") }
+        c.f.effects = before
+        if k.ensures_ { post.push(e) } else { pre.push(e) }
+    }
+    let node = c.block(block, ret)
+    c.pop()
+    if generic || info.type_params.is_empty() { c.report_effects(info) }
+    let body = c.f.finish(info.full_name, params, node)
+    body.pre = pre
+    body.post = post
+    body.result_local = result
+    s = c.s
+    .some(body)
+}
+
+struct Entry { name: str, local: i64 }
+
+/// Types written at a call that is being checked.
+struct Given { span: tree.Span, types: Vec(tree.TypeExpr), used: bool = false }
+
+/// Where an effect comes from.
+struct Site { span: tree.Span = tree.Span {}, why: str = "" }
+
+/// One function or closure.
+struct Frame {
+    ret: i64
+    func: Option(i64) = .none
+    is_test: bool = false
+    is_const: bool = false
+    in_defer: bool = false
+    locals: Vec(tir.Local) = []
+    /// The names in each open block.
+    scopes: Vec(Vec(Entry)) = []
+    /// For each open loop, whether it has a `break`.
+    loops: Vec(bool) = []
+    captures: Vec(tir.Capture) = []
+    effects: i64 = 0
+    /// By the number of the effect.
+    sites: Vec(Site) = Vec.filled(16, Site {})
+}
+
+fn Frame.find(self, name: str) -> Option(i64) {
+    let i = self.scopes.len()
+    while i > 0 {
+        i -= 1
+        let j = self.scopes[i].len()
+        while j > 0 {
+            j -= 1
+            if self.scopes[i][j].name == name { return .some(self.scopes[i][j].local) }
+        }
+    }
+    .none
+}
+
+/// The copy of `from`, local `id` of the function around, that this closure holds.
+fn Frame.capture(mut self, from: tir.Local, id: i64) !alloc -> i64 {
+    for k in self.captures { if k.outer == id { return k.inner } }
+    let inner = self.locals.len()
+    self.locals.push(tir.Local { name: from.name, ty: from.ty, kind: .captured, span: from.span, used: true })
+    self.captures.push(tir.Capture { outer: id, inner })
+    inner
+}
+
+fn Frame.finish(self, name: str, params: Vec(i64), body: tir.Node) -> tir.Body { tir.Body { name, locals: self.locals, params, captures: self.captures, ret: self.ret, body } }
+
+struct Ctx {
+    s: sema.Sema
+    module: i64
+    tparams: Vec(sema.TypeParam) = []
+    targs: Vec(i64) = []
+    self_type: i64 = HOLE
+    /// Generic code by itself, not for one use.
+    generic: bool = false
+    in_contract: bool = false
+    f: Frame
+    /// The functions around this closure, the outermost first.
+    outer: Vec(Frame) = []
+    /// Those before this one cannot be seen: a default knows only its own file.
+    wall: i64 = 0
+    given: Vec(Given) = []
+    /// How much work the check of one `match` was so far.
+    match_steps: i64 = 0
+}
+
+// ---- plumbing
+
+/// Checking a generic function for one use: `T` may turn out to be `unit`, which is no mistake.
+fn Ctx.is_instance(self) -> bool { !self.targs.is_empty() && !self.generic }
+
+fn node(ty: i64, span: tree.Span, kind: tir.Kind) -> tir.Node { tir.Node { ty, span, kind } }
+fn bad(span: tree.Span) -> tir.Node { tir.Node { ty: ERR, span, kind: .bad } }
+
+fn Ctx.err(mut self, code: str, span: tree.Span, message: str) !alloc { self.s.diags.err(code, span, message) }
+
+fn Ctx.fail(mut self, code: str, span: tree.Span, message: str) !alloc -> tir.Node {
+    self.s.diags.err(code, span, message)
+    bad(span)
+}
+
+/// An error with a note about another place.
+fn Ctx.err_note(mut self, code: str, span: tree.Span, message: str, at: tree.Span, note: str) !alloc {
+    self.s.diags.add(diag.Diag { code, span, message, notes: [diag.Note { span: .some(at), text: note }] })
+}
+
+/// An error that goes away when `text` is put before it.
+fn Ctx.err_insert(mut self, code: str, span: tree.Span, message: str, text: str) !alloc {
+    self.s.diags.add(diag.Diag { code, span, message, fix: .some(diag.Fix { span: before(span), text }) })
+}
+
+fn before(span: tree.Span) -> tree.Span { tree.Span { file: span.file, start: span.start, end: span.start } }
+
+fn Ctx.push(mut self) !alloc { self.f.scopes.push([]) }
+fn Ctx.name(mut self, e: Entry) !alloc { self.f.scopes[self.f.scopes.len() - 1].push(e) }
+
+fn Ctx.pop(mut self) !alloc {
+    for e in self.f.scopes.pop() ?? [] {
+        let l = self.f.locals[e.local]
+        if l.used || l.kind == .param || l.kind == .param_mut || l.kind == .result || e.name.starts_with("_") { continue }
+        let fix = if l.written { .none } else { .some(diag.Fix { span: before(l.span), text: "_" }) }
+        self.s.diags.add(diag.Diag { code: "TYP_UNUSED_BINDING", span: l.span, message: "`${e.name}` is never read", fix })
+    }
+}
+
+fn Ctx.new_local(mut self, name: str, ty: i64, kind: tir.LocalKind, span: tree.Span) !alloc -> i64 {
+    self.f.locals.push(tir.Local { name, ty, kind, span })
+    self.f.locals.len() - 1
+}
+
+fn Ctx.declare(mut self, name: str, ty: i64, kind: tir.LocalKind, span: tree.Span) !alloc -> i64 {
+    let id = self.new_local(name, ty, kind, span)
+    if name == "_" { return id }
+    for e in self.f.scopes[self.f.scopes.len() - 1] {
+        if e.name != name { continue }
+        self.err_note("TYP_SHADOWED_BINDING", span, "`${name}` already exists in this block; assign to it with `${name} = ...`, or pick another name", self.f.locals[e.local].span, "it is declared here")
+        break
+    }
+    self.name(Entry { name, local: id })
+    id
+}
+
+/// A variable of this function, or of one around it, which is then captured by value.
+fn Ctx.lookup(mut self, name: str) !alloc -> Option(i64) {
+    if let .some(id) = self.f.find(name) { return .some(id) }
+    let level = self.outer.len()
+    while level > self.wall {
+        level -= 1
+        let .some(id) = self.outer[level].find(name) else { continue }
+        // Every closure on the way in holds a copy of its own.
+        for i in level + 1..self.outer.len() + 1 {
+            let from = self.outer[i - 1].locals[id]
+            self.outer[i - 1].locals[id].used = true
+            id = if i < self.outer.len() { self.outer[i].capture(from, id) } else { self.f.capture(from, id) }
+        }
+        return .some(id)
+    }
+    .none
+}
+
+fn Ctx.has_local(self, name: str) -> bool {
+    if self.f.find(name).is_some() { return true }
+    for i in self.wall..self.outer.len() { if self.outer[i].find(name).is_some() { return true } }
+    false
+}
+
+fn Ctx.resolve(mut self, t: tree.TypeExpr) !alloc !panic -> i64 { self.s.resolve(sema.Scope { module: self.module, params: self.tparams, args: self.targs, self_type: self.self_type }, t) }
+
+// ---- effects
+
+fn Ctx.add_effects(mut self, e: i64, span: tree.Span, why: str) !alloc {
+    let new = e & ~self.f.effects
+    if new == 0 { return }
+    for i in 0..16 { if new & (1 << i) != 0 { self.f.sites[i] = Site { span, why } } }
+    self.f.effects = self.f.effects | new
+}
+
+fn Ctx.alloc(mut self, span: tree.Span, why: str) !alloc { self.add_effects(types.ALLOC, span, why) }
+
+fn Ctx.only_alloc(mut self, what: str) !alloc {
+    let more = self.f.effects & ~types.ALLOC
+    if more == 0 { return }
+    let i = 0
+    while more & (1 << i) == 0 { i += 1 }
+    self.err("CST_EFFECT", self.f.sites[i].span, "${what} cannot use ${sema.show_effects(more)}: ${self.f.sites[i].why} does")
+}
+
+fn Ctx.report_effects(mut self, info: sema.Fn) !alloc {
+    let used = self.f.effects & ~types.ANY
+    let absent = used & ~info.effects
+    let at = info.decl.name.span
+    if absent != 0 && !info.f.is_trusted {
+        let notes: Vec(diag.Note) = []
+        for i, name in types.EFFECTS {
+            if absent & (1 << i) != 0 { notes.push(diag.Note { span: .some(self.f.sites[i].span), text: "`!${name}` comes from ${self.f.sites[i].why}" }) }
+        }
+        let shown = sema.show_effects(absent)
+        let end = info.f.effects_end
+        self.s.diags.add(diag.Diag {
+            code: "EFF_MISSING", span: at, message: "`${info.full_name}` uses ${shown} but its signature does not say so", notes
+            fix: .some(diag.Fix { span: tree.Span { file: at.file, start: end, end }, text: " ${shown}" })
+        })
+    }
+    let idle = info.effects & ~used
+    // A trait's method may promise more than one type needs.
+    if idle == 0 || info.f.is_trusted || info.self_type != HOLE || self.s.diags.errors > 0 { return }
+    for e in info.f.effects {
+        let bit = types.effect(e.text) ?? 0
+        if bit & idle == 0 { continue }
+        let fix = diag.Fix { span: tree.Span { file: e.span.file, start: e.span.start - 1, end: e.span.end }, text: "" }
+        self.s.diags.add(diag.Diag { warning: true, code: "EFF_UNUSED", span: e.span, message: "`${info.full_name}` never uses `!${e.text}`", fix: .some(fix) })
+    }
+}
+
+// ---- fitting types together
+
+fn assignable(t: types.Types, from: i64, to: i64) -> bool {
+    if from == to || from == ERR || to == ERR || from == NEVER || to == HOLE { return true }
+    if t.mentions(from, .err) || t.mentions(to, .err) { return true }
+    if let .func(a) = t.kind(from) && let .func(b) = t.kind(to) {
+        if a.params.len() != b.params.len() { return false }
+        for i, p in a.params {
+            let q = b.params[i]
+            if p.is_mut != q.is_mut || !(p.ty == q.ty || t.mentions(q.ty, .hole) && assignable(t, p.ty, q.ty)) { return false }
+        }
+        if a.effects & ~b.effects != 0 && b.effects & types.ANY == 0 { return false }
+        return a.ret == b.ret || a.ret == NEVER || t.mentions(b.ret, .hole) && assignable(t, a.ret, b.ret)
+    }
+    if !t.mentions(to, .hole) { return false }
+    // Only the known parts can disagree.
+    if let .vec(a) = t.kind(from) && let .vec(b) = t.kind(to) { return assignable(t, a, b) }
+    if let .map(a, x) = t.kind(from) && let .map(b, y) = t.kind(to) { return assignable(t, a, b) && assignable(t, x, y) }
+    if let .adt(a, xs) = t.kind(from) && let .adt(b, ys) = t.kind(to) && a == b {
+        for i, x in xs { if !assignable(t, x, ys[i]) { return false } }
+        return true
+    }
+    false
+}
+
+/// What is inside when `ty` is this struct or enum: its type arguments.
+fn Ctx.args_of(self, ty: i64, adt: i64) -> Option(Vec(i64)) {
+    if let .adt(id, args) = self.s.types.kind(ty) && id == adt { .some(args) } else { .none }
+}
+
+fn Ctx.mismatch(mut self, n: tir.Node, want: i64) !alloc -> tir.Node {
+    let got = n.ty
+    let t = self.s.types
+    if want == UNIT {
+        if self.args_of(got, self.s.result).is_some() { return self.fail("TYP_UNUSED_RESULT", n.span, "this can fail and nothing looks at the error; use `?`, `match`, or `let _ = ...` to ignore it") }
+        return self.fail("TYP_UNUSED_VALUE", n.span, "this value (${self.s.show_type(got)}) is not used; write `let _ = ...` to drop it")
+    }
+    let hint = ""
+    if let .some(a) = self.args_of(got, self.s.result) && assignable(t, a[0], want) { hint = "; `?` passes the error on, `??` gives a default" }
+    if let .some(a) = self.args_of(got, self.s.option) && assignable(t, a[0], want) { hint = "; `??` gives a default, `if let .some(x) = ...` looks inside" }
+    if let .some(a) = self.args_of(want, self.s.option) && assignable(t, got, a[0]) { hint = "; wrap it: `.some(...)`" }
+    if let .some(a) = self.args_of(want, self.s.result) && assignable(t, got, a[0]) { hint = "; wrap it: `.ok(...)`" }
+    if types.is_number(got) && types.is_number(want) { hint = "; convert it with `.to_${types.NAMES[want]}()`" }
+    if want == STR && got != UNIT && hint.is_empty() { hint = "; put it in a string: `\"\${...}\"`" }
+    if got == UNIT && hint.is_empty() { hint = "; it has no value" }
+    if let .func(a) = t.kind(got) && let .func(b) = t.kind(want) && a.effects & ~b.effects != 0 {
+        hint = "; the function uses ${sema.show_effects(a.effects & ~b.effects)}, which this place does not allow"
+    }
+    self.fail("TYP_MISMATCH", n.span, "expected ${self.s.show_type(want)}, found ${self.s.show_type(got)}${hint}")
+}
+
+fn Ctx.fit(mut self, n: tir.Node, want: i64) !alloc -> tir.Node { if want == HOLE || assignable(self.s.types, n.ty, want) { n } else { self.mismatch(n, want) } }
+
+fn Ctx.expect(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
+    let n = self.expr(e, want)
+    self.fit(n, want)
+}
+
+/// A part of something bigger, which has to be there: not a `return` or `panic`.
+fn Ctx.part(mut self, n: tir.Node) !alloc -> tir.Node {
+    if n.ty != NEVER { return n }
+    self.fail("FLW_NEVER_HERE", n.span, "this never gives a value, so what is around it would not run; make it a statement of its own")
+}
+
+/// The type of a value that must be known by now.
+fn Ctx.settled(mut self, n: tir.Node) !alloc -> tir.Node {
+    if !self.s.types.mentions(n.ty, .hole) { return n }
+    self.fail("TYP_CANNOT_INFER", n.span, "the type is not clear here (${self.s.show_type(n.ty)}); say it: `let x: T = ...`")
+}
+
+fn Ctx.settled_expr(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
+    let n = self.expr(e, HOLE)
+    self.settled(n)
+}
+
+// ---- blocks and statements
+
+fn Ctx.block(mut self, b: tree.Block, want: i64) !alloc !panic -> tir.Node {
+    self.push()
+    let n = self.open_block(b, want)
+    self.pop()
+    n
+}
+
+fn Ctx.open_block(mut self, b: tree.Block, want: i64) !alloc !panic -> tir.Node {
+    let stmts: Vec(tir.Stmt) = []
+    let ends = false
+    for st in b.stmts {
+        if ends {
+            self.err("FLW_UNREACHABLE", st.span, "this is never reached")
+            break
+        }
+        ends = self.statement(st, mut stmts)
+    }
+    if let .some(v) = b.value {
+        if ends {
+            self.err("FLW_UNREACHABLE", v.span, "this is never reached")
+            return node(NEVER, b.span, .block(stmts, .none))
+        }
+        let n = self.expect(v, want)
+        if n.ty == UNIT || n.ty == NEVER {
+            stmts.push(.expr(n))
+            return node(n.ty, b.span, .block(stmts, .none))
+        }
+        return node(n.ty, b.span, .block(stmts, .some(n)))
+    }
+    if !ends && want != UNIT && want != HOLE && want != ERR {
+        self.err("TYP_NO_VALUE", tree.Span { file: b.span.file, start: b.span.end - 1, end: b.span.end }, "this block ends without a value; expected ${self.s.show_type(want)}")
+        return bad(b.span)
+    }
+    node(if ends { NEVER } else { UNIT }, b.span, .block(stmts, .none))
+}
+
+/// Returns whether control never gets past it.
+fn Ctx.statement(mut self, st: tree.Stmt, mut out: Vec(tir.Stmt)) !alloc !panic -> bool {
+    match st.kind {
+        .bind(p, t, v, other) => self.bind(p, t, v, other, mut out)
+        .assign(target, op, v) => self.assign(target, op, v, st.span, mut out)
+        .expr(e) => {
+            let n = self.expect(e, UNIT)
+            out.push(.expr(n))
+            n.ty == NEVER
+        }
+        .loop(conds, body) => {
+            self.push()
+            // A `break` in the condition leaves this loop.
+            self.f.loops.push(false)
+            let tests = self.conditions(conds)
+            let n = self.block(body, UNIT)
+            let has_break = self.f.loops.pop() ?? false
+            self.pop()
+            out.push(.loop(tests, n))
+            conds.len() == 1 && conds[0].pattern.is_none() && conds[0].expr.kind == .boolean(true) && !has_break
+        }
+        .each(first, second, iter, body) => {
+            self.push()
+            self.each(first, second, iter, body, mut out)
+            self.pop()
+            false
+        }
+        .later(e) => {
+            let loops = self.f.loops
+            let was = self.f.in_defer
+            self.f.loops = []
+            self.f.in_defer = true
+            let n = self.expect(e, UNIT)
+            self.f.in_defer = was
+            self.f.loops = loops
+            out.push(.later(n))
+            false
+        }
+    }
+}
+
+fn Ctx.bind(mut self, p: tree.Pattern, t: Option(tree.TypeExpr), v: tree.Expr, other: Option(tree.Block), mut out: Vec(tir.Stmt)) !alloc !panic -> bool {
+    let want = if let .some(x) = t { self.resolve(x) } else { HOLE }
+    let found = self.expect(v, want)
+    let value = self.settled(found)
+    let ty = if want != HOLE { want } else { value.ty }
+    let never = value.ty == NEVER
+    if let .bind(name) = p.kind {
+        if let .some(e) = other { self.err("PAT_ALWAYS_MATCHES", e.span, "a plain name always matches, so `else` never runs") }
+        if ty == UNIT && !self.is_instance() { self.err("TYP_UNIT_BINDING", v.span, "there is no value here to give a name to") }
+        out.push(.bind(self.declare(name, ty, .bound_let, p.span), value))
+        return never
+    }
+    if p.kind == .wildcard {
+        out.push(.bind(self.new_local("_", ty, .bound_let, p.span), value))
+        return never
+    }
+    let fallback: Option(tir.Node) = .none
+    if let .some(e) = other {
+        let n = self.block(e, HOLE)
+        if n.ty != NEVER && n.ty != ERR { self.err("FLW_ELSE_FALLS_THROUGH", e.span, "this `else` must leave: `return`, `break`, `continue` or `panic`") }
+        fallback = .some(n)
+    }
+    let pat = self.pattern(p, ty, .bound_let)
+    if other.is_none() { self.exhaustive(ty, [pat], p.span, "add `else { ... }`") }
+    out.push(.bind_pattern(pat, value, fallback))
+    never
+}
+
+fn Ctx.assign(mut self, to: tree.Expr, op: Option(tree.BinOp), v: tree.Expr, span: tree.Span, mut out: Vec(tir.Stmt)) !alloc !panic -> bool {
+    // `map[key] = value` inserts.
+    if op.is_none() && let .index(o, i) = to.kind && let .some(t) = self.place_type(o) && let .map(k, x) = self.s.types.kind(t) {
+        let obj = self.place(o)
+        let key = self.expect(i, k)
+        let value = self.expect(v, x)
+        self.alloc(span, "inserting into a `HashMap`")
+        let inst = self.instance(self.s.core_methods["HashMap.insert"], [k, x])
+        out.push(.expr(node(UNIT, span, .call(inst, [tir.Arg { node: obj, is_mut: true }, tir.Arg { node: key, is_mut: false }, tir.Arg { node: value, is_mut: false }]))))
+        return false
+    }
+    let target = self.place(to)
+    let want = target.ty
+    if let .some(o) = op {
+        if want != ERR && !types.is_number(want) && !(want == STR && o == .add) {
+            self.err("TYP_OPERATOR", span, "`${o.text()}=` works on numbers${if o == .add { " and `str`" } else { "" }}, not on ${self.s.show_type(want)}")
+        }
+        if want == F64 && o == .rem { self.err("TYP_OPERATOR", span, "`%` works on integers") }
+        if want == STR { self.alloc(span, "adding to a `str`") }
+    }
+    let value = self.expect(v, want)
+    if value.ty == UNIT && !self.is_instance() { self.err("TYP_NO_VALUE", v.span, "there is no value here to assign") }
+    out.push(.assign(target, op.map(|o| operator(o)), value, span))
+    value.ty == NEVER
+}
+
+fn operator(op: tree.BinOp) !alloc !panic -> tir.BinOp {
+    match op {
+        .add => .add, .sub => .sub, .mul => .mul, .div => .div, .rem => .rem, .bit_and => .bit_and, .bit_or => .bit_or
+        .bit_xor => .bit_xor, .shl => .shl, .shr => .shr, .eq => .eq, .ne => .ne, .lt => .lt, .le => .le, .gt => .gt, .ge => .ge
+        .both | .either | .coalesce => panic("`${op.text()}` is not an operation on two values")
+    }
+}
+
+fn Ctx.each(mut self, first: tree.Name, second: Option(tree.Name), e: tree.Expr, body: tree.Block, mut out: Vec(tir.Stmt)) !alloc !panic {
+    if let .range(a, b) = e.kind {
+        let from = bad(a.span)
+        let to = from
+        if needs_context(a) && !needs_context(b) {
+            to = self.expr(b, HOLE)
+            from = self.expect(a, to.ty)
+        } else {
+            from = self.expr(a, HOLE)
+            to = self.expect(b, from.ty)
+        }
+        from = self.part(from)
+        to = self.part(to)
+        if from.ty != ERR && !types.is_int(from.ty) { self.err("TYP_RANGE", e.span, "a range counts integers, not ${self.s.show_type(from.ty)}") }
+        if let .some(n) = second { self.err("TYP_FOR_NAMES", n.span, "a range gives one value") }
+        let id = self.declare(first.text, from.ty, .bind, first.span)
+        self.f.locals[id].used = true // Counting without looking at the number is fine.
+        out.push(.each_number(id, from, to, self.loop_body(body)))
+        return
+    }
+    let iter = self.settled_expr(e)
+    let one: Option(i64) = .none
+    let two: Option(i64) = .none
+    match self.s.types.kind(iter.ty) {
+        .vec(t) => if let .some(n) = second {
+            one = .some(self.declare(first.text, I64, .bind, first.span))
+            two = .some(self.declare(n.text, t, .bind, n.span))
+        } else {
+            two = .some(self.declare(first.text, t, .bind, first.span))
+        }
+        .map(k, v) => {
+            one = .some(self.declare(first.text, k, .bind, first.span))
+            if let .some(n) = second { two = .some(self.declare(n.text, v, .bind, n.span)) }
+        }
+        _ => {
+            if iter.ty != ERR {
+                let hint = if types.is_int(iter.ty) { "; count with `0..n`" } else if iter.ty == STR { "; use `.chars()`, `.bytes()`, `.lines()` or `.split(...)`" } else { "" }
+                self.err("TYP_NOT_ITERABLE", e.span, "`for` goes over a range, a `Vec` or a `HashMap`, not ${self.s.show_type(iter.ty)}${hint}")
+            }
+            let id = self.declare(first.text, ERR, .bind, first.span)
+            one = .some(id)
+            if let .some(n) = second { two = .some(self.declare(n.text, ERR, .bind, n.span)) }
+            self.f.locals[id].used = true
+        }
+    }
+    out.push(.each(one, two, iter, self.loop_body(body)))
+}
+
+fn Ctx.loop_body(mut self, body: tree.Block) !alloc !panic -> tir.Node {
+    self.f.loops.push(false)
+    let n = self.block(body, UNIT)
+    let _ = self.f.loops.pop()
+    n
+}
+
+fn Ctx.conditions(mut self, conds: Vec(tree.Cond)) !alloc !panic -> Vec(tir.Cond) {
+    let out: Vec(tir.Cond) = []
+    for k in conds {
+        if let .some(p) = k.pattern {
+            let n = self.settled_expr(k.expr)
+            out.push(tir.Cond { pattern: .some(self.pattern(p, n.ty, .bind)), node: n })
+            continue
+        }
+        let n = self.expr(k.expr, BOOL)
+        if n.ty != BOOL && n.ty != ERR && n.ty != NEVER {
+            let hint = if self.args_of(n.ty, self.s.option).is_some() { "; write `if let .some(x) = ...`" }
+                else if self.args_of(n.ty, self.s.result).is_some() { "; write `if let .ok(x) = ...`" }
+                else if types.is_number(n.ty) { "; compare it with something" } else { "" }
+            self.err("TYP_CONDITION", k.expr.span, "a condition is a `bool`, not ${self.s.show_type(n.ty)}${hint}")
+        }
+        out.push(tir.Cond { pattern: .none, node: n })
+    }
+    out
+}
+
+// ---- patterns
+
+const ANYTHING = tir.Pattern { ty: HOLE, kind: .wildcard }
+
+fn Ctx.pattern(mut self, p: tree.Pattern, ty: i64, kind: tir.LocalKind) !alloc -> tir.Pattern { tir.Pattern { ty, kind: self.pattern_kind(p, ty, kind) } }
+
+fn Ctx.patterns(mut self, ps: Vec(tree.Pattern), ty: i64, kind: tir.LocalKind) !alloc -> Vec(tir.Pattern) {
+    let out: Vec(tir.Pattern) = []
+    for p in ps { out.push(self.pattern(p, ty, kind)) }
+    out
+}
+
+fn Ctx.pattern_kind(mut self, p: tree.Pattern, ty: i64, kind: tir.LocalKind) !alloc -> tir.PatternKind {
+    match p.kind {
+        .wildcard => .wildcard
+        .bind(name) => {
+            // `red => ...` would match everything; surely the variant is meant.
+            if let .some(a) = self.s.adt_of(ty) && self.s.adts[a.id].variant(name).is_some() {
+                self.err_insert("PAT_VARIANT_NAME", p.span, "`${name}` is a variant, written `.${name}`; as a plain name it would match everything", ".")
+                return .wildcard
+            }
+            .bind(self.declare(name, ty, kind, p.span))
+        }
+        .int(value, negative) => {
+            if ty == ERR { return .wildcard }
+            if !types.is_int(ty) {
+                self.err("PAT_TYPE", p.span, "a number cannot match ${self.s.show_type(ty)}")
+                return .wildcard
+            }
+            let _ = self.int_literal(value, negative, ty, p.span)
+            .int(if negative { negated(value) } else { value })
+        }
+        .boolean(b) => {
+            if ty != BOOL && ty != ERR { self.err("PAT_TYPE", p.span, "`true` and `false` cannot match ${self.s.show_type(ty)}") }
+            if ty == BOOL { .boolean(b) } else { .wildcard }
+        }
+        .text(t) => {
+            if ty != STR && ty != ERR { self.err("PAT_TYPE", p.span, "a string cannot match ${self.s.show_type(ty)}") }
+            if ty == STR { .text(t) } else { .wildcard }
+        }
+        .any_of(alts) => {
+            let scope = self.f.scopes.len() - 1
+            let had = self.f.scopes[scope].len()
+            let list = self.patterns(alts, ty, kind)
+            if self.f.scopes[scope].len() != had { self.err("PAT_OR_BINDS", p.span, "alternatives joined by `|` cannot name parts; use `_`, or separate arms") }
+            .any_of(list)
+        }
+        .list(front, back, rest) => {
+            let elem = ERR
+            if let .vec(t) = self.s.types.kind(ty) { elem = t } else if ty != ERR { self.err("PAT_TYPE", p.span, "`[...]` matches a `Vec`, not ${self.s.show_type(ty)}") }
+            let a = self.patterns(front, elem, kind)
+            let b = self.patterns(back, elem, kind)
+            if elem != ERR { .list(a, b, rest) } else { .wildcard }
+        }
+        .variant(of, name, args) => self.variant_pattern(p.span, of, name, args, ty, kind)
+        .record(name, fields, rest) => self.record_pattern(p.span, name, fields, rest, ty, kind)
+    }
+}
+
+fn Ctx.variant_pattern(mut self, span: tree.Span, of: Option(tree.Name), name: tree.Name, args: Vec(tree.Pattern), ty: i64, kind: tir.LocalKind) !alloc -> tir.PatternKind {
+    let .adt(id, targs) = self.s.types.kind(ty) else {
+        if ty != ERR { self.err("PAT_TYPE", span, "`.${name.text}` cannot match ${self.s.show_type(ty)}, which is not an enum") }
+        let _ = self.patterns(args, ERR, kind)
+        return .wildcard
+    }
+    let d = self.s.adts[id]
+    if let .some(n) = of && n.text != d.name { self.err("PAT_TYPE", n.span, "`${n.text}` cannot match ${self.s.show_type(ty)}") }
+    let .some(i) = d.variant(name.text) else {
+        self.err("PAT_UNKNOWN_VARIANT", name.span, "${self.s.show_type(ty)} has no variant `${name.text}`${variant_list(d)}")
+        let _ = self.patterns(args, ERR, kind)
+        return .wildcard
+    }
+    let payload = d.variants[i].payload
+    if payload.len() != args.len() {
+        self.err("PAT_ARITY", span, "`.${name.text}` holds ${sema.count(payload.len(), "value")}, not ${args.len()}")
+        let _ = self.patterns(args, ERR, kind)
+        return .wildcard
+    }
+    let out: Vec(tir.Pattern) = []
+    for k, x in args { out.push(self.pattern(x, self.s.types.subst(payload[k], targs), kind)) }
+    .variant(i, out)
+}
+
+fn Ctx.record_pattern(mut self, span: tree.Span, name: tree.Name, fields: Vec(tree.FieldPattern), rest: bool, ty: i64, kind: tir.LocalKind) !alloc -> tir.PatternKind {
+    let a = self.s.adt_of(ty) ?? sema.Owner { id: -1, args: [] }
+    if a.id < 0 || self.s.adts[a.id].is_enum || self.s.adts[a.id].name != name.text {
+        if ty != ERR { self.err("PAT_TYPE", name.span, "`${name.text}` cannot match ${self.s.show_type(ty)}") }
+        for x in fields { let _ = self.pattern(x.pattern, ERR, kind) }
+        return .wildcard
+    }
+    let d = self.s.adts[a.id]
+    let out: Vec(tir.FieldPattern) = []
+    for x in fields {
+        let .some(i) = d.field(x.name.text) else {
+            self.err("NAM_UNKNOWN_FIELD", x.name.span, "${self.s.show_type(ty)} has no field `${x.name.text}`")
+            let _ = self.pattern(x.pattern, ERR, kind)
+            continue
+        }
+        self.check_private(x.name, d)
+        out.push(tir.FieldPattern { index: i, pattern: self.pattern(x.pattern, self.s.types.subst(d.fields[i].ty, a.args), kind) })
+    }
+    if !rest && fields.len() < d.fields.len() { self.err("PAT_FIELDS", span, "${d.fields.len() - fields.len()} fields are left out; name them or end with `..`") }
+    .record(out)
+}
+
+fn Ctx.check_private(mut self, name: tree.Name, d: sema.Adt) !alloc {
+    if name.text.starts_with("_") && d.module != self.module { self.err("NAM_PRIVATE", name.span, "`${name.text}` is private: a name that starts with `_` stays in its file") }
+}
+
+fn variant_list(d: sema.Adt) !alloc -> str {
+    if !d.is_enum || d.variants.is_empty() || d.variants.len() > 12 { return "" }
+    "; it has ${d.variants.map(|v| v.name).join(", ")}"
+}
+
+fn takes_all(p: tir.Pattern) -> bool {
+    match p.kind {
+        .wildcard | .bind(_) => true
+        _ => false
+    }
+}
+
+/// Whether `a` plainly matches all that `b` does.
+fn covers(a: tir.Pattern, b: tir.Pattern) !alloc -> bool {
+    if takes_all(a) { return true }
+    if let .any_of(xs) = b.kind { return xs.all(|x| covers(a, x)) }
+    if let .any_of(xs) = a.kind { return xs.any(|x| covers(x, b)) }
+    match a.kind {
+        .int(_) | .boolean(_) | .text(_) => a.kind == b.kind
+        .variant(i, xs) => if let .variant(j, ys) = b.kind { i == j && cover_all(xs, ys) } else { false }
+        .record(fs) => {
+            let .record(gs) = b.kind else { return false }
+            fs.all(|f| covers(f.pattern, if let .some(g) = gs.find(|g| g.index == f.index) { g.pattern } else { ANYTHING }))
+        }
+        .list(front, back, rest) => if let .list(front2, back2, rest2) = b.kind { rest == rest2 && cover_all(front, front2) && cover_all(back, back2) } else { false }
+        _ => false
+    }
+}
+
+fn cover_all(a: Vec(tir.Pattern), b: Vec(tir.Pattern)) !alloc -> bool {
+    if a.len() != b.len() { return false }
+    for i, x in a { if !covers(x, b[i]) { return false } }
+    true
+}
+
+const MOST_STEPS = 200000
+
+fn Ctx.exhaustive(mut self, ty: i64, rows: Vec(tir.Pattern), span: tree.Span, hint: str) !alloc {
+    if ty == ERR { return }
+    self.match_steps = 0
+    let gap = self.missing([ty], rows.map(|r| [r]))
+    if self.match_steps > MOST_STEPS {
+        self.err("PAT_TOO_COMPLEX", span, "these patterns have too many combinations to check; match in two steps, or end with `_ => ...`")
+        return
+    }
+    if let .some(w) = gap {
+        self.err("PAT_NOT_EXHAUSTIVE", span, if w[0] == "_" { "not every ${self.s.show_type(ty)} is covered; ${hint}" } else { "`${w[0]}` is not covered; ${hint}" })
+    }
+}
+
+/// One way in which a value can be made, for `missing`.
+struct Ctor {
+    name: str
+    payload: Vec(i64) = []
+    /// For lists: all that are longer too, with this many elements looked at from the front.
+    more: bool = false
+    front: i64 = 0
+}
+
+/// A combination of values that no row matches.
+fn Ctx.missing(mut self, tys: Vec(i64), rows: Vec(Vec(tir.Pattern))) !alloc -> Option(Vec(str)) {
+    // A row that asks nothing takes everything.
+    for r in rows { if r.all(|p| takes_all(p)) { return .none } }
+    if tys.is_empty() { return .some([]) }
+    self.match_steps += 1
+    if self.match_steps > MOST_STEPS { return .none }
+    // Alternatives become rows of their own.
+    let flat: Vec(Vec(tir.Pattern)) = []
+    for r in rows { flatten(r, mut flat) }
+    let ctors = if flat.all(|r| takes_all(r[0])) { [] } else { self.ctors(tys[0], flat) }
+    let after = tys[1..tys.len()]
+    if ctors.is_empty() {
+        let left: Vec(Vec(tir.Pattern)) = []
+        for r in flat { if takes_all(r[0]) { left.push(r[1..r.len()]) } }
+        let out = ["_"]
+        out.extend(self.missing(after, left)?)
+        return .some(out)
+    }
+    // The variants that no row names all fare alike: one of them is enough.
+    let is_enum = if let .some(a) = self.s.adt_of(tys[0]) { self.s.adts[a.id].is_enum } else { false }
+    let other = false
+    for i, k in ctors {
+        if is_enum && !flat.any(|r| if let .variant(j, _) = r[0].kind { j == i } else { false }) {
+            if other { continue }
+            other = true
+        }
+        let n = k.payload.len()
+        let sub: Vec(Vec(tir.Pattern)) = []
+        for r in flat {
+            let row: Vec(tir.Pattern) = Vec.filled(n, ANYTHING)
+            match r[0].kind {
+                .wildcard | .bind(_) => {}
+                .boolean(b) => if b != (i == 1) { continue }
+                .variant(j, args) => {
+                    if j != i { continue }
+                    row = args
+                }
+                .record(fs) => for f in fs { row[f.index] = f.pattern }
+                .list(front, back, rest) => {
+                    if if rest { n < front.len() + back.len() } else { n != front.len() } { continue }
+                    for j, x in front { row[j] = x }
+                    for j, x in back { row[n - back.len() + j] = x }
+                }
+                _ => continue
+            }
+            row.extend(r[1..r.len()])
+            sub.push(row)
+        }
+        let sub_types = k.payload
+        sub_types.extend(after)
+        if let .some(w) = self.missing(sub_types, sub) {
+            let out = [k.text(w[0..n])]
+            out.extend(w[n..w.len()])
+            return .some(out)
+        }
+    }
+    .none
+}
+
+fn flatten(row: Vec(tir.Pattern), mut out: Vec(Vec(tir.Pattern))) !alloc {
+    let .any_of(alts) = row[0].kind else {
+        out.push(row)
+        return
+    }
+    for alt in alts {
+        let r = row
+        r[0] = alt
+        flatten(r, mut out)
+    }
+}
+
+/// Every way to make a `ty` that these rows can tell apart; none when there are too many to list.
+fn Ctx.ctors(mut self, ty: i64, rows: Vec(Vec(tir.Pattern))) !alloc -> Vec(Ctor) {
+    if ty == BOOL { return [Ctor { name: "false" }, Ctor { name: "true" }] }
+    let out: Vec(Ctor) = []
+    if let .vec(e) = self.s.types.kind(ty) {
+        // One for each length, and one for all that is longer.
+        let longest = 0
+        let front = 0
+        for r in rows {
+            if let .list(a, b, _) = r[0].kind {
+                longest = max(longest, a.len() + b.len())
+                front = max(front, a.len())
+            }
+        }
+        for n in 0..longest + 2 { out.push(Ctor { name: "[", payload: Vec.filled(n, e), more: n == longest + 1, front }) }
+    }
+    if let .adt(id, args) = self.s.types.kind(ty) {
+        let d = self.s.adts[id]
+        if !d.is_enum { return [Ctor { name: d.name, payload: self.subst_all(d.fields.map(|f| f.ty), args) }] }
+        for v in d.variants { out.push(Ctor { name: "." + v.name, payload: self.subst_all(v.payload, args) }) }
+    }
+    out
+}
+
+fn Ctx.subst_all(mut self, list: Vec(i64), args: Vec(i64)) !alloc -> Vec(i64) {
+    let out: Vec(i64) = []
+    for t in list { out.push(self.s.types.subst(t, args)) }
+    out
+}
+
+fn Ctor.text(self, parts: Vec(str)) !alloc -> str {
+    if self.name != "[" { return if parts.is_empty() { self.name } else { "${self.name}(${parts.join(", ")})" } }
+    if !self.more { return "[${parts.join(", ")}]" }
+    // `..` stands for whatever does not matter around it.
+    let from = self.front
+    let to = self.front
+    while from > 0 && parts[from - 1] == "_" { from -= 1 }
+    while to < parts.len() && parts[to] == "_" { to += 1 }
+    let out = parts[0..from]
+    out.push("..")
+    out.extend(parts[to..parts.len()])
+    "[${out.join(", ")}]"
+}
+
+// ---- places: what can be assigned to
+
+/// The type of a place without reporting anything.
+fn Ctx.place_type(mut self, e: tree.Expr) !alloc -> Option(i64) {
+    match e.kind {
+        .ident(name) => .some(self.f.locals[self.lookup(name)?].ty)
+        .field(o, name) => {
+            let a = self.s.adt_of(self.place_type(o)?)?
+            let i = self.s.adts[a.id].field(name.text)?
+            .some(self.s.types.subst(self.s.adts[a.id].fields[i].ty, a.args))
+        }
+        .index(o, _) => match self.s.types.kind(self.place_type(o)?) {
+            .vec(t) => .some(t)
+            .map(_, v) => .some(v)
+            _ => .none
+        }
+        _ => .none
+    }
+}
+
+fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
+    match e.kind {
+        .ident(name) => {
+            let .some(id) = self.lookup(name) else {
+                if let .some(.constant(_)) = self.s.modules[self.module].names.get(name) { return self.fail("MUT_CONST", e.span, "`${name}` is a constant; copy it first: `let x = ${name}`") }
+                return self.expr(e, HOLE)
+            }
+            let l = self.f.locals[id]
+            if l.kind != .bound_let && l.kind != .param_mut { self.f.locals[id].used = true } // One complaint is enough.
+            self.f.locals[id].written = true
+            if self.in_contract && l.kind != .bound_let { return self.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `${name}`") }
+            match l.kind {
+                .bound_let | .param_mut => node(l.ty, e.span, .local(id))
+                .param => {
+                    self.err_note("MUT_PARAM", e.span, "the parameter `${name}` is read-only; write `mut ${name}: ...` in the signature to change the caller's value, or copy it with `let`", l.span, "it is declared here")
+                    bad(e.span)
+                }
+                .bind => self.fail("MUT_BINDING", e.span, "`${name}` is a read-only view of what was matched or looped over; copy it with `let`, or change it through its owner (`xs[i] = ...`)")
+                .captured => self.fail("MUT_CAPTURED", e.span, "a closure holds a copy of `${name}`, so changing it here would be lost; return the new value, or share a `Mutex`")
+                .result => self.fail("MUT_RESULT", e.span, "`result` is read-only")
+            }
+        }
+        .field(o, name) => {
+            if self.path(o).is_some() { return self.fail("MUT_NOT_A_PLACE", e.span, "this cannot be changed") }
+            // What a `Mutex` guards is shared, so any copy of the mutex leads to it.
+            if name.text == "guarded" && self.s.is_std(self.module) {
+                let obj = self.expr(o, HOLE)
+                if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].name == "Mutex" { return self.field_of(obj, name, e.span) }
+            }
+            let obj = self.place(o)
+            self.field_of(obj, name, e.span)
+        }
+        .index(o, i) => {
+            let obj = self.place(o)
+            if obj.ty == STR { return self.fail("MUT_STR", e.span, "a `str` cannot be changed in place; build a new one") }
+            self.alloc(e.span, "writing into a `Vec` or `HashMap`, which copies it when it is shared")
+            self.index_of(obj, i, e.span)
+        }
+        _ => self.fail("MUT_NOT_A_PLACE", e.span, "only a variable, a field or an element can be changed")
+    }
+}
+
+/// The variable a place belongs to.
+fn root(n: tir.Node) -> Option(i64) {
+    match n.kind {
+        .local(i) => .some(i)
+        .field(o, _) => root(o)
+        .index(o, _) => root(o)
+        _ => .none
+    }
+}
+
+fn Ctx.field_of(mut self, obj: tir.Node, name: tree.Name, span: tree.Span) !alloc -> tir.Node {
+    if obj.ty == ERR { return bad(span) }
+    let text = name.text
+    let .adt(id, args) = self.s.types.kind(obj.ty) else {
+        if self.method(obj.ty, text).is_some() { return self.fail("TYP_METHOD_NOT_CALLED", name.span, "`${text}` is a method; call it: `.${text}()`") }
+        return self.fail("NAM_UNKNOWN_FIELD", name.span, "${self.s.show_type(obj.ty)} has no field `${text}`")
+    }
+    if text == "guarded" && self.s.is_std(self.module) && self.s.adts[id].name == "Mutex" { return node(args[0], span, .cell(obj)) }
+    let .some(i) = self.s.adts[id].field(text) else {
+        let d = self.s.adts[id]
+        if d.methods.contains(text) { return self.fail("TYP_METHOD_NOT_CALLED", name.span, "`${text}` is a method; call it: `.${text}()`") }
+        let shown = self.s.show_type(obj.ty)
+        if id == self.s.option { return self.fail("NAM_UNKNOWN_FIELD", name.span, "${shown} may be empty; look inside first: `if let .some(x) = ...`") }
+        if id == self.s.result { return self.fail("NAM_UNKNOWN_FIELD", name.span, "${shown} may be an error; use `?` or `match` first") }
+        return self.fail("NAM_UNKNOWN_FIELD", name.span, "${shown} has no field `${text}`${closest(d.fields.map(|f| f.name), text)}")
+    }
+    if text.starts_with("_") && self.s.adts[id].module != self.module { return self.fail("NAM_PRIVATE", name.span, "`${text}` is private: a name that starts with `_` stays in its file") }
+    node(self.s.types.subst(self.s.adts[id].fields[i].ty, args), span, .field(obj, i))
+}
+
+/// `; did you mean ...?` for the first name that is almost this one.
+fn closest(names: Vec(str), name: str) !alloc -> str { if let .some(x) = names.find(|x| near(x, name)) { "; did you mean `${x}`?" } else { "" } }
+
+fn near(x: str, y: str) !alloc -> bool {
+    let a = x.lower().bytes()
+    let b = y.lower().bytes()
+    if a.len() > 64 || b.len() > 64 { return false }
+    let row = [0]
+    for j in 0..b.len() { row.push(j + 1) }
+    for i, p in a {
+        let corner = row[0]
+        row[0] = i + 1
+        for j, q in b {
+            let old = row[j + 1]
+            row[j + 1] = min(min(row[j], old) + 1, corner + if p != q { 1 } else { 0 })
+            corner = old
+        }
+    }
+    row[b.len()] <= max(1, min(a.len(), b.len()) / 4)
+}
+
+fn Ctx.index_of(mut self, obj: tir.Node, index: tree.Expr, span: tree.Span) !alloc !panic -> tir.Node {
+    match self.s.types.kind(obj.ty) {
+        .vec(t) => {
+            let i = self.expr(index, I64)
+            if i.ty != I64 && i.ty != ERR && i.ty != NEVER { let _ = self.mismatch(i, I64) }
+            node(t, span, .index(obj, i))
+        }
+        .map(k, v) => node(v, span, .index(obj, self.expect(index, k)))
+        _ => {
+            if obj.ty == ERR { return bad(span) }
+            if obj.ty == STR { return self.fail("TYP_INDEX", span, "a `str` is not indexed by number; use `.byte(i)`, `s[a..b]` or `.chars()`") }
+            self.fail("TYP_INDEX", span, "${self.s.show_type(obj.ty)} cannot be indexed")
+        }
+    }
+}
+
+// ---- names
+
+enum Path {
+    module(i64)
+    adt(i64)
+    /// name, type
+    builtin(str, i64)
+}
+
+/// Whether the expression names a module or a type, not a value.
+fn Ctx.path(mut self, e: tree.Expr) !alloc -> Option(Path) {
+    match e.kind {
+        .ident(name) => {
+            if self.has_local(name) { return .none }
+            if let .some(im) = self.s.modules[self.module].imports.get(name) {
+                self.s.modules[self.module].imports[name].used = true
+                return .some(.module(im.module))
+            }
+            for i, p in self.tparams { if p.name == name { return .some(.builtin(name, self.targs[i])) } }
+            if name == "Self" && self.self_type != HOLE {
+                return .some(if let .some(a) = self.s.adt_of(self.self_type) { .adt(a.id) } else { .builtin(name, self.self_type) })
+            }
+            if let .some(t) = types.primitive(name) { return .some(.builtin(name, t)) }
+            if name == "Vec" || name == "HashMap" { return .some(.builtin(name, HOLE)) }
+            if let .some(.adt(id)) = self.find(name) { .some(.adt(id)) } else { .none }
+        }
+        .field(o, name) => {
+            let .some(.module(m)) = self.path(o) else { return .none }
+            let .some(sym) = self.s.modules[m].names.get(name.text) else { return .none }
+            let .adt(id) = sym else { return .none }
+            if !self.s.is_pub(sym) { self.private(name, m) }
+            .some(.adt(id))
+        }
+        _ => .none
+    }
+}
+
+/// What a name means in this file.
+fn Ctx.find(self, name: str) -> Option(sema.Sym) {
+    if let .some(sym) = self.s.modules[self.module].names.get(name) { .some(sym) } else { self.s.modules[0].names.get(name) }
+}
+
+fn Ctx.private(mut self, name: tree.Name, module: i64) !alloc { self.err("NAM_PRIVATE", name.span, "`${name.text}` is private to `${self.s.modules[module].name}`; put `pub` before it there") }
+
+fn Ctx.symbol(mut self, sym: sema.Sym, span: tree.Span) !alloc !panic -> tir.Node {
+    match sym {
+        .constant(i) => {
+            constant(mut self.s, i, .some(span))
+            node(self.s.consts[i].ty, span, .constant(i))
+        }
+        .func(i) => {
+            let f = self.s.fns[i]
+            let why = if !f.type_params.is_empty() { "is generic" } else if f.takes_any(self.s.types) { "takes a function with `!any` effects" } else if f.is_extern { "is C code" } else { "" }
+            if !why.is_empty() { return self.fail("TYP_GENERIC_VALUE", span, "`${f.full_name}` ${why}, so it cannot be a value; wrap it in a closure") }
+            let ty = self.s.types.get(.func(types.FnKind { params: f.params.map(|p| types.FnParam { ty: p.ty, is_mut: p.is_mut }), effects: f.effects, ret: f.ret }))
+            node(ty, span, .fn_ref(self.instance(i, [])))
+        }
+        .adt(i) => self.fail("NAM_TYPE_AS_VALUE", span, "`${self.s.adts[i].name}` is a type, not a value")
+        .traits(i) => self.fail("NAM_TYPE_AS_VALUE", span, "`${self.s.traits[i].name}` is a trait, not a value")
+    }
+}
+
+fn Ctx.instance(mut self, func: i64, args: Vec(i64)) !alloc -> i64 {
+    for a in args { if self.s.types.mentions(a, .param) || self.s.types.mentions(a, .hole) || self.s.types.mentions(a, .err) { return 0 } }
+    self.s.inst(func, args)
+}
+
+fn Ctx.unknown(mut self, name: str, span: tree.Span) !alloc -> tir.Node { self.fail("NAM_UNKNOWN", span, "there is no `${name}` here${self.unknown_hint(name)}") }
+
+fn Ctx.unknown_hint(self, name: str) !alloc -> str {
+    if self.s.diags.errors > 100 { return "" } // The search is long, and nobody reads on.
+    match name {
+        "null" => return "; there is no null, use `Option` and `.none`"
+        "nil" => return "; there is no nil, use `Option` and `.none`"
+        "None" => return "; write `.none`"
+        "Some" => return "; write `.some(...)`"
+        "Ok" => return "; write `.ok(...)`"
+        "Err" => return "; write `.err(...)`"
+        "println" => return "; write `print(...)`, which ends the line"
+        "eprintln" => return "; write `eprint(...)`"
+        "len" => return "; it is a method: `x.len()`"
+        "String" => return "; text is `str`"
+        "this" => return "; the receiver is `self`"
+        _ => {}
+    }
+    for scope in self.f.scopes { for e in scope { if near(e.name, name) { return "; did you mean `${e.name}`?" } } }
+    let hint = closest(self.s.modules[self.module].names.keys(), name)
+    if !hint.is_empty() { return hint }
+    let known = ["fs", "env", "io", "time", "proc", "math", "rand", "path", "json", "csv", "http", "net", "sqlite", "postgres", "task", "bytes", "log"]
+    if known.contains(name) { "; add `import \"std/${name}\"`" } else { "" }
+}
+
+// ---- expressions
+
+/// Whether the type of a literal like this comes from around it.
+fn needs_context(e: tree.Expr) -> bool {
+    match e.kind {
+        .int(_) | .byte(_) | .float(_) | .dot(_, _) | .lambda(_) => true
+        .neg(x) => needs_context(x)
+        .list(xs) => xs.is_empty() || needs_context(xs[0])
+        .binary(op, _, a, b) => match op {
+            .add | .sub | .mul | .div | .rem | .bit_and | .bit_or | .bit_xor => needs_context(a) && needs_context(b)
+            .shl | .shr => needs_context(a)
+            _ => false
+        }
+        .block(b) => block_needs_context(b)
+        .call(callee, args, _) => if args.is_empty() && let .field(o, _) = callee.kind && let .ident(name) = o.kind { sema.is_upper(name) } else { false }
+        _ => false
+    }
+}
+
+fn block_needs_context(b: tree.Block) -> bool { if b.stmts.is_empty() && let .some(v) = b.value { needs_context(v) } else { false } }
+
+fn negated(value: u64) -> u64 { (~value).wrapping_add(1) }
+
+fn Ctx.int_literal(mut self, value: u64, negative: bool, want: i64, span: tree.Span) !alloc -> tir.Node {
+    if want == F64 {
+        let v = value.to_f64()
+        return node(F64, span, .float(if negative { -v } else { v }))
+    }
+    let ty = if types.is_int(want) { want } else { I64 }
+    let one: u64 = 1
+    let bits = types.bits(ty)
+    let most = if types.is_signed(ty) { (one << (bits - 1)) - if negative { 0 } else { 1 } } else if negative { 0 } else if bits == 64 { ~0 } else { (one << bits) - 1 }
+    if value > most { return self.fail("TYP_LITERAL_RANGE", span, "`${if negative { "-" } else { "" }}${value}` does not fit in ${self.s.show_type(ty)}") }
+    node(ty, span, .int(if negative { negated(value) } else { value }))
+}
+
+fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
+    match e.kind {
+        .int(v) => self.int_literal(v, false, want, e.span)
+        .byte(v) => self.int_literal(v.to_u64(), false, if types.is_number(want) { want } else { types.U8 }, e.span)
+        .float(v) => node(F64, e.span, .float(v))
+        .boolean(v) => node(BOOL, e.span, .boolean(v))
+        .text(v) => node(STR, e.span, .text(v))
+        .interp(parts) => {
+            let out: Vec(tir.Part) = []
+            for p in parts {
+                match p {
+                    .text(t) => out.push(.text(t))
+                    .expr(x) => {
+                        let found = self.settled_expr(x)
+                        let n = self.part(found)
+                        if n.ty == UNIT && !self.is_instance() { self.err("TYP_NO_VALUE", x.span, "there is no value here to show") }
+                        self.need(n.ty, sema.SHOW, x.span, "be shown")
+                        out.push(.node(n))
+                    }
+                }
+            }
+            self.alloc(e.span, "building a string")
+            node(STR, e.span, .interp(out))
+        }
+        .ident(name) => {
+            if let .some(id) = self.lookup(name) {
+                self.f.locals[id].used = true
+                return node(self.f.locals[id].ty, e.span, .local(id))
+            }
+            if let .some(sym) = self.find(name) { return self.symbol(sym, e.span) }
+            if self.s.modules[self.module].imports.contains(name) {
+                self.s.modules[self.module].imports[name].used = true
+                return self.fail("NAM_MODULE_AS_VALUE", e.span, "`${name}` is a module; use something in it: `${name}.name`")
+            }
+            self.unknown(name, e.span)
+        }
+        .field(o, name) => {
+            if let .some(p) = self.path(o) { return self.member(p, name, .none, want, e.span) }
+            let obj = self.expr(o, HOLE)
+            self.field_of(obj, name, e.span)
+        }
+        .index(o, i) => {
+            let obj = self.settled_expr(o)
+            let .range(from, to) = i.kind else { return self.index_of(obj, i, e.span) }
+            if let .vec(_) = self.s.types.kind(obj.ty) {} else if obj.ty != STR && obj.ty != ERR { return self.fail("TYP_INDEX", e.span, "${self.s.show_type(obj.ty)} has no slices") }
+            self.method_call(obj, .none, tree.Name { text: "slice", span: i.span }, [tree.Arg { is_mut: false, expr: from }, tree.Arg { is_mut: false, expr: to }], want, e.span)
+        }
+        .range(_, _) => self.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`")
+        .call(callee, args, tys) => {
+            if tys.is_empty() { return self.call(callee, args, want, e.span) }
+            // The function to be called picks its types up again by where the call is.
+            self.given.push(Given { span: e.span, types: tys })
+            let had = self.s.diags.errors
+            let n = self.call(callee, args, want, e.span)
+            if let .some(g) = self.given.pop() && !g.used && self.s.diags.errors == had { return self.fail("TYP_NOT_GENERIC", e.span, "this call takes no types") }
+            n
+        }
+        .dot(name, args) => self.dot(name, args, want, e.span)
+        .record(p, fields) => self.record(p, fields, want, e.span)
+        .list(xs) => {
+            let elem = if let .vec(t) = self.s.types.kind(want) { t } else { HOLE }
+            if xs.is_empty() { return node(self.s.types.get(.vec(elem)), e.span, .vec_new([])) }
+            let out: Vec(tir.Node) = []
+            for x in xs {
+                let found = self.expect(x, elem)
+                let n = self.part(found)
+                if n.ty != NEVER && self.s.types.mentions(elem, .hole) { elem = n.ty }
+                if n.ty == UNIT { self.err("TYP_NO_VALUE", x.span, "there is no value here") }
+                out.push(n)
+            }
+            for i in 0..out.len() { out[i] = self.settle(out[i], elem) }
+            self.alloc(e.span, "making a `Vec`")
+            node(self.s.types.get(.vec(elem)), e.span, .vec_new(out))
+        }
+        .lambda(l) => self.lambda(l, want, e.span)
+        .neg(x) => {
+            if let .int(v) = x.kind { return self.int_literal(v, true, want, e.span) }
+            let n = self.expr(x, want)
+            if n.ty == ERR { return n }
+            if !types.is_signed(n.ty) && n.ty != F64 { return self.fail("TYP_OPERATOR", e.span, "`-` works on signed numbers, not on ${self.s.show_type(n.ty)}") }
+            node(n.ty, e.span, .neg(n))
+        }
+        .not(x) => {
+            let n = self.expr(x, BOOL)
+            if n.ty != BOOL && n.ty != ERR && n.ty != NEVER { return self.fail("TYP_OPERATOR", e.span, "`!` works on `bool`, not on ${self.s.show_type(n.ty)}") }
+            node(BOOL, e.span, .not(n))
+        }
+        .bit_not(x) => {
+            let n = self.expr(x, want)
+            if n.ty == ERR { return n }
+            if !types.is_int(n.ty) { return self.fail("TYP_OPERATOR", e.span, "`~` works on integers, not on ${self.s.show_type(n.ty)}") }
+            node(n.ty, e.span, .bit_not(n))
+        }
+        .binary(op, at, a, b) => self.binary(op, at, a, b, want, e.span)
+        .attempt(x) => self.attempt(x, want, e.span)
+        .block(b) => self.block(b, want)
+        .choose(conds, then, other) => self.choose(conds, then, other, want, e.span)
+        .matches(subject, arms) => self.matches(subject, arms, want, e.span)
+        .give(v) => self.give(v, e.span)
+        .stop | .next => {
+            let n = self.f.loops.len()
+            if n == 0 { return self.fail("FLW_NO_LOOP", e.span, "there is no loop here${if self.f.in_defer { " that `defer` could leave" } else { "" }}") }
+            if e.kind != .stop { return node(NEVER, e.span, .next) }
+            self.f.loops[n - 1] = true
+            node(NEVER, e.span, .stop)
+        }
+    }
+}
+
+fn Ctx.dot(mut self, name: tree.Name, args: Option(Vec(tree.Arg)), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    if want == ERR {
+        self.look_at(args ?? [], ERR)
+        return bad(span)
+    }
+    if let .some(a) = self.s.adt_of(want) { return self.variant(a.id, name, args, want, span) }
+    if want == HOLE {
+        // `.some(x)` says enough by itself, and so do the others when nothing else is asked for.
+        if args.is_some() && name.text == "some" || args.is_none() && name.text == "none" { return self.variant(self.s.option, name, args, self.s.option_of(HOLE), span) }
+        if args.is_some() && (name.text == "ok" || name.text == "err") { return self.variant(self.s.result, name, args, self.s.result_of(HOLE, HOLE), span) }
+    }
+    // What is inside is still looked at, so that nothing there counts as unused.
+    self.look_at(args ?? [], ERR)
+    if want == HOLE { return self.fail("TYP_CANNOT_INFER", span, "it is not clear which enum `.${name.text}` belongs to; write `SomeEnum.${name.text}`") }
+    self.fail("TYP_MISMATCH", span, "expected ${self.s.show_type(want)}, which has no variant `${name.text}`")
+}
+
+/// Checks arguments of a call that is wrong anyway.
+fn Ctx.look_at(mut self, args: Vec(tree.Arg), want: i64) !alloc !panic { for a in args { let _ = self.expr(a.expr, want) } }
+
+fn Ctx.choose(mut self, conds: Vec(tree.Cond), then_: tree.Block, else_: Option(tree.Expr), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    self.push()
+    let tests = self.conditions(conds)
+    let .some(other_) = else_ else {
+        let then = self.block(then_, UNIT)
+        self.pop()
+        if want != UNIT && want != HOLE && want != ERR { return self.fail("TYP_NO_VALUE", span, "this `if` has no `else`, so it has no value; expected ${self.s.show_type(want)}") }
+        return node(UNIT, span, .choose(tests, then, .none))
+    }
+    let partial = self.s.types.mentions(want, .hole)
+    // `if x { 0 } else { n }`: the 0 is what n is.
+    let first: Option(tir.Node) = if partial && block_needs_context(then_) && !needs_context(other_) { .some(self.expr(other_, want)) } else { .none }
+    let then = self.block(then_, if let .some(x) = first && x.ty != NEVER && x.ty != ERR { x.ty } else { want })
+    self.pop()
+    let other = first ?? self.expect(other_, if partial && then.ty != NEVER && then.ty != ERR { then.ty } else { want })
+    let ty = if then.ty == NEVER { other.ty } else { then.ty }
+    // The first branch may have been vague, such as `.none`.
+    if partial && other.ty != NEVER && self.s.types.mentions(ty, .hole) {
+        ty = other.ty
+        then = self.retype(then, ty)
+    }
+    if !partial && ty != NEVER && ty != ERR { ty = want }
+    if then.ty == ERR || other.ty == ERR { ty = ERR }
+    node(ty, span, .choose(tests, then, .some(other)))
+}
+
+fn Ctx.give(mut self, v: Option(tree.Expr), span: tree.Span) !alloc !panic -> tir.Node {
+    if self.f.in_defer { return self.fail("FLW_IN_DEFER", span, "`defer` cannot leave the function") }
+    if self.f.is_const { return self.fail("FLW_NO_FUNCTION", span, "there is no function to return from") }
+    if let .some(x) = v {
+        if self.f.is_test { return self.fail("FLW_NO_FUNCTION", span, "a test returns nothing") }
+        let n = self.expect(x, self.f.ret)
+        let ret = self.f.ret
+        if ret == HOLE || self.s.types.mentions(ret, .hole) && !self.s.types.mentions(n.ty, .hole) && n.ty != ERR && n.ty != NEVER { self.f.ret = n.ty }
+        return node(NEVER, span, .give(.some(n)))
+    }
+    if self.f.is_test { return node(NEVER, span, .give(.none)) }
+    if self.f.ret == HOLE { self.f.ret = UNIT }
+    if self.f.ret != UNIT && self.f.ret != ERR { return self.fail("TYP_MISMATCH", span, "expected ${self.s.show_type(self.f.ret)} after `return`") }
+    node(NEVER, span, .give(.none))
+}
+
+/// Fills in what was not known about a part when it was checked.
+fn Ctx.settle(mut self, n: tir.Node, ty: i64) !alloc -> tir.Node { if self.s.types.mentions(n.ty, .hole) { self.retype(n, ty) } else { n } }
+
+/// The same node with a type that was filled in later.
+fn Ctx.retype(mut self, n: tir.Node, ty: i64) !alloc -> tir.Node { if n.ty == NEVER || n.ty == ERR { n } else { node(ty, n.span, self.retype_kind(n, ty)) } }
+
+fn Ctx.retype_kind(mut self, n: tir.Node, ty: i64) !alloc -> tir.Kind {
+    match n.kind {
+        .block(stmts, .some(v)) => .block(stmts, .some(self.retype(v, ty)))
+        .choose(conds, then, other) => {
+            let a = self.retype(then, ty)
+            .choose(conds, a, if let .some(x) = other { .some(self.retype(x, ty)) } else { .none })
+        }
+        .matches(subject, arms) => {
+            let out: Vec(tir.Arm) = []
+            for a in arms { out.push(tir.Arm { pattern: a.pattern, guard: a.guard, body: self.retype(a.body, ty) }) }
+            .matches(subject, out)
+        }
+        .coalesce(v, other) => {
+            let value = if v.ty == n.ty { self.retype(v, ty) } else { v }
+            .coalesce(value, self.settle(other, ty))
+        }
+        .vec_new(xs) => {
+            let .vec(t) = self.s.types.kind(ty) else { return n.kind }
+            let out: Vec(tir.Node) = []
+            for x in xs { out.push(self.settle(x, t)) }
+            .vec_new(out)
+        }
+        .struct_new(fs) => {
+            let .adt(id, args) = self.s.types.kind(ty) else { return n.kind }
+            let out: Vec(tir.FieldInit) = []
+            for f in fs { out.push(tir.FieldInit { index: f.index, node: self.settle(f.node, self.s.types.subst(self.s.adts[id].fields[f.index].ty, args)) }) }
+            .struct_new(out)
+        }
+        .enum_new(k, xs) => {
+            let .adt(id, args) = self.s.types.kind(ty) else { return n.kind }
+            let out: Vec(tir.Node) = []
+            for i, x in xs { out.push(self.settle(x, self.s.types.subst(self.s.adts[id].variants[k].payload[i], args))) }
+            .enum_new(k, out)
+        }
+        _ => n.kind
+    }
+}
+
+fn Ctx.need(mut self, ty: i64, bounds: i64, span: tree.Span, what: str) !alloc {
+    if ty == ERR || self.s.satisfies(ty, bounds) { return }
+    if let .param(name, _, _) = self.s.types.kind(ty) {
+        let bound = if bounds & sema.ORD != 0 { "Ord" } else if bounds & sema.HASH != 0 { "Hash" } else if bounds & sema.EQ != 0 { "Eq" } else { "Show" }
+        self.err("TYP_BOUND", span, "`${name}` can be anything, so it may not ${what}; write `<${name}: ${bound}>`")
+        return
+    }
+    self.err("TYP_BOUND", span, "${self.s.show_type(ty)} cannot ${what}: ${self.s.why_not(ty, bounds)}")
+}
+
+fn Ctx.binary(mut self, op: tree.BinOp, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    if op == .both || op == .either {
+        let a = self.expr(l, BOOL)
+        let b = self.expr(r, BOOL)
+        for n in [a, b] { if n.ty != BOOL && n.ty != ERR && n.ty != NEVER { return self.fail("TYP_OPERATOR", n.span, "`${op.text()}` joins `bool`s, not ${self.s.show_type(n.ty)}") } }
+        return node(BOOL, span, if op == .both { .both(a, b) } else { .either(a, b) })
+    }
+    if op == .coalesce { return self.coalesce(at, l, r, want, span) }
+    let shifts = op == .shl || op == .shr
+    let orders = op == .lt || op == .le || op == .gt || op == .ge
+    let hint = if orders || op == .eq || op == .ne { HOLE } else { want }
+    let a = bad(span)
+    let b = a
+    // How far to shift says nothing about what is shifted.
+    if needs_context(l) && !needs_context(r) && !shifts {
+        b = self.expr(r, hint)
+        a = self.expr(l, b.ty)
+    } else {
+        a = self.expr(l, hint)
+        b = self.expr(r, a.ty)
+    }
+    if a.ty == ERR || b.ty == ERR { return bad(span) }
+    if a.ty == NEVER { return self.part(a) }
+    if b.ty == NEVER { return self.part(b) }
+    if a.ty != b.ty && !shifts {
+        if self.s.types.mentions(a.ty, .hole) && assignable(self.s.types, b.ty, a.ty) {
+            a = self.retype(a, b.ty)
+        } else {
+            let x = self.s.show_type(a.ty)
+            let y = self.s.show_type(b.ty)
+            if types.is_number(a.ty) && types.is_number(b.ty) {
+                return self.fail("TYP_MIXED_NUMBERS", at, "`${op.text()}` needs the same type on both sides: ${x} and ${y}; convert one with `.to_${types.NAMES[if b.ty == F64 { F64 } else { a.ty }]}()`")
+            }
+            if op == .add && (a.ty == STR || b.ty == STR) { return self.fail("TYP_OPERATOR", at, "`+` cannot join ${x} and ${y}; write `\"\${a}\${b}\"`") }
+            return self.fail("TYP_OPERATOR", at, "`${op.text()}` needs the same type on both sides, not ${x} and ${y}")
+        }
+    }
+    let ty = a.ty
+    let out = tir.Kind.binary(operator(op), a, b)
+    if op == .eq || op == .ne {
+        if ty == UNIT && !self.is_instance() { return self.fail("TYP_NO_VALUE", span, "there is no value here to compare") }
+        self.need(ty, sema.EQ, at, "be compared")
+        return node(BOOL, span, out)
+    }
+    if orders {
+        self.need(ty, sema.ORD, at, "be ordered")
+        return node(BOOL, span, out)
+    }
+    if op == .add && ty == STR {
+        self.alloc(span, "joining strings")
+        return node(STR, span, out)
+    }
+    if ty == F64 && op != .add && op != .sub && op != .mul && op != .div { return self.fail("TYP_OPERATOR", at, "`${op.text()}` works on integers, not on `f64`") }
+    if !types.is_number(ty) { return self.fail("TYP_OPERATOR", at, "`${op.text()}` works on numbers, not on ${self.s.show_type(ty)}") }
+    if shifts && !types.is_int(b.ty) { return self.fail("TYP_OPERATOR", b.span, "shift by an integer") }
+    node(ty, span, out)
+}
+
+fn Ctx.coalesce(mut self, at: tree.Span, l: tree.Expr, r: tree.Expr, want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    let a = self.expr(l, HOLE)
+    if a.ty == ERR {
+        let _ = self.expr(r, want)
+        return bad(span)
+    }
+    let inner = HOLE
+    if let .some(x) = self.s.adt_of(a.ty) && (x.id == self.s.option || x.id == self.s.result) { inner = x.args[0] } else {
+        return self.fail("TYP_OPERATOR", at, "`??` gives a default for an `Option` or a `Result`, not for ${self.s.show_type(a.ty)}")
+    }
+    // `a ?? b` where b may be missing too.
+    let other = self.expr(r, inner)
+    if other.ty == a.ty && other.ty != inner { return node(a.ty, span, .coalesce(a, other)) }
+    node(if inner == HOLE { other.ty } else { inner }, span, .coalesce(a, self.fit(other, inner)))
+}
+
+fn Ctx.attempt(mut self, x: tree.Expr, want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    // Ask for what the caller wants inside, whatever the error is.
+    let hint = if want == HOLE || want == ERR { HOLE } else if self.args_of(self.f.ret, self.s.option).is_some() { self.s.option_of(want) } else { self.s.result_of(want, HOLE) }
+    let n = self.expr(x, hint)
+    if n.ty == ERR || n.ty == NEVER { return n }
+    let a = self.s.adt_of(n.ty) ?? sema.Owner { id: -1, args: [] }
+    let is_option = a.id == self.s.option
+    if !is_option && a.id != self.s.result { return self.fail("TYP_TRY", span, "`?` works on a `Result` or an `Option`, not on ${self.s.show_type(n.ty)}") }
+    if self.f.in_defer { return self.fail("FLW_IN_DEFER", span, "`defer` cannot leave the function; handle the error here") }
+    if self.f.is_const { return self.fail("FLW_NO_FUNCTION", span, "there is no function to return the error from") }
+    let inner = a.args[0]
+    // In a closure that does not say what it returns, the first `?` decides.
+    if self.s.types.mentions(self.f.ret, .hole) {
+        let says = if is_option { self.s.option_of(HOLE) } else { self.s.result_of(HOLE, a.args[1]) }
+        self.f.ret = self.merged(self.f.ret, says)
+    }
+    let ret = self.f.ret
+    if let .some(r) = self.args_of(ret, self.s.result) && r[1] == HOLE { return self.fail("TYP_CLOSURE_RESULT", span, "say what this closure returns, so `?` knows where the error goes: `|x| -> Result(T, E) { ... }`") }
+    if ret == ERR { return node(inner, span, .attempt(n, .same)) }
+    if is_option {
+        if self.args_of(ret, self.s.option).is_none() { return self.fail("TYP_TRY", span, "`?` on an `Option` needs a function that returns an `Option`; this one returns ${self.s.show_type(ret)}. Use `?? return ...`, or `.ok_or(...)?`") }
+        return node(inner, span, .attempt(n, .option))
+    }
+    let .some(r) = self.args_of(ret, self.s.result) else { return self.fail("TYP_TRY", span, "`?` passes the error on, so the function must return a `Result`; this one returns ${self.s.show_type(ret)}") }
+    let from = a.args[1]
+    let to = r[1]
+    if from == to || from == HOLE || from == ERR || to == ERR { return node(inner, span, .attempt(n, .same)) }
+    if to == self.s.error {
+        if !self.s.satisfies(from, sema.SHOW) { return self.fail("TYP_TRY", span, "${self.s.show_type(from)} cannot become an `Error`: ${self.s.why_not(from, sema.SHOW)}") }
+        self.alloc(span, "turning an error into `Error`")
+        return node(inner, span, .attempt(n, .show))
+    }
+    if let .some(t) = self.s.adt_of(to) {
+        let found = -1
+        let variants = self.s.adts[t.id].variants
+        for i, v in variants {
+            if v.payload.len() != 1 || self.s.types.subst(v.payload[0], t.args) != from { continue }
+            if found >= 0 { return self.fail("TYP_TRY", span, "both `${variants[found].name}` and `${v.name}` hold ${self.s.show_type(from)}; choose with `.map_err(...)`") }
+            found = i
+        }
+        if found >= 0 {
+            self.alloc(span, "wrapping an error")
+            return node(inner, span, .attempt(n, .wrap(found)))
+        }
+    }
+    self.fail("TYP_TRY", span, "the error here is ${self.s.show_type(from)}, but this function's is ${self.s.show_type(to)}; add a variant that holds it, or use `.map_err(...)`")
+}
+
+fn Ctx.matches(mut self, subject: tree.Expr, arms: Vec(tree.Arm), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    let n = self.settled_expr(subject)
+    let out = Vec.filled(arms.len(), tir.Arm { pattern: ANYTHING, guard: .none, body: bad(span) })
+    let partial = self.s.types.mentions(want, .hole)
+    let ty = if partial { NEVER } else { want }
+    let ends = true
+    let failed = false
+    let wrong = false
+    // Arms that are only a literal or `.name` come last, when the others have said what the type is.
+    for late in [false, true] {
+        for i, a in arms {
+            if (partial && needs_context(a.body)) != late { continue }
+            self.push()
+            let had = self.s.diags.errors
+            let pattern = self.pattern(a.pattern, n.ty, .bind)
+            if self.s.diags.errors > had { wrong = true }
+            let guard: Option(tir.Node) = if let .some(g) = a.guard { .some(self.expect(g, BOOL)) } else { .none }
+            let body = self.expect(a.body, if partial && ty != NEVER { ty } else { want })
+            self.pop()
+            if body.ty != NEVER { ends = false }
+            if body.ty == ERR { failed = true }
+            if partial && body.ty != NEVER && body.ty != ERR && (ty == NEVER || self.s.types.mentions(ty, .hole)) { ty = body.ty }
+            out[i] = tir.Arm { pattern, guard, body }
+        }
+    }
+    let rows: Vec(tir.Pattern) = []
+    for i, a in arms {
+        let p = out[i].pattern
+        // A pattern that is wrong counts as one that takes everything.
+        if n.ty != ERR && !wrong && let .some(r) = rows.find(|r| covers(r, p)) {
+            self.err("PAT_UNREACHABLE", a.pattern.span, "an arm above already matches ${if takes_all(r) { "everything" } else { "this" }}")
+        }
+        if a.guard.is_none() { rows.push(p) }
+    }
+    self.exhaustive(n.ty, rows, tree.Span { file: span.file, start: span.start, end: span.start + 5 }, "add an arm for it, or `_ => ...`")
+    if failed { return bad(span) }
+    if partial {
+        for i in 0..out.len() { if self.s.types.mentions(out[i].body.ty, .hole) { out[i].body = self.retype(out[i].body, ty) } }
+    }
+    node(if ends { NEVER } else { ty }, span, .matches(n, out))
+}
+
+/// What two half-known types say together: `Result(i64, _)` and `Result(_, E)` make `Result(i64, E)`.
+fn Ctx.merged(mut self, a: i64, b: i64) !alloc -> i64 {
+    if a == HOLE { return b }
+    if let .adt(id, xs) = self.s.types.kind(a) && let .adt(other, ys) = self.s.types.kind(b) && id == other {
+        let args: Vec(i64) = []
+        for i, x in xs { args.push(self.merged(x, ys[i])) }
+        return self.s.types.get(.adt(id, args))
+    }
+    a
+}
+
+fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    let asked: Option(types.FnKind) = if let .func(f) = self.s.types.kind(want) { .some(f) } else { .none }
+    if asked.is_none() && want != HOLE && want != ERR { return self.fail("TYP_MISMATCH", span, "expected ${self.s.show_type(want)}, found a closure") }
+    if let .some(f) = asked && f.params.len() != l.params.len() { return self.fail("TYP_ARITY", span, "this closure should take ${sema.count(f.params.len(), "parameter")}: ${self.s.show_type(want)}") }
+    let ret = if let .some(t) = l.ret { self.resolve(t) } else if let .some(f) = asked { f.ret } else { HOLE }
+    let loose = ret != HOLE && self.s.types.mentions(ret, .hole)
+    let had = self.s.diags.list.len()
+    let errors = self.s.diags.errors
+    self.outer.push(self.f)
+    self.f = Frame { ret }
+    self.push()
+    let params: Vec(types.FnParam) = []
+    let ids: Vec(i64) = []
+    for i, p in l.params {
+        let name = p.name.text
+        let given = if let .some(f) = asked { f.params[i].ty } else { HOLE }
+        let ty = if let .some(t) = p.ty { self.resolve(t) } else { given }
+        if self.s.types.mentions(ty, .hole) {
+            self.err("TYP_CANNOT_INFER", p.name.span, "the type of `${name}` is not clear; write `|${name}: T|`")
+            ty = ERR
+        }
+        let is_mut = p.is_mut
+        if let .some(f) = asked {
+            is_mut = f.params[i].is_mut
+            if !self.s.types.mentions(given, .hole) && ty != given && ty != ERR && given != ERR { self.err("TYP_MISMATCH", p.name.span, "expected ${self.s.show_type(given)}, found ${self.s.show_type(ty)}") }
+            if is_mut != p.is_mut { self.err("TYP_MUT_MISMATCH", p.name.span, if p.is_mut { "this parameter cannot be `mut`: the caller does not allow changes" } else { "write `mut` before the name: the function is called to change it" }) }
+        }
+        params.push(types.FnParam { ty, is_mut })
+        ids.push(self.declare(name, ty, if is_mut { .param_mut } else { .param }, p.name.span))
+    }
+    let body = self.expect(l.body, ret)
+    self.pop()
+    let f = self.f
+    self.f = self.outer.pop() ?? f
+    if l.ret.is_none() && (loose || ret == HOLE && f.ret != HOLE) {
+        // The body says the rest. With all of it known, look at the body again: what was vague
+        // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
+        let full = if body.ty == NEVER || body.ty == ERR { f.ret } else { self.merged(body.ty, f.ret) }
+        if (ret == HOLE || !self.s.types.mentions(full, .hole)) && full != ERR && full != NEVER {
+            self.s.diags.list.truncate(had)
+            self.s.diags.errors = errors
+            let effects = if let .some(g) = asked { g.effects } else { types.ANY }
+            return self.lambda(l, self.s.types.get(.func(types.FnKind { params, effects, ret: full })), span)
+        }
+    }
+    if ret == HOLE || loose {
+        // One that never comes back gives nothing.
+        ret = if f.ret != HOLE { f.ret } else if body.ty == NEVER { UNIT } else { body.ty }
+        if f.ret != HOLE && body.ty != NEVER && body.ty != ERR && !assignable(self.s.types, body.ty, f.ret) { let _ = self.mismatch(body, f.ret) }
+    }
+    f.ret = ret
+    if !f.captures.is_empty() { self.alloc(span, "making a closure that holds variables") }
+    let ty = self.s.types.get(.func(types.FnKind { params, effects: f.effects, ret }))
+    if body.ty == ERR || self.s.types.mentions(ret, .hole) && self.s.diags.errors != errors { return bad(span) }
+    node(ty, span, .lambda(f.finish("closure", ids, body)))
+}
+
+fn Ctx.record(mut self, p: tree.Expr, inits: Vec(tree.FieldInit), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    let .some(found) = self.path(p) else {
+        for f in inits { let _ = self.expr(f.value, HOLE) }
+        return self.fail("TYP_UNKNOWN", p.span, "there is no struct with this name here")
+    }
+    let .adt(id) = found else { return self.fail("TYP_NOT_A_STRUCT", p.span, "this is not a struct") }
+    let d = self.s.adts[id]
+    if d.is_enum { return self.fail("TYP_NOT_A_STRUCT", p.span, "`${d.name}` is an enum; make a value with `${d.name}.variant(...)`") }
+    let slots = self.args_of(want, id) ?? Vec.filled(d.type_params.len(), HOLE)
+    let out: Vec(tir.FieldInit) = []
+    let whole = true
+    for k, f in inits {
+        let name = f.name
+        let .some(i) = d.field(name.text) else {
+            let _ = self.expr(f.value, HOLE)
+            self.err("NAM_UNKNOWN_FIELD", name.span, "`${d.name}` has no field `${name.text}`${closest(d.fields.map(|x| x.name), name.text)}")
+            continue
+        }
+        for g in inits[0..k] {
+            if g.name.text != name.text { continue }
+            self.err("NAM_DUPLICATE", name.span, "`${name.text}` is given twice")
+            whole = false
+        }
+        self.check_private(name, d)
+        let ty = d.fields[i].ty
+        let v = self.expect(f.value, self.s.types.subst(ty, slots))
+        let n = self.part(v)
+        self.s.types.infer(ty, n.ty, mut slots)
+        out.push(tir.FieldInit { index: i, node: n })
+    }
+    let lacking: Vec(str) = []
+    for i, f in d.fields {
+        if inits.any(|g| g.name.text == f.name) { continue }
+        let .some(e) = f.default else {
+            lacking.push(f.name)
+            continue
+        }
+        // Defaults see the names of the struct's own file.
+        if self.s.open_defaults.contains(e.span) { return self.fail("TYP_ENDLESS", e.span, "the default of `${d.name}.${f.name}` needs itself") }
+        self.s.open_defaults.push(e.span)
+        let v = self.elsewhere(d, slots, e, self.s.types.subst(f.ty, slots))
+        let _ = self.s.open_defaults.pop()
+        out.push(tir.FieldInit { index: i, node: v })
+    }
+    if !lacking.is_empty() { return self.fail("TYP_MISSING_FIELDS", span, "`${d.name}` also needs: ${lacking.join(", ")}") }
+    if !whole { return bad(span) }
+    let ty = self.s.types.get(.adt(id, slots))
+    for k in 0..out.len() { out[k].node = self.settle(out[k].node, self.s.types.subst(d.fields[out[k].index].ty, slots)) }
+    self.settled(node(ty, span, .struct_new(out)))
+}
+
+/// Checks a default, which knows the type parameters and the file of its struct and nothing else.
+fn Ctx.elsewhere(mut self, d: sema.Adt, targs: Vec(i64), e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
+    let module = self.module
+    let tparams = self.tparams
+    let had = self.targs
+    let scopes = self.f.scopes
+    let wall = self.wall
+    self.module = d.module
+    self.tparams = d.type_params
+    self.targs = targs
+    self.f.scopes = []
+    self.wall = self.outer.len()
+    self.push()
+    let n = self.expect(e, want)
+    self.pop()
+    self.module = module
+    self.tparams = tparams
+    self.targs = had
+    self.f.scopes = scopes
+    self.wall = wall
+    n
+}
+
+fn Ctx.variant(mut self, id: i64, name: tree.Name, args: Option(Vec(tree.Arg)), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    let given = args ?? []
+    let .some(i) = self.s.adts[id].variant(name.text) else {
+        self.look_at(given, HOLE)
+        let d = self.s.adts[id]
+        return self.fail("NAM_UNKNOWN_VARIANT", name.span, "`${d.name}` has no ${if d.is_enum { "variant" } else { "function" }} `${name.text}`${variant_list(d)}")
+    }
+    let payload = self.s.adts[id].variants[i].payload
+    let wanted = self.args_of(want, id)
+    // `.ok` is a whole value when all it would hold is `unit`.
+    if given.is_empty() && !payload.is_empty() && let .some(w) = wanted && self.subst_all(payload, w).all(|t| t == UNIT) {
+        return node(want, span, .enum_new(i, payload.map(|_| node(UNIT, span, .nothing))))
+    }
+    if payload.len() != given.len() {
+        self.look_at(given, HOLE)
+        return self.fail("TYP_ARITY", span, "`.${name.text}` holds ${sema.count(payload.len(), "value")}, not ${given.len()}")
+    }
+    let slots = wanted ?? Vec.filled(self.s.adts[id].type_params.len(), HOLE)
+    let out: Vec(tir.Node) = []
+    for k, a in given {
+        if a.is_mut { self.err("TYP_MUT_MISMATCH", a.expr.span, "a variant holds a value; drop the `mut`") }
+        let p = payload[k]
+        let v = self.expect(a.expr, self.s.types.subst(p, slots))
+        let n = self.part(v)
+        self.s.types.infer(p, n.ty, mut slots)
+        if n.ty == UNIT && p != UNIT && self.s.types.subst(p, slots) != UNIT { self.err("TYP_NO_VALUE", a.expr.span, "there is no value here") }
+        out.push(n)
+    }
+    let ty = self.s.types.get(.adt(id, slots))
+    for k, p in payload {
+        let whole = self.s.types.subst(p, slots)
+        out[k] = self.settle(out[k], whole)
+        if self.s.boxed(ty, whole) { self.alloc(span, "a value inside a value of the same type, which lies on the heap") }
+    }
+    node(ty, span, .enum_new(i, out))
+}
+
+// ---- calls
+
+/// `module.name`, `Type.name`, `Enum.variant`, called or not.
+fn Ctx.member(mut self, p: Path, name: tree.Name, args: Option(Vec(tree.Arg)), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    match p {
+        .module(m) => {
+            let .some(sym) = self.s.modules[m].names.get(name.text) else {
+                self.look_at(args ?? [], HOLE)
+                return self.fail("NAM_UNKNOWN", name.span, "`${self.s.modules[m].name}` has no `${name.text}`${closest(self.s.modules[m].names.keys(), name.text)}")
+            }
+            if !self.s.is_pub(sym) { self.private(name, m) }
+            let .some(list) = args else { return self.symbol(sym, name.span) }
+            if let .func(f) = sym { return self.call_fn(f, .none, list, want, name.span, span) }
+            let callee = self.symbol(sym, name.span)
+            self.call_value(callee, list, span)
+        }
+        .adt(id) => {
+            let .some(f) = self.s.adts[id].methods.get(name.text) else { return self.variant(id, name, args, want, span) }
+            if !self.s.fns[f].is_pub && self.s.adts[id].module != self.module { self.private(name, self.s.adts[id].module) }
+            if let .some(list) = args { self.call_fn(f, .none, list, want, name.span, span) } else { self.symbol(.func(f), name.span) }
+        }
+        .builtin(of, _) => {
+            let .some(f) = self.s.core_methods.get("${of}.${name.text}") else {
+                self.look_at(args ?? [], HOLE)
+                return self.fail("NAM_UNKNOWN", name.span, "`${of}` has no `${name.text}`")
+            }
+            if let .some(list) = args { self.call_fn(f, .none, list, want, name.span, span) } else { self.symbol(.func(f), name.span) }
+        }
+    }
+}
+
+fn Ctx.call(mut self, callee: tree.Expr, args: Vec(tree.Arg), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    if let .ident(name) = callee.kind && !self.has_local(name) {
+        match self.find(name) {
+            .some(.func(f)) => return self.call_fn(f, .none, args, want, callee.span, span)
+            .some(.adt(_)) => return self.fail("NAM_TYPE_AS_VALUE", callee.span, "`${name}` is a type; make a value with `${name} { ... }`")
+            .some(_) => {}
+            .none => {
+                self.look_at(args, HOLE)
+                if types.primitive(name).is_some() { return self.fail("NAM_TYPE_AS_VALUE", callee.span, "convert a number with a method: `x.to_${name}()`") }
+                return self.unknown(name, callee.span)
+            }
+        }
+    }
+    if let .field(o, name) = callee.kind {
+        if let .some(p) = self.path(o) { return self.member(p, name, .some(args), want, span) }
+        // The receiver is changed in place when the method says `mut self`.
+        let obj = self.expr(o, self.receiver_hint(name.text, want))
+        return self.method_call(obj, .some(o), name, args, want, span)
+    }
+    let f = self.expr(callee, HOLE)
+    self.call_value(f, args, span)
+}
+
+/// What the caller wants, seen from inside `decode(x).context("...")`.
+fn Ctx.receiver_hint(mut self, name: str, want: i64) !alloc -> i64 {
+    let .some(w) = self.args_of(want, self.s.result) else { return HOLE }
+    if name == "context" || name == "map_err" { return self.s.result_of(w[0], HOLE) }
+    if name == "ok_or" { return self.s.option_of(w[0]) }
+    HOLE
+}
+
+enum Method {
+    func(i64)
+    /// Of a type parameter's trait.
+    of_trait(sema.Fn)
+    /// to, whether it wraps
+    convert(i64, bool)
+}
+
+fn Ctx.method(self, ty: i64, name: str) !alloc -> Option(Method) {
+    if types.is_number(ty) {
+        if let .some(x) = name.strip_prefix("to_") && let .some(to) = types.primitive(x) && types.is_number(to) { return .some(.convert(to, false)) }
+        if let .some(x) = name.strip_prefix("wrap_") && let .some(to) = types.primitive(x) && types.is_int(to) { return .some(.convert(to, true)) }
+    }
+    match self.s.types.kind(ty) {
+        .adt(id, _) => if let .some(f) = self.s.adts[id].methods.get(name) { return .some(.func(f)) }
+        .vec(_) => if let .some(f) = self.s.core_methods.get("Vec.${name}") { return .some(.func(f)) }
+        .map(_, _) => if let .some(f) = self.s.core_methods.get("HashMap.${name}") { return .some(.func(f)) }
+        .param(_, _, bounds) => {
+            for i, t in self.s.traits { if bounds & sema.trait_bit(i) != 0 && let .some(m) = t.methods.find(|m| m.name == name) { return .some(.of_trait(m)) } }
+            return .none
+        }
+        .simple => if let .some(f) = self.s.core_methods.get("${types.NAMES[ty]}.${name}") { return .some(.func(f)) }
+        .func(_) => {}
+    }
+    for im in self.s.impls {
+        if im.target != ty { continue }
+        for i, m in self.s.traits[im.of].methods { if im.methods[i] != 0 && m.name == name { return .some(.func(im.methods[i])) } }
+    }
+    .none
+}
+
+fn Ctx.method_call(mut self, obj: tir.Node, from: Option(tree.Expr), name: tree.Name, args: Vec(tree.Arg), want: i64, span: tree.Span) !alloc !panic -> tir.Node {
+    if obj.ty == ERR || obj.ty == NEVER {
+        self.look_at(args, ERR)
+        return if obj.ty == NEVER { obj } else { bad(span) }
+    }
+    let .some(m) = self.method(obj.ty, name.text) else {
+        if let .some(a) = self.s.adt_of(obj.ty) && self.s.adts[a.id].field(name.text).is_some() {
+            let f = self.field_of(obj, name, name.span)
+            return self.call_value(f, args, span)
+        }
+        self.look_at_plain(args)
+        return self.no_method(obj.ty, name)
+    }
+    match m {
+        .convert(to, wraps) => {
+            if !args.is_empty() { return self.fail("TYP_ARITY", span, "`${name.text}` takes nothing") }
+            node(to, span, .convert(obj, wraps))
+        }
+        .of_trait(t) => {
+            // Only while generic code is checked by itself: with real types it is a plain function.
+            if args.len() + 1 != t.params.len() { return self.fail("TYP_ARITY", span, "`${name.text}` takes ${sema.count(t.params.len() - 1, "argument")}, not ${args.len()}") }
+            if t.params[0].is_mut && let .some(o) = from { let _ = self.place(o) }
+            for i, a in args {
+                let p = t.params[i + 1]
+                let ty = self.s.types.subst(p.ty, [obj.ty])
+                let x = if p.is_mut { self.place(a.expr) } else { self.expr(a.expr, ty) }
+                let n = self.fit(x, ty)
+                self.passed(n, p.ty, t.full_name)
+            }
+            self.add_effects(t.effects, name.span, "`${t.full_name}`")
+            node(self.s.types.subst(t.ret, [obj.ty]), span, .bad)
+        }
+        .func(id) => {
+            if !self.s.fns[id].has_self {
+                let full = self.s.fns[id].full_name
+                return self.fail("TYP_NOT_A_METHOD", name.span, "`${full}` has no `self`; call it on the type: `${full}(...)`")
+            }
+            if !self.s.fns[id].is_pub && self.s.fns[id].module != self.module { self.private(name, self.s.fns[id].module) }
+            if !self.s.fns[id].params[0].is_mut { return self.call_fn(id, .some(obj), args, want, name.span, span) }
+            let .some(o) = from else { return bad(span) }
+            let is_place = match o.kind {
+                .ident(_) | .field(_, _) | .index(_, _) => true
+                _ => false
+            }
+            if !is_place { return self.fail("MUT_NOT_A_PLACE", o.span, "`${name.text}` changes its receiver, but this value would be thrown away; give it a name with `let` first") }
+            let receiver = self.place(o)
+            if receiver.ty == ERR {
+                self.look_at(args, HOLE)
+                return receiver
+            }
+            self.call_fn(id, .some(receiver), args, want, name.span, span)
+        }
+    }
+}
+
+/// Checks arguments whose types nobody asks for, except those that mean nothing without one.
+fn Ctx.look_at_plain(mut self, args: Vec(tree.Arg)) !alloc !panic {
+    for a in args {
+        match a.expr.kind {
+            .lambda(_) | .dot(_, _) => {}
+            _ => { let _ = self.expr(a.expr, HOLE) }
+        }
+    }
+}
+
+fn Ctx.no_method(mut self, ty: i64, name: tree.Name) !alloc -> tir.Node { self.fail("NAM_UNKNOWN_METHOD", name.span, "${self.s.show_type(ty)} has no method `${name.text}`${self.method_hint(ty, name.text)}") }
+
+fn Ctx.method_hint(self, ty: i64, name: str) !alloc -> str {
+    if let .some(a) = self.s.adt_of(ty) {
+        if a.id == self.s.option && self.method(a.args[0], name).is_some() { return "; it may be empty, look inside first: `if let .some(x) = ...`, or `??`" }
+        if a.id == self.s.result && self.method(a.args[0], name).is_some() { return "; it may be an error, use `?` first" }
+        let hint = closest(self.s.adts[a.id].methods.keys(), name)
+        if !hint.is_empty() { return hint }
+    }
+    match name {
+        "to_string" | "to_str" => return "; write `\"\${x}\"`"
+        "unwrap_or" => return "; write `x ?? default`"
+        "clone" | "to_owned" => return "; values are copied by themselves"
+        "length" | "size" | "len_utf8" => return "; it is `len()`"
+        "append" => return "; it is `push(x)`, or `extend(xs)`"
+        "iter" => return "; loop over the value itself, or call `map`, `filter`... on it"
+        "is_some" => return "; write `if let .some(x) = ...`"
+        "as_str" => return "; it is a `str` already"
+        "collect" => return "; `map` and `filter` give a `Vec` already"
+        "push_str" | "push" => return "; write `s += text`"
+        "contains_key" => return "; it is `contains(key)`"
+        "has" => return "; it is `contains(x)`"
+        "min" => return "; write `min(a, b)`"
+        "max" => return "; write `max(a, b)`"
+        "clamp" => return "; write `clamp(x, low, high)`"
+        _ => {}
+    }
+    let prefix = match self.s.types.kind(ty) {
+        .vec(_) => "Vec."
+        .map(_, _) => "HashMap."
+        .simple => types.NAMES[ty] + "."
+        _ => return ""
+    }
+    for key, _ in self.s.core_methods { if let .some(x) = key.strip_prefix(prefix) && near(x, name) { return "; did you mean `${x}`?" } }
+    ""
+}
+
+fn Ctx.call_value(mut self, callee: tir.Node, args: Vec(tree.Arg), span: tree.Span) !alloc !panic -> tir.Node {
+    if callee.ty == ERR {
+        self.look_at(args, ERR)
+        return bad(span)
+    }
+    let .func(f) = self.s.types.kind(callee.ty) else { return self.fail("TYP_NOT_CALLABLE", callee.span, "${self.s.show_type(callee.ty)} cannot be called") }
+    if args.len() != f.params.len() { return self.fail("TYP_ARITY", span, "this takes ${sema.count(f.params.len(), "argument")}, not ${args.len()}: ${self.s.show_type(callee.ty)}") }
+    let out: Vec(tir.Arg) = []
+    for i, a in args { out.push(self.argument(a, f.params[i].ty, f.params[i].is_mut, "this argument")) }
+    self.distinct(out)
+    self.add_effects(f.effects, span, "the function called here")
+    node(f.ret, span, .call_value(callee, out))
+}
+
+fn Ctx.argument(mut self, a: tree.Arg, want: i64, is_mut: bool, name: str) !alloc !panic -> tir.Arg {
+    let span = a.expr.span
+    if is_mut {
+        if !a.is_mut {
+            let _ = self.expr(a.expr, HOLE)
+            self.err_insert("MUT_ARGUMENT", span, "the function changes ${name}; say so at the call: `mut ...`", "mut ")
+            return tir.Arg { node: bad(span), is_mut }
+        }
+        let n = self.place(a.expr)
+        if let .some(r) = root(n) { self.f.locals[r].used = true }
+        // Invariant: the function may write anything of its own type.
+        let same = if self.s.types.mentions(want, .hole) { assignable(self.s.types, n.ty, want) } else { n.ty == want || n.ty == ERR || want == ERR }
+        return tir.Arg { node: if same { n } else { self.mismatch(n, want) }, is_mut }
+    }
+    if a.is_mut { self.err("TYP_MUT_MISMATCH", span, "the function only reads this; drop the `mut`") }
+    let v = self.expect(a.expr, want)
+    let n = self.part(v)
+    if n.ty == UNIT && want != UNIT && want != HOLE && !self.is_instance() { n = self.fail("TYP_NO_VALUE", span, "there is no value here to pass") }
+    tir.Arg { node: n, is_mut }
+}
+
+/// Two arguments of one call may not change the same variable.
+fn Ctx.distinct(mut self, args: Vec(tir.Arg)) !alloc {
+    for i, a in args {
+        if !a.is_mut { continue }
+        let .some(r) = root(a.node) else { continue }
+        for b in args[0..i] {
+            if b.is_mut && root(b.node) == .some(r) { self.err_note("MUT_TWICE", a.node.span, "one call cannot change `${self.f.locals[r].name}` through two arguments", b.node.span, "it is already changed here") }
+        }
+    }
+}
+
+fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg), want: i64, name_span: tree.Span, span: tree.Span) !alloc !panic -> tir.Node {
+    let info = self.s.fns[id]
+    let params = info.params
+    let skip = if receiver.is_some() { 1 } else { 0 }
+    if args.len() + skip != params.len() {
+        self.look_at_plain(args)
+        self.err_note("TYP_ARITY", span, "`${info.full_name}` takes ${sema.count(params.len() - skip, "argument")}, not ${args.len()}", info.decl.name.span, self.s.show_signature(info))
+        return bad(span)
+    }
+    let n = info.type_params.len()
+    let slots = Vec.filled(n, HOLE)
+    if let .some(r) = receiver { self.s.types.infer(params[0].ty, r.ty, mut slots) }
+    for i in 0..self.given.len() {
+        if self.given[i].span != span { continue }
+        // Only the types that the receiver does not tell.
+        let open = slots.filter(|t| t == HOLE).len()
+        self.given[i].used = true
+        let tys = self.given[i].types
+        if tys.len() != open { return self.fail("TYP_ARITY", span, "`${info.full_name}` takes ${sema.count(open, "type")} here, not ${tys.len()}") }
+        let next = 0
+        for k in 0..n {
+            if slots[k] != HOLE { continue }
+            slots[k] = self.resolve(tys[next])
+            next += 1
+        }
+    }
+    let out = Vec.filled(params.len(), tir.Arg { node: bad(span), is_mut: false })
+    if let .some(r) = receiver { out[0] = tir.Arg { node: r, is_mut: params[0].is_mut } }
+    // First what has a type of its own, then the caller's wishes, then literals, then closures.
+    for round in 0..3 {
+        if round == 1 && want != HOLE && want != ERR { self.s.types.infer(info.ret, want, mut slots) }
+        for i, a in args {
+            if turn(a.expr, n) != round { continue }
+            let p = params[i + skip]
+            let x = self.argument(a, self.s.types.subst(p.ty, slots), p.is_mut, "`${p.name}`")
+            self.s.types.infer(p.ty, x.node.ty, mut slots)
+            out[i + skip] = x
+        }
+    }
+    if out.any(|o| o.node.ty == ERR) { return bad(span) }
+    self.distinct(out)
+    for i, p in info.type_params {
+        let t = slots[i]
+        if self.s.types.mentions(t, .hole) { return self.fail("TYP_CANNOT_INFER", span, "it is not clear what `${p.name}` is in `${info.full_name}`; write it: `${info.decl.name.text}<...>(...)`") }
+        if !self.s.satisfies(t, p.bounds) { return self.fail("TYP_BOUND", span, "`${info.full_name}` needs ${self.bound_names(p.bounds)}: ${self.s.why_not(t, p.bounds)}") }
+    }
+    // What came in vague is settled by now.
+    for i, p in params { if self.s.types.mentions(out[i].node.ty, .hole) { out[i].node = self.retype(out[i].node, self.s.types.subst(p.ty, slots)) } }
+    if n > 0 {
+        for i, p in params {
+            if !p.is_mut { continue }
+            let wanted = self.s.types.subst(p.ty, slots)
+            if out[i].node.ty != wanted { return self.mismatch(out[i].node, wanted) }
+        }
+    }
+    self.add_effects(info.effects, name_span, "`${info.full_name}`")
+    if self.s.target.is_wasm() && (info.name == "spawn" || info.name == "_spawn") && self.s.modules[info.module].name == "std/task" && !self.may_spawn() {
+        self.err("TGT_NO_THREADS", name_span, "threads do not work in WebAssembly; `task.spawn` cannot be used here")
+    }
+    for i, p in params { self.passed(out[i].node, p.ty, info.full_name) }
+    let inst = self.instance(id, slots)
+    node(self.s.types.subst(info.ret, slots), span, .call(inst, out))
+}
+
+/// In which round an argument is looked at.
+fn turn(e: tree.Expr, type_params: i64) -> i64 {
+    if type_params == 0 { return 0 }
+    if let .lambda(_) = e.kind { return 2 }
+    if needs_context(e) { 1 } else { 0 }
+}
+
+/// The library's own functions that also work without threads.
+fn Ctx.may_spawn(self) -> bool {
+    let top = if self.outer.len() > self.wall { self.outer[self.wall] } else { self.f }
+    if top.is_test { return self.s.modules[self.module].package != self.s.modules[self.s.root].package }
+    if let .some(f) = top.func && self.s.modules[self.module].name == "std/task" { self.s.fns[f].name == "map" || self.s.fns[f].name == "spawn" } else { false }
+}
+
+/// A function given to a `!any` parameter counts as called here.
+fn Ctx.passed(mut self, n: tir.Node, param: i64, callee: str) !alloc {
+    if let .func(p) = self.s.types.kind(param) && p.effects & types.ANY != 0 && let .func(f) = self.s.types.kind(n.ty) { self.add_effects(f.effects, n.span, "the function given to `${callee}`") }
+}
+
+fn Ctx.bound_names(self, bounds: i64) !alloc -> str {
+    let out: Vec(str) = []
+    if bounds & sema.ORD != 0 { out.push("Ord") }
+    if bounds & sema.HASH != 0 { out.push("Hash") }
+    if bounds & sema.EQ != 0 && bounds & (sema.ORD | sema.HASH) == 0 { out.push("Eq") }
+    if bounds & sema.SHOW != 0 { out.push("Show") }
+    for i, t in self.s.traits { if bounds & sema.trait_bit(i) != 0 { out.push(t.name) } }
+    out.join(" + ")
+}

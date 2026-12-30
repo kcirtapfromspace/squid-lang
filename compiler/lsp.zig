@@ -214,10 +214,9 @@ const Analysis = struct {
         };
         if (found != null) return found;
         const m = x.s.modules[x.module];
-        var it = m.names.valueIterator();
-        while (it.next()) |sym| {
-            const sp = x.s.symSpan(sym.*);
-            if (sp.start <= at and at <= sp.end) return .{ .span = sp, .def = sp, .what = sema.Sema.asUse(sym.*) };
+        for (m.names.values()) |sym| {
+            const sp = x.s.symSpan(sym);
+            if (sp.start <= at and at <= sp.end) return .{ .span = sp, .def = sp, .what = sema.Sema.asUse(sym) };
         }
         for (x.s.fns.items, 0..) |f, i| {
             const sp = f.decl.name.span;
@@ -689,9 +688,8 @@ const Items = struct {
         if (instance) {
             for (d.fields) |f| if (d.module == x.module or f.name[0] != '_') try b.add(f.name, 5);
         } else for (d.variants) |v| try b.add(v.name, 20);
-        var it = d.methods.valueIterator();
-        while (it.next()) |i| {
-            const f = x.s.fns.items[i.*];
+        for (d.methods.values()) |i| {
+            const f = x.s.fns.items[i];
             if (f.has_self == instance and (f.is_pub or f.module == x.module)) try b.add(f.name, 2);
         }
     }

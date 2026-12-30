@@ -550,6 +550,7 @@ const Parser = struct {
         p.header = true;
         defer p.header = save;
         var out: std.ArrayList(ast.Cond) = .empty;
+        var ands: std.ArrayList(Span) = .empty;
         while (true) {
             if (p.eat(.kw_let)) {
                 const pat = try p.pattern_();
@@ -557,13 +558,19 @@ const Parser = struct {
                 try out.append(p.arena, .{ .pattern = pat, .expr = try p.binary(cond_level) });
             } else try out.append(p.arena, .{ .pattern = null, .expr = try p.binary(cond_level) });
             if (p.is(.pipe_pipe)) {
-                if (out.items.len > 1 or out.items[0].pattern != null) return p.fail("PRS_LET_OR", p.here(), "`||` cannot be mixed with `let` conditions; put parentheses around the `||` part", .{});
-                // A plain condition after all: read on with the whole thing on the left.
-                const lhs = out.items[0].expr;
-                const rest = try p.binaryFrom(lhs, 0);
-                out.items[0].expr = rest;
+                for (out.items) |c| if (c.pattern != null) return p.fail("PRS_LET_OR", p.here(), "`||` cannot be mixed with `let` conditions; put parentheses around the `||` part", .{});
+                // Plain conditions after all: read on with all of them on the left.
+                var lhs = out.items[0].expr;
+                var links: u32 = 0;
+                for (out.items[1..], ands.items) |c, at| {
+                    try p.link(&links);
+                    lhs = try p.create(Expr{ .span = lhs.span.to(c.expr.span), .kind = .{ .binary = .{ .op = .and_, .op_span = at, .lhs = lhs, .rhs = c.expr } } });
+                }
+                out.shrinkRetainingCapacity(1);
+                out.items[0].expr = try p.binaryFrom(lhs, 0);
             }
-            if (!p.eat(.amp_amp)) break;
+            if (!p.is(.amp_amp)) break;
+            try ands.append(p.arena, p.span(p.next()));
         }
         return out.items;
     }

@@ -31,7 +31,7 @@ pub const Module = struct {
     name: []const u8,
     ast: ast.Module,
     imports: std.StringArrayHashMapUnmanaged(Import) = .empty,
-    names: std.StringHashMapUnmanaged(Sym) = .empty,
+    names: std.StringArrayHashMapUnmanaged(Sym) = .empty,
 };
 
 pub const Sym = union(enum) { adt: u32, fn_: u32, const_: u32, trait_: u32 };
@@ -58,7 +58,7 @@ pub const Adt = struct {
     type_params: []const TypeParam = &.{},
     fields: []const Field = &.{},
     variants: []const Variant = &.{},
-    methods: std.StringHashMapUnmanaged(u32) = .empty,
+    methods: std.StringArrayHashMapUnmanaged(u32) = .empty,
 
     pub fn variant(a: *const Adt, name: []const u8) ?u32 {
         for (a.variants, 0..) |v, i| if (std.mem.eql(u8, v.name, name)) return @intCast(i);
@@ -133,7 +133,7 @@ pub const Sema = struct {
     inst_index: std.StringHashMapUnmanaged(u32) = .empty,
     tests: std.ArrayList(TestCase) = .empty,
     /// Methods of built-in types, by `Vec.len`.
-    core_methods: std.StringHashMapUnmanaged(u32) = .empty,
+    core_methods: std.StringArrayHashMapUnmanaged(u32) = .empty,
     /// Key types written down, looked at once every type is known.
     /// Defaults being checked right now, to catch one that needs itself.
     open_defaults: std.ArrayList(*const ast.Expr) = .empty,

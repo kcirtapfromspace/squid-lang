@@ -6,6 +6,7 @@ pub fn Target.is_wasm(self) -> bool { self != .native }
 // Effects are bits: number i of NAMES is 1 << i.
 pub const EFFECTS = ["alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time"]
 pub const ALLOC: i64 = 1
+pub const FFI: i64 = 4
 /// `!any`: whatever the callback does. Only a parameter's type can have it.
 pub const ANY: i64 = 32768
 
