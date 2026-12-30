@@ -5,12 +5,20 @@
 /// `{2,5}`; as few as possible with a `?` after it, as in `.*?`. In front of all: `(?i)` ignores the case of a-z,
 /// `(?m)` lets `^ $` match at every line, `(?s)` lets `.` match a line end; `(?is)` is both.
 /// `\d \w \s \b` are about ASCII. `$` is the very end. In a Squid string a `\` is written `\\`.
+
+import "std/task"
+
+/// A compiled pattern. Copies share what they learned about it, also between threads.
 pub struct Regex {
     _code: Vec(Inst)
     _names: Vec(str)
     _prefix: str = ""
     _first: Option(Set) = .none
     _anchored: bool = false
+    /// The longest text that every match has in it somewhere.
+    _needs: str = ""
+    _tree: Node
+    _kept: task.Mutex(Kept)
 }
 
 /// `groups[0]` is the whole match. A group that took no part is `.none`.
@@ -348,7 +356,7 @@ pub fn compile(pattern: str) !alloc -> Result(Regex) {
     let code: Vec(Inst) = []
     emit(mut code, tree)?
     code.push(.done)
-    let out = Regex { _code: code, _names: p.names }
+    let out = Regex { _code: code, _names: p.names, _needs: needed(tree), _tree: tree, _kept: task.Mutex.new(Kept {}) }
     out._anchored = if let .start = code[0] { true } else { false }
     for i in code {
         let .char(c) = i else { break }
@@ -358,6 +366,28 @@ pub fn compile(pattern: str) !alloc -> Result(Regex) {
     let seen = Vec.filled(code.len(), false)
     if out._starts(0, mut seen, mut first) { out._first = .some(first) }
     .ok(out)
+}
+
+fn longer(a: str, b: str) -> str { if b.len() > a.len() { b } else { a } }
+
+fn needed(n: Node) !alloc -> str {
+    match n {
+        .one(.char(c)) => str.from_code(c)
+        .group(_, x) => needed(x)
+        .repeat(x, t) if t.least > 0 => needed(x)
+        .all(xs) => {
+            let best = ""
+            let run = ""
+            for x in xs {
+                if let .one(.char(c)) = x { run += str.from_code(c) } else {
+                    best = longer(longer(best, run), needed(x))
+                    run = ""
+                }
+            }
+            longer(best, run)
+        }
+        _ => ""
+    }
 }
 
 // Adds every character that a match can begin with. False when it can be any, or none at all.
@@ -449,10 +479,14 @@ fn Regex._search(self: Regex, s: str, from: i64, groups: bool) !alloc -> Vec(i64
                     let .some(p) = s.find_from(self._prefix, pos) else { break }
                     pos = p
                 } else if let .some(first) = self._first {
-                    while pos < s.len() {
-                        let c = s.code_at(pos)
-                        if first.has(c) { break }
-                        pos += width(c)
+                    if first.ranges.is_empty() {
+                        while pos < s.len() && !first.has(s.byte(pos).to_u32()) { pos += 1 }
+                    } else {
+                        while pos < s.len() {
+                            let c = s.code_at(pos)
+                            if first.has(c) { break }
+                            pos += width(c)
+                        }
                     }
                     if pos == s.len() { break }
                 }
@@ -480,38 +514,441 @@ fn Regex._search(self: Regex, s: str, from: i64, groups: bool) !alloc -> Vec(i64
             if goes { self._add(mut next, mut look, after, Way { at: w.at + 1, start: w.start, marks: w.marks }) }
         }
         if over { break }
+        let old = now
         now = next
-        next = []
+        next = old
+        next.clear()
         pos = after
     }
     found
 }
 
+// ---- the automaton
+//
+// The simulation above follows every way through the pattern at every character. Which ways are alive depends only on those before and
+// on the character, so each such set becomes a state, made when it is first needed and looked up from then on: a step is then
+// two reads from tables. Going forwards finds where the first match ends, going backwards from there with the pattern turned
+// around finds where it begins. Groups are left to the simulation, which starts at that place.
+//
+// Sets can be many: when they fill their room they are dropped, and when that happens too often the simulation takes over.
+
+/// Which ways are alive between two characters, in the order in which they are preferred. `before` is the kind of the character in
+/// front, for `^ $ \b`; `open` when a match may still begin.
+struct State { ways: Vec(i64), before: i64, open: bool }
+
+struct Auto {
+    code: Vec(Inst)
+    back: bool
+    /// Characters from `edges[i]` up to the next edge are the same to this pattern: they are class `i`. The last class is the end.
+    edges: Vec(u32)
+    /// The class of each byte that is a character, 255 for the others.
+    classes: Vec(u8)
+    /// What `^ $ \b` see in each class. All 0 when the pattern has none of them.
+    kinds: Vec(i64)
+    /// For each state and class: four times the row of the next state, plus 2 when a match ends before this character, plus
+    /// 1 when there is something to look at, as there always is in -1, not known yet.
+    table: Vec(i32) = []
+    states: Vec(State) = []
+    rows: HashMap(State, i64) = HashMap.new()
+    /// The row to begin in, for each kind of the character in front.
+    begins: Vec(i64) = []
+    seen: Vec(i64)
+    turn: i64 = 0
+    held: i64 = 0
+    /// Characters gone through since the room was last cleared, without the search that is going on.
+    steps: i64 = 0
+    /// The pattern begins with `^`: a match begins at once or never.
+    anchored: bool = false
+    /// The pattern begins with a text that `find_from` can look for whenever no match is under way.
+    skips: bool = false
+    failed: bool = false
+}
+
+/// Both directions, kept from one search to the next.
+struct Pair { ahead: Auto, back: Auto }
+
+struct Span { start: i64, end: i64 }
+
+const OTHER = 0
+const WORD = 1
+const LINE_END = 2
+const EDGE = 3
+
+fn kind_of(c: u32) -> i64 {
+    if c == '\n' { LINE_END } else if c < 128 && is_word(c.to_u8()) { WORD } else { OTHER }
+}
+
+fn turned(n: Node) !alloc -> Node {
+    match n {
+        .one(_) => n
+        .all(xs) => {
+            let out = xs.map(|x| turned(x))
+            out.reverse()
+            .all(out)
+        }
+        .either(xs) => .either(xs.map(|x| turned(x)))
+        .group(_, x) => turned(x)
+        .repeat(x, t) => .repeat(turned(x), t)
+    }
+}
+
+// `.none` when the pattern tells too many characters apart.
+fn Auto.new(code: Vec(Inst), back: bool) !alloc -> Option(Auto) {
+    let edges: Vec(u32) = [0]
+    let looks = false
+    for i in code {
+        match i {
+            .char(c) => edges.extend([c, c + 1])
+            .set(s) => {
+                let was = false
+                for c in 0..129 {
+                    let is = if c < 64 { s.low >> c & 1 == 1 } else if c < 128 { s.high >> c - 64 & 1 == 1 } else { false }
+                    if is != was { edges.push(c.to_u32()) }
+                    was = is
+                }
+                for r in s.ranges { edges.extend([r.low, r.high + 1]) }
+            }
+            .not_line_end => edges.extend(['\n', '\n' + 1])
+            .start | .end | .line_start | .line_end | .word_edge(_) => { looks = true }
+            _ => {}
+        }
+    }
+    if looks { edges.extend(['\n', '\n' + 1, '0', '9' + 1, 'A', 'Z' + 1, '_', '_' + 1, 'a', 'z' + 1]) }
+    edges.sort()
+    let kept = 1
+    for i in 1..edges.len() {
+        if edges[i] != edges[kept - 1] {
+            edges[kept] = edges[i]
+            kept += 1
+        }
+    }
+    edges.truncate(kept)
+    if edges.len() > 250 { return .none }
+    let kinds = if looks { edges.map(kind_of) } else { Vec.filled(edges.len(), OTHER) }
+    kinds.push(if looks { EDGE } else { OTHER })
+    let classes = Vec.filled(256, 255.to_u8())
+    let k = 0
+    for c in 0..128 {
+        while k + 1 < edges.len() && edges[k + 1].to_i64() <= c { k += 1 }
+        classes[c] = k.to_u8()
+    }
+    let out = Auto { code, back, edges, classes, kinds, seen: Vec.filled(code.len(), 0) }
+    out.anchored = if let .start = code[0] { !back } else { false }
+    out.skips = if let .char(_) = code[0] { !back && !looks } else { false }
+    out.clear()
+    .some(out)
+}
+
+fn Auto.clear(mut self: Auto) !alloc {
+    self.table.clear()
+    self.states.clear()
+    self.rows.clear()
+    self.begins = Vec.filled(4, -1)
+    self.held = 0
+    self.steps = 0
+    // Row 0 is the state in which nothing can match any more.
+    let _ = self.row(State { ways: [], before: 0, open: false })
+}
+
+fn Auto.row(mut self: Auto, state: State) !alloc -> i64 {
+    if let .some(at) = self.rows.get(state) { return at }
+    let at = self.table.len()
+    for _ in self.kinds { self.table.push(-1) }
+    self.held += state.ways.len() + 1
+    self.states.push(state)
+    self.rows[state] = at
+    at
+}
+
+fn Auto.begin(mut self: Auto, before: i64) !alloc -> i64 {
+    if self.begins[before] < 0 { self.begins[before] = self.row(State { ways: if self.back { [0] } else { [] }, before, open: !self.back }) }
+    self.begins[before]
+}
+
+// As far as the tables lead without anything to look at. Most of the time goes by in here.
+fn glide(table: Vec(i32), classes: Vec(u8), s: str, from: i64, mut row: i64) -> i64 {
+    let at = row
+    let pos = from
+    while pos < s.len() {
+        let class = classes[s.byte(pos).to_i64()]
+        if class == 255 { break }
+        let to = table[at + class.to_i64()]
+        if to & 1 == 1 { break }
+        at = to.to_i64() >> 2
+        pos += 1
+    }
+    row = at
+    pos
+}
+
+fn Auto.class_of(self: Auto, c: u32) -> i64 {
+    let low = 0
+    let high = self.edges.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if self.edges[middle] <= c { low = middle } else { high = middle }
+    }
+    low
+}
+
+// Follows what takes no character, and says whether the end of the pattern was reached. Forwards nothing after that counts,
+// since every other way is less preferred; backwards the longest is wanted.
+fn Auto.follow(mut self: Auto, from: i64, before: i64, after: i64, mut ways: Vec(i64)) !alloc -> bool {
+    let at = from
+    let hit = false
+    while self.seen[at] != self.turn {
+        self.seen[at] = self.turn
+        let on = match self.code[at] {
+            .split(a, b) => {
+                if self.follow(a, before, after, mut ways) {
+                    hit = true
+                    if !self.back { return true }
+                }
+                at = b
+                continue
+            }
+            .jump(to) => {
+                at = to
+                continue
+            }
+            .save(_) => true
+            .start => before == EDGE
+            .end => after == EDGE
+            .line_start => before == EDGE || before == LINE_END
+            .line_end => after == EDGE || after == LINE_END
+            .word_edge(wanted) => ((before == WORD) != (after == WORD)) == wanted
+            .done => return true
+            _ => {
+                ways.push(at)
+                false
+            }
+        }
+        if !on { return hit }
+        at += 1
+    }
+    hit
+}
+
+// What the table says for this state and class, worked out now. `gone`: how far this search is.
+fn Auto.learn(mut self: Auto, row: i64, class: i64, gone: i64) !alloc -> i64 {
+    let state = self.states[row / self.kinds.len()]
+    let next = self.kinds[class]
+    let before = if self.back { next } else { state.before }
+    let after = if self.back { state.before } else { next }
+    let ways: Vec(i64) = []
+    let hit = false
+    self.turn += 1
+    for at in state.ways {
+        if self.follow(at, before, after, mut ways) {
+            hit = true
+            if !self.back { break }
+        }
+    }
+    if state.open && !hit { hit = self.follow(0, before, after, mut ways) }
+    let then = State { ways: [], before: next, open: state.open && !hit && !self.anchored }
+    if class < self.edges.len() {
+        let c = self.edges[class]
+        for at in ways {
+            let goes = match self.code[at] {
+                .char(x) => x == c
+                .set(x) => x.has(c)
+                .not_line_end => c != '\n'
+                _ => true
+            }
+            if goes { then.ways.push(at + 1) }
+        }
+    } else { then.open = false }
+    if self.back { then.ways.sort() }
+    // Nothing is looked for any more, so what was in front does not matter.
+    if then.ways.is_empty() && !then.open { then.before = 0 }
+    let full = self.table.len() > 100000 || self.held > 100000
+    if full {
+        // Good states are used many times each. If these were not, the simulation is as fast.
+        if self.steps + gone < 20 * self.states.len() { self.failed = true }
+        self.clear()
+        self.steps = -gone
+    }
+    let to = self.row(then)
+    let idle = self.skips && then.open && then.ways.is_empty()
+    let code = 4 * to + (if hit { 3 } else if to == 0 || idle { 1 } else { 0 })
+    if !full { self.table[row + class] = code.to_i32() }
+    code
+}
+
+// Where the first match from `from` on ends, or that there is one when `any`. -1 for none.
+fn Auto.ahead(mut self: Auto, s: str, from: i64, prefix: str, any: bool) !alloc -> i64 {
+    let looks = self.kinds[self.edges.len()] == EDGE
+    let last = -1
+    let pos = from
+    let row = self.begin(if !looks { OTHER } else if from == 0 { EDGE } else { kind_of(s.byte(from - 1).to_u32()) })
+    defer { self.steps += pos - from }
+    if self.skips { pos = s.find_from(prefix, from) ?? return -1 }
+    while true {
+        pos = glide(self.table, self.classes, s, pos, mut row)
+        let over = pos >= s.len()
+        let class = self.edges.len()
+        let next = pos + 1
+        if !over {
+            class = self.classes[s.byte(pos).to_i64()].to_i64()
+            if class == 255 {
+                let c = s.code_at(pos)
+                class = self.class_of(c)
+                next = pos + width(c)
+            }
+        }
+        let to = self.table[row + class].to_i64()
+        if to & 1 == 1 {
+            if to < 0 {
+                to = self.learn(row, class, pos - from)
+                if self.failed { return -1 }
+            }
+            if to & 2 == 2 {
+                last = pos
+                if any { return pos }
+            }
+            if to >> 2 == 0 { return last }
+            if to & 3 == 1 && !over {
+                row = to >> 2
+                pos = s.find_from(prefix, next) ?? return -1
+                continue
+            }
+        }
+        if over { return last }
+        row = to >> 2
+        pos = next
+    }
+}
+
+// Where the match that ends at `end` begins, not before `low`.
+fn Auto.behind(mut self: Auto, s: str, end: i64, low: i64) !alloc -> i64 {
+    let looks = self.kinds[self.edges.len()] == EDGE
+    let last = -1
+    let pos = end
+    defer { self.steps += end - pos }
+    let row = self.begin(if !looks { OTHER } else if end == s.len() { EDGE } else { kind_of(s.code_at(end)) })
+    while true {
+        let class = self.edges.len()
+        let next = pos - 1
+        if pos > 0 {
+            class = self.classes[s.byte(next).to_i64()].to_i64()
+            if class == 255 {
+                while s.byte(next) & 0xC0 == 0x80 { next -= 1 }
+                class = self.class_of(s.code_at(next))
+            }
+        }
+        let to = self.table[row + class].to_i64()
+        if to & 1 == 1 {
+            if to < 0 {
+                to = self.learn(row, class, end - pos)
+                if self.failed { return -1 }
+            }
+            if to & 2 == 2 { last = pos }
+            if to >> 2 == 0 { return last }
+        }
+        if pos <= low { return last }
+        row = to >> 2
+        pos = next
+    }
+}
+
+/// How the automaton is kept between searches. Copies of a `Regex` share it, and each search takes one for itself.
+struct Kept { free: Vec(Vec(Pair)) = [], cold: i64 = 0 }
+
+// An automaton to search `n` bytes with, or none when that is not worth building one yet. Remembering it changes no result.
+trusted fn Regex._take(self: Regex, n: i64) !alloc -> Vec(Pair) {
+    let build = false
+    let one = self._kept.with(|mut k| {
+        k.cold += n
+        k.free.pop() ?? []
+    })
+    if one.is_empty() { build = self._kept.with(|mut k| k.cold) >= 400 }
+    if build {
+        let code: Vec(Inst) = []
+        if let .ok(_) = emit(mut code, turned(self._tree)) {
+            code.push(.done)
+            if let .some(ahead) = Auto.new(self._code, false) && let .some(back) = Auto.new(code, true) { one.push(Pair { ahead, back }) }
+        }
+    }
+    one
+}
+
+trusted fn Regex._keep(self: Regex, one: Vec(Pair)) !alloc {
+    if !one.is_empty() { self._kept.with(|mut k| { if k.free.len() < 16 { k.free.push(one) } }) }
+}
+
+// The first match from `from` on. An automaton that failed is dropped.
+fn Regex._next(self: Regex, mut one: Vec(Pair), s: str, from: i64) !alloc -> Option(Span) {
+    if from < 0 || from > s.len() || !self._needs.is_empty() && s.find_from(self._needs, from).is_none() { return .none }
+    if !one.is_empty() {
+        let end = one[0].ahead.ahead(s, from, self._prefix, false)
+        let start = if end < 0 { end } else { one[0].back.behind(s, end, from) }
+        if !one[0].ahead.failed && !one[0].back.failed { return if start < 0 { .none } else { .some(Span { start, end }) } }
+        one.clear()
+    }
+    let m = self._search(s, from, false)
+    if m.is_empty() { .none } else { .some(Span { start: m[0], end: m[1] }) }
+}
+
+// The match that was found, with its groups.
+fn Regex._match(self: Regex, s: str, at: Span) !alloc -> Match {
+    if self._names.len() > 1 { return self._marked(s, self._search(s, at.start, true)) }
+    let text = s[at.start..at.end]
+    Match { start: at.start, end: at.end, text, groups: [.some(text)], _names: self._names }
+}
+
+fn Regex._marked(self: Regex, s: str, marks: Vec(i64)) !alloc -> Match {
+    let groups: Vec(Option(str)) = []
+    for i in 0..self._names.len() { groups.push(if marks[2 * i + 1] < 0 { .none } else { .some(s[marks[2 * i]..marks[2 * i + 1]]) }) }
+    Match { start: marks[0], end: marks[1], text: s[marks[0]..marks[1]], groups, _names: self._names }
+}
+
+// Where to go on. An empty match must not be found again.
+fn advance(s: str, start: i64, end: i64) -> i64 {
+    if end > start { end } else if end < s.len() { end + width(s.code_at(end)) } else { end + 1 }
+}
+
 /// Whether it matches anywhere in the text. For the whole text, write `^...$`.
-pub fn Regex.matches(self: Regex, s: str) !alloc -> bool { !self._search(s, 0, false).is_empty() }
+pub fn Regex.matches(self: Regex, s: str) !alloc -> bool {
+    if !self._needs.is_empty() && !s.contains(self._needs) { return false }
+    let one = self._take(s.len())
+    if !one.is_empty() {
+        let at = one[0].ahead.ahead(s, 0, self._prefix, true)
+        if !one[0].ahead.failed {
+            self._keep(one)
+            return at >= 0
+        }
+    }
+    !self._search(s, 0, false).is_empty()
+}
 
 /// The first match.
 pub fn Regex.find(self: Regex, s: str) !alloc -> Option(Match) { self.find_from(s, 0) }
 
 /// The first match that begins at byte `from` or later.
 pub fn Regex.find_from(self: Regex, s: str, from: i64) !alloc -> Option(Match) {
-    let marks = self._search(s, from, true)
-    if marks.is_empty() { return .none }
-    let groups: Vec(Option(str)) = []
-    for i in 0..self._names.len() { groups.push(if marks[2 * i + 1] < 0 { .none } else { .some(s[marks[2 * i]..marks[2 * i + 1]]) }) }
-    .some(Match { start: marks[0], end: marks[1], text: s[marks[0]..marks[1]], groups, _names: self._names })
+    // With `^` in front the simulation has only one place to try, and it finds the groups as well.
+    if self._anchored && self._names.len() > 1 {
+        let marks = self._search(s, from, true)
+        return if marks.is_empty() { .none } else { .some(self._marked(s, marks)) }
+    }
+    let one = self._take(s.len() - from)
+    let at = self._next(mut one, s, from)
+    self._keep(one)
+    .some(self._match(s, at?))
 }
 
 /// Every match, from left to right, without overlaps.
-pub fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(Match) {
-    let out: Vec(Match) = []
+pub fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(Match) { self._all(s).map(|at| self._match(s, at)) }
+
+fn Regex._all(self: Regex, s: str) !alloc -> Vec(Span) {
+    let out: Vec(Span) = []
+    let one = self._take(s.len())
     let from = 0
-    while from <= s.len() {
-        let .some(m) = self.find_from(s, from) else { break }
-        // An empty match must not be found again.
-        from = if m.end > m.start { m.end } else if m.end < s.len() { m.end + width(s.code_at(m.end)) } else { m.end + 1 }
-        out.push(m)
+    while let .some(at) = self._next(mut one, s, from) {
+        out.push(at)
+        from = advance(s, at.start, at.end)
     }
+    self._keep(one)
     out
 }
 
@@ -519,16 +956,26 @@ pub fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(Match) {
 pub fn Regex.replace_with(self: Regex, s: str, f: fn(Match) !any -> str) !alloc -> str {
     let out = ""
     let from = 0
-    for m in self.find_all(s) {
-        out += s[from..m.start]
-        out += f(m)
-        from = m.end
+    for at in self._all(s) {
+        out += s[from..at.start]
+        out += f(self._match(s, at))
+        from = at.end
     }
     out + s[from..s.len()]
 }
 
 /// `$1` to `$9` in `with` stand for the groups, `$0` for the match and `$$` for a dollar.
 pub fn Regex.replace(self: Regex, s: str, with: str) !alloc -> str {
+    if !with.contains("$") {
+        let out = ""
+        let from = 0
+        for at in self._all(s) {
+            out += s[from..at.start]
+            out += with
+            from = at.end
+        }
+        return out + s[from..s.len()]
+    }
     let parts = with.split("$")
     self.replace_with(s, |m| {
         let out = parts[0]
@@ -552,9 +999,9 @@ pub fn Regex.replace(self: Regex, s: str, with: str) !alloc -> str {
 pub fn Regex.split(self: Regex, s: str) !alloc -> Vec(str) {
     let out: Vec(str) = []
     let from = 0
-    for m in self.find_all(s) {
-        out.push(s[from..m.start])
-        from = m.end
+    for at in self._all(s) {
+        out.push(s[from..at.start])
+        from = at.end
     }
     out.push(s[from..s.len()])
     out
@@ -614,4 +1061,56 @@ test "no pattern takes forever" {
     assert(!compile("(a*)*(a*)*b")?.matches("a".repeat(n)))
     assert(compile("(a?){30}a{30}")?.matches("a".repeat(30)))
     assert(!compile("(x+x+)+y")?.matches("x".repeat(n)))
+}
+
+test "block boundaries and preference" {
+    for i in 0..4 {
+        let pad = "🦑".repeat(1024) + "x".repeat(i)
+        let text = pad + "abca"
+        assert_eq(compile("abc|a|b")?.replace(text, "!"), pad + "!!")
+        assert_eq(compile("a|abc|b")?.replace(text, "!"), pad + "!!c!")
+        assert_eq(compile("bc|abc")?.split(text), [pad, "a"])
+        assert_eq(compile("(x){0}[a]+")?.find_all(text)[0].groups.len(), 2)
+    }
+}
+
+test "more states than there is room for" {
+    let text = ""
+    for i in 0..60000 { text += if i * i % 1000003 % 2 == 0 { "a" } else { "b" } }
+    for n in [8, 20, 40] {
+        assert(compile("(a|b)*a(a|b){${n}}")?.matches(text))
+        assert(!compile("(a|b)*a(a|b){${n}}[cd]")?.matches(text))
+    }
+}
+
+test "threads share a pattern" {
+    let re = compile("\\b(\\w+)-(\\d+)\\b")?
+    let found = task.map([1, 2, 3, 4, 5, 6, 7, 8], |k| {
+        let n = 0
+        for i in 0..300 { if let .some(m) = re.find("x ab-${i * k}, é") && m.groups[2] == .some("${i * k}") { n += 1 } }
+        n
+    })
+    assert_eq(found, Vec.filled(8, 300))
+}
+
+test "one search after another" {
+    let re = compile("(?m)^#+ .+$")?
+    for i in 0..40 {
+        let text = "é\n".repeat(i) + "## one\nno\n# two é\n"
+        assert_eq(re.find_all(text).map(|m| m.start), [3 * i, 3 * i + 10])
+        assert_eq(re.find_from(text, 3 * i + 1).map(|m| m.text), .some("# two é"))
+        assert(!re.matches("no # one"))
+    }
+}
+
+test "byte scans leave complete characters between matches" {
+    let pad = "🦑".repeat(20)
+    assert_eq(compile("<[^>]*>")?.replace(pad + "<é><><", "!"), pad + "!!<")
+    assert_eq(compile("[|][^|]+[|]")?.split(pad + "||é|||"), [pad + "|", "||"])
+    assert_eq(compile(">.*\\n|\\n")?.replace(pad + ">ab\n\n>cd", ""), pad + ">cd")
+    assert_eq(compile("[a-z]+")?.replace(pad + "éabc🦑def", "."), pad + "é.🦑.")
+    for n in [62, 63] {
+        let p = "[ab]" + "a".repeat(n)
+        assert_eq(compile(p)?.replace(pad + "b" + "a".repeat(n), "!"), pad + "!")
+    }
 }
