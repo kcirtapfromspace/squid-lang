@@ -45,6 +45,9 @@ pub fn Heap.pop<T>(mut self: Heap(T)) !alloc -> Option(T) {
     .some(result)
 }
 
+/// Puts `x` at `start` or below. The gap goes down to a leaf along the smaller children, and `x` moves up from there: an
+/// element that was last belongs near the bottom, and this way costs one comparison a level and not two. It passes
+/// its equals on the way up, so everything ends where it would on the way down.
 fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
     let n = self.len()
     let i = start
@@ -53,9 +56,16 @@ fn Heap.down<T>(mut self: Heap(T), start: i64, x: T) !alloc {
     {
         let j = i * 2 + 1
         if j + 1 < n && (self._before)(self._xs[j + 1], self._xs[j]) { j += 1 }
-        if !(self._before)(self._xs[j], x) { break }
         self._xs[i] = self._xs[j]
         i = j
+    }
+    while i > start
+        invariant 0 <= i && i < n
+    {
+        let p = (i - 1) / 2
+        if (self._before)(self._xs[p], x) { break }
+        self._xs[i] = self._xs[p]
+        i = p
     }
     self._xs[i] = x
 }

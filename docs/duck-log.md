@@ -19246,3 +19246,25 @@ The user: "work on getting comparable speed". Claude took the trees and the maps
   A decimal with at most 19 digits is one product with a power of ten; if the product comes within two units of a rounding limit, the exact
   parser decides. 960,000 decimals, most of them next to such a limit, agree with Python's.
 - The scanner counts what a list or an object holds, so each gets one block of the right size.
+
+**A held-out set.** The sixteen programs of the speed trial are the ones we had worked on, so a good mean over them says little. Twelve
+new pairs (`evals/heldout/`) were written without a look at the compiler and committed before anything was timed. The first run, blind, stays
+in `evals/results/heldout-blind.json`: Squid took 1.21 times as long as Rust with the published compiler and 1.19 times with that day's. The
+other set said 0.94 at that moment. So a part of what we had gained was gained for those sixteen. What the twelve showed:
+
+- `c[i][j]` looked up row `i` at every step. A loop that changes neither `c` as a whole nor `i` now keeps the row's length and address, as it does
+  for lists with a name. Whether row `i` exists is asked when an element is wanted, since the loop may not get there; the message and its
+  place stay the same. The first write makes the row the loop's own and refreshes every other row it knows, which may be the same one. `matmul`:
+  160 ms before, 51 after.
+- `for x in [a, b, c]` allocated a list. Nobody can keep a list without a name, so its elements lie on the stack, up to sixteen of them.
+- `-O3` instead of `-O2` for release builds: a tenth more build time, 0 to 16 KB more for small programs, `matmul` 30 ms.
+- Codex, in the library: `get` and `remove` search once and `remove` needs no list for what it hands back (`lru` 123 ms before, 90 after);
+  the heap moves a gap and does not swap; records up to 64 bytes are sorted in place.
+- The heap's gap now goes down to a leaf and the element comes up from there. One comparison a level and not two, and the same layout as
+  before because the element passes its equals. A tenth fewer instructions in `dijkstra`, hardly fewer cycles: what is left there is the call to
+  the comparison, which C cannot see through because the heap holds it.
+- **Not solved:** `fold` that collects into a map copies the map at each step, because `fold` still holds the total (`wordfreq-structs`, twice Rust's
+  time). It would need parameters that are given away. The guide says so and shows the loop.
+
+Codex's service refused to review these changes to the compiler: its filter took the words about memory for a matter of security. A second Claude
+without this conversation reviews them instead.
