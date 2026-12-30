@@ -14,7 +14,7 @@ byte for byte.
 
 ## What stayed from v0
 
-- Zig as the host language, braces, one formatter, stable JSON diagnostics, `requires`/`ensures`,
+- Zig as the host language (since 2026-12-29 there is a second compiler, in Squid; see below), braces, one formatter, stable JSON diagnostics, `requires`/`ensures`,
   `Option`/`Result`, no null, no exceptions, generics by monomorphization, `Vec(T)` type syntax.
 
 ## What changed, and why
@@ -149,5 +149,12 @@ that the compiler says so instead of running out of stack.
 
 ## Left out on purpose
 
-Async, services with handlers (Blood's `provide`), a package registry, Windows, self-hosting, tuples,
+Async, services with handlers (Blood's `provide`), a package registry, Windows, tuples,
 operator overloading, macros, inheritance.
+
+## The compiler in Squid
+
+Self-hosting stood in the list above until 2026-12-29, when the user asked for it. `self/` is the compiler
+again, in Squid, and it compiles itself. The Zig compiler stays: it is what everything starts from, and it is
+the referee. Both must give the same messages and the same C, byte for byte, for every program
+(`tests/self.py`). So a change to the language is made twice, and a mistake in one of the two shows.

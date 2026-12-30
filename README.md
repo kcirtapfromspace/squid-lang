@@ -46,6 +46,9 @@ git clone https://github.com/kcirtapfromspace/squid-lang && cd squid-lang
 zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
+The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
+the same C for every program.
+
 `squidc` itself needs only a C compiler (`cc`, or `$SQUID_CC`). Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are
 `libcurl4-openssl-dev libsqlite3-dev zlib1g-dev`. `std/postgres` needs libpq (`brew install libpq`,

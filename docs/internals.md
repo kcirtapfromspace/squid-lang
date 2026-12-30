@@ -10,6 +10,30 @@ of it `static` where possible.
 `check.zig` checks a generic function once by itself, for its errors, and once for each set of types it is
 used with. The second pass makes the typed tree, so the backend never sees a type parameter.
 
+## The same in Squid
+
+`self/src/` has one file for each of those, with the same functions in the same order and nearly the same names,
+so that the two can be read side by side. What is different:
+
+- A pointer into the tree is a value. Copies are counted, so handing out a subtree costs one addition.
+- Zig's checker, constants and backend share a `*Sema`. Here one of them has it at a time: `s.take()` moves the
+  tables into a checker (`Ctx`), and they go back when it is done. That keeps every buffer at one holder, or each
+  `push` would copy it.
+- `self/pack.sq` writes the library, the runtime and the guide into `src/library.sq`, as Zig's `@embedFile` does.
+  That file is generated and not in the repository.
+
+```sh
+squidc run self/pack.sq            # from the root of the repository
+squidc build self -o squidc2       # squidc2 can do the same again
+python3 tests/self.py              # all of what is said below; `compare`, `proof` or `suites` for a part
+```
+
+`compare` runs both compilers over every program and package in the repository, good and broken ones, and wants
+the same bytes: diagnostics as text and as JSON, and the C. Types are numbered in the order in which they are first
+asked for, and the numbers are in the C, so equal C means that both went the same way through the program. `proof`
+builds the compiler with itself twice; the second and the third must write the same C. `suites` runs the tests
+below with the compiler that built itself.
+
 ## Memory in the generated code
 
 `codegen.zig` begins with the rule: every value is either *borrowed*, when someone else holds the count, or
@@ -161,6 +185,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `flow.py` | random programs about order: early exits, `defer`, `?`, `&&`, `match` inside other expressions |
 | `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
+| `self.py` | the compiler in Squid against the one in Zig, and against itself |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |

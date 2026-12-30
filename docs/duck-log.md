@@ -18935,3 +18935,54 @@ docs/internals.md had promised more, and does not any more.
 On the final code all suites pass on the Mac and on Linux, with clang and gcc, except that the server's speed test missed
 its minimum while another program used every processor. On the quiet Mac that test passes. Old and new in turns gave
 103,000 and 187,000 requests a second before, 115,000 and 170,000 after: no difference beyond the scatter.
+
+## v1, Round 7: the compiler in Squid (2026-12-29)
+
+The user: "build the squid compiler (have gemini and codex help)". That overrides the line in `SQUID.md` that left
+self-hosting out.
+
+### The plan
+
+A port, not a new design. The Zig compiler stays and is the referee: same messages, same C, byte for byte. Types are
+numbered in the order in which they are first asked for, and the numbers are in the C, so the comparison sees more than
+the result; it sees whether both went the same way. File by file, each with an owner:
+
+| Who | What | Lines |
+| --- | --- | ---: |
+| Claude | types and typed tree, declarations, checker, constants | 3,680 |
+| Codex | lexer, parser, reports, formatter; driver, packages, packer, `tests/self.py` | 3,050 |
+| Gemini | the C backend | 2,690 |
+
+Each worked in a clone of its own with a brief of a page and the same list of what bites in Squid.
+
+### What came out
+
+| Compared | Same |
+| --- | --- |
+| every program and package in the repository: text, JSON, C | 124 of 124 |
+| broken programs (random damage to good ones), messages | 15,999 of 16,000; the last needed a loader the trial did not have |
+| good programs with random changes, messages and C | 4,600 of 4,600; 1,404 gave C |
+| programs that `fuzz.py` and `flow.py` write, C | 800 of 800 |
+
+Built by the Zig compiler, then by itself, then by that: the second and the third wrote the same 4,074,147 bytes of C, and
+the programs were the same too. `run`, `std`, `cli`, `docs`, `regex`, `fuzz`, `flow`, `http_stress`, `ws` and `postgres` pass with it.
+
+It takes 26 ms to check itself, where the Zig compiler (ReleaseSafe) takes 18; 43 and 31 to write its C, with 47 MB and 63.
+`doc`, `lsp`, `profile` and the WebAssembly targets are still to come.
+
+### What the port found in the first compiler
+
+- `if a && b || c` was refused, with a message about `let` that made no sense there. Nobody had written such a condition in
+  10,000 lines of Squid; the port did within a day.
+- Types that hold each other through a payload came out in an order that C does not take. Found by Codex twice, in two jobs.
+- Hints for unknown names followed the order of a hash map. The Squid compiler goes in order of declaration, and now Zig does too.
+- `std/proc` could not start a program in place of the running one. `proc.replace` does.
+
+### What we take from it
+
+- **A referee is worth more than a review.** Gemini's 2,676 lines were right for 121 of 124 programs at the first run, and the
+  other three were a fix made after its copy was taken. We know that because of the comparison, not because someone read them.
+- **Numbers in the output are a gift to the tester.** Had the C been free of them, a different order of work inside the checker
+  would have gone unseen until it mattered.
+- **Counted values make compilers simple, as long as somebody owns the tables.** The one thing that needed thought was who
+  holds `Sema`. With two holders every `push` copies the table; `take` and giving back solved it in one line each.

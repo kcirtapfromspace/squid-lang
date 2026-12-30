@@ -16,6 +16,7 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
   time zones, regular expressions, hashes, compression and more.
 - `http.stream` writes a reply a piece at a time on its own thread. `Stream.wait` wakes when the client leaves or the server stops.
 - One C backend instead of an interpreter, LLVM and C. The compiler is rewritten (26,000 lines to 10,000).
+- A second compiler, written in Squid (`self/`). It gives the same messages and the same C as the first, and compiles itself.
 - `new`, `run`, `test`, `fix`, `doc`, `guide`, `add`, `fetch`; a complete language server.
 
 ## v0 (2026-05-06)
