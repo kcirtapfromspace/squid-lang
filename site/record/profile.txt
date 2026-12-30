@@ -1,0 +1,633 @@
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 2432
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1217
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;sq_file_send;system call write 1021
+main;build;write;sans;variable;shape;sqx_Vec_push;sq_vec_push;sq_vec_own 1216
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim_speed;rim;Piece.bend;Piece.speed;V.times 1225
+main;build;write;sans;variable;changes;sq_vec_drop;sq_free_deep;sq_vec_free;drop_D49;sq_vec_drop;sq_free_deep 1218
+main;build;write;font;variable;drawn;draw;glyph;ink;edge;rim 1219
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 1216
+main;build;write;hero;swim;hover;swing;sq_mul_i64 1216
+main;build;write;hero;swim;hover;swing 1216
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 2325
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 2431
+main;build;write;hero;flee;swim;hover;swing 993
+main;build;write;hero;flee;swing 1216
+main;build;write;hero;moving;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc;malloc and free 1215
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;tan 4864
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_vec_own;sq_vec_with;sq_alloc;sq_profile_note;libdyld 991
+main;build;write;hero;moving;parts;tracks;sq_fn_drop;sq_free_deep;drop_L38;malloc and free;system call mach_absolute_time 3653
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 1217
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;units 1220
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;fin;sqx_f64_pow;pow 1216
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_map_remove 1220
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place 1215
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;tan 1216
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_show_i64;sq_show_u64 1213
+main;build;write;hero;moving;frames;sq_str_drop;malloc and free 1217
+main;build;write;hero;moving;ink;current;sqx_f64_cos;cos 2430
+main;build;write;hero;moving;ink;dots 1216
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 1217
+main;build;write;write_text;write;sqx_fs__store;sq_file_send;system call write 1217
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 2429
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;tan 2435
+main;build;write;still;still;parts;tracks;HashMap.remove;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1216
+main;build;write;division;sqx_f64_to_fixed 1192
+main;build;write;division;sqx_f64_to_fixed;sq_str_new;sq_alloc;sq_profile_note;libdyld 1216
+main;build;write;division;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free;copying memory 1218
+main;build;write;write_text;write;sqx_fs__store;system call open 2430
+main;build;write;shoal;V.plus 7299
+main;build;write;shoal 12160
+main;build;write;shoal;sq_rem_i64 2247
+main;build;write;shoal;V.length;sqx_f64_sqrt 4868
+main;build;write;paintings;sq_str_concat;copying memory 1216
+main;build;write;paintings;str.words 1216
+main;build;parts;parts;paintings;sq_vec_drop;sq_free_deep;sq_vec_free 1218
+main;build;parts;parts;paintings;sq_show_i64;sq_show_u64 1003
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;rim_speed;rim;Piece.bend;sqx_f64_pow;pow 1216
+main;build;parts;still;swim;hover;swing;wave 1219
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1216
+main;build;parts;still;swim;hover;swing;sq_vec_mut 1217
+main;build;parts;still;swim;hover;swing 1217
+main;build;parts;still;still;parts;tracks;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1213
+main;build;parts;list;_names;sqx_fs__tree;sq_fs_visit;fdopendir;opendir_common;system call getdirentries64 1220
+main;build;render;expand;sqx_gzip_compress;libz;libz 1216
+main;build;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 1216
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;malloc and free 1212
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 4665
+main;build;Site.library;module;article;html;scan;at;sqx_str_byte 1213
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 3657
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call close 1213
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call close 1218
+main;build;Site.library;drop_T164 1103
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 1218
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 2211
+main;build;Site.library;module;article;escape;sqx_str_replace;sqx_str__find;platform_memchr 1216
+main;build;Site.library;module;article;sq_vec_drop;sq_free_deep;libdyld 1213
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1267
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 2542
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;sq_file_send;system call write 1272
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim;Piece.bend;sqx_f64_pow;pow 1277
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim_speed;rim 1269
+main;build;write;sans;variable;changes;places;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;sq_profile_note;libdyld 1268
+main;build;write;font;variable;drawn;draw;glyph;ink;edge;rim;Piece.at;V.plus 1272
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;tan 1271
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1270
+main;build;write;hero;swim;hover;swing 1270
+main;build;write;hero;swim;hover;swing;V.unit;V.times 1069
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1278
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 2539
+main;build;write;hero;flee;swim;hover;swing;wave 1272
+main;build;write;hero;flee;swing;around;sqx_f64_sin;sincos_stret 1270
+main;build;write;hero;moving;parts;tracks;sq_fn_drop;sq_free_deep;drop_L38;malloc and free 1267
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow 2544
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sq_vec_drop;sq_free_deep 1271
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret 1267
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;mix 1271
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;tan 1275
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free 1266
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 1274
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 2541
+main;build;write;hero;moving;parts;tracks;Vec.map;sqx_Vec_push;sq_vec_push;sq_vec_own 1271
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;units;sq_to_i64_f 1064
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;V.unit 1272
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;V.plus 1267
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64;sq_str_append;copying memory 1271
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;sq_release 1275
+main;build;write;hero;moving;sq_vec_drop;sq_free_deep;sq_vec_free;sq_t_str_drop;sq_str_drop;malloc and free 1214
+main;build;write;hero;moving;frames;sq_show_f64;sq_str_append 1271
+main;build;write;hero;moving;ink 1243
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 2549
+main;build;write;hero;moving;ink;sq_str_append;copying memory 1124
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 2545
+main;build;write;still;swim;hover;swing;reach;scatter 1269
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1271
+main;build;write;still;swim;hover;swing;sq_vec_mut 1270
+main;build;write;still;still;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_map_remove 1273
+main;build;write;write_text;write;sqx_fs__store;sq_file_send;system call write 1267
+main;build;write;division;sqx_f64_cos;sincos_stret;tan 1270
+main;build;write;division;sq_str_append;sq_str_grow;sq_unique 1269
+main;build;write;shoal 13973
+main;build;write;shoal;V.length;sqx_f64_sqrt 5081
+main;build;write;shoal;V.plus 8693
+main;build;write;shoal;sq_rem_i64 1271
+main;build;write;read_text;_text;str.from_utf8;sqx__utf8_ok;sq_utf8_ok 1269
+main;build;write;paintings;str.words 1276
+main;build;write;write_text;write;sqx_fs__store;system call open 1266
+main;build;parts;parts;paintings;str.to_i64;sqx_str__is_int;sq_parse_i 1269
+main;build;parts;read_text;read;drop_T108;sq_handle_drop;sq_free_deep;sq_handle_free 1269
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;rim;Piece.at 1276
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 1275
+main;build;parts;still;swim;hover;swing;V.plus 1273
+main;build;parts;still;swim;hover;swing 1270
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1272
+main;build;parts;still;still;parts;tracks;dots;sq_show_i64;sq_show_u64 1272
+main;build;render;str.find_from;sqx_str__find;memmem 1268
+main;build;render;expand;sqx_gzip_compress;libz;libz 1268
+main;build;render;html;scan;span;escape;sqx_str_replace;sqx_str__find;platform_memchr 1267
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 2484
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 3805
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 2534
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 2535
+main;build;Site.library;Site.page;sqx_str_replace;sqx_str__find;memmem 1267
+main;build;Site.library;module;article;html;scan 1269
+main;build;Site.library;sqx_print;sqx_write;fwrite;sfvwrite;swsetup;smakebuf;swhatbuf;system call fstat 1270
+main;build;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call poll 1253
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1254
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1256
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call openat 1257
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call fstatat 1257
+main;build;write;sans;variable;Vec.map;closure in variable;code;sqx_str_bytes;sq_bytes_new;sq_vec_with;sq_alloc;malloc and free 1255
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;sqx_Vec_push;sq_vec_push;sq_vec_own 1255
+main;build;write;sans;variable;changes;places 1255
+main;build;write;font;variable;drawn;draw;glyph;ink;edge;rim_speed;rim;Piece.bend;Piece.speed;V.minus 1255
+main;build;write;hero;swim;hover;swing;sq_vec_mut 2514
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 2508
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 3764
+main;build;write;hero;flee;swim;hover;swing;sq_vec_mut 1253
+main;build;write;hero;flee;swing 1256
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_wave;sqx_f64_sin;tan 1255
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;copying memory 1255
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_sin;sin 2508
+main;build;write;hero;moving;parts;tracks;sq_map_drop;sq_free_deep;sq_map_free;sq_drop_as;drop_D228;sq_vec_drop;sq_free_deep 1252
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_pow;pow 1222
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1256
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place 2510
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;fin_wave;sqx_f64_sin;tan 1255
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks 1256
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_wave;sqx_f64_sin;sin 1253
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret 1255
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free 1255
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;DYLD-STUB$$sin 1255
+main;build;write;hero;moving;parts;tracks;Vec.map;sqx_Vec_push;sq_vec_push;sq_vec_own 1258
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1255
+main;build;write;hero;moving;frames;sq_show_f64;snprintf;vsnprintf;vfprintf;dtoa;quorem_D2A;cmp_D2A 1259
+main;build;write;hero;moving;ink 2511
+main;build;write;hero;moving;ink;current;sqx_f64_sin;sin 1257
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 1259
+main;build;write;write_text;write;sqx_fs__store;sq_file_send;system call write 1255
+main;build;write;still;swim;hover;swing;sq_mul_i64 1255
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 3769
+main;build;write;still;still;parts;lay;scatter;sqx_f64_sin;sin 1256
+main;build;write;division;scatter;sqx_f64_sin;sin 1258
+main;build;write;division 1255
+main;build;write;division;sqx_f64_to_fixed 1254
+main;build;write;shoal 14970
+main;build;write;shoal;V.length;sqx_f64_sqrt 8789
+main;build;write;shoal;sq_vec_len 1008
+main;build;write;shoal;V.plus 2510
+main;build;write;shoal;sq_vec_with;sq_alloc;malloc and free 1254
+main;build;write;paintings;sq_str_concat 1258
+main;build;write;paintings;sq_vec_drop;sq_free_deep;sq_vec_free;sq_t_str_drop 1257
+main;build;write;write_text;write;sqx_fs__store;system call open 1259
+main;build;parts;parts;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1253
+main;build;parts;parts;paintings;str.words;sqx_str_slice 1257
+main;build;parts;Vec.map;k161;plan;draw;glyph;read;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own 1254
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 2514
+main;build;parts;still;swim;hover;swing 2424
+main;build;parts;still;still;parts;tracks;Vec.map;closure in tracks;place;head;sqx_f64_sin;sin 1259
+main;build;parts;list;_names;sqx_fs__tree;sq_fs_visit;system call openat 1256
+main;build;render;expand;sqx_gzip_compress;libz;libz 1260
+main;build;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 1254
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 3758
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 3754
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 2276
+main;build;Site.library;module;article;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free;malloc and free 1252
+main;build;Site.library;Site.page;sqx_str_replace;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free;copying memory 1255
+main;build;Site.library;module;render;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 1252
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call wait4 1250
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;fdopendir;opendir_common;system call getdirentries64 1148
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call openat 1238
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;fdopendir;system call fstat 1236
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;sq_file_send;system call write 1236
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink 1235
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;malloc and free 1234
+main;build;write;sans;variable;changes;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1240
+main;build;write;hero;swim;hover;swing 1236
+main;build;write;hero;swim;hover;swing;sq_vec_mut 1237
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 1238
+main;build;write;hero;swim;hover;swing;reach;scatter;sqx_f64_sin;sin 1236
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 2301
+main;build;write;hero;flee;swim;hover;swing;V.plus 1172
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 3623
+main;build;write;hero;flee;swing;reach;scatter;sqx_f64_sin;sin 1235
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_wave;sqx_f64_sin;tan 1087
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;joint 1239
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;tan 1236
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_sin;tan 1236
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;clamp 1236
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_pow;pow 1235
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1235
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow 991
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;thickness;sqx_f64_pow;DYLD-STUB$$pow 1239
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sq_vec_drop;sq_free_deep 1237
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_str_drop;malloc and free 1237
+main;build;write;hero;moving;parts;tracks;Vec.map;sqx_Vec_push;sq_vec_push;sq_vec_own 1240
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;V.plus 1235
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;mix 1236
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_atan2;atan2 1236
+main;build;write;hero;moving;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc;sq_profile_note;libdyld 1235
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;copying memory 1236
+main;build;write;hero;moving;frames;sq_show_f64;sq_str_z;DYLD-STUB$$strlen 1232
+main;build;write;hero;moving;once;Vec.join;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free 1240
+main;build;write;hero;moving;ink;current;sqx_f64_cos;cos 1235
+main;build;write;hero;moving;ink;current;sqx_f64_sin;tan 1238
+main;build;write;hero;moving;ink;sq_vec_drop;sq_release 1236
+main;build;write;hero;moving;sq_str_append;copying memory 1236
+main;build;write;still;swim;hover;swing 1236
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 2438
+main;build;write;still;swim;hover;swing;reach;scatter;sqx_f64_sin;tan 1169
+main;build;write;still;still;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1235
+main;build;write;division 2472
+main;build;write;division;sqx_f64_to_fixed 1236
+main;build;write;shoal;V.length;sqx_f64_sqrt 4954
+main;build;write;shoal 12094
+main;build;write;shoal;V.plus 8653
+main;build;write;shoal;sq_fn_drop;sq_release 1236
+main;build;write;shoal;sq_str_append;copying memory 1241
+main;build;write;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1240
+main;build;write;paintings;sq_show_i64;sq_show_u64 1072
+main;build;parts;parts;read_text;read;File.read;sqx_fs__read;system call read 1235
+main;build;parts;parts;paintings;str.lines;sqx_Vec_push;sq_vec_push;sq_vec_own 1170
+main;build;parts;Vec.map;k161;plan;ways;lines;str.lines;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1232
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 4919
+main;build;parts;still;still;parts;tracks;HashMap.remove;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1236
+main;build;parts;str.split 1236
+main;build;render;expand;sqx_gzip_compress;libz;libz 1236
+main;build;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 1237
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 11065
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 2471
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 1234
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call read 1235
+main;build;Site.library;about;Vec.any;closure in about;str.contains;sqx_str__find;memmem 1235
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1186
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1333
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call close_nocancel 1335
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;system call close 1334
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;read;knot;height;sq_alloc;malloc and free 1282
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim_speed;rim 1331
+main;build;write;sans;variable;file;sum;sq_mul_i64 1332
+main;build;write;hero;swim;hover;swing;wave 1338
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;tan 2667
+main;build;write;hero;swim;hover;swing 1335
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 1095
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 2668
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1334
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 1337
+main;build;write;hero;flee;swing 1333
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;fin_wave;sqx_f64_sin;sin 1334
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow 2665
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;joint;sq_vec_at 1333
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_map_remove 1336
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1124
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_sin 1334
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;V.dot 1334
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at 1334
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free;system call mach_absolute_time 1333
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;girth;sqx_f64_sin;tan 1331
+main;build;write;hero;moving;parts;tracks;sq_alloc;malloc and free 1334
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place 1335
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown 2669
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;tan 1336
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1334
+main;build;write;hero;moving;sq_str_append;copying memory 1335
+main;build;write;hero;moving;ink;current;sqx_f64_cos;DYLD-STUB$$cos 1333
+main;build;write;hero;moving;ink;current;sqx_f64_sin;tan 1333
+main;build;write;hero;moving;ink;sq_vec_mut;sq_vec_own;<deduplicated_symbol>;sq_vec_copy;sq_vec_with;sq_alloc;malloc and free 1333
+main;build;write;hero;moving;ink 1334
+main;build;write;write_text;write;sqx_fs__store;system call open 1333
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;tan 1336
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 1102
+main;build;write;still;swim;hover;swing;V.unit;V.times 1330
+main;build;write;still;swim;hover;swing 1332
+main;build;write;still;still;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1146
+main;build;write;division;sqx_f64_to_fixed;__inline_signbitd 1331
+main;build;write;division;scatter;sqx_f64_sin;sin 2670
+main;build;write;shoal;V.length;sqx_f64_sqrt 6659
+main;build;write;shoal 15569
+main;build;write;shoal;V.plus 6660
+main;build;write;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;malloc and free;system call mach_absolute_time 1334
+main;build;write;paintings;str.words 1333
+main;build;parts;parts;race;sq_str_drop;malloc and free 1308
+main;build;parts;parts;paintings;sq_str_room;sq_str_new;sq_alloc;malloc and free 1180
+main;build;parts;Vec.map;k161;plan;draw;glyph;str.split;str.find_from;sqx_str__find;memmem;platform_memcmp 1332
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;soften;sq_vec_at 1338
+main;build;parts;still;swim;hover;swing 1340
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1338
+main;build;parts;still;swim;hover;swing;sq_vec_mut;sq_vec_own;sq_unique 1334
+main;build;parts;still;still;parts;tracks;Vec.sort_by_key;sqx__order_by;sq_sort_kf;copying memory 1333
+main;build;parts;sq_vec_drop;sq_free_deep;sq_vec_free;sq_t_str_drop;sq_str_drop;sq_release 1341
+main;build;render;expand;sqx_gzip_compress;libz;libz 1336
+main;build;render;html;scan;span;escape;sqx_str_replace 1332
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 3991
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 1130
+main;build;Site.library;module;article;html;scan 1336
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call poll 1336
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call close 1335
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 2576
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1290
+main;build;write;sans;variable;drawn;draw;glyph;planned;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1290
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim_speed;rim 1292
+main;build;write;sans;variable;changes;places;sqx_Vec_push;sq_vec_push;sq_vec_own 1293
+main;build;write;font;variable;drawn;draw;glyph;ink;edge;rim;V.unit;V.length;sqx_f64_sqrt 1289
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 2579
+main;build;write;hero;swim;hover;swing;sq_vec_mut 1291
+main;build;write;hero;swim;hover;swing 1292
+main;build;write;hero;flee;swim;hover;swing;sq_vec_mut 1289
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 2335
+main;build;write;hero;flee;swim;hover;swing 1286
+main;build;write;hero;flee;swing;wave;sqx_f64_sin;tan 1290
+main;build;write;hero;moving;parts;lay;scatter;sqx_f64_sin;sin 1237
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64 1290
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free;system call mach_absolute_time 1291
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;tan 2580
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_pow;pow 1292
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_sin;tan 1289
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1291
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;DYLD-STUB$$sin 1286
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;tan 1290
+main;build;write;hero;moving;parts;tracks;HashMap.remove;Vec.pop;sqx_Vec_remove 1289
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1290
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret;tan 1292
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_atan2;atan2 1296
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 2584
+main;build;write;hero;moving;frames;sq_str_drop;malloc and free 1291
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 1292
+main;build;write;hero;moving;ink;dots;sq_str_append;copying memory 1290
+main;build;write;hero;moving;ink;sq_vec_mut;sq_vec_own;<deduplicated_symbol>;sq_vec_copy;sq_vec_with;sq_alloc;sq_profile_note;sq_p_put;copying memory 1292
+main;build;write;hero;moving;ink;dots;sq_str_append;sq_str_grow 1288
+main;build;write;write_text;write;sqx_fs__store;system call open 5156
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;tan 1294
+main;build;write;still;swim;hover;swing 1289
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 1289
+main;build;write;still;still;parts;lay 1290
+main;build;write;division;scatter;sqx_f64_sin;sin 1292
+main;build;write;division 1288
+main;build;write;division;sq_str_drop;malloc and free 1288
+main;build;write;shoal;V.length;sqx_f64_sqrt 7607
+main;build;write;shoal 12901
+main;build;write;shoal;V.plus 3691
+main;build;write;shoal;sq_vec_mut;sq_vec_own;sq_unique 1171
+main;build;write;shoal;sq_rem_i64 1289
+main;build;write;paintings;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1294
+main;build;parts;parts;paintings;sq_str_append;sq_str_grow 1295
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;soften;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1294
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;rim 1291
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 2579
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1289
+main;build;parts;still;still;parts;lay;sqx_Vec_push;sq_vec_push;sq_vec_own 1294
+main;build;parts;str.split;str.find_from;sqx_str__find;memmem;platform_memcmp 1290
+main;build;render;expand;sqx_gzip_compress;libz;libz 1290
+main;build;render;html;scan;span;escape 1290
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 10220
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 2576
+main;build;Site.library;module;article;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;malloc and free 1287
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1252
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1256
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1256
+main;build;Site.assets;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 1260
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free 1255
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim_speed;rim;Piece.bend;V.minus 1252
+main;build;write;write;sqx_fs__store;system call open 1256
+main;build;write;hero;swim;hover;swing;wave 1258
+main;build;write;hero;swim;hover;swing;sq_vec_at;sq_vec_len 1255
+main;build;write;hero;swim;hover;swing;sq_vec_mut 1253
+main;build;write;hero;swim;hover;swing 1257
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 1255
+main;build;write;hero;flee;swim;hover;swing 1253
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1258
+main;build;write;hero;flee;swing;wave;sqx_f64_sin;tan 1255
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;fin;sqx_f64_pow;pow 1252
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;copying memory 1259
+main;build;write;hero;moving;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc;sq_profile_note 2507
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth 1176
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret 1258
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_sin;sin 2508
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 1256
+main;build;write;hero;moving;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc;malloc and free 1254
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;clamp 1259
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free 1252
+main;build;write;hero;moving;parts;tracks;sq_vec_drop;sq_release 1251
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1253
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;curve;sq_show_i64;sq_show_u64;sq_str_append;copying memory 1255
+main;build;write;hero;moving;frames;sq_show_f64;snprintf;vsnprintf;vfprintf;dtoa 1256
+main;build;write;hero;moving;ink;current;sqx_f64_cos;cos 3768
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 1255
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;tan 1255
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 1259
+main;build;write;still;swim;hover;swing;reach 1251
+main;build;write;still;swim;hover;swing;V.unit;V.length;V.dot 1253
+main;build;write;still;still;parts;tracks;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free;system call mach_absolute_time 1255
+main;build;write;division;scatter;sqx_f64_sin;DYLD-STUB$$sin 1257
+main;build;write;division;sq_str_append;copying memory 1255
+main;build;write;division;scatter;sqx_f64_sin;tan 1258
+main;build;write;shoal;V.plus 13653
+main;build;write;shoal 8798
+main;build;write;shoal;sq_rem_i64 1255
+main;build;write;shoal;V.length;sqx_f64_sqrt 1157
+main;build;write;write_text;write;sqx_fs__store;system call close 1255
+main;build;write;paintings;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1256
+main;build;write;write_text;write;sqx_fs__store;system call open 1251
+main;build;parts;parts;paintings;sq_str_append;sq_str_grow 1255
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;meet;V.length;V.dot 1257
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1254
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 1254
+main;build;parts;still;swim;hover;swing;V.toward;V.minus 1254
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1255
+main;build;parts;still;still;parts;tracks;Vec.sort_by_key;sqx_Vec__reorder;copying memory 1260
+main;build;parts;read_text;read;_open;sqx_fs__file;system call open 1255
+main;build;render;expand;sqx_gzip_compress;libz;libz 1254
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 10017
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_cstr;DYLD-STUB$$memcpy 1254
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 1253
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 2505
+main;build;Site.library;module;article;html;scan;span;escape;sqx_str_replace 1253
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call unlinkat 1268
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 1271
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call openat 1270
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;system call open 1270
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;read;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1271
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim;V.unit;V.length;V.dot 1269
+main;build;write;write;sqx_fs__store;system call open 1270
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 1270
+main;build;write;hero;swim;hover;swing 2546
+main;build;write;hero;swim;hover;swing;V.unit;V.length;V.dot 1271
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 1269
+main;build;write;hero;flee;swim;hover;swing 2544
+main;build;write;hero;flee;swing;wave;sqx_f64_sin;DYLD-STUB$$sin 1271
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;V.dot 1271
+main;build;write;hero;moving;parts;Vec.map;closure in parts;outline;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;malloc and free 1272
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 1269
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;DYLD-STUB$$sin 1268
+main;build;write;hero;moving;parts;tracks;Squid.frame;sqx_f64_cos;sincos_stret;tan 1273
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_pow;pow 1269
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64 1273
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_sin;sin 1269
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;girth 1270
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown 1272
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1269
+main;build;write;hero;moving;parts;tracks;Vec.map;sqx_Vec_reserve;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1275
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret;tan 1269
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;fin_wave;sqx_f64_sin;tan 1272
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1273
+main;build;write;hero;moving;sq_vec_drop;sq_free_deep;sq_vec_free;sq_t_str_drop;sq_str_drop;malloc and free 1268
+main;build;write;hero;moving;ink;sq_vec_mut;sq_vec_own;<deduplicated_symbol>;sq_vec_copy 1268
+main;build;write;hero;moving;ink;current;sqx_f64_cos;cos 1275
+main;build;write;hero;moving;ink;current;sqx_f64_cos;DYLD-STUB$$cos 1275
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 1270
+main;build;write;still;swim;hover;swing 1267
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;tan 1272
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 1270
+main;build;write;still;still;parts;tracks;Vec.map;closure in tracks;place;fin_wave;sqx_f64_sin;sin 1274
+main;build;write;still;still;parts;tracks;dots;sq_str_drop;malloc and free 1270
+main;build;write;division;scatter;sqx_f64_sin;tan 1272
+main;build;write;division;sqx_f64_to_fixed 1270
+main;build;write;write_text;write;sqx_fs__store;sq_file_send;system call write 1270
+main;build;write;shoal 12711
+main;build;write;shoal;sq_rem_i64 1271
+main;build;write;shoal;V.length;sqx_f64_sqrt 7618
+main;build;write;shoal;V.plus 3815
+main;build;write;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;copying memory 1275
+main;build;write;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1269
+main;build;parts;parts;paintings;sq_str_drop;malloc and free;system call mach_absolute_time 1270
+main;build;parts;parts;paintings;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_vec_with;sq_alloc;sq_profile_note 1274
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;rim_speed;rim;Piece.bend;V.times 1276
+main;build;parts;still;swim;hover;swing;around;sqx_f64_sin;DYLD-STUB$$__sincos_stret 1271
+main;build;parts;still;swim;hover;swing;sq_vec_mut 1056
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 2308
+main;build;parts;still;still;parts;tracks;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1269
+main;build;parts;read_text;read;_open;sqx_fs__file;system call open 1270
+main;build;render;expand;sqx_gzip_compress;libz;libz 1268
+main;build;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 1273
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call wait4 2535
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call close 1267
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 6252
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 2538
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 1269
+main;build;Site.library;module;article;html;scan;span;escape;sqx_str_replace;sqx_str__find;platform_memchr 1268
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call openat 1235
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 2275
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;system call fstatat 1241
+main;build;write;sans;variable;drawn;draw;glyph;read;str.words;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_vec_with;sq_alloc;malloc and free 1237
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;soften;Vec.contains;Vec.index_of 1150
+main;build;write;sans;variable;changes;packed;sq_vec_own;sq_realloc;malloc and free;malloc and free 1239
+main;build;write;font;variable;shape;step;sqx_Vec_push;sq_vec_push;sq_vec_own 1241
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;tan 1235
+main;build;write;hero;swim;hover;swing 1240
+main;build;write;hero;swim;hover;swing;around;sqx_f64_sin;sincos_stret 1238
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 1239
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;tan 1243
+main;build;write;hero;flee;swim;hover;swing;mix 1237
+main;build;write;hero;flee;swim;hover;swing;wave 1239
+main;build;write;hero;flee;swing 1021
+main;build;write;hero;moving;parts;tracks;dots;sq_str_drop;malloc and free;system call mach_absolute_time 1242
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow;sq_str_new;sq_alloc;malloc and free 1242
+main;build;write;hero;moving;parts;tracks;sq_alloc;malloc and free 1243
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_sin;sin 1241
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret;tan 1239
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow 1240
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow;sq_realloc;malloc and free;malloc and free;malloc and free 3716
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;joint 1242
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1238
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_sin;tan 1240
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;DYLD-STUB$$sin 1238
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret 1239
+main;build;write;hero;moving;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_vec_own;sq_vec_with;sq_alloc;sq_profile_note 1239
+main;build;write;hero;moving;Vec.map;sqx_Vec_push;sq_vec_push;sq_vec_own 1237
+main;build;write;hero;moving;ink;current;sqx_f64_cos;tan 2478
+main;build;write;hero;moving;ink 1244
+main;build;write;hero;moving;ink;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1242
+main;build;write;still;swim;hover;swing;wave;sqx_f64_sin;sin 3728
+main;build;write;still;swim;hover;swing;sq_vec_mut 1240
+main;build;write;still;still;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_map_remove;copying memory 1239
+main;build;write;division;scatter;sqx_f64_sin;tan 1239
+main;build;write;division;scatter;sqx_f64_sin;sin 1245
+main;build;write;division;sqx_f64_to_fixed;sq_str_new;sq_alloc;malloc and free 1240
+main;build;write;shoal 19626
+main;build;write;shoal;V.plus 3721
+main;build;write;shoal;V.length;sqx_f64_sqrt 1238
+main;build;write;paintings;sqx_f64_ln;DYLD-STUB$$log 1241
+main;build;write;paintings;sq_vec_drop;sq_free_deep;sq_vec_free 1244
+main;build;parts;parts;paintings;sq_show_i64;sq_show_u64 1237
+main;build;parts;Vec.map;k161;plan;draw;sqx_Vec_push;sq_vec_push;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free;copying memory 1239
+main;build;parts;Vec.map;k161;plan;Vec.map;closure in plan;path;sq_str_drop;malloc and free;system call mach_absolute_time 1242
+main;build;parts;still;swim;hover;swing 1244
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;tan 1239
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 1238
+main;build;parts;still;still;parts;tracks;HashMap.remove;sqx_HashMap__remove;sq_map_remove;sq_map_find 1237
+main;build;parts;read_text;read;_open;sqx_fs__file;system call open 1239
+main;build;render;expand;sqx_gzip_compress;libz;libz 1241
+main;build;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 1238
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 7426
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call close 3493
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 2292
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call open 2474
+main;build;Site.library;about;str.lines;str.find_from;sqx_str__find;platform_memchr 1236
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;sq_proc_pipe;system call pipe 1236
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call openat 1223
+main;build;remove_all;sqx_fs__tree;sq_fs_visit;sq_fs_visit;sq_fs_visit;system call unlinkat 2449
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;system call open 1224
+main;build;Site.assets;copy;sqx_fs__path;sq_fs_copy;sq_file_send;system call write 1234
+main;build;write;sans;variable;drawn;draw;glyph;ink;edge;rim_speed;rim;V.plus 1222
+main;build;write;sans;variable;changes;Vec.map;closure in changes;drawn;draw;glyph;ink;edge;rim 1226
+main;build;write;sans;variable;changes;sqx_Vec_extend;sq_vec_own;sq_realloc;malloc and free;malloc and free;malloc and free 1225
+main;build;write;font;variable;drawn;draw;glyph;read;sq_fn_drop;sq_free_deep;drop_L48;malloc and free;system call mach_absolute_time 1222
+main;build;write;hero;swim;hover;swing;wave 1223
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;sin 1223
+main;build;write;hero;swim;hover;swing;wave;sqx_f64_sin;tan 1223
+main;build;write;hero;swim;hover;swing 1226
+main;build;write;hero;flee;swim;hover;swing 1227
+main;build;write;hero;flee;swim;hover;swing;wave 1227
+main;build;write;hero;flee;swim;hover;swing;wave;sqx_f64_sin;sin 1223
+main;build;write;hero;flee;swim;hover;swing;V.unit;V.length;V.dot 1223
+main;build;write;hero;flee;swing;sq_vec_at 1221
+main;build;write;hero;moving;parts;tracks;dots;sq_show_i64;sq_show_u64;sq_str_append;sq_str_grow;sq_unique 1226
+main;build;write;hero;moving;parts;tracks;Vec.map;sqx_Vec_push;sq_vec_push;sq_vec_own 1222
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place 1226
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;tan 2448
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;sqx_f64_sin;sin 1223
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_pow;pow 1220
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;fin_at;girth;sqx_f64_sin;DYLD-STUB$$sin 1223
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown 1223
+main;build;write;hero;moving;parts;tracks;dots;sq_str_append;sq_str_grow;sq_unique 1224
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;shown;wave;sqx_f64_sin;sin 1226
+main;build;write;hero;moving;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc;malloc and free 3676
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;girth;sqx_f64_sin;tan 1219
+main;build;write;hero;moving;parts;tracks;Vec.map;closure in tracks;place;sqx_f64_cos;sincos_stret 1222
+main;build;write;hero;moving;Vec.map;closure in moving;sq_str_room;sq_str_new;sq_alloc;malloc and free 1226
+main;build;write;hero;moving;ink;sq_vec_mut;sq_vec_own;<deduplicated_symbol>;sq_vec_copy;sq_profile_note;platform_memset 1226
+main;build;write;hero;moving;ink;current;sqx_f64_sin;tan 1220
+main;build;write;hero;moving;ink 1223
+main;build;write;hero;moving;ink;current;sqx_f64_cos;cos 1233
+main;build;write;write_text;write;sqx_fs__store;system call close 1225
+main;build;write;still;swim;hover;swing 1115
+main;build;write;still;swim;hover;swing;wave 1222
+main;build;write;still;swim;hover;swing;sq_vec_mut 1223
+main;build;write;still;still;parts;tracks;dots;sq_str_room;sq_str_new;sq_alloc 1222
+main;build;write;still;still;parts;lay;scatter 1224
+main;build;write;division;sqx_f64_to_fixed;sq_str_new;sq_alloc;malloc and free 1225
+main;build;write;division;sqx_f64_to_fixed 1222
+main;build;write;write_text;sqx_str_bytes;sq_bytes_new;copying memory 1223
+main;build;write;shoal 16974
+main;build;write;shoal;sq_rem_i64 1223
+main;build;write;shoal;sq_vec_mut;sq_vec_own;<deduplicated_symbol>;sq_vec_copy;sq_profile_note;sq_p_put;copying memory 1222
+main;build;write;shoal;V.length;sqx_f64_sqrt 3671
+main;build;write;shoal;V.plus 2442
+main;build;write;paintings;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1223
+main;build;write;paintings;str.words;sqx_Vec_push;sq_vec_push 1220
+main;build;write;write_text;write;sqx_fs__store;system call open 1219
+main;build;parts;parts;paintings;str.words;sqx_str_slice;sq_retain 1222
+main;build;parts;Vec.map;k161;plan;draw;glyph;ink;edge;rim_speed;rim;Piece.at 1222
+main;build;parts;still;swim;hover;swing;wave;sqx_f64_sin;sin 2445
+main;build;parts;still;swim;hover;swing;sq_vec_mut 2448
+main;build;parts;still;still;parts;tracks;sqx_HashMap_insert;sq_map_insert;copying memory 1226
+main;build;parts;list;_names;sqx_fs__tree;sq_fs_visit;system call openat 1222
+main;build;render;expand;sqx_gzip_compress;libz;libz 1223
+main;build;render;str.lines;str.find_from;sqx_str__find;platform_memchr 1220
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_spawn;posix_spawnp;system call posix_spawn 3660
+main;build;Site.library;Site.page;Site.write;make_dir;sqx_fs__path;sq_fs_mkdir;system call mkdir 3659
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call wait4 1220
+main;build;Site.library;compiler;drop_T110;sq_vec_drop;sq_free_deep;sq_vec_free;malloc and free 1222
+main;build;Site.library;compiler;run;Command.run;sqx_proc__run;sq_proc_pump;system call poll 2442
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;system call close 1222
+main;build;Site.library;Site.page;Site.write;write_text;write;sqx_fs__store;sq_file_send;system call write 2450
+main;build;Site.page;sqx_str_replace;sqx_str__find;memmem 1224

@@ -27,7 +27,7 @@ fn paint(cell: i64) -> f64 {
     total.to_f64() / 2304.0
 }
 
-// part: threads
+// part: work
 /// Every worker takes the next cell until there are none left.
 fn work(cells: task.Channel(i64), me: i64, start: f64) !thread !alloc !time -> Vec(Done) {
     let mine: Vec(Done) = []
@@ -37,7 +37,9 @@ fn work(cells: task.Channel(i64), me: i64, start: f64) !thread !alloc !time -> V
     }
     mine
 }
+// end
 
+// part: run
 fn run(workers: i64) !thread !alloc !time -> Vec(Done) {
     let cells: task.Channel(i64) = task.Channel.new(WIDE * HIGH)
     for cell in 0..WIDE * HIGH { let _ = cells.send(cell) }

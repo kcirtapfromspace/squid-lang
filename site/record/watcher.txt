@@ -1,0 +1,41 @@
+= good
+> watch flights.csv
+> load flights.csv
+> parse BAW1,37000
+< parse ok
+> parse KLM2,31000
+< parse ok
+< load ok
+> keep BAW1
+< keep ok
+> tell BAW1
+< tell ok
+> keep KLM2
+< keep ok
+> tell KLM2
+< tell ok
+< watch ok
+= broken
+> watch flights.csv
+> load flights.csv
+> parse BAW1,37000
+< parse ok
+> parse KLM2;31000
+< parse error: expected two columns: KLM2;31000
+< load error: expected two columns: KLM2;31000
+< watch error: expected two columns: KLM2;31000
+error: expected two columns: KLM2;31000
+= alone
+> watch flights.csv
+> load flights.csv
+> parse BAW1,37000
+< parse ok
+> parse KLM2,31000
+< parse ok
+< load ok
+> keep BAW1
+< keep ok
+> tell BAW1
+< tell error: Couldn't connect to server
+< watch error: Couldn't connect to server
+error: Couldn't connect to server
