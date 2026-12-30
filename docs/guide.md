@@ -260,6 +260,10 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `metrics` | Thread-safe Prometheus metrics |
 | `lru` | Weighted least-recently-used cache |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
+| `zip` | ZIP archives |
+| `tar` | Tar and gzip archives |
+| `cbor` | CBOR binary data |
+| `msgpack` | MessagePack binary data |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
 | `explore` | shortest paths to broken rules, deadlocks and states with no route to a goal |

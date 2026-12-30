@@ -1,0 +1,346 @@
+//! MessagePack including extensions and Unix timestamps. Depth 64, one million decoded items.
+//! Writes shortest integers, float64 and maps ordered by encoded key. No streaming or extension interpretation except time.
+//! import "std/msgpack"
+//! test "integer" { assert_eq(msgpack.encode_value(.int(10))?, [10]) }
+import "std/bytes"
+import "std/json"
+
+/// MessagePack including extensions and Unix timestamps. Depth 64, one million decoded items.
+/// Writes shortest integers, float64 and maps ordered by encoded key. No streaming or extension interpretation except time.
+///
+///     import "std/msgpack"
+///     test "integer" { assert_eq(msgpack.encode_value(.int(10))?, [10]) }
+///
+/// uint is for integers above i64. Extension type -1 is reserved for time(seconds, nanoseconds).
+pub enum Value { int(i64), uint(u64), float(f64), bool(bool), null, str(str), binary(Vec(u8)), ext(i8, Vec(u8)), time(i64, u32), list(Vec(Value)), map(Vec(Pair)) }
+/// A map entry with an arbitrary key.
+pub struct Pair { key: Value, value: Value }
+/// Invalid input or unsupported conversion.
+pub struct PackError { message: str }
+/// Includes the format.
+pub fn PackError.show(self: PackError) !alloc -> str { "MessagePack: ${self.message}" }
+fn bad(message: str) -> PackError { PackError { message } }
+
+fn positive(mut b: Vec(u8), n: u64) !alloc {
+    if n < 128 { b.push(n.to_u8()) }
+    else if n <= 255 {
+        b.push(204)
+        b.push(n.to_u8())
+    } else if n <= 65535 {
+        b.push(205)
+        bytes.put_u16_be(mut b, n.to_u16())
+    } else if n <= 4294967295 {
+        b.push(206)
+        bytes.put_u32_be(mut b, n.to_u32())
+    } else {
+        b.push(207)
+        bytes.put_u64_be(mut b, n)
+    }
+}
+
+fn signed(mut b: Vec(u8), n: i64) !alloc {
+    if n >= 0 { positive(mut b, n.to_u64()) }
+    else if n >= -32 { b.push(n.wrap_u8()) }
+    else if n >= -128 {
+        b.push(208)
+        b.push(n.wrap_u8())
+    } else if n >= -32768 {
+        b.push(209)
+        bytes.put_u16_be(mut b, n.wrap_u16())
+    } else if n >= -2147483648 {
+        b.push(210)
+        bytes.put_u32_be(mut b, n.wrap_u32())
+    } else {
+        b.push(211)
+        bytes.put_u64_be(mut b, n.wrap_u64())
+    }
+}
+
+// base is the 16-bit length opcode.
+fn length(mut b: Vec(u8), base: u8, n: i64) !alloc -> Result(unit, PackError)
+    requires n >= 0 && base >= 197 && base <= 222
+{
+    if n > 4294967295 { return .err(bad("length exceeds uint32")) }
+    if base == 218 && n < 32 { b.push(160 + n.to_u8()) }
+    else if base >= 220 && n < 16 { b.push((if base == 220 { 144 } else { 128 }) + n.to_u8()) }
+    else if base == 200 && (n == 1 || n == 2 || n == 4 || n == 8 || n == 16) {
+        b.push(match n { 1 => 212, 2 => 213, 4 => 214, 8 => 215, _ => 216 })
+    } else if base < 220 && n <= 255 {
+        b.push(base - 1)
+        b.push(n.to_u8())
+    } else if n <= 65535 {
+        b.push(base)
+        bytes.put_u16_be(mut b, n.to_u16())
+    } else {
+        b.push(base + 1)
+        bytes.put_u32_be(mut b, n.to_u32())
+    }
+    .ok
+}
+
+fn timestamp(mut b: Vec(u8), s: i64, ns: u32) !alloc -> Result(unit, PackError) {
+    if ns >= 1000000000 { return .err(bad("invalid nanoseconds")) }
+    if s >= 0 && s <= 4294967295 && ns == 0 {
+        b.extend([214, 255])
+        bytes.put_u32_be(mut b, s.to_u32())
+    } else if s >= 0 && s < 17179869184 {
+        b.extend([215, 255])
+        bytes.put_u64_be(mut b, (ns.to_u64() << 34) | s.to_u64())
+    } else {
+        b.extend([199, 12, 255])
+        bytes.put_u32_be(mut b, ns)
+        bytes.put_u64_be(mut b, s.wrap_u64())
+    }
+    .ok
+}
+
+/// Encodes one value. Rejects duplicate encoded keys.
+pub fn encode_value(v: Value) !alloc -> Result(Vec(u8), PackError) {
+    let out: Vec(u8) = []
+    emit(mut out, v, 0)?
+    .ok(out)
+}
+struct Key { order: str, data: Vec(u8), value: Value }
+fn emit(mut out: Vec(u8), v: Value, d: i64) !alloc -> Result(unit, PackError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .int(n) => signed(mut out, n)
+        .uint(n) => positive(mut out, n)
+        .float(x) => {
+            out.push(203)
+            bytes.put_u64_be(mut out, x.to_bits())
+        }
+        .null => out.push(192)
+        .bool(b) => out.push(if b { 195 } else { 194 })
+        .time(s, ns) => timestamp(mut out, s, ns)?
+        .ext(t, b) => {
+            if t == -1 { return .err(bad("reserved timestamp type")) }
+            length(mut out, 200, b.len())?
+            out.push(t.wrap_u8())
+            out.extend(b)
+        }
+        .str(s) => {
+            length(mut out, 218, s.len())?
+            out.extend(s.bytes())
+        }
+        .binary(b) => {
+            length(mut out, 197, b.len())?
+            out.extend(b)
+        }
+        .list(a) => {
+            length(mut out, 220, a.len())?
+            for x in a { emit(mut out, x, d + 1)? }
+        }
+        .map(a) => {
+            length(mut out, 222, a.len())?
+            let keys: Vec(Key) = []
+            for p in a {
+                let data: Vec(u8) = []
+                emit(mut data, p.key, d + 1)?
+                keys.push(Key { order: bytes.hex(data), data, value: p.value })
+            }
+            keys.sort_by_key(|k| k.order)
+            let last = ""
+            for k in keys {
+                if k.order == last { return .err(bad("duplicate key")) }
+                last = k.order
+                out.extend(k.data)
+                emit(mut out, k.value, d + 1)?
+            }
+        }
+    }
+    .ok
+}
+
+// All binary32 values fit exactly in binary64.
+fn single(n: u64) -> f64 {
+    let sign = (n >> 31) << 63
+    let f = n & 8388607
+    let e = ((n >> 23) & 255).to_i64()
+    if e == 255 { e = 2047 } else {
+        if e == 0 {
+            if f == 0 { return f64.from_bits(sign) }
+            e = 1
+            while f < 8388608 {
+                f = f << 1
+                e -= 1
+            }
+            f -= 8388608
+        }
+        e += 896
+    }
+    f64.from_bits(sign | (e.to_u64() << 52) | (f << 29))
+}
+struct Reader { b: Vec(u8), p: i64 = 0, left: i64 = 1000000 }
+fn Reader.take(mut self: Reader, n: i64) !alloc -> Result(Vec(u8), PackError)
+    requires n >= 0 && self.p >= 0 && self.p <= self.b.len()
+{
+    if n > self.b.len() - self.p { return .err(bad("short input")) }
+    let p = self.p
+    self.p += n
+    .ok(self.b[p..self.p])
+}
+
+fn Reader.num(mut self: Reader, n: i64) -> Result(u64, PackError)
+    requires n >= 1 && n <= 8
+{
+    let x: u64 = 0
+    for _ in 0..n {
+        let c = self.b.get(self.p).ok_or(bad("short number"))?
+        self.p += 1
+        x = (x << 8) | c.to_u64()
+    }
+    .ok(x)
+}
+
+fn Reader.extension(mut self: Reader, n: i64) !alloc -> Result(Value, PackError) {
+    let t = self.num(1)?.wrap_i8()
+    if t != -1 { return .ok(.ext(t, self.take(n)?)) }
+    let s: i64 = 0
+    let ns: u32 = 0
+    if n == 4 { s = self.num(4)?.to_i64() }
+    else if n == 8 {
+        let bits = self.num(8)?
+        ns = (bits >> 34).to_u32()
+        s = (bits & 17179869183).to_i64()
+    } else if n == 12 {
+        ns = self.num(4)?.to_u32()
+        s = self.num(8)?.wrap_i64()
+    } else { return .err(bad("bad timestamp length")) }
+    if ns >= 1000000000 { return .err(bad("invalid nanoseconds")) }
+    .ok(.time(s, ns))
+}
+
+fn Reader.item(mut self: Reader, d: i64) !alloc -> Result(Value, PackError) {
+    if d > 64 || self.left <= 0 { return .err(bad("nesting or item limit")) }
+    self.left -= 1
+    let c = self.num(1)?.to_i64()
+    if c < 128 { return .ok(.int(c)) }
+    if c >= 224 { return .ok(.int(c - 256)) }
+    match c {
+        192 => return .ok(.null)
+        193 => return .err(bad("reserved opcode"))
+        194 | 195 => return .ok(.bool(c == 195))
+        202 => return .ok(.float(single(self.num(4)?)))
+        203 => return .ok(.float(f64.from_bits(self.num(8)?)))
+        204 | 205 | 206 | 207 => {
+            let n = self.num(1 << (c - 204))?
+            if n > 9223372036854775807 { return .ok(.uint(n)) }
+            return .ok(.int(n.to_i64()))
+        }
+        208 => return .ok(.int(self.num(1)?.wrap_i8().to_i64()))
+        209 => return .ok(.int(self.num(2)?.wrap_i16().to_i64()))
+        210 => return .ok(.int(self.num(4)?.wrap_i32().to_i64()))
+        211 => return .ok(.int(self.num(8)?.wrap_i64()))
+        _ => {}
+    }
+    let n = match c {
+        196 | 199 | 217 => self.num(1)?.to_i64()
+        197 | 200 | 218 | 220 | 222 => self.num(2)?.to_i64()
+        198 | 201 | 219 | 221 | 223 => self.num(4)?.to_i64()
+        212 | 213 | 214 | 215 | 216 => 1 << (c - 212)
+        _ if c < 160 => c & 15
+        _ => c & 31
+    }
+    if c >= 196 && c <= 198 { return .ok(.binary(self.take(n)?)) }
+    if (c >= 199 && c <= 201) || (c >= 212 && c <= 216) { return self.extension(n) }
+    if (c >= 160 && c < 192) || (c >= 217 && c <= 219) { return .ok(.str(str.from_utf8(self.take(n)?).ok_or(bad("invalid UTF-8"))?)) }
+    if c < 144 || c >= 222 {
+        let pairs: Vec(Pair) = []
+        let seen: HashSet(str) = HashSet.new()
+        for _ in 0..n {
+            let x = self.item(d + 1)?
+            let key = bytes.hex(encode_value(x)?)
+            if seen.contains(key) { return .err(bad("duplicate key")) }
+            let _ = seen.insert(key)
+            pairs.push(Pair { key: x, value: self.item(d + 1)? })
+        }
+        return .ok(.map(pairs))
+    }
+    let a: Vec(Value) = []
+    for _ in 0..n { a.push(self.item(d + 1)?) }
+    .ok(.list(a))
+}
+
+/// Reads exactly one item, rejecting duplicate keys and malformed timestamps.
+pub fn decode_value(data: Vec(u8)) !alloc -> Result(Value, PackError) {
+    let r = Reader { b: data }
+    let v = r.item(0)?
+    if r.p != data.len() { return .err(bad("trailing bytes")) }
+    .ok(v)
+}
+
+test "extension and timestamps" {
+    for s in ["d401ff", "c70302010203", "d6ff00000001", "d7ff0000000400000001", "c70cff00000000ffffffffffffffff", "c402aabb", "cfffffffffffffffff"] {
+        let b = bytes.from_hex(s)?
+        assert_eq(encode_value(decode_value(b)?)?, b)
+    }
+    assert_eq(decode_value(bytes.from_hex("d7ff0000000400000001")?)?, Value.time(1, 1))
+    assert_eq(decode_value(bytes.from_hex("ca3fc00000")?)?, Value.float(1.5))
+    for s in ["c1", "d4ff00", "d7ffffffffffffffffff", "dbffffffff", "a1ff", "91".repeat(66) + "00"] { assert(decode_value(bytes.from_hex(s)?).is_err()) }
+}
+/// Converts a JSON tree without a text round trip.
+pub fn from_json(value: json.Value) !alloc -> Result(Value, PackError) { lift(value, 0) }
+fn lift(v: json.Value, d: i64) !alloc -> Result(Value, PackError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .null => .ok(.null)
+        .bool(b) => .ok(.bool(b))
+        .int(n) => .ok(.int(n))
+        .float(x) => .ok(.float(x))
+        .str(s) => .ok(.str(s))
+        .list(xs) => {
+            let a: Vec(Value) = []
+            for x in xs { a.push(lift(x, d + 1)?) }
+            .ok(.list(a))
+        }
+        .object(m) => {
+            let a: Vec(Pair) = []
+            for k, x in m { a.push(Pair { key: .str(k), value: lift(x, d + 1)? }) }
+            .ok(.map(a))
+        }
+    }
+}
+/// Rejects non-JSON variants, nonfinite numbers, duplicate keys and non-text keys.
+pub fn to_json(value: Value) !alloc -> Result(json.Value, PackError) { lower(value, 0) }
+fn lower(v: Value, d: i64) !alloc -> Result(json.Value, PackError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .null => .ok(.null)
+        .bool(b) => .ok(.bool(b))
+        .int(n) => .ok(.int(n))
+        .float(x) if (x.to_bits() >> 52) & 2047 != 2047 => .ok(.float(x))
+        .str(s) => .ok(.str(s))
+        .list(xs) => {
+            let a: Vec(json.Value) = []
+            for x in xs { a.push(lower(x, d + 1)?) }
+            .ok(.list(a))
+        }
+        .map(pairs) => {
+            let m: HashMap(str, json.Value) = HashMap.new()
+            for p in pairs {
+                let .str(k) = p.key else { return .err(bad("expected text key")) }
+                if m.contains(k) { return .err(bad("duplicate key")) }
+                m[k] = lower(p.value, d + 1)?
+            }
+            .ok(.object(m))
+        }
+        _ => .err(bad("outside JSON"))
+    }
+}
+
+/// Encodes a struct through std/json, with its type and number restrictions.
+/// Use encode_value for binary values.
+pub fn encode<T: Show>(x: T) !alloc -> Result(Vec(u8), PackError) {
+    encode_value(from_json(json.parse(json.encode(x)).map_err(|e| bad("${e}"))?)?)
+}
+
+/// Decodes JSON-compatible data into a struct through std/json.
+pub fn decode<T>(data: Vec(u8)) !alloc -> Result(T, PackError) {
+    json.decode<T>(json.encode(to_json(decode_value(data)?)?)).map_err(|e| bad("${e}"))
+}
+struct Sample { count: i64 }
+test "struct" {
+    let s = Sample { count: -12 }
+    assert_eq(decode<Sample>(encode(s)?)?, s)
+}

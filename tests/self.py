@@ -89,6 +89,10 @@ PROBES = {
     "term": 'width("")',
     "metrics": 'counter("hits_total")',
     "lru": 'new<str>(lru.Options {})',
+    "zip": 'read([])',
+    "tar": 'read([])',
+    "cbor": 'decode_value([])',
+    "msgpack": 'decode_value([])',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 

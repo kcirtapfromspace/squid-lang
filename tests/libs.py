@@ -758,6 +758,173 @@ fn main() -> Result(unit) {
     print(f"LRU 30000 operations {(time.monotonic()-start)*1000:.1f} ms")
 
 
+def libsc_archive(folder, name):
+    import io
+    import zipfile
+    from unittest.mock import patch
+    import tarfile
+
+    rng = random.Random(910)
+    binary = build(folder, name, '''
+import "std/NAME" as archive
+import "std/bytes"
+import "std/io"
+fn main() -> Result(unit) {
+    while let .some(line) = io.read_line() {
+        match archive.read(bytes.from_hex(line)?) {
+            .ok(files) => print(bytes.hex(archive.write(files)?))
+            .err(_) => print("-")
+        }
+    }
+    .ok
+}
+'''.replace("NAME", name))
+    archives, expected = [], []
+    for i in range(40):
+        buf = io.BytesIO()
+        files = {f"d/{j}é": rng.randbytes(rng.randrange(200)) * rng.randrange(1, 5)
+                 for j in range(rng.randrange(1, 6))}
+        if name == "zip":
+            # Lower the threshold to exercise the ZIP64 directory and extra fields.
+            limit = 20 if i % 4 == 3 else zipfile.ZIP64_LIMIT
+            with patch.object(zipfile, "ZIP64_LIMIT", limit), zipfile.ZipFile(
+                buf, "w", compression=i % 2 * 8
+            ) as z:
+                z.comment = b"end"
+                for key, data in files.items():
+                    with z.open(key, "w", force_zip64=i % 3 == 0 or i % 4 == 3) as f:
+                        f.write(data)
+        else:
+            if i % 3 == 1:
+                files["a" * 150] = b"long"
+            with tarfile.open(fileobj=buf, mode="w:gz" if i % 2 else "w") as t:
+                for key, data in files.items():
+                    info = tarfile.TarInfo(key)
+                    info.size = len(data)
+                    info.mtime = 123.5
+                    t.addfile(info, io.BytesIO(data))
+        archives.append(buf.getvalue())
+        expected.append(files)
+    broken = [b[:10] for b in archives]
+    noise = [rng.randbytes(i) for i in range(300)]
+    for i in range(500):
+        b = bytearray(rng.choice(archives))
+        b[rng.randrange(len(b))] ^= rng.randrange(1, 256)
+        noise.append(b)
+    results = lines(binary, [b.hex() for b in archives + broken + noise])
+    assert results[40:80] == ["-"] * 40 and len(results) == 880
+    for i, files in enumerate(expected):
+        buf = io.BytesIO(bytes.fromhex(results[i]))
+        if name == "zip":
+            with zipfile.ZipFile(buf) as z:
+                assert {k: z.read(k) for k in z.namelist()} == files
+        else:
+            with tarfile.open(fileobj=buf) as t:
+                assert {m.name: t.extractfile(m).read() for m in t if m.mtime == 123.5} == files
+        if i == 0:
+            path = Path(folder) / ("sample." + name)
+            path.write_bytes(buf.getvalue())
+            command = ["unzip", "-tqq", path] if name == "zip" else ["tar", "-tf", path]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    print(name, "40 round trips, 40 truncated, 800 random or mutated")
+
+
+def libsc_codec(folder, name):
+    import struct
+    import json
+
+    binary = build(folder, name, '''
+import "std/NAME" as codec
+import "std/io"
+import "std/json"
+import "std/bytes"
+fn main() -> Result(unit) {
+    while let .some(s)=io.read_line() {
+        if let .some(text)=s.strip_prefix("+") {
+            print(bytes.hex(codec.encode_value(codec.from_json(json.parse(text)?)?)?))
+            continue
+        }
+        match codec.decode_value(bytes.from_hex(s)?) {
+            .ok(v)=>match codec.to_json(v) {
+                .ok(j)=>print(json.encode(j))
+                .err(_)=>print("="+bytes.hex(codec.encode_value(v)?))
+            }
+            .err(_)=>print("-")
+        }
+    }
+    .ok
+}
+'''.replace("NAME", name))
+    rng = random.Random(511)
+    cbor = name == "cbor"
+
+    def integer(n):
+        if cbor:
+            x = n if n >= 0 else -1-n
+            base = 0 if n >= 0 else 32
+            if x < 24:
+                return bytes([base+x])
+            width = next(w for w in (1, 2, 4, 8) if x < 1 << (8*w))
+            return bytes([base+23+width.bit_length()])+x.to_bytes(width, "big")
+        if -32 <= n <= 127:
+            return bytes([n & 255])
+        width = next(w for w in (1, 2, 4, 8) if -(1 << (8*w-1)) <= n < 1 << (8*w))
+        code = (0xcf if n < 0 else 0xcb)+width.bit_length()
+        return bytes([code])+n.to_bytes(width, "big", signed=n < 0)
+
+    def wire(x):
+        if isinstance(x, int):
+            return integer(x)
+        if isinstance(x, str):
+            data = x.encode()
+            return bytes([(96 if cbor else 160)+len(data)])+data
+        if isinstance(x, float):
+            if cbor:
+                for code, fmt in [(249, ">e"), (250, ">f")]:
+                    try:
+                        b = struct.pack(fmt, x)
+                    except OverflowError:
+                        continue
+                    if struct.unpack(fmt, b)[0] == x:
+                        return bytes([code])+b
+            return bytes([251 if cbor else 203])+struct.pack(">d", x)
+        if isinstance(x, list):
+            return bytes([(128 if cbor else 144)+len(x)])+b"".join(map(wire, x))
+        keys = sorted(x, key=wire)
+        return bytes([(160 if cbor else 128)+len(x)])+b"".join(wire(k)+wire(x[k]) for k in keys)
+
+    values = []
+    for i in range(300):
+        n = 1 << rng.randrange(1, 63)
+        values.append({"xyz": [rng.randrange(-n, n), "é"*rng.randrange(10)],
+                       "a": rng.choice([1.5, 65536.5, rng.random()])})
+    data = [wire(x).hex() for x in values]
+    assert lines(binary, ["+"+json.dumps(x, ensure_ascii=False) for x in values]) == data
+    assert [json.loads(s) for s in lines(binary, data)] == values
+    # Round-trip types that cannot pass through the JSON bridge.
+    special = []
+    for i in range(100):
+        payload = rng.randbytes(3+i%12)
+        if cbor:
+            special.append(b"\xd8\x64"+bytes([64+len(payload)])+payload)
+        else:
+            seconds = rng.choice([rng.randrange(2**32), -1-i, 2**33+i])
+            ns = rng.randrange(1, 10**9)
+            if seconds < 0:
+                special.append(b"\xc7\x0c\xff"+struct.pack(">Iq", ns, seconds))
+            else:
+                special.append(b"\xd7\xff"+struct.pack(">Q", ns << 34 | seconds))
+            if len(payload) not in (4, 8):
+                special.append(bytes([199, len(payload), i])+payload)
+    hex_values = [x.hex() for x in special]
+    assert lines(binary, hex_values) == ["="+s for s in hex_values]
+    broken = [s[:-2] for s in data]
+    noise = [rng.randbytes(i % 200).hex() for i in range(2000)]
+    result = lines(binary, broken+noise)
+    assert len(result) == 2300 and result[:300] == ["-"]*300
+    print(name, "300 each direction,", len(special), "binary round trips, 300 truncated, 2000 random")
+
+
 if __name__ == "__main__":
     Path("tmp").mkdir(exist_ok=True)
     os.environ["PATH"] = (
@@ -775,3 +942,7 @@ if __name__ == "__main__":
         term(folder)
         metrics(folder)
         lru(folder)
+        libsc_archive(folder, "zip")
+        libsc_archive(folder, "tar")
+        libsc_codec(folder, "cbor")
+        libsc_codec(folder, "msgpack")

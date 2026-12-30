@@ -1,0 +1,348 @@
+//! RFC 8949 CBOR. Reads indefinite lengths and writes core deterministic encoding.
+//! Tags are opaque. No tag-specific validation. Depth 64, at most one million decoded items.
+//! import "std/cbor"
+//! test "integer" { assert_eq(cbor.encode_value(.int(10))?, [10]) }
+import "std/bytes"
+import "std/json"
+
+/// RFC 8949 CBOR. Reads indefinite lengths and writes core deterministic encoding.
+/// Tags are opaque. No tag-specific validation. Depth 64, at most one million decoded items.
+///
+///     import "std/cbor"
+///     test "integer" { assert_eq(cbor.encode_value(.int(10))?, [10]) }
+///
+/// Integers outside i64 use uint or negative (the argument n represents -1-n).
+/// Simple 23 is undefined. Simple 20 to 22 use bool and null instead.
+pub enum Value { int(i64), uint(u64), negative(u64), float(f64), bool(bool), null, str(str), binary(Vec(u8)), simple(u8), tag(u64, Value), list(Vec(Value)), map(Vec(Pair)) }
+/// A map entry with an arbitrary key.
+pub struct Pair { key: Value, value: Value }
+/// Invalid input or unsupported conversion.
+pub struct CborError { message: str }
+/// Includes the format.
+pub fn CborError.show(self: CborError) !alloc -> str { "CBOR: ${self.message}" }
+fn bad(message: str) -> CborError { CborError { message } }
+
+fn head(mut out: Vec(u8), base: u8, n: u64) !alloc requires base <= 224 {
+    if n < 24 { out.push(base + n.to_u8()) }
+    else if n <= 255 {
+        out.push(base + 24)
+        out.push(n.to_u8())
+    } else if n <= 65535 {
+        out.push(base + 25)
+        bytes.put_u16_be(mut out, n.to_u16())
+    } else if n <= 4294967295 {
+        out.push(base + 26)
+        bytes.put_u32_be(mut out, n.to_u32())
+    } else {
+        out.push(base + 27)
+        bytes.put_u64_be(mut out, n)
+    }
+}
+
+// Convert binary16 or binary32 to binary64, normalizing subnormals first.
+fn widen(n: u64, m: i64, bias: i64) -> f64 requires (m == 10 && bias == 15) || (m == 23 && bias == 127) {
+    let one: u64 = 1
+    let sign = (n >> (if m == 10 { 15 } else { 31 })) << 63
+    let f = n & ((one << m) - 1)
+    let e = ((n >> m) & (2 * bias + 1).to_u64()).to_i64()
+    if e == 2 * bias + 1 { e = 2047 } else {
+        if e == 0 {
+            if f == 0 { return f64.from_bits(sign) }
+            e = 1
+            while f < (one << m) {
+                f = f << 1
+                e -= 1
+            }
+            f -= one << m
+        }
+        e += 1023 - bias
+    }
+    f64.from_bits(sign | (e.to_u64() << 52) | (f << (52 - m)))
+}
+
+fn narrow(x: f64, m: i64, bias: i64) -> Option(u64) requires (m == 10 && bias == 15) || (m == 23 && bias == 127) {
+    let n = x.to_bits()
+    let sign = (n >> 63) << (if m == 10 { 15 } else { 31 })
+    let e = ((n >> 52) & 2047).to_i64() - 1023 + bias
+    if e <= -m || e > 2 * bias { return .none }
+    let f = n & 4503599627370495
+    let bits = if e <= 0 { (f + 4503599627370496) >> (53 - m - e) } else { (e.to_u64() << m) | (f >> (52 - m)) }
+    let packed = sign | bits
+    if widen(packed, m, bias) == x { .some(packed) } else { .none }
+}
+
+fn real(mut out: Vec(u8), x: f64) !alloc {
+    let n = x.to_bits()
+    if (n >> 52) & 2047 == 2047 || n << 1 == 0 {
+        out.push(249)
+        let sign = (n >> 63).to_u16() << 15
+        bytes.put_u16_be(mut out, if n << 1 == 0 { sign } else if n & 4503599627370495 != 0 { 32256 } else { sign | 31744 })
+    } else if let .some(h) = narrow(x, 10, 15) {
+        out.push(249)
+        bytes.put_u16_be(mut out, h.to_u16())
+    } else if let .some(w) = narrow(x, 23, 127) {
+        out.push(250)
+        bytes.put_u32_be(mut out, w.to_u32())
+    } else {
+        out.push(251)
+        bytes.put_u64_be(mut out, n)
+    }
+}
+
+/// Writes shortest numbers and definite lengths. Sorts by encoded key bytes.
+/// Rejects duplicate encoded keys and normalizes all NaNs to f97e00.
+pub fn encode_value(v: Value) !alloc -> Result(Vec(u8), CborError) {
+    let out: Vec(u8) = []
+    emit(mut out, v, 0)?
+    .ok(out)
+}
+struct Key { order: str, data: Vec(u8), value: Value }
+fn emit(mut out: Vec(u8), v: Value, d: i64) !alloc -> Result(unit, CborError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .int(n) if n < 0 => head(mut out, 32, (-1 - n).to_u64())
+        .int(n) => head(mut out, 0, n.to_u64())
+        .uint(n) => head(mut out, 0, n)
+        .negative(n) => head(mut out, 32, n)
+        .float(x) => real(mut out, x)
+        .null => out.push(246)
+        .bool(b) => out.push(if b { 245 } else { 244 })
+        .simple(s) => {
+            if (s >= 20 && s <= 22) || (s >= 24 && s <= 31) { return .err(bad("reserved simple value")) }
+            head(mut out, 224, s.to_u64())
+        }
+        .tag(n, item) => {
+            head(mut out, 192, n)
+            emit(mut out, item, d + 1)?
+        }
+        .str(s) => {
+            head(mut out, 96, s.len().to_u64())
+            out.extend(s.bytes())
+        }
+        .binary(b) => {
+            head(mut out, 64, b.len().to_u64())
+            out.extend(b)
+        }
+        .list(a) => {
+            head(mut out, 128, a.len().to_u64())
+            for x in a { emit(mut out, x, d + 1)? }
+        }
+        .map(a) => {
+            head(mut out, 160, a.len().to_u64())
+            let keys: Vec(Key) = []
+            for p in a {
+                let data: Vec(u8) = []
+                emit(mut data, p.key, d + 1)?
+                keys.push(Key { order: bytes.hex(data), data, value: p.value })
+            }
+            keys.sort_by_key(|k| k.order)
+            let last = ""
+            for k in keys {
+                if k.order == last { return .err(bad("duplicate key")) }
+                last = k.order
+                out.extend(k.data)
+                emit(mut out, k.value, d + 1)?
+            }
+        }
+    }
+    .ok
+}
+
+struct Reader { b: Vec(u8), p: i64 = 0, left: i64 = 1000000 }
+fn Reader.byte(mut self: Reader) -> Result(u8, CborError) {
+    let c = self.b.get(self.p).ok_or(bad("short input"))?
+    self.p += 1
+    .ok(c)
+}
+
+fn Reader.argument(mut self: Reader, a: u8) -> Result(u64, CborError) {
+    if a < 24 { return .ok(a.to_u64()) }
+    if a > 27 { return .err(bad("invalid additional information")) }
+    let n: u64 = 0
+    for _ in 0..(1 << (a - 24).to_i64()) { n = (n << 8) | self.byte()?.to_u64() }
+    .ok(n)
+}
+
+fn Reader.chunk(mut self: Reader, n: u64, text: bool) !alloc -> Result(Vec(u8), CborError) requires self.p >= 0 && self.p <= self.b.len() {
+    if n > (self.b.len() - self.p).to_u64() { return .err(bad("short string")) }
+    let start = self.p
+    self.p += n.to_i64()
+    let b = self.b[start..self.p]
+    if text && str.from_utf8(b) == .none { return .err(bad("invalid UTF-8 chunk")) }
+    .ok(b)
+}
+
+fn Reader.item(mut self: Reader, d: i64) !alloc -> Result(Value, CborError) {
+    if d > 64 || self.left <= 0 { return .err(bad("nesting or item limit")) }
+    self.left -= 1
+    let h = self.byte()?
+    let k = h >> 5
+    let a = h & 31
+    let indefinite = a == 31 && k >= 2 && k <= 5
+    let n = if indefinite { 0.to_u64() } else { self.argument(a)? }
+    if k == 0 || k == 1 {
+        if n > 9223372036854775807 { return .ok(if k == 0 { Value.uint(n) } else { Value.negative(n) }) }
+        return .ok(.int(if k == 0 { n.to_i64() } else { -1 - n.to_i64() }))
+    }
+    if k == 6 { return .ok(.tag(n, self.item(d + 1)?)) }
+    if k == 7 {
+        match a {
+            20 => return .ok(.bool(false))
+            21 => return .ok(.bool(true))
+            22 => return .ok(.null)
+            24 if n < 32 => return .err(bad("invalid simple value"))
+            25 => return .ok(.float(widen(n, 10, 15)))
+            26 => return .ok(.float(widen(n, 23, 127)))
+            27 => return .ok(.float(f64.from_bits(n)))
+            _ => return .ok(.simple(n.to_u8()))
+        }
+    }
+    if k <= 3 {
+        let data: Vec(u8) = []
+        if indefinite {
+            while true {
+                let c = self.byte()?
+                if c == 255 { break }
+                if c >> 5 != k { return .err(bad("wrong chunk type")) }
+                let size = self.argument(c & 31)?
+                data.extend(self.chunk(size, k == 3)?)
+            }
+        } else { data = self.chunk(n, false)? }
+        if k == 2 { return .ok(.binary(data)) }
+        return .ok(.str(str.from_utf8(data).ok_or(bad("invalid UTF-8"))?))
+    }
+    let list: Vec(Value) = []
+    let pairs: Vec(Pair) = []
+    let seen: HashSet(str) = HashSet.new()
+    let i: u64 = 0
+    while indefinite || i < n {
+        if indefinite && self.b.get(self.p) == .some(255) {
+            self.p += 1
+            break
+        }
+        let x = self.item(d + 1)?
+        if k == 4 { list.push(x) } else {
+            let key = bytes.hex(encode_value(x)?)
+            if seen.contains(key) { return .err(bad("duplicate key")) }
+            let _ = seen.insert(key)
+            pairs.push(Pair { key: x, value: self.item(d + 1)? })
+        }
+        i += 1
+    }
+    if k == 4 { .ok(.list(list)) } else { .ok(.map(pairs)) }
+}
+
+/// Reads exactly one item. Rejects repeated deterministic key encodings.
+pub fn decode_value(data: Vec(u8)) !alloc -> Result(Value, CborError) {
+    let r = Reader { b: data }
+    let v = r.item(0)?
+    if r.p != data.len() { return .err(bad("trailing bytes")) }
+    .ok(v)
+}
+/// Converts a JSON tree without a text round trip.
+pub fn from_json(value: json.Value) !alloc -> Result(Value, CborError) { lift(value, 0) }
+fn lift(v: json.Value, d: i64) !alloc -> Result(Value, CborError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .null => .ok(.null)
+        .bool(b) => .ok(.bool(b))
+        .int(n) => .ok(.int(n))
+        .float(x) => .ok(.float(x))
+        .str(s) => .ok(.str(s))
+        .list(xs) => {
+            let a: Vec(Value) = []
+            for x in xs { a.push(lift(x, d + 1)?) }
+            .ok(.list(a))
+        }
+        .object(m) => {
+            let a: Vec(Pair) = []
+            for k, x in m { a.push(Pair { key: .str(k), value: lift(x, d + 1)? }) }
+            .ok(.map(a))
+        }
+    }
+}
+/// Rejects non-JSON variants, nonfinite numbers, duplicate keys and non-text keys.
+pub fn to_json(value: Value) !alloc -> Result(json.Value, CborError) { lower(value, 0) }
+fn lower(v: Value, d: i64) !alloc -> Result(json.Value, CborError) {
+    if d > 64 { return .err(bad("nesting limit")) }
+    match v {
+        .null => .ok(.null)
+        .bool(b) => .ok(.bool(b))
+        .int(n) => .ok(.int(n))
+        .float(x) if (x.to_bits() >> 52) & 2047 != 2047 => .ok(.float(x))
+        .str(s) => .ok(.str(s))
+        .list(xs) => {
+            let a: Vec(json.Value) = []
+            for x in xs { a.push(lower(x, d + 1)?) }
+            .ok(.list(a))
+        }
+        .map(pairs) => {
+            let m: HashMap(str, json.Value) = HashMap.new()
+            for p in pairs {
+                let .str(k) = p.key else { return .err(bad("expected text key")) }
+                if m.contains(k) { return .err(bad("duplicate key")) }
+                m[k] = lower(p.value, d + 1)?
+            }
+            .ok(.object(m))
+        }
+        _ => .err(bad("outside JSON"))
+    }
+}
+
+/// Encodes a struct through std/json, with its type and number restrictions.
+/// Use encode_value for binary values.
+pub fn encode<T: Show>(x: T) !alloc -> Result(Vec(u8), CborError) {
+    encode_value(from_json(json.parse(json.encode(x)).map_err(|e| bad("${e}"))?)?)
+}
+
+/// Decodes JSON-compatible data into a struct through std/json.
+pub fn decode<T>(data: Vec(u8)) !alloc -> Result(T, CborError) {
+    json.decode<T>(json.encode(to_json(decode_value(data)?)?)).map_err(|e| bad("${e}"))
+}
+struct Sample { count: i64 }
+test "struct" {
+    let s = Sample { count: -12 }
+    assert_eq(decode<Sample>(encode(s)?)?, s)
+}
+
+test "RFC 8949 Appendix A to deterministic form" {
+    for s in [
+        "00", "01", "0a", "17", "1818",
+        "1819", "1864", "1903e8", "1a000f4240", "1b000000e8d4a51000",
+        "1bffffffffffffffff", "c249010000000000000000", "3bffffffffffffffff", "c349010000000000000000", "20",
+        "29", "3863", "3903e7", "f90000", "f98000",
+        "f93c00", "fb3ff199999999999a", "f93e00", "f97bff", "fa47c35000",
+        "fa7f7fffff", "fb7e37e43c8800759c", "f90001", "f90400", "f9c400",
+        "fbc010666666666666", "f97c00", "f97e00", "f9fc00",
+        "f4", "f5", "f6", "f7", "f0",
+        "f8ff", "c074323031332d30332d32315432303a30343a30305a", "c11a514b67b0", "c1fb41d452d9ec200000", "d74401020304",
+        "d818456449455446", "d82076687474703a2f2f7777772e6578616d706c652e636f6d", "40", "4401020304", "60",
+        "6161", "6449455446", "62225c", "62c3bc", "63e6b0b4",
+        "64f0908591", "80", "83010203", "8301820203820405", "98190102030405060708090a0b0c0d0e0f101112131415161718181819",
+        "a0", "a201020304", "a26161016162820203", "826161a161626163", "a56161614161626142616361436164614461656145",
+    ] {
+        let b = bytes.from_hex(s)?
+        assert_eq(encode_value(decode_value(b)?)?, b)
+    }
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("fa7f800000")?)?)?), "f97c00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("fa7fc00000")?)?)?), "f97e00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("faff800000")?)?)?), "f9fc00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("fb7ff0000000000000")?)?)?), "f97c00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("fb7ff8000000000000")?)?)?), "f97e00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("fbfff0000000000000")?)?)?), "f9fc00")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("5f42010243030405ff")?)?)?), "450102030405")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("7f657374726561646d696e67ff")?)?)?), "6973747265616d696e67")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("9fff")?)?)?), "80")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("9f018202039f0405ffff")?)?)?), "8301820203820405")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("9f01820203820405ff")?)?)?), "8301820203820405")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("83018202039f0405ff")?)?)?), "8301820203820405")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("83019f0203ff820405")?)?)?), "8301820203820405")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("9f0102030405060708090a0b0c0d0e0f101112131415161718181819ff")?)?)?), "98190102030405060708090a0b0c0d0e0f101112131415161718181819")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("bf61610161629f0203ffff")?)?)?), "a26161016162820203")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("826161bf61626163ff")?)?)?), "826161a161626163")
+    assert_eq(bytes.hex(encode_value(decode_value(bytes.from_hex("bf6346756ef563416d7421ff")?)?)?), "a263416d74216346756ef5")
+}
+
+test "invalid and excessive inputs" {
+    for s in ["ff", "18", "1c", "f818", "7f61ffff", "bf01ff", "a201010102", "9f", "1b00", "ff00", "81".repeat(66) + "00"] { assert(decode_value(bytes.from_hex(s)?).is_err()) }
+}

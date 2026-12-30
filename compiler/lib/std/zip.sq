@@ -1,0 +1,214 @@
+//! Single-disk ZIP archives with UTF-8 names. Reads ZIP64, stored and DEFLATE entries.
+//! Writes classic ZIP. No encryption, legacy encodings or permission metadata.
+//! import "std/zip"
+//! test "archive" { assert_eq(zip.read(zip.write([zip.Entry { name: "a" }])?)?.len(), 1) }
+import "std/bytes"
+import "std/fs"
+import "std/gzip"
+import "std/hash"
+import "std/path"
+
+/// Single-disk ZIP archives with UTF-8 names. Reads ZIP64, stored and DEFLATE entries.
+/// Writes classic ZIP. No encryption, legacy encodings or permission metadata.
+///
+///     import "std/zip"
+///     test "archive" { assert_eq(zip.read(zip.write([zip.Entry { name: "a" }])?)?.len(), 1) }
+///
+/// A trailing slash denotes a directory. Links are ordinary bytes.
+pub struct Entry { name: str, data: Vec(u8) = [] }
+/// Total expanded bytes and entry count allowed when reading.
+pub struct Limits { size: i64 = 134217728, entries: i64 = 100000 }
+/// Invalid or unsupported archive.
+pub struct ZipError { message: str }
+/// Includes the format.
+pub fn ZipError.show(self: ZipError) !alloc -> str { "ZIP: ${self.message}" }
+fn bad(message: str) -> ZipError { ZipError { message } }
+
+fn short(b: Vec(u8), p: i64) -> i64 ensures result >= 0 && result <= 65535 { (bytes.read_u16_le(b, p) ?? 0).to_i64() }
+fn word(b: Vec(u8), p: i64) -> i64 { (bytes.read_u32_le(b, p) ?? 0).to_i64() }
+fn wide(b: Vec(u8), p: i64) -> Result(i64, ZipError) {
+    let v = bytes.read_u64_le(b, p).ok_or(bad("short ZIP64 field"))?
+    if v > 9223372036854775807 { return .err(bad("ZIP64 field too large")) }
+    .ok(v.to_i64())
+}
+struct Directory { count: i64, start: i64, size: i64 }
+fn directory(b: Vec(u8)) -> Result(Directory, ZipError) {
+    let p = b.len() - 22
+    while p >= 0 && p >= b.len() - 65557 {
+        if word(b, p) == 0x06054b50 && short(b, p + 20) == b.len() - 22 - p {
+            if word(b, p + 4) != 0 || short(b, p + 8) != short(b, p + 10) { return .err(bad("split archive")) }
+            if p >= 20 && word(b, p - 20) == 0x07064b50 {
+                let z = wide(b, p - 12)?
+                if z < 0 || z > p - 76 || word(b, z) != 0x06064b50 || wide(b, z + 4)? != p - z - 32 {
+                    return .err(bad("invalid ZIP64 record"))
+                }
+                if word(b, p - 16) != 0 || word(b, p - 4) != 1 || word(b, z + 16) != 0 || word(b, z + 20) != 0 || wide(b, z + 24)? != wide(b, z + 32)? {
+                    return .err(bad("split ZIP64 directory"))
+                }
+                return .ok(Directory { count: wide(b, z + 32)?, size: wide(b, z + 40)?, start: wide(b, z + 48)? })
+            }
+            return .ok(Directory { count: short(b, p + 10), size: word(b, p + 12), start: word(b, p + 16) })
+        }
+        p -= 1
+    }
+    .err(bad("missing end record"))
+}
+const MAX32 = 4294967295
+struct Sizes { raw: i64, packed: i64, offset: i64 }
+fn Sizes.expand(mut self: Sizes, extra: Vec(u8)) !alloc -> Result(unit, ZipError) {
+    let p = 0
+    while p <= extra.len() - 4 {
+        let end = p + 4 + short(extra, p + 2)
+        if end > extra.len() { break }
+        if short(extra, p) == 1 {
+            let fields = extra[p + 4..end]
+            let i = 0
+            if self.raw == MAX32 {
+                self.raw = wide(fields, i)?
+                i += 8
+            }
+            if self.packed == MAX32 {
+                self.packed = wide(fields, i)?
+                i += 8
+            }
+            if self.offset == MAX32 { self.offset = wide(fields, i)? }
+            return .ok
+        }
+        p = end
+    }
+    .err(bad("missing ZIP64 extra field"))
+}
+
+/// Reads with default limits.
+pub fn read(b: Vec(u8)) !alloc -> Result(Vec(Entry), ZipError) { read_with(b, Limits {}) }
+/// Checks the directory, sizes and CRC before returning entries in directory order.
+pub fn read_with(b: Vec(u8), limits: Limits) !alloc -> Result(Vec(Entry), ZipError) {
+    let d = directory(b)?
+    if d.start < 0 || d.size < 0 || d.count > limits.entries || d.start > b.len() || d.size > b.len() - d.start { return .err(bad("directory outside limits")) }
+    let end = d.start + d.size
+    let p = d.start
+    let left = limits.size
+    let work = d.start
+    let out: Vec(Entry) = []
+    for _ in 0..d.count invariant 0 <= p && p <= end {
+        if p > end - 46 || word(b, p) != 0x02014b50 || short(b, p + 34) != 0 { return .err(bad("bad directory entry")) }
+        let flags = short(b, p + 8)
+        let method = short(b, p + 10)
+        if flags & 0xf7f1 != 0 || (method != 0 && method != 8) { return .err(bad("unsupported flags or compression")) }
+        let crc = word(b, p + 16).to_u32()
+        let s = Sizes { raw: word(b, p + 24), packed: word(b, p + 20), offset: word(b, p + 42) }
+        let a = p + 46 + short(b, p + 28)
+        let e = a + short(b, p + 30)
+        let next = e + short(b, p + 32)
+        if next > end { return .err(bad("short directory entry")) }
+        let name = str.from_utf8(b[p + 46..a]).ok_or(bad("invalid UTF-8 name"))?
+        if s.raw == MAX32 || s.packed == MAX32 || s.offset == MAX32 { s.expand(b[a..e])? }
+        let q = s.offset
+        if q < 0 || q > d.start - 30 || word(b, q) != 0x04034b50 || short(b, q + 6) != flags || short(b, q + 8) != method { return .err(bad("bad local header")) }
+        let n = q + 30 + short(b, q + 26)
+        let start = n + short(b, q + 28)
+        if start > d.start || s.packed > d.start - start || s.packed > work || s.raw > left {
+            return .err(bad("entry outside limits"))
+        }
+        if n - q - 30 != name.len() || b[q + 30..n] != name.bytes() { return .err(bad("name mismatch")) }
+        work -= s.packed
+        left -= s.raw
+        let data = b[start..start + s.packed]
+        if method == 8 {
+            // zlib checks the DEFLATE stream against the supplied gzip trailer.
+            let frame: Vec(u8) = [31, 139, 8, 0, 0, 0, 0, 0, 0, 255]
+            frame.extend(data)
+            bytes.put_u32_le(mut frame, crc)
+            bytes.put_u32_le(mut frame, s.raw.wrap_u32())
+            data = gzip.decompress(frame, s.raw).map_err(|_| bad("damaged DEFLATE stream"))?
+        }
+        if data.len() != s.raw || hash.crc32(data) != crc { return .err(bad("size or CRC mismatch")) }
+        out.push(Entry { name, data })
+        p = next
+    }
+    if p != end { return .err(bad("directory size mismatch")) }
+    .ok(out)
+}
+
+/// Writes stored files, using DEFLATE when it saves space. Under 4 GiB and 65535 entries.
+pub fn write(entries: Vec(Entry)) !alloc -> Result(Vec(u8), ZipError) {
+    let out: Vec(u8) = []
+    let central: Vec(u8) = []
+    if entries.len() >= 65535 { return .err(bad("too many entries")) }
+    for file in entries {
+        if file.name.len() > 65535 || file.data.len() >= MAX32 - out.len() - central.len() - 100 - 2 * file.name.len() { return .err(bad("classic ZIP limit")) }
+        let z = gzip.compress(file.data)
+        let deflated = z.len() - 18 < file.data.len()
+        let body = if deflated { z[10..z.len() - 8] } else { file.data }
+        let header: Vec(u8) = [20, 0, 0, 8, if deflated { 8 } else { 0 }, 0, 0, 0, 33, 0]
+        bytes.put_u32_le(mut header, hash.crc32(file.data))
+        bytes.put_u32_le(mut header, body.len().to_u32())
+        bytes.put_u32_le(mut header, file.data.len().to_u32())
+        bytes.put_u16_le(mut header, file.name.len().to_u16())
+        bytes.put_u16_le(mut header, 0)
+        central.extend([80, 75, 1, 2, 20, 0])
+        central.extend(header)
+        central.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        bytes.put_u32_le(mut central, out.len().to_u32())
+        central.extend(file.name.bytes())
+        out.extend([80, 75, 3, 4])
+        out.extend(header)
+        out.extend(file.name.bytes())
+        out.extend(body)
+    }
+    let offset = out.len()
+    out.extend(central)
+    out.extend([80, 75, 5, 6, 0, 0, 0, 0])
+    bytes.put_u16_le(mut out, entries.len().to_u16())
+    bytes.put_u16_le(mut out, entries.len().to_u16())
+    bytes.put_u32_le(mut out, central.len().to_u32())
+    bytes.put_u32_le(mut out, offset.to_u32())
+    out.extend([0, 0])
+    .ok(out)
+}
+
+/// Writes under a new folder in a trusted parent. Keep other writers out during extraction.
+/// Rejects absolute paths, backslashes, colons, NUL and parent components.
+pub fn unpack(entries: Vec(Entry), folder: str) !alloc !fs -> Result(unit) {
+    for file in entries {
+        let s = file.name
+        if s == "" || s.starts_with("/") || s.contains("\\") || s.contains(":") || s.bytes().contains(0) || s.split("/").contains("..") { return .err(error("unsafe archive path")) }
+    }
+    if fs.exists(folder) { return .err(error("destination exists")) }
+    fs.make_dir(folder)?
+    for file in entries {
+        let dest = folder + "/" + file.name
+        if file.name.ends_with("/") { fs.make_dir(dest)? } else {
+            fs.make_dir(path.parent(dest) ?? folder)?
+            fs.write(dest, file.data)?
+        }
+    }
+    .ok
+}
+
+test "stored and compressed, CRC and budget" {
+    let files = [Entry { name: "é", data: [1] }, Entry { name: "b", data: "abc".repeat(100).bytes() }]
+    let b = write(files)?
+    assert_eq(read(b)?, files)
+    assert(read_with(b, Limits { size: 300 }).is_err())
+    b[32] = 2
+    assert(read(b).is_err())
+}
+
+test "unsafe names" {
+    for s in ["../a", "/a", "a/../b", "C:a", "a\\b"] { assert(unpack([Entry { name: s }], "").is_err()) }
+}
+
+test "a fresh directory only" {
+    let root = fs.temp_dir()?
+    defer let _ = fs.remove_all(root)
+    let dest = root + "/new"
+    let files = [Entry { name: "a/b", data: [1, 2] }]
+    for name in ["/a", "C:/a", "../a", "a/../../b", "a\\b"] {
+        assert(unpack([Entry { name }], dest).is_err())
+        assert(!fs.exists(dest))
+    }
+    unpack(files, dest)?
+    assert_eq(fs.read(dest + "/a/b")?, files[0].data)
+    assert(unpack(files, dest).is_err())
+}
