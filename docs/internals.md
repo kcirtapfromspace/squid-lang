@@ -121,6 +121,12 @@ downloads and WebSockets ten seconds. Then it cuts them off, even while a handle
 `http.upgrade` ends HTTP on a connection: once the answer is out, the worker forgets the descriptor and a new
 thread owns it. `std/ws` is built on that. A thread costs little while it waits: a thousand open sockets take
 about 32 MB.
+
+A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
+send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again: bytes
+of a message, and the other side still taking what was sent before the Close. Pings do not, or anybody who sends them
+without a pause could keep a thread for ever; `ws_close_over` in `ws.c` is the only place that decides it.
+
 `bench/lock.sq` measures the lock, and `examples/load.sq` a server.
 
 ## WebAssembly

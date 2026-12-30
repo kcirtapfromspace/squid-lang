@@ -146,6 +146,11 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             ended.set("${end} ${sender.join()} ${closer.join()}")
             .ok
         })
+        ["bye"] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
+            socket.close(1000, "done")?
+            ended.set("${socket.receive()}")
+            .ok
+        })
         // It is done although the client still sends.
         ["last"] => ws.accept_with(req, limits, |socket| {
             let _ = socket.receive()?
@@ -1044,6 +1049,16 @@ def closing(port):
     return s, first
 
 
+def ended(port, limit):
+    """What the last handler left behind, as soon as there is something."""
+    start = time.monotonic()
+    while True:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/ended", timeout=5) as r: end = r.read()
+        if end: return end
+        assert time.monotonic() - start < limit, "it still runs"
+        time.sleep(0.02)
+
+
 def test_close_behind_a_long_message(server_bin: str):
     """The time for the answer to a Close begins when it has gone out, not while a message is still on its way."""
     with run_server(server_bin) as (p, port):
@@ -1061,8 +1076,7 @@ def test_close_behind_a_long_message(server_bin: str):
                 time.sleep(0.1)
                 s.sendall(build_frame(8, b"\x03\xe8", mask_key=b"abcd"))
                 assert not s.recv(1)
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ended", timeout=5) as r:
-                assert r.read() == b".ok(.none) .ok .ok"
+            assert ended(port, 1) == b".ok(.none) .ok .ok"
         # Somebody who does not answer it is not waited for.
         s, got = closing(port)
         with s:
@@ -1073,22 +1087,35 @@ def test_close_behind_a_long_message(server_bin: str):
                 n += len(more)
             start = time.monotonic()
             assert not s.recv(1) and 0.2 < time.monotonic() - start < 1.5, time.monotonic() - start
-        # Nor is somebody who only sends Pings and takes his time for the answers.
-        s, got = closing(port)
-        with s, contextlib.suppress(ConnectionError):
-            got, seen, tail = len(got), None, b""
-            pings = build_frame(9, b"y" * 125, mask_key=b"abcd") * 100
-            while True:
-                if seen:
-                    assert time.monotonic() - seen < 2.5
-                    time.sleep(0.003)
-                    s.sendall(pings)
-                more = s.recv(8192 if seen else 65536)
-                if not more: break
-                got += len(more)
-                if not seen and b"\x88\x06\x03\xe8done" in tail + more: seen = time.monotonic()
-                elif not seen and got > 30000000: s.sendall(pings)
-                tail = more[-8:]
+        assert ended(port, 1) == b".ok(.none) .ok .ok"
+        # Nor is somebody who only sends Pings, whether he takes the answers slowly or at once.
+        for path, pause in ("/closing", 0.003), ("/bye", 0):
+            s, got = closing(port) if path == "/closing" else (ws_handshake(port, path)[0], b"")
+            pings = build_frame(9, b"y" * 125, mask_key=b"abcd") * (100 if pause else 10000)
+            size, closed, tail = len(got), None, b""
+            with s:
+                s.settimeout(10)
+                while not closed:
+                    more = s.recv(65536)
+                    assert more, size
+                    size += len(more)
+                    if b"\x88\x06\x03\xe8done" in tail + more: closed = time.monotonic()
+                    tail = more[-8:]
+                assert path == "/bye" or size >= 32000014, size
+                def flood():
+                    with contextlib.suppress(OSError):
+                        while True: s.sendall(pings)
+                def drain():
+                    with contextlib.suppress(OSError):
+                        while s.recv(8192 if pause else 1 << 20): time.sleep(pause)
+                threads = [threading.Thread(target=f, daemon=True) for f in (flood, drain)]
+                for t in threads: t.start()
+                # Asked there, as what the server had sent before it gave up can still take a while to read.
+                end = ended(port, 2.5)
+                assert time.monotonic() - closed > 0.2, path
+                assert end == (b".ok(.none) .ok .ok" if pause else b".ok(.none)"), end
+                with contextlib.suppress(OSError): s.shutdown(socket.SHUT_RDWR)
+                for t in threads: t.join(5)
 
 
 def test_one_reply_for_two(server_bin: str):

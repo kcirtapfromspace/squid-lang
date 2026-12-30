@@ -30,8 +30,8 @@ pub struct Accept {
     max_message: i64 = 1048576
     /// Seconds of silence before the server pings an idle client. Zero disables keepalive pings.
     ping_every: f64 = 30.0
-    /// Seconds to wait for the pong after that ping, and for a client that does not take what is sent to it.
-    /// Then the connection is closed.
+    /// Seconds to wait for the pong after that ping, for the answer to a Close, and for a client that does not take
+    /// what is sent to it. Then the connection is closed.
     ping_timeout: f64 = 30.0
 }
 
@@ -607,7 +607,8 @@ pub fn Socket.subprotocol(self: Socket) -> Option(str) { self._subprotocol }
 
 /// Seconds that `receive` waits for a message to come or to go on, and that sending waits for the other side
 /// to take it.
-/// Zero waits for ever, except that a server gives up on a client after `ping_timeout`.
+/// Zero waits for ever, except that a server gives up on a client after `ping_timeout`, and that nobody waits for
+/// ever once one side has closed.
 /// The system reports in steps what the other side has taken, so below a second a slow one can seem to have stopped.
 pub fn Socket.set_timeout(self: Socket, seconds: f64) !net -> Result(unit, WsError) {
     if _set_timeout(self._h, seconds) { .ok } else { .err(WsError { message: "invalid timeout" }) }
