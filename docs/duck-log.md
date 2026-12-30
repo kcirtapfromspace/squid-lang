@@ -19180,3 +19180,22 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
 - With `xs.extend(xs[-2..9223372036854775807])`, the sanitizer caught the subtraction before the slice check. The shared runtime now checks both ends first.
 - A file in a folder called `lib/std` could import the embedded `std/_lz`. Both compilers now keep embedded helpers for embedded modules. When testing library sources, a registered module can still load its neighbour on disk. Neither compiler suggests changing `import "_lz"` to a forbidden import.
 - A comparison that reads the list and gives no ordering agreed for small elements and counted records. Brotli, XZ and Zstandard round-tripped random and repeating inputs of 1, 2 and 4 MiB. Packing times showed no quadratic growth in those runs.
+
+## v1, Round 17: packers, numbers without end, and two errors in how we measured (2026-12-30)
+
+- Codex wrote real encoders for Brotli, XZ and Zstandard. On `dickens` they pack within 6 % of `brotli -q 5`, `xz -3` and `zstd -3`. It also made
+  all decoders faster, Zstandard most: 158 to 432 MB/s.
+- What stood in the way everywhere was a word put together from bytes, in eight modules. `bytes.u32_le`, `bytes.u64_le` and `bytes.same` ("how many
+  bytes from here and from there are equal") now do it at once. They check their bounds once, and `prove` knows what they promise. The core got
+  `leading_zeros`, `trailing_zeros` and `wrapping_sub`, which every encoder and `std/bigint` had written by hand.
+- `pidigits` had waited in the trials for `std/bigint`. When it came, Squid needed 4 times as long as Rust: the module kept decimal limbs. Codex rewrote it
+  with limbs of 32 bits: 14.3 s became 1.8 s, half of what `num-bigint` takes. Dividing where the quotient is one limb made the difference.
+  Claude checked by hand that its estimate is wrong by one at most.
+- Two errors in our own measurements, both against others or against us without anyone noticing. The `lz4` tool packed on several threads
+  while everyone else had one, so we looked 13 times slower and are 1.2 to 2 times. And two compilers from before Round 12's `TYP_TOO_BIG`
+  had been spinning for eight hours on a program that doubles its type, on the machine that measured. The final numbers were taken after both were gone.
+- Claude read `std/crypto` with one question: does a branch or an index depend on a secret? None in the source. X25519 now refuses points that give an
+  all-zero secret, and the module says that it does not wipe secrets from memory.
+- Every example in the library's comments is now compiled by `tests/docs.py`; thirteen modules had another form that was skipped.
+- `evals/agents/` has a design for the question that no public benchmark answers: the same tasks for a coding model in many languages, with hidden tests.
+  Nothing has been run.

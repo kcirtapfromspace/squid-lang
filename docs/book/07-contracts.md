@@ -67,7 +67,8 @@ A contract may call functions, as long as they have no effect but `!alloc`. It c
 ## Before and after
 
 A method that changes something says how. `old(self)` in an `ensures` is the value that `self` had when the function
-began. As values are copies, keeping it costs nothing until one of the two changes.
+began. As values are copies, keeping it costs nothing until one of the two changes. `old(self).items.len()` keeps that number
+alone, so the list below is never copied for its contract.
 
 ```squid
 struct Shelf {

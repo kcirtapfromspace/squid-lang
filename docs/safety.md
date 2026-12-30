@@ -74,4 +74,8 @@ The Squid compiler, this website and everything else in the repository that is w
   texts shared between threads, and a copy of zero bytes from a null pointer. The thread sanitizer found one more,
   in the profiler. All are repaired, with tests in `tests/audit.py` and `tests/threads.py`.
 
+- **Trials with other languages** in [`evals/`](../evals/README.md): 33 usual mistakes and 26 attacks from outside, each also in
+  Rust, Zig, Python and Blood. They found one hole in Squid: keys chosen to collide made a `HashMap` slow. Every
+  process now mixes its own random number into the hash. The table shows the three mistakes that Squid lets pass in silence, too.
+
 Nobody outside the project has reviewed it yet, and the runtime itself is tested and read, not proved.

@@ -1,6 +1,7 @@
 # Trials
 
-Being built: the rules are here, the programs and results are not complete yet.
+Four parts are measured: [speed](speed/README.md), [compression](compression/README.md), [safety](safety/README.md) and
+[security](security/README.md). A fifth, [coding models](agents/README.md), is a design that nobody has run.
 
 See the [speed and compression trial notes](TRIAL.md) for the rule critique, setup, input checks and profiles. Run `python3 evals/fetch.py` and inspect the downloaded sources before starting the trials.
 
@@ -16,7 +17,7 @@ Rust, in `bench/`.
 |---|---|---|
 | A program that calls no C cannot touch memory that is not its own | one case in `safety/` goes on after such an access, or a sanitizer reports one | holds in 33 cases |
 | A mistake is refused or stops the program with its place; it is never silent | a case in `safety/` ends with exit code 0 and a wrong answer | **refuted**: 3 of 33, see below |
-| Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks | being measured |
+| Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks | holds: [1.09](speed/README.md), or 1.25 without the two rows that flatter us |
 | Compression in the library is correct and usable | a file does not come back, a reference program cannot read what we wrote or we cannot read what it wrote, or we are more than 5 times slower than the reference | being measured |
 | Input from outside cannot stop a program or make it do endless work | a case in `security/` traps, hangs, or takes memory out of proportion | holds for [26 attacks](security/README.md), after one repair |
 | A dependency cannot do in secret what its signature does not say | a package in `security/supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so | holds in one case, `safety/helper-with-a-secret.md` |
