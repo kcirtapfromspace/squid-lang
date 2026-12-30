@@ -5,6 +5,7 @@ import "./diag"
 import "./tir"
 import "./tree"
 import "./types"
+import "./web"
 
 pub struct Package {
     name: str
@@ -197,6 +198,7 @@ pub fn Sema.run(mut self) !alloc !panic {
             self.diags.add(diag.Diag { code: "IMP_UNUSED_IMPORT", span: im.span, message: "this import is not used", fix: .some(diag.Fix { span: self.whole_line(im.span), text: "" }) })
         }
     }
+    if self.target == .web && self.diags.errors == 0 { web.check_exports(mut self) }
 }
 
 fn Sema.core_adt(self, name: str) !alloc !panic -> i64 {

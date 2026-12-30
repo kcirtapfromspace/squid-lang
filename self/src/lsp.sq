@@ -1,6 +1,7 @@
 //! The language server over standard input and output.
 import "std/fs"
 import "std/io"
+import "std/proc"
 import "std/json"
 import "std/path"
 import "std/url"
@@ -269,19 +270,21 @@ test "LSP uses short JSON escapes without changing quoted backslashes" {
     assert_eq(short_escapes(json.encode("\\u000a\t\n\r")), "\"\\\\u000a\\t\\n\\r\"")
 }
 
-fn send(encoded: str) !alloc !io {
+fn send(encoded: str) !alloc !io !proc {
     let msg = short_escapes(encoded)
-    write("Content-Length: ${msg.len()}\r\n\r\n")
-    write(msg)
-    let _ = io.flush()
+    let header = "Content-Length: ${msg.len()}\r\n\r\n"
+    if !io.write_bytes(header.bytes()) || !io.write_bytes(msg.bytes()) || !io.flush() {
+        eprint("squidc: BrokenPipe")
+        proc.exit(2)
+    }
 }
 
-fn reply<T: Show>(id: json.Value, result: T) !alloc !io -> Option(unit) {
+fn reply<T: Show>(id: json.Value, result: T) !alloc !io !proc -> Option(unit) {
     send("{\"jsonrpc\":\"2.0\",\"id\":${id.to_text()},\"result\":${json.encode(result)}}")
     .some
 }
 
-fn fail(id: json.Value, code: i64, message: str) !alloc !io -> Option(unit) {
+fn fail(id: json.Value, code: i64, message: str) !alloc !io !proc -> Option(unit) {
     send("{\"jsonrpc\":\"2.0\",\"id\":${id.to_text()},\"error\":{\"code\":${code},\"message\":${json.encode(message)}}}")
     .some
 }
@@ -331,7 +334,7 @@ fn Server.analyze(mut self) !alloc !fs !panic !proc -> Option(unit) {
     .some
 }
 
-fn Server.publish(mut self) !alloc !fs !io {
+fn Server.publish(mut self) !alloc !fs !io !proc {
     let files: HashMap(str, Vec(Diagnostic)) = HashMap.new()
     for _, d in self.docs {
         let .some(x) = d.current else { continue }
@@ -360,7 +363,7 @@ fn Server.publish(mut self) !alloc !fs !io {
     }
 }
 
-fn diagnostics(uri: str, items: Vec(Diagnostic)) !alloc !io {
+fn diagnostics(uri: str, items: Vec(Diagnostic)) !alloc !io !proc {
     send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":${json.encode(uri)},\"diagnostics\":${json.encode(items)}}}")
 }
 

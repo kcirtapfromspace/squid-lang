@@ -3,6 +3,7 @@
 //! There are no semicolons. A line continues the statement above it when it is indented deeper than
 //! where that statement starts and begins with `.` or an operator; inside parentheses and brackets
 //! line ends mean nothing.
+import "std/json"
 import "./diag"
 import "./lexer"
 import "./tree"
@@ -913,30 +914,15 @@ fn Parser.int_value(mut self, t: lexer.Token) !alloc -> Result(u64, Syntax) {
     }
 }
 
-// str.to_f64 uses a 512-byte buffer. Put long literals in scientific notation first.
+// str.to_f64 uses a 512-byte buffer. The JSON decoder reads longer numbers
+// without dropping digits that could decide which way to round.
 fn float_value(s: str) !alloc -> Option(f64) {
     if s.len() < 512 { return s.to_f64() }
-    let parts = s.lower().split("e")
-    let mantissa = parts[0]
-    let point = mantissa.find(".") ?? mantissa.len()
-    let digits = mantissa.replace(".", "")
-    let start = 0
-    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
-    if start == digits.len() { return .some(0.0) }
-    let power = point - start - 1
-    if parts.len() > 1 {
-        let e = parts[1]
-        let magnitude = 0
-        for i in 0..e.len() {
-            let c = e.byte(i)
-            if c != '+' && c != '-' { magnitude = min(s.len() + 1000, magnitude * 10 + c.to_i64() - 48) }
-        }
-        power += if e.starts_with("-") { -magnitude } else { magnitude }
-    }
-    if power > 308 { return .none }
-    if power < -324 { return .some(0.0) }
-    let tail = digits[start + 1..min(start + 490, digits.len())]
-    "${digits[start..start+1]}.${tail}e${power}".to_f64()
+    // JSON permits only one leading zero before a point or exponent.
+    let i = 0
+    while s.byte(i) == '0' && s.byte(i + 1) >= '0' && s.byte(i + 1) <= '9' { i += 1 }
+    if let .ok(v) = json.decode<f64>(s[i..]) { return .some(v) }
+    .none
 }
 
 fn Parser.primary(mut self) !alloc -> Result(tree.Expr, Syntax) {

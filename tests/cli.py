@@ -50,6 +50,48 @@ with tempfile.TemporaryDirectory() as tmp:
     squidc("nonsense", cwd=app, want=2)
     squidc("run", "missing.sq", cwd=app, want=2)
 
+    # Hints use declaration order and skip names longer than 64 bytes.
+    long_name = "z" * 65
+    (tmp / "names.sq").write_text(f"fn abc() {{}}\nfn abd() {{}}\nfn {long_name}() {{}}\nfn main() {{ abe()\n{long_name}x() }}\n")
+    text = squidc("check", "names.sq", cwd=tmp, want=1)
+    check("name hints", text.count("did you mean") == 1 and "did you mean `abc`?" in text, text)
+
+    # The last digit tips a halfway case towards the next double.
+    halfway = "1.00000000000000011102230246251565404236316680908203125"
+    decimal = halfway.ljust(511, "0") + "1"
+    (tmp / "round.sq").write_text(f"fn main() !io {{ print({decimal} > 1.0) }}\n")
+    check("round the whole literal", squidc("run", "round.sq", cwd=tmp) == "true\n")
+
+    # The chain is long even though each expression is small.
+    chain = "".join(f"const A{i} = 1 + A{i + 1}\n" for i in range(1600))
+    (tmp / "chain.sq").write_text(chain + "const A1600 = 0\nfn main() -> i64 { A0 }\n")
+    squidc("build", "chain.sq", "--emit-c", "-o", "chain.c", cwd=tmp)
+
+    (tmp / "target.sq").write_text("pub fn then() {}\nfn main() {}\n")
+    check("web exports", "TGT_EXPORT" in squidc("check", "target.sq", "--target", "web", "--json", cwd=tmp))
+    squidc("build", "target.sq", "--target", "wasm", "--emit-c", "-o", "target.c", cwd=tmp)
+    for cmd in ("run", "test"):
+        check(cmd + " web", "builds a module" in squidc(cmd, "--target", "web", cwd=tmp, want=2))
+    check("profile path", "there is no absent.sq" in squidc("profile", "absent.sq", cwd=tmp, want=2))
+    check("long output name", "NameTooLong" in squidc("build", "target.sq", "--emit-c", "-o", "x" * 256, cwd=tmp, want=2))
+    old_cc = ENV.get("SQUID_CC")
+    ENV["SQUID_CC"] = ""
+    check("empty C compiler", "AccessDenied" in squidc("run", "target.sq", cwd=tmp, want=2))
+    if old_cc is None:
+        del ENV["SQUID_CC"]
+    else:
+        ENV["SQUID_CC"] = old_cc
+
+    # Close the reader before the compiler starts so even a short write must fail.
+    for args, reason in [(("version",), "BrokenPipe"), (("doc",), "WriteFailed"), (("lsp",), "BrokenPipe")]:
+        reader, writer = os.pipe()
+        os.close(reader)
+        msg = b'{"method":"initialize","id":1}'
+        with os.fdopen(writer, "wb") as pipe:
+            p = subprocess.run([SQUIDC, *args], cwd=tmp, env=ENV, stdout=pipe, stderr=subprocess.PIPE,
+                               input=b"Content-Length: %d\r\n\r\n" % len(msg) + msg, timeout=10)
+        check(f"closed pipe for {args[0]}", p.returncode == 2 and p.stderr == f"squidc: {reason}\n".encode(), p.stderr)
+
     # Exit codes and arguments.
     (tmp / "code.sq").write_text("fn main() -> i64 { 7 }\n")
     squidc("run", "code.sq", cwd=tmp, want=7)
