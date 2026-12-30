@@ -1,5 +1,5 @@
 /// Redis over TCP, RESP2 or RESP3. Keep each client on one thread and do not copy it.
-/// Use a dedicated subscription connection. No TLS, streamed frames or push multiplexing.
+/// Use a dedicated subscription connection. No streamed frames or push multiplexing.
 /// Reconnect after transport or protocol errors. Replies allow 32 levels, 100000 values,
 /// 64 KiB lines and 32 MiB total per frame. Commands take UTF-8 arguments.
 ///
@@ -23,6 +23,7 @@ pub struct Options {
     database: i64 = 0
     timeout: f64 = 5.0
     resp3: bool = false
+    tls: Option(net.Tls) = .none
 }
 /// A failed request. Server errors leave the connection usable.
 pub struct RedisError { message: str, server: bool = false }
@@ -220,12 +221,16 @@ pub fn Client.transaction(mut self: Client, commands: Vec(Vec(str))) !alloc !net
     .ok(replies[replies.len() - 1])
 }
 
-/// Connects, authenticates and selects the database.
+/// Connects (with verified TLS when tls is set), authenticates and selects the database.
 pub fn connect(options: Options) !alloc !net -> Result(Client, RedisError) {
     if !options.timeout.is_finite() || options.timeout < 0.0 || options.database < 0 {
         return .err(bad("invalid Redis options"))
     }
-    let socket = match net.connect(options.host, options.port, options.timeout) {
+    let result = match options.tls {
+        .some(tls) => net.connect_tls(options.host, options.port, options.timeout, tls)
+        .none => net.connect(options.host, options.port, options.timeout)
+    }
+    let socket = match result {
         .ok(c) => c
         .err(e) => return .err(bad("${e}"))
     }

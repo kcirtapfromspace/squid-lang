@@ -30,6 +30,24 @@ pub fn connect(host: str, port: i64, timeout: f64) !net !alloc -> Result(Conn, N
     .ok(Conn { _h: h, _peer: peer })
 }
 
+/// Empty fields use the system authorities and the host passed to connect_tls.
+/// server_name overrides the name for SNI and certificate verification, leaving the address alone.
+pub struct Tls { ca_file: str = "", server_name: str = "" }
+
+extern fn _tls(host: str, port: i64, timeout: f64, ca: str, server: str, mut code: i64, mut peer: str, mut error: str) !net !alloc -> handle from "squid:tls"
+
+/// Connects directly and verifies the certificate and name. Timeout in seconds covers the handshake.
+/// Zero uses curl's default connection timeout. A failed TLS write shuts down both directions.
+pub fn connect_tls(host: str, port: i64, timeout: f64, tls: Tls) !net !alloc -> Result(Conn, NetError) {
+    let code = 0
+    let peer = ""
+    let message = ""
+    let h = _tls(host, port, timeout, tls.ca_file, tls.server_name, mut code, mut peer, mut message)
+    if code != 0 { return .err(_failure("connect TLS", code)) }
+    if !message.is_empty() { return .err(NetError { doing: "connect TLS", kind: 0, message }) }
+    .ok(Conn { _h: h, _peer: peer })
+}
+
 /// Port zero asks the system to choose.
 pub fn listen(host: str, port: i64) !net !alloc -> Result(Listener, NetError) {
     let p = port
@@ -166,4 +184,9 @@ test "a timeout in the middle of a line loses nothing" {
     c.close()?
     assert_eq(s.read_line()?, .some("end"))
     assert_eq(s.read_line()?, .none)
+}
+
+test "TLS takes a host, not a URL" {
+    assert(connect_tls("localhost/path", 443, 1.0, Tls {}).is_err())
+    assert(connect_tls("localhost", 443, 1.0, Tls { server_name: "a@b" }).is_err())
 }

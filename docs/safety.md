@@ -41,7 +41,7 @@ Neither can be checked, so you decide who may use them. A dependency that has ei
 The promise is as good as what is under it:
 
 - the compiler, which puts in the counting and the checks;
-- the runtime, 9,700 lines of C. 2,400 of them are in every program: memory, text, lists, maps, threads. The others come
+- the runtime, 9,800 lines of C. 2,400 of them are in every program: memory, text, lists, maps, threads. The others come
   with the module that needs them (`http`, `postgres`, `ws` ...);
 - the C compiler and the system.
 
