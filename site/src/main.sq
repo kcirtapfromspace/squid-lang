@@ -116,6 +116,28 @@ fn Site.assets(self: Site) !alloc !fs -> Result(unit) {
     .ok
 }
 
+/// Every link to a page of the site or a file of the repository has to lead somewhere.
+fn links(root: str, out: str) !alloc !fs -> Result(unit) {
+    let source = "https://github.com/kcirtapfromspace/squid-lang"
+    for file in fs.walk(out)? {
+        if !file.ends_with(".html") { continue }
+        for part in fs.read_text(out + "/" + file)?.split("href=\"")[1..] {
+            let link = html.unescape(part.split("\"")[0].split("#")[0])
+            let target = if link.starts_with(source + "/blob/v1/") || link.starts_with(source + "/tree/v1/") {
+                root + "/../" + link[source.len() + 9..]
+            } else if link.starts_with("/") && !link.starts_with("/live/") && !link.starts_with("/try/") {
+                out + link
+            } else if link.starts_with(source + "/") {
+                ""
+            } else {
+                continue
+            }
+            if !fs.exists(target) { return .err(error("${file}: ${link} leads nowhere")) }
+        }
+    }
+    .ok
+}
+
 fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
@@ -147,6 +169,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${server.ORIGIN}/sitemap.xml\n")?
     let urls = site.urls.map(|url| "<url><loc>${server.ORIGIN}${url}</loc></url>").join("\n")
     site.write("sitemap.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n${urls}\n</urlset>\n")?
+    links(root, out)?
     print("${site.urls.len()} pages + 404 in ${out}/ (${version})")
     .ok
 }
