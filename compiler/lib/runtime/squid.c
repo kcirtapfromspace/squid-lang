@@ -516,8 +516,13 @@ bool sq_next_word(SqStr s, int64_t *at, SqStr *out) {
     while (i < s.len && sq_is_space(s.ptr[i])) i++;
     if (i == s.len) return false;
     int64_t from = i;
-    while (i < s.len && !sq_is_space(s.ptr[i])) i++;
-    *at = i;
+    while (i < s.len) {
+        unsigned char c = s.ptr[i];
+        if (c <= 32 && sq_is_space(c)) break;
+        i++;
+    }
+    // Skip the delimiter already tested, if there was one.
+    *at = i + (i < s.len);
     return sq_piece(s, from, i, out);
 }
 bool sq_next_line(SqStr s, int64_t *at, SqStr *out) {
