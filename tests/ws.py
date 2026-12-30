@@ -1131,7 +1131,7 @@ def test_only_messages_are_progress(server_bin: str):
         def ask(path, parts, pause=0.0):
             s, *_, got = ws_handshake(port, path)
             with s, contextlib.suppress(OSError):
-                while path != "/impatient" and len(got) < 8: got += s.recv(8 - len(got))
+                if path != "/impatient" and len(got) < 8: got += recv_exact(s, 8 - len(got))
                 for x in parts:
                     s.sendall(x)
                     time.sleep(pause)
@@ -1146,6 +1146,9 @@ def test_only_messages_are_progress(server_bin: str):
         # What had come before the call counts, even if it is more than one read.
         end = ask("/bye/late", [f(2, b"x" * 64000)])
         assert end.startswith(b".ok(.some(.binary([120, "), end[:60]
+        for n in 2729, 2730, 8000:  # With 2730, the first read ends in the middle of the mask.
+            end = ask("/bye/late", [f(10) * n + f(1, b"hello")])
+            assert end == b'.ok(.some(.text("hello")))', (n, end[:60])
         # Parts with nothing in them, slowly and in halves, or without a gap.
         for path, end in ("/bye", b".ok(.none)"), ("/impatient", b".err(read timed out in the middle of a message)"):
             for first, more, pause in (f(1, b"", False), f(0, b"", False), 0.06), (f(1, b"", False), f(0, b"", False) * 20000, 0):

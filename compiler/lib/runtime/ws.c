@@ -66,8 +66,8 @@ typedef struct {
     /// The time of that look, once a Close is due, and whether it was after the Close.
     int64_t look;
     bool look_out;
-    /// This call of `receive` has read nothing yet.
-    bool fresh;
+    /// How much of what had come before this call of `receive` is still to be read; -1 if it has not looked yet.
+    int64_t waiting;
     // Small frames that have to go out, and that `receive` must not wait for: another thread may be in the
     // middle of a message, for a client that will only read once it has been heard. Whoever has
     // `write_lock` sends them. The one that has been begun is in `tail` (guarded by write_lock).
@@ -79,6 +79,9 @@ typedef struct {
     int tail_at, tail_end, tail_kind;
 } WsConn;
 enum { WS_PING, WS_PONG, WS_CLOSE };
+/// So often a thread that has sent what was owed looks whether there is more. That happens only if `receive` came
+/// upon a Ping each time just while this one had the lock. What is left then goes out with the next call.
+enum { WS_TURNS = 100 };
 
 static void ws_conn_drop(SqHandle *h) {
     WsConn *c = (void *)h;
@@ -181,7 +184,7 @@ static void sqx_ws__read_begin(SqHandle *h) {
     WsConn *c = (void *)h;
     c->read_until = ws_until(c);
     c->in_message = false;
-    c->fresh = true;
+    c->waiting = -1;
 }
 /// What is left in the middle of a frame must not be taken for the start of one.
 static void sqx_ws__drop_rest(SqHandle *h) { ((WsConn *)h)->at = ((WsConn *)h)->end; }
@@ -367,13 +370,13 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
     return true;
 }
 
-/// Sends what is owed. Called under write_lock. Gives 1 when all is out, 0 if nothing can go now, or -1.
+/// Sends what is owed. Called under write_lock. Gives 1 when that is out, 0 if nothing can go now, or -1.
 /// The other side can cause new Pongs all the time. So this sends no more than can be due at once, and `wait` does
-/// not hold for anything after a Close; the rest is up to `receive`.
+/// not hold for anything after a Close. If there is more by then, `owes` is still set.
 static int ws_pay(WsConn *c, bool wait, SqStr *err) {
     for (int begun = 0;;) {
         if (c->tail_at == c->tail_end) {
-            if (begun++ == 3) return !c->owes;
+            if (begun++ == 3) return 1;
             pthread_mutex_lock(&c->owed_lock);
             // Pings of the other side are answered until its Close has come, even after ours.
             if (c->close_sent) c->owed_len[WS_PING] = 0;
@@ -410,7 +413,7 @@ static int ws_pay(WsConn *c, bool wait, SqStr *err) {
 static bool ws_try_pay(WsConn *c) {
     // Whoever has the lock looks again after giving it back. So nothing is left when this one cannot get it.
     int r = 1;
-    while (c->owes && r > 0 && !pthread_mutex_trylock(&c->write_lock)) {
+    for (int turn = 0; turn < WS_TURNS && c->owes && r > 0 && !pthread_mutex_trylock(&c->write_lock); turn++) {
         r = ws_pay(c, false, NULL);
         if (r < 0) {
             c->broken = true;
@@ -464,12 +467,11 @@ static void sqx_ws__pong(SqHandle *h, SqVec *frame) {
 }
 static void sqx_ws__write_unlock(SqHandle *h) {
     WsConn *c = (void *)h;
-    for (int turn = 0;; turn++) {
-        int r = c->owes ? ws_pay(c, true, NULL) : 1;
+    for (int turn = 1;; turn++) {
+        int r = c->owes ? ws_pay(c, turn == 1, NULL) : 1;
         pthread_mutex_unlock(&c->write_lock);
         if (r < 0) return ws_conn_shutdown(c);
-        // What is owed since then, `receive` sends within a moment.
-        if (!r || !c->owes || turn == 2 || pthread_mutex_trylock(&c->write_lock)) return;
+        if (!r || !c->owes || turn == WS_TURNS || pthread_mutex_trylock(&c->write_lock)) return;
     }
 }
 /// Called under write_lock.
@@ -547,6 +549,11 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 
         // First what is there: it may have waited while this thread did something else.
         ws_buf_reserve(c, 16384);
+        if (c->waiting < 0) {
+            int there = 0;
+            ioctl(c->fd, FIONREAD, &there);
+            c->waiting = there + 16384; // TLS can have a part of it already.
+        }
         int64_t n = ws_receive_some(c, c->buf + c->end, (size_t)(c->cap - c->end), err);
         int64_t now = ws_now();
         if (n > 0) {
@@ -556,10 +563,10 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             c->ping_sent_ms = 0;
             if (c->in_message) ws_moved(c);
             // What had come before this call counts, however late the call is.
-            bool fresh = c->fresh;
-            c->fresh = false;
+            bool before = c->waiting > 0;
+            if (before) c->waiting = c->waiting > n ? c->waiting - n : 0;
             int64_t next;
-            if (!fresh && c->close_sent && ws_close_over(c, now, full, &next)) {
+            if (!before && c->close_sent && ws_close_over(c, now, full, &next)) {
                 ws_conn_shutdown(c);
                 return 1;
             }
