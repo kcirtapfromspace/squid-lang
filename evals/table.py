@@ -40,6 +40,7 @@ def speed(rows):
 
 
 def compression(rows):
+    names = {"reference": NAMES["reference"], "squid": "Squid", "rust": "Rust", **NAMES}
     total = {}
     for r in rows:
         if r.get("ns") and "error" not in r:
@@ -52,13 +53,13 @@ def compression(rows):
     head("", "", "packed to", "packs MB/s", "unpacks MB/s", "time to pack / reference", "time to unpack / reference")
     for codec in dict.fromkeys(k[0] for k in total):
         base = [total[codec, "reference", way]["ns"] for way in ("encode", "decode")]
-        for lang in dict.fromkeys(("reference", *NAMES)):
+        for lang in names:
             if (codec, lang, "encode") not in total:
                 continue
             both = [total[codec, lang, way] for way in ("encode", "decode")]
             speeds = [f"{t['input'] * 1e3 / t['ns']:.0f}" for t in both]
             times = [f"{t['ns'] / b:.2f}" for t, b in zip(both, base)]
-            row(codec, NAMES[lang], f"{100 * both[0]['packed'] / both[0]['input']:.1f} %", *speeds, *times)
+            row(codec, names[lang], f"{100 * both[0]['packed'] / both[0]['input']:.1f} %", *speeds, *times)
     print(f"\nFiles in each row: {', '.join(map(str, sorted({t['files'] for t in total.values()})))}")
 
 
