@@ -1,0 +1,7 @@
+tests/run/trap_order2.sq:2:22: warning: `count` never uses `!alloc` [EFF_UNUSED]
+    2 | fn count(p: i64) !io !alloc { for i in -p..-(p + 0) { print(i) } }
+      |                      ^^^^^^
+      = `squidc fix` removes this
+tests/run/trap_order2.sq:2:40: trap: integer overflow
+  in count
+exit 134

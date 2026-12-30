@@ -17,6 +17,10 @@ byte for byte.
 - Zig as the host language (since 2026-12-29 there is a second compiler, in Squid; see below), braces, one formatter, stable JSON diagnostics, `requires`/`ensures`,
   `Option`/`Result`, no null, no exceptions, generics by monomorphization, `Vec(T)` type syntax.
 
+- `invariant` checks a loop head, or the start of each body for a range.
+- `proved` marks a function after its contracts and has no runtime effect.
+- `old(x)` in `ensures` reads parameter `x` as it was on entry.
+
 ## What changed, and why
 
 | v0 | v1 | Why |
@@ -68,8 +72,8 @@ channels). `proc` also covers arguments and environment variables.
   and are **not** effects. The spec says so plainly.
 - `f: fn(T) !any -> U`, only as a parameter: the callback may have any effects, and they count at the
   call site. Such a parameter can be called or passed on to another `!any` parameter, not stored.
-- `trusted fn` declares its effects without having them checked, to wrap C. Outside `std` a package
-  must ask for it in its manifest.
+- `trusted fn` declares its effects without having them checked, to wrap C. A dependency
+  that has one is refused until the program's manifest says `trusted = true` for it.
 - A manifest limits what a dependency may do: `csv = { path = "../csv", effects = ["alloc"] }`.
 
 ## Syntax

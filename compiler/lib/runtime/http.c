@@ -1617,7 +1617,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     s->workers = sq_alloc(s->threads * sizeof *s->workers);
     s->active = s->threads;
     int n = 0;
-    e = pthread_attr_init(&attr);
+    int attr_err = pthread_attr_init(&attr);
+    e = attr_err;
     for (int i = 0; i < s->threads; i++) {
         s->workers[i] = (HttpWorker){.s = s, .queue = http_queue()};
         if (s->workers[i].queue < 0 && !e) e = errno;
@@ -1632,11 +1633,17 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
             if (e) http_takeover_workers(s, -1);
             else n++;
         }
-        pthread_attr_destroy(&attr);
     }
+    if (!attr_err) pthread_attr_destroy(&attr);
     if (e) s->stop = true;
+    for (int i = n; i < s->threads; i++) {
+        pthread_mutex_lock(&s->workers[i].gate);
+        s->workers[i].ended = true;
+        pthread_mutex_unlock(&s->workers[i].gate);
+    }
+    if (n < s->threads) s->active = n;
     // This thread also keeps the time for stopping, even when all others are in handlers.
-    http_accept_all(s);
+    if (n) http_accept_all(s);
     s->drain_until = http_now() + 10000;
     shutdown(s->fd, SHUT_RDWR);
     http_takeover_stop(s);

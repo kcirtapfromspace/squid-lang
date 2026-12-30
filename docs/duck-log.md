@@ -18986,3 +18986,67 @@ It takes 26 ms to check itself, where the Zig compiler (ReleaseSafe) takes 18; 4
   would have gone unseen until it mattered.
 - **Counted values make compilers simple, as long as somebody owns the tables.** The one thing that needed thought was who
   holds `Sema`. With two holders every `push` copies the table; `take` and giving back solved it in one line each.
+
+## v1, Round 8: reviewing prove (2026-12-30)
+
+A checked conversion may keep the number it was given. Reading it back from a field, element or
+payload put the smaller type on that number everywhere. With the conversion skipped, `-1` passed
+a proof of `result >= 0`. Only fresh names now have a type bound everywhere. A bound from a read
+belongs to that way through the code.
+
+A second false proof said two calls gave the same byte. A trusted function read the next byte of
+input. One wrapper called it through a function value. Another went through a cycle for which the
+walk had cached a yes before looking at all calls. Both cases now lose the assumption of equal results.
+
+Map insertion is already a call in the checked tree. Every map entry left in a place needs a key,
+including the owner of a field and a mut argument. Initializers and the runtime's call to main need
+checks of their own. Follow a known function reference and leave an unknown target's preconditions
+open. Stop expanding a contract when it comes round again. The index check covers `code_at` even
+on a continuation byte, where the runtime gives U+FFFD.
+
+### The kernel
+
+Arguments below are for well-formed terms made by the walk. The search can choose arbitrary step
+numbers, factors and splits. Only the steps that replay count. Arithmetic on terms means mathematical
+integers, including intermediate results beyond either machine limit. Checked addition and multiplication
+give up on an unrepresentable coefficient. An expression can also keep the operation as an opaque
+term. Neither case wraps. For a positive common divisor g of the coefficients, gX + b >= 0 iff
+X + floor(b/g) >= 0. Equality needs g to divide b. Negating a bound uses -x-1 for the strict side.
+Two representable coefficients can sum to -2^63. Dividing that by -1 trapped in equality normalization.
+Skip normalization when that coefficient occurs.
+
+| Terms.step | Why the conclusion follows |
+|---|---|
+| about | Select a statement below by checked index. |
+| side | Either conjunct follows from their conjunction. |
+| rest | A true disjunction with one side false needs the other side. |
+| total | Any multiple of zero is zero. Positive multiples of nonnegative terms and their sum are nonnegative. |
+| meet | Two nonnegative integers adding to zero are both zero. |
+| apart | A nonzero integer is at least 1 or at most -1. |
+| alike | Same operation, result sort and arity, with each argument identical or proved equal. Substitution preserves the result. Calls here require determinism. |
+| chain | Each equality has the current endpoint. Symmetry permits either direction and transitivity joins the path. |
+
+A clash needs false or a statement and its negation. A split needs a truth value and refutations
+of both alternatives. The original facts include the negated goal.
+
+| Terms.about | Why it holds |
+|---|---|
+| half | The distinguished constant is exactly 1 shifted left 62 places, representable in i64. |
+| length | The assumed interval is 0 through 2^62-1 inclusive. The upper term is half minus one. |
+| item of pushed | Only the old length gets the new element. All other positions keep their values. |
+| item of put | A checked replacement changes only its valid index. |
+| item of slice | Inside the slice, adding the lower endpoint gives the source index. No claim past either end. |
+| item of filled | Each position inside the length has the fill value. |
+| item of joined | Below the first length read the first list. Otherwise subtract that length and read the second. Negative and past-end indexes select the common outside value. |
+| item of list | At each literal index the corresponding argument is the element. |
+| times | Squares and products of nonnegative integers are nonnegative. A factor at least one cannot decrease a nonnegative multiplicand. |
+| quotient | For nonzero d, truncation gives a = d*q + r. For a >= 0 and d >= 1, 0 <= q <= a. Division by zero gives no identity. |
+| remainder | For d > 0, -d < r < d. For a >= 0 as well, 0 <= r <= a. With divisor -1 the remainder is zero even at the signed minimum. The overflowing quotient traps before use. |
+| masked | AND only clears bits. A nonnegative operand keeps the sign clear for signed types and bounds the result for either signedness. |
+| shifted | A valid right shift of a nonnegative integer divides by a power of two and rounds down. |
+| same | Equal sequences have equal lengths, including lengths simplified by construction. |
+| edge | Both ends of valid UTF-8 are boundaries. An in-range byte below 128 or at least 192 starts a character. An in-range ASCII byte also ends one. |
+
+The other operations supply no statements. Lists use a common default outside their bounds.
+The element rules presuppose successful constructors and writes. Bytes of text use byte indexes.
+No rule depends on the machine being able to allocate a list near the length limit.

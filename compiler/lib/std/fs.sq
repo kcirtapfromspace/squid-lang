@@ -148,6 +148,9 @@ pub fn exists(path: str) !fs !alloc -> bool { _type(path) != 0 }
 /// A regular file, following symlinks.
 pub fn is_file(path: str) !fs !alloc -> bool { _type(path) == 1 }
 
+/// Whether this process has execute permission on the path.
+pub extern fn is_executable(path: str) !fs !alloc -> bool from "squid"
+
 /// A directory, following symlinks.
 pub fn is_dir(path: str) !fs !alloc -> bool { _type(path) == 2 }
 

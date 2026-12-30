@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, subprocess, sys, tempfile, time
+import os, pathlib, select, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -33,11 +33,68 @@ with tempfile.TemporaryDirectory() as tmp:
     app = tmp / "app"
     main = app / "src/main.sq"
     check("new app runs", squidc("run", cwd=app) == "hello, world\n")
+    for cmd in ("run", "test", "build"):
+        error = squidc(cmd, "--sanitize=thread", "--target", "wasm", cwd=app, want=2)
+        check("thread sanitizer needs native", "--sanitize=thread requires a native target" in error, error)
+    squidc("build", "--sanitize=thread", "-o", "threaded", cwd=app)
+    check("thread build", subprocess.check_output([app / "threaded"]) == b"hello, world\n")
     check("from a folder below", squidc("run", cwd=app / "src") == "hello, world\n")
     check("tests", "1 passed" in squidc("test", cwd=app))
     squidc("new", "app", cwd=tmp, want=2)
     squidc("build", "-o", "out", cwd=app)
     check("built", subprocess.run([app / "out"], capture_output=True, text=True).stdout == "hello, world\n")
+    check("folder output", squidc("build", "app", "-o", ".", cwd=tmp, want=2) == "squidc: cannot write .: it is a folder\n")
+    for size in (16 << 20, (16 << 20) + 1):
+        with (tmp / "large.sq").open("wb") as large:
+            large.truncate(size)
+        check("source limit", "LEX_TOO_LONG" in squidc("check", "--json", "large.sq", cwd=tmp, want=1))
+
+    (tmp / "many.sq").write_text("fn main() {\n" + "missing()\n" * 4000 + "}\n")
+    with subprocess.Popen([SQUIDC, "check", "--json", "many.sq"], cwd=tmp, env=ENV,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        check("one diagnostic", p.stdout.readline().startswith(b"{"))
+        p.stdout.close()
+        check("early close keeps diagnostic status", p.wait(timeout=10) == 1 and not p.stderr.read())
+
+    # With only warnings the status must stay zero, even on the very first write.
+    (tmp / "warning.sq").write_text("pub fn generic<T>(x: T) -> T { x }\n")
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        p = subprocess.run([SQUIDC, "check", "--target", "web", "--json", "warning.sq"],
+                           cwd=tmp, env=ENV, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+        check("early close with warnings", p.returncode == 0 and not p.stderr, p.stderr)
+
+    # Both compilers must finish publishing the same cold cache entry.
+    (tmp / "cold.sq").write_text("fn main() -> i64 { 9 }\n")
+    builds = [subprocess.Popen([SQUIDC, "build", "cold.sq", "-o", out], cwd=tmp, env=ENV,
+                               stderr=subprocess.PIPE) for out in ("first", "second")]
+    for out, build in zip(("first", "second"), builds):
+        check("concurrent build", build.wait(timeout=60) == 0, build.stderr.read())
+        if build.returncode == 0:
+            check("concurrent output", subprocess.run([tmp / out]).returncode == 9)
+
+    # The filter must write before stdin is available, then flush once at EOF.
+    (tmp / "attached.sq").write_text('''import "std/proc"
+fn main() !alloc !io !proc -> Result(i64) {
+    let c = proc.Command { program: "sh", args: ["-c", "printf ready >&2; read line; echo $line; kill -HUP $PPID; read again"] }
+    .ok(c.attach_with(|piece| if piece.is_empty() { "!".bytes() } else { piece })?.code)
+}
+''')
+    squidc("build", "attached.sq", "-o", "attached", cwd=tmp)
+    with subprocess.Popen([tmp / "attached"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, start_new_session=True) as p:
+        try:
+            check("live stderr", select.select([p.stderr], [], [], 5)[0] and p.stderr.read(5) == b"ready")
+            p.stdin.write(b"hello\n")
+            p.stdin.flush()
+            p.wait(timeout=5)
+            out, err = p.communicate()
+        finally:
+            if p.poll() is None:
+                p.kill()
+        check("attached stdin, stdout, EOF and SIGHUP", (out, err, p.returncode) == (b"hello\n", b"!", 129), (out, err, p.returncode))
+
     (tmp / "where.sq").write_text('fn bad() -> Result(unit) { .err(error("boom")) }\n\ntest "where" {\n    bad()?\n}\n')
     check("the place of a failing ?", "where.sq:4:5: error: boom" in squidc("test", "where.sq", cwd=tmp, want=1))
     check("a folder that is missing", "there is no folder none" in squidc("build", "app", "-o", "none/x", cwd=tmp, want=2))
@@ -172,6 +229,10 @@ fn main() !io !alloc {
     got = p.stdout.read().decode()
     check("standard input in parts", p.wait() == 0 and got == 'false\nLength: 5 true\nab\ncd true\n.some(" one line")\n[]\nthe rest\n true [] .none\n', got)
 
+    (tmp / "empty.sq").write_text('import "std/io"\n\nfn main() !alloc !io { while let .some(s) = io.read_line() { print("<${s}>") } }\n')
+    p = subprocess.run([SQUIDC, "run", "--sanitize", "empty.sq"], cwd=tmp, env=ENV, input=b"\n\na\n\n", capture_output=True)
+    check("empty lines", p.returncode == 0 and p.stdout == b"<>\n<>\n<a>\n<>\n", p)
+
     # This one does not end. C compilers like to think that every loop ends by itself.
     (tmp / "loop.sq").write_text("fn main() !panic {\n    let x = 1\n    while true { x = x * 7 % 1000 }\n}\n")
     for how in ("run", "build"):
@@ -181,6 +242,18 @@ fn main() !io !alloc {
             check("an endless loop", False, f"{how}: {p}")
         except subprocess.TimeoutExpired:
             pass
+
+    import json
+    check("sample data", "3 passed" in squidc("test", HERE / "samples.sq", cwd=tmp))
+    args = ("test", HERE / "shrink.sq", "--seed", "5d1f", "--json")
+    results = squidc(*args, cwd=tmp, want=1)
+    check("same seed", results == squidc(*args, cwd=tmp, want=1))
+    rows = [json.loads(line) for line in results.splitlines()]
+    want = ["[0, 0]", "[0, 0] 1", "1 9223372036854775807", '"é"', "1 0", "0", "true", "0", "{}", ".none"]
+    got = [" ".join(line.split(" = ", 1)[1] for line in row["smallest"].splitlines()) for row in rows[:-1]]
+    check("shrinking", got == want, results)
+    check("discard", "only 0 of 1000 inputs met `requires`" in rows[-1]["message"])
+    check("count", "only 0 of 30" in squidc("test", HERE / "shrink.sq", "--filter", "discard", "--samples", "3", cwd=tmp, want=1))
 
     check("guide", "Squid in one page" in squidc("guide", cwd=tmp))
 

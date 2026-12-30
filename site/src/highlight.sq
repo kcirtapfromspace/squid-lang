@@ -19,7 +19,7 @@ fn call(s: str, end: i64) -> bool {
 
 fn kind(word: str, prev: str, next: u8, called: bool) -> str {
     match word {
-        "extern" | "trusted" | "pub" | "fn" | "let" | "if" | "else" | "while" | "for" | "in" | "return" | "match" | "struct" | "enum" | "trait" | "impl" | "mut" | "const" | "defer" | "break" | "continue" | "import" | "as" | "test" | "true" | "false" | "requires" | "ensures" => "k"
+        "extern" | "trusted" | "pub" | "fn" | "let" | "if" | "else" | "while" | "for" | "in" | "return" | "match" | "struct" | "enum" | "trait" | "impl" | "mut" | "const" | "defer" | "break" | "continue" | "import" | "as" | "test" | "true" | "false" | "requires" | "ensures" | "invariant" | "proved" | "old" => "k"
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "bool" | "str" | "f64" | "unit" | "never" => "t"
         _ => if prev == "fn" && next != '.' { "f" }
         else if word.byte(0) >= 'A' && word.byte(0) <= 'Z' { "t" }
@@ -94,7 +94,7 @@ fn Listing.token(mut self, source: str, start: i64, end: i64, cls: str) !alloc {
     }
     if word == "extern" { self.external = true }
     if self.begin < 0 { return }
-    if word == "{" || word == "}" || word == "requires" || word == "ensures" || self.external && word == "from" {
+    if word == "{" || word == "}" || word == "requires" || word == "ensures" || word == "proved" || word == "invariant" || self.external && word == "from" {
         self.finish(source, start)
     } else if word == "-" && at(source, end) == '>' {
         self.returning = true
@@ -220,4 +220,10 @@ test "only effects between the parameter list and return type belong to the func
     assert_eq(rows.len(), 2)
     assert_eq(rows[0].effects, ["io"])
     assert_eq(rows[1].effects, ["net"])
+}
+
+test "sample guards are keywords and tests stay out of the API" {
+    let code = "test \"index\" (i: i64) requires i >= 0 { assert(i >= 0) }"
+    assert(html(code).contains("<span class=\"k\">requires</span>"))
+    assert(signatures(code).is_empty())
 }

@@ -23,6 +23,9 @@ int sq_argc;
 char **sq_argv;
 _Thread_local const SqSite *sq_site;
 
+static bool sq_sampling;
+static int sq_continue(int result, SqStr message);
+static int sq_samples(const SqTest *tests, int n);
 // ---- traps
 
 #ifdef SQ_WEB
@@ -68,6 +71,7 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
 #else
     sq_str_append(&b, SQ_LIT("\n"));
 #ifdef __wasi__
+    if (sq_sampling) _exit(sq_continue(1, b));
     if (sq_cur_test) {
         printf("FAIL %s\n     %s\n", sq_cur_test->name, sq_cur_test->at);
         for (const char *l = b.ptr, *end = b.ptr + b.len, *nl; l < end && (nl = memchr(l, '\n', (size_t)(end - l))); l = nl + 1)
@@ -311,6 +315,17 @@ char *sq_cstr(SqStr s) {
     return p;
 }
 
+/// What the system calls this error. `strerror` keeps its text where all threads write.
+static inline const char *sq_errno_text(int e, char *buf, size_t n) {
+    snprintf(buf, n, "unknown error");
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+    return strerror_r(e, buf, n);
+#else
+    strerror_r(e, buf, n);
+    return buf;
+#endif
+}
+
 /// Bytes in the character at `p`, or 0 when it is not valid UTF-8.
 static int sq_utf8_len(const uint8_t *p, int64_t left) {
     uint8_t c = p[0];
@@ -355,7 +370,6 @@ static inline uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site) {
 }
 static inline bool sq_boundary(SqStr s, int64_t i) { return i == 0 || i == s.len || ((uint8_t)s.ptr[i] & 0xC0) != 0x80; }
 static inline SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site) {
-    if (to == INT64_MAX) to = s.len; // `s[a..]`
     if (SQ_UNLIKELY(from < 0 || to > s.len || from > to)) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, s.len);
@@ -840,7 +854,6 @@ static void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t) {
 }
 static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
     int64_t n = sq_vec_len(v);
-    if (to == INT64_MAX) to = n; // `v[a..]`
     if (from < 0 || to > n || from > to) {
         char m[112];
         snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, n);
@@ -1120,9 +1133,15 @@ static void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v) {
 // ---- output
 
 static void sqx_write(SqStr s) {
+#ifdef __wasi__
+    if (sq_sampling) return;
+#endif
     if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
 }
 static void sqx_print(const void *x, const SqType *t) {
+#ifdef __wasi__
+    if (sq_sampling) return;
+#endif
     if (t->kind == SQ_STR) {
         flockfile(stdout);
         sqx_write(*(const SqStr *)x);
@@ -1293,6 +1312,10 @@ void sq_unlock(SqLock *l) {
 
 // ---- how a program ends
 
+#ifdef SQ_TSAN
+// Threaded programs finish with _exit, bypassing the sanitizer's exit hook.
+const char *__tsan_default_options(void) { return "halt_on_error=1"; }
+#endif
 #ifdef SQ_LEAKS
 static int64_t sq_live_before;
 /// This counts blocks itself, and constants are never freed.
@@ -1390,6 +1413,8 @@ static int sq_tests_go_on(void) {
     return sq_tests_failed ? 1 : 0;
 }
 int sq_run_tests(const SqTest *tests, int n) {
+    for (int i = 0; i < n; i++) if (tests[i].source) return sq_samples(tests,n);
+    if (sq_argc > 1) return sq_samples(tests,n);
     sq_tests = tests;
     sq_tests_n = n;
     sq_tests_begin = sq_seconds();
@@ -1449,9 +1474,12 @@ void sq_test_fail(SqStr msg) {
 // ---- tests: each in a process of its own, several at a time
 
 int sq_run_tests(const SqTest *tests, int n) {
+    for (int i = 0; i < n; i++) if (tests[i].source) return sq_samples(tests,n);
+    if (sq_argc > 1) return sq_samples(tests,n);
     typedef struct { pid_t pid; int out; double start, end; int status; } Run;
     Run *r = calloc((size_t)n + 1, sizeof *r);
     long jobs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (jobs > 4) jobs = 4;
     if (jobs < 1) jobs = 1;
     int started = 0, running = 0, failed = 0;
     double begin = sq_seconds();
@@ -1515,3 +1543,423 @@ int sq_run_tests(const SqTest *tests, int n) {
     return failed ? 1 : 0;
 }
 #endif
+
+// Draws consume one word per choice. Missing words read as zero. The
+// shrinker can therefore delete arbitrary spans without decoding types.
+enum { SQ_WORDS = 256 };
+typedef struct { uint64_t words[SQ_WORDS]; int n; } SqTape;
+static SqTape sq_tape;
+static int sq_used, sq_length;
+static bool sq_rejected;
+static SqStr sq_inputs;
+static uint64_t sq_choice(void) {
+    return sq_used < sq_tape.n ? sq_tape.words[sq_used++] : 0;
+}
+static int sq_size(int depth) {
+    if (depth > 6) return 0;
+    unsigned x = sq_choice() % 16;
+    return x < 10 ? (int)x : x < 13 ? 0 : 1;
+}
+static uint64_t sq_number(const SqType *t) {
+    uint64_t x = sq_choice();
+    bool sign = t->kind <= SQ_I64;
+    uint64_t hi = UINT64_MAX >> (64 - 8 * t->size + sign);
+    switch (x % 20) {
+    case 0: case 1: case 2: return x % 20;
+    case 3: return UINT64_MAX;
+    case 4: return hi;
+    case 5: return sign ? hi + 1 : 0;
+    case 6: return sq_length;
+    case 7: return sq_length - 1;
+    case 8: return sq_length + 1;
+    case 9: case 10: return 0;
+    case 11: return 1;
+    case 12: return -2;
+    case 13: case 14: return x;
+    default: return (x >> 8) % 21 - 10;
+    }
+}
+// Choose a finite constructor even when the first alternative is recursive.
+static bool sq_finite(const SqType *t, const SqType **path, int depth, int *tag) {
+    if (t->kind != SQ_ENUM && t->kind != SQ_STRUCT) return true;
+    for (int i = 0; i < depth; i++) if (path[i] == t) return false;
+    if (depth == 128) return false;
+    path[depth++] = t;
+    for (int j = 0; j < (t->kind == SQ_ENUM ? t->n : 1); j++) {
+        const SqVariant *v = t->kind == SQ_ENUM ? &t->variants[j] : NULL;
+        const SqField *fields = v ? v->fields : t->fields;
+        int n = v ? v->n : t->n, i = 0;
+        while (i < n && sq_finite(fields[i].type, path, depth, NULL)) i++;
+        if (i == n) {
+            if (tag) *tag = j;
+            return true;
+        }
+    }
+    return false;
+}
+static void sq_draw_part(void *p, const SqType *t, int depth, const SqType **path, int ancestors) {
+    memset(p, 0, t->size);
+    switch (t->kind) {
+    case SQ_UNIT: return;
+    case SQ_BOOL: *(bool *)p = sq_choice() & 1; return;
+    case SQ_F64: {
+        uint64_t x = sq_choice();
+        double edges[] = {0,1,-1,0.5,-0.5,0x1.fffffffffffffp1023,-0x1.fffffffffffffp1023,0x1p-1022};
+        *(double *)p = x % 16 < 8 ? edges[x % 16] : (double)(int64_t)x / 0x1p52;
+        return;
+    }
+    case SQ_STR: {
+        int n = sq_size(depth);
+        for (int i = 0; i < n; i++) {
+            uint64_t x = sq_choice();
+            uint32_t c = x % 8 == 1 ? (x == 1 ? 233 : (x >> 8) % 0x110000) : x == 0 ? 'a' : 32 + (x >> 8) % 95;
+            SqStr ch = sqx_str_from_code(c);
+            sq_str_append(p, ch);
+            sq_str_drop(ch);
+        }
+        sq_length = (int)((SqStr *)p)->len;
+        return;
+    }
+    case SQ_VEC: case SQ_MAP: {
+        int n = sq_size(depth);
+        bool same = n > 1 && t->kind == SQ_VEC && sq_choice() % 4 == 0;
+        const SqType *k = t->elem;
+        void *a = sq_alloc(k->size), *b = t->value ? sq_alloc(t->value->size) : NULL;
+        for (int i = 0; i < n; i++) {
+            if (i && same) sq_retain_as(k, a);
+            else sq_draw_part(a, k, depth + 1, path, 0);
+            if (b) {
+                sq_draw_part(b, t->value, depth + 1, path, 0);
+                sq_map_insert(p, a, b, k, t->value);
+            } else sq_vec_push(p, a, k);
+        }
+        sq_length = b ? (int)sq_map_len(*(SqMap **)p) : n;
+        free(a);
+        free(b);
+        return;
+    }
+    case SQ_STRUCT: case SQ_ENUM: {
+        // Keep the path used by sq_finite while materializing its choice.
+        // Restarting the search at each field could alternate A -> B -> A.
+        bool terminal = depth >= 7 || sq_used >= sq_tape.n;
+        if (terminal && ancestors >= 128) sq_trap(NULL, "no finite sample");
+        const SqField *fields = t->fields;
+        int n = t->n;
+        if (t->kind == SQ_ENUM) {
+            if (!n) sq_trap(NULL, "no variant to sample");
+            int tag = (int)(sq_choice() % n);
+            if (!strncmp(t->name, "Option(", 7)) tag = 1 - tag;
+            if (terminal) {
+                if (!sq_finite(t, path, ancestors, &tag)) sq_trap(NULL, "no finite sample");
+                if (!strncmp(t->name, "Option(", 7)) tag = 1;
+            }
+            *(int32_t *)p = tag;
+            fields = t->variants[tag].fields;
+            n = t->variants[tag].n;
+        }
+        if (terminal) path[ancestors++] = t;
+        for (int i = 0; i < n; i++) {
+            const SqField *f = &fields[i];
+            void *at = (char *)p + f->offset;
+            if (f->boxed) {
+                SqHdr *box = sq_alloc(sizeof *box + f->type->size);
+                box->rc = 1;
+                memcpy(at, &box, sizeof box);
+                at = box + 1;
+            }
+            sq_draw_part(at, f->type, depth + 1, path, ancestors);
+        }
+        return;
+    }
+    default: {
+        uint64_t x = sq_number(t);
+        switch (t->size) {
+        case 1: *(uint8_t *)p = x; break;
+        case 2: *(uint16_t *)p = x; break;
+        case 4: *(uint32_t *)p = x; break;
+        case 8: *(uint64_t *)p = x; break;
+        }
+    }
+    }
+}
+static void sq_draw(void *p, const SqType *t, int depth) {
+    const SqType *path[128];
+    sq_draw_part(p, t, depth, path, 0);
+}
+static void sq_input(const char *name, const void *p, const SqType *t) {
+    sq_str_append(&sq_inputs, SQ_LIT("       "));
+    sq_str_append(&sq_inputs, sq_str_z(name));
+    sq_str_append(&sq_inputs, SQ_LIT(" = "));
+    sq_show(&sq_inputs, p, t, true);
+    sq_str_append(&sq_inputs, SQ_LIT("\n"));
+}
+// A trial runs in a fresh process on native targets. WASI resumes the
+// search from sq_die, so the search cursor lives outside the C stack.
+typedef struct {
+    const SqTest *tests;
+    int sparse, n, i, failed, count, tries, accepted, runs, width, pos, small;
+    uint64_t seed, random, specified;
+    bool seeded, json, shrinking;
+    double until;
+    SqTape best;
+    SqStr message, values;
+} SqSearch;
+static SqSearch sq_search;
+
+#ifndef __wasi__
+static FILE *sq_capture;
+static void sq_record(void) {
+    int header[] = {sq_used, (int)sq_inputs.len};
+    fwrite(header, sizeof header, 1, sq_capture);
+    if (sq_inputs.len) fwrite(sq_inputs.ptr, 1, sq_inputs.len, sq_capture);
+    fflush(sq_capture);
+    sq_str_drop(sq_inputs);
+    sq_inputs = (SqStr){0};
+}
+#else
+static void sq_record(void) {}
+#endif
+static void sq_json_string(SqStr s) {
+    putchar('"');
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char c = s.ptr[i];
+        if (c < 32) printf("\\u%04x", c);
+        else {
+            if (c == '"' || c == '\\') putchar('\\');
+            putchar(c);
+        }
+    }
+    putchar('"');
+}
+static void sq_report(const SqTest *t, bool ok) {
+    SqSearch *s = &sq_search;
+    if (!ok) s->failed++;
+    if (s->json) {
+        printf("{\"test\":");
+        sq_json_string(sq_str_z(t->name));
+        printf(",\"ok\":%s,\"at\":", ok ? "true" : "false");
+        sq_json_string(sq_str_z(t->at));
+        if (t->source) printf(",\"seed\":\"%" PRIx64 "\",\"input\":%d,\"samples\":%d", s->seed, s->accepted, s->count);
+        printf(",\"message\":");
+        sq_json_string(s->message);
+        printf(",\"smallest\":");
+        sq_json_string(s->values);
+        puts("}");
+    } else {
+        printf("%s %s", ok ? "ok  " : "FAIL", t->name);
+        if (s->shrinking) printf(" (input %d of %d)", s->accepted, s->count);
+        putchar('\n');
+        if (!ok) {
+            printf("     %s\n", t->at);
+            for (int64_t i = 0; i < s->message.len; i++) {
+                if (!i || s->message.ptr[i-1] == '\n') printf("     | ");
+                putchar(s->message.ptr[i]);
+            }
+            if (s->message.len && s->message.ptr[s->message.len-1] != '\n') putchar('\n');
+            if (s->shrinking) printf("     smallest input\n%.*s", (int)s->values.len, s->values.ptr);
+            if (t->source) printf("     again: squidc test %.*s --seed %" PRIx64 " --samples %d\n",
+                (int)(strrchr(t->at, ':') - t->at), t->at, s->seed, s->count);
+        }
+    }
+    sq_str_drop(s->values);
+    sq_str_drop(s->message);
+    s->values = s->message = (SqStr){0};
+    s->shrinking = false;
+    s->tries = s->accepted = 0;
+    s->i++;
+}
+static void sq_fresh(void) {
+    SqSearch *s = &sq_search;
+    sq_tape.n = SQ_WORDS;
+    for (int i = 0; i < SQ_WORDS; i++) {
+        uint64_t x = (s->random += UINT64_C(0x9e3779b97f4a7c15));
+        x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+        sq_tape.words[i] = x ^ (x >> 31);
+    }
+}
+static bool sq_smaller(void) {
+    SqSearch *s = &sq_search;
+    if (++s->runs > 350 || sq_seconds() >= s->until) return false;
+    sq_tape = s->best;
+    // Short sparse prefixes let a length change together with a later
+    // constrained index. Missing choices between them default to zero.
+    while (s->sparse < 120) {
+        int j = s->sparse++;
+        int len = 1 + j % 4;
+        uint64_t a = j / 24, b = (j / 4) % 6;
+        if (len == 1 && b) continue;
+        if (s->best.n && a > s->best.words[0] && s->best.n <= len) continue;
+        sq_tape = (SqTape){.n = len};
+        sq_tape.words[len-1] = b;
+        sq_tape.words[0] = a;
+        return true;
+    }
+    while (s->width) {
+        if (s->pos + s->width <= sq_tape.n) {
+            int i = s->pos++;
+            sq_tape.n -= s->width;
+            memmove(sq_tape.words+i, sq_tape.words+i+s->width, (sq_tape.n-i)*sizeof(uint64_t));
+            return true;
+        }
+        s->pos = 0;
+        s->width /= 2;
+    }
+    while (s->pos < sq_tape.n) {
+        uint64_t *x = &sq_tape.words[s->pos];
+        if (s->small < 9 && (uint64_t)s->small < *x) {
+            *x = s->small++;
+            return true;
+        }
+        s->pos++;
+        s->small = 0;
+    }
+    return false;
+}
+static int sq_continue(int result, SqStr message) {
+    SqSearch *s = &sq_search;
+    while (s->i < s->n) {
+        const SqTest *t = s->tests + s->i;
+        if (result >= 0) {
+            if (!s->shrinking && result != 2) s->accepted++;
+            if (result == 1) {
+                sq_str_drop(s->message);
+                sq_str_drop(s->values);
+                s->message = message;
+                s->values = sq_inputs;
+                sq_inputs = (SqStr){0};
+                sq_tape.n = sq_used;
+                s->best = sq_tape;
+                if (!s->shrinking && t->source) {
+                    s->shrinking = true;
+                    s->until = sq_seconds() + 1.9;
+                    s->sparse = s->runs = s->pos = s->small = 0;
+                    s->width = sq_used;
+                } else if (s->sparse <= 120 && !s->pos && !s->small) {
+                    s->sparse = 120;
+                    s->width = sq_used;
+                } else if (s->width) s->pos--;
+                else { s->small = 0; s->pos++; }
+            } else sq_str_drop(message);
+            sq_str_drop(sq_inputs);
+            sq_inputs = message = (SqStr){0};
+            result = -1;
+            if (!t->source || s->accepted == s->count || s->shrinking) {
+                if (!s->shrinking || !sq_smaller()) {
+                    sq_report(t, !s->shrinking && !s->message.len);
+                    continue;
+                }
+            } else if (s->tries >= 10*s->count) {
+                char b[128];
+                snprintf(b, sizeof b, "only %d of %d inputs met `requires`", s->accepted, s->tries);
+                s->message = sq_str_new(b, strlen(b));
+                sq_report(t, false);
+                continue;
+            }
+        }
+        if (!s->shrinking) {
+            if (!s->tries) {
+                s->seed = 14695981039346656037ULL;
+                if (t->source) for (const unsigned char *p = (const unsigned char *)t->source; *p; p++)
+                    s->seed = (s->seed ^ *p) * 1099511628211ULL;
+                if (s->seeded) s->seed = s->specified;
+                s->random = s->seed;
+            }
+            sq_fresh();
+            s->tries++;
+        }
+        sq_used = sq_length = 0;
+        sq_rejected = false;
+#ifdef __wasi__
+        sq_test_failed = false;
+        t->run();
+        result = sq_rejected ? 2 : sq_test_failed;
+        if (sq_test_failed) sq_str_append(&sq_test_err, SQ_LIT("\n"));
+        message = sq_test_err;
+        sq_test_err = (SqStr){0};
+#else
+        rewind(sq_capture);
+        if (ftruncate(fileno(sq_capture), 0)) return 2;
+        fflush(stdout);
+        pid_t pid = fork();
+        if (pid < 0) return 2;
+        if (!pid) {
+            dup2(fileno(sq_capture), 2);
+            if (s->shrinking || t->source) {
+                int fd = open("/dev/null", O_WRONLY);
+                dup2(fd, 1);
+                close(fd);
+            } else dup2(2, 1);
+            sq_leaks_from_here();
+            t->run();
+            _exit(sq_finish(sq_rejected ? 77 : 0));
+        }
+        int status;
+        for (;;) {
+            pid_t done = waitpid(pid, &status, s->shrinking ? WNOHANG : 0);
+            if (done == pid) break;
+            if (done < 0 && errno != EINTR) return 2;
+            if (s->shrinking && sq_seconds() >= s->until) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                status = 0;
+                break;
+            }
+            if (!done) usleep(200);
+        }
+        result = status == 0 ? 0 : status == (77 << 8) ? 2 : 1;
+        if (result == 1) {
+            fseek(sq_capture, 0, SEEK_END);
+            long size = ftell(sq_capture);
+            rewind(sq_capture);
+            int h[2];
+            if (t->source && fread(h, sizeof h, 1, sq_capture) && h[0] >= 0 && h[0] <= SQ_WORDS && h[1] >= 0 && h[1] <= size-(long)sizeof h) {
+                sq_used = h[0];
+                sq_inputs = sq_str_new(NULL, h[1]);
+                if (h[1] && !fread((void *)sq_inputs.ptr, h[1], 1, sq_capture)) return 2;
+            } else rewind(sq_capture);
+            size -= ftell(sq_capture);
+            if (size > 0) {
+                message = sq_str_new(NULL, size);
+                if (!fread((void *)message.ptr, size, 1, sq_capture)) return 2;
+            } else message = sq_str_new("test process failed", 19);
+        }
+#endif
+    }
+    if (!s->json) printf("%d passed, %d failed\n", s->n-s->failed, s->failed);
+    fflush(stdout);
+    return !!s->failed;
+}
+static int sq_samples(const SqTest *tests, int n) {
+    SqSearch *s = &sq_search;
+    s->tests = tests;
+    s->n = n;
+    s->count = 100;
+    for (int i = 1; i < sq_argc; i++) {
+        char *a = sq_argv[i];
+        if (!strcmp(a, "--json")) s->json = true;
+        else if (!strcmp(a, "--samples") || !strcmp(a, "--seed")) {
+            bool seed = !strcmp(a, "--seed");
+            char *end;
+            if (++i >= sq_argc) return 2;
+            errno = 0;
+            uint64_t x = strtoull(sq_argv[i], &end, seed ? 16 : 10);
+            if (errno || *end || end == sq_argv[i] || *sq_argv[i] == '-' || (!seed && (!x || x > 100000000))) {
+                fprintf(stderr, "invalid value for %s\n", a);
+                return 2;
+            }
+            if (seed) { s->seeded = true; s->specified = x; }
+            else s->count = (int)x;
+        }
+    }
+    sq_sampling = true;
+#ifndef __wasi__
+    sq_capture = tmpfile();
+    if (!sq_capture) { perror("test output"); return 2; }
+#endif
+    int result = sq_continue(-1, (SqStr){0});
+#ifndef __wasi__
+    fclose(sq_capture);
+#endif
+    return result;
+}

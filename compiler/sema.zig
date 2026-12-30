@@ -494,9 +494,9 @@ pub const Sema = struct {
         }
         const sym = s.modules[m].names.get(name.text) orelse s.modules[0].names.get(name.text) orelse {
             const hint: []const u8 = inline for (.{
-                .{ "String", "`str`" },   .{ "string", "`str`" }, .{ "int", "`i64`" },       .{ "float", "`f64`" },          .{ "usize", "`i64`" }, .{ "f32", "`f64`" },
-                .{ "List", "`Vec(T)`" },  .{ "Map", "`HashMap(K, V)`" }, .{ "Array", "`Vec(T)`" }, .{ "Bytes", "`Vec(u8)`" }, .{ "bytes", "`Vec(u8)`" }, .{ "void", "`unit`" }, .{ "char", "`str` or `u32`" },
-                .{ "Set", "`HashSet(T)`" }, .{ "boolean", "`bool`" },
+                .{ "String", "`str`" },        .{ "string", "`str`" },        .{ "int", "`i64`" },      .{ "float", "`f64`" },     .{ "usize", "`i64`" },     .{ "f32", "`f64`" },
+                .{ "List", "`Vec(T)`" },       .{ "Map", "`HashMap(K, V)`" }, .{ "Array", "`Vec(T)`" }, .{ "Bytes", "`Vec(u8)`" }, .{ "bytes", "`Vec(u8)`" }, .{ "void", "`unit`" },
+                .{ "char", "`str` or `u32`" }, .{ "Set", "`HashSet(T)`" },    .{ "boolean", "`bool`" },
             }) |h| {
                 if (std.mem.eql(u8, h[0], name.text)) break "; write " ++ h[1];
             } else "";
@@ -718,12 +718,17 @@ pub const Sema = struct {
         return true;
     }
 
+    pub fn sampleable(s: *Sema, ty: Type) bool {
+        var seen: std.AutoHashMapUnmanaged(Type, void) = .empty;
+        return s.structural(ty, 0, &seen);
+    }
+
     fn structural(s: *Sema, ty: Type, bit: u64, seen: *std.AutoHashMapUnmanaged(Type, void)) bool {
         switch (s.types.kind(ty)) {
             .simple => return switch (ty) {
                 .err, .never, .hole => true,
                 .ptr => bit == bound_show,
-                .handle => bit != bound_ord,
+                .handle => bit != 0 and bit != bound_ord,
                 .f64 => bit != bound_hash,
                 .bool_, .unit => bit != bound_ord,
                 else => true,

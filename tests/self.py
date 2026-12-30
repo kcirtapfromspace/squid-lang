@@ -32,11 +32,12 @@ MODES = {
     "lsp": ["lsp"],
     "json": ["check", "--json"],
     "text": ["check"],
+    "test": ["test", "--emit-c"],
     "c": ["build", "--emit-c"],
     "wasm": ["build", "--emit-c", "--target", "wasm"],
     "web": ["build", "--emit-c", "--target", "web"],
 }
-SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "http_stress", "ws", "postgres")
+SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "audit", "prove", "prove_fuzz", "http_stress", "ws", "postgres")
 
 
 class Failure(Exception):
@@ -69,6 +70,7 @@ def build(compiler, stage):
 
 # Each probe calls the module from a program with a main. Core is implicit.
 PROBES = {
+    "explore": 'explore(0, |s| [explore.Step { name: "stay", to: s }], |_| true, 1)',
     "bytes": "hex([])", "cli": 'Parser { usage: "" }', "core": 'error("")',
     "csv": 'parse("")', "env": "args()", "fs": 'open("")', "gzip": "compress([])",
     "hash": "sha256([])", "html": 'escape("")', "http": 'get("")', "io": "read_line()",
@@ -76,6 +78,17 @@ PROBES = {
     "net": 'connect("", 0, 0.0)', "path": 'name("")', "postgres": 'open("")',
     "proc": 'run(["true"])', "proto": "Writer.new()", "rand": "bytes(1)",
     "regex": 'compile("")', "sqlite": "memory()", "task": "cores()", "time": "now()",
+    "redis": 'connect(redis.Options {})',
+    "markdown": 'render("")',
+    "jwt": 'verify("", [], jwt.Options { now: 0 })',
+    "uuid": 'v4()',
+    "semver": 'parse("1.0.0")',
+    "decimal": 'parse("0")',
+    "diff": 'lines("", "")',
+    "png": 'read([])',
+    "term": 'width("")',
+    "metrics": 'counter("hits_total")',
+    "lru": 'new<str>(lru.Options {})',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 
@@ -212,6 +225,9 @@ def compare_random(ref, stage, options):
                 return flow(seed).program()[0]
             except Exception:
                 pass  # It would run for too long.
+        if i % 10 == 2:
+            ty = rnd.choice(["i8", "bool", "str", "Result(i64)", "Option(Vec(u32))"])
+            return f'test "sample" (xs: Vec({ty}), i: i64) requires 0 <= i && i < xs.len() {{ assert(xs.contains(xs[i])) }}\nfn main() {{}}\n'
         text = rnd.choice(texts)
         for _ in range(rnd.choice((1, 2, 3, 5))):
             text = vary(text, rnd)
@@ -228,7 +244,7 @@ def compare_random(ref, stage, options):
             results = []
             for compiler in (ref, stage):
                 output.unlink(missing_ok=True)
-                p = run(compiler, "build", "--emit-c", file, "-o", output)
+                p = run(compiler, "test" if i % 10 <= 2 else "build", "--emit-c", file, "-o", output)
                 results.append((p.stdout, p.stderr, p.returncode, output.read_bytes() if output.exists() else None))
             output.unlink(missing_ok=True)
             if results[0] != results[1]:
@@ -258,7 +274,7 @@ def compare_modes(ref, stage, options, modes):
             failed = set()
             emitted = set()
             for mode in modes:
-                is_c = mode in ("c", "wasm", "web")
+                is_c = mode in ("c", "wasm", "web", "test")
                 args = [*MODES[mode], *file] if mode == "doc" else [*MODES[mode], file]
                 if is_c:
                     args.extend(["-o", output])
@@ -292,7 +308,7 @@ def compare_modes(ref, stage, options, modes):
         total = len(cases)
         for mode in modes:
             print(f"{mode}: {sum(mode not in r for r in results)}/{total} equal")
-        for mode in ("c", "wasm", "web"):
+        for mode in ("c", "wasm", "web", "test"):
             if mode in modes:
                 n = sum(mode in e for e in emitted)
                 same = sum(mode in e and mode not in r for r, e in zip(results, emitted))
@@ -323,6 +339,7 @@ pool = cf.ThreadPoolExecutor
 limit = int(sys.argv.pop(1))
 cf.ThreadPoolExecutor = lambda max_workers=None, **kw: pool(min(limit, max_workers or limit), **kw)
 sys.argv.pop(0)
+sys.path.insert(0, "tests")
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
     for name in options.suite or SUITES:

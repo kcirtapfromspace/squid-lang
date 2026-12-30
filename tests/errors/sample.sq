@@ -1,0 +1,7 @@
+import "std/task"
+
+struct Call { f: fn(i64) -> i64 }
+
+test "function" (_f: fn() -> i64) {} //~ TYP_SAMPLE
+test "nested" (_x: Vec(Call)) {} //~ TYP_SAMPLE
+test "lock" (_m: task.Mutex(i64)) {} //~ TYP_SAMPLE

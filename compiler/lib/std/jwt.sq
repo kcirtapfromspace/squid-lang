@@ -1,0 +1,99 @@
+/// HS256 JSON Web Tokens. This code has not been audited.
+///
+///     import "std/json"
+///     import "std/jwt"
+///     fn main() !alloc -> Result(unit) {
+///         let claims = json.parse("{}")?
+///         let key = "example only, use a random secret".bytes()
+///         let token = jwt.sign(claims, key)?
+///         let _ = jwt.verify(token, key, jwt.Options { now: 123 })?
+///         .ok
+///     }
+
+//! Compact serialization with canonical base64url.
+
+import "std/bytes"
+import "std/hash"
+import "std/json"
+
+/// Verification time in Unix seconds. If aud is present, supply the expected audience.
+/// A configured audience requires aud. Only integer exp and nbf are accepted.
+pub struct Options { now: i64, audience: Option(str) = .none }
+/// An invalid key, token or claim.
+pub struct JwtError { message: str }
+/// The reason without the token.
+pub fn JwtError.show(self: JwtError) -> str { self.message }
+fn bad(s: str) -> JwtError { JwtError { message: s } }
+const _HEADER = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+
+/// Sign an object with a random secret of at least 32 bytes. Maximum token 1 MiB.
+/// This module has not been audited.
+pub fn sign(claims: json.Value, key: Vec(u8)) !alloc -> Result(str, JwtError) {
+    if key.len() < 32 { return .err(bad("short key")) }
+    let .object(_) = claims else { return .err(bad("expected object")) }
+    let input = _HEADER + "." + bytes.base64_url(json.encode(claims).bytes())
+    if input.len() > 1048576 - 44 { return .err(bad("token too large")) }
+    .ok(input + "." + bytes.base64_url(hash.hmac_sha256(key, input.bytes())))
+}
+
+fn decode(s: str) !alloc -> Result(Vec(u8), JwtError) {
+    let .ok(data) = bytes.from_base64(s) else { return .err(bad("bad base64url")) }
+    if bytes.base64_url(data) != s { return .err(bad("bad base64url")) }
+    .ok(data)
+}
+
+fn object(s: str) !alloc -> Result(json.Value, JwtError) {
+    let invalid = bad("expected JSON object")
+    let .some(text) = str.from_utf8(decode(s)?) else { return .err(invalid) }
+    let .ok(value) = json.parse(text) else { return .err(invalid) }
+    let .object(_) = value else { return .err(invalid) }
+    .ok(value)
+}
+
+fn matches(aud: json.Value, expected: str) -> bool {
+    match aud {
+        .str(s) => s == expected
+        .list(xs) => xs.all(|v| !v.as_str().is_none()) && xs.contains(json.Value.str(expected))
+        _ => false
+    }
+}
+
+/// Verify compact HS256 with constant-time MAC comparison. No critical extensions.
+/// exp is exclusive, nbf inclusive. Both claims are optional.
+pub fn verify(token: str, key: Vec(u8), options: Options) !alloc -> Result(json.Value, JwtError) {
+    let invalid = bad("invalid token")
+    if token.len() > 1048576 || key.len() < 32 { return .err(invalid) }
+    let [h, p, s] = token.split(".") else { return .err(invalid) }
+    if s.len() != 43 { return .err(invalid) }
+    let mac = hash.hmac_sha256(key, (h + "." + p).bytes())
+    if !hash.constant_time_eq(mac, decode(s)?) { return .err(invalid) }
+    let header = object(h)?
+    if header.get("alg") != .some(json.Value.str("HS256")) || !header.get("crit").is_none() || !header.get("b64").is_none() { return .err(bad("unsupported header")) }
+    let claims = object(p)?
+    if let .some(exp) = claims.get("exp") {
+        let .int(end) = exp else { return .err(invalid) }
+        if options.now >= end { return .err(bad("expired")) }
+    }
+    if let .some(nbf) = claims.get("nbf") {
+        let .int(start) = nbf else { return .err(invalid) }
+        if options.now < start { return .err(bad("not yet valid")) }
+    }
+    if let .some(expected) = options.audience {
+        let .some(aud) = claims.get("aud") else { return .err(bad("missing audience")) }
+        if !matches(aud, expected) { return .err(bad("wrong audience")) }
+    } else if !claims.get("aud").is_none() { return .err(bad("unexpected audience")) }
+    .ok(claims)
+}
+
+test "claim boundaries" {
+    let key = "k".repeat(32).bytes()
+    let claims = json.parse("{\"aud\":[\"a\",\"b\"],\"exp\":10,\"nbf\":9}")?
+    let t = sign(claims, key)?
+    let o = Options { now: 9, audience: .some("b") }
+    assert_eq(verify(t, key, o)?, claims)
+    assert(verify(t + "a", key, o).is_err())
+    o.now = 10
+    assert(verify(t, key, o).is_err())
+    o.now = 8
+    assert(verify(t, key, o).is_err())
+}

@@ -34,11 +34,7 @@ pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
     if self.timeout.is_some() && (!timeout.is_finite() || timeout < 0.0) {
         return .err(ProcError { program, message: "invalid timeout" })
     }
-    let vars: Vec(str) = []
-    for k, v in self.env {
-        if k == "" || k.contains("=") { return .err(ProcError { program, message: "invalid environment name" }) }
-        vars.push("${k}=${v}")
-    }
+    let vars = self.variables()?
     let argv = [program]
     argv.extend(self.args)
     let code = 0
@@ -47,6 +43,49 @@ pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
     let e = _run(argv, vars, self.cwd.is_some(), self.cwd ?? "", self.input, timeout, mut code, mut out, mut err)
     if e != 0 { return .err(ProcError { program, message: _reason(e), timed_out: _timeout(e) }) }
     .ok(Output { code, out, err })
+}
+
+fn Command.variables(self) !alloc -> Result(Vec(str), ProcError) {
+    let program = self.program
+    let vars: Vec(str) = []
+    for k, v in self.env {
+        if k == "" || k.contains("=") { return .err(ProcError { program, message: "invalid environment name" }) }
+        vars.push("${k}=${v}")
+    }
+    .ok(vars)
+}
+
+/// How an attached program ended. The code is its exit code or 128 plus the signal.
+/// The signal is zero for an ordinary exit, even for codes above 128.
+pub struct Status { code: i64, signal: i64 }
+
+extern fn _attach(argv: Vec(str), vars: Vec(str), change: bool, dir: str, filter: bool, f: fn(Vec(u8)) !any -> Vec(u8), mut code: i64, mut signal: i64) !proc !io !alloc -> i32 from "squid"
+
+/// Runs on this terminal, forwarding SIGTERM, SIGHUP and SIGINT (unless already in
+/// the foreground together). Inherits standard input, output and error.
+/// Only one attachment at a time. Leave input empty and timeout unset.
+pub fn Command.attach(self) !alloc !proc !io -> Result(Status, ProcError) {
+    self.attached(false, |piece| piece)
+}
+
+/// Like attach, passing each piece of standard error to f and writing its answer
+/// to standard error. One empty piece at EOF lets f flush any bytes it held back.
+pub fn Command.attach_with(self, f: fn(Vec(u8)) !any -> Vec(u8)) !alloc !proc !io -> Result(Status, ProcError) {
+    self.attached(true, f)
+}
+
+fn Command.attached(self, filter: bool, f: fn(Vec(u8)) !any -> Vec(u8)) !alloc !proc !io -> Result(Status, ProcError) {
+    let program = self.program
+    if self.input != "" || self.timeout.is_some() {
+        return .err(ProcError { program, message: "attach cannot set input or timeout" })
+    }
+    let argv = [program]
+    argv.extend(self.args)
+    let code = 0
+    let signal = 0
+    let e = _attach(argv, self.variables()?, self.cwd.is_some(), self.cwd ?? "", filter, f, mut code, mut signal)
+    if e != 0 { return .err(ProcError { program, message: _reason(e) }) }
+    .ok(Status { code, signal })
 }
 
 /// Runs a program followed by its arguments.
@@ -114,4 +153,19 @@ test "stop is sticky" {
     let _ = run(["sh", "-c", "kill -INT ${pid()}"])?
     assert(wait_stop(1.0))
     assert(stopping())
+}
+
+test "attach inherits the terminal and overrides the environment" {
+    let c = Command { program: "sh", args: ["-c", "test \"$SQUID_TEST\" = yes && exit 7"], cwd: .some("/") }
+    c.env["SQUID_TEST"] = "yes"
+    assert_eq(c.attach()?, Status { code: 7, signal: 0 })
+    assert(Command { program: "/no/such/command" }.attach().is_err())
+    assert_eq(Command { program: "sh", args: ["-c", "kill -TERM $$"] }.attach()?, Status { code: 143, signal: 15 })
+    c.env["bad=name"] = ""
+    assert(c.attach().is_err())
+}
+
+test "attached filter drains a full pipe" {
+    let c = Command { program: "sh", args: ["-c", "head -c 200000 /dev/zero >&2"] }
+    assert_eq(c.attach_with(|piece| piece[0..0])?.code, 0)
 }

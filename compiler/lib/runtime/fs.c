@@ -18,13 +18,8 @@ static int64_t sqx_fs__kind(int32_t e) {
 }
 
 static SqStr sqx_fs__reason(int32_t e) {
-    char buf[256] = "unknown error";
-#if defined(__GLIBC__) && defined(_GNU_SOURCE)
-    const char *p = strerror_r(e, buf, sizeof buf);
-#else
-    strerror_r(e, buf, sizeof buf);
-    const char *p = buf;
-#endif
+    char buf[256];
+    const char *p = sq_errno_text(e, buf, sizeof buf);
     return sq_str_lossy(p, strlen(p));
 }
 
@@ -385,5 +380,14 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
     free(p);
     free(q);
     return e;
+}
+
+static bool sqx_fs_is_executable(SqStr path) {
+    char *p = sq_cstr(path);
+    if (!p) return false;
+    int r;
+    FS_TRY(r, access(p, X_OK));
+    free(p);
+    return r == 0;
 }
 #undef FS_TRY

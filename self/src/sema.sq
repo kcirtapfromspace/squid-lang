@@ -795,13 +795,19 @@ pub fn Sema.satisfies(mut self, ty: i64, bounds: i64) !alloc -> bool {
     true
 }
 
+pub fn Sema.sampleable(mut self, ty: i64) !alloc -> bool {
+    let seen: HashSet(i64) = HashSet.new()
+    self.structural(ty, 0, mut seen)
+}
+
 fn Sema.structural(mut self, ty: i64, bit: i64, mut seen: HashSet(i64)) !alloc -> bool {
     match self.types.kind(ty) {
         .simple => {
             if ty == types.ERR || ty == types.NEVER || ty == types.HOLE { true }
             else if ty == types.PTR { bit == SHOW }
             else if ty == types.F64 { bit != HASH }
-            else if ty == types.HANDLE || ty == types.BOOL || ty == types.UNIT { bit != ORD }
+            else if ty == types.HANDLE { bit != 0 && bit != ORD }
+            else if ty == types.BOOL || ty == types.UNIT { bit != ORD }
             else { true }
         }
         .param(_, _, bounds) => bounds & bit != 0

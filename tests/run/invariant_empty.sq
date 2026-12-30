@@ -1,0 +1,6 @@
+fn main() !io {
+    let xs: Vec(i64) = []
+    for x in xs
+        invariant false
+    { print(x) }
+}

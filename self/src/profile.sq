@@ -6,7 +6,6 @@ import "std/io"
 import "std/json" as js
 import "std/path"
 import "std/proc"
-import "std/task"
 import "./codegen"
 import "./diag"
 import "./library"
@@ -608,237 +607,6 @@ pub fn Profile.json(self, ctx: ProfileText) !alloc -> str {
     out + "\n}\n"
 }
 
-// ---- running a child with inherited stdio and signal forwarding
-
-extern fn access(p: u64, mode: i32) !ffi -> i32 from "c"
-extern fn calloc(n: u64, size: u64) !ffi -> u64 from "c"
-extern fn close(fd: i32) !ffi -> i32 from "c"
-extern fn dup2(old_fd: i32, new_fd: i32) !ffi -> i32 from "c"
-extern fn execvp(file: u64, argv: u64) !ffi -> i32 from "c"
-extern fn fclose(fp: u64) !ffi -> i32 from "c"
-extern fn fflush(fp: u64) !ffi -> i32 from "c"
-extern fn fgetc(fp: u64) !ffi -> i32 from "c"
-extern fn fmemopen(buf: u64, size: u64, mode: u64) !ffi -> u64 from "c"
-extern fn fork() !ffi -> i32 from "c"
-extern fn fputc(c: i32, fp: u64) !ffi -> i32 from "c"
-extern fn free(p: u64) !ffi -> unit from "c"
-extern fn getpgrp() !ffi -> i32 from "c"
-extern fn getpid() !ffi -> i32 from "c"
-extern fn kill(pid: i32, sig: i32) !ffi -> i32 from "c"
-extern fn memset(dst: u64, c: i32, n: u64) !ffi -> u64 from "c"
-extern fn pipe(fds: u64) !ffi -> i32 from "c"
-extern fn pthread_sigmask(how: i32, set: u64, old: u64) !ffi -> i32 from "c"
-extern fn read(fd: i32, buf: u64, n: u64) !ffi -> i64 from "c"
-extern fn setenv(name: u64, value: u64, overwrite: i32) !ffi -> i32 from "c"
-extern fn sigaddset(set: u64, sig: i32) !ffi -> i32 from "c"
-extern fn sigemptyset(set: u64) !ffi -> i32 from "c"
-extern fn signal(sig: i32, handler: u64) !ffi -> u64 from "c"
-extern fn sigwait(set: u64, sig: u64) !ffi -> i32 from "c"
-extern fn strndup(s: str) !ffi -> u64 from "c"
-extern fn tcgetpgrp(fd: i32) !ffi -> i32 from "c"
-extern fn waitpid(pid: i32, status: u64, options: i32) !ffi -> i32 from "c"
-extern fn write(fd: i32, buf: u64, n: u64) !ffi -> i64 from "c"
-extern fn _exit(code: i32) !ffi from "c"
-
-fn poke_u64(addr: u64, val: u64) !ffi {
-    for i in 0..8 {
-        let b = ((val >> (8 * i).to_u64()) & 255).to_i32()
-        let _ = memset(addr + i.to_u64(), b, 1)
-    }
-}
-
-fn peek_bytes(addr: u64, n: i64) !alloc !ffi -> Vec(u8) {
-    if n <= 0 { return [] }
-    let mode = strndup("rb")
-    let fp = fmemopen(addr, n.to_u64(), mode)
-    free(mode)
-    let out: Vec(u8) = []
-    out.reserve(n)
-    for _ in 0..n { out.push(fgetc(fp).wrap_u8()) }
-    let _ = fclose(fp)
-    out
-}
-
-fn peek_i32(addr: u64) !alloc !ffi -> i32 {
-    let bs = peek_bytes(addr, 4)
-    (bytes.read_u32_le(bs, 0) ?? 0).wrap_i32()
-}
-
-pub fn is_executable(file: str) !alloc !ffi -> bool {
-    if file.contains(str.from_code(0)) { return false }
-    let p = strndup(file)
-    let ok = access(p, 1) == 0
-    free(p)
-    ok
-}
-
-pub fn read_fd(fd: i32, max_bytes: i64) !alloc !ffi -> Vec(u8) {
-    let buf = calloc(1, max_bytes.to_u64())
-    let n = read(fd, buf, max_bytes.to_u64())
-    let out = if n > 0 { peek_bytes(buf, n) } else { [] }
-    free(buf)
-    out
-}
-
-pub fn write_fd(fd: i32, data: Vec(u8)) !ffi {
-    if data.is_empty() { return }
-    let buf = calloc(1, 4097)
-    let mode = strndup("wb")
-    let off = 0
-    while off < data.len() {
-        let chunk = min(4096, data.len() - off)
-        // Leave one trailing byte for fmemopen's close-time NUL.
-        let fp = fmemopen(buf, (chunk + 1).to_u64(), mode)
-        for i in 0..chunk { let _ = fputc(data[off + i].to_i32(), fp) }
-        let _ = fclose(fp)
-        let sent = 0
-        while sent < chunk {
-            let n = write(fd, buf + sent.to_u64(), (chunk - sent).to_u64())
-            if n <= 0 {
-                free(mode)
-                free(buf)
-                return
-            }
-            sent += n
-        }
-        off += chunk
-    }
-    free(mode)
-    free(buf)
-}
-
-pub fn close_fd(fd: i32) !ffi { let _ = close(fd) }
-
-pub struct Child {
-    pid: i32
-    stderr_fd: i32
-    mask: u64
-    old_mask: u64
-    sigusr1: i32
-    sig_setmask: i32
-    alive: task.Mutex(bool)
-    watcher: task.Task(unit)
-}
-
-pub struct WaitResult { code: i64, signal: i32 }
-
-/// Starts a child with inherited stdin/stdout, optional piped stderr, and signal forwarding.
-pub fn spawn_child(argv: Vec(str), env_key: str, env_val: str, pipe_stderr: bool) !alloc !ffi !fs !thread -> Option(Child) {
-    if argv.is_empty() { return .none }
-    let is_mac = macos()
-    let sig_block: i32 = if is_mac { 1 } else { 0 }
-    let sig_setmask: i32 = if is_mac { 3 } else { 2 }
-    let sigusr1: i32 = if is_mac { 30 } else { 10 }
-    let mask = calloc(1, 128)
-    let old_mask = calloc(1, 128)
-    let _ = sigemptyset(mask)
-    let _ = sigaddset(mask, 1) // SIGHUP
-    let _ = sigaddset(mask, 2) // SIGINT
-    let _ = sigaddset(mask, 15) // SIGTERM
-    let _ = sigaddset(mask, sigusr1)
-    // Whether Ctrl-C in a terminal comes to this program and to those that it starts.
-    let pg = getpgrp()
-    let typed = tcgetpgrp(0) == pg || tcgetpgrp(1) == pg || tcgetpgrp(2) == pg
-    let c_argv = calloc((argv.len() + 1).to_u64(), 8)
-    let c_strs: Vec(u64) = []
-    for i, a in argv {
-        let p = strndup(a)
-        c_strs.push(p)
-        poke_u64(c_argv + (i * 8).to_u64(), p)
-    }
-    let env_k: u64 = if !env_key.is_empty() { strndup(env_key) } else { 0 }
-    let env_v: u64 = if !env_key.is_empty() { strndup(env_val) } else { 0 }
-    let rfd: i32 = -1
-    let wfd: i32 = -1
-    if pipe_stderr {
-        let fds = calloc(1, 8)
-        let pr = pipe(fds)
-        rfd = peek_i32(fds)
-        wfd = peek_i32(fds + 4)
-        free(fds)
-        if pr != 0 {
-            for p in c_strs { free(p) }
-            free(c_argv)
-            if env_k != 0 { free(env_k) }
-            if env_v != 0 { free(env_v) }
-            free(mask)
-            free(old_mask)
-            return .none
-        }
-    }
-    let _ = fflush(0)
-    let _ = pthread_sigmask(sig_block, mask, old_mask)
-    let pid = fork()
-    if pid < 0 {
-        let _ = pthread_sigmask(sig_setmask, old_mask, mask)
-        for p in c_strs { free(p) }
-        free(c_argv)
-        if env_k != 0 { free(env_k) }
-        if env_v != 0 { free(env_v) }
-        if pipe_stderr {
-            let _ = close(rfd)
-            let _ = close(wfd)
-        }
-        free(mask)
-        free(old_mask)
-        return .none
-    }
-    if pid == 0 {
-        if pipe_stderr {
-            let _ = dup2(wfd, 2)
-            let _ = close(rfd)
-            let _ = close(wfd)
-        }
-        let _ = signal(13, 0) // SIGPIPE = SIG_DFL
-        let _ = pthread_sigmask(sig_setmask, old_mask, mask)
-        if env_k != 0 { let _ = setenv(env_k, env_v, 1) }
-        let _ = execvp(c_strs[0], c_argv)
-        _exit(127)
-        return .none
-    }
-    for p in c_strs { free(p) }
-    free(c_argv)
-    if env_k != 0 { free(env_k) }
-    if env_v != 0 { free(env_v) }
-    if pipe_stderr { let _ = close(wfd) }
-    let alive = task.Mutex.new(true)
-    let watcher = task.spawn(|| {
-        let sig_buf = calloc(1, 8)
-        while true {
-            if sigwait(mask, sig_buf) != 0 { break }
-            let sig = peek_i32(sig_buf)
-            if sig == sigusr1 { break }
-            if sig != 2 || !typed {
-                if alive.get() { let _ = kill(pid, sig) }
-            }
-        }
-        free(sig_buf)
-    })
-    .some(Child { pid, stderr_fd: rfd, mask, old_mask, sigusr1, sig_setmask, alive, watcher })
-}
-
-pub fn Child.wait(self) !alloc !ffi !thread -> WaitResult {
-    let status_buf = calloc(1, 8)
-    let r: i32 = -1
-    while r < 0 { r = waitpid(self.pid, status_buf, 0) }
-    let st = peek_i32(status_buf)
-    free(status_buf)
-    self.alive.set(false)
-    let _ = kill(getpid(), self.sigusr1)
-    self.watcher.join()
-    let discard = calloc(1, 128)
-    let _ = pthread_sigmask(self.sig_setmask, self.old_mask, discard)
-    free(discard)
-    free(self.mask)
-    free(self.old_mask)
-    let low = st & 0x7f
-    if low == 0 {
-        WaitResult { code: ((st >> 8) & 0xff).to_i64(), signal: 0 }
-    } else {
-        WaitResult { code: (128 + low).to_i64(), signal: low }
-    }
-}
-
 fn fatal(message: str) !alloc !io !proc -> never {
     eprint("squidc: " + message)
     proc.exit(2)
@@ -864,22 +632,19 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
 }
 
 /// Runs a compiled profiled binary, symbolizes its output, and prints the report.
-pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: Option(str), as_json: bool, cwd: str, files: Vec(diag.File)) !alloc !ffi !fs !io !panic !proc !thread -> never {
+pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: Option(str), as_json: bool, cwd: str, files: Vec(diag.File)) !alloc !fs !io !panic !proc -> never {
     let file = "${bin}.${proc.pid()}"
     if let .err(e) = fs.write_text(file, "") { fatal(reason(e)) }
     let addresses = "${file}.at"
-    let argv = [bin]
-    argv.extend(rest)
-    if !is_executable(bin) {
-        let _ = fs.remove(file)
-        fatal("cannot start the program: AccessDenied")
+    let command = proc.Command { program: bin, args: rest }
+    command.env["SQUID_PROFILE_FILE"] = file
+    let term = match command.attach() {
+        .ok(status) => status
+        .err(e) => {
+            let _ = fs.remove(file)
+            fatal("cannot start the program: ${if e.message == "Permission denied" { "AccessDenied" } else { e.message }}")
+        }
     }
-    // Ctrl-C ends the program, and then comes the report.
-    let .some(child) = spawn_child(argv, "SQUID_PROFILE_FILE", file, false) else {
-        let _ = fs.remove(file)
-        fatal("cannot start the program: fork failed")
-    }
-    let term = child.wait()
     let f = match fs.open(file) {
         .ok(opened) => opened
         .err(e) => {
@@ -924,9 +689,9 @@ pub fn run(bin: str, rest: Vec(str), names: HashMap(str, codegen.Name), folded: 
         let _ = io.write_bytes(p.json(ctx).bytes())
         let _ = io.flush()
     } else {
-        write_fd(2, p.report(ctx).bytes())
+        let _ = io.write_error(p.report(ctx).bytes())
     }
-    let sigbus: i32 = if macos() { 10 } else { 7 }
+    let sigbus: i64 = if macos() { 10 } else { 7 }
     if term.signal == 11 || term.signal == sigbus {
         eprint("\nThis may happen only here: while it is profiled, a program needs more room for deep calls.")
     }
@@ -941,14 +706,6 @@ test "wrapping_sub and library names" {
     assert_eq(library_name("libsystem_kernel.dylib", "__psynch_cvwait"), "system call psynch_cvwait")
     assert_eq(library_name("libsystem_platform.dylib", "_platform_memmove"), "copying memory")
     assert_eq(library_name("libsqlite3.dylib", "sqlite3_step"), "libsqlite3")
-}
-
-test "peek and poke roundtrip" {
-    let mem = calloc(1, 16)
-    poke_u64(mem, 0x0102030405060708)
-    assert_eq(peek_bytes(mem, 8), [8, 7, 6, 5, 4, 3, 2, 1])
-    assert_eq(peek_i32(mem), 0x05060708)
-    free(mem)
 }
 
 test "profile report and json from synthetic records" {

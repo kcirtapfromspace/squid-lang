@@ -10,6 +10,10 @@ of it `static` where possible.
 `check.zig` checks a generic function once by itself, for its errors, and once for each set of types it is
 used with. The second pass makes the typed tree, so the backend never sees a type parameter.
 
+Loop nodes carry their invariants in source order. Both function trees keep `proved`.
+The checked body pairs each parameter used by `old` with a snapshot local. The backend retains
+these before preconditions and releases them after deferred actions and postconditions.
+
 ## The same in Squid
 
 `self/src/` has one file for each of those, with the same functions in the same order and nearly the same names,
@@ -195,3 +199,16 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 
 Programs are built with the address and undefined-behaviour sanitizers, and a count of blocks never freed.
 `squidc test --sanitize PATH` and `squidc run --sanitize FILE` do the same for one file.
+
+### Generated inputs
+
+The checker gives test parameters ordinary immutable locals. The backend owns
+each drawn value in the outer frame. False preconditions unwind that frame and
+mark the trial rejected. Each distinct input type gets a draw function. It uses
+the same field offsets, boxes and element descriptions as the generic printer.
+
+The runner fills 256 words with SplitMix64 seeded by FNV-1a of the test source
+or the supplied hexadecimal seed. Missing words read as zero. After failure it
+tries sparse prefixes, deletes spans and reduces words, replaying the whole
+test including its filters. Native trials fork and record their inputs before
+the body runs. WASI resumes the search from the trap handler on the same stack.

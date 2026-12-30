@@ -11,9 +11,14 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+
+THREAD = "--sanitize=thread" in sys.argv
+EXTRA = ["--sanitize=thread"] if THREAD else []
+SAN = EXTRA or ["--sanitize"]
 
 ROOT = Path(__file__).resolve().parents[1]
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
@@ -114,8 +119,11 @@ test "permissions stay" {
     fs.write_atomic(p, "a".bytes())?
     assert_eq(mode(p), "-rw-------")
     let _ = proc.run(["chmod", "4644", p])?
+    // A sandbox may strip setuid even when chmod reports success.
+    let before = mode(p)
+    assert(before == "-rwSr--r--" || before == "-rw-r--r--")
     fs.make_executable(p)?
-    assert_eq(mode(p), "-rwsr--r--")
+    assert_eq(mode(p), if before == "-rwSr--r--" { "-rwsr--r--" } else { "-rwxr--r--" })
     fs.write_atomic(p, "b".bytes())?
     assert_eq(mode(p), "-rwxr--r--")
     fs.remove_all(d)?
@@ -192,7 +200,7 @@ def chunk(f):
 def streams(tmp):
     source, binary = Path(tmp, "streams.sq"), Path(tmp, "streams")
     source.write_text(STREAMS)
-    subprocess.run([SQUIDC, "build", "--sanitize", source, "-o", binary], check=True)
+    subprocess.run([SQUIDC, "build", *SAN, source, "-o", binary], check=True)
 
     def start(c, f, path=b"", status=200, method=b"GET", version=b"1.1"):
         c.sendall(method + b" /" + path + b" HTTP/" + version + b"\r\nHost: local\r\n\r\n")
@@ -405,7 +413,8 @@ def benchmark(port):
                     c.sendall(GET)
         rate = count / (time.monotonic() - start)
         print(f"{rate:,.0f} requests/s (32 connections, no pipelining)")
-        assert rate >= 40000
+        if not THREAD:  # Instrumented throughput depends on the sanitizer.
+            assert rate >= 40000
 
     batch, rounds, workers = 32, 250, 16
     payload = GET * batch
@@ -423,11 +432,12 @@ def benchmark(port):
         list(executor.map(load, range(workers)))
     rate = batch * rounds * workers / (time.monotonic() - start)
     print(f"{rate:,.0f} requests/s ({workers} connections, pipeline {batch})")
-    assert rate >= 40000
+    if not THREAD:  # Instrumented throughput depends on the sanitizer.
+        assert rate >= 40000
 
 
 def build(source, binary):
-    subprocess.run([SQUIDC, "build", source, "-o", binary], cwd=ROOT, check=True)
+    subprocess.run([SQUIDC, "build", *EXTRA, source, "-o", binary], cwd=ROOT, check=True)
 
 
 def slow(tmp):
@@ -598,7 +608,15 @@ def programs(tmp):
         p.kill()
     # A thread that waits for someone to read its output does not keep a panic from ending the program.
     with subprocess.Popen([binary, "stuck"], stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
-        assert p.wait(timeout=5) == 134 and b"out of here" in p.stderr.read()
+        if THREAD:
+            # On macOS TSan intercepts _exit and waits on stdout. Check that
+            # panic got through the blocked writer before draining the pipe.
+            assert select.select([p.stderr], [], [], 5)[0]
+            assert b"out of here" in p.stderr.readline()
+            p.communicate(timeout=5)
+            assert p.returncode == 134
+        else:
+            assert p.wait(timeout=5) == 134 and b"out of here" in p.stderr.read()
     # A stop that comes before the server runs is not forgotten.
     assert subprocess.run([binary, "early"], stdout=subprocess.PIPE, timeout=5).stdout == b"stopped\n"
     # A client that is gone before `accept` does not hide the next one.
@@ -612,12 +630,12 @@ def programs(tmp):
 
     source = Path(tmp, "several.sq")
     source.write_text(TESTS)
-    subprocess.run([SQUIDC, "test", "--sanitize", source], check=True)
+    subprocess.run([SQUIDC, "test", *SAN, source], check=True)
     # A test that cannot be started has failed, and says why.
     source = Path(tmp, "start.sq")
     source.write_text('test "one" {}\n')
     env = dict(os.environ, SQUID_CACHE=os.path.join(tmp, "cache"))
-    subprocess.run([SQUIDC, "test", source], check=True, env=env, stdout=subprocess.DEVNULL)
+    subprocess.run([SQUIDC, "test", *EXTRA, source], check=True, env=env, stdout=subprocess.DEVNULL)
     binary = next(Path(tmp, "cache/build").glob("start-*/program"))
     if os.getuid():  # Root has no such limit.
         r = subprocess.run([binary], stdout=subprocess.PIPE, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1)))

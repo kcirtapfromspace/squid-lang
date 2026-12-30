@@ -5,7 +5,8 @@ import "std/env"
 import "std/fs"
 import "std/path"
 import "std/proc"
-import "./profile"
+import "std/io"
+import "std/task"
 import "./sema"
 import "./types"
 import "./web"
@@ -31,8 +32,8 @@ pub fn bin_name(target: types.Target) -> str {
     if target.is_wasm() { "program.wasm" } else { "program" }
 }
 
-pub fn fresh_name(dir: str, bin: str, target: types.Target, lines: bool) !alloc -> str {
-    if lines { bin } else if target.is_wasm() { path.join(dir, "program.new.wasm") } else { bin + ".new" }
+pub fn fresh_name(dir: str, bin: str, target: types.Target, lines: bool) !alloc !proc -> str {
+    if lines { bin } else if target.is_wasm() { path.join(dir, "program.${proc.pid()}.wasm") } else { "${bin}.${proc.pid()}" }
 }
 
 pub fn output_name(base: str, target: types.Target) !alloc -> str {
@@ -71,19 +72,19 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-pub fn find_in_path(name: str) !alloc !ffi !fs !proc -> Option(str) {
+pub fn find_in_path(name: str) !alloc !fs !proc -> Option(str) {
     let p = env.get("PATH")?
     for dir in p.split(":") {
         if dir.is_empty() { continue }
         let full = path.join(dir, name)
-        if fs.is_file(full) && profile.is_executable(full) { return .some(full) }
+        if fs.is_file(full) && fs.is_executable(full) { return .some(full) }
     }
     .none
 }
 
 pub struct Compiler { name: str, argv: Vec(str), is_zig: bool }
 
-fn wasm_compiler() !alloc !ffi !fs !io !proc -> Compiler {
+fn wasm_compiler() !alloc !fs !io !proc -> Compiler {
     if let .some(x) = env.get("SQUID_WASM_CC") && !x.is_empty() {
         let toks = x.split(" ").filter(|t| !t.is_empty())
         let .some(first) = toks.first() else { fatal("SQUID_WASM_CC is empty") }
@@ -94,7 +95,7 @@ fn wasm_compiler() !alloc !ffi !fs !io !proc -> Compiler {
     }
     if let .some(sdk) = env.get("WASI_SDK_PATH") && !sdk.is_empty() {
         let sdk_cc = path.join(path.join(sdk, "bin"), "clang")
-        if !fs.is_file(sdk_cc) || !profile.is_executable(sdk_cc) {
+        if !fs.is_file(sdk_cc) || !fs.is_executable(sdk_cc) {
             fatal("there is no compiler at ${sdk_cc}; look at WASI_SDK_PATH")
         }
         let sysroot = "--sysroot=${sdk}/share/wasi-sysroot"
@@ -103,7 +104,7 @@ fn wasm_compiler() !alloc !ffi !fs !io !proc -> Compiler {
     fatal("no WebAssembly C compiler found; install zig or wasi-sdk (set WASI_SDK_PATH), or set SQUID_WASM_CC")
 }
 
-pub fn compiler_flags(target: types.Target, release: bool, sanitize: bool) !alloc !ffi !fs !io !proc -> Compiler {
+pub fn compiler_flags(target: types.Target, release: bool, sanitize: bool) !alloc !fs !io !proc -> Compiler {
     let wcc = wasm_compiler()
     wcc.argv.extend(["-std=gnu17", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-Wl,-z,stack-size=8388608"])
     if !wcc.is_zig { wcc.argv.push("-Wl,--stack-first") }
@@ -150,7 +151,7 @@ const NODE_WASI_LOADER = """
     }
     """
 
-pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !ffi !fs !io !proc !thread -> never {
+pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !fs !io !proc !thread -> never {
     let argv: Vec(str) = []
     if let .some(x) = env.get("SQUID_WASM") && !x.is_empty() {
         argv.extend(x.split(" ").filter(|t| !t.is_empty()))
@@ -186,20 +187,12 @@ pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !ffi !fs !io !proc !thr
     fatal("no WebAssembly runtime found; install wasmtime or node, or set SQUID_WASM")
 }
 
-fn matches_at(hay: Vec(u8), pos: i64, needle: Vec(u8)) -> bool {
-    if pos < 0 || pos + needle.len() > hay.len() { return false }
-    for i in 0..needle.len() {
-        if hay[pos + i] != needle[i] { return false }
-    }
-    true
-}
-
-fn last_index_from(hay: Vec(u8), from: i64, needle: Vec(u8)) -> Option(i64) {
+fn last_index_from(hay: Vec(u8), from: i64, needle: Vec(u8)) !alloc -> Option(i64) {
     if needle.is_empty() { return .some(hay.len()) }
     if hay.len() < needle.len() { return .none }
     let i = hay.len() - needle.len()
     while i >= from {
-        if matches_at(hay, i, needle) { return .some(i) }
+        if hay[i] == needle[0] && hay[i..i + needle.len()] == needle { return .some(i) }
         i -= 1
     }
     .none
@@ -215,17 +208,14 @@ fn is_prefix_of(hay: Vec(u8), from: i64, marker: Vec(u8)) -> bool {
 }
 
 /// Leaves out what wasmtime says after a trap of the program, which has said why and where itself.
-fn run_wasmtime(argv: Vec(str), bin: str) !alloc !ffi !fs !io !proc !thread -> never {
-    let .some(child) = profile.spawn_child(argv, "", "", true) else {
-        fatal("cannot start wasmtime: fork failed")
-    }
+fn run_wasmtime(argv: Vec(str), bin: str) !alloc !io !proc !thread -> never {
+    let command = proc.Command { program: argv[0], args: argv[1..] }
     let marker = "Error: failed to run main module `${bin}`\n\nCaused by:\n".bytes()
     // Everything goes out as it comes, up to where wasmtime has begun to speak. It says nothing after that,
     // but can list each call of an endless recursion. If even more comes, that was the program.
-    let held: Vec(u8) = []
-    while true {
-        let new = profile.read_fd(child.stderr_fd, 4096)
-        if new.is_empty() { break }
+    let pending: task.Mutex(Vec(u8)) = task.Mutex.new([])
+    let code = match command.attach_with(|new| pending.with(|mut held| {
+        if new.is_empty() { return held[0..0] }
         let from = max(0, held.len() - marker.len()) // Before that, all has been looked at.
         let begun = bytes.starts_with(held, marker)
         held.extend(new)
@@ -245,21 +235,22 @@ fn run_wasmtime(argv: Vec(str), bin: str) !alloc !ffi !fs !io !proc !thread -> n
             k
         }
         if held.len() - keep > 1 << 24 { keep = held.len() }
-        if keep > 0 {
-            profile.write_fd(2, held[0..keep])
-            held = held[keep..held.len()]
-        }
+        let out = held[0..keep]
+        if keep > 0 { held = held[keep..] }
+        out
+    })) {
+        .ok(status) => status.code
+        .err(e) => fatal("cannot start wasmtime: ${process_error(e)}")
     }
-    profile.close_fd(child.stderr_fd)
-    let term = child.wait()
+    let held = pending.get()
     if bytes.find(held, "invalid exit status".bytes()).is_some() {
         eprint("squidc: wasmtime does not pass on an exit code above 125; this was one")
     } else if bytes.find(held, "call stack exhausted".bytes()).is_some() || bytes.find(held, "out of bounds memory access".bytes()).is_some() {
         eprint("trap: stack overflow, most likely a function that calls itself without end")
-    } else if term.code != 134 || bytes.find(held, "wasm trap: wasm `unreachable` instruction executed".bytes()).is_none() {
-        profile.write_fd(2, held)
+    } else if code != 134 || bytes.find(held, "wasm trap: wasm `unreachable` instruction executed".bytes()).is_none() {
+        let _ = io.write_error(held)
     }
-    proc.exit(term.code)
+    proc.exit(code)
 }
 
 pub fn write_web_files(s: sema.Sema, out: str) !alloc !fs !io !proc {

@@ -515,7 +515,8 @@ fn Socket._fill_once(self: Socket) !net !alloc -> Result(i64, WsError) {
         1 => .ok(0)
         2 => .err(WsError { message: "read timed out", timed_out: true })
         5 => .err(WsError { message: "keepalive ping timed out" })
-        _ => .err(WsError { message: err })
+        // Whoever has closed does not care whether the other side then ended or reset the connection.
+        _ => if (_flags(self._h) & 17) != 0 { .ok(0) } else { .err(WsError { message: err }) }
     }
 }
 

@@ -86,7 +86,13 @@ fn inline(text: str) !alloc -> str {
 struct Piece { html: str, end: i64 }
 struct Span { inner: str, end: i64 }
 
-fn between(text: str, from: i64, open: str, close: str) -> Option(Span) {
+fn between(text: str, from: i64, open: str, close: str) -> Option(Span)
+    requires text.is_boundary(from)
+    ensures match result {
+        .some(x) => from + open.len() <= x.end && text.is_boundary(x.end)
+        .none => true
+    }
+{
     if !text[from..text.len()].starts_with(open) { return .none }
     let start = from + open.len()
     let end = text.find_from(close, start)?
@@ -94,7 +100,10 @@ fn between(text: str, from: i64, open: str, close: str) -> Option(Span) {
 }
 
 /// `[text](address)`. Brackets that are not a link stay as they are, without a look at what is in them.
-fn link(text: str, from: i64) !alloc -> Piece {
+fn link(text: str, from: i64) !alloc -> Piece
+    requires text.is_boundary(from)
+    ensures from <= result.end && text.is_boundary(result.end)
+{
     let .some(label) = between(text, from, "[", "]") else {
         return Piece { html: escape(text[from..text.len()]), end: text.len() }
     }

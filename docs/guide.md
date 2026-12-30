@@ -41,6 +41,23 @@ compiler suggests, such as missing effects), `squidc fmt`, `squidc doc std/fs`. 
 runs a program and says which functions and lines take the time and the memory, where a value was copied
 because something else held it, and which `Mutex` threads wait for; stop a server with Ctrl-C to read it.
 
+## Tests with inputs
+
+```squid
+test "an index points at an element" (xs: Vec(i64), i: i64)
+    requires 0 <= i && i < xs.len()
+{ assert(xs.contains(xs[i])) }
+```
+
+`squidc test` tries 100 inputs per parameterized test. It skips inputs that fail
+`requires` and reports when ten attempts per requested input are too few.
+A failure shows a smaller example and a command to repeat it. Use `--samples N`
+to change the count, `--seed HEX` to override the seed derived from the test's
+source, and `--json` for one object per test. Inputs can nest and recurse but
+cannot contain functions, pointers or handles such as a mutex.
+For native programs, add `--sanitize` to `run`, `test` or `build` to check addresses, undefined
+behaviour and leaks. Use `--sanitize=thread` separately to catch data races.
+
 ## Statements
 
 One statement a line. No semicolons. A line goes on on the next one only if that is indented further
@@ -172,6 +189,16 @@ fn take(xs: Vec(i64), n: i64) !alloc -> Vec(i64)
 { xs[0..n] }
 ```
 
+In `ensures`, `old(x)` is the value of parameter `x` before `requires` ran.
+`squidc prove` shows which contracts and which other checks can never fail ([proofs](proofs.md)). `proved` on a
+line of its own after the contracts makes that a promise: `squidc prove` fails while anything in the function is open.
+It changes nothing while the program runs.
+
+Between a loop head and its body, write one or more lines like `invariant 0 <= i && i <= xs.len()`.
+Each is checked before every test, including the first and last and after `continue`, but not on `break`.
+In `for i in a..b`, an invariant can use `i` and runs only at the start of each round’s body.
+Contracts and invariants have no effects and cannot leave with `return`, `?`, `break` or `continue`.
+
 ## Effects
 
 | | |
@@ -210,7 +237,7 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `import "./flights"` reads `flights.sq` next to this file; its public names are `flights.load`,
 `flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
-certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
+certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that calls C needs `trusted = true` there.
 
 ## The library
 
@@ -223,9 +250,21 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `http` `net` `url` | HTTP(S) client and server, TCP. Use `http.stream` to send a reply a piece at a time. Each `write` or `write_text` goes out at once. The connection closes when the writer returns. |
 | `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
+| `redis` | Redis over TCP, RESP2 and RESP3 |
+| `markdown` | Markdown to HTML |
+| `jwt` | HS256 JSON Web Tokens |
+| `uuid` | UUID v4 and v7 |
+| `semver` | Semantic versions and ranges |
+| `decimal` | Fixed-scale decimal arithmetic |
+| `diff` | Myers edits and unified patches |
+| `png` | 8-bit PNG images |
+| `term` | Terminal colours, column widths and tables |
+| `metrics` | Thread-safe Prometheus metrics |
+| `lru` | Weighted least-recently-used cache |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |
+| `explore` | shortest paths to broken rules, deadlocks and states with no route to a goal |
 | `regex` | `regex.compile("(\\d+)-(\\d+)")?`, then `find`, `find_all`, `replace`, `split`; time grows with the text only |
 | `bytes` `hash` `gzip` `html` `cli` `log` | binary data, SHA-256 and others, compression, escaping, switches, a log |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |

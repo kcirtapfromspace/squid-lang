@@ -22,8 +22,10 @@ const usage =
     \\  squidc new NAME               start a project
     \\  squidc check [PATH]           look for mistakes          --json for one JSON object a line
     \\  squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
-    \\  squidc test [PATH]            run the tests              --filter TEXT for some of them
+    \\  squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
+    \\  squidc prove [PATH]           what can never go wrong    --all, --filter TEXT, --json
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+    \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
     \\  squidc fix [PATH]             apply the fixes that `check` suggests
@@ -53,11 +55,13 @@ const App = struct {
     filter: ?[]const u8 = null,
     folded: ?[]const u8 = null,
     names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
+    thread_sanitize: bool = false,
     sanitize: bool = false,
     target: types.Target = .native,
     dep_path: ?[]const u8 = null,
     dep_git: ?[]const u8 = null,
     dep_rev: ?[]const u8 = null,
+    sampling: std.ArrayList([]const u8) = .empty,
     rest: []const []const u8 = &.{},
 
     fn fatal(comptime fmt: []const u8, args: anytype) noreturn {
@@ -100,7 +104,7 @@ const App = struct {
         if (stat.kind != .directory) {
             const dir = std.fs.path.dirname(given).?;
             const pkg = try p.openPackage(p.findRoot(dir) orelse dir, null);
-            p.root = (try p.load(given, pkg)).?;
+            p.root = try p.load(given, pkg) orelse fatal("cannot read {s}", .{given});
             return;
         }
         const dir = p.findRoot(given) orelse fatal("there is no squid.toml in {s} or above it; name a .sq file, or start a project with `squidc new NAME`", .{app.path orelse "this folder"});
@@ -123,13 +127,19 @@ const App = struct {
         }
     }
 
+    fn writeJson(app: *App, w: *Io.Writer) !void {
+        try app.diags.json(w);
+        try w.flush();
+    }
+
     fn report(app: *App) !void {
         app.diags.sort();
         var buf: [4096]u8 = undefined;
         if (app.json) {
             var w = Io.File.stdout().writerStreaming(app.io, &buf);
-            try app.diags.json(&w.interface);
-            try w.interface.flush();
+            app.writeJson(&w.interface) catch |e| {
+                if (w.err == null or w.err.? != error.BrokenPipe) return e;
+            };
         } else {
             var w = Io.File.stderr().writerStreaming(app.io, &buf);
             try app.diags.text(&w.interface);
@@ -227,6 +237,12 @@ const App = struct {
         } else {
             cc_name = app.env.get("SQUID_CC") orelse "cc";
             try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread" });
+            if (@import("builtin").os.tag == .linux) {
+                if (std.process.run(app.a, app.io, .{ .argv = &.{ cc_name, "-Werror", "-fstack-clash-protection", "-x", "c", "-c", "/dev/null", "-o", "/dev/null" } })) |probe| {
+                    if (probe.term == .exited and probe.term.exited == 0) try argv.append(app.a, "-fstack-clash-protection");
+                } else |_| {}
+            }
+            if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-omit-frame-pointer", "-fno-optimize-sibling-calls" });
         }
@@ -256,10 +272,13 @@ const App = struct {
         const old = Io.Dir.cwd().readFileAlloc(app.io, key_path, app.a, .limited(64)) catch "";
         if (std.mem.eql(u8, old, key) and p.exists(bin)) return bin;
         Io.Dir.cwd().deleteFile(app.io, key_path) catch {};
-        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = c_path, .data = c.code });
+        const pid = std.posix.system.getpid();
+        const temp_c = p.diags.print("{s}.{d}", .{ c_path, pid });
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = temp_c, .data = c.code });
+        try Io.Dir.rename(Io.Dir.cwd(), temp_c, Io.Dir.cwd(), c_path, app.io);
         // Built aside, so that a program that is running stays whole.
         // The Mac keeps line numbers in a folder with the program's name, so there the name must be right.
-        const fresh = if (options.lines) bin else if (app.target.isWasm()) p.join(&.{ dir, "program.new.wasm" }) else p.diags.print("{s}.new", .{bin});
+        const fresh = if (options.lines) bin else if (app.target.isWasm()) p.diags.print("{s}/program.{d}.wasm", .{ dir, pid }) else p.diags.print("{s}.{d}", .{ bin, pid });
         if (options.lines) Io.Dir.cwd().deleteFile(app.io, bin) catch {};
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
         for (c.libs) |l| {
@@ -446,16 +465,18 @@ const App = struct {
         const name = if (app.target.isWasm()) f.p.diags.print("{s}.wasm", .{base}) else base;
         if (app.emit_c) {
             const out = app.out orelse f.p.diags.print("{s}.c", .{base});
+            app.checkOutput(out);
             const c = try app.cCode(f.p, f.s, .{ .target = app.target });
             Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
             return;
         }
-        const bin = try app.compile(f.p, f.s, .{});
         const out = app.out orelse if (m.name.len > 0) blk: {
             const dir = f.p.join(&.{ f.p.packages.items[1].dir, "build" });
             try Io.Dir.cwd().createDirPath(app.io, dir);
             break :blk f.p.join(&.{ dir, name });
         } else name;
+        app.checkOutput(out);
+        const bin = try app.compile(f.p, f.s, .{});
         Io.Dir.copyFile(Io.Dir.cwd(), bin, Io.Dir.cwd(), out, app.io, .{}) catch |e| app.cannotWrite(out, e);
         if (app.target == .web) {
             const stem = if (std.mem.endsWith(u8, out, ".wasm")) out[0 .. out.len - 5] else out;
@@ -469,6 +490,11 @@ const App = struct {
             Io.Dir.cwd().writeFile(app.io, .{ .sub_path = dts_path, .data = dts.written() }) catch |e| app.cannotWrite(dts_path, e);
         }
         std.debug.print("{s}\n", .{f.p.short(out)});
+    }
+
+    fn checkOutput(app: *App, out: []const u8) void {
+        const stat = Io.Dir.cwd().statFile(app.io, out, .{}) catch return;
+        if (stat.kind == .directory) fatal("cannot write {s}: it is a folder", .{out});
     }
 
     fn cannotWrite(app: *App, out: []const u8, e: anyerror) noreturn {
@@ -604,6 +630,16 @@ const App = struct {
     fn cmdTest(app: *App) !void {
         if (app.target == .web) fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly", .{});
         const f = try app.front(true);
+        if (app.emit_c) {
+            const out = app.out orelse "tests.c";
+            app.checkOutput(out);
+            const c = try app.cCode(f.p, f.s, .{ .tests = true, .filter = app.filter, .target = app.target });
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
+            return;
+        }
+        if (app.json) try app.sampling.append(app.a, "--json");
+        try app.sampling.appendSlice(app.a, app.rest);
+        app.rest = app.sampling.items;
         app.exec(try app.compile(f.p, f.s, .{ .tests = true, .filter = app.filter }));
     }
 
@@ -840,12 +876,17 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--emit-c")) app.emit_c = true //
             else if (std.mem.eql(u8, x, "--release")) app.release = true //
             else if (std.mem.eql(u8, x, "--check")) app.check = true //
+            else if (std.mem.eql(u8, x, "--sanitize=thread")) app.thread_sanitize = true //
             else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
             else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--path")) app.dep_path = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--rev")) app.dep_rev = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--folded")) app.folded = next.get(args, &i) //
+            else if (std.mem.eql(u8, x, "--seed") or std.mem.eql(u8, x, "--samples")) {
+                app.sampling.append(app.a, x) catch unreachable;
+                app.sampling.append(app.a, next.get(args, &i)) catch unreachable;
+            } //
             else if (std.mem.eql(u8, x, "--filter")) app.filter = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--target")) {
                 const v = next.get(args, &i);
@@ -881,6 +922,8 @@ fn run(init: std.process.Init) !void {
     }
     const cmd = args[1];
     app.flags(@ptrCast(args[2..]));
+    if (app.thread_sanitize and app.target.isWasm()) App.fatal("--sanitize=thread requires a native target (no threads in WebAssembly)", .{});
+    if (app.thread_sanitize and app.sanitize) App.fatal("choose either --sanitize or --sanitize=thread", .{});
     const is = struct {
         fn f(x: []const u8, y: []const u8) bool {
             return std.mem.eql(u8, x, y);
@@ -901,6 +944,7 @@ fn run(init: std.process.Init) !void {
     else if (is(cmd, "build")) try app.cmdBuild() //
     else if (is(cmd, "run")) try app.cmdRun() //
     else if (is(cmd, "test")) try app.cmdTest() //
+    else if (is(cmd, "prove")) App.fatal("this is the compiler that builds the first one; `prove` is in the compiler written in Squid: squidc build self --release -o squidc", .{})
     else if (is(cmd, "profile")) try app.cmdProfile() //
     else if (is(cmd, "version") or is(cmd, "--version")) return Io.File.stdout().writeStreamingAll(init.io, "squidc " ++ version ++ "\n") //
     else if (is(cmd, "help") or is(cmd, "--help")) return Io.File.stdout().writeStreamingAll(init.io, app.diags.print(usage, .{version})) //

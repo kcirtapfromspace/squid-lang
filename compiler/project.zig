@@ -31,10 +31,22 @@ pub const libs = [_]Lib{
     std_("gzip", true),
     std_("json", true),
     std_("csv", false),
+    std_("redis", false),
+    std_("markdown", false),
+    std_("jwt", false),
+    std_("uuid", false),
+    std_("semver", false),
+    std_("decimal", false),
+    std_("diff", false),
+    std_("png", false),
+    std_("term", false),
+    std_("metrics", false),
+    std_("lru", false),
     std_("toml", false),
     std_("proto", false),
     std_("url", false),
     std_("regex", false),
+    std_("explore", false),
     std_("net", true),
     std_("http", true),
     std_("ws", true),
@@ -154,7 +166,8 @@ pub const Project = struct {
         return @intCast(p.diags.files.items.len - 1);
     }
 
-    fn add(p: *Project, name: []const u8, path: []const u8, source: []const u8, package: u32) Error!u32 {
+    fn add(p: *Project, name: []const u8, path: []const u8, input: ?[]const u8, package: u32) Error!u32 {
+        const source = input orelse "";
         const file = try p.addFile(p.short(path), source);
         const id: u32 = @intCast(p.modules.items.len);
         try p.by_path.put(p.a, path, id);
@@ -163,8 +176,8 @@ pub const Project = struct {
             p.diags.err("LEX_UTF8", .{ .file = file }, "this file is not UTF-8 text", .{});
             return id;
         }
-        if (source.len > 16 << 20) {
-            p.diags.err("LEX_TOO_LONG", .{ .file = file }, "a file can have 16 MB at most", .{});
+        if (input == null) {
+            p.diags.err("LEX_TOO_LONG", .{ .file = file }, "a file must be smaller than 16 MiB", .{});
             return id;
         }
         const tree = try parser.parse(p.a, p.diags, file);
@@ -184,7 +197,14 @@ pub const Project = struct {
     /// A file of a package, once.
     pub fn load(p: *Project, path: []const u8, package: u32) Error!?u32 {
         if (p.by_path.get(path)) |id| return id;
-        const source = p.read(path) orelse return null;
+        const limit = 16 << 20;
+        const source: ?[]const u8 = if (p.overlay.get(path)) |x|
+            (if (x.len >= limit) null else x)
+        else
+            Io.Dir.cwd().readFileAlloc(p.io, path, p.a, .limited(limit)) catch |e| switch (e) {
+                error.StreamTooLong => null,
+                else => return null,
+            };
         const dir = p.packages.items[package].dir;
         var name = if (std.mem.startsWith(u8, path, dir) and path.len > dir.len) path[dir.len + 1 ..] else std.fs.path.basename(path);
         if (std.mem.endsWith(u8, name, ".sq")) name = name[0 .. name.len - 3];

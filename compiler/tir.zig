@@ -26,6 +26,8 @@ pub const Body = struct {
     params: []const u32,
     captures: []const Capture = &.{},
     ret: Type,
+    proved: bool = false,
+    snapshots: []const Capture = &.{},
     requires: []const *const Node = &.{},
     ensures: []const *const Node = &.{},
     result_local: ?u32 = null,
@@ -56,6 +58,7 @@ pub const FieldInit = struct { index: u32, node: *const Node };
 pub const Pair = struct { lhs: *const Node, rhs: *const Node };
 
 pub const Node = struct {
+    open_end: bool = false,
     ty: Type,
     span: Span,
     kind: Kind,
@@ -108,10 +111,10 @@ pub const Stmt = union(enum) {
     let_pattern: struct { pattern: *const Pattern, value: *const Node, else_: ?*const Node },
     assign: struct { target: *const Node, op: ?BinOp, value: *const Node, span: Span },
     expr: *const Node,
-    while_: struct { conds: []const Cond, body: *const Node },
-    for_range: struct { local: u32, from: *const Node, to: *const Node, body: *const Node },
+    while_: struct { conds: []const Cond, invariants: []const *const Node, body: *const Node },
+    for_range: struct { local: u32, from: *const Node, to: *const Node, invariants: []const *const Node, body: *const Node },
     /// `first` is the index or key when there are two names.
-    for_each: struct { first: ?u32, second: ?u32, iter: *const Node, body: *const Node },
+    for_each: struct { first: ?u32, second: ?u32, iter: *const Node, invariants: []const *const Node, body: *const Node },
     defer_: *const Node,
 };
 
@@ -203,15 +206,18 @@ fn walkStmt(s: Stmt, ctx: anytype) void {
         .expr, .defer_ => |e| walk(e, ctx),
         .while_ => |w| {
             for (w.conds) |c| walk(c.node, ctx);
+            for (w.invariants) |v| walk(v, ctx);
             walk(w.body, ctx);
         },
         .for_range => |f| {
             walk(f.from, ctx);
             walk(f.to, ctx);
+            for (f.invariants) |v| walk(v, ctx);
             walk(f.body, ctx);
         },
         .for_each => |f| {
             walk(f.iter, ctx);
+            for (f.invariants) |v| walk(v, ctx);
             walk(f.body, ctx);
         },
     }

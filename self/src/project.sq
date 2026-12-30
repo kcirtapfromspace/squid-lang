@@ -12,7 +12,8 @@ import "./tree"
 // In the order used in diagnostics. Core is implicit.
 pub const LIBS = [
     "fs", "env", "proc", "io", "time", "math", "rand", "path", "bytes", "hash", "log", "gzip", "json",
-    "csv", "toml", "proto", "url", "regex", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+    "csv", "redis", "markdown", "jwt", "uuid", "semver", "decimal", "diff", "png", "term", "metrics", "lru",
+    "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
 ]
 
 pub struct Project {
@@ -32,7 +33,7 @@ pub fn init(cache: str) !alloc !panic !proc !fs -> Project {
     let p = Project { cache, cwd: env.cwd() ?? "" }
     p.packages.push(sema.Package { name: "std", dir: "", is_trusted: true, is_std: true })
     p.manifests.push(manifest.Manifest {})
-    let _ = p.add("std/core", "std/core.sq", library.std("core.sq").unwrap(), 0, true)
+    let _ = p.add("std/core", "std/core.sq", .some(library.std("core.sq").unwrap()), 0, true)
     p
 }
 
@@ -102,7 +103,8 @@ fn Project.add_file(mut self, shown: str, source: str) !alloc -> i64 {
     self.diags.files.len() - 1
 }
 
-fn Project.add(mut self, name: str, file_path: str, source: str, package: i64, valid: bool) !alloc !fs !panic -> i64 {
+fn Project.add(mut self, name: str, file_path: str, input: Option(str), package: i64, valid: bool) !alloc !fs !panic -> i64 {
+    let source = input ?? ""
     let shown = self.short(file_path)
     let file = self.add_file(shown, source)
     let id = self.modules.len()
@@ -112,8 +114,8 @@ fn Project.add(mut self, name: str, file_path: str, source: str, package: i64, v
         self.diags.err("LEX_UTF8", tree.Span { file }, "this file is not UTF-8 text")
         return id
     }
-    if source.len() > 16 << 20 {
-        self.diags.err("LEX_TOO_LONG", tree.Span { file }, "a file can have 16 MB at most")
+    if input.is_none() {
+        self.diags.err("LEX_TOO_LONG", tree.Span { file }, "a file must be smaller than 16 MiB")
         return id
     }
     let ast = parser.parse(mut self.diags, file)
@@ -132,19 +134,20 @@ fn Project.add(mut self, name: str, file_path: str, source: str, package: i64, v
 pub fn Project.load(mut self, file: str, package: i64) !alloc !fs !panic -> Option(i64) {
     if let .some(id) = self.by_path.get(file) { return .some(id) }
     let bytes = self.read(file)?
-    let source = str.from_utf8(bytes)
     let dir = self.packages[package].dir
     let name = if file.starts_with(dir) && file.len() > dir.len() { file[dir.len() + 1..] } else { path.name(file) }
     name = name.strip_suffix(".sq") ?? name
     name = name.strip_prefix("src/") ?? name
     if self.packages[package].is_std { name = "std/" + name }
-    .some(self.add(name, file, source ?? str.from_utf8_lossy(bytes), package, source.is_some()))
+    if bytes.len() >= 16 << 20 { return .some(self.add(name, file, .none, package, true)) }
+    let source = str.from_utf8(bytes)
+    .some(self.add(name, file, .some(source ?? str.from_utf8_lossy(bytes)), package, source.is_some()))
 }
 
 pub fn Project.standard(mut self, name: str) !alloc !fs !panic -> Option(i64) {
     let file = "std/${name}.sq"
     if let .some(id) = self.by_path.get(file) { return .some(id) }
-    .some(self.add("std/" + name, file, library.std(name + ".sq")?, 0, true))
+    .some(self.add("std/" + name, file, .some(library.std(name + ".sq")?), 0, true))
 }
 
 fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic -> Option(i64) {

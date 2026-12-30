@@ -63,7 +63,7 @@ fn space(p: lexer.Tag, pr: Role, t: lexer.Tag, r: Role) -> bool {
     match (t) {
         .comma | .colon | .semicolon | .r_paren | .r_bracket | .question => false
         .dot | .dot_dot | .l_bracket => !value(p)
-        .l_paren => !value(p) && p != .kw_fn && pr != .close_angle
+        .l_paren => p == .string || !value(p) && p != .kw_fn && pr != .close_angle
         _ => true
     }
 }
@@ -130,7 +130,7 @@ fn import_path(ts: Vec(lexer.Token), i: i64, src: str) -> Option(str) {
     .some(key)
 }
 
-struct Frame { margin: i64 = 0, indent: i64 = 0, signature: bool = false }
+struct Frame { margin: i64 = 0, indent: i64 = 0, signature: bool = false, function: bool = false, loop: bool = false }
 
 // Mask strings with nested quotes so formatting needs no recursion limit.
 struct Mask { out: str = "", from: i64 = 0 }
@@ -223,6 +223,7 @@ pub fn format(source: str) !alloc -> Result(str) {
     let ci = 0
     let end = 0
     let after_open = false
+    let after_proved = false
     let top = 0
     let import_start: Option(i64) = .none
     let paths: Vec(str) = []
@@ -251,14 +252,17 @@ pub fn format(source: str) !alloc -> Result(str) {
             ci += 1
         }
         if tag == .eof { break }
-        let continued = t.first && continuation(t, prev, frame.margin, frame.signature)
+        let spelling = source[t.start..t.end]
+        let proved = frame.function && tag == .ident && value(prev) && spelling == "proved" && ts[i + 1].tag == .l_brace
+        let invariant = frame.loop && tag == .ident && value(prev) && spelling == "invariant"
+        let continued = proved || (t.first && (invariant || continuation(t, prev, frame.margin, frame.signature)))
         let closing_indent = max(0, frame.indent - 4)
         let operand = !value(prev) || (t.first && !continued)
         let r = role(ts, i, operand, angle, pipe)
         if r == .open_angle || r == .close_angle { angle = r == .open_angle }
         if r == .open_pipe || r == .close_pipe { pipe = r == .open_pipe }
         if closes(tag) { frame = stack.pop().ok_or(invalid)? }
-        if t.first {
+        if t.first || proved || after_proved {
             line += 1
             if !continued && !closes(tag) { frame.margin = t.col }
             indent = if closes(tag) { closing_indent } else if continued { frame.indent + 4 } else { frame.indent }
@@ -278,7 +282,12 @@ pub fn format(source: str) !alloc -> Result(str) {
         }
         let raw = source[t.start..t.end]
         out += if tag == .block_string { block(raw, indent + 4) } else { raw }
-        if tag == .kw_fn { frame.signature = true }
+        after_proved = proved
+        if tag == .kw_fn {
+            frame.signature = true
+            frame.function = true
+        }
+        if tag == .kw_for || tag == .kw_while { frame.loop = true }
         if tag == .kw_requires || tag == .kw_ensures || tag == .arrow { frame.signature = false }
         if stack.is_empty() {
             if tag == .kw_extern || tag == .kw_const { last_multi = false }
@@ -292,13 +301,17 @@ pub fn format(source: str) !alloc -> Result(str) {
         }
         after_open = closing(tag) != .eof
         if after_open {
-            if tag == .l_brace { frame.signature = false }
+            if tag == .l_brace {
+                frame.signature = false
+                frame.function = false
+                frame.loop = false
+            }
             stack.push(frame)
             // One step however many brackets the line opens.
             frame = Frame { indent: indent + 4, margin: ts[i + 1].col }
         }
         end = t.end
-        prev = tag
+        prev = if invariant { .kw_requires } else { tag }
         pr = r
     }
     out += "\n"

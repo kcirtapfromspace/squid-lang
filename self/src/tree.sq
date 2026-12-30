@@ -38,6 +38,7 @@ pub struct Fn {
     params: Vec(Param) = []
     effects: Vec(Name) = []
     ret: Option(TypeExpr) = .none
+    proved: bool = false
     contracts: Vec(Contract) = []
     /// Missing in trait declarations and `extern fn`.
     body: Option(Block) = .none
@@ -55,7 +56,7 @@ pub struct Enum { type_params: Vec(TypeParam), variants: Vec(Variant) }
 pub struct Const { ty: Option(TypeExpr), value: Expr }
 pub struct Trait { methods: Vec(Decl) }
 pub struct Impl { of: Name, of_module: Option(Name), target: TypeExpr, methods: Vec(Decl) }
-pub struct Test { title: str, body: Block }
+pub struct Test { title: str, params: Vec(Param), contracts: Vec(Contract), body: Block }
 
 pub struct TypeExpr { span: Span, kind: TypeKind }
 
@@ -78,9 +79,9 @@ pub enum StmtKind {
     /// target, operator of `+=`, value
     assign(Expr, Option(BinOp), Expr)
     expr(Expr)
-    loop(Vec(Cond), Block)
-    /// first name, second name, what to go through, body
-    each(Name, Option(Name), Expr, Block)
+    loop(Vec(Cond), Vec(Expr), Block)
+    /// first name, second name, what to go through, invariants, body
+    each(Name, Option(Name), Expr, Vec(Expr), Block)
     later(Expr)
 }
 
@@ -118,7 +119,7 @@ pub enum ExprKind {
     field(Expr, Name)
     index(Expr, Expr)
     /// Only in `for` headers and inside an index.
-    range(Expr, Expr)
+    range(Expr, Expr, bool)
     /// callee, arguments, types written at the call
     call(Expr, Vec(Arg), Vec(TypeExpr))
     /// `.some(x)`: the enum comes from the context.

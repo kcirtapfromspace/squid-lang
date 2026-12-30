@@ -38,6 +38,13 @@ pub extern fn flush() !io -> bool from "squid"
 /// Whether standard output goes to a terminal.
 pub extern fn is_terminal() !io -> bool from "squid"
 
+/// Writes bytes to standard error. False on failure.
+pub extern fn write_error(bytes: Vec(u8)) !io -> bool from "squid"
+
+/// Writes immediately to standard output. A reader closing its pipe early
+/// counts as success, other errors give false.
+pub extern fn write_pipe(bytes: Vec(u8)) !io -> bool from "squid"
+
 test "empty write" {
     assert(write_bytes([]))
     assert(flush())

@@ -1,0 +1,31 @@
+fn bad_sort(xs: Vec(i64)) !alloc -> Vec(i64) {
+    let ys = xs
+    ys.sort()
+    let out: Vec(i64) = []
+    for x in ys { if out.last() != .some(x) { out.push(x) } }
+    out
+}
+fn positive(x: i64) requires x > 0 {}
+fn problem() -> Result(unit) { .err(error("bad")) }
+test "sort" (xs: Vec(i64)) { assert_eq(bad_sort(xs).len(), xs.len()) }
+test "index" (xs: Vec(i64), i: i64)
+    requires 0 <= i && i < xs.len()
+{ assert(i == 0) }
+test "overflow" (a: i64, b: i64) { let _ = a + b }
+test "utf" (s: str) requires s.len() > 0 { let _ = s[0..1] }
+test "lost update" (x: i64, y: i64)
+    requires 0 <= x && x < 10 && 0 <= y && y < 10
+{
+    let first = 0
+    let second = first
+    first += x
+    let total = second + y
+    assert_eq(total, first + y)
+}
+test "contract" (n: u64) { positive(n.wrap_i64()) }
+test "error" (b: bool) { if b { problem()? } }
+test "divide" (n: i32) { let _ = 1 / n }
+test "map" (m: HashMap(str, bool)) { let _ = m["a"] }
+test "option" (n: Option(i64)) { let _ = n.unwrap() }
+
+test "discard" (x: i64) requires x != x {}

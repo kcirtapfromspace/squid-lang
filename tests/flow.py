@@ -22,6 +22,58 @@ fn seen<T: Show>(label: str, x: T) !io !alloc -> T {
 fn text<T: Show>(x: T) !alloc -> str { "${x}" }
 fn good(x: i64) -> Result(i64, str) { .ok(x) }
 fn bad() -> Result(i64, str) { .err("e") }
+struct Node { s: str, children: Vec(Node) }
+fn grow(mut xs: Vec(str)) !alloc -> str {
+    xs.push(text(xs.len()))
+    xs[0] + "!"
+}
+fn replace(old: Vec(str), mut xs: Vec(str)) -> str {
+    xs = []
+    old[0]
+}
+fn deferred(x: str) !alloc -> str {
+    let y = x + "!"
+    defer { y = text(0) }
+    return y
+}
+fn middle(a: str, n: i64, b: str) !alloc -> i64 { a.len() + n + b.len() }
+fn attempt(x: str, n: Option(i64)) !alloc -> Option(i64) {
+    .some(middle(x + "a", n?, x + "b"))
+}
+fn ownership(n: i64) !io !alloc {
+    let x = text(n)
+    let xs = [x]
+    xs[0] = grow(mut xs)
+    xs.extend(xs)
+    print(xs.len())
+    print(replace(xs, mut xs))
+    let a = Node { s: x, children: [] }
+    a.children.push(a)
+    a = Node { s: a.s + "!", children: a.children }
+    print(a.children[0].s + a.s)
+    let opt = Option.some(x + "!")
+    match opt {
+        .some(v) => {
+            opt = .none
+            print(v)
+        }
+        .none => say("-")
+    }
+    print(deferred(x))
+    let fs: Vec(fn() -> i64) = []
+    for i in 0..n { fs.push(|| fs.len()) }
+    print(fs[n - 1]())
+    print(attempt(x, if n % 2 == 0 { nothing() } else { Option.some(n) }))
+    for i in 0..n {
+        let outer = x + text(i)
+        if true {
+            let inner = [outer + "!"]
+            defer say(inner[0])
+            if i < n - 1 { continue }
+            break
+        }
+    }
+}
 fn nothing() -> Option(i64) { .none }
 """
 
@@ -337,7 +389,7 @@ class Gen:
             if kind == "for":
                 n = r.randint(0, 3)
                 b, fb = ex(I)
-                return f"for {k} in {n}..{b} {a}", (lambda env: loop(env, range(n, fb(env)))), False
+                return f"for {k} in {n}..{b} invariant {k} >= {n} {a}", (lambda env: loop(env, range(n, fb(env)))), False
             if kind == "each":
                 b, fb = ex(V)
                 return f"for {k} in {b} {a}", (lambda env: loop(env, list(fb(env)))), False
@@ -399,7 +451,8 @@ class Gen:
             try: return run(env)
             except Leave as l: return l.value
         self.fns.append((f"f{i}", params, ret, call))
-        return f"fn f{i}({', '.join(f'{n}: {t}' for n, t in zip(names, params))}) !io !alloc -> {ret} {text}\n"
+        post = f" ensures old({names[0]}) == {names[0]}" if names else ""
+        return f"fn f{i}({', '.join(f'{n}: {t}' for n, t in zip(names, params))}) !io !alloc -> {ret}{post} {text}\n"
 
     def program(self):
         text = PRELUDE + "".join(self.function(i) for i in range(5))
@@ -408,7 +461,14 @@ class Gen:
             for _ in range(3):
                 args = [self.leaf(p, []) for p in params]
                 lines.append((f'print("{name} ${{{name}({", ".join(a for a, _ in args)})}}")', name, call, [f({}) for _, f in args]))
-        text += "fn main() !io !alloc {\n" + "\n".join(l[0] for l in lines) + "\n}\n"
+        n = self.r.randint(1, 12)
+        x = str(n)
+        self.out.extend(["4", x + "!", x + x + "!", x + "!", x + "!", str(n - 1),
+                         ".none" if n % 2 == 0 else f".some({2 * (len(x) + 1) + n})"])
+        self.out.extend(f"{x}{i}!" for i in range(n))
+        text += "fn main() !io !alloc {\nownership(" + x + ")\n" + "\n".join(l[0] for l in lines) + "\n}\n"
+        ty = self.r.choice([I, B, S, O, R, V])
+        text += f'test "short circuit" (xs: Vec({ty}), i: i64) requires i >= 0 {{ assert(i >= xs.len() || xs[i] == xs[i]) }}\n'
         code = 0
         try:
             for _, name, call, args in lines: self.out.append(f"{name} {show(call(args))}")
@@ -435,7 +495,7 @@ def one(seed, tmp):
 
 if __name__ == "__main__":
     count, first = int((sys.argv[1:] or [200])[0]), int((sys.argv[2:] or [1])[0])
-    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(os.cpu_count()) as pool:
+    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(min(2, os.cpu_count())) as pool:
         done = list(pool.map(lambda s: one(s, tmp), range(first, first + count)))
         bad = [d for d in done if d[1] == "FAIL"]
         for seed, _, why in bad[:4]:

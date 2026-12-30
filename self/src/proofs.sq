@@ -1,0 +1,129 @@
+//! `squidc prove`: what prove.sq found, for people and for programs.
+import "std/json" as js
+import "std/task"
+import "./diag"
+import "./sema"
+import "./prove"
+
+/// One function with all its instances together.
+pub struct Line { report: prove.Report, file: i64 }
+
+/// What a thread has to look at: an instance of a function, or a constant.
+struct Job { id: i64, is_const: bool }
+
+fn look(mut s: sema.Sema, j: Job, wild: bool) !alloc !panic -> Option(prove.Report) { if j.is_const { prove.initializer(mut s, j.id, wild) } else { prove.function(mut s, j.id, wild) } }
+
+/// All jobs, on all cores. The effort is counted in steps, so the answers do not depend on the threads.
+fn work(s: sema.Sema, jobs: Vec(Job)) !alloc !panic !thread -> Vec(Option(prove.Report)) {
+    let workers = min(task.cores(), jobs.len() / 4 + 1)
+    let next = task.Mutex.new(0)
+    let wild = prove.is_wild(s)
+    let parts: Vec(task.Task(Vec(Done))) = []
+    for _ in 0..workers {
+        parts.push(task.spawn(|| {
+            let mine = s
+            let done: Vec(Done) = []
+            while let i = next.with(|mut k| { k += 1
+                k - 1 }) && i < jobs.len() { done.push(Done { i, report: look(mut mine, jobs[i], wild) }) }
+            done
+        }))
+    }
+    let out: Vec(Option(prove.Report)) = Vec.filled(jobs.len(), .none)
+    for p in parts { for d in p.join() { out[d.i] = d.report } }
+    out
+}
+
+struct Done { i: i64, report: Option(prove.Report) }
+
+pub fn Line.open(self) -> i64 { self.report.checks.count(|c| !c.proved) }
+
+/// Goes through every function of the program's own package whose name has `filter` in it.
+pub fn all(s: sema.Sema, filter: str) !alloc !panic !thread -> Vec(Line) {
+    let own = s.modules[s.root].package
+    let jobs: Vec(Job) = []
+    for id in 0..s.insts.len() {
+        let info = s.fns[s.insts[id].func]
+        if s.modules[info.module].package != own || info.is_extern || !info.full_name.contains(filter) { continue }
+        jobs.push(Job { id, is_const: false })
+    }
+    for id in 0..s.consts.len() {
+        let k = s.consts[id]
+        if s.modules[k.module].package == own && k.name.contains(filter) { jobs.push(Job { id, is_const: true }) }
+    }
+    let lines: Vec(Line) = []
+    let index: HashMap(str, i64) = HashMap.new()
+    for i, report in work(s, jobs) {
+        let .some(r) = report else { continue }
+        if jobs[i].is_const && r.checks.is_empty() { continue }
+        let key = "${r.span.file}:${r.span.start}"
+        if let .some(k) = index.get(key) {
+            let both = lines[k].report.checks
+            both.extend(r.checks)
+            lines[k].report.checks = prove.once(both)
+            continue
+        }
+        index[key] = lines.len()
+        lines.push(Line { report: r, file: r.span.file })
+    }
+    lines.sort_by_key(|l| l.report.span.start)
+    lines.sort_by_key(|l| l.file)
+    lines
+}
+
+/// `1 check`, `2 checks`.
+fn many(n: i64, what: str) !alloc -> str { "${n} ${what}${if n == 1 { "" } else { "s" }}" }
+
+/// Whether somebody wants to know: it has contracts, or breaks one as far as we can see.
+fn Line.matters(self) -> bool {
+    let r = self.report
+    r.asked || r.promises || r.checks.any(|c| c.contract && !c.proved)
+}
+
+/// All functions in full, or only those with contracts and the rest as a sum.
+pub fn text(d: diag.Diags, lines: Vec(Line), full: bool) !alloc -> str {
+    let shown = if full { lines } else { lines.filter(|l| l.matters()) }
+    let rest = if full { [] } else { lines.filter(|l| !l.matters()) }
+    let out = ""
+    let file = -1
+    for l in shown {
+        let checks = l.report.checks
+        let left = l.open()
+        if checks.is_empty() { continue }
+        if l.file != file {
+            out += "${if file < 0 { "" } else { "\n" }}${d.files[l.file].path}\n"
+            file = l.file
+        }
+        let words = if left > 0 { "${left} of ${many(checks.len(), "check")} open${if l.report.asked { ", but it says `proved`" } else { "" }}" } else { "proved, ${many(checks.len(), "check")}" }
+        out += "  ${l.report.name.pad_end(32, " ")} ${words}\n"
+        for c in checks {
+            if c.proved { continue }
+            let p = d.pos(c.span.file, c.span.start)
+            let f = d.files[c.span.file]
+            let there = c.part ?? c.span
+            let code = d.files[there.file].source[there.start..there.end].replace("\n", " ")
+            out += "      ${f.path}:${p.line}:${p.col}: ${c.what}: `${if code.len() > 60 { code.chars()[0..min(56, code.chars().len())].join("") + " ..." } else { code }}`\n"
+            if !c.known.is_empty() { out += "          known here: ${c.known.join(", ")}\n" }
+        }
+    }
+    if file >= 0 { out += "\n" }
+    if !shown.is_empty() { out += "${sum(shown)}\n" }
+    if !rest.is_empty() { out += "${if shown.is_empty() { "" } else { "without contracts: " }}${sum(rest)}${if rest.any(|l| l.open() > 0) { "; `--all` lists the open ones" } else { "" }}\n" }
+    out
+}
+
+fn sum(lines: Vec(Line)) !alloc -> str {
+    let total = lines.fold(0, |n, l| n + l.report.checks.len())
+    let open = lines.fold(0, |n, l| n + l.open())
+    "${many(lines.len(), "function")}, ${lines.count(|l| l.open() == 0)} without anything open; ${total - open} of ${many(total, "check")} proved"
+}
+
+pub fn json(d: diag.Diags, lines: Vec(Line)) !alloc -> str {
+    let out = ""
+    for l in lines {
+        for c in l.report.checks {
+            let p = d.pos(c.span.file, c.span.start)
+            out += "{\"version\":1,\"function\":${js.encode(l.report.name)},\"file\":${js.encode(d.files[c.span.file].path)},\"line\":${p.line},\"col\":${p.col},\"what\":${js.encode(c.what)},\"contract\":${c.contract},\"proved\":${c.proved},\"known\":${js.encode(c.known)}}\n"
+        }
+    }
+    out
+}

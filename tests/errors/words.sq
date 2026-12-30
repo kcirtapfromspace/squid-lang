@@ -1,0 +1,23 @@
+fn bad(x: i64) -> i64
+    requires old(x) == x //~ CTR_OLD
+    ensures old(result) == x //~ CTR_OLD
+    ensures old(x + 1) > 0 //~ CTR_OLD
+    ensures { return x } //~ CTR_CONTROL
+{ old(x) } //~ CTR_OLD
+
+fn maybe(x: Option(bool)) -> Option(bool)
+    requires x? //~ CTR_CONTROL
+{ x }
+
+fn main() !io {
+    print(0)
+    let i = 0
+    while i < 2
+        invariant { print(i) //~ CTR_EFFECT
+            true }
+        invariant { break } //~ CTR_CONTROL
+        invariant { continue } //~ CTR_CONTROL
+        invariant { i += 1 //~ CTR_EFFECT
+            true }
+    { i += 1 }
+}

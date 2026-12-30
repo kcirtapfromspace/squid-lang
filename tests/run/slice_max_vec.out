@@ -1,0 +1,3 @@
+tests/run/slice_max_vec.sq:4:11: trap: the slice 1..9223372036854775807 is out of range; the length is 2
+  in main
+exit 134

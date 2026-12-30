@@ -211,8 +211,23 @@ const Parser = struct {
         if (p.word("test")) {
             const at = p.next();
             const title = try p.expect(.string, "the test's name in quotes");
+            var params: []const ast.Param = &.{};
+            if (p.eat(.l_paren)) {
+                params = try p.parameters(.r_paren, true);
+                for (params) |param| if (param.ty == null) return p.fail("PRS_PARAM_TYPE", param.name.span, "the parameter `self` needs a type", .{});
+                _ = try p.expect(.r_paren, "`)`");
+            }
+            var contracts: std.ArrayList(ast.Contract) = .empty;
+            while (params.len != 0 and p.is(.kw_requires)) {
+                const c = p.next();
+                const save = p.header;
+                p.header = true;
+                defer p.header = save;
+                const e = try p.expression();
+                try contracts.append(p.arena, .{ .ensures = c.tag == .kw_ensures, .expr = e, .span = p.from(c.start) });
+            }
             const body = try p.block();
-            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.inside(title), .body = body } } };
+            return .{ .span = p.from(first.start), .name = .{ .text = "test", .span = p.span(at) }, .is_pub = false, .doc = doc, .kind = .{ .test_ = .{ .title = p.inside(title), .params = params, .contracts = contracts.items, .body = body } } };
         }
         switch (t.tag) {
             .kw_fn, .kw_trusted, .kw_extern => return p.function(first.start, is_pub, doc, true),
@@ -336,10 +351,22 @@ const Parser = struct {
             const e = try p.expression();
             try contracts.append(p.arena, .{ .ensures = c.tag == .kw_ensures, .expr = e, .span = p.from(c.start) });
         }
+        const proved = wants_body and !is_extern and p.word("proved");
+        if (proved) _ = p.next();
         const body: ?*const ast.Block = if (wants_body and !is_extern) try p.block() else null;
         return .{ .span = p.from(start), .name = nm, .is_pub = is_pub, .doc = doc, .kind = .{ .fn_ = .{
-            .owner = owner, .type_params = type_params, .params = params, .effects = effects, .ret = ret,
-            .contracts = contracts.items, .body = body, .trusted = trusted, .extern_lib = lib, .sig_span = sig_span, .effects_end = effects_end,
+            .owner = owner,
+            .type_params = type_params,
+            .params = params,
+            .effects = effects,
+            .ret = ret,
+            .proved = proved,
+            .contracts = contracts.items,
+            .body = body,
+            .trusted = trusted,
+            .extern_lib = lib,
+            .sig_span = sig_span,
+            .effects_end = effects_end,
         } } };
     }
 
@@ -353,7 +380,8 @@ const Parser = struct {
         var out: std.ArrayList(ast.TypeParam) = .empty;
         const close: Tag = if (p.eat(.lt)) .gt else if (p.is(.l_paren) and p.peek(1).tag == .ident and std.ascii.isUpper(p.text(p.peek(1))[0]) and
             (p.peek(2).tag == .comma or p.peek(2).tag == .r_paren or (p.peek(2).tag == .colon and p.peek(0).tag == .l_paren and p.tokens[p.i - 2].tag != .kw_fn and p.tokens[p.i - 2].tag != .dot)) and
-            (p.tokens[p.i - 2].tag == .kw_struct or p.tokens[p.i - 2].tag == .kw_enum)) blk: {
+            (p.tokens[p.i - 2].tag == .kw_struct or p.tokens[p.i - 2].tag == .kw_enum))
+        blk: {
             _ = p.next();
             break :blk .r_paren;
         } else return &.{};
@@ -500,7 +528,8 @@ const Parser = struct {
             .kw_while => {
                 _ = p.next();
                 const conds = try p.conditions();
-                return .{ .span = p.from(t.start), .kind = .{ .while_ = .{ .conds = conds, .body = try p.block() } } };
+                const inv = try p.invariants();
+                return .{ .span = p.from(t.start), .kind = .{ .while_ = .{ .conds = conds, .invariants = inv, .body = try p.block() } } };
             },
             .kw_for => {
                 _ = p.next();
@@ -513,7 +542,7 @@ const Parser = struct {
                     defer p.header = save;
                     break :blk try p.rangeOr();
                 };
-                return .{ .span = p.from(t.start), .kind = .{ .for_ = .{ .first = first, .second = second, .iter = iter, .body = try p.block() } } };
+                return .{ .span = p.from(t.start), .kind = .{ .for_ = .{ .first = first, .second = second, .iter = iter, .invariants = try p.invariants(), .body = try p.block() } } };
             },
             .kw_defer => {
                 _ = p.next();
@@ -543,6 +572,18 @@ const Parser = struct {
         if (s.kind == .expr) return s.kind.expr;
         const stmts = try p.arena.dupe(ast.Stmt, &.{s});
         return p.create(Expr{ .span = s.span, .kind = .{ .block = try p.create(ast.Block{ .stmts = stmts, .value = null, .span = s.span }) } });
+    }
+
+    fn invariants(p: *Parser) Error![]const *const Expr {
+        var out: std.ArrayList(*const Expr) = .empty;
+        const save = p.header;
+        p.header = true;
+        defer p.header = save;
+        while (p.word("invariant")) {
+            _ = p.next();
+            try out.append(p.arena, try p.expression());
+        }
+        return out.items;
     }
 
     fn conditions(p: *Parser) Error![]const ast.Cond {
@@ -697,14 +738,15 @@ const Parser = struct {
         return p.create(Expr{ .span = a.span.to(b.span), .kind = .{ .range = .{ .from = a, .to = b } } });
     }
 
-    /// `i`, `a..b`, `a..` or `..b`. The end that is left out is written as the largest number.
+    /// `i`, `a..b`, `a..` or `..b`.
     fn subscript(p: *Parser) Error!*const Expr {
         const at = p.here();
         const a = if (p.is(.dot_dot)) try p.create(Expr{ .span = at, .kind = .{ .int = 0 } }) else try p.expression();
         const dots = p.here();
         if (!p.eat(.dot_dot)) return a;
-        const b = if (p.is(.r_bracket)) try p.create(Expr{ .span = dots, .kind = .{ .int = std.math.maxInt(i64) } }) else try p.expression();
-        return p.create(Expr{ .span = a.span.to(b.span), .kind = .{ .range = .{ .from = a, .to = b } } });
+        const open_end = p.is(.r_bracket);
+        const b = if (open_end) try p.create(Expr{ .span = dots, .kind = .{ .int = 0 } }) else try p.expression();
+        return p.create(Expr{ .span = a.span.to(b.span), .kind = .{ .range = .{ .open_end = open_end, .from = a, .to = b } } });
     }
 
     const Level = struct { op: ast.BinOp, prec: u8 };

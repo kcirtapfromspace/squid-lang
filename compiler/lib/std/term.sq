@@ -1,0 +1,86 @@
+/// Terminal formatting for standard output.
+///
+///     import "std/term"
+///     fn main() !io !alloc !proc { print(term.color("ok", .green)) }
+
+//! Colour and progress target stdout.
+
+import "std/env"
+import "std/io"
+
+/// Foreground colours.
+pub enum Color { red, green, yellow, blue, magenta, cyan }
+/// Invalid table or progress dimensions.
+pub struct TermError { message: str }
+/// The cause.
+pub fn TermError.show(self: TermError) -> str { self.message }
+fn esc() !alloc -> str { str.from_utf8_lossy([27]) }
+/// Adds ANSI colour only for a terminal with NO_COLOR absent.
+pub fn color(text: str, fg: Color) !alloc !io !proc -> str {
+    if !io.is_terminal() || env.get("NO_COLOR").is_some() { return text }
+    let code = match fg { .red => 31, .green => 32, .yellow => 33, .blue => 34, .magenta => 35, .cyan => 36 }
+    esc() + "[${code}m" + text + esc() + "[0m"
+}
+
+/// Approximate columns of one line. Ignores ANSI CSI, controls and common
+/// combining marks. No grapheme clustering or ambiguous-width locale handling.
+pub fn width(text: str) -> i64 {
+    let n = 0
+    let i = 0
+    while i < text.len() {
+        let c = text.code_at(i)
+        if c == 27 && i + 1 < text.len() && text.byte(i + 1) == 91 {
+            i += 2
+            while i < text.len() && text.byte(i) >= 32 && text.byte(i) <= 63 { i += 1 }
+            if i < text.len() && text.byte(i) >= 64 && text.byte(i) <= 126 { i += 1 }
+            continue
+        }
+        i += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if c < 32 || c >= 127 && c < 160 || c >= 768 && c <= 879 || c >= 0x200b && c <= 0x200f || c >= 0xfe00 && c <= 0xfe0f { continue }
+        n += 1
+        if c >= 0x1100 && c <= 0x115f || c >= 0x2e80 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xff01 && c <= 0xff60 || c >= 0x1f300 && c <= 0x1faff || c >= 0x20000 && c <= 0x3fffd { n += 1 }
+    }
+    n
+}
+
+/// Left-aligned, two spaces between columns. Single-line cells, up to 8 MiB output.
+pub fn table(rows: Vec(Vec(str))) !alloc -> Result(str, TermError) {
+    let widths: Vec(i64) = []
+    let invalid = TermError { message: "invalid or oversized table" }
+    for row in rows {
+        for j, cell in row {
+            if cell.contains("\n") || cell.contains("\r") || cell.contains("\t") { return .err(invalid) }
+            if j == widths.len() { widths.push(0) }
+            widths[j] = max(widths[j], width(cell))
+        }
+    }
+    let out = ""
+    for row in rows {
+        for j, cell in row {
+            let pad = if j + 1 < row.len() { widths[j] - width(cell) + 2 } else { 0 }
+            if out.len() + pad + cell.len() >= 8388608 { return .err(invalid) }
+            out += cell
+            out += " ".repeat(pad)
+        }
+        if out.len() >= 8388608 { return .err(invalid) }
+        out += "\n"
+    }
+    .ok(out)
+}
+
+/// Write with io.write_bytes. Updates in place on a terminal. Only the final
+/// line is returned for redirected output. The bar has 20 positions.
+pub fn progress(done: i64, total: i64) !alloc !io -> Result(str, TermError) {
+    if done < 0 || total <= 0 || done > total { return .err(TermError { message: "invalid progress" }) }
+    if done != total && !io.is_terminal() { return .ok("") }
+    let n = (done.to_f64() / total.to_f64() * 20.0).to_i64()
+    let line = "[" + "#".repeat(n) + " ".repeat(20 - n) + "] ${done}/${total}"
+    let prefix = if io.is_terminal() { "\r" } else { "" }
+    .ok(prefix + line + if done == total { "\n" } else { "" })
+}
+
+test "columns and progress" {
+    assert_eq(width(esc() + "[31m界é" + esc() + "[0m"), 3)
+    assert_eq(table([["界", "a"], ["b", "c"]])?, "界  a\nb   c\n")
+    assert(progress(-1, 1).is_err())
+}

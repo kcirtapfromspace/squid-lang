@@ -68,7 +68,7 @@ fn space(p: Tag, pr: Role, t: Tag, r: Role) bool {
     return switch (t) {
         .comma, .colon, .semicolon, .r_paren, .r_bracket, .question => false,
         .dot, .dot_dot, .l_bracket => !value(p),
-        .l_paren => !value(p) and p != .kw_fn and pr != .close_angle,
+        .l_paren => p == .string or !value(p) and p != .kw_fn and pr != .close_angle,
         else => true,
     };
 }
@@ -158,6 +158,8 @@ const Frame = struct {
     margin: u32 = 0,
     indent: usize = 0,
     signature: bool = false,
+    function: bool = false,
+    loop: bool = false,
 };
 
 // Lexer.string recurses on strings inside interpolation. Skip them with an
@@ -297,6 +299,7 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
     var ci: usize = 0;
     var end: usize = 0;
     var after_open = false;
+    var after_proved = false;
     var top: usize = 0;
     var import_start: ?usize = null;
     var paths: std.ArrayList(Text) = .empty;
@@ -326,7 +329,10 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
             end = c.end;
         }
         if (tag == .eof) break;
-        const continued = t.first and continuation(t, prev, frame.margin, frame.signature);
+        const spelling = source[t.start..t.end];
+        const proved = frame.function and tag == .ident and value(prev) and std.mem.eql(u8, spelling, "proved") and ts[i + 1].tag == .l_brace;
+        const invariant = frame.loop and tag == .ident and value(prev) and std.mem.eql(u8, spelling, "invariant");
+        const continued = proved or (t.first and (invariant or continuation(t, prev, frame.margin, frame.signature)));
         const closing_indent = frame.indent -| 4;
         const operand = !value(prev) or (t.first and !continued);
         const r = role(ts, i, operand, angle, pipe);
@@ -335,7 +341,7 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
         if (closes(tag)) {
             frame = stack.pop().?;
         }
-        if (t.first) {
+        if (t.first or proved or after_proved) {
             line += 1;
             if (!continued and !closes(tag)) frame.margin = t.col;
             indent = if (closes(tag)) closing_indent else if (continued) frame.indent + 4 else frame.indent;
@@ -359,7 +365,12 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
         }
         const raw = source[t.start..t.end];
         if (tag == .block_string) try block(tmp, &out, raw, indent + 4) else try out.appendSlice(tmp, raw);
-        if (tag == .kw_fn) frame.signature = true;
+        after_proved = proved;
+        if (tag == .kw_fn) {
+            frame.signature = true;
+            frame.function = true;
+        }
+        if (tag == .kw_for or tag == .kw_while) frame.loop = true;
         if (tag == .kw_requires or tag == .kw_ensures or tag == .arrow) frame.signature = false;
         if (stack.items.len == 0) {
             if (tag == .kw_extern or tag == .kw_const) last_multi = false;
@@ -375,13 +386,17 @@ pub fn format(a: std.mem.Allocator, source: []const u8) error{OutOfMemory}!?[]co
         }
         after_open = closing(tag) != .eof;
         if (after_open) {
-            if (tag == .l_brace) frame.signature = false;
+            if (tag == .l_brace) {
+                frame.signature = false;
+                frame.function = false;
+                frame.loop = false;
+            }
             try stack.append(tmp, frame);
             // One step however many brackets the line opens.
             frame = .{ .indent = indent + 4, .margin = ts[i + 1].col };
         }
         end = t.end;
-        prev = tag;
+        prev = if (invariant) .kw_requires else tag;
         pr = r;
     }
     try out.append(tmp, '\n');

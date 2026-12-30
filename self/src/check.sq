@@ -67,8 +67,28 @@ fn test_case(mut s: sema.Sema, i: i64) !alloc !panic {
     let .testing(d) = t.decl.kind else { return }
     let ret = s.result_of(UNIT, s.error)
     let c = Ctx { s: sema.take(mut s), module: t.module, f: Frame { ret, is_test: true } }
+    c.push()
+    let params: Vec(i64) = []
+    for p in d.params {
+        let ty = c.resolve(p.ty.unwrap())
+        if p.is_mut || !c.s.sampleable(ty) { c.err("TYP_SAMPLE", p.name.span, "test inputs must be immutable values without functions, pointers or handles") }
+        params.push(c.declare(p.name.text, ty, .param, p.name.span))
+    }
+    let pre: Vec(tir.Node) = []
+    for k in d.contracts {
+        c.push()
+        c.f.in_contract = true
+        pre.push(c.expect(k.expr, BOOL))
+        c.f.in_contract = false
+        c.pop()
+        if c.f.effects != 0 { c.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses ${sema.show_effects(c.f.effects)}") }
+        c.f.effects = 0
+    }
     let body = c.block(d.body, UNIT)
-    c.s.tests[i].body = .some(c.f.finish("test \"${t.title}\"", [], body))
+    c.pop()
+    let checked = c.f.finish("test \"${t.title}\"", params, body)
+    checked.pre = pre
+    c.s.tests[i].body = .some(checked)
     s = c.s
 }
 
@@ -181,9 +201,11 @@ fn function(mut s: sema.Sema, id: i64, args: Vec(i64), generic: bool) !alloc !pa
             result = .some(local)
             c.name(Entry { name: "result", local })
         }
-        c.in_contract = true
+        c.f.in_contract = true
+        c.f.in_ensures = k.ensures_
         let e = c.expect(k.expr, BOOL)
-        c.in_contract = false
+        c.f.in_contract = false
+        c.f.in_ensures = false
         c.pop()
         if c.f.effects != before { c.err("CTR_EFFECT", k.span, "a contract cannot have effects; this one uses ${sema.show_effects(c.f.effects & ~before)}") }
         c.f.effects = before
@@ -193,6 +215,8 @@ fn function(mut s: sema.Sema, id: i64, args: Vec(i64), generic: bool) !alloc !pa
     c.pop()
     if generic || info.type_params.is_empty() { c.report_effects(info) }
     let body = c.f.finish(info.full_name, params, node)
+    body.proved = f.proved
+    body.snapshots = c.f.snapshots
     body.pre = pre
     body.post = post
     body.result_local = result
@@ -210,6 +234,10 @@ struct Site { span: tree.Span = tree.Span {}, why: str = "" }
 
 /// One function or closure.
 struct Frame {
+    in_contract: bool = false
+    in_ensures: bool = false
+    read_only: i64 = 0
+    snapshots: Vec(tir.Capture) = []
     ret: i64
     func: Option(i64) = .none
     is_test: bool = false
@@ -258,7 +286,6 @@ struct Ctx {
     self_type: i64 = HOLE
     /// Generic code by itself, not for one use.
     generic: bool = false
-    in_contract: bool = false
     f: Frame
     /// The functions around this closure, the outermost first.
     outer: Vec(Frame) = []
@@ -344,6 +371,30 @@ fn Ctx.lookup(mut self, name: str) !alloc -> Option(i64) {
         return .some(id)
     }
     .none
+}
+
+fn Frame.snapshot(mut self, name: str) !alloc -> Option(i64) {
+    if !self.in_ensures || name == "_" { return .none }
+    for i in 0..self.locals.len() {
+        let l = self.locals[i]
+        if (l.kind != .param && l.kind != .param_mut) || l.name != name { continue }
+        for k in self.snapshots { if k.outer == i { return .some(k.inner) } }
+        let id = self.locals.len()
+        self.locals.push(tir.Local { name, ty: l.ty, kind: .result, span: l.span })
+        self.snapshots.push(tir.Capture { outer: i, inner: id })
+        return .some(id)
+    }
+    .none
+}
+
+fn Ctx.snapshot(mut self, name: str) !alloc -> Option(i64) {
+    if self.outer.is_empty() { return self.f.snapshot(name) }
+    let .some(id) = self.outer[0].snapshot(name) else { return .none }
+    for i in 1..self.outer.len() + 1 {
+        let from = self.outer[i - 1].locals[id]
+        id = if i < self.outer.len() { self.outer[i].capture(from, id) } else { self.f.capture(from, id) }
+    }
+    .some(id)
 }
 
 fn Ctx.has_local(self, name: str) -> bool {
@@ -513,6 +564,28 @@ fn Ctx.open_block(mut self, b: tree.Block, want: i64) !alloc !panic -> tir.Node 
     node(if ends { NEVER } else { UNIT }, b.span, .block(stmts, .none))
 }
 
+/// Check effects separately even if earlier statements already used them.
+fn Ctx.invariants(mut self, xs: Vec(tree.Expr)) !alloc !panic -> Vec(tir.Node) {
+    if xs.is_empty() { return [] }
+    let was = self.f.in_contract
+    let limit = self.f.read_only
+    let effects = self.f.effects
+    let sites = self.f.sites
+    self.f.in_contract = true
+    self.f.read_only = self.f.locals.len()
+    let out: Vec(tir.Node) = []
+    for x in xs {
+        self.f.effects = 0
+        out.push(self.expect(x, BOOL))
+        if self.f.effects != 0 { self.err("CTR_EFFECT", x.span, "an invariant cannot have effects; this one uses ${sema.show_effects(self.f.effects)}") }
+    }
+    self.f.in_contract = was
+    self.f.read_only = limit
+    self.f.effects = effects
+    self.f.sites = sites
+    out
+}
+
 /// Returns whether control never gets past it.
 fn Ctx.statement(mut self, st: tree.Stmt, mut out: Vec(tir.Stmt)) !alloc !panic -> bool {
     match st.kind {
@@ -523,20 +596,21 @@ fn Ctx.statement(mut self, st: tree.Stmt, mut out: Vec(tir.Stmt)) !alloc !panic 
             out.push(.expr(n))
             n.ty == NEVER
         }
-        .loop(conds, body) => {
+        .loop(conds, xs, body) => {
             self.push()
             // A `break` in the condition leaves this loop.
             self.f.loops.push(false)
+            let inv = self.invariants(xs)
             let tests = self.conditions(conds)
             let n = self.block(body, UNIT)
             let has_break = self.f.loops.pop() ?? false
             self.pop()
-            out.push(.loop(tests, n))
+            out.push(.loop(tests, inv, n))
             conds.len() == 1 && conds[0].pattern.is_none() && conds[0].expr.kind == .boolean(true) && !has_break
         }
-        .each(first, second, iter, body) => {
+        .each(first, second, iter, xs, body) => {
             self.push()
-            self.each(first, second, iter, body, mut out)
+            self.each(first, second, iter, xs, body, mut out)
             self.pop()
             false
         }
@@ -616,8 +690,8 @@ fn operator(op: tree.BinOp) !alloc !panic -> tir.BinOp {
     }
 }
 
-fn Ctx.each(mut self, first: tree.Name, second: Option(tree.Name), e: tree.Expr, body: tree.Block, mut out: Vec(tir.Stmt)) !alloc !panic {
-    if let .range(a, b) = e.kind {
+fn Ctx.each(mut self, first: tree.Name, second: Option(tree.Name), e: tree.Expr, xs: Vec(tree.Expr), body: tree.Block, mut out: Vec(tir.Stmt)) !alloc !panic {
+    if let .range(a, b, _) = e.kind {
         let from = bad(a.span)
         let to = from
         if needs_context(a) && !needs_context(b) {
@@ -633,10 +707,11 @@ fn Ctx.each(mut self, first: tree.Name, second: Option(tree.Name), e: tree.Expr,
         if let .some(n) = second { self.err("TYP_FOR_NAMES", n.span, "a range gives one value") }
         let id = self.declare(first.text, from.ty, .bind, first.span)
         self.f.locals[id].used = true // Counting without looking at the number is fine.
-        out.push(.each_number(id, from, to, self.loop_body(body)))
+        out.push(.each_number(id, from, to, self.invariants(xs), self.loop_body(body)))
         return
     }
     let iter = self.settled_expr(e)
+    let inv = self.invariants(xs)
     let one: Option(i64) = .none
     let two: Option(i64) = .none
     match self.s.types.kind(iter.ty) {
@@ -661,7 +736,7 @@ fn Ctx.each(mut self, first: tree.Name, second: Option(tree.Name), e: tree.Expr,
             self.f.locals[id].used = true
         }
     }
-    out.push(.each(one, two, iter, self.loop_body(body)))
+    out.push(.each(one, two, iter, inv, self.loop_body(body)))
 }
 
 fn Ctx.loop_body(mut self, body: tree.Block) !alloc !panic -> tir.Node {
@@ -1011,7 +1086,7 @@ fn Ctx.place(mut self, e: tree.Expr) !alloc !panic -> tir.Node {
             self.s.use(e.span, .some(l.span), .value(name, l.ty))
             if l.kind != .bound_let && l.kind != .param_mut { self.f.locals[id].used = true } // One complaint is enough.
             self.f.locals[id].written = true
-            if self.in_contract && l.kind != .bound_let { return self.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `${name}`") }
+            if self.f.in_contract && (id < self.f.read_only || l.kind != .bound_let) { return self.fail("CTR_EFFECT", e.span, "a contract only looks; it cannot change `${name}`") }
             match l.kind {
                 .bound_let | .param_mut => node(l.ty, e.span, .local(id))
                 .param => {
@@ -1252,6 +1327,12 @@ fn Ctx.int_literal(mut self, value: u64, negative: bool, want: i64, span: tree.S
 }
 
 fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
+    if self.f.in_contract {
+        match e.kind {
+            .give(_) | .attempt(_) | .stop | .next => return self.fail("CTR_CONTROL", e.span, "a contract or invariant cannot use `return`, `?`, `break` or `continue`")
+            _ => {}
+        }
+    }
     match e.kind {
         .int(v) => self.int_literal(v, false, want, e.span)
         .byte(v) => self.int_literal(v.to_u64(), false, if types.is_number(want) { want } else { types.U8 }, e.span)
@@ -1295,12 +1376,20 @@ fn Ctx.expr(mut self, e: tree.Expr, want: i64) !alloc !panic -> tir.Node {
         }
         .index(o, i) => {
             let obj = self.settled_expr(o)
-            let .range(from, to) = i.kind else { return self.index_of(obj, i, e.span) }
+            let .range(from, to, open_end) = i.kind else { return self.index_of(obj, i, e.span) }
             if let .vec(_) = self.s.types.kind(obj.ty) {} else if obj.ty != STR && obj.ty != ERR { return self.fail("TYP_INDEX", e.span, "${self.s.show_type(obj.ty)} has no slices") }
-            self.method_call(obj, .none, tree.Name { text: "slice", span: i.span }, [tree.Arg { is_mut: false, expr: from }, tree.Arg { is_mut: false, expr: to }], want, e.span)
+            let call_node = self.method_call(obj, .none, tree.Name { text: "slice", span: i.span }, [tree.Arg { is_mut: false, expr: from }, tree.Arg { is_mut: false, expr: to }], want, e.span)
+            call_node.open_end = open_end
+            call_node
         }
-        .range(_, _) => self.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`")
+        .range(_, _, _) => self.fail("TYP_RANGE", e.span, "a range only works in `for i in a..b` and `x[a..b]`")
         .call(callee, args, tys) => {
+            if callee.kind == .ident("old") {
+                if tys.is_empty() && args.len() == 1 && !args[0].is_mut && let .ident(name) = args[0].expr.kind && let .some(id) = self.snapshot(name) {
+                    return node(self.f.locals[id].ty, e.span, .local(id))
+                }
+                return self.fail("CTR_OLD", e.span, "`old` takes one parameter name in an `ensures` clause")
+            }
             if tys.is_empty() { return self.call(callee, args, want, e.span) }
             // The function to be called picks its types up again by where the call is.
             self.given.push(Given { span: e.span, types: tys })

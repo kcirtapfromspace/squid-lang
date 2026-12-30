@@ -1,0 +1,10 @@
+// Two arguments that both stop the program: the first one does.
+const TABLE = [3, 1, 2]
+
+fn main() !io !alloc {
+    let xs = [1]
+    let i = xs.len() + 2
+    let j = xs.len() - 5
+    print(TABLE[i - 1] + TABLE[j + 5])
+    xs.insert(TABLE[i], TABLE[j])
+}

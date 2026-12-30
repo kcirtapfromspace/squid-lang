@@ -9,7 +9,9 @@ pub struct File {
 pub fn File.read(self: File) -> i64 { self.size }
 fn File.secret(self: File) -> bool { self._hidden }
 pub enum Kind { text, binary(i64) }
-pub fn read_text() -> str { "" }
+pub fn read_text() -> str
+    proved
+{ "" }
 pub const LIMIT = 4
 pub trait Size {
     fn size(self) -> i64

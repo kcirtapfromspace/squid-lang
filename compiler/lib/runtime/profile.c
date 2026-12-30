@@ -38,10 +38,10 @@ typedef struct {
     _Atomic int64_t threads;
 } SqPFile;
 typedef struct {
-    uint32_t size;
+    _Atomic uint32_t size;
     uint16_t kind;
     /// How many addresses follow. The second one is a guess: the caller, if the first is in a function that has not set up its frame.
-    uint16_t n;
+    _Atomic uint16_t n;
     uint32_t thread;
     uint32_t count;
     int64_t weight;
@@ -72,15 +72,27 @@ static SqPRecord *sq_p_record(int kind, uint32_t thread, int n) {
         }
     } while (!atomic_compare_exchange_weak(&sq_p_file->used, &at, at + size));
     SqPRecord *r = (SqPRecord *)((char *)sq_p_file + at);
-    *r = (SqPRecord){.size = (uint32_t)size, .kind = (uint16_t)kind, .thread = thread};
+    // The zero-filled file is visible as soon as used advances. Publish the header
+    // with size, then the addresses with n once the caller has filled them in.
+    r->kind = (uint16_t)kind;
+    r->thread = thread;
+    r->size = (uint32_t)size;
     return r;
 }
+#ifdef __APPLE__
+// Mach thread_suspend keeps the sampled stack still until thread_resume. TSan
+// cannot see that synchronization. Exclude only the raw saved-register reads.
+__attribute__((no_sanitize("thread"), noinline))
+static uint64_t sq_p_word(const uint64_t *p) { return *p; }
+#else
+#define sq_p_word(p) (*(p))
+#endif
 /// Follows the frame pointers up, not beyond the stack, whatever they are.
 static int sq_p_walk(uint64_t *at, int n, uintptr_t fp, uintptr_t low, uintptr_t top) {
     const int inner = SQ_P_FRAMES - SQ_P_OUTER;
     while (n < SQ_P_STEPS && fp > low && fp + 16 <= top && fp % 8 == 0) {
         uint64_t *f = (uint64_t *)fp;
-        uint64_t back = f[1];
+        uint64_t back = sq_p_word(f + 1);
 #ifdef __arm64__
         back &= 0x0000FFFFFFFFFFFFULL;
 #endif
@@ -88,7 +100,7 @@ static int sq_p_walk(uint64_t *at, int n, uintptr_t fp, uintptr_t low, uintptr_t
         at[n < SQ_P_FRAMES ? n : inner + (n - inner) % SQ_P_OUTER] = back;
         n++;
         low = fp;
-        fp = f[0];
+        fp = sq_p_word(f);
     }
     if (n <= SQ_P_FRAMES) return n;
     // The last places were used in turn. Now the oldest comes first, and makes room for the mark.
@@ -141,7 +153,7 @@ static void sq_p_look(int64_t took) {
         bool ok = !thread_get_state(t->port, x86_THREAD_STATE64, (thread_state_t)&s, &n);
         uintptr_t fp = s.__rbp, sp = s.__rsp;
         at[0] = s.__rip;
-        at[1] = ok && sp + 8 <= t->top ? *(uint64_t *)sp : 0;
+        at[1] = ok && sp + 8 <= t->top ? sq_p_word((uint64_t *)sp) : 0;
 #endif
         int k = ok ? sq_p_walk(at, 2, fp, sp - 1, t->top) : 0;
         thread_resume(t->port);
@@ -162,7 +174,7 @@ static void sq_p_on_tick(int sig SQ_UNUSED, siginfo_t *info SQ_UNUSED, void *ctx
 #elif defined(__x86_64__)
     uintptr_t fp = (uintptr_t)u->uc_mcontext.gregs[REG_RBP], sp = (uintptr_t)u->uc_mcontext.gregs[REG_RSP];
     at[0] = (uint64_t)u->uc_mcontext.gregs[REG_RIP];
-    at[1] = sp + 8 <= sq_p_me.top ? *(uint64_t *)sp : 0;
+    at[1] = sp + 8 <= sq_p_me.top ? sq_p_word((uint64_t *)sp) : 0;
 #else
 #error "squidc profile does not know this processor"
 #endif
@@ -297,10 +309,13 @@ static void sq_p_pass(bool all) {
     while (read < sq_p_file->used) {
         SqPRecord *r = (SqPRecord *)((char *)sq_p_file + read);
         // One that is still being written gets another chance.
-        if (!r->size || (!r->n && tick % 32)) break;
+        uint32_t size = r->size;
+        if (!size) break;
+        uint16_t n = r->n;
+        if (!n && tick % 32) break;
         if (r->kind != SQ_P_NAME)
-            for (int i = 0; i < r->n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
-        read += r->size;
+            for (int i = 0; i < n; i++) sq_p_name(r->at[i], sq_p_low, sq_p_high);
+        read += size;
     }
     if (!all) pthread_mutex_unlock(&lock);
 }
