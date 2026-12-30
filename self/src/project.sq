@@ -27,6 +27,20 @@ pub const LIBS = [
     "stats",
     "trie",
     "toml", "proto", "url", "regex", "explore", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+    "config",
+    "jsonrpc",
+    "kv",
+    "mcp",
+    "mime",
+    "otel",
+    "pool",
+    "ratelimit",
+    "retry",
+    "schedule",
+    "schema",
+    "sql",
+    "sse",
+    "totp",
 ]
 
 pub struct Project {

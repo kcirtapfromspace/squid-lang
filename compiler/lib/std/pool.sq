@@ -1,0 +1,102 @@
+/// Bounded resource pool using std/task channel semantics. No external protocol.
+///
+///     import "std/pool"
+///     fn main() !alloc !thread !time -> Result(unit) {
+///         let p = pool.new<i64>(pool.Options {})?
+///         p.with(1.0, || .ok(7), |_| true, |_| .ok)?
+///         .ok
+///     }
+
+//! Bounded resource pool using std/task channel semantics. No external protocol.
+
+import "std/task"
+import "std/time"
+
+/// One to 65536 slots. Idle seconds (0 to 86400) before dropping a returned handle.
+pub struct Options { size: i64 = 8, idle: f64 = 60.0 }
+/// Invalid settings, timeout, failed creation or operation.
+pub struct PoolError { message: str, cause: Option(Error) = .none }
+/// Includes the callback error when present.
+pub fn PoolError.show(self: PoolError) !alloc -> str {
+    if let .some(e) = self.cause { return "${self.message}: ${e}" }
+    self.message
+}
+struct Item(T) { value: T, since: f64 }
+/// Shared FIFO slots. Resources must close when their last copy drops.
+/// Do not retain a handle after the callback returns.
+pub struct Pool(T) { _slots: task.Channel(Option(Item(T))), _o: Options }
+/// Start empty. Resources are created on demand.
+pub fn new<T>(o: Options) !alloc !thread -> Result(Pool(T), PoolError) {
+    if o.size < 1 || o.size > 65536 || !(o.idle >= 0.0 && o.idle <= 86400.0) {
+        return .err(PoolError { message: "invalid pool options" })
+    }
+    let slots: task.Channel(Option(Item(T))) = task.Channel.new(o.size)
+    for _ in 0..o.size { let _ = slots.send(.none) }
+    .ok(Pool { _slots: slots, _o: o })
+}
+
+/// Wait up to seconds (0 to 86400) for a slot, excluding callback time.
+/// Use the same factory and health check on every call. Replaces stale
+/// or unhealthy resources once. Returns the resource even on operation error.
+pub fn Pool.with<T, R>(self: Pool(T), seconds: f64, open: fn() !any -> Result(T), healthy: fn(T) !any -> bool, use: fn(T) !any -> Result(R)) !thread !time !alloc -> Result(R, PoolError) {
+    if !(seconds >= 0.0 && seconds <= 86400.0) { return .err(PoolError { message: "invalid wait" }) }
+    let back = checkout(self, seconds, healthy)?
+    defer { let _ = self._slots.send(back) }
+    if let .none = back {
+        let v = open().map_err(|e| PoolError { message: "opening resource", cause: .some(e) })?
+        if !healthy(v) { return .err(PoolError { message: "unhealthy new resource" }) }
+        back = .some(Item { value: v, since: 0.0 })
+    }
+    let .some(active) = back else { return .err(PoolError { message: "empty slot" }) }
+    let result = use(active.value)
+    back = .some(Item { value: active.value, since: time.monotonic() })
+    result.map_err(|e| PoolError { message: "using resource", cause: .some(e) })
+}
+
+/// Drop expired idle handles now. Concurrent checkouts may skip a slot.
+pub fn Pool.reap<T>(self: Pool(T)) !alloc !thread !time -> i64 {
+    let closed = 0
+    for _ in 0..self._o.size {
+        let .some(slot) = self._slots.receive_within(0.0) else { break }
+        if let .some(item) = slot && time.monotonic() - item.since >= self._o.idle {
+            closed += 1
+            let _ = self._slots.send(.none)
+        } else { let _ = self._slots.send(slot) }
+    }
+    closed
+}
+fn make() -> Result(i64) { .ok(1) }
+fn read(n: i64) -> Result(i64) { .ok(n) }
+test "error returns the slot and timeout" {
+    let p = new<i64>(Options { size: 1 })?
+    let a = p.with(0.0, make, |_| true, |_: i64| -> Result(i64) {
+        if let .err(e) = p.with(0.0, make, |_| true, read) { return .err(error(e.message)) }
+        .ok(0)
+    })
+    if let .ok(_) = a { assert(false) }
+    assert_eq(p.with(0.0, || .ok(2), |_| true, read)?, 1)
+    assert_eq(p.with(0.0, || .ok(2), |n| n == 2, read)?, 2)
+}
+
+test "idle" {
+    let p = new<i64>(Options { idle: 0.0 })?
+    assert_eq(p.with(0.0, make, |_| true, read)?, 1)
+    assert_eq(p.reap(), 1)
+}
+
+fn checkout<T>(p: Pool(T), seconds: f64, healthy: fn(T) !any -> bool) !alloc !thread !time -> Result(Option(Item(T)), PoolError) {
+    let .some(slot) = p._slots.receive_within(seconds) else { return .err(PoolError { message: "pool timeout" }) }
+    if let .some(item) = slot && time.monotonic() - item.since < p._o.idle && healthy(item.value) { return .ok(slot) }
+    .ok(.none)
+}
+
+test "three contenders" {
+    let p = new<i64>(Options { size: 1 })?
+    let jobs = [1, 2, 3].map(|n| task.spawn(|| p.with(2.0, make, |_| true, |v| -> Result(i64) { .ok(v + n) })))
+    for i, j in jobs { assert_eq(j.join()?, i + 2) }
+}
+
+test "invalid waits" (ms: i64) {
+    let p = new<i64>(Options { size: 1 })?
+    let _ = p.with(ms.to_f64(), make, |_| true, read)
+}

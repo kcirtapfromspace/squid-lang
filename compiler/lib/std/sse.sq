@@ -1,0 +1,202 @@
+/// Server-sent events per WHATWG HTML section 9.2.
+///
+///     import "std/sse"
+///     fn main() !alloc !io -> Result(unit) {
+///         print(sse.encode(sse.Event { data: "hello" })?)
+///         .ok
+///     }
+
+//! Server-sent events per WHATWG HTML section 9.2.
+
+import "std/http"
+import "std/net"
+import "std/time"
+
+/// Framing, size or connection error.
+pub struct StreamError { message: str }
+/// Description of the problem.
+pub fn StreamError.show(self: StreamError) -> str { self.message }
+fn bad(message: str) -> StreamError { StreamError { message } }
+fn network(e: net.NetError) -> StreamError { bad(e.message) }
+/// Empty type means message. An explicit empty id resets the cursor.
+pub struct Event { data: str, kind: str = "", id: Option(str) = .none, retry_ms: Option(i64) = .none }
+fn line(s: str) !alloc -> bool { !s.contains("\n") && !s.contains("\r") && !s.bytes().contains(0) }
+/// Encode one block. CR and CRLF in data normalize to LF. Max 1 MiB wire size.
+pub fn encode(e: Event) !alloc -> Result(str, StreamError) {
+    if e.data.len() > 1048576 || e.kind.len() > 65536 || !line(e.kind) { return .err(bad("invalid event")) }
+    let out = ""
+    if let .some(id) = e.id {
+        if id.len() > 4096 || !line(id) { return .err(bad("invalid event id")) }
+        out += "id: ${id}\n"
+    }
+    if let .some(n) = e.retry_ms {
+        if n < 0 || n > 86400000 { return .err(bad("invalid retry delay")) }
+        out += "retry: ${n}\n"
+    }
+    if e.kind != "" { out += "event: ${e.kind}\n" }
+    for part in e.data.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        out += "data: ${part}\n"
+        if out.len() >= 1048576 { return .err(bad("event too large")) }
+    }
+    .ok(out + "\n")
+}
+
+/// HTTP response with streaming and cache headers. Return from write to end.
+pub fn stream(write: fn(http.Stream) !any) !alloc -> http.Reply {
+    http.stream(200, [http.Header { name: "Content-Type", value: "text/event-stream" }, http.Header { name: "Cache-Control", value: "no-cache" }], write)
+}
+
+/// Write one event in one chunk.
+pub fn send(s: http.Stream, e: Event) !alloc !net -> Result(unit, StreamError) {
+    s.write_text(encode(e)?).map_err(network)
+}
+
+/// Incremental decoder. Start fresh for each connection, carrying last_id and delay_ms.
+/// Incomplete final blocks are discarded. Retry values over one day are ignored.
+pub struct Reader {
+    last_id: str = ""
+    delay_ms: i64 = 3000
+    _line: Vec(u8) = []
+    _first: bool = true
+    _cr: bool = false
+    _pending: Option(str) = .none
+    _kind: str = ""
+    _data: Vec(str) = []
+    _size: i64 = 0
+}
+
+fn Reader.finish(mut self: Reader) !alloc -> Option(Event) {
+    let raw = str.from_utf8_lossy(self._line)
+    self._line = []
+    let s = if self._first { raw.strip_prefix("﻿") ?? raw } else { raw }
+    self._first = false
+    if s == "" {
+        self._size = 0
+        if let .some(id) = self._pending { self.last_id = id }
+        self._pending = .none
+        let name = self._kind
+        self._kind = ""
+        if self._data.len() == 0 { return .none }
+        let text = self._data.join("\n")
+        self._data = []
+        return .some(Event { data: text, kind: if name == "" { "message" } else { name }, id: .some(self.last_id) })
+    }
+    let parts = s.split_once(":")
+    let field = if let .some(p) = parts { p.before } else { s }
+    let v = if let .some(p) = parts { p.after.strip_prefix(" ") ?? p.after } else { "" }
+    match field {
+        "event" => self._kind = v
+        "data" => self._data.push(v)
+        "id" if !v.bytes().contains(0) => self._pending = .some(v)
+        "retry" if v.bytes().all(|b| b >= '0' && b <= '9') => {
+            if let .some(n) = v.to_i64() && n >= 0 && n <= 86400000 { self.delay_ms = n }
+        }
+        _ => {}
+    }
+    .none
+}
+
+/// Feed arbitrary byte fragments. Return false in the callback to stop.
+/// Blocks over 1 MiB fail. Recreate the reader after an error.
+pub fn Reader.feed(mut self: Reader, bytes: Vec(u8), receive: fn(Event) !any -> bool) !alloc -> Result(bool, StreamError) {
+    for b in bytes {
+        let skip = self._cr && b == 10
+        self._cr = b == 13
+        if skip { continue }
+        if self._size >= 1048576 { return .err(bad("event too large")) }
+        self._size += 1
+        if b == 10 || b == 13 {
+            if let .some(e) = self.finish() && !receive(e) { return .ok(false) }
+        } else { self._line.push(b) }
+    }
+    .ok(true)
+}
+/// HTTP/1.1 GET to a DNS name or IPv4 address and escaped origin path.
+/// No proxies, redirects, compression, chunk extensions or custom credentials.
+/// Timeout applies per I/O. Attempts include the initial connection.
+pub struct Options { host: str, port: i64 = 80, tls: bool = false, path: str = "/", timeout: f64 = 30.0, attempts: i64 = 3, last_id: str = "" }
+fn connection(o: Options, mut r: Reader, receive: fn(Event) !any -> bool) !alloc !net -> Result(bool, StreamError) {
+    let opened = if o.tls { net.connect_tls(o.host, o.port, o.timeout, net.Tls {}) } else { net.connect(o.host, o.port, o.timeout) }
+    let .ok(c) = opened else { return .ok(true) }
+    c.set_timeout(o.timeout).map_err(network)?
+    let extra = if r.last_id == "" { "" } else { "Last-Event-ID: ${r.last_id}\r\n" }
+    if let .err(_) = c.write_text("GET ${o.path} HTTP/1.1\r\nHost: ${o.host}:${o.port}\r\nAccept: text/event-stream\r\n${extra}Connection: close\r\n\r\n") { return .ok(true) }
+    let .some(status) = c.read_line() ?? .none else { return .ok(true) }
+    let code = status.split(" ").get(1) ?? ""
+    if code == "204" { return .ok(false) }
+    if code != "200" { return .err(bad("expected HTTP 200 or 204")) }
+    let chunked = false
+    let valid = false
+    let left: i64 = -1
+    let count = 0
+    while true {
+        let .some(h) = c.read_line() ?? .none else { return .ok(true) }
+        if h == "" { break }
+        count += 1
+        if count > 100 { return .err(bad("too many headers")) }
+        let .some(p) = h.split_once(":") else { return .err(bad("invalid header")) }
+        let v = p.after.trim().lower()
+        match p.before.lower() {
+            "content-type" => valid = v.split(";")[0].trim() == "text/event-stream"
+            "transfer-encoding" => {
+                if v != "chunked" { return .err(bad("unsupported transfer encoding")) }
+                chunked = true
+            }
+            "content-length" => {
+                left = v.to_i64() ?? -1
+                if left < 0 { return .err(bad("invalid length")) }
+            }
+            "content-encoding" if v != "identity" => return .err(bad("unsupported encoding"))
+            _ => {}
+        }
+    }
+    if !valid { return .err(bad("expected text/event-stream")) }
+    while true {
+        if chunked {
+            let .some(size) = c.read_line() ?? .none else { return .ok(true) }
+            let n = size.hex_to_u64().ok_or(bad("invalid chunk"))?
+            if n > 67108864 { return .err(bad("chunk over 64 MiB")) }
+            left = n.to_i64()
+        }
+        if left == 0 { return .ok(true) }
+        while left != 0 {
+            let amount = if left > 0 && left < 16384 { left } else { 16384 }
+            let .ok(data) = c.read(amount) else { return .ok(true) }
+            if data.len() == 0 { return .ok(true) }
+            if left > 0 { left -= data.len() }
+            if !r.feed(data, receive)? { return .ok(false) }
+        }
+        if !chunked { return .ok(true) }
+        let .some(end) = c.read_line() ?? .none else { return .ok(true) }
+        if end != "" { return .err(bad("invalid chunk ending")) }
+    }
+}
+
+/// Retry disconnects with server delay and Last-Event-ID until 204 or callback
+/// false. Invalid protocol or exhausted attempts return an error.
+pub fn listen(o: Options, receive: fn(Event) !any -> bool) !alloc !time !net -> Result(unit, StreamError) {
+    if o.host == "" || o.host.len() > 253 || !o.host.bytes().all(|b| b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-') || !o.path.starts_with("/") || o.path.len() > 8192 || !o.path.bytes().all(|b| b > 32 && b < 127) || o.port < 1 || o.port > 65535 || !(o.timeout > 0.0 && o.timeout <= 86400.0) || o.attempts < 1 || o.attempts > 10000 { return .err(bad("invalid connection options")) }
+    let r = Reader { last_id: o.last_id }
+    for i in 0..o.attempts {
+        if r.last_id.len() > 4096 || !r.last_id.bytes().all(|b| b >= 32 && b != 127) { return .err(bad("invalid Last-Event-ID")) }
+        if i > 0 { time.sleep(r.delay_ms.to_f64() / 1000.0) }
+        r = Reader { last_id: r.last_id, delay_ms: r.delay_ms }
+        if !connection(o, mut r, receive)? { return .ok }
+    }
+    .err(bad("stream disconnected"))
+}
+
+test "split UTF-8, CR and comments" {
+    let r = Reader {}
+    for b in "﻿:hi\rid: x\r\nretry: 7\ndata: é\ndata:\r".bytes() {
+        assert(r.feed([b], |_| false)?)
+    }
+    assert(!r.feed([13], |e| e.data != "é\n")?)
+    assert_eq(r.last_id, "x")
+    assert_eq(r.delay_ms, 7)
+}
+
+test "bytes" (xs: Vec(u8)) {
+    let r = Reader {}
+    let _ = r.feed(xs, |_| true)
+}

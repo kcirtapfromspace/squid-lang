@@ -1,0 +1,167 @@
+/// OTLP 1.12 JSON over HTTP and W3C Trace Context version 00.
+///
+///     import "std/otel"
+///     fn main() !alloc !rand !io { print(otel.child(.none).header()) }
+
+//! OTLP 1.12 JSON over HTTP and W3C Trace Context version 00.
+
+import "std/bytes"
+import "std/http"
+import "std/json"
+import "std/rand"
+import "std/task"
+import "std/time"
+
+/// Invalid context, record or exporter failure.
+pub struct ExportError { message: str }
+/// Does not expose the payload.
+pub fn ExportError.show(self: ExportError) -> str { self.message }
+fn bad(message: str) -> ExportError { ExportError { message } }
+/// Lowercase hex identifiers. Pass parsed inbound context to child.
+pub struct Context { trace: str, span: str, flags: str = "01", parent: str = "" }
+fn hex(s: str, n: i64) !alloc -> bool {
+    s.len() == n && s.bytes().all(|b| b >= '0' && b <= '9' || b >= 'a' && b <= 'f')
+}
+fn id(s: str, n: i64) !alloc -> bool { hex(s, n) && s.bytes().any(|b| b != '0') }
+fn valid(c: Context) !alloc -> bool { id(c.trace, 32) && id(c.span, 16) && hex(c.flags, 2) && (c.parent == "" || id(c.parent, 16)) }
+/// Parse traceparent. Future versions and tracestate are unsupported.
+pub fn parse(s: str) !alloc -> Result(Context, ExportError) {
+    let err = bad("invalid traceparent")
+    if s.len() != 55 { return .err(err) }
+    let ["00", trace, span, flags] = s.split("-") else { return .err(err) }
+    let c = Context { trace, span, flags }
+    if !valid(c) { return .err(err) }
+    .ok(c)
+}
+
+/// Serialize traceparent for the next hop.
+pub fn Context.header(self: Context) !alloc -> Result(str, ExportError) {
+    if !valid(self) { return .err(bad("invalid context")) }
+    .ok("00-${self.trace}-${self.span}-${self.flags}")
+}
+
+fn fresh(n: i64) !alloc !rand -> str {
+    while true {
+        let raw = rand.bytes(n)
+        if raw.any(|b| b != 0) { return bytes.hex(raw) }
+    }
+}
+
+/// Start a child or a sampled root (also for malformed parents).
+pub fn child(parent: Option(Context)) !alloc !rand -> Context {
+    if let .some(c) = parent && valid(c) { return Context { trace: c.trace, span: fresh(8), flags: c.flags, parent: c.span } }
+    Context { trace: fresh(16), span: fresh(8) }
+}
+/// Collector base without trailing slash. Queue capacity 1..65536,
+/// batch 1..1024, flush delay 0..60 seconds. POST timeout is five seconds.
+pub struct Options { endpoint: str = "http://127.0.0.1:4318", service: str = "squid", capacity: i64 = 1024, batch: i64 = 128, delay: f64 = 0.25 }
+/// Internal spans, gauge samples and text logs. All timestamps are Unix
+/// milliseconds. Supply standard severity numbers 1..24. Caller controls sampling.
+pub enum Record { span(Context, str, i64, i64), gauge(str, f64, i64), log(str, i64, i64, Option(Context)) }
+struct Item { signal: str, text: str }
+fn ns(ms: i64) !alloc -> Result(str, ExportError) {
+    if ms < 0 || ms > 18446744073709 { return .err(bad("timestamp outside OTLP range")) }
+    .ok("${ms.to_u64()*1000000}")
+}
+
+fn link(c: Context) !alloc -> Result(str, ExportError) {
+    if !valid(c) { return .err(bad("invalid context")) }
+    let flags = c.flags.hex_to_u64() ?? 0
+    .ok("\"traceId\":\"${c.trace}\",\"spanId\":\"${c.span}\",\"flags\":${flags}")
+}
+
+fn encode(r: Record) !alloc -> Result(Item, ExportError) {
+    match r {
+        .span(c, name, start, end) => {
+            if name == "" || name.len() > 1024 || end < start { return .err(bad("invalid span")) }
+            let parent = if c.parent == "" { "" } else { ",\"parentSpanId\":\"${c.parent}\"" }
+            let ids = link(c)?
+            let a = ns(start)?
+            let b = ns(end)?
+            .ok(Item { signal: "traces", text: "{${ids}${parent},\"name\":${json.encode(name)},\"kind\":1,\"startTimeUnixNano\":\"${a}\",\"endTimeUnixNano\":\"${b}\"}" })
+        }
+        .gauge(name, value, ms) => {
+            if name == "" || name.len() > 255 || !value.is_finite() { return .err(bad("invalid gauge")) }
+            let stamp = ns(ms)?
+            .ok(Item { signal: "metrics", text: "{\"name\":${json.encode(name)},\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${stamp}\",\"asDouble\":${json.encode(value)}}]}}" })
+        }
+        .log(body, level, ms, ctx) => {
+            if level < 1 || level > 24 || body.len() > 16384 { return .err(bad("invalid log")) }
+            let stamp = ns(ms)?
+            let ids = if let .some(c) = ctx { "," + link(c)? } else { "" }
+            .ok(Item { signal: "logs", text: "{\"timeUnixNano\":\"${stamp}\",\"severityNumber\":${level},\"body\":{\"stringValue\":${json.encode(body)}}${ids}}" })
+        }
+    }
+}
+
+fn send(o: Options, signal: str, items: Vec(str)) !alloc !net -> bool {
+    if items.len() == 0 { return true }
+    let suffix = match signal { "metrics" => "Metrics", "logs" => "Logs", _ => "Spans" }
+    let key = match signal { "metrics" => "metrics", "logs" => "logRecords", _ => "spans" }
+    let resource = "{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":${json.encode(o.service)}}}]}"
+    let payload = "{\"resource${suffix}\":[{\"resource\":${resource},\"scope${suffix}\":[{\"${key}\":[${items.join(",")}]}]}]}"
+    let .ok(res) = http.send(http.Request { url: o.endpoint + "/v1/" + signal, method: "POST", headers: [http.Header { name: "Content-Type", value: "application/json" }], body: payload.bytes(), timeout: 5.0, follow: false, max_bytes: 65536 }) else { return false }
+    if res.status != 200 { return false }
+    let .ok(v) = json.parse(res.text()) else { return false }
+    if let .some(.object(partial)) = v.get("partialSuccess") && partial.len() > 0 { return false }
+    if let .object(_) = v { return true }
+    false
+}
+
+fn work(o: Options, q: task.Channel(Item)) !alloc !thread !time !net -> bool {
+    let ok = true
+    while let .some(first) = q.receive() {
+        let end = time.monotonic() + o.delay
+        let groups: HashMap(str, Vec(str)) = HashMap.new()
+        groups[first.signal] = [first.text]
+        for _ in 1..o.batch {
+            let left = end - time.monotonic()
+            let .some(item) = q.receive_within(if left > 0.0 { left } else { 0.0 }) else { break }
+            if !groups.contains(item.signal) { groups[item.signal] = [] }
+            groups[item.signal].push(item.text)
+        }
+        for signal, items in groups {
+            if !send(o, signal, items) { ok = false }
+        }
+    }
+    ok
+}
+/// Shared bounded queue. Always call close once to drain and join the worker.
+pub struct Exporter { _q: task.Channel(Item), _job: task.Task(bool), _done: task.Mutex(bool) }
+/// Start a background sender. No retries, compression, auth or persistence.
+pub fn start(o: Options) !alloc !thread !time !net -> Result(Exporter, ExportError) {
+    if o.capacity < 1 || o.capacity > 65536 || o.batch < 1 || o.batch > 1024 || !(o.delay >= 0.0 && o.delay <= 60.0) || o.service.len() > 1024 || !(o.endpoint.starts_with("http://") || o.endpoint.starts_with("https://")) { return .err(bad("invalid exporter settings")) }
+    let q: task.Channel(Item) = task.Channel.new(o.capacity)
+    .ok(Exporter { _q: q, _job: task.spawn(|| work(o, q)), _done: task.Mutex.new(false) })
+}
+
+/// Block when full. Success means queued. Use close for delivery status.
+pub fn Exporter.emit(self: Exporter, r: Record) !thread !alloc -> Result(unit, ExportError) {
+    if !self._q.send(encode(r)?) { return .err(bad("exporter closed")) }
+    .ok
+}
+
+/// Flush and stop. Reports any failed or partial export.
+pub fn Exporter.close(self: Exporter) !thread -> Result(unit, ExportError) {
+    if self._done.with(|mut done| { let was = done
+        done = true
+        was }) { return .err(bad("already closed")) }
+    self._q.close()
+    if !self._job.join() { return .err(bad("at least one export failed")) }
+    .ok
+}
+
+test "trace context example" {
+    let s = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let c = parse(s)?
+    assert_eq(c.header()?, s)
+    let next = child(.some(c))
+    assert_eq(next.parent, c.span)
+    assert_eq(next.trace, c.trace)
+    if let .ok(_) = parse("00-00000000000000000000000000000000-00f067aa0ba902b7-01") { assert(false) }
+}
+
+test "external headers" (s: str, n: i64) {
+    let _ = parse(s)
+    let _ = ns(n)
+}

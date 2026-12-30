@@ -1,0 +1,223 @@
+/// JSON Schema draft 2020-12 validation with document-local JSON Pointers.
+///
+///     import "std/json"
+///     import "std/schema"
+///     fn main() !alloc !io -> Result(unit) {
+///         print(schema.validate(json.parse("{\"type\":\"integer\"}")?, .int(1))?)
+///         .ok
+///     }
+
+//! JSON Schema draft 2020-12 validation with document-local JSON Pointers.
+
+import "std/json"
+import "std/regex"
+import "std/url"
+
+/// Instance location as RFC 6901 pointer (empty at root) and failed assertion.
+pub struct Issue { path: str, reason: str }
+/// Invalid or unsupported schema or exceeded work limit.
+pub struct SchemaError { path: str, message: str }
+/// Includes the instance path under evaluation.
+pub fn SchemaError.show(self: SchemaError) !alloc -> str { "schema at ${self.path}: ${self.message}" }
+fn bad(path: str, message: str) -> SchemaError { SchemaError { path, message } }
+struct Context { root: json.Value, issues: Vec(Issue) = [], left: i64 = 100000 }
+fn Context.tick(mut self: Context, path: str) -> Result(unit, SchemaError) {
+    if self.left <= 0 || path.len() > 4096 { return .err(bad(path, "validation limit")) }
+    self.left -= 1
+    .ok
+}
+
+fn Context.fail(mut self: Context, path: str, reason: str) !alloc -> Result(unit, SchemaError) {
+    if self.issues.len() >= 1024 { return .err(bad(path, "too many failures")) }
+    self.issues.push(Issue { path, reason })
+    .ok
+}
+fn child(path: str, key: str) !alloc -> str { path + "/" + key.replace("~", "~0").replace("/", "~1") }
+fn resolve(root: json.Value, ref: str) !alloc -> Option(json.Value) {
+    if ref == "#" { return .some(root) }
+    if ref.len() > 4096 || ref.contains("+") { return .none }
+    let .ok(pointer) = url.decode(ref.strip_prefix("#")?) else { return .none }
+    let v = root
+    for part in pointer.strip_prefix("/")?.split("/") {
+        if part.replace("~0", "").replace("~1", "").contains("~") { return .none }
+        let key = part.replace("~1", "/").replace("~0", "~")
+        if let .list(xs) = v {
+            let i = key.to_i64()?
+            if i < 0 || "${i}" != key { return .none }
+            v = xs.get(i)?
+        } else { v = v.get(key)? }
+    }
+    .some(v)
+}
+
+fn typed(v: json.Value, t: str) -> Option(bool) {
+    match t {
+        "null" => .some(v == .null)
+        "integer" => .some(if let .some(n) = v.as_f64() { n == n.floor() } else { false })
+        "number" => .some(v.as_f64() != .none)
+        "boolean" => .some(v.as_bool() != .none)
+        "string" => .some(v.as_str() != .none)
+        "object" => .some(match v { .object(_) => true, _ => false })
+        "array" => .some(match v { .list(_) => true, _ => false })
+        _ => .none
+    }
+}
+
+fn same(a: json.Value, b: json.Value) -> bool {
+    if let .int(i) = a && let .int(j) = b { return i == j }
+    if let .some(i) = a.as_f64() && let .some(j) = b.as_f64() { return i == j }
+    a == b
+}
+
+fn Context.check(mut self: Context, s: json.Value, v: json.Value, p: str, d: i64) !alloc -> Result(unit, SchemaError) {
+    if d > 64 { return .err(bad(p, "nesting or reference cycle")) }
+    self.tick(p)?
+    if let .bool(ok) = s {
+        if !ok { self.fail(p, "false schema")? }
+        return .ok
+    }
+    let .object(m) = s else { return .err(bad(p, "expected schema")) }
+    let invalid = bad(p, "invalid keyword value")
+    for k, x in m {
+        self.tick(p)?
+        match k {
+            "$schema" | "$comment" | "$defs" | "title" | "description" | "examples" | "default" | "deprecated" | "readOnly" | "writeOnly" | "format" => {}
+            "$ref" => {
+                let ref = x.as_str().ok_or(invalid)?
+                let target = resolve(self.root, ref).ok_or(bad(p, "expected resolvable local pointer"))?
+                self.check(target, v, p, d + 1)?
+            }
+            "type" => {
+                let ts = if let .list(a) = x { a } else { [x] }
+                if ts.len() == 0 { return .err(invalid) }
+                let found = false
+                for t in ts {
+                    self.tick(p)?
+                    if typed(v, t.as_str().ok_or(invalid)?).ok_or(invalid)? { found = true }
+                }
+                if !found { self.fail(p, "type mismatch")? }
+            }
+            "const" => if !same(v, x) { self.fail(p, k)? }
+            "enum" => {
+                let .list(a) = x else { return .err(invalid) }
+                if a.len() == 0 { return .err(invalid) }
+                let found = false
+                for item in a {
+                    self.tick(p)?
+                    if same(v, item) { found = true
+                        break }
+                }
+                if !found { self.fail(p, k)? }
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                let limit = x.as_f64().ok_or(invalid)?
+                if let .some(n) = v.as_f64() {
+                    let fails = match k {
+                        "minimum" => n < limit
+                        "maximum" => n > limit
+                        "exclusiveMinimum" => n <= limit
+                        _ => n >= limit
+                    }
+                    if fails { self.fail(p, k)? }
+                }
+            }
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => {
+                let limit = x.as_i64().ok_or(invalid)?
+                if limit < 0 { return .err(invalid) }
+                let size = match v {
+                    .str(t) if k.ends_with("Length") => t.count_chars()
+                    .list(a) if k.ends_with("Items") => a.len()
+                    .object(o) if k.ends_with("Properties") => o.len()
+                    _ => -1
+                }
+                if size >= 0 && (if k.starts_with("min") { size < limit } else { size > limit }) { self.fail(p, k)? }
+            }
+            "pattern" => {
+                let pattern = x.as_str().ok_or(invalid)?
+                if pattern.len() > 512 { return .err(bad(p, "pattern too long")) }
+                let .ok(re) = regex.compile(pattern) else { return .err(bad(p, "unsupported pattern")) }
+                if let .str(t) = v && !re.matches(t) { self.fail(p, k)? }
+            }
+            "required" => {
+                let .list(names) = x else { return .err(invalid) }
+                for name in names {
+                    self.tick(p)?
+                    let key = name.as_str().ok_or(invalid)?
+                    if let .object(o) = v && !o.contains(key) { self.fail(child(p, key), "required")? }
+                }
+            }
+            "properties" => {
+                let .object(props) = x else { return .err(invalid) }
+                if let .object(o) = v {
+                    for key, sub in props {
+                        self.tick(p)?
+                        if let .some(item) = o.get(key) { self.check(sub, item, child(p, key), d + 1)? }
+                    }
+                }
+            }
+            "additionalProperties" => if let .object(o) = v {
+                let props = m.get("properties") ?? .null
+                for key, item in o {
+                    self.tick(p)?
+                    if props.get(key) == .none { self.check(x, item, child(p, key), d + 1)? }
+                }
+            }
+            "prefixItems" | "items" => if let .list(a) = v {
+                let prefix = if let .some(.list(xs)) = s.get("prefixItems") { xs } else { [] }
+                if k == "prefixItems" && prefix.len() == 0 { return .err(invalid) }
+                for i, item in a {
+                    self.tick(p)?
+                    if k == "items" && i >= prefix.len() { self.check(x, item, p + "/${i}", d + 1)? }
+                    if k == "prefixItems" && i < prefix.len() { self.check(prefix[i], item, p + "/${i}", d + 1)? }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "not" => {
+                let subs = if k == "not" { [x] } else if let .list(a) = x { a } else { return .err(invalid) }
+                if subs.len() == 0 { return .err(invalid) }
+                let passed = 0
+                for sub in subs {
+                    let before = self.issues.len()
+                    self.check(sub, v, p, d + 1)?
+                    if self.issues.len() == before { passed += 1 }
+                    if k != "allOf" {
+                        while self.issues.len() > before { let _ = self.issues.pop() }
+                    }
+                }
+                if k == "anyOf" && passed == 0 || k == "oneOf" && passed != 1 || k == "not" && passed != 0 { self.fail(p, k)? }
+            }
+            _ => return .err(bad(p, "unsupported keyword: ${k}"))
+        }
+    }
+    .ok
+}
+
+/// All failures, empty for success. Checks schemas as reached, not a metaschema.
+/// Supports boolean schemas, type, enum, const, numeric bounds (binary64),
+/// lengths, std/regex pattern, required, properties, additionalProperties,
+/// items, prefixItems, allOf, anyOf, oneOf, not and local #/ pointers.
+/// Format is annotation only. Other assertions (including uniqueItems,
+/// multipleOf, unevaluated and conditional keywords) return errors.
+/// Limits 64 levels, 100000 steps, 4096 path bytes and 1024 failures.
+pub fn validate(schema: json.Value, value: json.Value) !alloc -> Result(Vec(Issue), SchemaError) {
+    let c = Context { root: schema }
+    c.check(schema, value, "", 0)?
+    .ok(c.issues)
+}
+
+test "pointer, sibling and escaped paths" {
+    let s = json.parse("""
+        {"$defs":{"n":{"type":"integer"}},"properties":{"a/b":{"$ref":"#/$defs/n","minimum":5}},"required":["~"]}
+        """)?
+    let issues = validate(s, json.parse("{\"a/b\":2}")?)?
+    assert_eq(issues.len(), 2)
+    assert_eq(issues[0].path, "/a~1b")
+    assert_eq(issues[1].path, "/~0")
+}
+
+test "cycles" {
+    if let .ok(_) = validate(json.parse("{\"$ref\":\"#\"}")?, .null) { assert(false) }
+}
+
+test "invalid schemas" (s: str) {
+    if let .ok(v) = json.parse(s) { let _ = validate(v, v) }
+}

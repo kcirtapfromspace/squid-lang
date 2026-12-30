@@ -1,0 +1,159 @@
+/// Threaded interval and five-field std/cron schedules. Missed runs are skipped.
+///
+///     import "std/schedule"
+///     fn main() !alloc !thread !time !io -> Result(unit) {
+///         let job = schedule.start(schedule.every(1000)?, schedule.Options {}, || print("tick"))?
+///         job.stop()?
+///         .ok
+///     }
+
+//! Threaded interval and five-field std/cron schedules. Missed runs are skipped.
+
+import "std/cron"
+import "std/task"
+import "std/time"
+
+/// Invalid timing, unsupported date or a second join.
+pub struct ScheduleError { message: str }
+/// Description of the failure.
+pub fn ScheduleError.show(self: ScheduleError) -> str { self.message }
+fn bad(message: str) -> ScheduleError { ScheduleError { message } }
+enum Kind { interval(i64), calendar(cron.Schedule, time.Zone) }
+/// A validated timing rule.
+pub struct Rule { _kind: Kind }
+/// Fixed-rate interval of 1 millisecond to 365 days, starting one interval
+/// after launch. The running scheduler measures intervals on a monotonic clock.
+pub fn every(ms: i64) -> Result(Rule, ScheduleError) {
+    if ms <= 0 || ms > 31536000000 { return .err(bad("invalid interval")) }
+    .ok(Rule { _kind: .interval(ms) })
+}
+
+/// A five-field cron expression in the supplied time zone.
+pub fn calendar(expression: str, zone: time.Zone) !alloc -> Result(Rule, ScheduleError) {
+    let c = cron.parse(expression).map_err(|e| bad(e.message))?
+    .ok(Rule { _kind: .calendar(c, zone) })
+}
+
+/// First time strictly after the supplied Unix milliseconds. An interval
+/// uses this argument as its starting point. Years 1970..9999.
+pub fn Rule.next(self: Rule, after: i64) -> Result(i64, ScheduleError) {
+    let err = bad("date outside scheduler range")
+    if after < 0 || after > 253402300799999 { return .err(err) }
+    match self._kind {
+        .interval(ms) => {
+            if ms > 253402300799999 - after { return .err(err) }
+            .ok(after + ms)
+        }
+        .calendar(c, z) => {
+            let n = c.next(after / 1000, z).map_err(|e| bad(e.message))?
+            if n < 0 || n > 253402300799 { return .err(err) }
+            .ok(n * 1000)
+        }
+    }
+}
+/// Simultaneous invocations, 1..64. Skip a tick if all slots are busy.
+pub struct Options { parallelism: i64 = 1 }
+/// One timer thread plus at most parallelism worker threads.
+pub struct Job { _stop: task.Event, _timer: task.Task(Result(unit, ScheduleError)), _joined: task.Mutex(bool) }
+struct Running { done: task.Event, job: task.Task(unit) }
+fn reap(mut active: Vec(Running), all: bool) !alloc !thread {
+    let i = active.len()
+    while i > 0
+        invariant 0 <= i && i <= active.len()
+    {
+        i -= 1
+        if all || active[i].done.is_set() {
+            let item = active.remove(i)
+            item.job.join()
+        }
+    }
+}
+
+fn timer(rule: Rule, o: Options, stop: task.Event, f: fn() !any) !alloc !thread !time -> Result(unit, ScheduleError) {
+    let active: Vec(Running) = []
+    defer reap(mut active, true)
+    let due = time.monotonic()
+    let wall = time.now_ms()
+    while !stop.is_set() {
+        match rule._kind {
+            .interval(ms) => {
+                let period = ms.to_f64() / 1000.0
+                due += period
+                let now = time.monotonic()
+                if due < now { due += (((now - due) / period).floor() + 1.0) * period }
+                while true {
+                    let delay = due - time.monotonic()
+                    if delay <= 0.0 { break }
+                    if stop.wait(delay) { return .ok }
+                }
+            }
+            .calendar(_, _) => {
+                let now = time.now_ms()
+                wall = rule.next(if now > wall { now } else { wall })?
+                while true {
+                    let wait = (wall.to_f64() - time.now_ms().to_f64()) / 1000.0
+                    if wait <= 0.0 { break }
+                    if stop.wait(if wait > 1.0 { 1.0 } else { wait }) { return .ok }
+                }
+            }
+        }
+        reap(mut active, false)
+        if stop.is_set() { break }
+        if active.len() < o.parallelism {
+            let done = task.Event.new()
+            let job = task.spawn(|| {
+                f()
+                done.set()
+            })
+            active.push(Running { done, job })
+        }
+    }
+    .ok
+}
+
+/// Launch a callback on each available tick. Keep the job and call stop.
+/// Callbacks must return for shutdown to finish. No catch-up or persistence.
+pub fn start(rule: Rule, o: Options, f: fn() !any) !alloc !thread !time -> Result(Job, ScheduleError) {
+    if o.parallelism < 1 || o.parallelism > 64 { return .err(bad("invalid parallelism")) }
+    let _ = rule.next(time.now_ms())?
+    let stop = task.Event.new()
+    let thread = task.spawn(|| timer(rule, o, stop, f))
+    .ok(Job { _stop: stop, _timer: thread, _joined: task.Mutex.new(false) })
+}
+/// Signal without waiting. Safe to call repeatedly.
+pub fn Job.cancel(self: Job) !thread { self._stop.set() }
+/// Cancel, wait for all callbacks and report timing errors. Call once,
+/// outside the job's own callbacks.
+pub fn Job.stop(self: Job) !thread -> Result(unit, ScheduleError) {
+    self.cancel()
+    if self._joined.with(|mut joined| { let was = joined
+        joined = true
+        was }) { return .err(bad("already joined")) }
+    self._timer.join()
+}
+
+test "no overlap and prompt stop" {
+    let entered = task.Event.new()
+    let release = task.Event.new()
+    let count = task.Mutex.new(0)
+    let j = start(every(2)?, Options {}, || {
+        count.with(|mut n| n += 1)
+        entered.set()
+        let _ = release.wait(2.0)
+    })?
+
+    let ran = entered.wait(1.0)
+    time.sleep(0.02)
+    j.cancel()
+    release.set()
+    j.stop()?
+    assert(ran)
+    assert_eq(count.get(), 1)
+    let c = calendar("0 0 * * *", time.Zone.utc())?
+    assert_eq(c.next(0)?, 86400000)
+    start(c, Options {}, || {})?.stop()?
+}
+
+test "bounds" (t: i64, n: i64) {
+    if let .ok(rule) = every(n) && let .ok(next) = rule.next(t) { assert(next > t) }
+}

@@ -1,0 +1,149 @@
+/// JSON-RPC 2.0 specification, 2013-01-04. UTF-8 JSON over POST or lines.
+///
+///     import "std/jsonrpc"
+///     fn main() !alloc !io -> Result(unit) {
+///         jsonrpc.serve(|_| .err(jsonrpc.missing()))?
+///         .ok
+///     }
+
+//! JSON-RPC 2.0 specification, 2013-01-04. UTF-8 JSON over POST or lines.
+
+import "std/http"
+import "std/io"
+import "std/json"
+
+/// Protocol or application error. Choose application codes outside -32768..-32000.
+pub struct Fault { code: i64, message: str, data: Option(json.Value) = .none }
+/// Code and description without optional data.
+pub fn Fault.show(self: Fault) !alloc -> str { "${self.code}: ${self.message}" }
+fn fault(code: i64, message: str) -> Fault { Fault { code, message } }
+/// Standard unknown method response.
+pub fn missing() -> Fault { fault(-32601, "Method not found") }
+/// Standard error for arguments rejected by a method.
+pub fn invalid() -> Fault { fault(-32602, "Invalid params") }
+fn malformed() -> Fault { fault(-32600, "Invalid Request") }
+/// Absent id denotes a notification. Use integer, string or null ids only.
+/// Absent params appear as null. Params on the wire must be an object or array.
+pub struct Call { method: str, id: Option(json.Value) = .none, params: json.Value = .null }
+fn valid_id(v: json.Value) -> bool {
+    match v { .int(_) | .str(_) | .null => true, _ => false }
+}
+
+fn structured(v: json.Value) -> bool {
+    match v { .object(_) | .list(_) => true, _ => false }
+}
+
+fn base() !alloc -> HashMap(str, json.Value) {
+    let m: HashMap(str, json.Value) = HashMap.new()
+    m["jsonrpc"] = .str("2.0")
+    m
+}
+
+/// Build a request or notification. Combine using json.Value.list for a batch.
+pub fn Call.value(self: Call) !alloc -> Result(json.Value, Fault) {
+    let m = base()
+    m["method"] = .str(self.method)
+    if let .some(id) = self.id {
+        if !valid_id(id) { return .err(malformed()) }
+        m["id"] = id
+    }
+    if self.params != .null {
+        if !structured(self.params) { return .err(invalid()) }
+        m["params"] = self.params
+    }
+    .ok(.object(m))
+}
+
+/// Decode a request or notification.
+pub fn parse(v: json.Value) -> Result(Call, Fault) {
+    if v.get("jsonrpc") != .some(.str("2.0")) { return .err(malformed()) }
+    let .some(.str(name)) = v.get("method") else { return .err(malformed()) }
+    let id = v.get("id")
+    if let .some(x) = id && !valid_id(x) { return .err(malformed()) }
+    if let .some(p) = v.get("params") && !structured(p) { return .err(malformed()) }
+    .ok(Call { method: name, id, params: v.get("params") ?? .null })
+}
+
+/// Construct a response. An unknown or unusable id becomes null.
+pub fn response(id: json.Value, outcome: Result(json.Value, Fault)) !alloc -> json.Value {
+    let m = base()
+    m["id"] = if valid_id(id) { id } else { .null }
+    match outcome {
+        .ok(v) => m["result"] = v
+        .err(e) => {
+            let fields: HashMap(str, json.Value) = HashMap.new()
+            fields["code"] = .int(e.code)
+            fields["message"] = .str(e.message)
+            if let .some(d) = e.data { fields["data"] = d }
+            m["error"] = .object(fields)
+        }
+    }
+    .object(m)
+}
+
+/// Check the response id and return the remote value or fault.
+pub fn result(v: json.Value, id: json.Value) -> Result(json.Value, Fault) {
+    if !valid_id(id) || v.get("jsonrpc") != .some(.str("2.0")) || v.get("id") != .some(id) { return .err(malformed()) }
+    if let .some(e) = v.get("error") {
+        if v.get("result") != .none { return .err(malformed()) }
+        let .some(.int(code)) = e.get("code") else { return .err(malformed()) }
+        let .some(.str(message)) = e.get("message") else { return .err(malformed()) }
+        return .err(Fault { code, message, data: e.get("data") })
+    }
+    v.get("result").ok_or(malformed())
+}
+
+fn one(v: json.Value, handle_call: fn(Call) !any -> Result(json.Value, Fault)) !alloc -> Option(json.Value) {
+    let .ok(c) = parse(v) else { return .some(response(.null, .err(malformed()))) }
+    let outcome = if c.method.starts_with("rpc.") { Result.err(missing()) } else { handle_call(c) }
+    let id = c.id?
+    .some(response(id, outcome))
+}
+
+/// Sequential dispatch, at most 1024 calls and 8 MiB input. Notifications
+/// still run, but return no response. rpc.* names are reserved.
+pub fn dispatch(text: str, handle_call: fn(Call) !any -> Result(json.Value, Fault)) !alloc -> Option(str) {
+    if text.len() > 8388608 { return .some(json.encode(response(.null, .err(malformed())))) }
+    let .ok(v) = json.parse(text) else { return .some(json.encode(response(.null, .err(fault(-32700, "Parse error"))))) }
+    if let .list(xs) = v {
+        if xs.len() == 0 || xs.len() > 1024 { return .some(json.encode(response(.null, .err(malformed())))) }
+        let answers: Vec(json.Value) = []
+        for x in xs { if let .some(a) = one(x, handle_call) { answers.push(a) } }
+        if answers.len() == 0 { return .none }
+        return .some(json.encode(answers))
+    }
+    .some(json.encode(one(v, handle_call)?))
+}
+
+/// HTTP handler. POST only, 204 for notifications.
+pub fn reply(req: http.Incoming, handle_call: fn(Call) !any -> Result(json.Value, Fault)) !alloc -> http.Reply {
+    if req.method != "POST" { return http.empty(405).with_header("Allow", "POST") }
+    if req.body.len() > 8388608 { return http.empty(413) }
+    let .some(s) = str.from_utf8(req.body) else { return http.empty(400) }
+    let .some(answer) = dispatch(s, handle_call) else { return http.empty(204) }
+    http.json_text(200, answer)
+}
+
+/// Serve stdin until EOF, flushing stdout after each response. std/io buffers
+/// a full line before the size check. Use only with a size-limited peer.
+pub fn serve(handle_call: fn(Call) !any -> Result(json.Value, Fault)) !alloc !io -> Result(unit, Fault) {
+    while let .some(line) = io.read_line() {
+        if let .some(s) = dispatch(line, handle_call) {
+            if !io.write_bytes((s + "\n").bytes()) || !io.flush() { return .err(fault(-32603, "stdout failed")) }
+        }
+    }
+    .ok
+}
+
+test "mixed batch" {
+    let s = "[1,{\"jsonrpc\":\"2.0\",\"method\":\"update\"},{\"jsonrpc\":\"2.0\",\"method\":\"foo\",\"id\":1}]"
+    let v = json.parse(dispatch(s, |_| .err(missing())) ?? "")?
+    assert_eq(v.at(0), .some(response(.null, .err(malformed()))))
+    assert_eq(v.at(1), .some(response(.int(1), .err(missing()))))
+    assert_eq(v.at(2), .none)
+    assert_eq(result(response(.null, .ok(.null)), .null), .ok(.null))
+}
+
+test "messages" (s: str) {
+    if let .some(v) = dispatch(s, |_| .ok(.null)) { let _ = json.parse(v)? }
+}

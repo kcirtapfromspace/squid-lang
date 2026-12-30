@@ -1,0 +1,182 @@
+/// Layered settings using flat TOML 1.0 and literal dotenv assignments.
+///
+///     import "std/config"
+///     fn main() !alloc !fs !proc !io -> Result(unit) {
+///         let c = config.load([config.Field { name: "PORT", kind: .integer }], config.Options {})?
+///         print(c.integer("PORT"))
+///         .ok
+///     }
+
+//! Layered settings using flat TOML 1.0 and literal dotenv assignments.
+
+import "std/env"
+import "std/fs"
+import "std/json"
+import "std/toml"
+
+/// Declared types. Booleans are lowercase true or false.
+pub enum Kind { text, integer, boolean }
+/// Required unless a fallback is supplied. Use ASCII identifiers.
+pub struct Field { name: str, kind: Kind = .text, fallback: Option(str) = .none }
+/// Empty paths skip that layer. Each file must fit in 1 MiB.
+pub struct Options { toml_path: str = "", dotenv_path: str = "" }
+/// All diagnostics. Only names from the trusted declaration may appear.
+pub struct Problems { messages: Vec(str) }
+/// One problem per line.
+pub fn Problems.show(self: Problems) !alloc -> str { self.messages.join("\n") }
+/// Redacted on display. Treat the values returned by getters as secrets.
+pub struct Settings { _get: fn(str) -> Option(json.Value) }
+/// Never displays the values.
+pub fn Settings.show(_self: Settings) -> str { "[redacted settings]" }
+/// None for unknown settings or a different declared type.
+pub fn Settings.text(self: Settings, name: str) -> Option(str) { self._get(name)?.as_str() }
+/// None for unknown settings or a different declared type.
+pub fn Settings.integer(self: Settings, name: str) -> Option(i64) { self._get(name)?.as_i64() }
+/// None for unknown settings or a different declared type.
+pub fn Settings.boolean(self: Settings, name: str) -> Option(bool) { self._get(name)?.as_bool() }
+
+struct Builder {
+    kinds: HashMap(str, Kind) = HashMap.new()
+    values: HashMap(str, json.Value) = HashMap.new()
+    errors: Vec(str) = []
+    seen: HashSet(str) = HashSet.new()
+}
+
+fn valid(s: str) !alloc -> bool {
+    if s.len() == 0 || s.len() > 256 { return false }
+    for i, b in s.bytes() {
+        if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (i > 0 && b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+fn parse(k: Kind, v: str) -> Option(json.Value) {
+    match k {
+        .text => .some(.str(v))
+        .integer => .some(.int(v.to_i64()?))
+        .boolean => match v { "true" => .some(.bool(true)), "false" => .some(.bool(false)), _ => .none }
+    }
+}
+
+fn Builder.add(mut self: Builder, source: str, key: str, value: Option(str)) !alloc {
+    let .some(k) = self.kinds.get(key) else {
+        self.errors.push("${source}: unknown setting")
+        return
+    }
+    self.seen.insert(key)
+    if let .some(v) = value && let .some(x) = parse(k, v) {
+        self.values[key] = x
+    } else { self.errors.push("${source}: ${key} requires ${k}") }
+}
+
+fn Builder.table(mut self: Builder, s: str) !alloc {
+    match toml.parse(s) {
+        .err(e) => self.errors.push("TOML line ${e.line}: invalid syntax or duplicate")
+        .ok(v) => if let .object(m) = v {
+            for key, value in m {
+                let raw: Option(str) = match value {
+                    .str(t) => .some(t)
+                    .int(n) => .some("${n}")
+                    .bool(b) => .some("${b}")
+                    _ => .none
+                }
+                self.add("TOML", key, raw)
+            }
+        }
+    }
+}
+
+fn literal(s: str) -> Option(str) {
+    if s.starts_with("\"") || s.starts_with("'") {
+        if s.len() < 2 || !s.ends_with(s[..1]) { return .none }
+        let inner = s[1..s.len() - 1]
+        if inner.contains(s[..1]) { return .none }
+        return .some(inner)
+    }
+    .some(s)
+}
+
+fn Builder.dot(mut self: Builder, s: str) !alloc {
+    let names: HashSet(str) = HashSet.new()
+    for i, line in s.lines() {
+        let l = line.trim()
+        if l == "" || l.starts_with("#") { continue }
+        let source = ".env line ${i+1}"
+        let .some(p) = l.split_once("=") else {
+            self.errors.push("${source}: expected assignment")
+            continue
+        }
+        let key = p.before.trim()
+        if !valid(key) || names.contains(key) {
+            self.errors.push("${source}: invalid or duplicate key")
+            continue
+        }
+        names.insert(key)
+        self.add(source, key, literal(p.after.trim()))
+    }
+}
+
+fn file(path: str) !alloc !fs -> Option(str) {
+    if path == "" { return .some("") }
+    let .ok(f) = fs.open(path) else { return .none }
+    let data: Vec(u8) = []
+    while data.len() <= 1048576 {
+        let .ok(chunk) = f.read(16384) else { return .none }
+        if chunk.len() == 0 { return str.from_utf8(data) }
+        data.extend(chunk)
+    }
+    .none
+}
+
+/// Defaults, TOML, dotenv, then exact process names. Checks every supplied
+/// value even if overridden. Only the first TOML syntax error is available.
+/// Unknown process names are ignored. Files accept declared keys only.
+pub fn load(fields: Vec(Field), o: Options) !alloc !proc !fs -> Result(Settings, Problems) {
+    build(fields, file(o.toml_path), file(o.dotenv_path), env.all())
+}
+
+/// Like load with supplied text. TOML accepts top-level strings, integers and
+/// booleans converted to text first. Dotenv takes KEY=value, optional outer
+/// quotes and whole-line # comments. No expansion, escapes or multiline values.
+pub fn resolve(fields: Vec(Field), table: str, dotenv: str, environment: HashMap(str, str)) !alloc -> Result(Settings, Problems) {
+    build(fields, .some(table), .some(dotenv), environment)
+}
+
+fn build(fields: Vec(Field), table: Option(str), dotenv: Option(str), environment: HashMap(str, str)) !alloc -> Result(Settings, Problems) {
+    let b = Builder {}
+    for i, f in fields {
+        if !valid(f.name) || b.kinds.contains(f.name) {
+            b.errors.push("declaration ${i+1}: invalid or duplicate name")
+            continue
+        }
+        b.kinds[f.name] = f.kind
+        if let .some(v) = f.fallback { b.add("default", f.name, .some(v)) }
+    }
+    if let .some(s) = table && s.len() <= 1048576 { b.table(s) } else { b.errors.push("TOML: unreadable or too large") }
+    if let .some(s) = dotenv && s.len() <= 1048576 { b.dot(s) } else { b.errors.push(".env: unreadable or too large") }
+    for key in b.kinds.keys() {
+        if let .some(v) = environment.get(key) { b.add("environment", key, .some(v)) }
+        if !b.seen.contains(key) { b.errors.push("required setting missing: ${key}") }
+    }
+    if b.errors.len() > 0 { return .err(Problems { messages: b.errors }) }
+    let values = b.values
+    .ok(Settings { _get: |name| values.get(name) })
+}
+
+test "all layers and redaction" {
+    let fields = [Field { name: "X", kind: .integer, fallback: .some("1") }]
+    let m: HashMap(str, str) = HashMap.new()
+    m["X"] = "4"
+    let c = resolve(fields, "X=2", "X='3'", m)?
+    assert_eq(c.integer("X"), .some(4))
+    assert_eq("${c}", "[redacted settings]")
+    m["X"] = "SECRET"
+    let .err(e) = resolve(fields, "X='SECRET'", "X=SECRET\nSECRET", m) else { assert(false)
+        return }
+    assert_eq(e.messages.len(), 4)
+    assert(!e.show().contains("SECRET"))
+}
+
+test "arbitrary input" (text: str) {
+    let _ = resolve([], text, text, HashMap.new())
+}

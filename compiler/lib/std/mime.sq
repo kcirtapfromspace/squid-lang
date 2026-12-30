@@ -1,0 +1,247 @@
+/// Media types, Accept and multipart forms (RFC 9110, RFC 7578 and RFC 6266).
+///
+///     import "std/mime"
+///     fn main() !alloc !io { print(mime.by_name("a.png")) }
+
+//! Media types, Accept and multipart forms (RFC 9110, RFC 7578 and RFC 6266).
+
+/// Invalid or unsupported syntax or a size limit.
+pub struct MimeError { message: str }
+/// Does not include input.
+pub fn MimeError.show(self: MimeError) -> str { self.message }
+fn bad(message: str) -> MimeError { MimeError { message } }
+
+/// Common web extensions. Unknown extensions give application/octet-stream.
+pub fn by_name(path: str) !alloc -> str {
+    let .some(i) = path.find_last(".") else { return "application/octet-stream" }
+    match path[i + 1..].lower() {
+        "html" | "htm" => "text/html"
+        "css" => "text/css"
+        "js" | "mjs" => "text/javascript"
+        "txt" => "text/plain"
+        "csv" => "text/csv"
+        "xml" => "application/xml"
+        "json" => "application/json"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "pdf" => "application/pdf"
+        "zip" => "application/zip"
+        "gz" => "application/gzip"
+        "wasm" => "application/wasm"
+        "mp4" => "video/mp4"
+        "mp3" => "audio/mpeg"
+        "woff2" => "font/woff2"
+        _ => "application/octet-stream"
+    }
+}
+
+fn at(data: Vec(u8), i: i64, mark: Vec(u8)) -> bool
+    requires i >= 0
+{
+    if i > data.len() || mark.len() > data.len() - i { return false }
+    for j, b in mark { if data[i + j] != b { return false } }
+    true
+}
+
+/// Signature hints only, never a security check. No active content detection.
+pub fn sniff(data: Vec(u8)) !alloc -> str {
+    if at(data, 0, [137, 80, 78, 71, 13, 10, 26, 10]) { return "image/png" }
+    if at(data, 0, [255, 216, 255]) { return "image/jpeg" }
+    if at(data, 0, "GIF87a".bytes()) || at(data, 0, "GIF89a".bytes()) { return "image/gif" }
+    if at(data, 0, "%PDF-".bytes()) { return "application/pdf" }
+    if at(data, 0, [80, 75, 3, 4]) { return "application/zip" }
+    if at(data, 0, [31, 139, 8]) { return "application/gzip" }
+    if at(data, 0, "RIFF".bytes()) && at(data, 8, "WEBP".bytes()) { return "image/webp" }
+    "application/octet-stream"
+}
+
+fn token(s: str) !alloc -> bool {
+    if s.len() == 0 || s.len() > 127 { return false }
+    for b in s.bytes() {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '_' || b == '.' || b == '+' || b == '!') { return false }
+    }
+    true
+}
+
+fn media(s: str, wild: bool) !alloc -> bool {
+    let .some(p) = s.split_once("/") else { return false }
+    (token(p.before) && (token(p.after) || (wild && p.after == "*"))) || (wild && s == "*/*")
+}
+
+fn weight(s: str) !alloc -> Option(i64) {
+    let p = s.split(".")
+    if p.len() > 2 || (p[0] != "0" && p[0] != "1") { return .none }
+    let frac = p.get(1) ?? ""
+    if frac.len() > 3 || !frac.bytes().all(|b| b >= '0' && b <= '9') { return .none }
+    let n = (frac + "000"[frac.len()..]).to_i64()?
+    if p[0] == "0" { return .some(n) }
+    if n == 0 { .some(1000) } else { .none }
+}
+
+/// Select an offered bare type by most specific matching range, then quality,
+/// then offer order. None for 406. Only q parameters. Up to 128 offers and 8 KiB Accept.
+pub fn negotiate(accept: str, offers: Vec(str)) !alloc -> Result(Option(str), MimeError) {
+    if accept.len() > 8192 || offers.len() > 128 { return .err(bad("Accept limit")) }
+    let ranges: HashMap(str, i64) = HashMap.new()
+    if accept.trim() == "" { ranges["*/*"] = 1000 }
+    for raw in accept.lower().split(",") {
+        if raw.trim() == "" { continue }
+        let p = raw.split(";")
+        let name = p[0].trim()
+        if !media(name, true) || p.len() > 2 { return .err(bad("invalid media range")) }
+        let q = 1000
+        if let .some(v) = p.get(1) {
+            let .some(t) = v.trim().strip_prefix("q=") else { return .err(bad("expected q")) }
+            q = weight(t).ok_or(bad("invalid quality"))?
+        }
+        ranges[name] = q
+    }
+    let best = 0
+    let choice: Option(str) = .none
+    for offer in offers {
+        let name = offer.lower()
+        if !media(name, false) { return .err(bad("invalid offer")) }
+        let .some(p) = name.split_once("/") else { continue }
+        let q = ranges.get(name) ?? (ranges.get(p.before + "/*") ?? (ranges.get("*/*") ?? 0))
+        if q > best { choice = .some(offer)
+            best = q }
+    }
+    .ok(choice)
+}
+
+/// Single ASCII basename, 1..128 bytes. Reject hidden paths, separators,
+/// quotes, controls and trailing dots. Always choose your own storage path.
+pub fn filename(s: str) !alloc -> Result(str, MimeError) {
+    if s.len() > 128 || s.starts_with(".") || s.ends_with(".") || s.trim() != s || !token(s.replace(" ", "_")) {
+        return .err(bad("unsafe filename"))
+    }
+    .ok(s)
+}
+
+/// Content-Disposition for a download.
+pub fn attachment(name: str) !alloc -> Result(str, MimeError) {
+    let safe = filename(name)?
+    .ok("attachment; filename=\"${safe}\"")
+}
+/// Raw field bytes. Type may be empty. Names use simple ASCII tokens.
+pub struct Part { name: str, data: Vec(u8), file: Option(str) = .none, media_type: str = "" }
+/// Total wire bytes (maximum 64 MiB), part count and bytes of headers per part.
+pub struct Limits { bytes: i64 = 8388608, parts: i64 = 128, headers: i64 = 8192 }
+fn marker(boundary: str, l: Limits) !alloc -> Result(Vec(u8), MimeError) {
+    if !token(boundary) || boundary.len() > 70 || l.bytes < 0 || l.bytes > 67108864 || l.parts < 0 || l.parts > 65536 || l.headers < 0 || l.headers > 65536 { return .err(bad("invalid boundary or limits")) }
+    .ok(("\r\n--" + boundary).bytes())
+}
+
+fn find(data: Vec(u8), start: i64, m: Vec(u8), end: i64) -> Option(i64)
+    requires start >= 0 && end <= data.len() && m.len() > 0
+{
+    for i in start..end { if data[i] == m[0] && at(data, i, m) { return .some(i) } }
+    .none
+}
+
+/// Build the HTTP body. Supply the same token in multipart/form-data; boundary=...
+/// Boundary prefixes after CRLF in a part are rejected. Use a fresh random token.
+pub fn write(parts: Vec(Part), boundary: str, l: Limits) !alloc -> Result(Vec(u8), MimeError) {
+    let m = marker(boundary, l)?
+    let out: Vec(u8) = []
+    if parts.len() == 0 || parts.len() > l.parts { return .err(bad("part count")) }
+    for p in parts {
+        if !token(p.name) || (p.media_type != "" && !media(p.media_type, false)) { return .err(bad("invalid name or type")) }
+        let h = "Content-Disposition: form-data; name=\"${p.name}\""
+        if let .some(f) = p.file { let safe = filename(f)?
+            h += "; filename=\"${safe}\"" }
+        if p.media_type != "" { h += "\r\nContent-Type: " + p.media_type }
+        if h.len() > l.headers || p.data.len() > l.bytes - out.len() { return .err(bad("form too large")) }
+        if let .some(_) = find(p.data, 0, m, p.data.len()) { return .err(bad("boundary collision")) }
+        let prefix = ("--" + boundary + "\r\n" + h + "\r\n\r\n").bytes()
+        if prefix.len() + 2 > l.bytes - out.len() - p.data.len() { return .err(bad("form too large")) }
+        out.extend(prefix)
+        out.extend(p.data)
+        out.extend([13, 10])
+    }
+    let end = ("--" + boundary + "--\r\n").bytes()
+    if end.len() > l.bytes - out.len() { return .err(bad("form too large")) }
+    out.extend(end)
+    .ok(out)
+}
+
+fn unquote(s: str) !alloc -> Result(str, MimeError) {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { return .ok(s[1..s.len() - 1]) }
+    if token(s) { return .ok(s) }
+    .err(bad("invalid parameter"))
+}
+
+fn headers(s: str) !alloc -> Result(Part, MimeError) {
+    let part = Part { name: "", data: [] }
+    let seen = false
+    for line in s.split("\r\n") {
+        let .some(h) = line.split_once(":") else { return .err(bad("invalid header")) }
+        match h.before.lower() {
+            "content-type" => {
+                if part.media_type != "" || !media(h.after.trim(), false) { return .err(bad("invalid Content-Type")) }
+                part.media_type = h.after.trim()
+            }
+            "content-disposition" => {
+                let fields = h.after.split(";")
+                if seen || fields[0].trim().lower() != "form-data" { return .err(bad("expected form-data")) }
+                seen = true
+                for i in 1..fields.len() {
+                    let .some(p) = fields[i].trim().split_once("=") else { return .err(bad("invalid parameter")) }
+                    let v = unquote(p.after.trim())?
+                    match p.before.trim().lower() {
+                        "name" if part.name == "" && token(v) => part.name = v
+                        "filename" if part.file == .none => part.file = .some(filename(v)?)
+                        _ => return .err(bad("invalid or repeated parameter"))
+                    }
+                }
+            }
+            _ => return .err(bad("unsupported part header"))
+        }
+    }
+    if part.name == "" { return .err(bad("missing field name")) }
+    .ok(part)
+}
+
+/// Read an HTTP body given the unquoted boundary. Strict CRLF, no preamble,
+/// epilogue, transfer encodings, nested forms or type parameters. Only
+/// Content-Disposition and Content-Type headers. No escaped or extended names.
+pub fn read(data: Vec(u8), boundary: str, l: Limits) !alloc -> Result(Vec(Part), MimeError) {
+    let m = marker(boundary, l)?
+    if data.len() > l.bytes || !at(data, 0, m[2..]) { return .err(bad("invalid form start or size")) }
+    let pos = m.len() - 2
+    let parts: Vec(Part) = []
+    while at(data, pos, [13, 10]) {
+        if parts.len() >= l.parts { return .err(bad("too many parts")) }
+        pos += 2
+        let stop = if l.headers < data.len() - pos { pos + l.headers + 1 } else { data.len() }
+        let split = find(data, pos, [13, 10, 13, 10], stop).ok_or(bad("missing or oversized headers"))?
+        let text = str.from_utf8(data[pos..split]).ok_or(bad("invalid header encoding"))?
+        let p = headers(text)?
+        let start = split + 4
+        let end = find(data, start, m, data.len()).ok_or(bad("missing boundary"))?
+        p.data = data[start..end]
+        parts.push(p)
+        pos = end + m.len()
+    }
+    if parts.len() == 0 || !(data.len() - pos == 2 && at(data, pos, [45, 45]) || data.len() - pos == 4 && at(data, pos, [45, 45, 13, 10])) { return .err(bad("invalid closing delimiter")) }
+    .ok(parts)
+}
+
+test "binary and quality" {
+    let xs = [Part { name: "upload", file: .some("a b.jpg"), data: [0, 255, 13, 10] }]
+    let data = write(xs, "abc", Limits {})?
+    assert_eq(read(data, "abc", Limits {})?, xs)
+    assert_eq(negotiate("text/*;q=0.8, text/plain;q=0, */*;q=0.1", ["text/plain", "text/html"])?, .some("text/html"))
+    for i in 0..data.len() { let _ = read(data[..i], "abc", Limits {}) }
+}
+
+test "untrusted input" (data: Vec(u8), s: str) {
+    let _ = read(data, "x", Limits {})
+    let _ = sniff(data)
+    let _ = headers(s)
+    let _ = negotiate(s, ["text/plain"])
+    let _ = filename(s)
+}

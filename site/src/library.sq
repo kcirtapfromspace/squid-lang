@@ -43,6 +43,20 @@ pub fn module(name: str, doc: str) !alloc -> markdown.Page {
 
 fn group(name: str) -> str {
     match name {
+        "config" => "Files and system"
+        "jsonrpc" => "Web and network"
+        "kv" => "Databases"
+        "mcp" => "Web and network"
+        "mime" => "Web and network"
+        "otel" => "Threads and services"
+        "pool" => "Threads and services"
+        "ratelimit" => "Threads and services"
+        "retry" => "Threads and services"
+        "schedule" => "Threads and services"
+        "schema" => "Data formats"
+        "sql" => "Databases"
+        "sse" => "Web and network"
+        "totp" => "Time and chance"
         "http" | "url" | "ws" | "net" | "mail" | "html" | "markdown" | "jwt" => "Web and network"
         "sqlite" | "postgres" | "redis" => "Databases"
         "csv" | "json" | "yaml" | "xml" | "toml" | "proto" | "cbor" | "msgpack" | "bytes" => "Data formats"
