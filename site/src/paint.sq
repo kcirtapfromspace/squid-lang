@@ -1,0 +1,252 @@
+//! Pixels: discs and outlines with soft edges, and a PNG file of them. For the picture that chats show with a link.
+import "std/bytes"
+import "std/gzip"
+import "std/hash"
+import "./pen"
+import "./pictures"
+import "./space"
+
+pub struct Colour { r: u8, g: u8, b: u8 }
+
+/// `#24123a`.
+pub fn colour(hex: str) -> Colour {
+    let n = hex[1..].hex_to_u64() ?? 0
+    Colour { r: (n >> 16 & 255).to_u8(), g: (n >> 8 & 255).to_u8(), b: (n & 255).to_u8() }
+}
+
+pub struct Canvas { wide: i64, high: i64, data: Vec(u8) = [] }
+
+pub fn canvas(wide: i64, high: i64, ground: Colour) !alloc -> Canvas {
+    let c = Canvas { wide, high }
+    for _ in 0..wide * high {
+        c.data.push(ground.r)
+        c.data.push(ground.g)
+        c.data.push(ground.b)
+    }
+    c
+}
+
+fn over(below: u8, above: u8, cover: f64) -> u8 { space.mix(below.to_f64(), above.to_f64(), cover).round().to_i64().to_u8() }
+
+fn Canvas.dot(mut self: Canvas, x: i64, y: i64, c: Colour, cover: f64) !alloc {
+    if cover <= 0.0 || x < 0 || y < 0 || x >= self.wide || y >= self.high { return }
+    let i = (y * self.wide + x) * 3
+    let k = min(cover, 1.0)
+    self.data[i] = over(self.data[i], c.r, k)
+    self.data[i + 1] = over(self.data[i + 1], c.g, k)
+    self.data[i + 2] = over(self.data[i + 2], c.b, k)
+}
+
+pub fn Canvas.disc(mut self: Canvas, at: space.V, r: f64, c: Colour) !alloc {
+    let far = r + 1.0
+    for y in (at.y - far).floor().to_i64()..(at.y + far).ceil().to_i64() {
+        for x in (at.x - far).floor().to_i64()..(at.x + far).ceil().to_i64() {
+            let d = space.V { x: x.to_f64() + 0.5 - at.x, y: y.to_f64() + 0.5 - at.y }
+            // A disc smaller than a pixel is a faint one.
+            self.dot(x, y, c, space.clamp(r + 0.5 - d.length(), 0.0, min(1.0, 2.0 * r)))
+        }
+    }
+}
+
+struct Edge { a: space.V, b: space.V, way: i64 }
+struct Crossing { x: f64, way: i64 }
+
+/// Fills what the outlines go around.
+pub fn Canvas.fill(mut self: Canvas, outlines: Vec(Vec(space.V)), c: Colour) !alloc {
+    let edges: Vec(Edge) = []
+    let low = self.high.to_f64()
+    let high = 0.0
+    for o in outlines {
+        for i, a in o {
+            let b = o[(i + 1) % o.len()]
+            low = min(low, a.y)
+            high = max(high, a.y)
+            if a.y < b.y { edges.push(Edge { a, b, way: 1 }) } else if a.y > b.y { edges.push(Edge { a: b, b: a, way: -1 }) }
+        }
+    }
+    let fine = 5
+    for y in max(low.floor().to_i64(), 0)..min(high.ceil().to_i64(), self.high) {
+        let row = Vec.filled(self.wide, 0.0)
+        for k in 0..fine {
+            let at = y.to_f64() + (k.to_f64() + 0.5) / fine.to_f64()
+            let crossings: Vec(Crossing) = []
+            for e in edges {
+                if e.a.y <= at && at < e.b.y { crossings.push(Crossing { x: e.a.x + (e.b.x - e.a.x) * (at - e.a.y) / (e.b.y - e.a.y), way: e.way }) }
+            }
+            crossings.sort_by(|p, q| p.x < q.x)
+            let inside = 0
+            for i, p in crossings {
+                inside += p.way
+                if inside == 0 { continue }
+                let from = max(p.x, 0.0)
+                let to = min(crossings[i + 1].x, self.wide.to_f64())
+                for x in from.floor().to_i64()..to.ceil().to_i64() {
+                    row[x] += max(0.0, min(to, x.to_f64() + 1.0) - max(from, x.to_f64())) / fine.to_f64()
+                }
+            }
+        }
+        for x, cover in row { self.dot(x, y, c, cover) }
+    }
+}
+
+fn chunk(mut out: Vec(u8), name: str, data: Vec(u8)) !alloc {
+    bytes.put_u32_be(mut out, data.len().to_u32())
+    let body = name.bytes()
+    body.extend(data)
+    out.extend(body)
+    bytes.put_u32_be(mut out, hash.crc32(body))
+}
+
+pub fn Canvas.png(self: Canvas) !alloc -> Vec(u8) {
+    let head: Vec(u8) = []
+    bytes.put_u32_be(mut head, self.wide.to_u32())
+    bytes.put_u32_be(mut head, self.high.to_u32())
+    head.extend([8, 2, 0, 0, 0])
+    let raw: Vec(u8) = []
+    for y in 0..self.high {
+        raw.push(0)
+        raw.extend(self.data[y * self.wide * 3..(y + 1) * self.wide * 3])
+    }
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in raw {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    // The same stream as in a gzip file, between another head and another end.
+    let zipped = gzip.compress(raw)
+    let data: Vec(u8) = [0x78, 0x9c]
+    data.extend(zipped[10..zipped.len() - 8])
+    bytes.put_u32_be(mut data, b << 16 | a)
+    let out: Vec(u8) = [137, 80, 78, 71, 13, 10, 26, 10]
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", data)
+    chunk(mut out, "IEND", [])
+    out
+}
+
+// ---- from the other pictures
+
+/// A path of our own SVG files: dots, or one outline.
+struct Shape { dots: Vec(space.V) = [], outline: Vec(space.V) = [] }
+
+fn shape(d: str) !alloc -> Shape {
+    let numbers: Vec(f64) = []
+    let out = Shape {}
+    let at = space.V { x: 0.0, y: 0.0 }
+    let command: u8 = 'z'
+    let i = 0
+    while i <= d.len() {
+        let c = if i < d.len() { d.byte(i) } else { 'z' }
+        if c >= 'A' {
+            let v = |k: i64| space.V { x: numbers[k], y: numbers[k + 1] }
+            match command {
+                'M' => at = v(0)
+                'm' => at = at.plus(v(0))
+                'h' => out.dots.push(at)
+                'Q' => {
+                    for k in 1..9 {
+                        let t = k.to_f64() / 8.0
+                        out.outline.push(at.toward(v(0), t).toward(v(0).toward(v(2), t), t))
+                    }
+                    at = v(2)
+                }
+                _ => {}
+            }
+            command = c
+            numbers = []
+            i += 1
+        } else {
+            let from = i
+            i += 1
+            while i < d.len() && (d.byte(i) >= '0' && d.byte(i) <= '9' || d.byte(i) == '.') { i += 1 }
+            if let .some(n) = d[from..i].trim().to_f64() { numbers.push(n) }
+        }
+    }
+    out
+}
+
+fn attribute(tag: str, name: str) !alloc -> Option(str) {
+    let from = tag.find(" ${name}=\"")? + name.len() + 3
+    .some(tag[from..tag.find_from("\"", from)?])
+}
+
+const INKS: Vec(str) = ["r #c3174f", "y #eaa31c", "p #24123a", "e0 #24123a", "e1 #f7f8f3", "e2 #1fa59a", "e3 #24123a"]
+const EYE: Vec(str) = ["e0 158", "e1 137", "e2 120", "e3 79"]
+
+fn entry(list: Vec(str), key: str) !alloc -> Option(str) { list.find(|l| l.starts_with(key + " ")).map(|l| l[key.len() + 1..]) }
+
+/// The squid of the front page, `scale` times as large, moved by `by`.
+fn Canvas.squid(mut self: Canvas, scale: f64, by: space.V) !alloc {
+    let place = |v: space.V| v.times(scale).plus(by)
+    for tag in pictures.still().split("<path")[1..] {
+        let s = shape(attribute(tag, "d") ?? "")
+        let class = attribute(tag, "class") ?? ""
+        let kind = class.words()[0]
+        if kind == "s" {
+            self.fill([s.outline.map(place)], colour("#f6f8f6"))
+            continue
+        }
+        let wide = if class == "e1 look" { "22" } else { attribute(tag, "stroke-width") ?? entry(EYE, kind) ?? "0" }
+        for d in s.dots { self.disc(place(d), (wide.to_f64() ?? 0.0) * scale * 0.5, colour(entry(INKS, kind) ?? "#24123a")) }
+    }
+}
+
+fn Canvas.write(mut self: Canvas, text: str, at: space.V, size: f64, cut: pen.Cut, c: Colour) !alloc {
+    let glyphs = pen.draw(cut)
+    let x = at.x
+    let k = size / 1000.0
+    for letter in text.chars() {
+        let .some(g) = glyphs.find(|g| g.letter == letter) else {
+            x += size * 0.3
+            continue
+        }
+        let outlines = g.outlines.map(|o| {
+            let points: Vec(space.V) = []
+            for i, p in o {
+                let place = |p: pen.Point| space.V { x: x + p.x * k, y: at.y - p.y * k }
+                if p.on {
+                    points.push(place(p))
+                    continue
+                }
+                let from = place(o[(i + o.len() - 1) % o.len()])
+                let to = place(o[(i + 1) % o.len()])
+                for step in 1..6 {
+                    let t = step.to_f64() / 6.0
+                    points.push(from.toward(place(p), t).toward(place(p).toward(to, t), t))
+                }
+            }
+            points
+        })
+        self.fill(outlines, c)
+        x += g.advance * k
+    }
+}
+
+/// 1200 x 630, as chats like it.
+pub fn card() !alloc -> Vec(u8) {
+    let ink = colour("#24123a")
+    let c = canvas(1200, 630, colour("#dfe6e7"))
+    c.squid(0.42, space.V { x: -40.0, y: -90.0 })
+    let fat = pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide: 1.25, air: 0.86, soft: 0.5 }
+    for i, line in ["A language", "that shows", "what it does"] { c.write(line, space.V { x: 56.0, y: 138.0 + i.to_f64() * 90.0 }, 90.0, fat, ink) }
+    c.write("squid-lang.org", space.V { x: 58.0, y: 570.0 }, 40.0, pen.Cut { weight: 130.0, contrast: 0.2, joint: 0.45, wide: 1.1, air: 0.95, soft: 0.45 }, ink)
+    c.png()
+}
+
+test "paths of our own" {
+    let s = shape("M10 20h0m-5 3h0")
+    assert_eq(s.dots, [space.V { x: 10.0, y: 20.0 }, space.V { x: 5.0, y: 23.0 }])
+    let q = shape("M0 0Q10 0 10 10z").outline
+    assert_eq(q.len(), 8)
+    assert_eq(q[7], space.V { x: 10.0, y: 10.0 })
+}
+
+test "a square covers what it covers" {
+    let white = colour("#ffffff")
+    let c = canvas(4, 3, colour("#000000"))
+    let v = |x: f64, y: f64| space.V { x, y }
+    c.fill([[v(1.0, 1.0), v(2.5, 1.0), v(2.5, 2.0), v(1.0, 2.0)]], white)
+    assert_eq(c.data[4 * 3..8 * 3], [0, 0, 0, 255, 255, 255, 128, 128, 128, 0, 0, 0])
+    assert_eq(c.data[..4 * 3], Vec.filled(12, 0))
+}

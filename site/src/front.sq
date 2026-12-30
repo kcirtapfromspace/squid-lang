@@ -103,6 +103,7 @@ pub fn parts(root: str) !alloc !fs !panic -> Result(HashMap(str, str)) {
     for name in fs.list(root + "/src")? {
         if name.ends_with(".sq") { lines += fs.read_text(root + "/src/" + name)?.lines().len() }
     }
+    out["log_lines"] = thousands((fs.read_text(root + "/../docs/duck-log.md")?.lines().len() / 100 * 100).to_f64())
     out["lines"] = thousands(lines.to_f64())
     .ok(out)
 }
