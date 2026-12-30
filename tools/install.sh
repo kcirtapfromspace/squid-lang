@@ -1,6 +1,6 @@
 #!/bin/sh
 # Puts squidc in ~/.local/bin, or in $SQUID_BIN:
-#   curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+#   curl -fsSL https://squid-lang.org/install.sh | sh
 # SQUID_VERSION picks a release; without it, the latest.
 set -eu
 

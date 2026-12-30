@@ -25,3 +25,8 @@ jobs:
       - run: python3 tests/all.py
         env:
           SQUID_CC: clang
+      # The second compiler, in Squid: the same messages and the same C as the first, and it builds itself.
+      - run: python3 tests/self.py all
+        env:
+          SQUID_CC: clang
+      - run: tools/release.sh dist

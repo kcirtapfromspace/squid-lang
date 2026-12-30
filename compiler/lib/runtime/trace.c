@@ -24,8 +24,10 @@ extern const SqTraceName sq_trace_names[];
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
-#include <mach-o/ldsyms.h>
+#include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+// From <mach-o/ldsyms.h>, which `zig cc` does not have for building a Mac program elsewhere.
+extern const struct mach_header_64 _mh_execute_header;
 
 // The main executable's header and __LINKEDIT are mapped read-only by dyld.
 typedef struct {

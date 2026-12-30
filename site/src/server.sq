@@ -32,7 +32,7 @@ fn mime(file: str) -> str {
     match path.extension(file) ?? "" {
         "html" => "text/html; charset=utf-8"
         "css" => "text/css; charset=utf-8"
-        "txt" | "ts" | "sq" => "text/plain; charset=utf-8"
+        "txt" | "ts" | "sq" | "sh" => "text/plain; charset=utf-8"
         "json" | "map" => "application/json"
         "xml" => "application/xml"
         "ttf" => "font/ttf"

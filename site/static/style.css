@@ -34,3 +34,4 @@ pre{margin:0;line-height:1.62;overflow-x:auto;tab-size:4}
 .cell.on:before{transform:scale(1)}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+.whole{white-space:nowrap}

@@ -26,7 +26,7 @@ const PAGES: Vec(Vec(str)) = [
 const INTRO = """
     Squid is a small compiled language for services and tools, with value semantics and checked effects.
     Install with:
-    curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/main/tools/install.sh | sh
+    curl -fsSL https://squid-lang.org/install.sh | sh
 
     Read squidc doc std/NAME for library signatures. After a change run:
     squidc fix
@@ -141,6 +141,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     site.page("/examples/", samples.page(root)?, "Whole programs in Squid, with what they can do and what they print.")?
     fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
     site.page("/changes/", markdown.render(fs.read_text(root + "/../CHANGELOG.md")?), "What changed in Squid, version by version.")?
+    fs.copy(root + "/../tools/install.sh", out + "/install.sh")?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
     site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${ORIGIN}/sitemap.xml\n")?
