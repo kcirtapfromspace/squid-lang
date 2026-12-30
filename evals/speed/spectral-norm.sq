@@ -1,0 +1,33 @@
+import "std/env"
+fn multiply(x: Vec(f64), mut y: Vec(f64), transposed: bool) !alloc {
+    for i in 0..x.len() {
+        let sum = 0.0
+        for j in 0..x.len() {
+            let k = i + j
+            let d = k * (k + 1) / 2 + (if transposed { j } else { i }) + 1
+            sum += x[j] / d.to_f64()
+        }
+        y[i] = sum
+    }
+}
+
+fn norm(n: i64) !alloc -> f64 {
+    let u = Vec.filled(n, 1.0)
+    let v = Vec.filled(n, 0.0)
+    let t = Vec.filled(n, 0.0)
+    for _ in 0..10 {
+        multiply(u, mut t, false)
+        multiply(t, mut v, true)
+        multiply(v, mut t, false)
+        multiply(t, mut u, true)
+    }
+    let uv = 0.0
+    let vv = 0.0
+    for i in 0..n {
+        uv += u[i] * v[i]
+        vv += v[i] * v[i]
+    }
+    (uv / vv).sqrt()
+}
+fn main() !alloc !io !panic !proc { print(norm(env.args()[0].to_i64().unwrap()).to_fixed(9)) }
+test "one" { assert_eq(norm(1), 1.0) }

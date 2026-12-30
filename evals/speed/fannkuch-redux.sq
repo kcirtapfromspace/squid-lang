@@ -1,0 +1,42 @@
+import "std/env"
+fn main() !alloc !io !panic !proc {
+    let n = env.args()[0].to_i64().unwrap()
+    let p = Vec.filled(n, 0)
+    let count = Vec.filled(n, 0)
+    let tmp = Vec.filled(n, 0)
+    for i in 0..n { p[i] = i }
+    let sign = 1
+    let checksum = 0
+    let best = 0
+    while true {
+        if p[0] != 0 {
+            for i in 0..n { tmp[i] = p[i] }
+            let flips = 0
+            while tmp[0] != 0 {
+                let k = tmp[0]
+                for i in 0..(k + 1) / 2 {
+                    let a = tmp[i]
+                    tmp[i] = tmp[k - i]
+                    tmp[k - i] = a
+                }
+                flips += 1
+            }
+            checksum += sign * flips
+            if flips > best { best = flips }
+        }
+        sign = -sign
+        let r = 1
+        while r < n {
+            let first = p[0]
+            for j in 0..r { p[j] = p[j + 1] }
+            p[r] = first
+            count[r] += 1
+            if count[r] <= r { break }
+            count[r] = 0
+            r += 1
+        }
+        if r == n { break }
+    }
+    print(checksum)
+    print("Pfannkuchen(${n}) = ${best}")
+}

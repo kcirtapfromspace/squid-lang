@@ -1,0 +1,11 @@
+import "std/io"
+struct Record { a: i64, b: i64 }
+fn main() !alloc !io !panic {
+    let rows: Vec(Record) = []
+    for line in io.read_all().lines() {
+        let parts = line.words()
+        rows.push(Record { a: parts[0].to_i64().unwrap(), b: parts[1].to_i64().unwrap() })
+    }
+    rows.sort_by(|x, y| x.a < y.a || (x.a == y.a && x.b < y.b))
+    for row in rows { print("${row.a} ${row.b}") }
+}

@@ -1,0 +1,41 @@
+namespace trial
+
+enum Tree { Empty, Pair { a: Tree, b: Tree } }
+struct Job { depth: u64, times: u64 }
+
+fn build(depth: u64) -> Tree {
+    if depth == 0u64 { Tree.Pair { a: Tree.Empty, b: Tree.Empty } }
+    else { Tree.Pair { a: build(depth-1u64), b: build(depth-1u64) } }
+}
+
+fn count(t: Tree) -> u64 {
+    match t {
+        .Empty => 0u64,
+        .Pair { a, b } => 1u64 + count(a) + count(b),
+    }
+}
+
+fn check(job: Job) -> str {
+    let sum = 0u64
+    for i: u64 in 0u64..job.times { sum += count(build(job.depth)) }
+    "${job.times}\t trees of depth ${job.depth}\t check: $sum\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let n = std.num.parse_u64(std.os.args()[0]) catch { _ => return 1u8 }
+        let stretch = n + 1u64
+        let out = "stretch tree of depth $stretch\t check: ${count(build(stretch))}\n"
+        let tree = build(n)
+        let jobs: Vec<Job> = []
+        let d = 4u64
+        while d <= n {
+            jobs.push(Job { depth: d, times: 1u64 << (n + 4u64 - d) })
+            d += 2u64
+        }
+        for line in std.tasks.par_map(jobs, |j: Job| check(j)) { out.push(line) }
+        out.push("long lived tree of depth $n\t check: ${count(tree)}\n")
+        std.sys.Stdio.write_out(out) catch { _ => return 2u8 }
+        0u8
+    }
+}

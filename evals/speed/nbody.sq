@@ -1,0 +1,60 @@
+import "std/env"
+struct Body { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64, m: f64 }
+
+fn energy(bs: Vec(Body)) -> f64 {
+    let e = 0.0
+    for i, b in bs {
+        e += 0.5 * b.m * (b.vx * b.vx + b.vy * b.vy + b.vz * b.vz)
+        for j in i + 1..bs.len() {
+            let dx = b.x - bs[j].x
+            let dy = b.y - bs[j].y
+            let dz = b.z - bs[j].z
+            e -= b.m * bs[j].m / (dx * dx + dy * dy + dz * dz).sqrt()
+        }
+    }
+    e
+}
+
+fn advance(mut bs: Vec(Body), dt: f64) !alloc {
+    let n = bs.len()
+    for i in 0..n {
+        for j in i + 1..n {
+            let dx = bs[i].x - bs[j].x
+            let dy = bs[i].y - bs[j].y
+            let dz = bs[i].z - bs[j].z
+            let d2 = dx * dx + dy * dy + dz * dz
+            let mag = dt / (d2 * d2.sqrt())
+            let mj = bs[j].m
+            let mi = bs[i].m
+            bs[i].vx -= dx * mj * mag
+            bs[i].vy -= dy * mj * mag
+            bs[i].vz -= dz * mj * mag
+            bs[j].vx += dx * mi * mag
+            bs[j].vy += dy * mi * mag
+            bs[j].vz += dz * mi * mag
+        }
+    }
+    for i in 0..n {
+        bs[i].x += dt * bs[i].vx
+        bs[i].y += dt * bs[i].vy
+        bs[i].z += dt * bs[i].vz
+    }
+}
+
+fn main() !alloc !io !panic !proc {
+    let bs = [
+        Body { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, m: 39.47841760435743 },
+        Body { x: 4.841431442464721, y: -1.1603200440274284, z: -0.10362204447112311, vx: 0.001660076642744037 * 365.24, vy: 0.007699011184197404 * 365.24, vz: -6.90460016972063e-05 * 365.24, m: 0.0009547919384243266 * 39.47841760435743 },
+        Body { x: 8.34336671824458, y: 4.124798564124305, z: -0.4035234171143214, vx: -0.002767425107268624 * 365.24, vy: 0.004998528012349172 * 365.24, vz: 2.3041729757376393e-05 * 365.24, m: 0.0002858859806661308 * 39.47841760435743 },
+        Body { x: 12.894369562139131, y: -15.111151401698631, z: -0.22330757889265573, vx: 0.002964601375647616 * 365.24, vy: 0.0023784717395948095 * 365.24, vz: -2.9658956854023756e-05 * 365.24, m: 4.366244043351563e-05 * 39.47841760435743 },
+        Body { x: 15.379697114850917, y: -25.919314609987964, z: 0.17925877295037118, vx: 0.0026806777249038932 * 365.24, vy: 0.001628241700382423 * 365.24, vz: -9.515922545197159e-05 * 365.24, m: 5.1513890204661145e-05 * 39.47841760435743 },
+    ]
+    for i in 1..bs.len() {
+        bs[0].vx -= bs[i].vx * bs[i].m / bs[0].m
+        bs[0].vy -= bs[i].vy * bs[i].m / bs[0].m
+        bs[0].vz -= bs[i].vz * bs[i].m / bs[0].m
+    }
+    print(energy(bs).to_fixed(9))
+    for _ in 0..env.args()[0].to_i64().unwrap() { advance(mut bs, 0.01) }
+    print(energy(bs).to_fixed(9))
+}

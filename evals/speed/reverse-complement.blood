@@ -1,0 +1,32 @@
+namespace trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(134217728u64) catch { _ => return 1u8 }
+        let text = data.to_str() catch { _ => return 2u8 }
+        let alphabet = "ACGTUMRWSYKVHDBNacgtumrwsykvhdbn"
+        let bases = "TGCAAKYWSRMBDHVNTGCAAKYWSRMBDHVN"
+        let table = Vec.filled<u8>(256u64, 0u8)
+        for i: u64 in 0u64..alphabet.len() { table[alphabet.byte(i).to_u64()] = bases.byte(i) }
+        let buf = std.bytes.Bytes.with_capacity(text.len())
+        for record in text.split(">") {
+            if record.is_empty() { continue }
+            let header = record.find("\n") catch { _ => return 3u8 }
+            buf.push_byte(62u8)
+            buf.push_str(record[0u64..header+1u64])
+            let i = record.len()
+            let n = 0u64
+            while i > header + 1u64 {
+                i -= 1u64
+                if record.byte(i) == 10u8 { continue }
+                buf.push_byte(table[record.byte(i).to_u64()])
+                n += 1u64
+                if n % 60u64 == 0u64 { buf.push_byte(10u8) }
+            }
+            if n % 60u64 != 0u64 { buf.push_byte(10u8) }
+        }
+        let out = buf.view_of()
+        std.sys.Stdio.write_out(out) catch { _ => return 4u8 }
+        0u8
+    }
+}

@@ -1,0 +1,36 @@
+namespace trial
+
+fn generate(mut out: std.bytes.Bytes, n: u64, alphabet: str, thresholds: [f64], mut seed: u64) {
+    for i: u64 in 0u64..n {
+        let k = 0u64
+        if thresholds.len() == 0u64 {
+            k = i % alphabet.len()
+        } else {
+            seed = (seed * 3877u64 + 29573u64) % 139968u64
+            let p = seed.to_f64() / 139968.0
+            while k < thresholds.len() && p >= thresholds[k] { k += 1u64 }
+        }
+        out.push_byte(alphabet.byte(k))
+        if i % 60u64 == 59u64 || i+1u64 == n { out.push_byte(10u8) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let n = std.num.parse_u64(std.os.args()[0]) catch { _ => return 1u8 }
+        let out = std.bytes.Bytes.with_capacity(n * 11u64 + 128u64)
+        let seed = 42u64
+        let alu = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA"
+        let empty: Vec<f64> = []
+        let iub: Vec<f64> = [0.27,0.39,0.51,0.78,0.80,0.82,0.84,0.86,0.88,0.90,0.92,0.94,0.96,0.98]
+        let human: Vec<f64> = [0.302954942668,0.5009432431601,0.6984905497992]
+        out.push_str(">ONE Homo sapiens alu\n")
+        generate(mut out, 2u64*n, alu, empty, mut seed)
+        out.push_str(">TWO IUB ambiguity codes\n")
+        generate(mut out, 3u64*n, "acgtBDHKMNRSVWY", iub, mut seed)
+        out.push_str(">THREE Homo sapiens frequency\n")
+        generate(mut out, 5u64*n, "acgt", human, mut seed)
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 2u8 }
+        0u8
+    }
+}

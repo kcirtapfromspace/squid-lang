@@ -1,0 +1,28 @@
+namespace trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(134217728u64) catch { _ => return 1u8 }
+        let text = data.to_str() catch { _ => return 2u8 }
+        let counts: Map<str, u64> = Map.new()
+        for line in text.lines() {
+            for word in line.split(" ") {
+                if !word.is_empty() {
+                    let n = counts.lookup(word) ?? 0u64
+                    counts.insert(word.clone(), n + 1u64)
+                }
+            }
+        }
+        let keys = counts.keys_view().to_vec()
+        keys.sort()
+        let out = ""
+        for key in keys {
+            out.push(key)
+            out.push(" ")
+            std.text.push_u64(mut out, counts.lookup(key) ?? 0u64)
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out) catch { _ => return 4u8 }
+        0u8
+    }
+}

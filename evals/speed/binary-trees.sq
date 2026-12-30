@@ -1,0 +1,37 @@
+import "std/env"
+import "std/task"
+enum Tree { empty, node(Tree, Tree) }
+
+fn build(depth: i64) !alloc -> Tree {
+    if depth == 0 { .node(.empty, .empty) } else { .node(build(depth - 1), build(depth - 1)) }
+}
+
+fn Tree.count(self: Tree) -> i64 {
+    match self {
+        .empty => 0
+        .node(l, r) => 1 + l.count() + r.count()
+    }
+}
+
+fn check(d: i64, n: i64) !alloc -> str {
+    let iterations = 1 << (n + 4 - d)
+    let sum = 0
+    for _ in 0..iterations { sum += build(d).count() }
+    "${iterations}\t trees of depth ${d}\t check: ${sum}"
+}
+
+fn main() !alloc !io !panic !proc !thread {
+    let args = env.args()
+    let n = args[0].to_i64().unwrap()
+    print("stretch tree of depth ${n+1}\t check: ${build(n+1).count()}")
+    let tree = build(n)
+    let depths: Vec(i64) = []
+    for d in 4..n + 1 { if d % 2 == 0 { depths.push(d) } }
+    if args.len() > 1 {
+        for line in task.map(depths, |d| check(d, n)) { print(line) }
+    } else {
+        for d in depths { print(check(d, n)) }
+    }
+    print("long lived tree of depth ${n}\t check: ${tree.count()}")
+}
+test "tree" { assert_eq(build(4).count(), 31) }

@@ -1,0 +1,15 @@
+import "std/env"
+import "std/gzip"
+import "std/io"
+
+fn main() !alloc !io !proc -> Result(unit) {
+    let input = io.read_bytes()
+    let output = if env.args()[0] == "c" { gzip.compress(input) } else { gzip.decompress(input, 64000000)? }
+    if !io.write_bytes(output) { return .err(error("write failed")) }
+    .ok
+}
+
+test "binary round trip" {
+    let bytes: Vec(u8) = [0, 255, 0]
+    assert_eq(gzip.decompress(gzip.compress(bytes), 3)?, bytes)
+}
