@@ -1237,12 +1237,10 @@ class PgServer:
     def __init__(self, workdir, port, ssl=False):
         self.workdir = Path(workdir)
         self.data = self.workdir / "data"
-        self.sock = self.workdir / "sock"
         self.log = self.workdir / "pg.log"
         self.port = port
         self.ssl = ssl
         self.proc = None
-        self.sock.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             ["initdb", "-D", str(self.data), "-U", "pgtest", "--auth=trust", "--encoding=UTF8", "--no-locale"],
             check=True,
@@ -1257,7 +1255,7 @@ class PgServer:
             "-D", str(self.data),
             "-h", "127.0.0.1",
             "-p", str(self.port),
-            "-k", str(self.sock),
+            "-k", "",  # no socket file: its path may be too long for the system
             "-c", "max_connections=64",
             "-c", "shared_buffers=16MB",
             *extra_args,

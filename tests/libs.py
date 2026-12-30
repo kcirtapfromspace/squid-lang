@@ -156,8 +156,9 @@ def markdown(folder):
     try:
         from markdown_it import MarkdownIt
     except ImportError:
+        # Programs from Homebrew bring it along. It has to be for this version of Python.
         for package in Path("/opt/homebrew/Cellar").glob(
-            "cookiecutter/*/libexec/lib/python*/site-packages/markdown_it"
+            f"*/*/libexec/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages/markdown_it"
         ):
             sys.path.append(str(package.parent))
         try:

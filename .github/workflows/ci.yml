@@ -13,20 +13,30 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        # `self`: the second compiler, in Squid, gives the same messages and the same C as the first, and builds itself.
+        part: [all, self]
+        include:
+          - os: ubuntu-latest
+            part: release
     runs-on: ${{ matrix.os }}
+    env:
+      SQUID_CC: clang
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm
-      - run: zig build && zig build test
-      - run: python3 tests/all.py
-        env:
-          SQUID_CC: clang
-      # The second compiler, in Squid: the same messages and the same C as the first, and it builds itself.
-      - run: python3 tests/self.py all
-        env:
-          SQUID_CC: clang
-      - run: tools/release.sh dist
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev postgresql llvm python3-markdown-it
+      - if: runner.os == 'macOS'
+        run: |
+          brew install libpq postgresql@17
+          echo "$(brew --prefix postgresql@17)/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --break-system-packages markdown-it-py
+      - run: zig build
+      - if: matrix.part == 'all'
+        run: zig build test && python3 tests/all.py
+      - if: matrix.part == 'self'
+        run: python3 tests/self.py all
+      - if: matrix.part == 'release'
+        run: tools/release.sh dist
