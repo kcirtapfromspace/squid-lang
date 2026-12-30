@@ -60,6 +60,10 @@ const Gen = struct {
     bodies: Buf = .empty,
     /// Types whose C struct exists or is being made.
     made: std.AutoHashMapUnmanaged(Type, void) = .empty,
+    /// How many of them are being made, one inside the other.
+    making: u32 = 0,
+    /// Boxes that wait for that.
+    boxes: std.ArrayList(Type) = .empty,
     described: std.AutoHashMapUnmanaged(Type, void) = .empty,
     managed_: std.AutoHashMapUnmanaged(Type, bool) = .empty,
     helpers: std.StringHashMapUnmanaged(void) = .empty,
@@ -140,6 +144,11 @@ const Gen = struct {
 
     fn make(g: *Gen, t: Type) void {
         if ((g.made.getOrPut(g.a, t) catch oom()).found_existing) return;
+        g.making += 1;
+        defer {
+            g.making -= 1;
+            g.writeBoxes();
+        }
         const id = @intFromEnum(t);
         const a = g.s.adtOf(t).?;
         const d = g.s.adts.items[a.id];
@@ -175,11 +184,20 @@ const Gen = struct {
         return !(g.helpers.getOrPut(g.a, name) catch oom()).found_existing;
     }
 
-    /// `struct B12 { header, value }`, and how to free one. Its value's type may not be complete yet,
-    /// so the struct itself comes last.
+    /// `struct B12 { header, value }`, and how to free one. What is in it may hold the type that is being
+    /// made right now, so it waits until that is complete.
     fn box(g: *Gen, p: Type) void {
+        if (!g.once(g.fmt("box{d}", .{@intFromEnum(p)}))) return;
+        g.boxes.append(g.a, p) catch oom();
+        g.writeBoxes();
+    }
+
+    fn writeBoxes(g: *Gen) void {
+        while (g.making == 0) g.writeBox(g.boxes.pop() orelse return);
+    }
+
+    fn writeBox(g: *Gen, p: Type) void {
         const id = @intFromEnum(p);
-        if (!g.once(g.fmt("box{d}", .{id}))) return;
         const c = g.cType(p);
         g.put(&g.decls, "struct B{d} {{ SqHdr h; {s} v; }};\nstatic void free_B{d}(void *, const SqType *);\n", .{ id, c, id });
         g.put(&g.bodies, "static void free_B{d}(void *p, const SqType *t SQ_UNUSED) {{ struct B{d} *b = p; {s} free(b); }}\n", .{ id, id, g.dropText(p, "b->v") });

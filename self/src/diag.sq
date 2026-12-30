@@ -64,6 +64,13 @@ pub fn Diags.add(mut self, d: Diag) !alloc {
     if !d.warning { self.errors += 1 }
 }
 
+/// Takes back everything after the first `n`, when something is looked at again.
+pub fn Diags.rewind(mut self, n: i64, errors: i64) !alloc {
+    for d in self.list[n..self.list.len()] { self.seen.remove(Place { span: d.span, code: d.code }) }
+    self.list.truncate(n)
+    self.errors = errors
+}
+
 pub fn Diags.err(mut self, code: str, span: tree.Span, message: str) !alloc { self.add(Diag { code, span, message }) }
 
 pub fn Diags.sort(mut self) !alloc {

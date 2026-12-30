@@ -1,0 +1,324 @@
+//! Source text to tokens. Comments are kept aside for the formatter and for docs.
+import "./diag"
+import "./tree"
+
+pub enum Tag {
+    eof, ident, int, float, string, block_string,
+    // keywords
+    kw_import, kw_as, kw_pub, kw_fn, kw_struct, kw_enum, kw_const, kw_trait, kw_impl, kw_for, kw_in,
+    kw_extern, kw_trusted, kw_let, kw_mut, kw_return, kw_defer, kw_if, kw_else, kw_match, kw_while,
+    kw_break, kw_continue, kw_true, kw_false, kw_requires, kw_ensures,
+    // punctuation
+    l_paren, r_paren, l_brace, r_brace, l_bracket, r_bracket, comma, colon, dot, dot_dot, arrow, fat_arrow,
+    semicolon, eq, eq_eq, bang, bang_eq, lt, lt_eq, gt, gt_eq, shl, shr, plus, minus, star, slash, percent,
+    amp, amp_amp, pipe, pipe_pipe, caret, tilde, question, question_question,
+    plus_eq, minus_eq, star_eq, slash_eq, percent_eq,
+}
+
+pub struct Token {
+    tag: Tag,
+    start: i64,
+    end: i64,
+    /// The first token on its line, and how far in it is.
+    first: bool,
+    col: i64,
+}
+
+pub struct Comment { start: i64, end: i64, doc: bool }
+
+pub struct Lexed { tokens: Vec(Token) = [], comments: Vec(Comment) = [] }
+fn keyword(s: str) -> Tag {
+    match s {
+        "import" => .kw_import
+        "as" => .kw_as
+        "pub" => .kw_pub
+        "fn" => .kw_fn
+        "struct" => .kw_struct
+        "enum" => .kw_enum
+        "const" => .kw_const
+        "trait" => .kw_trait
+        "impl" => .kw_impl
+        "for" => .kw_for
+        "in" => .kw_in
+        "extern" => .kw_extern
+        "trusted" => .kw_trusted
+        "let" => .kw_let
+        "mut" => .kw_mut
+        "return" => .kw_return
+        "defer" => .kw_defer
+        "if" => .kw_if
+        "else" => .kw_else
+        "match" => .kw_match
+        "while" => .kw_while
+        "break" => .kw_break
+        "continue" => .kw_continue
+        "true" => .kw_true
+        "false" => .kw_false
+        "requires" => .kw_requires
+        "ensures" => .kw_ensures
+        _ => .ident
+    }
+}
+
+pub fn is_keyword(t: Tag) -> bool {
+    match t {
+        .kw_import | .kw_as | .kw_pub | .kw_fn | .kw_struct | .kw_enum | .kw_const | .kw_trait | .kw_impl | .kw_for | .kw_in | .kw_extern | .kw_trusted | .kw_let | .kw_mut | .kw_return | .kw_defer | .kw_if | .kw_else | .kw_match | .kw_while | .kw_break | .kw_continue | .kw_true | .kw_false | .kw_requires | .kw_ensures => true
+        _ => false
+    }
+}
+
+fn punctuation(c: u8, b: u8) -> Option(Tag) {
+    match c {
+        '(' => .some(.l_paren)
+        ')' => .some(.r_paren)
+        '{' => .some(.l_brace)
+        '}' => .some(.r_brace)
+        '[' => .some(.l_bracket)
+        ']' => .some(.r_bracket)
+        ',' => .some(.comma)
+        ':' => .some(.colon)
+        '.' => if b == '.' { .some(.dot_dot) } else { .some(.dot) }
+        ';' => .some(.semicolon)
+        '=' => if b == '>' { .some(.fat_arrow) } else if b == '=' { .some(.eq_eq) } else { .some(.eq) }
+        '!' => if b == '=' { .some(.bang_eq) } else { .some(.bang) }
+        '<' => if b == '=' { .some(.lt_eq) } else if b == '<' { .some(.shl) } else { .some(.lt) }
+        '>' => if b == '=' { .some(.gt_eq) } else if b == '>' { .some(.shr) } else { .some(.gt) }
+        '+' => if b == '=' { .some(.plus_eq) } else { .some(.plus) }
+        '-' => if b == '>' { .some(.arrow) } else if b == '=' { .some(.minus_eq) } else { .some(.minus) }
+        '*' => if b == '=' { .some(.star_eq) } else { .some(.star) }
+        '/' => if b == '=' { .some(.slash_eq) } else { .some(.slash) }
+        '%' => if b == '=' { .some(.percent_eq) } else { .some(.percent) }
+        '&' => if b == '&' { .some(.amp_amp) } else { .some(.amp) }
+        '|' => if b == '|' { .some(.pipe_pipe) } else { .some(.pipe) }
+        '^' => .some(.caret)
+        '~' => .some(.tilde)
+        '?' => if b == '?' { .some(.question_question) } else { .some(.question) }
+        _ => .none
+    }
+}
+
+fn double(t: Tag) -> bool {
+    match t {
+        .dot_dot | .arrow | .fat_arrow | .eq_eq | .bang_eq | .lt_eq | .gt_eq | .shl | .shr | .amp_amp | .pipe_pipe | .question_question | .plus_eq | .minus_eq | .star_eq | .slash_eq | .percent_eq => true
+        _ => false
+    }
+}
+
+/// A type argument list touches both the preceding name and the following parenthesis.
+pub fn starts_types(tokens: Vec(Token), at: i64) -> bool {
+    if at == 0 || tokens[at - 1].tag != .ident || tokens[at - 1].end != tokens[at].start { return false }
+    let depth = 0
+    for i in at + 1..tokens.len() - 1 {
+        match tokens[i].tag {
+            .ident | .dot | .comma | .kw_fn | .kw_mut | .arrow | .bang => {}
+            .l_paren => depth += 1
+            .r_paren => {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            .gt => return depth == 0 && i > at + 1 && tokens[i + 1].tag == .l_paren && tokens[i + 1].start == tokens[i].end
+            _ => return false
+        }
+    }
+    false
+}
+
+pub struct Lexer { source: str, file: i64, torn: bool = false, i: i64 = 0, end: i64, depth: i64 = 0 }
+pub fn lex(mut d: diag.Diags, file: i64) !alloc -> Lexed {
+    let source = d.files[file].source
+    let l = Lexer { source, file, end: source.len() }
+    l.run(mut d)
+}
+
+pub fn Lexer.run(mut self, mut d: diag.Diags) !alloc -> Lexed {
+    let s = self.source
+    // Interpolations start mid-line. Looking back to the newline for each one would be quadratic.
+    let line_start = if self.i == 0 { 0 } else { self.i + 1 - d.pos(self.file, self.i).col }
+    let first = line_start == self.i
+    let out = Lexed {}
+    while self.i < self.end {
+        let start = self.i
+        let c = s.byte(start)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            self.i += 1
+            if c == '\n' {
+                first = true
+                line_start = self.i
+            }
+            continue
+        }
+        if c == '/' && self.at("//") {
+            while self.i < self.end && s.byte(self.i) != '\n' { self.i += 1 }
+            let comment = s[start..self.i]
+            out.comments.push(Comment { start, end: self.i, doc: comment.starts_with("///") && !comment.starts_with("////") })
+            continue
+        }
+        let .some(tag) = self.next(mut d) else {
+            self.i += 1
+            while self.i < self.end && s.byte(self.i) & 0xc0 == 0x80 { self.i += 1 }
+            let hint = if c == '\'' { "; strings take double quotes, and `'a'` is the number of one ASCII character" } else { "" }
+            d.err("LEX_BAD_CHARACTER", tree.Span { file: self.file, start, end: self.i }, "`${s[start..self.i]}` is not part of the language${hint}")
+            continue
+        }
+        out.tokens.push(Token { tag, start, end: self.i, first, col: start - line_start })
+        first = false
+    }
+    out.tokens.push(Token { tag: .eof, start: self.end, end: self.end, first: true, col: 0 })
+    out
+}
+
+fn Lexer.at(self, s: str) -> bool {
+    if self.i + s.len() > self.end { return false }
+    for j in 0..s.len() { if self.source.byte(self.i + j) != s.byte(j) { return false } }
+    true
+}
+
+fn Lexer.next(mut self, mut d: diag.Diags) !alloc -> Option(Tag) {
+    let s = self.source
+    let start = self.i
+    let c = s.byte(start)
+    if digit(c) { return .some(self.number(mut d)) }
+    if is_word(c) {
+        while self.i < self.end && is_word(s.byte(self.i)) { self.i += 1 }
+        return .some(keyword(s[start..self.i]))
+    }
+    if c == '"' {
+        if self.at("\"\"\"") {
+            self.i += 3
+            while self.i < self.end && !self.at("\"\"\"") { let _ = self.skip_string_piece(mut d) }
+            if self.i >= self.end { return .some(self.unclosed(mut d, start, .block_string)) }
+            self.i += 3
+            return .some(.block_string)
+        }
+        return .some(self.string(mut d))
+    }
+    if c == '\'' && let .some(b) = byte_at(s[start..self.end]) {
+        self.i += b.len
+        return .some(.int)
+    }
+    let b: u8 = if start + 1 < self.end { s.byte(start + 1) } else { 0 }
+    let tag = punctuation(c, b)?
+    self.i += if double(tag) { 2 } else { 1 }
+    .some(tag)
+}
+
+pub struct Byte { value: u8, len: i64 }
+pub fn byte_at(s: str) -> Option(Byte) {
+    if s.len() < 3 || s.byte(0) != '\'' || s.byte(1) == '\n' || s.byte(1) == '\'' || s.byte(1) >= 128 { return .none }
+    if s.byte(1) != '\\' {
+        if s.byte(2) != '\'' { return .none }
+        return .some(Byte { value: s.byte(1), len: 3 })
+    }
+    if s.len() < 4 || s.byte(3) != '\'' { return .none }
+    let value: u8 = match s.byte(2) {
+        'n' => '\n'
+        't' => '\t'
+        'r' => '\r'
+        '0' => 0
+        '\\' | '\'' => s.byte(2)
+        _ => return .none
+    }
+    .some(Byte { value, len: 4 })
+}
+
+fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+pub fn is_word(c: u8) -> bool { digit(c) || c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn Lexer.digits(mut self) {
+    while self.i < self.end && (digit(self.source.byte(self.i)) || self.source.byte(self.i) == '_') { self.i += 1 }
+}
+
+fn Lexer.number(mut self, mut d: diag.Diags) !alloc -> Tag {
+    let start = self.i
+    let s = self.source
+    if self.at("0x") || self.at("0b") {
+        self.i += 2
+        while self.i < self.end && is_word(s.byte(self.i)) { self.i += 1 }
+        return .int
+    }
+    self.digits()
+    let tag = Tag.int
+    if self.i + 1 < self.end && s.byte(self.i) == '.' && digit(s.byte(self.i + 1)) {
+        tag = .float
+        self.i += 1
+        self.digits()
+    }
+    if self.at("e") || self.at("E") {
+        let save = self.i
+        self.i += 1
+        if self.at("-") || self.at("+") { self.i += 1 }
+        if self.i < self.end && digit(s.byte(self.i)) {
+            tag = .float
+            self.digits()
+        } else { self.i = save }
+    }
+    if self.i < self.end && is_word(s.byte(self.i)) {
+        while self.i < self.end && is_word(s.byte(self.i)) { self.i += 1 }
+        d.err("LEX_BAD_NUMBER", tree.Span { file: self.file, start, end: self.i }, "`${s[start..self.i]}` is not a number; a literal has no type suffix, it takes the type its context wants")
+    }
+    tag
+}
+
+fn Lexer.unclosed(mut self, mut d: diag.Diags, start: i64, tag: Tag) !alloc -> Tag {
+    self.torn = true
+    let hint = if self.source[start..].starts_with("\"\"\"") { "" } else { "; text over several lines goes between `\"\"\"`" }
+    d.err("LEX_UNCLOSED_STRING", tree.Span { file: self.file, start, end: start + 1 }, "this string is never closed${hint}")
+    tag
+}
+
+fn Lexer.string(mut self, mut d: diag.Diags) !alloc -> Tag {
+    let start = self.i
+    self.depth += 1
+    defer { self.depth -= 1 }
+    if self.depth > 16 {
+        d.err("LEX_TOO_DEEP", tree.Span { file: self.file, start, end: start + 1 }, "strings are inside each other 16 deep; give the inner ones names with `let`")
+        self.i = self.end
+        return .string
+    }
+    self.i += 1
+    while self.i < self.end {
+        match self.source.byte(self.i) {
+            '"' => {
+                self.i += 1
+                return .string
+            }
+            '\n' => return self.unclosed(mut d, start, .string)
+            _ => { let _ = self.skip_string_piece(mut d) }
+        }
+    }
+    self.unclosed(mut d, start, .string)
+}
+
+/// One character, escape or whole interpolation. False if the interpolation never closes.
+pub fn Lexer.skip_string_piece(mut self, mut d: diag.Diags) !alloc -> bool {
+    if self.source.byte(self.i) == '\\' { self.i = min(self.i + 2, self.end) }
+    else if self.at("\${") {
+        self.i += 2
+        let depth = 1
+        while self.i < self.end && depth > 0 {
+            match self.source.byte(self.i) {
+                '{' => {
+                    depth += 1
+                    self.i += 1
+                }
+                '}' => {
+                    depth -= 1
+                    self.i += 1
+                }
+                '"' => { let _ = self.string(mut d) }
+                '\n' => return false
+                '\'' => self.i += byte_at(self.source[self.i..self.end]).map(|b| b.len) ?? 1
+                _ => self.i += 1
+            }
+        }
+        return depth == 0
+    } else { self.i += 1 }
+    true
+}
+
+test "byte literals and nested strings" {
+    assert_eq(byte_at("'\\n'"), .some(Byte { value: 10, len: 4 }))
+    let s = "\"\${\"x\"}\""
+    let d = diag.Diags {}
+    let l = Lexer { source: s, file: 0, end: s.len() }
+    assert_eq(l.run(mut d).tokens.len(), 2)
+}

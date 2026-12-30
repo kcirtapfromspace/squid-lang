@@ -1,0 +1,93 @@
+//! Compiler diagnostics as source excerpts or newline-delimited JSON.
+import "std/json" as js
+import "./diag"
+import "./tree"
+
+fn line_text(d: diag.Diags, file: i64, line: i64) -> str {
+    let f = d.files[file]
+    let start = f.line_starts[line - 1]
+    f.source[start..f.source.find_from("\n", start) ?? f.source.len()]
+}
+
+// A byte limit may fall in the middle of a UTF-8 character.
+fn boundary(s: str, i: i64) -> i64 {
+    let n = i
+    while n > 0 && n < s.len() && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    n
+}
+
+fn snippet(d: diag.Diags, span: tree.Span) !alloc -> str {
+    let p = d.pos(span.file, span.start)
+    let e = d.pos(span.file, span.end)
+    let whole = line_text(d, span.file, p.line)
+    let from = if whole.len() > 200 { boundary(whole, max(0, min(p.col - 1, whole.len()) - 60)) } else { 0 }
+    let line = whole[from..boundary(whole, min(whole.len(), from + 200))]
+    let out = "${"${p.line}".pad_start(5," ")} | ${line}\n      | "
+    let offset = p.col - 1 - from
+    for i in 0..offset { out += if i < line.len() && line.byte(i) == '\t' { "\t" } else { " " } }
+    let width = if e.line == p.line { e.col - p.col } else { whole.len() + 1 - min(whole.len(), p.col) }
+    out += "^".repeat(min(max(1, width), max(0, 200 - offset)))
+    out + "\n"
+}
+
+fn severity(x: diag.Diag) -> str { if x.warning { "warning" } else { "error" } }
+fn location(d: diag.Diags, s: tree.Span) !alloc -> str {
+    let p = d.pos(s.file, s.start)
+    "${d.files[s.file].path}:${p.line}:${p.col}"
+}
+
+fn trim_fix(s: str) -> str {
+    let a = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\n') { a += 1 }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\n') { b -= 1 }
+    s[a..b]
+}
+
+pub fn text(d: diag.Diags) !alloc -> str {
+    let out = ""
+    for x in d.list {
+        out += "${location(d,x.span)}: ${severity(x)}: ${x.message} [${x.code}]\n"
+        out += snippet(d, x.span)
+        for n in x.notes {
+            out += "      = ${n.text}"
+            if let .some(s) = n.span { out += " (${location(d,s)})" }
+            out += "\n"
+        }
+        if let .some(f) = x.fix {
+            if f.text.len() > 0 { out += "      = `squidc fix` writes: ${trim_fix(f.text)}\n" } else { out += "      = `squidc fix` removes this\n" }
+        }
+    }
+    out
+}
+
+struct JsonSpan { file: str, line: i64, col: i64, end_line: i64, end_col: i64, start: i64, end: i64 }
+fn json_span(d: diag.Diags, s: tree.Span) !alloc -> str {
+    let a = d.pos(s.file, s.start)
+    let b = d.pos(s.file, s.end)
+    js.encode(JsonSpan { file: d.files[s.file].path, line: a.line, col: a.col, end_line: b.line, end_col: b.col, start: s.start, end: s.end })
+}
+
+pub fn json(d: diag.Diags) !alloc -> str {
+    let out = ""
+    for x in d.list {
+        out += "{\"version\":1,\"severity\":\"${severity(x)}\",\"code\":${js.encode(x.code)},\"message\":${js.encode(x.message)},\"span\":${json_span(d,x.span)},\"notes\":["
+        for i, n in x.notes {
+            if i > 0 { out += "," }
+            out += "{\"text\":${js.encode(n.text)}"
+            if let .some(s) = n.span { out += ",\"span\":${json_span(d,s)}" }
+            out += "}"
+        }
+        out += "]"
+        if let .some(f) = x.fix { out += ",\"fix\":{\"span\":${json_span(d,f.span)},\"text\":${js.encode(f.text)}}" }
+        out += "}\n"
+    }
+    out
+}
+
+test "tab before an empty span" {
+    let d = diag.Diags { files: [diag.File { path: "a", source: "\tx", line_starts: [0] }] }
+    d.err("X", tree.Span { start: 1, end: 1 }, "bad")
+    assert_eq(text(d), "a:1:2: error: bad [X]\n    1 | \tx\n      | \t^\n")
+    assert(json(d).contains("\"col\":2,\"end_line\":1,\"end_col\":2"))
+}

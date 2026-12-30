@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Run from the repository root after zig build.
+
+python3 tests/self.py                         # pack, compare, bootstrap, run suites
+python3 tests/self.py stage1                  # build tmp/self/stage1 only
+python3 tests/self.py compare --mode json --match tests/errors
+python3 tests/self.py proof                   # compare stage 2 and 3 C
+python3 tests/self.py suites --suite run      # build stage 2 and use it
+
+For a manual build, run squidc run self/pack.sq then squidc build self.
+Generated self/src/library.sq is local to this checkout. Never commit it.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = Path("tmp/self")
+SELF = Path("self")
+MODES = {"json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
+SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "http_stress", "ws", "postgres")
+
+
+class Failure(Exception):
+    pass
+
+
+def run(*args, timeout=180, **kwargs):
+    return subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+
+
+def require(result, label):
+    if result.returncode:
+        detail = (result.stdout + result.stderr).decode(errors="replace")
+        raise Failure(f"{label} failed (exit {result.returncode})\n{detail[:2000]}")
+
+
+def build(compiler, stage):
+    target = (WORK / f"stage{stage}").resolve()
+    args = [compiler, "build", SELF, "-o", target]
+    # Never satisfy a bootstrap build from another stage's cached executable.
+    cache = (WORK / f"cache-{stage}").resolve()
+    result = run(*args, env=dict(os.environ, SQUID_CACHE=str(cache)))
+    require(result, f"stage {stage} build")
+    version = run(target, "version")
+    if version.returncode or not version.stdout.startswith(b"squidc "):
+        raise Failure(f"stage {stage} did not identify itself as squidc. Check for unfinished compiler modules.")
+    print(f"stage {stage} built at {target.relative_to(ROOT)}", flush=True)
+    return target
+
+
+# Each probe calls the module from a program with a main. Core is implicit.
+PROBES = {
+    "bytes": "hex([])", "cli": 'Parser { usage: "" }', "core": 'error("")',
+    "csv": 'parse("")', "env": "args()", "fs": 'open("")', "gzip": "compress([])",
+    "hash": "sha256([])", "html": 'escape("")', "http": 'get("")', "io": "read_line()",
+    "json": 'parse("")', "log": 'info("")', "math": "hypot(1.0, 2.0)",
+    "net": 'connect("", 0, 0.0)', "path": 'name("")', "postgres": 'open("")',
+    "proc": 'run(["true"])', "proto": "Writer.new()", "rand": "bytes(1)",
+    "regex": 'compile("")', "sqlite": "memory()", "task": "cores()", "time": "now()",
+    "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
+}
+
+
+def programs(ref, folder, match):
+    paths = set()
+    for root in map(Path, ("examples", "tests", "site", "self")):
+        for p in root.rglob("*"):
+            if p.is_file() and not any(part.startswith(".") for part in p.parts):
+                if p.suffix == ".sq":
+                    paths.add(p)
+                elif p.name == "squid.toml":
+                    paths.add(p.parent)
+    cases = {str(p): p for p in sorted(paths)}
+    for module in sorted(Path("compiler/lib/std").glob("*.sq")):
+        name = module.stem
+        label = f"std/{name}"
+        if match and match not in label:
+            continue
+        if name not in PROBES:
+            raise Failure(f"add a probe for {label}")
+        file = folder / module.name
+        head = "" if name == "core" else f'import "{label}"\n'
+        call = (name + "." if head else "") + PROBES[name]
+        file.write_text(f"{head}fn main() {{ let _ = {call} }}\n")
+        require(run(ref, "fix", file), label)
+        cases[label] = file
+    return [(label, p) for label, p in cases.items() if match in label]
+
+
+def difference(a, b):
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    line = a.count(b"\n", 0, i) + 1
+    return f"byte {i}, line {line}: {a[i:i+70]!r} != {b[i:i+70]!r}"
+
+
+def compare(ref, stage, options):
+    modes = options.mode or list(MODES)
+    with tempfile.TemporaryDirectory(dir=WORK) as temp:
+        folder = Path(temp)
+        cases = programs(ref, folder, options.match)
+        if not cases:
+            raise Failure("no programs matched")
+
+        def one(item):
+            number, (name, file) = item
+            output = folder / f"{number}.c"
+            failed = set()
+            emitted = False
+            for mode in modes:
+                args = [*MODES[mode], file]
+                if mode == "c":
+                    args.extend(["-o", output])
+                results = []
+                try:
+                    for compiler in (ref, stage):
+                        output.unlink(missing_ok=True)
+                        p = run(compiler, *args)
+                        data = output.read_bytes() if output.exists() else None
+                        if mode == "c" and compiler == ref:
+                            emitted = data is not None
+                        if p.returncode not in (0, 1, 2) or (mode == "c" and not p.returncode and data is None):
+                            raise Failure(f"{compiler} exit {p.returncode}, {p.stderr[:140]!r}, C present={data is not None}")
+                        results.append((p.stdout, p.stderr, p.returncode, data))
+                    for field, a, b in zip(("stdout", "stderr", "status", "C"), *results):
+                        if a != b:
+                            if isinstance(a, bytes) and isinstance(b, bytes):
+                                detail = difference(a, b)
+                            elif field == "C":
+                                detail = f"present {a is not None} != {b is not None}"
+                            else:
+                                detail = f"{a} != {b}"
+                            raise Failure(f"{field} {detail}")
+                except (Failure, OSError, subprocess.TimeoutExpired) as e:
+                    print(f"FAIL {name} {mode}: {e}", flush=True)
+                    failed.add(mode)
+            return failed, emitted
+
+        with ThreadPoolExecutor(options.jobs) as pool:
+            results, emitted = zip(*pool.map(one, enumerate(cases)))
+        total = len(cases)
+        for mode in modes:
+            print(f"{mode}: {sum(mode not in r for r in results)}/{total} equal")
+        if "c" in modes:
+            same = sum(c and "c" not in r for r, c in zip(results, emitted))
+            print(f"C files: {same}/{sum(emitted)} equal among programs emitting C in the referee")
+        passed = results.count(set())
+        print(f"{passed}/{total} programs equal on all selected commands", flush=True)
+        return passed == total
+
+
+def emit(compiler, stage):
+    path = WORK / f"stage{stage}.c"
+    path.unlink(missing_ok=True)
+    require(run(compiler, "build", SELF, "--emit-c", "-o", path), f"stage {stage} C")
+    if not path.exists() or not path.stat().st_size:
+        raise Failure(f"missing stage {stage} C")
+    return path.read_bytes()
+
+
+def suites(compiler, options):
+    good = True
+    # Existing suites choose their own worker counts. Bound their thread pools
+    # here without modifying the suites in the other authors' checkouts.
+    runner = """
+import concurrent.futures as cf, runpy, sys
+pool = cf.ThreadPoolExecutor
+limit = int(sys.argv.pop(1))
+cf.ThreadPoolExecutor = lambda max_workers=None, **kw: pool(min(limit, max_workers or limit), **kw)
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    for name in options.suite or SUITES:
+        print(f"stage 2: tests/{name}.py", flush=True)
+        result = subprocess.run([sys.executable, "-c", runner, str(options.jobs), f"tests/{name}.py"],
+                                env=dict(os.environ, SQUIDC=str(compiler)))
+        good &= result.returncode == 0
+    return good
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("part", nargs="?", choices=["all", "stage1", "compare", "proof", "suites"], default="all")
+    parser.add_argument("--match", default="", help="substring of the program path or std/NAME")
+    parser.add_argument("--mode", action="append", choices=MODES)
+    parser.add_argument("--suite", action="append", choices=SUITES)
+    parser.add_argument("-j", "--jobs", type=int, choices=range(1, 5), default=4)
+    parser.add_argument("--ref", default=os.environ.get("SQUIDC", "zig-out/bin/squidc"))
+    options = parser.parse_args()
+    os.chdir(ROOT)
+    WORK.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TMPDIR=str(WORK.resolve()), SQUID_CACHE=str(WORK.resolve() / "cache"))
+    ref = options.ref
+    require(run(ref, "run", "self/pack.sq"), "packing the library")
+    missing = [name for name in ("parser", "report", "format", "codegen")
+               if not (SELF / "src" / f"{name}.sq").exists()]
+    if not re.search(r"^pub fn Sema\.run\(", (SELF / "src/sema.sq").read_text(), re.M):
+        missing.append("Sema.run")
+    if missing:
+        raise Failure("stage 1 needs " + ", ".join(missing))
+    first = build(ref, 1)
+    ok = True
+    if options.part in ("all", "compare"):
+        ok = compare(ref, first, options)
+    if options.part in ("all", "proof", "suites"):
+        second = build(first, 2)
+        if options.part != "suites":
+            a = emit(first, 2)
+            b = emit(second, 3)
+            if a != b:
+                raise Failure("stage 2 and 3 C differ at " + difference(a, b))
+            build(second, 3)
+            print(f"stage 2 and 3 C identical ({len(a)} bytes)")
+        if options.part != "proof":
+            ok &= suites(second, options)
+    return int(not ok)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (Failure, OSError, subprocess.TimeoutExpired) as exc:
+        sys.exit(f"self: {exc}")

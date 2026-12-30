@@ -1633,8 +1633,7 @@ fn Ctx.lambda(mut self, l: tree.Lambda, want: i64, span: tree.Span) !alloc !pani
         // the first time, like a `return .err(...)` above the first `.ok(...)`, is clear now.
         let full = if body.ty == NEVER || body.ty == ERR { f.ret } else { self.merged(body.ty, f.ret) }
         if (ret == HOLE || !self.s.types.mentions(full, .hole)) && full != ERR && full != NEVER {
-            self.s.diags.list.truncate(had)
-            self.s.diags.errors = errors
+            self.s.diags.rewind(had, errors)
             let effects = if let .some(g) = asked { g.effects } else { types.ANY }
             return self.lambda(l, self.s.types.get(.func(types.FnKind { params, effects, ret: full })), span)
         }

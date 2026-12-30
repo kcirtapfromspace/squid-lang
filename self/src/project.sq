@@ -1,0 +1,224 @@
+//! Files of a program, its dependencies and the embedded standard library.
+import "std/env"
+import "std/fs"
+import "std/path"
+import "./diag"
+import "./library"
+import "./manifest"
+import "./parser"
+import "./sema"
+import "./tree"
+
+// In the order used in diagnostics. Core is implicit.
+pub const LIBS = [
+    "fs", "env", "proc", "io", "time", "math", "rand", "path", "bytes", "hash", "log", "gzip", "json",
+    "csv", "toml", "proto", "url", "regex", "net", "http", "ws", "sqlite", "postgres", "task", "html", "cli",
+]
+
+pub struct Project {
+    diags: diag.Diags = diag.Diags {}
+    cache: str
+    packages: Vec(sema.Package) = []
+    manifests: Vec(manifest.Manifest) = []
+    modules: Vec(sema.Module) = []
+    by_path: HashMap(str, i64) = HashMap.new()
+    cwd: str
+    lock: HashMap(str, str) = HashMap.new()
+    root: i64 = 0
+}
+
+pub fn init(cache: str) !alloc !panic !proc !fs -> Project {
+    let p = Project { cache, cwd: env.cwd() ?? "" }
+    p.packages.push(sema.Package { name: "std", dir: "", is_trusted: true, is_std: true })
+    p.manifests.push(manifest.Manifest {})
+    let _ = p.add("std/core", "std/core.sq", library.std("core.sq").unwrap(), 0, true)
+    p
+}
+
+fn read(file: str) !alloc !fs -> Option(Vec(u8)) {
+    let .ok(f) = fs.open(file) else { return .none }
+    let .ok(bytes) = f.read((16 << 20) + 1) else { return .none }
+    .some(bytes)
+}
+
+pub fn Project.short(self, file: str) !alloc -> str {
+    if self.cwd.len() > 1 { return file.strip_prefix(self.cwd + "/") ?? file }
+    file
+}
+
+pub fn find_root(dir: str) !alloc !fs -> Option(str) {
+    let at = Option.some(dir)
+    while let .some(d) = at {
+        if fs.exists(join(d, "squid.toml")) { return .some(d) }
+        at = path.parent(d)
+    }
+    .none
+}
+
+pub fn join(dir: str, file: str) !alloc -> str { path.normalize(path.join(dir, file)) }
+
+pub fn Project.open_package(mut self, dir: str, name: Option(str)) !alloc !fs -> i64 {
+    for i, k in self.packages { if i > 0 && k.dir == dir { return i } }
+    let m = manifest.Manifest {}
+    let file_path = join(dir, "squid.toml")
+    if let .some(bytes) = read(file_path) && bytes.len() <= 16 << 20 {
+        let src = str.from_utf8_lossy(bytes)
+        let shown = self.short(file_path)
+        let file = self.add_file(shown, src)
+        match manifest.parse(src) {
+            .ok(parsed) => { m = parsed }
+            .err(f) => {
+                let starts = self.diags.files[file].line_starts
+                let start = starts[min(f.line, starts.len()) - 1]
+                self.diags.err("PKG_MANIFEST", tree.Span { file, start, end: start }, f.message)
+            }
+        }
+    }
+    let id = self.packages.len()
+    if id == 1 { self.read_lock(fs.read_text(join(dir, "squid.lock")) ?? "") }
+    let given = name ?? m.name
+    // Only the program's own manifest gives rights.
+    let grant = if id == 1 { manifest.Dep { name: given, is_trusted: true } }
+    else { self.manifests[1].dep(given) ?? manifest.Dep { name: given } }
+    let own = id == 1 && dir.ends_with("/lib/std")
+    self.packages.push(sema.Package { name: given, dir, is_trusted: grant.is_trusted, allowed: grant.effects, is_std: own })
+    self.manifests.push(m)
+    id
+}
+
+fn Project.read_lock(mut self, text: str) !alloc {
+    for line in text.split("\n") {
+        if line.starts_with("#") { continue }
+        if let [_, git, rev, commit, ..] = line.split(" ").filter(|x| x != "") {
+            self.lock["${git} ${rev}"] = commit
+        }
+    }
+}
+
+fn Project.add_file(mut self, shown: str, source: str) !alloc -> i64 {
+    self.diags.files.push(diag.File { path: shown, source, line_starts: diag.line_starts(source) })
+    self.diags.files.len() - 1
+}
+
+fn Project.add(mut self, name: str, file_path: str, source: str, package: i64, valid: bool) !alloc !fs !panic -> i64 {
+    let shown = self.short(file_path)
+    let file = self.add_file(shown, source)
+    let id = self.modules.len()
+    self.by_path[file_path] = id
+    self.modules.push(sema.Module { file, package, name, ast: tree.Module {} })
+    if !valid {
+        self.diags.err("LEX_UTF8", tree.Span { file }, "this file is not UTF-8 text")
+        return id
+    }
+    if source.len() > 16 << 20 {
+        self.diags.err("LEX_TOO_LONG", tree.Span { file }, "a file can have 16 MB at most")
+        return id
+    }
+    let ast = parser.parse(mut self.diags, file)
+    self.modules[id].ast = ast
+    for im in ast.imports {
+        let .some(target) = self.import_module(id, im) else { continue }
+        if self.modules[id].imports.contains(im.name.text) {
+            self.diags.err("NAM_DUPLICATE", im.span, "there already is an import called `${im.name.text}`; write `import \"${im.path}\" as another_name`")
+            continue
+        }
+        self.modules[id].imports[im.name.text] = sema.Import { module: target, span: im.span }
+    }
+    id
+}
+
+pub fn Project.load(mut self, file: str, package: i64) !alloc !fs !panic -> Option(i64) {
+    if let .some(id) = self.by_path.get(file) { return .some(id) }
+    let bytes = read(file)?
+    let source = str.from_utf8(bytes)
+    let dir = self.packages[package].dir
+    let name = if file.starts_with(dir) && file.len() > dir.len() { file[dir.len() + 1..] } else { path.name(file) }
+    name = name.strip_suffix(".sq") ?? name
+    name = name.strip_prefix("src/") ?? name
+    if self.packages[package].is_std { name = "std/" + name }
+    .some(self.add(name, file, source ?? str.from_utf8_lossy(bytes), package, source.is_some()))
+}
+
+fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic -> Option(i64) {
+    let package = self.modules[from].package
+    if let .some(lib) = im.path.strip_prefix("std/") {
+        if !LIBS.contains(lib) {
+            self.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `${lib}`; it has ${LIBS.join(", ")}")
+            return .none
+        }
+        if self.packages.len() > 1 && self.packages[1].is_std {
+            let file = join(self.packages[1].dir, lib + ".sq")
+            if let .some(id) = self.load(file, 1) { return .some(id) }
+        }
+        let file = im.path + ".sq"
+        if let .some(id) = self.by_path.get(file) { return .some(id) }
+        return .some(self.add(im.path, file, library.std(lib + ".sq")?, 0, true))
+    }
+    if package == 0 { return .none }
+    let here = path.parent(self.absolute(from)) ?? "/"
+    if im.path.starts_with("./") || im.path.starts_with("../") {
+        let file = join(here, if im.path.ends_with(".sq") { im.path } else { im.path + ".sq" })
+        if !file.starts_with(self.packages[package].dir) {
+            self.diags.err("IMP_OUTSIDE", im.path_span, "this file is outside the package; make it a package of its own and add it to squid.toml")
+            return .none
+        }
+        return self.required(file, package, im.path_span)
+    }
+    let cut = im.path.find("/") ?? im.path.len()
+    let name = im.path[..cut]
+    let .some(dep) = self.manifests[package].dep(name) else {
+        let local = fs.exists(join(here, im.path + ".sq"))
+        if local || LIBS.contains(im.path) {
+            let text = if local { "\"./${im.path}\"" } else { "\"std/${im.path}\"" }
+            let message = if local { "a file next to this one is" } else { "the standard library's is" }
+            self.diags.add(diag.Diag { code: "IMP_NOT_FOUND", span: im.path_span, message: "${message} `${text}`", fix: .some(diag.Fix { span: im.path_span, text }) })
+        } else {
+            self.diags.err("IMP_NOT_FOUND", im.path_span, "squid.toml has no dependency `${name}`; add it with `squidc add ${name} --path DIR` or `--git URL --rev TAG`")
+        }
+        return .none
+    }
+    let dir = if let .some(x) = dep.path { join(self.packages[package].dir, x) } else { self.git_dir(dep) ?? "/nowhere" }
+    if !fs.exists(join(dir, "squid.toml")) {
+        if dep.git.is_some() {
+            self.diags.err("PKG_NOT_FETCHED", im.path_span, "`${name}` is not here yet; run `squidc fetch`")
+        } else { self.diags.err("PKG_NOT_FOUND", im.path_span, "there is no package in ${self.short(dir)}") }
+        return .none
+    }
+    let id = self.open_package(dir, .some(name))
+    let file = if cut == im.path.len() { join(dir, self.manifests[id].lib) } else { join(join(dir, "src"), im.path[cut + 1..] + ".sq") }
+    self.required(file, id, im.path_span)
+}
+
+fn Project.required(mut self, file: str, package: i64, span: tree.Span) !alloc !fs !panic -> Option(i64) {
+    let id = self.load(file, package)
+    if id.is_none() { self.diags.err("IMP_NOT_FOUND", span, "there is no ${self.short(file)}") }
+    id
+}
+
+fn Project.absolute(self, module: i64) !panic -> str {
+    for file, id in self.by_path { if id == module { return file } }
+    panic("missing module path")
+}
+
+pub fn Project.git_dir(self, dep: manifest.Dep) !alloc -> Option(str) {
+    let commit = self.lock.get("${dep.git?} ${dep.rev?}")?
+    .some(join(self.cache, "git/${dep.name}-${commit}"))
+}
+
+test "lock pins an address and revision" {
+    let p = Project { cwd: "/work", cache: "/cache" }
+    p.read_lock("# comment\nfoo  url v1 abc\n")
+    assert_eq(p.git_dir(manifest.Dep { name: "foo", git: .some("url"), rev: .some("v1") }), .some("/cache/git/foo-abc"))
+    assert_eq(p.short(join("/work/src", "../lib.sq")), "lib.sq")
+}
+
+test "a standard module is loaded once, even through another module" {
+    let p = init("")
+    let span = tree.Span {}
+    let name = tree.Name { text: "fs", span }
+    let im = tree.Import { path: "std/fs", path_span: span, name, span }
+    let id = p.import_module(0, im).unwrap()
+    assert_eq(p.import_module(id, im), .some(id))
+    assert_eq(p.modules[id].name, "std/fs")
+    assert_eq(p.diags.files[p.modules[id].file].source, library.std("fs.sq").unwrap())
+}

@@ -1,0 +1,670 @@
+//! The squidc command.
+import "std/env"
+import "std/fs"
+import "std/path"
+import "std/proc"
+import "./codegen"
+import "./diag"
+import "./format"
+import "./library"
+import "./manifest"
+import "./parser"
+import "./project"
+import "./report" as diagnostics
+import "./sema"
+
+const VERSION = "1.0.0-dev"
+const USAGE = """
+    squidc ${VERSION}: the Squid compiler
+
+      squidc new NAME               start a project
+      squidc check [PATH]           look for mistakes          --json for one JSON object a line
+      squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
+      squidc test [PATH]            run the tests              --filter TEXT for some of them
+      squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+      squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
+      squidc fmt [PATHS]            lay the code out           --check only says which files differ
+      squidc fix [PATH]             apply the fixes that `check` suggests
+      squidc doc std/NAME [ITEM]    what a module offers       also ./file.sq; alone it lists the modules
+      squidc guide                  the language on one page
+      squidc lsp                    the language server for editors
+      squidc add NAME --path DIR    use a package              or --git URL --rev TAG
+      squidc fetch                  download the git packages
+      squidc version
+
+    PATH is a .sq file or a folder with a squid.toml. Without one, it is the project you are in.
+    """
+
+struct App {
+    paths: Vec(str) = []
+    check: bool = false
+    json: bool = false
+    emit_c: bool = false
+    release: bool = false
+    out: Option(str) = .none
+    filter: Option(str) = .none
+    sanitize: bool = false
+    dep_path: Option(str) = .none
+    dep_git: Option(str) = .none
+    dep_rev: Option(str) = .none
+    rest: Vec(str) = []
+}
+
+extern fn exit(status: i32) !ffi from "c"
+
+fn stop(status: i32) !ffi !panic -> never {
+    exit(status)
+    panic("exit returned")
+}
+
+fn fatal(message: str) !alloc !io !ffi !panic -> never {
+    eprint("squidc: " + message)
+    stop(2)
+}
+
+fn reason(e: fs.FsError) -> str {
+    match e.kind {
+        .not_found => "FileNotFound"
+        .denied => "AccessDenied"
+        .exists => "PathAlreadyExists"
+        .not_empty => "DirNotEmpty"
+        .is_directory => "IsDir"
+        .not_directory => "NotDir"
+        .not_text => "InvalidUtf8"
+        .other(x) => x
+    }
+}
+
+fn ensure(result: Result(unit, fs.FsError)) !alloc !io !ffi !panic {
+    if let .err(e) = result { fatal(reason(e)) }
+}
+
+fn make_dir(dir: str) !alloc !fs !io !ffi !panic {
+    if let .err(e) = fs.make_dir(dir) { fatal("cannot make ${dir}: ${reason(e)}") }
+}
+
+fn macos() !alloc !fs -> bool { fs.exists("/System/Library/CoreServices") }
+
+fn cache_dir() !alloc !proc !fs -> str {
+    if let .some(x) = env.get("SQUID_CACHE") { return x }
+    let home = env.home() ?? "/tmp"
+    if macos() { return path.join(home, "Library/Caches/squid") }
+    if let .some(x) = env.get("XDG_CACHE_HOME") { return path.join(x, "squid") }
+    path.join(home, ".cache/squid")
+}
+
+struct Program { p: project.Project, s: sema.Sema }
+
+fn App.front(self, tests: bool) !alloc !fs !io !panic !proc !ffi -> Program {
+    let f = self.analyse(tests)
+    self.report(mut f.s.diags)
+    f
+}
+
+fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io !ffi -> Program {
+    let p = project.init(cache_dir())
+    self.locate(mut p, tests)
+    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
+    // Give the checker sole ownership of the tables it changes.
+    p.diags = diag.Diags {}
+    p.modules = []
+    if s.diags.errors == 0 { s.run() }
+    Program { p, s }
+}
+
+fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !ffi {
+    let arg = self.paths.first()
+    let given = project.join(p.cwd, arg ?? ".")
+    if !fs.exists(given) { fatal("there is no ${arg ?? "."}") }
+    if !fs.is_dir(given) {
+        let dir = path.parent(given) ?? "/"
+        let pkg = p.open_package(project.find_root(dir) ?? dir, .none)
+        let .some(id) = p.load(given, pkg) else { fatal("cannot read ${given}") }
+        p.root = id
+        return
+    }
+    let .some(dir) = project.find_root(given) else {
+        fatal("there is no squid.toml in ${arg ?? "this folder"} or above it; name a .sq file, or start a project with `squidc new NAME`")
+    }
+    let pkg = p.open_package(dir, .none)
+    let m = p.manifests[pkg]
+    for e in [m.entry, m.lib] {
+        if let .some(id) = p.load(project.join(dir, e), pkg) {
+            p.root = id
+            break
+        }
+    }
+    if p.root == 0 && p.diags.errors == 0 { fatal("the project has neither ${m.entry} nor ${m.lib}") }
+    if !tests { return }
+    for sub in ["src", "tests"] {
+        let base = project.join(dir, sub)
+        for file in fs.walk(base) ?? [] {
+            if file.ends_with(".sq") {
+                let full = project.join(base, file)
+                if fs.is_file(full) && fs.read_link(full).is_err() { let _ = p.load(full, pkg) }
+            }
+        }
+    }
+}
+
+fn App.report(self, mut d: diag.Diags) !alloc !io !ffi !panic {
+    d.sort()
+    if self.json { write(diagnostics.json(d)) }
+    else {
+        let text = diagnostics.text(d)
+        if text != "" { eprint(text.strip_suffix("\n") ?? text) }
+        if d.errors > 0 { eprint("${d.errors} error${if d.errors == 1 { "" } else { "s" }}") }
+    }
+    if d.errors > 0 { stop(1) }
+}
+
+struct C { code: str, libs: Vec(str) }
+
+fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
+    let out = codegen.generate(mut s, options)
+    let libs = out.libs
+    let code = library.runtime("squid.h").unwrap() + no_include(library.runtime("squid.c").unwrap())
+    if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    for m in s.modules {
+        let .some(name) = m.name.strip_prefix("std/") else { continue }
+        if !project.LIBS.contains(name) { continue }
+        let .some(c) = library.runtime(name + ".c") else { continue }
+        if c.starts_with("// link: ") {
+            libs.extend(c[9..c.find("\n") ?? c.len()].split(" ").filter(|x| x != ""))
+        }
+        code += no_include(c)
+    }
+    code += out.code
+    C { code, libs }
+}
+
+fn no_include(c: str) -> str {
+    let line = "#include \"squid.h\"\n"
+    if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
+}
+
+// Zig's std.hash.Wyhash, so both compilers can use the same cache.
+// Form the high half of a 64 by 64 product from four 32 by 32 products.
+fn high(a: u64, b: u64) -> u64 {
+    let mask: u64 = 0xffffffff
+    let x = a & mask
+    let y = b & mask
+    let u = a >> 32
+    let v = b >> 32
+    let mid = u * y + ((x * y) >> 32)
+    u * v + (mid >> 32) + (((mid & mask) + x * v) >> 32)
+}
+
+fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ high(a, b) }
+
+fn read_word(data: str, at: i64, count: i64) -> u64 {
+    let word: u64 = 0
+    for i in 0..count { word = (word << 8) | data.byte(at + count - 1 - i).to_u64() }
+    word
+}
+
+fn wyhash(seed: u64, data: str) !alloc -> str {
+    let k0: u64 = 0xa0761d6478bd642f
+    let k1: u64 = 0xe7037ed1a0b428db
+    let k2: u64 = 0x8ebc6af09c88c6e3
+    let k3: u64 = 0x589965cc75374cc3
+    let state = seed ^ mix(seed ^ k0, k1)
+    let n = data.len()
+    let a: u64 = 0
+    let b: u64 = 0
+    if n <= 16 {
+        if n >= 4 {
+            let q = (n >> 3) << 2
+            a = (read_word(data, 0, 4) << 32) | read_word(data, q, 4)
+            b = (read_word(data, n - 4, 4) << 32) | read_word(data, n - 4 - q, 4)
+        } else if n > 0 {
+            a = (data.byte(0).to_u64() << 16) | (data.byte(n / 2).to_u64() << 8) | data.byte(n - 1).to_u64()
+        }
+    } else {
+        let i = 0
+        let second = state
+        let third = state
+        while i + 48 < n {
+            state = mix(read_word(data, i, 8) ^ k1, read_word(data, i + 8, 8) ^ state)
+            second = mix(read_word(data, i + 16, 8) ^ k2, read_word(data, i + 24, 8) ^ second)
+            third = mix(read_word(data, i + 32, 8) ^ k3, read_word(data, i + 40, 8) ^ third)
+            i += 48
+        }
+        state = state ^ second ^ third
+        while i + 16 < n {
+            state = mix(read_word(data, i, 8) ^ k1, read_word(data, i + 8, 8) ^ state)
+            i += 16
+        }
+        a = read_word(data, n - 16, 8)
+        b = read_word(data, n - 8, 8)
+    }
+    a = a ^ k1
+    b = b ^ state
+    mix(a.wrapping_mul(b) ^ k0 ^ n.to_u64(), high(a, b) ^ k1).to_hex().pad_start(16, "0")
+}
+
+test "cache keys agree with Zig" {
+    assert_eq(wyhash(0, ""), "0409638ee2bde459")
+    assert_eq(wyhash(2, "abc"), "32dd92e4b2915153")
+    assert_eq(wyhash(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "ff42329b90e50d58")
+}
+
+fn App.compile(self, mut f: Program, options: codegen.Options) !alloc !ffi !fs !io !panic !proc -> str {
+    let c = c_code(mut f.s, options)
+    let cc = env.get("SQUID_CC") ?? "cc"
+    let flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread"]
+    if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
+    if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
+    let root = f.s.modules[f.s.root]
+    let id = wyhash(1, project.join(f.s.packages[root.package].dir, root.name))
+    let tag = if options.tests { "-test" } else if self.release { "-release" } else { "" }
+    let dir = project.join(f.p.cache, "build/${path.name(root.name)}-${id}${tag}")
+    make_dir(dir)
+    let source = path.join(dir, "main.c")
+    let bin = path.join(dir, "program")
+    let key_path = path.join(dir, "key")
+    let nul = str.from_utf8_lossy([0])
+    let key = wyhash(2, flags.join(nul) + nul + c.code)
+    if (fs.read_text(key_path) ?? "") == key && fs.exists(bin) { return bin }
+    let _ = fs.remove(key_path)
+    ensure(fs.write_text(source, c.code))
+    // Build aside, so a program already running stays whole.
+    let fresh = bin + ".new"
+    flags.extend(["-o", fresh, source, "-lm"])
+    for lib in c.libs {
+        if lib == "pq" && let .some(base) = pq_lib_dir() {
+            flags.push("-L" + base)
+            if !macos() { flags.push("-Wl,-rpath," + base) }
+        }
+        flags.push("-l" + lib)
+    }
+    let r = match proc.run(flags) {
+        .ok(result) => result
+        .err(e) => fatal("cannot run the C compiler `${cc}`: ${process_error(e)}; set SQUID_CC to another one")
+    }
+    if r.code != 0 {
+        let stderr = str.from_utf8_lossy(r.err)
+        let hint = missing_lib_hint(c.libs, stderr) ?? "the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in ${source}"
+        eprint("${stderr}\nsquidc: ${hint}")
+        stop(3)
+    }
+    ensure(fs.rename(fresh, bin))
+    ensure(fs.write_text(key_path, key))
+    bin
+}
+
+fn process_error(e: proc.ProcError) -> str {
+    match e.message {
+        "No such file or directory" => "FileNotFound"
+        "Permission denied" => "AccessDenied"
+        _ => e.message
+    }
+}
+
+fn pq_lib_dir() !alloc !fs !proc -> Option(str) {
+    if let .ok(r) = proc.run(["pg_config", "--libdir"]) && r.code == 0 {
+        let dir = r.text().trim()
+        if dir != "" { return .some(dir) }
+    }
+    for dir in ["/opt/homebrew/opt/libpq/lib", "/usr/local/opt/libpq/lib"] {
+        if fs.exists(dir) { return .some(dir) }
+    }
+    .none
+}
+
+fn missing_lib_hint(libs: Vec(str), stderr: str) !alloc -> Option(str) {
+    for lib in libs {
+        let hint = match lib {
+            "pq" => ["libpq", "libpq", "libpq", "libpq-dev"]
+            "curl" => ["curl/curl.h", "libcurl", "curl", "libcurl4-openssl-dev"]
+            "sqlite3" => ["sqlite3.h", "libsqlite3", "sqlite", "libsqlite3-dev"]
+            "z" => ["zlib.h", "zlib", "zlib", "zlib1g-dev"]
+            _ => continue
+        }
+        if stderr.contains("-l" + lib) || stderr.contains(hint[0]) || stderr.contains("library '${lib}'") {
+            return .some("${hint[1]} was not found; install it with `brew install ${hint[2]}` (macOS) or `apt install ${hint[3]}` (Debian/Ubuntu)")
+        }
+    }
+    .none
+}
+
+// Replace the compiler, preserving terminal, signals and exit status. Squid
+// passes a str to C as (bytes, length), the arguments strndup expects.
+extern fn strndup(text: str) !ffi -> u64 from "c"
+extern fn calloc(count: i64, size: i64) !ffi -> u64 from "c"
+extern fn memset(dest: u64, value: i32, size: i64) !ffi -> u64 from "c"
+extern fn execv(file: u64, argv: u64) !ffi -> i32 from "c"
+
+fn App.exec(self, bin: str) !alloc !ffi !io !panic !fs -> never {
+    let args = [bin]
+    args.extend(self.rest)
+    // Native 64-bit little-endian pointers, followed by a null pointer.
+    let argv = calloc(args.len() + 1, 8)
+    if argv == 0 { fatal("OutOfMemory") }
+    let file: u64 = 0
+    for i, arg in args {
+        let address = strndup(arg)
+        if address == 0 { fatal("OutOfMemory") }
+        if i == 0 { file = address }
+        for j in 0..8 {
+            let byte = (address >> (8 * j).to_u64()).wrap_u8()
+            let _ = memset(argv + (8 * i + j).to_u64(), byte.to_i32(), 1)
+        }
+    }
+    let _ = execv(file, argv)
+    if !fs.exists(bin) { fatal("cannot start the program: FileNotFound") }
+    fatal("cannot start the program: AccessDenied")
+}
+
+fn App.cmd_build(mut self) !alloc !ffi !fs !io !panic !proc {
+    self.release = true
+    let f = self.front(false)
+    let root = f.s.modules[f.s.root].name
+    if f.s.main.is_none() { fatal("there is no `main` in ${root}") }
+    let m = f.p.manifests[1]
+    let base = if m.name != "" { m.name } else { path.name(root) }
+    if self.emit_c {
+        let out = self.out ?? base + ".c"
+        let c = c_code(mut f.s, codegen.Options {})
+        if let .err(e) = fs.write_text(out, c.code) { cannot_write(out, e) }
+        return
+    }
+    let bin = self.compile(mut f, codegen.Options {})
+    let out = self.out ?? base
+    if self.out.is_none() && m.name != "" {
+        let dir = project.join(f.p.packages[1].dir, "build")
+        ensure(fs.make_dir(dir))
+        out = project.join(dir, base)
+    }
+    if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
+    ensure(fs.make_executable(out))
+    eprint(f.p.short(out))
+}
+
+fn cannot_write(out: str, e: fs.FsError) !alloc !ffi !fs !io !panic -> never {
+    let dir = path.parent(out) ?? "."
+    if !fs.exists(dir) { fatal("cannot write ${out}: there is no folder ${dir}") }
+    fatal("cannot write ${out}: ${reason(e)}")
+}
+
+fn App.cmd_run(self) !alloc !ffi !fs !io !panic !proc {
+    let f = self.front(false)
+    if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
+    self.exec(self.compile(mut f, codegen.Options {}))
+}
+
+fn App.cmd_test(self) !alloc !ffi !fs !io !panic !proc {
+    let f = self.front(true)
+    self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
+}
+
+fn App.sources(self) !alloc !ffi !fs !io !panic -> Vec(str) {
+    let out: Vec(str) = []
+    let given = if self.paths.is_empty() { ["."] } else { self.paths }
+    for g in given {
+        if !fs.exists(g) { fatal("there is no ${g}") }
+        if !fs.is_dir(g) {
+            out.push(g)
+            continue
+        }
+        let names = match fs.walk(g) {
+            .ok(files) => files
+            .err(e) => fatal(reason(e))
+        }
+        for file in names {
+            if file.ends_with(".sq") && !file.contains("/.") && !(file.starts_with(".") && file.contains("/")) {
+                let full = path.join(g, file)
+                if fs.is_file(full) && fs.read_link(full).is_err() { out.push(full) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn App.cmd_fmt(self) !alloc !ffi !fs !io !panic {
+    let bad = false
+    let d = diag.Diags {}
+    for file_path in self.sources() {
+        let src = match fs.read_text(file_path) {
+            .ok(text) => text
+            .err(e) => fatal(reason(e))
+        }
+        if src.len() > 16 << 20 { fatal("StreamTooLong") }
+        let file = d.files.len()
+        d.files.push(diag.File { path: file_path, source: src, line_starts: diag.line_starts(src) })
+        let before = d.errors
+        let _ = parser.parse(mut d, file)
+        if d.errors > before { continue }
+        let .ok(new) = format.format(src) else { continue }
+        if src == new { continue }
+        if self.check {
+            eprint(file_path)
+            bad = true
+        } else { ensure(fs.write_text(file_path, new)) }
+    }
+    self.report(mut d)
+    if bad { stop(1) }
+}
+
+fn App.cmd_fix(self) !alloc !ffi !fs !io !panic !proc {
+    let n = 0
+    let d = diag.Diags {}
+    for _ in 0..20 {
+        let f = self.analyse(true)
+        d = f.s.diags
+        d.sort()
+        let before = n
+        for file, id in f.p.by_path {
+            let m = f.s.modules[id]
+            if m.package != 1 { continue }
+            let src = d.files[m.file].source
+            let out = ""
+            let at = 0
+            for x in d.list {
+                if x.span.file != m.file { continue }
+                let .some(fix) = x.fix else { continue }
+                // Overlapping edits wait for the next round.
+                if fix.span.start < at { continue }
+                out += src[at..fix.span.start]
+                out += fix.text
+                at = fix.span.end
+                n += 1
+            }
+            if at == 0 && out == "" { continue }
+            out += src[at..]
+            ensure(fs.write_text(file, out))
+        }
+        if n == before { break }
+    }
+    if n > 0 { eprint("${n} fixed") }
+    self.report(mut d)
+}
+
+fn App.cmd_new(self) !alloc !ffi !fs !io !panic {
+    let .some(dir) = self.paths.first() else { fatal("name the project: `squidc new NAME`") }
+    let name = path.name(dir)
+    if fs.exists(dir) { fatal("${dir} is already there") }
+    make_dir(path.join(dir, "src"))
+    ensure(fs.write_text(path.join(dir, "squid.toml"), "[package]\nname = \"${name}\"\nversion = \"0.1.0\"\n"))
+    ensure(fs.write_text(path.join(dir, ".gitignore"), "/build/\n"))
+    ensure(fs.write_text(path.join(dir, "AGENTS.md"), "This project is written in Squid. `squidc guide` prints the language on one page, `squidc doc std/NAME`\na module of its library. After a change: `squidc fix`, `squidc fmt`, `squidc test`.\n"))
+    ensure(fs.write_text(path.join(dir, "src/main.sq"), """
+        fn greeting(name: str) !alloc -> str { "hello, \${name}" }
+
+        fn main() !io !alloc {
+            print(greeting("world"))
+        }
+
+        test "greeting" {
+            assert_eq(greeting("squid"), "hello, squid")
+        }
+        """))
+    eprint("${name} is ready: `cd ${dir} && squidc run`")
+}
+
+fn git(argv: Vec(str)) !alloc !ffi !io !panic !proc -> str {
+    let r = match proc.run(argv) {
+        .ok(result) => result
+        .err(e) => fatal("cannot run git: ${process_error(e)}")
+    }
+    if r.code != 0 {
+        let text = str.from_utf8_lossy(r.err)
+        while text.starts_with("\n") { text = text[1..] }
+        while text.ends_with("\n") { text = text[..text.len() - 1] }
+        fatal("git failed: " + text)
+    }
+    r.text().trim()
+}
+
+fn App.cmd_fetch(self) !alloc !ffi !fs !io !panic !proc {
+    let p = project.init(cache_dir())
+    let .some(dir) = project.find_root(project.join(p.cwd, self.paths.first() ?? ".")) else { fatal("there is no squid.toml here") }
+    let _ = p.open_package(dir, .none)
+    let lines = "# Written by `squidc fetch`. Keep it under version control.\n"
+    let i = 1
+    while i < p.packages.len() {
+        for d in p.manifests[i].deps {
+            if let .some(x) = d.path {
+                let base = project.join(p.packages[i].dir, x)
+                let _ = p.open_package(base, .some(d.name))
+                continue
+            }
+            let url = d.git.unwrap()
+            let rev = d.rev.unwrap()
+            for x in [url, rev] {
+                if x == "" || x.starts_with("-") || x.contains(" ") || x.contains("\n") || x.contains("\t") {
+                    fatal("`${x}` is not something git can fetch")
+                }
+            }
+            let key = "${url} ${rev}"
+            let at = p.git_dir(d)
+            if at.is_none() || !fs.exists(at.unwrap()) {
+                let base = project.join(p.cache, "git")
+                let tmp = project.join(base, "tmp-${d.name}")
+                ensure(fs.make_dir(base))
+                if d.name.contains("/") { fatal("invalid package name `${d.name}`") }
+                let _ = fs.remove_all(tmp)
+                let _ = git(["git", "clone", "--quiet", "--", url, tmp])
+                let _ = git(["git", "-C", tmp, "checkout", "--quiet", "--detach", p.lock.get(key) ?? rev])
+                let commit = git(["git", "-C", tmp, "rev-parse", "HEAD"])
+                p.lock[key] = commit
+                let final = p.git_dir(d).unwrap()
+                if !fs.exists(final) { ensure(fs.rename(tmp, final)) }
+                else { let _ = fs.remove_all(tmp) }
+                eprint("${d.name} ${rev} is ${commit[..12]}")
+            }
+            let line = "${d.name} ${key} ${p.lock[key]}\n"
+            if !lines.contains(line) { lines += line }
+            let base = p.git_dir(d).unwrap()
+            let _ = p.open_package(base, .some(d.name))
+        }
+        i += 1
+    }
+    self.report(mut p.diags)
+    ensure(fs.write_text(project.join(dir, "squid.lock"), lines))
+}
+
+fn App.cmd_add(mut self) !alloc !ffi !fs !io !panic !proc {
+    let .some(name) = self.paths.first() else { fatal("name the package: `squidc add NAME --path DIR`") }
+    let p = project.init(cache_dir())
+    let .some(dir) = project.find_root(p.cwd) else { fatal("there is no squid.toml here") }
+    let file = project.join(dir, "squid.toml")
+    let old = match fs.read_text(file) {
+        .ok(text) => text
+        .err(e) => fatal(reason(e))
+    }
+    if old.len() > 1 << 20 { fatal("StreamTooLong") }
+    let value = if let .some(x) = self.dep_path {
+        let base = project.join(p.cwd, x)
+        if !fs.exists(project.join(base, "squid.toml")) { fatal("there is no package in ${x}") }
+        "{ path = \"${path.relative(dir, base).unwrap()}\" }"
+    } else if let .some(x) = self.dep_git {
+        let .some(rev) = self.dep_rev else { fatal("say which version: `--rev TAG`") }
+        "{ git = \"${x}\", rev = \"${rev}\" }"
+    } else { fatal("say where it is: `--path DIR`, or `--git URL --rev TAG`") }
+    let line = "${name} = ${value}\n"
+    let m = match manifest.parse(old) {
+        .ok(parsed) => parsed
+        .err(f) => fatal("squid.toml, line ${f.line}: ${f.message}")
+    }
+    if m.dep(name).is_some() { fatal("`${name}` is already in squid.toml") }
+    let head = "[dependencies]\n"
+    let new = if let .some(i) = old.find(head) {
+        old[..i + head.len()] + line + old[i + head.len()..]
+    } else {
+        let n = old.len()
+        while n > 0 && old.byte(n - 1) == '\n' { n -= 1 }
+        old[..n] + "\n\n" + head + line
+    }
+    ensure(fs.write_text(file, new))
+    self.paths = []
+    if self.dep_git.is_some() { self.cmd_fetch() }
+}
+
+fn next_value(args: Vec(str), mut i: i64) !alloc !ffi !io !panic -> str {
+    if i >= args.len() { fatal("${args[i - 1]} needs a value") }
+    i += 1
+    args[i - 1]
+}
+
+fn App.flags(mut self, args: Vec(str)) !alloc !ffi !io !panic {
+    let i = 0
+    while i < args.len() {
+        let x = args[i]
+        i += 1
+        match x {
+            "--" => {
+                self.rest = args[i..]
+                return
+            }
+            "--json" => { self.json = true }
+            "--emit-c" => { self.emit_c = true }
+            "--release" => { self.release = true }
+            "--check" => { self.check = true }
+            "--sanitize" => { self.sanitize = true }
+            "-o" => { self.out = .some(next_value(args, mut i)) }
+            "--path" => { self.dep_path = .some(next_value(args, mut i)) }
+            "--git" => { self.dep_git = .some(next_value(args, mut i)) }
+            "--rev" => { self.dep_rev = .some(next_value(args, mut i)) }
+            "--folded" => { let _ = next_value(args, mut i) }
+            "--filter" => { self.filter = .some(next_value(args, mut i)) }
+            "--target" => {
+                let v = next_value(args, mut i)
+                if v == "wasm" || v == "web" { fatal("this compiler does not support --target ${v} yet") }
+                if v != "native" { fatal("unknown target `${v}`; use native, wasm or web") }
+            }
+            _ => {
+                if x.starts_with("-") { fatal("there is no option ${x}; see `squidc help`") }
+                self.paths.push(x)
+            }
+        }
+    }
+}
+
+fn main() !alloc !ffi !fs !io !panic !proc {
+    let args = env.args()
+    let .some(cmd) = args.first() else {
+        eprint(USAGE.strip_suffix("\n") ?? USAGE)
+        stop(2)
+    }
+    let app = App {}
+    app.flags(args[1..])
+    if cmd == "fmt" { return app.cmd_fmt() }
+    if cmd == "guide" { return write(library.GUIDE) }
+    if cmd == "lsp" || cmd == "profile" || cmd == "doc" { fatal("this compiler does not support `${cmd}` yet") }
+    if app.paths.len() > 1 { fatal("one path at most; the program's own arguments go after `--`") }
+    match cmd {
+        "check" => { let _ = app.front(true) }
+        "new" => app.cmd_new()
+        "fix" => app.cmd_fix()
+        "add" => app.cmd_add()
+        "fetch" => app.cmd_fetch()
+        "build" => app.cmd_build()
+        "run" => app.cmd_run()
+        "test" => app.cmd_test()
+        "version" | "--version" => print("squidc ${VERSION}")
+        "help" | "--help" => write(USAGE)
+        _ => fatal("there is no command `${cmd}`; see `squidc help`")
+    }
+}

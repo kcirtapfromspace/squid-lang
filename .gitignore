@@ -4,3 +4,5 @@ zig-out/
 .claude/
 .DS_Store
 __pycache__/
+/self/src/library.sq
+/tmp/

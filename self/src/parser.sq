@@ -1,0 +1,1212 @@
+//! Tokens to syntax tree. One token of lookahead, and no symbol table.
+//!
+//! There are no semicolons. A line continues the statement above it when it is indented deeper than
+//! where that statement starts and begins with `.` or an operator; inside parentheses and brackets
+//! line ends mean nothing.
+import "./diag"
+import "./lexer"
+import "./tree"
+
+enum Syntax { failed }
+
+pub fn parse(mut d: diag.Diags, file: i64) !alloc -> tree.Module {
+    let source = d.files[file].source
+    let l = lexer.Lexer { source, file, end: source.len() }
+    let lexed = l.run(mut d)
+    let parser = Parser { source, file, diags: d, tokens: lexed.tokens, comments: lexed.comments }
+    // After an unclosed string the rest reads as nonsense. Keep only the lexer diagnostics.
+    if !l.torn { d = diag.Diags {} }
+    let m = parser.module()
+    if !l.torn { d = parser.diags }
+    m
+}
+
+struct Parser {
+    source: str
+    file: i64
+    diags: diag.Diags
+    tokens: Vec(lexer.Token)
+    comments: Vec(lexer.Comment) = []
+    i: i64 = 0
+    /// Statement column, or -1 inside parentheses.
+    margin: i64 = 0
+    depth: i64 = 0
+    else_ifs: i64 = 0
+    /// In a header a brace starts the body.
+    header: bool = false
+    semicolons: bool = false
+}
+
+// ---- tokens
+
+fn Parser.tok(self) -> lexer.Token { self.tokens[self.i] }
+fn Parser.peek(self, n: i64) -> lexer.Token { self.tokens[min(self.i + n, self.tokens.len() - 1)] }
+fn Parser.is(self, tag: lexer.Tag) -> bool { self.tok().tag == tag }
+fn Parser.span(self, t: lexer.Token) -> tree.Span { tree.Span { file: self.file, start: t.start, end: t.end } }
+fn Parser.here(self) -> tree.Span { self.span(self.tok()) }
+fn Parser.from(self, start: i64) -> tree.Span {
+    tree.Span { file: self.file, start, end: if self.i == 0 { start } else { max(start, self.tokens[self.i - 1].end) } }
+}
+fn Parser.text(self, t: lexer.Token) -> str { self.source[t.start..t.end] }
+fn Parser.next(mut self) -> lexer.Token {
+    let t = self.tok()
+    if self.i + 1 < self.tokens.len() { self.i += 1 }
+    t
+}
+
+fn Parser.eat(mut self, tag: lexer.Tag) -> bool {
+    if !self.is(tag) { return false }
+    let _ = self.next()
+    true
+}
+
+fn Parser.fail(mut self, code: str, at: tree.Span, message: str) !alloc -> Syntax {
+    self.diags.err(code, at, message)
+    .failed
+}
+fn Parser.word(self, w: str) -> bool { self.is(.ident) && self.text(self.tok()) == w }
+fn Parser.describe(self, t: lexer.Token) !alloc -> str {
+    if t.tag == .eof { return "the end of the file" }
+    let s = self.text(t)
+    let n = min(40, s.len())
+    while n < s.len() && s.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    "`${s[..n]}`"
+}
+
+fn Parser.expect(mut self, tag: lexer.Tag, what: str) !alloc -> Result(lexer.Token, Syntax) {
+    if self.is(tag) { return .ok(self.next()) }
+    return .err(self.fail("PRS_EXPECTED", self.here(), "expected ${what}, found ${self.describe(self.tok())}"))
+}
+
+fn Parser.name(mut self, what: str) !alloc -> Result(tree.Name, Syntax) {
+    let t = self.tok()
+    if t.tag != .ident {
+        if lexer.is_keyword(t.tag) { return .err(self.fail("PRS_KEYWORD_AS_NAME", self.here(), "`${self.text(t)}` is a keyword and cannot be " + what)) }
+        return .err(self.fail("PRS_EXPECTED", self.here(), "expected " + what + ", found ${self.describe(t)}"))
+    }
+    let _ = self.next()
+    .ok(tree.Name { text: self.text(t), span: self.span(t) })
+}
+
+fn Parser.expr_(self, start: i64, kind: tree.ExprKind) -> tree.Expr { tree.Expr { span: self.from(start), kind } }
+
+/// The `///` lines right above a token.
+fn Parser.doc_above(self, start: i64) !alloc -> str {
+    let lo = 0
+    let hi = self.comments.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if self.comments[mid].start < start { lo = mid + 1 } else { hi = mid }
+    }
+    let first = lo
+    let below = start
+    while first > 0 && self.comments[first - 1].doc {
+        let gap = self.source[self.comments[first - 1].end..below]
+        if !gap.trim().is_empty() || gap.find("\n").is_none() || gap.find("\n") != gap.find_last("\n") { break }
+        first -= 1
+        below = self.comments[first].start
+    }
+    let out = ""
+    for i in first..lo {
+        let c = self.comments[i]
+        if out.len() > 0 { out += "\n" }
+        let line = self.source[c.start + 3..c.end]
+        out += line.strip_prefix(" ") ?? line
+    }
+    out
+}
+
+// ---- declarations
+
+fn Parser.module(mut self) !alloc -> tree.Module {
+    let m = tree.Module {}
+    while !self.is(.eof) {
+        let start = self.i
+        if self.is(.kw_import) {
+            if let .ok(x) = self.import_() { m.imports.push(x) } else { self.recover(start) }
+        } else if let .ok(d) = self.decl() { m.decls.push(d) } else { self.recover(start) }
+    }
+    m
+}
+
+/// After a mistake, go on at the next declaration in column 0.
+fn Parser.recover(mut self, start: i64) {
+    self.header = false
+    self.margin = 0
+    if self.i == start { let _ = self.next() }
+    while !self.is(.eof) {
+        let t = self.tok()
+        if t.first && t.col == 0 {
+            match t.tag {
+                .kw_import | .kw_pub | .kw_fn | .kw_struct | .kw_enum | .kw_const | .kw_trait | .kw_impl | .kw_extern | .kw_trusted | .kw_let => return
+                .ident => if self.word("test") { return }
+                _ => {}
+            }
+        }
+        let _ = self.next()
+    }
+}
+
+fn Parser.import_(mut self) !alloc -> Result(tree.Import, Syntax) {
+    let start = self.next().start
+    let path_token = self.expect(.string, "a path in quotes, such as \"std/fs\" or \"./flights\"")?
+    let path = self.inside(path_token)
+    let base = path[(path.find_last("/") ?? -1) + 1..]
+    let nm = if self.eat(.kw_as) { self.name("a name for the import")? } else { tree.Name { text: base.strip_suffix(".sq") ?? base, span: self.span(path_token) } }
+    for i in 0..nm.text.len() {
+        let c = nm.text.byte(i)
+        if !lexer.is_word(c) { return .err(self.fail("PRS_IMPORT_NAME", self.span(path_token), "`${nm.text}` is not a name; write `import \"${path}\" as some_name`")) }
+    }
+    .ok(tree.Import { path, path_span: self.span(path_token), name: nm, span: self.from(start) })
+}
+
+fn Parser.decl(mut self) !alloc -> Result(tree.Decl, Syntax) {
+    let first = self.tok()
+    self.margin = first.col
+    let doc = self.doc_above(first.start)
+    let is_pub = self.eat(.kw_pub)
+    let t = self.tok()
+    if self.word("test") {
+        let at = self.next()
+        let title = self.expect(.string, "the test's name in quotes")?
+        let body = self.block()?
+        return .ok(tree.Decl { span: self.from(first.start), name: tree.Name { text: "test", span: self.span(at) }, is_pub: false, doc, kind: .testing(tree.Test { title: self.inside(title), body }) })
+    }
+    match t.tag {
+        .kw_fn | .kw_trusted | .kw_extern => self.function(first.start, is_pub, doc, true)
+        .kw_struct => {
+            let _ = self.next()
+            let name = self.type_name()?
+            let type_params = self.type_params()?
+            let _ = self.expect(.l_brace, "`{`")?
+            let fields: Vec(tree.Field) = []
+            while !self.is(.r_brace) {
+                let fdoc = self.doc_above(self.tok().start)
+                let _ = self.eat(.kw_pub)
+                let fname = self.name("a field name")?
+                let _ = self.expect(.colon, "`:` and the field's type")?
+                let ty = self.type_expr()?
+                let default: Option(tree.Expr) = if self.eat(.eq) { .some(self.in_brackets(false)?) } else { .none }
+                fields.push(tree.Field { name: fname, ty, default, doc: fdoc })
+                self.separator(.r_brace, "fields")?
+            }
+            let _ = self.next()
+            .ok(tree.Decl { span: self.from(first.start), name, is_pub, doc, kind: .record(tree.Struct { type_params, fields }) })
+        }
+        .kw_enum => {
+            let _ = self.next()
+            let name = self.type_name()?
+            let type_params = self.type_params()?
+            let _ = self.expect(.l_brace, "`{`")?
+            let variants: Vec(tree.Variant) = []
+            while !self.is(.r_brace) {
+                let vdoc = self.doc_above(self.tok().start)
+                let vname = self.name("a variant name")?
+                let payload: Vec(tree.TypeExpr) = []
+                if self.eat(.l_paren) {
+                    while !self.is(.r_paren) {
+                        payload.push(self.type_expr()?)
+                        if !self.eat(.comma) { break }
+                    }
+                    let _ = self.expect(.r_paren, "`)`")?
+                }
+                variants.push(tree.Variant { name: vname, payload, doc: vdoc })
+                self.separator(.r_brace, "variants")?
+            }
+            let _ = self.next()
+            .ok(tree.Decl { span: self.from(first.start), name, is_pub, doc, kind: .choice(tree.Enum { type_params, variants }) })
+        }
+        .kw_const => {
+            let _ = self.next()
+            let name = self.name("a name")?
+            let ty = self.optional_type(.colon)?
+            let _ = self.expect(.eq, "`=`")?
+            let value = self.expression()?
+            .ok(tree.Decl { span: self.from(first.start), name, is_pub, doc, kind: .constant(tree.Const { ty, value }) })
+        }
+        .kw_trait => {
+            let _ = self.next()
+            let name = self.type_name()?
+            let methods = self.methods(false)?
+            .ok(tree.Decl { span: self.from(first.start), name, is_pub, doc, kind: .traits(tree.Trait { methods }) })
+        }
+        .kw_impl => {
+            let _ = self.next()
+            let of = self.name("a trait")?
+            let of_module: Option(tree.Name) = .none
+            if self.eat(.dot) {
+                of_module = .some(of)
+                of = self.name("a trait")?
+            }
+            let _ = self.expect(.kw_for, "`for` and a type")?
+            let target = self.type_expr()?
+            let methods = self.methods(true)?
+            .ok(tree.Decl { span: self.from(first.start), name: of, is_pub, doc, kind: .implement(tree.Impl { of, of_module, target, methods }) })
+        }
+        .kw_let => return .err(self.fail("PRS_GLOBAL_LET", self.here(), "there are no global variables; use `const`, or pass the value in"))
+        _ => return .err(self.fail("PRS_EXPECTED_DECL", self.here(), "expected a declaration (`fn`, `struct`, `enum`, `const`, `trait`, `impl`, `test` or `import`), found ${self.describe(t)}"))
+    }
+}
+
+fn Parser.methods(mut self, bodies: bool) !alloc -> Result(Vec(tree.Decl), Syntax) {
+    let _ = self.expect(.l_brace, "`{`")?
+    let out: Vec(tree.Decl) = []
+    while !self.is(.r_brace) {
+        let t = self.tok()
+        self.margin = t.col
+        if t.tag != .kw_fn { return .err(self.fail("PRS_EXPECTED", self.here(), "expected `fn`, found ${self.describe(t)}")) }
+        out.push(self.function(t.start, true, self.doc_above(t.start), bodies)?)
+    }
+    let _ = self.next()
+    .ok(out)
+}
+
+fn Parser.function(mut self, start: i64, is_pub: bool, doc: str, wants_body: bool) !alloc -> Result(tree.Decl, Syntax) {
+    let is_trusted = self.eat(.kw_trusted)
+    let is_extern = self.eat(.kw_extern)
+    let _ = self.expect(.kw_fn, "`fn`")?
+    let nm = self.name("a function name")?
+    let owner: Option(tree.Name) = .none
+    if self.eat(.dot) {
+        owner = .some(nm)
+        nm = self.name("a method name")?
+    }
+    let type_params = self.type_params()?
+    let _ = self.expect(.l_paren, "`(`")?
+    let params = self.parameters(.r_paren, true)?
+    let _ = self.expect(.r_paren, "`)`")?
+    let effects = self.effect_list()?
+    let effects_end = self.tokens[self.i - 1].end
+    let ret = self.optional_type(.arrow)?
+    if self.is(.bang) { return .err(self.fail("PRS_EFFECT_PLACE", self.here(), "effects go between the parameters and `->`: `fn ${nm.text}(...) !io -> T`")) }
+    let sig_span = self.from(start)
+    let extern_lib: Option(tree.Name) = .none
+    if is_extern {
+        if !self.word("from") { return .err(self.fail("PRS_EXPECTED", self.here(), "expected `from` and the C library's name, found ${self.describe(self.tok())}")) }
+        let _ = self.next()
+        let l = self.expect(.string, "the C library's name in quotes")?
+        extern_lib = .some(tree.Name { text: self.inside(l), span: self.span(l) })
+    }
+    let contracts: Vec(tree.Contract) = []
+    while self.is(.kw_requires) || self.is(.kw_ensures) {
+        let c = self.next()
+        let save = self.header
+        self.header = true
+        defer { self.header = save }
+        let expr = self.expression()?
+        contracts.push(tree.Contract { ensures_: c.tag == .kw_ensures, expr, span: self.from(c.start) })
+    }
+    let body: Option(tree.Block) = if wants_body && !is_extern { .some(self.block()?) } else { .none }
+    let f = tree.Fn {
+        owner, type_params, params, effects, ret, contracts, body,
+        is_trusted, extern_lib, sig_span, effects_end,
+    }
+    .ok(tree.Decl { span: self.from(start), name: nm, is_pub, doc, kind: .func(f) })
+}
+
+fn upper(s: str) -> bool { s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+
+fn Parser.type_name(mut self) !alloc -> Result(tree.Name, Syntax) {
+    let nm = self.name("a type name")?
+    if !upper(nm.text) { return .err(self.fail("PRS_TYPE_NAME_CASE", nm.span, "type names start with a capital: `${nm.text[..1].upper()}${nm.text[1..]}`")) }
+    .ok(nm)
+}
+
+fn Parser.type_params(mut self) !alloc -> Result(Vec(tree.TypeParam), Syntax) {
+    let out: Vec(tree.TypeParam) = []
+    let close = lexer.Tag.gt
+    if !self.eat(.lt) {
+        let decl = self.tokens[self.i - 2].tag
+        let after = self.peek(2).tag
+        if !self.is(.l_paren) || self.peek(1).tag != .ident || !upper(self.text(self.peek(1)))
+            || (after != .comma && after != .r_paren && after != .colon)
+            || (decl != .kw_struct && decl != .kw_enum) { return .ok([]) }
+        let _ = self.next()
+        close = .r_paren
+    }
+    while !self.is(close) {
+        let name = self.type_name()?
+        let bounds: Vec(tree.Bound) = []
+        if self.eat(.colon) {
+            while true {
+                let first = self.name("a trait")?
+                if self.eat(.dot) { bounds.push(tree.Bound { module: .some(first), name: self.name("a trait")? }) }
+                else { bounds.push(tree.Bound { module: .none, name: first }) }
+                if !self.eat(.plus) { break }
+            }
+        }
+        out.push(tree.TypeParam { name, bounds })
+        if !self.eat(.comma) { break }
+    }
+    if !self.eat(close) { return .err(self.fail("PRS_EXPECTED", self.here(), "expected the end of the type parameters, found ${self.describe(self.tok())}")) }
+    .ok(out)
+}
+
+fn Parser.parameters(mut self, close: lexer.Tag, need_types: bool) !alloc -> Result(Vec(tree.Param), Syntax) {
+    let out: Vec(tree.Param) = []
+    while !self.is(close) {
+        let is_mut = self.eat(.kw_mut)
+        let nm = self.name("a parameter name")?
+        let ty: Option(tree.TypeExpr) = .none
+        if self.eat(.colon) {
+            if self.is(.kw_mut) { return .err(self.fail("PRS_MUT_PLACE", self.here(), "`mut` goes before the name: `mut ${nm.text}: T`")) }
+            ty = .some(self.type_expr()?)
+        } else if need_types && nm.text != "self" { return .err(self.fail("PRS_PARAM_TYPE", nm.span, "the parameter `${nm.text}` needs a type")) }
+        out.push(tree.Param { name: nm, is_mut, ty })
+        if !self.eat(.comma) { break }
+    }
+    .ok(out)
+}
+
+fn Parser.effect_list(mut self) !alloc -> Result(Vec(tree.Name), Syntax) {
+    let out: Vec(tree.Name) = []
+    while self.is(.bang) {
+        let start = self.next().start
+        let nm = self.name("an effect")?
+        out.push(tree.Name { text: nm.text, span: self.from(start) })
+    }
+    .ok(out)
+}
+
+fn Parser.separator(mut self, close: lexer.Tag, what: str) !alloc -> Result(unit, Syntax) {
+    if self.eat(.comma) || self.is(close) || self.tok().first { return .ok }
+    return .err(self.fail("PRS_EXPECTED", self.here(), "expected `,` between " + what + ", found ${self.describe(self.tok())}"))
+}
+
+// ---- types
+
+fn Parser.optional_type(mut self, tag: lexer.Tag) !alloc -> Result(Option(tree.TypeExpr), Syntax) {
+    if self.eat(tag) { .ok(.some(self.type_expr()?)) } else { .ok(.none) }
+}
+
+fn Parser.type_expr(mut self) !alloc -> Result(tree.TypeExpr, Syntax) {
+    self.enter()?
+    defer { self.depth -= 1 }
+    let start = self.tok().start
+    if self.eat(.kw_fn) {
+        let _ = self.expect(.l_paren, "`(`")?
+        let params: Vec(tree.FnTypeParam) = []
+        while !self.is(.r_paren) {
+            let is_mut = self.eat(.kw_mut)
+            params.push(tree.FnTypeParam { is_mut, ty: self.type_expr()? })
+            if !self.eat(.comma) { break }
+        }
+        let _ = self.expect(.r_paren, "`)`")?
+        let effects = self.effect_list()?
+        let ret = self.optional_type(.arrow)?
+        return .ok(tree.TypeExpr { span: self.from(start), kind: .func(tree.FnType { params, effects, ret }) })
+    }
+    if self.is(.l_bracket) { return .err(self.fail("PRS_TYPE", self.here(), "write `Vec(T)` for a list")) }
+    if self.is(.amp) { return .err(self.fail("PRS_TYPE", self.here(), "there are no references: parameters are borrowed already, and `mut x: T` lets a function change the caller's variable")) }
+    let nm = self.name("a type")?
+    let module: Option(tree.Name) = .none
+    if self.is(.dot) && !self.tok().first {
+        let _ = self.next()
+        module = .some(nm)
+        nm = self.name("a type")?
+    }
+    let args: Vec(tree.TypeExpr) = []
+    if self.is(.lt) { return .err(self.fail("PRS_TYPE", self.here(), "type arguments go in parentheses: `${nm.text}(T)`")) }
+    if self.is(.l_paren) && !self.tok().first {
+        let _ = self.next()
+        while !self.is(.r_paren) {
+            args.push(self.type_expr()?)
+            if !self.eat(.comma) { break }
+        }
+        let _ = self.expect(.r_paren, "`)`")?
+    }
+    .ok(tree.TypeExpr { span: self.from(start), kind: .named(tree.NamedType { module, name: nm, args }) })
+}
+
+// ---- statements
+
+fn Parser.block(mut self) !alloc -> Result(tree.Block, Syntax) {
+    self.enter()?
+    defer { self.depth -= 1 }
+    let save_margin = self.margin
+    let save_header = self.header
+    defer {
+        self.margin = save_margin
+        self.header = save_header
+    }
+    self.header = false
+    let start = self.expect(.l_brace, "`{`")?.start
+    let stmts: Vec(tree.Stmt) = []
+    let value: Option(tree.Expr) = .none
+    while !self.is(.r_brace) {
+        if self.is(.eof) { return .err(self.fail("PRS_UNCLOSED_BLOCK", tree.Span { file: self.file, start, end: start + 1 }, "this `{` is never closed")) }
+        if let .some(v) = value {
+            stmts.push(tree.Stmt { span: v.span, kind: .expr(v) })
+            value = .none
+        }
+        self.margin = self.tok().col
+        let s = self.statement()?
+        if let .expr(e) = s.kind { value = .some(e) } else { stmts.push(s) }
+        if self.is(.semicolon) {
+            // Report once a file, and read as the end of a line.
+            let at = self.here()
+            let _ = self.next()
+            let ends = self.is(.eof) || self.tok().first || self.is(.r_brace)
+            if !self.semicolons {
+                let fix: Option(diag.Fix) = if ends { .some(diag.Fix { span: at, text: "" }) } else { .none }
+                self.diags.add(diag.Diag { code: "PRS_SEMICOLON", span: at, message: "statements end with the line; there are no semicolons", fix })
+            }
+            self.semicolons = true
+            continue
+        }
+        if !self.is(.r_brace) && !self.is(.eof) && !self.tok().first { return .err(self.fail("PRS_EXPECTED", self.here(), "expected the end of the statement, found ${self.describe(self.tok())}")) }
+    }
+    let _ = self.next()
+    .ok(tree.Block { stmts, value, span: self.from(start) })
+}
+
+fn Parser.statement(mut self) !alloc -> Result(tree.Stmt, Syntax) {
+    let t = self.tok()
+    match t.tag {
+        .kw_let => {
+            let _ = self.next()
+            if self.is(.kw_mut) { return .err(self.fail("PRS_LET_MUT", self.here(), "variables can always be changed; write `let x = ...`")) }
+            let pattern = self.pattern_()?
+            let ty = self.optional_type(.colon)?
+            let _ = self.expect(.eq, "`=` and a value")?
+            let value = self.expression()?
+            let other: Option(tree.Block) = if self.eat(.kw_else) { .some(self.block()?) } else { .none }
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .bind(pattern, ty, value, other) })
+        }
+        .kw_while => {
+            let _ = self.next()
+            let conds = self.conditions()?
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .loop(conds, self.block()?) })
+        }
+        .kw_for => {
+            let _ = self.next()
+            let first = self.name("a name for the element")?
+            let second: Option(tree.Name) = if self.eat(.comma) { .some(self.name("a name for the element")?) } else { .none }
+            let _ = self.expect(.kw_in, "`in`")?
+            let iter = {
+                let save = self.header
+                self.header = true
+                defer { self.header = save }
+                self.range_or()?
+            }
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .each(first, second, iter, self.block()?) })
+        }
+        .kw_defer => {
+            let _ = self.next()
+            let e = self.statement_expr()?
+            return .ok(tree.Stmt { span: self.from(t.start), kind: .later(e) })
+        }
+        _ => {}
+    }
+    let e = self.expression()?
+    let op: Option(tree.BinOp) = match self.tok().tag {
+        .eq => .none
+        .plus_eq => .some(.add)
+        .minus_eq => .some(.sub)
+        .star_eq => .some(.mul)
+        .slash_eq => .some(.div)
+        .percent_eq => .some(.rem)
+        _ => return .ok(tree.Stmt { span: e.span, kind: .expr(e) })
+    }
+    let _ = self.next()
+    let value = self.expression()?
+    .ok(tree.Stmt { span: self.from(t.start), kind: .assign(e, op, value) })
+}
+
+/// An expression, or an assignment wrapped in a block: `=> x += 1`, `defer n = 0`.
+fn Parser.statement_expr(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    let s = self.statement()?
+    if let .expr(e) = s.kind { return .ok(e) }
+    .ok(tree.Expr { span: s.span, kind: .block(tree.Block { stmts: [s], value: .none, span: s.span }) })
+}
+
+fn Parser.conditions(mut self) !alloc -> Result(Vec(tree.Cond), Syntax) {
+    let save = self.header
+    self.header = true
+    defer { self.header = save }
+    let out: Vec(tree.Cond) = []
+    let ands: Vec(tree.Span) = []
+    while true {
+        let pattern: Option(tree.Pattern) = .none
+        if self.eat(.kw_let) {
+            pattern = .some(self.pattern_()?)
+            let _ = self.expect(.eq, "`=`")?
+        }
+        out.push(tree.Cond { pattern, expr: self.binary(COND_LEVEL)? })
+        if self.is(.pipe_pipe) {
+            if out.any(|c| c.pattern.is_some()) { return .err(self.fail("PRS_LET_OR", self.here(), "`||` cannot be mixed with `let` conditions; put parentheses around the `||` part")) }
+            // Plain conditions after all. Read on with all of them on the left.
+            let left = out[0].expr
+            for i, c in out[1..out.len()] {
+                let _ = self.link(i)?
+                left = tree.Expr { span: left.span.to(c.expr.span), kind: .binary(.both, ands[i], left, c.expr) }
+            }
+            out = [tree.Cond { pattern: .none, expr: self.binary_from(left, 0)? }]
+        }
+        if !self.is(.amp_amp) { break }
+        let and = self.next()
+        ands.push(self.span(and))
+    }
+    .ok(out)
+}
+
+// ---- patterns
+
+fn Parser.pattern_(mut self) !alloc -> Result(tree.Pattern, Syntax) {
+    let start = self.tok().start
+    let first = self.one_pattern()?
+    if !self.is(.pipe) { return .ok(first) }
+    let all = [first]
+    while self.eat(.pipe) { all.push(self.one_pattern()?) }
+    .ok(tree.Pattern { span: self.from(start), kind: .any_of(all) })
+}
+
+fn Parser.one_pattern(mut self) !alloc -> Result(tree.Pattern, Syntax) {
+    self.enter()?
+    defer { self.depth -= 1 }
+    let t = self.next()
+    let at = self.span(t)
+    match t.tag {
+        .minus => {
+            let n = self.expect(.int, "a number")?
+            .ok(tree.Pattern { span: self.from(t.start), kind: .int(self.int_value(n)?, true) })
+        }
+        .int => .ok(tree.Pattern { span: at, kind: .int(self.int_value(t)?, false) })
+        .kw_true | .kw_false => .ok(tree.Pattern { span: at, kind: .boolean(t.tag == .kw_true) })
+        .string => {
+            let parts = self.string_parts(t)?
+            let s = match parts {
+                [] => ""
+                [.text(x)] => x
+                _ => return .err(self.fail("PRS_PATTERN", at, "a pattern cannot interpolate"))
+            }
+            .ok(tree.Pattern { span: at, kind: .text(s) })
+        }
+        .dot => self.variant_pattern(t.start, .none)
+        .l_bracket => {
+            let front: Vec(tree.Pattern) = []
+            let back: Vec(tree.Pattern) = []
+            let rest = false
+            while !self.is(.r_bracket) {
+                if self.is(.dot_dot) {
+                    if rest { return .err(self.fail("PRS_PATTERN", self.here(), "one `..` is enough: it stands for any number of elements")) }
+                    let _ = self.next()
+                    rest = true
+                } else if rest { back.push(self.pattern_()?) } else { front.push(self.pattern_()?) }
+                if !self.eat(.comma) { break }
+            }
+            let _ = self.expect(.r_bracket, "`,` or `]`")?
+            .ok(tree.Pattern { span: self.from(t.start), kind: .list(front, back, rest) })
+        }
+        .ident => {
+            let nm = tree.Name { text: self.text(t), span: at }
+            if nm.text == "_" { return .ok(tree.Pattern { span: at, kind: .wildcard }) }
+            if upper(nm.text) {
+                if self.eat(.dot) { return self.variant_pattern(t.start, .some(nm)) }
+                if self.is(.l_brace) { return self.struct_pattern(t.start, nm) }
+            }
+            if self.eat(.dot) {
+                // `module.Enum.variant` or `module.Struct { ... }`
+                let inner = self.name("a type")?
+                if self.eat(.dot) { return self.variant_pattern(t.start, .some(inner)) }
+                return self.struct_pattern(t.start, inner)
+            }
+            if self.is(.l_paren) { return .err(self.fail("PRS_PATTERN", at, "a variant pattern starts with a dot: `.${nm.text}(...)`")) }
+            .ok(tree.Pattern { span: at, kind: .bind(nm.text) })
+        }
+        _ => return .err(self.fail("PRS_PATTERN", at, "expected a pattern, found ${self.describe(t)}"))
+    }
+}
+
+fn Parser.variant_pattern(mut self, start: i64, enum_name: Option(tree.Name)) !alloc -> Result(tree.Pattern, Syntax) {
+    let nm = self.name("a variant")?
+    let args: Vec(tree.Pattern) = []
+    if self.eat(.l_paren) {
+        while !self.is(.r_paren) {
+            args.push(self.pattern_()?)
+            if !self.eat(.comma) { break }
+        }
+        let _ = self.expect(.r_paren, "`)`")?
+    }
+    .ok(tree.Pattern { span: self.from(start), kind: .variant(enum_name, nm, args) })
+}
+
+fn Parser.struct_pattern(mut self, start: i64, nm: tree.Name) !alloc -> Result(tree.Pattern, Syntax) {
+    let _ = self.expect(.l_brace, "`{`")?
+    let fields: Vec(tree.FieldPattern) = []
+    let rest = false
+    while !self.is(.r_brace) {
+        if self.eat(.dot_dot) {
+            rest = true
+            break
+        }
+        let f = self.name("a field")?
+        let pattern = if self.eat(.colon) { self.pattern_()? } else { tree.Pattern { span: f.span, kind: .bind(f.text) } }
+        fields.push(tree.FieldPattern { name: f, pattern })
+        self.separator(.r_brace, "fields")?
+    }
+    let _ = self.expect(.r_brace, "`}`")?
+    .ok(tree.Pattern { span: self.from(start), kind: .record(nm, fields, rest) })
+}
+
+// ---- expressions
+
+/// Inside brackets line ends do not matter and a struct literal is fine.
+fn Parser.in_brackets(mut self, index: bool) !alloc -> Result(tree.Expr, Syntax) {
+    let margin = self.margin
+    let header = self.header
+    self.margin = -1
+    self.header = false
+    defer {
+        self.margin = margin
+        self.header = header
+    }
+    if index { self.subscript() } else { self.expression() }
+}
+
+fn Parser.expression(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    self.binary(0)
+}
+
+fn Parser.range_or(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    let a = self.expression()?
+    if !self.eat(.dot_dot) { return .ok(a) }
+    let b = self.expression()?
+    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b) })
+}
+
+/// An omitted upper bound is the largest index.
+fn Parser.subscript(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    let at = self.here()
+    let a = if self.is(.dot_dot) { tree.Expr { span: at, kind: .int(0) } } else { self.expression()? }
+    let dots = self.here()
+    if !self.eat(.dot_dot) { return .ok(a) }
+    let b = if self.is(.r_bracket) { tree.Expr { span: dots, kind: .int(9223372036854775807) } } else { self.expression()? }
+    .ok(tree.Expr { span: a.span.to(b.span), kind: .range(a, b) })
+}
+
+struct Level { op: tree.BinOp, prec: i64 }
+/// Above `&&`, which joins conditions.
+const COND_LEVEL = 4
+
+fn level(tag: lexer.Tag) -> Option(Level) {
+    match tag {
+        .question_question => .some(Level { op: .coalesce, prec: 1 })
+        .pipe_pipe => .some(Level { op: .either, prec: 2 })
+        .amp_amp => .some(Level { op: .both, prec: 3 })
+        .eq_eq => .some(Level { op: .eq, prec: 4 })
+        .bang_eq => .some(Level { op: .ne, prec: 4 })
+        .lt => .some(Level { op: .lt, prec: 4 })
+        .lt_eq => .some(Level { op: .le, prec: 4 })
+        .gt => .some(Level { op: .gt, prec: 4 })
+        .gt_eq => .some(Level { op: .ge, prec: 4 })
+        .pipe => .some(Level { op: .bit_or, prec: 5 })
+        .caret => .some(Level { op: .bit_xor, prec: 6 })
+        .amp => .some(Level { op: .bit_and, prec: 7 })
+        .shl => .some(Level { op: .shl, prec: 8 })
+        .shr => .some(Level { op: .shr, prec: 8 })
+        .plus => .some(Level { op: .add, prec: 9 })
+        .minus => .some(Level { op: .sub, prec: 9 })
+        .star => .some(Level { op: .mul, prec: 10 })
+        .slash => .some(Level { op: .div, prec: 10 })
+        .percent => .some(Level { op: .rem, prec: 10 })
+        _ => .none
+    }
+}
+
+fn Parser.continues(self) -> bool { !self.tok().first || self.tok().col > self.margin }
+
+fn Parser.binary(mut self, min_prec: i64) !alloc -> Result(tree.Expr, Syntax) {
+    let first = self.unary()?
+    self.binary_from(first, min_prec)
+}
+
+fn Parser.binary_from(mut self, first: tree.Expr, min_prec: i64) !alloc -> Result(tree.Expr, Syntax) {
+    let lhs = first
+    let links = 0
+    while let .some(l) = level(self.tok().tag) {
+        if l.prec < min_prec || !self.continues() { break }
+        links = self.link(links)?
+        // `??` groups to the right, and what follows may be `return`.
+        let op = self.next()
+        let rhs = self.binary(if l.op == .coalesce { l.prec } else { l.prec + 1 })?
+        if l.prec == 4 && let .some(again) = level(self.tok().tag) && again.prec == 4 && self.continues() { return .err(self.fail("PRS_CHAINED_COMPARISON", self.here(), "comparisons do not chain; join them with `&&`")) }
+        lhs = tree.Expr { span: lhs.span.to(rhs.span), kind: .binary(l.op, self.span(op), lhs, rhs) }
+    }
+    .ok(lhs)
+}
+
+/// Limit nesting, and separately the length of chains at one level.
+fn Parser.enter(mut self) !alloc -> Result(unit, Syntax) {
+    self.depth += 1
+    if self.depth > 256 { return .err(self.fail("PRS_TOO_DEEP", self.here(), "this is nested too deeply; give parts of it names")) }
+    .ok
+}
+
+fn Parser.link(mut self, n: i64) !alloc -> Result(i64, Syntax) {
+    if n >= 500 { return .err(self.fail("PRS_TOO_DEEP", self.here(), "this goes on for too long; give parts of it names")) }
+    .ok(n + 1)
+}
+
+fn Parser.unary(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    self.enter()?
+    defer { self.depth -= 1 }
+    let t = self.tok()
+    match t.tag {
+        .minus => {
+            let _ = self.next()
+            let e = self.unary()?
+            .ok(self.expr_(t.start, .neg(e)))
+        }
+        .bang => {
+            let _ = self.next()
+            let e = self.unary()?
+            .ok(self.expr_(t.start, .not(e)))
+        }
+        .tilde => {
+            let _ = self.next()
+            let e = self.unary()?
+            .ok(self.expr_(t.start, .bit_not(e)))
+        }
+        .amp => return .err(self.fail("PRS_REFERENCE", self.here(), "there are no references; pass the value itself, or `mut x` to let the function change it"))
+        _ => self.postfix()
+    }
+}
+
+fn Parser.postfix(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    let start = self.tok().start
+    let e = self.primary()?
+    let links = 0
+    while true {
+        let t = self.tok()
+        links = self.link(links)?
+        match t.tag {
+            .dot => {
+                if !self.continues() { break }
+                if t.first && let .dot(_, _) = e.kind {
+                    let at = e.span.end
+                    let fix = diag.Fix { span: tree.Span { file: self.file, start: at, end: at }, text: "," }
+                    self.diags.add(diag.Diag { code: "PRS_COMMA", span: self.span(t), message: "this reads on from the line above; put a comma between the two", fix: .some(fix) })
+                    return .err(.failed)
+                }
+                let _ = self.next()
+                if self.is(.int) { return .err(self.fail("PRS_TUPLE", self.here(), "there are no tuples; give the parts names with a struct")) }
+                let nm = self.name("a field or method")?
+                e = self.expr_(start, .field(e, nm))
+            }
+            .l_paren => {
+                if t.first { break }
+                let args = self.arguments()?
+                e = self.expr_(start, .call(e, args, []))
+            }
+            .lt => {
+                match e.kind {
+                    .ident(_) | .field(_, _) => {}
+                    _ => break
+                }
+                if !lexer.starts_types(self.tokens, self.i) { break }
+                let _ = self.next()
+                let given: Vec(tree.TypeExpr) = []
+                while true {
+                    given.push(self.type_expr()?)
+                    if !self.eat(.comma) { break }
+                }
+                let _ = self.expect(.gt, "`,` or `>`")?
+                let args = self.arguments()?
+                e = self.expr_(start, .call(e, args, given))
+            }
+            .l_bracket => {
+                if t.first { break }
+                let _ = self.next()
+                let index = self.in_brackets(true)?
+                let _ = self.expect(.r_bracket, "`]`")?
+                e = self.expr_(start, .index(e, index))
+            }
+            .question => {
+                if !self.continues() { break }
+                let _ = self.next()
+                e = self.expr_(start, .attempt(e))
+            }
+            .l_brace => {
+                if self.header || t.first || !is_type_path(e) { break }
+                e = self.struct_lit(start, e)?
+            }
+            _ => break
+        }
+    }
+    .ok(e)
+}
+
+fn is_type_path(e: tree.Expr) -> bool {
+    match e.kind {
+        .ident(s) => upper(s)
+        .field(obj, name) => if let .ident(_) = obj.kind { upper(name.text) } else { false }
+        _ => false
+    }
+}
+
+fn Parser.arguments(mut self) !alloc -> Result(Vec(tree.Arg), Syntax) {
+    let _ = self.next()
+    let margin = self.margin
+    let header = self.header
+    self.margin = -1
+    self.header = false
+    defer {
+        self.margin = margin
+        self.header = header
+    }
+    let out: Vec(tree.Arg) = []
+    while !self.is(.r_paren) {
+        let is_mut = self.eat(.kw_mut)
+        out.push(tree.Arg { is_mut, expr: self.expression()? })
+        if !self.eat(.comma) { break }
+    }
+    let _ = self.expect(.r_paren, "`,` or `)`")?
+    .ok(out)
+}
+
+fn Parser.struct_lit(mut self, start: i64, path: tree.Expr) !alloc -> Result(tree.Expr, Syntax) {
+    let _ = self.next()
+    let margin = self.margin
+    self.margin = -1
+    defer { self.margin = margin }
+    let fields: Vec(tree.FieldInit) = []
+    while !self.is(.r_brace) {
+        let name = self.name("a field")?
+        let value = if self.eat(.colon) { self.expression()? } else { tree.Expr { span: name.span, kind: .ident(name.text) } }
+        fields.push(tree.FieldInit { name, value })
+        self.separator(.r_brace, "fields")?
+    }
+    let _ = self.next()
+    .ok(self.expr_(start, .record(path, fields)))
+}
+
+enum NumberError { overflow, invalid }
+fn number(s: str, start: i64, base: u64) -> Result(u64, NumberError) {
+    let n: u64 = 0
+    let separator = true
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c == '_' && !separator {
+            separator = true
+            continue
+        }
+        separator = false
+        let x: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .err(.invalid) }
+        if x >= base { return .err(.invalid) }
+        let limit: u64 = 0xffffffffffffffff
+        if n > (limit - x) / base { return .err(.overflow) }
+        n = n * base + x
+    }
+    if separator { return .err(.invalid) }
+    .ok(n)
+}
+
+fn Parser.int_value(mut self, t: lexer.Token) !alloc -> Result(u64, Syntax) {
+    let s = self.text(t)
+    if let .some(b) = lexer.byte_at(s) { return .ok(b.value.to_u64()) }
+    let base: u64 = if s.starts_with("0x") || s.starts_with("0X") { 16 } else if s.starts_with("0b") || s.starts_with("0B") { 2 } else if s.starts_with("0o") || s.starts_with("0O") { 8 } else { 10 }
+    match number(s, if base == 10 { 0 } else { 2 }, base) {
+        .ok(n) => .ok(n)
+        .err(.overflow) => return .err(self.fail("PRS_NUMBER_TOO_BIG", self.span(t), "`${s}` does not fit in 64 bits"))
+        .err(.invalid) => return .err(self.fail("LEX_BAD_NUMBER", self.span(t), "`${s}` is not a number"))
+    }
+}
+
+// str.to_f64 uses a 512-byte buffer. Put long literals in scientific notation first.
+fn float_value(s: str) !alloc -> Option(f64) {
+    if s.len() < 512 { return s.to_f64() }
+    let parts = s.lower().split("e")
+    let mantissa = parts[0]
+    let point = mantissa.find(".") ?? mantissa.len()
+    let digits = mantissa.replace(".", "")
+    let start = 0
+    while start < digits.len() && digits.byte(start) == '0' { start += 1 }
+    if start == digits.len() { return .some(0.0) }
+    let power = point - start - 1
+    if parts.len() > 1 {
+        let e = parts[1]
+        let magnitude = 0
+        for i in 0..e.len() {
+            let c = e.byte(i)
+            if c != '+' && c != '-' { magnitude = min(s.len() + 1000, magnitude * 10 + c.to_i64() - 48) }
+        }
+        power += if e.starts_with("-") { -magnitude } else { magnitude }
+    }
+    if power > 308 { return .none }
+    if power < -324 { return .some(0.0) }
+    let tail = digits[start + 1..min(start + 490, digits.len())]
+    "${digits[start..start+1]}.${tail}e${power}".to_f64()
+}
+
+fn Parser.primary(mut self) !alloc -> Result(tree.Expr, Syntax) {
+    let t = self.tok()
+    match t.tag {
+        .int => {
+            let _ = self.next()
+            if let .some(b) = lexer.byte_at(self.text(t)) { return .ok(self.expr_(t.start, .byte(b.value))) }
+            let n = self.int_value(t)?
+            .ok(self.expr_(t.start, .int(n)))
+        }
+        .float => {
+            let _ = self.next()
+            let s = self.text(t)
+            if s.ends_with("_") || s.contains("__") || s.contains("_.") || s.contains("_e") || s.contains("_E") { return .err(self.fail("LEX_BAD_NUMBER", self.span(t), "`${self.text(t)}` is not a number")) }
+            let digits = s.replace("_", "")
+            let .some(v) = float_value(digits) else {
+                if digits.bytes().any(|c| c > '9' && c != 'e' && c != 'E') {
+                    return .err(self.fail("LEX_BAD_NUMBER", self.span(t), "`${s}` is not a number"))
+                }
+                return .err(self.fail("PRS_NUMBER_TOO_BIG", self.span(t), "`${s}` is too big for `f64`"))
+            }
+            .ok(self.expr_(t.start, .float(v)))
+        }
+        .kw_true | .kw_false => {
+            let _ = self.next()
+            .ok(self.expr_(t.start, .boolean(t.tag == .kw_true)))
+        }
+        .string | .block_string => {
+            let _ = self.next()
+            let parts = self.string_parts(t)?
+            let kind: tree.ExprKind = match parts {
+                [] => .text("")
+                [.text(s)] => .text(s)
+                _ => .interp(parts)
+            }
+            .ok(self.expr_(t.start, kind))
+        }
+        .ident => {
+            let _ = self.next()
+            .ok(self.expr_(t.start, .ident(self.text(t))))
+        }
+        .dot => {
+            let _ = self.next()
+            let nm = self.name("a variant")?
+            let args: Option(Vec(tree.Arg)) = if self.is(.l_paren) && !self.tok().first { .some(self.arguments()?) } else { .none }
+            .ok(self.expr_(t.start, .dot(nm, args)))
+        }
+        .l_paren => {
+            let _ = self.next()
+            if self.is(.r_paren) { return .err(self.fail("PRS_UNIT", self.span(self.tok()), "there is no `()`; a function that returns nothing just ends, and `.ok` alone is success without a value")) }
+            let e = self.in_brackets(false)?
+            if self.is(.comma) { return .err(self.fail("PRS_TUPLE", self.here(), "there are no tuples; give the parts names with a struct")) }
+            let _ = self.expect(.r_paren, "`)`")?
+            .ok(self.expr_(t.start, e.kind))
+        }
+        .l_bracket => {
+            let _ = self.next()
+            let margin = self.margin
+            let header = self.header
+            self.margin = -1
+            self.header = false
+            defer {
+                self.margin = margin
+                self.header = header
+            }
+            let out: Vec(tree.Expr) = []
+            while !self.is(.r_bracket) {
+                out.push(self.expression()?)
+                if !self.eat(.comma) { break }
+            }
+            let _ = self.expect(.r_bracket, "`,` or `]`")?
+            .ok(self.expr_(t.start, .list(out)))
+        }
+        .l_brace => {
+            let b = self.block()?
+            .ok(self.expr_(t.start, .block(b)))
+        }
+        .pipe | .pipe_pipe => {
+            let _ = self.next()
+            let params: Vec(tree.Param) = []
+            if t.tag == .pipe {
+                params = self.parameters(.pipe, false)?
+                let _ = self.expect(.pipe, "`|`")?
+            }
+            let ret = self.optional_type(.arrow)?
+            let body = self.statement_expr()?
+            .ok(self.expr_(t.start, .lambda(tree.Lambda { params, ret, body })))
+        }
+        .kw_if => {
+            let _ = self.next()
+            let conds = self.conditions()?
+            let then = self.block()?
+            let other: Option(tree.Expr) = .none
+            if self.eat(.kw_else) {
+                let at = self.tok().start
+                if self.is(.kw_if) {
+                    self.else_ifs = self.link(self.else_ifs)?
+                    other = .some(self.primary()?)
+                    self.else_ifs -= 1
+                } else {
+                    let b = self.block()?
+                    other = .some(self.expr_(at, .block(b)))
+                }
+            }
+            .ok(self.expr_(t.start, .choose(conds, then, other)))
+        }
+        .kw_match => {
+            let _ = self.next()
+            let subject = {
+                let save = self.header
+                self.header = true
+                defer { self.header = save }
+                self.expression()?
+            }
+            let _ = self.expect(.l_brace, "`{`")?
+            let margin = self.margin
+            let header = self.header
+            self.header = false
+            defer {
+                self.margin = margin
+                self.header = header
+            }
+            let arms: Vec(tree.Arm) = []
+            while !self.is(.r_brace) {
+                let a = self.tok()
+                self.margin = a.col
+                let pattern = self.pattern_()?
+                let guard: Option(tree.Expr) = if self.eat(.kw_if) { .some(self.expression()?) } else { .none }
+                let _ = self.expect(.fat_arrow, "`=>`")?
+                let body = self.statement_expr()?
+                arms.push(tree.Arm { pattern, guard, body, span: self.from(a.start) })
+                self.separator(.r_brace, "arms")?
+            }
+            let _ = self.next()
+            .ok(self.expr_(t.start, .matches(subject, arms)))
+        }
+        .kw_return => {
+            let _ = self.next()
+            let n = self.tok()
+            let value: Option(tree.Expr) = if n.first || n.tag == .r_brace || n.tag == .comma || n.tag == .r_paren || n.tag == .eof { .none } else { .some(self.expression()?) }
+            .ok(self.expr_(t.start, .give(value)))
+        }
+        .kw_break => {
+            let _ = self.next()
+            .ok(self.expr_(t.start, .stop))
+        }
+        .kw_continue => {
+            let _ = self.next()
+            .ok(self.expr_(t.start, .next))
+        }
+        .kw_mut => return .err(self.fail("PRS_MUT_PLACE", self.here(), "`mut` marks a parameter or an argument; variables can always be changed"))
+        _ => return .err(self.fail("PRS_EXPECTED_EXPR", self.here(), "expected an expression, found ${self.describe(t)}"))
+    }
+}
+
+// ---- strings
+
+fn Parser.inside(self, t: lexer.Token) -> str {
+    let s = self.text(t)
+    if s.len() < 2 { return "" }
+    let end = s.len() - 1
+    while end > 1 && s.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    s[1..end]
+}
+
+fn Parser.string_parts(mut self, t: lexer.Token) !alloc -> Result(Vec(tree.Part), Syntax) {
+    let quotes = if t.tag == .block_string { 3 } else { 1 }
+    let start = t.start + quotes
+    let end = t.end - quotes
+    if end < start { return .ok([]) }
+    let s = self.source
+    // Unclosed strings may end partway through a character after subtracting the quotes.
+    while end > start && s.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    let margin = 0
+    if t.tag == .block_string && start < end && s.byte(start) == '\n' {
+        start += 1
+        margin = end - start
+        let lines = s[start..end].split("\n")
+        for j, line in lines {
+            let indent = 0
+            while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+            if indent < line.len() || j == lines.len() - 1 { margin = min(margin, indent) }
+        }
+    }
+    let parts: Vec(tree.Part) = []
+    let out = ""
+    let i = start
+    let line_start = margin > 0
+    while i < end {
+        if line_start {
+            let stop = min(i + margin, end)
+            while i < stop && s.byte(i) == ' ' { i += 1 }
+            line_start = false
+            continue
+        }
+        let c = s.byte(i)
+        if c == '\n' {
+            out += "\n"
+            i += 1
+            line_start = margin > 0
+        } else if c == '\\' && i + 1 < end {
+            let at = tree.Span { file: self.file, start: i, end: i + 2 }
+            match s.byte(i + 1) {
+                'n' => out += "\n"
+                't' => out += "\t"
+                'r' => out += "\r"
+                '0' => out += "\0"
+                '"' => out += "\""
+                '\\' => out += "\\"
+                '$' => out += "$"
+                '\n' => {}
+                'u' => {
+                    if i + 2 >= end || s.byte(i + 2) != '{' { return .err(self.fail("LEX_BAD_ESCAPE", at, "write a character by number as `\\u{1F980}`")) }
+                    let .some(close) = s[..end].find_from("}", i) else { return .err(self.fail("LEX_BAD_ESCAPE", at, "write a character by number as `\\u{1F980}`")) }
+                    let digits = s[i + 3..close]
+                    let .ok(code) = number(digits, if digits.starts_with("+") { 1 } else { 0 }, 16) else { return .err(self.fail("LEX_BAD_ESCAPE", at, "this is not a hexadecimal number")) }
+                    if code > 0x1fffff { return .err(self.fail("LEX_BAD_ESCAPE", at, "this is not a hexadecimal number")) }
+                    if code > 0x10ffff || code >= 0xd800 && code <= 0xdfff { return .err(self.fail("LEX_BAD_ESCAPE", at, "there is no such character")) }
+                    out += str.from_code(code.to_u32())
+                    i = close - 1
+                }
+                _ => {
+                    let escape = if s.byte(i + 1) < 128 { s[i..i + 2] } else { "\\" + str.from_code(s.code_at(i + 1)) }
+                    return .err(self.fail("LEX_BAD_ESCAPE", at, "unknown escape `${escape}`; there are \\n \\t \\r \\0 \\\" \\\\ \\$ and \\u{...}"))
+                }
+            }
+            i += 2
+        } else if c == '$' && i + 1 < end && s.byte(i + 1) == '{' {
+            if out.len() > 0 {
+                parts.push(.text(out))
+                out = ""
+            }
+            let lx = lexer.Lexer { source: s, file: self.file, i, end }
+            let closed = lx.skip_string_piece(mut self.diags)
+            let j = lx.i
+            if !closed { return .err(self.fail("PRS_INTERPOLATION", tree.Span { file: self.file, start: i, end: i + 2 }, "this `\${` is never closed; write `\\$` for a plain dollar sign")) }
+            lx.i = i + 2
+            lx.end = j - 1
+            let tokens = lx.run(mut self.diags)
+            let sub = Parser { source: s, file: self.file, diags: self.diags, tokens: tokens.tokens, margin: -1, depth: self.depth + 1 }
+            if sub.is(.eof) { return .err(self.fail("PRS_INTERPOLATION", tree.Span { file: self.file, start: i, end: j }, "there is nothing between the braces")) }
+            self.diags = diag.Diags {}
+            let parsed = sub.expression()
+            self.diags = sub.diags
+            let e = parsed?
+            if !sub.is(.eof) { return .err(self.fail("PRS_INTERPOLATION", sub.here(), "expected `}`, found ${sub.describe(sub.tok())}")) }
+            parts.push(.expr(e))
+            i = j
+        } else {
+            let from = i
+            i += 1
+            while i < end && s.byte(i) != '\n' && s.byte(i) != '\\' && s.byte(i) != '$' { i += 1 }
+            out += s[from..i]
+        }
+    }
+    if out.len() > 0 { parts.push(.text(out)) }
+    .ok(parts)
+}
+
+test "documentation, precedence and interpolation" {
+    let source = "/// number\nconst N = 2 + 3 * 4\nconst S = \"\${N}\""
+    let d = diag.Diags { files: [diag.File { source, path: "test", line_starts: diag.line_starts(source) }] }
+    let m = parse(mut d, 0)
+    assert_eq(d.errors, 0)
+    assert_eq(m.decls[0].doc, "number")
+    let .constant(n) = m.decls[0].kind else { panic("constant") }
+    let .binary(.add, _, _, right) = n.value.kind else { panic("sum") }
+    let .binary(.mul, _, _, _) = right.kind else { panic("product") }
+    let .constant(s) = m.decls[1].kind else { panic("string") }
+    let .interp([.expr(e)]) = s.value.kind else { panic("interpolation") }
+    assert_eq(e.kind, .ident("N"))
+}

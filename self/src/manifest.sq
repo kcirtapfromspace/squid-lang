@@ -1,0 +1,234 @@
+//! The part of TOML that squid.toml uses.
+import "./types"
+
+pub struct Dep {
+    name: str
+    path: Option(str) = .none
+    git: Option(str) = .none
+    rev: Option(str) = .none
+    is_trusted: bool = false
+    effects: Option(i64) = .none
+}
+
+pub struct Manifest {
+    name: str = ""
+    version: str = "0.0.0"
+    entry: str = "src/main.sq"
+    lib: str = "src/lib.sq"
+    deps: Vec(Dep) = []
+}
+
+pub fn Manifest.dep(self, name: str) -> Option(Dep) {
+    for d in self.deps { if d.name == name { return .some(d) } }
+    .none
+}
+
+pub struct Failure { line: i64, message: str }
+enum Value { text(str), boolean(bool), list(Vec(str)), table(Vec(Entry)) }
+struct Entry { key: str, value: Value }
+struct Reader { src: str, i: i64 = 0 }
+
+fn Reader.fail(self, message: str) -> Failure {
+    let line = 1
+    for j in 0..min(self.i, self.src.len()) { if self.src.byte(j) == '\n' { line += 1 } }
+    Failure { line, message }
+}
+
+fn Reader.peek(self) -> u8 { if self.i < self.src.len() { self.src.byte(self.i) } else { 0 } }
+
+fn Reader.space(mut self, lines: bool) {
+    while self.i < self.src.len() {
+        match self.peek() {
+            ' ' | '\t' | '\r' => { self.i += 1 }
+            '\n' if lines => { self.i += 1 }
+            '#' => { self.i = self.src.find_from("\n", self.i) ?? self.src.len() }
+            _ => return
+        }
+    }
+}
+
+fn Reader.key(mut self) !alloc -> Result(str, Failure) {
+    if self.peek() == '"' { return self.string() }
+    let start = self.i
+    while true {
+        let c = self.peek()
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { break }
+        self.i += 1
+    }
+    if self.i == start { return .err(self.fail("expected a name")) }
+    .ok(self.src[start..self.i])
+}
+
+fn Reader.string(mut self) !alloc -> Result(str, Failure) {
+    self.i += 1
+    let out = ""
+    let start = self.i
+    while true {
+        let c = self.peek()
+        if c == 0 || c == '\n' { return .err(self.fail("a string is not closed")) }
+        self.i += 1
+        if c == '"' { return .ok(out + self.src[start..self.i - 1]) }
+        if c != '\\' { continue }
+        out += self.src[start..self.i - 1]
+        let e = self.peek()
+        self.i += 1
+        out += match e {
+            'n' => "\n"
+            't' => "\t"
+            '"' => "\""
+            '\\' => "\\"
+            _ => return .err(self.fail("`\\${str.from_utf8_lossy([e])}` is not an escape here"))
+        }
+        start = self.i
+    }
+}
+
+fn Reader.value(mut self) !alloc -> Result(Value, Failure) {
+    match self.peek() {
+        '"' => .ok(.text(self.string()?))
+        '[' => {
+            self.i += 1
+            let out: Vec(str) = []
+            while true {
+                self.space(true)
+                if self.peek() == ']' { break }
+                if self.peek() != '"' { return .err(self.fail("a list holds strings")) }
+                out.push(self.string()?)
+                self.space(true)
+                if self.peek() == ',' { self.i += 1 }
+                else if self.peek() != ']' { return .err(self.fail("expected `,` or `]`")) }
+            }
+            self.i += 1
+            .ok(.list(out))
+        }
+        '{' => {
+            self.i += 1
+            let out: Vec(Entry) = []
+            while true {
+                self.space(false)
+                if self.peek() == '}' { break }
+                let key = self.key()?
+                self.equals()?
+                out.push(Entry { key, value: self.value()? })
+                self.space(false)
+                if self.peek() == ',' { self.i += 1 }
+                else if self.peek() != '}' { return .err(self.fail("expected `,` or `}`")) }
+            }
+            self.i += 1
+            .ok(.table(out))
+        }
+        _ => {
+            for word in ["true", "false"] {
+                if self.src[self.i..].starts_with(word) {
+                    self.i += word.len()
+                    return .ok(.boolean(word == "true"))
+                }
+            }
+            .err(self.fail("expected a string, `true`, `false`, a list or a table"))
+        }
+    }
+}
+
+fn Reader.equals(mut self) -> Result(unit, Failure) {
+    self.space(false)
+    if self.peek() != '=' { return .err(self.fail("expected `=`")) }
+    self.i += 1
+    self.space(false)
+    .ok
+}
+
+fn Reader.text(self, k: str, v: Value) !alloc -> Result(str, Failure) {
+    if let .text(t) = v { .ok(t) } else { .err(self.fail("`${k}` is a string")) }
+}
+
+pub fn parse(src: str) !alloc -> Result(Manifest, Failure) {
+    let r = Reader { src }
+    let m = Manifest {}
+    let table = ""
+    while true {
+        r.space(true)
+        if r.i >= src.len() { break }
+        if r.peek() == '[' {
+            r.i += 1
+            table = r.key()?
+            if table != "package" && table != "dependencies" {
+                return .err(r.fail("there is no table `[${table}]`; there are `[package]` and `[dependencies]`"))
+            }
+            if r.peek() != ']' { return .err(r.fail("expected `]`")) }
+            r.i += 1
+            continue
+        }
+        let k = r.key()?
+        r.equals()?
+        let v = r.value()?
+        r.space(false)
+        if r.i < src.len() && r.peek() != '\n' { return .err(r.fail("one setting a line")) }
+        if table == "" { return .err(r.fail("`${k}` must be under `[package]` or `[dependencies]`")) }
+        if table == "package" {
+            match k {
+                "name" => { m.name = r.text(k, v)? }
+                "version" => { m.version = r.text(k, v)? }
+                "entry" => { m.entry = r.text(k, v)? }
+                "lib" => { m.lib = r.text(k, v)? }
+                _ => return .err(r.fail("`[package]` has no setting `${k}`; there are name, version, entry and lib"))
+            }
+            continue
+        }
+        let d = Dep { name: k }
+        let .table(entries) = v else { return .err(r.fail("a dependency is a table: `${k} = { path = \"../${k}\" }`")) }
+        for e in entries {
+            match e.key {
+                "trusted" => {
+                    let .boolean(b) = e.value else { return .err(r.fail("`trusted` is `true` or `false`")) }
+                    d.is_trusted = b
+                }
+                "effects" => {
+                    let .list(xs) = e.value else { return .err(r.fail("`effects` is a list: `effects = [\"alloc\", \"io\"]`")) }
+                    let set = 0
+                    for x in xs {
+                        let .some(bit) = types.effect(x) else { return .err(r.fail("there is no effect `${x}`")) }
+                        set = set | bit
+                    }
+                    d.effects = .some(set)
+                }
+                "path" => { d.path = .some(r.text(e.key, e.value)?) }
+                "git" => { d.git = .some(r.text(e.key, e.value)?) }
+                "rev" => { d.rev = .some(r.text(e.key, e.value)?) }
+                _ => return .err(r.fail("a dependency has no setting `${e.key}`; there are path, git, rev, effects and trusted"))
+            }
+        }
+        if d.path.is_none() == d.git.is_none() { return .err(r.fail("`${k}` needs either `path` or `git`")) }
+        if d.git.is_some() && d.rev.is_none() { return .err(r.fail("`${k}` needs a `rev`: a tag or a commit")) }
+        m.deps.push(d)
+    }
+    .ok(m)
+}
+
+test "package and dependencies" {
+    let m = parse("""
+        [package]
+        name = "spotter" # a comment
+
+        [dependencies]
+        geo = { path = "../geo", effects = ["alloc",
+            "io",] }
+        maps = { git = "https://example.com/maps", rev = "v1.2", trusted = true }
+        """)?
+    assert_eq(m.name, "spotter")
+    assert_eq(m.deps.len(), 2)
+    assert_eq(m.deps[0].effects, .some(types.ALLOC | types.effect("io").unwrap()))
+    assert(m.deps[1].is_trusted)
+    let .err(f) = parse("[package]\nnaem = \"x\"\n") else { panic("accepted a typo") }
+    assert_eq(f.line, 2)
+}
+
+test "manifest errors point at the line being read" {
+    let .err(f) = parse("[dependencies]\ngeo = { path = \"a\", effects = [\n    \"missing\"] }") else {
+        panic("accepted a bad effect")
+    }
+    assert_eq(f, Failure { line: 3, message: "there is no effect `missing`" })
+    let .err(g) = parse("[dependencies]\nfoo = { git = \"url\" }") else { panic("accepted an unpinned dependency") }
+    assert_eq(g.message, "`foo` needs a `rev`: a tag or a commit")
+    let m = parse("[package]\nname = \"a\\nβ\\\"!\"")?
+    assert_eq(m.name, "a\nβ\"!")
+}
