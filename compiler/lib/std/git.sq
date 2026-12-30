@@ -458,9 +458,11 @@ pub fn Repo.tree(self: Repo, oid: str) !alloc !fs -> Result(Vec(TreeEntry), GitE
 }
 
 /// Walks commit history in breadth-first parent order from `start_oid` (up to `limit`, or all if `<= 0`).
+/// In a shallow clone it ends where the clone does.
 pub fn Repo.log(self: Repo, start_oid: str, limit: i64) !alloc !fs -> Result(Vec(Commit), GitError) {
     let out: Vec(Commit) = []
     let seen: HashMap(str, bool) = HashMap.new()
+    let last = (fs.read_text("${self._common}/shallow") ?? "").words()
     let queue: Vec(str) = [self.resolve(start_oid)?]
     let qi = 0
     while qi < queue.len() && (limit <= 0 || out.len() < limit) {
@@ -469,7 +471,7 @@ pub fn Repo.log(self: Repo, start_oid: str, limit: i64) !alloc !fs -> Result(Vec
         if seen.contains(oid) { continue }
         seen.insert(oid, true)
         let c = self.commit(oid)?
-        for par in c.parents { if !seen.contains(par) { queue.push(par) } }
+        if !last.contains(oid) { for par in c.parents { if !seen.contains(par) { queue.push(par) } } }
         out.push(c)
     }
     .ok(out)

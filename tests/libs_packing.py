@@ -2143,6 +2143,10 @@ fn main() !alloc !fs !io !panic -> Result(unit) {
     actual = run_lines(binary, [f"refs {twice}"])[0].split(",")
     assert actual == refs, (len(actual), len(refs), set(actual) ^ set(refs))
 
+    # A shallow clone, as CI makes them: the parent of its last commit is not there.
+    git_out(folder, "clone", "-q", "--depth", "1", f"file://{twice}", str(Path(folder) / "shallow"))
+    assert len(run_lines(binary, [f"log {Path(folder) / 'shallow'}"])[0].split("|")) == 1
+
     # Compare refs
     want_refs = sorted(
         f"{line.split()[1]}={line.split()[0]}"
