@@ -1933,8 +1933,25 @@ const Fun = struct {
         };
     }
 
+    /// `a + b + c`, in one step instead of one for each `+`.
+    fn sum(f: *Fun, n: *const Node) Val {
+        const g = f.g;
+        var parts: std.ArrayList(*const Node) = .empty;
+        var x = n;
+        while (x.kind == .binary) : (x = x.kind.binary.lhs) parts.append(g.a, x.kind.binary.rhs) catch oom();
+        parts.append(g.a, x) catch oom();
+        std.mem.reverse(*const Node, parts.items);
+        var code: Buf = .empty;
+        for (parts.items, 0..) |part, i| {
+            const v = f.steady(part, f.expr(part), parts.items[i + 1 ..]);
+            code.appendSlice(g.a, g.fmt("{s}{s}", .{ if (i == 0) "" else ", ", v.code })) catch oom();
+        }
+        return f.owned(.str, g.fmt("sq_str_concat_all({d}, (SqStr[]){{{s}}})", .{ parts.items.len, code.items }));
+    }
+
     fn binary(f: *Fun, n: *const Node, op: tir.BinOp, l: *const Node, r: *const Node) Val {
         const g = f.g;
+        if (op == .add and n.ty == .str and l.kind == .binary) return f.sum(n);
         const a = f.steady(l, f.expr(l), &.{r});
         const b = f.expr(r);
         const ty = l.ty;
@@ -1949,12 +1966,7 @@ const Fun = struct {
                 return plain(.bool_, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));
             },
             .bit_and, .bit_or, .bit_xor => return plain(n.ty, g.fmt("(({s})({s} {s} {s}))", .{ g.cType(n.ty), a.code, opText(op), b.code })),
-            .add => if (ty == .str) {
-                // The left side of a longer sum is nobody else's: the rest goes on its end.
-                if (!a.owned or l.kind != .binary) return f.owned(.str, g.fmt("sq_str_concat({s}, {s})", .{ a.code, b.code }));
-                f.line("sq_str_append(&{s}, {s});", .{ a.code, b.code });
-                return a;
-            },
+            .add => if (ty == .str) return f.owned(.str, g.fmt("sq_str_concat({s}, {s})", .{ a.code, b.code })),
             else => {},
         }
         if (ty == .f64) return plain(.f64, g.fmt("({s} {s} {s})", .{ a.code, opText(op), b.code }));

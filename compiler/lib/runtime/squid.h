@@ -216,6 +216,7 @@ SqStr sq_str_new(const char *p, int64_t n);
 SqStr sq_str_room(int64_t n);
 SqStr sq_str_z(const char *p);
 SqStr sq_str_concat(SqStr a, SqStr b);
+SqStr sq_str_concat_all(int n, const SqStr *parts);
 /// `*s += t`, in place when nobody shares the buffer.
 void sq_str_append(SqStr *s, SqStr t);
 /// Room for `n` more bytes at the end of `*s`, which becomes the only owner of its buffer.

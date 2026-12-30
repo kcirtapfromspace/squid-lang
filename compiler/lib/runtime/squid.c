@@ -283,6 +283,20 @@ SqStr sq_str_concat(SqStr a, SqStr b) {
     if (b.len) memcpy((char *)r.ptr + a.len, b.ptr, (size_t)b.len);
     return r;
 }
+SqStr sq_str_concat_all(int n, const SqStr *parts) {
+    int64_t len = 0;
+    for (int i = 0; i < n; i++) {
+        if (SQ_UNLIKELY(parts[i].len > INT64_MAX - len)) sq_trap(sq_site, "out of memory");
+        len += parts[i].len;
+    }
+    SqStr r = sq_str_new(0, len);
+    char *to = (char *)r.ptr;
+    for (int i = 0; i < n; i++) {
+        if (parts[i].len) memcpy(to, parts[i].ptr, (size_t)parts[i].len);
+        to += parts[i].len;
+    }
+    return r;
+}
 char *sq_cstr(SqStr s) {
     if (s.len && memchr(s.ptr, 0, (size_t)s.len)) return 0;
     char *p = sq_alloc((size_t)s.len + 1);

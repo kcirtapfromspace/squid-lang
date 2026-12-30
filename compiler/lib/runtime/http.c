@@ -8,6 +8,7 @@
 #include <sys/event.h>
 #endif
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/tcp.h>
 #include <netinet/in.h>
 #include <strings.h>
@@ -348,6 +349,8 @@ struct HttpConn {
     HttpConn *next;
     HttpRequest req;
     SqStr in, out;
+    /// What follows `out`, when it is too large to be copied for that.
+    SqVec *body;
     size_t scan, sent;
     int64_t deadline;
     /// Of the reply, what the client had not received when the system had no more room.
@@ -452,7 +455,10 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
     }
     if (r) sq_str_append(&c->out, r->headers);
     sq_str_append(&c->out, SQ_LIT("\r\n"));
-    if (body && !q->head) sq_str_append(&c->out, (SqStr){0, body->data, body->len});
+    if (!body || q->head) return;
+    if (body->len <= 16384) return sq_str_append(&c->out, (SqStr){0, body->data, body->len});
+    c->body = body;
+    sq_retain(&body->h);
 }
 static int http_hex(unsigned char b) {
     if (b >= '0' && b <= '9') return b - '0';
@@ -963,6 +969,15 @@ static void http_takeover_drain(HttpServer *s) {
 
 // ---- one connection
 
+static size_t http_size(const HttpConn *c) { return (size_t)c->out.len + (size_t)sq_vec_len(c->body); }
+static ssize_t http_send(HttpConn *c) {
+    size_t head = (size_t)c->out.len, sent = c->sent;
+    if (!c->body) return send(c->fd, c->out.ptr + sent, head - sent, 0);
+    size_t of_body = sent > head ? sent - head : 0;
+    struct iovec v[2] = {{(char *)c->out.ptr + sent, head - sent}, {c->body->data + of_body, c->body->len - of_body}};
+    int first = sent >= head;
+    return sendmsg(c->fd, &(struct msghdr){.msg_iov = v + first, .msg_iovlen = 2 - first}, 0);
+}
 static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     HttpServer *s = w->s;
     int fd = c->fd;
@@ -1001,16 +1016,18 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     }
     for (;;) {
         if (c->out.len) {
-            ssize_t n = send(fd, c->out.ptr + c->sent, c->out.len - c->sent, 0);
+            ssize_t n = http_send(c);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return n < 0 && errno == EAGAIN;
             c->sent += n;
             c->deadline = now + s->idle;
-            if (c->sent < (size_t)c->out.len) {
+            if (c->sent < http_size(c)) {
                 c->unsent = net_unsent(fd);
                 return true;
             }
             c->unsent = 0;
+            sq_vec_drop(c->body, &sq_t_u8);
+            c->body = NULL;
             if (c->takeover) {
                 http_takeover_handoff(w, c);
                 return false;
@@ -1058,6 +1075,7 @@ static void http_forget(HttpWorker *w, HttpConn *c) {
     http_clear(&c->req, w->s->field);
     sq_str_drop(c->in);
     sq_str_drop(c->out);
+    sq_vec_drop(c->body, &sq_t_u8);
     sq_handle_drop(c->takeover);
     free(c);
 }

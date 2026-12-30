@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -226,6 +227,21 @@ def benchmark(port):
             piece = c.recv(4096)
             assert piece
             sample += piece
+    # A large body goes out in pieces, not copied behind the head.
+    with socket.socket() as c:
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        c.settimeout(5)
+        c.connect(("127.0.0.1", port))
+        bodies = [os.urandom(n) for n in (16384, 16385, 900000, 0, 5, 200000)]
+        sender = threading.Thread(target=c.sendall, args=(b"".join(
+            POST + b"Content-Length: %d\r\n\r\n" % len(b) + b for b in bodies) + GET,))
+        sender.start()
+        with c.makefile("rb", buffering=5000) as f:
+            for body in bodies:
+                assert reply(f, 200) == body
+                time.sleep(0.05)
+            assert reply(f, 200) == b"hello"
+        sender.join()
     with contextlib.ExitStack() as stack:
         sockets = [stack.enter_context(connect(port)) for _ in range(32)]
         buffers = {c: bytearray() for c in sockets}
