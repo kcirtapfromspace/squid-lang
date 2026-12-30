@@ -19174,3 +19174,9 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
   `SQUIDC` set.
 - Compression, measured for the first time: `zstd.compress` packed worse than LZ4, `brotli.compress` only stored, and LZ4 unpacked 14 times slower than
   the reference. `xs.extend(ys[a..b])` is now one copy without a vector in between, also when `ys` is `xs`. The rest went to Codex.
+
+## v1, Round 16: reviewing the speed work (2026-12-30)
+
+- With `xs.extend(xs[-2..9223372036854775807])`, the sanitizer caught the subtraction before the slice check. The shared runtime now checks both ends first.
+- A file in a folder called `lib/std` could import the embedded `std/_lz`. Both compilers now keep embedded helpers for embedded modules. When testing library sources, a registered module can still load its neighbour on disk. Neither compiler suggests changing `import "_lz"` to a forbidden import.
+- A comparison that reads the list and gives no ordering agreed for small elements and counted records. Brotli, XZ and Zstandard round-tripped random and repeating inputs of 1, 2 and 4 MiB. Packing times showed no quadratic growth in those runs.

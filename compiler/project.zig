@@ -282,17 +282,21 @@ pub const Project = struct {
         const missing = "there is no {s}";
         if (std.mem.startsWith(u8, im.path, "std/")) {
             const l = lib(im.path[4..]);
-            // `_name` is for the library alone.
-            const hidden = std.mem.startsWith(u8, im.path[4..], "_") and package != 0 and !p.packages.items[package].is_std;
-            if (l == null or hidden) {
+            // Only embedded modules can import embedded helpers. When testing the
+            // library from disk, its modules use the helper beside them.
+            const internal = std.mem.startsWith(u8, im.path[4..], "_") and package != 0;
+            if (l != null and p.packages.items.len > 1 and p.packages.items[1].is_std) {
+                const importer = p.modules.items[from].name;
+                if (!internal or (package == 1 and std.mem.startsWith(u8, importer, "std/") and lib(importer[4..]) != null)) {
+                    const file = p.join(&.{ p.packages.items[1].dir, p.diags.print("{s}.sq", .{im.path[4..]}) });
+                    if (try p.load(file, 1)) |id| return id;
+                }
+            }
+            if (l == null or internal) {
                 p.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `{s}`; it has {s}", .{ im.path[4..], comptime names() });
                 return null;
             }
             const path = p.diags.print("{s}.sq", .{im.path});
-            if (p.packages.items.len > 1 and p.packages.items[1].is_std) {
-                const file = p.join(&.{ p.packages.items[1].dir, p.diags.print("{s}.sq", .{im.path[4..]}) });
-                if (try p.load(file, 1)) |id| return id;
-            }
             return p.by_path.get(path) orelse try p.add(im.path, path, l.?.source, 0);
         }
         if (package == 0) return null;
@@ -315,7 +319,7 @@ pub const Project = struct {
             const local = p.join(&.{ std.fs.path.dirname(p.absolute(from)) orelse "/", p.diags.print("{s}.sq", .{im.path}) });
             if (p.exists(local)) {
                 p.diags.add(.{ .severity = .@"error", .code = "IMP_NOT_FOUND", .span = im.path_span, .message = p.diags.print("a file next to this one is `\"./{s}\"`", .{im.path}), .fix = .{ .span = im.path_span, .text = p.diags.print("\"./{s}\"", .{im.path}) } });
-            } else if (lib(im.path) != null) {
+            } else if (!std.mem.startsWith(u8, im.path, "_") and lib(im.path) != null) {
                 p.diags.add(.{ .severity = .@"error", .code = "IMP_NOT_FOUND", .span = im.path_span, .message = p.diags.print("the standard library's is `\"std/{s}\"`", .{im.path}), .fix = .{ .span = im.path_span, .text = p.diags.print("\"std/{s}\"", .{im.path}) } });
             } else p.diags.err("IMP_NOT_FOUND", im.path_span, "squid.toml has no dependency `{s}`; add it with `squidc add {s} --path DIR` or `--git URL --rev TAG`", .{ name, name });
             return null;
