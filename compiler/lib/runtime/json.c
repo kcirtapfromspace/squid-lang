@@ -549,7 +549,7 @@ typedef struct {
 static void json_char(JsonWriter *w, char c) {
     SqStrBuf *b = (SqStrBuf *)w->out.buf;
     if (b && w->out.len < b->cap)
-        b->data[w->out.len] = c;
+        sq_str_data(b)[w->out.len] = c;
     else
         *sq_str_grow(&w->out, 1) = c;
     w->out.len++;

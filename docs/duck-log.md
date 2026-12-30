@@ -19200,7 +19200,23 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
 - `evals/agents/` has a design for the question that no public benchmark answers: the same tasks for a coding model in many languages, with hidden tests.
   Nothing has been run.
 
-## v1, Round 18: skipping text in regular expressions (2026-12-30)
+## v1, Round 18: as fast as Rust (2026-12-30)
+
+The user: "work on getting comparable speed". Claude took the trees and the maps in the two compilers, Codex regular expressions, text and JSON.
+
+**Trees and maps.**
+
+- A child of an enum's own type lies in a block of its own. If its value is the first variant without a payload, that is now a null pointer:
+  `Tree.empty` as a child allocates nothing. Readers get the address of one constant. Half of the blocks in `binary-trees` were such children.
+- `m[k] = … m.get(k) …` looks once, if `m` and `k` are variables or fields and nothing in the new value can change them. The entry's number stays
+  right, since only an insertion or a removal moves entries, and both need `mut`.
+- `text[a..b]` in passing is borrowed from the text, like an element from its list. What guards elements guards it: if something that runs
+  before its last use can change the variable, it is counted after all.
+- **A hole of our own, found on the way.** `?` on a `Result` or `Option` that lies inside its own value (`enum E { more(Option(E)) }`) took the value
+  out of its block without looking whether others held that block: use after free, in safe code. With an error of such a type the C did
+  not compile. The random programs had no such type; now they do, and find it in the published version within 40 programs.
+
+**Regular expressions.**
 
 - A bounded walk of the compiled pattern collects up to sixteen ASCII prefixes of up to eight bytes. On arm64, up to eight
   prefixes fit in the bits of a byte. A table lookup for sixteen positions at once rules most of them out. For larger sets
@@ -19210,3 +19226,23 @@ The user: "we need a full suite of libraries too". Codex wrote most, Gemini twel
 - Both compilers lower a direct `find_all(s).len()` to counting spans. Literal replacements append the gaps as they go.
   Setting up the filter for short calls to `matches` cost more than walking the text, so below 32 bytes it stays off.
   If a short text lacks every possible first byte, `matches` can answer before taking the lock.
+
+**Reading, walking and printing text.**
+
+- A byte vector can share its block with a string. The vector's former padding holds the capacity seen by the string,
+  including the two words before the bytes. Giving every string a vector-sized header cost the web test another page
+  after warm-up. Ordinary strings keep their small header.
+- Both compilers already walked direct calls to `lines`, `words`, `split` and `chars`. A local used only by a loop
+  in the same block now works too. The text and separator are evaluated and retained at the declaration.
+- For a printed interpolation of primitive values, even the last checked expression has to run before the first byte
+  goes out. Short lines take one call to stdio. Longer ones hold the stdout lock across writes.
+- The record comparison was already inlined. Moving the two tails outside the merge loop kept the order of calls
+  to the comparison, including for a comparison with effects. Changing the run length could change those calls.
+- A word-at-a-time search for the first newline in short lines did no better than `memchr`. It stayed out.
+
+**JSON.**
+
+- Texts are scanned eight bytes at a time, and one without escapes is borrowed until it is kept. Digits are added up while they are scanned.
+  A decimal with at most 19 digits is one product with a power of ten; if the product comes within two units of a rounding limit, the exact
+  parser decides. 960,000 decimals, most of them next to such a limit, agree with Python's.
+- The scanner counts what a list or an object holds, so each gets one block of the right size.

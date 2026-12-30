@@ -318,8 +318,8 @@ SqStr sq_str_new(const char *p, int64_t n) {
     SqStrBuf *b = sq_block(sizeof(SqStrBuf) + (size_t)n);
     b->h.rc = 1;
     b->cap = n;
-    if (p) memcpy(b->data, p, (size_t)n);
-    return (SqStr){&b->h, b->data, n};
+    if (p) memcpy(sq_str_data(b), p, (size_t)n);
+    return (SqStr){&b->h, sq_str_data(b), n};
 }
 /// An empty text that can grow by `n` bytes in place.
 SqStr sq_str_room(int64_t n) {
@@ -339,16 +339,16 @@ char *sq_str_grow(SqStr *s, int64_t n) {
     int64_t want = s->len + n;
     uint64_t max = SIZE_MAX - sizeof(SqStrBuf) - 1;
     if (SQ_UNLIKELY((uint64_t)want > max)) sq_trap(sq_site, "out of memory");
-    if (b && sq_unique(&b->h) && (s->ptr - b->data) + want <= b->cap) return (char *)s->ptr + s->len;
+    if (b && sq_unique(&b->h) && (s->ptr - sq_str_data(b)) + want <= b->cap) return (char *)s->ptr + s->len;
     int64_t cap = want < 32 ? 32 : want;
     if (cap < s->len * 2) cap = s->len * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
-    if (b && sq_unique(&b->h) && s->ptr == b->data) {
+    if (b && sq_unique(&b->h) && s->ptr == sq_str_data(b)) {
         b = sq_block_grow(b, sizeof(SqStrBuf) + (size_t)cap);
         b->cap = cap;
         s->buf = &b->h;
-        s->ptr = b->data;
-        return b->data + s->len;
+        s->ptr = sq_str_data(b);
+        return sq_str_data(b) + s->len;
     }
     // A part of a text that nobody else holds is copied too, but no one could avoid that.
     if (b && !sq_unique(&b->h)) sq_profile_note(SQ_COPY, s->len, 1 << 16);
@@ -420,6 +420,13 @@ static int sq_utf8_len(const uint8_t *p, int64_t left) {
 }
 static bool sq_utf8_ok(const uint8_t *p, int64_t n) {
     for (int64_t i = 0; i < n;) {
+        while (n - i >= 8) {
+            uint64_t word;
+            memcpy(&word, p + i, sizeof word);
+            if (word & UINT64_C(0x8080808080808080)) break;
+            i += 8;
+        }
+        if (i == n) break;
         int k = sq_utf8_len(p + i, n - i);
         if (!k) return false;
         i += k;
@@ -589,6 +596,16 @@ static SqStr sqx_str_lower(SqStr s) {
 static bool sq_parse_u(SqStr s, uint64_t *out) {
     if (s.len == 0) return false;
     uint64_t n = 0;
+    // Even nineteen nines fit in u64.
+    if (s.len <= 19) {
+        for (int64_t i = 0; i < s.len; i++) {
+            unsigned d = (unsigned char)s.ptr[i] - '0';
+            if (d > 9) return false;
+            n = n * 10 + d;
+        }
+        *out = n;
+        return true;
+    }
     for (int64_t i = 0; i < s.len; i++) {
         unsigned d = (unsigned char)s.ptr[i] - '0';
         if (d > 9 || __builtin_mul_overflow(n, 10, &n) || __builtin_add_overflow(n, d, &n)) return false;
@@ -640,8 +657,7 @@ static bool sq_parse_f(SqStr s, double *out) {
     *out = x;
     return true;
 }
-static bool sqx_str__is_int(SqStr s) { int64_t n; return sq_parse_i(s, &n); }
-static int64_t sqx_str__int(SqStr s) { int64_t n = 0; sq_parse_i(s, &n); return n; }
+static bool sqx_str__parse_int(SqStr s, int64_t *out) { return sq_parse_i(s, out); }
 static bool sqx_str__is_uint(SqStr s) { uint64_t n; return sq_parse_u(s, &n); }
 static uint64_t sqx_str__uint(SqStr s) { uint64_t n = 0; sq_parse_u(s, &n); return n; }
 static bool sqx_str__is_float(SqStr s) { double n; return sq_parse_f(s, &n); }
@@ -709,16 +725,41 @@ static SqStr sqx_f64_to_fixed(double x, int64_t digits) {
 
 // ---- showing
 
+static SqStr sq_decimal(char *start, uint64_t n, bool neg) {
+    // floor(log10(2) * bits) is at most one away from the digit count.
+    static const uint64_t powers[] = {
+        1ULL, 10ULL, 100ULL, 1000ULL,
+        10000ULL, 100000ULL, 1000000ULL, 10000000ULL,
+        100000000ULL, 1000000000ULL, 10000000000ULL, 100000000000ULL,
+        1000000000000ULL, 10000000000000ULL, 100000000000000ULL, 1000000000000000ULL,
+        10000000000000000ULL, 100000000000000000ULL, 1000000000000000000ULL, 10000000000000000000ULL
+    };
+    int d = ((64 - __builtin_clzll(n | 1)) * 1233) >> 12;
+    char *end = start + neg + d + (n >= powers[d] || !n);
+    static const char pairs[] =
+        "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+        "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    char *p = end;
+    while (n >= 100) {
+        p -= 2;
+        memcpy(p, pairs + 2 * (n % 100), 2);
+        n /= 100;
+    }
+    if (n < 10) *--p = (char)('0' + n);
+    else {
+        p -= 2;
+        memcpy(p, pairs + 2 * n, 2);
+    }
+    if (neg) *--p = '-';
+    return (SqStr){0, p, end - p};
+}
 void sq_show_u64(SqStr *b, uint64_t n) {
     char s[20];
-    int i = 20;
-    do s[--i] = (char)('0' + n % 10);
-    while (n /= 10);
-    sq_str_append(b, (SqStr){0, s + i, 20 - i});
+    sq_str_append(b, sq_decimal(s, n, false));
 }
 void sq_show_i64(SqStr *b, int64_t n) {
-    if (n < 0) sq_str_append(b, SQ_LIT("-"));
-    sq_show_u64(b, n < 0 ? 0 - (uint64_t)n : (uint64_t)n);
+    char s[20];
+    sq_str_append(b, sq_decimal(s, n < 0 ? 0 - (uint64_t)n : (uint64_t)n, n < 0));
 }
 // The shortest digits that read back as the same number, and among those the nearest. After Raffaello Giulietti, "The
 // Schubfach way to render doubles": three products with a power of ten, exact enough to decide everything.
@@ -828,10 +869,10 @@ static uint64_t sq_shortest(double value, int *power) {
     return s + (at > 4 * s + 2 || (at == 4 * s + 2 && (s & 1)));
 }
 /// The shortest text that reads back as the same number. Up to 15 digits are written out, more only if they are needed.
-void sq_show_f64(SqStr *b, double x) {
-    if (isnan(x)) return sq_str_append(b, SQ_LIT("nan"));
-    if (isinf(x)) return sq_str_append(b, x < 0 ? SQ_LIT("-inf") : SQ_LIT("inf"));
-    char s[40], digits[20];
+static SqStr sq_float_text(char *s, double x) {
+    if (isnan(x)) return SQ_LIT("nan");
+    if (isinf(x)) return x < 0 ? SQ_LIT("-inf") : SQ_LIT("inf");
+    char digits[20];
     int n = 0, power = 0, i = 20;
     if (signbit(x)) s[n++] = '-';
     uint64_t m = x == 0 ? 0 : sq_shortest(fabs(x), &power);
@@ -863,7 +904,11 @@ void sq_show_f64(SqStr *b, double x) {
             n += count - before;
         } else s[n++] = '0';
     }
-    sq_str_append(b, (SqStr){0, s, n});
+    return (SqStr){0, s, n};
+}
+void sq_show_f64(SqStr *b, double x) {
+    char s[40];
+    sq_str_append(b, sq_float_text(s, x));
 }
 static void sq_show_quoted(SqStr *b, SqStr s) {
     sq_str_append(b, SQ_LIT("\""));
@@ -990,7 +1035,9 @@ static const SqType sq_t_fn SQ_UNUSED = {.kind = SQ_FN, .size = sizeof(SqFn), .n
 
 void sq_vec_free(void *p, const SqType *t) {
     SqVec *v = p;
-    if (t->drop)
+    if (t->kind == SQ_STR) {
+        for (int64_t i = 0; i < v->len; i++) sq_str_drop(((SqStr *)v->data)[i]);
+    } else if (t->drop)
         for (int64_t i = 0; i < v->len; i++) t->drop(v->data + i * t->size);
     sq_block_free(v, sizeof(SqVec) + (size_t)v->cap * t->size);
 }
@@ -1011,7 +1058,7 @@ __attribute__((noinline)) void sq_vec_make(SqVec **v, int64_t extra, const SqTyp
     int64_t cap = x->cap * 2 < need ? need : x->cap * 2;
     if ((uint64_t)cap > max) cap = (int64_t)max;
     x = sq_block_grow(x, sizeof(SqVec) + (size_t)cap * t->size);
-    x->cap = cap;
+    sq_vec_capacity(x, cap);
     *v = x;
 }
 SqVec *sq_vec_copy(const SqVec *v, int64_t cap, const SqType *t) {
@@ -1048,10 +1095,38 @@ static SqVec *sq_bytes_new(const void *p, int64_t n) {
     }
     return v;
 }
+// Use the same borrowed pieces as a direct loop. No boundary rechecks:
+// ASCII space, CR and LF cannot occur within a multibyte sequence.
+static SqVec *sq_collect_text(SqStr s, bool lines) {
+    int64_t at = 0, refs = 0;
+    SqStr part;
+    if (!(lines ? sq_next_line(s, &at, &part) : sq_next_word(s, &at, &part))) return NULL;
+    SqVec *v = sq_vec_with(4, &sq_t_str);
+    do {
+        if (v->len == v->cap) sq_vec_make(&v, 1, &sq_t_str);
+        ((SqStr *)v->data)[v->len++] = part;
+        refs += part.buf != NULL;
+    } while (lines ? sq_next_line(s, &at, &part) : sq_next_word(s, &at, &part));
+    // The caller holds the source throughout. Only nonempty pieces share it.
+    if (refs) {
+        if (SQ_UNLIKELY(sq_threads)) __atomic_fetch_add(&s.buf->rc, refs, __ATOMIC_RELAXED);
+        else s.buf->rc += refs;
+    }
+    return v;
+}
+static SqVec *sqx_str_words(SqStr s) { return sq_collect_text(s, false); }
+static SqVec *sqx_str_lines(SqStr s) { return sq_collect_text(s, true); }
+
 static SqVec *sqx_str_bytes(SqStr s) { return sq_bytes_new(s.ptr, s.len); }
 static bool sqx__utf8_ok(SqVec *v) { return !v || sq_utf8_ok((const uint8_t *)v->data, v->len); }
-static SqStr sqx__from_bytes(SqVec *v) { return v ? sq_str_new(v->data, v->len) : (SqStr){0, "", 0}; }
-static SqStr sqx_str_from_utf8_lossy(SqVec *v) { return v ? sq_str_lossy(v->data, v->len) : (SqStr){0, "", 0}; }
+static SqStr sqx__from_bytes(SqVec *v) {
+    if (!sq_vec_len(v)) return (SqStr){0, "", 0};
+    sq_retain(&v->h);
+    return (SqStr){&v->str.h, v->data, v->len};
+}
+static SqStr sqx_str_from_utf8_lossy(SqVec *v) {
+    return sqx__utf8_ok(v) ? sqx__from_bytes(v) : sq_str_lossy(v->data, v->len);
+}
 
 static inline int64_t sqx_Vec_len(SqVec *v, const SqType *t SQ_UNUSED) { return sq_vec_len(v); }
 static SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site) {
@@ -1465,6 +1540,44 @@ static void sqx_write(SqStr s) {
     if (sq_sampling) return;
 #endif
     if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+// One stdout lock for the whole line, including long pieces. Keep stdio's
+// normal line buffering and error flag. No user code runs under the lock.
+static SQ_LINE_INLINE void sqx_line_str(SqLine *b, SqStr s) {
+    if (!s.len) return;
+    if ((uint64_t)s.len > sizeof b->data - b->len) {
+        if (!b->locked) {
+            flockfile(stdout);
+            b->locked = true;
+        }
+        sqx_write((SqStr){0, b->data, b->len});
+        b->len = 0;
+        return sqx_write(s);
+    }
+    memcpy(b->data + b->len, s.ptr, s.len);
+    b->len += s.len;
+}
+static SQ_LINE_INLINE void sq_line_number(SqLine *b, uint64_t n, bool neg) {
+    if (sizeof b->data - b->len >= 20) {
+        b->len += sq_decimal(b->data + b->len, n, neg).len;
+    } else {
+        char s[20];
+        sqx_line_str(b, sq_decimal(s, n, neg));
+    }
+}
+static SQ_LINE_INLINE void sqx_line_i64(SqLine *b, int64_t n) {
+    sq_line_number(b, n < 0 ? 0 - (uint64_t)n : (uint64_t)n, n < 0);
+}
+static SQ_LINE_INLINE void sqx_line_u64(SqLine *b, uint64_t n) { sq_line_number(b, n, false); }
+static SQ_LINE_INLINE void sqx_line_f64(SqLine *b, double x) {
+    char s[40];
+    sqx_line_str(b, sq_float_text(s, x));
+}
+static SQ_LINE_INLINE void sqx_line_bool(SqLine *b, bool x) { sqx_line_str(b, x ? SQ_LIT("true") : SQ_LIT("false")); }
+static SQ_LINE_INLINE void sqx_line_end(SqLine *b) {
+    sqx_line_str(b, SQ_LIT("\n"));
+    sqx_write((SqStr){0, b->data, b->len});
+    if (b->locked) funlockfile(stdout);
 }
 static void sqx_print(const void *x, const SqType *t) {
 #ifdef __wasi__

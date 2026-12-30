@@ -379,3 +379,19 @@ pub fn lock(path: str, ms: i64) !alloc !fs !time -> Result(Lock, FsError) {
     .ok(Lock { _h: h })
 }
 extern fn _wait_lock(path: str, ms: i64, mut code: i32) !alloc !fs !time -> handle from "squid"
+
+test "bulk reads respect the cursor, limits and UTF-8 boundaries" {
+    let d = temp_dir()?
+    defer remove_all(d).unwrap()
+    let p = d + "/text"
+    let text = "abcdefg🦑".repeat(3000)
+    write_text(p, text)?
+    assert_eq(read_text(p)?, text)
+    let f = open(p)?
+    f.seek(7)?
+    assert_eq(f.read(10000)?, text.bytes()[7..10007])
+    assert_eq(f.read(50000)?, text.bytes()[10007..])
+    assert(f.read(50000)?.is_empty())
+    append(p)?.write([255])?
+    assert_eq(read_text(p).error().unwrap().kind, .not_text)
+}
