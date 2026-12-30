@@ -1,0 +1,47 @@
+# Trials
+
+Squid says that it is fast, safe and small. This folder tries to show that it is not, next to Rust, Zig, Python, Blood and,
+where it helps, C. Every number can be made again: `python3 evals/run.py`.
+
+The rules were written before the first result of these trials. Only `nbody` and a program with trees had been measured before, against
+Rust, in `bench/`.
+
+## What is claimed, and what would refute it
+
+| Claim | Refuted when |
+|---|---|
+| A program that calls no C cannot touch memory that is not its own | one case in `safety/` goes on after such an access, or a sanitizer reports one |
+| A mistake is refused or stops the program with its place; it is never silent | a case in `safety/` ends with exit code 0 and a wrong answer |
+| Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks |
+| Compression in the library is correct and usable | a file does not come back, a reference program cannot read what we wrote or we cannot read what it wrote, or we are more than 5 times slower than the reference |
+| Input from outside cannot stop a program or make it do endless work | a case in `security/` traps, hangs, or takes memory out of proportion |
+| A dependency cannot do in secret what its signature does not say | a package in `security/supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so |
+
+## Rules
+
+1. **Programs of other languages come from their own people** where they exist: the Benchmarks Game, and the benchmark collections of
+   the languages themselves. They are fetched, not copied, at a fixed revision. What we had to write ourselves is marked, and its
+   reviewer is not its author.
+2. **The same work.** Outputs are compared before anything is timed. Each speed row says whether it is the same algorithm line by line,
+   or the best safe program we know.
+3. **Each language as its users ship it**: `cargo build --release`, `zig build-exe -O ReleaseSafe`, `python3`, `squidc build`,
+   `blood build --release`. Rows for Rust with overflow checks and for Zig's `ReleaseFast` are extra, and marked, since they
+   promise something else.
+4. **In turns** (A B C, C B A), at least ten rounds, on a machine that does nothing else. Medians, with the spread. A difference smaller than
+   the spread is "the same".
+5. **Losses stay in.** No row is removed because of its result. A case that cannot be written in a language says why.
+6. **Safety cases are the plainest program with the mistake in it**, in safe code, in the build that people ship. Four outcomes count:
+   `refused` by the compiler, `cannot be written`, `stops` with a message, `silent`. A crash by luck (a segmentation fault) is `crashes`, not `stops`.
+7. Versions, flags, machine and date are in every result file.
+
+## Where the cases come from
+
+- `speed/`: the [Benchmarks Game](https://benchmarksgame-team.pages.debian.net/benchmarksgame/), and work that services do: JSON, sorting, maps, text.
+- `safety/`: classes of the [Common Weakness Enumeration](https://cwe.mitre.org/), chosen from its list of the 25 most dangerous and from
+  [NIST's Juliet suite](https://samate.nist.gov/SARD/test-suites), which exists for C, C++, Java and C# only. Ours are new programs, not a port.
+- `compression/`: the Silesia corpus, against the reference programs.
+- `security/`: [Wycheproof](https://github.com/C2SP/wycheproof) for cryptography, [JSONTestSuite](https://github.com/nst/JSONTestSuite) for the parser,
+  and inputs made to do harm: archives that unpack to a thousand times their size or out of their folder, patterns that take exponential
+  time, keys that collide, requests that two servers read differently.
+
+We made Squid, so read our results as those of an interested party, and run them yourself.
