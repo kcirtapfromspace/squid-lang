@@ -109,6 +109,8 @@ typedef struct {
 } SqHdr;
 
 extern bool sq_threads;
+extern _Atomic(void (*)(void)) sq_terminal_cleanup;
+static inline void sq_restore_terminal(void) { void (*f)(void) = sq_terminal_cleanup; if (f) f(); }
 extern _Atomic int sq_tasks;
 /// SIGINT or SIGTERM has come since `proc.catch_stop`.
 extern _Atomic bool sq_stop_flag;

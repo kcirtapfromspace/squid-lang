@@ -1,5 +1,4 @@
 /// A small database of keys and values in one file, whole after a crash.
-/// Embedded key-value log. Squid KV1 format, little-endian lengths and IEEE CRC-32.
 ///
 ///     import "std/kv"
 ///     fn main() !fs !thread !alloc -> Result(unit) {
@@ -8,8 +7,8 @@
 ///         db.batch([kv.Change { key: "x", value: .some([1]) }])?
 ///         .ok
 ///     }
-
-//! Embedded key-value log. Squid KV1 format, little-endian lengths and IEEE CRC-32.
+///
+/// Use local storage with flock support. Compact before the log reaches 64 MiB.
 
 import "std/bytes"
 import "std/fs"
@@ -28,7 +27,7 @@ fn io_error(e: fs.FsError) !alloc -> StoreError { bad(e.show()) }
 pub struct Change { key: str, value: Option(Vec(u8)) = .none }
 struct State {
     file: str
-    lock: str
+    lock: Option(fs.Lock) = .none
     closed: bool = false
     failed: bool = false
     size: i64 = 0
@@ -107,8 +106,8 @@ fn replay(mut s: State, data: Vec(u8)) !alloc -> Result(unit, StoreError) {
     .ok
 }
 
-fn restore(file: str, lock: str) !alloc !fs -> Result(Store, StoreError) {
-    let s = State { file, lock }
+fn restore(file: str, lock: fs.Lock) !alloc !fs -> Result(Store, StoreError) {
+    let s = State { file, lock: .some(lock) }
     match fs.size(file) {
         .ok(n) => {
             if n > LIMIT { return .err(bad("log exceeds 64 MiB")) }
@@ -121,18 +120,14 @@ fn restore(file: str, lock: str) !alloc !fs -> Result(Store, StoreError) {
     .ok(Store { _state: task.Mutex.new(s) })
 }
 
-/// Open a trusted private folder (use a stable absolute path). The LOCK
-/// symlink excludes other opens. After a crash remove it only once the owner
-/// is dead. Incomplete last frames are truncated. Bad CRC fails closed.
-/// The entire log must fit in 64 MiB. No directory fsync or power-loss guarantee.
+/// Open a trusted private folder on local storage. Keep LOCK in place.
+/// The OS releases its flock on process death. Incomplete final frames
+/// are truncated. Bad CRC fails closed.
 pub fn open(folder: str) !alloc !fs -> Result(Store, StoreError) {
     if folder == "" { return .err(bad("empty folder")) }
     fs.make_dir(folder).map_err(io_error)?
-    let lock = path.join(folder, "LOCK")
-    fs.symlink("held", lock).map_err(io_error)?
-    let result = restore(path.join(folder, "data.kv"), lock)
-    if let .err(_) = result { let _ = fs.remove(lock) }
-    result
+    let lock = fs.try_lock(path.join(folder, "LOCK")).map_err(io_error)?
+    restore(path.join(folder, "data.kv"), lock)
 }
 
 fn ready(s: State) -> Result(unit, StoreError) {
@@ -180,10 +175,10 @@ pub fn Store.compact(self: Store) !alloc !fs !thread -> Result(unit, StoreError)
 }
 
 /// Release the lock and close all copies.
-pub fn Store.close(self: Store) !alloc !fs !thread -> Result(unit, StoreError) {
+pub fn Store.close(self: Store) !thread -> Result(unit, StoreError) {
     self._state.with(|mut s| -> Result(unit, StoreError) {
         if !s.closed {
-            fs.remove(s.lock).map_err(io_error)?
+            s.lock = .none
             s.closed = true
             s.index = HashMap.new()
         }
@@ -196,18 +191,18 @@ test "every prefix is a whole batch" {
     let first = data.len()
     data.extend(frame([Change { key: "a" }, Change { key: "b", value: .some([0, 255]) }])?)
     for i in 0..data.len() + 1 {
-        let s = State { file: "", lock: "" }
+        let s = State { file: "" }
         replay(mut s, data[..i])?
         assert_eq(s.index.contains("a"), i >= first && i < data.len())
         assert_eq(s.index.contains("b"), i == data.len())
     }
     data[16] = 7
-    let s = State { file: "", lock: "" }
+    let s = State { file: "" }
     if let .ok(_) = replay(mut s, data) { assert(false) }
 }
 
 test "damaged log" (data: Vec(u8)) {
-    let s = State { file: "", lock: "" }
+    let s = State { file: "" }
     let _ = replay(mut s, data)
     let _ = decode(mut s.index, data)
 }

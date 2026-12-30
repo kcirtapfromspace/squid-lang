@@ -22,13 +22,23 @@ pub struct ProcError { program: str, message: str, timed_out: bool = false }
 /// A diagnostic including the program name.
 pub fn ProcError.show(self: ProcError) !alloc -> str { "cannot run ${self.program}: ${self.message}" }
 
-extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid"
+extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, lines: bool, callback: fn(str, mut str) !any -> bool, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid"
 extern fn _replace(argv: Vec(str)) !proc -> i32 from "squid"
 extern fn _reason(code: i32) !alloc -> str from "squid"
 extern fn _timeout(code: i32) -> bool from "squid"
 
 /// Runs without a shell. The timeout in seconds applies to the process group.
 pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
+    self._execute(false, |_, mut _| false)
+}
+
+/// Start with nonempty input. For each stdout line set the next input, or
+/// return false to close stdin. Output is limited to 8 MiB per stream.
+pub fn Command.dialogue(self: Command, callback: fn(str, mut str) !any -> bool) !proc !alloc -> Result(Output, ProcError) {
+    self._execute(true, callback)
+}
+
+fn Command._execute(self: Command, lines: bool, callback: fn(str, mut str) !any -> bool) !proc !alloc -> Result(Output, ProcError) {
     let program = self.program
     let timeout = self.timeout ?? -1.0
     if self.timeout.is_some() && (!timeout.is_finite() || timeout < 0.0) {
@@ -40,7 +50,7 @@ pub fn Command.run(self: Command) !proc !alloc -> Result(Output, ProcError) {
     let code = 0
     let out: Vec(u8) = []
     let err: Vec(u8) = []
-    let e = _run(argv, vars, self.cwd.is_some(), self.cwd ?? "", self.input, timeout, mut code, mut out, mut err)
+    let e = _run(argv, vars, self.cwd.is_some(), self.cwd ?? "", self.input, timeout, lines, callback, mut code, mut out, mut err)
     if e != 0 { return .err(ProcError { program, message: _reason(e), timed_out: _timeout(e) }) }
     .ok(Output { code, out, err })
 }

@@ -390,4 +390,49 @@ static bool sqx_fs_is_executable(SqStr path) {
     free(p);
     return r == 0;
 }
+
+#ifndef __wasi__
+#include <sys/file.h>
+#include <time.h>
+typedef struct { SqHandle h; int fd; } SqFileLock;
+static void sq_lock_drop(SqHandle *h) {
+    close(((SqFileLock *)h)->fd);
+    free(h);
+}
+static int64_t fs_millis(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+#endif
+static SqHandle *sqx_fs__wait_lock(SqStr path, int64_t ms, int32_t *e) {
+#ifdef __wasi__
+    *e = ENOTSUP;
+    return NULL;
+#else
+    if (ms < 0 || ms > INT_MAX) { *e = EINVAL; return NULL; }
+    char *p = sq_cstr(path);
+    if (!p) { *e = EINVAL; return NULL; }
+    int fd;
+    FS_TRY(fd, open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
+    *e = fd < 0 ? errno : 0;
+    free(p);
+    if (*e) return NULL;
+    int64_t end = ms ? fs_millis() + ms : 0;
+    for (;;) {
+        if (!flock(fd, LOCK_EX | LOCK_NB)) break;
+        if (errno == EINTR) continue;
+        if (!ms || errno != EWOULDBLOCK) { *e = errno; break; }
+        int64_t left = end - fs_millis();
+        if (left <= 0) { *e = ETIMEDOUT; break; }
+        struct timespec delay = {0, (left < 5 ? left : 5) * 1000000};
+        nanosleep(&delay, NULL);
+    }
+    if (*e) { close(fd); return NULL; }
+    SqFileLock *l = sq_handle_new(sizeof *l, sq_lock_drop);
+    l->fd = fd;
+    return &l->h;
+#endif
+}
+static SqHandle *sqx_fs__lock(SqStr path, int32_t *e) { return sqx_fs__wait_lock(path, 0, e); }
 #undef FS_TRY

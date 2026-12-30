@@ -48,7 +48,7 @@ def test_run_suite():
 
 def test_std_suite(tmp):
     bad = []
-    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "regex", "decimal", "diff", "jwt", "lru", "markdown", "semver", "term", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
+    full = ["bytes", "cli", "csv", "env", "hash", "html", "io", "json", "math", "path", "proto", "rand", "regex", "decimal", "diff", "jwt", "lru", "markdown", "semver", "cbor", "msgpack", "yaml", "xml", "toml", "url"]
     filtered = [
         ("glob", ["paths and Unicode", "bounded alternatives", "arbitrary patterns"]),
         ("cron", ["steps, lists", "bad schedules", "arbitrary schedule"]),
@@ -316,7 +316,7 @@ sys.exit(134)
 
 def test_errors_and_warnings(tmp):
     bad = []
-    for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws"]:
+    for mod in ["http", "net", "sqlite", "gzip", "proc", "postgres", "ws", "term"]:
         f = tmp / f"bad_{mod}.sq"
         f.write_text(f'import "std/{mod}"\n\nfn main() {{}}\n')
         for tgt in ["wasm", "web"]:

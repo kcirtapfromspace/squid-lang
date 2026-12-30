@@ -1,18 +1,15 @@
-/// Full-screen programs for the terminal.
-/// ECMA-48 and xterm screen updates, input reports and widgets.
-/// Supply input packets and window dimensions from the host. Squid has no
-/// tcgetattr/tcsetattr, TIOCGWINSZ or trap cleanup hook. No raw mode changes.
+/// Draw full-screen terminal programs and handle keyboard and mouse events.
 /// ```squid
 /// import "std/tui"
-/// fn main() !alloc !io -> Result(unit) {
-///     let s = tui.screen(20, 1)?
-///     s.text(s.area(), "Ready")
-///     print(s.diff(false))
+/// fn main() !alloc !io !time -> Result(unit) {
+///     tui.run("Press any key", |msg, mut s| {
+///         let area = s.area()
+///         s.text(area, msg)
+///     }, |mut _, _| false)?
 ///     .ok
 /// }
 /// ```
-
-//! Cursor-relative inline output and alternate screens.
+/// Requires a native terminal for stdin and stdout.
 import "std/io"
 import "std/term"
 import "std/unicode"
@@ -163,22 +160,41 @@ fn send(s: str) !alloc !io -> Result(unit, TuiError) {
 /// Write and flush a diff. Redraw from scratch after a write error.
 pub fn Screen.present(mut self: Screen, full: bool) !alloc !io -> Result(unit, TuiError) { send(self.diff(full)) }
 
-/// Run a terminal callback. Check proc.stopping() inside it after proc.catch_stop().
-/// Cleanup runs on return or error. Fatal traps and unhandled signals bypass defer.
-/// Inline mode reserves rows. Full-screen enables mouse and bracketed paste.
-pub fn run(w: i64, h: i64, full: bool, body: fn(Screen) !any -> Result(unit, TuiError)) !alloc !io -> Result(unit, TuiError) {
-    let s = screen(w, h)?
-    if !io.is_terminal() { return .err(TuiError { message: "stdout is not a terminal" }) }
-    let e = esc()
-    let enter = if full { e + "?1049h" + e + "?1000h" + e + "?1006h" + e + "?2004h" }
-    else if h > 1 { "\r\n".repeat(h - 1) + e + "${h-1}A" } else { "\r" }
-    let leave = if full { e + "?2004l" + e + "?1006l" + e + "?1000l" + e + "?1049l" }
-    else { if h > 1 { e + "${h-1}B\r\n" } else { "\r\n" } }
-    defer { let _ = send(e + "?25h" + leave) }
-    send(enter + e + "?25l")?
-    body(s)
+fn terminal_error(e: term.TermError) -> TuiError { TuiError { message: e.message } }
+/// Run full screen until on_event returns false. Redraw after input or resize.
+/// The initial state is copied. Handle ctrl-c explicitly.
+pub fn run<T>(initial: T, draw: fn(T, mut Screen) !any, on_event: fn(mut T, Event) !any -> bool) !io !time !alloc -> Result(unit, TuiError) {
+    term.raw(|| _loop(initial, draw, on_event)).map_err(terminal_error)?
 }
 
+fn _loop<T>(initial: T, draw: fn(T, mut Screen) !any, on_event: fn(mut T, Event) !any -> bool) !io !time !alloc -> Result(unit, TuiError) {
+    let state = initial
+    let d = Decoder {}
+    let z = term.size().map_err(terminal_error)?
+    let s = screen(z.width, z.height)?
+    if !term.full_screen() { return .err(TuiError { message: "cannot enter full screen" }) }
+    let dirty = true
+    while true {
+        if dirty {
+            s.clear()
+            draw(state, mut s)
+            s.present(true)?
+            dirty = false
+        }
+        let chunk = term.read(40).map_err(terminal_error)?
+        let events = d.feed(chunk)?
+        if chunk.is_empty() { if let .some(pressed) = d.timeout() { events.push(pressed) } }
+        if term.resized() {
+            let next = term.size().map_err(terminal_error)?
+            s = screen(next.width, next.height)?
+            events.push(.resize(next.width, next.height))
+        }
+        for ev in events {
+            if !on_event(mut state, ev) { return .ok }
+            dirty = true
+        }
+    }
+}
 /// Named key, printable text, paste, SGR mouse (zero-based x,y,button,down)
 /// or xterm window size (columns,rows).
 pub enum Event { key(str), text(str), paste(str), mouse(i64, i64, i64, bool), resize(i64, i64) }

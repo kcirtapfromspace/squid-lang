@@ -300,6 +300,22 @@ fn main()->Result(unit){
         assert [x["id"] for x in answers] == list(range(len(cases)))
         assert [x["result"]["isError"] for x in answers] == expected
         print(f"mcp: {len(cases)} cases in {time.perf_counter()-start:.3f}s")
+        for requested in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "unknown"]:
+            chosen = "2025-11-25" if requested == "unknown" else requested
+            init = dict(jsonrpc="2.0", id="init", method="initialize", params=dict(
+                protocolVersion=requested, capabilities={}, clientInfo={"name": "test", "version": "1"}))
+            ready = dict(jsonrpc="2.0", method="notifications/initialized")
+            invalid = dict(jsonrpc="2.0", method="tools/call", id=2,
+                           params={"name": "test", "arguments": {"x": None}})
+            lines = [init, dict(jsonrpc="2.0", id=1, method="tools/list"), ready, invalid]
+            data = "".join(json.dumps(x) + "\n" for x in lines).encode()
+            hello, early, bad = map(json.loads, subprocess.check_output([exe], input=data, timeout=3).splitlines())
+            assert hello["result"]["protocolVersion"] == chosen
+            assert early["error"]["code"] == -32600
+            if chosen == "2025-11-25":
+                assert bad["result"]["isError"]
+            else:
+                assert bad["error"]["code"] == -32602
         check("mcp clients", """
 import "std/mcp"
 import "std/task"
@@ -308,7 +324,15 @@ fn main()->Result(unit){
  let c=mcp.request("server/discover",.null,7)?
  let local=mcp.stdio("EXE",[],c)?
  let service=http.listen(http.Server {host:"127.0.0.1",port:0,threads:1})?
- let job=task.spawn(||service.run(|r|mcp.reply(mcp.Server {},r,|_|.ok(""))))
+ let server=mcp.Server {}.with_sessions()
+ let job=task.spawn(||service.run(|r|mcp.reply(server,r,|_|.ok(""))))
+ let list=mcp.request("tools/list",.null,0)?
+ for v in ["2024-11-05","2025-03-26","2025-06-18","2025-11-25"] {
+    let a=mcp.stdio_version("EXE",[],list,v)?
+    assert(a.get("tools").is_some())
+    let b=mcp.post_version("http://127.0.0.1:${service.port()}/mcp",list,v)?
+    assert(b.get("tools").is_some())
+ }
  let remote=mcp.post("http://127.0.0.1:${service.port()}/mcp",c)
  service.stop()
  job.join()?
@@ -343,6 +367,54 @@ fn main()->Result(unit){
  .ok
 }
 """, cases, expected)
+
+
+def crashes():
+    with tempfile.TemporaryDirectory(dir="tmp") as folder:
+        exe = Path(folder) / "writer"
+        path = exe.with_suffix(".sq")
+        path.write_text("""
+import "std/kv"
+import "std/fs"
+import "std/env"
+import "std/io"
+fn main()->Result(unit){
+ let mode=env.args()[0]
+ if mode=="busy" {
+    assert(fs.lock("DIR/LOCK",10).is_err())
+    assert(kv.open("DIR").is_err())
+    return .ok
+ }
+ let db=kv.open("DIR")?
+ assert_eq(db.get("a")?,db.get("b")?)
+ if mode=="verify" {return .ok}
+ let i=0
+ while true {
+    let v="\u0024{mode}-\u0024{i}".bytes()
+    db.batch([kv.Change{key:"a",value:.some(v)},kv.Change{key:"b",value:.some(v)}])?
+    if i==0 {print("writing")
+        assert(io.flush())}
+    i+=1
+ }
+}
+""".replace("DIR", folder))
+        subprocess.run([compiler, "fix", path], check=True)
+        subprocess.run([compiler, "build", path, "-o", exe], check=True)
+        import select
+        for i in range(200):
+            with subprocess.Popen([exe, str(i)], stdout=subprocess.PIPE) as p:
+                try:
+                    assert select.select([p.stdout], [], [], 3)[0]
+                    assert p.stdout.readline() == b"writing\n"
+                    if not i:
+                        subprocess.run([exe, "busy"], check=True, timeout=3)
+                    time.sleep(rng.random() * .0005)
+                    p.kill()
+                    assert p.wait(3) == -9
+                finally:
+                    p.kill()
+        subprocess.run([exe, "verify"], check=True, timeout=3)
+        print("kv: 200 killed writers and reopens")
 
 
 def kv():
@@ -500,6 +572,7 @@ if __name__ == "__main__":
     mcp()
     sql()
     kv()
+    crashes()
     otel()
     totp()
     schedule()

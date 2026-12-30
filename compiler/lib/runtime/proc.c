@@ -12,6 +12,7 @@ extern char **environ;
 
 static int64_t sqx_proc_pid(void) { return getpid(); }
 static _Noreturn void sqx_proc_exit(int64_t code) {
+    sq_restore_terminal();
     int c = sq_flush((uint8_t)code);
     sq_profile_end();
     if (sq_threads) _exit(c); // As in `sq_finish`.
@@ -170,8 +171,16 @@ static int sq_proc_spawn(pid_t *pid, int *pipes, char **args, char **env, char *
     return e;
 }
 
+// While waiting for a line, disable POLLOUT. The callback can queue more
+// input, ignore a notification or close stdin after the last response.
+typedef struct {
+    SqFn callback;
+    SqStr pending;
+    int64_t start;
+} SqDialogue;
+
 static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout,
-                        int64_t *code, SqVec **out, SqVec **err) {
+                        int64_t *code, SqVec **out, SqVec **err, SqDialogue *talk) {
     double end = sq_seconds() + timeout;
     int status;
     for (;;) {
@@ -204,6 +213,7 @@ static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout
                     input.ptr += n;
                     input.len -= n;
                     if (input.len) continue;
+                    if (talk) { p[0].events = 0; continue; }
                 }
             } else {
                 char buf[16384];
@@ -215,8 +225,33 @@ static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout
                     sq_vec_own(v, n, &sq_t_u8);
                     memcpy((*v)->data + (*v)->len, buf, n);
                     (*v)->len += n;
+                    if (talk && (*v)->len > 8388608) return EOVERFLOW;
+                    if (talk && i == 1 && p[0].fd >= 0) {
+                        for (int64_t j = (*v)->len - n; j < (*v)->len; ++j) {
+                            if ((*v)->data[j] != '\n') continue;
+                            SqStr line = sq_str_lossy((*v)->data + talk->start, j - talk->start);
+                            talk->start = j + 1;
+                            SqStr next = {0};
+                            SqFn f = talk->callback;
+                            bool keep = ((bool (*)(SqEnv *, SqStr, SqStr *))f.fn)(f.env, line, &next);
+                            sq_str_drop(line);
+                            if (!keep) {
+                                sq_str_drop(next);
+                                close(p[0].fd);
+                                p[0].fd = -1;
+                                break;
+                            }
+                            if (next.len) {
+                                if (input.len) { sq_str_drop(next); return EBUSY; }
+                                sq_str_drop(talk->pending);
+                                input = talk->pending = next;
+                                p[0].events = POLLOUT;
+                            } else sq_str_drop(next);
+                        }
+                    }
                     continue;
                 }
+                if (talk && i == 1 && p[0].fd >= 0) { close(p[0].fd); p[0].fd = -1; }
             }
             close(fd);
             p[i].fd = -1;
@@ -268,7 +303,7 @@ static int sq_proc_start(SqVec *argv, SqVec *vars, bool change, SqStr cwd,
 }
 
 static int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, SqStr input,
-                             double timeout, int64_t *code, SqVec **out, SqVec **err) {
+                             double timeout, bool lines, SqFn callback, int64_t *code, SqVec **out, SqVec **err) {
     int pipes[6] = {-1,-1,-1,-1,-1,-1};
     pid_t pid = 0;
     int e = sq_proc_start(argv, vars, change, cwd, &pid, pipes, false, false);
@@ -278,7 +313,9 @@ static int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, S
     close(pipes[5]);
     struct pollfd p[] = {{pipes[1], POLLOUT, 0}, {pipes[2], POLLIN, 0}, {pipes[4], POLLIN, 0}};
     if (!input.len) { close(p[0].fd); p[0].fd = -1; }
-    e = sq_proc_pump(pid, p, input, timeout, code, out, err);
+    SqDialogue talk = {.callback = callback};
+    e = sq_proc_pump(pid, p, input, timeout, code, out, err, lines ? &talk : NULL);
+    sq_str_drop(talk.pending);
     if (e && e != ECHILD) {
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);

@@ -1,13 +1,14 @@
-/// Tools for language models: Model Context Protocol servers and clients.
-/// Model Context Protocol 2026-07-28, stateless text services over stdio and Streamable HTTP.
+/// Serve and call tools, resources and prompts with the Model Context Protocol.
 ///
 ///     import "std/mcp"
 ///     fn main() !alloc !io -> Result(unit) {
 ///         mcp.serve(mcp.Server {}, |_| .ok("hello"))?
 ///         .ok
 ///     }
-
-//! Model Context Protocol 2026-07-28, stateless text services over stdio and Streamable HTTP.
+///
+/// Supports text tools, resources and prompts over stdio and Streamable HTTP.
+/// Use with_sessions for stateful HTTP. No long-lived GET stream or HTTP+SSE
+/// transport from 2024. The 2024 messages also work over Streamable HTTP.
 
 import "std/bytes"
 import "std/http"
@@ -15,11 +16,12 @@ import "std/io"
 import "std/json"
 import "std/jsonrpc"
 import "std/proc"
+import "std/rand"
 import "std/schema"
 import "std/sse"
 import "std/task"
 
-/// Only the modern per-request protocol, without legacy initialize or sessions.
+/// Stateless protocol used by request, post and stdio.
 pub const VERSION = "2026-07-28"
 const PREFIX = "io.modelcontextprotocol/"
 /// Transport or remote error.
@@ -45,7 +47,62 @@ fn info(name: str, version: str) !alloc -> json.Value {
 /// (name, uri, optional mimeType) and prompts (name, optional arguments).
 /// Lists fit one page. No templates, subscriptions, MRTR, x-mcp-header or auth.
 /// Place authentication outside the handler and bind local services to loopback.
-pub struct Server { name: str = "squid", version: str = "1", tools: Vec(json.Value) = [], resources: Vec(json.Value) = [], prompts: Vec(json.Value) = [] }
+pub struct Server { name: str = "squid", version: str = "1", tools: Vec(json.Value) = [], resources: Vec(json.Value) = [], prompts: Vec(json.Value) = [], _sessions: Option(task.Mutex(HashMap(str, Session))) = .none }
+const LATEST = "2025-11-25"
+fn legacy(v: str) -> bool {
+    v == LATEST || v == "2025-06-18" || v == "2025-03-26" || v == "2024-11-05"
+}
+struct Session { protocol: str = "", ready: bool = false }
+/// Enable HTTP sessions. Construct once before accepting requests.
+/// The newest 1024 or so are kept. Clients release theirs with DELETE.
+pub fn Server.with_sessions(self: Server) !alloc -> Server {
+    let copy = self
+    let sessions: HashMap(str, Session) = HashMap.new()
+    copy._sessions = .some(task.Mutex.new(sessions))
+    copy
+}
+
+fn capabilities() !alloc -> json.Value {
+    let caps = object()
+    for k in ["tools", "resources", "prompts"] { caps[k] = .object(object()) }
+    .object(caps)
+}
+
+fn initialize(s: Server, c: jsonrpc.Call, mut state: Session) !alloc -> Result(json.Value, jsonrpc.Fault) {
+    if state.protocol != "" { return .err(jsonrpc.Fault { code: -32600, message: "Already initialized" }) }
+    let .some(.str(v)) = c.params.get("protocolVersion") else { return .err(jsonrpc.invalid()) }
+    let client = c.params.get("clientInfo") ?? .null
+    if let .some(.str(_)) = client.get("name") && let .some(.str(_)) = client.get("version") && let .some(.object(_)) = c.params.get("capabilities") {} else { return .err(jsonrpc.invalid()) }
+    state.protocol = if legacy(v) { v } else { LATEST }
+    let m = object()
+    m["protocolVersion"] = .str(state.protocol)
+    m["serverInfo"] = info(s.name, s.version)
+    m["capabilities"] = capabilities()
+    .ok(.object(m))
+}
+
+fn receive(s: Server, c: jsonrpc.Call, mut state: Session, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> Option(json.Value) {
+    let .some(id) = c.id else {
+        if c.method == "notifications/initialized" && state.protocol != "" { state.ready = true }
+        return .none
+    }
+    if c.method == "initialize" { return .some(jsonrpc.response(id, initialize(s, c, mut state))) }
+    if state.protocol == "" && version(c).is_some() { return .some(jsonrpc.response(id, dispatch(s, c, run))) }
+    if !state.ready && c.method != "ping" { return .some(jsonrpc.response(id, .err(jsonrpc.Fault { code: -32600, message: "Not initialized" }))) }
+    .some(jsonrpc.response(id, execute(s, c, state.protocol, run)))
+}
+
+fn batch(s: Server, items: Vec(json.Value), mut state: Session, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> Option(json.Value) {
+    let replies: Vec(json.Value) = []
+    for item in items {
+        if let .ok(c) = jsonrpc.parse(item) && c.method != "initialize" && c.id != .some(.null) {
+            if let .some(v) = receive(s, c, mut state, run) { replies.push(v) }
+        } else { replies.push(jsonrpc.response(.null, .err(jsonrpc.Fault { code: -32600, message: "Invalid Request" }))) }
+    }
+    if replies.is_empty() { return .none }
+    .some(.list(replies))
+}
+
 fn version(c: jsonrpc.Call) !alloc -> Option(str) {
     c.params.get("_meta")?.get(PREFIX + "protocolVersion")?.as_str()
 }
@@ -65,9 +122,9 @@ fn block(t: str) !alloc -> json.Value {
     .object(b)
 }
 
-fn tool(text: str, failed: bool) !alloc -> json.Value {
+fn tool(protocol: str, text: str, failed: bool) !alloc -> json.Value {
     let m = object()
-    m["resultType"] = .str("complete")
+    if protocol == VERSION { m["resultType"] = .str("complete") }
     m["content"] = .list([block(text)])
     m["isError"] = .bool(failed)
     .object(m)
@@ -90,14 +147,16 @@ pub fn dispatch(s: Server, c: jsonrpc.Call, run: fn(jsonrpc.Call) !any -> Result
     let meta = c.params.get("_meta") ?? .null
     let client = meta.get(PREFIX + "clientInfo") ?? .null
     if let .some(.str(_)) = client.get("name") && let .some(.str(_)) = client.get("version") && let .some(.object(_)) = meta.get(PREFIX + "clientCapabilities") {} else { return .err(jsonrpc.invalid()) }
+    execute(s, c, VERSION, run)
+}
+
+fn execute(s: Server, c: jsonrpc.Call, protocol: str, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> Result(json.Value, jsonrpc.Fault) {
     let m = object()
-    m["resultType"] = .str("complete")
+    if protocol == VERSION { m["resultType"] = .str("complete") }
     match c.method {
-        "server/discover" => {
-            let caps = object()
-            for k in ["tools", "resources", "prompts"] { caps[k] = .object(object()) }
-            m["supportedVersions"] = supported
-            m["capabilities"] = .object(caps)
+        "server/discover" if protocol == VERSION => {
+            m["supportedVersions"] = .list([.str(VERSION)])
+            m["capabilities"] = capabilities()
             m["_meta"] = field(PREFIX + "serverInfo", info(s.name, s.version))
         }
         "tools/list" => m["tools"] = .list(s.tools)
@@ -112,8 +171,9 @@ pub fn dispatch(s: Server, c: jsonrpc.Call, run: fn(jsonrpc.Call) !any -> Result
             let args = c.params.get("arguments") ?? .object(object())
             let .object(_) = args else { return .err(jsonrpc.invalid()) }
             let .ok(issues) = schema.validate(shape, args) else { return .err(jsonrpc.Fault { code: -32603, message: "Unsupported input schema" }) }
-            if let .some(issue) = issues.first() { return .ok(tool(issue.path + " " + issue.reason, true)) }
-            return .ok(match run(c) { .ok(text) => tool(text, false), .err(_) => tool("Tool failed", true) })
+            if let .some(issue) = issues.first() { if protocol != VERSION && protocol != LATEST { return .err(jsonrpc.invalid()) }
+                return .ok(tool(protocol, issue.path + " " + issue.reason, true)) }
+            return .ok(match run(c) { .ok(text) => tool(protocol, text, false), .err(_) => tool(protocol, "Tool failed", true) })
         }
         "resources/read" => {
             let uri = target(c).ok_or(jsonrpc.invalid())?
@@ -156,12 +216,19 @@ fn parse(line: str) !alloc -> Result(jsonrpc.Call, jsonrpc.Fault) {
 /// Serve one message per line until EOF. Reserve stdout for the protocol.
 /// std/io reads whole lines, so constrain the peer's line size.
 pub fn serve(s: Server, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc !io -> Result(unit, McpError) {
+    let state = Session {}
     while let .some(line) = io.read_line() {
+        if state.protocol == "2025-03-26" && line.len() <= 8388608 && let .ok(.list(items)) = json.parse(line) && !items.is_empty() {
+            if let .some(answer) = batch(s, items, mut state, run) {
+                if !io.write_bytes((json.encode(answer) + "\n").bytes()) || !io.flush() { return .err(bad("stdout failed")) }
+            }
+            continue
+        }
         let v = match parse(line) {
             .err(e) => jsonrpc.response(.null, .err(e))
             .ok(c) => {
-                let .some(id) = c.id else { continue }
-                jsonrpc.response(id, dispatch(s, c, run))
+                let .some(answer) = receive(s, c, mut state, run) else { continue }
+                answer
             }
         }
         if !io.write_bytes((json.encode(v) + "\n").bytes()) || !io.flush() { return .err(bad("stdout failed")) }
@@ -190,16 +257,60 @@ fn reject(id: json.Value, f: jsonrpc.Fault) !alloc -> http.Reply {
 }
 
 /// Streamable HTTP endpoint returning JSON. Rejects all browser Origins.
-/// No batches or legacy GET stream. Notifications are accepted and discarded.
-pub fn reply(s: Server, req: http.Incoming, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc -> http.Reply {
+/// Use Server.with_sessions once at startup to require session IDs.
+pub fn reply(s: Server, req: http.Incoming, run: fn(jsonrpc.Call) !any -> Result(str)) !alloc !thread !rand -> http.Reply {
     if req.header("origin") != .none { return http.empty(403) }
+    let sid = req.header("mcp-session-id")
+    let protocol = req.header("mcp-protocol-version")
+    for k in ["mcp-session-id", "mcp-protocol-version"] {
+        if req.headers.filter(|h| h.name.lower() == k).len() > 1 { return http.empty(400) }
+    }
+    let state = Session { protocol: protocol ?? "2025-03-26", ready: true }
+    if let .some(token) = sid {
+        let .some(store) = s._sessions else { return http.empty(404) }
+        let .some(found) = store.with(|mut table| table.get(token)) else { return http.empty(404) }
+        state = found
+        if protocol.is_some() && protocol != .some(state.protocol) { return http.empty(400) }
+        if req.method == "DELETE" {
+            let _ = store.with(|mut table| table.remove(token))
+            return http.empty(204)
+        }
+    }
     if req.method != "POST" { return http.empty(405).with_header("Allow", "POST") }
     if req.body.len() > 8388608 { return http.empty(413) }
     let .some(text) = str.from_utf8(req.body) else { return http.empty(400) }
+    if state.protocol == "2025-03-26" && (sid.is_some() || !s._sessions.is_some()) && let .ok(.list(items)) = json.parse(text) && !items.is_empty() {
+        if let .some(v) = batch(s, items, mut state, run) { return http.json_text(200, json.encode(v)) }
+        return http.empty(202)
+    }
     let parsed = parse(text)
     if let .err(f) = parsed { return reject(.null, f) }
     let .ok(c) = parsed else { return http.empty(400) }
     let id = c.id ?? .null
+    if c.method == "initialize" || version(c) == .none && req.header("mcp-method") == .none {
+        if !legacy(state.protocol) { return http.empty(400) }
+        if c.method == "initialize" {
+            if sid.is_some() || c.id == .none { return http.empty(400) }
+            state = Session {}
+            let answer = http.json_text(200, json.encode(jsonrpc.response(id, initialize(s, c, mut state))))
+            if state.protocol != "" && let .some(store) = s._sessions {
+                let token = bytes.hex(rand.bytes(24))
+                store.with(|mut table| {
+                    // Most clients never say that they leave. One that is dropped gets a 404 and begins anew.
+                    if table.len() >= 1024 { let _ = table.remove(table.keys()[0]) }
+                    table[token] = state
+                })
+                return answer.with_header("Mcp-Session-Id", token)
+            }
+            return answer
+        }
+        if s._sessions.is_some() && sid == .none { return http.empty(400) }
+        if c.method == "notifications/initialized" && c.id == .none && let .some(token) = sid && let .some(store) = s._sessions {
+            store.with(|mut table| { if table.contains(token) { table[token].ready = true } })
+        }
+        if let .some(v) = receive(s, c, mut state, run) { return http.json_text(200, json.encode(v)) }
+        return http.empty(202)
+    }
     let mismatch = jsonrpc.Fault { code: -32020, message: "Header mismatch" }
     for key in ["mcp-method", "mcp-name", "mcp-protocol-version"] {
         if req.headers.filter(|h| h.name.lower() == key).len() > 1 { return reject(id, mismatch) }
@@ -259,6 +370,10 @@ pub fn post(endpoint: str, c: jsonrpc.Call) !alloc !net !thread -> Result(json.V
     if let .some(name) = target(c) { headers.push(http.Header { name: "Mcp-Name", value: header(name) }) }
     let body = json.encode(c.value().map_err(remote)?).bytes()
     let res = http.send(http.Request { url: endpoint, method: "POST", headers, body, follow: false, max_bytes: 8388608 }).map_err(|_| bad("HTTP failed"))?
+    response(res, id)
+}
+
+fn response(res: http.Response, id: json.Value) !alloc !thread -> Result(json.Value, McpError) {
     let kind = (res.header("content-type") ?? "").lower().split(";")[0].trim()
     if kind == "application/json" { return decode(res.text(), id) }
     if kind != "text/event-stream" { return .err(bad("unexpected content type")) }
@@ -272,6 +387,99 @@ pub fn post(endpoint: str, c: jsonrpc.Call) !alloc !net !thread -> Result(json.V
         true
     }).map_err(|_| bad("bad event stream"))?
     decode(answer.get(), id)
+}
+
+fn hello(v: str, id: json.Value) !alloc -> Result(jsonrpc.Call, McpError) {
+    if !legacy(v) { return .err(bad("unsupported protocol version")) }
+    let params = object()
+    params["clientInfo"] = info("squid", "1")
+    params["capabilities"] = .object(object())
+    params["protocolVersion"] = .str(v)
+    .ok(jsonrpc.Call { method: "initialize", id: .some(if id == .int(0) { .int(1) } else { .int(0) }), params: .object(params) })
+}
+
+fn wire(c: jsonrpc.Call) !alloc -> Result(str, McpError) {
+    .ok(json.encode(c.value().map_err(remote)?))
+}
+
+fn without_meta(c: jsonrpc.Call) !alloc -> Result(jsonrpc.Call, McpError) {
+    if c.id == .none || c.id == .some(.null) { return .err(bad("missing id")) }
+    let params = match c.params { .object(o) => o, .null => object(), _ => return .err(bad("expected object")) }
+    let _ = params.remove("_meta")
+    .ok(jsonrpc.Call { method: c.method, id: c.id, params: .object(params) })
+}
+
+fn negotiated(v: json.Value) -> Result(str, McpError) {
+    if let .some(.str(p)) = v.get("protocolVersion") && legacy(p) && let .some(.object(_)) = v.get("capabilities") && let .some(.object(_)) = v.get("serverInfo") { return .ok(p) }
+    .err(bad("invalid initialize response or unsupported protocol version"))
+}
+
+/// Like stdio, negotiating one session for this call. Use request to build c.
+pub fn stdio_version(program: str, args: Vec(str), c: jsonrpc.Call, protocol: str) !alloc !proc -> Result(json.Value, McpError) {
+    if protocol == VERSION { return stdio(program, args, c) }
+    let call = without_meta(c)?
+    let init = hello(protocol, c.id ?? .null)?
+    let input = wire(init)? + "\n"
+    let follow = wire(jsonrpc.Call { method: "notifications/initialized" })? + "\n" + wire(call)? + "\n"
+    let cmd = proc.Command { program, args, input, timeout: .some(30.0) }
+    let out = cmd.dialogue(|line, mut next| {
+        let .ok(v) = json.parse(line) else { return false }
+        if v.get("id") == init.id {
+            let .ok(answer) = jsonrpc.result(v, init.id ?? .null) else { return false }
+            if negotiated(answer).is_err() { return false }
+            next = follow
+            return true
+        }
+        v.get("id") != call.id
+    }).map_err(|_| bad("process failed"))?
+    let ready = false
+    for line in out.text().lines() {
+        let v = json.parse(line).map_err(|_| bad("invalid response"))?
+        if v.get("id") == init.id {
+            let _ = negotiated(jsonrpc.result(v, init.id ?? .null).map_err(remote)?)?
+            ready = true
+        }
+        if ready && v.get("id") == call.id { return jsonrpc.result(v, call.id ?? .null).map_err(remote) }
+    }
+    .err(bad("missing response"))
+}
+
+fn exchange(endpoint: str, method: str, headers: Vec(http.Header), body: str) !net !alloc -> Result(http.Response, McpError) {
+    http.send(http.Request { url: endpoint, method, headers, body: body.bytes(), follow: false, max_bytes: 8388608 }).map_err(|_| bad("HTTP failed"))
+}
+
+/// Negotiate, send one request and release any HTTP session. Use request to build c.
+pub fn post_version(endpoint: str, c: jsonrpc.Call, protocol: str) !alloc !net !thread -> Result(json.Value, McpError) {
+    if protocol == VERSION { return post(endpoint, c) }
+    let call = without_meta(c)?
+    for _ in 0..2 {
+        if let .some(answer) = session_call(endpoint, call, protocol)? { return .ok(answer) }
+    }
+    .err(bad("session expired"))
+}
+
+// A 404 for a known session requires a fresh initialization. Retry once.
+fn session_call(endpoint: str, call: jsonrpc.Call, protocol: str) !alloc !net !thread -> Result(Option(json.Value), McpError) {
+    let init = hello(protocol, call.id ?? .null)?
+    let headers = [
+        http.Header { name: "Content-Type", value: "application/json" },
+        http.Header { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    let first = exchange(endpoint, "POST", headers, wire(init)?)?
+    let v = negotiated(response(first, init.id ?? .null)?)?
+    if v == LATEST || v == "2025-06-18" { headers.push(http.Header { name: "MCP-Protocol-Version", value: v }) }
+    let session = first.header("mcp-session-id")
+    if let .some(token) = session {
+        if token.is_empty() || !token.bytes().all(|b| b >= 33 && b <= 126) { return .err(bad("invalid session ID")) }
+        headers.push(http.Header { name: "Mcp-Session-Id", value: token })
+    }
+    defer { if session.is_some() { let _ = exchange(endpoint, "DELETE", headers, "") } }
+    let ack = exchange(endpoint, "POST", headers, wire(jsonrpc.Call { method: "notifications/initialized" })?)?
+    if session.is_some() && ack.status == 404 { return .ok(.none) }
+    if ack.status != 202 { return .err(bad("initialized notification rejected")) }
+    let result = exchange(endpoint, "POST", headers, wire(call)?)?
+    if session.is_some() && result.status == 404 { return .ok(.none) }
+    .ok(.some(response(result, call.id ?? .null)?))
 }
 
 test "schema before callback" {
@@ -288,4 +496,17 @@ test "headers" (s: str) {
     assert(matches(s, header(s)))
     let _ = matches("x", s)
     let _ = parse(s)
+}
+
+test "negotiated sessions isolate initialization and March batches" {
+    let s = Server {}
+    let state = Session {}
+    let init = hello("2025-03-26", .int(1))?
+    let _ = initialize(s, init, mut state)?
+    assert(initialize(s, init, mut state).is_err())
+    let note = jsonrpc.Call { method: "notifications/initialized" }
+    let ping = jsonrpc.Call { method: "ping", id: .some(.int(2)) }
+    let result = batch(s, [note.value()?, ping.value()?], mut state, |_| .ok(""))
+    assert(state.ready)
+    assert_eq(result, .some(.list([jsonrpc.response(.int(2), .ok(.object(object())))])))
 }
