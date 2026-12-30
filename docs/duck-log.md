@@ -19263,8 +19263,37 @@ other set said 0.94 at that moment. So a part of what we had gained was gained f
 - The heap's gap now goes down to a leaf and the element comes up from there. One comparison a level and not two, and the same layout as
   before because the element passes its equals. A tenth fewer instructions in `dijkstra`, hardly fewer cycles: what is left there is the call to
   the comparison, which C cannot see through because the heap holds it.
-- **Not solved:** `fold` that collects into a map copies the map at each step, because `fold` still holds the total (`wordfreq-structs`, twice Rust's
-  time). It would need parameters that are given away. The guide says so and shows the loop.
+- `fold` that collects into a map copied the map at each step, because `fold` still held the total. If the closure starts with `let m = acc` and
+  never says `acc` again, both compilers now write the loop where the call stands and give the total away: the binding takes it without a
+  count. `wordfreq-structs` took twice Rust's time and is now 1.07 times that. It was not only a factor: with many different keys the
+  copying grew with the square of the input. A closure that uses `acc` twice, and one with a name, copy as before; the guide says so.
+- Tried and dropped: `abs` without a branch that depends on the sign (`queens` 11 % fewer cycles). The two forms that were faster cost the prover
+  its knowledge that `abs` is not negative, since it cannot hold the number 2^63. The form that it understands was no faster.
+
+The random programs learned these forms: a list literal in `for`, two rows that may be one, a fold that owns its total. Four faults were planted
+in copies of the compiler to see whether they are found (no refresh of the other row, a row that moves, a row that is kept elsewhere, a
+total that is used again). At first two of them were not. Rows are now kept and printed later, the total is written to and the old
+one printed; then all four show up within 150 programs.
 
 Codex's service refused to review these changes to the compiler: its filter took the words about memory for a matter of security. A second Claude
-without this conversation reviews them instead.
+without this conversation reviewed them instead: 57 programs by hand and about 17,000 random functions, next to the published compiler. It
+found two faults, both ours, both of this round, neither published:
+
+- `rows[{ … }].len()` in a loop gave the length of the new row if the block changes `rows`. The two branches for an index asked for that; the
+  one for `len` did not.
+- `m[k] = … m.get(k) …` keeps the entry's number at hand, and it was still in force on the way out through `break`, `return` or `?`. A `defer` or an
+  `ensures` that changes `m` first and then asks for `k` got the old entry: a wrong value, or a crash if the map was gone. The lists that a loop
+  knows were already put away there; the entry was not.
+
+The random programs did not write either form. They do now, and find the second in 13 of 150 programs with the compiler from before the repair.
+`tests/run/early_exit.sq` keeps the cases.
+
+The same reviewer went over the repairs and the fold: about 2,350 random functions with folds and early exits, 31 programs by hand, no fault.
+
+**Measured at the end** (ten rounds, a quiet machine): 0.83 times the time of safe Rust over the sixteen programs with one thread, 0.93 without the two
+that flatter us, where the morning had 1.09 and 1.25. The twelve others: 1.21 before, 1.19 blind, 0.93 after we had seen them, 1.05 without `matmul`.
+Blood is still faster in 9 of 14. Compression on Silesia: every file right, unpacking 2 to 2.7 times the reference's time.
+
+**What is left next to Rust, tested and not guessed.** We first blamed the call to the comparison for `dijkstra`. With the comparison compiled into the
+heap by hand it gained 9 % at best, and the plain way of doing that lost, because `||` then turns into jumps that nobody can predict. What remains
+is that Rust's heap and map are `unsafe` inside and ours are not, and that our map keeps an order.

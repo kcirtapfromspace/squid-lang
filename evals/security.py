@@ -346,8 +346,9 @@ def main():
         if w: print(f"JSONTestSuite, {NAMES[l]}: " + ", ".join(f"{k} {v}" for k, v in w.items())[:1500])
     if out:
         versions = {l: subprocess.run([TOOLS[l], "version" if l in ("squid", "zig") else "--version"], capture_output=True, text=True).stdout.splitlines()[0] for l in languages}
-        Path(out).write_text(json.dumps({"machine": platform.platform(), "date": datetime.date.today().isoformat(), "versions": versions,
-                                         "results": results, "JSONTestSuite": wrong, "Wycheproof": vectors}, indent=1) + "\n")
+        text = json.dumps({"machine": platform.platform(), "date": datetime.date.today().isoformat(), "versions": versions,
+                           "results": results, "JSONTestSuite": wrong, "Wycheproof": vectors}, indent=1) + "\n"
+        Path(out).write_text(re.sub(r"(/private)?/var/folders/[^/]+/[^/]+/T/", "$TMPDIR/", text))
 
 
 if __name__ == "__main__": main()

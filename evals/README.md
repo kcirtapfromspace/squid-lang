@@ -1,6 +1,6 @@
 # Trials
 
-Four parts are measured: [speed](speed/README.md), [compression](compression/README.md), [safety](safety/README.md) and
+Four parts are measured: [speed](speed/README.md) with [a set that nobody tuned for](heldout/README.md), [compression](compression/README.md), [safety](safety/README.md) and
 [security](security/README.md). A fifth, [coding models](agents/README.md), is a design that nobody has run.
 
 See the [speed and compression trial notes](TRIAL.md) for the rule critique, setup, input checks and profiles. Run `python3 evals/fetch.py` and inspect the downloaded sources before starting the trials.
@@ -15,12 +15,17 @@ Rust, in `bench/`.
 
 | Claim | Refuted when | So far |
 |---|---|---|
-| A program that calls no C cannot touch memory that is not its own | one case in `safety/` goes on after such an access, or a sanitizer reports one | holds in 33 cases |
+| A program that calls no C cannot touch memory that is not its own | one case in `safety/` goes on after such an access, or a sanitizer reports one | holds in these 33 cases, but **our own search refuted it** for the version before 67eee35, see below |
 | A mistake is refused or stops the program with its place; it is never silent | a case in `safety/` ends with exit code 0 and a wrong answer | **refuted**: 3 of 33, see below |
-| Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks | holds: [1.09](speed/README.md), or 1.25 without the two rows that flatter us |
-| Compression in the library is correct and usable | a file does not come back, a reference program cannot read what we wrote or we cannot read what it wrote, or we are more than 5 times slower than the reference | being measured |
+| Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks | holds: [0.83](speed/README.md), or 0.93 without the two rows that flatter us. On [twelve programs that nobody had tuned for](heldout/README.md) it was 1.21 when they were first run |
+| Compression in the library is correct and usable | a file does not come back, a reference program cannot read what we wrote or we cannot read what it wrote, or we are more than 5 times slower than the reference | holds: [every file](compression/README.md), at worst 3.7 times the time |
 | Input from outside cannot stop a program or make it do endless work | a case in `security/` traps, hangs, or takes memory out of proportion | holds for [26 attacks](security/README.md), after one repair |
 | A dependency cannot do in secret what its signature does not say | a package in `security/supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so | holds in one case, `safety/helper-with-a-secret.md` |
+
+**Where Squid was not safe.** On 30 December 2026 we found that `?` on an `Option` or `Result` lying inside its own type
+(`enum E { more(Option(E)) }`) took the value out of a block that others still held: a use after free, in safe code, by a fault in the compiler.
+None of the 33 cases has such a type, so this folder did not find it; reading the compiler did. It is repaired, `tests/run/boxed_try.sq` keeps it, and the random
+programs of `tests/fuzz.py` now make such types and find it in the old version within 40 programs. A language is as safe as its compiler, and ours is young.
 
 **Where Squid is silent.** A number that loses an update because two threads read and wrote it under two locks (`lost-update`); an ID that
 is rounded on its way through a `f64` (`rounded-id`); a bit that leaves an unsigned number in `<<` (`shift-loses-bit`). The second and third are

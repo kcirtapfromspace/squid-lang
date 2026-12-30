@@ -24,6 +24,8 @@ pub struct Body {
     pre: Vec(Node) = []
     post: Vec(Node) = []
     result_local: Option(i64) = .none
+    /// A parameter that belongs to the function; its first statement takes it.
+    given: Option(i64) = .none
     body: Node
 }
 

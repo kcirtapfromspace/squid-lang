@@ -1,0 +1,90 @@
+// A closure in `fold` that starts with `let m = acc` and never says `acc` again has the total for itself.
+struct Tally { counts: HashMap(str, i64), seen: Vec(str), n: i64 }
+
+fn early(xs: Vec(i64)) !alloc -> Vec(i64) {
+    xs.fold([100], |acc, x| {
+        let out = acc
+        if x == 3 { return out }
+        if x == 4 { return [x] }
+        out.push(x)
+        out
+    })
+}
+
+fn main() !alloc !io {
+    let words = "the tide the moon the tide".words()
+    let empty: HashMap(str, i64) = HashMap.new()
+    let counts = words.fold(empty, |acc, w| {
+        let m = acc
+        m[w] = (m.get(w) ?? 0) + 1
+        m
+    })
+    print("${counts} ${empty}")
+
+    // The start stays what it was, though it is given.
+    let start = [1, 2]
+    let twice = start.fold(start, |acc, x| {
+        let out = acc
+        out.push(x * 10)
+        out
+    })
+    print("${start} ${twice}")
+
+    // `acc` once more: that is a copy.
+    let both = [1, 2, 3].fold([0], |acc, x| {
+        let out = acc
+        out.push(acc.len() * 10 + x)
+        out
+    })
+    print(both)
+    let inner = [1, 2].fold([[0]], |acc, x| {
+        let out = acc
+        let f = || acc.len()
+        out.push([f(), x])
+        out
+    })
+    print(inner)
+
+    print("${early([1, 2])} ${early([1, 3, 5])} ${early([1, 4, 5])} ${early([])}")
+
+    // Kept on the way, and not used at all.
+    let history: Vec(Vec(i64)) = []
+    print([1, 2, 3].fold(history, |acc, x| {
+        let h = acc
+        let last = h.last() ?? []
+        last.push(x)
+        h.push(last)
+        h
+    }))
+    print(["a", "b"].fold("start", |acc, s| {
+        let _ = acc
+        s + "!"
+    }))
+    print(["a", "b"].fold("", |acc, s| {
+        let t = acc
+        t += s
+        t
+    }))
+
+    // Structs, folds in folds, a captured variable.
+    let more = "x"
+    let t = words.fold(Tally { counts: HashMap.new(), seen: [], n: 0 }, |acc, w| {
+        let t = acc
+        t.counts[w + more] = (t.counts.get(w + more) ?? 0) + 1
+        t.seen = w.chars().fold(t.seen, |acc, c| {
+            let seen = acc
+            if !seen.contains(c) { seen.push(c) }
+            seen
+        })
+        t.n += 1
+        t
+    })
+    print(t)
+
+    let many = Vec.filled(200000, 1).fold([0], |acc, x| {
+        let out = acc
+        out.push(x)
+        out
+    })
+    print(many.len())
+}

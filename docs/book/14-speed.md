@@ -103,15 +103,18 @@ On the same machine the second run finished before the profiler got a single sam
 There is still work to do when the list runs out of room. But most calls can put the number straight into
 a spare place at the end.
 
-The same thing happens inside a `fold` that builds a map or a list. `fold` holds the total while your function
-works on it, so `let m = acc` followed by a write copies the whole map for every element. For a sum or any other
-number that costs nothing. To collect something, write the loop, which owns its variable.
+The same question comes up in a `fold` that builds a map or a list. Start the closure with `let m = acc` and do not
+mention `acc` again. The total then belongs to `m` alone and grows in place.
 
 ```squid
 fn main() !alloc !io {
     let words = "the tide the moon the tide".words()
-    let counts: HashMap(str, i64) = HashMap.new()
-    for w in words { counts[w] = (counts.get(w) ?? 0) + 1 }
+    let empty: HashMap(str, i64) = HashMap.new()
+    let counts = words.fold(empty, |acc, w| {
+        let m = acc
+        m[w] = (m.get(w) ?? 0) + 1
+        m
+    })
     print(counts)
 }
 ```
@@ -119,6 +122,9 @@ fn main() !alloc !io {
 ```output
 {"the": 3, "tide": 2, "moon": 1}
 ```
+
+With `acc.get(w)` in the second line the old total is still needed, so every step copies the whole map. A plain
+`for` loop over `words` that writes to its own variable never has to ask.
 
 ## Making room
 

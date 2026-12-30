@@ -1144,6 +1144,19 @@ fn samePath(a: *const Node, b: *const Node) bool {
     return b.kind == .field and a.kind.field.index == b.kind.field.index and samePath(a.kind.field.obj, b.kind.field.obj);
 }
 
+/// The first parameter, if the function starts with `let m = acc` and never says `acc` again: it can have it for good.
+fn takesFirst(b: *const tir.Body) ?u32 {
+    if (b.body.kind != .block or b.params.len == 0) return null;
+    const stmts = b.body.kind.block.stmts;
+    const id = b.params[0];
+    if (stmts.len == 0 or stmts[0] != .let_) return null;
+    const v = stmts[0].let_.value;
+    if (v.kind != .local or v.kind.local != id) return null;
+    var c: Count = .{ .id = id };
+    walk(b.body, &c);
+    return if (c.n == 1) id else null;
+}
+
 /// The elements of `[a, b, c]`.
 fn smallList(n: *const Node) ?[]const *const Node {
     if (n.kind != .vec_new) return null;
@@ -1237,7 +1250,7 @@ const Uses = struct {
                     u.add(c.args[0].node, .len);
                     return false;
                 }
-                if (u.g.isLen(c.inst) and u.isRow(c.args[0].node)) {
+                if (u.g.isLen(c.inst) and u.isRow(c.args[0].node) and !Mutates.check_(c.args[0].node.kind.index.index, root(c.args[0].node).?)) {
                     u.throughRow(c.args[0].node);
                     return false;
                 }
@@ -1374,6 +1387,10 @@ const Fun = struct {
 
     /// Code that leaves every frame from the innermost down to `depth`.
     fn unwind(f: *Fun, depth: usize) void {
+        // On the way out in the middle of `m[k] = …`: what is left to do may change `m`.
+        const entry = f.entry;
+        f.entry = null;
+        defer f.entry = entry;
         var i = f.frames.items.len;
         while (i > depth) {
             i -= 1;
@@ -1593,8 +1610,10 @@ const Fun = struct {
             if (f.body.result_local) |r| f.text[r] = name;
             const saved = f.frames;
             const seen = f.seen;
+            const entry = f.entry;
             f.frames = .empty;
             f.seen = .empty;
+            f.entry = null;
             f.pushFrame();
             for (f.body.ensures) |e| f.contract(e, "an `ensures` contract is broken");
             for (f.body.snapshots) |k| {
@@ -1603,6 +1622,7 @@ const Fun = struct {
             }
             f.frames = saved;
             f.seen = seen;
+            f.entry = entry;
         }
         if (code != null) f.line("return {s};", .{name}) else f.line("return;", .{});
     }
@@ -1731,8 +1751,9 @@ const Fun = struct {
                 f.line("{s} {s};", .{ g.cType(local.ty), name });
                 f.line("{{", .{});
                 f.pushFrame();
+                const given = l.value.kind == .local and f.body.given == l.value.kind.local;
                 const v = f.expr(l.value);
-                if (l.value.ty != .never) f.line("{s} = {s};", .{ name, f.take(v) });
+                if (l.value.ty != .never) f.line("{s} = {s};", .{ name, if (given) v.code else f.take(v) });
                 f.popFrame(l.value.ty != .never);
                 f.line("}}", .{});
                 if (l.value.ty == .never) return;
@@ -2648,6 +2669,34 @@ const Fun = struct {
             return .{ .code = "0", .ty = .unit, .cheap = true };
         }
         if (info.is_extern) return f.externCall(n, in, info, args);
+        if (info.module == 0 and std.mem.eql(u8, info.full_name, "Vec.fold") and args[2].node.kind == .lambda and g.managed(n.ty)) fold: {
+            const b = args[2].node.kind.lambda;
+            const total = takesFirst(b) orelse break :fold;
+            // The total is the closure's own, so a map or a list grows in place.
+            var xs = f.steady(args[0].node, f.expr(args[0].node), &.{ args[1].node, args[2].node });
+            if (!xs.cheap) xs = f.alias(xs);
+            const all = f.temp();
+            const c = g.cType(n.ty);
+            f.line("{s} {s};", .{ c, all });
+            f.line("{{", .{});
+            f.pushFrame();
+            f.line("{s} = {s};", .{ all, f.take(f.expr(args[1].node)) });
+            f.popFrame(true);
+            f.line("}}", .{});
+            const owner = g.a.create(tir.Body) catch oom();
+            owner.* = b.*;
+            owner.given = total;
+            const step = f.alias(f.lambda(args[2].node, owner));
+            const e = g.cType(in.args[0]);
+            const len = f.temp();
+            const data = f.temp();
+            const i = f.temp();
+            f.line("int64_t {s} = sq_vec_len({s});", .{ len, xs.code });
+            f.line("{s} *{s} = sq_vec_data({s});", .{ e, data, xs.code });
+            f.line("for (int64_t {s} = 0; {s} < {s}; {s}++) {s} = (({s} (*)(SqEnv *, {s}, {s})){s}.fn)({s}.env, {s}, {s}[{s}]);", .{ i, i, len, i, all, c, c, e, step.code, step.code, all, data, i });
+            f.own(all, n.ty);
+            return .{ .code = all, .ty = n.ty, .owned = true, .cheap = true };
+        }
         const list = f.arguments(args);
         const name = g.function(id);
         // `unwrap` and `assert` report the line that called them.

@@ -34,6 +34,8 @@ pub const Body = struct {
     requires: []const *const Node = &.{},
     ensures: []const *const Node = &.{},
     result_local: ?u32 = null,
+    /// A parameter that belongs to the function; its first statement takes it.
+    given: ?u32 = null,
     body: *const Node,
 };
 
