@@ -11,6 +11,7 @@ import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+if os.path.dirname(SQUIDC): SQUIDC = os.path.abspath(SQUIDC)
 TARGET = os.environ.get("SQUID_TARGET", "")
 I, B, S, O, R, V = "i64", "bool", "str", "Option(i64)", "Result(i64, str)", "Vec(i64)"
 
@@ -495,8 +496,10 @@ def one(seed, tmp):
     f = pathlib.Path(tmp) / f"flow{seed}.sq"
     f.write_text(text)
     env = dict(os.environ, SQUID_CACHE=os.environ.get("SQUID_CACHE", str(pathlib.Path(tmp) / "cache")), SQUID_CFLAGS="-O0")
-    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), str(f)]
-    try: p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=env, errors="replace")
+    # Keep the random temporary directory out of generated trap locations.
+    env["SQUID_CACHE"] = os.path.abspath(env["SQUID_CACHE"])
+    cmd = [SQUIDC, "run", "--sanitize", *(["--target", TARGET] if TARGET else []), f.name]
+    try: p = subprocess.run(cmd, cwd=f.parent, capture_output=True, text=True, timeout=120, env=env, errors="replace")
     except subprocess.TimeoutExpired: return seed, "FAIL", "it hangs"
     if p.returncode == code and p.stdout == want: return seed, "trap" if code else "ok", ""
     got, wanted = p.stdout.splitlines(), want.splitlines()
@@ -506,7 +509,7 @@ def one(seed, tmp):
 
 if __name__ == "__main__":
     count, first = int((sys.argv[1:] or [200])[0]), int((sys.argv[2:] or [1])[0])
-    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(min(2, os.cpu_count())) as pool:
+    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as pool:
         done = list(pool.map(lambda s: one(s, tmp), range(first, first + count)))
         bad = [d for d in done if d[1] == "FAIL"]
         for seed, _, why in bad[:4]:

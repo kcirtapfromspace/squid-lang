@@ -12,6 +12,7 @@ from prover import prover
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = prover()
+if os.path.dirname(SQUIDC): SQUIDC = os.path.abspath(SQUIDC)
 I, U, B, S, V, O, P, W, M, E = "i64", "u8", "bool", "str", "Vec(i64)", "Option(i64)", "Pair", "Vec(Vec(i64))", "HashMap(i64, i64)", "Shape"
 FUNCTIONS, INPUTS = 12, 60
 
@@ -458,7 +459,7 @@ def one(seed, tmp):
     except subprocess.TimeoutExpired: return "slow", str(f), None
     if "trap:" in p.stderr or p.returncode not in (0, 1): return "BROKEN", f"seed {seed}: prove itself failed: {p.stderr[-600:]}", None
     checks = [json.loads(x) for x in p.stdout.splitlines() if x.startswith("{")]
-    b = run([SQUIDC, "build", str(f), "-o", str(tmp / f"p{seed}")])
+    b = run([SQUIDC, "build", f.name, "-o", f"p{seed}"], cwd=tmp)
     if b.returncode: return "BROKEN", f"seed {seed}: {b.stdout}{b.stderr}", None
     out = run([str(tmp / f"p{seed}")]).stderr
     (tmp / f"p{seed}").unlink()
@@ -489,7 +490,7 @@ def main():
     broken = 0
     with tempfile.TemporaryDirectory() as t:
         tmp = pathlib.Path(os.environ.get("KEEP", t))
-        with cf.ThreadPoolExecutor(max(2, (os.cpu_count() or 4) - 2)) as pool:
+        with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as pool:
             for kind, text, stats in pool.map(lambda s: one(s, tmp), range(first, first + count)):
                 kinds[kind] += 1
                 if stats: total += stats

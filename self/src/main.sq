@@ -4,6 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/path"
 import "std/proc"
+import "std/native"
 import "./codegen"
 import "./diag"
 import "./doc"
@@ -184,6 +185,7 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    code += "\n// native modules\n"
     let modules = ""
     for m in s.modules {
         let .some(name) = m.name.strip_prefix("std/") else { continue }
@@ -217,7 +219,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
         cc = wcc.name
         flags = wcc.argv
     } else {
-        cc = env.get("SQUID_CC") ?? "cc"
+        cc = env.get("SQUID_CC") ?? env.get("CC") ?? "cc"
         flags = [cc, "-std=gnu17", if self.release { "-O2" } else { "-O1" }, "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer"]
         if !self.release { flags.extend(["-DSQ_DEV", "-fno-optimize-sibling-calls"]) }
         if !macos() {
@@ -230,6 +232,27 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
     }
     if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
+    let link = ["-lm"]
+    for lib in c.libs {
+        if lib == "pq" && let .some(base) = pq_lib_dir() {
+            link.push("-L" + base)
+            if !macos() { link.push("-Wl,-rpath," + base) }
+        }
+        link.push("-l" + lib)
+    }
+    if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
+    if options.lines && !macos() { link.extend(["-ldl", "-lrt"]) }
+    if !self.target.is_wasm() {
+        let objects = project.join(f.p.cache, "build/objects")
+        make_dir(objects)
+        let result = native.compile(objects, c.code, flags, link)
+        let message = result[1..]
+        if result.starts_with("=") { return message }
+        if result.starts_with("!") { fatal(message) }
+        let reason = missing_lib_hint(c.libs, message) ?? "the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in ${objects}"
+        eprint("${message}\nsquidc: ${reason}")
+        proc.exit(3)
+    }
     let root = f.s.modules[f.s.root]
     let id = wyhash.hash(1, project.join(f.s.packages[root.package].dir, root.name))
     let tag = wasm.target_tag(self.target) + if options.tests { "-test" } else if options.lines { "-profile" } else if self.release { "-release" } else { "" }
@@ -246,16 +269,8 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
     // Build aside, so a program already running stays whole.
     let fresh = wasm.fresh_name(dir, bin, self.target, options.lines)
     if options.lines { let _ = fs.remove(bin) }
-    flags.extend(["-o", fresh, source, "-lm"])
-    for lib in c.libs {
-        if lib == "pq" && let .some(base) = pq_lib_dir() {
-            flags.push("-L" + base)
-            if !macos() { flags.push("-Wl,-rpath," + base) }
-        }
-        flags.push("-l" + lib)
-    }
-    if cc == "" { fatal("cannot run the C compiler ``: AccessDenied; set SQUID_CC to another one") }
-    if options.lines && !macos() { flags.extend(["-ldl", "-lrt"]) }
+    flags.extend(["-o", fresh, source])
+    flags.extend(link)
     let r = match proc.run(flags) {
         .ok(result) => result
         .err(e) => fatal("cannot run the C compiler `${cc}`: ${process_error(e)}; set ${if self.target.is_wasm() { "SQUID_WASM_CC" } else { "SQUID_CC" }} to another one")

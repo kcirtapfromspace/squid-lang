@@ -188,7 +188,7 @@ pub const Sema = struct {
     }
 
     fn unsupportedWasm(name: []const u8) bool {
-        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws" }) |u| {
+        for ([_][]const u8{ "std/http", "std/net", "std/sqlite", "std/gzip", "std/proc", "std/postgres", "std/ws", "std/native" }) |u| {
             if (std.mem.eql(u8, name, u)) return true;
         }
         return false;

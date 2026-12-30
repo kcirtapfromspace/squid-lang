@@ -14,7 +14,7 @@ def one(name):
 
 
 bad = 0
-with cf.ThreadPoolExecutor(6) as ex:
+with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
     for name, code, lines in ex.map(one, names):
         if code:
             bad += 1

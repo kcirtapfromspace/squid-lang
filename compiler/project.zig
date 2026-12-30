@@ -64,6 +64,7 @@ pub const libs = [_]Lib{
     std_("task", true),
     std_("html", false),
     std_("cli", false),
+    std_("native", true),
 };
 pub const runtime_h = @embedFile("lib/runtime/squid.h");
 pub const runtime_c = @embedFile("lib/runtime/squid.c");

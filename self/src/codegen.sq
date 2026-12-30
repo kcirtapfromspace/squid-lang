@@ -44,7 +44,7 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
         + "\n"
         + g.sites
         + g.descs
-        + "\n"
+        + "\n// bodies\n"
         + g.bodies
     if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
@@ -868,7 +868,7 @@ fn Gen.drain(mut self) !alloc !panic {
         let apart = if self.s.target != .native { "" } else if self.s.main == .some(inst.func) { "SQ_ENTRY " } else { self.mine(b) }
         // Core's assert, unwrap and expect already blame their caller via sq_site.
         let panic_above = f.module == 0 && f.effects & types.effect("panic").unwrap() != 0
-        self.body(b, "static ${apart}${noreturn}${rc} ${sym}(${ps})", "", panic_above)
+        self.body(b, "SQ_DEF ${apart}${noreturn}${rc} ${sym}(${ps})", "", panic_above)
     }
 }
 
@@ -2922,7 +2922,7 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     let ps = g.param_list(b, "SqEnv *e")
     let ret = g.ret_type(b.ret)
     g.protos += "static ${ret} l${id}(${ps});\n"
-    let header = "static ${g.mine(b)}${ret} l${id}(${ps})"
+    let header = "SQ_DEF ${g.mine(b)}${ret} l${id}(${ps})"
     let named = b
     named.name = self.body.name
     if b.captures.is_empty() {

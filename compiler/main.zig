@@ -14,6 +14,8 @@ const types = @import("types.zig");
 const web = @import("web.zig");
 const Allocator = std.mem.Allocator;
 
+extern fn sq_native(dir: [*:0]const u8, code: [*:0]const u8, flags: [*]const [*:0]const u8, nf: c_int, libs: [*]const [*:0]const u8, nl: c_int) [*:0]u8;
+
 pub const version = "1.0.0-dev";
 
 const usage =
@@ -160,6 +162,7 @@ const App = struct {
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.trace_c));
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        try c.appendSlice(app.a, "\n// native modules\n");
         const runtime_end = c.items.len;
         for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
             // `// link: curl` on the first line.
@@ -243,7 +246,7 @@ const App = struct {
             }
             if (app.sanitize) try argv.append(app.a, "-DSQ_LEAKS");
         } else {
-            cc_name = app.env.get("SQUID_CC") orelse "cc";
+            cc_name = app.env.get("SQUID_CC") orelse app.env.get("CC") orelse "cc";
             try argv.appendSlice(app.a, &.{ cc_name, "-std=gnu17", if (app.release) "-O2" else "-O1", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-pthread", "-fno-omit-frame-pointer" });
             if (!app.release) try argv.appendSlice(app.a, &.{ "-DSQ_DEV", "-fno-optimize-sibling-calls" });
             if (@import("builtin").os.tag == .linux) {
@@ -258,6 +261,34 @@ const App = struct {
         if (app.env.get("SQUID_CFLAGS")) |x| {
             var it = std.mem.tokenizeScalar(u8, x, ' ');
             while (it.next()) |f| try argv.append(app.a, f);
+        }
+        var link: std.ArrayList([]const u8) = .empty;
+        for (c.libs) |l| {
+            if (std.mem.eql(u8, l, "pq")) if (app.pqLibDir(p)) |lib_dir| {
+                try link.append(app.a, p.diags.print("-L{s}", .{lib_dir}));
+                // A Mac library knows its own place.
+                if (@import("builtin").os.tag != .macos) try link.append(app.a, p.diags.print("-Wl,-rpath,{s}", .{lib_dir}));
+            };
+            try link.append(app.a, p.diags.print("-l{s}", .{l}));
+        }
+        if (options.lines and @import("builtin").os.tag == .linux) try link.appendSlice(app.a, &.{ "-ldl", "-lrt" });
+        if (!app.target.isWasm()) {
+            const dir = p.join(&.{ app.cacheDir(), "build", "objects" });
+            Io.Dir.cwd().createDirPath(app.io, dir) catch |e| fatal("cannot make {s}: {t}", .{ dir, e });
+            const nf = argv.items.len;
+            try argv.append(app.a, "-lm");
+            try argv.appendSlice(app.a, link.items);
+            const args = try app.a.alloc([*:0]const u8, argv.items.len);
+            for (argv.items, args) |arg, *dest| dest.* = try app.a.dupeZ(u8, arg);
+            const raw = sq_native(try app.a.dupeZ(u8, dir), try app.a.dupeZ(u8, c.code), args.ptr, @intCast(nf), args.ptr + nf, @intCast(args.len - nf));
+            defer std.c.free(raw);
+            const result = std.mem.span(raw);
+            const msg = result[1..];
+            if (result[0] == '=') return try app.a.dupe(u8, msg);
+            if (result[0] == '!') fatal("{s}", .{msg});
+            const hint = missingLibHint(c.libs, msg) orelse p.diags.print("the C compiler failed. If it is not about a missing library, this is a bug in squidc; the code is in {s}", .{dir});
+            std.debug.print("{s}\nsquidc: {s}\n", .{ msg, hint });
+            std.process.exit(3);
         }
         const where = p.modules.items[p.root];
         const tag = switch (app.target) {
@@ -290,15 +321,7 @@ const App = struct {
         const fresh = if (options.lines) bin else if (app.target.isWasm()) p.diags.print("{s}/program.{d}.wasm", .{ dir, pid }) else p.diags.print("{s}.{d}", .{ bin, pid });
         if (options.lines) Io.Dir.cwd().deleteFile(app.io, bin) catch {};
         try argv.appendSlice(app.a, &.{ "-o", fresh, c_path, "-lm" });
-        for (c.libs) |l| {
-            if (std.mem.eql(u8, l, "pq")) if (app.pqLibDir(p)) |lib_dir| {
-                try argv.append(app.a, p.diags.print("-L{s}", .{lib_dir}));
-                // A Mac library knows its own place.
-                if (@import("builtin").os.tag != .macos) try argv.append(app.a, p.diags.print("-Wl,-rpath,{s}", .{lib_dir}));
-            };
-            try argv.append(app.a, p.diags.print("-l{s}", .{l}));
-        }
-        if (options.lines and @import("builtin").os.tag == .linux) try argv.appendSlice(app.a, &.{ "-ldl", "-lrt" });
+        try argv.appendSlice(app.a, link.items);
         const r = std.process.run(app.a, app.io, .{ .argv = argv.items }) catch |e| fatal("cannot run the C compiler `{s}`: {t}; set {s} to another one", .{ cc_name, e, if (app.target.isWasm()) "SQUID_WASM_CC" else "SQUID_CC" });
         if (r.term != .exited or r.term.exited != 0) {
             if (missingLibHint(c.libs, r.stderr)) |hint| {

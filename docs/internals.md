@@ -3,7 +3,7 @@
 `compiler/main.zig` (commands) → `project.zig` (finds files, packages, `std/*`) → `lexer.zig`,
 `parser.zig` (→ `ast.zig`) → `sema.zig` (declarations), `check.zig` (bodies → `tir.zig`) →
 `codegen.zig` (one C file) → `cc`. `diag.zig` holds the diagnostics; every one has a stable code, and a
-`fix` when the change is certain. The program's C file starts with `lib/runtime/squid.h` and `squid.c`,
+`fix` when the change is certain. The standalone C file starts with `lib/runtime/squid.h` and `squid.c`,
 then the C parts of the `std` modules it imports, then the generated code: one translation unit, all
 of it `static` where possible.
 
@@ -13,6 +13,44 @@ used with. The second pass makes the typed tree, so the backend never sees a typ
 Loop nodes carry their invariants in source order. Both function trees keep `proved`.
 The checked body pairs each parameter used by `old` with a snapshot local. The backend retains
 these before preconditions and releases them after deferred actions and postconditions.
+
+## Native builds
+
+Both drivers give the same C and argument lists to `compiler/lib/runtime/native.c`. The Zig
+executable links that file directly. The compiler in Squid calls it through `std/native`.
+`--emit-c` always writes the complete translation unit. WebAssembly also takes that path.
+
+For native builds the comments `// native trace`, `// native modules`, `// types` and
+`// bodies` delimit sections. The splitter relies on the generator's layout. A function
+starts at column zero with its signature on one line. Its closing brace either ends that
+line or stands at column zero. Keep that convention when changing the backend.
+
+* One object holds the core runtime, trap walker and optional profiler. The imported C modules
+  share another object so their private helpers and state stay together. The driver extracts
+  prototypes for `sqx_` entry points and the helpers listed in `nb_export`. When adding a
+  runtime helper used across that boundary, check both the split build and standalone C.
+* The common header holds types, prototypes, immutable descriptions, sites and small functions
+  (up to 24 lines, or 100 for release builds with at least 45,000 lines in the body section). `SQ_DEF` gives generated functions static linkage in standalone C and hidden
+  visibility across parts. `SQ_MINE` still keeps developer builds' frames separate. Only the
+  first program part defines mutable constants, the entry wrapper and `sq_trace_names`.
+* Count the lines of the remaining functions. Each 4,500 lines adds a part, up to 12 or the
+  machine's online CPU count, whichever is lower. The count can therefore differ across
+  machines. `SQUID_JOBS` can lower the number of concurrent C compilers without changing the
+  partition. Functions stay in order and boundaries fall between bodies. Below 4,500 lines
+  ordinary release builds retain whole-file optimization. Development, sanitizer and profile
+  builds still reuse the runtime even with one program part.
+
+Under the existing cache's `build/objects`, each object key includes the source and common
+header bytes, compiler path and file metadata, compiler arguments and relevant environment.
+`SQUID_CC` takes precedence over `CC`, then `cc`. Link keys include the ordered objects and
+link arguments. A builder locks just the entry it is filling and checks again after locking.
+It renames a completed output into place, then records its size. A missing or short file is a
+miss. Each compiler runs in a process group so interruption can stop its descendants too.
+Clear the build cache when changing system headers or libraries in place.
+
+A body edit that leaves the common header and boundaries alone normally changes one object.
+Function, type and site numbers still follow discovery order. Adding a declaration, changing
+a small inline body or moving source locations can invalidate every program part.
 
 ## The same in Squid
 
@@ -205,7 +243,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 
 ## Tests
 
-`zig build test` runs the compiler's own; `python3 tests/all.py` everything below, in a minute and a half.
+`zig build test` runs the compiler's own; `python3 tests/all.py` the suites below. Independent suites share a four-job budget. Load and timing tests run separately.
 
 | | |
 |---|---|

@@ -39,7 +39,7 @@ def test_run_suite():
             return path.name, "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
         return path.name, None
 
-    with cf.ThreadPoolExecutor(max(2, min(6, os.cpu_count() or 2))) as ex:
+    with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
         for name, diff in ex.map(one, files):
             if diff:
                 bad.append(f"run/{name}:\n{diff}")
@@ -69,7 +69,7 @@ def test_std_suite(tmp):
                 return f"std/{m} ({flt})", 1, out + err
         return f"std/{m}", 0, ""
 
-    with cf.ThreadPoolExecutor(max(2, min(6, os.cpu_count() or 2))) as ex:
+    with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
         for label, code, text in list(ex.map(one_full, full)) + list(ex.map(one_filtered, filtered)):
             if code != 0:
                 bad.append(f"{label} failed (exit {code}):\n{text[-1200:]}")

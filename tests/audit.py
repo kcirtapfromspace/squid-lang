@@ -677,7 +677,7 @@ def main() -> int:
             except Exception as exc:
                 return name, str(exc), time.monotonic() - t0
 
-        with cf.ThreadPoolExecutor(max_workers=len(TESTS)) as ex:
+        with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
             for name, err, dt in ex.map(run_one, TESTS):
                 if err is None:
                     print(f"ok   {name} ({dt:.2f}s)")
