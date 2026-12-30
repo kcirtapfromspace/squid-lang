@@ -181,6 +181,7 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     let names = out.names
     let code = library.runtime("squid.h").unwrap() + no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    let modules = ""
     for m in s.modules {
         let .some(name) = m.name.strip_prefix("std/") else { continue }
         if !project.LIBS.contains(name) { continue }
@@ -188,8 +189,10 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
         if c.starts_with("// link: ") {
             libs.extend(c[9..c.find("\n") ?? c.len()].split(" ").filter(|x| x != ""))
         }
-        code += no_include(c)
+        modules += no_include(c)
     }
+    if libs.contains("curl") { code += no_include(library.runtime("tls.c").unwrap()) }
+    code += modules
     code += out.code
     C { code, libs, names }
 }

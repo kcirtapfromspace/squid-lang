@@ -37,7 +37,7 @@ MODES = {
     "wasm": ["build", "--emit-c", "--target", "wasm"],
     "web": ["build", "--emit-c", "--target", "web"],
 }
-SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "audit", "prove", "prove_fuzz", "http_stress", "ws", "postgres")
+SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres")
 
 
 class Failure(Exception):

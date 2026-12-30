@@ -248,7 +248,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that call
 | `fs` `path` `glob` `io` `env` `proc` | files, paths and patterns for them, the terminal, arguments and variables, running programs, stop signals |
 | `cli` `term` `log` | switches and help, colours and tables, a log |
 | `time` `cron` `rand` `uuid` | clock, dates and zones with `format("%Y-%m-%d %H:%M")`, `sleep`; schedules in five fields; chance; UUID v4 and v7 |
-| `http` `url` `ws` `net` | HTTP(S) client and server, WebSockets both ways (`ws.accept` in an `http` handler, `ws.connect`), TCP. `http.stream` sends a reply a piece at a time |
+| `http` `url` `ws` `net` | HTTP(S) client and server, WebSockets both ways (`ws.accept` in an `http` handler, `ws.connect`), TCP and TLS. `http.stream` sends a reply a piece at a time |
 | `html` `markdown` `mail` | escaping, Markdown to HTML, MIME messages and SMTP |
 | `sqlite` `postgres` `redis` | a database in a file or a server, rows into structs, a pool, `LISTEN`/`NOTIFY`; Redis with RESP2 and RESP3 |
 | `json` `toml` `yaml` `csv` `xml` | reading and writing text formats; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
@@ -259,6 +259,15 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that call
 | `math` `decimal` `hash` `jwt` | functions and constants, amounts of money, SHA-256, HMAC and others, signed tokens |
 | `explore` | goes through every order of events: broken rules, deadlocks, states with no way to a goal |
 | `--target wasm`, `--target web` | WASI command, or ES module (`app.wasm`, `app.js`, `app.d.ts`) exporting the main file's `pub fn`s |
+
+With `import "std/net"`, `net.connect_tls("example.org", 443, 5.0, net.Tls {})?` gives the same
+`Conn` as `net.connect`. The five seconds include the handshake. Use `set_timeout` for reads and writes.
+One thread can read while another writes. The client checks the certificate chain and the server name.
+Set `ca_file` to a PEM file for a private authority. When connecting by IP, set `server_name` to the DNS
+name on the certificate. Plain TCP alone needs no libcurl.
+
+Set `tls: .some(net.Tls {})` in `redis.Options` or `mail.Options` for TLS from the first byte.
+For SMTP also set `port: 465`. Without TLS, `mail.send` refuses credentials. It does not support STARTTLS.
 
 For the browser (or Node), `squidc build --target web -o site/app.wasm` needs no `main` and exports every
 `pub fn` that takes and gives numbers (`i64` and `u64` as `BigInt`), `bool`, `str`, `Vec(u8)` (`Uint8Array`), or a

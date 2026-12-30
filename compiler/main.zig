@@ -159,6 +159,7 @@ const App = struct {
         try c.appendSlice(app.a, project.runtime_h);
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        const runtime_end = c.items.len;
         for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
             // `// link: curl` on the first line.
             if (std.mem.startsWith(u8, l.c, "// link: ")) {
@@ -167,6 +168,12 @@ const App = struct {
             }
             try c.appendSlice(app.a, noInclude(l.c));
         };
+        for (libs.items) |lib| {
+            if (std.mem.eql(u8, lib, "curl")) {
+                try c.insertSlice(app.a, runtime_end, noInclude(@embedFile("lib/runtime/tls.c")));
+                break;
+            }
+        }
         try c.appendSlice(app.a, out.code);
         return .{ .code = c.items, .libs = libs.items };
     }

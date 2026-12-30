@@ -9,6 +9,11 @@
 typedef struct {
     SqHandle h;
     int fd;
+#ifdef SQ_TLS
+    CURL *tls;
+    struct curl_slist *route;
+    pthread_mutex_t io;
+#endif
     /// The descriptor stays open until the last copy is gone, so that no thread is left with a number
     /// that means another file by now. Closing only shuts the connection down.
     _Atomic bool closed;
@@ -22,6 +27,13 @@ typedef struct {
 enum { NET_ROOM = 16384 };
 static void net_drop(SqHandle *h) {
     NetSocket *s = (void *)h;
+#ifdef SQ_TLS
+    if (s->tls) {
+        curl_easy_cleanup(s->tls);
+        curl_slist_free_all(s->route);
+        pthread_mutex_destroy(&s->io);
+    } else
+#endif
     if (s->fd >= 0) close(s->fd);
     pthread_mutex_destroy(&s->reading);
     pthread_mutex_destroy(&s->writing);
@@ -64,10 +76,12 @@ static int net_accept(int fd) {
 static SqHandle *net_wrap(int fd, int64_t *code, SqStr *peer) {
     NetSocket *s = sq_handle_new(sizeof *s, net_drop);
     *code = pthread_mutex_init(&s->reading, NULL);
-    if (!*code) *code = pthread_mutex_init(&s->writing, NULL);
+    if (!*code) {
+        *code = pthread_mutex_init(&s->writing, NULL);
+        if (*code) pthread_mutex_destroy(&s->reading);
+    }
     if (*code) {
         free(s);
-        close(fd);
         return NULL;
     }
     s->fd = fd;
@@ -151,14 +165,77 @@ static int net_open(SqStr host, int64_t *port, int ms, bool server, int *out) {
 static SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer) {
     int fd = -1;
     *code = net_open(host, port, net_ms(timeout), server, &fd);
-    return *code ? NULL : net_wrap(fd, code, server ? NULL : peer);
+    if (*code) return NULL;
+    SqHandle *h = net_wrap(fd, code, server ? NULL : peer);
+    if (!h) close(fd);
+    return h;
 }
+#ifdef SQ_TLS
+// Only host names and bare IP addresses may enter the URL and CONNECT_TO rule.
+static bool net_host(SqStr host, char out[260]) {
+    if (!host.len || host.len > 255) return false;
+    char name[256];
+    memcpy(name, host.ptr, host.len);
+    name[host.len] = 0;
+    if (strlen(name) != (size_t)host.len) return false;
+    if (strchr(name, ':')) {
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, name, &addr) != 1) return false;
+        snprintf(out, 260, "[%s]", name);
+    } else {
+        if (strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") != strlen(name))
+            return false;
+        strcpy(out, name);
+    }
+    return true;
+}
+static SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca, SqStr server,
+                              int64_t *code, SqStr *peer, SqStr *error) {
+    char dest[260], name[260], url[288], rule[288];
+    if (port < 1 || port > 65535 || !net_host(host, dest) || !net_host(server.len ? server : host, name)) {
+        *code = EINVAL;
+        return NULL;
+    }
+    snprintf(url, sizeof url, "https://%s:%d/", name, (int)port);
+    snprintf(rule, sizeof rule, "::%s:%d", dest, (int)port);
+    struct curl_slist *route = curl_slist_append(NULL, rule);
+    if (!route) sq_trap(0, "out of memory");
+    int fd;
+    CURL *tls = tls_connect(url, net_ms(timeout), ca, route, &fd, error);
+    NetSocket *s = tls ? (void *)net_wrap(fd, code, peer) : NULL;
+    if (s) {
+        int e = pthread_mutex_init(&s->io, NULL);
+        if (!e) {
+            s->tls = tls;
+            s->route = route;
+            return &s->h;
+        }
+        *code = e;
+        s->fd = -1;
+        sq_handle_drop(&s->h);
+    }
+    if (tls) curl_easy_cleanup(tls);
+    curl_slist_free_all(route);
+    return NULL;
+}
+
+static ssize_t net_tls_io(NetSocket *s, void *buf, size_t len, bool writing) {
+    size_t n = 0;
+    pthread_mutex_lock(&s->io);
+    CURLcode rc = writing ? tls_send(s->tls, buf, len, &n) : curl_easy_recv(s->tls, buf, len, &n);
+    pthread_mutex_unlock(&s->io);
+    if (!rc) return (ssize_t)n;
+    errno = rc == CURLE_AGAIN ? EAGAIN : EIO;
+    return -1;
+}
+#endif
 static SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer) {
     int fd = ((NetSocket *)h)->fd;
     for (;;) {
         int c = net_accept(fd);
         if (c >= 0) {
             SqHandle *s = net_wrap(c, code, peer);
+            if (!s) close(c);
             if (!*code || !s) return s;
             // The client is gone again. That says nothing about the next one.
             sq_handle_drop(s);
@@ -194,7 +271,12 @@ static int net_more(NetSocket *s) {
     }
     for (;;) {
         if (s->closed) return EBADF;
-        ssize_t n = recv(s->fd, s->buf + s->end, s->room - s->end, 0);
+        ssize_t n;
+#ifdef SQ_TLS
+        if (s->tls) n = net_tls_io(s, s->buf + s->end, s->room - s->end, false);
+        else
+#endif
+        n = recv(s->fd, s->buf + s->end, s->room - s->end, 0);
         if (n >= 0) {
             s->end += n;
             return 0;
@@ -250,13 +332,24 @@ static int64_t sqx_net__write(SqHandle *h, SqVec *data) {
     int e = 0;
     pthread_mutex_lock(&s->writing);
     for (int64_t i = 0; !e && i < sq_vec_len(data);) {
-        ssize_t n = s->closed ? 0 : send(s->fd, data->data + i, data->len - i, 0);
+        ssize_t n = 0;
+        if (!s->closed) {
+#ifdef SQ_TLS
+            if (s->tls) n = net_tls_io(s, data->data + i, data->len - i, true);
+            else
+#endif
+            n = send(s->fd, data->data + i, data->len - i, 0);
+        }
         if (n > 0) i += n;
         else if (s->closed) e = EBADF;
         else if (!n) e = EPIPE;
         else if (errno == EAGAIN) e = net_wait(s->fd, POLLOUT, s->ms);
         else if (errno != EINTR) e = errno;
     }
+#ifdef SQ_TLS
+    // A pending TLS record must never be retried with different bytes.
+    if (e && s->tls) sqx_net__close(h);
+#endif
     pthread_mutex_unlock(&s->writing);
     return e;
 }

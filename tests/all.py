@@ -18,6 +18,6 @@ def run(name, *args):
 with ThreadPoolExecutor() as pool:
     good = list(pool.map(run, ["run", "std", "cli", "docs", "lsp", "regex", "libs"]))
 # These measure time or keep every core busy.
-good += [run("fuzz", *(sys.argv[1:] or ["200", "1"])), run("flow", *(sys.argv[1:] or ["200", "1"])), run("threads"), run("audit"), run("prove"), run("prove_fuzz"), run("http_stress"), run("ws"), run("profile"), run("wasm"), run("postgres")]
+good += [run("fuzz", *(sys.argv[1:] or ["200", "1"])), run("flow", *(sys.argv[1:] or ["200", "1"])), run("threads"), run("audit"), run("prove"), run("prove_fuzz"), run("http_stress"), run("ws"), run("tls"), run("profile"), run("wasm"), run("postgres")]
 print(f"{sum(good)} of {len(good)} in {time.time() - start:.0f} s")
 sys.exit(not all(good))

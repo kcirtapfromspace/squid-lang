@@ -2217,6 +2217,7 @@ const Fun = struct {
             if (g.once(g.fmt("extern {s}", .{info.name}))) g.put(&g.protos, "extern {s} x_{s}({s}) __asm__(SQ_SYMBOL({s}));\n", .{ g.retType(n.ty), info.name, if (ps.items.len == 0) "void" else ps.items, info.name });
             return f.result(n, g.fmt("x_{s}({s})", .{ info.name, out.items }));
         }
+        if (std.mem.eql(u8, lib, "squid:tls")) g.libs.put(g.a, "curl", {}) catch oom();
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;
         const site_ = std.mem.indexOf(u8, lib, ":site") != null;

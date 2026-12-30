@@ -11,7 +11,6 @@
 static int net_open(SqStr, int64_t *, int, bool, int *);
 static int net_ms(double);
 static SqStr sqx_net__message(int64_t);
-static CURLcode http_curl_start(void);
 static SqHandle *http_takeover_new(void *, void (*)(void *, int, const char *, int64_t, int),
                                    void (*)(void *), void (*)(void *), void (*)(void *));
 static int net_unsent(int);
@@ -314,10 +313,9 @@ static int64_t ws_send_some(WsConn *c, const char *p, int64_t len, SqStr *err) {
         else ws_set_err(err, "connection closed");
         return -1;
     }
-    // One record at a time. Of more, curl would send a part and say that it had sent nothing.
     size_t n = 0;
     pthread_mutex_lock(&c->io_lock);
-    CURLcode rc = c->closed ? CURLE_SEND_ERROR : curl_easy_send(c->curl, p, len < 16384 ? (size_t)len : 16384, &n);
+    CURLcode rc = c->closed ? CURLE_SEND_ERROR : tls_send(c->curl, p, len, &n);
     c->sent += (int64_t)n;
     pthread_mutex_unlock(&c->io_lock);
     if (rc == CURLE_OK && n) return (int64_t)n;
@@ -670,81 +668,18 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     ws_conn_shutdown(c);
 }
 
-// ---- TLS client connect via libcurl CONNECT_ONLY (HTTP/1.1)
-
 static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca_file, SqStr *err) {
-    CURLcode rc = http_curl_start();
-    if (rc) {
-        ws_set_err(err, curl_easy_strerror(rc));
-        return NULL;
-    }
     int64_t start = ws_now();
-    int ms = net_ms(timeout);
-    if (ms == -2) {
-        ws_set_err(err, "invalid timeout");
-        return NULL;
-    }
+    int ms = net_ms(timeout), fd;
     char *u = sq_cstr(url);
-    char *ca = ca_file.len ? sq_cstr(ca_file) : NULL;
-    if (!u || (ca_file.len && !ca)) {
-        free(u);
-        free(ca);
-        ws_set_err(err, "invalid URL or CA path");
-        return NULL;
-    }
-    CURL *c = curl_easy_init();
-    if (!c) {
-        free(u);
-        free(ca);
-        ws_set_err(err, "could not initialize TLS");
-        return NULL;
-    }
-#define WS_SET(k, v)                                                                                                 \
-    do {                                                                                                             \
-        rc = curl_easy_setopt(c, CURLOPT_##k, v);                                                                    \
-        if (rc) goto fail;                                                                                           \
-    } while (0)
-    WS_SET(URL, u);
-#if LIBCURL_VERSION_NUM >= 0x075500
-    WS_SET(PROTOCOLS_STR, "https");
-#else
-    WS_SET(PROTOCOLS, (long)CURLPROTO_HTTPS);
-#endif
-    WS_SET(CONNECT_ONLY, 1L);
-    WS_SET(HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-    WS_SET(SSL_VERIFYPEER, 1L);
-    WS_SET(SSL_VERIFYHOST, 2L);
-    WS_SET(NOSIGNAL, 1L);
-    if (ms > 0) {
-        WS_SET(CONNECTTIMEOUT_MS, (long)ms);
-        WS_SET(TIMEOUT_MS, (long)ms);
-    }
-    if (ca) WS_SET(CAINFO, ca);
-#undef WS_SET
-    rc = curl_easy_perform(c);
-    if (rc) goto fail;
-    curl_socket_t sock = CURL_SOCKET_BAD;
-    rc = curl_easy_getinfo(c, CURLINFO_ACTIVESOCKET, &sock);
-    if (rc || sock == CURL_SOCKET_BAD) {
-        ws_set_err(err, rc ? curl_easy_strerror(rc) : "no active socket");
-        goto cleanup;
-    }
-    int one = 1;
-    setsockopt((int)sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    CURL *c = tls_connect(u, ms, ca_file, NULL, &fd, err);
     free(u);
-    free(ca);
+    if (!c) return NULL;
     WsConn *conn = ws_conn_new(WS_TLS);
     conn->curl = c;
-    conn->fd = (int)sock;
+    conn->fd = fd;
     conn->read_until = conn->write_until = ms > 0 ? start + ms : 0;
     return &conn->h;
-fail:
-    ws_set_err(err, curl_easy_strerror(rc));
-cleanup:
-    curl_easy_cleanup(c);
-    free(u);
-    free(ca);
-    return NULL;
 }
 
 // ---- server takeover bridge

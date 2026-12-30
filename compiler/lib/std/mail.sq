@@ -1,6 +1,4 @@
-/// MIME and SMTP. std/net has no TLS or STARTTLS. send is for trusted relays
-/// without authentication and refuses credentials. For AUTH use submit with
-/// a caller-provided, verified TLS transport. No display names or SMTPUTF8.
+/// MIME and SMTP with optional implicit TLS. No STARTTLS, display names or SMTPUTF8.
 ///
 ///     import "std/mail"
 ///     fn main() !alloc !time -> Result(unit) {
@@ -35,8 +33,8 @@ pub struct Message {
 pub enum Auth { plain, login }
 /// Never passed to the plain TCP connection.
 pub struct Credentials { user: str, password: str, method: Auth = .plain }
-/// Plain TCP relay. Port 25, timeout in seconds. Authentication is refused.
-pub struct Options { host: str, port: i64 = 25, timeout: f64 = 30.0, credentials: Option(Credentials) = .none }
+/// Timeout in seconds. For implicit TLS set tls to .some(net.Tls {}) and port to 465.
+pub struct Options { host: str, port: i64 = 25, timeout: f64 = 30.0, credentials: Option(Credentials) = .none, tls: Option(net.Tls) = .none }
 
 fn header(s: str) -> bool {
     for i in 0..s.len() {
@@ -208,18 +206,22 @@ pub fn submit(secure: Channel, m: Message, auth: Credentials) !alloc !net !time 
     deliver(secure, m, compose(m)?, .some(auth))
 }
 fn network(e: net.NetError) !alloc -> MailError { bad(e.show()) }
-/// Deliver without TLS. Refuses credentials before connecting.
+/// Delivers mail. Refuses credentials before connecting unless TLS is configured.
 pub fn send(options: Options, m: Message) !alloc !net !time -> Result(unit, MailError) {
-    if options.credentials.is_some() { return .err(bad("AUTH requires TLS, unavailable in std/net")) }
+    if options.credentials.is_some() && !options.tls.is_some() { return .err(bad("AUTH requires TLS")) }
     let data = compose(m)?
-    let conn = net.connect(options.host, options.port, options.timeout).map_err(network)?
+    let result = match options.tls {
+        .some(tls) => net.connect_tls(options.host, options.port, options.timeout, tls)
+        .none => net.connect(options.host, options.port, options.timeout)
+    }
+    let conn = result.map_err(network)?
     defer { let _ = conn.close() }
     conn.set_timeout(options.timeout).map_err(network)?
     let channel = Channel {
         read: || conn.read_line().map_err(network)
         write: |s| conn.write_text(s).map_err(network)
     }
-    deliver(channel, m, data, .none)
+    deliver(channel, m, data, options.credentials)
 }
 
 test "headers reject line breaks" {
