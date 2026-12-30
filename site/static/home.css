@@ -1,7 +1,7 @@
 /* The front page. */
 .wide{max-width:1440px;margin-inline:auto;padding-inline:var(--pad)}
-h1{font-size:clamp(43px,7.1vw,124px);line-height:.93;font-weight:840;font-stretch:128%;letter-spacing:-.022em}
-h2{font-size:clamp(35px,5.1vw,84px);line-height:.96;font-weight:820;font-stretch:122%;letter-spacing:-.018em}
+h1{font-size:clamp(43px,7.1vw,124px);line-height:.96;font-weight:840;font-variation-settings:"CUPS" 1;font-stretch:128%;letter-spacing:-.022em}
+h2{font-size:clamp(35px,5.1vw,84px);line-height:1;font-weight:820;font-stretch:122%;letter-spacing:-.018em;font-variation-settings:"CUPS" 1}
 h2 span{display:block;white-space:nowrap;width:max-content}
 p{max-width:36em;margin:0 0 1em;text-wrap:pretty}
 .small{font-size:15px;color:var(--quiet,var(--soft))}

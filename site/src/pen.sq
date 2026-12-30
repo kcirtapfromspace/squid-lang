@@ -1,4 +1,5 @@
 //! Turns the way of a pen into the outline of a letter.
+import "std/math"
 import "./letters"
 import "./space"
 
@@ -16,6 +17,8 @@ pub struct Cut {
     soft: f64 = 0.3
     /// How far a stroke thins where it leaves a stem.
     joint: f64 = 0.55
+    /// How large the suckers on an arm are, as a share of its width.
+    suckers: f64 = 0.0
     /// All letters are 600 wide.
     mono: bool = false
 }
@@ -37,7 +40,7 @@ struct Knot { at: space.V, cut: Option(f64) = .none, level: bool = false }
 
 enum Piece { line(space.V, space.V), curve(space.V, space.V, space.V, space.V) }
 
-struct Stroke { pieces: Vec(Piece) = [], first: Option(f64) = .none, last: Option(f64) = .none, thin_in: bool = false, thin_out: bool = false, closed: bool = false }
+struct Stroke { pieces: Vec(Piece) = [], first: Option(f64) = .none, last: Option(f64) = .none, thin_in: bool = false, thin_out: bool = false, closed: bool = false, arm: bool = false }
 
 struct Plan { left: f64, wide: f64, hair: f64, capital: bool }
 
@@ -94,7 +97,8 @@ fn read(p: Plan, way: str) !alloc -> Stroke {
         let next = |k: i64| words[i + k]
         if word == "Z" { s.closed = true }
         if word == "<" { s.thin_out = true }
-        if word == "Z" || word == "<" {
+        if word == "@" { s.arm = true }
+        if word == "Z" || word == "<" || word == "@" {
             i += 1
             continue
         }
@@ -191,9 +195,58 @@ fn rim(s: Stroke, cut: Cut, i: i64, t: f64, side: f64) -> space.V {
     let half = cut.weight * 0.5 * (1.0 - cut.contrast * v.x * v.x)
     if s.thin_in && i == 0 { half *= space.mix(cut.joint, 1.0, space.smooth(0.0, 0.9, t)) }
     if s.thin_out && i == s.pieces.len() - 1 { half *= space.mix(cut.joint, 1.0, space.smooth(0.0, 0.9, 1.0 - t)) }
+    if s.arm { half *= taper(s, i, t) }
     let bend = piece.bend(t) * side
     if bend > 0.0 { half = min(half, 0.85 / bend) }
     piece.at(t).plus(space.V { x: -v.y, y: v.x }.times(half * side))
+}
+
+/// An arm gets thinner over its last two pieces.
+fn taper(s: Stroke, i: i64, t: f64) -> f64 {
+    let n = s.pieces.len()
+    let left = n.to_f64() - i.to_f64() - t
+    space.mix(0.36, 1.0, space.smooth(-0.15, 1.0, min(1.0, left / min(2.0, n.to_f64()))))
+}
+
+const SUCKERS = 6
+
+/// Holes along an arm, the smallest at its tip. None beyond its last two pieces, where other strokes may cross.
+fn suckers(s: Stroke, cut: Cut) !alloc -> Vec(Vec(Point)) {
+    let places: Vec(space.V) = []
+    let far: Vec(f64) = []
+    let radii: Vec(f64) = []
+    let steps = 60
+    let last = s.pieces.len()
+    for i in max(0, last - 2)..last {
+        for k in 0..steps + 1 {
+            let t = k.to_f64() / steps.to_f64()
+            let at = s.pieces[i].at(t)
+            far.push(if places.is_empty() { 0.0 } else { far[far.len() - 1] + at.minus(places[places.len() - 1]).length() })
+            places.push(at)
+            radii.push(rim(s, cut, i, t, 1.0).minus(rim(s, cut, i, t, -1.0)).length() * 0.5 * cut.suckers)
+        }
+    }
+    let out: Vec(Vec(Point)) = []
+    let k = places.len() - 1
+    let next = far[k] - radii[k] * 2.3
+    for _ in 0..SUCKERS {
+        while k > 0 && far[k] > next { k -= 1 }
+        let fits = far[k] > radii[k] * 1.6
+        out.push(ring(places[k], if fits { radii[k] } else { 0.0 }))
+        // The next one is larger, so a little more than twice this one.
+        next -= radii[k] * 2.6
+    }
+    out
+}
+
+fn ring(at: space.V, r: f64) !alloc -> Vec(Point) {
+    let out: Vec(Point) = []
+    for i in 0..12 {
+        let a = i.to_f64() * math.PI / 6.0
+        let far = if i % 2 == 0 { r } else { r / (math.PI / 6.0).cos() }
+        out.push(Point { x: at.x + far * a.cos(), y: at.y + far * a.sin(), on: i % 2 == 0 })
+    }
+    out
 }
 
 fn rim_speed(s: Stroke, cut: Cut, i: i64, t: f64, side: f64) -> space.V {
@@ -296,7 +349,9 @@ fn ink(s: Stroke, cut: Cut) !alloc -> Vec(Vec(Point)) {
     right[n] = trim(right[n], to, s.last)
     right.reverse()
     left.extend(right)
-    [turned(soften(left, [0, n, n + 1, 2 * n + 1], cut.weight * 0.5 * cut.soft), true)]
+    let out = [turned(soften(left, [0, n, n + 1, 2 * n + 1], cut.weight * 0.5 * cut.soft), true)]
+    if s.arm { out.extend(suckers(s, cut).map(|o| turned(o, false))) }
+    out
 }
 
 fn dot(at: space.V, r: f64) !alloc -> Vec(Point) {

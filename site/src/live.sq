@@ -56,11 +56,6 @@ fn allow(mut b: Budget, address: str, now: f64) !alloc !rand -> bool {
     true
 }
 
-fn notify(mut s: Skin) !alloc !thread {
-    s.changed.set()
-    s.changed = task.Event.new()
-}
-
 fn touch(mut s: Skin, c: i64, now: f64) !alloc !thread {
     s.touches += 1
     let row = c / WIDTH
@@ -75,7 +70,8 @@ fn touch(mut s: Skin, c: i64, now: f64) !alloc !thread {
             s.cells[i] = Pulse { at: now, direct: i == c, number: s.touches }
         }
     }
-    notify(mut s)
+    s.changed.set()
+    s.changed = task.Event.new()
 }
 
 pub fn post(room: Room, req: http.Incoming) !alloc !thread !time !rand -> http.Reply {
@@ -129,16 +125,11 @@ fn snapshot(room: Room, s: Skin, mut odd: Vec(bool), controls: str) !alloc !time
     "<body class=live>" + controls + room.grid + updates(s, 0, mut odd, time.monotonic()) + status(s)
 }
 
-fn connect(mut s: Skin) !alloc !thread -> bool {
+/// Nobody is woken for it: 2,000 who come together would be 4 million messages. Each looks once a second.
+fn connect(mut s: Skin) -> bool {
     if s.pages >= LIMIT { return false }
     s.pages += 1
-    notify(mut s)
     true
-}
-
-fn disconnect(mut s: Skin) !alloc !thread {
-    s.pages -= 1
-    notify(mut s)
 }
 
 fn watch(room: Room, head: str, stream: http.Stream) !alloc !thread !net !time {
@@ -147,20 +138,25 @@ fn watch(room: Room, head: str, stream: http.Stream) !alloc !thread !net !time {
         let _ = stream.write_text(head + snapshot(room, room.skin.get(), mut odd, FULL) + "</body></html>")
         return
     }
-    defer room.skin.with(|mut s| disconnect(mut s))
+    defer room.skin.with(|mut s| s.pages -= 1)
     let until = time.monotonic() + 600.0
     let previous = room.skin.get()
     // The browser counts these seconds from the end of the page. So a page that ends, for whatever reason,
     // connects again by itself.
     let again = "<meta http-equiv=\"refresh\" content=\"3\">"
     if stream.write_text(head + again + snapshot(room, previous, mut odd, "")).is_err() { return }
+    let next = time.monotonic() + 1.0
     while stream.wait(0.0) {
         if time.monotonic() >= until {
             return
         }
         // When the server stops, the others leave too. That is no news to write.
-        if !previous.changed.wait(0.25) || !stream.wait(0.0) { continue }
+        let touched = previous.changed.wait(0.25)
+        if !stream.wait(0.0) { return }
+        if !touched && time.monotonic() < next { continue }
+        next = time.monotonic() + 1.0
         let current = room.skin.get()
+        if !touched && current.pages == previous.pages { continue }
         let chunk = updates(current, previous.touches, mut odd, time.monotonic()) + status(current)
         if stream.write_text(chunk).is_err() { return }
         previous = current

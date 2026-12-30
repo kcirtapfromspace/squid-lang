@@ -318,12 +318,21 @@ static void *sq_p_main(void *p SQ_UNUSED) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+#ifdef __APPLE__
+    double last = sq_seconds();
+    int64_t pause = SQ_P_TICK;
+#endif
     for (;;) {
 #ifdef __APPLE__
         for (int i = 0; i < 10; i++) {
-            double before = sq_seconds();
-            nanosleep(&(struct timespec){0, SQ_P_TICK}, 0);
-            sq_p_look((int64_t)((sq_seconds() - before) * 1e9));
+            nanosleep(&(struct timespec){0, pause}, 0);
+            double now = sq_seconds();
+            sq_p_look((int64_t)((now - last) * 1e9));
+            last = now;
+            // With thousands of threads a look takes long. It must not become most of what the program does.
+            pause = (int64_t)((sq_seconds() - now) * 4e9);
+            if (pause < SQ_P_TICK) pause = SQ_P_TICK;
+            if (pause > 100000000) pause = 100000000;
         }
 #else
         nanosleep(&(struct timespec){0, 10000000}, 0);

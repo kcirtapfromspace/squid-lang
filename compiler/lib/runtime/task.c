@@ -267,38 +267,53 @@ static void sqx_task__close(SqHandle *h) {
 
 // ---- Event
 
+/// Each thread has a condition of its own to wait with. With one for all, or with several at places that look
+/// alike to the system, each wait of thousands of threads makes it go through the list of all others.
+typedef struct SqEventWait {
+    pthread_cond_t happened;
+    struct SqEventWait *next, **here;
+} SqEventWait;
 typedef struct {
     SqHandle h;
     pthread_mutex_t lock;
-    pthread_cond_t happened;
+    SqEventWait *first;
     bool set;
 } SqEvent;
 
 static void sq_event_drop(SqHandle *h) {
-    SqEvent *e = (SqEvent *)h;
-    pthread_cond_destroy(&e->happened);
-    pthread_mutex_destroy(&e->lock);
-    free(e);
+    pthread_mutex_destroy(&((SqEvent *)h)->lock);
+    free(h);
 }
 static SqHandle *sqx_task__event(void) {
     SqEvent *e = sq_handle_new(sizeof *e, sq_event_drop);
     pthread_mutex_init(&e->lock, 0);
-    sq_task_cond(&e->happened);
     return &e->h;
 }
 static void sqx_task__set(SqHandle *h) {
     SqEvent *e = (SqEvent *)h;
     pthread_mutex_lock(&e->lock);
     e->set = true;
-    pthread_cond_broadcast(&e->happened);
+    for (SqEventWait *w = e->first; w; w = w->next) pthread_cond_signal(&w->happened);
     pthread_mutex_unlock(&e->lock);
 }
 static bool sqx_task__wait(SqHandle *h, double seconds) {
     SqEvent *e = (SqEvent *)h;
-    double until = sq_task_until(seconds);
     pthread_mutex_lock(&e->lock);
-    while (!e->set && seconds > 0)
-        if (!sq_task_wait(&e->happened, &e->lock, until)) break;
+    if (!e->set && seconds > 0) {
+        double until = sq_task_until(seconds);
+        static _Thread_local SqEventWait mine;
+        static _Thread_local bool ready;
+        if (!ready) sq_task_cond(&mine.happened);
+        ready = true;
+        SqEventWait *w = &mine;
+        w->next = e->first;
+        w->here = &e->first;
+        if (w->next) w->next->here = &w->next;
+        e->first = w;
+        while (!e->set && sq_task_wait(&w->happened, &e->lock, until)) {}
+        *w->here = w->next;
+        if (w->next) w->next->here = w->here;
+    }
     bool set = e->set;
     pthread_mutex_unlock(&e->lock);
     return set;

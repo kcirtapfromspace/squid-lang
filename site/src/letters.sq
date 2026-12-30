@@ -9,34 +9,35 @@
 //!   M starts a stroke     L goes straight     C is a curve with two handles
 //!   v is a quarter turn that starts upright, h one that starts level     Z closes     . is a dot
 //!  and  cut off at the lower and the upper edge of a level stroke at 52.
+//!   @ makes the end an arm: thinner and thinner, with suckers in the heavy cuts
 //!   < after M, or at the end, makes the stroke thin where it leaves or meets another
 
 pub const LETTERS: str = """
-    a or 392 M6 80 C15 93 30 100 50 100 h100 62 L100 b | M100 57 L44 57 h0 28 v42 0 h100 24 <
+    a or 424 M6 80 C15 93 28 100 46 100 h90 62 L90 30 v108 -1 h121 26 @ | M90 57 L44 57 h0 28 v42 0 h90 24 <
     b sr 420 M0 a L0 b | M<0 60 v52 100 h100 50 v52 0 h0 40 <
-    c ro 392 M97 76 C87 92 72 100 54 100 h0 50 v54 0 C72 0 87 8 97 24
+    c ro 392 M97 76 C87 92 72 100 54 100 h0 50 v50 0 h106 36 @
     d rs 420 M100 a L100 b | M<100 60 v48 100 h0 50 v48 0 h100 40 <
-    e ro 412 M2 52 L92 52 | M100 52- v52 100 h0 50 v54 0 C74 0 88 7 97 20
-    f od 218 M106 a100 h36 a72 L36 b | M0 100 L98 100
-    g rs 420 M100 x L100 d38 v50 d100 C32 d100 17 d94 7 d78 | M<100 60 v48 100 h0 50 v48 0 h100 40 <
+    e ro 412 M2 52 L92 52 | M100 52- v52 100 h0 50 v52 0 h105 30 @
+    f od 250 M34 b L34 a62 v76 a102 h118 a74 @ | M0 100 L92 100
+    g rs 420 M100 x L100 d30 v48 d108 h-8 d44 @ | M<100 60 v48 100 h0 50 v48 0 h100 40 <
     h ss 392 M0 a L0 b | M<0 58 v52 100 h100 60 L100 b
     i ss 0 M0 x L0 b | .0 a86
-    j os 130 M100 x L100 d50 v30 d100 L-8 d100 | .100 a86
-    k sd 370 M0 a L0 b | M100 x L2 34 | M32 58 L106 b
+    j os 170 M100 x L100 d30 v36 d108 h-20 d50 @ | .100 a86
+    k sd 400 M0 a L0 b | M98 x L2 34 | M30 58 C52 34 62 -2 88 -2 h114 28 @
     l ss 0 M0 a L0 b
     m ss 640 M0 x L0 b | M<0 60 v27 100 h50 64 L50 b | M<50 60 v77 100 h100 64 L100 b
     n ss 392 M0 x L0 b | M<0 58 v52 100 h100 60 L100 b
     o rr 424 M50 0 h100 50 v50 100 h0 50 v50 0 Z
     p sr 420 M0 x L0 d | M<0 60 v52 100 h100 50 v52 0 h0 40 <
-    q rs 420 M100 x L100 d | M<100 60 v48 100 h0 50 v48 0 h100 40 <
-    r so 206 M0 x L0 b | M<0 52 v88 99 L104 99
-    s ro 348 M94 80 C84 93 68 100 50 100 C22 100 5 91 5 74 C5 55 28 54 50 50 C74 46 98 44 98 26 C98 8 76 0 50 0 C30 0 14 7 3 21
-    t oo 226 M36 t L36 26 v86 0 L104 0 | M0 100 L104 100
+    q rs 440 M97 x L97 d40 v114 d108 h130 d52 @ | M<97 60 v48 100 h0 50 v48 0 h97 40 <
+    r so 236 M0 x L0 b | M<0 46 v66 102 h108 60 @
+    s ro 356 M94 80 C84 93 68 100 50 100 C22 100 5 91 5 74 C5 55 28 54 50 50 C74 46 98 44 98 26 C98 8 76 0 48 0 h-6 36 @
+    t oo 254 M34 t L34 36 v76 0 h116 34 @ | M0 100 L96 100
     u ss 392 M0 x L0 42 v48 0 h100 42 < | M100 x L100 b
     v dd 420 M0 x L50 b | M100 x L50 b
     w dd 660 M0 x L25 b | M50 x L25 b | M50 x L75 b | M100 x L75 b
     x dd 400 M2 x L98 b | M98 x L2 b
-    y dd 420 M0 x L47 3 | M100 x L22 d
+    y dd 420 M0 x L47 3 | M100 x L48 b C38 d56 28 d108 4 d108 h-20 d46 @
     z oo 340 M2 100 L98 100 | M97 x L3 b | M2 0 L100 0
     ! ss 0 M0 c L0 34 | .0 b
     ( os 130 M100 c106 C40 c86 0 c68 0 40 C0 d10 40 d60 100 d92
@@ -67,23 +68,23 @@ pub const LETTERS: str = """
     CAPS
     A dd 540 M0 b L50 c | M100 b L50 c | M19 30 L81 30
     B sr 440 M0 c L0 b | M0 100 L46 100 h90 76 v46 53 L0 53 | M46 53 h100 26 v46 0 L0 0
-    C ro 520 M98 78 C88 93 73 100 54 100 h0 50 v54 0 C73 0 88 7 98 22
+    C ro 520 M98 78 C88 93 73 100 54 100 h0 50 v52 0 h105 33 @
     D sr 510 M0 c L0 b | M0 100 L34 100 h100 50 v34 0 L0 0
     E so 380 M0 c L0 b | M0 100 L102 100 | M0 52 L94 52 | M0 0 L104 0
     F so 370 M0 c L0 b | M0 100 L104 100 | M0 50 L94 50
     G ro 540 M96 79 C87 93 72 100 54 100 h0 50 v53 0 h100 34 L100 46+ | M58 46 L92 46
     H ss 490 M0 c L0 b | M100 c L100 b | M0 52 L100 52
     I ss 0 M0 c L0 b
-    J os 330 M100 c L100 32 v48 0 C26 0 10 8 0 24
-    K sd 450 M0 c L0 b | M98 c L2 33 | M33 57 L104 b
+    J os 350 M100 c L100 34 v50 0 h-6 36 @
+    K sd 470 M0 c L0 b | M98 c L2 33 | M33 57 C54 34 64 -2 90 -2 h112 24 @
     L so 360 M0 c L0 b | M0 0 L106 0
     M ss 610 M0 c L0 b | M100 c L100 b | M0 c L50 12 | M100 c L50 12
     N ss 500 M0 c L0 b | M100 c L100 b | M0 c L100 b
     O rr 580 M50 0 h100 50 v50 100 h0 50 v50 0 Z
     P sr 430 M0 c L0 b | M0 100 L48 100 h100 72 v48 43 L0 43
-    Q rr 580 M50 0 h100 50 v50 100 h0 50 v50 0 Z | M58 26 L98 -8
-    R sd 440 M0 c L0 b | M0 100 L48 100 h98 73 v48 46 L0 46 | M50 46 L103 b
-    S ro 440 M94 80 C84 93 69 100 50 100 C22 100 4 91 4 75 C4 56 28 54 50 51 C74 47 99 44 99 26 C99 9 76 0 49 0 C29 0 12 7 1 22
+    Q rr 580 M50 0 h100 50 v50 100 h0 50 v50 0 Z | M46 32 C62 30 66 -10 94 -12 h120 14 @
+    R sd 460 M0 c L0 b | M0 100 L48 100 h98 73 v48 46 L0 46 | M50 46 C64 36 68 -2 92 -2 h114 24 @
+    S ro 440 M94 80 C84 93 69 100 50 100 C22 100 4 91 4 75 C4 56 28 54 50 51 C74 47 99 44 99 26 C99 9 76 0 48 0 h-6 34 @
     T oo 490 M0 100 L100 100 | M50 100 L50 b
     U ss 480 M0 c L0 38 v50 0 h100 38 L100 c
     V dd 540 M0 c L50 b | M100 c L50 b
@@ -123,13 +124,13 @@ pub const LETTERS: str = """
 
 /// What is different when all letters are 600 wide.
 pub const MONO: str = """
-    f oo 380 M104 a100 h44 a72 L44 b | M0 100 L98 100
+    f oo 380 M44 b L44 a68 v84 a100 h112 a74 @ | M0 100 L98 100
     i oo 400 M8 100 L50 100 | M50 x L50 b | M0 0 L100 0 | .50 a86
-    j oo 300 M14 100 L90 100 | M90 x L90 d50 v30 d100 L0 d100 | .90 a86
-    l oo 400 M8 a100 L48 a100 | M48 a L48 28 v88 0 L104 0
+    j oo 300 M14 100 L86 100 | M86 x L86 d38 v36 d108 h-16 d48 @ | .86 a86
+    l oo 400 M8 a100 L46 a100 | M46 a L46 34 v80 0 h112 30 @
     m ss 460 M0 x L0 b | M<0 66 v29 100 h50 70 L50 b | M<50 66 v79 100 h100 70 L100 b
-    r oo 360 M16 x L16 b | M<16 52 v74 100 C88 100 96 96 102 88
-    t oo 390 M34 t L34 26 v80 0 L102 0 | M0 100 L100 100
+    r oo 360 M16 x L16 b | M<16 48 v66 101 h110 60 @
+    t oo 390 M34 t L34 32 v74 0 h110 32 @ | M0 100 L98 100
     w dd 500 M0 x L22 b | M50 82 L22 b | M50 82 L78 b | M100 x L78 b
     , rr 0 .0 b | M0 6 L-22 d58
     CAPS

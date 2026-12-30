@@ -6,17 +6,29 @@ import "./pictures"
 import "./runs"
 import "./truetype"
 
-/// One font with all weights and widths: a thin one, and how its points move towards three others.
+/// One font with all weights and widths: a thin one, and how its points move towards the others. The suckers open
+/// only in heavy letters, where there is room for them.
 fn sans() !alloc !panic -> Vec(u8) {
     let thin = pen.Cut { weight: 60.0, contrast: 0.1, joint: 0.6, wide: 0.8, air: 0.9 }
     let fat = |wide: f64, air: f64| pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide, air, soft: 0.5 }
     let long = thin
     long.wide = 1.4
     long.air = 1.0
+    let open = |c: pen.Cut| {
+        let c = c
+        c.suckers = 0.5
+        c
+    }
     truetype.variable(
         truetype.Face { family: "Loligo", style: "Regular", weight: 300, cut: thin },
-        [truetype.Axis { tag: "wght", name: "Weight", from: 300, to: 900 }, truetype.Axis { tag: "wdth", name: "Width", from: 80, to: 140 }],
-        [truetype.Master { at: [1, 0], cut: fat(0.9, 0.8) }, truetype.Master { at: [0, 1], cut: long }, truetype.Master { at: [1, 1], cut: fat(1.4, 0.88) }]
+        [truetype.Axis { tag: "wght", name: "Weight", from: 300, to: 900 }, truetype.Axis { tag: "wdth", name: "Width", from: 80, to: 140 }, truetype.Axis { tag: "CUPS", name: "Suckers", from: 0, to: 1 }],
+        [
+            truetype.Master { at: [1, 0, 0], cut: fat(0.9, 0.8) },
+            truetype.Master { at: [0, 1, 0], cut: long },
+            truetype.Master { at: [1, 1, 0], cut: fat(1.4, 0.88) },
+            truetype.Master { at: [1, 0, 1], cut: open(fat(0.9, 0.8)) },
+            truetype.Master { at: [1, 1, 1], cut: open(fat(1.4, 0.88)) }
+        ]
     )
 }
 

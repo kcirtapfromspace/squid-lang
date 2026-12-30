@@ -192,7 +192,7 @@ fn Canvas.squid(mut self: Canvas, scale: f64, by: space.V) !alloc {
     }
 }
 
-fn Canvas.write(mut self: Canvas, text: str, at: space.V, size: f64, cut: pen.Cut, c: Colour) !alloc {
+pub fn Canvas.write(mut self: Canvas, text: str, at: space.V, size: f64, cut: pen.Cut, c: Colour) !alloc {
     let glyphs = pen.draw(cut)
     let x = at.x
     let k = size / 1000.0
@@ -228,7 +228,7 @@ pub fn card() !alloc -> Vec(u8) {
     let ink = colour("#24123a")
     let c = canvas(1200, 630, colour("#dfe6e7"))
     c.squid(0.42, space.V { x: -40.0, y: -90.0 })
-    let fat = pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide: 1.25, air: 0.86, soft: 0.5 }
+    let fat = pen.Cut { weight: 188.0, contrast: 0.3, joint: 0.36, wide: 1.25, air: 0.86, soft: 0.5, suckers: 0.5 }
     for i, line in ["A language", "that shows", "what it does"] { c.write(line, space.V { x: 56.0, y: 138.0 + i.to_f64() * 90.0 }, 90.0, fat, ink) }
     c.write("squid-lang.org", space.V { x: 58.0, y: 570.0 }, 40.0, pen.Cut { weight: 130.0, contrast: 0.2, joint: 0.45, wide: 1.1, air: 0.95, soft: 0.45 }, ink)
     c.png()
