@@ -34,9 +34,19 @@ SIZES = {
 }
 DNA = ["reverse-complement", "k-nucleotide", "regex-redux"]
 JSON = ["twitter", "citm_catalog", "canada"]
-CODECS = {"gzip": (["gzip", "-6c"], ["gzip", "-dc"])}
+CODECS = {
+    "gzip": (["gzip", "-6c"], ["gzip", "-dc"]),
+    "zstd": (["zstd", "-3qc", "--single-thread"], ["zstd", "-dqc"]),
+    "lz4": (["lz4", "-1qc"], ["lz4", "-dqc"]),
+    "brotli": (["brotli", "-q", "5", "-c"], ["brotli", "-dc"]),
+    "xz": (["xz", "-3c", "-T1"], ["xz", "-dc", "-T1"]),
+}
 DEPS = {
     "gzip": 'flate2 = "=1.1.11"',
+    "zstd": 'zstd = "=0.14.6"',
+    "lz4": 'lz4_flex = "=1.0.1"',
+    "brotli": 'brotli = "=9.1.6"',
+    "xz": 'liblzma = "=0.4.9"',
     "sha256": 'sha2 = "=0.10.9"',
     "json": 'serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }',
     "regex-redux": 'regex = "=1.13.2"',
@@ -530,7 +540,6 @@ def main():
     result = dict(
         date=now.isoformat(),
         machine=platform.platform(),
-        host=platform.node(),
         cpus=os.cpu_count(),
         options=vars(opts),
         pins=PINS,
@@ -578,7 +587,7 @@ def main():
                 )
     if not rows:
         p.error("no matching cases")
-    path = ROOT / "results" / f"{now:%Y%m%dT%H%M%S%f}-{platform.node()}.json"
+    path = ROOT / "results" / f"{now:%Y%m%dT%H%M%S%f}.json"
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(result, indent=2) + "\n")
     print(path, file=sys.stderr)

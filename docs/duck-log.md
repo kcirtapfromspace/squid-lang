@@ -19128,3 +19128,49 @@ was not, with one page against fifteen chapters.
 - Claude installed the release as a stranger would, on macOS and Debian. That showed that `trace.c` could not be built for a Mac by
   `zig cc`, and that the front page named an `install.sh` that the site did not serve. CI now builds the release too.
 - The front page was looked at in Chrome, Firefox and Safari's engine, and with animations turned off.
+
+## v1, Round 13: speed, measured against others (2026-12-30)
+
+The user: "are there any speed improvements we can make", and "evaluations (speed, safety, compression, security) that we can test our claims [with]".
+
+`evals/` was written with its rules before its first result. The first run over 15 inputs, next to safe Rust with overflow checks, gave a geometric
+mean of 1.76 times Rust's time; the rule says that more than 1.5 refutes the claim. The largest losses, and what they were:
+
+- Patterns: 34 times. `std/regex` followed every way through the pattern for each character. The set of ways that are alive is now a state of an
+  automaton, which is built while it searches. 200,000 random pairs gave what the old module gave. 2.8 times.
+- Numbers as text: 4 times (a JSON file full of them). `print` tried one precision after the other and read each back. Now the Schubfach method. Level.
+- Words, maps, sorting: 2.6 to 3.7 times. A map's index now holds part of each hash, so a lookup touches one key; pieces of a text are taken
+  without a list of them; each thread keeps small free blocks. 1.2 to 2.2 times.
+- Building: 11 s to 3.5 s for the compiler itself, since a large program is compiled in parts, side by side; 0.19 s after a change in one function.
+
+A fault of Clang's came out of this: a struct given by value was overwritten when a call became a jump (Clang 18 to 21, x86-64 and WebAssembly).
+Twelve lines of C show it. `SQ_BY_VALUE` avoids it. Not reported upstream yet.
+
+## v1, Round 14: safety and security, measured (2026-12-30)
+
+33 plain mistakes in six languages, 26 attacks in five. The tables are in `evals/safety` and `evals/security`. Two things that we had claimed were wrong:
+
+- "A mistake is never silent": 3 of 33 are. The claim now says which kinds of mistake it covers.
+- "Input cannot make a program do endless work": keys whose first eight bytes are one certain number fell on the same place in every `HashMap`,
+  whatever the seed. 40,000 of them took 4.4 s in place of 0.003 s. The hash now mixes in a second secret. Text could not do it, `Vec(u8)` could.
+
+The programs that take the attacks had faults too: the first one for Blood refused everything, for it read the wrong argument, and so looked
+perfect. Each program now has to accept harmless input first.
+
+Codex did not review this part: its safety filter stops at attacks, and we left it at that.
+
+## v1, Round 15: from 48 modules to 100 (2026-12-30)
+
+The user: "we need a full suite of libraries too". Codex wrote most, Gemini twelve until its quota ended, Claude the rest and the review.
+
+- Streams in worktrees of their own (numbers, services, media, files, live, packing), each with a test that compares with what others wrote: Python's modules, `otool`, `git`, `xz`, DuckDB, PyArrow.
+- Codex on Gemini's twelve: 7 findings (Parquet with runs of Booleans, GGUF alignment, a branch named `config`, 64-bit `ar`, ...), all repaired.
+- Codex on the speed work: 2 findings (`Regex.find_from` with an offset outside of the text stopped the program; the second smallest number printed a digit
+  too many), both repaired.
+- Claude, on damaged and hostile files, 12,000 of them: no trap. But 2 GB of zeros, packed by the reference programs, made LZ4 take 8.7 GB before
+  it refused. The cause was in the language: `ensures out.len() == old(out).len() + n` kept all of `out`, and so the first change copied it. Time
+  was quadratic too. The book taught this very line. `old(x).len()` and `old(x).field` now keep that part alone, in both compilers and in `prove`.
+- CI runs on a clone with one commit in it, where `std/git` looked for a parent that is not there. And five test programs had only ever run with
+  `SQUIDC` set.
+- Compression, measured for the first time: `zstd.compress` packed worse than LZ4, `brotli.compress` only stored, and LZ4 unpacked 14 times slower than
+  the reference. `xs.extend(ys[a..b])` is now one copy without a vector in between, also when `ys` is `xs`. The rest went to Codex.

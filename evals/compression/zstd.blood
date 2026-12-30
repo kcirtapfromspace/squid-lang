@@ -1,0 +1,14 @@
+namespace trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(67108864u64) catch { _ => return 1u8 }
+        let result = if std.os.args()[0] == "c" {
+            std.compress.zstd.compress(data)
+        } else {
+            std.compress.zstd.decompress(data, 67108864u64) catch { _ => return 2u8 }
+        }
+        std.sys.Stdio.write_out(result.view_of()) catch { _ => return 3u8 }
+        0u8
+    }
+}
