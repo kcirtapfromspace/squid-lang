@@ -1,3 +1,4 @@
+/// A queue that gives the smallest first.
 /// Binary priority queues (Williams, Algorithm 232). Equal priorities are not stable.
 /// With `import "std/heap"`, `let best = heap.smallest([7, 1, 5], 2)` gives [1, 5].
 

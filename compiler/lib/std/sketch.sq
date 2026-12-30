@@ -1,3 +1,4 @@
+/// Counts and samples of streams too long to keep, in little memory.
 /// Independent mergeable summaries. Use sketch.key(text) for text observations.
 /// Error estimates assume independent uniform hashes. Someone choosing the inputs
 /// can defeat them. Use unpredictable seeds to hinder precomputed inputs.

@@ -1,3 +1,4 @@
+/// Reads TOML.
 /// Reads TOML as a JSON tree.
 
 import "std/json"

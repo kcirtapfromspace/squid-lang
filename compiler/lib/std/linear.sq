@@ -1,3 +1,4 @@
+/// Vectors, rotations and matrices, and systems of linear equations.
 /// Euclidean vectors, Hamilton quaternions and dense real matrices (LAPACK GETRF, POTRF and QR conventions).
 /// With `import "std/linear"`, `let rotation = linear.identity(3)?` gives a 3x3 identity.
 /// Matrices have 1..4096 rows and columns. Use column vectors. No sparse or rank-deficient solves.

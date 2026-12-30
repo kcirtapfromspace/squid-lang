@@ -1,3 +1,4 @@
+/// Tools for language models: Model Context Protocol servers and clients.
 /// Model Context Protocol 2026-07-28, stateless text services over stdio and Streamable HTTP.
 ///
 ///     import "std/mcp"

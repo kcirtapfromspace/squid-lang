@@ -1,3 +1,5 @@
+/// MessagePack, a compact binary format.
+
 //! MessagePack including extensions and Unix timestamps. Depth 64, one million decoded items.
 //! Writes shortest integers, float64 and maps ordered by encoded key. No streaming or extension interpretation except time.
 //! import "std/msgpack"

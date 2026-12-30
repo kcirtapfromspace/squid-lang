@@ -11,6 +11,7 @@ import concurrent.futures as cf, os, pathlib, random, subprocess, sys, tempfile,
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
+if os.path.dirname(SQUIDC): SQUIDC = os.path.abspath(SQUIDC)
 TARGET = os.environ.get("SQUID_TARGET", "")
 
 I, S = "i64", "str"
@@ -900,11 +901,13 @@ def one(seed, folder):
         return None
     path = pathlib.Path(folder) / f"fuzz{seed}.sq"
     path.write_text(text)
-    env = dict(os.environ, SQUID_CACHE=str(pathlib.Path(folder) / "cache"))
+    env = dict(os.environ, SQUID_CACHE=os.environ.get("SQUID_CACHE", str(pathlib.Path(folder) / "cache")))
+    # Keep the random temporary directory out of generated trap locations.
+    env["SQUID_CACHE"] = os.path.abspath(env["SQUID_CACHE"])
     # Without the sanitizers memory comes from elsewhere (`SqPool` in squid.h): every second program runs both ways.
     for how in [["--sanitize"], []][: 1 + seed % 2]:
-        cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), str(path)]
-        p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+        cmd = [SQUIDC, "run", *how, *(["--target", TARGET] if TARGET else []), path.name]
+        p = subprocess.run(cmd, cwd=path.parent, capture_output=True, text=True, env=env, timeout=300)
         got = p.stdout.splitlines()
         ok = got == want and (p.returncode == 134 and "index" in p.stderr if trap else p.returncode == 0)
         if not ok:
@@ -924,7 +927,7 @@ def main():
     folder = tempfile.mkdtemp(prefix="squid-fuzz-")
     bad = traps = skipped = 0
     worst = []
-    with cf.ThreadPoolExecutor(max(2, (os.cpu_count() or 4) - 4)) as ex:
+    with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
         for r in ex.map(lambda s: one(s, folder), range(start, start + count)):
             if isinstance(r, str):
                 bad += 1

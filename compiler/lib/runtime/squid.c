@@ -1206,8 +1206,8 @@ static void sqx_eprint(const void *x, const SqType *t) {
     }
     sq_str_drop(b);
 }
-_Noreturn static void sqx_panic(SqStr s, const SqSite *site) { sq_die(site, "panic: ", s); }
-_Noreturn static void sqx_panic_above(SqStr s) { sq_die(sq_site, "panic: ", s); }
+static _Noreturn void sqx_panic(SqStr s, const SqSite *site) { sq_die(site, "panic: ", s); }
+static _Noreturn void sqx_panic_above(SqStr s) { sq_die(sq_site, "panic: ", s); }
 
 // ---- starting and stopping
 

@@ -1,3 +1,4 @@
+/// How often each client may ask.
 /// Per-key quotas and draft-ietf-httpapi-ratelimit-headers-11.
 ///
 ///     import "std/ratelimit"

@@ -1,3 +1,4 @@
+/// The six digits of an authenticator app.
 /// HOTP and TOTP per RFC 4226 and RFC 6238, RFC 4648 Base32 and otpauth key URIs.
 ///
 ///     import "std/totp"

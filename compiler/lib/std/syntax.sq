@@ -1,3 +1,4 @@
+/// Colors for source code in twelve languages, for web pages and terminals.
 /// Lexical highlighting following the Squid guide, C17, Rust Reference,
 /// Python 3, ECMAScript and TypeScript, Go, POSIX shell, RFC 8259, TOML 1.0,
 /// HTML Living Standard and CSS Syntax 3. This is a tolerant scanner.
@@ -102,7 +103,7 @@ fn Lexer.word(self: Lexer, start: i64, end: i64) !alloc -> Kind
     if end - start > 32 { return .name }
     let w = self.s[start..end]
     if w == "true" || w == "false" || w == "null" || lang == .python && (w == "True" || w == "False" || w == "None") || w == "nil" && lang == .go { return .literal }
-    let key = " "+w+" "
+    let key = " " + w + " "
     if keywords(lang).contains(key) { return .keyword }
     if lang == .typescript && " abstract any boolean declare enum implements interface keyof namespace never number private protected public readonly string type unknown satisfies ".contains(key) { return .keyword }
     .name
@@ -199,7 +200,7 @@ pub fn html(s: str, lang: Language) !alloc -> str {
 pub fn terminal(s: str, lang: Language) !alloc -> str {
     let lex = Lexer { s, lang }
     let out = ""
-    let esc = str.from_code(27)+"["
+    let esc = str.from_code(27) + "["
     while lex.pos < s.len() {
         let t = lex.next()
         let code = match t.kind {
@@ -210,18 +211,18 @@ pub fn terminal(s: str, lang: Language) !alloc -> str {
             .attribute => 36
             _ => 0
         }
-        if code != 0 { out += esc+"${code}m" }
+        if code != 0 { out += esc + "${code}m" }
         let start = t.start
         for i in t.start..t.end {
             if !s.is_boundary(i) { continue }
             let c = s.code_at(i)
             if c < 32 && c != 9 && c != 10 || c >= 127 && c <= 159 {
-                out += s[start..i]+"�"
+                out += s[start..i] + "�"
                 start = i + (if c < 128 { 1 } else { 2 })
             }
         }
         out += s[start..t.end]
-        if code != 0 { out += esc+"0m" }
+        if code != 0 { out += esc + "0m" }
     }
     out
 }
@@ -232,8 +233,9 @@ test "tolerant and escaped" {
     assert_eq(tokens("interface", .typescript)[0].kind, .keyword)
     assert_eq(tokens("<!--", .html)[0].kind, .comment)
     assert(html("<x>", .html).contains("&lt;"))
-    assert(!terminal(str.from_code(27)+"[2J", .python).contains(str.from_code(27)+"[2J"))
+    assert(!terminal(str.from_code(27) + "[2J", .python).contains(str.from_code(27) + "[2J"))
 }
+
 test "partition" (s: str) {
     for lang in [Language.squid, .c, .rust, .python, .javascript, .typescript, .go, .shell, .json, .toml, .html, .css] {
         let i = 0

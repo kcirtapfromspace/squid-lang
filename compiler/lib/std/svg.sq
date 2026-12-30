@@ -1,3 +1,4 @@
+/// SVG drawings: written, read as paths, and painted as pixels.
 /// SVG 2 geometry and a small pixel-coordinate renderer. Supports paths
 /// (M L H V Q T C S A Z, either case), rectangles, circles, ellipses and lines.
 /// Use presentation attributes, solid strokes and object-box gradient fills.
@@ -21,7 +22,7 @@ import "std/xml"
 pub struct SvgError { message: str }
 /// Description of the problem.
 pub fn SvgError.show(self: SvgError) -> str { self.message }
-fn bad() -> SvgError { SvgError { message:"invalid, excessive or unsupported SVG geometry" } }
+fn bad() -> SvgError { SvgError { message: "invalid, excessive or unsupported SVG geometry" } }
 
 /// A position in user coordinates.
 pub struct Point { x: f64, y: f64 }
@@ -110,6 +111,7 @@ fn Cursor.num(mut self: Cursor) -> Result(f64, SvgError) {
     if !(x.abs() <= 1.0e7) { return .err(bad()) }
     .ok(x)
 }
+
 fn Cursor.point(mut self: Cursor, o: Point) -> Result(Point, SvgError) {
     let x = self.num()?
     .ok(pt(o.x + x, o.y + self.num()?))
@@ -301,31 +303,33 @@ fn attr(t: xml.Tag, k: str, d: str) -> str {
     for a in t.attributes { if a.name == k { return a.value } }
     d
 }
+
 fn val(t: xml.Tag, k: str, d: f64) -> Result(f64, SvgError) {
-    let s = attr(t, k,"")
+    let s = attr(t, k, "")
     if s == "" { return .ok(d) }
     let x = (s.strip_suffix("%") ?? s).to_f64().ok_or(bad())?
     if !(x.abs() <= 1.0e7) { return .err(bad()) }
     .ok(if s.ends_with("%") { x / 100.0 } else { x })
 }
+
 fn geometry(t: xml.Tag) !alloc -> Result(Vec(Command), SvgError) {
     match t.name {
-        "path" => parse(attr(t,"d",""))
-        "line" => .ok([.move(pt(val(t,"x1", 0.0)?, val(t,"y1", 0.0)?)), .line(pt(val(t,"x2", 0.0)?, val(t,"y2", 0.0)?))])
+        "path" => parse(attr(t, "d", ""))
+        "line" => .ok([.move(pt(val(t, "x1", 0.0)?, val(t, "y1", 0.0)?)), .line(pt(val(t, "x2", 0.0)?, val(t, "y2", 0.0)?))])
         "rect" => {
-            let x = val(t,"x", 0.0)?
-            let y = val(t,"y", 0.0)?
-            let u = x + val(t,"width", 0.0)?
-            let v = y + val(t,"height", 0.0)?
+            let x = val(t, "x", 0.0)?
+            let y = val(t, "y", 0.0)?
+            let u = x + val(t, "width", 0.0)?
+            let v = y + val(t, "height", 0.0)?
             if u < x || v < y { return .err(bad()) }
             .ok([.move(pt(x, y)), .line(pt(u, y)), .line(pt(u, v)), .line(pt(x, v)), .close])
         }
         "circle" | "ellipse" => {
-            let x = val(t,"cx", 0.0)?
-            let y = val(t,"cy", 0.0)?
-            let r = val(t,"r", 0.0)?
-            let a = val(t,"rx", r)?
-            let b = val(t,"ry", r)?
+            let x = val(t, "cx", 0.0)?
+            let y = val(t, "cy", 0.0)?
+            let r = val(t, "r", 0.0)?
+            let a = val(t, "rx", r)?
+            let b = val(t, "ry", r)?
             if a < 0.0 || b < 0.0 { return .err(bad()) }
             let out: Vec(Command) = []
             for i in 0..96 {
@@ -346,18 +350,18 @@ fn gradient(t: xml.Tag, nodes: Vec(xml.Node)) !alloc -> Result(Brush, SvgError) 
     for node in nodes {
         if let .element(tag, _) = node {
             if tag.name != "stop" || stops.len() >= 32 { return .err(bad()) }
-            stops.push(color.Stop { at: val(tag,"offset", 0.0)?, color: css(attr(tag,"stop-color","black"))?})
+            stops.push(color.Stop { at: val(tag, "offset", 0.0)?, color: css(attr(tag, "stop-color", "black"))? })
         }
     }
     let _ = color.gradient(stops, 0.0, .srgb).map_err(|_e| bad())?
     if t.name == "radialGradient" {
-        let radius = val(t,"r", 0.5)?
+        let radius = val(t, "r", 0.5)?
         if radius <= 0.0 { return .err(bad()) }
-        return .ok(Brush { stops, radial: true, x: val(t,"cx", 0.5)?, y: val(t,"cy", 0.5)?, u: radius })
+        return .ok(Brush { stops, radial: true, x: val(t, "cx", 0.5)?, y: val(t, "cy", 0.5)?, u: radius })
     }
-    let x = val(t,"x1", 0.0)?
-    let y = val(t,"y1", 0.0)?
-    .ok(Brush { stops, x, y, u: val(t,"x2", 1.0)?-x, v: val(t,"y2", 0.0)?-y })
+    let x = val(t, "x1", 0.0)?
+    let y = val(t, "y1", 0.0)?
+    .ok(Brush { stops, x, y, u: val(t, "x2", 1.0)? - x, v: val(t, "y2", 0.0)? - y })
 }
 
 struct Hit { x: f64, dir: i64 }
@@ -370,9 +374,9 @@ fn Draw.spend(mut self: Draw, n: i64) -> Result(unit, SvgError) {
 fn ip(p: Point) -> image.Point { image.Point { x: p.x, y: p.y } }
 fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, SvgError) {
     let lines = flatten(geometry(t)?, m)?
-    let fill = attr(t,"fill","black")
-    let stroke = attr(t,"stroke","none")
-    let even = attr(t,"fill-rule","nonzero") == "evenodd"
+    let fill = attr(t, "fill", "black")
+    let stroke = attr(t, "stroke", "none")
+    let even = attr(t, "fill-rule", "nonzero") == "evenodd"
     let l = 1.0e9
     let r = -1.0e9
     let top = l
@@ -390,7 +394,7 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
     }
     if fill != "none" && r > l && bottom > top {
         let brush = if fill.starts_with("url(") { self.defs.get(fill).ok_or(bad())? }
-            else { Brush { stops: [color.Stop { at: 0.0, color: css(fill)?}] } }
+        else { Brush { stops: [color.Stop { at: 0.0, color: css(fill)? }] } }
         let first = max(0, top.floor().to_i64())
         let end = min(self.im.height, bottom.ceil().to_i64())
         self.spend(max(0, end - first) * n)?
@@ -402,7 +406,7 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
                 for q in line {
                     if (p.y > y) != (q.y > y) {
                         let x = p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y))
-                        hits.push(Hit { x, dir: if p.y > y { -1 } else { 1 }})
+                        hits.push(Hit { x, dir: if p.y > y { -1 } else { 1 } })
                     }
                     p = q
                 }
@@ -432,7 +436,7 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
     }
     if stroke != "none" {
         let ink = css(stroke)?
-        let w = val(t,"stroke-width", 1.0)?
+        let w = val(t, "stroke-width", 1.0)?
         if w < 0.0 { return .err(bad()) }
         for line in lines {
             for i in 1..line.len() {
@@ -449,11 +453,11 @@ fn Draw.render(mut self: Draw, t: xml.Tag, m: Matrix) !alloc -> Result(unit, Svg
 fn Draw.visit(mut self: Draw, nodes: Vec(xml.Node), parent: Matrix) !alloc -> Result(unit, SvgError) {
     for node in nodes {
         if let .element(t, kids) = node {
-            let m = mul(parent, transform(attr(t,"transform",""))?)
+            let m = mul(parent, transform(attr(t, "transform", ""))?)
             match t.name {
                 "defs" | "g" => { self.visit(kids, m)? }
                 "linearGradient" | "radialGradient" => {
-                    let id = attr(t,"id","")
+                    let id = attr(t, "id", "")
                     self.defs["url(#${id})"] = gradient(t, kids)?
                 }
                 "title" | "desc" => {}
@@ -472,7 +476,7 @@ pub fn paint(text: str, width: i64, height: i64) !alloc -> Result(image.Image, S
     let .element(t, kids) = xml.parse(text).map_err(|e| SvgError { message: e.message })? else { return .err(bad()) }
     if t.name != "svg" { return .err(bad()) }
     let d = Draw { im: image.new(width, height).map_err(|_e| bad())?, defs: HashMap.new() }
-    d.visit(kids, transform(attr(t,"transform",""))?)?
+    d.visit(kids, transform(attr(t, "transform", ""))?)?
     .ok(d.im)
 }
 
@@ -480,7 +484,7 @@ test "geometry and escaping" {
     assert_eq(parse(path(parse("M1 2Q4 5 6 7Z")?))?, parse("M1 2Q4 5 6 7Z")?)
     let lines = flatten(parse("m1 2 3-1z")?, transform("translate(1 2) scale(2)")?)?
     assert_eq(lines, [[pt(3.0, 6.0), pt(9.0, 4.0), pt(3.0, 6.0)]])
-    assert(write(8, 8, [Item { shape: .text(pt(1.0, 2.0),"<&") }])?.contains("&lt;&amp;"))
+    assert(write(8, 8, [Item { shape: .text(pt(1.0, 2.0), "<&") }])?.contains("&lt;&amp;"))
     let grad = "<svg><defs><radialGradient id='g'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></radialGradient></defs><circle cx='2.5' cy='2.5' r='2' fill='url(#g)'/></svg>"
     assert_eq(paint(grad, 5, 5)?.pixels[48], 255)
     let arc = flatten(parse("M0 0a5 5 0 0 1 10 0")?, Matrix {})?

@@ -1,3 +1,4 @@
+/// Smooth randomness for pictures and terrain, and curves for motion.
 /// Seeded lattice noise after Perlin (1985, 2002), simplex noise (2001)
 /// and Worley (1996), with easing and damped harmonic motion. Uses a
 /// coordinate hash instead of a periodic permutation table.
@@ -30,6 +31,7 @@ fn hash(seed: u64, x: i64, y: i64, z: i64) -> u64 {
     h = (h ^ (h >> 27)).wrapping_mul(0x94d049bb133111eb)
     h ^ (h >> 31)
 }
+
 fn dot(h: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
     let n = if three { h % 12 } else { h % 8 }
     let u = if n < 8 { x } else { y }
@@ -59,6 +61,7 @@ fn perlin(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
     }
     sum
 }
+
 fn simplex(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
     let skew = (x + y + z) * (if three { 1.0 / 3.0 } else { 0.36602540378443865 })
     let step = if three { 1.0 / 6.0 } else { 0.21132486540518713 }
@@ -111,9 +114,10 @@ fn worley(seed: u64, x: f64, y: f64, z: f64, three: bool) -> f64 {
     }
     best.sqrt()
 }
+
 fn field(kind: Kind, x: f64, y: f64, z: f64, three: bool, o: Options) -> Result(f64, NoiseError) {
     if o.octaves < 1 || o.octaves > 24 || !(o.lacunarity >= 1.0 && o.lacunarity <= 4.0 && o.gain >= 0.0 && o.gain <= 1.0) {
-        return .err(NoiseError { message:"invalid octave parameters"})
+        return .err(NoiseError { message: "invalid octave parameters" })
     }
     let total = 0.0
     let sum = 0.0
@@ -123,7 +127,7 @@ fn field(kind: Kind, x: f64, y: f64, z: f64, three: bool, o: Options) -> Result(
         let u = x * scale
         let v = y * scale
         let w = z * scale
-        if !(u.abs() <= 1.0e12 && v.abs() <= 1.0e12 && w.abs() <= 1.0e12) { return .err(NoiseError { message:"octave coordinate outside +/-1e12"}) }
+        if !(u.abs() <= 1.0e12 && v.abs() <= 1.0e12 && w.abs() <= 1.0e12) { return .err(NoiseError { message: "octave coordinate outside +/-1e12" }) }
         let seed = o.seed.wrapping_add(i.to_u64())
         let value = match kind {
             .perlin => perlin(seed, u, v, w, three)
@@ -165,7 +169,7 @@ pub fn ease(curve: Curve, t: f64) -> f64 {
 /// Unit step response from rest. Time 0..1e6 seconds, frequency in (0,1e6]
 /// Hz and damping ratio 0..1000. One is critical damping.
 pub fn spring(seconds: f64, hz: f64, damping: f64) -> Result(f64, NoiseError) {
-    if !(seconds >= 0.0 && seconds <= 1.0e6 && hz > 0.0 && hz <= 1.0e6 && damping >= 0.0 && damping <= 1000.0) { return .err(NoiseError { message:"invalid spring parameters"}) }
+    if !(seconds >= 0.0 && seconds <= 1.0e6 && hz > 0.0 && hz <= 1.0e6 && damping >= 0.0 && damping <= 1000.0) { return .err(NoiseError { message: "invalid spring parameters" }) }
     let t = seconds * math.TAU * hz
     if damping == 1.0 { return .ok(1.0 - (1.0 + t) * (-t).exp()) }
     let r = (1.0 - damping * damping).abs().sqrt()
@@ -180,6 +184,7 @@ test "centers and steps" {
     assert_eq(ease(.smoother, 0.5), 0.5)
     assert_eq(spring(0.0, 2.0, 1.0)?, 0.0)
 }
+
 test "bounded fields" (x: f64, y: f64) {
     for kind in [Kind.perlin, .simplex, .worley] {
         if let .ok(v) = sample2(kind, x, y, Options { octaves: 3 }) { assert(v.abs() <= 2.0) }

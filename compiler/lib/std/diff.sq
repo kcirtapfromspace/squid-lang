@@ -1,3 +1,4 @@
+/// What changed between two texts, and how to apply it.
 /// Shortest edit scripts by Myers' algorithm.
 ///
 ///     import "std/diff"

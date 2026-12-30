@@ -1,3 +1,4 @@
+/// JPEG pictures, read and written.
 /// 8-bit JPEG (ITU-T T.81, Annexes A, B, C, F and G).
 /// Reads Huffman baseline and progressive grayscale or YCbCr, with nearest chroma
 /// expansion. No restart intervals, arithmetic coding, CMYK, EXIF rotation or profiles.
@@ -69,10 +70,12 @@ fn Stream.byte(mut self: Stream) -> Option(i64) {
     self.pos += 1
     .some(x.to_i64())
 }
+
 fn Stream.word(mut self: Stream) -> Option(i64) {
     let a = self.byte()?
     .some(a * 256 + self.byte()?)
 }
+
 fn Stream.take(mut self: Stream, n: i64) -> Option(i64)
     requires n >= 0 && n <= 15
 {
@@ -147,7 +150,7 @@ fn block(mut r: Stream, mut p: Plane, s: Scan, base: i64) !alloc -> Option(bool)
             let n = sym % 16
             if s.lo == 0 && n == 0 && run != 0 && run != 15 { return .none }
             if n > 10 || s.ah != 0 && n > 1 { return .none }
-            if n != 0 { value = r.signed(n)?*bit }
+            if n != 0 { value = r.signed(n)? * bit }
             else if run != 15 {
                 r.skip = power(run) + r.take(run)?
                 run = 64

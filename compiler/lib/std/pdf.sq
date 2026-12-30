@@ -1,3 +1,4 @@
+/// Writes PDF documents and reads simple ones.
 /// PDF 1.4 (ISO 32000-1). Write pages in points from the lower left.
 /// Text and metadata use printable ASCII. Embed one whole TrueType face or
 /// use standard fonts. Images are opaque RGB. Read a limited uncompressed subset.
@@ -18,41 +19,43 @@ import "std/image"
 pub struct PdfError { message: str }
 /// Human-readable reason.
 pub fn PdfError.show(self: PdfError) -> str { self.message }
-fn bad() -> PdfError { PdfError { message:"invalid or unsupported simple PDF" } }
+fn bad() -> PdfError { PdfError { message: "invalid or unsupported simple PDF" } }
 
 /// A position in points.
 pub struct Point { x: f64, y: f64 }
 /// Text position is its baseline. Use the exact PDF base font name or Embedded.
-pub struct Text { at: Point, value: str, face: str="Helvetica", size: f64 = 12.0, ink: color.Color = color.Color { r: 0.0, g: 0.0, b: 0.0 } }
+pub struct Text { at: Point, value: str, face: str = "Helvetica", size: f64 = 12.0, ink: color.Color = color.Color { r: 0.0, g: 0.0, b: 0.0 } }
 /// A page instruction. Line takes endpoints, width and color. Image and link
 /// take a lower left corner, width, height and a raster or HTTP(S) URI.
 pub enum Item { text(Text), line(Point, Point, f64, color.Color), picture(Point, f64, f64, image.Image), link(Point, f64, f64, str) }
 /// US Letter by default.
-pub struct Page { width: f64 = 612.0, height: f64 = 792.0, items: Vec(Item)=[] }
+pub struct Page { width: f64 = 612.0, height: f64 = 792.0, items: Vec(Item) = [] }
 /// Document information dictionary.
-pub struct Info { title: str="", author: str="", subject: str="", keywords: str="" }
+pub struct Info { title: str = "", author: str = "", subject: str = "", keywords: str = "" }
 /// Pages and an optional full TrueType file. Use a face licensed for embedding.
-pub struct Document { pages: Vec(Page), info: Info = Info {}, ttf: Vec(u8)=[] }
+pub struct Document { pages: Vec(Page), info: Info = Info {}, ttf: Vec(u8) = [] }
 
 fn literal(s: str) !alloc -> Result(str, PdfError) {
     if s.len() > 65535 { return .err(bad()) }
     for b in s.bytes() {
-        if b < 32 || b > 126 { return .err(PdfError { message:"expected printable ASCII"}) }
+        if b < 32 || b > 126 { return .err(PdfError { message: "expected printable ASCII" }) }
     }
-    .ok("("+s.replace("\\","\\\\").replace("(","\\(").replace(")","\\)")+")")
+    .ok("(" + s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") + ")")
 }
+
 fn num(x: f64) !alloc -> Result(str, PdfError) {
     if !(x.abs() <= 1000000.0) { return .err(bad()) }
     .ok(x.to_fixed(5))
 }
+
 fn size(x: f64) !alloc -> Result(str, PdfError) {
     if x < 0.00001 { return .err(bad()) }
     num(x)
 }
-fn coords(p: Point) !alloc -> Result(str, PdfError) { .ok(num(p.x)?+" "+num(p.y)?) }
+fn coords(p: Point) !alloc -> Result(str, PdfError) { .ok(num(p.x)? + " " + num(p.y)?) }
 fn rgb(c: color.Color) !alloc -> Result(str, PdfError) {
     let v = c.to(.srgb)
-    .ok(num(v.x)?+" "+num(v.y)?+" "+num(v.z)?)
+    .ok(num(v.x)? + " " + num(v.y)? + " " + num(v.z)?)
 }
 
 struct File { data: Vec(u8), offsets: Vec(i64), faces: HashMap(str, i64) }
@@ -64,12 +67,14 @@ fn File.start(mut self: File, id: i64) !alloc -> Result(unit, PdfError) {
     self.append("${id} 0 obj\n")
     .ok
 }
+
 fn File.object(mut self: File, s: str) !alloc -> Result(i64, PdfError) {
     let id = self.offsets.len()
     self.start(id)?
-    self.append(s+"\nendobj\n")
+    self.append(s + "\nendobj\n")
     .ok(id)
 }
+
 fn File.stream(mut self: File, attrs: str, data: Vec(u8)) !alloc -> Result(i64, PdfError) {
     let id = self.offsets.len()
     self.start(id)?
@@ -78,6 +83,7 @@ fn File.stream(mut self: File, attrs: str, data: Vec(u8)) !alloc -> Result(i64, 
     self.append("\nendstream\nendobj\n")
     .ok(id)
 }
+
 fn File.embed(mut self: File, data: Vec(u8)) !alloc -> Result(unit, PdfError) {
     let f = font.read(data).map_err(|e| PdfError { message: e.message })?
     let scale = 1000.0 / f.units.to_f64()
@@ -85,7 +91,7 @@ fn File.embed(mut self: File, data: Vec(u8)) !alloc -> Result(unit, PdfError) {
     for i in 32..127 {
         let g = f.glyph(i.to_u32()).map_err(|_e| bad())?
         let w = f.advance(g).map_err(|_e| bad())?
-        widths += " "+(w.to_f64() * scale).round().to_fixed(0)
+        widths += " " + (w.to_f64() * scale).round().to_fixed(0)
     }
     let up = (f.ascent.to_f64() * scale).round().to_fixed(0)
     let down = (f.descent.to_f64() * scale).round().to_fixed(0)
@@ -95,12 +101,13 @@ fn File.embed(mut self: File, data: Vec(u8)) !alloc -> Result(unit, PdfError) {
     self.faces["Embedded"] = ref
     .ok
 }
+
 fn File.face(mut self: File, name: str) !alloc -> Result(i64, PdfError) {
     if let .some(id) = self.faces.get(name) { return .ok(id) }
-    let names = ["Courier","Courier-Bold","Courier-Oblique","Courier-BoldOblique",
-        "Helvetica","Helvetica-Bold","Helvetica-Oblique","Helvetica-BoldOblique",
-        "Times-Roman","Times-Bold","Times-Italic","Times-BoldItalic","Symbol","ZapfDingbats"]
-    if !names.contains(name) { return .err(PdfError { message:"unknown PDF font"}) }
+    let names = ["Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"]
+    if !names.contains(name) { return .err(PdfError { message: "unknown PDF font" }) }
     let id = self.object("<< /Type /Font /Subtype /Type1 /BaseFont /${name} >>")?
     self.faces[name] = id
     .ok(id)
@@ -129,7 +136,7 @@ fn File.page(mut self: File, p: Page) !alloc -> Result(i64, PdfError) {
             }
             .link(a, w, h, url) => {
                 if !url.starts_with("https://") && !url.starts_with("http://") || w <= 0.0 || h <= 0.0 { return .err(bad()) }
-                let rect = coords(a)?+" "+num(a.x + w)?+" "+num(a.y + h)?
+                let rect = coords(a)? + " " + num(a.x + w)? + " " + num(a.y + h)?
                 let id = self.object("<< /Type /Annot /Subtype /Link /Rect [${rect}] /Border [0 0 0] /A << /S /URI /URI ${literal(url)?} >> >>")?
                 links += " ${id} 0 R"
             }
@@ -146,7 +153,7 @@ fn File.page(mut self: File, p: Page) !alloc -> Result(i64, PdfError) {
 /// Dimensions and positions up to one million points. Alpha is ignored.
 pub fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError) {
     if doc.pages.is_empty() || doc.pages.len() > 4096 { return .err(bad()) }
-    let f = File { data:"%PDF-1.4\n%ÿÿÿÿ\n".bytes(), offsets: [0, 0, 0], faces: HashMap.new() }
+    let f = File { data: "%PDF-1.4\n%ÿÿÿÿ\n".bytes(), offsets: [0, 0, 0], faces: HashMap.new() }
     f.start(1)?
     f.append("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
     if !doc.ttf.is_empty() { f.embed(doc.ttf)? }
@@ -163,8 +170,8 @@ pub fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError) {
     let count = f.offsets.len()
     f.append("xref\n0 ${count}\n0000000000 65535 f \n")
     for j in 1..count {
-        let offset = "${f.offsets[j]}".pad_start(10,"0")
-        f.append(offset+" 00000 n \n")
+        let offset = "${f.offsets[j]}".pad_start(10, "0")
+        f.append(offset + " 00000 n \n")
     }
     f.append("trailer\n<< /Size ${count} /Root 1 0 R /Info ${info} 0 R >>\nstartxref\n${xref}\n%%EOF\n")
     if f.data.len() > 33554432 { return .err(bad()) }
@@ -172,7 +179,7 @@ pub fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError) {
 }
 
 /// Physical page objects, literal metadata and Tj strings in file order.
-pub struct Summary { pages: i64 = 0, info: Info = Info {}, text: str="" }
+pub struct Summary { pages: i64 = 0, info: Info = Info {}, text: str = "" }
 struct Reader { b: Vec(u8), i: i64 = 0, end: i64 }
 
 fn white(b: u8) -> bool { b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32 }
@@ -310,12 +317,13 @@ pub fn read(data: Vec(u8)) !alloc -> Result(Summary, PdfError) {
 test "escaped text and binary image" {
     let p = Point { x: 15.0, y: 40.0 }
     let s = "a (b) \\ endstream"
-    let page = Page { items: [.text(Text { at: p, value: s }), .picture(p, 8.0, 8.0, image.new(2, 2)?), .link(p, 10.0, 20.0,"https://example.org/")] }
-    let info = Info { title: s, author:"Author"}
+    let page = Page { items: [.text(Text { at: p, value: s }), .picture(p, 8.0, 8.0, image.new(2, 2)?), .link(p, 10.0, 20.0, "https://example.org/")] }
+    let info = Info { title: s, author: "Author" }
     let data = write(Document { pages: [page, Page {}], info })?
     assert_eq(read(data)?, Summary { pages: 2, info, text: s })
     assert(read(data[..data.len() - 10]).is_err())
 }
+
 test "untrusted PDF" (b: Vec(u8)) {
     let data = "%PDF-1.4\n".bytes()
     data.extend(b)

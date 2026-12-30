@@ -1,3 +1,4 @@
+/// Shortest paths, orders, components, spanning trees and flows.
 /// Weighted adjacency lists and CLRS graph algorithms, plus Hart–Nilsson–Raphael A*.
 /// With `import "std/graph"`, `let g = graph.new(5,true)?` makes five vertices numbered 0..4.
 /// Up to a million vertices and arcs, including parallel arcs. Integer weights in ±10^9.

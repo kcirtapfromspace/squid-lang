@@ -58,7 +58,7 @@ def example(path):
 
 jobs = [(doc, text.count("\n", 0, m.start()) + 1, m) for doc, text in docs for m in PROGRAM.finditer(text) if re.search(r"^fn main\(", m[1], re.M)]
 PROVER = prover() if any(m[3] is not None for _, _, m in jobs) else None
-with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
+with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as pool:
     done = list(pool.map(lambda x: program(tmp, x[0], *x[1]), enumerate(jobs)))
     examples = list(pool.map(example, [*sorted((ROOT / "examples").glob("*.sq")), ROOT / "examples/markdown", ROOT / "examples/web"]))
 if "--write" in sys.argv:

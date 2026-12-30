@@ -1,3 +1,4 @@
+/// Bytes as text and numbers as bytes: Base32, Base58, Base85, LEB128 and ZigZag.
 /// RFC 4648 Base32, Crockford numerals, Bitcoin Base58, Git Base85 (RFC 1924 alphabet),
 /// DWARF LEB128 and Protocol Buffers ZigZag.
 /// With `import "std/base"`, `let text = base.base32("foo".bytes())` gives MZXW6===.

@@ -1,3 +1,4 @@
+/// JSON-RPC 2.0, as a client and as a server.
 /// JSON-RPC 2.0 specification, 2013-01-04. UTF-8 JSON over POST or lines.
 ///
 ///     import "std/jsonrpc"

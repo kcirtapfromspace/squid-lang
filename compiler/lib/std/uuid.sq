@@ -1,3 +1,4 @@
+/// Unique identifiers.
 /// UUIDs (RFC 9562).
 ///
 ///     import "std/uuid"

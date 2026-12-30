@@ -1,3 +1,4 @@
+/// Writes and sends mail.
 /// MIME and SMTP with optional implicit TLS. No STARTTLS, display names or SMTPUTF8.
 ///
 ///     import "std/mail"

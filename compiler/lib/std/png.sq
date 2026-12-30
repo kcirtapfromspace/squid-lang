@@ -1,3 +1,4 @@
+/// PNG pictures, read and written.
 /// PNG, 8-bit gray, RGB and RGBA.
 ///
 ///     import "std/png"

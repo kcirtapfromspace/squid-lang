@@ -1,3 +1,4 @@
+/// Colors as CSS writes them, in and between color spaces, and their contrast.
 /// sRGB colors, CSS Color 4 and WCAG 2.2 contrast.
 /// Handles named colors, transparent, hex, rgb(a), hsl(a), oklab and oklch.
 /// No expressions, missing components, relative colors or wide gamut profiles.
@@ -235,7 +236,7 @@ fn read(s: str) !alloc -> Option(Color) {
         "rgb" | "rgba" => {
             let percent = x.ends_with("%")
             if legacy && (y.ends_with("%") != percent || z.ends_with("%") != percent) { return .none }
-            .some(rgb(value(x, 255.0)?/255.0, value(y, 255.0)?/255.0, value(z, 255.0)?/255.0, a))
+            .some(rgb(value(x, 255.0)? / 255.0, value(y, 255.0)? / 255.0, value(z, 255.0)? / 255.0, a))
         }
         "hsl" | "hsla" => {
             if !y.ends_with("%") || !z.ends_with("%") { return .none }
@@ -265,9 +266,9 @@ test "CSS Color 4 and WCAG" {
     let black = parse("#000")?
     let white = parse("#fff")?
     assert_eq(contrast(black, white), 21.0)
-    assert_eq(mix(black, white, 0.5, .linear).css(),"#bcbcbc")
-    assert_eq(gradient([Stop { at: 0.0, color: black }, Stop { at: 1.0, color: white }], 0.5, .srgb)?.css(),"#808080")
-    for s in ["#ggg","rgb(1, 2 3)", "rgb(1 2 3 /)", "hsl(50,0,0)", "red:blue"] {
+    assert_eq(mix(black, white, 0.5, .linear).css(), "#bcbcbc")
+    assert_eq(gradient([Stop { at: 0.0, color: black }, Stop { at: 1.0, color: white }], 0.5, .srgb)?.css(), "#808080")
+    for s in ["#ggg", "rgb(1, 2 3)", "rgb(1 2 3 /)", "hsl(50,0,0)", "red:blue"] {
         assert(parse(s).is_err())
     }
 }

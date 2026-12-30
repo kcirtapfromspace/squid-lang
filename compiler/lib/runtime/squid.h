@@ -1,5 +1,10 @@
 // The Squid runtime: values, traps, and what generated code needs inline.
-// It is compiled together with the program, so the C compiler sees through all of it.
+// The native driver defines SQ_MULTI only when distributing function bodies.
+#ifdef SQ_MULTI
+#define SQ_DEF __attribute__((visibility("hidden")))
+#else
+#define SQ_DEF static
+#endif
 #ifndef SQUID_H
 #define SQUID_H
 #ifndef _GNU_SOURCE
@@ -59,7 +64,11 @@ bool sq_random(void *dst, size_t n);
 
 // With SQ_LEAKS, the program counts its heap blocks and says at the end how many were never freed.
 #ifdef SQ_LEAKS
-static _Atomic int64_t sq_live;
+#ifdef SQ_PART
+extern _Atomic int64_t sq_live;
+#else
+_Atomic int64_t sq_live;
+#endif
 static void *sq_count(void *p) {
     if (p) sq_live++;
     return p;

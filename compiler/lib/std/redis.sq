@@ -1,3 +1,4 @@
+/// A Redis client.
 /// Redis over TCP, RESP2 or RESP3. Keep each client on one thread and do not copy it.
 /// Use a dedicated subscription connection. No streamed frames or push multiplexing.
 /// Reconnect after transport or protocol errors. Replies allow 32 levels, 100000 values,
@@ -315,6 +316,6 @@ test "bulk lengths count bytes" {
 }
 
 test "RESP integers and lengths" {
-    for n in ["0","18446744073709551616","-1","+7"] { assert(digits(n)) }
-    for n in ["","-","+","1.0"," 1","1a"] { assert(!digits(n)) }
+    for n in ["0", "18446744073709551616", "-1", "+7"] { assert(digits(n)) }
+    for n in ["", "-", "+", "1.0", " 1", "1a"] { assert(!digits(n)) }
 }

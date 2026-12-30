@@ -60,6 +60,7 @@ pub const libs = [_]Lib{
     std_("metrics", false),
     std_("mime", false),
     std_("msgpack", false),
+    std_("native", true),
     std_("net", true),
     std_("noise", false),
     std_("ordered", false),

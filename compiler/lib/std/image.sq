@@ -1,3 +1,4 @@
+/// Pictures: read, write, crop, rotate, resize, blend and draw.
 /// RGBA8 rasters, linear-light filtering and source-over painting.
 /// Reads and writes PNG (std/png subset), JPEG (std/jpeg subset), Windows
 /// uncompressed 24-bit BMP and binary P6 PPM with maxval 255.

@@ -1,3 +1,5 @@
+/// Tar archives, read and written.
+
 //! UTF-8 ustar and per-file pax archives, optionally gzip compressed.
 //! No GNU extensions, global headers, sparse files, devices or hard links. Ownership and modes are discarded.
 //! import "std/tar"

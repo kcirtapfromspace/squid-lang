@@ -1,3 +1,4 @@
+/// Traces, metrics and logs for OpenTelemetry.
 /// OTLP 1.12 JSON over HTTP and W3C Trace Context version 00.
 ///
 ///     import "std/otel"

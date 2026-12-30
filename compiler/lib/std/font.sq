@@ -1,3 +1,4 @@
+/// TrueType fonts: which glyph, how wide, and its outline.
 /// TrueType outlines per OpenType 1.9 (sfnt, cmap, hmtx, kern, loca, glyf).
 /// Unicode cmap formats 4 and 12, horizontal version 0 kern pairs, default
 /// variable-font instance. No shaping, GPOS, hinting, CFF, TTC or point-attached
@@ -22,7 +23,7 @@ import "std/svg"
 pub struct FontError { message: str }
 /// Human-readable cause.
 pub fn FontError.show(self: FontError) -> str { self.message }
-fn bad() -> FontError { FontError { message:"invalid or unsupported TrueType font" } }
+fn bad() -> FontError { FontError { message: "invalid or unsupported TrueType font" } }
 
 /// A face with horizontal metrics in font units.
 pub struct Face {
@@ -56,7 +57,7 @@ fn cmap(b: Vec(u8)) !alloc -> Option(Vec(u8)) {
     }
     if best == 12 {
         let sub = part(b, pos, long(b, pos + 4)?)?
-        if 16 + long(sub, 12)?*12 > sub.len() { return .none }
+        if 16 + long(sub, 12)? * 12 > sub.len() { return .none }
         return .some(sub)
     }
     if best != 4 { return .none }
@@ -68,7 +69,7 @@ fn cmap(b: Vec(u8)) !alloc -> Option(Vec(u8)) {
 
 fn lookup(b: Vec(u8), c: i64) -> Option(i64) {
     let wide = u(b, 0)? == 12
-    let count = if wide { long(b, 12)? } else { u(b, 6)?/2 }
+    let count = if wide { long(b, 12)? } else { u(b, 6)? / 2 }
     let lo = 0
     let hi = count
     while lo < hi
@@ -83,7 +84,7 @@ fn lookup(b: Vec(u8), c: i64) -> Option(i64) {
         let p = 16 + lo * 12
         let first = long(b, p)?
         if c < first { return .some(0) }
-        return .some(long(b, p + 8)?+c - first)
+        return .some(long(b, p + 8)? + c - first)
     }
     let i = 16 + 2 * lo + 2 * count
     let start = u(b, i)?
@@ -146,7 +147,7 @@ fn load(data: Vec(u8)) !alloc -> Option(Face) {
     let offsets: Vec(i64) = []
     let prev = 0
     for j in 0..count + 1 {
-        let x = if fmt == 0 { u(loc, j * 2)?*2 } else { long(loc, j * 4)? }
+        let x = if fmt == 0 { u(loc, j * 2)? * 2 } else { long(loc, j * 4)? }
         if x < prev || x > glyf.len() { return .none }
         offsets.push(x)
         prev = x
@@ -188,7 +189,7 @@ pub fn Face.measure(self: Face, text: str, size: f64) -> Result(f64, FontError) 
     for i in 0..text.len() {
         if text.is_boundary(i) {
             let g = self.glyph(text.code_at(i))?
-            width += (self.advance(g)?+self.kern(prev, g)).to_f64()
+            width += (self.advance(g)? + self.kern(prev, g)).to_f64()
             prev = g
         }
     }
@@ -205,10 +206,12 @@ fn Input.take(mut self: Input, wide: bool) -> Option(i64) {
     self.i += 1
     .some(x * 256 + self.b.get(self.i - 1)?.to_i64())
 }
+
 fn Input.offset(mut self: Input, wide: bool) -> Option(f64) {
     let n = self.take(wide)?
     .some((if wide { signed(n) } else if n >= 128 { n - 256 } else { n }).to_f64())
 }
+
 fn Input.axis(mut self: Input, flags: Vec(i64), mask: i64) !alloc -> Option(Vec(f64)) {
     let out: Vec(f64) = []
     let x = 0
@@ -222,14 +225,14 @@ fn Input.axis(mut self: Input, flags: Vec(i64), mask: i64) !alloc -> Option(Vec(
     }
     .some(out)
 }
-struct Outline { commands: Vec(svg.Command)=[], left: i64 = 65536 }
+struct Outline { commands: Vec(svg.Command) = [], left: i64 = 65536 }
 fn middle(p: svg.Point, q: svg.Point) -> svg.Point { svg.Point { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 } }
 
 fn Outline.simple(mut self: Outline, mut r: Input, n: i64, m: svg.Matrix) !alloc -> Option(bool) {
     let ends: Vec(i64) = []
     let count = 0
     for _i in 0..n {
-        let next = r.take(true)?+1
+        let next = r.take(true)? + 1
         if next <= count || next > self.left { return .none }
         ends.push(next)
         count = next
@@ -300,12 +303,12 @@ fn Outline.add(mut self: Outline, f: Face, g: i64, m: svg.Matrix, depth: i64) !a
         let c = 0.0
         let d = 1.0
         if (flags & 136) != 0 || (flags & 64) != 0 {
-            a = r.offset(true)?/16384.0
+            a = r.offset(true)? / 16384.0
             if (flags & 128) != 0 {
-                b = r.offset(true)?/16384.0
-                c = r.offset(true)?/16384.0
+                b = r.offset(true)? / 16384.0
+                c = r.offset(true)? / 16384.0
             }
-            d = if (flags & 8) != 0 { a } else { r.offset(true)?/16384.0 }
+            d = if (flags & 8) != 0 { a } else { r.offset(true)? / 16384.0 }
         }
         let t = svg.Matrix { a: m.a * a + m.c * b, b: m.b * a + m.d * b, c: m.a * c + m.c * d, d: m.b * c + m.d * d, e: p.x, f: p.y }
         let _ = self.add(f, id, t, depth + 1)?

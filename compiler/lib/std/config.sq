@@ -1,3 +1,4 @@
+/// Settings from defaults, a TOML file, `.env` and the environment, checked together.
 /// Layered settings using flat TOML 1.0 and literal dotenv assignments.
 ///
 ///     import "std/config"

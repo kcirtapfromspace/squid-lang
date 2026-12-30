@@ -14,11 +14,11 @@ pub const LIBS = [
     "audio", "base", "bigint", "bits", "bytes", "cbor", "cli", "color", "config", "cron", "csv", "decimal",
     "diagram", "diff", "env", "explore", "font", "fs", "fuzzy", "glob", "graph", "gzip", "hash", "heap",
     "html", "http", "image", "io", "jpeg", "json", "jsonrpc", "jwt", "kv", "linear", "log", "lru", "mail",
-    "markdown", "math", "mcp", "metrics", "mime", "msgpack", "net", "noise", "ordered", "otel", "path", "pdf",
-    "png", "pool", "postgres", "proc", "proto", "rand", "ratelimit", "rational", "redis", "regex", "retry",
-    "schedule", "schema", "semver", "sketch", "sql", "sqlite", "sse", "stats", "svg", "syntax", "tar", "task",
-    "term", "time", "toml", "totp", "trie", "tui", "unicode", "url", "uuid", "wav", "ws", "xml", "yaml",
-    "zip",
+    "markdown", "math", "mcp", "metrics", "mime", "msgpack", "native", "net", "noise", "ordered", "otel",
+    "path", "pdf", "png", "pool", "postgres", "proc", "proto", "rand", "ratelimit", "rational", "redis",
+    "regex", "retry", "schedule", "schema", "semver", "sketch", "sql", "sqlite", "sse", "stats", "svg",
+    "syntax", "tar", "task", "term", "time", "toml", "totp", "trie", "tui", "unicode", "url", "uuid", "wav",
+    "ws", "xml", "yaml", "zip",
 ]
 
 pub struct Project {

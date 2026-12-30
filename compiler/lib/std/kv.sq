@@ -1,3 +1,4 @@
+/// A small database of keys and values in one file, whole after a crash.
 /// Embedded key-value log. Squid KV1 format, little-endian lengths and IEEE CRC-32.
 ///
 ///     import "std/kv"

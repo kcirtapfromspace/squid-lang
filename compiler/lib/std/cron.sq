@@ -1,3 +1,4 @@
+/// When something is due next, from a cron expression and a time zone.
 /// Five-field cron schedules in a std/time zone. Times are Unix seconds.
 /// Missing local minutes are skipped and repeated minutes fire twice.
 ///

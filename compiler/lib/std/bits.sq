@@ -1,3 +1,4 @@
+/// Sets of whole numbers, packed as bits.
 /// Sparse bit sets using Boolean algebra on 64-bit words.
 /// With `import "std/bits"`, `let flags = bits.new()` gives an empty set.
 /// Members are u32. Only nonempty words take space.

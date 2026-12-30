@@ -1,3 +1,5 @@
+/// CBOR, the compact binary relative of JSON.
+
 //! RFC 8949 CBOR. Reads indefinite lengths and writes core deterministic encoding.
 //! Tags are opaque. No tag-specific validation. Depth 64, at most one million decoded items.
 //! import "std/cbor"

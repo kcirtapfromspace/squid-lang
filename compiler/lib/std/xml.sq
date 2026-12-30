@@ -1,3 +1,4 @@
+/// Reads and writes XML.
 /// UTF-8 XML 1.0 with namespaces, CDATA and optional comments inside the root.
 /// No DTD, external entities or custom entities. Processing instructions are
 /// skipped. One root, 128 levels, namespace URIs up to 4096 bytes. Use reader for event-by-event access.

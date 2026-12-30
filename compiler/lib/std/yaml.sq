@@ -1,3 +1,4 @@
+/// Reads YAML for configuration.
 /// Configuration YAML 1.2 as JSON trees. Keys are strings. Supports block and flow
 /// collections, single-line scalars (JSON escapes or doubled apostrophes), | and >
 /// with optional chomping, and the short core tags. No merge processing, complex

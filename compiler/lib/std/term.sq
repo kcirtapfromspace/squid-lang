@@ -1,3 +1,4 @@
+/// Colors, tables and progress for the terminal.
 /// Terminal formatting for standard output.
 ///
 ///     import "std/term"

@@ -1,3 +1,4 @@
+/// Tries again, later each time, up to a limit.
 /// Exponential backoff with full jitter (AWS Exponential Backoff and Jitter).
 /// Retry idempotent operations only. A deadline limits starts and cannot interrupt a call.
 ///

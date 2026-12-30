@@ -1,3 +1,4 @@
+/// One way to talk to SQLite and PostgreSQL, with migrations.
 /// SQL identifiers (ISO 9075) and transactions over SQLite and PostgreSQL.
 ///
 ///     import "std/sql"

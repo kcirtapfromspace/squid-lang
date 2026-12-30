@@ -639,7 +639,7 @@ def programs(tmp):
     source.write_text('test "one" {}\n')
     env = dict(os.environ, SQUID_CACHE=os.path.join(tmp, "cache"))
     subprocess.run([SQUIDC, "test", *EXTRA, source], check=True, env=env, stdout=subprocess.DEVNULL)
-    binary = next(Path(tmp, "cache/build").glob("start-*/program"))
+    binary = next(Path(tmp, "cache/build").glob("objects/*/program"))
     if os.getuid():  # Root has no such limit.
         r = subprocess.run([binary], stdout=subprocess.PIPE, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1)))
         assert r.returncode == 1 and b"cannot start a process" in r.stdout, r

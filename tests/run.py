@@ -46,7 +46,7 @@ def main():
     jobs = [(p, runs) for p in sorted((HERE / "run").glob("*.sq"))] + [(p, refused) for p in sorted((HERE / "errors").glob("*.sq"))]
     jobs = [j for j in jobs if not only or any(o in str(j[0]) for o in only)]
     bad = 0
-    with cf.ThreadPoolExecutor(os.cpu_count()) as ex:
+    with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
         for (path, _), why in zip(jobs, ex.map(lambda j: j[1](j[0]), jobs)):
             if why:
                 bad += 1

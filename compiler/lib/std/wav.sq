@@ -1,3 +1,4 @@
+/// WAV sound files, read and written.
 /// RIFF WAVE (Microsoft Multimedia Programming Interface and Data
 /// Specifications 1.0), PCM and IEEE float. Little endian, interleaved.
 /// No RF64, compressed formats, multiple data chunks or WAVE_FORMAT_EXTENSIBLE.
@@ -20,7 +21,7 @@ pub enum Format { pcm8, pcm16, pcm24, pcm32, float32, float64 }
 pub struct WavError { message: str }
 /// Reason for failure.
 pub fn WavError.show(self: WavError) -> str { self.message }
-fn bad() -> WavError { WavError { message:"invalid or unsupported WAVE file"} }
+fn bad() -> WavError { WavError { message: "invalid or unsupported WAVE file" } }
 fn valid(rate: i64, channels: i64) -> bool { rate >= 1 && rate <= 768000 && channels >= 1 && channels <= 32 }
 fn le16(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u16_le(b, i)?.to_i64()) }
 fn le32(b: Vec(u8), i: i64) -> Option(i64) { .some(bytes.read_u32_le(b, i)?.to_i64()) }
@@ -164,6 +165,7 @@ test "PCM endpoints and padding" {
     for i in 0..b.len() { assert(read(b[..i]).is_err()) }
     assert_eq(read(write(c, .float32)?)?, c)
 }
+
 test "float bits" (x: u32) {
     if let .some(v) = widen(x) { assert_eq(narrow(v), .some(x)) }
 }

@@ -1,3 +1,4 @@
+/// Path patterns such as `src/**/*.sq`.
 /// Case-sensitive path globs. Slash separates components. Leading dots are
 /// ordinary characters. No shell expansion, escaping, extglobs or normalization.
 ///

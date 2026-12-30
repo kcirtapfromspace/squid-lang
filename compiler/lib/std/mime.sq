@@ -1,3 +1,4 @@
+/// File types, uploaded forms, and which format a client wants.
 /// Media types, Accept and multipart forms (RFC 9110, RFC 7578 and RFC 6266).
 ///
 ///     import "std/mime"

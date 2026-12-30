@@ -1,3 +1,4 @@
+/// Full-screen programs for the terminal.
 /// ECMA-48 and xterm screen updates, input reports and widgets.
 /// Supply input packets and window dimensions from the host. Squid has no
 /// tcgetattr/tcsetattr, TIOCGWINSZ or trap cleanup hook. No raw mode changes.
@@ -20,8 +21,8 @@ import "std/unicode"
 pub struct TuiError { message: str }
 /// Explanation.
 pub fn TuiError.show(self: TuiError) -> str { self.message }
-fn bad() -> TuiError { TuiError { message:"invalid terminal dimensions or report"} }
-fn esc() !alloc -> str { str.from_code(27)+"[" }
+fn bad() -> TuiError { TuiError { message: "invalid terminal dimensions or report" } }
+fn esc() !alloc -> str { str.from_code(27) + "[" }
 
 /// Zero-based terminal rectangle.
 pub struct Rect { x: i64 = 0, y: i64 = 0, width: i64, height: i64 }
@@ -51,7 +52,7 @@ pub struct Screen { _w: i64, _h: i64, _cells: Vec(str), _last: Vec(str) }
 /// At most 4096 columns or rows and a million cells. Recreate after resize.
 pub fn screen(w: i64, h: i64) !alloc -> Result(Screen, TuiError) {
     if w < 1 || h < 1 || w > 4096 || h > 4096 || w * h > 1000000 { return .err(bad()) }
-    .ok(Screen { _w: w, _h: h, _cells: Vec.filled(w * h," "), _last: Vec.filled(w * h,"") })
+    .ok(Screen { _w: w, _h: h, _cells: Vec.filled(w * h, " "), _last: Vec.filled(w * h, "") })
 }
 /// Entire screen.
 pub fn Screen.area(self: Screen) -> Rect { Rect { width: self._w, height: self._h } }
@@ -59,6 +60,7 @@ pub fn Screen.area(self: Screen) -> Rect { Rect { width: self._w, height: self._
 pub fn Screen.clear(mut self: Screen) !alloc {
     for i in 0..self._cells.len() { self._cells[i] = " " }
 }
+
 fn clean(s: str) !alloc -> str {
     let out = ""
     for ch in s.chars() {
@@ -67,6 +69,7 @@ fn clean(s: str) !alloc -> str {
     }
     out
 }
+
 fn Screen.erase(mut self: Screen, i: i64) !alloc
     requires 0 <= i && i < self._cells.len()
 {
@@ -74,6 +77,7 @@ fn Screen.erase(mut self: Screen, i: i64) !alloc
     if i + 1 < self._cells.len() && self._cells[i + 1] == "" { self._cells[i + 1] = " " }
     self._cells[i] = " "
 }
+
 /// Draw a clipped single line. Control characters are discarded.
 pub fn Screen.text(mut self: Screen, r: Rect, s: str) !alloc {
     if r.x < 0 || r.y < 0 || r.x >= self._w || r.y >= self._h || r.width <= 0 || r.height <= 0 { return }
@@ -93,6 +97,7 @@ pub fn Screen.text(mut self: Screen, r: Rect, s: str) !alloc {
         x += n
     }
 }
+
 /// Scrollable list. Pass -1 for no selection.
 pub fn Screen.list(mut self: Screen, r: Rect, items: Vec(str), first: i64, selected: i64) !alloc {
     if r.y < 0 || r.y >= self._h || first < 0 || first >= items.len() || r.height <= 0 { return }
@@ -104,18 +109,20 @@ pub fn Screen.list(mut self: Screen, r: Rect, items: Vec(str), first: i64, selec
         self.text(row, prefix + items[first + i])
     }
 }
+
 /// Table using std/term column padding, scrolled by row.
 pub fn Screen.table(mut self: Screen, r: Rect, rows: Vec(Vec(str)), first: i64) !alloc -> Result(unit, TuiError) {
     let data = term.table(rows).map_err(|e| TuiError { message: e.message })?
     self.list(r, data.lines(), first, -1)
     .ok
 }
+
 /// Horizontal progress meter, clamped to 0..1.
 pub fn Screen.progress(mut self: Screen, r: Rect, fraction: f64) !alloc {
     let w = min(self._w, max(0, r.width))
     let length = if fraction > 0.0 { min(1.0, fraction) } else { 0.0 }
     let n = (length * w.to_f64()).round().to_i64()
-    self.text(r,"#".repeat(n)+"-".repeat(w - n))
+    self.text(r, "#".repeat(n) + "-".repeat(w - n))
 }
 
 /// ANSI updates since the last call. Inline mode returns to the top left
@@ -132,10 +139,10 @@ pub fn Screen.diff(mut self: Screen, full: bool) !alloc -> str {
             self._last[i] = ch
             if ch == "" { continue }
             if next != x {
-                if full { out += e+"${y+1};${x+1}H" }
+                if full { out += e + "${y+1};${x+1}H" }
                 else {
-                    if next < 0 && y > 0 { out += e+"${y}B" }
-                    out += e+"${x+1}G"
+                    if next < 0 && y > 0 { out += e + "${y}B" }
+                    out += e + "${x+1}G"
                 }
             }
             out += ch
@@ -143,13 +150,14 @@ pub fn Screen.diff(mut self: Screen, full: bool) !alloc -> str {
         }
         if !full && next >= 0 {
             out += "\r"
-            if y > 0 { out += e+"${y}A" }
+            if y > 0 { out += e + "${y}A" }
         }
     }
     out
 }
+
 fn send(s: str) !alloc !io -> Result(unit, TuiError) {
-    if !io.write_bytes(s.bytes()) || !io.flush() { return .err(TuiError { message:"terminal write failed"}) }
+    if !io.write_bytes(s.bytes()) || !io.flush() { return .err(TuiError { message: "terminal write failed" }) }
     .ok
 }
 /// Write and flush a diff. Redraw from scratch after a write error.
@@ -160,14 +168,14 @@ pub fn Screen.present(mut self: Screen, full: bool) !alloc !io -> Result(unit, T
 /// Inline mode reserves rows. Full-screen enables mouse and bracketed paste.
 pub fn run(w: i64, h: i64, full: bool, body: fn(Screen) !any -> Result(unit, TuiError)) !alloc !io -> Result(unit, TuiError) {
     let s = screen(w, h)?
-    if !io.is_terminal() { return .err(TuiError { message:"stdout is not a terminal"}) }
+    if !io.is_terminal() { return .err(TuiError { message: "stdout is not a terminal" }) }
     let e = esc()
-    let enter = if full { e+"?1049h"+e+"?1000h"+e+"?1006h"+e+"?2004h" }
-        else if h > 1 { "\r\n".repeat(h - 1) + e+"${h-1}A" } else { "\r" }
-    let leave = if full { e+"?2004l"+e+"?1006l"+e+"?1000l"+e+"?1049l" }
-        else { if h > 1 { e+"${h-1}B\r\n" } else { "\r\n" } }
-    defer { let _ = send(e+"?25h"+leave) }
-    send(enter + e+"?25l")?
+    let enter = if full { e + "?1049h" + e + "?1000h" + e + "?1006h" + e + "?2004h" }
+    else if h > 1 { "\r\n".repeat(h - 1) + e + "${h-1}A" } else { "\r" }
+    let leave = if full { e + "?2004l" + e + "?1006l" + e + "?1000l" + e + "?1049l" }
+    else { if h > 1 { e + "${h-1}B\r\n" } else { "\r\n" } }
+    defer { let _ = send(e + "?25h" + leave) }
+    send(enter + e + "?25l")?
     body(s)
 }
 
@@ -180,8 +188,8 @@ pub enum Event { key(str), text(str), paste(str), mouse(i64, i64, i64, bool), re
 pub fn event(packet: str) !alloc -> Result(Event, TuiError) {
     if packet.is_empty() || packet.len() > 1048588 { return .err(bad()) }
     let e = esc()
-    if let .some(body) = packet.strip_prefix(e+"200~") {
-        return .ok(.paste(body.strip_suffix(e+"201~").ok_or(bad())?))
+    if let .some(body) = packet.strip_prefix(e + "200~") {
+        return .ok(.paste(body.strip_suffix(e + "201~").ok_or(bad())?))
     }
     let .some(s) = packet.strip_prefix(e) else {
         return .ok(match packet {
@@ -189,7 +197,7 @@ pub fn event(packet: str) !alloc -> Result(Event, TuiError) {
             "\t" => Event.key("tab")
             _ if packet == str.from_code(27) => Event.key("escape")
             _ if packet == str.from_code(127) || packet == str.from_code(8) => Event.key("backspace")
-            _ if packet.len() == 1 && packet.byte(0) < 27 => Event.key("ctrl-"+str.from_code(packet.code_at(0) + 96))
+            _ if packet.len() == 1 && packet.byte(0) < 27 => Event.key("ctrl-" + str.from_code(packet.code_at(0) + 96))
             _ => Event.text(packet)
         })
     }
@@ -218,7 +226,7 @@ pub fn event(packet: str) !alloc -> Result(Event, TuiError) {
 
 /// Feed terminal reads in order. Keeps partial UTF-8, CSI and bracketed
 /// paste sequences between calls. Use a fresh decoder after an error.
-pub struct Decoder { _pending: Vec(u8)=[], _paste: bool = false, _need: i64 = 0 }
+pub struct Decoder { _pending: Vec(u8) = [], _paste: bool = false, _need: i64 = 0 }
 
 fn Decoder.emit(mut self: Decoder, mut out: Vec(Event)) !alloc -> Result(unit, TuiError) {
     let packet = str.from_utf8_lossy(self._pending)
@@ -284,16 +292,16 @@ pub fn Decoder.timeout(mut self: Decoder) !alloc -> Option(Event) {
 test "packet boundaries are independent of reads" {
     let d = Decoder {}
     let events: Vec(Event) = []
-    for b in ("é"+esc()+"D"+esc()+"200~a"+esc()+"B"+esc()+"201~").bytes() {
+    for b in ("é" + esc() + "D" + esc() + "200~a" + esc() + "B" + esc() + "201~").bytes() {
         events.extend(d.feed([b])?)
     }
-    assert_eq(events, [Event.text("é"), .key("left"), .paste("a"+esc()+"B")])
+    assert_eq(events, [Event.text("é"), .key("left"), .paste("a" + esc() + "B")])
     let _ = d.feed([27])?
     assert_eq(d.timeout(), .some(Event.key("escape")))
 }
 
 /// Single-line editor. Cursor positions count graphemes.
-pub struct Input { value: str="", cursor: i64 = 0 }
+pub struct Input { value: str = "", cursor: i64 = 0 }
 /// Apply navigation, insertion or deletion. Ignores unrelated events.
 pub fn Input.edit(mut self: Input, e: Event) !alloc -> Result(unit, TuiError) {
     if self.value.len() > 65536 { return .err(bad()) }
@@ -347,24 +355,26 @@ fn Emulator.apply(mut self: Emulator, s: str) !alloc !panic {
 test "incremental screen" {
     let s = screen(4, 2)?
     let em = Emulator { cells: Vec.filled(8, 0), width: 4 }
-    s.list(s.area(), ["abcd","efgh"], 0, -1)
+    s.list(s.area(), ["abcd", "efgh"], 0, -1)
     em.apply(s.diff(true))
-    assert_eq(s.diff(true),"")
-    s.text(Rect { x: 2, y: 1, width: 2, height: 1 },"j")
+    assert_eq(s.diff(true), "")
+    s.text(Rect { x: 2, y: 1, width: 2, height: 1 }, "j")
     let delta = s.diff(true)
-    assert_eq(delta, esc()+"2;3Hj")
+    assert_eq(delta, esc() + "2;3Hj")
     em.apply(delta)
-    assert_eq(em.cells,"abcdefjh".bytes())
+    assert_eq(em.cells, "abcdefjh".bytes())
 }
+
 test "events and editing" {
-    assert_eq(event(esc()+"<0;10;4M")?, Event.mouse(9, 3, 0, true))
-    assert_eq(event(esc()+"8;24;80t")?, Event.resize(80, 24))
+    assert_eq(event(esc() + "<0;10;4M")?, Event.mouse(9, 3, 0, true))
+    assert_eq(event(esc() + "8;24;80t")?, Event.resize(80, 24))
     let input = Input {}
-    input.edit(event(esc()+"200~áb"+esc()+"201~")?)?
+    input.edit(event(esc() + "200~áb" + esc() + "201~")?)?
     input.edit(.key("left"))?
     input.edit(.key("backspace"))?
-    assert_eq(input.value,"b")
+    assert_eq(input.value, "b")
 }
+
 test "reports" (s: str, b: Vec(u8)) {
     let _ = event(esc() + s)
     let d = Decoder {}

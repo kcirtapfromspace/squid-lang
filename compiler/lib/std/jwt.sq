@@ -1,3 +1,4 @@
+/// JSON Web Tokens signed with HMAC.
 /// HS256 JSON Web Tokens. This code has not been audited.
 ///
 ///     import "std/json"

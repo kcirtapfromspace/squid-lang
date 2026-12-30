@@ -37,7 +37,7 @@ MODES = {
     "wasm": ["build", "--emit-c", "--target", "wasm"],
     "web": ["build", "--emit-c", "--target", "web"],
 }
-SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres")
+SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "threads", "libs", "libs_numbers", "libs_services", "libs_media", "audit", "prove", "prove_fuzz", "http_stress", "ws", "tls", "postgres")
 
 
 class Failure(Exception):
@@ -70,6 +70,7 @@ def build(compiler, stage):
 
 # Each probe calls the module from a program with a main. Core is implicit.
 PROBES = {
+    "native": 'compile("", "", [], [])',
     "explore": 'explore(0, |s| [explore.Step { name: "stay", to: s }], |_| true, 1)',
     "audio": 'fft([],false)',
     "bytes": "hex([])", "cli": 'Parser { usage: "" }', "core": 'error("")',
@@ -381,27 +382,8 @@ def emit(compiler, stage):
 
 
 def suites(compiler, options):
-    good = True
-    # Existing suites choose their own worker counts. Bound their thread pools
-    # here without modifying the suites in the other authors' checkouts.
-    runner = """
-import concurrent.futures as cf, runpy, sys
-pool = cf.ThreadPoolExecutor
-limit = int(sys.argv.pop(1))
-cf.ThreadPoolExecutor = lambda max_workers=None, **kw: pool(min(limit, max_workers or limit), **kw)
-sys.argv.pop(0)
-sys.path.insert(0, "tests")
-runpy.run_path(sys.argv[0], run_name="__main__")
-"""
-    for name in options.suite or SUITES:
-        if name in os.environ.get("SQUID_SKIP", "").split():
-            print(f"stage 2: LEFT OUT tests/{name}.py", flush=True)
-            continue
-        print(f"stage 2: tests/{name}.py", flush=True)
-        result = subprocess.run([sys.executable, "-c", runner, str(options.jobs), f"tests/{name}.py"],
-                                env=dict(os.environ, SQUIDC=str(compiler)))
-        good &= result.returncode == 0
-    return good
+    from suites import suites as run_suites
+    return all(run_suites(options.suite or SUITES, options.jobs, compiler))
 
 
 def main():

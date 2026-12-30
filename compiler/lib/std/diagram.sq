@@ -1,3 +1,4 @@
+/// Flowcharts and sequence diagrams from Mermaid text, as SVG.
 /// A subset of Mermaid flowchart and sequenceDiagram syntax, rendered as SVG 2.
 /// Use flowchart or graph TD, TB, BT, LR or RL. Nodes A, A[label], A(round)
 /// and A{decision}. Chain -->, ---, -.-> or ==> with optional |label|.
@@ -22,14 +23,15 @@ pub struct DiagramError { line: i64, message: str }
 /// Includes the source line.
 pub fn DiagramError.show(self: DiagramError) !alloc -> str { "diagram line ${self.line}: ${self.message}" }
 
-struct Node { label: str, shape: str="", level: i64 = 0, slot: i64 = 0, x: i64 = 0, y: i64 = 0, degree: i64 = 0, edges: Vec(i64)=[] }
+struct Node { label: str, shape: str = "", level: i64 = 0, slot: i64 = 0, x: i64 = 0, y: i64 = 0, degree: i64 = 0, edges: Vec(i64) = [] }
 struct Edge { a: i64, b: i64, arrow: str, label: str }
 struct Chart {
-    line: i64 = 1, dir: str="", nodes: Vec(Node)=[], edges: Vec(Edge)=[]
+    line: i64 = 1, dir: str = "", nodes: Vec(Node) = [], edges: Vec(Edge) = []
     ids: HashMap(str, i64), width: i64 = 112, gap: i64 = 76
 }
+
 fn Chart.bad(self: Chart) -> DiagramError {
-    DiagramError { line: self.line, message:"invalid or unsupported diagram statement"}
+    DiagramError { line: self.line, message: "invalid or unsupported diagram statement" }
 }
 
 fn Chart.node(mut self: Chart, id: str, label: str, shape: str) !alloc -> Result(i64, DiagramError) {
@@ -53,6 +55,7 @@ fn Chart.node(mut self: Chart, id: str, label: str, shape: str) !alloc -> Result
     self.ids[id] = i
     .ok(i)
 }
+
 fn Chart.edge(mut self: Chart, a: i64, b: i64, arrow: str, label: str) !alloc -> Result(unit, DiagramError) {
     if self.edges.len() >= 1024 || label.len() > 512 { return .err(self.bad()) }
     self.gap = max(self.gap, unicode.width(label) * 9 + 32)
@@ -65,19 +68,19 @@ fn Chart.edge(mut self: Chart, a: i64, b: i64, arrow: str, label: str) !alloc ->
 }
 
 fn Chart.sequence(mut self: Chart, s: str) !alloc -> Result(unit, DiagramError) {
-    for prefix in ["participant ","actor "] {
+    for prefix in ["participant ", "actor "] {
         if let .some(rest) = s.strip_prefix(prefix) {
             if let .some(parts) = rest.split_once(" as ") {
-                let _ = self.node(parts.before.trim(), parts.after.trim(),"")?
-            } else { let _ = self.node(rest.trim(),"","")? }
+                let _ = self.node(parts.before.trim(), parts.after.trim(), "")?
+            } else { let _ = self.node(rest.trim(), "", "")? }
             return .ok
         }
     }
     let parts = s.split_once(":").ok_or(self.bad())?
-    for arrow in ["-->>","->>","-->","->"] {
+    for arrow in ["-->>", "->>", "-->", "->"] {
         if let .some(pair) = parts.before.split_once(arrow) {
-            let a = self.node(pair.before.trim(),"","")?
-            let b = self.node(pair.after.trim(),"","")?
+            let a = self.node(pair.before.trim(), "", "")?
+            let b = self.node(pair.after.trim(), "", "")?
             return self.edge(a, b, arrow, parts.after.trim())
         }
     }
@@ -113,7 +116,7 @@ fn Chart.flow(mut self: Chart, s: str) !alloc -> Result(unit, DiagramError) {
         while pos < s.len() && (s.byte(pos) == 32 || s.byte(pos) == 9) { pos += 1 }
         if pos == s.len() { return .ok }
         arrow = ""
-        for token in ["-.->","-->","---","==>"] {
+        for token in ["-.->", "-->", "---", "==>"] {
             if s[pos..].starts_with(token) {
                 arrow = token
                 pos += token.len()
@@ -136,6 +139,7 @@ fn Chart.flow(mut self: Chart, s: str) !alloc -> Result(unit, DiagramError) {
 fn label(x: i64, y: i64, s: str) !alloc -> str {
     "<text x='${x}' y='${y+5}' text-anchor='middle' fill='#182841' stroke='none'>${html.escape(s)}</text>"
 }
+
 fn box(n: Node, w: i64) !alloc -> str {
     let x = n.x - w / 2
     let y = n.y - 24
@@ -147,15 +151,18 @@ fn box(n: Node, w: i64) !alloc -> str {
     }
     body + label(n.x, n.y, n.label)
 }
+
 fn start(w: i64, h: i64) !alloc -> str {
     "<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}' viewBox='0 0 ${w} ${h}' font-family='sans-serif' font-size='14' fill='#edf4ff' stroke='#375985' stroke-width='1.5'><defs><marker id='tip' viewBox='0 0 10 10' refX='10' refY='5' markerWidth='6' markerHeight='6' orient='auto-start-reverse'><path d='M0 0L10 5L0 10Z' stroke='none' fill='#375985'/></marker></defs>"
 }
+
 fn connector(path: str, arrow: str) !alloc -> str {
     let attrs = if arrow == "---" { "" } else { " marker-end='url(#tip)'" }
     if arrow == "-.->" || arrow == "-->>" { attrs += " stroke-dasharray='5 4'" }
     if arrow == "==>" { attrs += " stroke-width='3'" }
     "<path fill='none' d='${path}'${attrs}/>"
 }
+
 fn Chart.timeline(self: Chart) !alloc -> str {
     let step = self.width + self.gap
     let end = 92 + 68 * self.edges.len()
@@ -179,7 +186,7 @@ fn Chart.timeline(self: Chart) !alloc -> str {
             out += label((x + dest) / 2, y - 14, e.label)
         }
     }
-    out+"</svg>"
+    out + "</svg>"
 }
 
 // Longest path ranks, breaking a cycle at the first remaining node.
@@ -252,7 +259,7 @@ fn Chart.layout(mut self: Chart) !alloc -> str {
         if e.label != "" { out += label(x, y, e.label) }
     }
     for node in self.nodes { out += box(node, self.width) }
-    out+"</svg>"
+    out + "</svg>"
 }
 
 /// Render at most 64 KiB, 256 nodes and 1024 edges. ASCII identifiers up to
@@ -271,7 +278,7 @@ pub fn render(text: str) !alloc -> Result(str, DiagramError) {
         if chart.dir == "" {
             match s.words() {
                 ["sequenceDiagram"] => { chart.dir = "seq" }
-                [kind, d] if (kind == "graph" || kind == "flowchart") && ["TD","TB","BT","LR","RL"].contains(d) => { chart.dir = d }
+                [kind, d] if (kind == "graph" || kind == "flowchart") && ["TD", "TB", "BT", "LR", "RL"].contains(d) => { chart.dir = d }
                 _ => return .err(chart.bad())
             }
         } else if chart.dir == "seq" { chart.sequence(s)? }
@@ -289,7 +296,8 @@ test "cycles and labels" {
     assert(seq.contains(">Me<"))
     assert(render("graph LR\nA -->").is_err())
 }
+
 test "bad syntax" (s: str) {
-    let _ = render("graph TD\n"+s)
-    let _ = render("sequenceDiagram\n"+s)
+    let _ = render("graph TD\n" + s)
+    let _ = render("sequenceDiagram\n" + s)
 }

@@ -65,6 +65,44 @@ with tempfile.TemporaryDirectory() as tmp:
                            cwd=tmp, env=ENV, stdout=pipe, stderr=subprocess.PIPE, timeout=10)
         check("early close with warnings", p.returncode == 0 and not p.stderr, p.stderr)
 
+    # The cold build spans multiple objects. Only a large function changes,
+    # keeping declarations, sites, and the small inline bodies unchanged.
+    saved = ENV["SQUID_CACHE"]
+    cache = tmp / "parts"
+    ENV["SQUID_CACHE"] = str(cache)
+    source = tmp / "parts.sq"
+    def parts(value):
+        functions = []
+        for i in range(240):
+            body = "    let x = n\n" + "    x += 1\n" * 10
+            body += f"    x += {value if i == 100 else 1}\n"
+            result = f"step{i+1}(x)" if i < 239 else "x"
+            functions.append(f"fn step{i}(n: i64) -> i64 {{\n{body}    {result}\n}}\n")
+        source.write_text("".join(functions) + "fn main() !io !alloc { print(step0(0)) }\n")
+
+    parts(1)
+    builds = [subprocess.Popen([SQUIDC, "build", source, "-o", out], cwd=tmp, env=ENV,
+                               stderr=subprocess.PIPE) for out in ("left", "right")]
+    for out, build in zip(("left", "right"), builds):
+        check("parallel parts", build.wait(timeout=60) == 0, build.stderr.read())
+        if not build.returncode:
+            check("linked parts", subprocess.check_output([tmp / out]) == b"2640\n")
+    before = {p: p.stat().st_mtime_ns for p in cache.rglob("*.o")}
+    check("multiple program parts", len(before) >= 3, str(before))
+    parts(2)
+    squidc("build", source, "-o", "edited", cwd=tmp)
+    after = set(cache.rglob("*.o"))
+    check("one object rebuilt", len(after - before.keys()) == 1)
+    check("reused objects", all(p.stat().st_mtime_ns == t for p, t in before.items()))
+    for obj in after - before.keys():
+        obj.write_bytes(b"cut")
+    for binary in cache.rglob("program"):
+        binary.write_bytes(b"cut")
+    squidc("build", source, "-o", "repaired", cwd=tmp)
+    check("cache repair", subprocess.check_output([tmp / "repaired"]) == b"2641\n")
+    check("object repair", all(p.stat().st_size > 3 for p in after))
+    ENV["SQUID_CACHE"] = saved
+
     # Both compilers must finish publishing the same cold cache entry.
     (tmp / "cold.sq").write_text("fn main() -> i64 { 9 }\n")
     builds = [subprocess.Popen([SQUIDC, "build", "cold.sq", "-o", out], cwd=tmp, env=ENV,

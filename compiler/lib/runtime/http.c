@@ -1,5 +1,6 @@
 // link: curl
 #include "squid.h"
+#include <fcntl.h>
 #include <curl/curl.h>
 #include <poll.h>
 #ifdef __linux__

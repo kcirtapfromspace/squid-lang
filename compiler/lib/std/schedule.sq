@@ -1,3 +1,4 @@
+/// Runs something every so often, or at the times of a cron expression.
 /// Threaded interval and five-field std/cron schedules. Missed runs are skipped.
 ///
 ///     import "std/schedule"

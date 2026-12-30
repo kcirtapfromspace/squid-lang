@@ -1,3 +1,4 @@
+/// Sound as samples: tones, mixing, resampling, envelopes, filters and the Fourier transform.
 /// Sample processing for std/wav clips. One-pole RC filters, linear ADSR
 /// and the radix-two Cooley–Tukey transform. No playback or device access.
 /// ```squid
@@ -17,7 +18,7 @@ import "std/wav"
 pub struct AudioError { message: str }
 /// Cause of failure.
 pub fn AudioError.show(self: AudioError) -> str { self.message }
-fn bad() -> AudioError { AudioError { message:"invalid audio parameters or sample limit exceeded" } }
+fn bad() -> AudioError { AudioError { message: "invalid audio parameters or sample limit exceeded" } }
 fn valid(c: wav.Clip) -> bool
     ensures !result || (c.rate >= 1 && c.rate <= 768000 && c.channels >= 1 && c.channels <= 32 && c.samples.len() <= 8388608)
 {
@@ -25,6 +26,7 @@ fn valid(c: wav.Clip) -> bool
     for x in c.samples { if !x.is_finite() { return false } }
     true
 }
+
 fn finish(clip: wav.Clip) -> Result(wav.Clip, AudioError) {
     if valid(clip) { .ok(clip) } else { .err(bad()) }
 }
@@ -94,9 +96,9 @@ pub fn envelope(c: wav.Clip, e: Envelope) !alloc -> Result(wav.Clip, AudioError)
     let samples: Vec(f64) = []
     for i in 0..n {
         let gain = if i < e.attack { (i + 1).to_f64() / e.attack.to_f64() }
-            else if i < e.attack + e.decay { 1.0 - (1.0 - e.sustain) * (i + 1 - e.attack).to_f64() / e.decay.to_f64() }
-            else if i >= n - e.release { e.sustain * (n - i - 1).to_f64() / e.release.to_f64() }
-            else { e.sustain }
+        else if i < e.attack + e.decay { 1.0 - (1.0 - e.sustain) * (i + 1 - e.attack).to_f64() / e.decay.to_f64() }
+        else if i >= n - e.release { e.sustain * (n - i - 1).to_f64() / e.release.to_f64() }
+        else { e.sustain }
         for j in 0..c.channels { samples.push(gain * c.samples[i * c.channels + j]) }
     }
     .ok(wav.Clip { rate: c.rate, channels: c.channels, samples })
@@ -188,11 +190,13 @@ test "signal operations" {
     let both = mix(low, high, 1.0)?
     for i, x in c.samples { assert((both.samples[i] - x).abs() < 1.0e-12) }
 }
+
 test "transform" {
     let xs = [Complex { re: 1.0 }, Complex { re: 0.0 }]
     assert_eq(fft(fft(xs, false)?, true)?, xs)
     assert(fft([], false).is_err())
 }
+
 test "invalid inputs" (xs: Vec(f64), rate: i64) {
     let _ = resample(wav.Clip { samples: xs }, rate)
     let _ = fft(xs.map(|x| Complex { re: x }), false)

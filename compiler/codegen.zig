@@ -44,7 +44,7 @@ pub fn generate(s: *Sema, options: Options) Output {
     for ([_][]const u8{
         "\n// types\n",     g.types_out.items, "\n// constants and descriptions\n", g.decls.items,
         "\n// functions\n", g.protos.items,    "\n",                                g.sites.items,
-        g.descs.items,      "\n",              g.bodies.items,
+        g.descs.items,      "\n// bodies\n",   g.bodies.items,
     }) |part| out.appendSlice(s.arena, part) catch oom();
     if (options.target == .native) g.put(&out, "const SqTraceName sq_trace_names[] = {{\n{s}    {{0, 0}}\n}};\n", .{g.trace_names.items});
     return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
@@ -705,7 +705,7 @@ const Gen = struct {
             const apart = if (g.s.target != .native) "" else if (g.s.main == in.fn_) "SQ_ENTRY " else g.mine(b);
             // Core's assert, unwrap and expect already blame their caller via sq_site.
             const panic_above = f.module == 0 and f.effects & types.effect("panic").? != 0;
-            g.body(b, g.fmt("static {s}{s}{s} {s}({s})", .{ apart, if (f.ret == .never) "_Noreturn " else "", g.retType(b.ret), g.symbol(id), g.paramList(b, "") }), "", panic_above);
+            g.body(b, g.fmt("SQ_DEF {s}{s}{s} {s}({s})", .{ apart, if (f.ret == .never) "_Noreturn " else "", g.retType(b.ret), g.symbol(id), g.paramList(b, "") }), "", panic_above);
         }
     }
 
@@ -2481,7 +2481,7 @@ const Fun = struct {
             by_value = true;
         };
         g.put(&g.protos, "static {s}{s} l{d}({s});\n", .{ if (by_value) "SQ_BY_VALUE " else "", ret, id, ps });
-        const header = g.fmt("static {s}{s} l{d}({s})", .{ g.mine(b), ret, id, ps });
+        const header = g.fmt("SQ_DEF {s}{s} l{d}({s})", .{ g.mine(b), ret, id, ps });
         const named = g.a.create(tir.Body) catch oom();
         named.* = b.*;
         named.name = f.body.name;

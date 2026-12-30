@@ -1,3 +1,5 @@
+/// Tries every order of steps in a small model and finds the shortest way to a mistake.
+
 /// A named move and the state after it.
 pub struct Step(S) { name: str, to: S }
 

@@ -1,3 +1,4 @@
+/// Characters as people see them: clusters, widths, case and normal forms.
 /// Unicode 16.0.0. Extended graphemes, terminal cells, general categories and canonical normalization.
 /// No locale tailoring, compatibility normalization or terminal escape handling.
 /// ```squid

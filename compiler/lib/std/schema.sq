@@ -1,3 +1,4 @@
+/// Checks JSON against a JSON Schema.
 /// JSON Schema draft 2020-12 validation with document-local JSON Pointers.
 ///
 ///     import "std/json"

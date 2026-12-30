@@ -1,3 +1,4 @@
+/// WebSocket client and server.
 /// WebSocket client and server (RFC 6455). Does not offer or accept compression (`permessage-deflate`).
 
 import "std/bytes"

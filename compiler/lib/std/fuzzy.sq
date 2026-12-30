@@ -1,3 +1,4 @@
+/// How alike two words are, and which of many is meant.
 /// Unicode scalar matching: Wagner–Fischer, Lowrance–Wagner and Jaro–Winkler.
 /// With `import "std/fuzzy"`, `let edits = fuzzy.levenshtein("cat","cut")` gives 1.
 /// Case sensitive. No normalization or grapheme segmentation. Edit distances take quadratic time.

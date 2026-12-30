@@ -1,3 +1,4 @@
+/// Exact fractions.
 /// Exact fractions in lowest terms by Euclid's algorithm.
 /// With `import "std/rational"`, `let half = rational.parse("2/4")?` gives 1/2.
 /// Accepts signed decimal integers and ratios only.

@@ -1,3 +1,4 @@
+/// Maps and sets in the order of their keys.
 /// Ordered maps and sets using AVL trees (Adelson-Velsky and Landis).
 /// With `import "std/ordered"`, `let ids = ordered.set<i64>()` creates an empty set.
 /// Point operations take logarithmic time and share unchanged branches.

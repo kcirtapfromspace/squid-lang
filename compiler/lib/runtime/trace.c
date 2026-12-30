@@ -8,6 +8,7 @@
 #endif
 /// A closure is called after the function that it is written in; a trap in it names just that.
 #define SQ_CLOSURE "closure in "
+// native trace
 // Called only on the way out, possibly on a signal stack. No loader calls,
 // allocation or shared scratch space. Keep names, not function pointers:
 // taking their addresses would force even inlined functions into the binary.

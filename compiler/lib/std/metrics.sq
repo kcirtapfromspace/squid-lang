@@ -1,3 +1,4 @@
+/// Counters, gauges and histograms for Prometheus.
 /// Thread-safe Prometheus text metrics.
 ///
 ///     import "std/metrics"

@@ -1,3 +1,4 @@
+/// Whole numbers of any size.
 /// Signed integers with little-endian base 10^9 limbs (Knuth TAOCP 4.3.1, Karatsuba).
 /// With `import "std/bigint"`, `let n = bigint.parse("-123")?` reads a decimal.
 /// Division and right shift truncate toward zero. Variable time. No separators, whitespace or prefixes.
