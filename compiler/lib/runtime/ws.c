@@ -1,6 +1,7 @@
 // link: curl
 #include "squid.h"
 #include <curl/curl.h>
+#include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
