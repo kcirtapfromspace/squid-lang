@@ -67,8 +67,17 @@ pub enum Kind {
 
 pub enum What { hole, param, err }
 
+/// How many types stand inside each other, and how many there are in all.
+struct Size { depth: i64 = 0, parts: i64 = 1 }
+
+/// A type can double with each call of a generic function. What goes through all parts of one would then take for ever.
+const MAX_PARTS = 2000
+
 pub struct Types {
     kinds: Vec(Kind) = Vec.filled(HOLE + 1, Kind.simple)
+    sizes: Vec(Size) = Vec.filled(HOLE + 1, Size { depth: 1 })
+    /// Someone asked for a type with too many parts and got `ERR`. Whoever sees this reports it.
+    too_big: bool = false
     index: HashMap(Kind, i64) = HashMap.new()
 }
 
@@ -76,6 +85,27 @@ pub fn Types.kind(self, ty: i64) -> Kind { self.kinds[ty] }
 
 pub fn Types.get(mut self, k: Kind) !alloc -> i64 {
     if let .some(t) = self.index.get(k) { return t }
+    let size = Size {}
+    match k {
+        .simple => {}
+        .param(_, _, _) => {}
+        .vec(e) => self.add(e, mut size)
+        .map(key, v) => {
+            self.add(key, mut size)
+            self.add(v, mut size)
+        }
+        .adt(_, args) => { for x in args { self.add(x, mut size) } }
+        .func(f) => {
+            self.add(f.ret, mut size)
+            for p in f.params { self.add(p.ty, mut size) }
+        }
+    }
+    if size.parts > MAX_PARTS {
+        self.too_big = true
+        return ERR
+    }
+    size.depth += 1
+    self.sizes.push(size)
     let t = self.kinds.len()
     self.kinds.push(k)
     self.index[k] = t
@@ -113,23 +143,12 @@ pub fn Types.subst(mut self, ty: i64, args: Vec(i64)) !alloc -> i64 {
 }
 
 /// How many types stand inside each other: 3 for `Vec(Option(i64))`.
-pub fn Types.depth(self, ty: i64) -> i64 {
-    1 + match self.kinds[ty] {
-        .simple => 0
-        .param(_, _, _) => 0
-        .vec(e) => self.depth(e)
-        .map(k, v) => max(self.depth(k), self.depth(v))
-        .adt(_, args) => {
-            let most = 0
-            for x in args { most = max(most, self.depth(x)) }
-            most
-        }
-        .func(f) => {
-            let most = self.depth(f.ret)
-            for p in f.params { most = max(most, self.depth(p.ty)) }
-            most
-        }
-    }
+pub fn Types.depth(self, ty: i64) -> i64 { self.sizes[ty].depth }
+
+fn Types.add(self, part: i64, mut size: Size) {
+    let s = self.sizes[part]
+    size.depth = max(size.depth, s.depth)
+    size.parts += s.parts
 }
 
 /// Whether `what` holds for the type or anything it is made of by name.
@@ -152,11 +171,12 @@ pub fn Types.mentions(self, ty: i64, what: What) -> bool {
 
 /// Fills `slots` so that `pattern` becomes `actual` where it can. Mismatches are left for later.
 pub fn Types.infer(self, pattern: i64, actual: i64, mut slots: Vec(i64)) !alloc {
-    if actual == HOLE || actual == ERR { return }
+    if actual == HOLE { return }
     match self.kinds[pattern] {
         .simple => {}
+        // An error has been reported where `actual` comes from. It is better than nothing, so that no other follows.
         .param(_, i, _) => {
-            if i < slots.len() && actual != NEVER && (slots[i] == HOLE || self.mentions(slots[i], .hole) && !self.mentions(actual, .hole)) {
+            if i < slots.len() && actual != NEVER && (slots[i] == HOLE || slots[i] == ERR || actual != ERR && self.mentions(slots[i], .hole) && !self.mentions(actual, .hole)) {
                 slots[i] = actual
             }
         }

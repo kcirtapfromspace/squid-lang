@@ -66,6 +66,8 @@ pub fn all(s: *Sema) !void {
         }
         ensure(s, @intCast(done));
     }
+    // Written out in a signature, or in a function that nobody called.
+    if (s.types.too_big and s.diags.errors == 0) s.diags.err("TYP_TOO_BIG", .{ .file = s.modules[s.root].file, .start = 0, .end = 0 }, "a type here has more than 2,000 parts", .{});
     if (s.diags.errors == 0) constants.cycles(s);
 }
 
@@ -1280,6 +1282,13 @@ const Ctx = struct {
     }
 
     pub fn expr(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
+        const n = c.exprKind(e, want);
+        if (!c.s.types.too_big) return n;
+        c.s.types.too_big = false;
+        return c.fail("TYP_TOO_BIG", e.span, "this needs a type with more than 2,000 parts", .{});
+    }
+
+    fn exprKind(c: *Ctx, e: *const ast.Expr, want: Type) *const Node {
         const s = c.s;
         if (c.in_contract) switch (e.kind) {
             .return_, .try_, .break_, .continue_ => return c.fail("CTR_CONTROL", e.span, "a contract or invariant cannot use `return`, `?`, `break` or `continue`", .{}),

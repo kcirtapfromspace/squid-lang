@@ -162,7 +162,7 @@ pub fn Sema.use_sym(mut self, span: tree.Span, sym: Sym) !alloc {
 }
 
 /// Leaves `s` empty and gives what was in it, so that whoever works on it next has the only copy.
-pub fn take(mut s: Sema) -> Sema {
+pub fn take(mut s: Sema) !alloc -> Sema {
     let out = s
     s = Sema { diags: diag.Diags {}, types: types.Types { kinds: [] }, packages: [], modules: [], root: 0 }
     out
@@ -398,7 +398,8 @@ fn Sema.has_end(mut self, id: i64) !alloc {
     self.inside(own, mut seen, false)
     let k = 0
     while k < seen.order.len() {
-        if self.types.depth(seen.order[k]) > MAX_DEPTH || k > 20000 {
+        if self.types.too_big || self.types.depth(seen.order[k]) > MAX_DEPTH || k > 20000 {
+            self.types.too_big = false
             self.diags.err("TYP_ENDLESS", a.decl.name.span, "`${a.name}` needs ever bigger versions of itself, such as ${self.show_type(seen.order[min(2, k)])}")
             return
         }
@@ -855,7 +856,10 @@ fn Sema.implements(self, ty: i64, number: i64) -> bool {
 
 // ---- text
 
-pub fn Sema.show_type(self, ty: i64) !alloc -> str { "`${self.show_plain(ty)}`" }
+pub fn Sema.show_type(self, ty: i64) !alloc -> str {
+    let text = self.show_plain(ty)
+    if text.len() > 300 { "`${text[..200]}...`" } else { "`${text}`" }
+}
 
 pub fn Sema.show_plain(self, ty: i64) !alloc -> str {
     match self.types.kind(ty) {
