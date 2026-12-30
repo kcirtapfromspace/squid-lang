@@ -93,7 +93,7 @@ the same name in the same block.
 
 - Lengths and indexes are `i64`. Number types never mix by themselves: `x.to_f64()`, `x.to_i64()`,
   `n.to_u8()` stops the program if it does not fit; `n.wrap_u8()` cuts bits off. A literal takes the
-  type that is needed. `7 / 2` is `3`. `+ - *` that overflow stop the program.
+  type that is needed. `7 / 2` is `3`. `+ - *` that overflow stop the program, and `<<` of a signed number.
 - `str` is UTF-8 and cannot be changed in place. Lengths and positions count bytes. `s[a..b]` is a
   piece of it, and either end can be left out. `+` joins; `s += x` is fast in a loop.
   `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,

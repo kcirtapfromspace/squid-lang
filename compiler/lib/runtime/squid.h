@@ -503,20 +503,22 @@ typedef struct {
 } SqMutex;
 
 // ---- arithmetic: checked, with the trap out of the way
+// `<<` on a signed number is a product, and has to fit; on an unsigned one it moves bits, some of them out.
 
 #define SQ_ARITH(T, name)                                                                                                     \
     static inline T sq_add_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_add_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
     static inline T sq_sub_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_sub_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
     static inline T sq_mul_##name(T a, T b, const SqSite *s) { T r; if (SQ_UNLIKELY(__builtin_mul_overflow(a, b, &r))) sq_trap(s, "integer overflow"); return r; } \
-    static inline T sq_shl_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)((uint64_t)a << b); } \
     static inline T sq_shr_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)(a >> b); }
 #define SQ_DIV_S(T, name, min)                                                                                                \
     static inline T sq_div_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); if (SQ_UNLIKELY(b == -1 && a == min)) sq_trap(s, "integer overflow"); return (T)(a / b); } \
     static inline T sq_rem_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); if (b == -1) return 0; return (T)(a % b); } \
-    static inline T sq_neg_##name(T a, const SqSite *s) { if (SQ_UNLIKELY(a == min)) sq_trap(s, "integer overflow"); return (T)-a; }
+    static inline T sq_neg_##name(T a, const SqSite *s) { if (SQ_UNLIKELY(a == min)) sq_trap(s, "integer overflow"); return (T)-a; } \
+    static inline T sq_shl_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); T r = (T)((uint64_t)a << b); if (SQ_UNLIKELY((T)(r >> b) != a)) sq_trap(s, "integer overflow"); return r; }
 #define SQ_DIV_U(T, name)                                                                                                     \
     static inline T sq_div_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); return (T)(a / b); } \
-    static inline T sq_rem_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); return (T)(a % b); }
+    static inline T sq_rem_##name(T a, T b, const SqSite *s) { if (SQ_UNLIKELY(b == 0)) sq_trap(s, "division by zero"); return (T)(a % b); } \
+    static inline T sq_shl_##name(T a, uint64_t b, const SqSite *s) { if (SQ_UNLIKELY(b >= sizeof(T) * 8)) sq_trap(s, "shift out of range"); return (T)((uint64_t)a << b); }
 SQ_ARITH(int8_t, i8) SQ_ARITH(int16_t, i16) SQ_ARITH(int32_t, i32) SQ_ARITH(int64_t, i64)
 SQ_ARITH(uint8_t, u8) SQ_ARITH(uint16_t, u16) SQ_ARITH(uint32_t, u32) SQ_ARITH(uint64_t, u64)
 SQ_DIV_S(int8_t, i8, INT8_MIN) SQ_DIV_S(int16_t, i16, INT16_MIN) SQ_DIV_S(int32_t, i32, INT32_MIN) SQ_DIV_S(int64_t, i64, INT64_MIN)

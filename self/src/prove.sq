@@ -943,7 +943,24 @@ fn Walk.binary(mut self, op: tir.BinOp, a: i64, b: i64, ty: i64, n: tir.Node) !a
                 let r = self.t.app(.shifted, [a, b], .number)
                 return self.typed(r, n.ty)
             }
-            if let .number(x) = self.t.list[a] && let .number(y) = self.t.list[b] && x >= 0 && y >= 0 && y < types.bits(ty) - 1 && x < 1 << types.bits(ty) - 2 - y { return self.t.number(x << y) }
+            if let .number(y) = self.t.list[b] && y >= 0 && y < types.bits(ty) - 1 {
+                if types.is_signed(ty) {
+                    let power = self.t.number(1 << y)
+                    let r = self.t.mul(a, power)
+                    return self.number(r, n, "this may overflow")
+                }
+                if let .number(x) = self.t.list[a] && x >= 0 && x < 1 << types.bits(ty) - 2 - y { return self.t.number(x << y) }
+            }
+            if types.is_signed(ty) {
+                // By an unknown count: 0 always fits, and 1 up to the last bit but one.
+                let one = self.t.number(1)
+                let nothing = self.t.equal(a, zero)
+                let small = self.t.equal(a, one)
+                let last = self.t.number(types.bits(ty) - 1)
+                let room = self.t.below(b, last)
+                let fits = self.t.both(small, room)
+                self.check(self.t.either(nothing, fits), n.span, "this may overflow", false)
+            }
             self.nothing(n.ty)
         }
         _ => self.nothing(n.ty)

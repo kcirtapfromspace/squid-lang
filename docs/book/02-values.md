@@ -30,7 +30,8 @@ fn main() !io !alloc {
 
 Integer division truncates toward zero, so `7 / 2` is `3`. Arithmetic checks for overflow on `+`, `-`, `*`, unary `-`
 on the smallest signed value, and dividing that value by `-1`. Division or remainder by zero, and shifting by a count
-at least as large as the type's width, stop the program as well.
+at least as large as the type's width, stop the program as well. `<<` on a signed number multiplies, so its result has to
+fit too; on `u8` to `u64` it moves bits, and those that leave are gone.
 
 ```squid
 // trap
