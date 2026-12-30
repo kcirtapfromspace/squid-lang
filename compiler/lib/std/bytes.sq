@@ -29,6 +29,21 @@ pub fn from_hex(text: str) !alloc -> Result(Vec(u8)) {
     .ok(out)
 }
 
+/// Appends `n` bytes, each a copy of the one `distance` before it. That is how LZ77 formats repeat what was
+/// there: with `distance` less than `n`, the last `distance` bytes come again and again.
+pub fn copy_back(mut out: Vec(u8), distance: i64, n: i64) !alloc
+    requires distance >= 1 && distance <= out.len() && n >= 0
+    ensures out.len() == old(out).len() + n
+{
+    let from = out.len() - distance
+    let left = n
+    while left > 0 {
+        let k = min(left, out.len() - from)
+        out.extend(out[from..from + k])
+        left -= k
+    }
+}
+
 /// Standard base64 with padding.
 pub fn base64(data: Vec(u8)) !alloc -> str {
     let out = ""
@@ -231,4 +246,25 @@ test "every width in both orders, and joining" {
     assert_eq(concat([1], [2, 3]), [1, 2, 3])
     assert_eq(concat([], []), [])
     assert(starts_with(d, [2, 1]) && starts_with(d, []) && !starts_with(d, [1]) && !starts_with([1], [1, 2]))
+}
+
+test "copies of what was there" {
+    let out = [1.to_u8(), 2, 3]
+    copy_back(mut out, 3, 2)
+    copy_back(mut out, 1, 4)
+    copy_back(mut out, 9, 0)
+    assert_eq(out, [1, 2, 3, 1, 2, 2, 2, 2, 2])
+    for distance in 1..20 {
+        for n in 0..70 {
+            let ours: Vec(u8) = []
+            for i in 0..20 { ours.push(i.to_u8()) }
+            let plain = ours
+            copy_back(mut ours, distance, n)
+            for _ in 0..n {
+                let b = plain[plain.len() - distance]
+                plain.push(b)
+            }
+            assert_eq(ours, plain)
+        }
+    }
 }

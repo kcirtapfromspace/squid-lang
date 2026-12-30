@@ -3127,7 +3127,20 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
     let moves = lib.contains(":move")
     let site_ = lib.contains(":site")
-    let vals = self.extern_args(mut g, args, info, moves)
+    if let .some(part) = part_of(g, info, args) && let .call(id, inner) = part.kind {
+        // `xs.extend(ys[a..b])` copies straight from `ys`, which may be `xs`.
+        let of = g.s.fns[g.s.insts[id].func]
+        let all = args[0..1]
+        all.extend(inner)
+        let params = info.params[0..1]
+        params.extend(of.params)
+        let v = self.extern_args(mut g, all, params, false, true)
+        let to = if part.open_end { "sq_vec_len(${v[1]})" } else { v[3] }
+        let d = g.desc(inst.args[0])
+        let st = self.site(mut g, part.span)
+        return self.result(mut g, n, "sq_vec_extend_part(${v[0]}, ${v[1]}, ${v[2]}, ${to}, ${d}, ${st})")
+    }
+    let vals = self.extern_args(mut g, args, info.params, moves, false)
     if n.open_end {
         let len = if n.ty == types.STR { "sqx_str_len" } else { "sq_vec_len" }
         vals[2] = "${len}(${vals[0]})"
@@ -3156,7 +3169,19 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     self.result(mut g, n, "sqx_${prefix}${name}(${out})")
 }
 
-fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), info: sema.Fn, moves: bool) !alloc !panic -> Vec(str) {
+/// The slice in `xs.extend(ys[a..b])`, where nothing can stop the program between the slice and `xs`.
+fn part_of(g: Gen, info: sema.Fn, args: Vec(tir.Arg)) !alloc -> Option(tir.Node) {
+    if info.module != 0 || info.full_name != "Vec.extend" { return .none }
+    let .call(id, _) = args[1].node.kind else { return .none }
+    let of = g.s.fns[g.s.insts[id].func]
+    if of.module != 0 || of.full_name != "Vec.slice" { return .none }
+    let at = args[0].node
+    while let .field(obj, _) = at.kind { at = obj }
+    match at.kind { .local(_) => .some(args[1].node), _ => .none }
+}
+
+/// `copes`: the function copes with an argument that is also the one it changes.
+fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), params: Vec(sema.Param), moves: bool, copes: bool) !alloc !panic -> Vec(str) {
     let out: Vec(str) = Vec.filled(args.len(), "")
     let places: Vec(Option(Place)) = Vec.filled(args.len(), .none)
     let given: Vec(Val) = Vec.filled(args.len(), Val { code: "", ty: types.UNIT })
@@ -3169,11 +3194,11 @@ fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), info: sema.Fn, move
         }
         let ev = self.expr(mut g, a.node)
         let v = self.steady(mut g, a.node, ev, later)
-        let generic = match g.s.types.kind(info.params[i].ty) { .param(_, _, _) => true, _ => false }
+        let generic = match g.s.types.kind(params[i].ty) { .param(_, _, _) => true, _ => false }
         let is_str = match a.node.kind { .text(_) => true, _ => false }
         if generic && moves {
             v = self.keep(mut g, v)
-        } else if !v.owned && !is_str {
+        } else if !v.owned && !copes && !is_str {
             if let .some(r) = root(a.node) {
                 for x in args {
                     if x.is_mut && root(x.node) == .some(r) {
@@ -3190,7 +3215,7 @@ fn Fun.extern_args(mut self, mut g: Gen, args: Vec(tir.Arg), info: sema.Fn, move
     }
     for i, a in args {
         if places[i].is_some() { continue }
-        let generic = match g.s.types.kind(info.params[i].ty) { .param(_, _, _) => true, _ => false }
+        let generic = match g.s.types.kind(params[i].ty) { .param(_, _, _) => true, _ => false }
         if !generic {
             out[i] = given[i].code
             continue

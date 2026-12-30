@@ -374,6 +374,30 @@ static inline __attribute__((always_inline)) void sq_vec_put(SqVec **v, const vo
 static inline void sq_vec_push(SqVec **v, const void *elem, const SqType *t) { sq_vec_put(v, elem, t, t->size); }
 /// In a program the element is a variable of its type.
 #define sqx_Vec_push(v, elem, t) sq_vec_put(v, elem, t, sizeof *(elem))
+_Noreturn void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len);
+/// `v.extend(more[from..to])` in one step. `more` may be `*v` itself.
+static inline void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
+    int64_t len = sq_vec_len(more), n = to - from;
+    if (SQ_UNLIKELY(from < 0 || to > len || from > to)) sq_trap_slice(site, from, to, len);
+    if (n == 0) return;
+    bool same = more == *v;
+    sq_vec_own(v, n, t);
+    SqVec *x = *v;
+    if (same) more = x;
+    const char *src = more->data + from * t->size;
+    char *dst = x->data + x->len * t->size;
+    if (t->size == 1 && n <= 16 && more->cap - from >= 16 && x->cap - x->len >= 16) {
+        // A few bytes, as in most matches of a packed file: always sixteen, which needs no loop. Those after `n` do not count.
+        char few[16];
+        memcpy(few, src, sizeof few);
+        memcpy(dst, few, sizeof few);
+    } else {
+        memcpy(dst, src, (size_t)n * t->size);
+    }
+    if (t->retain)
+        for (int64_t i = 0; i < n; i++) t->retain(dst + i * t->size);
+    x->len += n;
+}
 static inline void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site) {
     if (SQ_UNLIKELY((uint64_t)i >= (uint64_t)sq_vec_len(v))) sq_trap_index(site, i, sq_vec_len(v));
     return (void *)(v->data + i * size);

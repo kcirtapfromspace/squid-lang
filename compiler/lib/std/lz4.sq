@@ -121,7 +121,7 @@ fn copy_bytes(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
     requires start >= 0 && len >= 0 && start + len <= src.len()
     ensures out.len() == old(out).len() + len
 {
-    for i in 0..len { out.push(src[start + i]) }
+    out.extend(src[start..start + len])
 }
 
 fn compress_slice(src: Vec(u8), start: i64, len: i64) !alloc -> Vec(u8)
@@ -251,13 +251,7 @@ fn decode_block(src: Vec(u8), start: i64, end: i64, dict_base: i64, limit: i64, 
         } else if match_len > avail2 {
             return .err(bad("output exceeds limit"))
         }
-        let copy_from = out.len() - offset
-        for k in 0..match_len
-            invariant copy_from >= 0 && copy_from + k < out.len() && out.len() >= init_out && out.len() <= limit
-        {
-            let b = out[copy_from + k]
-            out.push(b)
-        }
+        bytes.copy_back(mut out, offset, match_len)
     }
     .ok
 }

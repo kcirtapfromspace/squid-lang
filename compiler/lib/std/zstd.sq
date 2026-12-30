@@ -328,10 +328,7 @@ fn decode_block(src: Vec(u8), s: i64, e: i64, fs: i64, win: i64, cap: i64, mut s
         li += lv
         prod += lv
         if off < 1 || off > min(win, out.len() - fs) || mv > cap - prod { return .err(bad("bad match")) }
-        for _ in 0..mv {
-            let b = out[out.len() - off]
-            out.push(b)
-        }
+        bytes.copy_back(mut out, off, mv)
         prod += mv
     }
     if rb.av + (rb.p - rb.s) * 8 != 0 || lits.len() - li > cap - prod { return .err(bad("bad tail")) }

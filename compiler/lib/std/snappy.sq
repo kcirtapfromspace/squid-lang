@@ -12,6 +12,8 @@
 ///         .ok
 ///     }
 
+import "std/bytes"
+
 /// Invalid, truncated, corrupt or unsupported Snappy data.
 pub struct SnappyError { message: str }
 
@@ -45,7 +47,7 @@ fn copy_bytes(mut out: Vec(u8), src: Vec(u8), start: i64, len: i64) !alloc
     requires start >= 0 && len >= 0 && start + len <= src.len()
     ensures out.len() == old(out).len() + len
 {
-    for i in 0..len { out.push(src[start + i]) }
+    out.extend(src[start..start + len])
 }
 
 fn crc32c_table() !alloc -> Vec(u32)
@@ -287,13 +289,7 @@ fn decode_block_into(src: Vec(u8), start: i64, end: i64, max_block: i64, mut out
             }
             if offset < 1 || offset > out.len() - block_start { return .err(bad("invalid copy offset")) }
             if length > target - out.len() { return .err(bad("copy exceeds uncompressed length")) }
-            let copy_from = out.len() - offset
-            for k in 0..length
-                invariant copy_from >= 0 && copy_from + k < out.len() && out.len() >= block_start && out.len() <= target
-            {
-                let b = out[copy_from + k]
-                out.push(b)
-            }
+            bytes.copy_back(mut out, offset, length)
         }
     }
     if out.len() != target { return .err(bad("uncompressed length mismatch")) }

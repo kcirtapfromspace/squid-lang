@@ -2435,7 +2435,17 @@ const Fun = struct {
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;
         const site_ = std.mem.indexOf(u8, lib, ":site") != null;
-        const vals = f.externArgs(args, info, moves);
+        if (f.partOf(info, args)) |part| {
+            // `xs.extend(ys[a..b])` copies straight from `ys`, which may be `xs`.
+            const slice = part.kind.call;
+            const of = g.s.fns.items[g.s.insts.items[slice.inst].fn_];
+            const all = std.mem.concat(g.a, tir.Arg, &.{ args[0..1], slice.args }) catch oom();
+            const params = std.mem.concat(g.a, sema.Param, &.{ info.params[0..1], of.params }) catch oom();
+            const v = f.externArgs(all, params, false, true);
+            const to = if (part.open_end) g.fmt("sq_vec_len({s})", .{v[1]}) else v[3];
+            return f.result(n, g.fmt("sq_vec_extend_part({s}, {s}, {s}, {s}, {s}, {s})", .{ v[0], v[1], v[2], to, g.desc(in.args[0]), f.site(part.span) }));
+        }
+        const vals = f.externArgs(args, info.params, moves, false);
         const generic_ret = g.s.types.kind(info.ret) == .param;
         for (vals, 0..) |code, i| {
             const value = if (n.open_end and i == 2) g.fmt("{s}({s})", .{ if (n.ty == .str) "sqx_str_len" else "sq_vec_len", vals[0] }) else code;
@@ -2459,7 +2469,19 @@ const Fun = struct {
         return f.result(n, g.fmt("sqx_{s}{s}({s})", .{ prefix, name, out.items }));
     }
 
-    fn externArgs(f: *Fun, args: []const tir.Arg, info: sema.Fn, moves: bool) []const []const u8 {
+    /// The slice in `xs.extend(ys[a..b])`, where nothing can stop the program between the slice and `xs`.
+    fn partOf(f: *Fun, info: sema.Fn, args: []const tir.Arg) ?*const Node {
+        const s = f.g.s;
+        if (info.module != 0 or !std.mem.eql(u8, info.full_name, "Vec.extend") or args[1].node.kind != .call) return null;
+        const of = s.fns.items[s.insts.items[args[1].node.kind.call.inst].fn_];
+        if (of.module != 0 or !std.mem.eql(u8, of.full_name, "Vec.slice")) return null;
+        var at = args[0].node;
+        while (at.kind == .field) at = at.kind.field.obj;
+        return if (at.kind == .local) args[1].node else null;
+    }
+
+    /// `copes`: the function copes with an argument that is also the one it changes.
+    fn externArgs(f: *Fun, args: []const tir.Arg, params: []const sema.Param, moves: bool, copes: bool) []const []const u8 {
         const g = f.g;
         const out = g.a.alloc([]const u8, args.len) catch oom();
         const places = g.a.alloc(?*const Place, args.len) catch oom();
@@ -2473,8 +2495,8 @@ const Fun = struct {
                 continue;
             }
             var v = f.steady(a.node, f.expr(a.node), later);
-            const generic = g.s.types.kind(info.params[i].ty) == .param;
-            if (generic and moves) v = f.keep(v) else if (!v.owned and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
+            const generic = g.s.types.kind(params[i].ty) == .param;
+            if (generic and moves) v = f.keep(v) else if (!v.owned and !copes and a.node.kind != .str) if (root(a.node)) |r| for (args) |x| {
                 if (x.is_mut and root(x.node) == r) {
                     v = f.keep(v);
                     break;
@@ -2487,7 +2509,7 @@ const Fun = struct {
         };
         for (args, 0..) |a, i| {
             if (places[i] != null) continue;
-            if (g.s.types.kind(info.params[i].ty) != .param) {
+            if (g.s.types.kind(params[i].ty) != .param) {
                 out[i] = given[i].code;
                 continue;
             }

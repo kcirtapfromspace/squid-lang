@@ -1108,13 +1108,13 @@ static void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t) {
         for (int64_t i = 0; i < n; i++) t->retain(at + i * t->size);
     (*v)->len += n;
 }
+void sq_trap_slice(const SqSite *site, int64_t from, int64_t to, int64_t len) {
+    char m[112];
+    snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, len);
+    sq_trap(site, m);
+}
 static SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site) {
-    int64_t n = sq_vec_len(v);
-    if (from < 0 || to > n || from > to) {
-        char m[112];
-        snprintf(m, sizeof m, "the slice %" PRId64 "..%" PRId64 " is out of range; the length is %" PRId64, from, to, n);
-        sq_trap(site, m);
-    }
+    if (from < 0 || to > sq_vec_len(v) || from > to) sq_trap_slice(site, from, to, sq_vec_len(v));
     SqVec *r = sq_vec_with(to - from, t);
     if (!r) return 0;
     memcpy(r->data, v->data + from * t->size, (size_t)(to - from) * t->size);

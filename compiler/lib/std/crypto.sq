@@ -3,10 +3,10 @@
 /// ChaCha20-Poly1305 and XChaCha20-Poly1305 (RFC 8439),
 /// X25519 (RFC 7748), Ed25519 (RFC 8032), HKDF-SHA256 (RFC 5869),
 /// PBKDF2-HMAC-SHA256 (RFC 8018) and Argon2id (RFC 9106).
-/// No branch or index depends on secrets (Argon2id follows RFC 9106 indexing);
-/// digests compare in constant time; wrong key/nonce lengths error. AES is
-/// omitted (table timing leaks); Ed25519ctx/ph, Argon2d/i, X448 and Ed448 are
-/// not supported.
+/// No branch or index in this source depends on secrets (Argon2id follows RFC 9106 indexing);
+/// what the C compiler makes of it is not checked. Digests compare in constant time; wrong
+/// key/nonce lengths error. Keys stay in memory until it is used again: nothing wipes them.
+/// AES is omitted (table timing leaks); Ed25519ctx/ph, Argon2d/i, X448 and Ed448 are not supported.
 ///
 ///     import "std/crypto"
 ///     fn main() !alloc !rand -> Result(unit) {
@@ -216,6 +216,7 @@ fn fe_pow(z: Vec(i64), inv: bool) !alloc -> Vec(i64) requires z.len() == 16 {
 }
 
 /// Computes an X25519 shared secret (RFC 7748) from 32-byte `secret` and 32-byte `peer_public`.
+/// A `peer_public` for which every secret gives zero is an error: whoever sends it knows the result.
 pub fn x25519(secret: Vec(u8), peer_public: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) {
     if secret.len() != 32 || peer_public.len() != 32 { return .err(bad("X25519 keys must be 32 bytes")) }
     let k = clamp32(secret)
@@ -238,7 +239,9 @@ pub fn x25519(secret: Vec(u8), peer_public: Vec(u8)) !alloc -> Result(Vec(u8), C
         p3 = [fe_sq(fe_op(da, cb, 1)), fe_mul(x1, fe_sq(fe_op(da, cb, -1)))]
     }
     for j in 0..2 { fe_cswap(mut p2[j], mut p3[j], swap) }
-    .ok(fe_pack(fe_mul(p2[0], fe_pow(p2[1], true))))
+    let shared = fe_pack(fe_mul(p2[0], fe_pow(p2[1], true)))
+    if hash.constant_time_eq(shared, Vec.filled(32, 0.to_u8())) { return .err(bad("this X25519 public key gives no shared secret")) }
+    .ok(shared)
 }
 /// Derives the 32-byte X25519 public key from a 32-byte `secret`.
 pub fn x25519_public(secret: Vec(u8)) !alloc -> Result(Vec(u8), CryptoError) { x25519(secret, bytes.concat([9], Vec.filled(31, 0.to_u8()))) }
@@ -519,4 +522,13 @@ test "RFC 8439, 7748, 8032, 5869, 6070 and 9106 vectors" {
     assert_eq(bytes.hex(pbkdf2_sha256("password".bytes(), "salt".bytes(), 2, 32)?), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
     assert_eq(bytes.hex(argon2id(Vec.filled(32, 1), Vec.filled(16, 2), Argon2Options { time_cost: 3, memory_kib: 32, parallelism: 4, out_len: 32, secret: Vec.filled(8, 3), ad: Vec.filled(12, 4) })?), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
     assert(nonce(12)?.len() == 12 && nonce(0).is_err() && chacha20_poly1305_encrypt([1], [1], [], []).is_err() && x25519([1], ep1).is_err())
+}
+
+test "public keys that give no secret are refused" {
+    let secret = Vec.filled(32, 7.to_u8())
+    // 0, 1 and p - 1: points of small order.
+    let near = Vec.filled(32, 255.to_u8())
+    near[0] = 236
+    near[31] = 127
+    for point in [Vec.filled(32, 0.to_u8()), bytes.concat([1], Vec.filled(31, 0.to_u8())), near] { assert(x25519(secret, point).is_err()) }
 }

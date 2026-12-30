@@ -316,10 +316,7 @@ fn decode_lzma2(d: Vec(u8), mut p: i64, end: i64, dict_sz: i64, max_out: i64, mu
                 let avail = min(dict_sz, out.len() - dict_start)
                 if rep0 < 0 || rep0 >= avail || mlen > chunk_target - out.len() { return .err(bad("invalid LZMA match")) }
                 let dist = rep0 + 1
-                for _ in 0..mlen {
-                    let b = out[out.len() - dist]
-                    out.push(b)
-                }
+                bytes.copy_back(mut out, dist, mlen)
             }
         }
         rc.norm()?
