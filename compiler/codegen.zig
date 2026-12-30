@@ -50,6 +50,11 @@ pub fn generate(s: *Sema, options: Options) Output {
     return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
 }
 
+/// Whether a C type is passed as a copy in memory.
+fn isStruct(c: []const u8) bool {
+    return std.mem.startsWith(u8, c, "T") or std.mem.eql(u8, c, "SqStr") or std.mem.eql(u8, c, "SqFn");
+}
+
 const Gen = struct {
     s: *Sema,
     a: std.mem.Allocator,
@@ -581,11 +586,14 @@ const Gen = struct {
         const in = g.s.insts.items[id];
         const f = g.s.fns.items[in.fn_];
         var ps: Buf = .empty;
+        var by_value = false;
         for (f.params, 0..) |p, i| {
             if (i > 0) g.put(&ps, ", ", .{});
-            g.put(&ps, "{s}{s}", .{ g.cType(g.s.types.subst(p.ty, in.args)), if (p.is_mut) " *" else "" });
+            const c = g.cType(g.s.types.subst(p.ty, in.args));
+            g.put(&ps, "{s}{s}", .{ c, if (p.is_mut) " *" else "" });
+            if (!p.is_mut and isStruct(c)) by_value = true;
         }
-        g.put(&g.protos, "static {s}{s} {s}({s});\n", .{ if (f.ret == .never) "_Noreturn " else "", g.retType(g.s.types.subst(f.ret, in.args)), name, if (ps.items.len == 0) "void" else ps.items });
+        g.put(&g.protos, "static {s}{s}{s} {s}({s});\n", .{ if (by_value) "SQ_BY_VALUE " else "", if (f.ret == .never) "_Noreturn " else "", g.retType(g.s.types.subst(f.ret, in.args)), name, if (ps.items.len == 0) "void" else ps.items });
         return name;
     }
 
@@ -2468,7 +2476,11 @@ const Fun = struct {
         g.n_lambdas += 1;
         const ps = g.paramList(b, "SqEnv *e");
         const ret = g.retType(b.ret);
-        g.put(&g.protos, "static {s} l{d}({s});\n", .{ ret, id, ps });
+        var by_value = false;
+        for (b.params) |p| if (b.locals[p].kind != .param_mut and isStruct(g.cType(b.locals[p].ty))) {
+            by_value = true;
+        };
+        g.put(&g.protos, "static {s}{s} l{d}({s});\n", .{ if (by_value) "SQ_BY_VALUE " else "", ret, id, ps });
         const header = g.fmt("static {s}{s} l{d}({s})", .{ g.mine(b), ret, id, ps });
         const named = g.a.create(tir.Body) catch oom();
         named.* = b.*;

@@ -87,6 +87,9 @@ struct Gen {
 
 // ---- types
 
+/// Whether a C type is passed as a copy in memory.
+fn is_struct(c: str) -> bool { c.starts_with("T") || c == "SqStr" || c == "SqFn" }
+
 fn Gen.c_type(mut self, t: i64) !alloc !panic -> str {
     match self.s.types.kind(t) {
         .simple => {
@@ -702,17 +705,19 @@ fn Gen.function(mut self, id: i64) !alloc !panic -> str {
     let inst = self.s.insts[id]
     let f = self.s.fns[inst.func]
     let ps = ""
+    let by_value = ""
     for i, p in f.params {
         if i > 0 { ps += ", " }
         let pt = self.s.types.subst(p.ty, inst.args)
         let pc = self.c_type(pt)
         ps += "${pc}${if p.is_mut { " *" } else { "" }}"
+        if !p.is_mut && is_struct(pc) { by_value = "SQ_BY_VALUE " }
     }
     let noreturn = if f.ret == types.NEVER { "_Noreturn " } else { "" }
     let rt = self.s.types.subst(f.ret, inst.args)
     let rc = self.ret_type(rt)
     let params = if ps.is_empty() { "void" } else { ps }
-    self.protos += "static ${noreturn}${rc} ${name}(${params});\n"
+    self.protos += "static ${by_value}${noreturn}${rc} ${name}(${params});\n"
     name
 }
 
@@ -3172,7 +3177,9 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     g.n_lambdas += 1
     let ps = g.param_list(b, "SqEnv *e")
     let ret = g.ret_type(b.ret)
-    g.protos += "static ${ret} l${id}(${ps});\n"
+    let by_value = ""
+    for p in b.params { if b.locals[p].kind != .param_mut && is_struct(g.c_type(b.locals[p].ty)) { by_value = "SQ_BY_VALUE " } }
+    g.protos += "static ${by_value}${ret} l${id}(${ps});\n"
     let header = "static ${g.mine(b)}${ret} l${id}(${ps})"
     let named = b
     named.name = self.body.name

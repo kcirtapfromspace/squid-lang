@@ -83,6 +83,14 @@ static void sq_count_free(void *p) {
 #define SQ_LIKELY(x) __builtin_expect(!!(x), 1)
 #define SQ_COLD __attribute__((cold, noinline))
 #define SQ_UNUSED __attribute__((unused))
+// A function that gets a struct by value. Clang (18 to 20 at least) notes that it only reads the struct, then makes a
+// loop of its last call to itself, which writes the next one there. Put into its caller, that changes the caller's own.
+// So on x86-64 and in WebAssembly. Clang only heeds this on a function's first declaration.
+#ifdef __clang__
+#define SQ_BY_VALUE __attribute__((disable_tail_calls))
+#else
+#define SQ_BY_VALUE
+#endif
 
 // ---- heap objects
 
