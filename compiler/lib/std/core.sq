@@ -678,17 +678,19 @@ pub extern fn HashMap.contains<K: Hash, V>(self: HashMap(K, V), key: K) -> bool 
 
 /// `map.get(key) ?? 0`. `map[key]` traps when the key is missing.
 pub fn HashMap.get<K: Hash, V>(self: HashMap(K, V), key: K) -> Option(V) {
-    if self.contains(key) { .some(self[key]) } else { .none }
+    let slot = self._slot(key)
+    if slot < 0 { .none } else { .some(self._value(slot)) }
 }
 
 /// Takes out a key. The last one added takes its place in the order.
 pub fn HashMap.remove<K: Hash, V>(mut self: HashMap(K, V), key: K) !alloc -> Option(V) {
-    let out: Vec(V) = []
-    self._remove(key, mut out)
-    out.pop()
+    let slot = self._slot(key)
+    if slot < 0 { .none } else { .some(self._take(slot)) }
 }
 
-extern fn HashMap._remove<K: Hash, V>(mut self: HashMap(K, V), key: K, mut out: Vec(V)) !alloc from "squid"
+extern fn HashMap._slot<K: Hash, V>(self: HashMap(K, V), key: K) -> i64 from "squid"
+extern fn HashMap._value<K: Hash, V>(self: HashMap(K, V), slot: i64) -> V from "squid"
+extern fn HashMap._take<K: Hash, V>(mut self: HashMap(K, V), slot: i64) !alloc -> V from "squid"
 
 pub extern fn HashMap.clear<K: Hash, V>(mut self: HashMap(K, V)) from "squid"
 

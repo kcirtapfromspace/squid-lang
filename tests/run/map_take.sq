@@ -1,0 +1,35 @@
+struct Wide { a: str, b: str, c: str, d: str }
+struct Key { x: Wide, y: Wide, z: Wide, id: i64 }
+
+fn main() !alloc !io !panic {
+    let m: HashMap(str, Vec(str)) = HashMap.new()
+    assert_eq(m.remove("absent"), .none)
+    for i in 0..513 { m["key${i}"] = ["value${i}"] }
+    let old = m
+    let kept = m.get("key3")
+    assert_eq(m.remove("key3"), kept)
+    assert_eq(m.keys()[3], "key512")
+    assert_eq(m.remove("key3"), .none)
+    assert_eq(old.len(), 513)
+    assert_eq(old["key3"], ["value3"])
+    for i in 0..513 {
+        if i == 3 { continue }
+        assert_eq(m.remove("key${i}"), .some(["value${i}"]))
+    }
+    assert(m.is_empty())
+    let other: HashMap(u64, Option(str)) = HashMap.new()
+    other[42] = .none
+    assert_eq(other.remove(42), .some(.none))
+    assert_eq(other.get(42), .none)
+    let lists: HashMap(Vec(str), str) = HashMap.new()
+    lists[["a", "b"]] = "one"
+    lists[["b"]] = "two"
+    assert_eq(lists.remove(["a", "b"]), .some("one"))
+    let w = Wide { a: "a".repeat(4), b: "b", c: "c", d: "d" }
+    let large: HashMap(Key, str) = HashMap.new()
+    for i in 0..3 { large[Key { x: w, y: w, z: w, id: i }] = "item${i}" }
+    for i in 0..3 {
+        assert_eq(large.remove(Key { x: w, y: w, z: w, id: i }), .some("item${i}"))
+    }
+    print(lists.get(["b"]) ?? "missing")
+}

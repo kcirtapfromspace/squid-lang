@@ -524,22 +524,26 @@ typedef struct {
 } SqMap;
 
 void sq_map_free(void *m, const SqType *k);
-/// The entry's number, or -1. `pure`, so that asking twice in a row looks once.
-__attribute__((pure)) int64_t sq_map_find_str(const SqMap *m, const SqStr *key);
-__attribute__((pure)) int64_t sq_map_find_64(const SqMap *m, const uint64_t *key);
-__attribute__((pure)) int64_t sq_map_find_any(const SqMap *m, const void *key, const SqType *k);
-static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+// A slot, or -1 for an empty map. The slot itself may be empty on a miss.
+__attribute__((pure)) int64_t sq_map_slot_str(const SqMap *m, const SqStr *key);
+__attribute__((pure)) int64_t sq_map_slot_64(const SqMap *m, const uint64_t *key);
+__attribute__((pure)) int64_t sq_map_slot_any(const SqMap *m, const void *key, const SqType *k);
+static inline int64_t sq_map_lookup(const SqMap *m, const void *key, const SqType *k) {
     if (!m || m->len == 0) return -1;
-    if (k->kind == SQ_STR) return sq_map_find_str(m, key);
-    if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_find_64(m, key);
-    return sq_map_find_any(m, key, k);
+    if (k->kind == SQ_STR) return sq_map_slot_str(m, key);
+    if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_slot_64(m, key);
+    return sq_map_slot_any(m, key, k);
 }
-/// Takes over key and value.
+static inline int64_t sq_map_entry(const SqMap *m, int64_t s) { return (int64_t)(uint32_t)m->index[s] - 1; }
+static inline int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k) {
+    int64_t s = sq_map_lookup(m, key, k);
+    return s < 0 ? -1 : sq_map_entry(m, s);
+}
+
 int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint);
 uint64_t sq_decimal_product(uint64_t m, int scale);
 void sq_map_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
 void sq_map_replace(void *at, void *value, const SqType *v);
-bool sq_map_remove(SqMap **m, const void *key, void *out, const SqType *k, const SqType *v);
 void sq_map_own(SqMap **m, const SqType *k, const SqType *v);
 
 static inline int64_t sq_map_len(const SqMap *m) { return m ? m->len : 0; }

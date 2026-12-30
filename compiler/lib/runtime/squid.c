@@ -1229,7 +1229,7 @@ static void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t) {
     sq_block_free(*v, sizeof(SqVec) + (size_t)(*v)->cap * t->size);
     *v = r;
 }
-static bool sqx__plain(SqVec *all SQ_UNUSED, const SqType *t) { return !t->retain && t->size <= 32; }
+static bool sqx__plain(SqVec *all SQ_UNUSED, const SqType *t) { return !t->retain && t->size <= 64; }
 static void sqx__exchange(SqVec **a, SqVec **b, const SqType *t SQ_UNUSED) {
     SqVec *x = *a;
     *a = *b;
@@ -1334,7 +1334,7 @@ static void sqx_Vec_sort(SqVec **v, const SqType *t) {
 
 // ---- HashMap
 
-static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
+static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v, const SqMap *old) {
     if (cap > INT32_MAX / 2) sq_trap(sq_site, "a `HashMap` holds a billion entries at most");
     uint32_t va = (k->size + 7) & ~7u, stride = (va + v->size + 7) & ~7u;
     if (SQ_UNLIKELY(cap < 0 || (uint64_t)cap > (SIZE_MAX - sizeof(SqMap)) / stride)) sq_trap(sq_site, "out of memory");
@@ -1349,7 +1349,8 @@ static SqMap *sq_map_with(int64_t cap, const SqType *k, const SqType *v) {
     while (slots * 3 < cap * 4) slots *= 2;
     m->mask = slots - 1;
     m->index = sq_alloc_n(slots, 8);
-    memset(m->index, 0, (size_t)slots * 8);
+    if (old && old->mask == m->mask) memcpy(m->index, old->index, (size_t)slots * 8);
+    else memset(m->index, 0, (size_t)slots * 8);
     return m;
 }
 void sq_map_free(void *p, const SqType *k) {
@@ -1362,7 +1363,7 @@ void sq_map_free(void *p, const SqType *k) {
     free(m->index);
     free(m);
 }
-static inline uint32_t sq_map_hash(const void *key, const SqType *k) {
+static inline __attribute__((always_inline)) uint32_t sq_map_hash(const void *key, const SqType *k) {
     if (k->kind == SQ_STR) return (uint32_t)sq_hash_text(((const SqStr *)key)->ptr, (size_t)((const SqStr *)key)->len, sq_seed);
     if (k->kind == SQ_I64 || k->kind == SQ_U64) return (uint32_t)sq_hash_u64(*(const uint64_t *)key, sq_seed);
     return (uint32_t)k->hash(key, sq_seed);
@@ -1382,20 +1383,18 @@ static inline __attribute__((always_inline)) int64_t sq_map_slot(const SqMap *m,
         if (x >> 32 == h && sq_map_same(sq_map_key(m, (int64_t)(uint32_t)x - 1), key, k)) break;
     return s;
 }
-static inline int64_t sq_map_entry(const SqMap *m, int64_t s) { return (int64_t)(uint32_t)m->index[s] - 1; }
-int64_t sq_map_find_str(const SqMap *m, const SqStr *key) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, &sq_t_str), &sq_t_str)); }
-int64_t sq_map_find_64(const SqMap *m, const uint64_t *key) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, &sq_t_u64), &sq_t_u64)); }
-int64_t sq_map_find_any(const SqMap *m, const void *key, const SqType *k) { return sq_map_entry(m, sq_map_slot(m, key, sq_map_hash(key, k), k)); }
-static inline int64_t sq_map_place(const SqMap *m, const void *key, uint32_t h, const SqType *k) {
+int64_t sq_map_slot_str(const SqMap *m, const SqStr *key) { return sq_map_slot(m, key, sq_map_hash(key, &sq_t_str), &sq_t_str); }
+int64_t sq_map_slot_64(const SqMap *m, const uint64_t *key) { return sq_map_slot(m, key, sq_map_hash(key, &sq_t_u64), &sq_t_u64); }
+int64_t sq_map_slot_any(const SqMap *m, const void *key, const SqType *k) { return sq_map_slot(m, key, sq_map_hash(key, k), k); }
+static inline __attribute__((always_inline)) int64_t sq_map_place(const SqMap *m, const void *key, uint32_t h, const SqType *k) {
     if (k->kind == SQ_STR) return sq_map_slot(m, key, h, &sq_t_str);
     if (k->kind == SQ_I64 || k->kind == SQ_U64) return sq_map_slot(m, key, h, &sq_t_u64);
     return sq_map_slot(m, key, h, k);
 }
 static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *v) {
-    SqMap *m = *mp, *r = sq_map_with(cap, k, v);
+    SqMap *m = *mp, *r = sq_map_with(cap, k, v, m);
     r->len = m->len;
-    if (r->mask == m->mask) memcpy(r->index, m->index, (size_t)(m->mask + 1) * 8);
-    else
+    if (r->mask != m->mask)
         for (int64_t i = 0; i <= m->mask; i++) {
             uint64_t x = m->index[i];
             if (!x) continue;
@@ -1409,9 +1408,13 @@ static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *
         free(m);
     } else {
         sq_profile_note(SQ_COPY, m->len * m->stride, 1 << 16);
-        for (int64_t i = 0; i < r->len; i++) {
-            sq_retain_as(k, sq_map_key(r, i));
-            sq_retain_as(v, sq_map_value(r, i));
+        if (k->kind == SQ_STR && !v->retain) {
+            for (int64_t i = 0; i < r->len; i++) sq_str_retain(*(SqStr *)sq_map_key(r, i));
+        } else if (k->retain || v->retain) {
+            for (int64_t i = 0; i < r->len; i++) {
+                sq_retain_as(k, sq_map_key(r, i));
+                sq_retain_as(v, sq_map_value(r, i));
+            }
         }
         sq_map_drop(m, k, v);
     }
@@ -1420,7 +1423,7 @@ static void sq_map_room(SqMap **mp, int64_t cap, const SqType *k, const SqType *
 // Building a fresh, uniquely owned map. Keep the first key and reserve
 // a zeroed value for later decoding. Bound the hint for repeated keys.
 int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType *v, int64_t hint) {
-    if (!*mp) *mp = sq_map_with(hint < 1024 ? hint : 1024, k, v);
+    if (!*mp) *mp = sq_map_with(hint < 1024 ? hint : 1024, k, v, NULL);
     SqMap *m = *mp;
     uint32_t h = sq_map_hash(key, k);
     int64_t s = sq_map_place(m, key, h, k), i = sq_map_entry(m, s);
@@ -1428,7 +1431,8 @@ int64_t sq_map_get_or_zero(SqMap **mp, void *key, const SqType *k, const SqType 
     if (m->len == m->cap) {
         sq_map_room(mp, m->cap * 2, k, v);
         m = *mp;
-        s = sq_map_place(m, key, h, k);
+        s = h & m->mask;
+        while (m->index[s]) s = (s + 1) & m->mask;
     }
     i = m->len++;
     sq_retain_as(k, key);
@@ -1455,7 +1459,7 @@ void sq_map_replace(void *at, void *value, const SqType *v) {
     if (o != old) free(o);
 }
 void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const SqType *v) {
-    if (!*mp) *mp = sq_map_with(8, k, v);
+    if (!*mp) *mp = sq_map_with(8, k, v, NULL);
     else if (!sq_unique(&(*mp)->h)) sq_map_room(mp, (*mp)->len == (*mp)->cap ? (*mp)->cap * 2 : (*mp)->cap, k, v);
     SqMap *m = *mp;
     uint32_t h = sq_map_hash(key, k);
@@ -1479,13 +1483,20 @@ void sq_map_insert(SqMap **mp, void *key, void *value, const SqType *k, const Sq
     sq_move(sq_map_value(m, m->len), value, v->size);
     m->index[s] = (uint64_t)h << 32 | (uint64_t)++m->len;
 }
-bool sq_map_remove(SqMap **mp, const void *key, void *out, const SqType *k, const SqType *v) {
-    if (sq_map_find(*mp, key, k) < 0) return false;
+// Only core uses slots, immediately after lookup. A same-capacity copy preserves the index.
+static inline int64_t sqx_HashMap__slot(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) {
+    int64_t s = sq_map_lookup(m, key, k);
+    return s >= 0 && m->index[s] ? s : -1;
+}
+static void sqx_HashMap__value(void *out, SqMap *m, int64_t s, const SqType *k SQ_UNUSED, const SqType *v) {
+    sq_move(out, sq_map_value(m, sq_map_entry(m, s)), v->size);
+    sq_retain_as(v, out);
+}
+static void sqx_HashMap__take(void *out, SqMap **mp, int64_t s, const SqType *k, const SqType *v) {
     sq_map_own(mp, k, v);
     SqMap *m = *mp;
-    int64_t s = sq_map_place(m, key, sq_map_hash(key, k), k);
     int64_t i = sq_map_entry(m, s), last = m->len - 1;
-    memcpy(out, sq_map_value(m, i), v->size);
+    sq_move(out, sq_map_value(m, i), v->size);
     // The last entry moves into the gap, so its slot has to name the new place.
     if (i != last) {
         int64_t q = sq_map_hash(sq_map_key(m, last), k) & m->mask;
@@ -1502,14 +1513,29 @@ bool sq_map_remove(SqMap **mp, const void *key, void *out, const SqType *k, cons
         }
     }
     m->index[hole] = 0;
-    char dead[256];
-    char *d = k->size <= sizeof dead ? dead : sq_alloc(k->size);
-    memcpy(d, sq_map_key(m, i), k->size);
+    // Finish the move before dropping the key, which can reach this map again.
+    // A large key stays in the vacated entry. Pin the map until the drop returns.
+    _Alignas(16) char dead[256];
+    if (k->drop && k->size > sizeof dead) {
+        char *a = sq_map_key(m, i), *b = sq_map_key(m, last);
+        if (i != last) {
+            for (uint32_t j = 0; j < k->size; j++) {
+                char x = a[j];
+                a[j] = b[j];
+                b[j] = x;
+            }
+            sq_move(sq_map_value(m, i), sq_map_value(m, last), v->size);
+        }
+        m->len--;
+        sq_retain(&m->h);
+        sq_drop_as(k, b);
+        sq_map_drop(m, k, v);
+        return;
+    }
+    if (k->drop) sq_move(dead, sq_map_key(m, i), k->size);
     if (i != last) memcpy(sq_map_key(m, i), sq_map_key(m, last), m->stride);
     m->len--;
-    sq_drop_as(k, d);
-    if (d != dead) free(d);
-    return true;
+    sq_drop_as(k, dead);
 }
 static bool sq_map_eq(const SqMap *a, const SqMap *b, const SqType *k, const SqType *v) {
     if (sq_map_len(a) != sq_map_len(b)) return false;
@@ -1523,10 +1549,6 @@ static inline SqMap *sqx_HashMap_new(const SqType *k SQ_UNUSED, const SqType *v 
 static inline int64_t sqx_HashMap_len(SqMap *m, const SqType *k SQ_UNUSED, const SqType *v SQ_UNUSED) { return sq_map_len(m); }
 static inline void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v) { sq_map_insert(m, key, value, k, v); }
 static inline bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v SQ_UNUSED) { return sq_map_find(m, key, k) >= 0; }
-static void sqx_HashMap__remove(SqMap **m, const void *key, SqVec **out, const SqType *k, const SqType *v) {
-    sq_vec_own(out, 1, v);
-    if (sq_map_remove(m, key, (*out)->data + (*out)->len * v->size, k, v)) (*out)->len++;
-}
 static void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v) {
     SqMap *old = *m;
     *m = 0;
