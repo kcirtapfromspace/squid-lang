@@ -1,8 +1,4 @@
-/// TrueType fonts: which glyph, how wide, and its outline.
-/// TrueType outlines per OpenType 1.9 (sfnt, cmap, hmtx, kern, loca, glyf).
-/// Unicode cmap formats 4 and 12, horizontal version 0 kern pairs, default
-/// variable-font instance. No shaping, GPOS, hinting, CFF, TTC or point-attached
-/// composites. Tables are checked on use. Files up to 32 MiB.
+/// Measure and draw text with TrueType fonts.
 /// ```squid
 /// import "std/font"
 /// import "std/fs"
@@ -12,6 +8,9 @@
 ///     .ok
 /// }
 /// ```
+///
+/// Reads up to 32 MiB, Unicode cmap 4 and 12, and horizontal pair advances.
+/// Uses the default variable instance. No shaping, hinting, CFF or point-attached composites.
 
 //! OpenType with quadratic outlines.
 import "std/bytes"
@@ -28,6 +27,7 @@ fn bad() -> FontError { FontError { message: "invalid or unsupported TrueType fo
 /// A face with horizontal metrics in font units.
 pub struct Face {
     units: i64, ascent: i64, descent: i64
+    _names: Vec(u8), _gpos: Vec(u8), _lookups: Vec(Vec(i64))
     _count: i64, _metrics: i64, _cmap: Vec(u8), _hmtx: Vec(u8)
     _offsets: Vec(i64), _glyf: Vec(u8), _pairs: HashMap(i64, i64)
 }
@@ -118,16 +118,156 @@ fn kerning(b: Vec(u8)) !alloc -> Option(HashMap(i64, i64)) {
     .some(pairs)
 }
 
-fn load(data: Vec(u8)) !alloc -> Option(Face) {
+// Coverage and class definitions share sorted ranges but differ in their defaults.
+fn group(b: Vec(u8), p: i64, g: i64, coverage: bool) -> Option(i64) {
+    let fmt = u(b, p)?
+    let n = u(b, p + 2)?
+    if fmt == 1 && !coverage {
+        if g < n || g - n >= u(b, p + 4)? { return .some(0) }
+        return u(b, p + 6 + 2 * (g - n))
+    }
+    if fmt != 1 && fmt != 2 { return .none }
+    let lo = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let j = p + 4 + m * (if fmt == 1 { 2 } else { 6 })
+        let start = u(b, j)?
+        let end = if fmt == 1 { start } else { u(b, j + 2)? }
+        if g < start { hi = m }
+        else if g > end { lo = m + 1 }
+        else if fmt == 1 { return .some(m) }
+        else { return .some(u(b, j + 4)? + (if coverage { g - start } else { 0 })) }
+    }
+    if coverage { .none } else { .some(0) }
+}
+
+fn record_size(mask: i64) -> Option(i64) {
+    if mask > 255 { return .none }
+    let n = 0
+    for i in 0..8 { n += 2 * ((mask >> i) & 1) }
+    .some(n)
+}
+
+fn pair(b: Vec(u8), p: i64, left: i64, right: i64) -> Option(i64) {
+    let index = group(b, p + u(b, p + 2)?, left, true)?
+    let m = u(b, p + 4)?
+    let size = record_size(m)? + record_size(u(b, p + 6)?)?
+    let at = 0
+    match u(b, p)? {
+        1 => {
+            if index >= u(b, p + 8)? { return .none }
+            let set = p + u(b, p + 10 + index * 2)?
+            let lo = 0
+            let hi = u(b, set)?
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                let j = set + 2 + mid * (2 + size)
+                let other = u(b, j)?
+                if other < right { lo = mid + 1 } else if other > right { hi = mid }
+                else { at = j + 2
+                    break }
+            }
+            if at == 0 { return .none }
+        }
+        2 => {
+            let a = group(b, p + u(b, p + 8)?, left, false)?
+            let c = group(b, p + u(b, p + 10)?, right, false)?
+            let cols = u(b, p + 14)?
+            if a >= u(b, p + 12)? || c >= cols { return .none }
+            at = p + 16 + (a * cols + c) * size
+        }
+        _ => return .none
+    }
+    if at + size > b.len() { return .none }
+    if (m & 4) == 0 { return .some(0) }
+    .some(signed(u(b, at + record_size(m & 3)?)?))
+}
+
+fn positioning(b: Vec(u8)) !alloc -> Option(Vec(Vec(i64))) {
+    let features = u(b, 6)?
+    let list = u(b, 8)?
+    let used: HashSet(i64) = HashSet.new()
+    let budget = 4096
+    for i in 0..u(b, features)? {
+        let j = features + 2 + i * 6
+        if long(b, j)? != 0x6b65726e { continue }
+        let f = features + u(b, j + 4)?
+        let count = u(b, f + 2)?
+        budget -= count
+        if budget < 0 { return .none }
+        for k in 0..count { used.insert(u(b, f + 4 + 2 * k)?) }
+    }
+    let result: Vec(Vec(i64)) = []
+    for i in 0..u(b, list)? {
+        if !used.contains(i) { continue }
+        let lookup_at = list + u(b, list + 2 + i * 2)?
+        let kind = u(b, lookup_at)?
+        if kind != 2 && kind != 9 { continue }
+        let offsets: Vec(i64) = []
+        let count = u(b, lookup_at + 4)?
+        budget -= count
+        if budget < 0 { return .none }
+        for k in 0..count {
+            let j = lookup_at + u(b, lookup_at + 6 + 2 * k)?
+            if kind == 2 { offsets.push(j) }
+            else if u(b, j)? == 1 && u(b, j + 2)? == 2 { offsets.push(j + long(b, j + 4)?) }
+        }
+        if !offsets.is_empty() { result.push(offsets) }
+    }
+    .some(result)
+}
+
+fn name_string(b: Vec(u8), id: i64) !alloc -> Option(str) {
+    let base = u(b, 4)?
+    let best = -1
+    let score = 0
+    for i in 0..u(b, 2)? {
+        let j = 6 + 12 * i
+        if u(b, j + 6)? != id { continue }
+        let platform = u(b, j)?
+        let rank = if platform == 3 && u(b, j + 4)? == 1033 { 3 } else if platform == 0 || platform == 3 { 2 } else if platform == 1 { 1 } else { 0 }
+        if rank > score { score = rank
+            best = j }
+    }
+    if best < 0 { return .none }
+    let data = part(b, base + u(b, best + 10)?, u(b, best + 8)?)?
+    if score == 1 { return str.from_utf8(data) }
+    let s = ""
+    let pos = 0
+    while pos < data.len() {
+        let code = u(data, pos)?
+        pos += 2
+        if code >= 55296 && code <= 56319 {
+            let low = u(data, pos)?
+            if low < 56320 || low > 57343 { return .none }
+            code = 65536 + (code - 55296) * 1024 + low - 56320
+            pos += 2
+        }
+        if code >= 56320 && code <= 57343 { return .none }
+        s += str.from_code(code.to_u32())
+    }
+    .some(s)
+}
+
+/// Unicode name by OpenType name ID. Prefers US English.
+pub fn Face.name(self: Face, id: i64) !alloc -> Option(str) { name_string(self._names, id) }
+
+fn load(data: Vec(u8), index: i64) !alloc -> Option(Face) {
     if data.len() > 33554432 { return .none }
-    let version = long(data, 0)?
+    let start = 0
+    if long(data, 0)? == 0x74746366 {
+        if index < 0 || index >= long(data, 8)? { return .none }
+        start = long(data, 12 + 4 * index)?
+    } else if index != 0 { return .none }
+    let version = long(data, start)?
     if version != 65536 && version != 0x74727565 { return .none }
-    let n = u(data, 4)?
+    let n = u(data, start + 4)?
     if n > 256 { return .none }
     let tables: HashMap(str, Vec(u8)) = HashMap.new()
     let total = 0
     for i in 0..n {
-        let p = 12 + i * 16
+        let p = start + 12 + i * 16
         let tag = str.from_utf8(part(data, p, 4)?)?
         let length = long(data, p + 12)?
         total += length
@@ -152,7 +292,9 @@ fn load(data: Vec(u8)) !alloc -> Option(Face) {
         offsets.push(x)
         prev = x
     }
+    let gpos = tables.get("GPOS") ?? []
     .some(Face {
+        _names: tables.get("name") ?? [], _gpos: gpos, _lookups: positioning(gpos) ?? [],
         units, ascent: signed(u(hhea, 4)?), descent: signed(u(hhea, 6)?),
         _count: count, _metrics: metrics, _cmap: cmap(tables.get("cmap")?)?, _hmtx: hmtx,
         _offsets: offsets, _glyf: glyf, _pairs: kerning(tables.get("kern") ?? [])?
@@ -160,7 +302,10 @@ fn load(data: Vec(u8)) !alloc -> Option(Face) {
 }
 
 /// Read a single sfnt face, up to 256 tables and 262144 kerning pairs.
-pub fn read(data: Vec(u8)) !alloc -> Result(Face, FontError) { load(data).ok_or(bad()) }
+pub fn read(data: Vec(u8)) !alloc -> Result(Face, FontError) { read_at(data, 0) }
+
+/// Read a zero-based collection member or face zero in a standalone file.
+pub fn read_at(data: Vec(u8), index: i64) !alloc -> Result(Face, FontError) { load(data, index).ok_or(bad()) }
 
 /// Glyph index for a Unicode scalar, or zero for missing characters.
 pub fn Face.glyph(self: Face, code: u32) -> Result(i64, FontError) {
@@ -178,6 +323,18 @@ pub fn Face.advance(self: Face, g: i64) -> Result(i64, FontError) {
 /// Horizontal adjustment between glyphs, zero if absent.
 pub fn Face.kern(self: Face, a: i64, b: i64) -> i64 {
     if a < 0 || a >= self._count || b < 0 || b >= self._count { return 0 }
+    if !self._lookups.is_empty() {
+        let sum = 0
+        for offsets in self._lookups {
+            for p in offsets {
+                if let .some(delta) = pair(self._gpos, p, a, b) {
+                    sum += delta
+                    break
+                }
+            }
+        }
+        return sum
+    }
     self._pairs.get(a * 65536 + b) ?? 0
 }
 
@@ -354,4 +511,102 @@ test "format 12 group" {
     let b: Vec(u8) = [0, 12, 0, 0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 3, 0, 0, 0, 7]
     assert_eq(lookup(b, 65537), .some(8))
     assert_eq(lookup(b, 65540), .some(0))
+}
+
+test "GPOS explicit and class pair advances" {
+    let explicit: Vec(u8) = [0, 1, 0, 12, 0, 4, 0, 0, 0, 1, 0, 18, 0, 1, 0, 1, 0, 3, 0, 1, 0, 7, 255, 246]
+    assert_eq(pair(explicit, 0, 3, 7), .some(-10))
+    assert(pair(explicit, 0, 3, 8).is_none())
+    let classes: Vec(u8) = [0, 2, 0, 18, 0, 4, 0, 0, 0, 24, 0, 24, 0, 1, 0, 1, 255, 236, 0, 1, 0, 1, 0, 3, 0, 2, 0, 0]
+    assert_eq(pair(classes, 0, 3, 7), .some(-20))
+    for i in 0..classes.len() { let _ = pair(classes[..i], 0, 3, 7) }
+}
+
+fn checksum(data: Vec(u8)) -> i64 {
+    let sum = 0
+    for i in 0..data.len() / 4 { sum = (sum + (long(data, i * 4) ?? 0)) % 4294967296 }
+    sum
+}
+
+// Keep glyph IDs stable for Identity mapping. Empty loca entries cost no outline bytes.
+fn subset_data(data: Vec(u8), glyphs: Vec(i64)) !alloc -> Option(Vec(u8)) {
+    let f = load(data, 0)?
+    if long(data, 0)? == 0x74746366 || glyphs.len() > 65535 { return .none }
+    let used: HashSet(i64) = HashSet.new()
+    let pending = glyphs
+    pending.push(0)
+    let next = 0
+    while next < pending.len() {
+        let g = pending[next]
+        next += 1
+        if g < 0 || g >= f._count { return .none }
+        if used.contains(g) { continue }
+        used.insert(g)
+        let start = f._offsets[g]
+        let end = f._offsets[g + 1]
+        if start == end || signed(u(f._glyf, start)?) >= 0 { continue }
+        let j = start + 10
+        while true {
+            let flags = u(f._glyf, j)?
+            if pending.len() > 262144 { return .none }
+            pending.push(u(f._glyf, j + 2)?)
+            j += 4 + (if (flags & 1) == 1 { 4 } else { 2 })
+            if (flags & 128) != 0 { j += 8 } else if (flags & 64) != 0 { j += 4 } else if (flags & 8) != 0 { j += 2 }
+            if j > end { return .none }
+            if (flags & 32) == 0 { break }
+        }
+    }
+    let glyf: Vec(u8) = []
+    let loca: Vec(u8) = []
+    for i in 0..f._count {
+        bytes.put_u32_be(mut loca, glyf.len().to_u32())
+        if used.contains(i) { glyf.extend(f._glyf[f._offsets[i]..f._offsets[i + 1]]) }
+        while glyf.len() % 4 != 0 { glyf.push(0) }
+    }
+    bytes.put_u32_be(mut loca, glyf.len().to_u32())
+    let tags: Vec(str) = []
+    let tables: HashMap(str, Vec(u8)) = HashMap.new()
+    for i in 0..u(data, 4)? {
+        let j = 12 + 16 * i
+        let tag = str.from_utf8(part(data, j, 4)?)?
+        if !["head", "hhea", "hmtx", "maxp", "loca", "glyf", "name", "cmap", "OS/2", "post", "cvt ", "fpgm", "prep", "gasp"].contains(tag) { continue }
+        tags.push(tag)
+        let t = part(data, long(data, j + 8)?, long(data, j + 12)?)?
+        if tag == "head" {
+            if t.len() < 54 { return .none }
+            for k in 8..12 { t[k] = 0 }
+            t[50] = 0
+            t[51] = 1
+        }
+        tables[tag] = if tag == "glyf" { glyf } else if tag == "loca" { loca } else { t }
+    }
+    tags.sort()
+    let n = tags.len()
+    let out: Vec(u8) = [0, 1, 0, 0]
+    let pow = 1
+    let exp = 0
+    while pow * 2 <= n { pow *= 2
+        exp += 1 }
+    for v in [n, pow * 16, exp, 16 * (n - pow)] { bytes.put_u16_be(mut out, v.to_u16()) }
+    let body: Vec(u8) = []
+    let adjust = 0
+    for tag in tags {
+        let offset = 12 + 16 * n + body.len()
+        if tag == "head" { adjust = offset + 8 }
+        let t = tables[tag]
+        let length = t.len()
+        while t.len() % 4 != 0 { t.push(0) }
+        out.extend(tag.bytes())
+        for v in [checksum(t), offset, length] { bytes.put_u32_be(mut out, v.to_u32()) }
+        body.extend(t)
+    }
+    out.extend(body)
+    let delta = 0xb1b0afba + 4294967296 - checksum(out)
+    for i in 0..4 { out[adjust + i] = ((delta >> ((3 - i) * 8)) & 255).to_u8() }
+    .some(out)
+}
+
+/// Reduce a standalone TrueType file to the specified outlines and their components.
+pub fn subset(data: Vec(u8), glyphs: Vec(i64)) !alloc -> Result(Vec(u8), FontError) {
+    subset_data(data, glyphs).ok_or(bad())
 }

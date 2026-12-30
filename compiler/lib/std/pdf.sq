@@ -1,7 +1,4 @@
-/// Writes PDF documents and reads simple ones.
-/// PDF 1.4 (ISO 32000-1). Write pages in points from the lower left.
-/// Text and metadata use printable ASCII. Embed one whole TrueType face or
-/// use standard fonts. Images are opaque RGB. Read a limited uncompressed subset.
+/// Write PDF pages and extract page counts, metadata and text.
 /// ```squid
 /// import "std/pdf"
 /// fn main() !alloc -> Result(unit) {
@@ -9,11 +6,17 @@
 ///     .ok
 /// }
 /// ```
+///
+/// Positions are points from the lower left. Text uses WinAnsi or one
+/// embedded TrueType subset. Metadata and links use printable ASCII.
+/// The reader handles unencrypted files up to 32 MiB in physical order.
 
 //! ISO 32000-1 document structure, graphics and text.
+import "std/bytes"
 import "std/color"
 import "std/font"
 import "std/image"
+import "std/png"
 
 /// Invalid document or unsupported PDF feature.
 pub struct PdfError { message: str }
@@ -58,7 +61,7 @@ fn rgb(c: color.Color) !alloc -> Result(str, PdfError) {
     .ok(num(v.x)? + " " + num(v.y)? + " " + num(v.z)?)
 }
 
-struct File { data: Vec(u8), offsets: Vec(i64), faces: HashMap(str, i64) }
+struct File { ids: HashMap(i64, i64), data: Vec(u8), offsets: Vec(i64), faces: HashMap(str, i64) }
 fn File.append(mut self: File, s: str) !alloc { self.data.extend(s.bytes()) }
 fn File.start(mut self: File, id: i64) !alloc -> Result(unit, PdfError) {
     if self.data.len() > 33554432 || id >= 65536 { return .err(bad()) }
@@ -75,29 +78,102 @@ fn File.object(mut self: File, s: str) !alloc -> Result(i64, PdfError) {
     .ok(id)
 }
 
-fn File.stream(mut self: File, attrs: str, data: Vec(u8)) !alloc -> Result(i64, PdfError) {
+fn File.stream(mut self: File, attrs: str, raw: Vec(u8)) !alloc -> Result(i64, PdfError) {
     let id = self.offsets.len()
     self.start(id)?
-    self.append("<< ${attrs} /Length ${data.len()} >>\nstream\n")
+    let data = png.deflate(raw)
+    self.append("<< ${attrs} /Filter /FlateDecode /Length ${data.len()} >>\nstream\n")
     self.data.extend(data)
     self.append("\nendstream\nendobj\n")
     .ok(id)
 }
 
-fn File.embed(mut self: File, data: Vec(u8)) !alloc -> Result(unit, PdfError) {
-    let f = font.read(data).map_err(|e| PdfError { message: e.message })?
+fn word(x: i64) !alloc -> str {
+    let b: Vec(u8) = []
+    bytes.put_u16_be(mut b, x.to_u16())
+    bytes.hex(b)
+}
+
+fn utf16(x: i64) !alloc -> str {
+    if x <= 65535 { return word(x) }
+    word(55296 + (x - 65536) / 1024) + word(56320 + x % 1024)
+}
+
+fn win(code: i64) !alloc -> Result(i64, PdfError) {
+    if code >= 32 && code <= 126 || code >= 160 && code <= 255 { return .ok(code) }
+    if code > 0 {
+        if let .some(i) = specials().index_of(code) { return .ok(128 + i) }
+    }
+    .err(PdfError { message: "character outside WinAnsi, use an embedded TrueType font" })
+}
+
+fn specials() !alloc -> Vec(i64) {
+    [8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 0, 381, 0,
+        0, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 0, 382, 376]
+}
+
+fn File.encode(self: File, t: Text) !alloc -> Result(str, PdfError) {
+    if t.value.len() > 65535 { return .err(bad()) }
+    let b: Vec(u8) = []
+    for i in 0..t.value.len() {
+        if !t.value.is_boundary(i) { continue }
+        let code = t.value.code_at(i).to_i64()
+        if t.face == "Embedded" { bytes.put_u16_be(mut b, self.ids.get(code).ok_or(bad())?.to_u16()) }
+        else { b.push(win(code)?.to_u8()) }
+    }
+    .ok("<" + bytes.hex(b) + ">")
+}
+
+fn File.embed(mut self: File, doc: Document) !alloc -> Result(unit, PdfError) {
+    let f = font.read(doc.ttf).map_err(|e| PdfError { message: e.message })?
     let scale = 1000.0 / f.units.to_f64()
     let widths = ""
-    for i in 32..127 {
-        let g = f.glyph(i.to_u32()).map_err(|_e| bad())?
-        let w = f.advance(g).map_err(|_e| bad())?
-        widths += " " + (w.to_f64() * scale).round().to_fixed(0)
+    let glyphs: Vec(i64) = []
+    let mapping: Vec(u8) = [0, 0]
+    let cmap = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /SquidUCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n"
+    let block = ""
+    let count = 0
+    for page in doc.pages {
+        for item in page.items {
+            if let .text(t) = item {
+                if t.face != "Embedded" { continue }
+                if t.value.len() > 65535 { return .err(bad()) }
+                for i in 0..t.value.len() {
+                    if !t.value.is_boundary(i) { continue }
+                    let code = t.value.code_at(i)
+                    if self.ids.contains(code.to_i64()) { continue }
+                    let g = f.glyph(code).map_err(|_e| bad())?
+                    if g == 0 { return .err(PdfError { message: "character absent from embedded font" }) }
+                    if glyphs.len() >= 65535 { return .err(bad()) }
+                    glyphs.push(g)
+                    bytes.put_u16_be(mut mapping, g.to_u16())
+                    let cid = glyphs.len()
+                    self.ids[code.to_i64()] = cid
+                    let advance = f.advance(g).map_err(|_e| bad())?
+                    widths += " " + (advance.to_f64() * scale).round().to_fixed(0)
+                    block += "<" + word(cid) + "> <" + utf16(code.to_i64()) + ">\n"
+                    count += 1
+                    if count == 100 {
+                        cmap += "100 beginbfchar\n" + block + "endbfchar\n"
+                        block = ""
+                        count = 0
+                    }
+                }
+            }
+        }
     }
+    if glyphs.is_empty() { return .ok }
+    if count > 0 { cmap += "${count} beginbfchar\n" + block + "endbfchar\n" }
+    cmap += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n"
+    let unicode = self.stream("", cmap.bytes())?
+    let map = self.stream("", mapping)?
+    let data = font.subset(doc.ttf, glyphs).map_err(|_e| bad())?
     let up = (f.ascent.to_f64() * scale).round().to_fixed(0)
     let down = (f.descent.to_f64() * scale).round().to_fixed(0)
     let id = self.stream("/Length1 ${data.len()}", data)?
-    let desc = self.object("<< /Type /FontDescriptor /FontName /Embedded /Flags 32 /FontBBox [-1000 ${down} 2000 ${up}] /ItalicAngle 0 /Ascent ${up} /Descent ${down} /CapHeight ${up} /StemV 80 /FontFile2 ${id} 0 R >>")?
-    let ref = self.object("<< /Type /Font /Subtype /TrueType /BaseFont /Embedded /FirstChar 32 /LastChar 126 /Widths [${widths}] /Encoding /WinAnsiEncoding /FontDescriptor ${desc} 0 R >>")?
+    let desc = self.object("<< /Type /FontDescriptor /FontName /SQUIDA+Embedded /Flags 32 /FontBBox [-1000 ${down} 2000 ${up}] /ItalicAngle 0 /Ascent ${up} /Descent ${down} /CapHeight ${up} /StemV 80 /FontFile2 ${id} 0 R >>")?
+    let child = self.object("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SQUIDA+Embedded /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap ${map} 0 R /W [1 [${widths}]] /FontDescriptor ${desc} 0 R >>")?
+    let ref = self.object("<< /Type /Font /Subtype /Type0 /BaseFont /SQUIDA+Embedded /Encoding /Identity-H /DescendantFonts [${child} 0 R] /ToUnicode ${unicode} 0 R >>")?
     self.faces["Embedded"] = ref
     .ok
 }
@@ -108,7 +184,7 @@ fn File.face(mut self: File, name: str) !alloc -> Result(i64, PdfError) {
         "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
         "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol", "ZapfDingbats"]
     if !names.contains(name) { return .err(PdfError { message: "unknown PDF font" }) }
-    let id = self.object("<< /Type /Font /Subtype /Type1 /BaseFont /${name} >>")?
+    let id = self.object("<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /BaseFont /${name} >>")?
     self.faces[name] = id
     .ok(id)
 }
@@ -121,8 +197,9 @@ fn File.page(mut self: File, p: Page) !alloc -> Result(i64, PdfError) {
     for item in p.items {
         match item {
             .text(t) => {
+                if t.value == "" { continue }
                 let id = self.face(t.face)?
-                let s = literal(t.value)?
+                let s = self.encode(t)?
                 content += "BT /F${id} ${size(t.size)?} Tf ${rgb(t.ink)?} rg ${coords(t.at)?} Td ${s} Tj ET\n"
             }
             .line(a, b, w, c) => { content += "${rgb(c)?} RG ${size(w)?} w ${coords(a)?} m ${coords(b)?} l S\n" }
@@ -153,10 +230,10 @@ fn File.page(mut self: File, p: Page) !alloc -> Result(i64, PdfError) {
 /// Dimensions and positions up to one million points. Alpha is ignored.
 pub fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError) {
     if doc.pages.is_empty() || doc.pages.len() > 4096 { return .err(bad()) }
-    let f = File { data: "%PDF-1.4\n%ÿÿÿÿ\n".bytes(), offsets: [0, 0, 0], faces: HashMap.new() }
+    let f = File { ids: HashMap.new(), data: "%PDF-1.4\n%ÿÿÿÿ\n".bytes(), offsets: [0, 0, 0], faces: HashMap.new() }
     f.start(1)?
     f.append("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-    if !doc.ttf.is_empty() { f.embed(doc.ttf)? }
+    if !doc.ttf.is_empty() { f.embed(doc)? }
     let i = doc.info
     let info = f.object("<< /Title ${literal(i.title)?} /Author ${literal(i.author)?} /Subject ${literal(i.subject)?} /Keywords ${literal(i.keywords)?} >>")?
     let kids = ""
@@ -178,7 +255,7 @@ pub fn write(doc: Document) !alloc -> Result(Vec(u8), PdfError) {
     .ok(f.data)
 }
 
-/// Physical page objects, literal metadata and Tj strings in file order.
+/// Physical page objects, metadata and text in file order.
 pub struct Summary { pages: i64 = 0, info: Info = Info {}, text: str = "" }
 struct Reader { b: Vec(u8), i: i64 = 0, end: i64 }
 
@@ -205,7 +282,7 @@ fn Reader.token(mut self: Reader) !alloc -> Result(str, PdfError)
     .ok(str.from_utf8_lossy(self.b[at..self.i]))
 }
 
-fn Reader.string(mut self: Reader) !alloc -> Result(str, PdfError)
+fn Reader.string(mut self: Reader) !alloc -> Result(Vec(u8), PdfError)
     requires 0 <= self.i && self.i <= self.end && self.end <= self.b.len()
     ensures 0 <= self.i && self.i <= self.end
 {
@@ -222,95 +299,321 @@ fn Reader.string(mut self: Reader) !alloc -> Result(str, PdfError)
                 110 => out.push(10)
                 114 => out.push(13)
                 116 => out.push(9)
-                40 | 41 | 92 => out.push(c)
-                _ => return .err(bad())
+                98 => out.push(8)
+                102 => out.push(12)
+                10 => {}
+                13 => { if self.i < self.end && self.b[self.i] == 10 { self.i += 1 } }
+                _ if c >= 48 && c <= 55 => {
+                    let value = c.to_i64() - 48
+                    for _ in 0..2 {
+                        if self.i >= self.end || self.b[self.i] < 48 || self.b[self.i] > 55 { break }
+                        value = value * 8 + self.b[self.i].to_i64() - 48
+                        self.i += 1
+                    }
+                    out.push((value % 256).to_u8())
+                }
+                _ => out.push(c)
             }
         } else {
             if b == '(' { depth += 1 }
             if b == ')' { depth -= 1 }
-            if depth == 0 { return .ok(str.from_utf8_lossy(out)) }
+            if depth == 0 { return .ok(out) }
             out.push(b)
         }
     }
     .err(bad())
 }
 
-fn Reader.contents(mut self: Reader, mut result: Summary) !alloc -> Result(unit, PdfError) {
+fn Reader.hex_string(mut self: Reader) !alloc -> Result(Vec(u8), PdfError) {
+    let text = ""
+    while self.i < self.end && text.len() <= 262144 {
+        let b = self.b[self.i]
+        self.i += 1
+        if b == '>' {
+            if text.len() % 2 == 1 { text += "0" }
+            return bytes.from_hex(text).map_err(|_e| bad())
+        }
+        if !white(b) { text += str.from_code(b.to_u32()) }
+    }
+    .err(bad())
+}
+
+fn text_bytes(data: Vec(u8), wide: bool, map: HashMap(i64, str)) !alloc -> Result(str, PdfError) {
+    let out = ""
+    let i = 0
+    let bom = bytes.read_u16_be(data, 0) == .some(65279)
+    if bom { i = 2 }
+    let special = specials()
+    while i < data.len() {
+        let code = data[i].to_i64()
+        if wide || bom {
+            code = bytes.read_u16_be(data, i).ok_or(bad())?.to_i64()
+            i += 2
+            if wide && !bom {
+                out += map.get(code) ?? "�"
+                continue
+            }
+            if code >= 55296 && code <= 56319 {
+                let low = bytes.read_u16_be(data, i).ok_or(bad())?.to_i64()
+                if low < 56320 || low > 57343 { return .err(bad()) }
+                code = 65536 + 1024 * (code - 55296) + low - 56320
+                i += 2
+            }
+            if code >= 56320 && code <= 57343 { return .err(bad()) }
+        } else {
+            i += 1
+            if code >= 128 && code < 160 { code = special[code - 128] }
+        }
+        out += str.from_code(code.to_u32())
+    }
+    .ok(out)
+}
+
+fn Reader.contents(mut self: Reader, mut result: Summary, map: HashMap(i64, str), fonts: HashSet(str)) !alloc -> Result(unit, PdfError) {
     let last = ""
     let active = false
+    let wide = false
+    let array = false
     while self.i < self.end {
         let token = self.token()?
         match token {
             "BT" => { active = true }
             "ET" => { active = false }
-            "(" => { last = self.string()? }
-            "Tj" if active => {
+            "[" => { array = true
+                last = "" }
+            "(" | "<" if active => {
+                if !array { last = "" }
+                if token == "(" { last += text_bytes(self.string()?, wide, map)? }
+                else { last += text_bytes(self.hex_string()?, wide, map)? }
+                if last.len() > 4194304 { return .err(bad()) }
+            }
+            "Tj" | "TJ" | "'" | "\"" if active => {
                 if result.text.len() > 4194304 - last.len() - 1 { return .err(bad()) }
                 if !result.text.is_empty() { result.text += "\n" }
                 result.text += last
                 last = ""
+                array = false
             }
-            "TJ" | "BI" => return .err(bad())
+            _ if active && token.starts_with("/") => { wide = fonts.contains(token) }
             _ => {}
         }
     }
     .ok
 }
 
-/// Inspect simple PDF 1.x files up to 32 MiB, with direct stream lengths.
-/// No encryption, filters, incremental updates, object streams or font decoding.
-/// Extracts literal strings only, up to 4 MiB. Does not validate the xref table.
-pub fn read(data: Vec(u8)) !alloc -> Result(Summary, PdfError) {
-    if data.len() < 16 || data.len() > 33554432 || str.from_utf8_lossy(data[..7]) != "%PDF-1." || !str.from_utf8_lossy(data[data.len() - 16..]).trim().ends_with("%%EOF") { return .err(bad()) }
-    let r = Reader { b: data, end: data.len() }
-    let result = Summary {}
+// Cross-reference rows can be encoded with PNG prediction before Flate.
+struct Xref { widths: Vec(i64) = [], predictor: i64 = 1, size: i64 = 0 }
+
+fn Xref.check(self: Xref, raw: Vec(u8), file: Vec(u8)) !alloc -> Result(unit, PdfError) {
+    if self.size <= 0 || self.size > 1000000 || self.widths.len() != 3 { return .err(bad()) }
+    let stride = 0
+    for w in self.widths {
+        if w < 0 || w > 8 { return .err(bad()) }
+        stride += w
+    }
+    if stride == 0 { return .err(bad()) }
+    let rows = raw
+    if self.predictor >= 10 && self.predictor <= 15 {
+        rows = png.unfilter(raw, stride, 1).map_err(|_e| bad())?
+    } else if self.predictor != 1 { return .err(bad()) }
+    if rows.len() == 0 || rows.len() % stride != 0 || rows.len() / stride > self.size { return .err(bad()) }
+    let fields = [0, 0, 0]
+    let at = 0
+    while at < rows.len() {
+        for i, w in self.widths {
+            let value = if i == 0 && w == 0 { 1 } else { 0 }
+            for _ in 0..w {
+                if value > 4294967295 { return .err(bad()) }
+                value = value * 256 + rows[at].to_i64()
+                at += 1
+            }
+            fields[i] = value
+        }
+        match fields[0] {
+            0 => {}
+            1 => {
+                let pos = fields[1]
+                if pos >= file.len() || file[pos] < 48 || file[pos] > 57 { return .err(bad()) }
+            }
+            2 => { if fields[1] >= self.size || fields[2] >= 65535 { return .err(bad()) } }
+            _ => return .err(bad())
+        }
+    }
+    .ok
+}
+
+struct Scan {
+    result: Summary = Summary {}, trailer: bool = false, objects: i64 = 0, budget: i64 = 33554432
+    streams: Vec(Vec(u8)) = [], map: HashMap(i64, str), fonts: HashSet(str), resources: HashMap(str, str)
+}
+
+fn Scan.stream(mut self: Scan, data: Vec(u8), kind: str, first: i64, count: i64) !alloc -> Result(unit, PdfError) {
+    self.budget -= data.len()
+    if self.budget < 0 { return .err(bad()) }
+    if kind == "/ObjStm" {
+        if first < 0 || first > data.len() || count < 1 || count > 65535 - self.objects { return .err(bad()) }
+        self.objects += count
+        let header = Reader { b: data, end: first }
+        let ids: Vec(str) = []
+        let starts: Vec(i64) = []
+        for _ in 0..count {
+            let id = header.token()?
+            let offset = header.token()?.to_i64() ?? -1
+            if id.to_i64().is_none() || offset < 0 || offset >= data.len() - first || offset <= (starts.last() ?? -1) - first { return .err(bad()) }
+            ids.push(id)
+            starts.push(first + offset)
+        }
+        starts.push(data.len())
+        for i in 0..count {
+            let r = Reader { b: data, i: starts[i], end: starts[i + 1] }
+            self.scan(mut r, true, ids[i])?
+        }
+    } else if kind == "/XRef" {
+        self.trailer = true
+    } else if kind == "" {
+        if bytes.starts_with(data, "/CIDInit".bytes()) {
+            let r = Reader { b: data, end: data.len() }
+            let inside = false
+            while r.i < r.end {
+                let token = r.token()?
+                if token == "beginbfchar" { inside = true }
+                if token == "endbfchar" { inside = false }
+                if inside && token == "<" {
+                    let src = r.hex_string()?
+                    if r.token()? != "<" { return .err(bad()) }
+                    let dst: Vec(u8) = [254, 255]
+                    dst.extend(r.hex_string()?)
+                    if src.len() == 2 && dst.len() <= 6 {
+                        let id = bytes.read_u16_be(src, 0).ok_or(bad())?.to_i64()
+                        self.map[id] = text_bytes(dst, false, self.map)?
+                    }
+                }
+            }
+        } else { self.streams.push(data) }
+    }
+    .ok
+}
+
+fn Scan.scan(mut self: Scan, mut r: Reader, nested: bool, object: str) !alloc -> Result(unit, PdfError) {
     let prev = ""
+    let before = ""
     let length = -1
-    let binary = false
-    let trailer = false
-    let objects = 0
-    while r.i < data.len() {
+    let indirect = false
+    let first = -1
+    let count = -1
+    let kind = ""
+    let filter = ""
+    let xref = Xref {}
+    let id = object
+    while r.i < r.end {
         let t = r.token()?
-        if prev == "/Type" && t == "/Page" { result.pages += 1 }
-        if prev == "/Length" { length = t.to_i64() ?? -1 }
+        if prev == "/Type" && t == "/Page" { self.result.pages += 1 }
+        if prev.starts_with("/F") && t.to_i64().is_some() { self.resources[prev] = t }
+        if prev == "/Length" {
+            length = t.to_i64() ?? -1
+            let look = r
+            indirect = look.token()?.to_i64().is_some() && look.token()? == "R"
+        }
+        if prev == "/Size" { xref.size = t.to_i64() ?? 0 }
+        if prev == "/Predictor" { xref.predictor = t.to_i64() ?? 0 }
+        if prev == "/W" && t == "[" {
+            let look = r
+            xref.widths = []
+            for _ in 0..3 { xref.widths.push(look.token()?.to_i64() ?? -1) }
+        }
+        if prev == "/First" { first = t.to_i64() ?? -1 }
+        if prev == "/N" { count = t.to_i64() ?? -1 }
+        if prev == "/Filter" {
+            filter = t
+            if t == "[" {
+                filter = r.token()?
+                if r.token()? != "]" { return .err(bad()) }
+            }
+        }
         match t {
             "obj" => {
-                objects += 1
-                if objects > 65535 { return .err(bad()) }
+                self.objects += 1
+                if self.objects > 65535 { return .err(bad()) }
+                xref = Xref {}
+                id = before
                 length = -1
-                binary = false
+                indirect = false
+                first = -1
+                count = -1
+                kind = ""
+                filter = ""
             }
-            "/Image" | "/Length1" => { binary = true }
-            "/Filter" | "/Encrypt" | "/ObjStm" | "/Prev" => return .err(bad())
-            "trailer" => { trailer = true }
-            "(" => {
-                let s = r.string()?
+            "/Identity-H" => { self.fonts.insert(id) }
+            "/Image" | "/Length1" | "/ObjStm" | "/XRef" | "/Metadata" => { kind = t }
+            "/Encrypt" => return .err(bad())
+            "trailer" => { self.trailer = true }
+            "(" | "<" => {
+                if t == "<" && r.b.get(r.i) == .some(60) { r.i += 1
+                    continue }
+                let s = if t == "(" { text_bytes(r.string()?, false, self.map)? } else { text_bytes(r.hex_string()?, false, self.map)? }
                 match prev {
-                    "/Title" => { result.info.title = s }
-                    "/Author" => { result.info.author = s }
-                    "/Subject" => { result.info.subject = s }
-                    "/Keywords" => { result.info.keywords = s }
+                    "/Title" => { self.result.info.title = s }
+                    "/Author" => { self.result.info.author = s }
+                    "/Subject" => { self.result.info.subject = s }
+                    "/Keywords" => { self.result.info.keywords = s }
                     _ => {}
                 }
             }
             "stream" => {
-                if data.get(r.i) == .some(13) { r.i += 1 }
-                if data.get(r.i) != .some(10) { return .err(bad()) }
+                if nested { return .err(bad()) }
+                if r.b.get(r.i) == .some(13) { r.i += 1 }
+                if r.b.get(r.i) != .some(10) { return .err(bad()) }
                 r.i += 1
-                if length < 0 || length > data.len() - r.i { return .err(bad()) }
+                if indirect {
+                    // Bound the scan by the current file. A delimiter inside compressed
+                    // bytes can only cause an early stop and a failed checksum.
+                    let j = r.i
+                    let marker = "endstream".bytes()
+                    while j + 9 <= r.end {
+                        if r.b[j] == 101 && r.b[j..j + 9] == marker { break }
+                        j += 1
+                    }
+                    if j + 9 > r.end { return .err(bad()) }
+                    length = j - r.i
+                    if length > 0 && r.b[r.i + length - 1] == 10 { length -= 1 }
+                    if length > 0 && r.b[r.i + length - 1] == 13 { length -= 1 }
+                }
+                if length < 0 || length > r.end - r.i { return .err(bad()) }
                 let end = r.i + length
-                if !binary {
-                    let content = Reader { b: data, i: r.i, end }
-                    content.contents(mut result)?
+                if kind != "/Image" && kind != "/Length1" && kind != "/Metadata" {
+                    let data = r.b[r.i..end]
+                    if filter == "/FlateDecode" { data = png.inflate(data, self.budget).map_err(|_e| bad())? }
+                    else if filter != "" { return .err(bad()) }
+                    if kind == "/XRef" { xref.check(data, r.b)? }
+                    self.stream(data, kind, first, count)?
                 }
                 r.i = end
                 if r.token()? != "endstream" { return .err(bad()) }
             }
             _ => {}
         }
+        before = prev
         prev = t
     }
-    if !trailer || result.pages == 0 || result.pages > 4096 || result.pages > objects { return .err(bad()) }
+    .ok
+}
+
+/// Scan physical objects including Flate and object streams, with bounded stream lengths.
+/// Checks xref stream rows without selecting revisions. Up to 32 MiB decoded
+/// streams and 4 MiB text. No encryption or incremental revision selection.
+pub fn read(data: Vec(u8)) !alloc -> Result(Summary, PdfError) {
+    if data.len() < 16 || data.len() > 33554432 || !bytes.starts_with(data, "%PDF-".bytes()) || !str.from_utf8_lossy(data[data.len() - 16..]).trim().ends_with("%%EOF") { return .err(bad()) }
+    let r = Reader { b: data, end: data.len() }
+    let scan = Scan { map: HashMap.new(), fonts: HashSet.new(), resources: HashMap.new() }
+    scan.scan(mut r, false, "")?
+    let wide: HashSet(str) = HashSet.new()
+    for name, id in scan.resources { if scan.fonts.contains(id) { wide.insert(name) } }
+    let result = scan.result
+    if !scan.trailer || result.pages < 1 || result.pages > 4096 || result.pages > scan.objects { return .err(bad()) }
+    for stream in scan.streams {
+        let content = Reader { b: stream, end: stream.len() }
+        content.contents(mut result, scan.map, wide)?
+    }
     .ok(result)
 }
 
@@ -329,4 +632,182 @@ test "untrusted PDF" (b: Vec(u8)) {
     data.extend(b)
     data.extend("\n%%EOF".bytes())
     let _ = read(data)
+}
+
+// Advances in thousandths of an em, measured with Ghostscript stringwidth.
+fn widths(face: str) !alloc -> Result(Vec(i64), PdfError) {
+    match face {
+        "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" => .ok(Vec.filled(224, 600))
+        "Helvetica" | "Helvetica-Oblique" => .ok([
+            278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+            556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+            1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+            667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+            333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+            556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 278,
+            556, 278, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 278, 611, 278,
+            278, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 278, 500, 667,
+            278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+            400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+            667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+            722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+            556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+            556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
+        ])
+        "Helvetica-Bold" | "Helvetica-BoldOblique" => .ok([
+            278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+            556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+            975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+            667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+            333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+            611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 278,
+            556, 278, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 278, 611, 278,
+            278, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 278, 500, 667,
+            278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+            400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+            722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+            722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+            556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+            611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
+        ])
+        "Times-Roman" => .ok([
+            250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+            500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+            921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+            556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+            333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+            500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541, 250,
+            500, 250, 333, 500, 444, 1000, 500, 500, 333, 1000, 556, 333, 889, 250, 611, 250,
+            250, 333, 333, 444, 444, 350, 500, 1000, 333, 980, 389, 333, 722, 250, 444, 722,
+            250, 333, 500, 500, 500, 500, 200, 500, 333, 760, 276, 500, 564, 333, 760, 333,
+            400, 564, 300, 300, 333, 500, 453, 250, 333, 300, 310, 500, 750, 750, 750, 444,
+            722, 722, 722, 722, 722, 722, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+            722, 722, 722, 722, 722, 722, 722, 564, 722, 722, 722, 722, 722, 722, 556, 500,
+            444, 444, 444, 444, 444, 444, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+            500, 500, 500, 500, 500, 500, 500, 564, 500, 500, 500, 500, 500, 500, 500, 500,
+        ])
+        "Times-Italic" => .ok([
+            250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278,
+            500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500,
+            920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722,
+            611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500,
+            333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500,
+            500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541, 250,
+            500, 250, 333, 500, 556, 889, 500, 500, 333, 1000, 500, 333, 944, 250, 556, 250,
+            250, 333, 333, 556, 556, 350, 500, 889, 333, 980, 389, 333, 667, 250, 389, 556,
+            250, 389, 500, 500, 500, 500, 275, 500, 333, 760, 276, 500, 675, 333, 760, 333,
+            400, 675, 300, 300, 333, 500, 523, 250, 333, 300, 310, 500, 750, 750, 750, 500,
+            611, 611, 611, 611, 611, 611, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+            722, 667, 722, 722, 722, 722, 722, 675, 722, 722, 722, 722, 722, 556, 611, 500,
+            500, 500, 500, 500, 500, 500, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+            500, 500, 500, 500, 500, 500, 500, 675, 500, 500, 500, 500, 500, 444, 500, 444,
+        ])
+        "Times-Bold" => .ok([
+            250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+            500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+            930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+            611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500,
+            333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
+            556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520, 250,
+            500, 250, 333, 500, 500, 1000, 500, 500, 333, 1000, 556, 333, 1000, 250, 667, 250,
+            250, 333, 333, 500, 500, 350, 500, 1000, 333, 1000, 389, 333, 722, 250, 444, 722,
+            250, 333, 500, 500, 500, 500, 220, 500, 333, 747, 300, 500, 570, 333, 747, 333,
+            400, 570, 300, 300, 333, 556, 540, 250, 333, 300, 330, 500, 750, 750, 750, 500,
+            722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 389, 389, 389, 389,
+            722, 722, 778, 778, 778, 778, 778, 570, 778, 722, 722, 722, 722, 722, 611, 556,
+            500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+            500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 500, 556, 500,
+        ])
+        "Times-BoldItalic" => .ok([
+            250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+            500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+            832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722,
+            611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500,
+            333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500,
+            500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570, 250,
+            500, 250, 333, 500, 500, 1000, 500, 500, 333, 1000, 556, 333, 944, 250, 611, 250,
+            250, 333, 333, 500, 500, 350, 500, 1000, 333, 1000, 389, 333, 722, 250, 389, 611,
+            250, 389, 500, 500, 500, 500, 220, 500, 333, 747, 266, 500, 606, 333, 747, 333,
+            400, 570, 300, 300, 333, 576, 500, 250, 333, 300, 300, 500, 750, 750, 750, 500,
+            667, 667, 667, 667, 667, 667, 944, 667, 667, 667, 667, 667, 389, 389, 389, 389,
+            722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500,
+            500, 500, 500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278,
+            500, 556, 500, 500, 500, 500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444,
+        ])
+        "Symbol" => .ok([
+            250, 333, 713, 500, 549, 833, 778, 439, 333, 333, 500, 549, 250, 549, 250, 278,
+            500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 549, 549, 549, 444,
+            549, 722, 667, 722, 612, 611, 763, 603, 722, 333, 631, 722, 686, 889, 722, 722,
+            768, 741, 556, 592, 611, 690, 439, 768, 645, 795, 611, 333, 863, 333, 658, 500,
+            500, 631, 549, 549, 494, 439, 521, 411, 603, 329, 603, 549, 549, 576, 521, 549,
+            549, 521, 549, 603, 439, 576, 713, 686, 493, 686, 494, 480, 200, 480, 549, 250,
+            790, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+            250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+            750, 620, 247, 549, 167, 713, 500, 753, 753, 753, 753, 1042, 987, 603, 987, 603,
+            400, 549, 411, 549, 549, 713, 494, 460, 549, 549, 549, 549, 1000, 603, 1000, 658,
+            823, 686, 795, 987, 768, 768, 823, 768, 768, 713, 713, 713, 713, 713, 713, 713,
+            768, 713, 790, 790, 890, 823, 549, 250, 713, 603, 603, 1042, 987, 603, 987, 603,
+            494, 329, 790, 790, 786, 713, 384, 384, 384, 384, 384, 384, 494, 494, 494, 494,
+            250, 329, 274, 686, 686, 686, 384, 384, 384, 384, 384, 384, 494, 494, 494, 250,
+        ])
+        "ZapfDingbats" => .ok([
+            278, 974, 961, 974, 980, 719, 789, 790, 791, 690, 960, 939, 549, 855, 911, 933,
+            911, 945, 974, 755, 846, 762, 761, 571, 677, 763, 760, 759, 754, 494, 552, 537,
+            577, 692, 786, 788, 788, 790, 793, 794, 816, 823, 789, 841, 823, 833, 816, 831,
+            923, 744, 723, 749, 790, 792, 695, 776, 768, 792, 759, 707, 708, 682, 701, 826,
+            815, 789, 789, 707, 687, 696, 689, 786, 787, 713, 791, 785, 791, 873, 761, 762,
+            762, 759, 759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392, 668, 668, 278,
+            390, 390, 317, 317, 276, 276, 509, 509, 410, 410, 234, 234, 334, 334, 278, 278,
+            278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+            278, 732, 544, 544, 910, 667, 760, 760, 776, 595, 694, 626, 788, 788, 788, 788,
+            788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+            788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+            788, 788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928, 928, 834,
+            873, 828, 924, 924, 917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874,
+            278, 874, 760, 946, 771, 865, 771, 888, 967, 888, 831, 873, 927, 970, 918, 278,
+        ])
+        _ => .err(PdfError { message: "expected a standard PDF font" })
+    }
+}
+
+/// Wrap a paragraph at spaces in points, splitting oversized words at characters.
+pub fn wrap(text: str, face: str, size_pt: f64, width: f64) !alloc -> Result(Vec(str), PdfError) {
+    let metrics = widths(face)?
+    if text.len() > 1048576 || !(size_pt > 0.0 && size_pt <= 1000000.0 && width > 0.0 && width <= 1000000.0) { return .err(bad()) }
+    let limit = width * 1000.0 / size_pt
+    let lines: Vec(str) = []
+    for paragraph in text.split("\n") {
+        let line = ""
+        let used = 0
+        for word_text in paragraph.split(" ") {
+            if word_text == "" { continue }
+            let length = 0
+            for ch in word_text.chars() { length += metrics[win(ch.code_at(0).to_i64())? - 32] }
+            if line != "" && (used + metrics[0] + length).to_f64() > limit {
+                lines.push(line)
+                line = ""
+                used = 0
+            }
+            if line != "" { line += " "
+                used += metrics[0] }
+            for ch in word_text.chars() {
+                let w = metrics[win(ch.code_at(0).to_i64())? - 32]
+                if line != "" && (used + w).to_f64() > limit {
+                    lines.push(line)
+                    line = ""
+                    used = 0
+                }
+                line += ch
+                used += w
+            }
+        }
+        lines.push(line)
+    }
+    .ok(lines)
+}
+
+test "WinAnsi and standard widths" {
+    assert_eq(wrap("ab cd", "Courier", 10.0, 25.0)?, ["ab", "cd"])
+    assert_eq(wrap("WWW", "Helvetica", 10.0, 19.0)?, ["WW", "W"])
+    assert(wrap("λ", "Helvetica", 10.0, 19.0).is_err())
 }

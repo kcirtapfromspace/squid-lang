@@ -1,8 +1,4 @@
-/// Pictures: read, write, crop, rotate, resize, blend and draw.
-/// RGBA8 rasters, linear-light filtering and source-over painting.
-/// Reads and writes PNG (std/png subset), JPEG (std/jpeg subset), Windows
-/// uncompressed 24-bit BMP and binary P6 PPM with maxval 255.
-/// Each side is at most 65535, area at most four million pixels.
+/// Read, transform and draw RGBA pictures.
 /// ```squid
 /// import "std/image"
 /// fn main() !alloc -> Result(unit) {
@@ -11,6 +7,9 @@
 ///     .ok
 /// }
 /// ```
+///
+/// Each side is at most 65535 pixels, area at most 64 million pixels.
+/// Reads PNG, JPEG, uncompressed 24-bit BMP and binary P6 PPM with maxval 255.
 
 //! PNG, ITU-T T.81, BITMAPINFOHEADER, Netpbm PPM and W3C Compositing Level 1.
 import "std/bytes"
@@ -32,8 +31,8 @@ pub fn ImageError.show(self: ImageError) -> str { self.message }
 
 fn bad() -> ImageError { ImageError { message: "invalid or unsupported image" } }
 fn valid(w: i64, h: i64) -> bool
-    ensures !result || (w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 4000000)
-{ w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 4000000 }
+    ensures !result || (w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 64000000)
+{ w > 0 && w <= 65535 && h > 0 && h <= 65535 && w * h <= 64000000 }
 fn Image.ok(self: Image) -> bool { valid(self.width, self.height) && self.pixels.len() == self.width * self.height * 4 }
 
 /// Make a transparent black canvas.
@@ -53,14 +52,14 @@ fn packed(w: i64, h: i64, channels: i64, data: Vec(u8)) !alloc -> Result(Image, 
     .ok(im)
 }
 
-fn bmp(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+fn bmp(data: Vec(u8), limit: i64) !alloc -> Result(Image, ImageError) {
     if data.len() < 54 || bytes.read_u32_le(data, 14) != .some(40) || bytes.read_u32_le(data, 26) != .some(1572865) || bytes.read_u32_le(data, 30) != .some(0) { return .err(bad()) }
     let w = (bytes.read_u32_le(data, 18) ?? 0).to_i64()
     let raw = (bytes.read_u32_le(data, 22) ?? 0).to_i64()
     let h = min(raw, 4294967296 - raw)
     let start = (bytes.read_u32_le(data, 10) ?? 0).to_i64()
     let stride = (w * 3 + 3) / 4 * 4
-    if !valid(w, h) || start < 54 || start + stride * h > data.len() { return .err(bad()) }
+    if !valid(w, h) || w * h > limit || start < 54 || start + stride * h > data.len() { return .err(bad()) }
     let im = new(w, h)?
     for y in 0..h {
         let row = start + (if h == raw { h - y - 1 } else { y }) * stride
@@ -74,7 +73,7 @@ fn bmp(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
 }
 
 fn space(b: u8) -> bool { b == 32 || b >= 9 && b <= 13 }
-fn ppm(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+fn ppm(data: Vec(u8), limit: i64) !alloc -> Result(Image, ImageError) {
     let pos = 2
     let dims: Vec(i64) = []
     for _i in 0..3 {
@@ -93,19 +92,27 @@ fn ppm(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
         dims.push(value)
     }
     let [w, h, m] = dims else { return .err(bad()) }
-    if m != 255 || pos >= data.len() || !space(data[pos]) || data.len() - pos - 1 != w * h * 3 { return .err(bad()) }
+    if w * h > limit || m != 255 || pos >= data.len() || !space(data[pos]) || data.len() - pos - 1 != w * h * 3 { return .err(bad()) }
     packed(w, h, 3, data[pos + 1..])
 }
 
 /// Detect a file by signature. Input is limited to 64 MiB.
 pub fn read(data: Vec(u8)) !alloc -> Result(Image, ImageError) {
+    read_with(data, jpeg.ReadOptions {})
+}
+
+/// Set a pixel budget for any format and rendering options for JPEG.
+pub fn read_with(data: Vec(u8), options: jpeg.ReadOptions) !alloc -> Result(Image, ImageError) {
     if data.len() > 67108864 { return .err(bad()) }
-    if bytes.starts_with(data, [66, 77]) { return bmp(data) }
-    if bytes.starts_with(data, [80, 54]) { return ppm(data) }
+    if bytes.starts_with(data, [66, 77]) { return bmp(data, options.max_pixels) }
+    if bytes.starts_with(data, [80, 54]) { return ppm(data, options.max_pixels) }
     if bytes.starts_with(data, [255, 216]) {
-        let f = jpeg.read(data).map_err(|e| ImageError { message: e.message })?
+        let f = jpeg.read_with(data, options).map_err(|e| ImageError { message: e.message })?
         return packed(f.width, f.height, 3, f.rgb)
     }
+    let w = (bytes.read_u32_be(data, 16) ?? 0).to_i64()
+    let h = (bytes.read_u32_be(data, 20) ?? 0).to_i64()
+    if !valid(w, h) || w * h > options.max_pixels { return .err(bad()) }
     let p = png.read(data).map_err(|e| ImageError { message: e.message })?
     packed(p.width, p.height, p.channels, p.pixels)
 }
