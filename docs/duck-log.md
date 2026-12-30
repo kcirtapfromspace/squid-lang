@@ -19120,3 +19120,11 @@ was not, with one page against fifteen chapters.
 - `tools/release.sh` packs the compiler written in Squid, for four systems, from one C file on one machine. The Linux binary was tried
   on Debian, which has another C library than the one it was built with. That showed that a compiler must not compare the text of
   a system error.
+- The website checks programs that strangers send, so Claude looked for what 20 kB of code can do to the compiler. A generic type
+  that doubles with each call (`let b = Pair { a: a, b: a }`, thirty times) kept both compilers busy for ever. A type may now have
+  2,000 parts, and more is the error `TYP_TOO_BIG`. Twenty other hostile programs need at most 47 MB and 0.1 s. The website also
+  gives the compiler 5 seconds and, on Linux, 2 GB.
+- One mistake made two messages: a name that does not exist, and then "cannot infer" wherever it was used. Now one.
+- Claude installed the release as a stranger would, on macOS and Debian. That showed that `trace.c` could not be built for a Mac by
+  `zig cc`, and that the front page named an `install.sh` that the site did not serve. CI now builds the release too.
+- The front page was looked at in Chrome, Firefox and Safari's engine, and with animations turned off.
