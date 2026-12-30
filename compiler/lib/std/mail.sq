@@ -1,0 +1,264 @@
+/// MIME and SMTP. std/net has no TLS or STARTTLS. send is for trusted relays
+/// without authentication and refuses credentials. For AUTH use submit with
+/// a caller-provided, verified TLS transport. No display names or SMTPUTF8.
+///
+///     import "std/mail"
+///     fn main() !alloc !time -> Result(unit) {
+///         let _ = mail.compose(mail.Message { from: "a@example.org", to: ["b@example.org"], text: "Hi" })?
+///         .ok
+///     }
+
+//! Multipart boundaries contain an equals sign followed by an underscore,
+//! which cannot appear together in base64 or quoted-printable data.
+
+import "std/bytes"
+import "std/net"
+import "std/time"
+
+/// Invalid input, transport or protocol failure.
+pub struct MailError { message: str }
+/// The operation that failed.
+pub fn MailError.show(self: MailError) -> str { self.message }
+fn bad(message: str) -> MailError { MailError { message } }
+/// Binary file, encoded as application/octet-stream. UTF-8 filename up to 200 bytes.
+pub struct Attachment { name: str, data: Vec(u8) }
+/// Bare ASCII addresses. HTML adds a multipart/alternative part to the plain text.
+pub struct Message {
+    from: str
+    to: Vec(str)
+    subject: str = ""
+    text: str = ""
+    html: Option(str) = .none
+    attachments: Vec(Attachment) = []
+}
+/// SASL mechanism for a secured connection.
+pub enum Auth { plain, login }
+/// Never passed to the plain TCP connection.
+pub struct Credentials { user: str, password: str, method: Auth = .plain }
+/// Plain TCP relay. Port 25, timeout in seconds. Authentication is refused.
+pub struct Options { host: str, port: i64 = 25, timeout: f64 = 30.0, credentials: Option(Credentials) = .none }
+
+fn header(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return false }
+    }
+    true
+}
+
+fn address(s: str) !alloc -> bool {
+    if s.len() > 254 { return false }
+    let [user, host] = s.split("@") else { return false }
+    if user == "" || user.len() > 64 || host == "" || user.starts_with(".") || user.ends_with(".") || s.contains("..") { return false }
+    for c in user.chars() {
+        if !"abcdefghijklmnopqrstuvwxyz0123456789.!#$%&'*+-/=?^_`{|}~".contains(c.lower()) || c.len() != 1 { return false }
+    }
+    for part in host.split(".") {
+        if part == "" || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        for c in part.chars() {
+            if c.len() != 1 || !"abcdefghijklmnopqrstuvwxyz0123456789-".contains(c.lower()) { return false }
+        }
+    }
+    true
+}
+
+fn subject(s: str) !alloc -> str {
+    let out = ""
+    let word = ""
+    for c in s.chars() {
+        if word.len() + c.len() > 42 {
+            out += "=?UTF-8?B?" + bytes.base64(word.bytes()) + "?=\r\n "
+            word = ""
+        }
+        word += c
+    }
+    if word != "" { out += "=?UTF-8?B?" + bytes.base64(word.bytes()) + "?=" }
+    out
+}
+
+fn part(kind: str, text: str) !alloc -> str {
+    let out = "Content-Type: text/" + kind + "; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n"
+    let col = 0
+    let s = text.replace("\r\n", "\n").replace("\r", "\n")
+    for i in 0..s.len()
+        invariant 0 <= col && col <= 75
+    {
+        let b = s.byte(i)
+        if b == 10 {
+            out += "\r\n"
+            col = 0
+            continue
+        }
+        let plain = b >= 33 && b <= 126 && b != 61
+        let width = if plain { 1 } else { 3 }
+        if col + width > 75 {
+            out += "=\r\n"
+            col = 0
+        }
+        if plain { out += s[i..i + 1] } else { out += "=" + b.to_hex().upper() }
+        col += width
+    }
+    out + "\r\n"
+}
+
+fn file(a: Attachment) !alloc -> Result(str, MailError) {
+    if !header(a.name) || a.name == "" || a.name.len() > 200 { return .err(bad("invalid attachment name")) }
+    let name = ""
+    for b in a.name.bytes() { name += "%" + b.to_hex() }
+    let out = "Content-Type: application/octet-stream\r\nContent-Disposition: attachment;\r\n filename*=UTF-8''" + name + "\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let data = bytes.base64(a.data)
+    let i = 0
+    while i < data.len()
+        invariant 0 <= i && i <= data.len()
+    {
+        let end = if data.len() - i > 76 { i + 76 } else { data.len() }
+        out += data[i..end]
+        out += "\r\n"
+        i = end
+    }
+    .ok(out)
+}
+
+/// Generate a dated RFC 5322 message with CRLF. Up to 100 recipients, 100 files,
+/// 4096 subject bytes and 32 MiB total unencoded body and file data.
+pub fn compose(m: Message) !alloc !time -> Result(str, MailError) {
+    if !address(m.from) || m.to.is_empty() || m.to.len() > 100 || m.to.any(|s| !address(s)) { return .err(bad("invalid sender or recipients")) }
+    if !header(m.subject) || m.subject.len() > 4096 { return .err(bad("invalid subject")) }
+    let left = 33554432 - m.text.len() - (m.html ?? "").len()
+    if m.attachments.len() > 100 || left < 0 { return .err(bad("message too large")) }
+    for a in m.attachments {
+        if a.data.len() > left { return .err(bad("message too large")) }
+        left -= a.data.len()
+    }
+    let date = time.utc_now().format("%a, %d %b %Y %H:%M:%S +0000")
+    let out = "Date: " + date + "\r\nFrom: " + m.from + "\r\nTo: " + m.to.join(",\r\n ") + "\r\nSubject: " + subject(m.subject) + "\r\nMIME-Version: 1.0\r\n"
+    let mixed = !m.attachments.is_empty()
+    if mixed { out += "Content-Type: multipart/mixed; boundary=\"=_files\"\r\n\r\n--=_files\r\n" }
+    if let .some(html) = m.html {
+        out += "Content-Type: multipart/alternative; boundary=\"=_body\"\r\n\r\n--=_body\r\n"
+        out += part("plain", m.text)
+        out += "--=_body\r\n"
+        out += part("html", html)
+        out += "--=_body--\r\n"
+    } else { out += part("plain", m.text) }
+    for a in m.attachments {
+        out += "--=_files\r\n"
+        out += file(a)?
+    }
+    if mixed { out += "--=_files--\r\n" }
+    .ok(out)
+}
+
+/// A caller's verified TLS channel. Read one reply line without CRLF, write all
+/// bytes including CRLF. Caller owns the connection and enforces timeouts.
+pub struct Channel {
+    read: fn() !net !alloc -> Result(Option(str), MailError)
+    write: fn(str) !net !alloc -> Result(unit, MailError)
+}
+
+fn reply(c: Channel, code: str) !alloc !net -> Result(str, MailError) {
+    let out = ""
+    for _ in 0..64 {
+        let .some(line) = (c.read)()? else { return .err(bad("SMTP connection closed")) }
+        if line.len() < 3 || line.len() > 512 || !line.starts_with(code) { return .err(bad("unexpected SMTP reply, expected " + code)) }
+        out += line + "\n"
+        if line.len() == 3 || line.byte(3) == 32 { return .ok(out) }
+        if line.byte(3) != 45 { break }
+    }
+    .err(bad("invalid multiline reply"))
+}
+
+fn command(c: Channel, line: str, code: str) !alloc !net -> Result(unit, MailError) {
+    (c.write)(line + "\r\n")?
+    let _ = reply(c, code)?
+    .ok
+}
+
+fn authenticate(c: Channel, auth: Credentials, caps: str) !alloc !net -> Result(unit, MailError) {
+    if !header(auth.user) || !header(auth.password) || auth.user.len() > 150 || auth.password.len() > 150 { return .err(bad("invalid credentials")) }
+    let method = match auth.method { .plain => "PLAIN", .login => "LOGIN" }
+    let offered = false
+    for line in caps.upper().lines() {
+        if (line.starts_with("250-AUTH ") || line.starts_with("250 AUTH ")) && line.words().contains(method) { offered = true }
+    }
+    if !offered { return .err(bad("AUTH mechanism unavailable")) }
+    if auth.method == .plain {
+        let zero = str.from_code(0)
+        return command(c, "AUTH PLAIN " + bytes.base64((zero + auth.user + zero + auth.password).bytes()), "235")
+    }
+    command(c, "AUTH LOGIN", "334")?
+    command(c, bytes.base64(auth.user.bytes()), "334")?
+    command(c, bytes.base64(auth.password.bytes()), "235")
+}
+
+fn deliver(c: Channel, m: Message, data: str, auth: Option(Credentials)) !alloc !net -> Result(unit, MailError) {
+    let _ = reply(c, "220")?
+    (c.write)("EHLO localhost\r\n")?
+    let caps = reply(c, "250")?
+    if let .some(a) = auth { authenticate(c, a, caps)? }
+    command(c, "MAIL FROM:<" + m.from + ">", "250")?
+    for addr in m.to { command(c, "RCPT TO:<" + addr + ">", "250")? }
+    command(c, "DATA", "354")?
+    command(c, data.replace("\r\n.", "\r\n..") + ".", "250")?
+    let _ = command(c, "QUIT", "221")
+    .ok
+}
+
+/// Submit with AUTH PLAIN or LOGIN on a fresh TLS channel before reading its greeting.
+pub fn submit(secure: Channel, m: Message, auth: Credentials) !alloc !net !time -> Result(unit, MailError) {
+    deliver(secure, m, compose(m)?, .some(auth))
+}
+fn network(e: net.NetError) !alloc -> MailError { bad(e.show()) }
+/// Deliver without TLS. Refuses credentials before connecting.
+pub fn send(options: Options, m: Message) !alloc !net !time -> Result(unit, MailError) {
+    if options.credentials.is_some() { return .err(bad("AUTH requires TLS, unavailable in std/net")) }
+    let data = compose(m)?
+    let conn = net.connect(options.host, options.port, options.timeout).map_err(network)?
+    defer { let _ = conn.close() }
+    conn.set_timeout(options.timeout).map_err(network)?
+    let channel = Channel {
+        read: || conn.read_line().map_err(network)
+        write: |s| conn.write_text(s).map_err(network)
+    }
+    deliver(channel, m, data, .none)
+}
+
+test "headers reject line breaks" {
+    let m = Message { from: "a@b", to: ["b@a"], subject: "hi\nBcc: c@d" }
+    assert(compose(m).is_err())
+    m.subject = "hello"
+    m.attachments = [Attachment { name: "x\ry", data: [] }]
+    assert(compose(m).is_err())
+    m.attachments = []
+    m.to = ["a@b\r\nDATA"]
+    assert(compose(m).is_err())
+}
+
+test "no plaintext authentication" {
+    let opts = Options { host: "", credentials: .some(Credentials { user: "u", password: "p" }) }
+    assert(send(opts, Message { from: "a@b", to: ["c@d"] }).is_err())
+}
+
+test "random headers" (s: str) {
+    let _ = compose(Message { from: "a@b", to: ["x@y"], subject: s, text: s })
+}
+
+test "SASL exchanges with scripted challenges" {
+    let server = net.listen("127.0.0.1", 0)?
+    let client = net.connect("127.0.0.1", server.port(), 2.0)?
+    let peer = server.accept()?
+    peer.set_timeout(2.0)?
+    client.set_timeout(2.0)?
+    let c = Channel {
+        read: || client.read_line().map_err(network)
+        write: |s| client.write_text(s).map_err(network)
+    }
+    peer.write_text("235 ok\r\n334 user\r\n334 pass\r\n235 ok\r\n")?
+    let auth = Credentials { user: "u", password: "p" }
+    let caps = "250 AUTH PLAIN LOGIN"
+    authenticate(c, auth, caps)?
+    auth.method = .login
+    authenticate(c, auth, caps)?
+    for line in ["AUTH PLAIN AHUAcA==", "AUTH LOGIN", "dQ==", "cA=="] {
+        assert_eq(peer.read_line()?, .some(line))
+    }
+}

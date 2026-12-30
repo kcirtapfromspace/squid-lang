@@ -93,6 +93,11 @@ PROBES = {
     "tar": 'read([])',
     "cbor": 'decode_value([])',
     "msgpack": 'decode_value([])',
+    "yaml": 'parse("")',
+    "xml": 'parse("")',
+    "mail": 'compose(mail.Message { from: "", to: [] })',
+    "cron": 'parse("@daily")',
+    "glob": 'compile("*")',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 
