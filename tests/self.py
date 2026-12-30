@@ -70,7 +70,6 @@ def build(compiler, stage):
 
 # Each probe calls the module from a program with a main. Core is implicit.
 PROBES = {
-    "_lz": "log2(8)",
     "native": 'compile("", "", [], [])',
     "explore": 'explore(0, |s| [explore.Step { name: "stay", to: s }], |_| true, 1)',
     "audio": 'fft([],false)',
@@ -172,6 +171,7 @@ def programs(ref, folder, match):
         label = f"std/{name}"
         if match and match not in label:
             continue
+        if name.startswith("_"): continue  # Only the library may import it.
         if name not in PROBES:
             raise Failure(f"add a probe for {label}")
         file = folder / module.name

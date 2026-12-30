@@ -867,8 +867,8 @@ const App = struct {
         var w = Io.File.stdout().writerStreaming(app.io, &buf);
         if (app.paths.items.len == 0 or std.mem.eql(u8, app.paths.items[0], "std")) {
             for (project.libs) |l| {
-                // Of no use to anyone but the compiler in Squid.
-                if (std.mem.eql(u8, l.name, "native")) continue;
+                // Of no use to anyone but the compiler in Squid, or the library itself.
+                if (std.mem.eql(u8, l.name, "native") or l.name[0] == '_') continue;
                 // The first sentence.
                 var lines = std.mem.splitScalar(u8, l.source, '\n');
                 var intro: []const u8 = "";

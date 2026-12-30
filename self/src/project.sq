@@ -159,8 +159,11 @@ pub fn Project.standard(mut self, name: str) !alloc !fs !panic -> Option(i64) {
 fn Project.import_module(mut self, from: i64, im: tree.Import) !alloc !fs !panic -> Option(i64) {
     let package = self.modules[from].package
     if let .some(lib) = im.path.strip_prefix("std/") {
-        if !LIBS.contains(lib) {
-            self.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `${lib}`; it has ${LIBS.join(", ")}")
+        // `_name` is for the library alone.
+        let hidden = lib.starts_with("_") && package != 0 && !self.packages[package].is_std
+        if hidden || !LIBS.contains(lib) {
+            let all = LIBS.filter(|x| !x.starts_with("_"))
+            self.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `${lib}`; it has ${all.join(", ")}")
             return .none
         }
         if self.packages.len() > 1 && self.packages[1].is_std {

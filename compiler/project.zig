@@ -281,16 +281,19 @@ pub const Project = struct {
         const package = p.modules.items[from].package;
         const missing = "there is no {s}";
         if (std.mem.startsWith(u8, im.path, "std/")) {
-            const l = lib(im.path[4..]) orelse {
+            const l = lib(im.path[4..]);
+            // `_name` is for the library alone.
+            const hidden = std.mem.startsWith(u8, im.path[4..], "_") and package != 0 and !p.packages.items[package].is_std;
+            if (l == null or hidden) {
                 p.diags.err("IMP_NOT_FOUND", im.path_span, "the standard library has no `{s}`; it has {s}", .{ im.path[4..], comptime names() });
                 return null;
-            };
+            }
             const path = p.diags.print("{s}.sq", .{im.path});
             if (p.packages.items.len > 1 and p.packages.items[1].is_std) {
                 const file = p.join(&.{ p.packages.items[1].dir, p.diags.print("{s}.sq", .{im.path[4..]}) });
                 if (try p.load(file, 1)) |id| return id;
             }
-            return p.by_path.get(path) orelse try p.add(im.path, path, l.source, 0);
+            return p.by_path.get(path) orelse try p.add(im.path, path, l.?.source, 0);
         }
         if (package == 0) return null;
         if (std.mem.startsWith(u8, im.path, "./") or std.mem.startsWith(u8, im.path, "../")) {
@@ -339,7 +342,9 @@ pub const Project = struct {
 
     fn names() []const u8 {
         var out: []const u8 = "";
-        for (libs, 0..) |l, i| out = out ++ (if (i == 0) "" else ", ") ++ l.name;
+        for (libs) |l| {
+            if (l.name[0] != '_') out = out ++ (if (out.len == 0) "" else ", ") ++ l.name;
+        }
         return out;
     }
 

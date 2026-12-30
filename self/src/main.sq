@@ -619,8 +619,8 @@ fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
     if what == "std" {
         let index = ""
         for name in project.LIBS {
-            // Of no use to anyone but this compiler.
-            if name == "native" { continue }
+            // Of no use to anyone but this compiler, or the library itself.
+            if name == "native" || name.starts_with("_") { continue }
             let intro = ""
             for line in library.std(name + ".sq").unwrap().split("\n") {
                 let .some(body) = line.strip_prefix("/// ") else { break }
