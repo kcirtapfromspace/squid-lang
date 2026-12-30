@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, subprocess, sys, tempfile
+import os, pathlib, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -107,6 +107,28 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run([SQUIDC, "check", "failing.sq", "nothing.sq"], cwd=tmp, stdout=f, stderr=f, env=ENV)
         f.seek(0, 2), f.write("after\n")
     check("output goes after what is there", log.read_text().startswith("before\n") and log.read_text().endswith("after\n"), log.read_text())
+
+    # Standard input in parts, as a protocol wants it: a line, so many bytes, and whether there is more.
+    (tmp / "input.sq").write_text("""import "std/io"
+
+fn main() !io !alloc {
+    print(io.is_ready())
+    let size = io.read_line() ?? ""
+    print("${size} ${io.is_ready()}")
+    print("${str.from_utf8_lossy(io.read(5))} ${io.is_ready()}")
+    print(io.read_line())
+    print(io.read(0))
+    print("${str.from_utf8_lossy(io.read(100))} ${io.is_ready()} ${io.read(1)} ${io.read_line()}")
+}
+""")
+    squidc("build", "input.sq", "-o", "input", cwd=tmp)
+    p = subprocess.Popen(["./input"], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    time.sleep(0.3)
+    p.stdin.write(b"Length: 5\r\nab"), p.stdin.flush()
+    time.sleep(0.1)
+    p.stdin.write(b"\ncd one line\nthe rest\n"), p.stdin.close()
+    got = p.stdout.read().decode()
+    check("standard input in parts", p.wait() == 0 and got == 'false\nLength: 5 true\nab\ncd true\n.some(" one line")\n[]\nthe rest\n true [] .none\n', got)
 
     # This one does not end. C compilers like to think that every loop ends by itself.
     (tmp / "loop.sq").write_text("fn main() !panic {\n    let x = 1\n    while true { x = x * 7 % 1000 }\n}\n")

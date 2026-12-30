@@ -159,7 +159,7 @@ const Analysis = struct {
         for (x.d.files.items, 0..) |f, i| {
             var abs = p.join(&.{ p.cwd, f.path });
             if (x.standard(@intCast(i))) {
-                const folder = p.join(&.{ p.cwd, p.cache, try fmt(a, "sources/{x}", .{std.hash.Wyhash.hash(0, f.source)}) });
+                const folder = p.join(&.{ p.cwd, p.cache, try fmt(a, "sources/{x:0>16}", .{std.hash.Wyhash.hash(0, f.source)}) });
                 abs = p.join(&.{ folder, std.fs.path.basename(f.path) });
             } else if (p.overlay.get(abs)) |copy| {
                 const original = if (eq(abs, path)) patch orelse server.docs.get(abs).?.text else server.docs.get(abs).?.text;
@@ -281,7 +281,7 @@ const Server = struct {
     io: Io,
     cache: Str,
     docs: std.StringArrayHashMapUnmanaged(Doc) = .empty,
-    published: std.StringHashMapUnmanaged(void) = .empty,
+    published: std.StringArrayHashMapUnmanaged(void) = .empty,
     dirty: bool = false,
     stopped: bool = false,
     fn deinit(s: *Server) void {
@@ -294,8 +294,7 @@ const Server = struct {
         s.resetPublished();
     }
     fn resetPublished(s: *Server) void {
-        var it = s.published.keyIterator();
-        while (it.next()) |key| s.g.free(key.*);
+        for (s.published.keys()) |key| s.g.free(key);
         s.published.deinit(s.g);
         s.published = .empty;
     }
@@ -387,8 +386,7 @@ const Server = struct {
                 }
             }
         }
-        var it = s.published.keyIterator();
-        while (it.next()) |uri| if (!files.contains(uri.*)) try s.diagnostics(a, uri.*, &.{});
+        for (s.published.keys()) |uri| if (!files.contains(uri)) try s.diagnostics(a, uri, &.{});
         s.resetPublished();
         for (files.keys(), files.values()) |uri, list| {
             try s.diagnostics(a, uri, list.items);
@@ -471,7 +469,7 @@ const Server = struct {
         const include = get(get(p, "context"), "includeDeclaration");
         var locations: List(Location) = .empty;
         var edits: Changes = .{};
-        var seen: std.AutoHashMapUnmanaged(Span, void) = .empty;
+        var seen: std.AutoArrayHashMapUnmanaged(Span, void) = .empty;
         if (rename or (include == .bool and include.bool)) try seen.put(a, def, {});
         for (x.uses()) |use| if (use.def) |target| {
             if (std.meta.eql(target, def) and !std.meta.eql(use.span, def)) try seen.put(a, use.span, {});
@@ -482,12 +480,11 @@ const Server = struct {
             const target = other.def orelse continue;
             if (seen.contains(other.span) and !std.meta.eql(target, def)) try shorthand.put(a, other.span, {});
         };
-        var it = seen.keyIterator();
-        while (it.next()) |sp| {
-            const loc = x.location(sp.*);
+        for (seen.keys()) |sp| {
+            const loc = x.location(sp);
             if (rename) {
                 const old = x.source(sp.file)[sp.start..sp.end];
-                const replacement = if (shorthand.contains(sp.*)) try fmt(a, "{s}: {s}", .{ old, name }) else name;
+                const replacement = if (shorthand.contains(sp)) try fmt(a, "{s}: {s}", .{ old, name }) else name;
                 try edits.add(a, loc, replacement);
             } else {
                 try x.materialize(a, sp.file);

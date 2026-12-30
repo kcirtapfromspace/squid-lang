@@ -1,0 +1,66 @@
+//! Zig's `std.hash.Wyhash`, so that both compilers can use the same cache.
+
+/// The high half of a 64 by 64 product from four 32 by 32 products.
+fn high(a: u64, b: u64) -> u64 {
+    let mask: u64 = 0xffffffff
+    let x = a & mask
+    let y = b & mask
+    let u = a >> 32
+    let v = b >> 32
+    let mid = u * y + ((x * y) >> 32)
+    u * v + (mid >> 32) + (((mid & mask) + x * v) >> 32)
+}
+
+fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ high(a, b) }
+
+fn read_word(data: str, at: i64, count: i64) -> u64 {
+    let word: u64 = 0
+    for i in 0..count { word = (word << 8) | data.byte(at + count - 1 - i).to_u64() }
+    word
+}
+
+pub fn hash(seed: u64, data: str) !alloc -> str {
+    let k0: u64 = 0xa0761d6478bd642f
+    let k1: u64 = 0xe7037ed1a0b428db
+    let k2: u64 = 0x8ebc6af09c88c6e3
+    let k3: u64 = 0x589965cc75374cc3
+    let state = seed ^ mix(seed ^ k0, k1)
+    let n = data.len()
+    let a: u64 = 0
+    let b: u64 = 0
+    if n <= 16 {
+        if n >= 4 {
+            let q = (n >> 3) << 2
+            a = (read_word(data, 0, 4) << 32) | read_word(data, q, 4)
+            b = (read_word(data, n - 4, 4) << 32) | read_word(data, n - 4 - q, 4)
+        } else if n > 0 {
+            a = (data.byte(0).to_u64() << 16) | (data.byte(n / 2).to_u64() << 8) | data.byte(n - 1).to_u64()
+        }
+    } else {
+        let i = 0
+        let second = state
+        let third = state
+        while i + 48 < n {
+            state = mix(read_word(data, i, 8) ^ k1, read_word(data, i + 8, 8) ^ state)
+            second = mix(read_word(data, i + 16, 8) ^ k2, read_word(data, i + 24, 8) ^ second)
+            third = mix(read_word(data, i + 32, 8) ^ k3, read_word(data, i + 40, 8) ^ third)
+            i += 48
+        }
+        state = state ^ second ^ third
+        while i + 16 < n {
+            state = mix(read_word(data, i, 8) ^ k1, read_word(data, i + 8, 8) ^ state)
+            i += 16
+        }
+        a = read_word(data, n - 16, 8)
+        b = read_word(data, n - 8, 8)
+    }
+    a = a ^ k1
+    b = b ^ state
+    mix(a.wrapping_mul(b) ^ k0 ^ n.to_u64(), high(a, b) ^ k1).to_hex().pad_start(16, "0")
+}
+
+test "cache keys agree with Zig" {
+    assert_eq(hash(0, ""), "0409638ee2bde459")
+    assert_eq(hash(2, "abc"), "32dd92e4b2915153")
+    assert_eq(hash(5, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"), "ff42329b90e50d58")
+}

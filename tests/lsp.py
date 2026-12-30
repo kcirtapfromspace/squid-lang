@@ -25,7 +25,11 @@ def receive():
     header = proc.stdout.readline()
     assert header.startswith(b"Content-Length:"), header
     assert proc.stdout.readline() == b"\r\n"
-    msg = json.loads(proc.stdout.read(int(header.split()[1])))
+    raw = proc.stdout.read(int(header.split()[1]))
+    if log := os.environ.get("SQUID_LSP_LOG"):  # For tests/self.py, which compares two servers.
+        with open(log, "ab") as f:
+            f.write(header + raw.replace(root.as_uri()[7:].encode(), b"ROOT") + b"\n")
+    msg = json.loads(raw)
     signal.alarm(0)
     return msg
 
@@ -181,6 +185,25 @@ fn main() !io {
     assert not diagnostics(uri)
     for i in range(2000):
         assert not change(text.replace("42", str(i)))
+    # What makes no sense, and names that are used often.
+    query("missing", fail=True)
+    query("hover", 99999, 42, fail=True)
+    query("hover", 0, 99999)
+    query("hover", -1, 0, fail=True)
+    query("hover", 4, 10, fail=True)
+    query("hover", 1, 1.0, fail=True)
+    query("hover", 4, 16)
+    change("fn f(x: i64) -> i64 { x + x + x + x + x + x + x + x + x + x + x + x + x }")
+    query("references", 0, 5, context=dict(includeDeclaration=True))
+    query("rename", 0, 5, newName="val")
+    change("fn f(x: i64) { x.whatever() }")
+    query("hover", 0, 19)
+    query("definition", 0, 19)
+    query("completion", 0, 17)
+    change("fn f() { let a = ")
+    for method in ("codeAction", "documentSymbol", "formatting"):
+        query(method)
+    query("references", 0, 1)
     assert call("shutdown") is None
     send("exit")
     signal.alarm(10)

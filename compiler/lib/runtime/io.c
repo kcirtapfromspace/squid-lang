@@ -1,23 +1,50 @@
-static bool sqx_io__read(bool line, SqVec **out) {
+#include <poll.h>
+
+// Not stdio's buffer, as nobody could tell whether there is something in it.
+static struct { uint8_t data[1 << 16]; size_t at, end; } sq_in;
+
+// Whether there is a byte at `sq_in.at`; waits for one.
+static bool sq_in_more(void) {
+    while (sq_in.at == sq_in.end) {
+        ssize_t n = read(0, sq_in.data, sizeof sq_in.data);
+        if (n < 0 && errno == EINTR) continue;
+        sq_in.at = 0;
+        sq_in.end = n > 0 ? (size_t)n : 0;
+        if (n <= 0) return false;
+    }
+    return true;
+}
+
+// Until a line's end, or `max` bytes. False when there was nothing any more.
+static bool sqx_io__read(bool line, int64_t max, SqVec **out) {
     flockfile(stdin);
-    bool ok = true;
-    for (;;) {
-        errno = 0;
-        int c = getc_unlocked(stdin);
-        if (c == EOF) {
-            if (ferror(stdin) && errno == EINTR) { clearerr(stdin); continue; }
-            ok = !ferror(stdin) && sq_vec_len(*out) > 0;
-            break;
-        }
-        if (line && c == '\n') {
+    bool any = false;
+    while (sq_vec_len(*out) < max && sq_in_more()) {
+        any = true;
+        uint8_t *from = sq_in.data + sq_in.at;
+        size_t n = sq_in.end - sq_in.at;
+        if ((uint64_t)n > (uint64_t)(max - sq_vec_len(*out))) n = (size_t)(max - sq_vec_len(*out));
+        uint8_t *stop = line ? memchr(from, '\n', n) : NULL;
+        if (stop) n = (size_t)(stop - from);
+        sq_vec_own(out, n, &sq_t_u8);
+        memcpy((*out)->data + (*out)->len, from, n);
+        (*out)->len += n;
+        sq_in.at += n + (stop != NULL);
+        if (stop) {
             if (sq_vec_len(*out) && (*out)->data[(*out)->len - 1] == '\r') (*out)->len--;
             break;
         }
-        uint8_t b = c;
-        sq_vec_push(out, &b, &sq_t_u8);
     }
     funlockfile(stdin);
-    return ok;
+    return any;
+}
+
+static bool sqx_io_is_ready(void) {
+    flockfile(stdin);
+    struct pollfd p = {.fd = 0, .events = POLLIN};
+    bool ready = sq_in.at < sq_in.end || poll(&p, 1, 0) > 0;
+    funlockfile(stdin);
+    return ready;
 }
 
 static bool sqx_io_write_bytes(SqVec *v) {

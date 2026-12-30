@@ -1,5 +1,4 @@
 //! The language server over standard input and output.
-import "std/bytes"
 import "std/fs"
 import "std/io"
 import "std/json"
@@ -13,6 +12,7 @@ import "./project"
 import "./sema"
 import "./tree"
 import "./types"
+import "./wyhash"
 
 const MAX_TEXT = 16 << 20
 
@@ -78,73 +78,6 @@ fn path_of(uri: str) !alloc -> Option(str) {
 }
 fn uri_of(file: str) !alloc -> str { "file://" + url.encode(file).replace("%2F", "/") }
 
-// Zig's seed-zero Wyhash is visible both in cache paths and in the order of references.
-const K0: u64 = 0xa0761d6478bd642f
-const K1: u64 = 0xe7037ed1a0b428db
-const K2: u64 = 0x8ebc6af09c88c6e3
-const K3: u64 = 0x589965cc75374cc3
-
-fn high(a: u64, b: u64) -> u64 {
-    let mask: u64 = 0xffffffff
-    let x = (a >> 32) * (b & mask) + (((a & mask) * (b & mask)) >> 32)
-    let y = (a & mask) * (b >> 32) + (x & mask)
-    (a >> 32) * (b >> 32) + (x >> 32) + (y >> 32)
-}
-fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ high(a, b) }
-
-fn wyhash(data: Vec(u8)) !panic -> u64 {
-    let n = data.len()
-    let seed = mix(K0, K1)
-    let a: u64 = 0
-    let b: u64 = 0
-    if n <= 16 {
-        // File URIs and spans are always at least four bytes.
-        let q = (n >> 3) << 2
-        a = (bytes.read_u32_le(data, 0).unwrap().to_u64() << 32) | bytes.read_u32_le(data, q).unwrap().to_u64()
-        b = (bytes.read_u32_le(data, n - 4).unwrap().to_u64() << 32) | bytes.read_u32_le(data, n - 4 - q).unwrap().to_u64()
-    } else {
-        let i = 0
-        let x = seed
-        let y = seed
-        while i + 48 < n {
-            seed = mix(bytes.read_u64_le(data, i).unwrap() ^ K1, bytes.read_u64_le(data, i + 8).unwrap() ^ seed)
-            x = mix(bytes.read_u64_le(data, i + 16).unwrap() ^ K2, bytes.read_u64_le(data, i + 24).unwrap() ^ x)
-            y = mix(bytes.read_u64_le(data, i + 32).unwrap() ^ K3, bytes.read_u64_le(data, i + 40).unwrap() ^ y)
-            i += 48
-        }
-        seed = seed ^ x ^ y
-        while i + 16 < n {
-            seed = mix(bytes.read_u64_le(data, i).unwrap() ^ K1, bytes.read_u64_le(data, i + 8).unwrap() ^ seed)
-            i += 16
-        }
-        a = bytes.read_u64_le(data, n - 16).unwrap()
-        b = bytes.read_u64_le(data, n - 8).unwrap()
-    }
-    a = a ^ K1
-    b = b ^ seed
-    mix(a.wrapping_mul(b) ^ K0 ^ n.to_u64(), high(a, b) ^ K1)
-}
-
-fn place(mut slots: Vec(i64), hash: u64, index: i64) !alloc {
-    let i = (hash & (slots.len() - 1).to_u64()).to_i64()
-    while slots[i] >= 0 { i = (i + 1) % slots.len() }
-    slots[i] = index
-}
-
-// Zig scans the occupied slots of a linear probing table, including when it grows.
-fn order(hashes: Vec(u64)) !alloc -> Vec(i64) {
-    let slots = Vec.filled(8, -1)
-    for i, h in hashes {
-        if i >= slots.len() * 8 / 10 {
-            let bigger = Vec.filled(slots.len() * 2, -1)
-            for j in slots { if j >= 0 { place(mut bigger, hashes[j], j) } }
-            slots = bigger
-        }
-        place(mut slots, h, i)
-    }
-    slots.filter(|i| i >= 0)
-}
-
 fn cached_source(file: str, src: str) !alloc -> bool { library.std(path.stem(file) + ".sq") == .some(src) }
 
 // A parse failure keeps the preceding parseable snapshot for read-only queries.
@@ -194,8 +127,7 @@ fn create(server: Server, file: str, patch: Option(str)) !alloc !fs !panic !proc
     for i, f in x.s.diags.files {
         let abs = project.join(p.cwd, f.path)
         if x.standard(i) {
-            let hash = wyhash(f.source.bytes()).to_hex()
-            abs = project.join(sources, hash + "/" + path.name(f.path))
+            abs = project.join(sources, wyhash.hash(0, f.source) + "/" + path.name(f.path))
         } else if let .some(copy) = p.overlay.get(abs) {
             let original = if file == abs { patch ?? server.docs[abs].text } else { server.docs[abs].text }
             if copy != original {
@@ -216,32 +148,19 @@ fn Analysis.standard(self, file: i64) -> bool {
     false
 }
 
-// Exclusive creation keeps an existing cache entry intact.
-extern fn strndup(text: str) !ffi -> u64 from "c"
-extern fn free(p: u64) !ffi from "c"
-extern fn fopen(file: u64, mode: u64) !ffi -> u64 from "c"
-extern fn fputs(text: u64, stream: u64) !ffi -> i32 from "c"
-extern fn fclose(stream: u64) !ffi -> i32 from "c"
-extern fn fileno(stream: u64) !ffi -> i32 from "c"
-extern fn fchmod(fd: i32, mode: i32) !ffi -> i32 from "c"
-
-fn Analysis.materialize(self, file: i64) !alloc !ffi !fs -> Option(unit) {
+/// Writes a file of the library where an editor can open it.
+fn Analysis.materialize(self, file: i64) !alloc !fs -> Option(unit) {
     if !self.standard(file) { return .some }
     let target = path_of(self.uris[file])?
-    let .ok(_) = fs.make_dir(path.parent(target)?) else { return .none }
-    let name = strndup(target)
-    defer free(name)
-    let mode = strndup("wx")
-    defer free(mode)
-    if name == 0 || mode == 0 { return .none }
-    let stream = fopen(name, mode)
-    if stream == 0 { return if fs.exists(target) { .some } else { .none } }
-    let text = strndup(self.source(file))
-    defer free(text)
-    // 0444, on the descriptor we just created.
-    let ok = text != 0 && fchmod(fileno(stream), 292) == 0 && fputs(text, stream) >= 0
-    if fclose(stream) != 0 || !ok { return .none }
+    if fs.exists(target) { return .some }
+    if keep(target, self.source(file)).is_err() { return .none }
     .some
+}
+
+fn keep(file: str, text: str) !alloc !fs -> Result(unit, fs.FsError) {
+    fs.make_dir(path.parent(file) ?? "/")?
+    fs.write_atomic(file, text.bytes())?
+    fs.make_readonly(file)
 }
 
 fn Analysis.source(self, file: i64) -> str { self.s.diags.files[file].source }
@@ -412,7 +331,7 @@ fn Server.analyze(mut self) !alloc !fs !panic !proc -> Option(unit) {
     .some
 }
 
-fn Server.publish(mut self) !alloc !ffi !fs !panic !io {
+fn Server.publish(mut self) !alloc !fs !io {
     let files: HashMap(str, Vec(Diagnostic)) = HashMap.new()
     for _, d in self.docs {
         let .some(x) = d.current else { continue }
@@ -433,10 +352,7 @@ fn Server.publish(mut self) !alloc !ffi !fs !panic !io {
             }
         }
     }
-    for i in order(self.published.map(|uri| wyhash(uri.bytes()))) {
-        let uri = self.published[i]
-        if !files.contains(uri) { diagnostics(uri, []) }
-    }
+    for uri in self.published { if !files.contains(uri) { diagnostics(uri, []) } }
     self.published = []
     for uri, list in files {
         diagnostics(uri, list)
@@ -451,7 +367,7 @@ fn diagnostics(uri: str, items: Vec(Diagnostic)) !alloc !io {
 struct Contents { kind: str = "markdown", value: str }
 struct Hover { contents: Contents, range: Range }
 
-fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !ffi !fs !panic !io !proc -> Option(unit) {
+fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !fs !panic !io !proc -> Option(unit) {
     if method == "initialize" {
         let capabilities = """
             {"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":true},
@@ -527,17 +443,7 @@ fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !
             if let .some(target) = other.def && seen.contains(other.span) && target != def { shorthand.insert(other.span) }
         }
     }
-    let spans = seen.items()
-    let hashes: Vec(u64) = []
-    for sp in spans {
-        let data: Vec(u8) = []
-        bytes.put_u32_le(mut data, sp.file.to_u32())
-        bytes.put_u32_le(mut data, sp.start.to_u32())
-        bytes.put_u32_le(mut data, sp.end.to_u32())
-        hashes.push(wyhash(data))
-    }
-    for i in order(hashes) {
-        let sp = spans[i]
+    for sp in seen.items() {
         let loc = x.location(sp)
         if rename {
             let old = x.source(sp.file)[sp.start..sp.end]
@@ -809,44 +715,26 @@ fn symbols(x: Analysis) !alloc -> Vec(Symbol) {
 }
 
 // Read exactly through the end of each frame so poll sees any queued edit.
-fn frame(input: fs.File) !alloc !fs -> Option(str) {
+/// The next message: lines of a head, one of which tells the length, an empty line, and the text.
+fn frame() !alloc !io -> Option(str) {
     let len: Option(i64) = .none
-    while true {
-        let line: Vec(u8) = []
-        while true {
-            let .ok(b) = input.read(1) else { return .none }
-            let c = b.first()?
-            if c == '\n' { break }
-            if line.len() <= 16384 { line.push(c) }
+    while let .some(line) = io.read_line() {
+        let header = line.trim()
+        if header != "" {
+            let prefix = "content-length:"
+            if let .some(start) = header.lower().find(prefix) { len = header[start + prefix.len()..].trim().to_i64() }
+            continue
         }
-        if line.len() >= 16384 { continue }
-        let header = str.from_utf8_lossy(line).trim()
-        if header == "" {
-            let .some(n) = len else { continue }
-            if n < 0 || n > 128 << 20 {
-                len = .none
-                continue
-            }
-            let .ok(data) = input.read(n) else { return .none }
-            if data.len() != n { return .none }
-            return .some(str.from_utf8(data) ?? "")
+        let .some(n) = len else { continue }
+        if n < 0 || n > 128 << 20 {
+            len = .none
+            continue
         }
-        let prefix = "content-length:"
-        if let .some(start) = header.lower().find(prefix) { len = header[start + prefix.len()..].trim().to_i64() }
+        let data = io.read(n)
+        if data.len() != n { return .none }
+        return .some(str.from_utf8(data) ?? "")
     }
-}
-
-extern fn calloc(count: i64, size: i64) !ffi -> u64 from "c"
-extern fn memset(dest: u64, value: i32, size: i64) !ffi -> u64 from "c"
-extern fn poll(fds: u64, count: i32, timeout: i32) !ffi -> i32 from "c"
-
-fn pending() !ffi -> bool {
-    // Native little-endian pollfd: stdin, POLLIN, revents.
-    let fd = calloc(1, 8)
-    if fd == 0 { return false }
-    defer free(fd)
-    let _ = memset(fd + 4, 1, 1)
-    poll(fd, 1, 0) > 0
+    .none
 }
 
 // Zig keeps -0 and numbers outside f64's range as non-integers.
@@ -895,20 +783,19 @@ test "noninteger protocol numbers and literal text" {
     assert_eq(v.at(3), .some(.str("-0")))
 }
 
-pub fn run(cache: str) !alloc !fs !ffi !panic !io !proc {
+pub fn run(cache: str) !alloc !fs !panic !io !proc {
     let server = Server { cache }
-    let .ok(input) = fs.open("/dev/stdin") else { return }
     let publish = false
     while true {
         // Check the pipe again after analysis. A newer edit supersedes this batch.
-        if publish && !pending() {
+        if publish && !io.is_ready() {
             if server.analyze().is_none() { return }
-            if !pending() {
+            if !io.is_ready() {
                 server.publish()
                 publish = false
             }
         }
-        let .some(text) = frame(input) else { return }
+        let .some(text) = frame() else { return }
         let .ok(msg) = message(text) else {
             let _ = fail(.null, -32700, "Invalid JSON")
             continue

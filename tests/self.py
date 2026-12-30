@@ -5,6 +5,8 @@ python3 tests/self.py                         # pack, compare, bootstrap, run su
 python3 tests/self.py stage1                  # build tmp/self/stage1 only
 python3 tests/self.py compare --mode json --match tests/errors
 python3 tests/self.py compare --mode doc      # module index, standard items and .sq files
+python3 tests/self.py compare --mode lsp      # every reply of a session with the language server
+python3 tests/self.py random --count 4000 --seed 7   # programs nobody wrote
 python3 tests/self.py proof                   # compare stage 2 and 3 C
 python3 tests/self.py suites --suite run      # build stage 2 and use it
 
@@ -15,15 +17,17 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import types
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path("tmp/self")
 SELF = Path("self")
-MODES = {"doc": ["doc"], "json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
+MODES = {"doc": ["doc"], "lsp": ["lsp"], "json": ["check", "--json"], "text": ["check"], "c": ["build", "--emit-c"]}
 SUITES = ("run", "std", "cli", "docs", "regex", "fuzz", "flow", "http_stress", "ws", "postgres")
 
 
@@ -120,11 +124,117 @@ def doc_cases(match):
 
 def compare(ref, stage, options):
     modes = options.mode or list(MODES)
-    ok = True
+    ok = "lsp" not in modes or compare_lsp(ref, stage)
     if "doc" in modes:
-        ok = compare_modes(ref, stage, options, ["doc"])
-    other = [mode for mode in modes if mode != "doc"]
+        ok &= compare_modes(ref, stage, options, ["doc"])
+    other = [mode for mode in modes if mode not in ("doc", "lsp")]
     return (not other or compare_modes(ref, stage, options, other)) and ok
+
+
+def compare_lsp(ref, stage):
+    logs = []
+    for name, compiler in (("ref", ref), ("stage1", stage)):
+        log = WORK / f"lsp-{name}.txt"
+        log.unlink(missing_ok=True)
+        env = dict(os.environ, SQUIDC=str(compiler), SQUID_LSP_LOG=str(log))
+        require(run(sys.executable, "tests/lsp.py", env=env), f"tests/lsp.py with {compiler}")
+        logs.append(log.read_bytes().split(b"\nContent-Length"))
+    for i, (a, b) in enumerate(zip(*logs)):
+        if a != b:
+            print(f"FAIL lsp: reply {i}: {difference(a, b)}")
+            break
+    same = sum(a == b for a, b in zip(*logs))
+    print(f"lsp: {same}/{max(map(len, logs))} replies equal", flush=True)
+    return logs[0] == logs[1]
+
+
+OPERATORS = (("+", "-", "*", "/", "%", "&", "|", "^"), ("<", "<=", ">", ">=", "==", "!="), ("&&", "||"), ("+=", "-=", "*="))
+
+
+def vary(text, rnd):
+    """Another program, which is good more often than not."""
+    kind = rnd.random()
+    if kind < 0.4:
+        group = rnd.choice(OPERATORS)
+        spots = list(re.finditer("(?<= )(?:" + "|".join(map(re.escape, group)) + ")(?= )", text))
+        new = rnd.choice(group)
+    elif kind < 0.5:
+        spots, new = list(re.finditer(r"\b(?:true|false)\b", text)), rnd.choice(("true", "false"))
+    elif kind < 0.65:
+        spots, new = list(re.finditer(r"\b\d+\b", text)), rnd.choice(("0", "1", "2", "7", "255", "300", "9223372036854775807"))
+    elif kind < 0.7:  # A bad one.
+        spots, new = list(re.finditer(r"\w+|[^\w\s]", text)), rnd.choice(("", "x", "(", "str", ".none", "match"))
+    else:
+        lines = text.split("\n")
+        whole = [i for i, l in enumerate(lines) if l.startswith("    ") and l.strip() and l.count("{") == l.count("}")]
+        if whole:
+            i = rnd.choice(whole)
+            if kind < 0.8: del lines[i]
+            elif kind < 0.87: lines.insert(i, lines[i])
+            elif kind < 0.94: lines[i:i + 2] = reversed(lines[i:i + 2])
+            else: lines[i] = re.sub("^( +)", r"\1defer ", lines[i])
+        return "\n".join(lines)
+    if not spots:
+        return text
+    m = rnd.choice(spots)
+    return text[:m.start()] + new + text[m.end():]
+
+
+def written(name):
+    """What makes the programs of tests/fuzz.py or tests/flow.py; they run when they are imported."""
+    source = Path(f"tests/{name}.py").read_text()
+    module = types.ModuleType(name)
+    module.__file__ = str(ROOT / f"tests/{name}.py")
+    sys.modules[name] = module
+    exec(compile(source[:source.rindex("\nif __name__" if name == "flow" else "\ndef main")], name, "exec"), module.__dict__)
+    return module.Gen
+
+
+def compare_random(ref, stage, options):
+    rnd = random.Random(options.seed)
+    texts = [p.read_text() for root in ("tests/run", "tests/errors", "examples") for p in sorted(Path(root).glob("*.sq"))]
+    fuzz, flow = written("fuzz"), written("flow")
+
+    def program(i):
+        seed = options.seed * 1_000_003 + i
+        if i % 10 == 0:
+            return fuzz(seed).program(seed % 3 + 1)[0]
+        if i % 10 == 1:
+            try:
+                return flow(seed).program()[0]
+            except Exception:
+                pass  # It would run for too long.
+        text = rnd.choice(texts)
+        for _ in range(rnd.choice((1, 2, 3, 5))):
+            text = vary(text, rnd)
+        return text
+
+    with tempfile.TemporaryDirectory(dir=WORK) as temp:
+        jobs = [(i, program(i)) for i in range(options.count)]
+
+        def one(job):
+            i, text = job
+            file, output = Path(temp) / f"p{i}.sq", Path(temp) / f"p{i}.c"
+            file.write_text(text)
+            run(ref, "fix", file)
+            results = []
+            for compiler in (ref, stage):
+                output.unlink(missing_ok=True)
+                p = run(compiler, "build", "--emit-c", file, "-o", output)
+                results.append((p.stdout, p.stderr, p.returncode, output.read_bytes() if output.exists() else None))
+            output.unlink(missing_ok=True)
+            if results[0] != results[1]:
+                kept = WORK / f"differs-{options.seed}-{i}.sq"
+                kept.write_text(file.read_text())
+                print(f"FAIL {kept}: exit {results[0][2]} and {results[1][2]}", flush=True)
+            file.unlink()
+            return results[0] == results[1], results[0][3] is not None
+
+        with ThreadPoolExecutor(options.jobs) as pool:
+            results = list(pool.map(one, jobs))
+    same = sum(s for s, _ in results)
+    print(f"random: {same}/{len(results)} equal, {sum(c for _, c in results)} of them with C", flush=True)
+    return same == len(results)
 
 
 def compare_modes(ref, stage, options, modes):
@@ -213,10 +323,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("part", nargs="?", choices=["all", "stage1", "compare", "proof", "suites"], default="all")
+    parser.add_argument("part", nargs="?", choices=["all", "stage1", "compare", "random", "proof", "suites"], default="all")
     parser.add_argument("--match", default="", help="substring of the program path or std/NAME")
     parser.add_argument("--mode", action="append", choices=MODES)
     parser.add_argument("--suite", action="append", choices=SUITES)
+    parser.add_argument("--count", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("-j", "--jobs", type=int, choices=range(1, 5), default=4)
     parser.add_argument("--ref", default=os.environ.get("SQUIDC", "zig-out/bin/squidc"))
     options = parser.parse_args()
@@ -225,16 +337,12 @@ def main():
     os.environ.update(TMPDIR=str(WORK.resolve()), SQUID_CACHE=str(WORK.resolve() / "cache"))
     ref = options.ref
     require(run(ref, "run", "self/pack.sq"), "packing the library")
-    missing = [name for name in ("parser", "report", "format", "codegen")
-               if not (SELF / "src" / f"{name}.sq").exists()]
-    if not re.search(r"^pub fn Sema\.run\(", (SELF / "src/sema.sq").read_text(), re.M):
-        missing.append("Sema.run")
-    if missing:
-        raise Failure("stage 1 needs " + ", ".join(missing))
     first = build(ref, 1)
     ok = True
     if options.part in ("all", "compare"):
         ok = compare(ref, first, options)
+    if options.part in ("all", "random"):
+        ok &= compare_random(ref, first, options)
     if options.part in ("all", "proof", "suites"):
         second = build(first, 2)
         if options.part != "suites":

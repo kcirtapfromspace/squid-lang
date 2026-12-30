@@ -1,18 +1,28 @@
 /// Standard input and output, beyond `print`.
 
-extern fn _read(line: bool, mut bytes: Vec(u8)) !io !alloc -> bool from "squid"
+extern fn _read(line: bool, max: i64, mut bytes: Vec(u8)) !io !alloc -> bool from "squid"
 
 /// One line without LF or CRLF, replacing invalid UTF-8. None at EOF or on failure.
 pub fn read_line() !io !alloc -> Option(str) {
     let bytes: Vec(u8) = []
-    if !_read(true, mut bytes) { return .none }
+    if !_read(true, 9223372036854775807, mut bytes) { return .none }
     .some(str.from_utf8_lossy(bytes))
 }
+
+/// The next `count` bytes; fewer only at EOF or on failure.
+pub fn read(count: i64) !io !alloc -> Vec(u8) {
+    let bytes: Vec(u8) = []
+    let _ = _read(false, count, mut bytes)
+    bytes
+}
+
+/// Whether reading would not wait: something is there, or it is the end.
+pub extern fn is_ready() !io -> bool from "squid"
 
 /// Remaining standard input up to EOF or a read error.
 pub fn read_bytes() !io !alloc -> Vec(u8) {
     let bytes: Vec(u8) = []
-    let _ = _read(false, mut bytes)
+    let _ = _read(false, 9223372036854775807, mut bytes)
     bytes
 }
 

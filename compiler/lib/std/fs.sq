@@ -228,6 +228,12 @@ pub fn make_executable(path: str) !fs !alloc -> Result(unit, FsError) {
     _check(_path(path, "", 5, mut out), path, "make executable")
 }
 
+/// Nobody can write to it any more, but it can be replaced or removed.
+pub fn make_readonly(path: str) !fs !alloc -> Result(unit, FsError) {
+    let out = ""
+    _check(_path(path, "", 8, mut out), path, "make read-only")
+}
+
 /// The target as stored in the symlink.
 pub fn read_link(path: str) !fs !alloc -> Result(str, FsError) {
     let out = ""
@@ -296,6 +302,8 @@ test "handles, metadata and aliasing" {
     assert_eq(reader.read_line()?, .some("end\r"))
     assert(reader.seek(-1).is_err())
     make_executable(p)?
+    make_readonly(p)?
+    assert(append_text(p, "x").is_err())
     rename(p, d + "/other")?
     remove_all(d)?
 }

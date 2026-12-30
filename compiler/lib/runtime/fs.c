@@ -358,6 +358,7 @@ static int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out) {
         if (!r) FS_TRY(r, chmod(p, (st.st_mode & 07777) | S_IXUSR));
         break;
     }
+    case 8: FS_TRY(r, chmod(p, 0444)); break;
     case 6: {
         char buf[PATH_MAX];
         ssize_t n;
