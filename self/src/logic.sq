@@ -219,8 +219,8 @@ pub fn Terms.wide(mut self, n: i64, rest: i64) !alloc -> i64 {
 pub fn Terms.yes(mut self) !alloc -> i64 { self.app(.yes, [], .truth) }
 pub fn Terms.no(mut self) !alloc -> i64 { self.app(.no, [], .truth) }
 
-/// Not above 1 if there is none that can be used; the lowest number of all has no opposite.
-fn common(s: Sum) -> i64 { if s.parts.any(|p| p.by == LEAST) { 1 } else { s.parts.fold(0, |g, p| gcd(g, p.by)) } }
+/// Zero if the lowest number occurs. It has no opposite, even when dividing by -1.
+fn common(s: Sum) -> i64 { if s.parts.any(|p| p.by == LEAST) { 0 } else { s.parts.fold(0, |g, p| gcd(g, p.by)) } }
 
 /// `t >= 0`. Among integers, 2x + 1 >= 0 says the same as x >= 0.
 pub fn Terms.natural(mut self, t: i64) !alloc -> i64 {
@@ -849,6 +849,19 @@ test "one form for each statement" {
     let e = t.natural(t.sub(far, x))
     let back = t.not(e)
     assert_eq(t.not(back), e)
+}
+
+test "a total with the lowest coefficient" {
+    let t = Terms {}
+    let x = t.unknown("x", .number)
+    let z = t.number(0)
+    let f = t.equal(x, z)
+    let part = Weighted { fact: 0, by: -(1 << 62) }
+    let sum = t.step([f], .total([part, part])).unwrap()
+    let half = t.plus(z, x, -(1 << 62))
+    let whole = t.add(half, half)
+    assert_eq(sum, t.equal(whole, z))
+    assert(sum != t.no())
 }
 
 test "a proof is checked" {
