@@ -228,7 +228,7 @@ class Gen:
                 n = v[0]
                 return n, lambda e: dup(e[n])
             return self.lit(t)
-        ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both"]
+        ways = ["var", "var", "field", "index", "same", "first", "block", "if", "swap", "match", "coalesce", "both", "fold"]
         ways += {I: ["sum", "len", "push", "absorb"], S: ["join", "interp", "slice", "text", "call"], R: ["rec"], T: ["node"], N: ["nest", "nest", "any", "peel", "peel"], ON: ["twice", "twice", "inner"], MV: ["put"]}.get(t, [])
         if t.startswith("Vec("):
             ways += ["vec", "vec", "vslice", "map"]
@@ -586,6 +586,37 @@ class Gen:
 
         return f"({a}).map(|{v}| {{\nlet _ = {v}\n{b} }})", f
 
+    def x_fold(self, t, d):
+        """A closure that starts with `let m = acc` has the total for itself, unless it says `acc` again."""
+        (a, fa), (b, fb) = self.typed(VS, d), self.typed(t, d)
+        acc, m, c = self.fresh("acc"), self.fresh("m"), self.fresh("c")
+        again = self.r.random() < 0.3
+        keep = self.vars
+        self.vars = [(n, u, False) for n, u, _ in keep] + [(c, S, False), (m, t, True)] + [(acc, t, False)] * again
+        s, fs = self.stmts(self.r.randrange(1, 3), d)
+        g, fg = (m, lambda e: dup(e[m])) if self.r.random() < 0.6 else self.expr(t, 0)
+        write = {VI: (f"{m}.push(1)\n", lambda e: e[m].append(1)), VS: (f"{m}.push({c})\n", lambda e: e[m].append(e[c])),
+                 VVI: (f"{m}.push([2])\n", lambda e: e[m].append([2])), S: (f"{m} = cut({m} + {c})\n", lambda e: e.__setitem__(m, (e[m] + e[c])[:12])),
+                 MV: (f'{m}["b"] = [3]\n', lambda e: e[m].__setitem__("b", [3])), R: (f'{m}.v.push({c})\n', lambda e: e[m]["v"].append(e[c]))}.get(t, ("", lambda e: None))
+        self.vars = keep
+
+        def f(e):
+            xs, total = fa(e), fb(e)
+            held = {k: w if callable(w) else dup(w) for k, w in e.items() if k != "out"}
+            for x in xs:
+                inner = {k: w if callable(w) else dup(w) for k, w in held.items()}
+                inner.update({"out": e["out"], c: x, m: total, acc: dup(total)})
+                write[1](inner)
+                fs(inner)
+                if again:
+                    e["out"].append(show(inner[acc], t, False))
+                total = fg(inner)
+            return total
+
+        # `let _ = m` holds the value to the end of the block, so it comes last: before it, writes go in place.
+        s = write[0] + s + (f"print({acc})\n" if again else "") + f"let _ = {m}\n"
+        return f"({a}).fold({b}, |{acc}, {c}| {{\nlet {m} = {acc}\nlet _ = {c}\n{s}{g} }})", f
+
     def x_some(self, t, d):
         a, fa = self.expr(t[7:-1], d)
         return f".some({a})", lambda e: (fa(e),)
@@ -673,7 +704,7 @@ class Gen:
 
     def stmt(self, d):
         for _ in range(8):
-            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "walk", "walk", "map", "iflet", "if", "grow", "print", "drop", "closure", "insert", "defer"]))(d - 1)
+            s = getattr(self, "s_" + self.r.choice(["let", "let", "assign", "assign", "assign", "add", "push", "loop", "loop", "count", "walk", "walk", "map", "iflet", "if", "grow", "print", "literal", "rows", "rows", "drop", "closure", "insert", "defer"]))(d - 1)
             if s:
                 return s
         return "", lambda e: None
@@ -747,6 +778,104 @@ class Gen:
                 fs(e)
 
         return f"for {i}, {x} in {v[0]} {{\nlet _ = {x}\nif {i} == 6 {{ break }}\nif {stop} {{ continue }}\n{s}}}", f
+
+    def s_literal(self, d):
+        """The elements of a list without a name lie on the stack."""
+        t = self.r.choice(DATA)
+        xs = [self.typed(t, d) for _ in range(self.r.randrange(1, 4))]
+
+        def make():
+            x = self.fresh("x")
+            self.vars.append((x, t, False))
+            return x, self.cond(0), self.stmts(self.r.randrange(1, 3), d)
+
+        x, (c, fc), (s, fs) = self.scoped(make)
+        way = self.r.choice(["continue", "break"])
+
+        def f(e):
+            for y in [fx(e) for _, fx in xs]:
+                e[x] = y
+                if fc(e):
+                    if way == "break":
+                        break
+                    continue
+                fs(e)
+
+        return f"for {x} in [{', '.join(a for a, _ in xs)}] {{\nlet _ = {x}\nif {c} {{ {way} }}\n{s}}}", f
+
+    def s_rows(self, d):
+        """`g[a][i]` and `g[b][i]`, which may be the same row, or one list under two numbers."""
+        r = self.r
+        ways = [(v[0], (v[0],)) for v in self.vars if v[2] and v[1] == VVI] + [(f"{v[0]}.g", (v[0], "g")) for v in self.vars if v[2] and v[1] == R]
+        if not ways:
+            return
+        g, path = r.choice(ways)
+        a, b, i = self.fresh("a"), self.fresh("b"), self.fresh("i")
+        (sa, fa), (sb, fb) = self.small(d), self.small(d)
+        n = r.randrange(0, 4)
+        same = r.random() < 0.3
+
+        def rows(e):
+            x = e
+            for k in path:
+                x = x[k]
+            return x
+
+        def at(e, k, j):
+            xs = rows(e)
+            if not 0 <= k < len(xs) or not 0 <= j < len(xs[k]):
+                raise Trap
+            return xs[k]
+
+        def add(e):
+            y = at(e, e[b], e[i])[e[i]]
+            at(e, e[a], e[i])[e[i]] = (at(e, e[a], e[i])[e[i]] + y) % 1000
+
+        def put(e):
+            y = e[i]
+            at(e, e[b], y)[y] = y
+
+        def step(e):
+            e[a] = 1 - e[a] if e[a] in (0, 1) else e[a]
+
+        def keep(e):
+            if not 0 <= e[a] < len(rows(e)):
+                raise Trap
+            e["out"].append(show(rows(e)[e[a]], VI, False))
+
+        def hold(e):
+            if not 0 <= e[a] < len(rows(e)):
+                raise Trap
+            e[kept].append(dup(rows(e)[e[a]]))
+
+        kept = self.fresh("kept")
+
+        def make():
+            self.vars += [(a, I, False), (b, I, False), (i, I, False)]
+            steps = []
+            for _ in range(r.randrange(1, 4)):
+                steps.append(r.choice([(f"{g}[{a}][{i}] = ({g}[{a}][{i}] + {g}[{b}][{i}]) % 1000", add)] * 3 + [(f"{g}[{b}][{i}] = {i}", put)] * 2 + [(f"if {a} == 0 {{ {a} = 1 }} else if {a} == 1 {{ {a} = 0 }}", step), (f"print({g}[{a}])", keep), None] + [(f"{kept}.push({g}[{a}])", hold)] * 2) or self.stmt(d))
+            return steps
+
+        steps = self.scoped(make)
+
+        def f(e):
+            e[a], e[b], e[kept] = fa(e), fb(e), []
+            if same and rows(e):
+                rows(e)[:] = [dup(rows(e)[0]) for _ in rows(e)]
+            for k in range(n):
+                e[i] = k
+                xs = rows(e)
+                if guard and not (e[a] < len(xs) and e[b] < len(xs) and k < len(xs[e[a]]) and k < len(xs[e[b]])):
+                    break
+                for _, s in steps:
+                    s(e)
+            e["out"].append(show(e[kept], VVI, False))
+
+        guard = f"if {a} >= {g}.len() || {b} >= {g}.len() || {i} >= {g}[{a}].len() || {i} >= {g}[{b}].len() {{ break }}\n" if r.random() < 0.8 else ""
+        one = f"if {g}.len() > 0 {{ {g} = Vec.filled({g}.len(), {g}[0]) }}\n" if same else ""
+        body = "".join(x + "\n" for x, _ in steps)
+        return f"if true {{\nlet {a} = {sa}\nlet {b} = {sb}\nlet _ = {a} + {b}\nlet {kept}: {VVI} = []\n{one}for {i} in 0..{n} {{\nlet _ = {i}\n{guard}{body}}}\nprint({kept})\n}}", f
 
     def s_count(self, d):
         s, fs = self.scoped(lambda: self.stmts(self.r.randrange(1, 3), d))

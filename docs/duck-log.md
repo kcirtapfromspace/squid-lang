@@ -19263,8 +19263,17 @@ other set said 0.94 at that moment. So a part of what we had gained was gained f
 - The heap's gap now goes down to a leaf and the element comes up from there. One comparison a level and not two, and the same layout as
   before because the element passes its equals. A tenth fewer instructions in `dijkstra`, hardly fewer cycles: what is left there is the call to
   the comparison, which C cannot see through because the heap holds it.
-- **Not solved:** `fold` that collects into a map copies the map at each step, because `fold` still holds the total (`wordfreq-structs`, twice Rust's
-  time). It would need parameters that are given away. The guide says so and shows the loop.
+- `fold` that collects into a map copied the map at each step, because `fold` still held the total. If the closure starts with `let m = acc` and
+  never says `acc` again, both compilers now write the loop where the call stands and give the total away: the binding takes it without a
+  count. `wordfreq-structs` took twice Rust's time and is now 1.07 times that. It was not only a factor: with many different keys the
+  copying grew with the square of the input. A closure that uses `acc` twice, and one with a name, copy as before; the guide says so.
+- Tried and dropped: `abs` without a branch that depends on the sign (`queens` 11 % fewer cycles). The two forms that were faster cost the prover
+  its knowledge that `abs` is not negative, since it cannot hold the number 2^63. The form that it understands was no faster.
+
+The random programs learned these forms: a list literal in `for`, two rows that may be one, a fold that owns its total. Four faults were planted
+in copies of the compiler to see whether they are found (no refresh of the other row, a row that moves, a row that is kept elsewhere, a
+total that is used again). At first two of them were not. Rows are now kept and printed later, the total is written to and the old
+one printed; then all four show up within 150 programs.
 
 Codex's service refused to review these changes to the compiler: its filter took the words about memory for a matter of security. A second Claude
 without this conversation reviews them instead.
