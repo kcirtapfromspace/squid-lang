@@ -1,0 +1,6 @@
+import "std/io"
+import "std/json"
+fn main() !alloc !io -> Result(unit) {
+    print(json.encode(json.parse(io.read_all())?))
+    .ok
+}

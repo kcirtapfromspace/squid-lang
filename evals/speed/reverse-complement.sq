@@ -1,0 +1,22 @@
+import "std/io"
+fn main() !alloc !io {
+    let table = Vec.filled(256, 0.to_u8())
+    let froms = "ACGTUMRWSYKVHDBN"
+    let to = "TGCAAKYWSRMBDHVN"
+    for i in 0..froms.len() {
+        table[froms.byte(i).to_i64()] = to.byte(i)
+        table[froms.lower().byte(i).to_i64()] = to.byte(i)
+    }
+    for record in io.read_all().split(">") {
+        if record.is_empty() { continue }
+        let lines = record.lines()
+        print(">${lines[0]}")
+        let seq = lines[1..].join("")
+        let out: Vec(u8) = []
+        for i in 0..seq.len() {
+            out.push(table[seq.byte(seq.len() - 1 - i).to_i64()])
+            if i % 60 == 59 || i + 1 == seq.len() { out.push(10) }
+        }
+        let _ = io.write_bytes(out)
+    }
+}

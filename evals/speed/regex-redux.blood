@@ -1,0 +1,50 @@
+namespace trial
+
+fn scan(text: str, pattern: str, replacement: str, mut dst: str) -> u64 fails { regex.Refused } {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?
+    let scratch = m.scratch()
+    let pos = 0u64
+    let count = 0u64
+    while pos < text.len() {
+        let .Some(span) = m.find_bytes_at_scratch(text, pos, mut scratch) else { break }
+        if replacement != "count" {
+            dst.push(text[pos..span.lo])
+            dst.push(replacement)
+        }
+        count += 1u64
+        pos = span.hi
+    }
+    if replacement != "count" { dst.push(text[pos..text.len()]) }
+    count
+}
+
+fn replace(text: str, pattern: str, value: str) -> str fails { regex.Refused } {
+    let buf = ""
+    let _ = scan(text, pattern, value, mut buf)?
+    buf
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, regex.Refused } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(67108864u64)?.to_str()?
+        let seq = replace(input, ">.*\n|\n", "")?
+        let clean = seq.len()
+        let patterns: Vec<str> = [
+            "agggtaaa|tttaccct", "[cgt]gggtaaa|tttaccc[acg]", "a[act]ggtaaa|tttacc[agt]t",
+            "ag[act]gtaaa|tttac[agt]ct", "agg[act]taaa|ttta[agt]cct", "aggg[acg]aaa|ttt[cgt]ccct",
+            "agggt[cgt]aa|tt[acg]accct", "agggta[cgt]a|t[acg]taccct", "agggtaa[cgt]|[acg]ttaccct",
+        ]
+        let out = ""
+        for p in patterns {
+            let n = scan(seq, p, "count", mut out)?
+            out.push("$p $n\n")
+        }
+        seq = replace(seq, "tHa[Nt]", "<4>")?
+        seq = replace(seq, "aND|caN|Ha[DS]|WaS", "<3>")?
+        seq = replace(seq, "a[NSt]|BY", "<2>")?
+        seq = replace(seq, "<[^>]*>", "|")?
+        seq = replace(seq, "[|][^|]+[|]", "-")?
+        out.push("\n${input.len()}\n$clean\n${seq.len()}\n")
+        std.sys.Stdio.write_out(out)?
+    }
+}

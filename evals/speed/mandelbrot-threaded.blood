@@ -1,0 +1,48 @@
+namespace trial
+
+struct Band { size: u64, index: u64 }
+
+fn render(band: Band) -> Vec<u8> {
+    let n = band.size
+    let start = n * band.index / 4u64
+    let result = Vec.with_capacity_u8(n * n / 32u64)
+    for y: u64 in start..(start + n / 4u64) {
+        let ci = 2.0 * y.to_f64() / n.to_f64() - 1.0
+        let bits = 0u64
+        for x: u64 in 0u64..n {
+            let cr = 2.0 * x.to_f64() / n.to_f64() - 1.5
+            let a = 0.0
+            let b = 0.0
+            let bit = 1u64
+            for i: u64 in 0u64..50u64 {
+                let next = a*a - b*b + cr
+                b = 2.0*a*b + ci
+                a = next
+                if a*a + b*b > 4.0 {
+                    bit = 0u64
+                    break
+                }
+            }
+            bits = bits * 2u64 + bit
+            if x % 8u64 == 7u64 {
+                result.push(bits.to_u8())
+                bits = 0u64
+            }
+        }
+    }
+    result
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let n = std.num.parse_u64(std.os.args()[0]) catch { _ => return 1u8 }
+        let bands: Vec<Band> = []
+        for i: u64 in 0u64..4u64 { bands.push(Band { size: n, index: i }) }
+        let header = "P4\n$n $n\n"
+        std.sys.Stdio.write_out(header) catch { _ => return 2u8 }
+        for pixels in std.tasks.par_map(bands, |b: Band| render(b)) {
+            std.sys.Stdio.write_out(pixels) catch { _ => return 3u8 }
+        }
+        0u8
+    }
+}

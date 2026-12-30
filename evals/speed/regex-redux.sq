@@ -1,0 +1,18 @@
+import "std/io"
+import "std/regex"
+fn main() !alloc !io -> Result(unit) {
+    let input = io.read_all()
+    let seq = regex.compile(">.*\n|\n")?.replace(input, "")
+    let cleaned = seq.len()
+    for p in ["agggtaaa|tttaccct", "[cgt]gggtaaa|tttaccc[acg]", "a[act]ggtaaa|tttacc[agt]t", "ag[act]gtaaa|tttac[agt]ct", "agg[act]taaa|ttta[agt]cct", "aggg[acg]aaa|ttt[cgt]ccct", "agggt[cgt]aa|tt[acg]accct", "agggta[cgt]a|t[acg]taccct", "agggtaa[cgt]|[acg]ttaccct"] {
+        let n = regex.compile(p)?.find_all(seq).len()
+        print("${p} ${n}")
+    }
+    seq = regex.compile("tHa[Nt]")?.replace(seq, "<4>")
+    seq = regex.compile("aND|caN|Ha[DS]|WaS")?.replace(seq, "<3>")
+    seq = regex.compile("a[NSt]|BY")?.replace(seq, "<2>")
+    seq = regex.compile("<[^>]*>")?.replace(seq, "|")
+    seq = regex.compile("[|][^|]+[|]")?.replace(seq, "-")
+    print("\n${input.len()}\n${cleaned}\n${seq.len()}")
+    .ok
+}

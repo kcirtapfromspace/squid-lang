@@ -1,0 +1,28 @@
+namespace trial
+
+struct Row { a: u64, b: u64 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(134217728u64) catch { _ => return 1u8 }
+        let text = data.to_str() catch { _ => return 2u8 }
+        let rows: Vec<Row> = []
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split(" ")
+            let a = std.num.parse_u64(fields[0]) catch { _ => return 3u8 }
+            let b = std.num.parse_u64(fields[1]) catch { _ => return 3u8 }
+            rows.push(Row { a, b })
+        }
+        std.sort.sort_by_key(mut rows, |r: Row| r.a * 1000003u64 + r.b)
+        let out = ""
+        for r in rows {
+            std.text.push_u64(mut out, r.a)
+            out.push(" ")
+            std.text.push_u64(mut out, r.b)
+            out.push("\n")
+        }
+        std.sys.Stdio.write_out(out) catch { _ => return 4u8 }
+        0u8
+    }
+}

@@ -1,0 +1,8 @@
+import "std/io"
+fn main() !alloc !io {
+    let counts: HashMap(str, i64) = HashMap.new()
+    for word in io.read_all().words() { counts[word] = (counts.get(word) ?? 0) + 1 }
+    let keys = counts.keys()
+    keys.sort()
+    for word in keys { print("${word} ${counts[word]}") }
+}

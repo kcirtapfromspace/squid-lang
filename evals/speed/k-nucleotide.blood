@@ -1,0 +1,51 @@
+namespace trial
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let data = std.sys.Stdio.read_all_bytes(134217728u64) catch { _ => return 1u8 }
+        let text = data.to_str() catch { _ => return 2u8 }
+        let record = text.split(">THREE")[1]
+        let start = record.find("\n") catch { _ => return 3u8 }
+        let seq = std.text.ascii_upper_str(record[start..record.len()].clone().replace("\n",""))
+        let out = ""
+        for k: u64 in 1u64..3u64 {
+            let m: Map<str,u64> = Map.new()
+            let total = seq.len() - k + 1u64
+            for i: u64 in 0u64..total {
+                let key = seq[i..i+k].clone()
+                let n = m.lookup(key) ?? 0u64
+                m.insert(key.clone(), n + 1u64)
+            }
+            let keys = m.keys_view().to_vec()
+            keys.sort()
+            while keys.len() > 0u64 {
+                let best = 0u64
+                for i: u64 in 1u64..keys.len() {
+                    if (m.lookup(keys[i]) ?? 0u64) > (m.lookup(keys[best]) ?? 0u64) { best = i }
+                }
+                let key = keys[best].clone()
+                out.push("$key ")
+                let value = m.lookup(key) ?? 0u64
+                out.push_f64(100.0 * value.to_f64() / total.to_f64(), 3u8)
+                out.push("\n")
+                let next: Vec<str> = []
+                for item in keys { if item != key { next.push(item.clone()) } }
+                keys = move next
+            }
+            out.push("\n")
+        }
+        let queries: Vec<str> = ["GGT","GGTA","GGTATT","GGTATTTTAATT","GGTATTTTAATTTATAGT"]
+        for q in queries {
+            let hits = 0u64
+            let pos = 0u64
+            while pos < seq.len() {
+                let i = seq.find_from(q,pos) catch { _ => break }
+                pos = i + 1u64
+                hits += 1u64
+            }
+            out.push("$hits\t$q\n")
+        }
+        std.sys.Stdio.write_out(out) catch { _ => return 4u8 }
+        0u8
+    }
+}

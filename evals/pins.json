@@ -1,0 +1,146 @@
+{
+  "binary-trees-threaded.c": [
+    "fa4b026e8f28831909dacfdadfda328d013aa0512cb683916803462e4c75c5eb",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/binarytrees/binarytrees.gcc-5.gcc"
+  ],
+  "binary-trees.c": [
+    "216de9e798b582fae3422af611282ae6ef89efeead6946dfc456018f8db8205e",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/binarytrees/binarytrees.gcc"
+  ],
+  "binary-trees.py": [
+    "f61622f851e6aca1cbd85f7abbf055462096de8560d79c16bb827a3195d7ce6d",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/binarytrees/binarytrees.python3-2.python3"
+  ],
+  "binary-trees.zig": [
+    "ac5b349199f46f2de933fac20b0086f9ecb74b6d142b4ecdf84e9e3aa105c9ea",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/binarytrees/1.zig"
+  ],
+  "binary-trees/main.blood": [
+    "1c948e69997c75d876077cfdf1b7b9ec7c9282126f0b3c599e57b516f9f14cee",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/binary-trees/main.blood"
+  ],
+  "binary-trees/package.blood": [
+    "1b6c42c97a926a7cbbeecdd58fb4387fafbeb472ab82c7d2ab7498509fc6dd16",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/binary-trees/package.blood"
+  ],
+  "canada.json": [
+    "f83b3b354030d5dd58740c68ac4fecef64cb730a0d12a90362a7f23077f50d78",
+    "https://raw.githubusercontent.com/miloyip/nativejson-benchmark/478d5727c2a4048e835a29c65adecc7d795360d5/data/canada.json"
+  ],
+  "citm_catalog.json": [
+    "a73e7a883f6ea8de113dff59702975e60119b4b58d451d518a929f31c92e2059",
+    "https://raw.githubusercontent.com/miloyip/nativejson-benchmark/478d5727c2a4048e835a29c65adecc7d795360d5/data/citm_catalog.json"
+  ],
+  "fannkuch-redux.c": [
+    "7801e8d2ed1ec307dae833f67ae9c54a3bf0800ba8ff846956c7d6485890d4dc",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/fannkuchredux/fannkuchredux.gcc"
+  ],
+  "fannkuch-redux.py": [
+    "1cf885de43ca1dee6e26b8cbd25294792736987611bd1105453b6e1d486566fd",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/fannkuchredux/fannkuchredux.python3-6.python3"
+  ],
+  "fannkuch-redux.zig": [
+    "c1490e76b8cb649f854ba3e6427aeec8efc1f3fc32144e2de491f02f732e4762",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/fannkuch-redux/1.zig"
+  ],
+  "fannkuch-redux/main.blood": [
+    "27ad1514e881c622383b38946f0b4665bca073dad9a4f11cd13132f3e9e76cfb",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/fannkuch-redux/main.blood"
+  ],
+  "fannkuch-redux/package.blood": [
+    "2f3e72c6f4be4dc525a22aebde3b0c03d49bd0704ff518bc8e969091545ce342",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/fannkuch-redux/package.blood"
+  ],
+  "fasta.c": [
+    "37096f889b4d73fe88d0787d904553c5b162fe31987a30c698dc9e0bc74fe530",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/fasta/fasta.gcc"
+  ],
+  "fasta.py": [
+    "77a7decade77fce65c374b7de00d901d738f8ced697d2a06a1beae71768ba27a",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/fasta/fasta.python3"
+  ],
+  "fasta.rs": [
+    "cc94ca76230c3179e7a852d1c4bb6cbf2f57facfdf75d603e48bfa9b8e3239b9",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/fasta/fasta.rust-4.rust"
+  ],
+  "fasta.zig": [
+    "fe67ca4eaf311bab39dc5be47c29ad15e338afc82c6a1e37b82675c419d4c37a",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/fasta/1.zig"
+  ],
+  "k-nucleotide.zig": [
+    "5ae416c5d2380d303ecf4d1e831fe2034d997afc137307b69eebdd2c2ecaa632",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/knucleotide/1.zig"
+  ],
+  "mandelbrot.c": [
+    "9c35af605fdac528cf94e332df1621166aa7fee3837e5f8031f68226fc5bcd65",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/mandelbrot/mandelbrot.gcc-2.gcc"
+  ],
+  "mandelbrot/main.blood": [
+    "661a9c9ef84079bf883d2b5f25c8203bc6e34cb8fd3e34b160e6aa7e2a81c0d2",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/mandelbrot/main.blood"
+  ],
+  "mandelbrot/package.blood": [
+    "fa34914b3558f16a321511c6757a4ce3d4da1db12b2a1776135c79bfbffb0e1d",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/mandelbrot/package.blood"
+  ],
+  "nbody.c": [
+    "d2662a0e014a25df03ca8e90e6a787cc3dddcb4739fed2d9ef14211f4b8222b2",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/nbody/nbody.gcc"
+  ],
+  "nbody.py": [
+    "7a3613ab66fb865642422a83cf36189275685755360d35078bf7152170525fbb",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/nbody/nbody.python3"
+  ],
+  "nbody.rs": [
+    "fa1fbae669fcc8dd883c846304c1f49a2017ba3d4cc28144f7906fc4adca153e",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/nbody/nbody.rust"
+  ],
+  "nbody.zig": [
+    "71a2b249c21863929e1a293b7a5335cbf315ad6ba14e6ecffb4047cf31b66dfe",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/nbody/1.zig"
+  ],
+  "nbody/main.blood": [
+    "c50451015b07c537ea54da13046aa25028923f2683ae86d06f0c66b6ffbdb7f2",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/nbody/main.blood"
+  ],
+  "nbody/package.blood": [
+    "6d3728c3352cd38dfe6196fd1aa2446f6d65acfe5dd1d0bf8d610c8f82faec03",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/nbody/package.blood"
+  ],
+  "reverse-complement.c": [
+    "58f73da05a7357cd188852053b331e7cfecf50428d3280db44aac55cd4ffa1ba",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/revcomp/revcomp.gcc-4.gcc"
+  ],
+  "reverse-complement.py": [
+    "6c5a19e6629b106fdf3f72f3cfeece6b7311e0bf977c5c242e33f0445bedf809",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/revcomp/revcomp.python3-4.python3"
+  ],
+  "silesia.zip": [
+    "0626e25f45c0ffb5dc801f13b7c82a3b75743ba07e3a71835a41e3d9f63c77af",
+    "https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip"
+  ],
+  "spectral-norm.c": [
+    "068f45ded767b7251faafabed71755081090926053b59c05820f055d0d0131b1",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/spectralnorm/spectralnorm.gcc"
+  ],
+  "spectral-norm.py": [
+    "79e5e52d34eb0fedbf7014e54aba344ad3d2134d93e50820d4395bbd7a025346",
+    "https://raw.githubusercontent.com/Byron/benchmarksgame-cvs-mirror/0077cab4253be9762f35b46bde22b331b3e9c2b4/bench/spectralnorm/spectralnorm.python3-6.python3"
+  ],
+  "spectral-norm.zig": [
+    "626d37cb6b0ce9dd19d748ceeaf45a694af4d99435c4bd1aad190dddab21a44d",
+    "https://raw.githubusercontent.com/hanabi1224/Programming-Language-Benchmarks/ad18b203dd1769724f4eea94fc3ac1e99f6593e0/bench/algorithm/spectral-norm/1.zig"
+  ],
+  "spectral-norm/main.blood": [
+    "a04a245c501eb4266161a533f333dd8175e7783f58f1e64fdd2d6c1a03ceac34",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/spectral-norm/main.blood"
+  ],
+  "spectral-norm/package.blood": [
+    "cc49f71f83ae35f3b7f813857d50df0360326ce1dd9f69e04227be44faf68a8a",
+    "https://raw.githubusercontent.com/anomalyco/blood-benchmarks/510e46f8465c8fdc10e6c19ef990510a5fadd637/benches/clbg-kernels/spectral-norm/package.blood"
+  ],
+  "twitter.json": [
+    "a08b769f32b95f426cbc3abafcec65c1a19d3eb544d4ddf320eae142c99efc5d",
+    "https://raw.githubusercontent.com/miloyip/nativejson-benchmark/478d5727c2a4048e835a29c65adecc7d795360d5/data/twitter.json"
+  ]
+}

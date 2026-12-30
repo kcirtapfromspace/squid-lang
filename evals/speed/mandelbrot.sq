@@ -1,0 +1,45 @@
+import "std/env"
+import "std/io"
+import "std/task"
+fn row(y: i64, n: i64) !alloc -> Vec(u8) {
+    let ci = 2.0 * y.to_f64() / n.to_f64() - 1.0
+    let out: Vec(u8) = []
+    let bits = 0
+    for x in 0..n {
+        let cr = 2.0 * x.to_f64() / n.to_f64() - 1.5
+        let a = 0.0
+        let b = 0.0
+        let bit = 1
+        for _ in 0..50 {
+            let next = a * a - b * b + cr
+            b = 2.0 * a * b + ci
+            a = next
+            if a * a + b * b > 4.0 {
+                bit = 0
+                break
+            }
+        }
+        bits = bits * 2 + bit
+        if x % 8 == 7 {
+            out.push(bits.to_u8())
+            bits = 0
+        }
+    }
+    out
+}
+
+fn main() !alloc !io !panic !proc !thread {
+    let args = env.args()
+    let n = args[0].to_i64().unwrap()
+    print("P4\n${n} ${n}")
+    if args.len() > 1 {
+        let bands = task.map([0, 1, 2, 3], |k| {
+            let pixels: Vec(u8) = []
+            for y in k * n / 4..(k + 1) * n / 4 { pixels.extend(row(y, n)) }
+            pixels
+        })
+        for band in bands { let _ = io.write_bytes(band) }
+    } else {
+        for y in 0..n { let _ = io.write_bytes(row(y, n)) }
+    }
+}

@@ -1,0 +1,3 @@
+import "std/hash"
+import "std/io"
+fn main() !alloc !io { print(hash.sha256_hex(io.read_bytes())) }
