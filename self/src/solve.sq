@@ -1,0 +1,772 @@
+//! Search produces certificates. Only logic.refutes gets to accept one.
+import "./logic"
+
+const MIN = -9223372036854775807 - 1
+
+struct State {
+    facts: Vec(i64)
+    known: HashMap(i64, i64) = HashMap.new()
+    steps: Vec(logic.Step) = []
+    // Bit d marks a dependence on the assumption at depth d.
+    uses: Vec(i64) = []
+    cursor: i64 = 0
+    choices: Vec(i64) = []
+    rows: Vec(i64) = []
+    edges: Vec(i64) = []
+    parent: HashMap(i64, i64) = HashMap.new()
+    apps: Vec(i64) = []
+    focus: HashSet(i64) = HashSet.new()
+    half: i64 = -1
+}
+
+struct Answer { proof: logic.Proof, used: i64 }
+
+fn State.record(mut self, f: i64, step: logic.Step, used: i64) !alloc -> i64 {
+    if let .some(i) = self.known.get(f) { return i }
+    let i = self.facts.len()
+    self.known[f] = i
+    self.facts.push(f)
+    self.steps.push(step)
+    self.uses.push(used)
+    i
+}
+
+// Traverse the input DAG first. A new generation begins only when following an about rule.
+fn State.discover(mut self, mut t: logic.Terms, input: Vec(i64), mut fuel: i64) !alloc -> bool {
+    let seen: HashSet(i64) = HashSet.new()
+    let todo = [input.last() ?? return false]
+    let next: Vec(i64) = []
+    // Depth 0 marks the goal, 1 visits the other inputs, then three
+    // generations of terms introduced by rules (e.g. quotient -> remainder).
+    for depth in 0..5 {
+        let rules: Vec(i64) = []
+        let i = 0
+        while i < todo.len() {
+            let a = todo[i]
+            i += 1
+            if seen.contains(a) { continue }
+            let _ = seen.insert(a)
+            if depth == 0 { let _ = self.focus.insert(a) }
+            match t.list[a] {
+                .sum(_, ps) => for p in ps {
+                    // about and alike may subtract two arguments before calling
+                    // common. Leave headroom for that subtraction (abs(MIN) traps).
+                    if p.by <= -(1 << 62) || p.by >= 1 << 62 { return false }
+                    todo.push(p.atom)
+                }
+                .app(op, args, _) => {
+                    todo.extend(args)
+                    match op {
+                        .half => if depth <= 1 { self.half = a }
+                        .both | .either | .not | .natural | .zero | .same | .yes | .no => {}
+                        _ => self.apps.push(a)
+                    }
+                    match op {
+                        .length | .item | .times | .quotient | .remainder | .masked | .shifted => rules.push(a)
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        for a in rules {
+            for j, f in t.about(a) {
+                if fuel <= 0 { return false }
+                fuel -= 1
+                let _ = self.record(f, .about(a, j), 0)
+                next.push(f)
+            }
+        }
+        if depth == 0 {
+            todo = input
+        } else {
+            todo = next
+            next = []
+        }
+    }
+    true
+}
+
+fn State.close(self, i: i64, j: i64) -> Answer {
+    Answer { proof: logic.Proof { steps: self.steps, end: .clash(i, j) }, used: self.uses[i] | self.uses[j] }
+}
+
+fn State.root(self, a: i64) -> i64 {
+    let r = a
+    while let .some(next) = self.parent.get(r) { r = next }
+    r
+}
+
+fn State.propagate(mut self, mut t: logic.Terms) !alloc -> Option(Answer) {
+    let no = t.no()
+    while self.cursor < self.facts.len() {
+        while self.cursor < self.facts.len() {
+            let i = self.cursor
+            self.cursor += 1
+            let f = self.facts[i]
+            if f == no { return .some(self.close(i, i)) }
+            if let .some(j) = self.known.get(t.not(f)) { return .some(self.close(i, j)) }
+            let .app(op, xs, _) = t.list[f] else { continue }
+            match op {
+                .both => for k, x in xs { let _ = self.record(x, .side(i, k == 1), self.uses[i]) }
+                .either => self.choices.push(i)
+                .natural | .zero => self.rows.push(i)
+                .same => {
+                    let a = self.root(xs[0])
+                    let b = self.root(xs[1])
+                    if a != b {
+                        self.parent[max(a, b)] = min(a, b)
+                        self.edges.push(i)
+                    }
+                }
+                .not => if let .some(g) = t.step(self.facts, .apart(i)) { let _ = self.record(g, .apart(i), self.uses[i]) }
+                _ => {}
+            }
+        }
+        for k in 0..self.choices.len() {
+            let i = self.choices[k]
+            let .some(xs) = t.args(self.facts[i], .either) else { continue }
+            if self.known.contains(xs[0]) || self.known.contains(xs[1]) { continue }
+            for side, x in xs {
+                if let .some(j) = self.known.get(t.not(x)) {
+                    let _ = self.record(xs[1 - side], .rest(i, j), self.uses[i] | self.uses[j])
+                    break
+                }
+            }
+        }
+    }
+    .none
+}
+
+// Build a path only when an application or a disequality asks for it.
+fn State.path(mut self, mut t: logic.Terms, a: i64, b: i64) !alloc -> Option(i64) {
+    if t.sort(a) == .other && self.root(a) != self.root(b) { return .none }
+    let eq = t.equal(a, b)
+    if let .some(i) = self.known.get(eq) { return .some(i) }
+    if t.sort(a) != .other { return .none }
+    let queue = [a]
+    let via: HashMap(i64, i64) = HashMap.new()
+    via[a] = -1
+    let k = 0
+    while k < queue.len() {
+        let x = queue[k]
+        k += 1
+        for i in self.edges {
+            let xs = t.args(self.facts[i], .same)?
+            if x != xs[0] && x != xs[1] { continue }
+            let y = if x == xs[0] { xs[1] } else { xs[0] }
+            if via.contains(y) { continue }
+            via[y] = i
+            if y == b {
+                let steps: Vec(i64) = []
+                let used = 0
+                let z = b
+                while z != a {
+                    let j = via[z]
+                    used = used | self.uses[j]
+                    steps.push(j)
+                    let pair = t.args(self.facts[j], .same)?
+                    z = if z == pair[0] { pair[1] } else { pair[0] }
+                }
+                steps.reverse()
+                return .some(self.record(eq, .chain(a, b, steps), used))
+            }
+            queue.push(y)
+        }
+    }
+    .none
+}
+
+fn State.congruence(mut self, mut t: logic.Terms, mut fuel: i64) !alloc {
+    if !self.edges.is_empty() {
+        for i in 0..self.facts.len() {
+            if let .some(xs) = t.args(self.facts[i], .not) && let .some(pair) = t.args(xs[0], .same) {
+                let _ = self.path(mut t, pair[0], pair[1])
+            }
+        }
+    }
+    for i in 0..self.apps.len() {
+        let a = self.apps[i]
+        let .app(op, xs, s) = t.list[a] else { continue }
+        for j in 0..i {
+            let b = self.apps[j]
+            let .app(other, ys, r) = t.list[b] else { continue }
+            if op != other || s != r || xs.len() != ys.len() { continue }
+            if fuel <= 0 { return }
+            fuel -= 1
+            let why: Vec(i64) = []
+            let used = 0
+            for k, x in xs {
+                if x == ys[k] {
+                    why.push(-1)
+                } else {
+                    if t.sort(x) != t.sort(ys[k]) { break }
+                    let .some(n) = self.path(mut t, x, ys[k]) else { break }
+                    used = used | self.uses[n]
+                    why.push(n)
+                }
+            }
+            if why.len() == xs.len() {
+                let _ = self.record(t.equal(a, b), .alike(a, b, why), used)
+            }
+        }
+    }
+}
+
+struct Row { id: i64, exact: bool, parts: Vec(logic.Part) }
+
+fn State.row(self, t: logic.Terms, i: i64) !alloc -> Option(Row) {
+    let .app(op, args, _) = t.list[self.facts[i]] else { return .none }
+    if op != .natural && op != .zero { return .none }
+    let parts = match t.list[args[0]] {
+        .sum(_, ps) => ps
+        _ => [logic.Part { atom: args[0], by: 1 }]
+    }
+    .some(Row { id: i, exact: op == .zero, parts })
+}
+
+fn Row.coeff(self, a: i64) -> i64 {
+    for p in self.parts { if p.atom == a { return p.by } }
+    0
+}
+
+fn divisor(x: i64, y: i64) -> i64 {
+    let a = x.abs()
+    let b = y.abs()
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+// Sum.plus catches overflow, but an exact result of MIN would trap in logic.common.
+fn State.combine(mut self, mut t: logic.Terms, a: Row, b: Row, x: i64, y: i64) !alloc -> Option(i64) {
+    let g = divisor(x, y)
+    let u = y.abs() / g
+    let v = if (x < 0) == (y < 0) { -(x.abs() / g) } else { x.abs() / g }
+    for p in a.parts {
+        if p.by.wrapping_mul(u).wrapping_add(b.coeff(p.atom).wrapping_mul(v)) == MIN { return .none }
+    }
+    let step = logic.Step.total([logic.Weighted { fact: a.id, by: u }, logic.Weighted { fact: b.id, by: v }])
+    let f = t.step(self.facts, step)?
+    let used = self.uses[a.id] | self.uses[b.id]
+    let i = self.record(f, step, used)
+    if !a.exact && !b.exact && f == t.yes() && u == 1 && v == 1 {
+        let meet = logic.Step.meet(a.id, b.id)
+        if let .some(eq) = t.step(self.facts, meet) { let _ = self.record(eq, meet, used) }
+    }
+    .some(i)
+}
+
+struct Count { pos: i64 = 0, neg: i64 = 0, pivot: i64 = -1 }
+
+// Project one atom at a time. Prefer substitution, then the fewest pairs.
+// Each projection is a separate total so the next one benefits from integer rounding.
+fn State.linear(mut self, mut t: logic.Terms, mut fuel: i64, focused: bool) !alloc {
+    let rows: Vec(Row) = []
+    for i in self.rows {
+        if let .some(r) = self.row(t, i) { rows.push(r) }
+    }
+    if focused {
+        let connected = self.focus
+        let changed = true
+        while changed {
+            changed = false
+            for r in rows {
+                let hit = false
+                for p in r.parts {
+                    if connected.contains(p.atom) {
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    for p in r.parts {
+                        if !connected.contains(p.atom) {
+                            let _ = connected.insert(p.atom)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        rows = rows.filter(|r| connected.contains(r.parts[0].atom))
+    }
+    let no = t.no()
+    while rows.len() > 1 && fuel > 0 {
+        fuel -= 1
+        let counts: HashMap(i64, Count) = HashMap.new()
+        let atoms: Vec(i64) = []
+        for k, r in rows {
+            for p in r.parts {
+                if !counts.contains(p.atom) { atoms.push(p.atom) }
+                let c = counts.get(p.atom) ?? Count {}
+                if r.exact { c.pivot = k }
+                if p.by > 0 { c.pos += 1 } else { c.neg += 1 }
+                counts[p.atom] = c
+            }
+        }
+        let best = 9223372036854775807
+        let atom = -1
+        for a in atoms {
+            let c = counts[a]
+            let cost = if c.pivot >= 0 { c.pos + c.neg - 1 } else { c.pos * c.neg }
+            if c.pivot >= 0 && self.focus.contains(a) && !self.apps.is_empty() { cost += 1 }
+            // Keep goal arguments available for congruence after substitution.
+            if cost < best || cost == best && self.focus.contains(atom) && !self.focus.contains(a) {
+                best = cost
+                atom = a
+            }
+        }
+        if best > 256 { return }
+        let pivot = counts[atom].pivot
+        let next: Vec(Row) = []
+        let left: Vec(Row) = []
+        let right: Vec(Row) = []
+        let seen: HashSet(i64) = HashSet.new()
+        for k, r in rows {
+            let x = r.coeff(atom)
+            if x == 0 {
+                next.push(r)
+                let _ = seen.insert(r.id)
+            } else if k == pivot || pivot < 0 && x < 0 { right.push(r) } else { left.push(r) }
+        }
+        for a in left {
+            for b in right {
+                if fuel <= 0 { return }
+                fuel -= 1
+                let .some(i) = self.combine(mut t, a, b, a.coeff(atom), b.coeff(atom)) else { continue }
+                let f = self.facts[i]
+                if f == no || self.known.contains(t.not(f)) { return }
+                if !seen.contains(i) && let .some(r) = self.row(t, i) {
+                    let _ = seen.insert(i)
+                    next.push(r)
+                }
+            }
+        }
+        rows = next
+    }
+}
+
+fn State.choice(self, t: logic.Terms) -> Option(i64) {
+    let best = 100
+    let pick: Option(i64) = .none
+    for i in self.choices {
+        let xs = t.args(self.facts[i], .either)?
+        if self.known.contains(xs[0]) || self.known.contains(xs[1]) { continue }
+        for x in xs {
+            let cost = if t.args(x, .either) != .none || t.args(x, .both) != .none { 4 } else { 1 }
+            if !self.focus.contains(x) { cost += 2 }
+            if cost < best {
+                best = cost
+                pick = .some(x)
+            }
+        }
+    }
+    pick
+}
+
+fn State.branch(self, mut t: logic.Terms, mut fuel: i64, depth: i64, f: i64) !alloc -> Option(Answer) {
+    let child = self
+    child.steps = []
+    child.known[f] = child.facts.len()
+    child.facts.push(f)
+    child.uses.push(1 << depth)
+    child.solve(mut t, mut fuel, depth + 1)
+}
+
+// Removing an assumption also removes every intermediate step that used it,
+// even if that intermediate result never reached the final clash.
+fn renumber(step: logic.Step, ids: Vec(i64)) !alloc -> Option(logic.Step) {
+    let get = |i: i64| -> Option(i64) { if ids[i] < 0 { .none } else { .some(ids[i]) } }
+    match step {
+        .about(_, _) => .some(step)
+        .side(i, b) => .some(.side(get(i)?, b))
+        .rest(i, j) => .some(.rest(get(i)?, get(j)?))
+        .meet(i, j) => .some(.meet(get(i)?, get(j)?))
+        .apart(i) => .some(.apart(get(i)?))
+        .total(ps) => {
+            let out: Vec(logic.Weighted) = []
+            for p in ps { out.push(logic.Weighted { fact: get(p.fact)?, by: p.by }) }
+            .some(.total(out))
+        }
+        .chain(a, b, path) => {
+            let out: Vec(i64) = []
+            for i in path { out.push(get(i)?) }
+            .some(.chain(a, b, out))
+        }
+        .alike(a, b, why) => {
+            let out: Vec(i64) = []
+            for i in why { out.push(if i < 0 { i } else { get(i)? }) }
+            .some(.alike(a, b, out))
+        }
+    }
+}
+
+fn without(p: logic.Proof, ids: Vec(i64), start: i64, prefix: Vec(logic.Step)) !alloc -> logic.Proof {
+    let ids = ids
+    let n = start
+    let steps = prefix
+    for s in p.steps {
+        if let .some(new) = renumber(s, ids) {
+            steps.push(new)
+            ids.push(n)
+            n += 1
+        } else { ids.push(-1) }
+    }
+    let end: logic.End = match p.end {
+        .clash(i, j) => .clash(ids[i], ids[j])
+        .split(x, a, b) => {
+            ids.push(n)
+            .split(x, without(a, ids, n + 1, []), without(b, ids, n + 1, []))
+        }
+    }
+    logic.Proof { steps, end }
+}
+
+fn State.drop_split(self, a: Answer) !alloc -> Answer {
+    let ids: Vec(i64) = []
+    for i in 0..self.facts.len() { ids.push(i) }
+    ids.push(-1)
+    Answer { proof: without(a.proof, ids, self.facts.len(), self.steps), used: a.used }
+}
+
+fn State.solve(mut self, mut t: logic.Terms, mut fuel: i64, depth: i64) !alloc -> Option(Answer) {
+    if fuel <= 0 { return .none }
+    fuel -= 1
+    if let .some(a) = self.propagate(mut t) { return .some(a) }
+    for round in 0..4 {
+        let before = self.facts.len()
+        self.congruence(mut t, mut fuel)
+        if let .some(a) = self.propagate(mut t) { return .some(a) }
+        if self.facts.len() == before { break }
+    }
+    for pass in 0..2 {
+        if pass == 1 {
+            if self.half >= 0 {
+                let h = self.half
+                self.half = -1
+                let _ = self.record(t.about(h)[0], .about(h, 0), 0)
+                if let .some(a) = self.propagate(mut t) { return .some(a) }
+            } else if self.rows.len() < 8 { break }
+        }
+        let before = self.facts.len()
+        self.linear(mut t, mut fuel, pass == 0 && self.rows.len() >= 8)
+        if let .some(a) = self.propagate(mut t) { return .some(a) }
+        if self.facts.len() > before && !self.apps.is_empty() {
+            self.congruence(mut t, mut fuel)
+            if let .some(a) = self.propagate(mut t) { return .some(a) }
+        }
+    }
+    if depth >= 48 { return .none }
+    let x = self.choice(t)?
+    let opposite = t.not(x)
+    let bit = 1 << depth
+    let first = self.branch(mut t, mut fuel, depth, x)?
+    if first.used & bit == 0 { return .some(self.drop_split(first)) }
+    let second = self.branch(mut t, mut fuel, depth, opposite)?
+    if second.used & bit == 0 { return .some(self.drop_split(second)) }
+    let steps = self.steps
+    .some(Answer { proof: logic.Proof { steps, end: .split(x, first.proof, second.proof) }, used: (first.used | second.used) - bit })
+}
+
+fn attempt(mut t: logic.Terms, input: Vec(i64), effort: i64) !alloc -> Option(logic.Proof) {
+    let state = State { facts: input }
+    for i, f in input {
+        state.known[f] = i
+        state.uses.push(0)
+    }
+    if effort <= 0 { return .none }
+    if let .some(a) = state.propagate(mut t) { return .some(a.proof) }
+    let fuel = effort
+    if !state.discover(mut t, input, mut fuel) { return .none }
+    .some(state.solve(mut t, mut fuel, 0)?.proof)
+}
+
+/// Looks for a proof that the facts lead to the goal. Effort counts steps so the answer is the same everywhere.
+pub fn search(mut t: logic.Terms, facts: Vec(i64), goal: i64, effort: i64) !alloc -> Option(logic.Proof) {
+    let input = facts
+    input.push(t.not(goal))
+    let proof = attempt(mut t, input, effort)?
+    if t.refutes(input, proof) { .some(proof) } else { .none }
+}
+
+fn examples(facts: Vec(i64), holds: Vec(i64), fails: Vec(i64), t: logic.Terms) !alloc !io !panic {
+    let t = t
+    for expected in [true, false] {
+        let goals = if expected { holds } else { fails }
+        for goal in goals {
+            let input = facts
+            input.push(t.not(goal))
+            let found = attempt(mut t, input, 5000)
+            if let .some(p) = found { assert(t.refutes(input, p)) }
+            assert_eq(search(mut t, facts, goal, 5000) != .none, expected)
+            if (found != .none) != expected { print("expected ${expected} for ${t.text(goal)} from ${facts.map(|f| t.text(f))}") }
+            assert_eq(found != .none, expected)
+        }
+    }
+}
+
+test "loop, midpoint, digits and cuts" {
+    let t = logic.Terms {}
+    let i = t.unknown("i", .number)
+    let n = t.length(t.unknown("xs", .other))
+    let z = t.number(0)
+    let one = t.number(1)
+    let two = t.number(2)
+    let next = t.add(i, one)
+    let most = t.wide(2, -1)
+    let low = t.natural(i)
+    let high = t.below(i, n)
+    let span = t.sub(n, i)
+    let q = t.app(.quotient, [span, two], .number)
+    let mid = t.add(i, q)
+    examples([t.both(low, high)], [
+        low, high, t.at_most(next, n), t.at_most(next, most), t.below(next, most), t.natural(n), t.below(z, n),
+        t.at_most(i, mid), t.below(mid, n), t.natural(mid), t.at_most(mid, most),
+        t.both(t.at_most(i, mid), t.below(mid, n))
+    ], [t.below(z, i), t.below(next, n), t.below(i, mid), t.at_most(n, mid)], t)
+    examples([high], [t.at_most(next, most)], [low, t.natural(next)], t)
+    examples([t.at_most(i, n)], [], [high, t.at_most(next, n)], t)
+    let b = t.unknown("byte", .number)
+    let start = t.number(48)
+    let end = t.number(57)
+    let digit = t.sub(b, start)
+    let nine = t.number(9)
+    examples([t.at_most(start, b), t.at_most(b, end)], [t.natural(digit), t.at_most(digit, nine)], [t.below(z, digit), t.below(digit, nine)], t)
+    let odd = t.add(t.mul(n, two), one)
+    examples([], [t.not(t.equal(t.mul(i, two), odd)), t.below(one, most), t.equal(t.wide(1, 0), t.number(1 << 62))], [t.equal(i, n)], t)
+    let x = t.add(t.mul(i, two), b)
+    examples([t.at_most(x, one), t.natural(b)], [t.at_most(i, z)], [t.below(i, z)], t)
+}
+
+test "integer operations and three alternatives" {
+    let t = logic.Terms {}
+    let a = t.unknown("a", .number)
+    let n = t.unknown("n", .number)
+    let z = t.number(0)
+    let one = t.number(1)
+    let two = t.number(2)
+    let r = t.app(.remainder, [a, n], .number)
+    let q = t.app(.quotient, [a, n], .number)
+    let p = t.mul(a, n)
+    let mask = t.app(.masked, [a, two], .number)
+    let shr = t.app(.shifted, [a, one], .number)
+    let pos = t.below(z, n)
+    let nat = t.natural(a)
+    examples([pos, nat], [
+        t.below(r, n), t.natural(r), t.at_most(r, a), t.natural(q), t.at_most(q, a),
+        t.natural(p), t.at_most(a, p), t.natural(mask), t.at_most(mask, two), t.natural(shr), t.at_most(shr, a),
+        t.equal(a, t.add(t.mul(n, q), r))
+    ], [t.below(r, a), t.below(q, a), t.below(a, p), t.at_most(n, p), t.below(mask, two), t.below(shr, a)], t)
+    examples([pos, t.below(a, z)], [t.below(r, n), t.below(t.sub(z, n), r)], [t.natural(q), t.at_most(q, a), t.natural(r), t.natural(p)], t)
+    examples([t.below(a, z), t.below(n, z)], [t.natural(t.mul(a, a))], [t.below(p, z), t.at_most(p, a)], t)
+    let ways = t.either(t.equal(a, z), t.either(t.equal(a, one), t.equal(a, two)))
+    examples([ways], [nat, t.at_most(a, two), t.not(t.equal(a, t.number(3)))], [t.below(a, two), t.below(z, a)], t)
+    examples([nat, t.not(t.equal(a, z))], [t.below(z, a)], [t.below(one, a)], t)
+}
+
+test "list updates and both slice boundaries" {
+    let t = logic.Terms {}
+    let xs = t.unknown("xs", .other)
+    let ys = t.unknown("ys", .other)
+    let i = t.unknown("i", .number)
+    let j = t.unknown("j", .number)
+    let x = t.unknown("x", .number)
+    let n = t.length(xs)
+    let z = t.number(0)
+    let one = t.number(1)
+    let push = t.app(.pushed, [xs, x], .other)
+    let put = t.app(.put, [xs, j, x], .other)
+    let slice = t.app(.slice, [xs, one, n], .other)
+    let fill = t.app(.filled, [n, x], .other)
+    let join = t.app(.joined, [xs, ys], .other)
+    let list = t.app(.list, [x, j], .other)
+    let old = t.item(xs, i, .number)
+    let pushed = t.item(push, i, .number)
+    let changed = t.item(put, i, .number)
+    let same = t.equal(i, j)
+    examples([t.equal(i, x), t.equal(x, j)], [t.equal(old, t.item(xs, j, .number))], [], t)
+    examples([t.at_most(i, j), t.at_most(j, i)], [t.equal(old, t.item(xs, j, .number))], [], t)
+    examples([same], [t.equal(changed, x), t.equal(old, t.item(xs, j, .number))], [t.equal(changed, old)], t)
+    examples([t.not(same)], [t.equal(changed, old)], [t.equal(changed, x)], t)
+    examples([t.equal(i, n)], [t.equal(pushed, x), t.equal(t.item(join, i, .number), t.item(ys, z, .number))], [t.equal(pushed, old)], t)
+    examples([t.below(i, n)], [t.equal(old, pushed), t.equal(old, t.item(join, i, .number))], [t.equal(pushed, x)], t)
+    let sliced = t.equal(t.item(slice, i, .number), t.item(xs, t.add(one, i), .number))
+    let filled = t.equal(t.item(fill, i, .number), x)
+    let upper = t.below(i, t.length(slice))
+    examples([t.natural(i), upper], [sliced, filled], [t.equal(old, x)], t)
+    examples([upper], [], [sliced, filled], t)
+    examples([t.equal(i, t.length(slice))], [], [sliced], t)
+    examples([t.equal(i, n)], [], [filled], t)
+    examples([t.equal(i, one)], [t.equal(t.item(list, i, .number), j)], [t.equal(t.item(list, i, .number), x)], t)
+    examples([t.equal(n, t.length(ys))], [], [t.equal(xs, ys), t.equal(old, t.item(ys, i, .number))], t)
+}
+
+test "classes, projections and nested calls" {
+    let t = logic.Terms {}
+    let a = t.unknown("a", .other)
+    let b = t.unknown("b", .other)
+    let c = t.unknown("c", .other)
+    let f = t.app(.call(1), [a], .other)
+    let g = t.app(.call(1), [c], .other)
+    let x = t.app(.call(2), [f], .number)
+    let y = t.app(.call(2), [g], .number)
+    examples([t.equal(a, b), t.equal(b, c)], [
+        t.equal(a, c), t.equal(f, g), t.equal(x, y), t.equal(t.field(a, 0, .number), t.field(c, 0, .number)),
+        t.equal(t.tag(a), t.tag(c)), t.equal(t.payload(a, 1, 0, .number), t.payload(c, 1, 0, .number)), t.equal(t.length(a), t.length(c))
+    ], [t.equal(x, t.app(.call(3), [g], .number)), t.equal(t.field(a, 0, .number), t.field(c, 1, .number))], t)
+    examples([t.equal(t.tag(a), t.tag(b))], [], [t.equal(a, b), t.equal(t.payload(a, 1, 0, .number), t.payload(b, 1, 0, .number))], t)
+}
+
+test "budget and exact minimum coefficient" {
+    let t = logic.Terms {}
+    let x = t.unknown("x", .number)
+    let y = t.unknown("y", .number)
+    let z = t.number(0)
+    let f = t.natural(x)
+    assert_eq(search(mut t, [f], f, 0), .none)
+    assert(search(mut t, [f], f, 1) != .none)
+    // Multiplying each y coefficient by its elimination factor is safe.
+    // Adding them gives MIN, which logic.common cannot take the magnitude of.
+    let a = t.natural(t.plus(x, y, -(1 << 61)))
+    let b = t.natural(t.plus(t.plus(z, x, -3), y, -(1 << 61)))
+    let state = State { facts: [a, b], uses: [0, 0] }
+    let left = state.row(t, 0).unwrap()
+    let right = state.row(t, 1).unwrap()
+    assert_eq(state.combine(mut t, left, right, 1, -3), .none)
+}
+
+// Independent finite models. The fourth unknown is the length of a second list.
+// Use zero at every index outside [x,y], a legal common default.
+struct Sample { a: i64, b: i64, c: i64, kind: i64 }
+
+fn Sample.holds(self, values: Vec(i64)) -> bool {
+    let d = values[self.a] + self.c * values[self.b]
+    match self.kind {
+        0 => d == 0
+        1 => d != 0
+        2 => d > 0
+        _ => d >= 0
+    }
+}
+
+fn Sample.formula(self, mut t: logic.Terms, vars: Vec(i64)) !alloc -> i64 {
+    let d = t.plus(vars[self.a], vars[self.b], self.c)
+    let zero = t.number(0)
+    match self.kind {
+        0 => t.equal(d, zero)
+        1 => t.not(t.equal(d, zero))
+        2 => t.below(zero, d)
+        _ => t.natural(d)
+    }
+}
+
+struct Dice { seed: i64 = 43 }
+fn Dice.pick(mut self, n: i64) -> i64 {
+    self.seed = self.seed * 48271 % 2147483647
+    self.seed % n
+}
+
+fn Dice.step(mut self, terms: i64, count: i64) !alloc -> logic.Step {
+    let a = self.pick(terms + 2) - 1
+    let b = self.pick(terms + 2) - 1
+    let i = self.pick(count + 2) - 1
+    let j = self.pick(count + 2) - 1
+    match self.pick(8) {
+        0 => .about(a, self.pick(4))
+        1 => .side(i, j > 0)
+        2 => .rest(i, j)
+        3 => .meet(i, j)
+        4 => .apart(i)
+        5 => .chain(a, b, [i, j])
+        6 => .alike(a, b, [i, j])
+        _ => .total([logic.Weighted { fact: i, by: self.pick(5) - 2 }, logic.Weighted { fact: j, by: 1 }])
+    }
+}
+
+fn Dice.attack(mut self, mut t: logic.Terms, model: Vec(i64), candidate: Option(logic.Proof)) !alloc !panic {
+    let n = model.len()
+    let leaf = logic.Proof { end: .clash(self.pick(n), self.pick(n)) }
+    let random = logic.Proof { steps: [self.step(t.list.len(), n)], end: .split(model[self.pick(n)], leaf, leaf) }
+    assert(!t.refutes(model, leaf))
+    assert(!t.refutes(model, random))
+    // Start with a real search tree or a clash with a missing complementary premise.
+    let p = candidate ?? logic.Proof { end: .clash(0, n) }
+    if p.steps.is_empty() || self.pick(2) == 0 {
+        p.steps.push(self.step(t.list.len(), n + p.steps.len()))
+    } else {
+        let i = self.pick(p.steps.len())
+        p.steps[i] = self.step(t.list.len(), n + i)
+    }
+    assert(!t.refutes(model, p))
+}
+
+test "10000 small models and hostile certificates" {
+    let dice = Dice {}
+    let mutations = Dice { seed: 97 }
+    let proved = 0
+    let open = 0
+    let models: Vec(Vec(i64)) = []
+    for i in 0..5 {
+        for j in 0..5 {
+            for k in 0..5 {
+                for n in 0..4 {
+                    let x = i - 2
+                    let y = j - 2
+                    let z = k - 2
+                    let item = if z == 0 { x } else if z == 1 { y } else { 0 }
+                    models.push([x, y, z, n, item, 1])
+                }
+            }
+        }
+    }
+    for trial in 0..10000 {
+        let t = logic.Terms {}
+        let x = t.unknown("x", .number)
+        let y = t.unknown("y", .number)
+        let z = t.unknown("z", .number)
+        let n = t.length(t.unknown("xs", .other))
+        let list = t.app(.list, [x, y], .other)
+        let vars = [x, y, z, n, t.item(list, z, .number), t.number(1)]
+        let facts: Vec(i64) = []
+        let samples: Vec(Sample) = []
+        let count = 2 + dice.pick(5)
+        for i in 0..count {
+            let s = Sample { a: dice.pick(5), b: dice.pick(6), c: dice.pick(5) - 2, kind: dice.pick(6) }
+            samples.push(s)
+            facts.push(s.formula(mut t, vars))
+        }
+        let witness = -1
+        for m, v in models {
+            let ok = true
+            for s in samples {
+                if !s.holds(v) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                witness = m
+                break
+            }
+        }
+        // The final sample is the negated goal.
+        let candidate = attempt(mut t, facts, 800)
+        if let .some(p) = candidate {
+            assert(t.refutes(facts, p))
+            if witness >= 0 { panic("false proof at ${trial}: ${models[witness]} ${samples} ${p}") }
+            proved += 1
+        } else if witness < 0 { open += 1 }
+        let model = facts
+        if witness < 0 {
+            let v = models[mutations.pick(models.len())]
+            for i, s in samples { if !s.holds(v) { model[i] = t.not(facts[i]) } }
+        }
+        mutations.attack(mut t, model, candidate)
+    }
+    print("proved ${proved} of ${proved+open} without a counterexample")
+    assert(proved > 0)
+}

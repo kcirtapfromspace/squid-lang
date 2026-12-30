@@ -66,6 +66,8 @@ pub enum Op {
     text(str)
     /// text, index: no character is cut in two there.
     edge
+    /// map, key
+    has
 
     // Structs and enums
     make
@@ -215,7 +217,8 @@ pub fn Terms.wide(mut self, n: i64, rest: i64) !alloc -> i64 {
 pub fn Terms.yes(mut self) !alloc -> i64 { self.app(.yes, [], .truth) }
 pub fn Terms.no(mut self) !alloc -> i64 { self.app(.no, [], .truth) }
 
-fn common(s: Sum) -> i64 { s.parts.fold(0, |g, p| gcd(g, p.by)) }
+/// Not above 1 if there is none that can be used; the lowest number of all has no opposite.
+fn common(s: Sum) -> i64 { if s.parts.any(|p| p.by == LEAST) { 1 } else { s.parts.fold(0, |g, p| gcd(g, p.by)) } }
 
 /// `t >= 0`. Among integers, 2x + 1 >= 0 says the same as x >= 0.
 pub fn Terms.natural(mut self, t: i64) !alloc -> i64 {
@@ -470,7 +473,8 @@ pub fn Terms.about(mut self, t: i64) !alloc -> Vec(i64) {
         }
         .length => {
             out.push(self.natural(t))
-            let most = self.wide(2, -1)
+            // No memory holds a list this long.
+            let most = self.wide(1, -1)
             out.push(self.at_most(t, most))
         }
         .item => {
@@ -847,9 +851,9 @@ test "a proof is checked" {
     let n = t.length(xs)
     let one = t.number(1)
     let next = t.add(i, one)
-    // i < xs.len(), so i + 1 <= 2^63 - 1
+    // i < xs.len(), so i + 1 <= 2^62 - 1
     let facts = [t.below(i, n)]
-    let most = t.wide(2, -1)
+    let most = t.wide(1, -1)
     let goal = t.at_most(next, most)
     facts.push(t.not(goal))
     let add_up = |k: i64| Step.total([Weighted { fact: 0, by: 1 }, Weighted { fact: 1, by: k }, Weighted { fact: 2, by: 1 }])

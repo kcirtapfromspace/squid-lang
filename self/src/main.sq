@@ -14,6 +14,7 @@ import "./manifest"
 import "./parser"
 import "./profile"
 import "./project"
+import "./proofs"
 import "./report" as diagnostics
 import "./sema"
 import "./types"
@@ -28,6 +29,7 @@ const USAGE = """
       squidc check [PATH]           look for mistakes          --json for one JSON object a line
       squidc run [PATH] [-- ARGS]   build and run              --target wasm to run as WebAssembly
       squidc test [PATH]            run the tests              --filter TEXT for some of them
+      squidc prove [PATH]           what can never go wrong    --filter TEXT for some functions; --json
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
@@ -352,6 +354,14 @@ fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
     self.exec(self.compile(mut f, codegen.Options { tests: true, filter: self.filter }))
 }
 
+/// Shows what is proved. What is not stays a check in the program, so it is no error unless the function says `proved`.
+fn App.cmd_prove(self) !alloc !fs !io !panic !proc !time {
+    let f = self.front(false)
+    let lines = proofs.all(mut f.s, self.filter ?? "")
+    stdout(if self.json { proofs.json(f.s.diags, lines) } else { proofs.text(f.s.diags, lines) }, "BrokenPipe")
+    if lines.any(|l| l.report.asked && l.open() > 0) { proc.exit(1) }
+}
+
 fn App.sources(self) !alloc !fs !io !proc -> Vec(str) {
     let out: Vec(str) = []
     let given = if self.paths.is_empty() { ["."] } else { self.paths }
@@ -620,7 +630,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     }
 }
 
-fn main() !alloc !fs !io !panic !proc !thread {
+fn main() !alloc !fs !io !panic !proc !thread !time {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)
@@ -642,6 +652,7 @@ fn main() !alloc !fs !io !panic !proc !thread {
         "build" => app.cmd_build()
         "run" => app.cmd_run()
         "test" => app.cmd_test()
+        "prove" => app.cmd_prove()
         "profile" => app.cmd_profile()
         "version" | "--version" => stdout("squidc ${VERSION}\n", "BrokenPipe")
         "help" | "--help" => stdout(USAGE, "BrokenPipe")

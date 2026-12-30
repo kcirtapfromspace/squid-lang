@@ -538,6 +538,13 @@ pub fn Vec.fold<T, A>(self: Vec(T), start: A, f: fn(A, T) !any -> A) -> A {
     total
 }
 
+/// How many elements `f` holds for.
+pub fn Vec.count<T>(self: Vec(T), f: fn(T) !any -> bool) -> i64 {
+    let n = 0
+    for x in self { if f(x) { n += 1 } }
+    n
+}
+
 pub fn Vec.any<T>(self: Vec(T), f: fn(T) !any -> bool) -> bool {
     for x in self {
         if f(x) { return true }
