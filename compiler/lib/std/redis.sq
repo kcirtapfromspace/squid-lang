@@ -1,0 +1,315 @@
+/// Redis over TCP, RESP2 or RESP3. Keep each client on one thread and do not copy it.
+/// Use a dedicated subscription connection. No TLS, streamed frames or push multiplexing.
+/// Reconnect after transport or protocol errors. Replies allow 32 levels, 100000 values,
+/// 64 KiB lines and 32 MiB total per frame. Commands take UTF-8 arguments.
+///
+///     import "std/redis"
+///     fn main() !alloc !net -> Result(unit) {
+///         let db = redis.connect(redis.Options {})?
+///         let _ = db.set("key", "value", 60)?
+///         .ok
+///     }
+
+//! One buffered reader per connection.
+
+import "std/net"
+
+/// Seconds per socket operation, zero waits indefinitely. Set resp3 for HELLO 3.
+pub struct Options {
+    host: str = "127.0.0.1"
+    port: i64 = 6379
+    password: str = ""
+    username: str = ""
+    database: i64 = 0
+    timeout: f64 = 5.0
+    resp3: bool = false
+}
+/// A failed request. Server errors leave the connection usable.
+pub struct RedisError { message: str, server: bool = false }
+/// The operation or server message.
+pub fn RedisError.show(self: RedisError) -> str { self.message }
+fn bad(message: str) -> RedisError { RedisError { message } }
+
+/// Binary bulk strings. Maps alternate keys and values. Attributes are skipped.
+/// Verbatim includes the format prefix. Nested and pipelined errors remain values.
+pub enum Reply {
+    null, simple(str), bulk(Vec(u8)), int(i64), bool(bool), double(f64), big(str),
+    verbatim(Vec(u8)), failure(str), array(Vec(Reply)), map(Vec(Reply)), set(Vec(Reply)), push(Vec(Reply))
+}
+
+/// A single ordered stream. Drop to close.
+pub struct Client {
+    _socket: net.Conn
+    _buf: Vec(u8) = []
+    _pos: i64 = 0
+    _left: i64 = 0
+    _nodes: i64 = 0
+}
+
+fn Client.fill(mut self: Client) !alloc !net -> Result(unit, RedisError) {
+    if self._pos < self._buf.len() { return .ok }
+    self._buf = match self._socket.read(16384) {
+        .ok(b) => b
+        .err(e) => return .err(bad("${e}"))
+    }
+    self._pos = 0
+    if self._buf.is_empty() { return .err(bad("unexpected EOF")) }
+    .ok
+}
+
+fn Client.byte(mut self: Client) !alloc !net -> Result(u8, RedisError) {
+    if self._left == 0 { return .err(bad("reply too large")) }
+    self.fill()?
+    self._left -= 1
+    self._pos += 1
+    .ok(self._buf[self._pos - 1])
+}
+
+fn Client.take(mut self: Client, n: i64) !alloc !net -> Result(Vec(u8), RedisError) {
+    if n < 0 || n > self._left { return .err(bad("reply too large")) }
+    self._left -= n
+    let out: Vec(u8) = []
+    while out.len() < n {
+        self.fill()?
+        let end = min(self._buf.len(), self._pos + n - out.len())
+        out.extend(self._buf[self._pos..end])
+        self._pos = end
+    }
+    .ok(out)
+}
+
+fn Client.line(mut self: Client) !alloc !net -> Result(str, RedisError) {
+    let bytes: Vec(u8) = []
+    while bytes.len() <= 65536 {
+        let b = self.byte()?
+        if b == '\r' {
+            if self.byte()? != '\n' { break }
+            if let .some(s) = str.from_utf8(bytes) { return .ok(s) }
+            break
+        }
+        if b == '\n' { break }
+        bytes.push(b)
+    }
+    .err(bad("invalid reply line"))
+}
+
+fn digits(s: str) -> bool {
+    let start = if s.starts_with("-") || s.starts_with("+") { 1 } else { 0 }
+    for i in start..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    s.len() > start
+}
+
+fn Client.frame(mut self: Client, depth: i64) !alloc !net -> Result(Reply, RedisError) {
+    if depth > 32 || self._nodes <= 0 { return .err(bad("reply too complex")) }
+    self._nodes -= 1
+    let tag = self.byte()?
+    let s = self.line()?
+    let invalid = bad("invalid RESP frame")
+    match tag {
+        '+' => return .ok(.simple(s))
+        '-' => return .ok(.failure(s))
+        '_' => { if !s.is_empty() { return .err(invalid) }
+            return .ok(.null)
+        }
+        '#' => { if s != "t" && s != "f" { return .err(invalid) }
+            return .ok(.bool(s == "t"))
+        }
+        ',' => {
+            if s == "inf" { return .ok(.double(f64.from_bits(0x7ff0000000000000))) }
+            if s == "-inf" { return .ok(.double(f64.from_bits(0xfff0000000000000))) }
+            if s == "nan" { return .ok(.double(f64.from_bits(0x7ff8000000000000))) }
+            let .some(d) = s.to_f64() else { return .err(invalid) }
+            return .ok(.double(d))
+        }
+        _ => {}
+    }
+    if !digits(s) { return .err(invalid) }
+    if tag == '(' { return .ok(.big(s)) }
+    let .some(n) = s.to_i64() else { return .err(invalid) }
+    if tag == ':' { return .ok(.int(n)) }
+    if n == -1 && (tag == '$' || tag == '*') { return .ok(.null) }
+    if n < 0 { return .err(invalid) }
+    if tag == '$' || tag == '!' || tag == '=' {
+        let b = self.take(n)?
+        if self.byte()? != '\r' || self.byte()? != '\n' { return .err(invalid) }
+        if tag == '!' { return .ok(.failure(str.from_utf8_lossy(b))) }
+        if tag == '=' {
+            if n < 4 || b[3] != ':' { return .err(invalid) }
+            return .ok(.verbatim(b))
+        }
+        return .ok(.bulk(b))
+    }
+    if n > self._nodes { return .err(invalid) }
+    let count = match tag {
+        '%' | '|' => n * 2
+        '*' | '~' | '>' => n
+        _ => return .err(invalid)
+    }
+    let items: Vec(Reply) = []
+    for _ in 0..count {
+        let item = self.frame(depth + 1)?
+        items.push(item)
+    }
+    match tag {
+        '%' => .ok(.map(items))
+        '~' => .ok(.set(items))
+        '>' => .ok(.push(items))
+        '|' => self.frame(depth + 1)
+        _ => .ok(.array(items))
+    }
+}
+
+fn encode(args: Vec(str)) !alloc -> Result(str, RedisError) {
+    if args.is_empty() { return .err(bad("empty command")) }
+    let out = "*${args.len()}\r\n"
+    for arg in args { out += "$${arg.len()}\r\n${arg}\r\n" }
+    .ok(out)
+}
+
+fn Client.read(mut self: Client) !alloc !net -> Result(Reply, RedisError) {
+    self._left = 33554432
+    self._nodes = 100000
+    let result = self.frame(0)
+    if result.is_err() { let _ = self._socket.close() }
+    result
+}
+
+/// Sends all requests before reading. One reply per command, including failures.
+pub fn Client.pipeline(mut self: Client, commands: Vec(Vec(str))) !alloc !net -> Result(Vec(Reply), RedisError) {
+    let out = ""
+    for args in commands { out += encode(args)? }
+    if let .err(e) = self._socket.write_text(out) {
+        let _ = self._socket.close()
+        return .err(bad("${e}"))
+    }
+    let replies: Vec(Reply) = []
+    for _ in commands {
+        let r = self.read()?
+        replies.push(r)
+    }
+    .ok(replies)
+}
+
+fn checked(r: Reply) -> Result(Reply, RedisError) {
+    if let .failure(message) = r { return .err(RedisError { message, server: true }) }
+    .ok(r)
+}
+/// Receives a subscription event or acknowledgement. RESP3 attributes are discarded.
+pub fn Client.receive(mut self: Client) !alloc !net -> Result(Reply, RedisError) { checked(self.read()?) }
+/// One command expecting one reply. Top-level errors become RedisError.
+pub fn Client.command(mut self: Client, args: Vec(str)) !alloc !net -> Result(Reply, RedisError) {
+    checked(self.pipeline([args])?[0])
+}
+
+/// Runs ordinary commands atomically. EXEC returns an array or null on WATCH conflict.
+pub fn Client.transaction(mut self: Client, commands: Vec(Vec(str))) !alloc !net -> Result(Reply, RedisError) {
+    for args in commands {
+        if args.is_empty() { return .err(bad("empty command")) }
+        match args[0].upper() {
+            "MULTI" | "EXEC" | "DISCARD" | "RESET" => return .err(bad("transaction control inside batch"))
+            _ => {}
+        }
+    }
+    let start = self.command(["MULTI"])?
+    if start != Reply.simple("OK") { return .err(bad("expected MULTI acknowledgement")) }
+    let batch: Vec(Vec(str)) = []
+    batch.extend(commands)
+    batch.push(["EXEC"])
+    let replies = self.pipeline(batch)?
+    for r in replies { let _ = checked(r)? }
+    .ok(replies[replies.len() - 1])
+}
+
+/// Connects, authenticates and selects the database.
+pub fn connect(options: Options) !alloc !net -> Result(Client, RedisError) {
+    if !options.timeout.is_finite() || options.timeout < 0.0 || options.database < 0 {
+        return .err(bad("invalid Redis options"))
+    }
+    let socket = match net.connect(options.host, options.port, options.timeout) {
+        .ok(c) => c
+        .err(e) => return .err(bad("${e}"))
+    }
+    if let .err(e) = socket.set_timeout(options.timeout) { return .err(bad("${e}")) }
+    let db = Client { _socket: socket }
+    if !options.password.is_empty() {
+        let auth = ["AUTH"]
+        if !options.username.is_empty() { auth.push(options.username) }
+        auth.push(options.password)
+        let _ = db.command(auth)?
+    }
+    if options.resp3 { let _ = db.command(["HELLO", "3"])? }
+    if options.database != 0 { let _ = db.command(["SELECT", "${options.database}"])? }
+    .ok(db)
+}
+
+/// SET with expiry in seconds, zero for no expiry.
+pub fn Client.set(mut self: Client, key: str, value: str, seconds: i64) !alloc !net -> Result(Reply, RedisError) {
+    if seconds == 0 { return self.command(["SET", key, value]) }
+    self.command(["SET", key, value, "EX", "${seconds}"])
+}
+
+/// GET key.
+pub fn Client.get(mut self: Client, key: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["GET", key])
+}
+
+/// DEL key.
+pub fn Client.del(mut self: Client, key: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["DEL", key])
+}
+
+/// INCR key.
+pub fn Client.incr(mut self: Client, key: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["INCR", key])
+}
+
+/// HSET key field value.
+pub fn Client.hset(mut self: Client, key: str, field: str, value: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["HSET", key, field, value])
+}
+
+/// HGET key field.
+pub fn Client.hget(mut self: Client, key: str, field: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["HGET", key, field])
+}
+
+/// LPUSH key value.
+pub fn Client.lpush(mut self: Client, key: str, value: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["LPUSH", key, value])
+}
+
+/// RPOP key.
+pub fn Client.rpop(mut self: Client, key: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["RPOP", key])
+}
+
+/// SADD key member.
+pub fn Client.sadd(mut self: Client, key: str, member: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["SADD", key, member])
+}
+
+/// SMEMBERS key.
+pub fn Client.smembers(mut self: Client, key: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["SMEMBERS", key])
+}
+
+/// PUBLISH channel message.
+pub fn Client.publish(mut self: Client, channel: str, message: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["PUBLISH", channel, message])
+}
+
+/// SUBSCRIBE channel. Returns the acknowledgement. Call receive for messages.
+pub fn Client.subscribe(mut self: Client, channel: str) !alloc !net -> Result(Reply, RedisError) {
+    self.command(["SUBSCRIBE", channel])
+}
+
+test "bulk lengths count bytes" {
+    assert_eq(encode(["é", "\r\n"])?, "*2\r\n$2\r\né\r\n$2\r\n\r\n\r\n")
+    assert(encode([]).is_err())
+    assert(!digits("-"))
+}
+
+test "RESP integers and lengths" {
+    for n in ["0","18446744073709551616","-1","+7"] { assert(digits(n)) }
+    for n in ["","-","+","1.0"," 1","1a"] { assert(!digits(n)) }
+}

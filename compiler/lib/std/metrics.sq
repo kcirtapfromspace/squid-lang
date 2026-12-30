@@ -1,0 +1,101 @@
+/// Thread-safe Prometheus text metrics.
+///
+///     import "std/metrics"
+///     fn main() !io !thread !alloc -> Result(unit) {
+///         let hits = metrics.counter("hits_total")?
+///         hits.add(1.0)?
+///         print(hits.text())
+///         .ok
+///     }
+
+//! Each family has its own lock.
+
+import "std/task"
+
+/// Invalid name, operation or value.
+pub struct MetricError { message: str }
+/// Describes the failure.
+pub fn MetricError.show(self: MetricError) -> str { self.message }
+enum Kind { counter, gauge, histogram }
+struct State { value: f64 = 0.0, count: i64 = 0, buckets: Vec(i64) = [] }
+/// One family without user labels. Copies share the same locked state.
+pub struct Metric { _name: str, _kind: Kind, _bounds: Vec(f64), _state: task.Mutex(State) }
+fn bad() -> MetricError { MetricError { message: "invalid metric operation or value" } }
+fn create(name: str, kind: Kind, bounds: Vec(f64)) !alloc -> Result(Metric, MetricError) {
+    if name == "" || name.len() > 1024 || bounds.len() > 1024 { return .err(bad()) }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c == 95 || c == 58 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || i > 0 && c >= 48 && c <= 57) { return .err(MetricError { message: "invalid metric name" }) }
+    }
+    let state = State {}
+    for i, b in bounds {
+        if !b.is_finite() || i > 0 && b <= bounds[i - 1] { return .err(bad()) }
+        state.buckets.push(0)
+    }
+    .ok(Metric { _name: name, _kind: kind, _bounds: bounds, _state: task.Mutex.new(state) })
+}
+/// Monotonically increasing, initially zero. Use a name ending in _total.
+pub fn counter(name: str) !alloc -> Result(Metric, MetricError) { create(name, .counter, []) }
+/// May rise or fall. Starts at zero.
+pub fn gauge(name: str) !alloc -> Result(Metric, MetricError) { create(name, .gauge, []) }
+/// Up to 1024 strictly increasing finite inclusive bounds. +Inf is implicit.
+pub fn histogram(name: str, bounds: Vec(f64)) !alloc -> Result(Metric, MetricError) { create(name, .histogram, bounds) }
+fn update(mut s: State, x: f64) -> Result(unit, MetricError) {
+    if !(s.value + x).is_finite() { return .err(bad()) }
+    s.value += x
+    .ok
+}
+
+/// Increment counter or gauge. Only gauges accept negative increments.
+pub fn Metric.add(self: Metric, x: f64) !alloc !thread -> Result(unit, MetricError) {
+    if self._kind == Kind.histogram || self._kind == Kind.counter && x < 0.0 { return .err(bad()) }
+    self._state.with(|mut s| update(mut s, x))
+}
+
+/// Set a gauge to a finite value.
+pub fn Metric.set(self: Metric, x: f64) !alloc !thread -> Result(unit, MetricError) {
+    if self._kind != Kind.gauge || !x.is_finite() { return .err(bad()) }
+    self._state.with(|mut s| s.value = x)
+    .ok
+}
+
+fn record(mut s: State, bounds: Vec(f64), x: f64) !alloc -> Result(unit, MetricError) {
+    if s.count == 9223372036854775807 { return .err(bad()) }
+    update(mut s, x)?
+    s.count += 1
+    for i, b in bounds { if x <= b { s.buckets[i] += 1 } }
+    .ok
+}
+
+/// Add one finite observation to a histogram.
+pub fn Metric.observe(self: Metric, x: f64) !alloc !thread -> Result(unit, MetricError) {
+    if self._kind != Kind.histogram { return .err(bad()) }
+    let bounds = self._bounds
+    self._state.with(|mut s| record(mut s, bounds, x))
+}
+
+/// Consistent Prometheus 0.0.4 snapshot including the final newline.
+/// Concatenate snapshots with distinct names to serve multiple families.
+pub fn Metric.text(self: Metric) !alloc !thread -> str {
+    let s = self._state.get()
+    let name = self._name
+    let kind = match self._kind { .counter => "counter", .gauge => "gauge", .histogram => "histogram" }
+    let out = "# TYPE ${name} ${kind}\n"
+    if self._kind != Kind.histogram { return out + "${name} ${s.value}\n" }
+    for i, b in self._bounds {
+        out += "${name}_bucket{le=\"${b}\"} ${s.buckets[i]}\n"
+    }
+    out += "${name}_bucket{le=\"+Inf\"} ${s.count}\n"
+    out + "${name}_sum ${s.value}\n${name}_count ${s.count}\n"
+}
+
+test "shared observations" {
+    let h = histogram("size", [1.0, 2.0])?
+    let jobs = [1, 2].map(|n| task.spawn(|| {
+        for _ in 0..500 { h.observe(n.to_f64()).unwrap() }
+    }))
+    for job in jobs { job.join() }
+    assert(h.text().contains("size_count 1000\n"))
+    assert(counter("9bad").is_err())
+    assert(counter("hits_total")?.add(-1.0).is_err())
+}

@@ -27,8 +27,10 @@ static bool sqx_io__read(bool line, int64_t max, SqVec **out) {
         uint8_t *stop = line ? memchr(from, '\n', n) : NULL;
         if (stop) n = (size_t)(stop - from);
         sq_vec_own(out, n, &sq_t_u8);
-        memcpy((*out)->data + (*out)->len, from, n);
-        (*out)->len += n;
+        if (n) { // an empty line leaves an empty list, which has no memory
+            memcpy((*out)->data + (*out)->len, from, n);
+            (*out)->len += n;
+        }
         sq_in.at += n + (stop != NULL);
         if (stop) {
             if (sq_vec_len(*out) && (*out)->data[(*out)->len - 1] == '\r') (*out)->len--;

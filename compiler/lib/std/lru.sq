@@ -1,0 +1,144 @@
+/// Least-recently-used cache with caller-supplied time.
+///
+///     import "std/lru"
+///     fn main() !alloc -> Result(unit) {
+///         let cache = lru.new<str>(lru.Options { entries: 10 })?
+///         cache.put("k", "v", 1, .none, 0)?
+///         .ok
+///     }
+
+//! The item map links neighbours and indexes the expiry heap.
+
+/// Positive bounds. Set entries to the maximum integer for a weight-only cache.
+pub struct Options { entries: i64 = 1024, weight: i64 = 9223372036854775807 }
+/// Invalid capacity or item weight.
+pub struct CacheError { message: str }
+/// The cause.
+pub fn CacheError.show(self: CacheError) -> str { self.message }
+struct Item(T) { value: T, weight: i64, expires: Option(i64), prev: Option(str), next: Option(str), index: i64 }
+/// String keys. Mutating a copy uses copy-on-write. Use nondecreasing times.
+/// Unscheduled entries cost O(1) on average. Expiry updates cost O(log n).
+pub struct Cache(T) {
+    _options: Options
+    _items: HashMap(str, Item(T))
+    _heap: Vec(str) = []
+    _first: Option(str) = .none
+    _last: Option(str) = .none
+    _weight: i64 = 0
+}
+
+/// Create an empty cache for values of type T.
+pub fn new<T>(options: Options) -> Result(Cache(T), CacheError) {
+    if options.entries <= 0 || options.weight <= 0 { return .err(CacheError { message: "invalid capacity" }) }
+    .ok(Cache { _options: options, _items: HashMap.new() })
+}
+
+fn Cache.before<T>(self: Cache(T), a: i64, b: i64) -> bool {
+    (self._items[self._heap[a]].expires ?? 0) < (self._items[self._heap[b]].expires ?? 0)
+}
+
+fn Cache.swap<T>(mut self: Cache(T), a: i64, b: i64) !alloc {
+    let x = self._heap[a]
+    let y = self._heap[b]
+    self._heap[a] = y
+    self._heap[b] = x
+    self._items[x].index = b
+    self._items[y].index = a
+}
+
+fn Cache.fix<T>(mut self: Cache(T), at: i64) !alloc {
+    let i = at
+    while i > 0 && self.before(i, (i - 1) / 2) {
+        self.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+    while 2 * i + 1 < self._heap.len() {
+        let j = 2 * i + 1
+        if j + 1 < self._heap.len() && self.before(j + 1, j) { j += 1 }
+        if !self.before(j, i) { break }
+        self.swap(i, j)
+        i = j
+    }
+}
+
+fn Cache.unlink<T>(mut self: Cache(T), key: str) !alloc {
+    let p = self._items[key].prev
+    let n = self._items[key].next
+    if let .some(a) = p { self._items[a].next = n } else { self._first = n }
+    if let .some(b) = n { self._items[b].prev = p } else { self._last = p }
+}
+
+fn Cache.append<T>(mut self: Cache(T), key: str) !alloc {
+    let last = self._last
+    if let .some(a) = last { self._items[a].next = .some(key) } else { self._first = .some(key) }
+    self._items[key].prev = last
+    self._items[key].next = .none
+    self._last = .some(key)
+}
+
+fn Cache.drop_key<T>(mut self: Cache(T), key: str) !alloc {
+    self.unlink(key)
+    let .some(item) = self._items.remove(key) else { return }
+    self._weight -= item.weight
+    if item.index >= 0 {
+        let .some(tail) = self._heap.pop() else { return }
+        if item.index < self._heap.len() {
+            self._heap[item.index] = tail
+            self._items[tail].index = item.index
+            self.fix(item.index)
+        }
+    }
+}
+
+/// Remove all entries expiring at or before now and return the live count.
+pub fn Cache.len<T>(mut self: Cache(T), now: i64) !alloc -> i64 {
+    while !self._heap.is_empty() {
+        let key = self._heap[0]
+        if (self._items[key].expires ?? 0) > now { break }
+        self.drop_key(key)
+    }
+    self._items.len()
+}
+
+/// Return a live value and mark it most recently used.
+pub fn Cache.get<T>(mut self: Cache(T), key: str, now: i64) !alloc -> Option(T) {
+    let _ = self.len(now)
+    if !self._items.contains(key) { return .none }
+    self.unlink(key)
+    self.append(key)
+    .some(self._items[key].value)
+}
+
+/// Insert or replace. Weight must be positive and fit the limit. An absolute
+/// expiry at or before now deletes the key. Use .none to keep until eviction.
+pub fn Cache.put<T>(mut self: Cache(T), key: str, value: T, weight: i64, expires: Option(i64), now: i64) !alloc -> Result(unit, CacheError) {
+    if weight <= 0 || weight > self._options.weight { return .err(CacheError { message: "invalid item weight" }) }
+    let _ = self.len(now)
+    if self._items.contains(key) { self.drop_key(key) }
+    if let .some(t) = expires && t <= now { return .ok }
+    while self._items.len() >= self._options.entries || self._weight > self._options.weight - weight {
+        let .some(oldest) = self._first else { return .err(CacheError { message: "empty cache" }) }
+        self.drop_key(oldest)
+    }
+    let index = if expires.is_some() { self._heap.len() } else { -1 }
+    self._items.insert(key, Item { value, weight, expires, index, prev: .none, next: .none })
+    self._weight += weight
+    self.append(key)
+    if index >= 0 {
+        self._heap.push(key)
+        self.fix(index)
+    }
+    .ok
+}
+
+test "expiry before eviction and recency" {
+    let c = new<i64>(Options { entries: 2, weight: 4 })?
+    c.put("a", 1, 2, .none, 0)?
+    c.put("b", 2, 2, .some(1), 0)?
+    c.put("c", 3, 2, .some(4), 1)?
+    assert_eq(c.get("a", 1), .some(1))
+    c.put("d", 4, 2, .none, 1)?
+    assert(c.get("c", 1).is_none())
+    assert(c.put("a", 9, 5, .none, 1).is_err())
+    assert_eq(c.get("a", 1), .some(1))
+}

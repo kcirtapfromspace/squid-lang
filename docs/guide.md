@@ -231,6 +231,17 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`.
 | `http` `net` `url` | HTTP(S) client and server, TCP. Use `http.stream` to send a reply a piece at a time. Each `write` or `write_text` goes out at once. The connection closes when the writer returns. |
 | `ws` | WebSocket client and server (`ws.accept` in an `http` handler, `ws.connect`) |
 | `sqlite` | a database in a file, rows into structs |
+| `redis` | Redis over TCP, RESP2 and RESP3 |
+| `markdown` | Markdown to HTML |
+| `jwt` | HS256 JSON Web Tokens |
+| `uuid` | UUID v4 and v7 |
+| `semver` | Semantic versions and ranges |
+| `decimal` | Fixed-scale decimal arithmetic |
+| `diff` | Myers edits and unified patches |
+| `png` | 8-bit PNG images |
+| `term` | Terminal colours, column widths and tables |
+| `metrics` | Thread-safe Prometheus metrics |
+| `lru` | Weighted least-recently-used cache |
 | `postgres` | PostgreSQL connection pool, rows into structs, `LISTEN`/`NOTIFY` |
 | `json` `toml` `csv` `proto` | reading and writing data; `json.encode(x)` takes any value, `json.decode<T>(text)` makes one |
 | `task` | `spawn`, `join`, `Mutex`, `Channel`, `Event`, `map` over many threads |

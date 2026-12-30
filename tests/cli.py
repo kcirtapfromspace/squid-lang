@@ -224,6 +224,10 @@ fn main() !io !alloc {
     got = p.stdout.read().decode()
     check("standard input in parts", p.wait() == 0 and got == 'false\nLength: 5 true\nab\ncd true\n.some(" one line")\n[]\nthe rest\n true [] .none\n', got)
 
+    (tmp / "empty.sq").write_text('import "std/io"\n\nfn main() !alloc !io { while let .some(s) = io.read_line() { print("<${s}>") } }\n')
+    p = subprocess.run([SQUIDC, "run", "--sanitize", "empty.sq"], cwd=tmp, env=ENV, input=b"\n\na\n\n", capture_output=True)
+    check("empty lines", p.returncode == 0 and p.stdout == b"<>\n<>\n<a>\n<>\n", p)
+
     # This one does not end. C compilers like to think that every loop ends by itself.
     (tmp / "loop.sq").write_text("fn main() !panic {\n    let x = 1\n    while true { x = x * 7 % 1000 }\n}\n")
     for how in ("run", "build"):
