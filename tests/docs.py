@@ -6,11 +6,11 @@ What stands in a block marked `output` right after a program is what it must pri
 does not compile. `docs.py --write` puts what they really say into those blocks, and formats the programs:
 look at the difference.
 """
-from trap_output import matches
 import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from prover import prover
+from trap_output import matches
 
 ROOT = Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))

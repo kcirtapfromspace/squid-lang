@@ -1,5 +1,13 @@
 #include "squid.h"
 #define SQ_ENTRY __attribute__((noinline))
+/// A function of the program, not of the library. `run` and `test` keep each apart, so that a trap can name all callers.
+#ifdef SQ_DEV
+#define SQ_MINE __attribute__((noinline))
+#else
+#define SQ_MINE
+#endif
+/// A closure is called after the function that it is written in; a trap in it names just that.
+#define SQ_CLOSURE "closure in "
 // Called only on the way out, possibly on a signal stack. No loader calls,
 // allocation or shared scratch space. Keep names, not function pointers:
 // taking their addresses would force even inlined functions into the binary.
@@ -182,7 +190,8 @@ static size_t sq_trace(char *out, const char *in, void *context) {
         }
         const char *name = cache[k].name;
         // The trap already named the innermost frame unless it was inlined.
-        if (name && (!in || strcmp(in, name))) {
+        const char *plain = name && !strncmp(name, SQ_CLOSURE, sizeof SQ_CLOSURE - 1) ? name + sizeof SQ_CLOSURE - 1 : name;
+        if (name && (!in || strcmp(in, plain))) {
             if (used && !strcmp(runs[used - 1].name, name)) {
                 runs[used - 1].count++;
             } else {

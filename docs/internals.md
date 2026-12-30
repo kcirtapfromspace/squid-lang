@@ -135,8 +135,9 @@ writes the addresses into a file that `profile.zig` reads afterwards, so a progr
 Only on a trap does `runtime/trace.c` walk the frame pointers. The kernel copies each pair of saved
 registers, so the walk can stop at a bad pointer even on the signal stack. The executable's Mach-O or
 ELF symbols give the C names. The compiler writes a table of those names and their Squid spellings,
-without taking function addresses. The Squid entry point stays separate from the C wrapper. Inlining,
-tail calls and unrolling can remove frames, including recursive ones. Counts are of surviving frames.
+without taking function addresses. The Squid entry point stays separate from the C wrapper. `run` and `test` build with `-DSQ_DEV`, which
+keeps every function of the program apart, and without tail calls, so the list is whole. In an optimised
+program inlining, tail calls and unrolling remove frames. Counts are of surviving frames.
 Stripping the local symbols leaves the original diagnostic. The profiler's `#line` marks would still
 need debug information and an external tool to turn return addresses into lines.
 

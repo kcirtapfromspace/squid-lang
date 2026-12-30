@@ -118,8 +118,8 @@ fn main() !io !alloc { print("${port("example.com:8080")} ${port("example.com")}
 
 An index past the end, a sum that does not fit, a division by zero, a key that is not in the map, a contract that does
 not hold: in all these the program is wrong, not the world around it. It stops with file and line, and nothing in
-the program can catch that. Native programs also list the callers they can find, starting with the
-nearest one, though optimization or stripping symbols can leave some or all of them out.
+the program can catch that. The lines after it say who called, the nearest one first. In a program from `squidc build`
+some of them can be missing, because the C compiler puts small functions into their callers.
 
 ```squid
 // trap

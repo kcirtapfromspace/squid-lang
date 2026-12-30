@@ -181,8 +181,7 @@ that holds it, or turns it into `Error`, which is just a message. Simple program
 
 A trap (overflow, index out of range, division by zero, a missing map key, a broken contract) stops the
 program with file and line. It cannot be caught.
-Native programs also show callers that survive optimization when symbols are available, for example
-`in middle` followed by `from summary` and `from main`.
+Under it stand the callers: `in middle`, `from summary`, `from main`. An optimised program can leave some out.
 
 `requires` and `ensures` are contracts:
 

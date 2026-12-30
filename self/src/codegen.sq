@@ -789,6 +789,11 @@ fn Gen.line_mark(self, at: tree.Span) !alloc -> str {
     "#line ${line} ${c_string(self.s.diags.files[at.file].path)}\n"
 }
 
+fn Gen.mine(self, b: tir.Body) -> str {
+    let is_std = self.s.diags.files[b.body.span.file].path.starts_with("std/")
+    if self.s.target == .native && !is_std { "SQ_MINE " } else { "" }
+}
+
 /// Notes what the C function that starts with `header` is in the program.
 fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic {
     let end = header.find("(").unwrap()
@@ -802,11 +807,11 @@ fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic
             break
         }
     }
-    if !panic_above { self.trace_names += "    {" + c_string(header[start..end]) + ", " + c_string(b.name) + "},\n" }
+    let text = if header.byte(start) == 'l' { "closure in ${b.name}" } else { b.name }
+    if !panic_above { self.trace_names += "    {" + c_string(header[start..end]) + ", " + c_string(text) + "},\n" }
     if !self.lines { return }
     let at = b.body.span
     let path = self.s.diags.files[at.file].path
-    let text = if header.byte(start) == 'l' { "closure in ${b.name}" } else { b.name }
     self.names[header[start..end]] = Name {
         name: text
         path
@@ -860,10 +865,10 @@ fn Gen.drain(mut self) !alloc !panic {
         let sym = self.symbol(id)
         let ps = self.param_list(b, "")
         // Keep the Squid entry point visible even when everything else inlines.
-        let entry = if self.s.target == .native && self.s.main == .some(inst.func) { "SQ_ENTRY " } else { "" }
+        let apart = if self.s.target != .native { "" } else if self.s.main == .some(inst.func) { "SQ_ENTRY " } else { self.mine(b) }
         // Core's assert, unwrap and expect already blame their caller via sq_site.
         let panic_above = f.module == 0 && f.effects & types.effect("panic").unwrap() != 0
-        self.body(b, "static ${entry}${noreturn}${rc} ${sym}(${ps})", "", panic_above)
+        self.body(b, "static ${apart}${noreturn}${rc} ${sym}(${ps})", "", panic_above)
     }
 }
 
@@ -2917,7 +2922,7 @@ fn Fun.lambda(mut self, mut g: Gen, n: tir.Node, b: tir.Body) !alloc !panic -> V
     let ps = g.param_list(b, "SqEnv *e")
     let ret = g.ret_type(b.ret)
     g.protos += "static ${ret} l${id}(${ps});\n"
-    let header = "static ${ret} l${id}(${ps})"
+    let header = "static ${g.mine(b)}${ret} l${id}(${ps})"
     let named = b
     named.name = self.body.name
     if b.captures.is_empty() {
