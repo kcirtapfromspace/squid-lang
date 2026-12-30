@@ -1,0 +1,34 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Account { balance: i64, reserve: i64 }
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let accounts: HashMap(i64, Account) = HashMap.new()
+    for id in 0..65536 {
+        accounts[id] = Account { balance: 1000, reserve: id % 100 }
+    }
+    let total = 0
+    for _ in 0..n {
+        let src = draw(mut seed) % 65536
+        let dst = draw(mut seed) % 65536
+        let amount = draw(mut seed) % 500 + 1
+        let sender = accounts[src]
+        if src != dst && sender.balance - amount >= sender.reserve {
+            accounts[src].balance -= amount
+            accounts[dst].balance += amount
+            total += amount
+        }
+    }
+    for id, account in accounts {
+        total += id * account.balance
+    }
+    print(total)
+}

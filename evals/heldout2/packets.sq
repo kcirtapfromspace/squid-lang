@@ -1,0 +1,35 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let stream: Vec(u8) = []
+    for _ in 0..n {
+        let value = draw(mut seed) % 1000000
+        while value >= 128 {
+            stream.push((128 + value % 128).to_u8())
+            value /= 128
+        }
+        stream.push(value.to_u8())
+    }
+    let total = 0
+    let value = 0
+    let scale = 1
+    for byte in stream {
+        value += (byte.to_i64() % 128) * scale
+        if byte < 128 {
+            total += value
+            value = 0
+            scale = 1
+        } else {
+            scale *= 128
+        }
+    }
+    print(total)
+}

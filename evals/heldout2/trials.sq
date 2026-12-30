@@ -1,0 +1,43 @@
+import "std/env"
+import "std/task"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn simulate(days: i64, start: i64) -> i64 {
+    let seed = start
+    let stock = 100
+    let due = -1
+    let cost = 0
+    for day in 0..days {
+        if day == due {
+            stock += 80
+            due = -1
+        }
+        stock -= draw(mut seed) % 25
+        if stock < 0 {
+            cost -= stock * 20
+            stock = 0
+        }
+        cost += stock
+        if stock < 40 && due == -1 {
+            due = day + 3
+        }
+    }
+    cost
+}
+
+fn main() !alloc !io !proc !thread {
+    let n = env.args()[0].to_i64() ?? 1
+    let jobs: Vec(task.Task(i64)) = []
+    for worker in 0..4 {
+        jobs.push(task.spawn(|| simulate(n, worker + 17)))
+    }
+    let total = 0
+    for job in jobs {
+        total += job.join()
+    }
+    print(total)
+}

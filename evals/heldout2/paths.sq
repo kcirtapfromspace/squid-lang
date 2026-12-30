@@ -1,0 +1,35 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let parts = ["src", "..", "bin", ".", "etc", "lib", "", "tmp"]
+    let total = 0
+    for _ in 0..n {
+        let path = ""
+        for _ in 0..12 {
+            let index = draw(mut seed) % 8
+            path += "/"
+            path += parts[index]
+        }
+        let stack: Vec(str) = []
+        for part in path.split("/") {
+            if part == ".." {
+                let _ = stack.pop()
+            } else if part != "" && part != "." {
+                stack.push(part)
+            }
+        }
+        let normalized = "/" + stack.join("/")
+        for byte in normalized.bytes() {
+            total += byte.to_i64()
+        }
+    }
+    print(total)
+}

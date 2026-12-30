@@ -1,0 +1,29 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Record { version: i64, value: i64 }
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let replica: HashMap(i64, Record) = HashMap.new()
+    for tick in 0..n {
+        let key = draw(mut seed) % 100000
+        let version = tick - draw(mut seed) % 300000
+        let value = draw(mut seed) % 1000000
+        if let .some(old) = replica.get(key) && old.version >= version {
+            continue
+        }
+        replica[key] = Record { version, value }
+    }
+    let total = 0
+    for key, row in replica {
+        total += key * row.value + row.version
+    }
+    print(total)
+}

@@ -1,0 +1,29 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let taps: Vec(i64) = []
+    for _ in 0..32 {
+        taps.push(draw(mut seed) % 129 - 64)
+    }
+    let samples: Vec(i64) = []
+    for _ in 0..n + 31 {
+        samples.push(draw(mut seed) % 65536 - 32768)
+    }
+    let total = 0
+    for i in 0..n {
+        let output = 0
+        for j in 0..32 {
+            output += taps[j] * samples[i + j]
+        }
+        total += output / 256
+    }
+    print(total)
+}

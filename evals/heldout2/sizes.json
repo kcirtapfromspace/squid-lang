@@ -1,0 +1,14 @@
+{
+  "ledger": 1100000,
+  "limiter": 2200000,
+  "catalog": 2700000,
+  "replicas": 1800000,
+  "paths": 350000,
+  "packets": 4500000,
+  "runs": 1500000,
+  "folders": 650000,
+  "prefixes": 350000,
+  "trials": 9000000,
+  "filter": 4000000,
+  "heat": 300000
+}

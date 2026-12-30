@@ -1,0 +1,32 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Bucket { tokens: i64, last: i64 }
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let clients: HashMap(i64, Bucket) = HashMap.new()
+    let total = 0
+    for now in 0..n {
+        let id = draw(mut seed) % 32768
+        let cost = draw(mut seed) % 8 + 1
+        let bucket = clients.get(id) ?? Bucket { tokens: 16, last: now }
+        bucket.tokens += (now - bucket.last) / 8000
+        if bucket.tokens > 16 {
+            bucket.tokens = 16
+        }
+        bucket.last = now
+        if bucket.tokens >= cost {
+            bucket.tokens -= cost
+            total += cost
+        }
+        clients[id] = bucket
+    }
+    print(total)
+}

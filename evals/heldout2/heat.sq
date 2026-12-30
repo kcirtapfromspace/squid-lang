@@ -1,0 +1,30 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let rod: Vec(i64) = []
+    for _ in 0..512 {
+        rod.push(draw(mut seed) % 1000000)
+    }
+    let next = rod
+    for _ in 0..n {
+        for i in 1..511 {
+            next[i] = (rod[i - 1] + 2 * rod[i] + rod[i + 1]) / 4
+        }
+        let old = rod
+        rod = next
+        next = old
+    }
+    let total = 0
+    for i, temp in rod {
+        total += (i + 1) * temp
+    }
+    print(total)
+}

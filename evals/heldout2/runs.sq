@@ -1,0 +1,36 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let pixels: Vec(u8) = []
+    for _ in 0..n {
+        let gray = (draw(mut seed) % 16 * 17).to_u8()
+        let count = draw(mut seed) % 32 + 1
+        for _ in 0..count {
+            pixels.push(gray)
+        }
+    }
+    let encoded: Vec(u8) = []
+    let i = 0
+    while i < pixels.len() {
+        let start = i
+        let gray = pixels[i]
+        while i < pixels.len() && pixels[i] == gray && i - start < 255 {
+            i += 1
+        }
+        encoded.push((i - start).to_u8())
+        encoded.push(gray)
+    }
+    let total = 0
+    for i, byte in encoded {
+        total += (i + 1) * byte.to_i64()
+    }
+    print(total)
+}

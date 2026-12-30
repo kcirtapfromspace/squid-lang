@@ -1,0 +1,53 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Node { next: Vec(i64), route: i64 }
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let first = 0
+    let empty = Node { next: [0, 0], route: 0 }
+    let nodes = [empty]
+    for i in 0..n {
+        let address = draw(mut seed) % 16777216
+        if i == 0 {
+            first = address
+        }
+        let length = 8 + draw(mut seed) % 17
+        let pos = 0
+        for depth in 0..length {
+            let bit = (address >> (23 - depth)) & 1
+            if nodes[pos].next[bit] == 0 {
+                let index = nodes.len()
+                nodes.push(empty)
+                nodes[pos].next[bit] = index
+            }
+            pos = nodes[pos].next[bit]
+        }
+        nodes[pos].route = i + 1
+    }
+    let total = 0
+    for i in 0..n {
+        let address = if i == 0 { first } else { draw(mut seed) % 16777216 }
+        let pos = 0
+        let best = 0
+        for depth in 0..24 {
+            let bit = (address >> (23 - depth)) & 1
+            pos = nodes[pos].next[bit]
+            if pos == 0 {
+                break
+            }
+            if nodes[pos].route != 0 {
+                best = nodes[pos].route
+            }
+        }
+        total += best
+    }
+    print(total)
+}

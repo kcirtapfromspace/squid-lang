@@ -1,0 +1,33 @@
+import "std/env"
+
+fn draw(mut seed: i64) -> i64 {
+    seed = seed * 48271 % 2147483647
+    seed
+}
+
+struct Folder { bytes: i64, children: Vec(i64) }
+
+fn usage(tree: Vec(Folder), id: i64, mut total: i64) -> i64 {
+    let size = tree[id].bytes
+    for child in tree[id].children {
+        size += usage(tree, child, mut total)
+    }
+    total += size
+    size
+}
+
+fn main() !alloc !io !proc {
+    let n = env.args()[0].to_i64() ?? 1
+    let seed = 17
+
+    let tree = [Folder { bytes: 0, children: [] }]
+    for i in 0..n {
+        let parent = draw(mut seed) % (i + 1)
+        let bytes = draw(mut seed) % 65536
+        tree[parent].children.push(i + 1)
+        tree.push(Folder { bytes, children: [] })
+    }
+    let total = 0
+    let _ = usage(tree, 0, mut total)
+    print(total)
+}
