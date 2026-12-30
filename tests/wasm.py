@@ -30,7 +30,9 @@ def test_run_suite():
     files = [p for p in sorted((HERE / "run").glob("*.sq")) if p.stem != "closures2"]
 
     def one(path):
-        want = path.with_suffix(".out").read_text()
+        # Native callers do not appear on WebAssembly.
+        want = "".join(line for line in path.with_suffix(".out").read_text().splitlines(True)
+                       if not line.startswith("  from "))
         code, out, err = run([SQUIDC, "run", "--target", "wasm", "--sanitize", str(path.relative_to(ROOT))])
         got = out + err + (f"exit {code}\n" if code else "")
         if got != want:

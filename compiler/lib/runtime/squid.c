@@ -49,9 +49,19 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
         }
         usleep(10000);
     }
+    char trace[SQ_TRACE_BYTES];
+    size_t n = sq_trace(trace, site ? site->fn : NULL, NULL);
+    struct iovec parts[] = {
+        {(void *)(site ? site->at : ""), site ? strlen(site->at) : 0},
+        {": ", site ? 2 : 0}, {(void *)kind, strlen(kind)}, {(void *)what.ptr, what.len},
+        {"\n  in ", site ? 6 : 0}, {(void *)(site ? site->fn : ""), site ? strlen(site->fn) : 0},
+        {"\n", 1}, {trace, n}
+    };
+    if (writev(2, parts, 8) < 0) {}
+    sq_profile_end();
+    _exit(134);
 #else
     fflush(stdout);
-#endif
     // One write, so that threads do not mix their last words.
     SqStr b = {0};
     if (site) {
@@ -70,7 +80,6 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
     __builtin_trap();
 #else
     sq_str_append(&b, SQ_LIT("\n"));
-#ifdef __wasi__
     if (sq_sampling) _exit(sq_continue(1, b));
     if (sq_cur_test) {
         printf("FAIL %s\n     %s\n", sq_cur_test->name, sq_cur_test->at);
@@ -81,13 +90,8 @@ static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
         sq_tests_failed++;
         _exit(sq_tests_go_on());
     }
-#endif
     if (write(2, b.ptr, (size_t)b.len) < 0) {}
-#ifdef __wasi__
     __builtin_trap();
-#else
-    sq_profile_end();
-    _exit(134);
 #endif
 #endif
 }
@@ -1433,6 +1437,9 @@ char *sq_mkdtemp(char *tmpl) {
 static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED) {
     static const char m[] = "trap: stack overflow, most likely a function that calls itself without end\n";
     if (write(2, m, sizeof m - 1) < 0) {}
+    char trace[SQ_TRACE_BYTES];
+    size_t n = sq_trace(trace, NULL, ctx);
+    if (n && write(2, trace, n) < 0) {}
     signal(sig, SIG_DFL);
     raise(sig);
 }

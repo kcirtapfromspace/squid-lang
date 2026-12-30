@@ -175,6 +175,36 @@ pub fn Url.show(self: Url) !alloc -> str {
     out
 }
 
+/// Takes `.` and `..` out of a path that begins with a slash.
+fn straight(path: str) !alloc -> str {
+    let out: Vec(str) = []
+    let parts = path[1..].split("/")
+    for i, part in parts {
+        let up = part == ".."
+        if up { let _ = out.pop() }
+        if !up && part != "." { out.push(part) } else if i == parts.len() - 1 { out.push("") }
+    }
+    "/" + out.join("/")
+}
+
+/// Where a link on this page leads to: `../b?x=1`, `/top`, `#here`, `//host/` or a whole URL. An address without
+/// `//`, such as `mailto:`, is an error.
+pub fn Url.join(self: Url, link: str) !alloc -> Result(Url) {
+    let head = link.split("/")[0].split("?")[0].split("#")[0]
+    if head.contains(":") { return parse(link) }
+    if link.starts_with("//") { return parse(self.scheme + ":" + link) }
+    let page = Url { scheme: self.scheme, host: self.host, port: self.port }
+    // The same rules for characters and escapes as in a whole URL.
+    let to = parse("http://a/" + link)?
+    page.fragment = to.fragment
+    let path = link.split("#")[0].split("?")[0]
+    page.query = if path == "" && !link.split("#")[0].contains("?") { self.query } else { to.query }
+    page.path = if path == "" { self.path } else if path.starts_with("/") { straight(path) } else {
+        straight("/" + self.path[min(1, self.path.len())..(self.path.find_last("/") ?? -1) + 1] + path)
+    }
+    .ok(page)
+}
+
 test "components and repeated names" {
     let u = parse("https://[::1]:443/a%2Fb?q=a+b&q=%2B#here")?
     assert_eq(u.show(), "https://[::1]:443/a%2Fb?q=a%20b&q=%2B#here")
@@ -191,4 +221,43 @@ test "queries" {
     assert_eq(build_query([Param { name: "a b", value: "é&=" }, Param { name: "c", value: "" }]), "a%20b=%C3%A9%26%3D&c=")
     assert_eq(parse_query(""), [])
     assert_eq(build_query([]), "")
+}
+
+// RFC 3986, 5.4. As queries are taken apart and put together again, `?q` comes back as `?q=`.
+test "links on a page" {
+    let page = parse("http://a/b/c/d;p?q")?
+    let cases = """
+        g            http://a/b/c/g
+        ./g          http://a/b/c/g
+        g/           http://a/b/c/g/
+        /g           http://a/g
+        //g          http://g
+        ?y           http://a/b/c/d;p?y
+        g?y          http://a/b/c/g?y
+        #s           http://a/b/c/d;p?q#s
+        g?y#s        http://a/b/c/g?y#s
+        ;x           http://a/b/c/;x
+        .            http://a/b/c/
+        ./           http://a/b/c/
+        ..           http://a/b/
+        ../g         http://a/b/g
+        ../..        http://a/
+        ../../../g   http://a/g
+        /./g         http://a/g
+        /../g        http://a/g
+        g..          http://a/b/c/g..
+        ..g          http://a/b/c/..g
+        ./g/.        http://a/b/c/g/
+        g/../h       http://a/b/c/h
+        g;x=1/../y   http://a/b/c/y
+        g?y/../x     http://a/b/c/g?y/../x
+        https://b/c  https://b/c
+        """
+    for line in cases.lines() {
+        let [link, want] = line.words() else { continue }
+        assert_eq(page.join(link)?.show(), parse(want)?.show())
+    }
+    assert_eq(page.join("")?.show(), page.show())
+    assert_eq(parse("http://a")?.join("b/../c")?.show(), "http://a/c")
+    for bad in ["mailto:me@a", "a b", "%zz"] { assert(page.join(bad).is_err()) }
 }

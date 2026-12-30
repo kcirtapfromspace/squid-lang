@@ -36,7 +36,8 @@ fn main() !io !alloc {
 push
 ```
 
-When a contract does not hold, the program stops and says which one.
+When a contract does not hold, the program stops. A broken `requires` is the fault of the caller, so look at the line
+that begins with `from`.
 
 ```squid
 // trap
@@ -48,12 +49,16 @@ fn middle(xs: Vec(f64)) !alloc -> f64
     sorted[sorted.len() / 2]
 }
 
-fn main() !io !alloc { print(middle([21.5, 19.0])) }
+fn summary(day: Vec(f64)) !alloc -> str { "middle ${middle(day)}" }
+
+fn main() !io !alloc { print(summary([21.5, 19.0])) }
 ```
 
 ```output
 main.sq:3:14: trap: a `requires` contract is broken
   in middle
+  from summary
+  from main
 ```
 
 A contract may call functions, as long as they have no effect but `!alloc`. It costs what it computes, also with

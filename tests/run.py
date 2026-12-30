@@ -4,6 +4,7 @@
 tests/run/X.sq     must build and print X.out (`exit N` on the last line when it does not end with 0)
 tests/errors/X.sq  must be refused with exactly the codes in its `//~ CODE` comments, each on its line
 """
+from trap_output import matches
 import concurrent.futures as cf, difflib, json, os, pathlib, re, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -20,7 +21,7 @@ def runs(path):
     want = path.with_suffix(".out").read_text()
     code, out, err = run([SQUIDC, "run", "--sanitize", str(path.relative_to(HERE.parent))])
     got = out + err + (f"exit {code}\n" if code else "")
-    if got == want:
+    if got == want or (code == 134 and matches(got, want)):
         return None
     return "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
 

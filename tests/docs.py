@@ -10,6 +10,7 @@ import os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from prover import prover
+from trap_output import matches
 
 ROOT = Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
@@ -32,6 +33,8 @@ def program(tmp, i, doc, at, m):
     if m[2] is not None:
         code, blocks[0] = squidc("check" if wrong else "run", "main.sq", cwd=folder)
         fails = wrong or m[1].startswith("// trap") or re.search(r"^error: ", blocks[0], re.M)
+        if m[1].startswith("// trap") and matches(blocks[0].rstrip() + "\n", m[2].rstrip() + "\n"):
+            blocks[0] = m[2]  # --write keeps callers that happened to be inlined.
         if blocks[0].rstrip() != m[2].rstrip() or (code != 0) != bool(fails):
             bad += f"prints (exit {code})\n{blocks[0]}"
     if m[3] is not None:

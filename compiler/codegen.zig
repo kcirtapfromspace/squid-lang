@@ -46,6 +46,7 @@ pub fn generate(s: *Sema, options: Options) Output {
         "\n// functions\n", g.protos.items,    "\n",                                g.sites.items,
         g.descs.items,      "\n",              g.bodies.items,
     }) |part| out.appendSlice(s.arena, part) catch oom();
+    if (options.target == .native) g.put(&out, "const SqTraceName sq_trace_names[] = {{\n{s}    {{0, 0}}\n}};\n", .{g.trace_names.items});
     return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
 }
 
@@ -75,6 +76,7 @@ const Gen = struct {
     const_order: std.ArrayList(u32) = .empty,
     libs: std.StringArrayHashMapUnmanaged(void) = .empty,
     lines: bool,
+    trace_names: Buf = .empty,
     names: std.StringHashMapUnmanaged(Name) = .empty,
     n_sites: u32 = 0,
     n_lambdas: u32 = 0,
@@ -600,11 +602,10 @@ const Gen = struct {
         return name;
     }
 
-    fn body(g: *Gen, b: *const tir.Body, header: []const u8, prologue: []const u8, drop_env: bool) void {
-        _ = drop_env;
+    fn body(g: *Gen, b: *const tir.Body, header: []const u8, prologue: []const u8, panic_above: bool) void {
         var f: Fun = .{ .g = g, .body = b, .ret = b.ret, .at = b.body.span };
         f.setBody(b);
-        if (g.lines) g.note(b, header);
+        if (g.lines or g.s.target == .native) g.note(b, header, panic_above);
         f.w.appendSlice(g.a, prologue) catch oom();
         for (b.params) |p| {
             const l = b.locals[p];
@@ -637,13 +638,20 @@ const Gen = struct {
         return g.fmt("#line {d} {s}\n", .{ g.s.diags.pos(at.file, at.start).line, g.cString(g.s.diags.files.items[at.file].path) });
     }
 
+    fn mine(g: *Gen, b: *const tir.Body) []const u8 {
+        const std_ = std.mem.startsWith(u8, g.s.diags.files.items[b.body.span.file].path, "std/");
+        return if (g.s.target == .native and !std_) "SQ_MINE " else "";
+    }
+
     /// Notes what the C function that starts with `header` is in the program.
-    fn note(g: *Gen, b: *const tir.Body, header: []const u8) void {
+    fn note(g: *Gen, b: *const tir.Body, header: []const u8, panic_above: bool) void {
         const end = std.mem.indexOfScalar(u8, header, '(').?;
         const start = if (std.mem.lastIndexOfAny(u8, header[0..end], " *")) |i| i + 1 else 0;
+        const text = if (header[start] == 'l') g.fmt("closure in {s}", .{b.name}) else b.name;
+        if (!panic_above) g.put(&g.trace_names, "    {{{s}, {s}}},\n", .{ g.cString(header[start..end]), g.cString(text) });
+        if (!g.lines) return;
         const at = b.body.span;
         const path = g.s.diags.files.items[at.file].path;
-        const text = if (header[start] == 'l') g.fmt("closure in {s}", .{b.name}) else b.name;
         g.names.put(g.a, header[start..end], .{ .name = text, .path = path, .line = g.s.diags.pos(at.file, at.start).line, .std_ = std.mem.startsWith(u8, path, "std/") }) catch oom();
     }
 
@@ -679,7 +687,11 @@ const Gen = struct {
             const in = g.s.insts.items[id];
             const b = in.body orelse continue;
             const f = g.s.fns.items[in.fn_];
-            g.body(b, g.fmt("static {s}{s} {s}({s})", .{ if (f.ret == .never) "_Noreturn " else "", g.retType(b.ret), g.symbol(id), g.paramList(b, "") }), "", false);
+            // Keep the Squid entry point visible even when everything else inlines.
+            const apart = if (g.s.target != .native) "" else if (g.s.main == in.fn_) "SQ_ENTRY " else g.mine(b);
+            // Core's assert, unwrap and expect already blame their caller via sq_site.
+            const panic_above = f.module == 0 and f.effects & types.effect("panic").? != 0;
+            g.body(b, g.fmt("static {s}{s}{s} {s}({s})", .{ apart, if (f.ret == .never) "_Noreturn " else "", g.retType(b.ret), g.symbol(id), g.paramList(b, "") }), "", panic_above);
         }
     }
 
@@ -2294,7 +2306,7 @@ const Fun = struct {
         const ps = g.paramList(b, "SqEnv *e");
         const ret = g.retType(b.ret);
         g.put(&g.protos, "static {s} l{d}({s});\n", .{ ret, id, ps });
-        const header = g.fmt("static {s} l{d}({s})", .{ ret, id, ps });
+        const header = g.fmt("static {s}{s} l{d}({s})", .{ g.mine(b), ret, id, ps });
         const named = g.a.create(tir.Body) catch oom();
         named.* = b.*;
         named.name = f.body.name;
