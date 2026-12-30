@@ -50,13 +50,20 @@ typedef struct {
     bool in_message;
     /// For the handshake only.
     int64_t write_until;
-    _Atomic int64_t close_at;
+    /// When it was decided to close, and when the Close had gone out. A message can be on its way in between.
+    _Atomic int64_t close_at, close_out;
+    /// As `taken` and `behind`, from the moment when it went out. Valid once `close_out` is set.
+    int64_t close_taken;
+    bool close_behind;
     /// Nothing more can be written. What has come can still be read.
     atomic_bool broken;
     int64_t sent; // Guarded by io_lock.
     /// How much of it the other side had received at the last look, and whether the ping waits behind something.
     int64_t taken;
     bool behind;
+    /// The time of that look, once a Close is due, and whether it was after the Close.
+    int64_t look;
+    bool look_out;
     // Small frames that have to go out, and that `receive` must not wait for: another thread may be in the
     // middle of a message, for a client that will only read once it has been heard. Whoever has
     // `write_lock` sends them. The one that has been begun is in `tail` (guarded by write_lock).
@@ -65,7 +72,7 @@ typedef struct {
     int owed_len[3];
     atomic_bool owes;
     char tail[136];
-    int tail_at, tail_end;
+    int tail_at, tail_end, tail_kind;
 } WsConn;
 enum { WS_PING, WS_PONG, WS_CLOSE };
 
@@ -364,16 +371,22 @@ static int ws_pay(WsConn *c, bool wait, SqStr *err) {
                 memcpy(c->tail, c->owed[k], (size_t)c->owed_len[k]);
                 c->tail_at = 0;
                 c->tail_end = c->owed_len[k];
+                c->tail_kind = k;
                 c->owed_len[k] = 0;
             }
             pthread_mutex_unlock(&c->owed_lock);
             if (k == 3) return 1;
+            if (k == WS_CLOSE) c->close_behind = net_unsent(c->fd) > 0;
         }
         int64_t n = c->tail_end - c->tail_at;
         if (wait && !ws_write_bytes(c, c->tail + c->tail_at, n, err)) return -1;
         if (!wait) n = ws_send_some(c, c->tail + c->tail_at, n, err);
         if (n <= 0) return (int)n;
         c->tail_at += (int)n;
+        if (c->tail_kind == WS_CLOSE && c->tail_at == c->tail_end) {
+            c->close_taken = ws_taken(c);
+            c->close_out = ws_now();
+        }
     }
 }
 /// The same without waiting for anything. True if it has to be tried again once the socket can be written.
@@ -419,6 +432,11 @@ static bool sqx_ws__send_close(SqHandle *h, SqVec *frame, SqStr *err) {
     // If it was not the first, that one may still wait behind a message.
     pthread_mutex_lock(&c->write_lock);
     bool ok = ws_pay(c, true, err) > 0;
+    if (ok && !c->close_out) {
+        // `receive` has tried it, in vain.
+        ws_set_err(err, "connection closed");
+        ok = false;
+    }
     pthread_mutex_unlock(&c->write_lock);
     if (ok) ws_try_pay(c);
     else ws_conn_shutdown(c);
@@ -513,8 +531,28 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
             if (c->read_until < until) until = c->read_until;
         }
         if (c->close_sent) {
-            next = c->close_at + (c->ping_timeout_ms ? c->ping_timeout_ms : 30000);
+            // The other side can only answer what it has got. As long as the Close waits behind a message, whoever
+            // sends that gives up in time.
+            bool out = c->close_out;
+            if (out && !c->look_out) {
+                c->look_out = true;
+                c->look = c->close_out;
+                c->taken = c->close_taken;
+                c->behind = c->close_behind;
+            } else if (!c->look || (!out && !full && !c->broken)) {
+                c->look = now;
+                c->taken = ws_taken(c);
+                c->behind = true;
+            }
+            next = c->look + (c->ping_timeout_ms ? c->ping_timeout_ms : 30000);
             if (now >= next) {
+                int64_t taken = ws_taken(c);
+                if (c->behind && taken > c->taken) {
+                    c->look = now;
+                    c->taken = taken;
+                    c->behind = !out || net_unsent(c->fd);
+                    continue;
+                }
                 ws_conn_shutdown(c);
                 return 1;
             }
@@ -701,11 +739,11 @@ static void ws_takeover_run(void *ctx, int fd, const char *extra, int64_t extra_
     if (cut) {
         conn->cut = true;
         ws_conn_shutdown(conn);
-    } else if (stopping) {
-        ws_stop_send_1001(conn);
+    } else {
+        if (stopping) ws_stop_send_1001(conn);
+        typedef int64_t (*Handler)(SqEnv *, SqHandle *);
+        ((Handler)t->fn.fn)(t->fn.env, &conn->h);
     }
-    typedef int64_t (*Handler)(SqEnv *, SqHandle *);
-    ((Handler)t->fn.fn)(t->fn.env, &conn->h);
     pthread_mutex_lock(&t->lock);
     t->conn = NULL;
     pthread_mutex_unlock(&t->lock);

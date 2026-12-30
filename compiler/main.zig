@@ -399,19 +399,21 @@ const App = struct {
     fn runWasmtime(app: *App, argv: []const []const u8, bin: []const u8) noreturn {
         var child = std.process.spawn(app.io, .{ .argv = argv, .stdin = .inherit, .stdout = .inherit, .stderr = .pipe }) catch |e| fatal("cannot start wasmtime: {t}", .{e});
         Stop.with(child.id.?);
-        const marker = app.diags.print("Error: failed to run main module `{s}`", .{bin});
-        // Everything goes out as it comes, up to where wasmtime may have begun to speak. It says little, and
-        // nothing after that. So if much more comes, that was the program.
+        const marker = app.diags.print("Error: failed to run main module `{s}`\n\nCaused by:\n", .{bin});
+        // Everything goes out as it comes, up to where wasmtime has begun to speak. It says nothing after that,
+        // but can list each call of an endless recursion. If even more comes, that was the program.
         var held: std.ArrayList(u8) = .empty;
         var tmp: [4096]u8 = undefined;
         var r = child.stderr.?.readerStreaming(app.io, &tmp);
         while (r.interface.peekGreedy(1)) |new| {
+            const from = held.items.len -| marker.len; // Before that, all has been looked at.
+            const begun = std.mem.startsWith(u8, held.items, marker);
             held.appendSlice(app.a, new) catch unreachable;
             r.interface.tossBuffered();
-            var keep = std.mem.lastIndexOf(u8, held.items, marker) orelse for (held.items.len -| marker.len..held.items.len) |i| {
+            var keep = if (std.mem.lastIndexOf(u8, held.items[from..], marker)) |i| from + i else if (begun) 0 else for (held.items.len -| marker.len..held.items.len) |i| {
                 if (std.mem.startsWith(u8, marker, held.items[i..])) break i;
             } else held.items.len;
-            if (held.items.len - keep > 1 << 16) keep = held.items.len;
+            if (held.items.len - keep > 1 << 24) keep = held.items.len;
             Io.File.stderr().writeStreamingAll(app.io, held.items[0..keep]) catch {};
             held.replaceRangeAssumeCapacity(0, keep, "");
         } else |_| {}

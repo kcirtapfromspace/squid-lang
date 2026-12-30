@@ -130,6 +130,22 @@ fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
             }
             .ok
         })
+        // So much that the reply is not out when the server stops.
+        ["wide"] => ws.accept(req, |_s| {
+            print("handler")
+            .ok
+        }).with_header("X", "x".repeat(1100000))
+        // One thread closes while another is in the middle of a message, and a third waits for the answer.
+        ["closing"] => ws.accept_with(req, ws.Accept { ping_timeout: 0.35 }, |socket| {
+            socket.set_timeout(4.0)?
+            let sender = task.spawn(|| socket.send("x".repeat(32000000)))
+            time.sleep(0.2)
+            let closer = task.spawn(|| socket.close(1000, "done"))
+            time.sleep(0.1)
+            let end = socket.receive()
+            ended.set("${end} ${sender.join()} ${closer.join()}")
+            .ok
+        })
         // It is done although the client still sends.
         ["last"] => ws.accept_with(req, limits, |socket| {
             let _ = socket.receive()?
@@ -993,7 +1009,14 @@ def test_long_handler_at_the_stop(server_bin: str):
 
     with run_server(server_bin, {"WS_THREADS": "1"}) as (p, port):
         s = ws_handshake(port, "/echo")[0]
-        with s, ask(port, "/busy"):
+        wide = socket.socket()
+        wide.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+        wide.settimeout(20)
+        wide.connect(("127.0.0.1", port))
+        wide.sendall(b"GET /wide HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                     b"Sec-WebSocket-Key: MTIzNDU2Nzg5MDEyMzQ1Ng==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+        assert wide.recv(12) == b"HTTP/1.1 101"
+        with s, wide, ask(port, "/busy"):
             time.sleep(0.2)
             with ask(port, "/note") as waits:
                 time.sleep(0.1)
@@ -1004,10 +1027,38 @@ def test_long_handler_at_the_stop(server_bin: str):
                 assert not s.recv(1)
                 took = time.monotonic() - start
                 assert 9.5 < took < 11, took
+                with contextlib.suppress(ConnectionResetError):
+                    while wide.recv(65536): pass
                 assert p.wait(timeout=5) == 0
                 assert not p.stdout.read()
                 with contextlib.suppress(ConnectionResetError):
                     assert not waits.recv(100)
+
+
+def test_close_behind_a_long_message(server_bin: str):
+    """The time for the answer to a Close begins when it has gone out, not while a message is still on its way."""
+    with run_server(server_bin) as (p, port):
+        for pause in 0, 1.2:
+            with ws_handshake(port, "/closing")[0] as s:
+                time.sleep(pause) # Longer than an answer may take, but not than the message may.
+                got = bytearray()
+                while len(got) < 32000014:
+                    more = s.recv(65536)
+                    assert more, len(got)
+                    got += more
+                    time.sleep(0.002)
+                assert got[-8:] == b"\x88\x06\x03\xe8done", got[-20:]
+                time.sleep(0.1)
+                s.sendall(build_frame(8, b"\x03\xe8", mask_key=b"abcd"))
+                assert not s.recv(1)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/ended", timeout=5) as r:
+                assert r.read() == b".ok(.none) .ok .ok"
+        # Somebody who does not answer it is not waited for.
+        with ws_handshake(port, "/closing")[0] as s:
+            n = 0
+            while n < 32000014: n += len(s.recv(65536))
+            start = time.monotonic()
+            assert not s.recv(1) and 0.2 < time.monotonic() - start < 1.5, time.monotonic() - start
 
 
 def test_one_reply_for_two(server_bin: str):
@@ -1398,6 +1449,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor() as pool:
             waiting = [pool.submit(test_stop_and_10s_cut, server_san),
                        pool.submit(test_long_handler_at_the_stop, server_san),
+                       pool.submit(test_close_behind_a_long_message, server_san),
                        pool.submit(test_close_behind_a_blocked_message, client_san)]
             test_keepalive_ping(server_san)
             test_life_and_limits(server_san)

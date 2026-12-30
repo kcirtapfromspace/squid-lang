@@ -273,6 +273,18 @@ sys.stdin.readline()
 say("{says} `" + bin + "`\\n\\nCaused by:\\n    2: wasm trap: wasm `unreachable` instruction executed\\n")
 sys.exit(134)
 ''')
+    deep = tmp / "deep"
+    deep.mkdir()
+    # Some versions list every call.
+    (deep / "wasmtime").write_text(f'''#!{sys.executable}
+import os, sys
+bin = next(a for a in sys.argv if a.endswith(".wasm") or "/program" in a)
+text = "before\\n{says} `" + bin + "`\\n\\nCaused by:\\n    0: failed to invoke command default\\n    1: error while executing at wasm backtrace:\\n"
+text += "".join(f"     {{i}}:   0x9222 - <unknown>!<wasm function 86>\\n" for i in range(60000)) + "    2: wasm trap: call stack exhausted\\n"
+while text: text = text[os.write(2, text.encode()):]
+sys.exit(134)
+''')
+    (deep / "wasmtime").chmod(0o755)
     (fake / "wasmtime").chmod(0o755)
     hello = tmp / "says.sq"
     hello.write_text("fn main() {}\n")
@@ -291,6 +303,9 @@ sys.exit(134)
         killer.cancel()
         if (first, len(second) > 70000, rest, p.wait()) != (f"{says} of the pump\ncall stack exhausted\n".encode(), True, b"", 134):
             bad.append(f"wasmtime messages: {first}, {second[:200]}, {rest}, {p.returncode}")
+    code, out, err = run([SQUIDC, "run", "--target", "wasm", str(hello)], env=dict(env, PATH=f"{deep}:{ENV['PATH']}"))
+    if (code, err) != (134, "before\ntrap: stack overflow, most likely a function that calls itself without end\n"):
+        bad.append(f"long backtrace: exit {code}, {err[:300]}")
     return bad
 
 

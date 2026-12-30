@@ -876,6 +876,8 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
     HttpTakeovers *ts = s->takeovers;
     HttpTakeover *t = (HttpTakeover *)c->takeover;
     if (!ts || !t) return;
+    // As with requests: when the time is over, nothing begins any more.
+    if (http_stopping(s) && http_now() >= s->drain_until) return;
     pthread_mutex_lock(&ts->lock);
     t->server = s;
     http_unwatch(w->queue, c);
