@@ -1,0 +1,241 @@
+//! UTF-8 ustar and per-file pax archives, optionally gzip compressed.
+//! No GNU extensions, global headers, sparse files, devices or hard links. Ownership and modes are discarded.
+//! import "std/tar"
+//! test "archive" { assert_eq(tar.read(tar.write([])?)?.len(), 0) }
+import "std/gzip"
+import "std/zip"
+
+/// UTF-8 ustar and per-file pax archives, optionally gzip compressed.
+/// No GNU extensions, global headers, sparse files, devices or hard links. Ownership and modes are discarded.
+///
+///     import "std/tar"
+///     test "archive" { assert_eq(tar.read(tar.write([])?)?.len(), 0) }
+///
+/// File, directory or symbolic link. Link targets are text, never followed.
+pub enum Kind { file, directory, link(str) }
+/// Modification time is decimal seconds since the Unix epoch, including any fraction.
+pub struct Entry { name: str, data: Vec(u8) = [], kind: Kind = .file, mtime: str = "0" }
+/// Maximum uncompressed archive bytes including headers, and member count.
+pub struct Limits { size: i64 = 134217728, entries: i64 = 100000 }
+/// Malformed or unsupported archive.
+pub struct TarError { message: str }
+/// Includes the format.
+pub fn TarError.show(self: TarError) !alloc -> str { "tar: ${self.message}" }
+fn bad(message: str) -> TarError { TarError { message } }
+
+fn number(field: Vec(u8)) -> Result(i64, TarError)
+    requires field.len() <= 12
+{
+    let value = 0
+    let done = false
+    for c in field {
+        if c == 0 || c == 32 {
+            if value != 0 { done = true }
+        } else {
+            if done || c < 48 || c > 55 { return .err(bad("bad octal field")) }
+            value = value * 8 + (c.to_i64() - 48)
+        }
+    }
+    .ok(value)
+}
+
+fn text(field: Vec(u8)) !alloc -> Result(str, TarError) {
+    let n = field.index_of(0) ?? field.len()
+    .ok(str.from_utf8(field[..n]).ok_or(bad("invalid UTF-8"))?)
+}
+
+fn checksum(h: Vec(u8)) -> i64 requires h.len() == 512 {
+    let sum = 0
+    for i, c in h { sum += if i >= 148 && i < 156 { 32 } else { c.to_i64() } }
+    sum
+}
+fn digits(s: str) !alloc -> bool { s != "" && s.bytes().all(|c| c >= 48 && c <= 57) }
+fn valid_time(s: str) !alloc -> bool {
+    let t = s.strip_prefix("-") ?? s
+    match t.split(".") {
+        [x] => digits(x)
+        [x, y] => digits(x) && digits(y)
+        _ => false
+    }
+}
+
+fn pax(b: Vec(u8)) !alloc -> Result(HashMap(str, str), TarError) {
+    let fields: HashMap(str, str) = HashMap.new()
+    let p = 0
+    while p < b.len() {
+        let start = p
+        let n = 0
+        while p < b.len() && b[p] >= 48 && b[p] <= 57 {
+            if n > 1000000000 { return .err(bad("pax record too long")) }
+            n = n * 10 + b[p].to_i64() - 48
+            p += 1
+        }
+        if n > b.len() - start || n <= p - start + 2 || b[p] != 32 || b[start + n - 1] != 10 { return .err(bad("bad pax length")) }
+        let line = str.from_utf8(b[p + 1..start + n - 1]).ok_or(bad("bad pax text"))?
+        let .some(pair) = line.split_once("=") else { return .err(bad("bad pax attribute")) }
+        let key = pair.before
+        let value = pair.after
+        if key.starts_with("GNU.sparse") || key == "SCHILY.realsize" { return .err(bad("sparse file")) }
+        if key == "size" || key == "path" || key == "mtime" || key == "linkpath" { fields[key] = value }
+        p = start + n
+    }
+    .ok(fields)
+}
+/// Reads raw tar or gzip with default limits.
+pub fn read(data: Vec(u8)) !alloc -> Result(Vec(Entry), TarError) { read_with(data, Limits {}) }
+/// Checks header sums, record sizes and the two terminating zero blocks.
+pub fn read_with(data: Vec(u8), limits: Limits) !alloc -> Result(Vec(Entry), TarError) {
+    let b = data
+    if b.len() >= 2 && b[0] == 31 && b[1] == 139 { b = gzip.decompress(data, limits.size).map_err(|e| bad("${e}"))? }
+    if b.len() > limits.size { return .err(bad("archive too large")) }
+    let out: Vec(Entry) = []
+    let p = 0
+    let fields: HashMap(str, str) = HashMap.new()
+    let pending = false
+    while p <= b.len() - 512 {
+        let h = b[p..p + 512]
+        p += 512
+        if h.all(|x| x == 0) {
+            if pending || p > b.len() - 512 || !b[p..p + 512].all(|x| x == 0) { break }
+            return .ok(out)
+        }
+        if checksum(h) != number(h[148..156])? || text(h[257..263])? != "ustar" { return .err(bad("bad ustar header or checksum")) }
+        let k = h[156]
+        let n = number(h[124..136])?
+        if let .some(s) = fields.get("size") {
+            if !digits(s) { return .err(bad("bad pax size")) }
+            n = s.to_i64().ok_or(bad("bad pax size"))?
+        }
+        if n < 0 || n > b.len() - p { return .err(bad("short member")) }
+        let body = b[p..p + n]
+        p += n + (512 - n % 512) % 512
+        if k == 120 {
+            if pending { return .err(bad("repeated pax header")) }
+            fields = pax(body)?
+            pending = true
+            continue
+        }
+        if out.len() >= limits.entries { return .err(bad("too many entries")) }
+        let prefix = text(h[345..500])?
+        let base = text(h[..100])?
+        let name = fields.get("path") ?? (if prefix == "" { base } else { prefix + "/" + base })
+        let mtime = fields.get("mtime") ?? "${number(h[136..148])?}"
+        if !valid_time(mtime) { return .err(bad("bad modification time")) }
+        let kind: Kind = match k {
+            0 | 48 => .file
+            53 => .directory
+            50 => .link(fields.get("linkpath") ?? text(h[157..257])?)
+            _ => return .err(bad("unsupported member type"))
+        }
+        if kind != Kind.file && n != 0 { return .err(bad("unexpected member data")) }
+        out.push(Entry { name, kind, mtime, data: body })
+        fields = HashMap.new()
+        pending = false
+    }
+    .err(bad("missing end blocks"))
+}
+
+fn octal(value: i64, width: i64) !alloc -> str {
+    let x = value
+    let s = ""
+    while x > 0 {
+        s = "${x%8}" + s
+        x /= 8
+    }
+    s.pad_start(width, "0")
+}
+fn put(mut h: Vec(u8), p: i64, s: str) !alloc
+    requires p >= 0 && p <= h.len() && s.len() <= h.len() - p
+{ for i, c in s.bytes() { h[p + i] = c } }
+fn member(mut out: Vec(u8), name: str, k: u8, target: str, time: i64, data: Vec(u8)) !alloc {
+    let h: Vec(u8) = Vec.filled(512, 0)
+    put(mut h, 0, name)
+    put(mut h, 100, if k == 53 { "0000755" } else { "0000644" })
+    put(mut h, 108, "0000000")
+    put(mut h, 116, "0000000")
+    put(mut h, 124, octal(data.len(), 11))
+    put(mut h, 136, octal(time, 11))
+    h[156] = k
+    put(mut h, 157, target)
+    put(mut h, 257, "ustar")
+    put(mut h, 263, "00")
+    let sum = checksum(h)
+    put(mut h, 148, octal(sum, 6))
+    h[155] = 32
+    out.extend(h)
+    out.extend(data)
+    out.extend(Vec.filled((512 - data.len() % 512) % 512, 0))
+}
+
+fn record(key: str, value: str) !alloc -> str {
+    let rest = " ${key}=${value}\n"
+    let n = rest.len() + 1
+    while n != rest.len() + "${n}".len() { n = rest.len() + "${n}".len() }
+    "${n}" + rest
+}
+
+/// Writes ustar with pax records for long names, link targets and extended times.
+/// Members must be smaller than 8 GiB. Only regular files may have contents.
+pub fn write(entries: Vec(Entry)) !alloc -> Result(Vec(u8), TarError) {
+    let out: Vec(u8) = []
+    for e in entries {
+        let name = e.name
+        let target = ""
+        let k: u8 = match e.kind {
+            .file => 48
+            .directory => 53
+            .link(s) => {
+                target = s
+                50
+            }
+        }
+        if name == "" || name.bytes().contains(0) || target.bytes().contains(0) || !valid_time(e.mtime) || e.data.len() >= 8589934592 || (k != 48 && e.data.len() != 0) { return .err(bad("invalid member")) }
+        let extra = ""
+        if name.len() > 100 {
+            extra += record("path", name)
+            name = "PaxFile"
+        }
+        if target.len() > 100 {
+            extra += record("linkpath", target)
+            target = ""
+        }
+        let t = e.mtime.to_i64() ?? -1
+        if t < 0 || t >= 8589934592 {
+            extra += record("mtime", e.mtime)
+            t = 0
+        }
+        if extra.len() > 1000000000 { return .err(bad("pax header too large")) }
+        if extra != "" { member(mut out, "PaxHeader", 120, "", 0, extra.bytes()) }
+        member(mut out, name, k, target, t, e.data)
+    }
+    out.extend(Vec.filled(1024, 0))
+    .ok(out)
+}
+/// Writes a gzip-compressed archive.
+pub fn write_gzip(entries: Vec(Entry)) !alloc -> Result(Vec(u8), TarError) { .ok(gzip.compress(write(entries)?)) }
+/// Extracts into a new folder under a trusted parent with no concurrent writers.
+/// Rejects links, absolute paths, parent components, NUL, colons and backslashes.
+pub fn unpack(entries: Vec(Entry), folder: str) !alloc !fs -> Result(unit) {
+    let files: Vec(zip.Entry) = []
+    for e in entries {
+        let name = match e.kind {
+            .link(_) => return .err(error("cannot extract symbolic links"))
+            .directory => e.name + "/"
+            .file => e.name
+        }
+        files.push(zip.Entry { name, data: e.data })
+    }
+    zip.unpack(files, folder)
+}
+
+test "pax link and time" {
+    let s = "é".repeat(105)
+    let entries = [Entry { name: s, kind: .link(s), mtime: "-1.0001" }, Entry { name: "b", data: [2] }]
+    let b = write_gzip(entries)?
+    assert_eq(read(b)?, entries)
+    assert(read_with(b, Limits { size: 1024 }).is_err())
+    assert(unpack(entries, "").is_err())
+    let raw = write(entries)?
+    raw[3] = 0
+    assert(read(raw).is_err())
+}
