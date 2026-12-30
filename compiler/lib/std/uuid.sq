@@ -1,0 +1,60 @@
+/// UUIDs (RFC 9562).
+///
+///     import "std/uuid"
+///     fn main() !alloc !rand !io -> Result(unit) {
+///         print(uuid.v4()?)
+///         .ok
+///     }
+
+//! RFC 9562 network byte order.
+
+import "std/bytes"
+import "std/rand"
+import "std/time"
+
+/// A UUID in network byte order. Use parse, v4 or v7 to construct it.
+pub struct Uuid { _data: Vec(u8) }
+/// Invalid syntax, clock or entropy failure.
+pub struct UuidError { message: str }
+/// The cause.
+pub fn UuidError.show(self: UuidError) -> str { self.message }
+/// Lowercase 8-4-4-4-12 representation.
+pub fn Uuid.show(self: Uuid) !alloc -> str {
+    let s = bytes.hex(self._data)
+    s[..8] + "-" + s[8..12] + "-" + s[12..16] + "-" + s[16..20] + "-" + s[20..]
+}
+
+/// Accepts either case, any version, mandatory hyphens, no URN prefix.
+pub fn parse(text: str) !alloc -> Result(Uuid, UuidError) {
+    let invalid = UuidError { message: "invalid UUID" }
+    if text.len() != 36 || text.byte(8) != '-' || text.byte(13) != '-' || text.byte(18) != '-' || text.byte(23) != '-' { return .err(invalid) }
+    let .ok(data) = bytes.from_hex(text.replace("-", "")) else { return .err(invalid) }
+    if data.len() != 16 { return .err(invalid) }
+    .ok(Uuid { _data: data })
+}
+
+fn generate(version: u8, ms: i64) !alloc !rand -> Result(Uuid, UuidError) {
+    let data = rand.bytes(16)
+    if data.len() != 16 { return .err(UuidError { message: "random bytes unavailable" }) }
+    if version == 7 {
+        if ms < 0 || ms > 281474976710655 { return .err(UuidError { message: "timestamp out of range" }) }
+        let n = ms
+        for i in 0..6 {
+            data[5 - i] = (n % 256).to_u8()
+            n = n / 256
+        }
+    }
+    data[6] = (data[6] & 15) | (version << 4)
+    data[8] = (data[8] & 63) | 128
+    .ok(Uuid { _data: data })
+}
+/// Random version 4.
+pub fn v4() !alloc !rand -> Result(Uuid, UuidError) { generate(4, 0) }
+/// Version 7 with Unix milliseconds. Random order within the same millisecond.
+pub fn v7() !time !alloc !rand -> Result(Uuid, UuidError) { generate(7, time.now_ms()) }
+test "RFC 9562 Appendix A.6" {
+    let s = "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+    assert_eq(parse(s.upper())?.show(), s)
+    assert(generate(7, 1645557742000)?.show().starts_with("017f22e2-79b0-7"))
+    assert(parse(s + "-").is_err())
+}

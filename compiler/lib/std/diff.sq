@@ -1,0 +1,179 @@
+/// Shortest edit scripts by Myers' algorithm.
+///
+///     import "std/diff"
+///     fn main() !alloc !io -> Result(unit) {
+///         print(diff.unified("a", "b")?)
+///         .ok
+///     }
+
+//! The edit path is reconstructed from compact frontier rows.
+
+/// One unchanged, removed or inserted token, retaining line endings.
+pub enum Edit { keep(str), remove(str), insert(str) }
+/// Size limit or invalid patch.
+pub struct DiffError { message: str }
+/// Describes the failure.
+pub fn DiffError.show(self: DiffError) -> str { self.message }
+fn limit() -> DiffError { DiffError { message: "diff limit exceeded" } }
+fn split(s: str) !alloc -> Vec(str) {
+    let out: Vec(str) = []
+    let start = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 10 {
+            out.push(s[start..i + 1])
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..]) }
+    out
+}
+
+// Row d contains furthest x for diagonals -d, -d+2, ... d.
+fn down(row: Vec(i64), j: i64) -> bool {
+    j == 0 || j < row.len() && row[j - 1] < row[j]
+}
+
+fn trace(a: Vec(str), b: Vec(str), rows: Vec(Vec(i64))) !alloc -> Vec(Edit) {
+    let x = a.len()
+    let y = b.len()
+    let out: Vec(Edit) = []
+    let d = rows.len()
+    while d > 0 {
+        let row = rows[d - 1]
+        let j = (x - y + d) / 2
+        let add = down(row, j)
+        let px = if add { row[j] } else { row[j - 1] }
+        let py = px - (x - y) + if add { -1 } else { 1 }
+        while x > px && y > py {
+            x -= 1
+            y -= 1
+            out.push(.keep(a[x]))
+        }
+        if add { out.push(.insert(b[py])) } else { out.push(.remove(a[px])) }
+        x = px
+        y = py
+        d -= 1
+    }
+    while x > 0 {
+        x -= 1
+        out.push(.keep(a[x]))
+    }
+    out.reverse()
+    out
+}
+
+fn edits(a: Vec(str), b: Vec(str)) !alloc -> Result(Vec(Edit), DiffError) {
+    let rows: Vec(Vec(i64)) = []
+    for d in 0..min(a.len() + b.len(), 2048) + 1 {
+        let next: Vec(i64) = []
+        for j in 0..d + 1 {
+            let x = 0
+            if d > 0 {
+                let row = rows[d - 1]
+                x = if down(row, j) { row[j] } else { row[j - 1] + 1 }
+            }
+            let y = x + d - 2 * j
+            while x < a.len() && y < b.len() && a[x] == b[y] {
+                x += 1
+                y += 1
+            }
+            if x == a.len() && y == b.len() { return .ok(trace(a, b, rows)) }
+            next.push(x)
+        }
+        rows.push(next)
+    }
+    .err(limit())
+}
+
+/// LF-separated lines. Up to 1 MiB per input and 2048 insertions plus removals.
+pub fn lines(a: str, b: str) !alloc -> Result(Vec(Edit), DiffError) {
+    if a.len() > 1048576 || b.len() > 1048576 { return .err(limit()) }
+    edits(split(a), split(b))
+}
+
+/// Unicode scalar values with the same limits as lines.
+pub fn chars(a: str, b: str) !alloc -> Result(Vec(Edit), DiffError) {
+    if a.len() > 1048576 || b.len() > 1048576 { return .err(limit()) }
+    edits(a.chars(), b.chars())
+}
+fn span(n: i64) !alloc -> str { if n == 0 { "0,0" } else { "1,${n}" } }
+const _END = "\\ No newline at end of file\n"
+/// One full-context unified hunk with file names a and b, or empty for no change.
+pub fn unified(a: str, b: str) !alloc -> Result(str, DiffError) {
+    if a == b { return .ok("") }
+    let script = lines(a, b)?
+    let old = 0
+    let new = 0
+    let out = ""
+    for edit in script {
+        let line = match edit {
+            .keep(s) => {
+                old += 1
+                new += 1
+                " " + s
+            }
+            .remove(s) => {
+                old += 1
+                "-" + s
+            }
+            .insert(s) => {
+                new += 1
+                "+" + s
+            }
+        }
+        out += line
+        if !line.ends_with("\n") { out += "\n" + _END }
+    }
+    .ok("--- a\n+++ b\n@@ -${span(old)} +${span(new)} @@\n" + out)
+}
+
+/// Apply the format emitted by unified, checking all context. No partial hunks.
+pub fn apply(source: str, patch: str) !alloc -> Result(str, DiffError) {
+    if patch == "" { return .ok(source) }
+    if patch.len() > 4194304 { return .err(limit()) }
+    let invalid = DiffError { message: "invalid or mismatched patch" }
+    let parts = split(patch)
+    if parts.len() < 4 || parts[0] != "--- a\n" || parts[1] != "+++ b\n" { return .err(invalid) }
+    let old = ""
+    let new = ""
+    let n = 0
+    let m = 0
+    let i = 3
+    while i < parts.len() {
+        let line = parts[i]
+        i += 1
+        if !line.ends_with("\n") || line.len() < 2 || line.byte(0) >= 128 { return .err(invalid) }
+        let text = line[1..]
+        if i < parts.len() && parts[i] == _END {
+            text = text[..text.len() - 1]
+            i += 1
+        }
+        match line.byte(0) {
+            32 => {
+                old += text
+                new += text
+                n += 1
+                m += 1
+            }
+            43 => {
+                new += text
+                m += 1
+            }
+            45 => {
+                old += text
+                n += 1
+            }
+            _ => return .err(invalid)
+        }
+    }
+    if old != source || parts[2] != "@@ -${span(n)} +${span(m)} @@\n" { return .err(invalid) }
+    .ok(new)
+}
+
+test "empty files, Unicode and final newline" {
+    for a in ["", "a", "🐟\na\n", "a\nb\na"] {
+        for b in ["", "b", "a\n", "a\na\n"] { assert_eq(apply(a, unified(a, b)?)?, b) }
+    }
+    assert_eq(chars("é", "a")?.len(), 2)
+    assert(apply("", "bad").is_err())
+}

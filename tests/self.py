@@ -76,6 +76,17 @@ PROBES = {
     "net": 'connect("", 0, 0.0)', "path": 'name("")', "postgres": 'open("")',
     "proc": 'run(["true"])', "proto": "Writer.new()", "rand": "bytes(1)",
     "regex": 'compile("")', "sqlite": "memory()", "task": "cores()", "time": "now()",
+    "redis": 'connect(redis.Options {})',
+    "markdown": 'render("")',
+    "jwt": 'verify("", [], jwt.Options { now: 0 })',
+    "uuid": 'v4()',
+    "semver": 'parse("1.0.0")',
+    "decimal": 'parse("0")',
+    "diff": 'lines("", "")',
+    "png": 'read([])',
+    "term": 'width("")',
+    "metrics": 'counter("hits_total")',
+    "lru": 'new<str>(lru.Options {})',
     "toml": 'parse("")', "url": 'encode("")', "ws": 'connect("")',
 }
 

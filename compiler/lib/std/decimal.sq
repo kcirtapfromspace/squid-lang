@@ -1,0 +1,136 @@
+/// Exact decimals for money.
+///
+///     import "std/decimal"
+///     fn main() !alloc !io -> Result(unit) {
+///         let x = decimal.parse("2.50")?
+///         print(x.mul(x)?)
+///         .ok
+///     }
+
+//! Scale is part of the representation.
+
+/// Signed coefficient up to 18 decimal digits with scale 0 through 18.
+/// Trailing fractional zeros count. Operations preserve scale and report overflow.
+pub struct Decimal { _n: i64, _scale: i64 }
+/// Syntax, scale, overflow or division by zero.
+pub struct DecimalError { message: str }
+/// The cause.
+pub fn DecimalError.show(self: DecimalError) -> str { self.message }
+/// Toward zero, nearest with ties away from zero, or nearest with ties to even.
+pub enum Rounding { truncate, half_up, half_even }
+const _MAX = 999999999999999999
+fn overflow() -> DecimalError { DecimalError { message: "decimal overflow" } }
+fn make(n: i64, scale: i64) -> Result(Decimal, DecimalError) {
+    if scale < 0 || scale > 18 || n > _MAX || n < -_MAX { return .err(overflow()) }
+    .ok(Decimal { _n: n, _scale: scale })
+}
+
+/// Optional sign and digits, optionally followed by a point and fractional digits. No exponent.
+pub fn parse(s: str) -> Result(Decimal, DecimalError) {
+    let invalid = DecimalError { message: "invalid decimal" }
+    let neg = s.starts_with("-")
+    let start = if neg || s.starts_with("+") { 1 } else { 0 }
+    let dot = false
+    let n = 0
+    let scale = 0
+    if start == s.len() { return .err(invalid) }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 46 && !dot && i > start && i + 1 < s.len() {
+            dot = true
+            continue
+        }
+        if b < 48 || b > 57 { return .err(invalid) }
+        if dot { scale += 1 }
+        if n > _MAX / 10 || scale > 18 { return .err(overflow()) }
+        n = n * 10 + (b.to_i64() - 48)
+    }
+    make(if neg { -n } else { n }, scale)
+}
+fn magnitude(n: i64) -> i64 { if n < 0 { -n } else { n } }
+/// Fixed-point text preserving fractional zeros.
+pub fn Decimal.show(self: Decimal) !alloc -> str {
+    let n = magnitude(self._n)
+    let s = "${n}"
+    let sign = if self._n < 0 { "-" } else { "" }
+    if self._scale == 0 { return sign + s }
+    if s.len() <= self._scale { return sign + "0." + "0".repeat(self._scale - s.len()) + s }
+    let i = s.len() - self._scale
+    sign + s[..i] + "." + s[i..]
+}
+
+fn scaled(x: Decimal, scale: i64) -> Result(i64, DecimalError) {
+    let n = x._n
+    for _ in x._scale..scale {
+        if magnitude(n) > _MAX / 10 { return .err(overflow()) }
+        n = n * 10
+    }
+    .ok(n)
+}
+
+/// Sum at the larger scale. Both aligned operands must fit.
+pub fn Decimal.add(self: Decimal, b: Decimal) -> Result(Decimal, DecimalError) {
+    let s = max(self._scale, b._scale)
+    make(scaled(self, s)? + scaled(b, s)?, s)
+}
+
+/// Difference at the larger scale, with the same limits as add.
+pub fn Decimal.sub(self: Decimal, b: Decimal) -> Result(Decimal, DecimalError) {
+    self.add(Decimal { _n: -b._n, _scale: b._scale })
+}
+
+/// Product at the sum of scales.
+pub fn Decimal.mul(self: Decimal, b: Decimal) -> Result(Decimal, DecimalError) {
+    if b._n != 0 && magnitude(self._n) > _MAX / magnitude(b._n) { return .err(overflow()) }
+    make(self._n * b._n, self._scale + b._scale)
+}
+
+/// Returns -1, 0 or 1, ignoring trailing fractional zeros.
+pub fn Decimal.compare(self: Decimal, b: Decimal) -> i64 {
+    let s = max(self._scale, b._scale)
+    let .ok(a) = scaled(self, s) else { return if self._n < 0 { -1 } else { 1 } }
+    let .ok(c) = scaled(b, s) else { return if b._n < 0 { 1 } else { -1 } }
+    if a == c { 0 } else if a < c { -1 } else { 1 }
+}
+
+/// Divide and round once at the requested scale, 0 through 18.
+pub fn Decimal.div(self: Decimal, b: Decimal, scale: i64, mode: Rounding) -> Result(Decimal, DecimalError) {
+    if scale < 0 || scale > 18 { return .err(overflow()) }
+    if b._n == 0 { return .err(DecimalError { message: "division by zero" }) }
+    let shift = scale + b._scale - self._scale
+    let a = magnitude(self._n).to_u64()
+    let d = magnitude(b._n).to_u64()
+    let q = a / d
+    let r = a % d
+    let sticky = false
+    if shift >= 0 {
+        for _ in 0..shift {
+            if q > _MAX.to_u64() / 10 { return .err(overflow()) }
+            r = r * 10
+            q = q * 10 + r / d
+            r = r % d
+        }
+    } else {
+        for _ in 0..-shift {
+            sticky = sticky || r != 0
+            r = q % 10
+            q = q / 10
+            d = 10
+        }
+    }
+    if q > _MAX.to_u64() { return .err(overflow()) }
+    let tie = r * 2 == d && (sticky || mode == Rounding.half_up || q % 2 == 1)
+    if mode != Rounding.truncate && (r * 2 > d || tie) { q += 1 }
+    let n = q.to_i64()
+    make(if (self._n < 0) != (b._n < 0) { -n } else { n }, scale)
+}
+
+test "ties, scale and overflow" {
+    let a = parse("-2.505")?
+    let b = parse("1")?
+    assert_eq(a.div(b, 2, .half_even)?.show(), "-2.50")
+    assert_eq(a.div(b, 2, .half_up)?.show(), "-2.51")
+    assert(parse("999999999999999999")?.add(b).is_err())
+    assert(b.div(parse("0")?, 2, .truncate).is_err())
+    assert_eq(parse("1.0")?.compare(b), 0)
+}

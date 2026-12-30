@@ -1,0 +1,136 @@
+/// Semantic Versioning 2.0.0.
+///
+///     import "std/semver"
+///     fn main() !alloc !io -> Result(unit) {
+///         let v = semver.parse("1.2.3")?
+///         print(v.matches("^1.0.0")?)
+///         .ok
+///     }
+
+//! Compare digit strings without converting to machine integers.
+
+/// A parsed version. Use compare for precedence, since equality includes build metadata.
+pub struct Version { major: str, minor: str, patch: str, pre: Vec(str), build: str }
+/// Malformed version or requirement.
+pub struct VersionError { message: str }
+/// Describes the failure.
+pub fn VersionError.show(self: VersionError) -> str { self.message }
+fn numeric(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 48 || s.byte(i) > 57 { return false } }
+    !s.is_empty()
+}
+fn number(s: str) -> bool { numeric(s) && (s == "0" || !s.starts_with("0")) }
+fn identifiers(s: str, pre: bool) !alloc -> bool {
+    for id in s.split(".") {
+        if id == "" || pre && numeric(id) && !number(id) { return false }
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if !(b >= 48 && b <= 57 || b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 45) { return false }
+        }
+    }
+    true
+}
+
+/// Strict three-component version, up to 64 KiB. Numeric components have arbitrary precision.
+pub fn parse(text: str) !alloc -> Result(Version, VersionError) {
+    let err = VersionError { message: "invalid version" }
+    if text.len() > 65536 { return .err(err) }
+    let core = text
+    let build = ""
+    if let .some(i) = text.find("+") {
+        build = text[i + 1..]
+        if !identifiers(build, false) { return .err(err) }
+        core = text[..i]
+    }
+    let pre: Vec(str) = []
+    if let .some(j) = core.find("-") {
+        let part = core[j + 1..]
+        if !identifiers(part, true) { return .err(err) }
+        pre = part.split(".")
+        core = core[..j]
+    }
+    let [major, minor, patch] = core.split(".") else { return .err(err) }
+    if !number(major) || !number(minor) || !number(patch) { return .err(err) }
+    .ok(Version { major, minor, patch, pre, build })
+}
+
+/// Full text including build metadata.
+pub fn Version.show(self: Version) !alloc -> str {
+    let s = self.major + "." + self.minor + "." + self.patch
+    if !self.pre.is_empty() { s += "-" + self.pre.join(".") }
+    if self.build != "" { s += "+" + self.build }
+    s
+}
+
+fn cmp(a: str, b: str) -> i64 {
+    if a == b { return 0 }
+    if numeric(a) {
+        if !numeric(b) || a.len() < b.len() { return -1 }
+        if a.len() > b.len() { return 1 }
+    } else if numeric(b) { return 1 }
+    if a < b { -1 } else { 1 }
+}
+
+/// Returns -1, 0 or 1. Build metadata is ignored.
+pub fn Version.compare(self: Version, b: Version) -> i64 {
+    if self.major != b.major { return cmp(self.major, b.major) }
+    if self.minor != b.minor { return cmp(self.minor, b.minor) }
+    if self.patch != b.patch { return cmp(self.patch, b.patch) }
+    if self.pre.is_empty() && !b.pre.is_empty() { return 1 }
+    if !self.pre.is_empty() && b.pre.is_empty() { return -1 }
+    for i in 0..min(self.pre.len(), b.pre.len()) {
+        if self.pre[i] != b.pre[i] { return cmp(self.pre[i], b.pre[i]) }
+    }
+    if self.pre.len() == b.pre.len() { 0 } else if self.pre.len() < b.pre.len() { -1 } else { 1 }
+}
+
+/// Space-separated comparisons (=, <, >, <=, >=, ^, ~), alternatives with ||.
+/// Use full versions adjacent to operators. A prerelease needs a prerelease
+/// comparator with the same major, minor and patch in its alternative.
+pub fn Version.matches(self: Version, requirement: str) !alloc -> Result(bool, VersionError) {
+    let err = VersionError { message: "invalid range" }
+    if requirement.len() > 65536 { return .err(err) }
+    let result = false
+    for group in requirement.split("||") {
+        let ok = true
+        let allow = self.pre.is_empty()
+        if group.trim() == "" { return .err(err) }
+        for term in group.trim().split(" ") {
+            if term == "" { continue }
+            let op = ""
+            for prefix in [">=", "<=", ">", "<", "=", "^", "~"] {
+                if term.starts_with(prefix) {
+                    op = prefix
+                    break
+                }
+            }
+            let b = parse(term[op.len()..])?
+            let c = self.compare(b)
+            let major = self.major == b.major
+            let minor = major && self.minor == b.minor
+            let same = minor && self.patch == b.patch
+            if same && !b.pre.is_empty() { allow = true }
+            let hit = match op {
+                ">=" => c >= 0
+                ">" => c > 0
+                "<=" => c <= 0
+                "<" => c < 0
+                "~" => c >= 0 && minor
+                "^" => c >= 0 && (major && b.major != "0" || minor && b.minor != "0" || same)
+                _ => c == 0
+            }
+            if !hit { ok = false }
+        }
+        if ok && allow { result = true }
+    }
+    .ok(result)
+}
+
+test "SemVer 11" {
+    let chain = ["alpha", "alpha.1", "alpha.beta", "beta", "beta.2", "beta.11", "rc.1"]
+    for i in 1..chain.len() { assert(parse("1.0.0-" + chain[i - 1])?.compare(parse("1.0.0-" + chain[i])?) < 0) }
+    let v = parse("0.2.4+abc")?
+    assert(v.matches("^0.2.1 || >=1.0.0")?)
+    assert(!v.matches("~0.1.0")?)
+    for s in ["1.2", "01.0.0", "1.0.0-01", "1.0.0+a..b"] { assert(parse(s).is_err()) }
+}

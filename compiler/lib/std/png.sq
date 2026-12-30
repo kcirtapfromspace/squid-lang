@@ -1,0 +1,278 @@
+/// PNG, 8-bit gray, RGB and RGBA.
+///
+///     import "std/png"
+///     fn main() !alloc -> Result(unit) {
+///         let _ = png.write(png.Image { width: 1, height: 1, pixels: [0] })?
+///         .ok
+///     }
+
+//! PNG chunks contain a zlib stream.
+
+import "std/bytes"
+import "std/gzip"
+import "std/hash"
+
+/// Packed rows, top first. Set channels to 1, 3 or 4. No interlacing or palettes.
+pub struct Image { width: i64, height: i64, channels: i64 = 1, pixels: Vec(u8) }
+/// Unsupported format, invalid dimensions or corrupt stream.
+pub struct PngError { message: str }
+/// The reason.
+pub fn PngError.show(self: PngError) -> str { self.message }
+fn bad() -> PngError { PngError { message: "invalid or unsupported PNG" } }
+fn size(w: i64, h: i64, c: i64) -> Result(i64, PngError) {
+    if w < 1 || h < 1 || w > 1000000 || h > 1000000 || (c != 1 && c != 3 && c != 4) || (w * c + 1) * h > 33554432 { return .err(bad()) }
+    .ok((w * c + 1) * h)
+}
+
+fn chunk(mut out: Vec(u8), name: str, data: Vec(u8)) !alloc {
+    bytes.put_u32_be(mut out, data.len().to_u32())
+    let body = name.bytes()
+    body.extend(data)
+    out.extend(body)
+    bytes.put_u32_be(mut out, hash.crc32(body))
+}
+
+fn adler(raw: Vec(u8)) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for x in raw {
+        a = (a + x.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    b << 16 | a
+}
+fn magic() !alloc -> Vec(u8) { [137, 80, 78, 71, 13, 10, 26, 10] }
+/// Encode up to 32 MiB including row filter bytes. Each dimension at most one million.
+pub fn write(image: Image) !alloc -> Result(Vec(u8), PngError) {
+    let n = size(image.width, image.height, image.channels)?
+    if n - image.height != image.pixels.len() { return .err(bad()) }
+    let head: Vec(u8) = []
+    bytes.put_u32_be(mut head, image.width.to_u32())
+    bytes.put_u32_be(mut head, image.height.to_u32())
+    let kind: u8 = match image.channels { 1 => 0, 3 => 2, _ => 6 }
+    head.extend([8, kind, 0, 0, 0])
+    let raw: Vec(u8) = []
+    let stride = image.width * image.channels
+    for y in 0..image.height {
+        raw.push(0)
+        raw.extend(image.pixels[y * stride..(y + 1) * stride])
+    }
+    let z = gzip.compress(raw)
+    let data: Vec(u8) = [120, 156]
+    data.extend(z[10..z.len() - 8])
+    bytes.put_u32_be(mut data, adler(raw))
+    let out = magic()
+    chunk(mut out, "IHDR", head)
+    chunk(mut out, "IDAT", data)
+    chunk(mut out, "IEND", [])
+    .ok(out)
+}
+
+// RFC 1951. gzip.decompress requires a CRC trailer, whereas PNG carries Adler-32.
+struct Bits { data: Vec(u8), pos: i64 = 16 }
+fn Bits.take(mut self: Bits, n: i64) -> Result(i64, PngError) {
+    if self.pos + n > (self.data.len() - 4) * 8 { return .err(bad()) }
+    let value = 0
+    for j in 0..n {
+        let i = self.pos + j
+        value = value | (((self.data[i / 8].to_i64() >> (i % 8)) & 1) << j)
+    }
+    self.pos += n
+    .ok(value)
+}
+struct Tree { counts: Vec(i64), symbols: Vec(i64) }
+fn tree(lengths: Vec(i64)) !alloc -> Result(Tree, PngError) {
+    let counts: Vec(i64) = []
+    let symbols: Vec(i64) = []
+    let free = 1
+    for n in 1..16 {
+        let count = 0
+        for i, v in lengths { if v == n {
+            symbols.push(i)
+            count += 1 } }
+        counts.push(count)
+        free = free * 2 - count
+        if free < 0 { return .err(bad()) }
+    }
+    if free > 0 && symbols.len() > 1 { return .err(bad()) }
+    .ok(Tree { counts, symbols })
+}
+
+fn Bits.symbol(mut self: Bits, t: Tree) -> Result(i64, PngError) {
+    let code = 0
+    let base = 0
+    for n in t.counts {
+        code = code * 2 + self.take(1)?
+        if code < n { return .ok(t.symbols[base + code]) }
+        code -= n
+        base += n
+    }
+    .err(bad())
+}
+
+fn Bits.tables(mut self: Bits, kind: i64) !alloc -> Result(Vec(Tree), PngError) {
+    let lengths: Vec(i64) = []
+    if kind == 1 {
+        for i in 0..288 { lengths.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+        for _ in 0..32 { lengths.push(5) }
+        return .ok([tree(lengths[..288])?, tree(lengths[288..])?])
+    }
+    let a = self.take(5)? + 257
+    let b = self.take(5)? + 1
+    let c = self.take(4)? + 4
+    if a > 286 { return .err(bad()) }
+    let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let codes: Vec(i64) = []
+    for _ in order { codes.push(0) }
+    for i in 0..c {
+        let v = self.take(3)?
+        codes[order[i]] = v
+    }
+    let t = tree(codes)?
+    while lengths.len() < a + b {
+        let sym = self.symbol(t)?
+        if sym < 16 {
+            lengths.push(sym)
+            continue
+        }
+        let value = 0
+        if sym == 16 {
+            if lengths.is_empty() { return .err(bad()) }
+            value = lengths[lengths.len() - 1]
+        }
+        let count = match sym { 16 => self.take(2)? + 3, 17 => self.take(3)? + 3, _ => self.take(7)? + 11 }
+        for _ in 0..count { lengths.push(value) }
+    }
+    if lengths.len() != a + b || lengths[256] == 0 { return .err(bad()) }
+    .ok([tree(lengths[..a])?, tree(lengths[a..])?])
+}
+
+fn inflate(data: Vec(u8), limit: i64) !alloc -> Result(Vec(u8), PngError) {
+    if data.len() < 8 || (data[0] & 15) != 8 || data[0] > 120 || (data[1] & 32) != 0 || (data[0].to_i64() * 256 + data[1].to_i64()) % 31 != 0 { return .err(bad()) }
+    let bits = Bits { data }
+    let out: Vec(u8) = []
+    let last = false
+    let bases = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let blocks = 0
+    while !last {
+        blocks += 1
+        if blocks > 65536 { return .err(bad()) }
+        last = bits.take(1)? == 1
+        let kind = bits.take(2)?
+        if kind == 3 { return .err(bad()) }
+        if kind == 0 {
+            bits.pos = (bits.pos + 7) / 8 * 8
+            let n = bits.take(16)?
+            if bits.take(16)? + n != 65535 || out.len() + n > limit || bits.pos / 8 + n > data.len() - 4 { return .err(bad()) }
+            out.extend(data[bits.pos / 8..bits.pos / 8 + n])
+            bits.pos += 8 * n
+            continue
+        }
+        let trees = bits.tables(kind)?
+        while true {
+            let x = bits.symbol(trees[0])?
+            if x == 256 { break }
+            if x > 285 || out.len() >= limit { return .err(bad()) }
+            if x < 256 {
+                out.push(x.to_u8())
+                continue
+            }
+            let k = x - 257
+            let n = bases[k] + bits.take(if k == 28 { 0 } else { max(0, k / 4 - 1) })?
+            let d = bits.symbol(trees[1])?
+            if d > 29 || out.len() + n > limit { return .err(bad()) }
+            let extra = max(0, d / 2 - 1)
+            let distance = if d < 4 { d + 1 } else { ((2 + d % 2) << extra) + 1 + bits.take(extra)? }
+            if distance > out.len() { return .err(bad()) }
+            for _ in 0..n {
+                let byte = out[out.len() - distance]
+                out.push(byte)
+            }
+        }
+    }
+    if (bits.pos + 7) / 8 != data.len() - 4 || out.len() != limit || bytes.read_u32_be(data, data.len() - 4) != .some(adler(out)) { return .err(bad()) }
+    .ok(out)
+}
+
+fn abs(x: i64) -> i64 { if x < 0 { -x } else { x } }
+fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let x = abs(b - c)
+    let y = abs(a - c)
+    let z = abs(a + b - 2 * c)
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+
+fn pixels(raw: Vec(u8), stride: i64, c: i64) !alloc -> Result(Vec(u8), PngError) {
+    let out: Vec(u8) = []
+    let pos = 0
+    while pos < raw.len() {
+        let filter = raw[pos]
+        pos += 1
+        for x in 0..stride {
+            let i = out.len()
+            let a = if x >= c { out[i - c].to_i64() } else { 0 }
+            let b = if i >= stride { out[i - stride].to_i64() } else { 0 }
+            let left = if i >= stride && x >= c { out[i - stride - c].to_i64() } else { 0 }
+            let pred = match filter {
+                0 => 0
+                1 => a
+                2 => b
+                3 => (a + b) / 2
+                4 => paeth(a, b, left)
+                _ => return .err(bad())
+            }
+            out.push(((raw[pos].to_i64() + pred) % 256).to_u8())
+            pos += 1
+        }
+    }
+    .ok(out)
+}
+
+/// Decode all five filters. Same limits as write, plus 64 MiB input and
+/// 65536 DEFLATE blocks. Ignores ancillary metadata. No tRNS or animation.
+pub fn read(data: Vec(u8)) !alloc -> Result(Image, PngError) {
+    if data.len() < 45 || data.len() > 67108864 || data[..8] != magic() { return .err(bad()) }
+    let pos = 8
+    let w = 0
+    let h = 0
+    let c = 0
+    let limit = 0
+    let z: Vec(u8) = []
+    let ended = false
+    while pos + 12 <= data.len() {
+        let n = (bytes.read_u32_be(data, pos) ?? 0).to_i64()
+        let end = pos + 8 + n
+        if end + 4 > data.len() || bytes.read_u32_be(data, end) != .some(hash.crc32(data[pos + 4..end])) { return .err(bad()) }
+        let name = str.from_utf8_lossy(data[pos + 4..pos + 8])
+        let body = data[pos + 8..end]
+        if pos == 8 && name != "IHDR" { return .err(bad()) }
+        if name != "IDAT" && !z.is_empty() { ended = true }
+        match name {
+            "IHDR" => {
+                if pos != 8 || n != 13 || body[8] != 8 || body[10] != 0 || body[11] != 0 || body[12] != 0 { return .err(bad()) }
+                w = (bytes.read_u32_be(body, 0) ?? 0).to_i64()
+                h = (bytes.read_u32_be(body, 4) ?? 0).to_i64()
+                c = match body[9] { 0 => 1, 2 => 3, 6 => 4, _ => return .err(bad()) }
+                limit = size(w, h, c)?
+            }
+            "IDAT" => { if ended { return .err(bad()) }
+                z.extend(body)
+            }
+            "IEND" => {
+                if n != 0 || end + 4 != data.len() { return .err(bad()) }
+                let raw = inflate(z, limit)?
+                return .ok(Image { width: w, height: h, channels: c, pixels: pixels(raw, w * c, c)? })
+            }
+            _ => { if (data[pos + 4] & 32) == 0 || name == "tRNS" || name == "acTL" { return .err(bad()) } }
+        }
+        pos = end + 4
+    }
+    .err(bad())
+}
+
+test "round trip" {
+    let im = Image { width: 2, height: 2, pixels: [0, 255, 127, 42] }
+    let encoded = write(im)?
+    assert_eq(read(encoded)?, im)
+    for i in 0..encoded.len() { assert(read(encoded[..i]).is_err()) }
+}
