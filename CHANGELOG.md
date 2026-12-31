@@ -13,6 +13,7 @@
   and three to four times as long when a `Vec` holds the links.
 - **A debugger.** `squidc debug app.sq` holds a program at a line, at a function or when a condition is true, goes on by lines, and shows variables by their names, as `print` would. A trap stops at your line, with everything still there.
   It works with threads, and in VS Code, Neovim and other editors that speak the Debug Adapter Protocol (`editors/README.md`). `docs/book/08-tests.md` has a session.
+- **Fixed: on a Mac, building over a program that was running killed it**, and often the new one as well. `squidc build` puts a new file in the place of the old one now, and what runs goes on undisturbed.
 - **Fixed: a call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word. **0.2.0 has this mistake.**
   Until you have a newer one, write `let x = a?` on a line of its own before the call.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
