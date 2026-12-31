@@ -7,6 +7,10 @@ SQUIDC names the compiler that makes the C.
 - `native_print.sq`: K as C with nothing left to decide.
 - `native_lower.sq`: `lower(unit)` gives an `ir.Module`, or the reason why not.
 - `native_check.sq`: `check(module)` lists what breaks a rule; `text(module, may)` is the module as C.
+- `native_protos.sq`: every function and variable of the runtime that a program can reach. `tools/native_protos.py` writes
+  it from `squid.h`, `squid.c` and the modules. Run it after a change there. `--check` fails if the file is out of date, and
+  so does the part `layouts` of the test. The tool also fails if the library names an `extern` that it found no declaration
+  for. Types and their fields are still by hand in `native_read.sq` (`RUNTIME`); `layouts` compares them with cc.
 
 ## For the runner
 
@@ -38,6 +42,8 @@ SQUIDC names the compiler that makes the C.
   register of `Func.result`: a back end can leave out that copy.
 - Struct copies in words may load and store 8 bytes at an address that is only aligned to 4. Both machines allow it.
 - `sq_vec_len` in C also stops for more than 2^58 elements, which is there for the C compiler. That is left out.
+- Every block is written, also those of a branch that nobody takes, and what cannot be reached from the first is left out at
+  the end. To leave out such a branch at once is wrong if there is a label in it.
 - A register that is written on every way on which it is read, but in a manner that only a flag of the program knows, starts
   with 0. So `check` can hold everyone to the rule that nothing is read before it is written.
 
@@ -48,8 +54,8 @@ SQUIDC names the compiler that makes the C.
 2. It says nothing about who extends a narrow number that comes from C. Apple's arm64 extends to 32 bits only, others not at
    all. The back end does it now for every `small` in `params` and in `Take`; it should say so.
 3. There is no call with an open list of arguments, so `fprintf` in `main` needs `sq_main_error`.
-4. There is no address for a variable that each thread has for itself, so `sq_site = &S4` is a call. It stands before nearly every
-   call that may allocate: 6,159 times in 330 programs.
+4. There is no address for a variable that each thread has for itself, so `sq_site = &S4` is a call. 330 programs have it
+   6,159 times, the compiler 45 times.
 5. `Module` has no `may`, and does not say what `init` and `main` are to do.
 6. `Func` cannot say that it must keep a frame for traces (`SQ_MINE`). A back end that does not inline does not need it.
 7. There is no choice between two registers without a jump. `sq_vec_len`, minimum and maximum would use it.
@@ -66,15 +72,18 @@ None of them is needed. Each would take a special case out of the reader.
 5. The order in which C works out both sides of `*place = value` and the arguments of a call is open. The tree goes from left to
    right. No program was found where it matters.
 
-## What the reader refuses
+## What is refused
+
+Nothing in the programs of `tests/run`, the library, the guide, the random ones and the compiler. What can still be:
 
 `_Generic`, statement expressions, `volatile`, atomics, `memcpy`, `float`, assembly, commas and assignments inside of
 expressions, cases that fall through, a choice between structs, names and signatures that it does not know. The part `rows` of the
-test has one program for each.
+test has one program for each. The lowering refuses a struct of the program for a function in C, a variable for each thread other
+than `sq_site`, `fprintf` in another form than that of `main`, and functions without a body.
 
 ## Imports
 
-All that 330 programs need, 17 variables and 273 functions.
+All that 330 programs need, 17 variables and 273 functions. The names of the parameters are those of the runtime.
 
 ```c
 bool sq_rejected;
@@ -96,7 +105,7 @@ const SqType sq_t_u8;
 const SqType sq_t_unit;
 
 void *sq_block(size_t n);
-void sq_block_free(void *p, size_t n);
+void sq_block_free(void *block, size_t n);
 bool sq_bytes_eq(const char *a, const char *b, size_t n);
 void sq_draw(void *p, const SqType *t, int depth);
 int sq_flush(int code);
