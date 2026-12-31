@@ -263,7 +263,7 @@ extern fn _speaks<S>(h: handle, three: bool, start: fn(mut S, i64, i64, i64, mut
     next: fn(mut S, mut str, mut str, mut Vec(Header), mut Vec(u8)) !any -> i64, reply: fn(mut S, i64, i64, str, str, Vec(u8), bool, i64, mut Vec(u8)) !any -> bool,
     pull: fn(mut S, i64, i64, mut Vec(u8)) !any, write: fn(mut S, i64, Vec(u8), bool, i64, mut Vec(u8)) !any -> i64, abandon: fn(mut S, i64, mut Vec(u8)) !any,
     tick: fn(mut S, bool, i64, mut Vec(u8)) !any -> i64) !net !alloc from "squid"
-extern fn _quic(h: handle, port: i64) !net !alloc -> str from "squid"
+extern fn _quic(h: handle, port: i64, mut taken: i64) !net !alloc -> str from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
 extern fn _reply_takeover<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
@@ -271,7 +271,9 @@ extern fn _run<H>(h: handle, fields: Vec(H), f: fn(i64, str, str, Vec(H), Vec(u8
 extern fn _message(code: i64) !alloc -> str from "squid"
 
 /// Binds now. Port zero chooses an available port.
-pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
+pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) { _bind(options, if options.port == 0 { 8 } else { 1 }) }
+
+fn _bind(options: Server, tries: i64) !net !alloc -> Result(Service, net.NetError) {
     let port = options.port
     let code = 0
     let h = _listen(options.host, mut port, options.threads, options.max_body, options.idle, mut code)
@@ -280,7 +282,10 @@ pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
     if options.http2 { _speaks(h, false, _h2.start, _h2.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) }
     if options.http3 {
         if let .some(c) = options.certificate { (c._three)(h) }
-        let why = _quic(h, port)
+        let taken = 0
+        let why = _quic(h, port, mut taken)
+        // What the system chose is free for TCP. Somebody else may have it for UDP.
+        if taken != 0 && tries > 1 { return _bind(options, tries - 1) }
         if why != "" { return .err(net.NetError { doing: "listen", kind: 0, message: why }) }
     }
     .ok(Service { _h: h, _port: port })

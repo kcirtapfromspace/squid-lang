@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -620,6 +621,123 @@ def stopped(port):
         assert len(seen) == count, len(seen) - count
 
 
+# Put into a server, this lets every so-many-th packet meet a system that has no room for it, or every so-many-th look at the clock on
+# the wall show an earlier time, or the first ports of UDP be taken. It writes down how often it did, and whether anybody looked at the clock.
+WORSE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+static atomic_long calls, looks, done, taken;
+static long every, back;
+static void note(void) {
+    FILE *f = fopen(getenv("WORSE_NOTE"), "w");
+    if (f) fprintf(f, "%ld %d", (long)done, looks > 0), fclose(f);
+}
+__attribute__((constructor)) static void begin(void) {
+    every = atol(getenv("WORSE_FULL"));
+    back = atol(getenv("WORSE_BACK"));
+    taken = atol(getenv("WORSE_TAKEN"));
+}
+static int packets(int fd) {
+    int kind = 0;
+    socklen_t n = sizeof kind;
+    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &n) && kind == SOCK_DGRAM;
+}
+static int full(int fd) {
+    if (!every || !packets(fd) || ++calls % every) return 0;
+    done++;
+    note();
+    errno = ENOBUFS;
+    return 1;
+}
+static int earlier(struct timeval *t, int r) {
+    if (r || !back) return r;
+    long n = ++looks;
+    if (n % back == 0) done++;
+    if (n == 1 || n % back == 0) note();
+    if (n % back) return r;
+    if ((t->tv_usec -= 30) < 0) t->tv_usec += 1000000, t->tv_sec--;
+    return r;
+}
+static int used(int fd) {
+    if (taken <= 0 || !packets(fd)) return 0;
+    taken--;
+    done++;
+    note();
+    errno = EADDRINUSE;
+    return 1;
+}
+#ifdef __APPLE__
+static int my_bind(int fd, const struct sockaddr *a, socklen_t l) { return used(fd) ? -1 : bind(fd, a, l); }
+static ssize_t my_sendto(int fd, const void *b, size_t n, int f, const struct sockaddr *a, socklen_t l) { return full(fd) ? -1 : sendto(fd, b, n, f, a, l); }
+static ssize_t my_sendmsg(int fd, const struct msghdr *m, int f) { return full(fd) ? -1 : sendmsg(fd, m, f); }
+static int my_gettimeofday(struct timeval *t, void *z) { return earlier(t, gettimeofday(t, z)); }
+__attribute__((used, section("__DATA,__interpose"))) static struct { const void *new, *old; } swaps[] = {{my_bind, bind}, {my_sendto, sendto}, {my_sendmsg, sendmsg}, {my_gettimeofday, gettimeofday}};
+#else
+#define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT, #f))
+int bind(int fd, const struct sockaddr *a, socklen_t l) { return used(fd) ? -1 : REAL(bind)(fd, a, l); }
+ssize_t sendto(int fd, const void *b, size_t n, int f, const struct sockaddr *a, socklen_t l) { return full(fd) ? -1 : REAL(sendto)(fd, b, n, f, a, l); }
+ssize_t sendmsg(int fd, const struct msghdr *m, int f) { return full(fd) ? -1 : REAL(sendmsg)(fd, m, f); }
+int sendmmsg(int fd, struct mmsghdr *m, unsigned n, int f) { return full(fd) ? -1 : REAL(sendmmsg)(fd, m, n, f); }
+int gettimeofday(struct timeval *restrict t, void *restrict z) { return earlier(t, REAL(gettimeofday)(t, z)); }
+#endif
+"""
+
+
+def worse(binary, root):
+    """The system has no room for a packet now and then, or its clock goes back a little, or the port is taken. The packet is lost, as others
+    are on their way, and nothing else is. The server chooses another port. OpenSSL ends a connection over the clock where it cannot be given another: then the client is told, and may come again."""
+    mac = sys.platform == "darwin"
+    (root / "worse.c").write_text(WORSE)
+    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-dynamiclib" if mac else "-shared", "-fPIC", "-o", root / "worse.so", root / "worse.c", *([] if mac else ["-ldl"])], check=True)
+    body, note = os.urandom(300000), root / "worse.txt"
+
+    def under(use, full=0, back=0, taken=0):
+        """What `use` gives, how often the server met it, and whether it looked at the clock on the wall."""
+        note.write_text("0 0")
+        old = dict(os.environ)
+        os.environ.update({"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(root / "worse.so"), "WORSE_FULL": str(full), "WORSE_BACK": str(back), "WORSE_TAKEN": str(taken), "WORSE_NOTE": str(note)})
+        try:
+            with https.running(binary, 4, root) as (_, port):
+                os.environ.clear()
+                os.environ.update(old)
+                result = use(port)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        return result, *map(int, note.read_text().split())
+
+    def whole(port, path="/big", what=b"0123456789abcdef" * 500000):
+        with Client(port) as c:
+            assert c.get(path)[2] == what
+            assert c.get("/echo", "POST", body=body)[2] == body
+
+    for every in 1000, 97, 11:
+        assert under(lambda port: [whole(port, *(() if every > 11 else ("/pieces", PIECES))) for _ in range(3)], full=every)[1] > 0
+    assert under(lambda port: whole(port, "/", b"hello"), taken=3)[1] == 3
+
+    def earlier(port):
+        ended = 0
+        for _ in range(20):
+            start = time.monotonic()
+            try: whole(port)
+            except Gone as e:
+                assert not quic.lib.clock and e.args[1][:2] == (2, 1), e.args  # It came from the server: an internal error.
+                assert time.monotonic() - start < 3 * STRETCH, "it was not told"
+                ended += 1
+        return ended
+    ended, steps, looked = under(earlier, back=5000)
+    # With a clock of its own, OpenSSL hardly looks at the other one.
+    assert looked and (not steps and not ended if quic.lib.clock else steps and ended), (ended, steps, looked)
+    print(f"ok a system without room, a port that is taken, and a clock that goes back: {ended} of 20 connections were ended", flush=True)
+
+
 def attacks(binary, root):
     """What costs the client little and could cost a server much. Somebody else is served meanwhile."""
     def memory(p): return int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout) * 1024
@@ -891,7 +1009,7 @@ def refused(root):
     assert source != https.LIMITED
     r = subprocess.run([https.project(root, source, "limited3")[0]], cwd=root, input=b"", capture_output=True)
     assert r.returncode == 1 and b"HTTP/3 is not there in a program with a limited network" in r.stderr, r
-    # Somebody else has that port of UDP.
+    # Somebody else has that port of UDP. For one that the system chooses, `worse` looks at that.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
         source = https.HELD.replace("certificate: .some(c)", "certificate: .some(c), http3: true").replace("port: 0", f"port: {s.getsockname()[1]}")
@@ -1010,6 +1128,7 @@ def main():
         replaced(root)
         twice(root)
         release = https.build(root, SERVER, "release", "--release")
+        worse(release, root)
         attacks(release, root)
         with https.running(release, 4, root) as (_, port):
             tools(root, port)

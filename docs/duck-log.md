@@ -20470,3 +20470,36 @@ memory" and held a third for comparison; what a pointer could do, a keyboard cou
 Where the picture shrank as it divided, the class `two` was already taken by a layout. That is the second time in two rounds that a name was in use.
 
 Not tried: real phones, and Firefox.
+
+## Round 30 - 2026-12-31: a clock that goes back by a microsecond
+
+Before the push of round 29 the suite `http3` failed now and then, each time with a client that had heard nothing for as long as it is patient. It took three explanations, and the first two were wrong.
+
+1. **"The machine is busy."** It was not that: the suite failed alone as well, and large answers beside twice as many busy loops as the machine has cores did not.
+2. **"The system has no room for a packet."** `netstat -m` had counted 428 refused requests for memory. When `sendmsg` says `ENOBUFS`, OpenSSL takes the port for broken: the connection falls silent, **and the listener takes no new one for as long as the
+   server runs.** The same goes for a network that is away for a moment and for a firewall that says no. That is a real fault, and it is mended: a small BIO between OpenSSL and its socket counts such a packet as sent, so it is lost and sent again. But the
+   suite went on failing, and the count of 428 had not moved.
+3. **The clock.** A client of the test said it at last: "internal error (txp generate)". OpenSSL takes the time for QUIC from `gettimeofday`, and ends a connection when a packet is older than the one before it. On macOS that clock goes back by a
+   microsecond now and then: about ten times in 80 seconds in which three programs looked at it without a pause. A server that is made to see one step of 30 microseconds in 20,000 looks loses a connection in exactly the way of the suite.
+
+What is different now:
+
+- On macOS, OpenSSL gets a clock that does not go back. The call for that is not public, so it is looked up, and left alone from OpenSSL 5 on. Linux hides it, but its clock goes back only when somebody sets it.
+- When OpenSSL ends a connection by itself, it stays for a second, and answers what still comes with the reason. Before, it was freed at once, and the client waited for nothing. This is what Linux has.
+- The client of the tests has the same clock.
+- With port zero, a server with HTTP/3 took what was free for TCP and failed if somebody had it for UDP. Now it tries another, up to eight.
+
+Codex, on the second of these: a lasting error while receiving could have kept a core busy (now it waits for a millisecond); the test passed if its library was not loaded (now it must have met something); an error mark was left behind; two types of functions
+did not match OpenSSL's; and the test forgot what the environment had held. All five are mended.
+
+Codex looked a second time, at all of it, and found five more:
+
+- **A connection that the client had ended stayed for that second as well.** With 4,096 short ones in a second the server would have been full. Now only one stays that OpenSSL has ended on our side and that can still say so.
+- The test of the clock passed if nobody had turned it back. Now the steps are counted. On macOS there must be none, as OpenSSL has another clock, and on Linux some, with connections that ended over them.
+- The test with 3,000 taken ports was a matter of luck. Now the first three ports are refused, exactly.
+- The type of the clock's function did not match OpenSSL's, which gives a structure with one number.
+- With port zero every fault was tried eight times, also a missing certificate. Now it is only the port that somebody has.
+
+The test `worse` turns down one packet of 1,000, of 97 and of 11, then the first three ports, and turns the clock back. On macOS everything arrives. On Linux (Ubuntu 26.04, OpenSSL 3.5.5) most connections end over the clock, each client is told why at
+once, and the next one is served. Without the changes each of the three parts fails on Linux, and the first and the last do on macOS, where the second was tried in its older form. `http3.py`, complete, six times on macOS, three at a time beside `https`,
+`http2`, `ws`, `tls` and `postgres`: all passed, where three of six had failed. That was before the last five points. No release has HTTP/3 yet, and the website does not use it.

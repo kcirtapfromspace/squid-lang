@@ -333,6 +333,8 @@ struct HttpServer {
     HttpTakeovers *takeovers;
     HttpCalls http2, http3;
     HttpQuic *quic;
+    /// It did not open since somebody else has the port.
+    bool taken;
     /// The field that tells the others of it.
     SqStr alt;
     /// There has been a connection with many requests at once.
@@ -428,14 +430,16 @@ static void sqx_http__speaks(SqHandle *h, bool three, SqFn start, SqFn feed, SqF
     *c = (HttpCalls){start, feed, next, reply, pull, write, abandon, tick, t};
     for (int i = 0; i < 8; i++) sq_retain((SqHdr *)(&c->start)[i].env);
 }
-/// The port for HTTP/3, the same as for the others. Gives what is wrong.
-static SqStr sqx_http__quic(SqHandle *h, int64_t port) {
+/// The port for HTTP/3, the same as for the others. Gives what is wrong, and whether it is that somebody has it.
+static SqStr sqx_http__quic(SqHandle *h, int64_t port, int64_t *taken) {
     HttpServer *s = (void *)h;
+    *taken = 0;
     if (!s->certificate) return SQ_LIT("HTTP/3 needs a certificate");
     // Its one socket can send to any address, so it would undo a limit to certain ports, whoever opens it.
     if (sq_gated()) return SQ_LIT("HTTP/3 is not there in a program with a limited network; leave out `http3: true`");
     SqStr why = SQ_LIT("");
     s->quic = s->certificate->calls->quic(s, &why);
+    *taken = s->taken;
     char text[64];
     int n = snprintf(text, sizeof text, "Alt-Svc: h3=\":%d\"; ma=86400", (int)port);
     if (s->quic) s->alt = sq_str_new(text, n);

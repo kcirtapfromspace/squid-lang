@@ -14,6 +14,16 @@ extern X509 *SSL_CTX_get0_certificate(const SSL_CTX *);
 extern EVP_PKEY *SSL_CTX_get0_privatekey(const SSL_CTX *);
 extern int SSL_use_cert_and_key(SSL *, X509 *, EVP_PKEY *, void *, int);
 extern const char *OpenSSL_version(int);
+extern unsigned long OpenSSL_version_num(void);
+typedef struct bio_method_st BIO_METHOD;
+extern BIO *BIO_new(const BIO_METHOD *), *BIO_new_dgram(int, int), *BIO_push(BIO *, BIO *), *BIO_next(BIO *);
+extern long BIO_ctrl(BIO *, int, long, void *);
+extern BIO_METHOD *BIO_meth_new(int, const char *);
+extern int BIO_meth_set_ctrl(BIO_METHOD *, long (*)(BIO *, int, long, void *));
+extern void SSL_set_bio(SSL *, BIO *, BIO *);
+extern int ERR_set_mark(void), ERR_pop_to_mark(void), ERR_clear_last_mark(void);
+typedef struct bio_msg_st BIO_MSG;
+typedef int QuicPost(BIO *, BIO_MSG *, size_t, size_t, uint64_t, size_t *);
 // Older versions do not have these, and a program must start with them as well.
 #define QUIC_CALLS(X) \
     X(const void *, OSSL_QUIC_server_method, (void)) \
@@ -38,7 +48,14 @@ extern const char *OpenSSL_version(int);
     X(int, SSL_stream_reset, (SSL *, const uint64_t *, size_t)) \
     X(int, SSL_shutdown_ex, (SSL *, uint64_t, const QuicEnd *, size_t)) \
     X(int, SSL_get_value_uint, (SSL *, uint32_t, uint32_t, uint64_t *)) \
-    X(int, SSL_set_value_uint, (SSL *, uint32_t, uint32_t, uint64_t))
+    X(int, SSL_set_value_uint, (SSL *, uint32_t, uint32_t, uint64_t)) \
+    X(int, BIO_sendmmsg, (BIO *, BIO_MSG *, size_t, size_t, uint64_t, size_t *)) \
+    X(int, BIO_recvmmsg, (BIO *, BIO_MSG *, size_t, size_t, uint64_t, size_t *)) \
+    X(int, BIO_meth_set_sendmmsg, (BIO_METHOD *, QuicPost *)) \
+    X(int, BIO_meth_set_recvmmsg, (BIO_METHOD *, QuicPost *)) \
+    X(int, BIO_err_is_non_fatal, (unsigned)) \
+    X(void, ERR_new, (void)) \
+    X(void, ERR_set_error, (int, int, const char *, ...))
 #define X(result, name, args) result (*name) args;
 static struct { QUIC_CALLS(X) } quic;
 #undef X
@@ -101,6 +118,8 @@ struct QuicConn {
     int broken;
     /// The client has to make a new one soon. It is over, with this code. It has been told so.
     bool tired, over, gone;
+    /// OpenSSL has ended it, and may still have to say so.
+    bool ended;
     QuicEnd end;
     QuicConn *next;
 };
@@ -340,8 +359,22 @@ static void quic_leave(QuicConn *c) {
 static bool quic_step(QuicPort *q, QuicConn *c, int64_t now, bool stop) {
     HttpServer *s = q->s;
     if (c->gone) return false;
-    // Forgotten at once, one whose handshake failed would begin again with every packet that still comes.
-    if (SSL_get_shutdown(c->ssl) && !c->over) return !SSL_is_init_finished(c->ssl) && !stop && now < c->deadline;
+    if (SSL_get_shutdown(c->ssl) && !c->over) {
+        // Forgotten at once, one whose handshake failed would begin again with every packet that still comes.
+        if (!SSL_is_init_finished(c->ssl)) return !stop && now < c->deadline;
+        // The client ended it, or it is over for good: nothing more is said.
+        if (SSL_get_shutdown(c->ssl) & 2) return false;
+        // OpenSSL says that it is over the next time it works, and again when more comes. If it never did, the client would wait for as
+        // long as it is patient.
+        if (!c->ended) {
+            c->ended = q->did = true;
+            c->deadline = now + 1000;
+            // The streams stay as they are: reset, they would go first, and look like the reason.
+            if (c->m) mux_end(c->m);
+            c->m = NULL;
+        }
+        return !stop && now < c->deadline;
+    }
     if (!c->over && !c->m) {
         if (SSL_is_init_finished(c->ssl)) quic_begin(q, c, now);
         else if (!stop && now < c->deadline) return true;
@@ -531,10 +564,67 @@ static int quic_choose(SSL *ssl SQ_UNUSED, const unsigned char **out, unsigned c
         }
     return 2;
 }
+/// Between OpenSSL and the socket. When the system has no room for a packet, or no way to where it should go, OpenSSL takes the whole port for
+/// broken: nobody is told, and no new connection is taken any more. But such a packet is only lost, like others on their way, and what is lost
+/// is sent again.
+static BIO_METHOD *quic_post;
+static long quic_post_ctrl(BIO *b, int what, long n, void *p) { return BIO_ctrl(BIO_next(b), what, n, p); }
+static int quic_post_send(BIO *b, BIO_MSG *m, size_t stride, size_t n, uint64_t flags, size_t *done) {
+    int marked = ERR_set_mark(), good = quic.BIO_sendmmsg(BIO_next(b), m, stride, n, flags, done);
+    if (!good && quic.BIO_err_is_non_fatal((unsigned)ERR_peek_last_error())) {
+        if (marked) ERR_clear_last_mark();
+        return 0;
+    }
+    ERR_pop_to_mark();
+    if (good) return 1;
+    *done = 1;
+    return 1;
+}
+static int quic_post_take(BIO *b, BIO_MSG *m, size_t stride, size_t n, uint64_t flags, size_t *done) {
+    if (quic.BIO_recvmmsg(BIO_next(b), m, stride, n, flags, done)) return 1;
+    if (quic.BIO_err_is_non_fatal((unsigned)ERR_peek_last_error())) return 0;
+    // Nothing there, it says: BIO_R_NON_FATAL. If that goes on, it must not keep a core busy.
+    poll(NULL, 0, 1);
+    quic.ERR_new();
+    quic.ERR_set_error(32, 112, NULL);
+    return 0;
+}
+#ifdef __APPLE__
+/// OpenSSL ends a connection when the clock on the wall goes back, if only by a microsecond, and on macOS it does that now and then. This one
+/// does not. To give it to OpenSSL is no public call, so a version that nobody has looked at keeps its own. Linux hides it, but its
+/// clock goes back only when somebody sets it.
+typedef struct { uint64_t t; } QuicTime;
+static QuicTime quic_now(void *since) { return (QuicTime){*(uint64_t *)since + clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)}; }
+static void quic_clock(SSL *listener) {
+    static uint64_t since;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int (*set)(SSL *, QuicTime (*)(void *), void *);
+    *(void **)&set = dlsym(RTLD_DEFAULT, "ossl_quic_set_override_now_cb");
+    if (!set || OpenSSL_version_num() >= 0x50000000L) return;
+    pthread_mutex_lock(&lock);
+    if (!since) since = clock_gettime_nsec_np(CLOCK_REALTIME) - clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    pthread_mutex_unlock(&lock);
+    set(listener, quic_now, &since);
+}
+#else
+static void quic_clock(SSL *listener) { (void)listener; }
+#endif
+static bool quic_attach(SSL *listener, int fd) {
+    BIO *post = BIO_new(quic_post), *socket = BIO_new_dgram(fd, 0);
+    if (!post || !socket) return BIO_free(post), BIO_free(socket), false;
+    BIO_push(post, socket);
+    SSL_set_bio(listener, post, post);
+    quic_clock(listener);
+    return true;
+}
 static void quic_load(void) {
 #define X(result, name, args) if (!(*(void **)&quic.name = dlsym(RTLD_DEFAULT, #name))) return;
     QUIC_CALLS(X)
 #undef X
+    if (!(quic_post = BIO_meth_new(0x0200 | 127, "squid"))) return;
+    BIO_meth_set_ctrl(quic_post, quic_post_ctrl);
+    quic.BIO_meth_set_sendmmsg(quic_post, quic_post_send);
+    quic.BIO_meth_set_recvmmsg(quic_post, quic_post_take);
 }
 static void quic_drop(HttpQuic *h) {
     QuicPort *q = (void *)h;
@@ -548,7 +638,7 @@ static void quic_drop(HttpQuic *h) {
 static HttpQuic *quic_open(HttpServer *s, SqStr *error) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, quic_load);
-    if (!quic.SSL_set_value_uint) {
+    if (!quic_post) {
         const char *is = OpenSSL_version(0), *end = strchr(is, ' ');
         end = end ? strchr(end + 1, ' ') : NULL;
         *error = sq_str_z("HTTP/3 needs OpenSSL 3.5 or newer; this is ");
@@ -575,7 +665,7 @@ static HttpQuic *quic_open(HttpServer *s, SqStr *error) {
         // It makes sure that an address is the client's before it does anything for it: that is its default.
         q->listener = quic.SSL_new_listener(q->ctx, 0);
     }
-    if (q->listener && SSL_set_fd(q->listener, q->q.fd) && quic.SSL_set_blocking_mode(q->listener, 0) && quic.SSL_listen(q->listener)) {
+    if (q->listener && quic_attach(q->listener, q->q.fd) && quic.SSL_set_blocking_mode(q->listener, 0) && quic.SSL_listen(q->listener)) {
         ERR_clear_error();
         return &q->q;
     }
@@ -583,6 +673,7 @@ static HttpQuic *quic_open(HttpServer *s, SqStr *error) {
     quic_drop(&q->q);
     return NULL;
 system:
+    s->taken = errno == EADDRINUSE;
     *error = sq_str_z("HTTP/3: ");
     const char *why = strerror(errno);
     sq_str_append(error, (SqStr){0, why, (int64_t)strlen(why)});

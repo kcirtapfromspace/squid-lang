@@ -460,7 +460,7 @@ pub const PROTOS = """
     SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle, int64_t *code);
     void sqx_http__secure(SqHandle *h, SqHandle *certificate);
     void sqx_http__speaks(SqHandle *h, bool three, SqFn start, SqFn feed, SqFn next, SqFn reply, SqFn pull, SqFn write, SqFn abandon, SqFn tick, const SqType *t);
-    SqStr sqx_http__quic(SqHandle *h, int64_t port);
+    SqStr sqx_http__quic(SqHandle *h, int64_t port, int64_t *taken);
     void sqx_http__stop(SqHandle *h);
     bool sqx_http__stream_wait(SqHandle *h, double seconds);
     int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes);

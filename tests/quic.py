@@ -40,6 +40,9 @@ def _library():
         ]:
             function = getattr(lib, f)
             function.restype, function.argtypes = result, args
+        # The clock on the wall goes back by a microsecond now and then on macOS, and OpenSSL ends a connection for that. As in quic.c.
+        lib.clock = getattr(lib, "ossl_quic_set_override_now_cb", None) if sys.platform == "darwin" else None
+        if lib.clock: lib.clock.argtypes = [p, p, p]
         return lib
     return None
 
@@ -65,6 +68,8 @@ class Quic:
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive or 4000000)
         self.s.setblocking(False)
         self.ssl = lib.SSL_new(self.ctx)
+        # CLOCK_MONOTONIC_RAW is 4.
+        if lib.clock: lib.clock(self.ssl, ctypes.cast(ctypes.CDLL(None).clock_gettime_nsec_np, ctypes.c_void_p), 4)
         assert lib.SSL_set_fd(self.ssl, self.s.fileno())
         to = lib.BIO_ADDR_new()
         assert lib.BIO_ADDR_rawmake(to, socket.AF_INET, socket.inet_aton("127.0.0.1"), 4, socket.htons(port)) and lib.SSL_set1_initial_peer_addr(self.ssl, to)
