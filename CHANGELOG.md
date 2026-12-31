@@ -29,6 +29,9 @@ A new language under the old rule. Programs for v0 do not compile; see `SQUID.md
 - One C backend instead of an interpreter, LLVM and C. The compiler is rewritten (26,000 lines to 10,000).
 - A second compiler, written in Squid (`self/`). It gives the same messages and the same C as the first, and compiles itself.
   It is the one in the releases; `prove` is only there.
+- A finished program is held to what its `main` says, by the kernel, C code included: no `!net`, no connection. `docs/confinement.md`; `--confined`, `--unconfined`.
+- `squidc add` writes down which effects a package needs today, so that a later version that wants more is refused.
+- `net.Tls` and `ws.Connect` take the certificates of an authority as text (`ca`), not as a path. A function that reads a file says `!fs`.
 - MIT or Apache 2.0, whichever suits you.
 - `new`, `run`, `test`, `fix`, `doc`, `guide`, `add`, `fetch`; a complete language server.
 

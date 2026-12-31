@@ -51,6 +51,8 @@ python3 bench/run.py                                    # after any change meant
 - Before a release: set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
   (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
+- `ROADMAP.md` says what comes next and why. A program is held to its `main` by `runtime/confine.c`; after a change there run `tests/confine.py` on macOS, on Linux
+  with glibc, with musl, and once without Landlock (a seccomp profile that refuses `landlock_*`).
 - Still missing: HTTP/2, structured concurrency with cancellation, vector instructions.
 - WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.

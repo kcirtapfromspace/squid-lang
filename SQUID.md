@@ -76,6 +76,8 @@ channels). `proc` also covers arguments and environment variables.
   that has one is refused until the program's manifest says `trusted = true` for it.
 - A manifest limits what a dependency may do: `csv = { path = "../csv", effects = ["alloc"] }`.
 
+- The finished program is held to its `main` (since 2026-12-30): the kernel refuses what `main` does not mention, to C code too. `docs/confinement.md` says how far.
+
 ## Syntax
 
 ```squid

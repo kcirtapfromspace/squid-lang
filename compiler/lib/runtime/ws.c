@@ -668,11 +668,11 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     ws_conn_shutdown(c);
 }
 
-static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca_file, SqStr *err) {
+static SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca, SqStr *err) {
     int64_t start = ws_now();
     int ms = net_ms(timeout), fd;
     char *u = sq_cstr(url);
-    CURL *c = tls_connect(u, ms, ca_file, NULL, &fd, err);
+    CURL *c = tls_connect(u, ms, ca, NULL, &fd, err);
     free(u);
     if (!c) return NULL;
     WsConn *conn = ws_conn_new(WS_TLS);

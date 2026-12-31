@@ -65,9 +65,10 @@ static void nb_add(NbBuild *b, NbText *t, const char *s, size_t n) {
 #define NB_PUT(t, s) nb_add(b, t, s, strlen(s))
 #define NB_IS(p, s) (!strncmp(p, s, sizeof(s) - 1))
 
+// Not `strchr`: in a compiler that Zig built with musl, that one goes to the end of the text first, for every line of 8 MB.
 static const char *nb_next(const char *p) {
-    const char *e = strchr(p, '\n');
-    return e ? e + 1 : p + strlen(p);
+    while (*p && *p != '\n') p++;
+    return *p ? p + 1 : p;
 }
 
 // Export the runtime entry points, leaving private helpers and state local.
@@ -122,8 +123,8 @@ static void nb_runtime(NbBuild *b, NbText *out, NbText *api, const char *p, cons
         } else if (NB_IS(p, "static ") && paren) {
             const char *name = nb_name(p, paren);
             if (nb_export(name, paren - name)) {
-                const char *end = strchr(paren, ')');
-                if (end && end < stop) {
+                const char *end = memchr(paren, ')', stop - paren);
+                if (end) {
                     p += 7;
                     nb_add(b, api, p, end + 1 - p);
                     NB_PUT(api, ";\n");

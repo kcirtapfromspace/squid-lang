@@ -701,6 +701,7 @@ SQ_FROM_F64(uint8_t, u8, -1.0, 256.0) SQ_FROM_F64(uint16_t, u16, -1.0, 65536.0) 
 extern int sq_argc;
 extern char **sq_argv;
 void sq_start(int argc, char **argv);
+void sq_confine(void);
 int sq_finish(int code);
 typedef struct {
     const char *name;

@@ -124,6 +124,7 @@ pub const runtime_h = @embedFile("lib/runtime/squid.h");
 pub const runtime_c = @embedFile("lib/runtime/squid.c");
 pub const trace_c = @embedFile("lib/runtime/trace.c");
 pub const profile_c = @embedFile("lib/runtime/profile.c");
+pub const confine_c = @embedFile("lib/runtime/confine.c");
 
 fn lib(name: []const u8) ?Lib {
     for (libs) |l| if (std.mem.eql(u8, l.name, name)) return l;

@@ -240,7 +240,8 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `import "./flights"` reads `flights.sq` next to this file; its public names are `flights.load`,
 `flights.Flight`. `import "std/json"`, `import "./a/util" as util`. `squidc new app` makes a project:
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
-certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that calls C needs `trusted = true` there.
+certain effects: `csv = { path = "../csv", effects = ["alloc"] }`; `squidc add` writes that. One that calls C needs `trusted = true` there.
+A finished program can do only what its `main` says, C code included: the kernel refuses the rest (`SQUID_CONFINED=1` shows it).
 
 ## The library
 
@@ -266,7 +267,7 @@ certain effects: `csv = { path = "../csv", effects = ["alloc"] }`. One that call
 With `import "std/net"`, `net.connect_tls("example.org", 443, 5.0, net.Tls {})?` gives the same
 `Conn` as `net.connect`. The five seconds include the handshake. Use `set_timeout` for reads and writes.
 One thread can read while another writes. The client checks the certificate chain and the server name.
-Set `ca_file` to a PEM file for a private authority. When connecting by IP, set `server_name` to the DNS
+For a private authority set `ca` to its certificate, `fs.read_text("ca.pem")?`. When connecting by IP, set `server_name` to the DNS
 name on the certificate. Plain TCP alone needs no libcurl.
 
 Set `tls: .some(net.Tls {})` in `redis.Options` or `mail.Options` for TLS from the first byte.

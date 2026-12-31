@@ -46,8 +46,8 @@ pub struct Connect {
     timeout: f64 = 30.0
     /// Largest message accepted, in bytes. Default 1 MiB.
     max_message: i64 = 1048576
-    /// Path to a PEM CA certificate bundle for `wss://`, overriding the system store when non-empty.
-    ca_file: str = ""
+    /// Certificates (PEM) of the authorities to believe for `wss://`, in place of the system's: `fs.read_text("ca.pem")?`.
+    ca: str = ""
 }
 
 /// A WebSocket connection. Copies share the socket and may be used from several threads at once:
@@ -60,7 +60,7 @@ pub struct Socket {
 }
 
 extern fn _connect_tcp(host: str, port: i64, timeout: f64, mut err: str) !net !alloc -> handle from "squid"
-extern fn _connect_tls(url: str, timeout: f64, ca_file: str, mut err: str) !net !alloc -> handle from "squid"
+extern fn _connect_tls(url: str, timeout: f64, ca: str, mut err: str) !net !alloc -> handle from "squid"
 extern fn _read_lock(h: handle) !net from "squid"
 extern fn _read_unlock(h: handle) !net from "squid"
 extern fn _write_lock(h: handle) !net from "squid"
@@ -388,7 +388,7 @@ pub fn connect_with(address: str, options: Connect) !net !alloc -> Result(Socket
     req += "\r\n"
 
     let err = ""
-    let h = if tls { _connect_tls("https://${parsed.host}:${port}/", options.timeout, options.ca_file, mut err) } else {
+    let h = if tls { _connect_tls("https://${parsed.host}:${port}/", options.timeout, options.ca, mut err) } else {
         let host = parsed.host
         if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1] }
         _connect_tcp(host, port, options.timeout, mut err)

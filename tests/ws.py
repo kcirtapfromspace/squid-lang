@@ -265,13 +265,14 @@ import "std/env"
 import "std/http"
 import "std/task"
 import "std/time"
+import "std/fs"
 import "std/ws"
 
-fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
+fn main() !io !net !fs !thread !proc !time !alloc !panic -> Result(unit) {
     let args = env.args()
     let mode = args[0]
     let url = args[1]
-    let ca = if args.len() > 2 { args[2] } else { "" }
+    let ca = if args.len() > 2 && args[2] != "" { fs.read_text(args[2])? } else { "" }
 
     if mode == "echo" {
         let s = ws.connect_with(url, ws.Connect {
@@ -279,7 +280,7 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
             subprotocols: ["alpha", "beta"]
             timeout: 5.0
             max_message: 65536
-            ca_file: ca
+            ca: ca
         })?
         print("proto:" + (s.subprotocol() ?? "none"))
         s.send("hello")?
@@ -308,7 +309,7 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
     }
 
     if mode == "connect_fail" {
-        match ws.connect_with(url, ws.Connect { subprotocols: ["alpha"], timeout: 0.4, ca_file: ca }) {
+        match ws.connect_with(url, ws.Connect { subprotocols: ["alpha"], timeout: 0.4, ca: ca }) {
             .ok(_) => return .err(error("expected connect failure"))
             .err(e) => {
                 print("err:${e}")
@@ -318,7 +319,7 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
     }
 
     if mode == "recv_one" {
-        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, max_message: 1024, ca_file: ca })?
+        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, max_message: 1024, ca: ca })?
         match s.receive() {
             .ok(.some(.text(t))) => print("text:" + t)
             .ok(.some(.binary(b))) => print("bin:${b.len()}")
@@ -351,7 +352,7 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
 
     // The time for connecting is no time for what follows.
     if mode == "late_send" {
-        let s = ws.connect_with(url, ws.Connect { timeout: 0.6, ca_file: ca })?
+        let s = ws.connect_with(url, ws.Connect { timeout: 0.6, ca: ca })?
         time.sleep(0.8)
         s.send("late")?
         print("${s.receive()?}")
@@ -402,7 +403,7 @@ fn main() !io !net !thread !proc !time !alloc !panic -> Result(unit) {
     }
 
     if mode == "slow_send" {
-        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, ca_file: ca })?
+        let s = ws.connect_with(url, ws.Connect { timeout: 5.0, ca: ca })?
         s.set_timeout(args[3].to_f64().unwrap())?
         let start = time.monotonic()
         let ok = s.send("x".repeat(3000000)).is_ok()
@@ -1333,7 +1334,7 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
         try:
             scheme = "wss" if use_tls else "ws"
             if use_tls:
-                # Without ca_file, self-signed cert MUST be rejected!
+                # Without `ca`, self-signed cert MUST be rejected!
                 r_bad = subprocess.run([client_bin, "connect_fail", f"wss://127.0.0.1:{port}/chat"],
                                        capture_output=True, text=True, check=True)
                 assert r_bad.stdout.startswith("err:"), r_bad.stdout

@@ -19309,3 +19309,56 @@ generator in it (nobody can call it), and a tunnel that is not restarted while C
 Found on the way: a program built by the compiler in Squid could be run by its owner alone, since `fs.make_executable` promises no more. The first
 repair changed that function; the test `permissions stay` refused it, rightly: a program with special rights would have been opened to everybody. The compiler
 now does it for what it builds. Four links on the site led to files that only this branch has; the generator now stops at such a link.
+
+## v1, Round 20: why anybody should take it (2026-12-30)
+
+The user: "focus on how we can get to maturity level of blood or rust. we want comparable performance with a clear differentiator of why to use this language."
+
+### What we found first
+
+- Speed is no longer the question. Codex wrote twelve new programs without a look at the compiler: 1.08 times Rust's time at the first run, 1.00 without the one that shows a missing part of
+  the language (arrays of fixed size, `evals/heldout2/`).
+- Others check effects too. Blood limits packages when it compiles, and says itself that C code runs "with all of your program's privileges. It is not a sandbox." In ten languages of the
+  catalogue we found none that lets the operating system hold a program to its effects.
+- Our own proposal was weaker than we said: `squidc add` set no limit at all, so a new package could do anything until somebody wrote `effects = [...]`; and of 37 programs in this repository whose `main`
+  says `!proc`, 36 cannot start another program. They read their arguments.
+
+### Claude (proposal), Codex (critique)
+
+The rule for functions now holds for the finished program: what `main` does not mention, the kernel refuses, to C code too.
+
+- *Codex: code of a linked library runs before `main`; that needs a launcher.* True. On Linux with glibc it starts in `.preinit_array`, which comes before every library. On a Mac and with musl it does not, and the
+  documents say so.
+- *An allow list, not a deny list.* Half taken: named groups are refused, and with them every system call that is newer than those we looked at. An allow list breaks with each new libc.
+- *Never weaker without a word.* `--confined` stops; without it the program runs, and `SQUID_CONFINED=1` says what it got. No message by default: a program's output belongs to the program.
+- *On by default on a Mac as well.* Not taken for programs that are all Squid: 3.5 ms on top of 1.5.
+- *Children inherit the limits.* Not taken: a program that calls `git` would fail in a way that no signature explains. A program that can start others is not held.
+- *Split `!env` from `!proc`.* Open, and we both want it. `!proc` is in the design that is locked, so the user decides. Until then the compiler looks at whether anything in the program can start another one.
+
+### Codex (review of the code): six findings, all right
+
+The best: `net.Tls` took a path to a certificate and read the file, without `!fs` in its signature. The kernel would have refused it, and rightly: our own library said less than it did. It takes the text now. The others:
+`squidc add` asked the package's lock file instead of the program's; it overlooked files that `lib.sq` does not import; it could overwrite an edit made meanwhile; the trial called a program that crashed "stopped"; and
+the test did not know the case without Landlock.
+
+### Second and third review: six and three findings, all right
+
+- `--confined` let a program run that may start others. It is what the option was made to forbid.
+- `squidc add` wrote the package down first, without a limit, and the limit afterwards. If git failed in between, the package stayed, and nothing limited it. Now the first thing it writes is `effects = []`.
+- It could write into a comment that looks like the declaration, and a package next door that needs one from git was not fetched.
+- `--emit-c` forgot `--confined`.
+- The tests took for granted that Landlock knows about signals (Linux 6.12).
+
+### What the machines found
+
+- On Linux our own binary took minutes to compile the compiler in Squid. `strchr` in a program that Zig links with musl measures the rest of the text before it looks, and we called it for every line of 8 MB. CI builds the compiler with glibc, where it does not show; a release would have had it.
+- On a Mac, `--confined` crashed where it should stop with a message. If the first call always stops, `main` is the same code as that call; Apple's linker keeps one of the two, and the program then starts at address 0.
+- The profiler's test drew its line at 90 % where the right answer is 90 %.
+- With GCC 14, `--sanitize` called a constant that nobody reads a leak. Leaks were to be ignored because of constants, but only Clang heard that. Now constants do not count, and leaks in C code
+  are found with both.
+- With Clang on Linux the profiler shows wrong lines if only GNU's `addr2line` is there; with LLVM's they are right.
+
+### What it is worth: `evals/supply/`
+
+A package turns hostile. In Squid code: refused, always. In C, in a program that only prints: stopped. In C, in a program that may use files and the network anyway: the secret is gone, as in every other language there. So the
+next step is to narrow *which* files and *which* hosts.

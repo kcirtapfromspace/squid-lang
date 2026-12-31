@@ -130,7 +130,8 @@ def main():
         p = json.loads(profile(source, before=["--json"]).stdout.split("\n", 2)[2])
         f = {x["name"]: x for x in p["functions"]}
         assert 4 < f["heavy"]["self"] / f["light"]["self"] < 25, p
-        assert f["main"]["total"] > 0.9 * p["cpu_seconds"] > f["heavy"]["total"], p
+        # `heavy` does ten of eleven parts of the work.
+        assert f["main"]["total"] > 0.95 * p["cpu_seconds"] > f["heavy"]["total"], p
         assert f["heavy"]["line"] == line("fn heavy")
         assert p["lines"][0]["line"] == line("x * 31"), p["lines"]
         assert abs(sum(x["self"] for x in p["functions"]) - p["cpu_seconds"]) < 0.2 * p["cpu_seconds"], p

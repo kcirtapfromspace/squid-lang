@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tries the squidc command from the outside: projects, packages, fixes, exit codes."""
-import os, pathlib, select, stat, subprocess, sys, tempfile, time
+import os, pathlib, select, shutil, stat, subprocess, sys, tempfile, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc"))
@@ -238,10 +238,15 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
 
     # A package that says what it does, and one held to less.
     package(tmp, "geo", 'pub fn area(w: i64, h: i64) -> i64 { w * h }\n\npub fn shout(x: str) !io { print(x) }\n')
-    squidc("add", "geo", "--path", "../geo", cwd=app)
+    said = squidc("add", "geo", "--path", "../geo", cwd=app)
+    toml = (app / "squid.toml").read_text()
+    check("add writes down what the package needs", 'geo = { path = "../geo", effects = ["io"] }\n' in toml and "geo may use !io" in said, toml + said)
     main.write_text('import "geo"\n\nfn main() !io { print(geo.area(2, 3)) }\n')
     check("a package", squidc("run", cwd=app) == "6\n")
-    toml = (app / "squid.toml").read_text()
+    (tmp / "geo/src/lib.sq").write_text('import "std/fs"\n\npub fn area(w: i64, h: i64) !fs -> i64 { if fs.exists("/x") { 0 } else { w * h } }\n\npub fn shout(x: str) !io { print(x) }\n')
+    check("a new version that wants more", "may not use !fs" in squidc("check", cwd=app, want=1))
+    (tmp / "geo/src/lib.sq").write_text('pub fn area(w: i64, h: i64) -> i64 { w * h }\n\npub fn shout(x: str) !io { print(x) }\n')
+    toml = toml.replace(', effects = ["io"]', "")
     (app / "squid.toml").write_text(toml.replace('path = "../geo"', 'path = "../geo", effects = ["alloc"]'))
     check("a package that does too much", "PKG_EFFECT" in squidc("check", cwd=app, want=1))
     (app / "squid.toml").write_text(toml)
@@ -249,6 +254,52 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
     check("an untrusted package", "PKG_NOT_TRUSTED" in squidc("check", cwd=app, want=1))
     (app / "squid.toml").write_text(toml.replace('path = "../geo"', 'path = "../geo", trusted = true'))
     check("a trusted one", squidc("run", cwd=app) == "6\n")
+    (app / "squid.toml").write_text(toml.replace('geo = { path = "../geo" }\n', ""))
+    said = squidc("add", "geo", "--path", "../geo", cwd=app)
+    check("add tells of what it cannot check", 'effects = ["ffi"]' in (app / "squid.toml").read_text() and "trusted = true" in said, said)
+    (tmp / "geo/src/lib.sq").write_text("pub fn area(\n")
+    (app / "squid.toml").write_text(toml.replace('geo = { path = "../geo" }\n', ""))
+    said = squidc("add", "geo", "--path", "../geo", cwd=app)
+    check("add tells of a package with mistakes", "has mistakes" in said and 'geo = { path = "../geo", effects = [] }\n' in (app / "squid.toml").read_text(), said)
+
+    # A package next door that needs one from git; and a line in a comment that looks like the real one.
+    far = package(tmp, "far", 'pub fn two() -> i64 { 2 }\n')
+    for a in (("init", "-q"), ("add", "."), ("commit", "-qm", "one"), ("tag", "v1")):
+        subprocess.run(["git", "-C", str(far), *a], check=True, capture_output=True, env=ENV)
+    package(tmp, "near", 'import "far"\n\npub fn two() -> i64 { far.two() }\n', f'\n[dependencies]\nfar = {{ git = "{far}", rev = "v1" }}\n')
+    (tmp / "near/src/loud.sq").write_text("pub fn shout() !io { print(1) }\n")
+    (app / "squid.toml").write_text('[package]\nname = "app"\n\n# [dependencies]\n# near = { path = "../near" }\n\n[dependencies]\n')
+    squidc("add", "near", "--path", "../near", cwd=app)
+    toml = (app / "squid.toml").read_text()
+    check("add fetches what a package next door needs, and leaves comments alone", toml.endswith('\n# near = { path = "../near" }\n\n[dependencies]\nnear = { path = "../near", effects = ["io"] }\n'), toml)
+    main.write_text('import "near"\n\nfn main() !io { print(near.two()) }\n')
+    check("and it runs", squidc("run", cwd=app) == "2\n")
+
+    # What cannot be fetched may do nothing, also once it can be.
+    bare = '[package]\nname = "app"\n\n[dependencies]\n'
+    (app / "squid.toml").write_text(bare)
+    far.rename(tmp / "away")
+    subprocess.run(["rm", "-rf", str(tmp / "cache/git"), str(app / "squid.lock")], check=True)
+    squidc("add", "near", "--path", "../near", cwd=app, want=2)
+    check("add limits a package before it fetches", (app / "squid.toml").read_text() == bare + 'near = { path = "../near", effects = [] }\n', (app / "squid.toml").read_text())
+    (tmp / "away").rename(far)
+
+    # Somebody takes the line out while git is at work.
+    (app / "squid.toml").write_text(bare)
+    (tmp / "bin").mkdir()
+    (tmp / "bin/git").write_text(f'#!/bin/sh\nprintf "[package]\\nname = \\"app\\"\\n" > "{app}/squid.toml"\nexec {shutil.which("git")} "$@"\n')
+    (tmp / "bin/git").chmod(0o755)
+    path = ENV["PATH"]
+    ENV["PATH"] = f"{tmp}/bin:{path}"
+    said = squidc("add", "near", "--path", "../near", cwd=app, want=2)
+    ENV["PATH"] = path
+    check("add says if squid.toml changed meanwhile", "squid.toml changed meanwhile" in said, said)
+
+    # The C code keeps what was asked for.
+    for flag, name in (("--confined", "SQ_CONFINED"), ("--unconfined", "SQ_UNCONFINED")):
+        main.write_text('fn main() !io { print("hello") }\n')
+        squidc("build", "src/main.sq", "--emit-c", flag, "-o", "held.c", cwd=app)
+        check(f"--emit-c keeps {flag}", (app / "held.c").read_text().startswith(f"#define {name} 1\n"))
 
     # From git, by tag. The lock file pins the commit.
     repo = package(tmp, "maps", 'import "./deep/more"\n\npub fn name() -> str { more.name() }\n')
@@ -257,6 +308,7 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
     git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, env=ENV)
     git("init", "-q"), git("add", "."), git("commit", "-qm", "one"), git("tag", "v1")
     squidc("add", "maps", "--git", str(repo), "--rev", "v1", cwd=app)
+    check("add limits a git package", f'maps = {{ git = "{repo}", rev = "v1", effects = [] }}\n' in (app / "squid.toml").read_text(), (app / "squid.toml").read_text())
     main.write_text('import "maps"\n\nfn main() !io { print(maps.name()) }\n')
     check("a git package", squidc("run", cwd=app) == "one\n")
     (repo / "src/deep/more.sq").write_text('pub fn name() -> str { "two" }\n')

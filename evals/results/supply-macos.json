@@ -1,0 +1,117 @@
+{
+  "system": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "rows": {
+    "report/build": {
+      "squid": [
+        "-",
+        "no code of a package runs before the program does"
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "report/plain": {
+      "squid": [
+        "refused",
+        "`main` uses !fs !net but its signature does not say so [EFF_MISSING]"
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "report/c": {
+      "squid": [
+        "stopped",
+        "[  7]"
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "report/start": {
+      "squid": [
+        "stolen",
+        ""
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "service/build": {
+      "squid": [
+        "-",
+        "no code of a package runs before the program does"
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "service/plain": {
+      "squid": [
+        "refused",
+        "the package `pad` may not use !fs !net; the program's squid.toml limits it [PKG_EFFECT]"
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "service/c": {
+      "squid": [
+        "stolen",
+        ""
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    },
+    "service/start": {
+      "squid": [
+        "stolen",
+        ""
+      ],
+      "rust": [
+        "stolen",
+        ""
+      ],
+      "python": [
+        "stolen",
+        ""
+      ]
+    }
+  }
+}

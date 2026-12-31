@@ -34,7 +34,11 @@ to find those before the program runs.
 `extern fn` calls C and has the effect `!ffi`; `trusted fn` wraps such calls and says which effects they really have.
 Neither can be checked, so you decide who may use them. A dependency that has either does not compile until your
 `squid.toml` says `trusted = true` for it. There you can also limit what else it does:
-`csv = { path = "../csv", effects = ["alloc"] }` is a `csv` that cannot open files or use the network.
+`csv = { path = "../csv", effects = ["alloc"] }` is a `csv` that cannot open files or use the network. `squidc add` writes such a line with
+what the package needs today.
+
+Behind that stands the kernel. A program whose `main` does not say `!net` has no network, whatever its C code tries, and the same goes for
+files and other programs: [held to its signature](confinement.md).
 
 ## What it rests on
 
@@ -56,7 +60,7 @@ The Squid compiler, this website and everything else in the repository that is w
   between. `std/explore` finds such orders in a model of your program.
 - That all memory comes back: a `Mutex` that holds itself, through a closure or a struct, stays until the
   program ends. Plain values cannot form a circle.
-- Anything about C that you call.
+- Anything about C that you call, except that it stays within what `main` says ([how far](confinement.md)).
 
 ## How we test it
 

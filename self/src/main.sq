@@ -32,6 +32,7 @@ const USAGE = """
       squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
       squidc prove [PATH]           what can never go wrong    --all, --filter TEXT, --json
       squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+                                      --confined: stop where the system cannot hold it to what `main` says; --unconfined
         run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
       squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
       squidc fmt [PATHS]            lay the code out           --check only says which files differ
@@ -60,6 +61,9 @@ struct App {
     names: HashMap(str, codegen.Name) = HashMap.new()
     thread_sanitize: bool = false
     sanitize: bool = false
+    /// `--confined`: it stops where the kernel cannot hold it to what `main` says. `--unconfined`: nobody holds it.
+    confined: bool = false
+    unconfined: bool = false
     dep_path: Option(str) = .none
     dep_git: Option(str) = .none
     dep_rev: Option(str) = .none
@@ -152,14 +156,13 @@ fn App.locate(self, mut p: project.Project, tests: bool) !alloc !fs !panic !io !
     }
     if p.root == 0 && p.diags.errors == 0 { fatal("the project has neither ${m.entry} nor ${m.lib}") }
     if !tests { return }
-    for sub in ["src", "tests"] {
-        let base = project.join(dir, sub)
-        for file in fs.walk(base) ?? [] {
-            if file.ends_with(".sq") {
-                let full = project.join(base, file)
-                if fs.is_file(full) && fs.read_link(full).is_err() { let _ = p.load(full, pkg) }
-            }
-        }
+    for sub in ["src", "tests"] { load_all(mut p, pkg, project.join(dir, sub), "") }
+}
+
+fn load_all(mut p: project.Project, pkg: i64, dir: str, but: str) !alloc !fs !panic {
+    for file in fs.walk(dir) ?? [] {
+        let full = project.join(dir, file)
+        if file.ends_with(".sq") && full != but && fs.is_file(full) && fs.read_link(full).is_err() { let _ = p.load(full, pkg) }
     }
 }
 
@@ -185,6 +188,7 @@ fn c_code(mut s: sema.Sema, options: codegen.Options) !alloc !panic -> C {
     if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"
     let modules = ""
     for m in s.modules {
@@ -230,6 +234,9 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !i
         if self.thread_sanitize { flags.extend(["-g", "-DSQ_TSAN", "-fsanitize=thread"]) }
         if self.sanitize { flags.extend(["-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]) }
         if options.lines { flags.extend(["-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls"]) }
+        // The sanitizers and the profiler open files and start programs themselves.
+        if self.unconfined || options.lines || self.sanitize || self.thread_sanitize { flags.push("-DSQ_UNCONFINED") }
+        if self.confined { flags.push("-DSQ_CONFINED") }
     }
     if let .some(x) = env.get("SQUID_CFLAGS") { flags.extend(x.split(" ").filter(|v| v != "")) }
     let link = ["-lm"]
@@ -341,7 +348,9 @@ fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
         let out = self.out ?? base + ".c"
         if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
         let c = c_code(mut f.s, codegen.Options { target: self.target })
-        if let .err(e) = fs.write_text(out, c.code) { cannot_write(out, e) }
+        // Whoever compiles it does not know what was asked for here.
+        let held = if self.target != .native { "" } else if self.confined { "#define SQ_CONFINED 1\n" } else if self.unconfined { "#define SQ_UNCONFINED 1\n" } else { "" }
+        if let .err(e) = fs.write_text(out, held + c.code) { cannot_write(out, e) }
         return
     }
     let out = self.out ?? name
@@ -572,7 +581,9 @@ fn App.cmd_fetch(self) !alloc !fs !io !panic !proc {
         i += 1
     }
     self.report(mut p.diags)
-    ensure(fs.write_text(project.join(dir, "squid.lock"), lines))
+    let lock = project.join(dir, "squid.lock")
+    // Nothing from git: nothing to pin.
+    if lines.split("\n").len() > 2 || fs.exists(lock) { ensure(fs.write_text(lock, lines)) }
 }
 
 fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
@@ -593,14 +604,15 @@ fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
         let .some(rev) = self.dep_rev else { fatal("say which version: `--rev TAG`") }
         "{ git = \"${x}\", rev = \"${rev}\" }"
     } else { fatal("say where it is: `--path DIR`, or `--git URL --rev TAG`") }
-    let line = "${name} = ${value}\n"
+    // Nothing is allowed until we know what the package needs, even if we never get that far.
+    let line = "${name} = ${value[..value.len() - 2]}, effects = [] }\n"
     let m = match manifest.parse(old) {
         .ok(parsed) => parsed
         .err(f) => fatal("squid.toml, line ${f.line}: ${f.message}")
     }
     if m.dep(name).is_some() { fatal("`${name}` is already in squid.toml") }
     let head = "[dependencies]\n"
-    let new = if let .some(i) = old.find(head) {
+    let new = if let .some(i) = line_at(old, head) {
         old[..i + head.len()] + line + old[i + head.len()..]
     } else {
         let n = old.len()
@@ -609,7 +621,72 @@ fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
     }
     ensure(fs.write_text(file, new))
     self.paths = []
-    if self.dep_git.is_some() { self.cmd_fetch() }
+    // The package may need others from git, wherever it is itself.
+    self.cmd_fetch()
+    // What the package needs today is what it may do from now on. A later version that wants more is refused.
+    let needed = package_needs(dir, name)
+    // Somebody may have changed the file while git was at work.
+    let now = match fs.read_text(file) {
+        .ok(text) => text
+        .err(e) => fatal(reason(e))
+    }
+    let at = line_at(now, head + line) ?? fatal("squid.toml changed meanwhile, so it stays as it is; look at what it says about ${name}")
+    let .some(needs) = needed else {
+        eprint("${name} has mistakes, so squid.toml allows it nothing yet; `squidc check` in its folder shows them")
+        return
+    }
+    let rest = now[at + head.len() + line.len()..]
+    ensure(fs.write_text(file, "${now[..at + head.len()]}${name} = ${value[..value.len() - 2]}, effects = [${needs.list}] }\n${rest}"))
+    eprint("${name} may use ${if needs.shown == "" { "no effects" } else { needs.shown }}, as squid.toml now says")
+    if needs.believed { eprint("it has code that the compiler cannot check, `trusted` or in C; read it, then add `trusted = true` to that line") }
+}
+
+/// Where `lines` stands in `text`, from the start of a line on: not in a comment.
+fn line_at(text: str, lines: str) -> Option(i64) {
+    let from = 0
+    while let .some(i) = text[from..].find(lines) {
+        let at = from + i
+        if at == 0 || text.byte(at - 1) == '\n' { return .some(at) }
+        // A line does not start inside of a character.
+        from = at + (text[at..].find("\n") ?? 0) + 1
+    }
+    .none
+}
+
+struct Needs { list: str, shown: str, believed: bool }
+
+/// The effects of all functions in the package `name` of the project in `dir`, whichever of its files is imported.
+fn package_needs(dir: str, name: str) !alloc !fs !panic !proc -> Option(Needs) {
+    let all = project.init(cache_dir())
+    let _ = all.open_package(dir, .none)
+    let dep = all.manifests[1].dep(name)?
+    let base = if let .some(x) = dep.path { project.join(dir, x) } else { all.git_dir(dep)? }
+    let p = project.init(cache_dir())
+    let pkg = p.open_package(base, .none)
+    // Which commit of the packages that it needs is for the program to say.
+    p.lock = all.lock
+    let m = p.manifests[pkg]
+    p.root = p.load(project.join(base, m.lib), pkg) ?? 0
+    load_all(mut p, pkg, project.join(base, "src"), project.join(base, m.entry))
+    if p.root == 0 {
+        if p.modules.len() < 2 { return .none }
+        p.root = 1
+    }
+    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
+    p.diags = diag.Diags {}
+    p.modules = []
+    if s.diags.errors == 0 { s.run() }
+    if s.diags.errors > 0 { return .none }
+    let e = 0
+    let believed = false
+    for f in s.fns {
+        if s.modules[f.module].package != pkg { continue }
+        e = e | f.effects
+        if f.is_extern || f.f.is_trusted { believed = true }
+    }
+    let list: Vec(str) = []
+    for i, n in types.EFFECTS { if e & (1 << i) != 0 { list.push("\"${n}\"") } }
+    .some(Needs { list: list.join(", "), shown: sema.show_effects(e), believed })
 }
 
 fn next_value(args: Vec(str), mut i: i64) !alloc !io !proc -> str {
@@ -664,6 +741,8 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
             "--check" => { self.check = true }
             "--sanitize=thread" => { self.thread_sanitize = true }
             "--sanitize" => { self.sanitize = true }
+            "--confined" => { self.confined = true }
+            "--unconfined" => { self.unconfined = true }
             "-o" => { self.out = .some(next_value(args, mut i)) }
             "--path" => { self.dep_path = .some(next_value(args, mut i)) }
             "--git" => { self.dep_git = .some(next_value(args, mut i)) }
@@ -694,6 +773,7 @@ fn main() !alloc !fs !io !panic !proc !thread {
     app.flags(args[1..])
     if app.thread_sanitize && app.target.is_wasm() { fatal("--sanitize=thread requires a native target (no threads in WebAssembly)") }
     if app.thread_sanitize && app.sanitize { fatal("choose either --sanitize or --sanitize=thread") }
+    if app.confined && (app.unconfined || app.thread_sanitize || app.sanitize) { fatal("--confined does not go with --unconfined or --sanitize") }
     if cmd == "fmt" { return app.cmd_fmt() }
     if cmd == "guide" { return stdout(library.GUIDE, "BrokenPipe") }
     if cmd == "doc" { return app.cmd_doc() }

@@ -1,4 +1,4 @@
 /// Native C build support for squidc.
 
 /// Builds the C layout emitted by squidc. The first byte distinguishes a path, diagnostics and a driver error.
-pub extern fn compile(cache: str, code: str, flags: Vec(str), libs: Vec(str)) !alloc !fs !proc -> str from "squid"
+pub extern fn compile(cache: str, code: str, flags: Vec(str), libs: Vec(str)) !alloc !fs !proc -> str from "squid:spawn"

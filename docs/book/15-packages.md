@@ -79,13 +79,16 @@ squidc run
 ```
 
 `add` writes a line under `[dependencies]` in the ticket machine's own `squid.toml`. The path is relative to
-that file. A change to the fare in the next folder takes effect on the next run. To give the package room to
-make a list of fares but keep it away from files and the network, edit the line to read as follows.
+that file. A change to the fare in the next folder takes effect on the next run.
 
 ```toml
 [dependencies]
-rates = { path = "../rates", effects = ["alloc"] }
+rates = { path = "../rates", effects = [] }
 ```
+
+The two functions only compute, so the package may do nothing else. `add` looked at what it needs today and wrote that down.
+If a later version of `rates` opens a file, the ticket machine does not compile until you have changed this line.
+To give the package room to make a list of fares, but still no files and no network, write `effects = ["alloc"]`.
 
 ## A particular version
 
@@ -178,7 +181,9 @@ rates = { path = "../rates", trusted = true, effects = ["alloc", "ffi"] }
 ```
 
 The two settings do different jobs. The list allows the declared `!ffi` on `abs`. `trusted = true` says you
-trust the declarations themselves. No list of effects can check what the C code actually does.
+trust the declarations themselves. No list of effects can check what the C code actually does. The kernel can: before
+a program starts, it gives up what its `main` does not mention, and C code cannot get it back. See
+[held to its signature](../confinement.md).
 
 ## Looking at the C
 

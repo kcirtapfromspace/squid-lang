@@ -1784,13 +1784,30 @@ void sq_unlock(SqLock *l) {
 // Threaded programs finish with _exit, bypassing the sanitizer's exit hook.
 const char *__tsan_default_options(void) { return "halt_on_error=1"; }
 #endif
+// Constants are never freed. If nobody reads one, the C compiler leaves out the variable, and the sanitizer takes what it held for a leak.
+#if defined(__SANITIZE_ADDRESS__)
+#define SQ_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SQ_ASAN 1
+#endif
+#endif
+#if defined(SQ_ASAN) && defined(__linux__)
+void __lsan_disable(void);
+void __lsan_enable(void);
+static bool sq_no_leaks;
+static void sq_leaks_ignored(bool on) {
+    if (on != sq_no_leaks) (on ? __lsan_disable : __lsan_enable)();
+    sq_no_leaks = on;
+}
+#else
+#define sq_leaks_ignored(on) ((void)0)
+#endif
 #ifdef SQ_LEAKS
 static int64_t sq_live_before;
-/// This counts blocks itself, and constants are never freed.
-const char *__asan_default_options(void) { return "detect_leaks=0"; }
-static void sq_leaks_from_here(void) { sq_live_before = sq_live; }
+static void sq_leaks_from_here(void) { sq_leaks_ignored(false); sq_live_before = sq_live; }
 #else
-static void sq_leaks_from_here(void) {}
+static void sq_leaks_from_here(void) { sq_leaks_ignored(false); }
 #endif
 /// Text that did not get out is a failure, also when it was lost long ago.
 static int sq_flush(int code) { return (fflush(stdout) || ferror(stdout)) && code == 0 ? 1 : code; }
@@ -1939,6 +1956,7 @@ void sq_start(int argc, char **argv) {
     struct sigaction sa = {.sa_sigaction = sq_on_fault, .sa_flags = SA_ONSTACK | SA_SIGINFO};
     sigaction(SIGSEGV, &sa, 0);
     sigaction(SIGBUS, &sa, 0);
+    sq_leaks_ignored(true);
 }
 void sq_test_fail(SqStr msg) {
     fprintf(stderr, "%s: error: %.*s\n", sq_failed_at->at, (int)msg.len, msg.ptr);

@@ -46,6 +46,7 @@ pub fn generate(s: *Sema, options: Options) Output {
         "\n// functions\n", g.protos.items,    "\n",                                g.sites.items,
         g.descs.items,      "\n// bodies\n",   g.bodies.items,
     }) |part| out.appendSlice(s.arena, part) catch oom();
+    if (options.target == .native) g.put(&out, "const uint32_t sq_may = {d};\n", .{g.may(options.tests)});
     if (options.target == .native) g.put(&out, "const SqTraceName sq_trace_names[] = {{\n{s}    {{0, 0}}\n}};\n", .{g.trace_names.items});
     return .{ .code = out.items, .libs = g.libs.keys(), .names = g.names };
 }
@@ -80,6 +81,11 @@ const Gen = struct {
     consts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     const_order: std.ArrayList(u32) = .empty,
     libs: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The program calls C that is not ours, or can start other programs: for `may`.
+    foreign: bool = false,
+    spawns: bool = false,
+    /// It has a `trusted fn` of its own or of a package, whose effects nobody checked.
+    believed: bool = false,
     lines: bool,
     trace_names: Buf = .empty,
     names: std.StringHashMapUnmanaged(Name) = .empty,
@@ -743,6 +749,7 @@ const Gen = struct {
             const in = g.s.insts.items[id];
             const b = in.body orelse continue;
             const f = g.s.fns.items[in.fn_];
+            if (f.f.trusted and f.module != 0 and !std.mem.startsWith(u8, g.s.modules[f.module].name, "std/")) g.believed = true;
             // Keep the Squid entry point visible even when everything else inlines.
             const apart = if (g.s.target != .native) "" else if (g.s.main == in.fn_) "SQ_ENTRY " else g.mine(b);
             // Core's assert, unwrap and expect already blame their caller via sq_site.
@@ -810,7 +817,7 @@ const Gen = struct {
             const id = s.inst(s.main.?, &.{});
             const name = g.function(id);
             const ret = s.fns.items[s.main.?].ret;
-            g.put(&main, "int main(int argc, char **argv) {{\n    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n", .{});
+            g.put(&main, "int main(int argc, char **argv) {{\n{s}    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n", .{if (o.target == .native) "    sq_confine();\n" else ""});
             if (ret == .i64) {
                 g.put(&main, "    int64_t r = {s}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n", .{name});
             } else if (s.adtOf(ret)) |a| {
@@ -843,6 +850,31 @@ const Gen = struct {
         }
         g.put(&g.protos, "static void init_constants(void);\n", .{});
         g.put(&g.bodies, "static void init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
+    }
+
+    /// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for arguments and the environment,
+    /// so whether it can start programs follows from what is in it; of C that is not ours nobody knows, so there `!proc` decides.
+    fn may(g: *Gen, tests: bool) u32 {
+        const everything = 1 | 2 | 4 | 8 | 16 | 32;
+        const m = g.s.main orelse return everything;
+        if (tests) return everything;
+        const e = g.s.fns.items[m].effects;
+        const has = struct {
+            fn has(all: types.Effects, name: []const u8) bool {
+                return all & types.effect(name).? != 0;
+            }
+        }.has;
+        const net = has(e, "net");
+        const proc = has(e, "proc");
+        const c = g.foreign or g.believed or g.libs.count() > 0 or g.uses(&.{ "std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip" });
+        const local = net and (g.foreign or g.uses(&.{"std/postgres"}));
+        return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and (g.spawns or g.foreign))) << 2 |
+            @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5;
+    }
+
+    fn uses(g: *Gen, names: []const []const u8) bool {
+        for (g.s.modules) |m| for (names) |n| if (std.mem.eql(u8, m.name, n)) return true;
+        return false;
     }
 
     fn webProgram(g: *Gen, out: *Buf) void {
@@ -2713,6 +2745,7 @@ const Fun = struct {
         var out: Buf = .empty;
         if (!std.mem.startsWith(u8, lib, "squid")) {
             // Plain C: text goes as a pointer and a length.
+            g.foreign = true;
             if (!std.mem.eql(u8, lib, "c") and lib.len > 0) g.libs.put(g.a, lib, {}) catch oom();
             const list = f.arguments(args);
             var ps: Buf = .empty;
@@ -2733,6 +2766,7 @@ const Fun = struct {
             if (g.once(g.fmt("extern {s}", .{info.name}))) g.put(&g.protos, "extern {s} x_{s}({s}) __asm__(SQ_SYMBOL({s}));\n", .{ g.retType(n.ty), info.name, if (ps.items.len == 0) "void" else ps.items, info.name });
             return f.result(n, g.fmt("x_{s}({s})", .{ info.name, out.items }));
         }
+        if (std.mem.indexOf(u8, lib, ":spawn") != null) g.spawns = true;
         if (std.mem.eql(u8, lib, "squid:tls")) g.libs.put(g.a, "curl", {}) catch oom();
         // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
         const moves = std.mem.indexOf(u8, lib, ":move") != null;

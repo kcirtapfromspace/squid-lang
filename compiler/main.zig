@@ -27,6 +27,7 @@ const usage =
     \\  squidc test [PATH]            run the tests              --filter TEXT, --samples N, --seed HEX, --json
     \\  squidc prove [PATH]           what can never go wrong    --all, --filter TEXT, --json
     \\  squidc build [PATH] [-o OUT]  an optimised program       in build/ without -o; --emit-c; --target wasm|web
+    \\                                  --confined: stop where the system cannot hold it to what `main` says; --unconfined
     \\    run, test, build              --sanitize (address, undefined, leaks) or --sanitize=thread (native)
     \\  squidc profile [PATH] [-- ARGS]  where the time goes     --folded FILE for a flame graph viewer; --json
     \\  squidc fmt [PATHS]            lay the code out           --check only says which files differ
@@ -59,6 +60,9 @@ const App = struct {
     names: std.StringHashMapUnmanaged(codegen.Name) = .empty,
     thread_sanitize: bool = false,
     sanitize: bool = false,
+    /// `--confined`: it stops where the kernel cannot hold it to what `main` says. `--unconfined`: nobody holds it.
+    confined: bool = false,
+    unconfined: bool = false,
     target: types.Target = .native,
     dep_path: ?[]const u8 = null,
     dep_git: ?[]const u8 = null,
@@ -119,14 +123,17 @@ const App = struct {
         if (p.root == 0 and app.diags.errors == 0) fatal("the project has neither {s} nor {s}", .{ m.entry, m.lib });
         if (!tests) return;
         // Files that only tests use.
-        for ([_][]const u8{ "src", "tests" }) |sub| {
-            var d = Io.Dir.cwd().openDir(app.io, p.join(&.{ dir, sub }), .{ .iterate = true }) catch continue;
-            defer d.close(app.io);
-            var w = try d.walk(app.a);
-            while (try w.next(app.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq")) {
-                _ = try p.load(p.join(&.{ dir, sub, e.path }), pkg);
-            };
-        }
+        for ([_][]const u8{ "src", "tests" }) |sub| try app.loadAll(p, pkg, p.join(&.{ dir, sub }), "");
+    }
+
+    fn loadAll(app: *App, p: *project.Project, pkg: u32, dir: []const u8, but: []const u8) !void {
+        var d = Io.Dir.cwd().openDir(app.io, dir, .{ .iterate = true }) catch return;
+        defer d.close(app.io);
+        var w = try d.walk(app.a);
+        while (try w.next(app.io)) |e| if (e.kind == .file and std.mem.endsWith(u8, e.basename, ".sq")) {
+            const file = p.join(&.{ dir, e.path });
+            if (!std.mem.eql(u8, file, but)) _ = try p.load(file, pkg);
+        };
     }
 
     fn writeJson(app: *App, w: *Io.Writer) !void {
@@ -162,6 +169,7 @@ const App = struct {
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.trace_c));
         try c.appendSlice(app.a, noInclude(project.runtime_c));
         if (options.lines) try c.appendSlice(app.a, noInclude(project.profile_c));
+        if (options.target == .native) try c.appendSlice(app.a, noInclude(project.confine_c));
         try c.appendSlice(app.a, "\n// native modules\n");
         const runtime_end = c.items.len;
         for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
@@ -257,6 +265,9 @@ const App = struct {
             if (app.thread_sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_TSAN", "-fsanitize=thread" });
             if (app.sanitize) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_LEAKS", "-fsanitize=address,undefined", "-fno-sanitize-recover=all" });
             if (options.lines) try argv.appendSlice(app.a, &.{ "-g", "-DSQ_PROFILE", "-fno-optimize-sibling-calls" });
+            // The sanitizers and the profiler open files and start programs themselves.
+            if (app.unconfined or options.lines or app.sanitize or app.thread_sanitize) try argv.append(app.a, "-DSQ_UNCONFINED");
+            if (app.confined) try argv.append(app.a, "-DSQ_CONFINED");
         }
         if (app.env.get("SQUID_CFLAGS")) |x| {
             var it = std.mem.tokenizeScalar(u8, x, ' ');
@@ -499,7 +510,9 @@ const App = struct {
             const out = app.out orelse f.p.diags.print("{s}.c", .{base});
             app.checkOutput(out);
             const c = try app.cCode(f.p, f.s, .{ .target = app.target });
-            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = c.code }) catch |e| app.cannotWrite(out, e);
+            // Whoever compiles it does not know what was asked for here.
+            const held = if (app.target.isWasm()) "" else if (app.confined) "#define SQ_CONFINED 1\n" else if (app.unconfined) "#define SQ_UNCONFINED 1\n" else "";
+            Io.Dir.cwd().writeFile(app.io, .{ .sub_path = out, .data = f.p.diags.print("{s}{s}", .{ held, c.code }) }) catch |e| app.cannotWrite(out, e);
             return;
         }
         const out = app.out orelse if (m.name.len > 0) blk: {
@@ -834,7 +847,9 @@ const App = struct {
             }
         }
         try app.report();
-        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = p.join(&.{ dir, "squid.lock" }), .data = lines.items });
+        const lock = p.join(&.{ dir, "squid.lock" });
+        // Nothing from git: nothing to pin.
+        if (std.mem.count(u8, lines.items, "\n") > 1 or p.exists(lock)) try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = lock, .data = lines.items });
     }
 
     fn cmdAdd(app: *App) !void {
@@ -848,18 +863,69 @@ const App = struct {
             if (!p.exists(p.join(&.{ p.cwd, x, "squid.toml" }))) fatal("there is no package in {s}", .{x});
             break :blk p.diags.print("{{ path = \"{s}\" }}", .{try std.fs.path.relative(app.a, p.cwd, null, dir, p.join(&.{ p.cwd, x }))});
         } else if (app.dep_git) |x| p.diags.print("{{ git = \"{s}\", rev = \"{s}\" }}", .{ x, app.dep_rev orelse fatal("say which version: `--rev TAG`", .{}) }) else fatal("say where it is: `--path DIR`, or `--git URL --rev TAG`", .{});
-        const line = p.diags.print("{s} = {s}\n", .{ name, value });
+        // Nothing is allowed until we know what the package needs, even if we never get that far.
+        const line = p.diags.print("{s} = {s}, effects = [] }}\n", .{ name, value[0 .. value.len - 2] });
         var failure: @import("manifest.zig").Failure = .{};
         const m = @import("manifest.zig").parse(app.a, old, &failure) catch fatal("squid.toml, line {d}: {s}", .{ failure.line, failure.message });
         if (m.dep(name) != null) fatal("`{s}` is already in squid.toml", .{name});
         const head = "[dependencies]\n";
-        const new = if (std.mem.indexOf(u8, old, head)) |i|
+        const new = if (lineAt(old, head)) |i|
             p.diags.print("{s}{s}{s}", .{ old[0 .. i + head.len], line, old[i + head.len ..] })
         else
             p.diags.print("{s}\n\n{s}{s}", .{ std.mem.trimEnd(u8, old, "\n"), head, line });
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = new });
         app.path = null;
-        if (app.dep_git != null) try app.cmdFetch();
+        // The package may need others from git, wherever it is itself.
+        try app.cmdFetch();
+        // What the package needs today is what it may do from now on. A later version that wants more is refused.
+        const needed = try app.needs(dir, name);
+        // Somebody may have changed the file while git was at work.
+        const now = try Io.Dir.cwd().readFileAlloc(app.io, file, app.a, .limited(1 << 20));
+        const at = lineAt(now, p.diags.print("{s}{s}", .{ head, line })) orelse fatal("squid.toml changed meanwhile, so it stays as it is; look at what it says about {s}", .{name});
+        const effects = needed orelse return std.debug.print("{s} has mistakes, so squid.toml allows it nothing yet; `squidc check` in its folder shows them\n", .{name});
+        const limited = p.diags.print("{s}{s} = {s}, effects = [{s}] }}\n{s}", .{ now[0 .. at + head.len], name, value[0 .. value.len - 2], effects.list, now[at + head.len + line.len ..] });
+        try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = limited });
+        std.debug.print("{s} may use {s}, as squid.toml now says\n", .{ name, if (effects.shown.len > 0) effects.shown else "no effects" });
+        if (effects.believed) std.debug.print("it has code that the compiler cannot check, `trusted` or in C; read it, then add `trusted = true` to that line\n", .{});
+    }
+
+    /// Where `lines` stands in `text`, from the start of a line on: not in a comment.
+    fn lineAt(text: []const u8, lines: []const u8) ?usize {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, lines)) |i| : (from = i + 1) if (i == 0 or text[i - 1] == '\n') return i;
+        return null;
+    }
+
+    /// The effects of all functions in the package `name` of the project in `dir`, whichever of its files is imported.
+    fn needs(app: *App, dir: []const u8, name: []const u8) !?struct { list: []const u8, shown: []const u8, believed: bool } {
+        const all = try app.a.create(project.Project);
+        all.* = try .init(app.a, app.io, &app.diags, app.cacheDir());
+        _ = try all.openPackage(dir, null);
+        const dep = all.manifests.items[1].dep(name) orelse return null;
+        const base = if (dep.path) |x| all.join(&.{ dir, x }) else all.gitDir(dep) orelse return null;
+        var diags: diag.Diags = .{ .arena = app.a };
+        const p = try app.a.create(project.Project);
+        p.* = try .init(app.a, app.io, &diags, app.cacheDir());
+        const pkg = try p.openPackage(base, null);
+        // Which commit of the packages that it needs is for the program to say.
+        p.lock = all.lock;
+        const m = p.manifests.items[pkg];
+        p.root = try p.load(p.join(&.{ base, m.lib }), pkg) orelse 0;
+        try app.loadAll(p, pkg, p.join(&.{ base, "src" }), p.join(&.{ base, m.entry }));
+        if (p.root == 0) p.root = if (p.modules.items.len > 1) 1 else return null;
+        const s = try app.a.create(sema.Sema);
+        s.* = try .init(app.a, &diags, p.packages.items, p.modules.items, p.root);
+        if (diags.errors == 0) try s.run();
+        if (diags.errors > 0) return null;
+        var e: types.Effects = 0;
+        var believed = false;
+        for (s.fns.items) |f| if (s.modules[f.module].package == pkg) {
+            e |= f.effects;
+            believed = believed or f.is_extern or f.f.trusted;
+        };
+        var list: std.ArrayList([]const u8) = .empty;
+        for (types.effect_names) |n| if (e & types.effect(n).? != 0) try list.append(app.a, diags.print("\"{s}\"", .{n}));
+        return .{ .list = try std.mem.join(app.a, ", ", list.items), .shown = s.showEffects(e), .believed = believed };
     }
 
     fn cmdDoc(app: *App) !void {
@@ -919,6 +985,8 @@ const App = struct {
             else if (std.mem.eql(u8, x, "--check")) app.check = true //
             else if (std.mem.eql(u8, x, "--sanitize=thread")) app.thread_sanitize = true //
             else if (std.mem.eql(u8, x, "--sanitize")) app.sanitize = true //
+            else if (std.mem.eql(u8, x, "--confined")) app.confined = true //
+            else if (std.mem.eql(u8, x, "--unconfined")) app.unconfined = true //
             else if (std.mem.eql(u8, x, "-o")) app.out = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--path")) app.dep_path = next.get(args, &i) //
             else if (std.mem.eql(u8, x, "--git")) app.dep_git = next.get(args, &i) //
@@ -965,6 +1033,7 @@ fn run(init: std.process.Init) !void {
     app.flags(@ptrCast(args[2..]));
     if (app.thread_sanitize and app.target.isWasm()) App.fatal("--sanitize=thread requires a native target (no threads in WebAssembly)", .{});
     if (app.thread_sanitize and app.sanitize) App.fatal("choose either --sanitize or --sanitize=thread", .{});
+    if (app.confined and (app.unconfined or app.thread_sanitize or app.sanitize)) App.fatal("--confined does not go with --unconfined or --sanitize", .{});
     const is = struct {
         fn f(x: []const u8, y: []const u8) bool {
             return std.mem.eql(u8, x, y);

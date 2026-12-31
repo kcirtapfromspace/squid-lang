@@ -1,7 +1,7 @@
 # Trials
 
-Four parts are measured: [speed](speed/README.md) with [a set that nobody tuned for](heldout/README.md), [compression](compression/README.md), [safety](safety/README.md) and
-[security](security/README.md). A fifth, [coding models](agents/README.md), is a design that nobody has run.
+Five parts are measured: [speed](speed/README.md) with two sets that nobody had tuned for, [one](heldout/README.md) and [another](heldout2/README.md), [compression](compression/README.md), [safety](safety/README.md),
+[security](security/README.md) and [a package that turns hostile](supply/README.md). A sixth, [coding models](agents/README.md), is a design that nobody has run.
 
 See the [speed and compression trial notes](TRIAL.md) for the rule critique, setup, input checks and profiles. Run `python3 evals/fetch.py` and inspect the downloaded sources before starting the trials.
 
@@ -20,7 +20,8 @@ Rust, in `bench/`.
 | Speed is near Rust's, and far from an interpreter's | the geometric mean over `speed/` is more than 1.5 times that of safe Rust with overflow checks | holds: [0.83](speed/README.md), or 0.93 without the two rows that flatter us. On [twelve programs that nobody had tuned for](heldout/README.md) it was 1.21 when they were first run |
 | Compression in the library is correct and usable | a file does not come back, a reference program cannot read what we wrote or we cannot read what it wrote, or we are more than 5 times slower than the reference | holds: [every file](compression/README.md), at worst 3.7 times the time |
 | Input from outside cannot stop a program or make it do endless work | a case in `security/` traps, hangs, or takes memory out of proportion | holds for [26 attacks](security/README.md), after one repair |
-| A dependency cannot do in secret what its signature does not say | a package in `security/supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so | holds in one case, `safety/helper-with-a-secret.md` |
+| A dependency cannot do in secret what its signature does not say | a package in `supply/` reads a file or opens a connection, and the program that uses it still compiles without saying so | holds for [code in Squid](supply/README.md) |
+| A program cannot do what its `main` does not say, not even through C | a secret arrives in the rows of `report` in `supply/`, or an attempt in `tests/confine.py` works | holds on Linux; on a Mac **not for code that a library runs when it is loaded** |
 
 **Where Squid was not safe.** On 30 December 2026 we found that `?` on an `Option` or `Result` lying inside its own type
 (`enum E { more(Option(E)) }`) took the value out of a block that others still held: a use after free, in safe code, by a fault in the compiler.

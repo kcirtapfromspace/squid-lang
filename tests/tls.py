@@ -9,6 +9,7 @@ import time
 
 SQUIDC = os.environ.get("SQUIDC", "zig-out/bin/squidc")
 CLIENT = r'''
+import "std/fs"
 import "std/net"
 import "std/task"
 import "std/env"
@@ -20,10 +21,10 @@ fn main() -> Result(unit) {
     let mode = args[0]
     let port = args[1].to_i64().unwrap()
     let host = "127.0.0.1"
-    let tls = net.Tls { ca_file: args[2], server_name: "server.test" }
+    let tls = net.Tls { ca: fs.read_text(args[2])?, server_name: "server.test" }
     if mode == "line" { tls.server_name = "" }
     if mode == "wrong" { tls.server_name = "wrong.test" }
-    if mode == "unknown" { tls.ca_file = "" }
+    if mode == "unknown" { tls.ca = "" }
     if mode == "smtp" {
         let auth = mail.Credentials { user: "u", password: "p" }
         mail.send(mail.Options { host, port, credentials: .some(auth), tls: .some(tls) }, mail.Message { from: "a@b", to: ["c@d"], text: "hello" })?

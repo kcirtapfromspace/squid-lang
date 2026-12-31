@@ -31,8 +31,9 @@ pub fn connect(host: str, port: i64, timeout: f64) !net !alloc -> Result(Conn, N
 }
 
 /// Empty fields use the system authorities and the host passed to connect_tls.
+/// ca holds certificates (PEM) of the authorities to believe in place of the system's: `fs.read_text("ca.pem")?`.
 /// server_name overrides the name for SNI and certificate verification, leaving the address alone.
-pub struct Tls { ca_file: str = "", server_name: str = "" }
+pub struct Tls { ca: str = "", server_name: str = "" }
 
 extern fn _tls(host: str, port: i64, timeout: f64, ca: str, server: str, mut code: i64, mut peer: str, mut error: str) !net !alloc -> handle from "squid:tls"
 
@@ -42,7 +43,7 @@ pub fn connect_tls(host: str, port: i64, timeout: f64, tls: Tls) !net !alloc -> 
     let code = 0
     let peer = ""
     let message = ""
-    let h = _tls(host, port, timeout, tls.ca_file, tls.server_name, mut code, mut peer, mut message)
+    let h = _tls(host, port, timeout, tls.ca, tls.server_name, mut code, mut peer, mut message)
     if code != 0 { return .err(_failure("connect TLS", code)) }
     if !message.is_empty() { return .err(NetError { doing: "connect TLS", kind: 0, message }) }
     .ok(Conn { _h: h, _peer: peer })

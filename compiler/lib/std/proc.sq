@@ -22,8 +22,8 @@ pub struct ProcError { program: str, message: str, timed_out: bool = false }
 /// A diagnostic including the program name.
 pub fn ProcError.show(self: ProcError) !alloc -> str { "cannot run ${self.program}: ${self.message}" }
 
-extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, lines: bool, callback: fn(str, mut str) !any -> bool, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid"
-extern fn _replace(argv: Vec(str)) !proc -> i32 from "squid"
+extern fn _run(argv: Vec(str), vars: Vec(str), change: bool, dir: str, input: str, timeout: f64, lines: bool, callback: fn(str, mut str) !any -> bool, mut code: i64, mut out: Vec(u8), mut err: Vec(u8)) !proc !alloc -> i32 from "squid:spawn"
+extern fn _replace(argv: Vec(str)) !proc -> i32 from "squid:spawn"
 extern fn _reason(code: i32) !alloc -> str from "squid"
 extern fn _timeout(code: i32) -> bool from "squid"
 
@@ -69,7 +69,7 @@ fn Command.variables(self) !alloc -> Result(Vec(str), ProcError) {
 /// The signal is zero for an ordinary exit, even for codes above 128.
 pub struct Status { code: i64, signal: i64 }
 
-extern fn _attach(argv: Vec(str), vars: Vec(str), change: bool, dir: str, filter: bool, f: fn(Vec(u8)) !any -> Vec(u8), mut code: i64, mut signal: i64) !proc !io !alloc -> i32 from "squid"
+extern fn _attach(argv: Vec(str), vars: Vec(str), change: bool, dir: str, filter: bool, f: fn(Vec(u8)) !any -> Vec(u8), mut code: i64, mut signal: i64) !proc !io !alloc -> i32 from "squid:spawn"
 
 /// Runs on this terminal, forwarding SIGTERM, SIGHUP and SIGINT (unless already in
 /// the foreground together). Inherits standard input, output and error.

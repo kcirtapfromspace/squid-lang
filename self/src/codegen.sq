@@ -46,6 +46,7 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
         + g.descs
         + "\n// bodies\n"
         + g.bodies
+    if options.target == .native { code += "const uint32_t sq_may = ${g.may(options.tests)};\n" }
     if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
     let names = g.names
@@ -78,6 +79,11 @@ struct Gen {
     const_list: Vec(i64) = []
     const_order: Vec(i64) = []
     libs: HashSet(str) = HashSet.new()
+    /// The program calls C that is not ours, or can start other programs: for `may`.
+    foreign: bool = false
+    spawns: bool = false
+    /// It has a `trusted fn` of its own or of a package, whose effects nobody checked.
+    believed: bool = false
     lines: bool = false
     trace_names: str = ""
     names: HashMap(str, Name) = HashMap.new()
@@ -875,11 +881,29 @@ fn Gen.order(mut self, id: i64, mut seen: HashSet(i64)) !alloc !panic {
     self.const_order.push(id)
 }
 
+/// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for arguments and the environment,
+/// so whether it can start programs follows from what is in it; of C that is not ours nobody knows, so there `!proc` decides.
+fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
+    let everything = 1 | 2 | 4 | 8 | 16 | 32
+    let .some(m) = self.s.main else { return everything }
+    if tests { return everything }
+    let e = self.s.fns[m].effects
+    let has = |name: str| e & types.effect(name).unwrap() != 0
+    let net = has("net")
+    let started = has("proc")
+    let c = self.foreign || self.believed || self.libs.len() > 0 || self.s.modules.any(|x| ["std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip"].contains(x.name))
+    let local = net && (self.foreign || self.s.modules.any(|x| x.name == "std/postgres"))
+    let out = 0
+    for bit, on in [has("fs") || has("db"), net, started && (self.spawns || self.foreign), local, started, c] { if on { out += 1 << bit } }
+    out
+}
+
 fn Gen.drain(mut self) !alloc !panic {
     while let .some(id) = self.queue.pop() {
         let inst = self.s.insts[id]
         let .some(b) = inst.body else { continue }
         let f = self.s.fns[inst.func]
+        if f.f.is_trusted && f.module != 0 && !self.s.modules[f.module].name.starts_with("std/") { self.believed = true }
         let noreturn = if f.ret == types.NEVER { "_Noreturn " } else { "" }
         let rc = self.ret_type(b.ret)
         let sym = self.symbol(id)
@@ -961,7 +985,8 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
         let id = self.s.inst(main_fn, [])
         let name = self.function(id)
         let ret = self.s.fns[main_fn].ret
-        main += "int main(int argc, char **argv) {\n    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n"
+        let confine = if o.target == .native { "    sq_confine();\n" } else { "" }
+        main += "int main(int argc, char **argv) {\n${confine}    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n"
         if ret == types.I64 {
             main += "    int64_t r = ${name}();\n    return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);\n"
         } else if let .some(a) = self.s.adt_of(ret) {
@@ -3437,6 +3462,7 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     let out = ""
     if !lib.starts_with("squid") {
         // Plain C: text goes as a pointer and a length.
+        g.foreign = true
         if lib != "c" && !lib.is_empty() { g.libs.insert(lib) }
         let list = self.arguments(mut g, args)
         let ps = ""
@@ -3461,6 +3487,7 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         }
         return self.result(mut g, n, "x_${info.name}(${out})")
     }
+    if lib.contains(":spawn") { g.spawns = true }
     if lib == "squid:tls" { g.libs.insert("curl") }
     // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
     let moves = lib.contains(":move")

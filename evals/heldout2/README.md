@@ -1,6 +1,42 @@
-# Second held-out suite
+# Twelve more programs that nobody tuned for
 
-Each program takes one positive size, generates deterministic input and prints a decimal checksum. Sizes are estimates by work count. Run `python3 run.py` to build, compare outputs and benchmark with the repository's zig-out/bin/squidc.
+The [first twelve](../heldout/README.md) are not blind any more: we saw where they were slow and worked on it. So here are others. Codex chose and wrote them from the
+guide alone, was not to look at the compiler or at what we had measured, and was not to time them. They were committed before anybody ran them against a clock. The rules are the same: the plain form
+in both languages, the same algorithm, safe code, no packages; Rust with `-O` and overflow checks.
+
+    python3 evals/heldout2/run.py --rounds 10 --json out.json
+
+## The first run counts
+
+Milliseconds, medians of ten rounds, 30 December 2026, Apple M5 Max, with the compiler that was public then (1dd14bd). [All samples](../results/heldout2-blind.json).
+
+|  | Squid | Rust | Squid / Rust |
+|---|---|---|---|
+| prefixes | 97.3 | 36.1 | 2.70 |
+| limiter | 32.7 | 27.1 | 1.21 |
+| runs | 39.4 | 36.9 | 1.07 |
+| folders | 35.2 | 33.5 | 1.05 |
+| replicas | 33.7 | 33.2 | 1.01 |
+| packets | 25.4 | 25.1 | 1.01 |
+| trials | 39.6 | 39.1 | 1.01 |
+| ledger | 22.8 | 23.6 | 0.97 |
+| filter | 74.3 | 78.1 | 0.95 |
+| heat | 105 | 113 | 0.93 |
+| paths | 106 | 114 | 0.93 |
+| catalog | 43.1 | 48.6 | 0.89 |
+
+Geometric mean 1.08
+
+On the first twelve the mean was 1.19 before we had looked at them. These are other programs, so the two numbers do not prove that the work in between
+carried over, but they do not speak against it.
+
+- **`prefixes` takes 2.7 times as long**, and that is no matter of tuning. Each node of its tree has two links. Rust keeps them inside the node, `[usize; 2]`. Squid has no arrays of fixed size, so
+  they are a `Vec` somewhere else in memory, for each node. Without this row the mean is 1.00.
+- **`limiter`** looks up a client in a map and puts it back, so it searches twice, in both languages. Why ours is slower we have not looked into.
+- Whoever wrote them wrote down what was awkward: no way to change an entry of a map or make it, many conversions between `u8` and `i64`, no array of two, no swap of two variables, and a search
+  for where `args` lives and which effect it has (`!proc`, of all things).
+
+## What they do
 
 | Program | Work per size unit |
 | --- | --- |

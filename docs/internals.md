@@ -128,6 +128,7 @@ static int32_t sqx_fs__read(SqStr path, SqVec **out);
 - For `fn f<T>(x: T, ...)`, `x` goes as `const void *`, and one `const SqType *` for each type parameter follows
   the arguments. A returned `T` goes out through a first parameter `void *out`.
 - `from "squid:site"` adds a last parameter `const SqSite *site`, for `sq_trap(site, "...")`.
+  `from "squid:spawn"`: it can start another program. A program in which nothing like that can be reached is held even if its `main` says `!proc`.
   `from "squid:move"`: arguments of type `T` are given to you, owned, as `void *`.
 - `T` cannot be made in C out of nothing: hand it back in a `mut out: Vec(T)`.
 
@@ -162,10 +163,21 @@ only `std/task` changes it.
 
 `squidc profile` builds with `-DSQ_PROFILE`, `-g` and `#line` before every line of C, so that the system's
 own `atos` or `addr2line` turns an address into the Squid functions and lines around it, inlined ones too.
+(With Clang on Linux, install LLVM's `llvm-addr2line` as well: GNU's gets lines wrong in what Clang writes.)
 `runtime/profile.c` takes the samples: on a Mac a thread stops each running thread for a moment every
 millisecond, on Linux each thread has a timer that counts its processor time. It follows frame pointers and
 writes the addresses into a file that `profile.zig` reads afterwards, so a program may end in any way.
 `sq_profile_note` counts things other than time; without `SQ_PROFILE` it is nothing.
+
+## Held to its signature
+
+`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in six bits, `sq_may`. `runtime/confine.c`, compiled at the end of each native
+program, makes a seccomp filter and Landlock rules from them, or a sandbox profile on a Mac. What users see is in [confinement.md](confinement.md).
+
+- On Linux with glibc it runs from `.preinit_array`, before the start code of any library. musl ignores that, so there `main` begins with it, and a Mac has nothing like it.
+- What a libc needs to live is found out by trying: after a change run `tests/confine.py` on macOS, with glibc and with musl, and once in a container whose seccomp profile
+  refuses `landlock_*`.
+- `SQ_LAST_CALL` is the newest Linux system call that was looked at. Look at the new ones before you raise it.
 
 ## Native traps
 
@@ -253,6 +265,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `regex.py` | random patterns and texts, against Python's `re` |
 | `cli.py` `lsp.py` | every command and exit code; the language server's answers |
 | `self.py` | the compiler in Squid against the one in Zig, and against itself |
+| `confine.py` | a hostile C library in programs that say little, and what it still can do |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |

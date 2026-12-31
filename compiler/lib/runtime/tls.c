@@ -25,7 +25,8 @@ static CURLcode tls_send(CURL *c, const void *p, size_t len, size_t *n) {
 }
 
 // CONNECT_ONLY performs the handshake. A route connects directly to a separate TCP destination.
-static CURL *tls_connect(const char *u, int ms, SqStr ca_file, struct curl_slist *route, int *fd, SqStr *err) {
+/// `ca` is text, not a path: whoever reads a file says `!fs`.
+static CURL *tls_connect(const char *u, int ms, SqStr ca, struct curl_slist *route, int *fd, SqStr *err) {
     CURLcode rc = tls_start();
     if (rc) {
         tls_error(err, curl_easy_strerror(rc));
@@ -36,15 +37,12 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca_file, struct curl_slist
         return NULL;
     }
 
-    char *ca = ca_file.len ? sq_cstr(ca_file) : NULL;
-    if (!u || (ca_file.len && !ca)) {
-        free(ca);
-        tls_error(err, "invalid URL or CA path");
+    if (!u) {
+        tls_error(err, "invalid URL");
         return NULL;
     }
     CURL *c = curl_easy_init();
     if (!c) {
-        free(ca);
         tls_error(err, "could not initialize TLS");
         return NULL;
     }
@@ -74,7 +72,15 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca_file, struct curl_slist
         TLS_SET(CONNECTTIMEOUT_MS, (long)ms);
         TLS_SET(TIMEOUT_MS, (long)ms);
     }
-    if (ca) TLS_SET(CAINFO, ca);
+    if (ca.len) {
+#if LIBCURL_VERSION_NUM >= 0x074d00
+        const struct curl_blob blob = {(void *)ca.ptr, (size_t)ca.len, CURL_BLOB_COPY};
+        TLS_SET(CAINFO_BLOB, &blob);
+#else
+        rc = CURLE_NOT_BUILT_IN;
+        goto fail;
+#endif
+    }
 #undef TLS_SET
     rc = curl_easy_perform(c);
     if (rc) goto fail;
@@ -86,13 +92,11 @@ static CURL *tls_connect(const char *u, int ms, SqStr ca_file, struct curl_slist
     }
     int one = 1;
     setsockopt((int)sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    free(ca);
     *fd = (int)sock;
     return c;
 fail:
     tls_error(err, curl_easy_strerror(rc));
 cleanup:
     curl_easy_cleanup(c);
-    free(ca);
     return NULL;
 }

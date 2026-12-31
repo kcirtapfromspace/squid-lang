@@ -4,7 +4,8 @@ A small compiled language for services and tools. Two ideas carry it:
 
 1. **A signature tells you what a function can do.** `fn load(path: str) !fs !alloc -> Result(Config)`
    reads files and allocates, and nothing else: no network, no clock, no printing. The compiler rejects a
-   function that does more than it says.
+   function that does more than it says. The kernel [holds the finished program to it](docs/confinement.md): if `main` says neither `!net` nor `!proc`, not even a
+   library in C can open a connection.
 2. **Everything is a value.** There are no references, no lifetimes, no garbage collector and no `free`.
    Use after free, double free and data races cannot be written.
 
@@ -88,7 +89,8 @@ squidc doc std/http       # what a module offers
 ## How it holds up
 
 [`evals/`](evals/README.md) tries to show that Squid is not what it says, next to Rust, Zig, Python, Blood and C: speed, 33 mistakes,
-hostile input. Losses stay in: three of the mistakes go unnoticed in Squid too.
+hostile input, a package that turns hostile. Losses stay in: three of the mistakes go unnoticed in Squid too. On twelve programs that
+nobody had tuned for, it takes [1.08 times as long as Rust](evals/heldout2/README.md) with overflow checks; one of them takes 2.7 times.
 
 Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-O` and overflow checks:
 
@@ -119,7 +121,7 @@ function at a time and cannot show "for all" and "there is"; what it leaves open
 ## Documents
 
 [The guide in chapters](docs/book/01-start.md) · [the language on one page](docs/guide.md) ·
-[memory safety](docs/safety.md) · [proofs](docs/proofs.md) · [the design and its reasons](SQUID.md) ·
+[memory safety](docs/safety.md) · [held to its signature](docs/confinement.md) · [proofs](docs/proofs.md) · [where this is going](ROADMAP.md) · [the design and its reasons](SQUID.md) ·
 [inside the compiler](docs/internals.md) · [changes](CHANGELOG.md) · [the design log](docs/duck-log.md)
 
 ## License
