@@ -1,0 +1,140 @@
+//! Makes the moving water of the front page, from the waves to the finished files:
+//!
+//!     squidc build site/film -o film
+//!     ./film sea site/static             the sea, as a film for large and small screens and as a picture
+//!     ./film drop FOLDER                 the splash as particles; takes some minutes
+//!     ./film splash FOLDER site/static   pictures of it, and of a ring
+//!
+//! `./film still 0.3 1280 800 out.ppm` shows one moment of the sea, `./film look FOLDER/0010.bin out.ppm` one of the splash.
+import "std/bytes"
+import "std/env"
+import "std/fs"
+import "std/task"
+import "std/time"
+import "./fluid"
+import "./spray"
+import "./vp8"
+import "./water"
+import "./webm"
+import "./webp"
+
+const RATE = 30
+/// How finely the basin is filled: two particles along each side of a cell.
+const FINE = 2
+/// Moments of the splash, and how wide each of its pictures is.
+const MOMENTS = 40
+const WIDE = 360
+
+fn ppm(w: i64, h: i64, pixels: Vec(u8)) !alloc -> Vec(u8) {
+    let out = "P6\n${w} ${h}\n255\n".bytes()
+    out.extend(pixels)
+    out
+}
+
+fn upto(n: i64) !alloc -> Vec(i64) {
+    let out: Vec(i64) = []
+    for i in 0..n { out.push(i) }
+    out
+}
+
+fn key(w: i64, h: i64, rgb: Vec(u8), quality: i64) !alloc -> Vec(u8) {
+    let e = vp8.encoder(w, h, quality)
+    e.add(vp8.from_rgb(w, h, rgb), true)
+}
+
+struct Film { name: str, w: i64, h: i64, quality: i64 }
+
+/// Computes a few pictures at a time on all cores, and packs them one after the other, since each builds on the one before.
+fn film(f: Film) !alloc !thread -> Vec(u8) {
+    let w = f.w
+    let h = f.h
+    let count = (water.LOOP * RATE.to_f64()).to_i64()
+    let e = vp8.encoder(w, h, f.quality)
+    let frames: Vec(Vec(u8)) = []
+    let at = 0
+    while at < count {
+        let some = upto(min(24, count - at)).map(|i| at + i)
+        for picture in task.map(some, |i| vp8.from_rgb(w, h, water.sea(i.to_f64() / count.to_f64(), 1.0).picture(w, h, 2))) {
+            frames.push(e.add(picture, frames.is_empty()))
+        }
+        at += 24
+    }
+    webm.write(w, h, RATE, frames)
+}
+
+fn particles(file: str) !fs !alloc -> Result(Vec(f64)) {
+    let raw = fs.read(file)?
+    let out: Vec(f64) = []
+    out.reserve(raw.len() / 2)
+    for i in 0..raw.len() / 2 { out.push((raw[i * 2].to_i64() + raw[i * 2 + 1].to_i64() * 256).to_f64() / 512.0) }
+    .ok(out)
+}
+
+/// A picture with transparency. Where nothing is, the colour is that of the nearest rows above, so that no edge shines through.
+fn clear(w: i64, h: i64, p: Vec(f64), quality: i64, steps: f64) !alloc -> Vec(u8) {
+    let rgb: Vec(u8) = []
+    let alpha: Vec(u8) = []
+    let sea = [0.13, 0.55, 0.58]
+    for i in 0..w * h {
+        // Transparency is kept without loss, so it gets few steps, and what hardly covers anything goes.
+        let a = (water.clamp(p[i * 4 + 3], 0.0, 1.0) * steps - 0.1).round() / steps
+        for c in 0..3 { rgb.push(water.shade((p[i * 4 + c] + sea[c] * 0.004) / (a + 0.004))) }
+        alpha.push((a * 255.0 + 0.5).to_i64().to_u8())
+    }
+    webp.with_alpha(key(w, h, rgb, quality), alpha)
+}
+
+fn main() !io !fs !env !alloc !thread !time !panic -> Result(unit) {
+    let start = time.monotonic()
+    let done = |what: str, size: i64| print("${what}: ${size} bytes, ${(time.monotonic() - start).to_fixed(1)} s")
+    match env.args() {
+        ["sea", to] => {
+            for f in [Film { name: "sea.webm", w: 1280, h: 800, quality: 52 }, Film { name: "sea-small.webm", w: 960, h: 600, quality: 56 }] {
+                let made = film(f)
+                fs.write("${to}/${f.name}", made)?
+                done(f.name, made.len())
+            }
+            let still = webp.write(key(1280, 800, water.sea(0.0, 1.0).picture(1280, 800, 2), 34))
+            fs.write(to + "/sea.webp", still)?
+            done("sea.webp", still.len())
+        }
+        ["still", t, w, h, to] => {
+            let [w, h] = [w, h].map(|n| n.to_i64().unwrap()) else { return .ok }
+            fs.write(to, ppm(w, h, water.sea(t.to_f64().unwrap(), 1.0).picture(w, h, 2)))?
+        }
+        ["drop", to] => {
+            // Places are kept as 16 bits, 512 for each cell, so that the splash can be drawn again without being computed again.
+            fluid.splash(FINE, 108, MOMENTS, |i, places| {
+                let out: Vec(u8) = []
+                for x in places { bytes.put_u16_le(mut out, (x * 512.0).to_i64().to_u16()) }
+                fs.write("${to}/${"${i}".pad_start(4, "0")}.bin", out).unwrap()
+                done("moment ${i}", out.len())
+            })
+        }
+        ["look", from, to] => {
+            let p = spray.body(particles(from)?).picture(WIDE, 2)
+            let out: Vec(u8) = []
+            for i in 0..WIDE * WIDE {
+                for c, back in [0.22, 0.62, 0.62] { out.push(water.shade(p[i * 4 + c] + back * (1.0 - p[i * 4 + 3]))) }
+            }
+            fs.write(to, ppm(WIDE, WIDE, out))?
+        }
+        ["splash", from, to] => {
+            // One below the other. The last is empty: there the picture rests.
+            let all: Vec(f64) = []
+            for p in task.map(upto(MOMENTS - 1), |i| {
+                let fade = 1.0 - water.smooth(0.66, 1.0, i.to_f64() / (MOMENTS - 1).to_f64())
+                spray.body(particles("${from}/${"${i}".pad_start(4, "0")}.bin").unwrap()).picture(WIDE, 2).map(|x| x * fade)
+            }) { all.extend(p) }
+            all.extend(Vec.filled(WIDE * WIDE * 4, 0.0))
+            let strip = clear(WIDE, WIDE * MOMENTS, all, 48, 20.0)
+            fs.write(to + "/splash.webp", strip)?
+            done("splash.webp", strip.len())
+            let ring = clear(512, 512, spray.ring(512), 30, 48.0)
+            fs.write(to + "/ring.webp", ring)?
+            done("ring.webp", ring.len())
+        }
+        _ => print("usage: film sea TO | drop TO | splash FROM TO | still T WIDTH HEIGHT FILE | look FROM FILE")
+    }
+    .ok
+}

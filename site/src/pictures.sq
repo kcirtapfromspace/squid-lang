@@ -19,21 +19,33 @@ const SKIN: str = """
     .e0{stroke-width:158}.e1{stroke-width:137}.e2{stroke-width:120}.e3{stroke-width:79}.e1.look{stroke-width:22}
 """
 
-/// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks.
-pub fn hero() !alloc -> str {
+/// The splash is a strip of pictures, one below the other, that a click lets run past a window. `film/` makes it.
+const MOMENTS = 40
+const SPLASH: f64 = 1000.0
+
+/// The squid swims, looks at the pointer, and leaves in a cloud of ink when somebody clicks. `made` tells one film from the next.
+pub fn hero(made: str) !alloc -> str {
     let times = [0.0, 0.07, 0.15, 0.25, 0.4, 0.6, 0.9, 1.3, 2.51, 2.53, 2.8, 3.05, 3.3, 3.55, 3.8, 4.05, 4.3, 4.55, 4.8, 5.05, 5.3, 5.55, 5.8, AWAY]
     let calm = squid.swim(WATER, 16)
     let eye = picture.eye_at(calm[0])
     let zones = ""
+    let top = ""
     let rules = ""
+    let left: Vec(str) = []
+    let pressed: Vec(str) = []
     // The pointer is over one of these fields; the eye turns that way and the body leans a little.
     for j in 0..6 {
         for i in 0..10 {
             let x = i * 320
             let y = j * 334
-            // Rings start where the pointer leaves a field, and larger ones where it lets go of the button.
-            let ring = |class: str, r: i64| "<circle class=\"${class}\" cx=\"${x + 160}\" cy=\"${y + 167}\" r=\"${r}\"/>"
-            zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>${ring("o", 330)}${ring("o in", 268)}${ring("o big", 900)}${ring("o big in", 760)}"
+            zones += "<rect id=\"z${j}${i}\" x=\"${x}\" y=\"${y}\" width=\"320\" height=\"334\"/>"
+            // A ring starts where the pointer leaves a field, and a splash with a larger one where it lets go of the button. All of that is
+            // on the surface, and the squid is below.
+            let ring = |class: str, r: i64| "<image class=\"${class}\" href=\"/ring.webp?v=${made}\" x=\"${x + 160 - r}\" y=\"${y + 167 - r}\" width=\"${2 * r}\" height=\"${2 * r}\"/>"
+            let at = space.V { x: (x + 160).to_f64() - SPLASH * 0.5, y: (y + 167).to_f64() - SPLASH * 0.655 }
+            top += "<g id=\"s${j}${i}\">${ring("o", 420)}${ring("o big", 1250)}<svg x=\"${at.x.to_fixed(0)}\" y=\"${at.y.to_fixed(0)}\" width=\"${SPLASH.to_fixed(0)}\" height=\"${SPLASH.to_fixed(0)}\" viewBox=\"0 0 360 360\"><image class=\"drop\" href=\"/splash.webp?v=${made}\" width=\"360\" height=\"${360 * MOMENTS}\"/></svg></g>"
+            left.push("#z${j}${i}:hover~#s${j}${i} .o:first-child")
+            pressed.push("#z${j}${i}:active~#s${j}${i} .big")
             let to = space.V { x: (x + 160).to_f64() - eye.x, y: (y + 167).to_f64() - eye.y }
             let far = to.unit().times(22.0 * space.smooth(0.0, 500.0, to.length()))
             let lean = space.clamp(to.y * -0.003, -2.6, 2.6)
@@ -45,20 +57,24 @@ pub fn hero() !alloc -> str {
     }
     """
     ${HEAD} viewBox="0 0 3200 2000" preserveAspectRatio="xMaxYMid slice"><title>A squid made of colour cells</title><style>${SKIN}
-    rect{fill:transparent;cursor:pointer}.lean,.ink,.o,a{pointer-events:none}
-    .o{fill:none;stroke:#fff;stroke-width:3;vector-effect:non-scaling-stroke;opacity:0;transform-box:fill-box;transform-origin:center;transition:transform 2.8s cubic-bezier(.12,.6,.35,1),opacity 2.8s cubic-bezier(.2,.5,.5,1)}
-    .in{stroke:#1d8f95;stroke-width:2}.big{stroke-width:5;transition-duration:4.4s}.big.in{stroke-width:3}
-    rect:hover+.o,rect:hover+.o+.o{opacity:.85;transform:scale(0);transition:none}
-    rect:active+.o+.o+.o,rect:active+.o+.o+.o+.o{opacity:.95;transform:scale(0);transition:none}
+    rect{fill:transparent;cursor:pointer}.lean,.ink,.o,.drop,a{pointer-events:none}
+    .o{opacity:0;transform-box:fill-box;transform-origin:center;transition:transform 2.8s cubic-bezier(.12,.6,.35,1),opacity 2.8s cubic-bezier(.2,.5,.5,1)}
+    .big{transition-duration:4.4s;transition-delay:.25s}
+    ${left.join(",")}{opacity:.9;transform:scale(0);transition:none}
+    ${pressed.join(",")}{opacity:1;transform:scale(0);transition:none}
+    .drop{visibility:hidden;transform:translateY(-${360 * (MOMENTS - 1)}px);transition:transform 1.45s steps(${MOMENTS - 1}),visibility 0s 1.45s}
+    ${pressed.map(|p| p.replace(".big", ".drop")).join(",")}{visibility:visible;transform:none;transition:none}
+    .shade{translate:-250px 330px;pointer-events:none}.shade ellipse{fill:url(#dark)}
     #cloud{transition:transform 1.8s cubic-bezier(.2,.7,.3,1)}
     a{outline:none}a:focus-visible circle{stroke:#24123a;stroke-width:9;stroke-dasharray:26 20}
-    @media(prefers-reduced-motion:reduce){.o{display:none}}
+    @media(prefers-reduced-motion:reduce){.o,.drop{display:none}}
     .lean{transform-origin:${eye.x.to_fixed(0)}px ${eye.y.to_fixed(0)}px}.lean,.look{transition:transform .7s cubic-bezier(.2,.8,.3,1)}
     .r,.y,.p{animation:var(--w) 8s linear infinite}
     .away .r,.away .y,.away .p{animation:fright ${AWAY}s linear}
     @keyframes fright{1%{stroke-width:20}4%,45%{stroke-width:4}}
     ${rules}</style>
-    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}<a href="#sea" aria-label="Startle the squid"><circle cx="${eye.x.to_fixed(0)}" cy="${eye.y.to_fixed(0)}" r="250" fill="none"/></a></g></svg>
+    <radialGradient id="dark"><stop offset=".2" stop-color="#083c4a" stop-opacity=".5"/><stop offset=".62" stop-color="#0a4a55" stop-opacity=".22"/><stop offset="1" stop-color="#0a4a55" stop-opacity="0"/></radialGradient>
+    <g id="sea">${zones}${picture.moving(calm, squid.flee(WATER, times, AWAY), times, AWAY)}${top}<a href="#sea" aria-label="Startle the squid"><circle cx="${eye.x.to_fixed(0)}" cy="${eye.y.to_fixed(0)}" r="250" fill="none"/></a></g></svg>
     """
 }
 

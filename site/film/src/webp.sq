@@ -1,0 +1,181 @@
+//! RIFF WebP with an optional lossless green-channel alpha stream.
+fn little(mut out: Vec(u8), x: i64, n: i64) !alloc {
+    for i in 0..n { out.push(((x >> (8 * i)) & 255).to_u8()) }
+}
+
+fn chunk(mut out: Vec(u8), name: str, data: Vec(u8)) !alloc {
+    out.extend(name.bytes())
+    little(mut out, data.len(), 4)
+    out.extend(data)
+    if data.len() % 2 != 0 { out.push(0) }
+}
+
+fn finish(body: Vec(u8), key: Vec(u8)) !alloc -> Vec(u8) {
+    let out = "RIFF".bytes()
+    little(mut out, body.len() + 8 + key.len() + key.len() % 2, 4)
+    out.extend(body)
+    chunk(mut out, "VP8 ", key)
+    out
+}
+/// Wrap a single VP8 key frame.
+pub fn write(key: Vec(u8)) !alloc -> Vec(u8) { finish("WEBP".bytes(), key) }
+
+struct Bits { out: Vec(u8) = [13], value: i64 = 0, n: i64 = 0 }
+fn Bits.put(mut self: Bits, x: i64, n: i64) !alloc {
+    self.value += x << self.n
+    self.n += n
+    while self.n >= 8 {
+        self.out.push((self.value & 255).to_u8())
+        self.value = self.value >> 8
+        self.n -= 8
+    }
+}
+
+// Green alphabet includes the 24 length symbols. Smooth counts if the
+// Huffman tree would exceed the format's fifteen-bit limit.
+fn lengths(counts: Vec(i64)) !alloc -> Vec(i64) {
+    let floor = 1
+    let result = Vec.filled(280, 0)
+    while true {
+        let weight = Vec.filled(559, 0)
+        let parent = Vec.filled(559, 0)
+        for i in 0..280 { weight[i] = max(floor, counts[i]) }
+        for i in 280..559 {
+            let a = i
+            let b = i
+            for j in 0..i {
+                if parent[j] != 0 { continue }
+                if a == i || weight[j] < weight[a] {
+                    b = a
+                    a = j
+                } else if b == i || weight[j] < weight[b] { b = j }
+            }
+            weight[i] = weight[a] + weight[b]
+            parent[a] = i
+            parent[b] = i
+        }
+        let depth = 0
+        for i in 0..280 {
+            let j = i
+            let n = 0
+            while parent[j] != 0 {
+                j = parent[j]
+                n += 1
+            }
+            depth = max(depth, n)
+            result[i] = n
+        }
+        if depth <= 15 { break }
+        floor *= 2
+    }
+    result
+}
+
+fn reversed(x: i64, n: i64) -> i64 {
+    let r = 0
+    for j in 0..n { r = r * 2 + ((x >> j) & 1) }
+    r
+}
+
+fn symbol(n: i64) -> i64 {
+    if n <= 4 { return n - 1 }
+    let k = 1
+    while (4 << k) <= n - 1 { k += 1 }
+    2 * k + ((n - 1) >> k)
+}
+
+fn compress(w: i64, alpha: Vec(u8)) !alloc -> Vec(u8) {
+    // Gradient filter. First row predicts from left, first column from above.
+    let values: Vec(i64) = []
+    let freq = Vec.filled(280, 0)
+    let run = 0
+    for i in 0..alpha.len() {
+        let left = if i == 0 { 0 } else { alpha[i - 1].to_i64() }
+        let up = if i < w { left } else { alpha[i - w].to_i64() }
+        let pred = if i < w || i % w == 0 { up } else { max(0, min(255, left + up - alpha[i - w - 1].to_i64())) }
+        let v = (alpha[i].to_i64() - pred + 256) % 256
+        if v == 0 && i > 0 && run < 4096 && i + 1 < alpha.len() {
+            run += 1
+            continue
+        }
+        if run > 0 {
+            // A zero literal followed by a distance-one copy.
+            values.push(0)
+            freq[0] += 1
+            if run > 1 {
+                values.push(255 + run)
+                freq[256 + symbol(run - 1)] += 1
+            }
+            run = 0
+        }
+        values.push(v)
+        freq[v] += 1
+    }
+    let lens = lengths(freq)
+    let code = Vec.filled(280, 0)
+    let next = 0
+    for n in 1..16 {
+        next *= 2
+        for i in 0..280 {
+            if lens[i] == n {
+                code[i] = reversed(next, n)
+                next += 1
+            }
+        }
+    }
+    let bits = Bits {}
+    bits.put(0, 4)
+    bits.put(15, 4)
+    for i in 0..19 { bits.put(if i == 0 || i == 1 || i == 8 { 0 } else { 4 }, 3) }
+    bits.put(0, 1)
+    for n in lens { bits.put(reversed(n, 4), 4) }
+    // Red, blue and alpha are constant. Distance code 1 means one pixel left.
+    for i in 0..4 { bits.put(if i == 3 { 9 } else { 1 }, 4) }
+    for v in values {
+        if v < 256 { bits.put(code[v], lens[v]) } else {
+            let n = v - 256
+            let k = symbol(n)
+            bits.put(code[256 + k], lens[256 + k])
+            let extra = max(0, k / 2 - 1)
+            bits.put((n - 1) & ((1 << extra) - 1), extra)
+        }
+    }
+    bits.put(0, 7)
+    bits.out
+}
+
+/// Alpha is a tightly packed, unassociated byte plane matching the key.
+pub fn with_alpha(key: Vec(u8), alpha: Vec(u8)) !alloc -> Vec(u8) {
+    let w = key[6].to_i64() + 256 * key[7].to_i64()
+    let h = key[8].to_i64() + 256 * key[9].to_i64()
+    let body = "WEBP".bytes()
+    let ext: Vec(u8) = [16, 0, 0, 0]
+    little(mut ext, w - 1, 3)
+    little(mut ext, h - 1, 3)
+    chunk(mut body, "VP8X", ext)
+    let data = compress(w, alpha)
+    if data.len() > alpha.len() {
+        data = [0]
+        data.extend(alpha)
+    }
+    chunk(mut body, "ALPH", data)
+    finish(body, key)
+}
+
+test "RIFF uses unpadded chunk size and even file size" {
+    let out = write([1, 2, 3])
+    assert_eq(out.len(), 24)
+    assert_eq(out[4], 16)
+    assert_eq(out[16], 3)
+    assert_eq(out[23], 0)
+}
+
+test "alpha stream compresses a soft ramp" {
+    let mask: Vec(u8) = []
+    for y in 0..64 { for x in 0..64 { mask.push((x + y).to_u8()) } }
+    let out = with_alpha([16, 0, 0, 157, 1, 42, 64, 0, 64, 0], mask)
+    assert_eq(out[20], 16)
+    assert_eq(out[38], 13)
+    assert(out.len() < 512)
+    assert_eq(out[4].to_i64() + 256 * out[5].to_i64(), out.len() - 8)
+}

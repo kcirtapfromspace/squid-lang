@@ -20370,3 +20370,22 @@ no page runs a script. So the sea is a picture now, written by `site/src/sea.sq`
 
 Codex reviewed it and found seven things, all right: two pictures that kept moving for people who asked for less motion, a focus ring behind the squid, focus colours that could not be seen on every ground, a colour with too little
 contrast, a sentence about `std/regex` that was not quite true (it may look for a needed word first), a comment, and a rule in CSS without effect.
+
+## Round 26 - 2026-12-31: water that looks like water
+
+The user, about the sea of round 25: "Can we make the squid water more impressive like the blood 3d product?" What they mean is a liquid with body and gloss that WebGL draws. Ours was a flat net of cells. There is still no JavaScript on the
+site, and all of it is Squid. So the pictures are computed before, and the browser plays them. `site/film/` does it in three parts.
+
+1. **The sea** (`water.sq`) is a ray tracer. Forty-eight waves with the dispersion of deep water, their times rounded so that all of them come around in 8 s. Light is sent down through them on a grid of 6 mm and counted where it arrives; that
+   makes the net on the ground. Then each ray from the camera is mirrored and bent at the surface. 240 pictures of 1280x800 with four rays for each point take 25 s on this machine.
+2. **The film** (`vp8.sq`, `webm.sq`, `webp.sq`, by Codex) is a VP8 encoder: all prediction modes, motion to a quarter of a point, three references, the loop filter, adaptive probabilities. ffmpeg decodes exactly what the encoder thinks it
+   wrote, over all 240 pictures. Beside libvpx with the same material: 1,794,753 bytes at 39.69 dB against 1,798,931 at 39.78. With thin synthetic lines it is 4.2 dB behind.
+   VP8 was chosen as every browser plays it and it has a free licence and a complete description, RFC 6386.
+3. **The splash** (`fluid.sq`, `spray.sq`) is a simulation, MLS-MPM with 1,125,724 particles, of a drop that falls into a basin: crater, crown, jet. Its pictures have transparency, and flat water in them cannot be seen. A click lets a strip of
+   40 of them run past a window, by a CSS transition with `steps()`.
+
+What the first tries taught: fine quick waves look rich on a still and turn to mush in a film of 2 MB (34 dB); fewer, longer and slower ones look more like a sea and have 41 dB at the same size. And the waves of the simulation must not be
+damped in the air, or the crown hangs there.
+
+The main thread of the browser is busy for 38 % of the time, before 48 %. The film weighs 1.8 MB (1.1 on a phone) and the splash 0.95, against 0.19 for the old sea. They stay in the caches for a month, with a new address for each version. The
+server answers for pieces of a file, as Safari plays no film without. Seen in Chromium and WebKit; Firefox could not be started in the test.

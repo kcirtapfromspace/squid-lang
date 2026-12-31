@@ -28,7 +28,7 @@ for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
     grep -qi '<script' /tmp/page && bad "$p has a script"
-    for a in $(grep -oE '(src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt)' /tmp/page | sed 's|^[^/]*||' | sort -u); do
+    for a in $(grep -oE '(src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
         [ "$(get -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
         case $a in *.css)
@@ -42,6 +42,8 @@ for p in $pages; do
 done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
+grep -qx /sea.webm /tmp/seen || bad "the front page without its film"
+[ "$(get -H 'Range: bytes=4-9' -o /dev/null -w '%{http_code} %{size_download}' "$site/sea.webm?v=1")" = "206 6" ] || bad "a piece of the film"
 
 try() { get --data-urlencode "code=$1" --data-urlencode action=check $site/try/; }
 try 'fn main() !io { print("hello") }' | grep -q 'Check passed' || bad "a good program"

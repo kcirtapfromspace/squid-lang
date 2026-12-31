@@ -341,7 +341,11 @@ pub fn moving(calm: Vec(squid.Squid), flight: Vec(squid.Squid), times: Vec(f64),
         }
         paths += if t.stiff { "/>\n" } else { ">${always("animate attributeName=\"d\"", t.shapes)}${once("animate attributeName=\"d\"", away, keys, flights[i].shapes)}</path>\n" }
     }
-    "<style>${rules}</style><g class=\"lean\"><g><set id=\"away\" attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\" restart=\"whenNotActive\"/>\n${paths}</g></g><g id=\"cloud\">${ink(calm[0], times, away)}</g>"
+    // The shadow lies on the ground, down and to the left, since the sun stands behind on the right. It goes where the body goes.
+    let at = calm[0].at.times(SCALE * 2.0)
+    let turned = (calm[0].angle * 180.0 / math.PI).to_fixed(1)
+    let shade = "<g class=\"shade\">${turns(calm[0], calm, |kind, values| always(kind, values))}${turns(calm[0], flight, |kind, values| once(kind, away, keys, values))}<ellipse cx=\"${at.x.to_fixed(0)}\" cy=\"${at.y.to_fixed(0)}\" rx=\"800\" ry=\"300\" transform=\"rotate(${turned} ${at.x.to_fixed(0)} ${at.y.to_fixed(0)})\"/></g>"
+    "<style>${rules}</style>${shade}<g class=\"lean\"><g><set id=\"away\" attributeName=\"class\" to=\"away\" begin=\"sea.click\" dur=\"${away}s\" restart=\"whenNotActive\"/>\n${paths}</g></g><g id=\"cloud\">${ink(calm[0], times, away)}</g>"
 }
 
 /// When each moment comes, as shares of the whole. Two moments less than 0.05 s apart are a jump to another place.

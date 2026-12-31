@@ -14,7 +14,7 @@ WORKDIR /squid
 COPY . .
 ENV SQUID_CC=clang
 RUN zig build --release=safe && zig-out/bin/squidc run self/pack.sq && zig-out/bin/squidc build self -o /usr/local/bin/squidc
-RUN SQUIDC=/usr/local/bin/squidc squidc run site -- build && squidc build site -o /srv/server
+RUN squidc test site/film && SQUIDC=/usr/local/bin/squidc squidc run site -- build && squidc build site -o /srv/server
 RUN mkdir -p /srv/code && cp -r site/code/try /srv/code/try && mv site/out /srv/out
 
 FROM debian:trixie-slim

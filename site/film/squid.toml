@@ -1,0 +1,4 @@
+[package]
+name = "film"
+version = "1.0.0"
+entry = "src/main.sq"

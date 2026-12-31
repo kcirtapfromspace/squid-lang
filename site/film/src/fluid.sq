@@ -1,0 +1,247 @@
+//! A drop falls into a basin. The water is a great many particles that carry it, and a grid through which they push each other: MLS-MPM, after
+//! Hu and others, 2018. One cell of the grid is the unit of length, and z goes up.
+import "std/math"
+import "std/task"
+
+pub const WIDE = 96
+pub const TALL = 88
+/// The surface at rest, and how far the wall of the basin is from its middle.
+pub const LEVEL: f64 = 26.0
+pub const ROUND: f64 = 44.0
+const FLOOR: f64 = 3.0
+const DROP: f64 = 5.6
+const FAST: f64 = 1.0
+/// Sound runs that much faster than the drop. In real water it would be thousands of times, and as many more steps.
+const SOUND: f64 = 6.0
+const STEP: f64 = 0.105
+const FALL: f64 = 0.0029
+/// Numbers for each particle: place, speed, how the speed changes around it (nine), and how much room it has.
+const EACH = 16
+const CORES = 12
+
+fn noise(n: i64) -> f64 {
+    let x = (n.to_f64() * 12.9898 + 4.1414).sin() * 43758.5453
+    x - x.floor()
+}
+
+/// The basin and the drop just above it, in as many parts as there will be threads.
+fn filled(fine: i64) !alloc -> Vec(Vec(f64)) {
+    let parts: Vec(Vec(f64)) = []
+    for _ in 0..CORES { parts.push([]) }
+    let mid = WIDE.to_f64() * 0.5
+    let gap = 1.0 / fine.to_f64()
+    let count = 0
+    let top = LEVEL + DROP + 1.5
+    for i in 0..WIDE * fine {
+        for j in 0..WIDE * fine {
+            for k in 0..TALL * fine {
+                let x = (i.to_f64() + 0.5) * gap
+                let y = (j.to_f64() + 0.5) * gap
+                let z = (k.to_f64() + 0.5) * gap
+                let r = math.hypot(x - mid, y - mid)
+                let ball = math.hypot(r, z - top) < DROP
+                if !ball && (z < FLOOR || z > LEVEL || r > ROUND) { continue }
+                count += 1
+                let shake = |n: i64| (noise(count * 3 + n) - 0.5) * gap * 0.5
+                let p = count % CORES
+                // No drop is quite round. From its small waves the crown gets its points.
+                let turn = (y - mid).atan2(x - mid)
+                let out = if ball { 0.05 * ((11.0 * turn + 0.4).cos() + 0.8 * (16.0 * turn + 2.0).cos() + 0.6 * (7.0 * turn).cos()) } else { 0.0 }
+                parts[p].extend([x + shake(0), y + shake(1), z + shake(2), out * (x - mid), out * (y - mid), if ball { -FAST } else { 0.0 }])
+                for _ in 0..9 { parts[p].push(0.0) }
+                parts[p].push(1.0)
+            }
+        }
+    }
+    parts
+}
+
+/// What a part of the particles brings to the grid: four numbers for each node, momentum and mass.
+struct Share { at: Vec(f64), grid: Vec(f64) }
+
+/// Moves some particles with the water around them, and hands on what they carry. The first time there is nothing to move with.
+fn carried(part: Vec(f64), grid: Vec(f64), first: bool, room: f64) !alloc -> Share {
+    let at = part
+    let out = Vec.filled(WIDE * WIDE * TALL * 4, 0.0)
+    let row = TALL * 4
+    let plane = WIDE * row
+    let n = at.len() / EACH
+    let wx: [f64; 3] = [0.0, 0.0, 0.0]
+    let wy: [f64; 3] = [0.0, 0.0, 0.0]
+    let wz: [f64; 3] = [0.0, 0.0, 0.0]
+    for p in 0..n {
+        let o = p * EACH
+        if !first {
+            let x = at[o]
+            let y = at[o + 1]
+            let z = at[o + 2]
+            let bx = (x - 0.5).to_i64()
+            let by = (y - 0.5).to_i64()
+            let bz = (z - 0.5).to_i64()
+            let fx = x - bx.to_f64()
+            let fy = y - by.to_f64()
+            let fz = z - bz.to_f64()
+            wx = [0.5 * (1.5 - fx) * (1.5 - fx), 0.75 - (fx - 1.0) * (fx - 1.0), 0.5 * (fx - 0.5) * (fx - 0.5)]
+            wy = [0.5 * (1.5 - fy) * (1.5 - fy), 0.75 - (fy - 1.0) * (fy - 1.0), 0.5 * (fy - 0.5) * (fy - 0.5)]
+            wz = [0.5 * (1.5 - fz) * (1.5 - fz), 0.75 - (fz - 1.0) * (fz - 1.0), 0.5 * (fz - 0.5) * (fz - 0.5)]
+            let vx = 0.0
+            let vy = 0.0
+            let vz = 0.0
+            let c: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0..3 {
+                let dx = i.to_f64() - fx
+                for j in 0..3 {
+                    let dy = j.to_f64() - fy
+                    let w2 = wx[i] * wy[j]
+                    let g = (bx + i) * plane + (by + j) * row + bz * 4
+                    for k in 0..3 {
+                        let w = w2 * wz[k]
+                        let dz = k.to_f64() - fz
+                        let ux = w * grid[g + k * 4]
+                        let uy = w * grid[g + k * 4 + 1]
+                        let uz = w * grid[g + k * 4 + 2]
+                        vx += ux
+                        vy += uy
+                        vz += uz
+                        c[0] += ux * dx
+                        c[1] += ux * dy
+                        c[2] += ux * dz
+                        c[3] += uy * dx
+                        c[4] += uy * dy
+                        c[5] += uy * dz
+                        c[6] += uz * dx
+                        c[7] += uz * dy
+                        c[8] += uz * dz
+                    }
+                }
+            }
+            at[o] = max(2.0, min(WIDE.to_f64() - 3.0, x + STEP * vx))
+            at[o + 1] = max(2.0, min(WIDE.to_f64() - 3.0, y + STEP * vy))
+            at[o + 2] = max(2.0, min(TALL.to_f64() - 3.0, z + STEP * vz))
+            at[o + 3] = vx
+            at[o + 4] = vy
+            at[o + 5] = vz
+            for q in 0..9 { at[o + 6 + q] = c[q] * 4.0 }
+            // Water that has come apart does not pull itself together again.
+            at[o + 15] = max(0.6, min(1.0, at[o + 15] * (1.0 + STEP * 4.0 * (c[0] + c[4] + c[8]))))
+        }
+        let x = at[o]
+        let y = at[o + 1]
+        let z = at[o + 2]
+        let bx = (x - 0.5).to_i64()
+        let by = (y - 0.5).to_i64()
+        let bz = (z - 0.5).to_i64()
+        let fx = x - bx.to_f64()
+        let fy = y - by.to_f64()
+        let fz = z - bz.to_f64()
+        wx = [0.5 * (1.5 - fx) * (1.5 - fx), 0.75 - (fx - 1.0) * (fx - 1.0), 0.5 * (fx - 0.5) * (fx - 0.5)]
+        wy = [0.5 * (1.5 - fy) * (1.5 - fy), 0.75 - (fy - 1.0) * (fy - 1.0), 0.5 * (fy - 0.5) * (fy - 0.5)]
+        wz = [0.5 * (1.5 - fz) * (1.5 - fz), 0.75 - (fz - 1.0) * (fz - 1.0), 0.5 * (fz - 0.5) * (fz - 0.5)]
+        let push = -STEP * 4.0 * room * SOUND * SOUND * (at[o + 15] - 1.0)
+        for i in 0..3 {
+            let dx = i.to_f64() - fx
+            for j in 0..3 {
+                let dy = j.to_f64() - fy
+                let w2 = wx[i] * wy[j]
+                let g = (bx + i) * plane + (by + j) * row + bz * 4
+                let ax = room * (at[o + 3] + at[o + 6] * dx + at[o + 7] * dy) + push * dx
+                let ay = room * (at[o + 4] + at[o + 9] * dx + at[o + 10] * dy) + push * dy
+                let az = room * (at[o + 5] + at[o + 12] * dx + at[o + 13] * dy)
+                for k in 0..3 {
+                    let w = w2 * wz[k]
+                    let dz = k.to_f64() - fz
+                    out[g + k * 4] += w * (ax + room * at[o + 8] * dz)
+                    out[g + k * 4 + 1] += w * (ay + room * at[o + 11] * dz)
+                    out[g + k * 4 + 2] += w * (az + (room * at[o + 14] + push) * dz)
+                    out[g + k * 4 + 3] += w * room
+                }
+            }
+        }
+    }
+    Share { at: at, grid: out }
+}
+
+/// Adds up a slice of the grid, makes speeds of it, and lets gravity and the walls have their say.
+fn settled(shares: Vec(Share), i0: i64, i1: i64) !alloc -> Vec(f64) {
+    let plane = WIDE * TALL * 4
+    let from = i0 * plane
+    let out = shares[0].grid[from..i1 * plane]
+    for s in shares[1..] {
+        let g = s.grid
+        for q in 0..out.len() { out[q] += g[from + q] }
+    }
+    let mid = WIDE.to_f64() * 0.5
+    let o = 0
+    for i in i0..i1 {
+        for j in 0..WIDE {
+            let dx = i.to_f64() - mid
+            let dy = j.to_f64() - mid
+            let r = math.hypot(dx, dy)
+            // Towards the wall the waves die down, so that none come back.
+            let tired = if r > ROUND - 12.0 { 1.0 - 0.008 * min(1.0, (r - ROUND + 12.0) / 8.0) } else { 1.0 }
+            for k in 0..TALL {
+                let calm = if k.to_f64() < LEVEL + 2.0 { tired } else { 1.0 }
+                let m = out[o + 3]
+                if m > 0.0 {
+                    let vx = out[o] / m * calm
+                    let vy = out[o + 1] / m * calm
+                    let vz = (out[o + 2] / m - STEP * FALL) * calm
+                    if r > ROUND - 0.5 {
+                        let away = (vx * dx + vy * dy) / (r * r)
+                        if away > 0.0 {
+                            vx -= away * dx
+                            vy -= away * dy
+                        }
+                    }
+                    if k.to_f64() <= FLOOR && vz < 0.0 { vz = 0.0 }
+                    out[o] = vx
+                    out[o + 1] = vy
+                    out[o + 2] = vz
+                }
+                o += 4
+            }
+        }
+    }
+    out
+}
+
+/// Lets the drop fall, and calls `see` with the places of all particles (x, y, z in turn) `count` times, `every` steps apart.
+pub fn splash(fine: i64, every: i64, count: i64, see: fn(i64, Vec(f64)) !any) !alloc !thread {
+    let parts = filled(fine)
+    let room = 1.0 / (fine * fine * fine).to_f64()
+    let grid: Vec(f64) = []
+    let slices: Vec(i64) = []
+    for s in 0..CORES { slices.push(s) }
+    for step in 0..every * (count - 1) + 1 {
+        let g = grid
+        let shares = task.map(parts, |p| carried(p, g, step == 0, room))
+        parts = shares.map(|s| s.at)
+        let slabs = task.map(slices, |s| settled(shares, s * WIDE / CORES, (s + 1) * WIDE / CORES))
+        grid = []
+        for s in slabs { grid.extend(s) }
+        if step % every == 0 {
+            let places: Vec(f64) = []
+            for p in parts { for q in 0..p.len() / EACH { places.extend([p[q * EACH], p[q * EACH + 1], p[q * EACH + 2]]) } }
+            see(step / every, places)
+        }
+    }
+}
+
+test "the drop falls in, throws water up, and all of it stays in the basin" {
+    let seen: Vec(f64) = []
+    let parts = filled(1)
+    let count = parts.fold(0, |n, p| n + p.len() / EACH)
+    let high = task.Mutex.new(seen)
+    splash(1, 60, 5, |_, places| {
+        assert_eq(places.len(), count * 3)
+        let top = 0.0
+        for i in 0..places.len() / 3 {
+            top = max(top, places[i * 3 + 2])
+            assert(places[i * 3 + 2] >= FLOOR - 1.1 && math.hypot(places[i * 3] - 48.0, places[i * 3 + 1] - 48.0) < ROUND + 1.6)
+        }
+        high.with(|mut h| h.push(top))
+    })
+    let h = high.get()
+    // First the drop is on top, then hardly anything, then the crown.
+    assert(h[0] > LEVEL + DROP * 2.0 && h[4] > LEVEL + 4.0)
+}

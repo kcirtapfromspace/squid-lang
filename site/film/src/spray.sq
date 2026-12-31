@@ -1,0 +1,210 @@
+//! Pictures of the splash with nothing behind it: water that is flat cannot be seen, and what stands up shines like the sea around it.
+import "std/math"
+import "./fluid"
+import "./water"
+
+/// How often a cell of the simulation is divided for the picture.
+const FINE = 2
+/// Where the surface is: so much of a cell has to be full.
+const FULL: f64 = 0.21
+
+pub struct Body { wide: i64, tall: i64, at: Vec(f64) }
+
+/// How full each small cell is, a little blurred, as particles are points and water is not.
+pub fn body(places: Vec(f64)) !alloc -> Body {
+    let n = fluid.WIDE * FINE
+    let tall = fluid.TALL * FINE
+    let at = Vec.filled(n * n * tall, 0.0)
+    for q in 0..places.len() / 3 {
+        let x = places[q * 3] * FINE.to_f64() - 0.5
+        let y = places[q * 3 + 1] * FINE.to_f64() - 0.5
+        let z = places[q * 3 + 2] * FINE.to_f64() - 0.5
+        let i = x.to_i64()
+        let j = y.to_i64()
+        let k = z.to_i64()
+        let fx = x - i.to_f64()
+        let fy = y - j.to_f64()
+        let fz = z - k.to_f64()
+        let o = (i * n + j) * tall + k
+        let a = 1.0 - fx
+        let b = fx
+        at[o] += a * (1.0 - fy) * (1.0 - fz)
+        at[o + 1] += a * (1.0 - fy) * fz
+        at[o + tall] += a * fy * (1.0 - fz)
+        at[o + tall + 1] += a * fy * fz
+        at[o + n * tall] += b * (1.0 - fy) * (1.0 - fz)
+        at[o + n * tall + 1] += b * (1.0 - fy) * fz
+        at[o + (n + 1) * tall] += b * fy * (1.0 - fz)
+        at[o + (n + 1) * tall + 1] += b * fy * fz
+    }
+    for step in [1, tall, n * tall, 1, tall, n * tall, 1, tall, n * tall] {
+        let before = at
+        for o in step..at.len() - step { at[o] = 0.25 * before[o - step] + 0.5 * before[o] + 0.25 * before[o + step] }
+    }
+    Body { wide: n, tall: tall, at: at }
+}
+
+/// How full it is at a place that is given in cells of the simulation.
+fn Body.get(self, p: water.V) -> f64 {
+    let x = p.x * FINE.to_f64() - 0.5
+    let y = p.y * FINE.to_f64() - 0.5
+    let z = p.z * FINE.to_f64() - 0.5
+    if x < 0.0 || y < 0.0 || z < 0.0 { return 0.0 }
+    let i = x.to_i64()
+    let j = y.to_i64()
+    let k = z.to_i64()
+    if i + 1 >= self.wide || j + 1 >= self.wide || k + 1 >= self.tall { return 0.0 }
+    let fx = x - i.to_f64()
+    let fy = y - j.to_f64()
+    let fz = z - k.to_f64()
+    let t = self.tall
+    let o = (i * self.wide + j) * t + k
+    let r = self.wide * t
+    let near = (self.at[o] * (1.0 - fz) + self.at[o + 1] * fz) * (1.0 - fy) + (self.at[o + t] * (1.0 - fz) + self.at[o + t + 1] * fz) * fy
+    let far = (self.at[o + r] * (1.0 - fz) + self.at[o + r + 1] * fz) * (1.0 - fy) + (self.at[o + r + t] * (1.0 - fz) + self.at[o + r + t + 1] * fz) * fy
+    near * (1.0 - fx) + far * fx
+}
+
+fn Body.normal(self, p: water.V) -> water.V {
+    let e = 0.55
+    let ex = water.V { x: e, y: 0.0, z: 0.0 }
+    let ey = water.V { x: 0.0, y: e, z: 0.0 }
+    let ez = water.V { x: 0.0, y: 0.0, z: e }
+    let g = water.V { x: self.get(p.minus(ex)) - self.get(p.plus(ex)), y: self.get(p.minus(ey)) - self.get(p.plus(ey)), z: self.get(p.minus(ez)) - self.get(p.plus(ez)) }
+    g.plus(water.V { x: 0.0, y: 0.0, z: 1e-9 }).unit()
+}
+
+/// A colour and how much it covers. The colour already counts only as much as it covers.
+pub struct Seen { c: water.V, a: f64 }
+const NOTHING: Seen = Seen { c: water.V { x: 0.0, y: 0.0, z: 0.0 }, a: 0.0 }
+
+/// Water with this normal, seen along `d`. `up` is 0 for the surface of the basin and 1 for what flies.
+pub fn wet(d: water.V, n: water.V, up: f64, thick: f64) -> Seen {
+    let c = water.clamp(-d.dot(n), 0.03, 1.0)
+    let back = d.plus(n.times(2.0 * c))
+    let mirror = 0.09 + 0.91 * (1.0 - c).pow(3.2)
+    let still = water.into(d, water.Lie { h: 0.0, x: 0.0, y: 0.0 })
+    let k = 1.0 / 1.333
+    let r = d.times(k).plus(n.times(k * c - (1.0 - k * k * (1.0 - c * c)).sqrt()))
+    let bent = r.minus(if up > 0.5 { d } else { still })
+    // What stands behind is seen in the wrong place: towards the sun it is brighter, away from it deeper.
+    let turn = bent.x * water.SUN.x + bent.y * water.SUN.y
+    let deep = water.V { x: 0.0, y: 0.17, z: 0.24 }
+    let mid = water.V { x: 0.13, y: 0.55, z: 0.58 }
+    let light = water.V { x: 0.62, y: 1.04, z: 0.98 }
+    let t = turn * 5.0
+    let through = if t > 0.0 { mid.toward(light, water.smooth(0.0, 0.9, t)) } else { mid.toward(deep, water.smooth(0.0, 0.8, -t)) }
+    let hides = water.smooth(0.01, 0.26, bent.dot(bent).sqrt()) * (0.86 + 0.08 * up) + 0.06 * up * (1.0 - (-0.2 * thick).exp())
+    let tilt = max(0.0, 1.0 - n.z * n.z).sqrt()
+    let there = max(up, water.smooth(0.035, 0.22, tilt))
+    let sheen = water.sky(water.V { x: back.x, y: back.y, z: back.z.abs() }, water.SUN)
+    let a = there * (mirror + (1.0 - mirror) * hides)
+    let all = sheen.times(mirror).plus(through.times((1.0 - mirror) * hides)).times(there)
+    // A glint covers what is behind it, however thin the water.
+    let seen = water.V { x: water.press(all.x), y: water.press(all.y), z: water.press(all.z) }
+    Seen { c: seen, a: water.clamp(max(a, max(seen.x, max(seen.y, seen.z))), 0.0, 1.0) }
+}
+
+fn Body.look(self, from: water.V, d: water.V) -> Seen {
+    let p = from
+    let step = d.times(0.45)
+    let mid = fluid.WIDE.to_f64() * 0.5
+    while p.z > 1.0 {
+        if self.get(p) > FULL {
+            let a = p.minus(step)
+            let b = p
+            for _ in 0..6 {
+                let m = a.toward(b, 0.5)
+                if self.get(m) > FULL { b = m } else { a = m }
+            }
+            let n = self.normal(b)
+            if n.dot(d) > -0.02 { n = n.minus(d.times(n.dot(d) + 0.05)).unit() }
+            let r = math.hypot(b.x - mid, b.y - mid)
+            // How far it is until the water ends again tells whether this flies.
+            let thick = 0.0
+            let q = b.plus(step.times(2.0))
+            while thick < 9.0 && self.get(q) > FULL * 0.8 {
+                q = q.plus(step)
+                thick += 0.45
+            }
+            let up = max(water.smooth(1.2, 4.0, b.z - fluid.LEVEL), if thick < 9.0 && b.z > fluid.LEVEL + 2.0 { 1.0 } else { 0.0 })
+            if r > fluid.ROUND - 5.0 && b.z < fluid.LEVEL + 1.5 { return NOTHING }
+            let s = wet(d, n, up, thick)
+            let rim = max(water.smooth(1.0, 3.0, b.z - fluid.LEVEL), 1.0 - water.smooth(fluid.ROUND - 20.0, fluid.ROUND - 6.0, r))
+            return Seen { c: s.c.times(rim), a: s.a * rim }
+        }
+        p = p.plus(step)
+    }
+    NOTHING
+}
+
+/// One picture, `size` points wide and high, four numbers for each: the colour as far as it covers, and how much that is.
+pub fn Body.picture(self, size: i64, rays: i64) !alloc -> Vec(f64) {
+    let d = water.AHEAD
+    let right = water.V { x: 1.0, y: 0.0, z: 0.0 }
+    let up = right.cross(d)
+    let mid = fluid.WIDE.to_f64() * 0.5
+    let see = 84.0 / size.to_f64()
+    let from = water.V { x: mid, y: mid, z: fluid.LEVEL }.plus(up.times(13.0)).minus(d.times(90.0))
+    let out: Vec(f64) = []
+    out.reserve(size * size * 4)
+    let share = 1.0 / rays.to_f64()
+    for y in 0..size {
+        for x in 0..size {
+            let c = water.V { x: 0.0, y: 0.0, z: 0.0 }
+            let a = 0.0
+            for k in 0..rays * rays {
+                let sx = (x.to_f64() + ((k % rays).to_f64() + 0.5) * share - size.to_f64() * 0.5) * see
+                let sy = (size.to_f64() * 0.5 - y.to_f64() - ((k / rays).to_f64() + 0.5) * share) * see
+                let p = from.plus(right.times(sx)).plus(up.times(sy))
+                // Up there is only air.
+                p = p.plus(d.times(max(0.0, (p.z - fluid.TALL.to_f64() + 1.0) / -d.z)))
+                let s = self.look(p, d)
+                c = c.plus(s.c)
+                a += s.a
+            }
+            let w = share * share
+            out.extend([c.x * w, c.y * w, c.z * w, a * w])
+        }
+    }
+    out
+}
+
+/// One ring on still water, seen as everything else here. The page lets it grow.
+pub fn ring(size: i64) !alloc -> Vec(f64) {
+    let out: Vec(f64) = []
+    let d = water.AHEAD
+    for y in 0..size {
+        for x in 0..size {
+            let sum = Vec.filled(4, 0.0)
+            for k in 0..4 {
+                let px = (x.to_f64() + 0.25 + 0.5 * (k % 2).to_f64()) / size.to_f64() * 2.0 - 1.0
+                // A circle on the water is flatter to the eye.
+                let py = (1.0 - (y.to_f64() + 0.25 + 0.5 * (k / 2).to_f64()) / size.to_f64() * 2.0) / -d.z
+                let r = math.hypot(px, py)
+                let far = (r - 0.80) / 0.085
+                let steep = 0.46 * (-far * far).exp() * (far * 3.0).cos() + 0.16 * (-(far + 3.6) * (far + 3.6) * 0.5).exp() * (far * 3.4).sin()
+                let n = water.V { x: -steep * px / (r + 1e-9), y: -steep * py / (r + 1e-9), z: 1.0 }.unit()
+                let s = wet(d, n, 0.0, 9.0)
+                let edge = 1.0 - water.smooth(0.92, 0.99, r)
+                sum[0] += s.c.x * edge * 0.25
+                sum[1] += s.c.y * edge * 0.25
+                sum[2] += s.c.z * edge * 0.25
+                sum[3] += s.a * edge * 0.25
+            }
+            out.extend(sum)
+        }
+    }
+    out
+}
+
+test "still water cannot be seen, and a wave can" {
+    let d = water.AHEAD
+    assert(wet(d, water.V { x: 0.0, y: 0.0, z: 1.0 }, 0.0, 9.0).a < 0.01)
+    assert(wet(d, water.V { x: 0.4, y: 0.0, z: 1.0 }.unit(), 0.0, 9.0).a > 0.4)
+    let r = ring(48)
+    assert_eq(r[3], 0.0)
+    let most = 0.0
+    for i in 0..48 * 48 { most = max(most, r[i * 4 + 3]) }
+    assert(most > 0.2)
+}

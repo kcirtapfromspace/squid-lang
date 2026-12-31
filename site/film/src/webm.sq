@@ -1,0 +1,132 @@
+//! Single-track VP8 WebM. All offsets are relative to the Segment payload.
+fn be(mut out: Vec(u8), value: i64, n: i64) !alloc {
+    for j in 0..n { out.push(((value >> (8 * (n - j - 1))) & 255).to_u8()) }
+}
+
+fn bytes(x: i64) -> i64 {
+    let n = 1
+    while n < 8 && (x >> (8 * n)) != 0 { n += 1 }
+    n
+}
+
+fn element(mut dst: Vec(u8), id: i64, data: Vec(u8)) !alloc {
+    be(mut dst, id, bytes(id))
+    let n = 1
+    while data.len() >= (1 << (7 * n)) - 1 { n += 1 }
+    be(mut dst, (1 << (7 * n)) + data.len(), n)
+    dst.extend(data)
+}
+
+fn number(mut dst: Vec(u8), id: i64, x: i64) !alloc {
+    let v: Vec(u8) = []
+    be(mut v, x, bytes(x))
+    element(mut dst, id, v)
+}
+
+fn position(mut dst: Vec(u8), id: i64, x: i64) !alloc {
+    let v: Vec(u8) = []
+    be(mut v, x, 8)
+    element(mut dst, id, v)
+}
+
+fn seek(mut dst: Vec(u8), id: i64, x: i64) !alloc {
+    let v: Vec(u8) = []
+    number(mut v, 0x53ab, id)
+    position(mut v, 0x53ac, x)
+    element(mut dst, 0x4dbb, v)
+}
+
+fn index(info: i64, tracks: i64, cues: i64) !alloc -> Vec(u8) {
+    let entries: Vec(u8) = []
+    seek(mut entries, 0x1549a966, info)
+    seek(mut entries, 0x1654ae6b, tracks)
+    seek(mut entries, 0x1c53bb6b, cues)
+    let out: Vec(u8) = []
+    element(mut out, 0x114d9b74, entries)
+    out
+}
+
+/// Frames in display order, starting with a key frame. fps is an integer.
+pub fn write(width: i64, height: i64, fps: i64, frames: Vec(Vec(u8))) !alloc -> Vec(u8) {
+    let ebml: Vec(u8) = []
+    number(mut ebml, 0x4286, 1)
+    number(mut ebml, 0x42f7, 1)
+    number(mut ebml, 0x42f2, 4)
+    number(mut ebml, 0x42f3, 8)
+    element(mut ebml, 0x4282, "webm".bytes())
+    number(mut ebml, 0x4287, 4)
+    number(mut ebml, 0x4285, 2)
+    let out: Vec(u8) = []
+    element(mut out, 0x1a45dfa3, ebml)
+    let info: Vec(u8) = []
+    number(mut info, 0x2ad7b1, 1000000)
+    let duration = (frames.len() * 1000).to_f64() / fps.to_f64()
+    position(mut info, 0x4489, duration.to_bits().to_i64())
+    element(mut info, 0x4d80, "Squid".bytes())
+    element(mut info, 0x5741, "Squid".bytes())
+    let track: Vec(u8) = []
+    number(mut track, 0xd7, 1)
+    number(mut track, 0x73c5, 1)
+    number(mut track, 0x83, 1)
+    number(mut track, 0x9c, 0)
+    number(mut track, 0x23e383, (1000000000 + fps / 2) / fps)
+    element(mut track, 0x86, "V_VP8".bytes())
+    let video: Vec(u8) = []
+    number(mut video, 0xb0, width)
+    number(mut video, 0xba, height)
+    let colour: Vec(u8) = []
+    number(mut colour, 0x55b1, 6)
+    number(mut colour, 0x55b9, 1)
+    element(mut video, 0x55b0, colour)
+    element(mut track, 0xe0, video)
+    let tracks: Vec(u8) = []
+    element(mut tracks, 0xae, track)
+    let data: Vec(u8) = []
+    let offset = index(0, 0, 0).len()
+    element(mut data, 0x1549a966, info)
+    let t = offset + data.len()
+    element(mut data, 0x1654ae6b, tracks)
+    let cues: Vec(u8) = []
+    let cluster: Vec(u8) = []
+    let start = 0
+    for i in 0..frames.len() {
+        let time = (1000 * i + fps / 2) / fps
+        let key = frames[i][0] & 1 == 0
+        if key || time - start >= 30000 {
+            if !cluster.is_empty() { element(mut data, 0x1f43b675, cluster) }
+            cluster = []
+            start = time
+            number(mut cluster, 0xe7, time)
+            if key {
+                let point: Vec(u8) = []
+                let pos: Vec(u8) = []
+                number(mut point, 0xb3, time)
+                number(mut pos, 0xf7, 1)
+                position(mut pos, 0xf1, offset + data.len())
+                element(mut point, 0xb7, pos)
+                element(mut cues, 0xbb, point)
+            }
+        }
+        let block: Vec(u8) = [129]
+        be(mut block, time - start, 2)
+        block.push(if key { 128 } else { 0 })
+        block.extend(frames[i])
+        element(mut cluster, 0xa3, block)
+    }
+    if !cluster.is_empty() { element(mut data, 0x1f43b675, cluster) }
+    let segment = index(offset, t, offset + data.len())
+    element(mut data, 0x1c53bb6b, cues)
+    segment.extend(data)
+    element(mut out, 0x18538067, segment)
+    out
+}
+
+test "known Segment size spans seek entries, two clusters and cues" {
+    let data = write(175, 143, 30, [[16], [17], [16]])
+    let at = 5 + (data[4].to_i64() & 127)
+    assert_eq(data[at], 0x18)
+    assert_eq(data[at + 3], 0x67)
+    let length = (data[at + 4].to_i64() & 63) * 256 + data[at + 5].to_i64()
+    assert_eq(at + 6 + length, data.len())
+    assert_eq(data[at + 6], 0x11)
+}

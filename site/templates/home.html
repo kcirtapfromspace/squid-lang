@@ -14,6 +14,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="/eye.svg" type="image/svg+xml">
 <link rel="preload" href="/loligo.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="preload" href="/sea.webp?v={{part:made}}" as="image" fetchpriority="high">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/home.css">
 <style>{{part:motion}}</style>
@@ -39,7 +40,11 @@
 <a class="release" href="/changes/">{{version}} · In development</a>
 </div>
 <div class="scene">
-<picture><source media="(prefers-reduced-motion:reduce)" srcset="/calm.svg"><img class="water" src="/sea.svg" alt=""></picture>
+<img class="water" src="/sea.webp?v={{part:made}}" alt="">
+<video class="water" autoplay muted loop playsinline disablepictureinpicture tabindex="-1" aria-hidden="true">
+<source media="(prefers-reduced-motion:no-preference) and (max-width:900px)" src="/sea-small.webm?v={{part:made}}" type="video/webm">
+<source media="(prefers-reduced-motion:no-preference)" src="/sea.webm?v={{part:made}}" type="video/webm">
+</video>
 <object class="sea" type="image/svg+xml" data="/squid.svg" aria-label="A squid whose skin changes colour. Touch the water and it makes rings; click, and the squid leaves in a cloud of ink."></object>
 <p class="hint">Stir the water. <span class="mouse">Click</span><span class="finger">Tap</span> for ink.</p>
 </div>
@@ -123,7 +128,7 @@ let b = a</pre>
 </section>
 <section class="band yellow" id="made">
 <div class="wide two"><h2><span>Built with</span> <span>Squid</span></h2>
-<p>Squid works out the waves, draws the squid, cuts the letters and serves this site. There is no JavaScript on any page: <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/src/sea.sq">the sea</a> is a picture that a Squid program has written. <a href="/tour/">Take the full tour</a> or <a href="/tour/#live">draw together on the server</a>.</p></div>
+<p>Squid draws the squid, cuts the letters and serves this site. <a href="https://github.com/kcirtapfromspace/squid-lang/tree/v1/site/film">The water</a> is Squid too. It follows the light through the waves, lets a drop fall into a basin of a million particles, and packs the pictures into a video. There is no JavaScript on any page. <a href="/tour/">Take the full tour</a> or <a href="/tour/#live">draw together on the server</a>.</p></div>
 <div class="wide" id="self"><h3>Squid compiles itself</h3><p>In these recorded builds, three generations of the compiler produced identical C. Each dot represents one bit of the output’s fingerprint.</p>
 <div class="generations">{{part:generations}}</div>
 <details><summary>Compare all 256 bits</summary><pre>{{file:record/self.txt}}</pre><p>Each row starts with the complete SHA-256 digest. <a href="/tour/#self">How the compilers compare</a></p></details>

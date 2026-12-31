@@ -1,0 +1,311 @@
+//! Clear water over sand, by ray tracing. Lengths are in metres, z goes up, and the still surface is at z = 0.
+//! After `LOOP` seconds everything is where it was, so that a film of it has no end.
+import "std/math"
+
+pub const LOOP: f64 = 8.0
+/// How much slower than in nature the waves run. That makes the water look calm, and larger.
+const CALM: f64 = 0.38
+const GRAVITY: f64 = 9.81
+/// How much light slows down in water.
+const BEND: f64 = 1.333
+const TURN = 4096
+/// Where the sun stands, and where the camera looks: down at 46 degrees.
+pub const SUN: V = V { x: 0.299940018, y: 0.519896031, z: 0.799840048 }
+pub const AHEAD: V = V { x: 0.0, y: 0.696706709, z: -0.717356091 }
+
+pub fn clamp(x: f64, low: f64, high: f64) -> f64 { if x < low { low } else if x > high { high } else { x } }
+pub fn mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+pub fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+/// A number from 0 to 1 that is always the same for the same `n`.
+pub fn scatter(n: i64) -> f64 {
+    let x = (n.to_f64() * 12.9898 + 4.1414).sin() * 43758.5453
+    x - x.floor()
+}
+
+pub struct V { x: f64, y: f64, z: f64 }
+pub fn V.plus(self, b: V) -> V { V { x: self.x + b.x, y: self.y + b.y, z: self.z + b.z } }
+pub fn V.minus(self, b: V) -> V { V { x: self.x - b.x, y: self.y - b.y, z: self.z - b.z } }
+pub fn V.times(self, k: f64) -> V { V { x: self.x * k, y: self.y * k, z: self.z * k } }
+pub fn V.by(self, b: V) -> V { V { x: self.x * b.x, y: self.y * b.y, z: self.z * b.z } }
+pub fn V.dot(self, b: V) -> f64 { self.x * b.x + self.y * b.y + self.z * b.z }
+pub fn V.unit(self) -> V { self.times(1.0 / self.dot(self).sqrt()) }
+pub fn V.toward(self, b: V, t: f64) -> V { self.plus(b.minus(self).times(t)) }
+pub fn V.cross(self, b: V) -> V {
+    V { x: self.y * b.z - self.z * b.y, y: self.z * b.x - self.x * b.z, z: self.x * b.y - self.y * b.x }
+}
+
+/// Waves on a square that fits to itself on all sides, turned a little so that nobody sees the squares.
+struct Tile { size: f64, n: i64, cos: f64, sin: f64, at: Vec(f64) }
+/// One of them: how often it fits into the square both ways, how often it comes around in a loop, its height and where it begins.
+struct Wave { i: i64, j: i64, turns: i64, high: f64, begin: f64 }
+
+/// `count` waves between `short` and `long`, most of them with the wind, which blows along x. `slope` is how steep all of them make the water.
+fn waves(seed: i64, size: f64, short: f64, long: f64, count: i64, slope: f64) !alloc -> Vec(Wave) {
+    let out: Vec(Wave) = []
+    let k = seed * 1000
+    while out.len() < count {
+        k += 1
+        let length = short * (long / short).pow(scatter(k))
+        let angle = (scatter(k + 311) - 0.5) * math.TAU
+        // Against the wind goes little, and that little makes the pattern stand and flicker.
+        if scatter(k + 623) > 0.25 + 0.75 * (0.5 + 0.5 * angle.cos()).pow(1.5) { continue }
+        let i = (size / length * angle.cos()).round().to_i64()
+        let j = (size / length * angle.sin()).round().to_i64()
+        if i == 0 && j == 0 || out.any(|w| w.i == i && w.j == j) { continue }
+        let steps = math.TAU / size * math.hypot(i.to_f64(), j.to_f64())
+        let turns = max(1.0, ((GRAVITY * steps).sqrt() * CALM * LOOP / math.TAU).round()).to_i64()
+        let steep = slope * (2.0 / count.to_f64()).sqrt() * (0.6 + 0.8 * scatter(k + 941))
+        out.push(Wave { i: i, j: j, turns: turns, high: steep / steps, begin: scatter(k + 1277) })
+    }
+    out
+}
+
+fn tile(ws: Vec(Wave), size: f64, n: i64, turned: f64, t: f64, sines: Vec(f64)) !alloc -> Tile {
+    let at = Vec.filled(n * n * 3, 0.0)
+    let scale = TURN / n
+    for w in ws {
+        let from = ((w.begin - w.turns.to_f64() * t) * TURN.to_f64()).round().to_i64()
+        let kx = math.TAU / size * w.i.to_f64() * w.high
+        let ky = math.TAU / size * w.j.to_f64() * w.high
+        for y in 0..n {
+            let p = (from + w.j * y * scale) & (TURN - 1)
+            let o = y * n * 3
+            for x in 0..n {
+                let q = (p + w.i * x * scale) & (TURN - 1)
+                let c = sines[(q + TURN / 4) & (TURN - 1)]
+                at[o] += w.high * sines[q]
+                at[o + 1] += kx * c
+                at[o + 2] += ky * c
+                o += 3
+            }
+        }
+    }
+    Tile { size: size, n: n, cos: turned.cos(), sin: turned.sin(), at: at }
+}
+
+/// Height and slopes at a place.
+pub struct Lie { h: f64, x: f64, y: f64 }
+
+fn Tile.lie(self, x: f64, y: f64) -> Lie {
+    let n = self.n
+    let u = (x * self.cos + y * self.sin) / self.size
+    let v = (y * self.cos - x * self.sin) / self.size
+    let px = (u - u.floor()) * n.to_f64()
+    let py = (v - v.floor()) * n.to_f64()
+    let ix = px.to_i64()
+    let iy = py.to_i64()
+    let fx = px - ix.to_f64()
+    let fy = py - iy.to_f64()
+    let x0 = ix & (n - 1)
+    let x1 = (ix + 1) & (n - 1)
+    let y0 = (iy & (n - 1)) * n
+    let y1 = ((iy + 1) & (n - 1)) * n
+    let a = (y0 + x0) * 3
+    let b = (y0 + x1) * 3
+    let c = (y1 + x0) * 3
+    let d = (y1 + x1) * 3
+    let wa = (1.0 - fx) * (1.0 - fy)
+    let wb = fx * (1.0 - fy)
+    let wc = (1.0 - fx) * fy
+    let wd = fx * fy
+    let h = self.at[a] * wa + self.at[b] * wb + self.at[c] * wc + self.at[d] * wd
+    let sx = self.at[a + 1] * wa + self.at[b + 1] * wb + self.at[c + 1] * wc + self.at[d + 1] * wd
+    let sy = self.at[a + 2] * wa + self.at[b + 2] * wb + self.at[c + 2] * wc + self.at[d + 2] * wd
+    Lie { h: h, x: sx * self.cos - sy * self.sin, y: sx * self.sin + sy * self.cos }
+}
+
+/// The light on the ground: how much arrives in each little square, where 1 is what would come through still water.
+struct Light { x: f64, y: f64, cell: f64, w: i64, h: i64, at: Vec(f64) }
+
+pub struct Sea { swell: Tile, ripple: Tile, light: Light, sun: V, eye: V, ahead: V, right: V, up: V, zoom: f64 }
+
+/// How deep it is. On the left is a bank of sand, and there the text of the page stands.
+fn depth(x: f64, y: f64) -> f64 { 0.70 + 3.3 * smooth(-3.4, 5.2, x - 0.30 * (y - 5.0)) + 0.10 * (x * 0.9 + 0.6 * (y * 0.7).sin()).sin() }
+
+fn Sea.lie(self, x: f64, y: f64, fine: f64) -> Lie {
+    let a = self.swell.lie(x, y)
+    let b = self.ripple.lie(x, y)
+    Lie { h: a.h + b.h * fine, x: a.x + b.x * fine, y: a.y + b.y * fine }
+}
+
+/// The way of light that comes along `d` and enters water with this slope.
+pub fn into(d: V, s: Lie) -> V {
+    let n = V { x: -s.x, y: -s.y, z: 1.0 }.unit()
+    let c = -d.dot(n)
+    let k = 1.0 / BEND
+    d.times(k).plus(n.times(k * c - (1.0 - k * k * (1.0 - c * c)).sqrt()))
+}
+
+/// Sends light down on a fine grid and counts where it arrives.
+fn Sea.shine(self, x0: f64, y0: f64, x1: f64, y1: f64, cell: f64, dense: i64) !alloc -> Light {
+    let w = ((x1 - x0) / cell).to_i64()
+    let h = ((y1 - y0) / cell).to_i64()
+    let at = Vec.filled(w * h, 0.0)
+    let step = cell / dense.to_f64()
+    let each = 1.0 / (dense * dense).to_f64()
+    let down = self.sun.times(-1.0)
+    for j in 0..h * dense {
+        let y = y0 + (j.to_f64() + 0.5) * step
+        for i in 0..w * dense {
+            let x = x0 + (i.to_f64() + 0.5) * step
+            let s = self.lie(x, y, 1.0)
+            let r = into(down, s)
+            let far = (depth(x, y) + s.h) / -r.z
+            let px = (x + r.x * far - x0) / cell - 0.5
+            let py = (y + r.y * far - y0) / cell - 0.5
+            if px < 0.0 || py < 0.0 { continue }
+            let ix = px.to_i64()
+            let iy = py.to_i64()
+            if ix + 1 >= w || iy + 1 >= h { continue }
+            let fx = px - ix.to_f64()
+            let fy = py - iy.to_f64()
+            let o = iy * w + ix
+            at[o] += each * (1.0 - fx) * (1.0 - fy)
+            at[o + 1] += each * fx * (1.0 - fy)
+            at[o + w] += each * (1.0 - fx) * fy
+            at[o + w + 1] += each * fx * fy
+        }
+    }
+    Light { x: x0, y: y0, cell: cell, w: w, h: h, at: at }
+}
+
+fn Light.get(self, x: f64, y: f64) -> f64 {
+    let px = (x - self.x) / self.cell - 0.5
+    let py = (y - self.y) / self.cell - 0.5
+    if px < 0.0 || py < 0.0 { return 1.0 }
+    let ix = px.to_i64()
+    let iy = py.to_i64()
+    if ix + 1 >= self.w || iy + 1 >= self.h { return 1.0 }
+    let fx = px - ix.to_f64()
+    let fy = py - iy.to_f64()
+    let o = iy * self.w + ix
+    (self.at[o] * (1.0 - fx) + self.at[o + 1] * fx) * (1.0 - fy) + (self.at[o + self.w] * (1.0 - fx) + self.at[o + self.w + 1] * fx) * fy
+}
+
+/// The sky that the water shows: bright at the rim, deep above, with a few long clouds. Without them nobody would see the shape of the surface.
+pub fn sky(d: V, sun: V) -> V {
+    let up = clamp(d.z, 0.0, 1.0)
+    let c = V { x: 0.93, y: 0.99, z: 0.97 }.toward(V { x: 0.03, y: 0.38, z: 0.46 }, smooth(0.10, 0.95, up))
+    let along = d.x * 2.1 + d.y * 0.7
+    let across = d.y * 2.4 - d.x * 0.8
+    let cloud = smooth(0.15, 0.85, 0.5 + 0.5 * (along * 2.3 + 0.8 * (across * 1.7).sin()).sin() * (across * 2.9 + 0.6 * (along * 1.3).sin()).cos())
+    c = c.toward(V { x: 1.25, y: 1.27, z: 1.24 }, 0.85 * cloud)
+    let near = clamp(d.dot(sun), 0.0, 1.0)
+    c.plus(V { x: 1.0, y: 0.97, z: 0.88 }.times(0.9 * near.pow(30.0) + 4.0 * near.pow(500.0) + 40.0 * smooth(0.9990, 0.9998, near)))
+}
+
+/// What is seen along a way from the eye.
+fn Sea.look(self, d: V) -> V {
+    let haze = V { x: 0.955, y: 0.985, z: 0.972 }
+    if d.z > -0.02 { return haze }
+    let far = self.eye.z / -d.z
+    let fine = 1.0 / (1.0 + (far / 16.0) * (far / 16.0))
+    let s = Lie { h: 0.0, x: 0.0, y: 0.0 }
+    for _ in 0..4 {
+        far = (self.eye.z - s.h) / -d.z
+        s = self.lie(self.eye.x + d.x * far, self.eye.y + d.y * far, fine)
+    }
+    let x = self.eye.x + d.x * far
+    let y = self.eye.y + d.y * far
+    let n = V { x: -s.x, y: -s.y, z: 1.0 }.unit()
+    let c = clamp(-d.dot(n), 0.02, 1.0)
+    let back = d.plus(n.times(2.0 * c))
+    // Real water gives back less. This is what a picture needs to look wet.
+    let mirror = 0.05 + 0.95 * (1.0 - c).pow(4.0)
+    let r = into(d, s)
+    let deep = depth(x, y)
+    let way = (deep + s.h) / -r.z
+    let fx = x + r.x * way
+    let fy = y + r.y * way
+    // Sand: a few grains of colour, and the small ridges that waves leave.
+    let grain = 0.96 + 0.04 * (fx * 5.1 + 1.3 * (fy * 2.3).sin()).sin() * (fy * 6.7 + 1.7 * (fx * 1.9).sin()).sin()
+    let lit = 0.34 + 0.74 * self.light.get(fx, fy)
+    let sand = V { x: 0.98, y: 0.93, z: 0.86 }.times(grain * lit)
+    let path = way + deep * 0.6
+    let left = V { x: (-0.44 * path).exp(), y: (-0.125 * path).exp(), z: (-0.165 * path).exp() }
+    let glow = V { x: 0.0, y: 0.335, z: 0.37 }
+    let body = sand.by(left).plus(glow.times(1.0 - (-0.30 * path).exp()))
+    let seen = body.times(1.0 - mirror).plus(sky(V { x: back.x, y: back.y, z: back.z.abs() }, self.sun).times(mirror))
+    seen.toward(haze, 1.0 - (-(far / 21.0) * (far / 21.0)).exp())
+}
+
+/// The sea at `t`, from 0 to 1, with the camera in place. `fine` is how closely the light is counted: 1 for the film.
+pub fn sea(t: f64, coarse: f64) !alloc -> Sea {
+    let sines: Vec(f64) = []
+    for i in 0..TURN { sines.push((i.to_f64() / TURN.to_f64() * math.TAU).sin()) }
+    let swell = tile(waves(3, 9.0, 1.1, 4.6, 24, 0.17), 9.0, 512, 0.35, t, sines)
+    let ripple = tile(waves(8, 3.4, 0.38, 1.15, 24, 0.080), 3.4, 512, -0.62, t, sines)
+    let ahead = AHEAD
+    let right = V { x: 1.0, y: 0.0, z: 0.0 }
+    let out = Sea {
+        swell: swell, ripple: ripple, light: Light { x: 0.0, y: 0.0, cell: 1.0, w: 0, h: 0, at: [] },
+        sun: SUN, eye: V { x: 0.0, y: 0.0, z: 5.2 }, ahead: ahead, right: right, up: right.cross(ahead), zoom: 1.12
+    }
+    out.light = out.shine(-12.0, 0.0, 14.0, 20.0, 0.018 * coarse, 3)
+    out
+}
+
+/// The picture, three bytes for each point. Each is the mean of `rays` times `rays`.
+pub fn Sea.picture(self, w: i64, h: i64, rays: i64) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    out.reserve(w * h * 3)
+    let half = h.to_f64() * 0.5
+    let share = 1.0 / rays.to_f64()
+    for y in 0..h {
+        for x in 0..w {
+            let sum = V { x: 0.0, y: 0.0, z: 0.0 }
+            for k in 0..rays * rays {
+                let sx = (x.to_f64() + ((k % rays).to_f64() + 0.5) * share - w.to_f64() * 0.5) / half
+                let sy = (half - y.to_f64() - ((k / rays).to_f64() + 0.5) * share) / half
+                let c = self.look(self.ahead.times(self.zoom * 2.0).plus(self.right.times(sx)).plus(self.up.times(sy)).unit())
+                // Brighter than paper is not possible, so the last bit is pressed together, for each ray by itself.
+                sum = sum.plus(V { x: press(c.x), y: press(c.y), z: press(c.z) })
+            }
+            for v in [sum.x, sum.y, sum.z] { out.push(shade(v * share * share)) }
+        }
+    }
+    out
+}
+
+pub fn press(x: f64) -> f64 { if x < 0.72 { x } else { 1.0 - 0.28 * (-(x - 0.72) / 0.28).exp() } }
+pub fn shade(x: f64) -> u8 {
+    let v = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 }
+    (clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_i64().to_u8()
+}
+
+test "after a loop everything is where it was, and in between it is not" {
+    let sines: Vec(f64) = []
+    for i in 0..TURN { sines.push((i.to_f64() / TURN.to_f64() * math.TAU).sin()) }
+    let ws = waves(3, 9.0, 1.1, 4.6, 24, 0.17)
+    let begin = tile(ws, 9.0, 64, 0.35, 0.0, sines)
+    let half = tile(ws, 9.0, 64, 0.35, 0.5, sines)
+    let again = tile(ws, 9.0, 64, 0.35, 1.0, sines)
+    let far = 0.0
+    for i, x in begin.at {
+        assert((x - again.at[i]).abs() < 1e-9)
+        far = max(far, (x - half.at[i]).abs())
+    }
+    assert(far > 0.02)
+}
+
+test "light bends towards the ground, and none gets lost on the way" {
+    let d = V { x: 0.6, y: 0.0, z: -0.8 }
+    let r = into(d, Lie { h: 0.0, x: 0.0, y: 0.0 })
+    assert((r.dot(r) - 1.0).abs() < 1e-9)
+    // The law of Snellius.
+    assert((r.x - 0.6 / BEND).abs() < 1e-9 && r.z < d.z)
+    let s = sea(0.25, 4.0)
+    let sum = 0.0
+    let n = 0
+    // Away from the rim, where light also comes from outside.
+    for j in s.light.h / 4..s.light.h * 3 / 4 {
+        for i in s.light.w / 4..s.light.w * 3 / 4 {
+            sum += s.light.at[j * s.light.w + i]
+            n += 1
+        }
+    }
+    assert((sum / n.to_f64() - 1.0).abs() < 0.03)
+}

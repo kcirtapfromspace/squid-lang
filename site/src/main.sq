@@ -121,7 +121,7 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
     for file in fs.walk(out)? {
         if !file.ends_with(".html") { continue }
         for part in fs.read_text(out + "/" + file)?.split("href=\"")[1..] {
-            let link = html.unescape(part.split("\"")[0].split("#")[0])
+            let link = html.unescape(part.split("\"")[0].split("#")[0].split("?")[0])
             // The default branch holds the first Squid, so a link has to name this one.
             let target = if link == source + "/tree/v1" || link.starts_with(source + "/blob/v1/") || link.starts_with(source + "/tree/v1/") {
                 root + "/../" + link[source.len() + 8..]
@@ -149,11 +149,13 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    art.write(root, out)?
+    let made = art.made(root)?
+    art.write(root, out, made)?
     let modules = modules(exe)?
     let parts = front.parts(root)?
     parts["modules"] = library.names(modules)
     parts["module-count"] = "${modules.len()}"
+    parts["made"] = made
     site.write("index.html", home.render(root, template, version, parts)?)?
     site.write("tour/index.html", home.render(root, fs.read_text(root + "/templates/tour.html")?, version, parts)?)?
     site.urls.push("/tour/")

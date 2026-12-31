@@ -49,6 +49,7 @@ fn mime(file: str) -> str {
         "avif" => "image/avif"
         "gif" => "image/gif"
         "mp4" => "video/mp4"
+        "webm" => "video/webm"
         _ => "application/octet-stream"
     }
 }
@@ -101,6 +102,16 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
     let compressed = asset.zipped.len() < asset.data.len() && accepts(req.header("Accept-Encoding") ?? "")
     let tag = if compressed { "\"${asset.tag}-gz\"" } else { "\"${asset.tag}\"" }
     let body = if compressed { asset.zipped } else { asset.data }
+    if status == 200 && asset.kind.starts_with("video/") {
+        // Browsers fetch a film in pieces, and Safari plays none that it cannot have that way.
+        let whole = http.Reply { status: 200, body: asset.data }.with_header("Content-Type", asset.kind).with_header("ETag", "\"${asset.tag}\"").with_header("Accept-Ranges", "bytes")
+        let range = if req.header("If-Range").is_none() || req.header("If-Range") == .some("\"${asset.tag}\"") { req.header("Range") } else { .none }
+        let .some(asked) = range else { return whole }
+        let .some([from, to]) = piece(asked, asset.data.len()) else { return http.empty(416).with_header("Content-Range", "bytes */${asset.data.len()}") }
+        whole.status = 206
+        whole.body = asset.data[from..to]
+        return whole.with_header("Content-Range", "bytes ${from}-${to - 1}/${asset.data.len()}")
+    }
     let matches = (req.header("If-None-Match") ?? "").split(",").any(|x| x.trim() == tag || x.trim() == "*" || x.trim() == "W/" + tag)
     if status == 200 && matches {
         status = 304
@@ -109,6 +120,18 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
     let r = http.Reply { status, body }.with_header("Content-Type", asset.kind).with_header("ETag", tag).with_header("Vary", "Accept-Encoding")
     if compressed { r = r.with_header("Content-Encoding", "gzip") }
     r
+}
+
+/// The piece of `size` bytes that `Range: bytes=...` asks for, from the first to behind the last. Of several only one is given.
+fn piece(range: str, size: i64) !alloc -> Option(Vec(i64)) {
+    let [first, last] = range.strip_prefix("bytes=")?.split(",")[0].split("-") else { return .none }
+    let from = 0
+    let to = size
+    if first.trim() == "" { from = max(0, size - last.trim().to_i64()?) } else {
+        from = first.trim().to_i64()?
+        if last.trim() != "" { to = min(size, last.trim().to_i64()? + 1) }
+    }
+    if from < 0 || from >= to { .none } else { .some([from, to]) }
 }
 
 const HEAD = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><link rel=stylesheet href=/style.css><link rel=stylesheet href=/live.css>"
@@ -152,10 +175,10 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
     reply(site.root, req, site.cache, site.board)
 }
 
-fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
+fn secure(r: http.Reply, dynamic: bool, film: bool) !alloc -> http.Reply {
     r.with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
         .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
-        .with_header("Cache-Control", if dynamic { "no-store, no-transform" } else { "no-cache, no-transform" })
+        .with_header("Cache-Control", if dynamic { "no-store, no-transform" } else if film && r.status < 300 { "public, max-age=2592000, no-transform" } else { "no-cache, no-transform" })
 }
 
 /// With a board, open pages follow what is told there.
@@ -170,7 +193,7 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io
     let proxy = env.get("TRUST_PROXY") == .some("1")
     let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
     print("http://${host}:${service.port()}/")
-    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/")))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), (req.path.ends_with(".webm") || req.path.ends_with(".webp")) && req.query.any(|q| q.name == "v")))?)
 }
 
 test "paths and encodings" {
@@ -178,6 +201,15 @@ test "paths and encodings" {
     for bad in ["../x", "/tmp/x", "a/../../x", "a\\b", "./x"] { assert(!safe(bad)) }
     assert(accepts("br, gzip"))
     assert(!accepts("gzip;q=0"))
+}
+
+test "a piece of a film" {
+    assert_eq(piece("bytes=0-", 100), .some([0, 100]))
+    assert_eq(piece("bytes=0-1", 100), .some([0, 2]))
+    assert_eq(piece("bytes=90-200", 100), .some([90, 100]))
+    assert_eq(piece("bytes=-10", 100), .some([90, 100]))
+    assert_eq(piece("bytes=5-9, 20-30", 100), .some([5, 10]))
+    for bad in ["bytes=100-", "bytes=9-5", "bytes=-0", "bytes=", "bytes=a-b", "lines=0-1", "bytes=1-2-3", "bytes=--5"] { assert(piece(bad, 100).is_none()) }
 }
 
 test "one address for every page" {
