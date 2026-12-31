@@ -346,14 +346,16 @@ def test_errors_and_warnings(tmp):
         if got != want:
             bad.append(f"bad_lib ({tgt}): exit {code}, {got}, {out}{err}")
 
-    # task.spawn refused
-    f = tmp / "bad_spawn.sq"
-    f.write_text('import "std/task"\n\nfn main() !alloc !thread {\n    let t = task.spawn(|| 1)\n    let _ = t.join()\n}\n')
-    for tgt in ["wasm", "web"]:
-        code, out, err = run([SQUIDC, "check", "--target", tgt, "--json", str(f)])
-        diags = [json.loads(l) for l in out.splitlines() if l.strip()]
-        if code != 1 or not any(d["code"] == "TGT_NO_THREADS" and d["span"]["line"] == 4 for d in diags):
-            bad.append(f"bad_spawn ({tgt}): exit {code}, diags={diags}, err={err}")
+    # A group requires threads even if it never calls spawn.
+    for name, expr in [("spawn", "task.spawn(|| 1)"), ("group", "task.group(|mut _| 1)"),
+                       ("group_within", "task.group_within(1.0, |mut _| 1)")]:
+        f = tmp / f"bad_{name}.sq"
+        f.write_text('import "std/task"\n\nfn main() !alloc !thread {\n    let _ = ' + expr + '\n}\n')
+        for tgt in ["wasm", "web"]:
+            code, out, err = run([SQUIDC, "check", "--target", tgt, "--json", str(f)])
+            diags = [json.loads(l) for l in out.splitlines() if l.strip()]
+            if code != 1 or not any(d["code"] == "TGT_NO_THREADS" and d["span"]["line"] == 4 for d in diags):
+                bad.append(f"bad_{name} ({tgt}): exit {code}, diags={diags}, err={err}")
 
     # Unexportable pub fn warnings on --target web
     warn_f = tmp / "warn_web.sq"

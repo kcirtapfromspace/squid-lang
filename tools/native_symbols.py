@@ -26,7 +26,7 @@ names = {n for n in names if n.startswith('sqx_') or n in core or
 names.update(re.findall(r'\bconst SqType (sq_t_\w+)\b', c))
 names.update(re.findall(r'^extern [^;\n]*?\b(sq_\w+);', c, re.M))
 names.update(['sq_rejected', 'memcpy', 'memset', 'memcmp', 'free', 'puts'])
-names -= {'sq_block_new', 'sq_site', 'sq_thread_pool', 'sq_confine'}
+names -= {'sq_block_new', 'sq_site', 'sq_thread_pool', 'sq_group', 'sq_confine'}
 table = ''.join(f'ENTRY({n}),\n' for n in sorted(names))
 table += '{"sqx_Vec_push", (uintptr_t)&sq_vec_push},\n'
 abi = hashlib.sha256(source.encode() + table.encode()).hexdigest()[:15]

@@ -1653,6 +1653,16 @@ static double sq_seconds(void) {
 }
 
 
+#ifndef __wasi__
+_Thread_local SqGroup *sq_group;
+
+bool sq_stopping(void) {
+    for (SqGroup *g = sq_group; g; g = g->parent)
+        if (g->stop || (g->until && sq_seconds() >= g->until)) return true;
+    return false;
+}
+#endif
+
 // ---- a lock
 
 #ifdef __wasi__

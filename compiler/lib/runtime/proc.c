@@ -111,12 +111,12 @@ static bool sqx_proc_stopping(void) { return sq_stop_flag; }
 
 static bool sqx_proc_wait_stop(double seconds) {
     double end = sq_seconds() + seconds;
-    while (!sq_stop_flag) {
+    while (!sq_stop_flag && !sq_stopping()) {
         double left = end - sq_seconds();
         if (!(left > 0)) break;
         // Never drain the pipe. Readability broadcasts to every waiter.
         struct pollfd p = {sq_stop_fd, POLLIN, 0};
-        if (poll(&p, 1, sq_proc_ms(left)) < 0 && errno != EINTR) break;
+        if (poll(&p, 1, sq_slice(sq_proc_ms(left))) < 0 && errno != EINTR) break;
     }
     return sq_stop_flag;
 }
@@ -195,8 +195,8 @@ static int sq_proc_pump(pid_t pid, struct pollfd *p, SqStr input, double timeout
             if (r < 0 && errno != EINTR) return errno;
         }
         double left = end - sq_seconds();
-        if (timeout >= 0 && left <= 0) return ETIMEDOUT;
-        int ms = timeout < 0 ? -1 : sq_proc_ms(left);
+        if (timeout >= 0 && (left <= 0 || sq_stopping())) return ETIMEDOUT;
+        int ms = timeout < 0 ? -1 : sq_slice(sq_proc_ms(left));
         if (done && (ms < 0 || ms > 10)) ms = 10;
         if (poll(p, 3, ms) < 0) {
             if (errno == EINTR) continue;

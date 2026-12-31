@@ -87,7 +87,7 @@ enum { WS_TURNS = 100 };
 static void ws_conn_drop(SqHandle *h) {
     WsConn *c = (void *)h;
     if (c->kind == WS_FD && c->fd >= 0) close(c->fd);
-    if (c->kind == WS_TLS && c->curl) curl_easy_cleanup(c->curl);
+    if (c->kind == WS_TLS && c->curl) tls_cleanup(c->curl);
     free(c->buf);
     pthread_mutex_destroy(&c->read_lock);
     pthread_mutex_destroy(&c->write_lock);
@@ -229,7 +229,7 @@ static int64_t sqx_ws__flags(SqHandle *h) {
 /// The time limit of this call of `receive` is over.
 static bool sqx_ws__late(SqHandle *h) {
     WsConn *c = (void *)h;
-    return c->read_until && ws_now() >= c->read_until;
+    return sq_stopping() || (c->read_until && ws_now() >= c->read_until);
 }
 static void sqx_ws__mark_close_received(SqHandle *h) { ((WsConn *)h)->close_received = true; }
 static void sqx_ws__mark_failed(SqHandle *h) { ((WsConn *)h)->failed = true; }
@@ -357,7 +357,7 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         int64_t until = c->write_until ? c->write_until : most ? moved + most : 0;
         // Once a Close is due, nobody waits for ever for one who takes nothing: it may be all that is left to do.
         if (!until && c->close_sent) until = (moved > c->close_at ? moved : c->close_at) + 10000;
-        if (until && now >= until) {
+        if (sq_stopping() || (until && now >= until)) {
             ws_set_err(err, "write timed out");
             return false;
         }
@@ -368,7 +368,7 @@ static bool ws_write_bytes(WsConn *c, const char *data, int64_t len, SqStr *err)
         int64_t wait = until ? until - now : 1000;
         if (!c->write_until && most && wait > most / 8 + 1) wait = most / 8 + 1;
         if (wait > 1000) wait = 1000; // Another thread may have closed.
-        if (poll(&p, 1, ws_poll_ms(wait)) < 0 && errno != EINTR) {
+        if (poll(&p, 1, sq_slice(ws_poll_ms(wait))) < 0 && errno != EINTR) {
             ws_set_errno(err, errno);
             return false;
         }
@@ -592,6 +592,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 
         // It looks up now and then, as another thread may have sent a Close.
         int64_t until = now + (c->owes && !full ? 100 : 5000), next = 0;
+        if (sq_stopping()) return 2;
         if (c->read_until) {
             if (now >= c->read_until) return 2;
             if (c->read_until < until) until = c->read_until;
@@ -633,7 +634,7 @@ static int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err) {
 
         struct pollfd fds[2] = {{c->fd, POLLIN | (full ? POLLOUT : 0), 0}, {c->stop_fd, POLLIN, 0}};
         int r;
-        do r = poll(fds, c->stop_fd >= 0 && !c->stop_notified ? 2 : 1, ws_poll_ms(until - now));
+        do r = poll(fds, c->stop_fd >= 0 && !c->stop_notified ? 2 : 1, sq_slice(ws_poll_ms(until - now)));
         while (r < 0 && errno == EINTR);
         if (r < 0) {
             ws_set_errno(err, errno);
@@ -657,11 +658,11 @@ static void sqx_ws__linger(SqHandle *h, bool reading) {
     pthread_mutex_unlock(&c->write_lock);
     if (sent && !c->close_received && (reading || !pthread_mutex_trylock(&c->read_lock))) {
         char rest[8192];
-        for (int64_t now, until = ws_now() + 2000; !c->cut && (now = ws_now()) < until;) {
+        for (int64_t now, until = ws_now() + 2000; !c->cut && !sq_stopping() && (now = ws_now()) < until;) {
             int64_t n = ws_receive_some(c, rest, sizeof rest, NULL);
             if (n == 0 || n == -2) break;
             struct pollfd p = {c->fd, POLLIN, 0};
-            if (n < 0) poll(&p, 1, (int)(until - now));
+            if (n < 0) poll(&p, 1, sq_slice((int)(until - now)));
         }
         if (!reading) pthread_mutex_unlock(&c->read_lock);
     }

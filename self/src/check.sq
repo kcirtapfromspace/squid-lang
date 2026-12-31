@@ -2290,7 +2290,7 @@ fn Ctx.call_fn(mut self, id: i64, receiver: Option(tir.Node), args: Vec(tree.Arg
         }
     }
     self.add_effects(info.effects, name_span, "`${info.full_name}`")
-    if self.s.target.is_wasm() && (info.name == "spawn" || info.name == "_spawn") && self.s.modules[info.module].name == "std/task" && !self.may_spawn() {
+    if self.s.target.is_wasm() && (info.name == "spawn" || info.name == "_spawn" || info.name == "group" || info.name == "group_within") && self.s.modules[info.module].name == "std/task" && !self.may_spawn() {
         self.err("TGT_NO_THREADS", name_span, "threads do not work in WebAssembly; `task.spawn` cannot be used here")
     }
     for i, p in params { self.passed(out[i].node, p.ty, info.full_name) }

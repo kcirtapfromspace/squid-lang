@@ -178,6 +178,8 @@ pub const PROTOS = """
     uint16_t sq_to_u16_f(double x, const SqSite *s);
     uint32_t sq_to_u32_f(double x, const SqSite *s);
     uint64_t sq_to_u64_f(double x, const SqSite *s);
+    bool sq_stopping(void);
+    int sq_slice(int ms);
     int sq_argc;
     char **sq_argv;
     void sq_start(int argc, char **argv);
@@ -492,9 +494,14 @@ pub const PROTOS = """
     SqHandle *sqx_task__mutex(void *x, const SqType *t);
     void sqx_task__lock(SqHandle *h, const SqSite *site);
     void sqx_task__unlock(SqHandle *h);
-    SqHandle *sqx_task__spawn(SqFn f, const SqSite *site);
     void sqx_task__join(SqHandle *h, const SqSite *site);
+    SqHandle *sqx_task__spawn(SqFn f, const SqSite *site);
     int64_t sqx_task_cores(void);
+    bool sqx_task_stopping(void);
+    SqHandle *sqx_task__begin(bool limited, double seconds);
+    void sqx_task__current(SqHandle *h, const SqSite *site);
+    void sqx_task__stop(SqHandle *h);
+    void sqx_task__finish(SqHandle *h);
     SqHandle *sqx_task__channel(int64_t room, SqVec *shape, const SqType *t);
     bool sqx_task__send(SqHandle *h, const void *x, const SqType *t);
     bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t);
@@ -508,6 +515,7 @@ pub const PROTOS = """
     bool sqx_term__size(int64_t *w, int64_t *h);
     bool sqx_term_resized(void);
     bool sqx_term__read(int64_t ms, SqVec **out);
+    double sqx_retry__now(void);
     double sqx_time_now(void);
     double sqx_time_monotonic(void);
     int64_t sqx_time_now_ms(void);

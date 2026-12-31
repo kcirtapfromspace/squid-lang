@@ -706,6 +706,25 @@ SQ_FROM_F64(uint8_t, u8, -1.0, 256.0) SQ_FROM_F64(uint16_t, u16, -1.0, 65536.0) 
 
 // ---- the program
 
+// The enclosing group outlives the callback and every thread it starts.
+#ifndef __wasi__
+typedef struct SqGroup {
+    SqHandle h;
+    struct SqGroup *parent;
+    struct SqTask *first;
+    int64_t tasks, look_at; // How many there are, and with how many to look for those that have ended.
+    pthread_mutex_t lock;
+    _Atomic bool stop;
+    double until;
+} SqGroup;
+extern _Thread_local SqGroup *sq_group;
+bool sq_stopping(void);
+enum { SQ_SLICE_MS = 10 };
+static inline int sq_slice(int ms) {
+    return sq_group && (ms < 0 || ms > SQ_SLICE_MS) ? SQ_SLICE_MS : ms;
+}
+#endif
+
 extern int sq_argc;
 extern char **sq_argv;
 void sq_start(int argc, char **argv);

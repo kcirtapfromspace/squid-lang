@@ -12,7 +12,7 @@
 /// A thread that is running, or has run.
 pub struct Task(T) { _h: handle, _result: Mutex(Option(T)) }
 
-/// Runs `f` in a thread of its own. Without a `join` it goes on until the program ends.
+/// Runs `f` in a thread of its own. In a group it belongs to that group. Outside, it may outlive the caller.
 pub fn spawn<T>(f: fn() !any -> T) !alloc !thread -> Task(T) {
     let result: Mutex(Option(T)) = Mutex.new(.none)
     let h = _spawn(|| {
@@ -24,13 +24,49 @@ pub fn spawn<T>(f: fn() !any -> T) !alloc !thread -> Task(T) {
 
 extern fn _spawn(f: fn() !any) !alloc !thread -> handle from "squid:site"
 
-/// Waits for the end and gives what the function returned.
+/// Waits even during a stop. The result is still available after a group ends.
 pub trusted fn Task.join<T>(self: Task(T)) !thread -> T {
     _join(self._h)
     self._result.get().unwrap()
 }
 
 extern fn _join(h: handle) !thread from "squid:site"
+
+/// Threads that end together. Only the current group can start work.
+pub struct Group { _h: handle }
+
+extern fn _begin(limited: bool, seconds: f64) !alloc !thread -> handle from "squid"
+extern fn _finish(h: handle) !thread from "squid"
+extern fn _stop(h: handle) !thread from "squid"
+extern fn _current(h: handle) !thread from "squid:site"
+
+/// Runs f, asks its threads to stop and waits for every one before returning.
+pub fn group<T>(f: fn(mut Group) !any -> T) !alloc !thread -> T {
+    let h = _begin(false, 0.0)
+    defer _finish(h)
+    let g = Group { _h: h }
+    f(mut g)
+}
+
+/// Also asks for a stop after seconds. The callback still supplies the result.
+pub fn group_within<T>(seconds: f64, f: fn(mut Group) !any -> T) !alloc !thread -> T {
+    let h = _begin(true, seconds)
+    defer _finish(h)
+    let g = Group { _h: h }
+    f(mut g)
+}
+
+/// Like task.spawn, checking that this group is current.
+pub fn Group.spawn<T>(self: Group, f: fn() !any -> T) !alloc !thread -> Task(T) {
+    _current(self._h)
+    spawn(f)
+}
+
+/// Asks this group and its descendants to stop.
+pub fn Group.stop(self: Group) !thread { _stop(self._h) }
+
+/// True after a stop or a deadline in this group or an enclosing one.
+pub extern fn stopping() !thread -> bool from "squid"
 
 /// How many threads can really run at once.
 pub extern fn cores() !thread -> i64 from "squid"
@@ -102,15 +138,15 @@ pub fn Channel.new<T>(room: i64) !alloc -> Channel(T) {
 
 extern fn _channel<T>(room: i64, shape: Vec(T)) !alloc -> handle from "squid"
 
-/// False when the channel is closed.
+/// False when closed, or when full and the group is stopping.
 pub fn Channel.send<T>(self: Channel(T), x: T) !thread -> bool { _send(self._h, x) }
 
 extern fn _send<T>(h: handle, x: T) !thread -> bool from "squid"
 
-/// Waits for a value. `.none` when the channel is closed and empty.
+/// Waits for a value. `.none` when empty and closed or stopping.
 pub fn Channel.receive<T>(self: Channel(T)) !alloc !thread -> Option(T) { self.receive_within(-1.0) }
 
-/// Waits this many seconds at most.
+/// Waits this many seconds at most. A group stop acts like a timeout.
 pub fn Channel.receive_within<T>(self: Channel(T), seconds: f64) !alloc !thread -> Option(T) {
     let out: Vec(T) = []
     if _receive(self._h, seconds, mut out) { out.pop() } else { .none }
@@ -138,7 +174,7 @@ extern fn _set(h: handle) !thread from "squid"
 
 pub fn Event.is_set(self: Event) !thread -> bool { self.wait(0.0) }
 
-/// Waits this many seconds at most, and says whether it happened.
+/// Waits this many seconds at most. False on timeout or group stop unless already set.
 pub fn Event.wait(self: Event, seconds: f64) !thread -> bool { _wait(self._h, seconds) }
 
 extern fn _wait(h: handle, seconds: f64) !thread -> bool from "squid"

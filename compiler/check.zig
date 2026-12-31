@@ -2229,7 +2229,8 @@ const Ctx = struct {
         };
         c.addEffects(info.effects, name_span, s.diags.print("`{s}`", .{info.full_name}));
         if (s.target.isWasm() and std.mem.eql(u8, s.modules[info.module].name, "std/task") and
-            (std.mem.eql(u8, info.name, "spawn") or std.mem.eql(u8, info.name, "_spawn")))
+            (std.mem.eql(u8, info.name, "spawn") or std.mem.eql(u8, info.name, "_spawn") or
+                std.mem.eql(u8, info.name, "group") or std.mem.eql(u8, info.name, "group_within")))
         {
             var top: *const Ctx = c;
             while (top.parent) |p| top = p;
