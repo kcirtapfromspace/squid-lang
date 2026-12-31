@@ -104,7 +104,7 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
     }
     let r = send(asset, status, req)
     let versions = req.query.filter(|q| q.name == "v")
-    if status == 200 && name.starts_with("water/") { return r.with_header("Cache-Control", "public, max-age=2592000, immutable, no-transform") }
+    if status == 200 && name.starts_with("run/") && name.contains(".") { return r.with_header("Cache-Control", "public, max-age=2592000, immutable, no-transform") }
     if (r.status == 200 || r.status == 206 || r.status == 304) && art.FILMS.contains(name) && versions.len() == 1 && versions[0].value == art.version(asset.tag) {
         return r.with_header("Cache-Control", "public, max-age=2592000, no-transform")
     }
@@ -172,6 +172,12 @@ const HEAD = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewpo
 const SKIN = HEAD + "<title>One skin for everybody</title>"
 const TRY = HEAD + "<title>Check Squid</title>"
 
+/// The head of the editor, with the script that starts the compiler in the browser if the site has been built with one.
+fn starts(site: Site) !alloc !fs -> str {
+    let .ok(version) = fs.read_text(site.root + "/run/editor") else { return TRY }
+    TRY + "<script type=\"module\" src=\"/run/${version}/try.js\"></script>"
+}
+
 fn local(req: http.Incoming) !alloc -> bool {
     let host = (req.header("Host") ?? "").lower()
     for h in req.headers {
@@ -199,18 +205,18 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
         if !local(req) { return http.empty(403) }
         if req.path == "/live/touch" && req.body.len() > 1024 { return http.empty(413) }
         if req.path == "/live/touch" { return live.post(site.room, req) }
-        if req.path == "/try/" { return check.post(site.desk, TRY, req) }
+        if req.path == "/try/" { return check.post(site.desk, starts(site), req) }
     }
     if req.path == "/live/touch" { return http.empty(405).with_header("Allow", "POST") }
     if req.method != "GET" && req.method != "HEAD" {
         return http.empty(405).with_header("Allow", if req.path == "/try/" { "GET, HEAD, POST" } else { "GET, HEAD" })
     }
     if req.path == "/live/" || req.path == "/live/on" { return live.page(site.room, SKIN, req.path == "/live/on" && req.method == "GET") }
-    if let .some(name) = req.path.strip_prefix("/try/") { return check.get(site.desk, TRY, name) }
+    if let .some(name) = req.path.strip_prefix("/try/") { return check.get(site.desk, starts(site), name) }
     reply(site.root, req, site.cache, site.board)
 }
 
-/// Only the front page runs a script: the one that starts the water.
+/// Only the front page and the editor in it run scripts: those that start a Squid program.
 fn secure(r: http.Reply, dynamic: bool, live: bool) !alloc -> http.Reply {
     let r = r
     let scripts = if live { "'self' 'wasm-unsafe-eval'" } else { "'none'" }
@@ -233,7 +239,7 @@ pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io
     let proxy = env.get("TRUST_PROXY") == .some("1")
     let site = Site { board, root: root + "/out", cache: task.Mutex.new(Cache {}), room: live.new(proxy), desk, proxy }
     print("http://${host}:${service.port()}/")
-    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), req.path == "/"))?)
+    .ok(service.run(|req| secure(route(site, req), req.path.starts_with("/live/") || req.path.starts_with("/try/"), req.path == "/" || req.path.starts_with("/try/")))?)
 }
 
 test "paths and encodings" {
@@ -350,11 +356,11 @@ test "conditional retrieval, ranges and freshness use the selected file" {
         assert_eq(header(bad, "Cache-Control"), short)
     }
     // The address of the live water changes with what is in it.
-    fs.make_dir(dir + "/water/abc")?
-    fs.write_text(dir + "/water/abc/live.js", "1")?
-    let live = fetch(http.Incoming { method: "GET", path: "/water/abc/live.js", raw_path: "/water/abc/live.js", query: [], headers: [], body: [] })
+    fs.make_dir(dir + "/run/abc")?
+    fs.write_text(dir + "/run/abc/live.js", "1")?
+    let live = fetch(http.Incoming { method: "GET", path: "/run/abc/live.js", raw_path: "/run/abc/live.js", query: [], headers: [], body: [] })
     assert(live.status == 200 && header(live, "Cache-Control").contains("immutable"))
-    let gone = fetch(http.Incoming { method: "GET", path: "/water/abd/live.js", raw_path: "/water/abd/live.js", query: [], headers: [], body: [] })
+    let gone = fetch(http.Incoming { method: "GET", path: "/run/abd/live.js", raw_path: "/run/abd/live.js", query: [], headers: [], body: [] })
     assert(gone.status == 404 && header(gone, "Cache-Control") == short)
     let missing = fetch(http.Incoming { method: "GET", path: "/missing", raw_path: "/missing", query: [], headers: [], body: [] })
     assert_eq(missing.status, 404)

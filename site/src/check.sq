@@ -7,7 +7,7 @@ import "std/proc"
 import "std/task"
 import "std/time"
 import "std/url"
-import "./highlight"
+import "./verdict"
 
 struct Example { name: str, title: str, code: str, result: str }
 pub struct Desk {
@@ -17,52 +17,20 @@ pub struct Desk {
     waiting: task.Mutex(i64)
 }
 
-const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread", "panic", "ffi"]
-
-fn table(code: str) !alloc -> str {
-    let out = "<p>Check passed.</p>"
-    for row in highlight.signatures(code) {
-        out += "<div class=signature><code>${highlight.html(row.text)}</code><span>"
-        for effect in EFFECTS {
-            let on = if row.effects.contains(effect) || row.effects.contains("any") { " on" } else { "" }
-            out += "<i class=\"cell e-${effect}${on}\" title=\"!${effect}\"></i>"
-        }
-        out += "</span></div>"
-    }
-    out
-}
-
 struct Span { line: i64, start: i64, end: i64 }
 struct Note { text: str }
 struct Fix { text: str }
 struct Diagnostic { message: str, code: str, span: Span, notes: Vec(Note) = [], fix: Option(Fix) = .none }
 
-fn marked(code: str, span: Span) !alloc -> str {
-    let bytes = code.bytes()
-    if span.start < 0 || span.end < span.start || span.end > bytes.len() { return "" }
-    let a = span.start
-    let b = span.start
-    while a > 0 && bytes[a - 1] != 10 { a -= 1 }
-    while b < bytes.len() && bytes[b] != 10 { b += 1 }
-    let end = if span.end < b { span.end } else { b }
-    let before = str.from_utf8_lossy(bytes[a..span.start])
-    let focus = str.from_utf8_lossy(bytes[span.start..end])
-    let after = str.from_utf8_lossy(bytes[end..b])
-    if focus == "" { focus = " " }
-    "${span.line} | ${html.escape(before)}<mark>${html.escape(focus)}</mark>${html.escape(after)}"
-}
-
 fn errors(code: str, output: str) !alloc -> Result(str) {
-    let out = ""
+    let faults: Vec(verdict.Fault) = []
     for line in output.lines() {
         if line.trim() == "" { continue }
         let d: Diagnostic = json.decode(line)?
-        out += "<pre><b>${html.escape(d.code)}</b> ${html.escape(d.message)}\n${marked(code, d.span)}"
-        for n in d.notes { out += "\nNote: " + html.escape(n.text) }
-        out += if d.fix.is_some() { "\nFix can repair this.</pre>" } else { "\nNo automatic fix.</pre>" }
+        faults.push(verdict.Fault { code: d.code, message: d.message, line: d.span.line, start: d.span.start, end: d.span.end, notes: d.notes.map(|n| n.text), can_repair: d.fix.is_some() })
     }
-    if out == "" { return .err(error("no diagnostics")) }
-    .ok(out)
+    if faults.is_empty() { return .err(error("no diagnostics")) }
+    .ok(verdict.failed(code, faults))
 }
 
 fn identifier(b: u8) -> bool {
@@ -116,7 +84,7 @@ fn compile(exe: str, mut code: str, fix: bool) !fs !proc !alloc !time -> Result(
     let left = deadline - time.monotonic()
     if left <= 0.0 { return .err(error("timeout")) }
     let result = limited(exe, dir, ["check", "--json", "main.sq"], left).run()?
-    if result.code == 0 { return .ok(table(code)) }
+    if result.code == 0 { return .ok(verdict.passed(code)) }
     errors(code, result.text())
 }
 

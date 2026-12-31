@@ -2,3 +2,6 @@
 name = "site"
 version = "1.0.0"
 entry = "src/main.sq"
+
+[dependencies]
+squidc = { path = "../self", effects = ["alloc", "env", "fs", "panic"] }

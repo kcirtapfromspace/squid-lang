@@ -51,9 +51,8 @@ pub fn paintings(recorded: str) !alloc -> Vec(Painting) {
 
 // ---- a pattern that hangs others
 
-/// A bar that grows for as long as the program took: one cell for a fiftieth of a second.
-fn growing(seconds: f64, most: f64, class: str) !alloc -> str {
-    let each = 0.02
+/// A bar that grows for as long as the program took. One cell stands for `each` seconds.
+pub fn growing(seconds: f64, most: f64, class: str, each: f64) !alloc -> str {
     let count = (seconds / each).round().to_i64()
     let columns = ""
     for x in 0..(count + 2) / 3 {
@@ -78,7 +77,7 @@ pub fn race(root: str) !alloc !fs -> Result(str) {
         let [name, file, class] = who.split(",") else { continue }
         let seconds = took(fs.read_text("${root}/record/${file}.txt")?, "28")
         let shown = if seconds < 0.001 { "${(seconds * 1e6).to_fixed(1)} µs" } else { "${seconds.to_fixed(1)} s" }
-        out += "<p class=\"row\"><b>${name}</b><span class=\"track\">${if seconds < 0.001 { "" } else { growing(seconds, most, class) }}<em style=\"--at:${seconds.to_fixed(2)}s\">${shown}</em></span></p>\n"
+        out += "<p class=\"row\"><b>${name}</b><span class=\"track\">${if seconds < 0.001 { "" } else { growing(seconds, most, class, 0.02) }}<em style=\"--at:${seconds.to_fixed(2)}s\">${shown}</em></span></p>\n"
     }
     .ok(out)
 }

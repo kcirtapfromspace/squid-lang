@@ -1,0 +1,72 @@
+//! What the compiler says about a program, as a page shows it. The server uses it for whoever has no script, and the browser for the rest.
+import "std/html"
+import "./highlight"
+
+pub struct Fault { code: str, message: str, line: i64, start: i64, end: i64, notes: Vec(str) = [], can_repair: bool = false }
+
+const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread", "panic", "ffi"]
+
+/// Every function with the cells of what it may do.
+pub fn passed(code: str) !alloc -> str {
+    let out = "<p>Check passed.</p>"
+    for row in highlight.signatures(code) {
+        out += "<div class=signature><code>${highlight.html(row.text)}</code><span>"
+        for effect in EFFECTS {
+            let on = if row.effects.contains(effect) || row.effects.contains("any") { " on" } else { "" }
+            out += "<i class=\"cell e-${effect}${on}\" title=\"!${effect}\"></i>"
+        }
+        out += "</span></div>"
+    }
+    out
+}
+
+fn inside(code: str, f: Fault) -> bool { f.start >= 0 && f.end >= f.start && f.end <= code.len() }
+
+/// The line with the fault, and the place in it.
+fn marked(code: str, f: Fault) !alloc -> str {
+    if !inside(code, f) { return "" }
+    let bytes = code.bytes()
+    let a = f.start
+    let b = f.start
+    while a > 0 && bytes[a - 1] != 10 { a -= 1 }
+    while b < bytes.len() && bytes[b] != 10 { b += 1 }
+    let end = min(f.end, b)
+    let part = |from: i64, to: i64| html.escape(str.from_utf8_lossy(bytes[from..to]))
+    let focus = part(f.start, end)
+    if focus == "" { focus = " " }
+    "${f.line} | ${part(a, f.start)}<mark>${focus}</mark>${part(end, b)}"
+}
+
+pub fn failed(code: str, faults: Vec(Fault)) !alloc -> str {
+    let out = ""
+    for f in faults {
+        out += "<pre><b>${html.escape(f.code)}</b> ${html.escape(f.message)}\n${marked(code, f)}"
+        for n in f.notes { out += "\nNote: " + html.escape(n) }
+        out += if f.can_repair { "\nFix can repair this.</pre>" } else { "\nNo automatic fix.</pre>" }
+    }
+    out
+}
+
+/// The text again with a mark at every fault (they come in order), to lie under the one that somebody writes in.
+pub fn under(code: str, faults: Vec(Fault)) !alloc -> str {
+    let bytes = code.bytes()
+    let out = ""
+    let at = 0
+    for f in faults {
+        if !inside(code, f) || f.start < at { continue }
+        out += html.escape(str.from_utf8_lossy(bytes[at..f.start])) + "<mark>"
+        out += html.escape(str.from_utf8_lossy(bytes[f.start..f.end])) + if f.end == f.start { " </mark>" } else { "</mark>" }
+        at = f.end
+    }
+    out + html.escape(str.from_utf8_lossy(bytes[at..]))
+}
+
+test "a fault is marked in its line, and in the text" {
+    let code = "let a = 1\nlet <b> = é\n"
+    let f = Fault { code: "X", message: "a < b", line: 2, start: 14, end: 17, notes: ["see & look"], can_repair: true }
+    assert_eq(failed(code, [f]), "<pre><b>X</b> a &lt; b\n2 | let <mark>&lt;b&gt;</mark> = é\nNote: see &amp; look\nFix can repair this.</pre>")
+    assert_eq(under(code, [f, f]), "let a = 1\nlet <mark>&lt;b&gt;</mark> = é\n")
+    let far = Fault { code: "X", message: "m", line: 9, start: 4, end: 900 }
+    assert_eq(under(code, [far]), html.escape(code))
+    assert(!failed(code, [far]).contains("<mark>"))
+}

@@ -1,5 +1,5 @@
-// Tries the live water of the front page in real browsers, with Playwright:
-//   NODE_PATH=... node site/tests/water.cjs [desktop phone without webkit slow]     AT=http://127.0.0.1:4173 for another address
+// Tries what runs live on the front page in real browsers, with Playwright: the water, the editor and the race.
+//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit slow editor race]     AT=http://127.0.0.1:4173 for another address
 const { chromium, webkit } = require('playwright-core')
 const at = process.env.AT || 'http://127.0.0.1:4173'
 const want = (what, ok, more = '') => { console.log(ok ? 'ok  ' : 'FAIL', what, more); if (!ok) process.exitCode = 1 }
@@ -75,6 +75,42 @@ const runs = {
     const { browser, page, bad, got } = await open([1440, 900], {}, webkit); await visit(page, 2000)
     await page.mouse.move(1000, 600); await page.mouse.move(1290, 640, { steps: 20 }); await page.mouse.down(); await page.waitForTimeout(900); await page.mouse.move(1230, 430, { steps: 10 }); await page.mouse.up()
     want('WebKit: live', (await state(page)).alive && !bad.length && got.filter(x => /wasm/.test(x)).length === 1, `${await rate(page)} pictures/s ${bad.join(' | ').slice(0, 300)}`); await browser.close()
+  },
+  async editor() {
+    for (const kind of [chromium, webkit]) {
+      const { browser, page, bad, got } = await open([1440, 900], {}, kind), who = kind === chromium ? '' : 'WebKit: '
+      await visit(page, 500); want(who + 'the compiler waits until somebody comes', !got.some(x => /editor/.test(x)))
+      await page.evaluate(() => scrollTo({ top: document.querySelector('#try').offsetTop, behavior: 'instant' }))
+      const f = await (await page.waitForSelector('iframe.try')).contentFrame(), area = f.locator('textarea'), told = async () => (await f.locator('.result').innerText()).replace(/\s+/g, ' ')
+      await f.waitForSelector('body.alive', { timeout: 9000 })
+      want(who + 'the fault stands there and is marked', /EFF_MISSING/.test(await told()) && await f.locator('.paper mark').innerText() === 'send')
+      await f.locator('button[value=fix]').click(); want(who + 'Fix repairs it', /Check passed/.test(await told()) && /!net/.test(await area.inputValue()))
+      await area.focus(); await page.keyboard.press((process.platform === 'darwin' ? 'Meta' : 'Control') + '+z'); await page.waitForTimeout(300); want(who + 'and that can be undone', /EFF_MISSING/.test(await told()))
+      await area.fill('fn main() !io { print("<b>" + 1) }\n'); await page.waitForTimeout(400); want(who + 'what is written is checked, and is text', /TYP_/.test(await told()) && !await f.locator('.paper b, .result pre b b').count())
+      // Half a program at every letter, and one that is nothing but brackets.
+      await area.fill(''); await area.pressSequentially('struct P { x: i64 }\nfn f(p: P) -> i64 { match p.x { 1 => "${"a"}".len(), _ => 0 } }\n', { delay: 12 }); await page.waitForTimeout(400)
+      want(who + 'every half of a program', /Check passed/.test(await told()), (await told()).slice(0, 80))
+      await area.fill('fn f() -> i64 { ' + '('.repeat(6000)); await page.waitForTimeout(900); want(who + 'six thousand brackets', await f.locator('textarea').count() === 1 && (await told()).length > 0, (await told()).slice(0, 60))
+      want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
+    }
+    const lost = await open([1440, 900]); await lost.page.route('**/editor.wasm', r => r.abort()); await lost.page.goto(at + '/try/', { waitUntil: 'commit' }); await lost.page.waitForTimeout(900)
+    await lost.page.locator('button[value=fix]').click(); await lost.page.waitForTimeout(1500)
+    want('the compiler does not come: the server checks', /Check passed/.test(await lost.page.locator('.result').innerText()) && !/browser/.test(await lost.page.locator('.result').innerText())); await lost.browser.close()
+  },
+  async race() {
+    for (const kind of [chromium, webkit]) {
+      const { browser, page, bad } = await open([1440, 900], {}, kind), who = kind === chromium ? '' : 'WebKit: '
+      await visit(page, 500); await page.evaluate(() => scrollTo({ top: document.querySelector('#speed').offsetTop, behavior: 'instant' }))
+      want(who + 'the recorded race until then', !await page.locator('.race.alive').count()); await page.locator('label[for=s3]').click()
+      const end = async () => { await page.waitForFunction(() => document.querySelector('.outcome').textContent, null, { timeout: 9000 }); return (await page.locator('.lanes').innerText() + ' ' + await page.locator('.outcome').innerText()).replace(/\s+/g, ' ') }
+      const pick = n => page.locator('#letters').evaluate((x, n) => { x.value = n; x.dispatchEvent(new Event('input')); x.dispatchEvent(new Event('change')) }, n)
+      const first = await end(); want(who + 'both came in', /Squid \d+ [nµ]s Your browser [\d.]+ (s|ms|µs)/.test(first), first)
+      // Whoever changes their mind in the middle gets the new race only.
+      await pick(34); await page.waitForTimeout(150); await pick(22); await page.waitForTimeout(100); const next = await end(); want(who + 'a new race ends the old one', !/stopped/.test(next) && await page.locator('h3 .letters').innerText() === '22', next)
+      want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
+    }
+    const lost = await open([1440, 900]); await lost.page.route('**/racing.wasm', r => r.abort()); await visit(lost.page, 500); await lost.page.locator('label[for=s3]').click({ force: true }); await lost.page.waitForTimeout(700)
+    want('the module does not come: the recorded race', await lost.page.locator('.recorded').isVisible()); await lost.browser.close()
   },
   async slow() {
     const { browser, page } = await open([1440, 900], {}, chromium, []); await visit(page); const t = Date.now(); let s, fast = 0

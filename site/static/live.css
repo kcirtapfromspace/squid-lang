@@ -49,3 +49,14 @@ html:has(.checker){background:var(--ink)}
 .signature .cell{width:20px;height:20px}
 .checker{--alloc:#a9b6bf;--panic:#f6f8f6;--net:#2bc0b1;--db:#a67be0;--time:#6f95ff;--fs:#f0437c;--proc:#9cc43a;--env:#c99a63;--ffi:#93a0aa;--thread:#dd6fc3}
 @media (max-width:760px){.checker{grid-template-columns:minmax(0,1fr)}.checker textarea{height:255px}.result{max-height:none}}
+/* The compiler in the browser: under the text that somebody writes lie the same text in colours, and the marks of the faults. */
+.paper{position:relative;margin:0 0 16px;border-radius:18px;background:var(--pearl);overflow:hidden;--k:#b3123f;--t:#1c52b8;--s:#0b6e64;--n:#a34900;--v:#8b2f8f}
+.checker .paper textarea{position:relative;margin:0;background:none;color:transparent;caret-color:var(--ink)}
+.checker .paper textarea::selection{background:#24123a2e;color:transparent}
+.paper pre{position:absolute;inset:0;margin:0;padding:20px 22px;font:14.5px/1.6 var(--mono);tab-size:4;white-space:pre;overflow:hidden;color:var(--ink);pointer-events:none;background:none;overflow-wrap:normal}
+.paper pre:first-child{color:transparent}
+.paper mark{background:#ffcf5c;color:transparent;border-radius:4px;box-shadow:0 0 0 2px #ffcf5c}
+.aloud{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.checker.alive button[value=check]{display:none}
+.result>.small{font-size:14px;font-weight:400;color:#b9a9cf;margin-top:14px}
+@media (forced-colors:active){.paper pre{display:none}.checker .paper textarea{color:CanvasText}}

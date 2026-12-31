@@ -1,0 +1,79 @@
+/// The front of the compiler for other programs: what is wrong with a text, and the text with every repair made. It writes nothing
+/// and starts nothing, so it also runs in a browser, where the site uses it.
+
+import "./diag"
+import "./project"
+import "./sema"
+
+/// Where a text of this package would stand. Nothing is there.
+const HOME = "/a program of its own"
+
+/// Something the compiler has to say. `start` and `end` are bytes of the text, or both -1 if it is about a place outside of it.
+pub struct Fault { warning: bool, code: str, message: str, line: i64, column: i64, start: i64, end: i64, notes: Vec(str), can_repair: bool }
+
+fn analysed(text: str) !alloc !env !fs !panic -> diag.Diags {
+    let p = project.init("")
+    let file = HOME + "/main.sq"
+    // The first two stand for files that must not be looked for.
+    for name in ["squid.toml", "squid.lock"] { p.overlay["${HOME}/${name}"] = "" }
+    p.overlay[file] = text
+    p.root = p.load(file, p.open_package(HOME, .some("main"))).unwrap()
+    let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root }
+    p.diags = diag.Diags {}
+    p.modules = []
+    if s.diags.errors == 0 { s.run() }
+    let d = s.diags
+    d.sort()
+    d
+}
+
+fn own(d: diag.Diags) -> i64 {
+    for i, f in d.files { if f.path.starts_with(HOME) && f.path.ends_with(".sq") { return i } }
+    -1
+}
+
+/// What `squidc check` finds in a program of one file, in the order of the text.
+pub fn check(text: str) !alloc !env !fs !panic -> Vec(Fault) {
+    let d = analysed(text)
+    let file = own(d)
+    d.list.map(|x| {
+        let at = d.pos(x.span.file, x.span.start)
+        let here = x.span.file == file
+        Fault {
+            warning: x.warning, code: x.code, message: x.message, line: at.line, column: at.col
+            start: if here { x.span.start } else { -1 }, end: if here { x.span.end } else { -1 }
+            notes: x.notes.map(|n| n.text), can_repair: x.fix.is_some()
+        }
+    })
+}
+
+/// The text after `squidc fix`: as it was if there is nothing that the compiler can repair.
+pub fn fix(text: str) !alloc !env !fs !panic -> str {
+    let best = text
+    for _ in 0..20 {
+        let d = analysed(best)
+        let .some(better) = d.repaired(own(d)) else { break }
+        best = better.text
+    }
+    best
+}
+
+test "faults have their place, and repairs are made until none is left" {
+    let wrong = "import \"std/fs\"\nimport \"std/json\"\n\nfn f(path: str) -> str { fs.read_text(path) ?? \"\" }\n\nfn main() !io { print(f(\"a\")) }\n"
+    let found = check(wrong)
+    assert_eq(found.map(|f| f.code), ["IMP_UNUSED_IMPORT", "EFF_MISSING"])
+    assert_eq(found[1].line, 4)
+    assert_eq(wrong[found[1].start..found[1].end], "f")
+    assert(found.all(|f| f.can_repair))
+    let right = fix(wrong)
+    assert(right.contains("fn f(path: str) !alloc !fs -> str"))
+    assert(!right.contains("json"))
+    assert_eq(check(right).len(), 0)
+    assert_eq(fix(right), right)
+}
+
+test "a program cannot reach the files beside it" {
+    let found = check("import \"./lib\"\nimport \"other\"\nfn main() {}\n")
+    assert_eq(found.map(|f| f.code), ["IMP_NOT_FOUND", "IMP_NOT_FOUND"])
+    assert(check("fn").len() > 0)
+}

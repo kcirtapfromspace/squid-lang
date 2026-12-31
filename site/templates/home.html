@@ -15,8 +15,8 @@
 <link rel="icon" href="/eye.svg" type="image/svg+xml">
 <link rel="preload" href="/loligo.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="/sea.webp?v={{part:sea.webp}}" as="image" fetchpriority="high">
-<link rel="modulepreload" href="/water/{{part:water}}/live.js">
-<link rel="modulepreload" href="/water/{{part:water}}/water.js">
+<link rel="modulepreload" href="/run/{{part:water}}/live.js">
+<link rel="modulepreload" href="/run/{{part:water}}/water.js">
 <link rel="stylesheet" href="/style.css">
 <link rel="stylesheet" href="/home.css">
 <style>{{part:motion}}</style>
@@ -55,7 +55,7 @@
 <button class="startle play" type="button">Startle the squid</button>
 </div>
 </section>
-<script type="module" async src="/water/{{part:water}}/live.js"></script>
+<script type="module" async src="/run/{{part:water}}/live.js"></script>
 
 <section class="band pearl" id="why">
 <div class="wide">
@@ -68,7 +68,7 @@
 
 <section class="band ink" id="try">
 <div class="wide two"><h2>Try Squid</h2>
-<p>The first example sends a file but leaves <code>!net</code> out of its signature. Press <strong>Fix</strong>, then remove <code>!fs</code> and press <strong>Check</strong>. The server checks your code without running it.</p></div>
+<p>The first example sends a file but leaves <code>!net</code> out of its signature. Press <strong>Fix</strong>, then take <code>!fs</code> out and check again. The compiler looks at your code and does not run it.</p></div>
 <div class="wide"><iframe class="try" src="/try/" title="Check a Squid program" loading="lazy"></iframe></div>
 </section>
 
@@ -126,16 +126,24 @@ let b = a</pre>
 <p class="small">One cell is a twentieth of a second, a fiftieth of a megabyte on disk, or half a megabyte of memory. The program uses the libcurl and SQLite of the system.</p>
 </div>
 <div class="panel p3">
-<h3>Does <code>^(a+)+$</code> match 28 a's and an exclamation mark?</h3>
-{{part:race}}
-<p class="small">You are watching it in real time. One cell is a fiftieth of a second. One letter more doubles the time in Node and Python. The time that Squid's <code>std/regex</code> needs grows with the text only, whatever the pattern.</p>
+<h3>Does <code>^(a+)+$</code> match <span class="letters">28</span> a's and an exclamation mark?</h3>
+<div class="race">
+<div class="recorded">{{part:race}}
+<p class="small">You are watching it in real time. One cell is a fiftieth of a second. One letter more doubles the time in Node and Python. The time that Squid's <code>std/regex</code> needs grows with the text only, whatever the pattern.</p></div>
+<div class="raced">
+<p class="choose"><label for="letters">How many a's?</label> <input id="letters" type="range" min="16" max="34" value="26"> <output class="letters" for="letters">26</output> <button type="button">Again</button></p>
+<div class="lanes"></div>
+<p class="outcome" role="status"></p>
+<p class="small">Both run on your machine, now. Your browser's own <code>RegExp</code> tries every way to share out the a's, and one letter more doubles them. Squid's <code>std/regex</code> follows all of them at once, so its time grows with the text only, whatever the pattern.</p></div>
+</div>
 </div>
 </div>
 <div class="wide foot"><a href="/tour/#time">Explore a profile</a> · <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/src/record.sq">Benchmark recorder</a></div>
 </section>
+<script type="module" async src="/run/{{part:racing}}/race.js"></script>
 <section class="band yellow" id="made">
 <div class="wide two"><h2><span>Built with</span> <span>Squid</span></h2>
-<p>Squid draws the squid, cuts the letters and serves this site. <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/src/water.sq">The water</a> is a Squid program too, and it runs in your browser: up to sixty times a second it works out the waves, the light, the drops and what the squid makes of you. A browser lets only JavaScript start a program like that, so this page has <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/live/live.js">a small script</a> that passes messages, and a loader that <code>squidc</code> writes. No other page has any. <a href="/tour/">Take the full tour</a> or <a href="/tour/#live">draw together on the server</a>.</p></div>
+<p>Squid draws the squid, cuts the letters and serves this site. <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/src/water.sq">The water</a> is a Squid program too, and it runs in your browser: up to sixty times a second it works out the waves, the light, the drops and what the squid makes of you. A browser lets only JavaScript start a program like that, so this page has <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/live/live.js">a small script</a> that passes messages, and a loader that <code>squidc</code> writes. The editor and the race have the same. No other page has any. <a href="/tour/">Take the full tour</a> or <a href="/tour/#live">draw together on the server</a>.</p></div>
 <div class="wide" id="self"><h3>Squid compiles itself</h3><p>In these recorded builds, three generations of the compiler produced identical C. Each dot represents one bit of the output’s fingerprint.</p>
 <div class="generations">{{part:generations}}</div>
 <details><summary>Compare all 256 bits</summary><pre>{{file:record/self.txt}}</pre><p>Each row starts with the complete SHA-256 digest. <a href="/tour/#self">How the compilers compare</a></p></details>

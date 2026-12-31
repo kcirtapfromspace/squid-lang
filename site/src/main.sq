@@ -141,18 +141,21 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
     .ok
 }
 
-/// What moves on the front page is a program of its own, for the browser. Its three files belong together, so they share a directory
-/// whose name changes with them.
-fn live_water(root: str, exe: str) !alloc !fs !proc -> Result(str) {
-    let dir = root + "/out/water"
-    fs.make_dir(dir + "/new")?
-    let _ = compiler([exe, "build", "--target", "web", "-o", dir + "/new/water.wasm", root + "/src/water.sq"])?
-    fs.remove(dir + "/new/water.d.ts")?
-    fs.copy(root + "/live/live.js", dir + "/new/live.js")?
+/// What runs in the browser is a Squid program of its own, with the scripts that start it. Those files belong together, so they share a
+/// directory whose name changes with them.
+fn bundle(root: str, exe: str, program: str, scripts: Vec(str)) !alloc !fs !proc -> Result(str) {
+    let dir = root + "/out/run/"
+    let new = dir + "new-" + program
+    fs.make_dir(new)?
+    let _ = compiler([exe, "build", "--target", "web", "-o", "${new}/${program}.wasm", "${root}/src/${program}.sq"])?
+    fs.remove("${new}/${program}.d.ts")?
     let all = ""
-    for name in ["live.js", "water.js", "water.wasm"] { all += hash.sha256_hex(fs.read("${dir}/new/${name}")?) }
+    for name in scripts { fs.copy("${root}/live/${name}", "${new}/${name}")? }
+    let names = fs.list(new)?
+    names.sort()
+    for name in names { all += name + hash.sha256_hex(fs.read("${new}/${name}")?) }
     let version = art.version(hash.sha256_hex(all.bytes()))
-    fs.rename(dir + "/new", dir + "/" + version)?
+    fs.rename(new, dir + version)?
     .ok(version)
 }
 
@@ -179,7 +182,10 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
     site.assets()?
-    let water = live_water(root, exe)?
+    let water = bundle(root, exe, "water", ["live.js"])?
+    let racing = bundle(root, exe, "racing", ["race.js", "runner.js"])?
+    // The page of the editor comes from the server, which looks here for the address.
+    fs.write_text(out + "/run/editor", bundle(root, exe, "editor", ["try.js"])?)?
     let made = art.made(root)?
     art.write(root, out, made)?
     let modules = modules(exe)?
@@ -188,6 +194,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     parts["module-count"] = "${modules.len()}"
     for name in art.FILMS { parts[name] = made[name] }
     parts["water"] = water
+    parts["racing"] = racing
     site.write("index.html", home.render(root, template, version, parts)?)?
     site.write("tour/index.html", home.render(root, fs.read_text(root + "/templates/tour.html")?, version, parts)?)?
     site.urls.push("/tour/")

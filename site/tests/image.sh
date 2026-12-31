@@ -27,8 +27,9 @@ n=0
 for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
-    # Only the front page has a script, the one that starts the water.
-    [ "$(grep -oi '<script[^>]*>' /tmp/page || true)" = "$([ "$p" != / ] || echo "<script type=\"module\" async src=\"$(grep -o '/water/[0-9a-f]*/live.js' /tmp/page | head -1)\">")" ] || bad "$p has another script"
+    # Only the front page and the editor in it have scripts: those that start a Squid program.
+    case $p in / | /try/*) want='<script type="module"\( async\)* src="/run/[0-9a-f]*/[a-z]*.js">' ;; *) want='nothing at all' ;; esac
+    [ -z "$(grep -oi '<script[^>]*>' /tmp/page | grep -v "^$want\$" || true)" ] || bad "$p has another script"
     for a in $(grep -oE '(data=|src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)([?]v=[0-9a-f]+)?' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
         [ "$(get -D /tmp/headers -o /tmp/file -w '%{http_code}' "$site$a")" = 200 ] || bad "$p wants $a"
@@ -53,13 +54,21 @@ done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
 [ "$(get -o /dev/null -w '%{http_code} %{redirect_url}' $site/index.html)" = "308 $site/" ] || [ "$(get -o /dev/null -w '%{http_code}' $site/index.html)" = 308 ] || bad index.html
-water=$(get $site/ | grep -o '/water/[0-9a-f]*/' | head -1)
-for f in live.js:text/javascript water.js:text/javascript water.wasm:application/wasm; do
-    get -f -D /tmp/headers -o /tmp/file "$site$water${f%%:*}" || bad "$f"
-    grep -qi '^cache-control: .*immutable' /tmp/headers || bad "$f caching"
-    grep -qi "^content-type: ${f#*:}" /tmp/headers || bad "the type of $f"
+for want in "/ live.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/try/ try.js editor.js editor.wasm"; do
+    set -- $want
+    dir=$(get "$site$1" | grep -o "/run/[0-9a-f]*/$2" | head -1)
+    shift
+    [ -n "$dir" ] || bad "nothing starts $1"
+    for f in "$@"; do
+        get -f -D /tmp/headers -o /tmp/file "$site${dir%/*}/$f" || bad "$f"
+        grep -qi '^cache-control: .*immutable' /tmp/headers || bad "$f caching"
+        case $f in
+        *.js) grep -qi '^content-type: text/javascript' /tmp/headers || bad "$f type" ;;
+        *) grep -qi '^content-type: application/wasm' /tmp/headers || bad "$f type"
+            [ "$(head -c 4 /tmp/file | tail -c 3)" = asm ] || bad "$f" ;;
+        esac
+    done
 done
-[ "$(head -c 4 /tmp/file | tail -c 3)" = asm ] || bad "water.wasm"
 get -D /tmp/headers -o /dev/null $site/ && grep -qi "script-src 'self' 'wasm-unsafe-eval'" /tmp/headers || bad "the front page may not start the water"
 get -D /tmp/headers -o /dev/null $site/guide/ && grep -qi "script-src 'none'" /tmp/headers || bad "scripts elsewhere"
 for file in sea.webm sea-small.webm sea.webp ring.webp splash.webp; do

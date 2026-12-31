@@ -703,22 +703,9 @@ fn App.cmd_fix(self) !alloc !env !fs !io !panic !proc {
         for file, id in f.p.by_path {
             let m = f.s.modules[id]
             if m.package != 1 { continue }
-            let src = d.files[m.file].source
-            let out = ""
-            let at = 0
-            for x in d.list {
-                if x.span.file != m.file { continue }
-                let .some(fix) = x.fix else { continue }
-                // Overlapping edits wait for the next round.
-                if fix.span.start < at { continue }
-                out += src[at..fix.span.start]
-                out += fix.text
-                at = fix.span.end
-                n += 1
-            }
-            if at == 0 && out == "" { continue }
-            out += src[at..]
-            ensure(fs.write_text(file, out))
+            let .some(better) = d.repaired(m.file) else { continue }
+            n += better.count
+            ensure(fs.write_text(file, better.text))
         }
         if n == before { break }
     }

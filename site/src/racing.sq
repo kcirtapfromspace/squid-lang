@@ -1,0 +1,89 @@
+//! The race of the front page, run for real: std/regex against the RegExp of the browser. `squidc build --target web` makes a module of
+//! it; `site/live/race.js` starts the other runner and tells how long it took.
+import "std/regex"
+import "std/time"
+import "./runs"
+
+/// After so many seconds the other one is stopped.
+pub fn patience() -> f64 { 5.0 }
+
+pub fn text(letters: i32) !alloc -> str { "a".repeat(letters.to_i64()) + "!" }
+
+/// Seconds that Squid needs for it, from as many rounds as fit into a fiftieth of a second.
+pub fn squid(letters: i32) !alloc !time !panic -> f64 {
+    let pattern = regex.compile("^(a+)+$").unwrap()
+    // A different end each time, and somebody who counts: work whose result is known or unused would be left out by the C compiler.
+    let lines = ["!", "?", ".", ",", ";", ":", "-", "a"].map(|end| "a".repeat(letters.to_i64()) + end)
+    let rounds = 8
+    while true {
+        let found = 0
+        let start = time.monotonic()
+        for i in 0..rounds { if pattern.matches(lines[i % 8]) { found += 1 } }
+        let took = time.monotonic() - start
+        assert_eq(found, rounds / 8)
+        if took > 0.02 || rounds > 1 << 24 { return took / rounds.to_f64() }
+        rounds *= 2
+    }
+}
+
+/// What one cell of a bar stands for, so that the longest bar fits and its cells can still be told apart.
+fn each(wide: f64) !alloc -> f64 {
+    for s in [0.02, 0.05, 0.1] { if patience() / s / 3.0 * 12.0 < wide { return s } }
+    0.2
+}
+
+/// A time as people say it.
+pub fn shown(seconds: f64) !alloc -> str {
+    if seconds < 1e-6 { return "${(seconds * 1e9).to_fixed(0)} ns" }
+    if seconds < 0.001 { return "${(seconds * 1e6).to_fixed(1)} µs" }
+    if seconds < 0.1 { return "${(seconds * 1000.0).to_fixed(1)} ms" }
+    "${seconds.to_fixed(2)} s"
+}
+
+/// One lane. `state` is 0 while it runs, 1 when it has come in, 2 when it was stopped.
+pub fn lane(name: str, seconds: f64, state: i32, wide: f64) !alloc -> str {
+    let cell = each(wide)
+    let bar = if state == 0 { runs.growing(patience(), patience(), "other", cell) } else if seconds < cell { "" } else { runs.growing(seconds, patience(), "other still", cell) }
+    let said = match state {
+        0 => "running"
+        1 => shown(seconds)
+        _ => "stopped after ${patience().to_fixed(0)} s"
+    }
+    "<p class=\"row\"><b>${name}</b><span class=\"track\">${bar}<em>${said}</em></span></p>"
+}
+
+/// What the race means, in a sentence.
+pub fn outcome(letters: i32, squid: f64, other: f64, stopped: bool, wide: f64) !alloc -> str {
+    let s = cells(each(wide))
+    if stopped { return "Your browser was not done when we stopped it. ${s}" }
+    let times = other / max(squid, 1e-9)
+    if times < 2.0 { return "Your browser knows a way around this one. ${s}" }
+    let digits = max(0.0, times.log10().floor() - 1.0)
+    let round = (times / 10.0.pow(digits)).round() * 10.0.pow(digits)
+    "Your browser took about ${grouped(round.to_i64())} times as long as Squid. ${s}"
+}
+
+fn cells(each: f64) !alloc -> str { "One cell is a ${if each < 0.03 { "fiftieth" } else if each < 0.07 { "twentieth" } else if each < 0.15 { "tenth" } else { "fifth" }} of a second." }
+
+fn grouped(n: i64) !alloc -> str {
+    let digits = "${n}"
+    let out = ""
+    for i, c in digits.chars() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out += "," }
+        out += c
+    }
+    out
+}
+
+test "numbers can be read" {
+    assert_eq(grouped(1234567), "1,234,567")
+    assert_eq(grouped(12), "12")
+    assert_eq([0.0000000512, 0.0000182, 0.0123, 1.149].map(|x| shown(x)), ["51 ns", "18.2 µs", "12.3 ms", "1.15 s"])
+    assert(outcome(28, 0.00002, 1.149, false, 900.0).contains("57,000 times"))
+    assert(outcome(28, 0.00002, 0.00001, false, 900.0).contains("knows a way"))
+}
+
+test "the longest bar fits" {
+    for wide in [240.0, 390.0, 800.0, 1400.0] { assert(patience() / each(wide) / 3.0 * 12.0 < wide) }
+    assert(squid(20) < 0.01)
+}

@@ -52,6 +52,26 @@ pub fn Diags.pos(self, file: i64, offset: i64) -> Pos {
     Pos { line: lo + 1, col: offset - self.files[file].line_starts[lo] + 1 }
 }
 
+pub struct Repaired { text: str, count: i64 }
+
+/// A file with the repairs of one round. Those that overlap wait for the next.
+pub fn Diags.repaired(self, file: i64) !alloc -> Option(Repaired) {
+    let source = self.files.get(file)?.source
+    let text = ""
+    let at = 0
+    let count = 0
+    for x in self.list {
+        if x.span.file != file { continue }
+        let .some(fix) = x.fix else { continue }
+        if fix.span.start < at { continue }
+        text += source[at..fix.span.start] + fix.text
+        at = fix.span.end
+        count += 1
+    }
+    if count == 0 { return .none }
+    .some(Repaired { text: text + source[at..], count })
+}
+
 /// The same place is reported once: generic functions are checked once for each use.
 /// Nobody reads the five-hundredth mistake.
 pub fn Diags.add(mut self, d: Diag) !alloc {
