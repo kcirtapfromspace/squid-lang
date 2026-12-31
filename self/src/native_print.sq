@@ -1,0 +1,402 @@
+//! The tree of `native_read.sq` as C again, with nothing left for the C compiler to decide: every value has a variable of
+//! its own, in the order in which it is worked out, every conversion is a cast, and a struct is bytes at the offsets that
+//! the tree says. Built with the runtime in front, it must do what the program does. That is how the reader is tested.
+import "./native_read" as k
+
+struct Printer {
+    u: k.Unit
+    f: k.Func
+    out: str = ""
+    /// How many variables there are for values, and how many loops there have been.
+    n: i64 = 0
+    n_loops: i64 = 0
+    loops: Vec(i64) = []
+}
+
+/// What stands for `// types` and everything after it.
+pub fn text(u: k.Unit) !alloc !panic -> str {
+    let p = Printer { u, f: k.Func { name: "", sig: -1 } }
+    p.types()
+    for d in 0..u.data.len() { p.shape(d) }
+    for f in u.funcs { p.out += p.head(f) + ";\n" }
+    for x in u.outside { if x.foreign != "" { p.out += p.foreign(x) } }
+    for d in 0..u.data.len() { p.data(d) }
+    for f in u.funcs { p.func(f) }
+    p.out += "const uint32_t sq_may = ${u.may};\nconst SqTraceName sq_trace_names[] = {\n"
+    for f in u.funcs { if f.trace != "" { p.out += "    {${quoted(f.name.bytes())}, ${quoted(f.trace.bytes())}},\n" } }
+    p.out += "    {0, 0}\n};\n"
+    p.out
+}
+
+fn quoted(bytes: Vec(u8)) !alloc -> str {
+    let out = "\""
+    let run: Vec(u8) = []
+    for i, c in bytes {
+        if c >= 32 && c <= 126 && c != '"' && c != '\\' && c != '?' { run.push(c) } else {
+            out += str.from_utf8_lossy(run) + "\\${(c >> 6 & 7).to_i64()}${(c >> 3 & 7).to_i64()}${(c & 7).to_i64()}"
+            run.clear()
+        }
+        if i % 1000 == 999 { run.extend("\"\n\"".bytes()) }
+    }
+    out + str.from_utf8_lossy(run) + "\""
+}
+
+// ---- types
+
+fn Printer.types(mut self) !alloc {
+    self.out += "\n// types\n"
+    self.out += "static inline double k_real(uint64_t bits) { double x; memcpy(&x, &bits, 8); return x; }\n"
+    for r, x in self.u.records {
+        if x.name == "" || !x.whole { continue }
+        if x.outside { self.out += "typedef ${x.name} R${r};\n" } else {
+            self.out += "typedef struct { _Alignas(${x.align}) uint8_t b[${x.size}]; } R${r}; // ${x.name}\n"
+        }
+    }
+}
+
+fn Printer.ty(self, t: i64) !panic !alloc -> str {
+    match self.u.types[t] {
+        .simple => ["void", "bool", "char", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "double"][t]
+        .pointer(_) => "void *"
+        .record(r) => "R${r}"
+        _ => panic("no type for a value")
+    }
+}
+
+/// The same width without a sign, in which nothing overflows.
+fn unsigned(t: i64) -> str {
+    if t == k.I8 || t == k.U8 { "uint8_t" } else if t == k.I16 || t == k.U16 { "uint16_t" } else if t == k.I32 || t == k.U32 { "uint32_t" } else { "uint64_t" }
+}
+
+fn Printer.head(self, f: k.Func) !alloc !panic -> str {
+    if f.name == "main" { return "int main(int x0, char **x1)" }
+    let s = self.u.sigs[f.sig]
+    let ps = ""
+    let by_value = false
+    for i, p in s.params {
+        if i > 0 { ps += ", " }
+        ps += "${self.ty(p)} x${i}"
+        if self.u.is_wide(p) { by_value = true }
+    }
+    let marks = "static "
+    if by_value { marks += "SQ_BY_VALUE " }
+    match f.apart { .no => {}, .yes => { marks += "SQ_MINE " }, .first => { marks += "SQ_ENTRY " } }
+    if s.never { marks += "_Noreturn " }
+    "${marks}${self.ty(s.result)} ${f.name}(${if ps == "" { "void" } else { ps }})"
+}
+
+fn Printer.foreign(self, x: k.Outside) !alloc !panic -> str {
+    let s = self.u.sigs[x.sig]
+    let ps = ""
+    for i, p in s.params { ps += "${if i > 0 { ", " } else { "" }}${self.ty(p)}" }
+    "extern ${self.ty(s.result)} ${x.name}(${if ps == "" { "void" } else { ps }}) __asm__(SQ_SYMBOL(${x.foreign}));\n"
+}
+
+// ---- data
+
+fn Printer.data_name(self, d: i64) -> str { if d == 0 { "k_text" } else { self.u.data[d].name } }
+
+/// The declaration: bytes, and pointers where addresses are.
+fn Printer.shape(mut self, d: i64) !alloc {
+    let x = self.u.data[d]
+    let name = self.data_name(d)
+    if d == 0 {
+        self.out += "static const char k_text[${max(1, x.size)}];\n"
+        return
+    }
+    self.out += "struct Y${d} {"
+    let at = 0
+    for f in x.fixes {
+        if f.at > at { self.out += " uint8_t b${at}[${f.at - at}];" }
+        self.out += " const void *p${f.at};"
+        at = f.at + 8
+    }
+    if x.size > at { self.out += " uint8_t b${at}[${x.size - at}];" }
+    self.out += " } __attribute__((packed, aligned(${x.align})));\nstatic ${if x.writable { "" } else { "const " }}struct Y${d} ${name};\n"
+}
+
+fn Printer.data(mut self, d: i64) !alloc !panic {
+    let x = self.u.data[d]
+    let name = self.data_name(d)
+    if d == 0 {
+        // The zero at the end is there anyway.
+        self.out += "static const char k_text[${max(1, x.size)}] = ${quoted(x.bytes[0..max(0, x.size - 1)])};\n"
+        return
+    }
+    if x.bytes.is_empty() { return }
+    assert_eq(x.bytes.len(), x.size)
+    self.out += "static ${if x.writable { "" } else { "const " }}struct Y${d} ${name} = {"
+    let at = 0
+    for f in x.fixes {
+        self.bytes(x.bytes, at, f.at)
+        self.out += ".p${f.at} = (const char *)${self.symbol(f.to)} + ${f.plus}, "
+        at = f.at + 8
+    }
+    self.bytes(x.bytes, at, x.size)
+    self.out += "};\n"
+}
+
+fn Printer.bytes(mut self, bytes: Vec(u8), from: i64, to: i64) !alloc {
+    if from >= to { return }
+    self.out += ".b${from} = {"
+    for i in from..to { self.out += "${bytes[i]}," }
+    self.out += "}, "
+}
+
+fn Printer.symbol(self, s: k.Symbol) !alloc -> str {
+    match s {
+        .data(d) => "&${self.data_name(d)}"
+        .func(f) => "&${self.u.funcs[f].name}"
+        .outside(o) => "&${self.u.outside[o].name}"
+    }
+}
+
+// ---- functions
+
+fn Printer.func(mut self, f: k.Func) !alloc !panic {
+    self.f = f
+    self.n = 0
+    self.n_loops = 0
+    self.loops = []
+    self.out += "${self.head(f)} {\n"
+    self.all(f.body)
+    self.out += "}\n"
+}
+
+fn Printer.line(mut self, text: str) !alloc { self.out += text + "\n" }
+
+fn Printer.all(mut self, list: Vec(k.Stmt)) !alloc !panic { for s in list { self.statement(s) } }
+
+fn Printer.statement(mut self, s: k.Stmt) !alloc !panic {
+    match s {
+        .begin(l) => {
+            let v = self.f.locals[l]
+            if let .array(e, n) = self.u.types[v.ty] { self.line("${self.ty(e)} x${l}[${n}];") } else { self.line("${self.ty(v.ty)} x${l};") }
+        }
+        .set(to, n) => {
+            let ty = self.f.nodes[n].ty
+            let at = self.place(to)
+            let v = self.value(n)
+            if let .array(_, _) = self.u.types[ty] { self.line("memcpy(${at}, &${v}, ${self.u.sizes[ty]});") } else { self.line("*(${self.ty(ty)} *)${at} = ${v};") }
+        }
+        .clear(to) => {
+            let at = self.place(to)
+            self.line("memset(${at}, 0, ${self.u.sizes[self.f.nodes[to].ty]});")
+        }
+        .run(n) => { let _ = self.value(n) }
+        .block(list) => {
+            self.line("{")
+            self.all(list)
+            self.line("}")
+        }
+        .choose(c, a, b, rare) => {
+            let v = self.value(c)
+            self.line(if rare { "if (SQ_UNLIKELY(${v})) {" } else { "if (${v}) {" })
+            self.all(a)
+            if !b.is_empty() {
+                self.line("} else {")
+                self.all(b)
+            }
+            self.line("}")
+        }
+        .loop(c, body, after) => {
+            let id = self.n_loops
+            self.n_loops += 1
+            self.line("for (;;) {")
+            if c >= 0 {
+                let v = self.value(c)
+                self.line("if (!${v}) goto out${id};")
+            }
+            self.loops.push(id)
+            self.line("{")
+            self.all(body)
+            self.line("}")
+            let _ = self.loops.pop()
+            self.line("next${id}: ;")
+            self.all(after)
+            self.line("}")
+            self.line("out${id}: ;")
+        }
+        .switch(x, arms) => {
+            let v = self.value(x)
+            self.line("switch (${v}) {")
+            for a in arms {
+                self.line("case ${a.value}: {")
+                self.all(a.body)
+                self.line("} break;")
+            }
+            self.line("}")
+        }
+        .label(l) => self.line("to${l}: ;")
+        .goto(l) => self.line("goto to${l};")
+        .stop => self.line("goto out${self.loops.last().unwrap()};")
+        .next => self.line("goto next${self.loops.last().unwrap()};")
+        .give(n) => {
+            let v = self.value(n)
+            self.line("return ${v};")
+        }
+        .give_nothing => self.line("return;")
+        .never => self.line("__builtin_trap();")
+    }
+}
+
+/// A new variable with this value.
+fn Printer.new(mut self, ty: i64, code: str) !alloc !panic -> str {
+    self.n += 1
+    self.line("${self.ty(ty)} v${self.n} = ${code};")
+    "v${self.n}"
+}
+
+/// The address of a place, as a `char *` or something that converts to it.
+fn Printer.place(mut self, n: i64) !alloc !panic -> str {
+    match self.f.nodes[n].kind {
+        .local(l) => "(&x${l})"
+        .data(d) => "(&${self.data_name(d)})"
+        .outside(o) => "(&${self.u.outside[o].name})"
+        .at(p) => self.value(p)
+        .field(of, offset) => {
+            let at = self.place(of)
+            "((char *)${at} + ${offset})"
+        }
+        .hold(v) => "(&${self.value(v)})"
+        _ => panic("no place")
+    }
+}
+
+fn Printer.value(mut self, n: i64) !alloc !panic -> str {
+    let ty = self.f.nodes[n].ty
+    match self.f.nodes[n].kind {
+        .int(v) => if self.u.is_pointer(ty) { "((void *)0)" } else { "((${self.ty(ty)})0x${v.to_hex()}ULL)" }
+        .real(x) => "k_real(0x${x.to_bits().to_hex()}ULL)"
+        .load(p) => {
+            let at = self.place(p)
+            self.new(ty, "*(${self.ty(ty)} *)${at}")
+        }
+        .address(p) => {
+            let at = self.place(p)
+            self.new(ty, "(void *)${at}")
+        }
+        .func(f) => "((void *)${self.u.funcs[f].name})"
+        .outside_func(o) => "((void *)${self.u.outside[o].name})"
+        .convert(x) => {
+            let v = self.value(x)
+            self.new(ty, "(${self.ty(ty)})${v}")
+        }
+        .negate(x) => {
+            let v = self.value(x)
+            if ty == k.F64 { self.new(ty, "-${v}") } else { self.new(ty, "(${self.ty(ty)})(0 - (${unsigned(ty)})${v})") }
+        }
+        .bit_not(x) => {
+            let v = self.value(x)
+            self.new(ty, "(${self.ty(ty)})~${v}")
+        }
+        .binary(op, x, y) => {
+            let a = self.value(x)
+            let b = self.value(y)
+            let t = self.ty(ty)
+            let w = unsigned(ty)
+            let sign = match op { .add => "+", .sub => "-", .mul => "*", .div => "/", .rem => "%", .bit_and => "&", .bit_or => "|", .bit_xor => "^", .shl => "<<", .shr => ">>" }
+            let wraps = ty != k.F64 && match op { .add | .sub | .mul | .shl => true, _ => false }
+            self.new(ty, if wraps { "(${t})((${w})${a} ${sign} ${if op == .shl { "" } else { "(${w})" }}${b})" } else { "${a} ${sign} ${b}" })
+        }
+        .compare(c, x, y) => {
+            let a = self.value(x)
+            let b = self.value(y)
+            let sign = match c { .eq => "==", .ne => "!=", .lt => "<", .le => "<=", .gt => ">", .ge => ">=" }
+            self.new(ty, "${a} ${sign} ${b}")
+        }
+        .not(x) => {
+            let v = self.value(x)
+            self.new(ty, "!${v}")
+        }
+        .both(x, y) => self.lazy(true, x, y)
+        .either(x, y) => self.lazy(false, x, y)
+        .choose(c, x, y) => {
+            let v = self.value(c)
+            self.n += 1
+            let r = "v${self.n}"
+            self.line("${self.ty(ty)} ${r}; if (${v}) {")
+            let a = self.value(x)
+            self.line("${r} = ${a}; } else {")
+            let b = self.value(y)
+            self.line("${r} = ${b}; }")
+            r
+        }
+        .step(p, i, size) => {
+            let a = self.value(p)
+            let b = self.value(i)
+            self.new(ty, "(char *)${a} + ${b} * ${size}")
+        }
+        .call(f, from, count) => {
+            let list = self.arguments(from, count)
+            self.result(ty, "${self.u.funcs[f].name}(${list})")
+        }
+        .call_outside(o, from, count) => {
+            let list = self.arguments(from, count)
+            self.result(ty, "${self.u.outside[o].name}(${list})")
+        }
+        .call_at(p, from, count) => {
+            let to = self.value(p)
+            let list = self.arguments(from, count)
+            let ps = ""
+            for i in 0..count { ps += "${if i > 0 { ", " } else { "" }}${self.ty(self.f.nodes[self.f.list[from + i]].ty)}" }
+            self.result(ty, "((${self.ty(ty)} (*)(${if ps == "" { "void" } else { ps }}))${to})(${list})")
+        }
+        .build(from, count) => {
+            self.n += 1
+            let r = "v${self.n}"
+            if let .array(e, m) = self.u.types[ty] { self.line("${self.ty(e)} ${r}[${m}];") } else { self.line("${self.ty(ty)} ${r};") }
+            self.line("memset(&${r}, 0, sizeof ${r});")
+            for i in 0..count {
+                let x = self.f.list[from + 2 * i + 1]
+                let v = self.value(x)
+                self.line("*(${self.ty(self.f.nodes[x].ty)} *)((char *)&${r} + ${self.f.list[from + 2 * i]}) = ${v};")
+            }
+            r
+        }
+        _ => panic("no value")
+    }
+}
+
+fn Printer.lazy(mut self, both: bool, x: i64, y: i64) !alloc !panic -> str {
+    let a = self.value(x)
+    self.n += 1
+    let r = "v${self.n}"
+    self.line("int32_t ${r} = ${a}; if (${if both { "" } else { "!" }}${r}) {")
+    let b = self.value(y)
+    self.line("${r} = ${b}; }")
+    r
+}
+
+fn Printer.arguments(mut self, from: i64, count: i64) !alloc !panic -> str {
+    let out = ""
+    for i in 0..count {
+        let v = self.value(self.f.list[from + i])
+        out += "${if i > 0 { ", " } else { "" }}${v}"
+    }
+    out
+}
+
+fn Printer.result(mut self, ty: i64, code: str) !alloc !panic -> str {
+    if ty != k.VOID { return self.new(ty, code) }
+    self.line("${code};")
+    ""
+}
+
+/// C that fails to compile where a struct of the runtime is laid out otherwise than the reader thinks.
+pub fn layouts(u: k.Unit) !alloc -> str {
+    let out = ""
+    for x in u.records {
+        if x.name == "" || !x.whole { continue }
+        for f in x.fields {
+            if f.name != "pad" { out += "_Static_assert(offsetof(${x.name}, ${f.name}) == ${f.at}, \"${x.name}.${f.name}\");\n" }
+        }
+        if x.fields.any(|f| f.name == "data" && u.sizes[f.ty] == 0 || f.name == "value" && u.sizes[f.ty] == 0) { continue }
+        out += "_Static_assert(sizeof(${x.name}) == ${x.size} && _Alignof(${x.name}) == ${x.align}, \"${x.name}\");\n"
+    }
+    for x in u.outside {
+        if x.sig < 0 { continue }
+        out += "// ${x.name}\n"
+    }
+    out
+}

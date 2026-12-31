@@ -70,6 +70,7 @@ pub struct Data {
     align: i64
     /// Empty: all zeros.
     bytes: Vec(u8) = []
+    /// In the order of `at`.
     fixes: Vec(Fix) = []
     writable: bool = false
 }
@@ -1209,6 +1210,7 @@ fn Reader.top(mut self) !alloc !panic {
         if self.why != "" { return }
         bytes = Vec.filled(self.u.sizes[ty], 0)
         self.fill(v, 0, mut bytes, mut fixes)
+        fixes.sort_by_key(|x| x.at)
     }
     self.want(';')
     if self.why != "" { return }
