@@ -217,6 +217,8 @@ typedef struct { int32_t tag; union { struct { double p0; } v0; struct { int32_t
 typedef struct { uint8_t f0; uint8_t f1; uint8_t f2; } T7;
 typedef struct { int32_t f0; T2 f1; } T8;
 typedef struct { T7 f0; T7 f1; T7 f2; } T9;
+typedef struct { int32_t f0; T3 f1; } T10;
+typedef struct { T3 f0; T2 f1; } T11;
 // constants and descriptions
 static const SqSite S0 = {"rows.sq:1:1", "row"};
 static const SqType D3 = { .size = sizeof(T3), .name = "T3", .kind = SQ_STRUCT };
@@ -235,6 +237,8 @@ static SQ_BY_VALUE T5 same(T5);
 static SQ_BY_VALUE T3 turn(T3, T7);
 static SQ_BY_VALUE T9 nine(T7, T9);
 static SQ_BY_VALUE T4 swap(T4, double);
+static SQ_BY_VALUE T10 inner(T10, T3);
+static SQ_BY_VALUE T11 twenty(T11, int64_t);
 static void change(T5 *);
 // bodies
 static void say(int64_t x) { SqLine t1; t1.len = 0; t1.locked = false; sqx_line_i64(&t1, x); sqx_line_end(&t1); }
@@ -248,6 +252,8 @@ static SQ_BY_VALUE T5 same(T5 x) { return x; }
 static SQ_BY_VALUE T3 turn(T3 x, T7 y) { return ((T3){ .f0 = x.f2, .f1 = x.f0, .f2 = (int32_t)y.f1 }); }
 static SQ_BY_VALUE T9 nine(T7 x, T9 y) { return ((T9){ .f0 = y.f2, .f1 = x, .f2 = y.f0 }); }
 static SQ_BY_VALUE T4 swap(T4 x, double y) { T4 t1 = x; t1.f1 = y; t1.f0.f1 = ((int16_t)-3LL); return t1; }
+static SQ_BY_VALUE T10 inner(T10 x, T3 y) { T3 t1 = x.f1; x.f1 = y; x.f1.f1 = t1.f2; return ((T10){ .f0 = t1.f0, .f1 = x.f1 }); }
+static SQ_BY_VALUE T11 twenty(T11 x, int64_t n) { x.f1.f2 = (int32_t)n; if (n == ((int64_t)0)) { return x; } return twenty(x, sq_sub_i64(n, ((int64_t)1), &S0)); }
 static void change(T5 *x) { (*x).f0 = sq_add_i64((*x).f0, ((int64_t)1), &S0); }
 """
 
@@ -324,6 +330,10 @@ ROWS = [
         a = (T3){ .f0 = a.f1, .f1 = a.f0, .f2 = a.f0 }; say((int64_t)a.f0); say((int64_t)a.f1); say((int64_t)a.f2);
         T8 g = (T8){0}; g.f1 = e.f0; g.f0 = ((int32_t)8); T2 h = g.f1; say((int64_t)g.f0); say((int64_t)h.f0); say((int64_t)h.f1); say((int64_t)h.f2); memset(&g, 0, sizeof g); say((int64_t)g.f1.f2); say((int64_t)h.f2);
         T1 i = (T1){ .f0 = ((int8_t)-5LL) }; T1 j = i; j.f0 = ((int8_t)6); say((int64_t)i.f0); say((int64_t)j.f0);""", ""),
+    ("a struct of twelve bytes behind the first four, and one of twenty", """
+        T3 a = (T3){ .f0 = ((int32_t)-1LL), .f1 = ((int32_t)2), .f2 = ((int32_t)-3LL) }; T10 b = (T10){ .f0 = ((int32_t)7), .f1 = a }; b = inner(b, (T3){ .f0 = ((int32_t)10), .f1 = ((int32_t)11), .f2 = ((int32_t)12) });
+        say((int64_t)b.f0); say((int64_t)b.f1.f0); say((int64_t)b.f1.f1); say((int64_t)b.f1.f2); a = b.f1; b.f1.f2 = ((int32_t)-8LL); say((int64_t)a.f2); b.f1 = a; say((int64_t)b.f1.f2); memset(&b.f1, 0, sizeof b.f1); say((int64_t)b.f0); say((int64_t)b.f1.f2);
+        T11 c[2] = {0}; c[1] = (T11){ .f0 = a, .f1 = (T2){ .f0 = ((uint8_t)200ULL), .f1 = ((int16_t)-2LL) } }; c[1] = twenty(c[1], ((int64_t)3)); T11 d = twenty(c[1], ((int64_t)2)); say((int64_t)c[1].f0.f2); say((int64_t)c[1].f1.f0); say((int64_t)d.f1.f1); say((int64_t)d.f1.f2); say((int64_t)c[0].f1.f2);""", ""),
     ("lists of elements of every size", """
         SqVec * v = ((SqVec *)0); SqVec * w = ((SqVec *)0); SqVec * x = ((SqVec *)0); SqVec * y = ((SqVec *)0);
         for (int64_t i = 0; i < ((int64_t)20); i++) {
@@ -589,8 +599,34 @@ class Mixed:
         name, _, ps = f
         return f"{name}({', '.join(self.whole(p, vars_, False) if p in self.leaves else self.number(p, vars_, 1) for p in ps)})"
 
+    def known(self, vars_):
+        """A condition, often one that is always the same."""
+        return self.r.choice(["true", "false", "(((int64_t)4) == ((int64_t)2))", "(true && false)", "(!false)", self.number("bool", vars_, 2), self.number("bool", vars_, 2)])
+
+    def leap(self, vars_, deep):
+        """Ways that part, end and meet again, some of which nobody takes."""
+        r = self.r
+        self.n += 1
+        n = self.n
+        step = lambda more=(): self.step([*vars_, *more], deep + 1)
+        k = r.random()
+        if k < 0.25: return f"if ({self.known(vars_)}) {{ {step()} }} else {{ {step()} {step()} }}"
+        if k < 0.6:
+            # As `defer`, `?` and early exits come out: the last one may be certain.
+            jumps = " ".join(f"if ({self.known(vars_)}) {{ {step()} goto t{n}; }}" for _ in range(r.randint(1, 3)))
+            sure = f"if (true) {{ {step()} goto t{n}; }} __builtin_unreachable();" if r.random() < 0.4 else step()
+            return f"{{ {jumps} {sure} t{n}:; {step()} }}"
+        if k < 0.7:
+            arms = " ".join(f"case {i}: {{ {step()} }} break;" for i in range(r.randint(1, 4)))
+            return f"switch ({r.choice(['((int64_t)1)', self.number('int64_t', vars_, 2)])}) {{ {arms} }}"
+        i = (f"j{n}", "int64_t")
+        out = f"if ({self.known(vars_)}) {{ {r.choice(['break', 'continue'])}; }}"
+        last = r.choice(["", "break;", f"if (true) {{ break; }}", out])
+        return f"{{ int64_t j{n} = ((int64_t)0); for (;;) {{ j{n} = (int64_t)((uint64_t)j{n} + (uint64_t)((int64_t)1)); if (j{n} > ((int64_t){r.randint(1, 3)})) {{ break; }} {step([i])} {out} {step([i])} {last} }} }}"
+
     def step(self, vars_, deep=0):
         r = self.r
+        if deep < 3 and r.random() < 0.2: return self.leap(vars_, deep)
         structs = [(v, t) for v, t in vars_ if t in self.leaves and not v.startswith("(")]
         k = r.random()
         v, t = r.choice(structs)

@@ -408,7 +408,7 @@ pub const MORE = """
     static void *sq_block(size_t n) { return sq_alloc(n); }
     #endif
     static void sq_set_site(const SqSite *s) { sq_site = s; }
-    static void sq_main_error(const char *p, int64_t n) { fflush(stdout); fprintf(stderr, "error: %.*s\\n", (int)n, p); }
+    static void sq_main_error(const char *p, int64_t n) { fprintf(stderr, "error: %.*s\\n", (int)n, p); }
     """
 
 /// The module as C, to stand behind the runtime. `tests`: its `main` runs tests, so nothing comes after it.
@@ -421,7 +421,11 @@ pub fn text(m: ir.Module, may: i64) !alloc -> str {
     for i, f in m.funcs { t.func(i, f) }
     let types = ""
     for x in m.imports { if let .some(name) = x.strip_prefix("c:") { types += "extern void x_${name}(void) __asm__(SQ_SYMBOL(${name}));\n" } }
-    for n in t.big { types += "typedef struct { _Alignas(8) uint8_t b[${n}]; } M${n};\n" }
+    // A struct has its own size and no more, and what a register points at may be aligned to less than a word.
+    for n in t.big {
+        let align = if n % 8 == 0 { 8 } else if n % 4 == 0 { 4 } else if n % 2 == 0 { 2 } else { 1 }
+        types += "typedef struct { _Alignas(${align}) uint8_t b[${n}]; } M${n};\ntypedef M${n} V${n} __attribute__((aligned(1)));\n"
+    }
     let tests = m.imports.any(|x| x == "sq_run_tests")
     let end = if tests { "return (int)F${m.main}();" } else { "sq_leaks_from_here(); int64_t r = F${m.main}(); return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);" }
     t.out += "int main(int argc, char **argv) { ${if tests { "" } else { "sq_confine(); " }}sq_start(argc, argv); F${m.init}(); ${end} }\n"
@@ -453,6 +457,12 @@ fn Text.memory(mut self, n: i64) !alloc -> str {
     "M${n}"
 }
 
+/// The same behind an address.
+fn Text.there(mut self, n: i64) !alloc -> str {
+    let _ = self.memory(n)
+    "V${n}"
+}
+
 /// Structs are copied word by word, wherever they lie. Only those pieces have no sign.
 fn c_at(m: ir.Mem) -> str { match m { .u16 => "U16", .u32 => "U32", .u64 => "U64", _ => c_mem(m) } }
 
@@ -475,7 +485,7 @@ fn Text.pass_value(mut self, p: ir.Pass) !alloc -> str {
         .small(r, m) => "(${c_mem(m)})r${r}"
         .real(r) => "r${r}"
         .pair(a, b) => "(P){r${a}, r${b}}"
-        .memory(r, n, _) => "*(${self.memory(n)} *)r${r}"
+        .memory(r, n, _) => "*(${self.there(n)} *)r${r}"
     }
 }
 
@@ -624,7 +634,7 @@ fn Text.call(mut self, to: str, args: Vec(ir.Pass), r: ir.Take, size: i64) !allo
         .small(d, m) => "r${d} = ${wide(m, what)}"
         .real(d) => "r${d} = ${what}"
         .pair(a, b) => "{ P t = ${what}; r${a} = t.a; r${b} = t.b; }"
-        .memory(a) => "*(${self.memory(size)} *)r${a} = ${what}"
+        .memory(a) => "*(${self.there(size)} *)r${a} = ${what}"
     }
 }
 
@@ -646,4 +656,68 @@ fn Text.last(mut self, l: ir.Last) !alloc {
         .give_nothing => { self.out += "return;" }
         .never => { self.out += "__builtin_trap();" }
     }
+}
+
+// ---- the rules find what breaks them
+
+fn sum(insts: Vec(ir.Inst), last: ir.Last) !alloc -> ir.Module {
+    // Two functions: one that adds, and what the caller of `sum` puts around a call of it.
+    let add = ir.Func {
+        name: "add", params: [.word(0), .small(1, .i32)], result: .word(2), regs: [.word, .word, .word], slots: []
+        blocks: [ir.Block { insts: [.op(.add, 2, 0, 1)], last: .give(.word(2)) }]
+    }
+    let main = ir.Func {
+        name: "main", params: [], result: .word(0), regs: [.word, .word, .word, .real], slots: [ir.Slot { size: 8, align: 8 }]
+        blocks: [ir.Block { insts, last }, ir.Block { last: .give(.word(0)) }, ir.Block { last: .never }]
+    }
+    ir.Module { funcs: [add, main], data: [], imports: ["puts"], init: 1, main: 1 }
+}
+
+test "a module that is right has nothing wrong" {
+    let good: Vec(ir.Inst) = [.int(0, 1), .int(1, 2), .call(.func(0), [.word(0), .small(1, .i32)], .word(2)), .slot(1, 0, 0), .store(1, 0, 2, .i64)]
+    assert_eq(check(sum(good, .checked(.add, 0, 0, 2, .i64, 1, 2))), [])
+    // One way leads around what the other writes, but nobody reads it there.
+    assert_eq(check(sum([.int(0, 1)], .branch(0, 1, 2))), [])
+}
+
+test "each rule finds what breaks it" {
+    let one: Vec(ir.Inst) = [.int(0, 1)]
+    let two: Vec(ir.Inst) = [.int(0, 1), .int(1, 2)]
+    let bad: Vec(ir.Module) = [
+        sum([], .give(.word(0))),
+        sum([.move(1, 0), .int(0, 1)], .give(.word(0))),
+        sum([.int(1, 1)], .jump(1)),
+        sum([.int(1, 1)], .checked(.add, 0, 1, 2, .i64, 2, 1)),
+        sum(one, .jump(3)),
+        sum(one, .branch(0, 1, -1)),
+        sum(one, .give(.word(4))),
+        sum(one, .give(.pair(0, 0))),
+        sum(one, .give_nothing),
+        sum(one, .checked(.sdiv, 0, 0, 0, .i64, 1, 2)),
+        sum([.int(3, 1), .int(0, 1)], .give(.word(0))),
+        sum([.int(0, 1), .fneg(3, 0)], .give(.word(0))),
+        sum([.int(0, 1), .move(3, 0)], .give(.word(0))),
+        sum([.int(0, 1), .slot(1, 1, 0)], .give(.word(0))),
+        sum([.int(0, 1), .slot(1, 0, 8)], .give(.word(0))),
+        sum([.int(0, 1), .address(1, .runtime(1), 0)], .give(.word(0))),
+        sum([.int(0, 1), .address(1, .data(0), 0)], .give(.word(0))),
+        sum([.int(0, 1), .narrow(1, 0, .i64)], .give(.word(0))),
+        sum([.int(0, 1), .bits(1, 0)], .give(.word(0))),
+        sum([.int(0, 1), .int(1, 2), .call(.func(0), [.word(0)], .word(2))], .give(.word(0))),
+        sum([.int(0, 1), .int(1, 2), .call(.func(0), [.word(0), .word(1)], .word(2))], .give(.word(0))),
+        sum([.int(0, 1), .int(1, 2), .call(.func(0), [.word(0), .small(1, .u32)], .word(2))], .give(.word(0))),
+        sum([.int(0, 1), .int(1, 2), .call(.func(0), [.word(0), .small(1, .i32)], .nothing)], .give(.word(0))),
+        sum([.int(0, 1), .call(.func(2), [], .nothing)], .give(.word(0))),
+        sum([.int(0, 1), .call(.runtime(0), [.memory(0, 16, true)], .nothing)], .give(.word(0))),
+        sum(two, .switch(2, [ir.Case { value: 1, block: 1 }], 1)),
+    ]
+    let missed: Vec(i64) = []
+    for i, m in bad { if check(m).is_empty() { missed.push(i) } }
+    assert_eq(missed, [])
+    let m = sum(one, .give(.word(0)))
+    m.main = 0
+    assert(check(m).len() > 0)
+    m = sum(one, .give(.word(0)))
+    m.data.push(ir.Data { name: "d", bytes: [0, 0, 0, 0, 0, 0, 0, 0], align: 8, writable: false, fixes: [ir.Fix { at: 1, to: .func(0), plus: 0 }] })
+    assert(check(m).len() > 0)
 }
