@@ -1,0 +1,169 @@
+//! What the readers of a program hand to the machine back ends: functions of numbered blocks over registers without
+//! limit, and data. Nothing here converts by itself. A back end refuses what it does not know; it never guesses.
+//!
+//! `native_read.sq` and `native_lower.sq` make a `Module`; `native_arm64.sq` and `native_x64.sq` make a `Blob` of it.
+
+/// `word` is 64 bits. A narrower number in it is always kept extended to 64 bits, by its sign or with zeros, as its own
+/// type says; `narrow` restores that. `real` is a 64-bit float.
+pub enum Ty { word, real }
+
+/// How a number lies in memory. Loading extends it.
+pub enum Mem { i8, i16, i32, i64, u8, u16, u32, u64, f64 }
+
+/// Room in the frame. Registers are numbers in `Func.regs`; they may be written more than once.
+pub struct Slot { size: i64, align: i64 }
+
+pub enum Target {
+    /// A number in `Module.funcs`.
+    func(i64)
+    /// A number in `Module.data`.
+    data(i64)
+    /// A number in `Module.imports`: a function or a variable of the runtime.
+    runtime(i64)
+}
+
+/// `sar` keeps the sign. Shift counts are 0 to 63 and divisors are not 0: whoever makes a `Module` has seen to it.
+/// `sdiv` of the smallest number by -1 is not asked for either.
+pub enum Op { add, sub, mul, sdiv, udiv, srem, urem, bit_and, bit_or, bit_xor, shl, shr, sar }
+
+/// Signed, then without a sign.
+pub enum Cond { eq, ne, lt, le, gt, ge, below, below_eq, above, above_eq }
+
+/// Between floats. `eq lt le gt ge` are false when a side is not a number, `ne` is true.
+pub enum FOp { add, sub, mul, div }
+
+/// What a call hands over, in the C calling convention of the system.
+pub enum Pass {
+    word(i64)
+    /// Fewer than 64 bits, already extended: Apple's arm64 puts it on the stack in its own size.
+    small(i64, Mem)
+    real(i64)
+    /// A struct of two words.
+    pair(i64, i64)
+    /// A struct of more than 16 bytes: the register holds its address, then its size. The callee may change what it
+    /// gets, so the back end copies it, unless `last` says that nobody looks at it afterwards.
+    memory(i64, i64, bool)
+}
+
+/// Where a call's result goes. `memory` is the address of room for a struct of more than 16 bytes.
+pub enum Take { nothing, word(i64), small(i64, Mem), real(i64), pair(i64, i64), memory(i64) }
+
+pub enum Inst {
+    /// to, value
+    int(i64, u64)
+    float(i64, f64)
+    /// to, from; both of one type
+    move(i64, i64)
+    /// to, slot, offset
+    slot(i64, i64, i64)
+    /// to, what, offset
+    address(i64, Target, i64)
+    /// to, address, offset
+    load(i64, i64, i64, Mem)
+    /// address, offset, value
+    store(i64, i64, i64, Mem)
+    /// to, from, size. They do not overlap, or are the same.
+    copy(i64, i64, i64)
+    /// address, size
+    zero(i64, i64)
+    /// to, left, right
+    op(Op, i64, i64, i64)
+    /// to, left, right; gives 0 or 1
+    compare(Cond, i64, i64, i64)
+    /// to, from: the low bits, extended again
+    narrow(i64, i64, Mem)
+    fop(FOp, i64, i64, i64)
+    fneg(i64, i64)
+    /// to (a word), left, right; only `eq ne lt le gt ge`
+    fcompare(Cond, i64, i64, i64)
+    /// to a float, from a word; true: it has a sign
+    to_real(i64, i64, bool)
+    /// to a word, from a float that is known to fit; true: the word has a sign
+    to_word(i64, i64, bool)
+    /// The same 64 bits in the other kind of register: to, from
+    bits(i64, i64)
+    call(Target, Vec(Pass), Take)
+    /// Through an address in a register.
+    call_at(i64, Vec(Pass), Take)
+}
+
+pub enum Last {
+    jump(i64)
+    /// register, block if it is not 0, block if it is 0
+    branch(i64, i64, i64)
+    /// left, right, block if it holds, block if not
+    branch_if(Cond, i64, i64, i64, i64)
+    /// Adds, subtracts or multiplies: to, left, right, in this type, block if it fits, block if it does not. Where it
+    /// does not fit, `to` holds nothing.
+    checked(Op, i64, i64, i64, Mem, i64, i64)
+    /// register, cases, block for the rest
+    switch(i64, Vec(Case), i64)
+    give(Pass)
+    give_nothing
+    /// After a call that never comes back.
+    never
+}
+
+pub struct Case { value: i64, block: i64 }
+
+pub struct Block {
+    insts: Vec(Inst) = []
+    last: Last = .never
+    /// Traps and what leads to them: lay it out at the end.
+    cold: bool = false
+}
+
+pub struct Func {
+    /// As in traces, "" for one that a trace leaves out.
+    name: str
+    /// The registers or slots in which arguments arrive. `memory` holds the address.
+    params: Vec(Pass)
+    result: Take
+    regs: Vec(Ty)
+    slots: Vec(Slot)
+    /// The first is where it starts.
+    blocks: Vec(Block)
+}
+
+/// A word in data that holds an address: where, what, how far into it.
+pub struct Fix { at: i64, to: Target, plus: i64 }
+
+pub struct Data {
+    name: str
+    bytes: Vec(u8)
+    align: i64
+    /// Constants are filled in when the program starts. Everything else cannot be written once addresses are in.
+    writable: bool
+    fixes: Vec(Fix) = []
+}
+
+pub struct Module {
+    funcs: Vec(Func)
+    data: Vec(Data)
+    imports: Vec(str)
+    /// The function that fills in constants, and `main`.
+    init: i64
+    main: i64
+}
+
+/// Machine code that runs wherever it lies, once `fixes` are in. `runner.c` reads the same order of parts:
+/// code (read and run), then constants (read), then data (read and write), each beginning on a page.
+pub struct Blob {
+    code: Vec(u8)
+    constants: Vec(u8)
+    data: Vec(u8)
+    /// Where words hold addresses. `at` counts from the start of the code through all three parts, as they lie in memory.
+    fixes: Vec(BlobFix)
+    imports: Vec(str)
+    /// Start, end and name of each function in the code, in order, for traces.
+    names: Vec(Named)
+    init: i64
+    main: i64
+}
+
+/// `base` is the address of the blob itself, or that of the import `outside`: the word becomes `base + plus`.
+pub struct BlobFix { at: i64, outside: Option(i64), plus: i64 }
+pub struct Named { from: i64, to: i64, name: str }
+
+/// What a back end cannot do yet, for people. The program is then built by way of C.
+pub struct Unsupported { what: str }
