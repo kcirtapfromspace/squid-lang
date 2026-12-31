@@ -214,7 +214,7 @@ pub fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc 
 }
 
 /// What a server shows to its clients, and the key that goes with it. Copies are the same one.
-pub struct Certificate { _h: handle }
+pub struct Certificate { _h: handle, _three: fn(handle) !net !alloc }
 
 extern fn _certificate(chain: str, key: str, mut error: str) !net !alloc -> handle from "squid:ssl"
 extern fn _replace(h: handle, chain: str, key: str, mut error: str) !net !alloc -> bool from "squid:ssl"
@@ -227,7 +227,8 @@ pub fn certificate(chain: str, key: str) !net !alloc -> Result(Certificate, net.
     let error = ""
     let h = _certificate(chain, key, mut error)
     if error != "" { return .err(_refused(error)) }
-    .ok(Certificate { _h: h })
+    // Only from here, so that a server that cannot have HTTP/3 does not carry it.
+    .ok(Certificate { _h: h, _three: |server| _speaks(server, true, _h3.start, _h3.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) })
 }
 
 /// Another one in its place, for every connection that begins from now on. After an error the old one stays.
@@ -278,7 +279,7 @@ pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
     if let .some(c) = options.certificate { _secure(h, c._h) }
     if options.http2 { _speaks(h, false, _h2.start, _h2.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) }
     if options.http3 {
-        _speaks(h, true, _h3.start, _h3.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick)
+        if let .some(c) = options.certificate { (c._three)(h) }
         let why = _quic(h, port)
         if why != "" { return .err(net.NetError { doing: "listen", kind: 0, message: why }) }
     }

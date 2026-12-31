@@ -461,6 +461,12 @@ static void *quic_thread(void *arg) {
             q->q.called = false;
         }
     }
+    // Time is up. Those that are still there are told so, once.
+    for (QuicConn *c = q->conns; c; c = c->next) {
+        c->end.code = 256;
+        quic.SSL_shutdown_ex(c->ssl, QUIC_RAPID | QUIC_NO_BLOCK | QUIC_NO_FLUSH, &c->end, sizeof c->end);
+    }
+    if (q->conns) quic.SSL_handle_events(q->listener);
     while (q->conns) {
         QuicConn *c = q->conns;
         q->conns = c->next;
@@ -482,7 +488,8 @@ static int quic_run(HttpQuic *h) {
     e = pthread_attr_setstacksize(&a, 8 << 20);
     h->running = true;
     if (!e) e = pthread_create(&h->thread, &a, quic_thread, h);
-    if (e) h->running = false;
+    // It may have been set although there is no such thread.
+    if (e) h->running = false, h->thread = 0;
     pthread_attr_destroy(&a);
     return e;
 }

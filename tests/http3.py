@@ -188,18 +188,23 @@ def ordinary(port):
         status, fields, body = c.get("/")
         assert status == 200 and body == b"hello" and dict(fields)["content-length"] == "5" and "date" in dict(fields) and "alt-svc" not in dict(fields), fields
         assert c.data[3] == b"\0" + frame(SETTINGS, varint(6) + varint(65536))
-        body = c.get("/about?a=b%20c&a=d", "PUT", ("cookie", "a=1"), ("x-one", "1"), ("cookie", "b=2"), ("te", "trailers"), ("x-one", "2"), ("x-none", ""))[2]
-        assert body == b"PUT /about b c 3\nhost: local\nx-one: 1\nte: trailers\nx-one: 2\nx-none: \ncookie: a=1; b=2", body
+        body = c.get("/about?a=b%20c&a=d", "PUT", ("cookie", "a=1"), ("x-one", "1"), ("cookie", "b=2"), ("te", "Trailers"), ("x-one", "2"), ("x-none", ""))[2]
+        assert body == b"PUT /about b c 3\nhost: local\nx-one: 1\nte: Trailers\nx-one: 2\nx-none: \ncookie: a=1; b=2", body
         id = c.open()
         c.send(id, frame(HEADERS, packed((":method", "GET"), (":scheme", "https"), (":path", "/about"), ("host", "there:80"))), True)
         assert c.end(id)[2] == b"GET /about - 3\nhost: there:80"
+        # What is not a body needs no room of its own, however much it is.
+        id = c.begin("/echo", "POST", ends=False)
+        c.send(id, frame(33, b"z" * 16000) * 12 + frame(DATA, b"xy") + frame(33, b"z" * 16000) * 12, True)
+        assert c.end(id)[2] == b"xy"
         head = c.get("/", "HEAD")
         assert head[2] == b"" and dict(head[1])["content-length"] == "5"
         none = c.get("/none")
         assert none[0] == 204 and none[2] == b"" and "content-length" not in dict(none[1])
+        for path in "/again", "/again/pieces": assert c.get(path)[0::2] == (205, b"")
         status, fields, body = c.get("/fields")
         names = [a for a, _ in fields]
-        assert dict(fields)["x-large"] == "y" * 40000 and "keep-alive" not in names and "upgrade" not in names and dict(fields)["x-empty"] == "" and body == b"x"
+        assert dict(fields)["x-large"] == "y" * 40000 and "keep-alive" not in names and "upgrade" not in names and dict(fields)["x-empty"] == "" and dict(fields)["x-space"] == "a b" and body == b"x"
         assert [b for a, b in fields if a == "set-cookie"] == ["a=1", "b=2"]
         assert c.get("/bad")[0] == 500 and c.get("*", "OPTIONS")[0] == 200
         assert c.get("/ws", "GET", ("sec-websocket-version", "13"), ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="))[0::2] == (400, b"WebSocket requires HTTP/1.1")
@@ -351,7 +356,19 @@ def together(port):
         c.send(id, varint(DATA) + varint(9000000) + b"x" * 2000000)
         while id not in c.stopped: c.step()
         assert c.stopped[id] == 0  # OpenSSL cannot say more.
-        assert c.end(id)[0] == 413 and c.fails() == NO_ERROR
+        assert c.end(id)[0] == 413
+        start = time.monotonic()
+        assert c.fails() == NO_ERROR
+        after(0.7, start)  # Not only because nothing happens any more.
+    # One whose answer is there, and which goes on sending, is not idle.
+    with Client(port) as c:
+        id = c.begin("/echo", "POST", ("content-length", "9000000"), ends=False)
+        c.send(id, varint(DATA) + varint(9000000))
+        while id not in c.ends: c.step()  # `c.end` would let go of the stream, which tells the server.
+        for _ in range(16):
+            c.send(id, b"x" * 1000)
+            time.sleep(0.1)
+        assert c.get("/")[2] == b"hello"
 
 
 PIECES = b"".join(b"%d " % i * 1000 for i in range(200))
@@ -383,7 +400,7 @@ def slow_handlers(binary, root):
 
 
 def streams(binary, root):
-    with https.running(binary, 2, root) as (p, port):
+    with https.running(binary, 4, root) as (p, port):
         with Client(port) as c:
             before = c.counts()[1]
             a, b = c.begin("/pieces"), c.begin("/pieces")
@@ -414,15 +431,17 @@ def streams(binary, root):
         # Stopping: what runs is finished, what comes is not begun, writers are told.
         with Client(port) as c, Client(port) as idle:
             idle.get("/")
-            slow, tick = c.begin("/sleep?s=0.6"), c.begin("/ticks")
+            slow, tick, never = c.begin("/sleep?s=0.6"), c.begin("/ticks"), c.begin("/late")
             while tick not in c.data: c.step()
+            time.sleep(0.1)
             p.terminate()
             assert idle.fails() == NO_ERROR
             while GOAWAY not in dict(frames(c.data[3][1:])[0]): c.step()
-            assert dict(frames(c.data[3][1:])[0])[GOAWAY] == varint(8)
+            assert dict(frames(c.data[3][1:])[0])[GOAWAY] == varint(12)
             late = c.begin("/")
             assert c.end(slow)[2] == b"slept"
             with contextlib.suppress(Reset): c.end(tick)
+            with contextlib.suppress(Reset): raise AssertionError(c.end(never))
             with contextlib.suppress(Reset, Gone): raise AssertionError(c.end(late))
             assert c.fails() == NO_ERROR
         p.wait(5 * STRETCH)
@@ -529,6 +548,25 @@ def network(port):
             n = r.choice([0, 1, 20, 1200, 1500, 9000])
             s.sendto(bytes([r.choice([0x40, 0xc0, 0xc3, 0xe0, 0xff, 0]), 0, 0, 0, r.choice([0, 1, 9])])[:n] + os.urandom(max(0, n - 5)), ("127.0.0.1", port))
             if i % 300 == 0: assert c.get("/")[2] == b"hello"
+
+
+def stopped(port):
+    """A handshake that begins and does not go on, once the server has set a place aside for it. The client is told after five seconds,
+    however short `idle` is, and that is all."""
+    start, seen = time.monotonic(), []
+
+    def begins(data, down):
+        seen.append(down)
+        return [data] if down or sum(not x for x in seen) < 4 else []
+    with Relay(port, begins) as relay:
+        try:
+            Client(relay.port, tries=12)
+            raise AssertionError("it went on")
+        except Gone: assert time.monotonic() - start > 4.5
+        after(7, start)
+        count = len(seen)
+        time.sleep(2)
+        assert len(seen) == count, len(seen) - count
 
 
 def attacks(binary, root):
@@ -737,6 +775,43 @@ def replaced(root):
         assert c.get("/")[2] == b"hello"
 
 
+def twice(root):
+    """Without a limit for bodies, and once more at the same port when the first has stopped."""
+    binary = https.build(root, """
+import "std/fs"
+import "std/http"
+
+fn main() !io !fs !net !alloc -> Result(unit) {
+    let c = http.certificate(fs.read_text("chain.pem")?, fs.read_text("server.key")?)?
+    let one = http.Server { host: "127.0.0.1", port: 0, certificate: .some(c), http3: true, max_body: 9223372036854775807 }
+    let first = http.listen(one)?
+    eprint(first.port())
+    first.run(|req| if req.path == "/stop" { stops(first) } else { http.Reply { status: 200, body: req.body } })?
+    one.port = first.port()
+    let second = http.listen(one)?
+    eprint(second.port())
+    second.run(|req| http.Reply { status: 200, body: req.body })?
+    .ok
+}
+
+fn stops(s: http.Service) !net -> http.Reply {
+    s.stop()
+    http.empty(204)
+}
+""", "twice", *SAN)
+    with subprocess.Popen([binary], stderr=subprocess.PIPE, cwd=root) as p:
+        try:
+            port = int(p.stderr.readline())
+            with Client(port) as c:
+                for n in 10, 300000: assert c.get("/", "POST", body=b"x" * n)[2] == b"x" * n
+                assert c.get("/stop")[0] == 204
+            assert int(p.stderr.readline()) == port
+            with Client(port) as c: assert c.get("/", "POST", body=b"again")[2] == b"again"
+        finally:
+            p.kill()
+            p.stderr.close()
+
+
 def held(root):
     """The kernel holds a program to `main`, and it can still do this without any file."""
     source = https.HELD.replace("certificate: .some(c)", "certificate: .some(c), http3: true")
@@ -880,6 +955,7 @@ def main():
         refused(root)
         held(root)
         replaced(root)
+        twice(root)
         release = https.build(root, SERVER, "release", "--release")
         attacks(release, root)
         with https.running(release, 4, root) as (_, port):
@@ -888,6 +964,7 @@ def main():
         for flags in [SAN, ["--sanitize=thread"]][:1 if http_stress.THREAD or "--quick" in sys.argv else 2]:
             binary = https.build(root, SERVER, "server", *flags)
             with https.running(binary, 4, root, "-") as (_, port): network(port)
+            with https.running(binary, 4, root) as (_, port): stopped(port)
             with https.running(binary, 4, root) as (p, port):
                 ordinary(port)
                 rules(port)

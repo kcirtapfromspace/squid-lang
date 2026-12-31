@@ -46,7 +46,11 @@ struct HttpMux {
 enum { MUX_READ = 65536, MUX_ROUNDS = 16, MUX_FULL = 65536, MUX_TOO_MUCH = 1 << 22 };
 
 #define MUX_CALL(name, result, ...) ((result (*)(SqEnv *, void *, __VA_ARGS__))m->calls->name.fn)
-static void mux_start(HttpMux *m, int64_t now) { MUX_CALL(start, void, int64_t, int64_t, int64_t, SqVec **)(m->calls->start.env, m->state, m->s->limit, m->s->idle, now, &m->out); }
+static void mux_start(HttpMux *m, int64_t now) {
+    // It calculates with the limit, and "as much as there is" would be too much for that.
+    const int64_t most = m->s->limit < (int64_t)1 << 53 ? m->s->limit : (int64_t)1 << 53;
+    MUX_CALL(start, void, int64_t, int64_t, int64_t, SqVec **)(m->calls->start.env, m->state, most, m->s->idle, now, &m->out);
+}
 static int64_t mux_feed(HttpMux *m, SqVec *data, int64_t now, int64_t *asks) { return MUX_CALL(feed, int64_t, SqVec *, int64_t, int64_t *, SqVec **)(m->calls->feed.env, m->state, data, now, asks, &m->out); }
 static int64_t mux_next(HttpMux *m, HttpRequest *q) { return MUX_CALL(next, int64_t, SqStr *, SqStr *, SqVec **, SqVec **)(m->calls->next.env, m->state, &q->method, &q->target, &q->fields, &q->body); }
 static bool mux_reply(HttpMux *m, int64_t id, int64_t status, SqStr date, SqStr lines, SqVec *body, bool writer) {
@@ -300,6 +304,8 @@ static bool mux_step(HttpWorker *w, HttpConn *c, bool ready, bool own) {
         m->moved = now;
     }
     bool over = m->over && !unsent;
+    // The end may have been in what was read, and that does not come again. So the worker is told in a way that it cannot miss.
+    if (!good && !own) shutdown(m->fd, SHUT_RDWR);
     pthread_mutex_unlock(&m->lock);
     if (!good || !own) return good && !over;
     if (over) {
@@ -407,7 +413,7 @@ static void mux_answer(HttpWorker *w, HttpMux *m) {
     HttpReply *r = (void *)((HttpHandler)s->handler.fn)(s->handler.env, m->quic ? 30 : 20, q.method, q.target, q.fields, q.body);
     double took = sq_seconds() - sq_waited - start;
     s->usual = s->usual * 0.9 + took * 0.1;
-    bool stream = r->takeover && http_is_stream(r->takeover), quiet = r->status == 204 || r->status == 304 || sq_str_eq(q.method, SQ_LIT("HEAD"));
+    bool stream = r->takeover && http_is_stream(r->takeover), quiet = http_bare(r->status) || sq_str_eq(q.method, SQ_LIT("HEAD"));
     int status = r->takeover && !stream ? 0 : r->status;
     // The same reply for a second request.
     if (stream && !quiet && !http_takeover_claim(r->takeover, false)) {
@@ -569,7 +575,8 @@ static void mux_stream_wake(HttpStream *s) {
 }
 static void mux_stream_run(HttpStream *s) {
     HttpMux *m = s->mux;
-    if (!http_stopping(m->s)) ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
+    if (http_stopping(m->s)) s->ended = true;
+    else ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
     pthread_mutex_lock(&s->write);
     pthread_mutex_lock(&m->lock);
     if (m->fd >= 0) {

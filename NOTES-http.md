@@ -76,7 +76,7 @@ OpenSSL 1.1.1 has all that `ssl.c` uses, but is not tested.
 ## Step 2, HTTP/2
 
 What is in it: `std/_hpack.sq` (packs and unpacks heads), `std/_h2.sq` (frames, streams, windows, limits), `runtime/_h2.c` (socket, threads, time). A
-Squid program pays for it only if it calls `http.listen` or `http.serve`: 146 KB became 347 KB; the time to build and to start did not change measurably.
+Squid program pays for it only if it calls `http.listen` or `http.serve`: 146 KB became 347 KB (368 KB since HTTP/3); the time to build and to start did not change measurably.
 A program that only uses the client stays at 107 KB.
 
 Decided on the way:
@@ -97,7 +97,7 @@ Decided on the way:
 `tests/http2.py`: what the rules say, 23 floods, clients that take nothing or never finish, random frames, slow handlers, streams, stopping. Its client is written for it and says
 exactly what it is told. Then curl, nghttp, h2load, nghttpx as a proxy in front, and h2spec: 146 of 146 over TLS, 145 without. The one is "sends
 invalid connection preface", where h2spec wants a goodbye of HTTP/2; without TLS that line is a bad request of HTTP/1 and gets a 400. Each sanitizer had
-a minute of random frames (370,000 frames), without a finding.
+a minute of random frames (389,000 and 365,000 frames), without a finding.
 
 The suite found on the way, and these are fixed: the race of a time stamp in the list of requests; a large download beside `threads: 1` that
 got 64 KB every 10 ms.
@@ -131,3 +131,92 @@ Decided:
 - **A program with a limited network has no HTTP/3** and says so at its start. The gate could open the UDP socket and hand it over, but that one socket can send to every address, so a program that may only
   listen could send anything anywhere. No rule of the kernel was changed for it. The same holds for a program that calls `limits.network` later.
 - **The client**: `http.Request.http3`, for a libcurl that can. The one of macOS cannot, that of Debian 13 can. Off by default: UDP is blocked in many networks, and libcurl then waits a little before it goes on with HTTP/2.
+
+`tests/http3.py` has a client written for it, on OpenSSL's own QUIC (`tests/quic.py`), so it can say what no honest client says. Then curl with HTTP/3, aioquic and h2load,
+under Linux, where they exist. Relays between client and server lose, double, delay and damage packets, change the client's address, and count what goes to an address that has not answered: 3,640
+bytes for 48,000 that came. A minute of random pieces with each sanitizer: 743,000 and 523,000, on 30,000 and 13,000 connections, without a finding.
+
+On Ubuntu 24.04 (OpenSSL 3.0.13), TLS and HTTP/2 work with curl, and `http3: true` gives "HTTP/3 needs OpenSSL 3.5 or newer; this is OpenSSL 3.0.13".
+
+Not solved, and where it lies:
+
+- **A connection that gets stuck**, about one in 200 to 300 that lose 6 % of their packets, with OpenSSL 4.1.1 on both ends; `idle` ends it. aioquic against this server received everything in 150 connections, and
+  OpenSSL 3.5 on both ends in 200. So it is in OpenSSL, on which side we do not know.
+- **One request after the other over ngtcp2** (h2load `-m 1`) takes 25 ms each: OpenSSL waits that long with its acknowledgement, and ngtcp2 with the next request. curl is not affected (0.3 ms).
+- **One thread for all of HTTP/3**, as OpenSSL has one socket for all connections and locks for each call. See the figures.
+- When the client's address changes, the connection ends.
+
+## The reviews of the code
+
+**Codex** gave five findings. Four were taken, each with a test that failed before:
+
+- a certificate of more than 2 GB was reported as loaded;
+- space around the value of a field that a handler sets went out as it was, which HTTP/2 and HTTP/3 forbid (strict clients refuse the answer);
+- a 205 could have a body, in HTTP/1 as well;
+- `te: Trailers` with a capital letter was refused.
+
+Refused: "QPACK integers of more than 35 bits are an error". No index and no length can be that large. Only the number of a stream could, after eight thousand million requests on one connection.
+
+It declined to judge lifetimes, locks and shutdown ("not a verification that the six invariants hold"). So **a second reader, another instance of Claude that had not seen the reasoning,** traced
+those: no use after a free, no double free, no inverted lock. It found seven other things. All are repaired:
+
+- **An answer with `http.stream` whose handler came back during a stop was empty and looked whole** (200 and a proper end). This was so in 0.2.0 for HTTP/1 too. Now HTTP/2 and HTTP/3 reset it, and HTTP/1 closes without the last chunk. A client
+  of HTTP/1.0 cannot see the difference, since there only the end of the connection ends a body.
+- **`max_body` near the largest number stopped the process** with the first connection of HTTP/2 (overflow). It is cut to 2^53 there.
+- Where the thread of HTTP/3 cannot be started, glibc may leave a handle behind, and `run` would have joined it. Not reproduced, only repaired.
+- The end of a TLS connection, read by the accepting thread for a busy worker, was forgotten until `idle`. The new test took 5 seconds before (its own limit).
+- The UDP port stayed taken after `run` until the `Service` was gone.
+- When the ten seconds of a stop are over, clients of HTTP/3 are told. Not tested: no case in the suite lasts that long.
+- A head of more than 16 MB in an answer would have broken the frames between `quic.c` and `_h3.sq`. More than 8 MB is refused now.
+
+## Taken out on purpose
+
+About ninety protections and rules were taken out one by one, to see a test fail: windows, floods, limits, times, refusals, the order of fields, shares of memory. What nobody noticed
+at first, and what became of it:
+
+- the price and the limit of CONTINUATION, a stream's window below zero, `:path` after ordinary fields, the 4 MB of a client that never reads, a client that goes on sending what nobody wants, the time of a
+  handshake that stops, the room for frames that are not bodies: a test was missing or could not fail, and now fails;
+- a connection's window below zero: the change made no difference, as the check before it catches it;
+- the ten seconds of a stop shortened to one for a connection of HTTP/3 with nothing under way, and `Alt-Svc` left out in answers over HTTP/3: it only costs time or bytes. No test;
+- two lines of `_h2.c` that hand a request to a second thread earlier: only speed. No test.
+
+## Figures
+
+Requests a second for a reply of 5 bytes, 4 threads, release. HTTP/2 on this Mac with h2load:
+
+| | this server | nghttpd |
+| --- | --- | --- |
+| HTTP/2, 1 at a time for each connection | 157,000 to 183,000 | 143,000 to 161,000 |
+| HTTP/2, 100 at a time | 2,160,000 | 1,280,000 to 1,430,000 |
+
+HTTP/3 in a container with Debian 13 (OpenSSL 3.5) on the same Mac, against nghttpx, which passes the requests on to a server behind it:
+
+| connections × requests at a time | this server | nghttpx |
+| --- | --- | --- |
+| 1 × 1 | 45 | 6,800 |
+| 10 × 1 | 386 | 58,000 |
+| 1 × 100 | 240,600 | 154,000 |
+| 10 × 100 | 275,000 | 641,000 |
+| 100 × 10 | 37,400 | 501,000 |
+| large files, 1 connection | 249 to 282 MB/s | 310 MB/s |
+| large files, 4 connections | 225 to 260 MB/s | 2,000 MB/s |
+
+So **HTTP/3 is right and robust here, but not fast with many connections**: up to thirteen times slower than nghttpx, which has a thread for each core and ngtcp2. The first two lines are the 25 ms from above. HTTP/2 over
+TLS gives 1,475 MB/s for the same file. Who has much traffic lets a proxy speak HTTP/3 in front, and the book says so.
+
+A program with a small server: 147 KB before, 368 KB now, 539 KB with a certificate. HTTP/3 comes in with `http.certificate`, not with `http.listen`: at first it was in every server and
+cost 57 KB for nothing.
+
+Plain HTTP/1 before and after, in turns on a quiet machine (`h2load --h1`, six rounds each, thousands a second):
+
+| connections | before | after |
+| --- | --- | --- |
+| 32 | 180, 190, 193, 193, 193, 194 | 192, 192, 192, 193, 193, 194 |
+| 200 | 162, 164, 164, 164, 165, 165 | 164, 165, 166, 167, 170, 179 |
+
+## Sentences for others
+
+- CHANGELOG: "`http.Server` speaks TLS (`certificate: .some(http.certificate(chain, key)?)`), HTTP/2 (by itself, `http2: false` turns it off) and HTTP/3 (`http3: true`, with OpenSSL 3.5 or newer). The handler stays as it is."
+- CHANGELOG, and for a repair of 0.2: "An answer with `http.stream` that had not begun when the server was stopped looked like a whole, empty one. A 205 could have a body."
+- ROADMAP: HTTP/3 with several threads, once OpenSSL can hand connections to them; addresses that change; WebSockets over HTTP/2 (RFC 8441).
+- Site: nothing is wrong there because of this. It could name HTTP/2 and HTTP/3 in the library's list.

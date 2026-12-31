@@ -45,12 +45,18 @@ fn main() !io !net !env !fs !time !thread !alloc -> Result(unit) {
             "/big" => http.Reply { status: 200, body: big }
             "/echo" => http.Reply { status: 200, body: req.body }
             "/none" => http.empty(204)
+            "/again" => http.text(205, "not allowed")
+            "/again/pieces" => http.stream(205, [], |out| { let _ = out.write_text("not allowed") })
             "/about" => http.text(200, "${req.method} ${req.raw_path} ${req.param("a") ?? "-"} ${req.version}\\n" + req.headers.map(|h| "${h.name}: ${h.value}").join("\\n"))
-            "/fields" => http.text(200, "x").with_header("X-Large", "y".repeat(40000)).with_header("Keep-Alive", "timeout=5").with_header("Upgrade", "no").with_header("X-Empty", "").with_header("Set-Cookie", "a=1").with_header("Set-Cookie", "b=2")
+            "/fields" => http.text(200, "x").with_header("X-Large", "y".repeat(40000)).with_header("Keep-Alive", "timeout=5").with_header("Upgrade", "no").with_header("X-Empty", " \\t").with_header("X-Space", " \\ta b  ").with_header("Set-Cookie", "a=1").with_header("Set-Cookie", "b=2")
             "/bad" => http.text(200, "x").with_header("X-Bad", "a\\nb")
             "/sleep" => {
                 time.sleep(min((req.param("s") ?? "").to_f64() ?? 0.0, 2.0))
                 http.text(200, "slept")
+            }
+            "/late" => {
+                time.sleep(0.5)
+                http.stream(200, [], |out| { let _ = out.write_text("whole") })
             }
             "/pieces" => http.stream(200, [], |out| {
                 for i in 0..200 { if out.write_text("${i} ".repeat(1000)).is_err() { break } }
@@ -273,6 +279,13 @@ def until(what, seconds=5):
 def after(seconds, start): assert time.monotonic() - start < seconds * STRETCH, time.monotonic() - start
 
 
+def http1(port, path):
+    """All that HTTP/1 answers to one request."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+        s.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        return b"".join(iter(lambda: s.recv(65536), b"")).replace(b"Connection: close\r\n", b"")
+
+
 def ordinary(port):
     with Client(port) as c:
         status, fields, body = c.get("/")
@@ -280,8 +293,8 @@ def ordinary(port):
         assert c.server[3] == 100 and c.server[6] == 65536
         for _ in range(3): assert c.get("/")[:2] == (status, fields) or c.get("/")[2] == b"hello"
         # What the handler sees is what it sees with HTTP/1.
-        body = c.get("/about?a=b%20c&a=d", "PUT", ("cookie", "a=1"), ("x-one", "1"), ("cookie", "b=2"), ("te", "trailers"), ("x-one", "2"), ("x-none", ""))[2]
-        assert body == b"PUT /about b c 2\nhost: local\nx-one: 1\nte: trailers\nx-one: 2\nx-none: \ncookie: a=1; b=2", body
+        body = c.get("/about?a=b%20c&a=d", "PUT", ("cookie", "a=1"), ("x-one", "1"), ("cookie", "b=2"), ("te", "Trailers"), ("x-one", "2"), ("x-none", ""))[2]
+        assert body == b"PUT /about b c 2\nhost: local\nx-one: 1\nte: Trailers\nx-one: 2\nx-none: \ncookie: a=1; b=2", body
         # A client may leave out one of them, or say the same twice.
         c.send(frame(HEADERS, 5, c.next, packed((":method", "GET"), (":scheme", "http"), (":path", "/about"), ("host", "there:80"))))
         assert c.end(c.next)[2] == b"GET /about - 2\nhost: there:80"
@@ -292,9 +305,12 @@ def ordinary(port):
         assert head[2] == b"" and dict(head[1])["content-length"] == "5"
         none = c.get("/none")
         assert none[0] == 204 and none[2] == b"" and "content-length" not in dict(none[1])
+        for path in "/again", "/again/pieces": assert c.get(path)[0::2] == (205, b"")
+        again = http1(port, b"/again")
+        assert b"\r\nContent-Length: 0\r\n" in again and again.endswith(b"\r\n\r\n") and http1(port, b"/again/pieces").endswith(b"\r\n\r\n"), again
         status, fields, body = c.get("/fields")
         names = [a for a, _ in fields]
-        assert dict(fields)["x-large"] == "y" * 40000 and "keep-alive" not in names and "upgrade" not in names and dict(fields)["x-empty"] == "" and body == b"x"
+        assert dict(fields)["x-large"] == "y" * 40000 and "keep-alive" not in names and "upgrade" not in names and dict(fields)["x-empty"] == "" and dict(fields)["x-space"] == "a b" and body == b"x"
         assert [b for a, b in fields if a == "set-cookie"] == ["a=1", "b=2"]
         assert c.get("/bad")[0] == 500
         assert c.get("*", "OPTIONS")[0] == 200
@@ -411,8 +427,22 @@ def slow_handlers(binary):
         assert c.end(slow)[2] == b"slept" and c.end(quick)[2] == b"hello"
 
 
+def end_seen_by_another(binary, root):
+    """While the only worker is busy, the thread that accepts reads for it, also the end of a TLS connection. That does not come twice."""
+    both = https.client(root, alpn=["h2"])
+    with https.running(binary, 1, root, "-") as (_, port), Client(port, tls=both) as c, Client(port, tls=both) as d:
+        for x in c, d: x.ping()
+        slow, start = d.begin("/sleep?s=1"), time.monotonic()
+        d.ping()
+        c.s.settimeout(5 * STRETCH)
+        # It says goodbye and leaves the socket open. It has to be closed from there, long before `idle`.
+        with contextlib.suppress(OSError): c.s.unwrap()
+        after(3, start)
+        assert d.end(slow)[2] == b"slept"
+
+
 def streams(binary):
-    with https.running(binary, 2) as (p, port):
+    with https.running(binary, 4) as (p, port):
         with Client(port) as c:
             before = c.counts()[1]
             a, b = c.begin("/pieces"), c.begin("/pieces")
@@ -444,8 +474,11 @@ def streams(binary):
         # Stopping: what runs is finished, what comes is not begun, writers are told.
         with Client(port) as c, Client(port) as idle:
             idle.get("/")
-            slow, tick = c.begin("/sleep?s=0.6"), c.begin("/ticks")
+            slow, tick, never = c.begin("/sleep?s=0.6"), c.begin("/ticks"), c.begin("/late")
+            old = socket.create_connection(("127.0.0.1", port), timeout=5)
+            old.sendall(b"GET /late HTTP/1.1\r\nHost: x\r\n\r\n")
             while tick not in c.bodies: c.step()
+            time.sleep(0.1)
             p.terminate()
             assert idle.fails() == NO_ERROR
             while c.goodbye is None: c.step()
@@ -453,6 +486,11 @@ def streams(binary):
             late = c.begin("/")
             assert c.end(slow)[2] == b"slept"
             with contextlib.suppress(Reset): c.end(tick)
+            # Its handler had a stream to give, and nobody has written it any more. An empty answer that looks whole would be a lie.
+            with contextlib.suppress(Reset): raise AssertionError(c.end(never))
+            with old:
+                said = b"".join(iter(lambda: old.recv(65536), b""))
+                assert said.startswith(b"HTTP/1.1 200") and said.endswith(b"\r\n\r\n") and b"\r\n0\r\n" not in said, said
             assert c.fails() == NO_ERROR and late not in c.heads
         p.wait(5 * STRETCH)
 
@@ -892,6 +930,14 @@ def switched_off(root):
             assert c.selected_alpn_protocol() == "http/1.1"
 
 
+def no_limit(root):
+    """`max_body` as large as a number can be."""
+    source = SERVER.replace("max_body: 5000000", "max_body: 9223372036854775807")
+    assert source != SERVER
+    with https.running(https.build(root, source, "large", *SAN), 2) as (_, port), Client(port) as c:
+        for n in 10, 300000: assert c.get("/echo", "POST", body=b"x" * n)[2] == b"x" * n
+
+
 def main():
     soft, hard = http_stress.resource.getrlimit(http_stress.resource.RLIMIT_NOFILE)
     if soft < 4096: http_stress.resource.setrlimit(http_stress.resource.RLIMIT_NOFILE, (min(4096, hard), hard))
@@ -904,6 +950,7 @@ def main():
             tools(root, port, secure)
             own_client(root, secure)
         switched_off(root)
+        no_limit(root)
         held(root)
         for flags in [SAN, ["--sanitize=thread"]][:1 if http_stress.THREAD or "--quick" in sys.argv else 2]:
             binary = https.build(root, SERVER, "server", *flags)
@@ -915,6 +962,7 @@ def main():
                 uploads(port)
                 noise(port, SECONDS, p)
             slow_handlers(binary)
+            end_seen_by_another(binary, root)
             streams(binary)
             with https.running(binary, 2, root) as (p, port): secured(root, port)
             print("ok the rest", *flags, flush=True)

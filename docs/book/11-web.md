@@ -119,7 +119,7 @@ The server then also listens at the same port of UDP, which a firewall has to le
 - Nothing is taken from the first packet of a client that was here before ("0-RTT"), as somebody could send a copy of it.
 - A client whose address changes in the middle has to connect again: OpenSSL 3.5 does not follow it.
 - One thread sees to all connections of HTTP/3. Many small answers and large downloads take several times as much processor time as with HTTP/2, which leaves
-  most of that work to the kernel.
+  most of that work to the kernel. A busy site lets a proxy speak HTTP/3 in front of the server.
 
 `http.Request { url, http3: true }` tries it from the other side, if the libcurl of the system can do that; the one that comes with macOS cannot, and goes on with HTTP/2.
 

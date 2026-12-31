@@ -32,6 +32,7 @@ pub fn code(n: i64) -> i64 {
     match n {
         0 => 256
         1 => 270
+        2 => 258
         7 => 267
         8 => 268
         9 => 512
@@ -472,8 +473,30 @@ test "what the client says beside its requests" {
     let asks = 0
     let _ = feed(mut c, _comes(SIDE, 1, 0, "00"), 1, mut asks, mut out)
     assert_eq(_said(out), "ok")
+    // Half of what they are is not worth a place for more than a few.
+    for id in 2..9 { let _ = feed(mut c, _comes(SIDE, id, 0, "40"), 1, mut asks, mut out) }
+    assert_eq(_said(out), "ok")
+    let full = c
+    let _ = feed(mut full, _comes(SIDE, 9, 0, "40"), 1, mut asks, mut out)
+    assert_eq(_said(out), "GOAWAY 263")
     let _ = feed(mut c, _comes(SIDE, 2, 0, "00"), 1, mut asks, mut out)
     assert_eq(_said(out), "GOAWAY 259")
+}
+
+test "a head that is too large for our frames" {
+    let c = _h2.Conn {}
+    let out: Vec(u8) = []
+    start(mut c, 100, 1000, 0, mut out)
+    let asks = 0
+    let _ = feed(mut c, _comes(0, 1, FIRST | 1, ASK), 1, mut asks, mut out)
+    let method = ""
+    let target = ""
+    let fields: Vec(http.Header) = []
+    let body: Vec(u8) = []
+    assert_eq(_h2.next(mut c, mut method, mut target, mut fields, mut body), 1)
+    out = []
+    assert(!_h2.reply(mut c, 1, 200, "", "X: ${"y".repeat(17000000)}\r\n", [], false, 1, mut out))
+    assert_eq("${_said(out)} ${c.ids.len()}", "RESET 1 258 0")
 }
 
 test "as many as may run, and what comes after the goodbye" {

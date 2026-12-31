@@ -135,7 +135,9 @@ static void ssl_certificate_drop(SqHandle *h) {
 }
 static bool sqx_http__replace(SqHandle *h, SqStr chain, SqStr key, SqStr *error) {
     SslCertificate *c = (void *)h;
-    SSL_CTX *ctx = chain.len > INT_MAX || key.len > INT_MAX ? NULL : ssl_context(chain, key, error);
+    SSL_CTX *ctx = NULL;
+    if (chain.len > INT_MAX || key.len > INT_MAX) *error = sq_str_z("it is larger than 2 GB");
+    else ctx = ssl_context(chain, key, error);
     if (!ctx) return false;
     pthread_mutex_lock(&c->lock);
     SSL_CTX *old = c->ctx;

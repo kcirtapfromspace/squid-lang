@@ -47,6 +47,7 @@ static void http_field(SqVec **v, const SqType *t, const char *p, size_t n, cons
     *(SqStr *)(f + t->fields[0].offset) = name;
     *(SqStr *)(f + t->fields[1].offset) = sq_str_lossy(x, m);
 }
+static bool http_ows(char b) { return b == ' ' || b == '\t'; }
 static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
     SqStr name = *(SqStr *)(f + t->fields[0].offset), value = *(SqStr *)(f + t->fields[1].offset);
     if (!http_token(name.ptr, name.len) || !http_value(value.ptr, value.len)) return false;
@@ -54,6 +55,9 @@ static bool http_line(SqStr *out, const SqType *t, char *f, bool server) {
     if (server && (http_eq(name, "Date") || http_eq(name, "Connection"))) return false;
     sq_str_append(out, name);
     sq_str_append(out, SQ_LIT(": "));
+    // Space around it is not part of it, and HTTP/2 allows none.
+    while (value.len && http_ows(*value.ptr)) value.ptr++, value.len--;
+    while (value.len && http_ows(value.ptr[value.len - 1])) value.len--;
     sq_str_append(out, value);
     return true;
 }
@@ -580,13 +584,15 @@ static const char *http_reason(int status) {
     default: return "";
     }
 }
+/// Nothing comes after the fields.
+static bool http_bare(int status) { return status == 204 || status == 205 || status == 304; }
 /// True for the first caller. A handler can give the same reply twice, but only one connection can have it.
 static bool http_takeover_claim(SqHandle *, bool);
 static void http_response(HttpConn *c, int status, HttpReply *r) {
     HttpRequest *q = &c->req;
     bool stream = r && r->takeover && http_is_stream(r->takeover);
     bool upgrade = r && r->takeover && !stream;
-    bool has_body = status != 204 && status != 304;
+    bool has_body = !http_bare(status);
     if (upgrade && q->old) {
         status = 426;
         r = NULL;
@@ -630,8 +636,10 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
             sq_str_append(&c->out, SQ_LIT("Content-Length: "));
             sq_show_i64(&c->out, sq_vec_len(body));
             sq_str_append(&c->out, SQ_LIT("\r\n"));
-        } else
+        } else {
             body = NULL;
+            if (status == 205) sq_str_append(&c->out, SQ_LIT("Content-Length: 0\r\n"));
+        }
         if (c->closing)
             sq_str_append(&c->out, SQ_LIT("Connection: close\r\n"));
         else if (q->old)
@@ -644,7 +652,6 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
     c->body = body;
     sq_retain(&body->h);
 }
-static bool http_ows(char b) { return b == ' ' || b == '\t'; }
 static int http_hex(unsigned char b) {
     if (b >= '0' && b <= '9') return b - '0';
     if (b >= 'a' && b <= 'f') return b - 'a' + 10;
@@ -1358,8 +1365,9 @@ static void http_stream_run(void *ctx, int fd, HttpTls *tls, const char *extra, 
     s->tls = tls;
     sq_str_drop(s->owner->extra);
     s->owner->extra = SQ_LIT("");
-    if (!http_stopping(s->owner->server))
-        ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
+    // One that never began has not said everything.
+    if (http_stopping(s->owner->server)) s->ended = true;
+    else ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
     pthread_mutex_lock(&s->write);
     // No write was refused, so the reply is whole, even when the server is stopping.
     // Then there is no time to wait: the end goes out now or not at all.
@@ -1963,6 +1971,8 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
         pthread_mutex_destroy(&w->gate);
     }
     free(s->workers);
+    if (s->quic) s->certificate->calls->quic_drop(s->quic);
+    s->quic = NULL;
     close(s->fd);
     s->fd = -1;
     pthread_mutex_lock(&http_signals);

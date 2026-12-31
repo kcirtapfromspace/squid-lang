@@ -28,6 +28,7 @@ pub const PROTOCOL_ERROR = 1
 const FLOW_ERROR = 3
 const STREAM_CLOSED = 5
 const SIZE_ERROR = 6
+pub const INTERNAL = 2
 pub const REFUSED = 7
 const CANCEL = 8
 const COMPRESSION_ERROR = 9
@@ -579,7 +580,7 @@ extern fn _token(s: str) -> bool from "squid"
 extern fn _value(s: str) -> bool from "squid"
 
 /// A field that may stand anywhere: small letters, and nothing that is about the connection.
-pub fn plain(f: http.Header) -> bool {
+pub fn plain(f: http.Header) !alloc -> bool {
     if !_token(f.name) || !_value(f.value) { return false }
     for i in 0..f.name.len() {
         let b = f.name.byte(i)
@@ -589,7 +590,7 @@ pub fn plain(f: http.Header) -> bool {
     if n > 0 && (f.value.byte(0) == ' ' || f.value.byte(0) == '\t' || f.value.byte(n - 1) == ' ' || f.value.byte(n - 1) == '\t') { return false }
     match f.name {
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => false
-        "te" => f.value == "trailers"
+        "te" => f.value.lower() == "trailers"
         _ => true
     }
 }
@@ -734,7 +735,12 @@ pub fn reply(mut c: Conn, id: i64, status: i64, date: str, lines: str, body: Vec
         if status == 0 && !c.streams[i].gone { c.refuse_stream(id, HTTP_1_1_REQUIRED, mut out) } else { c.settle(i, mut out) }
         return false
     }
-    let bare = status == 204 || status == 304
+    // The length of one of our frames has three bytes.
+    if c.three && lines.len() > 8388608 {
+        c.refuse_stream(id, INTERNAL, mut out)
+        return false
+    }
+    let bare = status == 204 || status == 205 || status == 304
     let silent = bare || c.streams[i].head.method == "HEAD"
     let more = !silent && (writer || !body.is_empty())
     c._head(i, status, date, lines, if bare || writer { -1 } else { body.len() }, !more, mut out)
