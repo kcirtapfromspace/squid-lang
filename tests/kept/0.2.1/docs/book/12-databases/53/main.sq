@@ -1,0 +1,18 @@
+import "std/sqlite"
+
+fn add_item(db: sqlite.Db, sku: str, note: Option(str)) !db !alloc -> Result(i64, sqlite.DbError) {
+    let param = note.map(|s| sqlite.Param.text(s)) ?? .null
+    let _ = db.exec("insert into items(sku, note) values (?, ?)", [.text(sku), param])?
+    .ok(db.last_id())
+}
+
+fn main() !io !db !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("create table items(id integer primary key, sku text not null, note text)")?
+    let a = add_item(db, "BOLT-4", .some("zinc"))?
+    let b = add_item(db, "NUT-4", .none)?
+    let updated = db.exec("update items set note = ? where id = ?", [.text("steel"), .int(b)])?
+    let note = db.query_one<Option(str)>("select note from items where id = ?", [.int(b)])? ?? .none
+    print("ids=${a},${b} updated=${updated} note=${note}")
+    .ok
+}

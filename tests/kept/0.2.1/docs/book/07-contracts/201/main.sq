@@ -1,0 +1,16 @@
+/// What is left of `total` after taking out each amount that still fits.
+fn left_over(total: i64, amounts: Vec(i64)) -> i64
+    requires total >= 0
+    ensures 0 <= result && result <= total
+    proved
+{
+    let left = total
+    for a in amounts
+        invariant 0 <= left && left <= total
+    {
+        if a > 0 && a <= left { left -= a }
+    }
+    left
+}
+
+fn main() !io !alloc { print(left_over(100, [60, 50, 30])) }

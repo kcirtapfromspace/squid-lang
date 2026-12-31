@@ -1,0 +1,46 @@
+/// How many requests a second a web server answers: load http://127.0.0.1:8080/ 32 3
+import "std/env"
+import "std/net"
+import "std/task"
+import "std/time"
+import "std/url"
+
+/// Asks over one connection until the time is up. Returns how many answers came.
+fn ask(host: str, port: i64, path: str, until: f64) !net !time !alloc -> Result(i64) {
+    let conn = net.connect(host, port, 5.0)?
+    let request = "GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n"
+    let count = 0
+    while time.monotonic() < until {
+        conn.write_text(request)?
+        let length = 0
+        while let .some(line) = conn.read_line()? {
+            if line.is_empty() { break }
+            if let .some(h) = line.split_once(":") && h.before.lower() == "content-length" {
+                length = h.after.trim().to_i64() ?? 0
+            }
+        }
+        while length > 0 {
+            let got = conn.read(length)?.len()
+            if got == 0 { return .err(error("the server hung up")) }
+            length -= got
+        }
+        count += 1
+    }
+    .ok(count)
+}
+
+fn main() !io !net !env !thread !time !alloc -> Result(unit) {
+    let [address, connections, seconds] = env.args() else {
+        return .err(error("usage: load URL CONNECTIONS SECONDS"))
+    }
+    let u = url.parse(address)?
+    let n = connections.to_i64().ok_or(error("how many connections?"))?
+    let duration = seconds.to_f64().ok_or(error("how many seconds?"))?
+    let until = time.monotonic() + duration
+    let tasks: Vec(task.Task(Result(i64))) = []
+    for _ in 0..n { tasks.push(task.spawn(|| ask(u.host, u.port ?? 80, u.path, until))) }
+    let total = 0
+    for t in tasks { total += t.join()? }
+    print("${(total.to_f64() / duration).to_fixed(0)} requests/s")
+    .ok
+}

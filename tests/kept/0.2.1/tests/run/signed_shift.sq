@@ -1,0 +1,14 @@
+// `<<` on a signed number is a product and has to fit; on an unsigned one it moves bits, some of them out.
+fn left(x: i32, by: i64) -> i32 { x << by }
+
+fn main() !io {
+    print(left(1, 30))
+    print(left(-1, 31))
+    print(left(-3, 4))
+    print(left(0, 31))
+    let bits: u32 = 0x80000001
+    print(bits << 1)
+    let small: i8 = -64
+    print(small << 1)
+    print(left(1, 31))
+}

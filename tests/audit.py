@@ -14,9 +14,11 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SQUIDC = os.environ.get("SQUIDC", str(ROOT / "zig-out/bin/squidc"))
+# For machines that are busy or slow, as in the other suites. To compile a server takes one of GitHub's Macs more than 30 seconds.
+PATIENCE = 30 * float(os.environ.get("SQUID_SLOW", "1"))
 
 
-def run_squid(tmp: pathlib.Path, name: str, source: str, env=None, timeout=30):
+def run_squid(tmp: pathlib.Path, name: str, source: str, env=None, timeout=PATIENCE):
     sq = tmp / f"{name}.sq"
     sq.write_text(source, encoding="utf-8")
     p = subprocess.run(
@@ -33,7 +35,7 @@ def run_squid(tmp: pathlib.Path, name: str, source: str, env=None, timeout=30):
     return p.stdout
 
 
-def build_and_run_squid(tmp: pathlib.Path, name: str, source: str, preexec_fn=None, timeout=30):
+def build_and_run_squid(tmp: pathlib.Path, name: str, source: str, preexec_fn=None, timeout=PATIENCE):
     sq = tmp / f"{name}.sq"
     exe = tmp / name
     sq.write_text(source, encoding="utf-8")

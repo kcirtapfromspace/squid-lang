@@ -1,0 +1,22 @@
+import "std/http"
+import "std/task"
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "http://127.0.0.1:${server.port()}/ping"
+    let job = task.spawn(|| {
+        let _ = server.run(|req| {
+            let token = req.header("X-Token") ?? ""
+            if token == "secret" { http.text(200, "pong") } else { http.text(401, "denied") }
+        })
+    })
+    let res = http.send(http.Request {
+        url
+        headers: [http.Header { name: "X-Token", value: "secret" }]
+        timeout: 2.0
+    })?.ok_status()?
+    server.stop()
+    job.join()
+    print("${res.status} ${res.text()}")
+    .ok
+}

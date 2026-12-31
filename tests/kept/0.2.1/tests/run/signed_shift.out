@@ -1,0 +1,10 @@
+1073741824
+-2147483648
+-48
+0
+2
+-128
+tests/run/signed_shift.sq:2:35: trap: integer overflow
+  in left
+  from main
+exit 134

@@ -1,0 +1,7 @@
+fn postage(grams: i64) -> i64 { if grams <= 500 { 90 } else { 150 } }
+
+fn main() !io { print(postage(500)) }
+
+test "last light parcel" { assert_eq(postage(500), 90) }
+
+test "first heavy parcel" { assert_eq(postage(501), 150) }

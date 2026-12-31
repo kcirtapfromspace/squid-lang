@@ -1,0 +1,7 @@
+// trap
+fn show() !io !alloc {
+    let xs = [1, 2, 3]
+    for i in 0..4 { print(xs[i]) }
+}
+
+fn main() !io !alloc { show() }

@@ -1,0 +1,22 @@
+import "std/env"
+import "std/io"
+import "std/proc"
+
+fn count_errors() !io !alloc {
+    let n = 0
+    while let .some(line) = io.read_line() {
+        if line.starts_with("ERROR") { n += 1 }
+    }
+    print("${n} errors")
+}
+
+fn main() !io !env !proc !alloc -> Result(unit) {
+    if env.args() == ["--stdin"] {
+        count_errors()
+        return .ok
+    }
+    let sample = "INFO boot\nERROR timeout\nERROR disk\n"
+    let cmd = proc.Command { program: env.program(), args: ["--stdin"], input: sample }
+    write(cmd.run()?.text())
+    .ok
+}

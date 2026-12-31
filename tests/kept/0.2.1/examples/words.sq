@@ -1,0 +1,42 @@
+/// The most common words of a text: words.sq [-n 20] FILE, or a text on standard input.
+import "std/cli"
+import "std/env"
+import "std/fs"
+import "std/io"
+
+struct Count { word: str, times: i64 }
+
+fn count(text: str) !alloc -> Vec(Count) {
+    let seen: HashMap(str, i64) = HashMap.new()
+    let word = ""
+    for c in (text.lower() + " ").chars() {
+        let letter = c.byte(0) >= 128 || c >= "a" && c <= "z" || c == "'"
+        if letter { word += c } else if word != "" {
+            seen[word] = (seen.get(word) ?? 0) + 1
+            word = ""
+        }
+    }
+    let out = seen.keys().map(|w| Count { word: w, times: seen[w] })
+    out.sort_by(|a, b| a.times > b.times || a.times == b.times && a.word < b.word)
+    out
+}
+
+fn main() !io !alloc !fs !env -> Result(unit) {
+    let usage = cli.Parser { usage: "words [-n N] [FILE]", options: [cli.Arg { name: "number", short: "n", value: "N", help: "how many" }] }
+    let args = usage.parse(env.args())?
+    if args.help { return .ok(print(usage.help())) }
+    let text = if let .some(file) = args.positionals.first() { fs.read_text(file)? } else { io.read_all() }
+    let counts = count(text)
+    let top = (args.options.get("number") ?? "10").to_i64().ok_or(error("-n needs a number"))?
+    for c in counts[..min(max(top, 0), counts.len())] { print("${c.times}".pad_start(7, " ") + "  ${c.word}") }
+    .ok
+}
+
+test "capitals do not matter; by number, then by letter" {
+    let got = count("The sea, the squid. A squid!\nThe end").map(|c| "${c.word} ${c.times}")
+    assert_eq(got, ["the 3", "squid 2", "a 1", "end 1", "sea 1"])
+}
+
+test "every letter is counted once" (text: str) {
+    assert(count(text).fold(0, |n, c| n + c.word.len() * c.times) <= text.lower().len())
+}

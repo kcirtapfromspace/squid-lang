@@ -1,0 +1,9 @@
+fn station(line: str) -> str {
+    let .some(i) = line.find(",") else { return line }
+    line[..i]
+}
+
+fn main() !io {
+    print(station("North Pier,18"))
+    print(station("Hill"))
+}

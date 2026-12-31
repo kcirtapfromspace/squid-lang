@@ -615,6 +615,47 @@ def rules(port):
         assert c.get("/")[2] == b"hello"
 
 
+def worked(p):
+    """The seconds that a process has had a processor."""
+    if sys.platform != "darwin": return sum(map(int, Path(f"/proc/{p.pid}/stat").read_text().rsplit(") ", 1)[1].split()[11:13])) / os.sysconf("SC_CLK_TCK")
+    minutes, seconds = subprocess.run(["ps", "-o", "cputime=", "-p", str(p.pid)], capture_output=True, text=True, check=True).stdout.split(":")[-2:]
+    return int(minutes) * 60 + float(seconds)
+
+
+def farewell(binary):
+    """It is over for a client that never reads and goes on sending. The server waits for it, but it does not run in circles meanwhile."""
+    with https.running(binary, 2, "-", "-") as (p, port), contextlib.ExitStack() as all:
+        many = [all.enter_context(Client(port, window=False, receive=4096)) for _ in range(4)]
+        for c in many:
+            c.s.setblocking(False)
+            with contextlib.suppress(ConnectionError, BlockingIOError):
+                for _ in range(600): c.s.send(frame(PING, 0, 0, b"12345678") * 1000)
+        time.sleep(0.3)
+        before, begin, gone = worked(p), time.monotonic(), set()
+        while len(gone) < 4 and time.monotonic() - begin < 6 * STRETCH:
+            time.sleep(0.05)
+            for c in set(many) - gone:
+                try: c.s.send(b"x")
+                except BlockingIOError: pass
+                except ConnectionError: gone.add(c)
+        took = time.monotonic() - begin
+        print(f"   does not take the farewell: {len(gone)} of 4 over after {took:.1f} s, with {worked(p) - before:.2f} s of work", flush=True)
+        assert len(gone) == 4 and worked(p) - before < 0.3 * took + 0.1
+        # But who takes it slowly gets all of it.
+        with Client(port, window=False, receive=4096) as c:
+            c.s.setblocking(False)
+            with contextlib.suppress(ConnectionError, BlockingIOError):
+                for _ in range(600): c.s.send(frame(PING, 0, 0, b"12345678") * 1000)
+            c.s.settimeout(5 * STRETCH)
+            got = b""
+            for _ in range(18):
+                time.sleep(0.25)
+                got += c.s.recv(3000)
+            with contextlib.suppress(ConnectionResetError):
+                while more := c.s.recv(65536): got += more
+            assert got[-17:-8] == frame(GOAWAY, 0, 0, b"12345678")[:9] and got[-4:] == u32(CALM), (len(got), got[-40:])
+
+
 def attacks(binary):
     """What costs the client little and could cost a server much. Somebody else is served meanwhile."""
     def memory(p): return int(subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True).stdout) * 1024
@@ -694,7 +735,7 @@ def attacks(binary):
             c.s.close()
         # Who asks and never reads. `idle` is long here, and it does not take that long.
         with https.running(binary, 2, "-", "-") as (_, patient), Client(patient, window=False, receive=4096) as c:
-            c.s.settimeout(3 * STRETCH)
+            c.s.settimeout(5 * STRETCH)
             i, begin = 0, time.monotonic()
             with contextlib.suppress(ConnectionError):
                 while i < 2000000:
@@ -702,6 +743,7 @@ def attacks(binary):
                     i += 50
             assert i < 2000000
             print(f"   never reads: over after {i} requests, {time.monotonic() - begin:.1f} s", flush=True)
+        farewell(binary)
         # Streams that begin and never end, and a head that does not.
         with Client(port) as c:
             ids, begin = [c.begin("/echo", "POST", ends=False) for _ in range(100)], time.monotonic()

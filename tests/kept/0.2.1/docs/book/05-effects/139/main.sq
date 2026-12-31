@@ -1,0 +1,7 @@
+fn gate(ticket: str) !panic -> i64 {
+    ticket.strip_prefix("G").and_then(|s| s.to_i64()).expect("bad gate")
+}
+
+fn main() !io !panic { print(gate("G12")) }
+
+test "two digits" { assert_eq(gate("G12"), 12) }

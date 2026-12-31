@@ -1,0 +1,4 @@
+13
+15
+.choose(.number(0), Block { lets: [Let { name: "x", ty: .some(.named(Named { name: "Vec", args: [.named(Named { name: "i64", args: [] })] })), value: .number(1) }], value: .call("f", [.number(2), .number(3)]) }, .some(.typed(.number(4), .func([.named(Named { name: "i64", args: [] }), .named(Named { name: "Vec", args: [.named(Named { name: "i64", args: [] })] })], .sized(.named(Named { name: "i64", args: [] }), .number(5))))))
+0 18 0 11 0 18 18 11 2 18 2 15 19 23 19 15 

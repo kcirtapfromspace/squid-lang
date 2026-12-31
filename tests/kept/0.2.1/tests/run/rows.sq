@@ -1,0 +1,127 @@
+// `rows[at][i]` in a loop keeps the row at hand. What shares, replaces or changes rows meanwhile must not notice.
+struct Grid { rows: Vec(Vec(i64)), at: i64 }
+
+fn Grid.fill(mut self) !alloc {
+    for x in 0..self.rows[self.at].len() { self.rows[self.at][x] = x * 10 + self.at }
+}
+
+fn matmul(a: Vec(Vec(f64)), b: Vec(Vec(f64))) !alloc -> Vec(Vec(f64)) {
+    let n = a.len()
+    let c = Vec.filled(n, Vec.filled(n, 0.0))
+    for i in 0..n {
+        for k in 0..n {
+            for j in 0..n { c[i][j] += a[i][k] * b[k][j] }
+        }
+    }
+    c
+}
+
+// All rows are one list at first; `a` and `b` may be the same row.
+fn twins(a: i64, b: i64) !alloc -> Vec(Vec(i64)) {
+    let g = Vec.filled(3, [1, 2, 3, 4])
+    for i in 0..3 {
+        g[a][i] += 10
+        g[a][i + 1] += g[b][i]
+        if i == 1 { g[b][0] = g[a][1] }
+    }
+    g
+}
+
+// The row under another name that is no name: `at + 0`.
+fn aside(at: i64) !alloc -> Vec(Vec(i64)) {
+    let g = Vec.filled(2, [1, 2, 3])
+    for i in 0..3 {
+        g[at + 0][i] = 7
+        g[1][i] += g[at][i]
+    }
+    g
+}
+
+fn kept(at: i64) !alloc -> Vec(Vec(i64)) {
+    let g = [[1, 2, 3], [4, 5, 6]]
+    let out: Vec(Vec(i64)) = []
+    for i in 0..3 {
+        g[at][i] = 0
+        out.push(g[at])
+    }
+    out
+}
+
+fn replaced(at: i64) !alloc -> Vec(Vec(i64)) {
+    let g = [[1, 2, 3], [4, 5, 6]]
+    for i in 0..3 {
+        g[at][i] += 1
+        if i == 1 { g[at] = [9, 9, 9, 9] }
+        if i == 2 { g[at].push(g[at][3]) }
+    }
+    g
+}
+
+fn moving() !alloc -> i64 {
+    let g = [[1, 2], [3, 4], [5, 6]]
+    let at = 0
+    let sum = 0
+    while at < g.len() {
+        sum += g[at][0] * 10 + g[at][1]
+        at += 1
+    }
+    sum
+}
+
+fn cube(n: i64) !alloc -> Vec(Vec(Vec(i64))) {
+    let c = Vec.filled(n, Vec.filled(n, Vec.filled(n, 0)))
+    for x in 0..n {
+        for y in 0..n {
+            for z in 0..n {
+                c[x][y][z] = 100 * x + 10 * y + z
+                if z > 0 { c[x][y][z] += c[x][y][z - 1] }
+            }
+        }
+    }
+    c
+}
+
+fn names() !alloc -> Vec(Vec(str)) {
+    let g = [["a", "b"], ["c", "d"]]
+    let old = g
+    let two = 1
+    for i in 0..2 {
+        for j in 0..g[i].len() { g[i][j] += g[two][j] + old[i][1 - j] }
+    }
+    g.push(old[0])
+    g
+}
+
+fn later(g: Vec(Vec(i64)), at: i64, n: i64) !io !alloc -> i64 {
+    // Nothing is wrong with `at` as long as the loop does not get there.
+    let sum = 0
+    for i in 0..n {
+        print("step ${i}")
+        sum += g[at][{
+            print("index")
+            i
+        }]
+    }
+    sum
+}
+
+fn main() !alloc !io {
+    let g = Grid { rows: [[0, 0, 0], [0, 0], []], at: 0 }
+    let before = g
+    for at in 0..3 {
+        g.at = at
+        g.fill()
+    }
+    print("${g.rows} ${before.rows}")
+    print(matmul([[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]))
+    print("${twins(0, 0)} ${twins(0, 1)} ${twins(2, 1)}")
+    print("${aside(0)} ${aside(1)}")
+    print("${kept(0)} ${kept(1)}")
+    print("${replaced(0)} ${replaced(1)}")
+    print(moving())
+    print(cube(3))
+    print(names())
+    print(later([[1, 2, 3]], 5, 0))
+    print(later([[1, 2, 3]], 0, 2))
+    print(later([[1, 2, 3]], 1, 2))
+}

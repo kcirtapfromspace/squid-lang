@@ -1,0 +1,6 @@
+// trap
+fn main() !io {
+    let limit: u8 = 250
+    let step: u8 = 10
+    print(limit + step)
+}

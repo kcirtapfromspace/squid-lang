@@ -71,8 +71,8 @@ struct QuicStream {
     /// It has one direction only.
     bool side;
     bool begun;
-    /// More may come, or go.
-    bool in, out;
+    /// More may come, or go. The whole answer has been written.
+    bool in, out, done;
     /// Nobody wants what still comes. To say so is to free it, and then OpenSSL never counts as read what it had or still gets, and in
     /// the end the client could send nothing at all on this connection. So first it is read, as far as that is bearable.
     bool waste;
@@ -160,20 +160,21 @@ static void quic_accept_stream(QuicConn *c, SSL *ssl) {
 }
 /// Sends what it can, and keeps the rest.
 static void quic_write(QuicPort *q, QuicStream *t, const char *p, size_t n, bool ends) {
-    q->did = true;
     if (!t->rest) {
         for (size_t gone = 0; n; p += gone, n -= gone) {
             if (quic.SSL_write_ex2(t->ssl, p, n, ends ? QUIC_LAST : 0, &gone)) {
                 t->written += (int64_t)gone;
-                if (gone == n && ends) return (void)(t->out = false);
+                q->did = true; // Not when nothing went: the thread would never rest while somebody waits for room.
+                if (gone == n && ends) return (void)(t->out = false, t->done = true);
                 continue;
             }
             if (SSL_get_error(t->ssl, 0) == SSL_WANT_WRITE) break;
+            q->did = true;
             return (void)(t->out = false);
         }
         if (!n) {
             // To write nothing, and that as the last, does nothing.
-            if (ends) t->out = !quic.SSL_stream_conclude(t->ssl, 0);
+            if (ends && quic.SSL_stream_conclude(t->ssl, 0)) t->out = false, t->done = q->did = true;
             return;
         }
     }
@@ -228,7 +229,10 @@ static bool quic_read(QuicPort *q, QuicConn *c, QuicStream *t, int64_t now) {
         t->room -= (int64_t)n;
     }
     if (t->side) return t->in;
-    if (!t->over && quic.SSL_get_stream_write_state(t->ssl) >= QUIC_RESET) {
+    // Once the whole answer is written and nothing of it is left, there is nothing to ask, and OpenSSL 3.5.5 reads what it has freed by then.
+    // (It is not left either if the client has stopped it, but `_h3.sq` is done with it all the same.)
+    bool arrived = t->done && !quic_value(t->ssl, QUIC_USED);
+    if (!t->over && !arrived && quic.SSL_get_stream_write_state(t->ssl) >= QUIC_RESET) {
         // It does not want the answer. OpenSSL has reset our half for that.
         quic_tell(q, QUIC_GIVE_UP, 0, t->id, -1);
         quic_give_up(t);
@@ -245,14 +249,17 @@ static bool quic_read(QuicPort *q, QuicConn *c, QuicStream *t, int64_t now) {
         c->arrived += more;
         c->moved = now;
     }
-    if (more > 0 || !used) {
+    // All that it had room for has arrived, and it makes no more: then it is up to the client alone.
+    bool shut = t->rest && !used;
+    if (more > 0 || (!used && !shut)) {
         if (!t->waste || used) t->moved = now;
         t->mark = c->arrived;
-    } else if (now - t->moved >= q->s->idle && (now - c->moved >= q->s->idle || c->arrived - t->mark > QUIC_ROUND)) {
+    } else if (now - t->moved >= q->s->idle && (shut || now - c->moved >= q->s->idle || c->arrived - t->mark > QUIC_ROUND)) {
         // It does not take the answer, though it could: either nothing arrives, or only what belongs to others.
         quic_tell(q, QUIC_GIVE_UP, 0, t->id, -1);
         quic_give_up(t);
         quic.SSL_stream_reset(t->ssl, &(uint64_t){QUIC_CANCELLED}, sizeof(uint64_t));
+        q->did = true;
         used = 0;
     }
     c->used += used;

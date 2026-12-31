@@ -1,0 +1,59 @@
+// `old(x)` followed by fields or `.len()` keeps that part alone, so the first change to `x` does not copy it.
+import "std/time"
+
+struct Inner { items: Vec(i64), name: str = "in" }
+
+struct Stack<T> { inner: Inner, rest: Vec(T), count: i64 = 0 }
+
+fn Stack.add<T>(mut self: Stack(T), x: i64, y: T) !alloc
+    ensures self.inner.items.len() == old(self).inner.items.len() + 1
+    ensures self.count == old(self).count + 1 && self.inner.name == old(self).inner.name
+{
+    defer { self.count += 1 }
+    self.inner.items.push(x)
+    self.rest.push(y)
+}
+
+fn fill(mut out: Vec(u8), n: i64) !alloc
+    ensures out.len() == old(out).len() + n && out.len() - old(out).len() >= 0
+{
+    for _ in 0..n { out.push(7) }
+}
+
+fn grow(mut text: str, mut seen: HashMap(str, i64)) !alloc
+    ensures text.len() > old(text).len() && seen.len() == old(seen).len() + 1 && old(text) != text
+{
+    text += "x"
+    seen[text] = 1
+}
+
+fn count_up(mut s: Inner) !alloc
+    ensures s.items[old(s).items.len()] == old(s).items.len() && s.items.len() == old(s).items.len() + 1
+{
+    s.items.push(s.items.len())
+}
+
+fn shrink(mut xs: Vec(i64)) !alloc
+    ensures xs.len() < old(xs).len()
+{
+    xs.push(1)
+}
+
+fn main() !alloc !io !time {
+    let s = Stack { inner: Inner { items: [] }, rest: [""] }
+    let out: Vec(u8) = []
+    let text = ""
+    let seen: HashMap(str, i64) = HashMap.new()
+    let start = time.monotonic()
+    for i in 0..200000 {
+        s.add(i, "a")
+        fill(mut out, 10)
+        if i < 2000 { grow(mut text, mut seen) }
+    }
+    print("${s.count} ${s.rest.len()} ${out.len()} ${text.len()} ${seen.len()}, slow: ${time.monotonic() - start > 5.0}")
+    let inner = Inner { items: [] }
+    for _ in 0..5 { count_up(mut inner) }
+    print(inner.items)
+    let xs = [1]
+    shrink(mut xs)
+}

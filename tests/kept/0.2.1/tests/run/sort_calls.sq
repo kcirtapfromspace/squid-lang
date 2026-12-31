@@ -1,0 +1,13 @@
+// The direct and indirect sorts must ask the same questions, even on ties.
+struct Row { key: f64, id: i64, a: i64 = 0, b: i64 = 0, c: i64 = 0 }
+fn main() !alloc !io {
+    let rows: Vec(Row) = []
+    for i in 0..17 { rows.push(Row { key: (i % 3).to_f64(), id: i }) }
+    let saved = rows
+    rows.sort_by(|a, b| {
+        print("${a.id} ${b.id}")
+        a.key < b.key
+    })
+    print(rows.map(|x| x.id))
+    print(saved.map(|x| x.id))
+}

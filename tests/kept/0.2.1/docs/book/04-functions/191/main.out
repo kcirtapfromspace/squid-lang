@@ -1,0 +1,4 @@
+main.sq:3:17: error: the type is not clear here (`Vec(_)`); say it: `let x: T = ...` [TYP_CANNOT_INFER]
+    3 |     let queue = []
+      |                 ^^
+1 error

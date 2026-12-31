@@ -17,13 +17,19 @@
   It holds C code too. If the kernel cannot hold a program to them, it does not start. `docs/book/15-packages.md` and `docs/confinement.md` say more, also about what a Mac cannot do.
 - **The web server speaks TLS, HTTP/2 and HTTP/3.** `http.Server { certificate: .some(http.certificate(chain, key)?) }` is a server with TLS, and the certificate can be replaced while it runs. HTTP/2 comes by itself, with TLS and without;
   `http2: false` turns it off. HTTP/3 comes with `http3: true` and needs OpenSSL 3.5; it is slow with many connections, so a busy site wants a proxy in front. The handler stays as it is. `docs/book/11-web.md` has it all.
-- **Fixed: on a Mac, C code in a program without any rights could still get out**: type a command into the terminal it was started from, mount a network drive, reach the keyboard and the mouse, and have a service of the system fetch an address.
-- **Fixed: on a Mac, building over a program that was running killed it**, and often the new one as well. `squidc build` puts a new file in the place of the old one now, and what runs goes on undisturbed.
-- **Fixed: a call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word. **0.2.0 has this mistake.**
-  Until you have a newer one, write `let x = a?` on a line of its own before the call.
 - Fixed: generic code calls the method of the trait, also where the type has one of the same name by itself. Such a program may print something else now.
-- Fixed: functions of the library that start with `_` could be called by their full name.
-- Fixed: an answer with `http.stream` that had not begun when the server was stopped looked like a complete, empty one. And one with the status 205 could have a body.
+- Fixed: an answer of `http.stream` with the status 205 could have a body.
+
+## 0.2.1 (2026-12-31)
+
+Mistakes in 0.2.0 that broke two promises: that memory is safe, and that the kernel holds a program to its signature. Two more: `squidc build` could kill programs on a Mac, and a server that stops could send an empty answer that looked whole.
+
+- **A call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word.
+- **A function that only the library should use could be called**: `Vec._reorder(mut xs, order)`, which does not check the positions. All functions that start with `_` are closed now, also by their full name.
+- **On a Mac, C code in a program without any rights could still get out.** It could type a command into the terminal that the program was started from, which the shell ran afterwards; ask the kernel to mount a network drive;
+  open the way to the keyboard and the mouse; and have a service of the system fetch an address from a certificate. All of that is refused now. Programs that are all Squid could not do any of it, and Linux was not affected.
+- **On a Mac, building over a program that was running killed it**, and often the new one as well: `squidc build` wrote into the old file. It puts a new file in its place now, and what runs goes on undisturbed.
+- **An answer with `http.stream` that had not begun when the server was stopped looked like a complete, empty one**, which a cache could have kept. The connection ends without the last chunk now, so the client sees that something is missing.
 
 ## 0.2.0 (2026-12-30)
 

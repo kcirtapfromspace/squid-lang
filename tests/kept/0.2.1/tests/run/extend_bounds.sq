@@ -1,0 +1,4 @@
+fn main() !alloc {
+    let xs = [1]
+    xs.extend(xs[-2..9223372036854775807])
+}

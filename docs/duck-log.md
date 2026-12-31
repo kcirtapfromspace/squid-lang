@@ -20355,7 +20355,32 @@ Plain HTTP/1 before and after, in turns on a quiet machine (`h2load --h1`, six r
 | 32 | 180, 190, 193, 193, 193, 194 | 192, 192, 192, 193, 193, 194 |
 | 200 | 162, 164, 164, 164, 165, 165 | 164, 165, 166, 167, 170, 179 |
 
-## Round 25: the sea in front, without a script (2026-12-31)
+## Round 25 - 2026-12-31: what the first day on another system found
+
+`ubuntu-latest` at GitHub has become Ubuntu 26.04 for some of the machines, with OpenSSL 3.5.5 instead of 3.0. One job never ended there. Behind it were four mistakes in the HTTP server and one in the runner of the tests, all of them only on
+this branch and in no release.
+
+1. **One request could end a server with HTTP/3.** OpenSSL 3.5.5 frees the buffer of a stream when all of it has arrived, and `SSL_get_stream_write_state` still reads it (3.5.10 asks a flag). We ask that as long as the client uploads. So: an
+   upload that is refused early, and a client that goes on sending. The server does not ask any more once the whole answer has arrived. The client of the tests did the same, which is how it was found.
+2. **An HTTP/2 connection that was over could keep a thread busy.** The client breaks the rules, never reads and goes on sending: the goodbye does not get out, nobody reads any more, and epoll reports that there is something to read, for ever.
+   Four such clients: 11.8 s of work in 6 s, now 0.01. The server stops listening then, and such a client has two seconds without progress. Whoever takes it slowly gets all of it.
+3. **The first look at the clock came after `idle`, not after half a second**, as the connection kept the deadline that it had for HTTP/1. With that put right, a test failed that had passed by luck: after a handler longer than `idle`, on
+   the only thread, the connection seemed to have had nothing to do, and the goodbye came with the answer. The end of a request counts now.
+4. **An HTTP/3 stream that waits for its client kept the thread busy, and waited for ever.** `quic_write` said that it had done something when nothing had gone out. And if all that the client had room for had arrived, the server thought that it
+   was not the client's fault. A client could hold a thread of `http.stream` for each stream that way. It goes after `idle` now, as with HTTP/2. A damaged network did it once by accident, in a test that used to pass.
+5. **`tests/all.py` waited for a pipe that a server of a crashed suite held open.** Each suite has a group of its own now, which ends with it, and an hour at most. The jobs at GitHub end after 90 minutes.
+
+Codex read the first three and found five more: the limit of 2 s compared a number with itself, so a slow client that did take its goodbye would have been cut off (this was in the old code too, with `idle`); three ways in which the new runner could
+leave something behind; and a client of the tests that thought it was done too early. All five are fixed, and each server mistake has a test that fails without its fix.
+
+Its second look, at what was fixed after that, found two more: the runner missed what a suite had started in a group of its own when it was ended during the suites that run alone, and the end of a stream that nobody takes could wait 50 ms
+before it was sent. The test with the slow client found the last one: a server that had said goodbye to a client for sending too many PINGs still answered that PING.
+
+One test was wrong and not the server: `ws.py` sent its Close half a second after the start and took it that the client was in the middle of its message by then. On a busy machine that had not begun. It waits for the first byte now.
+
+What it says about us: everything had passed on Debian with 3.5.10 and on Ubuntu 24.04 without HTTP/3. "Works with OpenSSL 3.5" had been tried with one 3.5.
+
+## Round 26: the sea in front, without a script (2026-12-31)
 
 A draft of the home page had its sea calculated by a Squid program in WebAssembly, with JavaScript between that and WebGL. It was fast and beautiful, and it broke the one rule of this site: everything here is made by Squid, and
 no page runs a script. So the sea is a picture now, written by `site/src/sea.sq` when the site is built.
@@ -20371,9 +20396,9 @@ no page runs a script. So the sea is a picture now, written by `site/src/sea.sq`
 Codex reviewed it and found seven things, all right: two pictures that kept moving for people who asked for less motion, a focus ring behind the squid, focus colours that could not be seen on every ground, a colour with too little
 contrast, a sentence about `std/regex` that was not quite true (it may look for a needed word first), a comment, and a rule in CSS without effect.
 
-## Round 26 - 2026-12-31: water that looks like water
+## Round 27 - 2026-12-31: water that looks like water
 
-The user, about the sea of round 25: "Can we make the squid water more impressive like the blood 3d product?" What they mean is a liquid with body and gloss that WebGL draws. Ours was a flat net of cells. There is still no JavaScript on the
+The user, about the sea of round 26: "Can we make the squid water more impressive like the blood 3d product?" What they mean is a liquid with body and gloss that WebGL draws. Ours was a flat net of cells. There is still no JavaScript on the
 site, and all of it is Squid. So the pictures are computed before, and the browser plays them. `site/film/` does it in three parts.
 
 1. **The sea** (`water.sq`) is a ray tracer. Forty-eight waves with the dispersion of deep water, their times rounded so that all of them come around in 8 s. Light is sent down through them on a grid of 6 mm and counted where it arrives; that
@@ -20391,14 +20416,14 @@ The main thread of the browser is busy for 38 % of the time, before 48 %. The ne
 1,766,064 bytes, plus about 593 kB for the compressed squid SVG before fonts, HTML and CSS. Each of the five files from `film/` has its own address with a version and may stay in the cache for a month. The
 server answers for pieces of a file, as Safari plays no film without. Seen in Chromium and WebKit; Firefox could not be started in the test.
 
-## Round 27 - 2026-12-31: water that answers
+## Round 28 - 2026-12-31: water that answers
 
-The user, about round 26: "We need to be able to do the live browser calculation, interact freely." A film can only be played. So the water is now worked out in the browser, up to 60 times a second, by a Squid program that `squidc build --target web`
+The user, about round 27: "We need to be able to do the live browser calculation, interact freely." A film can only be played. So the water is now worked out in the browser, up to 60 times a second, by a Squid program that `squidc build --target web`
 makes: `site/src/water.sq`, with `pond.sq` (waves), `globs.sq` (water in the air), `beast.sq` (the squid), `shaders.sq` and `webgl.sq`.
 
 **The price is a script.** Browsers start WebAssembly only from JavaScript, and WebGL has no other door either. Until now the site had none, by the user's own wish; the new wish goes first. What is left of JavaScript is as small as we could make
 it: `site/live/live.js`, about a hundred lines, tells the module the time and where the pointer is, and makes the WebGL calls that the module lists. It knows nothing of water. `water.js`, the loader, is written by `squidc`. The shaders are GLSL, as texts in
-Squid. Only the front page may run scripts; the rule of all other pages is still `script-src 'none'`. Without a script, without WebGL 2, or when somebody asked for less motion, the page is that of round 26.
+Squid. Only the front page may run scripts; the rule of all other pages is still `script-src 'none'`. Without a script, without WebGL 2, or when somebody asked for less motion, the page is that of round 27.
 
 - **The waves that are always there** are those of the film, and they begin where the still that is shown first stands, so the change is hardly seen. A quarter of each square is enough, as half a square further on each wave is the same or upside down.
 - **The waves of the visitor** are a field of 448 x 256 heights. The light goes through all of them together: a grid of rays is drawn where they meet the ground, and is brighter where it has become smaller. That picture has the perspective of the

@@ -1,0 +1,7 @@
+fn greet(place: str) !io !alloc {
+    print("hello from ${place}")
+}
+
+fn main() !io !alloc {
+    greet("squid")
+}

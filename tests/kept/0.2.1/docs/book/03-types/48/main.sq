@@ -1,0 +1,25 @@
+enum Severity { low, high(i64) }
+
+struct Ticket {
+    title: str
+    level: Option(Severity)
+}
+
+fn route(ticket: Ticket) !alloc -> str {
+    match ticket {
+        Ticket { level: .some(.high(code)), title } if code >= 500 => "page: ${title} (${code})"
+        Ticket { level: .some(.high(_)) | .some(.low), title } => "queue: ${title}"
+        Ticket { level: .none, title } => "triage: ${title}"
+    }
+}
+
+fn main() !io !alloc {
+    let list = [
+        Ticket { title: "db down", level: .some(.high(503)) },
+        Ticket { title: "slow search", level: .some(.high(429)) },
+        Ticket { title: "typo", level: .none },
+    ]
+    for ticket in list {
+        print(route(ticket))
+    }
+}

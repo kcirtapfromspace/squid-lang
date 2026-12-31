@@ -1,0 +1,26 @@
+import "std/env"
+import "std/fs"
+import "std/path"
+
+fn main() !io !fs !env !alloc -> Result(unit) {
+    let level = env.args().first() ?? "WARN"
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let file = path.join(dir, "events.log")
+    let sample = [
+        "INFO server started on port 8080",
+        "WARN disk usage at 84 percent",
+        "ERROR connection timed out",
+        "WARN retry queue has 12 items",
+    ]
+    fs.write_text(file, sample.join("\n"))?
+    let found = 0
+    for line in fs.read_text(file)?.lines() {
+        if line.starts_with(level) {
+            print(line)
+            found += 1
+        }
+    }
+    print("${found} matching")
+    .ok
+}

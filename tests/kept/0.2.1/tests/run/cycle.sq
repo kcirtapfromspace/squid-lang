@@ -1,0 +1,79 @@
+//! Types that hold each other, through a list, an option and a payload of their own; and long conditions.
+enum Expr {
+    number(i64)
+    call(str, Vec(Expr))
+    choose(Expr, Block, Option(Expr))
+    typed(Expr, Type)
+}
+
+struct Block { lets: Vec(Let), value: Expr }
+
+struct Let { name: str, ty: Option(Type), value: Expr }
+
+struct Named { name: str, args: Vec(Type) }
+
+enum Type {
+    named(Named)
+    func(Vec(Type), Type)
+    sized(Type, Expr)
+}
+
+fn size(e: Expr) -> i64 {
+    match e {
+        .number(_) => 1
+        .call(_, xs) => {
+            let n = 1
+            for x in xs { n += size(x) }
+            n
+        }
+        .choose(c, then, other) => {
+            let n = size(c) + size(then.value)
+            for l in then.lets { n += size(l.value) + if let .some(t) = l.ty { weight(t) } else { 0 } }
+            n + if let .some(o) = other { size(o) } else { 0 }
+        }
+        .typed(x, t) => size(x) + weight(t)
+    }
+}
+
+fn weight(t: Type) -> i64 {
+    match t {
+        .named(n) => {
+            let w = 1
+            for a in n.args { w += weight(a) }
+            w
+        }
+        .func(ps, r) => {
+            let w = weight(r)
+            for p in ps { w += weight(p) }
+            w
+        }
+        .sized(x, n) => weight(x) + size(n)
+    }
+}
+
+/// `&&` and `||` in a condition, without a `let`.
+fn pick(a: bool, b: bool, c: bool, d: bool) !alloc -> i64 {
+    let n = 0
+    if a && b || c && d { n += 1 }
+    if a || b && c || d { n += 2 }
+    if a && (b || c) && d { n += 4 }
+    while a && b || n > 100 { return n + 8 }
+    if let .some(x) = [n].get(0) && (a || c) && x > 0 { n += 16 }
+    n
+}
+
+fn main() !io !alloc !panic {
+    let int = Type.named(Named { name: "i64", args: [] })
+    let list = Type.named(Named { name: "Vec", args: [int] })
+    let body = Block { lets: [Let { name: "x", ty: .some(list), value: .number(1) }], value: .call("f", [.number(2), .number(3)]) }
+    let e = Expr.choose(.number(0), body, .some(.typed(.number(4), .func([int, list], .sized(int, .number(5))))))
+    print(size(e))
+    let copy = e
+    assert(copy == e)
+    copy = .typed(copy, list)
+    print(size(copy))
+    print(e)
+    let all = ""
+    for i in 0..16 { all += "${pick(i & 1 != 0, i & 2 != 0, i & 4 != 0, i & 8 != 0)} " }
+    print(all)
+}

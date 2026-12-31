@@ -1,0 +1,15 @@
+fn dispatch(path: str) !alloc -> str {
+    match path.split("/") {
+        ["", "orders", id] => "order ${id}"
+        ["", "assets", .., file] => "asset ${file}"
+        _ => "not found"
+    }
+}
+
+fn main() !io !alloc {
+    for path in ["/orders/42", "/assets/img/logo.png", "/about"] {
+        print(dispatch(path))
+    }
+    let [host, port] = "127.0.0.1:8080".split(":") else { return }
+    print("${host} on ${port}")
+}

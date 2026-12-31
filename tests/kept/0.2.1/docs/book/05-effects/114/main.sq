@@ -1,0 +1,9 @@
+fn overdue(days: Vec(i64), visit: fn(i64) !any -> unit) {
+    for n in days {
+        if n > 0 { visit(n) }
+    }
+}
+
+fn main() !alloc !io {
+    overdue([0, 3, -1, 7], |n| print("${n} days late"))
+}

@@ -234,6 +234,14 @@ def ordinary(port):
         id = c.begin("/echo", "POST", ("content-length", "5000001"), ends=False)
         while id not in c.ends: c.step()
         assert c.end(id)[0] == 413 and c.get("/")[2] == b"hello"
+        # And if it comes all the same, long after the whole answer has arrived? With OpenSSL 3.5.5, that once was the end of the server.
+        id = c.begin("/echo", "POST", ("content-length", "5000001"), ends=False)
+        while id not in c.ends: c.step()
+        for _ in range(20):
+            c.send(id, frame(DATA, b"y" * 1000))
+            c.step(0.01)
+        assert c.end(id)[0] == 413 and c.get("/")[2] == b"hello"
+    with Client(port) as c: assert c.get("/")[2] == b"hello"
 
 
 GOOD = (":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "local")
@@ -453,6 +461,24 @@ def streams(binary, root):
             with Client(port) as c: return c.counts()[1] - before
         until(lambda: ended() >= 9)
         until(lambda: ended() == 10, 40)
+        # One takes everything else, and of this answer only what there was room for at first. It goes after `idle`, and nobody works
+        # meanwhile. (Only one for each connection: two would leave no room for anything else on it.)
+        for path in "/pieces", "/big":
+            with Client(port) as c:
+                before, id = c.counts()[1], c.begin(path)
+                c.unread = {id}
+                end = time.monotonic() + 0.3
+                while time.monotonic() < end: c.step()
+                work, end = http2.worked(p), time.monotonic() + 0.5
+                while time.monotonic() < end: c.step()
+                work = http2.worked(p) - work
+                assert work < 0.2, work
+                time.sleep(1)
+                until(lambda: c.counts()[1] == before + (path == "/pieces"))
+                c.unread.clear()
+                try: raise AssertionError(len(c.end(id)[2]))
+                except Reset as e: assert e.args == (CANCELLED,), e.args
+                assert c.get("/")[2] == b"hello"
         # Stopping: what runs is finished, what comes is not begun, writers are told.
         with Client(port) as c, Client(port) as idle:
             idle.get("/")

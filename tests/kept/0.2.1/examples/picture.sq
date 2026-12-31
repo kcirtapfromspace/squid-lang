@@ -1,0 +1,57 @@
+/// A part of the Mandelbrot set as a PNG file, drawn by all cores: picture.sq OUT.png [WIDTH]
+import "std/env"
+import "std/fs"
+import "std/png"
+import "std/task"
+
+/// How fast this point runs away, 0 if it stays.
+fn escape(cx: f64, cy: f64) -> i64
+    ensures 0 <= result && result < 256
+    proved
+{
+    let x = 0.0
+    let y = 0.0
+    for i in 1..256 {
+        let next = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = next
+        if x * x + y * y > 16.0 { return i }
+    }
+    0
+}
+
+fn row(y: i64, width: i64, height: i64) !alloc -> Vec(u8) {
+    let out: Vec(u8) = []
+    let step = 0.012 / width.to_f64()
+    for x in 0..width {
+        let n = escape(-0.7545 + step * x.to_f64(), 0.0955 + step * (y - height / 2).to_f64())
+        // Dark violet inside, red to sand outside.
+        let t = (n.to_f64() / 90.0).sqrt()
+        let light = if n == 0 { [28.0, 14.0, 46.0] } else { [70.0 + 185.0 * t, 25.0 + 200.0 * t * t, 80.0 + 110.0 * t] }
+        for part in light { out.push(min(255.0, part).to_u8()) }
+    }
+    out
+}
+
+fn draw(width: i64) !alloc !thread -> png.Image {
+    let height = width * 5 / 8
+    let rows: Vec(i64) = []
+    for y in 0..height { rows.push(y) }
+    let pixels: Vec(u8) = []
+    for line in task.map(rows, |y| row(y, width, height)) { pixels.extend(line) }
+    png.Image { width, height, channels: 3, pixels }
+}
+
+fn main() !io !alloc !fs !env !thread -> Result(unit) {
+    let args = env.args()
+    let file = args.first().ok_or(error("picture.sq OUT.png [WIDTH]"))?
+    let width = (args.get(1) ?? "1280").to_i64().ok_or(error("the width is a number"))?
+    let bytes = png.write(draw(width))?
+    fs.write(file, bytes)?
+    .ok(print("${file}: ${bytes.len() / 1024} KB"))
+}
+
+test "the picture can be read again" {
+    let image = draw(64)
+    assert_eq(png.read(png.write(image)?)?, image)
+}

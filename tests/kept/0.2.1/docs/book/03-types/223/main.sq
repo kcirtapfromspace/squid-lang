@@ -1,0 +1,15 @@
+struct Reading {
+    sensor: str
+    celsius: f64
+}
+
+fn Reading.show(self: Reading) !alloc -> str { "${self.sensor}: ${self.celsius.to_fixed(1)} C" }
+
+fn main() !io !alloc {
+    let roof = Reading { sensor: "roof", celsius: 18.5 }
+    let copy = Reading { sensor: "roof", celsius: 18.5 }
+    let cellar = Reading { sensor: "cellar", celsius: 12.0 }
+    print("same: ${roof == copy}")
+    print("cooler: ${if cellar.celsius < roof.celsius { cellar } else { roof }}")
+    print(roof)
+}

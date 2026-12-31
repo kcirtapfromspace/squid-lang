@@ -1,0 +1,12 @@
+.none
+.some(5)
+.some(5)
+0 1 {1: 5}
+.none
+.none
+.none .some(4) {"b": 2}
+{3: 5}
+3
+0
+1
+2

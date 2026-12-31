@@ -1,0 +1,17 @@
+fn f(mut s: str) -> str {
+    s = "changed"
+    "f"
+}
+
+fn main() !io !alloc {
+    let a = "a"
+    let n = 3
+    print(a + "b" + "${n}" + a.repeat(3) + "")
+    let s = "one"
+    print(s + "-" + f(mut s) + "-" + s)
+    print("x" + ("y" + "z" + "w") + "!")
+    print("" + "" + "" == "")
+    print(("a" + "b" + "c").len() + ("a" + "b").len())
+    let v = ["p", "q"]
+    print(v[0] + v[1] + v[0] + if n > 2 { v[1] + "!" + v[0] } else { "" })
+}

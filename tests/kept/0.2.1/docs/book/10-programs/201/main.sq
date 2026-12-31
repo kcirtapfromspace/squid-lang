@@ -1,0 +1,16 @@
+import "std/env"
+import "std/log"
+import "std/proc"
+
+fn main() !io !time !env !proc !alloc -> Result(unit) {
+    if env.args() == ["--log"] {
+        log.info("worker started")
+        log.warn("queue depth 80")
+        return .ok
+    }
+    let out = proc.run([env.program(), "--log"])?
+    for line in str.from_utf8_lossy(out.err).lines() {
+        if let .some(parts) = line.split_once(" ") { print(parts.after) }
+    }
+    .ok
+}

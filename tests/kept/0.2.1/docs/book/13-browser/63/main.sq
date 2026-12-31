@@ -1,0 +1,25 @@
+import "std/json"
+
+struct LineItem { sku: str, qty: i64, cents: i64 }
+
+pub fn order_total(body: str) !alloc -> Result(i64) {
+    let items = json.decode<Vec(LineItem)>(body)?
+    .ok(items.fold(0, |sum, item| sum + item.qty * item.cents))
+}
+
+pub fn parse_port(text: str) -> Option(u16) {
+    let n = text.trim().to_i64()?
+    if n >= 1 && n <= 65535 { .some(n.to_u16()) } else { .none }
+}
+
+pub fn reverse_bytes(data: Vec(u8)) !alloc -> Vec(u8) {
+    let out = data
+    out.reverse()
+    out
+}
+
+fn main() !io !alloc -> Result(unit) {
+    let total = order_total("[{\"sku\":\"A\",\"qty\":2,\"cents\":350}]")?
+    print("total=${total} port=${parse_port("8080")} bytes=${reverse_bytes([1, 2, 3])}")
+    .ok
+}

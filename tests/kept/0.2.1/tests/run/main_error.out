@@ -1,0 +1,3 @@
+start
+error: .again(.err(.code(3)))
+exit 1
