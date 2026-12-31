@@ -29,7 +29,7 @@ fn simulate(days: i64, start: i64) -> i64 {
     cost
 }
 
-fn main() !alloc !io !proc !thread {
+fn main() !alloc !env !io !thread {
     let n = env.args()[0].to_i64() ?? 1
     let jobs: Vec(task.Task(i64)) = []
     for worker in 0..4 {

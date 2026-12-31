@@ -6,7 +6,7 @@ fn next(mut seed: u64, limit: i64) -> i64 {
 }
 
 struct Record { word: str, source: str }
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

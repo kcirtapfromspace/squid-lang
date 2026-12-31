@@ -23,7 +23,7 @@ fn stars(name: str) !net !alloc -> Result(Repo) {
     .ok(json.decode(reply.text())?)
 }
 
-fn main() !io !net !proc !alloc -> Result(unit) {
+fn main() !io !net !env !alloc -> Result(unit) {
     for name in env.args() {
         let repo = stars(name).context("asking about ${name}")?
         print("${repo.full_name}: ${repo.stargazers_count}")
@@ -34,11 +34,13 @@ fn main() !io !net !proc !alloc -> Result(unit) {
 
 ## Install
 
-On macOS or Linux, once there is a release:
+On macOS or Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kcirtapfromspace/squid-lang/v1/tools/install.sh | sh
+curl -fsSL https://squid-lang.org/install.sh | sh
 ```
+
+It puts `squidc` in `~/.local/bin`, after a look at its checksum. This is a test release: the language may still change.
 
 From source you need [Zig 0.16](https://ziglang.org/download/) and a C compiler:
 
@@ -48,7 +50,7 @@ zig build --release -p ~/.local      # puts squidc in ~/.local/bin
 ```
 
 The compiler also exists in Squid, in `self/`: `squidc run self/pack.sq && squidc build self -o squidc2`. The two give
-the same C for every program.
+the same C for every program. The release has the one in Squid; only that one has `squidc prove`.
 
 `squidc` itself needs only a C compiler (`cc`, or `$SQUID_CC`). Programs that use `std/http`, `std/sqlite`
 or `std/gzip` link libcurl, libsqlite3 or zlib; macOS has them, on Debian they are

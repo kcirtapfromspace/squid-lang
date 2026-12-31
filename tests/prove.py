@@ -209,7 +209,7 @@ def program():
     arms = [f'"{i}" => {{ let _ = {name(fn)}({args}) }}'
             for i, (_, args, _, fn) in enumerate(BAD)]
     return (PRELUDE + "\n".join(functions).replace("; ", "\n")
-            + "\nfn main() !alloc !proc { match env.args()[0] {\n"
+            + "\nfn main() !alloc !env { match env.args()[0] {\n"
             + "\n".join(arms) + "\n_ => {} } }\n")
 
 

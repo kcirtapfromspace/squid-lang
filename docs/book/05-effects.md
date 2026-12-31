@@ -62,8 +62,12 @@ at both arms of an `if`. The effects say nothing about how often something happe
 It is the `Result` that tells the caller how the write went.
 
 `!net` is for the network and `!db` for databases. A call can have both. `!time` reads the clock or waits,
-`!rand` draws random numbers and `!thread` covers threads, locks and channels. `!proc` goes with starting
-another program and also with reading your own arguments and environment. `!ffi` is for calls to C.
+`!rand` draws random numbers and `!thread` covers threads, locks and channels. `!env` reads the program's
+own arguments, its environment and its working folder. `!proc` starts other programs, handles signals and ends
+this one early. `!ffi` is for calls to C.
+
+Passwords and tokens often sit in environment variables. A package that suddenly asks for `!env` deserves a look, and one that has `!net` as
+well could send them away.
 
 ## Getting the list right
 

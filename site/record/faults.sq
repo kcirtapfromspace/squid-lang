@@ -2,7 +2,7 @@ import "std/env"
 
 fn deep(n: i64) -> i64 { deep(n + 1) + 1 }
 
-fn main() !io !alloc !panic !proc {
+fn main() !io !alloc !panic !env {
     match env.args() {
         ["end"] => {
             let xs = [1, 2, 3, 4, 5, 6]

@@ -155,11 +155,11 @@ fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !ra
 fn secure(r: http.Reply, dynamic: bool) !alloc -> http.Reply {
     r.with_header("Content-Security-Policy", "default-src 'self'; script-src 'none'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; form-action 'self'; base-uri 'none'")
         .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")
-        .with_header("Cache-Control", if dynamic { "no-store" } else { "no-cache" })
+        .with_header("Cache-Control", if dynamic { "no-store, no-transform" } else { "no-cache, no-transform" })
 }
 
 /// With a board, open pages follow what is told there.
-pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !proc !fs !io !thread !time !rand -> Result(unit) {
+pub fn serve(root: str, board: Option(hot.Board)) !alloc !net !env !proc !fs !io !thread !time !rand -> Result(unit) {
     let port = (env.get("PORT") ?? "4173").to_i64().ok_or(error("invalid PORT"))?
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     if exe.contains("/") && !path.is_absolute(exe) { exe = path.join(env.cwd().ok_or(error("cwd"))?, exe) }

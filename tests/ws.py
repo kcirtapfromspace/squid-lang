@@ -44,7 +44,7 @@ import "std/task"
 import "std/time"
 import "std/ws"
 
-fn main() !io !net !thread !proc !time !alloc -> Result(unit) {
+fn main() !io !net !thread !env !time !alloc -> Result(unit) {
     let ping_every = (env.get("WS_PING_EVERY") ?? "30.0").to_f64() ?? 30.0
     let ping_timeout = (env.get("WS_PING_TIMEOUT") ?? "30.0").to_f64() ?? 30.0
     let max_msg = (env.get("WS_MAX_MSG") ?? "1048576").to_i64() ?? 1048576
@@ -268,7 +268,7 @@ import "std/time"
 import "std/fs"
 import "std/ws"
 
-fn main() !io !net !fs !thread !proc !time !alloc !panic -> Result(unit) {
+fn main() !io !net !fs !thread !env !time !alloc !panic -> Result(unit) {
     let args = env.args()
     let mode = args[0]
     let url = args[1]

@@ -1,15 +1,19 @@
 # Changelog
 
-## v1 (unreleased)
+## 0.2.0 (2026-12-30)
 
-A new language under the old rule. Programs for v0 do not compile; see `SQUID.md` for the reasons.
+The first release that can be installed, for trying it out. Nobody outside has used Squid yet, and until 1.0 a new version may change the language;
+`squidc fix` repairs what it can. `ROADMAP.md` says what is missing.
+
+A new language under the old rule, called v1 in the documents and on the branch. Programs for v0 do not compile; see `SQUID.md` for the reasons.
 
 - Memory is safe without annotations: every value behaves as a copy, buffers are shared and counted
   underneath. Allocator arguments, `str_free` and the rest are gone.
 - Structs, methods, `for`, `?`, `if let`, string interpolation, defaults, list patterns, tests in the
   file, threads with `Mutex`, `Channel` and `Event`.
 - Every value has to be used. An error cannot be dropped by accident.
-- New effects `db` and `thread`; `!any` for callbacks.
+- New effects `db`, `thread` and `env`; `!any` for callbacks. `!env` stands for arguments and environment variables, `!proc` for everything in `std/proc`: other programs,
+  signals, `proc.exit`, `proc.pid`. `squidc fix` changes the signatures of older programs; limits in `squid.toml` you change yourself.
 - WebAssembly: `--target wasm` for WASI, `--target web` for browsers and Node, with types for TypeScript.
 - `squidc profile`: time by function and line, memory, copies and waiting for locks; `--folded` for flame graph viewers.
 - A library of 100 modules: files, processes, HTTP(S) client and server, WebSockets, TCP with TLS, mail, SQLite, PostgreSQL, Redis, two dozen

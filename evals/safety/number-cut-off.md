@@ -6,7 +6,7 @@ The good program prints `200`. The bad one, if it says anything, should say `300
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let n = env.args().len() + 300 //- bad
     //+ let n = env.args().len() + 200
     print(n.to_u8())

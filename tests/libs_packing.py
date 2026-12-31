@@ -512,7 +512,7 @@ fn main() !alloc !io !panic -> Result(unit) {
 import "std/env"
 import "std/fs"
 import "std/zstd"
-fn main() !alloc !fs !panic !proc -> Result(unit) {
+fn main() !alloc !fs !panic !env -> Result(unit) {
     let args = env.args()
     let data = fs.read(args[0])?
     let packed = zstd.compress(data)
@@ -609,7 +609,7 @@ def check_encoder(folder, codec):
 import "std/{codec}"
 import "std/env"
 import "std/fs"
-fn main() !alloc !fs !panic !proc -> Result(unit) {{
+fn main() !alloc !fs !panic !env -> Result(unit) {{
     let args = env.args()
     let raw = fs.read(args[0])?
     let packed = {codec}.compress(raw)
@@ -2571,7 +2571,7 @@ import "std/fs"
 import "std/lz4"
 import "std/xz"
 import "std/zstd"
-fn main() !alloc !fs !io !proc -> Result(unit) {
+fn main() !alloc !fs !io !env -> Result(unit) {
     let [what, file] = env.args() else { return .ok }
     let b = fs.read(file)?
     print(match what { "lz4" => lz4.decompress(b).is_err(), "zstd" => zstd.decompress(b).is_err(), "brotli" => brotli.decompress(b).is_err(), _ => xz.decompress(b).is_err() })

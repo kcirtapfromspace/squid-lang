@@ -2,7 +2,7 @@
 /// Layered settings using flat TOML 1.0 and literal dotenv assignments.
 ///
 ///     import "std/config"
-///     fn main() !alloc !fs !proc !io -> Result(unit) {
+///     fn main() !alloc !env !fs !io -> Result(unit) {
 ///         let c = config.load([config.Field { name: "PORT", kind: .integer }], config.Options {})?
 ///         print(c.integer("PORT"))
 ///         .ok
@@ -132,7 +132,7 @@ fn file(path: str) !alloc !fs -> Option(str) {
 /// Defaults, TOML, dotenv, then exact process names. Checks every supplied
 /// value even if overridden. Only the first TOML syntax error is available.
 /// Unknown process names are ignored. Files accept declared keys only.
-pub fn load(fields: Vec(Field), o: Options) !alloc !proc !fs -> Result(Settings, Problems) {
+pub fn load(fields: Vec(Field), o: Options) !alloc !env !fs -> Result(Settings, Problems) {
     build(fields, file(o.toml_path), file(o.dotenv_path), env.all())
 }
 

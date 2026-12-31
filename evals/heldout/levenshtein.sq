@@ -32,7 +32,7 @@ fn distance(a: str, b: str) !alloc -> i64 {
     prev[b.len()]
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

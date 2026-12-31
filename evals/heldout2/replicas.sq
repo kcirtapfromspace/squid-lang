@@ -7,7 +7,7 @@ fn draw(mut seed: i64) -> i64 {
 
 struct Record { version: i64, value: i64 }
 
-fn main() !alloc !io !proc {
+fn main() !alloc !env !io {
     let n = env.args()[0].to_i64() ?? 1
     let seed = 17
 

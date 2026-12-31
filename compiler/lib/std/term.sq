@@ -20,7 +20,7 @@ pub struct TermError { message: str }
 pub fn TermError.show(self: TermError) -> str { self.message }
 fn esc() !alloc -> str { str.from_utf8_lossy([27]) }
 /// Adds ANSI colour only for a terminal with NO_COLOR absent.
-pub fn color(text: str, fg: Color) !alloc !io !proc -> str {
+pub fn color(text: str, fg: Color) !alloc !env !io -> str {
     if !io.is_terminal() || env.get("NO_COLOR").is_some() { return text }
     let code = match fg { .red => 31, .green => 32, .yellow => 33, .blue => 34, .magenta => 35, .cyan => 36 }
     esc() + "[${code}m" + text + esc() + "[0m"

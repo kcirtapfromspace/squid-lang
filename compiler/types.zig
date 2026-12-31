@@ -14,7 +14,7 @@ pub const Target = enum {
     }
 };
 
-pub const effect_names = [_][]const u8{ "alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time" };
+pub const effect_names = [_][]const u8{ "alloc", "db", "env", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time" };
 /// `!any`: whatever the callback does. Only a parameter's type can have it.
 pub const any_effect: Effects = 1 << 15;
 

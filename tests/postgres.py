@@ -1039,7 +1039,7 @@ fn test_passwords_and_encoding(url: str) !db !net !panic !alloc -> Result(unit, 
     .ok
 }
 
-fn main() !io !db !net !thread !time !proc !panic !alloc -> Result(unit) {
+fn main() !io !db !net !thread !time !env !panic !alloc -> Result(unit) {
     let url = env.args()[0]
     test_basic_and_errors(url)?
     test_params_and_injection(url)?
@@ -1062,7 +1062,7 @@ import "std/env"
 import "std/postgres"
 import "std/time"
 
-fn main() !io !db !net !time !proc !panic !alloc -> Result(unit) {
+fn main() !io !db !net !time !env !panic !alloc -> Result(unit) {
     let port_connect = env.args()[0]
     let port_settings = env.args()[1]
     let port_listen = env.args()[2]
@@ -1162,7 +1162,7 @@ import "std/env"
 import "std/io"
 import "std/postgres"
 
-fn main() !io !db !net !proc !panic !alloc -> Result(unit) {
+fn main() !io !db !net !env !panic !alloc -> Result(unit) {
     let url = env.args()[0]
     let db = postgres.open_with(postgres.Options { url, connections: 2, wait: 2.0 })?
     assert_eq(db.query_one<i64>("select 1", [])?, .some(1))
@@ -1185,7 +1185,7 @@ AUTH_TLS_PROG = r'''
 import "std/env"
 import "std/postgres"
 
-fn main() !io !db !net !proc !panic !alloc -> Result(unit) {
+fn main() !io !db !net !env !panic !alloc -> Result(unit) {
     let ok_url = env.args()[0]
     let bad_pw_url = env.args()[1]
     let bad_host_url = env.args()[2]
@@ -1573,7 +1573,7 @@ def main():
                 setup_sq = tmp / "setup_user.sq"
                 setup_sq.write_text(
                     'import "std/env"\nimport "std/postgres"\n'
-                    'fn main() !db !net !proc !alloc -> Result(unit) {\n'
+                    'fn main() !db !net !env !alloc -> Result(unit) {\n'
                     '    let db = postgres.open(env.args()[0])?\n'
                     '    db.script("create role app login password \'s3cr3t-pg\'")?\n'
                     '    .ok\n}\n'

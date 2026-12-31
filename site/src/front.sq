@@ -7,7 +7,7 @@ import "./pictures"
 import "./runs"
 import "./sure"
 
-pub const EFFECTS: Vec(str) = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
+pub const EFFECTS: Vec(str) = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread", "panic", "ffi"]
 
 /// A heading in which every letter is a cell of its own. Screen readers get the whole.
 fn swelling(lines: Vec(str)) !alloc -> str {
@@ -47,7 +47,7 @@ fn signatures(code: str) !alloc -> str {
 }
 
 const MEANING: Vec(str) = [
-    "memory for text, lists and maps", "the terminal", "files", "the network", "databases", "the clock", "chance", "other programs",
+    "memory for text, lists and maps", "the terminal", "files", "the network", "databases", "the clock", "chance", "other programs", "arguments and variables",
     "threads and locks", "stops on purpose", "calls C",
 ]
 

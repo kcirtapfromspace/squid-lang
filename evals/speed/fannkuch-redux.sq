@@ -1,5 +1,5 @@
 import "std/env"
-fn main() !alloc !io !panic !proc {
+fn main() !alloc !env !io !panic {
     let n = env.args()[0].to_i64().unwrap()
     let p = Vec.filled(n, 0)
     let count = Vec.filled(n, 0)

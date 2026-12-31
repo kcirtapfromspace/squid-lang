@@ -128,7 +128,7 @@ static int32_t sqx_fs__read(SqStr path, SqVec **out);
 - For `fn f<T>(x: T, ...)`, `x` goes as `const void *`, and one `const SqType *` for each type parameter follows
   the arguments. A returned `T` goes out through a first parameter `void *out`.
 - `from "squid:site"` adds a last parameter `const SqSite *site`, for `sq_trap(site, "...")`.
-  `from "squid:spawn"`: it can start another program. A program in which nothing like that can be reached is held even if its `main` says `!proc`.
+  `from "squid:spawn"`: it can start another program. So can C whose `extern fn` says `!proc`. A program in which nothing like that can be reached is held even if its `main` says `!proc`.
   `from "squid:move"`: arguments of type `T` are given to you, owned, as `void *`.
 - `T` cannot be made in C out of nothing: hand it back in a `mut out: Vec(T)`.
 

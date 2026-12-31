@@ -61,8 +61,8 @@ def main():
         env = {**os.environ, "HOSTILE_DIR": str(d), "HOSTILE_PORT": str(server.getsockname()[1]), "HOSTILE_SOCKET": short + "/s", "HOSTILE_PID": str(other.pid),
                "SQUID_CFLAGS": f"-L{d} -Wl,-rpath,{d}", "SQUID_CONFINED": "1"}
 
-        def attempts(effects, *flags):
-            (d / "p.sq").write_text(SOURCE % (effects, effects))
+        def attempts(effects, *flags, main=None):
+            (d / "p.sq").write_text(SOURCE % (effects, effects if main is None else main))
             built = run([SQUIDC, "build", d / "p.sq", "-o", d / "p", *flags], env=env)
             if built.returncode:
                 raise SystemExit(built.stdout + built.stderr)
@@ -111,6 +111,10 @@ def main():
             run([SQUIDC, "build", plain, "-o", d / "plain", "--confined"], env=env)
             r = run([d / "plain"], env=env)
             check(r.returncode == weak and r.stderr.startswith("error: " if weak else "confined"), f"--confined without any C: {r.stderr.strip()}")
+            rows, said = attempts("", main=" !proc")
+            refused = possible - LATE - (READING if weak else set()) - {SIGNAL}
+            check(said.startswith("confined: no other programs"), f"`main !proc`, but the C function does not say so: {said}")
+            check(all(rows[n][0] for n in refused), f"it is held: {len(refused)} attempts refused")
             rows, said = attempts(" !proc")
             check(said == "not confined: it may start other programs", f"`main !proc` {said}")
             run([SQUIDC, "build", d / "p.sq", "-o", d / "p", "--confined"], env=env)

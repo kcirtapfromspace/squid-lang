@@ -47,5 +47,5 @@ html:has(.checker){background:var(--ink)}
 .signature .e{color:#fff}
 .signature>span{display:flex;gap:4px;margin-top:8px}
 .signature .cell{width:20px;height:20px}
-.checker{--alloc:#a9b6bf;--panic:#f6f8f6;--net:#2bc0b1;--db:#a67be0;--time:#6f95ff;--fs:#f0437c;--proc:#9cc43a;--ffi:#93a0aa;--thread:#dd6fc3}
+.checker{--alloc:#a9b6bf;--panic:#f6f8f6;--net:#2bc0b1;--db:#a67be0;--time:#6f95ff;--fs:#f0437c;--proc:#9cc43a;--env:#c99a63;--ffi:#93a0aa;--thread:#dd6fc3}
 @media (max-width:760px){.checker{grid-template-columns:minmax(0,1fr)}.checker textarea{height:350px}.result{max-height:none}}

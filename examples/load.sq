@@ -29,7 +29,7 @@ fn ask(host: str, port: i64, path: str, until: f64) !net !time !alloc -> Result(
     .ok(count)
 }
 
-fn main() !io !net !proc !thread !time !alloc -> Result(unit) {
+fn main() !io !net !env !thread !time !alloc -> Result(unit) {
     let [address, connections, seconds] = env.args() else {
         return .err(error("usage: load URL CONNECTIONS SECONDS"))
     }

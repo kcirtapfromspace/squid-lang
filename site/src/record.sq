@@ -35,7 +35,7 @@ fn traced(code: str) !alloc -> str {
 /// What the program meets: a file, a database, and a server that hears of the flights. The file goes with the last.
 const STAGE = """
 
-    fn main() !fs !net !db !time !io !alloc !thread !proc -> Result(unit) {
+    fn main() !fs !net !db !time !io !alloc !thread -> Result(unit) {
         let listener = http.listen(http.Server { host: "127.0.0.1", port: 47613 })?
         let _ = task.spawn(|| listener.run(|req| {
             if req.path.ends_with("KLM2") { let _ = fs.remove("flights.csv") }
@@ -160,7 +160,7 @@ fn faults(root: str, exe: str, work: str) !alloc !proc -> Result(str) {
 }
 
 /// All runs, or the one that is named. One after the other, as most of them measure time.
-pub fn write(root: str, only: Option(str)) !alloc !fs !proc !io !time -> Result(unit) {
+pub fn write(root: str, only: Option(str)) !alloc !fs !env !proc !io !time -> Result(unit) {
     let here = env.cwd() ?? "."
     let exe = env.get("SQUIDC") ?? path.join(here, root + "/../zig-out/bin/squidc")
     let work = path.join(here, root + "/build/record")

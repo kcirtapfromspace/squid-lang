@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 
 extern fn sq_native(dir: [*:0]const u8, code: [*:0]const u8, flags: [*]const [*:0]const u8, nf: c_int, libs: [*]const [*:0]const u8, nl: c_int) [*:0]u8;
 
-pub const version = "1.0.0-dev";
+pub const version = "0.2.0";
 
 const usage =
     \\squidc {s}: the Squid compiler
@@ -886,6 +886,9 @@ const App = struct {
         const limited = p.diags.print("{s}{s} = {s}, effects = [{s}] }}\n{s}", .{ now[0 .. at + head.len], name, value[0 .. value.len - 2], effects.list, now[at + head.len + line.len ..] });
         try Io.Dir.cwd().writeFile(app.io, .{ .sub_path = file, .data = limited });
         std.debug.print("{s} may use {s}, as squid.toml now says\n", .{ name, if (effects.shown.len > 0) effects.shown else "no effects" });
+        const reads = std.mem.indexOf(u8, effects.list, "\"env\"") != null;
+        const sends = std.mem.indexOf(u8, effects.list, "\"net\"") != null;
+        if (reads) std.debug.print("with !env it can read every environment variable, passwords and tokens too{s}\n", .{if (sends) ", and with !net send them away" else ""});
         if (effects.believed) std.debug.print("it has code that the compiler cannot check, `trusted` or in C; read it, then add `trusted = true` to that line\n", .{});
     }
 

@@ -37,7 +37,7 @@ import "std/http"
 import "std/proc"
 import "std/time"
 
-fn main() !io !net !time !proc !alloc -> Result(unit) {
+fn main() !io !net !time !env !proc !alloc -> Result(unit) {
     let _ = proc.catch_stop()
     let threads = env.args()[0].to_i64() ?? 1
     let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: threads, idle: 1.0 })?
@@ -61,7 +61,7 @@ import "std/proc"
 import "std/task"
 import "std/time"
 
-fn main() !io !net !time !proc !thread !panic !alloc -> Result(unit) {
+fn main() !io !net !time !env !proc !thread !panic !alloc -> Result(unit) {
     let what = env.args()[0]
     if what == "write" { write("x".repeat(100000)) }
     if what == "run" { write(proc.run(["echo", "hi"])?.text()) }

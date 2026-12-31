@@ -881,8 +881,8 @@ fn Gen.order(mut self, id: i64, mut seen: HashSet(i64)) !alloc !panic {
     self.const_order.push(id)
 }
 
-/// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for arguments and the environment,
-/// so whether it can start programs follows from what is in it; of C that is not ours nobody knows, so there `!proc` decides.
+/// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for signals and for leaving early,
+/// so whether it can start programs follows from what is in it.
 fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
     let everything = 1 | 2 | 4 | 8 | 16 | 32
     let .some(m) = self.s.main else { return everything }
@@ -894,7 +894,7 @@ fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
     let c = self.foreign || self.believed || self.libs.len() > 0 || self.s.modules.any(|x| ["std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip"].contains(x.name))
     let local = net && (self.foreign || self.s.modules.any(|x| x.name == "std/postgres"))
     let out = 0
-    for bit, on in [has("fs") || has("db"), net, started && (self.spawns || self.foreign), local, started, c] { if on { out += 1 << bit } }
+    for bit, on in [has("fs") || has("db"), net, started && self.spawns, local, started, c] { if on { out += 1 << bit } }
     out
 }
 
@@ -3463,6 +3463,7 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
     if !lib.starts_with("squid") {
         // Plain C: text goes as a pointer and a length.
         g.foreign = true
+        if info.effects & types.effect("proc").unwrap() != 0 { g.spawns = true }
         if lib != "c" && !lib.is_empty() { g.libs.insert(lib) }
         let list = self.arguments(mut g, args)
         let ps = ""

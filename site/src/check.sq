@@ -17,7 +17,7 @@ pub struct Desk {
     waiting: task.Mutex(i64)
 }
 
-const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread", "panic", "ffi"]
+const EFFECTS = ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread", "panic", "ffi"]
 
 fn table(code: str) !alloc -> str {
     let out = "<p>Check passed.</p>"

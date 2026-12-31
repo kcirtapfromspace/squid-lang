@@ -25,17 +25,19 @@ no network, no files, no other programs
 |---|---|
 | `!net` | open a connection or a socket, look up a name, accept anybody |
 | `!fs`, `!db` | read, write, create, move or delete a file, except as listed below |
-| `!proc` | start another program |
+| `!proc` | start another program, send a signal to one |
 
-`!proc` also stands for a program's own arguments and its environment. So if `main` says it, the compiler looks at what is in the program: if nothing
-there can start another one, that stays forbidden. If something can, or if the program calls C of its own, **nothing is held**: the other
-program would inherit the limits, and nobody could tell from its signature why it fails.
+`!proc` also stands for signals and for `proc.exit`. So if `main` says it, the compiler looks at what is in the program: if nothing
+there can start another one, that stays forbidden. If something can, **nothing is held**: the other
+program would inherit the limits, and nobody could tell from its signature why it fails. C code counts as able to start programs if its `extern fn` says `!proc`.
 
-Whatever `main` says, a program that is held cannot use `io_uring`, trace other processes or read their memory, send them signals (on Linux from version 6.12), mount, make new
+Whatever `main` says, a program that is held cannot use `io_uring`, trace other processes or read their memory, mount, make new
 namespaces, load anything into the kernel, or type into the terminal it was started from.
 
-`!alloc`, `!panic`, `!io`, `!time`, `!rand`, `!thread` and `!ffi` are matters of the compiler alone. A program without `!time` whose C code asks for the
-time gets it. And `!ffi` gives C nothing: a wrapper for a library that reads files has to say `!fs` as well, or it will not work.
+On Linux, the kernel can refuse signals to others from version 6.12 on.
+
+`!alloc`, `!env`, `!panic`, `!io`, `!time`, `!rand`, `!thread` and `!ffi` are matters of the compiler alone. A program without `!time` whose C code asks for the
+time gets it, and C code can always read the environment. So can another program that yours starts: it inherits all variables, and `Command.env` only adds to them or replaces those that it names. And `!ffi` gives C nothing: a wrapper for a library that reads files has to say `!fs` as well, or it will not work.
 
 ## What it can still read
 

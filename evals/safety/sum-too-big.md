@@ -6,7 +6,7 @@ The good program prints `4000000`. The bad one, if it says anything, should say 
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let wide = (env.args().len() + 50000).to_i32() //- bad
     let high: i32 = 80000 //- bad
     //+ let wide = (env.args().len() + 2000).to_i32()

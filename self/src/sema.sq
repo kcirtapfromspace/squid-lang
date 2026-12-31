@@ -558,7 +558,7 @@ pub fn Sema.effect_set(mut self, list: Vec(tree.Name), allow_any: bool) !alloc -
     let out = 0
     for e in list {
         let .some(bit) = types.effect(e.text) else {
-            self.diags.err("EFF_UNKNOWN", e.span, "there is no effect `${e.text}`; there are alloc, db, ffi, fs, io, net, panic, proc, rand, thread and time")
+            self.diags.err("EFF_UNKNOWN", e.span, "there is no effect `${e.text}`; there are alloc, db, env, ffi, fs, io, net, panic, proc, rand, thread and time")
             continue
         }
         if bit == types.ANY && !allow_any {

@@ -85,7 +85,7 @@ pub fn about(name: str, doc: str) !alloc -> Module {
     let first = doc.split("\n\n")[0].lines().join(" ")
     let summary = if let .some(cut) = first.split_once(". ") { cut.before + "." } else { first }
     let effects: Vec(str) = []
-    for effect in ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "thread"] {
+    for effect in ["alloc", "io", "fs", "net", "db", "time", "rand", "proc", "env", "thread"] {
         if doc.lines().any(|line| line.starts_with("fn ") && line.contains(" !" + effect)) { effects.push(effect) }
     }
     Module { name, summary, effects, doc }

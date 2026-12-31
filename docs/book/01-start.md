@@ -1,13 +1,21 @@
 # Getting started
 
-Squid compiles to C and builds native binaries through the system C compiler. There is no prebuilt release yet, so you
-build `squidc` from this repository. After that, one binary handles running, testing, checking, formatting, docs and
-editor support.
+Squid compiles to C and builds native binaries through the system C compiler. One program, `squidc`, handles running,
+testing, checking, formatting, docs and editor support.
 
-## Building squidc
+## Installing squidc
 
-Building `squidc` from source requires Zig 0.16 and a C compiler. Clone the branch `v1`, since `main` holds the
-first Squid, another language, and install the binary into a directory on your `PATH`:
+On macOS or Linux:
+
+```sh
+curl -fsSL https://squid-lang.org/install.sh | sh
+```
+
+The script fetches the latest release, compares its checksum and puts `squidc` in `~/.local/bin`. `SQUID_BIN` names another
+folder, `SQUID_VERSION=v0.2.0` another release. You also need a C compiler: `xcode-select --install` on a Mac,
+`apt install clang` on Debian.
+
+To build it yourself you need Zig 0.16 as well. Clone the branch `v1`, since `main` holds the first Squid, another language:
 
 ```sh
 git clone -b v1 https://github.com/kcirtapfromspace/squid-lang
@@ -15,14 +23,14 @@ cd squid-lang
 zig build --release -p ~/.local
 ```
 
-This puts `squidc` in `~/.local/bin`. Run `squidc version` to check that the shell finds it. If it does not, add the
+Either way, run `squidc version` to check that the shell finds it. If it does not, add the
 directory to your `PATH`, in the file your shell starts with:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Once built, `squidc` does not need Zig for native programs. It calls `cc`, or the compiler named in `SQUID_CC`. Standard
+`squidc` does not need Zig for native programs. It calls `cc`, or the compiler named in `SQUID_CC`. Standard
 library modules that wrap C libraries link them only when a program imports them: `std/http` needs `libcurl`,
 `std/sqlite` needs `libsqlite3`, `std/gzip` needs `zlib`, and `std/postgres` needs `libpq`. Encrypted connections in
 `std/net` use `libcurl` as well.
@@ -160,7 +168,7 @@ import "std/env"
 import "std/fs"
 import "std/path"
 
-fn main() !io !fs !proc !alloc -> Result(unit) {
+fn main() !io !fs !env !alloc -> Result(unit) {
     let level = env.args().first() ?? "WARN"
     let dir = fs.temp_dir()?
     defer { let _ = fs.remove_all(dir) }

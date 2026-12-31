@@ -49,8 +49,8 @@ python3 bench/run.py                                    # after any change meant
 ## Next
 
 - Before a release: set `version` in `compiler/main.zig` and `self/src/main.sq`, push a tag of the same name
-  (`v1.0.0`). `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
-  `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
+  (`v0.2.0`), after CI is green on that commit. `.github/workflows/release.yml` then makes a draft with binaries from `tools/release.sh`.
+  Look at the draft, try `SQUID_VERSION=… tools/install.sh`, publish it, then set the version to the next one with `-dev`. The site gives out `tools/install.sh`.
 - `ROADMAP.md` says what comes next and why. A program is held to its `main` by `runtime/confine.c`; after a change there run `tests/confine.py` on macOS, on Linux
   with glibc, with musl, and once without Landlock (a seccomp profile that refuses `landlock_*`).
 - The site shows `docs/`, and its build stops at a link that leads nowhere: after a change there, run `zig-out/bin/squidc run site -- build` before you push.

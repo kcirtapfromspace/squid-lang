@@ -85,7 +85,7 @@ fn cached_source(file: str, src: str) !alloc -> bool { library.std(path.stem(fil
 struct Doc { text: str, current: Option(Analysis) = .none, good: Option(Analysis) = .none }
 struct Analysis { s: sema.Sema, module: i64, parsed: bool, uris: Vec(str) = [] }
 
-fn create(server: Server, file: str, patch: Option(str)) !alloc !fs !panic !proc -> Option(Analysis) {
+fn create(server: Server, file: str, patch: Option(str)) !alloc !env !fs !panic -> Option(Analysis) {
     let p = project.init(server.cache)
     for key, d in server.docs {
         let src = if key == file { patch ?? d.text } else { d.text }
@@ -293,7 +293,7 @@ fn Server.update(mut self, file: str, method: str, p: json.Value) !alloc -> Opti
     .some
 }
 
-fn Server.analyze(mut self) !alloc !fs !panic !proc -> Option(unit) {
+fn Server.analyze(mut self) !alloc !env !fs !panic -> Option(unit) {
     if !self.dirty { return .some }
     for file in self.docs.keys() {
         let x = create(self, file, .none)?
@@ -340,7 +340,7 @@ fn diagnostics(uri: str, items: Vec(Diagnostic)) !alloc !io !proc {
 struct Contents { kind: str = "markdown", value: str }
 struct Hover { contents: Contents, range: Range }
 
-fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !fs !panic !io !proc -> Option(unit) {
+fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !fs !panic !io !env !proc -> Option(unit) {
     if method == "initialize" {
         let capabilities = """
             {"capabilities":{"textDocumentSync":{"openClose":true,"change":2,"save":true},
@@ -430,7 +430,7 @@ fn Server.request(mut self, id: json.Value, method: str, p: json.Value) !alloc !
     reply(id, locations)
 }
 
-fn Server.complete(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs !panic !proc !io -> Option(unit) {
+fn Server.complete(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs !panic !env !proc !io -> Option(unit) {
     let src = d.text
     let lo = at
     let hi = at
@@ -491,7 +491,7 @@ fn Server.complete(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs 
 struct Parameter { label: str }
 struct Signature { label: str, documentation: str, parameters: Vec(Parameter) }
 struct Help { signatures: Vec(Signature), activeSignature: i64 = 0, activeParameter: i64 }
-fn Server.signature(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs !panic !proc !io -> Option(unit) {
+fn Server.signature(self, id: json.Value, file: str, d: Doc, at: i64) !alloc !fs !panic !env !proc !io -> Option(unit) {
     let tokens = lex(d.text[..at])
     let depth = 0
     let active = 0
@@ -757,7 +757,7 @@ test "noninteger protocol numbers and literal text" {
     assert_eq(v.at(3), .some(.str("-0")))
 }
 
-pub fn run(cache: str) !alloc !fs !panic !io !proc {
+pub fn run(cache: str) !alloc !fs !panic !io !env !proc {
     let server = Server { cache }
     let publish = false
     while true {

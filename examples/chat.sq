@@ -75,7 +75,7 @@ fn route(room: task.Mutex(Room), req: http.Incoming) !net !thread !alloc -> http
     }
 }
 
-fn main() !io !net !thread !proc !alloc -> Result(unit) {
+fn main() !io !net !thread !env !alloc -> Result(unit) {
     let port = (env.get("PORT") ?? "8080").to_i64() ?? 8080
     let room = task.Mutex.new(Room {})
     let server = http.listen(http.Server { host: "127.0.0.1", port })?

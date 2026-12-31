@@ -6,7 +6,7 @@ The good program prints `same`.
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let id = env.args().len() + 1
     print(if id == "1" { "same" } else { "different" }) //- bad
     //+ print(if id == 1 { "same" } else { "different" })

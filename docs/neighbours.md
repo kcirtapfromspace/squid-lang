@@ -6,7 +6,7 @@ how do you know what a program does without reading all of it? A [catalogue](htt
 
 ## Squid's answer
 
-- **Every signature says what the function can do.** Eleven words, such as `!fs` and `!net`. The compiler writes
+- **Every signature says what the function can do.** Twelve words, such as `!fs` and `!net`. The compiler writes
   them, checks them, and follows them through every call. The kernel [holds the finished program](confinement.md) to those of `main`, C code included.
 - **Values.** What you give away stays as it was for you. There are no references, so nothing changes behind
   your back.

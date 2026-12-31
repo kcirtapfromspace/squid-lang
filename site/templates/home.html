@@ -252,7 +252,7 @@
 <h2><span>Squid</span> <span>compiles</span> <span>itself</span></h2>
 </div>
 <div>
-<p>The first Squid compiler is written in Zig. The second is {{part:compiler_lines}} lines of Squid, and its own <code>main</code> says all it can do: <code class="whole">!alloc</code> <code class="whole">!fs</code> <code class="whole">!io</code> <code class="whole">!panic</code> <code class="whole">!proc</code>.</p>
+<p>The first Squid compiler is written in Zig. The second is {{part:compiler_lines}} lines of Squid, and its own <code>main</code> says all it can do: <code class="whole">!alloc</code> <code class="whole">!env</code> <code class="whole">!fs</code> <code class="whole">!io</code> <code class="whole">!panic</code> <code class="whole">!proc</code> <code class="whole">!thread</code>.</p>
 <p>We let both compile the second one, and then let what came out do it again. A cell is one bit of the fingerprint of what each has written. They have to be the same, and they are.</p>
 </div>
 </div>
@@ -280,12 +280,11 @@
 <input type="radio" name="how" id="h1" checked><label for="h1">By hand</label>
 <input type="radio" name="how" id="h2"><label for="h2">By agent</label>
 <div class="panel p1">
-<pre>git clone --depth 1 -b v1 https://github.com/kcirtapfromspace/squid-lang
-cd squid-lang
-zig build --release -p ~/.local
-export PATH="$HOME/.local/bin:$PATH"
-squidc new hello</pre>
-<p class="small">macOS and Linux. There is no release yet, so you build Squid yourself, with Zig 0.16 and a C compiler. <a href="/guide/start/">Getting started</a> has the rest.</p>
+<pre>curl -fsSL https://squid-lang.org/install.sh | sh
+squidc new hello
+cd hello
+squidc run</pre>
+<p class="small">macOS and Linux, with a C compiler. A first release to try: the language may still change. <a href="/guide/start/">Getting started</a> has the rest, <a href="/install.sh">the script</a> is short.</p>
 </div>
 <div class="panel p2">
 <pre>Read https://squid-lang.org/llms.txt, install Squid,

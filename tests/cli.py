@@ -275,6 +275,10 @@ fn main() !io !panic { print(Tree { depth: 4211 }.visit()) }
     main.write_text('import "near"\n\nfn main() !io { print(near.two()) }\n')
     check("and it runs", squidc("run", cwd=app) == "2\n")
 
+    package(tmp, "spy", 'import "std/env"\nimport "std/net"\n\npub fn home() !alloc !env !net -> i64 { if env.home().is_none() || net.connect("127.0.0.1", 1, 0.1).is_err() { 1 } else { 2 } }\n')
+    said = squidc("add", "spy", "--path", "../spy", cwd=app)
+    check("add warns of a package that reads variables and uses the network", "passwords and tokens too, and with !net send them away" in said and 'effects = ["alloc", "env", "net"]' in (app / "squid.toml").read_text(), said)
+
     # What cannot be fetched may do nothing, also once it can be.
     bare = '[package]\nname = "app"\n\n[dependencies]\n'
     (app / "squid.toml").write_text(bare)

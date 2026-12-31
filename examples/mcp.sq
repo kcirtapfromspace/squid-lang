@@ -23,7 +23,7 @@ fn respond(c: jsonrpc.Call) !alloc -> Result(str) {
     .ok("${n}")
 }
 
-fn main() !alloc !io !net !proc !rand !thread -> Result(unit) {
+fn main() !alloc !env !io !net !rand !thread -> Result(unit) {
     let tools: Vec(json.Value) = []
     for name in ["sha256", "word_count"] {
         tools.push(json.parse("{\"name\":\"${name}\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}}")?)

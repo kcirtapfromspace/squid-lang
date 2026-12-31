@@ -73,7 +73,7 @@ fn eval(e: Expr) -> i64 {
     }
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

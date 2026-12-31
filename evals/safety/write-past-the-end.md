@@ -6,7 +6,7 @@ The good program prints `30 7`.
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let xs = [10, 20, 30, 40]
     let i = env.args().len() + 40 //- bad
     //+ let i = env.args().len() + 3

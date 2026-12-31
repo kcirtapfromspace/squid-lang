@@ -15,7 +15,7 @@ fn matrix(n: i64, mut seed: u64) !alloc -> Vec(Vec(f64)) {
     rows
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

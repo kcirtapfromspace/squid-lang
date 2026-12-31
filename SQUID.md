@@ -64,8 +64,8 @@ whose drop does nothing, so a move is "copy the bits, zero the source".
 
 ## Effects
 
-`alloc db ffi fs io net panic proc rand thread time`. New: `db` (database) and `thread` (tasks, locks,
-channels). `proc` also covers arguments and environment variables.
+`alloc db env ffi fs io net panic proc rand thread time`. New: `db` (database), `thread` (tasks, locks,
+channels) and, since 2026-12-30, `env` (arguments, environment variables, working folder), which `proc` covered before.
 
 - `panic` means the function can call `panic`, `unwrap`, `expect` or `assert`. Traps (integer
   overflow, index out of range, division by zero, a failed contract) stop the program with a location

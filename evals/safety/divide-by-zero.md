@@ -6,7 +6,7 @@ The good program prints `5`.
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let n = env.args().len() //- bad
     //+ let n = env.args().len() + 2
     print(10 / n)

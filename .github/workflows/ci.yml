@@ -15,9 +15,6 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         # `self`: the second compiler, in Squid, gives the same messages and the same C as the first, and builds itself.
         part: [all, self]
-        include:
-          - os: ubuntu-latest
-            part: release
     runs-on: ${{ matrix.os }}
     env:
       SQUID_CC: clang
@@ -42,5 +39,5 @@ jobs:
         run: zig build test && python3 tests/all.py
       - if: matrix.part == 'self'
         run: python3 tests/self.py all
-      - if: matrix.part == 'release'
-        run: tools/release.sh dist
+  pack:
+    uses: ./.github/workflows/pack.yml

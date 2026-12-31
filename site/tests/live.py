@@ -99,7 +99,7 @@ def checker():
                          ("6-server", "Check passed")]:
         assert result in request("/try/" + name)
     good = request("/try/", data={"code": 'fn main() !io { print("!net") }'})
-    assert good.count('class="cell ') == 11 and 'e-io on' in good and 'e-net on' not in good
+    assert good.count('class="cell ') == 12 and 'e-io on' in good and 'e-net on' not in good
     bad = request("/try/", data={"code": 'fn main() { print("</textarea><script>") }'})
     assert "EFF_MISSING" in bad and "<script>" not in bad and "&lt;script&gt;" in bad
     for action in ("check", "fix"):

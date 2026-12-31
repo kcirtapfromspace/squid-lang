@@ -21,7 +21,7 @@ fn count(n: i64, mut cols: Vec(i64)) !alloc -> i64 {
     total
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
 
     let cols: Vec(i64) = []

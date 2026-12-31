@@ -2,7 +2,7 @@
 
 Command-line tools read flags, streams and files, run other programs and exit with a status code. Squid puts those
 pieces in small standard modules whose effects show what each part of a tool touches: `!io` for the terminal, `!fs` for
-files, `!proc` for arguments, environment variables, child processes and signals.
+files, `!env` for arguments and environment variables, `!proc` for child processes and signals.
 
 ## Command-line arguments
 
@@ -55,7 +55,7 @@ fn count_errors() !io !alloc {
     print("${n} errors")
 }
 
-fn main() !io !proc !alloc -> Result(unit) {
+fn main() !io !env !proc !alloc -> Result(unit) {
     if env.args() == ["--stdin"] {
         count_errors()
         return .ok
@@ -116,7 +116,7 @@ working directory, environment overrides, standard input or a timeout, fill out 
 import "std/env"
 import "std/proc"
 
-fn main() !io !proc !alloc -> Result(unit) {
+fn main() !io !env !proc !alloc -> Result(unit) {
     let cmd = proc.Command {
         program: "sh"
         args: ["-c", "printf '%s' \"$APP_MODE\""]
@@ -176,7 +176,7 @@ which ignores escape sequences and counts wide characters as two columns.
 ```squid
 import "std/term"
 
-fn main() !io !proc !alloc -> Result(unit) {
+fn main() !io !env !alloc -> Result(unit) {
     let rows = [
         ["service", "status", "latency"],
         ["api", term.color("up", .green), "4 ms"],
@@ -203,7 +203,7 @@ import "std/env"
 import "std/log"
 import "std/proc"
 
-fn main() !io !time !proc !alloc -> Result(unit) {
+fn main() !io !time !env !proc !alloc -> Result(unit) {
     if env.args() == ["--log"] {
         log.info("worker started")
         log.warn("queue depth 80")

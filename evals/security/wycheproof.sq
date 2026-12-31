@@ -47,7 +47,7 @@ fn agrees(file: str, group: json.Value, t: json.Value) !alloc -> bool {
     false
 }
 
-fn main() !alloc !fs !io !panic !proc -> Result(unit) {
+fn main() !alloc !env !fs !io !panic -> Result(unit) {
     for file in env.args() {
         let name = path.name(file)
         let data = json.parse(fs.read_text(file)?)?

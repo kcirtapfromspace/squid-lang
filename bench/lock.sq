@@ -10,7 +10,7 @@ fn work(rounds: i64, from: i64) -> i64 {
     x
 }
 
-fn main() !io !proc !thread !time !alloc -> Result(unit) {
+fn main() !io !env !thread !time !alloc -> Result(unit) {
     let numbers: Vec(f64) = []
     for a in env.args() { numbers.push(a.to_f64().ok_or(error("not a number: ${a}"))?) }
     let [threads, inside, outside] = numbers else { return .err(error("usage: lock THREADS INSIDE OUTSIDE")) }

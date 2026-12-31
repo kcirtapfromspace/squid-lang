@@ -29,5 +29,5 @@ fn norm(n: i64) !alloc -> f64 {
     }
     (uv / vv).sqrt()
 }
-fn main() !alloc !io !panic !proc { print(norm(env.args()[0].to_i64().unwrap()).to_fixed(9)) }
+fn main() !alloc !env !io !panic { print(norm(env.args()[0].to_i64().unwrap()).to_fixed(9)) }
 test "one" { assert_eq(norm(1), 1.0) }

@@ -24,7 +24,7 @@ fn stamps(root: str) !alloc !fs -> HashMap(str, f64) {
     out
 }
 
-fn compile(root: str, out: str) !alloc !fs !proc -> str {
+fn compile(root: str, out: str) !alloc !env !fs !proc -> str {
     if let .err(e) = fs.make_dir(root + "/build") { return "${e}" }
     match proc.run([env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc", "build", root, "-o", root + "/build/" + out]) {
         .ok(r) => if r.code == 0 { "" } else { str.from_utf8_lossy(r.err) + r.text() }
@@ -33,7 +33,7 @@ fn compile(root: str, out: str) !alloc !fs !proc -> str {
 }
 
 /// Looks at the files five times a second.
-pub fn watch(root: str, board: hot.Board, build: fn(str) !any -> Result(unit)) !alloc !fs !proc !thread !time !io {
+pub fn watch(root: str, board: hot.Board, build: fn(str) !any -> Result(unit)) !alloc !fs !env !proc !thread !time !io {
     let before = stamps(root)
     let sheets: HashMap(str, str) = HashMap.new()
     for path, _ in before {
@@ -88,7 +88,7 @@ pub fn watch(root: str, board: hot.Board, build: fn(str) !any -> Result(unit)) !
 }
 
 /// Runs the server, and its next version each time there is one.
-pub fn run(root: str) !alloc !fs !proc !io -> Result(unit) {
+pub fn run(root: str) !alloc !fs !env !proc !io -> Result(unit) {
     let wrong = compile(root, "next")
     if wrong != "" { return .err(error(wrong)) }
     print("http://127.0.0.1:${env.get("PORT") ?? "4173"}/ follows your changes")

@@ -42,7 +42,7 @@ fn names(n: i64) !alloc -> i64 {
 // Nobody else has what this gives back, though it is only a part of what was made.
 fn part() !alloc -> str { "a".repeat(3000000).slice(1, 3000000) }
 
-fn main() !io !proc !alloc !thread !time !panic !ffi !rand -> i64 {
+fn main() !io !env !proc !alloc !thread !time !panic !ffi !rand -> i64 {
     match env.args() {
         ["trap"] => {
             print(heavy(100000000))

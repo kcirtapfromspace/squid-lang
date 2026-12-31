@@ -6,7 +6,7 @@ The good program prints `2`. The bad one, if it says anything, should say `-1`.
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let have: u64 = 3
     let took = (env.args().len() + 4).to_u64() //- bad
     //+ let took = (env.args().len() + 1).to_u64()

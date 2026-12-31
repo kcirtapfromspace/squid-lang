@@ -568,7 +568,7 @@ import "std/task"
 enum Tree { leaf(i64), node(Tree, Tree) }
 struct Req { a: i64, b: str, c: Vec(i64) = [1] }
 
-fn main() !alloc !db !fs !panic !proc !thread {
+fn main() !alloc !db !env !fs !panic !proc !thread {
     // json.c: deep nesting (>200), lone surrogates, duplicate keys, missing required field, huge float
     let deep = "[".repeat(205) + "]".repeat(205)
     let j1: Result(json.Value, json.JsonError) = json.decode(deep)

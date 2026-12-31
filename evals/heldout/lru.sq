@@ -39,7 +39,7 @@ fn Cache.touch(mut self: Cache, key: i64) !alloc -> bool {
     found != .none
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

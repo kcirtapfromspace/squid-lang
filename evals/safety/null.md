@@ -8,7 +8,7 @@ The good program prints `7`.
 import "std/env"
 struct User { name: str, age: i64 }
 fn find(users: Vec(User), name: str) !alloc -> Option(User) { users.find(|u| u.name == name) }
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let users = [User { name: "ann", age: 7 }]
     let name = if env.args().len() == 0 { "bob" } else { "ann" } //- bad
     //+ let name = if env.args().len() == 0 { "ann" } else { "bob" }

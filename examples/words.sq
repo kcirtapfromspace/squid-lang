@@ -21,7 +21,7 @@ fn count(text: str) !alloc -> Vec(Count) {
     out
 }
 
-fn main() !io !alloc !fs !proc -> Result(unit) {
+fn main() !io !alloc !fs !env -> Result(unit) {
     let usage = cli.Parser { usage: "words [-n N] [FILE]", options: [cli.Arg { name: "number", short: "n", value: "N", help: "how many" }] }
     let args = usage.parse(env.args())?
     if args.help { return .ok(print(usage.help())) }

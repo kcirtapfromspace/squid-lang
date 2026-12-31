@@ -142,7 +142,7 @@ import "std/io"
 import "std/rand"
 import "std/time"
 
-fn main() !io !proc !fs !time !rand !alloc -> Result(i64) {
+fn main() !io !env !fs !time !rand !alloc -> Result(i64) {
     let line = io.read_line() ?? ""
     let args = env.args()
     let val = env.get("SQUID_TEST_ENV") ?? "missing"
@@ -213,7 +213,7 @@ fn main() !io !alloc !thread {
     f.write_text('''import "std/env"
 import "std/task"
 
-fn main() !io !proc !alloc !thread !panic {
+fn main() !io !env !alloc !thread !panic {
     assert(true)
     let c: task.Channel(i64) = task.Channel.new(1)
     if env.args().is_empty() {
@@ -487,7 +487,7 @@ pub fn bump(s: str) !alloc !thread -> i64 {
     with_main.write_text(
         '''import "std/env"
 pub fn ping() -> str { "pong" }
-fn main() !io !proc !alloc -> i64 {
+fn main() !io !env !alloc -> i64 {
     print("args=${env.args()}")
     3
 }

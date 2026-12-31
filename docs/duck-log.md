@@ -19362,3 +19362,37 @@ the test did not know the case without Landlock.
 
 A package turns hostile. In Squid code: refused, always. In C, in a program that only prints: stopped. In C, in a program that may use files and the network anyway: the secret is gone, as in every other language there. So the
 next step is to narrow *which* files and *which* hosts.
+
+## v1, Round 21: `!env`, and a first release (2026-12-30)
+
+The user: "publish the 0.x test release and split off !env."
+
+### Claude (plan), Codex (critique)
+
+`!proc` said two things: "starts other programs" and "reads its arguments". 36 of 37 programs here meant the second. Now `!env` stands for arguments, environment variables and the working folder; `!proc` for other programs, signals
+and `proc.exit`.
+
+- *The compiler in Squid has `FFI = 4` as a number, and that is just the bit that `env` gets.* The best find of the round: the second compiler would have taken `!env` for `!ffi`. There is a test for it now.
+- *One `proc.exit` in a program with C, and nothing is held.* True, and it was so before. What counts now is whether the C function itself says `!proc`, not whether `main` does. C that starts programs and does not say so
+  is refused, as with files.
+- *Where does `!env` begin?* Codex: where Squid or its own C reads a variable by name; what libcurl or libpq read for themselves belongs to `!net` or `!db`. Taken. So `term.color` and `config.load` say `!env`.
+- *The absence of `!env` keeps no secret.* C can read the environment, and another program inherits it. The documents say so.
+- *`squidc add` should point it out.* Taken: with `!env` it can read passwords and tokens, and with `!net` send them away.
+
+### The move
+
+A script took `!proc` out of every signature and let `squidc fix` put back what was needed: 47 programs in three seconds, then the compiler and the website. Programs inside of tests were changed by a search for the word, and two of them, which do start others, were wrong until the suites said so.
+
+### What the public address showed
+
+- Cloudflare put its visitor counter, a script, into every page but the first. The pages forbid scripts, so no browser ran it. `no-transform` in the header keeps it out.
+- It was missed at first, since the first look was at the front page alone.
+
+### Codex (review of the code): nothing serious in it, four mistakes in the texts
+
+The one that counts: "another program inherits all variables unless you give it others" was wrong. `Command.env` adds to them. Whoever had relied on it would have handed out secrets. And SQUID.md still gave the arguments to `!proc`.
+
+### The release
+
+The binaries had been built, and never been run on the systems that they are for; the one for Intel Macs nowhere at all. Now each is installed with `tools/install.sh` and used for five minutes (`tools/try.sh`) on Linux and macOS, ARM and Intel,
+with every push and before a draft can exist.

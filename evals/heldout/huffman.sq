@@ -21,7 +21,7 @@ fn codes(nodes: Vec(Node), id: i64, mut path: Vec(bool), mut table: Vec(Vec(bool
     let _ = path.pop()
 }
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
     let seed: u64 = 42
 

@@ -538,7 +538,7 @@ pub const Sema = struct {
         var out: Effects = 0;
         for (list) |e| {
             const bit = types.effect(e.text) orelse {
-                s.diags.err("EFF_UNKNOWN", e.span, "there is no effect `{s}`; there are alloc, db, ffi, fs, io, net, panic, proc, rand, thread and time", .{e.text});
+                s.diags.err("EFF_UNKNOWN", e.span, "there is no effect `{s}`; there are alloc, db, env, ffi, fs, io, net, panic, proc, rand, thread and time", .{e.text});
                 continue;
             };
             if (bit == types.any_effect and !allow_any) {

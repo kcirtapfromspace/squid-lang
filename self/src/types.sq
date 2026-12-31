@@ -4,9 +4,9 @@ pub enum Target { native, wasm, web }
 pub fn Target.is_wasm(self) -> bool { self != .native }
 
 // Effects are bits: number i of NAMES is 1 << i.
-pub const EFFECTS = ["alloc", "db", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time"]
+pub const EFFECTS = ["alloc", "db", "env", "ffi", "fs", "io", "net", "panic", "proc", "rand", "thread", "time"]
 pub const ALLOC: i64 = 1
-pub const FFI: i64 = 4
+pub const FFI: i64 = 8
 /// `!any`: whatever the callback does. Only a parameter's type can have it.
 pub const ANY: i64 = 32768
 
@@ -209,4 +209,9 @@ test "equal types have equal numbers" {
     assert_eq(t.subst(v, [p]), v)
     let deep = t.get(.vec(a))
     assert_eq(t.depth(deep), 3)
+}
+
+test "the two effects with a name of their own" {
+    assert_eq([effect("alloc"), effect("ffi")], [.some(ALLOC), .some(FFI)])
+    assert(EFFECTS.len() < 15)
 }

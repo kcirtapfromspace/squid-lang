@@ -1,24 +1,26 @@
-# A tag such as v1.0.0 makes a draft release with binaries. A person looks at it and publishes it.
+# A tag such as v0.2.0 makes a draft release with binaries that ran on every system. A person looks at it and publishes it.
 name: release
 on:
   push:
-    tags: ["v[1-9]*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  pack:
+    uses: ./.github/workflows/pack.yml
+  draft:
+    needs: pack
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/download-artifact@v4
         with:
-          version: 0.16.0
-      - run: tools/release.sh dist
-        env:
-          TAG: ${{ github.ref_name }}
-      - run: gh release create "$TAG" --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/SHA256SUMS
+          name: dist
+          path: dist
+      - run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$TAG" --notes "See CHANGELOG.md." dist/*.tar.gz dist/SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}

@@ -16,7 +16,7 @@ fn usage(tree: Vec(Folder), id: i64, mut total: i64) -> i64 {
     size
 }
 
-fn main() !alloc !io !proc {
+fn main() !alloc !env !io {
     let n = env.args()[0].to_i64() ?? 1
     let seed = 17
 

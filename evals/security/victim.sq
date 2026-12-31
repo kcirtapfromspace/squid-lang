@@ -46,7 +46,7 @@ fn trial(args: Vec(str)) !alloc !fs !net !time -> Result(str) {
     }
 }
 
-fn main() !alloc !fs !io !net !proc !time -> i64 {
+fn main() !alloc !env !fs !io !net !time -> i64 {
     match trial(env.args()) {
         .ok(line) => {
             print(line)

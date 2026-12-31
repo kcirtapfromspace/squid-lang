@@ -72,7 +72,7 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-pub fn find_in_path(name: str) !alloc !fs !proc -> Option(str) {
+pub fn find_in_path(name: str) !alloc !env !fs -> Option(str) {
     let p = env.get("PATH")?
     for dir in p.split(":") {
         if dir.is_empty() { continue }
@@ -84,7 +84,7 @@ pub fn find_in_path(name: str) !alloc !fs !proc -> Option(str) {
 
 pub struct Compiler { name: str, argv: Vec(str), is_zig: bool }
 
-fn wasm_compiler() !alloc !fs !io !proc -> Compiler {
+fn wasm_compiler() !alloc !env !fs !io !proc -> Compiler {
     if let .some(x) = env.get("SQUID_WASM_CC") && !x.is_empty() {
         let toks = x.split(" ").filter(|t| !t.is_empty())
         let .some(first) = toks.first() else { fatal("SQUID_WASM_CC is empty") }
@@ -104,7 +104,7 @@ fn wasm_compiler() !alloc !fs !io !proc -> Compiler {
     fatal("no WebAssembly C compiler found; install zig or wasi-sdk (set WASI_SDK_PATH), or set SQUID_WASM_CC")
 }
 
-pub fn compiler_flags(target: types.Target, release: bool, sanitize: bool) !alloc !fs !io !proc -> Compiler {
+pub fn compiler_flags(target: types.Target, release: bool, sanitize: bool) !alloc !env !fs !io !proc -> Compiler {
     let wcc = wasm_compiler()
     wcc.argv.extend(["-std=gnu17", "-fno-strict-aliasing", "-fno-finite-loops", "-ffp-contract=off", "-w", "-Wl,-z,stack-size=8388608"])
     if !wcc.is_zig { wcc.argv.push("-Wl,--stack-first") }
@@ -151,7 +151,7 @@ const NODE_WASI_LOADER = """
     }
     """
 
-pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !fs !io !proc !thread -> never {
+pub fn exec(bin: str, rest: Vec(str), cache: str) !alloc !env !fs !io !proc !thread -> never {
     let argv: Vec(str) = []
     if let .some(x) = env.get("SQUID_WASM") && !x.is_empty() {
         argv.extend(x.split(" ").filter(|t| !t.is_empty()))

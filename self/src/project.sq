@@ -35,7 +35,7 @@ pub struct Project {
     root: i64 = 0
 }
 
-pub fn init(cache: str) !alloc !panic !proc !fs -> Project {
+pub fn init(cache: str) !alloc !panic !env !fs -> Project {
     let p = Project { cache, cwd: env.cwd() ?? "" }
     p.packages.push(sema.Package { name: "std", dir: "", is_trusted: true, is_std: true })
     p.manifests.push(manifest.Manifest {})

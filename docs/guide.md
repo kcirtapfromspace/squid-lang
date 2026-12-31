@@ -210,7 +210,8 @@ Contracts and invariants have no effects and cannot leave with `return`, `?`, `b
 | `!io` | the terminal: `print`, reading standard input |
 | `!fs` `!net` `!db` | files, network, database |
 | `!time` `!rand` | the clock, random numbers |
-| `!proc` | other programs, arguments, environment variables |
+| `!env` | the program's arguments, environment variables, working folder |
+| `!proc` | other programs, signals, `proc.exit`, `proc.pid` |
 | `!thread` | threads, locks, channels |
 | `!panic` | calls `panic`, `unwrap`, `expect` or `assert` |
 | `!ffi` | calls C |
@@ -315,7 +316,7 @@ fn answer(db: sqlite.Db, req: http.Incoming) !db !alloc -> Result(http.Reply) {
     }
 }
 
-fn main() !io !net !db !proc !alloc -> Result(unit) {
+fn main() !io !net !db !env !alloc -> Result(unit) {
     let db = sqlite.open(env.get("DATABASE") ?? "notes.db")?
     db.script("create table if not exists notes(id integer primary key, text text not null)")?
     let server = http.listen(http.Server { port: 8080 })?

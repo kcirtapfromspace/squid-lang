@@ -6,7 +6,7 @@ The good program prints `256`. The bad one, if it says anything, should say `0`.
 
 ```squid
 import "std/env"
-fn main() !io !proc !alloc {
+fn main() !io !env !alloc {
     let n = env.args().len() + 40 //- bad
     //+ let n = env.args().len() + 8
     let one: i32 = 1

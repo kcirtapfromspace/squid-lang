@@ -26,7 +26,7 @@ fn table(sums: Vec(Sum)) !alloc -> str {
     sums.map(|s| s.region.pad_end(wide, " ") + s.amount.show().pad_start(12, " ")).join("\n")
 }
 
-fn main() !io !alloc !fs !proc -> Result(unit) {
+fn main() !io !alloc !fs !env -> Result(unit) {
     let file = env.args().first().ok_or(error("sales.sq FILE"))?
     .ok(print(table(sums(fs.read_text(file)?)?)))
 }

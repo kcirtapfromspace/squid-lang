@@ -28,7 +28,7 @@ fn look(link: str) !alloc !net -> str {
     }
 }
 
-fn main() !io !alloc !net !thread !proc -> Result(unit) {
+fn main() !io !alloc !net !thread !env -> Result(unit) {
     let start = env.args().first().ok_or(error("links.sq URL"))?
     let page = http.get(start)?.ok_status()?
     let all = links(page.text(), url.parse(start)?)?

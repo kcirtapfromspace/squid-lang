@@ -2,7 +2,7 @@ import "std/env"
 import "std/io"
 import "std/zstd"
 
-fn main() !alloc !io !proc -> Result(unit) {
+fn main() !alloc !env !io -> Result(unit) {
     let input = io.read_bytes()
     let output = if env.args()[0] == "c" { zstd.compress(input) } else { zstd.decompress(input)? }
     if !io.write_bytes(output) { return .err(error("write failed")) }

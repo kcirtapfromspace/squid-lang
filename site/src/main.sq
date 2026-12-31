@@ -24,10 +24,8 @@ const PAGES: Vec(Vec(str)) = [
 ]
 const INTRO = """
     Squid is a small compiled language for services and tools, with value semantics and checked effects.
-    There is no release yet. With git, Zig 0.16 and a C compiler, install it with:
-    git clone --depth 1 -b v1 https://github.com/kcirtapfromspace/squid-lang
-    cd squid-lang
-    zig build --release -p ~/.local
+    macOS and Linux, with a C compiler. Install it with:
+    curl -fsSL https://squid-lang.org/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
 
     Read squidc doc std/NAME for library signatures. After a change run:
@@ -140,7 +138,7 @@ fn links(root: str, out: str) !alloc !fs -> Result(unit) {
     .ok
 }
 
-fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
+fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
     let template = fs.read_text(root + "/templates/home.html")?
@@ -166,6 +164,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     site.page("/examples/", samples.page(root)?, "Whole programs in Squid, with what they can do and what they print.")?
     fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
     site.page("/changes/", markdown.render(fs.read_text(root + "/../CHANGELOG.md")?), "What changed in Squid, version by version.")?
+    fs.copy(root + "/../tools/install.sh", out + "/install.sh")?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
     site.write("robots.txt", "User-agent: *\nAllow: /\nSitemap: ${server.ORIGIN}/sitemap.xml\n")?
@@ -176,7 +175,7 @@ fn build(root: str) !alloc !io !fs !proc !panic -> Result(unit) {
     .ok
 }
 
-fn main() !alloc !io !fs !proc !thread !net !time !rand !panic -> Result(unit) {
+fn main() !alloc !io !fs !env !proc !thread !net !time !rand !panic -> Result(unit) {
     let root = if fs.exists("site/templates/doc.html") { "site" } else { "." }
     match env.args() {
         ["build"] => build(root)

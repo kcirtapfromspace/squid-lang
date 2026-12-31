@@ -1,6 +1,6 @@
 import "std/env"
 
-fn main() !proc !alloc !panic !io {
+fn main() !env !alloc !panic !io {
     let n = env.args()[0].to_i64().unwrap()
 
     let prime = Vec.filled(n, true)

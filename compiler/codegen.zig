@@ -81,7 +81,7 @@ const Gen = struct {
     consts: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     const_order: std.ArrayList(u32) = .empty,
     libs: std.StringArrayHashMapUnmanaged(void) = .empty,
-    /// The program calls C that is not ours, or can start other programs: for `may`.
+    /// The program calls C that is not ours, or can start other programs, which C says with `!proc` in its own signature: for `may`.
     foreign: bool = false,
     spawns: bool = false,
     /// It has a `trusted fn` of its own or of a package, whose effects nobody checked.
@@ -852,8 +852,8 @@ const Gen = struct {
         g.put(&g.bodies, "static void init_constants(void) {{\n{s}}}\n\n{s}", .{ init.items, main.items });
     }
 
-    /// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for arguments and the environment,
-    /// so whether it can start programs follows from what is in it; of C that is not ours nobody knows, so there `!proc` decides.
+    /// What the kernel lets the program do, for runtime/confine.c: what `main` says. `!proc` also stands for signals and for leaving early,
+    /// so whether it can start programs follows from what is in it.
     fn may(g: *Gen, tests: bool) u32 {
         const everything = 1 | 2 | 4 | 8 | 16 | 32;
         const m = g.s.main orelse return everything;
@@ -868,7 +868,7 @@ const Gen = struct {
         const proc = has(e, "proc");
         const c = g.foreign or g.believed or g.libs.count() > 0 or g.uses(&.{ "std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip" });
         const local = net and (g.foreign or g.uses(&.{"std/postgres"}));
-        return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and (g.spawns or g.foreign))) << 2 |
+        return @as(u32, @intFromBool(has(e, "fs") or has(e, "db"))) | @as(u32, @intFromBool(net)) << 1 | @as(u32, @intFromBool(proc and g.spawns)) << 2 |
             @as(u32, @intFromBool(local)) << 3 | @as(u32, @intFromBool(proc)) << 4 | @as(u32, @intFromBool(c)) << 5;
     }
 
@@ -2746,6 +2746,7 @@ const Fun = struct {
         if (!std.mem.startsWith(u8, lib, "squid")) {
             // Plain C: text goes as a pointer and a length.
             g.foreign = true;
+            if (info.effects & types.effect("proc").? != 0) g.spawns = true;
             if (!std.mem.eql(u8, lib, "c") and lib.len > 0) g.libs.put(g.a, lib, {}) catch oom();
             const list = f.arguments(args);
             var ps: Buf = .empty;

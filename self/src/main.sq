@@ -22,7 +22,7 @@ import "./types"
 import "./wasm"
 import "./wyhash"
 
-const VERSION = "1.0.0-dev"
+const VERSION = "0.2.0"
 const USAGE = """
     squidc ${VERSION}: the Squid compiler
 
@@ -105,7 +105,7 @@ fn make_dir(dir: str) !alloc !fs !io !proc {
 
 fn macos() !alloc !fs -> bool { fs.exists("/System/Library/CoreServices") }
 
-fn cache_dir() !alloc !proc !fs -> str {
+fn cache_dir() !alloc !env !fs -> str {
     if let .some(x) = env.get("SQUID_CACHE") { return x }
     let home = env.home() ?? "/tmp"
     if macos() { return path.join(home, "Library/Caches/squid") }
@@ -115,13 +115,13 @@ fn cache_dir() !alloc !proc !fs -> str {
 
 struct Program { p: project.Project, s: sema.Sema }
 
-fn App.front(self, tests: bool) !alloc !fs !io !panic !proc -> Program {
+fn App.front(self, tests: bool) !alloc !env !fs !io !panic !proc -> Program {
     let f = self.analyse(tests)
     self.report(mut f.s.diags)
     f
 }
 
-fn App.analyse(self, tests: bool) !alloc !fs !panic !proc !io -> Program {
+fn App.analyse(self, tests: bool) !alloc !fs !panic !env !proc !io -> Program {
     let p = project.init(cache_dir())
     self.locate(mut p, tests)
     let s = sema.Sema { diags: p.diags, packages: p.packages, modules: p.modules, root: p.root, target: self.target }
@@ -211,7 +211,7 @@ fn no_include(c: str) -> str {
     if let .some(i) = c.find(line) { c[i + line.len()..] } else { c }
 }
 
-fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !fs !io !panic !proc -> str {
+fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !fs !io !panic !proc -> str {
     let opts = options
     opts.target = self.target
     let c = c_code(mut f.s, opts)
@@ -329,14 +329,14 @@ fn missing_lib_hint(libs: Vec(str), stderr: str) !alloc -> Option(str) {
 }
 
 /// Runs what was built in place of the compiler, so that the terminal, signals and the exit code are its own.
-fn App.exec(self, bin: str) !alloc !fs !io !proc !thread -> never {
+fn App.exec(self, bin: str) !alloc !env !fs !io !proc !thread -> never {
     if self.target == .wasm { wasm.exec(bin, self.rest, cache_dir()) }
     let args = [bin]
     args.extend(self.rest)
     fatal("cannot start the program: ${process_error(proc.replace(args))}")
 }
 
-fn App.cmd_build(mut self) !alloc !fs !io !panic !proc {
+fn App.cmd_build(mut self) !alloc !env !fs !io !panic !proc {
     self.release = true
     let f = self.front(false)
     let root = f.s.modules[f.s.root].name
@@ -377,14 +377,14 @@ fn cannot_write(out: str, e: fs.FsError) !alloc !fs !io !proc -> never {
     fatal("cannot write ${out}: ${reason(e)}")
 }
 
-fn App.cmd_run(mut self) !alloc !fs !io !panic !proc !thread {
+fn App.cmd_run(mut self) !alloc !env !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `squidc build --target web` or `--target wasm` to run") }
     let f = self.front(false)
     if f.s.main.is_none() { fatal("there is no `main` in ${f.s.modules[f.s.root].name}") }
     self.exec(self.compile(mut f, codegen.Options {}))
 }
 
-fn App.cmd_profile(mut self) !alloc !fs !io !panic !proc {
+fn App.cmd_profile(mut self) !alloc !env !fs !io !panic !proc {
     if self.target != .native { fatal("`squidc profile` works for native programs only") }
     self.release = true
     let f = self.front(false)
@@ -393,7 +393,7 @@ fn App.cmd_profile(mut self) !alloc !fs !io !panic !proc {
     profile.run(bin, self.rest, self.names, self.folded, self.json, f.p.cwd, f.s.diags.files)
 }
 
-fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
+fn App.cmd_test(mut self) !alloc !env !fs !io !panic !proc !thread {
     if self.target == .web { fatal("--target web builds a module for browsers; use `--target wasm` to run tests in WebAssembly") }
     let f = self.front(true)
     if self.emit_c {
@@ -410,7 +410,7 @@ fn App.cmd_test(mut self) !alloc !fs !io !panic !proc !thread {
 }
 
 /// Shows what is proved. What is not stays a check in the program, so it is no error unless the function says `proved`.
-fn App.cmd_prove(self) !alloc !fs !io !panic !proc !thread {
+fn App.cmd_prove(self) !alloc !env !fs !io !panic !proc !thread {
     let f = self.front(false)
     let lines = proofs.all(f.s, self.filter ?? "")
     stdout(if self.json { proofs.json(f.s.diags, lines) } else { proofs.text(f.s.diags, lines, self.all || self.filter != .none) }, "BrokenPipe")
@@ -466,7 +466,7 @@ fn App.cmd_fmt(self) !alloc !fs !io !proc {
     if bad { proc.exit(1) }
 }
 
-fn App.cmd_fix(self) !alloc !fs !io !panic !proc {
+fn App.cmd_fix(self) !alloc !env !fs !io !panic !proc {
     let n = 0
     let d = diag.Diags {}
     for _ in 0..20 {
@@ -536,7 +536,7 @@ fn git(argv: Vec(str)) !alloc !io !proc -> str {
     r.text().trim()
 }
 
-fn App.cmd_fetch(self) !alloc !fs !io !panic !proc {
+fn App.cmd_fetch(self) !alloc !env !fs !io !panic !proc {
     let p = project.init(cache_dir())
     let .some(dir) = project.find_root(project.join(p.cwd, self.paths.first() ?? ".")) else { fatal("there is no squid.toml here") }
     let _ = p.open_package(dir, .none)
@@ -586,7 +586,7 @@ fn App.cmd_fetch(self) !alloc !fs !io !panic !proc {
     if lines.split("\n").len() > 2 || fs.exists(lock) { ensure(fs.write_text(lock, lines)) }
 }
 
-fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
+fn App.cmd_add(mut self) !alloc !env !fs !io !panic !proc {
     let .some(name) = self.paths.first() else { fatal("name the package: `squidc add NAME --path DIR`") }
     let p = project.init(cache_dir())
     let .some(dir) = project.find_root(p.cwd) else { fatal("there is no squid.toml here") }
@@ -638,6 +638,9 @@ fn App.cmd_add(mut self) !alloc !fs !io !panic !proc {
     let rest = now[at + head.len() + line.len()..]
     ensure(fs.write_text(file, "${now[..at + head.len()]}${name} = ${value[..value.len() - 2]}, effects = [${needs.list}] }\n${rest}"))
     eprint("${name} may use ${if needs.shown == "" { "no effects" } else { needs.shown }}, as squid.toml now says")
+    let reads = needs.list.contains("\"env\"")
+    let sends = needs.list.contains("\"net\"")
+    if reads { eprint("with !env it can read every environment variable, passwords and tokens too${if sends { ", and with !net send them away" } else { "" }}") }
     if needs.believed { eprint("it has code that the compiler cannot check, `trusted` or in C; read it, then add `trusted = true` to that line") }
 }
 
@@ -656,7 +659,7 @@ fn line_at(text: str, lines: str) -> Option(i64) {
 struct Needs { list: str, shown: str, believed: bool }
 
 /// The effects of all functions in the package `name` of the project in `dir`, whichever of its files is imported.
-fn package_needs(dir: str, name: str) !alloc !fs !panic !proc -> Option(Needs) {
+fn package_needs(dir: str, name: str) !alloc !env !fs !panic -> Option(Needs) {
     let all = project.init(cache_dir())
     let _ = all.open_package(dir, .none)
     let dep = all.manifests[1].dep(name)?
@@ -695,7 +698,7 @@ fn next_value(args: Vec(str), mut i: i64) !alloc !io !proc -> str {
     args[i - 1]
 }
 
-fn App.cmd_doc(self) !alloc !fs !io !panic !proc {
+fn App.cmd_doc(self) !alloc !env !fs !io !panic !proc {
     let what = self.paths.first() ?? "std"
     if what == "std" {
         let index = ""
@@ -763,7 +766,7 @@ fn App.flags(mut self, args: Vec(str)) !alloc !io !proc {
     }
 }
 
-fn main() !alloc !fs !io !panic !proc !thread {
+fn main() !alloc !env !fs !io !panic !proc !thread {
     let args = env.args()
     let .some(cmd) = args.first() else {
         eprint(USAGE.strip_suffix("\n") ?? USAGE)

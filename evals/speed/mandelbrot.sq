@@ -28,7 +28,7 @@ fn row(y: i64, n: i64) !alloc -> Vec(u8) {
     out
 }
 
-fn main() !alloc !io !panic !proc !thread {
+fn main() !alloc !env !io !panic !thread {
     let args = env.args()
     let n = args[0].to_i64().unwrap()
     print("P4\n${n} ${n}")

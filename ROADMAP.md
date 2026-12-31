@@ -14,7 +14,7 @@ Nobody outside has used it. That is the largest gap, and no line of code closes 
 
 | | Has to hold | Now |
 |---|---|---|
-| **Somebody else can use it** | one command installs it on macOS and Linux | built and tried, no release yet |
+| **Somebody else can use it** | one command installs it on macOS and Linux | there since 0.2.0, a release to try |
 | | a program that compiled with one version compiles with the next, or `squidc fix` repairs it | no promise yet |
 | | manual, language server, formatter, tests, profiler | there |
 | | a debugger that stops at a line of Squid | missing |

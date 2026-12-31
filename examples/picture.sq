@@ -42,7 +42,7 @@ fn draw(width: i64) !alloc !thread -> png.Image {
     png.Image { width, height, channels: 3, pixels }
 }
 
-fn main() !io !alloc !fs !proc !thread -> Result(unit) {
+fn main() !io !alloc !fs !env !thread -> Result(unit) {
     let args = env.args()
     let file = args.first().ok_or(error("picture.sq OUT.png [WIDTH]"))?
     let width = (args.get(1) ?? "1280").to_i64().ok_or(error("the width is a number"))?
