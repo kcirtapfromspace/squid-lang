@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 
 extern fn sq_native(dir: [*:0]const u8, code: [*:0]const u8, flags: [*]const [*:0]const u8, nf: c_int, libs: [*]const [*:0]const u8, nl: c_int) [*:0]u8;
 
-pub const version = "0.2.0";
+pub const version = "0.3.0-dev";
 
 const usage =
     \\squidc {s}: the Squid compiler

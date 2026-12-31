@@ -1,5 +1,9 @@
 # Changelog
 
+## Next
+
+- Nothing yet.
+
 ## 0.2.0 (2026-12-30)
 
 The first release that can be installed, for trying it out. Nobody outside has used Squid yet, and until 1.0 a new version may change the language;

@@ -19396,3 +19396,7 @@ The one that counts: "another program inherits all variables unless you give it 
 
 The binaries had been built, and never been run on the systems that they are for; the one for Intel Macs nowhere at all. Now each is installed with `tools/install.sh` and used for five minutes (`tools/try.sh`) on Linux and macOS, ARM and Intel,
 with every push and before a draft can exist.
+
+### Published
+
+0.2.0 went out on 2026-12-30: four binaries, each installed and used on its own system before the draft existed. The site was changed after the release, not before, so that it never named a command that did not work.
