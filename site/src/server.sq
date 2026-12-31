@@ -104,7 +104,7 @@ fn reply(root: str, req: http.Incoming, cache: task.Mutex(Cache), board: Option(
     }
     let r = send(asset, status, req)
     let versions = req.query.filter(|q| q.name == "v")
-    if status == 200 && r.status != 404 && name.starts_with("/water/") { return r.with_header("Cache-Control", "public, max-age=2592000, immutable, no-transform") }
+    if status == 200 && name.starts_with("water/") { return r.with_header("Cache-Control", "public, max-age=2592000, immutable, no-transform") }
     if (r.status == 200 || r.status == 206 || r.status == 304) && art.FILMS.contains(name) && versions.len() == 1 && versions[0].value == art.version(asset.tag) {
         return r.with_header("Cache-Control", "public, max-age=2592000, no-transform")
     }
@@ -349,6 +349,13 @@ test "conditional retrieval, ranges and freshness use the selected file" {
         assert_eq(header(bad, "Content-Range"), "bytes */8")
         assert_eq(header(bad, "Cache-Control"), short)
     }
+    // The address of the live water changes with what is in it.
+    fs.make_dir(dir + "/water/abc")?
+    fs.write_text(dir + "/water/abc/live.js", "1")?
+    let live = fetch(http.Incoming { method: "GET", path: "/water/abc/live.js", raw_path: "/water/abc/live.js", query: [], headers: [], body: [] })
+    assert(live.status == 200 && header(live, "Cache-Control").contains("immutable"))
+    let gone = fetch(http.Incoming { method: "GET", path: "/water/abd/live.js", raw_path: "/water/abd/live.js", query: [], headers: [], body: [] })
+    assert(gone.status == 404 && header(gone, "Cache-Control") == short)
     let missing = fetch(http.Incoming { method: "GET", path: "/missing", raw_path: "/missing", query: [], headers: [], body: [] })
     assert_eq(missing.status, 404)
     assert_eq(header(missing, "Cache-Control"), short)
