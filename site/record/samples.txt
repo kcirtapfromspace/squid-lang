@@ -1,15 +1,15 @@
 = words
-     64  the
-     43  a
+     68  the
+     48  a
      38  and
-     27  is
-     24  in
+     29  is
+     25  in
 = sales
 south      278.25
 north      166.80
 east        74.00
 = picture
-mandelbrot.png: 199 KB
+mandelbrot.png: 178 KB
 = search
 examples/search.sq
   search                           proved, 9 checks

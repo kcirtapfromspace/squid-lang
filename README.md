@@ -105,7 +105,7 @@ Best of several runs on an M-series laptop, `python3 bench/run.py`. Rust with `-
 | Planets (floating point) | 0.207 | 0.138 | | | |
 
 `spotter`, a real service of about 1,800 lines that exists in other languages too, answers byte
-for byte the same in Squid on 231 pages and four replays of recorded traffic. Its binary is 0.4 MB.
+for byte the same in Squid on 231 pages and four replays of recorded traffic. Its binary is 0.9 MB.
 
 A model that had never seen Squid wrote a 579-line web service from `squidc guide` and `squidc doc` alone:
 SQLite, background threads, CSV, tests. It compiled on the third try.

@@ -5,7 +5,7 @@
 .reasons h3,.experiments h3,#self h3{font-size:clamp(24px,2vw,38px);line-height:1.14;margin-bottom:16px}
 .experiments label,summary{cursor:pointer}
 .experiments pre{margin-top:20px}
-#write{accent-color:var(--red);width:20px;height:20px;vertical-align:middle}
+#write{accent-color:var(--red);width:20px;height:20px;margin:0 12px 0 0;vertical-align:-3px}
 .lists{display:grid;grid-template-columns:repeat(4,44px);gap:8px;align-items:center;text-align:center;margin:22px 0}
 .lists b{border-radius:50%;background:#b9e5de;line-height:44px;transition:background .3s}
 .lists strong,#write:checked~.lists span{display:none}
@@ -133,6 +133,12 @@ iframe{display:block;width:100%;border:0;background:none}
 .track{display:flex;align-items:center;gap:14px;flex:1;min-width:0}
 .bar{display:block;max-width:calc((100% - 108px)*var(--share));min-width:0;height:auto;fill:none;stroke-linecap:round;stroke-width:8.6}
 .bar.squid{stroke:var(--red)}
+.p1>div .bar{width:calc((100% - 108px)*var(--share))}
+.p1>div+div{margin-top:26px}
+.slim{display:none}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:30px clamp(24px,5vw,80px)}
+.three .track{flex-direction:column-reverse;align-items:flex-start;gap:10px}.three .bar{max-width:100%}
+.three em{font-size:clamp(30px,3.6vw,58px);line-height:1;font-weight:820;font-stretch:122%}
 .bar path{animation:open 1.1s both cubic-bezier(.3,1.5,.5,1)}
 .bar .w1{animation-delay:.12s}.bar .w2{animation-delay:.24s}.bar .w3{animation-delay:.36s}
 @keyframes open{from{stroke-width:0}}
@@ -288,6 +294,11 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .log{white-space:pre-wrap;overflow-wrap:anywhere}
 }
 
+@media (max-width:600px){
+  .broad{display:none}.slim{display:inline}.bar.slim{display:block}
+  .tabs>label{padding:8px clamp(6px,2.5vw,14px) 7px;font-size:clamp(13px,3.75vw,16px);margin-right:0}
+  .three{grid-template-columns:minmax(0,1fr)}
+}
 .story b{font-weight:400;display:inline-block;padding:1px 10px;margin-left:-10px;border-radius:7px;animation:14s infinite}
 .story b:nth-child(1){animation-name:l1}.story b:nth-child(2){animation-name:l2}.story b:nth-child(3){animation-name:l3}.story b:nth-child(4){animation-name:l4}
 @keyframes l1{0%,12%{background:var(--pearl)}13%,to{background:none}}
@@ -303,5 +314,6 @@ figcaption b{display:block;font-size:clamp(30px,3.6vw,58px);line-height:1;font-w
   .claim>p{font-size:16px}
   .hero .top{padding-block:14px}
   .release{font-size:13px}
+  h2{font-size:9.6vw}
   .skin .cell{width:19px;height:19px}
 }

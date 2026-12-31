@@ -80,8 +80,8 @@
 <ul class="legend">
 {{part:legend}}</ul>
 <input type="radio" name="run" id="r0" checked><label for="r0">Two flights</label>
-<input type="radio" name="run" id="r1"><label for="r1">A broken line</label>
-<input type="radio" name="run" id="r2"><label for="r2">Nobody answers</label>
+<input type="radio" name="run" id="r1"><label for="r1"><span class="broad">A broken</span><span class="slim">Broken</span> line</label>
+<input type="radio" name="run" id="r2"><label for="r2"><span class="broad">Nobody answers</span><span class="slim">No answer</span></label>
 <ul class="signatures">
 {{part:signatures}}</ul>
 <div class="logs">{{part:logs}}
@@ -115,22 +115,22 @@ let b = a</pre>
 </div>
 </div>
 <div class="wide tabs">
-<input type="radio" name="speed" id="s1" checked><label for="s1">Requests a second</label>
+<input type="radio" name="speed" id="s1" checked><label for="s1">Requests<span class="broad"> a second</span></label>
 <input type="radio" name="speed" id="s2"><label for="s2">Building</label>
-<input type="radio" name="speed" id="s3"><label for="s3">Regex search</label>
+<input type="radio" name="speed" id="s3"><label for="s3">Regex<span class="broad"> search</span></label>
 <div class="panel p1">
 {{part:requests}}
-<p class="small">One cell is 1,000 requests. 16 connections, on a MacBook that also ran the clients; medians of five rounds.</p>
+<p class="small">One cell is <span class="broad">1,000</span><span class="slim">4,000</span> requests a second. 16 connections, on a MacBook that also ran the clients; medians of five rounds, on 31 December 2026.</p>
 </div>
 <div class="panel p2">
-{{part:building}}
-<p class="small">One cell is a twentieth of a second, a fiftieth of a megabyte on disk, or half a megabyte of memory. The program uses the libcurl and SQLite of the system.</p>
+<div class="three">{{part:building}}</div>
+<p class="small">One cell is a fiftieth of a second, a fiftieth of a megabyte on disk, or half a megabyte of memory. The program uses the libcurl and SQLite of the system.</p>
 </div>
 <div class="panel p3">
 <h3>Does <code>^(a+)+$</code> match <span class="letters">28</span> a's and an exclamation mark?</h3>
 <div class="race">
 <div class="recorded">{{part:race}}
-<p class="small">You are watching it in real time. One cell is a fiftieth of a second. One letter more doubles the time in Node and Python. The time that Squid's <code>std/regex</code> needs grows with the text only, whatever the pattern.</p></div>
+<p class="small">You are watching it in real time. One cell is a <span class="broad">fiftieth</span><span class="slim">tenth</span> of a second. One letter more doubles the time in Node and Python. The time that Squid's <code>std/regex</code> needs grows with the text only, whatever the pattern.</p></div>
 <div class="raced">
 <p class="choose"><label for="letters">How many a's?</label> <input id="letters" type="range" min="16" max="34" value="26"> <output class="letters" for="letters">26</output> <button type="button">Again</button></p>
 <div class="lanes"></div>
@@ -139,7 +139,7 @@ let b = a</pre>
 </div>
 </div>
 </div>
-<div class="wide foot"><a href="/tour/#time">Explore a profile</a> · <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/site/src/record.sq">Benchmark recorder</a></div>
+<div class="wide foot"><a href="/tour/#time">Explore a profile</a> · <a href="https://github.com/kcirtapfromspace/squid-lang/blob/v1/docs/measurements.md">How it was measured</a></div>
 </section>
 <script type="module" async src="/run/{{part:racing}}/race.js"></script>
 <section class="band yellow" id="made">

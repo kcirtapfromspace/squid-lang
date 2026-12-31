@@ -65,7 +65,7 @@ const runs = {
     want('no script: the film', await no.page.locator('video').count() === 1 && await no.page.locator('object.sea').count() === 1 && await no.page.locator('.hint').first().isVisible()); await no.browser.close()
     const less = await open([1440, 900], { reducedMotion: 'reduce' }); await visit(less.page); const s = await state(less.page)
     want('less motion: a still, no film', !s.alive && !s.canvas && !less.got.some(x => /webm/.test(x)) && !await moves(less.page, sea)); await less.browser.close()
-    const later = await open([1440, 900]); await visit(later.page); await later.page.emulateMedia({ reducedMotion: 'reduce' }); await later.page.waitForTimeout(500)
+    const later = await open([1440, 900]); await visit(later.page); await later.page.emulateMedia({ reducedMotion: 'reduce' }); await later.page.waitForFunction(() => !document.querySelector('canvas'), null, { timeout: 8000 }).catch(() => {}); await later.page.waitForTimeout(500)
     want('less motion, asked for later', !(await state(later.page)).canvas && !await moves(later.page, sea)); await later.browser.close()
     const lost = await open([1440, 900]); await lost.page.route('**/water.wasm', r => r.abort()); await visit(lost.page); want('the module does not come: the film', film(await state(lost.page))); await lost.browser.close()
     const loader = await open([1440, 900]); await loader.page.route('**/water.js', r => r.abort()); await visit(loader.page); want('the loader does not come: the film', film(await state(loader.page))); await loader.browser.close()

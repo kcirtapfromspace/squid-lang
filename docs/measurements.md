@@ -9,24 +9,29 @@ web pages, and work with time zones and threads.
 
 | | |
 |---|---|
-| Building from nothing | 1.9 s |
-| Binary, with the libcurl and SQLite of the system | 0.4 MB |
-| Replaying recorded traffic | 0.03 s |
-| Memory while serving | 16 MB |
+| Building from nothing, as a release | 0.73 s |
+| Binary, with the libcurl and SQLite of the system | 0.95 MB |
+| Replaying recorded traffic | 0.02 s |
+| Memory while serving | 26 MB |
 
-Requests a second, medians of five rounds:
+Requests a second on 31 December 2026, medians of five rounds of a second, asked by [`evals/load.c`](../evals/load.c):
 
 | | Connections | SQLite of macOS | SQLite from Homebrew |
 |---|---|---|---|
-| Health page | 1 | 70,000 | 70,000 |
-| | 16 | 240,000 | 243,000 |
-| | 64 | 219,000 | 219,000 |
-| List page, 75 kB | 1 | 34,000 | 35,000 |
-| | 16 | 117,000 | 118,000 |
-| | 64 | 129,000 | 130,000 |
-| Page read from the database | 1 | 29,000 | 31,000 |
-| | 16 | 53,000 | 61,000 |
-| | 64 | 55,000 | 62,000 |
+| Health page | 1 | 71,000 | 72,000 |
+| | 16 | 227,000 | 234,000 |
+| | 64 | 237,000 | 237,000 |
+| List page, 75 kB | 1 | 40,000 | 40,000 |
+| | 16 | 107,000 | 102,000 |
+| | 64 | 109,000 | 107,000 |
+| Page read from the database, 5.6 kB | 1 | 23,000 | 26,000 |
+| | 16 | 34,000 | 40,000 |
+| | 64 | 35,000 | 40,000 |
+
+The MacBook was in use, with a browser that took one core. An earlier version of this page had 240,000, 117,000 and 53,000 at 16 connections, from another load program
+and with another page from the database. So the compiler of that day built the service once more, and the two ran in turns: the health and the
+list page came out the same, and the one from the database was 11 % faster with the new one. The binary was 0.44 MB then, and the memory 17 MB: the web server has learned
+TLS, HTTP/2 and HTTP/3 since.
 
 The SQLite that comes with macOS makes two system calls for each row that is looked up, which nothing turns
 off. A Mac that reads a lot can be given another one: `SQUID_CFLAGS="-I…/include -L…/lib"`.

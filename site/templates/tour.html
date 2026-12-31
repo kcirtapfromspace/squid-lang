@@ -88,9 +88,9 @@
 </div>
 </div>
 <div class="wide tabs">
-<input type="radio" name="sure" id="u1" checked><label for="u1">For every input</label>
-<input type="radio" name="sure" id="u2"><label for="u2">For a hundred</label>
-<input type="radio" name="sure" id="u3"><label for="u3">In every order</label>
+<input type="radio" name="sure" id="u1" checked><label for="u1"><span class="broad">For every</span><span class="slim">Every</span> input</label>
+<input type="radio" name="sure" id="u2"><label for="u2"><span class="broad">For a</span><span class="slim">A</span> hundred</label>
+<input type="radio" name="sure" id="u3"><label for="u3"><span class="broad">In every</span><span class="slim">Every</span> order</label>
 <div class="panel p1"><div class="split code-first top-first">
 <pre>{{code:record/search.sq#search}}</pre>
 <div>
@@ -123,7 +123,7 @@
 </div>
 </section>
 <section class="band pearl" id="service">
-<div class="wide split code-first">
+<div class="wide split code-first top-first">
 <pre class="service">{{code:service}}</pre>
 <div>
 <h2><span>A service</span> <span>in one file</span></h2>
@@ -168,7 +168,7 @@
 <h2><span>Where this</span> <span>page's time</span> <span>goes</span></h2>
 </div>
 <div>
-<p>A recorded site build took {{part:flame_seconds}} seconds, and <code>squidc profile site -- build</code> tells where they go. A bar is a function, as wide as its share, and it hangs from the one that called it. Teal is the runtime and the system.</p>
+<p>One Squid program writes this site. In ten recorded builds it worked for {{part:flame_seconds}} seconds on average, and <code>squidc profile site -- build</code> tells where they went. The compiler, which it starts for the parts that run in your browser, is not in the picture. A bar is a function, as wide as its share, and it hangs from the one that called it. Teal is the runtime and the system.</p>
 <p>The profiler comes with the compiler, reads names and lines of your Squid code, and counts memory too.</p>
 </div>
 </div>

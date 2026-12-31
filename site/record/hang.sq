@@ -1,13 +1,14 @@
-//! How long `^(a+)+$` takes on a row of a's with something else at the end.
+//! How long `^(a+)+$` takes on a row of a's with something else at the end. Each time the pattern is new, as it keeps what it learns
+//! from a search, and the next one takes a tenth of the time.
 import "std/regex"
 import "std/time"
 
 fn main() !io !alloc !time !panic -> Result(unit) {
-    let pattern = regex.compile("^(a+)+$")?
     for n in 14..31 {
         let text = "a".repeat(n) + "!"
         let best = 1.0
         for _ in 0..20 {
+            let pattern = regex.compile("^(a+)+$")?
             let start = time.monotonic()
             assert(!pattern.matches(text))
             best = min(best, time.monotonic() - start)

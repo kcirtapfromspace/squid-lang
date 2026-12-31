@@ -62,17 +62,20 @@ fn thousands(n: f64) !alloc -> str {
     if s.len() > 3 { "${s[..s.len() - 3]},${s[s.len() - 3..]}" } else { s }
 }
 
-fn row(name: str, value: f64, each: f64, most: f64, shown: str) !alloc -> str {
-    "<h3>${name}</h3><p class=\"row\"><span class=\"track\">${pictures.bar(value, each, most, "squid")}<em>${shown}</em></span></p>\n"
+fn row(name: str, bars: str, shown: str) !alloc -> str { "<div><h3>${name}</h3><p class=\"row\"><span class=\"track\">${bars}<em>${shown}</em></span></p></div>\n" }
+
+/// Answers a second, with the longest bar as wide as there is room. On a small screen a cell stands for four times as many.
+fn rate(name: str, value: f64) !alloc -> str {
+    let most = 227000.0
+    row(name, pictures.bar(value, 1000.0, most, "squid broad") + pictures.bar(value, 4000.0, most, "squid slim"), thousands(value))
 }
 
-fn requests() !alloc -> str {
-    let most = 240000.0
-    row("A health page", 240000.0, 1000.0, most, "240,000") + row("A list page of 75 kB", 117000.0, 1000.0, most, "117,000") + row("A page read from the database", 53000.0, 1000.0, most, "53,000")
-}
+/// Measured on 2026-12-31 with evals/load.c; docs/measurements.md has the rest.
+fn requests() !alloc -> str { rate("A health page", 227000.0) + rate("A list page of 75 kB", 107000.0) + rate("A page read from the database", 34000.0) }
 
 fn building() !alloc -> str {
-    row("Building it from nothing", 1.9, 0.05, 1.9, "1.9 s") + row("The program", 0.4, 0.02, 0.76, "0.4 MB") + row("Memory while it serves", 16.0, 0.5, 19.0, "16 MB")
+    row("Building it from nothing", pictures.bar(0.73, 0.02, 0.73, "squid"), "0.7 s") + row("The program", pictures.bar(0.95, 0.02, 0.95, "squid"), "0.9 MB")
+        + row("Memory while it serves", pictures.bar(26.0, 0.5, 26.0, "squid"), "26 MB")
 }
 
 fn glyphs() !alloc -> str {

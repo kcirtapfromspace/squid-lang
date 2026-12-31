@@ -20507,3 +20507,14 @@ once, and the next one is served. Without the changes each of the three parts fa
 **Afterwards, at GitHub.** The new test failed on one of the machines, `ubuntu-latest` with the first compiler: the server had said goodbye in the middle. That server waits for a second and no longer, and when a packet of the handshake is lost, the
 next one comes after exactly a second. Codex had said so in its first review ("prolonged recovery under load can fail independently of listener survival"), and it was not worked in, although the round says that all five were. Now the server of this test is
 patient. A second weakness showed on a Linux that was given one and a half cores: the test counted calls, and one call of `sendmmsg` takes many packets, so that sometimes none was turned down. Now it counts packets. The server itself is as it was.
+
+## Round 31: polish of the site, 2026-12-31
+
+All recordings on the site were made again. The regex race now compiles its pattern in each round, since the old recording showed only repeats
+near the resolution of the clock. The service was measured anew with `evals/load.c`, a small load program that stays in the repository; the build
+of 29 December, measured beside today's in turns, answers the health and list page equally fast and the page from the database 11 % slower. The binary grew from
+0.44 to 0.95 MB and the memory from 17 to 26 MB with TLS, HTTP/2 and HTTP/3. Phones get bars with larger cells, tabs in one row, and code that fades where it goes on.
+
+Codex reviewed the change and found six points, all of them taken: the load program counted answers that came after the end and gave up on a partial `send`,
+and took any duration; the hash captions grouped digits for seven-digit sizes only (`1,148,6323`); on phones the bars no longer said "a second"; and the
+profile is an average of ten builds, not one. The browser test for reduced motion waited half a second for the canvas to go; it now waits for the event.
