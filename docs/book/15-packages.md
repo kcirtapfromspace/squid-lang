@@ -199,3 +199,28 @@ print the answer. The C `main` starts the runtime, sets up constants, calls your
 exit code back through the runtime.
 
 See [memory safety](../safety.md).
+
+## Moving to the next 0.x release
+
+Starting with 0.2.0, we keep the whole programs from each guide and book, the examples,
+the sample packages and the language tests that have expected output. Each new compiler
+has to accept them, either as written or after `squidc fix`. Try that command on a copy
+and read the changes before you keep them.
+
+[tests/kept.py](../../tests/kept.py) runs those checks. It compares the answers printed
+in the book and the tests, including the errors and traps they show. It checks the examples
+and runs their tests. That covers the `squid.toml` files we ship with them. A server example
+needn't start up and serve the same pages unless its tests ask it to.
+
+The test also compares what `squidc doc` says about each public library name. New names
+can appear and a function can need fewer effects. An old name, parameter or field default
+can't quietly change. Only behaviour exercised by the programs is checked.
+
+The language tests keep their exit codes. The book checks success or failure. Other messages,
+the shape of `--json`, other uses of `squid.toml`, tool exit codes and speed can change.
+Your own programs may use combinations we haven't tested.
+
+There is no fixed number of releases after which we drop an old spelling. We test every
+kept release. For an exception, look for `broken.md` in [your version's folder](../../tests/kept/).
+It names the program or library item and tells you what to change. The test rejects an
+exception once the old way works again.

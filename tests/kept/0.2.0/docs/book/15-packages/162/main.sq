@@ -1,0 +1,5 @@
+extern fn abs(n: i32) !ffi -> i32 from "c"
+
+pub trusted fn distance(change: i16) -> i32 { abs(change.to_i32()) }
+
+fn main() !io { print(distance(-7)) }

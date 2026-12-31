@@ -1,0 +1,10 @@
+fn main() !io !alloc {
+    let log = "WARN ERROR WARN INFO ERROR WARN"
+    let counts: HashMap(str, i64) = HashMap.new()
+    for word in log.words() {
+        counts[word] = (counts.get(word) ?? 0) + 1
+    }
+    for level, n in counts {
+        print("${level}: ${n}")
+    }
+}

@@ -1,0 +1,11 @@
+// A constant whose value comes from a function needs what the contracts of that function read.
+const FIRST = get()
+const SECOND = give()
+
+fn get() -> i64 requires LAST == 7 { 42 }
+
+fn give() -> i64 ensures result == LAST { 7 }
+
+const LAST = 7
+
+fn main() !io { print(FIRST + SECOND) }

@@ -1,0 +1,12 @@
+import "std/task"
+
+fn main() !io !alloc !thread {
+    let readings = [24, 19, 27, 21, 25]
+    let job = task.spawn(|| {
+        let copy = readings
+        copy.sort()
+        copy[copy.len() / 2]
+    })
+    readings.push(30)
+    print("median ${job.join()}, readings ${readings.len()}")
+}

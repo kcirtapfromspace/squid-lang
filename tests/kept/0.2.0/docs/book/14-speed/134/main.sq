@@ -1,0 +1,7 @@
+fn main() !alloc !io {
+    let readings = [18]
+    readings.reserve(3)
+    print(readings.len())
+    for n in 19..22 { readings.push(n) }
+    print(readings)
+}

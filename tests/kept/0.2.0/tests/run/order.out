@@ -1,0 +1,28 @@
+say a
+say b
+say c
+abc
+1 2 2
+[3, 3, 4, 4]
+["one", "two", "one", "twoone"]
+done 2
+.ok("kept 1!")
+done 2
+.err(kept 2!)
+done 2
+.ok("four")
+done 2
+.ok("four")
+done 2
+.ok("kept 5")
+heylong helloinnerouter
+["x", "x", "y", "z"]
+Box { v: ["qq", "qq"] }
+{"k": Box { v: ["3", "qq", "new"] }} Box { v: ["qq", "qq"] }
+[10, 20, 30]
+say late
+late
+say default
+default
+have
+true false

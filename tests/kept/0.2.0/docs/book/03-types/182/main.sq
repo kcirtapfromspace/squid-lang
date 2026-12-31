@@ -1,0 +1,23 @@
+enum Tree(T) {
+    leaf
+    node(Tree(T), T, Tree(T))
+}
+
+fn count<T>(t: Tree(T)) -> i64 {
+    match t {
+        .leaf => 0
+        .node(left, _, right) => 1 + count(left) + count(right)
+    }
+}
+
+fn sum(t: Tree(i64)) -> i64 {
+    match t {
+        .leaf => 0
+        .node(left, value, right) => sum(left) + value + sum(right)
+    }
+}
+
+fn main() !io !alloc {
+    let tree = Tree.node(.node(.leaf, 4, .leaf), 7, .node(.leaf, 9, .leaf))
+    print("${count(tree)} nodes, sum ${sum(tree)}")
+}

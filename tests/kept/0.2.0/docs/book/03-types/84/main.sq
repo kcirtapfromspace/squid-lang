@@ -1,0 +1,13 @@
+// error
+enum Status { pending, shipped, cancelled }
+
+fn label(s: Status) -> str {
+    match s {
+        .pending => "waiting"
+        .shipped => "on the way"
+    }
+}
+
+fn main() !io {
+    print(label(.pending))
+}

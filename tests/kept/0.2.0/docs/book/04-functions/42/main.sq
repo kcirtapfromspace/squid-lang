@@ -1,0 +1,18 @@
+struct Thermostat {
+    target: f64 = 20.0
+    current: f64 = 20.0
+}
+
+fn Thermostat.cold_room() -> Thermostat { Thermostat { target: 21.0, current: 16.5 } }
+
+fn Thermostat.step(mut self: Thermostat, delta: f64) { self.current += delta }
+
+fn Thermostat.summary(self: Thermostat) !alloc -> str {
+    "${self.current.to_fixed(1)} C -> ${self.target.to_fixed(1)} C"
+}
+
+fn main() !io !alloc {
+    let room = Thermostat.cold_room()
+    room.step(2.5)
+    print(room.summary())
+}

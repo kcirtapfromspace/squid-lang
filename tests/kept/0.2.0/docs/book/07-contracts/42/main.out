@@ -1,0 +1,4 @@
+main.sq:3:14: trap: a `requires` contract is broken
+  in middle
+  from summary
+  from main

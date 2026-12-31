@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # release.sh needs the earlier tags
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0

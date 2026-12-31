@@ -1,0 +1,13 @@
+fn half(n: i64) !alloc -> Result(i64) {
+    if n % 2 != 0 { return .err(error("${n} is odd")) }
+    .ok(n / 2)
+}
+
+fn main() !io !alloc {
+    for n in [10, 7] {
+        match half(n) {
+            .ok(h) => print("half of ${n} is ${h}")
+            .err(e) => print("no half: ${e}")
+        }
+    }
+}

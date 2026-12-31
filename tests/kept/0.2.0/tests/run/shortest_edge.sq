@@ -1,0 +1,3 @@
+fn main() !io {
+    for bits in 1..4 { print(f64.from_bits(bits.to_u64())) }
+}

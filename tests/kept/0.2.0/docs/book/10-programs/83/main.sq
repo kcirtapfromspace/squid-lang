@@ -1,0 +1,15 @@
+import "std/fs"
+import "std/path"
+
+fn main() !io !fs !alloc -> Result(unit) {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let nested = path.join(dir, "reports/2026")
+    fs.make_dir(nested)?
+    let report = path.join(nested, "sales.csv")
+    fs.write_text(report, "item,qty\nbolt,40\n")?
+    let name = path.name(report)
+    let ext = path.extension(report) ?? ""
+    print("${name} (${ext}) files=${fs.walk(dir)?}")
+    .ok
+}

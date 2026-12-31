@@ -1,0 +1,20 @@
+/// The middle one of an odd number of readings.
+fn middle(xs: Vec(f64)) !alloc -> f64
+    requires xs.len() % 2 == 1
+{
+    let sorted = xs
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+/// The first word, without the spaces around it.
+fn command(line: str) !alloc -> str
+    ensures !result.contains(" ")
+{
+    line.words().first() ?? ""
+}
+
+fn main() !io !alloc {
+    print(middle([21.5, 19.0, 20.5]))
+    print(command("  push origin main"))
+}

@@ -1,0 +1,27 @@
+// Contracts with braces of their own keep their place when the file is formatted.
+fn first(x: Option(i64)) -> i64
+    ensures match x { .some(i) => result == i, .none => true }
+    proved
+{
+    x ?? 0
+}
+
+fn second(x: i64) -> i64
+    requires if x > 0 { true } else { x == 0 }
+    ensures result >= 0
+    proved
+{
+    let invariant = x
+    while invariant > 0
+        invariant match .some(x) { .some(y) => y >= 0, .none => true }
+        invariant if x > 0 { true } else { x == 0 }
+        invariant invariant >= 0
+    {
+        invariant -= 1
+    }
+    invariant += 1
+    if x > 3 { return invariant }
+    invariant
+}
+
+fn main() !io { print(first(.some(3)) + second(2)) }

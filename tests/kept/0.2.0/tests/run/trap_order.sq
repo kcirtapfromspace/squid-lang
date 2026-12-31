@@ -1,0 +1,13 @@
+// What stands first happens first, and so does its trap.
+fn say(x: Vec(i64)) !io -> Vec(i64) {
+    print(x)
+    x
+}
+
+struct Holder { rows: Vec(Vec(i64)) }
+
+fn main() !io !alloc {
+    let h = Holder { rows: [[1], [2]] }
+    print(h.rows[1] == say([2]))
+    print(h.rows[2] == say([3]))
+}

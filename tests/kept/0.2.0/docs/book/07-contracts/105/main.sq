@@ -1,0 +1,10 @@
+/// The share of `part` in `whole`, in percent.
+fn percent(part: i64, whole: i64) -> i64
+    requires 0 <= part && part <= whole
+    ensures 0 <= result
+{
+    if whole == 0 { return 0 }
+    part * 100 / whole
+}
+
+fn main() !io { print(percent(1, 3)) }

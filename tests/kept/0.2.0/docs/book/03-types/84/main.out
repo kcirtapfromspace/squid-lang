@@ -1,0 +1,4 @@
+main.sq:5:5: error: `.cancelled` is not covered; add an arm for it, or `_ => ...` [PAT_NOT_EXHAUSTIVE]
+    5 |     match s {
+      |     ^^^^^
+1 error

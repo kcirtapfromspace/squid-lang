@@ -1,0 +1,72 @@
+// Results, `?`, `defer`, `let else`.
+enum ReadError { missing(str), empty }
+enum AppError { read(ReadError), number(str) }
+
+fn read(name: str) !alloc -> Result(str, ReadError) {
+    if name == "gone" { return .err(.missing(name)) }
+    if name == "blank" { return .err(.empty) }
+    .ok("  42 ${name.len()} ")
+}
+
+fn parse(name: str) !alloc -> Result(i64, AppError) {
+    let text = read(name)?
+    let first = text.words()[0]
+    let n = first.to_i64().ok_or(AppError.number(first))?
+    if name == "nan" { return .err(.number("nan")) }
+    .ok(n)
+}
+
+fn plain(name: str) !alloc -> Result(i64) {
+    let n = parse(name)?
+    if n > 100 { return .err(error("too big")) }
+    .ok(n + 1)
+}
+
+fn first_word(s: str) !alloc -> Option(str) {
+    let w = s.words().first()?
+    .some(w.upper())
+}
+
+fn noisy(n: i64) !io !alloc -> i64 {
+    defer print("leaving ${n}")
+    defer print("first")
+    if n > 5 { return n * 2 }
+    for i in 0..3 {
+        defer print("round ${i}")
+        if i == 1 { break }
+    }
+    n
+}
+
+fn label(o: Option(i64)) !alloc -> str {
+    let .some(n) = o else { return "nothing" }
+    "number ${n}"
+}
+
+fn main() !io !alloc !panic -> Result(unit) {
+    for name in ["ok", "gone", "blank", "nan"] {
+        match parse(name) {
+            .ok(n) => print("ok ${n}")
+            .err(.read(.missing(what))) => print("missing ${what}")
+            .err(.read(.empty)) => print("empty")
+            .err(e) => print("other: ${e}")
+        }
+    }
+    print(plain("gone"))
+    print(plain("ok").context("adding"))
+    print("${first_word(" hi there ")} ${first_word("  ")}")
+    print(noisy(7))
+    print(noisy(1))
+    print(label(.some(3)) + ", " + label(.none))
+    print(plain("x").unwrap())
+    let a: Option(i64) = .none
+    print(a ?? 5)
+    print("12x".to_i64() ?? "13".to_i64() ?? 0)
+    if let .some(x) = "8".to_i64() && x > 5 && let .some(y) = "9".to_i64() { print(x + y) }
+    let list = [1, 2, 3]
+    while let .some(x) = list.pop() && x > 1 { print(x) }
+    print(list)
+    let _ = plain("gone")?
+    print("not reached")
+    .ok
+}

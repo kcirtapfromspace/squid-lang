@@ -1,0 +1,6 @@
+1
+2
+3
+main.sq:4:27: trap: index 3 is out of range; the length is 3
+  in show
+  from main

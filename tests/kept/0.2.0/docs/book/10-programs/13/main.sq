@@ -1,0 +1,15 @@
+import "std/cli"
+
+fn main() !io !alloc -> Result(unit) {
+    let parser = cli.Parser {
+        usage: "tail [options] FILE"
+        options: [
+            cli.Arg { name: "lines", short: "n", value: "COUNT", help: "Lines to show" },
+            cli.Arg { name: "quiet", short: "q", help: "Hide file headers" },
+        ]
+    }
+    let args = parser.parse(["-n", "5", "--quiet", "server.log"])?
+    let lines = args.options.get("lines") ?? "10"
+    print("lines=${lines} quiet=${args.options.contains("quiet")} files=${args.positionals}")
+    .ok
+}

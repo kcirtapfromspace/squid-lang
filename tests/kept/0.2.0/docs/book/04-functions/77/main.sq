@@ -1,0 +1,17 @@
+fn positive_only(xs: Vec(f64)) !alloc -> Vec(f64) {
+    xs.filter(|x| x > 0.0)
+}
+
+fn cap_high(mut xs: Vec(f64), limit: f64) !alloc {
+    for i in 0..xs.len() {
+        if xs[i] > limit { xs[i] = limit }
+    }
+}
+
+fn main() !io !alloc {
+    let raw = [-2.0, 14.0, 48.0, 22.0]
+    let clean = positive_only(raw)
+    cap_high(mut clean, 30.0)
+    print("raw:   ${raw}")
+    print("clean: ${clean}")
+}

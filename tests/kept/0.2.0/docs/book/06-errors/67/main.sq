@@ -1,0 +1,23 @@
+import "std/fs"
+
+enum LoadError {
+    file(fs.FsError)
+    line(i64)
+}
+
+fn load(path: str) !fs !alloc -> Result(Vec(i64), LoadError) {
+    let out: Vec(i64) = []
+    for i, line in fs.read_text(path)?.lines() {
+        let .some(n) = line.to_i64() else { return .err(.line(i + 1)) }
+        out.push(n)
+    }
+    .ok(out)
+}
+
+fn main() !io !fs !alloc {
+    match load("numbers.txt") {
+        .ok(xs) => print("${xs.len()} numbers")
+        .err(.file(_)) => print("there are no numbers yet")
+        .err(.line(n)) => print("line ${n} is not a number")
+    }
+}
