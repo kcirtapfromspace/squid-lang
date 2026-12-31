@@ -20590,3 +20590,8 @@ The test turns the large pages off, as it is about our store: 16 MB before, 2.2 
 And I had put the pages of 2 MB down to glibc 2.43 on ARM as such, while its manual gives 0 as the default. What is known: on Ubuntu 26.04 for ARM the setting reads 0, and setting it to 0 takes 48 threads from 96 MB to 2. Why unset is not the same as 0 there, we have not found out.
 
 **Measured again on the last state**: six runs held 16.1 to 16.8 MB, so the pages say 17 and not 16. Built from another folder, the program is 0.64 MB: the places in the source then carry their whole path.
+
+**GitHub was red on Linux, and rightly so.** With `--sanitize`, Clang could not build any program that has a place in its source: "Undefined temporary symbol .LS0.4349…". For ELF, its address sanitizer puts each constant into a group, and names the group after the constant.
+A name that begins with `.L` is one that the assembler keeps to itself, so it finds no such group. `SQ_NAMELESS` does nothing now with `--sanitize` and `--sanitize=thread`, or when Clang says that it has one of the two; without them, sizes stay as they were. I had looked at Linux before the push, but with the `cc` of the container, which is GCC, while GitHub takes Clang.
+From now on the look at Linux sets `SQUID_CC=clang`, and has a run with `--sanitize` in it.
+Codex read the repair and found nothing in release builds: each part of a program has its own copy of the places. My first words here about the cause were not exact, and are put right above.

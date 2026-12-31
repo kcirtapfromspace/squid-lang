@@ -284,7 +284,15 @@ typedef struct {
     const char *fn;
 } SqSite;
 /// For the many places of a program: their names stay out of its table of symbols.
-#ifdef __APPLE__
+/// The sanitizers need the names: Clang makes others of them for ELF, which the assembler then does not find.
+#ifdef __has_feature
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SQ_NAMED
+#endif
+#endif
+#if defined(SQ_NAMED) || defined(SQ_LEAKS) || defined(SQ_TSAN)
+#define SQ_NAMELESS(name)
+#elif defined(__APPLE__)
 #define SQ_NAMELESS(name) __asm__("l_" name)
 #elif defined(__ELF__)
 #define SQ_NAMELESS(name) __asm__(".L" name)
