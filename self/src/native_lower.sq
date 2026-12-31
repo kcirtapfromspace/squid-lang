@@ -63,6 +63,7 @@ enum Way {
     /// Those around `main` that the runner sees to.
     around
     finish
+    flush
     say
 }
 
@@ -114,7 +115,10 @@ struct Lower {
     cold: i64 = 0
     labels: Vec(i64) = []
     loops: Vec(Loop) = []
+    /// What points at the room for a struct that it gives.
     result: i64 = -1
+    /// It is C's `main`, of which only the middle is wanted.
+    is_main: bool = false
 }
 
 const NAMES = ["?", "?", "?", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]
@@ -460,12 +464,13 @@ fn Lower.func(mut self, at: i64) !alloc !panic {
     self.labels = Vec.filled(f.labels, -1)
     self.loops = []
     self.result = -1
+    self.is_main = at == self.m.main
     self.now = self.block()
     self.begun[0] = true
     let s = self.u.sigs[f.sig]
     let params: Vec(ir.Pass) = []
     let result: ir.Take = .nothing
-    if at != self.m.main {
+    if !self.is_main {
         for i, p in s.params { params.push(self.param(i, p)) }
         result = self.taker(s.result, .nowhere)
         if let .memory(r) = result { self.result = r }
@@ -730,7 +735,7 @@ fn Lower.give(mut self, n: i64) !alloc !panic {
     if !self.u.is_wide(ty) {
         let r = self.value(n, -1)
         if self.now < 0 { return }
-        return self.end(.give(if self.result < 0 && self.f.name == "main" { .word(r) } else { self.pass(r, ty) }))
+        return self.end(.give(if self.is_main { .word(r) } else { self.pass(r, ty) }))
     }
     let size = self.u.sizes[ty]
     if size > 16 {
@@ -1470,9 +1475,8 @@ fn Lower.call(mut self, n: i64, room: Spot, to: i64) !alloc !panic -> Spot {
     let ty = self.f.nodes[n].ty
     match self.f.nodes[n].kind {
         .call(f, from, count) => {
-            let main = self.result < 0 && self.f.name == "main"
             // The runner does it before `main` starts.
-            if main && f == self.m.init { return .nowhere }
+            if self.is_main && f == self.m.init { return .nowhere }
             self.do_call(.target(.func(f)), from, count, ty, room, to, self.u.sigs[self.u.funcs[f].sig].never, self.facts[f].keeps)
         }
         .call_at(p, from, count) => {
@@ -1544,6 +1548,11 @@ fn Lower.do_call(mut self, callee: Callee, from: i64, count: i64, ty: i64, room:
         if more && self.home[r] { r = self.held(r) }
         passes.push(self.pass(r, t))
     }
+    // Between the program's own functions a struct goes as whole words. C may want its floats elsewhere.
+    if let .target(.runtime(i)) = callee {
+        for j in 0..count { self.runtimes(self.f.nodes[self.f.list[from + j]].ty, i) }
+        self.runtimes(ty, i)
+    }
     for x in lent { self.store(.slot(x.slot, 0), x.ty, x.reg) }
     let result = self.taker(ty, room)
     if to >= 0 { result = match result { .word(_) => .word(to), .small(_, m) => .small(to, m), .real(_) => .real(to), r => r } }
@@ -1558,6 +1567,11 @@ fn Lower.do_call(mut self, callee: Callee, from: i64, count: i64, ty: i64, room:
         .pair(a, b) => .words(a, b, 0, self.u.sizes[ty])
         .memory(_) => room
     }
+}
+
+/// Refuses a struct of the program for a function in C.
+fn Lower.runtimes(mut self, ty: i64, i: i64) !alloc {
+    if let .record(r) = self.u.types[ty] { if !self.u.records[r].outside { self.refuse("a struct of the program for `${self.m.imports[i]}`") } }
 }
 
 // ---- the runtime's short functions
@@ -1608,7 +1622,8 @@ fn known_way(name: str) -> Option(Way) {
         "sq_map_key" => .some(.map_key)
         "sq_map_value" => .some(.map_value)
         "sqx_f64_to_bits" | "sqx_f64_from_bits" => .some(.same_bits)
-        "sq_confine" | "sq_start" | "sq_leaks_from_here" | "fflush" => .some(.around)
+        "sq_confine" | "sq_start" | "sq_leaks_from_here" => .some(.around)
+        "fflush" => .some(.flush)
         "sq_finish" => .some(.finish)
         "fprintf" => .some(.say)
         _ => {
@@ -2199,12 +2214,19 @@ fn Lower.known(mut self, w: Way, o: i64, args: Vec(i64), to: i64) !alloc !panic 
             self.put(.bits(d, v))
             d
         }
-        .around | .finish | .say => {
-            if self.result >= 0 || self.f.name != "main" {
+        .around | .finish | .flush | .say => {
+            if !self.is_main {
                 self.refuse("`${self.u.outside[o].name}` outside of `main`")
                 return self.dest(to, k.I64)
             }
             if w == .finish { return self.value(args[0], to) }
+            if w == .flush {
+                // `fflush(stdout)`: `stdout` is no variable with a name that holds everywhere.
+                let zero = self.int(0, -1)
+                let f = self.named("sq_flush")
+                let r = self.reg(.word)
+                self.put(.call(.runtime(f), [.small(zero, .i32)], .small(r, .i32)))
+            }
             if w == .say {
                 if args.len() != 4 {
                     self.refuse("another list of arguments than that of the error in `main`")
