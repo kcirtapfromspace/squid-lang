@@ -247,7 +247,8 @@ def handshakes(root, port, p):
             else: context.set_alpn_protocols(wrong["alpn"])
             context.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5), server_hostname="server.test").close()
         except ssl.SSLError as e:
-            assert "ALERT" in str(e), e
+            # An older OpenSSL on the client's side has no name for "no application protocol".
+            assert "ALERT" in str(e) or ("alpn" in wrong and e.reason is None and "unknown error" in str(e)), e
         else:
             raise AssertionError(wrong)
     # Something else than TLS, in one piece and in single bytes, and a client that says nothing or stops in the middle.

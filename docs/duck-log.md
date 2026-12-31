@@ -20129,6 +20129,9 @@ What the coordinator did:
 - `tests/native_machine.py` did not know of `_h2.c` and failed, as it had with the debugger's file.
 - `tests/ws.py` failed once under load: "a Close behind a blocked message" took 15.7 s where the test wanted less than 13. The program was right. Its ten seconds count from the last byte that moved, and a Mac takes more bytes for a reader that
   never reads: measured on 120 connections, after 5.0 s and 10.5 s, or one packet after 5.3 s if the buffer cannot grow. The test has such a buffer now, and allows for that packet.
+- On Linux with Clang, a server built with `--sanitize` died at the first request over HTTP/2 or HTTP/3: the sanitizer for calls saw `void *` where the function has a pointer to its state. Seen on Ubuntu 24.04 (Clang 18) and on Debian 13, although
+  the account below calls Debian green. Without the sanitizer it worked, and nothing was wrong with the call itself. The check is off for the eight functions that make it.
+- Ubuntu 24.04 has OpenSSL 3.0, so there is no HTTP/3 there and its suite says so. As a client it has no name for the alert "no application protocol"; the test accepts that.
 
 The agent's account:
 

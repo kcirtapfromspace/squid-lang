@@ -45,22 +45,30 @@ struct HttpMux {
 #define MUX_QUICK 1e-4
 enum { MUX_READ = 65536, MUX_ROUNDS = 16, MUX_FULL = 65536, MUX_TOO_MUCH = 1 << 22 };
 
+// Squid's functions take a pointer to the state, whose type has no name here. As `void *` it is passed the same way,
+// but the sanitizer for calls compares the letters. It is off for these few, and for nothing else.
+#ifdef __clang__
+#define MUX_CALLER __attribute__((no_sanitize("function")))
+#else
+#define MUX_CALLER
+#endif
 #define MUX_CALL(name, result, ...) ((result (*)(SqEnv *, void *, __VA_ARGS__))m->calls->name.fn)
-static void mux_start(HttpMux *m, int64_t now) {
+MUX_CALLER static void mux_start(HttpMux *m, int64_t now) {
     // It calculates with the limit, and "as much as there is" would be too much for that.
     const int64_t most = m->s->limit < (int64_t)1 << 53 ? m->s->limit : (int64_t)1 << 53;
     MUX_CALL(start, void, int64_t, int64_t, int64_t, SqVec **)(m->calls->start.env, m->state, most, m->s->idle, now, &m->out);
 }
-static int64_t mux_feed(HttpMux *m, SqVec *data, int64_t now, int64_t *asks) { return MUX_CALL(feed, int64_t, SqVec *, int64_t, int64_t *, SqVec **)(m->calls->feed.env, m->state, data, now, asks, &m->out); }
-static int64_t mux_next(HttpMux *m, HttpRequest *q) { return MUX_CALL(next, int64_t, SqStr *, SqStr *, SqVec **, SqVec **)(m->calls->next.env, m->state, &q->method, &q->target, &q->fields, &q->body); }
-static bool mux_reply(HttpMux *m, int64_t id, int64_t status, SqStr date, SqStr lines, SqVec *body, bool writer) {
+MUX_CALLER static int64_t mux_feed(HttpMux *m, SqVec *data, int64_t now, int64_t *asks) { return MUX_CALL(feed, int64_t, SqVec *, int64_t, int64_t *, SqVec **)(m->calls->feed.env, m->state, data, now, asks, &m->out); }
+MUX_CALLER static int64_t mux_next(HttpMux *m, HttpRequest *q) { return MUX_CALL(next, int64_t, SqStr *, SqStr *, SqVec **, SqVec **)(m->calls->next.env, m->state, &q->method, &q->target, &q->fields, &q->body); }
+MUX_CALLER static bool mux_reply(HttpMux *m, int64_t id, int64_t status, SqStr date, SqStr lines, SqVec *body, bool writer) {
     return MUX_CALL(reply, bool, int64_t, int64_t, SqStr, SqStr, SqVec *, bool, int64_t, SqVec **)(m->calls->reply.env, m->state, id, status, date, lines, body, writer, http_now(), &m->out);
 }
-static void mux_pull(HttpMux *m) { MUX_CALL(pull, void, int64_t, int64_t, SqVec **)(m->calls->pull.env, m->state, MUX_FULL, http_now(), &m->out); }
-static int64_t mux_write(HttpMux *m, int64_t id, SqVec *piece, bool ends) { return MUX_CALL(write, int64_t, int64_t, SqVec *, bool, int64_t, SqVec **)(m->calls->write.env, m->state, id, piece, ends, http_now(), &m->out); }
-static void mux_abandon(HttpMux *m, int64_t id) { MUX_CALL(abandon, void, int64_t, SqVec **)(m->calls->abandon.env, m->state, id, &m->out); }
-static int64_t mux_tick(HttpMux *m, bool stop, int64_t now) { return MUX_CALL(tick, int64_t, bool, int64_t, SqVec **)(m->calls->tick.env, m->state, stop, now, &m->out); }
+MUX_CALLER static void mux_pull(HttpMux *m) { MUX_CALL(pull, void, int64_t, int64_t, SqVec **)(m->calls->pull.env, m->state, MUX_FULL, http_now(), &m->out); }
+MUX_CALLER static int64_t mux_write(HttpMux *m, int64_t id, SqVec *piece, bool ends) { return MUX_CALL(write, int64_t, int64_t, SqVec *, bool, int64_t, SqVec **)(m->calls->write.env, m->state, id, piece, ends, http_now(), &m->out); }
+MUX_CALLER static void mux_abandon(HttpMux *m, int64_t id) { MUX_CALL(abandon, void, int64_t, SqVec **)(m->calls->abandon.env, m->state, id, &m->out); }
+MUX_CALLER static int64_t mux_tick(HttpMux *m, bool stop, int64_t now) { return MUX_CALL(tick, int64_t, bool, int64_t, SqVec **)(m->calls->tick.env, m->state, stop, now, &m->out); }
 #undef MUX_CALL
+#undef MUX_CALLER
 
 static void mux_drop(SqHandle *h) {
     HttpMux *m = (void *)h;
