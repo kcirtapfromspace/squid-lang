@@ -684,7 +684,14 @@ __attribute__((used, section("__DATA,__interpose"))) static struct { const void 
 int bind(int fd, const struct sockaddr *a, socklen_t l) { return used(fd) ? -1 : REAL(bind)(fd, a, l); }
 ssize_t sendto(int fd, const void *b, size_t n, int f, const struct sockaddr *a, socklen_t l) { return full(fd) ? -1 : REAL(sendto)(fd, b, n, f, a, l); }
 ssize_t sendmsg(int fd, const struct msghdr *m, int f) { return full(fd) ? -1 : REAL(sendmsg)(fd, m, f); }
-int sendmmsg(int fd, struct mmsghdr *m, unsigned n, int f) { return full(fd) ? -1 : REAL(sendmmsg)(fd, m, n, f); }
+int sendmmsg(int fd, struct mmsghdr *m, unsigned n, int f) {
+    // Those before the one without room go. The next call begins with that one.
+    unsigned good = every && packets(fd) ? every - 1 - calls % every : n;
+    if (!good) return full(fd), -1;
+    int sent = REAL(sendmmsg)(fd, m, good < n ? good : n, f);
+    if (every && sent > 0) calls += sent;
+    return sent;
+}
 int gettimeofday(struct timeval *restrict t, void *restrict z) { return earlier(t, REAL(gettimeofday)(t, z)); }
 #endif
 """
@@ -704,7 +711,8 @@ def worse(binary, root):
         old = dict(os.environ)
         os.environ.update({"DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD": str(root / "worse.so"), "WORSE_FULL": str(full), "WORSE_BACK": str(back), "WORSE_TAKEN": str(taken), "WORSE_NOTE": str(note)})
         try:
-            with https.running(binary, 4, root) as (_, port):
+            # It is patient: when a packet of the handshake is lost, the next one comes after a second.
+            with https.running(binary, 4, root, "-") as (_, port):
                 os.environ.clear()
                 os.environ.update(old)
                 result = use(port)
@@ -717,6 +725,7 @@ def worse(binary, root):
         with Client(port) as c:
             assert c.get(path)[2] == what
             assert c.get("/echo", "POST", body=body)[2] == body
+            c.close()  # Otherwise the server waits for it when it stops.
 
     for every in 1000, 97, 11:
         assert under(lambda port: [whole(port, *(() if every > 11 else ("/pieces", PIECES))) for _ in range(3)], full=every)[1] > 0

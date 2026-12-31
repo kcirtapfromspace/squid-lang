@@ -20503,3 +20503,7 @@ Codex looked a second time, at all of it, and found five more:
 The test `worse` turns down one packet of 1,000, of 97 and of 11, then the first three ports, and turns the clock back. On macOS everything arrives. On Linux (Ubuntu 26.04, OpenSSL 3.5.5) most connections end over the clock, each client is told why at
 once, and the next one is served. Without the changes each of the three parts fails on Linux, and the first and the last do on macOS, where the second was tried in its older form. `http3.py`, complete, six times on macOS, three at a time beside `https`,
 `http2`, `ws`, `tls` and `postgres`: all passed, where three of six had failed. That was before the last five points. No release has HTTP/3 yet, and the website does not use it.
+
+**Afterwards, at GitHub.** The new test failed on one of the machines, `ubuntu-latest` with the first compiler: the server had said goodbye in the middle. That server waits for a second and no longer, and when a packet of the handshake is lost, the
+next one comes after exactly a second. Codex had said so in its first review ("prolonged recovery under load can fail independently of listener survival"), and it was not worked in, although the round says that all five were. Now the server of this test is
+patient. A second weakness showed on a Linux that was given one and a half cores: the test counted calls, and one call of `sendmmsg` takes many packets, so that sometimes none was turned down. Now it counts packets. The server itself is as it was.
