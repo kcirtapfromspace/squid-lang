@@ -31,7 +31,7 @@ import "./native_read" as k
 
 fn main() !env !fs !io !alloc !panic !proc {
     let args = env.args()
-    if args[0] == "runtime" { return print(k.RUNTIME + k.arithmetic()) }
+    if args[0] == "runtime" { return print(k.runtime()) }
     let text = fs.read_text(args[1]).unwrap()
     let at = text.find("\n// types\n").unwrap()
     let u = k.read(text[at..])
@@ -69,7 +69,7 @@ def build_tool():
     folder.mkdir(parents=True, exist_ok=True)
     (WORK / ".gitignore").write_text("*\n")
     for p in (ROOT / "self/src").glob("native_*.sq"):
-        if p.name in ("native_ir.sq", "native_read.sq", "native_print.sq", "native_lower.sq", "native_check.sq"):
+        if p.name in ("native_ir.sq", "native_protos.sq", "native_read.sq", "native_print.sq", "native_lower.sq", "native_check.sq"):
             shutil.copy(p, folder / p.name)
     (folder / "main.sq").write_text(DRIVER)
     p = run(REAL, "build", folder / "main.sq", "-o", TOOL, env=dict(os.environ, SQUID_CACHE=str(WORK / "cache")))
@@ -422,11 +422,15 @@ def three_ways(name, text, folder):
 
 def layouts(jobs):
     """Whether the C compiler agrees with the sizes and offsets of every struct, and with what the reader knows of the runtime."""
+    listed = run(sys.executable, ROOT / "tools/native_protos.py", "--check")
+    if listed.returncode:
+        print(f"FAIL layouts: {listed.stderr.strip()}")
+        return False
     names = sorted(p.stem for p in (ROOT / "compiler/lib/std").glob("*.sq") if p.stem != "core")
     sources = [("test", ROOT / f"compiler/lib/std/{n}.sq") for n in names] + [("build", p) for p in sorted((ROOT / "tests/run").glob("*.sq"))]
     lines = run(TOOL, "runtime").stdout.splitlines()
-    known = [re.sub(r"_Thread_local ", "", l.strip()) for l in lines if l.strip().endswith(";") and not re.match(r"\s*(typedef|struct|enum|\}|[a-z].*\[\])", l) and not l.startswith("     ")]
-    known = [l for l in known if re.match(r"(_Noreturn |const |struct )?\w[\w ]*[ *]+(sq\w+)\b", l)]
+    known = [l.strip() for l in lines if l.strip().endswith(";") and not re.match(r"\s*(typedef|struct|enum|\}|[a-z].*\[\])", l) and not l.startswith("     ")]
+    known = [l for l in known if re.match(r"(_Noreturn |_Thread_local |const |struct )*\w[\w ]*[ *]+(sq\w+)\b", l)]
     word = lambda l: re.search(r"\b(sqx?_\w+)", l)[1]
     seen, bad, count = set(), [], 0
 
@@ -442,9 +446,9 @@ def layouts(jobs):
         text, asserts = c.read_text(errors="surrogateescape"), more.read_text()
         before = text[: text.index("\n// types\n")]
         # Those of `SQ_ARITH` and its kind have no name of their own in the text.
-        here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sqx_f64_", word(l))]
+        here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sqx_f64_|sq_t_\w+_(eq|hash)$", word(l))]
         tags = "".join(f"typedef struct {t} {t};\n" for t in re.findall(r"^struct (\w+) \{", text[len(before):], re.M))
-        again = "".join((l if "(" in l else "extern " + ("_Thread_local " if word(l) == "sq_site" else "") + l) + "\n" for l in here)
+        again = "".join((l if "(" in l else "extern " + l) + "\n" for l in here)
         c.write_text(text + "\n" + tags + again + asserts, errors="surrogateescape")
         p = run("cc", "-std=gnu17", "-w", "-fsyntax-only", c)
         shutil.rmtree(folder)

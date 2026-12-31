@@ -5,6 +5,7 @@
 //! what stays zero. Its values are worked out from left to right.
 //!
 //! The second half reads that C. It is a small part of the language, and what is outside of it is refused with a reason.
+import "./native_protos" as protos
 
 // ---- K: types
 
@@ -290,9 +291,9 @@ pub fn Unit.lay_out(mut self, ty: i64, union: bool, fields: Vec(Field)) !alloc !
 
 // ---- what the runtime has
 
-/// Types, variables and functions that generated code uses, as `runtime/squid.h` and the others declare them.
+/// The types that generated code uses, as `runtime/squid.h` declares them, and what it needs of C itself.
 /// `tests/native_read.py` has the C compiler compare the two. `LOCK` is the size of an `SqLock`.
-pub const RUNTIME = """
+const RUNTIME = """
     typedef struct FILE FILE;
     typedef struct SqType SqType;
     typedef struct SqHandle SqHandle;
@@ -328,341 +329,14 @@ pub const RUNTIME = """
     typedef struct { const char *name; const char *at; void (*run)(void); const char *source; } SqTest;
     typedef struct { const char *symbol; const char *name; } SqTraceName;
     enum { SQ_UNIT, SQ_BOOL, SQ_I8, SQ_I16, SQ_I32, SQ_I64, SQ_U8, SQ_U16, SQ_U32, SQ_U64, SQ_F64, SQ_STR, SQ_PTR, SQ_HANDLE, SQ_VEC, SQ_MAP, SQ_STRUCT, SQ_ENUM, SQ_FN };
-    bool sq_threads;
-    _Thread_local const SqSite *sq_site;
-    const SqSite *sq_failed_at;
-    bool sq_rejected;
     FILE *stdout;
     FILE *stderr;
-    const SqType sq_t_unit;
-    const SqType sq_t_bool;
-    const SqType sq_t_i8;
-    const SqType sq_t_i16;
-    const SqType sq_t_i32;
-    const SqType sq_t_i64;
-    const SqType sq_t_u8;
-    const SqType sq_t_u16;
-    const SqType sq_t_u32;
-    const SqType sq_t_u64;
-    const SqType sq_t_f64;
-    const SqType sq_t_str;
-    const SqType sq_t_ptr;
-    const SqType sq_t_fn;
-    const SqType sq_t_handle;
     int fflush(FILE *);
     int fprintf(FILE *, const char *, ...);
-    void sq_vec_put(SqVec **v, const void *elem, const SqType *t, size_t size);
-    void sq_retain(SqHdr *h);
-    bool sq_release(SqHdr *h);
-    void sq_block_free(void *p, size_t n);
-    void *sq_block(size_t n);
-    void sq_free_deep(void *block, void (*free_block)(void *, const SqType *), const SqType *t);
-    _Noreturn void sq_trap(const SqSite *site, const char *what);
-    void sq_str_retain(SqStr s);
-    void sq_str_drop(SqStr s);
-    bool sq_str_eq(SqStr a, SqStr b);
-    int sq_str_cmp(SqStr a, SqStr b);
-    uint64_t sq_hash_bytes(const void *p, size_t n, uint64_t seed);
-    SqStr sq_str_room(int64_t n);
-    SqStr sq_str_concat(SqStr a, SqStr b);
-    SqStr sq_str_concat_all(int n, const SqStr *parts);
-    void sq_str_append(SqStr *s, SqStr t);
-    void sq_show_i64(SqStr *b, int64_t n);
-    void sq_show_u64(SqStr *b, uint64_t n);
-    void sq_show_f64(SqStr *b, double x);
-    void sq_show(SqStr *b, const void *p, const SqType *t, bool inner);
-    int64_t sq_vec_len(const SqVec *v);
-    void sq_vec_drop(SqVec *v, const SqType *t);
-    SqVec *sq_vec_with(int64_t cap, const SqType *t);
-    void sq_vec_own(SqVec **v, int64_t extra, const SqType *t);
-    void sq_vec_extend_part(SqVec **v, const SqVec *more, int64_t from, int64_t to, const SqType *t, const SqSite *site);
-    uint32_t sqx_bytes_u32_le(const SqVec *v, int64_t at, const SqSite *site);
-    uint64_t sqx_bytes_u64_le(const SqVec *v, int64_t at, const SqSite *site);
-    int64_t sqx_bytes_same(const SqVec *a, int64_t i, const SqVec *b, int64_t j, int64_t max, const SqSite *site);
-    void *sq_vec_at(const SqVec *v, int64_t i, uint32_t size, const SqSite *site);
-    void *sq_vec_mut(SqVec **v, int64_t i, const SqType *t, const SqSite *site);
-    void *sq_vec_data(const SqVec *v);
-    void *sq_seen_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site);
-    void *sq_seen_mut(SqVec **v, void **data, bool *mine, int64_t len, int64_t i, const SqType *t, const SqSite *site);
-    SqVec *sq_row(void *rows, int64_t n, int64_t at);
-    void *sq_row_at(void *data, int64_t len, int64_t i, uint32_t size, const SqSite *site, int64_t at, int64_t n, const SqSite *outer);
-    int64_t sq_row_len(int64_t len, int64_t at, int64_t n, const SqSite *outer);
-    int64_t sq_map_find(const SqMap *m, const void *key, const SqType *k);
-    int64_t sq_map_len(const SqMap *m);
-    void *sq_map_key(const SqMap *m, int64_t i);
-    void *sq_map_value(const SqMap *m, int64_t i);
-    void sq_map_drop(SqMap *m, const SqType *k, const SqType *v);
-    void *sq_map_at(const SqMap *m, const void *key, const SqType *k, const SqSite *site);
-    void *sq_map_mut(SqMap **m, const void *key, const SqType *k, const SqType *v, const SqSite *site);
-    void sq_map_set(SqMap **m, int64_t i, void *value, const SqType *k, const SqType *v);
-    void sq_fn_drop(SqFn f);
-    void sq_handle_drop(SqHandle *p);
-    bool sq_next_word(SqStr s, int64_t *at, SqStr *out);
-    bool sq_next_line(SqStr s, int64_t *at, SqStr *out);
-    bool sq_next_char(SqStr s, int64_t *at, SqStr *out);
-    bool sq_next_part(SqStr s, SqStr separator, int64_t *at, SqStr *out);
-    void sq_start(int argc, char **argv);
-    void sq_confine(void);
-    int sq_finish(int code);
-    void sq_test_fail(SqStr msg);
-    int sq_run_tests(const SqTest *tests, int n);
-    uint64_t sq_hash_u64(uint64_t x, uint64_t h);
-    int64_t sqx_str_len(SqStr s);
-    uint8_t sqx_str_byte(SqStr s, int64_t i, const SqSite *site);
-    SqStr sqx_str_part(SqStr s, int64_t from, int64_t to, const SqSite *site);
-    SqStr sqx_str_slice(SqStr s, int64_t from, int64_t to, const SqSite *site);
-    bool sqx_str_starts_with(SqStr s, SqStr p);
-    bool sqx_str_ends_with(SqStr s, SqStr p);
-    int64_t sqx_str__find(SqStr s, SqStr p, int64_t from);
-    int64_t sqx_str__find_last(SqStr s, SqStr p);
-    SqStr sqx_str_trim_start(SqStr s);
-    SqStr sqx_str_trim_end(SqStr s);
-    SqStr sqx_str_trim(SqStr s);
-    int64_t sqx_str__char_len(SqStr s, int64_t i);
-    uint32_t sqx_str_code_at(SqStr s, int64_t i, const SqSite *site);
-    int64_t sqx_str_count_chars(SqStr s);
-    SqStr sqx_str_replace(SqStr s, SqStr p, SqStr with);
-    SqStr sqx_str_repeat(SqStr s, int64_t times, const SqSite *site);
-    SqStr sqx_str_upper(SqStr s);
-    SqStr sqx_str_lower(SqStr s);
-    bool sqx_str__parse_int(SqStr s, int64_t *out);
-    bool sqx_str__is_uint(SqStr s);
-    uint64_t sqx_str__uint(SqStr s);
-    bool sqx_str__is_float(SqStr s);
-    double sqx_str__float(SqStr s);
-    SqStr sqx_str_from_code(uint32_t c);
-    int64_t sqx_i64_wrapping_add(int64_t a, int64_t b);
-    int64_t sqx_i64_wrapping_sub(int64_t a, int64_t b);
-    int64_t sqx_i64_wrapping_mul(int64_t a, int64_t b);
-    uint64_t sqx_u64_wrapping_add(uint64_t a, uint64_t b);
-    uint64_t sqx_u64_wrapping_sub(uint64_t a, uint64_t b);
-    uint64_t sqx_u64_wrapping_mul(uint64_t a, uint64_t b);
-    uint32_t sqx_u32_wrapping_add(uint32_t a, uint32_t b);
-    uint32_t sqx_u32_wrapping_sub(uint32_t a, uint32_t b);
-    uint32_t sqx_u32_wrapping_mul(uint32_t a, uint32_t b);
-    int64_t sqx_u64_count_ones(uint64_t a);
-    int64_t sqx_u64_leading_zeros(uint64_t a);
-    int64_t sqx_u64_trailing_zeros(uint64_t a);
-    SqStr sqx_u64_to_hex(uint64_t n);
-    double sqx_f64_pow(double x, double y);
-    double sqx_f64_atan2(double y, double x);
-    double sqx_f64_rem(double x, double y);
-    bool sqx_f64_is_finite(double x);
-    uint64_t sqx_f64_to_bits(double x);
-    double sqx_f64_from_bits(uint64_t n);
-    SqStr sqx_f64_to_fixed(double x, int64_t digits);
-    bool sq_vec_eq(const SqVec *a, const SqVec *b, const SqType *t);
-    uint64_t sq_vec_hash(const SqVec *v, const SqType *t, uint64_t h);
-    SqVec *sqx_str_words(SqStr s);
-    SqVec *sqx_str_lines(SqStr s);
-    SqVec *sqx_str_bytes(SqStr s);
-    bool sqx__utf8_ok(SqVec *v);
-    SqStr sqx__from_bytes(SqVec *v);
-    SqStr sqx_str_from_utf8_lossy(SqVec *v);
-    int64_t sqx_Vec_len(SqVec *v, const SqType *t);
-    SqVec *sqx_Vec_filled(int64_t n, const void *x, const SqType *t, const SqSite *site);
-    void sqx_Vec_clear(SqVec **v, const SqType *t);
-    void sqx_Vec_truncate(SqVec **v, int64_t n, const SqType *t);
-    void sqx_Vec_reserve(SqVec **v, int64_t n, const SqType *t, const SqSite *site);
-    void sqx_Vec_insert(SqVec **v, int64_t i, void *x, const SqType *t, const SqSite *site);
-    void sqx_Vec_remove(void *out, SqVec **v, int64_t i, const SqType *t, const SqSite *site);
-    void sqx_Vec_swap(SqVec **v, int64_t i, int64_t j, const SqType *t, const SqSite *site);
-    void sqx_Vec_extend(SqVec **v, SqVec *more, const SqType *t);
-    SqVec *sqx_Vec_slice(SqVec *v, int64_t from, int64_t to, const SqType *t, const SqSite *site);
-    void sqx_Vec_reverse(SqVec **v, const SqType *t);
-    void sqx_Vec__reorder(SqVec **v, SqVec *order, const SqType *t);
-    bool sqx__plain(SqVec *all, const SqType *t);
-    void sqx__exchange(SqVec **a, SqVec **b, const SqType *t);
-    SqVec *sqx__order_by(SqVec *keys, const SqType *t);
-    void sqx_Vec_sort(SqVec **v, const SqType *t);
-    int64_t sqx_HashMap__slot(SqMap *m, const void *key, const SqType *k, const SqType *v);
-    void sqx_HashMap__value(void *out, SqMap *m, int64_t s, const SqType *k, const SqType *v);
-    void sqx_HashMap__take(void *out, SqMap **mp, int64_t s, const SqType *k, const SqType *v);
-    bool sq_map_eq(const SqMap *a, const SqMap *b, const SqType *k, const SqType *v);
-    SqMap *sqx_HashMap_new(const SqType *k, const SqType *v);
-    int64_t sqx_HashMap_len(SqMap *m, const SqType *k, const SqType *v);
-    void sqx_HashMap_insert(SqMap **m, void *key, void *value, const SqType *k, const SqType *v);
-    bool sqx_HashMap_contains(SqMap *m, const void *key, const SqType *k, const SqType *v);
-    void sqx_HashMap_clear(SqMap **m, const SqType *k, const SqType *v);
-    void sqx_write(SqStr s);
-    void sqx_line_str(SqLine *b, SqStr s);
-    void sqx_line_i64(SqLine *b, int64_t n);
-    void sqx_line_u64(SqLine *b, uint64_t n);
-    void sqx_line_f64(SqLine *b, double x);
-    void sqx_line_bool(SqLine *b, bool x);
-    void sqx_line_end(SqLine *b);
-    void sqx_print(const void *x, const SqType *t);
-    void sqx_eprint(const void *x, const SqType *t);
-    _Noreturn void sqx_panic(SqStr s, const SqSite *site);
-    _Noreturn void sqx_panic_above(SqStr s);
-    void sq_leaks_from_here(void);
-    void sq_draw(void *p, const SqType *t, int depth);
-    void sq_input(const char *name, const void *p, const SqType *t);
-    void sq_record(void);
-    SqVec *sqx_env_args(void);
-    SqStr sqx_env_program(void);
-    SqMap *sqx_env_all(void);
-    bool sqx_env__get(SqStr name, SqStr *out);
-    SqStr sqx_env__cwd(void);
-    int64_t sqx_fs__kind(int32_t e);
-    SqStr sqx_fs__reason(int32_t e);
-    SqHandle *sqx_fs__file(SqStr path, int64_t mode, int32_t *e);
-    int32_t sqx_fs__read(SqHandle *h, int64_t limit, bool line, SqVec **out);
-    int32_t sqx_fs__write(SqHandle *h, SqVec *v);
-    int32_t sqx_fs__seek(SqHandle *h, int64_t to);
-    int32_t sqx_fs__sync(SqHandle *h);
-    int32_t sqx_fs__store(SqStr path, SqVec *v, bool append);
-    int32_t sqx_fs__atomic(SqStr path, SqVec *v);
-    int32_t sqx_fs__stat(SqStr path, int64_t *size, double *time, int64_t *kind);
-    int32_t sqx_fs__tree(SqStr path, int64_t mode, SqVec **out);
-    int32_t sqx_fs__path(SqStr path, SqStr other, int64_t op, SqStr *out);
-    bool sqx_fs_is_executable(SqStr path);
-    SqHandle *sqx_fs__wait_lock(SqStr path, int64_t ms, int32_t *e);
-    SqHandle *sqx_fs__lock(SqStr path, int32_t *e);
-    SqVec *sqx_gzip_compress(SqVec *data);
-    int64_t sqx_gzip__unpack(SqVec *data, int64_t limit, SqVec **result);
-    bool sqx_hash_constant_time_eq(SqVec *a, SqVec *b);
-    SqVec *sqx_hash_sha256(SqVec *data);
-    SqVec *sqx_hash_sha1(SqVec *data);
-    SqStr sqx_net__message(int64_t);
-    SqStr sqx_http__message(int64_t e);
-    int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow, int64_t limit, SqVec **fields, SqVec **data, SqStr *message, const SqType *t);
-    SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t);
-    SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t);
-    SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle, int64_t *code);
-    void sqx_http__stop(SqHandle *h);
-    bool sqx_http__stream_wait(SqHandle *h, double seconds);
-    int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes);
-    SqHandle *sqx_http__stream(SqFn fn);
-    int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqType *t);
-    bool sqx_io__read(bool line, int64_t max, SqVec **out);
-    bool sqx_io_is_ready(void);
-    bool sqx_io_write_bytes(SqVec *v);
-    bool sqx_io_write_error(SqVec *v);
-    bool sqx_io_flush(void);
-    bool sqx_io_write_pipe(SqVec *v);
-    bool sqx_io_is_terminal(void);
-    int64_t sqx_json__decode(SqStr text, SqVec **out, SqStr *msg, SqStr *path, const SqType *t);
-    SqStr sqx_json__encode(const void *p, bool pretty, const SqType *t);
-    SqStr sqx_native_compile(SqStr dir, SqStr code, SqVec *flags, SqVec *libs);
-    SqHandle *sqx_net__open(SqStr host, int64_t *port, double timeout, bool server, int64_t *code, SqStr *peer);
-    SqHandle *sqx_net__tls(SqStr host, int64_t port, double timeout, SqStr ca, SqStr server, int64_t *code, SqStr *peer, SqStr *error);
-    SqHandle *sqx_net__accept(SqHandle *h, int64_t *code, SqStr *peer);
-    int64_t sqx_net__timeout(SqHandle *h, double seconds);
-    int64_t sqx_net__close(SqHandle *h);
-    int64_t sqx_net__read(SqHandle *h, int64_t limit, SqVec **data);
-    int64_t sqx_net__line(SqHandle *h, int64_t limit, SqStr *line);
-    int64_t sqx_net__write(SqHandle *h, SqVec *data);
-    SqHandle *sqx_postgres__open(SqStr url, int64_t connections, double wait, double timeout, bool prepared, SqStr *code, SqStr *msg);
-    bool sqx_postgres__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mode, SqVec **rows, int64_t *changed, SqStr *code, SqStr *msg, const SqType *param_t, const SqType *row_t);
-    int64_t sqx_postgres__tx_begin(SqHandle *h, SqStr *sql_out, SqStr *code, SqStr *msg);
-    bool sqx_postgres__tx_commit(SqHandle *h, int64_t depth, SqStr *code, SqStr *msg);
-    void sqx_postgres__tx_rollback(SqHandle *h, int64_t depth);
-    SqHandle *sqx_postgres__listen(SqHandle *h, SqStr channel, SqStr *code, SqStr *msg);
-    int64_t sqx_postgres__next(SqHandle *h, double seconds, SqStr *payload, SqStr *code, SqStr *msg);
-    int64_t sqx_proc_pid(void);
-    _Noreturn void sqx_proc_exit(int64_t code);
-    int32_t sqx_proc__replace(SqVec *argv);
-    bool sqx_proc__timeout(int32_t e);
-    SqStr sqx_proc__reason(int32_t e);
-    bool sqx_proc_catch_stop(void);
-    bool sqx_proc_stopping(void);
-    bool sqx_proc_wait_stop(double seconds);
-    int32_t sqx_proc__run(SqVec *argv, SqVec *vars, bool change, SqStr cwd, SqStr input, double timeout, bool lines, SqFn callback, int64_t *code, SqVec **out, SqVec **err);
-    int32_t sqx_proc__attach(SqVec *argv, SqVec *vars, bool change, SqStr cwd, bool filter, SqFn f, int64_t *code, int64_t *sig);
-    bool sqx_rand__word(uint64_t *seed);
-    SqVec *sqx_rand_bytes(int64_t n);
-    SqHandle *sqx_sqlite__open(SqStr path, int64_t *code, SqStr *msg);
-    void sqx_sqlite__lock(SqHandle *h);
-    void sqx_sqlite__unlock(SqHandle *h);
-    int64_t sqx_sqlite__id(SqHandle *h);
-    int64_t sqx_sqlite__run(SqHandle *h, SqStr sql, SqVec *params, int64_t mode, SqVec **rows, int64_t *changed, SqStr *msg, const SqType *param, const SqType *t);
-    SqHandle *sqx_task__mutex(void *x, const SqType *t);
-    void sqx_task__lock(SqHandle *h, const SqSite *site);
-    void sqx_task__unlock(SqHandle *h);
-    SqHandle *sqx_task__spawn(SqFn f, const SqSite *site);
-    void sqx_task__join(SqHandle *h, const SqSite *site);
-    int64_t sqx_task_cores(void);
-    SqHandle *sqx_task__channel(int64_t room, SqVec *shape, const SqType *t);
-    bool sqx_task__send(SqHandle *h, const void *x, const SqType *t);
-    bool sqx_task__receive(SqHandle *h, double seconds, SqVec **out, const SqType *t);
-    void sqx_task__close(SqHandle *h);
-    SqHandle *sqx_task__event(void);
-    void sqx_task__set(SqHandle *h);
-    bool sqx_task__wait(SqHandle *h, double seconds);
-    bool sqx_term_full_screen(void);
-    bool sqx_term__begin(void);
-    bool sqx_term__end(void);
-    bool sqx_term__size(int64_t *w, int64_t *h);
-    bool sqx_term_resized(void);
-    bool sqx_term__read(int64_t ms, SqVec **out);
-    double sqx_time_now(void);
-    double sqx_time_monotonic(void);
-    int64_t sqx_time_now_ms(void);
-    void sqx_time_sleep(double seconds);
-    SqHandle *sqx_ws__connect_tcp(SqStr host, int64_t port, double timeout, SqStr *err);
-    SqVec *sqx_ws__random(int64_t n);
-    void sqx_ws__read_lock(SqHandle *h);
-    void sqx_ws__read_unlock(SqHandle *h);
-    void sqx_ws__write_lock(SqHandle *h);
-    void sqx_ws__shutdown(SqHandle *h);
-    void sqx_ws__connected(SqHandle *h);
-    void sqx_ws__read_begin(SqHandle *h);
-    void sqx_ws__drop_rest(SqHandle *h);
-    void sqx_ws__in_message(SqHandle *h, bool yes);
-    bool sqx_ws__set_timeout(SqHandle *h, double seconds);
-    int64_t sqx_ws__flags(SqHandle *h);
-    bool sqx_ws__late(SqHandle *h);
-    void sqx_ws__mark_close_received(SqHandle *h);
-    void sqx_ws__mark_failed(SqHandle *h);
-    int64_t sqx_ws__buf_available(SqHandle *h);
-    bool sqx_ws__buf_take(SqHandle *h, int64_t n, SqVec **out);
-    int64_t sqx_ws__buf_find_head(SqHandle *h, int64_t limit);
-    void sqx_ws__mask_in_place(SqVec **data, SqVec *mask);
-    void sqx_ws__append_masked(SqVec **out, SqVec *payload, SqVec *mask);
-    bool sqx_ws__send_close(SqHandle *h, SqVec *frame, SqStr *err);
-    void sqx_ws__pong(SqHandle *h, SqVec *frame);
-    void sqx_ws__write_unlock(SqHandle *h);
-    bool sqx_ws__raw_write(SqHandle *h, SqVec *data, SqStr *err);
-    int64_t sqx_ws__raw_fill(SqHandle *h, SqStr *err);
-    void sqx_ws__linger(SqHandle *h, bool reading);
-    SqHandle *sqx_ws__connect_tls(SqStr url, double timeout, SqStr ca, SqStr *err);
-    SqHandle *sqx_ws__takeover(double ping_every, double ping_timeout, SqFn fn);
-    double sqx_f64_abs(double x);
-    double sqx_f64_floor(double x);
-    double sqx_f64_ceil(double x);
-    double sqx_f64_round(double x);
-    double sqx_f64_trunc(double x);
-    double sqx_f64_sqrt(double x);
-    double sqx_f64_exp(double x);
-    double sqx_f64_ln(double x);
-    double sqx_f64_log2(double x);
-    double sqx_f64_log10(double x);
-    double sqx_f64_sin(double x);
-    double sqx_f64_cos(double x);
-    double sqx_f64_tan(double x);
-    double sqx_f64_asin(double x);
-    double sqx_f64_acos(double x);
-    double sqx_f64_atan(double x);
-    void sqx__search_reserve(SqStr *out, int64_t n);
-    bool sqx__search_parallel(void);
-    int64_t sqx__search_filter(SqStr s, int64_t i, SqVec *sets, const SqSite *site);
-    int64_t sqx__search_scan(SqStr s, int64_t i, SqVec *first, const SqSite *site);
     """
 
-/// Those that `squid.h` makes with macros, one for each type of number.
-pub fn arithmetic() !alloc -> str {
-    let out = ""
-    for name in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
-        let t = if name.starts_with("u") { "u" } else { "" } + "int" + name[1..] + "_t"
-        for op in ["add", "sub", "mul", "div", "rem"] { out += "${t} sq_${op}_${name}(${t} a, ${t} b, const SqSite *s);\n" }
-        for op in ["shl", "shr"] { out += "${t} sq_${op}_${name}(${t} a, uint64_t b, const SqSite *s);\n" }
-        if name.starts_with("i") { out += "${t} sq_neg_${name}(${t} a, const SqSite *s);\n" }
-        out += "${t} sq_to_${name}_s(int64_t x, const SqSite *s);\n${t} sq_to_${name}_u(uint64_t x, const SqSite *s);\n"
-        out += "${t} sq_to_${name}_f(double x, const SqSite *s);\n"
-    }
-    out
-}
+/// The same with every function and variable, which tools/native_protos.py finds in the runtime.
+pub fn runtime() !alloc -> str { RUNTIME.replace("LOCK", LOCK) + protos.PROTOS }
 
 /// The size of an `SqLock` on a Mac.
 const LOCK = "112"
@@ -786,7 +460,7 @@ struct Reader {
 
 /// Reads what `codegen.sq` writes, from `// types` on.
 pub fn read(code: str) !alloc !panic -> Unit {
-    let r = Reader { u: Unit.new(), code: RUNTIME.replace("LOCK", LOCK) + arithmetic(), f: Func { name: "", sig: -1 } }
+    let r = Reader { u: Unit.new(), code: runtime(), f: Func { name: "", sig: -1 } }
     for w in WORDS { let _ = r.word(w) }
     r.pointers = Vec.filled(r.u.types.len(), -1)
     r.define("void", .ty(VOID))
