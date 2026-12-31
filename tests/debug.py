@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""`squidc debug`: the prompt in a terminal, the protocol for editors, and that a program does not notice.
+
+tests/debug/X.txt is a session with tests/debug/X.sq: what stands behind each prompt is typed, and all the rest has to come.
+Everything is done with our own machine code and by way of C. `--write` writes the sessions down as they are now.
+"""
+import concurrent.futures as cf, difflib, json, os, pathlib, pty, re, select, shutil, signal, subprocess, sys, tempfile, time
+import suites
+
+HERE = pathlib.Path(__file__).resolve().parent
+SQUIDC = os.environ.get("SQUIDC", str(HERE.parent / "zig-out/bin/squidc-self"))
+CACHE = os.environ.get("SQUID_CACHE", str(pathlib.Path(tempfile.gettempdir()) / "squid-test-cache"))
+WAYS = {"machine code": "only", "C": "no"}
+LONG = 120
+
+
+def env(way): return dict(os.environ, SQUID_CACHE=CACHE, SQUID_NATIVE=WAYS[way])
+
+
+def piped(source, commands, way, cwd=None):
+    """A session with commands from a pipe. The program reads nothing."""
+    p = subprocess.run([SQUIDC, "debug", str(source)], input="".join(c + "\n" for c in commands), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=LONG, env=env(way), cwd=cwd, text=True, errors="replace")
+    return p.stdout, p.returncode
+
+
+# ---- sessions
+
+def session(path, way):
+    want = path.with_suffix(".txt").read_text()
+    got, code = piped(path.name, re.findall(r"^\(squid\) (.*)$", want, re.M), way, path.parent)
+    # How deep the stack goes and what the C compiler leaves of the library's functions is up to them.
+    a, b = (re.sub(r"\d\d[\d,]{3,}", "N", re.sub(r"^  from .*\n", "", x, flags=re.M)) for x in (got, want))
+    if a == b and code == 0: return None
+    return f"exit {code}\n" + "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
+
+
+def write():
+    for path in sorted((HERE / "debug").glob("*.sq")):
+        typed = path.with_suffix(".in")
+        old = path.with_suffix(".txt")
+        commands = typed.read_text().splitlines() if typed.exists() else re.findall(r"^\(squid\) (.*)$", old.read_text(), re.M)
+        old.write_text(piped(path.name, commands, "machine code", path.parent)[0])
+
+
+# ---- a terminal
+
+class Terminal:
+    def __init__(self, way, *args, cwd=None):
+        self.out, self.at = b"", 0
+        self.pid, self.fd = pty.fork()
+        if not self.pid:
+            os.chdir(cwd or ".")
+            os.execve(SQUIDC, [SQUIDC, "debug", *map(str, args)], env(way))
+
+    def wait(self, what, limit=LONG):
+        """Until this has come, after everything that was waited for before. Gives what came in between."""
+        end, start = time.time() + limit, self.at
+        while (i := self.out.find(what.encode(), start)) < 0:
+            left = end - time.time()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]: raise AssertionError(f"`{what}` did not come after\n{self.out[start:].decode(errors='replace')}")
+            try: d = os.read(self.fd, 1 << 16)
+            except OSError: d = b""
+            if not d: raise AssertionError(f"it ended before `{what}`:\n{self.out.decode(errors='replace')}")
+            self.out += d
+        self.at = i + len(what.encode())
+        return self.out[start:i].decode(errors="replace").replace("\r\n", "\n")
+
+    def type(self, text): os.write(self.fd, text.encode())
+
+    def do(self, command, then="(squid) "):
+        """A command at the prompt that has just come, and what it says."""
+        self.type(command + "\n")
+        said = self.wait(then)
+        assert said.startswith(command + "\n"), said
+        return said[len(command) + 1:]
+
+    def end(self):
+        try: os.kill(self.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(self.pid, 0)
+        os.close(self.fd)
+
+
+ASKING = """import "std/io"
+
+fn main() !alloc !io {
+    print("who?")
+    let name = io.read_line() ?? "nobody"
+    let again = io.read_line() ?? "nobody"
+    print("${name} and ${again}, ${io.is_terminal()}")
+    let n = 0
+    while n >= 0 { n += 1 }
+}
+"""
+
+
+def terminal(tmp, way):
+    """It waits for a line; ^C there and while it works; and what is typed goes to whom it is meant for."""
+    (tmp / "asking.sq").write_text(ASKING)
+    t = Terminal(way, "asking.sq", cwd=tmp)
+    try:
+        t.wait("(squid) ")
+        t.type("run\n")
+        t.wait("who?")
+        t.type("\x03")
+        said = t.wait("(squid) ")
+        assert "waiting for something" in said and "asking.sq:5" in said, said
+        # The program is still reading. This is not for it.
+        assert "`name` has no value yet" in t.do("print name")
+        t.type("continue\n")
+        t.wait("continue")
+        time.sleep(0.2) # Until the keys are the program's.
+        t.type("ann\n")
+        t.wait("ann")
+        t.type("\x03")
+        assert "asking.sq:6" in t.wait("(squid) ")
+        assert t.do("print name") == '"ann"\n'
+        t.type("continue\n")
+        t.wait("continue")
+        time.sleep(0.2)
+        t.type("bob\n")
+        t.wait("ann and bob, true")
+        t.type("\x03")
+        assert "asking.sq:9" in t.wait("(squid) ")
+        assert t.do("print n > 0") == "true\n"
+        # It goes on from there, and can be stopped again.
+        t.type("continue\n")
+        t.wait("continue")
+        time.sleep(0.2)
+        t.type("\x03")
+        t.wait("(squid) ")
+        # At the prompt ^C is no more than another line.
+        t.type("\x03")
+        t.wait("(squid) ")
+        t.do("where")
+        t.type("quit\n")
+        assert os.waitpid(t.pid, 0)[1] == 0
+        t.pid = os.spawnlp(os.P_NOWAIT, "true", "true")
+    finally: t.end()
+
+
+def left_alone(tmp, way):
+    """If squidc is gone, so is the program."""
+    (tmp / "alone.sq").write_text('fn main() !io {\n    print("on my way")\n    let n = 0\n    while n >= 0 { n += 1 }\n}\n')
+    t = Terminal(way, "alone.sq", cwd=tmp)
+    try:
+        t.wait("(squid) ")
+        t.type("run\n")
+        t.wait("on my way")
+        kids = subprocess.run(["pgrep", "-P", str(t.pid)], capture_output=True, text=True).stdout.split()
+        assert len(kids) == 1, kids
+        os.kill(t.pid, signal.SIGKILL)
+        for _ in range(100):
+            if subprocess.run(["ps", "-o", "stat=", "-p", kids[0]], capture_output=True, text=True).stdout.strip()[:1] in ("", "Z"): return
+            time.sleep(0.1)
+        os.kill(int(kids[0]), signal.SIGKILL)
+        raise AssertionError("the program goes on without squidc")
+    finally: t.end()
+
+
+# ---- threads: who is where is a matter of luck, so no session is written down
+
+THREADS = """import "std/task"
+
+fn work(id: i64, sum: task.Mutex(i64), go: task.Channel(i64)) !alloc !thread -> i64 {
+    let step = go.receive() ?? 0
+    for i in 0..2 {
+        sum.with(|mut s| s += id * step)
+    }
+    id
+}
+
+fn main() !alloc !io !thread {
+    let sum = task.Mutex.new(100)
+    let go: task.Channel(i64) = task.Channel.new(0)
+    let first = task.spawn(|| work(1, sum, go))
+    let _ = go.send(1)
+    let n = first.join()
+    let second = task.spawn(|| work(2, sum, go))
+    let third = task.spawn(|| work(2, sum, go))
+    let _ = go.send(10)
+    let _ = go.send(10)
+    print(n + second.join() + third.join())
+    print(sum.get())
+}
+"""
+
+
+def threads(tmp, way):
+    (tmp / "threads.sq").write_text(THREADS)
+    out, code = piped("threads.sq", ["break 6", "run", "threads", "print sum", "thread 1", "where", "thread 2", "next", "next", "print i", "print sum", "delete 1",
+                                     "break 8", "continue", "finish", "continue", "continue", "continue", "continue", "continue"], way, tmp)
+    said = [s.split("\n", 1)[1] for s in out.split("(squid) ")[1:-1]]
+    def has(i, pattern): assert re.search(pattern, said[i]), f"{pattern} is not in {said[i]!r}\n{out}"
+    assert code == 0, out
+    has(1, r"thread 2: breakpoint 1\nwork at threads.sq:6")
+    has(2, r"  1  main at threads.sq:1[56].*\n> 2  work at threads.sq:6\n$")
+    has(3, r"^Mutex\(100\)$")
+    has(4, r"^main at threads.sq:1[56]\n")
+    has(5, r"> 0  main at threads.sq:1[56]\n$")
+    has(7, r"^thread 2\nwork at threads.sq:5\n")
+    has(10, r"^Mutex\(10[12]\)$")
+    has(13, r"^thread 2: breakpoint 2\nwork at threads.sq:8\n")
+    # The function that a thread began with has nobody to go back to, but `work` was called by a closure.
+    has(14, r"^thread 2: it gave 1\nclosure in main at threads.sq:14\n")
+    # Two at the same breakpoint at about the same time: both are told of.
+    has(15, r"^thread [34]: breakpoint 2\n")
+    has(16, r"^thread [34]: breakpoint 2\n")
+    has(17, r"^5\n18[12]\nThe program has ended.\n$")
+
+
+def a_thread_ends(tmp, way):
+    """A step out of the end of a thread leaves nobody to stop, and the program goes on."""
+    (tmp / "ends.sq").write_text('import "std/task"\n\nfn main() !alloc !io !thread {\n    let t = task.spawn(|| {\n        let a = 1\n        a + 1\n    })\n    print(t.join())\n}\n')
+    out, code = piped("ends.sq", ["break 6", "run", "next"], way, tmp)
+    assert code == 0 and out.endswith("(squid) next\n2\nThe program has ended.\n(squid) \n"), out
+
+
+# ---- an editor
+
+class Editor:
+    def __init__(self, way, *args, cwd=None):
+        self.p = subprocess.Popen([SQUIDC, "debug", "--dap", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env(way), cwd=cwd)
+        self.seq, self.rest, self.events, self.said = 0, b"", [], ""
+
+    def read(self, limit):
+        end = time.time() + limit
+        while True:
+            head, there, body = self.rest.partition(b"\r\n\r\n")
+            if there and len(body) >= (n := int(head.split(b":")[1])):
+                self.rest = body[n:]
+                m = json.loads(body[:n])
+                if m["type"] == "event" and m["event"] == "output": self.said += m["body"]["output"]
+                return m
+            left = end - time.time()
+            if left <= 0 or not select.select([self.p.stdout], [], [], left)[0]: raise AssertionError(f"nothing came; events {self.events}, output {self.said!r}")
+            d = os.read(self.p.stdout.fileno(), 1 << 16)
+            if not d: raise AssertionError(f"it is gone: {self.p.stderr.read().decode()}")
+            self.rest += d
+
+    def ask(self, command, ok=True, **arguments):
+        self.seq += 1
+        me = self.seq
+        m = json.dumps({"seq": me, "type": "request", "command": command, "arguments": arguments}).encode()
+        self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(m) + m)
+        self.p.stdin.flush()
+        while True:
+            r = self.read(LONG)
+            if r["type"] == "event":
+                self.events.append(r)
+                continue
+            assert r["request_seq"] == me and r["success"] == ok, f"{r}\n{self.said}"
+            return r["body"] if ok else r["message"]
+
+    def event(self, name):
+        while True:
+            for i, e in enumerate(self.events):
+                if e["event"] == name: return self.events.pop(i)["body"]
+            r = self.read(LONG)
+            if r["type"] == "event": self.events.append(r)
+
+    def begin(self, program, breakpoints=(), **more):
+        assert self.ask("initialize", adapterID="squid")["supportsConfigurationDoneRequest"]
+        self.ask("launch", program=str(program), **more)
+        self.event("initialized")
+        got = self.ask("setBreakpoints", source={"path": str(program)}, breakpoints=list(breakpoints))["breakpoints"]
+        self.ask("configurationDone")
+        return got
+
+    def frame(self, thread=1, n=0): return self.ask("stackTrace", threadId=thread)["stackFrames"][n]
+
+    def names(self, frame):
+        scope = self.ask("scopes", frameId=frame["id"])["scopes"][0]
+        return {v["name"]: v for v in self.ask("variables", variablesReference=scope["variablesReference"])["variables"]}
+
+    def inside(self, v): return {x["name"]: x["value"] for x in self.ask("variables", variablesReference=v["variablesReference"])["variables"]}
+
+    def end(self):
+        self.p.kill()
+        for f in (self.p.stdin, self.p.stdout, self.p.stderr): f.close()
+        self.p.wait()
+
+
+def editor(tmp, way):
+    program = tmp / "trap.sq"
+    shutil.copy(HERE / "debug/trap.sq", program)
+    e = Editor(way, cwd="/")
+    try:
+        set_ = e.begin(program, [{"line": 6, "condition": "at == 0"}, {"line": 7}, {"line": 99}, {"line": 5, "condition": "at +"}], cwd=str(tmp))
+        assert [(b["verified"], b["line"]) for b in set_] == [(True, 6), (True, 10), (False, 99), (False, 5)], set_
+        s = e.event("stopped")
+        assert s["reason"] == "breakpoint" and s["hitBreakpointIds"] == [2] and s["allThreadsStopped"], s
+        assert e.said == "adding up\n", e.said
+        e.ask("setBreakpoints", source={"path": str(program)}, breakpoints=[{"line": 6, "condition": "at == 0"}])
+        e.ask("continue", threadId=1)
+        s = e.event("stopped")
+        f = e.frame()
+        assert (f["name"], f["line"], f["source"]["path"]) == ("price_of", 6, str(program)), f
+        names = e.names(f)
+        assert list(names) == ["orders", "at", "extra", "order"] and names["at"]["value"] == "0" and names["extra"]["type"] == "f64", names
+        # Lists, structs and what is in them.
+        assert names["orders"]["indexedVariables"] == 2
+        first = {v["name"]: v for v in e.ask("variables", variablesReference=names["orders"]["variablesReference"], start=0, count=1)["variables"]}
+        assert list(first) == ["[0]"] and first["[0]"]["type"] == "Order", first
+        assert e.inside(first["[0]"]) == {"id": "7", "price": "1.25", "tags": '["new", "red"]'}
+        assert e.ask("evaluate", expression="orders[1].id * 2", frameId=f["id"], context="watch")["result"] == "16"
+        assert "no `sum` here" in e.ask("evaluate", expression="sum", frameId=f["id"], context="hover", ok=False)
+        outer = e.frame(n=1)
+        assert outer["name"] == "total" and e.names(outer)["sum"]["value"] == "3.5", outer
+        old = names["orders"]["variablesReference"]
+        e.ask("stepOut", threadId=1)
+        assert e.event("stopped")["reason"] == "step"
+        f = e.frame()
+        assert f["name"] == "total" and e.names(f)["(it gave)"]["value"] == "1.75", f
+        assert "gone on" in e.ask("variables", variablesReference=old + 100, ok=False)
+        e.ask("next", threadId=1)
+        s = e.event("stopped")
+        # The next thing that happens is the trap.
+        assert s["reason"] == "exception" and "index 2 is out of range" in s["text"], s
+        assert "index 2" in e.ask("exceptionInfo", threadId=1)["description"]
+        assert [x["name"] for x in e.ask("stackTrace", threadId=1)["stackFrames"]] == ["price_of", "total", "main"]
+        e.ask("continue", threadId=1)
+        assert e.event("exited")["exitCode"] == 134
+        e.event("terminated")
+        assert "trap.sq:5:17: trap: index 2" in e.said, e.said
+        e.ask("disconnect")
+        assert e.p.wait(LONG) == 0
+    finally: e.end()
+
+
+def editor_input(tmp, way):
+    """The console feeds the program; `pause` and `terminate` reach it; both of its outputs come, characters whole."""
+    program = tmp / "talk.sq"
+    program.write_text("""import "std/io"
+import "std/proc"
+
+fn main() !alloc !io !proc {
+    let _ = proc.catch_stop()
+    print("wer ä?")
+    let name = io.read_line() ?? "nobody"
+    eprint("hello ${name}")
+    let n = 0
+    while !proc.stopping() && n >= 0 { n += 1 }
+    print("tidied up")
+}
+""")
+    e = Editor(way, str(program), cwd=tmp)
+    try:
+        e.ask("initialize")
+        e.ask("launch")
+        e.event("initialized")
+        assert [b["verified"] for b in e.ask("setFunctionBreakpoints", breakpoints=[{"name": "main"}, {"name": "nothing"}])["breakpoints"]] == [True, False]
+        e.ask("configurationDone")
+        f = e.event("stopped") and e.frame()
+        assert f["line"] == 5, f
+        e.ask("continue", threadId=1)
+        while "wer ä?" not in e.said: e.read(LONG)
+        assert "running" in e.ask("next", threadId=1, ok=False)
+        e.ask("evaluate", expression="käthe", context="repl")
+        while "hello käthe" not in e.said: e.read(LONG)
+        e.ask("pause", threadId=1)
+        assert e.event("stopped")["reason"] == "pause"
+        assert e.names(e.frame())["name"]["value"] == '"käthe"'
+        e.ask("terminate")
+        assert e.event("exited")["exitCode"] == 0
+        assert "tidied up" in e.said, e.said
+    finally: e.end()
+
+
+def editor_mistake(tmp, way):
+    program = tmp / "wrong.sq"
+    program.write_text("fn main() { nothing() }\n")
+    e = Editor(way, cwd=tmp)
+    try:
+        e.ask("initialize")
+        e.ask("launch", program=str(program), ok=False)
+        assert "nothing" in e.said and "wrong.sq:1" in e.said, e.said
+        e.event("terminated")
+    finally: e.end()
+
+
+# ---- the program does not notice
+
+def unnoticed(path, way):
+    """Without a breakpoint it prints what it prints without us, and ends the same way."""
+    plain = subprocess.run([SQUIDC, "run", str(path)], capture_output=True, stdin=subprocess.DEVNULL, timeout=LONG, env=dict(env(way), SQUID_NATIVE=""), cwd=HERE.parent)
+    p = subprocess.run([SQUIDC, "debug", str(path)], input=b"run\n" + (b"continue\n" if plain.returncode == 134 else b""), capture_output=True, timeout=LONG, env=env(way), cwd=HERE.parent)
+    out = p.stdout.decode(errors="replace")
+    want = plain.stdout.decode(errors="replace")
+    end = {0: "The program has ended.\n", 134: "The program has ended: a trap or a panic.\n"}.get(plain.returncode, f"The program has ended with code {plain.returncode}.\n")
+    if plain.returncode == 134:
+        good = out.split("(squid) run\n", 1)[-1].startswith(want) and "(squid) continue\n" + end in out and p.stderr.decode(errors="replace").splitlines()[-3:-1] == plain.stderr.decode(errors="replace").splitlines()[-3:-1]
+    else: good = out.endswith(f"(squid) run\n{want}{end}(squid) \n") and p.stderr == plain.stderr
+    return None if good else f"with the debugger:\n{out[-600:]}{p.stderr.decode()[-300:]}\nwithout:\n{want[-600:]}{plain.stderr.decode()[-300:]}exit {plain.returncode}"
+
+
+def walked(path, way):
+    """Every name that is said to be there at a statement is there."""
+    out, code = piped(path.relative_to(HERE.parent), ["step", "locals", "where"] * 120 + ["continue", "continue", "quit"], way, HERE.parent)
+    bad = [l[:200] for l in out.splitlines() if "<not readable>" in l or "cannot be started" in l]
+    return None if code == 0 and not bad and "The program has ended" in out else f"exit {code}, {bad[:3]}\n{out[-300:]}"
+
+
+def untouched(tmp, way):
+    """A program that nobody debugs has nothing of it: neither in the C, nor in what is made of it."""
+    c = tmp / "plain.c"
+    subprocess.run([SQUIDC, "build", "--emit-c", "-o", str(c), str(HERE / "debug/trap.sq")], check=True, env=env(way), capture_output=True)
+    text = c.read_text()
+    text = text[text.index("\n// types\n"):]
+    assert not re.search(r"sqx?_debug|SqFrame|\bfv\[", text)
+    seen = subprocess.run(["cc", "-E", "-P", str(c)], capture_output=True, text=True, check=True).stdout
+    assert "sq_debug_trap" not in seen and "sqx_debug" not in seen
+
+
+def main():
+    if "--write" in sys.argv: return write()
+    only = [a for a in sys.argv[1:] if not a.startswith("-")]
+    jobs = []
+    for way in WAYS:
+        for p in sorted((HERE / "debug").glob("*.sq")): jobs.append((f"session {p.stem}, {way}", lambda p=p, way=way: session(p, way)))
+        for f in (terminal, left_alone, threads, a_thread_ends, editor, editor_input, editor_mistake, untouched):
+            def one(f=f, way=way):
+                with tempfile.TemporaryDirectory() as tmp:
+                    try: return f(pathlib.Path(tmp).resolve(), way)
+                    except AssertionError as e: return str(e) or repr(e.__traceback__.tb_next.tb_lineno)
+            jobs.append((f"{f.__name__}, {way}", one))
+        for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"unnoticed {p.stem}, {way}", lambda p=p, way=way: unnoticed(p, way)))
+    for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"walked {p.stem}", lambda p=p: walked(p, "machine code")))
+    jobs = [j for j in jobs if not only or any(o in j[0] for o in only)]
+    bad = 0
+    with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:
+        for (name, _), why in zip(jobs, ex.map(lambda j: j[1](), jobs)):
+            if why:
+                bad += 1
+                print(f"FAIL {name}\n{why}")
+    print(f"{len(jobs) - bad} of {len(jobs)} passed")
+    sys.exit(bad > 0 or not jobs)
+
+
+main()

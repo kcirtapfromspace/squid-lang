@@ -1,0 +1,30 @@
+library.sq:6: `main`. `run` starts it, `help` says what else there is.
+(squid) run
+panic: nobody has played
+best at library.sq:3
+>    3 |     scores.max().expect("nobody has played") + bonus
+(squid) where
+> 0  best at library.sq:3
+  1  closure in main at library.sq:8
+  2  main at library.sq:8
+(squid) locals
+scores = []
+bonus = 1
+(squid) print scores.len()
+0
+(squid) up
+closure in main at library.sq:8
+>    8 |     print(rounds.map(|r| best(r)))
+(squid) print r
+[]
+(squid) up
+main at library.sq:8
+>    8 |     print(rounds.map(|r| best(r)))
+(squid) step
+library.sq:3:5: panic: nobody has played
+  in best
+  from closure in main
+  from Vec.map
+  from main
+The program has ended: a trap or a panic.
+(squid) quit

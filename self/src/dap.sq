@@ -1,0 +1,368 @@
+//! `squidc debug --dap`: the same for editors, by the Debug Adapter Protocol over standard input and output.
+//! What the program prints goes to the editor as `output`. It reads what is typed in the debug console while it runs.
+import "std/io"
+import "std/json"
+import "std/native"
+import "std/path"
+import "./diag"
+import "./project"
+import "./session"
+import "./stops"
+
+/// What the editor wants to have run.
+pub struct Launch { program: str, args: Vec(str), cwd: str }
+
+/// What the editor can open and look into. The numbers are good until the program goes on.
+enum Opened { locals(i64, i64), value(session.Place) }
+
+struct Adapter {
+    /// Without a program before `launch`.
+    s: session.Session = session.Session { program: "", args: [], tables: stops.Tables {}, diags: diag.Diags {} }
+    /// Where we were started: the names of files begin there. And where the program runs.
+    home: str
+    cwd: str
+    seq: i64 = 0
+    input: Vec(u8) = []
+    opened: Vec(Opened) = []
+    stop_on_entry: bool = false
+    /// The rest of a character that the program has printed only half of, for standard output and for errors.
+    rests: Vec(Vec(u8)) = [[], []]
+}
+
+struct Capabilities {
+    supportsConfigurationDoneRequest: bool = true
+    supportsConditionalBreakpoints: bool = true
+    supportsFunctionBreakpoints: bool = true
+    supportsEvaluateForHovers: bool = true
+    supportsTerminateRequest: bool = true
+    supportsExceptionInfoRequest: bool = true
+}
+struct Nothing {}
+struct Source { name: str, path: str }
+struct Point { id: i64, verified: bool, line: i64, message: str }
+struct Points { breakpoints: Vec(Point) }
+struct ThreadRow { id: i64, name: str }
+struct Threads { threads: Vec(ThreadRow) }
+struct FrameRow { id: i64, name: str, line: i64, column: i64, source: Source }
+struct Stack { stackFrames: Vec(FrameRow), totalFrames: i64 }
+struct Scope { name: str, variablesReference: i64, expensive: bool }
+struct Scopes { scopes: Vec(Scope) }
+struct Variable { name: str, value: str, type: str, variablesReference: i64, indexedVariables: i64 }
+struct Variables { variables: Vec(Variable) }
+struct Result_ { result: str, type: str, variablesReference: i64, indexedVariables: i64 }
+struct Continued { allThreadsContinued: bool }
+struct Stopped { reason: str, description: str, text: str, threadId: i64, allThreadsStopped: bool, hitBreakpointIds: Vec(i64) }
+struct Output { category: str, output: str }
+struct Exited { exitCode: i64 }
+struct ExceptionInfo { exceptionId: str, description: str, breakMode: str }
+
+fn get(v: json.Value, key: str) -> json.Value { v.get(key) ?? .null }
+fn text(v: json.Value, key: str) -> str { get(v, key).as_str() ?? "" }
+fn number(v: json.Value, key: str) -> i64 { get(v, key).as_i64() ?? 0 }
+fn list(v: json.Value, key: str) -> Vec(json.Value) { if let .list(xs) = get(v, key) { xs } else { [] } }
+
+/// `build` makes the program ready, or says what is wrong with it.
+pub fn run(cwd: str, build: fn(Launch) !any -> Result(session.Session, str)) !alloc !env !fs !io !proc {
+    let a = Adapter { home: cwd, cwd }
+    while true {
+        if let .some(m) = a.message() {
+            let q = get(m, "arguments")
+            if text(m, "command") != "launch" {
+                if !a.handle(m, q) { break }
+                continue
+            }
+            let args: Vec(str) = []
+            for x in list(q, "args") { args.push(x.as_str() ?? "") }
+            if text(q, "cwd") != "" { a.cwd = text(q, "cwd") }
+            a.stop_on_entry = get(q, "stopOnEntry").as_bool() ?? false
+            match build(Launch { program: text(q, "program"), args, cwd: a.cwd }) {
+                .err(why) => {
+                    a.event("output", Output { category: "stderr", output: why })
+                    let _ = a.refuse(m, "the program has mistakes; the debug console shows them")
+                    a.event("terminated", Nothing {})
+                }
+                .ok(s) => {
+                    a.s = s
+                    a.s.prepare()
+                    let _ = a.answer(m, Nothing {})
+                    // Now it is known where it can stop.
+                    a.event("initialized", Nothing {})
+                }
+            }
+            continue
+        }
+        match a.s.next(-1, true) {
+            .keys(b) => a.input.extend(b)
+            .no_keys => break
+            .output(error, b) => a.printed(error, b)
+            .stopped => a.tell()
+            .ended(code) => {
+                a.event("exited", Exited { exitCode: code })
+                a.event("terminated", Nothing {})
+            }
+            .interrupted | .quiet => {}
+        }
+    }
+    a.s.end()
+}
+
+// ---- messages
+
+/// The next one from the editor, if it is all there.
+fn Adapter.message(mut self) !alloc -> Option(json.Value) {
+    let all = str.from_utf8_lossy(self.input[..min(self.input.len(), 4096)])
+    let end = all.find("\r\n\r\n")?
+    let n = 0
+    for line in all[..end].split("\r\n") {
+        if let .some(h) = line.split_once(":") && h.before.trim().lower() == "content-length" { n = h.after.trim().to_i64() ?? 0 }
+    }
+    if n < 0 || self.input.len() < end + 4 + n { return .none }
+    let body = str.from_utf8_lossy(self.input[end + 4..end + 4 + n])
+    self.input = self.input[end + 4 + n..]
+    match json.parse(body) {
+        .ok(v) => .some(v)
+        .err(_) => .some(.null)
+    }
+}
+
+fn Adapter.send(mut self, rest: str) !alloc !io {
+    self.seq += 1
+    let msg = "{\"seq\":${self.seq},${rest}}"
+    let _ = io.write_bytes("Content-Length: ${msg.len()}\r\n\r\n${msg}".bytes())
+    let _ = io.flush()
+}
+
+fn Adapter.event<T: Show>(mut self, name: str, body: T) !alloc !io { self.send("\"type\":\"event\",\"event\":${json.encode(name)},\"body\":${json.encode(body)}") }
+
+fn Adapter.answer<T: Show>(mut self, m: json.Value, body: T) !alloc !io -> bool {
+    self.send("\"type\":\"response\",\"request_seq\":${number(m, "seq")},\"success\":true,\"command\":${json.encode(text(m, "command"))},\"body\":${json.encode(body)}")
+    true
+}
+
+fn Adapter.refuse(mut self, m: json.Value, why: str) !alloc !io -> bool {
+    self.send("\"type\":\"response\",\"request_seq\":${number(m, "seq")},\"success\":false,\"command\":${json.encode(text(m, "command"))},\"message\":${json.encode(why)}")
+    true
+}
+
+/// What the program printed, in whole characters.
+fn Adapter.printed(mut self, error: bool, bytes: Vec(u8)) !alloc !io {
+    let i = if error { 1 } else { 0 }
+    let all = self.rests[i]
+    all.extend(bytes)
+    let whole = all.len()
+    // The start of the last character, if that is not all there.
+    for k in 1..min(4, all.len() + 1) {
+        let c = all[all.len() - k]
+        if c & 0xc0 == 0x80 { continue }
+        if c >= 0xf0 && k < 4 || c >= 0xe0 && k < 3 || c >= 0xc0 && k < 2 { whole = all.len() - k }
+        break
+    }
+    self.rests[i] = all[whole..]
+    if whole > 0 { self.event("output", Output { category: if error { "stderr" } else { "stdout" }, output: str.from_utf8_lossy(all[..whole]) }) }
+}
+
+// ---- requests
+
+/// Gives `false` after the last one.
+fn Adapter.handle(mut self, m: json.Value, q: json.Value) !alloc !env !fs !io !proc -> bool {
+    match text(m, "command") {
+        "initialize" => self.answer(m, Capabilities {})
+        "setBreakpoints" => self.set_breaks(m, q)
+        "setFunctionBreakpoints" => self.set_functions(m, q)
+        "configurationDone" => self.begin(m)
+        "threads" => {
+            self.s.look()
+            // An editor wants at least one, always.
+            let rows = self.s.threads.map(|t| ThreadRow { id: t.number, name: "thread ${t.number}" })
+            self.answer(m, Threads { threads: if rows.is_empty() { [ThreadRow { id: 1, name: "thread 1" }] } else { rows } })
+        }
+        "stackTrace" => self.stack(m, q)
+        "scopes" => {
+            let n = self.open(.locals(number(q, "frameId") / FRAMES, number(q, "frameId") % FRAMES))
+            self.answer(m, Scopes { scopes: [Scope { name: "Locals", variablesReference: n, expensive: false }] })
+        }
+        "variables" => self.variables(m, q)
+        "evaluate" => self.evaluate(m, q)
+        "continue" => if self.go(m, q, .go) { self.answer(m, Continued { allThreadsContinued: true }) } else { true }
+        "next" => self.moved(m, q, .next)
+        "stepIn" => self.moved(m, q, .step)
+        "stepOut" => self.moved(m, q, .finish)
+        "pause" => {
+            self.s.pause()
+            self.answer(m, Nothing {})
+        }
+        "exceptionInfo" => if self.s.words.is_empty() { self.refuse(m, "it did not stop by a trap") } else { self.answer(m, ExceptionInfo { exceptionId: "trap", description: self.words(), breakMode: "always" }) }
+        "terminate" => {
+            // It may want to tidy up, for which it has to run.
+            native.debug_signal(15)
+            if self.s.halted { let _ = self.s.go(.go) }
+            self.answer(m, Nothing {})
+        }
+        "disconnect" => {
+            self.s.end()
+            let _ = self.answer(m, Nothing {})
+            false
+        }
+        "setExceptionBreakpoints" => self.answer(m, Nothing {})
+        other => self.refuse(m, "`squidc debug` does not know `${other}`")
+    }
+}
+
+/// The number of a frame for the editor is that of the thread times this, and which call it is.
+const FRAMES = 10000000
+
+fn Adapter.absolute(self, file: str) !alloc -> str { project.join(self.home, file) }
+
+fn Adapter.source(self, stop: i64) !alloc -> Source {
+    let p = self.s.file(stop)
+    Source { name: path.name(p), path: self.absolute(p) }
+}
+
+fn Adapter.set_breaks(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> bool {
+    let file = text(get(q, "source"), "path")
+    // As the program's own list has it.
+    let known = ""
+    for f in self.s.diags.files { if self.absolute(f.path) == file { known = f.path } }
+    self.s.breaks = self.s.breaks.filter(|b| b.text != file)
+    let points: Vec(Point) = []
+    for b in list(q, "breakpoints") {
+        let line = number(b, "line")
+        points.push(self.point(file, text(b, "condition"), if known == "" { .err("the program has no such file") } else { self.s.line_stops(known, line) }, line))
+    }
+    self.s.mark()
+    self.answer(m, Points { breakpoints: points })
+}
+
+fn Adapter.set_functions(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> bool {
+    self.s.breaks = self.s.breaks.filter(|b| b.text != "")
+    let points: Vec(Point) = []
+    for b in list(q, "breakpoints") { points.push(self.point("", text(b, "condition"), self.s.find(text(b, "name"), ""), 0)) }
+    self.s.mark()
+    self.answer(m, Points { breakpoints: points })
+}
+
+/// One breakpoint. `from` is the file that it belongs to: the editor sends all of a file at once.
+fn Adapter.point(mut self, from: str, condition: str, found: Result(Vec(i64), str), line: i64) !alloc !proc -> Point {
+    let bad = |why: str| Point { id: 0, verified: false, line, message: why }
+    let e = if condition == "" { .none } else {
+        match session.parse(condition) {
+            .err(why) => return bad("the condition: ${why}")
+            .ok(x) => .some(x)
+        }
+    }
+    match found {
+        .err(why) => bad(why)
+        .ok(at) => Point { id: self.s.add(from, at, e), verified: true, line: self.s.lines[at[0]], message: "" }
+    }
+}
+
+fn Adapter.begin(mut self, m: json.Value) !alloc !env !fs !io !proc -> bool {
+    if let .some(why) = self.s.start(2) {
+        let _ = self.refuse(m, why)
+        self.event("terminated", Nothing {})
+        return true
+    }
+    let _ = self.answer(m, Nothing {})
+    let _ = self.s.go(if self.stop_on_entry { .step } else { .go })
+    true
+}
+
+fn Adapter.go(mut self, m: json.Value, q: json.Value, how: session.Move) !alloc !io !proc -> bool {
+    if !self.s.halted {
+        let _ = self.refuse(m, "it is running")
+        return false
+    }
+    // The editor steps in the call that is running, whichever one it shows.
+    let _ = self.s.select(number(q, "threadId"))
+    if let .some(why) = self.s.go(how) {
+        let _ = self.refuse(m, why)
+        return false
+    }
+    self.opened = []
+    true
+}
+
+fn Adapter.moved(mut self, m: json.Value, q: json.Value, how: session.Move) !alloc !io !proc -> bool {
+    // Out of the outermost one there is only the end.
+    let outermost = how == .finish && self.s.select(number(q, "threadId")) && self.s.up(1).is_none()
+    if self.go(m, q, if outermost { .go } else { how }) { self.answer(m, Nothing {}) } else { true }
+}
+
+fn Adapter.words(self) !alloc -> str { if self.s.words.len() > 2 { self.s.words[2..].join("\n") } else { "" } }
+
+fn Adapter.tell(mut self) !alloc !io {
+    let s = self.s
+    let reason = match s.why { .breakpoint => "breakpoint", .trap | .fault => "exception", .pause | .waiting => "pause", .start => "entry", _ => "step" }
+    let words = if s.why == .waiting { "waiting for something, or busy in the library" } else { self.words() }
+    self.event("stopped", Stopped { reason, description: if s.why == .trap || s.why == .fault { "Stopped by a trap" } else { "Stopped" }, text: words, threadId: s.thread, allThreadsStopped: true, hitBreakpointIds: s.hit })
+}
+
+// ---- looking
+
+fn Adapter.open(mut self, x: Opened) !alloc -> i64 {
+    self.opened.push(x)
+    self.opened.len()
+}
+
+fn Adapter.stack(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> bool {
+    let thread = number(q, "threadId")
+    if !self.s.halted || !self.s.select(thread) { return self.refuse(m, "that thread is running") }
+    let from = max(0, number(q, "startFrame"))
+    let most = number(q, "levels")
+    let all = self.s.depth()
+    let rows: Vec(FrameRow) = []
+    for i in from..min(all, from + if most > 0 { min(most, 1000) } else { 1000 }) {
+        let .some(f) = self.s.up(i) else { break }
+        let at = self.s.tables.stops[f.stop].at
+        let p = self.s.diags.pos(at.file, at.start)
+        rows.push(FrameRow { id: thread * FRAMES + i, name: self.s.name(f.stop), line: p.line, column: p.col, source: self.source(f.stop) })
+    }
+    self.answer(m, Stack { stackFrames: rows, totalFrames: all })
+}
+
+fn Adapter.place(mut self, name: str, p: session.Place) !alloc !io !proc -> Variable {
+    if p.at == 0 { return Variable { name, value: "(moved on)", type: "", variablesReference: 0, indexedVariables: 0 } }
+    let value = self.s.shown(.place(p))
+    let n = self.s.count(p) ?? 0
+    let inside = n > 0 || !self.s.parts(p, 0, 1).is_empty()
+    Variable { name, value, type: self.s.type_name(p), variablesReference: if inside { self.open(.value(p)) } else { 0 }, indexedVariables: n }
+}
+
+fn Adapter.variables(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> bool {
+    let .some(x) = self.opened.get(number(q, "variablesReference") - 1) else { return self.refuse(m, "the program has gone on since") }
+    let rows: Vec(Variable) = []
+    match x {
+        .locals(thread, frame) => {
+            if !self.s.select(thread) { return self.refuse(m, "that thread is gone") }
+            self.s.frame = frame
+            if frame == 0 && let .some(p) = self.s.gave { rows.push(self.place("(it gave)", p)) }
+            for v in self.s.locals() { rows.push(self.place(v.name, v.place)) }
+        }
+        .value(p) => {
+            let most = number(q, "count")
+            for v in self.s.parts(p, max(0, number(q, "start")), if most > 0 { min(most, 1000) } else { 1000 }) { rows.push(self.place(v.name, v.place)) }
+        }
+    }
+    self.answer(m, Variables { variables: rows })
+}
+
+fn Adapter.evaluate(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> bool {
+    let what = text(q, "expression")
+    if !self.s.halted {
+        if text(q, "context") != "repl" { return self.refuse(m, "it is running") }
+        // A line for the program.
+        native.debug_feed("${what}\n".bytes())
+        return self.answer(m, Result_ { result: "", type: "", variablesReference: 0, indexedVariables: 0 })
+    }
+    let frame = number(q, "frameId")
+    if frame > 0 && self.s.select(frame / FRAMES) { self.s.frame = frame % FRAMES }
+    let v = match session.parse(what) {
+        .err(why) => return self.refuse(m, why)
+        .ok(e) => match self.s.value(e) {
+            .err(why) => return self.refuse(m, why)
+            .ok(v) => v
+        }
+    }
+    let row = if let .place(p) = v { self.place("", p) } else { Variable { name: "", value: self.s.shown(v), type: "", variablesReference: 0, indexedVariables: 0 } }
+    self.answer(m, Result_ { result: row.value, type: row.type, variablesReference: row.variablesReference, indexedVariables: row.indexedVariables })
+}

@@ -444,13 +444,15 @@ def layouts(jobs):
         p = run(TOOL, "layouts", c, more)
         if p.returncode: return [f"{path.name}: {p.stdout[:300]}{p.stderr[:300]}"], set(), 0
         text, asserts = c.read_text(errors="surrogateescape"), more.read_text()
+        # What only `squidc debug` puts into a program.
+        text = text.replace("\n// types\n", "\n" + (ROOT / "compiler/lib/runtime/debug.c").read_text() + "\n// types\n", 1)
         before = text[: text.index("\n// types\n")]
         # Those of `SQ_ARITH` and its kind have no name of their own in the text.
         here = [l for l in known if re.search(rf"\b{word(l)}\b", before) or re.match(r"sq_(add|sub|mul|div|rem|neg|shl|shr|to)_[iu]\d+|sqx_f64_|sq_t_\w+_(eq|hash)$", word(l))]
         tags = "".join(f"typedef struct {t} {t};\n" for t in re.findall(r"^struct (\w+) \{", text[len(before):], re.M))
         again = "".join((l if "(" in l else "extern " + l) + "\n" for l in here)
         c.write_text(text + "\n" + tags + again + asserts, errors="surrogateescape")
-        p = run("cc", "-std=gnu17", "-w", "-fsyntax-only", c)
+        p = run("cc", "-std=gnu17", "-w", "-DSQ_DEBUG", "-fsyntax-only", c)
         shutil.rmtree(folder)
         return [f"{path.name}: {p.stderr[:1500]}"] if p.returncode else [], {word(l) for l in here}, asserts.count("\n")
     with cf.ThreadPoolExecutor(jobs) as pool:
@@ -751,6 +753,9 @@ def main():
     LOG.touch()
     start = len(LOG.read_text().splitlines())
     (WORK / "tmp").mkdir(parents=True, exist_ok=True)
+    # The runtime in an old one may have changed since. Once, before several write it.
+    (WORK / "empty.c").unlink(missing_ok=True)
+    frame("", "", "")
     own = {"rows": lambda: rows(o.jobs), "layouts": lambda: layouts(o.jobs), "mixed": lambda: mixed(o.jobs, int(o.count), int(o.seed))}
     good = [own[name]() if name in own else suite(name, o.jobs, [o.count, o.seed]) for name in (o.parts or ["layouts", "rows", "mixed", "run", "std", "docs", "fuzz", "flow"])]
     good.append(summary(start))

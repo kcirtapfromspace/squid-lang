@@ -13,4 +13,36 @@ pub extern fn machine() -> str from "squid:spawn"
 /// nobody can put others in their place. It comes back only with the reason why not.
 pub extern fn start(runner: str, dir: str, image: Vec(u8), may: i64, args: Vec(str)) !alloc !env !fs !proc -> str from "squid:spawn"
 
+/// A program under the debugger: `runner` with its machine code, or by itself if `image` is empty. There is one at a time.
+/// It runs in the folder `cwd`, if that is not empty. `how`: 0 shares our output and reads nothing, 1 has a terminal of its own, 2 has pipes. Gives why not, or nothing.
+pub extern fn debug_start(runner: str, dir: str, image: Vec(u8), may: i64, args: Vec(str), cwd: str, how: i64) !alloc !env !fs !proc -> str from "squid:spawn"
+
+/// To the program's side of the debugger.
+pub extern fn debug_send(bytes: Vec(u8)) !proc -> bool from "squid:spawn"
+
+/// For the program to read. Nothing at all is the end of it.
+pub extern fn debug_feed(bytes: Vec(u8)) !proc from "squid:spawn"
+
+/// 15 asks it to end, anything else ends it.
+pub extern fn debug_signal(sig: i64) !proc from "squid:spawn"
+
+/// Waits for whatever comes first. The first byte says what it is: `o` and `e` what the program printed, `m` what its side of the
+/// debugger says, `k` what we got to read (only if `keys`) and `K` the end of that, `i` for ^C, `x` the program has ended, `t`
+/// nothing for `ms` milliseconds.
+pub extern fn debug_wait(ms: i64, keys: bool) !alloc !io !proc -> Vec(u8) from "squid:spawn"
+
+/// How the program ended, once it has: its code, or 128 and the signal.
+pub extern fn debug_ended() !proc -> i64 from "squid:spawn"
+
+/// Ends it now, if it is still there.
+pub extern fn debug_end() !proc -> i64 from "squid:spawn"
+
+/// Whether all keys go to the program, one by one, or lines to us.
+pub extern fn debug_keys(raw: bool) !io from "squid:spawn"
+
+/// A line of ours, with the first byte as in `debug_wait`.
+pub extern fn debug_line() !alloc !io -> Vec(u8) from "squid:spawn"
+
+pub extern fn debug_terminal(fd: i64) !io -> bool from "squid:spawn"
+
 test "the machine is one that is known" { assert(["arm64-macos", "arm64-linux", "x64-macos", "x64-linux", ""].contains(machine())) }

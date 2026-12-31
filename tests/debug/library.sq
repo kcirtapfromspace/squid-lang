@@ -1,0 +1,9 @@
+fn best(scores: Vec(i64)) !panic -> i64 {
+    let bonus = 1
+    scores.max().expect("nobody has played") + bonus
+}
+
+fn main() !alloc !io !panic {
+    let rounds = [[3, 9], []]
+    print(rounds.map(|r| best(r)))
+}

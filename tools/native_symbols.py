@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 rt = Path("compiler/lib/runtime")
-optional = {"gzip", "sqlite", "postgres", "http", "tls", "ws"}
+optional = {"gzip", "sqlite", "postgres", "http", "tls", "ws", "debug"}
 modules = sorted(p for p in rt.glob("*.c")
                  if p.stem not in optional | {"runner", "trace", "squid", "profile", "confine"})
 includes = ''.join(f'#include "{p.name}"\n' for p in modules)

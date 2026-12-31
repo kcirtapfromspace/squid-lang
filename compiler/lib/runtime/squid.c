@@ -40,7 +40,15 @@ static int sq_tests_failed;
 static int sq_tests_go_on(void);
 #endif
 
+#ifdef SQ_DEBUG
+static void sq_debug_trap(const SqSite *site, const char *kind, SqStr what);
+static void sq_debug_fault(const char *what);
+#endif
+
 static _Noreturn void sq_die(const SqSite *site, const char *kind, SqStr what) {
+#ifdef SQ_DEBUG
+    sq_debug_trap(site, kind, what);
+#endif
     sq_restore_terminal();
 #ifndef __wasi__
     // Another thread may be stuck in a `print` that nobody reads. It cannot hold up the end for long.
@@ -1917,6 +1925,9 @@ char *sq_mkdtemp(char *tmpl) {
 }
 static void sq_on_fault(int sig, siginfo_t *info SQ_UNUSED, void *ctx SQ_UNUSED) {
     static const char m[] = "trap: stack overflow, most likely a function that calls itself without end\n";
+#ifdef SQ_DEBUG
+    sq_debug_fault("trap: stack overflow, most likely a function that calls itself without end");
+#endif
     if (write(2, m, sizeof m - 1) < 0) {}
     char trace[SQ_TRACE_BYTES];
     size_t n = sq_trace(trace, NULL, ctx);

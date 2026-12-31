@@ -1,0 +1,51 @@
+trap.sq:15: `main`. `run` starts it, `help` says what else there is.
+(squid) run
+adding up
+trap: index 2 is out of range; the length is 2
+price_of at trap.sq:5
+>    5 |     let order = orders[at]
+(squid) where
+> 0  price_of at trap.sq:5
+  1  total at trap.sq:11
+  2  main at trap.sq:20
+(squid) locals
+orders = [Order { id: 7, price: 1.25, tags: ["new", "red"] }, Order { id: 8, price: 3.0, tags: [] }]
+at = 2
+extra = 0.5
+(squid) print orders[1].price
+3.0
+(squid) print orders[0].tags
+["new", "red"]
+(squid) print order
+`order` has no value yet: it gets one on line 5
+(squid) print nobody
+there is no `nobody` here; `locals` shows what there is
+(squid) up
+total at trap.sq:11
+>   11 |     for w in wanted { sum += price_of(orders, w) }
+(squid) locals
+orders = [Order { id: 7, price: 1.25, tags: ["new", "red"] }, Order { id: 8, price: 3.0, tags: [] }]
+wanted = [1, 0, 2]
+sum = 5.25
+w = 2
+(squid) print sum > 4.0
+true
+(squid) up
+main at trap.sq:20
+>   20 |     print(total(orders, [1, 0, 2]))
+(squid) print stock["red"] + 1
+5
+(squid) print stock["blue"]
+there is no such key
+(squid) down
+total at trap.sq:11
+>   11 |     for w in wanted { sum += price_of(orders, w) }
+(squid) continue
+trap.sq:5:17: trap: index 2 is out of range; the length is 2
+  in price_of
+  from total
+  from main
+The program has ended: a trap or a panic.
+(squid) continue
+the program is not running; `run` starts it
+(squid) quit
