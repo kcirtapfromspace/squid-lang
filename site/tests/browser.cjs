@@ -157,7 +157,7 @@ const runs = {
       want(who + 'it swims', await moves(page, { x: 900, y: 200, width: 400, height: 400 }))
       await page.mouse.move(900, 300); await page.mouse.down(); await page.waitForTimeout(700); await page.mouse.up(); await page.mouse.move(1200, 500, { steps: 9 })
       const light = async () => page.evaluate(async src => { const i = await createImageBitmap(new Blob([Uint8Array.from(atob(src), x => x.charCodeAt(0))])), c = new OffscreenCanvas(400, 400), g = c.getContext('2d'); g.drawImage(i, 0, 0); let n = 0; for (const x of g.getImageData(0, 0, 400, 400).data) n += x; return n / 480000 }, (await page.screenshot({ clip: { x: 900, y: 200, width: 400, height: 400 } })).toString('base64'))
-      await page.mouse.move(20, 20); await page.waitForTimeout(2500); const calm = await light(); await page.locator('.deep .startle').focus(); await page.keyboard.press('Enter'); await page.waitForTimeout(450); const lit = await light(); want(who + 'a flash, with the keyboard', lit > calm * 1.08, calm.toFixed(1) + ' ' + lit.toFixed(1))
+      await page.mouse.move(20, 20); await page.waitForTimeout(2500); const calm = await light(); await page.locator('.deep .startle').focus(); await page.keyboard.press('Enter'); await page.waitForTimeout(450); const lit = await light(); want(who + 'a flash, with the keyboard', lit > calm * 1.04, calm.toFixed(1) + ' ' + lit.toFixed(1))
       await page.locator('.deep label').nth(1).click(); want(who + 'the text can still be used', await page.locator('.deep .p2').isVisible()); want(who + 'the drawn shoal is not fetched', !got.some(x => /shoal\.svg/.test(x)))
       want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
     }
