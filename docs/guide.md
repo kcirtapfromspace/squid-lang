@@ -88,7 +88,7 @@ the same name in the same block.
 
 ## Types
 
-`i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit`, `Vec(T)`, `HashMap(K, V)`, `HashSet(T)`,
+`i8 i16 i32 i64 u8 u16 u32 u64 f64 bool str unit`, `Vec(T)`, `[T; N]`, `HashMap(K, V)`, `HashSet(T)`,
 `Option(T)`, `Result(T, E)`, `fn(A, B) !io -> R`. `Result(T)` means `Result(T, Error)`.
 
 - Lengths and indexes are `i64`. Number types never mix by themselves: `x.to_f64()`, `x.to_i64()`,
@@ -99,6 +99,9 @@ the same name in the same block.
   `"${any_value} \n \" \${"`. There is no char type: `s.chars()` gives one-character strings,
   `s.byte(i)` a `u8`, and `'a'` is the number 97 (`'\n'`, `'\''`), so `s.byte(i) == '/'`. `"..."` stays on
   one line; `"""` starts text over several, and the indent of the closing `"""` is taken off every line.
+- `[T; N]` is an array: N elements that lie in the value itself, in a struct for instance. N is a number or a
+  constant. `[x; N]` makes one, and so does `[a, b]` where the type is known: `let p: [i64; 2] = [1, 2]`.
+  It has `a[i]`, `a.len()`, `for`, patterns, `==` and `a.to_vec()`, never grows, and asks for no memory.
 - A missing value is `.none`. Nothing is ever null.
 
 ```squid
