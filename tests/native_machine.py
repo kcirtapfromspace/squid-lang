@@ -318,7 +318,7 @@ def main():
             emitted.add("sq_neg_" + t)
     # Extern calls use the module stem and full name, with dots replaced by underscores.
     for module in Path("compiler/lib/std").glob("*.sq"):
-        if module.stem in {"http", "ws", "sqlite", "postgres", "gzip"}:
+        if module.stem in {"http", "_h2", "ws", "sqlite", "postgres", "gzip"}:
             continue
         prefix = "" if module.stem == "core" else module.stem + "_"
         for name in re.findall(r"^(?:pub )?extern fn ([\w.]+)", module.read_text(), re.M):

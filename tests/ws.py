@@ -1566,7 +1566,11 @@ def test_client_against_raw_python_server(client_bin: str, tmp: Path):
 
 def test_close_behind_a_blocked_message(client_bin: str):
     """The other side closes and reads nothing any more, while a thread sends to it without a time limit."""
-    with socket.create_server(("127.0.0.1", 0)) as srv:
+    with socket.socket() as srv:
+        # A buffer that does not grow. Even so, a Mac takes one more packet after five seconds, and the ten count from there.
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
         p = subprocess.Popen([client_bin, "blocked", f"ws://127.0.0.1:{srv.getsockname()[1]}/"], stdout=subprocess.PIPE)
         conn = srv.accept()[0]
         with conn:
@@ -1576,8 +1580,8 @@ def test_close_behind_a_blocked_message(client_bin: str):
                           f"Sec-WebSocket-Accept: {ws_accept_value(key)}\r\n\r\n").encode())
             time.sleep(0.5)
             conn.sendall(build_frame(8, b"\x03\xe8"))
-            r, sent, took = p.communicate(timeout=20)[0].split()
-            assert (r, sent) == (b".ok(.none)", b"false") and 10 < float(took) < 13, (r, sent, took)
+            r, sent, took = p.communicate(timeout=30)[0].split()
+            assert (r, sent) == (b".ok(.none)", b"false") and 10 < float(took) < 17, (r, sent, took)
 
 
 def main():

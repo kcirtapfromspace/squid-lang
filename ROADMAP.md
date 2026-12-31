@@ -29,8 +29,12 @@ Nobody outside has used it. That is the largest gap, and no line of code closes 
 
 Rust has nearly all of this, the last row above all. Where that matters, take Rust.
 
-## Next, in this order
+## Next
 
-1. **HTTP/2 and HTTP/3**, with TLS in the server.
+The last list is done: tasks that end together, arrays of fixed size, a debugger, limits to folders and hosts, HTTP/2 and HTTP/3. All of it goes out with 0.3.0. What it left open:
+
+- HTTP/3 has one thread for all connections. With a hundred of them, nghttpx answers thirteen times as many requests.
+- WebSockets over HTTP/2.
+- The debugger cannot change values and does not stop in tests.
 
 Not planned: Windows, windows and buttons, graphics cards, a registry before there are packages.
