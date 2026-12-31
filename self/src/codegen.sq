@@ -1993,6 +1993,7 @@ fn Fun.back(mut self, mut g: Gen, place: i64) !alloc { if self.watched { self.st
 
 /// Before an expression that stands where a statement could. A block has its own.
 fn Fun.stop_in(mut self, mut g: Gen, n: tir.Node) !alloc {
+    if !self.watched { return }
     if let .block(_, _) = n.kind { return }
     self.stop(mut g, n.span, .statement)
 }
@@ -2009,6 +2010,7 @@ fn Fun.reveal(mut self, mut g: Gen, id: i64, name: str) !alloc !panic {
 }
 
 fn Fun.reveal_all(mut self, mut g: Gen, p: tir.Pattern) !alloc !panic {
+    if !self.watched { return }
     let names: Vec(i64) = []
     binds(p, mut names)
     for id in names { self.reveal(mut g, id, "") }
@@ -2059,7 +2061,7 @@ fn Fun.take_leaving(mut self, mut g: Gen, n: tir.Node, v: Val, depth: i64) !allo
     let c = g.c_type(v.ty)
     self.line(g, "${c} ${t} = ${v.code};")
     self.line(g, "memset(&${v.code}, 0, sizeof ${v.code});")
-    if let .local(id) = n.kind { self.hide(mut g, id) }
+    if self.watched && let .local(id) = n.kind { self.hide(mut g, id) }
     t
 }
 
@@ -2422,15 +2424,17 @@ fn Fun.statement(mut self, mut g: Gen, s: tir.Stmt, stream: str) !alloc !panic {
         .each(_, _, iter, _, _) => iter.span
     }
     let at = self.at
-    match s {
-        // A loop stops before each round, and what is put off when it runs.
-        .loop(_, _, _) | .later(_) => {}
-        .bind(id, _) => self.stop(mut g, self.body.locals[id].span, .statement)
-        .expr(n) => {
-            if let .block(_, _) = n.kind { self.stop(mut g, n.span, .silent) }
-            self.stop_in(mut g, n)
+    if self.watched {
+        match s {
+            // A loop stops before each round, and what is put off when it runs.
+            .loop(_, _, _) | .later(_) => {}
+            .bind(id, _) => self.stop(mut g, self.body.locals[id].span, .statement)
+            .expr(n) => {
+                if let .block(_, _) = n.kind { self.stop(mut g, n.span, .silent) }
+                self.stop_in(mut g, n)
+            }
+            _ => self.stop(mut g, at, .statement)
         }
-        _ => self.stop(mut g, at, .statement)
     }
     let here = self.now
     match s {
@@ -2733,9 +2737,10 @@ fn Fun.alias(mut self, mut g: Gen, v: Val) !alloc !panic -> Val {
 fn Fun.subject(mut self, mut g: Gen, n: tir.Node, later: Vec(tir.Node)) !alloc !panic -> Val {
     let ev = self.expr(mut g, n)
     let v = self.steady(mut g, n, ev, later)
+    if v.owned || v.cheap && !self.watched { return v }
     let is_local = match n.kind { .local(_) => true, _ => false }
     // For the debugger it has to have an address, so a literal will not do.
-    if v.owned || v.cheap && (is_local || !self.watched) { return v }
+    if v.cheap && is_local { return v }
     if root(n).is_some() && !is_local {
         let t = self.temp()
         let c = g.c_type(n.ty)
