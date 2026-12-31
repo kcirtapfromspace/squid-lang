@@ -2,13 +2,14 @@
 
 ## 0.2.1
 
-Mistakes in 0.2.0 that broke two promises: that memory is safe, and that the kernel holds a program to its signature. One more made `squidc build` kill programs on a Mac.
+Mistakes in 0.2.0 that broke two promises: that memory is safe, and that the kernel holds a program to its signature. Two more: `squidc build` could kill programs on a Mac, and a server that stops could send an empty answer that looked whole.
 
 - **A call could read memory that it had just given back.** `f(mut a, a?)` with a list or text in the `Option` worked on what was left of it once `f` had changed `a`, and could give a wrong answer without a word.
 - **A function that only the library should use could be called**: `Vec._reorder(mut xs, order)`, which does not check the positions. All functions that start with `_` are closed now, also by their full name.
 - **On a Mac, C code in a program without any rights could still get out.** It could type a command into the terminal that the program was started from, which the shell ran afterwards; ask the kernel to mount a network drive;
   open the way to the keyboard and the mouse; and have a service of the system fetch an address from a certificate. All of that is refused now. Programs that are all Squid could not do any of it, and Linux was not affected.
 - **On a Mac, building over a program that was running killed it**, and often the new one as well: `squidc build` wrote into the old file. It puts a new file in its place now, and what runs goes on undisturbed.
+- **An answer with `http.stream` that had not begun when the server was stopped looked like a complete, empty one**, which a cache could have kept. The connection ends without the last chunk now, so the client sees that something is missing.
 
 ## 0.2.0 (2026-12-30)
 

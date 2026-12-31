@@ -137,8 +137,9 @@ test "permissions stay" {
 STREAMS = """
 import "std/http"
 import "std/task"
+import "std/time"
 
-fn main() !io !net !alloc !panic !thread -> Result(unit) {
+fn main() !io !net !alloc !panic !thread !time -> Result(unit) {
     let s = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2, idle: 1.0 })?
     let saved: task.Mutex(Option(http.Stream)) = task.Mutex.new(.none)
     let waiter: task.Mutex(Option(task.Task(bool))) = task.Mutex.new(.none)
@@ -147,6 +148,7 @@ fn main() !io !net !alloc !panic !thread -> Result(unit) {
         let path = req.path
         let status = path[1..].to_i64() ?? 200
         let fields = [http.Header { name: req.param("name") ?? "X-Test", value: "yes" }]
+        if path == "/late" { time.sleep(0.5) }
         http.stream(status, fields, |out| {
             if req.method == "HEAD" || status != 200 { panic("unexpected body") }
             if path == "/slow" {
@@ -264,10 +266,16 @@ def streams(tmp):
                 left = stack.enter_context(c.makefile("rb"))
                 start(c, left, b"leave")
                 assert chunk(left) == b"hello"
+                late = stack.enter_context(connect(port))
+                late.sendall(GET.replace(b"/ ", b"/late "))
+                time.sleep(0.1)
                 p.terminate()
                 _, log = p.communicate(timeout=5 * STRETCH)
                 assert chunk(left) == b"" and not left.read()  # whole
                 assert not f.read()  # cut: its writer was refused
+                # Nobody has written this one any more. An empty answer that looks whole would be a lie.
+                said = late.makefile("rb").read()
+                assert said.startswith(b"HTTP/1.1 200 ") and said.endswith(b"\r\n\r\n") and b"\r\n0\r\n" not in said, said
                 assert p.returncode == 0 and log == b"gone\n" * 500, log[:500]
         finally:
             if p.poll() is None:

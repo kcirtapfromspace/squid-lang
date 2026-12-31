@@ -1124,8 +1124,9 @@ static void http_stream_run(void *ctx, int fd, const char *extra, int64_t extra_
     s->stop_fd = stop_fd;
     sq_str_drop(s->owner->extra);
     s->owner->extra = SQ_LIT("");
-    if (!http_stopping(s->owner->server))
-        ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
+    // One that never began has not said everything.
+    if (http_stopping(s->owner->server)) s->ended = true;
+    else ((void (*)(SqEnv *, SqHandle *))s->writer.fn)(s->writer.env, &s->h);
     pthread_mutex_lock(&s->write);
     // No write was refused, so the reply is whole, even when the server is stopping.
     // Then there is no time to wait: the end goes out now or not at all.
