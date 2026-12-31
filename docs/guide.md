@@ -243,6 +243,7 @@ m[k] = v    m.get(k) ?? 0    m[k] += 1 (k must be there)    m.contains(k)    m.r
 `squid.toml`, `src/main.sq`. `[dependencies]` in it take a `path` or a `git` address, and may be held to
 certain effects: `csv = { path = "../csv", effects = ["alloc"] }`; `squidc add` writes that. One that calls C needs `trusted = true` there.
 A finished program can do only what its `main` says, C code included: the kernel refuses the rest (`SQUID_CONFINED=1` shows it).
+`[limits]` in its `squid.toml` leaves less of `!fs`: `read = ["data"]`, `write = ["out"]`; so does `limits.files(read, write)` in `std/limits`, once it is called.
 
 ## The library
 

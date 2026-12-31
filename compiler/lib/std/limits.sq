@@ -1,0 +1,36 @@
+/// Give up files that the program will not need, once it knows which those are.
+///
+///     import "std/env"
+///     import "std/limits"
+///     fn main() !alloc !env !fs !io -> Result(unit) {
+///         let folder = env.args()[0]
+///         limits.files([folder], [])?
+///         print("from here on, nothing but ${folder} can be read")
+///         .ok
+///     }
+///
+/// The kernel holds the whole program to it: every thread, C code, and the programs that it starts from then on. Nothing takes it back.
+/// What is known before the program starts belongs under `[limits]` in squid.toml; the two together allow what both allow.
+/// Tests and `--unconfined` are not held.
+
+/// Why the program is not held. Nothing was given up then.
+pub struct LimitError { message: str }
+
+/// The cause.
+pub fn LimitError.show(self: LimitError) -> str { self.message }
+
+extern fn _files(read: Vec(str), write: Vec(str)) !alloc !fs -> str from "squid:files"
+
+/// From here on, the program reads only what is in `read` and changes only what is in `write`: files, or folders with all that is
+/// in them. Both can be empty. What is open stays open. A second call is an error.
+pub fn files(read: Vec(str), write: Vec(str)) !alloc !fs -> Result(unit, LimitError) {
+    let why = _files(read, write)
+    if why == "" { .ok } else { .err(LimitError { message: why }) }
+}
+
+test "a path has to be there" {
+    assert(files(["/"], ["/"]).is_ok())
+    let .err(wrong) = files([], ["/nothing/is/here"]) else { panic("it is not there") }
+    assert(wrong.show().starts_with("write: /nothing/is/here: "))
+    assert(files([""], []).is_err())
+}

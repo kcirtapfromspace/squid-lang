@@ -200,6 +200,7 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     if options.target == .native { code += no_include(library.runtime("trace.c").unwrap()) }
     code += no_include(library.runtime("squid.c").unwrap())
     if options.lines { code += no_include(library.runtime("profile.c").unwrap()) }
+    if out.may >= 64 { code += no_include(library.runtime("gate.c").unwrap()) }
     if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"
     let modules = ""
@@ -241,7 +242,7 @@ fn App.machine(self, s: sema.Sema, out: codegen.Output, cache: str) !alloc !env 
             if let .some(bin) = runner.strip_prefix("=") {
                 let args = [s.modules[s.root].name]
                 args.extend(self.rest)
-                "the runner cannot be started: ${native.start(bin, objects, image, out.may, args)}"
+                "the runner cannot be started: ${native.start(bin, objects, image, out.may, out.limits, args)}"
             } else { "the runner cannot be built: ${runner[1..]}" }
         }
     }

@@ -58,6 +58,7 @@ pub const libs = [_]Lib{
     std_("jsonrpc", false),
     std_("jwt", false),
     std_("kv", false),
+    std_("limits", true),
     std_("linear", false),
     std_("log", false),
     std_("lru", false),
@@ -125,6 +126,7 @@ pub const runtime_c = @embedFile("lib/runtime/squid.c");
 pub const trace_c = @embedFile("lib/runtime/trace.c");
 pub const profile_c = @embedFile("lib/runtime/profile.c");
 pub const confine_c = @embedFile("lib/runtime/confine.c");
+pub const gate_c = @embedFile("lib/runtime/gate.c");
 
 fn lib(name: []const u8) ?Lib {
     for (libs) |l| if (std.mem.eql(u8, l.name, name)) return l;
@@ -210,7 +212,7 @@ pub const Project = struct {
         const grant: manifest.Dep = if (id == 1) .{ .name = given, .trusted = true } else p.manifests.items[1].dep(given) orelse .{ .name = given };
         // The compiler's own library, when it is the program: `squidc test compiler/lib/std/fs.sq`.
         const own = id == 1 and std.mem.endsWith(u8, dir, "/lib/std");
-        try p.packages.append(p.a, .{ .name = given, .dir = dir, .trusted = grant.trusted, .allowed = grant.effects, .is_std = own });
+        try p.packages.append(p.a, .{ .name = given, .dir = dir, .trusted = grant.trusted, .allowed = grant.effects, .limits = m.limits, .is_std = own });
         try p.manifests.append(p.a, m);
         return id;
     }

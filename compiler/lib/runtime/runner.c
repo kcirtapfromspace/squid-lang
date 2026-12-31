@@ -27,6 +27,7 @@ static const char *native_frame(uintptr_t pc) {
 
 const SqTraceName sq_trace_names[] = {{0,0}};
 #include "squid.c"
+#include "gate.c"
 #include "confine.c"
 #include "native_modules.inc"
 #include "native_api.h"
@@ -110,8 +111,13 @@ int main(int argc, char **argv) {
     FILE *p = fdopen(policy, "rb");
     uint64_t words[2];
     if (!p || fread(words, sizeof words, 1, p) != 1 || words[0] != 0x31594c4f505153ULL ||
-        words[1] > 63 || fgetc(p) != EOF || ferror(p) || fclose(p)) invalid("policy");
+        words[1] > 1023) invalid("policy");
     sq_may = (uint32_t)words[1];
+    // The limits in squid.toml, if there are any.
+    static char limits[SQ_LIMITS_ROOM];
+    limits[fread(limits, 1, sizeof limits - 1, p)] = 0;
+    if ((*limits && sq_may < SQ_LIMIT_FILES) || fgetc(p) != EOF || ferror(p) || fclose(p)) invalid("policy");
+    sq_limits = limits;
     input = fdopen(image, "rb");
     if (!input) invalid("image descriptor");
     char magic[8];

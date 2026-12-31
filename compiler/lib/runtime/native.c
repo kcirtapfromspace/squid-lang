@@ -597,7 +597,7 @@ static int nb_nameless(NbBuild *b, SqStr dir) {
     return -1;
 }
 
-static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqVec *args) {
+static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may, SqStr limits, SqVec *args) {
     NbBuild b = {0};
     uint64_t words[2] = {0x31594c4f505153ULL, (uint64_t)may}; // "SQPOLY1"
     int policy[2] = {-1, -1};
@@ -606,7 +606,8 @@ static SqStr sqx_native_start(SqStr runner, SqStr dir, SqVec *image, int64_t may
     if (ok) {
         policy[0] = nb_above(policy[0]);
         policy[1] = nb_above(policy[1]);
-        ok = policy[0] >= 0 && policy[1] >= 0 && write(policy[1], words, sizeof words) == sizeof words;
+        ok = policy[0] >= 0 && policy[1] >= 0 && write(policy[1], words, sizeof words) == sizeof words &&
+             (!limits.len || write(policy[1], limits.ptr, (size_t)limits.len) == limits.len);
     }
     const char *p = (const char *)image->data;
     for (int64_t left = sq_vec_len(image); ok && left > 0;) {

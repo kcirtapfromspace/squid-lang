@@ -710,6 +710,7 @@ extern int sq_argc;
 extern char **sq_argv;
 void sq_start(int argc, char **argv);
 void sq_confine(void);
+const char *sq_narrow_files(const char *limits);
 int sq_finish(int code);
 typedef struct {
     const char *name;

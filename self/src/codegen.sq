@@ -24,7 +24,9 @@ pub struct Options {
 pub struct Name { name: str, path: str, line: i64, is_std: bool }
 
 pub struct Output {
+    /// `sq_may` and `sq_limits`.
     may: i64 = 0
+    limits: str = ""
     code: str
     libs: Vec(str)
     /// What each C function is called in the program; only with `lines`.
@@ -48,12 +50,13 @@ pub fn generate(mut s: sema.Sema, options: Options) !alloc !panic -> Output {
         + "\n// bodies\n"
         + g.bodies
     let may = if options.target == .native { g.may(options.tests) } else { 0 }
-    if options.target == .native { code += "const uint32_t sq_may = ${may};\n" }
+    let limits = if may >= 64 { g.s.packages[1].limits.text } else { "" }
+    if options.target == .native { code += "const uint32_t sq_may = ${may};\nconst char sq_limits[] = ${c_string(limits)};\n" }
     if options.target == .native { code += "const SqTraceName sq_trace_names[] = {\n" + g.trace_names + "    {0, 0}\n};\n" }
     let libs = g.libs.items()
     let names = g.names
     s = g.s
-    Output { code, libs, names, may }
+    Output { code, libs, names, may, limits }
 }
 
 struct Gen {
@@ -84,6 +87,8 @@ struct Gen {
     /// The program calls C that is not ours, or can start other programs: for `may`.
     foreign: bool = false
     spawns: bool = false
+    /// The calls of `std/limits` that are in the program, as bits of `sq_may`.
+    narrows: i64 = 0
     /// It has a `trusted fn` of its own or of a package, whose effects nobody checked.
     believed: bool = false
     lines: bool = false
@@ -895,8 +900,9 @@ fn Gen.may(self, tests: bool) !alloc !panic -> i64 {
     let started = has("proc")
     let c = self.foreign || self.believed || self.libs.len() > 0 || self.s.modules.any(|x| ["std/http", "std/ws", "std/sqlite", "std/postgres", "std/gzip"].contains(x.name))
     let local = net && (self.foreign || self.s.modules.any(|x| x.name == "std/postgres"))
-    let out = 0
-    for bit, on in [has("fs") || has("db"), net, started && self.spawns, local, started, c] { if on { out += 1 << bit } }
+    let limits = self.s.packages[1].limits
+    let out = self.narrows
+    for bit, on in [has("fs") || has("db"), net, started && self.spawns, local, started, c, limits.files, limits.network] { if on { out += 1 << bit } }
     out
 }
 
@@ -3491,6 +3497,8 @@ fn Fun.extern_call(mut self, mut g: Gen, n: tir.Node, inst: sema.Inst, info: sem
         return self.result(mut g, n, "x_${info.name}(${out})")
     }
     if lib.contains(":spawn") { g.spawns = true }
+    if lib == "squid:files" { g.narrows = g.narrows | 256 }
+    if lib == "squid:network" { g.narrows = g.narrows | 512 }
     if lib == "squid:tls" { g.libs.insert("curl") }
     // The runtime: a value of type `T` goes as a pointer, and types follow the arguments.
     let moves = lib.contains(":move")

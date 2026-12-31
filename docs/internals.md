@@ -197,12 +197,15 @@ writes the addresses into a file that `profile.zig` reads afterwards, so a progr
 
 ## Held to its signature
 
-`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in six bits, `sq_may`. `runtime/confine.c`, compiled at the end of each native
+`may()` in `codegen.zig`, and in `codegen.sq`, sums up what `main` says and what the program contains in ten bits, `sq_may`, and beside it stand the limits of `squid.toml` as text, `sq_limits`. `runtime/confine.c`, compiled at the end of each native
 program, makes a seccomp filter and Landlock rules from them, or a sandbox profile on a Mac. What users see is in [confinement.md](confinement.md).
 
 - On Linux with glibc it runs from `.preinit_array`, before the start code of any library. musl ignores that, so there `main` begins with it, and a Mac has nothing like it.
 - What a libc needs to live is found out by trying: after a change run `tests/confine.py` on macOS, with glibc and with musl, and once in a container whose seccomp profile
   refuses `landlock_*`.
+- `runtime/gate.c` is there only if the program has limits (`sq_may >= 64`), and always in the runner. The gate is a process that starts before anything is given up. On a Mac a process has one sandbox for its life. So for
+  `limits.files` the profile allows files to whoever holds an *extension*; the program begins with one for all files, and later gives it back for narrow ones, which the gate makes, once.
+- `tests/confine/older.c` makes a new kernel say that its Landlock is an old one.
 - `SQ_LAST_CALL` is the newest Linux system call that was looked at. Look at the new ones before you raise it.
 
 ## Native traps

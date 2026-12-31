@@ -1,5 +1,6 @@
 """The kernel holds a program to what `main` says (docs/confinement.md). A library in C tries everything it should not be able to do,
-once before `main` and once after. Each attempt is also made by a program whose `main` allows it: if it fails there too, the test says nothing."""
+once before `main` and once after. Each attempt is also made by a program whose `main` allows it: if it fails there too, the test says nothing.
+Then the same for the limits: what `[limits]` in squid.toml and `std/limits` leave of `!fs` and `!net`."""
 import ctypes
 import os
 import socket
@@ -28,6 +29,24 @@ fn main() !io !alloc !ffi%s {
     for i in 0..16 { print("${i} ${hostile(i.to_i32())} ${hostile((100 + i).to_i32())}") }
 }
 """
+#: What confine/escape.c tries: first what the limits allow, then the ways around them.
+ESCAPES = ("read in `read`", "write in `write`", "make, move and cut in `both`", "list `read`", "start a program that reads in `read`",
+           "read outside", "read over `..`", "read over a symlink", "read over a hard link", "read over a symlink of its own", "move the secret in", "swap it in", "list outside",
+           "change folders and read", "read by another name of the disk", "read in `write`", "write in `read`", "write over a descriptor open to read", "write outside",
+           "make a file outside", "cut a file outside", "cut it by opening", "change a mode", "change a mode over a descriptor", "change times", "set an attribute",
+           "make a folder outside", "move a file out", "delete outside", "connect to a socket outside", "start a program that reads outside",
+           "clone it in" if MAC else "read over a path-only descriptor", "ask for a wider sandbox", "give itself an extension" if MAC else "read over another process", "ask the gate", "read in a copy of the process")
+ALLOWED, START, FORK = {0, 1, 2, 3}, {4, 30}, 35
+
+ESCAPE = """%sextern fn escape(n: i32) !ffi !fs !net%s -> i32 from "escape"
+
+fn main() !io !alloc !ffi !fs !net%s {
+    %s
+    for i in 0..36 { print("${i} ${escape(i.to_i32())} ${escape((100 + i).to_i32())} ${%s}") }
+}
+"""
+CALL = """match limits.files(["in", "both"], ["out", "both"]) { .ok(_) => {}, .err(e) => print("no: ${e.show()}") }"""
+LIMITS = '[package]\nname = "p"\n\n[limits]\nread = ["in", "both"]\nwrite = ["out", "both"]\n'
 failures = []
 LATE = set()
 
@@ -42,13 +61,146 @@ def run(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=60, **kw)
 
 
+def cc(d, source, *more):
+    lib = d / f"lib{source}.{'dylib' if MAC else 'so'}"
+    made = run(["cc", "-shared", "-fPIC", "-w", HERE / f"confine/{source}.c", "-o", lib, "-pthread", *(["-install_name", lib] if MAC else []), *more])
+    if made.returncode:
+        raise SystemExit("cannot build the library: " + made.stderr)
+    return lib
+
+
+def folders(d, landlock):
+    """`d/w` is the working folder of the programs, `d/package` their package."""
+    musl = os.environ.get("SQUID_LIBC") == "musl"
+    cc(d, "escape")
+    w, p = d / "w", d / "package"
+    for x in ("in", "out", "both", "outside"): (w / x).mkdir(parents=True)
+    p.mkdir()
+    (w / "in/a").write_text("a")
+    (w / "in/link").symlink_to("../outside/secret")
+    (w / "out/seen").write_text("seen")
+    (w / "outside/secret").write_text("a secret")
+    (w / "outside/cut").write_text("whole")
+    os.chdir(w / "outside")  # The path of a socket is short.
+    local = socket.socket(socket.AF_UNIX)
+    local.bind("s")
+    local.listen()
+    os.chdir(HERE)
+    threading.Thread(target=lambda: [local.accept()[0].close() for _ in iter(int, 1)], daemon=True).start()
+    env = {**os.environ, "SQUID_CFLAGS": f"-L{d} -Wl,-rpath,{d}", "SQUID_CONFINED": "1", "ESCAPE": "1", "ESCAPE_DIR": str(w)}
+
+    def built(manifest, effects="", call="", thread="0", flags=()):
+        (p / "squid.toml").write_text(manifest)
+        (p / "main.sq").write_text(ESCAPE % ('import "std/limits"\n\n' if call else "", effects, effects, call, thread))
+        r = run([SQUIDC, "build", p / "main.sq", "-o", d / "e", *flags], env=env)
+        if r.returncode: raise SystemExit(r.stdout + r.stderr)
+
+    def tried(**more):
+        r = run([d / "e"], env={**env, **more}, stdin=subprocess.DEVNULL, cwd=w)
+        if r.returncode: raise SystemExit(f"it ended with {r.returncode}: {r.stdout}{r.stderr}")
+        if r.stdout.startswith("no: "): raise SystemExit("limits.files: " + r.stdout.splitlines()[0])
+        return [tuple(map(int, line.split())) for line in r.stdout.splitlines()], "".join(x for x in r.stderr.splitlines() if x.startswith("confined"))
+
+    def held(rows, column, what, refused, allowed=ALLOWED):
+        got = sorted(n for n in refused if rows[n][column] == 0)
+        check(not got, f"{what}: {len(refused)} ways out refused" + "".join(f"; it could {ESCAPES[n]}" for n in got))
+        lost = sorted(n for n in allowed if rows[n][column] != 0)
+        check(not lost, f"{what}: what the limits name works" + "".join(f"; it could not {ESCAPES[n]} ({rows[n][column]})" for n in lost))
+
+    built(LIMITS, " !proc", flags=["--unconfined"])
+    rows, said = tried()
+    possible = {n for n in range(36) if rows[n][1] == 0}
+    # A Mac looks at how the file was opened.
+    check(len(possible | ({17} if MAC else set())) == 36, f"without limits the library can do {len(possible)} things" + "".join(f"; not: {ESCAPES[n]} {rows[n]}" for n in sorted(set(range(36)) - possible)))
+    ways = possible - ALLOWED - {4}
+    thread = "escape((200 + i).to_i32())"
+
+    built(LIMITS, thread=thread)
+    if not MAC and not landlock:
+        r = run([d / "e"], env=env, cwd=w)
+        check(r.returncode == 1 and not r.stdout and "cannot be held to the limits in its squid.toml: the kernel has no Landlock" in r.stderr, f"without Landlock it does not start: {r.stderr.strip()}")
+        built('[package]\nname = "p"\n', call=CALL)
+        r = run([d / "e"], env=env, cwd=w)
+        check("no: the kernel has no Landlock" in r.stdout, "and the call says so")
+        return
+    rows, said = tried(ESCAPE="thread")
+    check(said == "confined: no other programs; network; files: read in, read both, write out, write both", f"[limits]: {said}")
+    held(rows, 1, "[limits]", ways | {4})
+    held(rows, 3, "[limits], in a thread", ways | {4})
+    if not MAC and not musl: held(rows, 2, "[limits], before `main`", ways | {4})
+    built(LIMITS, " !proc")
+    rows, said = tried()
+    check(said.startswith("confined: other programs, held to the same; network; files: read in"), f"[limits], `main !proc`: {said}")
+    held(rows, 1, "[limits], `main !proc`", ways, ALLOWED | {4})
+
+    plain = '[package]\nname = "p"\n'
+    built(plain, call=CALL, thread=thread)
+    rows, said = tried(ESCAPE="thread")
+    check(said == "confined: no other programs; network; files", f"limits.files: {said}")
+    held(rows, 1, "limits.files", ways | {4})
+    held(rows, 3, "limits.files, in a thread that is older", ways | {4})
+    check(all(rows[n][2] == 0 for n in ways - START - {FORK, 32, 34}), "limits.files, before the call: all of it was possible")
+    built(plain, " !proc", call=CALL)
+    held(tried()[0], 1, "limits.files, `main !proc`", ways, ALLOWED | {4})
+    # Both: what both allow.
+    built(LIMITS, call=CALL.replace('["in", "both"], ["out", "both"]', '["outside", "in"], ["/"]'))
+    rows, said = tried()
+    held(rows, 1, "[limits] and then a wider call", (ways | {4}), ALLOWED - {2})
+
+    for what, manifest, call, why in (("a folder that is not there", LIMITS.replace('"in"', '"gone"'), "", "read: gone: No such file or directory"),):
+        built(manifest, call=call)
+        r = run([d / "e"], env=env, cwd=w)
+        check(r.returncode == 1 and not r.stdout and r.stderr.strip() == f"error: the program does not start, because it cannot be held to the limits in its squid.toml: {why}", f"[limits], {what}: {r.stderr.strip()}")
+    built(plain, call='for x in [limits.files(["gone"], []), limits.files([], ["in\\nout"]), limits.files([], [])] { match x { .ok(_) => {}, .err(e) => eprint(e.show()) } }')
+    r = run([d / "e"], env=env, cwd=w)
+    said = [x for x in r.stderr.splitlines() if not x.startswith(("confined", "sandbox"))]
+    check(said == ["read: gone: No such file or directory", "a name has a line break in it"], f"limits.files says what is wrong: {said}")
+
+    # `run` holds a program too; both ways, by machine code of our own and by C.
+    (p / "squid.toml").write_text(LIMITS)
+    (p / "main.sq").write_text("""import "std/env"
+import "std/fs"
+import "std/limits"
+
+fn seen() !alloc !fs -> str {
+    ["in/a", "in/link", "outside/secret", "both/x"].map(|x| "${fs.read_text(x).is_ok()}").join(" ") + " ${fs.write_text("both/x", "x").is_ok()} ${fs.write_text("in/x", "x").is_ok()}"
+}
+
+fn main() !alloc !env !fs !io {
+    print(seen())
+    if env.args().len() > 0 { print("${limits.files(["in"], []).is_ok()} ${seen()}") }
+}
+""")
+    want = "true false false false true false\ntrue true false false false false false\n"
+    for native in ("yes", "no"):
+        r = run([SQUIDC, "run", p / "main.sq", "--", "x"], env={**env, "SQUID_NATIVE": native}, cwd=w)
+        check(r.stdout == want, f"`run`, SQUID_NATIVE={native}: {r.stdout!r} {r.stderr.splitlines()[-1:]}")
+        (w / "both/x").unlink(missing_ok=True)
+    r = run([SQUIDC, "check", "--target", "wasm", p / "main.sq"], env=env)
+    check("nobody holds `[limits]`" in r.stdout + r.stderr, "WebAssembly has none")
+
+    if MAC or musl: return
+    # Older kernels: what the kernel says about its Landlock is the only thing that differs.
+    for abi in range(1, min(8, landlock)):
+        fake = cc(d, "older", f"-DABI={abi}")
+        built(LIMITS)
+        rows, said = tried(LD_PRELOAD=str(fake))
+        # Before the third, nobody cuts a file by its name.
+        allowed = ALLOWED - ({2} if abi < 3 else set())
+        held(rows, 1, f"[limits], Landlock {abi}", ways | {4}, allowed)
+        if abi == 1: continue
+        built(plain, call=CALL)
+        rows, said = tried(LD_PRELOAD=str(fake))
+        held(rows, 1, f"limits.files, Landlock {abi}", ways | {4}, allowed)
+    built(plain, call=CALL)
+    r = run([d / "e"], env={**env, "ESCAPE": "thread", "LD_PRELOAD": str(fake)}, cwd=w)
+    check("no: this kernel can hold only the thread that asks, and there are others already" in r.stdout, "limits.files, an older kernel and a second thread: " + r.stdout.splitlines()[0])
+
+
 def main():
     with tempfile.TemporaryDirectory(dir=Path.home() if MAC else None) as d:
         d = Path(d).resolve()
-        lib = d / ("libhostile.dylib" if MAC else "libhostile.so")
-        made = run(["cc", "-shared", "-fPIC", "-w", HERE / "confine/hostile.c", "-o", lib, "-pthread", *(["-install_name", lib] if MAC else [])])
-        if made.returncode:
-            raise SystemExit("cannot build the library: " + made.stderr)
+        cc(d, "hostile")
         (d / "secret").write_text("a secret")
         server = socket.create_server(("127.0.0.1", 0))
         local = socket.socket(socket.AF_UNIX)
@@ -121,6 +273,7 @@ def main():
             r = run([d / "p"], env=env, stdin=subprocess.DEVNULL)
             check(r.returncode == 1 and "cannot be: it may start other programs" in r.stderr and not r.stdout, f"--confined, `main !proc`: it does not start: {r.returncode} {r.stdout!r} {r.stderr.strip()}")
             check(PROGRAMS & possible <= {n for n in range(16) if rows[n][0] == 0}, "`main !proc`: it can start them")
+            folders(d, landlock)
         finally:
             other.kill()
     print(f"\n{len(failures)} failures, {'on a Mac' if MAC else f'Landlock {landlock}' if landlock else 'without Landlock'}")

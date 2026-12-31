@@ -14,7 +14,7 @@ pub const LIBS = [
     "_lz", "_search", "audio", "base", "bigint", "binfmt", "bits", "blake", "brotli", "bytes", "cbor", "cli", "color", "config",
     "cron", "crypto", "csv", "decimal", "diagram", "diff", "env", "explore", "font", "fs", "fuzzy", "gguf",
     "git", "glob", "graph", "gzip", "hash", "heap", "html", "http", "image", "io", "jpeg", "json", "jsonrpc",
-    "jwt", "kv", "linear", "log", "lru", "lz4", "mail", "markdown", "math", "mcp", "merkle", "metrics",
+    "jwt", "kv", "limits", "linear", "log", "lru", "lz4", "mail", "markdown", "math", "mcp", "merkle", "metrics",
     "mime", "msgpack", "native", "net", "noise", "ordered", "otel", "parquet", "path", "pdf", "png", "pool",
     "postgres", "proc", "proto", "rand", "ratelimit", "rational", "redis", "regex", "retry", "schedule",
     "schema", "semver", "sketch", "snappy", "sql", "sqlite", "sse", "stats", "svg", "syntax", "tar", "task",
@@ -90,7 +90,7 @@ pub fn Project.open_package(mut self, dir: str, name: Option(str)) !alloc !fs ->
     let grant = if id == 1 { manifest.Dep { name: given, is_trusted: true } }
     else { self.manifests[1].dep(given) ?? manifest.Dep { name: given } }
     let own = id == 1 && dir.ends_with("/lib/std")
-    self.packages.push(sema.Package { name: given, dir, is_trusted: grant.is_trusted, allowed: grant.effects, is_std: own })
+    self.packages.push(sema.Package { name: given, dir, is_trusted: grant.is_trusted, allowed: grant.effects, limits: m.limits, is_std: own })
     self.manifests.push(m)
     id
 }

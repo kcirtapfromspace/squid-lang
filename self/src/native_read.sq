@@ -132,6 +132,7 @@ pub struct Unit {
     main: i64 = -1
     /// What the kernel is to let the program do.
     may: i64 = 0
+    limits: str = ""
     refused: Vec(Refused) = []
 }
 
@@ -366,7 +367,7 @@ const WORDS = [
     "SQ_DEF", "SQ_MINE", "SQ_ENTRY", "SQ_BY_VALUE", "SQ_UNUSED", "__asm__", "SQ_SYMBOL",
     "if", "else", "for", "switch", "case", "break", "continue", "return", "goto",
     "sizeof", "offsetof", "SQ_UNLIKELY", "__builtin_unreachable", "memset", "sqx_Vec_push",
-    "void", "main", "init_constants", "sq_trace_names", "sq_may", "?"
+    "void", "main", "init_constants", "sq_trace_names", "sq_may", "sq_limits", "?"
 ]
 const W_STRUCT = 256
 const W_UNION = 257
@@ -405,8 +406,9 @@ const W_MAIN = 289
 const W_INIT = 290
 const W_TRACE_NAMES = 291
 const W_MAY = 292
+const W_LIMITS = 293
 /// No word at all: what stands in for one where none was found.
-const W_NONE = 293
+const W_NONE = 294
 
 struct Token { kind: i64, from: i64, to: i64 }
 
@@ -862,6 +864,15 @@ fn Reader.top(mut self) !alloc !panic {
     }
     if w == W_TRACE_NAMES {
         self.trace_names()
+        return
+    }
+    if w == W_LIMITS {
+        self.want('[')
+        self.want(']')
+        self.want('=')
+        if self.kind() == TEXT { self.u.limits = self.unescape(self.i) }
+        self.want(TEXT)
+        self.want(';')
         return
     }
     self.f.name = name

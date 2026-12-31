@@ -9,8 +9,8 @@ pub extern fn compile_one(cache: str, code: str, flags: Vec(str), libs: Vec(str)
 /// What this program runs on: `arm64-macos`, `arm64-linux`, `x64-macos`, `x64-linux`, or nothing for any other.
 pub extern fn machine() -> str from "squid:spawn"
 
-/// Starts `runner` in place of this program. The machine code and what it may do travel by two files that have no name, so that
+/// Starts `runner` in place of this program. The machine code and what it may do, with the limits in squid.toml, travel by two files that have no name, so that
 /// nobody can put others in their place. It comes back only with the reason why not.
-pub extern fn start(runner: str, dir: str, image: Vec(u8), may: i64, args: Vec(str)) !alloc !env !fs !proc -> str from "squid:spawn"
+pub extern fn start(runner: str, dir: str, image: Vec(u8), may: i64, limits: str, args: Vec(str)) !alloc !env !fs !proc -> str from "squid:spawn"
 
 test "the machine is one that is known" { assert(["arm64-macos", "arm64-linux", "x64-macos", "x64-linux", ""].contains(machine())) }
