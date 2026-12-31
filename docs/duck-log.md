@@ -19649,6 +19649,8 @@ The sandbox had refused every listener, so the coordinator ran what needs one. W
 - *A request in a group opened a connection of its own*, 20 for 20, since its curl handle was new each time. Handles are kept in pairs now, inside of groups and outside: one connection.
 - *A test expected too much.* A WebSocket whose time runs out in the middle of a message is closed, today as before; between two messages it goes on. Both are tested now.
 - The first form of the test for the threads waited for a line that `print` had kept back.
+- *Is the server slower?* By the clock it seemed so, by up to 19 % on a computer that others were using. By the processor's count of instructions it is not:
+  26,530 for each request before and 26,469 after, with 32 at a time, and 46,460 and 46,731 with one (three runs each).
 
 Codex's account:
 
