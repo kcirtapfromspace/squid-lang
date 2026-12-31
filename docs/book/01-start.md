@@ -13,7 +13,7 @@ curl -fsSL https://squid-lang.org/install.sh | sh
 
 The script fetches the latest release, compares its checksum and puts `squidc` in `~/.local/bin`. `SQUID_BIN` names another
 folder, `SQUID_VERSION=v0.2.0` another release. Up to 0.2.0 you also need a C compiler; from 0.3.0 on
-one comes along, for all but programs that link libraries of the system: `xcode-select --install` on a Mac,
+the installer fetches one, for all but `--sanitize`, `squidc profile` and programs that link libraries of the system: `xcode-select --install` on a Mac,
 `apt install clang` on Debian.
 
 To build it yourself you need Zig 0.16 as well. Clone the branch `v1`, since `main` holds the first Squid, another language:

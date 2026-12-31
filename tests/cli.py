@@ -194,7 +194,7 @@ fn main() !alloc !io !proc -> Result(i64) {
 
     # The C compiler that came along is for programs that need no library of the system, and only where nobody chose another.
     chosen = {name: ENV.pop(name) for name in ("SQUID_CC", "CC", "SQUID_HOME") if name in ENV}
-    own, used = tmp / "home/llvm/cc", tmp / "used"
+    own, used = tmp / "home/cc", tmp / "used"
     own.parent.mkdir(parents=True)
     own.write_text(f'#!/bin/sh\necho >> "{used}"\nexec {shutil.which(chosen.get("SQUID_CC", "cc"))} "$@"\n')
     own.chmod(0o755)

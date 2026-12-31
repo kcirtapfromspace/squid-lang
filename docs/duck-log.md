@@ -19400,3 +19400,56 @@ with every push and before a draft can exist.
 ### Published
 
 0.2.0 went out on 2026-12-30: four binaries, each installed and used on its own system before the draft existed. The site was changed after the release, not before, so that it never named a command that did not work.
+
+## v1, Round 22: nothing else to install, and machine code of our own (begun 2026-12-30)
+
+The user: "Generate machine code directly, so installing Squid is enough and test builds get faster. This is the biggest job." Then, after a look at what Rust and Blood do: "sounds like we should use llvm, we should aim for that Rust High Bar."
+
+This opens a choice that SQUID.md had closed: C, and nothing but C. C stays as the one lowering. What compiles it is new.
+
+### Two designs, made apart (Claude, Codex), and one decision
+
+- `squidc build`: LLVM, which comes along with Squid. The same C as before goes in.
+- `squidc run` and `squidc test`: our own machine code for ARM and Intel, run by a runner that has the runtime compiled beforehand. What it cannot do goes the first way.
+- One lowering, `codegen.sq`. A second one from the typed tree would have to repeat every rule about ownership, and the two would drift apart.
+
+### Measured first
+
+| | |
+|---|---|
+| Rust, a program of one line, dev build | 60 ms, of which LLVM 1 ms and the linker about 30. It is quick since the library is compiled beforehand |
+| `squidc run`, one line, runtime in the cache | 0.13 s; from nothing 0.34 s |
+| `squidc run` of the whole compiler, 18 cores | 1.65 s from nothing; 3.6 s with 4 jobs, 6.3 s with 2 |
+| Code put into memory and started by a runner that macOS knows | 2 ms |
+| A new file with a program in it, first start on macOS | 25 to 100 ms |
+
+An earlier number of 8.75 s for the compiler was that of one C file in one piece, which `squidc run` never does. It was told to the user, and taken back.
+
+### Codex (critique of the decision)
+
+- *The permissions must not come out of the file that holds the code.* Taken. They come from the compiler, by a way of their own.
+- *Refusing C that the reader does not know is not enough.* Known constructs can change their meaning in silence: widths, promotions, the order of effects, copies of structs. Taken: every tree is checked, and compared by running, with the fallback switched off.
+- *Reading C text is a first step and no more.* Taken. `codegen.sq` should build the tree itself later.
+- *Whoever ships Zig looks after Zig.* See below.
+
+### LLVM, first try: packed by us
+
+39 to 45 MB for each system, cut out of Zig's archive. It worked at once. Codex's review of the code: hold it. The archives hold Apple's headers and glibc's sources without their licences, and nobody could say whether we may pass on `libSystem.tbd`. Five more: glibc 2.28 for everybody, so nothing on Alpine and no `gettid` on a new Debian; a moment during an update without a compiler; a damaged folder that no second installation repaired; a cache that did not notice another compiler; nothing without `HOME`.
+
+### Second try: fetched from Zig itself
+
+We pass nothing on. The installer takes Zig's own archive from ziglang.org, 50 MB, and compares it with the checksum in our release. Each version has a folder of its own, and one small file, `cc`, says which one counts. It is replaced in one step, after it has built a program and run it. Programs are made for the glibc of the machine, or carry musl.
+
+Tried without a compiler, a linker or a network on Debian 13, Ubuntu 20.04 and Alpine, all ARM: install, use, confinement, damage and repair, two installers at once, no `HOME`. On a Mac with an empty `PATH`.
+
+Two mistakes were in the tests and not in the compiler. `cli` took the object files of LLVM's own cache for ours. `libs_packing` sorted Git's names together with their checksums, which went wrong on the day that `v0.2.0` stood beside `v0`.
+
+### Codex (second review): two serious, four small, all taken
+
+- *Two installers at once can delete each other's LLVM, and leave a `cc` that points nowhere.* True, and so was the next.
+- *An update that does not work takes the one away that did.* Now each installation has a folder of its own, and `cc` changes only after the new one has built a program and run it. What was replaced goes a day later, with the next installation: a build may still be using it.
+- *`set -e` does not count inside of a condition.* The whole installation of LLVM ran in one. Now it runs in a shell of its own.
+- *The check without Xcode could take its object files from the run before it.* It has a cache of its own now.
+- *"No C compiler to install" is too much.* `--sanitize`, `squidc profile` and programs with libraries of the system still need `cc`. The documents say so.
+
+Tried again on the three systems: an LLVM that does not work, a step that fails, three installers at once, three interruptions, a deleted compiler. After each of them a program could be built.

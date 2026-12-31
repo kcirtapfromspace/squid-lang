@@ -2,8 +2,8 @@
 
 ## Next
 
-- **No C compiler to install.** The installer brings one along, LLVM in one folder (about 40 MB), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first, and programs
-  with curl, SQLite, zlib, PostgreSQL or C libraries of your own still use `cc`. `SQUID_LLVM=no` leaves it out.
+- **No C compiler to install.** The installer fetches one, LLVM as the Zig project builds it (50 MB, from ziglang.org), and `squidc` uses it for every program that needs no library of the system. `SQUID_CC` and `CC` still come first.
+  `cc` is still needed for programs with curl, SQLite, zlib, PostgreSQL or C libraries of your own, for `--sanitize` and for `squidc profile`. `SQUID_LLVM=no` leaves it out.
 
 ## 0.2.0 (2026-12-30)
 

@@ -29,10 +29,8 @@ for target in aarch64-macos x86_64-macos aarch64-linux-musl x86_64-linux-musl; d
     rm -r "$out/$name"
 done
 rm "$out/squidc.c"
-# The C compiler that goes with it. LLVM_PACKS is a folder that has them already.
-for target in aarch64-macos x86_64-macos aarch64-linux x86_64-linux; do
-    if [ -f "${LLVM_PACKS:-}/squid-llvm-$target.tar.xz" ]; then cp "$LLVM_PACKS/squid-llvm-$target.tar.xz" "$out/"; else tools/llvm.sh $target "$out"; fi
-done
+# Where the installer finds the C compiler that goes with it, and its checksum.
+cp tools/llvm.sums "$out/"
 cd "$out"
-{ sha256sum ./*.tar.* 2>/dev/null || shasum -a 256 ./*.tar.*; } | sed 's|\./||' > SHA256SUMS
+{ sha256sum ./*.tar.gz llvm.sums 2>/dev/null || shasum -a 256 ./*.tar.gz llvm.sums; } | sed 's|\./||' > SHA256SUMS
 cat SHA256SUMS

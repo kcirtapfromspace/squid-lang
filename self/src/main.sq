@@ -297,7 +297,7 @@ fn App.compile(mut self, mut f: Program, options: codegen.Options) !alloc !env !
 /// The C compiler that came with squidc, LLVM in a folder of its own. It knows no libraries of the system, only C itself.
 fn own_cc() !alloc !env !fs -> Option(str) {
     let home = env.get("SQUID_HOME") ?? "${env.get("HOME") ?? ""}/.local/share/squid"
-    let cc = home + "/llvm/cc"
+    let cc = home + "/cc"
     if fs.exists(cc) { .some(cc) } else { .none }
 }
 

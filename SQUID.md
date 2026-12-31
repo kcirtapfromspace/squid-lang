@@ -28,7 +28,7 @@ byte for byte.
 | Allocator arguments, `str_free`, `vec_free` | Values own their memory; nothing to free | Double free, use after free and leaks were all accepted |
 | `Vec`/`HashMap` are shared handles | Values. A copy is a copy | Mutation is visible: `mut` in the signature and at the call |
 | A dropped `Result` compiles | Every non-`unit` value must be used | A failed `write_file` went unnoticed |
-| Interpreter, LLVM and C backends | C only | Three implementations of each feature |
+| Interpreter, LLVM and C backends | C only, compiled by LLVM since 2026-12-30 (duck log, Round 22) | Three implementations of each feature |
 | Imports merge all names | `import "./flights"` gives `flights.record` | You can see where a name comes from |
 | Prints `main`'s result, exits 0 | `main`'s result is the exit code | |
 
@@ -139,7 +139,7 @@ test "labels" {
 ## Tools
 
 `squidc new | check | build | run | test | fmt | fix | lsp | doc | add | fetch`. A C compiler is needed
-to build: since 2026-12-30 one comes along (LLVM), and `cc` or `$SQUID_CC` do as well. `squid.toml` holds name, entry, dependencies (path or git, locked by
+to build: since 2026-12-30 the installer fetches one (LLVM), and `cc` or `$SQUID_CC` do as well. `squid.toml` holds name, entry, dependencies (path or git, locked by
 commit) and what each may do.
 
 ## Library

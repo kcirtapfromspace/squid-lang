@@ -14,17 +14,8 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
-      # 170 MB that change only with tools/llvm.sums and tools/llvm.sh.
-      - id: llvm
-        uses: actions/cache@v4
-        with:
-          path: packs
-          key: llvm-${{ hashFiles('tools/llvm.sums', 'tools/llvm.sh') }}
-      - if: steps.llvm.outputs.cache-hit != 'true'
-        run: for t in aarch64-macos x86_64-macos aarch64-linux x86_64-linux; do tools/llvm.sh $t packs; done
       - run: tools/release.sh dist
         env:
-          LLVM_PACKS: packs
           TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
       - uses: actions/upload-artifact@v4
         with:
@@ -44,10 +35,15 @@ jobs:
         with:
           name: dist
           path: dist
+      # Zig asks not to be downloaded with every push.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.local/share/squid
+          key: llvm-${{ matrix.os }}-${{ hashFiles('tools/llvm.sums', 'tools/install.sh') }}
       - run: SQUID_URL="file://$PWD/dist" sh tools/install.sh
       - run: tools/try.sh "$HOME/.local/bin/squidc"
       # On a machine without a C compiler, a linker or a network. `env -i` hides Xcode; a bare Debian has nothing to hide.
       - if: runner.os == 'macOS'
-        run: env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin DEVELOPER_DIR=/nonexistent tools/try.sh "$HOME/.local/bin/squidc"
+        run: env -i HOME="$HOME" SQUID_CACHE="$RUNNER_TEMP/fresh" PATH=/usr/bin:/bin:/usr/sbin:/sbin DEVELOPER_DIR=/nonexistent tools/try.sh "$HOME/.local/bin/squidc"
       - if: runner.os == 'Linux'
         run: docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e SQUID_HOME=/share -v "$HOME/.local/bin/squidc:/squidc:ro" -v "$HOME/.local/share/squid:/share:ro" -v "$PWD/tools/try.sh:/try.sh:ro" debian:trixie-slim sh -c '! command -v cc && ! command -v ld && sh /try.sh /squidc'

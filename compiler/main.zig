@@ -236,7 +236,7 @@ const App = struct {
     /// The C compiler that came with squidc, LLVM in a folder of its own. It knows no libraries of the system, only C itself.
     fn ownCc(app: *App, p: *project.Project) ?[]const u8 {
         const home = app.env.get("SQUID_HOME") orelse p.diags.print("{s}/.local/share/squid", .{app.env.get("HOME") orelse ""});
-        const cc = p.diags.print("{s}/llvm/cc", .{home});
+        const cc = p.diags.print("{s}/cc", .{home});
         return if (p.exists(cc)) cc else null;
     }
 
