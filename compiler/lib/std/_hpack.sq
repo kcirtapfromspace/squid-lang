@@ -1,0 +1,374 @@
+/// Header compression for HTTP/2 (RFC 7541), and what HTTP/3 has of it.
+
+import "std/bytes"
+import "std/http"
+
+/// How many bits Huffman's code has for each byte and for the end, with A for five. The codes themselves follow from that:
+/// the shorter ones first, and those of one length in the order of the bytes.
+const LENGTHS = "ISXXXXXXXTZXXZXXXXXXXXZXXXXXXXXXBFFHIBDGFFDGDBBBAAABBBBBBBCDKBHFIBCCCCCCCCCCCCCCCCCCCCCCDCDIOIJBKABABABBBACCBBBABCBAABCCCCCKGJIXPRPPRRRSRSSSSSTSTTRSTSSSSQRSRSSTRQPRRSSQSRRTQRSSQQRQSRSSPRRRSRRSVVPORSRUVVVWWVTUOQVWWVWTQQVVXWWWPTPQRQQSRRUUTTVSVWVVWWWWWXWWWWWVZ"
+
+/// For each place between two codes and the next four bits: the place after them, the byte that ended there times 256, and these.
+const STEPS: Vec(i32) = _steps()
+const BYTE: i32 = 65536
+const LAST: i32 = 131072
+const WRONG: i32 = 262144
+
+fn _steps() !alloc -> Vec(i32) {
+    // Two ways for each place, 0 for none yet, and below zero for a byte.
+    let ways: Vec(i64) = [0, 0]
+    let code = 0
+    for bits in 5..31 {
+        code *= 2
+        for b in 0..257 {
+            if LENGTHS.byte(b).to_i64() - 60 != bits { continue }
+            let at = 0
+            for k in 1..bits {
+                let way = at * 2 + ((code >> (bits - k)) & 1)
+                if ways[way] == 0 {
+                    ways[way] = ways.len() / 2
+                    ways.extend([0, 0])
+                }
+                at = ways[way]
+            }
+            ways[at * 2 + (code & 1)] = -1 - b
+            code += 1
+        }
+    }
+    // What is left of the last byte is filled with the start of the end mark, which is all ones.
+    let last: Vec(bool) = Vec.filled(ways.len() / 2, false)
+    let at = 0
+    for _ in 0..8 {
+        last[at] = true
+        at = ways[at * 2 + 1]
+    }
+    let out: Vec(i32) = []
+    for start in 0..ways.len() / 2 {
+        for four in 0..16 {
+            let at = start
+            let step: i32 = 0
+            for k in 0..4 {
+                let way = ways[at * 2 + ((four >> (3 - k)) & 1)]
+                if way == -257 { step = WRONG } else if way < 0 { step = step | BYTE | (-1 - way).to_i32() * 256 }
+                at = max(way, 0)
+            }
+            if last[at] { step = step | LAST }
+            out.push(step | at.to_i32())
+        }
+    }
+    out
+}
+
+fn _huffman(data: Vec(u8), from: i64, to: i64) !alloc -> Option(Vec(u8)) {
+    let out: Vec(u8) = []
+    out.reserve((to - from) * 8 / 5)
+    let step = LAST
+    for i in from..to {
+        let b = data[i].to_i64()
+        step = STEPS[(step & 255).to_i64() * 16 + (b >> 4)]
+        if step & BYTE != 0 { out.push(((step >> 8) & 255).to_u8()) }
+        if step & WRONG != 0 { return .none }
+        step = STEPS[(step & 255).to_i64() * 16 + (b & 15)]
+        if step & BYTE != 0 { out.push(((step >> 8) & 255).to_u8()) }
+        if step & WRONG != 0 { return .none }
+    }
+    if step & LAST == 0 { .none } else { .some(out) }
+}
+
+/// The number that begins in the lowest `bits` of the byte at `at`, or -1 if it is cut off or larger than anything has reason to be.
+pub fn number(data: Vec(u8), mut at: i64, bits: i64) -> i64 {
+    if at < 0 || at >= data.len() { return -1 }
+    let most = (1 << bits) - 1
+    let n = data[at].to_i64() & most
+    at += 1
+    if n < most { return n }
+    for k in 0..5 {
+        if at >= data.len() { return -1 }
+        let b = data[at].to_i64()
+        at += 1
+        n += (b & 127) << (k * 7)
+        if b < 128 { return n }
+    }
+    -1
+}
+
+pub fn put_number(mut out: Vec(u8), kind: i64, bits: i64, n: i64) !alloc {
+    let most = (1 << bits) - 1
+    if n < most { return out.push((kind | n).to_u8()) }
+    out.push((kind | most).to_u8())
+    let rest = n - most
+    while rest >= 128 {
+        out.push((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+}
+
+/// The text whose length begins in the lowest `bits`. The bit above them says whether it is in Huffman's code. `size` grows by what it had.
+pub fn text(data: Vec(u8), mut at: i64, bits: i64, mut size: i64) !alloc -> Option(str) {
+    if at < 0 || at >= data.len() { return .none }
+    let packed = (data[at].to_i64() >> bits) & 1 == 1
+    let n = number(data, mut at, bits)
+    if n < 0 || n > data.len() - at { return .none }
+    let start = at
+    at += n
+    if !packed {
+        size += n
+        return .some(str.from_utf8_lossy(data[start..at]))
+    }
+    let .some(plain) = _huffman(data, start, at) else { return .none }
+    size += plain.len()
+    .some(str.from_utf8_lossy(plain))
+}
+
+const STATIC: Vec(http.Header) = _static()
+
+fn _static() !alloc -> Vec(http.Header) {
+    let names = ":authority|:method=GET|:method=POST|:path=/|:path=/index.html|:scheme=http|:scheme=https|:status=200|:status=204|:status=206|:status=304|:status=400|:status=404|:status=500|accept-charset|accept-encoding=gzip, deflate|accept-language|accept-ranges|accept|access-control-allow-origin|age|allow|authorization|cache-control|content-disposition|content-encoding|content-language|content-length|content-location|content-range|content-type|cookie|date|etag|expect|expires|from|host|if-match|if-modified-since|if-none-match|if-range|if-unmodified-since|last-modified|link|location|max-forwards|proxy-authenticate|proxy-authorization|range|referer|refresh|retry-after|server|set-cookie|strict-transport-security|transfer-encoding|user-agent|vary|via|www-authenticate"
+    names.split("|").map(|line| {
+        let i = line.find("=") ?? line.len()
+        http.Header { name: line[..i], value: line[min(i + 1, line.len())..] }
+    })
+}
+
+struct Entry { field: http.Header, size: i64 }
+
+/// What a side has said before, so that it need not say it again. The oldest is first, and `gone` of them are not there any more.
+pub struct Table {
+    entries: Vec(Entry) = []
+    gone: i64 = 0
+    size: i64 = 0
+    limit: i64 = 4096
+}
+
+pub fn Table.shrink(mut self: Table, limit: i64) {
+    while self.size > limit && self.gone < self.entries.len() {
+        self.size -= self.entries[self.gone].size
+        self.gone += 1
+    }
+}
+
+fn Table.add(mut self: Table, field: http.Header, size: i64) !alloc {
+    self.shrink(self.limit - size)
+    if self.gone * 2 >= self.entries.len() {
+        self.entries = self.entries[self.gone..]
+        self.gone = 0
+    }
+    if size > self.limit { return }
+    self.entries.push(Entry { field, size })
+    self.size += size
+}
+
+fn Table.get(self: Table, i: i64) -> Option(Entry) {
+    if i < 1 { return .none }
+    if i <= STATIC.len() {
+        let field = STATIC[i - 1]
+        return .some(Entry { field, size: field.name.len() + field.value.len() + 32 })
+    }
+    let k = self.entries.len() - (i - STATIC.len())
+    if k >= self.gone { .some(self.entries[k]) } else { .none }
+}
+
+/// Takes a block apart. `total` is how large the fields are, counted as in the table. What goes beyond `most` is read for the sake of
+/// the table and not kept: a few bytes can stand for very many. False if it is broken, and the table with it.
+pub fn Table.decode(mut self: Table, data: Vec(u8), most: i64, mut fields: Vec(http.Header), mut total: i64) !alloc -> bool {
+    let at = 0
+    let first = true
+    while at < data.len() {
+        let b = data[at].to_i64()
+        if b & 224 == 32 {
+            let limit = number(data, mut at, 5)
+            if !first || limit < 0 || limit > 4096 { return false }
+            self.limit = limit
+            self.shrink(limit)
+            continue
+        }
+        first = false
+        let entry = Entry { field: http.Header { name: "", value: "" }, size: 32 }
+        if b >= 128 {
+            let .some(known) = self.get(number(data, mut at, 7)) else { return false }
+            entry = known
+        } else {
+            let i = number(data, mut at, if b >= 64 { 6 } else { 4 })
+            if i == 0 {
+                let .some(name) = text(data, mut at, 7, mut entry.size) else { return false }
+                entry.field.name = name
+            } else {
+                let .some(known) = self.get(i) else { return false }
+                entry.field.name = known.field.name
+                entry.size = known.size - known.field.value.len()
+            }
+            let .some(value) = text(data, mut at, 7, mut entry.size) else { return false }
+            entry.field.value = value
+            if b >= 64 { self.add(entry.field, entry.size) }
+        }
+        total += entry.size
+        if total <= most { fields.push(entry.field) }
+    }
+    true
+}
+
+/// The other direction. It remembers whole lines, as `http.c` writes them: `Content-Type: text/html`.
+pub struct Encoder {
+    lines: Vec(str) = []
+    size: i64 = 0
+    limit: i64 = 4096
+    /// The lowest limit since the last block, if the other side has set one.
+    told: Option(i64) = .none
+}
+
+/// The other side wants the table to be no larger than this.
+pub fn Encoder.set_limit(mut self: Encoder, wanted: i64) !alloc {
+    let limit = clamp(wanted, 0, 4096)
+    if limit == self.limit && self.told.is_none() { return }
+    self.told = .some(min(limit, self.told ?? limit))
+    self.limit = limit
+    self._fit(0)
+}
+
+fn Encoder._fit(mut self: Encoder, more: i64) !alloc {
+    let n = 0
+    while n < self.lines.len() && self.size + more > self.limit {
+        self.size -= self.lines[n].len() + 30
+        n += 1
+    }
+    if n > 0 { self.lines = self.lines[n..] }
+}
+
+/// Begins a block.
+pub fn Encoder.begin(mut self: Encoder, mut out: Vec(u8), status: i64) !alloc {
+    if let .some(least) = self.told {
+        if least < self.limit { put_number(mut out, 32, 5, least) }
+        put_number(mut out, 32, 5, self.limit)
+        self.told = .none
+    }
+    let known = match status {
+        200 => 8, 204 => 9, 206 => 10, 304 => 11, 400 => 12, 404 => 13, 500 => 14
+        _ => 0
+    }
+    if known > 0 { return out.push((128 + known).to_u8()) }
+    out.push(8)
+    put_text(mut out, "${status}")
+}
+
+pub fn put_text(mut out: Vec(u8), s: str) !alloc {
+    put_number(mut out, 0, 7, s.len())
+    out.extend(s.bytes())
+}
+
+/// The number of a name in the static table, or 0.
+fn _known(name: str) -> i64 {
+    for i in 14..STATIC.len() {
+        if STATIC[i].name == name { return i + 1 }
+    }
+    0
+}
+
+/// What is different each time is not worth remembering, and a secret must not be: how well it can be compressed would give it away.
+fn _forgets(name: str) -> bool {
+    match name {
+        "set-cookie" | "authorization" | "www-authenticate" | "content-length" | "content-range" | "etag" | "last-modified" | "location" | "age" => true
+        _ => false
+    }
+}
+
+/// `Name: value`.
+pub fn Encoder.line(mut self: Encoder, mut out: Vec(u8), line: str) !alloc {
+    let n = self.lines.len()
+    for i in 0..n {
+        if self.lines[n - 1 - i] == line { return put_number(mut out, 128, 7, 62 + i) }
+    }
+    let colon = line.find(": ") ?? return
+    let name = line[..colon].lower()
+    let value = line[colon + 2..]
+    let secret = name == "set-cookie" || name == "www-authenticate"
+    let kept = !_forgets(name) && line.len() <= 200 && line.len() + 30 <= self.limit
+    let known = _known(name)
+    if kept { put_number(mut out, 64, 6, known) } else { put_number(mut out, if secret { 16 } else { 0 }, 4, known) }
+    if known == 0 { put_text(mut out, name) }
+    put_text(mut out, value)
+    if !kept { return }
+    self._fit(line.len() + 30)
+    self.size += line.len() + 30
+    // Its own copy: the line can be a small part of something large.
+    self.lines.push(str.from_utf8_lossy(line.bytes()))
+}
+
+fn _shown(mut t: Table, hex: str) !alloc !panic -> str {
+    let fields: Vec(http.Header) = []
+    let total = 0
+    if !t.decode(bytes.from_hex(hex.replace(" ", "")).unwrap(), 65536, mut fields, mut total) { return "broken" }
+    "${fields.map(|f| "${f.name}=${f.value}").join("; ")} | ${t.size}"
+}
+
+fn _alone(hex: str) !alloc !panic -> str {
+    let t = Table {}
+    _shown(mut t, hex)
+}
+
+test "the examples of RFC 7541, C.2 to C.4" {
+    let t = Table {}
+    assert_eq(_shown(mut t, "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572"), "custom-key=custom-header | 55")
+    assert_eq(_alone("040c 2f73 616d 706c 652f 7061 7468"), ":path=/sample/path | 0")
+    assert_eq(_alone("1008 7061 7373 776f 7264 0673 6563 7265 74"), "password=secret | 0")
+    assert_eq(_alone("82"), ":method=GET | 0")
+    for blocks in [["8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d", "8286 84be 5808 6e6f 2d63 6163 6865", "8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65"],
+        ["8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff", "8286 84be 5886 a8eb 1064 9cbf", "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf"]] {
+            let t = Table {}
+            assert_eq(_shown(mut t, blocks[0]), ":method=GET; :scheme=http; :path=/; :authority=www.example.com | 57")
+            assert_eq(_shown(mut t, blocks[1]), ":method=GET; :scheme=http; :path=/; :authority=www.example.com; cache-control=no-cache | 110")
+            assert_eq(_shown(mut t, blocks[2]), ":method=GET; :scheme=https; :path=/index.html; :authority=www.example.com; custom-key=custom-value | 164")
+        }
+}
+
+test "the examples of RFC 7541, C.6: old entries go" {
+    let t = Table { limit: 256 }
+    assert_eq(_shown(mut t, "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"),
+        ":status=302; cache-control=private; date=Mon, 21 Oct 2013 20:13:21 GMT; location=https://www.example.com | 222")
+    assert_eq(_shown(mut t, "4883 640e ffc1 c0bf"), ":status=307; cache-control=private; date=Mon, 21 Oct 2013 20:13:21 GMT; location=https://www.example.com | 222")
+    assert_eq(_shown(mut t, "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07"),
+        ":status=200; cache-control=private; date=Mon, 21 Oct 2013 20:13:22 GMT; location=https://www.example.com; content-encoding=gzip; set-cookie=foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1 | 215")
+}
+
+test "broken blocks" {
+    // No such entry, the number 0, cut off, a number without end, a limit too high or too late, a wrong filling, eight bits of it, the end mark.
+    for hex in ["be", "80", "40", "0085", "008a61", "ffffffffffffff", "3fe21f", "8220", "008118", "0082ffff", "0084ffffffff"] {
+        assert_eq(_alone(hex), "broken")
+    }
+}
+
+test "what does not fit is read and not kept" {
+    let t = Table {}
+    let fields: Vec(http.Header) = []
+    let total = 0
+    let wide = "x".repeat(2000).bytes()
+    let data: Vec(u8) = []
+    put_number(mut data, 64, 6, 0)
+    put_text(mut data, "a")
+    put_number(mut data, 0, 7, wide.len())
+    data.extend(wide)
+    for _ in 0..1000 { data.push(190) }
+    assert(t.decode(data, 65536, mut fields, mut total))
+    assert_eq([fields.len(), total, t.size], [32, 1001 * 2033, 2033])
+}
+
+test "both directions agree" {
+    let e = Encoder {}
+    let t = Table {}
+    for round in 0..60 {
+        if round == 20 { e.set_limit(100) }
+        if round == 21 { e.set_limit(0) }
+        if round == 22 { e.set_limit(1000) }
+        // Names go out in small letters.
+        let lines = ["Content-Type: text/html", "Date: ${round}", "X-Long: " + "y".repeat(round * 9), "Set-Cookie: a=${round}", "ETag: \"1\"", "X-Empty: "]
+        let block: Vec(u8) = []
+        e.begin(mut block, 200 + round)
+        for line in lines { e.line(mut block, line) }
+        let fields: Vec(http.Header) = []
+        let total = 0
+        assert(t.decode(block, 65536, mut fields, mut total))
+        assert_eq(fields[0], http.Header { name: ":status", value: "${200 + round}" })
+        assert_eq(fields[1..].map(|f| "${f.name}: ${f.value}"), lines.map(|l| l.lower()))
+        assert_eq([t.size, t.entries.len() - t.gone], [e.size, e.lines.len()])
+        assert(e.size <= e.limit)
+    }
+}

@@ -180,7 +180,8 @@ const App = struct {
         if (options.target == .native) try c.appendSlice(app.a, noInclude(project.confine_c));
         try c.appendSlice(app.a, "\n// native modules\n");
         const runtime_end = c.items.len;
-        for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/")) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
+        // The inner ones last: `_h2.c` knows what is in http.c.
+        for ([_]bool{ false, true }) |inner| for (p.modules.items) |m| if (std.mem.startsWith(u8, m.name, "std/") and (m.name[4] == '_') == inner) for (project.libs) |l| if (std.mem.eql(u8, l.name, m.name[4..]) and l.c.len > 0) {
             // `// link: curl` on the first line.
             if (std.mem.startsWith(u8, l.c, "// link: ")) {
                 var it = std.mem.tokenizeScalar(u8, l.c[9 .. std.mem.indexOfScalar(u8, l.c, '\n') orelse l.c.len], ' ');

@@ -5,6 +5,7 @@
 #include <poll.h>
 #ifdef __linux__
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #else
 #include <sys/event.h>
 #endif
@@ -112,7 +113,7 @@ static size_t http_header(char *p, size_t size, size_t count, void *data) {
     return n;
 }
 static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow,
-                              int64_t limit, SqVec **fields, SqVec **data, SqStr *message, const SqType *t) {
+                              int64_t limit, SqVec **fields, SqVec **data, SqStr *message, int64_t *version, const SqType *t) {
     HttpDownload d = {NULL, fields, data, t, limit, 0, NULL};
     char *u = sq_cstr(url), *m = sq_cstr(method);
     struct curl_slist *list = NULL;
@@ -193,6 +194,9 @@ static int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *bo
 #undef HTTP_SET
     rc = curl_easy_perform(c);
     if (!rc) rc = curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    long spoken = 0;
+    if (!rc && !curl_easy_getinfo(c, CURLINFO_HTTP_VERSION, &spoken))
+        *version = spoken == CURL_HTTP_VERSION_1_0 ? 10 : spoken == CURL_HTTP_VERSION_2_0 ? 20 : spoken == 30 ? 30 : 11;
 done:
     if (c) {
         curl_easy_reset(c);
@@ -249,6 +253,8 @@ static void http_tls_free(HttpTls *tls) { if (tls) tls->calls->drop(tls); }
 // Each worker owns its connections, including partial reads and writes.
 typedef struct HttpWorker HttpWorker;
 typedef struct HttpTakeovers HttpTakeovers;
+/// A connection of HTTP/2. See _h2.c.
+typedef struct HttpMux HttpMux;
 typedef struct {
     SqHandle h;
     int fd, threads, idle;
@@ -278,7 +284,18 @@ typedef struct {
         int rest[3], pause[3];
     } plan;
     HttpTakeovers *takeovers;
+    /// What Squid does for a connection of HTTP/2, and what it keeps of it. Without a type, the server does not speak it.
+    struct {
+        SqFn start, feed, next, reply, pull, write, abandon, tick;
+        const SqType *type;
+    } http2;
+    /// There has been such a connection.
+    atomic_bool muxes;
+    /// Seconds that a handler takes; the last ones count most.
+    _Atomic double usual;
 } HttpServer;
+/// The version times ten, method, target, fields and body.
+typedef SqHandle *(*HttpHandler)(SqEnv *, int64_t, SqStr, SqStr, SqVec *, SqVec *);
 typedef struct {
     SqHandle h;
     int status;
@@ -332,6 +349,8 @@ static void http_server_drop(SqHandle *h) {
     HttpServer *s = (void *)h;
     if (s->fd >= 0) close(s->fd);
     sq_handle_drop((SqHandle *)s->certificate);
+    SqFn *f = &s->http2.start;
+    for (int i = 0; i < 8; i++) sq_fn_drop(f[i]);
     free(s);
 }
 static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle,
@@ -354,6 +373,14 @@ static SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, in
 static void sqx_http__secure(SqHandle *h, SqHandle *certificate) {
     ((HttpServer *)h)->certificate = (HttpCertificate *)certificate;
     sq_retain(&certificate->h);
+}
+static void sqx_http__http2(SqHandle *h, SqFn start, SqFn feed, SqFn next, SqFn reply, SqFn pull, SqFn write, SqFn abandon, SqFn tick, const SqType *t) {
+    HttpServer *s = (void *)h;
+    s->http2.start = start, s->http2.feed = feed, s->http2.next = next, s->http2.reply = reply;
+    s->http2.pull = pull, s->http2.write = write, s->http2.abandon = abandon, s->http2.tick = tick;
+    s->http2.type = t;
+    SqFn *f = &s->http2.start;
+    for (int i = 0; i < 8; i++) sq_retain((SqHdr *)f[i].env);
 }
 static void sqx_http__stop(SqHandle *h) { ((HttpServer *)h)->stop = true; }
 static atomic_uint http_epoch;
@@ -386,6 +413,9 @@ struct HttpConn {
     HttpTls *tls;
     /// The handshake is over.
     bool secure;
+    /// It has had a request, or speaks HTTP/2.
+    bool used;
+    HttpMux *mux;
     HttpRequest req;
     SqStr in, out;
     /// What follows `out`, when it is too large to be copied for that.
@@ -407,12 +437,31 @@ struct HttpWorker {
     HttpServer *s;
     /// The system's list of what to wait for: a kqueue or an epoll.
     int queue;
+    /// Linux only, where a call is something to read.
+    int bell;
     /// Free only while a handler runs. Then others can take over the connections that wait.
     pthread_mutex_t lock;
     HttpConn **cs;
     int n, cap;
-    /// The one that the handler runs for.
+    /// The one that the handler runs for, or `http_elsewhere`.
     _Atomic(HttpConn *) serving;
+    /// Those that are over. An event may still name them until all of a round have been seen.
+    HttpConn *grave;
+    /// Requests over connections with many at once, for which no thread has come yet, and since when the first one waits.
+    struct {
+        pthread_mutex_t lock;
+        _Atomic(HttpMux *) first;
+        HttpMux *last;
+        _Atomic int64_t since;
+    } asks;
+    /// Has answers that have not been sent, as more come right behind; guarded by `asks.lock`.
+    _Atomic(HttpMux *) corked;
+    int64_t corked_at;
+    /// Waits, and has nothing to do.
+    atomic_bool asleep;
+    SqVec *input;
+    SqStr date;
+    time_t date_at;
     bool taken;
     int64_t woke;
     /// Connections that the accepting thread has added, and all of them together.
@@ -425,6 +474,18 @@ struct HttpWorker {
     _Atomic int64_t requests;
     _Atomic double worked, slow, waited;
 };
+/// Stands for a connection that is not in this worker's list.
+static HttpConn http_elsewhere;
+
+static bool mux_begin(HttpWorker *, HttpConn *);
+static bool mux_step(HttpWorker *, HttpConn *, bool ready, bool own);
+static void mux_leave(HttpConn *);
+static void mux_watch(int queue, HttpConn *);
+static void mux_unwatch(int queue, HttpConn *);
+static bool mux_work(HttpWorker *);
+static bool mux_look(HttpServer *);
+static void mux_forget(HttpWorker *);
+
 static void http_clear(HttpRequest *q, const SqType *t) {
     sq_str_drop(q->method);
     sq_str_drop(q->target);
@@ -513,11 +574,42 @@ static void http_response(HttpConn *c, int status, HttpReply *r) {
     c->body = body;
     sq_retain(&body->h);
 }
+static bool http_ows(char b) { return b == ' ' || b == '\t'; }
 static int http_hex(unsigned char b) {
     if (b >= '0' && b <= '9') return b - '0';
     if (b >= 'a' && b <= 'f') return b - 'a' + 10;
     if (b >= 'A' && b <= 'F') return b - 'A' + 10;
     return -1;
+}
+/// The path of a request and what follows it.
+static bool http_target(const char *p, const char *end) {
+    for (; p < end; p++) {
+        if ((unsigned char)*p <= 32 || *p == 127 || *p == '#') return false;
+        if (*p == '%' && (end - p < 3 || http_hex(p[1]) < 0 || http_hex(p[2]) < 0)) return false;
+    }
+    return true;
+}
+/// Name or address, and perhaps a port.
+static bool http_host(const char *p, const char *end) {
+    if (p == end) return false;
+    for (const char *i = p; i < end; i++)
+        if (http_ows(*i) || !*i || strchr(",/@?#", *i)) return false;
+    const char *port = p;
+    if (*p == '[') {
+        const char *bracket = memchr(p, ']', end - p);
+        if (!bracket || bracket == p + 1) return false;
+        port = bracket + 1;
+    } else {
+        while (port < end && *port != ':') {
+            if (*port == '[' || *port == ']') return false;
+            port++;
+        }
+        if (port == p) return false;
+    }
+    if (port == end) return true;
+    if (*port++ != ':') return false;
+    while (port < end && *port >= '0' && *port <= '9') port++;
+    return port == end;
 }
 static int http_start(HttpRequest *q, char *p, char *end) {
     char *a = memchr(p, ' ', end - p);
@@ -526,10 +618,7 @@ static int http_start(HttpRequest *q, char *p, char *end) {
     if (!b || b == x || end - b != 9 || memcmp(b, " HTTP/1.", 8) || b[8] < '0' || b[8] > '9') return 400;
     bool star = b - x == 1 && *x == '*';
     if (star && (a - p != 7 || memcmp(p, "OPTIONS", 7))) return 400;
-    for (char *i = x; i < b; i++) {
-        if ((unsigned char)*i <= 32 || *i == 127 || *i == '#') return 400;
-        if (*i == '%' && (b - i < 3 || http_hex(i[1]) < 0 || http_hex(i[2]) < 0)) return 400;
-    }
+    if (!http_target(x, b)) return 400;
     q->old = b[8] == '0';
     q->method = sq_str_new(p, a - p);
     q->head = sq_str_eq(q->method, SQ_LIT("HEAD"));
@@ -555,7 +644,6 @@ static int http_start(HttpRequest *q, char *p, char *end) {
     q->state = HTTP_FIELDS;
     return 0;
 }
-static bool http_ows(char b) { return b == ' ' || b == '\t'; }
 static int http_tokens(HttpRequest *q, char *x, char *end, bool transfer) {
     for (;;) {
         while (x < end && http_ows(*x)) x++;
@@ -595,28 +683,7 @@ static int http_parse_field(HttpRequest *q, const SqType *t, char *p, char *end)
     if (q->state == HTTP_TRAILERS) return len || te || host || http_eq(k, "connection") ? 400 : 0;
     http_field(&q->fields, t, p, colon - p, x, end - x);
     if (host) {
-        if (q->host || x == end) return 400;
-        for (char *i = x; i < end; i++)
-            if (http_ows(*i) || strchr(",/@?#", *i)) return 400;
-        char *port = x;
-        if (*x == '[') {
-            char *bracket = memchr(x, ']', end - x);
-            if (!bracket || bracket == x + 1) return 400;
-            port = bracket + 1;
-        } else {
-            while (port < end && *port != ':') {
-                if (*port == '[' || *port == ']') return 400;
-                port++;
-            }
-            if (port == x) return 400;
-        }
-        if (port < end) {
-            if (*port++ != ':') return 400;
-            while (port < end) {
-                if (*port < '0' || *port > '9') return 400;
-                port++;
-            }
-        }
+        if (q->host || !http_host(x, end)) return 400;
         q->host = true;
     } else if (len) {
         if (q->length || q->transfer || q->unknown || x == end) return 400;
@@ -759,11 +826,11 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
             c->closing = true;
             return 0;
         }
-        typedef SqHandle *(*Handler)(SqEnv *, SqStr, SqStr, SqVec *, SqVec *);
         w->serving = c;
+        c->used = true;
         double start = sq_seconds() - sq_waited;
         pthread_mutex_unlock(&w->lock);
-        SqHandle *h = ((Handler)s->handler.fn)(s->handler.env, q->method, q->target, q->fields, q->body);
+        SqHandle *h = ((HttpHandler)s->handler.fn)(s->handler.env, q->old ? 10 : 11, q->method, q->target, q->fields, q->body);
         pthread_mutex_lock(&w->lock);
         w->serving = NULL;
         double took = sq_seconds() - sq_waited - start;
@@ -790,12 +857,28 @@ static int http_parse(HttpWorker *w, HttpConn *c) {
 typedef struct epoll_event HttpEvent;
 static int http_queue(void) { return epoll_create1(EPOLL_CLOEXEC); }
 static void http_watch(int queue, HttpConn *c, bool first) {
+    if (c->mux) return mux_watch(queue, c);
     struct epoll_event e = {.events = c->writing ? EPOLLOUT : EPOLLIN, .data.ptr = c};
     epoll_ctl(queue, first ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, c->fd, &e);
 }
-static void http_unwatch(int queue, HttpConn *c) { epoll_ctl(queue, EPOLL_CTL_DEL, c->fd, NULL); }
+static void http_unwatch(int queue, HttpConn *c) {
+    if (c->mux) return mux_unwatch(queue, c);
+    epoll_ctl(queue, EPOLL_CTL_DEL, c->fd, NULL);
+}
 static int http_wait(int queue, HttpEvent *e, int n, int ms) { return epoll_wait(queue, e, n, ms); }
+/// Null when somebody has called.
 static HttpConn *http_ready(HttpEvent *e) { return e->data.ptr; }
+/// Lets others call the worker, or says why not.
+static int http_bell(HttpWorker *w) {
+    w->bell = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    // Each call is an event, so nobody has to read it.
+    struct epoll_event e = {.events = EPOLLIN | EPOLLET, .data.ptr = NULL};
+    return w->bell < 0 || epoll_ctl(w->queue, EPOLL_CTL_ADD, w->bell, &e) < 0 ? errno : 0;
+}
+static void http_wake(HttpWorker *w) {
+    uint64_t one = 1;
+    (void)!write(w->bell, &one, sizeof one);
+}
 #else
 typedef struct kevent HttpEvent;
 static int http_queue(void) {
@@ -804,12 +887,14 @@ static int http_queue(void) {
     return fd;
 }
 static void http_watch(int queue, HttpConn *c, bool first) {
+    if (c->mux) return mux_watch(queue, c);
     struct kevent e[2];
     EV_SET(&e[0], c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, c);
     EV_SET(&e[1], c->fd, c->writing ? EVFILT_READ : EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
     kevent(queue, e, first ? 1 : 2, NULL, 0, NULL);
 }
 static void http_unwatch(int queue, HttpConn *c) {
+    if (c->mux) return mux_unwatch(queue, c);
     struct kevent e;
     EV_SET(&e, c->fd, c->writing ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0, NULL);
     kevent(queue, &e, 1, NULL, 0, NULL);
@@ -818,6 +903,16 @@ static int http_wait(int queue, HttpEvent *e, int n, int ms) {
     return kevent(queue, NULL, 0, e, n, &(struct timespec){0, ms * 1000000L});
 }
 static HttpConn *http_ready(HttpEvent *e) { return e->udata; }
+static int http_bell(HttpWorker *w) {
+    struct kevent e;
+    EV_SET(&e, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    return kevent(w->queue, &e, 1, NULL, 0, NULL) < 0 ? errno : 0;
+}
+static void http_wake(HttpWorker *w) {
+    struct kevent e;
+    EV_SET(&e, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    kevent(w->queue, &e, 1, NULL, 0, NULL);
+}
 #endif
 
 // ---- protocol takeovers (such as WebSocket)
@@ -916,19 +1011,11 @@ static void *http_takeover_thread(void *arg) {
     pthread_mutex_unlock(&ts->lock);
     return NULL;
 }
-/// On success the connection has no socket any more.
-static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
-    HttpServer *s = w->s;
+/// Starts its thread. What it needs is in it already.
+static int http_takeover_begin(HttpServer *s, HttpTakeover *t) {
     HttpTakeovers *ts = s->takeovers;
-    HttpTakeover *t = (HttpTakeover *)c->takeover;
-    if (!ts || !t) return;
-    if (http_too_late(s)) return;
     pthread_mutex_lock(&ts->lock);
     t->server = s;
-    http_unwatch(w->queue, c);
-    t->fd = c->fd;
-    t->tls = c->tls;
-    t->extra = c->in;
     t->prev = NULL;
     t->next = ts->active;
     if (ts->active) ts->active->prev = t;
@@ -948,13 +1035,24 @@ static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
         ts->active = t->next;
         if (ts->active) ts->active->prev = NULL;
         t->next = NULL;
-        t->tls = NULL;
-        t->extra = SQ_LIT("");
-        pthread_mutex_unlock(&ts->lock);
         sq_handle_drop(&t->h);
-        return;
     }
     pthread_mutex_unlock(&ts->lock);
+    return e;
+}
+/// On success the connection has no socket any more.
+static void http_takeover_handoff(HttpWorker *w, HttpConn *c) {
+    HttpTakeover *t = (HttpTakeover *)c->takeover;
+    if (!w->s->takeovers || !t || http_too_late(w->s)) return;
+    http_unwatch(w->queue, c);
+    t->fd = c->fd;
+    t->tls = c->tls;
+    t->extra = c->in;
+    if (http_takeover_begin(w->s, t)) {
+        t->tls = NULL;
+        t->extra = SQ_LIT("");
+        return;
+    }
     c->in = SQ_LIT("");
     sq_handle_drop(c->takeover);
     c->takeover = NULL;
@@ -1066,12 +1164,20 @@ typedef struct {
     SqFn writer;
     int stop_fd;
     bool old;
+    /// In HTTP/2 it is one of many on this connection, and its number. Then the thread has no socket of its own.
+    HttpMux *mux;
+    int64_t id;
 } HttpStream;
+static int mux_stream_write(HttpStream *, SqVec *);
+static bool mux_stream_wait(HttpStream *, int64_t until);
+static void mux_stream_wake(HttpStream *);
+static void mux_stream_run(HttpStream *);
 
 static void http_stream_drop(SqHandle *h) {
     HttpStream *s = (void *)h;
     pthread_mutex_destroy(&s->write);
     pthread_rwlock_destroy(&s->wait);
+    sq_handle_drop((SqHandle *)s->mux);
     free(s);
 }
 
@@ -1086,6 +1192,7 @@ static bool http_stream_alive(HttpStream *s) {
 static bool sqx_http__stream_wait(SqHandle *h, double seconds) {
     HttpStream *s = (void *)h;
     int64_t until = http_now() + (int64_t)ceil(fmin(fmax(seconds, 0), 1e9) * 1000);
+    if (s->mux) return mux_stream_wait(s, until);
     pthread_rwlock_rdlock(&s->wait);
     bool alive = false;
     while (http_stream_alive(s)) {
@@ -1148,18 +1255,25 @@ static int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes) {
     HttpStream *s = (void *)h;
     pthread_mutex_lock(&s->write);
     int e;
-    if (sq_vec_len(bytes)) e = http_stream_send(s, bytes->data, bytes->len);
+    if (s->mux) e = mux_stream_write(s, bytes);
+    else if (sq_vec_len(bytes)) e = http_stream_send(s, bytes->data, bytes->len);
     else e = http_stream_alive(s) ? 0 : EPIPE;
     if (e && !s->ended) {
         s->ended = true;
-        shutdown(s->owner->fd, SHUT_RDWR);
+        if (!s->mux) shutdown(s->owner->fd, SHUT_RDWR);
     }
     pthread_mutex_unlock(&s->write);
     return e;
 }
 
+/// The server stops. Those of HTTP/1 see that by themselves.
+static void http_stream_stop(void *ctx) {
+    HttpStream *s = ctx;
+    if (s->mux) mux_stream_wake(s);
+}
 static void http_stream_cut(void *ctx) {
     HttpStream *s = ctx;
+    if (s->mux) return;
     pthread_rwlock_rdlock(&s->wait);
     if (!s->ended) shutdown(s->owner->fd, SHUT_RDWR);
     pthread_rwlock_unlock(&s->wait);
@@ -1167,6 +1281,7 @@ static void http_stream_cut(void *ctx) {
 
 static void http_stream_run(void *ctx, int fd, HttpTls *tls, const char *extra, int64_t extra_len, int stop_fd) {
     HttpStream *s = ctx;
+    if (s->mux) return mux_stream_run(s);
     s->stop_fd = stop_fd;
     s->tls = tls;
     sq_str_drop(s->owner->extra);
@@ -1204,7 +1319,7 @@ static SqHandle *sqx_http__stream(SqFn fn) {
     pthread_rwlock_init(&s->wait, NULL);
     s->writer = fn;
     sq_retain((SqHdr *)fn.env);
-    SqHandle *h = http_takeover_new(s, http_stream_run, NULL, http_stream_cut, http_stream_release);
+    SqHandle *h = http_takeover_new(s, http_stream_run, http_stream_stop, http_stream_cut, http_stream_release);
     s->owner = (HttpTakeover *)h;
     return h;
 }
@@ -1259,8 +1374,8 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
     }
     if (s->certificate && !c->secure) {
         // Only now, so that somebody who connects and says nothing costs no more than without TLS.
-        if (!c->tls) c->tls = s->certificate->calls->open(&s->certificate->h, fd, false);
-        bool http2;
+        if (!c->tls) c->tls = s->certificate->calls->open(&s->certificate->h, fd, s->http2.type != NULL);
+        bool http2 = false;
         int e = c->tls ? c->tls->calls->handshake(c->tls, &http2) : ENOMEM;
         if (e == EAGAIN) return true;
         if (e) {
@@ -1269,6 +1384,7 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             return true;
         }
         c->secure = true;
+        if (http2) return mux_begin(w, c);
     }
     if (ready && !c->out.len) {
         ssize_t n;
@@ -1325,6 +1441,8 @@ static bool http_io(HttpWorker *w, HttpConn *c, bool ready) {
             }
         }
         if (!c->in.len) return true;
+        // A client that knows what it speaks to. No request of HTTP/1 looks like this.
+        if (!c->used && s->http2.type && c->in.len >= 16 && !memcmp(c->in.ptr, "PRI * HTTP/2.0\r\n", 16)) return mux_begin(w, c);
         int err = http_parse(w, c);
         now = http_now(); // A handler can take long.
         // Only now, as all of it may have come in time, while this thread was in a handler.
@@ -1347,16 +1465,26 @@ static void http_forget(HttpWorker *w, HttpConn *c) {
     w->load--;
     if (c->fd >= 0) {
         http_unwatch(w->queue, c);
+        if (c->mux) mux_leave(c);
         if (c->secure) http_tls_end(c->tls);
         http_tls_free(c->tls);
         close(c->fd);
+        c->fd = -1;
     }
     http_clear(&c->req, w->s->field);
     sq_str_drop(c->in);
     sq_str_drop(c->out);
     sq_vec_drop(c->body, &sq_t_u8);
     sq_handle_drop(c->takeover);
-    free(c);
+    c->next = w->grave;
+    w->grave = c;
+}
+static void http_bury(HttpWorker *w) {
+    for (HttpConn *c = w->grave, *next; c; c = next) {
+        next = c->next;
+        free(c);
+    }
+    w->grave = NULL;
 }
 /// Puts what the accepting thread added to `from` into the list of `w`.
 static void http_adopt(HttpWorker *w, HttpWorker *from) {
@@ -1394,9 +1522,12 @@ static void http_relieve(HttpWorker *w, int64_t now) {
                 w->load++;
                 http_watch(w->queue, c, true);
             }
-            busy->at = 0;
-            o->cs[0] = busy;
-            o->n = 1;
+            o->n = 0;
+            if (busy != &http_elsewhere) {
+                busy->at = 0;
+                o->cs[0] = busy;
+                o->n = 1;
+            }
             o->taken = true;
             http_adopt(w, o);
         }
@@ -1408,12 +1539,18 @@ static bool http_is_ready(const HttpConn *c) {
     return poll(&p, 1, 0) > 0;
 }
 static void http_step(HttpWorker *w, HttpConn *c, bool ready) {
+    if (c->fd < 0) return;
+    if (c->mux) {
+        if (!mux_step(w, c, ready, true)) http_forget(w, c);
+        return;
+    }
     if (http_stopping(w->s) && !c->out.len && !c->linger) {
         // Requests that have come are answered still. Closing with them unread would make a reset of it.
         if (!http_is_ready(c)) return http_forget(w, c);
         ready = true;
     }
     if (!http_io(w, c, ready)) return http_forget(w, c);
+    if (c->mux) return;
     if (c->writing == (c->out.len > 0 || (c->tls && !c->linger && c->tls->want_write))) return;
     c->writing = !c->writing;
     http_watch(w->queue, c, false);
@@ -1561,6 +1698,7 @@ static void http_plan(HttpServer *s, double seconds) {
 static void http_close_all(HttpWorker *w) {
     http_adopt(w, w);
     while (w->n) http_forget(w, w->cs[w->n - 1]);
+    http_bury(w);
     free(w->cs);
     w->cs = NULL;
     w->cap = 0;
@@ -1571,6 +1709,7 @@ static void *http_worker(void *arg) {
     void *stack = sq_guard_stack();
     HttpEvent events[256];
     pthread_mutex_lock(&w->lock);
+    bool more = false;
     for (int64_t look_at = 0;;) {
         bool stop = http_stopping(s);
         int64_t now = http_now();
@@ -1581,13 +1720,20 @@ static void *http_worker(void *arg) {
             pthread_mutex_unlock(&w->gate);
             if (w->ended) break;
         }
-        int n = http_wait(w->queue, events, 256, stop ? 1 : 50);
+        w->asleep = !more;
+        int n = http_wait(w->queue, events, 256, more ? 0 : stop ? 1 : 50);
+        w->asleep = false;
         w->woke = http_now();
         double start = sq_seconds() - sq_waited;
         http_adopt(w, w);
         // Another thread may take the rest over while a handler runs. It will be told of them again.
         w->taken = false;
-        for (int i = 0; i < n && !w->taken; i++) http_step(w, http_ready(&events[i]), true);
+        for (int i = 0; i < n && !w->taken; i++) {
+            HttpConn *c = http_ready(&events[i]);
+            if (c) http_step(w, c, true);
+        }
+        http_bury(w);
+        more = s->muxes && mux_work(w);
         w->worked = w->worked + (sq_seconds() - sq_waited - start); // Not `+=`: gcc needs a library for that.
         w->waited = sq_waited;
         // What came while a handler ran is in time: only the next round sees it.
@@ -1601,6 +1747,7 @@ static void *http_worker(void *arg) {
             if (http_stopping(s)) http_step(w, c, false);
             else if (now >= c->deadline) http_step(w, c, n == 256 && http_is_ready(c));
         }
+        http_bury(w);
         if (!http_stopping(s)) http_share(w);
         http_relieve(w, now);
     }
@@ -1629,14 +1776,15 @@ static bool http_accept(HttpServer *s) {
 static void http_accept_all(HttpServer *s) {
     struct pollfd p = {s->fd, POLLIN, 0};
     double planned = sq_seconds();
-    while (!http_stopping(s)) {
+    for (int often = 0; !http_stopping(s); often -= often > 0) {
         double now = sq_seconds();
         if (now - planned > 0.1) {
             http_plan(s, now - planned);
             http_takeover_reap(s);
             planned = now;
         }
-        if (poll(&p, 1, 10) <= 0 || http_accept(s)) continue;
+        if (mux_look(s)) often = 10;
+        if (poll(&p, 1, often ? 1 : 10) <= 0 || http_accept(s)) continue;
         if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK) {
             s->error = errno;
             s->stop = true;
@@ -1688,10 +1836,12 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     int attr_err = pthread_attr_init(&attr);
     e = attr_err;
     for (int i = 0; i < s->threads; i++) {
-        s->workers[i] = (HttpWorker){.s = s, .queue = http_queue()};
+        s->workers[i] = (HttpWorker){.s = s, .queue = http_queue(), .bell = -1};
         if (s->workers[i].queue < 0 && !e) e = errno;
         pthread_mutex_init(&s->workers[i].lock, NULL);
         pthread_mutex_init(&s->workers[i].gate, NULL);
+        pthread_mutex_init(&s->workers[i].asks.lock, NULL);
+        if (!e) e = http_bell(s->workers + i);
     }
     if (!e) {
         e = pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
@@ -1722,7 +1872,11 @@ static int64_t sqx_http__run(SqHandle *h, SqVec *fields, SqFn handler, const SqT
     http_takeovers_free(s);
     for (int i = 0; i < s->threads; i++) {
         HttpWorker *w = s->workers + i;
+        mux_forget(w);
         if (w->queue >= 0) close(w->queue);
+#ifdef __linux__
+        if (w->bell >= 0) close(w->bell);
+#endif
         pthread_mutex_destroy(&w->lock);
         pthread_mutex_destroy(&w->gate);
     }

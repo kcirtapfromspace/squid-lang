@@ -233,6 +233,7 @@ pub fn accept(req: http.Incoming, handler: fn(Socket) !any -> Result(unit)) !net
 
 /// Checks a WebSocket upgrade request with explicit settings.
 pub fn accept_with(req: http.Incoming, options: Accept, handler: fn(Socket) !any -> Result(unit)) !net !alloc -> http.Reply {
+    if !req.version.starts_with("1") { return http.text(400, "WebSocket requires HTTP/1.1") }
     if req.method != "GET" { return http.text(400, "WebSocket requires GET") }
     if req.header("host").is_none() { return http.text(400, "missing Host header") }
     if !_header_has_token(req.headers, "upgrade", "websocket") {

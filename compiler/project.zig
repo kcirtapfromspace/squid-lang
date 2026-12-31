@@ -17,6 +17,8 @@ fn std_(comptime name: []const u8, comptime c: bool) Lib {
 
 pub const core: Lib = std_("core", false);
 pub const libs = [_]Lib{
+    std_("_h2", true),
+    std_("_hpack", false),
     std_("_lz", false),
     std_("_search", true),
     std_("audio", false),

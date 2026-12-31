@@ -76,6 +76,23 @@ No message contains anything of the key, and a key with a password is refused ra
 
 TLS comes from OpenSSL 3, which only a program that calls `http.certificate` is linked with (`brew install openssl@3`, `apt install libssl-dev`).
 
+## HTTP/2
+
+There is nothing to do for it: a server speaks HTTP/1.1 and HTTP/2 on the same port, whichever the client asks for. Browsers ask
+over TLS. Without a certificate, a client that knows what it talks to can start with it, such as a proxy in front of the server
+or `curl --http2-prior-knowledge`. `http2: false` in `http.Server` turns it off.
+
+The handler is the same, and a request looks the same to it: `host` is there, `cookie` is one field, and names are in small letters.
+`req.version` says which it was, `"1.0"`, `"1.1"` or `"2"`. What is different is that one connection carries many
+requests at once, up to a hundred here. A slow one does not hold up the others as long as one of the server's `threads` is free,
+and a stream does not need a connection for itself. WebSockets stay with HTTP/1.1; browsers open a connection of their own for them.
+
+A client can make a server work by asking for much and taking nothing: requests that it gives up at once, windows that never open,
+heads without an end. Each of these has a limit, and a client that goes on ends up without a connection. `idle` is
+how long a body may stand still in either direction, and `max_body` how large one may be, as in HTTP/1.1.
+
+`http.get` and `http.send` use HTTP/2 over HTTPS when the server can, and `res.version` says so.
+
 ## JSON structs and shared state
 
 `json.decode<T>` reads JSON into a struct, applying field defaults for omitted keys, `.none` for omitted `Option`
@@ -239,8 +256,8 @@ when sending custom secret headers.
 ## Streaming replies
 
 When a reply is produced over time or is too large to hold in memory, return `http.stream`. The server runs the writer
-closure on its own thread and sends each nonempty `write` or `write_text` call immediately as an HTTP/1.1 chunk, then
-closes the connection when the writer returns.
+closure on its own thread and sends each nonempty `write` or `write_text` call immediately. With HTTP/1.1 it closes the
+connection when the writer returns; with HTTP/2 only the stream ends.
 
 ```squid
 import "std/http"

@@ -203,15 +203,18 @@ fn with_runtime(s: sema.Sema, out: codegen.Output, options: codegen.Options) !al
     if options.target == .native { code += no_include(library.runtime("confine.c").unwrap()) }
     code += "\n// native modules\n"
     let modules = ""
+    // The inner ones last: `_h2.c` knows what is in http.c.
+    let inner = ""
     for m in s.modules {
         let .some(name) = m.name.strip_prefix("std/") else { continue }
         if !project.LIBS.contains(name) { continue }
         let .some(c) = library.runtime(name + ".c") else { continue }
         libs.extend(links(c))
-        modules += no_include(c)
+        if name.starts_with("_") { inner += no_include(c) } else { modules += no_include(c) }
     }
     if libs.contains("curl") { code += no_include(library.runtime("tls.c").unwrap()) }
     code += modules
+    code += inner
     // A server with a certificate. After the modules, since it knows what is in http.c.
     if out.libs.contains("ssl") { code += no_include(library.runtime("ssl.c").unwrap()) }
     code += out.code
@@ -271,10 +274,14 @@ fn App.image(self, out: codegen.Output, bringing: Vec(str)) !alloc !env !panic -
 /// The C of the modules that need a library of the system, as far as the program has them.
 fn with_library(s: sema.Sema, libs: Vec(str)) !alloc !panic -> Vec(str) {
     let out: Vec(str) = []
+    let inner: Vec(str) = []
     for m in s.modules {
         let .some(name) = m.name.strip_prefix("std/") else { continue }
-        if let .some(c) = library.runtime(name + ".c") && project.LIBS.contains(name) && !links(c).is_empty() { out.push(c) }
+        if let .some(c) = library.runtime(name + ".c") && project.LIBS.contains(name) && !links(c).is_empty() {
+            if name.starts_with("_") { inner.push(c) } else { out.push(c) }
+        }
     }
+    out.extend(inner)
     if libs.contains("curl") || out.any(|c| links(c).contains("curl")) { out.insert(0, library.runtime("tls.c").unwrap()) }
     if libs.contains("ssl") { out.push(library.runtime("ssl.c").unwrap()) }
     out

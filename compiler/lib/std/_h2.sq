@@ -1,0 +1,930 @@
+/// HTTP/2 for the server (RFC 9113): bytes in, requests and bytes out. No socket, no clock, no lock: `_h2.c` has those, and calls
+/// one function here at a time for each connection. Nothing in here may trap, whatever comes in.
+
+import "std/_hpack"
+import "std/http"
+
+const DATA = 0
+const HEADERS = 1
+const PRIORITY = 2
+const RESET = 3
+const SETTINGS = 4
+const PUSH = 5
+const PING = 6
+const GOAWAY = 7
+const WINDOW = 8
+const CONTINUATION = 9
+
+const END_STREAM = 1
+const ACK = 1
+const END_HEADERS = 4
+const PADDED = 8
+const WITH_PRIORITY = 32
+
+const NO_ERROR = 0
+const PROTOCOL_ERROR = 1
+const FLOW_ERROR = 3
+const STREAM_CLOSED = 5
+const SIZE_ERROR = 6
+const REFUSED = 7
+const CANCEL = 8
+const COMPRESSION_ERROR = 9
+const CALM = 11
+const HTTP_1_1_REQUIRED = 13
+
+/// Requests at once. One counts until its handler has returned, even when the client has given it up long before.
+const STREAMS = 100
+/// The largest frame that we take, and the largest part of a body in one.
+const FRAME = 16384
+/// What a head may have in all, packed and unpacked.
+const HEAD = 65536
+/// What each side of a stream or connection may send at first.
+const WINDOW_START = 65535
+const WINDOW_MOST = 2147483647
+/// What a client may cost us without asking for anything. It comes back by the millisecond, and with what is of use.
+const PATIENCE = 10000
+/// A request that is given up, or that breaks the rules: for nothing but the work of beginning it.
+const WASTED = 20
+
+pub struct Head {
+    method: str = ""
+    target: str = ""
+    fields: Vec(http.Header) = []
+    /// Of the body, or -1.
+    length: i64 = -1
+    /// The client waits for a word before it sends the body.
+    expects: bool = false
+    /// What it gets instead of an answer: 0 for nothing, 1 for a reset, or a status.
+    wrong: i64 = 0
+}
+
+struct Stream {
+    head: Head
+    body: Vec(u8) = []
+    got: i64 = 0
+    /// More of the request may come.
+    open: bool
+    /// A handler has it, or will.
+    asked: bool = false
+    /// The head of the reply has gone out.
+    told: bool = false
+    /// A writer brings more of the reply.
+    writer: bool = false
+    /// Given up, by the client or by us. It is only here because somebody works for it.
+    gone: bool = false
+    /// What the client may still send, and how much of the common account is kept for its body.
+    window: i64 = 65535
+    kept: i64 = 0
+    /// What we may still send.
+    room: i64
+    data: Vec(u8) = []
+    at: i64 = 0
+    /// When it last went on.
+    since: i64
+}
+
+pub struct Conn {
+    most: i64 = 0
+    idle: i64 = 0
+    greeted: bool = false
+    set: bool = false
+    /// The highest number of a stream so far.
+    last: i64 = 0
+    ids: Vec(i64) = []
+    streams: Vec(Stream) = []
+    /// Those that wait for a handler.
+    ready: Vec(i64) = []
+    /// Those that we have reset. The client did not know at first, so what comes for them is no mistake.
+    reset: Vec(i64) = []
+    /// A head that comes in several frames.
+    block: Vec(u8) = []
+    block_id: i64 = 0
+    block_ends: bool = false
+    /// It said that its stream waits for itself.
+    block_own: bool = false
+    block_since: i64 = 0
+    table: _hpack.Table = _hpack.Table {}
+    encoder: _hpack.Encoder = _hpack.Encoder {}
+    /// The connection's own windows, and what the client may send in all until it is told of more.
+    window: i64 = 65535
+    window_full: i64 = 65535
+    room: i64 = 65535
+    /// What of the common account for bodies is in use.
+    kept: i64 = 0
+    /// As the client wants it.
+    stream_room: i64 = 65535
+    frame: i64 = 16384
+    /// How many streams have something to send, and whose turn it was.
+    busy: i64 = 0
+    turn: i64 = 0
+    patience: i64 = 10000
+    looked: i64 = 0
+    /// When there was a stream, and when something of a body went out.
+    busy_at: i64 = 0
+    moved_at: i64 = 0
+    /// No further requests.
+    leaving: bool = false
+    dead: bool = false
+}
+
+// ---- what goes out
+
+fn _u32(mut out: Vec(u8), n: i64) !alloc {
+    out.push((n >> 24 & 255).to_u8())
+    out.push((n >> 16 & 255).to_u8())
+    out.push((n >> 8 & 255).to_u8())
+    out.push((n & 255).to_u8())
+}
+
+fn _frame(mut out: Vec(u8), length: i64, kind: i64, flags: i64, id: i64) !alloc {
+    out.reserve(9)
+    out.push((length >> 16 & 255).to_u8())
+    out.push((length >> 8 & 255).to_u8())
+    out.push((length & 255).to_u8())
+    out.push(kind.to_u8())
+    out.push(flags.to_u8())
+    _u32(mut out, id)
+}
+
+fn _setting(mut out: Vec(u8), name: i64, value: i64) !alloc {
+    out.push(0)
+    out.push(name.to_u8())
+    _u32(mut out, value)
+}
+
+fn _window(mut out: Vec(u8), id: i64, more: i64) !alloc {
+    _frame(mut out, 4, WINDOW, 0, id)
+    _u32(mut out, more)
+}
+
+/// Says goodbye. After it nothing more is read.
+fn Conn._fail(mut self: Conn, code: i64, mut out: Vec(u8)) !alloc {
+    if self.dead { return }
+    _frame(mut out, 8, GOAWAY, 0, 0)
+    _u32(mut out, self.last)
+    _u32(mut out, code)
+    self.dead = true
+}
+
+fn Conn._reset(mut self: Conn, id: i64, code: i64, mut out: Vec(u8)) !alloc {
+    _frame(mut out, 4, RESET, 0, id)
+    _u32(mut out, code)
+    if self.reset.len() >= STREAMS { let _ = self.reset.remove(0) }
+    self.reset.push(id)
+}
+
+/// What costs without being of use. One who only does that has to go.
+fn Conn._spend(mut self: Conn, n: i64, mut out: Vec(u8)) !alloc {
+    self.patience -= n
+    if self.patience < 0 { self._fail(CALM, mut out) }
+}
+
+fn Conn._earn(mut self: Conn, n: i64) { self.patience = min(PATIENCE, self.patience + n) }
+
+/// The first words. `most` is for a body, `idle` in milliseconds.
+pub fn start(mut c: Conn, most: i64, idle: i64, now: i64, mut out: Vec(u8)) !alloc {
+    c = Conn { most, idle, looked: now, busy_at: now, moved_at: now }
+    _frame(mut out, 12, SETTINGS, 0, 0)
+    _setting(mut out, 3, STREAMS)
+    _setting(mut out, 6, HEAD)
+    // Each stream has a window of its own. That of the connection must not be what holds them up.
+    c.window_full = min(WINDOW_MOST, STREAMS * WINDOW_START + c._account())
+    _window(mut out, 0, c.window_full - WINDOW_START)
+    c.window = c.window_full
+}
+
+/// Bodies that need more than the first window share this. Whoever takes from it takes all that it can still need, so each that has
+/// begun can end. One body always fits.
+fn Conn._account(self: Conn) -> i64 { max(self.most, 4194304) }
+
+// ---- streams
+
+/// No such stream has begun. Those that come after our goodbye are none of our business.
+fn Conn._idle(self: Conn, id: i64) -> bool { id & 1 == 0 || (id > self.last && !self.leaving) }
+
+fn Conn._find(self: Conn, id: i64) -> Option(i64) { self.ids.index_of(id) }
+
+/// Nothing goes out or comes in for it any more. While somebody works for it, its place is not free.
+fn Conn._drop(mut self: Conn, i: i64) !alloc {
+    if self.streams[i].at < self.streams[i].data.len() { self.busy -= 1 }
+    self.streams[i].gone = true
+    self.streams[i].data = []
+    self.streams[i].at = 0
+    self.streams[i].body = []
+    if self.streams[i].asked && !self.streams[i].told && self.ready.contains(self.ids[i]) {
+        let id = self.ids[i]
+        self.ready = self.ready.filter(|x| x != id)
+        self.streams[i].asked = false
+    }
+}
+
+/// Frees the place if everything is over.
+fn Conn._settle(mut self: Conn, i: i64, mut out: Vec(u8)) !alloc {
+    let s = self.streams[i].asked || self.streams[i].writer
+    if s { return }
+    let done = self.streams[i].told && self.streams[i].at >= self.streams[i].data.len()
+    if !self.streams[i].gone {
+        if !done { return }
+        // The answer is complete, and the client still talks: it need not.
+        if self.streams[i].open { self._reset(self.ids[i], NO_ERROR, mut out) }
+    }
+    let kept = self.streams[i].kept
+    let last = self.ids.len() - 1
+    self.ids.swap(i, last)
+    self.streams.swap(i, last)
+    let _ = self.ids.pop()
+    let _ = self.streams.pop()
+    if kept == 0 { return }
+    self.kept -= kept
+    for k in 0..self.streams.len() { self._widen(k, mut out) }
+}
+
+/// Something about this stream is wrong. The others go on.
+fn Conn._break(mut self: Conn, id: i64, code: i64, mut out: Vec(u8)) !alloc {
+    self._reset(id, code, mut out)
+    self._spend(WASTED, mut out)
+    let .some(i) = self._find(id) else { return }
+    self._drop(i)
+    self._settle(i, mut out)
+}
+
+/// An answer that needs no handler.
+fn Conn._refuse(mut self: Conn, i: i64, status: i64, mut out: Vec(u8)) !alloc {
+    self._spend(WASTED, mut out)
+    self._head(i, status, "", "", 0, true, mut out)
+    self._settle(i, mut out)
+}
+
+/// Lets the client send more of a body, if it needs that and may.
+fn Conn._widen(mut self: Conn, i: i64, mut out: Vec(u8)) !alloc {
+    if !self.streams[i].open || self.streams[i].gone || self.streams[i].told { return }
+    let got = self.streams[i].got
+    let length = self.streams[i].head.length
+    // One byte more than allowed shows that it is too much.
+    let need = if length >= 0 { length } else { self.most + 1 }
+    let more = need - WINDOW_START
+    let fresh = more > 0 && self.streams[i].kept == 0 && (length >= 0 || got > WINDOW_START / 4) && self.kept + more <= self._account()
+    if fresh {
+        self.streams[i].kept = more
+        self.kept += more
+    }
+    let window = self.streams[i].window
+    let give = min(min(need, WINDOW_START + self.streams[i].kept) - got, WINDOW_MOST) - window
+    if give <= 0 || !(fresh || window < WINDOW_START / 2) { return }
+    self.streams[i].window += give
+    _window(mut out, self.ids[i], give)
+}
+
+// ---- what comes in
+
+fn _number(data: Vec(u8), at: i64) -> i64 {
+    (data[at].to_i64() << 24) + (data[at + 1].to_i64() << 16) + (data[at + 2].to_i64() << 8) + data[at + 3].to_i64()
+}
+
+const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// Takes the whole frames that are in `data`, and gives how many bytes those had, or -1 when `out` is the last. `asks` is how many
+/// requests wait for a handler.
+pub fn feed(mut c: Conn, data: Vec(u8), now: i64, mut asks: i64, mut out: Vec(u8)) !alloc -> i64 {
+    c._earn(now - c.looked)
+    c.looked = now
+    let at = 0
+    if !c.greeted {
+        for i in 0..min(PREFACE.len(), data.len()) {
+            if data[i] != PREFACE.byte(i) {
+                c._fail(PROTOCOL_ERROR, mut out)
+                return -1
+            }
+        }
+        if data.len() < PREFACE.len() { return 0 }
+        c.greeted = true
+        at = PREFACE.len()
+    }
+    while !c.dead && data.len() - at >= 9 {
+        let length = _number(data, at) >> 8
+        if length > FRAME {
+            c._fail(SIZE_ERROR, mut out)
+            break
+        }
+        if data.len() - at - 9 < length { break }
+        let kind = data[at + 3].to_i64()
+        c._take(kind, data[at + 4].to_i64(), _number(data, at + 5) & WINDOW_MOST, data, at + 9, at + 9 + length, now, mut out)
+        at += 9 + length
+    }
+    asks = c.ready.len()
+    if c.dead { -1 } else { at }
+}
+
+fn Conn._take(mut self: Conn, kind: i64, flags: i64, id: i64, data: Vec(u8), from: i64, to: i64, now: i64, mut out: Vec(u8)) !alloc {
+    let length = to - from
+    if self.block_id != 0 && (kind != CONTINUATION || id != self.block_id) { return self._fail(PROTOCOL_ERROR, mut out) }
+    if !self.set && kind != SETTINGS { return self._fail(PROTOCOL_ERROR, mut out) }
+    match kind {
+        0 => self._data(flags, id, data, from, to, now, mut out)
+        1 => {
+            let start = from
+            let end = to
+            if flags & PADDED != 0 {
+                if length < 1 || data[from].to_i64() >= length { return self._fail(PROTOCOL_ERROR, mut out) }
+                start += 1
+                end -= data[from].to_i64()
+            }
+            let own = false
+            if flags & WITH_PRIORITY != 0 {
+                if end - start < 5 { return self._fail(SIZE_ERROR, mut out) }
+                own = _number(data, start) & WINDOW_MOST == id
+                start += 5
+            }
+            if id & 1 == 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+            self.block = data[start..end]
+            self.block_id = id
+            self.block_ends = flags & END_STREAM != 0
+            self.block_own = own
+            self.block_since = now
+            if flags & END_HEADERS != 0 { self._headers(now, mut out) }
+        }
+        9 => {
+            // Many small ones, or empty ones, would cost more than they bring.
+            self._spend(if length < 1024 { 100 } else { 1 }, mut out)
+            if id == 0 || self.block_id == 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+            if self.block.len() + length > HEAD { return self._fail(CALM, mut out) }
+            self.block.extend(data[from..to])
+            if flags & END_HEADERS != 0 && !self.dead { self._headers(now, mut out) }
+        }
+        2 => {
+            self._spend(1, mut out)
+            if id == 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+            if length != 5 { return self._fail(SIZE_ERROR, mut out) }
+            // Nobody follows these any more. That a stream cannot wait for itself is all that is left of them.
+            if _number(data, from) & WINDOW_MOST == id { self._break(id, PROTOCOL_ERROR, mut out) }
+        }
+        3 => {
+            if self._idle(id) { return self._fail(PROTOCOL_ERROR, mut out) }
+            if length != 4 { return self._fail(SIZE_ERROR, mut out) }
+            self._spend(WASTED, mut out)
+            let .some(i) = self._find(id) else { return }
+            self._drop(i)
+            self._settle(i, mut out)
+        }
+        4 => self._settings(flags, id, data, from, to, mut out)
+        5 => self._fail(PROTOCOL_ERROR, mut out)
+        6 => {
+            self._spend(1, mut out)
+            if id != 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+            if length != 8 { return self._fail(SIZE_ERROR, mut out) }
+            if flags & ACK != 0 { return }
+            _frame(mut out, 8, PING, ACK, 0)
+            out.extend(data[from..to])
+        }
+        7 => {
+            self._spend(1, mut out)
+            if id != 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+            if length < 8 { return self._fail(SIZE_ERROR, mut out) }
+            self.leaving = true
+        }
+        8 => {
+            self._spend(1, mut out)
+            if length != 4 { return self._fail(SIZE_ERROR, mut out) }
+            let more = _number(data, from) & WINDOW_MOST
+            if id == 0 {
+                if more == 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+                if self.room + more > WINDOW_MOST { return self._fail(FLOW_ERROR, mut out) }
+                self.room += more
+                return
+            }
+            if self._idle(id) { return self._fail(PROTOCOL_ERROR, mut out) }
+            let .some(i) = self._find(id) else { return }
+            if self.streams[i].gone { return }
+            if more == 0 { return self._break(id, PROTOCOL_ERROR, mut out) }
+            if self.streams[i].room + more > WINDOW_MOST { return self._break(id, FLOW_ERROR, mut out) }
+            self.streams[i].room += more
+        }
+        _ => self._spend(1, mut out)
+    }
+}
+
+fn Conn._settings(mut self: Conn, flags: i64, id: i64, data: Vec(u8), from: i64, to: i64, mut out: Vec(u8)) !alloc {
+    let length = to - from
+    self._spend(1 + length / 60, mut out)
+    if id != 0 { return self._fail(PROTOCOL_ERROR, mut out) }
+    if length % 6 != 0 || (flags & ACK != 0 && length != 0) { return self._fail(SIZE_ERROR, mut out) }
+    if flags & ACK != 0 { return if !self.set { self._fail(PROTOCOL_ERROR, mut out) } }
+    self.set = true
+    let room = self.stream_room
+    let at = from
+    while at < to {
+        let value = _number(data, at + 2)
+        match data[at].to_i64() * 256 + data[at + 1].to_i64() {
+            1 => self.encoder.set_limit(value)
+            2 => if value > 1 { return self._fail(PROTOCOL_ERROR, mut out) }
+            4 => {
+                if value > WINDOW_MOST { return self._fail(FLOW_ERROR, mut out) }
+                room = value
+            }
+            5 => {
+                if value < 16384 || value > 16777215 { return self._fail(PROTOCOL_ERROR, mut out) }
+                self.frame = min(value, FRAME)
+            }
+            _ => {}
+        }
+        at += 6
+    }
+    // What has been sent already counts, so it can be less than nothing.
+    if room != self.stream_room {
+        for i in 0..self.streams.len() {
+            self.streams[i].room += room - self.stream_room
+            if self.streams[i].room > WINDOW_MOST { return self._fail(FLOW_ERROR, mut out) }
+        }
+        self.stream_room = room
+    }
+    _frame(mut out, 0, SETTINGS, ACK, 0)
+}
+
+fn Conn._data(mut self: Conn, flags: i64, id: i64, data: Vec(u8), from: i64, to: i64, now: i64, mut out: Vec(u8)) !alloc {
+    if self._idle(id) { return self._fail(PROTOCOL_ERROR, mut out) }
+    let start = from
+    let end = to
+    if flags & PADDED != 0 {
+        if to == from || data[from].to_i64() >= to - from { return self._fail(PROTOCOL_ERROR, mut out) }
+        start += 1
+        end -= data[from].to_i64()
+    }
+    let ends = flags & END_STREAM != 0
+    if start == end && !ends { self._spend(1, mut out) }
+    self.window -= to - from
+    if self.window < 0 { return self._fail(FLOW_ERROR, mut out) }
+    if self.window < self.window_full / 2 {
+        _window(mut out, 0, self.window_full - self.window)
+        self.window = self.window_full
+    }
+    let .some(i) = self._find(id) else {
+        self._spend(1, mut out)
+        if id > self.last || self.reset.contains(id) { return }
+        return self._break(id, STREAM_CLOSED, mut out)
+    }
+    if self.streams[i].gone { return self._spend(1, mut out) }
+    if !self.streams[i].open { return self._break(id, STREAM_CLOSED, mut out) }
+    self.streams[i].window -= to - from
+    if self.streams[i].window < 0 { return self._break(id, FLOW_ERROR, mut out) }
+    self.streams[i].got += end - start
+    let got = self.streams[i].got
+    let length = self.streams[i].head.length
+    if length >= 0 && (got > length || (ends && got != length)) { return self._break(id, PROTOCOL_ERROR, mut out) }
+    if got > self.most { return self._refuse(i, 413, mut out) }
+    if end > start {
+        self.streams[i].body.extend(data[start..end])
+        self.streams[i].since = now
+        self._earn(1)
+    }
+    if ends { self._ask(i) } else { self._widen(i, mut out) }
+}
+
+/// The request is complete.
+fn Conn._ask(mut self: Conn, i: i64) !alloc {
+    self.streams[i].open = false
+    self.streams[i].asked = true
+    self.ready.push(self.ids[i])
+    self._earn(WASTED / 2)
+}
+
+/// A whole head is there.
+fn Conn._headers(mut self: Conn, now: i64, mut out: Vec(u8)) !alloc {
+    let id = self.block_id
+    let ends = self.block_ends
+    let own = self.block_own
+    self.block_id = 0
+    let fields: Vec(http.Header) = []
+    let total = 0
+    // Also when nobody wants it: the table must stay the same on both sides.
+    let ok = self.table.decode(self.block, HEAD, mut fields, mut total)
+    self.block = []
+    if !ok { return self._fail(COMPRESSION_ERROR, mut out) }
+    if id <= self.last {
+        let .some(i) = self._find(id) else {
+            if self.reset.contains(id) { return self._spend(1, mut out) }
+            return self._fail(STREAM_CLOSED, mut out)
+        }
+        if self.streams[i].gone { return self._spend(1, mut out) }
+        if !self.streams[i].open { return self._break(id, STREAM_CLOSED, mut out) }
+        // Fields behind the body, which we check and forget, as in HTTP/1.
+        let length = self.streams[i].head.length
+        if !ends || own || fields.any(|f| !_plain(f)) || (length >= 0 && self.streams[i].got != length) { return self._break(id, PROTOCOL_ERROR, mut out) }
+        return self._ask(i)
+    }
+    if self.leaving { return self._spend(1, mut out) }
+    self.last = id
+    self.busy_at = now
+    if self.ids.len() >= STREAMS {
+        self._reset(id, REFUSED, mut out)
+        return self._spend(WASTED, mut out)
+    }
+    let head = if own { Head { wrong: 1 } } else if total > HEAD { Head { wrong: 431 } } else { read(fields) }
+    if head.wrong == 0 && head.length > self.most { head.wrong = 413 }
+    // A body that was announced and does not come.
+    if head.wrong == 0 && ends && head.length > 0 { head.wrong = 1 }
+    if head.wrong == 1 { return self._break(id, PROTOCOL_ERROR, mut out) }
+    let i = self.ids.len()
+    let expects = head.expects && !ends
+    let wrong = head.wrong
+    self.ids.push(id)
+    self.streams.push(Stream { head, open: !ends, room: self.stream_room, since: now })
+    if wrong != 0 { return self._refuse(i, wrong, mut out) }
+    if ends { return self._ask(i) }
+    if expects {
+        _frame(mut out, 5, HEADERS, END_HEADERS, id)
+        out.extend([8, 3, '1', '0', '0'])
+    }
+    self._widen(i, mut out)
+}
+
+// The same rules as in HTTP/1, in http.c.
+extern fn _host(s: str) -> bool from "squid"
+extern fn _target(s: str) -> bool from "squid"
+extern fn _token(s: str) -> bool from "squid"
+extern fn _value(s: str) -> bool from "squid"
+
+/// A field that may stand anywhere: small letters, and nothing that is about the connection.
+fn _plain(f: http.Header) -> bool {
+    if !_token(f.name) || !_value(f.value) { return false }
+    for i in 0..f.name.len() {
+        let b = f.name.byte(i)
+        if b >= 'A' && b <= 'Z' { return false }
+    }
+    let n = f.value.len()
+    if n > 0 && (f.value.byte(0) == ' ' || f.value.byte(0) == '\t' || f.value.byte(n - 1) == ' ' || f.value.byte(n - 1) == '\t') { return false }
+    match f.name {
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => false
+        "te" => f.value == "trailers"
+        _ => true
+    }
+}
+
+/// What a request wants, in HTTP/2 and in HTTP/3. The handler gets the fields as it would from HTTP/1: `host`, and one `cookie`.
+pub fn read(fields: Vec(http.Header)) !alloc -> Head {
+    let out = Head {}
+    let bad = Head { wrong: 1 }
+    let scheme = ""
+    let host: Option(str) = .none
+    let authority: Option(str) = .none
+    let cookies: Vec(str) = []
+    let late = false
+    for f in fields {
+        if f.name.starts_with(":") {
+            if late || f.value.is_empty() || !_value(f.value) { return bad }
+            match f.name {
+                ":method" if out.method.is_empty() => { out.method = f.value }
+                ":path" if out.target.is_empty() => { out.target = f.value }
+                ":scheme" if scheme.is_empty() => { scheme = f.value }
+                ":authority" if authority.is_none() => { authority = .some(f.value) }
+                _ => return bad
+            }
+            continue
+        }
+        if !late {
+            // The first one, so that `host` stands where everybody has it.
+            late = true
+            if let .some(a) = authority { out.fields.push(http.Header { name: "host", value: a }) }
+        }
+        if !_plain(f) { return bad }
+        match f.name {
+            "host" => {
+                if host.is_some() || f.value.lower() != (authority ?? f.value).lower() { return bad }
+                host = .some(f.value)
+                if authority.is_some() { continue }
+            }
+            "content-length" => {
+                if out.length >= 0 || f.value.is_empty() { return bad }
+                let n = 0
+                for i in 0..f.value.len() {
+                    let b = f.value.byte(i).to_i64()
+                    if b < '0' || b > '9' { return bad }
+                    if n < 1000000000000000000 / 10 { n = n * 10 + b - '0' } else { n = 1000000000000000000 }
+                }
+                out.length = n
+            }
+            "cookie" => {
+                cookies.push(f.value)
+                continue
+            }
+            "expect" => {
+                if f.value.lower() != "100-continue" { out.wrong = 417 }
+                out.expects = true
+            }
+            _ => {}
+        }
+        out.fields.push(f)
+    }
+    if !late {
+        if let .some(a) = authority { out.fields.push(http.Header { name: "host", value: a }) }
+    }
+    if !cookies.is_empty() { out.fields.push(http.Header { name: "cookie", value: cookies.join("; ") }) }
+    if !_token(out.method) { return bad }
+    if out.method == "CONNECT" {
+        out.wrong = 400
+        return out
+    }
+    if scheme.is_empty() || out.target.is_empty() { return bad }
+    let whole = out.target == "*" && out.method == "OPTIONS"
+    if !(whole || (out.target.starts_with("/") && _target(out.target))) || !_host(authority ?? host ?? "") { out.wrong = 400 }
+    out
+}
+
+// ---- answers
+
+/// A request for a handler, and its number, or 0 if there is none.
+pub fn next(mut c: Conn, mut method: str, mut target: str, mut fields: Vec(http.Header), mut body: Vec(u8)) !alloc -> i64 {
+    if c.ready.is_empty() { return 0 }
+    let id = c.ready.remove(0)
+    let .some(i) = c._find(id) else { return 0 }
+    method = c.streams[i].head.method
+    target = c.streams[i].head.target
+    fields = c.streams[i].head.fields
+    body = c.streams[i].body
+    c.streams[i].head.target = ""
+    c.streams[i].head.fields = []
+    c.streams[i].body = []
+    id
+}
+
+/// The head of an answer. `lines` end with \r\n each. `length` is -1 when nobody knows it.
+fn Conn._head(mut self: Conn, i: i64, status: i64, date: str, lines: str, length: i64, ends: bool, mut out: Vec(u8)) !alloc {
+    let block: Vec(u8) = []
+    block.reserve(lines.len() + 32)
+    self.encoder.begin(mut block, status)
+    if !date.is_empty() { self.encoder.line(mut block, date) }
+    let at = 0
+    while at < lines.len() {
+        let end = at + (lines[at..].find("\r\n") ?? lines.len() - at)
+        let line = lines[at..end]
+        if !line.is_empty() && !_private(line) { self.encoder.line(mut block, line) }
+        at = min(end + 2, lines.len())
+    }
+    if length >= 0 {
+        _hpack.put_number(mut block, 0, 4, 28)
+        _hpack.put_text(mut block, "${length}")
+    }
+    let flags = if ends { END_STREAM } else { 0 }
+    let from = 0
+    while from < block.len() {
+        let to = min(block.len(), from + self.frame)
+        let last = if to == block.len() { END_HEADERS } else { 0 }
+        _frame(mut out, to - from, if from == 0 { HEADERS } else { CONTINUATION }, last | (if from == 0 { flags } else { 0 }), self.ids[i])
+        out.extend(block[from..to])
+        from = to
+    }
+    self.streams[i].told = true
+}
+
+/// About a connection of HTTP/1. http.c lets nobody say the others.
+fn _private(line: str) !alloc -> bool {
+    match line.byte(0) {
+        'k' | 'K' | 'p' | 'P' | 'u' | 'U' => ["keep-alive", "proxy-connection", "upgrade"].contains(line[..line.find(":") ?? 0].lower())
+        _ => false
+    }
+}
+
+/// The handler has returned. With `writer`, the body comes in pieces later, if the result is true. A status of 0 means that
+/// this can only be done over HTTP/1.
+pub fn reply(mut c: Conn, id: i64, status: i64, date: str, lines: str, body: Vec(u8), writer: bool, now: i64, mut out: Vec(u8)) !alloc -> bool {
+    let .some(i) = c._find(id) else { return false }
+    c.streams[i].asked = false
+    if c.streams[i].gone || c.dead || status == 0 {
+        if status == 0 && !c.streams[i].gone { c._break(id, HTTP_1_1_REQUIRED, mut out) } else { c._settle(i, mut out) }
+        return false
+    }
+    let bare = status == 204 || status == 304
+    let silent = bare || c.streams[i].head.method == "HEAD"
+    let more = !silent && (writer || !body.is_empty())
+    c._head(i, status, date, lines, if bare || writer { -1 } else { body.len() }, !more, mut out)
+    c.streams[i].since = now
+    if !more { c._settle(i, mut out) }
+    if !more || writer {
+        if more { c.streams[i].writer = true }
+        return more
+    }
+    c.streams[i].data = body
+    c.busy += 1
+    // The usual case: it is short, and there is room.
+    if out.len() < 65536 { let _ = c._piece(i, now, mut out) }
+    false
+}
+
+/// One frame of a body. False if there is no room for it.
+fn Conn._piece(mut self: Conn, i: i64, now: i64, mut out: Vec(u8)) !alloc -> bool {
+    let at = self.streams[i].at
+    let left = self.streams[i].data.len() - at
+    let n = min(min(left, self.frame), min(self.room, self.streams[i].room))
+    if n <= 0 { return false }
+    let ends = n == left && !self.streams[i].writer
+    _frame(mut out, n, DATA, if ends { END_STREAM } else { 0 }, self.ids[i])
+    out.extend(self.streams[i].data[at..at + n])
+    self.room -= n
+    self.streams[i].room -= n
+    self.streams[i].at = at + n
+    self.streams[i].since = now
+    self.moved_at = now
+    // Some clients open both windows again after each frame.
+    self._earn(3)
+    if n < left { return true }
+    self.busy -= 1
+    self.streams[i].data = []
+    self.streams[i].at = 0
+    self._settle(i, mut out)
+    true
+}
+
+/// Puts frames into `out` until it has `most` bytes or nothing can go. Each stream has its turn.
+pub fn pull(mut c: Conn, most: i64, now: i64, mut out: Vec(u8)) !alloc {
+    let waiting = 0
+    while c.busy > 0 && c.room > 0 && out.len() < most && waiting < c.streams.len() && !c.dead {
+        c.turn = if c.turn + 1 < c.streams.len() { c.turn + 1 } else { 0 }
+        if c._piece(c.turn, now, mut out) { waiting = 0 } else { waiting += 1 }
+    }
+}
+
+/// The next piece from a writer: 0 when it is taken, 1 when the last one has not gone out yet, or 2 when nobody wants it any more.
+/// With nothing in it, it only asks. `ends`: there will be no more.
+pub fn write(mut c: Conn, id: i64, piece: Vec(u8), ends: bool, now: i64, mut out: Vec(u8)) !alloc -> i64 {
+    let .some(i) = c._find(id) else { return 2 }
+    if c.dead || c.streams[i].gone {
+        if ends {
+            c.streams[i].writer = false
+            c._settle(i, mut out)
+        }
+        return 2
+    }
+    if !c.streams[i].data.is_empty() { return 1 }
+    if ends {
+        c.streams[i].writer = false
+        _frame(mut out, 0, DATA, END_STREAM, id)
+        c._settle(i, mut out)
+    } else if !piece.is_empty() {
+        c.streams[i].data = piece
+        c.streams[i].since = now
+        c.busy += 1
+    }
+    0
+}
+
+/// The writer of this one gives up, or was too slow for the client.
+pub fn abandon(mut c: Conn, id: i64, mut out: Vec(u8)) !alloc {
+    let .some(i) = c._find(id) else { return }
+    c.streams[i].writer = false
+    if c.streams[i].gone { return c._settle(i, mut out) }
+    c._reset(id, CANCEL, mut out)
+    c._drop(i)
+    c._settle(i, mut out)
+}
+
+/// Looks at the time. With `stop`, no further requests are taken. Gives how many streams there are, or -1 when `out` is the last.
+pub fn tick(mut c: Conn, stop: bool, now: i64, mut out: Vec(u8)) !alloc -> i64 {
+    if c.dead { return -1 }
+    if !c.streams.is_empty() { c.busy_at = now }
+    if c.block_id != 0 && now - c.block_since >= c.idle { c._fail(CALM, mut out) }
+    if c.dead { return -1 }
+    if (stop && !c.leaving) || (c.streams.is_empty() && now - c.busy_at >= c.idle) {
+        c.leaving = true
+        c._fail(NO_ERROR, mut out)
+        c.dead = c.streams.is_empty()
+    }
+    let i = c.streams.len() - 1
+    while i >= 0 && !c.dead {
+        let late = now - c.streams[i].since >= c.idle && !c.streams[i].gone
+        if late && c.streams[i].open && !c.streams[i].told {
+            // One that waits for its share of the account is not late: others have it, and they have a limit too.
+            if c.streams[i].window > 0 { c._refuse(i, 408, mut out) }
+        } else if late && !c.streams[i].data.is_empty() && (c.streams[i].room <= 0 || (c.room <= 0 && now - c.moved_at >= c.idle)) {
+            // With room, it only waits for its turn, and `_h2.c` sees to it that the socket goes on.
+            c._reset(c.ids[i], CANCEL, mut out)
+            c._drop(i)
+            c._settle(i, mut out)
+        }
+        i = min(i, c.streams.len()) - 1
+    }
+    if c.dead || (c.leaving && c.streams.is_empty()) { -1 } else { c.streams.len() }
+}
+
+// Without a socket. tests/http2.py does the rest, over one.
+
+fn _asks(ends: bool, id: i64, fields: Vec(str), mut out: Vec(u8)) !alloc {
+    let block: Vec(u8) = []
+    for f in fields {
+        let colon = 1 + (f[1..].find("=") ?? 0)
+        block.push(0)
+        _hpack.put_text(mut block, f[..colon])
+        _hpack.put_text(mut block, f[colon + 1..])
+    }
+    _frame(mut out, block.len(), HEADERS, END_HEADERS | (if ends { END_STREAM } else { 0 }), id)
+    out.extend(block)
+}
+
+/// The frames in `data`: kind, flags, stream and length of each.
+fn _frames(data: Vec(u8)) !alloc -> str {
+    let out: Vec(str) = []
+    let at = 0
+    while at < data.len() {
+        let n = _number(data, at) >> 8
+        out.push("${data[at + 3]}.${data[at + 4]} ${_number(data, at + 5)}:${n}")
+        at += 9 + n
+    }
+    out.join(", ")
+}
+
+fn _open(mut c: Conn, mut out: Vec(u8)) !alloc !panic {
+    start(mut c, 100000, 1000, 0, mut out)
+    let data = PREFACE.bytes()
+    _frame(mut data, 0, SETTINGS, 0, 0)
+    let asks = 0
+    assert_eq(feed(mut c, data, 0, mut asks, mut out), data.len())
+    out = []
+}
+
+const GET: Vec(str) = [":method=GET", ":scheme=http", ":path=/", ":authority=here"]
+
+test "a request, its answer, and the time after it" {
+    let c = Conn {}
+    let out: Vec(u8) = []
+    _open(mut c, mut out)
+    let data: Vec(u8) = []
+    let fields = GET
+    fields.extend(["cookie=a", "x=y", "cookie=b"])
+    _asks(true, 1, fields, mut data)
+    let asks = 0
+    // A frame that is not whole stays where it is.
+    assert_eq(feed(mut c, data[..data.len() - 1], 1, mut asks, mut out), 0)
+    assert_eq(asks, 0)
+    let n = data.len()
+    data.extend([0, 0])
+    assert_eq(feed(mut c, data, 1, mut asks, mut out), n)
+    assert_eq(asks, 1)
+    let method = ""
+    let target = ""
+    let got: Vec(http.Header) = []
+    let body: Vec(u8) = []
+    assert_eq(next(mut c, mut method, mut target, mut got, mut body), 1)
+    assert_eq([method, target, got.map(|f| f.name + "=" + f.value).join(" ")], ["GET", "/", "host=here x=y cookie=a; b"])
+    assert_eq(next(mut c, mut method, mut target, mut got, mut body), 0)
+    assert(!reply(mut c, 1, 200, "Date: today", "X: 1\r\nKeep-Alive: 5\r\n", "hello".bytes(), false, 2, mut out))
+    assert_eq(_frames(out), "1.4 1:17, 0.1 1:5")
+    assert_eq(tick(mut c, false, 900, mut out), 0)
+    out = []
+    assert_eq(tick(mut c, false, 1100, mut out), -1)
+    assert_eq(_frames(out), "7.0 0:8")
+}
+
+test "a body waits for its windows, and not for ever" {
+    let c = Conn {}
+    let out: Vec(u8) = []
+    _open(mut c, mut out)
+    let data: Vec(u8) = []
+    for id in [1, 3] { _asks(true, id, GET, mut data) }
+    let asks = 0
+    let _ = feed(mut c, data, 1, mut asks, mut out)
+    let method = ""
+    let target = ""
+    let fields: Vec(http.Header) = []
+    let body: Vec(u8) = []
+    for id in [1, 3] {
+        assert_eq(next(mut c, mut method, mut target, mut fields, mut body), id)
+        let _ = reply(mut c, id, 200, "", "", "x".repeat(50000).bytes(), false, 1, mut out)
+    }
+    pull(mut c, 1000000, 1, mut out)
+    assert_eq([c.room, c.busy], [0, 2])
+    let _ = tick(mut c, false, 500, mut out)
+    out = []
+    let more: Vec(u8) = []
+    _window(mut more, 0, 10)
+    let _ = feed(mut c, more, 600, mut asks, mut out)
+    pull(mut c, 1000000, 600, mut out)
+    assert_eq(_frames(out), "0.0 3:10")
+    out = []
+    assert_eq(tick(mut c, false, 1599, mut out), 2)
+    assert_eq(tick(mut c, false, 1600, mut out), 0)
+    assert_eq(_frames(out), "3.0 3:4, 3.0 1:4")
+}
+
+test "given up while its handler runs, a request keeps its place" {
+    let c = Conn {}
+    let out: Vec(u8) = []
+    _open(mut c, mut out)
+    let data: Vec(u8) = []
+    for id in [1, 3] {
+        _asks(true, id, GET, mut data)
+    }
+    let asks = 0
+    let _ = feed(mut c, data, 1, mut asks, mut out)
+    let method = ""
+    let target = ""
+    let fields: Vec(http.Header) = []
+    let body: Vec(u8) = []
+    let _ = next(mut c, mut method, mut target, mut fields, mut body)
+    data = []
+    for id in [1, 3] {
+        _frame(mut data, 4, RESET, 0, id)
+        _u32(mut data, CANCEL)
+    }
+    let _ = feed(mut c, data, 1, mut asks, mut out)
+    assert_eq([c.ids.len(), asks], [1, 0])
+    assert(!reply(mut c, 1, 200, "", "", [1], false, 1, mut out))
+    assert_eq(c.ids.len(), 0)
+}

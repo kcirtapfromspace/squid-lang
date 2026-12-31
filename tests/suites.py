@@ -10,7 +10,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 # These wait more than they work, so they may wait together.
-WAITING = ("ws", "tls", "https", "postgres")
+WAITING = ("ws", "tls", "https", "http2", "postgres")
 ALONE = ("http_stress", "profile", "threads")
 
 

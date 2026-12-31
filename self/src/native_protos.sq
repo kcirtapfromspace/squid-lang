@@ -404,6 +404,10 @@ pub const PROTOS = """
     void sq_report(const SqTest *t, bool ok);
     void sq_fresh(void);
     bool sq_smaller(void);
+    bool sqx__h2__host(SqStr s);
+    bool sqx__h2__target(SqStr s);
+    bool sqx__h2__token(SqStr s);
+    bool sqx__h2__value(SqStr s);
     void sqx__search_reserve(SqStr *out, int64_t n);
     bool sqx__search_parallel(void);
     int64_t sqx__search_filter(SqStr s, int64_t i, SqVec *sets, const SqSite *site);
@@ -435,11 +439,12 @@ pub const PROTOS = """
     SqVec *sqx_hash_sha1(SqVec *data);
     SqStr sqx_net__message(int64_t);
     SqStr sqx_http__message(int64_t e);
-    int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow, int64_t limit, SqVec **fields, SqVec **data, SqStr *message, const SqType *t);
+    int64_t sqx_http__send(SqStr url, SqStr method, SqVec *headers, SqVec *body, double timeout, bool follow, int64_t limit, SqVec **fields, SqVec **data, SqStr *message, int64_t *version, const SqType *t);
     SqHandle *sqx_http__reply(int64_t status, SqVec *fields, SqVec *body, const SqType *t);
     SqHandle *sqx_http__reply_takeover(int64_t status, SqVec *fields, SqHandle *takeover, const SqType *t);
     SqHandle *sqx_http__listen(SqStr host, int64_t *port, int64_t threads, int64_t limit, double idle, int64_t *code);
     void sqx_http__secure(SqHandle *h, SqHandle *certificate);
+    void sqx_http__http2(SqHandle *h, SqFn start, SqFn feed, SqFn next, SqFn reply, SqFn pull, SqFn write, SqFn abandon, SqFn tick, const SqType *t);
     void sqx_http__stop(SqHandle *h);
     bool sqx_http__stream_wait(SqHandle *h, double seconds);
     int64_t sqx_http__stream_write(SqHandle *h, SqVec *bytes);

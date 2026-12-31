@@ -33,7 +33,7 @@ Claude, which made a good part of Squid, comes from the company that made Rattle
 
 ## What Squid does not do
 
-- **Libraries.** 100 modules come with it, but nothing for HTTP/2, gRPC, windows or graphics cards, and nobody from
+- **Libraries.** 100 modules come with it, but nothing for gRPC, windows or graphics cards, and nobody from
   outside has audited the cryptography. There is no package registry; a
   dependency is a repository and a revision.
 - **Windows.** Squid makes programs for macOS and Linux, and WebAssembly.

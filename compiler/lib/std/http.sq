@@ -1,5 +1,6 @@
-/// HTTP and HTTPS clients and a blocking HTTP/1 server.
+/// HTTP and HTTPS clients and a blocking server for HTTP/1.1 and HTTP/2.
 
+import "std/_h2"
 import "std/net"
 
 /// A header or query pair. Repeated names keep their order.
@@ -24,7 +25,22 @@ pub struct HttpError { message: str, status: i64 = 0 }
 pub fn HttpError.show(self: HttpError) -> str { self.message }
 
 /// The final response after redirects.
-pub struct Response { status: i64, headers: Vec(Header), body: Vec(u8) }
+pub struct Response {
+    status: i64
+    headers: Vec(Header)
+    body: Vec(u8)
+    /// What the server spoke: "1.0", "1.1", "2" or "3".
+    version: str = "1.1"
+}
+
+fn _version(times_ten: i64) -> str {
+    match times_ten {
+        10 => "1.0"
+        20 => "2"
+        30 => "3"
+        _ => "1.1"
+    }
+}
 
 /// Decodes the body as lossy UTF-8.
 pub fn Response.text(self: Response) !alloc -> str { str.from_utf8_lossy(self.body) }
@@ -47,18 +63,19 @@ pub fn Response.ok_status(self: Response) !alloc -> Result(Response, HttpError) 
     .ok(self)
 }
 
-extern fn _send<H>(url: str, method: str, headers: Vec(H), body: Vec(u8), timeout: f64, follow: bool, limit: i64, mut fields: Vec(H), mut data: Vec(u8), mut message: str) !net !alloc -> i64 from "squid"
+extern fn _send<H>(url: str, method: str, headers: Vec(H), body: Vec(u8), timeout: f64, follow: bool, limit: i64, mut fields: Vec(H), mut data: Vec(u8), mut message: str, mut version: i64) !net !alloc -> i64 from "squid"
 
-/// Sends one request. Only HTTP and HTTPS are allowed, including redirects.
+/// Sends one request. Only HTTP and HTTPS are allowed, including redirects. Over HTTPS, it speaks HTTP/2 with a server that can.
 /// A redirect to another host gets your headers too, all but `Authorization` and `Cookie`. When one of them is
 /// a secret, set `follow: false`.
 pub fn send(req: Request) !net !alloc -> Result(Response, HttpError) {
     let fields: Vec(Header) = []
     let data: Vec(u8) = []
     let message = ""
-    let status = _send(req.url, req.method, req.headers, req.body, req.timeout, req.follow, req.max_bytes, mut fields, mut data, mut message)
+    let version = 11
+    let status = _send(req.url, req.method, req.headers, req.body, req.timeout, req.follow, req.max_bytes, mut fields, mut data, mut message, mut version)
     if status == 0 { return .err(HttpError { message }) }
-    .ok(Response { status, headers: fields, body: data })
+    .ok(Response { status, headers: fields, body: data, version: _version(version) })
 }
 
 /// GET with the default limits.
@@ -72,6 +89,8 @@ pub struct Incoming {
     query: Vec(Header)
     headers: Vec(Header)
     body: Vec(u8)
+    /// "1.0", "1.1" or "2".
+    version: str = "1.1"
 }
 
 /// First value, ignoring case.
@@ -108,7 +127,7 @@ pub fn Incoming.segments(self: Incoming) !alloc -> Vec(str) {
     out
 }
 
-fn _incoming(method: str, target: str, headers: Vec(Header), body: Vec(u8)) !alloc -> Incoming {
+fn _incoming(version: i64, method: str, target: str, headers: Vec(Header), body: Vec(u8)) !alloc -> Incoming {
     let raw = target
     let query: Vec(Header) = []
     if let .some(parts) = target.split_once("?") {
@@ -119,7 +138,7 @@ fn _incoming(method: str, target: str, headers: Vec(Header), body: Vec(u8)) !all
             query.push(Header { name: _decode(pair.before, true), value: _decode(pair.after, true) })
         }
     }
-    Incoming { method, raw_path: raw, path: _decode(raw, false), query, headers, body }
+    Incoming { method, raw_path: raw, path: _decode(raw, false), query, headers, body, version: _version(version) }
 }
 
 /// A byte response. The server supplies framing and Date.
@@ -183,8 +202,8 @@ pub fn Stream.write_text(self: Stream, text: str) !alloc !net -> Result(unit, ne
 pub fn Stream.wait(self: Stream, seconds: f64) !net -> bool { _stream_wait(self._h, seconds) }
 
 /// A reply for one connection. The server calls write on its own thread unless the request is HEAD
-/// or the status has no body. Each write is one HTTP/1.1 chunk. HTTP/1.0 gets the bytes directly.
-/// The connection closes when write returns. The client sees a whole reply unless a write failed.
+/// or the status has no body. Each write goes out at once; with HTTP/1, the connection closes when it returns.
+/// The client sees a whole reply unless a write failed.
 pub fn stream(status: i64, headers: Vec(Header), write: fn(Stream) !any) !alloc -> Reply {
     let t = _stream(|h| write(Stream { _h: h }))
     Reply { status, headers, _takeover: .some(t) }
@@ -223,6 +242,8 @@ pub struct Server {
     idle: f64 = 60.0
     /// With one, the server speaks TLS 1.2 and 1.3 and nothing else.
     certificate: Option(Certificate) = .none
+    /// Beside HTTP/1.1, for clients that ask for it: over TLS as browsers do, or by starting with it.
+    http2: bool = true
 }
 
 /// A bound server. Copies share the stop signal.
@@ -230,10 +251,14 @@ pub struct Service { _h: handle, _port: i64 }
 
 extern fn _listen(host: str, mut port: i64, threads: i64, limit: i64, idle: f64, mut code: i64) !net !alloc -> handle from "squid"
 extern fn _secure(h: handle, certificate: handle) !net from "squid"
+extern fn _http2<S>(h: handle, start: fn(mut S, i64, i64, i64, mut Vec(u8)) !any, feed: fn(mut S, Vec(u8), i64, mut i64, mut Vec(u8)) !any -> i64,
+    next: fn(mut S, mut str, mut str, mut Vec(Header), mut Vec(u8)) !any -> i64, reply: fn(mut S, i64, i64, str, str, Vec(u8), bool, i64, mut Vec(u8)) !any -> bool,
+    pull: fn(mut S, i64, i64, mut Vec(u8)) !any, write: fn(mut S, i64, Vec(u8), bool, i64, mut Vec(u8)) !any -> i64, abandon: fn(mut S, i64, mut Vec(u8)) !any,
+    tick: fn(mut S, bool, i64, mut Vec(u8)) !any -> i64) !net !alloc from "squid"
 extern fn _stop(h: handle) !net from "squid"
 extern fn _reply<H>(status: i64, fields: Vec(H), body: Vec(u8)) !alloc -> handle from "squid"
 extern fn _reply_takeover<H>(status: i64, fields: Vec(H), takeover: handle) !alloc -> handle from "squid"
-extern fn _run<H>(h: handle, fields: Vec(H), f: fn(str, str, Vec(H), Vec(u8)) !any -> handle) !net !alloc -> i64 from "squid"
+extern fn _run<H>(h: handle, fields: Vec(H), f: fn(i64, str, str, Vec(H), Vec(u8)) !any -> handle) !net !alloc -> i64 from "squid"
 extern fn _message(code: i64) !alloc -> str from "squid"
 
 /// Binds now. Port zero chooses an available port.
@@ -243,6 +268,7 @@ pub fn listen(options: Server) !net !alloc -> Result(Service, net.NetError) {
     let h = _listen(options.host, mut port, options.threads, options.max_body, options.idle, mut code)
     if code != 0 { return .err(net.NetError { doing: "listen", kind: code, message: _message(code) }) }
     if let .some(c) = options.certificate { _secure(h, c._h) }
+    if options.http2 { _http2(h, _h2.start, _h2.feed, _h2.next, _h2.reply, _h2.pull, _h2.write, _h2.abandon, _h2.tick) }
     .ok(Service { _h: h, _port: port })
 }
 
@@ -258,8 +284,8 @@ pub fn Service.stop(self: Service) !net { _stop(self._h) }
 /// returns at once.
 pub fn Service.run(self: Service, handler: fn(Incoming) !any -> Reply) !net !alloc -> Result(unit, net.NetError) {
     let fields: Vec(Header) = []
-    let code = _run(self._h, fields, |method, target, headers, body| {
-        let r = handler(_incoming(method, target, headers, body))
+    let code = _run(self._h, fields, |version, method, target, headers, body| {
+        let r = handler(_incoming(version, method, target, headers, body))
         match r._takeover {
             .some(t) => _reply_takeover(r.status, r.headers, t)
             .none => _reply(r.status, r.headers, r.body)
@@ -276,7 +302,7 @@ pub fn serve(options: Server, handler: fn(Incoming) !any -> Reply) !net !alloc -
 }
 
 test "decoded components" {
-    let req = _incoming("GET", "/a%2Fb/c?x=a+b%2B&x=2", [], [])
+    let req = _incoming(11, "GET", "/a%2Fb/c?x=a+b%2B&x=2", [], [])
     assert_eq(req.segments(), ["a/b", "c"])
     assert_eq(req.param("x"), .some("a b+"))
 }

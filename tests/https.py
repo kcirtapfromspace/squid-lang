@@ -3,6 +3,7 @@ import contextlib
 import functools
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import ssl
@@ -87,10 +88,32 @@ fn main() !io !net !env !fs !alloc -> Result(unit) {
 
 
 class Socket(ssl.SSLSocket):
-    """One that can end its side and still read, as a plain one."""
+    """As a plain one: it can end its side and still read, and one thread can read while another one writes. OpenSSL does not
+    allow the second, and Python crashes. So each looks for a moment and waits outside."""
+    turn = threading.Lock()
 
     def shutdown(self, how):
         socket.socket.shutdown(self, how)
+
+    def _turn(self, what, *args):
+        while True:
+            with Socket.turn:
+                limit = self.gettimeout()
+                self.settimeout(0)
+                try:
+                    return what(*args)
+                except (ssl.SSLWantReadError, ssl.SSLWantWriteError) as e:
+                    wants = [self], [self] if isinstance(e, ssl.SSLWantWriteError) else []
+                finally:
+                    if self.fileno() >= 0: self.settimeout(limit)
+            if limit == 0: raise BlockingIOError
+            if not any(select.select(*wants, [], limit)): raise socket.timeout("timed out")
+
+    def read(self, *args):
+        return self._turn(super().read, *args)
+
+    def send(self, *args):
+        return self._turn(super().send, *args)
 
 
 def openssl(root, *args, **more):

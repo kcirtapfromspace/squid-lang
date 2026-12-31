@@ -251,7 +251,7 @@ downloads and WebSockets ten seconds. Then it cuts them off, even while a handle
 worker forgets the descriptor and a new thread owns it. The accepting thread joins these threads as they
 finish. A thread costs little while it waits: a thousand open WebSockets take about 32 MB.
 
-A stream sends one HTTP/1.1 chunk per nonempty write, or just the bytes for HTTP/1.0. It says
+Over HTTP/1, a stream sends one chunk per nonempty write, or just the bytes for HTTP/1.0. It says
 `Connection: close` and closes when the writer returns. HEAD, 204 and 304 need no writer. A lock keeps a
 whole chunk together. When the socket fills, the writer waits for progress for up to `Server.idle` seconds.
 Both the writer and `Stream.wait` watch the socket and the same stop pipe as WebSockets. They discard
@@ -264,6 +264,21 @@ connection. OpenSSL is told to do no more than the socket allows, and each call 
 read while another writes. A whole record is asked for each time: then nothing is left in OpenSSL that the kernel would not wake anybody for.
 A write that found no room must be repeated with the same bytes. A certificate is one `SSL_CTX`; `replace` makes another, and what is open
 keeps the one that it began with.
+
+HTTP/2 is written in Squid. `std/_h2.sq` has one value `Conn` for each connection: bytes go in, requests and bytes come out. It
+knows no socket, no thread and no clock, so its tests need none either. `_hpack.sq` packs and unpacks heads. `_h2.c` has the rest: it
+keeps the `Conn` as memory that it cannot read, and calls `_h2.sq` with it under the lock of that connection. A worker
+waits for the connection as for any other, but whoever has something for it sends that: the worker an answer, a writer its next piece.
+
+Each worker has a list of requests that wait for a handler. While handlers take less than 0.1 ms, it runs them itself, and the answers
+for one connection go out together. Otherwise it wakes threads that have nothing to do, and these take from its list. The accepting
+thread looks every 10 ms for what is stuck: requests behind a handler that took longer than anybody expected, and connections
+whose worker is in one. Those it reads and writes itself, so that with `threads: 1` a PING is answered and a download goes on.
+
+Reading never waits for writing, as the client's permission to write is in what it sent. So everything that a client can cause without
+asking for something has a price, in `_h2.sq`: `PATIENCE` is what it has, and it gets it back with time and with useful work. A
+request keeps its place, one of a hundred, until its handler has returned, even when the client gave it up at once. Bodies
+over 64 KB take all that they can still need from an account for the connection, or wait; so those that began can also end.
 
 A Close goes out after the message that is on its way, and before anything else. From then on nobody waits to
 send, and `receive` waits `ping_timeout` for the answer (30 s in a client). Two things start that time again:
@@ -301,6 +316,7 @@ becomes a JavaScript error and ends the instance, because its memory may be half
 | `confine.py` | a hostile C library in programs that say little, and what it still can do |
 | `docs.py` | the whole programs in `README.md` and `docs/guide.md`, and `examples/` |
 | `http_stress.py` | the server under load, with broken and slow clients, and when it stops |
+| `http2.py` | HTTP/2: what the rules say, what an attacker would try, random frames, and other people's clients |
 | `https.py` | the same server with a certificate: the cases of `http_stress.py` and `ws.py` over TLS, and handshakes that go wrong |
 | `profile.py` | `squidc profile` names the function and the line that a program was made to be slow in |
 | `wasm.py` | the programs of `tests/run` print the same under WebAssembly, and `pub fn`s called from Node; skipped without a compiler for it and Node |

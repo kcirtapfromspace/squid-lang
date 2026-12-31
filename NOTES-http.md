@@ -72,3 +72,34 @@ On this Mac and on Debian 13 (OpenSSL 3.5). Each protection was taken out once t
 104,000 / 62,000 / 80,000 after, in turns; over TLS 58,000. So plain HTTP/1 has not become slower as far as this can show. Again at the end, on a quieter machine.
 
 OpenSSL 1.1.1 has all that `ssl.c` uses, but is not tested.
+
+## Step 2, HTTP/2
+
+What is in it: `std/_hpack.sq` (packs and unpacks heads), `std/_h2.sq` (frames, streams, windows, limits), `runtime/_h2.c` (socket, threads, time). A
+Squid program pays for it only if it calls `http.listen` or `http.serve`: 146 KB became 347 KB; the time to build and to start did not change measurably.
+A program that only uses the client stays at 107 KB.
+
+Decided on the way:
+
+- **All of HTTP/2 is Squid.** Measured before deciding for C: see the figures below. The profile of the server with 100 streams for each
+  connection has most of its time in `writev` and `recvfrom`.
+- **Inner modules' C comes last** (`_h2.c` knows the structs of `http.c`). Both compilers do it, for every module whose name begins with `_`.
+- **No Huffman in answers.** It would save about a quarter of a head and cost more than it brings on both sides; most heads are one byte for each line
+  after the first answer, thanks to the table.
+- **Several turns for one connection** (32) before the next one: with one each, every answer went out by itself, and 100 streams brought 370,000 answers a
+  second instead of 2,100,000.
+- **One DATA frame earns 3.** Clients exist that open both windows again after each frame (the test's own was one). With 1 they were thrown out
+  after some megabytes in small pieces.
+- **A client that asks and never reads** is let go when 4 MB wait for it, as nothing else ends that before `idle`.
+- **`threads: 1`**: connections that speak HTTP/2 already live on beside a slow handler, but a new one waits for the thread, as with HTTP/1.
+- **WebSockets over HTTP/2** (RFC 8441) are not offered; `ws.accept` answers 400 and says what it wants. Browsers open a connection of their own.
+
+`tests/http2.py`: what the rules say, 23 floods, clients that take nothing or never finish, random frames, slow handlers, streams, stopping. Its client is written for it and says
+exactly what it is told. Then curl, nghttp, h2load, nghttpx as a proxy in front, and h2spec: 146 of 146 over TLS, 145 without. The one is "sends
+invalid connection preface", where h2spec wants a goodbye of HTTP/2; without TLS that line is a bad request of HTTP/1 and gets a 400. Each sanitizer had
+a minute of random frames (370,000 frames), without a finding.
+
+The suite found on the way, and these are fixed: the race of a time stamp in the list of requests; a large download beside `threads: 1` that
+got 64 KB every 10 ms.
+
+`tests/https.py` failed once in five runs, and it was the test: Python lets two threads into one OpenSSL connection and then crashes. Its client now goes in turns.
