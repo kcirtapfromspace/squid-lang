@@ -14,7 +14,10 @@ fn href(url: str) !alloc -> str {
     if ["neighbours", "safety", "proofs"].contains(name) { return "/${name}/" + u[file.len()..] }
     // docs/book/03-types.md
     if let .some(h) = name.split_once("-") && h.before.len() == 2 && h.before.to_i64().is_some() { return "/guide/${h.after}/" + u[file.len()..] }
-    "https://github.com/kcirtapfromspace/squid-lang/blob/v1/" + (u.strip_prefix("../") ?? ("docs/" + u))
+    // A chapter in docs/book means docs/ by `../`, a page in docs/ the root, where the names are in capitals.
+    let up = u.strip_prefix("../") ?? ("docs/" + u)
+    let beside = u.starts_with("../") && name != "" && !name.contains("/") && name == name.lower()
+    "https://github.com/kcirtapfromspace/squid-lang/blob/v1/" + (if beside { "docs/" + up } else { up })
 }
 
 pub fn inline(s: str) !alloc -> str {
@@ -204,6 +207,9 @@ test "headings, lists and links" {
     assert(p.html.contains("/guide/all/#types"))
     assert_eq(["../proofs.md", "07-contracts.md#loops", "safety.md"].map(href), ["/proofs/", "/guide/contracts/#loops", "/safety/"])
     assert(inline("[source](../README.md)").contains("/blob/v1/README.md"))
+    assert(inline("[held](../confinement.md)").contains("/blob/v1/docs/confinement.md"))
+    assert(inline("[held](confinement.md)").contains("/blob/v1/docs/confinement.md"))
+    assert(inline("[trials](../evals/README.md)").contains("/blob/v1/evals/README.md"))
 }
 
 test "tables and escaped code" {

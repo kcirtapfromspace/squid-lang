@@ -53,6 +53,7 @@ python3 bench/run.py                                    # after any change meant
   `tools/install.sh` fetches them; it was tested against a local server, not against GitHub.
 - `ROADMAP.md` says what comes next and why. A program is held to its `main` by `runtime/confine.c`; after a change there run `tests/confine.py` on macOS, on Linux
   with glibc, with musl, and once without Landlock (a seccomp profile that refuses `landlock_*`).
+- The site shows `docs/`, and its build stops at a link that leads nowhere: after a change there, run `zig-out/bin/squidc run site -- build` before you push.
 - Still missing: HTTP/2, structured concurrency with cancellation, vector instructions.
 - WebAssembly has no threads and no network. WASI preview 2 would bring the network.
 - Packages: `squidc add` takes a path or a git tag. There is no registry, on purpose, until there are packages.
