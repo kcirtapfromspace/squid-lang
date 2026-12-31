@@ -1,0 +1,22 @@
+import "std/http"
+import "std/task"
+
+fn route(req: http.Incoming) !alloc -> http.Reply {
+    match req.segments() {
+        ["health"] => http.text(200, "ok")
+        _ => http.empty(404)
+    }
+}
+
+fn main() {}
+
+test "health endpoint replies on a free port" {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let url = "http://127.0.0.1:${server.port()}/health"
+    let job = task.spawn(|| { let _ = server.run(|req| route(req)) })
+    let res = http.get(url)?
+    server.stop()
+    job.join()
+    assert_eq(res.status, 200)
+    assert_eq(res.text(), "ok")
+}

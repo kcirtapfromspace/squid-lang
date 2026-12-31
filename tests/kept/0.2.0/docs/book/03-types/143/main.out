@@ -1,0 +1,3 @@
+port 8080, backup 80
+4 workers
+host: default

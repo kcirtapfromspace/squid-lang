@@ -1,0 +1,10 @@
+fn main() !alloc !io {
+    let words = "the tide the moon the tide".words()
+    let empty: HashMap(str, i64) = HashMap.new()
+    let counts = words.fold(empty, |acc, w| {
+        let m = acc
+        m[w] = (m.get(w) ?? 0) + 1
+        m
+    })
+    print(counts)
+}

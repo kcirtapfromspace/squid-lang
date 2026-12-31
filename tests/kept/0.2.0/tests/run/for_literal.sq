@@ -1,0 +1,45 @@
+// The list in `for x in [a, b]` has no name: its elements lie on the stack.
+struct P { name: str, xs: Vec(i64) }
+
+fn leave(s: str, n: i64) !alloc -> Option(str) {
+    for x in [s + "1", s.upper(), if n == 0 { "${"none".to_i64()?}" } else { "late" }] {
+        if x.len() == n { return .some(x) }
+    }
+    .none
+}
+
+fn nested(a: i64) !alloc -> Vec(i64) {
+    let out: Vec(i64) = []
+    for i, x in [a - 1, a + 1] {
+        for y in [x * 10, i] {
+            if y == 0 { continue }
+            if y > 100 { break }
+            out.push(y)
+        }
+    }
+    out
+}
+
+fn main() !alloc !io {
+    let v = 5
+    for x in [v, v + 1] {
+        v = 100
+        print("${x} ${v}")
+    }
+    let p = P { name: "p" + "q", xs: [1] }
+    for q in [p, P { name: "r", xs: [2, 3] }, p] {
+        p.xs.push(9)
+        p.name += "!"
+        print(q)
+    }
+    print("${leave("ab", 3)} ${leave("ab", 2)} ${leave("ab", 4)} ${leave("ab", 9)} ${leave("ab", 0)}")
+    print("${nested(1)} ${nested(20)}")
+    for _ in [1, 2] { print("twice") }
+    for i, _ in ["a", "b"] { print(i) }
+    let fs: Vec(fn(i64) -> i64) = []
+    for k in [1, 2, 3] { fs.push(|x| x * k) }
+    print(fs.map(|f| f(10)))
+    for xs in [[1, 2], [], [3]] { for x in xs { print(x) } }
+    for x in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] { v += x }
+    print(v)
+}

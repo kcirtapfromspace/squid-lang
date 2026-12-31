@@ -1,0 +1,22 @@
+const FREEZING = 0.0
+const BOILING: f64 = 100.0
+
+fn state(temp: f64) -> str {
+    if temp <= FREEZING {
+        "ice"
+    } else if temp >= BOILING {
+        "steam"
+    } else {
+        "water"
+    }
+}
+
+fn main() !io !alloc {
+    for temp in [-4.0, 21.5, 102.0] {
+        let line = {
+            let kind = state(temp)
+            "${temp.to_fixed(1)} C: ${kind}"
+        }
+        print(line)
+    }
+}

@@ -1,0 +1,7 @@
+$ squidc prove main.sq
+main.sq
+  find_free                        proved, 1 check
+  book                             proved, 1 check
+
+2 functions, 2 without anything open; 2 of 2 checks proved
+without contracts: 1 function, 1 without anything open; 0 of 0 checks proved

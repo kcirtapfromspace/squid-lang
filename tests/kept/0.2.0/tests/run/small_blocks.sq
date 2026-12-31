@@ -1,0 +1,85 @@
+// Small blocks are reused by the thread that frees them. Every value must still be what it was, however often its place
+// has had other tenants and whichever thread let go of it.
+import "std/task"
+
+enum Tree { leaf(str), node(Tree, i64, Tree) }
+
+fn grow(depth: i64, seed: i64) !alloc -> Tree {
+    if depth == 0 { return .leaf("leaf ${seed}") }
+    .node(grow(depth - 1, seed * 2), seed, grow(depth - 1, seed * 2 + 1))
+}
+
+/// How many nodes are not what `grow` made them.
+fn Tree.wrong(self, depth: i64, seed: i64) !alloc -> i64 {
+    match self {
+        .leaf(text) => if depth == 0 && text == "leaf ${seed}" { 0 } else { 1 }
+        .node(l, n, r) => {
+            let here = if n == seed && depth > 0 { 0 } else { 1 }
+            here + l.wrong(depth - 1, seed * 2) + r.wrong(depth - 1, seed * 2 + 1)
+        }
+    }
+}
+
+struct Parcel { depth: i64, seed: i64, tree: Tree, letters: Vec(str), more: fn(i64) -> i64 }
+
+fn parcel(i: i64) !alloc -> Parcel {
+    let depth = i % 7
+    let letters: Vec(str) = []
+    for k in 0..i % 9 { letters.push("x".repeat(k * 13) + "${i}") }
+    Parcel { depth, seed: i, tree: grow(depth, i), letters, more: |x| x + i }
+}
+
+fn Parcel.wrong(self) !alloc -> i64 {
+    let bad = self.tree.wrong(self.depth, self.seed)
+    for k, l in self.letters {
+        if l != "x".repeat(k * 13) + "${self.seed}" { bad += 1 }
+    }
+    if (self.more)(1) != self.seed + 1 { bad += 1 }
+    bad
+}
+
+fn main() !io !alloc !thread {
+    // Alone, before there are threads.
+    let bad = 0
+    let kept: Vec(Parcel) = []
+    for i in 0..3000 {
+        let p = parcel(i)
+        bad += p.wrong()
+        if i % 10 == 0 { kept.push(p) }
+        if kept.len() > 50 { let _ = kept.remove(i % 50) }
+    }
+    print("alone: ${bad} wrong")
+
+    // Made in some threads, let go in others.
+    let belt: task.Channel(Parcel) = task.Channel.new(64)
+    let makers: Vec(task.Task(i64)) = []
+    let takers: Vec(task.Task(i64)) = []
+    for m in 0..4 {
+        makers.push(task.spawn(|| {
+            for i in 0..4000 {
+                let p = parcel(m * 10000 + i)
+                let _ = belt.send(p)
+            }
+            0
+        }))
+        takers.push(task.spawn(|| {
+            let wrong = 0
+            let mine: Vec(Parcel) = []
+            while let .some(p) = belt.receive() {
+                mine.push(p)
+                if mine.len() == 40 {
+                    for q in mine { wrong += q.wrong() }
+                    mine = []
+                }
+            }
+            for q in mine { wrong += q.wrong() }
+            wrong
+        }))
+    }
+    for t in makers { let _ = t.join() }
+    belt.close()
+    let total = 0
+    for t in takers { total += t.join() }
+    for p in kept { total += p.wrong() }
+    print("between threads: ${total} wrong")
+}

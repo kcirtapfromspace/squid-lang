@@ -1,0 +1,11 @@
+import "std/fs"
+import "std/path"
+
+fn main() !io !fs !alloc -> Result(unit) {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let file = path.join(dir, "note.txt")
+    fs.write_text(file, "stored from wasi")?
+    print(fs.read_text(file)?)
+    .ok
+}

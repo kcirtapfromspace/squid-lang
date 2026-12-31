@@ -1,0 +1,18 @@
+fn read_int(cfg: HashMap(str, str), key: str) -> Option(i64) { cfg.get(key)?.to_i64() }
+
+fn main() !io !alloc {
+    let cfg: HashMap(str, str) = HashMap.new()
+    cfg["port"] = "8080"
+    cfg["workers"] = "4"
+    let port = read_int(cfg, "port") ?? 80
+    let backup = read_int(cfg, "backup") ?? 80
+    print("port ${port}, backup ${backup}")
+    if let .some(n) = read_int(cfg, "workers") && n > 1 {
+        print("${n} workers")
+    }
+    let .some(host) = cfg.get("host") else {
+        print("host: default")
+        return
+    }
+    print("host: ${host}")
+}

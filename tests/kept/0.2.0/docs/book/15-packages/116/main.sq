@@ -1,0 +1,6 @@
+/// Fares in cents.
+
+/// The fare for one journey of any length.
+pub fn fare(stops: i64) -> i64 { min(250, stops * 40) }
+
+fn main() !io { print(fare(9)) }

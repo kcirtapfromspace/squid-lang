@@ -1,0 +1,15 @@
+pub fn divide(a: i64, b: i64) -> Result(i64) {
+    if b == 0 { return .err(error("division by zero")) }
+    .ok(a / b)
+}
+
+pub fn field_at(csv: str, index: i64) !alloc -> str {
+    let parts = csv.split(",")
+    parts[index]
+}
+
+fn main() !io !alloc {
+    print(divide(20, 4))
+    print(divide(20, 0))
+    print(field_at("red,green,blue", 1))
+}

@@ -1,0 +1,9 @@
+fn greeting(name: str) !alloc -> str { "hello, ${name}" }
+
+fn main() !io !alloc {
+    print(greeting("world"))
+}
+
+test "greeting" {
+    assert_eq(greeting("squid"), "hello, squid")
+}

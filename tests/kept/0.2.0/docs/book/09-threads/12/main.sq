@@ -1,0 +1,13 @@
+import "std/task"
+
+fn count_errors(lines: Vec(str)) -> i64 {
+    lines.count(|line| line.starts_with("ERROR"))
+}
+
+fn main() !io !alloc !thread {
+    let morning = ["INFO start", "ERROR timeout", "INFO ok"]
+    let evening = ["ERROR disk full", "ERROR retry failed", "INFO stop"]
+    let a = task.spawn(|| count_errors(morning))
+    let b = task.spawn(|| count_errors(evening))
+    print("${a.join() + b.join()} errors")
+}

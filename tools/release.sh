@@ -12,6 +12,7 @@ if ! grep -q "^const VERSION = \"$version\"" self/src/main.sq; then
     echo "compiler/main.zig says $version, self/src/main.sq something else" >&2
     exit 1
 fi
+python3 tests/kept.py --release "${TAG:-}"
 rm -rf "$out"
 mkdir -p "$out"
 # What people get is the compiler written in Squid. The one in Zig makes it: once as C, and that for every system.

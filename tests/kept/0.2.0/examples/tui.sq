@@ -1,0 +1,35 @@
+// A to-do list on the whole screen: arrows and the mouse select, space ticks off, q leaves.
+import "std/tui"
+
+struct Todos { items: Vec(str), done: Vec(bool), selected: i64 = 0 }
+
+fn Todos.toggle(mut self) !alloc { self.done[self.selected] = !self.done[self.selected] }
+
+fn draw(t: Todos, mut s: tui.Screen) !alloc {
+    let rows: Vec(str) = []
+    for i, item in t.items { rows.push("[${if t.done[i] { "x" } else { " " }}] ${item}") }
+    rows.push("${t.done.count(|d| d)} of ${t.items.len()} done")
+    s.list(s.area(), rows, 0, t.selected)
+}
+
+fn update(mut t: Todos, e: tui.Event) !alloc -> bool {
+    match e {
+        .key("ctrl-c") => return false
+        .text("q") => return false
+        .key("up") => { t.selected = max(t.selected - 1, 0) }
+        .key("down") => { t.selected = min(t.selected + 1, t.items.len() - 1) }
+        .text(" ") => t.toggle()
+        .mouse(_, y, _, true) if y >= 0 && y < t.items.len() => {
+            t.selected = y
+            t.toggle()
+        }
+        _ => {}
+    }
+    true
+}
+
+fn main() !io !alloc !time -> Result(unit) {
+    let items = ["Read mail", "Water plants", "Buy tea"]
+    tui.run(Todos { items, done: [false, false, false] }, draw, update)?
+    .ok
+}

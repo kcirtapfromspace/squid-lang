@@ -1,0 +1,21 @@
+// `'a'` is the number 97: in expressions, constants, patterns, and next to quotes and braces.
+const HASH = '#'
+
+fn kind(b: u8) -> str {
+    match b {
+        '\n' | '\r' | '\t' | ' ' => "space"
+        '"' => "quote"
+        '\'' | '\\' => "mark"
+        '0' => "zero"
+        _ => if b >= 'a' && b <= 'z' { "letter" } else { "other" }
+    }
+}
+
+fn main() !io !alloc {
+    for b in "a#\"'\\0 \n".bytes() { print("${b} ${kind(b)} ${b == HASH}") }
+    print("${'}'} ${'{'} ${'"'} ${if "x".byte(0) == '\'' { '\0' } else { '/' }}") // '"'
+    let n = 'z' - 'a' + 1
+    print(n)
+    let bytes: Vec(u8) = ['h', 'i']
+    print(str.from_utf8_lossy(bytes))
+}

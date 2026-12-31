@@ -1,0 +1,11 @@
+fn book(mut seats: Vec(bool), seat: i64) !alloc {
+    seats[seat] = true
+}
+
+fn main() !alloc !io {
+    let seats = [false, false]
+    let before = seats
+    book(mut seats, 1)
+    print(before)
+    print(seats)
+}

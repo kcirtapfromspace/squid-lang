@@ -1,0 +1,16 @@
+struct Order {
+    id: i64
+    item: str
+    qty: i64 = 1
+    paid: bool = false
+}
+
+fn main() !io {
+    let id = 104
+    let item = "gasket"
+    let first = Order { id, item }
+    let second = Order { id: 105, item: "valve", qty: 4 }
+    second.paid = true
+    print(first)
+    print(second)
+}

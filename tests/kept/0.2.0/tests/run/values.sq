@@ -1,0 +1,95 @@
+// Everything is a value: copies never affect each other.
+struct Flight { hex: str, trail: Vec(i64), notes: HashMap(str, Vec(str)) }
+
+fn grow(mut xs: Vec(i64), n: i64) !alloc {
+    for i in 0..n { xs.push(i) }
+}
+
+fn swap_ends(mut xs: Vec(str)) !alloc {
+    let last = xs.len() - 1
+    let t = xs[0]
+    xs[0] = xs[last]
+    xs[last] = t
+}
+
+fn changed(f: Flight) !alloc -> Flight {
+    let copy = f
+    copy.trail.push(99)
+    copy.notes["seen"] = ["yes"]
+    copy.hex += "!"
+    copy
+}
+
+fn main() !io !alloc {
+    let a = [1, 2, 3]
+    let b = a
+    b.push(4)
+    b[0] = 100
+    print("${a} ${b}")
+
+    let f = Flight { hex: "4ca7b1", trail: [], notes: HashMap.new() }
+    grow(mut f.trail, 3)
+    let g = changed(f)
+    print(f)
+    print(g)
+
+    let words = ["one", "two", "three"]
+    swap_ends(mut words)
+    print(words)
+
+    let grid = [[0, 0], [0, 0]]
+    let old = grid
+    grid[1][0] = 5
+    grid[0] = grid[1]
+    grid[1][1] += 7
+    print("${grid} ${old}")
+
+    // Reading from what is being changed.
+    let xs = [1, 2]
+    xs.push(xs[0])
+    xs.push(xs.len())
+    xs.extend(xs)
+    print(xs)
+    let self_ref: Vec(Vec(i64)) = [[1]]
+    self_ref[0] = self_ref[0]
+    self_ref.push(self_ref[0])
+    print(self_ref)
+
+    // A loop walks over what the list was when it began.
+    let seen = [1, 2, 3]
+    for x in seen {
+        if x < 3 { seen.push(x * 10) }
+        seen[0] = 0
+    }
+    print(seen)
+
+    // So does a match.
+    let o: Option(Vec(i64)) = .some([1, 2])
+    match o {
+        .some(inner) => {
+            o = .none
+            print("${inner} ${o}")
+        }
+        .none => print("none")
+    }
+
+    let m: HashMap(str, i64) = HashMap.new()
+    for w in "a b a c b a".words() { m[w] = (m.get(w) ?? 0) + 1 }
+    let n = m
+    n["a"] += 10
+    print("${m} ${n}")
+    print(m.remove("a"))
+    print("${m.contains("a")} ${m.len()} ${n.len()}")
+
+    let s = "shared"
+    let t = s
+    t += " text"
+    s += s
+    s += s[0..3]
+    print("${s} | ${t}")
+
+    let counts: HashMap(Vec(i64), str) = HashMap.new()
+    counts[[1, 2]] = "x"
+    print(counts.get([1, 2]))
+    print(counts.get([2, 1]))
+}

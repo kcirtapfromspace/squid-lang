@@ -1,0 +1,2 @@
+main.sq:5:11: trap: integer overflow
+  in main

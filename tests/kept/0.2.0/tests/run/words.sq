@@ -1,0 +1,56 @@
+pub fn grow(mut xs: Vec(i64)) !alloc
+    requires xs.len() > 0
+    ensures xs.len() == old(xs).len() + 1
+    ensures old(xs)[0] == 3
+    proved
+{
+    defer { xs.push(7) }
+    xs[0] = 5
+    return
+}
+
+fn step(mut x: i64, y: i64) -> i64
+    ensures x == old(x) + 1
+    ensures result == old(x) + old(y)
+    proved
+{
+    let n = x + y
+    x += 1
+    if y > 0 { return n }
+    n
+}
+
+fn call(f: fn() -> bool) -> bool { f() }
+
+fn good()
+    requires call(|| { return true })
+{ }
+
+fn main() !io !alloc {
+    good()
+    let x0 = 5
+    print(step(mut x0, 3))
+    print(step(mut x0, 0))
+    let xs = [3]
+    grow(mut xs)
+    let old = xs[1..]
+    let proved = old.len()
+    let invariant = 0
+    while invariant < xs.len()
+        invariant invariant >= 0
+        invariant invariant <= xs.len()
+    {
+        invariant += 1
+        continue
+    }
+    for i in 0..proved
+        invariant i < proved
+    { print(old[i]) }
+    for j in 0..0 invariant false { print(j) }
+    for x in xs invariant invariant == 2 {
+        print(x)
+        invariant += 1
+        break
+    }
+    print("hello"[2..])
+}

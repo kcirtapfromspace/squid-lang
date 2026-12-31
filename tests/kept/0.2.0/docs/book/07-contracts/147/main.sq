@@ -1,0 +1,20 @@
+fn find_free(seats: Vec(bool)) -> Option(i64)
+    ensures match result { .some(i) => 0 <= i && i < seats.len(), .none => true }
+    proved
+{
+    for i, taken in seats { if !taken { return .some(i) } }
+    .none
+}
+
+fn book(mut seats: Vec(bool)) !alloc -> Option(i64)
+    proved
+{
+    let i = find_free(seats)?
+    seats[i] = true
+    .some(i)
+}
+
+fn main() !io !alloc {
+    let seats = [true, false]
+    print([book(mut seats), book(mut seats)])
+}

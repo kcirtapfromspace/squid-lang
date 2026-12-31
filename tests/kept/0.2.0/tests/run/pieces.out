@@ -1,0 +1,10 @@
+a b c aa bb cc
+y
+Kept { all: ["k=1", "m=3"], last: "m=3" } ["K=1", "M=3"]
+.some("quick")
+6 ;
+a
+b
+c
+d
+3

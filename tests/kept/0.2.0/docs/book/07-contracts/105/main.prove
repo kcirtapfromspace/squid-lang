@@ -1,0 +1,8 @@
+$ squidc prove main.sq
+main.sq
+  percent                          1 of 4 checks open
+      main.sq:7:5: this may overflow: `part * 100`
+          known here: 0 <= part, part <= whole
+
+1 function, 0 without anything open; 3 of 4 checks proved
+without contracts: 1 function, 1 without anything open; 1 of 1 check proved

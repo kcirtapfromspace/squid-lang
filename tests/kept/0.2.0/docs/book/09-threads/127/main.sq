@@ -1,0 +1,16 @@
+import "std/task"
+
+fn reserve(seats: task.Mutex(i64), want: i64) !thread !alloc -> bool {
+    seats.with(|mut left| {
+        if left < want { return false }
+        left -= want
+        true
+    })
+}
+
+fn main() !io !alloc !thread {
+    let seats = task.Mutex.new(5)
+    let buyers = [1, 2, 3, 4].map(|_| task.spawn(|| reserve(seats, 2)))
+    let booked = buyers.count(|b| b.join())
+    print("${booked} booked, ${seats.get()} left")
+}

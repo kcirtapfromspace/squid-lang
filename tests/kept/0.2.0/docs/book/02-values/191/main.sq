@@ -1,0 +1,14 @@
+fn main() !io !alloc {
+    let queue = ["mail", "resize"]
+    for i, job in queue {
+        if job == "resize" { queue.push("notify") }
+        print("pass ${i}: ${job}")
+    }
+    let done: Vec(str) = []
+    while let .some(job) = queue.pop() {
+        done.push(job)
+    }
+    for slot in 0..done.len() {
+        print("slot ${slot}: ${done[slot]}")
+    }
+}

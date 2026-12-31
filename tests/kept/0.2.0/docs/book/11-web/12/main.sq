@@ -1,0 +1,23 @@
+import "std/http"
+import "std/task"
+
+fn route(req: http.Incoming) !alloc -> http.Reply {
+    match req.segments() {
+        [] => http.text(200, "home")
+        ["items", id] => http.text(200, "item ${id}")
+        _ => http.text(404, "not found")
+    }
+}
+
+fn main() !io !net !thread !alloc -> Result(unit) {
+    let server = http.listen(http.Server { host: "127.0.0.1", port: 0, threads: 2 })?
+    let base = "http://127.0.0.1:${server.port()}"
+    let job = task.spawn(|| { let _ = server.run(|req| route(req)) })
+    let found = http.get("${base}/items/42")?
+    let gone = http.get("${base}/other")?
+    server.stop()
+    job.join()
+    print("${found.status} ${found.text()}")
+    print("${gone.status} ${gone.text()}")
+    .ok
+}

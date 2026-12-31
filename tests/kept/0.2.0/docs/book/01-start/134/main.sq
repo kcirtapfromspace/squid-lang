@@ -1,0 +1,7 @@
+import "std/path"
+
+fn main() !io !alloc {
+    let file = path.join("logs", "2026-12-30.csv")
+    let ext = path.extension(file) ?? "none"
+    print("${path.stem(file)} (${ext})")
+}

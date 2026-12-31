@@ -1,0 +1,9 @@
+import "std/task"
+
+fn main() !io !alloc !thread {
+    let stop = task.Event.new()
+    let workers = [1, 2].map(|_| task.spawn(|| stop.wait(5.0)))
+    stop.set()
+    let stopped = workers.count(|w| w.join())
+    print("${stopped} stopped")
+}

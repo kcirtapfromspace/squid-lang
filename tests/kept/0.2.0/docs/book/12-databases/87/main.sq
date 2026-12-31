@@ -1,0 +1,25 @@
+import "std/sqlite"
+
+struct Account { name: str, balance: i64 }
+
+fn transfer(db: sqlite.Db, from: str, to: str, amount: i64) !db !alloc -> Result(unit, sqlite.DbError) {
+    db.transaction(|| {
+        let _ = db.exec("update accounts set balance = balance + ? where name = ?", [.int(amount), .text(to)])?
+        let _ = db.exec("update accounts set balance = balance - ? where name = ?", [.int(amount), .text(from)])?
+        .ok
+    })
+}
+
+fn main() !io !db !alloc -> Result(unit) {
+    let db = sqlite.memory()?
+    db.script("""
+            create table accounts(name text primary key, balance integer not null check(balance >= 0));
+            insert into accounts values ('checking', 100), ('savings', 50);
+        """)?
+    transfer(db, "checking", "savings", 30)?
+    let over = transfer(db, "checking", "savings", 90)
+    let rows = db.query<Account>("select name, balance from accounts order by name", [])?
+    print("second_failed=${over.is_err()}")
+    for a in rows { print("${a.name}: ${a.balance}") }
+    .ok
+}

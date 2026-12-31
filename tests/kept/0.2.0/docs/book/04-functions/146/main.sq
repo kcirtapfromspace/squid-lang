@@ -1,0 +1,28 @@
+trait Cost { fn cents(self) -> i64 }
+
+struct Item { price: i64, qty: i64 = 1 }
+struct Shipping { flat: i64 }
+
+impl Cost for Item { fn cents(self) -> i64 { self.price * self.qty } }
+impl Cost for Shipping { fn cents(self) -> i64 { self.flat } }
+
+fn sum_cents<T: Cost>(xs: Vec(T)) -> i64 {
+    let total = 0
+    for x in xs { total += x.cents() }
+    total
+}
+
+fn biggest<T: Ord>(xs: Vec(T)) -> Option(T) {
+    let best = xs.first()?
+    for x in xs {
+        if x > best { best = x }
+    }
+    .some(best)
+}
+
+fn main() !io !alloc {
+    let items = [Item { price: 15, qty: 4 }, Item { price: 10, qty: 6 }]
+    let post = Shipping { flat: 450 }
+    print("items: ${sum_cents(items)}, post: ${post.cents()}")
+    print("peak: ${biggest([12, 45, 31]) ?? 0}")
+}

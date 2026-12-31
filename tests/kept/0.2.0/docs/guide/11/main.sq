@@ -1,0 +1,25 @@
+import "std/fs"
+
+struct Flight {
+    callsign: str
+    altitude: Option(i64)
+    trail: Vec(i64) = []
+}
+
+fn parse(line: str) !alloc -> Result(Flight) {
+    let parts = line.split(",")
+    if parts.len() != 2 { return .err(error("expected two columns: ${line}")) }
+    .ok(Flight { callsign: parts[0].trim(), altitude: parts[1].to_i64() })
+}
+
+fn main() !fs !io !alloc -> Result(unit) {
+    for i, line in fs.read_text("flights.csv")?.lines() {
+        let f = parse(line).context("line ${i + 1}")?
+        print("${f.callsign} at ${f.altitude ?? 0} ft")
+    }
+    .ok
+}
+
+test "parse" {
+    assert_eq(parse("UAL1, 3000".replace(" ", ""))?.altitude, .some(3000))
+}

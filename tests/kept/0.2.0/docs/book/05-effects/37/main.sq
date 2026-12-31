@@ -1,0 +1,16 @@
+import "std/fs"
+
+fn save(path: str, receipt: str, echo: bool) !alloc !fs !io -> Result(unit) {
+    fs.write_text(path, receipt)?
+    if echo { print(receipt) }
+    .ok
+}
+
+fn main() !alloc !fs !io -> Result(unit) {
+    let dir = fs.temp_dir()?
+    defer { let _ = fs.remove_all(dir) }
+    let path = "${dir}/sale"
+    save(path, "3 stamps", false)?
+    print(fs.read_text(path)?)
+    .ok
+}

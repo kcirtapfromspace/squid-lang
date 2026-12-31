@@ -1,0 +1,15 @@
+fn discount(price: i64) -> i64 { price - 5 }
+
+fn apply_all(start: i64, steps: Vec(fn(i64) -> i64)) -> i64 {
+    let value = start
+    for step in steps { value = step(value) }
+    value
+}
+
+fn main() !io !alloc {
+    let rate = 10
+    let add_tax = |p: i64| p + p * rate / 100
+    rate = 25
+    let total = apply_all(100, [add_tax, discount])
+    print("rate now ${rate}, total ${total}")
+}

@@ -1,0 +1,138 @@
+/// Enough of Markdown for a README: headings, paragraphs, lists, code, links and bold text.
+pub enum Block { heading(i64, str), paragraph(str), code(str), list(Vec(str)) }
+
+pub fn to_html(text: str) !alloc -> str {
+    parse(text).map(html).join("\n") + if text.trim().is_empty() { "" } else { "\n" }
+}
+
+pub fn parse(text: str) !alloc -> Vec(Block) {
+    let lines = text.lines()
+    let blocks: Vec(Block) = []
+    let i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line == "" { continue }
+        if line == "```" {
+            let code = ""
+            while i < lines.len() && lines[i] != "```" {
+                code += "${lines[i]}\n"
+                i += 1
+            }
+            i += 1
+            blocks.push(.code(code))
+        } else if let .some(h) = heading(line) {
+            blocks.push(h)
+        } else if let .some(first) = line.strip_prefix("- ") {
+            let items = [first]
+            while i < lines.len() && let .some(item) = lines[i].strip_prefix("- ") {
+                items.push(item)
+                i += 1
+            }
+            blocks.push(.list(items))
+        } else {
+            let whole = line
+            while i < lines.len() && is_text(lines[i]) {
+                whole += " ${lines[i]}"
+                i += 1
+            }
+            blocks.push(.paragraph(whole))
+        }
+    }
+    blocks
+}
+
+fn heading(line: str) -> Option(Block) {
+    let level = 0
+    while level < line.len() && line.byte(level) == '#' { level += 1 }
+    if level < 1 || level > 6 || !line[level..line.len()].starts_with(" ") { return .none }
+    .some(.heading(level, line[level + 1..line.len()].trim_end()))
+}
+
+fn is_text(line: str) -> bool {
+    line != "" && line != "```" && !line.starts_with("- ") && heading(line).is_none()
+}
+
+fn html(block: Block) !alloc -> str {
+    match block {
+        .heading(level, text) => "<h${level}>${escape(text)}</h${level}>"
+        .paragraph(text) => "<p>${inline(text)}</p>"
+        .code(text) => "<pre><code>${escape_code(text)}</code></pre>"
+        .list(items) => "<ul>\n${items.map(|x| "<li>${inline(x)}</li>").join("\n")}\n</ul>"
+    }
+}
+
+/// Text with code, links and bold in it.
+fn inline(text: str) !alloc -> str {
+    let out = ""
+    let plain = 0 // where the text begins that is not in `out` yet
+    let i = 0
+    while i < text.len() {
+        let found = match text.byte(i) {
+            '`' => between(text, i, "`", "`").map(|x| Piece { html: "<code>${escape_code(x.inner)}</code>", end: x.end })
+            '*' => between(text, i, "**", "**").map(|x| Piece { html: "<strong>${escape(x.inner)}</strong>", end: x.end })
+            '[' => .some(link(text, i))
+            _ => .none
+        }
+        if let .some(piece) = found {
+            out += escape(text[plain..i]) + piece.html
+            i = piece.end
+            plain = i
+        } else { i += 1 }
+    }
+    out + escape(text[plain..text.len()])
+}
+
+struct Piece { html: str, end: i64 }
+struct Span { inner: str, end: i64 }
+
+fn between(text: str, from: i64, open: str, close: str) -> Option(Span)
+    requires text.is_boundary(from)
+    ensures match result {
+        .some(x) => from + open.len() <= x.end && text.is_boundary(x.end)
+        .none => true
+    }
+{
+    if !text[from..text.len()].starts_with(open) { return .none }
+    let start = from + open.len()
+    let end = text.find_from(close, start)?
+    .some(Span { inner: text[start..end], end: end + close.len() })
+}
+
+/// `[text](address)`. Brackets that are not a link stay as they are, without a look at what is in them.
+fn link(text: str, from: i64) !alloc -> Piece
+    requires text.is_boundary(from)
+    ensures from <= result.end && text.is_boundary(result.end)
+{
+    let .some(label) = between(text, from, "[", "]") else {
+        return Piece { html: escape(text[from..text.len()]), end: text.len() }
+    }
+    if let .some(address) = between(text, label.end, "(", ")") {
+        let href = address.inner.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+        return Piece { html: "<a href=\"${href}\">${escape(label.inner)}</a>", end: address.end }
+    }
+    Piece { html: escape(text[from..label.end]), end: label.end }
+}
+
+fn escape_code(text: str) !alloc -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+fn escape(text: str) !alloc -> str {
+    escape_code(text).replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+test "blocks" {
+    assert_eq(to_html("# Title #  \n####### seven\ntext\n"), "<h1>Title #</h1>\n<p>####### seven text</p>\n")
+    assert_eq(to_html("- a\n- b\nc"), "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>c</p>\n")
+    assert_eq(to_html("```\n<x>\n\n\"y\"\n```\n"), "<pre><code>&lt;x&gt;\n\n\"y\"\n</code></pre>\n")
+    assert_eq(to_html("\n\n"), "")
+}
+
+test "inline" {
+    let p = |text: str| to_html(text).strip_prefix("<p>")?.strip_suffix("</p>\n")
+    assert_eq(p("`a<b` **c** * d"), .some("<code>a&lt;b</code> <strong>c</strong> * d"))
+    assert_eq(p("[a & b](http://x/?q=\"1\"&r) é"), .some("<a href=\"http://x/?q=&quot;1&quot;&amp;r\">a &amp; b</a> é"))
+    assert_eq(p("[no `link`] and [open `one`"), .some("[no `link`] and [open `one`"))
+    assert_eq(p("**open and `open"), .some("**open and `open"))
+}

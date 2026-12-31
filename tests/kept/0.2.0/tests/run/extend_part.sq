@@ -1,0 +1,61 @@
+// `xs.extend(ys[a..b])` is one copy, also when `ys` is `xs`.
+struct Out { items: Vec(str), bytes: Vec(u8) }
+
+fn note(mut log: Vec(str), what: str, n: i64) !alloc -> i64 {
+    log.push(what)
+    n
+}
+
+fn shorten(mut xs: Vec(i64)) -> i64 {
+    xs.clear()
+    1
+}
+
+fn main() !alloc !io !panic {
+    let xs = [1, 2, 3, 4]
+    xs.extend(xs[1..3])
+    xs.extend(xs[4..])
+    xs.extend(xs[2..2])
+    print(xs)
+
+    // Another variable that has the same elements keeps them.
+    let same = xs
+    xs.extend(same[..2])
+    same.extend(xs[6..])
+    print("${xs} ${same}")
+
+    let out = Out { items: ["a", "b${xs.len()}"], bytes: [] }
+    for i in 0..5 {
+        out.items.extend(out.items[i..i + 2])
+        out.bytes.extend("0123456789abcdefghijklmnop".bytes()[i..i * 4])
+    }
+    print("${out.items} ${out.bytes.len()} ${out.bytes[3..9]}")
+
+    // All lengths around the sixteen bytes that are copied at once, with a gap behind.
+    let source = Vec.filled(40, 0.to_u8())
+    for i in 0..40 { source[i] = i.to_u8() }
+    let sum = 0
+    for from in 0..24 {
+        for n in 0..17 {
+            let to: Vec(u8) = [200]
+            to.extend(source[from..from + n])
+            to.push(201)
+            to.extend(to[0..n + 1])
+            assert(to.len() == 2 * n + 3 && to[n + 1] == 201 && to[n + 2] == 200)
+            for k in 0..n { assert(to[1 + k].to_i64() == from + k && to[n + 3 + k] == to[1 + k]) }
+            sum += to.len()
+        }
+    }
+    print(sum)
+
+    // From left to right, and `ys` is taken before the bounds change it.
+    let log: Vec(str) = []
+    let ys = [10, 20, 30]
+    let nested = [[1], [2]]
+    nested[note(mut log, "place", 0)].extend(ys[note(mut log, "from", 0)..note(mut log, "to", 2)])
+    ys.extend(ys[0..shorten(mut ys)])
+    print("${nested} ${log} ${ys}")
+
+    let last = [7]
+    last.extend(xs[3..xs.len() + 1])
+}

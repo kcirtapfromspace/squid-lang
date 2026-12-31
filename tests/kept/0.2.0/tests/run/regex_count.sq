@@ -1,0 +1,21 @@
+import "std/regex"
+
+fn pattern() !alloc !io !panic -> regex.Regex {
+    print("pattern")
+    regex.compile("(ab|a)").unwrap()
+}
+
+fn text() !io -> str {
+    print("text")
+    "aba"
+}
+
+struct Regex { n: i64 }
+fn Regex.find_all(self: Regex, s: str) !alloc -> Vec(str) { Vec.filled(self.n, s) }
+
+fn main() !io !alloc !panic {
+    print(pattern().find_all(text()).len())
+    let other = Regex { n: 3 }
+    print(other.find_all("a").len())
+    print(regex.compile("").unwrap().find_all("é🦑").len())
+}

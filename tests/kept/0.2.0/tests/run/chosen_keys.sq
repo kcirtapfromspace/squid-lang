@@ -1,0 +1,23 @@
+// Keys that made one factor of the map's hash 0, and so had the same hash for every seed.
+import "std/time"
+
+fn main() !alloc !io !time {
+    let seen: HashMap(Vec(u8), i64) = HashMap.new()
+    let start = time.monotonic()
+    for constant in ["8ebc6af09c88c6e3", "a0761d6478bd642f", "e7037ed1a0b428db"] {
+        let front: Vec(u8) = []
+        for i in 0..8 { front.push(digits(constant[14 - 2 * i..16 - 2 * i])) }
+        for n in 0..60000 {
+            let key = front
+            for j in 0..8 { key.push((n >> (8 * j) & 255).to_u8()) }
+            seen[key] = n
+        }
+    }
+    print("${seen.len()} keys, slow: ${time.monotonic() - start > 5.0}")
+}
+
+fn digits(text: str) !alloc -> u8 {
+    let n = 0
+    for b in text.bytes() { n = n * 16 + (if b >= 97 { b - 87 } else { b - 48 }).to_i64() }
+    n.to_u8()
+}

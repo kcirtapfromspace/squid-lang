@@ -1,0 +1,14 @@
+import "std/json"
+
+struct Config {
+    host: str
+    port: i64
+}
+
+fn main() !io !alloc -> Result(unit) {
+    let text = "{\"host\": \"127.0.0.1\", \"port\": 8080}"
+    let cfg = json.decode<Config>(text)?
+    let copy: Config = json.decode(text)?
+    print("${cfg.host}:${copy.port}")
+    .ok
+}
