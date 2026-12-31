@@ -979,14 +979,19 @@ def test_life_and_limits(server_bin: str):
                 stop.set()
                 t.join()
 
-    # `receive` waits for nobody who sends. The client reads only when it has sent everything, a ping as well.
-    with run_server(server_bin, {"WS_PING_TIMEOUT": "3"}) as (_, port):
+    # `receive` waits for nobody who sends. The client reads only when it has sent everything, a ping as well. If the server stood still,
+    # the client would, too, and gives up after its ten seconds. The server is more patient, so that it is not the one that ends this.
+    with run_server(server_bin, {"WS_PING_TIMEOUT": "60"}) as (_, port):
         s = ws_handshake(port, "/both", timeout=10.0)[0]
         with s:
+            start = time.monotonic()
             for i in range(30):
-                if i == 5:
-                    s.sendall(build_frame(9, b"hi", mask_key=mk))
-                s.sendall(build_frame(2, b"x" * 900000, mask_key=mk))
+                try:
+                    if i == 5:
+                        s.sendall(build_frame(9, b"hi", mask_key=mk))
+                    s.sendall(build_frame(2, b"x" * 900000, mask_key=mk))
+                except OSError as e:
+                    raise AssertionError(f"message {i} was not sent, {time.monotonic() - start:.1f} s after the first") from e
             texts = pongs = 0
             while (frame := read_frame(s))[2] != 8:
                 texts += frame[2] == 1

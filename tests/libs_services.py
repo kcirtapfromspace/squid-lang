@@ -176,12 +176,13 @@ def sse():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         sock.listen()
-        sock.settimeout(12)
+        sock.settimeout(300)  # It listens before the program is built, which takes its time on a busy machine.
         requests = []
 
         def server():
             for i in range(2):
                 with sock.accept()[0] as conn:
+                    sock.settimeout(12)
                     conn.settimeout(3)
                     req = b""
                     while b"\r\n\r\n" not in req:
@@ -197,7 +198,7 @@ def sse():
                                      b"Transfer-Encoding: chunked\r\n\r\n%x\r\n" % len(data)
                                      + data + b"\r\n0\r\n\r\n")
 
-        thread = threading.Thread(target=server)
+        thread = threading.Thread(target=server, daemon=True)
         thread.start()
         cases = ["".join(rng.choices(" é\n:xabc", k=25)) for _ in range(10000)]
         expected = ["first"] + ["".join(f"data: {x}\n" for x in s.split("\n")) + "\n" for s in cases]

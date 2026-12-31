@@ -20532,3 +20532,10 @@ stands back while OpenSSL writes the goodbye, too, it gives that up until someth
 
 Codex found five points. Worked in: the fields take 4,000 letters, as `sales.sq` pads every name to the longest one and could have held up the page; the check of the examples when the server starts goes through the same four slots as
 the visitors; the test of the clock passed if nobody was told; and the browser test counts recordings and links. Not taken: a link to "Try Squid" for the Markdown converter, which has several files.
+
+**Afterwards, at GitHub.** Two tests failed there that this round had not touched, on machines that took 70 % longer than the time before.
+
+- `libs_services`, the event stream: the small server of the test waited twelve seconds for the program, and counted from before the program was built. With a compiler that is slow on purpose the same failure comes, in the same order. It listens for five minutes now, and for twelve seconds once the program has come.
+- `ws`, both ways at once: the server gave up on a client that takes nothing for three seconds. **Why it took three seconds is not known.** Here it takes 0.05, and some 560 runs on Linux, with half a core, with the buffers of GitHub's machines and with a
+  window that shrinks, never came near. The test is about `receive`, which must not wait for a `send`, and needs no such limit: if the server stood still, the client would give up after ten seconds. So the server is patient there now, and the test says which message was
+  not sent, and when. If it fails again, there is something to go by.
