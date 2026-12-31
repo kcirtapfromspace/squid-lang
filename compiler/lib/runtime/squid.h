@@ -620,7 +620,6 @@ struct SqFrame {
     int64_t first;
     int64_t count;
     int64_t at;
-    int64_t leave;
 };
 
 // ---- C objects shared by count: locks, sockets, databases

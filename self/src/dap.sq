@@ -25,6 +25,11 @@ struct Adapter {
     input: Vec(u8) = []
     opened: Vec(Opened) = []
     stop_on_entry: bool = false
+    /// 1 if the editor counts lines and columns from 0.
+    line_: i64 = 0
+    column_: i64 = 0
+    /// What came makes no sense.
+    lost: bool = false
     /// The rest of a character that the program has printed only half of, for standard output and for errors.
     rests: Vec(Vec(u8)) = [[], []]
 }
@@ -65,6 +70,7 @@ fn list(v: json.Value, key: str) -> Vec(json.Value) { if let .list(xs) = get(v, 
 pub fn run(cwd: str, build: fn(Launch) !any -> Result(session.Session, str)) !alloc !env !fs !io !proc {
     let a = Adapter { home: cwd, cwd }
     while true {
+        if a.lost { break }
         if let .some(m) = a.message() {
             let q = get(m, "arguments")
             if text(m, "command") != "launch" {
@@ -96,9 +102,11 @@ pub fn run(cwd: str, build: fn(Launch) !any -> Result(session.Session, str)) !al
         match a.s.next(-1, true) {
             .keys(b) => a.input.extend(b)
             .no_keys => break
-            .output(error, b) => a.printed(error, b)
+            .output(error, b) => a.printed(error, b, false)
             .stopped => a.tell()
             .ended(code) => {
+                a.printed(false, [], true)
+                a.printed(true, [], true)
                 a.event("exited", Exited { exitCode: code })
                 a.event("terminated", Nothing {})
             }
@@ -113,12 +121,20 @@ pub fn run(cwd: str, build: fn(Launch) !any -> Result(session.Session, str)) !al
 /// The next one from the editor, if it is all there.
 fn Adapter.message(mut self) !alloc -> Option(json.Value) {
     let all = str.from_utf8_lossy(self.input[..min(self.input.len(), 4096)])
-    let end = all.find("\r\n\r\n")?
+    let .some(end) = all.find("\r\n\r\n") else {
+        // Whoever sends this speaks something else.
+        self.lost = self.input.len() > 4096
+        return .none
+    }
     let n = 0
     for line in all[..end].split("\r\n") {
         if let .some(h) = line.split_once(":") && h.before.trim().lower() == "content-length" { n = h.after.trim().to_i64() ?? 0 }
     }
-    if n < 0 || self.input.len() < end + 4 + n { return .none }
+    if n < 0 || n > 1 << 26 {
+        self.lost = true
+        return .none
+    }
+    if self.input.len() < end + 4 + n { return .none }
     let body = str.from_utf8_lossy(self.input[end + 4..end + 4 + n])
     self.input = self.input[end + 4 + n..]
     match json.parse(body) {
@@ -146,14 +162,14 @@ fn Adapter.refuse(mut self, m: json.Value, why: str) !alloc !io -> bool {
     true
 }
 
-/// What the program printed, in whole characters.
-fn Adapter.printed(mut self, error: bool, bytes: Vec(u8)) !alloc !io {
+/// What the program printed, in whole characters. `last`: no more will come.
+fn Adapter.printed(mut self, error: bool, bytes: Vec(u8), last: bool) !alloc !io {
     let i = if error { 1 } else { 0 }
     let all = self.rests[i]
     all.extend(bytes)
     let whole = all.len()
     // The start of the last character, if that is not all there.
-    for k in 1..min(4, all.len() + 1) {
+    for k in 1..if last { 1 } else { min(4, all.len() + 1) } {
         let c = all[all.len() - k]
         if c & 0xc0 == 0x80 { continue }
         if c >= 0xf0 && k < 4 || c >= 0xe0 && k < 3 || c >= 0xc0 && k < 2 { whole = all.len() - k }
@@ -168,7 +184,12 @@ fn Adapter.printed(mut self, error: bool, bytes: Vec(u8)) !alloc !io {
 /// Gives `false` after the last one.
 fn Adapter.handle(mut self, m: json.Value, q: json.Value) !alloc !env !fs !io !proc -> bool {
     match text(m, "command") {
-        "initialize" => self.answer(m, Capabilities {})
+        "initialize" => {
+            // How the editor counts.
+            self.line_ = if (get(q, "linesStartAt1").as_bool() ?? true) { 0 } else { 1 }
+            self.column_ = if (get(q, "columnsStartAt1").as_bool() ?? true) { 0 } else { 1 }
+            self.answer(m, Capabilities {})
+        }
         "setBreakpoints" => self.set_breaks(m, q)
         "setFunctionBreakpoints" => self.set_functions(m, q)
         "configurationDone" => self.begin(m)
@@ -210,6 +231,8 @@ fn Adapter.handle(mut self, m: json.Value, q: json.Value) !alloc !env !fs !io !p
     }
 }
 
+const MOST = 1000
+
 /// The number of a frame for the editor is that of the thread times this, and which call it is.
 const FRAMES = 10000000
 
@@ -228,7 +251,7 @@ fn Adapter.set_breaks(mut self, m: json.Value, q: json.Value) !alloc !io !proc -
     self.s.breaks = self.s.breaks.filter(|b| b.text != file)
     let points: Vec(Point) = []
     for b in list(q, "breakpoints") {
-        let line = number(b, "line")
+        let line = number(b, "line") + self.line_
         points.push(self.point(file, text(b, "condition"), if known == "" { .err("the program has no such file") } else { self.s.line_stops(known, line) }, line))
     }
     self.s.mark()
@@ -245,7 +268,8 @@ fn Adapter.set_functions(mut self, m: json.Value, q: json.Value) !alloc !io !pro
 
 /// One breakpoint. `from` is the file that it belongs to: the editor sends all of a file at once.
 fn Adapter.point(mut self, from: str, condition: str, found: Result(Vec(i64), str), line: i64) !alloc !proc -> Point {
-    let bad = |why: str| Point { id: 0, verified: false, line, message: why }
+    let less = self.line_
+    let bad = |why: str| Point { id: 0, verified: false, line: line - less, message: why }
     let e = if condition == "" { .none } else {
         match session.parse(condition) {
             .err(why) => return bad("the condition: ${why}")
@@ -254,7 +278,7 @@ fn Adapter.point(mut self, from: str, condition: str, found: Result(Vec(i64), st
     }
     match found {
         .err(why) => bad(why)
-        .ok(at) => Point { id: self.s.add(from, at, e), verified: true, line: self.s.lines[at[0]], message: "" }
+        .ok(at) => Point { id: self.s.add(from, at, e), verified: true, line: self.s.lines[at[0]] - less, message: "" }
     }
 }
 
@@ -275,7 +299,10 @@ fn Adapter.go(mut self, m: json.Value, q: json.Value, how: session.Move) !alloc 
         return false
     }
     // The editor steps in the call that is running, whichever one it shows.
-    let _ = self.s.select(number(q, "threadId"))
+    if !self.s.select(number(q, "threadId")) && how != .go {
+        let _ = self.refuse(m, "that thread is gone")
+        return false
+    }
     if let .some(why) = self.s.go(how) {
         let _ = self.refuse(m, why)
         return false
@@ -314,11 +341,14 @@ fn Adapter.stack(mut self, m: json.Value, q: json.Value) !alloc !io !proc -> boo
     let most = number(q, "levels")
     let all = self.s.depth()
     let rows: Vec(FrameRow) = []
-    for i in from..min(all, from + if most > 0 { min(most, 1000) } else { 1000 }) {
+    for i in from..if most > 0 { min(all, from + min(most, all)) } else { all } {
         let .some(f) = self.s.up(i) else { break }
         let at = self.s.tables.stops[f.stop].at
         let p = self.s.diags.pos(at.file, at.start)
-        rows.push(FrameRow { id: thread * FRAMES + i, name: self.s.name(f.stop), line: p.line, column: p.col, source: self.source(f.stop) })
+        // Editors count columns in UTF-16.
+        let column = 1 - self.column_
+        for c in self.s.diags.files[at.file].source[at.start + 1 - p.col..at.start].bytes() { if c & 192 != 128 { column += if c >= 240 { 2 } else { 1 } } }
+        rows.push(FrameRow { id: thread * FRAMES + i, name: self.s.name(f.stop), line: p.line - self.line_, column, source: self.source(f.stop) })
     }
     self.answer(m, Stack { stackFrames: rows, totalFrames: all })
 }
@@ -338,12 +368,18 @@ fn Adapter.variables(mut self, m: json.Value, q: json.Value) !alloc !io !proc ->
         .locals(thread, frame) => {
             if !self.s.select(thread) { return self.refuse(m, "that thread is gone") }
             self.s.frame = frame
-            if frame == 0 && let .some(p) = self.s.gave { rows.push(self.place("(it gave)", p)) }
+            if frame == 0 && thread == self.s.who && let .some(p) = self.s.gave { rows.push(self.place("(it gave)", p)) }
             for v in self.s.locals() { rows.push(self.place(v.name, v.place)) }
         }
         .value(p) => {
+            let n = self.s.count(p) ?? 0
+            let from = max(0, number(q, "start"))
             let most = number(q, "count")
-            for v in self.s.parts(p, max(0, number(q, "start")), if most > 0 { min(most, 1000) } else { 1000 }) { rows.push(self.place(v.name, v.place)) }
+            // Who asks for all of a long list gets the start of it, and is told.
+            let to = if most > 0 { most } else { MOST }
+            let unwanted = text(q, "filter") == if n > 0 { "named" } else { "indexed" }
+            if !unwanted { for v in self.s.parts(p, from, to) { rows.push(self.place(v.name, v.place)) } }
+            if !unwanted && most <= 0 && n - from > MOST { rows.push(Variable { name: "…", value: "${n - from - MOST} more", type: "", variablesReference: 0, indexedVariables: 0 }) }
         }
     }
     self.answer(m, Variables { variables: rows })

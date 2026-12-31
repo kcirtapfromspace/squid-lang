@@ -671,13 +671,21 @@ static struct {
     int talk, in, out, err, far;
     char *queue; // for `in`
     size_t queued;
+    int64_t owed; // so much was printed before the message that is there, or -1 if there is none
     struct termios mine;
     bool raw;
     struct winsize size;
-} nd = {0, -1, -1, -1, -1, -1};
+} nd = {.talk = -1, .in = -1, .out = -1, .err = -1, .far = -1, .owed = -1};
 static volatile sig_atomic_t nd_stopped;
 
-static void nd_on_signal(int sig) { if (sig == SIGINT) nd_stopped = 1; }
+static void nd_on_signal(int sig) {
+    if (sig == SIGINT) nd_stopped = 1;
+    if (sig == SIGINT || sig == SIGWINCH) return;
+    // Whoever ends us gets the terminal back as it was. The program notices by itself.
+    if (nd.raw) tcsetattr(0, TCSANOW, &nd.mine);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 
 static void nd_shut(int *fd) {
     if (*fd >= 0) close(*fd);
@@ -690,7 +698,8 @@ static void sqx_native_debug_keys(bool raw) {
     if (raw && tcgetattr(0, &nd.mine)) return;
     struct termios t = nd.mine;
     if (raw) cfmakeraw(&t);
-    tcsetattr(0, TCSADRAIN, &t);
+    if (raw) nd.raw = true; // Before it is, for `nd_on_signal`.
+    while (tcsetattr(0, TCSADRAIN, &t) && errno == EINTR) {}
     nd.raw = raw;
 }
 
@@ -700,7 +709,8 @@ static int64_t sqx_native_debug_end(void) {
     int64_t code = -1;
     if (nd.pid > 0) {
         int status;
-        kill(nd.pid, SIGKILL);
+        // With all that it has started: it began a group of its own.
+        if (kill(-nd.pid, SIGKILL)) kill(nd.pid, SIGKILL);
         while (waitpid(nd.pid, &status, 0) < 0 && errno == EINTR) {}
         code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         nd.pid = 0;
@@ -712,6 +722,7 @@ static int64_t sqx_native_debug_end(void) {
     nd_shut(&nd.err);
     nd_shut(&nd.far);
     free(nd.queue);
+    nd.owed = -1;
     nd.queue = 0;
     nd.queued = 0;
     return code;
@@ -740,8 +751,8 @@ static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64
     int talk[2] = {-1, -1}, in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
     sqx_native_debug_end();
     struct sigaction sa = {.sa_handler = nd_on_signal};
-    sigaction(SIGINT, &sa, 0);
-    sigaction(SIGWINCH, &sa, 0);
+    int all[] = {SIGINT, SIGWINCH, SIGTERM, SIGHUP, SIGQUIT};
+    for (int i = 0; i < 5; i++) sigaction(all[i], &sa, 0);
     signal(SIGPIPE, SIG_IGN);
     bool ok = nb_prepare(&b, &s, runner, dir, image, may, args) && !socketpair(AF_UNIX, SOCK_STREAM, 0, talk);
     if (ok) ok = (talk[1] = nb_above(talk[1])) >= 0;
@@ -759,8 +770,7 @@ static SqStr sqx_native_debug_start(SqStr runner, SqStr dir, SqVec *image, int64
         if (!nd.pid) {
             // No terminal is in charge of it, so that ^C and ^Z are ours.
             setsid();
-            signal(SIGINT, SIG_DFL);
-            signal(SIGWINCH, SIG_DFL);
+            for (int i = 0; i < 5; i++) signal(all[i], SIG_DFL);
             signal(SIGPIPE, SIG_DFL);
             if (in[0] >= 0) dup2(in[0], 0);
             if (out[1] >= 0) dup2(out[1], 1);
@@ -839,7 +849,7 @@ static SqVec *nd_event(char kind, const void *p, size_t n) {
 
 /// Waits for whatever comes first, and says by its first byte what it is: `o` and `e` what the program printed, `m` what it has
 /// told us, `k` keys (only if `keys`), `K` no more of them, `i` for ^C, `x` it has ended, `t` nothing for `ms` milliseconds.
-/// What was printed comes first: it was there first.
+/// What was printed before a message comes before it. Only that: another thread may print without end.
 static SqVec *sqx_native_debug_wait(int64_t ms, bool keys) {
     char buf[1 << 16];
     for (;;) {
@@ -858,9 +868,19 @@ static SqVec *sqx_native_debug_wait(int64_t ms, bool keys) {
             return nd_event('t', 0, 0);
         }
         if (!n) return nd_event('t', 0, 0);
-        for (int i = 0; i < 2; i++) {
+        if (all[3].revents) {
+            ssize_t k = read(0, buf, sizeof buf);
+            if (k < 0 && errno == EINTR) continue;
+            return k > 0 ? nd_event('k', buf, (size_t)k) : nd_event('K', 0, 0);
+        }
+        if (all[2].revents && nd.owed < 0) {
+            nd.owed = 0;
+            for (int i = 0, k; i < 2; i++) if (all[i].fd >= 0 && !ioctl(all[i].fd, FIONREAD, &k)) nd.owed += k;
+        }
+        for (int i = 0; i < 2 && nd.owed; i++) {
             if (!(all[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
             ssize_t k = read(all[i].fd, buf, sizeof buf);
+            if (k > 0 && nd.owed > 0) nd.owed = nd.owed > k ? nd.owed - k : 0;
             if (k > 0) return nd_event(i ? 'e' : 'o', buf, (size_t)k);
             if (k < 0 && (errno == EINTR || errno == EAGAIN)) continue;
             if (i) nd_shut(&nd.err);
@@ -877,16 +897,12 @@ static SqVec *sqx_native_debug_wait(int64_t ms, bool keys) {
             } else if (errno != EAGAIN && errno != EINTR) nd.queued = 0;
         } else if (all[4].revents) nd.queued = 0;
         if (all[2].revents) {
+            nd.owed = -1;
             ssize_t k = read(nd.talk, buf, sizeof buf);
             if (k > 0) return nd_event('m', buf, (size_t)k);
             if (k < 0 && errno == EINTR) continue;
             nd_shut(&nd.talk);
             return nd_event('x', 0, 0);
-        }
-        if (all[3].revents) {
-            ssize_t k = read(0, buf, sizeof buf);
-            if (k < 0 && errno == EINTR) continue;
-            return k > 0 ? nd_event('k', buf, (size_t)k) : nd_event('K', 0, 0);
         }
     }
 }

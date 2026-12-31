@@ -1,0 +1,13 @@
+struct Named { name: str, n: f64 }
+
+fn main() !alloc !io {
+    let long = "é".repeat(5000)
+    let other = long + "!"
+    let none = 0.0 / 0.0
+    let all: HashMap(str, i64) = HashMap.new()
+    all[long] = 1
+    all[other] = 2
+    let one = Named { name: other, n: none }
+    print(long.len() + all.len())
+    print(one.name == other)
+}

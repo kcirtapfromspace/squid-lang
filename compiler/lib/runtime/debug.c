@@ -28,6 +28,8 @@ typedef struct DbThread {
     uint64_t serial; // of its frames
     int64_t number;
     bool parked, showing;
+    SqFrame *before; // without what `show` has called, while it is `showing`
+    const char *fault;
     sigjmp_buf back;
 } DbThread;
 
@@ -36,12 +38,12 @@ static struct {
     pthread_cond_t wake, shown;
     pthread_key_t key;
     int fd, bell[2], pipe[2];
-    SqFlag *at;
+    SqFlag *at, *left; // `left`: a function that ends has to say so
     int64_t n;
     DbThread *threads;
     int64_t numbers;
-    bool on, pausing, told; // `told`: squidc has heard of this halt
-    _Atomic bool halted;
+    bool on, told; // `told`: squidc has heard of this halt
+    _Atomic bool halted, pausing;
     // Who stopped, why, and what goes with it.
     DbThread *who;
     int64_t why, extra;
@@ -52,8 +54,8 @@ static struct {
     uint64_t from;
     // A fault can come anywhere, also with `lock` held.
     DbThread *_Atomic fault;
-    const char *fault_text;
-    // One value to be shown by `who`.
+    // One value to be shown, and who does it.
+    DbThread *shows;
     const SqType *type;
     const void *value;
     int64_t size; // -1 as long as it is not done, -2 if it failed
@@ -74,6 +76,15 @@ static void db_disarm(int64_t first, int64_t count, int bit) {
     for (int64_t i = first; i < first + count; i++) atomic_fetch_and_explicit(&db.at[i], (uint8_t)~bit, memory_order_relaxed);
 }
 
+/// The stack may end anywhere, and would do so below in a function of the system's, with a lock held or half a stop told of. So it
+/// ends here or not at all.
+__attribute__((noinline)) static void db_room(void) {
+    char room[48 << 10];
+    // Without this an optimizer keeps no more of it than what is written to.
+    __asm__ volatile("" : : "r"(room) : "memory");
+    for (size_t i = sizeof room; i; i -= 1024) ((volatile char *)room)[i - 1024] = 0;
+}
+
 static void db_ended(void *p) {
     DbThread *t = p;
     pthread_mutex_lock(&db.lock);
@@ -83,6 +94,7 @@ static void db_ended(void *p) {
         break;
     }
     if (db.stepper == t) db.stepper = 0;
+    if (db.who == t) db.who = 0;
     pthread_mutex_unlock(&db.lock);
     db_self = 0;
     free(t);
@@ -101,21 +113,23 @@ static DbThread *db_join(void) {
     return db_self = t;
 }
 
-/// Runs the program's own `show`, in the thread that is stopped. The lock is not held.
+/// Runs the program's own `show`, in a thread that is held. With the lock, but not while it runs. What `show` had when it is
+/// left in the middle is lost.
 static void db_show(DbThread *t) {
-    SqFrame *top = t->top;
     int64_t size = -2;
+    t->before = t->top;
     t->showing = true;
+    pthread_mutex_unlock(&db.lock);
     if (!sigsetjmp(t->back, 1)) {
         SqStr s = db.type->show(db.value);
         size = s.len < DB_SHOWN ? s.len : DB_SHOWN;
         memcpy(db.out, s.ptr, (size_t)size);
         sq_str_drop(s);
     }
-    t->showing = false;
-    t->top = top;
     pthread_mutex_lock(&db.lock);
-    db.type = 0;
+    t->showing = false;
+    t->top = t->before;
+    db.shows = 0;
     db.size = size;
     pthread_cond_signal(&db.shown);
 }
@@ -124,12 +138,8 @@ static void db_show(DbThread *t) {
 static void db_park(DbThread *t) {
     t->parked = true;
     while (db.halted) {
-        if (db.type && db.who == t) {
-            pthread_mutex_unlock(&db.lock);
-            db_show(t);
-            continue;
-        }
-        pthread_cond_wait(&db.wake, &db.lock);
+        if (db.shows == t) db_show(t);
+        else pthread_cond_wait(&db.wake, &db.lock);
     }
     t->parked = false;
 }
@@ -165,7 +175,6 @@ static void sqx_debug_enter(SqFrame *fr, void **vars, int64_t first, int64_t cou
     fr->first = first;
     fr->count = count;
     fr->at = first;
-    fr->leave = 0;
     t->top = fr;
 }
 
@@ -178,6 +187,7 @@ static void sqx_debug_stop(SqFrame *fr) {
     int bits = db.at[fr->at];
     // While one thread steps, all others come by here at each statement.
     if (!(bits & DB_BREAK) && !db.halted && !db.pausing && db.stepper != t) return;
+    db_room();
     pthread_mutex_lock(&db.lock);
     // Whoever only waited looks again: this may be a stop of its own.
     if (db.halted) db_park(t);
@@ -194,8 +204,8 @@ static void sqx_debug_stop(SqFrame *fr) {
 /// The function has ended, and its frame is gone from the list. `result` is where it has what it gives.
 static void sqx_debug_leave(SqFrame *fr, const void *result) {
     DbThread *t = db_self;
-    fr->leave = 0;
-    if (t->showing) return;
+    if (t->showing || (!db.halted && db.stepper != t)) return;
+    db_room();
     pthread_mutex_lock(&db.lock);
     if (db.halted) db_park(t);
     if (db.stepper == t && db.mode == DB_FINISH && fr->id == db.from) {
@@ -210,6 +220,7 @@ static void sq_debug_trap(const SqSite *site, const char *kind, SqStr what) {
     if (!db.on) return;
     DbThread *t = db_self ? db_self : db_join();
     if (t->showing) siglongjmp(t->back, 1);
+    db_room();
     pthread_mutex_lock(&db.lock);
     while (db.halted) db_park(t);
     int n = snprintf(db.text, sizeof db.text, "%s\n%s\n%s%.*s", site ? site->at : "", site ? site->fn : "", kind,
@@ -224,11 +235,11 @@ static void sq_debug_fault(const char *what) {
     DbThread *t = db_self, *none = 0;
     if (!db.on || !t) return;
     if (t->showing) siglongjmp(t->back, 1);
+    t->fault = what;
     while (!atomic_compare_exchange_strong(&db.fault, &none, t)) {
         none = 0;
         poll(0, 0, 10);
     }
-    db.fault_text = what;
     db_ring('F');
     while (db.fault == t) poll(0, 0, 10);
 }
@@ -252,11 +263,17 @@ static bool db_copy(void *to, uint64_t from, size_t n) {
 #endif
 }
 
+/// squidc is not there any more, so the program and all that it has started go too: they are a group of their own.
+_Noreturn static void db_gone(void) {
+    kill(0, SIGKILL);
+    _exit(137);
+}
+
 static void db_send(const void *p, size_t n) {
     for (const char *at = p; n;) {
         ssize_t k = write(db.fd, at, n);
         if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) _exit(137); // squidc is gone.
+        if (k <= 0) db_gone();
         at += k;
         n -= (size_t)k;
     }
@@ -271,7 +288,7 @@ static void db_recv(void *p, size_t n) {
     for (char *at = p; n;) {
         ssize_t k = read(db.fd, at, n);
         if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) _exit(137);
+        if (k <= 0) db_gone();
         at += k;
         n -= (size_t)k;
     }
@@ -302,13 +319,15 @@ static void db_faulted(void) {
     db.who = t;
     db.why = DB_AT_FAULT;
     db.extra = 0;
-    snprintf(db.text, sizeof db.text, "\n\n%s", db.fault_text);
+    snprintf(db.text, sizeof db.text, "\n\n%s", t->fault);
     db_arm(0, db.n, DB_ARMED);
     db_tell();
 }
 
 static void db_resume(int64_t mode, uint64_t thread, uint64_t from) {
     if (!db.halted) return;
+    // A `show` that takes longer than anybody waited reads what the others would change now.
+    while (db.shows) pthread_cond_wait(&db.shown, &db.lock);
     db_disarm(0, db.n, DB_ARMED);
     db.stepper = 0;
     DbThread *t = mode == DB_GO || !db_alive(thread) ? 0 : (DbThread *)(uintptr_t)thread;
@@ -318,13 +337,13 @@ static void db_resume(int64_t mode, uint64_t thread, uint64_t from) {
         db.stepper = t;
         if (mode == DB_STEP) db_arm(0, db.n, DB_ARMED);
         SqFrame f;
-        for (uint64_t p = (uintptr_t)t->top; p && mode != DB_STEP && db_copy(&f, p, sizeof f); p = (uintptr_t)f.up) {
-            if (f.id > from || f.first < 0 || f.count < 0 || f.first + f.count > db.n) continue;
-            if (mode == DB_FINISH) {
-                if (f.id == from) ((SqFrame *)p)->leave = 1;
-            } else if (!(db.at[f.first] & DB_ARMED)) db_arm(f.first, f.count, DB_ARMED); // Once for each function.
+        for (uint64_t p = (uintptr_t)t->top; p && mode == DB_NEXT && db_copy(&f, p, sizeof f); p = (uintptr_t)f.up) {
+            if (f.id > from || f.first < 0 || f.count < 0 || f.first >= db.n || f.count > db.n - f.first) continue;
+            // Once for each function.
+            if (!(db.at[f.first] & DB_ARMED)) db_arm(f.first, f.count, DB_ARMED);
         }
     }
+    *db.left = t && mode == DB_FINISH;
     bool faulted = db.why == DB_AT_FAULT;
     db.halted = false;
     if (faulted) db.fault = 0;
@@ -338,7 +357,8 @@ static void db_frames(uint64_t thread, uint64_t p, int64_t most) {
     int64_t n = 0;
     SqFrame f;
     if (db_alive(thread)) {
-        if (!p) p = (uintptr_t)((DbThread *)(uintptr_t)thread)->top;
+        DbThread *t = (DbThread *)(uintptr_t)thread;
+        if (!p) p = (uintptr_t)(t->showing ? t->before : t->top);
         for (; p && n < most && n < 256 && db_copy(&f, p, sizeof f); p = (uintptr_t)f.up, n++) {
             int64_t one[6] = {(int64_t)p, f.at, (int64_t)f.id, (int64_t)(uintptr_t)f.vars, (int64_t)(uintptr_t)f.up, 0};
             memcpy(out[n], one, sizeof one);
@@ -362,7 +382,10 @@ static void db_threads(void) {
 static void db_shows(uint64_t type, uint64_t value) {
     int64_t size = -2;
     SqType t;
-    if (db.halted && db.who && db.who->parked && !db.type && db_copy(&t, type, sizeof t) && t.show) {
+    DbThread *by = db.who && db.who->parked ? db.who : db.threads;
+    while (by && !by->parked) by = by->next;
+    if (db.halted && by && !db.shows && db_copy(&t, type, sizeof t) && t.show) {
+        db.shows = by;
         db.type = (const SqType *)(uintptr_t)type;
         db.value = (const void *)(uintptr_t)value;
         db.size = -1;
@@ -442,19 +465,18 @@ static void *db_service(void *unused) {
         if (n > 0 && both[1].revents) {
             char c;
             if (read(db.bell[0], &c, 1) < 0) continue;
-            // The thread with the fault may hold the lock itself.
-            bool have = false;
-            for (int i = 0; !(have = !pthread_mutex_trylock(&db.lock)) && i < 100; i++) usleep(10000);
+            // `db_room` sees to it that nobody has the lock and a fault.
+            pthread_mutex_lock(&db.lock);
             if (c == 'F') db_faulted();
             else db_tell();
-            if (have) pthread_mutex_unlock(&db.lock);
+            pthread_mutex_unlock(&db.lock);
         }
         if (n > 0 && both[0].revents) db_answer();
     }
 }
 
 /// Comes first in the program, even before its constants, and holds it until squidc has set its breakpoints.
-static void sqx_debug_start(SqFlag *at, int64_t n, const SqType *const *types) {
+static void sqx_debug_start(SqFlag *at, SqFlag *left, int64_t n, const SqType *const *types) {
     const char *name = getenv("SQUID_DEBUG_FD");
     if (!name) return;
     char *end;
@@ -475,6 +497,7 @@ static void sqx_debug_start(SqFlag *at, int64_t n, const SqType *const *types) {
     pthread_cond_init(&db.wake, 0);
     pthread_cond_init(&db.shown, 0);
     db.at = at;
+    db.left = left;
     db.n = n;
     // Whoever watches wants to see a line when it is printed.
     if (!isatty(1)) setvbuf(stdout, 0, _IOLBF, 1 << 16);

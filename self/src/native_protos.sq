@@ -413,7 +413,7 @@ pub const PROTOS = """
     void sqx_debug_enter(SqFrame *fr, void **vars, int64_t first, int64_t count);
     void sqx_debug_stop(SqFrame *fr);
     void sqx_debug_leave(SqFrame *fr, const void *result);
-    void sqx_debug_start(SqFlag *at, int64_t n, const SqType *const *types);
+    void sqx_debug_start(SqFlag *at, SqFlag *left, int64_t n, const SqType *const *types);
     SqVec *sqx_env_args(void);
     SqStr sqx_env_program(void);
     SqMap *sqx_env_all(void);

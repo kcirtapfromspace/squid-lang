@@ -29,15 +29,15 @@ down at deep.sq:1
  17  down at deep.sq:1
  18  down at deep.sq:1
  19  down at deep.sq:1
-   … 65326 more
- 65346  down at deep.sq:1
- 65347  down at deep.sq:1
- 65348  down at deep.sq:1
- 65349  down at deep.sq:1
- 65350  main at deep.sq:5
+   … 74662 more
+ 74682  down at deep.sq:1
+ 74683  down at deep.sq:1
+ 74684  down at deep.sq:1
+ 74685  down at deep.sq:1
+ 74686  main at deep.sq:5
 (squid) continue
 trap: stack overflow, most likely a function that calls itself without end
-  from down (65,350 times)
+  from down (74,686 times)
   from main
 The program has ended: a fault.
 (squid) quit

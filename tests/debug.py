@@ -30,7 +30,7 @@ def session(path, way):
     want = path.with_suffix(".txt").read_text()
     got, code = piped(path.name, re.findall(r"^\(squid\) (.*)$", want, re.M), way, path.parent)
     # How deep the stack goes and what the C compiler leaves of the library's functions is up to them.
-    a, b = (re.sub(r"\d\d[\d,]{3,}", "N", re.sub(r"^  from .*\n", "", x, flags=re.M)) for x in (got, want))
+    a, b = (re.sub(r"… \d+ more$|^ \d{4,}  |\([\d,]+ times\)", "N", re.sub(r"^  from (?!main).*\n", "", x, flags=re.M), flags=re.M) for x in (got, want))
     if a == b and code == 0: return None
     return f"exit {code}\n" + "".join(difflib.unified_diff(want.splitlines(True), got.splitlines(True), "wanted", "got"))
 
@@ -183,9 +183,7 @@ def keys(tmp, way):
         before = termios.tcgetattr(t.fd)
         t.type("run\n")
         t.wait("ready")
-        t.type("a")
-        time.sleep(0.2)
-        t.type("\x03")
+        t.type("a\x03")
         t.wait("(squid) ")
         assert termios.tcgetattr(t.fd) == before
         # Typed at the prompt: not a key of the program's.
@@ -199,14 +197,69 @@ def keys(tmp, way):
     finally: t.end()
 
 
+def until(what):
+    for _ in range(LONG * 20):
+        if what(): return
+        time.sleep(0.05)
+    raise AssertionError("it did not happen")
+
+
+def ended_by_others(tmp, way):
+    """Whoever ends squidc gets a terminal back in which one can type."""
+    (tmp / "asking.sq").write_text(ASKING)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        t = Terminal(way, "asking.sq", cwd=tmp)
+        try:
+            t.wait("(squid) ")
+            before = termios.tcgetattr(t.fd)
+            t.type("run\n")
+            t.wait("who?")
+            until(lambda: termios.tcgetattr(t.fd) != before)
+            os.kill(t.pid, sig)
+            assert os.WTERMSIG(os.waitpid(t.pid, 0)[1]) == sig
+            assert termios.tcgetattr(t.fd) == before
+            t.pid = os.spawnlp(os.P_NOWAIT, "true", "true")
+        finally: t.end()
+
+
+def pause_and_condition(tmp, way):
+    """^C reaches a program that is nearly always at a breakpoint whose condition does not hold."""
+    (tmp / "busy.sq").write_text("fn main() !io {\n    let n = 0\n    while n >= 0 {\n        n += 1\n    }\n    print(n)\n}\n")
+    t = Terminal(way, "busy.sq", cwd=tmp)
+    try:
+        t.wait("(squid) ")
+        t.do("break 4 if n < 0")
+        t.type("run\n")
+        t.wait("run")
+        for _ in range(20):
+            time.sleep(0.05)
+            t.type("\x03")
+            assert "stopped" in t.wait("(squid) ", 10)
+            t.type("continue\n")
+            t.wait("continue")
+    finally: t.end()
+
+
+def folder_std(tmp, way):
+    """Not everything in a folder of this name is the library."""
+    (tmp / "std").mkdir()
+    (tmp / "std/own.sq").write_text('fn main() !io {\n    let a = 1\n    print(a)\n}\n')
+    out, code = piped("std/own.sq", ["break 3", "run", "print a"], way, tmp)
+    assert code == 0 and "print a\n1\n" in out, out
+
+
 def left_alone(tmp, way):
-    """If squidc is gone, so is the program."""
+    """If squidc is gone, so is the program, with whoever shares its terminal. (`proc.run` makes groups of their own, which ^C does not reach either.)"""
     (tmp / "alone.sq").write_text('''import "std/fs"
+import "std/proc"
+import "std/task"
 import "std/time"
 
-fn main() !alloc !fs !io !time {
+fn main() !alloc !fs !io !proc !thread !time {
+    let child = task.spawn(|| { let _ = proc.Command { program: "sh", args: ["-c", "while :; do echo > child; sleep 0.05; done"] }.attach() })
     print("on my way")
     while fs.write_text("alive", "yes").is_ok() { time.sleep(0.01) }
+    child.join()
 }
 ''')
     t = Terminal(way, "alone.sq", cwd=tmp)
@@ -214,13 +267,32 @@ fn main() !alloc !fs !io !time {
         t.wait("(squid) ")
         t.type("run\n")
         t.wait("on my way")
+        until(lambda: (tmp / "alive").exists() and (tmp / "child").exists())
         os.kill(t.pid, signal.SIGKILL)
-        for _ in range(50):
-            (tmp / "alive").unlink(missing_ok=True)
-            time.sleep(0.2)
-            if not (tmp / "alive").exists(): return
-        raise AssertionError("the program goes on without squidc")
+        time.sleep(0.5)
+        for f in ("alive", "child"): (tmp / f).unlink()
+        time.sleep(1)
+        assert not (tmp / "alive").exists(), "the program goes on without squidc"
+        assert not (tmp / "child").exists(), "what the program has started goes on"
     finally: t.end()
+
+
+def deep_condition(tmp, way):
+    """The stack ends while a breakpoint is looked at, again and again and with a different part of it left."""
+    fields = ", ".join(f"f{i}: i64" for i in range(100))
+    (tmp / "far.sq").write_text(f"""struct Wide {{ {fields} }}
+
+fn down(n: i64, w: Wide) -> i64 {{
+    let next = w
+    next.f1 += n
+    down(n + 1, next) + next.f1
+}}
+
+fn main() !io {{ print(down(1, Wide {{ {", ".join(f"f{i}: 0" for i in range(100))} }})) }}
+""")
+    out, code = piped("far.sq", ["break down if n == -5", "run", "where", "print n > 1000", "continue"], way, tmp)
+    said = out.split("(squid) ")
+    assert code == 0 and "stack overflow" in said[2] and "> 0  down at far.sq:" in said[3] and "main at far.sq:9" in said[3] and said[4] == "print n > 1000\ntrue\n" and "ended: a fault" in said[5], out[-2000:]
 
 
 # ---- threads: who is where is a matter of luck, so no session is written down
@@ -276,9 +348,11 @@ def threads(tmp, way):
 
 def a_thread_ends(tmp, way):
     """A step out of the end of a thread leaves nobody to stop, and the program goes on."""
-    (tmp / "ends.sq").write_text('import "std/task"\n\nfn main() !alloc !io !thread {\n    let t = task.spawn(|| {\n        let a = 1\n        a + 1\n    })\n    print(t.join())\n}\n')
+    (tmp / "ends.sq").write_text('import "std/task"\n\nfn main() !alloc !io !thread {\n    let t = task.spawn(|| {\n        let a = 1\n        a + 1\n    })\n    print(t.join())\n'
+                                '    let other = task.spawn(|| {\n        let b = 3\n        b\n    })\n    print(other.join())\n}\n')
+    # Nor does the next one step because it has the memory of the last.
     out, code = piped("ends.sq", ["break 6", "run", "next"], way, tmp)
-    assert code == 0 and out.endswith("(squid) next\n2\nThe program has ended.\n(squid) \n"), out
+    assert code == 0 and out.endswith("(squid) next\n2\n3\nThe program has ended.\n(squid) \n"), out
 
 
 DROPPING = """import "std/task"
@@ -405,9 +479,10 @@ def editor(tmp, way):
         old = names["orders"]["variablesReference"]
         e.ask("stepOut", threadId=1)
         assert e.event("stopped")["reason"] == "step"
+        assert "gone on" in e.ask("variables", variablesReference=old, ok=False)
+        assert "gone" in e.ask("next", threadId=77, ok=False)
         f = e.frame()
         assert f["name"] == "total" and e.names(f)["(it gave)"]["value"] == "1.75", f
-        assert "gone on" in e.ask("variables", variablesReference=old + 100, ok=False)
         e.ask("next", threadId=1)
         s = e.event("stopped")
         # The next thing that happens is the trap.
@@ -462,6 +537,124 @@ fn main() !alloc !io !proc {
     finally: e.end()
 
 
+TWO = """import "./other"
+
+fn main() !alloc !io {
+    let sum = 0
+    for i in 0..200 {
+        sum += other.twice(i)
+        sum -= i
+    }
+    print(sum)
+}
+"""
+
+
+def editor_busy(tmp, way):
+    """Questions and other breakpoints while it runs: no stop is lost by them, and none comes twice."""
+    (tmp / "main.sq").write_text(TWO)
+    (tmp / "other.sq").write_text("pub fn twice(n: i64) -> i64 {\n    let m = n\n    if m < 0 { return 1 }\n    m * 2\n}\n")
+    e = Editor(way, cwd=tmp)
+    try:
+        e.begin(tmp / "main.sq", [{"line": 7}])
+        for i in range(200):
+            assert e.event("stopped")["hitBreakpointIds"] == [1]
+            e.ask("continue", threadId=1)
+            # It may be there again already, so not all of these are answered with yes.
+            e.ask("setBreakpoints", source={"path": str(tmp / "other.sq")}, breakpoints=[{"line": 3, "condition": "m < 0"}] if i % 2 else [])
+            e.ask("threads")
+        e.event("exited")
+        assert e.said == "19900\n", e.said
+    finally: e.end()
+
+
+NOISE = """import "std/task"
+
+fn noise() !io { while true { print("a line that is there again and again") } }
+
+fn count(n: i64) -> i64 {
+    let m = n + 1
+    m
+}
+
+fn main() !alloc !io !thread {
+    let t = task.spawn(|| noise())
+    let n = 0
+    while n >= 0 { n = count(n) }
+    t.join()
+}
+"""
+
+
+def editor_noise(tmp, way):
+    """One thread prints without end. The editor is heard all the same, and each thread has its own."""
+    program = tmp / "noise.sq"
+    program.write_text(NOISE)
+    e = Editor(way, cwd=tmp)
+    try:
+        e.begin(program)
+        for _ in range(5):
+            e.ask("threads")
+            e.ask("pause", threadId=1)
+            e.event("stopped")
+            e.ask("continue", threadId=1)
+        e.ask("setBreakpoints", source={"path": str(program)}, breakpoints=[{"line": 7}])
+        assert e.event("stopped")["threadId"] == 1
+        e.ask("setBreakpoints", source={"path": str(program)}, breakpoints=[])
+        e.ask("stepOut", threadId=1)
+        assert e.event("stopped")["threadId"] == 1
+        assert "(it gave)" in e.names(e.frame()) and "(it gave)" not in e.names(e.frame(thread=2))
+    finally: e.end()
+
+
+def editor_counts(tmp, way):
+    """Lines and columns from 0, columns in UTF-16, lists by parts, and the last half of a character."""
+    program = tmp / "counts.sq"
+    program.write_text("""import "std/io"
+
+struct Three { a: i64, b: i64, c: i64 }
+
+fn show_it(n: i64) !alloc !io {
+    print(n)
+}
+
+fn main() !alloc !io {
+    let many = Vec.filled(1500, 7)
+    let one = Three { a: 1, b: 2, c: 3 }
+    if "𝄞é" != "" { show_it(many.len() + one.c) }
+    let _ = io.write_bytes([65, 0xc3])
+}
+""")
+    e = Editor(way, cwd=tmp)
+    try:
+        e.ask("initialize", linesStartAt1=False, columnsStartAt1=False)
+        e.ask("launch", program=str(program))
+        e.event("initialized")
+        assert e.ask("setBreakpoints", source={"path": str(program)}, breakpoints=[{"line": 5}])["breakpoints"][0]["line"] == 5
+        e.ask("configurationDone")
+        e.event("stopped")
+        f = e.frame(n=1)
+        assert (f["line"], f["column"]) == (11, 21), f
+        names = e.names(f)
+        def part(name, **how): return [(v["name"], v["value"]) for v in e.ask("variables", variablesReference=names[name]["variablesReference"], **how)["variables"]]
+        assert part("one") == [("a", "1"), ("b", "2"), ("c", "3")]
+        assert part("one", start=1, count=1) == [("b", "2")]
+        assert part("one", filter="indexed") == [] and part("many", filter="named") == []
+        assert part("many", start=1498, count=100, filter="indexed") == [("[1498]", "7"), ("[1499]", "7")]
+        assert len(part("many")) == 1001 and part("many")[-1] == ("…", "500 more")
+        e.ask("continue", threadId=1)
+        e.event("exited")
+        assert e.said == "1503\nA\ufffd", ascii(e.said)
+    finally: e.end()
+
+
+def editor_nonsense(tmp, way):
+    """What is no message ends it, and not by a trap of ours."""
+    for text in (b"Content-Length: 9223372036854775800\r\n\r\n{}", b"GET / HTTP/1.1\r\n" + b"x" * 9000):
+        p = subprocess.run([SQUIDC, "debug", "--dap"], input=text, capture_output=True, timeout=LONG, env=env(way))
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+
+
 def editor_flood(tmp, way):
     """More than any pipe holds, and all of it is there before the program stops."""
     program = tmp / "flood.sq"
@@ -514,8 +707,11 @@ def unnoticed(path, way):
     want = plain.stdout.decode(errors="replace")
     end = {0: "The program has ended.\n", 134: "The program has ended: a trap or a panic.\n"}.get(plain.returncode, f"The program has ended with code {plain.returncode}.\n")
     if plain.returncode == 134:
-        good = out.split("(squid) run\n", 1)[-1].startswith(want) and "(squid) continue\n" + end in out and p.stderr.decode(errors="replace").splitlines()[-3:-1] == plain.stderr.decode(errors="replace").splitlines()[-3:-1]
+        # The callers can differ: without the stops more of them are left out.
+        told = lambda s: [l for l in s.decode(errors="replace").splitlines() if not l.startswith("  ")]
+        good = out.split("(squid) run\n", 1)[-1].startswith(want) and "(squid) continue\n" + end in out and told(p.stderr) == told(plain.stderr) != []
     else: good = out.endswith(f"(squid) run\n{want}{end}(squid) \n") and p.stderr == plain.stderr
+    good = good and p.returncode == 0
     return None if good else f"with the debugger:\n{out[-600:]}{p.stderr.decode()[-300:]}\nwithout:\n{want[-600:]}{plain.stderr.decode()[-300:]}exit {plain.returncode}"
 
 
@@ -523,7 +719,12 @@ def walked(path, way):
     """Every name that is said to be there at a statement is there."""
     out, code = piped(path.relative_to(HERE.parent), ["step", "locals", "where"] * 120 + ["continue", "continue", "quit"], way, HERE.parent)
     bad = [l[:200] for l in out.splitlines() if "<not readable>" in l or "cannot be started" in l]
-    return None if code == 0 and not bad and "The program has ended" in out else f"exit {code}, {bad[:3]}\n{out[-300:]}"
+    # What `main` binds in one line it has in the next.
+    stops = re.findall(r"^(\S.*) at \S+:\d+\n>  *\d+ \| (.*)\n\(squid\) locals\n((?:(?!\(squid\)).*\n)*)", out, re.M)
+    for (f, line, _), (g, then, names) in zip(stops, stops[1:]):
+        if f == g == "main" and (m := re.match(r"    let (\w+)(:.*)? = ", line)) and re.match(r"    \w", then) and not re.search(rf"^{m[1]} = ", names, re.M):
+            bad.append(f"no `{m[1]}` after `{line}`")
+    return None if code == 0 and stops and not bad and "The program has ended" in out else f"exit {code}, {bad[:3]}\n{out[-300:]}"
 
 
 def untouched(tmp, way):
@@ -544,14 +745,14 @@ def main():
     for way in WAYS:
         jobs.append((f"book, {way}", lambda way=way: book(way)))
         for p in sorted((HERE / "debug").glob("*.sq")): jobs.append((f"session {p.stem}, {way}", lambda p=p, way=way: session(p, way)))
-        for f in (terminal, keys, left_alone, threads, a_thread_ends, dropping, editor, editor_input, editor_flood, editor_entry, editor_mistake, untouched):
+        for f in (terminal, deep_condition, keys, ended_by_others, pause_and_condition, folder_std, left_alone, threads, a_thread_ends, dropping, editor, editor_input, editor_busy, editor_noise, editor_counts, editor_nonsense, editor_flood, editor_entry, editor_mistake, untouched):
             def one(f=f, way=way):
                 with tempfile.TemporaryDirectory() as tmp:
                     try: return f(pathlib.Path(tmp).resolve(), way)
                     except Exception: return traceback.format_exc()
             jobs.append((f"{f.__name__}, {way}", one))
         for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"unnoticed {p.stem}, {way}", lambda p=p, way=way: unnoticed(p, way)))
-    for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"walked {p.stem}", lambda p=p: walked(p, "machine code")))
+        for p in sorted((HERE / "run").glob("*.sq")): jobs.append((f"walked {p.stem}, {way}", lambda p=p, way=way: walked(p, way)))
     jobs = [j for j in jobs if not only or any(o in j[0] for o in only)]
     bad = 0
     with cf.ThreadPoolExecutor(int(os.environ.get("SQUID_TEST_JOBS", 4))) as ex:

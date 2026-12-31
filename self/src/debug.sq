@@ -116,11 +116,14 @@ fn Prompt.go(mut self, how: session.Move) !alloc !env !fs !io !proc {
                 let _ = io.flush()
             }
             .keys(bytes) => {
-                // ^C is for us; everything else is the program's.
-                if bytes.contains(3) { self.s.pause() } else { native.debug_feed(bytes) }
+                // ^C is for us; everything before it is the program's.
+                let own = bytes.index_of(3) ?? bytes.len()
+                if own > 0 { native.debug_feed(bytes[..own]) }
+                if own < bytes.len() { self.s.pause() }
             }
             .interrupted => self.s.pause()
             .stopped => {
+                if self.live { let _ = io.write_bytes(self.s.printed()) }
                 native.debug_keys(false)
                 return self.tell()
             }

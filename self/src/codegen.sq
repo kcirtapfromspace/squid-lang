@@ -778,7 +778,7 @@ fn Gen.thunk(mut self, id: i64) !alloc !panic -> str {
 fn Gen.body(mut self, b: tir.Body, header: str, prologue: str, panic_above: bool) !alloc !panic {
     let f = Fun { body: b, ret: b.ret, at: b.body.span }
     f.set_body(b)
-    f.watched = self.debug && !self.is_std(b)
+    f.watched = self.debug && !self.is_library(b)
     if self.lines || self.s.target == .native { self.note(b, header, panic_above) }
     f.w += prologue
     for p in b.params {
@@ -832,6 +832,9 @@ fn Gen.line_mark(self, at: tree.Span) !alloc -> str {
 fn Gen.mine(self, b: tir.Body) -> str { if self.s.target == .native && !self.is_std(b) { "SQ_MINE " } else { "" } }
 
 fn Gen.is_std(self, b: tir.Body) -> bool { self.s.diags.files[b.body.span.file].path.starts_with("std/") }
+
+/// The same by where it comes from: a program may have a folder `std` of its own.
+fn Gen.is_library(self, b: tir.Body) !alloc -> bool { self.s.modules.any(|m| m.file == b.body.span.file && self.s.packages[m.package].is_std) }
 
 /// Notes what the C function that starts with `header` is in the program.
 fn Gen.note(mut self, b: tir.Body, header: str, panic_above: bool) !alloc !panic {
@@ -1050,9 +1053,9 @@ fn Gen.program(mut self, o: Options) !alloc !panic {
     self.protos += "static void init_constants(void);\n"
     if self.debug {
         let n = self.tables.stops.len()
-        self.decls += "static SqFlag sq_debug_at[${n + 1}];\n"
+        self.decls += "static SqFlag sq_debug_at[${n + 1}];\nstatic SqFlag sq_debug_left;\n"
         self.descs += "static const SqType *const sq_debug_types[] = {${self.tables.types.join(", ")}${if self.tables.types.is_empty() { "0" } else { "" }}};\n"
-        init = "    sqx_debug_start(sq_debug_at, ${n}, sq_debug_types);\n" + init
+        init = "    sqx_debug_start(sq_debug_at, &sq_debug_left, ${n}, sq_debug_types);\n" + init
     }
     self.bodies += "static void init_constants(void) {\n${init}}\n\n${main}"
 }
@@ -1869,6 +1872,7 @@ fn Fun.site(self, mut g: Gen, span: tree.Span) !alloc -> str {
 
 fn Fun.push_frame(mut self) !alloc {
     self.frames.push([])
+    if !self.watched { return }
     self.scopes.push(self.scope)
     self.places.push(self.now)
 }
@@ -1879,6 +1883,7 @@ fn Fun.pop_frame(mut self, mut g: Gen, reached: bool) !alloc !panic {
     if reached && self.watched { self.withdraw(mut g, self.frames.len() - 1, place) }
     if reached { self.unwind(mut g, self.frames.len() - 1) }
     let _ = self.frames.pop()
+    if !self.watched { return }
     self.scope = self.scopes.pop() ?? -1
     self.now = place
 }
@@ -2181,7 +2186,7 @@ fn Fun.ret_(mut self, mut g: Gen, code: Option(str)) !alloc !panic {
     }
     if self.watched {
         self.line(g, "*fr.top = fr.up;")
-        self.line(g, "if (SQ_UNLIKELY(fr.leave)) sqx_debug_leave(&fr, ${if code.is_some() { "&" + name } else { "0" }});")
+        self.line(g, "if (SQ_UNLIKELY(sq_debug_left)) sqx_debug_leave(&fr, ${if code.is_some() { "&" + name } else { "0" }});")
     }
     if code.is_some() { self.line(g, "return ${name};") } else { self.line(g, "return;") }
 }
