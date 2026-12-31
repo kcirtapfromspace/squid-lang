@@ -513,10 +513,10 @@ static void sqx_debug_start(SqFlag *at, SqFlag *left, int64_t n, const SqType *c
     pthread_detach(service);
     pthread_sigmask(SIG_SETMASK, &before, 0);
     db.on = true;
-    // What is in a `Mutex` begins where only this system's locks end.
-    int64_t mutex = offsetof(SqMutex, type);
+    // Where a `Mutex` has the type of its value and the value depends on this system's locks.
+    int64_t mutex[2] = {offsetof(SqMutex, type), offsetof(SqMutex, value)};
     db_message(DB_HELLO, n, (int64_t)(uintptr_t)types, sizeof mutex);
-    db_send(&mutex, sizeof mutex);
+    db_send(mutex, sizeof mutex);
     pthread_mutex_lock(&db.lock);
     db_park(t);
     pthread_mutex_unlock(&db.lock);

@@ -128,8 +128,8 @@ pub struct Session {
     /// The stops that the program knows as breakpoints.
     _marked: HashMap(i64, bool) = HashMap.new()
     _types: i64 = 0
-    /// Where a `Mutex` has the type of its value. The value comes 16 bytes later.
-    _mutex: i64 = 0
+    /// Where a `Mutex` has the type of its value, and the value.
+    _mutex: Vec(i64) = [0, 0]
     _known: HashMap(i64, Type) = HashMap.new()
     _pages: HashMap(i64, Vec(u8)) = HashMap.new()
     /// The last order to go on, for a breakpoint whose condition does not hold.
@@ -273,7 +273,7 @@ pub fn Session.start(mut self, how: i64) !alloc !env !fs !io !proc -> Option(str
         if let .some(m) = self.message() {
             if m.kind != HELLO || m.a != self.tables.stops.len() { break }
             self._types = m.b
-            self._mutex = if m.bytes.len() == 8 { number(m.bytes, 0, 8) } else { 0 }
+            if m.bytes.len() == 16 { self._mutex = [number(m.bytes, 0, 8), number(m.bytes, 8, 8)] }
             self.halted = true
             self.why = .start
             self.mark()
@@ -644,7 +644,7 @@ fn Session.write(mut self, mut out: str, p: Place, deep: i64) !alloc !io !proc {
 fn Session.guarded(mut self, p: Place, t: Type) !alloc !io !proc -> Option(Place) {
     if !t.name.starts_with("Mutex(") || t.fields.len() != 1 || self.type_at(t.fields[0].ty).kind != HANDLE { return .none }
     let at = self.word(p.at, 8)?
-    .some(Place { at: at.wrapping_add(self._mutex.wrapping_add(16)), ty: self.word(at.wrapping_add(self._mutex), 8)? })
+    .some(Place { at: at.wrapping_add(self._mutex[1]), ty: self.word(at.wrapping_add(self._mutex[0]), 8)? })
 }
 
 /// A number, a text or a truth value: what can be worked with here. No more than `most` bytes of a text.

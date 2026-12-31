@@ -17,9 +17,9 @@ LONG = 120
 def env(way): return dict(os.environ, SQUID_CACHE=CACHE, SQUID_NATIVE=WAYS[way])
 
 
-def piped(source, commands, way, cwd=None):
+def piped(source, commands, way, cwd=None, before=()):
     """A session with commands from a pipe. The program reads nothing."""
-    p = subprocess.run([SQUIDC, "debug", str(source)], input="".join(c + "\n" for c in commands), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.run([*before, SQUIDC, "debug", str(source)], input="".join(c + "\n" for c in commands), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        timeout=LONG, env=env(way), cwd=cwd, text=True, errors="replace")
     return p.stdout, p.returncode
 
@@ -278,21 +278,11 @@ fn main() !alloc !fs !io !proc !thread !time {
 
 
 def deep_condition(tmp, way):
-    """The stack ends while a breakpoint is looked at, again and again and with a different part of it left."""
-    fields = ", ".join(f"f{i}: i64" for i in range(100))
-    (tmp / "far.sq").write_text(f"""struct Wide {{ {fields} }}
-
-fn down(n: i64, w: Wide) -> i64 {{
-    let next = w
-    next.f1 += n
-    down(n + 1, next) + next.f1
-}}
-
-fn main() !io {{ print(down(1, Wide {{ {", ".join(f"f{i}: 0" for i in range(100))} }})) }}
-""")
-    out, code = piped("far.sq", ["break down if n == -5", "run", "where", "print n > 1000", "continue"], way, tmp)
+    """The stack ends while a breakpoint is looked at. A small one, so that it does not take all day."""
+    (tmp / "far.sq").write_text("fn down(n: i64) -> i64 { down(n + 1) + 1 }\n\nfn main() !io { print(down(1)) }\n")
+    out, code = piped("far.sq", ["break down if n == -5", "run", "where", "print n > 1000", "continue"], way, tmp, ["sh", "-c", 'ulimit -s 1000; exec "$@"', "sh"])
     said = out.split("(squid) ")
-    assert code == 0 and "stack overflow" in said[2] and "> 0  down at far.sq:" in said[3] and "main at far.sq:9" in said[3] and said[4] == "print n > 1000\ntrue\n" and "ended: a fault" in said[5], out[-2000:]
+    assert code == 0 and "stack overflow" in said[2] and "> 0  down at far.sq:1" in said[3] and "main at far.sq:3" in said[3] and said[4] == "print n > 1000\ntrue\n" and "ended: a fault" in said[5], out[-2000:]
 
 
 # ---- threads: who is where is a matter of luck, so no session is written down
@@ -349,10 +339,11 @@ def threads(tmp, way):
 def a_thread_ends(tmp, way):
     """A step out of the end of a thread leaves nobody to stop, and the program goes on."""
     (tmp / "ends.sq").write_text('import "std/task"\n\nfn main() !alloc !io !thread {\n    let t = task.spawn(|| {\n        let a = 1\n        a + 1\n    })\n    print(t.join())\n'
-                                '    let other = task.spawn(|| {\n        let b = 3\n        b\n    })\n    print(other.join())\n}\n')
-    # Nor does the next one step because it has the memory of the last.
-    out, code = piped("ends.sq", ["break 6", "run", "next"], way, tmp)
-    assert code == 0 and out.endswith("(squid) next\n2\n3\nThe program has ended.\n(squid) \n"), out
+                                '    let sum = 0\n    for _ in 0..100 {\n        let other = task.spawn(|| {\n            let b = 3\n            b\n        })\n'
+                                '        sum += other.join()\n    }\n    print(sum)\n}\n')
+    # Nor does a later one step because it has the memory of the first.
+    out, code = piped("ends.sq", ["break 6", "run", "step"], way, tmp)
+    assert code == 0 and out.endswith("(squid) step\n2\n300\nThe program has ended.\n(squid) \n"), out
 
 
 DROPPING = """import "std/task"
