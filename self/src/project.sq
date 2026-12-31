@@ -18,7 +18,7 @@ pub const LIBS = [
     "mime", "msgpack", "native", "net", "noise", "ordered", "otel", "parquet", "path", "pdf", "png", "pool",
     "postgres", "proc", "proto", "rand", "ratelimit", "rational", "redis", "regex", "retry", "schedule",
     "schema", "semver", "sketch", "snappy", "sql", "sqlite", "sse", "stats", "svg", "syntax", "tar", "task",
-    "term", "term", "time", "toml", "totp", "trie", "tui", "unicode", "url", "uuid", "wav", "ws", "xml", "xz",
+    "term", "time", "toml", "totp", "trie", "tui", "unicode", "url", "uuid", "wav", "ws", "xml", "xz",
     "yaml", "zip", "zstd",
 ]
 
@@ -233,6 +233,13 @@ test "lock pins an address and revision" {
     p.read_lock("# comment\nfoo  url v1 abc\n")
     assert_eq(p.git_dir(manifest.Dep { name: "foo", git: .some("url"), rev: .some("v1") }), .some("/cache/git/foo-abc"))
     assert_eq(p.short(join("/work/src", "../lib.sq")), "lib.sq")
+}
+
+test "the list of the library names every module once, and all of them exist" {
+    for i, name in LIBS {
+        assert(!LIBS[i + 1..].contains(name))
+        assert(library.std(name + ".sq").is_some())
+    }
 }
 
 test "a standard module is loaded once, even through another module" {

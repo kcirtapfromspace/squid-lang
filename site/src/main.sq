@@ -156,11 +156,25 @@ fn live_water(root: str, exe: str) !alloc !fs !proc -> Result(str) {
     .ok(version)
 }
 
+/// The version that the installer fetches: the newest one in the changelog. The compiler that builds the site may be ahead of it.
+fn released(changes: str) !alloc -> Option(str) {
+    for line in changes.lines() {
+        if let .some(rest) = line.strip_prefix("## ") && let .some(cut) = rest.split_once(" (") && cut.before.contains(".") { return .some("squidc " + cut.before) }
+    }
+    .none
+}
+
+test "the page names the version that can be installed" {
+    assert_eq(released("# Changelog\n\n## Next\n\n- **x (y)**\n\n## 0.2.1 (2026-12-31)\n\n## 0.2.0 (2026-12-30)\n"), .some("squidc 0.2.1"))
+    assert_eq(released("## Next\n\n## v0 soon\n"), .none)
+}
+
 fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     let exe = env.get("SQUIDC") ?? root + "/../zig-out/bin/squidc"
     let site = Site { root, exe, frame: fs.read_text(root + "/templates/doc.html")? }
     let template = fs.read_text(root + "/templates/home.html")?
-    let version = compiler([exe, "version"])?
+    let changes = fs.read_text(root + "/../CHANGELOG.md")?
+    let version = released(changes).ok_or("the changelog names no release")?
     let out = root + "/out"
     if fs.exists(out) { fs.remove_all(out)? }
     fs.make_dir(out)?
@@ -187,7 +201,7 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     site.library(modules)?
     site.page("/examples/", samples.page(root)?, "Whole programs in Squid, with what they can do and what they print.")?
     fs.copy(root + "/record/mandelbrot.png", out + "/mandelbrot.png")?
-    site.page("/changes/", markdown.render(fs.read_text(root + "/../CHANGELOG.md")?), "What changed in Squid, version by version.")?
+    site.page("/changes/", markdown.render(changes), "What changed in Squid, version by version.")?
     fs.copy(root + "/../tools/install.sh", out + "/install.sh")?
     site.write("llms.txt", INTRO + "\n" + guide)?
     site.page("/404.html", markdown.render("# Page not found\n\n[Back to Squid](/)"), "Page not found.")?
