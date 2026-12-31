@@ -160,10 +160,10 @@ fn Lower.symbol(mut self, s: k.Symbol) !alloc -> ir.Target {
     }
 }
 
-/// The number of something in the runtime.
+/// The number of something in the runtime. `c:NAME` is a function in C that a package brings: no runner has it.
 fn Lower.outside(mut self, o: i64) !alloc -> i64 {
     let x = self.u.outside[o]
-    if x.foreign != "" { self.refuse("a function in C that a package brings") }
+    if x.foreign != "" { return self.named("c:" + x.foreign) }
     if x.own { self.refuse("the address of `${x.name}`, which each thread has for itself") }
     self.named(x.name)
 }
@@ -2209,9 +2209,16 @@ fn Lower.known(mut self, w: Way, o: i64, args: Vec(i64), to: i64) !alloc !panic 
             d
         }
         .around | .finish | .say => {
-            if self.result >= 0 || self.f.name != "main" { self.refuse("`${self.u.outside[o].name}` outside of `main`") }
+            if self.result >= 0 || self.f.name != "main" {
+                self.refuse("`${self.u.outside[o].name}` outside of `main`")
+                return self.dest(to, k.I64)
+            }
             if w == .finish { return self.value(args[0], to) }
             if w == .say {
+                if args.len() != 4 {
+                    self.refuse("another list of arguments than that of the error in `main`")
+                    return -1
+                }
                 // `fprintf(stderr, "error: %.*s\n", (int)len, ptr)`: a list of arguments that is open cannot be said.
                 let n = self.value(args[2], -1)
                 let p = self.value(args[3], -1)

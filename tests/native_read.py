@@ -191,6 +191,9 @@ def suite(name, jobs, random_args):
     if name == "threads":
         # A struct of 256 KB there: clang works on the copies of its bytes for minutes if it is to optimise them.
         env["SQUID_CFLAGS"] = "-O0"
+    if name in ("std", "fuzz") and os.environ.get("NATIVE_STEP") == "ir":
+        # Thousands of variables and blocks in one function, and the sanitizers on top.
+        env["SQUID_CFLAGS"] = "-O0"
     start = time.time()
     p = run(sys.executable, ROOT / "tests" / SUITES[name][0], *SUITES[name][1:], *(random_args if name in ("fuzz", "flow") else []), cwd=ROOT, env=env)
     lines = (p.stdout + p.stderr).strip().splitlines()
@@ -199,6 +202,235 @@ def suite(name, jobs, random_args):
         print("\n".join("    " + l for l in lines if not l.startswith("ok"))[:6000], flush=True)
     return p.returncode == 0
 
+
+# ---- programs in the C of `codegen.sq` that no Squid program would show so clearly
+
+ROWS_HEAD = """
+// types
+typedef struct { int8_t f0; } T1;
+typedef struct { uint8_t f0; int16_t f1; int32_t f2; } T2;
+typedef struct { int32_t f0; int32_t f1; int32_t f2; } T3;
+typedef struct { T2 f0; double f1; } T4;
+typedef struct { int64_t f0; SqStr f1; uint8_t f2; } T5;
+typedef struct { int32_t tag; union { struct { double p0; } v0; struct { int32_t p0; uint8_t p1; } v1; } u; } T6;
+typedef struct { uint8_t f0; uint8_t f1; uint8_t f2; } T7;
+typedef struct { int32_t f0; T2 f1; } T8;
+typedef struct { T7 f0; T7 f1; T7 f2; } T9;
+// constants and descriptions
+static const SqSite S0 = {"rows.sq:1:1", "row"};
+static const SqType D3 = { .size = sizeof(T3), .name = "T3", .kind = SQ_STRUCT };
+static const SqType D7 = { .size = sizeof(T7), .name = "T7", .kind = SQ_STRUCT };
+static const SqType D5 = { .size = sizeof(T5), .name = "T5", .kind = SQ_STRUCT };
+static int64_t c0;
+// functions
+static void say(int64_t);
+static void say_u(uint64_t);
+static void say_f(double);
+static void say_s(SqStr);
+static int64_t tick(int64_t *);
+static SQ_BY_VALUE int64_t spoil(T5, int64_t);
+static SQ_BY_VALUE int64_t passes_on(T5);
+static SQ_BY_VALUE T5 same(T5);
+static SQ_BY_VALUE T3 turn(T3, T7);
+static SQ_BY_VALUE T9 nine(T7, T9);
+static SQ_BY_VALUE T4 swap(T4, double);
+static void change(T5 *);
+// bodies
+static void say(int64_t x) { SqLine t1; t1.len = 0; t1.locked = false; sqx_line_i64(&t1, x); sqx_line_end(&t1); }
+static void say_u(uint64_t x) { SqLine t1; t1.len = 0; t1.locked = false; sqx_line_u64(&t1, x); sqx_line_end(&t1); }
+static void say_f(double x) { SqLine t1; t1.len = 0; t1.locked = false; sqx_line_f64(&t1, x); sqx_line_end(&t1); }
+static void say_s(SqStr x) { SqLine t1; t1.len = 0; t1.locked = false; sqx_line_str(&t1, x); sqx_line_end(&t1); }
+static int64_t tick(int64_t *n) { *n = sq_add_i64(*n, ((int64_t)1), &S0); return *n; }
+static SQ_BY_VALUE int64_t spoil(T5 x, int64_t n) { x.f0 = ((int64_t)99); x.f2 = ((uint8_t)7ULL); change(&x); if (n == ((int64_t)0)) { return x.f0; } return spoil(x, sq_sub_i64(n, ((int64_t)1), &S0)); }
+static SQ_BY_VALUE int64_t passes_on(T5 x) { int64_t t1 = spoil(x, ((int64_t)3)); return sq_add_i64(t1, x.f0, &S0); }
+static SQ_BY_VALUE T5 same(T5 x) { return x; }
+static SQ_BY_VALUE T3 turn(T3 x, T7 y) { return ((T3){ .f0 = x.f2, .f1 = x.f0, .f2 = (int32_t)y.f1 }); }
+static SQ_BY_VALUE T9 nine(T7 x, T9 y) { return ((T9){ .f0 = y.f2, .f1 = x, .f2 = y.f0 }); }
+static SQ_BY_VALUE T4 swap(T4 x, double y) { T4 t1 = x; t1.f1 = y; t1.f0.f1 = ((int16_t)-3LL); return t1; }
+static void change(T5 *x) { (*x).f0 = sq_add_i64((*x).f0, ((int64_t)1), &S0); }
+"""
+
+# Name, body, the traps that it is to end in ("" for none).
+ROWS = [
+    ("numbers at the ends of their types", """
+        int64_t a = INT64_MIN; int64_t b = ((int64_t)9223372036854775807); uint64_t c = ((uint64_t)18446744073709551615ULL);
+        int8_t d = ((int8_t)-128LL); uint8_t e = ((uint8_t)255ULL); uint32_t f = ((uint32_t)4294967295ULL);
+        say(a); say(b); say_u(c); say((int64_t)d); say((int64_t)e); say((int64_t)f);
+        say((int64_t)(int8_t)e); say((int64_t)(uint8_t)d); say((int64_t)(int32_t)f); say((int64_t)(uint16_t)a); say_u((uint64_t)d); say_u((uint64_t)(uint32_t)d);""", ""),
+    ("small numbers are added as `int`", """
+        uint8_t a = ((uint8_t)200ULL); uint8_t b = ((uint8_t)100ULL); int8_t c = ((int8_t)-1LL);
+        say((int64_t)(a + b)); say((int64_t)(uint8_t)(a + b)); say((int64_t)(a - b - b - b)); say((int64_t)~a); say((int64_t)(uint8_t)~a); say((int64_t)-a);
+        say((int64_t)(a > c)); say((int64_t)(a >> 3)); say((int64_t)(c >> 1)); say((int64_t)(uint8_t)(a << 1)); say((int64_t)(c * a));""", ""),
+    ("comparing with and without a sign", """
+        int64_t a = ((int64_t)-1LL); int64_t b = ((int64_t)1); uint64_t c = ((uint64_t)a); uint64_t d = ((uint64_t)b); uint32_t e = ((uint32_t)4294967295ULL); int32_t f = ((int32_t)-1LL);
+        say((int64_t)(a < b)); say((int64_t)(c < d)); say((int64_t)(c > d)); say((int64_t)((uint64_t)a >= (uint64_t)b)); say((int64_t)(e > ((uint32_t)1ULL))); say((int64_t)(f > ((int32_t)1)));
+        say((int64_t)(e == (uint32_t)f)); say((int64_t)((int64_t)e == (int64_t)f)); say((int64_t)(d <= c)); say((int64_t)(c >= c)); say((int64_t)(a >= b));""", ""),
+    ("floats that are no numbers", """
+        double a = ((0x0.0p0) / (0x0.0p0)); double b = (0x1.8p1);
+        say((int64_t)(a == a)); say((int64_t)(a != a)); say((int64_t)(a < b)); say((int64_t)(a >= b)); say((int64_t)(!(a < b))); say((int64_t)(b >= b)); say_f(-b); say_f((-(0x0.0p0))); say_f(b * b - b / ((double)((int64_t)7)));
+        if (a < b) { say(((int64_t)1)); } else { say(((int64_t)2)); }
+        if ((!(a >= b))) { say(((int64_t)3)); } else { say(((int64_t)4)); }
+        say_f((double)((uint64_t)18446744073709551615ULL)); say_f((double)INT64_MIN); say((int64_t)(0x1.8p1)); say_u((uint64_t)(0x1.0p63));""", ""),
+    ("the rest of a division", """
+        int64_t t1 = INT64_MIN; int8_t t2 = ((int8_t)-128LL); int64_t m = ((int64_t)-1LL); int8_t n = ((int8_t)-1LL);
+        say(sq_rem_i64(t1, m, &S0)); say((int64_t)sq_rem_i8(t2, n, &S0)); say(sq_rem_i64(((int64_t)-7LL), ((int64_t)3), &S0)); say(sq_div_i64(((int64_t)-7LL), ((int64_t)3), &S0)); say(sq_div_i64(((int64_t)-7LL), m, &S0));
+        say((int64_t)sq_div_u8(((uint8_t)255ULL), ((uint8_t)2ULL), &S0)); say_u(sq_rem_u64(((uint64_t)18446744073709551615ULL), ((uint64_t)10ULL), &S0)); say((int64_t)sq_neg_i8(((int8_t)127), &S0));""", ""),
+    ("shifts", """
+        int8_t a = ((int8_t)-64LL); uint8_t b = ((uint8_t)255ULL); uint64_t n = ((uint64_t)1ULL); uint64_t k = ((uint64_t)63ULL);
+        say((int64_t)sq_shl_i8(a, n, &S0)); say((int64_t)sq_shl_u8(b, n, &S0)); say((int64_t)sq_shr_i8(a, n, &S0)); say((int64_t)sq_shr_u8(b, n, &S0));
+        say_u(sq_shl_u64(((uint64_t)3ULL), k, &S0)); say(sq_shr_i64(INT64_MIN, k, &S0)); say(sq_shl_i64(((int64_t)-1LL), k, &S0));""", ""),
+    ("numbers to other types", """
+        say((int64_t)sq_to_i8_s(((int64_t)-128LL), &S0)); say((int64_t)sq_to_u8_s(((int64_t)255), &S0)); say(sq_to_i64_u(((uint64_t)9223372036854775807ULL), &S0)); say_u(sq_to_u64_s(((int64_t)5), &S0));
+        say((int64_t)sq_to_i8_f((-(0x1.01ccccccccccdp7)), &S0)); say((int64_t)sq_to_u8_f((0x1.fffffffffffffp7), &S0)); say(sq_to_i64_f((-(0x1.0p63)), &S0)); say_u(sq_to_u64_f((0x1.fffffffffffffp63), &S0)); say((int64_t)sq_to_u8_f((-(0x1.fffffffffffffp-1)), &S0)); say((int64_t)sq_to_i32_u(((uint64_t)2147483647ULL), &S0));""", ""),
+    *[(f"trap: {e}", f"say_u((uint64_t){e});", why) for e, why in [
+        ("sq_add_i8(((int8_t)127), ((int8_t)1), &S0)", "integer overflow"), ("sq_add_u8(((uint8_t)255ULL), ((uint8_t)1ULL), &S0)", "integer overflow"),
+        ("sq_sub_u64(((uint64_t)0ULL), ((uint64_t)1ULL), &S0)", "integer overflow"), ("sq_sub_u16(((uint16_t)0ULL), ((uint16_t)1ULL), &S0)", "integer overflow"),
+        ("sq_mul_i64(((int64_t)4294967296), ((int64_t)2147483648), &S0)", "integer overflow"), ("sq_mul_u64(((uint64_t)4294967296ULL), ((uint64_t)4294967296ULL), &S0)", "integer overflow"),
+        ("sq_mul_i32(((int32_t)65536), ((int32_t)32768), &S0)", "integer overflow"), ("sq_mul_u32(((uint32_t)65536ULL), ((uint32_t)65536ULL), &S0)", "integer overflow"),
+        ("sq_div_i8(((int8_t)-128LL), ((int8_t)-1LL), &S0)", "integer overflow"), ("sq_div_i64(INT64_MIN, ((int64_t)-1LL), &S0)", "integer overflow"),
+        ("sq_div_i64(((int64_t)1), ((int64_t)0), &S0)", "division by zero"), ("sq_rem_u8(((uint8_t)1ULL), ((uint8_t)0ULL), &S0)", "division by zero"),
+        ("sq_neg_i16(((int16_t)-32768LL), &S0)", "integer overflow"), ("sq_neg_i64(INT64_MIN, &S0)", "integer overflow"),
+        ("sq_shl_i64(((int64_t)1), (uint64_t)((int64_t)-1LL), &S0)", "shift out of range"), ("sq_shr_u8(((uint8_t)1ULL), ((uint64_t)8ULL), &S0)", "shift out of range"),
+        ("sq_shl_i8(((int8_t)64), ((uint64_t)1ULL), &S0)", "integer overflow"), ("sq_shl_i64(((int64_t)1), ((uint64_t)63ULL), &S0)", "integer overflow"),
+        ("sq_to_i8_s(((int64_t)128), &S0)", "i8"), ("sq_to_u32_s(((int64_t)-1LL), &S0)", "u32"), ("sq_to_u64_s(((int64_t)-1LL), &S0)", "u64"), ("sq_to_i64_u(((uint64_t)9223372036854775808ULL), &S0)", "i64"),
+        ("sq_to_i32_u(((uint64_t)2147483648ULL), &S0)", "i32"), ("sq_to_i64_f((0x1.0p63), &S0)", "i64"), ("sq_to_u8_f((-(0x1.0p0)), &S0)", "u8"), ("sq_to_i64_f((0x0.0p0) / (0x0.0p0), &S0)", "i64"), ("sq_to_i64_f((-(0x1.0000000000001p63)), &S0)", "i64"),
+    ]],
+    ("each side once, from left to right, and only if it is wanted", """
+        int64_t n = ((int64_t)0);
+        bool a = ((tick(&n) == ((int64_t)1)) && (tick(&n) == ((int64_t)5))) || (tick(&n) == ((int64_t)3)); say((int64_t)a); say(n);
+        bool b = ((tick(&n) == ((int64_t)4)) || (tick(&n) == ((int64_t)0))); say((int64_t)b); say(n);
+        int64_t t1 = (a ? tick(&n) : sq_div_i64(n, ((int64_t)0), &S0)); say(t1); say(n);
+        int64_t t2 = n; int64_t t3 = tick(&n); say(t2); say(t3); say(n);
+        bool c = false; c = (c || (tick(&n) == ((int64_t)7))); say((int64_t)c); if ((c && (!(tick(&n) == ((int64_t)8))))) { say(((int64_t)-1LL)); } say(n);""", ""),
+    ("what is left out of a struct is zero", """
+        T5 x = (T5){ .f2 = ((uint8_t)3ULL) }; say(x.f0); say(x.f1.len); say((int64_t)x.f2);
+        T2 y = (T2){ .f1 = ((int16_t)-2LL) }; say((int64_t)y.f0); say((int64_t)y.f1); say((int64_t)y.f2);
+        T6 z = (T6){ .tag = 1, .u.v1.p1 = ((uint8_t)9ULL) }; say((int64_t)z.tag); say((int64_t)z.u.v1.p0); say((int64_t)z.u.v1.p1);
+        T8 w = (T8){ .f1 = (T2){ .f2 = ((int32_t)5) } }; say((int64_t)w.f0); say((int64_t)w.f1.f0); say((int64_t)w.f1.f1); say((int64_t)w.f1.f2);""", ""),
+    ("a struct without a name has an address, for as long as the block around it", """
+        T3 *p = (&(T3){ .f1 = ((int32_t)4) }); (*p).f0 = ((int32_t)3); (*p).f1 = (*p).f1 + ((int32_t)1); say((int64_t)(*p).f0); say((int64_t)(*p).f1); say((int64_t)(*p).f2);
+        SqStr s = sq_str_concat_all(3, (SqStr[]){((SqStr){0, "one", 3}), ((SqStr){0, " two", 4}), ((SqStr){0, " three", 6})}); say_s(s); sq_str_drop(s);
+        for (int64_t i = 0; i < ((int64_t)3); i++) { T3 *q = (&(T3){ .f0 = ((int32_t)1) }); (*q).f1 = (*q).f1 + (*q).f0; say((int64_t)(*q).f1); }""", ""),
+    ("structs by value are the callee's own", """
+        T5 x = (T5){ .f0 = ((int64_t)5), .f1 = ((SqStr){0, "text", 4}), .f2 = ((uint8_t)1ULL) };
+        say(spoil(x, ((int64_t)2))); say(x.f0); say((int64_t)x.f2); say(passes_on(x)); say(x.f0); T5 y = same(x); change(&y); say(x.f0); say(y.f0); say_s(y.f1); x = same(y); say(x.f0); x = same(x); say(x.f0); change(&x); say(x.f0); say(y.f0);""", ""),
+    ("small structs in registers", """
+        T3 a = (T3){ .f0 = ((int32_t)-1LL), .f1 = ((int32_t)2), .f2 = ((int32_t)-3LL) }; T7 b = (T7){ .f0 = ((uint8_t)250ULL), .f1 = ((uint8_t)251ULL), .f2 = ((uint8_t)252ULL) };
+        a = turn(a, b); say((int64_t)a.f0); say((int64_t)a.f1); say((int64_t)a.f2);
+        T9 c = (T9){ .f0 = b, .f1 = (T7){ .f0 = ((uint8_t)1ULL) }, .f2 = (T7){ .f2 = ((uint8_t)2ULL) } }; c.f1.f1 = ((uint8_t)77ULL); c = nine(c.f1, c); c.f0.f0 = c.f2.f1; T7 d = c.f1; c.f2 = d;
+        say((int64_t)c.f0.f0); say((int64_t)c.f0.f1); say((int64_t)c.f0.f2); say((int64_t)c.f1.f0); say((int64_t)c.f1.f1); say((int64_t)c.f1.f2); say((int64_t)c.f2.f0); say((int64_t)c.f2.f1); say((int64_t)c.f2.f2);
+        T4 e = (T4){ .f0 = (T2){ .f0 = ((uint8_t)1ULL), .f1 = ((int16_t)2), .f2 = ((int32_t)-9LL) }, .f1 = (0x1.8p1) }; T4 f = swap(e, (-(0x1.0p-1))); say((int64_t)f.f0.f0); say((int64_t)f.f0.f1); say((int64_t)f.f0.f2); say_f(f.f1); say((int64_t)e.f0.f1); say_f(e.f1);
+        a = (T3){ .f0 = a.f1, .f1 = a.f0, .f2 = a.f0 }; say((int64_t)a.f0); say((int64_t)a.f1); say((int64_t)a.f2);
+        T8 g = (T8){0}; g.f1 = e.f0; g.f0 = ((int32_t)8); T2 h = g.f1; say((int64_t)g.f0); say((int64_t)h.f0); say((int64_t)h.f1); say((int64_t)h.f2); memset(&g, 0, sizeof g); say((int64_t)g.f1.f2); say((int64_t)h.f2);
+        T1 i = (T1){ .f0 = ((int8_t)-5LL) }; T1 j = i; j.f0 = ((int8_t)6); say((int64_t)i.f0); say((int64_t)j.f0);""", ""),
+    ("lists of elements of every size", """
+        SqVec * v = ((SqVec *)0); SqVec * w = ((SqVec *)0); SqVec * x = ((SqVec *)0); SqVec * y = ((SqVec *)0);
+        for (int64_t i = 0; i < ((int64_t)20); i++) {
+            T3 a = (T3){ .f0 = (int32_t)i, .f2 = (int32_t)-i }; sqx_Vec_push((&v), &a, &D3); T7 b = (T7){ .f1 = (uint8_t)i }; sqx_Vec_push((&w), &b, &D7);
+            uint16_t c = (uint16_t)(i * ((int64_t)1000)); sqx_Vec_push((&x), &c, &sq_t_u16); T5 d = (T5){ .f0 = i, .f1 = ((SqStr){0, "x", 1}) }; sqx_Vec_push((&y), &d, &D5);
+        }
+        int64_t n = sq_vec_len(v); say(n); int64_t t = ((int64_t)0);
+        for (int64_t i = 0; i < n; i++) {
+            if (i == ((int64_t)3)) { continue; }
+            t = sq_add_i64(t, (int64_t)(*(T3 *)sq_vec_at(v, i, sizeof(T3), &S0)).f2, &S0); t = sq_add_i64(t, (int64_t)(*(T7 *)sq_vec_at(w, i, sizeof(T7), &S0)).f1, &S0);
+            t = sq_add_i64(t, (int64_t)(*(uint16_t *)sq_vec_at(x, i, sizeof(uint16_t), &S0)), &S0); t = sq_add_i64(t, (*(T5 *)sq_vec_at(y, i, sizeof(T5), &S0)).f0, &S0);
+        }
+        say(t); SqVec * z = v; sq_retain((SqHdr *)z); (*(T3 *)sq_vec_mut(&z, ((int64_t)2), &D3, &S0)).f1 = ((int32_t)42); say((int64_t)((T3 *)v->data)[2].f1); say((int64_t)((T3 *)z->data)[2].f1);
+        void *data = sq_vec_data(z); bool mine = false; SqVec * u = z; sq_retain((SqHdr *)u); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)5), &D3, &S0)).f1 = ((int32_t)43); (*(T3 *)sq_seen_mut(&z, &data, &mine, n, ((int64_t)6), &D3, &S0)).f1 = ((int32_t)44);
+        say((int64_t)mine); say((int64_t)((T3 *)u->data)[5].f1); say((int64_t)((T3 *)z->data)[5].f1); say((int64_t)((T3 *)z->data)[6].f1);
+        sq_vec_drop(u, &D3); sq_vec_drop(z, &D3); sq_vec_drop(v, &D3); sq_vec_drop(w, &D7); sq_vec_drop(x, &sq_t_u16); sq_vec_drop(y, &D5); say(sq_vec_len(((SqVec *)0)));""", ""),
+    ("trap: an element that is not there", "SqVec * v = ((SqVec *)0); say((*(int64_t *)sq_vec_at(v, ((int64_t)0), sizeof(int64_t), &S0)));", "index 0"),
+    ("trap: an element before the first", "SqVec * v = ((SqVec *)0); int64_t a = ((int64_t)1); sqx_Vec_push((&v), &a, &sq_t_i64); say((*(int64_t *)sq_vec_at(v, ((int64_t)-1LL), sizeof(int64_t), &S0)));", "index -1"),
+    ("jumps, loops and cases", """
+        int64_t n = ((int64_t)0);
+        for (int64_t i = 0; i < ((int64_t)4); i++) { for (;;) { n = n + ((int64_t)1); if (n % ((int64_t)5) == ((int64_t)0)) break; if (n > ((int64_t)12)) { goto done; } } if (i == ((int64_t)1)) { continue; } say(n); }
+        done: ; say(n);
+        for (int64_t k = ((int64_t)-2LL); k < ((int64_t)3); k++) { switch (k) { case -2: { say(((int64_t)100)); } break; case 0: { say(((int64_t)200)); } break; case 1: { say(((int64_t)300)); } break; } }
+        T6 z = (T6){ .tag = 0, .u.v0.p0 = (0x1.0p0) }; if (z.tag == 0) { double q = z.u.v0.p0; z = (T6){ .tag = 1, .u.v1.p0 = (int32_t)q, .u.v1.p1 = ((uint8_t)200ULL) }; } say((int64_t)z.tag); say((int64_t)z.u.v1.p0); say((int64_t)z.u.v1.p1);""", ""),
+    ("counts of what is shared", """
+        SqStr s = sq_str_concat(((SqStr){0, "ab", 2}), ((SqStr){0, "cd", 2})); sq_str_retain(s); sq_str_retain(s); say((*s.buf).rc); sq_str_drop(s); say((*s.buf).rc); say((int64_t)sq_release(s.buf)); say((*s.buf).rc); say((int64_t)sq_str_eq(s, ((SqStr){0, "abcd", 4}))); say((int64_t)sq_str_eq(s, ((SqStr){0, "abcx", 4}))); say((int64_t)sq_str_eq(s, ((SqStr){0, "abc", 3}))); sq_str_drop(s);
+        sq_retain(((SqHdr *)0)); say((int64_t)sq_release(((SqHdr *)0))); sq_vec_drop(((SqVec *)0), &sq_t_i64);
+        sq_threads = true; SqStr t = sq_str_concat(((SqStr){0, "ab", 2}), ((SqStr){0, "cd", 2})); sq_str_retain(t); say((*t.buf).rc); say((int64_t)sq_release(t.buf)); say((*t.buf).rc); SqVec * v = ((SqVec *)0); int64_t a = ((int64_t)7); sqx_Vec_push((&v), &a, &sq_t_i64); SqVec * w = v; sq_retain((SqHdr *)w); sqx_Vec_push((&v), &a, &sq_t_i64); say(sq_vec_len(v)); say(sq_vec_len(w)); sq_vec_drop(v, &sq_t_i64); sq_vec_drop(w, &sq_t_i64); sq_str_drop(t); sq_threads = false;""", ""),
+]
+
+# What nobody writes today, and what the reader must not take for something else if somebody does.
+REFUSED = [
+    ("_Generic", "int64_t x = _Generic(1, int: 2, default: 3); say(x);"),
+    ("a statement as a value", "int64_t x = ({ int64_t y = ((int64_t)1); y; }); say(x);"),
+    ("volatile", "volatile int64_t x = ((int64_t)1); say(x);"),
+    ("atomics", "int64_t x = ((int64_t)1); __atomic_fetch_add(&x, 1, 5); say(x);"),
+    ("_Atomic", "_Atomic int64_t x = 1; say(x);"),
+    ("a function that nobody knows", "say(sq_unheard_of(((int64_t)1)));"),
+    ("inline assembly", '__asm__("nop");'),
+    ("a case that falls through", "switch (((int64_t)1)) { case 1: say(((int64_t)1)); case 2: say(((int64_t)2)); break; }"),
+    ("float", "float x = 1; say((int64_t)x);"),
+    ("a comma between values", "int64_t x = (say(((int64_t)1)), ((int64_t)2)); say(x);"),
+    ("a value that is set in a value", "int64_t x = ((int64_t)0); int64_t y = (x = ((int64_t)2)); say(y);"),
+    ("memcpy", "int64_t x = ((int64_t)0); int64_t y = ((int64_t)1); memcpy(&x, &y, sizeof x); say(x);"),
+    ("memset with something else than zero", "int64_t x; memset(&x, 1, sizeof x); say(x);"),
+    ("memset of another size", "T5 x; memset(&x, 0, sizeof(T3)); say(x.f0);"),
+    ("fewer arguments", "say();"),
+    ("a list of arguments that is open", 'fprintf(stderr, "%d", 1);'),
+]
+
+
+def frame(head, bodies, main):
+    """A whole program: the runtime of an empty one, then this."""
+    base = WORK / "empty.c"
+    if not base.exists():
+        source = WORK / "empty.sq"
+        source.write_text("fn main() {}\n")
+        p = run(REAL, "build", "--emit-c", source, "-o", base, env=dict(os.environ, SQUID_CACHE=str(WORK / "cache")))
+        if p.returncode: sys.exit(p.stderr)
+    text = base.read_text()
+    return text[: text.index("\n// types\n")] + head + bodies + "static void init_constants(void) {\n}\n\n" + (
+        "int main(int argc, char **argv) {\n    sq_confine();\n    sq_start(argc, argv);\n    init_constants();\n    sq_leaks_from_here();\n" + main + "    return sq_finish(0);\n}\n"
+        "const uint32_t sq_may = 0;\nconst SqTraceName sq_trace_names[] = {\n    {0, 0}\n};\n")
+
+
+def three_ways(name, text, folder):
+    """What the C itself does, and what it does after each way: a list of what differs, and what it printed."""
+    folder = pathlib.Path(folder)
+    c = folder / f"{name}.c"
+    c.write_text(text)
+    outs = []
+    for step in (None, "k", "ir"):
+        source, bin_ = c, folder / f"{name}-{step}"
+        if step:
+            source = folder / f"{name}-{step}.c"
+            p = run(TOOL, step, c, source)
+            if p.returncode: return [f"{name}: {step}: {p.stdout.strip()} {p.stderr.strip()[:1500]}"], ""
+        flags = ["-DSQ_DEV", "-DSQ_LEAKS", "-DSQ_UNCONFINED", "-g", "-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-sanitize-recover=all"]
+        p = run("cc", *FLAGS, *flags, "-ftrivial-auto-var-init=pattern" if step else "-DSQ_AS_IT_IS", "-o", bin_, source, "-lm")
+        if p.returncode: return [f"{name}: {step or 'as it is'}: cc: {p.stderr[:1500]}"], ""
+        p = run(bin_)
+        outs.append(f"{p.stdout}exit {p.returncode}\n" + "".join(l + "\n" for l in p.stderr.splitlines() if not l.startswith("  ")))
+    wrong = [f"{name}: {step}\n--- as it is\n{outs[0][-1500:]}\n--- after it\n{o[-1500:]}" for step, o in (("k", outs[1]), ("ir", outs[2])) if o != outs[0]]
+    return wrong, outs[0]
+
+
+def rows(jobs):
+    """The rows above: the same as the C itself, the trap that is due, and a refusal where one is due."""
+    bad = []
+    with tempfile.TemporaryDirectory(dir=WORK / "tmp") as folder, cf.ThreadPoolExecutor(jobs) as pool:
+        def one(i):
+            name, body, why = ROWS[i]
+            wrong, said = three_ways(f"row{i}", frame(ROWS_HEAD, f"static void row(void) {{\n{body}\n}}\n", "    row();\n"), folder)
+            last = said.splitlines()[-1:] or [""]
+            if not wrong and (why not in last[0] if why else "exit 0" != last[0]): wrong = [f"it should end with {why or 'nothing'}: {said[-300:]}"]
+            return [f"{name}: {w}" for w in wrong]
+
+        def refused(i):
+            name, body = REFUSED[i]
+            c = pathlib.Path(folder) / f"no{i}.c"
+            c.write_text(frame(ROWS_HEAD, f"static void row(void) {{\n{body}\n}}\n", "    row();\n"))
+            p = [run(TOOL, step, c, "/dev/null") for step in ("k", "ir")]
+            # An open list of arguments is known to the tree, for the printer; no machine code is made of it.
+            return [] if p[1].returncode in (8, 9) and (p[0].returncode == 9 or "open" in name) else [f"not refused: {name}: {p[0].stdout}{p[0].stderr}{p[1].stderr}"]
+        for r in [*pool.map(one, range(len(ROWS))), *pool.map(refused, range(len(REFUSED)))]: bad += r
+    print(f"{'FAIL' if bad else 'ok  '} rows: {len(ROWS)} programs in C of the kind that codegen writes, {len(REFUSED)} that must be refused, {len(bad)} bad")
+    print("\n".join("    " + b.replace("\n", "\n    ") for b in bad[:8]), end="\n" if bad else "")
+    return not bad
 
 def summary(start):
     """How many functions went through, and why others did not."""
@@ -236,7 +468,9 @@ def main():
         shim.chmod(0o755)
     LOG.touch()
     start = len(LOG.read_text().splitlines())
-    good = [suite(name, o.jobs, [o.count, o.seed]) for name in (o.parts or ["run", "std", "docs", "fuzz", "flow"])]
+    (WORK / "tmp").mkdir(parents=True, exist_ok=True)
+    own = {"rows": lambda: rows(o.jobs)}
+    good = [own[name]() if name in own else suite(name, o.jobs, [o.count, o.seed]) for name in (o.parts or ["rows", "run", "std", "docs", "fuzz", "flow"])]
     good.append(summary(start))
     sys.exit(not all(good))
 

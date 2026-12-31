@@ -420,17 +420,21 @@ pub fn text(m: ir.Module, may: i64) !alloc -> str {
     for i, d in m.data { t.data(i, d) }
     for i, f in m.funcs { t.func(i, f) }
     let types = ""
+    for x in m.imports { if let .some(name) = x.strip_prefix("c:") { types += "extern void x_${name}(void) __asm__(SQ_SYMBOL(${name}));\n" } }
     for n in t.big { types += "typedef struct { _Alignas(8) uint8_t b[${n}]; } M${n};\n" }
     let tests = m.imports.any(|x| x == "sq_run_tests")
     let end = if tests { "return (int)F${m.main}();" } else { "sq_leaks_from_here(); int64_t r = F${m.main}(); return sq_finish(r >= 0 && r <= 255 ? (int)r : 255);" }
     t.out += "int main(int argc, char **argv) { ${if tests { "" } else { "sq_confine(); " }}sq_start(argc, argv); F${m.init}(); ${end} }\n"
     t.out += "const uint32_t sq_may = ${may};\nconst SqTraceName sq_trace_names[] = {\n"
-    for i, f in m.funcs { if f.name != "" { t.out += "    {\"F${i}\", \"${f.name}\"},\n" } }
+    for i, f in m.funcs { if f.name != "" { t.out += "    {\"F${i}\", \"${f.name.replace("\\", "\\\\").replace("\"", "\\\"")}\"},\n" } }
     "\n// types\n" + MORE + PRELUDE + types + t.out + "    {0, 0}\n};\n"
 }
 
 const PRELUDE = """
     typedef uint64_t W;
+    typedef uint16_t U16 __attribute__((aligned(1)));
+    typedef uint32_t U32 __attribute__((aligned(1)));
+    typedef uint64_t U64 __attribute__((aligned(1)));
     typedef struct { W a, b; } P;
     static inline double k_real(W x) { double d; memcpy(&d, &x, 8); return d; }
     // The C compiler may not see that what is called calls its arguments pointers and not numbers.
@@ -448,6 +452,9 @@ fn Text.memory(mut self, n: i64) !alloc -> str {
     if !self.big.contains(n) { self.big.push(n) }
     "M${n}"
 }
+
+/// Structs are copied word by word, wherever they lie. Only those pieces have no sign.
+fn c_at(m: ir.Mem) -> str { match m { .u16 => "U16", .u32 => "U32", .u64 => "U64", _ => c_mem(m) } }
 
 fn c_mem(m: ir.Mem) -> str {
     match m { .i8 => "int8_t", .i16 => "int16_t", .i32 => "int32_t", .i64 => "int64_t", .u8 => "uint8_t", .u16 => "uint16_t", .u32 => "uint32_t", .u64 => "uint64_t", .f64 => "double" }
@@ -516,7 +523,7 @@ fn Text.bytes(mut self, bytes: Vec(u8), from: i64, to: i64) !alloc {
 }
 
 fn Text.symbol(self, t: ir.Target) !alloc -> str {
-    match t { .func(i) => "&F${i}", .data(i) => "&D${i}", .runtime(i) => "&${self.m.imports[i]}" }
+    match t { .func(i) => "&F${i}", .data(i) => "&D${i}", .runtime(i) => "&" + self.m.imports[i].replace("c:", "x_") }
 }
 
 fn Text.func(mut self, i: i64, f: ir.Func) !alloc {
@@ -570,8 +577,8 @@ fn Text.inst(mut self, i: ir.Inst) !alloc {
             self.out += "r${d} = (W)(s${s} + ${at})"
         }
         .address(d, t, at) => { self.out += "r${d} = (W)${self.symbol(t)} + ${at}" }
-        .load(d, a, at, m) => { self.out += "r${d} = ${wide(m, "*(${c_mem(m)} *)(r${a} + ${at})")}" }
-        .store(a, at, b, m) => { self.out += "*(${c_mem(m)} *)(r${a} + ${at}) = (${c_mem(m)})r${b}" }
+        .load(d, a, at, m) => { self.out += "r${d} = ${wide(m, "*(${c_at(m)} *)(r${a} + ${at})")}" }
+        .store(a, at, b, m) => { self.out += "*(${c_at(m)} *)(r${a} + ${at}) = (${c_mem(m)})r${b}" }
         .copy(a, b, n) => { self.out += "memmove((void *)r${a}, (void *)r${b}, ${n})" }
         .zero(a, n) => { self.out += "memset((void *)r${a}, 0, ${n})" }
         .op(o, d, a, b) => {

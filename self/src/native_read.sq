@@ -1419,6 +1419,12 @@ fn Reader.address(mut self, n: i64) !alloc -> i64 {
             return p
         }
         .func(_) | .outside_func(_) => return n
+        // `&(T){...}`
+        .build(_, _) => {
+            let place = self.node(self.ty_of(n), .hold(n))
+            let to = self.pointer(self.ty_of(n))
+            return self.node(to, .address(place))
+        }
         _ => {}
     }
     if !self.f.nodes[n].kind.is_place() { return self.refuse("the address of a value") }
@@ -2212,7 +2218,12 @@ fn Reader.declare(mut self, mut out: Vec(Stmt)) !alloc !panic {
             out.push(.begin(l))
             if self.skip('=') {
                 let v = 0
-                if self.kind() == '{' { v = self.build(ty) } else {
+                if self.kind() == '{' && self.u.is_wide(ty) { v = self.build(ty) } else if self.skip('{') {
+                    // `T *x = {0}`
+                    let x = self.expression()
+                    v = self.convert(x, ty)
+                    self.want('}')
+                } else {
                     let x = self.expression()
                     v = self.convert(x, ty)
                 }
