@@ -1,5 +1,5 @@
-// Tries what runs live on the front page in real browsers, with Playwright: the water, the editor, the race and the shoal.
-//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit editor race shoal slow]     AT=http://127.0.0.1:4173 for another address
+// Tries what runs live on the front page in real browsers, with Playwright: the water, the editor, the race, the shoal, the colony and the threads.
+//   NODE_PATH=... node site/tests/browser.cjs [desktop phone without webkit editor race shoal colony threads slow]     AT=http://127.0.0.1:4173 for another address
 const { chromium, webkit } = require('playwright-core')
 const at = process.env.AT || 'http://127.0.0.1:4173'
 const want = (what, ok, more = '') => { console.log(ok ? 'ok  ' : 'FAIL', what, more); if (!ok) process.exitCode = 1 }
@@ -134,6 +134,33 @@ const runs = {
     }
     const lost = await open([1440, 900]); await lost.page.route('**/shoal.wasm', r => r.abort()); await visit(lost.page, 400); await lost.page.evaluate(() => scrollTo({ top: document.querySelector('#install').offsetTop, behavior: 'instant' })); await lost.page.waitForTimeout(900)
     want('the module does not come: the drawn shoal', await lost.page.locator('img.shoal').isVisible() && !await lost.page.locator('canvas.shoal').count()); await lost.browser.close()
+  },
+  async colony() {
+    for (const kind of [chromium, webkit]) {
+      const { browser, page, bad, got } = await open([1440, 900], {}, kind), who = kind === chromium ? '' : 'WebKit: ', ran = async () => (await page.locator('.ran').innerText()).replace(/\s+/g, ' ')
+      await page.goto(at + '/tour/', { waitUntil: 'commit' }); await page.waitForSelector('.division.alive'); await page.locator('.division').scrollIntoViewIfNeeded(); const box = await page.locator('.division canvas').boundingBox(), press = (x, y) => page.mouse.click(box.x + box.width * x, box.y + box.height * y)
+      want(who + 'one list, two names', /^let b = a One list/.test(await ran()) && await page.locator('.join').isDisabled()); await press(.01, .5); want(who + 'beside the colony nothing is written', /^let b = a One list/.test(await ran()))
+      await press(.5, .4); want(who + 'the first write goes to b, and it divides', /b\[\d+\] = \.teal Two lists/.test(await ran())); await page.waitForTimeout(2600); await press(.24, .5); want(who + 'a can be written to', /a\[\d+\] = \.teal Two lists/.test(await ran()))
+      await page.locator('.join').click(); want(who + 'and they are one again', /b = a One list/.test(await ran())); await page.locator('.some').focus(); await page.keyboard.press('Enter'); want(who + 'it works with the keyboard', /b\[\d+\] = \.\w+ Two lists/.test(await ran()))
+      want(who + 'the film is not fetched', !got.some(x => /divi(sion|ded)\.svg/.test(x))); want(who + 'no errors', !bad.length, bad.join(' | ').slice(0, 300)); await browser.close()
+    }
+    const lost = await open([1440, 900]); await lost.page.route('**/colony.wasm', r => r.abort()); await lost.page.goto(at + '/tour/', { waitUntil: 'commit' }); await lost.page.waitForTimeout(900)
+    want('the module does not come: the film', await lost.page.locator('.division img').isVisible() && !await lost.page.locator('.hands').isVisible()); await lost.browser.close()
+    const calm = await open([1440, 900], { reducedMotion: 'reduce' }); await calm.page.goto(at + '/tour/', { waitUntil: 'commit' }); await calm.page.locator('.paintings').scrollIntoViewIfNeeded(); await calm.page.waitForTimeout(900)
+    want('less motion: the drawings', await calm.page.locator('.division img').isVisible() && await calm.page.locator('.paintings img').count() === 3 && !calm.got.some(x => /\.wasm/.test(x) && !/water/.test(x)), calm.got.filter(x => /wasm/.test(x)).join(' ')); await calm.browser.close()
+  },
+  async threads() {
+    for (const kind of [chromium, webkit]) {
+      const { browser, page, bad, got } = await open([1440, 900], {}, kind), who = kind === chromium ? '' : 'WebKit: ', ready = () => page.waitForFunction(() => { const r = document.querySelector('.repaint'); return !r.hidden && !r.disabled }, null, { timeout: 40000 })
+      await page.goto(at + '/tour/', { waitUntil: 'commit' }); await page.waitForTimeout(500); want(who + 'nothing is painted before somebody comes', !got.some(x => /painter/.test(x)))
+      await page.locator('.paintings').scrollIntoViewIfNeeded(); await page.locator('#threads .pair').scrollIntoViewIfNeeded(); await ready()
+      const cells = await page.locator('.paintings svg').evaluateAll(all => all.map(s => s.querySelectorAll('path').length)), told = (await page.locator('.paintings figcaption').allInnerTexts()).map(x => x.replace(/\s+/g, ' ')), took = told.map(parseFloat)
+      want(who + 'three whole pictures', cells.join() === '1344,1344,1344', cells.join()); want(who + 'more threads take less time', took[0] > took[1] && took[1] > took[2] * .9, told.join(' | '))
+      await page.locator('.repaint').click(); await page.waitForTimeout(300); want(who + 'it paints again', await page.locator('.repaint').isDisabled() && await page.locator('.paintings svg').nth(2).locator('path').count() === 0); await ready()
+      want(who + 'no errors', !bad.length && !got.some(x => /threads-\d+\.svg/.test(x)), bad.join(' | ').slice(0, 300)); await browser.close()
+    }
+    const lost = await open([1440, 900]); await lost.page.route('**/hand.js', r => r.abort()); await lost.page.goto(at + '/tour/', { waitUntil: 'commit' }); await lost.page.locator('.paintings').scrollIntoViewIfNeeded(); await lost.page.locator('#threads .pair').scrollIntoViewIfNeeded(); await lost.page.waitForTimeout(1200)
+    want('the threads do not come: the recorded runs', await lost.page.locator('.paintings img').count() === 3 && /12\.6 s/.test(await lost.page.locator('.paintings').innerText()) && await lost.page.locator('.was').isVisible()); await lost.browser.close()
   },
   async slow() {
     const { browser, page } = await open([1440, 900], {}, chromium, []); await visit(page); const t = Date.now(); let s, fast = 0

@@ -1,0 +1,344 @@
+//! "A copy is a copy", live on the tour: `squidc build --target web`. The colony is a list of colours under two names. The first write to
+//! `b` makes the list divide, and so does the picture. After that both can be written to, and neither sees what happens to the other.
+import "std/html"
+import "std/math"
+import "std/task"
+import "./space"
+import "./webgl"
+
+const TICK: f64 = 0.016666666666666666
+const CELLS = 620
+const SIZE: f64 = 176.0
+/// The picture is this large, and all places are in its measure. Divided, the two halves are `APART` from the middle.
+const WIDE: f64 = 832.0
+const TALL: f64 = 384.0
+const APART: f64 = 214.0
+
+enum Colour { red, pearl, ink, teal }
+
+/// What moves of a cell: how far it is from its place, and how much it swells.
+struct Cell { off: space.V, v: space.V, swell: f64 = 0.0 }
+
+struct Wave { at: space.V, right: bool, age: f64 = 0.0 }
+
+struct Kit { cells: webgl.Program }
+
+struct Colony {
+    a: Vec(Colour) = [], b: Vec(Colour) = [], first: Vec(Colour) = []
+    /// Both names still mean the same list.
+    one: bool = true
+    /// From 0, together, to 1, divided; and how much of a waist there is on the way.
+    open: f64 = 0.0, waist: f64 = 0.0
+    left: Vec(Cell) = [], right: Vec(Cell) = []
+    /// Where the cells make room for one that somebody has written to.
+    room_a: Vec(space.V) = [], room_b: Vec(space.V) = []
+    waves: Vec(Wave) = [], ran: Vec(str) = [], picks: i64 = 0
+    hand: space.V = space.V { x: -9000.0, y: 0.0 }
+    gl: webgl.Gl = webgl.Gl {}, kit: Option(Kit) = .none
+    wide: f64 = 0.0, w: i64 = 0, h: i64 = 0, time: f64 = 0.0, before: f64 = -1.0, late: f64 = 0.0
+}
+
+const LIVE: task.Mutex(Colony) = task.Mutex.new(Colony {})
+
+/// The place of a cell in its colony: a sunflower.
+fn home(k: i64) -> space.V {
+    let a = k.to_f64() * 2.399963229728653
+    let far = SIZE * ((k.to_f64() + 0.5) / CELLS.to_f64()).sqrt()
+    space.V { x: far * a.cos(), y: far * a.sin() }
+}
+
+fn colour(k: i64) -> Colour {
+    let pick = space.scatter(k + 40)
+    if pick < 0.5 { .red } else if pick < 0.76 { .pearl } else { .ink }
+}
+
+fn Colony.start(mut self: Colony) !alloc {
+    if !self.a.is_empty() { return }
+    let still = Cell { off: space.V { x: 0.0, y: 0.0 }, v: space.V { x: 0.0, y: 0.0 } }
+    for k in 0..CELLS { self.a.push(colour(k)) }
+    self.first = self.a
+    self.left = Vec.filled(CELLS, still)
+    self.right = self.left
+    self.room_a = Vec.filled(CELLS, still.off)
+    self.room_b = self.room_a
+    self.b = self.a
+    self.ran = ["let b = a"]
+}
+
+/// Where a cell is seen. The far end of each half goes a little ahead, and the middle grows thin before it gives way.
+fn Colony.place(self, right: bool, k: i64) -> space.V {
+    let side = if right { 1.0 } else { -1.0 }
+    let p = home(k).plus(if right { self.room_b[k].plus(self.right[k].off) } else { self.room_a[k].plus(self.left[k].off) })
+    let late = 0.5 - 0.5 * p.x * side / SIZE
+    let x = p.x + side * APART * space.smooth(0.135 * late, 0.81 + 0.162 * late, self.open)
+    let thin = (-(x / 84.0).pow(2.0)).exp() * self.waist
+    space.V { x: WIDE / 2.0 + x, y: TALL / 2.0 + p.y * (1.0 - 0.72 * thin) }
+}
+
+/// The cells around one that stands out give way to it.
+fn room(now: Vec(Colour), first: Vec(Colour)) !alloc -> Vec(space.V) {
+    let out = Vec.filled(CELLS, space.V { x: 0.0, y: 0.0 })
+    for w in 0..CELLS {
+        if now[w] == first[w] { continue }
+        for k in 0..CELLS {
+            if k == w { continue }
+            let way = home(k).minus(home(w))
+            let far = way.length()
+            if far < 30.0 { out[k] = out[k].plus(way.times((30.0 - far) * 0.42 / far)) }
+        }
+    }
+    out.map(|p| if p.length() > 9.0 { p.times(9.0 / p.length()) } else { p })
+}
+
+/// What a cell becomes that somebody writes to.
+fn after(now: Colour, first: Colour) -> Colour {
+    if now == first { return .teal }
+    match now { .teal => .red, .red => .pearl, .pearl => .ink, .ink => .teal }
+}
+
+/// This is the real thing: `a` and `b` are lists, and one of them is written to.
+fn Colony.write(mut self: Colony, right: bool, k: i64) !alloc {
+    let new = after(if right { self.b[k] } else { self.a[k] }, self.first[k])
+    if right {
+        self.b[k] = new
+        self.right[k].swell = 1.0
+        self.room_b = room(self.b, self.first)
+    } else {
+        self.a[k] = new
+        self.left[k].swell = 1.0
+        self.room_a = room(self.a, self.first)
+    }
+    self.one = false
+    if self.waves.len() < 8 { self.waves.push(Wave { at: home(k), right }) }
+    self.ran.push("${if right { "b" } else { "a" }}[${k}] = ${new}")
+}
+
+/// Somebody presses at this place. `b` is written to as long as both names are in the same place.
+pub fn press(x: f64, y: f64) !alloc !thread -> bool {
+    LIVE.with(|mut s| {
+        s.start()
+        if s.wide <= 0.0 { return false }
+        let hand = space.V { x: x * WIDE / s.wide, y: y * WIDE / s.wide }
+        let near = 22.0
+        let found = -1
+        let half = true
+        for right in [true, false] {
+            if s.one && !right { continue }
+            for k in 0..CELLS {
+                let far = s.place(right, k).minus(hand).length()
+                if far < near {
+                    near = far
+                    found = k
+                    half = right
+                }
+            }
+        }
+        if found >= 0 { s.write(half, found) }
+        found >= 0
+    })
+}
+
+/// The same for those who have no pointer: some cell of `b`.
+pub fn some() !alloc !thread {
+    LIVE.with(|mut s| {
+        s.start()
+        s.picks += 1
+        s.write(true, (space.scatter(s.picks * 7 + 3) * 380.0).to_i64())
+    })
+}
+
+/// `b = a`: what was in `b` is gone, and both names mean one list again.
+pub fn join() !alloc !thread {
+    LIVE.with(|mut s| {
+        s.start()
+        if s.one { return }
+        s.b = s.a
+        s.room_b = s.room_a
+        s.one = true
+        s.ran.push("b = a")
+    })
+}
+
+/// Where the pointer is, or that it has left.
+pub fn point(there: bool, x: f64, y: f64) !thread !alloc {
+    LIVE.with(|mut s| { s.hand = if there && s.wide > 0.0 { space.V { x: x * WIDE / s.wide, y: y * WIDE / s.wide } } else { space.V { x: -9000.0, y: 0.0 } } })
+}
+
+/// Whether there are two lists now.
+pub fn divided() !thread -> bool { LIVE.with(|mut s| !s.one) }
+
+/// The last statements that ran, as a page.
+pub fn ran() !alloc !thread -> str {
+    LIVE.with(|mut s| {
+        s.start()
+        let from = max(0, s.ran.len() - 5)
+        let lines = s.ran[from..].map(|line| "<b>${html.escape(line)}</b>").join("\n")
+        let state = if s.one { "One list in memory, under two names." } else { "Two lists in memory. Neither knows of the other." }
+        "<pre>${lines}</pre><p>${state}</p>"
+    })
+}
+
+fn Colony.tick(mut self: Colony) !alloc {
+    self.time += TICK
+    let goal = if self.one { 0.0 } else { 1.0 }
+    self.open += space.clamp(goal - self.open, -TICK / 1.5, TICK / 2.3)
+    // Coming together again they do not grow thin.
+    let thin = if self.one { 0.0 } else { space.smooth(0.05, 0.43, self.open) * (1.0 - space.smooth(0.49, 0.97, self.open)) }
+    self.waist += (thin - self.waist) * 0.25
+    let waves = self.waves
+    let hand = self.hand
+    for right in [false, true] {
+        let cells = if right { self.right } else { self.left }
+        for k, old in cells {
+            let c = old
+            let seen = self.place(right, k)
+            for w in waves {
+                if w.right != right { continue }
+                let way = home(k).minus(w.at)
+                let far = way.length()
+                if far > 1.0 && (far - w.age * 460.0).abs() < 14.0 { c.v = c.v.plus(way.times(64.0 * (-far / 120.0).exp() / far)) }
+            }
+            c.v = c.v.times(0.90).plus(c.off.times(-TICK * 150.0))
+            c.off = c.off.plus(c.v.times(TICK))
+            let near = (-(seen.minus(hand).length() / 30.0).pow(2.0)).exp() * 0.5
+            c.swell += (near - c.swell) * if near > c.swell { 0.3 } else { 0.07 }
+            cells[k] = c
+        }
+        if right { self.right = cells } else { self.left = cells }
+    }
+    self.waves = waves.map(|w| Wave { at: w.at, right: w.right, age: w.age + TICK }).filter(|w| w.age < 1.0)
+}
+
+// ---- drawing
+
+const HEAD = "precision highp float;precision highp int;\nuniform vec4 u[1];\n"
+
+/// `a` is the place, the size, and the colour; 4 more for one that stands out.
+fn corner() !alloc -> str {
+    HEAD + """
+    in vec4 a;
+    flat out vec2 v;
+    void main(){
+      v=vec2(a.w,a.z/16.*u[0].z);
+      gl_PointSize=v.y+2.;
+      gl_Position=vec4(a.xy/16./u[0].xy*vec2(2.,-2.)+vec2(-1.,1.),0.,1.);
+    }
+    """
+}
+fn inside() !alloc -> str {
+    HEAD + """
+    flat in vec2 v;
+    out vec4 o;
+    vec3 colour(float k){return k<.5?vec3(195.,23.,79.):k<1.5?vec3(246.,248.,246.):k<2.5?vec3(36.,18.,58.):vec3(31.,165.,154.);}
+    void main(){
+      float r=length(gl_PointCoord-.5)*(v.y+2.),edge=v.y*.5;
+      vec3 c=colour(mod(v.x,4.));
+      if(v.x>3.5)c=mix(c,vec3(36.,18.,58.),clamp(r-edge*.74+.5,0.,1.));
+      float a=clamp(edge-r+.5,0.,1.);
+      o=vec4(c/255.*a,a);
+    }
+    """
+}
+
+fn build(mut gl: webgl.Gl) !alloc -> Kit {
+    let cells = gl.program(corner(), inside(), [])
+    let buffer = gl.make("createBuffer", "")
+    gl.call("bindBuffer", "${webgl.CORNERS},${buffer.js()}")
+    gl.call("enableVertexAttribArray", "0")
+    gl.call("vertexAttribPointer", "0,4,${webgl.SHORT},false,8,0")
+    gl.call("enable", "3042")
+    gl.call("blendFunc", "1,771")
+    gl.call("clearColor", "0,0,0,0")
+    Kit { cells }
+}
+
+/// Four numbers for every cell, those that stand out last.
+fn Colony.sheet(self) !alloc -> Vec(i64) {
+    let plain: Vec(i64) = []
+    let special: Vec(i64) = []
+    for right in [false, true] {
+        // As long as the two lie on each other, one is enough.
+        if !right && self.one && self.open <= 0.0 { continue }
+        for k in 0..CELLS {
+            let now = if right { self.b[k] } else { self.a[k] }
+            let swell = if right { self.right[k].swell } else { self.left[k].swell }
+            let breath = 0.5 - 0.5 * (math.TAU * (self.time + (k / 3 % 4).to_f64() * 0.9) / 7.0).cos()
+            let out = now != self.first[k]
+            let size = if out { 25.0 + 2.0 * breath + 12.0 * swell } else { 6.0 + 5.5 * breath + 9.0 * swell }
+            let p = self.place(right, k)
+            let paint = match now { .red => 0, .pearl => 1, .ink => 2, .teal => 3 }
+            let four = [(p.x * 16.0).round().to_i64(), (p.y * 16.0).round().to_i64(), (size * 16.0).round().to_i64(), paint + if out { 4 } else { 0 }]
+            if out { special.extend(four) } else { plain.extend(four) }
+        }
+    }
+    plain.extend(special)
+    plain
+}
+
+fn Colony.draw(mut self: Colony, kit: Kit) !alloc {
+    let sheet = self.sheet()
+    self.gl.frame(.none, self.w, self.h)
+    self.gl.call("clear", "16384")
+    for n in sheet { self.gl.short(n) }
+    self.gl.call("bufferData", "${webgl.CORNERS},${self.gl.since(0, "b")},35040")
+    self.gl.run(kit.cells, [WIDE, TALL, self.w.to_f64() / WIDE, 0.0])
+    self.gl.call("drawArrays", "${webgl.POINTS},0,${sheet.len() / 4}")
+}
+
+/// The next picture, `now` milliseconds after some beginning, in a window so wide and with so many points for one of the page.
+pub fn frame(now: f64, wide: f64, tall: f64, dense: f64) !alloc !thread -> Vec(u8) {
+    LIVE.with(|mut s| {
+        s.start()
+        if !(wide >= 1.0 && tall >= 1.0 && dense > 0.0) { return s.gl.take() }
+        let first = s.kit.is_none()
+        if first { s.kit = .some(build(mut s.gl)) }
+        let .some(kit) = s.kit else { return s.gl.take() }
+        let gone = if s.before < 0.0 { TICK } else { (now - s.before) / 1000.0 }
+        s.before = now
+        let w = (wide * min(dense, 2.0)).round().to_i64()
+        let changed = first || w != s.w || wide != s.wide
+        if changed {
+            s.wide = wide
+            s.w = w
+            s.h = (wide * TALL / WIDE * min(dense, 2.0)).round().to_i64()
+            s.gl.call("size", "${s.w},${s.h}")
+        }
+        s.late = min(s.late + max(0.0, gone), 5.0 * TICK)
+        let steps = (s.late / TICK + 0.25).floor().to_i64()
+        s.late -= steps.to_f64() * TICK
+        for _ in 0..steps { s.tick() }
+        if steps > 0 || changed { s.draw(kit) }
+        s.gl.take()
+    })
+}
+
+test "each name keeps its own list" {
+    let s = Colony {}
+    s.start()
+    let before = s.a
+    s.write(true, 217)
+    assert(s.a == before && s.b[217] == .teal && !s.one)
+    s.write(false, 3)
+    assert(s.a[3] == .teal && s.b[3] == before[3])
+    assert_eq(s.ran, ["let b = a", "b[217] = .teal", "a[3] = .teal"])
+    // The two halves are apart after a while, and nothing leaves the picture.
+    for _ in 0..200 { s.tick() }
+    for k in 0..CELLS {
+        assert(s.place(false, k).x < WIDE / 2.0 && s.place(true, k).x > WIDE / 2.0)
+        for right in [false, true] {
+            let p = s.place(right, k)
+            assert(p.x > 8.0 && p.x < WIDE - 8.0 && p.y > 2.0 && p.y < TALL - 2.0)
+        }
+    }
+    assert_eq(s.sheet().len(), CELLS * 8)
+}
+
+test "a cell goes through all colours and back" {
+    let c = Colour.pearl
+    let seen: Vec(Colour) = []
+    for _ in 0..3 {
+        c = after(c, .pearl)
+        seen.push(c)
+    }
+    assert_eq(seen, [.teal, .red, .pearl])
+}

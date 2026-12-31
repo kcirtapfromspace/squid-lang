@@ -27,8 +27,8 @@ n=0
 for p in $pages; do
     [ "$(get -o /tmp/page -w '%{http_code}' "$site$p")" = 200 ] || bad "$p"
     [ "$(wc -c < /tmp/page)" -gt 1000 ] || bad "$p is short"
-    # Only the front page and the editor in it have scripts: those that start a Squid program.
-    case $p in / | /try/*) want='<script type="module"\( async\)* src="/run/[0-9a-f]*/[a-z]*.js">' ;; *) want='nothing at all' ;; esac
+    # Only the front page, the editor in it and the tour have scripts: those that start a Squid program.
+    case $p in / | /tour/ | /try/*) want='<script type="module"\( async\)* src="/run/[0-9a-f]*/[a-z]*.js">' ;; *) want='nothing at all' ;; esac
     [ -z "$(grep -oi '<script[^>]*>' /tmp/page | grep -v "^$want\$" || true)" ] || bad "$p has another script"
     for a in $(grep -oE '(data=|src=|href=|url\()["'"'"']?/[^"'"'"' >#)]*\.(css|ttf|woff2|svg|png|txt|webp|webm)([?]v=[0-9a-f]+)?' /tmp/page | sed 's|^[^/]*||' | sort -u); do
         grep -qxF "$a" /tmp/seen 2>/dev/null && continue
@@ -54,7 +54,7 @@ done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
 [ "$(get -o /dev/null -w '%{http_code} %{redirect_url}' $site/index.html)" = "308 $site/" ] || [ "$(get -o /dev/null -w '%{http_code}' $site/index.html)" = 308 ] || bad index.html
-for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/ deep.js gl.js shoal.js shoal.wasm" "/try/ try.js compiler.js editor.js editor.wasm colours.js colours.wasm"; do
+for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/ deep.js gl.js still.js shoal.js shoal.wasm" "/tour/ copy.js gl.js still.js colony.js colony.wasm" "/tour/ paint.js hand.js still.js painter.js painter.wasm" "/try/ try.js compiler.js editor.js editor.wasm colours.js colours.wasm"; do
     set -- $want
     dir=$(get "$site$1" | grep -o "/run/[0-9a-f]*/$2" | head -1)
     shift

@@ -261,7 +261,7 @@ pub fn parts(root: str) !alloc !fs -> Result(HashMap(str, str)) {
     out["flame_seconds"] = (seconds(folded) / BUILDS.to_f64()).to_fixed(2)
     let figures = ""
     for p in paintings(fs.read_text(root + "/record/threads.txt")?) {
-        figures += "<figure><img src=\"/threads-${p.workers}.svg\" alt=\"The Mandelbrot set in cells, painted by ${p.workers} thread${if p.workers == "1" { "" } else { "s" }}\" width=\"480\" height=\"280\"><figcaption><b>${p.took.to_fixed(1)} s</b> ${if p.workers == "1" { "one thread" } else { "${p.workers} threads" }}</figcaption></figure>\n"
+        figures += "<figure><noscript><img src=\"/threads-${p.workers}.svg\" alt=\"The Mandelbrot set in cells, painted by ${p.workers} thread${if p.workers == "1" { "" } else { "s" }}\" width=\"480\" height=\"280\"></noscript><svg viewBox=\"0 0 480 280\" role=\"img\" aria-label=\"The Mandelbrot set in cells\"></svg><figcaption><b>${p.took.to_fixed(1)} s</b> ${if p.workers == "1" { "one thread" } else { "${p.workers} threads" }}</figcaption></figure>\n"
     }
     out["paintings"] = figures
     .ok(out)

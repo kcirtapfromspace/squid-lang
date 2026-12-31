@@ -1,0 +1,123 @@
+//! "Many threads, one picture", painted in the browser of whoever looks at it: `squidc build --target web`. The same picture as in
+//! record/threads.sq. Every thread of the browser has this program for itself and paints cells; one more hands them out and draws.
+import "std/task"
+import "std/time"
+import "./space"
+
+const WIDE: i32 = 48
+const HIGH: i32 = 28
+/// How many times a point is worked on, at most.
+const DEEP = 7000
+/// One thread should be busy for about so many seconds, on any machine.
+const BUSY: f64 = 4.0
+
+/// How slowly the points of a cell leave: the Mandelbrot set, `side` times `side` points for one cell.
+pub fn paint(cell: i32, side: i32) -> f64 {
+    let total = 0
+    let column = (cell % WIDE).to_f64()
+    let row = (cell / WIDE).to_f64()
+    let step = 1.0 / side.to_f64()
+    for k in 0..side * side {
+        let x = -2.15 + (column + (k % side).to_f64() * step) * 0.0615
+        let y = -0.861 + (row + (k / side).to_f64() * step) * 0.0615
+        let a = 0.0
+        let b = 0.0
+        let n = 0
+        while n < DEEP && a * a + b * b < 4.0 {
+            let next = a * a - b * b + x
+            b = 2.0 * a * b + y
+            a = next
+            n += 1
+        }
+        total += n
+    }
+    total.to_f64() / (side * side).to_f64()
+}
+
+/// Warms a thread up, until the browser has made its fast code, and says how many seconds one round over one point takes.
+pub fn warm() !time -> f64 {
+    let begin = time.monotonic()
+    let best = 1.0
+    while time.monotonic() - begin < 0.12 {
+        let from = time.monotonic()
+        // A cell in the middle of the set, where no point ever leaves.
+        let all = paint(WIDE * (HIGH / 2) + 31, 12) * 144.0
+        let took = time.monotonic() - from
+        if took > 0.0 { best = min(best, took / all) }
+    }
+    best
+}
+
+/// How many points a cell should have on this machine, along one side. A picture takes about 2,800,000 rounds for one point of each cell.
+pub fn side(pace: f64) -> i32 { space.clamp((BUSY / (pace * 2797400.0)).sqrt(), 4.0, 64.0).round().to_i32() }
+
+/// For how many threads there is a picture, on a machine with so many: `which` is 0, 1 or 2. With 0 the recorded ones stay.
+pub fn threads(which: i32, cores: i32) -> i32 {
+    if cores < 4 { return 0 }
+    match which { 0 => 1, 1 => if cores < 6 { 2 } else { 4 }, _ => min(cores, 16) }
+}
+
+struct Canvas { next: i32 = 0, done: i32 = 0, fresh: str = "" }
+
+const LIVE: task.Mutex(Canvas) = task.Mutex.new(Canvas {})
+
+/// A new picture.
+pub fn begin() !thread { LIVE.with(|mut c| { c = Canvas {} }) }
+
+/// The next cell that nobody has, or -1.
+pub fn next() !thread -> i32 {
+    LIVE.with(|mut c| {
+        if c.next >= WIDE * HIGH { return -1 }
+        c.next += 1
+        c.next - 1
+    })
+}
+
+/// A cell is done, by this thread. Says whether it was the last one.
+pub fn done(cell: i32, by: i32, value: f64) !alloc !thread -> bool {
+    LIVE.with(|mut c| {
+        // The ones that take long are inside the set.
+        let open = 1.4 + 8.2 * space.smooth(1.5, 7.4, max(value, 1.0).ln())
+        c.fresh += "<path class=\"c${by % 4}\" style=\"--w:${open.to_fixed(1)}\" d=\"M${cell % WIDE * 10 + 5} ${cell / WIDE * 10 + 5}h0\"/>"
+        c.done += 1
+        c.done == WIDE * HIGH
+    })
+}
+
+/// The cells since the last time, as they are drawn.
+pub fn fresh() !thread -> str {
+    LIVE.with(|mut c| {
+        let out = c.fresh
+        c.fresh = ""
+        out
+    })
+}
+
+/// What stands under a picture.
+pub fn caption(threads: i32, seconds: f64) !alloc -> str {
+    let time = if seconds < 0.0 { "<b>&nbsp;</b> " } else if seconds < 0.95 { "<b>${seconds.to_fixed(2)} s</b> " } else { "<b>${seconds.to_fixed(1)} s</b> " }
+    time + if threads == 1 { "one thread" } else { "${threads} threads" }
+}
+
+test "every cell is painted once" {
+    begin()
+    let last = false
+    let count = 0
+    while true {
+        let cell = next()
+        if cell < 0 { break }
+        assert(!last)
+        last = done(cell, cell, 50.0)
+        count += 1
+    }
+    assert(last && count == 1344 && next() == -1)
+    assert_eq(fresh().split("<path").len() - 1, count.to_i64())
+    assert_eq(fresh(), "")
+}
+
+test "a cell inside the set never leaves, one far outside does at once" {
+    assert_eq(paint(WIDE * (HIGH / 2) + 31, 12), 7000.0)
+    assert(paint(0, 12) < 4.0)
+    assert_eq([side(1.95e-9), side(1.0), side(1e-15)], [27, 4, 64])
+    assert_eq([threads(2, 2), threads(1, 4), threads(2, 18)], [0, 2, 16])
+}

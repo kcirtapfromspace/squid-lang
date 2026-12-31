@@ -41,7 +41,11 @@
 <p>Copying costs nothing until somebody writes. Then the list divides, once. There are no references, no lifetimes, no garbage collector and no <code>free</code>.</p>
 <pre class="story">{{part:story}}</pre>
 </div>
-<div class="division"><picture><source media="(prefers-reduced-motion:reduce)" srcset="/divided.svg"><img src="/division.svg" alt="A round colony of coloured cells. When one name writes to it, it divides into two." width="860" height="420"></picture></div>
+<div class="division"><noscript><picture><source media="(prefers-reduced-motion:reduce)" srcset="/divided.svg"><img src="/division.svg" alt="A round colony of coloured cells. When one name writes to it, it divides into two." width="860" height="420"></picture></noscript>
+<div class="names" aria-hidden="true"><b>a</b><b>b</b></div>
+<div class="hands"><p>Press a cell to write to it.</p><button class="some">Write to b</button><button class="join">b = a</button></div>
+<div class="ran" aria-live="polite"></div></div>
+<script type="module" async src="/run/{{part:colony}}/copy.js"></script>
 </div>
 </section>
 <section class="band red" id="safe">
@@ -64,10 +68,13 @@
 <h2><span>Many threads,</span> <span>one picture</span></h2>
 </div>
 <div>
-<p>Threads cannot change each other's data, because everything is a value. They send copies through channels. Here every thread takes the next cell until none is left, and the pictures fill at the pace of the real runs.</p>
+<p>Threads cannot change each other's data, because everything is a value. They send copies through channels. Here every thread takes the next cell until none is left.</p>
+<p class="was">These are recorded runs, and they fill at the pace they had.</p><p class="now">Your browser is painting these, with Squid in every thread. The program below does it on your own machine.</p>
 </div>
 </div>
 <div class="wide paintings">{{part:paintings}}</div>
+<p class="wide"><button class="repaint" hidden>Paint again</button></p>
+<script type="module" async src="/run/{{part:painter}}/paint.js"></script>
 <div class="wide pair"><pre>{{code:record/threads.sq#work}}</pre>
 <pre>{{code:record/threads.sq#run}}</pre></div>
 </section>
@@ -148,7 +155,7 @@
 <h2><span>Drawing</span> <span>with Squid</span></h2>
 </div>
 <div>
-<p>There is no JavaScript on this page, and no font, picture or server that somebody else made. {{part:lines}} lines of Squid draw {{part:cells}} skin cells and move them, cut the letters you are reading, colour the code, and answer your browser.</p>
+<p>No font, picture or server here was made by somebody else. The only JavaScript is what a browser needs to start a Squid program and to carry its messages. {{part:lines}} lines of Squid draw {{part:cells}} skin cells and move them, cut the letters you are reading, colour the code, and answer your browser.</p>
 <p>A letter is written down as the way a pen goes. One program makes every weight and width of it, and stores them in a font file of {{size:loligo.ttf}}.</p>
 </div>
 </div>
