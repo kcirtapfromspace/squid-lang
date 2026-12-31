@@ -55,6 +55,9 @@ main() {
             if [ -x "$home/cc" ]; then echo "squid: the LLVM from before stays" >&2; else echo "squid: squidc works without LLVM, with \`cc\`" >&2; fi
         fi
     fi
+    # The first program builds what all later ones share, a second or two.
+    printf 'fn main() !io { print("works") }\n' > "$tmp/works.sq"
+    "$bin/squidc" run "$tmp/works.sq" >/dev/null 2>&1 || true
     if [ ! -x "$home/cc" ] && ! command -v "${SQUID_CC:-cc}" >/dev/null; then echo "squidc needs a C compiler too: xcode-select --install, or apt install clang"; fi
     case ":$PATH:" in *":$bin:"*) ;; *) echo "add it to your PATH:  export PATH=\"$bin:\$PATH\"" ;; esac
 }

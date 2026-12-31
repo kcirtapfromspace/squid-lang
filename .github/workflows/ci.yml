@@ -39,5 +39,28 @@ jobs:
         run: zig build test && python3 tests/all.py
       - if: matrix.part == 'self'
         run: python3 tests/self.py all
+  # Our own machine code, on each machine that it is for, with the C compiler forbidden.
+  machine:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      SQUID_CC: clang
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libsqlite3-dev zlib1g-dev libpq-dev
+      - if: runner.os == 'macOS'
+        run: brew install libpq
+      - run: zig build && zig-out/bin/squidc run self/pack.sq && zig-out/bin/squidc build self -o zig-out/bin/squidc-self
+      - run: python3 tests/native_machine.py
+        env:
+          SQUIDC_SELF: zig-out/bin/squidc-self
+      - run: python3 tests/native.py 1000
   pack:
     uses: ./.github/workflows/pack.yml
