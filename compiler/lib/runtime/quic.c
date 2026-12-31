@@ -52,6 +52,9 @@ enum {
     QUIC_STREAMS = 100, QUIC_STREAM = 448 * 1024, QUIC_SHARE = 16384, QUIC_MUCH = 1 << 20,
     /// So much of what nobody wants any more is read all the same.
     QUIC_WASTE = 1 << 20,
+    /// Uploads that the client may break off. What had come and was not read yet then, OpenSSL forgets without counting it as read, which
+    /// nobody can mend from here. After some thirty the client could send nothing at all, so it is asked for a new connection before that.
+    QUIC_BROKEN = 8,
     /// Everybody's turn has come when so much has arrived.
     QUIC_ROUND = 1 << 23,
     /// Connections at once.
@@ -95,6 +98,7 @@ struct QuicConn {
     int64_t used, may, soon, arrived, moved;
     /// How many streams have something under way. `soon` and `much` are for the next round.
     int many, much;
+    int broken;
     /// The client has to make a new one soon. It is over, with this code. It has been told so.
     bool tired, over, gone;
     QuicEnd end;
@@ -185,6 +189,10 @@ static void quic_give_up(QuicStream *t) {
     sq_vec_drop(t->rest, &sq_t_u8);
     t->rest = NULL;
 }
+/// The client has broken off an upload that was still wanted. (Of the others, nearly all has been read by then.)
+static void quic_broken(QuicConn *c) {
+    if (++c->broken == QUIC_BROKEN) c->tired = true, c->deadline = 0; // Not when it is looked at next: there can be many until then.
+}
 /// Reads what came on it. False if it is over.
 static bool quic_read(QuicPort *q, QuicConn *c, QuicStream *t, int64_t now) {
     if (t->side) t->room = 4096;
@@ -209,6 +217,7 @@ static bool quic_read(QuicPort *q, QuicConn *c, QuicStream *t, int64_t now) {
         q->did = true;
         if (!good && why != SSL_CLOSED) {
             // Given up by the client, or the connection is over, which will be seen there.
+            if (!t->side) quic_broken(c);
             quic_tell(q, t->side ? QUIC_SIDE : QUIC_GIVE_UP, QUIC_END, t->id, -1);
             return false;
         }

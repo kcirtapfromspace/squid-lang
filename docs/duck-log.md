@@ -20132,6 +20132,13 @@ What the coordinator did:
 - On Linux with Clang, a server built with `--sanitize` died at the first request over HTTP/2 or HTTP/3: the sanitizer for calls saw `void *` where the function has a pointer to its state. Seen on Ubuntu 24.04 (Clang 18) and on Debian 13, although
   the account below calls Debian green. Without the sanitizer it worked, and nothing was wrong with the call itself. The check is off for the eight functions that make it.
 - Ubuntu 24.04 has OpenSSL 3.0, so there is no HTTP/3 there and its suite says so. As a client it has no name for the alert "no application protocol"; the test accepts that.
+- `tests/http3.py` on Debian was killed with 5 GB of memory. Three things, one behind the other:
+  - The test read the lines of a head without noticing that the connection was over, for ever.
+  - It was over because the server had died, again only with `--sanitize`: `http_alt` added zero to a null pointer when an answer had no fields of its own.
+  - With the thread sanitizer, a connection stood still in the middle and ended after `idle`. No packet was lost, and it came with uploads that the client breaks off, after some thirty of them, 8 times out of 8. OpenSSL forgets what it had of such a
+    stream without counting it as read (`ossl_quic_stream_map_notify_reset_recv_part`, in 3.5 and in today's development version), so what the client may send on the connection shrinks each time. A server that has read everything in time does not
+    show it, which is why it took the slow build. The agent knew of this for streams that the server gives up, and reads those to their end. For the others nothing can be mended from outside, so after eight of them the server says goodbye, finishes
+    what is under way, and the client makes a new connection. `broken_off` in `tests/http3.py` fails without that. HTTP/2 has its own accounts and no such leak: 43 MB of broken-off uploads, until the limit for such clients ends it.
 
 The agent's account:
 

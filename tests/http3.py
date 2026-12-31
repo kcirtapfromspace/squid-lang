@@ -298,6 +298,28 @@ def rules(port):
     else: raise AssertionError("another protocol")
 
 
+def broken_off(port):
+    """Uploads that the client breaks off cost it a part of what it may send on this connection, as OpenSSL forgets them (seen with 3.5
+    and a slow server). It is asked for a new connection before nothing goes any more, and nobody waits."""
+    connections, done = 0, 0
+    while done < 60:
+        connections += 1
+        with Client(port) as c:
+            try:
+                while done < 60:
+                    before = time.monotonic()
+                    id = c.begin("/echo", "POST", ends=False)
+                    c.send(id, varint(DATA) + varint(4000000) + b"x" * 300000)
+                    c.reset(id, CANCELLED)
+                    c.leave(id)
+                    assert c.get("/")[2] == b"hello"
+                    done += 1
+            except (Gone, Reset):
+                assert GOAWAY in dict(frames(c.data[3][1:])[0]), "it did not say goodbye"
+            assert time.monotonic() - before < 0.7 * STRETCH, (connections, done, time.monotonic() - before)
+    assert 5 < connections < 12, connections
+
+
 def together(port):
     """Many requests at once, over one connection and over many."""
     with Client(port) as c:
@@ -343,15 +365,17 @@ def together(port):
                 c.step()
                 c.leave(id)
             assert c.get("/")[2] == b"hello"
+    for _ in range(4):
+        with Client(port) as c:
+            for _ in range(5):
+                id = c.begin("/echo", "POST", ("content-length", "9000000"), ends=False)
+                c.send(id, varint(DATA) + varint(9000000) + b"x" * 300000)
+                assert c.end(id)[0] == 413 and c.get("/echo", "POST", body=b"y" * 300000)[2] == b"y" * 300000
+                id = c.begin("/echo", "POST", ends=False)
+                c.send(id, varint(DATA) + varint(4000000) + b"x" * 300000)
+                c.reset(id, CANCELLED)
+                c.leave(id)
     with Client(port) as c:
-        for _ in range(20):
-            id = c.begin("/echo", "POST", ("content-length", "9000000"), ends=False)
-            c.send(id, varint(DATA) + varint(9000000) + b"x" * 300000)
-            assert c.end(id)[0] == 413 and c.get("/echo", "POST", body=b"y" * 300000)[2] == b"y" * 300000
-            id = c.begin("/echo", "POST", ends=False)
-            c.send(id, varint(DATA) + varint(4000000) + b"x" * 300000)
-            c.reset(id, CANCELLED)
-            c.leave(id)
         id = c.begin("/echo", "POST", ("content-length", "9000000"), ends=False)
         c.send(id, varint(DATA) + varint(9000000) + b"x" * 2000000)
         while id not in c.stopped: c.step()
@@ -360,6 +384,7 @@ def together(port):
         start = time.monotonic()
         assert c.fails() == NO_ERROR
         after(0.7, start)  # Not only because nothing happens any more.
+    broken_off(port)
     # One whose answer is there, and which goes on sending, is not idle.
     with Client(port) as c:
         id = c.begin("/echo", "POST", ("content-length", "9000000"), ends=False)
@@ -755,7 +780,9 @@ def beside(root, port):
         for path, value in ("/", want), ("/alt", "clear"), ("/pieces", want):
             c.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
             fields = []
-            while (line := f.readline()) != b"\r\n": fields.append(line.decode().strip())
+            while (line := f.readline()) != b"\r\n":
+                assert line, ("the connection ended", path, fields)
+                fields.append(line.decode().strip())
             assert [x for x in fields if x.lower().startswith("alt-svc")] == [("alt-Svc: " if path == "/alt" else "Alt-Svc: ") + value], fields
             if path != "/pieces": f.read(int(next(x for x in fields if x.startswith("Content-Length")).split()[1]))
     with http2.Client(port, tls=https.client(root, alpn=["h2"])) as c:

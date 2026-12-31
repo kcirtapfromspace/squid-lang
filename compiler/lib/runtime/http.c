@@ -444,6 +444,7 @@ static SqStr sqx_http__quic(SqHandle *h, int64_t port) {
 /// Whether an answer with these fields should say that there is HTTP/3 too.
 static bool http_alt(const HttpServer *s, SqStr lines) {
     if (!s->alt.len) return false;
+    if (!lines.len) return true;
     for (const char *p = lines.ptr, *end = p + lines.len; end - p > 8; p++) {
         if (!strncasecmp(p, "alt-svc:", 8)) return false;
         if (!(p = memchr(p, '\n', (size_t)(end - p)))) break;

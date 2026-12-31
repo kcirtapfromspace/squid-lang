@@ -614,7 +614,7 @@ static void mux_writer(HttpMux *m, int64_t id, HttpTakeover *t) {
 
 // ---- the rules for a request, the same as in HTTP/1
 
-static bool sqx__h2__host(SqStr s) { return http_host(s.ptr, s.ptr + s.len); }
-static bool sqx__h2__target(SqStr s) { return http_target(s.ptr, s.ptr + s.len); }
+static bool sqx__h2__host(SqStr s) { return s.len && http_host(s.ptr, s.ptr + s.len); }
+static bool sqx__h2__target(SqStr s) { return !s.len || http_target(s.ptr, s.ptr + s.len); }
 static bool sqx__h2__token(SqStr s) { return http_token(s.ptr, (size_t)s.len); }
 static bool sqx__h2__value(SqStr s) { return http_value(s.ptr, (size_t)s.len); }
