@@ -74,7 +74,8 @@ def main():
 
         weak = attempts("")[1].endswith("no Landlock")
         # Landlock keeps signals inside since Linux 6.12.
-        if not MAC and ctypes.CDLL(None).syscall(444, None, ctypes.c_size_t(0), 1) < 6:
+        landlock = 0 if MAC else max(0, ctypes.CDLL(None).syscall(444, None, ctypes.c_size_t(0), 1))
+        if not MAC and landlock < 6:
             print("  this kernel cannot refuse signals")
             LATE.add(SIGNAL)
         if weak:
@@ -118,7 +119,7 @@ def main():
             check(PROGRAMS & possible <= {n for n in range(16) if rows[n][0] == 0}, "`main !proc`: it can start them")
         finally:
             other.kill()
-    print(f"\n{len(failures)} failures")
+    print(f"\n{len(failures)} failures, {'on a Mac' if MAC else f'Landlock {landlock}' if landlock else 'without Landlock'}")
     sys.exit(bool(failures))
 
 
