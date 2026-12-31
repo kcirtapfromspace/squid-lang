@@ -251,6 +251,23 @@ def copies(program):
     return found
 
 
+def written(d, port):
+    """`localhost` is on the list, and its number is not, however it is written."""
+    p = d / "written"
+    p.mkdir()
+    (p / "squid.toml").write_text(f'[package]\nname = "o"\n\n[limits]\nconnect = ["localhost:{port}"]\n')
+    (p / "main.sq").write_text(f"""import "std/net"
+
+fn main() !alloc !io !net {{
+    for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.1", "0177.0.0.1", "0x7f.0.0.1", "2130706433", "::ffff:127.0.0.1", "localhost%lo0", "localhost ", ""] {{
+        if net.connect(host, {port}, 2.0).is_ok() {{ print(host) }}
+    }}
+}}
+""")
+    r = run([SQUIDC, "run", p / "main.sq"])
+    check(r.stdout == "localhost\nLOCALHOST\n", f"a host has one name, and other ways to write it do not count: {r.stdout.split()} {r.stderr.strip()}")
+
+
 def gate(d, port):
     p = d / "patient"
     p.mkdir()
@@ -258,11 +275,14 @@ def gate(d, port):
     (p / "main.sq").write_text(PATIENT.replace("PORT", str(port)))
     r = run([SQUIDC, "build", p / "main.sq", "-o", p / "bin"])
     if r.returncode: raise SystemExit(r.stdout + r.stderr)
+    gates = lambda: {int(q.parent.name) for q in Path("/proc").glob("[0-9]*/comm") if q.read_text() == "squid-gate\n"}
+    before = gates()
     with subprocess.Popen([p / "bin"], stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as x:
         assert x.stderr.readline() == "ready\n"
         # On Linux nobody but the administrator sees which file the gate runs.
-        others = copies(p / "bin") - {x.pid} or {int(q.parent.name) for q in Path("/proc").glob("[0-9]*/comm") if q.read_text() == "squid-gate\n"}
+        others = copies(p / "bin") - {x.pid} or gates() - before
         check(len(others) == 1, f"beside a program with a limited network there is one gate: {len(others)}")
+        if len(others) != 1: return x.kill()
         for q in others: os.kill(q, signal.SIGSTOP)
         # So that a failure is one and no endless wait.
         later = threading.Timer(10, lambda: [os.kill(q, signal.SIGCONT) for q in others])
@@ -341,6 +361,7 @@ def wires(d, landlock):
     check(first == "1" * 10 and possible >= must, f"without limits all of it works: {first}, {len(possible)} ways" + "".join(f"; not: {REACHES[n]} {rows[n]}" for n in sorted(must - possible)))
 
     gate(d, a)
+    written(d, a)
     limits = f'listen = [{free}]\nconnect = ["127.0.0.1:{a}", "localhost:{a}"]'
     thread = "reach((200 + i).to_i32())"
     got = tried(limits, thread=thread, REACH_THREAD="1")

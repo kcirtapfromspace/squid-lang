@@ -90,7 +90,12 @@ What Codex found, all taken:
 - `read = [123]`, `"[abc]:443"` and `"127.1:443"` were taken for good.
 - Four sentences in the documents promised too much.
 
-Refused: to leave out the include of `poll.h` in `gate.c` because `dial.c` has it.
+A second round looked at the repairs. Taken: the time limit did not count the wait for room when very many ask at once; one descriptor still stayed open after a failure; a Mac's `inet_pton` took `01.2.3.4`, which `[limits]`
+refuses; a very long time limit for PostgreSQL turned into none; a failed `build` left its new file behind; the test could stop another run's gate; three sentences in the documents.
+From the third of these came a suspicion that was wrong: that the gate compares `0177.0.0.1` as one address and connects to another. macOS, glibc and musl each read it the same way in both functions, though not the same way as
+each other. The gate now compares with the function that it connects with, so that nothing depends on it.
+
+Refused: to leave out the include of `poll.h` in `gate.c` because `dial.c` has it. A name for the new file of `build` that cannot be taken already: it has the number of the process in it.
 
 What does not hold, or not well:
 
@@ -99,6 +104,19 @@ What does not hold, or not well:
 - PostgreSQL on a Mac: `localhost` only.
 - The code before `main` on musl and on a Mac, as everywhere in `docs/confinement.md`.
 
+## By the way
+
+`squidc build -o` of the compiler in Squid wrote into the old file. If that program still ran, a Mac killed both (10 of 10 times the new one, 9 the old one). The suite met it once, because a gate lives a moment longer
+than its program. Now a new file takes the place of the old one, as with the compiler in Zig; `tests/cli.py` has it.
+
+## To merge with `v1`
+
+`v1` has tasks that can be stopped since this branch began. The conflicts are in `net.c`, `tls.c`, `tools/native_symbols.py` and the generated `native_version`:
+- `net_open` keeps `if (!server && sq_stopping()) return ETIMEDOUT;` and then calls `sq_dial`. The loop over the addresses is in `dial.c` now and needs the same question before each of them, but not in the gate.
+- `sq_gate_ask` in `gate.c` waits with `poll`. It has to wait in pieces of `sq_slice` and to look at `sq_stopping()`, or a stopped task waits for a slow host.
+- In `tls_connect`, `tls_open` takes the place of `curl_easy_perform`, between `tls_gate` and `tls_gate_done`. The same for `tls_perform` in `http.c`.
+- `native_version` and the symbols come new out of `tools/`.
+
 ## Sentences for other files
 
 ROADMAP.md, under what is done: *A program can be held to certain folders, files, ports and hosts, in `squid.toml` or once its arguments are read. The kernel holds the files and refuses every connection of its own; which hosts are
@@ -106,5 +124,7 @@ reached is decided by a small process of ours beside it. A Mac does not hold the
 
 CHANGELOG.md: *`[limits]` in `squid.toml` (`read`, `write`, `listen`, `connect`) and the module `std/limits`. If the kernel cannot hold a program to them, it does not start.* And: *On a Mac, a program without `!net` no longer reaches the service that checks
 certificates.* And: *On Linux, a C library's thread from before `main` is held too with musl (kernel 7.0 or later).*
+
+CHANGELOG.md, under what is mended: *On a Mac, building a program again while it runs no longer kills it.*
 
 site/, safety page: *Less than every file: name the folders and hosts, and nothing in the program gets past them, not even its C code. On a Mac a library's own start code comes first.* The table of `evals/supply` has four more rows.

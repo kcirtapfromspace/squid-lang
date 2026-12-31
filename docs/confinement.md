@@ -70,7 +70,7 @@ fn main() !alloc !env !fs !io !net -> Result(unit) {
 
 | | |
 |---|---|
-| `read`, `write` | files, or folders with all that is in them. Without a `/` in front they count from the folder in which the program is started. `["/"]` is everything |
+| `read`, `write` | files, or folders with all that is in them. Without a `/` in front they count from the working folder, at the start or at the call. `["/"]` is everything |
 | `listen` | ports. 0 is any that is free; `["*"]`, in `squid.toml`, every one |
 | `connect` | hosts with a port: `"bank.example:443"`, `"127.0.0.1:5432"`, `"[::1]:5432"`; `"*:443"` is that port of every host, `"*"` everything |
 
@@ -99,7 +99,7 @@ C code that runs before the call has until then everything that `main` says. It 
 
 No kernel knows the names of hosts. So a program with a limited network has a second process beside it, its **gate**. The gate compares the name with the list, looks it up, connects, and hands the open connection over.
 The program itself cannot connect, listen or look up a name any more, and that is what the kernel holds. Which hosts the gate serves is decided by [300 lines of C](../compiler/lib/runtime/gate.c). It started before any
-limit did, takes nothing from the program but a name and a port, is held to the network itself, and ends with the program. It never looks up a name that is not on the list, because the question for a name can carry a secret too.
+limit did, takes nothing from the program but a name and a port, and once a list that leaves less. It is held to the network itself, and ends with the program. If nothing at all is allowed, there is none. It never looks up a name that is not on the list, because the question for a name can carry a secret too.
 
 ### What a limit on files does not cover
 
@@ -125,7 +125,7 @@ If `write` is not everything, nobody in the program can change modes, owners, ti
 
 ### Which kernels
 
-Files need Linux 5.13 with Landlock switched on, `limits.files` Linux 5.19. Before 7.0, that has to be called before the first thread is started, or it gives an error. Before 6.2, nobody in the program
+Files need Linux 5.13 with Landlock switched on, `limits.files` Linux 5.19. Before 7.0, that has to be called while the program has only one thread, or it gives an error. Before 6.2, nobody in the program
 can cut a file by its name, and before 7.1 it cannot use a socket with a path at all.
 
 A limit on the network alone needs no Landlock. But without it, a program that may write every file can write into the memory of other programs of the same user through `/proc`, if the system allows that, and have those send something.

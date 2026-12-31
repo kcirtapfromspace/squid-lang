@@ -626,20 +626,34 @@ const char *sq_narrow_files(const char *limits) {
 #endif
 }
 
+/// `127.0.0.1`, and not `127.000.000.001`, which some read in another way.
+static bool sq_limit_four(const char *x) {
+    unsigned char number[4];
+    char again[16];
+    return inet_pton(AF_INET, x, number) == 1 && inet_ntop(AF_INET, number, again, sizeof again) && !strcmp(x, again);
+}
+static bool sq_limit_six(const char *x) {
+    unsigned char number[16];
+    for (const char *p = x; *p; p += *p == ':') {
+        const size_t n = strcspn(p, ":");
+        if (memchr(p, '.', n) ? !sq_limit_four(p) : n > 4) return false;
+        p += n;
+    }
+    return inet_pton(AF_INET6, x, number) == 1;
+}
 /// `host:port`, as compiler/manifest.zig takes it.
 static bool sq_limit_place(const char *x) {
     const char *colon = strrchr(x, ':'), *of = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
     const size_t n = colon ? (size_t)(colon - x) : 0;
     if (!n || n > 255 || strspn(colon + 1, "0123456789") != strlen(colon + 1) || strlen(colon) > 6 || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) return false;
     char host[256];
-    unsigned char number[16];
     snprintf(host, sizeof host, "%.*s", (int)(*x == '[' ? n - 2 : n), x + (*x == '['));
-    if (*x == '[') return n > 2 && x[n - 1] == ']' && inet_pton(AF_INET6, host, number) == 1;
+    if (*x == '[') return n > 2 && x[n - 1] == ']' && sq_limit_six(host);
     if (n == 1 && *x == '*') return true;
     // What ends in a number is an address, or nothing.
     if (host[n - 1] == '.') host[n - 1] = 0;
     const char *dot = strrchr(host, '.'), *last = dot ? dot + 1 : host;
-    return strspn(x, of) == n && (strspn(last, "0123456789") != strlen(last) || inet_pton(AF_INET, host, number) == 1);
+    return strspn(x, of) == n && (strspn(last, "0123456789") != strlen(last) || sq_limit_four(host));
 }
 /// The same for the network. Connections and sockets that listen stay open.
 const char *sq_narrow_net(const char *limits) {

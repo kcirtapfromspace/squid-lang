@@ -494,13 +494,14 @@ fn App.cmd_build(mut self) !alloc !env !fs !io !panic !proc {
     let bin = self.compile(mut f, codegen.Options {})
     // A new file that takes the place of the old one. If a program runs and its file is written into, a Mac ends it, and the new one too.
     let fresh = "${out}.${proc.pid()}"
-    if let .err(e) = fs.copy(bin, fresh) { cannot_write(out, e) }
-    if !self.target.is_wasm() {
-        ensure(fs.make_executable(fresh))
+    let done = fs.copy(bin, fresh)
+    if done.is_ok() && !self.target.is_wasm() {
+        done = fs.make_executable(fresh)
         // Others too, as far as the umask lets them.
         let _ = proc.run(["chmod", "--", "+x", fresh])
     }
-    if let .err(e) = fs.rename(fresh, out) {
+    if done.is_ok() { done = fs.rename(fresh, out) }
+    if let .err(e) = done {
         let _ = fs.remove(fresh)
         cannot_write(out, e)
     }

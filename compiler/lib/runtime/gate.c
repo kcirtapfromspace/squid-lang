@@ -4,7 +4,6 @@
 // It does for the program what the kernel no longer lets the program do itself, as far as the limits name it. It hands over
 // what it made, and never more than that; what it is asked comes from code that nobody trusts.
 #define SQ_GATE 1
-#include <arpa/inet.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -62,7 +61,7 @@ SQ_UNUSED static char *sq_gate_get(int fd, size_t most, size_t *n) {
     return NULL;
 }
 /// A descriptor travels beside the bytes, if there is one.
-static bool sq_gate_give(int to, void *p, size_t n, int fd) {
+static bool sq_gate_give(int to, void *p, size_t n, int fd, int flags) {
     struct iovec v = {p, n};
     union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } c;
     memset(&c, 0, sizeof c);
@@ -76,7 +75,7 @@ static bool sq_gate_give(int to, void *p, size_t n, int fd) {
         m.msg_controllen = sizeof c.room;
     }
     ssize_t k;
-    do k = sendmsg(to, &m, 0);
+    do k = sendmsg(to, &m, flags);
     while (k < 0 && errno == EINTR);
     return k == (ssize_t)n;
 }
@@ -126,14 +125,22 @@ typedef enum { SQ_ASK_CONNECT, SQ_ASK_LISTEN, SQ_ASK_LESS } SqGateWish;
 typedef struct { int32_t wish, port, ms; char host[256]; } SqGateAsk;
 typedef struct { int32_t code, port; } SqGateAnswer;
 
+/// An address that is a number, read by the same function that `sq_dial_here` connects with.
+static bool sq_gate_number(const char *x, struct sockaddr_in6 *out) {
+    struct addrinfo number = {.ai_flags = AI_NUMERICHOST, .ai_socktype = SOCK_STREAM}, *list;
+    if (getaddrinfo(x, NULL, &number, &list)) return false;
+    memset(out, 0, sizeof *out);
+    memcpy(out, list->ai_addr, list->ai_addrlen < sizeof *out ? list->ai_addrlen : sizeof *out);
+    freeaddrinfo(list);
+    return true;
+}
 /// The same name, or the same number however it is written. What a name stands for has no part in it.
 static bool sq_gate_same(char *a, char *b) {
-    unsigned char x[16], y[16];
+    struct sockaddr_in6 x, y;
     size_t n = strlen(a), m = strlen(b);
     if (n > 1 && a[n - 1] == '.') a[--n] = 0;
     if (m > 1 && b[m - 1] == '.') b[--m] = 0;
-    return !strcasecmp(a, b) || (inet_pton(AF_INET, a, x) == 1 && inet_pton(AF_INET, b, y) == 1 && !memcmp(x, y, 4)) ||
-           (inet_pton(AF_INET6, a, x) == 1 && inet_pton(AF_INET6, b, y) == 1 && !memcmp(x, y, 16));
+    return !strcasecmp(a, b) || (sq_gate_number(a, &x) && sq_gate_number(b, &y) && !memcmp(&x, &y, sizeof x));
 }
 static bool sq_gate_allows(const SqGateAsk *ask) {
     static const char kinds[] = {'c', 'l'};
@@ -161,11 +168,8 @@ static bool sq_gate_allows(const SqGateAsk *ask) {
 
 /// An address, or `localhost`. Any other name to listen on would be a question to whoever answers for it, with the program's own text in it.
 static bool sq_gate_own(const char *host) {
-    struct addrinfo number = {.ai_flags = AI_NUMERICHOST}, *list;
-    if (!strcasecmp(host, "localhost")) return true;
-    if (getaddrinfo(host, NULL, &number, &list)) return false;
-    freeaddrinfo(list);
-    return true;
+    struct sockaddr_in6 x;
+    return !strcasecmp(host, "localhost") || sq_gate_number(host, &x);
 }
 
 static _Atomic int sq_gate_busy;
@@ -194,7 +198,7 @@ static void *sq_gate_talk(void *p) {
             // It may have become less while this waited for an answer.
             if (made >= 0 && !sq_gate_allows(&ask)) { close(made); made = -1; answer.code = SQ_LIMITED; }
         }
-        sq_gate_give(fd, &answer, sizeof answer, made);
+        sq_gate_give(fd, &answer, sizeof answer, made, 0);
         // Until the program has it, and closes its end: a Mac can lose a descriptor on its way when the sender closes it.
         char c;
         while (read(fd, &c, 1) < 0 && errno == EINTR) {}
@@ -231,7 +235,7 @@ static void sq_gate_serve_net(int fd) {
         if (pthread_create(&t, &small, sq_gate_talk, (void *)(intptr_t)got)) {
             SqGateAnswer no = {EAGAIN, 0};
             sq_gate_busy--;
-            sq_gate_give(got, &no, sizeof no, -1);
+            sq_gate_give(got, &no, sizeof no, -1, 0);
             close(got);
         }
     }
@@ -283,7 +287,10 @@ static bool sq_gate_start(void (*serve)(int), int *wire) {
     close(pair[1]);
     int status = 1;
     while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return child > 0 && !status;
+    if (child > 0 && !status) return true;
+    if (*wire >= 0) close(*wire);
+    *wire = -1;
+    return false;
 }
 
 /// The program's side. Gives an errno, or what the gate said. `most`: how many milliseconds it may take in all, below 0 for no limit.
@@ -293,11 +300,15 @@ static int sq_gate_ask(SqGateAsk *ask, const char *text, int most, SqGateAnswer 
     if (sq_gate_net < 0) return SQ_LIMITED;
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return errno;
     for (int i = 0; i < 2; i++) fcntl(pair[i], F_SETFD, FD_CLOEXEC);
-    if (!sq_gate_give(sq_gate_net, "", 1, pair[1]) || !sq_gate_all(pair[0], ask, sizeof *ask, true) ||
-        (text && !sq_gate_put(pair[0], text, strlen(text)))) e = EPIPE;
+    const double until = sq_seconds() + most / 1000.0;
+    // When very many ask at once there may be no room.
+    while (!e && !sq_gate_give(sq_gate_net, "", 1, pair[1], MSG_DONTWAIT)) {
+        e = errno != EAGAIN && errno != ENOBUFS ? EPIPE : most >= 0 && sq_seconds() >= until ? ETIMEDOUT : 0;
+        if (!e) usleep(1000);
+    }
+    if (!e && (!sq_gate_all(pair[0], ask, sizeof *ask, true) || (text && !sq_gate_put(pair[0], text, strlen(text))))) e = EPIPE;
     // The other end stays open here for the same reason as there. So the end of the gate shows on the first socket.
     struct pollfd p[2] = {{pair[0], POLLIN, 0}, {sq_gate_net, POLLIN, 0}};
-    const double until = sq_seconds() + most / 1000.0;
     while (!e) {
         const double left = until - sq_seconds();
         const int n = poll(p, 2, most < 0 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 0);

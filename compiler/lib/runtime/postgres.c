@@ -519,7 +519,7 @@ int pg_wire(int fd, const void *to, socklen_t n) {
     if (i < 0 || i >= pg_hosts.n) return (int)syscall(SYS_connect, fd, to, n);
     int port = ntohs(a->sin_port), got = -1;
     const double left = pg_hosts.until - sq_seconds();
-    const int e = sq_dial(pg_hosts.names[i], &port, left > 1e6 ? -1 : left > 0 ? (int)(left * 1000) + 1 : 1, true, false, &got);
+    const int e = sq_dial(pg_hosts.names[i], &port, isinf(left) ? -1 : left > 2e6 ? INT_MAX : left > 0 ? (int)(left * 1000) + 1 : 1, true, false, &got);
     if (e) { errno = e == SQ_LIMITED ? EACCES : e < 0 ? EHOSTUNREACH : e; return -1; }
     // What libpq has set by now goes over to the socket that takes this one's place.
     static const int kept[][2] = {{IPPROTO_TCP, TCP_NODELAY}, {SOL_SOCKET, SO_KEEPALIVE}, {IPPROTO_TCP, TCP_KEEPIDLE}, {IPPROTO_TCP, TCP_KEEPINTVL}, {IPPROTO_TCP, TCP_KEEPCNT}, {IPPROTO_TCP, TCP_USER_TIMEOUT}};
