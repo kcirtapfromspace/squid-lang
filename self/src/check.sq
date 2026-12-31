@@ -2117,6 +2117,7 @@ fn Ctx.member(mut self, p: Path, name: tree.Name, args: Option(Vec(tree.Arg)), w
                 return self.fail("NAM_UNKNOWN", name.span, "`${of}` has no `${name.text}`")
             }
             self.s.use_sym(name.span, .func(f))
+            if !self.s.fns[f].is_pub && self.module != 0 { self.private(name, 0) }
             if let .some(list) = args { self.call_fn(f, .none, list, want, name.span, span) } else { self.symbol(.func(f), name.span) }
         }
     }

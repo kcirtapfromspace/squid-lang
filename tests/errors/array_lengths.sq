@@ -13,6 +13,7 @@ struct Syntax { a: [u8; 1 + 1], b: [u8; -1] } //~ TYP_ARRAY_LENGTH //~ TYP_ARRAY
 enum Both { pair([u8; 65536], [u8; 65536]) } //~ TYP_TOO_WIDE
 enum One { one([u8; 65536]), none }
 struct Around { a: One } //~ TYP_TOO_WIDE
+struct Empty {}
 struct Wide<T> { a: [T; 60000] }
 struct Outer<T> { w: Wide(T) }
 struct Holds<T> { x: T }
@@ -23,6 +24,8 @@ fn wide(a: Wide(u8), b: Wide(i64)) {} //~ TYP_TOO_WIDE
 fn outer(a: Outer(u8), b: Outer(i32)) {} //~ TYP_TOO_WIDE
 fn part(a: Outer([u8; 1]), b: Holds([i16; 60000])) {} //~ TYP_TOO_WIDE
 fn fill<T>(x: T) { let _ = [x; 50000] } //~ TYP_TOO_WIDE
+
+fn nothing(a: [Empty; 65536], b: [[Empty; 65536]; 2]) {} //~ TYP_TOO_WIDE
 
 fn main() {
     let _ = [0; 9000] //~ TYP_TOO_WIDE

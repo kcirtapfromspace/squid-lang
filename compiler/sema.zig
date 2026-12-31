@@ -439,7 +439,8 @@ pub const Sema = struct {
             .adt => |a| {
                 if (s.sizes.get(t)) |x| return x;
                 const d = s.adts.items[a.id];
-                var all: Size = .{ .bytes = 0, .unit = if (d.is_enum) 4 else 1 };
+                // An empty struct has a byte in C.
+                var all: Size = .{ .bytes = if (d.is_enum or d.fields.len > 0) 0 else 1, .unit = if (d.is_enum) 4 else 1 };
                 for (d.fields) |f| grow(&all, s.sizeOf(s.types.subst(f.ty, a.args)));
                 var most: u64 = 0;
                 for (d.variants) |v| {

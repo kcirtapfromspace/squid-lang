@@ -2069,6 +2069,7 @@ const Ctx = struct {
                 const key = s.diags.print("{s}.{s}", .{ b.name, name.text });
                 if (s.core_methods.get(key)) |f| {
                     s.use(.{ .span = name.span, .def = s.fns.items[f].decl.name.span, .what = .{ .fn_ = f } });
+                    if (!s.fns.items[f].is_pub and c.module != 0) c.private(name, 0);
                     if (args == null) return c.symbol(.{ .fn_ = f }, name.span);
                     return c.callFn(f, null, args.?, want, name.span, span);
                 }

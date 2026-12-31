@@ -471,7 +471,8 @@ pub fn Sema.size_of(mut self, t: i64) !alloc -> Size {
         .adt(id, args) => {
             if let .some(x) = self.sizes.get(t) { return x }
             let d = self.adts[id]
-            let all = Size { bytes: 0, unit: if d.is_enum { 4 } else { 1 } }
+            // An empty struct has a byte in C.
+            let all = Size { bytes: if d.is_enum || !d.fields.is_empty() { 0 } else { 1 }, unit: if d.is_enum { 4 } else { 1 } }
             for f in d.fields { all.grow(self.size_of(self.types.subst(f.ty, args))) }
             let most = 0
             for v in d.variants {
