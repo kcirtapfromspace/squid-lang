@@ -361,7 +361,14 @@ fn App.cmd_build(mut self) !alloc !env !fs !io !panic !proc {
     }
     if fs.is_dir(out) { fatal("cannot write ${out}: it is a folder") }
     let bin = self.compile(mut f, codegen.Options {})
-    if let .err(e) = fs.copy(bin, out) { cannot_write(out, e) }
+    // A new file, so a program already running stays whole: a Mac kills it, and the new one too, when its file is written over.
+    let put = if fs.exists(out) && !fs.is_file(out) { fs.copy(bin, out) } else {
+        match fs.read(bin) {
+            .ok(bytes) => fs.write_atomic(out, bytes)
+            .err(e) => .err(e)
+        }
+    }
+    if let .err(e) = put { cannot_write(out, e) }
     if !self.target.is_wasm() {
         ensure(fs.make_executable(out))
         // Others too, as far as the umask lets them.

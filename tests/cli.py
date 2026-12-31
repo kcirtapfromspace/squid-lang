@@ -122,6 +122,19 @@ with tempfile.TemporaryDirectory() as tmp:
         if build.returncode == 0:
             check("concurrent output", subprocess.run([tmp / out]).returncode == 9)
 
+    # A new file each time. A Mac kills a program whose file was written over, and also the old one that still runs.
+    running = None
+    for i in range(6):
+        (tmp / "again.sq").write_text(f'import "std/io"\n\nfn main() !io !alloc {{\n    eprint("ready")\n    let _ = io.read_line()\n    print("{"x" * (i % 2 * 3000)}{i}")\n}}\n')
+        squidc("build", "again.sq", "-o", "again", cwd=tmp)
+        new = subprocess.Popen([tmp / "again"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check("built over a program that runs", new.stderr.readline() == "ready\n", f"build {i}: {new.poll()}")
+        if running:
+            said = running.communicate("\n", timeout=30)[0]
+            check("a program goes on when it is built again", running.returncode == 0 and said.endswith(f"{i - 1}\n"), f"build {i}: {running.returncode} {said[-20:]!r}")
+        running = new
+    running.communicate("\n", timeout=30)
+
     # The filter must write before stdin is available, then flush once at EOF.
     (tmp / "attached.sq").write_text('''import "std/proc"
 fn main() !alloc !io !proc -> Result(i64) {
