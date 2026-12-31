@@ -43,7 +43,7 @@
 </div>
 <div class="division"><noscript><picture><source media="(prefers-reduced-motion:reduce)" srcset="/divided.svg"><img src="/division.svg" alt="A round colony of coloured cells. When one name writes to it, it divides into two." width="860" height="420"></picture></noscript>
 <div class="names" aria-hidden="true"><b>a</b><b>b</b></div>
-<div class="hands"><p>Press a cell to write to it.</p><button class="some">Write to b</button><button class="join">b = a</button></div>
+<div class="hands"><p>Press a cell to write to it.</p><button type="button">Write to a</button><button type="button">Write to b</button><button type="button" class="join">b = a</button></div>
 <div class="ran" aria-live="polite"></div></div>
 <script type="module" async src="/run/{{part:colony}}/copy.js"></script>
 </div>
@@ -72,8 +72,8 @@
 <p class="was">These are recorded runs, and they fill at the pace they had.</p><p class="now">Your browser is painting these, with Squid in every thread. The program below does it on your own machine.</p>
 </div>
 </div>
-<div class="wide paintings">{{part:paintings}}</div>
-<p class="wide"><button class="repaint" hidden>Paint again</button></p>
+<div class="wide paintings">{{part:painted}}</div>
+<p class="wide"><button type="button" class="repaint" hidden>Paint again</button></p>
 <script type="module" async src="/run/{{part:painter}}/paint.js"></script>
 <div class="wide pair"><pre>{{code:record/threads.sq#work}}</pre>
 <pre>{{code:record/threads.sq#run}}</pre></div>

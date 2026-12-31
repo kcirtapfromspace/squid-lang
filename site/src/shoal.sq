@@ -84,6 +84,11 @@ pub fn point(kind: i32, x: f64, y: f64) !alloc !thread {
     })
 }
 
+/// A flash for those who have no pointer.
+pub fn flash() !alloc !thread {
+    LIVE.with(|mut s| { if s.waves.len() < 6 { s.waves.push(Wave { at: s.middle() }) } })
+}
+
 /// Whether the pointer is a lamp now. Then a finger does not scroll the page.
 pub fn holds() !thread -> bool { LIVE.with(|mut s| s.down && s.held > HOLD) }
 

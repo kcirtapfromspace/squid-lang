@@ -20441,3 +20441,32 @@ second pointer could let go of what the first one held; the size of the picture 
 the air full of drops, holding seized one that had nothing to do with it; the squid smeared at the edge of the picture; somebody who asks for less motion while the page is open was not heard; a key on a picture is no button; the three files could
 come from two versions, so they share a directory with a name of their own now; ink stood too dark behind the text. One point we left: some cards draw dots only up to a certain size. The largest of ours has 200 points at the widest picture we allow,
 and we know of no card that stops below 255. Firefox and real phones have not been tried.
+
+## Round 29 - 2026-12-31: what a visitor can touch runs
+
+The user, after a look at the rest of the showcase: "fix the count and version, merge it, then start the live ones." Five parts of the site that were recordings are now worked out in the browser, each by a Squid program made with
+`squidc build --target web`. What was there before stays for whoever has no script, wants less motion, or has a browser in which something fails.
+
+- **Try Squid** has the compiler itself. `self/` is a library now too (`self/src/lib.sq`: `check`, `fix`), and `site/src/editor.sq` uses it as a package. It works in a thread of its own, is stopped after five seconds, and gets 20 kB at most; after
+  a fault another one takes over. The colours of the text come from a second, small module, because they may not wait for the first. 805 kB on the way, and only for those who come as far as the editor.
+- **The race** runs `^(a+)+$` in the visitor's `RegExp`, in a worker, against `std/regex`, with the same text and as many rounds as the clock needs. The first version said "0.0 µs". We suspected the C compiler of having thrown the work away, and
+  measured it outside: `std/regex` really takes about 50 ns for 28 letters, since it became an automaton. The page now shows ns.
+- **The shoal** at "Install": 105 firefly squid and up to 4,200 specks of plankton, which glows where it is stirred.
+- **A copy is a copy**: a colony that is a real list under two names. A press is a real write, so `b` gets a list of its own, and the picture divides.
+- **Many threads**: the picture is painted by one, four and all threads of the visitor's browser. How fine it is follows the machine, so that one thread takes about four seconds. On an M5 Max: 4.2 s, 1.1 s, 0.3 to 0.6 s with 16. The browser has no
+  channels between its threads, so one Squid program hands out the cells and the script carries the numbers. The page says that these are the browser's threads.
+
+**Codex reviewed it twice** and found 16 things each time.
+
+*The editor and the race.* The gravest: a compiler that broke at the first check left an editor with invisible text. The compiler worked in the thread of the page and could stop it. Checked over and over, it held more
+memory each time, which looked like a leak and is none: outside the browser it stands at 7.9 MB after 9,000 checks and after 30,000, and at 8.8 after 60,000; in the browser, where memory is never given back, at 35 MB after 6,000 and after 9,000. Warnings were shown as faults. The race compared eight
+different ends with one. A zero in the text broke the answer apart.
+
+*The rest, and the repairs.* The gravest was ours: the thread pictures of the front page were empty, because the tour's new markup was shared with a page that had nobody to paint them. **No test saw it**, as they all looked at the new parts and none at
+what stood beside them. Also: a painter that broke went on writing its clock over the recorded time; one that fell silent was waited for without end; "Fix" on something that cannot be repaired left "Check passed" standing; a repair asked for one
+text could be made in the next; three parts lost their fallback when a file they share did not come; `/tour` without the slash was served with the rule that forbids scripts; threads went on for a visitor who had left; the colony said "two lists in
+memory" and held a third for comparison; what a pointer could do, a keyboard could not. All 16 are repaired and most have a test. Text in text in text, 5,000 deep, broke the colours, and is no longer looked at below 20.
+
+Where the picture shrank as it divided, the class `two` was already taken by a layout. That is the second time in two rounds that a name was in use.
+
+Not tried: real phones, and Firefox.

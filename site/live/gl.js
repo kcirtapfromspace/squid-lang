@@ -4,6 +4,8 @@ export const card = (canvas, more = {}) => canvas.getContext('webgl2', { alpha: 
 
 export const play = (canvas, gl, squid, giveUp) => {
   const text = new TextDecoder(), made = []
+  // When it is over, nobody listens any more.
+  const ends = new AbortController(), { signal } = ends
   let over = false, seen = true, asked = 0
   const run = bytes => {
     const from = bytes.byteOffset + 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true)
@@ -24,6 +26,7 @@ export const play = (canvas, gl, squid, giveUp) => {
     if (over) return
     over = true
     watch.disconnect()
+    ends.abort()
     giveUp()
   }
   const draw = now => run(squid.frame(now, canvas.clientWidth, canvas.clientHeight, devicePixelRatio))
@@ -36,17 +39,18 @@ export const play = (canvas, gl, squid, giveUp) => {
   const ask = () => { if (seen && !asked && !over) asked = requestAnimationFrame(next) }
   const watch = new IntersectionObserver(all => { seen = all.at(-1).isIntersecting; ask() })
   draw(performance.now())
-  canvas.addEventListener('webglcontextlost', stop)
+  canvas.addEventListener('webglcontextlost', stop, { signal })
   watch.observe(canvas)
-  return { stop, over: () => over }
+  return { stop, signal, over: () => over }
 }
 
 // One pointer holds something, and only that one lets it go. `area` is where it is followed, `target` where it can take hold.
 export const follow = (canvas, area, target, squid, live) => {
+  const { signal } = live
   let owner = null
   const tell = (kind, e) => {
     const box = canvas.getBoundingClientRect()
-    if (!live.over()) squid.point(kind, e.clientX - box.x, e.clientY - box.y)
+    squid.point(kind, e.clientX - box.x, e.clientY - box.y)
   }
   const letGo = e => {
     if (owner === null || e.pointerId !== undefined && e.pointerId !== owner.pointerId) return
@@ -54,17 +58,17 @@ export const follow = (canvas, area, target, squid, live) => {
     owner = null
     tell(last.pointerType === 'mouse' ? 2 : 3, last)
   }
-  area.addEventListener('pointermove', e => { if (owner ? e.pointerId === owner.pointerId : e.isPrimary) tell(0, e) })
-  area.addEventListener('pointerleave', e => { if (!owner && e.isPrimary) tell(3, e) })
+  area.addEventListener('pointermove', e => { if (owner ? e.pointerId === owner.pointerId : e.isPrimary) tell(0, e) }, { signal })
+  area.addEventListener('pointerleave', e => { if (!owner && e.isPrimary) tell(3, e) }, { signal })
   target.addEventListener('pointerdown', e => {
-    if (owner || e.button || !e.isPrimary || live.over()) return
+    if (owner || e.button || !e.isPrimary) return
     owner = e
     target.setPointerCapture(e.pointerId)
     tell(1, e)
-  })
-  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) target.addEventListener(name, letGo)
-  addEventListener('blur', letGo)
-  document.addEventListener('visibilitychange', letGo)
-  target.addEventListener('touchmove', e => { if (!live.over() && e.touches.length === 1 && squid.holds()) e.preventDefault() }, { passive: false })
-  target.addEventListener('contextmenu', e => { if (!live.over() && squid.holds()) e.preventDefault() })
+  }, { signal })
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) target.addEventListener(name, letGo, { signal })
+  addEventListener('blur', letGo, { signal })
+  document.addEventListener('visibilitychange', letGo, { signal })
+  target.addEventListener('touchmove', e => { if (e.touches.length === 1 && squid.holds()) e.preventDefault() }, { passive: false, signal })
+  target.addEventListener('contextmenu', e => { if (squid.holds()) e.preventDefault() }, { signal })
 }

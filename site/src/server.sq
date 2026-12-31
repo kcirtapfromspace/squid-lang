@@ -198,9 +198,17 @@ fn moved(req: http.Incoming) !alloc -> Option(str) {
     .some(ORIGIN + req.raw_path + if query == "" { "" } else { "?" + query })
 }
 
+/// A page has one address: that with a slash at the end. What it may do hangs on that.
+fn settled(root: str, asked: str) !alloc !fs -> Option(str) {
+    let parts = asked.split("/").filter(|p| p != "")
+    if parts.last() == .some("index.html") { let _ = parts.pop() }
+    let page = parts.map(|p| p + "/").join("")
+    if "/" + page != asked && fs.is_file(below(root, page + "index.html")?) { .some("/" + page) } else { .none }
+}
+
 fn route(site: Site, req: http.Incoming) !alloc !thread !time !fs !net !proc !rand -> http.Reply {
     if site.proxy && let .some(to) = moved(req) { return http.redirect(308, to) }
-    if req.raw_path == "/index.html" { return http.redirect(308, "/") }
+    if let .some(page) = settled(site.root, req.path) { return http.redirect(308, page) }
     if req.method == "POST" {
         if !local(req) { return http.empty(403) }
         if req.path == "/live/touch" && req.body.len() > 1024 { return http.empty(413) }

@@ -185,9 +185,9 @@ fn build(root: str) !alloc !io !fs !env !proc !panic -> Result(unit) {
     fs.make_dir(out)?
     site.assets()?
     let water = bundle(root, exe, ["water"], ["live.js", "gl.js"])?
-    let shoal = bundle(root, exe, ["shoal"], ["deep.js", "gl.js", "still.js"])?
-    let colony = bundle(root, exe, ["colony"], ["copy.js", "gl.js", "still.js"])?
-    let painter = bundle(root, exe, ["painter"], ["paint.js", "hand.js", "still.js"])?
+    let shoal = bundle(root, exe, ["shoal"], ["deep.js", "gl.js"])?
+    let colony = bundle(root, exe, ["colony"], ["copy.js", "gl.js"])?
+    let painter = bundle(root, exe, ["painter"], ["paint.js", "hand.js"])?
     let racing = bundle(root, exe, ["racing"], ["race.js", "runner.js"])?
     // The page of the editor comes from the server, which looks here for the address.
     fs.write_text(out + "/run/editor", bundle(root, exe, ["editor", "colours"], ["try.js", "compiler.js"])?)?

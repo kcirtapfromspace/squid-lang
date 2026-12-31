@@ -8,8 +8,8 @@ const PATIENCE = 5000
 const start = async () => {
   const squid = await (await import('./colours.js')).default()
   let worker = null, limit = 0, timer = 0, composing = false, gone = false
-  // What the compiler is looking at, what it should do next, and the text that the page shows its answer for.
-  let busy = null, next = null, shown = null, hired = false
+  // What the compiler is looking at, what it should do next and with which text, and the text that the page shows its answer for.
+  let busy = null, next = null, wanted = null, shown = null, hired = null
 
   const giveUp = e => {
     gone = true
@@ -24,18 +24,25 @@ const start = async () => {
     worker.onmessage = heard
     worker.onerror = e => giveUp(e.message)
     busy = ''
+    // The first one may take its time, as the server checks until it is there. One that takes over may not.
+    if (hired !== null) limit = setTimeout(giveUp, 2 * PATIENCE, 'no other compiler came')
     hired = false
   }
   const ask = kind => {
     clearTimeout(timer)
-    if (busy !== null) { if (next !== 'fix') next = kind; return }
+    if (busy !== null) {
+      if (kind === 'fix') wanted = area.value
+      if (next !== 'fix') next = kind
+      return
+    }
     if (kind === 'check' && area.value === shown) return
     busy = area.value
     limit = setTimeout(stopped, PATIENCE, true)
     worker.postMessage([kind, busy])
   }
   const goOn = () => {
-    const kind = next
+    // Whoever asked for a repair and then wrote on did not ask for it in the new text.
+    const kind = next === 'fix' && wanted !== area.value ? 'check' : next
     busy = next = null
     if (kind) ask(kind)
   }
@@ -63,6 +70,7 @@ const start = async () => {
     if (busy === area.value) {
       if (kind === 'check') show(JSON.parse(answer), busy)
       else if (answer !== busy) replace(answer)
+      else next ??= 'check'
     } else next ??= 'check'
     goOn()
   }

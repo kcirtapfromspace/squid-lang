@@ -18,8 +18,10 @@ const fail = e => {
   console.warn(e)
 }
 
+let squid = null
 const start = async () => {
-  const squid = await (await import('./racing.js')).default()
+  squid ??= await (await import('./racing.js')).default()
+  if (!tab.checked) return
   const run = () => {
     halt()
     const n = +slider.value, own = squid.squid(n)
@@ -42,16 +44,12 @@ const start = async () => {
     runner.postMessage(squid.text(n))
   }
   // While the number changes, no older race may come in under it.
-  slider.addEventListener('input', () => { halt(); count(slider.value); lanes.textContent = note.textContent = '' })
-  slider.addEventListener('change', run)
-  race.querySelector('button').addEventListener('click', run)
+  slider.oninput = () => { halt(); count(slider.value); lanes.textContent = note.textContent = '' }
+  slider.onchange = race.querySelector('button').onclick = run
   run()
 }
 
-const begin = () => {
-  if (!tab.checked) return
-  tab.removeEventListener('change', begin)
-  start().catch(fail)
-}
-tab.addEventListener('change', begin)
-begin()
+// Nobody runs behind another tab.
+const look = () => { if (tab.checked) start().catch(fail); else halt() }
+for (const t of document.getElementsByName(tab.name)) t.addEventListener('change', look)
+look()

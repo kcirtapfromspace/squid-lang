@@ -34,7 +34,10 @@ fn span(cls: str, value: str) !alloc -> str {
     if cls == "" { escaped } else { "<span class=\"${cls}\">${escaped}</span>" }
 }
 
-fn quoted(s: str, mut i: i64, quote: str) !alloc -> str {
+/// Deeper than this, what stands in a text is not looked at.
+const DEEP = 20
+
+fn quoted(s: str, mut i: i64, quote: str, deep: i64) !alloc -> str {
     let start = i
     i += quote.len()
     let out = ""
@@ -45,12 +48,12 @@ fn quoted(s: str, mut i: i64, quote: str) !alloc -> str {
         } else if s.byte(i) == quote.byte(0) && s[i..].starts_with(quote) {
             i += quote.len()
             break
-        } else if quote != "'" && s.byte(i) == '$' && at(s, i + 1) == '{' {
+        } else if quote != "'" && deep < DEEP && s.byte(i) == '$' && at(s, i + 1) == '{' {
             out += span("s", s[start..i])
             i += 2
             out += "<span class=\"i\">\${"
             let inner = Listing {}
-            out += scan(s, mut i, true, mut inner)
+            out += scan(s, mut i, deep + 1, mut inner)
             out += "</span>"
             start = i
         } else { i += 1 }
@@ -105,7 +108,7 @@ fn Listing.token(mut self, source: str, start: i64, end: i64, cls: str) !alloc {
     }
 }
 
-fn scan(s: str, mut i: i64, nested: bool, mut listing: Listing) !alloc -> str {
+fn scan(s: str, mut i: i64, deep: i64, mut listing: Listing) !alloc -> str {
     let out = ""
     let prev = ""
     let depth = 0
@@ -116,7 +119,7 @@ fn scan(s: str, mut i: i64, nested: bool, mut listing: Listing) !alloc -> str {
         let next = at(s, i + 1)
         if b == '"' || b == '\'' {
             let q = if s[i..].starts_with("\"\"\"") { "\"\"\"" } else { s[i..i + 1] }
-            out += quoted(s, mut i, q)
+            out += quoted(s, mut i, q, deep)
             prev = "value"
             continue
         }
@@ -156,7 +159,7 @@ fn scan(s: str, mut i: i64, nested: bool, mut listing: Listing) !alloc -> str {
             cls = "n"
             prev = "value"
         } else {
-            if b == '}' && nested && depth == 0 { return out + "}" }
+            if b == '}' && deep > 0 && depth == 0 { return out + "}" }
             if b == '{' { depth += 1 }
             if b == '}' { depth -= 1 }
             while at(s, i) >= 128 && at(s, i) < 192 { i += 1 }
@@ -176,13 +179,13 @@ fn scan(s: str, mut i: i64, nested: bool, mut listing: Listing) !alloc -> str {
 pub fn html(code: str) !alloc -> str {
     let i = 0
     let listing = Listing {}
-    scan(code, mut i, false, mut listing)
+    scan(code, mut i, 0, mut listing)
 }
 
 pub fn signatures(code: str) !alloc -> Vec(Signature) {
     let listing = Listing { collect: true }
     let i = 0
-    let _ = scan(code, mut i, false, mut listing)
+    let _ = scan(code, mut i, 0, mut listing)
     listing.rows
 }
 
@@ -226,4 +229,9 @@ test "sample guards are keywords and tests stay out of the API" {
     let code = "test \"index\" (i: i64) requires i >= 0 { assert(i >= 0) }"
     assert(html(code).contains("<span class=\"k\">requires</span>"))
     assert(signatures(code).is_empty())
+}
+
+test "a text in a text in a text" {
+    let deep = "\"\${".repeat(5000)
+    assert_eq(html(deep).split("\${").len(), 5001)
 }

@@ -16,15 +16,16 @@ try {
   const { card, play, follow } = await import('./gl.js'), gl = card(canvas)
   if (!gl) throw 0
   const squid = await (await import('./water.js')).default()
+  if (less.matches) throw 0
   canvas.setAttribute('role', 'img')
   canvas.setAttribute('aria-label', 'Clear water with a squid in it. It follows the pointer.')
   film.before(canvas)
-  const live = play(canvas, gl, squid, giveUp)
+  const live = play(canvas, gl, squid, giveUp), { signal } = live
   hero.classList.add('alive')
   follow(canvas, hero, canvas, squid, live)
-  button.addEventListener('click', () => { if (!live.over()) squid.startle() })
+  button.addEventListener('click', () => squid.startle(), { signal })
   // Whoever asks for less motion gets the still at once. For more, load the page again.
-  less.addEventListener('change', () => { if (less.matches) live.stop() })
+  less.addEventListener('change', () => { if (less.matches) live.stop() }, { signal })
 } catch (e) {
   giveUp()
   if (e) console.warn(e)

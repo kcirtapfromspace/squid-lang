@@ -24,7 +24,7 @@ struct Wave { at: space.V, right: bool, age: f64 = 0.0 }
 struct Kit { cells: webgl.Program }
 
 struct Colony {
-    a: Vec(Colour) = [], b: Vec(Colour) = [], first: Vec(Colour) = []
+    a: Vec(Colour) = [], b: Vec(Colour) = []
     /// Both names still mean the same list.
     one: bool = true
     /// From 0, together, to 1, divided; and how much of a waist there is on the way.
@@ -56,7 +56,6 @@ fn Colony.start(mut self: Colony) !alloc {
     if !self.a.is_empty() { return }
     let still = Cell { off: space.V { x: 0.0, y: 0.0 }, v: space.V { x: 0.0, y: 0.0 } }
     for k in 0..CELLS { self.a.push(colour(k)) }
-    self.first = self.a
     self.left = Vec.filled(CELLS, still)
     self.right = self.left
     self.room_a = Vec.filled(CELLS, still.off)
@@ -76,10 +75,10 @@ fn Colony.place(self, right: bool, k: i64) -> space.V {
 }
 
 /// The cells around one that stands out give way to it.
-fn room(now: Vec(Colour), first: Vec(Colour)) !alloc -> Vec(space.V) {
+fn room(now: Vec(Colour)) !alloc -> Vec(space.V) {
     let out = Vec.filled(CELLS, space.V { x: 0.0, y: 0.0 })
     for w in 0..CELLS {
-        if now[w] == first[w] { continue }
+        if now[w] == colour(w) { continue }
         for k in 0..CELLS {
             if k == w { continue }
             let way = home(k).minus(home(w))
@@ -96,21 +95,27 @@ fn after(now: Colour, first: Colour) -> Colour {
     match now { .teal => .red, .red => .pearl, .pearl => .ink, .ink => .teal }
 }
 
+/// What ran, as far as it is shown.
+fn Colony.say(mut self: Colony, text: str) !alloc {
+    self.ran.push(text)
+    if self.ran.len() > 5 { let _ = self.ran.remove(0) }
+}
+
 /// This is the real thing: `a` and `b` are lists, and one of them is written to.
 fn Colony.write(mut self: Colony, right: bool, k: i64) !alloc {
-    let new = after(if right { self.b[k] } else { self.a[k] }, self.first[k])
+    let new = after(if right { self.b[k] } else { self.a[k] }, colour(k))
     if right {
         self.b[k] = new
         self.right[k].swell = 1.0
-        self.room_b = room(self.b, self.first)
+        self.room_b = room(self.b)
     } else {
         self.a[k] = new
         self.left[k].swell = 1.0
-        self.room_a = room(self.a, self.first)
+        self.room_a = room(self.a)
     }
     self.one = false
     if self.waves.len() < 8 { self.waves.push(Wave { at: home(k), right }) }
-    self.ran.push("${if right { "b" } else { "a" }}[${k}] = ${new}")
+    self.say("${if right { "b" } else { "a" }}[${k}] = ${new}")
 }
 
 /// Somebody presses at this place. `b` is written to as long as both names are in the same place.
@@ -138,12 +143,12 @@ pub fn press(x: f64, y: f64) !alloc !thread -> bool {
     })
 }
 
-/// The same for those who have no pointer: some cell of `b`.
-pub fn some() !alloc !thread {
+/// The same for those who have no pointer: some cell of `b`, or of `a`.
+pub fn some(right: bool) !alloc !thread {
     LIVE.with(|mut s| {
         s.start()
         s.picks += 1
-        s.write(true, (space.scatter(s.picks * 7 + 3) * 380.0).to_i64())
+        s.write(right, (space.scatter(s.picks * 7 + 3) * 380.0).to_i64())
     })
 }
 
@@ -155,7 +160,7 @@ pub fn join() !alloc !thread {
         s.b = s.a
         s.room_b = s.room_a
         s.one = true
-        s.ran.push("b = a")
+        s.say("b = a")
     })
 }
 
@@ -171,8 +176,7 @@ pub fn divided() !thread -> bool { LIVE.with(|mut s| !s.one) }
 pub fn ran() !alloc !thread -> str {
     LIVE.with(|mut s| {
         s.start()
-        let from = max(0, s.ran.len() - 5)
-        let lines = s.ran[from..].map(|line| "<b>${html.escape(line)}</b>").join("\n")
+        let lines = s.ran.map(|line| "<b>${html.escape(line)}</b>").join("\n")
         let state = if s.one { "One list in memory, under two names." } else { "Two lists in memory. Neither knows of the other." }
         "<pre>${lines}</pre><p>${state}</p>"
     })
@@ -263,7 +267,7 @@ fn Colony.sheet(self) !alloc -> Vec(i64) {
             let now = if right { self.b[k] } else { self.a[k] }
             let swell = if right { self.right[k].swell } else { self.left[k].swell }
             let breath = 0.5 - 0.5 * (math.TAU * (self.time + (k / 3 % 4).to_f64() * 0.9) / 7.0).cos()
-            let out = now != self.first[k]
+            let out = now != colour(k)
             let size = if out { 25.0 + 2.0 * breath + 12.0 * swell } else { 6.0 + 5.5 * breath + 9.0 * swell }
             let p = self.place(right, k)
             let paint = match now { .red => 0, .pearl => 1, .ink => 2, .teal => 3 }

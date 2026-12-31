@@ -162,6 +162,7 @@ iframe{display:block;width:100%;border:0;background:none}
 .deep{position:relative;background:#0c0a1f;color:#e9f4f3;--quiet:#93a5b5}
 .shoal{position:absolute;inset:0 0 100px auto;width:66%;height:calc(100% - 100px);object-fit:cover;mask:linear-gradient(90deg,#0000 16%,#000 60%) intersect,linear-gradient(0deg,#0000,#000 14%)}
 canvas.shoal{inset:0;width:100%;height:100%;mask:none;touch-action:pan-y pinch-zoom;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;animation:shown .9s both}
+.deep .startle{display:none;background:var(--pearl);color:var(--ink);top:clamp(64px,7vw,96px);bottom:auto}.deep.alive .startle{display:block}
 .deep .hint{display:none}.deep.alive .hint{display:block;bottom:auto;top:clamp(20px,3vw,40px);background:#ffffff17;color:#c9e9ee}
 .deep.alive .wide{pointer-events:none}.deep.alive .wide>*{pointer-events:auto;width:fit-content}.deep.alive .wide>footer,.deep.alive .wide>#community{width:auto}
 .deep .wide{position:relative;display:flex;flex-direction:column;justify-content:flex-end;min-height:max(100svh,820px);padding-bottom:36px;padding-top:120px}

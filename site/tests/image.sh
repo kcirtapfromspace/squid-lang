@@ -54,7 +54,7 @@ done
 [ $n -gt 120 ] || bad "only $n pages"
 [ "$(get -o /dev/null -w '%{http_code}' $site/nowhere)" = 404 ] || bad 404
 [ "$(get -o /dev/null -w '%{http_code} %{redirect_url}' $site/index.html)" = "308 $site/" ] || [ "$(get -o /dev/null -w '%{http_code}' $site/index.html)" = 308 ] || bad index.html
-for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/ deep.js gl.js still.js shoal.js shoal.wasm" "/tour/ copy.js gl.js still.js colony.js colony.wasm" "/tour/ paint.js hand.js still.js painter.js painter.wasm" "/try/ try.js compiler.js editor.js editor.wasm colours.js colours.wasm"; do
+for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wasm runner.js" "/ deep.js gl.js shoal.js shoal.wasm" "/tour/ copy.js gl.js colony.js colony.wasm" "/tour/ paint.js hand.js painter.js painter.wasm" "/try/ try.js compiler.js editor.js editor.wasm colours.js colours.wasm"; do
     set -- $want
     dir=$(get "$site$1" | grep -o "/run/[0-9a-f]*/$2" | head -1)
     shift
@@ -71,6 +71,8 @@ for want in "/ live.js gl.js water.js water.wasm" "/ race.js racing.js racing.wa
     done
 done
 get -D /tmp/headers -o /dev/null $site/ && grep -qi "script-src 'self' 'wasm-unsafe-eval'" /tmp/headers || bad "the front page may not start the water"
+for p in /tour/ /try/; do get -D /tmp/headers -o /dev/null $site$p && grep -qi "script-src 'self' 'wasm-unsafe-eval'" /tmp/headers || bad "$p may not start its programs"; done
+for p in /tour /tour/index.html //tour/; do [ "$(get --path-as-is -o /dev/null -w '%{http_code} %{redirect_url}' "$site$p" | sed 's| .*127.0.0.1:8080| |;s| https*://squid-lang.org| |')" = '308 /tour/' ] || bad "$p does not lead to /tour/"; done
 get -D /tmp/headers -o /dev/null $site/guide/ && grep -qi "script-src 'none'" /tmp/headers || bad "scripts elsewhere"
 for file in sea.webm sea-small.webm sea.webp ring.webp splash.webp; do
     grep -qF "/$file?v=" /tmp/seen || bad "missing versioned $file"

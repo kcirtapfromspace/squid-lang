@@ -260,10 +260,16 @@ pub fn parts(root: str) !alloc !fs -> Result(HashMap(str, str)) {
     out["flame"] = flame(folded)
     out["flame_seconds"] = (seconds(folded) / BUILDS.to_f64()).to_fixed(2)
     let figures = ""
+    let live = ""
     for p in paintings(fs.read_text(root + "/record/threads.txt")?) {
-        figures += "<figure><noscript><img src=\"/threads-${p.workers}.svg\" alt=\"The Mandelbrot set in cells, painted by ${p.workers} thread${if p.workers == "1" { "" } else { "s" }}\" width=\"480\" height=\"280\"></noscript><svg viewBox=\"0 0 480 280\" role=\"img\" aria-label=\"The Mandelbrot set in cells\"></svg><figcaption><b>${p.took.to_fixed(1)} s</b> ${if p.workers == "1" { "one thread" } else { "${p.workers} threads" }}</figcaption></figure>\n"
+        let image = "<img src=\"/threads-${p.workers}.svg\" alt=\"The Mandelbrot set in cells, painted by ${p.workers} thread${if p.workers == "1" { "" } else { "s" }}\" width=\"480\" height=\"280\">"
+        let caption = "<figcaption><b>${p.took.to_fixed(1)} s</b> ${if p.workers == "1" { "one thread" } else { "${p.workers} threads" }}</figcaption></figure>\n"
+        figures += "<figure>" + image + caption
+        // On the tour they are painted by whoever looks at them (live/paint.js).
+        live += "<figure><noscript>" + image + "</noscript><svg viewBox=\"0 0 480 280\" role=\"img\" aria-label=\"The Mandelbrot set in cells\"></svg>" + caption
     }
     out["paintings"] = figures
+    out["painted"] = live
     .ok(out)
 }
 

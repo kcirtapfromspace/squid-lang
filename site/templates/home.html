@@ -135,7 +135,7 @@ let b = a</pre>
 <p class="choose"><label for="letters">How many a's?</label> <input id="letters" type="range" min="16" max="34" value="26"> <output class="letters" for="letters">26</output> <button type="button">Again</button></p>
 <div class="lanes"></div>
 <p class="outcome" role="status"></p>
-<p class="small">Both run on your machine, now. Your browser's own <code>RegExp</code> tries every way to share out the a's, and one letter more doubles them. Squid's <code>std/regex</code> follows all of them at once, so its time grows with the text only, whatever the pattern.</p></div>
+<p class="small">Both run on your machine, now. The <code>RegExp</code> of most browsers goes back and tries again: every way to share out the a's, and one letter more doubles them. Squid's <code>std/regex</code> follows all of them at once, so its time grows with the text only, whatever the pattern.</p></div>
 </div>
 </div>
 </div>
@@ -152,6 +152,7 @@ let b = a</pre>
 <section class="deep" id="install">
 <noscript><img class="shoal" src="/shoal.svg" alt=""></noscript>
 <p class="hint">Stir the dark. <span class="mouse">Click</span><span class="finger">Tap</span> to flash, hold to call them.</p>
+<button class="startle" type="button">Flash at the shoal</button>
 <script type="module" async src="/run/{{part:shoal}}/deep.js"></script>
 <div class="wide">
 <h2><span>Install</span></h2>

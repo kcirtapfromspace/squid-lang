@@ -57,6 +57,7 @@ pub fn outcome(squid: f64, other: f64, stopped: bool, wide: f64) !alloc -> str {
     let s = cells(each(wide))
     if stopped { return "Your browser was not done when we stopped it. ${s}" }
     let times = other / max(squid, 1e-9)
+    if times < 0.5 { return "Your browser was faster this time, about ${(1.0 / max(times, 0.001)).round().to_i64()} times. ${s}" }
     if times < 2.0 { return "This time your browser was about as fast. ${s}" }
     let digits = max(0.0, times.log10().floor() - 1.0)
     let round = (times / 10.0.pow(digits)).round() * 10.0.pow(digits)
