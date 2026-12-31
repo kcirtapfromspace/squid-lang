@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.1
+## 0.2.1 (2026-12-31)
 
 Mistakes in 0.2.0 that broke two promises: that memory is safe, and that the kernel holds a program to its signature. Two more: `squidc build` could kill programs on a Mac, and a server that stops could send an empty answer that looked whole.
 
